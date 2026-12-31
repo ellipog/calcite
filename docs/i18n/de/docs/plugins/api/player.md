@@ -838,7 +838,7 @@ int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Ein verbundener Spieler. |
 
-Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit Wert und optionaler Signatur als Zeichenketten oder ein leeres Compound für das Standardaussehen.
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit Wert und optionaler Signatur als Zeichenketten oder ein leeres Compound für das Standardaussehen. Hat ein Plugin mit `follows = "paper"` den sichtbaren Namen des Spielers geändert, bekommen solche Plugins zusätzlich `joined`, den Namen beim Beitritt, und das Byte `free`, das 1 ist, wenn sonst niemand unter dem neuen Namen hier war.
 
 ## player_set_skin
 
@@ -855,7 +855,7 @@ int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t*
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Ein verbundener Spieler. |
-| `skin` | `bytes` | Unbenanntes NBT-Compound mit Base64-Wert und optionaler Base64-Signatur. Verwende eine reguläre textures-Eigenschaft mit Minecraft-Textur-URLs. |
+| `skin` | `bytes` | Unbenanntes NBT-Compound mit Base64-Wert und optionaler Base64-Signatur. Verwende eine reguläre textures-Eigenschaft mit Minecraft-Textur-URLs. Ein Plugin mit `follows = "paper"` kann stattdessen ein Compound nur mit der Zeichenkette `name` geben und ändert damit den Namen, unter dem der Spieler zu sehen ist. |
 
 Gibt bei Erfolg 0 zurück.
 

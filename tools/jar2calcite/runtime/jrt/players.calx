@@ -42,6 +42,10 @@ pub const OVER_LIST: usize = 12
 pub const OWN_BOARD: usize = 13
 /// The place of their UUID as an object, once a plugin asked for it.
 const OWN_ID: usize = 14
+/// The place of the name they joined with, where a plugin calls them otherwise, or null.
+const JOINED_NAME: usize = 15
+/// The place of the tick their name was last asked for in.
+const NAMED_AT: usize = 13
 /// The place of the game mode they had when they left.
 const LEFT_MODE: usize = 9
 
@@ -137,6 +141,14 @@ fn new_person(vm: mut Vm, class: i32, who: Uuid) -> Ref {
         let held = vm.new_text(name)
         vm.put_r(o, NAME, held)
     }
+    if class == CRAFT_PLAYER {
+        let tick = vm.ticks
+        vm.put_l(o, NAMED_AT, tick)
+        if let (joined, _) = vm.host.bags.joined_name(who) {
+            let held = vm.new_text(joined)
+            vm.put_r(o, JOINED_NAME, held)
+        }
+    }
     return o
 }
 
@@ -223,6 +235,24 @@ pub fn exactly_named(vm: mut Vm, name: String) -> Ref {
     return online_or_null(mut vm, who)
 }
 
+/// Whether the name a player has now is theirs: the one they joined with, or one that a plugin gave them and nobody else joined here with (D3140).
+pub fn has_free_name(vm: Vm, player: Ref, who: Uuid) -> bool {
+    if not is_renamed(vm, player) { return true }
+    if let (_, is_free) = vm.host.bags.joined_name(who) { return is_free }
+    // The call that gives it is still running, so the server doesn't know of it yet.
+    let ok(name) = vm.text(vm.peek_r(player, NAME)) else return false
+    if let there = vm.host.find_player(name) { return there == who }
+    return not name.is_empty() and not vm.host.has_played(offline_uuid(name))
+}
+
+/// Whether a plugin calls a player otherwise than they joined.
+pub fn is_renamed(vm: Vm, player: Ref) -> bool { return vm.peek_r(player, JOINED_NAME) != NULL }
+
+/// The name a scoreboard has a player by whom a plugin renamed: the new one as on Paper, or where that's somebody else's, the one they joined with.
+pub fn board_name(vm: Vm, player: Ref, who: Uuid) -> Ref {
+    return vm.peek_r(player, if has_free_name(vm, player, who) { NAME } else { JOINED_NAME })
+}
+
 /// `Bukkit.getPlayer(String)`: that player, or the one whose name starts so and is the shortest.
 pub fn best_named(vm: mut Vm, name: String) -> Ref {
     let exact = exactly_named(mut vm, name)
@@ -234,9 +264,11 @@ pub fn best_named(vm: mut Vm, name: String) -> Ref {
     var shortest = u32.MAX
     for who in vm.host.online_players() {
         if vm.closing == some(who) { continue }
-        let full = vm.host.player_name(who) ?? ""
-        if full.to_lower_root().starts_with(start) and u32.wrap(full.len()) < shortest {
-            best = player_ref(mut vm, who)
+        let player = player_ref(mut vm, who)
+        let shown = name_now(mut vm, player)
+        let full = if let ok(text) = vm.text(shown) { text } else { "" }
+        if full.to_lower_root().starts_with(start) and u32.wrap(full.len()) < shortest and has_free_name(vm, player, who) {
+            best = player
             shortest = u32.wrap(full.len())
         }
     }
@@ -389,6 +421,41 @@ pub fn option_of(vm: Vm, player: Ref, name: str) -> Tag ! Thrown {
 
 // Names and identity.
 
+/// A player's name as it's now. A plugin of another bundle may call them otherwise, so the server's asked once a tick (D3140).
+pub fn name_now(vm: mut Vm, player: Ref) -> Ref {
+    let had = vm.peek_r(player, NAME)
+    if not vm.is_a(player, CRAFT_PLAYER) or vm.peek_l(player, NAMED_AT) == vm.ticks or has_left(vm, player) { return had }
+    let tick = vm.ticks
+    vm.put_l(player, NAMED_AT, tick)
+    let ok(who) = uuid_of(vm, player) else return had
+    let now = vm.host.player_name(who) else return had
+    if had != NULL {
+        if let ok(text) = vm.text(had) { if text == now { return had } }
+    }
+    let name = vm.new_text(now)
+    call_anew(mut vm, player, name)
+    return name
+}
+
+/// Has a player be called `name` here from now on. What chat shows them by stays the name they joined with, as on Paper.
+pub fn call_anew(vm: mut Vm, player: Ref, name: Ref) {
+    if vm.peek_r(player, JOINED_NAME) == NULL {
+        let joined = vm.peek_r(player, NAME)
+        vm.put_r(player, JOINED_NAME, joined)
+    }
+    vm.put_r(player, NAME, name)
+    let tick = vm.ticks
+    vm.put_l(player, NAMED_AT, tick)
+}
+
+/// The name a player joined with, whatever they're called. What they may do goes by who that is.
+pub fn name_joined(vm: mut Vm, player: Ref) -> Ref {
+    let now = name_now(mut vm, player)
+    if not vm.is_a(player, CRAFT_PLAYER) { return now }
+    let joined = vm.peek_r(player, JOINED_NAME)
+    return if joined == NULL { now } else { joined }
+}
+
 //@ org/bukkit/command/CommandSender.getName()Ljava/lang/String;
 //@ org/bukkit/OfflinePlayer.getName()Ljava/lang/String;
 //@ org/bukkit/entity/AnimalTamer.getName()Ljava/lang/String;
@@ -406,7 +473,7 @@ pub fn get_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     if class == NULL_COMMAND_SENDER {
         return vm.new_text("")
     }
-    let name = vm.peek_r(this, NAME)
+    let name = name_now(mut vm, this)
     if name != NULL or class == CRAFT_OFFLINE_PLAYER {
         return name
     }
@@ -455,7 +522,10 @@ pub fn name_component(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ org/bukkit/entity/Player.displayName()Lnet/kyori/adventure/text/Component;
 pub fn display_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let given = try vm.get_r(this, SHOWN_NAME)
-    return if given == NULL { try name_component(mut vm, this) } else { given }
+    if given != NULL { return given }
+    let joined = name_joined(mut vm, this)
+    let text = if joined == NULL { String() } else { try vm.text(joined) }
+    return component(mut vm, some(plain_component(text)))
 }
 
 //@ org/bukkit/entity/Player.displayName(Lnet/kyori/adventure/text/Component;)V
@@ -468,7 +538,7 @@ pub fn set_display_name(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
 pub fn get_display_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let given = try vm.get_r(this, SHOWN_NAME)
     if given == NULL {
-        return vm.peek_r(this, NAME)
+        return name_joined(mut vm, this)
     }
     let shown = try section_text(mut vm, given)
     let end = vm.peek_r(this, SHOWN_END)

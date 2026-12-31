@@ -9,7 +9,7 @@ import jrt.ids.{new_uuid, uuid_text}
 import jrt.net.{url_init}
 import jrt.object.{new_table, same, table_put, text_of}
 import jrt.outside.{Uuid}
-import jrt.players.{get_unique_id}
+import jrt.players.{call_anew, get_unique_id, name_now, player_ref}
 import jrt.stack.{compound, listed_tags, text_in}
 import jrt.vm.{Vm, int}
 import std.bytes.{base64, from_base64}
@@ -89,7 +89,10 @@ pub fn init_of_game(vm: mut Vm, this: Ref, profile: Ref) ! Thrown {
 pub fn profile_of(vm: mut Vm, who: Uuid) -> Ref {
     let id = new_uuid(mut vm, who.most, who.least)
     var name = NULL
-    if let n = vm.host.player_name(who) {
+    if vm.host.is_online(who) {
+        let player = player_ref(mut vm, who)
+        name = name_now(mut vm, player)
+    } else if let n = vm.host.player_name(who) {
         name = vm.new_text(n)
     }
     let o = new_profile(mut vm, id, name)
@@ -143,7 +146,8 @@ pub fn player_profile(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return o
 }
 
-/// Gives a player the profile's skin. Their name and UUID stay as they are.
+/// Gives a player the profile's name and skin. Their UUID stays the one they joined with, whatever the profile's is, as what they may do and what's saved
+/// of them goes by that (D3140).
 //@ org/bukkit/entity/Player.setPlayerProfile(Lcom/destroystokyo/paper/profile/PlayerProfile;)V
 pub fn set_player_profile(vm: mut Vm, this: Ref, profile: Ref) ! Thrown {
     try need(mut vm, profile, "The profile cannot be null")
@@ -152,6 +156,15 @@ pub fn set_player_profile(vm: mut Vm, this: Ref, profile: Ref) ! Thrown {
         return
     }
     let who = Uuid { most: vm.peek_l(this, 0), least: vm.peek_l(this, 1) }
+    let name = vm.peek_r(profile, NAME)
+    if name != NULL {
+        let wanted = try vm.text(name)
+        let had = name_now(mut vm, this)
+        if (had == NULL or (try vm.text(had)) != wanted) and why_no_name(wanted) == none {
+            vm.host.bags.call_player(who, wanted)
+            call_anew(mut vm, this, name)
+        }
+    }
     let p = find_property(vm, profile, TEXTURES)
     if p == NULL {
         vm.host.bags.set_skin(who, none)
@@ -170,6 +183,17 @@ pub fn refresh_player(vm: Vm, this: Ref) ! Thrown {
 }
 
 // Making them.
+
+// What Paper has against a player's name, or none for one that's fine, as recorded on 26.4.1 (rounds 202 and 208).
+fn why_no_name(name: String) -> String? {
+    if name.utf16_len() > 16 { return some("Name cannot be longer than 16 characters") }
+    return if name.to_bytes().any(|b| b <= 32 or b >= 127) { some("The name of the profile contains invalid characters: {name}") } else { none }
+}
+
+fn check_name(vm: mut Vm, name: Ref) ! Thrown {
+    if name == NULL { return }
+    if let why = why_no_name(try vm.text(name)) { fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, why) }
+}
 
 // Who's meant by a name or a UUID, if they're online: what isn't given is theirs, and their skin.
 fn filled(vm: mut Vm, id: Ref, name: Ref, exact: bool) -> Ref ! Thrown {
@@ -192,6 +216,7 @@ fn filled(vm: mut Vm, id: Ref, name: Ref, exact: bool) -> Ref ! Thrown {
             return o
         }
     }
+    try check_name(mut vm, name)
     return new_profile(mut vm, id, name)
 }
 
@@ -208,14 +233,25 @@ pub fn create_by_name(vm: mut Vm, name: Ref) -> Ref ! Thrown {
 }
 
 //@ org/bukkit/Bukkit.createProfile(Ljava/util/UUID;Ljava/lang/String;)Lcom/destroystokyo/paper/profile/PlayerProfile;
-//@ org/bukkit/Bukkit.createPlayerProfile(Ljava/util/UUID;Ljava/lang/String;)Lorg/bukkit/profile/PlayerProfile;
 pub fn create(vm: mut Vm, id: Ref, name: Ref) -> Ref ! Thrown {
+    return try filled(mut vm, id, name, false)
+}
+
+fn with_name(vm: mut Vm, id: Ref, name: Ref) -> Ref ! Thrown {
+    try check_name(mut vm, name)
+    return try filled(mut vm, id, name, true)
+}
+
+/// The older way looks at the name first, also where the UUID is somebody's who's on.
+//@ org/bukkit/Bukkit.createPlayerProfile(Ljava/util/UUID;Ljava/lang/String;)Lorg/bukkit/profile/PlayerProfile;
+pub fn create_older(vm: mut Vm, id: Ref, name: Ref) -> Ref ! Thrown {
+    try check_name(mut vm, name)
     return try filled(mut vm, id, name, false)
 }
 
 //@ org/bukkit/Bukkit.createProfileExact(Ljava/util/UUID;Ljava/lang/String;)Lcom/destroystokyo/paper/profile/PlayerProfile;
 pub fn create_exact(vm: mut Vm, id: Ref, name: Ref) -> Ref ! Thrown {
-    return try filled(mut vm, id, name, true)
+    return try with_name(mut vm, id, name)
 }
 
 //@ org/bukkit/Server.createProfile(Ljava/util/UUID;)Lcom/destroystokyo/paper/profile/PlayerProfile;
@@ -231,14 +267,18 @@ pub fn server_create_by_name(vm: mut Vm, _this: Ref, name: Ref) -> Ref ! Thrown 
 }
 
 //@ org/bukkit/Server.createProfile(Ljava/util/UUID;Ljava/lang/String;)Lcom/destroystokyo/paper/profile/PlayerProfile;
-//@ org/bukkit/Server.createPlayerProfile(Ljava/util/UUID;Ljava/lang/String;)Lorg/bukkit/profile/PlayerProfile;
 pub fn server_create(vm: mut Vm, _this: Ref, id: Ref, name: Ref) -> Ref ! Thrown {
     return try filled(mut vm, id, name, false)
 }
 
+//@ org/bukkit/Server.createPlayerProfile(Ljava/util/UUID;Ljava/lang/String;)Lorg/bukkit/profile/PlayerProfile;
+pub fn server_create_older(vm: mut Vm, _this: Ref, id: Ref, name: Ref) -> Ref ! Thrown {
+    return try create_older(mut vm, id, name)
+}
+
 //@ org/bukkit/Server.createProfileExact(Ljava/util/UUID;Ljava/lang/String;)Lcom/destroystokyo/paper/profile/PlayerProfile;
 pub fn server_create_exact(vm: mut Vm, _this: Ref, id: Ref, name: Ref) -> Ref ! Thrown {
-    return try filled(mut vm, id, name, true)
+    return try with_name(mut vm, id, name)
 }
 
 // What a profile says.
@@ -253,6 +293,7 @@ pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
 //@ com/destroystokyo/paper/profile/PlayerProfile.setName(Ljava/lang/String;)Ljava/lang/String;
 pub fn set_name(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
     let had = try vm.get_r(this, NAME)
+    try check_name(mut vm, name)
     vm.put_r(this, NAME, name)
     return had
 }

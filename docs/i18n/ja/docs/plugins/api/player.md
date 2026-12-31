@@ -838,7 +838,7 @@ int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | オンラインプレイヤー。 |
 
-結果: `bytes`. 文字列 value と任意の文字列 signature を含む無名の NBT コンパウンド。既定の外見なら空のコンパウンド。
+結果: `bytes`. 文字列 value と任意の文字列 signature を含む無名の NBT コンパウンド。既定の外見なら空のコンパウンド。`follows = "paper"` のプラグインがプレイヤーの表示名を変更している場合、そうしたプラグインには、参加時の名前 `joined` と、新しい名前でほかの誰もここに参加したことがなければ 1 になるバイト `free` も渡されます。
 
 ## player_set_skin
 
@@ -855,7 +855,7 @@ int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t*
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | オンラインプレイヤー。 |
-| `skin` | `bytes` | Base64 の value と任意の Base64 の signature を含む無名の NBT コンパウンド。Minecraft のテクスチャ URL を含む通常のテクスチャプロパティを使います。 |
+| `skin` | `bytes` | Base64 の value と任意の Base64 の signature を含む無名の NBT コンパウンド。Minecraft のテクスチャ URL を含む通常のテクスチャプロパティを使います。`follows = "paper"` のプラグインは、代わりに文字列 `name` だけのコンパウンドを渡して、プレイヤーの表示名を変更できます。 |
 
 成功時は 0 を返します。
 

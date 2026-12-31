@@ -838,7 +838,7 @@ int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Gracz online. |
 
-Wynik: `bytes`. Bezimienny tag złożony NBT z polem tekstowym value i opcjonalnym polem tekstowym signature lub pusty tag złożony dla domyślnego wyglądu.
+Wynik: `bytes`. Bezimienny tag złożony NBT z polem tekstowym value i opcjonalnym polem tekstowym signature lub pusty tag złożony dla domyślnego wyglądu. Jeśli wtyczka z `follows = "paper"` zmieniła nazwę, pod którą widać gracza, takie wtyczki dostają też `joined`, nazwę, z którą gracz dołączył, oraz bajt `free`, równy 1, gdy nikt inny nie był tu pod nową nazwą.
 
 ## player_set_skin
 
@@ -855,7 +855,7 @@ int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t*
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Gracz online. |
-| `skin` | `bytes` | Bezimienny tag złożony NBT z polem value w kodowaniu Base64 i opcjonalnym polem signature z podpisem, również w kodowaniu Base64. Użyj standardowej właściwości textures z adresami URL tekstur Minecrafta. |
+| `skin` | `bytes` | Bezimienny tag złożony NBT z polem value w kodowaniu Base64 i opcjonalnym polem signature z podpisem, również w kodowaniu Base64. Użyj standardowej właściwości textures z adresami URL tekstur Minecrafta. Wtyczka z `follows = "paper"` może zamiast tego podać tag złożony z samym ciągiem `name` i w ten sposób zmienić nazwę, pod którą widać gracza. |
 
 W razie powodzenia zwraca 0.
 

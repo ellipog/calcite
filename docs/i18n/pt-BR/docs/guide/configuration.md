@@ -344,6 +344,7 @@ Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no
 | Os tempos de uma fornalha ou de um suporte de poções que um plugin define pelo menu que um jogador tem aberto | Só são mostrados, até o bloco enviar os seus um tick depois | São definidos no bloco, que continua a partir daí |
 | O que os outros recebem de uma caixa de shulker, um baú, uma trouxa ou uma besta carregada que alguém segura ou veste, ou que está no chão ou em uma moldura | Tudo o que há dentro | Uma caixa vazia, uma trouxa com papel conforme o quanto está cheia e uma besta com uma flecha ou um foguete comum. Quem tem o item no inventário vê tudo |
 | O que o cliente de um jogador recebe quando a armadura ou a mão secundária muda com um menu aberto | Nada até o menu fechar | Cada mudança, um tick depois |
+| O nome com que um jogador aparece | Aquele com que entrou | Um plugin pode mudá-lo até o jogador sair. As permissões e os dados salvos continuam sendo os da própria conta |
 
 Todo o resto continua como no jogo, e em um servidor sem um plugin assim isto também continua. Para manter também estas coisas como no jogo, defina `follow-paper=false` em `calcite.properties`. O padrão é `true`. Um plugin convertido que conte com alguma delas pode então funcionar de um jeito diferente do Paper.
 

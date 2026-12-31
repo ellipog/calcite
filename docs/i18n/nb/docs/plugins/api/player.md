@@ -838,7 +838,7 @@ int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Tilkoblet spiller. |
 
-Resultat: `bytes`. Et navnløst NBT-objekt med strengen value og eventuelt strengen signature, eller et tomt objekt for standardutseendet.
+Resultat: `bytes`. Et navnløst NBT-objekt med strengen value og eventuelt strengen signature, eller et tomt objekt for standardutseendet. Har en plugin med `follows = "paper"` endret navnet spilleren vises med, får slike plugins også `joined`, navnet spilleren kom inn med, og byten `free`, som er 1 når ingen andre har vært her med det nye navnet.
 
 ## player_set_skin
 
@@ -855,7 +855,7 @@ int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t*
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Tilkoblet spiller. |
-| `skin` | `bytes` | Navnløst NBT-objekt med value og eventuelt signature i Base64. Bruk en vanlig teksturegenskap med nettadresser til Minecraft-teksturer. |
+| `skin` | `bytes` | Navnløst NBT-objekt med value og eventuelt signature i Base64. Bruk en vanlig teksturegenskap med nettadresser til Minecraft-teksturer. En plugin med `follows = "paper"` kan i stedet gi et objekt med bare strengen `name`, og endrer da navnet spilleren vises med. |
 
 Returnerer 0 når kallet lykkes.
 

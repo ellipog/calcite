@@ -838,7 +838,7 @@ int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
 
-结果： `bytes`. 未命名的 NBT 复合标签，包含字符串 value 和可选字符串 signature。默认外观对应空复合标签。
+结果： `bytes`. 未命名的 NBT 复合标签，包含字符串 value 和可选字符串 signature。默认外观对应空复合标签。如果带有 `follows = "paper"` 的插件更改了玩家显示的名称，这类插件还会得到玩家加入时的名称 `joined`，以及字节 `free`：没有其他人用新名称加入过这里时为 1。
 
 ## player_set_skin
 
@@ -855,7 +855,7 @@ int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t*
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 在线玩家。 |
-| `skin` | `bytes` | 未命名的 NBT 复合标签，包含 Base64 编码的 value 和可选的 Base64 编码的 signature。请使用包含 Minecraft 纹理网址的标准纹理属性。 |
+| `skin` | `bytes` | 未命名的 NBT 复合标签，包含 Base64 编码的 value 和可选的 Base64 编码的 signature。请使用包含 Minecraft 纹理网址的标准纹理属性。带有 `follows = "paper"` 的插件可以改为传入只含字符串 `name` 的复合标签，从而更改玩家显示的名称。 |
 
 成功时返回 0。
 

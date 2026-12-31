@@ -344,6 +344,7 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | The times of a furnace or a brewing stand that a plugin sets through the menu a player has open on it | Only shown, until the block sends its own a tick later | Set in the block, which goes on from there |
 | What others are sent of a shulker box, a chest, a bundle or a loaded crossbow that somebody holds or wears, or that lies there or hangs in a frame | All that's in it | An empty box, a bundle with paper in it, as much as it's full, and a crossbow with a plain arrow or rocket. Who has it in their inventory sees all of it |
 | What a player's client is told of armor and the off hand that change while a menu is open | Nothing until the menu closes | Each change, a tick later |
+| The name a player is shown by | The one they joined with | A plugin can change it until the player leaves. What they may do, and what's saved of them, still goes by their own account |
 
 Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
 

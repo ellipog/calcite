@@ -838,7 +838,7 @@ int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Ansluten spelare. |
 
-Resultat: `bytes`. Ett namnlöst NBT-compound med strängen `value` och valfri sträng `signature`, eller ett tomt compound för standardutseendet.
+Resultat: `bytes`. Ett namnlöst NBT-compound med strängen `value` och valfri sträng `signature`, eller ett tomt compound för standardutseendet. Har ett plugin med `follows = "paper"` ändrat namnet spelaren visas med får sådana plugins också `joined`, namnet spelaren kom in med, och byten `free`, som är 1 när ingen annan har varit här med det nya namnet.
 
 ## player_set_skin
 
@@ -855,7 +855,7 @@ int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t*
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Ansluten spelare. |
-| `skin` | `bytes` | Namnlöst NBT-compound med Base64-`value` och valfri Base64-`signature`. Använd en vanlig texturegenskap med webbadresser till Minecraft-texturer. |
+| `skin` | `bytes` | Namnlöst NBT-compound med Base64-`value` och valfri Base64-`signature`. Använd en vanlig texturegenskap med webbadresser till Minecraft-texturer. Ett plugin med `follows = "paper"` kan i stället ge ett compound med bara strängen `name`, och ändrar då namnet spelaren visas med. |
 
 Returnerar 0 vid framgång.
 

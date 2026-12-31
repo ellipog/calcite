@@ -344,6 +344,7 @@ En plugin som gjorts av en Java-plugin för Paper har `follows = "paper"` i sin 
 | Tiderna för en ugn eller ett brygdställ som ett plugin sätter genom menyn en spelare har öppen | Visas bara, tills blocket skickar sina egna en tick senare | Sätts i blocket, som fortsätter därifrån |
 | Vad andra får om en shulkerlåda, en kista, en bunt eller ett laddat armborst som någon håller eller bär, eller som ligger på marken eller hänger i en ram | Allt som finns i den | En tom låda, en bunt med papper efter hur full den är och ett armborst med en vanlig pil eller raket. Den som har föremålet i inventariet ser allt |
 | Vad en spelares klient får veta när rustningen eller den andra handen ändras medan en meny är öppen | Ingenting förrän menyn stängs | Varje ändring, en tick senare |
+| Namnet en spelare visas med | Det som spelaren kom in med | Ett plugin kan ändra det tills spelaren går. Rättigheter och sparade data hör fortfarande till spelarens eget konto |
 
 Allt annat är som i spelet, och på en server utan en sådan plugin är det här det också. Sätt `follow-paper=false` i `calcite.properties` för att behålla även det här som i spelet. Standard är `true`. En konverterad plugin som räknar med något av det kan då bete sig annorlunda än på Paper.
 

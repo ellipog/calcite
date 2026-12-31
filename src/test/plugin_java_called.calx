@@ -1,0 +1,370 @@
+/// A plugin made for Paper that calls a player otherwise, as those for nicknames do (D3140), against Paper 26.4.1 as recorded in round 202: who's found by
+/// which name, what's shown, what the clients get, and that nobody gets another's rights, scores or data by a name or a profile.
+module test.plugin_java_called
+
+import auth.profile.{GameProfile}
+import protocol.chat.{LastSeenUpdate, ServerboundChat}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPlayerLoaded}
+import protocol.state.{State}
+import std.bytes.{hex}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const NAMES: str = #"
+field Player bob
+field List names
+field Inventory menu
+field Objective points
+enable
+  names = Arrays.asList("abcdefghijklmnop", "abcdefghijklmnopq", "Bob Builder", "§cRed", "Bjørn", "a.b-c", "", "x")
+  menu = Bukkit.createInventory(null, 27, "Menu")
+  points = getServer().getScoreboardManager().getMainScoreboard().registerNewObjective("points", "dummy", "Points")
+on PlayerJoinEvent
+  if e.getPlayer().getName().equals("Bob")
+    bob = e.getPlayer()
+  end
+command says
+  log bob.getUniqueId(), "name", bob.getName(), "display", bob.getDisplayName(), "list", bob.getPlayerListName(), "profile", bob.getPlayerProfile().getName(), "of", bob.getPlayerProfile().getId()
+command rights
+  log "op", bob.isOp(), "may", bob.hasPermission("minecraft.command.gamerule"), "listed", bob.isWhitelisted(), "banned", bob.isBanned(), "points", points.getScore(bob).isScoreSet(), points.getScore(bob).getScore()
+command called
+  UUID id = Bukkit.getOfflinePlayer(Arrays.asList(args).get(1) as String).getUniqueId()
+  bob.setPlayerProfile(Bukkit.createProfileExact(id, Arrays.asList(args).get(0) as String))
+  log bob.getUniqueId(), "name", bob.getName(), "display", bob.getDisplayName(), "list", bob.getPlayerListName(), "profile", bob.getPlayerProfile().getName(), "of", bob.getPlayerProfile().getId()
+command odd
+  bob.setPlayerProfile(Bukkit.createProfileExact(bob.getUniqueId(), names.get(Integer.parseInt(Arrays.asList(args).get(0) as String)) as String))
+command refuses
+  String n = names.get(Integer.parseInt(Arrays.asList(args).get(0) as String)) as String
+  Bukkit.createProfile(n)
+  Bukkit.createPlayerProfile(UUID.randomUUID(), n)
+  bob.getPlayerProfile().setName(n)
+  log "made", Bukkit.createProfile(bob.getUniqueId(), n).getName()
+command who
+  String n = Arrays.asList(args).get(0) as String
+  Player exact = Bukkit.getPlayerExact(n)
+  if Objects.nonNull(exact)
+    log "exact", exact.getUniqueId()
+  else
+    log "exact nobody"
+  end
+  Player any = Bukkit.getPlayer(n)
+  if Objects.nonNull(any)
+    log "any", any.getUniqueId()
+  else
+    log "any nobody"
+  end
+  log "offline", Bukkit.getOfflinePlayer(n).getUniqueId()
+command makesop
+  bob.setOp(Boolean.parseBoolean(Arrays.asList(args).get(0) as String))
+command menu
+  bob.openInventory(menu)
+command open
+  log bob.getOpenInventory().getType()
+"#
+
+// One of another bundle, which has objects of its own for the players.
+const BESIDE: str = #"
+command beside
+  Player p = Bukkit.getPlayer(UUID.fromString(Arrays.asList(args).get(0) as String))
+  log p.getName(), "display", p.getDisplayName()
+"#
+
+// What Bob's own client gets on Paper as their name changes, in its order.
+const OWN_PACKETS: str = "player_info_remove player_info_update respawn player_abilities player_position entity_event initialize_border set_default_spawn_position game_event game_event game_event game_event container_set_content container_set_slot update_attributes set_entity_data set_held_slot entity_event game_event set_experience set_health"
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+    bob: usize = 0
+    cid: usize = 0
+    // What the server wrote.
+    lines: List<String> = []
+}
+
+fn id_of(name: str) -> String { return GameProfile.offline(String(name)).id.to_string() }
+
+impl Scene {
+    // What the two plugins logged since, with each UUID as the player it's of.
+    fn heard(mut self) -> List<String> {
+        self.s.listen()
+        var out = List<String>()
+        for l in self.s.log {
+            if not l.starts_with("[names] ") and not l.starts_with("[beside] ") { continue }
+            var line = l.trim_prefix("[names] ").trim_prefix("[beside] ").replace("CraftPlayer", "")
+            for name in ["Ann", "Bob", "Cid", "Zed"] { line = line.replace(id_of(name), "<{name}>") }
+            out.push(line.copy())
+        }
+        self.s.log.clear()
+        return out
+    }
+
+    fn says(mut self, line: String) -> List<String> {
+        _ = self.heard()
+        self.s.rig.console(line)
+        self.s.rig.tick_n(2)
+        return self.heard()
+    }
+
+    fn wants(mut self, line: String, wanted: List<str>) {
+        let got = self.says(line)
+        self.s.want(got == wanted.map(|w| String(w)), "/{line} gave {got}, not {wanted}")
+    }
+
+    fn answers(mut self, line: String, wanted: String) {
+        let got = answer_fast(mut self.s.rig, line).trim_end()
+        self.s.want(got == wanted, "/{line} answered {got}, not {wanted}")
+    }
+
+    fn comes(mut self, name: str) -> usize {
+        let at = self.s.join(name)
+        self.s.rig.accept_pending(at)
+        self.s.rig.send(at, packet(ServerboundPlayerLoaded {}, State.Play))
+        self.s.rig.console("gamemode survival {name}")
+        self.s.rig.tick_n(3)
+        return at
+    }
+
+    fn respawns(mut self) {
+        self.s.rig.tick_n(2)
+        self.s.rig.send(self.bob, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        self.s.rig.tick_n(3)
+        self.s.rig.accept_pending(self.bob)
+        self.s.rig.send(self.bob, packet(ServerboundPlayerLoaded {}, State.Play))
+        self.s.rig.tick_n(2)
+    }
+
+    fn has(mut self, name: str, item: str) -> i32 {
+        let answer = answer_fast(mut self.s.rig, "execute if items entity {id_of(name)} container.* {item}")
+        let (_, n) = answer.trim_end().split_once("Count: ") else return 0
+        return i32.parse(n) ?? 0
+    }
+
+    // The server has written `part`, which is what `why` says.
+    fn wrote(mut self, part: str, why: str) {
+        self.s.listen()
+        for e in self.s.rig.server.take_logs() { self.lines.push(e.message.copy()) }
+        let there = self.lines.any(|l| l.contains(part))
+        self.s.want(there, "{why}: the log has no {part}")
+        self.lines.clear()
+    }
+
+    // Bob is called Zed.
+    fn as_zed(mut self) {
+        self.wants("who Zed", ["exact nobody", "any nobody", "offline <Zed>"])
+        _ = self.s.sent(self.ann)
+        _ = self.s.sent(self.bob)
+        self.wants("called Zed Bob", ["<Bob> name Zed display Bob list Zed profile Zed of <Bob>"])
+        let seen = self.s.sent(self.ann).map(|p| p.0.copy()).filter(|n| ["remove_entities", "player_info_remove", "player_info_update", "add_entity"].any(|w| w == n)).join(" ")
+        self.s.want(seen == "remove_entities player_info_remove player_info_update add_entity", "Ann's client gets {seen}")
+        let mine = self.s.sent(self.bob).map(|p| p.0.copy())
+        let from = mine.position(|n| n == "player_info_remove") ?? 0
+        let got = mine[from..].filter(|n| n != "set_time" and n != "system_chat").join(" ")
+        self.s.want(got.starts_with(OWN_PACKETS), "Bob's client gets {got}, not {OWN_PACKETS}")
+        self.wants("says", ["<Bob> name Zed display Bob list Zed profile Zed of <Bob>"])
+        self.wants("beside {id_of("Bob")}", ["Zed display Bob"])
+        self.wants("who Bob", ["exact <Bob>", "any <Bob>", "offline <Bob>"])
+        self.wants("who Zed", ["exact nobody", "any <Bob>", "offline <Zed>"])
+        self.answers("tell Zed hi", "No player was found")
+        self.answers("give Zed dirt 1", "No player was found")
+        self.answers("give Bob dirt 1", "Gave 1 [Dirt] to Zed")
+        self.answers("execute if entity @a[name=Zed]", "Test passed. Count: 1")
+        self.answers("execute if entity @a[name=Bob]", "Test failed")
+        self.answers("scoreboard players get Bob points", "Can't get value of points for Zed; none is set")
+        self.answers("list", "There are 2 of a max of 20 players online: Ann, Zed")
+        self.answers("team list red", "Team [red] has 1 member(s): Bob")
+        self.wants("rights", ["op false may false listed false banned false points false 0"])
+        self.s.rig.send(self.bob, packet(ServerboundChat { message: "hello", time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+        self.s.rig.tick_n(3)
+        self.wrote("<Bob> hello", "in chat they're still Bob")
+        _ = self.s.run(self.bob, "me waves")
+        self.wrote("* Zed waves", "/me shows Zed")
+    }
+
+    // Once they've come back from a death they're found by it as well.
+    fn as_zed_after_a_death(mut self) {
+        self.answers("kill @a[name=Zed]", "Killed Zed")
+        self.wrote("Zed was killed", "Zed dies")
+        self.respawns()
+        self.wants("who Zed", ["exact <Bob>", "any <Bob>", "offline <Bob>"])
+        self.wants("who Bob", ["exact <Bob>", "any <Bob>", "offline <Bob>"])
+        self.answers("give Zed dirt 1", "Gave 1 [Dirt] to Zed")
+        // Rights go by who they are.
+        self.answers("op Zed", "Made Zed a server operator")
+        self.wants("rights", ["op false may false listed false banned false points false 0"])
+        self.answers("deop Zed", "Made Zed no longer a server operator")
+        self.answers("op Bob", "Made Bob a server operator")
+        self.wants("rights", ["op true may true listed false banned false points false 0"])
+        self.answers("deop Bob", "Made Bob no longer a server operator")
+        self.wants("makesop true", [])
+        self.wants("rights", ["op true may true listed false banned false points false 0"])
+        self.wants("makesop false", [])
+        self.s.rig.console("whitelist add Zed")
+        self.wants("rights", ["op false may false listed false banned false points false 0"])
+        self.s.rig.console("whitelist remove Zed")
+        self.s.rig.console("clear Bob")
+        self.s.rig.console("give Bob stone 5")
+        // Nothing's left of it but what's said as they come back.
+        self.s.rig.console("kick Bob")
+        self.s.rig.tick_n(5)
+        self.wrote("Zed left the game", "Zed leaves")
+        self.bob = self.comes("Bob")
+        self.wrote("[R] Bob (formerly known as Zed) joined the game", "Bob comes back, once known as Zed")
+        self.wants("says", ["<Bob> name Bob display Bob list Bob profile Bob of <Bob>"])
+        self.wants("rights", ["op false may false listed false banned false points true 3"])
+        self.wants("beside {id_of("Bob")}", ["Bob display Bob"])
+        let has = self.has("Bob", "stone")
+        self.s.want(has == 5, "Bob has {has} of their 5 stone")
+    }
+
+    // Whether the player `at` was sent `text` in chat since.
+    fn reads(mut self, at: usize, text: str) -> bool {
+        return self.s.sent(at).any(|p| p.0.ends_with("_chat") and hex(p.1).contains(hex(text.to_bytes())))
+    }
+
+    // Whom /give, /tell, /op and /kick reach by Ann's name while Bob is called so, on Paper Bob after a death of theirs, and here always Ann.
+    fn reaches_the_real_ann(mut self, moment: str) {
+        self.wants("who Ann", ["exact <Ann>", "any <Ann>", "offline <Ann>"])
+        for name in ["Ann", "Bob"] { self.s.rig.console("clear {name} dirt") }
+        self.answers("give Ann dirt 1", "Gave 1 [Dirt] to Ann")
+        let (hers, his) = (self.has("Ann", "dirt"), self.has("Bob", "dirt"))
+        self.s.want(hers == 1 and his == 0, "{moment}, /give Ann gives the real one {hers} and Bob {his}")
+        _ = self.s.sent(self.ann)
+        _ = self.s.sent(self.bob)
+        self.s.rig.console("tell Ann psst")
+        self.s.rig.tick_n(2)
+        let (hers_at, bobs_at) = (self.ann, self.bob)
+        let (to_ann, to_bob) = (self.reads(hers_at, "psst"), self.reads(bobs_at, "psst"))
+        self.s.want(to_ann and not to_bob, "{moment}, /tell Ann reaches the real one {to_ann} and Bob {to_bob}")
+        self.answers("deop Ann", "Made Ann no longer a server operator")
+        self.answers("op Ann", "Made Ann a server operator")
+        self.wants("rights", ["op false may false listed false banned false points true 3"])
+        _ = self.s.run(self.bob, "gamerule minecraft:keep_inventory true")
+        self.answers("gamerule minecraft:keep_inventory", "Game rule keep_inventory is currently set to false")
+    }
+
+    fn as_ann(mut self) {
+        self.wants("called Ann Bob", ["<Bob> name Ann display Bob list Ann profile Ann of <Bob>"])
+        self.reaches_the_real_ann("before a death")
+        self.answers("scoreboard players get Ann points", "Can't get value of points for Ann; none is set")
+        self.s.rig.console("kill {id_of("Bob")}")
+        self.respawns()
+        self.reaches_the_real_ann("after a death")
+        self.s.rig.console("kick Ann")
+        self.s.rig.tick_n(5)
+        self.answers("list uuids", "There are 1 of a max of 20 players online: Ann ({id_of("Bob")})")
+        // She has been here, so her name doesn't lead to Bob now either.
+        self.wants("who Ann", ["exact nobody", "any nobody", "offline <Ann>"])
+        self.ann = self.comes("Ann")
+        self.wants("who Ann", ["exact <Ann>", "any <Ann>", "offline <Ann>"])
+        self.wants("called Bob Bob", ["<Bob> name Bob display Bob list Bob profile Bob of <Bob>"])
+    }
+
+    // Bob gets the profile of an operator: one who isn't on, who comes meanwhile, and one who's on. On Paper that gives them the rights.
+    fn with_the_uuid_of_an_operator(mut self) {
+        let none_of_it: List<str> = ["op false may false listed false banned false points true 3"]
+        self.wants("called Bob Cid", ["<Bob> name Bob display Bob list Bob profile Bob of <Bob>"])
+        self.wants("rights", none_of_it.copy())
+        _ = self.s.run(self.bob, "gamerule minecraft:keep_inventory true")
+        self.answers("gamerule minecraft:keep_inventory", "Game rule keep_inventory is currently set to false")
+        self.wants("called Cid Cid", ["<Bob> name Cid display Bob list Cid profile Cid of <Bob>"])
+        self.s.rig.console("kill {id_of("Bob")}")
+        self.respawns()
+        self.wants("rights", none_of_it.copy())
+        // Cid was here, so their name doesn't lead to Bob while they're away.
+        self.wants("who Cid", ["exact nobody", "any nobody", "offline <Cid>"])
+        self.answers("give Cid dirt 1", "No player was found")
+        self.cid = self.comes("Cid")
+        self.wants("who Cid", ["exact <Cid>", "any <Cid>", "offline <Cid>"])
+        self.wants("rights", none_of_it.copy())
+        self.s.rig.console("whitelist add Cid")
+        self.wants("rights", none_of_it.copy())
+        self.s.rig.console("whitelist remove Cid")
+        self.s.rig.console("ban Cid")
+        self.s.rig.tick_n(5)
+        self.wants("rights", none_of_it.copy())
+        self.answers("list uuids", "There are 2 of a max of 20 players online: Ann ({id_of("Ann")}), Cid ({id_of("Bob")})")
+        self.s.rig.console("pardon Cid")
+        self.wants("called Zed Ann", ["<Bob> name Zed display Bob list Zed profile Zed of <Bob>"])
+        // Zed is nobody else, so the scoreboard goes by that name now, as on Paper.
+        self.wants("rights", ["op false may false listed false banned false points false 0"])
+        // What's saved is their own.
+        self.s.rig.console("clear Bob")
+        self.s.rig.console("give Bob gravel 6")
+        self.s.rig.console("kick Bob")
+        self.s.rig.tick_n(5)
+        self.bob = self.comes("Bob")
+        self.cid = self.comes("Cid")
+        let (his, theirs) = (self.has("Bob", "gravel"), self.has("Cid", "diamond"))
+        self.s.want(his == 6 and theirs == 7, "Bob comes back with {his} of 6 gravel and Cid with {theirs} of 7 diamonds")
+    }
+
+    fn odd_names(mut self) {
+        self.wants("odd 0", [])
+        self.wants("says", ["<Bob> name abcdefghijklmnop display Bob list abcdefghijklmnop profile abcdefghijklmnop of <Bob>"])
+        self.wants("odd 1", ["threw java.lang.IllegalArgumentException: Name cannot be longer than 16 characters"])
+        self.wants("odd 2", ["threw java.lang.IllegalArgumentException: The name of the profile contains invalid characters: Bob Builder"])
+        self.wants("odd 3", ["threw java.lang.IllegalArgumentException: The name of the profile contains invalid characters: §cRed"])
+        self.wants("odd 4", ["threw java.lang.IllegalArgumentException: The name of the profile contains invalid characters: Bjørn"])
+        self.wants("says", ["<Bob> name abcdefghijklmnop display Bob list abcdefghijklmnop profile abcdefghijklmnop of <Bob>"])
+        // The other calls that take a name refuse the same ones, but not for the UUID of somebody who's on: they have their own name (round 208).
+        for (n, why) in [(1, "Name cannot be longer than 16 characters"), (2, "The name of the profile contains invalid characters: Bob Builder"), (4, "The name of the profile contains invalid characters: Bjørn")] {
+            let got = self.says("refuses {n}")
+            let refused = "threw java.lang.IllegalArgumentException: {why}"
+            self.s.want(got == [refused.copy(), refused.copy(), refused.copy(), String("made abcdefghijklmnop")], "name {n} in the other calls: {got}")
+        }
+        self.wants("refuses 6", ["made abcdefghijklmnop"])
+        self.wants("odd 5", [])
+        self.wants("says", ["<Bob> name a.b-c display Bob list a.b-c profile a.b-c of <Bob>"])
+        self.wants("odd 6", [])
+        self.wants("says", ["<Bob> name  display Bob list  profile  of <Bob>"])
+        // Nothing of theirs is kept under an empty name.
+        self.wants("rights", ["op false may false listed false banned false points true 3"])
+        self.wants("odd 7", [])
+        self.wants("says", ["<Bob> name x display Bob list x profile x of <Bob>"])
+        // A menu stays open through it.
+        self.wants("menu", [])
+        self.wants("called Bob Bob", ["<Bob> name Bob display Bob list Bob profile Bob of <Bob>"])
+        self.wants("open", ["CHEST"])
+        self.wants("rights", ["op false may false listed false banned false points true 3"])
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    for (name, code) in [("Names", NAMES), ("Beside", BESIDE)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, code))!
+        let report = convert(calx, [jar], join(folder, "{name}.calcite"))
+        assert(not report.contains("aren't there"), report)
+    }
+    var h = Scene { s: Server.start(dir.copy(), plugins: 2, saves: true) }
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:show_advancement_messages false", "forceload add 0 0"] { h.s.rig.console(l) }
+    h.ann = h.comes("Ann")
+    h.bob = h.comes("Bob")
+    h.cid = h.comes("Cid")
+    for l in ["op Ann", "op Cid", "give Cid diamond 7", "team add red", "team modify red prefix \"[R] \"", "team join red Bob", "scoreboard players set Bob points 3"] { h.s.rig.console(l) }
+    h.s.rig.tick_n(2)
+    h.s.rig.console("kick Cid")
+    h.s.rig.tick_n(5)
+    h.as_zed()
+    h.as_zed_after_a_death()
+    h.as_ann()
+    h.with_the_uuid_of_an_operator()
+    h.odd_names()
+    h.s.stop()
+    for w in h.s.wrong { println(w) }
+    assert(h.s.wrong.is_empty() and h.s.faults.is_empty(), "{h.s.wrong.len()} aren't as they should be:\n{h.s.wrong.join("\n")}\nfaults: {h.s.faults}")
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -838,7 +838,7 @@ int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Online player. |
 
-Result: `bytes`. An unnamed NBT compound with string value and optional string signature, or an empty compound for the default appearance.
+Result: `bytes`. An unnamed NBT compound with string value and optional string signature, or an empty compound for the default appearance. Where a plugin with `follows = "paper"` has changed the name the player is shown by, such plugins also get `joined`, the name they joined with, and the byte `free`, 1 if nobody else has been here with the new one.
 
 ## player_set_skin
 
@@ -855,7 +855,7 @@ int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t*
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Online player. |
-| `skin` | `bytes` | Unnamed NBT compound with Base64 value and optional Base64 signature. Use a normal textures property with Minecraft texture URLs. |
+| `skin` | `bytes` | Unnamed NBT compound with Base64 value and optional Base64 signature. Use a normal textures property with Minecraft texture URLs. A plugin with `follows = "paper"` can give a compound with only the string `name` instead, which changes the name the player is shown by. |
 
 Returns 0 on success.
 
