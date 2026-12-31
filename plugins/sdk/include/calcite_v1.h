@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 180u
-#define CALCITE_V1_ABI_VERSION 0x100b4u
+#define CALCITE_V1_ABI_MINOR 181u
+#define CALCITE_V1_ABI_VERSION 0x100b5u
 #define CALCITE_V1_FN_COUNT 614u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -4411,7 +4411,11 @@ CALCITE_V1_IMPORT("connection_clicks_by_item") int32_t calcite_v1_connection_cli
  * again. Where a use passes, the next has its turn. They count as the same click in the same tick
  * or the next, with nothing between but swings, answers to keep-alives and pings, chunk batch
  * receipts and, before a `use_item`, one `move_player_pos_rot` to where the player is, or to
- * anywhere while they ride something, with its `client_tick_end`. A use a plugin cancelled doesn't
+ * anywhere while they ride something, with its `client_tick_end`. Behind a use on a block or an
+ * entity they count for 10 ticks if not even a swing came between, as a packet the line lost is
+ * sent again later. That's only for a plugin built for API 1.179 or newer, whatever its
+ * `plugin.toml` declares. If you leave out a swing, send a `client_tick_end` in its place, as the
+ * swing is what says that the client's own game took the click. A use a plugin cancelled doesn't
  * count as taken. Off until set, and kept until set again or the connection closes. Returns
  * `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with
  * `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider

@@ -29,13 +29,13 @@ Minecraft 服务器只接受与自己版本相同的玩家。装上能在不同�
 
 ### 1.19.2 及更早版本的聊天 {#chat-for-1192-and-older}
 
-在 `online-mode=true` 下，1.19.2 及更早版本的玩家可以加入和游玩，但不能聊天，因为他们的游戏无法按 26.4 要求的方式为消息签名。要让他们聊天，请在 `server.properties` 中设置下面这一项并重启：
+在 `online-mode=true` 下，1.19.2 及更早版本的玩家可以加入和游玩，但不能聊天，因为他们的游戏无法按 26.4 要求的方式为消息签名。要让他们聊天，请在 `calcite.properties` 中设置下面这一项并重启：
 
 ```properties
-enforce-secure-profile=false
+unsigned-chat-for-older-versions=true
 ```
 
-账号仍会通过 Mojang 验证。旧版本玩家的消息没有签名，因此无法向 Mojang 举报。
+其他玩家的消息仍会签名。旧版本玩家的消息没有签名，因此无法向 Mojang 举报，也不能在游戏的社交界面中隐藏。任何人都可以用旧版本加入，因此开启后，是否签名由玩家自己决定。详见[未签名的聊天](configuration.md#unsigned-chat)。
 
 ### 旧版本玩家看到什么 {#what-players-on-older-versions-see}
 
