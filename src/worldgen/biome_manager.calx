@@ -8,7 +8,7 @@ import std.hash.{sha256}
 import std.hint.{unlikely}
 import std.memory.{uninit}
 import world.biome_palette.{BiomeContainer}
-import worldgen.biome_source.{BiomeSource, ClimateRun, ClimateSampler}
+import worldgen.biome_source.{BiomeSource, ClimateRun, ClimateSampler, RUN_COLUMNS}
 import worldgen.interval.{Thrown}
 import worldgen.sampler.{Context, Program, SharedQuart2D}
 
@@ -957,6 +957,38 @@ impl SourceBiomes {
         return try self.source.biome_at_cached(p, mut self.uncached, self.climate, qx, qy, qz, mut self.last, mut self.c2d_key, mut self.c2d_q, mut self.c2d_ok)
     }
 
+    /// `at` of each of `quarts`, in order, -1 where it threw. Where they fill a flat area, as a map's
+    /// preview does, their climate is sampled in runs, and each looked up in its turn all the same, as
+    /// the source's search starts from the entry it found last.
+    pub fn at_each(mut self, p: Program, quarts: List<(i32, i32, i32)>) -> List<i32> {
+        var area = if self.samples_runs(p) { QuartRuns.over(quarts) } else { none }
+        var out = List<i32>()
+        out.reserve(quarts.len())
+        for (qx, qy, qz) in quarts {
+            var ran: (usize, i32, usize)? = none
+            if let a = mut area {
+                match a.place(mut self, p, qx, qy, qz) {
+                    ok(at) => ran = some(at),
+                    err(_) => {},
+                }
+            }
+            if let (run, column, height) = ran {
+                out.push(match self.at_run(area!.runs[run], column, height) {
+                    ok(n) => n,
+                    err(_) => -1,
+                })
+                continue
+            }
+            // One whose run threw is sampled alone from here on, as are the rest, each to throw as it does.
+            area = none
+            out.push(match self.at(p, qx, qy, qz) {
+                ok(n) => n,
+                err(_) => -1,
+            })
+        }
+        return out
+    }
+
     /// Whether any quart `qy in low..=high` at `(qx, qz)` has a biome in `allowed`,
     /// preserving exact `last` state and short-circuit order.
     pub fn valid_in_range(mut self, p: Program, qx: i32, low: i32, high: i32, qz: i32, allowed: List<i32>) -> bool ! Thrown {
@@ -989,6 +1021,60 @@ impl SourceBiomes {
     /// `i` of its line.
     pub fn at_run(mut self, run: ClimateRun, i: i32, height: usize) -> i32 ! Thrown {
         return try self.source.biome_in_run(run, i, height, mut self.last)
+    }
+}
+
+// The most heights an area's quarts may have for their climate to be sampled in runs.
+const MOST_RUN_HEIGHTS: i32 = 4
+
+// The climate of a flat area of quarts, sampled a run along x at a time as each is first asked for.
+struct QuartRuns {
+    low_x: i32
+    low_y: i32
+    low_z: i32
+    high_x: i32
+    heights: i32
+    // How many runs make a line, and where each line's are in `runs`, -1 till it's sampled.
+    across: i32
+    at: List<i32>
+    runs: List<ClimateRun>
+}
+
+impl QuartRuns {
+    // The runs over `quarts`, none sampled yet; none where they're too few, too spread out or too
+    // many heights for runs to be worth it.
+    fn over(quarts: List<(i32, i32, i32)>) -> QuartRuns? {
+        if quarts.len() < 64 { return none }
+        var (low_x, low_y, low_z) = quarts[0]
+        var (high_x, high_y, high_z) = quarts[0]
+        for (qx, qy, qz) in quarts {
+            low_x = low_x.min(qx)
+            low_y = low_y.min(qy)
+            low_z = low_z.min(qz)
+            high_x = high_x.max(qx)
+            high_y = high_y.max(qy)
+            high_z = high_z.max(qz)
+        }
+        let wide = i64(high_x) - i64(low_x) + 1
+        let deep = i64(high_z) - i64(low_z) + 1
+        if i64(high_y) - i64(low_y) >= i64(MOST_RUN_HEIGHTS) or wide * deep > i64.wrap(quarts.len()) * 2 { return none }
+        let across = (i32.wrap(wide) + RUN_COLUMNS - 1) / RUN_COLUMNS
+        return some(QuartRuns { low_x: low_x, low_y: low_y, low_z: low_z, high_x: high_x, heights: high_y - low_y + 1, across: across, at: [-1; usize.wrap(across * i32.wrap(deep))], runs: List<ClimateRun>() })
+    }
+
+    // The run that has the quart, sampled now if it isn't yet, and the quart's column and height in it.
+    fn place(mut self, biomes: mut SourceBiomes, p: Program, qx: i32, qy: i32, qz: i32) -> (usize, i32, usize) ! Thrown {
+        let x = qx - self.low_x
+        let k = usize.wrap((qz - self.low_z) * self.across + x / RUN_COLUMNS)
+        if self.at[k] < 0 {
+            let first = x / RUN_COLUMNS * RUN_COLUMNS
+            let count = RUN_COLUMNS.min(self.high_x - self.low_x + 1 - first)
+            var run = ClimateRun.new(usize.wrap(self.heights))
+            try biomes.sample_run(p, mut run, first, count, true, (self.low_x + first) << 2, self.low_y << 2, qz << 2, 4, 4)
+            self.at[k] = i32.wrap(self.runs.len())
+            self.runs.push(run)
+        }
+        return (usize.wrap(self.at[k]), x, usize.wrap(qy - self.low_y))
     }
 }
 
