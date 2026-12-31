@@ -240,6 +240,8 @@ Nycklar som en post inte har får sina standardvärden, och nycklar som värden 
 
 Skadetyper från insticksprogram kommer efter typerna från de valda paketen. Ett paket kan ta med `frost:chill` i `data/minecraft/tags/damage_type/is_freezing.json`. Taggen och den registrerade definitionen används från första träffen. Ett paket och ett insticksprogram kan inte definiera samma typ.
 
+När föremål staplas eller måste matcha exakt jämför servern ett insticksprograms datakomponenter utifrån de lagrade NBT-värdena. Ett insticksprogram kan till exempel skilja mellan `"red"` och `"#FF5555"` i ett fält som heter `color`. I `minecraft:custom_name` räknas båda fortfarande som samma textfärg.
+
 Ett block vars definition har `container` är också bara nåbart av en annan plugins live-instans när definitionen har `container_shared: 1b`; utan den ger anropen `not_found` och blockets instans tillfrågas inte, medan trattar, utmatare och tillverkare fortfarande når det.
 
 Ett block vars definition har `storage: 1b` låter andra plugins instanser nå dess resurslager med `live_storage_read` och `live_storage_move` och en `StorageKind`: föremål, vätska eller energi. Dess instans svarar på `storage_read` och `storage_move`, och svarar ingenting för typer den inte stöder. Utan `storage` ger sådana anrop `not_found`, och blockets instans tillfrågas inte. Det platsbaserade gränssnittet `container` är fortfarande separat, för trattar och inventarier. Ett plugin på anroparens sida kan använda de typade lagren i [`calcite.transfer`](live-instance.md#containers-and-stacks).
