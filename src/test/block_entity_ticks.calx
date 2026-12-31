@@ -36,6 +36,7 @@ import world.world_causes.{CAUSE_SPREAD, cause_bit}
 import world.block_entity_ticks.{HOPPER_TICKER}
 import world.block_level.{MovingPiston, Openers, SHULKER_OPENED, SHULKER_OPENING, SHULKER_CLOSING, SHULKER_CLOSED}
 import world.item_entity.{ItemEntity}
+import world.minecart.{Minecart}
 import world.light.{LightStates, SkySources}
 import world.loot.{Loot}
 import world.level_queue.{PluginBlock, QueueEntry}
@@ -4479,6 +4480,85 @@ fn refused_edge_reads(f: Facts, eager: bool) {
     assert(read == beside, "refused beside, profile {eager}, got {read}, wanted {beside}")
 }
 
+// A hopper minecart with something in every slot, under containers it has no room for anything
+// from. `cart_pull_refused` leaves what the ordinary pull does: the chunks read last
+// and the stacks. It leaves alone what it can't tell, and what fits.
+fn refused_cart_reads(f: Facts) {
+    let chest = with(f, named(f, "chest"), "facing", "south")
+    let north = with(f, named(f, "chest"), "facing", "north")
+    let (right, left) = (with(f, chest, "type", "right"), with(f, chest, "type", "left"))
+    let none_in = List<Tag>()
+    let one: List<Tag> = [hopper_slot(3, "minecraft:dirt", 1)]
+    let two: List<Tag> = [hopper_slot(0, "minecraft:dirt", 2), hopper_slot(1, "minecraft:oak_log", 1), hopper_slot(4, "minecraft:dirt", 2)]
+    let sand: List<Tag> = [hopper_slot(0, "minecraft:sand", 1)]
+    let fits: List<Tag> = [hopper_slot(0, "minecraft:dirt", 2), hopper_slot(1, "minecraft:stone", 2)]
+    var predicate = JavaHashMap<String, Tag>()
+    predicate.insert(String("minecraft:can_break"), Tag.Compound(JavaHashMap<String, Tag>()))
+    var breaker = JavaHashMap<String, Tag>()
+    breaker.insert(String("Slot"), Tag.Byte(0i8))
+    breaker.insert(String("id"), Tag.Str(String("minecraft:dirt")))
+    breaker.insert(String("count"), Tag.Int(1))
+    breaker.insert(String("components"), Tag.Compound(predicate))
+    let marked: List<Tag> = [Tag.Compound(breaker)]
+    let backwards: List<Tag> = [hopper_slot(4, "minecraft:dirt", 1), hopper_slot(0, "minecraft:dirt", 1)]
+    // The container over the cart, the other half's place and state, what each holds, and whether
+    // the cart's pull is refused in place.
+    let cases: List<(str, u32, i32, u32, List<Tag>, List<Tag>, bool)> = [
+        ("barrel, one", named(f, "barrel"), 0, 0u32, one.copy(), none_in.copy(), true),
+        ("barrel, more", named(f, "barrel"), 0, 0u32, two.copy(), none_in.copy(), true),
+        ("barrel, a stack the cart's is full of", named(f, "barrel"), 0, 0u32, sand.copy(), none_in.copy(), true),
+        ("dropper", named(f, "dropper"), 0, 0u32, two.copy(), none_in.copy(), true),
+        ("hopper", named(f, "hopper"), 0, 0u32, two.copy(), none_in.copy(), true),
+        ("single chest", chest, 0, 0u32, two.copy(), none_in.copy(), true),
+        ("double chest", right, 1, left, one.copy(), two.copy(), true),
+        ("double chest, other half first", with(f, north, "type", "left"), 1, with(f, north, "type", "right"), two.copy(), one.copy(), true),
+        ("double chest, one half empty", right, 1, left, two.copy(), none_in.copy(), true),
+        ("two right halves", right, 1, right, two.copy(), fits.copy(), true),
+        ("barrel, one that fits", named(f, "barrel"), 0, 0u32, fits.copy(), none_in.copy(), false),
+        ("double chest, one that fits in the other half", right, 1, left, two.copy(), fits.copy(), false),
+        ("furnace", named(f, "furnace"), 0, 0u32, one.copy(), none_in.copy(), false),
+        ("adventure predicate", named(f, "barrel"), 0, 0u32, marked, none_in.copy(), false),
+        ("slots out of order", named(f, "barrel"), 0, 0u32, backwards, none_in.copy(), false),
+    ]
+    for (name, state, beside, other, held, held_beside, refused) in cases {
+        for x in [4, 15] {
+            var asked = List<String>()
+            for in_place in [true, false] {
+                var level = flat_level(f)
+                level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+                set(mut level, x, -59, 15, state, "container over the cart")
+                level.set_block_entity_value(x, -59, 15, "Items", Tag.List(held.copy()))
+                if beside != 0 {
+                    set(mut level, x + beside, -59, 15, other, "other half")
+                    level.set_block_entity_value(x + beside, -59, 15, "Items", Tag.List(held_beside.copy()))
+                }
+                var es = Entities.new()
+                var cart = Minecart.placed(3, 11i64, f64(x) + 0.5, -60.0, 15.5, String("minecraft:hopper_minecart"))
+                for i in 0..cart.items.len() {
+                    cart.items[i] = some(if i == 2 { hopper_slot(2, "minecraft:sand", 64) } else { hopper_slot(i32.wrap(i), "minecraft:stone", 1) })
+                }
+                es.add_cart(cart)
+                stale_center(level)
+                var handled = false
+                if in_place {
+                    handled = level.cart_pull_refused(x, -59, 15, 3, es)
+                    assert(handled == refused, "{name} at {x}: refused in place {handled}")
+                }
+                if not handled {
+                    let w = es.hopper_world_near_cart(3, BlockPos { x: x, y: -59, z: 15 })
+                    let (_, found, took) = level.cart_pulls(x, -59, 15, 3, w)
+                    let fitting = held == fits or (held_beside == fits and other == left)
+                    assert(found and took == fitting, "{name} at {x}: found {found}, took {took}")
+                }
+                let mine = level.block_entity_tag(x, -59, 15) ?? Tag.End
+                let theirs = level.block_entity_tag(x + 1, -59, 15) ?? Tag.End
+                asked.push("{level.asked_chunks_snapshot()} {mine} {theirs}")
+            }
+            assert(asked[0] == asked[1], "{name} at {x}: {asked[0]}, wanted {asked[1]}")
+        }
+    }
+}
+
 // The receiver ticks first after a run of empty turns. Its failed pull
 // is fast, but the named stone makes the later push use the ordinary
 // transfer. Restoring the previous clock must not undo the receiver's turn.
@@ -4804,6 +4884,7 @@ pub fn main() {
         }
     }
     for eager in [true, false] { refused_edge_reads(facts(), eager) }
+    refused_cart_reads(facts())
     cooling_hearing()
     empty_receiver_turn()
     first_hopper_timers()
