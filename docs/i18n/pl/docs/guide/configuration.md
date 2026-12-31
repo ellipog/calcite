@@ -157,7 +157,7 @@ Niektóre maszyny powstają po to, by spowolnić serwer, a niektóre farmy robi�
 | `falling-block-limit` | `0` | Ile bloków, takich jak piasek, żwir i kowadła, może jednocześnie spadać w jednym wymiarze. Pozostałe czekają na swoim miejscu, aż inne wylądują. Na większości serwerów sprawdzi się `5000`. `0` znosi limit |
 
 - Przy ustawionym `vehicle-crowd-limit` wagoniki i łodzie ponad limit w danym ticku przenikają przez siebie. Mniejsze skupiska zachowują się jak w wersji Vanilla.
-- Przy ustawionym `falling-block-limit` cały piasek i tak spadnie, tylko później. Do osiągnięcia limitu bloki spadają jak w wersji Vanilla.
+- Przy ustawionym `falling-block-limit` cały piasek i tak spadnie, tylko później. Do osiągnięcia limitu bloki spadają jak w wersji Vanilla. Stalaktyt spadający po osiągnięciu limitu może rozpaść się na kawałki, a z każdego wypadnie przedmiot.
 
 ## Wielowątkowość {#multithreading}
 

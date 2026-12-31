@@ -157,7 +157,7 @@ Algumas máquinas são feitas para deixar o servidor lento, e algumas fazendas f
 | `falling-block-limit` | `0` | Quantos blocos, como areia, cascalho e bigornas, podem estar caindo ao mesmo tempo em uma dimensão. Os demais ficam onde estão até que outros tenham pousado. `5000` serve para a maioria dos servidores. `0` significa sem limite |
 
 - Com `vehicle-crowd-limit`, os carrinhos e barcos acima do limite passam uns pelos outros naquele tick. Em menor número no mesmo lugar, agem como no vanilla.
-- Com `falling-block-limit`, toda a areia ainda cai, só que mais tarde. Até chegar ao limite, os blocos caem como no vanilla.
+- Com `falling-block-limit`, toda a areia ainda cai, só que mais tarde. Até chegar ao limite, os blocos caem como no vanilla. Uma estalactite que cai com o limite atingido pode se partir em pedaços, e cada um solta um item.
 
 ## Várias threads {#multithreading}
 

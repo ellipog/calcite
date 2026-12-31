@@ -157,7 +157,7 @@ Manche Maschinen sollen einen Server absichtlich ausbremsen, bei manchen Farmen 
 | `falling-block-limit` | `0` | Wie viele Blöcke wie Sand, Kies und Ambosse in einer Dimension gleichzeitig fallen können. Weitere bleiben, wo sie sind, bis andere gelandet sind. Für die meisten Server eignet sich `5000`. `0` hebt das Limit auf |
 
 - Mit `vehicle-crowd-limit` bewegen sich Loren und Boote über dem Limit in diesem Tick durcheinander hindurch. Kleinere Ansammlungen verhalten sich wie in Vanilla.
-- Mit `falling-block-limit` fällt der gesamte Sand weiterhin, nur später. Bis zum Limit fallen Blöcke wie in Vanilla.
+- Mit `falling-block-limit` fällt der gesamte Sand weiterhin, nur später. Bis zum Limit fallen Blöcke wie in Vanilla. Fällt ein Stalaktit, während das Limit erreicht ist, kann er in Stücke zerbrechen, und jedes lässt einen Gegenstand fallen.
 
 ## Multithreading {#multithreading}
 

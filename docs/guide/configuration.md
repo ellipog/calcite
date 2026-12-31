@@ -157,7 +157,7 @@ Some machines are built to slow a server down, and some farms do it by accident.
 | `falling-block-limit` | `0` | How many blocks, such as sand, gravel and anvils, can be falling in a dimension at once. More stay where they are until others have landed. `5000` suits most servers. `0` means no limit |
 
 - With `vehicle-crowd-limit`, minecarts and boats past the limit pass through each other for that tick. Fewer in one place act as in vanilla.
-- With `falling-block-limit`, all the sand still falls, only later. Until the limit is reached, blocks fall as in vanilla.
+- With `falling-block-limit`, all the sand still falls, only later. Until the limit is reached, blocks fall as in vanilla. A stalactite that falls while the limit is reached may break into pieces, and each drops an item.
 
 ## Multithreading
 

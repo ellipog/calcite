@@ -157,7 +157,7 @@ Noen maskiner bygges for å gjøre en server treg, og noen farmer gjør det ved 
 | `falling-block-limit` | `0` | Hvor mange blokker, som sand, grus og ambolter, som kan falle samtidig i en dimensjon. Flere blir der de er til andre har landet. `5000` passer for de fleste servere. `0` betyr ingen grense |
 
 - Med `vehicle-crowd-limit` går gruvevogner og båter over grensen gjennom hverandre i den ticken. Færre på ett sted oppfører seg som i vanilla.
-- Med `falling-block-limit` faller all sanden fortsatt, bare senere. Fram til grensen faller blokker som i vanilla.
+- Med `falling-block-limit` faller all sanden fortsatt, bare senere. Fram til grensen faller blokker som i vanilla. En stalaktitt som faller mens grensen er nådd, kan gå i biter, og hver bit slipper en gjenstand.
 
 ## Flere tråder {#multithreading}
 

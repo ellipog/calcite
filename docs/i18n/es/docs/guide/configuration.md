@@ -157,7 +157,7 @@ Algunas máquinas se construyen para ralentizar un servidor, y algunas granjas l
 | `falling-block-limit` | `0` | Cuántos bloques, como arena, grava y yunques, pueden estar cayendo a la vez en una dimensión. Los demás se quedan donde están hasta que otros hayan aterrizado. `5000` va bien en la mayoría de los servidores. `0` significa sin límite |
 
 - Con `vehicle-crowd-limit`, las vagonetas y barcas que superan el límite se atraviesan durante ese tick. Si hay menos en un mismo sitio, se comportan como en vanilla.
-- Con `falling-block-limit`, toda la arena acaba cayendo, solo que más tarde. Hasta llegar al límite, los bloques caen como en vanilla.
+- Con `falling-block-limit`, toda la arena acaba cayendo, solo que más tarde. Hasta llegar al límite, los bloques caen como en vanilla. Una estalactita que cae con el límite alcanzado puede romperse en trozos, y cada uno suelta un objeto.
 
 ## Varios hilos {#multithreading}
 
