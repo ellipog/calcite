@@ -9,7 +9,7 @@ O Calcite não carrega mods do Fabric. Como não foi escrito em Java, não há c
 
 Se você já conhece a Fabric API, esta página ajuda a encontrar os equivalentes no Calcite. Os nomes do Fabric são os da Fabric API para Minecraft 26.4.1. Antes de começar, crie [seu primeiro plugin](first-plugin.md). Confira também a licença do mod, já que o port se baseia no código dele.
 
-O [analisador de Fabric](https://github.com/ellipog/calcite/pull/2556) lista as chamadas à API do Fabric usadas pelo mod e seus equivalentes no Calcite.
+O [analisador de Fabric](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) lista as chamadas à API do Fabric usadas pelo mod e seus equivalentes no Calcite.
 
 ## Escolha o tipo de plugin {#pick-the-kind-of-plugin}
 

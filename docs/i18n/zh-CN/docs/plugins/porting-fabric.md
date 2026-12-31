@@ -9,7 +9,7 @@ Calcite 无法加载 Fabric 模组。Calcite 并非用 Java 编写，因此没�
 
 如果你熟悉 Fabric API，想在 Calcite 中找到对应的功能，可以参考本页。这里的 Fabric 名称取自 Minecraft 26.4.1 对应的 Fabric API。动手前，先构建[你的第一个插件](first-plugin.md)。移植时会用到原模组的代码，所以也要查看模组的许可证。
 
-[Fabric 扫描工具](https://github.com/ellipog/calcite/pull/2556) 会列出模组使用的 Fabric API 调用及其在 Calcite 中对应的功能。
+[Fabric 扫描工具](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) 会列出模组使用的 Fabric API 调用及其在 Calcite 中对应的功能。
 
 ## 选择插件类型 {#pick-the-kind-of-plugin}
 

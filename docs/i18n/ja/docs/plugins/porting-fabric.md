@@ -9,7 +9,7 @@ Calcite は Fabric MOD を読み込めません。Java で書かれていない�
 
 このページは、Fabric API に慣れていて、Calcite で同じ機能を探している人向けです。Fabric の名前は Minecraft 26.4.1 向けの Fabric API に合わせています。移植に取りかかる前に、[最初のプラグイン](first-plugin.md)をビルドしてみてください。移植版は元の MOD のコードをもとに作るので、MOD のライセンスも確認してください。
 
-[Fabric スキャナー](https://github.com/ellipog/calcite/pull/2556) は MOD が使う Fabric API の呼び出しと、対応する Calcite の機能を一覧表示します。
+[Fabric スキャナー](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) は MOD が使う Fabric API の呼び出しと、対応する Calcite の機能を一覧表示します。
 
 ## プラグインの種類を選ぶ {#pick-the-kind-of-plugin}
 

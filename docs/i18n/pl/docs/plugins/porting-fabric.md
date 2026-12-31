@@ -9,7 +9,7 @@ Calcite nie ładuje modów z platformy Fabric. Ponieważ Calcite nie powstał w 
 
 Jeśli znasz Fabric API, na tej stronie znajdziesz odpowiedniki jego funkcji w Calcite. Nazwy po stronie Fabric pochodzą z Fabric API dla Minecrafta 26.4.1. Zanim zaczniesz, zbuduj [swoją pierwszą wtyczkę](first-plugin.md). Sprawdź też licencję moda, bo przy przenoszeniu korzystasz z jego kodu.
 
-[Skaner Fabric](https://github.com/ellipog/calcite/pull/2556) wyświetla wywołania Fabric API używane przez mod i ich odpowiedniki w Calcite.
+[Skaner Fabric](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) wyświetla wywołania Fabric API używane przez mod i ich odpowiedniki w Calcite.
 
 ## Wybór rodzaju wtyczki {#pick-the-kind-of-plugin}
 
@@ -81,7 +81,7 @@ Funkcję zwrotną Fabric, która zwraca `false` lub `InteractionResult.FAIL`, za
 | `ServerMessageEvents.ALLOW_CHAT_MESSAGE` | `"player_chat"` |
 | `UseBlockCallback`, `UseItemCallback`, `UseEntityCallback` | `"player_interact_block"`, `"player_use_item"`, `"player_interact_entity"` |
 | `AttackBlockCallback`, `AttackEntityCallback` | `"player_attack_block"`, `"player_attack_entity"` |
-| `PlayerBlockBreakEvents.BEFORE` | Aby zapobiec zniszczeniu bloku, anuluj `"player_break_check"`. Wymaga to `protect_mining`. `"block_break"`a pomocą `"block_break"` zmienisz upuszczane przedmioty i doświadczenie. |
+| `PlayerBlockBreakEvents.BEFORE` | Aby zapobiec zniszczeniu bloku, anuluj `"player_break_check"`. Wymaga to `protect_mining`. Za pomocą `"block_break"` zmienisz upuszczane przedmioty i doświadczenie. |
 | `PlayerBlockBreakEvents.AFTER` | `"block_break"` z funkcją obsługi o priorytecie `Observe` dla `AFTER`. Jeśli blok musi już być usunięty, użyj `"block_break_committed"`. Wymaga to uprawnienia `action_audit`. |
 | `ServerLivingEntityEvents.ALLOW_DAMAGE` | `"entity_damage"`, które pozwala też zmienić wielkość obrażeń |
 | `ServerLivingEntityEvents.AFTER_DEATH` | `"entity_death"` dla mobów, `"player_death"` dla graczy |

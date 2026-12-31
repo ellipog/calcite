@@ -9,7 +9,7 @@ Calcite doesn't load Fabric mods. It isn't written in Java, so there's no class 
 
 This page is for people who know Fabric API and want to find the same thing here. The Fabric names are those of Fabric API for Minecraft 26.4.1. Build [your first plugin](first-plugin.md) before you start. Check the mod's license too: a port is based on the mod's code.
 
-The [Fabric scanner](https://github.com/ellipog/calcite/pull/2556) lists the Fabric API calls a mod uses and their Calcite counterparts.
+The [Fabric scanner](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) lists the Fabric API calls a mod uses and their Calcite counterparts.
 
 ## Pick the kind of plugin
 
