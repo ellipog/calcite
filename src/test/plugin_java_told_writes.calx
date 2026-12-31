@@ -1,0 +1,153 @@
+/// What a client is sent of a slot that a converted plugin writes to in a call that has the server change it too, such as a tool it writes on and has
+/// the player break blocks with. As Paper 26.4.1 was recorded to do it (rounds 164 and 178): a slot the plugin sets goes out at once with what
+/// it put there, an item it changes where it lies doesn't, and what the server made of either goes out once, after the call. So no client is
+/// shown an older item after a newer one, and in the end it has what the server has.
+module test.plugin_java_told_writes
+
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+// Each says `done` at its end, so what's sent after the call comes after that.
+const PLUGIN: str = #"
+field Inventory menu
+enable
+  menu = Bukkit.createInventory(null, 27, "Menu")
+command open
+  Bukkit.getPlayer("Ann").openInventory(menu)
+command sets
+  Player p = Bukkit.getPlayer("Ann")
+  ItemStack axe = new ItemStack(Material.DIAMOND_AXE)
+  ItemMeta meta = axe.getItemMeta()
+  meta.setLore(Arrays.asList("one"))
+  axe.setItemMeta(meta)
+  (p.getInventory() as PlayerInventory).setItem(0, axe)
+  p.breakBlock(p.getWorld().getBlockAt(2, -60, 0))
+  p.sendMessage("done")
+command writes
+  Player p = Bukkit.getPlayer("Ann")
+  ItemStack held = (p.getInventory() as PlayerInventory).getItemInMainHand()
+  ItemMeta meta = held.getItemMeta()
+  meta.setLore(Arrays.asList("two"))
+  held.setItemMeta(meta)
+  p.breakBlock(p.getWorld().getBlockAt(2, -60, 0))
+  p.sendMessage("done")
+command twice
+  Player p = Bukkit.getPlayer("Ann")
+  ItemStack held = (p.getInventory() as PlayerInventory).getItemInMainHand()
+  ItemMeta meta = held.getItemMeta()
+  meta.setLore(Arrays.asList("three"))
+  held.setItemMeta(meta)
+  (p.getInventory() as PlayerInventory).setItem(0, held)
+  p.breakBlock(p.getWorld().getBlockAt(2, -60, 0))
+  held = (p.getInventory() as PlayerInventory).getItemInMainHand()
+  meta = held.getItemMeta()
+  meta.setLore(Arrays.asList("four"))
+  held.setItemMeta(meta)
+  (p.getInventory() as PlayerInventory).setItem(0, held)
+  p.breakBlock(p.getWorld().getBlockAt(3, -60, 0))
+  p.sendMessage("done")
+command adds
+  Player p = Bukkit.getPlayer("Ann")
+  p.breakBlock(p.getWorld().getBlockAt(2, -60, 0))
+  (p.getInventory() as PlayerInventory).addItem(new ItemStack(Material.OAK_LOG, 1))
+  p.breakBlock(p.getWorld().getBlockAt(3, -60, 0))
+  (p.getInventory() as PlayerInventory).addItem(new ItemStack(Material.OAK_LOG, 1))
+  p.breakBlock(p.getWorld().getBlockAt(4, -60, 0))
+  (p.getInventory() as PlayerInventory).addItem(new ItemStack(Material.OAK_LOG, 1))
+  p.sendMessage("done")
+command hurts
+  Player p = Bukkit.getPlayer("Ann")
+  ItemStack axe = new ItemStack(Material.DIAMOND_AXE)
+  (p.getInventory() as PlayerInventory).setItem(0, axe)
+  p.damageItemStack(EquipmentSlot.HAND, 5)
+  p.sendMessage("done")
+command else
+  Player p = Bukkit.getPlayer("Ann")
+  (p.getInventory() as PlayerInventory).setItem(9, new ItemStack(Material.DIAMOND, 1))
+  p.breakBlock(p.getWorld().getBlockAt(2, -60, 0))
+  p.sendMessage("done")
+"#
+
+// Each command, with what Ann's client is sent of slots with no menu open and with the plugin's: a slot, and a letter for what's in it, the same for
+// the same item.
+const CASES: [(str, str, str); 6] = [
+    ("sets", "own 36 a, done, own 36 b", "own 36 a, done, menu 54 b"),
+    ("writes", "done, own 36 a", "done, menu 54 a"),
+    ("twice", "own 36 a, own 36 b, done, own 36 c", "own 36 a, own 36 b, done, menu 54 c"),
+    ("adds", "own 37 a, own 37 b, own 37 c, done, own 36 d, own 37 c", "own 37 a, own 37 b, own 37 c, done, menu 54 d, menu 55 c"),
+    ("hurts", "own 36 a, done, own 36 b", "own 36 a, done, menu 54 b"),
+    ("else", "own 9 a, done, own 9 a, own 36 b", "own 9 a, done, menu 27 a, menu 54 b"),
+]
+
+const LETTERS: str = "abcdefghijklmnop"
+
+// What was sent of slots, in order.
+fn told(sent: List<(String, List<u8>)>) -> List<String> {
+    var seen = List<List<u8>>()
+    var out = List<String>()
+    for (name, body) in sent {
+        if name == "system_chat" { out.push(String("done")) }
+        if name == "container_set_content" { out.push(String("a whole menu")) }
+        if name != "container_set_slot" { continue }
+        var r = Reader.new(body.copy())
+        let menu = r.varint()!
+        _ = r.varint()!
+        let slot = r.i16()!
+        let item = body[body.len() - r.left()..].copy()
+        let i = seen.position(|s| s == item) ?? seen.len()
+        if i == seen.len() { seen.push(item) }
+        out.push("{if menu == 0 { "own" } else { "menu" }} {slot} {LETTERS[i..i + 1]}")
+    }
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Writes.jar")
+    write(jar.copy(), plugin_jar("Writes", PLUGIN))!
+    let report = convert(calx, [jar], join(plugins, "writes.calcite"))
+    assert(not report.contains("aren't there") and not report.contains("never tells it"), report)
+
+    var s = Server.start(dir.copy())
+    // What the blocks drop would only be picked up, and the first log is an advancement that's told in the chat.
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:block_drops false", "gamerule minecraft:show_advancement_messages false"] { s.rig.console(l) }
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    for l in ["gamemode survival Ann", "tp Ann -1.5 -60 0.5 -90 20"] { s.rig.console(l) }
+    s.rig.tick_n(3)
+    s.rig.accept_pending(ann)
+    for with_menu in [false, true] {
+        for (line, alone, opened) in CASES {
+            for l in ["clear Ann", "item replace entity Ann weapon.mainhand with diamond_axe", "fill 2 -60 0 4 -60 0 stone"] { s.rig.console(l) }
+            if with_menu { s.rig.console("open") }
+            s.rig.tick_n(20)
+            _ = s.sent(ann)
+            s.rig.console(line)
+            s.rig.tick_n(20)
+            let sent = s.sent(ann)
+            let got = told(sent).join(", ")
+            let want = if with_menu { opened } else { alone }
+            s.want(got == want, "{line}{if with_menu { " with a menu open" } else { "" }}:\n  {got}, not\n  {want}")
+            // One in which no block broke or nothing was worn has shown nothing.
+            let gone = line == "hurts" or answer_fast(mut s.rig, "execute if block 2 -60 0 air").contains("passed")
+            let worn = answer_fast(mut s.rig, "data get entity Ann SelectedItem")
+            s.want(gone and worn.contains("minecraft:damage"), "{line}: the block is gone {gone}, and the tool: {worn}")
+        }
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -49008,7 +49008,7 @@ impl Network {
         if not self.whole_world() { return }
         var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver.value {
-            if d.host.player_changes.is_empty() and d.host.inventory_changes.is_empty() and d.host.virtual_inventory_opens.is_empty() and d.host.menu_ops.is_empty() and d.host.recipe_ops.is_empty() { return }
+            if d.host.player_changes.is_empty() and d.host.inventory_changes.is_empty() and d.host.virtual_inventory_opens.is_empty() and d.host.menu_ops.is_empty() and d.host.recipe_ops.is_empty() and self.told_slots.is_empty() { return }
             pending = d.host.player_changes.copy()
             d.host.player_changes.clear()
         }
@@ -53886,7 +53886,8 @@ impl Network {
         self.apply_inventory_list(pending, leaving)
     }
 
-    fn apply_inventory_list(mut self, pending: List<InventoryChange>, leaving: u64? = none) {
+    // With `later` clients are sent what changed once the call that goes on is over.
+    fn apply_inventory_list(mut self, pending: List<InventoryChange>, leaving: u64? = none, later: bool = false) {
         var touched = List<usize>()
         var changed = Map<usize, u64>()
         for change in pending {
@@ -53915,7 +53916,7 @@ impl Network {
         for slot in touched {
             var c = self.take_conn(slot) else continue
             let raw = plugin_player(c)
-            if hearing.contains(raw) {
+            if later or hearing.contains(raw) {
                 self.note_told(raw, [])
             } else {
                 self.sync_inventory_changes(mut c, changed[slot])
@@ -59986,17 +59987,31 @@ impl Network {
     }
 
     // What the handlers before this one wrote into slots, and then what this call did, `slots`, is there before the server does what it asks for next.
+    // Clients have been told of the slots those set by then, and hear of what's in them in the end once the call is over, as on Paper (rounds 164
+    // and 178).
     fn write_first(mut self, slots: List<InventoryChange>) {
         var all = List<InventoryChange>()
+        var tells = List<MenuOp>()
         if let d = mut self.driver.value {
             all = d.host.inventory_changes.copy()
             d.host.inventory_changes.clear()
             all.extend(slots)
+            tells = d.host.take_tells()
             // Nobody finds anything laid over what they have now.
             if not all.is_empty() and d.host.bindings.inventories != none and d.host.bindings.players != none { d.host.bindings.inventories = some(Shared(List<PlayerItems>())) }
         }
         self.apply_block_puts(none)
-        if not all.is_empty() { self.apply_inventory_list(all) }
+        if not all.is_empty() { self.apply_inventory_list(all, later: true) }
+        for op in tells { self.tell_now(op) }
+    }
+
+    // Tells a client of slots in the middle of a call, where `op` is that.
+    fn tell_now(mut self, op: MenuOp) {
+        let MenuOp.Tell(raw, slots, shown) = op else return
+        let slot = self.plugin_slot(raw) else return
+        var con = self.take_conn(slot) else return
+        self.tell_slots(mut con, slots, shown)
+        self.put_conn(slot, con)
     }
 
     // Does `act`, after `orders`, which its call staged before it. The host's in the middle of that
@@ -60020,7 +60035,7 @@ impl Network {
             let d = self.plugin_world_slot(order.world) else continue
             self.plugin_entity_order(d, order)
         }
-        for op in act.puts { if let MenuOp.Put(bag, at, stack) = op { if at >= 0 { self.put_in_bag(bag, usize.wrap(at), stack) } } }
+        for op in act.puts { if let MenuOp.Put(bag, at, stack) = op { if at >= 0 { self.put_in_bag(bag, usize.wrap(at), stack) } } else { self.tell_now(op) } }
         let who = self.handled(act.entity)
         var answer = LiveAnswer.Refused(STATUS_STALE_HANDLE, "no such entity")
         if act.what == "settle" {
