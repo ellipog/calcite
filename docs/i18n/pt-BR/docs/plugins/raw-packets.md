@@ -263,7 +263,7 @@ Uma chamada de rede não pode mexer no mundo. Para agir no jogo a partir de um p
 
 ### Ler e escrever campos {#reading-and-writing-fields}
 
-`calcite.payloads` lê e escreve os campos de um payload como o `FriendlyByteBuf` do Minecraft e o `PacketByteBuf` do Fabric, para que um plugin possa se comunicar com a parte cliente de um mod. Use os campos na mesma ordem do codec do mod.
+`calcite.payloads` lê e escreve os campos de um payload como o `FriendlyByteBuf` do Minecraft (`PacketByteBuf` nos nomes do Yarn), para que um plugin possa se comunicar com a parte cliente de um mod. Use os campos na mesma ordem do codec do mod.
 
 ```calx
 import calcite.{AbiError}
@@ -291,7 +291,7 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 }
 ```
 
-Um campo ausente ou malformado falha com `bad_layout`, e um texto que não é UTF-8, com `bad_utf8`. `count` recusa uma lista maior do que caberia nos bytes restantes; passe o mínimo de bytes que um elemento ocupa, como `count(8)` para valores long. `finish` falha se sobrarem bytes. As chamadas seguintes de uma tarefa de configuração começam com o nome do canal, que `text` lê. Não há leitura de pilhas de itens, componentes de texto nem entradas de registro aqui.
+Um campo ausente ou malformado falha com `bad_layout`, e um texto que não é UTF-8, com `bad_utf8`. Um cliente pode enviar qualquer coisa, então capture esses erros no handler, descarte o payload e retorne 0. Um status negativo conta como falha (fault), e falhas demais desativam o plugin. `count` recusa uma lista maior do que caberia nos bytes restantes; passe o mínimo de bytes que um elemento ocupa, como `count(8)` para valores long. `finish` falha se sobrarem bytes. A entrada bruta das chamadas seguintes de uma tarefa de configuração começa com o nome do canal, que `text` lê. `NetPayload.TaskReply` já traz o canal e o conteúdo separados. Não há leitura de pilhas de itens, componentes de texto nem entradas de registro aqui.
 
 ## Tarefas de configuração {#configuration-tasks}
 

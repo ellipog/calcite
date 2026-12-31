@@ -1,16 +1,16 @@
-/// Reads and writes the fields of custom payloads as Minecraft's `FriendlyByteBuf` and Fabric's
-/// `PacketByteBuf` do, for talking to the client half of a mod. Read and write the fields in the
-/// order the mod's codec has them, and call `finish` after the last one read.
+/// Reads and writes the fields of custom payloads as Minecraft's `FriendlyByteBuf` does, which
+/// Yarn calls `PacketByteBuf`, for talking to the client half of a mod. Read and write the fields
+/// in the order the mod's codec has them, and call `finish` after the last one read.
 ///
 /// A payload comes from the client, so reading one never panics. A field that isn't there or is
-/// malformed fails with `bad_layout`, and text that isn't UTF-8 with `bad_utf8`.
+/// malformed fails with `bad_layout`, and text that isn't UTF-8 with `bad_utf8`. Catch these in the
+/// handler and return 0: a negative status is a fault of the plugin.
 module payloads
 
-import calcite.{AbiError, BlockPos, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8}
+import calcite.{AbiError, BlockPos, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, Uuid}
 import std.bytes
-import std.uuid.{Uuid}
 
-/// The longest text `readString` and `writeString` take by default, in UTF-16 units.
+/// The longest text `readUtf` and `writeUtf` take by default, in UTF-16 units.
 pub const MAX_TEXT: usize = 32767
 
 fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
@@ -45,8 +45,8 @@ impl PayloadReader {
         return at
     }
 
-    /// The next `n` bytes as they are.
-    pub fn bytes(mut self, n: usize) -> List<u8> ! AbiError {
+    /// The next `n` bytes as they are, with no length.
+    pub fn raw(mut self, n: usize) -> List<u8> ! AbiError {
         let at = try self.take(n)
         return self.data[at..at + n]
     }
@@ -58,7 +58,7 @@ impl PayloadReader {
         return self.data[at..]
     }
 
-    /// `readByte`, unsigned.
+    /// `readUnsignedByte`.
     pub fn u8(mut self) -> u8 ! AbiError { return self.data[try self.take(1)] }
 
     /// `readBoolean`: any byte but 0 is true.
@@ -102,22 +102,24 @@ impl PayloadReader {
         fail malformed()
     }
 
-    /// How many elements a list, set or map has, as `readCollection` and `readMap` read it. Then
-    /// read each. `each` is the fewest bytes an element takes, and a count the bytes left can't
-    /// hold fails, so a client can't have the plugin make a huge list.
+    /// How many elements a list, set or map has, as `ByteBufCodecs.collection` and `map` read it.
+    /// Then read each. `each` is the fewest bytes an element takes, at least 1 or it fails with
+    /// `bad_argument`. A count the bytes left can't hold fails, so a client can't have the plugin
+    /// make a huge list.
     pub fn count(mut self, each: usize = 1) -> usize ! AbiError {
+        if each == 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
         let n = try self.var_int()
         if n < 0 { fail malformed() }
         let count = usize.wrap(n)
-        if each == 0 or count > self.left() / each { fail malformed() }
+        if count > self.left() / each { fail malformed() }
         return count
     }
 
-    /// `readString`, of at most `max` UTF-16 units.
+    /// `readUtf`, of at most `max` UTF-16 units.
     pub fn text(mut self, max: usize = MAX_TEXT) -> String ! AbiError {
         let size = try self.count()
         if size > 0 and (size - 1) / 3 >= max { fail malformed() }
-        let text = String.from_utf8(try self.bytes(size)) else fail AbiError { code: STATUS_BAD_UTF8 }
+        let text = String.from_utf8(try self.raw(size)) else fail AbiError { code: STATUS_BAD_UTF8 }
         if text.len() > max and text.utf16_len() > max { fail malformed() }
         return text
     }
@@ -125,13 +127,13 @@ impl PayloadReader {
     /// `readByteArray`: its length, then its bytes.
     pub fn byte_array(mut self) -> List<u8> ! AbiError {
         let size = try self.count()
-        return try self.bytes(size)
+        return try self.raw(size)
     }
 
-    /// `readUuid`.
+    /// `readUUID`.
     pub fn uuid(mut self) -> Uuid ! AbiError {
         let at = try self.take(16)
-        return Uuid.new(bytes.u64_be(self.data, at), bytes.u64_be(self.data, at + 8))
+        return Uuid { most: bytes.u64_be(self.data, at), least: bytes.u64_be(self.data, at + 8) }
     }
 
     /// `readBlockPos`. The client picks it, so check that it's near the player before using it.
@@ -189,14 +191,14 @@ impl PayloadWriter {
         self.bytes.push(u8.wrap(left))
     }
 
-    /// How many elements a list, set or map has, as `writeCollection` and `writeMap` write it.
+    /// How many elements a list, set or map has, as `ByteBufCodecs.collection` and `map` write it.
     /// Then write each.
     pub fn count(mut self, n: usize) ! AbiError {
         if n > 2147483647 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
         self.var_int(i32.wrap(n))
     }
 
-    /// `writeString`. Text longer than `max` UTF-16 units fails with `bad_argument`, as the
+    /// `writeUtf`. Text longer than `max` UTF-16 units fails with `bad_argument`, as the
     /// client would refuse it.
     pub fn text(mut self, v: String, max: usize = MAX_TEXT) ! AbiError {
         if v.len() > max and v.utf16_len() > max { fail AbiError { code: STATUS_BAD_ARGUMENT } }
@@ -210,10 +212,10 @@ impl PayloadWriter {
         self.bytes.extend(data)
     }
 
-    /// `writeUuid`.
+    /// `writeUUID`.
     pub fn uuid(mut self, v: Uuid) {
-        bytes.put_u64_be(mut self.bytes, v.high)
-        bytes.put_u64_be(mut self.bytes, v.low)
+        bytes.put_u64_be(mut self.bytes, v.most)
+        bytes.put_u64_be(mut self.bytes, v.least)
     }
 
     /// `writeBlockPos`.
@@ -246,7 +248,7 @@ fn fields_are_written_as_java_writes_them() {
 
 @test
 fn fields_read_back() {
-    let id = Uuid.new(0x0123456789ABCDEF, 0xFEDCBA9876543210)
+    let id = Uuid { most: 0x0123456789ABCDEF, least: 0xFEDCBA9876543210 }
     let places = [BlockPos { x: -30000000, y: -2048, z: 30000000 }, BlockPos { x: 29999999, y: 2047, z: -1 }]
     var w = PayloadWriter.new()
     w.u8(200)
@@ -271,7 +273,9 @@ fn fields_read_back() {
     assert(r.f32()! == -0.5 and r.f64()! == 1.0e300)
     for v in [0i32, i32.MAX, i32.MIN, -1] { assert(r.var_int()! == v) }
     for v in [0i64, i64.MAX, i64.MIN, -1] { assert(r.var_long()! == v) }
-    assert(r.text()! == "π 🎻" and r.byte_array()! == [1, 2, 3] and r.uuid()! == id)
+    assert(r.text()! == "π 🎻" and r.byte_array()! == [1, 2, 3])
+    let read = r.uuid()!
+    assert(read.most == id.most and read.least == id.least)
     assert(r.count(8)! == 2)
     for p in places { assert(r.block_pos()! == p) }
     let err(e1) = r.finish() else panic("took a malformed field")
@@ -318,9 +322,9 @@ fn a_malformed_field_fails() {
     var w = PayloadWriter.new()
     let err(large) = w.count(2147483648usize) else panic("wrote a negative count")
     assert(large.code == STATUS_BAD_ARGUMENT and w.bytes.is_empty())
-    var zero = PayloadReader.new([1])
+    var zero = PayloadReader.new([0])
     let err(width) = zero.count(0) else panic("accepted a zero element size")
-    assert(width.code == STATUS_BAD_LAYOUT)
+    assert(width.code == STATUS_BAD_ARGUMENT and zero.left() == 1)
     var text = PayloadReader.new([1, 97])
     assert(text.text(usize.wrap(u64.MAX))! == "a")
     let err(long) = w.text("abc", 2) else panic("wrote text that's too long")

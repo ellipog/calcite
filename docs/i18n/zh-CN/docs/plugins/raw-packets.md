@@ -263,7 +263,7 @@ pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: m
 
 ### 读写字段 {#reading-and-writing-fields}
 
-`calcite.payloads` 按照 Minecraft 的 `FriendlyByteBuf` 和 Fabric 的 `PacketByteBuf` 的方式读写负载的字段，因此插件可以与模组的客户端部分通信。请按模组编解码器中的顺序使用这些字段。
+`calcite.payloads` 按照 Minecraft 的 `FriendlyByteBuf`（Yarn 名称为 `PacketByteBuf`）的方式读写负载的字段，因此插件可以与模组的客户端部分通信。请按模组编解码器中的顺序使用这些字段。
 
 ```calx
 import calcite.{AbiError}
@@ -291,7 +291,7 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 }
 ```
 
-字段缺失或格式错误时以 `bad_layout` 失败，文本不是 UTF-8 时以 `bad_utf8` 失败。`count` 会拒绝剩余字节装不下的列表；请传入每个元素最少占用的字节数，例如 long 用 `count(8)`。如果还有剩余字节，`finish` 会失败。配置任务的后续调用以通道名开头，可用 `text` 读取。这里没有物品堆、文本组件和注册表条目的读取方法。
+字段缺失或格式错误时以 `bad_layout` 失败，文本不是 UTF-8 时以 `bad_utf8` 失败。客户端可以发送任何内容，因此请在处理函数中捕获这些错误，丢弃该负载并返回 0。返回负状态会计为一次故障，故障过多时插件会被停用。`count` 会拒绝剩余字节装不下的列表；请传入每个元素最少占用的字节数，例如 long 用 `count(8)`。如果还有剩余字节，`finish` 会失败。配置任务后续调用的原始输入以通道名开头，可用 `text` 读取。`NetPayload.TaskReply` 已经把通道和内容分开。这里没有物品堆、文本组件和注册表条目的读取方法。
 
 ## 配置任务 {#configuration-tasks}
 

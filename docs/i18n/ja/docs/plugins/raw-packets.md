@@ -263,7 +263,7 @@ pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: m
 
 ### フィールドの読み書き {#reading-and-writing-fields}
 
-`calcite.payloads` は、Minecraft の `FriendlyByteBuf` や Fabric の `PacketByteBuf` と同じ形式でペイロードのフィールドを読み書きします。これにより、プラグインは Mod のクライアント側と通信できます。フィールドは Mod のコーデックと同じ順序で扱ってください。
+`calcite.payloads` は、Minecraft の `FriendlyByteBuf`（Yarn の名前では `PacketByteBuf`）と同じ形式でペイロードのフィールドを読み書きします。これにより、プラグインは Mod のクライアント側と通信できます。フィールドは Mod のコーデックと同じ順序で扱ってください。
 
 ```calx
 import calcite.{AbiError}
@@ -291,7 +291,7 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 }
 ```
 
-フィールドがない場合や不正な場合は `bad_layout`、テキストが UTF-8 でない場合は `bad_utf8` で失敗します。`count` は、残りのバイトに収まらない長さのリストを拒否します。long なら `count(8)` のように、1 要素の最小バイト数を渡してください。バイトが残っていると `finish` は失敗します。コンフィグレーションタスクの 2 回目以降の呼び出しはチャンネル名で始まり、`text` で読めます。アイテムスタック、テキストコンポーネント、レジストリエントリを読む機能はありません。
+フィールドがない場合や不正な場合は `bad_layout`、テキストが UTF-8 でない場合は `bad_utf8` で失敗します。クライアントは何でも送信できるため、ハンドラーでこれらのエラーを受け取り、ペイロードを捨てて 0 を返してください。負のステータスはフォールトとして数えられ、多すぎるとプラグインは無効になります。`count` は、残りのバイトに収まらない長さのリストを拒否します。long なら `count(8)` のように、1 要素の最小バイト数を渡してください。バイトが残っていると `finish` は失敗します。コンフィグレーションタスクの 2 回目以降の呼び出しでは、生の入力がチャンネル名で始まり、`text` で読めます。`NetPayload.TaskReply` では、チャンネルと本体がすでに分かれています。アイテムスタック、テキストコンポーネント、レジストリエントリを読む機能はありません。
 
 ## コンフィグレーションタスク {#configuration-tasks}
 

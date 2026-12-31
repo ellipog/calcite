@@ -263,7 +263,7 @@ Et nettverkskall har ikke tilgang til verdenen. For å bruke dataene i spillet h
 
 ### Lese og skrive felt {#reading-and-writing-fields}
 
-`calcite.payloads` leser og skriver feltene i dataene slik `FriendlyByteBuf` i Minecraft og `PacketByteBuf` i Fabric gjør, så en plugin kan snakke med klientdelen av en mod. Bruk feltene i samme rekkefølge som i modens kodek.
+`calcite.payloads` leser og skriver feltene i dataene slik `FriendlyByteBuf` i Minecraft (`PacketByteBuf` med navnene fra Yarn) gjør, så en plugin kan snakke med klientdelen av en mod. Bruk feltene i samme rekkefølge som i modens kodek.
 
 ```calx
 import calcite.{AbiError}
@@ -291,7 +291,7 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 }
 ```
 
-Et felt som mangler eller er ugyldig, gir `bad_layout`, og tekst som ikke er UTF-8, gir `bad_utf8`. `count` avviser en liste som er lengre enn de gjenværende bytene har plass til. Oppgi det minste antallet byte et element bruker, for eksempel `count(8)` for long-verdier. `finish` feiler hvis det er byte igjen. Senere kall til en konfigurasjonsoppgave starter med navnet på kanalen, som `text` leser. Det finnes ingen lesing av gjenstandsstabler, tekstkomponenter eller registeroppføringer her.
+Et felt som mangler eller er ugyldig, gir `bad_layout`, og tekst som ikke er UTF-8, gir `bad_utf8`. En klient kan sende hva som helst, så fang opp disse feilene i behandleren, forkast dataene og returner 0. En negativ status regnes som en krasj, og for mange krasj slår av pluginen. `count` avviser en liste som er lengre enn de gjenværende bytene har plass til. Oppgi det minste antallet byte et element bruker, for eksempel `count(8)` for long-verdier. `finish` feiler hvis det er byte igjen. De rå dataene i senere kall til en konfigurasjonsoppgave starter med navnet på kanalen, som `text` leser. `NetPayload.TaskReply` har allerede skilt kanalen fra innholdet. Det finnes ingen lesing av gjenstandsstabler, tekstkomponenter eller registeroppføringer her.
 
 ## Konfigurasjonsoppgaver {#configuration-tasks}
 

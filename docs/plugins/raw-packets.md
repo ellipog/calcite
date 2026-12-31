@@ -263,7 +263,7 @@ A net call can't touch the world. To act on a payload in the game, a handler get
 
 ### Reading and writing fields
 
-`calcite.payloads` reads and writes a payload's fields as Minecraft's `FriendlyByteBuf` and Fabric's `PacketByteBuf` do, so a plugin can talk to the client half of a mod. Use the fields in the order the mod's codec has them.
+`calcite.payloads` reads and writes a payload's fields as Minecraft's `FriendlyByteBuf` (`PacketByteBuf` in Yarn's names) does, so a plugin can talk to the client half of a mod. Use the fields in the order the mod's codec has them.
 
 ```calx
 import calcite.{AbiError}
@@ -291,7 +291,7 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 }
 ```
 
-A field that's missing or malformed fails with `bad_layout`, and text that isn't UTF-8 with `bad_utf8`. `count` refuses a list longer than the bytes left could hold; pass the fewest bytes an element takes, such as `count(8)` for longs. `finish` fails if bytes are left over. A configuration task's later calls start with the channel's name, which `text` reads. Item stacks, text components and registry entries have no reader here.
+A field that's missing or malformed fails with `bad_layout`, and text that isn't UTF-8 with `bad_utf8`. A client can send anything, so catch these errors in the handler, drop the payload and return 0. A negative status counts as a fault, and too many faults turn the plugin off. `count` refuses a list longer than the bytes left could hold; pass the fewest bytes an element takes, such as `count(8)` for longs. `finish` fails if bytes are left over. The raw input of a configuration task's later calls starts with the channel's name, which `text` reads. `NetPayload.TaskReply` already has the channel and the body apart. Item stacks, text components and registry entries have no reader here.
 
 ## Configuration tasks
 

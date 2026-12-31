@@ -263,7 +263,7 @@ Una llamada de red no puede tocar el mundo. Para actuar en el juego a partir de 
 
 ### Leer y escribir campos {#reading-and-writing-fields}
 
-`calcite.payloads` lee y escribe los campos de un payload igual que `FriendlyByteBuf` de Minecraft y `PacketByteBuf` de Fabric, para que un plugin pueda comunicarse con la parte cliente de un mod. Usa los campos en el mismo orden que el códec del mod.
+`calcite.payloads` lee y escribe los campos de un payload igual que `FriendlyByteBuf` de Minecraft (`PacketByteBuf` en los nombres de Yarn), para que un plugin pueda comunicarse con la parte cliente de un mod. Usa los campos en el mismo orden que el códec del mod.
 
 ```calx
 import calcite.{AbiError}
@@ -291,7 +291,7 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 }
 ```
 
-Un campo que falta o está mal formado falla con `bad_layout`, y un texto que no es UTF-8, con `bad_utf8`. `count` rechaza una lista más larga de lo que cabe en los bytes restantes; pásale el mínimo de bytes que ocupa un elemento, como `count(8)` para valores long. `finish` falla si sobran bytes. Las llamadas posteriores de una tarea de configuración empiezan por el nombre del canal, que se lee con `text`. Aquí no hay lectura de pilas de objetos, componentes de texto ni entradas de registro.
+Un campo que falta o está mal formado falla con `bad_layout`, y un texto que no es UTF-8, con `bad_utf8`. Un cliente puede enviar cualquier cosa, así que captura estos errores en el manejador, descarta el payload y devuelve 0. Un estado negativo cuenta como fallo, y demasiados fallos desactivan el plugin. `count` rechaza una lista más larga de lo que cabe en los bytes restantes; pásale el mínimo de bytes que ocupa un elemento, como `count(8)` para valores long. `finish` falla si sobran bytes. La entrada sin procesar de las llamadas posteriores de una tarea de configuración empieza por el nombre del canal, que se lee con `text`. `NetPayload.TaskReply` ya da el canal y el contenido por separado. Aquí no hay lectura de pilas de objetos, componentes de texto ni entradas de registro.
 
 ## Tareas de configuración {#configuration-tasks}
 

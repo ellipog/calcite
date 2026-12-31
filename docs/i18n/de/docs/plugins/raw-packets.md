@@ -263,7 +263,7 @@ Netzwerkaufrufe haben keinen Zugriff auf die Welt. Um im Spiel auf Nutzdaten zu 
 
 ### Felder lesen und schreiben {#reading-and-writing-fields}
 
-`calcite.payloads` liest und schreibt die Felder von Nutzdaten so wie `FriendlyByteBuf` von Minecraft und `PacketByteBuf` von Fabric. Damit kann ein Plugin mit dem Client-Teil einer Mod kommunizieren. Verwende die Felder in derselben Reihenfolge wie der Codec der Mod.
+`calcite.payloads` liest und schreibt die Felder von Nutzdaten so wie `FriendlyByteBuf` von Minecraft (`PacketByteBuf` in den Yarn-Namen). Damit kann ein Plugin mit dem Client-Teil einer Mod kommunizieren. Verwende die Felder in derselben Reihenfolge wie der Codec der Mod.
 
 ```calx
 import calcite.{AbiError}
@@ -291,7 +291,7 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 }
 ```
 
-Ein fehlendes oder fehlerhaftes Feld führt zu `bad_layout`, Text, der kein UTF-8 ist, zu `bad_utf8`. `count` lehnt eine Liste ab, die nicht in die verbleibenden Bytes passt. Übergib die Mindestanzahl an Bytes pro Element, etwa `count(8)` für long-Werte. `finish` schlägt fehl, wenn Bytes übrig sind. Spätere Aufrufe einer Konfigurationsaufgabe beginnen mit dem Kanalnamen, den `text` liest. Für Item-Stapel, Textkomponenten und Registry-Einträge gibt es hier keine Lesefunktion.
+Ein fehlendes oder fehlerhaftes Feld führt zu `bad_layout`, Text, der kein UTF-8 ist, zu `bad_utf8`. Ein Client kann beliebige Daten senden. Fange diese Fehler deshalb im Handler ab, verwirf die Nutzdaten und gib 0 zurück. Ein negativer Status zählt als Ausführungsfehler, und zu viele davon schalten das Plugin ab. `count` lehnt eine Liste ab, die nicht in die verbleibenden Bytes passt. Übergib die Mindestanzahl an Bytes pro Element, etwa `count(8)` für long-Werte. `finish` schlägt fehl, wenn Bytes übrig sind. Die Rohdaten späterer Aufrufe einer Konfigurationsaufgabe beginnen mit dem Kanalnamen, den `text` liest. `NetPayload.TaskReply` enthält Kanal und Inhalt bereits getrennt. Für Item-Stapel, Textkomponenten und Registry-Einträge gibt es hier keine Lesefunktion.
 
 ## Konfigurationsaufgaben {#configuration-tasks}
 

@@ -263,7 +263,7 @@ Wywołanie sieciowe nie ma dostępu do świata. Aby zareagować w grze na odebra
 
 ### Odczyt i zapis pól {#reading-and-writing-fields}
 
-`calcite.payloads` odczytuje i zapisuje pola danych tak jak `FriendlyByteBuf` w Minecrafcie i `PacketByteBuf` w Fabricu, dzięki czemu plugin może komunikować się z kliencką częścią moda. Używaj pól w tej samej kolejności co kodek moda.
+`calcite.payloads` odczytuje i zapisuje pola danych tak jak `FriendlyByteBuf` w Minecrafcie (`PacketByteBuf` w nazwach Yarn), dzięki czemu wtyczka może komunikować się z kliencką częścią moda. Używaj pól w tej samej kolejności co kodek moda.
 
 ```calx
 import calcite.{AbiError}
@@ -291,7 +291,7 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 }
 ```
 
-Brakujące lub nieprawidłowe pole powoduje błąd `bad_layout`, a tekst niebędący UTF-8 – `bad_utf8`. `count` odrzuca listę, która nie zmieściłaby się w pozostałych bajtach. Podaj najmniejszą liczbę bajtów zajmowaną przez element, np. `count(8)` dla wartości long. `finish` zgłasza błąd, jeśli pozostały jakieś bajty. Późniejsze wywołania zadania konfiguracyjnego zaczynają się od nazwy kanału, którą odczytuje `text`. Nie ma tu odczytu stosów przedmiotów, komponentów tekstowych ani wpisów rejestru.
+Brakujące lub nieprawidłowe pole powoduje błąd `bad_layout`, a tekst niebędący UTF-8 błąd `bad_utf8`. Klient może wysłać cokolwiek, więc przechwyć te błędy w funkcji obsługi, odrzuć dane i zwróć 0. Ujemny status liczy się jako awaria, a zbyt wiele awarii wyłącza wtyczkę. `count` odrzuca listę, która nie zmieściłaby się w pozostałych bajtach. Podaj najmniejszą liczbę bajtów zajmowaną przez element, np. `count(8)` dla wartości long. `finish` zgłasza błąd, jeśli pozostały jakieś bajty. Surowe dane późniejszych wywołań zadania konfiguracyjnego zaczynają się od nazwy kanału, którą odczytuje `text`. `NetPayload.TaskReply` ma już oddzielony kanał od treści. Nie ma tu odczytu stosów przedmiotów, komponentów tekstowych ani wpisów rejestru.
 
 ## Zadania konfiguracyjne {#configuration-tasks}
 

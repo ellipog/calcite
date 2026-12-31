@@ -263,7 +263,7 @@ Ett nätanrop kan inte röra världen. För att agera på en payload i spelet h�
 
 ### Läsa och skriva fält {#reading-and-writing-fields}
 
-`calcite.payloads` läser och skriver fälten i en payload som Minecrafts `FriendlyByteBuf` och Fabrics `PacketByteBuf` gör, så att ett plugin kan prata med klientdelen av en modd. Använd fälten i samma ordning som i moddens codec.
+`calcite.payloads` läser och skriver fälten i en payload som Minecrafts `FriendlyByteBuf` (`PacketByteBuf` med Yarns namn) gör, så att en plugin kan prata med klientdelen av en modd. Använd fälten i samma ordning som i moddens codec.
 
 ```calx
 import calcite.{AbiError}
@@ -291,7 +291,7 @@ fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
 }
 ```
 
-Ett fält som saknas eller är felaktigt misslyckas med `bad_layout`, och text som inte är UTF-8 med `bad_utf8`. `count` avvisar en lista som är längre än vad de återstående byten rymmer. Ange det minsta antalet byte ett element tar, till exempel `count(8)` för long-värden. `finish` misslyckas om det finns byte kvar. Senare anrop till en konfigurationsuppgift börjar med kanalens namn, som `text` läser. Här finns ingen läsning av föremålstravar, textkomponenter eller registerposter.
+Ett fält som saknas eller är felaktigt misslyckas med `bad_layout`, och text som inte är UTF-8 med `bad_utf8`. En klient kan skicka vad som helst, så fånga felen i hanteraren, släng payloaden och returnera 0. En negativ status räknas som en krasch, och för många krascher stänger av pluginen. `count` avvisar en lista som är längre än vad de återstående byten rymmer. Ange det minsta antalet byte ett element tar, till exempel `count(8)` för long-värden. `finish` misslyckas om det finns byte kvar. Den råa indatan i senare anrop till en konfigurationsuppgift börjar med kanalens namn, som `text` läser. `NetPayload.TaskReply` har redan kanalen och innehållet var för sig. Här finns ingen läsning av föremålstravar, textkomponenter eller registerposter.
 
 ## Konfigurationsuppgifter {#configuration-tasks}
 
