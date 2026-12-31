@@ -134,3 +134,4 @@ grant = ["net_http"]
 24. [Разрешения и лимиты](../../../../plugins/capabilities-and-budgets.md)
 25. [Тестирование плагина](../../../../plugins/testing.md)
 26. [API магазина плагинов](../../../../plugins/store-api.md)
+27. [Перенос мода Fabric](../../../../plugins/porting-fabric.md)
