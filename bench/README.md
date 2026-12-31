@@ -375,6 +375,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`macro_bench.calx`](../src/rig/macro_bench.calx) | Repeated calls to a 20-line macro function rotating four argument sets, beside a plain function doing the same |
 | [`storage_loop_bench.calx`](../src/rig/storage_loop_bench.calx) | A datapack function interleaving 200 `data modify storage` and `scoreboard players add` commands with 0 to 500 storage entries |
 | [`map_marks_bench.calx`](../src/rig/map_marks_bench.calx) | Adding up to 2,000 visible plugin marks and checking 1,000 marks against 10, 100 and 500 loaded plugins |
+| [`packet_profile_bench.calx`](../src/rig/packet_profile_bench.calx) | Writing the packet section of a profile with 0, 1, 20 and 100 players |
 | [`map_fluid_bench.calx`](../src/rig/map_fluid_bench.calx) | 40 ticks of flowing water with 0 and 1,000 loaded maps in the world |
 | [`loot_chest_maps_bench.calx`](../src/rig/loot_chest_maps_bench.calx) | Opening a chest whose loot isn't made yet, with 0, 100 and 1,000 loaded maps |
 | [`selector_predicate_bench.calx`](../src/rig/selector_predicate_bench.calx) | `@e[predicate=...]` over 500 cows with 1 and 30 players on the server, beside `@e[type=cow]` without a predicate |
