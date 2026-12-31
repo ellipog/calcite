@@ -135,3 +135,4 @@ Sidene beskriver ABI 1.178. Hosten har ennå ikke implementert alle funksjonene 
 25. [Test en plugin](../../docs/plugins/testing.md)
 26. [API for pluginbutikken](../../docs/plugins/store-api.md)
 27. [Portere en Fabric-mod](../../docs/plugins/porting-fabric.md)
+28. [Portere en NeoForge- eller Forge-mod](../../docs/plugins/porting-neoforge.md)

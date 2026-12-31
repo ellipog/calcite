@@ -109,7 +109,7 @@ En Fabric-callback som returnerer `false` eller `InteractionResult.FAIL`, blir e
 | `AttachmentRegistry`, `SavedData` | [`@save` og `@session`](data-and-config.md) for en spiller, en entitet, en chunk, en verden eller pluginen |
 | Data på en egen blokkenhet | [`BlockIdentity`](data-and-config.md#data-on-a-custom-block-entity) eller `live_block_entity_write` i en live-instans |
 | En konfigurasjonsfil eller et konfigurasjonsbibliotek | [`@config`](data-and-config.md#config) med innstillinger i `plugins/<id>/config.toml` |
-| `Storage<T>` i Transfer API | I en live-instans bruker du [`calcite.transfer`](live-instance.md#containers-and-stacks) for å få tilgang til ressurslageret til en annen plugin. Svar på `storage_read` og `storage_move` for å gi andre tilgang til ditt eget lager. |
+| `Storage<T>` i Transfer API | I en live-instans bruker du [`calcite.transfer`](live-instance.md#containers-and-stacks) for å få tilgang til ressurslageret til en annen plugin. Svar på `storage_read` og `storage_move` for å gi andre tilgang til ditt eget lager. [Enheter og navnene i de andre lasterne](porting-neoforge.md#items-fluids-and-energy) |
 | Et API for andre mods | [Tjenester](services.md) |
 
 Som standard lastes pluginens `data/` etter verdenens datapacks og har forrang fremfor dem. Filene til en Fabric-mod har lavere prioritet enn verdenens datapacks. For å beholde denne rekkefølgen setter du [`below_world`](registries.md#in-a-data-pack) i pluginens `pack.mcmeta`.

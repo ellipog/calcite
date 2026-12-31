@@ -135,3 +135,4 @@ Te strony opisują ABI w wersji 1.178. Host nie obsługuje jeszcze wszystkich fu
 25. [Testowanie wtyczki](../../docs/plugins/testing.md)
 26. [API sklepu z wtyczkami](../../docs/plugins/store-api.md)
 27. [Przenoszenie moda z platformy Fabric](../../docs/plugins/porting-fabric.md)
+28. [Przenoszenie moda z platformy NeoForge lub Forge](../../docs/plugins/porting-neoforge.md)
