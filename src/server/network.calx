@@ -111092,7 +111092,9 @@ impl Network {
                     let item_id = self.take_entity_id()
                     let seed = self.entity_seed(item_id)
                     let e = ItemEntity.new(item_id, seed, x, y + h, z, if as_left { stack.copy() } else { with_count(stack.copy(), 1) ?? stack.copy() })
+                    self.dropped_by = if self.plugins_listen(EVENT_ENTITY_COMING) { id } else { -1 }
                     self.add_item(d, e, some(me))
+                    self.dropped_by = -1
                     self.item_sees(d, item_id, mut con)
                 }
             }
@@ -123002,6 +123004,25 @@ impl Network {
         if outcome.cancelled { return none }
         return some(stacks_left(outcome, batch))
     }
+    // Plugins' `bucket_use` for `con`, whose bucket `held` in `hand` the mob `id` at `at` is about to fill with `milk`: what they get, none where
+    // they mayn't (CAL-2839).
+    fn milk_let(mut self, con: mut Connection, id: i32, hand: i32, held: Tag?, at: (i32, i32, i32), milk: Tag) -> Tag? {
+        let place = Tag.IntArray([at.0, at.1, at.2])
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(con.player.dim))))
+        fields.insert(String("pos"), place.copy())
+        fields.insert(String("clicked"), place)
+        fields.insert(String("face"), Tag.Int(1))
+        fields.insert(String("hand"), Tag.Int(hand))
+        fields.insert(String("fills"), Tag.Byte(1))
+        fields.insert(String("item"), bundle_unmarked(held?.copy() ?? empty_stack()).0)
+        fields.insert(String("result"), milk.copy())
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        let outcome = self.client_player_event(mut con, EVENT_BUCKET_USE, fields)
+        if outcome.cancelled { return none }
+        return some(if outcome.changed("result") { outcome.field("result") ?? milk.copy() } else { milk.copy() })
+    }
+
     // Plugins' `bucket_entity` for `con`, about to use the bucket in `hand` on the mob `id` of the level `d`,
     // where it goes into one: whether they do (CAL-2835).
     fn bucket_let(mut self, con: mut Connection, d: usize, id: i32, hand: i32) -> bool {
@@ -157468,6 +157489,29 @@ impl Network {
         if done.shorn and shearing_table(mob.species) == none { batch = worn_off.copy() }
         // Where the server does as Paper they're apart by now, and fall as plugins leave them.
         let as_left = self.follows_paper()
+        // Milking is filling a bucket on Paper, so plugins are asked as for one that's filled from a block, recorded on 26.4.1 (round 205a).
+        if as_left and not done.bucketed and self.dry == none and self.plugins_listen(EVENT_BUCKET_USE) {
+            var milk: (Tag, bool)? = none
+            if let (stack, limit) = done.filled { if stack_item(some(stack.copy())) == "minecraft:milk_bucket" { milk = some((stack.copy(), limit)) } }
+            if let (stack, limit) = milk {
+                let at = (mth_floor(mob.living.body.x), mth_floor(mob.living.body.y), mth_floor(mob.living.body.z))
+                es.list.give_back_mob(mob)
+                self.put_entities(d, es)
+                self.holding_drops = false
+                let given = self.milk_let(mut con, p.entity_id, hand, held, at, stack)
+                es = self.take_entities(d)
+                let left = es.list.lend_mob(p.entity_id)
+                if given == none or left == none or con.closing or con.gone or con.player.removed or con.player.dim != d {
+                    if let kept = left { es.list.give_back_mob(kept) }
+                    self.put_entities(d, es)
+                    self.send_inventory(mut con)
+                    return true
+                }
+                self.holding_drops = true
+                mob = left!
+                done.filled = some((given!, limit))
+            }
+        }
         if as_left and done.shorn and (mob.species == SHEEP or mob.species == MOOSHROOM) { batch = singly(batch) }
         if done.shorn and self.dry == none and self.plugins_listen(EVENT_ENTITY_SHEAR) {
             // What its use shows waits for them, and what a sulfur cube has handed over is its own
@@ -157981,6 +158025,7 @@ impl Network {
                 tossed.push(t.copy())
             }
         }
+        let acts = mob.living.shown.any(|s| if let Shown.Acts = s { true } else { false })
         mob.living.shown.clear()
         mob.living.shown_after.clear()
         // A wither's bar named again by a name tag, `setCustomName` (CAL-694), in its team
@@ -158071,6 +158116,14 @@ impl Network {
         }
         if not swings.is_empty() and not done.except_sounds.is_empty() {
             self.send_level_events_with(d, mut con)
+        }
+        // What it does by itself as it's clicked, such as falling in love, is asked of plugins as well, and shown as they leave it (CAL-2839).
+        if acts {
+            let lent = self.lend_moved(mut con)
+            let there = self.take_entities(d)
+            let after = self.shown_acts(there, d, id)
+            self.put_entities(d, after)
+            self.take_lent(mut con, lent)
         }
         if let seen = seen_events {
             for n in events {
@@ -158238,7 +158291,9 @@ impl Network {
                 let seed = self.entity_seed(made)
                 var e = ItemEntity.new(made, seed, mx, my + 1.0, mz, one.copy())
                 e.pickup_delay = 10
+                self.dropped_by = if self.plugins_listen(EVENT_ENTITY_COMING) { id } else { -1 }
                 self.add_item(d, e, some(me))
+                self.dropped_by = -1
                 self.item_sees(d, made, mut con)
                 // Pushed once it's added, `setDeltaMovement`, which its tracker sends as it does.
                 var es_push = self.take_entities(d)
@@ -158263,7 +158318,9 @@ impl Network {
                 let seed = self.entity_seed(made)
                 var e = ItemEntity.new(made, seed, mx, top, mz, one.copy())
                 e.pickup_delay = 10
+                self.dropped_by = if self.plugins_listen(EVENT_ENTITY_COMING) { id } else { -1 }
                 self.add_item(d, e, some(me))
+                self.dropped_by = -1
                 self.item_sees(d, made, mut con)
             }
         }

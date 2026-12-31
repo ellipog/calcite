@@ -2487,6 +2487,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `fills` | `bool` | 否 | 是装满而不是倒空。 |
 | `item` | `item` | 否 | 桶。 |
 | `result` | `item` | 是 | 玩家由此得到的物品。创造模式的玩家会保留倒空的桶。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 被挤奶的牛、哞菇或山羊。仅在这种情况下出现，且只发生在装有为 Paper 制作的插件的服务器上。此时 `pos` 和 `clicked` 是它所站的位置。 可选。 |
 
 ## player_hit_block
 

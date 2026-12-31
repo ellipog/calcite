@@ -2487,6 +2487,7 @@ Ein Spieler füllt gleich einen Eimer aus einem Block oder leert einen.
 | `fills` | `bool` | nein | Ob er gefüllt und nicht geleert wird. |
 | `item` | `item` | nein | Der Eimer. |
 | `result` | `item` | ja | Was der Spieler dafür erhält. Im Kreativmodus behält er den Eimer, den er leert. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kuh, Mooshroom oder Ziege, die gemolken wird. Es ist nur dann da, was auf einem Server mit einem für Paper gemachten Plugin vorkommt. `pos` und `clicked` sind dann die Stelle, an der sie steht. Optional. |
 
 ## player_hit_block
 

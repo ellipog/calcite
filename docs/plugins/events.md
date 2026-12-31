@@ -294,7 +294,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_level_change"` | no | `player`, `old_level`, `new_level` |
 | `"player_advancement_awarded"` | no | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | yes | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*?, `block`?, `face`?, `at`? |
-| `"bucket_use"` | yes | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
+| `"bucket_use"` | yes | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`*, `entity`? |
 | `"player_swing"` | yes | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`?, `entity`? |
 | `"player_hit_block"` | yes | `player`, `pos`, `face`, `item`?, `instant`*, `stays`? |
 | `"player_dig_abort"` | no | `player`, `pos`, `item`? |

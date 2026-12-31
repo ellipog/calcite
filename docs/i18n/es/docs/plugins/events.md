@@ -294,7 +294,7 @@ Un tick dispara como mucho 16 eventos `"status_ping"` y 16 `"pre_auth"`, así qu
 | `"player_level_change"` | no | `player`, `old_level`, `new_level` |
 | `"player_advancement_awarded"` | no | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | sí | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*?, `block`?, `face`?, `at`? |
-| `"bucket_use"` | sí | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
+| `"bucket_use"` | sí | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`*, `entity`? |
 | `"player_swing"` | sí | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`?, `entity`? |
 | `"player_hit_block"` | sí | `player`, `pos`, `face`, `item`?, `instant`*, `stays`? |
 | `"player_dig_abort"` | no | `player`, `pos`, `item`? |

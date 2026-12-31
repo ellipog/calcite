@@ -2487,6 +2487,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `fills` | `bool` | いいえ | 空けるのではなく、満たすのかどうか。 |
 | `item` | `item` | いいえ | バケツ。 |
 | `result` | `item` | はい | 代わりに受け取るもの。クリエイティブモードのプレイヤーは空けたバケツをそのまま持ちます。 |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | 搾乳されるウシ、ムーシュルーム、ヤギ。その場合にだけあり、Paper 用に作られたプラグインのあるサーバーで届きます。このとき `pos` と `clicked` は、その動物が立っている場所です。 省略できます。 |
 
 ## player_hit_block
 

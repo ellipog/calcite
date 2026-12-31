@@ -2487,6 +2487,7 @@ En spiller er i ferd med å fylle en bøtte fra en blokk, eller tømme en.
 | `fills` | `bool` | nei | Om den fylles, og ikke tømmes. |
 | `item` | `item` | nei | Bøtten. |
 | `result` | `item` | ja | Det spilleren får for den. En spiller i kreativ modus beholder den som tømmes. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Kua, mooshroomen eller geita som melkes. Den er bare med da, og det skjer på en server med en plugin laget for Paper. `pos` og `clicked` er da stedet den står på. Valgfritt. |
 
 ## player_hit_block
 

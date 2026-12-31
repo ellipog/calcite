@@ -294,7 +294,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_level_change"` | いいえ | `player`, `old_level`, `new_level` |
 | `"player_advancement_awarded"` | いいえ | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | はい | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*?, `block`?, `face`?, `at`? |
-| `"bucket_use"` | はい | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
+| `"bucket_use"` | はい | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`*, `entity`? |
 | `"player_swing"` | はい | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`?, `entity`? |
 | `"player_hit_block"` | はい | `player`, `pos`, `face`, `item`?, `instant`*, `stays`? |
 | `"player_dig_abort"` | いいえ | `player`, `pos`, `item`? |

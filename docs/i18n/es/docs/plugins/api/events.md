@@ -2487,6 +2487,7 @@ Un jugador está a punto de llenar un cubo con un bloque, o de vaciar uno.
 | `fills` | `bool` | no | Si se llena, y no se vacía. |
 | `item` | `item` | no | El cubo. |
 | `result` | `item` | sí | Lo que recibe a cambio. Un jugador en modo creativo conserva el que vacía. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La vaca, champiñaca o cabra que se ordeña. Solo está en ese caso, que se da en un servidor con un plugin hecho para Paper. `pos` y `clicked` son entonces el lugar donde está. Opcional. |
 
 ## player_hit_block
 

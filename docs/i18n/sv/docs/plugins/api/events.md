@@ -2487,6 +2487,7 @@ En spelare är på väg att fylla en hink från ett block, eller tömma en.
 | `fills` | `bool` | nej | Om den fylls, och inte töms. |
 | `item` | `item` | nej | Hinken. |
 | `result` | `item` | ja | Det spelaren får för den. En spelare i kreativt läge behåller den som töms. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Kon, svampkon eller geten som mjölkas. Den finns bara med då, och det sker på en server med ett plugin gjort för Paper. `pos` och `clicked` är då platsen där den står. Valfritt. |
 
 ## player_hit_block
 

@@ -2487,6 +2487,7 @@ Gracz ma napełnić wiadro z bloku albo je opróżnić.
 | `fills` | `bool` | nie | Czy jest napełniane, a nie opróżniane. |
 | `item` | `item` | nie | Wiadro. |
 | `result` | `item` | tak | Co gracz otrzymuje w zamian. Gracz w trybie kreatywnym zachowuje opróżniane wiadro. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Krowa, muchomorowa krowa lub koza, która jest dojona. Pole występuje tylko wtedy, na serwerze z wtyczką stworzoną dla Papera. `pos` i `clicked` to wówczas miejsce, w którym stoi. Opcjonalne. |
 
 ## player_hit_block
 

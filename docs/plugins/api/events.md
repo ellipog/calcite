@@ -2487,6 +2487,7 @@ A player is about to fill a bucket from a block, or to empty one.
 | `fills` | `bool` | no | Whether it's filled, and not emptied. |
 | `item` | `item` | no | The bucket. |
 | `result` | `item` | yes | What they get for it. A player in creative mode keeps the one they empty. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The cow, mooshroom or goat that's milked. It's only there for that, which comes on a server with a plugin made for Paper. `pos` and `clicked` are then where it stands. Optional. |
 
 ## player_hit_block
 

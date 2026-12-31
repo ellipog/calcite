@@ -2487,6 +2487,7 @@ Um jogador está prestes a encher um balde com um bloco, ou a esvaziar um.
 | `fills` | `bool` | não | Se é enchido, e não esvaziado. |
 | `item` | `item` | não | O balde. |
 | `result` | `item` | sim | O que recebe por ele. Um jogador no modo criativo mantém o que esvazia. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A vaca, coguvaca ou cabra que é ordenhada. Só está presente nesse caso, que acontece em um servidor com um plugin feito para o Paper. `pos` e `clicked` são então o lugar onde ela está. Opcional. |
 
 ## player_hit_block
 
