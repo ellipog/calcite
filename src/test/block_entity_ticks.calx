@@ -14,6 +14,7 @@ module test.block_entity_ticks
 
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
+import random.taped.{TapedRandom}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import registry.registry.{Registry, Tag as RegistryTag}
@@ -39,6 +40,7 @@ import world.world_causes.{CAUSE_SPREAD, cause_bit}
 import world.block_entity_ticks.{HOPPER_TICKER}
 import world.block_level.{MovingPiston, Openers, SHULKER_OPENED, SHULKER_OPENING, SHULKER_CLOSING, SHULKER_CLOSED}
 import world.item_entity.{ItemEntity}
+import world.minecart.{Minecart}
 import world.light.{LightStates, SkySources}
 import world.loot.{Loot}
 import world.level_queue.{PluginBlock, QueueEntry}
@@ -1451,6 +1453,67 @@ fn asked_without_room(eager: bool) {
         assert(waits == (if asks { 8 } else { 0 }), "asked {asks}, profile {eager}: the hopper waits {waits}")
         let Tag.Compound(left) = level.block_entity_tag(4, -59, 4) ?? Tag.End else panic("missing barrel")
         check(left["Items"].java_equals(dirt), "the barrel's dirt moved")
+    }
+}
+
+// A plugin that puts stone in place of what goes, and has a hopper look into the barrel at 8, -59, 9.
+struct GivesStone {}
+
+impl BlockRuleCalls for GivesStone {
+    fn call_rule(self, ask: RuleAsk, here: u64, time: i64) -> RuleCall {
+        return RuleCall.NoCaller
+    }
+
+    fn item_moving(self, here: u64, move: ItemMove) -> MoveSaid {
+        return MoveSaid.Give(hopper_slot(0, "minecraft:stone", 1))
+    }
+
+    fn ask_work(self, here: u64, what: WorkAsk, pos: BlockPos, fields: own JavaHashMap<String, Tag>) -> WorkSaid {
+        var said = fields
+        if what == WorkAsk.HopperSearch {
+            var there = JavaHashMap<String, Tag>()
+            there.insert(String("pos"), Tag.IntArray([8, -59, 9]))
+            said.insert(String("found"), Tag.Compound(there))
+        }
+        return WorkSaid { fields: said }
+    }
+}
+
+// A hopper minecart with something in every slot, under a barrel or a chest minecart it has no room for anything
+// from. A plugin that's asked where it looks, which slots it may take from or what goes is asked here too, so no pull
+// is refused at once then (CAL-2835). What it takes shows that it was asked.
+fn asked_of_full_carts(f: Facts) {
+    for what in ["nothing", "moves", "slots", "search"] {
+        for boxed in [false, true] {
+            var level = flat_level(f)
+            level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+            level.rule_calls = some(GivesStone {})
+            level.item_moves = what == "moves"
+            if what == "slots" { level.set_work_asks(ask_bit(WorkAsk.HopperTransfer)) }
+            if what == "search" { level.set_work_asks(ask_bit(WorkAsk.HopperSearch)) }
+            set(mut level, 8, -59, 9, named(f, "barrel"), "the plugin's barrel")
+            level.set_block_entity_value(8, -59, 9, "Items", Tag.List([hopper_slot(0, "minecraft:stone", 2)]))
+            var es = Entities.new()
+            var cart = Minecart.placed(3, 11i64, 4.5, -60.0, 9.5, String("minecraft:hopper_minecart"))
+            for i in 0..cart.items.len() { cart.items[i] = some(hopper_slot(i32.wrap(i), "minecraft:stone", 1)) }
+            es.add_cart(cart)
+            if boxed {
+                var box = Minecart.placed(4, 12i64, 4.5, -58.9, 9.5, String("minecraft:chest_minecart"))
+                box.items[0] = some(hopper_slot(0, "minecraft:dirt", 2))
+                es.add_cart(box)
+            } else {
+                set(mut level, 4, -59, 9, named(f, "barrel"), "barrel over the cart")
+                level.set_block_entity_value(4, -59, 9, "Items", Tag.List([hopper_slot(0, "minecraft:dirt", 2)]))
+            }
+            let refused = level.cart_pull_refused(4, -59, 9, 3, es)
+            assert(refused == (what == "nothing" and not boxed), "asked of {what}, boxed {boxed}: refused in place {refused}")
+            if refused { continue }
+            let w = es.hopper_world_near_cart(3, BlockPos { x: 4, y: -59, z: 9 })
+            let (_, found, took) = level.cart_pulls(4, -59, 9, 3, w)
+            let at_once = level.entity_pulls_refused
+            assert(at_once == (if what == "nothing" { 1u64 } else { 0u64 }), "asked of {what}, boxed {boxed}: {at_once} refused at once")
+            assert(found and took == (what == "moves" or what == "search"), "asked of {what}, boxed {boxed}: found {found}, took {took}")
+        }
     }
 }
 
@@ -4661,6 +4724,147 @@ fn refused_edge_reads(f: Facts, eager: bool) {
     assert(read == beside, "refused beside, profile {eager}, got {read}, wanted {beside}")
 }
 
+// A hopper minecart with something in every slot, under containers it has no room for anything
+// from. `cart_pull_refused` leaves what the ordinary pull does: the chunks read last,
+// the chunks to save and the stacks. It leaves alone what it can't tell, and what fits.
+fn refused_cart_reads(f: Facts) {
+    let chest = with(f, named(f, "chest"), "facing", "south")
+    let north = with(f, named(f, "chest"), "facing", "north")
+    let (right, left) = (with(f, chest, "type", "right"), with(f, chest, "type", "left"))
+    let none_in = List<Tag>()
+    let one: List<Tag> = [hopper_slot(3, "minecraft:dirt", 1)]
+    let two: List<Tag> = [hopper_slot(0, "minecraft:dirt", 2), hopper_slot(1, "minecraft:oak_log", 1), hopper_slot(4, "minecraft:dirt", 2)]
+    let sand: List<Tag> = [hopper_slot(0, "minecraft:sand", 1)]
+    let fits: List<Tag> = [hopper_slot(0, "minecraft:dirt", 2), hopper_slot(1, "minecraft:stone", 2)]
+    var predicate = JavaHashMap<String, Tag>()
+    predicate.insert(String("minecraft:can_break"), Tag.Compound(JavaHashMap<String, Tag>()))
+    var breaker = JavaHashMap<String, Tag>()
+    breaker.insert(String("Slot"), Tag.Byte(0i8))
+    breaker.insert(String("id"), Tag.Str(String("minecraft:dirt")))
+    breaker.insert(String("count"), Tag.Int(1))
+    breaker.insert(String("components"), Tag.Compound(predicate))
+    let marked: List<Tag> = [Tag.Compound(breaker)]
+    let backwards: List<Tag> = [hopper_slot(4, "minecraft:dirt", 1), hopper_slot(0, "minecraft:dirt", 1)]
+    // The container over the cart, the other half's place and state, what each holds, and whether
+    // the cart's pull is refused in place.
+    let cases: List<(str, u32, i32, u32, List<Tag>, List<Tag>, bool)> = [
+        ("barrel, one", named(f, "barrel"), 0, 0u32, one.copy(), none_in.copy(), true),
+        ("barrel, more", named(f, "barrel"), 0, 0u32, two.copy(), none_in.copy(), true),
+        ("barrel, a stack the cart's is full of", named(f, "barrel"), 0, 0u32, sand.copy(), none_in.copy(), true),
+        ("dropper", named(f, "dropper"), 0, 0u32, two.copy(), none_in.copy(), true),
+        ("hopper", named(f, "hopper"), 0, 0u32, two.copy(), none_in.copy(), true),
+        ("single chest", chest, 0, 0u32, two.copy(), none_in.copy(), true),
+        ("double chest", right, 1, left, one.copy(), two.copy(), true),
+        ("double chest, other half first", with(f, north, "type", "left"), 1, with(f, north, "type", "right"), two.copy(), one.copy(), true),
+        ("double chest, one half empty", right, 1, left, two.copy(), none_in.copy(), true),
+        ("two right halves", right, 1, right, two.copy(), fits.copy(), true),
+        ("barrel, one that fits", named(f, "barrel"), 0, 0u32, fits.copy(), none_in.copy(), false),
+        ("double chest, one that fits in the other half", right, 1, left, two.copy(), fits.copy(), false),
+        ("furnace", named(f, "furnace"), 0, 0u32, one.copy(), none_in.copy(), false),
+        ("adventure predicate", named(f, "barrel"), 0, 0u32, marked, none_in.copy(), false),
+        ("slots out of order", named(f, "barrel"), 0, 0u32, backwards, none_in.copy(), false),
+    ]
+    for (name, state, beside, other, held, held_beside, refused) in cases {
+        for x in [4, 15] {
+            var asked = List<String>()
+            for in_place in [true, false] {
+                var level = flat_level(f)
+                level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+                set(mut level, x, -59, 15, state, "container over the cart")
+                level.set_block_entity_value(x, -59, 15, "Items", Tag.List(held.copy()))
+                if beside != 0 {
+                    set(mut level, x + beside, -59, 15, other, "other half")
+                    level.set_block_entity_value(x + beside, -59, 15, "Items", Tag.List(held_beside.copy()))
+                }
+                var es = Entities.new()
+                var cart = Minecart.placed(3, 11i64, f64(x) + 0.5, -60.0, 15.5, String("minecraft:hopper_minecart"))
+                for i in 0..cart.items.len() {
+                    cart.items[i] = some(if i == 2 { hopper_slot(2, "minecraft:sand", 64) } else { hopper_slot(i32.wrap(i), "minecraft:stone", 1) })
+                }
+                es.add_cart(cart)
+                level.save_eagerly(1000, false)
+                for cx in [0, 1] { check(not level.is_unsaved(ChunkPos { x: cx, z: 0 }), "a chunk wasn't saved") }
+                stale_center(level)
+                var handled = false
+                if in_place {
+                    handled = level.cart_pull_refused(x, -59, 15, 3, es)
+                    assert(handled == refused, "{name} at {x}: refused in place {handled}")
+                }
+                if not handled {
+                    let w = es.hopper_world_near_cart(3, BlockPos { x: x, y: -59, z: 15 })
+                    let (_, found, took) = level.cart_pulls(x, -59, 15, 3, w)
+                    let fitting = held == fits or (held_beside == fits and other == left)
+                    assert(found and took == fitting, "{name} at {x}: found {found}, took {took}")
+                }
+                let mine = level.block_entity_tag(x, -59, 15) ?? Tag.End
+                let theirs = level.block_entity_tag(x + 1, -59, 15) ?? Tag.End
+                let unsaved = [0, 1].map(|cx| level.is_unsaved(ChunkPos { x: cx, z: 0 }))
+                if refused { assert(unsaved[0] == (name != "hopper"), "{name} at {x}: its chunk to save {unsaved[0]}") }
+                asked.push("{level.asked_chunks_snapshot()} {unsaved} {mine} {theirs}")
+            }
+            assert(asked[0] == asked[1], "{name} at {x}: {asked[0]}, wanted {asked[1]}")
+        }
+    }
+}
+
+// A full hopper minecart between two container entities, one of which has something that fits. The
+// refused pull still draws which of them it asks, and does no less than one a plugin follows, which
+// is always done in full. What must be seen, or filled first, isn't refused at once.
+fn refused_cart_boxes(f: Facts) {
+    var predicate = JavaHashMap<String, Tag>()
+    predicate.insert(String("minecraft:can_break"), parse(String("\{blocks:\"minecraft:chest\",nbt:\"\{\}\"\}"))!)
+    var breaker = JavaHashMap<String, Tag>()
+    breaker.insert(String("Slot"), Tag.Byte(1i8))
+    breaker.insert(String("id"), Tag.Str(String("minecraft:dirt")))
+    breaker.insert(String("count"), Tag.Int(1))
+    breaker.insert(String("components"), Tag.Compound(predicate))
+    let marked = Tag.Compound(breaker)
+    for case in ["plain", "marked", "source loot", "taker loot"] {
+        var refusals = 0
+        var takes = 0
+        for draw in 0..12 {
+            var ends = List<String>()
+            for watched in [false, true] {
+                var level = flat_level(f)
+                level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+                level.set_random(TapedRandom.new(0))
+                for _ in 0..draw { _ = level.next_int_below(2) }
+                var es = Entities.new()
+                var cart = Minecart.placed(3, 11i64, 4.5, -60.0, 9.5, String("minecraft:hopper_minecart"))
+                for i in 0..cart.items.len() { cart.items[i] = some(hopper_slot(i32.wrap(i), "minecraft:stone", 1)) }
+                if case == "taker loot" { cart.loot_table = some(String("minecraft:chests/none")) }
+                es.add_cart(cart)
+                for (id, holds) in [(4, "minecraft:dirt"), (5, "minecraft:stone")] {
+                    var box = Minecart.placed(id, 12i64, 4.5, -58.9, 9.5, String("minecraft:chest_minecart"))
+                    box.items[0] = some(hopper_slot(0, holds, 2))
+                    if case == "marked" { box.items[1] = some(marked.copy()) }
+                    if case == "source loot" { box.loot_table = some(String("minecraft:chests/none")) }
+                    es.add_cart(box)
+                }
+                var w = es.hopper_world_near_cart(3, BlockPos { x: 4, y: -59, z: 9 })
+                w.noting_held = watched
+                let (after, found, took) = level.cart_pulls(4, -59, 9, 3, w)
+                check(found, "neither chest minecart was reached")
+                let left = after else panic("what the hopper reaches is gone")
+                var held = "{took}"
+                for b in left.boxes { held.push_str(" {b.id} {b.slots} {b.loot_table} {b.unpacked}") }
+                held.push_str(" {level.next_int_below(1000000)}")
+                ends.push(held)
+                let at_once = level.entity_pulls_refused
+                if watched or case != "plain" {
+                    assert(at_once == 0u64, "{case}, watched {watched}: refused at once")
+                } else {
+                    assert(at_once == (if took { 0u64 } else { 1u64 }), "{case}: took {took}, {at_once} refused at once")
+                    if took { takes += 1 } else { refusals += 1 }
+                }
+                if watched and case == "plain" { check(left.boxes.any(|b| not b.steps.is_empty()), "a plugin wasn't told of the stack taken out") }
+            }
+            assert(ends[0] == ends[1], "{case}, draw {draw}: {ends[0]}, wanted {ends[1]}")
+        }
+        if case == "plain" { assert(refusals > 0 and takes > 0, "{refusals} refused and {takes} took, of either chest minecart") }
+    }
+}
+
 // The receiver ticks first after a run of empty turns. Its failed pull
 // is fast, but the named stone makes the later push use the ordinary
 // transfer. Restoring the previous clock must not undo the receiver's turn.
@@ -4990,6 +5194,9 @@ pub fn main() {
         refused_edge_reads(facts(), eager)
         asked_without_room(eager)
     }
+    refused_cart_reads(facts())
+    refused_cart_boxes(facts())
+    asked_of_full_carts(facts())
     cooling_hearing()
     empty_receiver_turn()
     first_hopper_timers()

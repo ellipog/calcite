@@ -493,13 +493,20 @@ fn suck<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level:
     if try ask_holder(f, mut level, HolderUse.Pull, x, y + 1, z, DOWN, BlockPos { x: x, y: y, z: z }) {
         return false
     }
-    let there = match try reach_store(f, mut level, x, y + 1, z) {
+    let above = try reach_store(f, mut level, x, y + 1, z)
+    let shared = level.world_loot() else return false
+    let there = match above {
         some(found) => some(found),
-        none => entity_store(f, mut level, x, y + 1, z),
+        none => match pick_entity(mut level, cell_box(x, y + 1, z)) {
+            some(k) => {
+                if box_leaves(mut level, me, k, shared.value) { return false }
+                some(box_store(f, mut level, k))
+            },
+            none => none,
+        },
     }
     let at = BlockPos { x: x, y: y, z: z }
     let reached = try searched(f, mut level, at, BlockPos { x: x, y: y + 1, z: z }, false, there)
-    let shared = level.world_loot() else return false
     var source = reached else return try suck_items(f, mut level, mut me, shared.value, hoppers)
     return try pull_from(f, mut level, mut me, mut source, at, hoppers)
 }
@@ -518,20 +525,33 @@ pub fn cart_pulls<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fac
         }
     }
     // The container block above it, else a container entity about there (CAL-388).
-    var found = try reach_store(f, mut level, x, y + 1, z)
-    match found {
-        some(_) => {},
-        none => found = cart_entity_store(f, mut level, k),
+    let above = try reach_store(f, mut level, x, y + 1, z)
+    let there = match above {
+        some(block) => some(block),
+        none => match pick_above(mut level, k) {
+            some(from) => {
+                let shared = level.world_loot() else return (true, false)
+                let taker = cart_store(mut level, k) else return (true, false)
+                if box_leaves(mut level, taker, from, shared.value) { return (true, false) }
+                some(box_store(f, mut level, from))
+            },
+            none => none,
+        },
     }
     let at = BlockPos { x: x, y: y, z: z }
-    let reached = try searched(f, mut level, at, BlockPos { x: x, y: y + 1, z: z }, false, found)
+    let reached = try searched(f, mut level, at, BlockPos { x: x, y: y + 1, z: z }, false, there)
     var source = reached else return (false, false)
-    let w = level.take_hopper_world() else return (true, false)
+    var me = cart_store(mut level, k) else return (true, false)
+    return (true, try pull_from(f, mut level, mut me, mut source, at, hoppers))
+}
+
+// The hopper minecart at `k` of what the hopper reaches, its loot left to come.
+fn cart_store<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, k: usize) -> Store? {
+    let w = level.take_hopper_world() else return none
     let slots = w.boxes[k].slots.copy()
     let depth = w.boxes[k].passenger_depth
     level.put_hopper_world(w)
-    var me = Store { kind: ENTITY, slots: slots, entity: k, passenger_depth: depth }
-    return (true, try pull_from(f, mut level, mut me, mut source, at, hoppers))
+    return some(Store { kind: ENTITY, slots: slots, entity: k, passenger_depth: depth })
 }
 
 // `suckInItems`' taking from the container `source` above `me`, which is in the block `here`: each slot
@@ -796,38 +816,73 @@ fn place_of<L: BlockLevel>(level: mut L, s: Store) -> MovePlace {
 
 // `getEntityContainer` at the block x, y, z (CAL-277): of the container entities alive whose boxes
 // meet it, one at random from the level's, `nextInt`, where there's any, its loot made first
-// where it's still to come, as `entity_store_in` has it (CAL-388).
+// where it's still to come, as `box_store` has it (CAL-388).
 fn entity_store<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32) -> Store? {
-    let b = Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x) + 1.0, max_y: f64(y) + 1.0, max_z: f64(z) + 1.0 }
-    return entity_store_in(f, mut level, b)
+    let k = pick_entity(mut level, cell_box(x, y, z)) else return none
+    return some(box_store(f, mut level, k))
 }
 
-// `getEntityContainer` about the place the hopper minecart at `k` pulls from (CAL-388), as
-// `entity_store`, but in its own box there; none where it isn't a hopper minecart.
-fn cart_entity_store<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, k: usize) -> Store? {
+fn cell_box(x: i32, y: i32, z: i32) -> Aabb {
+    return Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x) + 1.0, max_y: f64(y) + 1.0, max_z: f64(z) + 1.0 }
+}
+
+// `pick_entity` about the place the hopper minecart at `k` pulls from (CAL-388), in its own box
+// there; none where it isn't a hopper minecart.
+fn pick_above<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, k: usize) -> usize? {
     let w = level.take_hopper_world() else return none
     let above = w.boxes[k].above
     level.put_hopper_world(w)
     let b = above else return none
-    return entity_store_in(f, mut level, b)
+    return pick_entity(mut level, b)
 }
 
-// `getEntityContainer` in the box `b`. One whose loot's still to come is filled first, for no
-// one, as its first `getItem` unpacks it, `unpackChestVehicleLootTable` (CAL-388).
-fn entity_store_in<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, b: Aabb) -> Store? {
+// Which container entity `getEntityContainer` takes in the box `b`, by its place among what the
+// hopper reaches.
+fn pick_entity<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, b: Aabb) -> usize? {
     let w = level.take_hopper_world() else return none
     let found = w.boxes_in(b)
-    if found.is_empty() {
-        level.put_hopper_world(w)
-        return none
-    }
-    let k = found[usize.wrap(level.next_int_below(i32.wrap(found.len())))]
-    let depth = w.boxes[k].passenger_depth
     level.put_hopper_world(w)
+    if found.is_empty() { return none }
+    return some(found[usize.wrap(level.next_int_below(i32.wrap(found.len())))])
+}
+
+// The container entity at `k`. One whose loot's still to come is filled first, for no one, as its
+// first `getItem` unpacks it, `unpackChestVehicleLootTable` (CAL-388).
+fn box_store<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, k: usize) -> Store {
+    var depth = 0
+    if let w = level.take_hopper_world() {
+        depth = w.boxes[k].passenger_depth
+        level.put_hopper_world(w)
+    }
     // A selected vehicle that refused its fill is still a container, with no
     // accessible slots. Only absence allows loose-item suction or dropper ejection.
     let slots = unpack_box(f, mut level, k) ?? List<Tag?>()
-    return some(Store { kind: ENTITY, slots: slots, entity: k, passenger_depth: depth })
+    return Store { kind: ENTITY, slots: slots, entity: k, passenger_depth: depth }
+}
+
+// Whether `me`, all of its slots taken, has no room for anything the container entity at `k`
+// holds, and nothing sees it try. `pull_from` would then change nothing, so the entity's stacks
+// needn't be copied for it.
+fn box_leaves<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, me: Store, k: usize, loot: Loot) -> bool {
+    // Plugins are asked before that, where it looks and of what goes (CAL-2835).
+    if level.asks_of_hoppers() { return false }
+    if level.old_hopper_signals() or me.slots.any(|s| s == none) or me.parts.any(|p| p.pending) { return false }
+    if me.kind != HOPPER and me.kind != ENTITY { return false }
+    let open = slots_with_room(me, loot)
+    let w = level.take_hopper_world() else return false
+    var leaves = not w.noting_held and w.boxes[k].loot_table == none and (me.kind != ENTITY or w.boxes[me.entity].loot_table == none)
+    if leaves {
+        for held in w.boxes[k].slots {
+            let stack = held else continue
+            if wants_mark(held) or open.any(|i| merges(me.slots[i], stack)) {
+                leaves = false
+                break
+            }
+        }
+    }
+    level.put_hopper_world(w)
+    if leaves { level.entity_pull_refused() }
+    return leaves
 }
 
 // The slots of the container entity at `k` of what the hopper reaches, its loot made first where
@@ -835,9 +890,14 @@ fn entity_store_in<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
 // the world (CAL-678), its table then to go (CAL-388).
 fn unpack_box<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, k: usize) -> List<Tag?>? {
     let w = level.take_hopper_world() else return none
+    if w.boxes[k].loot_table == none {
+        let slots = w.boxes[k].slots.copy()
+        level.put_hopper_world(w)
+        return some(slots)
+    }
     let reached = w.boxes[k].copy()
     level.put_hopper_world(w)
-    let table = reached.loot_table else return some(reached.slots.copy())
+    let table = reached.loot_table else return none
     var given = LootParams {}
     level.give_lent_loot(mut given, none)
     let slots = vehicle_loot(f, mut level, table.copy(), reached.loot_seed, reached.at, reached.slots.len(), given, CONTAINER_STACK_DEPTH + reached.passenger_depth) else return none
