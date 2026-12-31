@@ -134,3 +134,4 @@ ABI 的当前版本为 1.178。为 `calcite_v1` 构建的插件可以在 ABI 主
 24. [能力与预算](../../docs/plugins/capabilities-and-budgets.md)
 25. [测试插件](../../docs/plugins/testing.md)
 26. [插件商店 API](../../docs/plugins/store-api.md)
+27. [移植 Fabric 模组](../../docs/plugins/porting-fabric.md)

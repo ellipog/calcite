@@ -134,3 +134,4 @@ As páginas descrevem a ABI 1.178. O host ainda não implementa todas as funçõ
 24. [Capacidades e orçamentos](../../docs/plugins/capabilities-and-budgets.md)
 25. [Testar um plugin](../../docs/plugins/testing.md)
 26. [API da loja de plugins](../../docs/plugins/store-api.md)
+27. [Portar um mod do Fabric](../../docs/plugins/porting-fabric.md)

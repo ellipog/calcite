@@ -134,3 +134,4 @@ Te strony opisują ABI w wersji 1.178. Host nie obsługuje jeszcze wszystkich fu
 24. [Uprawnienia wtyczek i budżety czasu](../../docs/plugins/capabilities-and-budgets.md)
 25. [Testowanie wtyczki](../../docs/plugins/testing.md)
 26. [API sklepu z wtyczkami](../../docs/plugins/store-api.md)
+27. [Przenoszenie moda z platformy Fabric](../../docs/plugins/porting-fabric.md)
