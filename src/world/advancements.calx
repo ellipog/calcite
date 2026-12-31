@@ -243,6 +243,21 @@ pub struct Advancements {
     laid_out: List<usize> = List<usize>()
 }
 
+// Where an advancement's parent is: it names none, it names one that isn't there, or its place.
+enum Above {
+    Root
+    Missing
+    At(usize)
+}
+
+// The advancement `id` from what its codec wrote, or none where that can't be read.
+fn read_advancement(id: Identifier, written: List<u8>) -> Advancement? {
+    var pos: usize = 0
+    var accounter = Accounter.unlimited()
+    let ok(value) = read_any(written, mut pos, mut accounter) else return none
+    return some(Advancement.of(id.to_string(), value))
+}
+
 impl Advancements {
     /// The advancements of `r`'s `advancement` registry, and their tree, with vanilla's lines for
     /// those that couldn't be put in it, and how many were, in `logs`. Each is checked first, as
@@ -267,15 +282,21 @@ impl Advancements {
         var all = List<Advancement>()
         if let at = r.find_reloadable(String("advancement")) {
             let n = r.reloadable[at].entries.len().min(r.reloadable[at].contents.len())
+            // Each is read on its own, so they're read at once, as a data pack may have hundreds of
+            // thousands, then taken in the registry's order.
+            var read = List<Advancement?>()
+            read.reserve(n)
+            for _ in 0..n {
+                read.push(none)
+            }
+            parallel for k in 0usize..n {
+                read[k] = read_advancement(r.reloadable[at].entries[k], r.reloadable[at].contents[k])
+            }
             all.reserve(n)
             for k in 0..n {
-                var pos: usize = 0
-                var accounter = Accounter.unlimited()
-                let value = match read_any(r.reloadable[at].contents[k], mut pos, mut accounter) {
-                    ok(v) => v,
-                    err(_) => continue,
+                if let a = read[k].take() {
+                    all.push(a)
                 }
-                all.push(Advancement.of(r.reloadable[at].entries[k].to_string(), value))
             }
         }
         return Advancements.made(all, mut logs)
@@ -294,12 +315,24 @@ impl Advancements {
         out.id_hashes.reserve(n)
         out.req_names.reserve(n)
         out.child_pos.reserve(n)
+        // What each needs no other for is worked out at once, as in `build`.
+        var named = List<(Identifier, i32, List<String>)?>()
+        named.reserve(n)
+        for _ in 0..n {
+            named.push(none)
+        }
+        parallel for i in 0usize..n {
+            let id = identifier(all[i].id)
+            let hash = id.java_hash()
+            named[i] = some((id, hash, all[i].names()))
+        }
         for i in 0..n {
             out.by_id.insert(all[i].id.copy(), i)
-            let parsed_id = identifier(all[i].id)
-            out.id_hashes.push(parsed_id.java_hash())
-            out.ids.push(parsed_id)
-            out.req_names.push(all[i].names())
+            if let (id, hash, names) = named[i].take() {
+                out.ids.push(id)
+                out.id_hashes.push(hash)
+                out.req_names.push(names)
+            }
             out.placed.push(false)
             out.parents.push(none)
             out.children.push(List<usize>())
@@ -402,14 +435,29 @@ impl Advancements {
     // `removeIf(tryInsert)`, so one may follow its parent in the same pass; those whose parents
     // never come are logged and left out.
     fn add_all(mut self, logs: mut List<Entry>) {
+        let n = self.all.len()
+        var above = List<Above>()
+        above.reserve(n)
         var left = List<usize>()
-        for i in 0..self.all.len() {
+        left.reserve(n)
+        for i in 0..n {
+            above.push(Above.Missing)
             left.push(i)
+        }
+        // Each's parent is looked up once, all at once, as nothing changes where they are.
+        parallel for i in 0usize..n {
+            if let p = self.all[i].parent {
+                if let at = self.by_id.get(p) {
+                    above[i] = Above.At(at)
+                }
+            } else {
+                above[i] = Above.Root
+            }
         }
         while not left.is_empty() {
             var still = List<usize>()
             for i in left {
-                if not self.try_insert(i) {
+                if not self.try_insert(i, above[i]) {
                     still.push(i)
                 }
             }
@@ -429,21 +477,20 @@ impl Advancements {
         logs.push(Entry.info("Loaded {self.nodes.len()} advancements").on(String("Worker-Main-1")))
     }
 
-    // `tryInsert`: the advancement `i` put in the tree under its parent, if it has none or its
-    // parent's there.
-    fn try_insert(mut self, i: usize) -> bool {
-        var parent: usize? = none
-        if let p = self.all[i].parent {
-            let at = self.by_id.get(p) else return false
-            if not self.placed[at] {
-                return false
-            }
-            parent = some(at)
+    // `tryInsert`: the advancement `i` put in the tree under its parent, `above`, if it has none or
+    // its parent's there.
+    fn try_insert(mut self, i: usize, above: Above) -> bool {
+        match above {
+            Above.Missing => return false,
+            Above.Root => {},
+            Above.At(at) => {
+                if not self.placed[at] {
+                    return false
+                }
+                self.children[at].push(i)
+                self.parents[i] = some(at)
+            },
         }
-        if let p = parent {
-            self.children[p].push(i)
-        }
-        self.parents[i] = parent
         self.placed[i] = true
         self.nodes.push(i)
         return true

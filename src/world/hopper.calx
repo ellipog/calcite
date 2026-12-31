@@ -34,6 +34,7 @@ import world.callbacks.{BLOCK_HOLDS, HolderUse}
 import world.brewing.{is_reagent}
 import world.container_loot.{items_of, vehicle_loot}
 import world.containers.{chest_parts, items_at, set_book}
+import world.digging.{wants_mark}
 import world.drops.{DropLevel, loot_too_deep}
 import world.furnace.{input_set}
 import world.plugin_asks.{ItemMove, MovePlace, MoveSaid, WorkAsk, place_named}
@@ -270,19 +271,20 @@ pub fn hopper_tick_suck<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(
         if not f.any_callbacks(BLOCK_HOLDS) {
             if let (pulled, to_touch) = try level.try_hopper_pull(f, BlockPos { x: x, y: y, z: z }, BlockPos { x: x, y: y + 1, z: z }) {
                 handled_fast = true
-                if pulled {
-                    changed = true
-                    for tp in to_touch {
-                        match touch(f, mut level, tp.x, tp.y, tp.z) {
-                            ok => {},
-                            err(thrown) => {
-                                if thrown != loot_too_deep() {
-                                    fail thrown
-                                }
-                                break
-                            },
-                        }
+                if pulled { changed = true }
+                var settled: BlockPos? = none
+                for tp in to_touch {
+                    if settled == some(tp) { continue }
+                    match touch(f, mut level, tp.x, tp.y, tp.z) {
+                        ok => {},
+                        err(thrown) => {
+                            if thrown != loot_too_deep() {
+                                fail thrown
+                            }
+                            break
+                        },
                     }
+                    settled = if level.touch_settled(f, tp) { some(tp) } else { none }
                 }
             }
         }
@@ -539,6 +541,9 @@ fn pull_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
     let shared = level.world_loot() else return false
     let blocked = blocked_slots(mut level, here, source, me, false)
     let n_slots = slot_count_for(source, DOWN)
+    let unwatched = unwatched_pull(f, mut level, me, source)
+    let open = if unwatched { slots_with_room(me, shared.value) } else { List<usize>() }
+    var settled: usize? = none
     for si in 0..n_slots {
         let slot = slot_at_for(source, DOWN, si)
         if blocked.contains(i32.wrap(slot)) { continue }
@@ -546,6 +551,26 @@ fn pull_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
         try open_slot(f, mut level, mut source, slot)
         if source.slots[slot] == none {
             continue
+        }
+        // One `me` has no room for is taken out and put straight back. Where nothing sees that,
+        // all it leaves is the `setChanged` of the part it's in, and one more for the last of a
+        // stack, `setItem`. They matter only while they change which chunks were read last.
+        if unwatched and not wants_mark(source.slots[slot]) {
+            if let stack = source.slots[slot] {
+                if not open.any(|i| merges(me.slots[i], stack)) {
+                    if source.kind == PLAIN or source.kind == SHULKER {
+                        let part = part_of(source, slot)
+                        if settled != some(part) and fits_store(me, stack, shared.value) {
+                            let p = source.parts[part]
+                            for _ in 0..(if tag_count(stack) == 1 { 2 } else { 1 }) {
+                                try touch(f, mut level, p.x, p.y, p.z)
+                            }
+                            settled = if level.touch_settled(f, BlockPos { x: p.x, y: p.y, z: p.z }) { some(part) } else { none }
+                        }
+                    }
+                    continue
+                }
+            }
         }
         // `JukeboxBlockEntity.canTakeItem` and `ChiseledBookShelfBlockEntity.canTakeItem` call
         // `into.hasAnyMatching(...)`, reading `into.getItem(i)` and unpacking a hopper minecart's
@@ -649,6 +674,38 @@ fn pull_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
         }
     }
     return false
+}
+
+// Whether nothing would see a stack taken out of `source` and put straight back as `me`, all of
+// its slots taken, has no room for it: neither has loot to come, no comparator, plugin or
+// recording follows `source`, and no plugin is asked of what moves, which hears of this one too.
+fn unwatched_pull<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, me: Store, source: Store) -> bool {
+    if level.asks_item_moves() or level.old_hopper_signals() or me.slots.any(|s| s == none) or me.parts.any(|p| p.pending) { return false }
+    if me.kind != HOPPER and me.kind != ENTITY { return false }
+    if me.kind == ENTITY or source.kind == ENTITY {
+        let w = level.take_hopper_world() else return false
+        let quiet = (me.kind != ENTITY or w.boxes[me.entity].loot_table == none) and (source.kind != ENTITY or not w.noting_held)
+        level.put_hopper_world(w)
+        if not quiet { return false }
+    }
+    if source.kind == ENTITY { return true }
+    if source.kind != PLAIN and source.kind != SHULKER and source.kind != HOPPER { return false }
+    return source.parts.all(|p| not p.pending and level.pull_unwatched(f, BlockPos { x: p.x, y: p.y, z: p.z }, p.slots))
+}
+
+// The slots of `s` holding fewer than their stacks go up to.
+fn slots_with_room(s: Store, loot: Loot) -> List<usize> {
+    var out = List<usize>()
+    for i in 0..s.slots.len() {
+        let stack = s.slots[i] else continue
+        if tag_count(stack) < loot.items.max_stack_size(stack) { out.push(i) }
+    }
+    return out
+}
+
+fn merges(here: Tag?, stack: Tag) -> bool {
+    let there = here else return true
+    return same_held_components(there, stack)
 }
 
 // With no container above, `suckInItems`' item entities (CAL-277): where the block above doesn't

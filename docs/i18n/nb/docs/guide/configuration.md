@@ -93,6 +93,14 @@ En adresse kan også ha høyst 32 åpne tilkoblinger der spilleren ikke har blit
 
 `127.0.0.1` og adressene i private nettverk, også Tailscales `100.64.0.0/10`, har ingen grense, siden en proxy eller tunnel du selv kjører, kan gi alle spillere en slik adresse. Med `velocity-forwarding` på har ingen adresser noen grense. Hvis en proxy eller tunnel et annet sted gir alle spillere én offentlig adresse, bør du øke grensen.
 
+## Forsinkede bevegelser {#late-moves}
+
+Når serveren eller tilkoblingen til en spiller hakker et øyeblikk, kommer flere av spillerens bevegelser på en gang. Vanilla sender da tilbake den som er rask, for eksempel med en trefork med virvelstrøm eller elytra. Calcite godtar bevegelsene hvis de ikke er flere enn spilleren hadde tid til, og ingen er lengre enn en enkelt bevegelse får være.
+
+| Innstilling | Standard | Hva den styrer |
+| --- | --- | --- |
+| `late-move-ticks` | `10` | Hvor mange ticks med forsinkede bevegelser som godtas på en gang, fra 0 til 20. Et høyere tall gjør det lettere for spillere med dårlig tilkobling, men lar modifiserte klienter flytte seg lenger på en gang. `0` sjekker bevegelser akkurat som vanilla |
+
 ## Anti-xray {#anti-xray}
 
 En klient med x-ray tegner verdenen uten stein. Da ser spilleren all malm og alle nedgravde kister som serveren sender. Med anti-xray lar Calcite være å sende det ingen kan se. Funksjonen er av som standard. Du slår på hvert lag for seg i `calcite.properties`. De andre lagene krever `hide-ores=true`.
@@ -146,6 +154,18 @@ Når tusenvis av TNT går av samtidig, regner vanilla ut hver eksplosjon i den t
 - Så lenge all TNT får plass i tiden den har, går alt av i samme tick som i vanilla. Når den ikke gjør det, kan en TNT-kanon bomme. La innstillingen være av der det betyr mer enn lagg.
 
 Den er av som standard, og gjør ingenting mens serveren tar opp det den mottar.
+
+## Laggmaskiner {#lag-machines}
+
+Noen maskiner bygges for å gjøre en server treg, og noen farmer gjør det ved et uhell. To innstillinger i `calcite.properties` begrenser det vanilla ikke har noen grense for. Begge er av som standard.
+
+| Innstilling | Standard | Hva den gjør |
+| --- | --- | --- |
+| `vehicle-crowd-limit` | `0` | Hvor mange andre gruvevogner og båter hver av dem dytter i løpet av en tick. I vanilla dytter alle i en haug alle de andre, så dobbelt så mange tar fire ganger så lang tid. `24` passer for de fleste servere. `0` betyr ingen grense |
+| `falling-block-limit` | `0` | Hvor mange blokker, som sand, grus og ambolter, som kan falle samtidig i en dimensjon. Flere blir der de er til andre har landet. `5000` passer for de fleste servere. `0` betyr ingen grense |
+
+- Med `vehicle-crowd-limit` går gruvevogner og båter over grensen gjennom hverandre i den ticken. Færre på ett sted oppfører seg som i vanilla.
+- Med `falling-block-limit` faller all sanden fortsatt, bare senere. Fram til grensen faller blokker som i vanilla. En stalaktitt som faller mens grensen er nådd, kan gå i biter, og hver bit slipper en gjenstand.
 
 ## Flere tråder {#multithreading}
 

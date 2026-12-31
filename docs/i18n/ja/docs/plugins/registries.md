@@ -682,6 +682,27 @@ pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
 
 読み取れない定義、8192 バイトを超える定義、256 バイトを超える名前、別の名前空間の名前は `bad_argument`、使用済みの名前は `conflict`、プラグインのレシピが 256 個、または全プラグインの合計が 1024 個を超えると `budget_exceeded`、読み込み後は `wrong_phase` で失敗します。
 
+## バニラのレシピを変える {#changing-vanilla-recipes}
+
+プラグインの[データパック](#in-a-data-pack)では、コードを書かずにバニラのレシピを変えたり削除したりできます。変えるには、同じパスのファイルを含めます。たとえば `data/minecraft/recipe/torch.json` は松明のレシピを置き換えます。プレイヤーがレシピを解除する方法は変わりません。
+
+削除するには、`data/` の隣の `pack.mcmeta` に `filter` を加えます。レシピを解除する進捗も一緒に隠してください。その進捗はレシピを ID で指定していて、存在しないレシピを進捗が指定しているとサーバーは起動しません。
+
+```json
+{
+  "pack": {"description": "No torches", "min_format": 129, "max_format": 129},
+  "calcite": {"below_world": true},
+  "filter": {
+    "block": [
+      {"namespace": "^minecraft$", "path": "^recipe/torch\\.json$"},
+      {"namespace": "^minecraft$", "path": "^advancement/recipes/decorations/torch\\.json$"}
+    ]
+  }
+}
+```
+
+`namespace` と `path` は正規表現で、文字列のどの部分にも一致します。ほかのファイルまで隠さないように `^` と `$` を付けます。フィルターは、プラグインのパックより前に読み込まれるすべてのパックで、一致するファイルを隠します。`below_world` を付けると、ワールドのパックが後から読み込まれるので、サーバーの管理者はデータパックでレシピを元に戻せます。サーバーが `pack.mcmeta` を読むのは、プラグインに `data/` フォルダーがあるときだけです。
+
 ## ルートテーブル {#loot-tables}
 
 `loot_table_add(table, definition, flags)` は、プラグインの読み込み中にルートテーブルへプールを追加します。対象はバニラ、データパック、プラグイン自身のどのテーブルでもかまいません。`registries` と API 1.157 が必要です。

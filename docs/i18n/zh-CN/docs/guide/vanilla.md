@@ -51,6 +51,7 @@ Bukkit、Spigot 和 Paper 的插件不能在 Calcite 上运行。表中的插件
 | spark | 内置：[`/profile`](profiling.md) | 显示服务器卡顿时时间花在哪里 |
 | Paper 的反矿透、Orebfuscator | 内置：[`hide-ores`](configuration.md#anti-xray) | 在玩家能看到之前，对其隐藏矿石和箱子 |
 | EssentialsX | [`calcentials`](https://calcitemc.com/zh/plugins/calcentials) | 家、传送点、出生点、`/back`、传送请求、邮件、货币、礼包、监狱、禁言和 AFK |
+| LuckPerms | [`luxperms`](https://calcitemc.com/zh/plugins/luxperms) | 在游戏内或网页编辑器中管理等级、权限、前缀和后缀。可导入 LuckPerms 的导出文件。需要 Calcite 1.2 |
 | WorldEdit | [`caledit`](https://calcitemc.com/zh/plugins/caledit) | 选区、放置、替换、复制、粘贴和撤销，带有笔刷，并支持 WorldEdit 的 `.schem` 文件。命令只有一个斜杠：`/set`，而不是 `//set` |
 | ViaVersion、ViaBackwards | [`refract`](https://calcitemc.com/zh/plugins/refract) | 让使用 Java 版 1.8 及更新版本的玩家加入 |
 | Geyser、Floodgate | [`bedrock`](https://calcitemc.com/zh/plugins/bedrock)、[`bedrock_identity`](https://calcitemc.com/zh/plugins/bedrock_identity) | 让基岩版玩家加入。服务器需要 Java 21，并运行在 x86-64 处理器的 Windows 或 Linux 上。它还是预览版，并且需要在 `calcite.properties` 中设置 `hot-restart=false` |
@@ -66,7 +67,7 @@ Bukkit、Spigot 和 Paper 的插件不能在 Calcite 上运行。表中的插件
 | InvSee++ | [`invseeplusplus`](https://calcitemc.com/zh/plugins/invseeplusplus) | 打开其他玩家的物品栏和末影箱。仅限 Windows |
 | TAB、MiniMOTD | [`tabmotd`](https://calcitemc.com/zh/plugins/tabmotd) | 玩家列表上方和下方的文字，以及服务器列表中的服务器文字。仅限 Windows |
 
-商店中没有用于权限组（如 LuckPerms）、受保护区域（WorldGuard）、可回滚的方块变更记录（CoreProtect）或更多世界（Multiverse）的插件。
+商店中没有用于受保护区域（如 WorldGuard）、可回滚的方块变更记录（CoreProtect）或更多世界（Multiverse）的插件。
 
 [Minecraft 服务端](https://calcitemc.com/zh/minecraft-server-software)比较了 Calcite 与 Paper 及其他服务端。
 

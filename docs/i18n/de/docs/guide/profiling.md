@@ -39,7 +39,7 @@ Der Bericht zeigt auch die Arbeit der anderen Serverthreads. Für jede Gruppe, e
 
 Wenn die Aufzeichnung endet, gilt Folgendes:
 
-- Calcite speichert den vollständigen Bericht lokal unter `debug/profiling/calcite-<timestamp>.calcite-profile.json`.
+- Calcite speichert den vollständigen Bericht lokal unter `debug/profiling/calcite-<timestamp>.calcite-profile.json`. Daneben liegt eine gleichnamige Datei mit der Endung `.txt`. Sie beschreibt in reinem Text, was Zeit gekostet hat, für einen KI-Agenten oder alle, die lieber lesen, als die Webansicht zu öffnen.
 - Sofern du weder `--local` angibst noch `profile-upload=false` in `calcite.properties` setzt, lädt Calcite im Hintergrund eine mit gzip komprimierte Kopie an die unter `profile-url` angegebene Adresse hoch (Standardwert `https://calcitemc.com`) und gibt einen anklickbaren Link aus. Der Upload blockiert keinen Tick.
 - Hochgeladene Profile sind standardmäßig **nur vorübergehend verfügbar**. Wer die zufällig erzeugte URL kennt, kann das Profil lesen, solange die Sitzung offen ist (höchstens 2 Stunden). Der erste Tab, der den Link öffnet, übernimmt die Sitzung. 15 Sekunden nach dem Schließen dieses Tabs wird die Sitzung gelöscht. Öffnet niemand den Link, verfällt er nach 15 Minuten. Klicke in der Webansicht auf **Für 24 Stunden teilen** oder führe `/profile stop --share` aus, um einen öffentlich lesbaren Link zu erstellen, der 24 Stunden gültig ist.
 - Profile enthalten niemals Spielernamen, UUIDs oder IP-Adressen. Sie enthalten die Koordinaten stark ausgelasteter Chunks, Dimensions-IDs, IDs von Datenpaketfunktionen, Angaben zu Betriebssystem, CPU und RAM sowie den Server-Commit.
@@ -73,6 +73,7 @@ Die Datei enthält folgende Angaben:
 - die letzten drei Absturzberichte aus den vergangenen 30 Tagen
 - die letzten drei Momentaufnahmen langer Ticks aus den vergangenen 30 Tagen
 - die letzten Warnungen und Fehler aus dem Protokoll, bis zu 500 Zeilen, sowie die aus dem vorherigen Protokoll, falls der Server vor weniger als einer halben Stunde gestartet wurde
+- was im Profil steht, in reinem Text
 - das Profil, das du in der Webansicht öffnen kannst, wenn du diesen Abschnitt als eigene Datei speicherst
 
 Läuft bereits eine andere Profilaufzeichnung, erstellt Calcite die Datei sofort ohne Profil.
@@ -123,7 +124,7 @@ Du kannst den integrierten Profiler bei der deterministischen Wiedergabe mitlauf
 ./calcite --replay recordings/2026-12-10-1.inputs --profile before.calcite-profile.json
 ```
 
-Ziehe `before.calcite-profile.json` auf [`calcitemc.com/profile`](https://calcitemc.com/de/profile), klicke auf **Mit Datei vergleichen** und wähle `after.calcite-profile.json` aus. So siehst du bei identischen Eingaben die genauen Unterschiede je Phase und Entität.
+Ziehe `before.calcite-profile.json` auf [`calcitemc.com/profile`](https://calcitemc.com/de/profile), klicke auf **Mit Datei vergleichen** und wähle `after.calcite-profile.json` aus. So siehst du bei identischen Eingaben die genauen Unterschiede je Phase und Entität. Den Inhalt in reinem Text findest du daneben in `before.calcite-profile.txt` und `after.calcite-profile.txt`.
 
 ## Warnungen bei Überlastung {#overload-warnings}
 

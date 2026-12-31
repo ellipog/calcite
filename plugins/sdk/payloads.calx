@@ -1,0 +1,570 @@
+/// Reads and writes the fields of custom payloads as Minecraft's `FriendlyByteBuf` does, which
+/// Yarn calls `PacketByteBuf`, for talking to the client half of a mod. Read and write the fields
+/// in the order the mod's codec has them, and call `finish` after the last one read.
+///
+/// A payload comes from the client, so reading one never panics. A field that isn't there or is
+/// malformed fails with `bad_layout`, and text that isn't UTF-8 with `bad_utf8`. Catch these in the
+/// handler and return 0: a negative status is a fault of the plugin.
+module payloads
+
+import calcite.{AbiError, BlockPos, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, Uuid}
+import std.bytes
+import std.nbt.{Tag, decode_any, encode_any}
+import std.text.mutf8
+
+/// The longest text `readUtf` and `writeUtf` take by default, in UTF-16 units.
+pub const MAX_TEXT: usize = 32767
+
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+// Bound each unnamed network tag before the standard decoder reserves space for its lists.
+// Count the on-wire wrappers of mixed lists as well as the values they hold.
+const NBT_BYTES: usize = 65536
+const NBT_TAGS: usize = 4096
+const NBT_DEPTH: usize = 32
+
+struct NbtScan {
+    at: usize
+    end: usize
+    left: usize = NBT_TAGS
+}
+
+impl NbtScan {
+    fn take(mut self, n: usize) -> usize ! AbiError {
+        if n > self.end - self.at { fail malformed() }
+        let start = self.at
+        self.at += n
+        return start
+    }
+
+    fn string(mut self, b: List<u8>) ! AbiError {
+        let size = usize(bytes.u16_be(b, try self.take(2)))
+        _ = try self.take(size)
+    }
+
+    fn length(mut self, b: List<u8>) -> usize ! AbiError {
+        let size = bytes.i32_be(b, try self.take(4))
+        if size < 0 { fail malformed() }
+        return usize.wrap(size)
+    }
+
+    fn value(mut self, b: List<u8>, kind: u8, depth: usize) ! AbiError {
+        if self.left == 0 { fail malformed() }
+        self.left -= 1
+        match kind {
+            1 => _ = try self.take(1),
+            2 => _ = try self.take(2),
+            3 | 5 => _ = try self.take(4),
+            4 | 6 => _ = try self.take(8),
+            7 | 11 | 12 => {
+                let width = if kind == 7 { 1usize } else if kind == 11 { 4usize } else { 8usize }
+                let n = try self.length(b)
+                if n > (self.end - self.at) / width { fail malformed() }
+                _ = try self.take(n * width)
+            },
+            8 => try self.string(b),
+            9 => {
+                if depth >= NBT_DEPTH { fail malformed() }
+                let elem = b[try self.take(1)]
+                let n = try self.length(b)
+                if n > self.left { fail malformed() }
+                for _ in 0..n { try self.value(b, elem, depth + 1) }
+            },
+            10 => {
+                if depth >= NBT_DEPTH { fail malformed() }
+                loop {
+                    let child = b[try self.take(1)]
+                    if child == 0 { break }
+                    try self.string(b)
+                    try self.value(b, child, depth + 1)
+                }
+            },
+            _ => fail malformed(),
+        }
+    }
+}
+
+fn nbt_end(b: List<u8>, start: usize) -> usize ! AbiError {
+    let end = if b.len() - start > NBT_BYTES { start + NBT_BYTES } else { b.len() }
+    var scan = NbtScan { at: start, end: end }
+    let kind = b[try scan.take(1)]
+    if kind != 0 { try scan.value(b, kind, 0) }
+    return scan.at
+}
+
+// Check the cases encode_any cannot represent, and bound the temporary output. The final
+// scan accounts for headers and wrappers the encoder adds.
+fn valid_string(s: String, remaining: mut usize) -> bool {
+    if s.len() > remaining { return false }
+    let n = mutf8.encoded_len(s)
+    if n > 65535 or n > remaining { return false }
+    remaining -= n
+    return true
+}
+
+fn writable(t: Tag, depth: usize, left: mut usize, remaining: mut usize) -> bool {
+    if left == 0 { return false }
+    left -= 1
+    match t {
+        End => return false,
+        String(s) => return valid_string(s, mut remaining),
+        List(items) => {
+            if depth >= NBT_DEPTH or items.len() > left { return false }
+            for item in items {
+                if not writable(item, depth + 1, mut left, mut remaining) { return false }
+            }
+        },
+        Compound(m) => {
+            if depth >= NBT_DEPTH or m.len() > left { return false }
+            for (key, item) in m {
+                if not valid_string(key, mut remaining) or not writable(item, depth + 1, mut left, mut remaining) { return false }
+            }
+        },
+        ByteArray(a) => {
+            if a.len() > remaining { return false }
+            remaining -= a.len()
+        },
+        IntArray(a) => {
+            if a.len() > remaining / 4 { return false }
+            remaining -= a.len() * 4
+        },
+        LongArray(a) => {
+            if a.len() > remaining / 8 { return false }
+            remaining -= a.len() * 8
+        },
+        _ => {},
+    }
+    return true
+}
+
+/// The fields of a payload, read one after another.
+pub struct PayloadReader {
+    data: List<u8>
+    at: usize = 0
+}
+
+impl PayloadReader {
+    /// Reads `data` from its start.
+    pub fn new(data: own List<u8>) -> PayloadReader {
+        return PayloadReader { data: data }
+    }
+
+    /// How many bytes are left.
+    pub fn left(self) -> usize {
+        return self.data.len() - self.at
+    }
+
+    /// Checks that nothing is left. Vanilla disconnects a client whose packet has bytes over.
+    pub fn finish(self) ! AbiError {
+        if self.left() != 0 { fail malformed() }
+    }
+
+    // The place of the next `n` bytes, which are then read.
+    fn take(mut self, n: usize) -> usize ! AbiError {
+        if n > self.left() { fail malformed() }
+        let at = self.at
+        self.at += n
+        return at
+    }
+
+    /// The next `n` bytes as they are, with no length.
+    pub fn raw(mut self, n: usize) -> List<u8> ! AbiError {
+        let at = try self.take(n)
+        return self.data[at..at + n]
+    }
+
+    /// Whatever is left, for a codec that ends with bytes of no given length.
+    pub fn rest(mut self) -> List<u8> {
+        let at = self.at
+        self.at = self.data.len()
+        return self.data[at..]
+    }
+
+    /// `readUnsignedByte`.
+    pub fn u8(mut self) -> u8 ! AbiError { return self.data[try self.take(1)] }
+
+    /// `readBoolean`: any byte but 0 is true.
+    pub fn bool(mut self) -> bool ! AbiError { return (try self.u8()) != 0 }
+
+    /// `readShort`.
+    pub fn i16(mut self) -> i16 ! AbiError { return bytes.i16_be(self.data, try self.take(2)) }
+
+    /// `readInt`.
+    pub fn i32(mut self) -> i32 ! AbiError { return bytes.i32_be(self.data, try self.take(4)) }
+
+    /// `readLong`.
+    pub fn i64(mut self) -> i64 ! AbiError { return bytes.i64_be(self.data, try self.take(8)) }
+
+    /// `readFloat`. It can be a NaN or infinite, so check it before it reaches the game.
+    pub fn f32(mut self) -> f32 ! AbiError { return bytes.f32_be(self.data, try self.take(4)) }
+
+    /// `readDouble`. It can be a NaN or infinite, so check it before it reaches the game.
+    pub fn f64(mut self) -> f64 ! AbiError { return bytes.f64_be(self.data, try self.take(8)) }
+
+    /// `readVarInt`, which an enum's ordinal is written with too.
+    pub fn var_int(mut self) -> i32 ! AbiError {
+        var value = 0u32
+        for i in 0u32..5u32 {
+            let b = try self.u8()
+            value |= u32.wrap(u64(b & 127) << u64(i * 7))
+            if b < 128 { return i32.wrap(value) }
+        }
+        fail malformed()
+    }
+
+    /// `readVarLong`.
+    pub fn var_long(mut self) -> i64 ! AbiError {
+        var value = 0u64
+        for i in 0u64..10u64 {
+            let b = try self.u8()
+            // The tenth byte has only the last bit.
+            value |= if i == 9 { u64(b & 1) << 63 } else { u64(b & 127) << (i * 7) }
+            if b < 128 { return i64.wrap(value) }
+        }
+        fail malformed()
+    }
+
+    /// How many elements a list, set or map has, as `ByteBufCodecs.collection` and `map` read it.
+    /// Then read each. `each` is the fewest bytes an element takes, at least 1 or it fails with
+    /// `bad_argument`. A count the bytes left can't hold fails, so a client can't have the plugin
+    /// make a huge list.
+    pub fn count(mut self, each: usize = 1) -> usize ! AbiError {
+        if each == 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let n = try self.var_int()
+        if n < 0 { fail malformed() }
+        let count = usize.wrap(n)
+        if count > self.left() / each { fail malformed() }
+        return count
+    }
+
+    /// `readUtf`, of at most `max` UTF-16 units.
+    pub fn text(mut self, max: usize = MAX_TEXT) -> String ! AbiError {
+        let size = try self.count()
+        if size > 0 and (size - 1) / 3 >= max { fail malformed() }
+        let text = String.from_utf8(try self.raw(size)) else fail AbiError { code: STATUS_BAD_UTF8 }
+        if text.len() > max and text.utf16_len() > max { fail malformed() }
+        return text
+    }
+
+    /// `readByteArray`: its length, then its bytes.
+    pub fn byte_array(mut self) -> List<u8> ! AbiError {
+        let size = try self.count()
+        return try self.raw(size)
+    }
+
+    /// `readNbt`: one unnamed NBT tag, of any kind, or none for a lone zero. A tag that's malformed
+    /// or over 65,536 bytes, 4,096 tags or 32 nested containers fails with `bad_layout`, and leaves
+    /// the reader where it was.
+    pub fn nbt(mut self) -> Tag? ! AbiError {
+        let end = try nbt_end(self.data, self.at)
+        var at = self.at
+        let ok(tag) = decode_any(self.data, mut at) else fail malformed()
+        if at != end { fail malformed() }
+        self.at = end
+        if tag == Tag.End { return none }
+        return some(tag)
+    }
+
+    /// `readUUID`.
+    pub fn uuid(mut self) -> Uuid ! AbiError {
+        let at = try self.take(16)
+        return Uuid { most: bytes.u64_be(self.data, at), least: bytes.u64_be(self.data, at + 8) }
+    }
+
+    /// `readBlockPos`. The client picks it, so check that it's near the player before using it.
+    pub fn block_pos(mut self) -> BlockPos ! AbiError {
+        let v = try self.i64()
+        return BlockPos { x: i32.wrap(v >> 38), y: i32.wrap((v << 52) >> 52), z: i32.wrap((v << 26) >> 38) }
+    }
+}
+
+/// A payload made of its fields, written one after another. Send its `bytes`.
+pub struct PayloadWriter {
+    pub bytes: List<u8> = []
+}
+
+impl PayloadWriter {
+    /// A payload with nothing in it yet.
+    pub fn new() -> PayloadWriter { return PayloadWriter {} }
+
+    /// Bytes as they are, with no length.
+    pub fn raw(mut self, data: List<u8>) { self.bytes.extend(data) }
+
+    /// `writeByte`.
+    pub fn u8(mut self, v: u8) { self.bytes.push(v) }
+
+    /// `writeBoolean`.
+    pub fn bool(mut self, v: bool) { self.bytes.push(if v { 1u8 } else { 0u8 }) }
+
+    /// `writeShort`.
+    pub fn i16(mut self, v: i16) { bytes.put_i16_be(mut self.bytes, v) }
+
+    /// `writeInt`.
+    pub fn i32(mut self, v: i32) { bytes.put_i32_be(mut self.bytes, v) }
+
+    /// `writeLong`.
+    pub fn i64(mut self, v: i64) { bytes.put_i64_be(mut self.bytes, v) }
+
+    /// `writeFloat`.
+    pub fn f32(mut self, v: f32) { bytes.put_f32_be(mut self.bytes, v) }
+
+    /// `writeDouble`.
+    pub fn f64(mut self, v: f64) { bytes.put_f64_be(mut self.bytes, v) }
+
+    /// `writeVarInt`, which an enum's ordinal is written with too.
+    pub fn var_int(mut self, v: i32) { self.var_bits(u64(u32.wrap(v))) }
+
+    /// `writeVarLong`.
+    pub fn var_long(mut self, v: i64) { self.var_bits(u64.wrap(v)) }
+
+    fn var_bits(mut self, v: u64) {
+        var left = v
+        while left > 127 {
+            self.bytes.push(u8.wrap(left & 127) | 128)
+            left = left >> 7
+        }
+        self.bytes.push(u8.wrap(left))
+    }
+
+    /// How many elements a list, set or map has, as `ByteBufCodecs.collection` and `map` write it.
+    /// Then write each.
+    pub fn count(mut self, n: usize) ! AbiError {
+        if n > 2147483647 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        self.var_int(i32.wrap(n))
+    }
+
+    /// `writeUtf`. Text longer than `max` UTF-16 units fails with `bad_argument`, as the
+    /// client would refuse it.
+    pub fn text(mut self, v: String, max: usize = MAX_TEXT) ! AbiError {
+        if v.len() > max and v.utf16_len() > max { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        try self.count(v.len())
+        self.bytes.extend(v.to_bytes())
+    }
+
+    /// `writeByteArray`: its length, then its bytes.
+    pub fn byte_array(mut self, data: List<u8>) ! AbiError {
+        try self.count(data.len())
+        self.bytes.extend(data)
+    }
+
+    /// `writeNbt`: one unnamed NBT tag, or a lone zero for none. Java's `readNbt()` takes only a
+    /// compound or none, and `ByteBufCodecs.TAG` any tag but not none. A tag over the reader's
+    /// limits, or one NBT can't hold, fails with `bad_argument` and writes nothing.
+    pub fn nbt(mut self, value: Tag?) ! AbiError {
+        let tag = value else {
+            self.bytes.push(0)
+            return
+        }
+        var left = NBT_TAGS
+        var remaining = NBT_BYTES
+        let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+        if not writable(tag, 0, mut left, mut remaining) { fail bad }
+        var encoded = List<u8>()
+        encode_any(tag, mut encoded)
+        let ok(end) = nbt_end(encoded, 0) else fail bad
+        if end != encoded.len() { fail bad }
+        self.bytes.extend(encoded)
+    }
+
+    /// `writeUUID`.
+    pub fn uuid(mut self, v: Uuid) {
+        bytes.put_u64_be(mut self.bytes, v.most)
+        bytes.put_u64_be(mut self.bytes, v.least)
+    }
+
+    /// `writeBlockPos`.
+    pub fn block_pos(mut self, v: BlockPos) {
+        self.i64(((i64(v.x) & 0x3FFFFFF) << 38) | ((i64(v.z) & 0x3FFFFFF) << 12) | (i64(v.y) & 0xFFF))
+    }
+}
+
+@test
+fn fields_are_written_as_java_writes_them() {
+    var w = PayloadWriter.new()
+    for v in [0i32, 127, 128, 25565, 2147483647, -1] { w.var_int(v) }
+    assert(w.bytes == [0, 127, 128, 1, 221, 199, 1, 255, 255, 255, 255, 7, 255, 255, 255, 255, 15])
+    w = PayloadWriter.new()
+    w.var_long(-1)
+    w.var_long(i64.MIN)
+    assert(w.bytes == [255, 255, 255, 255, 255, 255, 255, 255, 255, 1, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1])
+    w = PayloadWriter.new()
+    w.text("hé")!
+    w.i16(-2)
+    w.i32(1)
+    w.f32(1.0)
+    w.bool(true)
+    assert(w.bytes == [3, 104, 195, 169, 255, 254, 0, 0, 0, 1, 63, 128, 0, 0, 1])
+    // The example on the protocol's page: 18357644, 831, -20882616.
+    w = PayloadWriter.new()
+    w.block_pos(BlockPos { x: 18357644, y: 831, z: -20882616 })
+    assert(w.bytes == [0x46, 0x07, 0x63, 0x2C, 0x15, 0xB4, 0x83, 0x3F])
+}
+
+@test
+fn fields_read_back() {
+    let id = Uuid { most: 0x0123456789ABCDEF, least: 0xFEDCBA9876543210 }
+    let places = [BlockPos { x: -30000000, y: -2048, z: 30000000 }, BlockPos { x: 29999999, y: 2047, z: -1 }]
+    var w = PayloadWriter.new()
+    w.u8(200)
+    w.bool(false)
+    w.i16(i16.MIN)
+    w.i32(i32.MIN)
+    w.i64(i64.MIN)
+    w.f32(-0.5)
+    w.f64(1.0e300)
+    for v in [0i32, i32.MAX, i32.MIN, -1] { w.var_int(v) }
+    for v in [0i64, i64.MAX, i64.MIN, -1] { w.var_long(v) }
+    w.text("π 🎻")!
+    w.byte_array([1, 2, 3])!
+    w.uuid(id)
+    w.count(places.len())!
+    for p in places { w.block_pos(p) }
+    w.raw([9, 8])
+
+    var r = PayloadReader.new(w.bytes)
+    assert(r.u8()! == 200 and not r.bool()!)
+    assert(r.i16()! == i16.MIN and r.i32()! == i32.MIN and r.i64()! == i64.MIN)
+    assert(r.f32()! == -0.5 and r.f64()! == 1.0e300)
+    for v in [0i32, i32.MAX, i32.MIN, -1] { assert(r.var_int()! == v) }
+    for v in [0i64, i64.MAX, i64.MIN, -1] { assert(r.var_long()! == v) }
+    assert(r.text()! == "π 🎻" and r.byte_array()! == [1, 2, 3])
+    let read = r.uuid()!
+    assert(read.most == id.most and read.least == id.least)
+    assert(r.count(8)! == 2)
+    for p in places { assert(r.block_pos()! == p) }
+    let err(e1) = r.finish() else panic("took a malformed field")
+    assert(e1.code == STATUS_BAD_LAYOUT)
+    assert(r.rest() == [9, 8] and r.left() == 0)
+    r.finish()!
+}
+
+// Reads the `field` of `data` and drops it.
+fn read_one(data: own List<u8>, field: str) ! AbiError {
+    var r = PayloadReader.new(data)
+    match field {
+        "u8" => _ = try r.u8(),
+        "i32" => _ = try r.i32(),
+        "var_int" => _ = try r.var_int(),
+        "var_long" => _ = try r.var_long(),
+        "longs" => _ = try r.count(8),
+        "text" => _ = try r.text(),
+        "short text" => _ = try r.text(2),
+        "byte_array" => _ = try r.byte_array(),
+        _ => panic("no field {field}"),
+    }
+}
+
+@test
+fn a_malformed_field_fails() {
+    let cases: List<(List<u8>, str, i32)> = [
+        ([], "u8", STATUS_BAD_LAYOUT),
+        ([0, 0, 0], "i32", STATUS_BAD_LAYOUT),
+        ([128, 128], "var_int", STATUS_BAD_LAYOUT),
+        ([128, 128, 128, 128, 128, 0], "var_int", STATUS_BAD_LAYOUT),
+        ([128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 0], "var_long", STATUS_BAD_LAYOUT),
+        // A length past the end, a negative one, and a count that the bytes can't hold.
+        ([5, 97], "text", STATUS_BAD_LAYOUT),
+        ([255, 255, 255, 255, 15, 97], "byte_array", STATUS_BAD_LAYOUT),
+        ([2, 0, 0, 0, 0, 0, 0, 0, 0], "longs", STATUS_BAD_LAYOUT),
+        ([1, 255], "text", STATUS_BAD_UTF8),
+        ([3, 97, 98, 99], "short text", STATUS_BAD_LAYOUT),
+    ]
+    for (data, field, code) in cases {
+        let err(e) = read_one(data.copy(), field) else panic("read {field} from {data}")
+        assert(e.code == code)
+    }
+    var w = PayloadWriter.new()
+    let err(large) = w.count(2147483648usize) else panic("wrote a negative count")
+    assert(large.code == STATUS_BAD_ARGUMENT and w.bytes.is_empty())
+    var zero = PayloadReader.new([0])
+    let err(width) = zero.count(0) else panic("accepted a zero element size")
+    assert(width.code == STATUS_BAD_ARGUMENT and zero.left() == 1)
+    var text = PayloadReader.new([1, 97])
+    assert(text.text(usize.wrap(u64.MAX))! == "a")
+    let err(long) = w.text("abc", 2) else panic("wrote text that's too long")
+    assert(long.code == STATUS_BAD_ARGUMENT and w.bytes.is_empty())
+}
+
+@test
+fn network_nbt_preserves_the_surrounding_fields() {
+    var m = LinkedMap<String, Tag>()
+    m.insert("x", Tag.Int(42))
+    let t = Tag.Compound(m)
+    var w = PayloadWriter.new()
+    w.u8(99)
+    w.nbt(some(t.copy()))!
+    w.nbt(none)!
+    w.u8(88)
+    assert(w.bytes == [99, 10, 3, 0, 1, 120, 0, 0, 0, 42, 0, 0, 88])
+    var r = PayloadReader.new(w.bytes)
+    assert(r.u8()! == 99 and r.nbt()! == some(t) and r.nbt()! == none and r.u8()! == 88)
+    r.finish()!
+    let mixed = Tag.List([Tag.String("a\0b"), Tag.ByteArray([-1]), Tag.IntArray([1]), Tag.LongArray([-2])])
+    var more = PayloadWriter.new()
+    more.nbt(some(mixed.copy()))!
+    var read = PayloadReader.new(more.bytes)
+    assert(read.nbt()! == some(mixed))
+    read.finish()!
+}
+
+fn invalid_nbt(data: own List<u8>) {
+    let n = data.len()
+    var r = PayloadReader.new(data)
+    let err(e) = r.nbt() else panic("accepted malformed NBT")
+    assert(e.code == STATUS_BAD_LAYOUT and r.left() == n)
+}
+
+fn unwritable_nbt(t: own Tag) {
+    var w = PayloadWriter.new()
+    w.u8(42)
+    let err(e) = w.nbt(some(t)) else panic("wrote invalid NBT")
+    assert(e.code == STATUS_BAD_ARGUMENT and w.bytes == [42])
+}
+
+@test
+fn network_nbt_checks_bounds_before_allocating() {
+    invalid_nbt([])
+    invalid_nbt([13])
+    invalid_nbt([10, 1, 0, 1, 97, 1])
+    invalid_nbt([8, 0, 1, 255])
+    invalid_nbt([9, 0, 0, 0, 0, 1])
+    invalid_nbt([9, 4, 127, 255, 255, 255])
+    invalid_nbt([11, 255, 255, 255, 255])
+    invalid_nbt([12, 32, 0, 0, 0])
+    // The list is a tag too, so 4,095 more fit.
+    var most: List<u8> = [9, 1, 0, 0, 15, 255]
+    for _ in 0..4095 { most.push(7) }
+    var full = PayloadReader.new(most)
+    assert(full.nbt()! != none and full.left() == 0)
+    var over: List<u8> = [9, 1, 0, 0, 16, 0]
+    for _ in 0..4096 { over.push(7) }
+    invalid_nbt(over)
+    var tags = List<Tag>()
+    for _ in 0..4095 { tags.push(Tag.Byte(7)) }
+    var filled = PayloadWriter.new()
+    filled.nbt(some(Tag.List(tags.copy())))!
+    tags.push(Tag.Byte(7))
+    unwritable_nbt(Tag.List(tags))
+    unwritable_nbt(Tag.End)
+    unwritable_nbt(Tag.List([Tag.End]))
+    var m = LinkedMap<String, Tag>()
+    m.insert("x".repeat(65536), Tag.Int(1))
+    unwritable_nbt(Tag.Compound(m))
+    unwritable_nbt(Tag.String("\0".repeat(32768)))
+    var w = PayloadWriter.new()
+    w.nbt(some(Tag.String("a".repeat(65533))))!
+    assert(w.bytes.len() == NBT_BYTES)
+    var r = PayloadReader.new(w.bytes)
+    assert(r.nbt()! != none)
+    unwritable_nbt(Tag.String("a".repeat(65534)))
+    var nested = Tag.Int(7)
+    for _ in 0..NBT_DEPTH { nested = Tag.List([nested]) }
+    var deep = PayloadWriter.new()
+    deep.nbt(some(nested.copy()))!
+    var reader = PayloadReader.new(deep.bytes.copy())
+    assert(reader.nbt()! == some(nested.copy()))
+    unwritable_nbt(Tag.List([nested]))
+    var extra: List<u8> = [9, 9, 0, 0, 0, 1]
+    extra.extend(deep.bytes[1..])
+    invalid_nbt(extra)
+}

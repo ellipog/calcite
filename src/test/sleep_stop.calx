@@ -3,7 +3,8 @@ module test.sleep_stop
 // The supervisor of a server that goes to sleep (`server.sleep`, D2663), with a server played here, so
 // what happens on the way there can be told exactly when to: somebody joins, `stop` is typed, SIGTERM or
 // SIGUSR2 comes or it crashes, each after it said it's `sleeping` and before it's `asleep`; it ends
-// badly, its process stays, or it never gets there. No server is started before the last one's process
+// badly, its process stays, or it never gets there. A SIGUSR2 from just before it said `sleeping` wakes
+// it too, and one from long before doesn't. No server is started before the last one's process
 // is gone, with a signal held back from its supervisor, or behind another local socket than the last.
 // Somebody who joins once it's asleep starts one too, even after a server list ping.
 // To exercise the path used by PRoot on Linux, run this test's binary under
@@ -40,9 +41,12 @@ const GONE_MS: u64 = 4000
 // How long a process that ends late stays, under `GONE_MS`.
 const LATE_MS: u64 = 1000
 
+// How long before `sleeping` a SIGUSR2 still wakes the server in "SIGUSR2 long before".
+const SHORT_WAKE_MS: u64 = 200
+
 const STATUS: str = "\{\"description\":\"Asleep\"\}"
 
-const CASES: [str; 13] = ["login", "login asleep", "stop", "SIGTERM", "SIGUSR2", "crash", "bad end", "late end", "no end", "hang", "a stop after all", "asked and silent", "asked and silent, at the gate"]
+const CASES: [str; 15] = ["login", "login asleep", "stop", "SIGTERM", "SIGUSR2", "SIGUSR2 just before", "SIGUSR2 long before", "crash", "bad end", "late end", "no end", "hang", "a stop after all", "asked and silent", "asked and silent, at the gate"]
 
 // The most memory a supervisor has that waits in `doze.c`, in kB. The whole program has some 11000.
 const DOZE_KB: i64 = 2000
@@ -105,6 +109,18 @@ fn say(net: Net, control: Conn, line: String) {
     _ = net.drain(1000)
 }
 
+// Till the supervisor has written `line` to the server.
+fn until_told(net: Net, control: Conn, line: str) {
+    let began = unsafe { Instant.now() }
+    var got = List<u8>()
+    var events = List<Event>()
+    while not (String.from_utf8(got.copy()) ?? String()).contains(line) {
+        if ms_since(began) > WAIT_MS { panic("never told {line}") }
+        net.poll(20, mut events)
+        _ = net.read(control, mut got)
+    }
+}
+
 // The server, as far as the supervisor knows one: the first goes to sleep as the case has it, once
 // it's told to go on; and the next, where there's one, says whether the first is gone, and stops.
 fn play(case: String, channel: i64, console: i64, gate: String) -> never {
@@ -132,6 +148,11 @@ fn play(case: String, channel: i64, console: i64, gate: String) -> never {
     }
     write_text(String("gate.txt"), gate)!
     write_text(String("first.txt"), me)!
+    if case.ends_with(" before") {
+        write_text(String("sleeping.txt"), "")!
+        until_told(net, control, "signal user2")
+        if case == "SIGUSR2 long before" { rest(SHORT_WAKE_MS * 3) }
+    }
     say(net, control, String("sleeping"))
     say(net, control, String("stopping"))
     if case == "stop" {
@@ -198,7 +219,7 @@ fn child(case: String) -> never {
         assert(waking == join, "early tick on the wrong start in {case}")
         play(case, c, console, gate)
     }
-    supervise(current_exe(), ["sleep_stop"], woken(), SleepLimits { stop_ms: STOP_MS, gone_ms: GONE_MS, dozes: not case.ends_with("at the gate") })
+    supervise(current_exe(), ["sleep_stop"], woken(), SleepLimits { stop_ms: STOP_MS, gone_ms: GONE_MS, dozes: not case.ends_with("at the gate"), wake_ms: if case == "SIGUSR2 long before" { SHORT_WAKE_MS } else { WAIT_MS } })
 }
 
 // A supervisor whose server is going to sleep, and a client of its own.
@@ -412,6 +433,19 @@ impl Task for Checked {
                 g.go_on()
                 g.ends(alone)
                 g.until_said("SIGUSR2")
+            },
+            "SIGUSR2 just before" => {
+                _ = Command.new(String("kill")).args([String("-USR2"), "{g.supervisor.id()}"]).status()!
+                g.go_on()
+                g.ends(alone)
+                g.until_said("SIGUSR2")
+            },
+            "SIGUSR2 long before" => {
+                _ = Command.new(String("kill")).args([String("-USR2"), "{g.supervisor.id()}"]).status()!
+                g.go_on()
+                g.until_said("The server is asleep")
+                g.supervisor.signal(15)!
+                g.ends(none)
             },
             "crash" => {
                 // It's no sleeping server that somebody joins, but one that crashed.

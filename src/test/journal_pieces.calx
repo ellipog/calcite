@@ -1,0 +1,530 @@
+/// Large records in the rescue journal, cut into pieces (D3040).
+///
+/// - `cuts`: a chunk as it is and compressed, a player's file, and one too small to cut. Each comes back as it
+///   was given, a change in the middle leaves nearly every piece as it was, and so do bytes put in or taken out.
+/// - `written`: a chunk of 3 MB that changes a little 40 times takes a small part of what it would whole.
+/// - `missing`: with one of its files gone, a journal that has only a part of a chunk leaves that out and says
+///   so, and puts back the rest.
+/// - `providers`: a storage provider's journal has each large record as it was given, whatever its bytes are.
+/// - `large`: a chunk that isn't compressed comes back on both sides of what's read of a compressed one.
+/// - `lost`: with the file gone that has a chunk's pieces, but not its list, the journal lets go of the chunk, and
+///   a store can be opened.
+/// - `restarted`: a batch that counts on pieces which the file just started is without is given again, and the log
+///   doesn't say that anything failed.
+/// - `crashes`: a journal gets random changes of large and small chunks, entity chunks and a player's file,
+///   among full saves, prunes, merges and batches that fail. After each step a copy of it and its world is
+///   recovered, as after a crash there, and has the last of everything. A store opened there, as where a world
+///   is opened while the server runs, reads each chunk that isn't saved yet as it last was.
+module test.journal_pieces
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import protocol.ids.{DATA_VERSION}
+import server.i18n.{Locale, log_rescue_piece_missing, log_rescue_written_again}
+import server.log.{Entry}
+import std.bytes.{put_u32_le, put_u64_le}
+import std.fs.{copy_dir_all, is_dir, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
+import storage.journal_pieces.{FROM, cut, given_plain, is_list, packed, piece_of, read_list}
+import storage.region.{Compression, encode}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.rescue.{Journal, JournalSetup, LiveJournal, ProviderMutation, Recovery, journal_files, provider_record, read_provider_journal, recover, spatial, spatial_key}
+import storage.store.{RecordKind, StoreId}
+import storage.world.{gzipped}
+import world.pos.{ChunkPos}
+
+const PLAYER: str = "players/data/069a79f4-44e9-4726-a5be-fca90e38aaf5.dat"
+const REGION: str = "dimensions/minecraft/overworld/region"
+const ENTITIES: str = "dimensions/minecraft/overworld/entities"
+
+struct Dice { x: u64 }
+
+impl Dice {
+    fn roll(mut self, n: usize) -> usize {
+        self.x = self.x ^ (self.x << 13)
+        self.x = self.x ^ (self.x >> 7)
+        self.x = self.x ^ (self.x << 17)
+        return usize.wrap((self.x >> 11) % u64(n))
+    }
+
+    // `n` bytes that don't compress.
+    fn bytes(mut self, n: usize) -> List<i8> {
+        var out = List<i8>()
+        out.reserve(n)
+        while out.len() < n {
+            _ = self.roll(2)
+            for i in 0..6u32 { out.push(i8.wrap(self.x >> (i * 8))) }
+        }
+        return out
+    }
+}
+
+fn compound(entries: List<(str, Tag)>) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in entries { m.insert(String(k), v.copy()) }
+    return Tag.Compound(m)
+}
+
+fn at(x: i32) -> ChunkPos { return ChunkPos { x: x, z: 0 } }
+
+// What a key of the world has: how many times it changed, and its data.
+struct Thing {
+    key: String
+    x: i32
+    n: i32 = 0
+    pad: List<i8>
+}
+
+impl Thing {
+    fn tag(self) -> Tag {
+        let pad = ("pad", Tag.ByteArray(self.pad.copy()))
+        let version = ("DataVersion", Tag.Int(DATA_VERSION))
+        if self.key == PLAYER { return compound([version, ("UUID", Tag.IntArray(Uuid.parse(String(PLAYER["players/data/".len()..PLAYER.len() - 4]))!.ints())), ("XpTotal", Tag.Int(self.n)), pad]) }
+        if self.key.starts_with(ENTITIES) { return compound([version, ("Position", Tag.IntArray([self.x, 0])), ("Entities", Tag.List([])), ("n", Tag.Int(self.n)), pad]) }
+        return compound([version, ("xPos", Tag.Int(self.x)), ("zPos", Tag.Int(0)), ("LastUpdate", Tag.Long(i64(self.n))), pad])
+    }
+
+    // As the journal is given it: a chunk as it is or compressed.
+    fn bytes(self) -> List<u8> {
+        if self.key == PLAYER { return gzipped(self.tag()) }
+        return encode_tag(self.tag(), if self.n % 3 == 0 { Compression.Deflate } else { Compression.Stored })
+    }
+
+    fn change(mut self, d: mut Dice) {
+        self.n += 1
+        let from = d.roll(self.pad.len() - 200)
+        match d.roll(4) {
+            0 => {
+                for i in from..from + 1 + d.roll(100) { self.pad[i] = i8.wrap(i32.wrap(i) + self.n) }
+            },
+            1 => {
+                let n = 1 + d.roll(300)
+                let more = d.bytes(n)
+                let rest = self.pad[from..].copy()
+                self.pad.truncate(from)
+                self.pad.extend(more)
+                self.pad.extend(rest)
+            },
+            2 => {
+                let rest = self.pad[from + 1 + d.roll(100)..].copy()
+                self.pad.truncate(from)
+                self.pad.extend(rest)
+            },
+            // Only how many times it changed.
+            _ => {},
+        }
+    }
+}
+
+fn cuts() {
+    var d = Dice { x: 5 }
+    let chunk = spatial_key(String(REGION), at(0))
+    for key in [chunk.copy(), String(PLAYER)] {
+        var t = Thing { key: key.copy(), x: 0, pad: d.bytes(3000000) }
+        let file = key == PLAYER
+        let first = cut(key, t.bytes(), file) else panic("{key} isn't cut")
+        assert(is_list(first.list) and not is_list(t.bytes()) and first.pieces.len() > 50 and first.pieces.len() < 700, "{key} has {first.pieces.len()} pieces")
+        var had = Map<String, List<u8>>()
+        for (its, from, to) in first.pieces {
+            assert(piece_of(its) == some(key.copy()) and spatial(its) == not file, "{its}")
+            had.insert(its.copy(), first.payload(from, to))
+        }
+        for _ in 0..12 {
+            t.change(mut d)
+            let next = cut(key, t.bytes(), file)!
+            var fresh = 0
+            for (its, from, to) in next.pieces {
+                if had.contains(its) { continue }
+                fresh += 1
+                had.insert(its.copy(), next.payload(from, to))
+            }
+            assert(fresh <= 6, "{fresh} of {next.pieces.len()} pieces are new after a small change")
+            assert(read_list(key, next.list)!.whole(had) == some(t.bytes()), "{key} isn't as it was given")
+        }
+        let last = cut(key, t.bytes(), file)!
+        assert(read_list(key, last.list[..last.list.len() - 1].copy()) == none, "a list cut short reads")
+        _ = had.remove(last.pieces[3].0)
+        assert(read_list(key, last.list)!.whole(had) == none, "a record with a piece missing is whole")
+        had.insert(last.pieces[3].0.copy(), last.payload(last.pieces[4].1, last.pieces[4].2))
+        assert(read_list(key, last.list)!.whole(had) == none, "a record with another's piece is whole")
+    }
+    let small = Thing { key: chunk.copy(), x: 0, pad: d.bytes(FROM - 1000) }
+    assert(cut(chunk, small.bytes(), false) == none, "a small chunk is cut")
+    // The same bytes over and over are the same piece.
+    let same = cut(chunk, encode_tag(compound([("pad", Tag.ByteArray([1i8; 5000000]))]), Compression.Stored), false)!
+    assert(same.pieces.len() < 5, "5 MB of the same byte are {same.pieces.len()} pieces")
+    // One the saver gives plain is put together compressed as it says, and packed so for a journal that cuts none.
+    let plain = encode_tag(Thing { key: chunk.copy(), x: 0, pad: d.bytes(1200000) }.tag(), Compression.Stored)
+    for how in [Compression.Stored, Compression.Deflate] {
+        let given = given_plain(plain[5..].copy(), how)
+        let want = encode(plain[5..].copy(), how)
+        let made = cut(chunk, given, false)!
+        var had = Map<String, List<u8>>()
+        for (piece, from, to) in made.pieces { had.insert(piece.copy(), made.payload(from, to)) }
+        assert(read_list(chunk, made.list)!.whole(had) == some(want.copy()) and packed(given) == some(want.copy()) and packed(want) == none, "a chunk given plain is compressed otherwise")
+    }
+    // An entity chunk is put together as it was given, compressed or not.
+    let its = Thing { key: spatial_key(String(ENTITIES), at(0)), x: 0, pad: d.bytes(300000) }
+    for how in [Compression.Stored, Compression.Deflate] {
+        let given = encode_tag(its.tag(), how)
+        let made = cut(its.key, given, false)!
+        var had = Map<String, List<u8>>()
+        for (piece, from, to) in made.pieces { had.insert(piece.copy(), made.payload(from, to)) }
+        assert(read_list(its.key, made.list)!.whole(had) == some(given), "an entity chunk is compressed otherwise")
+    }
+    println("ok cuts")
+}
+
+struct Case {
+    dir: String
+    things: List<Thing>
+    journal: Journal
+    live: LiveJournal
+    // How many times each thing had changed as it was last saved in the world.
+    saved: Map<String, i32>
+    tick: u64 = 0
+    lines: List<Entry> = List<Entry>()
+}
+
+fn setup(dir: String, max: u64, merge_from: u64, look_every: u64 = 10000000000) -> JournalSetup {
+    return JournalSetup { folder: "{dir}/rescue", level: String("world"), max_bytes: max, id: String("0011"), started_ms: 5, prefix: String("journal"), merge_from: merge_from, look_every: look_every }
+}
+
+fn save(world: String, things: List<Thing>) {
+    for folder in [REGION, ENTITIES] {
+        var chunks = List<(ChunkPos, List<u8>?)>()
+        for t in things { if t.key.starts_with(folder) { chunks.push((at(t.x), some(encode_tag(t.tag(), Compression.Deflate)))) } }
+        if chunks.is_empty() { continue }
+        var store = RegionStorage.new("{world}/{folder}", false)
+        var lines = List<Entry>()
+        store.write(chunks, 100, mut lines)!
+        store.close()!
+    }
+}
+
+fn save_player(world: String, things: List<Thing>) {
+    for t in things { if t.key == PLAYER { write("{world}/{PLAYER}", t.bytes())! } }
+}
+
+fn begin(dir: String, things: own List<Thing>, max: u64, merge_from: u64, look_every: u64 = 10000000000) -> Case {
+    let world = "{dir}/world"
+    for folder in ["players/data", REGION, ENTITIES] { make_dir_all("{world}/{folder}")! }
+    write("{world}/level.dat", gzipped(compound([("Data", compound([("LevelName", Tag.Str(String("world"))), ("DataVersion", Tag.Int(DATA_VERSION))]))])))!
+    save(world, things)
+    save_player(world, things)
+    var lines = List<Entry>()
+    var journal = Journal.open(setup(dir, max, merge_from, look_every: look_every), world, mut lines)
+    let live = LiveJournal.new(String("world"), String("world"))
+    journal.publish_to(live.copy())
+    var saved = Map<String, i32>()
+    for t in things { saved.insert(t.key.copy(), t.n) }
+    return Case { dir: dir.copy(), things: things, journal: journal, live: live, saved: saved, lines: lines }
+}
+
+impl Case {
+    // The things at `which` as one batch, given again till the journal has it.
+    fn add(mut self, which: List<usize>) {
+        self.tick += 1
+        var entries = List<(String, u64, List<u8>)>()
+        for i in which { entries.push((self.things[i].key.copy(), self.tick, self.things[i].bytes())) }
+        for _ in 0..4 {
+            self.journal.add(self.tick, entries, mut self.lines)
+            if self.journal.took() { return }
+        }
+        panic("the journal doesn't take a batch: {self.lines}")
+    }
+
+    // What a store opened now reads of the journal: no older chunk, and each that isn't saved.
+    fn opened(self, what: String) {
+        let id = StoreId { world: String("world"), dimension: String("minecraft:overworld") }
+        var found = Map<String, List<u8>>()
+        for w in self.live.snapshot(id)! {
+            let folder = if w.kind == RecordKind.Chunk { REGION } else { ENTITIES }
+            found.insert(spatial_key(String(folder), w.pos), w.nbt.copy() ?? panic("{what}: {w.pos.x} has nothing in it"))
+        }
+        for t in self.things {
+            if t.key == PLAYER { continue }
+            let nbt = found.find(t.key) else {
+                assert(self.saved[t.key] == t.n, "{what}: a store doesn't find {t.key}, which isn't saved")
+                continue
+            }
+            assert(nbt == encode_tag(t.tag(), Compression.Stored)[5..].copy(), "{what}: a store doesn't read {t.key} as it last was, at {t.n}")
+        }
+    }
+
+    // A crash here: a copy of all there is, recovered, has the last of each thing.
+    fn crash(self, what: String) {
+        self.opened(what)
+        let there = "{self.dir}-crash"
+        if is_dir(there.copy()) { remove_dir_all(there.copy())! }
+        copy_dir_all(self.dir.copy(), there.copy())!
+        var lines = List<Entry>()
+        let r = recover("{there}/rescue", "{there}/world", String("world"), String("2027-01-01_10-00-00"), none, mut lines)
+        match r {
+            Recovery.Refused(why) => panic("{what}: refused: {why}"),
+            Recovery.Retry(why) => panic("{what}: it waits: {why}"),
+            _ => {},
+        }
+        for l in lines { assert(not l.message.contains("only a part"), "{what}: {l.message}") }
+        check(there.copy(), self.things, what)
+        remove_dir_all(there)!
+    }
+}
+
+fn check(dir: String, things: List<Thing>, what: String) {
+    for t in things {
+        if t.key == PLAYER {
+            assert(read("{dir}/world/{PLAYER}")! == t.bytes(), "{what}: the player's file isn't the last one")
+            continue
+        }
+        let folder = t.key[..t.key.len() - "/c.0.0.chunk".len()].copy()
+        var store = RegionStorage.new("{dir}/world/{folder}", false)
+        var lines = List<Entry>()
+        let found = store.read(at(t.x), mut lines)!
+        store.close()!
+        assert(found == some(t.tag()), "{what}: {t.key} isn't as it last was, at {t.n}")
+    }
+}
+
+fn written(dir: String) {
+    var d = Dice { x: 77 }
+    let key = spatial_key(String(REGION), at(0))
+    var c = begin("{dir}/written", [Thing { key: key, x: 0, pad: d.bytes(3000000) }], 1000000000, 1000000000)
+    c.add([0])
+    let first = c.journal.bytes
+    for _ in 0..40 {
+        c.things[0].change(mut d)
+        c.add([0])
+    }
+    let more = c.journal.bytes - first
+    assert(first > 3000000 and more < 6000000, "40 small changes of 3 MB write {more} bytes")
+    c.crash(String("written"))
+    c.journal.close()
+    println("ok written")
+}
+
+fn missing(dir: String) {
+    var d = Dice { x: 78 }
+    let (big, small) = (spatial_key(String(REGION), at(0)), spatial_key(String(REGION), at(1)))
+    var c = begin("{dir}/missing", [Thing { key: big.copy(), x: 0, pad: d.bytes(400000) }, Thing { key: small, x: 1, pad: d.bytes(1000) }], 1000000000, 0)
+    let saved = c.things.copy()
+    for i in 0..c.things.len() { c.things[i].change(mut d) }
+    c.add([0, 1])
+    c.crash(String("missing: with all of it"))
+    c.journal.close()
+    // The list of the last one alone, without its pieces: a journal with only the last batch.
+    let empty = "{dir}/missing-start"
+    make_dir_all("{empty}/world")!
+    write("{empty}/world/level.dat", read("{c.dir}/world/level.dat")!)!
+    var lines = List<Entry>()
+    var other = Journal.open(setup(empty, 1000000000, 0), "{empty}/world", mut lines)
+    let last = cut(big, c.things[0].bytes(), false)!
+    other.add(c.tick, [(big.copy(), c.tick, last.list.copy()), (c.things[1].key.copy(), c.tick, c.things[1].bytes())], mut lines)
+    other.close()
+    for (_, file) in journal_files("{c.dir}/rescue", String("journal")) { remove_file(file)! }
+    for (_, file) in journal_files("{empty}/rescue", String("journal")) { write("{c.dir}/rescue/journal-9.bin", read(file)!)! }
+    lines = []
+    let r = recover("{c.dir}/rescue", "{c.dir}/world", String("world"), String("2027-01-01_10-00-00"), none, mut lines)
+    assert(match r {
+        Recovery.Done(_) => true,
+        _ => false,
+    }, "missing: {lines}")
+    assert(lines.any(|l| l.message == log_rescue_piece_missing(Locale.En, big)), "missing: it isn't told: {lines}")
+    check(c.dir, [saved[0].copy(), c.things[1].copy()], String("missing"))
+    println("ok missing")
+}
+
+fn providers(dir: String) {
+    var d = Dice { x: 79 }
+    let folder = "{dir}/providers"
+    make_dir_all("{folder}/world")!
+    let key = spatial_key(String(ENTITIES), at(0))
+    var payload = List<u8>()
+    for b in d.bytes(1200000) { payload.push(u8.wrap(b)) }
+    // The revision's fourth byte is where a chunk has its compression.
+    for its in [10u8, 65, 66, 67, 68] {
+        var next: [u8; 16] = [7; 16]
+        next[3] = its
+        let r = provider_record(key, 1, ProviderMutation { base: none, next: next, payload: payload.copy() })!
+        let how = JournalSetup { folder: "{folder}/rescue-{its}", level: String("world"), max_bytes: 1000000000, id: String("0011"), started_ms: 5, prefix: String("entities-provider-test"), provider_records: true }
+        var lines = List<Entry>()
+        var journal = Journal.open(how, "{folder}/world", mut lines)
+        journal.add(1, [(key.copy(), 1, r.payload.copy())], mut lines, [true])
+        assert(journal.took(), "providers: {lines}")
+        journal.close()
+        var found = 0
+        for (_, file) in journal_files("{folder}/rescue-{its}", String("entities-provider-test")) {
+            for b in read_provider_journal(read(file)!).batches {
+                for its_record in b.records {
+                    found += 1
+                    assert(its_record.payload == r.payload, "providers: with {its} the record isn't as it was given")
+                }
+            }
+        }
+        assert(found == 1, "providers: {found} records")
+    }
+    println("ok providers")
+}
+
+fn large(dir: String) {
+    // What's read of a list of one piece with `size` bytes.
+    for (size, how, reads) in [(33554432u64, 2u8, true), (4000000000, 2, false), (33554432, 3, true), (4000000000, 3, true)] {
+        var list: List<u8> = [255, 99, 112, 49, how]
+        put_u64_le(mut list, size)
+        for _ in 0..16 { list.push(1) }
+        put_u32_le(mut list, u32.wrap(size))
+        assert(read_list(String("a"), list)!.reads() == reads, "large: {size} bytes compressed by {how}")
+    }
+    for n in [33554432usize - 1000, 33554432 + 1000] {
+        // The same bytes over and over, for a test that doesn't take long.
+        var c = begin("{dir}/large-{n}", [Thing { key: spatial_key(String(REGION), at(0)), x: 0, pad: List<i8>() }], 1000000000, 1000000000)
+        c.things[0].pad = [3i8; n]
+        c.things[0].n = 1
+        c.add([0])
+        c.crash("large: {n}")
+        c.journal.close()
+    }
+    println("ok large")
+}
+
+fn lost(dir: String) {
+    var d = Dice { x: 80 }
+    let (big, small) = (spatial_key(String(REGION), at(0)), spatial_key(String(REGION), at(1)))
+    var c = begin("{dir}/lost", [Thing { key: big.copy(), x: 0, pad: d.bytes(400000) }, Thing { key: small, x: 1, pad: d.bytes(1000) }], 100000, 0, look_every: 0)
+    c.things[0].n = 1
+    c.add([0])
+    // The next batch goes in another file, with only the piece that changed.
+    c.things[0].n = 4
+    c.things[0].pad[100] = 5
+    c.add([0])
+    // The one before is merged by itself, and the journal takes that in with the next batch.
+    c.journal.wait_merge()
+    c.things[1].change(mut d)
+    c.add([1])
+    let both = journal_files("{c.dir}/rescue", String("journal"))
+    assert(both.len() == 2, "lost: {both}")
+    remove_file(both[0].1)!
+    c.things[1].change(mut d)
+    c.add([1])
+    let id = StoreId { world: String("world"), dimension: String("minecraft:overworld") }
+    let found = c.live.snapshot(id)!
+    assert(found.len() == 1 and found[0].pos == at(1), "lost: a store finds {found.len()} chunks")
+    c.things[0].change(mut d)
+    c.add([0])
+    c.crash(String("lost: once it's journaled again"))
+    c.journal.close()
+    println("ok lost")
+}
+
+fn restarted(dir: String) {
+    var d = Dice { x: 81 }
+    let (big, small) = (spatial_key(String(REGION), at(0)), spatial_key(String(REGION), at(1)))
+    var c = begin("{dir}/restarted", [Thing { key: big, x: 0, pad: d.bytes(400000) }, Thing { key: small, x: 1, pad: d.bytes(1000) }], 100000, 0)
+    let (one, other) = (c.things[0].pad.copy(), d.bytes(400000))
+    c.things[0].n = 1
+    c.add([0])
+    // The next file, and a merge of the one before that doesn't end, or it'd let go of what the chunk had.
+    var go = c.journal.pause_merge()
+    c.things[1].change(mut d)
+    c.add([1])
+    c.things[0].pad = other
+    c.things[0].n = 2
+    c.add([0])
+    // Back as it was, just as the next file can't be moved to, so that another is started with what's still
+    // the last of something.
+    c.things[0].pad = one
+    c.things[0].n = 4
+    c.tick += 1
+    go.send(true)
+    c.journal.fail_next_start()
+    let entries: List<(String, u64, List<u8>)> = [(c.things[0].key.copy(), c.tick, c.things[0].bytes())]
+    c.journal.add(c.tick, entries, mut c.lines)
+    assert(not c.journal.took(), "restarted: the journal has a batch without its pieces")
+    c.journal.add(c.tick, entries, mut c.lines)
+    assert(c.journal.took(), "restarted: {c.lines}")
+    let again = log_rescue_written_again(Locale.En, "{c.dir}/rescue")
+    assert(not c.lines.any(|l| l.message == again), "restarted: {c.lines}")
+    c.crash(String("restarted"))
+    c.journal.close()
+    println("ok restarted")
+}
+
+fn crashes(dir: String, seed: u64, steps: i32, max: u64, merge_from: u64) {
+    var d = Dice { x: seed }
+    var things = List<Thing>()
+    for x in 0..2 {
+        let n = 300000 + d.roll(300000)
+        things.push(Thing { key: spatial_key(String(REGION), at(x)), x: x, pad: d.bytes(n) })
+    }
+    things.push(Thing { key: spatial_key(String(REGION), at(2)), x: 2, pad: d.bytes(3000) })
+    things.push(Thing { key: spatial_key(String(ENTITIES), at(0)), x: 0, pad: d.bytes(330000) })
+    things.push(Thing { key: String(PLAYER), x: 0, pad: d.bytes(350000) })
+    var c = begin("{dir}/crashes-{seed}", things, max, merge_from)
+    var gen: u64 = 0
+    // The chunks as they were at the last full save, till they're written and a prune says so.
+    var unwritten: (u64, List<Thing>)? = none
+    var did = String()
+    for step in 0..steps {
+        match d.roll(10) {
+            0 => {
+                gen += 1
+                did = String("a full save")
+                save_player("{c.dir}/world", c.things)
+                unwritten = some((gen, c.things.copy()))
+                c.journal.base(mut c.lines, gen)
+            },
+            1 => if c.journal.begin_base(gen + 1) {
+                gen += 1
+                did = String("a full save with changes meanwhile")
+                let then = c.things.copy()
+                c.things[4].change(mut d)
+                c.things[0].change(mut d)
+                c.add([4, 0])
+                c.crash("{seed}, step {step}: before its files are written")
+                save_player("{c.dir}/world", then)
+                unwritten = some((gen, then))
+                c.journal.end_base(true, mut c.lines)
+            },
+            2 | 3 => if let (its, then) = unwritten.take() {
+                did = String("a prune")
+                save("{c.dir}/world", then)
+                for t in then { c.saved.insert(t.key.copy(), t.n) }
+                c.journal.prune(its, mut c.lines)
+            },
+            4 => {
+                did = String("a merge")
+                c.journal.wait_merge()
+                c.add([2])
+            },
+            roll => {
+                did = String("a change")
+                if roll == 5 { c.journal.fail_next_sync() }
+                var which = List<usize>()
+                for i in 0..c.things.len() { if d.roll(3) == 0 { which.push(i) } }
+                if which.is_empty() { which.push(d.roll(c.things.len())) }
+                for i in which { c.things[i].change(mut d) }
+                c.add(which)
+            },
+        }
+        c.crash("{seed}, step {step}, {did}")
+    }
+    c.journal.close()
+    remove_dir_all(c.dir)!
+}
+
+pub fn main() {
+    let dir = "{temp_dir()!}/calcite-test-journal-pieces"
+    if is_dir(dir.copy()) { remove_dir_all(dir.copy())! }
+    cuts()
+    written(dir)
+    missing(dir)
+    providers(dir)
+    large(dir)
+    lost(dir)
+    restarted(dir)
+    for (seed, max, merge_from) in [(11u64, 1500000u64, 0u64), (12, 1500000, 400000), (13, 6000000, 1000000), (14, 2500000, 1000000000)] {
+        crashes(dir, seed, 20, max, merge_from)
+    }
+    println("ok crashes")
+    remove_dir_all(dir)!
+    println("ok")
+}

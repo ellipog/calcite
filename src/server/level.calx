@@ -234,7 +234,7 @@ import registry.registries.{GE_TAG_ALLAY, GE_TAG_IGNORE_SNEAKING, GE_TAG_SHRIEKE
 import world.variants.{MobFacts}
 import worldgen.end.{delayed_exit, known_exit, place_end_gateway, place_end_island, place_end_podium, read_end_gateway, read_end_podium}
 import worldgen.facts.{BlockSet, EMPTY_FLUID, EXP_BEEHIVE, EXP_LIQUID, EXP_MOVING_PISTON, Facts, LAVA_FLUID, NEIGH_DIODE, NEIGH_HOPPER, NEIGH_WIRE, SIGNAL_COMPARATOR, SIGNAL_FROM_WORLD, TICK_FALLING, VIB_FLAG_OCCLUDES, horizontal, opposite, step_x, step_y, step_z}
-import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, RegistryGenTables, TemplatePlacement, TerrainHook, Worker, setup_data, Sampling, StructurePlacement, start_bounds}
+import worldgen.generator.{GenSetup, GenTime, PlaceBack, PlaceJob, Placement, RegistryGenTables, TemplatePlacement, TerrainHook, Worker, setup_data, setup_shared_data, Sampling, StructurePlacement, start_bounds}
 import worldgen.facts.{FULL as FULL_FACE, UP}
 import worldgen.terrain_tape.{ReplayTerrain, TerrainTape}
 import worldgen.density.{data_json}
@@ -4758,6 +4758,9 @@ struct ReadySlot {
 // How many far chunks' biomes are kept before those no player has any more are looked for.
 const FAR_BIOMES: usize = 2048
 
+// How many ticks a block that `falling-block-limit` keeps from falling waits to try again.
+const FALL_WAIT: i32 = 10
+
 pub struct Level {
     /// Applied at the barrier. Goes away when this level unloads.
     pub void_rule: VoidRule = VoidRule()
@@ -5703,6 +5706,10 @@ pub struct Level {
     mined_searches: List<MinedSearch> = List<MinedSearch>()
     mined_used: usize = 0
     mined_ask: ExploreAsk? = none
+    // Where each chunk a player came by has containers whose loot may give an explorer map, and the
+    // reading of the data they were told by (`expect_map_loot`).
+    map_loot: Map<i64, List<BlockPos>> = Map<i64, List<BlockPos>>()
+    map_loot_epoch: i64 = 0
     // An independently checked roll can reject its maps without rejecting
     // the break. Carry its boundary across retries, not its interim result.
     mined_first: usize? = none
@@ -5775,6 +5782,9 @@ pub struct Level {
     update_count: i32 = 0
     /// `max-chained-neighbor-updates`: how many updates a chain may run, or no end if below 0.
     pub max_chained: i32 = 1000000
+    /// `falling-block-limit`: how many more blocks may start to fall in this tick, below 0 for any
+    /// number (D3037).
+    pub falls_left: i32 = -1
     /// Whether the world has `redstone_experiments` on, so its redstone runs as
     /// `ExperimentalRedstoneWireEvaluator` and its updates carry orientations (CAL-704).
     pub experimental_redstone: bool = false
@@ -31334,12 +31344,12 @@ impl Level {
                     // With the light its read found saved, its light not on, as the engine never
                     // lit it: vanilla's `copyOf` saves what light its engine holds (CAL-2643).
                     let light = s.held_light()
-                    let SavedChunk { chunk: chunk, rest: rest, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed, .. } = s
+                    let SavedChunk { chunk: chunk, rest: rest, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed, .. } = s
                     let r = rest else return
                     var jobs = self.jobs.take() else return
                     let part = part_way != none or init_only
                     if not part and self.saves_waiting.contains(k) { self.finished_before_light.insert(k) }
-                    jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, spawn_due: due, upgrade: upgrade_left, light_on: false, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed }, light, part)
+                    jobs.save_chunk(unpacked(k), Whole { chunk: chunk, rest: r, inhabited: inhabited, spawn_due: due, upgrade: upgrade_left, light_on: false, part_way: part_way, init_only: init_only, below_zero: below_zero, handed: handed }, light, part)
                     // Decorated and no further, its save is what's saved of it (CAL-901).
                     if part {
                         jobs.init_only(unpacked(k), INIT_GONE, handed)
@@ -41865,7 +41875,14 @@ impl DropLevel for Level {
         return self.block_drops
     }
 
+    // What `block` drops where that's simple. A mining view lasts for one break, so it works out
+    // that block's alone rather than every block's.
     fn simple_block_drop(mut self, f: Facts, block: u32) -> SimpleBlockDrop? {
+        if self.mining_view {
+            if let shared = self.loot {
+                return if usize(block) < usize(f.block_count) { simple_drop_of(f, shared.value, block) } else { none }
+            }
+        }
         self.ensure_simple_drop_cache(f)
         if usize(block) < self.simple_drop_cache.len() {
             return self.simple_drop_cache[usize(block)].copy()
@@ -41882,8 +41899,16 @@ impl DropLevel for Level {
                 return SimpleDropOutcome.Fallback
             }
         }
-        self.ensure_simple_drop_cache(f)
-        let bi = usize(block)
+        var bi = usize(block)
+        if self.mining_view and bi < usize(f.block_count) {
+            // Only this block's, which `ensure_simple_drop_cache` replaces where every block's are
+            // asked for.
+            let alone = self.simple_block_drop(f, block)
+            self.simple_drop_cache = [alone]
+            bi = 0
+        } else {
+            self.ensure_simple_drop_cache(f)
+        }
         if bi >= self.simple_drop_cache.len() {
             return SimpleDropOutcome.Fallback
         }
@@ -43977,69 +44002,59 @@ impl BlockLevel for Level {
 
     fn dispense_transform(mut self, e: Env, transformer_id: String, stack: Tag, x: i32, y: i32, z: i32, face: i32) -> (bool, Tag?) ! Thrown {
         let Env { facts: f, .. } = e
-        let setup = self.gen.copy() ?? self.place_gen.copy()
-        if let s = setup {
-            var lines = List<Entry>()
-            if let zip = match setup_data(s, mut lines) { ok(got) => some(got), err(_) => none } {
-                let rd = Readers { blocks: s.blocks.copy(), fluids: s.fluids.copy(), biomes: s.biomes.copy() }
-                var ts = self.transformers.take() ?? Transformers.new()
-                let which = match ts.read(zip, f, rd, transformer_id.copy()) {
-                    ok(i) => some(i),
-                    err(_) => none,
-                }
-                if let idx = which {
-                    var random = self.lend_level_random()
-                    let found = match transform_at(e, ts, self, mut random, idx, face, x, y, z) {
-                        ok(found_t) => found_t,
-                        err(_) => none,
-                    }
-                    self.give_back_level_random(random)
-                    let t_found = found
-                    let transform_opt = if let (i, made) = t_found { some((ts.list[idx][i].copy(), made)) } else { none }
-                    self.transformers = some(ts)
-                    let (t, made) = transform_opt else return (false, some(stack.copy()))
-                    var state = made
-                    if t.update_shape {
-                        state = try update_from_neighbours(e, mut self, made, x, y, z)
-                    }
-                    let old = try self.state(f, x, y, z)
-                    if let table = t.loot {
-                        let batch = interaction_drops(f, mut self, table.copy(), old, x, y, z, stack.copy()) else fail loot_too_deep()
-                        for dropped in batch {
-                            pop_resource(mut self, x, y, z, dropped.copy())
-                        }
-                    }
-                    let stackable = if let shared = self.world_loot() { shared.value.items.max_stack_size(stack.copy()) > 1 } else { true }
-                    var left: Tag? = some(stack.copy())
-                    if stackable {
-                        if t.consume {
-                            left = with_count(stack, count_of(some(stack.copy())) - 1)
-                        }
-                    } else if t.damage > 0 {
-                        left = worn_by(f, mut self, stack, t.damage)
-                    }
-                    _ = self.set_block_limited(x, y, z, state, 11, UPDATE_LIMIT)
-                    if let sound = t.sound {
-                        self.play_sound(x, y, z, sound.copy(), 1.0f32, 1.0f32)
-                    }
-                    if t.event != 0 {
-                        self.level_event(t.event, x, y, z, 0)
-                    }
-                    try post(f, mut self, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(state))
-                    if t.copper_chest and f.is_a(f.block(old), "CopperChestBlock") and (f.get_name(old, String("type")) ?? String("single")) != "single" {
-                        if let (ox, oy, oz) = try chest_connected_pos(f, old, x, y, z) {
-                            let there = try self.state(f, ox, oy, oz)
-                            try post(f, mut self, String("minecraft:block_change"), f64(ox) + 0.5, f64(oy) + 0.5, f64(oz) + 0.5, EventSource {}, some(there))
-                            if t.event != 0 {
-                                self.level_event(t.event, ox, oy, oz, 0)
-                            }
-                        }
-                    }
-                    return (true, left)
-                }
-                self.transformers = some(ts)
+        var ts = self.transformers.take() ?? Transformers.new()
+        let which = ts.already_read(Tag.Str(transformer_id.copy())) ?? self.read_dispensed(mut ts, f, transformer_id)
+        if let idx = which {
+            var random = self.lend_level_random()
+            let found = match transform_at(e, ts, self, mut random, idx, face, x, y, z) {
+                ok(found_t) => found_t,
+                err(_) => none,
             }
+            self.give_back_level_random(random)
+            let t_found = found
+            let transform_opt = if let (i, made) = t_found { some((ts.list[idx][i].copy(), made)) } else { none }
+            self.transformers = some(ts)
+            let (t, made) = transform_opt else return (false, some(stack.copy()))
+            var state = made
+            if t.update_shape {
+                state = try update_from_neighbours(e, mut self, made, x, y, z)
+            }
+            let old = try self.state(f, x, y, z)
+            if let table = t.loot {
+                let batch = interaction_drops(f, mut self, table.copy(), old, x, y, z, stack.copy()) else fail loot_too_deep()
+                for dropped in batch {
+                    pop_resource(mut self, x, y, z, dropped.copy())
+                }
+            }
+            let stackable = if let shared = self.world_loot() { shared.value.items.max_stack_size(stack.copy()) > 1 } else { true }
+            var left: Tag? = some(stack.copy())
+            if stackable {
+                if t.consume {
+                    left = with_count(stack, count_of(some(stack.copy())) - 1)
+                }
+            } else if t.damage > 0 {
+                left = worn_by(f, mut self, stack, t.damage)
+            }
+            _ = self.set_block_limited(x, y, z, state, 11, UPDATE_LIMIT)
+            if let sound = t.sound {
+                self.play_sound(x, y, z, sound.copy(), 1.0f32, 1.0f32)
+            }
+            if t.event != 0 {
+                self.level_event(t.event, x, y, z, 0)
+            }
+            try post(f, mut self, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(state))
+            if t.copper_chest and f.is_a(f.block(old), "CopperChestBlock") and (f.get_name(old, String("type")) ?? String("single")) != "single" {
+                if let (ox, oy, oz) = try chest_connected_pos(f, old, x, y, z) {
+                    let there = try self.state(f, ox, oy, oz)
+                    try post(f, mut self, String("minecraft:block_change"), f64(ox) + 0.5, f64(oy) + 0.5, f64(oz) + 0.5, EventSource {}, some(there))
+                    if t.event != 0 {
+                        self.level_event(t.event, ox, oy, oz, 0)
+                    }
+                }
+            }
+            return (true, left)
         }
+        self.transformers = some(ts)
         if transformer_id == "minecraft:honeycomb" {
             let old = try self.state(f, x, y, z)
             if let next = waxed_state(f, old) {
@@ -44176,6 +44191,11 @@ impl BlockLevel for Level {
     }
 
     fn begin_fall(mut self, x: i32, y: i32, z: i32, state: u32, hurts: (f32, i32)?) -> bool {
+        if self.falls_left == 0 {
+            // It stays where it is and tries again.
+            if let shared = self.shared_env() { self.schedule_block_tick(shared.value.facts.block(state), x, y, z, FALL_WAIT, 0) }
+            return false
+        }
         var given: (i32, i64)? = none
         if self.spawn_events {
             match self.ask_make(x, y, z, BlockMakes.Falling(state, hurts)) {
@@ -44184,6 +44204,7 @@ impl BlockLevel for Level {
                 MakeAnswer.Unasked => {},
             }
         }
+        if self.falls_left > 0 { self.falls_left -= 1 }
         self.dropped.push(Dropped.ReserveFalling(given))
         self.dropped_heard.push(self.events.len())
         return true
@@ -46004,6 +46025,7 @@ impl BlockLevel for Level {
         }
         // Scan source halves in vanilla slot order for the first item that fits into the hopper.
         var found_mode = -1
+        var refused = List<BlockPos>()
         var chosen_part = 0usize
         var chosen_src_i = 0usize
         var chosen_src_cnt = 0
@@ -46104,15 +46126,20 @@ impl BlockLevel for Level {
                         chosen_dst_slot = s
                         break
                     }
-                    // A failed attempt still removes and restores the source item.
-                    // Preserve its notifications even if a later slot would fit.
-                    if found_mode < 0 { return none }
-                    break
+                    if found_mode >= 0 { break }
+                    // A failed attempt still removes and restores the source item. Nothing
+                    // listens to these parts, so all it leaves is their `setChanged`: one as
+                    // it's removed, and one as the last of a stack is set back.
+                    if kind != "minecraft:hopper" {
+                        refused.push(p)
+                        if cnt == 1 { refused.push(p) }
+                    }
                 }
             }
         }
         if found_mode < 0 {
-            return some((false, List<BlockPos>()))
+            self.hopper_pull_fast_hits += 1
+            return some((false, refused))
         }
         if cache_limit > 0 {
             self.last_max_stack_id = cache_id
@@ -46170,7 +46197,7 @@ impl BlockLevel for Level {
             self.mark_terrain_dirty(dst_chunk_k)
             self.touched(dst_chunk_k)
         }
-        var to_touch = List<BlockPos>()
+        var to_touch = refused
         if kind != "minecraft:hopper" {
             to_touch.push(from_pos)
         }
@@ -46180,6 +46207,24 @@ impl BlockLevel for Level {
         }
         self.hopper_pull_fast_hits += 1
         return some((true, to_touch))
+    }
+
+    fn touch_settled(self, f: Facts, pos: BlockPos) -> bool {
+        let k = pos.chunk().pack()
+        return not self.mining_view and self.read_cache_hit(k, READ_FULL, true) and self.signal_reads_quiet(f, k, pos)
+    }
+
+    fn pull_unwatched(self, f: Facts, pos: BlockPos, slots: usize) -> bool {
+        if self.replay_old_saves or self.mining_view or self.changes.data or f.any_callbacks(BLOCK_CONTAINER) { return false }
+        if self.columns.hopper_batch != none or self.terrain != none or self.region != none or self.post_center != none or self.peeking { return false }
+        let k = pos.chunk().pack()
+        if self.waits(k, pos) or self.hopper_pull_observed(f, pos) { return false }
+        let chunk = self.columns.block_entities.find(k) else return false
+        let Tag.Compound(tags) = chunk.find(pos) else return false
+        if tags.contains("LootTable") { return false }
+        // The first save would put slots that are out of order right.
+        let Tag.List(items) = tags.find("Items") else return false
+        return ordered_slot_indices(items, i32.wrap(slots))
     }
 
     fn hopper_pull_blocked(self, f: Facts, pos: BlockPos) -> bool ! Thrown {
@@ -47556,7 +47601,67 @@ impl Level {
     }
 }
 
+// How far from a player's chunk a container whose loot may hold an explorer map has the generator up.
+const MAP_LOOT_CHUNKS: i32 = 1
+// The most chunks whose containers of such loot are remembered.
+const MOST_MAP_LOOT: usize = 4096
+
 impl Level {
+    /// Has the generator up, `ChunkJobs.expect_search`, where a container by the chunk `at` still has
+    /// a loot table to roll that may give an explorer map. Its search holds up the tick, and a
+    /// generator that rests has to be made again first. Each chunk's are found once, so one put
+    /// there later only goes without.
+    pub fn expect_map_loot(mut self, at: ChunkPos) {
+        if self.jobs == none { return }
+        let loot = self.loot.copy() else return
+        if self.map_loot_epoch != loot.value.epoch or self.map_loot.len() > MOST_MAP_LOOT {
+            self.map_loot.clear()
+            self.map_loot_epoch = loot.value.epoch
+        }
+        for dx in -MAP_LOOT_CHUNKS..MAP_LOOT_CHUNKS + 1 {
+            for dz in -MAP_LOOT_CHUNKS..MAP_LOOT_CHUNKS + 1 {
+                let k = ChunkPos { x: at.x + dx, z: at.z + dz }.pack()
+                if not self.map_loot.contains(k) {
+                    if not self.is_loaded((at.x + dx) << 4, 0, (at.z + dz) << 4) { continue }
+                    self.map_loot.insert(k, self.map_loot_in(k, loot.value))
+                }
+                for p in self.map_loot[k] {
+                    if self.block_entity_has(p.x, p.y, p.z, "LootTable") {
+                        if let jobs = mut self.jobs { jobs.expect_search() }
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    // Where the chunk of the key `k` has a container whose loot table may give an explorer map.
+    fn map_loot_in(self, k: i64, loot: Loot) -> List<BlockPos> {
+        // Their loot tables alone, as a storage room's chests hold a lot.
+        var tables = List<(BlockPos, String)>()
+        if let live = self.columns.block_entities.find(k) {
+            for (pos, saved) in live {
+                let Tag.Compound(fields) = saved else continue
+                if let Tag.Str(raw) = fields.find("LootTable") { tables.push((pos, raw.copy())) }
+            }
+        } else if self.columns.rests.has_block_entities(k) {
+            for stub in self.columns.rests.block_entity_stubs(k) {
+                let Tag.Compound(fields) = stub else continue
+                let Tag.Str(raw) = fields.find("LootTable") else continue
+                let Tag.Int(x) = fields.find("x") else continue
+                let Tag.Int(y) = fields.find("y") else continue
+                let Tag.Int(z) = fields.find("z") else continue
+                tables.push((BlockPos { x: x, y: y, z: z }, raw.copy()))
+            }
+        }
+        var out = List<BlockPos>()
+        for (pos, raw) in tables {
+            let ok(id) = Identifier.read_codec(raw) else continue
+            if loot.draws_maps(id.to_string()) { out.push(pos) }
+        }
+        return out
+    }
+
     fn template_owner(self, saved: Tag) -> String? {
         let rules = self.loot_rules else return none
         let Tag.Compound(fields) = saved else return none
@@ -48790,21 +48895,35 @@ impl CollisionBlocks for Level {
     }
 }
 
+// `Level.feature_json` from the data of `setup`.
+fn feature_of(setup: GenSetup, id: String) -> Json? {
+    var lines = List<Entry>()
+    return match setup_shared_data(setup, mut lines) {
+        ok(data) => match data_json(data.value, id, String("feature")) {
+            ok(j) => some(j),
+            err(_) => none,
+        },
+        err(_) => none,
+    }
+}
+
 impl Level {
     // The configured feature `id` as the level's data has it, as its generator reads its
     // features; none where it isn't there or doesn't read.
     fn feature_json(self, id: String) -> Json? {
-        let held = match self.gen.copy() {
-            some(g) => some(g),
-            none => self.place_gen.copy(),
-        }
-        let setup = held else return none
+        if let setup = self.gen { return feature_of(setup, id) }
+        if let setup = self.place_gen { return feature_of(setup, id) }
+        return none
+    }
+
+    // The place in `ts` of the transformer `id`, read from the level's data; none where it can't be.
+    fn read_dispensed(self, ts: mut Transformers, f: Facts, id: String) -> usize? {
+        let setup = self.gen.copy() ?? self.place_gen.copy() else return none
         var lines = List<Entry>()
-        return match setup_data(setup, mut lines) {
-            ok(zip) => match data_json(zip, id, String("feature")) {
-                ok(j) => some(j),
-                err(_) => none,
-            },
+        let data = match setup_shared_data(setup, mut lines) { ok(got) => got, err(_) => return none }
+        let rd = Readers { blocks: setup.blocks.copy(), fluids: setup.fluids.copy(), biomes: setup.biomes.copy() }
+        return match ts.read(data.value, f, rd, id.copy()) {
+            ok(i) => some(i),
             err(_) => none,
         }
     }
@@ -51778,6 +51897,13 @@ fn exp_frac(v: f64) -> f64 {
     return v - v.floor()
 }
 
+// What `block` drops by `loot` where that's simple; none where its table has to be rolled in full.
+fn simple_drop_of(f: Facts, loot: Loot, block: u32) -> SimpleBlockDrop? {
+    let name = loot_table_in(f, loot, block) else return some(SimpleBlockDrop { empty: true })
+    if let s = loot.simple_drop(name.copy()) { return some(s) }
+    return if loot.table(name) == none { some(SimpleBlockDrop { empty: true }) } else { none }
+}
+
 impl Level {
     fn ensure_simple_drop_cache(mut self, f: Facts) {
         let some_loot = self.loot.copy()
@@ -51801,19 +51927,7 @@ impl Level {
         let mp = f.ids.moving_piston
         for bi in 0usize..count {
             let block = u32.wrap(bi)
-            let sd: SimpleBlockDrop? = match loot_table_in(f, shared.value, block) {
-                none => some(SimpleBlockDrop { empty: true }),
-                some(tname) => {
-                    let s = shared.value.simple_drop(tname.copy())
-                    if s != none {
-                        s
-                    } else if shared.value.table(tname) == none {
-                        some(SimpleBlockDrop { empty: true })
-                    } else {
-                        none
-                    }
-                },
-            }
+            let sd = simple_drop_of(f, shared.value, block)
             let is_ok: u8 = if sd != none and block != mp and f.exp_flags(block) & (EXP_MOVING_PISTON | EXP_BEEHIVE | EXP_LIQUID) == 0 { 1u8 } else { 0u8 }
             self.simple_drop_cache.push(sd)
             self.simple_drop_ok.push(is_ok)

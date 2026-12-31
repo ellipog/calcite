@@ -1,0 +1,434 @@
+module tools.fabric_scan
+
+// Says how much of the Fabric API a mod's jar uses has a counterpart in Calcite's plugin API, for
+// deciding whether to port the mod. It reads the names in the classes' constant pools and never
+// runs the mod. Jars inside the jar are named but not read.
+//
+//     calx tools/fabric_scan.calx mod.jar ...
+//
+// It doesn't see what the mod does with Minecraft's own classes, so a mod it finds nothing against
+// may still need work.
+
+import std.bytes.{u16_be, u32_be}
+import std.env.{args}
+import std.fs.{read}
+import std.json.{Json, parse}
+import std.process.{exit}
+import std.zip.{Writer, Zip}
+import tools.repo.{die}
+
+const API: str = "net/fabricmc/fabric/api/"
+// A class file larger than this isn't one a compiler writes, and is left out.
+const MAX_CLASS: usize = 16777216
+
+enum Fit {
+    Yes
+    Partly
+    No
+}
+
+// What a class of Fabric API, or its one member after a dot, comes to in Calcite.
+struct Known {
+    fit: Fit
+    note: str
+}
+
+// The counterpart of `name`, a class of Fabric API or a class and its member, as the porting docs
+// have it.
+fn known(name: String) -> Known? {
+    let (fit, note) = match name {
+        "ServerLifecycleEvents.SERVER_STARTING" => (Fit.Partly, "on_load for plugin setup, before server_started and also on plugin reload"),
+        "ServerLifecycleEvents.SERVER_STOPPED" => (Fit.Partly, "server_stopping runs before the final save, not after shutdown"),
+        "Permissions.require" => (Fit.Partly, "check player permissions with permission_check or permission_check_default in the command handler"),
+        "Permissions.check" => (Fit.Partly, "permission_check or permission_check_default for a player, not arbitrary command sources"),
+        "ServerLifecycleEvents.SERVER_STARTED" => (Fit.Yes, "the \"server_started\" event"),
+        "ServerLifecycleEvents.SERVER_STOPPING" => (Fit.Yes, "the \"server_stopping\" event"),
+        "ServerLifecycleEvents.END_DATA_PACK_RELOAD" => (Fit.Partly, "the \"datapack_reload\" event, only when the reload worked"),
+        "ServerTickEvents.START_SERVER_TICK" => (Fit.Yes, "the \"tick_start\" event, or @every"),
+        "ServerTickEvents.END_SERVER_TICK" => (Fit.Yes, "the \"tick_end\" event, or @every"),
+        "ServerPlayConnectionEvents.JOIN" => (Fit.Yes, "the \"player_join\" event"),
+        "ServerPlayConnectionEvents.DISCONNECT" => (Fit.Yes, "the \"player_quit\" event"),
+        "ServerPlayerEvents.AFTER_RESPAWN" => (Fit.Yes, "the \"player_respawn\" event"),
+        "ServerMessageEvents.ALLOW_CHAT_MESSAGE" => (Fit.Yes, "the \"player_chat\" event"),
+        "UseBlockCallback" => (Fit.Yes, "the \"player_interact_block\" event"),
+        "UseItemCallback" => (Fit.Yes, "the \"player_use_item\" event"),
+        "UseEntityCallback" => (Fit.Yes, "the \"player_interact_entity\" event"),
+        "AttackBlockCallback" => (Fit.Yes, "the \"player_attack_block\" event"),
+        "AttackEntityCallback" => (Fit.Yes, "the \"player_attack_entity\" event"),
+        "PlayerBlockBreakEvents.BEFORE" => (Fit.Yes, "cancel \"player_break_check\" with protect_mining to stop a break"),
+        "PlayerBlockBreakEvents.AFTER" => (Fit.Yes, "an Observe handler of \"block_break\", or \"block_break_committed\""),
+        "ServerLivingEntityEvents.ALLOW_DAMAGE" => (Fit.Yes, "the \"entity_damage\" event"),
+        "ServerLivingEntityEvents.AFTER_DEATH" => (Fit.Yes, "the \"entity_death\" and \"player_death\" events"),
+        "ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL" => (Fit.Yes, "the \"player_change_world\" event"),
+        "ServerMobEffectEvents.ALLOW_ADD" => (Fit.Partly, "the \"effect_apply\" event, not for every source"),
+        "ServerChunkEvents.CHUNK_LOAD" => (Fit.Yes, "the \"chunk_load\" event"),
+        "ServerChunkEvents.CHUNK_GENERATE" => (Fit.Yes, "the \"chunk_load\" event's generated field"),
+        "ServerChunkEvents.CHUNK_UNLOAD" => (Fit.Yes, "the \"chunk_unload\" event"),
+        "ServerEntityEvents.EQUIPMENT_CHANGE" => (Fit.Partly, "the \"player_equipment_changed\" event, for players only"),
+        "ServerEntityEvents.ENTITY_LOAD" => (Fit.Partly, "the \"entity_spawn\" event, not for entities that load with a chunk"),
+        "FlammableBlockRegistry" => (Fit.Partly, "ignite and burn only for blocks the plugin defines"),
+        "LootTableEvents.MODIFY_DROPS" => (Fit.Partly, "the drops of \"block_break\" and \"entity_death\", or a \"loot\" provider"),
+        "LootTableEvents.MODIFY" => (Fit.Partly, "loot_table_add appends pools at load, but cannot rewrite existing pools"),
+        "BiomeModifications.addSpawn" => (Fit.Partly, "an entity definition's spawns, for a mob of the plugin's own"),
+        "BiomeModifications.addFeature" => (Fit.No, "ship the whole biome file in data/"),
+        "CommandRegistrationCallback" => (Fit.Yes, "@command"),
+        "AttachmentRegistry" => (Fit.Yes, "@save and @session"),
+        "AttachmentType" => (Fit.Yes, "@save and @session"),
+        "AttachmentTarget" => (Fit.Yes, "@save and @session"),
+        "Storage" => (Fit.Partly, "calcite.transfer, in a live instance"),
+        "PayloadTypeRegistry" => (Fit.Yes, "channel_register"),
+        "ServerPlayNetworking" => (Fit.Yes, "channel_register and custom_payload_send"),
+        "ServerConfigurationNetworking" => (Fit.Yes, "config_task_register"),
+        "DynamicRegistries.registerSynced" => (Fit.Yes, "pack_registry_send"),
+        "Event" => (Fit.Yes, "@on"),
+        "EventFactory" => (Fit.Partly, "services, for other plugins to use"),
+        "ModInitializer" => (Fit.Yes, "@plugin"),
+        "DedicatedServerModInitializer" => (Fit.Yes, "@plugin"),
+        "FabricLoader.getConfigDir" => (Fit.Yes, "@config"),
+        "FabricLoader.isModLoaded" => (Fit.Partly, "services, to find another plugin"),
+        _ => return none,
+    }
+    return some(Known { fit: fit, note: note })
+}
+
+// The classes and members of Fabric API that the class file `b` names, as `Class` and
+// `Class.member`, or none where it isn't a class file that reads.
+fn named(b: List<u8>) -> List<String>? {
+    if b.len() < 10 or u32_be(b, 0) != 0xCAFEBABE { return none }
+    let count = usize(u16_be(b, 8))
+    if count == 0 { return none }
+    var offsets = List<usize>()
+    for _ in 0..count { offsets.push(0) }
+    var at: usize = 10
+    var i: usize = 1
+    while i < count {
+        if at + 3 > b.len() { return none }
+        offsets[i] = at
+        let tag = b[at]
+        at += match tag {
+            1 => 3 + usize(u16_be(b, at + 1)),
+            7 | 8 | 16 | 19 | 20 => 3,
+            15 => 4,
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => 5,
+            5 | 6 => 9,
+            _ => return none,
+        }
+        // A long and a double take two places.
+        i += if tag == 5 or tag == 6 { 2 } else { 1 }
+    }
+    if at > b.len() or i != count { return none }
+    var out = List<String>()
+    for start in offsets {
+        if start == 0 { continue }
+        let tag = b[start]
+        if tag == 7 {
+            let name = text(b, offsets, usize(u16_be(b, start + 1))) else continue
+            if let short = api_name(name) { out.push(short) }
+        } else if tag == 9 or tag == 10 or tag == 11 {
+            let owner = entry(b, offsets, usize(u16_be(b, start + 1)), 7) else continue
+            let pair = entry(b, offsets, usize(u16_be(b, start + 3)), 12) else continue
+            let name = text(b, offsets, usize(u16_be(b, owner + 1))) else continue
+            let member = text(b, offsets, usize(u16_be(b, pair + 1))) else continue
+            if let short = api_name(name) { out.push("{short}.{member}") }
+        }
+    }
+    return some(out)
+}
+
+// Where the constant `i` starts, if it has the tag `tag`.
+fn entry(b: List<u8>, offsets: List<usize>, i: usize, tag: u8) -> usize? {
+    if i >= offsets.len() or offsets[i] == 0 or b[offsets[i]] != tag { return none }
+    return some(offsets[i])
+}
+
+fn text(b: List<u8>, offsets: List<usize>, i: usize) -> String? {
+    let at = entry(b, offsets, i, 1) else return none
+    return String.from_utf8(b[at + 3..at + 3 + usize(u16_be(b, at + 1))])
+}
+
+// `ServerTickEvents` of `net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents$EndTick`, with
+// `client/` before it where only a client has it, or none for a class of something else.
+fn api_name(name: String) -> String? {
+    if name.starts_with("[") { return none }
+    let loader = name == "net/fabricmc/loader/api/FabricLoader" or name.starts_with("net/fabricmc/api/")
+    if not loader and name != "me/lucko/fabric/api/permissions/v0/Permissions" and not name.starts_with(API) { return none }
+    let parts = name.split("/")
+    let outer = parts[parts.len() - 1].split("$")[0].copy()
+    if name.contains("/client/") or outer == "ClientModInitializer" { return some("client/{outer}") }
+    return some(outer)
+}
+
+struct Report {
+    id: String
+    environment: String
+    yes: List<String> = List<String>()
+    partly: List<String> = List<String>()
+    no: List<String> = List<String>()
+    unknown: List<String> = List<String>()
+    client: usize = 0
+    mixins: usize = 0
+    client_mixins: usize = 0
+    nested: List<String> = List<String>()
+    unread: usize = 0
+    unread_configs: usize = 0
+}
+
+fn metadata(zip: Zip, name: String) -> List<u8> ! String {
+    for (i, e) in zip.entries().enumerate() {
+        if e.name == name {
+            if e.size > MAX_CLASS { fail "metadata too large" }
+            return try zip.read(i)
+        }
+    }
+    fail "missing metadata"
+}
+
+fn scan(bytes: own List<u8>) -> Report ! String {
+    let zip = try Zip.open(bytes)
+    let ok(raw) = metadata(zip, "fabric.mod.json") else fail "it has no fabric.mod.json, so it isn't a Fabric mod"
+    let source = String.from_utf8(raw) else fail "its fabric.mod.json isn't UTF-8"
+    let ok(meta) = parse(source) else fail "its fabric.mod.json isn't JSON"
+    let id = word(meta, "id") else fail "fabric.mod.json has no mod id"
+    var r = Report { id: id, environment: word(meta, "environment") ?? "*" }
+    if let Json.Array(configs) = meta.get("mixins") ?? Json.Null {
+        for c in configs {
+            if not mixins(zip, c, mut r) { r.unread_configs += 1 }
+        }
+    }
+    var used = Set<String>()
+    for (i, e) in zip.entries().enumerate() {
+        if e.name.ends_with(".jar") { r.nested.push(e.name.copy()) }
+        if not e.name.ends_with(".class") { continue }
+        var names: List<String>? = none
+        if e.size <= MAX_CLASS {
+            if let ok(b) = zip.read(i) { names = named(b) }
+        }
+        if let list = names {
+            for n in list { used.insert(n.copy()) }
+        } else {
+            r.unread += 1
+        }
+    }
+    var names = List<String>()
+    var owners = Set<String>()
+    for n in used {
+        names.push(n.copy())
+        if n.contains(".") { owners.insert(n.split(".")[0].copy()) }
+    }
+    names.sort()
+    for n in names {
+        if n.starts_with("client/") {
+            if not n.contains(".") { r.client += 1 }
+            continue
+        }
+        let owner = n.split(".")[0].copy()
+        if let k = known(n) {
+            let line = "{n}: {k.note}"
+            match k.fit {
+                Yes => r.yes.push(line),
+                Partly => r.partly.push(line),
+                No => r.no.push(line),
+            }
+        } else if n.contains(".") {
+            // A member of a class that's listed as a whole says nothing more.
+            if known(owner) == none and not plumbing(n) { r.unknown.push(n.copy()) }
+        } else if not owners.contains(n) {
+            r.unknown.push(n.copy())
+        }
+    }
+    return r
+}
+
+// Members that only build or run a callback, which each event's own line covers, or ask which side
+// the mod runs on.
+fn plumbing(name: String) -> bool {
+    if name.starts_with("EnvType.") or name == "FabricLoader.getEnvironmentType" { return true }
+    return name.ends_with(".<init>") or name.ends_with(".invoker") or name.ends_with(".getInstance")
+}
+
+fn word(meta: Json, key: str) -> String? {
+    let v = meta.get(key) else return none
+    return v.as_str()
+}
+
+// Counts the classes of a mixin config, which `fabric.mod.json` names alone or with the side it's for.
+fn mixins(zip: Zip, c: Json, r: mut Report) -> bool {
+    let name = c.as_str() ?? word(c, "config") else return false
+    let side = word(c, "environment") ?? "*"
+    let ok(raw) = metadata(zip, name) else return false
+    let source = String.from_utf8(raw) else return false
+    let ok(config) = parse(source) else return false
+    let Json.Object(_) = config else return false
+    for key in ["mixins", "server", "client"] {
+        let n = if let Json.Array(list) = config.get(key) ?? Json.Null { list.len() } else { 0 }
+        if (side == "client" or r.environment == "client") and key == "server" { continue }
+        if (side == "server" or r.environment == "server") and key == "client" { continue }
+        if key == "client" or side == "client" or r.environment == "client" { r.client_mixins += n } else { r.mixins += n }
+    }
+    return true
+}
+
+// Treat names and diagnostics alike: a ZIP error can quote an entry name.
+fn shown(value: String) -> String {
+    var out = String()
+    for ch in value.runes() {
+        if out.len() >= 160 {
+            out.push('…')
+            break
+        }
+        let c = u32(ch)
+        if c < 32 or (c >= 127 and c <= 159) or c == 0x061C or c == 0x200E or c == 0x200F or (c >= 0x2028 and c <= 0x202E) or (c >= 0x2066 and c <= 0x2069) {
+            out.push('?')
+        } else {
+            out.push(ch)
+        }
+    }
+    return out
+}
+
+fn section(title: str, lines: List<String>) -> String {
+    if lines.is_empty() { return "" }
+    var out = "\n{title}\n"
+    for l in lines { out.push_str("  {shown(l)}\n") }
+    return out
+}
+
+fn show(r: Report) -> String {
+    var out = "{shown(r.id)}\n"
+    if r.environment == "client" { out.push_str("  runs on the client only, so there's nothing to port\n") }
+    out.push_str(section("Has a counterpart:", r.yes))
+    out.push_str(section("Has one in part:", r.partly))
+    out.push_str(section("Has none:", r.no))
+    out.push_str(section("Not known to this tool, so look it up in docs/plugins:", r.unknown))
+    if r.mixins > 0 { out.push_str("\n{r.mixins} mixins for the server. Calcite has none: each needs an event, a provider or a live instance.\n") }
+    if r.client > 0 or r.client_mixins > 0 { out.push_str("\nFor the client: {r.client} classes of Fabric API and {r.client_mixins} mixins. Players may need the mod.\n") }
+    out.push_str(section("Jars inside, not read:", r.nested))
+    if r.unread_configs > 0 { out.push_str("\n{r.unread_configs} mixin configs could not be read. The counts may be incomplete.\n") }
+    if r.unread > 0 { out.push_str("\n{r.unread} classes couldn't be read.\n") }
+    return out
+}
+
+pub fn main() {
+    let paths = args()
+    if paths.is_empty() { die("usage: calx tools/fabric_scan.calx mod.jar ...") }
+    var failed = false
+    for p in paths {
+        let ok(bytes) = read(p) else {
+            eprintln("{shown(p)}: can't be read")
+            failed = true
+            continue
+        }
+        match scan(bytes) {
+            ok(r) => println(show(r)),
+            err(e) => {
+                eprintln("{shown(p)}: {shown(e)}")
+                failed = true
+            },
+        }
+    }
+    if failed { exit(1) }
+}
+
+fn word_of(b: mut List<u8>, s: str) {
+    b.push(1)
+    b.push(u8.wrap(s.len() >> 8))
+    b.push(u8.wrap(s.len() & 255))
+    b.extend(s.to_bytes())
+}
+
+// A class file with only a constant pool, naming the class `owner` and its field `member`.
+fn class_of(owner: str, member: str) -> List<u8> {
+    var b: List<u8> = [0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 65, 0, 9]
+    word_of(mut b, owner)
+    b.extend([7, 0, 1])
+    word_of(mut b, member)
+    word_of(mut b, "Lx;")
+    b.extend([12, 0, 3, 0, 4, 9, 0, 2, 0, 5])
+    // A long, which takes two places.
+    b.extend([5, 0, 0, 0, 0, 0, 0, 0, 1])
+    return b
+}
+
+@test
+fn a_mod_is_sorted_by_what_calcite_has() {
+    var jar = Writer.new()
+    jar.add("fabric.mod.json", "\{\"id\":\"rig\",\"mixins\":[\"rig.mixins.json\",\{\"config\":\"only.json\",\"environment\":\"client\"\}]\}".to_bytes())
+    jar.add("rig.mixins.json", "\{\"mixins\":[\"A\",\"B\"],\"client\":[\"C\"]\}".to_bytes())
+    jar.add("only.json", "\{\"mixins\":[\"D\"]\}".to_bytes())
+    jar.add("META-INF/jars/lib.jar", [])
+    jar.add("a/Tick.class", class_of("net/fabricmc/fabric/api/event/lifecycle/v1/ServerTickEvents", "END_SERVER_TICK"))
+    jar.add("a/Loot.class", class_of("net/fabricmc/fabric/api/loot/v3/LootTableEvents", "MODIFY"))
+    jar.add("a/Drops.class", class_of("net/fabricmc/fabric/api/loot/v3/LootTableEvents", "MODIFY_DROPS"))
+    jar.add("a/Biome.class", class_of("net/fabricmc/fabric/api/biome/v1/BiomeModifications", "addFeature"))
+    jar.add("a/Perm.class", class_of("me/lucko/fabric/api/permissions/v0/Permissions", "check"))
+    jar.add("a/New.class", class_of("net/fabricmc/fabric/api/made/v1/MadeUpEvents", "NEW"))
+    jar.add("a/Keys.class", class_of("net/fabricmc/fabric/api/client/keymapping/v1/KeyMappingHelper", "register"))
+    jar.add("a/Own.class", class_of("a/Own", "x"))
+    jar.add("a/Bad.class", [0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 65, 0, 9, 7])
+    let r = scan(jar.finish())!
+    assert(r.id == "rig" and r.mixins == 2 and r.client_mixins == 2 and r.client == 1 and r.unread == 1)
+    assert(r.yes.len() == 1 and r.yes[0].starts_with("ServerTickEvents.END_SERVER_TICK: "))
+    assert(r.partly.len() == 3)
+    assert(r.partly[0].starts_with("LootTableEvents.MODIFY: loot_table_add "))
+    assert(r.partly[1].starts_with("LootTableEvents.MODIFY_DROPS: "))
+    assert(r.partly[2].starts_with("Permissions.check: permission_check "))
+    assert(r.no.len() == 1 and r.no[0].starts_with("BiomeModifications.addFeature: "))
+    assert(r.unknown == ["MadeUpEvents.NEW"])
+    assert(r.nested == ["META-INF/jars/lib.jar"])
+}
+
+@test
+fn a_jar_without_a_mod_is_refused() {
+    var jar = Writer.new()
+    jar.add("plugin.yml", [])
+    let err(e) = scan(jar.finish()) else panic("it was read")
+    assert(e.contains("fabric.mod.json"))
+}
+
+@test
+fn a_client_mod_has_no_server_mixins() {
+    var jar = Writer.new()
+    jar.add("fabric.mod.json", #"{"id":"rig","environment":"client","mixins":["m.json"]}"#.to_bytes())
+    jar.add("m.json", #"{"mixins":["A"],"server":["B"],"client":["C"]}"#.to_bytes())
+    let r = scan(jar.finish())!
+    assert(r.mixins == 0 and r.client_mixins == 2)
+}
+
+@test
+fn malformed_metadata_and_truncated_constants_are_refused() {
+    var jar = Writer.new()
+    jar.add("fabric.mod.json", "[]".to_bytes())
+    let err(e) = scan(jar.finish()) else panic("accepted a mod without an id")
+    assert(e.contains("id"))
+    var b = class_of("a/B", "x")
+    b[9] = 8
+    assert(named(b) == none)
+    b[9] = 0
+    assert(named(b) == none)
+}
+
+@test
+fn jar_text_cannot_add_lines_or_terminal_commands() {
+    var jar = Writer.new()
+    jar.add("fabric.mod.json", #"{"id":"bad\u001b[2J\nHas none:","mixins":["missing.json","broken.json"]}"#.to_bytes())
+    jar.add("broken.json", "[".to_bytes())
+    jar.add("x\nname.jar", [])
+    jar.add("x.class", class_of("net/fabricmc/fabric/api/test/Unknown", "bad\nmember"))
+    let r = scan(jar.finish())!
+    let report = show(r)
+    assert(r.unread_configs == 2 and report.contains("2 mixin configs"))
+    assert(not report.contains("\nHas none:") and not report.contains("\nname.jar") and not report.contains("\nmember"))
+    for ch in report.runes() { assert(ch == '\n' or u32(ch) >= 32) }
+    assert(report.starts_with("bad?[2J?Has none:"))
+    let hidden = String.from_utf8([127, 194, 155, 226, 128, 174, 226, 129, 166])!
+    assert(shown(hidden) == "????")
+    assert(shown("a".repeat(5000)).len() < 168)
+}
+
+@test
+fn protection_and_permissions_have_distinct_limits() {
+    assert(known("PlayerBlockBreakEvents.BEFORE")!.note.contains("player_break_check"))
+    assert(known("PlayerBlockBreakEvents.BEFORE")!.note.contains("protect_mining"))
+    assert(known("Permissions.require")!.fit == Fit.Partly)
+    assert(known("FlammableBlockRegistry")!.fit == Fit.Partly)
+}

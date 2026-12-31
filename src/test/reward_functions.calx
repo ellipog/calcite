@@ -1,0 +1,115 @@
+/// The functions advancements reward, run while the player who earned them is being ticked or sent
+/// a command's changes.
+///
+/// - What a function does to its player stays: experience, a tag, an item, a score, an effect.
+/// - One that grants another advancement has that one's function run too, and one that revokes its
+///   own advancement has it earned again.
+/// - A name with no namespace is `minecraft`'s. A macro, and a function no pack has, do nothing,
+///   and the advancement is earned all the same.
+/// - One that kills its player leaves them dead, and the rest of it still runs.
+/// - Two players earning the same advancement in a tick each get their own rewards.
+module test.reward_functions
+
+import nbt.snbt.{parse}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data, one_player, stopped, with_registries}
+import world.advancements.{Advancement, Advancements}
+
+const TICK: str = "minecraft:tick"
+const NEVER: str = "minecraft:impossible"
+
+// The advancement `t:{name}`, earned by `trigger`, with the reward function `function`.
+fn add(all: mut List<Advancement>, name: str, trigger: str, function: str) {
+    let value = parse("\{criteria:\{go:\{trigger:\"{trigger}\"\}\},requirements:[[\"go\"]],rewards:\{function:\"{function}\"\}\}")!
+    all.push(Advancement.of("t:{name}", value))
+}
+
+fn add_function(v: mut Vanilla, id: str, text: str) {
+    v.world.functions.files.push((Identifier.parse(id)!, String(text)))
+}
+
+fn data(base: Vanilla) -> Vanilla {
+    var v = base.copy()
+    var all = List<Advancement>()
+    add(mut all, "first", TICK, "t:first")
+    add(mut all, "second", NEVER, "t:second")
+    add(mut all, "bare", NEVER, "plain")
+    add(mut all, "macro", NEVER, "t:macro")
+    add(mut all, "missing", NEVER, "t:none")
+    add(mut all, "thrice", TICK, "t:thrice")
+    add(mut all, "dies", TICK, "t:dies")
+    add_function(mut v, "t:first", "experience add @s 7 points\ntag @s add rewarded\ngive @s minecraft:stick 3\neffect give @s minecraft:luck 1000 1\nscoreboard players add @s runs 1\nadvancement grant @s only t:second\nscoreboard players add @s runs 10\n")
+    add_function(mut v, "t:second", "experience add @s 100 levels\nscoreboard players add @s runs 100\n")
+    add_function(mut v, "minecraft:plain", "scoreboard players add @s runs 1000\n")
+    add_function(mut v, "t:macro", "$scoreboard players add @s runs $(n)\n")
+    add_function(mut v, "t:thrice", "scoreboard players add @s again 1\nexecute if score @s again matches ..2 run advancement revoke @s only t:thrice\n")
+    add_function(mut v, "t:dies", "execute if entity @s[tag=doomed] run kill @s\nexecute if entity @s[tag=doomed] run scoreboard players add @s runs 5\n")
+
+    var registries = v.registries.value.copy()
+    let registry = registries.find_reloadable(String("advancement"))!
+    for entry in all {
+        registries.reloadable[registry].add(Identifier.parse(entry.id.copy())!, none)
+    }
+    v = with_registries(v, registries)
+    var logs = List<Entry>()
+    v.advancements = Shared(Advancements.made(all, mut logs))
+    v.world.advancements = some(v.advancements.copy())
+    return v
+}
+
+fn expect(rig: mut Rig, command: String, want: String) {
+    let got = answer(mut rig, command)
+    assert(got.contains(want), "{command}: want {want}: {got}")
+}
+
+// What `t:first`, earned by `who`'s tick, and what it grants leave.
+fn rewarded(rig: mut Rig, who: str) {
+    expect(mut rig, "scoreboard players get {who} runs", String(" has 111 "))
+    expect(mut rig, "scoreboard players get {who} again", String(" has 3 "))
+    expect(mut rig, "experience query {who} levels", String(" 101 "))
+    expect(mut rig, "experience query {who} points", String(" 0 "))
+    expect(mut rig, "tag {who} list", String("rewarded"))
+    expect(mut rig, "clear {who} minecraft:stick 0", String(" 3 "))
+    expect(mut rig, "data get entity {who} active_effects[0].id", String("minecraft:luck"))
+}
+
+pub fn main() {
+    let rsa = RsaKey.generate(1024)
+    let (made, _) = one_player(data(load_vanilla_data()), rsa, "reward_functions", "A", true)
+    var rig = made
+    rig.console("advancement revoke A everything")
+    rig.console("clear A")
+    rig.tick_n(2)
+    // The objectives weren't there as A joined, so everything's earned over again.
+    rig.console("scoreboard objectives add runs dummy")
+    rig.console("scoreboard objectives add again dummy")
+    rig.console("experience set A 0 levels")
+    rig.console("experience set A 0 points")
+    rig.console("clear A")
+    rig.console("effect clear A")
+    rig.console("tag A remove rewarded")
+    rig.console("scoreboard players reset A")
+    rig.console("advancement revoke A everything")
+    _ = rig.join("B")
+    rig.tick_n(6)
+    rewarded(mut rig, "A")
+    rewarded(mut rig, "B")
+
+    for (name, want) in [("bare", 1111), ("macro", 1111), ("missing", 1111)] {
+        expect(mut rig, "advancement grant A only t:{name}", String("Granted"))
+        expect(mut rig, String("scoreboard players get A runs"), " has {want} ")
+        expect(mut rig, "advancement grant A only t:{name}", String("Couldn't"))
+    }
+    expect(mut rig, String("scoreboard players get B runs"), String(" has 111 "))
+
+    rig.console("tag B add doomed")
+    expect(mut rig, String("advancement revoke B only t:dies"), String("Revoked"))
+    rig.tick_n(3)
+    expect(mut rig, String("data get entity B Health"), String(" 0.0f"))
+    expect(mut rig, String("scoreboard players get B runs"), String(" has 116 "))
+    expect(mut rig, String("scoreboard players get A runs"), String(" has 1111 "))
+    stopped(mut rig)
+    println("ok")
+}

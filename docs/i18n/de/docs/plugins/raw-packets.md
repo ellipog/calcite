@@ -271,6 +271,40 @@ Bei Aufrufen aus einer Region oder der globalen Instanz bedeutet Erfolg, dass di
 
 Netzwerkaufrufe haben keinen Zugriff auf die Welt. Um im Spiel auf Nutzdaten zu reagieren, ermittelst du den Absender mit `connection_player` und sendest mit `message_send` eine Nachricht an seine Region (siehe [Aufgaben und Nachrichten](tasks-and-messages.md)). Nur bei erfolgreichem Aufruf geht die Nachricht an die Region, die sie am nächsten Synchronisationspunkt erhält. Als Nutzdaten eignen sich die NBT-Daten und der Kanal einer `@message`-Struktur, etwa `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Felder lesen und schreiben {#reading-and-writing-fields}
+
+`calcite.payloads` liest und schreibt die Felder von Nutzdaten so wie `FriendlyByteBuf` von Minecraft (`PacketByteBuf` in den Yarn-Namen). Damit kann ein Plugin mit dem Client-Teil einer Mod kommunizieren. Verwende die Felder in derselben Reihenfolge wie der Codec der Mod.
+
+```calx
+import calcite.{AbiError}
+import calcite.payloads.{PayloadReader, PayloadWriter}
+
+// Reads what the client's mod sent: a mode, a name and a list of numbers.
+fn read_settings(data: own List<u8>) -> (i32, String, List<i32>) ! AbiError {
+    var r = PayloadReader.new(data)
+    let mode = try r.var_int()
+    let name = try r.text(64)
+    var numbers = List<i32>()
+    for _ in 0..try r.count() {
+        numbers.push(try r.var_int())
+    }
+    try r.finish()
+    return (mode, name, numbers)
+}
+
+// Makes the answer: whether it was accepted, and why.
+fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
+    var w = PayloadWriter.new()
+    w.bool(accepted)
+    try w.text(why)
+    return w.bytes
+}
+```
+
+Ein fehlendes oder fehlerhaftes Feld führt zu `bad_layout`, Text, der kein UTF-8 ist, zu `bad_utf8`. Ein Client kann beliebige Daten senden. Fange diese Fehler deshalb im Handler ab, verwirf die Nutzdaten und gib 0 zurück. Ein negativer Status zählt als Ausführungsfehler, und zu viele davon schalten das Plugin ab. `count` lehnt eine Liste ab, die nicht in die verbleibenden Bytes passt. Übergib die Mindestanzahl an Bytes pro Element, etwa `count(8)` für long-Werte. `finish` schlägt fehl, wenn Bytes übrig sind. Die Rohdaten späterer Aufrufe einer Konfigurationsaufgabe beginnen mit dem Kanalnamen, den `text` liest. `NetPayload.TaskReply` enthält Kanal und Inhalt bereits getrennt. Für Item-Stapel, Textkomponenten und Registry-Einträge gibt es hier keine Lesefunktion.
+
+Lies ein unbenanntes NBT-Tag mit `try r.nbt()` und schreibe es mit `try w.nbt(value)`. Der Wert hat den Typ `std.nbt.Tag?`, und `none` ist eine einzelne Null. In der Mod nimmt `FriendlyByteBuf.readNbt()` nur ein Compound oder `none` an, `ByteBufCodecs.TAG` dagegen jedes Tag, aber nicht `none`. Pro Feld sind 65536 Bytes, 4096 Tags und 32 verschachtelte Container erlaubt, einschließlich der Hüllen gemischter Listen. Ist ein Tag fehlerhaft oder überschreitet es diese Grenzen, schlägt `r.nbt()` mit `bad_layout` fehl, und die Leseposition bleibt gleich. Lässt sich ein Tag nicht schreiben, schlägt `w.nbt` mit `bad_argument` fehl und fügt nichts an.
+
 ## Konfigurationsaufgaben {#configuration-tasks}
 
 `config_task_register(name)` registriert beim Laden eine Aufgabe. Bei der Anmeldung führt die Verbindung nach dem Registry-Abgleich alle Aufgaben in der Reihenfolge ihrer Registrierung aus und wartet jeweils auf den Abschluss.

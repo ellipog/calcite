@@ -1,0 +1,203 @@
+module rig.lag_machines_bench
+
+// Time full ticks of machines players build to slow a server, tiled over a flat world with one player
+// watching. Each run prints digests of the saved chunks and of the player's packets, to compare builds.
+//
+//     calx run --release src/rig/lag_machines_bench.calx -- --machine =sand-flicker --cells 256
+
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.crypto.{RsaKey}
+import std.fs.{exists}
+import std.hash.{sha256}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import storage.regions.{RegionStorage}
+import test.support.hostile.{WORLDS, load_vanilla_data, one_player, stopped}
+import world.pos.{ChunkPos}
+
+@cli(name: "lag-machines")
+struct Args {
+    /// The machine's name, or part of it. Use a leading = for an exact match and commas for several.
+    machine: String = String()
+    /// How many of its cells.
+    cells: i32 = 144
+    /// Ticks timed.
+    ticks: i32 = 60
+    /// Ticks before them.
+    warmup: i32 = 40
+    /// Worker threads.
+    workers: i32 = 4
+    /// Name the machines and stop.
+    list: bool = false
+    /// Commands run first, split by ` | `, as a gamerule.
+    first: String = String()
+    /// `vehicle-crowd-limit`.
+    crowd: i32 = 0
+    /// `falling-block-limit`.
+    falling: i32 = 0
+    /// Print each tick's time.
+    each: bool = false
+}
+
+struct Machine {
+    name: str
+    // Blocks between cells.
+    step: i32
+    // The commands that build a cell, split by ` | `: `%x+1` is its x, one on, and `%z` its z.
+    cell: str
+    // What starts it, once all are built.
+    start: str = ""
+}
+
+// Two observers that watch each other tick for ever, the first with its back to what it drives.
+
+fn machines() -> List<Machine> {
+    return [
+        Machine { name: "clock", step: 4, cell: "setblock %x+1 -59 %z observer[facing=east]", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "sand-flicker", step: 4, cell: "setblock %x -59 %z piston[facing=up] | fill %x -58 %z %x -49 %z sand | setblock %x+1 -59 %z observer[facing=east]", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "sand-sticky", step: 4, cell: "setblock %x -59 %z sticky_piston[facing=up] | setblock %x -58 %z slime_block | fill %x -57 %z %x -48 %z sand | setblock %x+1 -59 %z observer[facing=east]", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "sand-tower", step: 4, cell: "setblock %x -59 %z piston[facing=up] | fill %x -58 %z %x -58 %z sand | setblock %x+1 -59 %z observer[facing=east] | fill %x+3 -59 %z %x+3 250 %z sand", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "sand-drop", step: 2, cell: "setblock %x -40 %z stone | fill %x -39 %z %x 200 %z sand", start: "setblock %x -40 %z air" },
+        Machine { name: "sand-torch", step: 2, cell: "setblock %x -60 %z torch | setblock %x -40 %z stone | fill %x -39 %z %x 0 %z sand", start: "setblock %x -40 %z air" },
+        Machine { name: "lamps", step: 5, cell: "setblock %x -59 %z redstone_lamp | setblock %x+1 -59 %z observer[facing=east]", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "lamps-dark", step: 5, cell: "fill %x-1 -40 %z-2 %x+3 -40 %z+2 stone | setblock %x -59 %z redstone_lamp | setblock %x+1 -59 %z observer[facing=east]", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "shaft-light", step: 5, cell: "fill %x-1 100 %z-2 %x+3 100 %z+2 stone | setblock %x 100 %z air | setblock %x-1 100 %z piston[facing=east] | setblock %x-2 100 %z observer[facing=west]", start: "setblock %x-3 100 %z observer[facing=east]" },
+        Machine { name: "dust", step: 18, cell: "fill %x -60 %z %x+14 -60 %z+14 redstone_wire | setblock %x-1 -60 %z observer[facing=west]", start: "setblock %x-2 -60 %z observer[facing=east]" },
+        Machine { name: "trapdoors", step: 4, cell: "setblock %x -59 %z iron_trapdoor | setblock %x -58 %z oak_fence_gate | setblock %x+1 -59 %z observer[facing=east]", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "pistons-slime", step: 8, cell: "setblock %x -59 %z sticky_piston[facing=up] | setblock %x -58 %z slime_block | fill %x-1 -58 %z-1 %x+1 -58 %z+1 slime_block | setblock %x+1 -59 %z observer[facing=east]", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "stands-piston", step: 4, cell: "setblock %x -59 %z piston[facing=up] | setblock %x+1 -59 %z observer[facing=east] | summon armor_stand %x.5 -58 %z.5 | summon armor_stand %x.5 -58 %z.5 | summon armor_stand %x.5 -58 %z.5 | summon armor_stand %x.5 -58 %z.5 | summon armor_stand %x.5 -58 %z.5 | summon armor_stand %x.5 -58 %z.5 | summon armor_stand %x.5 -58 %z.5 | summon armor_stand %x.5 -58 %z.5", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "stands-water", step: 0, cell: "summon armor_stand 0.5 -59 0.5", start: "fill -4 -60 -4 4 -60 4 water" },
+        Machine { name: "stands-column", step: 0, cell: "summon armor_stand 0.5 -58 0.5", start: "fill 0 -61 0 0 -61 0 soul_sand | fill 0 -60 0 0 -30 0 water" },
+        Machine { name: "carts-powered", step: 0, cell: "summon minecart 0.5 -60 0.5 | summon minecart 3.5 -60 0.5", start: "fill -8 -61 0 8 -61 0 redstone_block | fill -8 -60 0 8 -60 0 powered_rail | setblock -9 -60 0 stone | setblock 9 -60 0 stone" },
+        Machine { name: "carts-pile", step: 0, cell: "summon minecart 0.5 -60 0.5" },
+        Machine { name: "boats-pile", step: 0, cell: "summon oak_boat 0.5 -60 0.5" },
+        Machine { name: "carts-hopper", step: 0, cell: "summon hopper_minecart 0.5 -60 0.5" },
+        Machine { name: "carts-piston", step: 4, cell: "setblock %x -59 %z piston[facing=up] | setblock %x+1 -59 %z observer[facing=east] | summon minecart %x.5 -58 %z.5 | summon minecart %x.5 -58 %z.5 | summon minecart %x.5 -58 %z.5 | summon minecart %x.5 -58 %z.5 | summon chest_minecart %x.5 -58 %z.5 | summon minecart %x.5 -58 %z.5", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "dispensers", step: 4, cell: "setblock %x -59 %z dropper[facing=up]\{Items:[\{Slot:0b,id:\"stone\",count:64\},\{Slot:1b,id:\"dirt\",count:64\},\{Slot:2b,id:\"sand\",count:64\}]\} | setblock %x+1 -59 %z observer[facing=east]", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "snowballs", step: 4, cell: "setblock %x -59 %z dispenser[facing=up]\{Items:[\{Slot:0b,id:\"snowball\",count:16\},\{Slot:1b,id:\"arrow\",count:64\},\{Slot:2b,id:\"egg\",count:16\}]\} | setblock %x+1 -59 %z observer[facing=east]", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "water-gate", step: 10, cell: "setblock %x -59 %z dispenser[facing=up]\{Items:[\{Slot:0b,id:\"water_bucket\",count:1\}]\} | setblock %x+1 -59 %z observer[facing=east]", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "comparators", step: 4, cell: "setblock %x -59 %z barrel\{Items:[\{Slot:0b,id:\"stone\",count:64\}]\} | setblock %x+1 -60 %z stone | setblock %x+1 -59 %z comparator[facing=west,mode=subtract] | setblock %x+2 -60 %z stone | setblock %x+2 -59 %z redstone_wire | setblock %x+2 -60 %z+1 stone | setblock %x+2 -59 %z+1 redstone_wire | setblock %x+1 -60 %z+1 stone", start: "setblock %x+1 -59 %z+1 redstone_wire" },
+        Machine { name: "sculk", step: 6, cell: "setblock %x -59 %z sculk_sensor | setblock %x+1 -59 %z+2 observer[facing=east] | setblock %x -59 %z+2 iron_trapdoor", start: "setblock %x+2 -59 %z+2 observer[facing=west]" },
+        Machine { name: "bells-notes", step: 4, cell: "setblock %x -59 %z note_block | setblock %x+1 -59 %z observer[facing=east]", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "sand-web", step: 2, cell: "setblock %x -59 %z cobweb | fill %x -58 %z %x -30 %z sand", start: "fill %x -59 %z %x -59 %z air" },
+        Machine { name: "sand-flat", step: 1, cell: "setblock %x -40 %z barrier | setblock %x -39 %z sand", start: "setblock %x -40 %z air" },
+        Machine { name: "sand-items", step: 0, cell: "summon falling_block 0.5 -30 0.5 \{BlockState:\{Name:\"sand\"\},Time:1\}", start: "setblock 0 -60 0 torch" },
+        Machine { name: "sand-swap", step: 3, cell: "setblock %x -58 %z sand | setblock %x -59 %z sticky_piston[facing=down] | setblock %x+1 -59 %z observer[facing=east] | setblock %x -57 %z sand | setblock %x -56 %z sand", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "riders-fall", step: 3, cell: "summon chicken %x.5 -40 %z.5 \{Passengers:[\{id:\"zombie\",IsBaby:1b,Passengers:[\{id:\"chicken\",Passengers:[\{id:\"zombie\",IsBaby:1b\}]\}]\}]\} | summon cow %x.5 -50 %z.5 \{Passengers:[\{id:\"cow\",Passengers:[\{id:\"cow\"\},\{id:\"armor_stand\"\}]\}]\}" },
+        Machine { name: "riders-bounce", step: 3, cell: "setblock %x -60 %z slime_block | summon cow %x.5 -50 %z.5 \{Passengers:[\{id:\"cow\",Passengers:[\{id:\"cow\",Passengers:[\{id:\"cow\"\}]\}]\}]\}" },
+        Machine { name: "mobs-piston", step: 4, cell: "setblock %x -59 %z piston[facing=up] | setblock %x+1 -59 %z observer[facing=east] | summon cow %x.5 -58 %z.5 | summon cow %x.5 -58 %z.5 | summon chicken %x.5 -58 %z.5 | summon chicken %x.5 -58 %z.5", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "boats-piston", step: 4, cell: "setblock %x -59 %z piston[facing=up] | setblock %x+1 -59 %z observer[facing=east] | summon oak_boat %x.5 -58 %z.5 | summon oak_boat %x.5 -58 %z.5 | summon oak_boat %x.5 -58 %z.5 | summon oak_boat %x.5 -58 %z.5", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "items-piston", step: 4, cell: "setblock %x -59 %z piston[facing=up] | setblock %x+1 -59 %z observer[facing=east] | summon item %x.5 -58 %z.5 \{Item:\{id:\"iron_sword\",count:1\},PickupDelay:32767\} | summon item %x.5 -58 %z.5 \{Item:\{id:\"iron_axe\",count:1\},PickupDelay:32767\} | summon item %x.5 -58 %z.5 \{Item:\{id:\"iron_hoe\",count:1\},PickupDelay:32767\} | summon experience_orb %x.5 -58 %z.5", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "stands-dispenser", step: 4, cell: "setblock %x -59 %z dispenser[facing=up]\{Items:[\{Slot:0b,id:\"iron_helmet\",count:1\}]\} | setblock %x+1 -59 %z observer[facing=east] | summon armor_stand %x.5 -58 %z.5 | summon armor_stand %x.5 -58 %z.5 | summon armor_stand %x.5 -58 %z.5 | summon armor_stand %x.5 -58 %z.5", start: "setblock %x+2 -59 %z observer[facing=west]" },
+        Machine { name: "carts-activator", step: 0, cell: "summon hopper_minecart 0.5 -60 0.5 | summon minecart 1.5 -60 0.5", start: "fill -8 -61 0 8 -61 0 redstone_block | fill -8 -60 0 8 -60 0 activator_rail" },
+        Machine { name: "carts-detector", step: 0, cell: "summon minecart 0.5 -60 0.5 | summon minecart 1.5 -60 0.5", start: "fill -8 -60 0 8 -60 0 detector_rail" },
+        Machine { name: "plates", step: 2, cell: "setblock %x -60 %z stone_pressure_plate | summon armor_stand %x.5 -60 %z.5 | summon armor_stand %x.5 -60 %z.5" },
+        Machine { name: "tripwire", step: 1, cell: "setblock %x -60 %z tripwire | summon item %x.5 -60 %z.5 \{Item:\{id:\"iron_sword\",count:1\},PickupDelay:32767\}" },
+        Machine { name: "walls", step: 5, cell: "fill %x -58 %z %x -20 %z cobblestone_wall | setblock %x -19 %z iron_trapdoor | setblock %x -59 %z piston[facing=up] | setblock %x+1 -19 %z observer[facing=east]", start: "setblock %x+2 -19 %z observer[facing=west]" },
+    ]
+}
+
+fn ms(ns: u64) -> f64 { return f64.nearest(ns) / 1000000.0 }
+
+fn placed(command: String, x: i32, z: i32) -> String {
+    var out = command.copy()
+    for d in 1..4 {
+        out = out.replace("%x+{d}", "{x + d}").replace("%z+{d}", "{z + d}").replace("%x-{d}", "{x - d}").replace("%z-{d}", "{z - d}")
+    }
+    return out.replace("%x", "{x}").replace("%z", "{z}")
+}
+
+fn saved(name: String, kind: str) -> String {
+    let folder = "{WORLDS}/{name}/dim0/{kind}"
+    var bytes = List<u8>()
+    if exists(folder.copy()) {
+        var storage = RegionStorage.new(folder, false)
+        var log = List<Entry>()
+        for x in -8..8 {
+            for z in -8..8 {
+                if let chunk = storage.read(ChunkPos { x: x, z: z }, mut log)! { chunk.write_unnamed(mut bytes) }
+            }
+        }
+        storage.close()!
+    }
+    return hex(sha256(bytes))[0..12]
+}
+
+pub fn main() {
+    let args = Args.parse()
+    let all = machines()
+    if args.list {
+        for m in all { println("{m.name}") }
+        return
+    }
+    set_workers(usize.wrap(args.workers))
+    var v = load_vanilla_data()
+    v.world.settings.vehicle_crowd_limit = args.crowd
+    v.world.settings.falling_block_limit = args.falling
+    let rsa = RsaKey.generate(1024)
+    for m in all {
+        var wanted = args.machine == ""
+        for part in args.machine.split(",") {
+            if part.starts_with("=") { wanted = wanted or m.name == part[1..] } else { wanted = wanted or (part != "" and m.name.contains(part)) }
+        }
+        if not wanted { continue }
+        let name = String("lag_machines")
+        let (made, client) = one_player(v, rsa, name.copy(), String("bench"), true)
+        var rig = made
+        rig.server.seed_entities(1665)
+        for c in ["gamerule advance_time false", "time set 18000", "gamerule max_entity_cramming 0", "forceload add -80 -80 79 79", "gamemode spectator bench", "tp bench 0.5 -40 0.5"] { rig.console(String(c)) }
+        for c in args.first.split(" | ") { if c != "" { rig.console(c.copy()) } }
+        rig.accept_pending(client)
+        rig.tick_n(40)
+        rig.clients[client].play_bytes = some([])
+        let side = i32.saturate(f64(args.cells).sqrt().ceil())
+        for part in [String(m.cell), String(m.start)] {
+            for i in 0..args.cells {
+                let x = (i % side) * m.step - side * m.step / 2
+                let z = (i / side) * m.step - side * m.step / 2
+                for c in part.split(" | ") { if c != "" { rig.console_fast(placed(c.copy(), x, z)) } }
+                if m.step == 0 and part == m.start { break }
+            }
+        }
+        rig.tick_n(args.warmup)
+        var times = List<f64>()
+        var bytes_sent: usize = 0
+        for t in 0..args.ticks {
+            rig.now += 50000000
+            let start = unsafe { Instant.now() }
+            rig.server.tick(rig.now)
+            times.push(ms(unsafe { Instant.now() }.nanos_since(start)))
+            rig.drain()
+            if args.each { println("  {t} {times[usize.wrap(t)]:.2}") }
+        }
+        rig.settle()
+        var each = List<String>()
+        var packets = 0usize
+        if let sent = rig.clients[client].play_bytes {
+            for (id, payload) in sent {
+                // What light sends comes when it's ready, so the order isn't the same each run.
+                var one = List<u8>()
+                Tag.Int(id).write_unnamed(mut one)
+                one.extend(payload)
+                each.push(hex(sha256(one)))
+                packets += 1
+                bytes_sent += payload.len()
+            }
+        }
+        each.sort()
+        let wire = each.join("").to_bytes()
+        rig.console(String("save-all flush"))
+        rig.settle()
+        let blocks = saved(name, "region")
+        let entities = saved(name, "entities")
+        var sum = 0.0
+        for t in times { sum += t }
+        var sorted = times.copy()
+        sorted.sort_by(|a, b| a.total_cmp(b))
+        println("{m.name:<14} {args.cells:>5}  mean {sum / f64.nearest(times.len()):8.3}  median {sorted[sorted.len() / 2]:8.3}  worst {sorted[sorted.len() - 1]:8.3}  {packets} packets {bytes_sent / 1024} KB  {blocks} {entities} {hex(sha256(wire))[0..12]}")
+        stopped(mut rig)
+    }
+}

@@ -51,6 +51,7 @@ Bukkit、Spigot、Paper のプラグインは Calcite では動きません。�
 | spark | 内蔵: [`/profile`](profiling.md) | サーバーにラグがあるとき、何に時間がかかっているかを表示します |
 | Paper のアンチ X-ray、Orebfuscator | 内蔵: [`hide-ores`](configuration.md#anti-xray) | 鉱石やチェストを、プレイヤーから見えるようになるまで隠します |
 | EssentialsX | [`calcentials`](https://calcitemc.com/ja/plugins/calcentials) | ホーム、ワープ、スポーン、`/back`、テレポート申請、メール、お金、キット、牢屋、ミュート、AFK |
+| LuckPerms | [`luxperms`](https://calcitemc.com/ja/plugins/luxperms) | ランク、権限、接頭辞、接尾辞をゲーム内または Web エディターで管理します。LuckPerms のエクスポートを取り込めます。Calcite 1.2 が必要です |
 | WorldEdit | [`caledit`](https://calcitemc.com/ja/plugins/caledit) | 選択、設置、置換、コピー、貼り付け、取り消し。ブラシがあり、WorldEdit の `.schem` ファイルも使えます。コマンドのスラッシュは 1 つで、`//set` ではなく `/set` です |
 | ViaVersion、ViaBackwards | [`refract`](https://calcitemc.com/ja/plugins/refract) | Java Edition 1.8 以降のプレイヤーが参加できるようにします |
 | Geyser、Floodgate | [`bedrock`](https://calcitemc.com/ja/plugins/bedrock)、[`bedrock_identity`](https://calcitemc.com/ja/plugins/bedrock_identity) | 統合版（Bedrock）のプレイヤーが参加できるようにします。サーバーには Java 21 と、x86-64 プロセッサーの Windows または Linux が必要です。プレビュー版で、`calcite.properties` に `hot-restart=false` の設定が必要です |
@@ -66,7 +67,7 @@ Bukkit、Spigot、Paper のプラグインは Calcite では動きません。�
 | InvSee++ | [`invseeplusplus`](https://calcitemc.com/ja/plugins/invseeplusplus) | ほかのプレイヤーのインベントリとエンダーチェストを開きます。Windows のみ |
 | TAB、MiniMOTD | [`tabmotd`](https://calcitemc.com/ja/plugins/tabmotd) | プレイヤーリストの上下のテキストと、サーバーリストに出るサーバーのテキスト。Windows のみ |
 
-権限グループ（LuckPerms など）、保護領域（WorldGuard）、元に戻せるブロック変更の記録（CoreProtect）、複数のワールド（Multiverse）のためのプラグインは、ストアにありません。
+保護領域（WorldGuard など）、元に戻せるブロック変更の記録（CoreProtect）、複数のワールド（Multiverse）のためのプラグインは、ストアにありません。
 
 [Minecraft サーバーソフト](https://calcitemc.com/ja/minecraft-server-software)では、Calcite を Paper やほかのサーバーと比較しています。
 

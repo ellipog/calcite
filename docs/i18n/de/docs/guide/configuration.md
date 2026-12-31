@@ -93,6 +93,14 @@ Pro Adresse dürfen außerdem höchstens 32 Verbindungen offen sein, bei denen n
 
 Für `127.0.0.1` und private Netze einschließlich des Tailscale-Netzes `100.64.0.0/10` gilt dieses Limit nicht, weil ein eigener Proxy oder Tunnel allen Spielern eine solche Adresse zuweisen kann. Bei aktiviertem `velocity-forwarding` entfällt das Limit für alle Adressen. Wenn ein externer Proxy oder Tunnel alle Spieler unter derselben öffentlichen Adresse erscheinen lässt, erhöhe das Limit.
 
+## Verspätete Bewegungen {#late-moves}
+
+Stockt der Server oder die Verbindung eines Spielers kurz, kommen mehrere seiner Bewegungen auf einmal an. Vanilla setzt dann schnelle Spieler zurück, etwa mit einem Sog-Dreizack oder Elytren. Calcite akzeptiert diese Bewegungen, wenn es nicht mehr sind, als der Spieler in der Zeit machen konnte, und keine länger ist als eine einzelne Bewegung sein darf.
+
+| Einstellung | Standardwert | Wirkung |
+| --- | --- | --- |
+| `late-move-ticks` | `10` | Wie viele Ticks verspäteter Bewegungen auf einmal akzeptiert werden, von 0 bis 20. Ein höherer Wert hilft Spielern mit schlechter Verbindung, lässt aber auch modifizierte Clients weiter auf einmal kommen. Mit `0` werden Bewegungen genau wie in Vanilla geprüft |
+
 ## Anti-Xray {#anti-xray}
 
 Ein Xray-Client blendet das Gestein aus und zeigt so alle Erze und vergrabenen Truhen, die der Server übermittelt. Mit Anti-Xray sendet Calcite nur noch das, was Spieler sehen können. Der Schutz ist standardmäßig deaktiviert. Du kannst die einzelnen Funktionen in `calcite.properties` einschalten. Alle weiteren Funktionen setzen `hide-ores=true` voraus.
@@ -146,6 +154,18 @@ Wenn Tausende TNT-Blöcke gleichzeitig explodieren, berechnet Vanilla jede Explo
 - Solange die Zeit für das gesamte TNT reicht, explodiert es im selben Tick wie bei Vanilla. Andernfalls kann eine TNT-Kanone ihr Ziel verfehlen. Wenn dir die Genauigkeit wichtiger ist als die Vermeidung von Lag, lass die Einstellung deaktiviert.
 
 Die Einstellung ist standardmäßig deaktiviert und hat keine Wirkung, solange der Server seine Eingaben aufzeichnet.
+
+## Lag-Maschinen {#lag-machines}
+
+Manche Maschinen sollen einen Server absichtlich ausbremsen, bei manchen Farmen passiert es aus Versehen. Zwei Einstellungen in `calcite.properties` begrenzen, wofür Vanilla keine Grenze hat. Beide sind standardmäßig deaktiviert.
+
+| Einstellung | Standard | Wirkung |
+| --- | --- | --- |
+| `vehicle-crowd-limit` | `0` | Wie viele andere Loren und Boote jedes Fahrzeug pro Tick wegschiebt. In Vanilla schiebt in einem Haufen jedes alle anderen, sodass doppelt so viele viermal so lange brauchen. Für die meisten Server eignet sich `24`. `0` hebt das Limit auf |
+| `falling-block-limit` | `0` | Wie viele Blöcke wie Sand, Kies und Ambosse in einer Dimension gleichzeitig fallen können. Weitere bleiben, wo sie sind, bis andere gelandet sind. Für die meisten Server eignet sich `5000`. `0` hebt das Limit auf |
+
+- Mit `vehicle-crowd-limit` bewegen sich Loren und Boote über dem Limit in diesem Tick durcheinander hindurch. Kleinere Ansammlungen verhalten sich wie in Vanilla.
+- Mit `falling-block-limit` fällt der gesamte Sand weiterhin, nur später. Bis zum Limit fallen Blöcke wie in Vanilla. Fällt ein Stalaktit, während das Limit erreicht ist, kann er in Stücke zerbrechen, und jedes lässt einen Gegenstand fallen.
 
 ## Multithreading {#multithreading}
 

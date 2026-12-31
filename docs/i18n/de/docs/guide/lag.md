@@ -53,6 +53,8 @@ Die Zahlen stammen aus einem Test mit 2.500 Dorfbewohnern in einem Gehege. Als s
 
 Unter „Ergebnisse“ steht ein Block, zum Beispiel `hopper`. `/profile entities` zählt auch diese Blöcke, und zwar unter „Häufigste Blockentitäten“. Baue ab, was du nicht brauchst.
 
+Fallen Loren, Boote oder fallender Sand auf, [begrenzen zwei Einstellungen sie](configuration.md#lag-machines).
+
 ### Ein großer Teil der Welt läuft gleichzeitig {#much-of-the-world-running-at-once}
 
 Mobs, Pflanzen und Redstone laufen in den Chunks, die innerhalb der `simulation-distance` um jeden Spieler liegen. Sind die Spieler weit verteilt und fällt kein einzelner Mob oder Chunk auf, senke den Wert in `server.properties`, zum Beispiel von 10 auf 5, und führe `/restart` aus. Bei einem Spieler sank die Zahl der aktiven Chunks auf dem Testserver dadurch von 441 auf 121. `/health` zeigt sie als „aktiv“ an. Farmen außerhalb dieser Entfernung stehen still, bis jemand näher kommt.

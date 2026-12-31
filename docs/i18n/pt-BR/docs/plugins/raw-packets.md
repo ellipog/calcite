@@ -271,6 +271,40 @@ Em uma região ou na instância global, sucesso significa que o payload entrou n
 
 Uma chamada de rede não pode mexer no mundo. Para agir no jogo a partir de um payload, o handler obtém quem o enviou com `connection_player` e manda uma mensagem para a região desse jogador com `message_send` (veja [Tarefas e mensagens](tasks-and-messages.md)). A mensagem só sai se a chamada tiver sucesso, e a região a recebe na próxima barreira. O NBT e o canal de uma struct `@message` servem como payload: `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Ler e escrever campos {#reading-and-writing-fields}
+
+`calcite.payloads` lê e escreve os campos de um payload como o `FriendlyByteBuf` do Minecraft (`PacketByteBuf` nos nomes do Yarn), para que um plugin possa se comunicar com a parte cliente de um mod. Use os campos na mesma ordem do codec do mod.
+
+```calx
+import calcite.{AbiError}
+import calcite.payloads.{PayloadReader, PayloadWriter}
+
+// Reads what the client's mod sent: a mode, a name and a list of numbers.
+fn read_settings(data: own List<u8>) -> (i32, String, List<i32>) ! AbiError {
+    var r = PayloadReader.new(data)
+    let mode = try r.var_int()
+    let name = try r.text(64)
+    var numbers = List<i32>()
+    for _ in 0..try r.count() {
+        numbers.push(try r.var_int())
+    }
+    try r.finish()
+    return (mode, name, numbers)
+}
+
+// Makes the answer: whether it was accepted, and why.
+fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
+    var w = PayloadWriter.new()
+    w.bool(accepted)
+    try w.text(why)
+    return w.bytes
+}
+```
+
+Um campo ausente ou malformado falha com `bad_layout`, e um texto que não é UTF-8, com `bad_utf8`. Um cliente pode enviar qualquer coisa, então capture esses erros no handler, descarte o payload e retorne 0. Um status negativo conta como falha (fault), e falhas demais desativam o plugin. `count` recusa uma lista maior do que caberia nos bytes restantes; passe o mínimo de bytes que um elemento ocupa, como `count(8)` para valores long. `finish` falha se sobrarem bytes. A entrada bruta das chamadas seguintes de uma tarefa de configuração começa com o nome do canal, que `text` lê. `NetPayload.TaskReply` já traz o canal e o conteúdo separados. Não há leitura de pilhas de itens, componentes de texto nem entradas de registro aqui.
+
+Leia uma tag NBT sem nome com `try r.nbt()` e grave-a com `try w.nbt(value)`. O valor é do tipo `std.nbt.Tag?`, e `none` é um zero isolado. No mod, `FriendlyByteBuf.readNbt()` só aceita um composto ou `none`, e `ByteBufCodecs.TAG` aceita qualquer tag, mas não `none`. Cada campo permite 65536 bytes, 4096 tags e 32 contêineres aninhados, incluindo os invólucros de listas mistas. Se uma tag estiver malformada ou passar desses limites, `r.nbt()` falha com `bad_layout` e o leitor fica onde estava. Se uma tag não puder ser gravada, `w.nbt` falha com `bad_argument` e não acrescenta nada.
+
 ## Tarefas de configuração {#configuration-tasks}
 
 `config_task_register(name)` registra uma tarefa no carregamento. No login, a conexão executa todas as tarefas na ordem de registro após sincronizar os registros e aguarda a conclusão de cada uma.

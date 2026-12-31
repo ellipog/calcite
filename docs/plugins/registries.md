@@ -682,6 +682,27 @@ With `plugin-reload-registry-policy=reconfigure`, declare the full list in `on_l
 
 It fails with `bad_argument` for a definition that doesn't read or is over 8192 bytes, or a name over 256 bytes or in another namespace, `conflict` for a name already used, `budget_exceeded` past 256 recipes for the plugin or 1024 for all plugins, and `wrong_phase` after load.
 
+## Changing vanilla recipes
+
+A plugin's [data pack](#in-a-data-pack) can change or remove vanilla's recipes without any code. To change one, ship a file at the same path. For example, `data/minecraft/recipe/torch.json` replaces the torch recipe, and players still unlock it as before.
+
+To remove one, add a `filter` to the `pack.mcmeta` beside `data/`. Hide the advancement that unlocks the recipe too. It names the recipe, and the server doesn't start if an advancement names a recipe that isn't there.
+
+```json
+{
+  "pack": {"description": "No torches", "min_format": 129, "max_format": 129},
+  "calcite": {"below_world": true},
+  "filter": {
+    "block": [
+      {"namespace": "^minecraft$", "path": "^recipe/torch\\.json$"},
+      {"namespace": "^minecraft$", "path": "^advancement/recipes/decorations/torch\\.json$"}
+    ]
+  }
+}
+```
+
+`namespace` and `path` are regular expressions that can match any part of the text, so `^` and `$` keep them from hiding other files. The filter hides matching files in every pack that loads before the plugin's. With `below_world`, the world's packs load after it, so a server owner can bring the recipe back with a data pack. The server reads `pack.mcmeta` only if the plugin has a `data/` folder.
+
 ## Loot tables
 
 `loot_table_add(table, definition, flags)` adds pools to a loot table while the plugin loads. The table can be vanilla's, a data pack's or the plugin's own. It needs `registries` and API 1.157.

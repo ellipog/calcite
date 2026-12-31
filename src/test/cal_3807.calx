@@ -1,6 +1,8 @@
 /// A plugin reload that changes registries right after a level's last savers were ended (CAL-3807):
 /// none of them may take a chunk saved after it, which it would write with the names from before. The
-/// savers are ended both ways, by a full save that's done and as the level goes quiet.
+/// savers are ended both ways, by a full save that's done and as the level goes quiet. A level goes quiet
+/// after a reload that was refused too, as where the disk is slow (CAL-3825). No reader that was ended may
+/// read a chunk with those names either, one the server's thread waits for among them (CAL-3828).
 module test.cal_3807
 
 import registry.registries.{Registries, builtin_registries}
@@ -13,6 +15,7 @@ import std.time.{Instant}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest}
 import world.chunk.{BlockStates, Chunk}
 import world.pos.{ChunkPos}
+import worldgen.references.{chunk_key}
 
 // How often each way is gone through: which saver takes what isn't up to the test.
 const ROUNDS: usize = 60
@@ -56,7 +59,7 @@ fn written(jobs: mut ChunkJobs) {
 }
 
 // How many of the chunks saved after the reload read as another biome than they were saved with.
-fn stale(quiet: bool) -> usize {
+fn stale(quiet: bool, refused: bool) -> usize {
     let base = context()
     var old = base.copy()
     old.format.biomes = base.format.biomes.with_more(["test:moor"])
@@ -67,13 +70,24 @@ fn stale(quiet: bool) -> usize {
     var jobs = ChunkJobs.new(dir.copy(), old.copy(), none, net.waker()!, 1, false)
     jobs.hand_back_looks()
     if quiet {
-        jobs.add_workers_for_test(1, SAVERS)
+        jobs.add_workers_for_test(3, SAVERS)
         for x in 0..CHUNKS { save(mut jobs, old.table, 100 + x) }
         written(mut jobs)
+        if refused {
+            // The fence comes to the IO thread with chunks still to encode.
+            let release = jobs.stall_for_test()!
+            for x in 0..CHUNKS { save(mut jobs, old.table, 200 + x) }
+            {
+                var barrier = jobs.fence_registry_workers(none)
+                assert(not barrier.wait(1000000), "the workers paused with the IO thread held")
+            }
+            var to = release
+            to.send(true)
+        }
         jobs.retire_after_for_test(0)
         let start = unsafe { Instant.now() }
-        while jobs.saver_count() > 0 {
-            assert(unsafe { Instant.now() }.secs_since(start) < 30.0, "the savers were never ended")
+        while jobs.saver_count() > 0 or jobs.threads() > 1 {
+            assert(unsafe { Instant.now() }.secs_since(start) < 30.0, "the workers were never ended: {jobs.threads()} readers, {jobs.saver_count()} savers")
             _ = jobs.take_done()
         }
     } else {
@@ -91,6 +105,10 @@ fn stale(quiet: bool) -> usize {
 
     for x in 0..CHUNKS { save(mut jobs, next.table, x) }
     written(mut jobs)
+    // Waited for, so that they go ahead of the readers' queue.
+    var keys = List<i64>()
+    for x in 0..CHUNKS { keys.push(chunk_key(x, 0)) }
+    jobs.prioritize_chunk_wait(keys.copy(), keys)
     for x in 0..CHUNKS { jobs.ask_chunk(ChunkPos { x: x, z: 0 }) }
     var (seen, wrong) = (0, 0usize)
     for one in come(mut jobs, net, false) {
@@ -108,14 +126,14 @@ fn stale(quiet: bool) -> usize {
 
 pub fn main() {
     var bad = List<String>()
-    for quiet in [false, true] {
+    for (quiet, refused) in [(false, false), (true, false), (true, true)] {
         var (rounds, chunks) = (0usize, 0usize)
         for _ in 0..ROUNDS {
-            let wrong = stale(quiet)
+            let wrong = stale(quiet, refused)
             chunks += wrong
             if wrong > 0 { rounds += 1 }
         }
-        let way = if quiet { "quiet" } else { "full save" }
+        let way = if refused { "refused reload" } else if quiet { "quiet" } else { "full save" }
         if rounds > 0 { bad.push("after a {way}, {chunks} chunks in {rounds} of {ROUNDS} rounds") }
     }
     assert(bad.is_empty(), "written with the names from before the reload: {bad}")

@@ -134,3 +134,5 @@ Calcite 1.0 以降、プラグイン API は追加されるだけなので、1.0
 24. [権限と予算](../../docs/plugins/capabilities-and-budgets.md)
 25. [プラグインのテスト](../../docs/plugins/testing.md)
 26. [プラグインストア API](../../docs/plugins/store-api.md)
+27. [Fabric MOD の移植](../../docs/plugins/porting-fabric.md)
+28. [NeoForge・Forge MOD の移植](../../docs/plugins/porting-neoforge.md)

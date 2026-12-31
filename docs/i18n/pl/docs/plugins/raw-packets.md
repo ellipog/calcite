@@ -271,6 +271,40 @@ Przy wysyłaniu z regionu lub instancji globalnej powodzenie oznacza dodanie dan
 
 Wywołanie sieciowe nie ma dostępu do świata. Aby zareagować w grze na odebrane dane, ustal nadawcę za pomocą `connection_player` i wyślij wiadomość do regionu gracza za pomocą `message_send` (zobacz [Zadania i wiadomości](tasks-and-messages.md)). Wiadomość zostanie wysłana tylko wtedy, gdy wywołanie się powiedzie. Region otrzyma ją w następnym punkcie synchronizacji. Do przesłania danych możesz użyć formatu NBT i kanału struktury `@message`, na przykład `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Odczyt i zapis pól {#reading-and-writing-fields}
+
+`calcite.payloads` odczytuje i zapisuje pola danych tak jak `FriendlyByteBuf` w Minecrafcie (`PacketByteBuf` w nazwach Yarn), dzięki czemu wtyczka może komunikować się z kliencką częścią moda. Używaj pól w tej samej kolejności co kodek moda.
+
+```calx
+import calcite.{AbiError}
+import calcite.payloads.{PayloadReader, PayloadWriter}
+
+// Reads what the client's mod sent: a mode, a name and a list of numbers.
+fn read_settings(data: own List<u8>) -> (i32, String, List<i32>) ! AbiError {
+    var r = PayloadReader.new(data)
+    let mode = try r.var_int()
+    let name = try r.text(64)
+    var numbers = List<i32>()
+    for _ in 0..try r.count() {
+        numbers.push(try r.var_int())
+    }
+    try r.finish()
+    return (mode, name, numbers)
+}
+
+// Makes the answer: whether it was accepted, and why.
+fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
+    var w = PayloadWriter.new()
+    w.bool(accepted)
+    try w.text(why)
+    return w.bytes
+}
+```
+
+Brakujące lub nieprawidłowe pole powoduje błąd `bad_layout`, a tekst niebędący UTF-8 błąd `bad_utf8`. Klient może wysłać cokolwiek, więc przechwyć te błędy w funkcji obsługi, odrzuć dane i zwróć 0. Ujemny status liczy się jako awaria, a zbyt wiele awarii wyłącza wtyczkę. `count` odrzuca listę, która nie zmieściłaby się w pozostałych bajtach. Podaj najmniejszą liczbę bajtów zajmowaną przez element, np. `count(8)` dla wartości long. `finish` zgłasza błąd, jeśli pozostały jakieś bajty. Surowe dane późniejszych wywołań zadania konfiguracyjnego zaczynają się od nazwy kanału, którą odczytuje `text`. `NetPayload.TaskReply` ma już oddzielony kanał od treści. Nie ma tu odczytu stosów przedmiotów, komponentów tekstowych ani wpisów rejestru.
+
+Odczytaj nienazwany znacznik NBT za pomocą `try r.nbt()`, a zapisz go za pomocą `try w.nbt(value)`. Wartość ma typ `std.nbt.Tag?`, a `none` to pojedyncze zero. W modzie `FriendlyByteBuf.readNbt()` przyjmuje tylko znacznik złożony lub `none`, a `ByteBufCodecs.TAG` przyjmuje każdy znacznik, ale nie `none`. Każde pole może zawierać 65536 bajtów, 4096 znaczników i 32 poziomy zagnieżdżenia kontenerów, wliczając opakowania elementów list mieszanych. Jeśli znacznik jest nieprawidłowy lub przekracza te limity, `r.nbt()` zgłasza błąd `bad_layout`, a pozycja odczytu się nie zmienia. Jeśli znacznika nie da się zapisać, `w.nbt` zgłasza błąd `bad_argument` i niczego nie dopisuje.
+
 ## Zadania konfiguracyjne {#configuration-tasks}
 
 Wywołanie `config_task_register(name)` rejestruje zadanie podczas ładowania wtyczki. Podczas logowania połączenie uruchamia wszystkie zadania w kolejności ich rejestracji po synchronizacji rejestrów i czeka na zakończenie każdego z nich.

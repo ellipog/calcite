@@ -271,6 +271,40 @@ Fra en region eller den globale instansen betyr et vellykket kall at dataene st�
 
 Et nettverkskall har ikke tilgang til verdenen. For å bruke dataene i spillet henter håndtereren avsenderen med `connection_player` og sender en melding til spillerens region med `message_send`. Se [Oppgaver og meldinger](tasks-and-messages.md). Meldingen sendes bare hvis kallet lykkes, og regionen mottar den ved neste barriere. Bruk NBT-dataene og kanalen til en `@message`-struktur som i `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Lese og skrive felt {#reading-and-writing-fields}
+
+`calcite.payloads` leser og skriver feltene i dataene slik `FriendlyByteBuf` i Minecraft (`PacketByteBuf` med navnene fra Yarn) gjør, så en plugin kan snakke med klientdelen av en mod. Bruk feltene i samme rekkefølge som i modens kodek.
+
+```calx
+import calcite.{AbiError}
+import calcite.payloads.{PayloadReader, PayloadWriter}
+
+// Reads what the client's mod sent: a mode, a name and a list of numbers.
+fn read_settings(data: own List<u8>) -> (i32, String, List<i32>) ! AbiError {
+    var r = PayloadReader.new(data)
+    let mode = try r.var_int()
+    let name = try r.text(64)
+    var numbers = List<i32>()
+    for _ in 0..try r.count() {
+        numbers.push(try r.var_int())
+    }
+    try r.finish()
+    return (mode, name, numbers)
+}
+
+// Makes the answer: whether it was accepted, and why.
+fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
+    var w = PayloadWriter.new()
+    w.bool(accepted)
+    try w.text(why)
+    return w.bytes
+}
+```
+
+Et felt som mangler eller er ugyldig, gir `bad_layout`, og tekst som ikke er UTF-8, gir `bad_utf8`. En klient kan sende hva som helst, så fang opp disse feilene i behandleren, forkast dataene og returner 0. En negativ status regnes som en krasj, og for mange krasj slår av pluginen. `count` avviser en liste som er lengre enn de gjenværende bytene har plass til. Oppgi det minste antallet byte et element bruker, for eksempel `count(8)` for long-verdier. `finish` feiler hvis det er byte igjen. De rå dataene i senere kall til en konfigurasjonsoppgave starter med navnet på kanalen, som `text` leser. `NetPayload.TaskReply` har allerede skilt kanalen fra innholdet. Det finnes ingen lesing av gjenstandsstabler, tekstkomponenter eller registeroppføringer her.
+
+Les en navnløs NBT-tagg med `try r.nbt()` og skriv den med `try w.nbt(value)`. Verdien har typen `std.nbt.Tag?`, og `none` er en enkelt null. I moden tar `FriendlyByteBuf.readNbt()` bare imot en sammensatt tagg eller `none`, mens `ByteBufCodecs.TAG` tar imot alle tagger, men ikke `none`. Hvert felt tillater 65536 byte, 4096 tagger og 32 nivåer med beholdere, inkludert omslagene i blandede lister. Hvis en tagg er ugyldig eller går over disse grensene, feiler `r.nbt()` med `bad_layout`, og leseren blir stående der den var. Hvis en tagg ikke kan skrives, feiler `w.nbt` med `bad_argument` uten at noe legges til.
+
 ## Konfigurasjonsoppgaver {#configuration-tasks}
 
 `config_task_register(name)` registrerer en oppgave ved innlasting. Ved innlogging kjører tilkoblingen alle oppgavene i registreringsrekkefølge etter at registrene er synkronisert, og venter på at hver oppgave blir ferdig.

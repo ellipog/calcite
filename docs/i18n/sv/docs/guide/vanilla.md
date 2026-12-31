@@ -51,6 +51,7 @@ Pluginer för Bukkit, Spigot och Paper körs inte på Calcite. Pluginerna i tabe
 | spark | Inbyggt: [`/profile`](profiling.md) | Visar vad som tar tid när servern laggar |
 | Papers anti-xray, Orebfuscator | Inbyggt: [`hide-ores`](configuration.md#anti-xray) | Döljer malm och kistor för spelarna tills de kan se dem |
 | EssentialsX | [`calcentials`](https://calcitemc.com/sv/plugins/calcentials) | Hem, warps, spawn, `/back`, teleportförfrågningar, post, pengar, kits, fängelser, mutning och AFK |
+| LuckPerms | [`luxperms`](https://calcitemc.com/sv/plugins/luxperms) | Ranger, behörigheter, prefix och suffix, i spelet eller i en redigerare i webbläsaren. Kan importera det LuckPerms exporterar. Kräver Calcite 1.2 |
 | WorldEdit | [`caledit`](https://calcitemc.com/sv/plugins/caledit) | Markerar, sätter, ersätter, kopierar, klistrar in och ångrar, med penslar och WorldEdits `.schem`-filer. Kommandona har ett snedstreck: `/set`, inte `//set` |
 | ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/sv/plugins/refract) | Låter spelare med Java Edition 1.8 och senare ansluta |
 | Geyser, Floodgate | [`bedrock`](https://calcitemc.com/sv/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/sv/plugins/bedrock_identity) | Låter Bedrock-spelare ansluta. Servern behöver Java 21 för det, på Windows eller Linux med en x86-64-processor. Den är en förhandsversion och kräver `hot-restart=false` i `calcite.properties` |
@@ -66,7 +67,7 @@ Pluginer för Bukkit, Spigot och Paper körs inte på Calcite. Pluginerna i tabe
 | InvSee++ | [`invseeplusplus`](https://calcitemc.com/sv/plugins/invseeplusplus) | Öppnar en annan spelares inventarie och enderkista. Bara Windows |
 | TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/sv/plugins/tabmotd) | Text ovanför och under spelarlistan och serverns text i serverlistan. Bara Windows |
 
-Butiken har ingen plugin för behörighetsgrupper (som LuckPerms), skyddade områden (WorldGuard), en logg över blockändringar som kan rullas tillbaka (CoreProtect) eller fler världar (Multiverse).
+Butiken har ingen plugin för skyddade områden (som WorldGuard), en logg över blockändringar som kan rullas tillbaka (CoreProtect) eller fler världar (Multiverse).
 
 [Programvara för Minecraft-servrar](https://calcitemc.com/sv/minecraft-server-software) jämför Calcite med Paper och andra servrar.
 
