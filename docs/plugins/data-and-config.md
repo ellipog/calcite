@@ -427,7 +427,9 @@ data_folder = "SetHome"
 
 A plugin written for Calcite does better with the records and config above, or with [`async_file`](async-io.md), which doesn't hold up the tick.
 
-The name is 1 to 64 letters, digits, `_`, `-` and `.`, spelled as the folder is. A plugin isn't loaded if its folder is the folder of another plugin or of a plugin's sources, whatever the case of the letters. If two plugins name one folder, neither is loaded: remove one, or put `data_folder` under `deny` for one in `plugins/capabilities.toml`. With `require-trusted-plugins=true`, the operator has to grant the capability or trust the plugin.
+The name is 1 to 64 letters, digits, `_`, `-` and `.`, spelled as the folder is. A plugin isn't loaded if its folder is the folder of another plugin or of a plugin's sources, whatever the case of the letters. If two plugins name one folder, neither is loaded: remove one, or put `data_folder` under `deny` for one in `plugins/capabilities.toml`. With `require-trusted-plugins=true`, the operator has to grant the capability or trust the plugin. Calcite puts a file named `.calcite-owner` in the folder, with the plugin's ID, which the plugin can't see or change. The console says once which folder a plugin gets.
+
+A plugin isn't loaded either if `plugins/<id>/` has another plugin's `.calcite-owner`, as it would take that plugin's files for its own config and data pack. Move or delete the folder. To keep the files for the new plugin, delete `.calcite-owner` instead.
 
 | Call | Does |
 | --- | --- |

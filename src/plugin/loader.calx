@@ -96,7 +96,7 @@ import world.brain.{BrainEdit, BrainTable}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
 import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LIVE_ROOT, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, clock_past, fault_cpu_clock, own_ns, real_wait_clock, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop, HELD_UP_NS, HOLD_START_NS, HOLD_TICK_MS}
-import plugin.data_folder.{TICK_WAIT_NS, hold_deadlines_times}
+import plugin.data_folder.{TICK_WAIT_NS, hold_deadlines_times, owner_of}
 import plugin.db_copy.{CopyAsk, CopyEnd}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
 import protocol.wire.{DecodeError, Reader, Writer}
@@ -335,6 +335,9 @@ pub enum Problem {
     DuplicateLibrary(String)
     /// The data folder it names is another plugin's, given with that plugin's ID (CAL-2839).
     FolderTaken(String, String)
+    /// Its own folder in `plugins/`, its ID, was the data folder of another plugin, given with that
+    /// plugin's ID (CAL-2954).
+    FolderLeft(String, String)
     /// The data folder it names is one in `plugins/` that a source plugin is built from.
     FolderBuilt(String)
     /// It was built for this `calcite_v1` major and minor version.
@@ -491,6 +494,9 @@ pub enum Notice {
     /// ticks since the last such line, the milliseconds they took in all, and the handler that took
     /// longest with its milliseconds. At most once in ten seconds per plugin.
     HeldTick(String, u64, u64, String, u64)
+    /// A plugin was given a data folder it hadn't had (CAL-2955): its ID, the folder in `plugins/` and the
+    /// plugin that had it before, if one did.
+    DataFolder(String, String, String?)
     /// A plugin asked for `hold_tick` and wasn't granted it: its ID and its budget in a tick, which
     /// stops it.
     MayStop(String, i32)
@@ -5123,7 +5129,7 @@ impl PluginHost {
             out.push(Candidate { manifest: m.copy(), artifact: art, trusted: trusted, granted: d.granted, auto_elevated: d.auto_elevated.copy(), wasm_missed: pick == WasmPick.Native })
         }
         for i in 0..out.len() {
-            if let p = folder_problem(i, out, seen, found) { out[i].problem = some(p) }
+            if let p = folder_problem(i, out, seen, found, self.settings.dir) { out[i].problem = some(p) }
         }
         if peek_native {
             for id in self.settings.wasm_only {
@@ -5325,7 +5331,13 @@ impl PluginHost {
                 if let problem = s.value.add_with_inputs(id.copy(), join(self.settings.dir.copy(), id.copy()), c.granted, mut tape) {
                     self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, problem))
                 }
-                if let folder = c.manifest.data_folder { s.value.folders.open(id, folder) }
+                // One that's denied the capability has no folder, so none gets its name.
+                if let folder = c.manifest.data_folder {
+                    if c.granted & (1u64 << u64(CAP_DATA_FOLDER)) != 0 {
+                        let (first, was) = s.value.folders.open(id, folder)
+                        if first { self.notices.push(Notice.DataFolder(id.copy(), folder.copy(), was)) }
+                    }
+                }
                 s.value.io.comes_from(id, some(c.artifact.copy()))
             }
         }
@@ -11537,9 +11549,17 @@ fn no_live(native: bool) -> Problem {
 // in `plugins/`, loaded or not, or of its sources, whatever the case of its letters, as some disks
 // take one for the other. Two plugins that name one folder are both refused, since which was first
 // would decide whose old data the other gets (CAL-2839). A plugin that isn't granted the capability
-// has no folder, so an operator settles it with `deny`.
-fn folder_problem(i: usize, all: List<Candidate>, ids: Map<String, String>, found: List<Artifact>) -> Problem? {
+// has no folder, so an operator settles it with `deny`. A plugin whose own folder in `plugins` another
+// one had for its data isn't loaded either, as it would take the config and the data pack there for
+// its own (CAL-2954), unless it names the folder itself to go on with the files in it.
+fn folder_problem(i: usize, all: List<Candidate>, ids: Map<String, String>, found: List<Artifact>, plugins: String) -> Problem? {
     let mask = 1u64 << u64(CAP_DATA_FOLDER)
+    let id = all[i].manifest.id.copy()
+    if all[i].granted & mask == 0 or not all[i].manifest.writes_own_folder() {
+        if let other = owner_of(join(plugins, id)) {
+            if other != id { return some(Problem.FolderLeft(id, other)) }
+        }
+    }
     let mine = all[i].manifest.data_folder else return none
     if all[i].granted & mask == 0 { return none }
     let folded = mine.to_lower_root()

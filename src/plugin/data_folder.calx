@@ -8,6 +8,9 @@
 ///   the rules of `async_io.valid_relative`, and nothing on the way may be a link, a device or a
 ///   pipe. `plugin.toml` right in the folder is refused, as Calcite takes a folder in `plugins/` that
 ///   has one for a plugin, which the next start would build and run.
+/// - **Whose it is.** `OWNER` right in the folder names the plugin that was given it (CAL-2954), so
+///   it's known once the plugin is gone, and moves and goes with the folder. No plugin sees that file
+///   or can name it.
 /// - **Writing.** A file is replaced by one written beside it, as `.calcite-tmp`, and renamed over it,
 ///   so a server that stops part way leaves the old file or the new one. It isn't synced, as
 ///   Java's `Files.write` isn't, so a power cut can lose the last writes. No plugin sees what a stop
@@ -33,6 +36,7 @@ import plugin.abi_v1.{
 }
 import plugin.async_io.{valid_relative}
 import plugin.escape.{escaped}
+import plugin.manifest.{id_problem}
 import plugin.thread_clock.{call_begins_ns, call_time_since, hold_back_for_test}
 import protocol.wire.{DecodeError, Reader, Writer}
 import server.link.{PlayerFileInput, PlayerFileTape}
@@ -61,6 +65,8 @@ pub const MAX_HELD: usize = 67108864
 const TEMP: str = ".calcite-tmp"
 /// What's put after the name of a file that couldn't be written and may be nowhere else.
 const KEPT: str = ".calcite-kept"
+/// The file in a data folder with the ID of the plugin that was given it.
+pub const OWNER: str = ".calcite-owner"
 /// The mode a new file gets, as Java's has under the usual umask.
 const NEW_FILE: u32 = 0o644
 
@@ -153,6 +159,14 @@ impl Ask {
         }
     }
 
+    // Whether it can leave more in the folder than there was.
+    fn changes(self) -> bool {
+        return match self {
+            Ask.Write(_, _) | Ask.Append(_, _) | Ask.Make(_) | Ask.Rename(_, _) => true,
+            _ => false,
+        }
+    }
+
     // Why it's refused whatever is on the disk, so a replay refuses it too, or none.
     fn refused(self) -> Failure? {
         return match self {
@@ -223,7 +237,7 @@ fn path_problem(path: String) -> Failure? {
     // Nor is one with a control character, which could write lines of its own in the log.
     if not valid_relative(path) or path.to_bytes().any(|b| b < 32 or b == 127) { return some(denied(path, String("not a path in the data folder"))) }
     for (i, part) in path.split("/").enumerate() {
-        if is_temp(part) or (i == 0 and plain(part) == "plugin.toml") { return some(denied(path, String("a name Calcite keeps for itself"))) }
+        if is_temp(part) or (i == 0 and (plain(part) == "plugin.toml" or plain(part) == OWNER)) { return some(denied(path, String("a name Calcite keeps for itself"))) }
     }
     return none
 }
@@ -243,6 +257,17 @@ fn way_to(path: String) -> List<String> {
 }
 
 fn now_ms() -> i64 { return unsafe { Timestamp.now() }.unix_ms }
+
+/// The plugin that was given the data folder `folder`, or none where none was. A link isn't followed.
+pub fn owner_of(folder: String) -> String? {
+    let ok(some(Kind.Dir)) = kind(folder) else return none
+    let file = join(folder, OWNER)
+    let ok(some(Kind.File)) = kind(file) else return none
+    let ok(bytes) = read_part(file, 0, 256) else return none
+    let text = String.from_utf8(bytes) else return none
+    let id = text.trim().copy()
+    return if id_problem(id) == none { some(id) } else { none }
+}
 
 // --- one plugin's folder ----------------------------------------------------------------------------
 
@@ -492,7 +517,7 @@ impl View {
                 err(e) => fail failed(path, e),
             }
         }
-        out.retain(|n| not is_temp(n))
+        out.retain(|n| not is_temp(n) and not (path.is_empty() and n == OWNER))
         if let held = self.held {
             let inside = if path.is_empty() { String() } else { "{path}/" }
             for (at, change) in held.changes {
@@ -884,6 +909,8 @@ pub struct DataFolders {
     replays: bool
     // Each plugin's folder, by its ID.
     folders: Map<String, String> = Map<String, String>()
+    // The plugins whose folder has their ID in it.
+    marked: Set<String> = Set<String>()
     used: Map<String, Used> = Map<String, Used>()
     /// How long a tick may wait for all plugins' files and chunks, `isolation.tick_wait_ns`, and how
     /// long this one has, with what was waited between it and the last one the hang guard heard of.
@@ -909,11 +936,34 @@ impl DataFolders {
     }
 
     /// Gives plugin `id` the folder `folder`, which `manifest.data_folder_problem` found nothing
-    /// wrong with and no other plugin has.
-    pub fn open(mut self, id: String, folder: String) { self.folders.insert(id.copy(), folder.copy()) }
+    /// wrong with and no other plugin has. Whether it hadn't been given it before, and the plugin that
+    /// had, if one did.
+    pub fn open(mut self, id: String, folder: String) -> (bool, String?) {
+        self.folders.insert(id.copy(), folder.copy())
+        if self.replays { return (false, none) }
+        let was = owner_of(join(self.plugins, folder))
+        if was == some(id.copy()) {
+            self.marked.insert(id.copy())
+            return (false, none)
+        }
+        self.marked.remove(id)
+        self.mark(id)
+        return (true, was)
+    }
 
+    // Puts plugin `id`'s ID in its folder once that's there, but for a version that hasn't taken over
+    // yet. What fails is tried again as the folder is next written to.
+    fn mark(mut self, id: String) {
+        if self.replays or self.holding or self.marked.contains(id) { return }
+        if not self.folders.contains(id) { return }
+        let view = View { root: join(self.plugins, self.folders[id]) }
+        let ok(some(Kind.Dir)) = kind(view.root) else return
+        if let err(_) = view.replace(String(OWNER), "{id}\n".to_bytes()) { return }
+        self.marked.insert(id.copy())
+    }
     pub fn drop_plugin(mut self, id: String) {
         _ = self.folders.remove(id.copy())
+        self.marked.remove(id)
         _ = self.used.remove(id.copy())
         _ = self.held.remove(id.copy())
     }
@@ -957,6 +1007,9 @@ impl DataFolders {
             var view = View { root: join(self.plugins, folder), held: some(held) }
             for f in view.settle() { problems.push((id.copy(), "a change to the data folder was lost: {escaped(said(folder, f))}")) }
         }
+        var ids = List<String>()
+        for (id, _) in self.folders { ids.push(id.copy()) }
+        for id in ids { self.mark(id) }
         return problems
     }
 
@@ -997,6 +1050,8 @@ impl DataFolders {
             err(f) => Answer { status: f.status, why: said(folder, f) },
         }
         if let held = view.held.take() { self.held.insert(plugin.copy(), held) }
+        // The folder may be new.
+        if answer.status >= 0 and ask.changes() { self.mark(plugin) }
         used.calls += 1
         used.bytes += u64(ask.written() + answer.data.len())
         let took = if self.counted_ns != 0 { self.counted_ns } else { unsafe { Instant.now() }.nanos_since(began) }

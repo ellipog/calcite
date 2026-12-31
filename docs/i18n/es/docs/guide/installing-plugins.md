@@ -52,7 +52,7 @@ Si la descarga tarda, la consola muestra cada 10 segundos cuánto lleva, y el ju
 
 Un plugin que otro necesita no se puede eliminar antes que ese otro.
 
-`/plugin remove <id>` conserva los ajustes del plugin en `plugins/<id>/` y sus datos en `plugins-data/<id>/`, para que sigan ahí si lo vuelves a instalar. Con `--data` también se borran. Un plugin en marcha volvería a escribir sus datos, así que ejecuta el comando otra vez con `--data` después del reinicio.
+`/plugin remove <id>` conserva los ajustes del plugin en `plugins/<id>/` y sus datos en `plugins-data/<id>/`, para que sigan ahí si lo vuelves a instalar. Con `--data` también se borran. Un plugin en marcha volvería a escribir sus datos, así que ejecuta el comando otra vez con `--data` después del reinicio. Algunos plugins, como los convertidos de Java, tienen además otra carpeta en `plugins/`, que la consola nombra cuando la reciben. `--data` también la borra, salvo que la use otro plugin.
 
 `/plugin` elimina archivos `.calcite`. Si el plugin es una carpeta, un enlace o una biblioteca suelta, elimínalo tú.
 

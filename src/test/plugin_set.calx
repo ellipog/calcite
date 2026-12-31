@@ -6,6 +6,7 @@ module test.plugin_set
 
 import plugin.bundle.{native_ext, read_bundle}
 import plugin.capabilities.{Budgets, Policy}
+import plugin.data_folder.{OWNER}
 import plugin.local_sql.{Database, use_wal}
 import plugin.manifest.{Manifest}
 import server.plugin_set.{
@@ -468,12 +469,21 @@ fn remove_name(e: RemoveProblem) -> String {
         RemoveProblem.NotThere => "not there",
         RemoveProblem.Several(_) => "several",
         RemoveProblem.ByHand(_) => "by hand",
+        RemoveProblem.InUse(_, _) => "in use",
         RemoveProblem.Set(s) => match s {
             SetProblem.Injected(_) => "injected",
             _ => "set",
         },
         RemoveProblem.Stuck(_, _) => "stuck",
     })
+}
+
+// What kept plugin `id` and its data from being removed, or `removed`.
+fn failure(f: Fixture, id: String, fault: String = String()) -> String {
+    return match remove(f.paths.copy(), f.backups.copy(), id, true, fault) {
+        ok(_) => String("removed"),
+        err(e) => remove_name(e),
+    }
 }
 
 // `fixture`, with alpha's own folder in `plugins/`, as its config and files are.
@@ -560,6 +570,94 @@ fn removals() {
         same(state(f.paths.copy()), before, "rolled back")
         remove_dir_all(f.root)!
     }
+}
+
+// Puts a folder in `plugins/` that plugin `owner` was given as its `data_folder`.
+fn given(f: Fixture, name: str, owner: str) -> String {
+    let at = join(f.paths.plugins.copy(), String(name))
+    make_dir_all(join(at.copy(), "homes"))!
+    write_text(join(at.copy(), "homes/ann.yml"), "x: 1")!
+    if owner != "" { write_text(join(at.copy(), String(OWNER)), "{owner}\n")! }
+    return at
+}
+
+// The folder a plugin was given goes with its data, on a disk that takes `Alpha` and `alpha` for one
+// and on any other (CAL-2906), also once the plugin itself is gone. One that another plugin has or names stays.
+fn removes_data_folders() {
+    // By another name than its ID, and by its ID in other letters.
+    for name in ["AlphaHome", "Alpha"] {
+        let f = fixture()
+        let at = given(f, name, "alpha")
+        let other = given(f, "Else", "beta")
+        let loose = given(f, "Old", "")
+        let was = state(f.paths.copy())
+        let first = remove(f.paths.copy(), f.backups.copy(), String("alpha"), false)!
+        check(first.kept.is_empty() and is_file(join(at.copy(), "homes/ann.yml")), "{name}: went without --data")
+        let done = remove(f.paths.copy(), f.backups.copy(), String("alpha"), true)!
+        check(not done.plugin and done.data and done.kept.is_empty() and done.left == none, "{name}: what went")
+        check(not exists(at.copy()), "{name}: is still there")
+        check(exists(other) and exists(loose), "{name}: another folder went with it")
+        check(not state(f.paths.copy()).contains(".calcite-removed"), "{name}: something is left aside")
+        check(snapshot_state(done.snapshot).contains("{name}/homes/ann.yml"), "{name}: isn't in the backup")
+        check(mark_restore(f.backups.copy())! != none, "{name}: marked the rollback")
+        _ = booted(f.paths.copy(), f.backups.copy())
+        check(state(f.paths.copy()) != was and is_file(join(at, "homes/ann.yml")), "{name}: the rollback")
+        remove_dir_all(f.root)!
+    }
+    // Two folders of one plugin, and a failure as each is moved.
+    let f = owned()
+    _ = given(f, "Extra", "alpha")
+    let before = state(f.paths.copy())
+    for fault in ["aside:3", "aside:4"] {
+        check(failure(f, "alpha", String(fault)) == "injected", "{fault}: it went")
+        same(state(f.paths.copy()), before.copy(), "{fault}: changed the plugins")
+    }
+    let both = remove(f.paths.copy(), f.backups.copy(), String("alpha"), true)!
+    check(both.data and both.left == none and not exists(join(f.paths.plugins.copy(), "alpha")) and not exists(join(f.paths.plugins.copy(), "Extra")), "two folders")
+    remove_dir_all(f.root)!
+}
+
+fn keeps_folders_of_others() {
+    let f = fixture()
+    let p = f.paths.plugins.copy()
+    // Another plugin names it, in other letters, though neither may be loaded with it.
+    let shared = given(f, "Shared", "alpha")
+    write(join(p.copy(), "wants.calcite"), bundle("wants", "1.0.0", "wants one", "capabilities = ['data_folder']\ndata_folder = 'SHARED'\n"))!
+    // Its own by its name, but another was given it.
+    let lent = given(f, "alpha", "gone")
+    let done = remove(f.paths.copy(), f.backups.copy(), String("alpha"), true)!
+    check(done.plugin and done.data and exists(shared.copy()) and exists(lent.copy()), "a folder another plugin has went")
+    var kept = done.kept.map(|k| "{k.0} {k.1}")
+    kept.sort()
+    var want: List<String> = ["{shared} wants", "{lent} gone"]
+    want.sort()
+    check(kept == want, "what's said to stay: {kept}")
+    // With nothing else to take, it says so and backs up nothing.
+    let was = state(f.paths.copy())
+    let backups = list(f.backups.copy())!.len()
+    match remove(f.paths.copy(), f.backups.copy(), String("alpha"), true) {
+        ok(_) => panic("a folder another plugin has went"),
+        err(e) => same(remove_name(e), "in use", "the refusal"),
+    }
+    check(list(f.backups.copy())!.len() == backups, "a refusal made a backup")
+    same(state(f.paths.copy()), was, "a refusal changed the plugins")
+    // Once the other one is gone it goes.
+    remove_file(join(p.copy(), "wants.calcite"))!
+    let rest = remove(f.paths.copy(), f.backups.copy(), String("alpha"), true)!
+    check(rest.data and not exists(shared) and exists(lent.copy()) and rest.kept.len() == 1, "the shared folder")
+    // The one that was given it takes it along.
+    let last = remove(f.paths.copy(), f.backups.copy(), String("gone"), true)!
+    check(last.data and not exists(lent), "the folder of a plugin that's gone")
+    if os() != "windows" {
+        // A link is never followed, whatever is in the folder it names.
+        let outside = join(f.root.copy(), "outside")
+        make_dir_all(outside.copy())!
+        write_text(join(outside.copy(), String(OWNER)), "gone\n")!
+        make_link(outside.copy(), join(p, "Linked"))!
+        same(failure(f, "gone"), "not there", "a link")
+        check(exists(join(outside, String(OWNER))), "what a link names went")
+    }
+    remove_dir_all(f.root)!
 }
 
 // A failure at any step leaves the plugin, its data and the rollback point as they were.
@@ -976,6 +1074,8 @@ pub fn main() {
     install_faults()
     removal_refusals()
     removals()
+    removes_data_folders()
+    keeps_folders_of_others()
     removal_faults()
     stuck_leftover()
     removes_unreadable()

@@ -52,7 +52,7 @@ Om nedladdningen tar tid visar konsolen var tionde sekund hur långt den har kom
 
 En plugin som en annan behöver kan inte tas bort förrän den andra är borttagen.
 
-`/plugin remove <id>` behåller pluginens inställningar i `plugins/<id>/` och dess data i `plugins-data/<id>/`, så att de finns kvar om du installerar den igen. Med `--data` raderas de också. En plugin som körs skulle skriva sina data igen, så kör kommandot en gång till med `--data` efter omstarten.
+`/plugin remove <id>` behåller pluginens inställningar i `plugins/<id>/` och dess data i `plugins-data/<id>/`, så att de finns kvar om du installerar den igen. Med `--data` raderas de också. En plugin som körs skulle skriva sina data igen, så kör kommandot en gång till med `--data` efter omstarten. Vissa pluginer, som de som gjorts av Java-pluginer, har även en annan mapp i `plugins/`. Konsolen säger vilken när de får den. `--data` raderar den också, om ingen annan plugin använder den.
 
 `/plugin` tar bort `.calcite`-filer. Är pluginen en mapp, en länk eller ett löst bibliotek får du ta bort den själv.
 

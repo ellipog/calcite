@@ -9,7 +9,7 @@ module test.plugin_data_folder
 
 import plugin.abi_v1.{AbiHandle, CAP_DATA_FOLDER, DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, HANDLE_WORLD, LOG_LEVEL_INFO, LOG_LEVEL_WARN, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED}
 import plugin.bundle.{native_ext, target}
-import plugin.data_folder.{Answer, Ask, DataFolders, LOAD_CALLS, MAX_FILE, MAX_HELD, TICK_BYTES, TICK_CALLS}
+import plugin.data_folder.{Answer, Ask, DataFolders, LOAD_CALLS, MAX_FILE, MAX_HELD, OWNER, TICK_BYTES, TICK_CALLS}
 import plugin.datapacks.{find_packs}
 import plugin.isolation.{Budget, tick_cutoff_ns}
 import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
@@ -17,10 +17,10 @@ import plugin.manifest.{Manifest, data_folder_problem}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate, pin_for, this_target}
-import server.i18n.{Locale}
+import server.i18n.{Locale, plugin_data_folder_given}
 import server.link.{Link, PlayerFileTape}
 import std.env.{os, variable}
-import std.fs.{Kind, copy_dir_all, exists, list, make_dir_all, make_link, metadata, read, read_text, remove_dir_all, remove_file, set_mode, temp_dir, write, write_text}
+import std.fs.{Kind, copy_dir_all, exists, list, make_dir_all, make_link, metadata, read, read_text, remove_dir_all, remove_file, rename, set_mode, temp_dir, write, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe, which}
@@ -69,7 +69,7 @@ fn holds(folders: mut DataFolders, path: String, what: str) {
 
 fn folders_in(plugins: String) -> DataFolders {
     var f = DataFolders.new(plugins, false)
-    f.open("sethome", "SetHome")
+    _ = f.open("sethome", "SetHome")
     return f
 }
 
@@ -232,7 +232,7 @@ fn escapes(dir: String) {
     check(read_text(join(plugins, "other/files/secret"))! == some(String("theirs")) and not exists(join(plugins, "made")), "a link was followed")
     // And the folder itself being one.
     make_link(join(plugins, "other"), join(plugins, "Linked"))!
-    f.open("sethome", "Linked")
+    _ = f.open("sethome", "Linked")
     for ask in [Ask.Stat(""), Ask.List(""), Ask.Make(""), Ask.Read("files/secret"), Ask.Write("files/secret", text("x"))] {
         let got = f.run("sethome", ask)
         check(got.status == STATUS_DENIED and got.why.contains("a link"), "a linked data folder: {got.status} {got.why}")
@@ -258,7 +258,7 @@ fn limits(dir: String) {
     _ = gives(mut f, Ask.Write("small", text("x")), STATUS_BUDGET_EXCEEDED, "used up")
     _ = gives(mut f, Ask.Read("big"), STATUS_BUDGET_EXCEEDED, "used up")
     // One plugin's use isn't another's, and the next tick starts again.
-    f.open("other", "Other")
+    _ = f.open("other", "Other")
     check(f.run("other", Ask.Make("")).status == 1, "another plugin's calls")
     f.begin_tick()
     _ = gives(mut f, Ask.Write("small", text("x")), STATUS_OK)
@@ -290,7 +290,7 @@ fn waiting(dir: String) {
     let plugins = join(dir, "waiting")
     for name in ["SetHome", "Other"] { make_dir_all(join(plugins, String(name)))! }
     var f = folders_in(plugins)
-    f.open("other", "Other")
+    _ = f.open("other", "Other")
     // Counted and not timed, as a busy machine's sleeps can be many times too long.
     f.counted_ns = 20000000
     f.wait_limit_ns = 90000000
@@ -328,6 +328,7 @@ fn waiting(dir: String) {
 fn tree(root: String, at: String = "") -> String {
     var out = List<String>()
     for name in list(join(root, at))! {
+        if at.is_empty() and name == OWNER { continue }
         let path = if at.is_empty() { name.copy() } else { "{at}/{name}" }
         if metadata(join(root, path))!.kind == Kind.Dir { out.push("{path}/ {tree(root, path)}".trim()) } else { out.push("{path}={read_text(join(root, path))! ?? "?"}") }
     }
@@ -522,14 +523,14 @@ fn taped(dir: String) {
     let kept = f.tape.kept.copy()
 
     var again = DataFolders.new(join(dir, "nowhere"), true)
-    again.open("sethome", "SetHome")
+    _ = again.open("sethome", "SetHome")
     again.tape = PlayerFileTape { replay: some(kept.copy()) }
     for (i, ask) in script.enumerate() { check("{again.run("sethome", ask)}" == came[i], "replayed {ask}") }
     check(again.problem() == none and not exists(join(dir, "nowhere")), "a replay that did the same: {again.problem()}")
 
     // Another call, other bytes, and one call fewer are each a difference.
     var other = DataFolders.new(plugins, true)
-    other.open("sethome", "SetHome")
+    _ = other.open("sethome", "SetHome")
     other.tape = PlayerFileTape { replay: some(kept.copy()) }
     check(other.run("sethome", Ask.Stat("")).status == STATUS_IO_ERROR and (other.problem() ?? "").contains("out of order"), "a call the recording didn't make")
     other.tape = PlayerFileTape { replay: some(kept[2..3].copy()) }
@@ -1588,6 +1589,93 @@ fn claims(dir: String, builds: Builds, library: String) {
     println("ok which plugins may have which folders")
 }
 
+// The folders the host says it gave, each with its plugin and the one that had it before.
+fn gave(notices: List<Notice>) -> List<String> {
+    var out = List<String>()
+    for n in notices {
+        if let Notice.DataFolder(id, folder, was) = n { out.push("{id} {folder} {was.copy() ?? "-"}") }
+    }
+    out.sort()
+    return out
+}
+
+// What a plugin leaves in its folder isn't another's that's installed later (CAL-2954), and the owner is
+// told which folder a plugin gets, once (CAL-2955).
+fn leaves(dir: String, builds: Builds, library: String) {
+    let settings = settings_at(dir, "leaves", library)
+    let at = settings.dir.copy()
+    package(at, "guest", "house", builds, true)
+    var host = PluginHost.start(settings.copy(), [])
+    check(gave(host.take_notices()) == ["guest house -"], "a folder that isn't there yet")
+    check(not exists(join(at, "house")), "a folder was made for it")
+    host.new_tick()
+    // It can't see, read, change or take away the file that says whose the folder is.
+    let kept = "-1 plugins/house/.calcite-owner: a name Calcite keeps for itself"
+    let denied = asks(mut host, "guest", "write|.calcite-owner|house")
+    check(denied.ends_with("plugins/house/.calcite-owner: a name Calcite keeps for itself"), "{denied}, not {kept}")
+    answers(mut host, "guest", "make||\nwrite|config.toml|speed = 9\nmake|data/house/function|\nlist||", "1\n0\n1\nconfig.toml,data")
+    check(read_text(join(at, "house/.calcite-owner"))! == some(String("guest\n")), "the folder says whose it is")
+    for script in ["read|.calcite-owner|", "remove|.calcite-owner|", "rename|.calcite-owner|x", "rename|config.toml|.CALCITE-OWNER", "append|.calcite-owner|x"] {
+        let said = asks(mut host, "guest", String(script))
+        check(said.contains("a name Calcite keeps for itself"), "{script}: {said}")
+    }
+    host.shutdown()
+    host = PluginHost.start(settings.copy(), [])
+    check(gave(host.take_notices()).is_empty(), "it's told of at each start")
+    host.shutdown()
+
+    // The other one comes, with the guest still there and without it.
+    package(at, "house", "", builds, true)
+    host = PluginHost.start(settings.copy(), [])
+    let crowded = host.take_notices()
+    check(refusal(crowded, "guest") == some(Problem.FolderTaken("house", "house")) and refusal(crowded, "house") == some(Problem.FolderLeft("house", "guest")), "both there: {crowded}")
+    host.shutdown()
+    remove_file(join(at, "guest.calcite"))!
+    host = PluginHost.start(settings.copy(), [])
+    let alone = host.take_notices()
+    check(refusal(alone, "house") == some(Problem.FolderLeft("house", "guest")) and find_packs(host).packs.is_empty(), "the guest's files: {alone}")
+    host.shutdown()
+    // One that names the folder itself goes on with its files, and the owner is told.
+    package(at, "house", "house", builds, true)
+    host = PluginHost.start(settings.copy(), [])
+    let taken = host.take_notices()
+    check(refusal(taken, "house") == none and gave(taken) == ["house house guest"], "the folder passed on: {taken}")
+    host.shutdown()
+    check(read_text(join(at, "house/.calcite-owner"))! == some(String("house\n")), "the folder's new owner")
+    // Now it's its own, whether it names it or not.
+    package(at, "house", "", builds, true)
+    host = PluginHost.start(settings.copy(), [])
+    check(refusal(host.take_notices(), "house") == none, "its own folder")
+    host.shutdown()
+    // The owner settles it by moving the folder away.
+    write_text(join(at, "house/.calcite-owner"), "guest\n")!
+    host = PluginHost.start(settings.copy(), [])
+    check(refusal(host.take_notices(), "house") != none, "the guest's again")
+    host.shutdown()
+    rename(join(at, "house"), join(at, "from-guest"))!
+    host = PluginHost.start(settings.copy(), [])
+    check(refusal(host.take_notices(), "house") == none, "with the folder moved")
+    host.shutdown()
+
+    // One that's denied the capability is given none.
+    package(at, "denied", "Denied", builds, true)
+    make_dir_all(join(at, "Denied"))!
+    write_text(join(at, "capabilities.toml"), "[plugins.denied]\ndeny = [\"data_folder\"]\n")!
+    host = PluginHost.start(settings, [])
+    check(gave(host.take_notices()).is_empty() and not exists(join(at, "Denied/.calcite-owner")), "a plugin that's denied it got a folder")
+    host.shutdown()
+    for loc in Locale.all() {
+        let words = why(Problem.FolderLeft("house", "guest"), loc)
+        check(words.contains("plugins/house") and words.contains("guest"), "the refusal's words: {words}")
+        let before: List<String?> = [none, some(String("guest"))]
+        for was in before {
+            let told = plugin_data_folder_given(loc, "house", "Home", was)
+            check(told.contains("house") and told.contains("plugins/Home") and told.contains("guest") == (was != none), "which folder it gets: {told}")
+        }
+    }
+    println("ok whose files are in a folder")
+}
+
 fn test_library() -> String? {
     let ci = variable("CI") != none
     var notes = List<String>()
@@ -1635,6 +1723,7 @@ fn take_step(name: String, dir: String) {
     if name.starts_with("replayed") { replayed(dir, library, wasm) }
     if name == "takes_over" { takes_over(dir, builds, library) }
     if name == "claims" { claims(dir, builds, library) }
+    if name == "leaves" { leaves(dir, builds, library) }
 }
 
 pub fn main() {
@@ -1666,7 +1755,7 @@ pub fn main() {
             let lines: List<List<str>> = [
                 ["keeps_paths"],
                 ["moves_in wasm", "restarted wasm"], ["moves_in native", "restarted native"], ["recorded wasm", "replayed wasm"], ["recorded native", "replayed native"],
-                ["slow wasm", "slow native"], ["takes_over", "claims"],
+                ["slow wasm", "slow native"], ["takes_over", "claims", "leaves"],
             ]
             var all = List<Steps>()
             for steps in lines { all.push(Steps { dir: home.copy(), steps: steps.copy() }) }
