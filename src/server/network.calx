@@ -114,7 +114,7 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{LOOT_ACTION_RESUME, LOOT_ACTION_ROLL}
 import plugin.abi_v1.{EVENT_ENTITY_LAND, EVENT_FISHING_HOOK_STATE, EVENT_PROJECTILE_ENTER_LIQUID, EVENT_JUKEBOX_PLAYLIST_ADVANCE}
-import plugin.abi_v1.{EVENT_ENTITY_EFFECT_TICK}
+import plugin.abi_v1.{EVENT_ENTITY_EFFECT_TICK, EVENT_MOB_EFFECT_END, EVENT_MOB_EFFECT_GIVE}
 import plugin.abi_v1.{EVENT_FISHING_HOOK_PROGRESS, FISHING_HOOK_PROGRESS_BITE, FISHING_HOOK_PROGRESS_LURED, FISHING_HOOK_PROGRESS_MISSED}
 import plugin.abi_v1.{HEAL_SOURCE_FOOD, HEAL_SOURCE_INSTANT_EFFECT, HEAL_SOURCE_INTERACTION, HEAL_SOURCE_PASSIVE, HEAL_SOURCE_PEACEFUL, HEAL_SOURCE_REGENERATION, HEAL_SOURCE_WITHER_SKULL, HEAL_SOURCE_WITHER_SPAWN}
 import plugin.abi_v1.{EVENT_MOB_BLOCK_CONTACT, EVENT_PLUGIN_BROADCAST, EVENT_PORTAL_EXIT}
@@ -258,7 +258,7 @@ import world.effects.{INVISIBILITY, SATURATION}
 import world.entity_data.{BOOLEAN, GLOWING_FLAG, INT, OPTIONAL_UNSIGNED_INT, SyncedValue}
 import world.living.{HEARS_BODY_WEAR}
 import world.living.{HEARS_LAND}
-import world.living.{HEARS_EFFECT_TICK}
+import world.living.{HEARS_EFFECT_END, HEARS_EFFECT_TICK}
 import world.living.{HealOrigin}
 import world.living.{HEARS_MOB_BLOCK_CONTACT}
 import plugin.text.{markup as rank_text}
@@ -3376,6 +3376,12 @@ fn effect_flags(e: Details) -> i32 {
     return flags
 }
 
+// That of `all` of the kind and with the ticks `over`.
+fn effect_with(all: List<ActiveEffect>, over: (i32, i32)) -> ActiveEffect? {
+    for e in all { if e.id == over.0 and e.duration() == over.1 { return some(e.copy()) } }
+    return none
+}
+
 fn effect_tick_fields(entity: u64, effect: ActiveEffect) -> JavaHashMap<String, Tag> {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
@@ -3410,6 +3416,17 @@ fn potion_fields(entity: u64, effect: ActiveEffect, instant: bool, cause: str, p
 // The fields of a `player_effect_give` of the effect `e` for the player of `con`, but for who they are and what it
 // comes from.
 fn effect_give_fields(con: Connection, e: ActiveEffect, cause: str) -> JavaHashMap<String, Tag> {
+    var had: ActiveEffect? = none
+    if let i = con.player.effects.at(e.id) {
+        // What they wear gives way to any.
+        if not con.player.effects.from_equipment(e.id) { had = some(con.player.effects.list[i].copy()) }
+    }
+    return gift_fields(e, had, cause)
+}
+
+// The fields of a `player_effect_give` or a `mob_effect_give` of the effect `e` in place of `had`, the one there is of its kind, but for whom
+// it's for and what it comes from.
+fn gift_fields(e: ActiveEffect, had: ActiveEffect?, cause: str) -> JavaHashMap<String, Tag> {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("effect"), Tag.Long(i64.wrap(entry_handle(REGISTRY_MOB_EFFECT, u32.wrap(e.id)).raw)))
     fields.insert(String("duration"), Tag.Int(e.duration()))
@@ -3417,15 +3434,12 @@ fn effect_give_fields(con: Connection, e: ActiveEffect, cause: str) -> JavaHashM
     fields.insert(String("flags"), Tag.Int(effect_flags(e.now)))
     fields.insert(String("cause"), Tag.Str(String(cause)))
     var takes = true
-    if let i = con.player.effects.at(e.id) {
-        // What they wear gives way to any.
-        if not con.player.effects.from_equipment(e.id) {
-            var had = con.player.effects.list[i].copy()
-            fields.insert(String("current_duration"), Tag.Int(had.duration()))
-            fields.insert(String("current_amplifier"), Tag.Int(had.amplifier()))
-            fields.insert(String("current_flags"), Tag.Int(effect_flags(had.now)))
-            takes = had.update(e.now)
-        }
+    if let current = had {
+        var merged = current.copy()
+        fields.insert(String("current_duration"), Tag.Int(merged.duration()))
+        fields.insert(String("current_amplifier"), Tag.Int(merged.amplifier()))
+        fields.insert(String("current_flags"), Tag.Int(effect_flags(merged.now)))
+        takes = merged.update(e.now)
     }
     fields.insert(String("replaces"), Tag.Byte(if takes { 1i8 } else { 0i8 }))
     return fields
@@ -51391,6 +51405,7 @@ impl Network {
                 if effect_ticks.has_other(player) { hears |= HEARS_EFFECT_TICK } else { effect_ticks = KindSet() }
             }
             if self.plugins_listen(EVENT_MOB_ITEM_DAMAGE) { hears |= HEARS_BODY_WEAR }
+            if self.plugins_listen(EVENT_MOB_EFFECT_END) { hears |= HEARS_EFFECT_END }
             // Target changes are recorded for the barrier only
             // where a plugin subscribes. A dry run tells nothing, as it asks nothing.
             telling_targets = self.plugins_listen(EVENT_ENTITY_TARGET)
@@ -84372,6 +84387,7 @@ impl Network {
             es.list.pearl_owners = owners
             es.list.pearls_vanish = self.world.pearls_vanish
             es.list.notes_passed = self.dry == none and TELLS_PASSED.any(|event| self.plugins_listen(event))
+            es.list.notes_lost = self.dry == none and self.plugins_listen(EVENT_MOB_EFFECT_END)
             if not es.list.passed.is_empty() { es.list.passed.clear() }
             es.list.keep_left(self.dry == none and self.follows_paper())
             es.list.asks_hits = self.dry == none and self.plugins_listen(EVENT_PROJECTILE_HIT)
@@ -87280,7 +87296,7 @@ impl Network {
         match what {
             Shown.FallingHurt(_) | Shown.Swung(_) | Shown.Hurts(_) | Shown.Burns(_) | Shown.Targets | Shown.Loots | Shown.Follows(_) | Shown.Bites(_) | Shown.Acts | Shown.Attack(_) | Shown.Tongued(_) | Shown.Eaten(_) | Shown.Charge(_) | Shown.Contact(_) | Shown.HeartHurt(_) | Shown.Darkness(_) | Shown.SonicBoom(_) | Shown.Ram(_) | Shown.Stabbed(_) | Shown.Sting(_) | Shown.CubeHit(_) | Shown.Beamed(_) | Shown.Fatigue(_) | Shown.Breath(_) | Shown.Blinded(_) | Shown.Beaten(_) | Shown.Fanged(_) | Shown.Fangs(_) | Shown.Roared | Shown.Ravaged(_) | Shown.Damaged(_) => return self.show_fight(es, d, id, what),
             Shown.Shot(_, _) | Shown.FireballShot(_) | Shown.HitAsk(_, _) | Shown.LiquidEntry(_, _) | Shown.HookState(_, _) | Shown.HookProgress(_, _) | Shown.Struck(_) | Shown.Splashed(_) | Shown.Pearled(_) | Shown.Snowballed(_) | Shown.Egged(_) | Shown.Bottled(_) | Shown.Burst(_) | Shown.Boosted(_) | Shown.SpitHit(_) | Shown.Fireballed(_) | Shown.Dosed(_) | Shown.Kindled(_) | Shown.Blew(_) | Shown.Fired(_) | Shown.CrossbowShot(_) | Shown.Hurled(_) | Shown.FireballFired(_) | Shown.Firework(_) | Shown.Spat(_) | Shown.Redirected(_) => return self.show_shot(es, d, id, what),
-            Shown.Exploded(_) | Shown.Blasted(_) | Shown.Removed(_) | Shown.Breathed(_) | Shown.Quenched(_) | Shown.DragonSeen(_) | Shown.DragonKilled | Shown.Supported(_) | Shown.Grace(_) | Shown.BarProgress(_) | Shown.Died(_) | Shown.StandBroken(_) | Shown.Survived(_) | Shown.Spilled(_) | Shown.Murdered(_) | Shown.Raided(_) | Shown.RaidRecruit(_) | Shown.RaidHurt(_) | Shown.RaidJoin(_) | Shown.RaidLeader(_) | Shown.Omen(_) | Shown.Check | Shown.Shattered(_) | Shown.Split(_) | Shown.Infested(_) | Shown.Reinforce(_) => return self.show_death(es, d, id, what),
+            Shown.Exploded(_) | Shown.Blasted(_) | Shown.Removed(_) | Shown.Breathed(_) | Shown.Quenched(_) | Shown.DragonSeen(_) | Shown.DragonKilled | Shown.Supported(_) | Shown.Grace(_) | Shown.BarProgress(_) | Shown.Died(_) | Shown.StandBroken(_) | Shown.Survived(_) | Shown.Spilled(_) | Shown.Murdered(_) | Shown.Raided(_) | Shown.RaidRecruit(_) | Shown.RaidHurt(_) | Shown.RaidJoin(_) | Shown.RaidLeader(_) | Shown.Omen(_) | Shown.Check | Shown.Shattered(_) | Shown.Split(_) | Shown.Infested(_) | Shown.Reinforce(_) | Shown.EffectOver(_) | Shown.EffectsLost(_) => return self.show_death(es, d, id, what),
             Shown.Leashed(_) | Shown.KnotLeft(_) | Shown.PushBroken(_) | Shown.Knotted(_) | Shown.Tamed(_) | Shown.Shouldered(_) | Shown.ThrewPlayer | Shown.PlayersOff | Shown.PlayerOff(_) | Shown.CartSpawner | Shown.CartCommand | Shown.CartPull(_) | Shown.Mount(_) | Shown.Boarded(_) | Shown.Dismount(_) | Shown.DismountInPlace(_) | Shown.Outgrown(_) | Shown.Ejected | Shown.Unride(_) | Shown.Travel(_) | Shown.Gateway(_) | Shown.OwnerInside(_) | Shown.Moved(_) | Shown.Jumped(_) | Shown.PeekPush(_) => return self.show_ride(es, d, id, what),
             Shown.Fell(_) | Shown.Plate(_) | Shown.Tripwire(_) | Shown.Dripleaf(_) | Shown.Rail(_) | Shown.Pressed(_) | Shown.Door(_) | Shown.Shrieked(_) | Shown.SensorStep(_) | Shown.Hopper(_) | Shown.EggFall(_) | Shown.EggStep(_) | Shown.BrittleIce(_) | Shown.BrittleStep(_) | Shown.Snow(_) | Shown.Bubbles(_) | Shown.Honey(_) | Shown.Melted(_) | Shown.Doused(_) | Shown.Emptied(_) | Shown.Trampled(_) | Shown.PassedFall(_) | Shown.ChangedBlock | Shown.Waypoint(_) | Shown.Walls(_) | Shown.Air(_) | Shown.EquipLocated => return self.show_touch(es, d, id, what),
             Shown.Grazed(_) | Shown.Lit(_) | Shown.Broke(_) | Shown.Cracked(_) | Shown.Opened(_) | Shown.ChestOpened(_) | Shown.ChestLoot(_) | Shown.ChestItems(_) | Shown.ChestSpilled(_) | Shown.Harvested(_) | Shown.Planted(_) | Shown.Placed(_) | Shown.Grew(_) | Shown.Grown(_) | Shown.Statue(_) | Shown.Hived(_) | Shown.Composted(_) | Shown.Bed(_) | Shown.Laid(_) | Shown.Destroyed(_) | Shown.WitherBroke(_) | Shown.Rang(_) | Shown.SnowTrail(_) | Shown.Bolt(_) | Shown.Woke(_) => return self.show_block(es, d, id, what),
@@ -87373,6 +87389,8 @@ impl Network {
             Shown.BarProgress(p) => return self.shown_bar_progress(es, d, id, p),
             Shown.Blasted(c) => return self.shown_blasted(es, d, id, c),
             Shown.Removed(r) => return self.shown_removed(es, d, id, r),
+            Shown.EffectOver(over) => return self.shown_effect_over(es, d, id, over),
+            Shown.EffectsLost(all) => return self.shown_effects_lost(es, d, id, all),
             Shown.Breathed(shown) => return self.shown_breathed(es, d, id, shown),
             Shown.Quenched(cloud_id) => return self.shown_quenched(es, d, cloud_id),
             Shown.DragonSeen(progress) => return self.shown_dragon_seen(es, d, id, progress),
@@ -88227,6 +88245,121 @@ impl Network {
         self.put_entities(d, es)
         self.removal_effects(d, id, r)
         return self.take_entities(d)
+    }
+
+    // `show_one`'s `Shown.EffectOver`: the effect of the kind and with the ticks `over` that ended in the tick of the mob or armor stand `id` goes,
+    // unless plugins keep it. One that has other ticks now was given again meanwhile, and stays (D3141).
+    fn shown_effect_over(mut self, es: own LevelEntities, d: usize, id: i32, over: (i32, i32)) -> LevelEntities {
+        let had = effect_with(es.list.living_effects(id), over) else return es
+        self.send_level_events(d)
+        self.put_entities(d, es)
+        let goes = self.mob_effect_goes(d, id, had, "expired", false)
+        if goes and effect_with(self.effects_of(d, id), over) != none {
+            if let lf = self.living_facts.take() {
+                _ = self.clear_entity_effects(d, id, lf, some(over.0))
+                self.living_facts = some(lf)
+            }
+        }
+        return self.take_entities(d)
+    }
+
+    // `show_one`'s `Shown.EffectsLost`: plugins are told of the effects `all` that went with the death of the mob or armor stand `id` (D3141).
+    fn shown_effects_lost(mut self, es: own LevelEntities, d: usize, id: i32, all: List<ActiveEffect>) -> LevelEntities {
+        self.send_level_events(d)
+        self.put_entities(d, es)
+        for e in all { _ = self.mob_effect_goes(d, id, e, "death", true) }
+        return self.take_entities(d)
+    }
+
+    // The effects of the mob or armor stand `id` of the level `d`.
+    fn effects_of(self, d: usize, id: i32) -> List<ActiveEffect> {
+        if d >= self.entities.len() { return List<ActiveEffect>() }
+        let held = self.entities[d] else return List<ActiveEffect>()
+        let es = held.value else return List<ActiveEffect>()
+        return es.list.living_effects(id)
+    }
+
+    // Whether plugins let the effect `e` of the mob or armor stand `id` of the level `d` go, `mob_effect_end`: for `cause`, and with `all` it has
+    // or alone (D3141).
+    fn mob_effect_goes(mut self, d: usize, id: i32, e: ActiveEffect, cause: str, all: bool) -> bool {
+        if self.dry != none or not self.plugins_listen(EVENT_MOB_EFFECT_END) { return true }
+        let (x, z) = self.entity_column(d, id) ?? self.passed_column(d, id) else return true
+        var fields = effect_tick_fields(mob_handle(id), e)
+        fields.insert(String("cause"), Tag.Str(String(cause)))
+        fields.insert(String("all"), Tag.Byte(if all { 1i8 } else { 0i8 }))
+        return not self.located_region_event(d, EVENT_MOB_EFFECT_END, fields, x, z, none, 0, [(x >> 4, z >> 4)]).cancelled
+    }
+
+    // What a command takes from the mobs and armor stands among `who` where plugins are asked about it, `mob_effect_end`: those of `effects`, or all
+    // where that's none. Each that went, by its level, the entity and its kind, or none where nobody listens and nothing was taken. As recorded on
+    // Paper 26.4.1 (round 205d), one is out of its list before the next is asked about, and with all of them the attributes change once every one was
+    // (D3141).
+    fn asked_to_clear(mut self, who: List<Picked>, effects: List<i32>?) -> List<(usize, i32, i32)>? {
+        if self.dry != none or not self.plugins_listen(EVENT_MOB_EFFECT_END) { return none }
+        var out: List<(usize, i32, i32)> = []
+        for p in who {
+            let Picked.Entity(d, id) = p else continue
+            var went: List<i32> = []
+            for e in self.effects_of(d, id) {
+                if let kinds = effects { if not kinds.contains(e.id) { continue } }
+                if not self.mob_effect_goes(d, id, e, "command", effects == none) or not self.effect_unlisted(d, id, e.id) { continue }
+                out.push((d, id, e.id))
+                if effects == none { went.push(e.id) } else { self.unlisted_gone(d, id, [e.id]) }
+            }
+            self.unlisted_gone(d, id, went)
+        }
+        return some(out)
+    }
+
+    // The effect of the kind `kind` out of the list of the mob or armor stand `id`, whose attributes `unlisted_gone` sees to. Whether it had one.
+    fn effect_unlisted(mut self, d: usize, id: i32, kind: i32) -> bool {
+        var es = self.take_entities(d)
+        let had = es.list.unlist_effect(id, kind)
+        self.put_entities(d, es)
+        return had
+    }
+
+    // What comes of the effects `kinds` being out of its list, for those it wasn't given again meanwhile.
+    fn unlisted_gone(mut self, d: usize, id: i32, kinds: List<i32>) {
+        let lf = self.living_facts.take() else return
+        var es = self.take_entities(d)
+        es.list.unlisted_gone(id, lf, kinds)
+        self.put_entities(d, es)
+        self.living_facts = some(lf)
+    }
+
+    // What a command gives the mobs and armor stands among `who` of `effects` where plugins are asked about it, `mob_effect_give`: each that changed
+    // something, as `asked_to_clear` has them. They aren't asked about what one can't have (D3141).
+    fn asked_to_give(mut self, who: List<Picked>, effects: List<ActiveEffect>) -> List<(usize, i32, i32)>? {
+        if self.dry != none or not self.plugins_listen(EVENT_MOB_EFFECT_GIVE) { return none }
+        var out: List<(usize, i32, i32)> = []
+        for p in who {
+            let Picked.Entity(d, id) = p else continue
+            for e in effects {
+                if not self.mob_effect_let(d, id, e) { continue }
+                if let lf = self.living_facts.take() {
+                    if self.effect_entity(d, id, lf, e) { out.push((d, id, e.id)) }
+                    self.living_facts = some(lf)
+                }
+            }
+        }
+        return some(out)
+    }
+
+    // Whether plugins let a command give the mob or armor stand `id` of the level `d` the effect `e`. False too for one it can't have.
+    fn mob_effect_let(mut self, d: usize, id: i32, e: ActiveEffect) -> bool {
+        let (x, z) = self.entity_column(d, id) else return false
+        var had: ActiveEffect? = none
+        if let held = self.entities[d] {
+            if let es = held.value {
+                let lf = self.living_facts else return false
+                if not es.list.takes_effect(id, lf, e.id) { return false }
+                for one in es.list.living_effects(id) { if one.id == e.id { had = some(one.copy()) } }
+            }
+        }
+        var fields = gift_fields(e, had, "command")
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        return not self.located_region_event(d, EVENT_MOB_EFFECT_GIVE, fields, x, z, none, 0, [(x >> 4, z >> 4)]).cancelled
     }
 
     // `show_one`'s `Shown.Beaten`, in a function of its own, so its locals aren't in a debug
@@ -122440,6 +122573,15 @@ impl Network {
         let at = if let p = es.list.place(id) { some(p) } else { self.player_place_in(d, id) }
         let (x, _, z) = at else return none
         return some((i32.saturate(x.floor()), i32.saturate(z.floor())))
+    }
+
+    // Where the entity `id` was that went out of the level `d` this tick, if it's kept for the events that name it (D3141).
+    fn passed_column(self, d: usize, id: i32) -> (i32, i32)? {
+        let bx = self.entities[d] else return none
+        let es = bx.value else return none
+        let Tag.Compound(saved) = es.list.passed.find(id)?.copy() ?? Tag.End else return none
+        let (x, _, z) = point_field(saved, "Pos") else return none
+        return some((mth_floor(x), mth_floor(z)))
     }
 
     // Plugins' `vehicle_damage` for the boat or minecart `id` of the level `d`, about to be hurt by `amount`
@@ -178145,6 +178287,21 @@ impl Network {
             fail Failure.alone(Component.translatable("commands.effect.no_effects", []))
         }
         let effect_count = i32.wrap(kinds.len())
+        var effects = List<ActiveEffect>()
+        if let lf = self.living_facts {
+            for kind in kinds {
+                let instant = lf.effects[usize.wrap(kind)].instantaneous()
+                let duration = match seconds {
+                    some(s) => if instant { s } else if s == -1 { -1 } else { s * 20 },
+                    none => if instant { 1 } else { 600 },
+                }
+                var e = ActiveEffect.new(kind, duration, amplifier)
+                e.now.visible = particles
+                e.now.show_icon = particles
+                effects.push(e)
+            }
+        }
+        let given = self.asked_to_give(who, effects)
         let lf = self.living_facts.take() else fail Failure.alone(Component.translatable("commands.effect.no_effects", []))
         var found: List<(Component, i32)> = []
         for p in who {
@@ -178157,15 +178314,7 @@ impl Network {
                     // From the source's entity, `source.getEntity()` (CAL-755).
                     let from = self.command_effect_source(source, slot, con)
                     var applied: i32 = 0
-                    for kind in kinds {
-                        let instant = lf.effects[usize.wrap(kind)].instantaneous()
-                        let duration = match seconds {
-                            some(s) => if instant { s } else if s == -1 { -1 } else { s * 20 },
-                            none => if instant { 1 } else { 600 },
-                        }
-                        var e = ActiveEffect.new(kind, duration, amplifier)
-                        e.now.visible = particles
-                        e.now.show_icon = particles
+                    for e in effects {
                         if self.give_effect(mut con, lf, e, from, "command") {
                             applied += 1
                         }
@@ -178175,18 +178324,10 @@ impl Network {
                 },
                 Picked.Entity(d, id) => {
                     var applied: i32 = 0
-                    for kind in kinds {
-                        let instant = lf.effects[usize.wrap(kind)].instantaneous()
-                        let duration = match seconds {
-                            some(s) => if instant { s } else if s == -1 { -1 } else { s * 20 },
-                            none => if instant { 1 } else { 600 },
-                        }
-                        var e = ActiveEffect.new(kind, duration, amplifier)
-                        e.now.visible = particles
-                        e.now.show_icon = particles
-                        if self.effect_entity(d, id, lf, e) {
-                            applied += 1
-                        }
+                    if let all = given {
+                        applied = i32.wrap(all.filter(|g| g.0 == d and g.1 == id).len())
+                    } else {
+                        for e in effects { if self.effect_entity(d, id, lf, e) { applied += 1 } }
                     }
                     found.push((self.picked_display_name(d, id), applied))
                 },
@@ -178233,6 +178374,7 @@ impl Network {
             if kinds.is_empty() {
                 fail Failure.alone(Component.translatable("commands.effect.no_effects", []))
             }
+            let gone = self.asked_to_clear(who, some(kinds.copy()))
             let lf = self.living_facts.take() else fail Failure.alone(Component.translatable("commands.effect.no_effects", []))
             var found: List<(Component, i32)> = []
             for p in who {
@@ -178254,10 +178396,10 @@ impl Network {
                     },
                     Picked.Entity(d, eid) => {
                         var removed: i32 = 0
-                        for k in kinds {
-                            if self.clear_entity_effects(d, eid, lf, some(k)) {
-                                removed += 1
-                            }
+                        if let all = gone {
+                            removed = i32.wrap(all.filter(|g| g.0 == d and g.1 == eid).len())
+                        } else {
+                            for k in kinds { if self.clear_entity_effects(d, eid, lf, some(k)) { removed += 1 } }
                         }
                         found.push((self.picked_display_name(d, eid), removed))
                     },
@@ -178280,6 +178422,7 @@ impl Network {
             self.success(source, message, true)
             return total
         }
+        let gone = self.asked_to_clear(who, none)
         let lf = self.living_facts.take() else fail Failure.alone(Component.translatable("commands.effect.clear.everything.failed", []))
         var found: List<(Component, i32)> = []
         for p in who {
@@ -178295,7 +178438,7 @@ impl Network {
                     found.push((self.name_of(slot), if had { 1 } else { 0 }))
                 },
                 Picked.Entity(d, eid) => {
-                    let had = self.clear_entity_effects(d, eid, lf, none)
+                    let had = if let all = gone { all.any(|g| g.0 == d and g.1 == eid) } else { self.clear_entity_effects(d, eid, lf, none) }
                     found.push((self.picked_display_name(d, eid), if had { 1 } else { 0 }))
                 },
             }

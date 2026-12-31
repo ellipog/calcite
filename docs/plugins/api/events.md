@@ -5233,3 +5233,43 @@ A mob is about to pick up an item entity. It still has what it had, and the item
 | `item` | `item` | no | Its stack. |
 | `remaining` | `i32` | no | How many of it stay on the ground. |
 | `takes` | `bool` | yes | Whether the mob takes it by itself. It's false for something it would leave, such as a sword worse than its own, or what a panda doesn't eat. The event comes on each tick for those too, and the mob takes the item if you set it to true. |
+
+## mob_effect_end
+
+An effect of a mob or an armor stand is about to go: it has run out, a command takes it, or it goes with the death. Cancelled, it stays. One that has run out then has no ticks left and does nothing, and the event comes again on the next tick, until it may go. With a death the event comes as the body is taken out of the world, and cancelling does nothing. An effect that hides a longer one of its type gives way to it without this event.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 759 | 1.900 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob or armor stand. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | The effect. |
+| `duration` | `i32` | no | The ticks it has left, 0 where it has run out and -1 for ever. |
+| `amplifier` | `i32` | no | Its amplifier, 0 for the first level. |
+| `flags` | `i32` | no | 1 for ambient, 2 for particles, 4 for the icon, added up. |
+| `cause` | `str` | no | Why it goes: `expired`, `command` or `death`. |
+| `all` | `bool` | no | Whether all its effects go at once, as with a death. |
+| `gone` | `nbt` | no | What it was, where a death has taken it out of the world already: a list of one compound, with `entity`, `world` and `body`, its saved data. Optional. |
+
+## mob_effect_give
+
+A command is about to give a mob or an armor stand an effect. Cancelling leaves its effects as they are. Potions, clouds and tipped arrows have `effect_apply` instead.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 760 | 1.900 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob or armor stand. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | The effect. |
+| `duration` | `i32` | no | Its ticks, -1 for ever. |
+| `amplifier` | `i32` | no | Its amplifier, 0 for the first level. |
+| `flags` | `i32` | no | 1 for ambient, 2 for particles, 4 for the icon, added up. |
+| `cause` | `str` | no | What gives it. So far that's always `command`. |
+| `replaces` | `bool` | no | Whether it changes what the entity has. False where the effect it has of this type is stronger or lasts longer. |
+| `current_duration` | `i32` | no | The ticks left of the effect it has of this type. Optional. |
+| `current_amplifier` | `i32` | no | The amplifier of the effect it has of this type. Optional. |
+| `current_flags` | `i32` | no | The flags of the effect it has of this type. Optional. |

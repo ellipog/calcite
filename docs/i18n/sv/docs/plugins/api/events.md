@@ -5233,3 +5233,43 @@ En mob är på väg att plocka upp en föremålsentitet. Den har fortfarande det
 | `item` | `item` | nej | Dess stapel. |
 | `remaining` | `i32` | nej | Hur många av dem som ligger kvar. |
 | `takes` | `bool` | ja | Om moben tar det av sig själv. Falskt för något den skulle låta ligga, till exempel ett sämre svärd än sitt eget eller det en panda inte äter. Händelsen kommer varje tick för sådant också, och moben tar föremålet om du sätter det till sant. |
+
+## mob_effect_end
+
+En effekt på en mob eller ett rustningsställ är på väg att försvinna: den har löpt ut, ett kommando tar den, eller den går med döden. Avbryts den stannar effekten. En som har löpt ut har då inga tickar kvar och gör ingenting, och händelsen kommer igen vid nästa tick tills den får försvinna. Vid död kommer händelsen när kroppen tas ur världen, och då gör det ingenting att avbryta. En effekt som döljer en längre av samma typ ger plats åt den utan den här händelsen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 759 | 1.900 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Moben eller rustningsstället. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nej | Effekten. |
+| `duration` | `i32` | nej | Tickarna som är kvar, 0 när den har löpt ut och -1 för oändligt. |
+| `amplifier` | `i32` | nej | Förstärkningen, 0 för första nivån. |
+| `flags` | `i32` | nej | 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen, ihopräknade. |
+| `cause` | `str` | nej | Varför den försvinner: `expired`, `command` eller `death`. |
+| `all` | `bool` | nej | Om alla effekter försvinner på en gång, som vid död. |
+| `gone` | `nbt` | nej | Vad den var, om en död redan har tagit den ur världen: en lista med en compound, med `entity`, `world` och `body`, dess sparade data. Valfritt. |
+
+## mob_effect_give
+
+Ett kommando är på väg att ge en mob eller ett rustningsställ en effekt. Avbryts den förblir effekterna som de är. Brygder, moln och pilar med brygd har `effect_apply` i stället.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 760 | 1.900 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Moben eller rustningsstället. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nej | Effekten. |
+| `duration` | `i32` | nej | Antal tickar, -1 för oändligt. |
+| `amplifier` | `i32` | nej | Förstärkningen, 0 för första nivån. |
+| `flags` | `i32` | nej | 1 för omgivningseffekt, 2 för partiklar och 4 för ikonen, ihopräknade. |
+| `cause` | `str` | nej | Vad som ger den. Än så länge är det alltid `command`. |
+| `replaces` | `bool` | nej | Om den ändrar det entiteten har. Falskt när effekten den har av denna typ är starkare eller varar längre. |
+| `current_duration` | `i32` | nej | Tickarna som är kvar av effekten entiteten har av denna typ. Valfritt. |
+| `current_amplifier` | `i32` | nej | Förstärkningen för effekten entiteten har av denna typ. Valfritt. |
+| `current_flags` | `i32` | nej | Flaggorna för effekten entiteten har av denna typ. Valfritt. |

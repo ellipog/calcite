@@ -5233,3 +5233,43 @@ Uma criatura está prestes a pegar uma entidade de item. Ela ainda tem o que tin
 | `item` | `item` | não | A pilha dela. |
 | `remaining` | `i32` | não | Quantos ficam no chão. |
 | `takes` | `bool` | sim | Se a criatura o pega por conta própria. É falso para algo que ela deixaria, como uma espada pior que a dela ou o que um panda não come. O evento também ocorre a cada tick nesses casos, e a criatura pega o item se você definir como verdadeiro. |
+
+## mob_effect_end
+
+Um efeito de uma criatura ou de um suporte de armadura está prestes a sair: ele se esgotou, um comando o tira ou ele sai com a morte. Se for cancelado, ele fica. Um que se esgotou fica então sem ticks e não faz nada, e o evento volta no próximo tick até que possa sair. Com uma morte, o evento chega quando o corpo é tirado do mundo, e cancelar não faz nada. Um efeito que esconde outro mais longo do mesmo tipo dá lugar a ele sem este evento.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 759 | 1.900 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura ou o suporte de armadura. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito. |
+| `duration` | `i32` | não | Os ticks que restam, 0 quando se esgotou e -1 se for infinito. |
+| `amplifier` | `i32` | não | O amplificador, 0 para o primeiro nível. |
+| `flags` | `i32` | não | 1 para ambiente, 2 para partículas e 4 para o ícone, somados. |
+| `cause` | `str` | não | Por que ele sai: `expired`, `command` ou `death`. |
+| `all` | `bool` | não | Se todos os efeitos saem de uma vez, como com uma morte. |
+| `gone` | `nbt` | não | O que ele era, se uma morte já o tirou do mundo: uma lista de um compound, com `entity`, `world` e `body`, os dados salvos. Opcional. |
+
+## mob_effect_give
+
+Um comando está prestes a dar um efeito a uma criatura ou a um suporte de armadura. Se for cancelado, os efeitos ficam como estão. Poções, nuvens e flechas com poção têm `effect_apply` no lugar.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 760 | 1.900 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura ou o suporte de armadura. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | não | O efeito. |
+| `duration` | `i32` | não | Os ticks dele, -1 se for infinito. |
+| `amplifier` | `i32` | não | O amplificador, 0 para o primeiro nível. |
+| `flags` | `i32` | não | 1 para ambiente, 2 para partículas e 4 para o ícone, somados. |
+| `cause` | `str` | não | O que o dá. Por enquanto é sempre `command`. |
+| `replaces` | `bool` | não | Se muda o que a entidade tem. Falso quando o efeito que ela tem deste tipo é mais forte ou dura mais. |
+| `current_duration` | `i32` | não | Os ticks que restam do efeito que ela tem deste tipo. Opcional. |
+| `current_amplifier` | `i32` | não | O amplificador do efeito que ela tem deste tipo. Opcional. |
+| `current_flags` | `i32` | não | As opções do efeito que ela tem deste tipo. Opcional. |

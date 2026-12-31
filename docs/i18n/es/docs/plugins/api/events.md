@@ -5233,3 +5233,43 @@ Una criatura está a punto de recoger una entidad de objeto. Todavía tiene lo q
 | `item` | `item` | no | Su pila. |
 | `remaining` | `i32` | no | Cuántos se quedan en el suelo. |
 | `takes` | `bool` | sí | Si la criatura lo recoge por sí misma. Es falso para algo que dejaría, como una espada peor que la suya o lo que un panda no come. El evento también llega en cada tick para eso, y la criatura recoge el objeto si lo pones en verdadero. |
+
+## mob_effect_end
+
+Un efecto de una criatura o de un soporte para armaduras está a punto de irse: se ha agotado, un comando lo quita o se va con la muerte. Si se cancela, se queda. Uno agotado se queda entonces sin ticks y no hace nada, y el evento vuelve en el siguiente tick hasta que pueda irse. Con una muerte, el evento llega cuando se saca el cuerpo del mundo, y cancelarlo no hace nada. Un efecto que oculta otro más largo de su tipo le cede el sitio sin este evento.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 759 | 1.900 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura o el soporte para armaduras. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | El efecto. |
+| `duration` | `i32` | no | Los ticks que le quedan, 0 si se ha agotado y -1 si es infinito. |
+| `amplifier` | `i32` | no | Su amplificador, 0 para el primer nivel. |
+| `flags` | `i32` | no | 1 para ambiental, 2 para partículas y 4 para el icono, sumados. |
+| `cause` | `str` | no | Por qué se va: `expired`, `command` o `death`. |
+| `all` | `bool` | no | Si se van todos sus efectos a la vez, como con una muerte. |
+| `gone` | `nbt` | no | Lo que era, si una muerte ya lo ha sacado del mundo: una lista de un compound, con `entity`, `world` y `body`, sus datos guardados. Opcional. |
+
+## mob_effect_give
+
+Un comando está a punto de dar un efecto a una criatura o a un soporte para armaduras. Si se cancela, sus efectos quedan como están. Las pociones, las nubes y las flechas con poción tienen `effect_apply` en su lugar.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 760 | 1.900 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura o el soporte para armaduras. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | no | El efecto. |
+| `duration` | `i32` | no | Sus ticks, -1 si es infinito. |
+| `amplifier` | `i32` | no | Su amplificador, 0 para el primer nivel. |
+| `flags` | `i32` | no | 1 para ambiental, 2 para partículas y 4 para el icono, sumados. |
+| `cause` | `str` | no | Qué lo da. Por ahora es siempre `command`. |
+| `replaces` | `bool` | no | Si cambia lo que tiene la entidad. Falso cuando el efecto que tiene de este tipo es más fuerte o dura más. |
+| `current_duration` | `i32` | no | Los ticks que quedan del efecto que tiene de este tipo. Opcional. |
+| `current_amplifier` | `i32` | no | El amplificador del efecto que tiene de este tipo. Opcional. |
+| `current_flags` | `i32` | no | Las opciones del efecto que tiene de este tipo. Opcional. |

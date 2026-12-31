@@ -5233,3 +5233,43 @@ Ein Mob hebt gleich eine Gegenstandsentität auf. Er hat noch, was er vorher hat
 | `item` | `item` | nein | Ihr Stapel. |
 | `remaining` | `i32` | nein | Wie viele davon liegen bleiben. |
 | `takes` | `bool` | ja | Ob der Mob ihn von sich aus nimmt. Falsch bei etwas, das er liegen lassen würde, etwa einem schlechteren Schwert als seinem oder dem, was ein Panda nicht frisst. Auch dafür kommt das Ereignis in jedem Tick, und der Mob nimmt den Gegenstand, wenn du es auf wahr setzt. |
+
+## mob_effect_end
+
+Ein Effekt eines Mobs oder Rüstungsständers verschwindet gleich: Er ist abgelaufen, ein Befehl nimmt ihn, oder er geht mit dem Tod. Bei einem Abbruch bleibt er. Ein abgelaufener hat dann keine restlichen Ticks und keine Wirkung, und das Ereignis kommt in jedem weiteren Tick erneut, bis er gehen darf. Beim Tod kommt das Ereignis, wenn der Körper aus der Welt genommen wird, und ein Abbruch bewirkt nichts. Verdeckt ein Effekt einen längeren desselben Typs, weicht er ihm ohne dieses Ereignis.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 759 | 1.900 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob oder Rüstungsständer. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der Effekt. |
+| `duration` | `i32` | nein | Die restlichen Ticks, 0 für einen abgelaufenen und -1 für unbegrenzt. |
+| `amplifier` | `i32` | nein | Seine Verstärkung, 0 für die erste Stufe. |
+| `flags` | `i32` | nein | 1 für Umgebungseffekt, 2 für Partikel, 4 für das Symbol, zusammengezählt. |
+| `cause` | `str` | nein | Warum er geht: `expired`, `command` oder `death`. |
+| `all` | `bool` | nein | Ob alle Effekte auf einmal gehen, wie beim Tod. |
+| `gone` | `nbt` | nein | Was es war, wenn ein Tod es schon aus der Welt genommen hat: eine Liste mit einem Compound, mit `entity`, `world` und `body`, den gespeicherten Daten. Optional. |
+
+## mob_effect_give
+
+Ein Befehl gibt einem Mob oder Rüstungsständer gleich einen Effekt. Bei einem Abbruch bleiben seine Effekte unverändert. Tränke, Wolken und getränkte Pfeile haben stattdessen `effect_apply`.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 760 | 1.900 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob oder Rüstungsständer. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nein | Der Effekt. |
+| `duration` | `i32` | nein | Seine Ticks, -1 für unbegrenzt. |
+| `amplifier` | `i32` | nein | Seine Verstärkung, 0 für die erste Stufe. |
+| `flags` | `i32` | nein | 1 für Umgebungseffekt, 2 für Partikel, 4 für das Symbol, zusammengezählt. |
+| `cause` | `str` | nein | Wodurch er kommt. Bisher ist das immer `command`. |
+| `replaces` | `bool` | nein | Ob er etwas am Vorhandenen ändert. False, wenn der vorhandene Effekt dieses Typs stärker ist oder länger dauert. |
+| `current_duration` | `i32` | nein | Die restlichen Ticks des vorhandenen Effekts dieses Typs. Optional. |
+| `current_amplifier` | `i32` | nein | Die Verstärkung des vorhandenen Effekts dieses Typs. Optional. |
+| `current_flags` | `i32` | nein | Die Flags des vorhandenen Effekts dieses Typs. Optional. |

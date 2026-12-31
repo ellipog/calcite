@@ -5233,3 +5233,43 @@ En mob er i ferd med å plukke opp en itementitet. Den har fortsatt det den hadd
 | `item` | `item` | nei | Stabelen dens. |
 | `remaining` | `i32` | nei | Hvor mange av dem som blir liggende. |
 | `takes` | `bool` | ja | Om moben tar det av seg selv. Usann for noe den ville latt ligge, for eksempel et dårligere sverd enn sitt eget eller det en panda ikke spiser. Hendelsen kommer hvert tick for det også, og moben tar itemet hvis du setter den til sann. |
+
+## mob_effect_end
+
+En effekt på en mob eller et rustningsstativ er i ferd med å forsvinne: den har løpt ut, en kommando tar den, eller den går med døden. Avbrytes den, blir effekten værende. En som har løpt ut, har da ingen tick igjen og gjør ingenting, og hendelsen kommer igjen på neste tick til den får forsvinne. Ved død kommer hendelsen når kroppen tas ut av verdenen, og da gjør det ingenting å avbryte. En effekt som skjuler en lengre av samme type, viker for den uten denne hendelsen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 759 | 1.900 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben eller rustningsstativet. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nei | Effekten. |
+| `duration` | `i32` | nei | Antall tick igjen, 0 når den har løpt ut og -1 for ubegrenset. |
+| `amplifier` | `i32` | nei | Forsterkningen, 0 for første nivå. |
+| `flags` | `i32` | nei | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
+| `cause` | `str` | nei | Hvorfor den forsvinner: `expired`, `command` eller `death`. |
+| `all` | `bool` | nei | Om alle effektene forsvinner på én gang, som ved død. |
+| `gone` | `nbt` | nei | Det den var, om en død alt har tatt den ut av verdenen: en liste med én compound, med `entity`, `world` og `body`, de lagrede dataene. Valgfritt. |
+
+## mob_effect_give
+
+En kommando er i ferd med å gi en mob eller et rustningsstativ en effekt. Avbrytes den, blir effektene som de er. Potions, skyer og piler med potion har `effect_apply` i stedet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 760 | 1.900 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben eller rustningsstativet. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nei | Effekten. |
+| `duration` | `i32` | nei | Antall tick, -1 for ubegrenset. |
+| `amplifier` | `i32` | nei | Forsterkningen, 0 for første nivå. |
+| `flags` | `i32` | nei | 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet, lagt sammen. |
+| `cause` | `str` | nei | Hva som gir den. Foreløpig er det alltid `command`. |
+| `replaces` | `bool` | nei | Om den endrer det entiteten har. Usann når effekten den har av denne typen er sterkere eller varer lenger. |
+| `current_duration` | `i32` | nei | Gjenværende tick av effekten entiteten har av denne typen. Valgfritt. |
+| `current_amplifier` | `i32` | nei | Forsterkningen til effekten entiteten har av denne typen. Valgfritt. |
+| `current_flags` | `i32` | nei | Flaggene til effekten entiteten har av denne typen. Valgfritt. |

@@ -1,0 +1,172 @@
+/// `EntityPotionEffectEvent` for mobs and armor stands, for two converted plugins on a live server (D3141): an effect that a command gives and
+/// takes, one that runs out and those that go with a death, as Paper 26.4.1 tells of them (rounds 30, 35, 62, 106, 116 and 205d), each heard of once by
+/// each plugin. A plugin that refuses one keeps it from the mob or on it, and is asked again on every tick about one that ran out.
+module test.plugin_java_mob_effects
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String refuses
+field boolean looks
+enable
+  refuses = "nothing"
+command looks
+  looks = String.join(" ", Arrays.asList(args)).equals("on")
+command refuses
+  refuses = String.join(" ", Arrays.asList(args))
+on EntityRemoveEvent
+  if e.getEntityType().equals(EntityType.COW)
+    log "removed", e.getEntityType(), e.getCause()
+  end
+on EntityPotionEffectEvent
+  String kinds = "CLEARED,REMOVED"
+  String what = String.join(" ", Arrays.asList(e.getAction().toString(), e.getCause().toString()))
+  if kinds.contains(e.getAction().toString())
+    log e.getEntityType(), e.getModifiedType().getKey().getKey(), what, e.isOverride(), e.getOldEffect().getDuration(), e.getOldEffect().getAmplifier(), e.getNewEffect(), e.getSource()
+  else
+    log e.getEntityType(), e.getModifiedType().getKey().getKey(), what, e.isOverride(), Objects.isNull(e.getOldEffect()), e.getNewEffect().getDuration(), e.getNewEffect().getAmplifier(), e.getSource()
+  end
+  if looks
+    LivingEntity mob = e.getEntity() as LivingEntity
+    log "in it", mob.getActivePotionEffects().size(), "speed", mob.getAttribute(Attribute.MOVEMENT_SPEED).getValue()
+  end
+  if refuses.equals(what)
+    e.setCancelled(true)
+  end
+"#
+
+/// Another plugin, which only listens.
+const OTHER: str = #"
+on EntityPotionEffectEvent MONITOR
+  log "also", e.getEntityType(), e.getModifiedType().getKey().getKey(), e.getAction(), e.getCause(), e.isCancelled()
+"#
+
+struct Scene {
+    s: Server
+}
+
+impl Scene {
+    // What both plugins log as these run at the console and `ticks` ticks go by: the first's lines, and how many the other has.
+    fn after(mut self, lines: List<String>, ticks: i32) -> (List<String>, usize) {
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+        for line in lines { self.s.rig.console(line.copy()) }
+        self.s.rig.tick_n(ticks)
+        self.s.listen()
+        return (self.s.log.filter(|l| l.starts_with("[ends] ")).map(|l| l[7..].copy()), self.s.log.filter(|l| l.starts_with("[others] ")).len())
+    }
+
+    // Both plugins hear of `should` and nothing else.
+    fn hears(mut self, what: String, lines: List<String>, ticks: i32, should: List<String>) {
+        let (said, others) = self.after(lines, ticks)
+        self.s.want(said == should, "{what}: {said}, not {should}")
+        self.s.want(others == should.len(), "{what}: the other plugin heard of {others} and not {should.len()}")
+    }
+
+    // What the command `line` says has `wanted` in it.
+    fn answers(mut self, what: String, line: String, wanted: String) {
+        let said = answer_fast(mut self.s.rig, line)
+        self.s.want(said.contains(wanted), "{what}: the command says {said}, not {wanted}")
+    }
+
+    fn holds(mut self, what: String, test: String, should: bool) {
+        let said = answer_fast(mut self.s.rig, "execute if {test}")
+        self.s.want(said.contains("passed") == should, "{what}: `{test}` should be {should}: {said}")
+    }
+}
+
+const COW: str = "@e[type=cow,limit=1]"
+const STAND: str = "@e[type=armor_stand,limit=1]"
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    for (name, lines) in [("Ends", PLUGIN), ("Others", OTHER)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, lines))!
+        let told = convert(calx.copy(), [jar], join(plugins.copy(), "{name.to_lower_root()}.calcite"))
+        assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    }
+    var t = Scene { s: Server.start(dir.copy(), 2) }
+    for line in ["gamerule spawn_mobs false", "forceload add 0 0", "kill @e[type=!player]", "summon cow 4.5 -60 4.5 \{NoAI:1b\}", "summon armor_stand 6.5 -60 4.5"] { t.s.rig.console(line) }
+    t.s.rig.tick_n(3)
+    let has_speed = "entity @e[type=cow,nbt=\{active_effects:[\{id:\"minecraft:speed\"\}]\}]"
+
+    t.hears("given by a command", ["effect give {COW} speed 60 1"], 2, ["COW speed ADDED COMMAND false true 1200 1 null"])
+    t.hears("a stronger one", ["effect give {COW} speed 60 3"], 2, ["COW speed CHANGED COMMAND true false 1200 3 null"])
+    t.hears("a weaker one that lasts longer", ["effect give {COW} speed 100 0"], 2, ["COW speed CHANGED COMMAND false false 2000 0 null"])
+    let (cleared, _) = t.after(["effect give {COW} strength 60 0", "effect clear {COW}"], 2)
+    t.s.want(cleared.len() == 3 and cleared[1].starts_with("COW speed CLEARED COMMAND true ") and cleared[2].starts_with("COW strength CLEARED COMMAND true ") and cleared[2].ends_with(" 0 null null"), "all cleared: {cleared}")
+    t.holds("all cleared", has_speed, false)
+
+    // The first is out of the list as the second is asked about, and its speed is still there.
+    _ = t.after(["effect give {COW} speed 60 0", "effect give {COW} strength 60 1", "looks on"], 1)
+    let (looked, _) = t.after(["effect clear {COW}"], 2)
+    _ = t.after(["looks off"], 1)
+    t.s.want(looked.len() == 4 and looked[1] == "in it 2 speed 0.24000000417232514" and looked[3] == "in it 1 speed 0.24000000417232514", "in the events of a clearing: {looked}")
+    t.answers("one named", "effect clear {COW} speed", "Cow doesn't have the requested effect")
+    _ = t.after(["effect give {COW} speed 60 0", "effect give {COW} strength 60 1"], 1)
+    let (named, _) = t.after(["effect clear {COW} speed"], 2)
+    t.s.want(named.len() == 1 and named[0].starts_with("COW speed REMOVED COMMAND true ") and named[0].ends_with(" 0 null null"), "one named: {named}")
+    _ = t.after(["effect clear {COW}"], 1)
+
+    let faster = answer_fast(mut t.s.rig, "attribute {COW} movement_speed get")
+    t.hears("one that runs out", ["effect give {COW} speed 1 1"], 26, ["COW speed ADDED COMMAND false true 20 1 null", "COW speed REMOVED EXPIRATION true 0 1 null null"])
+    t.holds("one that ran out", has_speed, false)
+    let again = answer_fast(mut t.s.rig, "attribute {COW} movement_speed get")
+    t.s.want(faster == again, "its speed before and after: {faster}, {again}")
+
+    // At once, but told of as one that's there for a tick, as recorded in round 116.
+    t.hears("instant health", ["effect give {COW} instant_health"], 4, ["COW instant_health ADDED COMMAND false true 1 0 null", "COW instant_health REMOVED EXPIRATION true 0 0 null null"])
+
+    // Refused.
+    _ = t.after(["refuses ADDED COMMAND"], 1)
+    t.hears("refused as it's given", ["effect give {COW} speed 60"], 2, ["COW speed ADDED COMMAND false true 1200 0 null"])
+    t.holds("refused as it's given", has_speed, false)
+    t.answers("refused as it's given", "effect give {COW} speed 60", "Unable to apply 1 effect")
+    _ = t.after(["refuses CLEARED COMMAND", "effect give {COW} speed 60", "effect give {COW} strength 60"], 1)
+    let (kept, _) = t.after(["effect clear {COW}"], 2)
+    t.s.want(kept.len() == 2, "refused as it's cleared: {kept}")
+    t.answers("refused as it's cleared", "effect clear {COW}", "Target has no effects to remove")
+    t.holds("refused as it's cleared", "entity @e[type=cow,nbt=\{active_effects:[\{id:\"minecraft:speed\"\},\{id:\"minecraft:strength\"\}]\}]", true)
+    _ = t.after(["refuses nothing", "effect clear {COW}", "refuses REMOVED EXPIRATION", "effect give {COW} speed 1"], 25)
+    let (asked, others) = t.after([], 15)
+    t.s.want(asked.len() == 15 and others == asked.len() and asked.all(|l| l == "COW speed REMOVED EXPIRATION true 0 0 null null"), "one kept as it ran out: {asked.len()} and {others}, {asked}")
+    t.holds("one kept as it ran out", has_speed, true)
+    let still = answer_fast(mut t.s.rig, "attribute {COW} movement_speed get")
+    t.s.want(still != again, "one kept as it ran out: its speed is {still}")
+    let (let_go, _) = t.after(["refuses nothing"], 5)
+    t.s.want(let_go.len() == 1, "let go then: {let_go}")
+    t.holds("let go then", has_speed, false)
+
+    t.hears("an armor stand's", ["effect give {STAND} speed 1"], 26, ["ARMOR_STAND speed ADDED COMMAND false true 20 0 null", "ARMOR_STAND speed REMOVED EXPIRATION true 0 0 null null"])
+
+    // They go with the body, 20 ticks after the death.
+    _ = t.after(["effect give {COW} speed 60 1"], 1)
+    let (early, _) = t.after(["kill {COW}"], 15)
+    t.s.want(early.is_empty(), "not yet: {early}")
+    let (dead, also) = t.after([], 10)
+    t.s.want(dead.len() == 2 and also == 1 and dead[0].starts_with("COW speed CLEARED DEATH true ") and dead[0].ends_with(" 1 null null") and dead[1] == "removed COW DEATH", "with its death: {dead}")
+
+    // Many at once, each heard of once.
+    for i in 0..40 { t.s.rig.console("summon cow {i % 8}.5 -60 {i / 8}.5 \{NoAI:1b\}") }
+    let (many, heard) = t.after(["effect give @e[type=cow] speed 1"], 26)
+    t.s.want(many.filter(|l| l.contains("ADDED")).len() == 40 and many.filter(|l| l.contains("EXPIRATION")).len() == 40 and many.len() == 80 and heard == 80, "forty at once: {many.len()} and {heard}")
+
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

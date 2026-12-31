@@ -5233,3 +5233,43 @@ Mob zaraz podniesie encję przedmiotu. Ma jeszcze to, co miał, a przedmiot leż
 | `item` | `item` | nie | Jej stos. |
 | `remaining` | `i32` | nie | Ile sztuk zostaje na ziemi. |
 | `takes` | `bool` | tak | Czy mob sam go bierze. Fałsz dla czegoś, co by zostawił, na przykład miecza gorszego od własnego albo tego, czego panda nie je. Dla takich rzeczy zdarzenie też pojawia się w każdym ticku, a mob bierze przedmiot, jeśli ustawisz prawdę. |
+
+## mob_effect_end
+
+Efekt moba lub stojaka na zbroję ma zniknąć: skończył się, zabiera go polecenie albo znika wraz ze śmiercią. Po anulowaniu pozostaje. Zakończony efekt nie ma wtedy ticków ani działania, a zdarzenie powtarza się w kolejnych tickach, dopóki nie będzie mógł zniknąć. Przy śmierci zdarzenie występuje w chwili usuwania ciała ze świata, a anulowanie nic nie daje. Efekt, który zasłania dłuższy efekt tego samego typu, ustępuje mu bez tego zdarzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 759 | 1.900 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Mob lub stojak na zbroję. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nie | Efekt. |
+| `duration` | `i32` | nie | Pozostałe ticki, 0 dla zakończonego efektu, -1 oznacza bezterminowo. |
+| `amplifier` | `i32` | nie | Wzmocnienie efektu, 0 dla pierwszego poziomu. |
+| `flags` | `i32` | nie | Suma wartości: 1 dla efektu otoczenia, 2 dla cząsteczek, 4 dla ikony. |
+| `cause` | `str` | nie | Powód zniknięcia: `expired`, `command` lub `death`. |
+| `all` | `bool` | nie | Czy znikają wszystkie efekty naraz, jak przy śmierci. |
+| `gone` | `nbt` | nie | Czym był byt, jeśli śmierć już zabrała go ze świata: lista z jednym złożonym tagiem, z `entity`, `world` i `body`, czyli zapisanymi danymi. Opcjonalne. |
+
+## mob_effect_give
+
+Polecenie ma nadać efekt mobowi lub stojakowi na zbroję. Po anulowaniu jego efekty pozostają bez zmian. Mikstury, chmury i nasączone strzały mają zamiast tego `effect_apply`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 760 | 1.900 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Mob lub stojak na zbroję. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | nie | Efekt. |
+| `duration` | `i32` | nie | Czas trwania w tickach, -1 oznacza bezterminowo. |
+| `amplifier` | `i32` | nie | Wzmocnienie efektu, 0 dla pierwszego poziomu. |
+| `flags` | `i32` | nie | Suma wartości: 1 dla efektu otoczenia, 2 dla cząsteczek, 4 dla ikony. |
+| `cause` | `str` | nie | Źródło efektu. Na razie jest to zawsze `command`. |
+| `replaces` | `bool` | nie | Czy zmienia obecny stan. False, jeśli posiadany efekt tego typu jest silniejszy lub trwa dłużej. |
+| `current_duration` | `i32` | nie | Pozostałe ticki posiadanego efektu tego typu. Opcjonalne. |
+| `current_amplifier` | `i32` | nie | Wzmocnienie posiadanego efektu tego typu. Opcjonalne. |
+| `current_flags` | `i32` | nie | Flagi posiadanego efektu tego typu. Opcjonalne. |
