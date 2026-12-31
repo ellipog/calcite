@@ -7,8 +7,9 @@
 /// and what the tick thread waited for, and nothing of either is timed without one (CAL-2870).
 module test.profile_steps
 
+import protocol.ids.{packet_names}
 import protocol.play.{ServerboundClientTickEnd}
-import protocol.state.{State}
+import protocol.state.{Bound, State}
 import server.link.{Link}
 import server.play.{WorldState}
 import server.profiler.{FLAG_AUTOSAVE, FLAG_PAUSED, PHASE_PERSISTENCE, STEP_COUNT, phase_id, step_id, step_phase}
@@ -75,7 +76,7 @@ fn replays_the_same(v: Vanilla, log: List<u8>, profiled: bool) {
 }
 
 fn check_profile(profile: Json) {
-    assert(number(profile, "version") == 1 and number(profile, "revision") == 7, "profile_steps: version {number(profile, "version")}, revision {number(profile, "revision")}")
+    assert(number(profile, "version") == 1 and number(profile, "revision") == 8, "profile_steps: version {number(profile, "version")}, revision {number(profile, "revision")}")
     var phases = Map<String, u64>()
     for p in rows(profile, "phases") {
         phases.insert(word(p, "id"), number(p, "total_ns"))
@@ -165,6 +166,44 @@ fn check_samples(profile: Json) {
     assert(number(first, "ticking") > 0 and number(first, "ticking") <= number(first, "chunks") and number(first, "entities") > 0 and number(first, "block_entities") == 1, "profile_steps: the world at the start is {first}")
     assert(number(last, "syncs") > 0 and number(last, "sync_max_ns") <= number(last, "sync_ns"), "profile_steps: the save forced nothing to the disk: {last}")
     if os() == "linux" { assert(number(last, "page_faults") > 0 and number(last, "waits") > 0, "profile_steps: the process did nothing: {last}") }
+}
+
+// The packets counted are those the client got, each kind with as many and as many bytes (CAL-4084).
+fn check_packets(profile: Json, heard: List<(i32, List<u8>)>) {
+    let all = profile.get(String("packets")) ?? panic("profile_steps: no packets in the profile")
+    println("packets {all}")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var got = Map<String, (u64, u64)>()
+    for (id, rest) in heard {
+        let name = names[usize.wrap(id)].copy()
+        let (n, bytes) = got.get(name.copy()) ?? (0u64, 0u64)
+        // The ID takes a byte, or two from 128 on.
+        got.insert(name, (n + 1, bytes + u64(rest.len()) + (if id < 128 { 1u64 } else { 2 })))
+    }
+    let sent = rows(all, "sent")
+    assert(sent.len() == got.len() + 1 and got.contains(String("level_chunk_with_light")), "profile_steps: {sent.len()} kinds were counted, and the client got {got.len()}")
+    var wire: u64 = 0
+    var fences: u64 = 0
+    for r in sent {
+        // The loopback's fences, of 5 bytes that are no packet's ID, which the client leaves out.
+        if word(r, "id") == "unknown" {
+            fences = number(r, "count")
+            assert(number(r, "bytes") == fences * 5 and number(r, "wire_bytes") == fences * 6, "profile_steps: more than fences is unknown: {r}")
+            wire += number(r, "wire_bytes")
+            continue
+        }
+        let (n, bytes) = got.get(word(r, "id")) ?? (0u64, 0u64)
+        assert(number(r, "count") == n and number(r, "bytes") == bytes, "profile_steps: the client got {n} of {bytes} bytes: {r}")
+        assert(number(r, "wire_bytes") > 0, "profile_steps: nothing went: {r}")
+        wire += number(r, "wire_bytes")
+    }
+    let players = rows(all, "players")
+    assert(players.len() == 1 and number(players[0], "player") == 1 and number(players[0], "sent") == u64(heard.len()) + fences and number(players[0], "wire_bytes") == wire, "profile_steps: the one player had {heard.len()} packets of {wire} bytes: {players.len()}")
+    // The client ends each tick with a packet of one byte.
+    let ended = rows(all, "read").find(|r| word(r, "id") == "client_tick_end") ?? panic("profile_steps: nothing the client sent was counted")
+    assert(number(ended, "count") == u64(TICKS) and number(ended, "bytes") == u64(TICKS), "profile_steps: the client ended {TICKS} ticks: {ended}")
+    assert(number(all, "flush_ns") > 0, "profile_steps: no time to hand anything over: {all}")
+    assert(not "{all}".contains("Bot"), "profile_steps: a player's name is in {all}")
 }
 
 // What the pools did in the ticks and what the tick thread waited for: a chunk far off, whether there's
@@ -266,6 +305,7 @@ pub fn main() {
     ticks(mut rig, a, 10)
     rig.server.start_cli_profile("{WORLDS}/profile_steps/steps.json")
     rig.clients[a].chunk_packets = some([])
+    rig.clients[a].play_bytes = some([])
     ticks(mut rig, a, 30)
     rig.server.command("spreadplayers 3000 3000 1 40 false Bot")
     ticks(mut rig, a, 1)
@@ -292,6 +332,7 @@ pub fn main() {
     rig.server.command("forceload add 6000 6000 6063 6063")
     ticks(mut rig, a, 10)
     let got = if let packets = rig.clients[a].chunk_packets { u64(packets.len()) } else { 0 }
+    let heard = rig.clients[a].play_bytes.take()!
     let saved = rig.server.finish_cli_profile() else panic("profile_steps: no profile was saved")
     ticks(mut rig, a, 20)
     let profile = parse(read_text(saved)!!)!
@@ -299,6 +340,7 @@ pub fn main() {
     check_pools(profile)
     check_chunks(profile, got, 16)
     check_samples(profile)
+    check_packets(profile, heard)
     _ = rig.server.take_logs()
     let log = rig.server.take_log()
     stopped(mut rig)

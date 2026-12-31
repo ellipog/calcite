@@ -50,7 +50,7 @@ import nbt.pretty.{pretty, pretty_plain as pretty_plain_nbt}
 import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH, Tag, flight_duration, merge_compound, merge_compound_changed, read_any}
 import server.game_tests.{GameTests, NONE, TestBatch, TestBlock, TestDef, TestGrid, TestRun, environment_name, rotated, start_corner, structure_box, structure_pos, test_def, turned_about}
 import protocol.chat.{ChatSession, ChatTypeBound, ClientboundDisguisedChat, ClientboundPlayerChat, FilterMask, MessageSignature, PackedSignature, ServerboundChat, ServerboundChatCommandSigned, SignedBody}
-import protocol.codec.{Decoder, Encoder, MAX_PREFRAMED, frame_packet_for, preframe_body, preframe_compressed, preframe_plain, preframe_plain_into}
+import protocol.codec.{Decoder, Encoder, MAX_PREFRAMED, frame_packet_for, preframe_body, preframe_plain, preframe_plain_into}
 import protocol.compression.{DeflatedTail, compress_spliced, deflate_tail}
 import protocol.frame.{MAX_FRAME}
 import protocol.common.{ChatVisibility, ClientInformation, ClientboundClearDialog, ClientboundCustomPayload, ServerboundCustomPayload, ClientboundDisconnect, ClientboundShowDialog, ClientboundStoreCookie, ClientboundTransfer, DialogHolder, HumanoidArm, ClientboundKeepAlive, ClientboundPostEffects, ClientboundResourcePackPop, ClientboundResourcePackPush, ResourcePackAction, ServerboundKeepAlive, ServerboundResourcePack}
@@ -270,6 +270,7 @@ import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGa
 import server.live_spawners.{can_reset_spawner, running_spawner, spawner_changes, spawner_reply}
 import server.log.{Entry, Level as LogLevel, Log, Look}
 import server.post_effects.{PostEffects}
+import server.packet_counts.{Dialect, Traffic}
 import server.profile_samples.{WorldSize}
 import server.pool_use.{CHUNKS_ASKED, CHUNKS_SENT, CHUNKS_UNSENT, LIGHT_ASKED, POOL_COUNT, POOL_LIGHT, POOL_PACKETS, POOL_RAYS, POOL_SAVE_WRITERS, TickWaits, WAIT_CHUNK, WAIT_REGION_SYNC, WAIT_SAVES, WaitTimes, wait_rows}
 import server.pregen.{Choice, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks as pregen_blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
@@ -305,7 +306,7 @@ import server.i18n.{cmd_diag_already, cmd_diag_done, cmd_diag_failed, cmd_diag_l
 import server.profile_facts.{BuildFacts, Fact, RunFacts, fact_lines, is_on, live_settings, pack_facts, pool_facts, rule_facts, run_lines}
 import server.profile_summary.{save_summary}
 import server.threads.{FlushSavers, here as thread_plan}
-import server.sending.{ChunkReveal, Fits, INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, encode_pending, unsaid_reason, written as write_encoded}
+import server.sending.{ChunkReveal, Fits, INLINE_BYTES, Outbox, SectionReveal, Sending, UNTRANSLATED_CHUNK, append_fast_raw, append_fast_raw_slice, append_raw_bytes, encode_pending, unsaid_reason}
 import world.anti_xray.{Scratch as HideScratch}
 import world.biome_palette.{BiomeContainer}
 import server.status.{Crowd, PlayerSample, ServerStatus}
@@ -17915,8 +17916,10 @@ impl Network {
         var all = true
         var staged = List<Connection>()
         var fresh = List<usize>()
-        while self.hot.staged.len() > 0 {
-            var con = self.hot.staged.remove(0)
+        // Keep handoff order without shifting every remaining connection on each poll.
+        self.hot.staged.reverse()
+        while let next = self.hot.staged.pop() {
+            var con = next
             if not con.prepare.found {
                 self.search_spawn(mut con)
             }
@@ -18178,7 +18181,7 @@ impl Network {
                         self.send(mut con, ClientboundPlayerInfoRemove { profile_ids: here.copy() }, State.Play)
                     }
                     self.send(mut con, ClientboundStartConfiguration {}, State.Play)
-                    con.outbound = State.Configuration
+                    turn_to_configuration(mut con)
                     // Its translator can fail on one of those, which closes it.
                     if not con.closing { reconfigured += 1 }
                 } else {
@@ -40049,6 +40052,7 @@ impl Network {
                                 loop {
                                     match con.codec.next() {
                                         ok(some(body)) => {
+                                            if let t = mut self.sending.traffic { t.read(con.conn, speaks_in(con), body) }
                                             let first = if body.len() > 0 and body[0] < 128u8 { i32(body[0]) } else { -1 }
                                             if first == id_move_pos_rot or first == id_move_pos or first == id_move_rot or first == id_move_status or first == id_tick_end or first == id_chunk_ack or first == id_player_input {
                                                 let size = body.len()
@@ -40235,6 +40239,7 @@ impl Network {
                                 loop {
                                     match con.codec.next() {
                                         ok(some(body)) => {
+                                            if let t = mut self.sending.traffic { t.read(con.conn, speaks_in(con), body) }
                                             let first = if body.len() > 0 and body[0] < 128u8 { i32(body[0]) } else { -1 }
                                             if first == id_move_pos_rot or first == id_move_pos or first == id_move_rot or first == id_move_status or first == id_tick_end or first == id_chunk_ack or first == id_player_input {
                                                 let size = body.len()
@@ -40723,6 +40728,7 @@ impl Network {
                     return false
                 },
             }
+            if let t = mut self.sending.traffic { t.read(con.conn, speaks_in(con), body) }
             if not self.packet(mut con, body, now) {
                 return false
             }
@@ -49491,7 +49497,7 @@ impl Network {
         con.keep_alive_time = millis(self.handed_at)
         con.keep_alive_pending = false
         con.registry_configuring = true
-        con.outbound = State.Configuration
+        turn_to_configuration(mut con)
         // An older client a plugin translates may say its brand again as it logs in (CAL-3047).
         con.debug_info = ClientDebugInfo()
     }
@@ -65321,7 +65327,7 @@ impl Network {
     }
 
     // Whether `packet`, from the connection `slot`, is a creative slot whose stack is to be made whole in the
-    // next tick, as those it sent in this one come to as much as a tick takes (D3052).
+    // next tick, as those it sent in this one come to as much as a tick takes (D3053).
     fn creative_waits(mut self, slot: usize, packet: ScheduledPacket) -> bool {
         let tick = i64(self.ticks)
         if not self.shortened.has_spent(slot, tick) { return false }
@@ -98996,7 +99002,7 @@ impl Network {
         if not fan.global_slow and self.dry == none and not fan.intercepting and not fan.is_boss and not fan.is_gate_transition and fan.link_live and self.world.scoreboard.objectives.is_empty() and slot < self.fast_send.len() {
             if self.fast_send[slot].fast_play and self.fast_send[slot].threshold == fan.threshold and (not packet_can_fake(fan.pid, fan.fake_add) or (not fan.fake_add and self.fast_send[slot].no_fakes)) {
                 if fan.framed == none and fan.compressed == none and not self.sending.contain_test and fan.threshold >= 0 and packet.len() >= usize.wrap(fan.threshold) {
-                    if let (wire, body) = preframe_compressed(packet, fan.threshold) {
+                    if let (wire, body) = self.sending.compress_frame(packet, fan.threshold) {
                         fan.framed = some(wire)
                         fan.compressed = some(Shared(body))
                     }
@@ -99098,7 +99104,7 @@ impl Network {
                         con.last_sent = (con.outbound, fan.pid)
                         var pushed = false
                         if fan.framed == none and fan.compressed == none and not self.sending.contain_test and fan.threshold >= 0 and packet.len() >= usize.wrap(fan.threshold) {
-                            if let (wire, body) = preframe_compressed(packet, fan.threshold) {
+                            if let (wire, body) = self.sending.compress_frame(packet, fan.threshold) {
                                 fan.framed = some(wire)
                                 fan.compressed = some(Shared(body))
                             }
@@ -99574,7 +99580,7 @@ impl Network {
             con.last_sent = (con.outbound, fan.pid)
             var pushed = false
             if fan.framed == none and fan.compressed == none and not self.sending.contain_test and fan.threshold >= 0 and packet.len() >= usize.wrap(fan.threshold) {
-                if let (wire, body) = preframe_compressed(packet, fan.threshold) {
+                if let (wire, body) = self.sending.compress_frame(packet, fan.threshold) {
                     fan.framed = some(wire)
                     fan.compressed = some(Shared(body))
                 }
@@ -142715,6 +142721,7 @@ impl Network {
         self.tick_waits.restart()
         for d in self.all_levels() { self.levels[d].restart_waits() }
         self.profiler.sample(self.world_size())
+        self.sending.traffic = some(Traffic())
     }
 
     // How much there is of the world, and what's known to hold memory, for a profile's samples (CAL-4085).
@@ -142783,6 +142790,8 @@ impl Network {
     // been taken, so it's in no tick's (CAL-4085).
     fn sample_profile(mut self) {
         if self.profiler.sample_due() { self.profiler.sample(self.world_size()) }
+        // However the profile ended, nothing's counted once there's none.
+        if not self.profiler.active { self.sending.traffic = none }
     }
 
     // The plugins loaded and disabled, and their summed budget hits, faults, worldgen stages'
@@ -142880,6 +142889,7 @@ impl Network {
             xray: self.xray_report(Locale.En),
             run: self.run_facts(),
             size: self.world_size(),
+            traffic: self.sending.traffic.copy(),
         }
     }
 
@@ -162123,6 +162133,7 @@ impl Network {
                     }
                     var fan = self.fanout_of(pkt)
                     if not self.sending.contain_test and fan.threshold >= 0 and pkt.len() >= usize.wrap(fan.threshold) {
+                        let began = self.sending.timed()
                         if want_filtered {
                             if filt_z == none {
                                 if let ft = filt_tail {
@@ -162156,6 +162167,7 @@ impl Network {
                                 }
                             }
                         }
+                        self.sending.compressed_in(began)
                     }
                     self.send_fanout_slot(i, mut fan, pkt)
                     if chat_keys.len() < 16 {
@@ -181123,7 +181135,7 @@ impl Network {
                     }
                     self.fast_send[slot].listed = false
                     if not self.fast_send[slot].raw_buf.is_empty() {
-                        self.sending.write_fast_raw(c, mut self.fast_send[slot].raw_buf, self.fast_send[slot].gated, self.link)
+                        self.sending.write_fast_raw(c, mut self.fast_send[slot].raw_buf, self.fast_send[slot].gated, self.fast_send[slot].threshold, self.link)
                         if self.fast_send[slot].raw_buf.capacity() > 131072usize {
                             self.fast_send[slot].raw_buf = List<u8>()
                         } else {
@@ -181146,7 +181158,7 @@ impl Network {
                     if con.listed {
                         was_listed = true
                         con.listed = false
-                        con.out.fits = fits_for(con, self.net_hooks)
+                        ready_to_send(mut con, self.net_hooks)
                         self.sending.dispatch(c, mut con.out, mut problems, self.link)
                         panicked = con.out.panicked != none
                         do_resync = not panicked and problems.is_empty()
@@ -181220,7 +181232,7 @@ impl Network {
                         deferred = true
                     } else {
                         con.listed = false
-                        con.out.fits = fits_for(con, self.net_hooks)
+                        ready_to_send(mut con, self.net_hooks)
                         self.sending.dispatch(c, mut con.out, mut problems, self.link)
                         panicked = con.out.panicked != none
                         do_resync = not panicked and problems.is_empty()
@@ -181274,10 +181286,10 @@ impl Network {
         }
         con.listed = false
         var problems = List<String>()
-        con.out.fits = fits_for(con, self.net_hooks)
+        ready_to_send(mut con, self.net_hooks)
         self.sending.dispatch(con.conn, mut con.out, mut problems, self.link)
         if flush_net {
-            self.link.flush()
+            self.sending.flush_link(self.link)
         }
         self.failed(mut con, problems)
         self.keep_compressed()
@@ -181290,7 +181302,7 @@ impl Network {
         self.apply_virtual_ops()
         self.turn_lookers()
         if self.to_flush.is_empty() {
-            self.link.flush()
+            self.sending.flush_link(self.link)
             return
         }
         let fast_len = self.fast_send.len()
@@ -181327,7 +181339,7 @@ impl Network {
                         self.fast_send[s].listed = false
                         if let fc = self.fast_send[s].conn {
                             if not self.fast_send[s].raw_buf.is_empty() {
-                                self.sending.write_fast_raw(fc, mut self.fast_send[s].raw_buf, self.fast_send[s].gated, self.link)
+                                self.sending.write_fast_raw(fc, mut self.fast_send[s].raw_buf, self.fast_send[s].gated, self.fast_send[s].threshold, self.link)
                                 if self.fast_send[s].raw_buf.capacity() > 131072usize {
                                     self.fast_send[s].raw_buf = List<u8>()
                                 } else {
@@ -181347,7 +181359,7 @@ impl Network {
                     if self.fast_send[s].fast_only {
                         self.fast_send[s].listed = false
                         if not self.fast_send[s].raw_buf.is_empty() {
-                            self.sending.write_fast_raw(fc, mut self.fast_send[s].raw_buf, self.fast_send[s].gated, self.link)
+                            self.sending.write_fast_raw(fc, mut self.fast_send[s].raw_buf, self.fast_send[s].gated, self.fast_send[s].threshold, self.link)
                             if self.fast_send[s].raw_buf.capacity() > 131072usize {
                                 self.fast_send[s].raw_buf = List<u8>()
                             } else {
@@ -181369,7 +181381,7 @@ impl Network {
                             if con.listed {
                                 was_listed = true
                                 con.listed = false
-                                con.out.fits = fits_for(con, self.net_hooks)
+                                ready_to_send(mut con, self.net_hooks)
                                 self.sending.dispatch(fc, mut con.out, mut problems, self.link)
                                 panicked = con.out.panicked != none
                                 do_resync = not panicked and problems.is_empty()
@@ -181435,6 +181447,7 @@ impl Network {
             var do_resync = false
             if let cx_cb_137393 = mut self.connections[slot] {
                 if let con = mut cx_cb_137393.value {
+                    con.out.speaks = speaks_out(con)
                     self.sending.arrived(e, mut con.out, mut problems, self.link)
                     panicked = con.out.panicked != none
                     do_resync = not panicked and problems.is_empty()
@@ -181467,7 +181480,8 @@ impl Network {
             var con_box = self.connections[slot].take() else continue
             if let con = mut con_box.value {
                 var problems = List<String>()
-                self.sending.wire_bytes += u64(write_encoded(e, mut con.out, mut problems, self.link))
+                let wrote = self.sending.write_back(e, mut con.out, mut problems, self.link)
+                self.sending.wire_bytes += u64(wrote)
                 self.failed(mut con, problems)
                 // What it queued while its encoder was away goes at its flush.
                 if con.out.waiting() {
@@ -184778,6 +184792,35 @@ fn who_closed(con: Connection) -> String {
         return p.name.copy()
     }
     return user(con)
+}
+
+// Has what `con` queued sent as what its client can be sent, and counted as what it speaks.
+fn ready_to_send(con: mut Connection, h: NetHooks) {
+    con.out.fits = fits_for(con, h)
+    con.out.speaks = speaks_out(con)
+}
+
+// Has `con` configured again, once the packet that says so is queued.
+fn turn_to_configuration(con: mut Connection) {
+    con.out.turned = true
+    con.outbound = State.Configuration
+}
+
+// What the packets `con` is sent are, for a profile to count them (CAL-4084).
+fn speaks_out(con: Connection) -> Dialect {
+    return Dialect { state: if con.out.turned { State.Play } else { con.outbound }, known: con.hooks.translator == none }
+}
+
+// And those it sends.
+fn speaks_in(con: Connection) -> Dialect {
+    let state = match con.phase {
+        Phase.Handshake => State.Handshake,
+        Phase.Status => State.Status,
+        Phase.Login => State.Login,
+        Phase.Configuration => State.Configuration,
+        Phase.Play => State.Play,
+    }
+    return Dialect { state: state, known: con.hooks.translator == none }
 }
 
 // Which packets `Fit` may put others in place of for the client (D3039). Whether its stacks have IDs of
@@ -198638,6 +198681,62 @@ fn transfers_translated_clients_that_can_be() {
         let sent = server.send_restart_transfers(String("a test"))
         assert(sent == want, "protocol {protocol}: {sent} sent on, not {want}")
     }
+}
+
+@test
+fn staged_ready_keeps_handoff_order_across_polls() {
+    let net = Net.new()!
+    let (made, slot) = ticking_server(net)
+    var server = made
+    let original = server.take_conn(slot)!
+    for n in [0, 1, 4] {
+        var expected = server.levels[0].spawn_order_for_test()
+        for i in 0..n {
+            var con = original.copy()
+            con.profile = some(GameProfile.offline("Player{i}"))
+            con.prepare = Prepare()
+            // Two new tickets around a player still searching and one already ticketed.
+            if i != 1 {
+                con.prepare.place(f64((10 + i) * 16), 64.0, 0.0)
+                con.prepare.ticketed = n == 1 or i == 2
+                if not con.prepare.ticketed { expected.push(con.prepare.chunk().pack()) }
+            }
+            con.latency = 10 + i
+            server.hot.staged.push(con)
+        }
+        for _ in 0..3 {
+            let ready = server.staged_ready()
+            if n == 4 { assert(not ready) }
+            assert(server.levels[0].spawn_order_for_test() == expected)
+            assert(server.hot.staged.len() == usize.wrap(n))
+            for i in 0..server.hot.staged.len() {
+                assert(server.hot.staged[i].latency == 10 + i32.wrap(i))
+                assert(server.hot.staged[i].prepare.ticketed == (i != 1))
+            }
+        }
+        if n == 4 {
+            // Progress can arrive in a different order from the joins.
+            assert(server.hot.progress_due == 0)
+            let inbox = Receiver<(Uuid, PlayerAdvancements, List<Entry>)>()
+            var sender = inbox.sender()
+            for i in [3, 0] {
+                var made_progress = PlayerAdvancements()
+                made_progress.last_tab = some("tab{i}")
+                sender.send((GameProfile.offline("Player{i}").id, made_progress, []))
+            }
+            server.hot.progress = some(inbox)
+            server.hot.progress_due = 2
+            assert(not server.staged_ready())
+            assert(server.hot.progress_due == 0)
+            for i in [3usize, 0usize] {
+                let (progress, _) = server.hot.staged[i].carried.advancements else panic("missing progress")
+                assert(progress.last_tab == some("tab{i}"))
+            }
+        }
+        server.discard_staged()
+        assert(server.hot.staged.is_empty())
+    }
+    server.put_conn(slot, original)
 }
 
 @test
