@@ -1380,8 +1380,12 @@ pub struct NowAct {
     pub plugin: String
     /// What the call did to players before it and hasn't been done, `PlayerChange.goes_early` of each.
     pub earlier: List<PlayerChange> = []
-    /// What it put on the entity or into what it carries.
+    /// What it put on entities, into what they carry and into blocks.
     pub puts: List<MenuOp> = []
+    /// What it put into players' slots.
+    pub slots: List<InventoryChange> = []
+    /// Whether the plugin was made for Paper, so all it wrote is there first, and what handlers before it did.
+    pub writes_first: bool = false
 }
 
 // Whether a line begins with a command whoever runs it has.
@@ -3381,7 +3385,7 @@ impl Effects {
         return false
     }
 
-    // Takes out what the call put on the entity `raw`, or into what it carries, for that to be done before
+    // Takes out what the call put on the entity `raw`, or into what it carries, or with 0 on any and into blocks too, for that to be done before
     // what's asked of it now (CAL-2835).
     fn take_puts(mut self, raw: u64) -> List<MenuOp> {
         var puts = List<MenuOp>()
@@ -3389,7 +3393,15 @@ impl Effects {
         // How many of the first ones were taken out, for each number of them.
         var gone: List<u64> = [0]
         for op in self.menus {
-            let is_of = if let MenuOp.Put(bag, _, _) = op { bag == BagKey.Gear(raw) or bag == BagKey.QuietGear(raw) or bag == BagKey.Entity(raw) } else { false }
+            let is_of = if let MenuOp.Put(bag, _, _) = op {
+                match bag {
+                    BagKey.Gear(of) => raw == 0 or of == raw,
+                    BagKey.QuietGear(of) => raw == 0 or of == raw,
+                    BagKey.Entity(of) => raw == 0 or of == raw,
+                    BagKey.Block(_, _, _, _) => raw == 0,
+                    _ => false,
+                }
+            } else { false }
             if is_of { puts.push(op.copy()) } else { kept.push(op.copy()) }
             gone.push(u64(puts.len()))
         }
@@ -8170,11 +8182,19 @@ impl CoreHost {
         var earlier = List<PlayerChange>()
         var puts = List<MenuOp>()
         var held: (List<MenuOp>, List<PlayerChange>)? = none
+        var slots = List<InventoryChange>()
+        let writes_first = if let b = s.value.bindings { b.follows_paper } else { false }
         if is_free and s.value.effects != 0 {
             var e = s.value.changes()
-            if entity.raw != 0 and e.value.menus.any(|op| if let MenuOp.Put(_, _, _) = op { true } else { false }) {
+            // All that one made for Paper wrote so far is there before the server goes on, as there each is done as it's called. Else it'd go over what
+            // the server does now as the call ends: the wear of a tool it wrote on, or the armor it had them put on.
+            if (writes_first or entity.raw != 0) and e.value.menus.any(|op| if let MenuOp.Put(_, _, _) = op { true } else { false }) {
                 held = some((e.value.menus.copy(), e.value.players.copy()))
-                puts = e.value.take_puts(entity.raw)
+                puts = e.value.take_puts(if writes_first { 0 } else { entity.raw })
+            }
+            if writes_first and not e.value.inventory.is_empty() {
+                slots = e.value.inventory.copy()
+                e.value.inventory.clear()
             }
             for o in e.value.entity_orders { if not o.after { orders.push(o.copy()) } }
             e.value.entity_orders.retain(|o| o.after)
@@ -8194,7 +8214,7 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         if at_once and not is_free { return STATUS_WRONG_PHASE }
         if is_free {
-            let answer = live.act(NowAct { entity: entity.raw, dim: dim, what: act.copy(), with: with.copy(), plugin: plugin, earlier: earlier.copy(), puts: puts }, orders, mut draws)
+            let answer = live.act(NowAct { entity: entity.raw, dim: dim, what: act.copy(), with: with.copy(), plugin: plugin, earlier: earlier.copy(), puts: puts.copy(), slots: slots.copy(), writes_first: writes_first }, orders, mut draws)
             let is_done = if let LiveAnswer.Later = answer { false } else { true }
             if let LiveAnswer.Done(Tag.Compound(said)) = answer { if said.contains("held") {
                 var holding = unsafe { state_at(self.state) }
@@ -8220,6 +8240,8 @@ impl CoreHost {
                         e.value.menus = menus
                         e.value.players = players
                     }
+                    slots.extend(e.value.inventory)
+                    e.value.inventory = slots.copy()
                 } else if touches {
                     if let current = mut after.value.bindings {
                         // What they carry is read as it is whenever the call asks. The changes that wait
@@ -8232,8 +8254,15 @@ impl CoreHost {
                 }
                 unsafe { _ = e.into_ptr() }
             }
+            // What handlers before it had put in players' slots is there too by now, so nothing's laid over what those have.
+            if is_done and writes_first {
+                if let current = mut after.value.bindings {
+                    let is_laid_over = if let shown = current.inventories { current.players != none and not shown.value.is_empty() } else { false }
+                    if is_laid_over { current.inventories = some(Shared(List<PlayerItems>())) }
+                }
+            }
             unsafe { _ = after.into_ptr() }
-            if is_done and entity.raw != 0 { self.bags_again(entity.raw) }
+            if is_done and (entity.raw != 0 or not puts.is_empty()) { self.bags_again(entity.raw, writes_first and (act == "break_block" or not puts.is_empty())) }
             if let LiveAnswer.Later = answer {} else {
                 if at_once { if let LiveAnswer.Refused(_, why) = answer { self.say_why(why) } }
                 return live_answer(answer, mut out)
@@ -8366,11 +8395,12 @@ impl CoreHost {
 
     // Takes over what the entity `raw` wears and carries by now, for the bags the call has of it: an act
     // did what the call had put there, so that isn't laid over them any more (CAL-2839).
-    fn bags_again(self, raw: u64) {
+    fn bags_again(self, raw: u64, blocks: bool) {
         let s = unsafe { state_at(self.state) }
         var held = List<(AbiHandle, BagKey)>()
         for b in s.value.bags {
-            if slots_of(b.bag) == BagKey.Gear(raw) or b.bag == BagKey.Entity(raw) { held.push((b.handle, b.bag)) }
+            let is_block = if let BagKey.Block(_, _, _, _) = b.bag { blocks } else { false }
+            if is_block or slots_of(b.bag) == BagKey.Gear(raw) or b.bag == BagKey.Entity(raw) { held.push((b.handle, b.bag)) }
         }
         unsafe { _ = s.into_ptr() }
         if held.is_empty() { return }
