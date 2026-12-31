@@ -529,9 +529,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 Uma ação é uma palavra e um composto NBT com o que ela precisa, cujas chaves podem ser omitidas onde nada mais for dito. Nele, uma entidade é o handle como long, `at` e `to` são listas de três double, `pos` é um array de três int e um texto é o NBT de um componente.
 
-Uma ação é feita na hora, depois do que a chamada já tinha posto na fila para entidades, então o que a chamada ler em seguida inclui o resultado. Ela continua feita se a chamada falhar depois, e os plugins não recebem eventos dela, exceto que o que ela gerou dispara `"entity_coming"` quando a chamada termina. Se outro plugin trata `"entity_damage"`, `hurt` também espera até lá, para que ele possa impedir. Com `after` no composto, ela é feita quando a chamada termina, e aí os plugins recebem.
+Uma ação é feita na hora, depois do que a chamada já tinha posto na fila para entidades, então o que a chamada ler em seguida inclui o resultado. Ela continua feita se a chamada falhar depois, e os plugins não recebem eventos dela, exceto que o que ela gerou dispara `"entity_coming"` quando a chamada termina. Se outro plugin trata `"entity_damage"`, `hurt` também espera até lá, para que ele possa impedir. O mesmo vale para `break_block` se outro plugin trata `"block_break"`. Com `after` no composto, ela é feita quando a chamada termina, e aí os plugins recebem.
 
-No handler de um evento, o servidor está no meio de um passo, então ali uma ação é feita quando o passo termina, e a resposta é `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` e `"player_join"` são diferentes: ali as ações são feitas na hora. As ações de um plugin nativo sempre esperam o fim da chamada.
+No handler de um evento, o servidor está no meio de um passo, então ali uma ação é feita quando o passo termina, e a resposta é `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` e `"player_join"` são diferentes: ali as ações são feitas na hora. O mesmo vale para `break_block` em um `"block_break"` que ainda pode ser cancelado, quando nenhum outro plugin escuta quebras: esse bloco vai primeiro. As ações de um plugin nativo sempre esperam o fim da chamada.
 
 Estas são para qualquer entidade:
 
@@ -602,7 +602,9 @@ Estas são para jogadores:
 | `cooldown` | Define por quanto tempo um item não pode ser usado. | `group` e `ticks`. |
 | `mend` | Conserta com experiência o que ele está vestindo. Responde quanto sobra, `left`. | `amount`. |
 | `active` | Conta como algo que ele fez, para `player-idle-timeout`. | |
-| `break_block` | Quebra um bloco com o que ele segura, como se o tivesse minerado. Responde `broke`. Com `told`, os manipuladores de `"block_break"` do próprio plugin não são consultados e, se outros plugins escutam, o bloco quebra quando a chamada termina, sem resposta. | `pos` e `told`, 0 ou 1. |
+| `break_block` | Quebra um bloco com o que ele segura, como se o tivesse minerado. Responde `broke`. Com `told`, os manipuladores de `"block_break"` do próprio plugin não são consultados e, se outros plugins escutam, o bloco quebra quando a chamada termina, sem resposta. Com `holds`, o que cai fica retido durante a chamada: a resposta traz o número, `held`, e os itens, `drops`, até `drop_held` ou o fim da chamada. Quando o bloco quebra depois da chamada, os manipuladores do plugin são consultados então sobre o que cai, com `told` no evento. Com `wears`, 0 ou 1, o desgaste da ferramenta também fica retido: a resposta o traz como `wear`, antes dos encantamentos, até `wear_held`. | `pos`, `told`, 0 ou 1, `holds`, 0 ou 1, e `freed`, 1 para quebrá-lo seja o que for que ele segure, quando `get_break` diz que está `refused`. `drops` e `xp` são o que os manipuladores do próprio plugin fizeram da quebra, e vêm no lugar do que o bloco dá. |
+| `drop_held` | Deixa cair o que `break_block` reteve. O que ainda estiver retido quando a chamada termina cai como era, inclusive a experiência. | `held`, o número, e, se devem ser outros, `drops` e `drop_data` como em `"block_break"`. |
+| `wear_held` | Desgasta a ferramenta por um bloco que `break_block` quebrou com `wears`, depois de consultados os manipuladores do próprio plugin. Os outros plugins que escutam o desgaste são consultados quando a chamada termina, e então ela se desgasta. O que ainda estiver retido no fim vem depois. | `held`, o número, e `amount`, o que resta do desgaste, 0 para nenhum. |
 | `view_distance` | Define a quantos chunks de distância ele os recebe, até o que o servidor envia. | `chunks`, ou 0 para tantos quanto o servidor. |
 | `simulation_distance` | Define a quantos chunks do jogador o mundo avança, seja qual for a distância do servidor. | `chunks`, de 2 a 32, ou 0 para tantos quanto o servidor. |
 | `save` | Salva o jogador agora. | |
@@ -671,6 +673,7 @@ Uma ação cujo nome começa com `get_` só olha e responde com o que encontrou,
 | `get_sees` | 1, ou 0 onde um plugin esconde algo do jogador. | `uuid`. |
 | `get_client` | O que o servidor sabe do cliente do jogador, como `brand`, `address`, `input` e `idle_ms`. `loaded` é 1 quando ele já tem o mundo ao redor. `made` está lá, como 1, para um jogador criado por um plugin, que não tem cliente. | |
 | `get_respawn` | Onde a cama ou a âncora fariam o jogador renascer: `dimension`, `at`, `yaw` e `pitch`. | |
+| `get_break` | O que impediria o jogador de quebrar um bloco, cada item com 1 e só quando se aplica: `refused`, que o que ele segura não consegue no modo criativo, como uma espada, `stays`, que só mestres de jogo podem, e `barred`, o modo de jogo em que ele está. Com `xp`, também quanta experiência o bloco dá, `xp`, descoberta por um teste quando nada o impede, o bloco pode dar alguma e o servidor não está no meio de um passo. Com `drops`, em um `"block_break"`, também o que o bloco do evento dá agora, `drops`, se o jogador já segura outra coisa, como quando outras quebras dentro desse evento gastaram a ferramenta. | `pos`, e `xp` e `drops`, 0 ou 1. |
 | `get_stat`, `get_cooldown` | `count` ou `ticks`. | `kind` e `value`, ou `group`. |
 
 E de um mundo, com `world_act`:

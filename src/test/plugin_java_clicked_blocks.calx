@@ -1,0 +1,446 @@
+/// What a player's click with an item asks of plugins, for each block that such a click changes, as recorded on Paper 26.4.1 (rounds 173 and 174,
+/// CAL-2839). The table at the end was made from the recording. A case is played in several ways: where the plugin only looks on, where it stops
+/// every event there is about it (`cancel`), only the later ones (`late`), only what grows a tree (`tree`), only the event that's named, or only
+/// what makes sand of suspicious sand, each time (`last`) or the first (`once`). What came, in order, and what's left of the block and the item have
+/// to be as on Paper. A case with nothing in it is one that only `PlayerInteractEvent` can stop, so it's also held against every other event the
+/// converter knows: none may come here that doesn't on Paper.
+module test.plugin_java_clicked_blocks
+
+import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerInput, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{list, make_dir_all, read_text, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{RELEASE_USE_ITEM}
+import world.pos.{BlockPos}
+
+// What the plugin tells of an event of this name, in the table's words.
+const TOLD: [(str, str); 17] = [
+    ("EntityChangeBlockEvent", "\"changes\", e.getBlock().getBlockData().getAsString(), \"to\", e.getBlockData().getAsString()"),
+    ("BlockPlaceEvent", "\"places\", e.getBlock().getBlockData().getAsString(), \"at\", e.getBlock().getX(), e.getBlock().getY(), e.getBlock().getZ(), \"against\", e.getBlockAgainst().getBlockData().getAsString(), \"at\", e.getBlockAgainst().getX(), e.getBlockAgainst().getY(), e.getBlockAgainst().getZ(), \"over\", e.getBlockReplacedState().getBlockData().getAsString(), \"by\", e.getItemInHand().getAmount(), e.getItemInHand().getType()"),
+    ("BlockIgniteEvent", "\"lights\", e.getBlock().getBlockData().getAsString(), \"at\", e.getBlock().getX(), e.getBlock().getY(), e.getBlock().getZ(), e.getCause()"),
+    ("BlockFertilizeEvent", "\"feeds\", e.getBlock().getBlockData().getAsString()"),
+    ("StructureGrowEvent", "\"grows\", e.getLocation().getBlockX(), e.getLocation().getBlockY(), e.getLocation().getBlockZ()"),
+    ("PlayerItemDamageEvent", "\"wears\", e.getItem().getType()"),
+    ("BlockDropItemEvent", "\"drops\", e.getBlockState().getBlockData().getAsString(), e.getItems().size(), \"items\""),
+    ("CauldronLevelChangeEvent", "\"fills\", e.getOldLevel(), \"to\", e.getNewLevel(), e.getReason()"),
+    ("PlayerFlowerPotManipulateEvent", "\"pots\", e.getItem(), e.isPlacing()"),
+    ("PlayerInsertLecternBookEvent", "\"lays\", e.getBook()"),
+    ("PlayerBucketEmptyEvent", "\"empties\", e.getBucket(), e.getBlockFace(), e.getItemStack()"),
+    ("PlayerBucketFillEvent", "\"draws\", e.getBucket(), e.getBlockFace(), e.getItemStack()"),
+    ("BlockCanBuildEvent", "\"fits\", e.getMaterial(), e.isBuildable()"),
+    ("PlayerShearBlockEvent", "\"shears\", e.getDrops()"),
+    ("PortalCreateEvent", "\"opens\", e.getReason()"),
+    ("BlockGrowEvent", "\"ripens\""),
+    ("CampfireStartEvent", "\"cooks\", e.getSource()"),
+]
+
+// Those that nobody can stop.
+const FREE: [str; 2] = ["BlockCanBuildEvent", "CampfireStartEvent"]
+
+// Those that `cancel` leaves alone, as the recorder did, and only their own name stops.
+const ALONE: [str; 3] = ["PlayerBucketEmptyEvent", "PlayerBucketFillEvent", "PlayerItemDamageEvent"]
+
+// Events that are always there, that the recorder had no ears for, or that tell of what's no question. A mushroom may grow about Bob's head, which
+// hurts him.
+const NOISE: [str; 54] = [
+    "AsyncPlayerSendCommandsEvent", "AsyncPlayerSendSuggestionsEvent", "BlockPhysicsEvent", "BlockSpreadEvent", "ChunkPopulateEvent", "CreatureSpawnEvent", "EntitiesLoadEvent", "EntitiesUnloadEvent",
+    "EntityAddToWorldEvent", "EntityDamageEvent", "EntityEquipmentChangedEvent", "EntityJumpEvent", "EntityKnockbackEvent", "EntityLandEvent",
+    "EntityExhaustionEvent", "EntityMoveEvent", "EntityPathfindEvent", "EntityPickupItemEvent", "EntityPoseChangeEvent", "EntityRegainHealthEvent",
+    "EntityRemoveEvent", "EntityRemoveFromWorldEvent",
+    "EntitySpawnEvent", "GenericGameEvent", "InventoryMoveItemEvent", "ItemDespawnEvent", "ItemSpawnEvent", "PlayerAdvancementCriterionGrantEvent",
+    "PlayerAdvancementDoneEvent", "PlayerAnimationEvent", "PlayerArmSwingEvent", "PlayerAttemptPickupItemEvent", "PlayerChunkLoadEvent",
+    "PlayerChunkUnloadEvent", "PlayerInputEvent", "PlayerInteractEvent", "PlayerInventorySlotChangeEvent", "PlayerJumpEvent", "PlayerMoveEvent",
+    "PlayerPickupItemEvent", "PlayerRecipeDiscoverEvent", "PlayerStatisticIncrementEvent", "PlayerStopUsingItemEvent", "PlayerTrackEntityEvent",
+    "PlayerToggleSneakEvent", "PlayerUntrackEntityEvent", "PlayerVelocityEvent", "PreCreatureSpawnEvent", "PreSpawnerSpawnEvent", "RemoteServerCommandEvent", "ServerCommandEvent", "ServerTickEndEvent", "ServerTickStartEvent",
+    "SpawnerSpawnEvent",
+]
+
+// The events that the converter's library tells plugins of, by their simple names.
+fn known_events() -> List<String> {
+    var all: List<String> = []
+    let folder = "tools/jar2calcite/runtime/jrt"
+    for file in list(folder)! {
+        for line in (read_text(join(folder, file))!)!.lines() {
+            if not line.starts_with("//@on ") { continue }
+            let first = line.split(" in ")
+            for word in first[0].split(" ") {
+                let name = word.split("/")[word.split("/").len() - 1].copy()
+                if word.contains("/") and name.ends_with("Event") and not all.contains(name) { all.push(name) }
+            }
+        }
+    }
+    return all
+}
+
+// The plugin: it tells of each event as it's left in the end, and stops what `way` says.
+fn listener() -> String {
+    var out = String("field String way\nenable\n  way = \"look\"\ncommand way\n  way = Arrays.asList(args).get(0) as String\n")
+    out.push_str("command held\n  ItemStack i = (Bukkit.getPlayer(\"Bob\").getInventory() as PlayerInventory).getItemInMainHand()\n  if i.hasItemMeta()\n    log \"holds\", i.getAmount(), i.getType(), i.getItemMeta().getAsString()\n  else\n    log \"holds\", i.getAmount(), i.getType()\n  end\n")
+    out.push_str("command there\n  List at = Arrays.asList(args)\n  log \"left\", Bukkit.getWorld(\"world\").getBlockAt(Integer.parseInt(at.get(0) as String), Integer.parseInt(at.get(1) as String), Integer.parseInt(at.get(2) as String)).getBlockData().getAsString()\n")
+    for (name, what) in TOLD {
+        let is_free = FREE.any(|n| n == name)
+        if not is_free {
+            var ways: List<String> = [String(name)]
+            if not ALONE.any(|n| n == name) { ways.push("cancel") }
+            if name == "BlockPlaceEvent" or name == "BlockFertilizeEvent" { ways.push("late") }
+            if name == "StructureGrowEvent" { ways.push("tree") }
+            out.push_str("on {name} NORMAL\n")
+            for w in ways { out.push_str("  if way.equals(\"{w}\")\n    e.setCancelled(true)\n  end\n") }
+            if name == "EntityChangeBlockEvent" {
+                out.push_str("  if e.getTo().equals(Material.SAND)\n    if way.equals(\"last\")\n      e.setCancelled(true)\n    end\n    if way.equals(\"once\")\n      e.setCancelled(true)\n      way = \"look\"\n    end\n  end\n")
+            }
+        }
+        out.push_str("on {name} MONITOR\n  log {what}{if is_free { "" } else { ", \"cancelled\", e.isCancelled()" }}\n")
+    }
+    for name in known_events() {
+        if TOLD.any(|t| t.0 == name) or NOISE.any(|n| n == name) { continue }
+        out.push_str("on {name} MONITOR\n  log \"{name}\"\n")
+    }
+    return out
+}
+
+// The events `list`, each once, in the order they first came.
+fn once(all: List<String>) -> List<String> {
+    var out: List<String> = []
+    for e in all { if not out.contains(e) { out.push(e.copy()) } }
+    return out
+}
+
+// What Paper tells of, as it's to be here. Where the two differ, `tools/jar2calcite/DIFFERENCES.md` says so: the last eye's portal and what a brush
+// uncovers aren't told of, nor that a brush's time is up, and what wears an item comes last, and not where the block stays.
+fn as_here(all: List<String>, wears: bool) -> List<String> {
+    let known = all.filter(|e| not e.starts_with("wears ") and not e.starts_with("drops suspicious_") and e != "PlayerItemConsumeEvent")
+    var out = known.map(|e| e.replace("places several, ", "places "))
+    if wears { for e in all { if e.starts_with("wears ") { out.push(e.copy()) } } }
+    return out
+}
+
+struct Scene {
+    s: Server
+    bob: usize = 0
+}
+
+impl Scene {
+    // Bob stands before the place, as on Paper, with `held` in his hand.
+    fn begins(mut self, way: String, held: String, setup: List<String>) {
+        self.s.rig.console("way look")
+        for l in ["kill @e[type=!player]", "fill 3 -60 -6 13 -45 14 air strict", "fill 3 -61 -6 13 -61 14 grass_block strict", "clear Bob", "tp Bob 8.5 -60 4.0 0 23.5"] { self.s.rig.console(l) }
+        for l in setup { self.s.rig.console(l) }
+        if held != "air" { self.s.rig.console("item replace entity Bob weapon.mainhand with {held}") }
+        self.s.rig.tick_n(1)
+        self.s.rig.accept_pending(self.bob)
+        self.s.rig.send(self.bob, packet(ServerboundMovePlayerRot { y_rot: 0.0f32, x_rot: 23.5f32, flags: ON_GROUND }, State.Play))
+        self.s.rig.tick_n(2)
+        self.s.rig.console("way {way}")
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    // What the plugin told since, in the table's words.
+    fn told(mut self) -> List<String> {
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.starts_with("[clicked] ")).map(|l| l.trim_prefix("[clicked] ").replace("minecraft:", ""))
+        self.s.log.clear()
+        return all.map(|l| l.replace(" cancelled false", "").replace(" cancelled true", " no"))
+    }
+
+    // Plays the case `name` one way. `place` is where he clicks: x, y, z, the side, how often, and the blocks to look at in the end.
+    fn plays(mut self, name: String, way: String, place: List<String>, held: String, setup: List<String>, want: String) {
+        let what = "{way} {name}"
+        self.begins(way, held, setup)
+        let pos = BlockPos { x: i32.parse(place[0].copy())!, y: i32.parse(place[1].copy())!, z: i32.parse(place[2].copy())! }
+        let is_up = place[3] == "up"
+        let held_for = if place[4].starts_with("held") { i32.parse(place[4].trim_prefix("held").copy())! } else { 0 }
+        let clicks = if held_for > 0 { 1 } else { i32.parse(place[4].copy())! }
+        let sneaks = name.ends_with("while sneaking")
+        if sneaks {
+            self.s.rig.send(self.bob, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+            self.s.rig.tick_n(1)
+        }
+        for n in 0..clicks {
+            self.s.rig.send(self.bob, packet(ServerboundUseItemOn { hand: 0, pos: pos, direction: if is_up { 1 } else { 2 }, cursor_x: 0.5f32, cursor_y: if is_up { 1.0f32 } else { 0.75f32 }, cursor_z: if is_up { 0.5f32 } else { 0.0f32 }, inside: false, border: false, sequence: n + 1 }, State.Play))
+            self.s.rig.tick_n(3)
+        }
+        if held_for > 0 {
+            self.s.rig.tick_n(held_for - 3)
+            self.s.rig.send(self.bob, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+            // Till the sand has gone back to what it was, where he brushed to the end.
+            self.s.rig.tick_n(if held_for == 200 { 100 } else { 1 })
+        }
+        let all = self.told().map(|e| if e.starts_with("wears ") { e.trim_suffix(" no").copy() } else { e.copy() })
+        if sneaks { self.s.rig.send(self.bob, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play)) }
+        let at = " at {place[..3].join(" ")}"
+        let heard = once(all.map(|e| short(e, at)))
+        self.s.rig.console("way look")
+        self.s.rig.console("held")
+        for b in place[5..] { self.s.rig.console("there {b.replace(",", " ")}") }
+        let left = self.told().map(|l| l.trim_prefix("holds ").trim_prefix("left ").replace("0 AIR", "empty"))
+        let (came, stays) = want.split_once(" => ") ?? panic("{name}: {want}")
+        let rest = stays.replace("minecraft:", "").split(" / ")
+        let is_worn = rest[0].contains("\"damage\":") or way == "PlayerItemDamageEvent"
+        let should = if came == "nothing" { List<String>() } else { as_here(came.split("; "), is_worn) }
+        // A sapling and a mushroom take bone meal by chance, so not all of it has to come.
+        let is_right = if clicks > 1 { heard.all(|e| should.contains(e)) } else { heard == should }
+        self.s.want(is_right, "{what}: {heard}, not {should}")
+        self.s.want(left.len() == rest.len(), "{what}: {left} is left")
+        for i in 0..left.len().min(rest.len()) {
+            // How much bone meal several tries use up goes by chance, even where Paper's two runs agree.
+            if i == 0 and clicks > 1 { continue }
+            self.s.want(rest[i] == "?" or left[i] == rest[i], "{what}: {left[i]} is left, not {rest[i]}")
+        }
+        // A try that's refused uses nothing up, one that misses does.
+        if clicks > 1 and way != "look" {
+            let refused = i32.wrap(all.filter(|e| e.starts_with("feeds ") and e.ends_with(" no")).len())
+            self.s.want(left[0] == "{20 - clicks + refused} BONE_MEAL", "{what}: {left[0]} is left after {clicks} tries, {refused} of them refused")
+        }
+    }
+}
+
+// An event in the table's words: without the place he clicked, and `itself` for a block that's against itself.
+fn short(e: String, at: String) -> String {
+    var out = e.copy()
+    if let (first, rest) = e.split_once(" against ") {
+        let block = first.split(" ")[1..].join(" ")
+        if rest.starts_with("{block} over ") { out = "{first} against itself{rest[block.len()..]}" }
+    }
+    return out.replace(at, "")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Clicked.jar")
+    write(jar.copy(), plugin_jar("Clicked", listener()))!
+    let made = convert(calx, [jar], join(plugins, "clicked.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var t = Scene { s: Server.start(dir.copy()) }
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:random_tick_speed 0", "gamerule minecraft:advance_time false", "time set 6000"] { t.s.rig.console(l) }
+    t.bob = t.s.join("Bob")
+    t.s.rig.accept_pending(t.bob)
+    t.s.rig.console("gamemode survival Bob")
+
+    var played = 0
+    for case in "\n{PAPER}".split("\n# ")[1..] {
+        let lines = case.trim_end().split("\n")
+        let head = lines[0].split(" | ")
+        let setup = if head.len() > 3 { head[3].split("; ") } else { List<String>() }
+        for line in lines[1..] {
+            let (ways, want) = line.trim_start().split_once(": ") ?? panic(line.copy())
+            for way in ways.split(", ") {
+                t.plays(head[0].copy(), way.copy(), head[1].split(" "), head[2].copy(), setup, want.copy())
+                played += 1
+            }
+        }
+    }
+    println("{played} plays")
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
+
+/// From rounds 173 and 174 of Paper 26.4.1, each case as `NAME | X Y Z SIDE CLICKS LOOKED-AT... | HELD | SETUP; ...`, then by the way it was played what came
+/// and what's left in the hand and at each place. `no` is what was stopped, and `?` what goes by chance.
+const PAPER: str = ##"
+# hoe on grass | 8 -61 6 up 1 8,-61,6 | diamond_hoe
+  look: changes grass_block[snowy=false] to farmland[moisture=0]; wears DIAMOND_HOE; places farmland[moisture=0] against itself over grass_block[snowy=false] by 1 DIAMOND_HOE => 1 DIAMOND_HOE {"minecraft:damage":1} / farmland[moisture=0]
+  cancel: changes grass_block[snowy=false] to farmland[moisture=0] no => 1 DIAMOND_HOE / grass_block[snowy=false]
+  late: changes grass_block[snowy=false] to farmland[moisture=0]; wears DIAMOND_HOE; places farmland[moisture=0] against itself over grass_block[snowy=false] by 1 DIAMOND_HOE no => 1 DIAMOND_HOE / grass_block[snowy=false]
+# hoe on coarse dirt | 8 -61 6 up 1 8,-61,6 | diamond_hoe | setblock 8 -61 6 coarse_dirt
+  look: changes coarse_dirt to dirt; wears DIAMOND_HOE; places dirt against itself over coarse_dirt by 1 DIAMOND_HOE => 1 DIAMOND_HOE {"minecraft:damage":1} / dirt
+  cancel: changes coarse_dirt to dirt no => 1 DIAMOND_HOE / coarse_dirt
+  late: changes coarse_dirt to dirt; wears DIAMOND_HOE; places dirt against itself over coarse_dirt by 1 DIAMOND_HOE no => 1 DIAMOND_HOE / coarse_dirt
+# hoe on rooted dirt | 8 -61 6 up 1 8,-61,6 | diamond_hoe | setblock 8 -61 6 rooted_dirt
+  look: changes rooted_dirt to dirt; wears DIAMOND_HOE; places dirt against itself over rooted_dirt by 1 DIAMOND_HOE => 1 DIAMOND_HOE {"minecraft:damage":1} / dirt
+  cancel: changes rooted_dirt to dirt no => 1 DIAMOND_HOE / rooted_dirt
+  late: changes rooted_dirt to dirt; wears DIAMOND_HOE; places dirt against itself over rooted_dirt by 1 DIAMOND_HOE no => 1 DIAMOND_HOE / rooted_dirt
+# shovel on grass | 8 -61 6 up 1 8,-61,6 | diamond_shovel
+  look: changes grass_block[snowy=false] to dirt_path; wears DIAMOND_SHOVEL; places dirt_path against itself over grass_block[snowy=false] by 1 DIAMOND_SHOVEL => 1 DIAMOND_SHOVEL {"minecraft:damage":1} / dirt_path
+  cancel: changes grass_block[snowy=false] to dirt_path no => 1 DIAMOND_SHOVEL / grass_block[snowy=false]
+  late: changes grass_block[snowy=false] to dirt_path; wears DIAMOND_SHOVEL; places dirt_path against itself over grass_block[snowy=false] by 1 DIAMOND_SHOVEL no => 1 DIAMOND_SHOVEL / grass_block[snowy=false]
+# axe on a log | 8 -60 6 north 1 8,-60,6 | diamond_axe | setblock 8 -60 6 oak_log
+  look: changes oak_log[axis=y] to stripped_oak_log[axis=y]; wears DIAMOND_AXE; places stripped_oak_log[axis=y] against itself over oak_log[axis=y] by 1 DIAMOND_AXE => 1 DIAMOND_AXE {"minecraft:damage":1} / stripped_oak_log[axis=y]
+  cancel: changes oak_log[axis=y] to stripped_oak_log[axis=y] no => 1 DIAMOND_AXE / oak_log[axis=y]
+  late: changes oak_log[axis=y] to stripped_oak_log[axis=y]; wears DIAMOND_AXE; places stripped_oak_log[axis=y] against itself over oak_log[axis=y] by 1 DIAMOND_AXE no => 1 DIAMOND_AXE / oak_log[axis=y]
+# axe on oxidised copper | 8 -60 6 north 1 8,-60,6 | diamond_axe | setblock 8 -60 6 oxidized_copper
+  look: changes oxidized_copper to weathered_copper; wears DIAMOND_AXE; places weathered_copper against itself over oxidized_copper by 1 DIAMOND_AXE => 1 DIAMOND_AXE {"minecraft:damage":1} / weathered_copper
+  cancel: changes oxidized_copper to weathered_copper no => 1 DIAMOND_AXE / oxidized_copper
+  late: changes oxidized_copper to weathered_copper; wears DIAMOND_AXE; places weathered_copper against itself over oxidized_copper by 1 DIAMOND_AXE no => 1 DIAMOND_AXE / oxidized_copper
+# axe on waxed copper | 8 -60 6 north 1 8,-60,6 | diamond_axe | setblock 8 -60 6 waxed_copper_block
+  look: changes waxed_copper_block to copper_block; wears DIAMOND_AXE; places copper_block against itself over waxed_copper_block by 1 DIAMOND_AXE => 1 DIAMOND_AXE {"minecraft:damage":1} / copper_block
+  cancel: changes waxed_copper_block to copper_block no => 1 DIAMOND_AXE / waxed_copper_block
+  late: changes waxed_copper_block to copper_block; wears DIAMOND_AXE; places copper_block against itself over waxed_copper_block by 1 DIAMOND_AXE no => 1 DIAMOND_AXE / waxed_copper_block
+# honeycomb on copper | 8 -60 6 north 1 8,-60,6 | honeycomb 3 | setblock 8 -60 6 copper_block
+  look: changes copper_block to waxed_copper_block; places waxed_copper_block against itself over copper_block by 3 HONEYCOMB => 2 HONEYCOMB / waxed_copper_block
+  cancel: changes copper_block to waxed_copper_block no => 3 HONEYCOMB / copper_block
+  late: changes copper_block to waxed_copper_block; places waxed_copper_block against itself over copper_block by 3 HONEYCOMB no => 3 HONEYCOMB / copper_block
+# eye of ender in a frame | 8 -60 6 up 1 8,-60,6 | ender_eye 3 | setblock 8 -60 6 end_portal_frame
+  look: changes end_portal_frame[eye=false,facing=north] to end_portal_frame[eye=true,facing=north]; places end_portal_frame[eye=true,facing=north] against itself over end_portal_frame[eye=false,facing=north] by 3 ENDER_EYE => 2 ENDER_EYE / end_portal_frame[eye=true,facing=north]
+  cancel: changes end_portal_frame[eye=false,facing=north] to end_portal_frame[eye=true,facing=north] no => 3 ENDER_EYE / end_portal_frame[eye=false,facing=north]
+  late: changes end_portal_frame[eye=false,facing=north] to end_portal_frame[eye=true,facing=north]; places end_portal_frame[eye=true,facing=north] against itself over end_portal_frame[eye=false,facing=north] by 3 ENDER_EYE no => 3 ENDER_EYE / end_portal_frame[eye=false,facing=north]
+# the last of twelve eyes | 8 -60 6 up 1 8,-60,6 8,-60,7 8,-60,8 9,-60,9 | ender_eye 3 | fill 7 -60 6 9 -60 6 end_portal_frame[eye=true,facing=south]; fill 7 -60 10 9 -60 10 end_portal_frame[eye=true,facing=north]; fill 6 -60 7 6 -60 9 end_portal_frame[eye=true,facing=east]; fill 10 -60 7 10 -60 9 end_portal_frame[eye=true,facing=west]; setblock 8 -60 6 end_portal_frame[eye=false,facing=south]
+  look: changes end_portal_frame[eye=false,facing=south] to end_portal_frame[eye=true,facing=south]; places several, end_portal_frame[eye=true,facing=south] against itself over end_portal_frame[eye=false,facing=south] by 3 ENDER_EYE => 2 ENDER_EYE / end_portal_frame[eye=true,facing=south] / end_portal / end_portal / end_portal
+  cancel: changes end_portal_frame[eye=false,facing=south] to end_portal_frame[eye=true,facing=south] no => 3 ENDER_EYE / end_portal_frame[eye=false,facing=south] / air / air / air
+  late: changes end_portal_frame[eye=false,facing=south] to end_portal_frame[eye=true,facing=south]; places several, end_portal_frame[eye=true,facing=south] against itself over end_portal_frame[eye=false,facing=south] by 3 ENDER_EYE no => 3 ENDER_EYE / end_portal_frame[eye=false,facing=south] / air / air / air
+# flint and steel on the ground | 8 -61 5 up 1 8,-60,5 | flint_and_steel | setblock 8 -60 6 stone
+  look: lights air at 8 -60 5 FLINT_AND_STEEL; wears FLINT_AND_STEEL; places fire[age=0,east=false,north=false,south=false,up=false,west=false] at 8 -60 5 against grass_block[snowy=false] over air by 1 FLINT_AND_STEEL => 1 FLINT_AND_STEEL {"minecraft:damage":1} / fire[age=0,east=false,north=false,south=false,up=false,west=false]
+  cancel: lights air at 8 -60 5 FLINT_AND_STEEL no; wears FLINT_AND_STEEL => 1 FLINT_AND_STEEL / air
+  late: lights air at 8 -60 5 FLINT_AND_STEEL; wears FLINT_AND_STEEL; places fire[age=0,east=false,north=false,south=false,up=false,west=false] at 8 -60 5 against grass_block[snowy=false] over air by 1 FLINT_AND_STEEL no => 1 FLINT_AND_STEEL / air
+# fire charge on the ground | 8 -61 5 up 1 8,-60,5 | fire_charge 3 | setblock 8 -60 6 stone
+  look: lights air at 8 -60 5 FIREBALL; places fire[age=0,east=false,north=false,south=false,up=false,west=false] at 8 -60 5 against grass_block[snowy=false] over air by 3 FIRE_CHARGE => 2 FIRE_CHARGE / fire[age=0,east=false,north=false,south=false,up=false,west=false]
+  cancel: lights air at 8 -60 5 FIREBALL no => 3 FIRE_CHARGE / air
+  late: lights air at 8 -60 5 FIREBALL; places fire[age=0,east=false,north=false,south=false,up=false,west=false] at 8 -60 5 against grass_block[snowy=false] over air by 3 FIRE_CHARGE no => 3 FIRE_CHARGE / air
+# bone meal on wheat | 8 -60 6 north 1 8,-60,6 | bone_meal 20 | setblock 8 -61 6 farmland[moisture=7]; setblock 8 -60 6 wheat[age=0]
+  look: ripens; feeds wheat[age=0] => 19 BONE_MEAL / ?
+  cancel: ripens no => 19 BONE_MEAL / wheat[age=0]
+  late: ripens; feeds wheat[age=0] no => 20 BONE_MEAL / wheat[age=0]
+# bone meal on ripe wheat | 8 -60 6 north 1 8,-60,6 | bone_meal 20 | setblock 8 -61 6 farmland[moisture=7]; setblock 8 -60 6 wheat[age=7]
+  look, cancel, late: nothing => 20 BONE_MEAL / wheat[age=7]
+# bone meal on a small sapling 4 times | 8 -60 6 north 4 8,-60,6 8,-59,6 | bone_meal 20 | setblock 8 -60 6 oak_sapling[stage=0]
+  look: feeds oak_sapling[stage=0]; grows 8 -60 6; feeds oak_sapling[stage=1] => 16 BONE_MEAL / ? / ?
+  cancel, late: feeds oak_sapling[stage=0] no => ? / oak_sapling[stage=0] / air
+# bone meal on a sapling about to grow 10 times | 8 -60 6 north 10 8,-60,6 8,-59,6 | bone_meal 20 | setblock 8 -60 6 oak_sapling[stage=1]
+  look: grows 8 -60 6; feeds oak_sapling[stage=1] => ? / oak_log[axis=y] / oak_log[axis=y]
+  cancel: grows 8 -60 6 no; feeds oak_sapling[stage=1] no => 15 BONE_MEAL / oak_sapling[stage=1] / air
+  late: grows 8 -60 6; feeds oak_sapling[stage=1] no => ? / oak_sapling[stage=1] / air
+  tree: grows 8 -60 6 no; feeds oak_sapling[stage=1] no => ? / oak_sapling[stage=1] / air
+# bone meal on grass | 8 -61 6 up 1 8,-61,6 8,-60,6 | bone_meal 20
+  look: feeds grass_block[snowy=false] => 19 BONE_MEAL / grass_block[snowy=false] / tall_grass[half=lower]
+  cancel, late: feeds grass_block[snowy=false] no => 20 BONE_MEAL / grass_block[snowy=false] / air
+# bone meal on stone | 8 -60 6 north 1 8,-60,6 | bone_meal 20 | setblock 8 -60 6 stone
+  look, cancel, late: nothing => 20 BONE_MEAL / stone
+# shears on a pumpkin | 8 -60 6 north 1 8,-60,6 | shears | setblock 8 -60 6 pumpkin
+  look, late: shears [ItemStack{PUMPKIN_SEEDS x 4}]; wears SHEARS => 1 SHEARS {"minecraft:damage":1} / carved_pumpkin[facing=north]
+  cancel: shears [ItemStack{PUMPKIN_SEEDS x 4}] no => 1 SHEARS / pumpkin
+# shears on a beehive | 8 -60 6 north 1 8,-60,6 | shears | setblock 8 -60 6 beehive[honey_level=5,facing=north]
+  look, late: shears [ItemStack{HONEYCOMB x 3}]; wears SHEARS => 1 SHEARS {"minecraft:damage":1} / beehive[facing=north,honey_level=0]
+  cancel: shears [ItemStack{HONEYCOMB x 3}] no => 1 SHEARS / beehive[facing=north,honey_level=5]
+# shears on a twisting vine | 8 -60 6 north 1 8,-60,6 | shears | setblock 8 -60 6 twisting_vines[age=0]
+  look: wears SHEARS; places twisting_vines[age=25] against itself over twisting_vines[age=0] by 1 SHEARS => 1 SHEARS {"minecraft:damage":1} / twisting_vines[age=25]
+  cancel, late: wears SHEARS; places twisting_vines[age=25] against itself over twisting_vines[age=0] by 1 SHEARS no => 1 SHEARS / twisting_vines[age=0]
+# glass bottle on a beehive | 8 -60 6 north 1 8,-60,6 | glass_bottle 3 | setblock 8 -60 6 beehive[honey_level=5,facing=north]
+  look, cancel, late: nothing => 2 GLASS_BOTTLE / beehive[facing=north,honey_level=0]
+# brush on suspicious sand | 8 -60 6 north held115 8,-60,6 | brush | setblock 8 -60 6 suspicious_sand{item:{id:"minecraft:emerald",count:1}}
+  look, late: changes suspicious_sand[dusted=0] to suspicious_sand[dusted=1]; changes suspicious_sand[dusted=1] to suspicious_sand[dusted=2]; changes suspicious_sand[dusted=2] to suspicious_sand[dusted=3]; changes suspicious_sand[dusted=3] to sand; drops suspicious_sand[dusted=3] 1 items; wears BRUSH => 1 BRUSH {"minecraft:damage":1} / sand
+  cancel: changes suspicious_sand[dusted=0] to suspicious_sand[dusted=1] no => 1 BRUSH / suspicious_sand[dusted=0]
+# disc in a jukebox | 8 -60 6 north 1 8,-60,6 | music_disc_cat | setblock 8 -60 6 jukebox
+  look, cancel, late: nothing => empty / jukebox[has_record=true,playlist_mode=false]
+# glow ink on a sign | 8 -60 6 north 1 8,-60,6 | glow_ink_sac 3 | setblock 8 -60 6 oak_sign[rotation=8]{front_text:{messages:["a","","",""]}}
+  look, cancel, late: nothing => 2 GLOW_INK_SAC / oak_sign[rotation=8,waterlogged=false]
+# dye on a sign | 8 -60 6 north 1 8,-60,6 | red_dye 3 | setblock 8 -60 6 oak_sign[rotation=8]{front_text:{messages:["a","","",""]}}
+  look, cancel, late: nothing => 2 RED_DYE / oak_sign[rotation=8,waterlogged=false]
+# honeycomb on a sign | 8 -60 6 north 1 8,-60,6 | honeycomb 3 | setblock 8 -60 6 oak_sign[rotation=8]{front_text:{messages:["a","","",""]}}
+  look, cancel, late: nothing => 2 HONEYCOMB / oak_sign[rotation=8,waterlogged=false]
+# disc out of a jukebox with an empty hand | 8 -60 6 north 1 8,-60,6 | air | setblock 8 -60 6 jukebox[has_record=true]{RecordItem:{id:"minecraft:music_disc_cat",count:1}}
+  look, cancel, late: nothing => empty / jukebox[has_record=false,playlist_mode=false]
+# flower in a pot | 8 -60 6 north 1 8,-60,6 | poppy 3 | setblock 8 -60 6 flower_pot
+  look, late: pots ItemStack{POPPY x 3} true => 2 POPPY / potted_poppy
+  cancel: pots ItemStack{POPPY x 3} true no => 3 POPPY / flower_pot
+# flower out of a pot with an empty hand | 8 -60 6 north 1 8,-60,6 | air | setblock 8 -60 6 potted_poppy
+  look, late: pots ItemStack{POPPY x 1} false => 1 POPPY / flower_pot
+  cancel: pots ItemStack{POPPY x 1} false no => empty / potted_poppy
+# book on a lectern | 8 -60 6 north 1 8,-60,6 | writable_book | setblock 8 -60 6 lectern[facing=north]
+  look, late: lays ItemStack{WRITABLE_BOOK x 1} => empty / lectern[facing=north,has_book=true,powered=false]
+  cancel: lays ItemStack{WRITABLE_BOOK x 1} no => 1 WRITABLE_BOOK / lectern[facing=north,has_book=false,powered=false]
+# book in a chiseled bookshelf | 8 -60 6 north 1 8,-60,6 | book 3 | setblock 8 -60 6 chiseled_bookshelf[facing=north]
+  look, cancel, late: nothing => 2 BOOK / chiseled_bookshelf[facing=north,slot_0_occupied=false,slot_1_occupied=true,slot_2_occupied=false,slot_3_occupied=false,slot_4_occupied=false,slot_5_occupied=false]
+# item on a shelf | 8 -60 6 north 1 8,-60,6 | diamond 3 | setblock 8 -60 6 oak_shelf[facing=north]
+  look, cancel, late: nothing => empty / oak_shelf[facing=north,powered=false,side_chain=unconnected,waterlogged=false]
+# item in a decorated pot | 8 -60 6 north 1 8,-60,6 | diamond 3 | setblock 8 -60 6 decorated_pot
+  look, cancel, late: nothing => 2 DIAMOND / decorated_pot[cracked=false,facing=north,waterlogged=false]
+# glowstone in a respawn anchor | 8 -60 6 north 1 8,-60,6 | glowstone 3 | setblock 8 -60 6 respawn_anchor[charges=0]
+  look, cancel, late: nothing => 2 GLOWSTONE / respawn_anchor[charges=1]
+# water bottle on dirt | 8 -61 6 up 1 8,-61,6 | potion[potion_contents={potion:"minecraft:water"}] | setblock 8 -61 6 dirt
+  look: changes dirt to mud; places mud against itself over dirt by 1 POTION => 1 GLASS_BOTTLE / mud
+  cancel: changes dirt to mud no => 1 POTION {"minecraft:potion_contents":{potion:"minecraft:water"}} / dirt
+  late: changes dirt to mud; places mud against itself over dirt by 1 POTION no => 1 POTION {"minecraft:potion_contents":{potion:"minecraft:water"}} / dirt
+# water bottle in a cauldron | 8 -60 6 north 1 8,-60,6 | potion[potion_contents={potion:"minecraft:water"}] | setblock 8 -60 6 cauldron
+  look, late: fills 0 to 1 BOTTLE_EMPTY => 1 GLASS_BOTTLE / water_cauldron[level=1]
+  cancel: fills 0 to 1 BOTTLE_EMPTY no => 1 POTION {"minecraft:potion_contents":{potion:"minecraft:water"}} / cauldron
+# glass bottle in a cauldron | 8 -60 6 north 1 8,-60,6 | glass_bottle 3 | setblock 8 -60 6 water_cauldron[level=3]
+  look, late: fills 3 to 2 BOTTLE_FILL => 2 GLASS_BOTTLE / water_cauldron[level=2]
+  cancel: fills 3 to 2 BOTTLE_FILL no => 3 GLASS_BOTTLE / water_cauldron[level=3]
+# dyed boots in a cauldron | 8 -60 6 north 1 8,-60,6 | leather_boots[dyed_color=255] | setblock 8 -60 6 water_cauldron[level=3]
+  look, late: fills 3 to 2 ARMOR_WASH => 1 LEATHER_BOOTS / water_cauldron[level=2]
+  cancel: fills 3 to 2 ARMOR_WASH no => 1 LEATHER_BOOTS {"minecraft:dyed_color":255} / water_cauldron[level=3]
+# water bucket in a cauldron | 8 -60 6 north 1 8,-60,6 | water_bucket | setblock 8 -60 6 cauldron
+  look, late: empties WATER_BUCKET NORTH ItemStack{BUCKET x 1}; fills 0 to 3 BUCKET_EMPTY => 1 BUCKET / water_cauldron[level=3]
+  cancel, CauldronLevelChangeEvent: empties WATER_BUCKET NORTH ItemStack{BUCKET x 1}; fills 0 to 3 BUCKET_EMPTY no => 1 WATER_BUCKET / cauldron
+  PlayerBucketEmptyEvent: empties WATER_BUCKET NORTH ItemStack{BUCKET x 1} no => 1 WATER_BUCKET / cauldron
+# spawn egg on a spawner | 8 -60 6 north 1 8,-60,6 | pig_spawn_egg 3 | setblock 8 -60 6 spawner
+  look, cancel, late: nothing => 2 PIG_SPAWN_EGG / spawner
+# food on a campfire | 8 -60 6 north 1 8,-60,6 | beef 3 | setblock 8 -60 6 campfire
+  look, cancel, late: cooks ItemStack{BEEF x 3} => 2 BEEF / campfire[facing=north,lit=true,signal_fire=false,waterlogged=false]
+# a second candle | 8 -60 6 north 1 8,-60,6 | candle 3 | setblock 8 -60 6 candle
+  look: fits CANDLE true; places candle[candles=2,lit=false,waterlogged=false] against itself over candle[candles=1,lit=false,waterlogged=false] by 3 CANDLE => 2 CANDLE / candle[candles=2,lit=false,waterlogged=false]
+  cancel, late: fits CANDLE true; places candle[candles=2,lit=false,waterlogged=false] against itself over candle[candles=1,lit=false,waterlogged=false] by 3 CANDLE no => 3 CANDLE / candle[candles=1,lit=false,waterlogged=false]
+# a second slab | 8 -60 6 up 1 8,-60,6 | oak_slab 3 | setblock 8 -60 6 oak_slab
+  look: fits OAK_SLAB true; places oak_slab[type=double,waterlogged=false] against itself over oak_slab[type=bottom,waterlogged=false] by 3 OAK_SLAB => 2 OAK_SLAB / oak_slab[type=double,waterlogged=false]
+  cancel, late: fits OAK_SLAB true; places oak_slab[type=double,waterlogged=false] against itself over oak_slab[type=bottom,waterlogged=false] by 3 OAK_SLAB no => 3 OAK_SLAB / oak_slab[type=bottom,waterlogged=false]
+# axe on a copper golem statue | 8 -60 6 north 1 8,-60,6 | diamond_axe | setblock 8 -60 6 oxidized_copper_golem_statue
+  look: changes oxidized_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false] to weathered_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false]; wears DIAMOND_AXE; places weathered_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false] against itself over oxidized_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false] by 1 DIAMOND_AXE => 1 DIAMOND_AXE {"minecraft:damage":1} / weathered_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false]
+  cancel: changes oxidized_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false] to weathered_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false] no => 1 DIAMOND_AXE / oxidized_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false]
+  late: changes oxidized_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false] to weathered_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false]; wears DIAMOND_AXE; places weathered_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false] against itself over oxidized_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false] by 1 DIAMOND_AXE no => 1 DIAMOND_AXE / oxidized_copper_golem_statue[copper_golem_pose=standing,facing=north,waterlogged=false]
+# honeycomb on a copper door | 8 -60 6 north 1 8,-60,6 8,-59,6 | honeycomb 3 | setblock 8 -60 6 copper_door[half=lower]; setblock 8 -59 6 copper_door[half=upper]
+  look, cancel, late: nothing => 3 HONEYCOMB / copper_door[facing=north,half=lower,hinge=left,open=true,powered=false] / copper_door[facing=north,half=upper,hinge=left,open=true,powered=false]
+# bone meal on a flower | 8 -60 6 north 1 8,-60,6 | bone_meal 20 | setblock 8 -60 6 rose_bush[half=lower]; setblock 8 -59 6 rose_bush[half=upper]
+  look, cancel, late: nothing => 19 BONE_MEAL / rose_bush[half=lower]
+# bone meal on moss | 8 -61 6 up 1 8,-61,6 8,-60,6 | bone_meal 20 | setblock 8 -61 6 moss_block
+  look: feeds moss_block => 19 BONE_MEAL / moss_block / ?
+  cancel, late: feeds moss_block no => 20 BONE_MEAL / moss_block / air
+# bone meal on a mushroom 10 times | 8 -60 6 north 10 8,-60,6 | bone_meal 20 | setblock 8 -61 6 podzol; setblock 8 -60 6 red_mushroom
+  look: grows 8 -60 6; feeds red_mushroom => 17 BONE_MEAL / mushroom_stem[down=false,east=true,north=true,south=true,up=false,west=true]
+  cancel: grows 8 -60 6 no; feeds red_mushroom no => ? / red_mushroom
+  late: grows 8 -60 6; feeds red_mushroom no => ? / red_mushroom
+# flint and steel in an obsidian frame | 8 -60 6 up 1 8,-59,6 9,-57,6 | flint_and_steel | fill 7 -60 6 10 -56 6 obsidian; fill 8 -59 6 9 -57 6 air
+  look: lights air at 8 -59 6 FLINT_AND_STEEL; wears FLINT_AND_STEEL; places fire[age=0,east=false,north=false,south=false,up=false,west=false] at 8 -59 6 against obsidian over air by 1 FLINT_AND_STEEL; opens FIRE => 1 FLINT_AND_STEEL {"minecraft:damage":1} / nether_portal[axis=x] / nether_portal[axis=x]
+  cancel: lights air at 8 -59 6 FLINT_AND_STEEL no; wears FLINT_AND_STEEL => 1 FLINT_AND_STEEL / air / air
+  late: lights air at 8 -59 6 FLINT_AND_STEEL; wears FLINT_AND_STEEL; places fire[age=0,east=false,north=false,south=false,up=false,west=false] at 8 -59 6 against obsidian over air by 1 FLINT_AND_STEEL no => 1 FLINT_AND_STEEL / air / air
+# lava bucket in a cauldron | 8 -60 6 north 1 8,-60,6 | lava_bucket | setblock 8 -60 6 cauldron
+  look: empties LAVA_BUCKET NORTH ItemStack{BUCKET x 1}; fills 0 to 3 BUCKET_EMPTY => 1 BUCKET / lava_cauldron
+  PlayerBucketEmptyEvent: empties LAVA_BUCKET NORTH ItemStack{BUCKET x 1} no => 1 LAVA_BUCKET / cauldron
+  CauldronLevelChangeEvent: empties LAVA_BUCKET NORTH ItemStack{BUCKET x 1}; fills 0 to 3 BUCKET_EMPTY no => 1 LAVA_BUCKET / cauldron
+# powder snow bucket in a cauldron | 8 -60 6 north 1 8,-60,6 | powder_snow_bucket | setblock 8 -60 6 cauldron
+  look: empties POWDER_SNOW_BUCKET NORTH ItemStack{BUCKET x 1}; fills 0 to 3 BUCKET_EMPTY => 1 BUCKET / powder_snow_cauldron[level=3]
+  PlayerBucketEmptyEvent: empties POWDER_SNOW_BUCKET NORTH ItemStack{BUCKET x 1} no; fits POWDER_SNOW true; places powder_snow at 8 -60 5 against itself over air by 1 POWDER_SNOW_BUCKET => 1 BUCKET / cauldron
+  CauldronLevelChangeEvent: empties POWDER_SNOW_BUCKET NORTH ItemStack{BUCKET x 1}; fills 0 to 3 BUCKET_EMPTY no => 1 POWDER_SNOW_BUCKET / cauldron
+# bucket at a water cauldron | 8 -60 6 north 1 8,-60,6 | bucket | setblock 8 -60 6 water_cauldron[level=3]
+  look: draws BUCKET NORTH ItemStack{WATER_BUCKET x 1}; fills 3 to 0 BUCKET_FILL => 1 WATER_BUCKET / cauldron
+  PlayerBucketFillEvent: draws BUCKET NORTH ItemStack{WATER_BUCKET x 1} no => 1 BUCKET / water_cauldron[level=3]
+  CauldronLevelChangeEvent: draws BUCKET NORTH ItemStack{WATER_BUCKET x 1}; fills 3 to 0 BUCKET_FILL no => 1 BUCKET / water_cauldron[level=3]
+# bucket at a lava cauldron | 8 -60 6 north 1 8,-60,6 | bucket | setblock 8 -60 6 lava_cauldron
+  look: draws BUCKET NORTH ItemStack{LAVA_BUCKET x 1}; fills 3 to 0 BUCKET_FILL => 1 LAVA_BUCKET / cauldron
+  PlayerBucketFillEvent: draws BUCKET NORTH ItemStack{LAVA_BUCKET x 1} no => 1 BUCKET / lava_cauldron
+  CauldronLevelChangeEvent: draws BUCKET NORTH ItemStack{LAVA_BUCKET x 1}; fills 3 to 0 BUCKET_FILL no => 1 BUCKET / lava_cauldron
+# bucket at a powder snow cauldron | 8 -60 6 north 1 8,-60,6 | bucket | setblock 8 -60 6 powder_snow_cauldron[level=3]
+  look: draws BUCKET NORTH ItemStack{POWDER_SNOW_BUCKET x 1}; fills 3 to 0 BUCKET_FILL => 1 POWDER_SNOW_BUCKET / cauldron
+  PlayerBucketFillEvent: draws BUCKET NORTH ItemStack{POWDER_SNOW_BUCKET x 1} no => 1 BUCKET / powder_snow_cauldron[level=3]
+  CauldronLevelChangeEvent: draws BUCKET NORTH ItemStack{POWDER_SNOW_BUCKET x 1}; fills 3 to 0 BUCKET_FILL no => 1 BUCKET / powder_snow_cauldron[level=3]
+# three buckets at a water cauldron | 8 -60 6 north 1 8,-60,6 | bucket 3 | setblock 8 -60 6 water_cauldron[level=3]
+  look: draws BUCKET NORTH ItemStack{WATER_BUCKET x 1}; fills 3 to 0 BUCKET_FILL => 2 BUCKET / cauldron
+  PlayerBucketFillEvent: draws BUCKET NORTH ItemStack{WATER_BUCKET x 1} no => 3 BUCKET / water_cauldron[level=3]
+  CauldronLevelChangeEvent: draws BUCKET NORTH ItemStack{WATER_BUCKET x 1}; fills 3 to 0 BUCKET_FILL no => 3 BUCKET / water_cauldron[level=3]
+# brush on suspicious sand to the end | 8 -60 6 north held200 8,-60,6 | brush | setblock 8 -60 6 suspicious_sand{item:{id:"minecraft:emerald",count:1}}
+  look: changes suspicious_sand[dusted=0] to suspicious_sand[dusted=1]; changes suspicious_sand[dusted=1] to suspicious_sand[dusted=2]; changes suspicious_sand[dusted=2] to suspicious_sand[dusted=3]; changes suspicious_sand[dusted=3] to sand; drops suspicious_sand[dusted=3] 1 items; wears BRUSH; PlayerItemConsumeEvent => 1 BRUSH {"minecraft:damage":1} / sand
+  last: changes suspicious_sand[dusted=0] to suspicious_sand[dusted=1]; changes suspicious_sand[dusted=1] to suspicious_sand[dusted=2]; changes suspicious_sand[dusted=2] to suspicious_sand[dusted=3]; changes suspicious_sand[dusted=3] to sand no; PlayerItemConsumeEvent => 1 BRUSH / suspicious_sand[dusted=0]
+  once: changes suspicious_sand[dusted=0] to suspicious_sand[dusted=1]; changes suspicious_sand[dusted=1] to suspicious_sand[dusted=2]; changes suspicious_sand[dusted=2] to suspicious_sand[dusted=3]; changes suspicious_sand[dusted=3] to sand no; changes suspicious_sand[dusted=3] to sand; drops suspicious_sand[dusted=3] 1 items; wears BRUSH; PlayerItemConsumeEvent => 1 BRUSH {"minecraft:damage":1} / sand
+# honeycomb on a copper door while sneaking | 8 -60 6 north 1 8,-60,6 8,-59,6 | honeycomb 3 | setblock 8 -60 6 copper_door[half=lower,facing=north] strict; setblock 8 -59 6 copper_door[half=upper,facing=north] strict
+  look: changes copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] to waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false]; places waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] against itself over copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] by 3 HONEYCOMB => 2 HONEYCOMB / waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] / waxed_copper_door[facing=north,half=upper,hinge=left,open=false,powered=false]
+  EntityChangeBlockEvent: changes copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] to waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] no => 3 HONEYCOMB / copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] / copper_door[facing=north,half=upper,hinge=left,open=false,powered=false]
+  BlockPlaceEvent: changes copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] to waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false]; places waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] against itself over copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] by 3 HONEYCOMB no => 3 HONEYCOMB / copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] / copper_door[facing=north,half=upper,hinge=left,open=false,powered=false]
+# axe on a waxed copper door while sneaking | 8 -60 6 north 1 8,-60,6 8,-59,6 | diamond_axe | setblock 8 -60 6 waxed_copper_door[half=lower,facing=north] strict; setblock 8 -59 6 waxed_copper_door[half=upper,facing=north] strict
+  look: changes waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] to copper_door[facing=north,half=lower,hinge=left,open=false,powered=false]; wears DIAMOND_AXE; places copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] against itself over waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] by 1 DIAMOND_AXE => 1 DIAMOND_AXE {"minecraft:damage":1} / copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] / copper_door[facing=north,half=upper,hinge=left,open=false,powered=false]
+  EntityChangeBlockEvent: changes waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] to copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] no => 1 DIAMOND_AXE / waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] / waxed_copper_door[facing=north,half=upper,hinge=left,open=false,powered=false]
+  PlayerItemDamageEvent: changes waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] to copper_door[facing=north,half=lower,hinge=left,open=false,powered=false]; wears DIAMOND_AXE; places copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] against itself over waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] by 1 DIAMOND_AXE => 1 DIAMOND_AXE / copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] / copper_door[facing=north,half=upper,hinge=left,open=false,powered=false]
+  BlockPlaceEvent: changes waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] to copper_door[facing=north,half=lower,hinge=left,open=false,powered=false]; wears DIAMOND_AXE; places copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] against itself over waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] by 1 DIAMOND_AXE no => 1 DIAMOND_AXE / waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] / waxed_copper_door[facing=north,half=upper,hinge=left,open=false,powered=false]
+"##

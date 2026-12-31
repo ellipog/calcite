@@ -576,7 +576,7 @@ import world.precipitation.{Precipitation}
 import world.random_ticks.{BlockRandom, RandomTicks}
 import worldgen.temperature.{Temperatures}
 import worldgen.providers.{GenContext, IntProvider}
-import worldgen.facts.{BlockSet, DOWN, EMPTY_FLUID, Facts, LAVA_FLUID, NORTH, SOUTH, UP, WATER_FLUID, direction_name, direction_named, opposite, step_x, step_y, step_z}
+import worldgen.facts.{BlockSet, DOWN, EMPTY_FLUID, EXP_XP_RANGE, EXP_XP_SPECIAL, Facts, LAVA_FLUID, NORTH, SOUTH, UP, WATER_FLUID, direction_name, direction_named, opposite, step_x, step_y, step_z}
 import worldgen.end.{Spike, fight_gateway_at, level_spikes, spike_blocks, spike_tops}
 import worldgen.interval.{Thrown}
 import worldgen.locate.{BiomeAsk, BiomeSteps, Nearest, Reach, Wanted as Sought}
@@ -616,7 +616,7 @@ import world.block_entity_ticks.{BEEHIVE_TICKER, HeartState, heart_signal, EMERG
 import world.beds.{BedRule, NEVER}
 import world.beds.{ALWAYS as BED_ALWAYS, WHEN_DARK as BED_WHEN_DARK}
 import world.dismount.{anchor_stand_up_position, stand_up_position}
-import world.end_portal.{fill_frame}
+import world.end_portal.{FRAME_FILLED, fill_frame}
 import world.golem_building.{COPPER_GOLEM_BUILT, IRON_GOLEM_BUILT, check_wither_spawn}
 import world.navigation.{NavWay}
 import world.traits.{doubles_said, set_body_trait, set_mob_trait, trait_is_entity}
@@ -2142,6 +2142,9 @@ fn mining_radius_uses_the_original_block_center() {
 }
 
 struct MiningAttempt {
+    // Whether a plugin has let what the player holds break it though it can't, and whether a debug stick has done its own work (CAL-2839).
+    is_freed: bool = false
+    has_picked: bool = false
     origin: i64 = 0
     // How far from the direct break it may be past the player's own reach, 0 for not at all.
     origin_radius: i32 = 0
@@ -2423,9 +2426,38 @@ fn break_snapshot(f: Facts, pos: BlockPos, state: u32, before: own Tag?, op: i64
     return record
 }
 
+// What dropped from a block that a plugin had a player break in its call, held back till the plugin's listeners have heard of it (CAL-2839). `from`
+// is where the break's own begin in the level's queue. So is the wear of the tool, before its enchantments, where the plugin `wears` it: 0 where it
+// takes none or has taken it.
+struct HeldBreak {
+    number: i32
+    plugin: String
+    player: u64
+    world: u64
+    pos: BlockPos
+    from: usize
+    drops: List<Dropped> = List<Dropped>()
+    wears: bool = false
+    wear: i32 = 0
+    // Whether its drops have fallen, and only its wear is held.
+    has_fallen: bool = false
+}
+
 struct BreakRewards {
     items: List<Tag> = []
     xp: i32 = 0
+}
+
+// The randoms of a break whose plugins may have a player break another block at once, within its event (CAL-2839): first as its trial left them,
+// where those within go on from, so none repeats what it drew. Once one `has_begun` they're as the trial found them, and the break itself goes
+// from there, so what drops is what its event was told of.
+struct BreaksWithin {
+    dim: usize
+    // What's to break, with what the player held as it was tried out.
+    target: BreakTarget
+    random: TapedRandom? = none
+    sequences: Sequences? = none
+    has_begun: bool = false
 }
 
 struct BreakEdits {
@@ -2446,6 +2478,9 @@ struct Projected {
     refused: bool = false
     // What stopped its dry run, so the break can't be cancelled.
     stop: DryStop? = none
+    // The level's random and the server's random sequences as it left them.
+    random: TapedRandom? = none
+    sequences: Sequences? = none
 }
 
 // How many ticks go by before what isn't done while the world is saved past the rescue journal is asked
@@ -2596,6 +2631,29 @@ fn break_rewards(level: Level, from: usize, items: ItemCodecs?) -> BreakRewards?
         }
     }
     return some(rewards)
+}
+
+// What a plugin's listeners made of a break, of the fields in `m`, or none where they left it as it was.
+fn left_of(m: JavaHashMap<String, Tag>) -> EventOutcome? {
+    var left = EventOutcome { fields: some(m.copy()) }
+    for name in ["drops", "drop_data", "xp"] { if m.contains(name) { left.touched.push(String(name)) } }
+    return if left.touched.is_empty() { none } else { some(left) }
+}
+
+// The stacks of `drops` that become items, in their order, as `break_rewards` has them.
+fn held_stacks(drops: List<Dropped>, items: ItemCodecs?) -> List<Tag> {
+    var out = List<Tag>()
+    for drop in drops {
+        match drop {
+            Dropped.Item(_, _, _, t) => { if spawns_item(t, items) { out.push(t.copy()) } },
+            Dropped.Fresh(_, _, _, t) => out.push(t.copy()),
+            Dropped.Lasting(_, _, _, t) => out.push(t.copy()),
+            Dropped.Spilled(_, _, _, t, _, _, _) => out.push(t.copy()),
+            Dropped.Popped(_, _, _, t, _, _, _) => out.push(t.copy()),
+            _ => {},
+        }
+    }
+    return out
 }
 
 // What plugins left a player who died of what they had, for their respawn (CAL-2835): their experience as it
@@ -5713,6 +5771,13 @@ impl LentLive for NowWorld {
         let is_queued = network.value.queued_turn(plugin, number)
         unsafe { _ = network.into_ptr() }
         return is_queued
+    }
+
+    fn let_fall(self, plugin: String) {
+        let cell: [u64; 1] = [self.at]
+        var network = unsafe { cell.as_ptr().cast<*Network>().read().to_box() }
+        network.value.let_fall(some(plugin.copy()))
+        unsafe { _ = network.into_ptr() }
     }
 
     fn check(self, ask: LiveCommand) -> LiveRun? {
@@ -14303,6 +14368,8 @@ enum PlayerTask {
     Joined
     /// To write on the sign at x, y and z of their world, its front or its back.
     Sign(i32, i32, i32, bool)
+    /// To have the tool they mined with wear so much, or what the plugin's own listeners left of the second number (CAL-2839).
+    Wear(i32, i32, String?)
 }
 
 // A command as it's read: the command, or why there's none.
@@ -16681,6 +16748,23 @@ pub struct Network {
     turns_from: i32 = -1
     dropped_by: i32 = -1
     struck_by: i32 = -1
+    // What the plugins made for Paper made of the break that goes on, where they were asked before the others (CAL-2839).
+    papers_left: EventOutcome? = none
+    // The break that goes on, where its plugin hears of what drops before it does, and those whose plugins haven't said yet what's left of it
+    // (CAL-2839). What's in there is in no level's queue.
+    holding: HeldBreak? = none
+    held_breaks: List<HeldBreak> = List<HeldBreak>()
+    // Whether a player's break of a block is half done.
+    is_breaking: bool = false
+    // Set while the event of a break runs that lets its plugins have a player break others in it.
+    within: BreaksWithin? = none
+    // The plugin that had a player break the block that breaks now, whose listeners have heard of that in its call and hear of the drops only now.
+    break_owner: String? = none
+    // And what those listeners made of the break, the fields of `block_break` they changed.
+    owner_left: EventOutcome? = none
+    last_held: i32 = 0
+    // Whether a plugin's call waits for the answer of the act that's done now.
+    answers_now: bool = false
     place_refused: bool = false
     turn_refused: bool = false
     // Who throws what's added next, and whether plugins kept that from flying or from using one up; and
@@ -27431,6 +27515,12 @@ impl Network {
     /// (D446). A stop that came in the tick stops the server once it's done (D432).
     pub fn tick(mut self, now: u64, budget: (Instant, u64)? = none) {
         self.profiler.start_tick(now)
+        // No plugin's call runs now, so nothing's held any more, even where one ended in a way that nobody foresaw.
+        if let h = self.holding.take() {
+            self.falls(h)
+            self.wears_after(h)
+        }
+        self.let_fall(none)
         let cutoff = if self.link.replaying() { 0u64 } else if let d = self.driver.value {
             if d.host.plugins.is_empty() { 0u64 } else if let (origin, deadline) = budget {
                 let period = self.tick_nanos()
@@ -52622,9 +52712,27 @@ impl Network {
         _ = self.audit_record(con, d, EVENT_BLOCK_BREAK_COMMITTED, operation, record)
     }
 
-    fn break_event(mut self, event: u32, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String> = [], op: i64 = 0, origin: i64 = 0) -> EventOutcome {
+    // `block_break` for everybody who's to hear of it, and then, where a plugin had the player break it and its own listeners heard of that in its
+    // call, for that plugin, `told`, about what's left to drop.
+    fn ask_break(mut self, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String>) -> EventOutcome {
+        let first = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, rewards, cancellable, fixed.copy())
+        let owner = self.break_owner.copy() else return first
+        let at = self.plugin_at(owner) else return first
+        // Nor does it hear of the drops where it has none come.
+        if first.cancelled or (if let o = self.owner_left { o.changed("drops") } else { false }) { return first }
+        let was = self.papers_left.take()
+        self.papers_left = some(first)
+        let second = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, rewards, cancellable, fixed.copy(), told: some(at))
+        self.papers_left = was
+        return second
+    }
+
+    // With `papers` it's only for the plugins made for Paper: `refused`, cancelled to begin with, or one that `stays` in any case. Once they have
+    // been asked, it's only for the others, and gives what both made of it.
+    fn break_event(mut self, event: u32, con: mut Connection, x: i32, y: i32, z: i32, state: u32, rewards: BreakRewards, cancellable: bool, fixed: List<String> = [], op: i64 = 0, origin: i64 = 0, papers: bool = false, refused: bool = false, stays: bool = false, told: usize? = none) -> EventOutcome {
         let lent = self.lend_player(con)
-        if not lent { return EventOutcome { cancelled: event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK } }
+        if not lent { return EventOutcome { cancelled: refused or event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK } }
+        let before = if event == EVENT_BLOCK_BREAK and not papers { self.papers_left.copy() } else { none }
         let slots = self.by_joining()
         var joined = List<usize>()
         // Nearly every event reads only the acting player, if anyone. Build the full online
@@ -52643,7 +52751,7 @@ impl Network {
         let draws = self.lend_draws()
         var drawn: EntityDraws? = none
         self.lend_players()
-        var outcome = EventOutcome { cancelled: event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK }
+        var outcome = EventOutcome { cancelled: refused or event == EVENT_PLAYER_BREAK_CHECK, check_failed: event == EVENT_PLAYER_BREAK_CHECK }
         if let d = mut self.driver.value {
             for p in directory.value {
                 if p.info.player != plugin_player(con) { continue }
@@ -52655,6 +52763,10 @@ impl Network {
                 if event == EVENT_BLOCK_BREAK {
                     fields.insert(String("drops"), Tag.List(rewards.items.copy()))
                     fields.insert(String("xp"), Tag.Int(rewards.xp))
+                    if let o = self.owner_left { for name in ["drops", "xp"] { if let tag = o.field(name) { if o.changed(name) { fields.insert(String(name), tag) } } } }
+                    if let b = before { for name in ["drops", "xp"] { if let tag = b.field(name) { if b.changed(name) { fields.insert(String(name), tag) } } } }
+                    if stays { fields.insert(String("stays"), Tag.Byte(1)) }
+                    if told != none { fields.insert(String("told"), Tag.Byte(1)) }
                 } else {
                     fields.insert(String("world"), Tag.Long(i64.wrap(world_handle)))
                     fields.insert(String("op"), Tag.Long(op))
@@ -52679,7 +52791,9 @@ impl Network {
                 d.host.bindings.region_world = p.info.world
                 d.host.client = p.info.player
                 if event == EVENT_BLOCK_BREAK {
-                    outcome = d.host.dispatch_break(fields, cancellable, fixed.copy())
+                    if papers or (before != none and told == none) { d.host.among = some((event, papers)) }
+                    outcome = d.host.dispatch_break(fields, cancellable, fixed.copy(), refused, told)
+                    d.host.among = none
                 } else if let ok(input) = frame_event(fields) {
                     d.host.bindings.secondary_break = origin != 0
                     outcome = d.host.dispatch_fields(event, SCOPE_REGION, input)
@@ -52712,6 +52826,8 @@ impl Network {
             if self.follows_paper() { self.apply_inventory_changes() }
         }
         self.take_lent(mut con, lent)
+        if let b = before { outcome.after(b) }
+        if event == EVENT_BLOCK_BREAK { if let o = self.owner_left { outcome.after(o) } }
         return outcome
     }
 
@@ -59606,7 +59722,10 @@ impl Network {
             }
             let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: act.plugin.copy() })
             let is_kept = match who { some(Picked.Entity(_, id)) => self.entity_guarded(d, id), _ => false }
+            let answered = self.answers_now
+            self.answers_now = true
             answer = if is_kept { LiveAnswer.Refused(STATUS_DENIED, "a guard keeps it as it is") } else { self.plugin_act(who, d, act.what, act.with, act.plugin) }
+            self.answers_now = answered
             self.levels[d].end_cause(was)
         }
         self.loading_for_plugin = false
@@ -62230,13 +62349,51 @@ impl Network {
             "break_block" => {
                 let (x, y, z) = block_field(m, "pos")
                 var is_cancelled = false
+                if self.answers_now { self.begin_within() }
                 if int_or(m, "told", 0) != 0 { self.unheard_by(EVENT_BLOCK_BREAK, plugin) }
-                let broke = self.destroy_block(mut con, x, y, z, mut is_cancelled)
+                // With `holds` the plugin's own listeners hear of what drops before it falls, where it can be told so in its call.
+                let d = con.player.dim
+                // `drops` and `xp` are what they made of the break itself.
+                let holds = int_or(m, "holds", 0) != 0
+                let wears = int_or(m, "wears", 0) != 0
+                let left = left_of(m)
+                if not self.answers_now {
+                    if holds { self.break_owner = some(plugin.copy()) }
+                    self.owner_left = left.copy()
+                } else if holds or wears or left != none {
+                    self.last_held = self.last_held.wrapping_add(1).max(1)
+                    self.holding = some(HeldBreak { number: self.last_held, plugin: plugin.copy(), player: plugin_player(con), wears: wears, world: self.plugin_world_handle(d), pos: BlockPos { x: x, y: y, z: z }, from: self.levels[d].dropped.len() })
+                }
+                let broke = self.destroy_block(mut con, x, y, z, mut is_cancelled, is_freed: int_or(m, "freed", 0) != 0)
                 self.heard_by_all()
+                self.break_owner = none
+                self.owner_left = none
                 var out = JavaHashMap<String, Tag>()
                 out.insert(String("broke"), Tag.Byte(if broke { 1 } else { 0 }))
+                self.hold_dropped()
+                if let done = self.holding.take() {
+                    var h = done
+                    if broke and left != none {
+                        // It holds from here on, whatever comes of the call.
+                        let from = self.levels[d].dropped.len()
+                        self.falls_as_left(h, m)
+                        h.drops = self.levels[d].hold_rewards(from)
+                    }
+                    if not (broke and holds) {
+                        self.falls(h)
+                        h.drops = []
+                    }
+                    if broke and holds { out.insert(String("drops"), Tag.List(held_stacks(h.drops, self.items))) }
+                    if h.wear > 0 { out.insert(String("wear"), Tag.Int(h.wear)) }
+                    if (broke and holds) or h.wear > 0 {
+                        out.insert(String("held"), Tag.Int(h.number))
+                        self.held_breaks.push(h)
+                    }
+                }
                 answer = LiveAnswer.Done(Tag.Compound(out))
             },
+            "drop_held" => answer = self.drop_left(m, plugin),
+            "wear_held" => answer = self.wear_left(mut con, m, plugin),
             // How far they're sent chunks, up to the server's own distance, which 0 goes back to.
             "view_distance" => {
                 let n = int_or(m, "chunks", 0)
@@ -62861,6 +63018,104 @@ impl Network {
             ok(none) => {},
             err(e) => self.logs.push(Entry.warn("Failed to load what {id.to_string()} has saved: {e}")),
         }
+        return LiveAnswer.Done(Tag.Compound(out))
+    }
+
+    // How much experience the block of `state` at `pos` gives as the player breaks it: what a trial of the very break gives, as a hit has it for its
+    // event. None where that can't be tried out.
+    fn tried_experience(mut self, con: Connection, d: usize, shared: Shared<Env>, pos: BlockPos, state: u32) -> i32? {
+        let target = self.target_by_hand(d, shared.value.facts, pos, state, con.player.inventory.selected(con.player.selected))
+        let Projected { rewards: projected, staged: staged, .. } = self.dry_run(con, pos.x, pos.z, DryTask.Break(target, shared.copy()))
+        self.end_mined(d, staged, false)
+        let rewards = projected else return none
+        return some(rewards.xp)
+    }
+
+    // The block of `state` at `pos` as a player breaks it with `held` in hand.
+    fn target_by_hand(self, d: usize, f: Facts, pos: BlockPos, state: u32, held: Tag?) -> BreakTarget {
+        var correct = false
+        if let items = self.items {
+            let (dug, needs) = f.dug_as(f.block(self.levels[d].counted_at(f, state, pos.x, pos.y, pos.z)))
+            correct = has_correct_tool(held, dug, items, needs)
+        }
+        return BreakTarget { pos: pos, state: state, correct: correct, held: held.copy() }
+    }
+
+    // The break that `within` is about with `hand` in the player's hand, and what it gives then, drawn as its first trial drew it. None where that's
+    // what they held then, however worn, or where it can't be tried out. On Paper too the block drops by the hand its event leaves: with none where
+    // breaks within used the tool up (round 166), or by what a listener put there (round 169).
+    fn tried_again(mut self, con: Connection, shared: Shared<Env>, hand: Tag?) -> (BreakTarget, BreakRewards)? {
+        var w = self.within.take() else return none
+        var out: (BreakTarget, BreakRewards)? = none
+        let d = con.player.dim
+        let is_same = hand == w.target.held or (if let was = w.target.held { self.same_weapon(hand, was) } else { false })
+        if d == w.dim and not is_same {
+            let Env { facts: f, .. } = shared.value
+            let pos = w.target.pos
+            if self.block_at(d, f, pos.x, pos.y, pos.z) == some(w.target.state) {
+                var target = self.target_by_hand(d, f, pos, w.target.state, hand)
+                target.operation = w.target.operation
+                target.origin = w.target.origin
+                // Till another breaks within, the level's randoms are as the first trial found them.
+                if w.has_begun { self.turn_randoms(mut w) }
+                let Projected { rewards: projected, staged: staged, .. } = self.dry_run(con, pos.x, pos.z, DryTask.Break(target.copy(), shared.copy()))
+                self.end_mined(d, staged, false)
+                if w.has_begun { self.turn_randoms(mut w) }
+                if let rewards = projected { out = some((target, rewards)) }
+            }
+        }
+        self.within = some(w)
+        return out
+    }
+
+    // What the player `con` holds once what plugins put in their slots is there: `puts`, by the call that asks, or by those before it. The last one counts.
+    fn hand_after(self, con: Connection, puts: List<Tag>) -> Tag? {
+        let selected = u32.wrap(con.player.selected)
+        var hand = con.player.inventory.selected(con.player.selected)
+        if not self.follows_paper() { return hand }
+        let who = plugin_player(con)
+        if let d = self.driver.value {
+            for change in d.host.inventory_changes { if change.player == who and change.slot == selected { hand = change.stack.copy() } }
+        }
+        for put in puts {
+            let Tag.Compound(m) = put else continue
+            if int_or(m, "slot", -1) == con.player.selected { hand = m.find("stack")?.copy() }
+        }
+        return hand
+    }
+
+    // What would keep the player in `slot` from breaking the block at `at`: what they hold in creative mode, `refused`, that only game masters may,
+    // `stays`, or the mode they're in, `barred`. Where `tries` and nothing does, a trial says how much experience it gives, `xp`, if it can give any
+    // and no step of the server's is half done. Where it `drops` it says what the very break that's told of gives by now, `drops`, as `tried_again` has
+    // it, by what's in the player's hand after `puts`, `hand_after`.
+    fn break_look(mut self, slot: usize, at: (i32, i32, i32), tries: bool, drops: bool, puts: List<Tag>) -> LiveAnswer {
+        let can_try = not self.loading_for_plugin and self.dry == none and self.pass_allowed() and not self.connections.any(|c| if let bx = c { bx.value == none } else { false })
+        let is_ready = tries and can_try and (not self.is_breaking or self.lets_break_within())
+        let con = self.take_conn(slot) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
+        let (x, y, z) = at
+        let d = con.player.dim
+        var out = JavaHashMap<String, Tag>()
+        if let shared = self.levels[d].shared_env() {
+            let Env { facts: f, .. } = shared.value
+            if let state = self.block_at(d, f, x, y, z) {
+                let held = con.player.inventory.selected(con.player.selected)
+                var refused = stack_item(held.copy()) == "minecraft:debug_stick"
+                if let items = self.items { refused = refused or not can_destroy(held, items, con.player.abilities.instabuild) }
+                if refused and con.player.abilities.instabuild { out.insert(String("refused"), Tag.Byte(1)) }
+                if self.stays_for(con, f, state) { out.insert(String("stays"), Tag.Byte(1)) }
+                if self.restricted(con, f, state, x, y, z) { out.insert(String("barred"), Tag.Byte(1)) }
+                if is_ready and out.is_empty() and f.exp_flags(f.block(state)) & (EXP_XP_RANGE | EXP_XP_SPECIAL) != 0 {
+                    self.begin_within()
+                    if let xp = self.tried_experience(con, d, shared, BlockPos { x: x, y: y, z: z }, state) { out.insert(String("xp"), Tag.Int(xp)) }
+                }
+                let is_it = if let w = self.within { let its = w.target.pos; (its.x, its.y, its.z) == at } else { false }
+                if drops and can_try and is_it {
+                    let hand = self.hand_after(con, puts)
+                    if let (_, gives) = self.tried_again(con, shared, hand) { out.insert(String("drops"), Tag.List(gives.items)) }
+                }
+            }
+        }
+        self.put_conn(slot, con)
         return LiveAnswer.Done(Tag.Compound(out))
     }
 
@@ -63771,6 +64026,7 @@ impl Network {
             let is_heard = self.hooks.has(EVENT_EXPLOSION) or self.hooks.has(EVENT_EXPLOSION_BLOCKS) or self.hooks.has(EVENT_ENTITY_DAMAGE)
             return LiveAnswer.Done(Tag.Byte(if is_heard { 1 } else { 0 }))
         }
+        if what == "get_within" { return LiveAnswer.Done(Tag.Byte(if self.lets_break_within() { 1 } else { 0 })) }
         if what == "get_ready" {
             // Whether what a call did to players can be done in the middle of it: not where a plugin
             // would hear of it, and not outside the tick and commands, where it needs a frame of its own.
@@ -63933,6 +64189,12 @@ impl Network {
             "get_combat" => {
                 let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
                 return self.plugin_combat_look(who, m.contains("message"))
+            },
+            "get_break" => {
+                let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
+                let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
+                let puts: List<Tag> = if let Tag.List(all) = m.find("puts") { all.copy() } else { [] }
+                return self.break_look(slot, block_field(m, "pos"), int_or(m, "xp", 0) != 0, int_or(m, "drops", 0) != 0, puts)
             },
             "get_client" | "get_respawn" => {
                 let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
@@ -78060,6 +78322,7 @@ impl Network {
             _ = self.dry_dropped_more()
             return
         }
+        self.hold_dropped()
         if not self.levels[d].carts_unpacked.is_empty() {
             self.give_carts_loot(d)
         }
@@ -79023,6 +79286,93 @@ impl Network {
         return some(shared)
     }
 
+    // Before what waits in the levels' queues comes: what the break that goes on dropped so far is held back, where its plugin is to hear of it
+    // first.
+    fn hold_dropped(mut self) {
+        var h = self.holding.take() else return
+        if let d = self.plugin_world_slot(h.world) {
+            let from = h.from.min(self.levels[d].dropped.len())
+            let more = self.levels[d].hold_rewards(from)
+            h.drops.extend(more)
+            // The queue is empty after this.
+            h.from = 0
+        }
+        self.holding = some(h)
+    }
+
+    // Has what's held of a break wait in its level's queue again, to fall as it was. One in a world that's gone went with it.
+    fn falls(mut self, h: HeldBreak) {
+        let d = self.plugin_world_slot(h.world) else return
+        let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: h.plugin.copy() })
+        self.levels[d].fall_rewards(h.drops.copy())
+        self.levels[d].end_cause(was)
+    }
+
+    // What's still held of the breaks of the plugin `plugin`, or of all of them, falls as it was: its call is over, however it ended.
+    fn let_fall(mut self, plugin: String?) {
+        if self.held_breaks.is_empty() { return }
+        let all = self.held_breaks.copy()
+        self.held_breaks.clear()
+        for h in all {
+            if plugin == none or plugin == some(h.plugin.copy()) {
+                self.falls(h)
+                self.wears_after(h)
+            } else { self.held_breaks.push(h.copy()) }
+        }
+    }
+
+    // The wear that's still held of `h` comes once no call runs, as after any break, if its player's still there.
+    fn wears_after(mut self, h: HeldBreak) {
+        if h.wear <= 0 { return }
+        let slot = self.plugin_slot(h.player) else return
+        let con = self.take_conn(slot) else return
+        self.queued.push_last(Queued.ForPlugin(con.conn, PlayerTask.Wear(h.wear, h.wear, none)))
+        self.put_conn(slot, con)
+    }
+
+    // The plugin's own listeners have heard of the wear held by the number in `m`, and `amount` is left of what was `asked`. It comes at once, or as
+    // the call ends where others are to be asked.
+    fn wear_left(mut self, con: mut Connection, m: JavaHashMap<String, Tag>, plugin: String) -> LiveAnswer {
+        let number = int_or(m, "held", 0)
+        let at = self.held_breaks.position(|h| h.number == number and h.plugin == plugin and h.wear > 0) else return LiveAnswer.Refused(STATUS_NOT_FOUND, "no wear is held by that number")
+        let asked = self.held_breaks[at].wear
+        self.held_breaks[at].wear = 0
+        let amount = int_or(m, "amount", 0)
+        if amount <= 0 { return LiveAnswer.Done(Tag.End) }
+        if self.others_listen(EVENT_ITEM_DAMAGE, plugin) or self.others_listen(EVENT_ITEM_BREAK, plugin) {
+            self.queued.push_last(Queued.ForPlugin(con.conn, PlayerTask.Wear(amount, asked, some(plugin.copy()))))
+        } else { self.wear_told(mut con, 0, amount, asked, plugin) }
+        return LiveAnswer.Done(Tag.End)
+    }
+
+    // What the plugin's listeners left of the drops it was told of, `m`, which come now: those it had, each with what they made of it, or others.
+    fn drop_left(mut self, m: JavaHashMap<String, Tag>, plugin: String) -> LiveAnswer {
+        let number = int_or(m, "held", 0)
+        let at = self.held_breaks.position(|h| h.number == number and h.plugin == plugin and not h.has_fallen) else return LiveAnswer.Refused(STATUS_NOT_FOUND, "nothing is held by that number")
+        var h = self.held_breaks.remove(at)
+        self.falls_as_left(h, m)
+        // Its wear is held till it's spoken of too, or till the call ends.
+        if h.wear > 0 {
+            h.drops = []
+            h.has_fallen = true
+            self.held_breaks.push(h)
+        }
+        return LiveAnswer.Done(Tag.End)
+    }
+
+    // `falls`, with what the plugin's listeners made of it, as in `m`: `drops`, `drop_data` and `xp`.
+    fn falls_as_left(mut self, h: HeldBreak, m: JavaHashMap<String, Tag>) {
+        let d = self.plugin_world_slot(h.world) else return
+        let from = self.levels[d].dropped.len()
+        self.falls(h)
+        let left = left_of(m) else return
+        let rewards = break_rewards(self.levels[d], from, self.items) ?? BreakRewards()
+        let edit = self.break_edits(d, left, rewards) else return
+        self.levels[d].omit_mining_rewards(from, edit.items != none, edit.xp != none)
+        if edit.items == none { _ = self.levels[d].shape_rewards(from, edit.was, edit.shapes, 0) }
+        self.emit_break_edits(d, h.pos.x, h.pos.y, h.pos.z, edit)
+    }
+
     // The same, after a packet of `con`'s, who's out of the connections and sees them as the
     // others do.
     fn make_drops_for(mut self, con: mut Connection) {
@@ -79052,6 +79402,7 @@ impl Network {
             _ = self.dry_dropped_more()
             return receipts
         }
+        self.hold_dropped()
         for d in 0..self.levels.len() {
             if not self.levels[d].carts_unpacked.is_empty() {
                 self.give_carts_loot(d)
@@ -103253,8 +103604,14 @@ impl Network {
         }
         if griefs and s.fire != some(false) {
             let (nx, ny, nz) = face_step(face)
+            // It's out of the level by now, so the level can't tell what lights the fire, nor for whom (CAL-2839).
+            let is_players = if let o = by { o.player != none } else { false }
+            let kind = String("minecraft:small_fireball")
+            let what = What { entity: self.entity_number(kind.copy()) }
             self.put_entities(d, all)
+            let was = self.levels[d].begin_cause(ChangeCause { kind: if is_players { CAUSE_PLAYER } else { CAUSE_MOB }, actor: s.owner, by: kind, from: some((bx + nx, by_ + ny, bz + nz)), about: what })
             self.levels[d].kindle(bx + nx, by_ + ny, bz + nz)
+            self.levels[d].end_cause(was)
             all = self.take_entities(d)
         }
         return all
@@ -135421,8 +135778,13 @@ impl Network {
     // it, `result` unless a handler changed it, or none where they mayn't. Their client did it already
     // then, so it's sent both blocks and the inventory again.
     fn bucket_use(mut self, con: mut Connection, hand: i32, held: Tag, clicked: (i32, i32, i32), face: i32, at: (i32, i32, i32), result: str, fills: bool) -> Tag? {
+        return self.bucket_asked(mut con, hand, held, clicked, face, at, result, fills).0
+    }
+
+    // `bucket_use`, and whether it's a plugin made for Paper that refused it, where the server follows Paper (D3129).
+    fn bucket_asked(mut self, con: mut Connection, hand: i32, held: Tag, clicked: (i32, i32, i32), face: i32, at: (i32, i32, i32), result: str, fills: bool) -> (Tag?, bool) {
         let given = item_stack(String(result))
-        if self.dry != none or not self.plugins_listen(EVENT_BUCKET_USE) { return some(given) }
+        if self.dry != none or not self.plugins_listen(EVENT_BUCKET_USE) { return (some(given), false) }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(con.player.dim))))
         fields.insert(String("pos"), Tag.IntArray([at.0, at.1, at.2]))
@@ -135439,9 +135801,9 @@ impl Network {
                 for (x, y, z) in [at, clicked] { self.send_block_in(mut con, d, shared.value.facts, x, y, z) }
             }
             self.send_inventory(mut con)
-            return none
+            return (none, outcome.refused_by_paper and self.follows_paper())
         }
-        return if outcome.changed("result") { some(outcome.field("result") ?? given) } else { some(given) }
+        return (if outcome.changed("result") { some(outcome.field("result") ?? given) } else { some(given) }, false)
     }
 
     // Whether a plugin refuses the recipe book moving the player's items into the menu they have open,
@@ -136229,6 +136591,20 @@ impl Network {
             }
             instead = left
         }
+        // A bucket emptied into a cauldron or filled from one, before the cauldron tells of it, as recorded on Paper 26.4.1 (rounds 173 and 174).
+        var for_bucket: Tag? = none
+        if use_item and self.plugins_listen(EVENT_BUCKET_USE) {
+            if let gets = bucket_after(f, state, who.item, f.in_water_tag(self.block_at(d, f, x, y + 1, z) ?? f.ids.air_state)) {
+                let bucket = who.held.copy() else return none
+                let (given, by_paper) = self.bucket_asked(mut con, who.hand, bucket, (x, y, z), who.face, (x, y, z), gets, gets != "minecraft:bucket")
+                if con.closing or con.gone or con.player.removed or con.player.dim != d or self.block_at(d, f, x, y, z) != some(state) { return none }
+                let left = given else {
+                    // Powder snow that a plugin made for Paper keeps out of the cauldron is put down beside it, if that may be, as there.
+                    return if by_paper and who.item == "minecraft:powder_snow_bucket" { some(0) } else { none }
+                }
+                if left != item_stack(String(gets)) { for_bucket = some(left) }
+            }
+        }
         // A candle a plugin keeps off a cake stays in the hand, and the cake is there to be eaten, as recorded on Paper 26.4.1 (round 167).
         var is_kept_off = false
         if use_item and self.plugins_listen(EVENT_ENTITY_CHANGE_BLOCK) {
@@ -136255,6 +136631,12 @@ impl Network {
         _ = self.end_block_navigation(d, navigation)
         self.maps_release(d, lent_maps)
         self.items = some(items)
+        // What a plugin has them get for the bucket.
+        if let other = for_bucket {
+            for i in 0..handed.len() {
+                if let Handed.Filled(_, limit) = handed[i] { handed[i] = Handed.Filled(other.copy(), limit) }
+            }
+        }
         var done = 0
         match used {
             Used.Refused => return none,
@@ -139256,12 +139638,13 @@ impl Network {
             self.levels[d].play_sound_from(-1, px, py, pz, String("item.firecharge.use"), 1.0f32, (a - b) * 0.2f32 + 1.0f32)
             self.send_level_events_with(d, mut con)
         } else if lit {
-            let pitch = self.levels[d].next_float() * 0.4f32 + 0.8f32
-            self.levels[d].play_sound_from_source(String("item.flintandsteel.use"), f64(px) + 0.5, f64(py) + 0.5, f64(pz) + 0.5, 7, 1.0f32, pitch)
-            self.send_level_events_with(d, mut con)
+            self.strike_heard(mut con, d, px, py, pz)
         }
-        // A plugin that has it stay unlit here does so once it's been heard, as recorded on Paper 26.4.1 (round 165).
-        let left = self.use_place_let(mut con, hand, c, (px, py, pz), placed) else return false
+        // A plugin that has it stay unlit here does so once it's been heard, as recorded on Paper 26.4.1 (rounds 165 and 173).
+        let left = self.use_place_let(mut con, hand, c, (px, py, pz), placed) else {
+            if not charge and not lit { self.strike_heard(mut con, d, px, py, pz) }
+            return false
+        }
         placed = left
         let lent_maps = self.maps_acquire(d)
         _ = self.write_block(d, px, py, pz, placed, if charge { 3 } else { 11 })
@@ -139283,9 +139666,7 @@ impl Network {
             }
         } else {
             if not lit {
-                let pitch = self.levels[d].next_float() * 0.4f32 + 0.8f32
-                self.levels[d].play_sound_from_source(String("item.flintandsteel.use"), f64(px) + 0.5, f64(py) + 0.5, f64(pz) + 0.5, 7, 1.0f32, pitch)
-                self.send_level_events_with(d, mut con)
+                self.strike_heard(mut con, d, px, py, pz)
                 self.location_trigger(mut con, "minecraft:placed_block", px, py, pz, true, some(held.copy()))
             }
             self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
@@ -139293,6 +139674,13 @@ impl Network {
         self.send_level_events_with(d, mut con)
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         return true
+    }
+
+    // Flint and steel struck at x, y, z, its pitch one draw of the level's random.
+    fn strike_heard(mut self, con: mut Connection, d: usize, x: i32, y: i32, z: i32) {
+        let pitch = self.levels[d].next_float() * 0.4f32 + 0.8f32
+        self.levels[d].play_sound_from_source(String("item.flintandsteel.use"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, 7, 1.0f32, pitch)
+        self.send_level_events_with(d, mut con)
     }
 
     // `PotionItem.useOn` of the potion `held` in the player's hand `hand` on the block `c`
@@ -139316,10 +139704,17 @@ impl Network {
         let mud = f.block_named(String("minecraft:mud")) else return false
         let what = What { block: i32.wrap(f.block(state)), after: i32.wrap(mud), item: self.item_number(stack_item(some(held.copy()))) }
         if self.barred(mut con, ACT_BUILD, x, y, z, what) { return false }
+        // Asked twice, as a tool that changes a block (rounds 173 and 173b).
+        if not self.player_change_let(mut con, (x, y, z), f.default_state(mud)) { return false }
+        let left = self.use_place_let(mut con, hand, c, (x, y, z), f.default_state(mud))
         self.levels[d].play_sound(x, y, z, String("entity.generic.splash"), 1.0f32, 1.0f32)
-        if not con.player.abilities.instabuild {
-            set_held(mut con, hand, shrunk(held.copy(), 1))
+        let made = left else {
+            self.levels[d].play_sound(x, y, z, String("item.bottle.empty"), 1.0f32, 1.0f32)
+            self.send_level_events_with(d, mut con)
+            return false
         }
+        // What a plugin put in their hand meanwhile stays.
+        if not con.player.abilities.instabuild and still_held(con, hand, held.copy()) != none { consume_held(mut con, hand) }
         for _ in 0..5 {
             let px = f64(x) + self.levels[d].next_double()
             let pz = f64(z) + self.levels[d].next_double()
@@ -139331,7 +139726,7 @@ impl Network {
             err(thrown) => self.levels[d].unimplemented(thrown.message),
         }
         let lent_maps = self.maps_acquire(d)
-        _ = self.write_block(d, x, y, z, f.default_state(mud), 3)
+        _ = self.write_block(d, x, y, z, made, 3)
         self.maps_release(d, lent_maps)
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
@@ -139533,13 +139928,28 @@ impl Network {
         }
         let before = brush_stage(count)
         let n = count + 1
+        let after = brush_stage(n)
+        let next = if n >= 10 { brushed_into(f, state) } else if before != after {
+            match f.with_int(state, String("dusted"), after) {
+                ok(dusted) => some(dusted),
+                err(_) => none,
+            }
+        } else { none }
+        if let to = next {
+            // A stroke that a plugin keeps from the block doesn't count, so they're asked again with the next, as recorded on Paper 26.4.1
+            // (round 173).
+            if not self.player_change_let(mut con, (x, y, z), to) {
+                self.levels[d].brushing.insert(k, (count, resets, now + 10, hit))
+                self.levels[d].schedule_block_tick(f.block(state), x, y, z, 2, 0)
+                return false
+            }
+        }
         self.levels[d].brushing.insert(k, (n, resets, now + 10, hit))
         if n >= 10 {
             self.brushing_completed(mut con, d, f, state, x, y, z, hit)
             return true
         }
         self.levels[d].schedule_block_tick(f.block(state), x, y, z, 2, 0)
-        let after = brush_stage(n)
         if before != after {
             match f.with_int(state, String("dusted"), after) {
                 ok(dusted) => {
@@ -139636,11 +140046,9 @@ impl Network {
         }
         self.levels[d].level_event(3008, x, y, z, i32.wrap(state))
         self.send_level_events_with(d, mut con)
-        let name = f.codec.blocks.name(f.block(state)).copy()
-        let into = if name == "minecraft:suspicious_gravel" { "minecraft:gravel" } else if name == "minecraft:suspicious_sand" { "minecraft:sand" } else { "minecraft:air" }
-        let block = f.block_named(String(into)) else return
+        let into = brushed_into(f, state) else return
         let lent_maps = self.maps_acquire(d)
-        let changed = self.write_block(d, x, y, z, f.default_state(block), 3)
+        let changed = self.write_block(d, x, y, z, into, 3)
         self.maps_release(d, lent_maps)
         if changed { self.record_player_action(mut con, "brush_complete", item: "minecraft:brush", at: some((x, y, z))) }
     }
@@ -139673,14 +140081,16 @@ impl Network {
         let source = event_source_of(con)
         self.levels[d].play_sound_from(me, x, y, z, String("block.growing_plant.crop"), 1.0f32, 1.0f32)
         self.send_level_events_with(d, mut con)
+        // The only event of it on Paper 26.4.1 (rounds 173 and 173b).
+        let made = self.use_place_let(mut con, hand, c, (x, y, z), grown) else return false
         let lent_maps = self.maps_acquire(d)
-        _ = self.write_block(d, x, y, z, grown, 3)
+        _ = self.write_block(d, x, y, z, made, 3)
         self.maps_release(d, lent_maps)
-        self.post_change(d, f, x, y, z, source, grown)
+        self.post_change(d, f, x, y, z, source, made)
         // Flush synchronous neighbor drops and events before `hurtAndBreak` (CAL-1466).
         self.make_drops_for(mut con)
         self.send_level_events_with(d, mut con)
-        self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1)
+        if still_held(con, hand, held.copy()) != none { self.wear_worn(mut con, if hand == 1 { 1usize } else { 0usize }, 1) }
         self.send_level_events_with(d, mut con)
         con.player.stats.award(String("minecraft:used"), stack_item(some(held.copy())), 1)
         return true
@@ -140271,7 +140681,12 @@ impl Network {
             },
         }
         if not self.player_change_let(mut con, (x, y, z), eyed) { return false }
-        let made = self.use_place_let(mut con, hand, c, (x, y, z), eyed) else return false
+        let made = self.use_place_let(mut con, hand, c, (x, y, z), eyed) else {
+            // It's heard all the same, as recorded on Paper 26.4.1 (round 173).
+            self.levels[d].level_event(FRAME_FILLED, x, y, z, 0)
+            self.send_level_events_with(d, mut con)
+            return false
+        }
         // The eye's part of the frame's shape, the column 8 across from 13 up to the top that the
         // frame without it hasn't, `ONLY_SECOND` of the two.
         let eye = Aabb { min_x: f64(x) + 0.25, min_y: f64(y) + 0.8125, min_z: f64(z) + 0.25, max_x: f64(x) + 0.75, max_y: f64(y) + 1.0, max_z: f64(z) + 0.75 }
@@ -142990,16 +143405,33 @@ impl Network {
         }
     }
 
+    // A block that the player starts to dig and may not, sent them again. In adventure mode plugins made for Paper hear of the click, as recorded on
+    // Paper 26.4.1 (round 160).
+    fn click_only(mut self, con: mut Connection, f: Facts, x: i32, y: i32, z: i32, face: i32) {
+        let d = con.player.dim
+        if con.player.mode == GameType.Adventure and self.papers_hear(EVENT_PLAYER_HIT_BLOCK) {
+            _ = self.hit_told(mut con, x, y, z, face, false, stays: true)
+            if con.closing or con.gone or con.player.dim != d { return }
+        }
+        self.send_block(mut con, f, x, y, z)
+    }
+
     // `player_hit_block`, as the player clicks the block at `x`, `y`, `z`, which breaks at once if
     // `instant`. Gives whether it does now, or none where a plugin keeps the block (CAL-2835).
-    fn hit_told(mut self, con: mut Connection, x: i32, y: i32, z: i32, face: i32, instant: bool) -> bool? {
+    // One that `stays` can't be dug, which only plugins made for Paper hear of.
+    fn hit_told(mut self, con: mut Connection, x: i32, y: i32, z: i32, face: i32, instant: bool, stays: bool = false) -> bool? {
         if self.dry != none or not self.plugins_listen(EVENT_PLAYER_HIT_BLOCK) { return some(instant) }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("pos"), Tag.IntArray([x, y, z]))
         fields.insert(String("face"), Tag.Int(face.max(0).min(5)))
         fields.insert(String("instant"), Tag.Byte(if instant { 1i8 } else { 0i8 }))
         if let item = held_marked(con, 0) { fields.insert(String("item"), item) }
+        if stays {
+            fields.insert(String("stays"), Tag.Byte(1))
+            if let h = mut self.driver.value { h.host.among = some((EVENT_PLAYER_HIT_BLOCK, true)) }
+        }
         let outcome = self.client_player_event(mut con, EVENT_PLAYER_HIT_BLOCK, fields)
+        if stays { if let h = mut self.driver.value { h.host.among = none } }
         if outcome.cancelled { return none }
         if let Tag.Byte(now) = outcome.field("instant") ?? Tag.End { return some(instant or now != 0) }
         return some(instant)
@@ -143129,7 +143561,7 @@ impl Network {
             if self.dry == none and self.plugins_listen(EVENT_PLAYER_ATTACK_BLOCK) {
                 let struck = self.block_at(d, f, x, y, z) else return
                 if self.restricted(con, f, struck, x, y, z) {
-                    self.send_block(mut con, f, x, y, z)
+                    self.click_only(mut con, f, x, y, z, direction)
                     return
                 }
                 if not self.block_attack_let(mut con, f, struck, x, y, z, direction) { return }
@@ -143145,7 +143577,7 @@ impl Network {
             }
             let state = self.block_at(d, f, x, y, z) else return
             if self.restricted(con, f, state, x, y, z) {
-                self.send_block(mut con, f, x, y, z)
+                self.click_only(mut con, f, x, y, z, direction)
                 return
             }
             var at_once = false
@@ -145254,20 +145686,26 @@ impl Network {
     // Commit callback writes only once the mining transaction has released the
     // level and tool. A teleport or slot replacement must not redirect the break.
     // `cancelled` where a plugin cancelled the break (CAL-1685).
-    fn destroy_block(mut self, con: mut Connection, x: i32, y: i32, z: i32, cancelled: mut bool, delayed: bool = false) -> bool {
+    // One that `is_freed` breaks whatever the player holds, as a plugin has let it.
+    fn destroy_block(mut self, con: mut Connection, x: i32, y: i32, z: i32, cancelled: mut bool, delayed: bool = false, is_freed: bool = false) -> bool {
         // Holding attack can start a dig behind a block that just broke. The previous
         // batch waits until the player lets go or commits to breaking the next block.
         if con.mining_origin != none {
             con.mining_origin = none
             self.settle_player_batches(plugin_player(con), none, "interrupted")
         }
-        var attempt = MiningAttempt()
+        var attempt = MiningAttempt { is_freed: is_freed }
         return self.attempt_break(mut con, x, y, z, delayed, mut cancelled, mut attempt)
     }
 
     fn attempt_break(mut self, con: mut Connection, x: i32, y: i32, z: i32, delayed: bool, cancelled: mut bool, attempt: mut MiningAttempt) -> bool {
         var dispatched = false
+        let was_left = self.papers_left.take()
+        let was_breaking = self.is_breaking
+        self.is_breaking = true
         let mined = self.mine_target(mut con, x, y, z, delayed, mut dispatched, mut cancelled, mut attempt)
+        self.is_breaking = was_breaking
+        self.papers_left = was_left
         if not dispatched { return mined }
         var pending = List<(usize, PlayerChange)>()
         if let d = mut self.driver.value {
@@ -145516,7 +145954,11 @@ impl Network {
                 out.stop = some(DryStop.ChunkLoad)
             }
             out.refused = dry.refused and out.stop == none
-            if complete and out.stop == none and not in_roll { out.rewards = break_rewards(view, 0, self.items) }
+            if complete and out.stop == none and not in_roll {
+                out.rewards = break_rewards(view, 0, self.items)
+                if view.has_random() and not view.taping() { out.random = some(view.lend_random()) }
+                out.sequences = view.sequences.take()
+            }
             break
         }
         if in_roll { self.finish_roll_maps(d, false) }
@@ -145560,6 +146002,37 @@ impl Network {
         return out.refused
     }
 
+    // Has the randoms in `w` and those the world draws from change places.
+    fn turn_randoms(mut self, w: mut BreaksWithin) {
+        let random = w.random.take() else return
+        let previous = self.sequences_at
+        self.sequences_to(w.dim)
+        w.random = some(self.levels[w.dim].lend_random())
+        self.levels[w.dim].give_back_random(random)
+        let ours = self.levels[w.dim].sequences.take()
+        self.levels[w.dim].sequences = w.sequences.take()
+        w.sequences = ours
+        self.restore_sequences(previous)
+    }
+
+    // A break within the event of another one begins, or a trial of it.
+    fn begin_within(mut self) {
+        var w = self.within.take() else return
+        if not w.has_begun {
+            w.has_begun = true
+            self.turn_randoms(mut w)
+        }
+        self.within = some(w)
+    }
+
+    // Whether a plugin that hears of a break may have a player break another block at once: where the event is that of a break nothing of which is
+    // done yet, and nothing plugins did before waits for it to end.
+    fn lets_break_within(self) -> bool {
+        if self.within == none { return false }
+        let d = self.driver.value else return false
+        return d.host.block_writes.is_empty() and d.host.menu_ops.is_empty() and d.host.entity_orders.is_empty()
+    }
+
     // Ends a mining transaction's searches: kept where its break goes ahead, their claims
     // made; undone where it doesn't, the maps and map IDs as they were (CAL-1687).
     fn end_mined(mut self, d: usize, staged: bool, kept: bool) {
@@ -145593,30 +146066,33 @@ impl Network {
         let held = con.player.inventory.selected(con.player.selected)
         let instabuild = con.player.abilities.instabuild
         let block = f.block(state)
-        // The debug stick breaks nothing, but picks a property, `canDestroyBlock` (CAL-434).
-        if stack_item(held.copy()) == "minecraft:debug_stick" {
+        // Paper asks its plugins about a block that what a creative player holds can't break too, and about one that stays whatever they say, but
+        // about none that their mode keeps them from (rounds 160 and 161).
+        let asks = instabuild and self.asks_papers_first(f, state) and not self.restricted(con, f, state, x, y, z)
+        // The debug stick breaks nothing, but picks a property, `canDestroyBlock` (CAL-434), also where a plugin has let the block break.
+        if not attempt.has_picked and stack_item(held.copy()) == "minecraft:debug_stick" {
             if let stick = held.copy() {
                 self.debug_select(mut con, stick, state)
             }
-            return false
+            attempt.has_picked = true
+            if attempt.is_freed { return self.mine_target(mut con, x, y, z, delayed, mut dispatched, mut cancelled, mut attempt) }
+            return asks and self.freed_break(mut con, x, y, z, delayed, mut dispatched, mut cancelled, mut attempt)
         }
         if let (_, breaks_nothing) = self.item_restrains(held) {
             if breaks_nothing { return false }
         }
+        if not attempt.is_freed and (if let items = self.items { not can_destroy(held, items, instabuild) } else { false }) {
+            return asks and self.freed_break(mut con, x, y, z, delayed, mut dispatched, mut cancelled, mut attempt)
+        }
         var correct = false
         if let items = self.items {
-            if not can_destroy(held, items, instabuild) {
-                return false
-            }
             let (dug, needs) = f.dug_as(f.block(self.levels[d].counted_at(f, state, x, y, z)))
             correct = has_correct_tool(held, dug, items, needs)
         }
-        if game_master(f, block) and not (instabuild and con.player.level >= GAMEMASTERS) {
-            let lets_them = f.is_a(block, String("CommandBlock")) and self.level_or(con, COMMAND_BLOCK_NODE)
-            if not lets_them {
-                self.levels[d].block_updated(x, y, z)
-                return false
-            }
+        if self.stays_for(con, f, state) {
+            if asks and self.papers_left == none and not self.ask_staying(mut con, x, y, z, delayed, state, mut dispatched, mut cancelled, attempt) { return false }
+            self.levels[d].block_updated(x, y, z)
+            return false
         }
         if self.restricted(con, f, state, x, y, z) {
             return false
@@ -145632,7 +146108,8 @@ impl Network {
             if attempt.origin == 0 { self.reject_break(mut con, f, x, y, z, delayed) }
             return false
         }
-        let listens = self.plugins_listen(EVENT_BLOCK_BREAK) and not f.is_air(state)
+        // Where its plugin hears of the drops in its call, nobody else listens, or it wouldn't break in there.
+        let listens = self.holding == none and self.plugins_listen(EVENT_BLOCK_BREAK) and not f.is_air(state)
         let gate = self.plugins_listen(EVENT_PLAYER_BREAK_CHECK)
         let audit_gate = self.plugins_listen(EVENT_BLOCK_BREAK_CHECK)
         let receipts = self.plugins_listen(EVENT_BLOCK_BREAK_COMMITTED)
@@ -145678,8 +146155,10 @@ impl Network {
         var late = false
         var checked = false
         var replaced = false
+        // What broke within its event, where anything did.
+        var others: BreaksWithin? = none
         if listens or checks {
-            let Projected { rewards: projected, searches: searches, staged: staged, refused: refused, .. } = self.dry_run(con, x, z, DryTask.Break(target.copy(), shared.copy()))
+            let Projected { rewards: projected, searches: searches, staged: staged, refused: refused, random: random, sequences: sequences, .. } = self.dry_run(con, x, z, DryTask.Break(target.copy(), shared.copy()))
             if refused {
                 self.end_mined(d, staged, false)
                 return false
@@ -145687,19 +146166,44 @@ impl Network {
             if let rewards = projected {
                 if listens {
                     dispatched = true
-                    let result = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, rewards, true)
+                    // A search for a map holds on to what others would make their own.
+                    if random != none and not staged and searches.is_empty() and attempt.origin == 0 { self.within = some(BreaksWithin { dim: d, target: target.copy(), random: random, sequences: sequences }) }
+                    let result = self.ask_break(mut con, x, y, z, state, rewards, true, [])
+                    var again: (BreakTarget, BreakRewards)? = none
+                    let broke_others = if let w = self.within { w.has_begun } else { false }
+                    if broke_others {
+                        // What they dropped falls before anything of this one does, and also where it's cancelled.
+                        self.refresh_entity_place(d)
+                        self.make_drops_for(mut con)
+                        self.send_level_events_with(d, mut con)
+                    }
+                    if not result.cancelled {
+                        again = self.tried_again(con, shared, con.player.inventory.selected(con.player.selected))
+                    }
+                    if broke_others { others = self.within.take() }
+                    self.within = none
                     if result.cancelled {
                         cancelled = true
                         self.end_mined(d, staged, false)
                         if attempt.origin == 0 { self.reject_break(mut con, f, x, y, z, delayed) }
                         return false
                     }
-                    edits = self.break_edits(d, result, rewards)
+                    if let (by_hand, gives) = again {
+                        target = by_hand
+                        edits = self.break_edits(d, result, gives)
+                        // The experience its event told of comes in any case.
+                        if gives.xp != rewards.xp and not result.changed("xp") {
+                            var kept = edits ?? BreakEdits()
+                            kept.xp = some(rewards.xp)
+                            edits = some(kept)
+                        }
+                    } else { edits = self.break_edits(d, result, rewards) }
                     // The block a handler set there is what breaks, and nothing does where it took it away (D2974).
                     let now = self.block_at(d, f, x, y, z) ?? f.ids.air_state
                     if now != state {
                         replaced = true
                         target.state = now
+                        target.held = con.player.inventory.selected(con.player.selected)
                         if let items = self.items { target.correct = has_correct_tool(target.held, i32.wrap(f.template(f.block(now))), items) }
                     }
                 }
@@ -145715,7 +146219,11 @@ impl Network {
             }
         }
         let reward_op = if observe { attempt.op } else { 0i64 }
+        // It drops what its trial rolled, whatever was broken since, and the world goes on from where those left it.
+        if replaced { others = none }
+        if let w = mut others { self.turn_randoms(mut w) }
         let mined = self.break_body(mut con, target, shared, false, edits, late, checked, mut dispatched, mut attempt.harvested, reward_op, attempt.op)
+        if let w = mut others { self.turn_randoms(mut w) }
         self.levels[d].done_mined()
         if self.mining_clock != 0 and self.dry == none and mined and attempt.harvested and con.player.dim == d {
             self.observe_dig(mut con, VIEW_MINED, x, y, z, attempt.op, origin: attempt.origin)
@@ -145731,6 +146239,50 @@ impl Network {
             }
         }
         return mined
+    }
+
+    // Whether a block of `state` is one only game masters break, as a command block, and the player is none.
+    fn stays_for(self, con: Connection, f: Facts, state: u32) -> bool {
+        let block = f.block(state)
+        if not game_master(f, block) or (con.player.abilities.instabuild and con.player.level >= GAMEMASTERS) { return false }
+        return not (f.is_a(block, String("CommandBlock")) and self.level_or(con, COMMAND_BLOCK_NODE))
+    }
+
+    // Whether plugins made for Paper hear of a block of `state` that isn't to break, `block_break` told cancelled or with `stays` (CAL-2839).
+    // No other plugin does, so none takes it for a break.
+    fn asks_papers_first(self, f: Facts, state: u32) -> bool {
+        return not f.is_air(state) and self.papers_hear(EVENT_BLOCK_BREAK)
+    }
+
+    // `destroyBlock` on Paper of a block that what the player holds can't break: its event comes cancelled, and where a plugin takes that back
+    // the block breaks as by an empty hand. Recorded on Paper 26.4.1 (round 160). The other plugins hear of it then as of any break. Whether it
+    // broke.
+    fn freed_break(mut self, con: mut Connection, x: i32, y: i32, z: i32, delayed: bool, dispatched: mut bool, cancelled: mut bool, attempt: mut MiningAttempt) -> bool {
+        let d = con.player.dim
+        let shared = self.levels[d].shared_env() else return false
+        let state = self.block_at(d, shared.value.facts, x, y, z) else return false
+        let held = con.player.inventory.selected(con.player.selected)
+        let target = BreakTarget { pos: BlockPos { x: x, y: y, z: z }, state: state, correct: false, held: held }
+        let Projected { rewards: projected, staged: staged, .. } = self.dry_run(con, x, z, DryTask.Break(target, shared.copy()))
+        self.end_mined(d, staged, false)
+        dispatched = true
+        let stays = self.stays_for(con, shared.value.facts, state)
+        let left = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, projected ?? BreakRewards(), true, papers: true, refused: true, stays: stays)
+        if left.cancelled { return false }
+        self.papers_left = some(left)
+        attempt.is_freed = true
+        return self.mine_target(mut con, x, y, z, delayed, mut dispatched, mut cancelled, mut attempt)
+    }
+
+    // The same of a block that stays whatever they say, as a command block does for a player who may not touch it. False where one of them
+    // cancelled the break.
+    fn ask_staying(mut self, con: mut Connection, x: i32, y: i32, z: i32, delayed: bool, state: u32, dispatched: mut bool, cancelled: mut bool, attempt: MiningAttempt) -> bool {
+        dispatched = true
+        let left = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, BreakRewards(), true, papers: true, stays: true)
+        if not left.cancelled { return true }
+        cancelled = true
+        if let shared = self.levels[con.player.dim].shared_env() { if attempt.origin == 0 { self.reject_break(mut con, shared.value.facts, x, y, z, delayed) } }
+        return false
     }
 
     fn reject_break(mut self, con: mut Connection, f: Facts, x: i32, y: i32, z: i32, delayed: bool) {
@@ -145801,7 +146353,7 @@ impl Network {
         var fixed = List<String>()
         if not spawned.items.is_empty() { fixed.push(String("drops")) }
         if spawned.xp > 0 { fixed.push(String("xp")) }
-        let result = self.break_event(EVENT_BLOCK_BREAK, mut con, x, y, z, state, rewards, false, fixed)
+        let result = self.ask_break(mut con, x, y, z, state, rewards, false, fixed)
         let edit = self.break_edits(d, result, rewards) else return
         self.levels[d].omit_mining_rewards(from, edit.items != none, edit.xp != none)
         if edit.items == none { _ = self.levels[d].shape_rewards(from, edit.was, edit.shapes, 0) }
@@ -146402,6 +146954,15 @@ impl Network {
     }
 
     fn mine_block(mut self, con: mut Connection, f: Facts, state: u32) {
+        // A plugin that had them break it tells its own listeners of the wear in its call, so that waits (CAL-2839). It counts as used all the same.
+        if self.dry == none and (if let h = self.holding { h.wears } else { false }) {
+            let tool = con.player.inventory.menu_slot(usize.wrap(36 + con.player.selected))
+            let damage = if let items = self.items { mining_damage(tool, f, state, items) } else { none }
+            let amount = damage else return
+            if let h = mut self.holding { h.wear = amount }
+            con.player.stats.award(String("minecraft:used"), stack_item(tool), 1)
+            return
+        }
         let mining = self.mining(mut con, f, state)
         if let wear = mining.wear {
             self.durability_changed(mut con, wear.stack, wear.left, wear.delta)
@@ -157897,6 +158458,15 @@ impl Network {
                 },
                 PlayerTask.Commands => self.send_commands(mut con),
                 PlayerTask.Save => self.save_player_as(con, con.player.stats),
+                PlayerTask.Wear(amount, asked, owner) => {
+                    if let by = owner { self.wear_told(mut con, 0, amount, asked, by) } else {
+                        let hand = usize.wrap(36 + con.player.selected)
+                        if let wear = self.roll_wear(mut con, hand, 0, amount, true) {
+                            self.durability_changed(mut con, wear.stack, wear.left, wear.delta)
+                            _ = self.apply_wear(mut con, wear, 0, true)
+                        }
+                    }
+                },
                 PlayerTask.Joined => if self.has_live() { self.live_player_tells(mut con, LIVE_CALL_PLAYER_JOIN) },
                 PlayerTask.Sign(x, y, z, front) => {
                     let d = con.player.dim
@@ -207180,6 +207750,28 @@ fn set_live_stack(con: mut Connection, slot: usize, stack: own Tag?) {
     if slot < MENU_SLOTS {
         set_slot_keeping_pick(mut con, slot, stack)
     }
+}
+
+// What the bucket `item` is after it's used on the block `state`, where that's a cauldron that takes what's in it, or gives it what it's full of.
+// Where there's water above it, `is_under`, only water goes in.
+fn bucket_after(f: Facts, state: u32, item: String, is_under: bool) -> str? {
+    if not f.is_a(f.block(state), "AbstractCauldronBlock") { return none }
+    if item == "minecraft:water_bucket" { return some("minecraft:bucket") }
+    if item == "minecraft:lava_bucket" or item == "minecraft:powder_snow_bucket" { return if is_under { none } else { some("minecraft:bucket") } }
+    if item != "minecraft:bucket" { return none }
+    let name = f.codec.blocks.name(f.block(state)).copy()
+    if name == "minecraft:lava_cauldron" { return some("minecraft:lava_bucket") }
+    if f.get_int(state, "level") != some(3) { return none }
+    if name == "minecraft:water_cauldron" { return some("minecraft:water_bucket") }
+    return if name == "minecraft:powder_snow_cauldron" { some("minecraft:powder_snow_bucket") } else { none }
+}
+
+// What the brushable block `state` is once it's brushed, sand or gravel.
+fn brushed_into(f: Facts, state: u32) -> u32? {
+    let name = f.codec.blocks.name(f.block(state)).copy()
+    let into = if name == "minecraft:suspicious_gravel" { "minecraft:gravel" } else if name == "minecraft:suspicious_sand" { "minecraft:sand" } else { "minecraft:air" }
+    let block = f.block_named(String(into)) else return none
+    return some(f.default_state(block))
 }
 
 // What the player's hand `hand` holds, 0 for the main and 1 for the off (CAL-139).

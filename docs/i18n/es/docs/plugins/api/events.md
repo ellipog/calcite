@@ -258,6 +258,8 @@ Un jugador rompió un bloque. Cancelar conserva el bloque. No se puede cancelar 
 | `xp` | `i32` | sí | La experiencia que suelta. |
 | `input_flags` | `i32` | no | Últimos controles de movimiento del cliente en el tick de ejecución de la rotura (incluidas las roturas secundarias): adelante 1, atrás 2, izquierda 4, derecha 8, saltar 16, agacharse 32, esprintar 64. Los bits superiores no definidos se ponen a cero. No indican teclas físicas ni prueban el movimiento. Opcional. |
 | `drop_data` | `list:nbt` | sí | Lo que un plugin dio a las entidades de objeto que caen, un compound por cada elemento de `drops`, en el mismo orden. Cada uno se combina con su objeto cuando aparece, como `nbt` de `item_drop`, y el objeto recibe su `UUID`. Falta hasta que un plugin lo establece. Una lista de longitud distinta a la de `drops` no hace nada. Añadido en Calcite 1.900. Opcional. |
+| `stays` | `bool` | no | Si el bloque se queda pase lo que pase con el evento, como un bloque de comandos con un jugador sin permiso. Solo lo reciben los plugins hechos para Paper; si no, se omite. Desde 1.900. Opcional. |
+| `told` | `bool` | no | Si el propio plugin hizo que el jugador lo rompiera con `break_block` y ya lo sabe, de modo que solo se trata de lo que cae. Si no, se omite. Desde 1.900. Opcional. |
 
 ## block_place
 
@@ -2099,7 +2101,7 @@ Resultado del lanzamiento solicitado. Requiere `world_write`. Solo lo recibe la 
 
 ## entity_change_block
 
-Una entidad está a punto de cambiar un bloque: un enderman coge o deja uno, un bloque que cae se asienta, una oveja pasta, un zombi rompe una puerta, una criatura o un jugador pisotea tierra de cultivo, un jugador come de una tarta, le pone una vela, llena un compostador, trabaja un bloque con una azada, una pala o un hacha, encera cobre, pone un ojo de ender en un marco, recoge bayas luminosas, ilumina mena de redstone, derrite nieve polvo o inclina una foliogota grande, una flecha en llamas prende dinamita, una botella de agua arrojada apaga un fuego, un devastador o un wither rompe lo que le estorba, o una barca un nenúfar. Cancelar deja el bloque como está. Un bloque que cae y se rechaza desaparece y no suelta nada.
+Una entidad está a punto de cambiar un bloque: un enderman coge o deja uno, un bloque que cae se asienta, una oveja pasta, un zombi rompe una puerta, una criatura o un jugador pisotea tierra de cultivo, un jugador come de una tarta, le pone una vela, llena un compostador, trabaja un bloque con una azada, una pala o un hacha, encera cobre, pone un ojo de ender en un marco, vierte agua sobre tierra, cepilla arena o grava sospechosa, recoge bayas luminosas, ilumina mena de redstone, derrite nieve polvo o inclina una foliogota grande, una flecha en llamas prende dinamita, una botella de agua arrojada apaga un fuego, un devastador o un wither rompe lo que le estorba, o una barca un nenúfar. Cancelar deja el bloque como está. Un bloque que cae y se rechaza desaparece y no suelta nada.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -2498,6 +2500,7 @@ Un jugador hizo clic en un bloque para picarlo. Ocurre una vez por clic, antes d
 | `face` | [`enum:Face`](types.md#face) | no | La cara en la que hizo clic. |
 | `item` | `item` | no | El objeto de la mano principal. Se omite si está vacía. Opcional. |
 | `instant` | `bool` | sí | Si el bloque se rompe al instante, como la hierba, y todos en modo creativo. Ponlo en true para romper uno que no lo haría. False no tiene efecto. |
+| `stays` | `bool` | no | Si no puede romperlo, como en el modo aventura, de modo que es solo un clic. Solo lo reciben los plugins hechos para Paper; si no, se omite. Opcional. |
 
 ## player_dig_abort
 

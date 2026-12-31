@@ -529,9 +529,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 En handling er et ord og en sammensatt NBT-tagg med det den trenger. Nøklene kan utelates der ikke noe annet står. En entitet i den er handlet som en long, `at` og `to` er lister med tre doubler, `pos` er en int-array med tre tall, og en tekst er NBT-en til en komponent.
 
-En handling utføres med en gang, etter det kallet allerede har lagt i kø for entiteter, så det neste kallet leser, har med resultatet. Den blir stående hvis kallet feiler senere, og pluginer får ingen hendelser om den, bortsett fra at det den satte ut, utløser `"entity_coming"` når kallet er ferdig. Håndterer en annen plugin `"entity_damage"`, venter `hurt` også til da, så den kan stoppe det. Med `after` i taggen utføres den når kallet er ferdig, og da får pluginer hendelser.
+En handling utføres med en gang, etter det kallet allerede har lagt i kø for entiteter, så det neste kallet leser, har med resultatet. Den blir stående hvis kallet feiler senere, og pluginer får ingen hendelser om den, bortsett fra at det den satte ut, utløser `"entity_coming"` når kallet er ferdig. Håndterer en annen plugin `"entity_damage"`, venter `hurt` også til da, så den kan stoppe det. Det samme gjør `break_block` når en annen plugin håndterer `"block_break"`. Med `after` i taggen utføres den når kallet er ferdig, og da får pluginer hendelser.
 
-I en håndterer for en hendelse er serveren midt i et steg. Der utføres en handling når steget er ferdig, og svaret er `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` og `"player_join"` er unntak: Der utføres handlinger med en gang. Handlingene til en native plugin venter alltid til kallet er ferdig.
+I en håndterer for en hendelse er serveren midt i et steg. Der utføres en handling når steget er ferdig, og svaret er `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` og `"player_join"` er unntak: Der utføres handlinger med en gang. Det gjelder også `break_block` i en `"block_break"` som fortsatt kan avbrytes, når ingen annen plugin lytter til at blokker ødelegges: Den blokken går først. Handlingene til en native plugin venter alltid til kallet er ferdig.
 
 Disse er for alle entiteter:
 
@@ -602,7 +602,9 @@ Disse er for spillere:
 | `cooldown` | Setter hvor lenge et item ikke kan brukes. | `group` og `ticks`. |
 | `mend` | Reparerer det spilleren har på seg, med erfaring. Svarer med hvor mye som er igjen, `left`. | `amount`. |
 | `active` | Regnes som noe spilleren gjorde, for `player-idle-timeout`. | |
-| `break_block` | Ødelegger en blokk med det spilleren holder, som om de hadde hakket den ut. Svarer `broke`. Med `told` blir ikke pluginens egne behandlere av `"block_break"` spurt, og når andre plugins lytter, ødelegges blokken idet kallet er over, uten svar. | `pos` og `told`, 0 eller 1. |
+| `break_block` | Ødelegger en blokk med det spilleren holder, som om de hadde hakket den ut. Svarer `broke`. Med `told` blir ikke pluginens egne behandlere av `"block_break"` spurt, og når andre plugins lytter, ødelegges blokken idet kallet er over, uten svar. Med `holds` holdes det som faller, tilbake i kallet: svaret har nummeret, `held`, og gjenstandene, `drops`, til `drop_held` eller slutten av kallet. Ødelegges blokken etter kallet, blir pluginens behandlere spurt om det som faller da, med `told` i hendelsen. Med `wears`, 0 eller 1, holdes også slitasjen på verktøyet tilbake: svaret har den som `wear`, før fortryllelser, til `wear_held`. | `pos`, `told`, 0 eller 1, `holds`, 0 eller 1, og `freed`, 1 for å ødelegge den uansett hva spilleren holder, når `get_break` sier at den er `refused`. `drops` og `xp` er det pluginens egne behandlere gjorde av det, og kommer i stedet for det blokken gir. |
+| `drop_held` | Lar det `break_block` holdt tilbake, falle. Det som fortsatt holdes tilbake når kallet er over, faller som det var, også erfaringen. | `held`, nummeret, og når det skal være andre, `drops` og `drop_data` slik `"block_break"` har dem. |
+| `wear_held` | Sliter verktøyet for en blokk som `break_block` ødela med `wears`, når pluginens egne behandlere har fått si sitt. Andre plugins som lytter til slitasje, blir spurt idet kallet er over, og da slites det. Slitasje som fortsatt holdes tilbake da, kommer etterpå. | `held`, nummeret, og `amount`, det som er igjen av slitasjen, 0 for ingen. |
 | `view_distance` | Setter hvor mange chunks unna spilleren får tilsendt, opptil det serveren sender. | `chunks`, eller 0 for like mange som serveren har. |
 | `simulation_distance` | Setter hvor mange chunks unna spilleren verden ticker, uansett hva serverens egen avstand er. | `chunks`, fra 2 til 32, eller 0 for like mange som serveren har. |
 | `save` | Lagrer spilleren nå. | |
@@ -671,6 +673,7 @@ En handling som begynner med `get_`, ser bare etter og svarer med det den fant, 
 | `get_sees` | 1, eller 0 der en plugin skjuler noe for spilleren. | `uuid`. |
 | `get_client` | Det serveren vet om klienten til spilleren, for eksempel `brand`, `address`, `input` og `idle_ms`. `loaded` er 1 når den har verdenen rundt spilleren. `made` finnes, som 1, for en spiller en plugin har laget, og som ikke har noen klient. | |
 | `get_respawn` | Hvor sengen eller ankeret til spilleren ville latt spilleren respawne: `dimension`, `at`, `yaw` og `pitch`. | |
+| `get_break` | Hva som ville hindret spilleren i å ødelegge en blokk, hver med 1 og bare når det gjelder: `refused`, at det spilleren holder, ikke kan i kreativ modus, som et sverd, `stays`, at bare spillmestere kan, og `barred`, spillmodusen de er i. Med `xp` også hvor mye erfaring blokken gir, `xp`, funnet ved en prøve når ingenting hindrer spilleren, blokken kan gi noe og serveren ikke er midt i et steg. Med `drops`, i en `"block_break"`, også hva hendelsens egen blokk gir nå, `drops`, når spilleren holder noe annet enn før, som når andre blokker som ble ødelagt i den hendelsen, brukte opp verktøyet. | `pos`, og `xp` og `drops`, 0 eller 1. |
 | `get_stat`, `get_cooldown` | `count` eller `ticks`. | `kind` og `value`, eller `group`. |
 
 Og for en verden, med `world_act`:

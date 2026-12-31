@@ -6,6 +6,7 @@ import jrt.block_states.{coming_state, state_at}
 import jrt.bodies.{Unborn, merged, tag_at, tag_uuid, uuid_tag}
 import jrt.classes.{BLOCK_BREAK_EVENT, BLOCK_DROP_ITEM_EVENT, BLOCK_MULTI_PLACE_EVENT, BLOCK_PLACE_EVENT, EQUIPMENT_SLOT, LATE_BLOCK}
 import jrt.entities.{never_came}
+import jrt.entity_host.{look}
 import jrt.enums_bukkit.{known}
 import jrt.events.{new_event}
 import jrt.game.{elements}
@@ -13,10 +14,12 @@ import jrt.happenings.{Happening, Reply}
 import jrt.ids.{random_uuid}
 import jrt.jobs.{after_ticks}
 import jrt.locations.{WORLD}
-import jrt.outside.{Uuid}
+import jrt.outside.{Place, Uuid}
 import jrt.player_events.{tell}
 import jrt.players.{entity_ref, player_ref}
+import jrt.tile_items.{block_name}
 import jrt.vm.{Vm}
+import jrt.world_entities.{tell_item}
 import jrt.worlds.{id_of, new_block, position, world_ref}
 import std.nbt.{Tag}
 
@@ -51,8 +54,27 @@ fn block_by(vm: mut Vm, e: Happening, who: Uuid, name: str) -> Ref? {
     return some(new_block(mut vm, world, x, y, z))
 }
 
+// Whether there's a block, and not only air or what's left of one that was in water.
+fn is_solid(vm: Vm, block: Ref) -> bool {
+    let ok((x, y, z)) = position(vm, block) else return false
+    let ok(world) = id_of(vm, vm.peek_r(block, WORLD)) else return false
+    let name = block_name(vm.host.block(world, x, y, z) ?? "minecraft:air")
+    return name != "minecraft:air" and name != "minecraft:cave_air" and name != "minecraft:void_air" and name != "minecraft:water" and name != "minecraft:lava"
+}
+
+// Whether the plugin may have changed what the player holds since the server last began to tell of a break, or since it was last told what drops.
+fn has_touched_hand(vm: Vm) -> bool {
+    return vm.has_broken or vm.host.bags.player_puts != vm.puts_before
+}
+
 //@on block_break org/bukkit/event/block/BlockExpEvent org/bukkit/event/block/BlockBreakEvent
 pub fn breaks(vm: mut Vm, e: Happening, reply: mut Reply) {
+    if vm.is_first {
+        vm.has_broken = false
+        vm.puts_before = vm.host.bags.player_puts
+    }
+    // One that this bundle had a player break, whose listeners heard of it in the call, `jrt.breaking`. Now it's about what drops.
+    if e.flag("told") { return }
     let who = e.player(vm, "player") else return
     let block = block_by(mut vm, e, who, "pos") else return
     let player = player_ref(mut vm, who)
@@ -61,10 +83,13 @@ pub fn breaks(vm: mut Vm, e: Happening, reply: mut Reply) {
     vm.put_r(event, BREAKER, player)
     vm.put_i(event, EXPERIENCE, had)
     vm.put_i(event, DROPS, 1)
+    let was_there = is_solid(vm, block)
     if tell(mut vm, event) {
         reply.cancel()
         return
     }
+    // One that a listener took away or broke itself doesn't break any more, so nobody hears of drops that never come.
+    if was_there and not is_solid(vm, block) { reply.set("drops", Tag.List([])) }
     let now = vm.peek_i(event, EXPERIENCE)
     if now != had {
         reply.set("xp", Tag.Int(now.max(0)))
@@ -109,11 +134,24 @@ fn changed_of(now: Tag, was: Tag, given: Tag, id: Uuid) -> Tag {
 /// make of each item, and whether it drops at all, and it spawns the very one they were shown.
 //@on block_break org/bukkit/event/block/BlockDropItemEvent
 pub fn drops(vm: mut Vm, e: Happening, reply: mut Reply) {
-    if (reply.cancelled ?? e.is_cancelled) or reply.changes.any(|c| c.0 == "drops") {
+    // One that nobody was to break, as by a creative player's sword, may have been let since. And a block that stays drops nothing, whatever they
+    // say of the break.
+    let was_off = reply.cancelled ?? (e.is_cancelled and not vm.takes_back)
+    if was_off or e.flag("stays") or reply.changes.any(|c| c.0 == "drops") {
         return
     }
-    let List(stacks) = e.tag("drops") ?? Tag.End else return
+    let List(rolled) = e.tag("drops") ?? Tag.End else return
     let who = e.player(vm, "player") else return
+    var stacks = rolled.copy()
+    var given: List<Tag> = if let List(all) = e.tag("drop_data") ?? Tag.End { all.copy() } else { [] }
+    // Where they had the player break others as they heard of the break, the tool may be used up, and they may have put another in the hand. Then it
+    // drops by the hand that's left, as recorded on Paper 26.4.1 (rounds 166 and 169).
+    if has_touched_hand(vm) {
+        if let List(now) = (look(vm.host, who, "get_break", [("pos", e.tag("pos") ?? Tag.End), ("drops", Tag.Byte(1))]) ?? Tag.End).get("drops") ?? Tag.End {
+            stacks = now.copy()
+            given = []
+        }
+    }
     // One that drops nothing is told of with no items, in creative too, as recorded on Paper 26.4.1.
     let block = block_by(mut vm, e, who, "pos") else return
     let ok(was) = state_at(mut vm, block, false) else return
@@ -125,7 +163,28 @@ pub fn drops(vm: mut Vm, e: Happening, reply: mut Reply) {
     let melts = stacks.is_empty() and vm.host.game_mode(who) != 1 and vm.host.block(world, at.0, at.1, at.2) == some("minecraft:ice") and (vm.host.block(world, at.0, at.1 - 1, at.2) ?? "minecraft:air") != "minecraft:air"
     let gone = table.value.parse(if is_wet or melts { "minecraft:water" } else { "minecraft:air" }) else return
     vm.host.show_block(world, at, gone, none)
-    let List(given) = e.tag("drop_data") ?? Tag.List([]) else return
+    let left = tell_drops(mut vm, who, block, was, (world.copy(), at), stacks, given, false)
+    // What they were told of is what falls, also where they changed the hand only now.
+    if has_touched_hand(vm) and not left.any(|c| c.0 == "drops") { reply.set("drops", Tag.List(stacks)) }
+    vm.has_broken = false
+    vm.puts_before = vm.host.bags.player_puts
+    for (name, to) in left { reply.set(name, to.copy()) }
+    // The server still has the block, so what they put in its place comes after it's gone.
+    for s in vm.host.take_shown() {
+        if s.is_changed {
+            let later = vm.new_object(LATE_BLOCK)
+            vm.put_r(later, 0, block)
+            vm.put_i(later, 0, s.state)
+            _ = after_ticks(mut vm, later, NULL, 0, 0)
+        }
+    }
+}
+
+/// `BlockDropItemEvent` of `block`, which was `was`, broken by the player `who`: what the server is to be told of the drops as the listeners left
+/// them. `given` is what the plugins of another file gave each of them. Where they fall as this call `goes_on`, each that's left has its
+/// `ItemSpawnEvent` here too, in their order, once all have heard of the block, as recorded on Paper 26.4.1 (round 163).
+pub fn tell_drops(vm: mut Vm, who: Uuid, block: Ref, was: Ref, place: (String, (i32, i32, i32)), stacks: List<Tag>, given: List<Tag>, goes_on: bool) -> List<(str, Tag)> {
+    let (world, at) = place
     let known_data = given.len() == stacks.len()
     var made: List<(Ref, Uuid, Tag, Tag)> = []
     for (i, stack) in stacks.enumerate() {
@@ -141,33 +200,25 @@ pub fn drops(vm: mut Vm, e: Happening, reply: mut Reply) {
     vm.put_r(event, ITEMS, items)
     let is_off = tell(mut vm, event)
     let kept: List<Ref> = if let ok(all) = elements(mut vm, items) { all } else { [] }
+    let spot = Place { world: world.copy(), x: f64(at.0) + 0.5, y: f64(at.1) + 0.5, z: f64(at.2) + 0.5 }
     var left: List<Tag> = []
     var data: List<Tag> = []
     for (item, id, whole, its) in made {
+        let is_let = not is_off and kept.contains(item) and vm.host.unborn.any(|u| u.id == id and not u.is_gone)
+        let comes = is_let and not (goes_on and tell_item(mut vm, id, item, spot))
         let i = vm.host.unborn.position(|u| u.id == id) else continue
         let now = vm.host.unborn.swap_remove(i)
-        if not is_off and not now.is_gone and kept.contains(item) {
+        if comes and not now.is_gone {
             left.push(tag_at(now.tag, "Item") ?? Tag.End)
             data.push(changed_of(now.tag, whole, its, id))
         } else {
             never_came(mut vm, item, id)
         }
     }
-    if left != stacks {
-        reply.set("drops", Tag.List(left))
-    }
-    if not data.is_empty() {
-        reply.set("drop_data", Tag.List(data))
-    }
-    // The server still has the block, so what they put in its place comes after it's gone.
-    for s in vm.host.take_shown() {
-        if s.is_changed {
-            let later = vm.new_object(LATE_BLOCK)
-            vm.put_r(later, 0, block)
-            vm.put_i(later, 0, s.state)
-            _ = after_ticks(mut vm, later, NULL, 0, 0)
-        }
-    }
+    var out: List<(str, Tag)> = []
+    if left != stacks { out.push(("drops", Tag.List(left))) }
+    if not data.is_empty() { out.push(("drop_data", Tag.List(data))) }
+    return out
 }
 
 //@ calcite/LateBlock.run()V
@@ -203,9 +254,11 @@ pub fn places(vm: mut Vm, e: Happening, reply: mut Reply) {
     let ok(world) = id_of(vm, there) else return
     let state = e.int("state") else return
     let table = block_table(mut vm)
-    let other = other_half(table.value.text(state), at)
-    let event = new_event(mut vm, if other == none { BLOCK_PLACE_EVENT } else { BLOCK_MULTI_PLACE_EVENT }, block)
     let was = vm.host.state_replaced(world, at.0, at.1, at.2)
+    // A door that's there already, and is only waxed or scraped, is told of by the half that's clicked, as recorded on Paper 26.4.1 (round 174).
+    let is_there = table.value.name_of(was).ends_with("_door") and table.value.name_of(state).ends_with("_door")
+    let other: ((i32, i32, i32), String)? = if is_there { none } else { other_half(table.value.text(state), at) }
+    let event = new_event(mut vm, if other == none { BLOCK_PLACE_EVENT } else { BLOCK_MULTI_PLACE_EVENT }, block)
     vm.put_i(event, REPLACED, was)
     if let (its, half) = other {
         let second = new_block(mut vm, there, its.0, its.1, its.2)
@@ -222,7 +275,9 @@ pub fn places(vm: mut Vm, e: Happening, reply: mut Reply) {
         }
     }
     vm.host.show_block(world, at, state, e.tag("data"))
-    let against = block_by(mut vm, e, who, "against") ?? block
+    // Powder snow out of a bucket is against itself, as recorded on Paper 26.4.1 (round 174).
+    let is_snow = table.value.name_of(state) == "minecraft:powder_snow"
+    let against = if is_snow { block } else { block_by(mut vm, e, who, "against") ?? block }
     vm.put_r(event, AGAINST, against)
     let player = player_ref(mut vm, who)
     vm.put_r(event, PLACER, player)

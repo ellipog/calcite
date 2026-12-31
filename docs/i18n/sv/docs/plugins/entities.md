@@ -529,9 +529,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 En handling är ett ord och ett NBT-compound med det den behöver, vars nycklar kan utelämnas där inget annat sägs. En entitet i det är dess handtag som en long, `at` och `to` är listor med tre double-värden, `pos` är en int-array med tre tal och en text är en komponents NBT.
 
-En handling görs direkt, efter det som anropet redan har köat för entiteter, så att det anropet läser härnäst har med resultatet. Den står kvar om anropet misslyckas senare, och plugins får inga händelser om den, förutom att det den skapade utlöser `"entity_coming"` när anropet är slut. Hanterar en annan plugin `"entity_damage"` väntar även `hurt` till dess, så att den kan stoppa det. Med `after` i compoundet görs den när anropet är slut, och då får plugins händelser.
+En handling görs direkt, efter det som anropet redan har köat för entiteter, så att det anropet läser härnäst har med resultatet. Den står kvar om anropet misslyckas senare, och plugins får inga händelser om den, förutom att det den skapade utlöser `"entity_coming"` när anropet är slut. Hanterar en annan plugin `"entity_damage"` väntar även `hurt` till dess, så att den kan stoppa det. Detsamma gör `break_block` om en annan plugin hanterar `"block_break"`. Med `after` i compoundet görs den när anropet är slut, och då får plugins händelser.
 
-I en händelses hanterare är servern mitt i ett steg, så där görs en handling när steget är slut och svaret är `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` och `"player_join"` är undantag: där görs handlingar direkt. En native-plugins handlingar väntar alltid tills dess anrop är slut.
+I en händelses hanterare är servern mitt i ett steg, så där görs en handling när steget är slut och svaret är `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` och `"player_join"` är undantag: där görs handlingar direkt. Det gäller även `break_block` i en `"block_break"` som fortfarande kan avbrytas, när inget annat plugin lyssnar på att block förstörs: det blocket går först. En native-plugins handlingar väntar alltid tills dess anrop är slut.
 
 De här är för alla entiteter:
 
@@ -602,7 +602,9 @@ De här är för spelare:
 | `cooldown` | Sätter hur länge ett föremål inte kan användas. | `group` och `ticks`. |
 | `mend` | Lagar det spelaren har på sig med erfarenhet. Svarar med hur mycket som är kvar, `left`. | `amount`. |
 | `active` | Räknas som något spelaren gjorde, för `player-idle-timeout`. | |
-| `break_block` | Har sönder ett block med det spelaren håller i, som om de hade brutit det. Svarar `broke`. Med `told` tillfrågas inte pluginens egna hanterare av `"block_break"`, och när andra plugin lyssnar går blocket sönder när anropet är över, utan svar. | `pos` och `told`, 0 eller 1. |
+| `break_block` | Har sönder ett block med det spelaren håller i, som om de hade brutit det. Svarar `broke`. Med `told` tillfrågas inte pluginens egna hanterare av `"block_break"`, och när andra plugin lyssnar går blocket sönder när anropet är över, utan svar. Med `holds` hålls det som faller tillbaka i anropet: svaret har numret, `held`, och föremålen, `drops`, till `drop_held` eller slutet av anropet. Går blocket sönder efter anropet tillfrågas pluginens hanterare om det som faller då, med `told` i händelsen. Med `wears`, 0 eller 1, hålls även slitaget på verktyget tillbaka: svaret har det som `wear`, före förtrollningar, till `wear_held`. | `pos`, `told`, 0 eller 1, `holds`, 0 eller 1, och `freed`, 1 för att ha sönder det vad spelaren än håller i, när `get_break` säger att det är `refused`. `drops` och `xp` är vad pluginens egna hanterare gjorde av det, och kommer i stället för det blocket ger. |
+| `drop_held` | Låter det som `break_block` höll tillbaka falla. Det som fortfarande hålls tillbaka när anropet är över faller som det var, även erfarenheten. | `held`, numret, och när det ska vara andra, `drops` och `drop_data` så som `"block_break"` har dem. |
+| `wear_held` | Sliter verktyget för ett block som `break_block` hade sönder med `wears`, när pluginens egna hanterare har fått säga sitt. Andra plugin som lyssnar på slitage tillfrågas när anropet är över, och då slits det. Slitage som fortfarande hålls tillbaka då kommer efteråt. | `held`, numret, och `amount`, det som är kvar av slitaget, 0 för inget. |
 | `view_distance` | Anger hur många chunkar bort spelaren får skickade, upp till vad servern skickar. | `chunks`, eller 0 för lika många som servern har. |
 | `simulation_distance` | Anger hur många chunkar bort från spelaren världen tickar, oavsett serverns eget avstånd. | `chunks`, från 2 till 32, eller 0 för lika många som servern har. |
 | `save` | Sparar spelaren nu. | |
@@ -671,6 +673,7 @@ En handling vars namn börjar med `get_` bara tittar och svarar med det den fann
 | `get_sees` | 1, eller 0 där en plugin döljer något för spelaren. | `uuid`. |
 | `get_client` | Vad servern vet om spelarens klient, som `brand`, `address`, `input` och `idle_ms`. `loaded` är 1 när den har världen runt spelaren. `made` finns, som 1, för en spelare som en plugin har skapat och som inte har någon klient. | |
 | `get_respawn` | Var spelarens säng eller ankare skulle låta spelaren återuppstå: `dimension`, `at`, `yaw` och `pitch`. | |
+| `get_break` | Vad som skulle hindra spelaren från att ha sönder ett block, vart och ett med 1 och bara när det gäller: `refused`, att det spelaren håller i inte kan i kreativt läge, som ett svärd, `stays`, att bara spelledare får, och `barred`, spelläget de är i. Med `xp` även hur mycket erfarenhet blocket ger, `xp`, funnet genom ett prov när inget hindrar spelaren, blocket kan ge någon och servern inte är mitt i ett steg. Med `drops`, i en `"block_break"`, även vad händelsens eget block ger nu, `drops`, när spelaren håller i något annat än förut, som när andra block som gick sönder i den händelsen förbrukade verktyget. | `pos`, samt `xp` och `drops`, 0 eller 1. |
 | `get_stat`, `get_cooldown` | `count` eller `ticks`. | `kind` och `value`, eller `group`. |
 
 Och för en värld, med `world_act`:

@@ -296,7 +296,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"player_use_item"` | ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*?, `block`?, `face`?, `at`? |
 | `"bucket_use"` | ja | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
 | `"player_swing"` | ja | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`?, `entity`? |
-| `"player_hit_block"` | ja | `player`, `pos`, `face`, `item`?, `instant`* |
+| `"player_hit_block"` | ja | `player`, `pos`, `face`, `item`?, `instant`*, `stays`? |
 | `"player_dig_abort"` | nej | `player`, `pos`, `item`? |
 | `"player_release_item"` | nej | `player`, `hand`, `item`, `ticks` |
 | `"item_cooldown"` | ja | `player`, `group`, `item`?, `ticks`* |
@@ -442,7 +442,7 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 | Händelse | Kan avbrytas | Fält |
 | --- | --- | --- |
 | `"player_break_check"` | ja | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
-| `"block_break"` | ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*? |
+| `"block_break"` | ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*?, `stays`?, `told`? |
 | `"player_mined"` | nej | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | ja | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
@@ -767,7 +767,7 @@ Vänta på `opened`. Vid `click` förblir ögonblicksbilden skrivskyddad. I ett 
 
 Använd `inventory_close_virtual(player, view)` för att stänga menyn. Glöm vyn vid `closed`, `rejected` eller omladdning. En frånkopplad spelare kan ha bara en `uuid`. Behåll aldrig inventariehandtag mellan återanrop. Kasta sparade vy-id:n när spelaren kopplar från eller du får `"hot_restart_adopt"`. Vy-id:n hör till en serverkörning.
 
-En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöser kör något som servern inte kan ta tillbaka, som ett pluginkommando eller en ändring av en annan spelare: då är blocket borta och belöningen har körts, så `Event.cancel` returnerar `denied`. Inte heller en vars brytande uppdaterar ett block som en plugin gör anspråk på med `"block_rules"`, eftersom servern inte kan fråga den pluginen före brytandet. Dess `drops` och `xp` kan fortfarande ändras, utom en sort som det redan spawnat något av, som en kistas innehåll eller en ugns XP. `ctx.event_flags()` talar om det för hanteraren i förväg.
+En `"block_break"` kan inte avbrytas när framstegsbelöningarna som den utlöser kör något som servern inte kan ta tillbaka, som ett pluginkommando eller en ändring av en annan spelare: då är blocket borta och belöningen har körts, så `Event.cancel` returnerar `denied`. Inte heller en vars brytande uppdaterar ett block som en plugin gör anspråk på med `"block_rules"`, eftersom servern inte kan fråga den pluginen före brytandet. Dess `drops` och `xp` kan fortfarande ändras, utom en sort som det redan spawnat något av, som en kistas innehåll eller en ugns XP. `ctx.event_flags()` talar om det för hanteraren i förväg. Plugin gjorda för Paper får också veta om ett block som inte kommer att gå sönder: avbrutet från början när det en kreativ spelare håller i inte kan ha sönder det, som ett svärd, och med `stays` när bara spelledare får. Tar något av dem tillbaka avbrottet går det första sönder ändå, och då får alla andra plugin veta det som vanligt. Inget annat plugin får veta om ett som står kvar.
 
 `"block_place"` utlöses efter interaktions- och placeringskontroller, innan servern skriver blocket eller förbrukar föremålet. `pos` är målet och `against` är blocket som spelaren klickade på eller siktade på i vatten. Att avbryta lämnar världen och den hållna stacken oförändrade av placeringen. Ett giltigt ersättnings-`state` placeras i stället för föremålets tillstånd; ogiltiga tillstånd och ändringar av placeringar med flera block som sängar och dörrar lämnar det ursprungliga tillståndet kvar. För ett block med blockentitet är `data` det den kommer att ha, som föremålet ger den. En hanterare kan ändra det, och blocket får det när det är placerat.
 

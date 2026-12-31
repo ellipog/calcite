@@ -258,6 +258,8 @@ Ein Spieler hat einen Block abgebaut. Bei Abbruch bleibt der Block erhalten. Der
 | `xp` | `i32` | ja | Die abgegebenen Erfahrungspunkte. |
 | `input_flags` | `i32` | nein | Die letzten vom Client im Tick des Blockabbaus gemeldeten Bewegungseingaben, auch bei Folgeaktionen: vorwärts 1, rückwärts 2, links 4, rechts 8, springen 16, schleichen 32, sprinten 64. Nicht definierte höhere Bits werden gelöscht. Dies sind Eingaben, keine physischen Tastencodes oder Belege für eine Bewegung. Optional. |
 | `drop_data` | `list:nbt` | ja | Was ein Plugin den fallenden Gegenstandsentitäten gegeben hat, eine Compound je Eintrag in `drops`, in derselben Reihenfolge. Jede wird beim Spawnen mit ihrem Gegenstand zusammengeführt, wie `nbt` bei `item_drop`, und er bekommt ihre `UUID`. Fehlt, bis ein Plugin es setzt. Eine Liste mit einer anderen Länge als `drops` bewirkt nichts. Hinzugefügt in Calcite 1.900. Optional. |
+| `stays` | `bool` | nein | Ob der Block stehen bleibt, was auch immer mit dem Ereignis geschieht, wie ein Befehlsblock bei einem Spieler ohne Berechtigung. Nur für Paper gemachte Plugins erfahren davon; entfällt sonst. Seit 1.900. Optional. |
+| `told` | `bool` | nein | Ob das Plugin den Spieler den Block selbst mit `break_block` abbauen ließ und davon schon weiß, sodass es nur noch um das Fallende geht. Entfällt sonst. Seit 1.900. Optional. |
 
 ## block_place
 
@@ -2099,7 +2101,7 @@ Das Ergebnis des vorgemerkten Wurfs. Erfordert `world_write`. Nur die anfragende
 
 ## entity_change_block
 
-Eine Entität ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, ein fallender Block landet, ein Schaf grast, ein Zombie bricht eine Tür auf, ein Mob oder ein Spieler zertrampelt Ackerboden, ein Spieler isst von einem Kuchen, steckt eine Kerze darauf, füllt einen Komposter, bearbeitet einen Block mit Hacke, Schaufel oder Axt, wachst Kupfer, setzt ein Enderauge in einen Rahmen, pflückt Leuchtbeeren, bringt Redstone-Erz zum Leuchten, schmilzt Pulverschnee oder neigt ein großes Tropfblatt, ein brennender Pfeil zündet TNT, eine geworfene Wasserflasche löscht ein Feuer, ein Verwüster oder Wither zerstört, was im Weg ist, oder ein Boot ein Seerosenblatt. Bei einem Abbruch bleibt der Block. Ein abgelehnter fallender Block verschwindet und lässt nichts fallen.
+Eine Entität ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, ein fallender Block landet, ein Schaf grast, ein Zombie bricht eine Tür auf, ein Mob oder ein Spieler zertrampelt Ackerboden, ein Spieler isst von einem Kuchen, steckt eine Kerze darauf, füllt einen Komposter, bearbeitet einen Block mit Hacke, Schaufel oder Axt, wachst Kupfer, setzt ein Enderauge in einen Rahmen, gießt Wasser auf Erde, bürstet seltsamen Sand oder Kies, pflückt Leuchtbeeren, bringt Redstone-Erz zum Leuchten, schmilzt Pulverschnee oder neigt ein großes Tropfblatt, ein brennender Pfeil zündet TNT, eine geworfene Wasserflasche löscht ein Feuer, ein Verwüster oder Wither zerstört, was im Weg ist, oder ein Boot ein Seerosenblatt. Bei einem Abbruch bleibt der Block. Ein abgelehnter fallender Block verschwindet und lässt nichts fallen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2498,6 +2500,7 @@ Ein Spieler hat einen Block angeklickt, um ihn abzubauen. Das Ereignis kommt ein
 | `face` | [`enum:Face`](types.md#face) | nein | Die angeklickte Seite. |
 | `item` | `item` | nein | Der Gegenstand in der Haupthand. Entfällt bei leerer Hand. Optional. |
 | `instant` | `bool` | ja | Ob der Block sofort zerbricht, wie Gras und im Kreativmodus jeder Block. Setze true, um einen zu zerbrechen, der es sonst nicht täte. False wird ignoriert. |
+| `stays` | `bool` | nein | Ob der Spieler ihn nicht abbauen darf, wie im Abenteuermodus, sodass es bei einem Klick bleibt. Nur für Paper gemachte Plugins erfahren davon; entfällt sonst. Optional. |
 
 ## player_dig_abort
 

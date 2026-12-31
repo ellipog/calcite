@@ -1,0 +1,229 @@
+/// Two converted plugins in one bundle, on a live server (CAL-2839): one has a player break blocks with `Player.breakBlock`, the other
+/// listens to what drops from them. It hears of each once, before it falls, and what it makes of it is what falls: nothing, something else
+/// or as it was, as recorded on Paper 26.4.1 (rounds 163 and 164). So it is within the event of a block the player breaks by hand, and where the
+/// block breaks after the call, as another plugin's file listens to breaks.
+module test.plugin_java_own_drops
+
+import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{copy, make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const FELLER: str = #"
+command fells
+  World w = Bukkit.getWorld("world")
+  log "fells", Bukkit.getPlayer("Ann").breakBlock(w.getBlockAt(6, -60, 0)), w.getBlockAt(6, -60, 0).getType()
+command nests
+  World w = Bukkit.getWorld("world")
+  log "nests", Bukkit.getPlayer("Ann").breakBlock(w.getBlockAt(2, -60, 0))
+on BlockBreakEvent
+  if e.getBlock().getType().equals(Material.SHORT_GRASS)
+    World w = Bukkit.getWorld("world")
+    log "within", Bukkit.getPlayer("Ann").breakBlock(w.getBlockAt(6, -60, 0))
+  end
+"#
+
+const PICKER: str = #"
+field String way
+enable
+  way = "looks"
+command picks
+  way = Arrays.asList(args).get(0) as String
+on BlockBreakEvent HIGH
+  if way.equals("bares")
+    e.setDropItems(false)
+  end
+on ItemSpawnEvent
+  log "falls", e.getEntity().getItemStack().getType()
+on BlockDropItemEvent
+  log "drops", e.getItems().size(), e.getBlockState().getType(), e.getBlock().getType()
+  if way.equals("clears")
+    e.getItems().clear()
+  end
+  if way.equals("swaps")
+    for Item item : e.getItems()
+      item.setItemStack(new ItemStack(Material.STICK, 5))
+    end
+  end
+  if way.equals("cancels")
+    e.setCancelled(true)
+  end
+  if way.equals("throws")
+    log "never", Integer.parseInt(way)
+  end
+  if way.equals("kicks")
+    Bukkit.getPlayer("Ann").kick(Component.text("Go now"))
+  end
+  if way.equals("stops")
+    getServer().getPluginManager().disablePlugin(this)
+  end
+"#
+
+const BESIDE: str = #"
+on BlockBreakEvent MONITOR
+  log "sees", e.getBlock().getType()
+"#
+
+const WEARER: str = #"
+on PlayerItemDamageEvent
+  log "wears", e.getItem().getType(), e.getDamage()
+  e.setDamage(3)
+"#
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+}
+
+impl Scene {
+    fn comes(mut self) {
+        self.ann = self.s.join("Ann")
+        self.s.rig.accept_pending(self.ann)
+        for l in ["gamemode survival Ann", "tp Ann 0.5 -60 0.5 -90 40"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(3)
+        self.s.rig.accept_pending(self.ann)
+        self.s.rig.send(self.ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 40.0f32, flags: ON_GROUND }, State.Play))
+        self.s.rig.tick_n(2)
+    }
+
+    // Puts a log there, and the grass in front of it, and does `line`, or has Ann break the grass by hand. Gives what the plugins logged.
+    fn after(mut self, line: str) -> List<String> {
+        for l in ["item replace entity Ann weapon.mainhand with iron_axe", "kill @e[type=minecraft:item]", "setblock 6 -60 0 minecraft:oak_log", "setblock 2 -60 0 minecraft:short_grass"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+        if line == "by hand" {
+            self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 4u8, sequence: 1 }, State.Play))
+        } else { self.s.rig.console(line) }
+        self.s.rig.tick_n(3)
+        self.s.listen()
+        let gone = answer_fast(mut self.s.rig, "execute if block 6 -60 0 minecraft:air")
+        self.s.want(gone.contains("passed"), "{line}: the log is still there: {gone}")
+        // The two in one file log by their own names, as on Paper.
+        let all = self.s.log.map(|l| l.replace("[Feller] ", "[feller] ").replace("[Picker] ", "[picker] "))
+        return all.filter(|l| l.starts_with("[feller] ") or l.starts_with("[picker] ") or l.starts_with("[beside] ") or l.starts_with("[wearer] ")).map(|l| l.copy())
+    }
+
+    // What's wrong so far, where a listener that throws is a fault that belongs there.
+    fn is_well(self) {
+        assert(self.s.wrong.is_empty(), self.s.wrong.join("\n"))
+    }
+
+    // What lies there: one stack of `item`, or nothing at all.
+    fn lies(mut self, what: String, item: String, count: i32) {
+        let all = answer_fast(mut self.s.rig, "execute if entity @e[type=minecraft:item]")
+        self.s.want(all.contains(if count == 0 { "failed" } else { "Count: 1" }), "{what}: {all}")
+        if count == 0 { return }
+        let one = answer_fast(mut self.s.rig, "execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:{item}\",count:{count}\}\}]")
+        self.s.want(one.contains("passed"), "{what}, {count} of {item}: {one}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    var jars: List<String> = []
+    for (name, lines) in [("Feller", FELLER), ("Picker", PICKER), ("Beside", BESIDE), ("Wearer", WEARER)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, lines))!
+        jars.push(jar)
+    }
+    let made = convert(calx.copy(), jars[..2].copy(), join(plugins.copy(), "pair.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+
+    var t = Scene { s: Server.start(dir.copy()) }
+    t.s.rig.console("gamerule minecraft:spawn_mobs false")
+    // What's there is looked at while she's gone too.
+    t.s.rig.console("forceload add 0 0")
+    t.comes()
+    // Within the call, once the block is gone and before `breakBlock` returns, and then each item that's left. With no drops at all there's no event
+    // of them.
+    let drops = "[picker] drops 1 OAK_LOG AIR"
+    let returns = "[feller] fells true AIR"
+    let ways: List<(str, List<String>, str, i32)> = [
+        ("looks", [String(drops), "[picker] falls OAK_LOG", String(returns)], "oak_log", 1), ("clears", [String(drops), String(returns)], "", 0),
+        ("swaps", [String(drops), "[picker] falls STICK", String(returns)], "stick", 5), ("cancels", [String(drops), String(returns)], "", 0),
+        ("throws", [String(drops), "[picker] threw java.lang.NumberFormatException: For input string: \"throws\"", "[picker] falls OAK_LOG", String(returns)], "oak_log", 1), ("bares", [String(returns)], "", 0),
+    ]
+    for (way, want, item, count) in ways {
+        t.s.rig.console("picks {way}")
+        let told = t.after("fells")
+        t.s.want(told == want, "it {way}: {told}")
+        t.lies("it {way}", String(item), count)
+    }
+    // One that breaks in the middle of another's event, which the plugin itself set off or the player did.
+    t.s.rig.console("picks looks")
+    let nested = t.after("nests")
+    let inner: List<String> = [String(drops), "[picker] falls OAK_LOG", "[feller] within true", "[picker] drops 0 SHORT_GRASS AIR", "[feller] nests true"]
+    t.s.want(nested == inner, "one within another: {nested}")
+    t.lies(String("one within another"), String("oak_log"), 1)
+    let by_hand = t.after("by hand")
+    t.s.want(by_hand == inner[..4], "within the player's own: {by_hand}")
+    t.lies(String("within the player's own"), String("oak_log"), 1)
+    t.s.rig.console("picks swaps")
+    _ = t.after("by hand")
+    t.lies(String("changed within the player's own"), String("stick"), 5)
+    // The player's gone as it's told of, and the plugin that listens is.
+    t.s.rig.console("picks kicks")
+    let kicked = t.after("fells")
+    t.s.want(kicked.contains(String(drops)), "a kick: {kicked}")
+    t.lies(String("a kick"), String("oak_log"), 1)
+    t.comes()
+    t.s.rig.console("picks stops")
+    let stopped = t.after("fells")
+    t.s.want(stopped.contains(String(drops)), "a plugin that stops itself: {stopped}")
+    t.lies(String("a plugin that stops itself"), String("oak_log"), 1)
+    t.s.stop()
+    t.is_well()
+
+    // With another file that listens to breaks the block goes after the call, and the drops are told of then, once.
+    _ = convert(calx, [jars[2].copy()], join(plugins, "beside.calcite"))
+    var u = Scene { s: Server.start(dir.copy(), plugins: 2) }
+    u.s.rig.console("gamerule minecraft:spawn_mobs false")
+    u.comes()
+    let later: List<(str, List<String>, str, i32)> = [
+        ("looks", [String(drops), "[picker] falls OAK_LOG"], "oak_log", 1), ("clears", [String(drops)], "", 0), ("swaps", [String(drops), "[picker] falls STICK"], "stick", 5), ("bares", [], "", 0),
+    ]
+    for (way, rest, item, count) in later {
+        u.s.rig.console("picks {way}")
+        let told = u.after("fells")
+        var want: List<String> = ["[feller] fells true OAK_LOG", "[beside] sees OAK_LOG"]
+        want.extend(rest.copy())
+        u.s.want(told == want, "beside another, it {way}: {told}")
+        u.lies("beside another, it {way}", String(item), count)
+    }
+    u.s.stop()
+    u.s.all_well()
+
+    // One in another file that only listens to the tool's wear doesn't keep the block from breaking in the call. It's asked as that ends, and what
+    // it makes of the wear holds.
+    let other = temp_dir()!
+    make_dir_all(join(other.copy(), "plugins"))!
+    copy(join(plugins, "pair.calcite"), join(other.copy(), "plugins/pair.calcite"))!
+    _ = convert(calx, [jars[3].copy()], join(other.copy(), "plugins/wearer.calcite"))
+    var v = Scene { s: Server.start(other.copy(), plugins: 2) }
+    v.s.rig.console("gamerule minecraft:spawn_mobs false")
+    v.comes()
+    let worn = v.after("fells")
+    v.s.want(worn == [String(drops), "[picker] falls OAK_LOG", String(returns), "[wearer] wears IRON_AXE 1"], "beside one that hears of wear: {worn}")
+    v.lies(String("beside one that hears of wear"), String("oak_log"), 1)
+    let tool = answer_fast(mut v.s.rig, "execute if items entity Ann weapon.mainhand minecraft:iron_axe[damage=3]")
+    v.s.want(tool.contains("passed"), "the wear it chose: {tool}")
+    v.s.stop()
+    v.s.all_well()
+    remove_dir_all(other)!
+    remove_dir_all(dir)!
+    println("ok")
+}

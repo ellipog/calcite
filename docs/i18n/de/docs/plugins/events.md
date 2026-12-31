@@ -296,7 +296,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"player_use_item"` | Ja | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*?, `block`?, `face`?, `at`? |
 | `"bucket_use"` | Ja | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
 | `"player_swing"` | Ja | `player`, `hand`, `item`?, `sneaking`, `block`?, `face`?, `entity`? |
-| `"player_hit_block"` | Ja | `player`, `pos`, `face`, `item`?, `instant`* |
+| `"player_hit_block"` | Ja | `player`, `pos`, `face`, `item`?, `instant`*, `stays`? |
 | `"player_dig_abort"` | Nein | `player`, `pos`, `item`? |
 | `"player_release_item"` | Nein | `player`, `hand`, `item`, `ticks` |
 | `"item_cooldown"` | Ja | `player`, `group`, `item`?, `ticks`* |
@@ -442,7 +442,7 @@ Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits ve
 | Ereignis | Abbrechbar | Felder |
 | --- | --- | --- |
 | `"player_break_check"` | Ja | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `input_flags`? |
-| `"block_break"` | Ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*? |
+| `"block_break"` | Ja | `player`, `pos`, `state`, `drops`*, `xp`*, `input_flags`?, `drop_data`*?, `stays`?, `told`? |
 | `"player_mined"` | Nein | `player`, `world`, `pos`, `state`, `op`, `origin`, `secondary`, `xp`, `instant_xp`*, `input_flags`? |
 | `"block_place"` | Ja | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | Ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
@@ -767,7 +767,7 @@ Warte auf `opened`. Bei `click` bleibt die Momentaufnahme schreibgeschützt. Nut
 
 Schließe das Menü mit `inventory_close_virtual(player, view)`. Verwirf die Ansicht bei `closed`, `rejected` oder beim Neuladen. Nach einem Verbindungsabbruch ist möglicherweise nur noch die `uuid` des Spielers vorhanden. Bewahre Inventar-Handles nie über einen Callback hinaus auf. Lösche gespeicherte Ansichts-IDs bei einem Verbindungsabbruch oder beim Empfang von `"hot_restart_adopt"`. Sie gelten nur bis zum nächsten Serverstart.
 
-`"block_break"` lässt sich nicht mehr abbrechen, sobald eine dadurch ausgelöste Fortschrittsbelohnung etwas Unumkehrbares bewirkt, etwa einen Plugin-Befehl oder eine Änderung an einem anderen Spieler. Dann ist der Block bereits weg und die Belohnung ausgeführt. `Event.cancel` gibt daher `denied` zurück. Auch wenn der Abbau einen Block aktualisiert, für den ein Plugin über `"block_rules"` zuständig ist, ist kein Abbruch möglich. Der Server kann das Plugin vor dem Abbau nicht befragen. `drops` und `xp` lassen sich weiterhin ändern, sofern von der jeweiligen Art noch nichts erschienen ist, etwa der Inhalt einer Truhe oder die Erfahrung eines Ofens. Mit `ctx.event_flags()` prüfst du das vorab.
+`"block_break"` lässt sich nicht mehr abbrechen, sobald eine dadurch ausgelöste Fortschrittsbelohnung etwas Unumkehrbares bewirkt, etwa einen Plugin-Befehl oder eine Änderung an einem anderen Spieler. Dann ist der Block bereits weg und die Belohnung ausgeführt. `Event.cancel` gibt daher `denied` zurück. Auch wenn der Abbau einen Block aktualisiert, für den ein Plugin über `"block_rules"` zuständig ist, ist kein Abbruch möglich. Der Server kann das Plugin vor dem Abbau nicht befragen. `drops` und `xp` lassen sich weiterhin ändern, sofern von der jeweiligen Art noch nichts erschienen ist, etwa der Inhalt einer Truhe oder die Erfahrung eines Ofens. Mit `ctx.event_flags()` prüfst du das vorab. Für Paper gemachte Plugins erfahren auch von einem Block, der nicht abgebaut wird: von Anfang an abgebrochen, wenn ihn das, was ein Kreativspieler hält, nicht abbauen kann, etwa ein Schwert, und mit `stays`, wenn das nur Spielleiter dürfen. Nimmt eines von ihnen den Abbruch zurück, wird der erste doch abgebaut, und dann erfahren alle anderen Plugins davon wie von jedem Abbau. Von einem, der stehen bleibt, erfährt kein anderes Plugin.
 
 `"block_place"` tritt nach der Interaktions- und Platzierungsprüfung auf, bevor der Server den Block setzt oder den Gegenstand verbraucht. `pos` bezeichnet das Ziel und `against` den angeklickten oder auf dem Wasser anvisierten Block. Bei einem Abbruch verändert die Platzierung weder die Welt noch den gehaltenen Stapel. Ein gültiger Ersatzwert für `state` überschreibt den vom Gegenstand vorgegebenen Zustand. Bei ungültigen Werten und Platzierungen aus mehreren Blöcken wie Betten und Türen bleibt der ursprüngliche Zustand erhalten. Bei einem Block mit Blockentität enthält `data`, was diese haben wird, wie der Gegenstand es mitbringt. Ein Handler kann es ändern, und der Block erhält es, sobald er gesetzt ist.
 

@@ -1,0 +1,175 @@
+/// What drops from a block that a plugin has a player break is held back in the plugin's call till it has said what's left of it (CAL-2839).
+/// Whatever goes wrong before that, on a live server: the items and the experience fall as they were, each once. A plugin of Calcite's own
+/// breaks a log and a sculk block, one item and one experience, and then says nothing, fails, panics, runs out of time, has the player gone
+/// or is stopped for its faults. The tool wears by both as well, each once, though the plugin never speaks of that.
+module test.plugin_held_drops
+
+import std.fs.{remove_dir_all, temp_dir}
+import test.support.hostile.{answer_fast}
+import test.support.java_server.{Server}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+
+const HOLDER: str = ##"
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "holder", api: "1.900")
+pub struct Holder {
+    breaks: Breaks
+}
+
+fn compound(fields: List<(str, Tag)>) -> List<u8> {
+    var out = LinkedMap<String, Tag>()
+    for (name, tag) in fields { out.insert(String(name), tag.copy()) }
+    return to_bytes(Tag.Compound(out))
+}
+
+// Has the player break the block at `at`, and gives the number its drops are held by.
+fn breaks_one(ctx: ServerCtx, who: Player, at: List<i32>) -> i32 ! AbiError {
+    let said = try ctx.entity_act(try ctx.player_entity(who), "break_block", compound([("pos", Tag.IntArray(at.copy())), ("told", Tag.Byte(1)), ("holds", Tag.Byte(1)), ("wears", Tag.Byte(1))]))
+    let ok(answer) = from_bytes(said) else return -1
+    let n = i32.wrap((answer.get("held") ?? Tag.End).as_int() ?? -1)
+    let drops = if let Tag.List(all) = answer.get("drops") ?? Tag.End { all.len() } else { 99 }
+    try ctx.log(LOG_LEVEL_INFO, "held {drops} of {at[2]}: {n > 0}")
+    return n
+}
+
+fn lets(ctx: ServerCtx, who: Player, n: i32, more: List<(str, Tag)>) -> String {
+    var all = more.copy()
+    all.push(("held", Tag.Int(n)))
+    let ok(e) = ctx.player_entity(who) else return "gone"
+    return match ctx.entity_act(e, "drop_held", compound(all)) {
+        ok(_) => "fell",
+        err(why) => String(why.name()),
+    }
+}
+
+@command("breaks")
+pub fn breaks(ctx: ServerCtx, _src: Source, how: String) -> Text ! Text {
+    let ok(who) = ctx.player_by_name("Ann") else fail Text.plain("nobody")
+    let log = try breaks_one(ctx, who, [6, -60, 0])
+    let sculk = try breaks_one(ctx, who, [6, -60, 2])
+    match how {
+        "well" => {
+            try ctx.log(LOG_LEVEL_INFO, "{lets(ctx, who, log, [])} {lets(ctx, who, sculk, [])}")
+            // Each number is good for once.
+            try ctx.log(LOG_LEVEL_INFO, "again {lets(ctx, who, log, [])}")
+        },
+        "none" => try ctx.log(LOG_LEVEL_INFO, "{lets(ctx, who, log, [("drops", Tag.List([]))])} {lets(ctx, who, sculk, [])}"),
+        "half" => try ctx.log(LOG_LEVEL_INFO, lets(ctx, who, sculk, [])),
+        "silent" => {},
+        "fails" => fail Text.plain("it failed"),
+        "panics" => panic("in the middle"),
+        "endless" => {
+            var n = 0u64
+            loop { n = n.wrapping_add(1) }
+        },
+        "kicks" => {
+            _ = try ctx.entity_act(try ctx.player_entity(who), "kick", compound([("reason", Tag.String("enough"))]))
+            try ctx.log(LOG_LEVEL_INFO, "then {lets(ctx, who, log, [])}")
+        },
+        _ => fail Text.plain("no such way"),
+    }
+    return Text.plain("done")
+}
+"##
+
+struct Scene {
+    s: Server
+}
+
+impl Scene {
+    // The plugin breaks both blocks, `how` says what comes then. Gives what it logged.
+    fn breaks(mut self, how: str) -> List<String> {
+        for l in ["item replace entity Ann weapon.mainhand with iron_axe", "kill @e[type=minecraft:item]", "kill @e[type=minecraft:experience_orb]", "setblock 6 -60 0 minecraft:oak_log", "setblock 6 -60 2 minecraft:sculk"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+        self.s.rig.console("breaks {how}")
+        self.s.rig.tick_n(3)
+        self.s.listen()
+        return self.s.log.filter(|l| l.starts_with("[holder] ")).map(|l| l.trim_prefix("[holder] ").copy())
+    }
+
+    fn holds(mut self, what: String, asked: String) {
+        let said = answer_fast(mut self.s.rig, "execute {asked}")
+        self.s.want(said.contains("passed"), "{what}: {said}")
+    }
+
+    // Both blocks are gone, and what lies there is one experience and, if `has_log`, the log, each once.
+    fn lies(mut self, how: String, has_log: bool) {
+        for z in [0, 2] { self.holds("{how}: the block at {z} is gone", "if block 6 -60 {z} minecraft:air") }
+        let items = answer_fast(mut self.s.rig, "execute if entity @e[type=minecraft:item]")
+        self.s.want(items.contains(if has_log { "Count: 1" } else { "failed" }), "{how}, the items: {items}")
+        if has_log { self.holds("{how}: one log", "if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:oak_log\",count:1\}\}]") }
+        if how != "kicks" { self.holds("{how}: the tool wears by two", "if items entity Ann weapon.mainhand minecraft:iron_axe[damage=2]") }
+        let orbs = answer_fast(mut self.s.rig, "execute if entity @e[type=minecraft:experience_orb]")
+        self.s.want(orbs.contains("Count: 1"), "{how}, the orbs: {orbs}")
+        self.holds("{how}: one experience", "if entity @e[type=minecraft:experience_orb,nbt=\{Value:1s,Count:1\}]")
+    }
+}
+
+pub fn main() {
+    if test_calx() == none or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    assert(build_plugin(dir.copy(), "holder", String(HOLDER), "\"commands\", \"whole_world\", \"world_write\"", true, "1.900"), "building holder needs calx")
+    var t = Scene { s: Server.start(dir.copy()) }
+    t.s.rig.console("gamerule minecraft:spawn_mobs false")
+    // What's there is looked at while she's gone too.
+    t.s.rig.console("forceload add 0 0")
+    let ann = t.s.join("Ann")
+    t.s.rig.accept_pending(ann)
+    for l in ["gamemode survival Ann", "tp Ann 0.5 -60 0.5"] { t.s.rig.console(l) }
+    t.s.rig.tick_n(3)
+    t.s.rig.accept_pending(ann)
+    let held: List<String> = ["held 1 of 0: true", "held 0 of 2: true"]
+
+    // As it should go: what the plugin leaves falls, and a number is good for once.
+    let well = t.breaks("well")
+    t.s.want(well == ["held 1 of 0: true", "held 0 of 2: true", "fell fell", "again not_found"], "as it should go: {well}")
+    t.lies(String("well"), true)
+    let none_left = t.breaks("none")
+    t.s.want(none_left == ["held 1 of 0: true", "held 0 of 2: true", "fell fell"], "with no items left: {none_left}")
+    t.lies(String("none"), false)
+
+    // Whatever it never spoke of falls as it was, once.
+    for how in ["half", "silent", "fails"] {
+        let said = t.breaks(how)
+        t.s.want(said[..2] == held, "{how}: {said}")
+        t.lies(String(how), true)
+    }
+    t.s.all_well()
+    // The player's gone before the plugin says anything, so it can't any more.
+    let kicked = t.breaks("kicks")
+    t.s.want(kicked.len() == 3 and kicked[2] != "then fell", "kicks: {kicked}")
+    t.lies(String("kicks"), true)
+    let back = t.s.join("Ann")
+    t.s.rig.accept_pending(back)
+    for l in ["gamemode survival Ann", "tp Ann 0.5 -60 0.5"] { t.s.rig.console(l) }
+    t.s.rig.tick_n(3)
+    t.s.rig.accept_pending(back)
+
+    // Its call runs out of time, and it panics, till the server stops it for its faults. What it had held falls each time, the last one too.
+    _ = t.breaks("endless")
+    t.lies(String("endless"), true)
+    var rounds = 0
+    loop {
+        let said = t.breaks("panics")
+        if said.is_empty() { break }
+        rounds += 1
+        t.lies("panics, {rounds}", true)
+        if rounds == 20 { break }
+    }
+    t.s.want(rounds > 0 and rounds < 20, "it's stopped for its faults in the end: {rounds}")
+    t.s.stop()
+    // Its faults belong there, so only what's wrong is looked at.
+    assert(t.s.wrong.is_empty(), t.s.wrong.join("\n"))
+    remove_dir_all(dir)!
+    println("ok")
+}

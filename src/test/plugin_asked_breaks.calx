@@ -1,0 +1,114 @@
+/// A plugin that has a player break a block with the act `break_block` in a command, on a live server (CAL-2839). Alone it's done at once, and the
+/// call goes on with the answer. Where another plugin handles `"block_break"`, the block breaks as the call ends, so that one has its say.
+module test.plugin_asked_breaks
+
+import std.fs.{remove_dir_all, temp_dir}
+import test.support.hostile.{answer_fast}
+import test.support.java_server.{Server}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+
+const DIGGER: str = ##"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, ServerCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "digger", api: "1.900")
+pub struct Digger {
+    digs: Digs
+    hears: Hears
+}
+
+@command("digs")
+pub fn digs(ctx: ServerCtx, _src: Source, z: i32) -> Text ! Text {
+    let ok(who) = ctx.player_by_name("Ann") else fail Text.plain("nobody")
+    var asked = LinkedMap<String, Tag>()
+    asked.insert("pos", Tag.IntArray([6, -60, z]))
+    let said = try ctx.entity_act(try ctx.player_entity(who), "break_block", to_bytes(Tag.Compound(asked)))
+    let ok(answer) = from_bytes(said) else fail Text.plain("no answer")
+    try ctx.log(LOG_LEVEL_INFO, "broke {(answer.get("broke") ?? Tag.End).as_int() == some(1)}, later {(answer.get("later") ?? Tag.End).as_int() == some(1)}")
+    return Text.plain("done")
+}
+
+@on("block_break")
+pub fn hears(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "hears")
+}
+"##
+
+const GUARD: str = ##"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "guard", api: "1.900")
+pub struct Guard {
+    keeps: Keeps
+}
+
+@on("block_break")
+pub fn keeps(ctx: RegionCtx, e: Event) ! AbiError {
+    let pos = e.fields.find("pos") else return
+    let Tag.IntArray(at) = pos else return
+    try ctx.log(LOG_LEVEL_INFO, "asked of {at[2]}")
+    if at[2] == 2 { try Event.cancel(ctx, true) }
+}
+"##
+
+struct Scene {
+    s: Server
+}
+
+impl Scene {
+    fn comes(mut self) {
+        self.s.rig.console("gamerule minecraft:spawn_mobs false")
+        let ann = self.s.join("Ann")
+        self.s.rig.accept_pending(ann)
+        for l in ["gamemode survival Ann", "tp Ann 0.5 -60 0.5"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(3)
+        self.s.rig.accept_pending(ann)
+    }
+
+    // Has the plugin break the block at `z`, which is there afterwards or not. Gives what the plugins logged.
+    fn digs(mut self, z: i32, stays: bool) -> List<String> {
+        self.s.rig.console("setblock 6 -60 {z} minecraft:dirt")
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+        self.s.rig.console("digs {z}")
+        self.s.rig.tick_n(3)
+        self.s.listen()
+        let there = answer_fast(mut self.s.rig, "execute if block 6 -60 {z} minecraft:{if stays { "dirt" } else { "air" }}")
+        self.s.want(there.contains("passed"), "the block at {z}, which is to {if stays { "stay" } else { "go" }}: {there}")
+        return self.s.log.filter(|l| l.starts_with("[digger] ") or l.starts_with("[guard] ")).map(|l| l.copy())
+    }
+}
+
+pub fn main() {
+    if test_calx() == none or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    assert(build_plugin(dir.copy(), "digger", String(DIGGER), "\"commands\", \"events\", \"whole_world\", \"world_write\"", true, "1.900"), "building digger needs calx")
+    var t = Scene { s: Server.start(dir.copy()) }
+    t.comes()
+    let alone = t.digs(0, false)
+    t.s.want(alone == ["[digger] broke true, later false"], "nobody else handles breaks: {alone}")
+    t.s.stop()
+    t.s.all_well()
+
+    assert(build_plugin(dir.copy(), "guard", String(GUARD), "\"events\"", true, "1.900"), "building guard needs calx")
+    var u = Scene { s: Server.start(dir.copy(), plugins: 2) }
+    u.comes()
+    for (z, stays) in [(0, false), (2, true)] {
+        let told = u.digs(z, stays)
+        u.s.want(told.len() >= 2 and told[0] == "[digger] broke false, later true" and told.contains("[guard] asked of {z}") and (stays or told.contains(String("[digger] hears"))), "the guard is asked of {z}: {told}")
+    }
+    u.s.stop()
+    u.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

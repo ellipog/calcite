@@ -258,6 +258,8 @@ En spiller ødela en blokk. Avbryter du, blir blokken stående. Du kan ikke avbr
 | `xp` | `i32` | ja | Hvor mye erfaring blokken gir. |
 | `input_flags` | `i32` | nei | Siste bevegelsesvalg klienten meldte i ticken da blokkbruddet kjøres (også for sekundære brudd): fremover 1, bakover 2, venstre 4, høyre 8, hopp 16, snik 32, sprint 64. Udefinerte høyere biter nullstilles. Verdiene angir inndata, ikke fysiske taster eller bekreftet bevegelse. Valgfritt. |
 | `drop_data` | `list:nbt` | ja | Det et plugin har gitt itementitetene som faller, én compound for hver i `drops`, i samme rekkefølge. Hver flettes inn i sitt item når det kommer til verden, slik `nbt` i `item_drop` gjør, og itemet får dens `UUID`. Mangler til et plugin setter det. En liste med en annen lengde enn `drops` gjør ingenting. Lagt til i Calcite 1.900. Valgfritt. |
+| `stays` | `bool` | nei | Om blokken blir stående uansett hva som skjer med hendelsen, som en kommandoblokk for en spiller uten tillatelse. Bare plugins laget for Paper får vite om det; utelates ellers. Siden 1.900. Valgfritt. |
+| `told` | `bool` | nei | Om pluginen selv fikk spilleren til å ødelegge blokken med `break_block` og vet om det allerede, så det bare gjelder det som faller. Utelates ellers. Siden 1.900. Valgfritt. |
 
 ## block_place
 
@@ -2099,7 +2101,7 @@ Resultatet av kastet som ble lagt i kø. Krever `world_write`. Bare plugininstan
 
 ## entity_change_block
 
-En entitet skal til å endre en blokk: en enderman tar eller setter ned en, en fallende blokk lander, en sau gresser, en zombie bryter ned en dør, en mob eller en spiller tråkker ned åkerjord, en spiller spiser av en kake, setter et lys på en, fyller en kompostbinge, bearbeider en blokk med hakke, spade eller øks, vokser kobber, setter et enderøye i en ramme, plukker glødebær, får redstonemalm til å lyse, smelter puddersnø eller vipper et stort dryppblad, en brennende pil tenner TNT, en kastet vannflaske slukker en ild, en ravager eller en wither knuser det som står i veien, eller en båt en vannlilje. Avbryter du, blir blokken som den er. En fallende blokk som nektes, blir borte og slipper ingenting.
+En entitet skal til å endre en blokk: en enderman tar eller setter ned en, en fallende blokk lander, en sau gresser, en zombie bryter ned en dør, en mob eller en spiller tråkker ned åkerjord, en spiller spiser av en kake, setter et lys på en, fyller en kompostbinge, bearbeider en blokk med hakke, spade eller øks, vokser kobber, setter et enderøye i en ramme, heller vann på jord, børster mistenkelig sand eller grus, plukker glødebær, får redstonemalm til å lyse, smelter puddersnø eller vipper et stort dryppblad, en brennende pil tenner TNT, en kastet vannflaske slukker en ild, en ravager eller en wither knuser det som står i veien, eller en båt en vannlilje. Avbryter du, blir blokken som den er. En fallende blokk som nektes, blir borte og slipper ingenting.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -2498,6 +2500,7 @@ En spiller klikket på en blokk for å grave den. Skjer én gang per klikk, før
 | `face` | [`enum:Face`](types.md#face) | nei | Siden spilleren klikket på. |
 | `item` | `item` | nei | Itemet i hovedhånden. Utelates hvis hånden er tom. Valgfritt. |
 | `instant` | `bool` | ja | Om blokken knuses med en gang, slik gress gjør, og alle blokker i kreativ modus. Sett den til true for å knuse en som ellers ikke ville gjort det. False har ingen virkning. |
+| `stays` | `bool` | nei | Om spilleren ikke kan hakke den ut, som i eventyrmodus, så det bare er et klikk. Bare plugins laget for Paper får vite om det; utelates ellers. Valgfritt. |
 
 ## player_dig_abort
 

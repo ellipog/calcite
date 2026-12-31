@@ -529,9 +529,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 一个操作由一个词和一个装有所需内容的 NBT 复合标签组成，没有特别说明的键都可以省略。其中，实体用它的句柄表示，类型为 long；`at` 和 `to` 是三个 double 的列表；`pos` 是三个 int 的数组；文本是组件的 NBT。
 
-操作会立即执行，排在本次调用先前为实体排队的更改之后，因此调用接下来读到的内容已包含结果。即使调用随后失败，操作也不会撤销，插件也不会收到相关事件，只有它生成的实体会在调用结束后触发 `"entity_coming"`。如果有其他插件处理 `"entity_damage"`，`hurt` 也会等到那时才执行，以便该插件阻止它。复合标签中带有 `after` 时，操作会在调用结束后执行，插件会收到事件。
+操作会立即执行，排在本次调用先前为实体排队的更改之后，因此调用接下来读到的内容已包含结果。即使调用随后失败，操作也不会撤销，插件也不会收到相关事件，只有它生成的实体会在调用结束后触发 `"entity_coming"`。如果有其他插件处理 `"entity_damage"`，`hurt` 也会等到那时才执行，以便该插件阻止它。如果有其他插件处理 `"block_break"`，`break_block` 也是如此。复合标签中带有 `after` 时，操作会在调用结束后执行，插件会收到事件。
 
-在事件的处理函数中，服务器正处于一个步骤中间，因此操作会在该步骤结束时执行，返回 `{later:1b}`。`"server_started"`、`"server_stopping"`、`"restart_handoff"` 和 `"player_join"` 是例外：操作在那里会立即执行。原生插件的操作总是等到调用结束后才执行。
+在事件的处理函数中，服务器正处于一个步骤中间，因此操作会在该步骤结束时执行，返回 `{later:1b}`。`"server_started"`、`"server_stopping"`、`"restart_handoff"` 和 `"player_join"` 是例外：操作在那里会立即执行。在仍可取消的 `"block_break"` 中，如果没有其他插件监听方块破坏，`break_block` 也会立即执行：那个方块先被破坏。原生插件的操作总是等到调用结束后才执行。
 
 以下操作适用于任何实体：
 
@@ -602,7 +602,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `cooldown` | 设置物品多久不能使用。 | `group` 和 `ticks`。 |
 | `mend` | 用经验修补玩家穿戴的物品。返回剩余的经验 `left`。 | `amount`。 |
 | `active` | 对 `player-idle-timeout` 而言，算作玩家做了某事。 | |
-| `break_block` | 用玩家手中的物品破坏方块，如同玩家挖掉它。返回 `broke`。有 `told` 时不会询问该插件自己的 `"block_break"` 处理函数；若有其他插件监听，方块会在调用结束时破坏，且没有返回值。 | `pos`，以及为 0 或 1 的 `told`。 |
+| `break_block` | 用玩家手中的物品破坏方块，如同玩家挖掉它。返回 `broke`。有 `told` 时不会询问该插件自己的 `"block_break"` 处理函数；若有其他插件监听，方块会在调用结束时破坏，且没有返回值。有 `holds` 时，掉落物会在调用期间暂时保留：返回值含编号 `held` 和物品 `drops`，直到 `drop_held` 或调用结束才掉落。若方块在调用之后才被破坏，届时会带着事件的 `told` 就掉落物询问该插件的处理函数。 有 `wears`（0 或 1）时，工具的磨损也会保留：返回值以 `wear` 给出附魔生效前的数值，直到 `wear_held`。 | `pos`；为 0 或 1 的 `told`；为 0 或 1 的 `holds`；以及 `freed`，当 `get_break` 给出 `refused` 时，设为 1 可无视手持物品将其破坏。`drops` 和 `xp` 是该插件自己的处理函数对这次破坏的决定，会取代方块原本给出的。 |
+| `drop_held` | 让 `break_block` 保留的东西掉落。调用结束时仍被保留的会原样掉落，经验也一样。 | 编号 `held`；若要换成别的，则为与 `"block_break"` 中相同的 `drops` 和 `drop_data`。 |
+| `wear_held` | 在该插件自己的处理函数表态之后，为 `break_block` 以 `wears` 破坏的方块磨损工具。监听磨损的其他插件会在调用结束时被询问，届时才磨损。调用结束时仍被保留的磨损会在之后生效。 | 编号 `held`，以及剩余的磨损 `amount`，0 表示没有。 |
 | `view_distance` | 设置发送给玩家的区块距离，最多为服务器发送的距离。 | `chunks`，为 0 时与服务器相同。 |
 | `simulation_distance` | 设置世界在玩家周围多少区块内进行刻更新，与服务器自身的距离无关。 | `chunks`，2 到 32，为 0 时与服务器相同。 |
 | `save` | 立即保存玩家。 | |
@@ -671,6 +673,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_sees` | 1；插件对玩家隐藏了它时为 0。 | `uuid`。 |
 | `get_client` | 服务器所知的玩家客户端信息，例如 `brand`、`address`、`input` 和 `idle_ms`。客户端已有周围的世界时，`loaded` 为 1。由插件创建、没有客户端的玩家带有值为 1 的 `made`。 | |
 | `get_respawn` | 玩家的床或重生锚会让其在哪里重生：`dimension`、`at`、`yaw` 和 `pitch`。 | |
+| `get_break` | 会阻止玩家破坏方块的原因，仅在成立时出现，值为 1：`refused` 表示创造模式下手持的物品（例如剑）无法破坏，`stays` 表示只有游戏管理员可以破坏，`barred` 表示受其当前游戏模式限制。 有 `xp` 时，还会给出方块会掉落多少经验 `xp`：仅当没有任何阻碍、方块可能给出经验且服务器没有处于某一步的中途时，通过试破坏得出。 有 `drops` 时，如果在 `"block_break"` 中玩家手持的物品已经改变（例如工具在该事件中破坏其他方块时已耗尽），还会给出该事件的方块现在会掉落的物品 `drops`。 | `pos`，以及为 0 或 1 的 `xp` 和 `drops`。 |
 | `get_stat`、`get_cooldown` | `count` 或 `ticks`。 | `kind` 和 `value`，或 `group`。 |
 
 对于世界，使用 `world_act`：

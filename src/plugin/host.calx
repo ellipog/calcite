@@ -1467,6 +1467,8 @@ pub interface LentLive {
         _ = number
         return false
     }
+    /// The call of the plugin `plugin` is over: what dropped from the blocks it had broken and it said nothing more of falls as it was.
+    fn let_fall(self, plugin: String) { _ = plugin }
     /// What keeps a line from being run however long it waits: whoever runs it is gone or hasn't the command, or
     /// it can't be read. None where nothing does.
     fn check(self, ask: LiveCommand) -> LiveRun? {
@@ -3522,11 +3524,12 @@ fn others_hear(live: dyn LentLive, dim: usize, plugin: String, event: u32) -> bo
 fn events_told(entity: AbiHandle, act: String, with: Tag) -> List<u32> {
     let is_mob = entity.generation() == MOB_HANDLE_GENERATION
     if act == "air" { return [EVENT_ENTITY_AIR] }
+    // One that protects blocks has a say in any of them. Those that hear of what's broken and mined can't in the middle of the call either.
+    if act == "break_block" { return [EVENT_BLOCK_BREAK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_PLAYER_MINED] }
     if not is_told(with) { return [] }
     match act {
         "effect" => return [if is_mob { EVENT_EFFECT_APPLY } else { EVENT_PLAYER_EFFECT_GIVE }],
         "arrows" => return [EVENT_ENTITY_ACT],
-        "break_block" => return [EVENT_BLOCK_BREAK],
         "heal" => return [EVENT_ENTITY_HEAL],
         "respawn_point" => return [EVENT_PLAYER_SPAWN_SET],
         "wear" => return if is_mob { [EVENT_ENTITY_ACT] } else { [EVENT_ITEM_DAMAGE, EVENT_ITEM_BREAK] },
@@ -4388,6 +4391,8 @@ pub struct Bindings {
     pub in_level: bool = false
     /// The world as it is, for a call in the server scope (CAL-2835).
     pub now: dyn LentLive? = none
+    /// Whether the call had the server hold back what drops from a block it broke, for `let_fall` as it ends.
+    pub holds_drops: bool = false
     /// The world for a packet's call, which only reads it (D3010).
     pub packet_world: dyn LentPacketWorld? = none
     /// Whether the server makes the call where it can run a command before the call goes on: with every
@@ -8098,7 +8103,14 @@ impl CoreHost {
             if let Tag.Compound(m) = with { if m.contains("after") { asks_later = true } }
             return self.act_waits(entity, dim, act, with, size, asks_later, mut out)
         }
-        if act.starts_with("get_") { return self.live_read(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, with, mut out) }
+        let is_beside = (act == "break_block" or act == "get_break") and self.set_beside(with)
+        if act.starts_with("get_") {
+            var asked = with.copy()
+            // Nobody can try out what isn't there yet.
+            if is_beside { if let Tag.Compound(m) = mut asked { _ = m.remove("xp") } }
+            if act == "get_break" { if let Tag.Compound(m) = mut asked { m.insert(String("puts"), self.puts_of(entity)) } }
+            return self.live_read(if entity.raw == 0 { u64(dim) } else { entity.raw }, act, asked, mut out)
+        }
         var s = unsafe { state_at(self.state) }
         var draws: EntityDraws? = none
         var is_free = false
@@ -8108,10 +8120,18 @@ impl CoreHost {
             // Those run in the plugins' own turn, as commands and tasks do.
             is_free = match b.event { some(e) => [EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_RESTART_HANDOFF, EVENT_PLAYER_JOIN, EVENT_TICK_START, EVENT_TICK_END].contains(e.event), none => true }
         }
+        // Within the event of a break a plugin has a player break another at once too, and hears of all that comes of it, where the server's
+        // done nothing of the first yet (CAL-2839).
+        let is_break = act == "break_block" or act == "wear_held" or act == "drop_held"
+        if is_break and not is_free and (if let b = s.value.bindings { if let e = b.event { e.event == EVENT_BLOCK_BREAK } else { false } } else { false }) {
+            if let LiveAnswer.Done(said) = live.read(u64(dim), "get_within", Tag.End) { is_free = said == Tag.Byte(1) }
+        }
         var orders = List<EntityOrder>()
         // One that's to wait, for plugins to hear of what comes of it, which can't be in this call.
         var waits = false
         if let Tag.Compound(m) = with { waits = m.contains("after") }
+        // What the call put there or beside it before is there first.
+        if is_beside { waits = true }
         // Nor can what a player it made comes to in a tick or by a click.
         if act == "tick" or act == "place" or act == "options" or act == "click" { waits = true }
         // Nor can what an explosion breaks and hurts.
@@ -8160,6 +8180,11 @@ impl CoreHost {
         if is_free {
             let answer = live.act(NowAct { entity: entity.raw, dim: dim, what: act.copy(), with: with.copy(), plugin: plugin, earlier: earlier.copy(), puts: puts }, orders, mut draws)
             let is_done = if let LiveAnswer.Later = answer { false } else { true }
+            if let LiveAnswer.Done(Tag.Compound(said)) = answer { if said.contains("held") {
+                var holding = unsafe { state_at(self.state) }
+                if let current = mut holding.value.bindings { current.holds_drops = true }
+                unsafe { _ = holding.into_ptr() }
+            } }
             // What it may have done to players.
             let touches = not earlier.is_empty() or (entity.generation() != MOB_HANDLE_GENERATION and entity.raw != 0) or act == "explode" or act == "ride" or act == "hurt" or act == "add_player" or orders.any(|o| o.player != 0)
             var after = unsafe { state_at(self.state) }
@@ -8200,6 +8225,46 @@ impl CoreHost {
         }
         if at_once { return STATUS_WRONG_PHASE }
         return self.act_waits(entity, dim, act, with, size, waits, mut out)
+    }
+
+    // What this call has put in the slots of the player `entity` so far, which is there only once it's over: each slot with its stack, if any.
+    fn puts_of(self, entity: AbiHandle) -> Tag {
+        var out = List<Tag>()
+        let ok((_, _, player)) = self.region_entity(entity) else return Tag.List(out)
+        var s = unsafe { state_at(self.state) }
+        if player != 0 and s.value.effects != 0 {
+            let e = s.value.changes()
+            for change in e.value.inventory {
+                if change.player != player { continue }
+                var one = JavaHashMap<String, Tag>()
+                one.insert(String("slot"), Tag.Int(i32.wrap(change.slot)))
+                if let stack = change.stack { one.insert(String("stack"), stack.copy()) }
+                out.push(Tag.Compound(one))
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return Tag.List(out)
+    }
+
+    // Whether this call set a block at the `pos` in `with` or beside it, which is there only once the call is over.
+    fn set_beside(self, with: Tag) -> bool {
+        let Tag.Compound(m) = with else return false
+        let pos = m.find("pos") else return false
+        let Tag.IntArray(at) = pos else return false
+        if at.len() != 3 { return false }
+        var s = unsafe { state_at(self.state) }
+        var is_beside = false
+        if s.value.effects != 0 {
+            let e = s.value.changes()
+            for b in e.value.blocks {
+                let (x, y, z) = (i64(b.x) - i64(at[0]), i64(b.y) - i64(at[1]), i64(b.z) - i64(at[2]))
+                is_beside = is_beside or (x >= -1 and x <= 1 and y >= -1 and y <= 1 and z >= -1 and z <= 1)
+            }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return is_beside
     }
 
     // A command that a plugin has a player type in the chat, which its own listeners have heard of (CAL-2839). The others are asked as the

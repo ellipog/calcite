@@ -258,6 +258,8 @@ En spelare bröt ett block. Att avbryta behåller blocket. Ett brytande som uppd
 | `xp` | `i32` | ja | Erfarenheten det släpper. |
 | `input_flags` | `i32` | nej | Senaste rörelsestyrning som klienten rapporterade på brytningens körningstick (inklusive sekundära brytningar): framåt 1, bakåt 2, vänster 4, höger 8, hoppa 16, smyga 32, springa 64. Odefinierade högre bitar nollställs. Det här är indata, inte fysiska tangentkoder eller bevis på rörelse. Valfritt. |
 | `drop_data` | `list:nbt` | ja | Det ett plugin har gett föremålsentiteterna som faller, en compound för varje i `drops`, i samma ordning. Var och en slås ihop med sitt föremål när det spawnar, som `nbt` i `item_drop`, och föremålet får dess `UUID`. Saknas tills ett plugin sätter det. En lista med en annan längd än `drops` gör ingenting. Tillagt i Calcite 1.900. Valfritt. |
+| `stays` | `bool` | nej | Om blocket står kvar vad som än händer med händelsen, som ett kommandoblock för en spelare utan behörighet. Bara plugin gjorda för Paper får veta det; utelämnas annars. Sedan 1.900. Valfritt. |
+| `told` | `bool` | nej | Om pluginen själv lät spelaren ha sönder blocket med `break_block` och redan vet om det, så att det bara gäller det som faller. Utelämnas annars. Sedan 1.900. Valfritt. |
 
 ## block_place
 
@@ -2099,7 +2101,7 @@ Resultatet av det köade kastet. Kräver `world_write`. Bara den plugininstans s
 
 ## entity_change_block
 
-En entitet ska just ändra ett block: en enderman tar eller ställer ner ett, ett fallande block landar, ett får betar, en zombie slår sönder en dörr, en mobb eller en spelare trampar ner åkerjord, en spelare äter av en tårta, sätter ett ljus på en, fyller en kompost, bearbetar ett block med hacka, spade eller yxa, vaxar koppar, sätter ett enderöga i en ram, plockar lysbär, får redstonemalm att lysa, smälter pudersnö eller tippar ett stort droppblad, en brinnande pil tänder TNT, en kastad vattenflaska släcker en eld, en ravager eller en wither krossar det som står i vägen, eller en båt ett näckrosblad. Att avbryta låter blocket vara. Ett fallande block som nekas försvinner och släpper inget.
+En entitet ska just ändra ett block: en enderman tar eller ställer ner ett, ett fallande block landar, ett får betar, en zombie slår sönder en dörr, en mobb eller en spelare trampar ner åkerjord, en spelare äter av en tårta, sätter ett ljus på en, fyller en kompost, bearbetar ett block med hacka, spade eller yxa, vaxar koppar, sätter ett enderöga i en ram, häller vatten på jord, borstar misstänkt sand eller grus, plockar lysbär, får redstonemalm att lysa, smälter pudersnö eller tippar ett stort droppblad, en brinnande pil tänder TNT, en kastad vattenflaska släcker en eld, en ravager eller en wither krossar det som står i vägen, eller en båt ett näckrosblad. Att avbryta låter blocket vara. Ett fallande block som nekas försvinner och släpper inget.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -2498,6 +2500,7 @@ En spelare klickade på ett block för att gräva det. Sker en gång per klick, 
 | `face` | [`enum:Face`](types.md#face) | nej | Sidan som klickades. |
 | `item` | `item` | nej | Föremålet i huvudhanden, utelämnat om den är tom. Valfritt. |
 | `instant` | `bool` | ja | Om blocket går sönder direkt, som gräs gör, och alla block i kreativt läge. Sätt den till true för att ha sönder ett som annars inte skulle gå sönder. False har ingen effekt. |
+| `stays` | `bool` | nej | Om spelaren inte kan bryta det, som i äventyrsläge, så att det bara är ett klick. Bara plugin gjorda för Paper får veta det; utelämnas annars. Valfritt. |
 
 ## player_dig_abort
 

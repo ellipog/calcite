@@ -296,7 +296,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_use_item"` | 是 | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*?, `block`?, `face`?, `at`? |
 | `"bucket_use"` | 是 | `player`, `world`, `pos`, `clicked`, `face`, `hand`, `fills`, `item`, `result`* |
 | `"player_swing"` | 是 | `player`、`hand`、`item`?、`sneaking`、`block`?、`face`?、`entity`? |
-| `"player_hit_block"` | 是 | `player`、`pos`、`face`、`item`?、`instant`* |
+| `"player_hit_block"` | 是 | `player`、`pos`、`face`、`item`?、`instant`*、`stays`? |
 | `"player_dig_abort"` | 否 | `player`, `pos`, `item`? |
 | `"player_release_item"` | 否 | `player`, `hand`, `item`, `ticks` |
 | `"item_cooldown"` | 是 | `player`、`group`、`item`?、`ticks`* |
@@ -442,7 +442,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | 事件 | 可取消 | 字段 |
 | --- | --- | --- |
 | `"player_break_check"` | 是 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`input_flags`? |
-| `"block_break"` | 是 | `player`、`pos`、`state`、`drops`*、`xp`*、`input_flags`?、`drop_data`*? |
+| `"block_break"` | 是 | `player`、`pos`、`state`、`drops`*、`xp`*、`input_flags`?、`drop_data`*?、`stays`?、`told`? |
 | `"player_mined"` | 否 | `player`、`world`、`pos`、`state`、`op`、`origin`、`secondary`、`xp`、`instant_xp`*、`input_flags`? |
 | `"block_place"` | 是 | `player`、`pos`、`state`*、`against`、`hand`、`data`*? |
 | `"item_drop"` | 是 | `player`、`item`*、`uuid`?、`entity_id`?、`nbt`*?、`spawns`*? |
@@ -767,7 +767,7 @@ pub fn enchant(ctx: RegionCtx, e: Event) ! AbiError {
 
 使用 `inventory_close_virtual(player, view)` 关闭菜单。收到 `closed`、`rejected` 或重新加载时，丢弃该视图。玩家断开后可能只有 `uuid` 可用。不要跨回调保存物品栏句柄。玩家断开连接或收到 `"hot_restart_adopt"` 时，请丢弃已保存的视图 ID。视图 ID 仅在本次服务器运行期间有效。
 
-如果 `"block_break"` 引发的进度奖励执行了服务器无法撤销的操作，例如插件命令或对其他玩家的更改，它就无法被取消：此时方块已经消失，奖励也已运行，因此 `Event.cancel` 返回 `denied`。如果破坏方块会更新某个插件用 `"block_rules"` 声明的方块，它也无法被取消，因为服务器无法在破坏之前询问该插件。它的 `drops` 和 `xp` 仍可更改，但已有一部分生成的那一类除外，例如箱子里的物品或熔炉的经验。`ctx.event_flags()` 会提前告诉处理函数。
+如果 `"block_break"` 引发的进度奖励执行了服务器无法撤销的操作，例如插件命令或对其他玩家的更改，它就无法被取消：此时方块已经消失，奖励也已运行，因此 `Event.cancel` 返回 `denied`。如果破坏方块会更新某个插件用 `"block_rules"` 声明的方块，它也无法被取消，因为服务器无法在破坏之前询问该插件。它的 `drops` 和 `xp` 仍可更改，但已有一部分生成的那一类除外，例如箱子里的物品或熔炉的经验。`ctx.event_flags()` 会提前告诉处理函数。为 Paper 制作的插件还会得知不会被破坏的方块：创造模式玩家手持的物品（例如剑）无法破坏它时，事件一开始就已取消；只有游戏管理员才能破坏时，则带有 `stays`。如果其中某个插件撤回了取消，前一种方块就会真的被破坏，这时其他所有插件会照常得知。对于没有被破坏的方块，不会告知其他任何插件。
 
 `"block_place"` 在交互和放置检查后、写入方块或消耗物品前触发。`pos` 是放置位置，`against` 是玩家点击的方块，或在水上瞄准的方块。取消后，放置操作不会改变世界或手持物品。有效的替换 `state` 会取代物品的方块状态；无效状态和对床、门等多方块放置的修改会被忽略。对于带方块实体的方块，`data` 是其方块实体将拥有的数据，由物品给出。处理函数可以更改它，方块放置后会得到更改后的数据。
 

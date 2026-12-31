@@ -1,16 +1,20 @@
 module jrt.breaking
 
-import jrt.base.{Ref, Thrown}
-import jrt.classes.{BLOCK_BREAK_EVENT, ILLEGAL_ARGUMENT_EXCEPTION}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_states.{state_at}
+import jrt.classes.{BLOCK_BREAK_EVENT, BLOCK_DROP_ITEM_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, ITEM_SPAWN_EVENT}
 import jrt.entities.{here}
-import jrt.entity_host.{act}
+import jrt.entity_host.{act, look}
+import jrt.events.{is_heard}
 import jrt.game.{need}
 import jrt.hits.{break_init}
+import jrt.item_use.{wear_tool}
 import jrt.locations.{WORLD}
+import jrt.player_blocks.{tell_drops}
 import jrt.player_events.{tell}
 import jrt.players.{get_world}
 import jrt.vm.{Vm}
-import jrt.worlds.{position}
+import jrt.worlds.{id_of, position}
 import std.nbt.{Tag}
 
 /// With what they hold, as if they had mined it. This plugin's own listeners are told here, as the server can't come back to it
@@ -23,13 +27,62 @@ pub fn break_block(vm: mut Vm, this: Ref, block: Ref) -> bool ! Thrown {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The block is in another world than the player")
     }
     let who = (try here(mut vm, this)) else return false
-    let event = vm.new_object(BLOCK_BREAK_EVENT)
-    try break_init(mut vm, event, block, this)
-    if tell(mut vm, event) {
-        return false
-    }
     let (x, y, z) = try position(vm, block)
-    let said = act(mut vm.host, who, "break_block", [("pos", Tag.IntArray([x, y, z])), ("told", Tag.Byte(1))]) else return false
+    let pos = Tag.IntArray([x, y, z])
+    let hears_break = is_heard(mut vm, BLOCK_BREAK_EVENT)
+    // The experience it gives is told of before it breaks, so the server tries it out, and that much comes. As recorded on Paper 26.4.1 (round 163).
+    let known = look(vm.host, who, "get_break", [("pos", pos.copy()), ("xp", Tag.Byte(if hears_break { 1 } else { 0 }))]) ?? Tag.End
+    // In adventure mode or as a spectator they break none, and nobody hears of it. As recorded on Paper 26.4.1 (round 161), like the rest here.
+    if known.get("barred") != none { return false }
+    // What they hold may not break it, as a creative player's sword. Then the event comes cancelled, and where a listener takes that back it
+    // breaks as by an empty hand. A block that only game masters break stays whatever they say.
+    let is_refused = known.get("refused") != none
+    var is_off = is_refused
+    var drops = true
+    var experience = (known.get("xp") ?? Tag.End).as_int()
+    if hears_break {
+        let event = vm.new_object(BLOCK_BREAK_EVENT)
+        try break_init(mut vm, event, block, this)
+        if is_refused { vm.put_i(event, CANCELLED, 1) }
+        vm.put_i(event, EXPERIENCE, i32.wrap(experience ?? 0))
+        is_off = tell(mut vm, event)
+        if is_off and not is_refused { return false }
+        drops = vm.peek_i(event, DROPS) != 0
+        let left = i64(vm.peek_i(event, EXPERIENCE).max(0))
+        if experience != none or left != 0 { experience = some(left) }
+    }
+    // One that was cancelled from the start is for the others to hear of too.
+    var fields: List<(str, Tag)> = [("pos", pos), ("told", Tag.Byte(1))]
+    if is_refused and not is_off { fields.push(("freed", Tag.Byte(1))) }
+    // Those who listen to its drops hear of them once it's gone and before they fall, and where the break is to drop no items they don't at all.
+    // Where that can't be in this call, the server has them hear of it afterwards. As recorded on Paper 26.4.1 (round 163).
+    var was = NULL
+    let hears = drops and (is_heard(mut vm, BLOCK_DROP_ITEM_EVENT) or is_heard(mut vm, ITEM_SPAWN_EVENT))
+    if not drops { fields.push(("drops", Tag.List([]))) }
+    if let xp = experience { fields.push(("xp", Tag.Int(i32.wrap(xp)))) }
+    if hears {
+        fields.push(("holds", Tag.Byte(1)))
+        was = try state_at(mut vm, block, false)
+    }
+    // The tool's wear is told of first, and is there as they hear of the drops.
+    fields.push(("wears", Tag.Byte(1)))
+    let said = act(mut vm.host, who, "break_block", fields) else return false
+    vm.has_broken = true
+    if let wear = (said.get("wear") ?? Tag.End).as_int() {
+        if let number = said.get("held") { try wear_tool(mut vm, this, who, i32.wrap(wear), number) }
+    }
+    if let held = (if hears { said.get("held") } else { none }) {
+        let world = try id_of(vm, there)
+        let stacks = if let List(all) = said.get("drops") ?? Tag.End { all } else { [] }
+        var left = tell_drops(mut vm, who, block, was, (world, (x, y, z)), stacks, [], true)
+        left.push(("held", held))
+        _ = act(mut vm.host, who, "drop_held", left)
+    }
     // One that's to break later is broken for the plugin.
-    return (said.get("broke") ?? Tag.End).as_int() != some(0)
+    return not is_off and known.get("stays") == none and (said.get("broke") ?? Tag.End).as_int() != some(0)
 }
+
+/// Where an event has whether it's cancelled, and a `BlockBreakEvent` how much experience it gives and whether it drops its items.
+const CANCELLED: usize = 1
+const EXPERIENCE: usize = 2
+const DROPS: usize = 3

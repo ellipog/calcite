@@ -258,6 +258,8 @@ Gracz zniszczył blok. Po anulowaniu zdarzenia blok pozostaje na miejscu. Nie mo
 | `xp` | `i32` | tak | Doświadczenie, które wypada z bloku. |
 | `input_flags` | `i32` | nie | Ostatni stan sterowania ruchem zgłoszony przez klienta w ticku zniszczenia bloku (także przy zniszczeniach wtórnych). Ruch do przodu ma wartość 1, do tyłu 2, w lewo 4, w prawo 8, skok 16, skradanie się 32, sprint 64. Niezdefiniowane starsze bity są zerowane. Te dane wejściowe nie zawierają kodów fizycznych klawiszy ani nie potwierdzają, że gracz się poruszył. Opcjonalne. |
 | `drop_data` | `list:nbt` | tak | To, co plugin nadał wypadającym encjom przedmiotów, po jednym compoundzie na każdy element `drops`, w tej samej kolejności. Każdy jest łączony ze swoim przedmiotem, gdy ten się pojawia, tak jak `nbt` w `item_drop`, a przedmiot dostaje jego `UUID`. Brak, dopóki plugin tego nie ustawi. Lista o innej długości niż `drops` nic nie zmienia. Dodano w Calcite 1.900. Opcjonalne. |
+| `stays` | `bool` | nie | Czy blok zostaje bez względu na to, co stanie się ze zdarzeniem, jak blok poleceń u gracza bez uprawnień. Dowiadują się o tym tylko wtyczki stworzone dla Papera; w innych przypadkach pole jest pomijane. Od wersji 1.900. Opcjonalne. |
+| `told` | `bool` | nie | Czy to sama wtyczka kazała graczowi zniszczyć blok przez `break_block` i już o tym wie, więc chodzi tylko o to, co wypada. W innych przypadkach pole jest pomijane. Od wersji 1.900. Opcjonalne. |
 
 ## block_place
 
@@ -2099,7 +2101,7 @@ Wynik zleconego wyrzutu. Wymaga `world_write`. Otrzymuje go tylko instancja wtyc
 
 ## entity_change_block
 
-Byt ma zmienić blok: enderman zabiera lub stawia blok, spadający blok ląduje, owca skubie trawę, zombie wyłamuje drzwi, mob lub gracz tratuje pole uprawne, gracz zjada kawałek ciasta, stawia na nim świecę, napełnia kompostownik, obrabia blok motyką, łopatą lub siekierą, woskuje miedź, wkłada oko Endera w ramę, zbiera świecące jagody, rozświetla złoże redstone, topi sypki śnieg lub przechyla duży spadkoliść, płonąca strzała podpala TNT, rzucona butelka wody gasi ogień, dewastator lub Wither niszczy to, co stoi mu na drodze, a łódź liść lilii wodnej. Po anulowaniu blok pozostaje. Spadający blok, któremu odmówiono, znika i nic z niego nie wypada.
+Byt ma zmienić blok: enderman zabiera lub stawia blok, spadający blok ląduje, owca skubie trawę, zombie wyłamuje drzwi, mob lub gracz tratuje pole uprawne, gracz zjada kawałek ciasta, stawia na nim świecę, napełnia kompostownik, obrabia blok motyką, łopatą lub siekierą, woskuje miedź, wkłada oko Endera w ramę, polewa ziemię wodą, oczyszcza pędzlem podejrzany piasek lub żwir, zbiera świecące jagody, rozświetla złoże redstone, topi sypki śnieg lub przechyla duży spadkoliść, płonąca strzała podpala TNT, rzucona butelka wody gasi ogień, dewastator lub Wither niszczy to, co stoi mu na drodze, a łódź liść lilii wodnej. Po anulowaniu blok pozostaje. Spadający blok, któremu odmówiono, znika i nic z niego nie wypada.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -2498,6 +2500,7 @@ Gracz kliknął blok, aby zacząć go kopać. Zdarzenie występuje raz na klikni
 | `face` | [`enum:Face`](types.md#face) | nie | Kliknięta ściana bloku. |
 | `item` | `item` | nie | Przedmiot w głównej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
 | `instant` | `bool` | tak | Czy blok niszczy się od razu, tak jak trawa, a w trybie kreatywnym każdy blok. Ustaw true, aby zniszczyć blok, który by się nie zniszczył. Wartość false jest ignorowana. |
+| `stays` | `bool` | nie | Czy gracz nie może go wydobyć, jak w trybie przygody, więc jest to tylko kliknięcie. Dowiadują się o tym tylko wtyczki stworzone dla Papera; w innych przypadkach pole jest pomijane. Opcjonalne. |
 
 ## player_dig_abort
 
