@@ -47,7 +47,8 @@ impl LiveRecipes {
     }
 
     fn place(self, name: String) -> usize? {
-        return self.added.position(|a| a.0.to_string() == name)
+        let ok(id) = Identifier.parse(name) else return none
+        return self.added.position(|a| a.0 == id)
     }
 
     /// Whether there's a recipe `name`, where the server's table is `now`.
@@ -96,7 +97,8 @@ impl LiveRecipes {
 
     /// Where the mix `name` is among them.
     pub fn mix_place(self, name: String) -> usize? {
-        return self.mixes.position(|m| m.id.to_string() == name)
+        let ok(id) = Identifier.parse(name) else return none
+        return self.mixes.position(|m| m.id == id)
     }
 }
 
@@ -169,6 +171,48 @@ pub fn changed_by(now: Recipes, ops: List<RecipeOp>) -> LiveRecipes {
     var changed = LiveRecipes()
     for op in ops { _ = changed.apply(op, now) }
     return changed
+}
+
+/// Whether there's a recipe `id`, as the calls `ops` left the table `now`, and which of them added it, none for one of the table's own: what
+/// `changed_by` has of it, without working out all of theirs. It's asked for each recipe that a plugin adds or looks up, and one that adds
+/// a thousand in a call took a minute the other way.
+pub fn look_up(now: Recipes, ops: List<RecipeOp>, id: Identifier) -> (bool, usize?) {
+    let name = id.to_string()
+    let is_in_table = now.find(name) != none
+    var there = is_in_table
+    var by: usize? = none
+    var is_mix = false
+    for (n, op) in ops.enumerate() {
+        match op {
+            RecipeOp.Add(other, _) => {
+                if not there and not is_mix and other == id {
+                    there = true
+                    by = some(n)
+                }
+            },
+            RecipeOp.Remove(gone) => {
+                if there and gone == name { there = false }
+            },
+            RecipeOp.Clear => there = false,
+            RecipeOp.Reset => {
+                there = is_in_table
+                by = none
+            },
+            RecipeOp.AddMix(mix) => {
+                if not there and mix.id == id { is_mix = true }
+            },
+            RecipeOp.RemoveMix(gone) => {
+                if gone == name { is_mix = false }
+            },
+            RecipeOp.ResetMixes => is_mix = false,
+        }
+    }
+    return (there, if there { by } else { none })
+}
+
+/// The first half of `look_up`.
+pub fn has_recipe(now: Recipes, ops: List<RecipeOp>, id: Identifier) -> bool {
+    return look_up(now, ops, id).0
 }
 
 /// A recipe as a plugin gives it while the server runs: what a data pack's reads as in NBT, but its
@@ -399,5 +443,36 @@ fn a_live_recipe_keeps_its_stacks_as_they_are() {
     // What's no recipe isn't read.
     for wrong in [#"{type:"crafting_shaped",pattern:["AB"],key:{A:"stone"},result:{id:"stone"}}"#, #"{type:"nothing"}"#, #"{type:"stonecutting",ingredient:{"calcite:exact":[]},result:{id:"stone"}}"#, #"{type:"stonecutting",ingredient:"stone",result:{id:"minecraft:stone",count:100}}"#] {
         assert(read_live(reader, parse_compound(wrong)!, items) == none, wrong)
+    }
+}
+
+// The quick answer is what working out all of it says, after each of a few hundred of all kinds.
+@test
+fn whether_a_recipe_is_there_is_as_all_of_them_say() {
+    let reader = RecipeReader.new()
+    let items = ItemCodecs.new(Shared(Registries { builtin: builtin_registries(), synced: [] }))
+    let ids = ["mine:a", "mine:b", "stone", "other:a"].map(|n| Identifier.parse(n)!)
+    let stone = read_live(reader, parse_compound(#"{type:"stonecutting",ingredient:"stone",result:{id:"minecraft:stick"}}"#)!, items)!
+    let now = Recipes.of_plugins(items.item_registries().value, [(ids[2].copy(), stone)])
+    assert(now.find("minecraft:stone") != none)
+    var ops = List<RecipeOp>()
+    var at = 7u32
+    for _ in 0..400 {
+        at = at.wrapping_mul(1103515245).wrapping_add(12345)
+        let id = ids[usize((at >> 16) % 4)].copy()
+        ops.push(match (at >> 20) % 16 {
+            0 => RecipeOp.Clear,
+            1 => RecipeOp.Reset,
+            2 => RecipeOp.ResetMixes,
+            3 | 4 | 5 => RecipeOp.Remove(id.to_string()),
+            6 | 7 => RecipeOp.RemoveMix(id.to_string()),
+            8 | 9 | 10 => RecipeOp.AddMix(read_mix(reader, id, parse_compound(#"{input:"stone",ingredient:"stick",result:{id:"minecraft:diamond",count:2}}"#)!, items)!),
+            _ => RecipeOp.Add(id, []),
+        })
+        let changed = changed_by(now, ops)
+        for asked in ids {
+            let (is_there, by) = look_up(now, ops, asked)
+            assert(is_there == changed.has(now, asked.to_string()) and (by != none) == changed.added.any(|a| a.0 == asked), "{asked.to_string()} after {ops.len()}")
+        }
     }
 }
