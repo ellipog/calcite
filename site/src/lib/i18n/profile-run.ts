@@ -57,7 +57,7 @@ const EN = {
 	chunk_sent: 'Sent to players',
 	chunk_asked: 'Asked for and not ready',
 	chunk_light: 'Light work not started',
-	chunk_saving: 'Being saved',
+	chunk_saving: 'Waiting for light before saving',
 	chunk_unsent: 'In view and not sent',
 };
 
@@ -119,7 +119,7 @@ const NB: RunText = {
 	chunk_sent: 'Sendt til spillere',
 	chunk_asked: 'Bestilt, men ikke klare',
 	chunk_light: 'Lysarbeid som ikke er startet',
-	chunk_saving: 'Under lagring',
+	chunk_saving: 'Venter på lys før lagring',
 	chunk_unsent: 'Synlige, men ikke sendt',
 };
 
@@ -179,7 +179,7 @@ const PL: RunText = {
 	chunk_sent: 'Wysłane do graczy',
 	chunk_asked: 'Zamówione, niegotowe',
 	chunk_light: 'Nierozpoczęte obliczenia światła',
-	chunk_saving: 'W trakcie zapisu',
+	chunk_saving: 'Czekające na światło przed zapisem',
 	chunk_unsent: 'W zasięgu widzenia, niewysłane',
 };
 
@@ -238,8 +238,8 @@ const RU: RunText = {
 	chunk_saved: 'Сохранено',
 	chunk_sent: 'Отправлено игрокам',
 	chunk_asked: 'Запрошено, но не готово',
-	chunk_light: 'Не начатые расчёты света',
-	chunk_saving: 'Сохраняются',
+	chunk_light: 'Неначатые расчёты освещения',
+	chunk_saving: 'Ждут освещения перед сохранением',
 	chunk_unsent: 'В зоне видимости, но не отправлены',
 };
 
@@ -299,7 +299,7 @@ const DE: RunText = {
 	chunk_sent: 'An Spieler gesendet',
 	chunk_asked: 'Angefordert und noch ausstehend',
 	chunk_light: 'Noch nicht begonnene Lichtberechnungen',
-	chunk_saving: 'Werden gespeichert',
+	chunk_saving: 'Warten vor dem Speichern auf Licht',
 	chunk_unsent: 'In Sichtweite und nicht gesendet',
 };
 
@@ -359,7 +359,7 @@ const SV: RunText = {
 	chunk_sent: 'Skickade till spelare',
 	chunk_asked: 'Begärda men inte klara',
 	chunk_light: 'Ljusarbete som inte har börjat',
-	chunk_saving: 'Sparas just då',
+	chunk_saving: 'Väntar på ljus innan de sparas',
 	chunk_unsent: 'Inom synhåll men inte skickade',
 };
 
@@ -419,7 +419,7 @@ const ES: RunText = {
 	chunk_sent: 'Enviados a jugadores',
 	chunk_asked: 'Pedidos y sin terminar',
 	chunk_light: 'Cálculos de luz sin empezar',
-	chunk_saving: 'Guardándose',
+	chunk_saving: 'Esperando la luz para guardarse',
 	chunk_unsent: 'A la vista y sin enviar',
 };
 
@@ -479,8 +479,8 @@ const PT: RunText = {
 	chunk_sent: 'Enviados a jogadores',
 	chunk_asked: 'Pedidos e ainda não prontos',
 	chunk_light: 'Cálculos de luz não iniciados',
-	chunk_saving: 'Sendo salvos',
-	chunk_unsent: 'À vista e não enviados',
+	chunk_saving: 'Aguardando a luz para serem salvos',
+	chunk_unsent: 'Visíveis e não enviados',
 };
 
 const JA: RunText = {
@@ -539,7 +539,7 @@ const JA: RunText = {
 	chunk_sent: 'プレイヤーに送信',
 	chunk_asked: '要求済みで準備中',
 	chunk_light: '未着手の明るさの計算',
-	chunk_saving: '保存中',
+	chunk_saving: '保存前の明るさの計算待ち',
 	chunk_unsent: '表示範囲内で未送信',
 };
 
@@ -599,7 +599,7 @@ const ZH: RunText = {
 	chunk_sent: '发送给玩家',
 	chunk_asked: '已请求但未就绪',
 	chunk_light: '尚未开始的光照计算',
-	chunk_saving: '正在保存',
+	chunk_saving: '等待光照计算后保存',
 	chunk_unsent: '视野内尚未发送',
 };
 
