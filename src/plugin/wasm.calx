@@ -162,6 +162,9 @@ pub struct WasmConfig {
     pub cache: String = "cache"
     /// Where plugins' compiled code is kept for the next start, or empty to keep none (CAL-3182).
     pub kept: String = String()
+    /// The size of the smallest module that's worth it. A smaller one is compiled in a moment, and telling
+    /// which Wasmtime made the code means reading its whole library.
+    pub kept_from: usize = 262144
     /// The default limits.
     pub limits: WasmLimits = WasmLimits {}
     /// The running server's startup selection, including a missing or unusable library.
@@ -789,6 +792,7 @@ pub struct WasmCompiler {
     api: Api
     engine: Raw
     kept: KeptCode?
+    kept_from: usize
     // Whether it keeps what it compiles.
     keeps: bool
 }
@@ -1136,6 +1140,7 @@ impl WasmCompiler {
     // The module of `bytes`, and the name its code is kept by, empty where none is.
     fn module_of(self, bytes: List<u8>) -> (Raw, String) ! String {
         let kept = self.kept else return (try unsafe { self.api.compile(self.engine, bytes) }, String())
+        if bytes.len() < self.kept_from { return (try unsafe { self.api.compile(self.engine, bytes) }, String()) }
         let name = kept.name(bytes)
         if let code = kept.read(name.copy()) {
             // Another processor may have made it, and Wasmtime refuses it then.
@@ -1190,7 +1195,8 @@ pub struct WasmRuntime {
     pub downloads: List<String>
     /// Whether a plugin's memory has address space of its own, so its code needs no check before each access.
     pub roomy: bool
-    kept: KeptCode?
+    kept: KeptCode? = none
+    looked: bool = false
 }
 
 impl WasmRuntime {
@@ -1219,17 +1225,24 @@ impl WasmRuntime {
         let roomy = unsafe { has_space() }
         let engine = unsafe { api.engine_new(roomy) }
         let ticker = unsafe { Thread.spawn(Ticker { api: api, engine: engine }) }
-        var kept: KeptCode? = none
-        if not config.kept.is_empty() {
-            if let stamp = wasmtime.value.stamp { kept = KeptCode.open(config.kept.copy(), stamp, if roomy { "roomy" } else { "checked" }) }
+        return WasmRuntime { wasmtime: wasmtime, engine: engine, ticker: some(ticker), config: config, library: path, downloads: downloads, roomy: roomy }
+    }
+
+    /// Has this runtime look for kept code and keep more, from the first module on that's large enough: call it
+    /// before one of `size` bytes is compiled. It hashes Wasmtime's library once, which a server with only small
+    /// plugins doesn't need.
+    pub fn use_kept_code(mut self, size: usize) {
+        if self.looked or self.config.kept.is_empty() or size < self.config.kept_from { return }
+        self.looked = true
+        if let stamp = self.wasmtime.value.stamp.copy() {
+            self.kept = KeptCode.open(self.config.kept.copy(), stamp, if self.roomy { "roomy" } else { "checked" })
         }
-        return WasmRuntime { wasmtime: wasmtime, engine: engine, ticker: some(ticker), config: config, library: path, downloads: downloads, roomy: roomy, kept: kept }
     }
 
     /// What compiles modules for this runtime on another thread. With `keeps` it keeps their code for the next
     /// start, where the runtime has a folder for it.
     pub fn compiler(self, keeps: bool = true) -> WasmCompiler {
-        return WasmCompiler { api: self.wasmtime.value.api, engine: self.engine, kept: self.kept.copy(), keeps: keeps }
+        return WasmCompiler { api: self.wasmtime.value.api, engine: self.engine, kept: self.kept.copy(), kept_from: self.config.kept_from, keeps: keeps }
     }
 
     /// Compiles and links plugin `id` from its module's bytes, a standalone `.wasm` file's or a

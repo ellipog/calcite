@@ -6,7 +6,7 @@ module test.plugin_kept_code
 
 import plugin.abi_v1.{CAPS_GRANTED}
 import plugin.kept_code.{FOLDER, KeptCode, LibraryStamp, prune_code}
-import plugin.loader.{PluginHost, Settings}
+import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
 import plugin.wasm.{WasmConfig, WasmLimits, WasmPlugin, WasmRuntime}
 import plugin.wasm_capi.{Wasmtime}
 import plugin.wasm_sidecar.{locate, pin_for, this_target}
@@ -14,7 +14,8 @@ import server.i18n.{Locale}
 import std.env.{os, variable}
 import std.fs.{append, exists, list, make_dir, make_dir_all, make_link, metadata, read, remove_dir, remove_dir_all, remove_file, rename, set_modified, temp_dir, write}
 import std.path.{join}
-import std.time.{Timestamp}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
 
 fn check(good: bool, what: String) {
     if not good { panic(what) }
@@ -59,8 +60,12 @@ fn test_library() -> String? {
 }
 
 fn opened(library: String, dir: String) -> WasmRuntime {
-    return match unsafe { WasmRuntime.open(WasmConfig { library: some(library.copy()), kept: dir.copy() }) } {
-        ok(r) => r,
+    return match unsafe { WasmRuntime.open(WasmConfig { library: some(library.copy()), kept: dir.copy(), kept_from: 0 }) } {
+        ok(r) => {
+            var runtime = r
+            runtime.use_kept_code(1)
+            runtime
+        },
         err(e) => panic("Wasmtime doesn't open: {e.message(Locale.En)}"),
     }
 }
@@ -108,6 +113,11 @@ fn kept_files(library: String, root: String) {
         check(store.read(p.kept.copy()) != none, "with {what}, the file wasn't put right")
     }
 
+    // Wasmtime refuses what it can't run, as code for another processor, however it's sealed.
+    store.keep(p.kept.copy(), [1u8, 2, 3])
+    check(loaded(opened(library, dir), 0).abi_version == 0x10000, "after code that Wasmtime refused")
+    check(store.read(p.kept.copy())!.len() > 3, "code that Wasmtime refused was left there")
+
     // Nothing in its place is followed or removed.
     remove_file(file.copy())!
     make_dir(file.copy())!
@@ -128,12 +138,11 @@ fn kept_files(library: String, root: String) {
         remove_file(dir.copy())!
     }
 
-    // Without a folder nothing is kept, and what a reload compiles isn't either.
+    // Without a folder nothing is kept, nor is a small module's code.
     check(loaded(opened(library, String()), 0).kept.is_empty(), "code without a folder")
-    let again = opened(library, dir)
-    let made = again.compiler(keeps: false).compile(plugin_code(2))!
-    check(again.load_compiled(String("kept"), made, CAPS_GRANTED, WasmLimits {})!.abi_version == 0x10002, "a reload's module")
-    check(names_in(dir).is_empty(), "a reload kept its code: {names_in(dir)}")
+    var usual = unsafe { WasmRuntime.open(WasmConfig { library: some(library.copy()), kept: dir.copy() }) }!
+    usual.use_kept_code(262144)
+    check(loaded(usual, 0).kept.is_empty() and names_in(dir).is_empty(), "a small module's code: {names_in(dir)}")
 }
 
 // Code is only for the library and the engine's setup it was made with.
@@ -152,6 +161,8 @@ fn made_by(library: String, root: String) {
     check(KeptCode.open(dir.copy(), changed, "roomy")!.name(bytes) != a.name(bytes), "one name for two libraries")
     set_modified(copy.copy(), Timestamp { unix_ms: 1000 })!
     check(KeptCode.open(dir, changed, "roomy") == none, "a library written anew since it was opened")
+
+    check(LibraryStamp.of("libwasmtime.so") == none, "a name the system looks up")
 
     // Wasmtime itself refuses code from another setup.
     unsafe {
@@ -182,12 +193,13 @@ fn starts(library: String, root: String) {
     let home = join(root, "server")
     var s = Settings { dir: join(home.copy(), "plugins"), cache: join(home.copy(), "cache"), reports: join(home.copy(), "reports") }
     make_dir_all(s.dir.copy())!
-    s.wasm = some(WasmConfig { library: some(library.copy()) })
+    s.wasm = some(WasmConfig { library: some(library.copy()), kept_from: 0 })
     let dir = join(s.cache.copy(), FOLDER)
     write(join(s.dir.copy(), "one.wasm"), plugin_code(0))!
     write(join(s.dir.copy(), "two.wasm"), plugin_code(1))!
     start_and_stop(s, 2)
     let both = names_in(dir)
+    if os() != "windows" { check(metadata(dir.copy())!.mode & 0o777 == 0o700, "others may write to the folder") }
     check(both.len() == 2, "both plugins' code: {both}")
     let old = Timestamp { unix_ms: 1000000000000 }
     for name in both { set_modified(join(dir.copy(), name.copy()), old)! }
@@ -196,6 +208,25 @@ fn starts(library: String, root: String) {
     start_and_stop(s, 2)
     check(names_in(dir) == both, "the second start: {names_in(dir)}")
     for name in both { check(metadata(join(dir.copy(), name.copy()))!.modified.unix_ms == old.unix_ms, "a start wrote {name} again") }
+    // A live reload runs the new version and keeps no code for it.
+    var host = PluginHost.start(s.copy(), [])
+    write(join(s.dir.copy(), "one.wasm"), plugin_code(2))!
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String("one")]), false) else panic("no reload")
+    let asked = unsafe { Instant.now() }
+    while host.reloading() {
+        check(unsafe { Instant.now() }.secs_since(asked) < 60.0, "the reload was never made ready")
+        unsafe { sleep(5000000) }
+        _ = host.finish_reloads()
+    }
+    let said = host.take_notices()
+    check(said.any(|n| if let Notice.Reloaded(_, _, _, _, _) = n { true } else { false }), "the reload: {said}")
+    check(names_in(dir) == both, "a reload kept its code: {names_in(dir)}")
+    host.shutdown()
+    // What gets the next process ready before a restart keeps it.
+    _ = PluginHost.prewarm(s)
+    check(names_in(dir).len() == 3, "after getting ready: {names_in(dir)}")
+    start_and_stop(s, 2)
+    check(names_in(dir).len() == 2, "after the restart: {names_in(dir)}")
     // A plugin that's gone takes its code along, and the last one too.
     remove_file(join(s.dir.copy(), "two.wasm"))!
     start_and_stop(s, 1)
