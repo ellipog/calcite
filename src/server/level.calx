@@ -5658,6 +5658,10 @@ pub struct Level {
     mined_searches: List<MinedSearch> = List<MinedSearch>()
     mined_used: usize = 0
     mined_ask: ExploreAsk? = none
+    // Where each chunk a player came by has containers whose loot may give an explorer map, and the
+    // reading of the data they were told by (`expect_map_loot`).
+    map_loot: Map<i64, List<BlockPos>> = Map<i64, List<BlockPos>>()
+    map_loot_epoch: i64 = 0
     // An independently checked roll can reject its maps without rejecting
     // the break. Carry its boundary across retries, not its interim result.
     mined_first: usize? = none
@@ -46665,7 +46669,67 @@ impl Level {
     }
 }
 
+// How far from a player's chunk a container whose loot may hold an explorer map has the generator up.
+const MAP_LOOT_CHUNKS: i32 = 1
+// The most chunks whose containers of such loot are remembered.
+const MOST_MAP_LOOT: usize = 4096
+
 impl Level {
+    /// Has the generator up, `ChunkJobs.expect_search`, where a container by the chunk `at` still has
+    /// a loot table to roll that may give an explorer map. Its search holds up the tick, and a
+    /// generator that rests has to be made again first. Each chunk's are found once, so one put
+    /// there later only goes without.
+    pub fn expect_map_loot(mut self, at: ChunkPos) {
+        if self.jobs == none { return }
+        let loot = self.loot.copy() else return
+        if self.map_loot_epoch != loot.value.epoch or self.map_loot.len() > MOST_MAP_LOOT {
+            self.map_loot.clear()
+            self.map_loot_epoch = loot.value.epoch
+        }
+        for dx in -MAP_LOOT_CHUNKS..MAP_LOOT_CHUNKS + 1 {
+            for dz in -MAP_LOOT_CHUNKS..MAP_LOOT_CHUNKS + 1 {
+                let k = ChunkPos { x: at.x + dx, z: at.z + dz }.pack()
+                if not self.map_loot.contains(k) {
+                    if not self.is_loaded((at.x + dx) << 4, 0, (at.z + dz) << 4) { continue }
+                    self.map_loot.insert(k, self.map_loot_in(k, loot.value))
+                }
+                for p in self.map_loot[k] {
+                    if self.block_entity_has(p.x, p.y, p.z, "LootTable") {
+                        if let jobs = mut self.jobs { jobs.expect_search() }
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    // Where the chunk of the key `k` has a container whose loot table may give an explorer map.
+    fn map_loot_in(self, k: i64, loot: Loot) -> List<BlockPos> {
+        // Their loot tables alone, as a storage room's chests hold a lot.
+        var tables = List<(BlockPos, String)>()
+        if let live = self.columns.block_entities.find(k) {
+            for (pos, saved) in live {
+                let Tag.Compound(fields) = saved else continue
+                if let Tag.Str(raw) = fields.find("LootTable") { tables.push((pos, raw.copy())) }
+            }
+        } else if self.columns.rests.has_block_entities(k) {
+            for stub in self.columns.rests.block_entity_stubs(k) {
+                let Tag.Compound(fields) = stub else continue
+                let Tag.Str(raw) = fields.find("LootTable") else continue
+                let Tag.Int(x) = fields.find("x") else continue
+                let Tag.Int(y) = fields.find("y") else continue
+                let Tag.Int(z) = fields.find("z") else continue
+                tables.push((BlockPos { x: x, y: y, z: z }, raw.copy()))
+            }
+        }
+        var out = List<BlockPos>()
+        for (pos, raw) in tables {
+            let ok(id) = Identifier.read_codec(raw) else continue
+            if loot.draws_maps(id.to_string()) { out.push(pos) }
+        }
+        return out
+    }
+
     fn template_owner(self, saved: Tag) -> String? {
         let rules = self.loot_rules else return none
         let Tag.Compound(fields) = saved else return none

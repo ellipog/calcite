@@ -1,0 +1,100 @@
+/// Checks what keeps a loot chest's explorer map from holding up the tick: a search for buried treasure
+/// doesn't wait for where the strongholds go, looks at the chunks it reads ahead and no others, and a
+/// map's preview is the same sampled in runs as a quart at a time. Run from the repository's root on the
+/// overworld read from the server jar at oracle/jars/.
+module test.map_loot
+
+import rig.registries.{load_vanilla}
+import storage.regions.{StartsScan}
+import test.support.refs_saved.{load_overworld}
+import world.loot.{Loot}
+import worldgen.biome_manager.{corner}
+import worldgen.generator.{Worker}
+import worldgen.locate.{Reach, Saved, SavedLook, SavedSource, Wanted}
+import worldgen.references.{chunk_key}
+import worldgen.scheduler.{Generator}
+import worldgen.structures.{StructureState, Structures}
+
+// A level that saves every chunk but one in three, none with a start. With `ahead`, each it's asked for
+// was read ahead of it.
+struct Kept {
+    ahead: bool
+    told: Set<i64> = Set<i64>()
+}
+
+impl SavedSource for Kept {
+    fn scan(mut self, x: i32, z: i32) -> StartsScan {
+        // The search's own chunk is the first ring whole, which there's nothing to read ahead of.
+        assert(not self.ahead or self.told.is_empty() or self.told.contains(chunk_key(x, z)), "the chunk {x}, {z} wasn't read ahead")
+        return StartsScan { stored: (x + z) % 3 != 0 }
+    }
+
+    fn soon(mut self, chunks: List<(i32, i32)>) {
+        self.told.clear()
+        for (x, z) in chunks { self.told.insert(chunk_key(x, z)) }
+        assert(self.told.len() == chunks.len(), "a chunk is read twice")
+    }
+}
+
+fn treasure(g: mut Generator, x: i32, z: i32, source: own Kept) -> String {
+    var look = SavedLook.new(Map<i64, Saved>(), source)
+    let found = g.locate(Wanted.Tag(String("minecraft:on_treasure_maps")), x, 64, z, Reach.Sectors(50), mut look)
+    assert(found.problems.is_empty() and found.logged.is_empty(), "a treasure's search logged something")
+    var scans = String()
+    for (sx, sz, s) in found.scans { scans.push_str("{sx},{sz},{s.stored} ") }
+    return "{found.at} {found.structure} {found.reads} {scans}"
+}
+
+pub fn main() {
+    let env = load_overworld()
+    let worker = Worker.new(env.zip.copy(), env.setup)!
+    for (tag, needs) in [("on_treasure_maps", false), ("on_mineshaft_maps", false), ("on_woodland_mansion_maps", false), ("on_ancient_city_maps", false), ("eye_of_ender_located", true)] {
+        assert(worker.needs_rings(Wanted.Tag("minecraft:{tag}")) == needs, "a search for {tag} waits for the rings wrongly")
+    }
+    assert(worker.needs_rings(Wanted.Many(["minecraft:igloo", "minecraft:stronghold"])), "a list with a stronghold needs the rings")
+
+    // A set after the strongholds' that shares one with them doesn't start where they did.
+    var shared = Structures.read(env.zip, env.setup.biomes)!
+    var biomes = List<i32>()
+    for i in 0..env.setup.biomes.entries.len() { biomes.push(i32.wrap(i)) }
+    let shaft = shared.structure_ids["minecraft:mineshaft"]
+    assert(not StructureState.new(shared, biomes, 1).needs_rings(shared, [shaft]), "a mineshaft's search waits for the rings")
+    for i in 0..shared.sets.len() {
+        if shared.sets[i].id == "minecraft:mineshafts" {
+            shared.sets[i].structures.push(shared.structure_ids["minecraft:stronghold"])
+            shared.sets[i].weights.push(1)
+        }
+    }
+    assert(StructureState.new(shared, biomes, 1).needs_rings(shared, [shaft]), "a search for what shares a set with strongholds doesn't wait for the rings")
+
+    var g = Generator.new(env.zip.copy(), env.setup.copy())!
+    for (x, z) in [(0, 0), (-12000, 8000), (5000, 5000)] {
+        let plain = treasure(mut g, x, z, Kept { ahead: false })
+        // None is within reach of the origin, so every ring's looked at there.
+        assert(plain.contains("minecraft:buried_treasure") == (x != 0), "a treasure by {x}, {z} is wrongly found or not")
+        assert(plain == treasure(mut g, x, z, Kept { ahead: true }), "reading ahead changed what's found by {x}, {z}")
+    }
+
+    // Two of the same worker, each asked the same, so the source's searches start from the same entries.
+    var runs = Worker.new(env.zip.copy(), env.setup)!
+    var single = Worker.new(env.zip.copy(), env.setup)!
+    for (px, pz, step) in [(0, 0, 2), (-12000, 8000, 4), (793, 153, 2), (30000, -21000, 8)] {
+        var quarts = List<(i32, i32, i32)>()
+        for row in 0..128 {
+            for column in 0..128 { quarts.push(corner(7788123i64, px + column * step, 63, pz + row * step)) }
+        }
+        let got = runs.noise_biomes(quarts)
+        assert(got.len() == quarts.len())
+        for i in 0..quarts.len() {
+            // Fewer than are ever sampled in runs.
+            let alone = single.noise_biomes([quarts[i]])
+            assert(alone == [got[i]], "the quart {quarts[i]} is {got[i]} in a run and {alone} alone")
+        }
+    }
+
+    let loot = Loot.new(Shared(load_vanilla()!.registries))
+    for (table, draws) in [("shipwreck_map", true), ("underwater_ruin_big", true), ("abandoned_camp_secret_chest", true), ("simple_dungeon", false), ("shipwreck_treasure", false), ("no_such_table", false)] {
+        assert(loot.draws_maps("minecraft:chests/{table}") == draws, "chests/{table} is wrongly told to give maps or not")
+    }
+    println("ok")
+}
