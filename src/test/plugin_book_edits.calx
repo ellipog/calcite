@@ -1,0 +1,79 @@
+/// A plugin's journal is shown as a book and quill. Its initial page belongs to the item
+/// definition, so the stack has no writable book patch until the player changes it.
+module test.plugin_book_edits
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{REGISTRY_ITEM, STATUS_OK}
+import plugin.registries.{PluginRegistries}
+import protocol.play.{ServerboundEditBook}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import test.plugin_vanilla_items.{component, field, seen, vanilla_client}
+import test.support.hostile.{Rig, VanillaBoot, answer, one_player, packet, stopped}
+import world.blocks.{STATE_COUNT}
+
+fn selected(rig: mut Rig) -> Tag {
+    let response = answer(mut rig, "data get entity Editor SelectedItem")
+    let start = response.find("\{") else panic(response)
+    return parse(response[start..].copy())!
+}
+
+fn edit(rig: mut Rig, at: usize, pages: own List<String>, title: own String? = none) -> Tag {
+    rig.send(at, packet(ServerboundEditBook { slot: 0, pages: pages, title: title }, State.Play))
+    rig.tick()
+    return selected(mut rig)
+}
+
+pub fn main() {
+    let v = VanillaBoot.load()
+    var custom = PluginRegistries.of(v.registries.value, STATE_COUNT)
+    var bytes = List<u8>()
+    parse(#"{base:'minecraft:writable_book',max_stack:1,components:{writable_book_content:{pages:[{raw:'Notes'}]}}}"#)!.write_any(mut bytes)!
+    let (status, _) = custom.register(7, "testmod", REGISTRY_ITEM, "testmod:journal", bytes)
+    assert(status == STATUS_OK, "register journal: {status}")
+    custom.freeze()
+    let regs = custom.with_items(v.registries.copy())!
+    let world = v.world_with(regs, some(Shared(custom)))
+    let (server, at) = one_player(world, RsaKey.generate(1024), "plugin-book-edits", "Editor", true)
+    var rig = server
+    rig.clients[at].play_bytes = some([])
+    rig.console("item replace entity Editor hotbar.0 with testmod:journal[minecraft:repair_cost=7]")
+    rig.tick()
+
+    // Hotbar slot 0 is slot 36 in the player's menu. Only the client sees a book and quill.
+    let original = selected(mut rig)
+    assert(original == parse(#"{id:'testmod:journal',count:1,components:{'minecraft:repair_cost':7}}"#)!, original.to_snbt())
+    var client = vanilla_client()
+    let sent = seen(mut client, rig, at, 0, "journal")
+    let shown = sent.slots[36].copy()!
+    assert(field(shown, "id") == some(Tag.Str("minecraft:writable_book")), shown.to_snbt())
+    assert(component(shown, "minecraft:writable_book_content") == some(parse(#"{pages:[{raw:"Notes"}]}"#)!), shown.to_snbt())
+
+    let edited = edit(mut rig, at, ["Day one"])
+    // Erasing the pages must override Notes. Putting Notes back must clear that override.
+    let blank = edit(mut rig, at, [])
+    let restored = edit(mut rig, at, ["Notes"])
+    // At signing time the journal again has only the default pages.
+    let signed = edit(mut rig, at, ["Last page"], some("Diary"))
+
+    // A stack can also opt out of its item's writable content.
+    rig.console("item replace entity Editor hotbar.0 with testmod:journal[!minecraft:writable_book_content]")
+    rig.tick()
+    let removed = selected(mut rig)
+    let ignored = edit(mut rig, at, ["Ignored"])
+    let unsigned = edit(mut rig, at, ["Ignored"], some("Diary"))
+    stopped(mut rig)
+
+    assert(field(edited, "id") == field(original, "id"), edited.to_snbt())
+    assert(component(edited, "minecraft:writable_book_content") == some(parse(#"{pages:[{raw:"Day one"}]}"#)!), "edit: {edited.to_snbt()}")
+    assert(component(blank, "minecraft:writable_book_content") == some(parse(#"{}"#)!), "erased: {blank.to_snbt()}")
+    assert(restored == original, "restored: {restored.to_snbt()}, originally {original.to_snbt()}")
+    let written = parse(#"{title:{raw:"Diary"},author:"Editor",pages:[{raw:"Last page"}],resolved:1b}"#)!
+    assert(field(signed, "id") == some(Tag.Str("minecraft:written_book")), "signed: {signed.to_snbt()}")
+    assert(component(signed, "minecraft:written_book_content") == some(written), signed.to_snbt())
+    assert(component(signed, "minecraft:repair_cost") == some(Tag.Int(7)) and component(signed, "minecraft:writable_book_content") == none, signed.to_snbt())
+    assert(component(removed, "!minecraft:writable_book_content") != none, removed.to_snbt())
+    assert(ignored == removed and unsigned == removed, "edit: {ignored.to_snbt()}, sign: {unsigned.to_snbt()}")
+    println("ok")
+}
