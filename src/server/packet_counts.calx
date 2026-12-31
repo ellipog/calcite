@@ -1,0 +1,292 @@
+/// What a profile counts of the packets sent and read (CAL-4084): how many of each kind, their bytes
+/// before compression and as they went, for each player and in all, and the time that encoding,
+/// compressing and handing them to the network took.
+///
+/// A player is a number, in the order the profile met them, and nothing here says who it is (D3043). The
+/// codec threads count the packets of a batch they encode while a profile is taken, and give the counts
+/// back with the batch, so only the tick thread adds them up.
+module server.packet_counts
+
+import json.gson.{JsonWriter}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import std.net.{Conn}
+import std.zlib.{Format, decompress_into}
+
+/// The most players that are counted apart. Those met after them are counted with the connections that
+/// aren't a player's yet.
+pub const MOST_PLAYERS: usize = 1000
+/// The most players a profile's JSON has, those with the most bytes, and the most kinds each has there.
+const PLAYERS_SAID: usize = 100
+const KINDS_SAID: usize = 5
+
+// The kind of a packet whose ID isn't the game's own, or can't be read.
+const UNKNOWN: u32 = u32.MAX
+
+/// What a connection's packets are read as: their state, and whether their IDs are the game's own, which
+/// they aren't for a client of another version that a plugin translates for.
+pub struct Speaks {
+    pub state: State = State.Handshake
+    pub known: bool = true
+}
+
+impl Speaks {
+    // Whether the connection is a player's, rather than one that asks for the status or logs in.
+    fn is_player(self) -> bool {
+        return self.state == State.Configuration or self.state == State.Play
+    }
+
+    /// The kind of the packet `id`.
+    pub fn kind(self, id: i32) -> u32 {
+        if not self.known or id < 0 or id > 0xFFFF { return UNKNOWN }
+        return (state_number(self.state) << 16) | u32.wrap(id)
+    }
+}
+
+fn state_number(s: State) -> u32 {
+    return match s {
+        State.Handshake => 0,
+        State.Status => 1,
+        State.Login => 2,
+        State.Configuration => 3,
+        State.Play => 4,
+    }
+}
+
+const STATES: [(State, str); 5] = [(State.Handshake, "handshake/"), (State.Status, "status/"), (State.Login, "login/"), (State.Configuration, "configuration/"), (State.Play, "")]
+
+/// How many packets, their bytes before compression, and as they went, with their lengths before them.
+pub struct PacketCount {
+    pub times: u64 = 0
+    pub bytes: u64 = 0
+    pub wire: u64 = 0
+}
+
+/// Packets counted by kind.
+pub struct PacketTally {
+    kinds: Map<u32, PacketCount> = Map<u32, PacketCount>()
+}
+
+impl PacketTally {
+    pub fn add(mut self, kind: u32, bytes: usize, wire: usize) {
+        self.add_all(kind, PacketCount { times: 1, bytes: u64(bytes), wire: u64(wire) })
+    }
+
+    fn add_all(mut self, kind: u32, n: PacketCount) {
+        if let c = mut self.kinds.find(kind) {
+            c.times += n.times
+            c.bytes += n.bytes
+            c.wire += n.wire
+            return
+        }
+        self.kinds.insert(kind, n)
+    }
+
+    fn take_in(mut self, other: PacketTally) {
+        for (k, n) in other.kinds { self.add_all(k, n) }
+    }
+
+    pub fn total(self) -> PacketCount {
+        var all = PacketCount()
+        for (_, n) in self.kinds {
+            all.times += n.times
+            all.bytes += n.bytes
+            all.wire += n.wire
+        }
+        return all
+    }
+
+    /// Counts the frames in `bytes` from `from` on, each its length and then its body, as a connection that
+    /// compresses with `threshold`, or doesn't where that's negative, is sent them.
+    pub fn frames(mut self, bytes: List<u8>, from: usize, threshold: i32, speaks: Speaks) {
+        var at = from
+        while at < bytes.len() {
+            let (len, start) = varint(bytes, at, bytes.len()) ?? return
+            let end = start + usize.wrap(len.max(0))
+            if end > bytes.len() or end == start { return }
+            let (kind, size) = body_kind(bytes, start, end, threshold, speaks)
+            self.add(kind, size, end - at)
+            at = end
+        }
+    }
+
+    // The kinds with the most bytes as they went first. Those read have only the bytes they are.
+    fn ranked(self) -> List<(u32, PacketCount)> {
+        var out = List<(u32, PacketCount)>()
+        for (k, n) in self.kinds { out.push((k, n)) }
+        out.sort_by(|a, b| if a.1.wire != b.1.wire { b.1.wire.cmp(a.1.wire) } else if a.1.bytes != b.1.bytes { b.1.bytes.cmp(a.1.bytes) } else { a.0.cmp(b.0) })
+        return out
+    }
+}
+
+/// The kind of the packet in a frame's body, `bytes` from `from` to `to`, and how many bytes it has before
+/// compression. Of one that's compressed only the first few bytes are inflated.
+pub fn body_kind(bytes: List<u8>, from: usize, to: usize, threshold: i32, speaks: Speaks) -> (u32, usize) {
+    if threshold < 0 { return (speaks.kind(id_at(bytes, from, to)), to - from) }
+    let (declared, at) = varint(bytes, from, to) ?? return (UNKNOWN, to - from)
+    if declared <= 0 { return (speaks.kind(id_at(bytes, at, to)), to - at) }
+    if not speaks.known { return (UNKNOWN, usize.wrap(declared)) }
+    var first = List<u8>()
+    if let err(_) = decompress_into(bytes, at, to, Format.Zlib, 3, mut first) {}
+    return (speaks.kind(id_at(first, 0, first.len())), usize.wrap(declared))
+}
+
+/// The ID that leads a packet, `bytes` from `from` to `to`, or -1.
+pub fn id_at(bytes: List<u8>, from: usize, to: usize) -> i32 {
+    let (id, _) = varint(bytes, from, to) ?? return -1
+    return id
+}
+
+// The varint at `from`, and where it ends.
+fn varint(bytes: List<u8>, from: usize, to: usize) -> (i32, usize)? {
+    var value = 0
+    for i in 0usize..5 {
+        if from + i >= to { return none }
+        let b = i32(bytes[from + i])
+        value = value | ((b & 0x7f) << (i32.wrap(i) * 7))
+        if b & 0x80 == 0 { return some((value, from + i + 1)) }
+    }
+    return none
+}
+
+struct PlayerPackets {
+    sent: PacketTally = PacketTally()
+    read: PacketTally = PacketTally()
+}
+
+/// What's counted of the packets while a profile is taken.
+pub struct Traffic {
+    // The players, by their number less one, and which each connection is.
+    players: List<PlayerPackets> = List<PlayerPackets>()
+    number_of: Map<Conn, usize> = Map<Conn, usize>()
+    // The connections that are no player's, and those of players past `MOST_PLAYERS`.
+    others: PlayerPackets = PlayerPackets()
+    /// The time encoding took but for compressing, and compressing, added up over the threads that do it.
+    pub encode_ns: u64 = 0
+    pub compress_ns: u64 = 0
+    /// The tick thread's time handing packets to the network and the codec threads, without what it encodes
+    /// itself.
+    pub flush_ns: u64 = 0
+    /// Of `encode_ns` and `compress_ns`, the tick thread's own.
+    pub inline_ns: u64 = 0
+}
+
+impl Traffic {
+    // Which of `players` the connection is, or none where it's one of the others.
+    fn player(mut self, c: Conn, speaks: Speaks) -> usize? {
+        if not speaks.is_player() { return none }
+        if let n = self.number_of.get(c) { return some(n) }
+        if self.players.len() >= MOST_PLAYERS { return none }
+        self.number_of.insert(c, self.players.len())
+        self.players.push(PlayerPackets())
+        return some(self.players.len() - 1)
+    }
+
+    /// Counts what `c` was sent.
+    pub fn sent(mut self, c: Conn, speaks: Speaks, packets: PacketTally) {
+        if let n = self.player(c, speaks) { self.players[n].sent.take_in(packets) } else { self.others.sent.take_in(packets) }
+    }
+
+    /// Counts the frames `c` was sent, `bytes` from `from` on, as `PacketTally.frames` does.
+    pub fn sent_frames(mut self, c: Conn, speaks: Speaks, bytes: List<u8>, from: usize, threshold: i32) {
+        if let n = self.player(c, speaks) {
+            self.players[n].sent.frames(bytes, from, threshold, speaks)
+        } else {
+            self.others.sent.frames(bytes, from, threshold, speaks)
+        }
+    }
+
+    /// Counts a packet read from `c`, its ID and then its fields, inflated already.
+    pub fn read(mut self, c: Conn, speaks: Speaks, packet: List<u8>) {
+        let kind = speaks.kind(id_at(packet, 0, packet.len()))
+        if let n = self.player(c, speaks) {
+            self.players[n].read.add(kind, packet.len(), 0)
+        } else {
+            self.others.read.add(kind, packet.len(), 0)
+        }
+    }
+
+    /// Everything as a profile's JSON has it, under `packets`.
+    pub fn write(self, w: mut JsonWriter) {
+        var sent = PacketTally()
+        var read = PacketTally()
+        sent.take_in(self.others.sent)
+        read.take_in(self.others.read)
+        for p in self.players {
+            sent.take_in(p.sent)
+            read.take_in(p.read)
+        }
+        w.name(String("packets"))
+        w.begin_object()
+        number(mut w, "encode_ns", self.encode_ns)
+        number(mut w, "compress_ns", self.compress_ns)
+        number(mut w, "flush_ns", self.flush_ns)
+        number(mut w, "tick_encode_ns", self.inline_ns)
+        kinds(mut w, "sent", sent, Bound.Clientbound, usize.MAX)
+        kinds(mut w, "read", read, Bound.Serverbound, usize.MAX)
+        var order = List<(u64, usize)>()
+        for (i, p) in self.players.enumerate() { order.push((p.sent.total().wire + p.read.total().bytes, i)) }
+        order.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+        number(mut w, "players_met", u64(self.players.len()))
+        w.name(String("players"))
+        w.begin_array()
+        for (_, i) in order[..order.len().min(PLAYERS_SAID)] {
+            w.begin_object()
+            number(mut w, "player", u64(i + 1))
+            player(mut w, self.players[i])
+            w.end_object()
+        }
+        w.end_array()
+        w.name(String("others"))
+        w.begin_object()
+        player(mut w, self.others)
+        w.end_object()
+        w.end_object()
+    }
+}
+
+fn player(w: mut JsonWriter, p: PlayerPackets) {
+    let sent = p.sent.total()
+    let read = p.read.total()
+    number(mut w, "sent", sent.times)
+    number(mut w, "sent_bytes", sent.bytes)
+    number(mut w, "wire_bytes", sent.wire)
+    number(mut w, "read", read.times)
+    number(mut w, "read_bytes", read.bytes)
+    kinds(mut w, "most", p.sent, Bound.Clientbound, KINDS_SAID)
+}
+
+// The kinds in `t` by their names, at most `most` of them. Those without a name are one, `unknown`.
+fn kinds(w: mut JsonWriter, key: str, t: PacketTally, bound: Bound, most: usize) {
+    var names = List<List<String>>()
+    for (s, _) in STATES { names.push(packet_names(s, bound)) }
+    var named = PacketTally()
+    for (k, n) in t.kinds {
+        let at = usize(k >> 16)
+        let has_name = at < names.len() and usize(k & 0xFFFF) < names[at].len()
+        named.add_all(if has_name { k } else { UNKNOWN }, n)
+    }
+    w.name(String(key))
+    w.begin_array()
+    let all = named.ranked()
+    for (k, n) in all[..all.len().min(most)] {
+        w.begin_object()
+        w.name(String("id"))
+        if k == UNKNOWN {
+            w.string(String("unknown"))
+        } else {
+            let at = usize(k >> 16)
+            w.string("{STATES[at].1}{names[at][usize(k & 0xFFFF)]}")
+        }
+        number(mut w, "count", n.times)
+        number(mut w, "bytes", n.bytes)
+        if n.wire > 0 { number(mut w, "wire_bytes", n.wire) }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+fn number(w: mut JsonWriter, key: str, n: u64) {
+    w.name(String(key))
+    w.i64(i64.saturate(n))
+}
