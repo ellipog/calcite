@@ -659,6 +659,7 @@ import world.menu.{smith_result}
 import world.menu.{can_pick_up, pickup_remaining}
 import world.menu.{cuts_for}
 import world.item.{ItemStack, SentOffers, SentStack, WornSlot, WornSlots, is_item_enabled}
+import world.seen_stack.{has_contents, without_contents}
 import world.modes.{Difficulty, GameType, PreviousGameType}
 import world.poi.{BEE_HOME_TYPES, MEETING, HOME, LIGHTNING_ROD, NETHER_PORTAL, Occupancy, TEST_INSTANCE, VILLAGE_TYPES, types_of}
 import world.villager_brain.{ALL_ACQUIRABLE_JOBS}
@@ -34787,7 +34788,7 @@ impl Network {
         var worn = List<WornSlot>()
         for slot in 0usize..8usize {
             if let stack = worn_in(target, slot) {
-                worn.push(WornSlot { slot: i32.wrap(slot), stack: self.sent_stack(some(stack)) })
+                worn.push(WornSlot { slot: i32.wrap(slot), stack: self.seen_stack(some(stack)) })
             }
         }
         if not worn.is_empty() {
@@ -63004,7 +63005,8 @@ impl Network {
                         }
                     }
                     if not worn.is_empty() {
-                        let packet = self.equipment_packet(other, worn)
+                        // What a plugin has a player see goes out as the plugin says it.
+                        let packet = self.equipment_packet(other, worn, whole: true)
                         self.send_bytes(mut con, packet)
                     }
                 }
@@ -64672,6 +64674,15 @@ impl Network {
         }
         let all = found else return none
         var values = all.data.each_value()
+        // A plugin is told the whole item, as it asks what's there and not what others see.
+        if let shown = all.shows {
+            if self.follows_paper() and has_contents(shown) {
+                let bytes = self.stack_bytes(some(shown.copy()))
+                for i in 0..values.len() {
+                    if values[i].serializer == ITEM_STACK { values[i].bytes = bytes.copy() }
+                }
+            }
+        }
         let next = i32.wrap(values.len())
         if let after = all.after {
             if let Tag.Int(n) = after {
@@ -64679,7 +64690,7 @@ impl Network {
                 w.varint(n)
                 values.push(SyncedValue { id: next, serializer: INT, is_changed: n != 0, bytes: w.into_bytes() })
             } else {
-                values.push(SyncedValue { id: next, serializer: ITEM_STACK, is_changed: true, bytes: self.stack_sent(some(after.copy())) })
+                values.push(SyncedValue { id: next, serializer: ITEM_STACK, is_changed: true, bytes: self.stack_bytes(some(after.copy())) })
             }
         }
         if let (stuck, at_angle) = all.rocket {
@@ -69164,6 +69175,20 @@ impl Network {
             }
         }
         return SentStack.empty()
+    }
+
+    // `sent_stack` for those who only see it held, worn or lying there: as on Paper without what's in it, where the server does as Paper
+    // (D3136). Everywhere else it's the whole stack, for the price of one question.
+    fn seen_stack(mut self, stack: Tag?) -> SentStack {
+        if self.follows_paper() {
+            if let whole = stack {
+                if has_contents(whole) and self.items_ready() {
+                    let seen: Tag? = if let items = self.items { some(without_contents(whole, items)) } else { none }
+                    return self.sent_stack(seen)
+                }
+            }
+        }
+        return self.sent_stack(stack)
     }
 
     // `broadcastChanges` of the menu the player has open, `containerMenu`, as `ServerPlayer.tick`
@@ -110640,10 +110665,10 @@ impl Network {
     }
 
     // `ClientboundSetEquipmentPacket` of the entity `id`'s `slots`, each with its stack, encoded.
-    fn equipment_packet(mut self, id: i32, slots: List<(usize, Tag?)>) -> List<u8> {
+    fn equipment_packet(mut self, id: i32, slots: List<(usize, Tag?)>, whole: bool = false) -> List<u8> {
         var worn = List<WornSlot>()
         for (slot, stack) in slots {
-            worn.push(WornSlot { slot: i32.wrap(slot), stack: self.sent_stack(stack.copy()) })
+            worn.push(WornSlot { slot: i32.wrap(slot), stack: if whole { self.sent_stack(stack.copy()) } else { self.seen_stack(stack.copy()) } })
         }
         return encode_play(ClientboundSetEquipment { entity_id: id, slots: WornSlots { slots: worn } })
     }
@@ -115140,7 +115165,7 @@ impl Network {
         }
         w.u8(THROWN_ITEM)
         w.varint(ITEM_STACK)
-        let sent = self.sent_stack(some(stack.copy()))
+        let sent = self.seen_stack(some(stack.copy()))
         sent.write(mut w)
         w.u8(255u8)
         return w.into_bytes()
@@ -115241,7 +115266,7 @@ impl Network {
         var worn = List<WornSlot>()
         for slot in 0..l.equipment.len() {
             if let stack = l.equipment[slot] {
-                worn.push(WornSlot { slot: i32.wrap(slot), stack: self.sent_stack(some(stack.copy())) })
+                worn.push(WornSlot { slot: i32.wrap(slot), stack: self.seen_stack(some(stack.copy())) })
             }
         }
         if not worn.is_empty() {
@@ -115364,7 +115389,7 @@ impl Network {
             some(stack) => {
                 w.u8(8u8)
                 w.varint(7)
-                let sent = self.sent_stack(some(stack.copy()))
+                let sent = self.seen_stack(some(stack.copy()))
                 sent.write(mut w)
             },
             none => {},
@@ -127279,9 +127304,17 @@ impl Network {
         self.put_entities(d, after)
     }
 
-    // A frame's item `stack` as its level's codecs send it, `ItemStack.STREAM_CODEC`, a count of
+    // The bytes of `stack` as others see it, in an entity's values: a frame's item or a display's, `ItemStack.STREAM_CODEC`, a count of
     // none for none (CAL-354).
     fn stack_sent(mut self, stack: Tag?) -> List<u8> {
+        var w = Writer.new()
+        let sent = self.seen_stack(stack)
+        sent.write(mut w)
+        return w.into_bytes()
+    }
+
+    // The same whole, whoever sees it, for a plugin that asks.
+    fn stack_bytes(mut self, stack: Tag?) -> List<u8> {
         if stack == none {
             return [0u8]
         }
@@ -203422,7 +203455,7 @@ impl Network {
             p.set_block(state, air_state())
         } else if p.kind == ITEM_DISPLAY {
             let item = self.omen_item(p.item_given.copy())
-            let sent = self.stack_sent(item.copy())
+            let sent = self.stack_bytes(item.copy())
             p.set_item(item, sent)
         } else if p.kind == TEXT_DISPLAY {
             if let given = p.text_given.copy() {
@@ -231471,7 +231504,7 @@ impl Network {
             ok(s) => s,
             err(status) => return status,
         }
-        out.extend(self.stack_sent(given))
+        out.extend(self.stack_bytes(given))
         return STATUS_OK
     }
 
