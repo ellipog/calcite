@@ -661,3 +661,21 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 Resultado: [`enum:NetPayloadKind`](types.md#netpayloadkind). El tipo de entrada de esta llamada.
+
+## connection_loads_pack
+
+Indica que un cliente traducido empieza a cargar un paquete de recursos que este plugin le ofreció con un paquete propio. Un juego hasta 1.12.2 se queda parado mientras carga un paquete: no lee nada ni responde a los keep-alive, así que un ordenador lento sería expulsado por ello. Tras una llamada correcta, el cliente puede no responder nada durante `resource-pack-load-seconds` de `calcite.properties`, 120 si el dueño no lo ha cambiado, contados desde la llamada. Llámala una vez cuando el cliente diga que acepta el paquete y otra cuando diga que lo ha descargado, que es cuando un juego antiguo empieza a cargarlo. No la llames por un paquete que no se le ofreció, ya que un cliente que se ha ido conserva su sitio todo ese tiempo. Si el paquete lo ofrece Calcite, él mismo lee las respuestas del cliente. Devuelve `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de la configuración y del juego y en las llamadas `closed`, `accepted` y de proveedores de autenticación, y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.179 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
+
+Devuelve 0 si la operación se completa correctamente.

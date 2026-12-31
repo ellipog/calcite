@@ -93,6 +93,16 @@ Pro Adresse dürfen außerdem höchstens 32 Verbindungen offen sein, bei denen n
 
 Für `127.0.0.1` und private Netze einschließlich des Tailscale-Netzes `100.64.0.0/10` gilt dieses Limit nicht, weil ein eigener Proxy oder Tunnel allen Spielern eine solche Adresse zuweisen kann. Bei aktiviertem `velocity-forwarding` entfällt das Limit für alle Adressen. Wenn ein externer Proxy oder Tunnel alle Spieler unter derselben öffentlichen Adresse erscheinen lässt, erhöhe das Limit.
 
+## Langsame Ressourcenpakete {#slow-resource-packs}
+
+Ein Spiel bis 1.12.2, das ein Plugin wie [Refract](older-versions.md#calcite) hereinlässt, steht still, während es ein Ressourcenpaket lädt, und antwortet erst, wenn es fertig ist. Auf einem langsamen Computer kann das länger dauern als die 15 bis 30 Sekunden, die Vanilla auf eine Antwort wartet. Deshalb wartet Calcite bei Spielern, denen ein Paket angeboten wurde, länger, und zwar in jeder Version.
+
+| Einstellung | Standardwert | Wirkung |
+| --- | --- | --- |
+| `resource-pack-load-seconds` | `120` | Wie viele Sekunden das Spiel eines Spielers nicht antworten muss, während es ein angebotenes Paket lädt, von 0 bis 600. Bei `0` wartet Calcite so lange wie Vanilla |
+
+Bricht die Verbindung währenddessen ab, kann der Spieler so lange noch als online erscheinen. Ab 1.13 endet die zusätzliche Zeit, sobald das Spiel meldet, dass es das Paket geladen hat.
+
 ## Verspätete Bewegungen {#late-moves}
 
 Stockt der Server oder die Verbindung eines Spielers kurz, kommen mehrere seiner Bewegungen auf einmal an. Vanilla setzt dann schnelle Spieler zurück, etwa mit einem Sog-Dreizack oder Elytren. Calcite akzeptiert diese Bewegungen, wenn es nicht mehr sind, als der Spieler in der Zeit machen konnte, und keine länger ist als eine einzelne Bewegung sein darf.

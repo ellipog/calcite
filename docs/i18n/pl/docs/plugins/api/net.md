@@ -661,3 +661,21 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 Wynik: [`enum:NetPayloadKind`](types.md#netpayloadkind). Rodzaj danych wejściowych tego wywołania.
+
+## connection_loads_pack
+
+Informuje, że klient z translacją protokołu zaczyna wczytywać paczkę zasobów, którą ta wtyczka zaoferowała mu własnym pakietem. Gra do wersji 1.12.2 włącznie zatrzymuje się na czas wczytywania paczki. Nic nie odczytuje i nie odpowiada na pakiety keep-alive, więc wolny komputer zostałby z tego powodu rozłączony. Po udanym wywołaniu klient może nie odpowiadać przez liczbę sekund z ustawienia `resource-pack-load-seconds` w `calcite.properties`, domyślnie 120, licząc od wywołania. Wywołaj funkcję raz, gdy klient przyjmuje paczkę, i raz, gdy zgłasza, że ją pobrał. Dopiero wtedy stara gra zaczyna ją wczytywać. Nie wywołuj jej dla paczki, której klientowi nie zaoferowano, bo klient, którego już nie ma, o tyle dłużej zajmuje miejsce. Gdy paczkę oferuje Calcite, samo odczytuje odpowiedzi klienta. Zwraca `denied` w `PRIORITY_OBSERVE` lub gdy ta wtyczka nie przejęła połączenia przez `connection_translate`, `wrong_phase` poza konfiguracją i rozgrywką oraz w wywołaniach `closed`, `accepted` i dostawców uwierzytelniania, a `stale_handle` dla innego połączenia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.179 | net | `raw_packets` | `raw_packets` | zależne od wersji protokołu |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Bieżące połączenie przejęte przez tę wtyczkę. |
+
+W razie powodzenia zwraca 0.

@@ -93,6 +93,16 @@ Además, una dirección puede tener como máximo 32 conexiones abiertas cuyos ju
 
 `127.0.0.1` y las direcciones de redes privadas, incluidas las `100.64.0.0/10` de Tailscale, no tienen límite, ya que un proxy o túnel propio puede dar una de ellas a todos los jugadores. Con `velocity-forwarding` activado, no lo tiene ninguna. Si un proxy o túnel externo da a todos los jugadores una sola dirección pública, sube el límite.
 
+## Paquetes de recursos lentos {#slow-resource-packs}
+
+Un juego de hasta la 1.12.2, al que deja entrar un plugin como [Refract](older-versions.md#calcite), se queda parado mientras carga un paquete de recursos y no responde nada hasta que termina. En un ordenador lento eso puede tardar más que los 15 a 30 segundos que vanilla espera una respuesta. Por eso Calcite espera más a los jugadores a los que se ha ofrecido un paquete, en todas las versiones.
+
+| Ajuste | Por defecto | Qué define |
+| --- | --- | --- |
+| `resource-pack-load-seconds` | `120` | Cuántos segundos puede estar sin responder el juego de un jugador mientras carga un paquete que se le ha ofrecido, de 0 a 600. Con `0` espera lo mismo que vanilla |
+
+Si la conexión se corta mientras tanto, el jugador puede seguir apareciendo como conectado durante ese tiempo. Desde la 1.13, el tiempo extra acaba en cuanto el juego dice que ha cargado el paquete.
+
 ## Movimientos con retraso {#late-moves}
 
 Cuando el servidor o la conexión de un jugador se atasca un momento, varios de sus movimientos llegan a la vez. Vanilla devuelve entonces a quien va rápido, por ejemplo con un tridente con Propulsión acuática o con élitros. Calcite acepta esos movimientos si no son más de los que el jugador tuvo tiempo de hacer y ninguno es más largo de lo que puede ser uno solo.

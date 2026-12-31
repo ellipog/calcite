@@ -661,3 +661,21 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 Resultat: [`enum:NetPayloadKind`](types.md#netpayloadkind). Typen inndata for dette kallet.
+
+## connection_loads_pack
+
+Sier fra om at en oversatt klient begynner å laste en ressurspakke som denne pluginen tilbød den med en egen pakke. Et spill til og med 1.12.2 står stille mens det laster en ressurspakke. Det leser ingenting og svarer ikke på keep-alive, så en treg datamaskin ville blitt koblet fra for det. Etter et vellykket kall kan klienten la være å svare så lenge `resource-pack-load-seconds` i `calcite.properties` sier, 120 sekunder hvis ikke eieren har endret det, regnet fra kallet. Kall den én gang når klienten sier at den tar imot ressurspakken, og én gang når den sier at den har lastet den ned. Det er da et gammelt spill begynner å laste den. Ikke kall den for en ressurspakke klienten ikke ble tilbudt, for en klient som er borte, beholder plassen sin så mye lenger. Når det er Calcite som tilbyr ressurspakken, leser det svarene fra klienten selv. Returnerer `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke har tatt tilkoblingen med `connection_translate`, `wrong_phase` utenfor konfigurasjon og spill og i kall for `closed`, `accepted` og innloggingsleverandører, og `stale_handle` for en annen tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.179 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Gjeldende tilkobling, tatt av denne pluginen. |
+
+Returnerer 0 når kallet lykkes.

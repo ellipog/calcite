@@ -661,3 +661,21 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 結果: [`enum:NetPayloadKind`](types.md#netpayloadkind). この呼び出しの入力の種類。
+
+## connection_loads_pack
+
+変換されたクライアントが、このプラグインが自分のパケットで提示したリソースパックの読み込みを始めたことを伝えます。1.12.2 までのゲームはパックを読み込む間止まり、何も読まず keep-alive にも応答しないため、遅いコンピューターではそのせいで切断されてしまいます。呼び出しが成功すると、クライアントはその時点から `calcite.properties` の `resource-pack-load-seconds`（既定では 120）秒の間、何も応答しなくてもかまいません。クライアントがパックを受け入れると言ったときに 1 回、ダウンロードが終わったと言ったときに 1 回呼び出してください。古いゲームが読み込みを始めるのは後者のときです。提示していないパックについては呼び出さないでください。いなくなったクライアントがその分長く席を占めます。Calcite が提示するパックについては、クライアントの応答を Calcite が自分で読みます。`PRIORITY_OBSERVE` の場合、またはこのプラグインが `connection_translate` で接続を取得していない場合は `denied`、設定とプレイ以外の状態、および `closed`、`accepted`、認証プロバイダーの呼び出しでは `wrong_phase`、別の接続では `stale_handle` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.179 | net | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | このプラグインが取得した現在の接続。 |
+
+成功時は 0 を返します。

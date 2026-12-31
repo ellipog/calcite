@@ -93,6 +93,16 @@ En adress kan också ha högst 32 öppna anslutningar där spelaren inte har gå
 
 `127.0.0.1` och adresserna i privata nätverk, även Tailscales `100.64.0.0/10`, har ingen gräns, eftersom en proxy eller tunnel som du själv kör kan ge alla spelare en sådan adress. Med `velocity-forwarding` på har ingen adress någon gräns. Om en proxy eller tunnel någon annanstans ger alla spelare en och samma publika adress bör du höja gränsen.
 
+## Långsamma resurspaket {#slow-resource-packs}
+
+Ett spel till och med 1.12.2, som ett plugin som [Refract](older-versions.md#calcite) släpper in, står stilla medan det läser in ett resurspaket och svarar inte förrän det är klart. På en långsam dator kan det ta längre tid än de 15 till 30 sekunder som vanilla väntar på svar. Därför väntar Calcite längre på en spelare som har erbjudits ett paket, på alla versioner.
+
+| Inställning | Standard | Vad den styr |
+| --- | --- | --- |
+| `resource-pack-load-seconds` | `120` | Hur många sekunder en spelares spel får låta bli att svara medan det läser in ett paket det har erbjudits, från 0 till 600. `0` väntar lika länge som vanilla |
+
+Om anslutningen bryts under tiden kan spelaren se ut att vara online så länge. Från 1.13 tar den extra tiden slut så snart spelet säger att det har läst in paketet.
+
 ## Försenade rörelser {#late-moves}
 
 När servern eller en spelares anslutning hackar till kommer flera av spelarens rörelser på en gång. Vanilla skickar då tillbaka den som är snabb, till exempel med en treudd med Virvelström eller elytra. Calcite godtar rörelserna om de inte är fler än spelaren hann med och ingen är längre än en enda rörelse får vara.

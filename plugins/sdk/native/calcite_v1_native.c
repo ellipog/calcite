@@ -4944,4 +4944,12 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world) {
     return t->world_clear_biome_remap(t->host, ctx, world);
 }
 
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 613u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_loads_pack) + sizeof(t->connection_loads_pack) || t->connection_loads_pack == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->connection_loads_pack(t->host, ctx, connection);
+}
+
 #endif

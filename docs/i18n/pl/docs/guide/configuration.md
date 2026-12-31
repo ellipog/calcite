@@ -93,6 +93,16 @@ Z jednego adresu mogą być też otwarte najwyżej 32 połączenia, w ramach kt�
 
 Limit nie obejmuje adresu `127.0.0.1` ani adresów sieci prywatnych, w tym zakresu `100.64.0.0/10` używanego przez Tailscale. Twoje proxy lub tunel mogą bowiem przypisywać wszystkim graczom jeden z tych adresów. Po włączeniu `velocity-forwarding` limit nie obowiązuje dla żadnego adresu. Jeśli zewnętrzne proxy lub tunel przypisuje wszystkim graczom ten sam publiczny adres IP, zwiększ limit.
 
+## Wolno wczytywane paczki zasobów {#slow-resource-packs}
+
+Gra do wersji 1.12.2 włącznie, którą wpuszcza plugin taki jak [Refract](older-versions.md#calcite), zatrzymuje się na czas wczytywania paczki zasobów i nie odpowiada, dopóki nie skończy. Na wolnym komputerze może to potrwać dłużej niż 15 do 30 sekund, przez które vanilla czeka na odpowiedź. Dlatego Calcite dłużej czeka na gracza, któremu zaproponowano paczkę, niezależnie od wersji.
+
+| Ustawienie | Domyślnie | Działanie |
+| --- | --- | --- |
+| `resource-pack-load-seconds` | `120` | Przez ile sekund gra gracza może nie odpowiadać podczas wczytywania zaproponowanej paczki, od 0 do 600. Przy `0` serwer czeka tyle co vanilla |
+
+Jeśli w tym czasie zerwie się połączenie, gracz może przez tyle sekund nadal wyglądać na obecnego. Od 1.13 dodatkowy czas kończy się, gdy tylko gra zgłosi, że wczytała paczkę.
+
 ## Spóźnione ruchy {#late-moves}
 
 Gdy serwer lub połączenie gracza na chwilę się zatnie, kilka ruchów gracza dociera naraz. Vanilla cofa wtedy szybkich graczy, na przykład z trójzębem z torpedą lub z elytrą. Calcite przyjmuje te ruchy, jeśli nie ma ich więcej, niż gracz zdążyłby wykonać, a żaden nie jest dłuższy, niż może być pojedynczy ruch.

@@ -661,3 +661,21 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 结果： [`enum:NetPayloadKind`](types.md#netpayloadkind). 本次调用的输入类型。
+
+## connection_loads_pack
+
+说明一个转译客户端开始加载本插件用自己的数据包向它提供的资源包。1.12.2 及更早版本的游戏在加载资源包时会停住：不读取任何内容，也不回应 keep-alive，因此较慢的电脑会因此被断开。调用成功后，从调用时起，客户端可以在 `calcite.properties` 中 `resource-pack-load-seconds` 规定的秒数内（默认 120）不作任何回应。客户端表示接受资源包时调用一次，表示已下载完时再调用一次，旧游戏正是在这时开始加载。不要为没有提供给客户端的资源包调用，因为已经离开的客户端会因此多占用这么久的位置。对于由 Calcite 提供的资源包，Calcite 会自行读取客户端的回应。在 `PRIORITY_OBSERVE` 中，或本插件没有用 `connection_translate` 接管该连接时返回 `denied`；在配置和游玩状态之外，以及在 `closed`、`accepted` 和认证提供者调用中返回 `wrong_phase`；对其他连接返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.179 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | 由本插件接管的当前连接。 |
+
+成功时返回 0。

@@ -661,3 +661,21 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 Resultat: [`enum:NetPayloadKind`](types.md#netpayloadkind). Typen av indata för det här anropet.
+
+## connection_loads_pack
+
+Säger att en översatt klient börjar läsa in ett resurspaket som det här pluginet erbjöd den med ett eget paket. Ett spel till och med 1.12.2 står stilla medan det läser in ett resurspaket. Det läser ingenting och svarar inte på keep-alive, så en långsam dator skulle kopplas från för det. Efter ett lyckat anrop får klienten låta bli att svara så länge som `resource-pack-load-seconds` i `calcite.properties` anger, 120 sekunder om ägaren inte har ändrat det, räknat från anropet. Anropa den en gång när klienten säger att den tar emot resurspaketet och en gång när den säger att den har hämtat det. Det är då ett gammalt spel börjar läsa in det. Anropa den inte för ett resurspaket som klienten inte erbjöds, eftersom en klient som är borta behåller sin plats så mycket längre. När det är Calcite som erbjuder resurspaketet läser det klientens svar självt. Returnerar `denied` i `PRIORITY_OBSERVE` eller om det här pluginet inte har tagit över anslutningen med `connection_translate`, `wrong_phase` utanför konfiguration och spel och i anrop för `closed`, `accepted` och inloggningsleverantörer, och `stale_handle` för en annan anslutning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.179 | net | `raw_packets` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
+
+Returnerar 0 vid framgång.

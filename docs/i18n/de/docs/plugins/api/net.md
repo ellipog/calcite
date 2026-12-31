@@ -661,3 +661,21 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 Ergebnis: [`enum:NetPayloadKind`](types.md#netpayloadkind). Die Art der Eingabe für diesen Aufruf.
+
+## connection_loads_pack
+
+Sagt, dass ein Client mit Protokollübersetzung beginnt, ein Ressourcenpaket zu laden, das ihm dieses Plugin mit einem eigenen Paket angeboten hat. Ein Spiel bis 1.12.2 steht still, solange es ein Ressourcenpaket lädt. Es liest nichts und beantwortet keine Keep-Alives, sodass ein langsamer Computer deshalb getrennt würde. Nach einem erfolgreichen Aufruf darf der Client ab diesem Zeitpunkt so lange schweigen, wie `resource-pack-load-seconds` in `calcite.properties` angibt, standardmäßig 120 Sekunden. Rufe die Funktion einmal auf, wenn der Client das Paket annimmt, und einmal, wenn er meldet, dass er es heruntergeladen hat. Erst dann beginnt ein altes Spiel, es zu laden. Rufe sie nicht für ein Paket auf, das dem Client nicht angeboten wurde, denn ein verschwundener Client behält seinen Platz sonst entsprechend länger. Bei einem Paket, das Calcite anbietet, liest es die Antworten des Clients selbst. Gibt `denied` in `PRIORITY_OBSERVE` zurück oder wenn dieses Plugin die Verbindung nicht mit `connection_translate` übernommen hat, `wrong_phase` außerhalb von Konfiguration und Spiel sowie bei Aufrufen für `closed`, `accepted` und Auth-Provider und `stale_handle` für eine andere Verbindung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.179 | net | `raw_packets` | `raw_packets` | protokollgebunden |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Die aktuelle, von diesem Plugin übernommene Verbindung. |
+
+Gibt bei Erfolg 0 zurück.
