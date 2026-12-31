@@ -93,6 +93,14 @@ En adress kan också ha högst 32 öppna anslutningar där spelaren inte har gå
 
 `127.0.0.1` och adresserna i privata nätverk, även Tailscales `100.64.0.0/10`, har ingen gräns, eftersom en proxy eller tunnel som du själv kör kan ge alla spelare en sådan adress. Med `velocity-forwarding` på har ingen adress någon gräns. Om en proxy eller tunnel någon annanstans ger alla spelare en och samma publika adress bör du höja gränsen.
 
+## Försenade rörelser {#late-moves}
+
+När servern eller en spelares anslutning hackar till kommer flera av spelarens rörelser på en gång. Vanilla skickar då tillbaka den som är snabb, till exempel med en treudd med Virvelström eller elytra. Calcite godtar rörelserna om de inte är fler än spelaren hann med och ingen är längre än en enda rörelse får vara.
+
+| Inställning | Standard | Vad den styr |
+| --- | --- | --- |
+| `late-move-ticks` | `10` | Hur många ticks av försenade rörelser som godtas på en gång, från 0 till 20. Ett högre tal gör det lättare för spelare med dålig anslutning, men låter modifierade klienter flytta sig längre på en gång. `0` kontrollerar rörelser precis som vanilla |
+
 ## Anti-xray {#anti-xray}
 
 En x-ray-klient ritar världen utan sten, så den visar varje malm och nedgrävd kista som servern skickar. Calcites anti-xray slutar skicka det som ingen spelare kan se. Det är av som standard och finns i lager, som var och ett slås på i `calcite.properties`. De övriga kräver `hide-ores=true`.

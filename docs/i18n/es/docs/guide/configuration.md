@@ -93,6 +93,14 @@ Además, una dirección puede tener como máximo 32 conexiones abiertas cuyos ju
 
 `127.0.0.1` y las direcciones de redes privadas, incluidas las `100.64.0.0/10` de Tailscale, no tienen límite, ya que un proxy o túnel propio puede dar una de ellas a todos los jugadores. Con `velocity-forwarding` activado, no lo tiene ninguna. Si un proxy o túnel externo da a todos los jugadores una sola dirección pública, sube el límite.
 
+## Movimientos con retraso {#late-moves}
+
+Cuando el servidor o la conexión de un jugador se atasca un momento, varios de sus movimientos llegan a la vez. Vanilla devuelve entonces a quien va rápido, por ejemplo con un tridente con Propulsión acuática o con élitros. Calcite acepta esos movimientos si no son más de los que el jugador tuvo tiempo de hacer y ninguno es más largo de lo que puede ser uno solo.
+
+| Ajuste | Por defecto | Qué define |
+| --- | --- | --- |
+| `late-move-ticks` | `10` | Cuántos ticks de movimientos con retraso se aceptan a la vez, de 0 a 20. Un número mayor ayuda a los jugadores con mala conexión, pero permite a los clientes modificados avanzar más de una vez. `0` comprueba los movimientos exactamente como vanilla |
+
 ## Anti-xray {#anti-xray}
 
 Un cliente de x-ray dibuja el mundo sin su piedra, así que muestra cada mena y cada cofre enterrado que el servidor le envía. El anti-xray de Calcite deja de enviar lo que ningún jugador puede ver. Viene desactivado y funciona por capas, cada una activada en `calcite.properties`; las demás necesitan `hide-ores=true`.
