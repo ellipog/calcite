@@ -682,6 +682,27 @@ Przy ustawieniu `plugin-reload-registry-policy=reconfigure` zadeklaruj pełną l
 
 Wywołanie zwraca błąd `bad_argument`, jeśli nie da się odczytać definicji, jej rozmiar przekracza 8192 bajty albo nazwa ma więcej niż 256 bajtów lub należy do innej przestrzeni nazw. Zajęta nazwa powoduje błąd `conflict`. Przekroczenie limitu 256 receptur na wtyczkę lub 1024 na wszystkie wtyczki powoduje błąd `budget_exceeded`. Po załadowaniu wtyczki wywołanie zwraca `wrong_phase`.
 
+## Zmienianie receptur z podstawowej gry {#changing-vanilla-recipes}
+
+[Paczka danych](#in-a-data-pack) wtyczki może zmieniać i usuwać receptury z podstawowej gry bez żadnego kodu. Aby zmienić recepturę, dołącz plik o tej samej ścieżce. Na przykład `data/minecraft/recipe/torch.json` zastępuje recepturę pochodni, a gracze nadal odblokowują ją tak jak wcześniej.
+
+Aby usunąć recepturę, dodaj `filter` do pliku `pack.mcmeta` obok folderu `data/`. Ukryj też postęp, który ją odblokowuje. Postęp odwołuje się do receptury, a serwer nie uruchomi się, jeśli postęp odwołuje się do receptury, której nie ma.
+
+```json
+{
+  "pack": {"description": "No torches", "min_format": 129, "max_format": 129},
+  "calcite": {"below_world": true},
+  "filter": {
+    "block": [
+      {"namespace": "^minecraft$", "path": "^recipe/torch\\.json$"},
+      {"namespace": "^minecraft$", "path": "^advancement/recipes/decorations/torch\\.json$"}
+    ]
+  }
+}
+```
+
+`namespace` i `path` to wyrażenia regularne, które mogą pasować do dowolnej części tekstu, więc `^` i `$` chronią przed ukryciem innych plików. Filtr ukrywa pasujące pliki we wszystkich paczkach ładowanych przed paczką wtyczki. Z `below_world` paczki świata ładują się po niej, więc właściciel serwera może przywrócić recepturę paczką danych. Serwer czyta `pack.mcmeta` tylko wtedy, gdy wtyczka ma folder `data/`.
+
 ## Tabele łupów {#loot-tables}
 
 `loot_table_add(table, definition, flags)` dodaje pule do tabeli łupów podczas ładowania wtyczki. Tabela może pochodzić z vanilla, z paczki danych lub z samej wtyczki. Wywołanie wymaga `registries` i API 1.157.
