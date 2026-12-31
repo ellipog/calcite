@@ -50,6 +50,7 @@ Wtyczki do serwerów Bukkit, Spigot i Paper nie działają w Calcite. Wtyczki z 
 | spark | Wbudowane: [`/profile`](profiling.md) | Pokazuje, co zajmuje czas, gdy serwer laguje |
 | Ochrona przed X-ray w Paper, Orebfuscator | Wbudowane: [`hide-ores`](configuration.md#anti-xray) | Ukrywa rudy i skrzynie przed graczami, dopóki nie mogą ich zobaczyć |
 | EssentialsX | [`calcentials`](https://calcitemc.com/pl/plugins/calcentials) | Domy, warpy, spawn, `/back`, prośby o teleportację, poczta, pieniądze, zestawy, więzienia, wyciszanie i AFK |
+| LuckPerms | [`luxperms`](https://calcitemc.com/pl/plugins/luxperms) | Rangi, uprawnienia, prefiksy i sufiksy, w grze lub w edytorze w przeglądarce. Importuje dane wyeksportowane z LuckPerms. Wymaga Calcite 1.2 |
 | WorldEdit | [`caledit`](https://calcitemc.com/pl/plugins/caledit) | Zaznacza, ustawia, zamienia, kopiuje, wkleja i cofa zmiany, ma pędzle i obsługuje pliki `.schem` z WorldEdit. Polecenia mają jeden ukośnik: `/set`, a nie `//set` |
 | ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/pl/plugins/refract) | Pozwala dołączyć graczom z Java Edition 1.8 i nowszą |
 | Geyser, Floodgate | [`bedrock`](https://calcitemc.com/pl/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/pl/plugins/bedrock_identity) | Pozwala dołączyć graczom Bedrock. Serwer wymaga do tego Javy 21 oraz systemu Windows lub Linux z procesorem x86-64. To wersja zapoznawcza, która wymaga `hot-restart=false` w `calcite.properties` |
@@ -65,7 +66,7 @@ Wtyczki do serwerów Bukkit, Spigot i Paper nie działają w Calcite. Wtyczki z 
 | InvSee++ | [`invseeplusplus`](https://calcitemc.com/pl/plugins/invseeplusplus) | Otwiera ekwipunek i skrzynię Endu innego gracza. Tylko Windows |
 | TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/pl/plugins/tabmotd) | Tekst nad listą graczy i pod nią oraz opis serwera na liście serwerów. Tylko Windows |
 
-W sklepie nie ma wtyczki do grup uprawnień (jak LuckPerms), chronionych obszarów (WorldGuard), dziennika zmian bloków z możliwością ich cofnięcia (CoreProtect) ani dodatkowych światów (Multiverse).
+W sklepie nie ma wtyczki do chronionych obszarów (jak WorldGuard), dziennika zmian bloków z możliwością ich cofnięcia (CoreProtect) ani dodatkowych światów (Multiverse).
 
 [Silniki serwera Minecraft](https://calcitemc.com/pl/minecraft-server-software) to porównanie Calcite z Paper i innymi serwerami.
 

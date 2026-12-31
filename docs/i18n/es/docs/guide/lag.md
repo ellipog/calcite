@@ -53,6 +53,8 @@ Los números de arriba son de una prueba con 2500 aldeanos en un corral. Cuando 
 
 Hallazgos nombra un bloque, como `hopper`. `/profile entities` también los cuenta, en «Top Block Entities». Desmonta los que no necesites.
 
+Si destacan las vagonetas, las barcas o la arena que cae, [dos ajustes las limitan](configuration.md#lag-machines).
+
 ### Gran parte del mundo funcionando a la vez {#much-of-the-world-running-at-once}
 
 Los mobs, los cultivos y la redstone funcionan en los chunks que están dentro de `simulation-distance` de cada jugador. Si los jugadores están dispersos y no destaca ningún mob ni chunk, bájala en `server.properties`, por ejemplo de 10 a 5, y ejecuta `/restart`. Con un jugador, el servidor de prueba pasó así de 441 chunks en tick a 121. `/health` muestra el número como «ticking». Las granjas que quedan más lejos se paran hasta que alguien se acerca.

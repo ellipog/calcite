@@ -50,6 +50,7 @@ Calcite обновляет мир из старой версии так же, к
 | spark | Встроенная команда [`/profile`](profiling.md) | Показывает, на что уходит время при лагах сервера |
 | Защита от X-Ray в Paper, Orebfuscator | Встроенный параметр [`hide-ores`](configuration.md#anti-xray) | Скрывает руды и сундуки, пока игроки не смогут их увидеть |
 | EssentialsX | [`calcentials`](https://calcitemc.com/ru/plugins/calcentials) | Точки дома, варпы, спавн, `/back`, запросы на телепортацию, почта, деньги, наборы предметов, тюрьмы, запрет общения в чате и режим AFK |
+| LuckPerms | [`luxperms`](https://calcitemc.com/ru/plugins/luxperms) | Ранги, права доступа, префиксы и суффиксы, в игре или в веб-редакторе. Может импортировать данные, экспортированные из LuckPerms. Требуется Calcite 1.2 |
 | WorldEdit | [`caledit`](https://calcitemc.com/ru/plugins/caledit) | Выделение областей, установка и замена блоков, копирование, вставка и отмена изменений, кисти и поддержка файлов `.schem` из WorldEdit. В начале команды ставьте одну косую черту (`/set` вместо `//set`) |
 | ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/ru/plugins/refract) | Позволяет подключаться с Java Edition 1.8 и более новых версий |
 | Geyser, Floodgate | [`bedrock`](https://calcitemc.com/ru/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/ru/plugins/bedrock_identity) | Позволяют подключаться игрокам Bedrock. На сервере нужны Java 21, Windows или Linux и процессор x86-64. Это предварительная версия, для которой нужно задать `hot-restart=false` в `calcite.properties` |
@@ -65,7 +66,7 @@ Calcite обновляет мир из старой версии так же, к
 | InvSee++ | [`invseeplusplus`](https://calcitemc.com/ru/plugins/invseeplusplus) | Открывает инвентарь и сундук Эндера другого игрока. Только для Windows |
 | TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/ru/plugins/tabmotd) | Текст над списком игроков и под ним, а также описание сервера в списке серверов. Только для Windows |
 
-В магазине пока нет плагинов для групп прав доступа (как в LuckPerms), защиты регионов (WorldGuard), ведения журнала изменений блоков с возможностью отката (CoreProtect) и добавления миров (Multiverse).
+В магазине пока нет плагинов для защиты регионов (как в WorldGuard), ведения журнала изменений блоков с возможностью отката (CoreProtect) и добавления миров (Multiverse).
 
 На странице [«Серверное ПО для Minecraft»](https://calcitemc.com/ru/minecraft-server-software) можно сравнить Calcite с Paper и другими серверами.
 

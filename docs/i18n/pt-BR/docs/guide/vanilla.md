@@ -50,6 +50,7 @@ Plugins de Bukkit, Spigot e Paper não rodam no Calcite. Os da tabela fazem o me
 | spark | Embutido: [`/profile`](profiling.md) | Mostra o que consome o tempo quando o servidor está com lag |
 | Anti-xray do Paper, Orebfuscator | Embutido: [`hide-ores`](configuration.md#anti-xray) | Esconde minérios e baús dos jogadores até que possam vê-los |
 | EssentialsX | [`calcentials`](https://calcitemc.com/pt/plugins/calcentials) | Casas, warps, spawn, `/back`, pedidos de teleporte, correio, dinheiro, kits, prisões, silenciar e AFK |
+| LuckPerms | [`luxperms`](https://calcitemc.com/pt/plugins/luxperms) | Cargos, permissões, prefixos e sufixos, no jogo ou em um editor web. Importa o que o LuckPerms exporta. Precisa do Calcite 1.2 |
 | WorldEdit | [`caledit`](https://calcitemc.com/pt/plugins/caledit) | Seleciona, coloca, substitui, copia, cola e desfaz, com pincéis e os arquivos `.schem` do WorldEdit. Os comandos têm uma barra só: `/set`, não `//set` |
 | ViaVersion, ViaBackwards | [`refract`](https://calcitemc.com/pt/plugins/refract) | Permite a entrada de jogadores com a Java Edition 1.8 e mais novas |
 | Geyser, Floodgate | [`bedrock`](https://calcitemc.com/pt/plugins/bedrock), [`bedrock_identity`](https://calcitemc.com/pt/plugins/bedrock_identity) | Permite a entrada de jogadores do Bedrock. O servidor precisa do Java 21 para isso, no Windows ou no Linux com um processador x86-64. É uma versão prévia e precisa de `hot-restart=false` em `calcite.properties` |
@@ -65,7 +66,7 @@ Plugins de Bukkit, Spigot e Paper não rodam no Calcite. Os da tabela fazem o me
 | InvSee++ | [`invseeplusplus`](https://calcitemc.com/pt/plugins/invseeplusplus) | Abre o inventário e o baú do Ender de outro jogador. Só no Windows |
 | TAB, MiniMOTD | [`tabmotd`](https://calcitemc.com/pt/plugins/tabmotd) | Texto acima e abaixo da lista de jogadores, e o texto do servidor na lista de servidores. Só no Windows |
 
-A loja não tem plugin para grupos de permissões (como o LuckPerms), regiões protegidas (WorldGuard), um registro de mudanças de blocos que possa ser revertido (CoreProtect) nem mais mundos (Multiverse).
+A loja não tem plugin para regiões protegidas (como o WorldGuard), um registro de mudanças de blocos que possa ser revertido (CoreProtect) nem mais mundos (Multiverse).
 
 [Software para servidor de Minecraft](https://calcitemc.com/pt/minecraft-server-software) compara o Calcite com o Paper e outros servidores.
 

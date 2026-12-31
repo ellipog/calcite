@@ -1,0 +1,107 @@
+// Builds heartbeat.calx and checks what it counts, on a database in a temporary folder. Time passes
+// by moving the times in the database back.
+//
+//     calx deploy/heartbeat/heartbeat_check.calx
+
+import std.env.{script}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.http.{Header, Version, get, post}
+import std.path
+import std.process.{Command, exit}
+import std.sqlite.{Database}
+import std.text.utf8.{decode_lossy}
+import std.thread.{sleep}
+import std.uuid.{Uuid}
+
+const PORT: u16 = 4697
+const URL: str = "http://127.0.0.1:4697/api/heartbeat"
+
+fn report(id: String) -> u32 {
+    let body = "\{\"id\":\"{id}\"\}"
+    let headers: List<Header> = [Header { name: String("Content-Type"), value: String("application/json") }]
+    var req = post(String(URL), headers, body.to_bytes(), 5000, 256, Version.Http1, 2, 5000, 5000)
+    return match req.wait() {
+        ok(got) => got.status,
+        err(_) => 0,
+    }
+}
+
+fn answer() -> String {
+    var req = get(String(URL), [], 5000, 1000000)
+    return match req.wait() {
+        ok(got) => decode_lossy(got.body, 0, got.body.len()),
+        err(_) => String(),
+    }
+}
+
+fn pass_time(db: Database, secs: i64) {
+    match db.execute_script("UPDATE servers SET last_seen = last_seen - {secs}; UPDATE waiting SET first_seen = first_seen - {secs};") {
+        ok => {},
+        err(e) => panic("move the times: {e}"),
+    }
+}
+
+fn expect(good: bool, what: str) -> i64 {
+    println("{if good { "ok  " } else { "FAIL" }} {what}")
+    return if good { 0 } else { 1 }
+}
+
+fn checks(db: Database) -> i64 {
+    var failed: i64 = 0
+    let server = "{Uuid.random()}"
+    failed += expect(report(server.copy()) == 204, "a new server's report is taken")
+    failed += expect(answer().contains("\"active\":0,") and answer().contains("\"days\":[]"), "it isn't counted yet")
+    failed += expect(report(server.copy()) == 204 and answer().contains("\"active\":0,"), "nor when it reports again at once")
+    pass_time(db, 3600)
+    failed += expect(report(server.copy()) == 204 and answer().contains("\"active\":1,"), "it counts with its report an hour later")
+    failed += expect(answer().contains("\"most\":1"), "and in the day's count")
+
+    var taken = 0
+    var refused = 0
+    for _ in 0..200 {
+        match report("{Uuid.random()}") {
+            204 => { taken += 1 },
+            429 => { refused += 1 },
+            _ => {},
+        }
+    }
+    failed += expect(taken == 5 and refused == 195, "a flood of new ids gets 5 in")
+    failed += expect(answer().contains("\"active\":1,") and answer().contains("\"most\":1"), "and changes no count")
+    failed += expect(report(server.copy()) == 204 and answer().contains("\"active\":1,"), "a counted server still reports meanwhile")
+    pass_time(db, 61)
+    failed += expect(report("{Uuid.random()}") == 204, "new servers are taken again a minute later")
+    failed += expect(report(String("nonsense")) == 400, "an invalid id is refused")
+    pass_time(db, 5400)
+    failed += expect(answer().contains("\"active\":0,") and answer().contains("\"most\":1"), "a silent server drops out after 90 minutes, and the day's count stays")
+    return failed
+}
+
+fn main() {
+    let me = script() else { panic("run it with calx deploy/heartbeat/heartbeat_check.calx") }
+    let here = path.parent_dir(me) ?? String(".")
+    let lab = "{temp_dir()!}/calcite-heartbeat-check-{Uuid.random()}"
+    match make_dir_all(lab.copy()) {
+        ok => {},
+        err(e) => panic("make {lab}: {e}"),
+    }
+    let bin = "{lab}/calcite-heartbeat"
+    let built = Command.new(String("calx")).args([String("build"), "{here}/heartbeat.calx", String("-o"), bin.copy()]).output()!
+    if built.status.code != some(0) { panic("the build failed: {decode_lossy(built.stderr, 0, built.stderr.len())}") }
+    var child = match Command.new(bin).env(String("HEARTBEAT_PORT"), "{PORT}").env(String("HEARTBEAT_DB"), "{lab}/heartbeats.db").spawn() {
+        ok(c) => c,
+        err(e) => panic("start the counter: {e}"),
+    }
+    var tries = 0
+    while answer().is_empty() and tries < 100 {
+        unsafe { sleep(50) }
+        tries += 1
+    }
+    let failed = match Database.open("{lab}/heartbeats.db") {
+        ok(db) => checks(db),
+        err(e) => panic("open the database: {e}"),
+    }
+    child.kill()
+    _ = child.wait()
+    remove_dir_all(lab)!
+    if failed > 0 { exit(1) }
+}

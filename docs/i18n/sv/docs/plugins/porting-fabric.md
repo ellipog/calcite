@@ -9,6 +9,8 @@ Calcite laddar inga Fabric-moddar. Calcite är inte skrivet i Java, så det finn
 
 Den här sidan är till för dig som kan Fabric API och vill hitta motsvarande funktioner i Calcite. Fabric-namnen kommer från Fabric API för Minecraft 26.4.1. Bygg [din första plugin](first-plugin.md) innan du börjar. Kontrollera också moddens licens eftersom portningen bygger på moddens kod.
 
+[Fabric-skannern](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) listar de Fabric API-anrop som en modd använder och deras motsvarigheter i Calcite.
+
 ## Välj typ av plugin {#pick-the-kind-of-plugin}
 
 | Modden | Välj |
@@ -79,7 +81,8 @@ Ett återanrop i Fabric som returnerar `false` eller `InteractionResult.FAIL` bl
 | `ServerMessageEvents.ALLOW_CHAT_MESSAGE` | `"player_chat"` |
 | `UseBlockCallback`, `UseItemCallback`, `UseEntityCallback` | `"player_interact_block"`, `"player_use_item"`, `"player_interact_entity"` |
 | `AttackBlockCallback`, `AttackEntityCallback` | `"player_attack_block"`, `"player_attack_entity"` |
-| `PlayerBlockBreakEvents.BEFORE`, `AFTER` | `"block_break"` med en `Observe`-hanterare för `AFTER`. Om blocket måste vara borta använder du `"block_break_committed"`, som kräver `action_audit`. |
+| `PlayerBlockBreakEvents.BEFORE` | Avbryt `"player_break_check"` för att hindra att blocket förstörs. Det kräver `protect_mining`. Använd `"block_break"` för att ändra föremål och erfarenhet som spelaren får. |
+| `PlayerBlockBreakEvents.AFTER` | `"block_break"` med en `Observe`-hanterare för `AFTER`. Om blocket måste vara borta använder du `"block_break_committed"`, som kräver `action_audit`. |
 | `ServerLivingEntityEvents.ALLOW_DAMAGE` | `"entity_damage"`, där du också kan ändra hur stor skadan är |
 | `ServerLivingEntityEvents.AFTER_DEATH` | `"entity_death"` för mobbar, `"player_death"` för spelare |
 | `ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL` | `"player_change_world"` |
@@ -95,11 +98,11 @@ Ett återanrop i Fabric som returnerar `false` eller `InteractionResult.FAIL` bl
 | --- | --- |
 | `Registry.register` för block, föremål, entitetstyper och vätskor | [`@block`, `@item`, `@entity` och `@fluid`](registries.md#example) eller `registry_register` för övriga nycklar och register |
 | Åsidosätta metoder i `Block`, `Item` eller `Entity` | `template` eller `base` för vanilla-beteende och [återanrop](registries.md#callbacks) för eget beteende |
-| `FlammableBlockRegistry` | Blockets nycklar `ignite` och `burn` |
+| `FlammableBlockRegistry` | Blockets nycklar `ignite` och `burn` (Bara för egna block) |
 | Recept, taggar, framsteg och loot tables i `data/` | Samma filer i [pluginens `data/`](registries.md#in-a-data-pack) |
 | Recept som läggs till i kod | [`recipe_register`](registries.md#recipes) |
 | Ändra vanillas recept | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
-| `LootTableEvents.MODIFY` | Lägg till pooler när tabellerna läses in med [`loot_table_add`](registries.md) |
+| `LootTableEvents.MODIFY` | Lägg till pooler när tabellerna läses in med [`loot_table_add`](registries.md#loot-tables) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` i `"block_break"` och `"entity_death"` eller en [`"loot"`-leverantör](providers.md#loot) för de tabeller den täcker |
 | `BiomeModifications.addSpawn` för en egen mobb | [`spawns`](entities.md#spawning-by-itself) i mobbens definition |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |

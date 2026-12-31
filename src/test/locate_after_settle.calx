@@ -5,20 +5,25 @@
 /// who waits for what, and what the generator is doing (CAL-2919).
 module test.locate_after_settle
 
+import nbt.snbt.{parse_compound}
 import pack.data.{Data}
 import pack.vanilla.{vanilla_jar}
+import protocol.ids.{DATA_VERSION}
 import rig.registries.{load_vanilla}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, INIT_WANT}
 import server.dashboard.{ToConsole}
 import server.i18n.{Locale, SearchState, Searcher, log_search_slow}
-import server.log.{Log}
+import server.log.{Entry, Log}
 import server.play.{block_states}
 import server.search_wait.{SearchLog}
-import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.env.{os}
+import std.fs.{is_dir, list, make_dir_all, remove_dir_all, temp_dir}
 import std.net.{Event, Net}
 import std.path.{join}
 import std.time.{Instant}
 import storage.chunk.{ChunkFormat}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
 import world.pos.{ChunkPos}
 import worldgen.generator.{GenSetup, Job, Made, Worker}
 import worldgen.locate.{LevelStarts, Reach, Saved, Wanted}
@@ -224,7 +229,74 @@ pub fn main() {
     wait_for_stronghold(net, mut pressed, far)
     close_jobs(net, mut pressed)
     remove_dir_all(pressed_root)!
+    stays_up(net, ctx, setup)
+    leaves_no_threads(net, ctx, setup)
     println("ok")
+}
+
+// A generator told a search may come, as by a chest whose loot holds an explorer map, isn't made again
+// for it, where one that isn't told is; and the first search, for a treasure, comes to the same as one
+// made once the strongholds' rings are whole.
+fn stays_up(net: Net, ctx: ChunkContext, setup: GenSetup) {
+    let root = join(temp_dir()!, "calcite-test-stays-up")
+    var jobs = jobs_in(net, root.copy(), ctx, setup)
+    let first = find_treasure(mut jobs)
+    let made = jobs.gen_inits()
+    assert(made == 1, "the generator was made {made} times for one search")
+    for _ in 0..usize.wrap(IDLE_NS / 1000000000) {
+        jobs.expect_search()
+        idle(net, mut jobs, 1000000000)
+    }
+    _ = find_stronghold(mut jobs, 0, 0)
+    assert(find_treasure(mut jobs) == first, "the treasure moved once the rings were whole")
+    assert(jobs.gen_inits() == made, "the generator rested though a search was to come")
+    idle(net, mut jobs, IDLE_NS)
+    assert(find_treasure(mut jobs) == first, "the treasure moved once the generator was made again")
+    assert(jobs.gen_inits() == made + 1, "the generator never rested")
+    close_jobs(net, mut jobs)
+    remove_dir_all(root)!
+}
+
+// The process's threads, where Linux tells them.
+fn threads() -> usize {
+    return if os() == "linux" { list("/proc/self/task")!.len() } else { 0usize }
+}
+
+// Searches that unpack the chunks a world saved on threads of their own stop those as they end.
+fn leaves_no_threads(net: Net, ctx: ChunkContext, setup: GenSetup) {
+    let root = join(temp_dir()!, "calcite-test-search-threads")
+    if is_dir(root.copy()) { remove_dir_all(root.copy())! }
+    make_dir_all(root.copy())!
+    let saved = encode_tag(parse_compound("\{DataVersion:{DATA_VERSION},status:\"minecraft:full\",structures:\{starts:\{\},References:\{\}\}\}")!, Compression.Deflate)
+    var chunks = List<(ChunkPos, List<u8>?)>()
+    for x in -8..9 {
+        for z in -8..9 { chunks.push((ChunkPos { x: x, z: z }, some(saved.copy()))) }
+    }
+    var lines = List<Entry>()
+    var storage = RegionStorage.new(root.copy(), false)
+    storage.write(chunks, 0, mut lines)!
+    storage.close()!
+    var jobs = ChunkJobs.new(root.copy(), ctx.copy(), some(setup.copy()), net.waker()!, 4, false)
+    jobs.close_permanently_on_stop()
+    var after_first = 0usize
+    for n in 0..12 {
+        let known = LevelStarts { chunks: Map<i64, Saved>(), came: StartsCame(), structures: none }
+        var back = jobs.locate_later(Wanted.Tag(String("minecraft:on_treasure_maps")), 0, 64, 0, Reach.Sectors(100), known) ?? panic("no generator")
+        let found = unsafe { back.wait_for(DEADLINE_NS) } ?? panic("the search got no answer")
+        assert(found.scans.len() >= 80, "the search looked at only {found.scans.len()} saved chunks")
+        idle(net, mut jobs, 100000000)
+        if n == 1 { after_first = threads() }
+    }
+    assert(threads() <= after_first, "{threads()} threads after 12 searches, {after_first} after 2")
+    close_jobs(net, mut jobs)
+    remove_dir_all(root)!
+}
+
+fn find_treasure(jobs: mut ChunkJobs) -> (i32, i32, i32) {
+    let known = LevelStarts { chunks: Map<i64, Saved>(), came: StartsCame(), structures: none }
+    var back = jobs.locate_later(Wanted.Tag(String("minecraft:on_treasure_maps")), 0, 64, 0, Reach.Sectors(100), known) ?? panic("no generator")
+    let found = unsafe { back.wait_for(DEADLINE_NS) } ?? panic("the search got no answer")
+    return found.at ?? panic("no treasure was found")
 }
 
 // Give each search the previous result. Reject a wrong leaf, origin or fork

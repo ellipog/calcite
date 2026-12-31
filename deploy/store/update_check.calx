@@ -8,7 +8,7 @@ module deploy.store.update_check
 //     calx deploy/store/update_check.calx
 
 import std.env.{script, variable}
-import std.fs.{copy, is_file, make_dir_all, make_link, read_text, remove_dir_all, remove_file, temp_dir, try_lock, write_text}
+import std.fs.{copy, is_file, list, make_dir_all, make_link, read_text, remove_dir_all, remove_file, temp_dir, try_lock, write_text}
 import std.json.{Json, parse}
 import std.process.{Command, exit}
 import std.time.{Timestamp}
@@ -87,13 +87,13 @@ fn env_file(branch: str) -> String {
     return "STORE_MODE=shared\nSTORE_SITE_HOST=calcite.example.invalid\nSTORE_DOWNLOAD_HOST=plugins.example.invalid\nSTORE_MEDIA_HOST=media.example.net\nSTORE_TLS=public\nSTORE_BUILD=public\nSTORE_PRIVATE=0\nSTORE_BACKUP_RECIPIENT=age1test\nSTORE_BACKUP_TARGET=backup:calcite-store/test\nSTORE_MIN_DISK_MIB=1\nSTORE_DEPLOY_BRANCH={branch}\n"
 }
 
-fn op(l: Lab, name: str, status: str, tags: String, docker_root: String, gate: str = "200", journal: str = "", open_path: str = "") -> Run {
+fn op(l: Lab, name: str, status: str, tags: String, docker_root: String, gate: str = "200", journal: str = "", open_path: str = "", offhost: String = String()) -> Run {
     let log = "{l.root}/calls.log"
     put(log.copy(), String())
     var c = Command.new(String("unshare")).args([String("-r"), "{l.root}/calcite-store", "{l.root}/src", state(l.copy()), String(name)])
     c = c.env(String("PATH"), "{l.root}/fakebin:/usr/bin:/bin").env(String("FAKE_LOG"), log.copy()).env(String("FAKE_STATUS"), String(status))
     c = c.env(String("FAKE_TAGS"), tags).env(String("FAKE_DOCKER_ROOT"), docker_root).env(String("FAKE_GATE"), String(gate))
-    c = c.env(String("FAKE_OPEN_PATH"), String(open_path))
+    c = c.env(String("FAKE_OPEN_PATH"), String(open_path)).env(String("FAKE_OFFHOST"), offhost)
     // What systemd gives a unit it starts because another failed.
     c = c.env(String("MONITOR_INVOCATION_ID"), String("a1b2")).env(String("MONITOR_SERVICE_RESULT"), String("exit-code")).env(String("FAKE_JOURNAL"), String(journal))
     let out = match c.output() { ok(o) => o, err(e) => panic("run {name}: {e}") }
@@ -433,6 +433,34 @@ pub fn main() {
     put("{s}/.env", "{private}STORE_ALERT_COMMAND={root}/fakebin/missing\n")
     r = alert(l.copy(), "Store: only 5 MiB free")
     check(mut t, r.code == 1 and r.text.contains("send the alert") and not is_file("{s}/alerted"), "an alert that can't be sent is tried again", r)
+
+    // Four old snapshots, then two new ones with room for three. Of the three that are too many, the
+    // first is off-host, the second is there cut short and the third isn't there.
+    pause()
+    let day = now()
+    let backups = "{s}/backups"
+    let before = match list(backups.copy()) { ok(names) => names, err(e) => panic("list backups: {e}") }
+    for name in before { drop("{backups}/{name}") }
+    var olds: List<String> = []
+    for age in [500, 400, 300, 200] { olds.push("calcite-store-{day - i64(age)}.tar.gz.age") }
+    for name in olds { put("{backups}/{name}", String("sealed")) }
+    put("{backups}/notes.txt", String("mine"))
+    let offhost = "6;{olds[0]},5;{olds[1]},6;{olds[3]}"
+    put("{s}/.env", env_file("main"))
+    r = op(l.copy(), "backup", "200", String(), String("/"), offhost: offhost.copy())
+    let ample = olds.all(|name| is_file("{backups}/{name}")) and not r.log.contains(" lsf ")
+    check(mut t, r.code == 0 and ample, "up to 10 local backups stay by default", r)
+    pause()
+    put("{s}/.env", "{env_file("main")}STORE_BACKUP_KEEP_LOCAL=3\n")
+    r = op(l.copy(), "backup", "200", String(), String("/"), offhost: offhost.copy())
+    let whole = is_file("{backups}/{olds[1]}") and is_file("{backups}/{olds[2]}") and is_file("{backups}/{olds[3]}") and is_file("{backups}/notes.txt")
+    let left = match list(backups.copy()) { ok(names) => names.len(), err(e) => panic("list backups: {e}") }
+    check(mut t, r.code == 0 and whole and left == 6 and not is_file("{backups}/{olds[0]}"), "past STORE_BACKUP_KEEP_LOCAL only a backup that's whole off-host goes", r)
+    check(mut t, r.text.contains("kept {olds[1]}") and r.text.contains("kept {olds[2]}") and not r.text.contains("kept {olds[3]}"), "one kept for want of an off-host copy is named", r)
+    check(mut t, (r.log.find(" copyto ") ?? r.log.len()) < (r.log.find(" lsf ") ?? 0), "the new backup ships before older ones go", r)
+    put("{s}/.env", "{env_file("main")}STORE_BACKUP_KEEP_LOCAL=0\n")
+    r = op(l.copy(), "backup", "200", String(), String("/"))
+    check(mut t, held(r, String("STORE_BACKUP_KEEP_LOCAL")), "keeping no local backup is refused", r)
 
     if t.failures != 0 {
         println("{t.failures} failed, {t.passes} passed; kept {root}")

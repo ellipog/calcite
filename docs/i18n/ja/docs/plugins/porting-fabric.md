@@ -9,6 +9,8 @@ Calcite は Fabric MOD を読み込めません。Java で書かれていない�
 
 このページは、Fabric API に慣れていて、Calcite で同じ機能を探している人向けです。Fabric の名前は Minecraft 26.4.1 向けの Fabric API に合わせています。移植に取りかかる前に、[最初のプラグイン](first-plugin.md)をビルドしてみてください。移植版は元の MOD のコードをもとに作るので、MOD のライセンスも確認してください。
 
+[Fabric スキャナー](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) は MOD が使う Fabric API の呼び出しと、対応する Calcite の機能を一覧表示します。
+
 ## プラグインの種類を選ぶ {#pick-the-kind-of-plugin}
 
 | MOD の特徴 | 移植先 |
@@ -79,7 +81,8 @@ pub fn count(ctx: RegionCtx, e: Event) ! AbiError {
 | `ServerMessageEvents.ALLOW_CHAT_MESSAGE` | `"player_chat"` |
 | `UseBlockCallback`、`UseItemCallback`、`UseEntityCallback` | `"player_interact_block"`、`"player_use_item"`、`"player_interact_entity"` |
 | `AttackBlockCallback`、`AttackEntityCallback` | `"player_attack_block"`、`"player_attack_entity"` |
-| `PlayerBlockBreakEvents.BEFORE`、`AFTER` | `"block_break"`。`AFTER` には `Observe` ハンドラーを使います。ブロックがなくなってから処理する必要がある場合は `"block_break_committed"` を使います。これには `action_audit` 権限が必要です。 |
+| `PlayerBlockBreakEvents.BEFORE` | 破壊を防ぐには `"player_break_check"` をキャンセルします。`protect_mining` が必要です。ドロップと経験値の変更には `"block_break"` を使います。 |
+| `PlayerBlockBreakEvents.AFTER` | `"block_break"`。`AFTER` には `Observe` ハンドラーを使います。ブロックがなくなってから処理する必要がある場合は `"block_break_committed"` を使います。これには `action_audit` 権限が必要です。 |
 | `ServerLivingEntityEvents.ALLOW_DAMAGE` | `"entity_damage"`。ダメージ量も変更できます。 |
 | `ServerLivingEntityEvents.AFTER_DEATH` | Mob には `"entity_death"`、プレイヤーには `"player_death"` |
 | `ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL` | `"player_change_world"` |
@@ -95,11 +98,11 @@ pub fn count(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- |
 | `Registry.register` によるブロック、アイテム、エンティティの種類、流体の登録 | [`@block`、`@item`、`@entity`、`@fluid`](registries.md#example)。ほかのキーやレジストリには `registry_register` |
 | `Block`、`Item`、`Entity` のメソッドのオーバーライド | バニラの動作には `template` か `base`、独自の動作には[コールバック](registries.md#callbacks) |
-| `FlammableBlockRegistry` | ブロックの `ignite` キーと `burn` キー |
+| `FlammableBlockRegistry` | ブロックの `ignite` キーと `burn` キー (自作ブロックのみ) |
 | `data/` にあるレシピ、タグ、進捗、ルートテーブル | 同じファイルを[プラグインの `data/`](registries.md#in-a-data-pack) に配置 |
 | コードで追加するレシピ | [`recipe_register`](registries.md#recipes) |
 | バニラのレシピを変える | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
-| `LootTableEvents.MODIFY` | テーブルの読み込み時にプールを追加するには [`loot_table_add`](registries.md) |
+| `LootTableEvents.MODIFY` | テーブルの読み込み時にプールを追加するには [`loot_table_add`](registries.md#loot-tables) |
 | `LootTableEvents.MODIFY_DROPS` | `"block_break"` と `"entity_death"` の `drops`、または [`"loot"` プロバイダー](providers.md#loot)（対応するテーブルのみ） |
 | 独自の Mob に対する `BiomeModifications.addSpawn` | その Mob の定義にある [`spawns`](entities.md#spawning-by-itself) |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |

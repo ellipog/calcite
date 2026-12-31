@@ -64,10 +64,12 @@ import std.net.{Net, Waker}
 import std.fs.{make_dir_all, separator, write}
 import std.panic.{Panic, isolate, isolate_owned}
 import std.text.mutf8.{decode}
+import std.pool.{Pool}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import std.zstd
 import storage.chunk.{Blending, ChunkData, ChunkError, ChunkFormat, ChunkRest, LoadCache, PackedRest, Retrogen, SaveCache, SaveTables, StructureIndex, Upgrade, join_chunk_sections, this_version}
+import storage.journal_pieces.{PLAIN_FROM, given_plain}
 import storage.region.{Compression, External, ReadError, Stored, encode, encode_cached_level, unpack_cut_into}
 import storage.regions.{ChunkRead, StartsScan, encode_tag, read_root_cut, unpack_root}
 import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionState, read_section_state, validate_section_snapshot, validate_zstd_frame}
@@ -1534,10 +1536,11 @@ pub fn generated(chunk: own Chunk, rest: own ChunkRest, light: LightStates, sect
     // section: two lists of 26 took 1.8 KB a chunk.
     _ = sections
     // Move out the fields not kept in `PackedRest`: a chunk made again below zero's upgrade
-    // (CAL-74), and the order of its block entities and markers (CAL-1212, CAL-1311).
-    let ChunkRest { block_entities: be, block_ticks: bt, fluid_ticks: ft, post_processing: pp, structures: st, entities: en, blending: bl, upgrade: kept_upgrade, upgrading: upgrading, map_order: order, waiting_order: waiting_order } = rest
+    // (CAL-74), the order of its block entities and markers (CAL-1212, CAL-1311), and its
+    // inhabited time (CAL-3901).
+    let ChunkRest { block_entities: be, block_ticks: bt, fluid_ticks: ft, post_processing: pp, structures: st, entities: en, blending: bl, upgrade: kept_upgrade, upgrading: upgrading, map_order: order, waiting_order: waiting_order, inhabited: inhabited } = rest
     let r = ChunkRest { block_entities: be, block_ticks: bt, fluid_ticks: ft, post_processing: pp, structures: st, entities: en, blending: bl }
-    return SavedChunk { chunk: chunk.into_shared(), sources: some(sources), sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(r)), upgrade: kept_upgrade, upgrading: upgrading, map_order: order, waiting_order: waiting_order }
+    return SavedChunk { chunk: chunk.into_shared(), sources: some(sources), sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(r)), upgrade: kept_upgrade, upgrading: upgrading, map_order: order, waiting_order: waiting_order, inhabited: inhabited }
 }
 
 /// The chunk `p`, wanted decorated and no further, as the server holds it for a level-34 holder,
@@ -2072,6 +2075,56 @@ pub struct Scanned {
     pub failed: bool = false
     pub unavailable: bool = false
     pub lines: List<Entry> = List<Entry>()
+    /// The bytes the region file holds, still to be unpacked by who asked, off the IO thread.
+    pub packed: Stored? = none
+}
+
+impl Scanned {
+    /// What's read of the chunk at `pos`, unpacked: `IOWorker.scanChunk`'s fields. A stream that fails
+    /// logs `Failed to bulk scan chunk` on the IO thread, as a read that fails does.
+    pub fn unpacked(own self, pos: ChunkPos) -> Scanned {
+        var out = self
+        let stored = out.packed.take() else return out
+        var logged = List<Entry>()
+        match unpack_starts(pos, stored, mut logged) {
+            ok(t) => out.take_root(t),
+            err(e) => out.take_failure(pos, e, mut logged),
+        }
+        on(logged, io_thread(), mut out.lines)
+        return out
+    }
+
+    fn take_root(mut self, read: Tag?) {
+        let t = read else return
+        self.stored = true
+        if let Tag.Compound(root) = t {
+            self.fields = some(collected(root))
+        }
+    }
+
+    // A root that isn't a compound has no fields, as `CollectFields` halts at it.
+    fn take_failure(mut self, pos: ChunkPos, e: ReadError, logged: mut List<Entry>) {
+        if e.message == "Root tag must be a named compound tag" {
+            self.stored = true
+            return
+        }
+        logged.push(Entry.warn("Failed to bulk scan chunk {at(pos)}"))
+        on(logged, io_thread(), mut self.lines)
+        logged.clear()
+        self.lines.push(Entry.warn("Failed to read chunk {at(pos)}"))
+        self.failed = true
+    }
+}
+
+// The root of what a region file holds of the chunk at `pos`, with the fields `collected` can use.
+fn unpack_starts(pos: ChunkPos, stored: Stored, logged: mut List<Entry>) -> Tag? ! ReadError {
+    var bytes = List<u8>()
+    let (found, cut) = try unpack_cut_into(pos, stored, mut logged, mut bytes)
+    if not found { return none }
+    if cut == none {
+        if let root = starts_root(bytes) { return some(root) }
+    }
+    return some(try read_root_cut(bytes, cut))
 }
 
 // The fields `collected` can use, without building a tag for each section.
@@ -2218,7 +2271,7 @@ fn compound_at(m: JavaHashMap<String, Tag>, key: str) -> Tag? {
 // `StructuresBecomeConfiguredFix` picks it. Fixes that throw log `Failed to partially datafix
 // chunk` and fail it.
 fn starts_scan(context: ChunkContext, pos: ChunkPos, got: own Scanned) -> StartsScan {
-    let Scanned { fields: fields, stored: stored, failed: failed, unavailable: unavailable, lines: lines } = got
+    let Scanned { fields: fields, stored: stored, failed: failed, unavailable: unavailable, lines: lines, .. } = got.unpacked(pos)
     var out = StartsScan { stored: stored, failed: failed, unavailable: unavailable, lines: lines }
     let given = fields else return out
     var fixing = List<Entry>()
@@ -2252,10 +2305,36 @@ struct IoSaved {
     to_io: Sender<Ask>
     context: Shared<ChunkContext>
     regions: Map<i64, List<u64>> = Map<i64, List<u64>>()
+    // What was read ahead, `soon`, and the threads that unpack it, as many as `lanes`.
+    ahead: Map<i64, StartsScan> = Map<i64, StartsScan>()
+    lanes: usize = 1
+    pool: Shared<SearchPool>? = none
 }
 
-impl SavedSource for IoSaved {
-    fn scan(mut self, x: i32, z: i32) -> StartsScan {
+// The threads a search unpacks saved chunks on, which stop with it: a `Pool` that's only let go of
+// keeps its threads.
+@handle
+struct SearchPool {
+    pool: Pool?
+}
+
+impl SearchPool {
+    fn drop(mut self) { if let pool = self.pool.take() { pool.close() } }
+}
+
+// A chunk read ahead, and what's saved of its starts once it's unpacked.
+struct AheadScan {
+    pos: ChunkPos
+    got: Scanned?
+    scan: StartsScan
+}
+
+// Fewer chunks than this read ahead at once are unpacked on the search's own thread.
+const AHEAD_SHARED: usize = 16
+
+impl IoSaved {
+    // Whether the region file of the chunk x, z has it.
+    fn stored(mut self, x: i32, z: i32) -> bool {
         let region = ChunkPos { x: x >> 5, z: z >> 5 }
         let rk = chunk_key(region.x, region.z)
         if not self.regions.contains(rk) {
@@ -2270,9 +2349,47 @@ impl SavedSource for IoSaved {
         if let bits = self.regions.find(rk) {
             word = bits[usize.wrap(i >> 6)]
         }
-        if (word >> u64.wrap(i & 63)) & 1u64 == 0u64 {
-            return StartsScan {}
+        return (word >> u64.wrap(i & 63)) & 1u64 != 0u64
+    }
+}
+
+impl SavedSource for IoSaved {
+    // Every read's asked for before the first is waited for, so the IO thread goes from one to the next.
+    fn soon(mut self, chunks: List<(i32, i32)>) {
+        self.ahead.clear()
+        var back = List<(ChunkPos, Receiver<Scanned>)>()
+        for (x, z) in chunks {
+            if not self.stored(x, z) { continue }
+            let pos = ChunkPos { x: x, z: z }
+            let reply = Receiver<Scanned>()
+            self.to_io.send(Ask.Starts(pos, reply.sender()))
+            back.push((pos, reply))
         }
+        var read = List<AheadScan>()
+        read.reserve(back.len())
+        for i in 0..back.len() {
+            read.push(AheadScan { pos: back[i].0, got: back[i].1.wait(), scan: StartsScan {} })
+        }
+        let context = self.context.copy()
+        if self.lanes > 1 and read.len() >= AHEAD_SHARED {
+            let held = self.pool.take() ?? Shared(SearchPool { pool: some(Pool.new(self.lanes)) })
+            if let pool = held.value.pool {
+                parallel(pool) for a in mut read {
+                    if let got = a.got.take() { a.scan = starts_scan(context.value, a.pos, got) }
+                }
+            }
+            self.pool = some(held)
+        } else {
+            for a in mut read {
+                if let got = a.got.take() { a.scan = starts_scan(context.value, a.pos, got) }
+            }
+        }
+        while let a = read.pop() { self.ahead.insert(chunk_key(a.pos.x, a.pos.z), a.scan) }
+    }
+
+    fn scan(mut self, x: i32, z: i32) -> StartsScan {
+        if let had = self.ahead.remove(chunk_key(x, z)) { return had }
+        if not self.stored(x, z) { return StartsScan {} }
         let pos = ChunkPos { x: x, z: z }
         var reply = Receiver<Scanned>()
         self.to_io.send(Ask.Starts(pos, reply.sender()))
@@ -5384,7 +5501,9 @@ impl IoState {
         self.writes.refuse(a.pos, some(a.bytes.value.copy()), gen, self.now_ns())
     }
 
-    fn read_starts_tag(mut self, pos: ChunkPos, logged: mut List<Entry>) -> Tag? ! ReadError {
+    // The chunk at `pos`, its root, or what a region file holds of it put in `packed`; none where
+    // it isn't saved.
+    fn read_starts(mut self, pos: ChunkPos, packed: mut Stored?, logged: mut List<Entry>) -> Tag? ! ReadError {
         if let mem = self.pending_stored(pos) {
             return match mem {
                 ChunkRead.Stored(stored) => try unpack_root(pos, stored, mut logged),
@@ -5392,56 +5511,37 @@ impl IoState {
             }
         }
         if not self.storage.is_anvil() { return try self.storage.read(pos, mut logged) }
-        let stored = match self.storage.read_chunk(pos, mut logged) {
-            ChunkRead.Absent => return none,
+        match self.storage.read_chunk(pos, mut logged) {
+            ChunkRead.Absent => {},
             ChunkRead.Failed(e) => fail e,
-            ChunkRead.Stored(chunk) => chunk,
+            ChunkRead.Stored(chunk) => packed = some(chunk),
         }
-        var bytes = List<u8>()
-        let (found, cut) = try unpack_cut_into(pos, stored, mut logged, mut bytes)
-        if not found { return none }
-        if cut == none {
-            if let root = starts_root(bytes) { return some(root) }
-        }
-        return some(try read_root_cut(bytes, cut))
+        return none
     }
 
     // What's saved of the chunk at `pos`'s starts, read here for the server's thread or a worker's
     // search as `IOWorker.scanChunk` scans it for `StructureCheck` (CAL-451, CAL-1190), from the
-    // held bytes in memory when it's among what's held to write, else from disk: the fields
-    // `CollectFields` collects, `collected`. A chunk whose root isn't a compound has none, as
-    // `CollectFields` halts at it. A read that fails logs `Failed to bulk scan chunk` here and
-    // `Failed to read chunk` on the thread that asked.
+    // held bytes in memory when it's among what's held to write, else from disk. What a region file
+    // holds goes back packed, for who asked to unpack, `Scanned.unpacked`. A read that fails logs
+    // `Failed to bulk scan chunk` here and `Failed to read chunk` on the thread that asked.
     fn scan_starts(mut self, pos: ChunkPos) -> Scanned {
         var logged = List<Entry>()
         var out = Scanned {}
-        match self.read_starts_tag(pos, mut logged) {
-            ok(some(t)) => {
-                out.stored = true
-                if let Tag.Compound(root) = t {
-                    out.fields = some(collected(root))
-                }
+        match self.read_starts(pos, mut out.packed, mut logged) {
+            ok(t) => {
+                self.tell_late(mut logged)
+                out.take_root(t)
             },
-            ok(none) => {},
             err(e) => {
+                self.tell_late(mut logged)
                 if e.from_provider() {
-                    self.tell_late(mut logged)
                     out.unavailable = true
                     out.failed = true
                     return out
-                } else if e.message == "Root tag must be a named compound tag" {
-                    out.stored = true
-                } else {
-                    self.tell_late(mut logged)
-                    logged.push(Entry.warn("Failed to bulk scan chunk {at(pos)}"))
-                    on(logged, io_thread(), mut out.lines)
-                    out.lines.push(Entry.warn("Failed to read chunk {at(pos)}"))
-                    out.failed = true
-                    return out
                 }
+                out.take_failure(pos, e, mut logged)
             },
         }
-        self.tell_late(mut logged)
         on(logged, io_thread(), mut out.lines)
         return out
     }
@@ -6250,8 +6350,11 @@ impl Task for ChunkWorker {
                 next_w = work.wait()
             }
             var w = next_w else return
-            // Looked at after the wait, so a fence or the end is taken only once what was sent
-            // ahead before it is done.
+            // One that ends looks at nothing more: a reload's fence no longer waits for it, so it could
+            // read with the registries from before. What was sent ahead has its mark in the queue, which
+            // a reader that stays comes to (CAL-3828).
+            if let Work.Retire = w { return }
+            // Looked at after the wait, so a fence is taken only once what was sent ahead before it is done.
             if let first_in = mut ahead {
                 if let first = first_in.next() {
                     put_off = some(w)
@@ -7272,8 +7375,11 @@ pub fn journal_bytes(context: ChunkContext, pos: ChunkPos, whole: Whole) -> List
     return journal_bytes_cached(context, pos, whole, mut cache)
 }
 
-pub fn journal_bytes_cached(context: ChunkContext, pos: ChunkPos, whole: Whole, cache: mut SaveCache) -> List<u8>? {
-    return saved_bytes_cached(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, whole.below_zero.copy(), mut cache)
+/// `journal_bytes`, with one of `PLAIN_FROM` bytes or more not compressed where the journal `cuts` it.
+pub fn journal_bytes_cached(context: ChunkContext, pos: ChunkPos, whole: Whole, cache: mut SaveCache, cuts: bool = false) -> List<u8>? {
+    let data = saved_data(context, pos, whole.chunk.value, whole.unpacked_rest(), none, false, whole.last_update, whole.inhabited, whole.spawn_due, whole.part_way.copy(), whole.init_only, whole.below_zero.copy())
+    // One the journal cuts into pieces isn't compressed whole first (D3040).
+    return encoded_as(context, data, mut cache, context.compression, context.deflate_level, plain_from: if cuts { PLAIN_FROM } else { 4294967295 })
 }
 
 pub fn journal_sections_cached(context: ChunkContext, pos: ChunkPos, whole: Whole, cache: mut SaveCache) -> SectionState ! ChunkError {
@@ -7407,12 +7513,12 @@ fn encoded_cached(context: ChunkContext, data: own ChunkData, cache: mut SaveCac
     return encoded_as(context, data, mut cache, context.compression, level)
 }
 
-fn encoded_as(context: ChunkContext, data: own ChunkData, cache: mut SaveCache, compression: Compression, level: u32) -> List<u8>? {
+fn encoded_as(context: ChunkContext, data: own ChunkData, cache: mut SaveCache, compression: Compression, level: u32, plain_from: usize = 4294967295) -> List<u8>? {
     assert(not context.forbid_whole_nbt_save, "whole-chunk NBT save encoding is forbidden")
     var payload = cache.take_payload()
     var scratch = cache.take_encoded()
     let out = match data.write_bytes_cached(context.format, mut payload, mut cache) {
-        ok => some(encode_cached_level(payload, compression, level, mut scratch)),
+        ok => some(if payload.len() >= plain_from { given_plain(payload, compression) } else { encode_cached_level(payload, compression, level, mut scratch) }),
         err(_) => none,
     }
     cache.put_payload(payload)
@@ -7443,6 +7549,8 @@ fn per_section(bits: List<u8>, given: List<LightLayer>, count: usize) -> List<Li
 // world's spawn to find; or a chunk nothing wants any more (D243); or a search for the nearest
 // structure (D599).
 enum GenIn {
+    /// A search may come soon, so the generator's made and stays up a while.
+    Expect
     ChunkWait(List<i64>)
     TicketLevel(ChunkPos, i32, u64)
     ForwardChunks(List<i64>)
@@ -7653,6 +7761,9 @@ struct TemplateChanges {
     base: Shared<Worker>? = none
 }
 
+// The most threads a search unpacks saved chunks on.
+const SEARCH_LANES: usize = 4
+
 // A search for the nearest of the structures `wanted` is for about the block x, y, z, as far as
 // `reach` says, as `findNearestMapStructure` searches for an eye of ender (D599) or Calcite's for
 // `locate structure` (D600), and where what it finds goes.
@@ -7665,6 +7776,10 @@ struct LocateAsk {
     // What the level knows of chunks' starts (CAL-1190).
     known: LevelStarts
     reply: Sender<Nearest>
+    // How many threads may unpack what it reads of the region files.
+    lanes: usize = 1
+    // Whether it waits for the strongholds' rings, once the generator's asked.
+    needs_rings: bool? = none
 }
 
 // A feature to place into the running level, as `place feature` places one, and where what it
@@ -7791,12 +7906,12 @@ impl Task for GenWorker {
                     }
                 },
                 GenTask.Locate(ask, rings) => {
-                    let LocateAsk { wanted: sought, x: x, y: y, z: z, reach: reach, known: known, reply: back } = ask
+                    let LocateAsk { wanted: sought, x: x, y: y, z: z, reach: reach, known: known, reply: back, lanes: lanes, .. } = ask
                     var reply = back
                     let more = reads_after(sought, reach)
                     // What's saved of the chunks' starts, read from the IO thread as the search
                     // comes to them (CAL-1190).
-                    var saved_look = SavedLook.of(known, IoSaved { to_io: io.share(), context: context! })
+                    var saved_look = SavedLook.of(known, IoSaved { to_io: io.share(), context: context!, lanes: lanes })
                     // How long it takes is only told.
                     let began = unsafe { Instant.now() }
                     var found = held[0].locate(rings.copy(), sought.copy(), x, y, z, reach.copy(), mut saved_look)
@@ -9839,6 +9954,13 @@ impl GenOut {
                     s.pending_seq.insert(seq, PendingSeq.Drop(pos))
                 }
             },
+            GenIn.Expect => {
+                if s.sched != none and s.resting == 0 and not s.closing {
+                    ensure_made(mut s)
+                    ensure_gen_workers(mut s, 1usize)
+                    s.busy()
+                }
+            },
             GenIn.Locate(ask) => {
                 // Where nothing generates, nothing's found (D599).
                 if s.sched == none {
@@ -10830,24 +10952,40 @@ impl GenOut {
             sched.advance_centers()
         }
         // The searches for the nearest structure go out once the rings are whole, their searches
-        // first till then, as vanilla's `getRingPositionsFor` waits for them (D599).
+        // first till then, as vanilla's `getRingPositionsFor` waits for them (D599). One for what
+        // the rings have no part in, as a buried treasure's map, goes out at once.
         if not s.locates.is_empty() {
             // A generator that settled let go of its workers, and with nothing else to make nothing
             // below starts them again.
             ensure_made(mut s)
-            if not sched.rings_whole() {
-                sched.hurry_rings()
-            } else {
+            let whole = sched.rings_whole()
+            if not whole {
+                if let made = s.made.copy() {
+                    for i in 0..s.locates.len() {
+                        if s.locates[i].needs_rings == none {
+                            s.locates[i].needs_rings = some(made.value.needs_rings(s.locates[i].wanted))
+                        }
+                    }
+                }
+                if s.locates.any(|a| a.needs_rings != some(false)) { sched.hurry_rings() }
+            }
+            if whole or s.locates.any(|a| a.needs_rings == some(false)) {
                 ensure_gen_workers(mut s, 1usize)
                 if let t = s.to_tasks.take() {
                     var tasks = t
-                    while not s.locates.is_empty() {
-                        let ask = s.locates.remove(0)
+                    var i: usize = 0
+                    while i < s.locates.len() {
+                        if not whole and s.locates[i].needs_rings != some(false) {
+                            i += 1
+                            continue
+                        }
+                        var ask = s.locates.remove(i)
+                        ask.lanes = s.workers.min(SEARCH_LANES)
                         tasks.send(s.given(GenTask.Locate(ask, sched.found_rings())))
                         s.auxiliary_out += 1
+                        progressed = true
                     }
                     s.to_tasks = some(tasks)
-                    progressed = true
                 }
             }
         }
@@ -12749,7 +12887,7 @@ fn spawn_tries(s: GenState, x: i32, z: i32) -> bool {
 // what light its engine holds of a chunk, and the next read spreads it (CAL-2643).
 fn save_finished(s: mut GenState, x: i32, z: i32, saved: SavedChunk) {
     if let rest = saved.rest {
-        s.to_io.send(Ask.Save(ChunkPos { x: x, z: z }, Whole { chunk: saved.chunk.copy(), rest: rest.copy(), spawn_due: saved.spawn_due, upgrade: saved.upgrade.copy(), light_on: false }, saved.held_light()))
+        s.to_io.send(Ask.Save(ChunkPos { x: x, z: z }, Whole { chunk: saved.chunk.copy(), rest: rest.copy(), inhabited: saved.inhabited, spawn_due: saved.spawn_due, upgrade: saved.upgrade.copy(), light_on: false }, saved.held_light()))
     }
 }
 
@@ -13676,6 +13814,16 @@ impl ChunkJobs {
         g.send(GenIn.Locate(LocateAsk { wanted: sought, x: x, y: y, z: z, reach: reach.copy(), known: known, reply: back.sender() }))
         self.to_gen = some(g)
         return some(back)
+    }
+
+    /// Has the generator up for a search that may come, as a loot chest's explorer map's, which it's
+    /// otherwise made again for once it's had nothing to do for a while. Said again each second or so
+    /// it stays up, and it rests as ever once it's no longer said.
+    pub fn expect_search(mut self) {
+        // Asks for nothing, so spare readers and savers still stop.
+        if self.storage != none { self.start() }
+        self.start_gen()
+        if let gen = mut self.to_gen { gen.send(GenIn.Expect) }
     }
 
     /// Has the generator's thread claim the start of the structure `id` in the chunk x, z, as a
@@ -17453,7 +17601,7 @@ pub fn check_late_starts_patch(region_dir: String, context: ChunkContext, waker:
     while step_io(mut io, mut io_asks, false) {}
     assert(flushed.next() == some(true), "the saves weren't written")
     assert(io.pending_stored(on_disk) == none, "the full save is still held")
-    let scanned = io.scan_starts(on_disk)
+    let scanned = io.scan_starts(on_disk).unpacked(on_disk)
     assert(scanned.stored and not scanned.failed and scanned.lines.is_empty(), "couldn't scan the saved start")
     let fields = scanned.fields else panic("the saved start had no fields")
     let Tag.Compound(expected) = late_root(on_disk, "minecraft:light") else panic("missing test root")
@@ -17726,8 +17874,8 @@ pub fn let_go_asks(context: own ChunkContext, sched: own Scheduler, how: LetGo, 
 
 /// Checks that the readers take a read the server's thread waits for before the chunk work asked for
 /// earlier (CAL-3270). With one reader it's the first thing done, and two do it once between them.
-/// One with nothing to do wakes for it, and it's done though another reader ends. A fence keeps the
-/// order: what was asked before it is done before a reader stops there, and what's asked while the
+/// One with nothing to do wakes for it, and where one ends, a reader that stays does it. A fence keeps
+/// the order: what was asked before it is done before a reader stops there, and what's asked while the
 /// readers are fenced waits its turn. Each read counts once. `region_dir` is an empty folder, so each
 /// chunk goes on to the generator, whose queue shows the order.
 pub fn check_waited_reads_go_first(region_dir: String, context: ChunkContext, waker: Waker) {
@@ -17815,8 +17963,8 @@ pub fn check_waited_reads_go_first(region_dir: String, context: ChunkContext, wa
     while step_io(mut io, mut asks, false) {}
     assert(io.workers_fenced == none and io.readers_out == 0, "the fence stayed, or {io.readers_out} reads count as out")
 
-    // One that takes its fence, or its end, with a read ahead still to do does the read first. Each
-    // is handed over without its mark, which would have it done before.
+    // One that takes its fence with a read ahead still to do does the read first. It's handed over
+    // without its mark, which would have it done before.
     release.send((Shared(context.copy()), installed.sender()))
     release.send((Shared(context.copy()), installed.sender()))
     let again = Receiver<bool>()
@@ -17830,12 +17978,16 @@ pub fn check_waited_reads_go_first(region_dir: String, context: ChunkContext, wa
     while step_io(mut io, mut asks, false) {}
     let last = order_made(mut gen)
     assert(last == "now 50" and io.workers_fenced == none, "before its fence the reader took them as {last}")
-    io.count_reader()
-    unmarked.send(Work.ProtoNow(ChunkPos { x: 52, z: 0 }, ChunkRead.Absent, reply.sender()))
+    // One told to end leaves what was sent ahead after that to the reader that stays (CAL-3828).
+    io.work.send(Work.Retire)
+    io.read_proto_now(ChunkPos { x: 52, z: 0 }, reply.sender())
     io.work.send(Work.Retire)
     unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }.join()
     let ended = order_made(mut gen)
-    assert(ended == "now 52", "before its end the reader took them as {ended}")
+    assert(ended.is_empty(), "a reader told to end still took {ended}")
+    unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }.join()
+    let stayed = order_made(mut gen)
+    assert(stayed == "now 52", "the reader that stayed took them as {stayed}")
     io.send_reader(Work.Read(ChunkPos { x: 0, z: 0 }, 0, [], ChunkRead.Absent, none))
     io.read_proto_now(ChunkPos { x: 51, z: 0 }, reply.sender())
     io.work.send(Work.Retire)

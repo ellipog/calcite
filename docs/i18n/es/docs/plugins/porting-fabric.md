@@ -9,6 +9,8 @@ Calcite no carga mods de Fabric. Como no está escrito en Java, no hay clases a 
 
 Si ya conoces Fabric API, esta página te ayudará a encontrar los equivalentes en Calcite. Los nombres de Fabric corresponden a Fabric API para Minecraft 26.4.1. Antes de empezar, crea [tu primer plugin](first-plugin.md). Revisa también la licencia del mod, ya que el port se basa en su código.
 
+El [analizador de Fabric](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) enumera las llamadas a la API de Fabric que usa un mod y sus equivalentes en Calcite.
+
 ## Elige el tipo de plugin {#pick-the-kind-of-plugin}
 
 | Si el mod… | Pórtalo como… |
@@ -63,7 +65,7 @@ pub fn count(ctx: RegionCtx, e: Event) ! AbiError {
 
 En `plugin.toml` se solicitan las capacidades `events` y `persistence`. Un manejador `Observe` se ejecuta después de todos los demás, así que puede comprobar si alguno impidió que se rompiera el bloque. En ese momento, el bloque suele seguir en su sitio.
 
-El registro guardado se conserva cuando muere el jugador. En ese momento, Fabric restablece el valor inicial del attachment, salvo que se haya creado con `copyOnDeath()`.
+El registro guardado se conserva cuando muere el jugador. En ese momento, Fabric descarta el attachment, salvo que se haya creado con `copyOnDeath()`.
 
 ## Eventos {#events}
 
@@ -79,7 +81,8 @@ Un callback de Fabric que devuelve `false` o `InteractionResult.FAIL` pasa a ser
 | `ServerMessageEvents.ALLOW_CHAT_MESSAGE` | `"player_chat"` |
 | `UseBlockCallback`, `UseItemCallback`, `UseEntityCallback` | `"player_interact_block"`, `"player_use_item"`, `"player_interact_entity"` |
 | `AttackBlockCallback`, `AttackEntityCallback` | `"player_attack_block"`, `"player_attack_entity"` |
-| `PlayerBlockBreakEvents.BEFORE`, `AFTER` | `"block_break"`, con un manejador `Observe` para `AFTER`. Si necesitas que el bloque ya no esté, usa `"block_break_committed"`, que requiere `action_audit`. |
+| `PlayerBlockBreakEvents.BEFORE` | Para impedir la rotura, cancela `"player_break_check"`. Necesitas `protect_mining`. Usa `"block_break"` para cambiar los objetos que se sueltan y la experiencia. |
+| `PlayerBlockBreakEvents.AFTER` | `"block_break"`, con un manejador `Observe` para `AFTER`. Si necesitas que el bloque ya no esté, usa `"block_break_committed"`, que requiere `action_audit`. |
 | `ServerLivingEntityEvents.ALLOW_DAMAGE` | `"entity_damage"`, que también permite cambiar la cantidad de daño |
 | `ServerLivingEntityEvents.AFTER_DEATH` | `"entity_death"` para mobs, `"player_death"` para jugadores |
 | `ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL` | `"player_change_world"` |
@@ -95,11 +98,11 @@ Un callback de Fabric que devuelve `false` o `InteractionResult.FAIL` pasa a ser
 | --- | --- |
 | `Registry.register` para bloques, objetos, tipos de entidad y fluidos | [`@block`, `@item`, `@entity` y `@fluid`](registries.md#example), o `registry_register` para las demás claves y registros |
 | Sobrescribir métodos de `Block`, `Item` o `Entity` | `template` o `base` para el comportamiento de vanilla y [callbacks](registries.md#callbacks) para el tuyo |
-| `FlammableBlockRegistry` | Las claves `ignite` y `burn` del bloque |
+| `FlammableBlockRegistry` | Las claves `ignite` y `burn` del bloque (Solo para tus propios bloques) |
 | Recetas, etiquetas, progresos y tablas de botín en `data/` | Los mismos archivos en [`data/` del plugin](registries.md#in-a-data-pack) |
 | Recetas añadidas por código | [`recipe_register`](registries.md#recipes) |
 | Cambiar recetas de vanilla | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
-| `LootTableEvents.MODIFY` | Añade grupos al cargar las tablas con [`loot_table_add`](registries.md) |
+| `LootTableEvents.MODIFY` | Añade grupos al cargar las tablas con [`loot_table_add`](registries.md#loot-tables) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` en `"block_break"` y `"entity_death"`, o un [proveedor de `"loot"`](providers.md#loot) para las tablas que cubre |
 | `BiomeModifications.addSpawn` para un mob propio | [`spawns`](entities.md#spawning-by-itself) en su definición |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |

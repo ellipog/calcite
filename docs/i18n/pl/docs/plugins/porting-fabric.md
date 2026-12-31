@@ -9,6 +9,8 @@ Calcite nie ładuje modów z platformy Fabric. Ponieważ Calcite nie powstał w 
 
 Jeśli znasz Fabric API, na tej stronie znajdziesz odpowiedniki jego funkcji w Calcite. Nazwy po stronie Fabric pochodzą z Fabric API dla Minecrafta 26.4.1. Zanim zaczniesz, zbuduj [swoją pierwszą wtyczkę](first-plugin.md). Sprawdź też licencję moda, bo przy przenoszeniu korzystasz z jego kodu.
 
+[Skaner Fabric](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) wyświetla wywołania Fabric API używane przez mod i ich odpowiedniki w Calcite.
+
 ## Wybór rodzaju wtyczki {#pick-the-kind-of-plugin}
 
 | Co robi mod | Jaką wtyczkę wybrać |
@@ -79,7 +81,8 @@ Funkcję zwrotną Fabric, która zwraca `false` lub `InteractionResult.FAIL`, za
 | `ServerMessageEvents.ALLOW_CHAT_MESSAGE` | `"player_chat"` |
 | `UseBlockCallback`, `UseItemCallback`, `UseEntityCallback` | `"player_interact_block"`, `"player_use_item"`, `"player_interact_entity"` |
 | `AttackBlockCallback`, `AttackEntityCallback` | `"player_attack_block"`, `"player_attack_entity"` |
-| `PlayerBlockBreakEvents.BEFORE`, `AFTER` | `"block_break"` z funkcją obsługi o priorytecie `Observe` dla `AFTER`. Jeśli blok musi już być usunięty, użyj `"block_break_committed"`. Wymaga to uprawnienia `action_audit`. |
+| `PlayerBlockBreakEvents.BEFORE` | Aby zapobiec zniszczeniu bloku, anuluj `"player_break_check"`. Wymaga to `protect_mining`. Za pomocą `"block_break"` zmienisz upuszczane przedmioty i doświadczenie. |
+| `PlayerBlockBreakEvents.AFTER` | `"block_break"` z funkcją obsługi o priorytecie `Observe` dla `AFTER`. Jeśli blok musi już być usunięty, użyj `"block_break_committed"`. Wymaga to uprawnienia `action_audit`. |
 | `ServerLivingEntityEvents.ALLOW_DAMAGE` | `"entity_damage"`, które pozwala też zmienić wielkość obrażeń |
 | `ServerLivingEntityEvents.AFTER_DEATH` | `"entity_death"` dla mobów, `"player_death"` dla graczy |
 | `ServerEntityLevelChangeEvents.AFTER_PLAYER_CHANGE_LEVEL` | `"player_change_world"` |
@@ -95,11 +98,11 @@ Funkcję zwrotną Fabric, która zwraca `false` lub `InteractionResult.FAIL`, za
 | --- | --- |
 | `Registry.register` dla bloków, przedmiotów, typów bytów i płynów | [`@block`, `@item`, `@entity` i `@fluid`](registries.md#example) lub `registry_register` dla pozostałych kluczy i rejestrów |
 | Nadpisywanie metod klas `Block`, `Item` lub `Entity` | `template` lub `base` dla standardowego zachowania i [funkcje zwrotne](registries.md#callbacks) dla własnego |
-| `FlammableBlockRegistry` | Klucze `ignite` i `burn` bloku |
+| `FlammableBlockRegistry` | Klucze `ignite` i `burn` bloku (Tylko dla własnych bloków) |
 | Receptury, tagi, postępy i tabele łupów w `data/` | Te same pliki w [katalogu `data/` wtyczki](registries.md#in-a-data-pack) |
 | Receptury dodawane w kodzie | [`recipe_register`](registries.md#recipes) |
 | Zmienianie receptur z podstawowej gry | [`data/`, `pack.mcmeta`](registries.md#changing-vanilla-recipes) |
-| `LootTableEvents.MODIFY` | Dodaj pule podczas wczytywania tabel za pomocą [`loot_table_add`](registries.md) |
+| `LootTableEvents.MODIFY` | Dodaj pule podczas wczytywania tabel za pomocą [`loot_table_add`](registries.md#loot-tables) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` w zdarzeniach `"block_break"` i `"entity_death"` lub [dostawca `"loot"`](providers.md#loot) dla obsługiwanych przez niego tabel |
 | `BiomeModifications.addSpawn` dla własnego moba | [`spawns`](entities.md#spawning-by-itself) w definicji moba |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |
