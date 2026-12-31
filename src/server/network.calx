@@ -570,7 +570,7 @@ import math.mth.{RAD_TO_DEG, floor as mth_floor, round_double, round_float, tabl
 import std.java.math.{acos as strict_acos, cos as strict_cos, sin as strict_sin}
 import random.xoroshiro.{mix_stafford13}
 import world.tickets.{Ticket, TicketStorage, TicketType, saved_id as tickets_id}
-import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DURATION_MIN, THUNDER_DURATION_MAX, THUNDER_DURATION_MIN, Weather, WeatherEvent, WeatherLevels, advance as advance_weather, between as weather_between, joining as weather_joining, shown as weather_shown, saved_id as weather_id}
+import world.weather.{RAIN_DELAY_MAX, RAIN_DELAY_MIN, RAIN_DURATION_MAX, RAIN_DURATION_MIN, RAIN_LEVEL_CHANGE, START_RAINING, STOP_RAINING, THUNDER_DURATION_MAX, THUNDER_DURATION_MIN, Weather, WeatherEvent, WeatherLevels, advance as advance_weather, between as weather_between, joining as weather_joining, shown as weather_shown, saved_id as weather_id}
 import world.flat.{SURFACE_Y}
 import world.brewing.{BrewDecision, BrewOffer, brewing_data, potions_match}
 import world.furnace.{burn_duration, furnace_data, furnace_slots, input_set, time_for}
@@ -1474,6 +1474,10 @@ struct Connection {
     // 1 held or 2 shifted, and its ticks; and 0 clear, 1 rain or 2 thunder.
     own_time: (usize, u64, i32, i32)? = none
     own_weather: (usize, u64, i32)? = none
+    // How hard it rains for them by a weather that a plugin made for Paper set, which grows and fades like a world's, and whether that's theirs now. The
+    // level outlives it: the next one goes on from there (rounds 152 and 157, CAL-2839).
+    own_rain: f32 = 0.0
+    own_rain_fades: bool = false
     equipment_revision: i64 = 0
     equipment_bonuses: List<EquipmentBonus> = []
     // The profile a Velocity proxy forwarded, while the login waits for its turn at `pre_auth`.
@@ -15629,6 +15633,8 @@ pub struct Network {
     has_equipment_bonuses: bool = false
     // Whether a player may see a time or a weather of their own.
     own_skies: bool = false
+    // Whether the rain only one player sees is growing or fading.
+    own_rain_moves: bool = false
     applying_menus: bool = false
     // What `applying_menus` was before `still_open`.
     shows_closed: bool = false
@@ -28630,6 +28636,7 @@ impl Network {
         self.sync_goals()
         self.tell_chunks()
         self.tell_maps()
+        self.fade_own_rain()
         self.dispatch_all()
         self.flush_by_joining()
         self.profiler.part(STEP_FLUSH)
@@ -62136,8 +62143,12 @@ impl Network {
     // Whether the plugin `id` was made for Paper, on a server that follows it.
     fn is_for_paper(self, id: String) -> bool {
         let at = self.plugin_at(id) else return false
+        return self.is_owner_for_paper(at)
+    }
+
+    fn is_owner_for_paper(self, at: usize) -> bool {
         let d = self.driver.value else return false
-        return d.host.follows_paper and d.host.plugins[at].manifest.follows_paper
+        return d.host.follows_paper and at < d.host.plugins.len() and d.host.plugins[at].manifest.follows_paper
     }
 
     // On Paper a client hears of the most health within the call that sets the health, though that didn't change: recorded on 26.4.1
@@ -66186,7 +66197,16 @@ impl Network {
                 let slot = self.plugin_slot(raw) else return
                 var c = self.take_conn(slot) else return
                 let next: (usize, u64, i32)? = if weather < 0 { none } else { some((owner, epoch, weather)) }
-                if c.own_weather != next {
+                if (weather == 0 or weather == 1) and self.is_owner_for_paper(owner) {
+                    if c.own_weather != next { self.tick_callbacks = none }
+                    c.own_weather = next
+                    c.own_rain_fades = true
+                    self.own_skies = true
+                    self.own_rain_moves = true
+                    // Paper sends the end's event as rain begins and the other way round, each time it's set, and then the levels.
+                    self.send_own_rain(mut c, if weather == 0 { START_RAINING } else { STOP_RAINING }, 0.0)
+                } else if c.own_weather != next {
+                    c.own_rain_fades = false
                     c.own_weather = next
                     self.tick_callbacks = none
                     if next != none { self.own_skies = true }
@@ -66490,6 +66510,7 @@ impl Network {
         if let (owner, epoch, _) = c.own_weather {
             if self.plugin_epoch(owner) != some(epoch) {
                 c.own_weather = none
+                c.own_rain_fades = false
                 self.tick_callbacks = none
                 self.tell_weather(mut c)
             }
@@ -182377,6 +182398,7 @@ impl Network {
         let d = con.player.dim
         if not self.world.dims[d].weathered { return [] }
         let (_, _, kind) = con.own_weather else return weather_joining(self.world.dims[d].weather)
+        if con.own_rain_fades { return weather_shown(kind != 0, con.own_rain, 0.0) }
         return weather_shown(kind != 0, if kind == 0 { 0.0f32 } else { 1.0f32 }, if kind == 2 { 1.0f32 } else { 0.0f32 })
     }
 
@@ -182395,6 +182417,32 @@ impl Network {
             events = weather_shown(now.raining(), now.rain_level(), now.thunder_level())
         }
         for e in events { self.send(mut con, ClientboundGameEvent { event: e.event, param: e.param }, State.Play) }
+    }
+
+    // The next level of the rain that only one player sees, 0.01 a tick, where a plugin made for Paper set it, as Paper does (rounds 152 and 157,
+    // CAL-2839).
+    fn fade_own_rain(mut self) {
+        if not self.own_rain_moves { return }
+        self.own_rain_moves = false
+        for slot in 0..self.connections.len() {
+            if not self.playing(slot) { continue }
+            var con = self.take_conn(slot) else continue
+            if con.own_rain_fades {
+                let clear = if let (_, _, kind) = con.own_weather { kind == 0 } else { true }
+                let level = if clear { (con.own_rain - 0.01f32).max(0.0f32) } else { (con.own_rain + 0.01f32).min(1.0f32) }
+                if level != con.own_rain {
+                    con.own_rain = level
+                    self.own_rain_moves = true
+                    self.send_own_rain(mut con, RAIN_LEVEL_CHANGE, level)
+                }
+            }
+            self.put_conn(slot, con)
+        }
+    }
+
+    fn send_own_rain(mut self, con: mut Connection, event: u8, param: f32) {
+        if con.phase != Phase.Play or con.registry_configuring or con.closing or con.gone or not self.world.dims[con.player.dim].weathered { return }
+        self.send(mut con, ClientboundGameEvent { event: event, param: param }, State.Play)
     }
 
     // `packet`, a time or with `weather` a weather event, to every player, or those in the level
