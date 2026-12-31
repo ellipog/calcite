@@ -32,6 +32,7 @@ import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
 import server.client_ids.{viewed_chunk}
 import server.contain.{CODEC_MARKER}
+import server.packet_fit.{Fit, Whole}
 import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, LET_GO, THRESHOLD, record, threshold_body}
 import server.link.{Link}
 import server.ray_work.{section_solid}
@@ -598,6 +599,14 @@ pub fn unsaid_reason() -> Component {
     return Component.translatable("multiplayer.disconnect.generic", [])
 }
 
+/// Which of a connection's packets `Fit` may put others in place of: all; those without stacks, for a
+/// client whose items have IDs of their own; or none, where they aren't the game's own play packets.
+pub enum Fits {
+    All
+    NoStacks
+    Off
+}
+
 /// What a connection has queued to send.
 pub struct Outbox {
     // The connection's encoder, or `none` while it's away on a codec thread.
@@ -632,6 +641,8 @@ pub struct Outbox {
     /// A panic as its packets were encoded, which lost its encoder, so the connection's closed
     /// with nothing more sent, for the server to take (CAL-1046).
     pub panicked: Panic? = none
+    /// What's to be done about a packet its client can't be sent (D3037).
+    pub fits: Fits = Fits.All
     // Whether the connection is the gate's, whose bytes go in records (CAL-1041).
     gated: bool = false
     // Whether its client goes on to another server of the network as it ends.
@@ -643,6 +654,11 @@ pub struct Outbox {
 }
 
 impl Outbox {
+    /// The most bytes a packet queued has, but for the block entities of a chunk still to be encoded.
+    pub fn longest(self) -> usize {
+        return self.largest
+    }
+
     /// An empty outbox, with neither compression nor encryption, as a connection starts.
     pub fn new() -> Outbox {
         return Outbox { encoder: some(Encoder.new()), steps: none, bytes: 0, ending: false, ended: false }
@@ -1173,6 +1189,8 @@ struct Batch {
     gated: bool
     // Whether `--contain-test codec` is on (CAL-1046).
     test: bool = false
+    fit: Shared<Fit>? = none
+    fits: Fits = Fits.All
 }
 
 /// A batch a codec thread encoded: its connection's encoder, the bytes to send, why any packet
@@ -1202,6 +1220,8 @@ pub struct Encoded {
     hid_cells: u64 = 0
     fake_cells: u64 = 0
     chunk_wire: u64 = 0
+    // The stacks shortened in it, as they were (D3037).
+    whole: List<Whole> = List<Whole>()
 }
 
 extern "C" fn cx_alloc_idle()
@@ -1330,6 +1350,14 @@ struct WorkerScratch {
     chunk_bytes: u64 = 0
     // The bytes the chunks' packets took once framed and compressed.
     chunk_wire: u64 = 0
+    fitting: FitScratch = FitScratch()
+}
+
+// What the batch being encoded sends for a packet its client can't be sent (D3037).
+struct FitScratch {
+    fit: Shared<Fit>? = none
+    fits: Fits = Fits.All
+    whole: List<Whole> = List<Whole>()
 }
 
 impl WorkerScratch {
@@ -1455,7 +1483,8 @@ fn pending_value_counted_pooled(pending: own PendingChunk, ws: mut WorkerScratch
 }
 
 fn encode_batch_with(b: own Batch, ws: mut WorkerScratch) -> Encoded {
-    let Batch { conn: conn, encoder: given, steps: taken, size: size, gated: gated, test: test } = b
+    let Batch { conn: conn, encoder: given, steps: taken, size: size, gated: gated, test: test, fit: fit, fits: fits } = b
+    ws.fitting = FitScratch { fit: fit, fits: fits }
     var encoder = given
     var steps = taken
     var problems = List<String>()
@@ -1476,7 +1505,10 @@ fn encode_batch_with(b: own Batch, ws: mut WorkerScratch) -> Encoded {
     ws.hide.hid_cells = 0
     ws.hide.fake_cells = 0
     ws.chunk_wire = 0
-    return Encoded { conn: conn, encoder: some(encoder), bytes: bytes, problems: problems, compressed: compressed, size: size, reveals: reveals, chunks: chunks, chunk_ns: chunk_ns, chunk_bytes: chunk_bytes, hide_ns: hide_ns, fake_ns: fake_ns, hid_chunks: hid_chunks, hid_cells: hid_cells, fake_cells: fake_cells, chunk_wire: chunk_wire }
+    var whole = List<Whole>()
+    while let k = ws.fitting.whole.pop() { whole.push(k) }
+    ws.fitting = FitScratch()
+    return Encoded { conn: conn, encoder: some(encoder), bytes: bytes, problems: problems, compressed: compressed, size: size, reveals: reveals, chunks: chunks, chunk_ns: chunk_ns, chunk_bytes: chunk_bytes, hide_ns: hide_ns, fake_ns: fake_ns, hid_chunks: hid_chunks, hid_cells: hid_cells, fake_cells: fake_cells, chunk_wire: chunk_wire, whole: whole }
 }
 
 fn append_raw_slice(dst: mut List<u8>, src: List<u8>, off: usize, n: usize) {
@@ -1547,6 +1579,39 @@ fn encode_packet_and_extract_body(encoder: mut Encoder, packet: List<u8>, gated:
             return none
         },
     }
+}
+
+// `encode_packet_step`, or what `Fit` has in place of a packet that fails there or that the client can't
+// read. Gives the frame's body where it's `kept` for others and the packet itself was sent.
+fn encode_or_fit(encoder: mut Encoder, packet: List<u8>, kept: bool, gated: bool, w: mut Enveloped, enc_buf: mut List<u8>, ws: mut WorkerScratch, problems: mut List<String>) -> List<u8>? {
+    if ws.fitting.fits == Fits.All {
+        if let f = ws.fitting.fit.copy() {
+            if f.value.unreadable(packet) and encode_fitted(mut encoder, packet, gated, mut w, mut enc_buf, mut ws, mut problems) { return none }
+        }
+    }
+    let had = problems.len()
+    var body: List<u8>? = none
+    if kept {
+        body = encode_packet_and_extract_body(mut encoder, packet, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+    } else {
+        encode_packet_step(mut encoder, packet, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+    }
+    if problems.len() == had + 1 and problems[had].starts_with("Packet too ") and encode_fitted(mut encoder, packet, gated, mut w, mut enc_buf, mut ws, mut problems) {
+        _ = problems.remove(had)
+    }
+    return body
+}
+
+// Sends what `Fit` has in place of `packet`; false, with nothing sent, where it has nothing.
+fn encode_fitted(encoder: mut Encoder, packet: List<u8>, gated: bool, w: mut Enveloped, enc_buf: mut List<u8>, ws: mut WorkerScratch, problems: mut List<String>) -> bool {
+    if ws.fitting.fits == Fits.Off { return false }
+    let f = ws.fitting.fit.copy() else return false
+    let parts = f.value.fitted(packet, ws.fitting.fits == Fits.All) else return false
+    for p in parts.packets {
+        encode_packet_step(mut encoder, p, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+    }
+    ws.fitting.whole.extend(parts.whole)
+    return true
 }
 
 fn flush_encrypted(encoder: mut Encoder, w: mut Enveloped, enc_buf: mut List<u8>) {
@@ -1715,13 +1780,13 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                encode_packet_step(mut encoder, body, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+                _ = encode_or_fit(mut encoder, body, false, gated, mut w, mut enc_buf, mut ws, mut problems)
             },
             Step.SharedPacket(body) => {
                 if test and has_marker(body.value) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                encode_packet_step(mut encoder, body.value, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+                _ = encode_or_fit(mut encoder, body.value, false, gated, mut w, mut enc_buf, mut ws, mut problems)
             },
             Step.Raw(bytes) => {
                 flush_encrypted(mut encoder, mut w, mut enc_buf)
@@ -1748,11 +1813,11 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
             Step.Shared { packet, key, version } => {
                 let threshold = encoder.compression()
                 if threshold >= 0 {
-                    if let body = encode_packet_and_extract_body(mut encoder, packet, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems) {
+                    if let body = encode_or_fit(mut encoder, packet, true, gated, mut w, mut enc_buf, mut ws, mut problems) {
                         compressed.push(Compressed { key: key, version: version, body: body, threshold: threshold })
                     }
                 } else {
-                    encode_packet_step(mut encoder, packet, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+                    _ = encode_or_fit(mut encoder, packet, false, gated, mut w, mut enc_buf, mut ws, mut problems)
                 }
             },
             Step.Body(body, threshold) => {
@@ -1768,7 +1833,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                encode_packet_step(mut encoder, body, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+                _ = encode_or_fit(mut encoder, body, false, gated, mut w, mut enc_buf, mut ws, mut problems)
                 ws.pkt_buf = some(body)
             },
             Step.ChunkRef(pending) => {
@@ -1778,7 +1843,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                 if test and has_marker(body) {
                     panic("--contain-test: a packet panics as it's encoded")
                 }
-                encode_packet_step(mut encoder, body, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+                _ = encode_or_fit(mut encoder, body, false, gated, mut w, mut enc_buf, mut ws, mut problems)
                 ws.pkt_buf = some(body)
             },
             Step.ChunkViewed { pending, view, kept } => {
@@ -1796,18 +1861,18 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                     panic("--contain-test: a packet panics as it's encoded")
                 }
                 let shared = kept else {
-                    encode_packet_step(mut encoder, translated, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+                    _ = encode_or_fit(mut encoder, translated, false, gated, mut w, mut enc_buf, mut ws, mut problems)
                     ws.pkt_buf = some(translated)
                     continue
                 }
                 let (key, version) = shared
                 let threshold = encoder.compression()
                 if threshold >= 0 {
-                    if let body = encode_packet_and_extract_body(mut encoder, translated, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems) {
+                    if let body = encode_or_fit(mut encoder, translated, true, gated, mut w, mut enc_buf, mut ws, mut problems) {
                         compressed.push(Compressed { key: key, version: version, body: body, threshold: threshold, view: true })
                     }
                 } else {
-                    encode_packet_step(mut encoder, translated, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems)
+                    _ = encode_or_fit(mut encoder, translated, false, gated, mut w, mut enc_buf, mut ws, mut problems)
                 }
                 ws.pkt_buf = some(translated)
             },
@@ -1822,7 +1887,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                         continue
                     }
                     let packet = pending_counted_pooled(pending, mut ws)
-                    if let body = encode_packet_and_extract_body(mut encoder, packet, gated, mut w, mut enc_buf, mut ws.scratch, mut ws.deflate, mut problems) {
+                    if let body = encode_or_fit(mut encoder, packet, true, gated, mut w, mut enc_buf, mut ws, mut problems) {
                         ws.pkt_buf = some(packet)
                         if let d = ws.dedup {
                             d.put(key, version, threshold, Shared(body.copy()))
@@ -1834,7 +1899,7 @@ fn encode(encoder: mut Encoder, steps: mut Deque<Step>, size: usize, gated: bool
                     continue
                 }
                 let packet = pending_counted_pooled(pending, mut ws)
-                encode_body_step(mut encoder, packet, gated, mut w, mut enc_buf, mut problems)
+                _ = encode_or_fit(mut encoder, packet, false, gated, mut w, mut enc_buf, mut ws, mut problems)
                 ws.pkt_buf = some(packet)
             },
         }
@@ -1910,6 +1975,10 @@ pub struct Sending {
     // it (D2490).
     reveals: List<ChunkReveal> = List<ChunkReveal>()
     chunk_dedup: SharedChunkDedup
+    /// What's sent in place of a packet a client can't be sent, none till there are items (D3037).
+    pub fit: Shared<Fit>? = none
+    /// The stacks shortened since they were last taken, as they were.
+    pub whole: List<Whole> = List<Whole>()
     inline_buf: List<u8> = List<u8>()
     inline_ws: WorkerScratch? = none
     /// Whether `--contain-test codec` is on, for the crash rig (CAL-1046).
@@ -2163,7 +2232,7 @@ impl Sending {
                 let encoder = out.encoder.take()!
                 let size = out.bytes
                 out.reset_counts()
-                let batch = Batch { conn: conn, encoder: encoder, steps: steps, size: size, gated: out.gated, test: self.contain_test }
+                let batch = Batch { conn: conn, encoder: encoder, steps: steps, size: size, gated: out.gated, test: self.contain_test, fit: self.fit.copy(), fits: out.fits }
                 if self.use_small_lane(size) {
                     self.to_small.send(batch)
                 } else {
@@ -2175,7 +2244,7 @@ impl Sending {
                 return
             }
             let steps = out.take_steps()
-            let batch = Batch { conn: conn, encoder: out.encoder.take()!, steps: steps, size: out.bytes, gated: out.gated, test: self.contain_test }
+            let batch = Batch { conn: conn, encoder: out.encoder.take()!, steps: steps, size: out.bytes, gated: out.gated, test: self.contain_test, fit: self.fit.copy(), fits: out.fits }
             let inline_ws = self.inline_ws.take() ?? WorkerScratch { dedup: some(self.chunk_dedup.share()) }
             // A panic is contained, and the connection, whose encoder it lost, closed
             // (CAL-1046).
@@ -2197,7 +2266,8 @@ impl Sending {
                     return
                 },
             }
-            let Encoded { encoder: encoder, bytes: bytes, problems: found, compressed: made, reveals: shown, chunks: chunks, chunk_ns: chunk_ns, chunk_bytes: chunk_bytes, hide_ns: hide_ns, fake_ns: fake_ns, hid_chunks: hid_chunks, hid_cells: hid_cells, fake_cells: fake_cells, chunk_wire: chunk_wire, .. } = e
+            let Encoded { encoder: encoder, bytes: bytes, problems: found, compressed: made, reveals: shown, chunks: chunks, chunk_ns: chunk_ns, chunk_bytes: chunk_bytes, hide_ns: hide_ns, fake_ns: fake_ns, hid_chunks: hid_chunks, hid_cells: hid_cells, fake_cells: fake_cells, chunk_wire: chunk_wire, whole: whole, .. } = e
+            self.whole.extend(whole)
             self.codec_chunks += chunks
             self.codec_ns += chunk_ns
             self.codec_bytes += chunk_bytes
@@ -2281,6 +2351,7 @@ impl Sending {
             got.hid_cells = 0
             got.fake_cells = 0
             got.chunk_wire = 0
+            while let k = got.whole.pop() { self.whole.push(k) }
             while let c = got.compressed.pop() {
                 self.compressed.push(c)
             }

@@ -38,7 +38,6 @@ Anything else that differs from vanilla is a bug. Please [report it](https://git
 | [`chunk-sending.md`](chunk-sending.md) | feature | Chunks load and are sent to players faster than vanilla's limits let them be |
 | [`container-viewers.md`](container-viewers.md) | bug | A chest whose viewer is teleported away counts them out once, so its lid isn't left the wrong way round |
 | [`crash-guard-recovery.md`](crash-guard-recovery.md) | feature | Crashes recover players via `crash-guard` and rescue journal, quarantine broken chunks/entities, and reset wedged light engines |
-| [`crowded-chunk-packet.md`](crowded-chunk-packet.md) | bug | A chunk with too much block data for a packet doesn't disconnect players |
 | [`deterministic-level-order-and-flat-layers.md`](deterministic-level-order-and-flat-layers.md) | platform | Dimension creation order and flat-layer adjustment timing are deterministic rather than JVM hash or worker-race order |
 | [`flat-unchanged-chunks.md`](flat-unchanged-chunks.md) | performance | Unchanged flat-world chunks are not written to region files |
 | [`game-listener-connection-cap.md`](game-listener-connection-cap.md) | exploit | Open game listener connections are capped at `max-players + 256` instead of growing without bound |
@@ -61,6 +60,7 @@ Anything else that differs from vanilla is a bug. Please [report it](https://git
 | [`own-commands.md`](own-commands.md) | identity | Game masters and owners get Calcite's own commands in their commands packet, after vanilla's |
 | [`own-version.md`](own-version.md) | identity | `/version` ends with a line for Calcite's build, after vanilla's lines |
 | [`pack-overlay-parent-dir.md`](pack-overlay-parent-dir.md) | exploit | Pack overlays reject `".."` as a directory name so folder packs cannot read outside their directory |
+| [`packets-too-large.md`](packets-too-large.md) | bug | A chunk, item or entity with too much data for a packet doesn't disconnect players |
 | [`paper-world-settings.md`](paper-world-settings.md) | feature | A world from Paper keeps its seed, game rules, weather, time and scheduled functions, which Paper has in the Overworld's folder |
 | [`pending-connections-per-address.md`](pending-connections-per-address.md) | exploit | One address may have 32 connections open whose players haven't joined, and more are closed at once |
 | [`properties-on-windows.md`](properties-on-windows.md) | platform | server.properties ends its lines with `\n` on Windows, and its date names the zone by its offset there |

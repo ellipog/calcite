@@ -19,8 +19,8 @@ module test.block_entity_updates
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag}
 import plugin.value_codec.{Codec, ComponentDef}
-import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundLevelChunkWithLight}
-import protocol.wire.{Reader, Writer}
+import protocol.play.{BlockEntityInfo, ClientboundLevelChunkWithLight}
+import protocol.wire.{Reader}
 import registry.builtin.{builtin_entries, builtin_names}
 import registry.components.{ItemCodecs}
 import registry.registries.{ItemExtensions, Registries, builtin_registries}
@@ -31,7 +31,7 @@ import server.level.{ChunkPacket, Level, SPAWN_RADIUS}
 import server.log.{Entry}
 import storage.chunk.{ChunkFormat, ChunkRest, PackedRest, SavedTick}
 import storage.world.{gzipped, read_gzipped}
-import world.block_entity_updates.{BLOCK_DATA_MOST, CHUNK_DATA_MOST, HELD_BACK_MOST, block_entity_ids, block_entity_infos, block_entity_map, hold_back, holds_anything, kept_packed, kind_of, load_static, loaded_crafter, loaded_gateway, ordered_block_entity_map, place_of, pos_from_tag, put_all_waiting, saved_block_entities, slots_dropped, tag_size, update_tag}
+import world.block_entity_updates.{block_entity_ids, block_entity_infos, block_entity_map, holds_anything, kept_packed, kind_of, load_static, loaded_crafter, loaded_gateway, ordered_block_entity_map, place_of, pos_from_tag, put_all_waiting, saved_block_entities, slots_dropped, update_tag}
 import world.chunk.{AIR_STATE, BlockStates}
 import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
 import world.level_writer.{UPDATE_ALL}
@@ -524,111 +524,6 @@ fn packet_cache_be_fast_path() {
     println("ok packet_cache_be_fast_path")
 }
 
-fn tags_of(entries: List<(String, Tag)>) -> JavaHashMap<String, Tag> {
-    var m = JavaHashMap<String, Tag>()
-    for (k, v) in entries { m.insert(k.copy(), v.copy()) }
-    return m
-}
-
-// `tag` as a packet writes it is as long as `tag_size` says.
-fn sized(tag: Tag, what: str) {
-    var w = Writer.new()
-    ClientboundBlockEntityData { pos: BlockPos { x: 0, y: 0, z: 0 }, kind: 0, tag: tag.copy() }.write(mut w)
-    // The place, the type, and the tag's own type.
-    let wrote = w.into_bytes().len() - 10
-    assert(tag_size(tag) == wrote, "{what}: {tag_size(tag)}, and it writes {wrote}")
-}
-
-fn line_of(text: String) -> Tag {
-    return Tag.Compound(tags_of([(String("messages"), Tag.List([Tag.Str(text.copy())]))]))
-}
-
-// A chunk whose block entities have more data than a packet can: vanilla makes one packet of them,
-// which can't be sent, so each player who comes near is disconnected. Here the ones with the most go
-// after the chunk's packet, each in its own (D3037).
-fn crowded() {
-    sized(parse(String(#"{a:1b,b:2s,c:3,d:4L,e:5f,f:6d,g:[B;1b,2b],h:[I;1,2],i:[L;1L,2L],j:[],k:[1,2],l:[1,"a",{b:1}],m:{},n:"é😀"}"#))!, "every kind")
-    let odd = Tag.Compound(tags_of([(String(), Tag.Int(1))]))
-    let even = Tag.Compound(tags_of([(String("c"), Tag.Int(2))]))
-    sized(Tag.Compound(tags_of([(String("a"), Tag.List([odd.copy(), even])), (String("b"), Tag.List([Tag.Int(3), odd]))])), "a compound with no name for its tag")
-    sized(Tag.Compound(tags_of([(String("a"), Tag.Str("x{char.wrap(0)}y"))])), "a NUL")
-
-    let f = facts()
-    var level = flat_level(f)
-    let pos = ChunkPos { x: 0, z: 0 }
-    let sign = named(f, "oak_sign")
-    let shelf = named(f, "oak_shelf")
-    // 40 signs of 60 KB each, 2.4 MB together, and a short one.
-    var texts = List<String>()
-    for i in 0..40 {
-        let (x, z) = (i % 16, i / 16)
-        set(mut level, x, -60, z, sign, "the sign wasn't set")
-        let text = "{i} {"x".repeat(60000)}"
-        level.set_sign_side(x, -60, z, "front_text", line_of(text.copy()))
-        texts.push(text)
-    }
-    set(mut level, 5, -60, 9, sign, "the sign wasn't set")
-    level.set_sign_side(5, -60, 9, "front_text", line_of(String("short")))
-    assert(level.take_held_back(pos).is_empty(), "something's held back before a packet's made")
-
-    let got = sent(mut level)
-    assert(got.len() == 41, "{got.len()} of 41 signs are in the packet")
-    assert(front_line(got, 5, 9) == "short", "the short sign's text isn't in the packet")
-    var bytes: usize = 0
-    var shown = Map<i64, String>()
-    for info in got {
-        if let tag = info.data { bytes += tag_size(tag) }
-        let (x, z) = (i32(info.packed_xz) >> 4, i32(info.packed_xz) & 15)
-        let line = front_line(got, x, z)
-        if not line.is_empty() { shown.insert(BlockPos { x: x, y: -60, z: z }.pack(), line) }
-    }
-    assert(bytes <= CHUNK_DATA_MOST and bytes > CHUNK_DATA_MOST / 2, "the packet has {bytes} bytes of block entities")
-    let late = level.take_held_back(pos)
-    assert(not late.is_empty(), "nothing comes after the packet")
-    for p in late {
-        assert(not shown.contains(p.pos.pack()), "a sign was sent twice")
-        shown.insert(p.pos.pack(), front_line([BlockEntityInfo { packed_xz: 0, y: 0, kind: p.kind, data: some(p.tag.copy()) }], 0, 0))
-    }
-    for i in 0..texts.len() {
-        let at = i32.wrap(i)
-        let line = shown.find(BlockPos { x: at % 16, y: -60, z: at / 16 }.pack()) else panic("sign {i}'s text wasn't sent")
-        assert(line == texts[i], "sign {i} was sent another text")
-    }
-
-    // A packet kept for another player has the same after it, and one that's edited sends the new text.
-    let (_, v1) = shared_as(level.packet(pos, flat_world(), true))
-    let (_, v2) = shared_as(level.packet(pos, flat_world(), true))
-    assert(v1 == v2 and level.take_held_back(pos).len() == late.len(), "a kept packet's signs didn't come after it")
-
-    // One block with more than a packet can have is left out, where it's changed too, and the rest go.
-    set(mut level, 7, -60, 9, shelf, "the shelf wasn't set")
-    let book = Tag.Compound(tags_of([(String("id"), Tag.Str(String("minecraft:written_book"))), (String("count"), Tag.Int(1)), (String("Slot"), Tag.Byte(0)), (String("components"), Tag.Compound(tags_of([(String("minecraft:custom_data"), Tag.Compound(tags_of([(String("a"), Tag.ByteArray([1; 9000000]))])))])))]))
-    level.set_block_entity_value(7, -60, 9, "Items", Tag.List([book]))
-    assert(level.block_entity_update(7, -60, 9, shelf) == none, "an update too big for a packet is sent")
-    let with_shelf = sent(mut level)
-    assert(with_shelf.len() == 42 and with_shelf.any(|i| i.packed_xz == 7 * 16 + 9 and i.data == none), "the shelf isn't in the packet without its items")
-    let after = level.take_held_back(pos)
-    assert(not after.is_empty() and after.all(|p| tag_size(p.tag) <= BLOCK_DATA_MOST), "the shelf's items are sent")
-    assert(level.saved_block_entity(7, -60, 9) != none, "the shelf is gone")
-
-    // Once the chunk has little again, nothing comes after its packet.
-    for i in 0..40 { set(mut level, i % 16, -60, i / 16, AIR_STATE, "the sign wasn't removed") }
-    set(mut level, 7, -60, 9, AIR_STATE, "the shelf wasn't removed")
-    assert(sent(mut level).len() == 1 and level.take_held_back(pos).is_empty(), "something comes after an ordinary chunk")
-    println("ok crowded")
-}
-
-// Many small ones: no more go after the packet than `HELD_BACK_MOST`.
-fn crowded_most() {
-    var many = List<BlockEntityInfo>()
-    for i in 0..40000 { many.push(BlockEntityInfo { packed_xz: u8.wrap(i), y: i16.wrap(i / 256), kind: 7, data: some(line_of("sign {i} {"x".repeat(100)}")) }) }
-    let (late, held) = hold_back(mut many)
-    var bytes: usize = 0
-    for info in many { if let tag = info.data { bytes += tag_size(tag) } }
-    assert(held and late.len() == HELD_BACK_MOST and many.len() == 40000 and bytes <= CHUNK_DATA_MOST, "{late.len()} come after a packet with {bytes} bytes")
-    println("ok crowded_most")
-}
-
 // 4, -60, 12 and 5, -60, 3 both go in slot 0 of 32: the second set goes in slot 1, and is sent
 // first. Were the copper chest's block entity made again as it weathers, the other would move
 // down to slot 0 as it's taken away, and it would go in slot 1.
@@ -952,8 +847,6 @@ pub fn main() {
     kept()
     kept_for_another()
     packet_cache_be_fast_path()
-    crowded()
-    crowded_most()
     weathered()
     broadcast()
     command_blocks()

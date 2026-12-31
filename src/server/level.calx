@@ -110,7 +110,7 @@ import plugin.mining_views.{CAUSE_BLAST as SHOWN_BLAST, CAUSE_PISTON as SHOWN_PI
 import plugin.filters.{KindSet}
 import plugin.registries.{Def as PluginDef, PluginRegistries}
 import world.block_entity_ticks.{DAYLIGHT_TICKER, IDLE_TICKER, PLUGIN_TICKER, SHULKER_TICKER}
-import world.block_entity_updates.{BLOCK_DATA_MOST, CLIENT_DATA, custom_update_tag, hold_back, tag_size}
+import world.block_entity_updates.{CLIENT_DATA, custom_update_tag}
 import world.level_queue.{LevelQueue, QueueEntry}
 import server.rays.{Reach as RayReach, Terrain as RayTerrain, TerrainView as RayTerrainView}
 import server.ray_work.{ColumnNow, ColumnWords}
@@ -5383,10 +5383,6 @@ pub struct Level {
     hiding_missing: u8 = 0
     packet_made: i64 = -1
     packet_missing: u8 = 0
-    // The held chunks whose packet, as it was last made, left out block entities' data that goes
-    // after it, `hold_back`; and that data for those read from far away, till it's sent (D3037).
-    crowded: Set<i64> = Set<i64>()
-    far_held_back: Map<i64, List<BlockEntityInfo>> = Map<i64, List<BlockEntityInfo>>()
     fake_queue: List<(i32, i32, i32, u32)> = List<(i32, i32, i32, u32)>()
     fake_lost: OpenHashMap<i64, u32> = OpenHashMap<i64, u32>()
     fake_ball: List<(i32, i32, i32, i32)> = List<(i32, i32, i32, i32)>()
@@ -5954,6 +5950,8 @@ pub struct Level {
     /// ticks included, are dropped, as they crashed the server: `calcite-quarantine.json`'s for
     /// this level (CAL-1045).
     pub quarantined: Set<i64> = Set<i64>()
+    // The chunks that aren't written while the server runs, as the ones saved are to stay (D3037).
+    unwritten: Set<i64> = Set<i64>()
     bindings: OpenHashMap<i64, TickerBinding> = OpenHashMap<i64, TickerBinding>()
     next_ticker: u64 = 1
     // Packed positions of verified-idle vibration/catalyst/beehive/crafter tickers skipped in O(1) until
@@ -25293,13 +25291,7 @@ impl Level {
                 // A chunk sent ticks, so `postProcessGeneration` promoted what waited in it, though
                 // its light may have kept its post-processing waiting here (CAL-913).
                 self.promote_all_waiting(k)
-                var infos = self.all_infos(k)
-                let (_, crowded) = hold_back(mut infos)
-                if crowded {
-                    self.crowded.insert(k)
-                } else if not self.crowded.is_empty() {
-                    self.crowded.remove(k)
-                }
+                let infos = self.sent_infos(k)
                 if keep {
                     entities = infos_bytes(infos.copy())
                 }
@@ -25383,16 +25375,13 @@ impl Level {
             let hiding = if let Body.Saved(_) = self.far[k].body { self.hiding_for(pos) } else { none }
             self.packet_hidden(hiding != none)
             var saved_biomes: List<BiomeContainer>? = none
-            var late = List<BlockEntityInfo>()
             match self.far[k].body {
                 Body.Saved(s) => {
                     if self.biome_remap != none {
                         saved_biomes = some(s.chunk.value.biome_containers())
                     }
                     let saved = if let r = s.rest { r.block_entities() } else { List<Tag>() }
-                    var infos = self.infos(ordered_block_entity_map(saved, s.map_order.copy()), s.chunk.value)
-                    let (held, _) = hold_back(mut infos)
-                    late = held
+                    let infos = self.infos(ordered_block_entity_map(saved, s.map_order.copy()), s.chunk.value)
                     if defer_encode {
                         pending_far = some(PendingChunk { pos: pos, chunk: s.chunk.copy(), light: s.saved_light(), block_entities: infos, hiding: hiding, biome_remap: self.biome_remap.copy() })
                     } else {
@@ -25403,9 +25392,6 @@ impl Level {
             }
             if let sb = saved_biomes {
                 self.far_biomes.insert(k, sb)
-            }
-            if not late.is_empty() {
-                self.far_held_back.insert(k, late)
             }
             self.free_far(k)
             if let pend = pending_far {
@@ -25436,48 +25422,9 @@ impl Level {
         return ChunkPacket.Plain(flat.chunk_packet(pos.x, pos.z))
     }
 
-    /// What the packet last given of the chunk at `pos` left out of its block entities' data, as they
-    /// are now, for the client to be sent after it (D3037). With anti-xray, what the packet may have
-    /// hidden is left out here too: the client is sent it once it may see the block.
-    pub fn take_held_back(mut self, pos: ChunkPos) -> List<ClientboundBlockEntityData> {
-        var out = List<ClientboundBlockEntityData>()
-        if self.crowded.is_empty() and self.far_held_back.is_empty() {
-            return out
-        }
-        let k = pos.pack()
-        var late = self.far_held_back.remove(k) ?? List<BlockEntityInfo>()
-        if self.crowded.contains(k) {
-            var infos = self.all_infos(k)
-            let (held, crowded) = hold_back(mut infos)
-            late = held
-            if not crowded {
-                self.crowded.remove(k)
-            }
-        }
-        let xray = self.anti_xray()
-        for info in late {
-            let at = BlockPos { x: pos.x * 16 + (i32(info.packed_xz) >> 4), y: i32(info.y), z: pos.z * 16 + i32(info.packed_xz & 15) }
-            if let x = xray {
-                let state = self.read_block(at.x, at.y, at.z) else continue
-                if x.value.class(state) & (HIDES | TRACED) != 0u8 { continue }
-            }
-            if let tag = info.data {
-                out.push(ClientboundBlockEntityData { pos: at, kind: info.kind, tag: tag.copy() })
-            }
-        }
-        return out
-    }
-
-    // What the held chunk at `k`'s packet sends of its block entities as they are now, without what
-    // goes after it (D3037): none for a flat one, or one not here yet (CAL-1350).
+    // What the held chunk at `k`'s packet sends of its block entities as they are now: none for a
+    // flat one, or one not here yet (CAL-1350).
     fn sent_infos(self, k: i64) -> List<BlockEntityInfo> {
-        var infos = self.all_infos(k)
-        _ = hold_back(mut infos)
-        return infos
-    }
-
-    // `sent_infos`, with all the data they have.
-    fn all_infos(self, k: i64) -> List<BlockEntityInfo> {
         if let idx = self.columns.live_idx.get(k) {
             return self.infos(self.block_entities_map_with_vib(k), self.columns.live_chunks[idx])
         }
@@ -25548,14 +25495,8 @@ impl Level {
     // `broadcastBlockEntityIfNeeded`: where `state`, at `pos` in the chunk at `k`, has a block
     // entity whose class sends one, its update packet, with the level's block facts. The block
     // entity is as `Level.getBlockEntity` gives it, made where there's none, as `IMMEDIATE` makes
-    // it. None where its data can't fit a packet, which would disconnect everyone who's sent it
-    // (D3037).
+    // it.
     fn update_packet(mut self, k: i64, pos: BlockPos, state: u32) -> ClientboundBlockEntityData? {
-        let made = self.whole_update_packet(k, pos, state) else return none
-        return if tag_size(made.tag) <= BLOCK_DATA_MOST { some(made) } else { none }
-    }
-
-    fn whole_update_packet(mut self, k: i64, pos: BlockPos, state: u32) -> ClientboundBlockEntityData? {
         let some_env = self.env.copy()
         let shared = some_env else return none
         let Env { facts: f, .. } = shared.value
@@ -33074,6 +33015,17 @@ impl Level {
         return self.journal_snapshots_inner(max_chunks, max_ns)
     }
 
+    /// The chunk at `pos` isn't written while the server runs, and the journal's next batch says it has
+    /// nothing of it, whatever it had before this was known.
+    pub fn never_saved(mut self, pos: ChunkPos) {
+        let k = pos.pack()
+        self.unwritten.insert(k)
+        if self.journaling and not self.journal_dirty.contains(k) {
+            self.journal_dirty.insert(k)
+            self.journal_order.push_last(k)
+        }
+    }
+
     fn journal_snapshots_inner(mut self, max_chunks: usize, max_ns: u64) -> List<(ChunkPos, Whole?)> {
         var out = List<(ChunkPos, Whole?)>()
         if self.journal_order.is_empty() {
@@ -33084,7 +33036,13 @@ impl Level {
         while max_chunks == 0 or out.len() < max_chunks {
             let k = self.journal_order.pop_first() else break
             processed += 1
-            if not self.saves_whole(k) {
+            if self.unwritten.contains(k) {
+                // What's shown in place of a chunk that couldn't be read. The journal is told it has
+                // nothing of it, so a recovery leaves the one saved as it is.
+                self.journal_dirty.remove(k)
+                _ = self.journal_unloaded.remove(k)
+                out.push((unpacked(k), none))
+            } else if not self.saves_whole(k) {
                 // Unloaded while dirty: emit its preserved unload snapshot so recovery stays
                 // atomic even if the region write is still waiting on light or the journal gate.
                 self.journal_dirty.remove(k)

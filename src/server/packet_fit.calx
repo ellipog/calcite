@@ -1,0 +1,737 @@
+/// What's sent in place of a packet a client can't be sent, or can't read, as it holds too much (D3037).
+/// Vanilla disconnects the player then: its encoder throws past 8 MiB, or 2 MiB compressed, and the
+/// client's decoder throws for a stack with NBT past `NbtAccounter`'s 2 MiB. A chunk, a chest or a
+/// mob that holds such a thing would keep everyone away.
+///
+/// The codec threads ask `Fit` only once a packet has failed, or `Fit.unreadable` says it will on the
+/// client, so every packet vanilla can send goes out as vanilla's does.
+///
+/// - Nothing's lost where the packet can be sent in parts: a chunk goes without its largest block
+///   entities' data, which follows as `block_entity_data`, and a container's largest stacks follow as
+///   `container_set_slot`.
+/// - A stack that fits no packet goes without its largest components, and a stack within one without
+///   those the client can't read. `MARK` in its `custom_data` names what it was, so a stack a creative
+///   client sends back is the whole one again, `Shortened.whole`.
+/// - A block entity's data that fits no packet loses its stacks' largest components, then its largest
+///   fields. Text loses the components of the stacks it shows. What's still too much isn't sent, where
+///   the client does without.
+module server.packet_fit
+
+import nbt.tag.{Accounter, DEFAULT_QUOTA, Tag}
+import protocol.play.{ClientboundBlockEntityData, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundLevelChunkWithLight, ClientboundMerchantOffers, ClientboundPlayerCombatKill, ClientboundSetActionBarText, ClientboundSetCursorItem, ClientboundSetEntityData, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSetSubtitleText, ClientboundSetTitleText, ClientboundSystemChat}
+import protocol.state.{State}
+import protocol.wire.{DecodeError, Reader, Writer}
+import registry.components.{ItemCodecs}
+import registry.streams.{Stream, Streams}
+import std.bytes.{hex}
+import std.hash.{sha256}
+import world.entity_data.{BLOCK_STATE, BOOLEAN, BYTE, COMPONENT, DIRECTION, FLOAT, HUMANOID_ARM, INT, ITEM_STACK, OPTIONAL_BLOCK_POS, OPTIONAL_BLOCK_STATE, OPTIONAL_COMPONENT, POSE, QUATERNION, RESOLVABLE_PROFILE, STRING, VECTOR3, VILLAGER_DATA}
+
+/// The most bytes a packet has that fits a frame however badly it compresses.
+pub const SURE: usize = 2000000
+/// The most of what a chunk's packet leaves out that follows it: this many packets, and as many bytes.
+pub const LATE_MOST: usize = 4096
+pub const LATE_BYTES: usize = 16777216
+/// The key in a shortened stack's `custom_data` with the name of the whole one.
+pub const MARK: str = "calcite:shortened"
+
+// The fewest bytes with NBT past the client's quota in them: an empty compound in a list is one byte,
+// and counts as 52.
+const UNREADABLE_FROM: usize = 40000
+// The most bytes a stack's components take together, tried in turn till the packet fits.
+const STACK_MOST: [usize; 3] = [1500000, 150000, 15000]
+// The most bytes a component of a stack in a block entity's data keeps.
+const DATA_PART_MOST: usize = 10000
+// How deep streams and NBT are walked.
+const DEEPEST: i32 = 512
+// How an `NbtAccounter` past its quota fails.
+const TOO_BIG: str = "Tried to read NBT tag that was too big"
+
+/// A stack as it was before it was shortened: its name in `MARK`, and its item and patch as sent.
+pub struct Whole {
+    pub name: String
+    pub bytes: List<u8>
+}
+
+/// What's sent for a packet: the packets, and the stacks shortened in them.
+pub struct Fitted {
+    pub packets: List<List<u8>>
+    pub whole: List<Whole> = List<Whole>()
+}
+
+/// What's read of packets with, shared by the codec threads.
+pub struct Fit {
+    items: ItemCodecs
+    streams: Streams
+}
+
+// A walk over a packet, copying it: how many bytes a stack's components may take, and the stacks
+// shortened on the way.
+struct Walk {
+    most: usize
+    whole: List<Whole> = List<Whole>()
+    cut: bool = false
+}
+
+impl Fit {
+    pub fn new(items: ItemCodecs) -> Fit {
+        return Fit { items: items.copy(), streams: Streams.new() }
+    }
+
+    /// Whether the client fails to read a stack in the play packet `packet`, as its NBT is past the
+    /// client's quota. `false` for one this can't walk.
+    pub fn unreadable(self, packet: List<u8>) -> bool {
+        if packet.len() < UNREADABLE_FROM { return false }
+        var r = Reader.new(packet.copy())
+        let id = match r.varint() {
+            ok(n) => n,
+            err(_) => return false,
+        }
+        if not has_stacks(id) { return false }
+        var walk = Walk { most: LATE_BYTES * 8 }
+        return match self.stacks(mut walk, id, mut r) {
+            ok(_) => walk.cut,
+            err(_) => false,
+        }
+    }
+
+    /// What's sent in place of the play packet `packet`, each of which fits a frame, or none where
+    /// the packet isn't of a kind this knows, or doesn't read. Without `stacks`, as for a client with IDs
+    /// of its own, no packet with stacks is one of those.
+    pub fn fitted(self, packet: List<u8>, stacks: bool) -> Fitted? {
+        var r = Reader.new(packet.copy())
+        let id = match r.varint() {
+            ok(n) => n,
+            err(_) => return none,
+        }
+        if id == ClientboundLevelChunkWithLight.id(State.Play) {
+            return match chunk_parts(id, mut r) {
+                ok(p) => some(Fitted { packets: p }),
+                err(_) => none,
+            }
+        }
+        if id == ClientboundBlockEntityData.id(State.Play) {
+            return match block_data(packet, id, mut r) {
+                ok(p) => some(Fitted { packets: p }),
+                err(_) => none,
+            }
+        }
+        if let before = text_at(id) {
+            return match less_text(packet, before, mut r) {
+                ok(p) => some(Fitted { packets: p }),
+                err(_) => none,
+            }
+        }
+        if not stacks or not has_stacks(id) { return none }
+        let start = r.position()
+        for most in STACK_MOST {
+            r.rewind(start)
+            var walk = Walk { most: most }
+            let parts = match self.stacks(mut walk, id, mut r) {
+                ok(p) => p,
+                err(_) => return none,
+            }
+            if parts.all(|p| p.len() <= SURE) { return some(Fitted { packets: parts, whole: walk.whole }) }
+        }
+        // An entity's data with too much besides its stacks, such as text: it keeps what it had.
+        return if id == ClientboundSetEntityData.id(State.Play) { some(Fitted { packets: [] }) } else { none }
+    }
+
+    // The packet `id`, read from `r` after its ID, with its stacks shortened, in as many packets as it takes.
+    fn stacks(self, walk: mut Walk, id: i32, r: mut Reader) -> List<List<u8>> ! DecodeError {
+        let play = State.Play
+        var w = Writer.new()
+        w.varint(id)
+        if id == ClientboundContainerSetContent.id(play) {
+            return try self.container(mut walk, id, mut r)
+        } else if id == ClientboundContainerSetSlot.id(play) {
+            w.varint(try r.varint())
+            w.varint(try r.varint())
+            w.i16(try r.i16())
+            try self.slot(mut walk, mut r, mut w)
+        } else if id == ClientboundSetPlayerInventory.id(play) {
+            w.varint(try r.varint())
+            try self.slot(mut walk, mut r, mut w)
+        } else if id == ClientboundSetCursorItem.id(play) {
+            try self.slot(mut walk, mut r, mut w)
+        } else if id == ClientboundSetEquipment.id(play) {
+            w.varint(try r.varint())
+            loop {
+                let b = try r.u8()
+                w.u8(b)
+                try self.slot(mut walk, mut r, mut w)
+                if b < 128 { break }
+            }
+        } else if id == ClientboundMerchantOffers.id(play) {
+            w.varint(try r.varint())
+            let limit = r.left()
+            let n = try r.count(limit)
+            w.count(n)
+            for _ in 0..n {
+                try self.cost(mut walk, mut r, mut w)
+                try self.slot(mut walk, mut r, mut w)
+                let second = try r.bool()
+                w.bool(second)
+                if second { try self.cost(mut walk, mut r, mut w) }
+                w.raw(try r.bytes(25))
+            }
+        } else {
+            try self.entity_data(mut walk, mut r, mut w)
+        }
+        w.raw(r.rest())
+        return [w.into_bytes()]
+    }
+
+    // `ClientboundContainerSetContent`: whole where it fits, else with its largest stacks empty, each of
+    // which follows, as each does that changes while the container is open.
+    fn container(self, walk: mut Walk, id: i32, r: mut Reader) -> List<List<u8>> ! DecodeError {
+        let container = try r.varint()
+        let revision = try r.varint()
+        let limit = r.left()
+        let n = try r.count(limit)
+        var each = List<List<u8>>()
+        // The last is what the cursor carries.
+        for _ in 0..n + 1 {
+            var one = Writer.new()
+            try self.slot(mut walk, mut r, mut one)
+            each.push(one.into_bytes())
+        }
+        var sizes = List<(usize, usize)>()
+        for i in 0..each.len() { sizes.push((each[i].len(), i)) }
+        sizes.sort()
+        var total: usize = 32
+        var late = List<List<u8>>()
+        for (size, i) in sizes {
+            total += size
+            if total <= SURE { continue }
+            var w = Writer.new()
+            if i == n {
+                w.varint(ClientboundSetCursorItem.id(State.Play))
+            } else {
+                w.varint(ClientboundContainerSetSlot.id(State.Play))
+                w.varint(container)
+                w.varint(revision)
+                w.i16(i16.wrap(i))
+            }
+            w.raw(each[i])
+            late.push(w.into_bytes())
+            each[i] = [0u8]
+        }
+        var w = Writer.new()
+        w.varint(id)
+        w.varint(container)
+        w.varint(revision)
+        w.count(n)
+        for one in each { w.raw(one) }
+        var out: List<List<u8>> = [w.into_bytes()]
+        out.extend(late)
+        return out
+    }
+
+    // An entity's data, up to the first value whose kind this doesn't know, which holds no stack.
+    fn entity_data(self, walk: mut Walk, r: mut Reader, w: mut Writer) ! DecodeError {
+        w.varint(try r.varint())
+        loop {
+            let start = r.position()
+            if try r.u8() == 255u8 {
+                r.rewind(start)
+                return
+            }
+            match try r.varint() {
+                BYTE | BOOLEAN => _ = try r.u8(),
+                INT | DIRECTION | POSE | HUMANOID_ARM | BLOCK_STATE | OPTIONAL_BLOCK_STATE => _ = try r.varint(),
+                STRING => _ = try r.string(32767),
+                FLOAT => _ = try r.i32(),
+                VECTOR3 => _ = try r.bytes(12),
+                QUATERNION => _ = try r.bytes(16),
+                COMPONENT => _ = try r.nbt(Accounter.unlimited()),
+                OPTIONAL_COMPONENT => if try r.bool() { _ = try r.nbt(Accounter.unlimited()) },
+                RESOLVABLE_PROFILE => try self.items.skip_component("minecraft:profile", mut r, self.streams),
+                OPTIONAL_BLOCK_POS => if try r.bool() { _ = try r.i64() },
+                VILLAGER_DATA => {
+                    for _ in 0..3 { _ = try r.varint() }
+                },
+                ITEM_STACK => {
+                    try copied(mut r, mut w, start)
+                    try self.slot(mut walk, mut r, mut w)
+                    continue
+                },
+                _ => {
+                    r.rewind(start)
+                    return
+                },
+            }
+            try copied(mut r, mut w, start)
+        }
+    }
+
+    // `ItemStack.OPTIONAL_STREAM_CODEC`.
+    fn slot(self, walk: mut Walk, r: mut Reader, w: mut Writer) ! DecodeError {
+        let count = try r.varint()
+        w.varint(count)
+        if count <= 0 { return }
+        let item = try r.varint()
+        w.varint(item)
+        try self.patch(mut walk, mut r, mut w, item, 0)
+    }
+
+    // `ItemCost.STREAM_CODEC`, whose components are only looked for: the server says what's paid.
+    fn cost(self, walk: mut Walk, r: mut Reader, w: mut Writer) ! DecodeError {
+        w.varint(try r.varint())
+        w.varint(try r.varint())
+        try self.exact(mut walk, mut r, mut w, 0)
+    }
+
+    fn exact(self, walk: mut Walk, r: mut Reader, w: mut Writer, depth: i32) ! DecodeError {
+        let limit = r.left()
+        let n = try r.count(limit)
+        let parts = try self.parts(mut walk, mut r, n, depth)
+        w.count(parts.len())
+        for (kind, bytes) in parts {
+            w.varint(kind)
+            w.raw(bytes)
+        }
+    }
+
+    // `DataComponentPatch.STREAM_CODEC` of a stack of the item `item`: without what the client can't read,
+    // and, where the stack isn't in another, without its largest components while it has more than
+    // `walk.most` bytes. One something's left out of has `MARK`.
+    fn patch(self, walk: mut Walk, r: mut Reader, w: mut Writer, item: i32, depth: i32) ! DecodeError {
+        let start = r.position()
+        let limit = r.left()
+        let added = try r.count(limit)
+        let removed = try r.count(limit)
+        var parts = try self.parts(mut walk, mut r, added, depth)
+        let gone = r.position()
+        for _ in 0..removed { _ = try r.varint() }
+        let end = r.position()
+        var total: usize = 0
+        for (_, bytes) in parts { total += bytes.len() }
+        while depth == 0 and total > walk.most and not parts.is_empty() {
+            var at: usize = 0
+            for i in 1..parts.len() { if parts[i].1.len() > parts[at].1.len() { at = i } }
+            total -= parts[at].1.len()
+            _ = parts.remove(at)
+        }
+        if parts.len() < added {
+            walk.cut = true
+            r.rewind(start)
+            var before = Writer.new()
+            before.varint(item)
+            before.raw(try r.bytes(end - start))
+            let bytes = before.into_bytes()
+            let name = hex(sha256(bytes.copy()))
+            try self.mark(mut parts, name)
+            walk.whole.push(Whole { name: name, bytes: bytes })
+        }
+        w.count(parts.len())
+        w.count(removed)
+        for (kind, bytes) in parts {
+            w.varint(kind)
+            w.raw(bytes)
+        }
+        r.rewind(gone)
+        w.raw(try r.bytes(end - gone))
+    }
+
+    // The next `n` components, each its type and its value, but those the client can't read.
+    fn parts(self, walk: mut Walk, r: mut Reader, n: usize, depth: i32) -> List<(i32, List<u8>)> ! DecodeError {
+        if depth >= DEEPEST { fail DecodeError { message: String("stacks nest too deep") } }
+        var out = List<(i32, List<u8>)>()
+        for _ in 0..n {
+            let kind = try r.varint()
+            let name = self.items.builtin_name("data_component_type", kind) else fail DecodeError { message: "no component type {kind}" }
+            let start = r.position()
+            let nested = r.nested
+            var one = Writer.new()
+            match self.component(mut walk, name, mut r, mut one, depth) {
+                ok => out.push((kind, one.into_bytes())),
+                err(e) => {
+                    if not e.message.contains(TOO_BIG) { fail e }
+                    // Read again with no quota, only to find where it ends.
+                    r.rewind(start)
+                    r.nested = nested
+                    let was = r.unbounded
+                    r.unbounded = true
+                    var end = Writer.new()
+                    try self.component(mut walk, name, mut r, mut end, depth)
+                    r.unbounded = was
+                    walk.cut = true
+                },
+            }
+        }
+        return out
+    }
+
+    fn component(self, walk: mut Walk, name: String, r: mut Reader, w: mut Writer, depth: i32) ! DecodeError {
+        if let at = self.streams.layout(name) {
+            try self.value(mut walk, at, mut r, mut w, depth, 0)
+            return
+        }
+        let start = r.position()
+        try self.items.skip_component(name, mut r, self.streams)
+        try copied(mut r, mut w, start)
+    }
+
+    // The value of the stream at `at`, copied, but for the stacks in it.
+    fn value(self, walk: mut Walk, at: usize, r: mut Reader, w: mut Writer, depth: i32, nesting: i32) ! DecodeError {
+        if nesting >= DEEPEST { fail DecodeError { message: String("a component nests too deep") } }
+        match self.streams.all[at] {
+            Stream.Record(fields) => {
+                for f in fields { try self.value(mut walk, f.of, mut r, mut w, depth, nesting + 1) }
+            },
+            Stream.Inline(parts) => {
+                for p in parts { try self.value(mut walk, p, mut r, mut w, depth, nesting + 1) }
+            },
+            Stream.Optional(of) => {
+                let there = try r.bool()
+                w.bool(there)
+                if there { try self.value(mut walk, of, mut r, mut w, depth, nesting + 1) }
+            },
+            Stream.ListOf(of, _) => try self.each(mut walk, of, mut r, mut w, depth, nesting),
+            Stream.Compact(of) => try self.each(mut walk, of, mut r, mut w, depth, nesting),
+            Stream.Set(of) => try self.each(mut walk, of, mut r, mut w, depth, nesting),
+            Stream.Properties(of) => try self.each(mut walk, of, mut r, mut w, depth, nesting),
+            Stream.Slots(of) => {
+                let limit = r.left()
+                let n = try r.count(limit)
+                w.count(n)
+                for _ in 0..n {
+                    let there = try r.bool()
+                    w.bool(there)
+                    if there { try self.value(mut walk, of, mut r, mut w, depth, nesting + 1) }
+                }
+            },
+            Stream.Template => {
+                let item = try r.varint()
+                w.varint(item)
+                w.varint(try r.varint())
+                try self.patch(mut walk, mut r, mut w, item, depth + 1)
+            },
+            Stream.Exact => try self.exact(mut walk, mut r, mut w, depth + 1),
+            // NBT may be most of the packet, so it's copied as it is.
+            Stream.Nbt => try stepped(mut r, mut w, false),
+            Stream.Compound => try stepped(mut r, mut w, false),
+            Stream.Snbt => try stepped(mut r, mut w, false),
+            Stream.Decoded(_, trusted) => try stepped(mut r, mut w, trusted),
+            Stream.Typed(kind) => {
+                try self.value(mut walk, kind, mut r, mut w, depth, nesting + 1)
+                try stepped(mut r, mut w, false)
+            },
+            _ => {
+                let start = r.position()
+                _ = try self.items.read_stream(at, mut r, self.streams)
+                try copied(mut r, mut w, start)
+            },
+        }
+    }
+
+    fn each(self, walk: mut Walk, of: usize, r: mut Reader, w: mut Writer, depth: i32, nesting: i32) ! DecodeError {
+        let limit = r.left()
+        let n = try r.count(limit)
+        w.count(n)
+        for _ in 0..n { try self.value(mut walk, of, mut r, mut w, depth, nesting + 1) }
+    }
+
+    // Puts `MARK` with `name` in the `custom_data` in `parts`, or in one of its own where there's none
+    // or it's large.
+    fn mark(self, parts: mut List<(i32, List<u8>)>, name: String) ! DecodeError {
+        var data = JavaHashMap<String, Tag>()
+        var i: usize = 0
+        while i < parts.len() {
+            if self.items.builtin_name("data_component_type", parts[i].0) == some(String("minecraft:custom_data")) {
+                if parts[i].1.len() <= DATA_PART_MOST {
+                    var r = Reader.new(parts[i].1.copy())
+                    if let Tag.Compound(m) = try r.nbt(Accounter.unlimited()) { data = m.copy() }
+                }
+                _ = parts.remove(i)
+                continue
+            }
+            i += 1
+        }
+        let kind = self.items.builtin_id("data_component_type", "minecraft:custom_data") else fail DecodeError { message: String("no custom_data") }
+        data.insert(String(MARK), Tag.Str(name.copy()))
+        var w = Writer.new()
+        w.nbt(Tag.Compound(data))
+        parts.push((kind, w.into_bytes()))
+    }
+}
+
+/// The whole stacks of those shortened, by name, the latest used last, till they take more than
+/// `KEPT_BYTES`.
+pub struct Shortened {
+    by_name: Map<String, List<u8>> = Map<String, List<u8>>()
+    order: Deque<String> = Deque<String>()
+    bytes: usize = 0
+}
+
+const KEPT_BYTES: usize = 268435456
+
+impl Shortened {
+    pub fn keep(mut self, w: own Whole) {
+        if self.by_name.contains(w.name) { return }
+        self.bytes += w.bytes.len()
+        self.order.push_last(w.name.copy())
+        self.by_name.insert(w.name, w.bytes)
+        while self.bytes > KEPT_BYTES and self.order.len() > 1 {
+            let oldest = self.order.pop_first() else break
+            if let gone = self.by_name.remove(oldest) { self.bytes -= gone.len() }
+        }
+    }
+
+    /// The stack `stack`, which a client sent, with itself and each stack in it whole again that was
+    /// shortened for it: whether any was, and the stack, none where one isn't known any more, so what the
+    /// client sent isn't the stack it stands for.
+    pub fn whole(self, stack: Tag, items: mut ItemCodecs, streams: Streams) -> (bool, Tag?) {
+        if not has_mark(stack, 0) { return (false, none) }
+        return (true, self.restored(stack, mut items, streams, 0))
+    }
+
+    fn restored(self, tag: Tag, items: mut ItemCodecs, streams: Streams, depth: i32) -> Tag? {
+        if depth >= DEEPEST { return none }
+        match tag {
+            Tag.List(l) => {
+                var out = List<Tag>()
+                for t in l {
+                    let whole = self.restored(t, mut items, streams, depth + 1) else return none
+                    out.push(whole)
+                }
+                return some(Tag.List(out))
+            },
+            Tag.Compound(m) => {
+                if let name = marked(m) {
+                    let bytes = self.by_name.find(name) else return none
+                    var w = Writer.new()
+                    var count = 1
+                    if let n = m.find("count") { count = n.number_int() ?? 1 }
+                    w.varint(count)
+                    w.raw(bytes)
+                    var r = Reader.new(w.into_bytes())
+                    r.unbounded = true
+                    return match items.read_trusted(mut r, streams) {
+                        ok(t) => t,
+                        err(_) => none,
+                    }
+                }
+                var out = JavaHashMap<String, Tag>()
+                for (k, v) in m {
+                    let whole = self.restored(v, mut items, streams, depth + 1) else return none
+                    out.insert(k.copy(), whole)
+                }
+                return some(Tag.Compound(out))
+            },
+            _ => return some(tag.copy()),
+        }
+    }
+}
+
+// The name `MARK` has in the stack `m`'s `custom_data`.
+fn marked(m: JavaHashMap<String, Tag>) -> String? {
+    let parts = m.find("components") else return none
+    let Tag.Compound(p) = parts else return none
+    let data = p.find("minecraft:custom_data") else return none
+    let Tag.Compound(d) = data else return none
+    let mark = d.find(MARK) else return none
+    return if let Tag.Str(name) = mark { some(name.copy()) } else { none }
+}
+
+fn has_mark(t: Tag, depth: i32) -> bool {
+    if depth >= DEEPEST { return false }
+    return match t {
+        Tag.List(l) => l.any(|x| has_mark(x, depth + 1)),
+        Tag.Compound(m) => {
+            if marked(m) != none { return true }
+            for (_, v) in m { if has_mark(v, depth + 1) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn has_stacks(id: i32) -> bool {
+    let play = State.Play
+    return id == ClientboundContainerSetContent.id(play) or id == ClientboundContainerSetSlot.id(play) or id == ClientboundSetPlayerInventory.id(play) or
+        id == ClientboundSetCursorItem.id(play) or id == ClientboundSetEquipment.id(play) or id == ClientboundSetEntityData.id(play) or id == ClientboundMerchantOffers.id(play)
+}
+
+// Copies NBT, read with the client's quota unless it's `trusted` or `r` has none.
+fn stepped(r: mut Reader, w: mut Writer, trusted: bool) ! DecodeError {
+    let start = r.position()
+    let most = if trusted or r.unbounded { Accounter.unlimited() } else { Accounter.with_quota(DEFAULT_QUOTA) }
+    _ = try r.nbt(most)
+    try copied(mut r, mut w, start)
+}
+
+// Copies what `r` read since `start`.
+fn copied(r: mut Reader, w: mut Writer, start: usize) ! DecodeError {
+    let n = r.position() - start
+    r.rewind(start)
+    w.raw(try r.bytes(n))
+}
+
+// A chunk's packet without its largest block entities' data, and that data after it, the smallest first.
+fn chunk_parts(id: i32, r: mut Reader) -> List<List<u8>> ! DecodeError {
+    var head = Writer.new()
+    head.varint(id)
+    let start = r.position()
+    let x = try r.i32()
+    let z = try r.i32()
+    let limit = r.left()
+    let maps = try r.count(limit)
+    for _ in 0..maps {
+        _ = try r.varint()
+        let left = r.left()
+        let longs = try r.count(left)
+        _ = try r.bytes(longs * 8)
+    }
+    let left = r.left()
+    let sections = try r.count(left)
+    _ = try r.bytes(sections)
+    try copied(mut r, mut head, start)
+    let most = r.left()
+    let n = try r.count(most)
+    // Each one's place and type, and its data.
+    var each = List<(List<u8>, List<u8>)>()
+    for _ in 0..n {
+        let from = r.position()
+        _ = try r.bytes(3)
+        _ = try r.varint()
+        var kind = Writer.new()
+        try copied(mut r, mut kind, from)
+        let at = r.position()
+        _ = try r.nbt(Accounter.unlimited())
+        var data = Writer.new()
+        try copied(mut r, mut data, at)
+        each.push((kind.into_bytes(), data.into_bytes()))
+    }
+    let light = r.rest()
+    var total = head.len() + light.len() + 5
+    var sizes = List<(usize, usize)>()
+    for i in 0..n {
+        total += each[i].0.len() + 1
+        sizes.push((each[i].1.len(), i))
+    }
+    sizes.sort()
+    var late = List<List<u8>>()
+    var late_bytes: usize = 0
+    for (size, i) in sizes {
+        if size <= 1 { continue }
+        total += size
+        if total <= SURE { continue }
+        let data = each[i].1.copy()
+        each[i].1 = [0u8]
+        late_bytes += size
+        if late.len() >= LATE_MOST or (late_bytes > LATE_BYTES and size <= SURE) { continue }
+        var at = Reader.new(each[i].0.copy())
+        let xz = i64(try at.u8())
+        let y = i64(try at.i16())
+        var w = Writer.new()
+        w.varint(ClientboundBlockEntityData.id(State.Play))
+        w.i64(((i64(x) * 16 + (xz >> 4)) & 67108863) << 38 | ((i64(z) * 16 + (xz & 15)) & 67108863) << 12 | (y & 4095))
+        w.raw(at.rest())
+        w.raw(data)
+        let one = w.into_bytes()
+        if one.len() <= SURE {
+            late.push(one)
+        } else {
+            var again = Reader.new(one.copy())
+            _ = try again.varint()
+            for p in try block_data(one, ClientboundBlockEntityData.id(State.Play), mut again) { late.push(p.copy()) }
+        }
+    }
+    head.count(n)
+    for (kind, data) in each {
+        head.raw(kind)
+        head.raw(data)
+    }
+    head.raw(light)
+    var out: List<List<u8>> = [head.into_bytes()]
+    out.extend(late)
+    return out
+}
+
+// `block_entity_data` with as much of its data as fits.
+fn block_data(packet: List<u8>, id: i32, r: mut Reader) -> List<List<u8>> ! DecodeError {
+    if packet.len() <= SURE { return [packet.copy()] }
+    var w = Writer.new()
+    w.varint(id)
+    w.i64(try r.i64())
+    w.varint(try r.varint())
+    let Tag.Compound(given) = try r.nbt(Accounter.unlimited()) else return []
+    let Tag.Compound(less) = lighter(Tag.Compound(given.copy()), 0) else return []
+    var fields = List<(usize, String)>()
+    for (k, v) in less {
+        var one = Writer.new()
+        one.nbt(v)
+        fields.push((one.len() + k.len() + 2, k.copy()))
+    }
+    fields.sort()
+    var data = less.copy()
+    var total: usize = 32
+    for (size, k) in fields {
+        total += size
+        if total > SURE { _ = data.remove(k) }
+    }
+    w.nbt(Tag.Compound(data))
+    return [w.into_bytes()]
+}
+
+// `t` with every stack's components over `DATA_PART_MOST` bytes left out.
+fn lighter(t: Tag, depth: i32) -> Tag {
+    if depth >= DEEPEST { return t.copy() }
+    match t {
+        Tag.List(l) => {
+            var out = List<Tag>()
+            for x in l { out.push(lighter(x, depth + 1)) }
+            return Tag.List(out)
+        },
+        Tag.Compound(m) => {
+            var out = JavaHashMap<String, Tag>()
+            for (k, v) in m {
+                if k == "components" {
+                    if let Tag.Compound(parts) = v {
+                        var kept = JavaHashMap<String, Tag>()
+                        for (name, part) in parts {
+                            var one = Writer.new()
+                            one.nbt(part)
+                            if one.len() <= DATA_PART_MOST { kept.insert(name.copy(), part.copy()) }
+                        }
+                        out.insert(k.copy(), Tag.Compound(kept))
+                        continue
+                    }
+                }
+                out.insert(k.copy(), lighter(v, depth + 1))
+            }
+            return Tag.Compound(out)
+        },
+        _ => return t.copy(),
+    }
+}
+
+// For a packet that shows text and does without it, how many VarInts are before the text.
+fn text_at(id: i32) -> i32? {
+    let play = State.Play
+    if id == ClientboundPlayerCombatKill.id(play) { return some(1) }
+    let shown = id == ClientboundSystemChat.id(play) or id == ClientboundSetActionBarText.id(play) or id == ClientboundSetTitleText.id(play) or id == ClientboundSetSubtitleText.id(play)
+    return if shown { some(0) } else { none }
+}
+
+// The packet with its text lighter, or none where that's still too much. A player's own death keeps its
+// packet, with no text, as the client shows its screen for it.
+fn less_text(packet: List<u8>, before: i32, r: mut Reader) -> List<List<u8>> ! DecodeError {
+    for _ in 0..before { _ = try r.varint() }
+    let at = r.position()
+    let text = lighter(try r.nbt(Accounter.unlimited()), 0)
+    let after = r.rest()
+    var w = Writer.new()
+    w.raw(packet[0..at])
+    w.nbt(text)
+    w.raw(after)
+    if w.len() <= SURE { return [w.into_bytes()] }
+    if before == 0 { return [] }
+    var bare = Writer.new()
+    bare.raw(packet[0..at])
+    bare.nbt(Tag.Str(String()))
+    bare.raw(after)
+    return [bare.into_bytes()]
+}
