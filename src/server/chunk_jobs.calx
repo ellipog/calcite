@@ -6250,8 +6250,11 @@ impl Task for ChunkWorker {
                 next_w = work.wait()
             }
             var w = next_w else return
-            // Looked at after the wait, so a fence or the end is taken only once what was sent
-            // ahead before it is done.
+            // One that ends looks at nothing more: a reload's fence no longer waits for it, so it could
+            // read with the registries from before. What was sent ahead has its mark in the queue, which
+            // a reader that stays comes to (CAL-3828).
+            if let Work.Retire = w { return }
+            // Looked at after the wait, so a fence is taken only once what was sent ahead before it is done.
             if let first_in = mut ahead {
                 if let first = first_in.next() {
                     put_off = some(w)
@@ -17726,8 +17729,8 @@ pub fn let_go_asks(context: own ChunkContext, sched: own Scheduler, how: LetGo, 
 
 /// Checks that the readers take a read the server's thread waits for before the chunk work asked for
 /// earlier (CAL-3270). With one reader it's the first thing done, and two do it once between them.
-/// One with nothing to do wakes for it, and it's done though another reader ends. A fence keeps the
-/// order: what was asked before it is done before a reader stops there, and what's asked while the
+/// One with nothing to do wakes for it, and where one ends, a reader that stays does it. A fence keeps
+/// the order: what was asked before it is done before a reader stops there, and what's asked while the
 /// readers are fenced waits its turn. Each read counts once. `region_dir` is an empty folder, so each
 /// chunk goes on to the generator, whose queue shows the order.
 pub fn check_waited_reads_go_first(region_dir: String, context: ChunkContext, waker: Waker) {
@@ -17815,8 +17818,8 @@ pub fn check_waited_reads_go_first(region_dir: String, context: ChunkContext, wa
     while step_io(mut io, mut asks, false) {}
     assert(io.workers_fenced == none and io.readers_out == 0, "the fence stayed, or {io.readers_out} reads count as out")
 
-    // One that takes its fence, or its end, with a read ahead still to do does the read first. Each
-    // is handed over without its mark, which would have it done before.
+    // One that takes its fence with a read ahead still to do does the read first. It's handed over
+    // without its mark, which would have it done before.
     release.send((Shared(context.copy()), installed.sender()))
     release.send((Shared(context.copy()), installed.sender()))
     let again = Receiver<bool>()
@@ -17830,12 +17833,16 @@ pub fn check_waited_reads_go_first(region_dir: String, context: ChunkContext, wa
     while step_io(mut io, mut asks, false) {}
     let last = order_made(mut gen)
     assert(last == "now 50" and io.workers_fenced == none, "before its fence the reader took them as {last}")
-    io.count_reader()
-    unmarked.send(Work.ProtoNow(ChunkPos { x: 52, z: 0 }, ChunkRead.Absent, reply.sender()))
+    // One told to end leaves what was sent ahead after that to the reader that stays (CAL-3828).
+    io.work.send(Work.Retire)
+    io.read_proto_now(ChunkPos { x: 52, z: 0 }, reply.sender())
     io.work.send(Work.Retire)
     unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }.join()
     let ended = order_made(mut gen)
-    assert(ended == "now 52", "before its end the reader took them as {ended}")
+    assert(ended.is_empty(), "a reader told to end still took {ended}")
+    unsafe { Thread.spawn(ahead_reader(given, work, ahead, asks, done, gen, waker)) }.join()
+    let stayed = order_made(mut gen)
+    assert(stayed == "now 52", "the reader that stayed took them as {stayed}")
     io.send_reader(Work.Read(ChunkPos { x: 0, z: 0 }, 0, [], ChunkRead.Absent, none))
     io.read_proto_now(ChunkPos { x: 51, z: 0 }, reply.sender())
     io.work.send(Work.Retire)
