@@ -59,7 +59,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 | 键 | 内容 |
 | --- | --- |
-| `dimension_type` | 维度类型的 ID，例如 `minecraft:overworld`。 |
+| `dimension_type` | 维度类型的 ID，例如 `minecraft:overworld` 或[插件自己的类型](registries.md#biomes-and-dimension-types)。 |
 | `generator` | 噪声设置的 ID，例如 `minecraft:overworld`。 |
 | `seed` | 一个 long。 |
 | `like` | 自 API 1.11 起，可代替上面三项。一个已加载世界的名称。新世界会按它的方式生成，但不会把种子告诉插件。 |
