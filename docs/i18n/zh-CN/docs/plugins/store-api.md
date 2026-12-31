@@ -76,7 +76,7 @@ curl -fsS "https://plugins.calcitemc.com/blobs/$sha.calcite" -o caledit.calcite
 echo "$sha  caledit.calcite" | sha256sum -c
 ```
 
-文件永远不会改变，请保存下来，不要重复下载。每次完整下载都会计入 `downloads`。`HEAD` 返回文件大小，不计入下载量。要在服务器上安装插件，请使用 [`/plugin install`](../guide/installing-plugins.md)，它还会检查签名。
+文件永远不会改变，请保存下来，不要重复下载。每次完整下载都会计入 `downloads`，但同一 IP 地址对同一版本的下载 30 天内只计一次。`HEAD` 返回文件大小，不计入下载量。要在服务器上安装插件，请使用 [`/plugin install`](../guide/installing-plugins.md)，它还会检查签名。
 
 ### 错误 {#errors}
 

@@ -54,8 +54,10 @@
 ///   proxy has it all;
 /// - limit the connections and requests from one address, to `GET /api/v1/sign-in` and `/blobs/`
 ///   above all, since those need no account;
-/// - not cache `/blobs/` in a shared cache: each blob served whole counts as a download, and a
+/// - not cache `/blobs/` in a shared cache: a blob served whole counts as a download, and a
 ///   cache would hide them. Its answers say `private`, so a cache that follows them doesn't;
+/// - end `X-Forwarded-For` with the address its client connected from, as Caddy does, since a
+///   release's downloads count once per client (`directory.routes.downloader`);
 /// - serve the media host at its own host name, take no body there, and cache `/media/` as its
 ///   answers say: a year for an image, a minute for a 404, and never a `/preview/` address. A
 ///   takedown or revoke doesn't reach an image a cache keeps: purge its `/media/` address.
@@ -80,7 +82,7 @@ import directory.public_blobs.{PublicBlobs}
 import directory.admin_mcp
 import directory.mcp
 import directory.remote_blobs.{Credentials, RemoteBlobs}
-import directory.routes.{FIND_BYTES_MAX, FOUND_MAX, FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, credit_login, decision_in, details_json, document, empty_profile, event_in, featured_refusal, field_refusal, focus_in, forced_in, forum_answer, forum_query, found_json, handover_page_of, handovers_json, held_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, release_json, repositories_in, review_json, route, search_of, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
+import directory.routes.{Document, FIND_BYTES_MAX, FOUND_MAX, FORM_TOKEN_HEADER, LONG_BODY_MAX, PROJECT_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, account_json, activity_days, activity_json, answer, asking_for_all, bearer, blob, blob_head, blob_headers, body_json, body_problem, credit_login, decision_in, details_json, downloader, empty_profile, event_in, featured_refusal, field_refusal, focus_in, forced_in, forum_answer, forum_query, found_json, handover_page_of, handovers_json, held_json, hook_in, listed_json, locale_of, long_body_json, media_array, media_decision_in, media_json, media_page_of, mine_json, named, order_in, over_limit, owner_in, page_of, path_of, profile_in, reason_in, refusal, refused_upload, release_json, repositories_in, review_json, route, search_of, same_site, seen_in, too_busy, taken_out_json, upload_json, view_source, wrapped}
 import directory.sessions.{AdminKey, CreatorKey, SESSION_SECONDS, SIGN_IN_SECONDS, ServiceDb, Session, SweepClock, cookie, set_cookie}
 import directory.settings.{Account, Backend, CiSettings, ForumMode, MediaSettings, Settings, read_credentials, read_settings}
 import directory.sign_timer.{CHANGE_RETRY_SECONDS, SignTimer}
@@ -352,8 +354,9 @@ fn studio_answer(key: str, value: own McpResult, loc: Locale) -> Response {
 // What the loop asks the store thread, each with its ticket but `Sign` and `Stop`. The times
 // are the loop's clock, read when the request came.
 enum StoreAsk {
-    // The published blob under this digest, or only its metadata, for `HEAD`.
-    Download(u64, String, i64)
+    // The published blob under this digest, for this client, as `downloader` names it, or only its
+    // metadata, for `HEAD`.
+    Download(u64, String, String, i64)
     Head(u64, String)
     // An inspected upload, its bytes, the publisher it's from, the CI run it came from if it
     // did, and the uploader's language, and whether an admin verified the uploader, whose
@@ -484,8 +487,8 @@ enum StoreAnswer {
     Found(u64, List<(Listed, Creator?)>, bool)
     // The plugin ID's hand-over records, or none when no one owns it.
     Handovers(u64, HandoverPage?)
-    // A new index: its text, and when it was issued and expires.
-    Index(String, i64, i64, i64?)
+    // A new index, which the store's thread has compressed, and when it was issued and expires.
+    Index(Document, i64, i64, i64?)
     // Signing an index failed: why, in English, for the operator's log.
     Unsigned(String)
     // Something the webhooks are sent happened: sent before the answer to the ask that did it.
@@ -846,17 +849,17 @@ fn signed_index(store: DirectoryStore, signer: OnlineKey, now: i64, lifetime: i6
     }
     let Json.Int(issued) = doc.get(String("issued")) ?? Json.Null else return StoreAnswer.Unsigned(String("the index the store signed has no issue time"))
     let Json.Int(expires) = doc.get(String("expires")) ?? Json.Null else return StoreAnswer.Unsigned(String("the index the store signed has no expiry"))
-    return StoreAnswer.Index(text, issued, expires, reset)
+    return StoreAnswer.Index(Document.new(text.to_bytes()), issued, expires, reset)
 }
 
 // What the store answers `ask`, which isn't `Stop`: after a publish or revoke that changed what
 // the index lists, a new index first, so the loop serves it before it answers.
 fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own StoreAsk, resigned: mut bool, fetches: mut ImageFetches?) -> List<StoreAnswer> {
     return match ask {
-        StoreAsk.Download(t, digest, now) => match store.download(digest) {
+        StoreAsk.Download(t, digest, client, now) => match store.download(digest) {
             ok(some(d)) => {
                 // A count that fails doesn't keep the bytes from the client.
-                if let err(_) = store.count_download(d.release.copy(), now) {}
+                if let err(_) = store.count_download(d.release.copy(), client, now) {}
                 // Its bytes were checked just now, so they're served from their file, and aren't
                 // held for as long as a client takes to read them.
                 let from = match store.blob_file(digest) {
@@ -1860,7 +1863,7 @@ struct Loop {
     waker: Waker
     db: ServiceDb
     sign_in: SignIn
-    keys_json: List<u8>
+    keys_json: Document
     // The sign-in redirect's path, and whether cookies need HTTPS.
     callback: String
     secure: bool
@@ -1885,7 +1888,7 @@ struct Loop {
     tickets: u64 = 0
     // The index served, or none before one is signed, when it was issued, and when the loop asks
     // for the next one.
-    index: List<u8>? = none
+    index: Document? = none
     index_issued: i64 = 0
     timer: SignTimer
     // The latest time the database was swept at. A CI token is checked at no earlier time, so a
@@ -2028,7 +2031,7 @@ impl Loop {
             db: db,
             sweep_clock: SweepClock.new(swept_max),
             sign_in: sign_in,
-            keys_json: keys_json,
+            keys_json: Document.new(keys_json),
             ring: KeyRing.new(),
             key_fetch: none,
             inspected: inspected,
@@ -2559,22 +2562,22 @@ impl Loop {
             Route.Unknown => self.send(at, refusal(404, "not_found", directory_not_found(loc))),
             Route.WrongMethod(allowed) => self.send(at, refusal(405, "wrong_method", directory_wrong_method(loc, String(allowed))).with_header(String("Allow"), String(allowed))),
             Route.Keys => {
-                let keys = document(self.keys_json.copy())
+                let keys = self.keys_json.answer(at.req.header(String("Accept-Encoding")))
                 self.send(at, keys)
             },
             Route.IndexDoc => {
-                if let text = self.index.copy() {
-                    self.send(at, document(text))
-                } else {
+                let index = self.index?.answer(at.req.header(String("Accept-Encoding"))) else {
                     self.unavailable(at)
+                    return
                 }
+                self.send(at, index)
             },
             Route.Blob(digest) => {
                 let t = self.ticket()
                 if at.req.method == "HEAD" {
                     self.store_asks.send(StoreAsk.Head(t, digest))
                 } else {
-                    self.store_asks.send(StoreAsk.Download(t, digest, now))
+                    self.store_asks.send(StoreAsk.Download(t, digest, downloader(at.req.headers, at.req.client), now))
                 }
                 self.park(t, at, Then.Blob)
             },
@@ -4197,9 +4200,9 @@ impl Loop {
     // the timer says when to ask for the next.
     fn signed(mut self, a: own StoreAnswer, now: i64) {
         match a {
-            StoreAnswer.Index(text, issued, expires, reset) => {
+            StoreAnswer.Index(index, issued, expires, reset) => {
                 if let was = reset { eprintln(directory_log_index_reset(self.log, was, issued)) }
-                self.index = some(text.to_bytes())
+                self.index = some(index)
                 self.index_issued = issued
                 self.timer.signed(now, issued, expires)
             },
