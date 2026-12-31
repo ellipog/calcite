@@ -5217,3 +5217,19 @@ En spelares borste är på väg att frilägga föremålet i misstänksam sand el
 | `state` | `u32` | nej | Det körande blocktillståndets ID som det har nu. |
 | `item` | `item` | ja | Det som faller. Med en tom stapel faller inget. |
 | `item_data` | `nbt` | ja | Det ett plugin har gett föremålsentiteten som faller. Det slås ihop med föremålet när det spawnar, som `nbt` i `item_drop`, och föremålet får dess `UUID`. Saknas tills ett plugin sätter det. Valfritt. |
+
+## mob_pickup
+
+En mob är på väg att plocka upp en föremålsentitet. Den har fortfarande det den hade, och föremålet ligger där helt. Avbryts det ligger föremålet kvar, och moben försöker igen nästa tick så länge det är inom räckhåll, med den här händelsen varje gång. Den kommer inte medan spelregeln `mob_griefing` är av, eftersom mobbar då inte plockar upp något.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 758 | 1.900 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `mob` | [`handle:entity`](README.md#handles) | nej | Moben. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Föremålsentiteten. |
+| `item` | `item` | nej | Dess stapel. |
+| `remaining` | `i32` | nej | Hur många av dem som ligger kvar. |
+| `takes` | `bool` | ja | Om moben tar det av sig själv. Falskt för något den skulle låta ligga, till exempel ett sämre svärd än sitt eget eller det en panda inte äter. Händelsen kommer varje tick för sådant också, och moben tar föremålet om du sätter det till sant. |

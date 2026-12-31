@@ -2347,6 +2347,15 @@ const NO_WANDER: u8 = 1
 const NO_SWIM: u8 = 2
 const NO_CHASE: u8 = 4
 
+/// An item in a mob's reach that plugins are to be asked of (CAL-2839): its ID, its stack, how many of it the mob keeps, and whether it takes it by
+/// itself. What it would leave, as a panda what it doesn't eat, it takes only where a plugin lets it.
+pub struct LootAsk {
+    pub item: i32
+    pub stack: Tag
+    pub takes: i32
+    pub would: bool = true
+}
+
 /// A mob's change of target that plugins are to be asked of: whom it had, whom it would have, and why.
 pub struct TargetAsk {
     pub was: i32?
@@ -33031,7 +33040,7 @@ impl Mob {
     /// banner, where its wave in an active raid has no leader, worn as its leader, whole; else, a
     /// pillager's only of banners, `Pillager.pickUpItem`, equipped where it may be,
     /// `Mob.pickUpItem`.
-    pub fn raider_pick_up<W: Wearing>(mut self, stack: Tag, lf: LivingFacts, items: W, sounds: mut List<EntitySound>) -> i32? {
+    pub fn raider_pick_up<W: Wearing>(mut self, stack: Tag, lf: LivingFacts, items: W, sounds: mut List<EntitySound>, told: bool = false) -> i32? {
         if self.takes_banner_whole(stack.copy()) {
             self.raider_takes_banner(items, stack.copy(), mut sounds)
             return some(count_of(some(stack.copy())))
@@ -33039,7 +33048,7 @@ impl Mob {
         if self.species == PILLAGER and not held_name(some(stack.copy())).ends_with("_banner") {
             return none
         }
-        let equipped = self.equip_if_possible(lf, items, stack, mut sounds) else return none
+        let equipped = self.equip_if_possible(lf, items, stack, mut sounds, told) else return none
         return some(count_of(some(equipped)))
     }
 
@@ -37538,13 +37547,14 @@ impl Mob {
 
     /// Whether a panda takes up the item of `stack`, `Panda.pickUpItem` (CAL-201): holding
     /// nothing, food from the ground; held whole, heard as `dolphin_pick_up` hears it
-    /// (CAL-1156), sure to drop.
-    pub fn panda_pick_up<W: Wearing>(mut self, lf: LivingFacts, items: W, stack: Tag, sounds: mut List<EntitySound>) -> bool {
-        if self.living.equipment[0] != none or not panda_eats(lf, held_name(some(stack.copy()))) {
+    /// (CAL-1156), sure to drop. Where it's `told` to, it takes what it doesn't eat as well, in place of what it holds, which is gone (D3133).
+    pub fn panda_pick_up<W: Wearing>(mut self, lf: LivingFacts, items: W, stack: Tag, sounds: mut List<EntitySound>, told: bool = false) -> bool {
+        let old = self.living.equipment[0].copy()
+        if not told and (old != none or not panda_eats(lf, held_name(some(stack.copy())))) {
             return false
         }
         self.replace_equipment(0, some(stack.copy()))
-        self.equip_heard(items, 0, none, some(stack.copy()), mut sounds)
+        self.equip_heard(items, 0, old, some(stack.copy()), mut sounds)
         self.guarantee_drop(0)
         return true
     }
@@ -47744,22 +47754,11 @@ impl Mob {
     /// picking up loot asks `wants_to_pick_up`, which holds a zombie's and a wither skeleton's
     /// `canHoldItem`, and a piglin's and a raider's are `Mob`'s, which holds anything; a fox, a
     /// dolphin and a sulfur cube pick up their own way (CAL-708).
-    pub fn equip_if_possible<W: Wearing>(mut self, lf: LivingFacts, items: W, stack: Tag, sounds: mut List<EntitySound>) -> Tag? {
-        var slot = self.slot_for(items, stack.copy())
-        if not self.equippable_in(items, stack.copy(), slot) {
-            return none
-        }
-        var current = self.living.equipment[slot].copy()
-        var replace = self.can_replace(lf, items, stack.copy(), current.copy(), slot)
-        if slot >= 2 and slot <= 6 and not replace {
-            slot = 0
-            current = self.living.equipment[0].copy()
-            replace = current == none
-        }
-        if not replace {
-            return none
-        }
-        if let old = current {
+    /// Where it's `told` to, it takes what it would leave as well, over what it has there (D3133).
+    pub fn equip_if_possible<W: Wearing>(mut self, lf: LivingFacts, items: W, stack: Tag, sounds: mut List<EntitySound>, told: bool = false) -> Tag? {
+        let free = self.slot_to_fill(lf, items, stack.copy())
+        let slot = (if free == none and told { self.slot_told(items, stack.copy()) } else { free }) else return none
+        if let old = self.living.equipment[slot].copy() {
             let drawn = self.living.body.random.next_float() - 0.1f32
             if (if drawn > 0.0f32 { drawn } else { 0.0f32 }) < self.drop_chance(slot) {
                 let spilled = Spilled { x: self.living.body.x, y: self.living.body.y, z: self.living.body.z, stack: old }
@@ -47771,6 +47770,45 @@ impl Mob {
         self.guarantee_drop(slot)
         self.persistence_required = true
         return some(equipped)
+    }
+
+    // Where `equip_if_possible` puts `stack`, or none where it leaves it.
+    fn slot_to_fill<W: Wearing>(self, lf: LivingFacts, items: W, stack: Tag) -> usize? {
+        let slot = self.slot_for(items, stack.copy())
+        if not self.equippable_in(items, stack.copy(), slot) { return none }
+        if self.can_replace(lf, items, stack.copy(), self.living.equipment[slot].copy(), slot) { return some(slot) }
+        return if slot >= 2 and slot <= 6 and self.living.equipment[0] == none { some(0) } else { none }
+    }
+
+    // Where it puts `stack` though it would leave it, as a plugin lets it take it: the slot it goes in, but armor that isn't better than what it wears
+    // in its main hand, where `slot_to_fill` looks last too.
+    fn slot_told<W: Wearing>(self, items: W, stack: Tag) -> usize? {
+        let slot = self.slot_for(items, stack.copy())
+        if not self.equippable_in(items, stack, slot) { return none }
+        return some(if slot >= 2 and slot <= 6 { 0 } else { slot })
+    }
+
+    /// How many of `stack`, which it wants, it keeps as it picks it up, and whether it takes it by itself, or none where nobody is asked. Of what a
+    /// panda doesn't eat and what's no better than what another mob has, plugins are asked too, as on Paper 26.4.1 (rounds 184 and 188). A fox keeps
+    /// one, and the others fall again. It's what `loot_item` does, without doing it (CAL-2839).
+    pub fn would_take<W: Wearing>(self, lf: LivingFacts, f: Facts, items: W, stack: Tag) -> (i32, bool)? {
+        let count = count_of(some(stack.copy()))
+        if self.species == SULFUR_CUBE { return if self.sulfur.pickup_timer > 0 { none } else { some((1, true)) } }
+        if self.species == FOX { return some((1, true)) }
+        if self.species == PANDA { return some((count, self.living.equipment[0] == none and panda_eats(lf, held_name(some(stack.copy()))))) }
+        if self.species == DOLPHIN { return if self.living.equipment[0] == none { some((count, true)) } else { none } }
+        if self.species == PIGLIN { return some((if held_name(some(stack.copy())) == "minecraft:gold_nugget" { count } else { 1 }, true)) }
+        if self.carries_inventory() {
+            var slots = if self.inventory_read { self.inventory.copy() } else { self.inventory_slots(f) }
+            let taken = count - count_of(add_to(mut slots, stack, f))
+            return if taken > 0 { some((taken, true)) } else { none }
+        }
+        if raider_kind(self.species) {
+            if self.takes_banner_whole(stack.copy()) { return some((count, true)) }
+            if self.species == PILLAGER and not held_name(some(stack.copy())).ends_with("_banner") { return none }
+        }
+        if let slot = self.slot_to_fill(lf, items, stack.copy()) { return some((if slot >= 2 { 1 } else { count }, true)) }
+        return if self.slot_told(items, stack) == none { none } else { some((count, false)) }
     }
 
     // The slot `stack` goes in, `getEquipmentSlotForItem`: its equippable's where it may use that

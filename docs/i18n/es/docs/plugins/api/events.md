@@ -5217,3 +5217,19 @@ El pincel de un jugador está a punto de sacar a la luz el objeto que hay en are
 | `state` | `u32` | no | El ID de estado de bloque en ejecución que tiene ahora. |
 | `item` | `item` | sí | Lo que cae. Con una pila vacía no cae nada. |
 | `item_data` | `nbt` | sí | Lo que un plugin dio a la entidad de objeto que cae. Se combina con el objeto cuando aparece, como `nbt` de `item_drop`, y el objeto recibe su `UUID`. Falta hasta que un plugin lo establece. Opcional. |
+
+## mob_pickup
+
+Una criatura está a punto de recoger una entidad de objeto. Todavía tiene lo que tenía y el objeto sigue entero en el suelo. Al cancelarlo, el objeto se queda y la criatura lo intenta de nuevo en el siguiente tick mientras esté a su alcance, cada vez con este evento. No llega mientras la regla de juego `mob_griefing` está desactivada, porque entonces las criaturas no recogen nada.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 758 | 1.900 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `mob` | [`handle:entity`](README.md#handles) | no | La criatura. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad de objeto. |
+| `item` | `item` | no | Su pila. |
+| `remaining` | `i32` | no | Cuántos se quedan en el suelo. |
+| `takes` | `bool` | sí | Si la criatura lo recoge por sí misma. Es falso para algo que dejaría, como una espada peor que la suya o lo que un panda no come. El evento también llega en cada tick para eso, y la criatura recoge el objeto si lo pones en verdadero. |

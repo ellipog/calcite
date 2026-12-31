@@ -642,7 +642,7 @@ import world.made_goals.{made_goal}
 import world.goal_names.{debug_goals, edit_name}
 import world.goals.{Bred, GoalSelector, GoalTable, Grazed, HeldGoal, PluginGoal, sees as line_of_sight}
 import world.mob.{GOAL_PHASE_START, GoalAnswer, GoalCalls, takes_orders, follows_paths, MobAct, data_of, dye_name}
-import world.mob.{TARGET_ATTACKED_IT, TARGET_ATTACKED_KIN, TARGET_ATTACKED_OWNER, TARGET_CLOSEST, TARGET_COLLIDED, TARGET_OF_OWNER, TARGET_OF_VILLAGE, TARGET_REINFORCED, TARGET_TEMPTED, TargetAsk}
+import world.mob.{LootAsk, TARGET_ATTACKED_IT, TARGET_ATTACKED_KIN, TARGET_ATTACKED_OWNER, TARGET_CLOSEST, TARGET_COLLIDED, TARGET_OF_OWNER, TARGET_OF_VILLAGE, TARGET_REINFORCED, TARGET_TEMPTED, TargetAsk}
 import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_offers, table_picks}
 import world.anvil.{Anvil, anvil_result, remove_component_named, repairs, valid_name}
 import world.enchanting_table.{Offers}
@@ -678,7 +678,7 @@ import world.guards.{BLOCKS, ENTITIES, GuardBox, GuardMessage, GuardSet, Guards,
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER, What, WhichBoxes}
 import plugin.abi_v1.{EVENT_CREEPER_CHARGE, EVENT_CUSTOM_CLICK, EVENT_ENTITY_CHANGE_BLOCK, EVENT_ENTITY_COMBUST, EVENT_ENTITY_INTERACT, EVENT_ENTITY_KNOCKBACK, EVENT_ENTITY_LEASH, EVENT_ENTITY_MOUNT}
 import plugin.abi_v1.{EVENT_ARMOR_STAND_DEATH, EVENT_ENTITY_BREED, EVENT_HANGING_BREAK, EVENT_ITEM_DESPAWN, EVENT_ITEM_SPILL, EVENT_OBJECT_DAMAGE, EVENT_PLAYER_TOTEM, EVENT_POTION_SPLASH, EVENT_SLIME_PIECES, EVENT_SLIME_SPLIT, EVENT_STAND_SWAP, EVENT_VEHICLE_DAMAGE}
-import plugin.abi_v1.{EVENT_ENTITY_SHEAR, EVENT_ENTITY_SHOOT, EVENT_ENTITY_COMING, EVENT_ENTITY_TAME, EVENT_MOB_TARGET, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS, EVENT_DISPENSER_SHEAR}
+import plugin.abi_v1.{EVENT_ENTITY_SHEAR, EVENT_MOB_PICKUP, EVENT_ENTITY_SHOOT, EVENT_ENTITY_COMING, EVENT_ENTITY_TAME, EVENT_MOB_TARGET, EVENT_EXPLOSION, EVENT_EXPLOSION_BLOCKS, EVENT_DISPENSER_SHEAR}
 import plugin.abi_v1.{EVENT_PLAYER_BED, EVENT_PLAYER_FISH, EVENT_PLAYER_FOOD, EVENT_PLAYER_HIDE, EVENT_PLAYER_TOGGLE}
 import plugin.abi_v1.{EVENT_ARROW_PICKUP, EVENT_CLOUD_APPLY, EVENT_ENTITY_ADD, EVENT_ENTITY_AIR, EVENT_ENTITY_MOVED, EVENT_ENTITY_LEFT, EVENT_ITEM_MERGE, EVENT_MERCHANT_OFFER, EVENT_ORB_PICKUP}
 import plugin.abi_v1.{EVENT_ENTITY_ACT, EVENT_ENTITY_GO, EVENT_ENTITY_TRACK, EVENT_EQUIPMENT_CHANGE, EVENT_MOB_MOVE, EVENT_PIGLIN_BARTER, EVENT_PLAYER_EFFECT_END, EVENT_PLAYER_EFFECT_EXPIRE, EVENT_PLAYER_EFFECT_GIVE, EVENT_PLAYER_EXHAUSTION, EVENT_PLAYER_INPUT, EVENT_PLAYER_LUNGE, EVENT_PLAYER_SPAWN_SET, EVENT_PLAYER_STATISTIC, EVENT_PLAYER_TRADE, EVENT_PLAYER_USE_UNKNOWN, EVENT_PORTAL_TOUCH, EVENT_SIGN_WRITTEN, EVENT_VEHICLE_MEET, EVENT_VEHICLE_MOVE, EVENT_VEHICLE_TICK, EVENT_XP_BOTTLE}
@@ -60324,6 +60324,22 @@ impl Network {
         self.tick_callbacks = frame
     }
 
+    // The same for what's queued for the entities `of`, by their handles, as what a plugin does to one goes before what the game does with it next.
+    fn settle_entities(mut self, d: usize, of: List<u64>) {
+        if self.dry != none or not self.levels[d].queue.waiting() { return }
+        var later = List<LateOrder>()
+        while let q = self.levels[d].queue.pop() {
+            let now = if let LevelEntry.Entity(order) = q.entry { of.contains(order.target) and not order.after } else { false }
+            if not now {
+                later.push(q)
+                continue
+            }
+            let LevelEntry.Entity(order) = q.entry else continue
+            self.plugin_entity_order(d, order)
+        }
+        self.levels[d].queue.put_back(mut later)
+    }
+
     fn any_heard(self, events: List<u32>) -> bool {
         return events.any(|e| self.plugins_listen(e))
     }
@@ -83767,6 +83783,7 @@ impl Network {
             es.list.watches_hook_progress = self.dry == none and self.plugins_listen(EVENT_FISHING_HOOK_PROGRESS)
             es.list.asks_trips = self.dry == none and (self.plugins_listen(EVENT_PORTAL_USE) or self.plugins_listen(EVENT_PORTAL_EXIT))
             es.list.asks_targets = self.dry == none and self.plugins_listen(EVENT_MOB_TARGET)
+            es.list.asks_loot = self.dry == none and self.plugins_listen(EVENT_MOB_PICKUP)
             es.list.asks_fishing = self.dry == none and self.plugins_listen(EVENT_PLAYER_FISH)
             es.list.asks_burns = self.dry == none and self.plugins_listen(EVENT_ENTITY_COMBUST)
             es.list.asks_hurts = self.dry == none and self.plugins_listen(EVENT_OBJECT_DAMAGE)
@@ -86657,7 +86674,7 @@ impl Network {
     @inline
     fn show_one(mut self, es: own LevelEntities, d: usize, id: i32, what: Shown) -> LevelEntities {
         match what {
-            Shown.FallingHurt(_) | Shown.Swung(_) | Shown.Hurts(_) | Shown.Burns(_) | Shown.Targets | Shown.Follows(_) | Shown.Bites(_) | Shown.Acts | Shown.Attack(_) | Shown.Tongued(_) | Shown.Eaten(_) | Shown.Charge(_) | Shown.Contact(_) | Shown.HeartHurt(_) | Shown.Darkness(_) | Shown.SonicBoom(_) | Shown.Ram(_) | Shown.Stabbed(_) | Shown.Sting(_) | Shown.CubeHit(_) | Shown.Beamed(_) | Shown.Fatigue(_) | Shown.Breath(_) | Shown.Blinded(_) | Shown.Beaten(_) | Shown.Fanged(_) | Shown.Fangs(_) | Shown.Roared | Shown.Ravaged(_) | Shown.Damaged(_) => return self.show_fight(es, d, id, what),
+            Shown.FallingHurt(_) | Shown.Swung(_) | Shown.Hurts(_) | Shown.Burns(_) | Shown.Targets | Shown.Loots | Shown.Follows(_) | Shown.Bites(_) | Shown.Acts | Shown.Attack(_) | Shown.Tongued(_) | Shown.Eaten(_) | Shown.Charge(_) | Shown.Contact(_) | Shown.HeartHurt(_) | Shown.Darkness(_) | Shown.SonicBoom(_) | Shown.Ram(_) | Shown.Stabbed(_) | Shown.Sting(_) | Shown.CubeHit(_) | Shown.Beamed(_) | Shown.Fatigue(_) | Shown.Breath(_) | Shown.Blinded(_) | Shown.Beaten(_) | Shown.Fanged(_) | Shown.Fangs(_) | Shown.Roared | Shown.Ravaged(_) | Shown.Damaged(_) => return self.show_fight(es, d, id, what),
             Shown.Shot(_, _) | Shown.FireballShot(_) | Shown.HitAsk(_, _) | Shown.LiquidEntry(_, _) | Shown.HookState(_, _) | Shown.HookProgress(_, _) | Shown.Struck(_) | Shown.Splashed(_) | Shown.Pearled(_) | Shown.Snowballed(_) | Shown.Egged(_) | Shown.Bottled(_) | Shown.Burst(_) | Shown.Boosted(_) | Shown.SpitHit(_) | Shown.Fireballed(_) | Shown.Dosed(_) | Shown.Kindled(_) | Shown.Blew(_) | Shown.Fired(_) | Shown.CrossbowShot(_) | Shown.Hurled(_) | Shown.FireballFired(_) | Shown.Firework(_) | Shown.Spat(_) | Shown.Redirected(_) => return self.show_shot(es, d, id, what),
             Shown.Exploded(_) | Shown.Blasted(_) | Shown.Removed(_) | Shown.Breathed(_) | Shown.Quenched(_) | Shown.DragonSeen(_) | Shown.DragonKilled | Shown.Supported(_) | Shown.Grace(_) | Shown.BarProgress(_) | Shown.Died(_) | Shown.StandBroken(_) | Shown.Survived(_) | Shown.Spilled(_) | Shown.Murdered(_) | Shown.Raided(_) | Shown.RaidRecruit(_) | Shown.RaidHurt(_) | Shown.RaidJoin(_) | Shown.RaidLeader(_) | Shown.Omen(_) | Shown.Check | Shown.Shattered(_) | Shown.Split(_) | Shown.Infested(_) | Shown.Reinforce(_) => return self.show_death(es, d, id, what),
             Shown.Leashed(_) | Shown.KnotLeft(_) | Shown.PushBroken(_) | Shown.Knotted(_) | Shown.Tamed(_) | Shown.Shouldered(_) | Shown.ThrewPlayer | Shown.PlayersOff | Shown.PlayerOff(_) | Shown.CartSpawner | Shown.CartCommand | Shown.CartPull(_) | Shown.Mount(_) | Shown.Boarded(_) | Shown.Dismount(_) | Shown.DismountInPlace(_) | Shown.Outgrown(_) | Shown.Ejected | Shown.Unride(_) | Shown.Travel(_) | Shown.Gateway(_) | Shown.OwnerInside(_) | Shown.Moved(_) | Shown.Jumped(_) | Shown.PeekPush(_) => return self.show_ride(es, d, id, what),
@@ -86677,6 +86694,7 @@ impl Network {
             Shown.Hurts((kind, amount, lava)) => return self.shown_hurts(es, d, id, kind, amount, lava),
             Shown.Burns(shown) => return self.shown_burns(es, d, id, shown),
             Shown.Targets => return self.shown_targets(es, d, id),
+            Shown.Loots => return self.shown_loots(es, d, id),
             Shown.Follows(whom) => return self.shown_follows(es, d, id, whom),
             Shown.Bites(how) => return self.shown_bites(es, d, id, how),
             Shown.Acts => return self.shown_acts(es, d, id),
@@ -86736,7 +86754,7 @@ impl Network {
             Shown.FireballFired(shot) => return self.shown_fireball_fired(es, d, shot),
             Shown.Redirected(shown) => return self.shown_redirected(es, d, shown),
             Shown.Firework(shown) => return self.shown_firework(es, d, shown),
-            Shown.Spat(t) => return self.shown_spat(es, d, t),
+            Shown.Spat(t) => return self.shown_spat(es, d, id, t),
             _ => panic("show_shot was given what another group shows"),
         }
     }
@@ -86782,7 +86800,7 @@ impl Network {
             Shown.Died(death) => return self.shown_died(es, d, id, death.value),
             Shown.StandBroken(b) => return self.shown_stand_broken(es, d, b),
             Shown.Spilled(s) => return self.shown_spilled(es, d, id, s),
-            Shown.Survived(s) => return self.shown_survived(es, d, s),
+            Shown.Survived(s) => return self.shown_survived(es, d, id, s),
             _ => panic("show_death was given what another group shows"),
         }
     }
@@ -88526,6 +88544,70 @@ impl Network {
             self.put_entities(d, all)
         }
         return self.take_entities(d)
+    }
+
+    // `show_one`'s `Shown.Loots` (D3133): plugins are asked of each item in the reach of the mob `id` that it would pick up, in turn, and it takes
+    // those they let it, before the next entity ticks. Whatever it did with the one before counts for the next. The others it wants again next tick.
+    fn shown_loots(mut self, es: own LevelEntities, d: usize, id: i32) -> LevelEntities {
+        self.send_level_events(d)
+        var all = es
+        let shared = self.levels[d].shared_env() else return all
+        var asks = List<LootAsk>()
+        if let lf = self.living_facts.take() {
+            if let items = self.items.take() {
+                asks = all.list.loot_asks(id, lf, shared.value.facts, items)
+                self.items = some(items)
+            }
+            self.living_facts = some(lf)
+        }
+        for ask in asks {
+            self.put_entities(d, all)
+            let is_let = self.pickup_let(d, id, ask)
+            all = self.take_entities(d)
+            let told = is_let else continue
+            var sounds = List<EntitySound>()
+            if let lf = self.living_facts.take() {
+                if let items = self.items.take() {
+                    all.list.loot_let(id, ask.item, told, lf, shared.value.facts, items, mut sounds)
+                    self.items = some(items)
+                }
+                self.living_facts = some(lf)
+            }
+            let by = all.list.shown_by.copy()
+            let after = all.list.shown_after.copy()
+            let shown = all.list.take_shown()
+            var k = 0usize
+            for i in 0..shown.len() {
+                k = self.play_until(d, sounds, k, after[i])
+                all = self.show(all, d, by[i], shown[i])
+            }
+            _ = self.play_until(d, sounds, k, sounds.len())
+            self.send_level_events(d)
+        }
+        return all
+    }
+
+    // Plugins' `mob_pickup` for the mob `id` of the level `d` and the item of `ask`: none where it leaves it, or else whether they told it to take
+    // what it would have left.
+    fn pickup_let(mut self, d: usize, id: i32, ask: LootAsk) -> bool? {
+        let untold: bool? = if ask.would { some(false) } else { none }
+        if not self.plugins_listen(EVENT_MOB_PICKUP) { return untold }
+        let (x, z) = self.mob_column(d, id) else return none
+        // One that a handler took away as it was asked of the one before.
+        if self.mob_column(d, ask.item) == none { return none }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("mob"), Tag.Long(i64.wrap(mob_handle(id))))
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(ask.item))))
+        fields.insert(String("item"), ask.stack.copy())
+        fields.insert(String("remaining"), Tag.Int(count_of(ask.stack) - ask.takes))
+        fields.insert(String("takes"), Tag.Byte(if ask.would { 1i8 } else { 0i8 }))
+        let outcome = self.located_region_event(d, EVENT_MOB_PICKUP, fields, x, z, none, 0, [(x >> 4, z >> 4)])
+        // One that a handler took away can't be picked up any more, and one it made something else is that.
+        self.settle_entities(d, [mob_handle(ask.item), mob_handle(id)])
+        if outcome.cancelled { return none }
+        if not outcome.changed("takes") { return untold }
+        let is_told = if let Tag.Byte(b) = outcome.field("takes") ?? Tag.End { b != 0i8 } else { false }
+        return if is_told { some(not ask.would) } else { none }
     }
 
     // `show_one`'s `Shown.Follows` (CAL-2839): plugins are asked whether the orb `id`, which followed the first player of
@@ -90724,20 +90806,23 @@ impl Network {
 
     // `show_one`'s `Shown.Survived`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_survived(mut self, es: own LevelEntities, d: usize, s: Spilled) -> LevelEntities {
+    fn shown_survived(mut self, es: own LevelEntities, d: usize, id: i32, s: Spilled) -> LevelEntities {
         // An eye of ender's stack, as it survives (D599): an item made as `new
-        // ItemEntity(level, x, y, z, stack)` makes one, with no pickup delay.
+        // ItemEntity(level, x, y, z, stack)` makes one, with no pickup delay. A fox's, of which it kept one, it dropped (D3133).
+        let is_mobs = es.list.is_mob(id)
         self.send_level_events(d)
         self.put_entities(d, es)
         let made = self.take_entity_id()
         let seed = self.entity_seed(made)
+        self.dropped_by = if is_mobs and self.plugins_listen(EVENT_ENTITY_COMING) { id } else { -1 }
         self.add_item(d, ItemEntity.new(made, seed, s.x, s.y, s.z, s.stack.copy()), none)
+        self.dropped_by = -1
         return self.take_entities(d)
     }
 
     // `show_one`'s `Shown.Spat`, in a function of its own, so its locals aren't in a debug
     // build's frame of `show_one`, which every shown effect goes through (CAL-1375).
-    fn shown_spat(mut self, es: own LevelEntities, d: usize, t: Tossed) -> LevelEntities {
+    fn shown_spat(mut self, es: own LevelEntities, d: usize, id: i32, t: Tossed) -> LevelEntities {
         // What a fox spat out (CAL-201): an item made as `new ItemEntity` makes one, picked
         // up no sooner than 40 ticks on, its thrower the fox, `Fox.spitOutItem`.
         self.send_level_events(d)
@@ -90747,7 +90832,9 @@ impl Network {
         var e = ItemEntity.new(made, seed, t.x, t.y, t.z, t.stack.copy())
         e.pickup_delay = 40
         e.thrower = some(t.thrower)
+        self.dropped_by = if self.plugins_listen(EVENT_ENTITY_COMING) { id } else { -1 }
         self.add_item(d, e, none)
+        self.dropped_by = -1
         return self.take_entities(d)
     }
 

@@ -1,0 +1,291 @@
+/// What a converted plugin hears as a mob picks something up, against what Paper 26.4.1 was recorded to do (rounds 184, 188 and 190, D3133). Ten kinds of
+/// mobs each find an item beside them, looked on and refused. The mob still has what it had then, and the item lies there whole. Refused, nothing
+/// changes and it's asked again each tick. What a mob would leave comes refused each tick, and it takes it where the plugin takes that back. And only
+/// one of two mobs gets an item, and none gets one that a plugin took away or made something else as it was asked.
+module test.plugin_java_pickups
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PICKS: str = #"
+field String way
+enable
+  way = "looks"
+command does
+  way = Arrays.asList(args).get(0) as String
+on EntityPickupItemEvent
+  if way.equals("cancels")
+    e.setCancelled(true)
+  end
+  if way.equals("allows")
+    e.setCancelled(false)
+  end
+  if way.equals("removes")
+    e.getItem().remove()
+  end
+  if way.equals("swaps")
+    e.getItem().setItemStack(new ItemStack(Material.STICK, 1))
+  end
+on EntityPickupItemEvent MONITOR
+  log "picks", e.getEntity().getType(), e.getItem().getItemStack().getAmount(), e.getItem().getItemStack().getType(), "leaves", e.getRemaining(), "has", (e.getEntity() as LivingEntity).getEquipment().getItemInMainHand().getType(), e.isCancelled()
+on EntityDropItemEvent MONITOR
+  log "drops", e.getEntity().getType(), e.getItemDrop().getItemStack().getType()
+on EntityRemoveEvent MONITOR
+  log "gone", e.getEntity().getType(), e.getCause()
+"#
+
+struct Case {
+    name: str
+    /// What's summoned, with its data.
+    mob: str
+    data: str
+    item: str
+    count: i32
+    /// What it's told of: what the mob has in its main hand then, and how many stay on the ground.
+    has: str
+    leaves: i32
+    /// Where the item is once it took it, as `execute if items` has it, and what was there before.
+    slot: str
+    before: str = ""
+    /// What it drops as it takes it.
+    drops: str = ""
+}
+
+const LOOTS: str = "CanPickUpLoot:1b,PersistenceRequired:1b"
+
+fn cases() -> List<Case> {
+    return [
+        Case { name: "a zombie", mob: "zombie", data: "IsBaby:0b", item: "iron_sword", count: 1, has: "AIR", leaves: 0, slot: "weapon.mainhand" },
+        Case { name: "a zombie with a wooden sword", mob: "zombie", data: "IsBaby:0b,equipment:\{mainhand:\{id:\"wooden_sword\"\}\},drop_chances:\{mainhand:0f\}", item: "iron_sword", count: 1, has: "WOODEN_SWORD", leaves: 0, slot: "weapon.mainhand", before: "wooden_sword" },
+        Case { name: "a skeleton", mob: "skeleton", data: "", item: "iron_helmet", count: 1, has: "AIR", leaves: 0, slot: "armor.head" },
+        Case { name: "a piglin at gold", mob: "piglin", data: "IsBaby:0b,IsImmuneToZombification:1b", item: "gold_ingot", count: 3, has: "AIR", leaves: 2, slot: "weapon.offhand" },
+        Case { name: "a piglin at a golden sword", mob: "piglin", data: "IsBaby:0b,IsImmuneToZombification:1b", item: "golden_sword", count: 1, has: "AIR", leaves: 0, slot: "weapon.offhand" },
+        Case { name: "a fox", mob: "fox", data: "", item: "sweet_berries", count: 1, has: "AIR", leaves: 0, slot: "weapon.mainhand" },
+        Case { name: "a fox with a stick", mob: "fox", data: "equipment:\{mainhand:\{id:\"stick\"\}\}", item: "sweet_berries", count: 1, has: "STICK", leaves: 0, slot: "weapon.mainhand", before: "stick", drops: "STICK" },
+        Case { name: "a fox at five berries", mob: "fox", data: "", item: "sweet_berries", count: 5, has: "AIR", leaves: 4, slot: "weapon.mainhand", drops: "SWEET_BERRIES" },
+        Case { name: "an allay", mob: "allay", data: "equipment:\{mainhand:\{id:\"diamond\"\}\}", item: "diamond", count: 3, has: "DIAMOND", leaves: 0, slot: "" },
+        Case { name: "a panda", mob: "panda", data: "", item: "bamboo", count: 1, has: "AIR", leaves: 0, slot: "weapon.mainhand" },
+        Case { name: "a villager", mob: "villager", data: "", item: "bread", count: 64, has: "AIR", leaves: 0, slot: "" },
+        Case { name: "a villager with room for 24", mob: "villager", data: "Inventory:[\{id:\"dirt\",count:64\},\{id:\"dirt\",count:64\},\{id:\"dirt\",count:64\},\{id:\"dirt\",count:64\},\{id:\"dirt\",count:64\},\{id:\"dirt\",count:64\},\{id:\"dirt\",count:64\},\{id:\"bread\",count:40\}]", item: "bread", count: 64, has: "AIR", leaves: 40, slot: "" },
+    ]
+}
+
+struct Scene { s: Server }
+
+impl Scene {
+    fn clears(mut self, way: str) {
+        for l in ["does {way}", "kill @e[type=!player]", "fill 0 -60 0 16 -56 12 air", "fill 0 -61 0 16 -61 12 stone"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(1)
+        // What was killed drops what it had.
+        self.s.rig.console("kill @e[type=!player]")
+        self.s.rig.tick_n(1)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    fn mob(mut self, kind: str, data: str, x: str) {
+        let more = if data.is_empty() { String() } else { ",{data}" }
+        self.s.rig.console("summon {kind} {x} -60 4.5 \{{LOOTS}{more}\}")
+    }
+
+    fn item(mut self, id: str, count: i32) { self.s.rig.console("summon item 8.5 -60 5.5 \{Item:\{id:\"{id}\",count:{count}\},PickupDelay:0s\}") }
+
+    fn heard(mut self, first: str) -> List<String> {
+        self.s.listen()
+        // Those of the scene before are gone only now.
+        return self.s.log.filter(|l| l.starts_with("[picks] {first}") and not l.ends_with(" DEATH")).map(|l| l.trim_prefix("[picks] ").copy())
+    }
+
+    fn is_so(mut self, asked: String) -> bool { return answer_fast(mut self.s.rig, "execute if {asked}").contains("passed") }
+
+    fn lies(mut self, id: str, count: i32) -> bool { return self.is_so("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{id}\",count:{count}\}\}]") }
+
+    fn plays(mut self, c: Case) {
+        let line = "picks {c.mob.to_upper_root()} {c.count} {c.item.to_upper_root()} leaves {c.leaves} has {c.has}"
+        self.clears("looks")
+        self.mob(c.mob, c.data, "8.5")
+        self.item(c.item, c.count)
+        self.s.rig.tick_n(4)
+        let all = self.heard("")
+        let picks = all.filter(|l| l.starts_with("picks "))
+        self.s.want(picks == ["{line} false"], "{c.name}: {picks}, not {line}")
+        let gone = all.any(|l| l == "gone ITEM PICKUP")
+        // What a fox leaves is an item of its own.
+        self.s.want(gone == (c.leaves == 0 or not c.drops.is_empty()), "{c.name}, whether the item is gone: {all}")
+        self.s.want(all.is_empty() or all[0].starts_with("picks "), "{c.name}, first of all: {all}")
+        if not c.drops.is_empty() { self.s.want(all.len() >= 3 and all[1] == "drops FOX {c.drops}" and all[2] == "gone ITEM PICKUP", "{c.name}, what it drops: {all}") }
+        if c.leaves > 0 {
+            let left = self.lies(c.item, c.leaves)
+            self.s.want(left, "{c.name}: {c.leaves} stay")
+        } else {
+            let any = self.is_so("entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{c.item}\"\}\}]")
+            self.s.want(not any, "{c.name}: nothing of it lies there any more")
+        }
+        if not c.slot.is_empty() {
+            let has = self.is_so("items entity @e[type={c.mob},limit=1] {c.slot} {c.item}")
+            self.s.want(has, "{c.name} has it")
+        }
+
+        self.clears("cancels")
+        self.mob(c.mob, c.data, "8.5")
+        self.item(c.item, c.count)
+        self.s.rig.tick_n(4)
+        let refused = self.heard("")
+        self.s.want(refused.len() >= 3 and refused.all(|l| l == "{line} true"), "{c.name}, refused each tick: {refused}")
+        let still = self.lies(c.item, c.count)
+        self.s.want(still, "{c.name}, refused: the item lies there whole")
+        if not c.slot.is_empty() {
+            let has = self.is_so("items entity @e[type={c.mob},limit=1] {c.slot} {c.item}")
+            let kept = c.before.is_empty() or self.is_so("items entity @e[type={c.mob},limit=1] {c.slot} {c.before}")
+            self.s.want(not has and kept, "{c.name}, refused, has what it had: {has}, {kept}")
+        }
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Picks.jar")
+    write(jar.copy(), plugin_jar("Picks", PICKS))!
+    let made = convert(calx, [jar], join(plugins, "picks.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var t = Scene { s: Server.start(dir.copy()) }
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:random_tick_speed 0", "gamerule minecraft:advance_time false", "time set 18000", "gamerule minecraft:mob_griefing true"] { t.s.rig.console(l) }
+    let ann = t.s.join("Ann")
+    t.s.rig.accept_pending(ann)
+    for l in ["gamemode creative Ann", "tp Ann 1.5 -60 4.5"] { t.s.rig.console(l) }
+    t.s.rig.tick_n(3)
+    t.s.rig.accept_pending(ann)
+
+    for c in cases() { t.plays(c) }
+
+    // A dolphin in water.
+    for way in ["looks", "cancels"] {
+        t.clears(way)
+        for l in ["fill 4 -60 0 13 -57 10 glass", "fill 5 -60 1 12 -57 9 water"] { t.s.rig.console(l) }
+        t.s.rig.console("summon dolphin 8.5 -58.5 4.5 \{{LOOTS}\}")
+        t.s.rig.console("summon item 8.5 -58.5 5.5 \{Item:\{id:\"cod\",count:1\},PickupDelay:0s\}")
+        t.s.rig.tick_n(2)
+        let picks = t.heard("picks")
+        let line = "picks DOLPHIN 1 COD leaves 0 has AIR"
+        t.s.want(if way == "looks" { picks == ["{line} false"] } else { picks.len() == 2 and picks.all(|l| l == "{line} true") }, "a dolphin, it {way}: {picks}")
+    }
+
+    // A panda looks at what it doesn't eat each tick, refused before anybody hears of it.
+    t.clears("looks")
+    t.mob("panda", "", "8.5")
+    t.item("apple", 1)
+    t.s.rig.tick_n(4)
+    let apple = t.heard("")
+    let stays = t.lies("apple", 1)
+    t.s.want(apple.len() >= 3 and apple.all(|l| l.starts_with("picks PANDA 1 APPLE ") and l.ends_with(" true")) and stays, "a panda at an apple: {apple}, it stays: {stays}")
+
+    // What a mob would leave it's asked about each tick as well, and takes it where that's taken back.
+    let has_iron = "IsBaby:0b,equipment:\{mainhand:\{id:\"iron_sword\"\}\},drop_chances:\{mainhand:0f\}"
+    let armored = "IsBaby:0b,equipment:\{mainhand:\{id:\"iron_sword\"\},head:\{id:\"diamond_helmet\"\}\},drop_chances:\{mainhand:0f,head:0f\}"
+    let chews = "equipment:\{mainhand:\{id:\"bamboo\"\}\}"
+    for (mob, data, item, count, has, still_has) in [
+        ("panda", "", "diamond", 3, "AIR", ""),
+        ("panda", chews, "diamond", 3, "BAMBOO", "bamboo"),
+        ("zombie", has_iron, "wooden_sword", 1, "IRON_SWORD", "iron_sword"),
+        ("zombie", armored, "iron_helmet", 1, "IRON_SWORD", "iron_sword"),
+    ] {
+        t.clears("looks")
+        t.mob(mob, data, "8.5")
+        t.item(item, count)
+        t.s.rig.tick_n(4)
+        let line = "picks {mob.to_upper_root()} {count} {item.to_upper_root()} leaves 0 has {has}"
+        let left = t.heard("")
+        t.s.want(left.len() >= 3 and left.all(|l| l == "{line} true"), "a {mob} at {item}, each tick: {left}")
+        let lies = t.lies(item, count)
+        t.s.want(lies, "a {mob} leaves {item}")
+        if not still_has.is_empty() {
+            let kept = t.is_so("items entity @e[type={mob},limit=1] weapon.mainhand {still_has}")
+            t.s.want(kept, "a {mob} keeps {still_has}")
+        }
+
+        t.clears("allows")
+        t.mob(mob, data, "8.5")
+        t.item(item, count)
+        t.s.rig.tick_n(4)
+        let took = t.heard("")
+        t.s.want(took == ["{line} false", "gone ITEM PICKUP"], "a {mob} at {item}, let: {took}")
+        let held = t.is_so("items entity @e[type={mob},limit=1] weapon.mainhand {item}[count={count}]")
+        let any = t.is_so(String("entity @e[type=item]"))
+        t.s.want(held and not any, "a {mob} has {count} {item} in its hand: {held}, something lies there: {any}")
+        if data == armored {
+            let wears = t.is_so(String("items entity @e[type=zombie,limit=1] armor.head diamond_helmet"))
+            t.s.want(wears, "the zombie keeps its diamond helmet on")
+        }
+    }
+
+    // Of what a kind of mob never picks up nobody is asked.
+    for (mob, data, item) in [("skeleton", "", "iron_spear"), ("zombie", "IsBaby:0b", "glow_ink_sac"), ("pillager", "", "iron_sword")] {
+        t.clears("allows")
+        t.mob(mob, data, "8.5")
+        t.item(item, 1)
+        t.s.rig.tick_n(4)
+        let never = t.heard("picks")
+        let lies = t.lies(item, 1)
+        t.s.want(never.is_empty() and lies, "a {mob} at {item}: {never}, it lies there: {lies}")
+    }
+
+    // While mobs aren't to change the world they pick nothing up.
+    t.clears("looks")
+    t.s.rig.console("gamerule minecraft:mob_griefing false")
+    t.mob("zombie", "IsBaby:0b", "8.5")
+    t.item("iron_sword", 1)
+    t.s.rig.tick_n(4)
+    let none_asked = t.heard("")
+    t.s.want(none_asked.is_empty(), "without mob griefing: {none_asked}")
+    t.s.rig.console("gamerule minecraft:mob_griefing true")
+
+    // Two things in reach are two events, and it has the first by the second.
+    t.clears("looks")
+    t.mob("skeleton", "", "8.5")
+    t.item("iron_helmet", 1)
+    t.item("iron_chestplate", 1)
+    t.s.rig.tick_n(2)
+    let two = t.heard("picks")
+    t.s.want(two.len() == 2 and two.all(|l| l.starts_with("picks SKELETON 1 IRON_") and l.ends_with(" false")), "two things in one tick: {two}")
+
+    // Only one of two zombies gets it.
+    t.clears("looks")
+    t.mob("zombie", "IsBaby:0b", "8.2")
+    t.mob("zombie", "IsBaby:0b", "8.8")
+    t.item("iron_sword", 1)
+    t.s.rig.tick_n(4)
+    let once = t.heard("")
+    let armed = answer_fast(mut t.s.rig, "execute if items entity @e[type=zombie] weapon.mainhand iron_sword")
+    t.s.want(once.count(|l| l.starts_with("picks ")) == 1 and once.count(|l| l == "gone ITEM PICKUP") == 1 and armed.contains("Count: 1"), "two zombies at one sword: {once}, {armed}")
+
+    // The item's gone, or something else, by the time the answer comes.
+    for (way, left) in [("removes", ""), ("swaps", "stick")] {
+        t.clears(way)
+        t.mob("zombie", "IsBaby:0b", "8.5")
+        t.item("iron_sword", 1)
+        t.s.rig.tick_n(4)
+        let sword = t.is_so(String("items entity @e[type=zombie,limit=1] weapon.mainhand iron_sword"))
+        let lying = t.is_so(String("entity @e[type=item]"))
+        let heard = t.heard("")
+        t.s.want(not sword and not lying, "it {way} the item: the zombie has the sword: {sword}, something lies there: {lying}, {heard}")
+        if not left.is_empty() {
+            let has = t.is_so("items entity @e[type=zombie,limit=1] weapon.mainhand {left}")
+            t.s.want(has, "it {way} the item, and the zombie has that: {heard}")
+        }
+    }
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

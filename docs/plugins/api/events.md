@@ -5217,3 +5217,19 @@ A player's brush is about to uncover the item in suspicious sand or gravel, whic
 | `state` | `u32` | no | The runtime block-state ID it has now. |
 | `item` | `item` | yes | What falls. With an empty stack nothing does. |
 | `item_data` | `nbt` | yes | What a plugin gave the item entity that falls. It's merged into the item as it spawns, as `nbt` of `item_drop` is, and its `UUID` is the one the item gets. It's left out until a plugin sets it. Optional. |
+
+## mob_pickup
+
+A mob is about to pick up an item entity. It still has what it had, and the item lies there whole. Cancelling leaves the item, and the mob tries again on the next tick for as long as it's in reach, with this event each time. It doesn't come while the game rule `mob_griefing` is off, as mobs pick nothing up then.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 758 | 1.900 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `mob` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The item entity. |
+| `item` | `item` | no | Its stack. |
+| `remaining` | `i32` | no | How many of it stay on the ground. |
+| `takes` | `bool` | yes | Whether the mob takes it by itself. It's false for something it would leave, such as a sword worse than its own, or what a panda doesn't eat. The event comes on each tick for those too, and the mob takes the item if you set it to true. |

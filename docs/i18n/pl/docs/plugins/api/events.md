@@ -5217,3 +5217,19 @@ Pędzel gracza zaraz odsłoni przedmiot w podejrzanym piasku lub podejrzanym żw
 | `state` | `u32` | nie | ID obecnego stanu bloku nadane w czasie działania serwera. |
 | `item` | `item` | tak | Co wypada. Przy pustym stosie nie wypada nic. |
 | `item_data` | `nbt` | tak | To, co plugin nadał wypadającej encji przedmiotu. Jest łączone z przedmiotem, gdy ten się pojawia, tak jak `nbt` w `item_drop`, a przedmiot dostaje jego `UUID`. Brak, dopóki plugin tego nie ustawi. Opcjonalne. |
+
+## mob_pickup
+
+Mob zaraz podniesie encję przedmiotu. Ma jeszcze to, co miał, a przedmiot leży cały. Po anulowaniu przedmiot zostaje, a mob próbuje ponownie w następnym ticku, dopóki ma go w zasięgu, za każdym razem z tym zdarzeniem. Nie pojawia się, gdy reguła gry `mob_griefing` jest wyłączona, bo wtedy moby niczego nie podnoszą.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 758 | 1.900 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `mob` | [`handle:entity`](README.md#handles) | nie | Mob. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Encja przedmiotu. |
+| `item` | `item` | nie | Jej stos. |
+| `remaining` | `i32` | nie | Ile sztuk zostaje na ziemi. |
+| `takes` | `bool` | tak | Czy mob sam go bierze. Fałsz dla czegoś, co by zostawił, na przykład miecza gorszego od własnego albo tego, czego panda nie je. Dla takich rzeczy zdarzenie też pojawia się w każdym ticku, a mob bierze przedmiot, jeśli ustawisz prawdę. |

@@ -5217,3 +5217,19 @@ O pincel de um jogador está prestes a revelar o item em areia ou cascalho suspe
 | `state` | `u32` | não | O ID de estado de bloco em execução que ele tem agora. |
 | `item` | `item` | sim | O que cai. Com uma pilha vazia, nada cai. |
 | `item_data` | `nbt` | sim | O que um plugin deu à entidade de item que cai. É mesclado ao item quando ele surge, como o `nbt` de `item_drop`, e o item recebe o `UUID` dele. Fica ausente até um plugin definir. Opcional. |
+
+## mob_pickup
+
+Uma criatura está prestes a pegar uma entidade de item. Ela ainda tem o que tinha, e o item continua inteiro no chão. Se for cancelado, o item fica e a criatura tenta de novo no próximo tick enquanto ele estiver ao alcance, sempre com este evento. Não ocorre enquanto a regra de jogo `mob_griefing` está desativada, pois as criaturas não pegam nada nesse caso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 758 | 1.900 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `mob` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade de item. |
+| `item` | `item` | não | A pilha dela. |
+| `remaining` | `i32` | não | Quantos ficam no chão. |
+| `takes` | `bool` | sim | Se a criatura o pega por conta própria. É falso para algo que ela deixaria, como uma espada pior que a dela ou o que um panda não come. O evento também ocorre a cada tick nesses casos, e a criatura pega o item se você definir como verdadeiro. |

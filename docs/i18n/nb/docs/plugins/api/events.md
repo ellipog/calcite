@@ -5217,3 +5217,19 @@ Børsten til en spiller er i ferd med å avdekke itemet i mistenkelig sand eller
 | `state` | `u32` | nei | ID-en til blokktilstanden den har nå, under kjøring. |
 | `item` | `item` | ja | Det som faller. Med en tom stabel faller ingenting. |
 | `item_data` | `nbt` | ja | Det et plugin har gitt itementiteten som faller. Det flettes inn i itemet når det kommer til verden, slik `nbt` i `item_drop` gjør, og itemet får dens `UUID`. Mangler til et plugin setter det. Valgfritt. |
+
+## mob_pickup
+
+En mob er i ferd med å plukke opp en itementitet. Den har fortsatt det den hadde, og itemet ligger der helt. Avbryter du, blir itemet liggende, og moben prøver igjen i neste tick så lenge det er innen rekkevidde, med denne hendelsen hver gang. Den kommer ikke mens spillregelen `mob_griefing` er av, siden mober da ikke plukker opp noe.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 758 | 1.900 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `mob` | [`handle:entity`](README.md#handles) | nei | Moben. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Itementiteten. |
+| `item` | `item` | nei | Stabelen dens. |
+| `remaining` | `i32` | nei | Hvor mange av dem som blir liggende. |
+| `takes` | `bool` | ja | Om moben tar det av seg selv. Usann for noe den ville latt ligge, for eksempel et dårligere sverd enn sitt eget eller det en panda ikke spiser. Hendelsen kommer hvert tick for det også, og moben tar itemet hvis du setter den til sann. |

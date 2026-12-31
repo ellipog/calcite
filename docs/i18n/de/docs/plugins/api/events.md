@@ -5217,3 +5217,19 @@ Der Pinsel eines Spielers legt gleich den Gegenstand in seltsamem Sand oder selt
 | `state` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
 | `item` | `item` | ja | Was herunterfällt. Bei einem leeren Stapel fällt nichts. |
 | `item_data` | `nbt` | ja | Was ein Plugin der fallenden Gegenstandsentität gegeben hat. Es wird beim Spawnen mit dem Gegenstand zusammengeführt, wie `nbt` bei `item_drop`, und er bekommt die `UUID` daraus. Fehlt, bis ein Plugin es setzt. Optional. |
+
+## mob_pickup
+
+Ein Mob hebt gleich eine Gegenstandsentität auf. Er hat noch, was er vorher hatte, und der Gegenstand liegt noch ganz da. Bei einem Abbruch bleibt der Gegenstand liegen, und der Mob versucht es im nächsten Tick wieder, solange er in Reichweite ist, jedes Mal mit diesem Ereignis. Es kommt nicht, solange die Spielregel `mob_griefing` aus ist, da Mobs dann nichts aufheben.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 758 | 1.900 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `mob` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Gegenstandsentität. |
+| `item` | `item` | nein | Ihr Stapel. |
+| `remaining` | `i32` | nein | Wie viele davon liegen bleiben. |
+| `takes` | `bool` | ja | Ob der Mob ihn von sich aus nimmt. Falsch bei etwas, das er liegen lassen würde, etwa einem schlechteren Schwert als seinem oder dem, was ein Panda nicht frisst. Auch dafür kommt das Ereignis in jedem Tick, und der Mob nimmt den Gegenstand, wenn du es auf wahr setzt. |
