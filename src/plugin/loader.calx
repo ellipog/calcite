@@ -3756,6 +3756,21 @@ pub struct EventHold {
     profile_plugin: String?
 }
 
+/// What a player throws out of a slot of theirs, while plugins hear of it (D3134). On Paper it's out of the slot by then, so those made for Paper find it
+/// with what's `left` in it. The others find it as it still is.
+pub struct ThrownOut {
+    pub player: u64
+    pub slot: u32
+    pub left: Tag?
+    // What the slot showed before that, while it shows what's left.
+    had: Tag? = none
+    is_shown: bool = false
+    // Whether anybody put something in it.
+    is_changed: bool = false
+    /// Whether one made for Paper did. That stays there, whatever becomes of what's thrown.
+    pub is_put: bool = false
+}
+
 /// What an event's handlers made of it: whether it ends cancelled, and its fields as the last
 /// handler left them, where any handler changed one.
 pub struct EventOutcome {
@@ -4834,6 +4849,8 @@ pub struct PluginHost {
     pub left_out: (u32, usize)? = none
     /// The event whose next dispatch is only for the plugins made for Paper, or with false only for the others (CAL-2839).
     pub among: (u32, bool)? = none
+    /// What the player of the next `item_drop` throws out of a slot of theirs (D3134).
+    pub thrown: ThrownOut? = none
     /// Where the next dispatch of `login_profile` goes on, for one a handler held (D2999).
     pub goes_on_at: EventHold? = none
     /// Whether a call waits for a command it runs, and the events that would have been told meanwhile, which
@@ -8832,6 +8849,50 @@ impl PluginHost {
         return self.plugins[plugin].manifest.follows_paper or major > 1 or minor >= CANCELS_MORE_SINCE
     }
 
+    // Shows `stack` in the slot `slot` of the player instead of what's there, for the handlers to come. Gives that, and whether there was a slot to show.
+    fn show_in_slot(mut self, player: u64, slot: u32, stack: Tag?) -> (Tag?, bool) {
+        var shown = if let all = self.bindings.inventories { all.value.copy() } else { return (none, false) }
+        if self.bindings.players != none and not shown.any(|p| p.player == player) {
+            if let p = self.bindings.items_of(player) { shown.push(p) }
+        }
+        var had: Tag? = none
+        var is_there = false
+        for p in mut shown {
+            if p.player == player and usize(slot) < p.slots.len() {
+                had = p.slots[usize(slot)].copy()
+                p.slots[usize(slot)] = stack.copy()
+                is_there = true
+            }
+        }
+        if is_there { self.bindings.inventories = some(Shared(shown)) }
+        return (had, is_there)
+    }
+
+    // Has the slot that something's thrown from show what's left in it, for a handler made for Paper, unless one before it put something there.
+    fn show_left(mut self) {
+        var t = self.thrown.take() else return
+        if not t.is_changed {
+            let (had, is_shown) = self.show_in_slot(t.player, t.slot, t.left.copy())
+            t.had = had
+            t.is_shown = is_shown
+        }
+        self.thrown = some(t)
+    }
+
+    // A handler has heard of what's thrown: the slot shows for the next one what it did before, or what this one put there past the first `before` writes.
+    fn thrown_heard(mut self, plugin: usize, before: usize) {
+        var t = self.thrown.take() else return
+        var wrote = false
+        for i in before..self.inventory_changes.len() { if self.inventory_changes[i].player == t.player and self.inventory_changes[i].slot == t.slot { wrote = true } }
+        if t.is_shown and not wrote { _ = self.show_in_slot(t.player, t.slot, t.had.copy()) }
+        t.is_shown = false
+        if wrote {
+            t.is_changed = true
+            if self.plugins[plugin].manifest.follows_paper { t.is_put = true }
+        }
+        self.thrown = some(t)
+    }
+
     // A death takes what's carried before a plugin made for this server hears of it, and only after one that follows
     // Paper has: so the first finds the inventory of who's dying as it's left, `on`, till it returns.
     fn turn_bare(mut self, on: bool) {
@@ -9434,8 +9495,12 @@ impl PluginHost {
                 // A sign's command or a disc swap only goes on if everyone who was asked answered.
                 let answer_needed = (playlist or event == EVENT_PLAYER_SIGN_COMMAND or event == EVENT_SULFUR_CUBE_SWALLOW) and not observe and self.calls_run(plugin)
                 if event == EVENT_PLAYER_DEATH and not self.plugins[plugin].manifest.follows_paper { self.turn_bare(true) }
+                let is_thrown = event == EVENT_ITEM_DROP and self.thrown != none
+                if is_thrown and self.plugins[plugin].manifest.follows_paper { self.show_left() }
+                let writes = self.inventory_changes.len()
                 let out = self.call(plugin, String(info.name), scope, budget, CALL_KIND_EVENT, target, call_input, tick_limited: tick_limited and not refuses)
                 if self.bare_player != 0 and event == EVENT_PLAYER_DEATH { self.turn_bare(false) }
+                if is_thrown { self.thrown_heard(plugin, writes) }
                 self.bindings.event = none
                 self.bindings.reserved_player = kept_player
                 if chunk != none {

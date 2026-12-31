@@ -283,7 +283,7 @@ Un jugador está colocando un bloque. Se dispara antes de que el servidor escrib
 
 ## item_drop
 
-Un jugador está soltando un objeto. Cancelar lo deja donde estaba. Cuando un jugador en creativo suelta algo se crea un objeto nuevo, así que cancelarlo no añade nada a su inventario.
+Un jugador está soltando un objeto. Cancelar lo deja donde estaba. Cuando un jugador en creativo suelta algo se crea un objeto nuevo, así que cancelarlo no añade nada a su inventario. Cuando lo suelta de la mano, un plugin con `follows = "paper"` encuentra el objeto ya fuera de su ranura. Lo que ponga ahí se queda, y el objeto cae igualmente o va a otra ranura si se cancela. Los demás plugins encuentran la ranura como estaba.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

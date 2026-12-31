@@ -283,7 +283,7 @@ En spelare håller på att placera ett block. Händelsen utlöses innan servern 
 
 ## item_drop
 
-En spelare håller på att släppa ett föremål. Att avbryta behåller det där det var. När en spelare i kreativt läge släpper något skapas ett nytt föremål, så att avbryta det lägger inte till något i spelarens inventarium.
+En spelare håller på att släppa ett föremål. Att avbryta behåller det där det var. När en spelare i kreativt läge släpper något skapas ett nytt föremål, så att avbryta det lägger inte till något i spelarens inventarium. När det kastas från handen finner ett plugin med `follows = "paper"` föremålet redan ute ur sin plats. Det som läggs där blir kvar, och föremålet faller ändå eller hamnar på en annan plats om det avbryts. Andra plugin finner platsen som den var.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

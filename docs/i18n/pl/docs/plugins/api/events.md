@@ -283,7 +283,7 @@ Gracz stawia blok. Zdarzenie występuje, zanim serwer zapisze blok lub użyje pr
 
 ## item_drop
 
-Gracz wyrzuca przedmiot. Po anulowaniu przedmiot pozostaje na swoim miejscu. W trybie kreatywnym wyrzucenie tworzy nowy przedmiot, więc anulowanie nie dodaje niczego do ekwipunku gracza.
+Gracz wyrzuca przedmiot. Po anulowaniu przedmiot pozostaje na swoim miejscu. W trybie kreatywnym wyrzucenie tworzy nowy przedmiot, więc anulowanie nie dodaje niczego do ekwipunku gracza. Przy rzucie z ręki wtyczka z `follows = "paper"` zastaje przedmiot już poza slotem. To, co tam włoży, zostaje, a przedmiot i tak spada albo po anulowaniu trafia do innego slotu. Inne wtyczki zastają slot bez zmian.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

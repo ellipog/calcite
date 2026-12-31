@@ -1,0 +1,309 @@
+/// What a converted plugin finds in a player's hand as it hears that they throw something, `PlayerDropItemEvent`, against what Paper 26.4.1 was
+/// recorded to do (round 190, D3134). What's thrown is out of the hand by then. Refused, it's back where it was. What the plugin puts in the hand in
+/// the event stays there, and what's thrown lies there all the same, or goes into another slot where it's refused. One of Calcite's own beside it finds
+/// the slot as it always did. And what's thrown is never lost and never there twice: not with a full inventory, not where the plugin is stopped within
+/// the event, and not where the player leaves in it.
+module test.plugin_java_throws
+
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+import world.digging.{DROP_ALL_ITEMS, DROP_ITEM}
+import world.pos.{BlockPos}
+
+const THROWS: str = #"
+known class stuck/Loops java/lang/Object
+known stuck/Loops.swallows()V
+field String way
+enable
+  way = "looks"
+command does
+  way = Arrays.asList(args).get(0) as String
+command holds
+  (Bukkit.getPlayerExact("Ann").getInventory() as PlayerInventory).setHeldItemSlot(Integer.parseInt(Arrays.asList(args).get(0) as String))
+on PlayerDropItemEvent LOWEST
+  ItemStack held = (e.getPlayer().getInventory() as PlayerInventory).getItemInMainHand()
+  log "throws", e.getItemDrop().getItemStack().getAmount(), e.getItemDrop().getItemStack().getType()
+  if held.isEmpty()
+    log "holds nothing"
+  else
+    log "holds", held.getAmount(), held.getType()
+  end
+on PlayerDropItemEvent
+  if way.contains("set")
+    (e.getPlayer().getInventory() as PlayerInventory).setItemInMainHand(new ItemStack(Material.DIAMOND, 5))
+  end
+  if way.contains("cancel")
+    e.setCancelled(true)
+  end
+  if way.contains("kick")
+    e.getPlayer().kickPlayer("Bye")
+  end
+  if way.contains("hang")
+    Loops.swallows()
+  end
+on PlayerDropItemEvent MONITOR
+  ItemStack held = (e.getPlayer().getInventory() as PlayerInventory).getItemInMainHand()
+  if held.isEmpty()
+    log "then nothing", e.isCancelled()
+  else
+    log "then", held.getAmount(), held.getType(), e.isCancelled()
+  end
+on ItemSpawnEvent MONITOR
+  log "spawns", e.getEntity().getItemStack().getAmount(), e.getEntity().getItemStack().getType()
+on PlayerInventorySlotChangeEvent
+  log "slot", e.getSlot(), e.getOldItemStack().getType(), e.getNewItemStack().getType()
+"#
+
+/// It takes the error that ends a call for one of its own, so only the end for all plugins stops it.
+const LOOPS: str = #"
+class stuck/Loops
+method swallows ()V public static
+label from
+invokestatic java/lang/Thread.currentThread ()Ljava/lang/Thread;
+pop
+goto from
+label to
+label caught
+pop
+goto from
+catch from to caught java/lang/Throwable
+end
+endclass
+"#
+
+// One of Calcite's own, before the other and after it.
+const OWN: str = ##"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, from_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "ours", api: "1.900")
+pub struct Own {
+    early: Early
+    late: Late
+}
+
+fn count(stack: Tag) -> String {
+    let Tag.Compound(m) = stack else return String("nothing")
+    let id = if let Tag.String(s) = m["id"] { s.trim_prefix("minecraft:").copy() } else { String() }
+    let n = if m.contains("count") { "{m["count"]}" } else { String("1") }
+    return "{n} {id}"
+}
+
+fn says(ctx: RegionCtx, e: Event, at: str) ! AbiError {
+    let who = e.player("player") else fail AbiError { code: -1 }
+    let bytes = try ctx.inventory_get(try ctx.player_inventory(who), 0)
+    let there = if bytes.is_empty() { Tag.End } else { try from_bytes(bytes) }
+    try ctx.log(LOG_LEVEL_INFO, "{at} {count(e.fields["item"])} of {count(there)}")
+}
+
+@on("item_drop", priority: Priority.Early)
+pub fn early(ctx: RegionCtx, e: Event) ! AbiError { try says(ctx, e, "early") }
+
+@on("item_drop", priority: Priority.Observe)
+pub fn late(ctx: RegionCtx, e: Event) ! AbiError { try says(ctx, e, "late") }
+"##
+
+/// How long a call may work here, and how long plugins may hold a tick up in all, in milliseconds.
+const CALL_MS: i32 = 300
+const END_MS: u64 = 700
+
+struct Scene {
+    s: Server
+    ann: usize
+}
+
+struct Case {
+    way: str
+    all: bool
+    /// What the plugin hears, but for the changes of slots, which come at the tick's end.
+    want: List<str>
+    /// The changes of slots after it.
+    slots: List<str>
+    /// What's in her hand and in the slot beside it in the end, and what lies there.
+    hand: str
+    beside: str
+    lies: str
+    /// What one of Calcite's own finds in the slot last. Before, it always finds all 16.
+    late: str = "16 stone"
+}
+
+fn cases() -> List<Case> {
+    return [
+        Case { way: "looks", all: false, want: ["throws 1 STONE", "holds 15 STONE", "then 15 STONE false", "spawns 1 STONE"], slots: ["slot 0 STONE STONE"], hand: "stone[count=15]", beside: "", lies: "stone 1" },
+        Case { way: "looks", all: true, want: ["throws 16 STONE", "holds nothing", "then nothing false", "spawns 16 STONE"], slots: ["slot 0 STONE AIR"], hand: "", beside: "", lies: "stone 16" },
+        Case { way: "cancels", all: false, want: ["throws 1 STONE", "holds 15 STONE", "then 15 STONE true"], slots: [], hand: "stone[count=16]", beside: "", lies: "" },
+        Case { way: "cancels", all: true, want: ["throws 16 STONE", "holds nothing", "then nothing true"], slots: [], hand: "stone[count=16]", beside: "", lies: "" },
+        Case { way: "sets,cancels", all: false, want: ["throws 1 STONE", "holds 15 STONE", "then 5 DIAMOND true"], slots: ["slot 0 STONE DIAMOND", "slot 1 AIR STONE"], hand: "diamond[count=5]", beside: "stone[count=1]", lies: "", late: "5 diamond" },
+        Case { way: "sets,cancels", all: true, want: ["throws 16 STONE", "holds nothing", "then 5 DIAMOND true"], slots: ["slot 0 STONE DIAMOND", "slot 1 AIR STONE"], hand: "diamond[count=5]", beside: "stone[count=16]", lies: "", late: "5 diamond" },
+        Case { way: "sets", all: false, want: ["throws 1 STONE", "holds 15 STONE", "then 5 DIAMOND false", "spawns 1 STONE"], slots: ["slot 0 STONE DIAMOND"], hand: "diamond[count=5]", beside: "", lies: "stone 1", late: "5 diamond" },
+        Case { way: "sets", all: true, want: ["throws 16 STONE", "holds nothing", "then 5 DIAMOND false", "spawns 16 STONE"], slots: ["slot 0 STONE DIAMOND"], hand: "diamond[count=5]", beside: "", lies: "stone 16", late: "5 diamond" },
+    ]
+}
+
+impl Scene {
+    fn begins(mut self, way: str) {
+        for l in ["kill @e[type=item]", "clear Ann", "item replace entity Ann weapon.mainhand with stone 16"] { self.s.rig.console(l) }
+        self.s.rig.console("does {way}")
+        self.s.rig.tick_n(3)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    // Ann throws one of what she holds, or `all` of it. Gives what both plugins said.
+    fn throws(mut self, all: bool) -> (List<String>, List<String>) {
+        self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: if all { DROP_ALL_ITEMS } else { DROP_ITEM }, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        self.s.rig.tick_n(3)
+        self.s.listen()
+        return (self.by("throws"), self.by("ours"))
+    }
+
+    fn by(self, name: str) -> List<String> {
+        let start = "[{name}] "
+        return self.s.log.filter(|l| l.starts_with(start)).map(|l| l.trim_prefix(start).copy())
+    }
+
+    // That `slot` of Ann's has `item`, or nothing.
+    fn has(mut self, what: String, slot: str, item: str) {
+        let said = answer_fast(mut self.s.rig, if item.is_empty() { "execute unless items entity Ann {slot} *" } else { "execute if items entity Ann {slot} {item}" })
+        self.s.want(said.contains("passed"), "{what}, {slot} isn't {if item.is_empty() { "empty" } else { item }}: {said}")
+    }
+
+    // That there lies one item, `stone 16`, or none.
+    fn lies(mut self, what: String, item: str) {
+        let said = answer_fast(mut self.s.rig, "execute if entity @e[type=item]")
+        if item.is_empty() {
+            self.s.want(not said.contains("passed"), "{what}, something lies there: {said}")
+            return
+        }
+        let (id, n) = item.split_once(" ")!
+        let its = answer_fast(mut self.s.rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{id}\",count:{n}\}\}]")
+        self.s.want(said.contains("Count: 1") and its.contains("passed"), "{what}, {item} doesn't lie there alone: {said}, {its}")
+    }
+
+    fn plays(mut self, c: Case) {
+        let what = "{if c.all { "all of them" } else { "one of them" }}, it {c.way}"
+        self.begins(c.way)
+        let (heard, native) = self.throws(c.all)
+        let slots = heard.filter(|l| l.starts_with("slot "))
+        let events = heard.filter(|l| not l.starts_with("slot "))
+        self.s.want(events == c.want.map(|l| String(l)), "{what}: {events}, not {c.want}")
+        self.s.want(slots == c.slots.map(|l| String(l)), "{what}, the slots that change: {slots}, not {c.slots}")
+        let thrown = if c.all { 16 } else { 1 }
+        self.s.want(native == ["early {thrown} stone of 16 stone", "late {thrown} stone of {c.late}"], "{what}, one of Calcite's own: {native}")
+        self.has(what.copy(), "weapon.mainhand", c.hand)
+        self.has(what.copy(), "hotbar.1", c.beside)
+        self.lies(what, c.lies)
+    }
+
+    // Calls of the plugin end soon, however long they'd go on.
+    fn short(mut self) {
+        if let d = mut self.s.rig.server.driver.value {
+            d.host.settings.paper_end_ns = END_MS * 1000000
+            for i in 0..d.host.plugins.len() {
+                d.host.plugins[i].guard.budgets.tick_ms = CALL_MS
+                d.host.plugins[i].guard.budgets.hold_ms = CALL_MS
+            }
+        }
+    }
+
+    fn comes(mut self) {
+        self.ann = self.s.join("Ann")
+        self.s.rig.accept_pending(self.ann)
+        // It lies too far away from there to be picked up in these few ticks.
+        for l in ["gamemode survival Ann", "tp Ann 0.5 -60 0.5 0 0"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(3)
+        self.s.rig.accept_pending(self.ann)
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Throws.jar")
+    write(jar.copy(), jar_of("{class_text("Throws", THROWS)}{LOOPS}"))!
+    let made = convert(calx, [jar], join(plugins.copy(), "throws.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    assert(build_plugin(dir.copy(), "ours", String(OWN), "\"events\"", true, "1.900"), "building own needs calx")
+    // One fault stops it.
+    write_text(join(plugins, "capabilities.toml"), "[plugins.throws]\nfault-limit = 1\n")!
+    var t = Scene { s: Server.start(dir.copy(), plugins: 2, saves: true), ann: 0 }
+    for l in ["gamerule minecraft:spawn_mobs false", "forceload add 0 0"] { t.s.rig.console(l) }
+    t.comes()
+
+    for c in cases() { t.plays(c) }
+
+    // What's refused goes in as if it were given anew: to more of its kind, or to the first free slot, and not back to the hand (round 192).
+    for (others, slot, item) in [("", "hotbar.0", "stone[count=16]"), ("stone 10", "hotbar.7", "stone[count=26]")] {
+        let what = "refused from slot 4, with {if others.is_empty() { "nothing" } else { others }} in slot 7"
+        t.begins("cancels")
+        t.s.rig.console("holds 4")
+        t.s.rig.tick_n(1)
+        for l in ["clear Ann", "item replace entity Ann hotbar.4 with stone 16"] { t.s.rig.console(l) }
+        if not others.is_empty() { t.s.rig.console("item replace entity Ann hotbar.7 with {others}") }
+        t.s.rig.tick_n(2)
+        _ = t.throws(true)
+        t.has(what.copy(), slot, item)
+        t.has(what.copy(), "weapon.mainhand", "")
+        t.lies(what, "")
+        t.s.rig.console("holds 0")
+        t.s.rig.tick_n(1)
+    }
+
+    // With no room for it, what's refused is back in her hand. Where the plugin has put something there, it falls.
+    for (way, all, hand, lying) in [("cancels", false, "stone[count=16]", ""), ("cancels", true, "stone[count=16]", ""), ("sets,cancels", false, "diamond[count=5]", "stone 1"), ("sets,cancels", true, "diamond[count=5]", "stone 16")] {
+        let what = "with a full inventory, {if all { "all of them" } else { "one of them" }}, it {way}"
+        t.begins(way)
+        for n in 1..9 { t.s.rig.console("item replace entity Ann hotbar.{n} with dirt 64") }
+        for n in 0..27 { t.s.rig.console("item replace entity Ann inventory.{n} with dirt 64") }
+        t.s.rig.tick_n(2)
+        _ = t.throws(all)
+        t.has(what.copy(), "weapon.mainhand", hand)
+        t.has(what.copy(), "hotbar.1", "dirt[count=64]")
+        t.lies(what, lying)
+    }
+
+    // She's kicked in it, and has all of it as she comes back.
+    for (way, hand, beside) in [("kicks", "stone[count=16]", ""), ("sets,kicks", "diamond[count=5]", "stone[count=1]")] {
+        t.begins(way)
+        _ = t.throws(false)
+        let gone = t.s.rig.clients[t.ann].closed
+        t.s.want(gone, "it {way}: she's gone")
+        t.lies("it {way}", "")
+        t.comes()
+        t.has("it {way}, and she comes back", "weapon.mainhand", hand)
+        t.has("it {way}, and she comes back", "hotbar.1", beside)
+        t.lies("it {way}, and she comes back", "")
+    }
+
+    // The plugin takes too long over it and is stopped. What it put in her hand in that call never came.
+    t.begins("sets,hangs")
+    t.short()
+    _ = t.throws(false)
+    let on = if let d = t.s.rig.server.driver.value { d.host.plugin_enabled("throws") } else { true }
+    t.s.want(not on, "it's stopped within the event")
+    t.has(String("stopped within the event"), "weapon.mainhand", "stone[count=15]")
+    t.has(String("stopped within the event"), "hotbar.1", "")
+    t.lies(String("stopped within the event"), "stone 1")
+
+    t.s.stop()
+    t.s.faults.clear()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
