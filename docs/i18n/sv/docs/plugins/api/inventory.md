@@ -568,7 +568,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spelaren. |
 
-Resultat: `bytes`. En NBT-samling: `number`, ett nytt för varje öppning, `id`, behållar-ID:t som paketen har, 0 för spelarens eget, `last_id`, det sista som en av deras menyer hade, som nästa följer på, från 1 till 100, `menu`, menytypens ID, `inventory` för spelarens eget eller `mount` för ett djurs, `size`, platserna ovanför spelarens egna, `slots`, alla, och `title`. De den har: `container`, pluginens egen, `world` och `pos` för blocket, `entity`, `of`, blockets eller entitetstypens ID, `name`, det som är skrivet i ett städ, och `offers`, det en köpman säljer.
+Resultat: `bytes`. En NBT-samling: `number`, ett nytt för varje öppning, `id`, behållar-ID:t som paketen har, 0 för spelarens eget, `last_id`, det sista som en av deras menyer hade, som nästa följer på, från 1 till 100, `menu`, menytypens ID, `inventory` för spelarens eget eller `mount` för ett djurs, `size`, platserna ovanför spelarens egna, `slots`, alla, och `title`. De den har: `container`, pluginens egen, `world` och `pos` för blocket, `entity`, `of`, blockets eller entitetstypens ID, `name`, det som är skrivet i ett städ, och `offers`, det en köpman säljer. `keeps` är 1 när innehållet stannar i menyn när den stängs, i stället för att gå tillbaka till spelaren.
 
 ## inventory_find
 

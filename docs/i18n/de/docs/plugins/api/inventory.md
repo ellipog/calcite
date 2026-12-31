@@ -568,7 +568,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Der Spieler. |
 
-Ergebnis: `bytes`. Ein NBT-Compound: `number`, bei jedem Öffnen eine andere, `id`, die Container-ID in Paketen, 0 für das eigene, `last_id`, die letzte eines Menüs dieses Spielers, auf die die nächste folgt, von 1 bis 100, `menu`, die ID des Menütyps, `inventory` für das eigene oder `mount` für das eines Tiers, `size`, die Slots oberhalb der eigenen, `slots`, alle Slots, und `title`. Sofern vorhanden: `container`, der eigene des Plugins, `world` und `pos` seines Blocks, `entity`, `of`, die ID des Block- oder Entitätstyps, `name`, die Eingabe in einem Amboss, und `offers`, was ein Händler verkauft.
+Ergebnis: `bytes`. Ein NBT-Compound: `number`, bei jedem Öffnen eine andere, `id`, die Container-ID in Paketen, 0 für das eigene, `last_id`, die letzte eines Menüs dieses Spielers, auf die die nächste folgt, von 1 bis 100, `menu`, die ID des Menütyps, `inventory` für das eigene oder `mount` für das eines Tiers, `size`, die Slots oberhalb der eigenen, `slots`, alle Slots, und `title`. Sofern vorhanden: `container`, der eigene des Plugins, `world` und `pos` seines Blocks, `entity`, `of`, die ID des Block- oder Entitätstyps, `name`, die Eingabe in einem Amboss, und `offers`, was ein Händler verkauft. `keeps` ist 1, wenn der Inhalt beim Schließen im Menü bleibt, statt an den Spieler zurückzugehen.
 
 ## inventory_find
 

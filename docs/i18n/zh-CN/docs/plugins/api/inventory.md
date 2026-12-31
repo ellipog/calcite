@@ -568,7 +568,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 玩家。 |
 
-结果： `bytes`. 一个 NBT 复合标签：`number`，每次打开都不同；`id`，数据包使用的容器 ID，玩家自己的为 0；`last_id`，该玩家的菜单上一次使用的 ID，下一个紧随其后，从 1 到 100；`menu`，菜单类型的 ID，玩家自己的为 `inventory`，动物的为 `mount`；`size`，玩家自己栏位上方的栏位数；`slots`，全部栏位数；以及 `title`。有则包含：`container`，插件自己的容器；方块的 `world` 和 `pos`；`entity`；`of`，方块或实体类型的 ID；`name`，铁砧中输入的文字；以及 `offers`，商人出售的内容。
+结果： `bytes`. 一个 NBT 复合标签：`number`，每次打开都不同；`id`，数据包使用的容器 ID，玩家自己的为 0；`last_id`，该玩家的菜单上一次使用的 ID，下一个紧随其后，从 1 到 100；`menu`，菜单类型的 ID，玩家自己的为 `inventory`，动物的为 `mount`；`size`，玩家自己栏位上方的栏位数；`slots`，全部栏位数；以及 `title`。有则包含：`container`，插件自己的容器；方块的 `world` 和 `pos`；`entity`；`of`，方块或实体类型的 ID；`name`，铁砧中输入的文字；以及 `offers`，商人出售的内容。如果菜单关闭时其中的物品留在菜单里而不是还给玩家，`keeps` 为 1。
 
 ## inventory_find
 

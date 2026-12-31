@@ -61,7 +61,7 @@ import plugin.load_packs.{MadePack, runs_commands}
 import plugin.particles.{read_particle}
 import datafix.fixes.{fix_item}
 import datafix.pieces.{upgrade_piece}
-import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, StationRules, after_ops, bag_named, kept_well, sized, slots_after, slots_tag, slots_of, through_menu, view_tag, works_alone}
+import plugin.menus.{BagKey, LentMenus, MenuOp, MenuOpening, MenuSource, MenuView, StationRules, after_ops, bag_named, changes_menu, kept_well, sized, slots_after, slots_tag, slots_of, through_menu, view_tag, works_alone}
 import plugin.loot.{LOOT_OPS, LootFallback, loot_answer, loot_target}
 import plugin.recipe_claims.{RECIPE_OPS, RecipeFallback, recipe_answer, recipe_target}
 import plugin.trades.{TRADE_OPS, TRADE_TARGETS, trade_answer}
@@ -7427,11 +7427,27 @@ impl CoreHost {
         unsafe { _ = s.into_ptr() }
         if placed { return slots }
         let ops = self.menu_ops()
-        if not ops.is_empty() { slots = slots_after(some(slots), bag, ops) ?? List<Tag?>() }
+        if not ops.is_empty() { slots = slots_after(some(slots), bag, ops, self.has_own_menu(bag)) ?? List<Tag?>() }
         if let BagKey.Menu(player) = slots_of(bag) {
             if let (n, made) = self.made_in_menu(player, slots) { if n < slots.len() { slots[n] = made } }
         }
         return slots
+    }
+
+    // Has what the call has of the menu of `player` be their own menu's, as the one they have, which is their own already where `was_own`, closes.
+    fn menu_closes(self, player: u64, was_own: bool) {
+        var s = unsafe { state_at(self.state) }
+        for b in mut s.value.bags {
+            if slots_of(b.bag) == BagKey.Menu(player) { b.slots = slots_after(some(b.slots.copy()), b.bag, [MenuOp.Close(player)], was_own) ?? List<Tag?>() }
+        }
+        unsafe { _ = s.into_ptr() }
+    }
+
+    // Whether `bag` is the menu of a player who had none but their own open as this call began.
+    fn has_own_menu(self, bag: BagKey) -> bool {
+        let BagKey.Menu(player) = slots_of(bag) else return false
+        let ok((lent, before)) = self.lent_menus() else return false
+        return if let view = after_ops(lent.menu(player), player, before) { view.number == 0 } else { false }
     }
 
     // What the station a player has open makes of what calls put in it, where the server hasn't made it yet,
@@ -7482,6 +7498,8 @@ impl CoreHost {
                 var i = e.value.menus.len()
                 while i > 0 {
                     i -= 1
+                    // What was put in a menu that has closed since isn't in the one they have now.
+                    if changes_menu(e.value.menus[i], key) { break }
                     let MenuOp.Put(bag, n, stack) = e.value.menus[i] else continue
                     if n != i32.wrap(slot) or slots_of(bag) != key { continue }
                     held = stack.copy()
@@ -11567,10 +11585,13 @@ impl HostV1 for CoreHost {
         // menu this one opened.
         var ops = before
         for op in self.menu_ops() {
-            if let MenuOp.Open(_) = op { ops.push(op.copy()) }
+            match op {
+                MenuOp.Open(_) | MenuOp.Close(_) | MenuOp.Leave(_) => ops.push(op.copy()),
+                _ => {},
+            }
         }
         if let BagKey.Menu(player) = slots_of(bag) { ops = through_menu(after_ops(lent.menu(player), player, ops), bag, ops) }
-        let slots = (if fresh != none { fresh.copy() } else { slots_after(lent.slots(bag), bag, ops) }) else return STATUS_NOT_FOUND
+        let slots = (if fresh != none { fresh.copy() } else { slots_after(lent.slots(bag), bag, ops, self.has_own_menu(bag)) }) else return STATUS_NOT_FOUND
         s = unsafe { state_at(self.state) }
         s.value.next_inventory = (s.value.next_inventory + 1) & INVENTORY_SERIAL_MASK
         out = AbiHandle.make(HANDLE_INVENTORY, u32.wrap(s.value.next_inventory), u32.wrap(s.value.next_inventory >> 32))
@@ -11679,13 +11700,18 @@ impl HostV1 for CoreHost {
     }
 
     fn menu_close(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
-        if let err(e) = self.menu_of(player) { return e }
-        return self.queue_menu(MenuOp.Close(player.raw), 0)
+        let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
+        let status = self.queue_menu(MenuOp.Close(player.raw), 0)
+        if status == STATUS_OK { self.menu_closes(player.raw, view.number == 0) }
+        return status
     }
 
     fn menu_leave(mut self, ctx: CtxToken, player: AbiHandle) -> i32 {
         let view = match self.menu_of(player) { ok(v) => v, err(e) => return e }
-        return if view.number == 0 { STATUS_OK } else { self.queue_menu(MenuOp.Leave(player.raw), 0) }
+        if view.number == 0 { return STATUS_OK }
+        let status = self.queue_menu(MenuOp.Leave(player.raw), 0)
+        if status == STATUS_OK { self.menu_closes(player.raw, false) }
+        return status
     }
 
     fn menu_set_title(mut self, ctx: CtxToken, player: AbiHandle, title: List<u8>) -> i32 {

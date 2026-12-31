@@ -568,7 +568,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | O jogador. |
 
-Resultado: `bytes`. Um composto NBT: `number`, outro a cada abertura, `id`, o ID de contêiner que os pacotes trazem, 0 para o próprio, `last_id`, o último que um menu dele teve, que o próximo segue, de 1 a 100, `menu`, o ID do tipo de menu, `inventory` para o próprio ou `mount` para o de um animal, `size`, os espaços acima dos do jogador, `slots`, todos eles, e `title`. Os que ele tiver: `container`, o do próprio plugin, `world` e `pos` do bloco, `entity`, `of`, o ID do bloco ou do tipo de entidade, `name`, o que está escrito em uma bigorna, e `offers`, o que um comerciante vende.
+Resultado: `bytes`. Um composto NBT: `number`, outro a cada abertura, `id`, o ID de contêiner que os pacotes trazem, 0 para o próprio, `last_id`, o último que um menu dele teve, que o próximo segue, de 1 a 100, `menu`, o ID do tipo de menu, `inventory` para o próprio ou `mount` para o de um animal, `size`, os espaços acima dos do jogador, `slots`, todos eles, e `title`. Os que ele tiver: `container`, o do próprio plugin, `world` e `pos` do bloco, `entity`, `of`, o ID do bloco ou do tipo de entidade, `name`, o que está escrito em uma bigorna, e `offers`, o que um comerciante vende. `keeps` é 1 quando o conteúdo fica no menu ao fechar, em vez de voltar para o jogador.
 
 ## inventory_find
 

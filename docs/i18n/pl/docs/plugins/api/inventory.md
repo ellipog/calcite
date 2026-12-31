@@ -568,7 +568,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Gracz. |
 
-Wynik: `bytes`. Złożony tag NBT: `number`, inny przy każdym otwarciu, `id`, czyli ID pojemnika w pakietach, 0 dla własnego, `last_id`, czyli ostatnie ID menu tego gracza, po którym następuje kolejne, od 1 do 100, `menu`, czyli ID typu menu, `inventory` dla własnego lub `mount` dla zwierzęcia, `size`, czyli liczba slotów powyżej własnych, `slots`, czyli liczba wszystkich, oraz `title`. Jeśli występują: `container`, czyli własny pojemnik wtyczki, `world` i `pos` bloku, `entity`, `of`, czyli ID typu bloku lub bytu, `name`, czyli tekst wpisany w kowadle, i `offers`, czyli oferty handlarza.
+Wynik: `bytes`. Złożony tag NBT: `number`, inny przy każdym otwarciu, `id`, czyli ID pojemnika w pakietach, 0 dla własnego, `last_id`, czyli ostatnie ID menu tego gracza, po którym następuje kolejne, od 1 do 100, `menu`, czyli ID typu menu, `inventory` dla własnego lub `mount` dla zwierzęcia, `size`, czyli liczba slotów powyżej własnych, `slots`, czyli liczba wszystkich, oraz `title`. Jeśli występują: `container`, czyli własny pojemnik wtyczki, `world` i `pos` bloku, `entity`, `of`, czyli ID typu bloku lub bytu, `name`, czyli tekst wpisany w kowadle, i `offers`, czyli oferty handlarza. `keeps` ma wartość 1, gdy zawartość po zamknięciu zostaje w menu, zamiast wrócić do gracza.
 
 ## inventory_find
 

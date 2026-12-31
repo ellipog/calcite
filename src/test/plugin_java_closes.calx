@@ -1,0 +1,224 @@
+/// What the rest of a plugin's call sees and does once it has closed a player's menu, opened another one, put something on the cursor or sent them to
+/// another world (CAL-2839). On Paper what was on the cursor and in a crafting grid is back in the inventory by then, so `clear()` takes it: arenas empty a
+/// player so, and nobody is to carry an item in. In every case all five stones have to be somewhere, or nowhere where the plugin cleared them. All of it is as
+/// recorded on Paper 26.4.1 (rounds 208 and 209), but for what `getOpenInventory` gives after a trip to another world.
+module test.plugin_java_closes
+
+import protocol.play.{ServerboundPlayerLoaded, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, load_nether, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
+
+const CLOSES: str = #"
+field Player ann
+field Inventory menu
+field PlayerInventory has
+enable
+  menu = Bukkit.createInventory(null, 27, "Menu")
+on PlayerJoinEvent
+  ann = e.getPlayer()
+  has = ann.getInventory() as PlayerInventory
+on InventoryCloseEvent
+  log "close", e.getReason(), e.getInventory().getType(), "cursor", e.getPlayer().getItemOnCursor(), "slot", has.getItem(0)
+on PlayerDropItemEvent
+  log "drop", e.getItemDrop().getItemStack()
+command ready
+  ann.closeInventory()
+  has.clear()
+  menu.clear()
+command empty
+  has.clear()
+command some
+  has.setItem(3, new ItemStack(Material.STONE, 62))
+command cursor
+  ann.setItemOnCursor(new ItemStack(Material.STONE, 5))
+command grid
+  ann.getOpenInventory().setItem(2, new ItemStack(Material.STONE, 5))
+command menu
+  ann.openInventory(menu)
+command shut
+  ann.closeInventory()
+command does
+  String how = Arrays.asList(args).get(0) as String
+  if how.equals("close")
+    ann.closeInventory()
+  end
+  if how.equals("opens")
+    ann.openInventory(menu)
+  end
+  if how.equals("bench")
+    ann.openWorkbench(null, true)
+  end
+  if how.equals("nether")
+    ann.teleport(new Location(Bukkit.getWorld("world_nether"), 0.5, 100.0, 0.5))
+  end
+  if how.equals("near")
+    ann.teleport(ann.getLocation().add(1.0, 0.0, 0.0))
+  end
+  if how.equals("putsfirst")
+    ann.setItemOnCursor(new ItemStack(Material.DIRT, 3))
+    ann.closeInventory()
+  end
+  if how.equals("puts")
+    ann.closeInventory()
+    ann.setItemOnCursor(new ItemStack(Material.DIRT, 3))
+  end
+  log "then", ann.getOpenInventory().getType(), "cursor", ann.getItemOnCursor(), "slots", has.getItem(0), has.getItem(3), has.contains(Material.STONE)
+  if Boolean.parseBoolean(Arrays.asList(args).get(1) as String)
+    has.clear()
+    log "cleared", has.getItem(0), has.contains(Material.STONE)
+  end
+"#
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+}
+
+impl Scene {
+    fn heard(mut self) -> List<String> {
+        self.s.listen()
+        let out = self.s.log.filter(|l| l.starts_with("[closes] ")).map(|l| l.trim_prefix("[closes] ").replace("ItemStack\{", "").replace(" x 5\}", "x5").replace(" x 3\}", "x3").replace("AIR x 0\}", "-").replace("AIR x 1\}", "-"))
+        self.s.log.clear()
+        return out
+    }
+
+    fn count(mut self, line: String) -> i32 {
+        let answer = answer_fast(mut self.s.rig, line)
+        let (_, n) = answer.trim_end().split_once("Count: ") else return 0
+        return i32.parse(n) ?? 0
+    }
+
+    // How much stone is carried, on the cursor and in the grid too, and lies about, wherever that is.
+    fn stones(mut self) -> i32 {
+        var all = 0
+        for place in ["container.*", "weapon.offhand", "player.cursor", "player.crafting.*"] { all += self.count("execute if items entity Ann {place} stone") }
+        for n in 1i32..11 { all += n * self.count("execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:stone\",count:{n}\}\}]") }
+        return all
+    }
+
+    // Ann with the five stones on the cursor or in the grid of `menu`.
+    fn begins(mut self, menu: str, place: str) {
+        for l in ["execute in minecraft:overworld run tp Ann 0.5 -60 0.5 180 0", "ready", "ready", "kill @e[type=item]"] {
+            self.s.rig.console(l)
+            self.s.rig.tick_n(2)
+            self.s.rig.accept_pending(self.ann)
+        }
+        self.s.rig.send(self.ann, packet(ServerboundPlayerLoaded {}, State.Play))
+        match menu {
+            "barrel" => self.uses(2, 0),
+            "bench" => self.uses(2, 1),
+            "menu" => self.s.rig.console("menu"),
+            _ => {},
+        }
+        self.s.rig.console(place)
+        self.s.rig.tick_n(2)
+        _ = self.heard()
+    }
+
+    fn uses(mut self, x: i32, z: i32) {
+        self.s.rig.send(self.ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: -60, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 0.9f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+        self.s.rig.tick_n(2)
+    }
+
+    // Does `how` with the stone in `place` of `menu`, once with `clear()` after it in the same call and once without.
+    fn plays(mut self, menu: str, place: str, how: str) {
+        let what = "{menu}, the stone in the {place}, {how}"
+        let was_open = match menu { "barrel" => "BARREL", "bench" => "WORKBENCH", "menu" => "CHEST", _ => "CRAFTING" }
+        // A menu that opens over their own inventory leaves that as it is, and so does a trip within the world.
+        let stays = how == "near" or (menu == "none" and (how == "opens" or how == "bench"))
+        // What a plugin puts on the cursor takes the place of what's there.
+        let is_replaced = how == "putsfirst" and place == "cursor"
+        for clears in [false, true] {
+            self.begins(menu, place)
+            self.s.rig.console("does {how} {clears}")
+            self.s.rig.tick_n(1)
+            let then = self.heard().filter(|l| l.starts_with("then ")).join("; ")
+            let open = match how {
+                "opens" => "CHEST",
+                "bench" => "WORKBENCH",
+                "near" => was_open,
+                // On Paper it's their own by then. Here the old one closes once the call is over.
+                "nether" => was_open,
+                _ => "CRAFTING",
+            }
+            let cursor = if how == "puts" { "DIRTx3" } else if how == "near" and place == "cursor" { "STONEx5" } else { "-" }
+            let slot = if stays { "null" } else if how == "putsfirst" { "DIRTx3" } else { "STONEx5" }
+            self.s.want(then == "then {open} cursor {cursor} slots {slot} null {not stays and not is_replaced}", "{what}: the rest of the call sees {then}")
+            self.s.rig.tick_n(5)
+            self.s.rig.accept_pending(self.ann)
+            self.s.rig.tick_n(2)
+            // What's under the menu that's open, or in its grid, is back where it was or in the inventory once that closes.
+            if stays {
+                self.s.rig.console("shut")
+                self.s.rig.tick_n(3)
+            }
+            let after = self.stones()
+            let want = if is_replaced or (clears and not stays) { 0 } else { 5 }
+            self.s.want(after == want, "{what}{if clears { ", and clears" } else { "" }}: {after} stones afterwards, not {want}")
+            if how == "puts" {
+                let dirt = self.count("execute if items entity Ann player.cursor dirt")
+                self.s.want(dirt == 3, "{what}: {dirt} of 3 dirt on the cursor")
+            }
+        }
+    }
+
+    fn fills(mut self) {
+        for n in 0..36 { self.s.rig.console("item replace entity Ann container.{n} with dirt 64") }
+    }
+
+    // With no room, or some on top of others: what doesn't fit is thrown as the menu closes, and nothing's lost.
+    fn full(mut self, menu: str, place: str) {
+        self.begins(menu, place)
+        self.fills()
+        self.s.rig.console("does close false")
+        self.s.rig.tick_n(6)
+        let heard = self.heard()
+        let there = self.stones()
+        self.s.want(there == 5 and heard.contains("drop STONEx5"), "{menu}, {place}, no room: {there} stones, and {heard}")
+        self.begins(menu, place)
+        self.fills()
+        self.s.rig.console("some")
+        self.s.rig.console("does close false")
+        self.s.rig.tick_n(6)
+        let some_there = self.stones()
+        let fell = self.heard()
+        self.s.want(some_there == 67 and fell.contains("drop STONEx3"), "{menu}, {place}, room for two: {some_there} stones of 67")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    let jar = join(dir.copy(), "Closes.jar")
+    write(jar.copy(), plugin_jar("Closes", CLOSES))!
+    let report = convert(calx, [jar], join(folder, "Closes.calcite"))
+    assert(not report.contains("aren't there"), report)
+    var h = Scene { s: Server.start(dir.copy(), saves: true) }
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:show_advancement_messages false", "forceload add 0 0"] { h.s.rig.console(l) }
+    load_nether(mut h.s.rig)
+    h.ann = h.s.join("Ann")
+    h.s.rig.accept_pending(h.ann)
+    for l in ["gamemode survival Ann", "setblock 2 -60 0 barrel", "setblock 2 -60 1 crafting_table", "tp Ann 0.5 -60 0.5 180 0"] { h.s.rig.console(l) }
+    h.s.rig.tick_n(3)
+    for (menu, place) in [("none", "cursor"), ("none", "grid"), ("barrel", "cursor"), ("bench", "cursor"), ("bench", "grid"), ("menu", "cursor")] {
+        for how in ["close", "opens", "bench", "nether", "near", "puts", "putsfirst"] { h.plays(menu, place, how) }
+        h.full(menu, place)
+    }
+    h.s.stop()
+    for w in h.s.wrong { println(w) }
+    assert(h.s.wrong.is_empty() and h.s.faults.is_empty(), "{h.s.wrong.len()} aren't as they should be:\n{h.s.wrong.join("\n")}\nfaults: {h.s.faults}")
+    remove_dir_all(dir)!
+    println("ok")
+}

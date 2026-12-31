@@ -568,7 +568,7 @@ int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, si
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
 
-結果: `bytes`. NBTコンパウンド: 開くたびに変わる`number`、パケットが使うコンテナーIDの`id`（自分のものは0）、プレイヤーのメニューが最後に使ったIDの`last_id`（1から100までで、次のメニューはその次）、メニュータイプのIDの`menu`（自分のものは`inventory`、動物のものは`mount`）、自分のスロットより上の数の`size`、全スロット数の`slots`、`title`。あるものだけ: プラグイン自身の`container`、ブロックの`world`と`pos`、`entity`、ブロックまたはエンティティタイプのIDの`of`、金床に入力された`name`、商人が売るものの`offers`。
+結果: `bytes`. NBTコンパウンド: 開くたびに変わる`number`、パケットが使うコンテナーIDの`id`（自分のものは0）、プレイヤーのメニューが最後に使ったIDの`last_id`（1から100までで、次のメニューはその次）、メニュータイプのIDの`menu`（自分のものは`inventory`、動物のものは`mount`）、自分のスロットより上の数の`size`、全スロット数の`slots`、`title`。あるものだけ: プラグイン自身の`container`、ブロックの`world`と`pos`、`entity`、ブロックまたはエンティティタイプのIDの`of`、金床に入力された`name`、商人が売るものの`offers`。`keeps` は、閉じるときに中身がプレイヤーに戻らずメニューに残る場合に 1。
 
 ## inventory_find
 
