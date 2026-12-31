@@ -1174,7 +1174,7 @@ Ustaw `duration` po uwzględnieniu standardowego skalowania w grze. Podaj dodatn
 | `"spawn_change"` | Nie | `world`, `was_world`, `was`, `was_yaw`, `was_pitch` |
 | `"block_shear"` | Tak | `player`, `pos`, `item`, `hand`, `items`* |
 | `"dispenser_shear"` | Tak | `entity`, `world`, `pos`, `item`, `items`* |
-| `"block_uncover"` | Tak | `player`, `pos`, `state`, `item`*, `item_data`* |
+| `"block_uncover"` | Tak | `player`, `pos`, `state`, `item`*, `item_data`*? |
 | `"beacon_change"` | Tak | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 | `"world_state_change"` | Nie | `world`, `what`, `cause`, `before`, `after` |
 | `"game_rule_change"` | Nie | `rule`, `cause`, `before`, `after`, `world`? |

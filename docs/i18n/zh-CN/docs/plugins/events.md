@@ -1174,7 +1174,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"spawn_change"` | 否 | `world`, `was_world`, `was`, `was_yaw`, `was_pitch` |
 | `"block_shear"` | 是 | `player`, `pos`, `item`, `hand`, `items`* |
 | `"dispenser_shear"` | 是 | `entity`, `world`, `pos`, `item`, `items`* |
-| `"block_uncover"` | 是 | `player`, `pos`, `state`, `item`*, `item_data`* |
+| `"block_uncover"` | 是 | `player`, `pos`, `state`, `item`*, `item_data`*? |
 | `"beacon_change"` | 是 | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 | `"world_state_change"` | 否 | `world`、`what`、`cause`、`before`、`after` |
 | `"game_rule_change"` | 否 | `rule`、`cause`、`before`、`after`、`world`? |

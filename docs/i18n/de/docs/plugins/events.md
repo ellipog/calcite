@@ -1174,7 +1174,7 @@ Setze `duration` nach der Skalierung durch Vanilla auf eine positive Tickzahl od
 | `"spawn_change"` | Nein | `world`, `was_world`, `was`, `was_yaw`, `was_pitch` |
 | `"block_shear"` | Ja | `player`, `pos`, `item`, `hand`, `items`* |
 | `"dispenser_shear"` | Ja | `entity`, `world`, `pos`, `item`, `items`* |
-| `"block_uncover"` | Ja | `player`, `pos`, `state`, `item`*, `item_data`* |
+| `"block_uncover"` | Ja | `player`, `pos`, `state`, `item`*, `item_data`*? |
 | `"beacon_change"` | Ja | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 | `"world_state_change"` | Nein | `world`, `what`, `cause`, `before`, `after` |
 | `"game_rule_change"` | Nein | `rule`, `cause`, `before`, `after`, `world`? |

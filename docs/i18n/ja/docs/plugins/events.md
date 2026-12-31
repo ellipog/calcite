@@ -1174,7 +1174,7 @@ API 1.164 以降、ネザーポータル、エンドポータル、エンドゲ�
 | `"spawn_change"` | いいえ | `world`, `was_world`, `was`, `was_yaw`, `was_pitch` |
 | `"block_shear"` | はい | `player`, `pos`, `item`, `hand`, `items`* |
 | `"dispenser_shear"` | はい | `entity`, `world`, `pos`, `item`, `items`* |
-| `"block_uncover"` | はい | `player`, `pos`, `state`, `item`*, `item_data`* |
+| `"block_uncover"` | はい | `player`, `pos`, `state`, `item`*, `item_data`*? |
 | `"beacon_change"` | はい | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 | `"world_state_change"` | いいえ | `world`, `what`, `cause`, `before`, `after` |
 | `"game_rule_change"` | いいえ | `rule`, `cause`, `before`, `after`, `world`? |

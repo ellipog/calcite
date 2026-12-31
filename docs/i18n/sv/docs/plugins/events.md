@@ -1174,7 +1174,7 @@ Sätt `duration` efter vanillas skalning, i positiva tickar eller `-1` för oän
 | `"spawn_change"` | nej | `world`, `was_world`, `was`, `was_yaw`, `was_pitch` |
 | `"block_shear"` | ja | `player`, `pos`, `item`, `hand`, `items`* |
 | `"dispenser_shear"` | ja | `entity`, `world`, `pos`, `item`, `items`* |
-| `"block_uncover"` | ja | `player`, `pos`, `state`, `item`*, `item_data`* |
+| `"block_uncover"` | ja | `player`, `pos`, `state`, `item`*, `item_data`*? |
 | `"beacon_change"` | ja | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 | `"world_state_change"` | nej | `world`, `what`, `cause`, `before`, `after` |
 | `"game_rule_change"` | nej | `rule`, `cause`, `before`, `after`, `world`? |

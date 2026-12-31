@@ -1174,7 +1174,7 @@ Set `duration` after vanilla scaling, in positive ticks or `-1` for infinite. Fo
 | `"spawn_change"` | no | `world`, `was_world`, `was`, `was_yaw`, `was_pitch` |
 | `"block_shear"` | yes | `player`, `pos`, `item`, `hand`, `items`* |
 | `"dispenser_shear"` | yes | `entity`, `world`, `pos`, `item`, `items`* |
-| `"block_uncover"` | yes | `player`, `pos`, `state`, `item`*, `item_data`* |
+| `"block_uncover"` | yes | `player`, `pos`, `state`, `item`*, `item_data`*? |
 | `"beacon_change"` | yes | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 | `"world_state_change"` | no | `world`, `what`, `cause`, `before`, `after` |
 | `"game_rule_change"` | no | `rule`, `cause`, `before`, `after`, `world`? |

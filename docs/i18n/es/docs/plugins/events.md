@@ -1174,7 +1174,7 @@ Establece `duration` tras el ajuste del juego en ticks positivos o `-1` para que
 | `"spawn_change"` | no | `world`, `was_world`, `was`, `was_yaw`, `was_pitch` |
 | `"block_shear"` | sí | `player`, `pos`, `item`, `hand`, `items`* |
 | `"dispenser_shear"` | sí | `entity`, `world`, `pos`, `item`, `items`* |
-| `"block_uncover"` | sí | `player`, `pos`, `state`, `item`*, `item_data`* |
+| `"block_uncover"` | sí | `player`, `pos`, `state`, `item`*, `item_data`*? |
 | `"beacon_change"` | sí | `player`, `pos`, `primary`*, `secondary`*, `consume`* |
 | `"world_state_change"` | no | `world`, `what`, `cause`, `before`, `after` |
 | `"game_rule_change"` | no | `rule`, `cause`, `before`, `after`, `world`? |
