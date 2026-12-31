@@ -236,7 +236,7 @@ Aby pokazać listę przez [`dialog_show`](virtual-objects.md#pause-screen-dialog
 | `REGISTRY_MOB_EFFECT` | `category` o wartości `beneficial`, `harmful` lub `neutral`, `color` w formacie `0xRRGGBB` oraz `instant`. `modifiers` to lista tego, co efekt zmienia, dopóki trwa, każda pozycja z `attribute`, atrybutem z gry podstawowej, który może wystąpić tylko raz, `amount`, czyli wartością na poziom, i `operation`: `add_value` (domyślnie), `add_multiplied_base` lub `add_multiplied_total`. Za wszystko inne odpowiada wtyczka. Gracze i moby zachowują go po zapisie, a `/effect` nadaje go po ID. Klient dowiaduje się o nim tylko wtedy, gdy zawiera go mapowanie. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` wskazuje grafikę w atlasie `map_decorations` klienta (domyślnie identyfikator samego wpisu). `show_on_item_frame` określa, czy znacznik jest widoczny na mapie w ramce (domyślnie nie). `track_count` określa, czy znacznik wlicza się do limitu 256 dekoracji, po przekroczeniu którego nie można już dodawać sztandarów do mapy (domyślnie nie). Aby umieścić taki znacznik na mapie, użyj [`live_map_mark`](live-instance.md#marks-on-maps). Klient, który nie zna tego typu, nie otrzymuje takich znaczników. |
 
-Jeśli we wpisie brakuje klucza, obowiązuje jego wartość domyślna. Host zachowuje też klucze, których nie rozpoznaje. Dla bloków i typów bytów możesz dodatkowo podać `callbacks`, czyli opisaną poniżej listę metod obsługiwanych przez wtyczkę. Biomy i typy obrażeń zachowują podaną definicję. Host sprawdza [zaklęcia](#enchantments) tym samym kodekiem co w paczkach danych.
+Jeśli we wpisie brakuje klucza, obowiązuje jego wartość domyślna. Host zachowuje też klucze, których nie rozpoznaje. Dla bloków i typów bytów możesz dodatkowo podać `callbacks`, czyli opisaną poniżej listę metod obsługiwanych przez wtyczkę. Biomy, typy wymiarów i typy obrażeń zachowują podaną definicję, czyli zawartość wpisu z paczki danych. Podaj wszystkie klucze z pliku vanilla, które odczytują klienty, bo inaczej klient nie dołączy do gry. Host sprawdza [zaklęcia](#enchantments) tym samym kodekiem co w paczkach danych.
 
 Typy obrażeń z wtyczek następują po typach z wybranych pakietów. Pakiet może uwzględnić `frost:chill` w `data/minecraft/tags/damage_type/is_freezing.json`. Tag i zarejestrowana definicja działają od pierwszego trafienia. Pakiet i wtyczka nie mogą definiować tego samego typu.
 
@@ -245,6 +245,20 @@ Blok, którego definicja ma `container`, jest też osiągalny dla instancji live
 Blok, którego definicja ma `storage: 1b`, pozwala instancjom innych wtyczek korzystać z jego magazynu zasobów przez `live_storage_read` i `live_storage_move` z podanym `StorageKind`: przedmiot, płyn lub energia. Jego instancja odpowiada na `storage_read` i `storage_move`, a dla nieobsługiwanych rodzajów nie zwraca niczego. Bez `storage` takie wywołania dają `not_found`, a instancja bloku nie jest pytana. Interfejs `container` oparty na slotach pozostaje osobny, dla lejów i ekwipunków. Wtyczka po stronie wywołującej może użyć magazynów z typami z [`calcite.transfer`](live-instance.md#containers-and-stacks).
 
 Definicja przedmiotu również może mieć `storage: 1b`. Instancje innych wtyczek mogą wtedy odczytywać i zmieniać jego zawartość przez `live_item_storage_read` i `live_item_storage_move`. Zobacz [Instancje live](live-instance.md#containers-and-stacks).
+
+### Biomy i typy wymiarów {#biomes-and-dimension-types}
+
+Światy znają wpisy wtyczki w `REGISTRY_BIOME` i `REGISTRY_DIMENSION_TYPE` tak samo jak wpisy vanilla. [`world_create`](worlds-and-blocks.md) przyjmuje typ wymiaru wtyczki. Zapisy sekcji, edycje, dostawcy generowania świata, `/fillbiome` i `/locate biome` przyjmują jej biomy, a w chunkach zapisuje się je pod nazwą.
+
+```calx
+_ = try ctx.registry_register(REGISTRY_BIOME, String("maze"), try nbt(#"{temperature: 0.8f, downfall: 0.4f, has_precipitation: 0b, effects: {water_color: 4159204}, attributes: {"minecraft:visual/fog_color": "#c8b45a"}}"#))
+_ = try ctx.registry_register(REGISTRY_DIMENSION_TYPE, String("level"), try nbt(#"{min_y: 0, height: 128, logical_height: 128, has_skylight: 0b, has_ceiling: 1b, has_fixed_time: 1b, has_ender_dragon_fight: 0b, ambient_light: 0.5f, coordinate_scale: 1.0d, infiniburn: "#minecraft:infiniburn_overworld", monster_spawn_light_level: 0, monster_spawn_block_light_limit: 0, attributes: {}}"#))
+```
+
+- `min_y` i `height` muszą być wielokrotnościami 16, a świat musi mieścić się między -2032 a 2032. W przeciwnym razie świat się nie otworzy.
+- Generatory vanilla nie umieszczają biomu wtyczki. Do świata wstawia go sama wtyczka.
+- Bez wtyczki chunk zapisany z jej biomem ma w tym miejscu `minecraft:plains`.
+- Nie wymieniaj ich w tagu paczki danych. Tagi wczytują się przed tymi wpisami, więc serwer się nie uruchomi.
 
 ### Obracanie i odbijanie bloków {#blocks-that-turn}
 
