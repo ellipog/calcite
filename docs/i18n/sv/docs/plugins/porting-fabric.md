@@ -106,7 +106,7 @@ Ett återanrop i Fabric som returnerar `false` eller `InteractionResult.FAIL` bl
 | `AttachmentRegistry`, `SavedData` | [`@save` och `@session`](data-and-config.md) för en spelare, en entitet, en chunk, en värld eller pluginen |
 | Data på en egen blockentitet | [`BlockIdentity`](data-and-config.md#data-on-a-custom-block-entity) eller `live_block_entity_write` i en liveinstans |
 | En konfigurationsfil eller ett konfigurationsbibliotek | [`@config`](data-and-config.md#config) med inställningar i `plugins/<id>/config.toml` |
-| `Storage<T>` i Transfer API | I en liveinstans använder du [`calcite.transfer`](live-instance.md#containers-and-stacks) för att komma åt en annan plugins resurslager. Svara på `storage_read` och `storage_move` för att ge andra tillgång till ditt eget lager. |
+| `Storage<T>` i Transfer API | I en liveinstans använder du [`calcite.transfer`](live-instance.md#containers-and-stacks) för att komma åt en annan plugins resurslager. Svara på `storage_read` och `storage_move` för att ge andra tillgång till ditt eget lager. [Enheter och namnen i de andra laddarna](porting-neoforge.md#items-fluids-and-energy) |
 | Ett API för andra moddar | [Tjänster](services.md) |
 
 Som standard laddas pluginens `data/` efter världens datapaket och har företräde framför dem. En Fabric-modds filer har lägre prioritet än världens datapaket. Behåll den ordningen genom att ange [`below_world`](registries.md#in-a-data-pack) i pluginens `pack.mcmeta`.

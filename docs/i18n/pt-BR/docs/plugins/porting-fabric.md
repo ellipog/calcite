@@ -106,7 +106,7 @@ Um callback do Fabric que retorna `false` ou `InteractionResult.FAIL` vira um ha
 | `AttachmentRegistry`, `SavedData` | [`@save` e `@session`](data-and-config.md) para um jogador, uma entidade, um chunk, um mundo ou o plugin |
 | Dados de uma entidade de bloco personalizada | [`BlockIdentity`](data-and-config.md#data-on-a-custom-block-entity), ou `live_block_entity_write` em uma instância live |
 | Um arquivo ou uma biblioteca de configuração | [`@config`](data-and-config.md#config), com as configurações em `plugins/<id>/config.toml` |
-| `Storage<T>` da Transfer API | Em uma instância live, use [`calcite.transfer`](live-instance.md#containers-and-stacks) para acessar o armazenamento de outro plugin e responda a `storage_read` e `storage_move` para oferecer o seu |
+| `Storage<T>` da Transfer API | Em uma instância live, use [`calcite.transfer`](live-instance.md#containers-and-stacks) para acessar o armazenamento de outro plugin e responda a `storage_read` e `storage_move` para oferecer o seu. [Unidades e nomes dos outros loaders](porting-neoforge.md#items-fluids-and-energy) |
 | Uma API para outros mods | [Serviços](services.md) |
 
 Por padrão, a pasta `data/` de um plugin carrega depois dos data packs do mundo e tem prioridade sobre eles. Os arquivos de um mod do Fabric carregam com prioridade menor que a desses data packs. Para manter essa ordem, defina [`below_world`](registries.md#in-a-data-pack) no arquivo `pack.mcmeta` do plugin.

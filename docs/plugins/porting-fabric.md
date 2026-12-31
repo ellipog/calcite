@@ -106,7 +106,7 @@ A Fabric callback that returns `false` or `InteractionResult.FAIL` becomes a han
 | `AttachmentRegistry`, `SavedData` | [`@save` and `@session`](data-and-config.md) for a player, an entity, a chunk, a world or the plugin |
 | Data on a block entity of your own | [`BlockIdentity`](data-and-config.md#data-on-a-custom-block-entity), or `live_block_entity_write` in a live instance |
 | A config file or library | [`@config`](data-and-config.md#config), kept in `plugins/<id>/config.toml` |
-| Transfer API's `Storage<T>` | In a live instance, [`calcite.transfer`](live-instance.md#containers-and-stacks) to reach another plugin's storage, and answers to `storage_read` and `storage_move` to offer your own |
+| Transfer API's `Storage<T>` | In a live instance, [`calcite.transfer`](live-instance.md#containers-and-stacks) to reach another plugin's storage, and answers to `storage_read` and `storage_move` to offer your own. [Units and the other loaders' names](porting-neoforge.md#items-fluids-and-energy) |
 | An API for other mods | [Services](services.md) |
 
 By default a plugin's `data/` loads after the world's packs and wins over them. A Fabric mod's files load below them. To keep it that way, set [`below_world`](registries.md#in-a-data-pack) in the plugin's `pack.mcmeta`.

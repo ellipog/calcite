@@ -106,7 +106,7 @@ Fabric 中返回 `false` 或 `InteractionResult.FAIL` 的回调，要改写为�
 | `AttachmentRegistry`、`SavedData` | 用 [`@save` 和 `@session`](data-and-config.md) 按玩家、实体、区块、世界或插件保存记录 |
 | 自定义方块实体上的数据 | [`BlockIdentity`](data-and-config.md#data-on-a-custom-block-entity)，或在 live 实例中用 `live_block_entity_write` |
 | 配置文件或配置库 | [`@config`](data-and-config.md#config)，配置保存在 `plugins/<id>/config.toml` 中 |
-| Transfer API 的 `Storage<T>` | 在 live 实例中，用 [`calcite.transfer`](live-instance.md#containers-and-stacks) 访问其他插件的存储，响应 `storage_read` 和 `storage_move` 来提供自己的存储 |
+| Transfer API 的 `Storage<T>` | 在 live 实例中，用 [`calcite.transfer`](live-instance.md#containers-and-stacks) 访问其他插件的存储，响应 `storage_read` 和 `storage_move` 来提供自己的存储。[单位和其他加载器的名称](porting-neoforge.md#items-fluids-and-energy) |
 | 供其他模组使用的 API | [服务](services.md) |
 
 默认情况下，插件的 `data/` 在世界的数据包之后加载，优先级更高。Fabric 模组的文件优先级则低于世界的数据包。要保留 Fabric 的优先级，请在插件的 `pack.mcmeta` 中设置 [`below_world`](registries.md#in-a-data-pack)。

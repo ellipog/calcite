@@ -135,3 +135,4 @@ Sidorna beskriver ABI 1.178. Värden implementerar inte varje funktion och utlö
 25. [Testa en plugin](../../docs/plugins/testing.md)
 26. [API för pluginbutiken](../../docs/plugins/store-api.md)
 27. [Porta en Fabric-modd](../../docs/plugins/porting-fabric.md)
+28. [Porta en NeoForge- eller Forge-modd](../../docs/plugins/porting-neoforge.md)

@@ -106,7 +106,7 @@ Funkcję zwrotną Fabric, która zwraca `false` lub `InteractionResult.FAIL`, za
 | `AttachmentRegistry`, `SavedData` | [`@save` i `@session`](data-and-config.md) dla gracza, bytu, chunka, świata lub wtyczki |
 | Dane własnej encji bloku | [`BlockIdentity`](data-and-config.md#data-on-a-custom-block-entity) lub `live_block_entity_write` w instancji live |
 | Plik konfiguracji lub biblioteka do jej obsługi | [`@config`](data-and-config.md#config) z ustawieniami w pliku `plugins/<id>/config.toml` |
-| `Storage<T>` z Transfer API | W instancji live użyj [`calcite.transfer`](live-instance.md#containers-and-stacks), aby uzyskać dostęp do magazynu zasobów innej wtyczki. Aby udostępnić własny, odpowiadaj na wywołania `storage_read` i `storage_move`. |
+| `Storage<T>` z Transfer API | W instancji live użyj [`calcite.transfer`](live-instance.md#containers-and-stacks), aby uzyskać dostęp do magazynu zasobów innej wtyczki. Aby udostępnić własny, odpowiadaj na wywołania `storage_read` i `storage_move`. [Jednostki i nazwy z innych platform](porting-neoforge.md#items-fluids-and-energy) |
 | API dla innych modów | [Usługi](services.md) |
 
 Domyślnie Calcite ładuje katalog `data/` wtyczki po paczkach danych świata, więc pliki wtyczki mają pierwszeństwo. Na platformie Fabric pliki moda mają niższy priorytet niż paczki świata. Aby zachować tę kolejność, ustaw [`below_world`](registries.md#in-a-data-pack) w pliku `pack.mcmeta` wtyczki.
