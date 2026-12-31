@@ -240,6 +240,8 @@ Las claves que una entrada no tiene toman su valor predeterminado, y las que el 
 
 Los tipos de daño de los plugins van después de los de los paquetes seleccionados. Un paquete puede incluir `frost:chill` en `data/minecraft/tags/damage_type/is_freezing.json`. El combate usa la etiqueta y la definición registrada desde el primer golpe. Un paquete y un plugin no pueden definir el mismo tipo.
 
+Al apilar objetos o comprobar una coincidencia exacta, el servidor compara los componentes de datos de un plugin por sus valores NBT almacenados. Por ejemplo, un plugin puede distinguir entre `"red"` y `"#FF5555"` en un campo llamado `color`. En `minecraft:custom_name`, ambos siguen representando el mismo color de texto.
+
 Un bloque cuya definición tiene `container` solo es accesible para la instancia live de otro plugin cuando la definición tiene también `container_shared: 1b`; sin ella esas llamadas dan `not_found` y la instancia del bloque no se consulta, mientras las tolvas, los soltadores y los fabricadores siguen llegando a él.
 
 Un bloque cuya definición tiene `storage: 1b` permite que las instancias de otros plugins accedan a su almacenamiento de recursos con `live_storage_read` y `live_storage_move`, indicando un `StorageKind`: objeto, fluido o energía. Su instancia responde `storage_read` y `storage_move`; a los tipos que no admite no responde nada. Sin `storage`, esas llamadas dan `not_found` y no se pregunta a la instancia del bloque. La interfaz `container`, basada en ranuras, sigue aparte para tolvas e inventarios. Un plugin que hace las llamadas puede usar los almacenamientos con tipo de [`calcite.transfer`](live-instance.md#containers-and-stacks).
