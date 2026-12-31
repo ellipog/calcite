@@ -508,6 +508,11 @@ fn spawn_lap(on: bool, at: mut Instant) -> u64 {
     return ns
 }
 
+fn frame_block(at: (i32, i32, i32)) -> i64 {
+    let (x, y, z) = at
+    return BlockPos { x: x, y: y, z: z }.pack()
+}
+
 fn terrain_bucket_of(k: i64) -> usize {
     let u = u64.wrap(k)
     return usize.wrap(((u ^ (u >> 32)) * 0x9e3779b97f4a7c15u64) >> 56)
@@ -2864,6 +2869,74 @@ fn weather_hit_kind(f: Facts, ticks: RandomTicks, block: u32) -> u8 {
     if class == "BlockBehaviour" or class == "SpreadingSnowyBlock" { return WEATHER_HIT_RUNS }
     if not ticks.checks_idle(block) { return WEATHER_HIT_STOPS }
     return if ticks.idle_reads_light(block) { WEATHER_HIT_IF_IDLE_LIT } else { WEATHER_HIT_IF_IDLE }
+}
+
+@test
+fn entity_listener_kinds_follow_the_live_list() {
+    var level = Level.new(0, 0)
+    let allay = EntityListener { id: 1, x: 0.0, y: 60.0, z: 0.0 }
+    let warden = EntityListener { id: 2, x: 1.0, y: 60.0, z: 0.0, warden: true }
+    assert(not level.has_entity_listeners(true, true))
+    level.add_listener(allay)
+    assert(level.has_entity_listeners(true, false) and not level.has_entity_listeners(false, true))
+    level.add_listener(warden)
+    assert(level.has_entity_listeners(true, false) and level.has_entity_listeners(false, true))
+    assert(not level.has_entity_listeners(false, false))
+    level.set_listening([warden])
+    assert(not level.has_entity_listeners(true, false) and level.has_entity_listeners(false, true))
+    var changed = warden
+    changed.warden = false
+    level.listener_now(0, changed)
+    assert(level.has_entity_listeners(true, false) and not level.has_entity_listeners(false, true))
+    level.listener_now(0, warden)
+    assert(not level.has_entity_listeners(true, false) and level.has_entity_listeners(false, true))
+    level.set_listening([])
+    assert(not level.has_entity_listeners(true, true))
+}
+
+// What a comparator reads of the frames on a block, found by the block, is what a walk through
+// every frame finds, as frames come, turn, move to another block and go.
+@test
+fn frames_by_block_match_a_walk_through_all() {
+    var level = Level.new(0, 0)
+    var all = Map<i32, ((i32, i32, i32), i32, i32)>()
+    var seed = 20261230u64
+    var alone = 0
+    var crowded = 0
+    for step in 0..6000 {
+        seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let r = i32.wrap((seed >> 33) & 0x3fffffffu64)
+        let id = r % 40
+        let at = (r / 40 % 3 - 1, r / 120 % 2 - 60, r / 240 % 3 - 1)
+        let dir = r / 720 % 6
+        if r / 4320 % 5 == 0 {
+            level.drop_frame(id)
+            _ = all.remove(id)
+        } else {
+            let signal = r / 21600 % 9
+            level.set_frame(id, at, dir, signal)
+            all.insert(id, (at, dir, signal))
+        }
+        // The block and side just touched, and one more that changes from step to step.
+        for (block, side) in [(at, dir), ((step % 3 - 1, step / 3 % 2 - 60, step / 6 % 3 - 1), step / 18 % 6)] {
+            var found: i32? = none
+            var n = 0
+            for (_, entry) in all {
+                let (where_it_is, d, signal) = entry
+                if where_it_is == block and d == side {
+                    n += 1
+                    found = some(signal)
+                }
+            }
+            let want = if n == 1 { found } else { none }
+            if n == 1 { alone += 1 } else if n > 1 { crowded += 1 }
+            let (x, y, z) = block
+            assert(level.frame_signal(x, y, z, side) == want, "step {step}: the frames on {x} {y} {z} facing {side}")
+        }
+    }
+    assert(alone > 500 and crowded > 100, "the walk met too few frames: {alone} alone, {crowded} together")
+    for id in 0..40 { level.drop_frame(id) }
+    assert(level.frames.is_empty() and level.frames_in.is_empty(), "a block kept frames that are gone")
 }
 
 @test
@@ -5552,6 +5625,8 @@ pub struct Level {
     pub listening: List<EntityListener> = List<EntityListener>()
     // Where each of `listening` is in it, by its entity and by where it hears from.
     listening_index: ListenerIndex = ListenerIndex()
+    // Every other listener belongs to an allay. Kept with the list, even across a rebuild.
+    listening_wardens: usize = 0
     /// How often `listening` was made anew or added to, by which its entities know whether it's
     /// still what they followed; and those in it a move put elsewhere since, `listener_at`
     /// (CAL-2665).
@@ -5827,7 +5902,9 @@ pub struct Level {
     egg_due: bool = false
     // The item frames here, by entity ID: each's block, the way it faces and its signal, as its
     // server keeps them, which a comparator reads (CAL-354).
-    frames: Map<i32, ((i32, i32, i32), i32, i32)> = Map<i32, ((i32, i32, i32), i32, i32)>()
+    frames: OpenHashMap<i32, ((i32, i32, i32), i32, i32)> = OpenHashMap<i32, ((i32, i32, i32), i32, i32)>()
+    // The same frames' IDs by the block each is in, packed, so a comparator reads only those there.
+    frames_in: OpenHashMap<i64, List<i32>> = OpenHashMap<i64, List<i32>>()
     // What the shulker boxes' lids opening into and the moving pistons push, in the order they
     // ticked, which the server's entities make (D695, CAL-445): each in its block entity's own
     // tick, `resume_block_entities` stopping there for it (CAL-1108).
@@ -22908,12 +22985,48 @@ impl Level {
 
     /// The item frame `id` on the block `at`, facing `dir`, giving `signal` (CAL-354).
     pub fn set_frame(mut self, id: i32, at: (i32, i32, i32), dir: i32, signal: i32) {
+        // Told every tick of each frame, nearly all of them as they were.
+        if let old = self.frames.find(id) {
+            if old == (at, dir, signal) { return }
+            let (was, _, _) = old
+            if was == at {
+                self.frames.insert(id, (at, dir, signal))
+                return
+            }
+            self.leave_frame_block(id, was)
+        }
         self.frames.insert(id, (at, dir, signal))
+        let p = frame_block(at)
+        if let ids = mut self.frames_in.find(p) {
+            ids.push(id)
+            return
+        }
+        self.frames_in.insert(p, [id])
+    }
+
+    // The frame `id` no longer among those in the block `at`.
+    fn leave_frame_block(mut self, id: i32, at: (i32, i32, i32)) {
+        let p = frame_block(at)
+        var empty = false
+        if let ids = mut self.frames_in.find(p) {
+            var i = 0usize
+            while i < ids.len() {
+                if ids[i] == id {
+                    _ = ids.remove(i)
+                    break
+                }
+                i += 1
+            }
+            empty = ids.is_empty()
+        }
+        if empty { _ = self.frames_in.remove(p) }
     }
 
     /// The item frame `id` gone (CAL-354).
     pub fn drop_frame(mut self, id: i32) {
-        if not self.frames.is_empty() {
+        if let old = self.frames.find(id) {
+            let (was, _, _) = old
+            self.leave_frame_block(id, was)
             _ = self.frames.remove(id)
         }
     }
@@ -23867,7 +23980,7 @@ impl Level {
     fn settled_wire(self, f: Facts, column: usize, x: i32, y: i32, z: i32) -> bool {
         if not self.wire_stable_hit(x, y, z) or self.neighbour_hooks or self.has_power_rule() or self.debug_views.neighbors { return false }
         if y <= self.min_section * 16 or not in_valid_across(x, z) or f.neighbour_kind(f.ids.redstone_wire) != NEIGH_WIRE { return false }
-        let below = self.columns.live_chunks[column].block(x & 15, y - 1, z & 15)
+        let below = self.columns.live_chunks[column].world_block(x, y - 1, z)
         if below >= STATE_COUNT or f.lidded(below) or f.block(below) == f.ids.moving_piston or f.has_offset_collision(below) { return false }
         return f.sturdy(below, UP, FULL_FACE)
     }
@@ -23944,7 +24057,7 @@ impl Level {
                             let ny = y + step_y(d)
                             let nz = z + step_z(d)
                             let s_opt: u32? = if same_chunk {
-                                some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                                some(self.columns.live_chunks[li].world_block(nx, ny, nz))
                             } else {
                                 self.state_or_report(f, nx, ny, nz)
                             }
@@ -24177,12 +24290,12 @@ impl Level {
                         let ncx = nx >> 4
                         let ncz = nz >> 4
                         let s_opt: u32? = if ncx == cx and ncz == cz {
-                            some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                            some(self.columns.live_chunks[li].world_block(nx, ny, nz))
                         } else {
                             let nk = pack_chunk(ncx, ncz)
                             if (self.columns.cf_get(nk) & CF_FULL) != 0u8 and self.read_cache_hit(nk, READ_FULL, true) {
                                 if let nli = self.columns.live_idx_get(nk) {
-                                    some(self.columns.live_chunks[nli].block(nx & 15, ny, nz & 15))
+                                    some(self.columns.live_chunks[nli].world_block(nx, ny, nz))
                                 } else {
                                     none
                                 }
@@ -24225,7 +24338,7 @@ impl Level {
                 let ny = y + step_y(d)
                 let nz = z + step_z(d)
                 let s_opt: u32? = if same_chunk {
-                    some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                    some(self.columns.live_chunks[li].world_block(nx, ny, nz))
                 } else {
                     self.state_or_report(f, nx, ny, nz)
                 }
@@ -24277,7 +24390,7 @@ impl Level {
                 let ny = y + step_y(d)
                 let nz = z + step_z(d)
                 let ns_opt: u32? = if same_chunk {
-                    some(self.columns.live_chunks[li].block(nx & 15, ny, nz & 15))
+                    some(self.columns.live_chunks[li].world_block(nx, ny, nz))
                 } else {
                     self.state_or_report(f, nx, ny, nz)
                 }
@@ -27093,6 +27206,9 @@ impl Level {
 
     /// The listener at `place` in `listening` is `now`, the same entity's, as its mob now has it.
     pub fn listener_now(mut self, place: usize, now: own EntityListener) {
+        if now.warden != self.listening[place].warden {
+            if now.warden { self.listening_wardens += 1 } else { self.listening_wardens -= 1 }
+        }
         self.listening_index.moved(place, now)
         self.listening[place] = now
     }
@@ -27100,6 +27216,10 @@ impl Level {
     /// Its entities' listeners are `listening` from now on.
     pub fn set_listening(mut self, listening: own List<EntityListener>) {
         self.listening_index.made(listening)
+        self.listening_wardens = 0
+        for l in listening {
+            if l.warden { self.listening_wardens += 1 }
+        }
         self.listening = listening
         self.listening_edits += 1
         self.listening_rev += 1u64
@@ -27108,6 +27228,7 @@ impl Level {
 
     /// Its entities' listeners have `l` after them from now on.
     pub fn add_listener(mut self, l: own EntityListener) {
+        if l.warden { self.listening_wardens += 1 }
         self.listening_index.added(l)
         self.listening.push(l)
         self.listening_edits += 1
@@ -43863,8 +43984,8 @@ impl BlockLevel for Level {
         self.set_block_entity_value(x, y, z, "last_vibration_frequency", Tag.Int(freq))
     }
 
-    fn has_entity_listeners(self) -> bool {
-        return not self.listening.is_empty()
+    fn has_entity_listeners(self, allays: bool, wardens: bool) -> bool {
+        return (wardens and self.listening_wardens != 0) or (allays and self.listening_wardens < self.listening.len())
     }
 
     // `broadcastEventToTracking` of the game event `event` at x, y, z, `DebugGameEventInfo`, to
@@ -44909,7 +45030,7 @@ impl BlockLevel for Level {
             let nx = lx + step_x(d)
             let ny = y + step_y(d)
             let nz = lz + step_z(d)
-            let ns = self.columns.live_chunks[li].block(nx, ny, nz)
+            let ns = self.columns.live_chunks[li].world_block(nx, ny, nz)
             let w = f.weak_signal(ns, d)
             var given = 0
             if w <= 15 {
@@ -44932,7 +45053,7 @@ impl BlockLevel for Level {
                         if n2x < 0 or n2x > 15 or n2z < 0 or n2z > 15 {
                             return none
                         }
-                        let s2 = self.columns.live_chunks[li].block(n2x, ny + step_y(d2), n2z)
+                        let s2 = self.columns.live_chunks[li].world_block(n2x, ny + step_y(d2), n2z)
                         if d == 0 and d2 >= 2 { floor[usize.wrap(d2 - 2)] = s2 }
                         let st = f.strong_signal(s2, d2)
                         if st == 0 or st == SIGNAL_FROM_WORLD {
@@ -44965,13 +45086,13 @@ impl BlockLevel for Level {
                 }
                 if cond {
                     if not above_conducts {
-                        let up_p = f.wire_power(self.columns.live_chunks[li].block(nx, y + 1, nz))
+                        let up_p = f.wire_power(self.columns.live_chunks[li].world_block(nx, y + 1, nz))
                         if up_p > wire_most {
                             wire_most = up_p
                         }
                     }
                 } else {
-                    let below = if have_floor { floor[usize.wrap(d - 2)] } else { self.columns.live_chunks[li].block(nx, y - 1, nz) }
+                    let below = if have_floor { floor[usize.wrap(d - 2)] } else { self.columns.live_chunks[li].world_block(nx, y - 1, nz) }
                     let dn_p = f.wire_power(below)
                     if dn_p > wire_most {
                         wire_most = dn_p
@@ -46991,10 +47112,12 @@ impl BlockAccess for Level {
 
     // The frames on the block are the ones held to it, `at`, as each's box is within it.
     fn frame_signal(self, x: i32, y: i32, z: i32, dir: i32) -> i32? {
+        if self.frames_in.is_empty() { return none }
         var found: i32? = none
         var n = 0
-        for (_, entry) in self.frames {
-            let (at, d, signal) = entry
+        let ids = self.frames_in.find(frame_block((x, y, z))) else return none
+        for id in ids {
+            let (at, d, signal) = self.frames.find(id) else continue
             if at == (x, y, z) and d == dir {
                 n += 1
                 found = some(signal)
