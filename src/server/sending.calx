@@ -32,7 +32,7 @@ import protocol.state.{State}
 import protocol.wire.{Writer, write_packet}
 import server.client_ids.{viewed_chunk}
 import server.contain.{CODEC_MARKER}
-import server.packet_counts.{PacketTally, Speaks, Traffic, body_kind, id_at}
+import server.packet_counts.{PacketTally, Dialect, Traffic, body_kind, id_at}
 import server.packet_fit.{Fit, Whole}
 import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, LET_GO, THRESHOLD, record, threshold_body}
 import server.link.{Link}
@@ -645,7 +645,7 @@ pub struct Outbox {
     /// What's to be done about a packet its client can't be sent (D3039).
     pub fits: Fits = Fits.All
     /// What its packets are, for a profile to count them (CAL-4084).
-    pub speaks: Speaks = Speaks()
+    pub speaks: Dialect = Dialect()
     // Whether the connection is the gate's, whose bytes go in records (CAL-1041).
     gated: bool = false
     // Whether its client goes on to another server of the network as it ends.
@@ -1195,13 +1195,13 @@ struct Batch {
     fit: Shared<Fit>? = none
     fits: Fits = Fits.All
     // What its packets are, where a profile counts them (CAL-4084).
-    counts: Speaks? = none
+    counts: Dialect? = none
 }
 
 // What a batch encoded for a profile had, and the time that took, of which compressing took `compress_ns`
 // (CAL-4084).
 struct Counted {
-    speaks: Speaks
+    speaks: Dialect
     packets: PacketTally = PacketTally()
     ns: u64 = 0
     compress_ns: u64 = 0
@@ -1618,8 +1618,9 @@ fn encode_or_fit(encoder: mut Encoder, packet: List<u8>, kept: bool, gated: bool
     let had = problems.len()
     var body: List<u8>? = none
     var began: Instant? = none
-    if let c = ws.counted {
-        ws.packet = some((c.speaks.kind(id_at(packet, 0, packet.len())), packet.len()))
+    let speaks: Dialect? = if let c = ws.counted { some(c.speaks) } else { none }
+    if let said = speaks {
+        ws.packet = some((said.kind(id_at(packet, 0, packet.len())), packet.len()))
         let threshold = encoder.compression()
         if threshold >= 0 and packet.len() >= usize.wrap(threshold) { began = some(unsafe { Instant.now() }) }
     }
@@ -1706,12 +1707,13 @@ fn encode_body_step(encoder: mut Encoder, body: List<u8>, gated: bool, w: mut En
 
 // Has the packet whose frame's body is `body`, compressed already, counted once it's encoded.
 fn count_body(ws: mut WorkerScratch, body: List<u8>, threshold: i32) {
-    if let c = ws.counted { ws.packet = some(body_kind(body, 0, body.len(), threshold, c.speaks)) }
+    let speaks: Dialect? = if let c = ws.counted { some(c.speaks) } else { none }
+    if let said = speaks { ws.packet = some(body_kind(body, 0, body.len(), threshold, said)) }
 }
 
 // Counts the packet encoded last, with the bytes written since `from`, of which there are now `len`.
 fn count_packet(ws: mut WorkerScratch, from: usize, len: usize) {
-    let (kind, bytes) = ws.packet.take() ?? return
+    let (kind, bytes) = ws.packet.take() else return
     // One that couldn't be sent wrote nothing.
     if len <= from { return }
     if let c = mut ws.counted { c.packets.add(kind, bytes, len - from) }
@@ -2155,12 +2157,12 @@ impl Sending {
     }
 
     // Counts the frames `conn` is about to be sent as they are, `bytes` but for the gate's header.
-    fn count_raw(mut self, conn: Conn, bytes: List<u8>, headed: bool, threshold: i32, speaks: Speaks) {
+    fn count_raw(mut self, conn: Conn, bytes: List<u8>, headed: bool, threshold: i32, speaks: Dialect) {
         if let t = mut self.traffic { t.sent_frames(conn, speaks, bytes, if headed { 5 } else { 0 }, threshold) }
     }
 
     /// Where a profile is taken, when the tick thread begins to compress or send something, for `compressed_in`
-    /// or `flushed_in`.
+    /// or `flushed_since`.
     pub fn timed(self) -> Instant? {
         if self.traffic == none { return none }
         return some(unsafe { Instant.now() })
@@ -2192,7 +2194,8 @@ impl Sending {
     pub fn flush_link(mut self, link: Link) {
         let began = self.timed()
         link.flush()
-        self.flushed_since(began, self.inline_so_far())
+        let inline = self.inline_so_far()
+        self.flushed_since(began, inline)
     }
 
     /// `preframe_compressed`, its time counted for a profile.
@@ -2210,9 +2213,10 @@ impl Sending {
             return
         }
         let began = self.timed()
-        self.count_raw(conn, raw_buf, gated, threshold, Speaks { state: State.Play })
+        self.count_raw(conn, raw_buf, gated, threshold, Dialect { state: State.Play })
         self.write_fast_on(conn, mut raw_buf, gated, link)
-        self.flushed_since(began, self.inline_so_far())
+        let inline = self.inline_so_far()
+        self.flushed_since(began, inline)
     }
 
     fn write_fast_on(mut self, conn: Conn, raw_buf: mut List<u8>, gated: bool, link: Link) {
@@ -2588,7 +2592,8 @@ impl Sending {
     pub fn write_back(mut self, e: own Encoded, out: mut Outbox, problems: mut List<String>, link: Link) -> usize {
         let began = self.timed()
         let n = written(e, mut out, mut problems, link)
-        self.flushed_since(began, self.inline_so_far())
+        let inline = self.inline_so_far()
+        self.flushed_since(began, inline)
         return n
     }
 
@@ -2633,7 +2638,7 @@ impl Sending {
 
 // Counts a packet framed without compressing it: its length, and a byte that says it isn't where the
 // connection compresses, come before it.
-fn count_plain(t: mut PacketTally, packet: List<u8>, threshold: i32, speaks: Speaks) {
+fn count_plain(t: mut PacketTally, packet: List<u8>, threshold: i32, speaks: Dialect) {
     let body = packet.len() + (if threshold >= 0 { 1usize } else { 0 })
     let length: usize = if body < 128 { 1 } else if body < 16384 { 2 } else { 3 }
     t.add(speaks.kind(id_at(packet, 0, packet.len())), packet.len(), body + length)
