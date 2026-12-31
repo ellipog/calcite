@@ -1,0 +1,165 @@
+/// A block where it stands: its shapes there, the redstone signals on its sides, and whether another
+/// state could take its place. Reading loads no chunk. One that isn't full, or that belongs to
+/// another region, is an error, so nothing here takes a missing block for air.
+module placed_blocks
+
+import block_data.{BlockCtx, BlockData}
+import blocks.{DOWN, EAST, NORTH, SOUTH, ShapeBox, UP, WEST, read_boxes}
+import calcite.{
+    Aabb, AbiError, BLOCK_CHECK_SUFFOCATES, BLOCK_CHECK_SURVIVES, BLOCK_SHAPE_KIND_COLLISION, BLOCK_SHAPE_KIND_OUTLINE, BlockPos,
+    BlockSignals, LIVE_SIGNAL_DIRECT_FROM, LIVE_SIGNAL_FROM, LiveCtx, STATUS_BAD_LAYOUT, World,
+}
+import geometry.{enclose}
+
+/// The boxes `state` would have at `pos`, from the block's lowest corner. `kind` is a
+/// `BLOCK_SHAPE_KIND` value.
+pub fn boxes_of<C: BlockCtx>(ctx: C, world: World, pos: BlockPos, state: u32, kind: u32) -> List<ShapeBox> ! AbiError {
+    return try read_boxes(try ctx.blocks_ctx().block_shape_at(world, pos, state, kind))
+}
+
+fn there<C: BlockCtx>(ctx: C, world: World, pos: BlockPos, kind: u32) -> List<Aabb> ! AbiError {
+    var out = List<Aabb>()
+    let state = try ctx.blocks_ctx().block_get(world, pos)
+    for b in try boxes_of(ctx, world, pos, state, kind) { out.push(b.at(pos)) }
+    return out
+}
+
+/// What entities bump into at `pos`, in world coordinates. No boxes for a block they pass through.
+pub fn collision_at<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> List<Aabb> ! AbiError {
+    return try there(ctx, world, pos, BLOCK_SHAPE_KIND_COLLISION)
+}
+
+/// What a player points at there, in world coordinates.
+pub fn outline_at<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> List<Aabb> ! AbiError {
+    return try there(ctx, world, pos, BLOCK_SHAPE_KIND_OUTLINE)
+}
+
+/// The one box around the block's outline, or none for a block without one, such as air.
+pub fn bounding_box<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> Aabb? ! AbiError {
+    return enclose(try outline_at(ctx, world, pos))
+}
+
+/// Whether nothing bumps into the block as it is now. An open door still has a box at one side.
+pub fn passable<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> bool ! AbiError {
+    return (try collision_at(ctx, world, pos)).is_empty()
+}
+
+/// How a state would do at a position.
+pub struct Fit {
+    /// Whether it could stay there. Something in the way doesn't count.
+    pub survives: bool
+    /// Whether someone with their head in it would suffocate.
+    pub suffocates: bool
+}
+
+pub fn fit<C: BlockCtx>(ctx: C, world: World, pos: BlockPos, state: u32) -> Fit ! AbiError {
+    let bits = try ctx.blocks_ctx().block_check(world, pos, state)
+    return Fit { survives: bits & BLOCK_CHECK_SURVIVES != 0, suffocates: bits & BLOCK_CHECK_SUFFOCATES != 0 }
+}
+
+/// The redstone signals at a block, 0 to 15. A side is a face in `blocks`, from `DOWN` to `EAST`.
+pub struct Signals {
+    pub sides: BlockSignals
+}
+
+fn nibble(field: u32, side: u32) -> u32 {
+    return if side < 6 { (field >> (side * 4)) & 15 } else { 0 }
+}
+
+fn strongest(field: u32) -> u32 {
+    var most = 0u32
+    for side in DOWN..=EAST { most = most.max(nibble(field, side)) }
+    return most
+}
+
+impl Signals {
+    pub fn read<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> Signals ! AbiError {
+        return Signals { sides: try ctx.blocks_ctx().block_signals(world, pos) }
+    }
+
+    /// The same from a live instance, one signal at a time.
+    pub fn live(ctx: LiveCtx, world: World, pos: BlockPos) -> Signals ! AbiError {
+        var sides = BlockSignals {}
+        for (side, x, y, z) in [(DOWN, 0, -1, 0), (UP, 0, 1, 0), (NORTH, 0, 0, -1), (SOUTH, 0, 0, 1), (WEST, -1, 0, 0), (EAST, 1, 0, 0)] {
+            let at = BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }
+            let dust = try dust_power(try BlockData.read(ctx, try ctx.live_block_get(world, at.x, at.y, at.z)))
+            sides.received |= u32.wrap(try ctx.live_signal(world, at.x, at.y, at.z, LIVE_SIGNAL_FROM, side)) << (side * 4)
+            sides.direct |= u32.wrap(try ctx.live_signal(world, at.x, at.y, at.z, LIVE_SIGNAL_DIRECT_FROM, side)) << (side * 4)
+            sides.given |= u32.wrap(try ctx.live_signal(world, pos.x, pos.y, pos.z, LIVE_SIGNAL_FROM, side ^ 1)) << (side * 4)
+            sides.dust |= dust << (side * 4)
+        }
+        return Signals { sides: sides }
+    }
+
+    /// What the block on that side gives this one.
+    pub fn received(self, side: u32) -> u32 { return nibble(self.sides.received, side) }
+
+    /// What the block on that side powers this one with directly.
+    pub fn direct(self, side: u32) -> u32 { return nibble(self.sides.direct, side) }
+
+    /// What this block gives the one on that side.
+    pub fn given(self, side: u32) -> u32 { return nibble(self.sides.given, side) }
+
+    /// The power of the redstone dust on that side, 0 for any other block.
+    pub fn dust(self, side: u32) -> u32 { return nibble(self.sides.dust, side) }
+
+    /// Whether anything around it gives it a signal, as a lamp asks.
+    pub fn powered(self) -> bool { return self.sides.received != 0 }
+
+    /// Whether anything around it powers it directly.
+    pub fn powered_directly(self) -> bool { return self.sides.direct != 0 }
+
+    /// The strongest signal it gets, as `live_signal` gives for `best`.
+    pub fn strongest(self) -> u32 { return strongest(self.sides.received) }
+
+    /// The strongest it's powered with directly.
+    pub fn strongest_direct(self) -> u32 { return strongest(self.sides.direct) }
+
+    /// How strongly it's powered, with only dust counting by its strength: the strongest dust that
+    /// gives it a signal, or 15 if it only gets one from something else.
+    pub fn power(self) -> u32 {
+        var most = 0u32
+        for side in DOWN..=EAST {
+            if self.received(side) > 0 { most = most.max(self.dust(side)) }
+        }
+        return if most == 0 and self.powered() { 15 } else { most }
+    }
+
+    /// `power` by one side alone: the dust there if it gives this block a signal. Otherwise 15 if
+    /// that dust has power anyway, or if this block gives a signal away from that side, and else 0.
+    pub fn power_from(self, side: u32) -> u32 {
+        let dust = self.dust(side)
+        if dust > 0 and self.received(side) > 0 { return dust }
+        return if side < 6 and (dust > 0 or self.given(side ^ 1) > 0) { 15 } else { 0 }
+    }
+}
+
+fn dust_power(block: BlockData) -> u32 ! AbiError {
+    if block.name() != "minecraft:redstone_wire" { return 0 }
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    let text = block.get("power") else fail bad
+    let power = u32.parse(text) else fail bad
+    return if power > 15 { fail bad } else { power }
+}
+
+@test
+fn power_counts_dust_by_its_strength_and_anything_else_in_full() {
+    // Dust of 7 points at it from the north. Dust of 12 passes by to the west.
+    let dusty = Signals { sides: BlockSignals { received: 7u32 << 8, direct: 7u32 << 8, dust: (7u32 << 8) | (12u32 << 16) } }
+    assert(dusty.power() == 7 and dusty.strongest() == 7 and dusty.strongest_direct() == 7 and dusty.powered() and dusty.powered_directly())
+    assert(dusty.power_from(NORTH) == 7 and dusty.power_from(WEST) == 15 and dusty.power_from(EAST) == 0)
+    // A torch below gives 15 whatever dust stands beside, unless that dust points here too.
+    let torch = Signals { sides: BlockSignals { received: 15, dust: 4u32 << 20 } }
+    assert(torch.power() == 15 and torch.power_from(EAST) == 15 and torch.dust(EAST) == 4 and torch.received(EAST) == 0)
+    assert(not torch.powered_directly() and torch.strongest_direct() == 0)
+    let both = Signals { sides: BlockSignals { received: 15 | (4u32 << 20), dust: 4u32 << 20 } }
+    assert(both.power() == 4 and both.strongest() == 15 and both.power_from(DOWN) == 0)
+    // A block that passes power on upward has it by its lower side.
+    let passing = Signals { sides: BlockSignals { given: 9u32 << 4 } }
+    assert(passing.given(UP) == 9 and passing.power_from(DOWN) == 15 and passing.power_from(UP) == 0 and passing.power() == 0)
+    let none_at_all = Signals { sides: BlockSignals {} }
+    assert(none_at_all.power() == 0 and not none_at_all.powered() and none_at_all.power_from(SOUTH) == 0)
+    // A side that isn't one.
+    let full = Signals { sides: BlockSignals { received: 0xFFFFFF, direct: 0xFFFFFF, given: 0xFFFFFF, dust: 0xFFFFFF } }
+    assert(full.received(6) == 0 and full.given(9) == 0 and full.power_from(6) == 0 and full.power() == 15)
+}

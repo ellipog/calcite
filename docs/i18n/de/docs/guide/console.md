@@ -24,12 +24,12 @@ Mit `console-dashboard=bottom` oder `top` fixierst du eine Statusleiste am unter
 
 ```text
             ›  stop
-    calcite    20.0 TPS · 1.4 MSPT · 3.2% CPU · 214 MB / 16 GB RAM · 1/20 players · 441 chunks · up 12m 4s
+    calcite    20.0 TPS · 1.4 MSPT · 3.2% CPU · 214 MB / 16 GB RAM · 1/20 Spieler · 473 Chunks · Laufzeit 12m 4s
 ```
 
 - **TPS** gibt an, wie viele Ticks pro Sekunde der Server über die letzten 100 Ticks geschafft hat. **MSPT** zeigt, wie viele Millisekunden ein Tick im Schnitt gedauert hat. Die TPS-Anzeige wird unter 19,5 orange und unter 15 rot. Die MSPT-Anzeige wird über 40 orange und über 50 rot.
 - **CPU** zeigt, welchen Anteil der gesamten Prozessorleistung der Serverprozess in der letzten Sekunde genutzt hat. **RAM** zeigt den belegten und den verfügbaren Arbeitsspeicher. Die Obergrenze ist der Arbeitsspeicher des Rechners oder das Speicherlimit des Containers.
-- **players** zeigt die Spielerzahl, **chunks** die Anzahl der Chunks in Sichtweite der Spieler und **up** die Laufzeit des Servers.
+- **Spieler** zeigt die Spielerzahl und **Chunks** die Anzahl der Chunks in Sichtweite der Spieler. **Laufzeit** gibt an, wie lange der Server schon läuft.
 - Bei aktivierten Plugins siehst du ihre Anzahl und wie viele Millisekunden sie pro Tick brauchen. Ab 20 ms wird die Anzeige orange, ab 40 ms rot. Während `pregen` läuft, siehst du den Fortschritt und die Anzahl der Chunks pro Sekunde.
 
 Die CPU-Anzeige wird ab 80 % orange und ab 95 % rot. Die RAM-Anzeige wird bei 80 % Speicherauslastung orange und bei 90 % rot. Ist das Terminal zu schmal, verteilt sich die Leiste auf zwei Zeilen.
@@ -71,6 +71,19 @@ Nach den Vanilla-Befehlen folgen die eigenen Befehle von Calcite. Für `gmc` und
 | `flyspeed [<speed>]` | Legt für Tests die Fluggeschwindigkeit eines Spielers als Vielfaches der Vanilla-Geschwindigkeit fest, bis zum 1.000-Fachen. Die zulässige Bewegungsdistanz beim Fliegen steigt entsprechend, damit der Server den Spieler bei schnellen Flügen nicht zurücksetzt |
 | `dimension <dimension> [<player>]` | Versetzt einen Spieler zu Testzwecken in eine andere Dimension |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Zeigt die Sprache der Calcite-Befehle und Spielmeldungen an oder ändert sie. In der Konsole gilt die Auswahl auch für die Calcite-Konsolenansicht und die Serverlogs |
+
+## Im Chat {#in-chat}
+
+Führt ein Spieler einen der Calcite-Befehle aus, steht die Antwort neben einem farbigen Rand. So ist klar, wo sie beginnt und endet. Die Farbe zeigt, wie es ausgegangen ist:
+
+| Rand | Bedeutung | Beispiel |
+| --- | --- | --- |
+| Blau | Eine Antwort, eine geänderte Einstellung oder etwas, das gerade begonnen hat | `tps`, `flyspeed` oder eine Seite des Plugin-Stores |
+| Grün | Es ist erledigt, oder es gab nichts mehr zu tun | Ein Backup ist gespeichert, oder du hast schon den neuesten Build |
+| Gelb | Es wartet auf dich, oder es lief anders als gewünscht | Ein neuer Build oder ein Plugin, das auf einen Neustart wartet |
+| Rot | Es wurde nicht ausgeführt, mit dem Grund | Ein fehlgeschlagener Download |
+
+Während der Server etwas prüft oder herunterlädt, steht das über der Schnellzugriffsleiste. Beginnt er, einen neuen Build herunterzuladen oder ein Backup zu erstellen, steht es auch im Chat. Zeige mit der Maus auf den Namen eines Plugins oder einen gekürzten Text, um den Rest zu sehen. Mit einem Klick auf die Wörter in Klammern, etwa `[Installieren]`, geht es weiter. Konsole, RCON und Befehlsblöcke erhalten dieselben Antworten als reinen Text.
 
 ## Logs {#logs}
 

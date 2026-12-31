@@ -361,14 +361,14 @@ Powody, dla których serwer wywołuje instancję live poza wywołaniami wspólny
 | `player_join` | 21 | Gracz dołączył do gry i jest już w świecie albo był w nim w chwili uruchomienia instancji. Na wejściu wtyczka otrzymuje uchwyt gracza jako `u64` w porządku little-endian. |
 | `player_leave` | 22 | Gracz za chwilę opuści grę. Jego dane nie zostały jeszcze zapisane, więc nadal można je odczytywać i zmieniać. Na wejściu wtyczka otrzymuje uchwyt gracza jako `u64` w porządku little-endian. |
 | `payload` | 23 | Klient gracza wysłał niestandardowe dane kanałem, którego przestrzeń nazw to ID wtyczki, niezależnie od tego, czy kanał został zarejestrowany. Na wejściu wtyczka otrzymuje uchwyt gracza jako `u64` w porządku little-endian, nazwę kanału poprzedzoną jej długością jako `u32` w porządku little-endian, a następnie przesłane dane. |
-| `block_entity_data` | 24 | Serwer zapisał dane NBT w jednym z bytów blokowych wtyczki. Dane mogą pochodzić z komend `/data`, `/setblock`, `/fill` i `/clone`, ze struktury lub z przedmiotu użytego do postawienia bloku. Wywołanie następuje również, gdy byt pojawił się w świecie bez wywołania `place` bloku, z danymi NBT lub bez nich. Tak działa opcja `strict` komend `/setblock`, `/fill`, `/clone` i `/place template`. Powiadomienie trafia do wtyczki pod koniec danego kroku, po wywołaniu `place` bloku, jeśli miało ono miejsce. Dane umieszczone przez strukturę, również w generowanym chunku, zawierają pole `calcite:placed` typu bajt o wartości 1, dopóki `live_block_entity_write` nie zapisze w ich miejsce innych danych. Zapisy przez `live_block_entity_write` nie wywołują powiadomienia. Na wejściu wtyczka otrzymuje kolejno uchwyt świata jako `u64`, współrzędne X, Y i Z jako `i32` i stan bloku jako `u32` (wszystko w porządku little-endian), a następnie bieżącą zawartość bytu blokowego w formacie zwracanym przez `live_block_entity_read`. |
+| `block_entity_data` | 24 | Serwer zapisał dane NBT w jednym z bytów blokowych wtyczki. Dane mogą pochodzić z komend `/data`, `/setblock`, `/fill` i `/clone`, ze struktury lub z przedmiotu użytego do postawienia bloku. Wywołanie następuje również, gdy byt pojawił się w świecie bez wywołania `place` bloku, z danymi NBT lub bez nich. Tak działa opcja `strict` komend `/setblock`, `/fill`, `/clone` i `/place template`. Powiadomienie trafia do wtyczki pod koniec danego kroku, po wywołaniu `place` bloku, jeśli miało ono miejsce. Dane umieszczone przez strukturę, również w generowanym chunku, zawierają pole `calcite:placed` typu bajt o wartości 1, dopóki `live_block_entity_write` nie zapisze w ich miejsce innych danych. Zapisy samej wtyczki przez `live_block_entity_write` nie wywołują powiadomienia, a zapisy innej wtyczki wywołują je od wersji 1.173. Na wejściu wtyczka otrzymuje kolejno uchwyt świata jako `u64`, współrzędne X, Y i Z jako `i32` i stan bloku jako `u32` (wszystko w porządku little-endian), a następnie bieżącą zawartość bytu blokowego w formacie zwracanym przez `live_block_entity_read`. |
 | `container_read` | 25 | Lej, wagonik z lejem, podajnik lub wytwarzacz próbuje włożyć stos do jednego z bloków wtyczki z polem `container` w definicji albo wyjąć z niego stos. Na wejściu wtyczka otrzymuje kolejno uchwyt świata jako `u64`, współrzędne X, Y i Z jako `i32`, stan bloku jako `u32` i stronę, z której następuje dostęp, jako `u32`. Wszystkie liczby są zapisane w porządku little-endian. Jeśli nie ma tam teraz kontenera, nie zwracaj nic. W przeciwnym razie zwróć bajt o wartości 1, a po nim dla każdego kolejnego slotu dostępnego z tej strony jego numer i długość stosu jako `u32` w porządku little-endian oraz sam stos. Wywołanie nadchodzi także wtedy, gdy instancja innej wtyczki używa bloku przez `live_container` i podobne funkcje, co wymaga pola `container_shared`. Jeśli nie podaje strony, strona ma wartość 6 i oznacza wszystkie sloty. |
 | `container_may` | 26 | Czy do slotu zwróconego przez `container_read` można włożyć stos zgodnie z `canPlaceItem` i `canPlaceItemThroughFace` lub wyjąć go zgodnie z `canTakeItem` i `canTakeItemThroughFace`. Na wejściu wtyczka otrzymuje dane jak dla `container_read`, następnie numer slotu i wartość 1 przy wyjmowaniu lub 0 przy wkładaniu (obie liczby jako `u32` w porządku little-endian), a na końcu wkładany stos lub całą zawartość slotu przy wyjmowaniu. Zwróć bajt o wartości 1, jeśli operacja jest dozwolona, lub 0 w przeciwnym razie. Wtyczka obsługująca `container_fits` otrzymuje to zapytanie tylko przy wyjmowaniu stosu. |
 | `container_set` | 27 | Slot zwrócony przez `container_read` zawiera teraz inny stos. Na wejściu wtyczka otrzymuje dane jak dla `container_read`, a następnie numer slotu jako `u32` w porządku little-endian i stos. |
 | `chunk_watch` | 28 | Klient gracza za chwilę otrzyma chunk zawierający byty blokowe wtyczki. Zapisz ostatnie zmiany w tych bytach za pomocą `live_block_entity_write`, aby klient otrzymał aktualne dane. Na wejściu wtyczka otrzymuje uchwyt gracza jako `u64` w porządku little-endian, a następnie dane jak dla `chunk_load`. |
 | `block_fit` | 29 | Komenda `/setblock` lub `/fill` za chwilę postawi jeden z bloków wtyczki, którego definicja zawiera funkcję zwrotną `shape`, albo blok taki właśnie postawiono w ramach struktury (`updateFromNeighbourShapes`). Na wejściu wtyczka otrzymuje kolejno uchwyt świata jako `u64`, współrzędne X, Y i Z jako `i32` i stan bloku jako `u32`, wszystko w porządku little-endian. Zwróć stan bloku dopasowany do sąsiednich bloków jako `u32` w porządku little-endian albo nie zwracaj nic, aby pozostawić stan bez zmian. Właściwości podane w komendzie zachowują swoje wartości. |
 | `projectile_hit` | 30 | Pocisk trafił w dowolny blok. Wtyczka otrzymuje powiadomienie, jeśli co najmniej jeden z jej bloków ma funkcję zwrotną `projectile`. Wywołanie następuje pod koniec kroku, w którym doszło do trafienia. Rzucony przedmiot już wtedy zniknął, a skutki trafienia już wystąpiły, chyba że blok pochłonął pocisk zgodnie z polem `absorbs` swojej definicji. Na wejściu wtyczka otrzymuje kolejno uchwyty świata, pocisku i jego właściciela jako `u64` (ostatni uchwyt ma wartość 0, jeśli właściciel nie jest obecnym tu graczem), współrzędne X, Y i Z bloku jako `i32`, stan bloku i trafioną ścianę jako `u32`, punkt trafienia jako trzy wartości `f64`, typ pocisku poprzedzony jego długością jako `u32`, a na końcu stos odpowiadający rzuconemu przedmiotowi lub strzale, jeśli taki stos istnieje. Wszystkie liczby są zapisane w porządku little-endian. |
-| `block_entity_read` | 31 | Serwer za chwilę odczyta jeden z bytów blokowych wtyczki. Odczyt może wynikać z komendy `/data`, `/clone`, `/loot` lub `/execute if` albo z tego, że gracz zapisuje strukturę za pomocą bloku struktur, wybiera blok wraz z danymi lub kopiuje go skrótem F3+I. Zapisz zmiany za pomocą `live_block_entity_write`. Blok struktur, w którym zapis uruchamia sygnał czerwonego kamienia, odczytuje ostatnio zapisane dane. Dane wejściowe jak dla `block_fit`. Bez odpowiedzi. |
+| `block_entity_read` | 31 | Serwer za chwilę odczyta jeden z bytów blokowych wtyczki. Odczyt może wynikać z komendy `/data`, `/clone`, `/loot` lub `/execute if` albo z tego, że gracz zapisuje strukturę za pomocą bloku struktur, wybiera blok wraz z danymi lub kopiuje go skrótem F3+I. Zapisz zmiany za pomocą `live_block_entity_write`. Od wersji 1.173 wywołanie następuje też przed `live_block_entity_read` innej wtyczki, czasem w środku ticku. Blok struktur, w którym zapis uruchamia sygnał czerwonego kamienia, odczytuje ostatnio zapisane dane. Dane wejściowe jak dla `block_fit`. Bez odpowiedzi. |
 | `block_mined` | 32 | Gracz zniszczył blok. Wywołanie następuje tuż po tym, jak `mineBlock` zmniejszyło trwałość trzymanego przedmiotu, ale zanim cokolwiek wypadnie z bloku. Na wejściu wtyczka otrzymuje kolejno uchwyty gracza i świata jako `u64`, współrzędne X, Y i Z jako `i32`, poprzedni stan bloku jako `u32`, wartość 1 typu `u32`, jeśli wywołano `mineBlock`, lub 0 w trybie kreatywnym, a następnie stos, który gracz trzyma teraz w głównej ręce. Wszystkie liczby są zapisane w porządku little-endian. Bez odpowiedzi. |
 | `entity_hit` | 33 | Żywy byt został trafiony w wyniku ataku gracza lub pchnięcia włócznią. Wywołanie następuje tuż przed metodą `hurtEnemy` broni, gdy obrażenia zostały już zadane, ale broń nie straciła jeszcze trwałości. Wskazana ręka to ta, w której znajduje się broń. Podczas wywołania nie można odczytywać ani zmieniać danych stojaka na zbroję. Na wejściu wtyczka otrzymuje `EntityInteractCall`. Bez odpowiedzi. |
 | `entity_seen` | 40 | Gracz zaczyna widzieć byt, dla którego wtyczka zażądała powiadomienia przez `live_entity_spawn_data`. Na wejściu wtyczka otrzymuje `LiveEntityCall`, a następnie uchwyt gracza jako `u64` w porządku little-endian. Zwróć dodatkowe dane, które gracz ma otrzymać wraz z bytem, albo nie zwracaj nic, jeśli ma otrzymać tylko standardowe pakiety bytu. |
@@ -381,6 +381,9 @@ Powody, dla których serwer wywołuje instancję live poza wywołaniami wspólny
 | `container_fits` | 60 | Odpowiednik `container_may` przy wkładaniu stosu, z jednym zapytaniem obejmującym wszystkie sloty. Wskaż, do których slotów zwróconych przez `container_read` można włożyć stos zgodnie z `canPlaceItem` i `canPlaceItemThroughFace`. Na wejściu wtyczka otrzymuje dane jak dla `container_read`, a następnie stos. Zwróć bajt o wartości 1, a po nim numery odpowiednich slotów jako `u32` w porządku little-endian, w dowolnej kolejności. Jeśli żaden slot nie pasuje, nie podawaj numerów. Pomiń sloty, w których obecnie nie ma miejsca na ten stos, bo i tak nic do nich nie trafi. Lej najpierw wysyła to zapytanie i odczytuje kontener tylko wtedy, gdy znajdzie się odpowiedni slot. Jeśli z danej strony blok nie udostępnia kontenera, zwróć sam bajt o wartości 1. Jeśli wtyczka nie zwróci nic lub zwróci 0, serwer będzie odtąd pytać o każdy slot osobno przez `container_may` aż do ponownego uruchomienia instancji. Dlatego obsługuj to zapytanie dla wszystkich kontenerów wtyczki albo dla żadnego. |
 | `storage_read` | 61 | Instancja innej wtyczki odczytuje za pomocą `live_storage_read` magazyn zasobów bloku tej wtyczki, którego definicja ma `storage`. Dane wejściowe: uchwyt świata jako `u64`, X, Y i Z jako `i32`, stan bloku jako `u32`, strona jako `u32` (6, gdy jej nie podano) i rodzaj zasobu jako `u32` (`StorageKind`), wszystkie w formacie little-endian. Nie zwracaj niczego, jeśli blok nie ma po tej stronie magazynu tego rodzaju. W przeciwnym razie zwróć bajt 1, a potem każdy widok poprzedzony jego długością jako `u32`: długość wariantu jako `u32`, wariant oraz ilość i pojemność jako `i64`. Wariant jest pusty, gdy nie ma zasobu, a dla energii zawsze. W pozostałych przypadkach jest to identyfikator zasobu z czasu działania jako `u32`, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. |
 | `storage_move` | 62 | Instancja innej wtyczki za pomocą `live_storage_move` wkłada zasób do bloku tej wtyczki, którego definicja ma `storage`, lub go z niego wyjmuje. Dane wejściowe jak w `storage_read`, a dalej największa ilość do przeniesienia jako `i64`, 1, aby wyjąć, lub 0, aby włożyć, jako `u32`, 1, aby tylko zasymulować, lub 0, aby przenieść, jako `u32`, oraz wariant. Wszystkie liczby są w formacie little-endian. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Zwróć ilość, która została przeniesiona lub zostałaby przeniesiona, jako `i64`. Podczas symulacji niczego nie zmieniaj. Najpierw sprawdzaj, a zapisuj na końcu: gdy to wywołanie się nie powiedzie, wywołujący otrzyma `service_failed`, nawet jeśli zasób został już przeniesiony. Porównuj komponenty jako NBT, a nie bajt po bajcie, bo ich klucze mogą mieć dowolną kolejność. Bez komponentów nie ma znacznika złożonego, a pusty jest nieprawidłowy. Odpowiedz 0, gdy nic nie zostaje przeniesione: brak odpowiedzi na rzeczywiste przeniesienie jest uznawany za niepowodzenie. |
+| `storage_slot_move` | 63 | Instancja innej wtyczki za pomocą `live_storage_slot_move` wkłada zasób do jednego slotu lub zbiornika bloku tej wtyczki, którego definicja ma `storage`, lub go z niego wyjmuje. Dane wejściowe jak w `storage_move`, ze slotem jako `u32` w formacie little-endian przed wariantem. Sloty są liczone od 0 w kolejności, w jakiej wtyczka podaje widoki w `storage_read` dla tej samej strony, więc podawaj też puste: slot musi zachować swój numer. Zwróć tylko bajt o wartości 0 i niczego nie przenoś, jeśli do magazynu nie można dotrzeć slot po slocie. W przeciwnym razie zwróć bajt o wartości 1 oraz ilość, która została przeniesiona lub zostałaby przeniesiona, jako `i64` w formacie little-endian: 0 dla slotu, którego nie ma. Reszta jest taka jak w `storage_move`. |
+| `item_storage_read` | 64 | Instancja innej wtyczki za pomocą `live_item_storage_read` odczytuje, co zawiera przedmiot tej wtyczki, którego definicja ma `storage`. Dane wejściowe: rodzaj jako `u32` w formacie little-endian (`StorageKind`), a następnie stos z jednym przedmiotem, jak w wywołaniach live. Odpowiedz jak na `storage_read`: nic, gdy przedmiot nie zawiera niczego tego rodzaju, a w przeciwnym razie bajt o wartości 1 i widoki. |
+| `item_storage_move` | 65 | Instancja innej wtyczki za pomocą `live_item_storage_move` pyta, czym stanie się przedmiot tej wtyczki, którego definicja ma `storage`, po włożeniu lub wyjęciu zasobu. Dane wejściowe: rodzaj jako `u32` (`StorageKind`), największa ilość jako `i64`, 1, aby wyjąć, lub 0, aby włożyć, jako `u32`, stos z jednym przedmiotem poprzedzony swoją długością jako `u32` oraz wariant jak w `storage_move`. Wszystkie liczby są w formacie little-endian. Nie odpowiadaj nic, gdy przedmiot nie zawiera niczego tego rodzaju. W przeciwnym razie zwróć bajt o wartości 1, przeniesioną ilość jako `i64` i stos w nowej postaci, z jednym przedmiotem lub pusty. Niczego więcej nie zmieniaj: wywołujący może odrzucić odpowiedź, a wtedy nic się nie stało. |
 
 ### LiveWatch
 
@@ -840,6 +843,7 @@ Cechy stanu bloku zapisane jako bity `BlockInfo.flags`. Sprawdzaj tylko potrzebn
 | `random_ticks` | 1024 | Blok otrzymuje losowe ticki, tak jak uprawy. |
 | `collides` | 2048 | Coś może zderzyć się z blokiem, ponieważ jego kształt kolizji nie jest pusty. |
 | `falls` | 4096 | Blok spada, gdy nic go nie podtrzymuje, tak jak piasek, kowadło, rusztowanie i wiszący spiczasty naciek. |
+| `held_by_block_entity` | 8192 | Tylko byt blokowy nie pozwala tłokowi przesunąć bloku, więc `BlockInfo.push` ma wartość `blocked`, choć sam blok dałoby się przesunąć, jak w przypadku skrzyni. To, co przenosi bloki razem z danymi, może go zabrać, ale obsydianu ani bloku z `immoveable` już nie. |
 
 ### PushReaction
 
@@ -993,7 +997,7 @@ Pole liczbowe bytu. Flagi mają wartość 0 lub 1. Odległości podaje się w bl
 | `gliding` | 64 | Czy żywy byt szybuje, niezależnie od tego, czy ma założone elytry. Jeśli gracz nie może szybować, serwer przerwie lot w następnym ticku tego gracza. |
 | `closed` | 65 | Czy na ten byt można wsiąść wyłącznie za pomocą `live_entity_ride` z opcją `force` lub komendy `/ride`. Własne byty wtyczki zawsze mają to ograniczenie. Ustawienie nie jest zapisywane. |
 | `shaken` | 66 | Poziom uszkodzeń łódki lub wagonika. Pojazd trzęsie się jak po uderzeniu, a poziom uszkodzeń spada o 1 w każdym ticku. Pojazd rozpada się, gdy kolejne uderzenie zwiększy tę wartość powyżej 40. |
-| `sitting` | 67 | Czy wilk, kot, papuga lub łodzik znajduje się w pozycji siedzącej. |
+| `sitting` | 67 | Czy wilk, kot, papuga lub łodzik znajduje się w pozycji siedzącej. Od wersji 1.175 także to, czy siedzi lis lub panda. |
 | `float_ticks` | 68 | Liczba ticków, przez które gracz unosi się w powietrzu sam lub wraz z pojazdem, którym steruje. Serwer wyrzuca gracza z gry, jeśli trwa to dłużej niż 80 ticków. Jeśli wtyczka utrzymuje gracza w powietrzu, ustawiaj tę wartość na 0 w każdym ticku. |
 | `furnace_fuel` | 69 | Zapas paliwa wagonika z piecem w tickach. |
 | `step_height` | 70 | Bazowa wartość atrybutu określającego wysokość stopnia, na który żywy byt może wejść bez skoku, w blokach. Ta wartość jest zapisywana. |
@@ -1012,6 +1016,52 @@ Pole liczbowe bytu. Flagi mają wartość 0 lub 1. Odległości podaje się w bl
 | `air_drag` | 83 | Tylko do odczytu. Część prędkości pionowej zachowywana w powietrzu, z uwzględnieniem bieżącego modyfikatora oporu u żywych bytów. |
 | `default_gravity` | 84 | Tylko do odczytu. Przyspieszenie grawitacyjne w blokach na tick do kwadratu, także gdy grawitacja jest wyłączona. Obejmuje bieżące modyfikatory atrybutów i mniejszą wartość dla wagonika w wodzie. |
 | `gravity` | 85 | Tylko do odczytu. Ta sama liczba albo 0, gdy grawitacja jest wyłączona. Nie obejmuje efektów takich jak powolne opadanie. |
+| `interested` | 86 | Czy lis lub wilk przekrzywia głowę. Lis z włączoną SI i bez żywego celu przestaje w następnym ticku. |
+| `crouching` | 87 | Czy lis się przyczaja. Z włączoną SI i bez żywego celu przestaje w następnym ticku. |
+| `sleeping` | 88 | Czy lis śpi. Z włączoną SI budzi go woda, burza lub cel. |
+| `pouncing` | 89 | Czy lis rzuca się na zdobycz. Zmienia to tylko jego pozę, a lis nie skacze. |
+| `faceplanted` | 90 | Czy lis ma głowę wbitą w śnieg. Z włączoną SI wydostaje się po około 2 sekundach. |
+| `defending` | 91 | Czy lis broni kogoś, komu ufa. Kończy się to, gdy straci cel. |
+| `rolling` | 92 | Czy panda się turla. Trwa to 32 ticki, po czym się kończy. |
+| `on_back` | 93 | Czy panda leży na plecach. |
+| `sneezing` | 94 | Czy panda zaraz kichnie. Zapis 0 przerywa to i ustawia `sneeze_ticks` na 0. |
+| `sneeze_ticks` | 95 | Od ilu ticków panda zbiera się do kichnięcia, od 0 do 20. Gdy `sneezing` jest włączone, kicha w ticku po 20. |
+| `eating_ticks` | 96 | Od ilu ticków panda je, od 0 do 32767, albo 0, gdy nie je. Jeśli nie siedzi lub niczego nie trzyma, przestaje w następnym ticku. |
+| `unhappy_ticks` | 97 | Przez ile jeszcze ticków panda będzie kręcić głową, od 0 do 32767. |
+| `lying` | 98 | Czy kot leży. |
+| `head_up` | 99 | Czy kot odpoczywa z uniesioną głową, jak tuż przed położeniem się na łóżku. |
+| `rearing` | 100 | Czy koń, osioł, muł, nieumarły koń lub niedźwiedź polarny stoi na tylnych nogach. Koń stoi tak, dopóki nie zapiszesz 0, ktoś go nie dosiądzie albo sam nie stanie dęba. |
+| `dashing` | 101 | Czy wielbłąd lub łodzik wykonuje zryw. Zapis 1 rozpoczyna czas oczekiwania na kolejny zryw, ale nie popycha zwierzęcia. |
+| `dancing` | 102 | Czy otuszek lub piglin tańczy. Zapis 0 przerywa taniec. Po zapisie 1 piglin tańczy, dopóki go nie zatrzymasz. Aby zaczął otuszek, wskaż szafę grającą w `live_mob_spot_set`. |
+| `playing_dead` | 103 | Czy aksolotl udaje martwego. Z włączoną SI zapis 1 działa przez 200 ticków, jak po otrzymaniu ciosu. |
+| `shivering` | 104 | Czy magmołaz drży i jest spowolniony. Z włączoną SI w każdym ticku ponownie sprawdza, w czym stoi. |
+| `resting` | 105 | Czy nietoperz wisi i odpoczywa. Z włączoną SI odlatuje, gdy nie ma nad sobą pełnego bloku. |
+| `sniffer_state` | 106 | Co robi niuchacz: 0 nic, 1 zachwyca się, 2 wącha, 3 niucha, 4 szuka, 5 kopie, 6 wstaje. Przejście do 1, 2, 3 lub 6 słychać. Gdy kopie, po 120 tickach upuszcza nasiono. |
+| `golem_state` | 107 | Co robi miedziany golem przy skrzyni: 0 nic, 1 wyjmuje przedmiot, 2 nie ma czego wyjąć, 3 wkłada przedmiot, 4 nie ma na niego miejsca. |
+| `wet` | 108 | Tylko do odczytu. Czy wilk jest mokry, dopóki się nie otrzepie. |
+| `max_temper` | 109 | Tylko do odczytu. Najwyższy temperament, jaki może mieć koń, wielbłąd lub lama tego rodzaju. Im bliżej tej wartości, tym łatwiej oswoić zwierzę. |
+| `going_home` | 110 | Tylko do odczytu. Czy żółw wraca na swoją rodzimą plażę. |
+| `laying_egg` | 111 | Tylko do odczytu. Czy żółw kopie, aby złożyć jaja. |
+| `school_size` | 112 | Tylko do odczytu. Ile ryb liczy ławica prowadzona przez tego dorsza, łososia lub rybę tropikalną, razem z przewodnikiem, albo 1. |
+| `max_school_size` | 113 | Tylko do odczytu. Ile ryb tego rodzaju może liczyć ławica. |
+| `shearable` | 114 | Tylko do odczytu. Czy nożyce coś by teraz zdziałały w przypadku owcy, mooshrooma, bagniaka, śnieżnego golema, kostki siarki lub miedzianego golema. |
+| `can_explode` | 115 | Tylko do odczytu. Czy kostka siarki ma w sobie blok, który wybucha, i nie jest jeszcze odpalona. |
+| `aggressive` | 116 | Czy mob jest agresywny, jak podczas ataku: zombie podnosi ręce, a szkielet celuje. Z włączoną SI jego atak znów to zmienia. |
+| `screaming` | 117 | Czy enderman ma otwartą paszczę i krzyczy zamiast wydawać zwykłe dźwięki. Z włączoną SI zmienia się to, gdy znajdzie lub straci cel. |
+| `stared_at` | 118 | Czy enderman zauważył, że gracz się w niego wpatruje. Z włączoną SI kończy się to, gdy straci cel. |
+| `charging` | 119 | Czy dręczyciel szarżuje, ghast zaraz strzeli albo piglin lub rozbójnik ładuje kuszę. Włączenie zmienia tylko wygląd moba i nie rozpoczyna ataku. |
+| `spell` | 120 | Zaklęcie, które pokazuje przywoływacz lub iluzjoner: 0 żadne, 1 przywołanie dręczycieli, 2 szczęki, 3 zabarwienie owcy na czerwono, 4 zniknięcie, 5 oślepienie. Niczego to nie rzuca. Z włączoną SI koniec następnego zaklęcia ustawia 0. |
+| `celebrating` | 121 | Czy wiedźma, illager lub dewastator świętuje, jak robią to najeźdźcy po upadku wioski. |
+| `laser` | 122 | Czy laser strażnika jest włączony. Zapis 1 kieruje go na cel strażnika albo daje `conflict`, gdy celu nie ma. |
+| `portals` | 123 | Czy wither może przechodzić przez portale. Nie może, dopóki tego nie włączysz, a ustawienie nie jest zapisywane. |
+| `drinking_ticks` | 124 | Przez ile jeszcze ticków wiedźma pije miksturę, od 0 do 32767, albo 0, gdy nie pije. Zapis daje `conflict`, gdy wiedźma nie pije. |
+| `laser_ticks` | 125 | Od ilu ticków strażnik atakuje, licząc od -10, a -10, gdy nie atakuje. Jego laser włącza się przy 0 i trafia przy 80, a u prastrażnika przy 60. Zapis daje `conflict`, gdy nie atakuje. |
+| `dance_ticks` | 126 | Przez ile jeszcze ticków piglin tańczy. Zapis 0 przerywa taniec, a 2147483647 trwa, dopóki go nie zatrzymasz. |
+| `ticks_outside_raid` | 127 | Licznik najeźdźcy do opuszczenia najazdu, od 0 do 32767. Najazd zwiększa go, gdy najeźdźca jest bezczynny poza wioską, i wypuszcza go przy 30. |
+| `gone_in_peaceful` | 128 | Tylko do odczytu. Czy pokojowy poziom trudności usuwa moba tego rodzaju. |
+| `moving` | 129 | Tylko do odczytu. Czy strażnik dokądś płynie. |
+| `active` | 130 | Tylko do odczytu. Czy trzeszcz jest aktywny, czyli czy spojrzał na niego gracz w pobliżu. |
+| `drinking` | 131 | Tylko do odczytu. Czy wiedźma pije miksturę, także w ostatnim ticku, gdy licznik wskazuje już zero. |
 
 ### LiveSlot
 
@@ -1164,6 +1214,7 @@ Z czego składa się `flags` w `live_explode_with_source`. Późniejsze wersje m
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
 | `include_source` | 1 | Eksplozja może zranić i odrzucić również swoje źródło. Obowiązują zwykłe zasady ochrony. |
+| `require_owner` | 2 | Przypisuje obrażenia od zapalonego TNT lub pocisku właścicielowi wczytanemu w tym samym świecie. Brak właściciela uniemożliwia eksplozję. |
 
 ### PauseHold
 
@@ -1173,6 +1224,91 @@ Dwie specjalne wartości `ticks` w `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Wycofuje żądanie tej wtyczki. |
 | `until_released` | 4294967295 | Działa, dopóki wtyczka go nie wycofa. |
+
+### NetPayloadKind
+
+Powód wywołania sieciowego. Kolejne wersje mogą dodać więcej przypadków, ale dane, które już mają jeden z nich, go zachowają.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `task_start` | 1 | Rozpoczyna się zadanie konfiguracji. Na wejściu są kanały zgłoszone przez klienta, rozdzielone bajtami NUL. |
+| `task_reply` | 2 | Zadanie konfiguracji otrzymuje kanał w postaci ciągu protokołu, a po nim dane. |
+| `login_declined` | 3 | Klient odrzucił zapytanie przy logowaniu. Wejście jest puste. |
+| `login_reply` | 4 | Klient odpowiedział na zapytanie przy logowaniu. Odpowiedź może być pusta. |
+| `config_payload` | 5 | Kanał otrzymał dane w trakcie konfiguracji poza trwającym zadaniem właściciela. |
+| `play_payload` | 6 | Kanał otrzymał dane w trakcie gry. |
+
+### SoundFlag
+
+Z czego składa się `flags` w `SoundOptions`. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `seed` | 1 | Użyj `seed`, także zera. |
+| `inline` | 2 | Wyślij pełną definicję, nawet jeśli klient zna dźwięk pod identyfikatorem. |
+| `range` | 4 | Użyj `range`. Wymaga `inline`. |
+
+### StatisticEdit
+
+Bezpośrednia zmiana statystyki gracza.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `set` | 1 | Zastępuje licznik wartością nieujemną. |
+| `increase` | 2 | Dodaje wartość dodatnią. |
+| `decrease` | 3 | Odejmuje wartość dodatnią. |
+
+### LootAdd
+
+Z czego składa się `flags` w `loot_table_add`. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `data_packs` | 1 | Dodaj pule także tam, gdzie tabelę dostarcza paczka danych świata. |
+
+### LiveMobLink
+
+Inny byt, z którym mob jest powiązany lub za którym goni, dla `live_mob_link`.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `tongue_target` | 0 | Cel języka żaby. |
+| `caravan_head` | 1 | Lama, za którą idzie ta lama. |
+| `caravan_tail` | 2 | Tylko do odczytu. Lama, która idzie za tą lamą. |
+| `school_leader` | 3 | Tylko do odczytu. Ryba, za którą płynie ten dorsz, łosoś lub ryba tropikalna. |
+| `target` | 4 | Tylko do odczytu. Za kim goni mob. |
+| `wololo_target` | 5 | Owca, którą przywoływacz barwi na czerwono swoim zaklęciem. |
+| `head_target` | 6 | Za kim goni środkowa głowa withera. Z włączoną SI następny tick przywraca jej własny cel withera. |
+| `left_head_target` | 7 | Za kim goni lewa głowa withera. Z włączoną SI strzela do celu, dopóki ma go w zasięgu wzroku nie dalej niż 30 bloków, a w przeciwnym razie odpuszcza. |
+| `right_head_target` | 8 | To samo dla prawej głowy withera. |
+
+### LiveMobSpot
+
+Blok, który pamięta mob, dla `live_mob_spot`.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `jukebox` | 0 | Szafa grająca, przy której tańczy otuszek. |
+| `flight` | 1 | Blok, w którego stronę leci nietoperz. Często sam wybiera inny. |
+| `treasure` | 2 | Skarb, do którego prowadzi delfin. Nakarmiony delfin, ruszając w drogę, szuka nowego. |
+
+### LiveRaidCount
+
+Co `live_raid_set` zmienia w najeździe.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `omen` | 0 | Poziom omenu, od 0 do 5. Powyżej 1 najazd ma falę dodatkową, a gdy ta już nadeszła, poziom zostaje powyżej 1. |
+| `waves` | 1 | Ile fal ma przed falą dodatkową, od 1 do 32767 i nie mniej, niż już nadeszło. Fala po siódmej ma niewielu najeźdźców albo żadnego, tak samo jak fala dodatkowa po niej. |
+
+### BlockCheck
+
+Jak stan bloku sprawdziłby się na danej pozycji, jako bity z `block_check`. Sprawdzaj tylko potrzebne bity, bo późniejsze wersje mogą ustawiać kolejne. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `survives` | 1 | Może tam pozostać, jak pochodnia na kamieniu. To, że miejsce zajmuje coś innego, nie ma znaczenia. |
+| `suffocates` | 2 | Dusi tego, kto ma w nim głowę. Shulkerowa skrzynia musi być zamknięta. |
 
 ## Układy rekordów {#layouts}
 
@@ -1994,3 +2130,197 @@ Udział najeźdźcy w najazdach w jego świecie. Rozmiar 32 B, wyrównanie do 8.
 | `leader` | `u32` | 20 | 1, jeśli przewodzi tej fali. Dowódca patrolu nie musi dowodzić falą. |
 | `active` | `u32` | 24 | 1, jeśli najazd trwa. Przez pewien czas po jego zakończeniu nadal wynosi 1, a gdy środek najazdu nie jest wczytany, wynosi 0. |
 | `can_join` | `u32` | 28 | 1, jeśli mob może być rekrutowany. Liczą się też zdrowie, czas bezczynności i pozycja. |
+
+### BlockConditions
+
+Stan, biom i klimat w miejscu jednego wczytanego bloku. Rozmiar 24 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Uchwyt wpisu w rejestrze dla biomu ustalonego dokładnie w miejscu tego bloku. |
+| `temperature` | `f32` | 8 | Temperatura po zastosowaniu modyfikatora biomu i poprawki wysokości względem poziomu morza w tym świecie. |
+| `downfall` | `f32` | 12 | Wartość opadów dla tego samego biomu, niezależna od bieżącej pogody. |
+| `state` | `u32` | 16 | Identyfikator stanu bloku w czasie działania serwera. |
+| `suffocating` | `u32` | 20 | 1, jeśli blok powoduje tu duszenie, w przeciwnym razie 0. Shulkerowa skrzynia musi mieć zamknięte wieko. |
+
+### LiveRayHit
+
+Jedno trafienie bloku lub płynu na odcinku. Rozmiar 48 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Współrzędna X punktu trafienia. |
+| `y` | `f64` | 8 | Współrzędna Y punktu trafienia. |
+| `z` | `f64` | 16 | Współrzędna Z punktu trafienia. |
+| `block_x` | `i32` | 24 | Współrzędna X komórki. |
+| `block_y` | `i32` | 28 | Współrzędna Y komórki. |
+| `block_z` | `i32` | 32 | Współrzędna Z komórki. |
+| `side` | `u32` | 36 | Trafiona ściana (0 – dolna, 1 – górna, 2 – północna, 3 – południowa, 4 – zachodnia, 5 – wschodnia). |
+| `fluid` | `u32` | 40 | 1 dla płynu, 0 dla bloku. |
+| `inside` | `u32` | 44 | 1, jeśli punkt w jednej tysięcznej długości pierwotnego odcinka leży wewnątrz kształtu, w przeciwnym razie 0. Przy wartości 1 ten punkt jest zwracany jako miejsce trafienia. |
+
+### WorldVoid
+
+Obrażenia od pustki dla żywych istot we wczytanym świecie. Rozmiar 16 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Wysokość względem dolnej granicy budowania. Wartości ujemne ustawiają próg obrażeń poniżej tej granicy. Wartość domyślna to -64. Obrażenia dotyczą tylko bytów poniżej progu. |
+| `amount` | `f32` | 8 | Obrażenia na uderzenie przed zastosowaniem zwykłych zasad. Zero pomija uderzenie. |
+| `enabled` | `u32` | 12 | 1 dla włączonej zasady, 0 dla wyłączonej. |
+
+### SoundOptions
+
+Opcjonalne ustawienia wariantu, kodowania i zasięgu dźwięku. Nieużywane pola ustaw na zero. Rozmiar 16 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Z bitem 1 użyj tego ziarna, także zera, bez pobierania liczby losowej ze świata. |
+| `range` | `f32` | 8 | Z bitem 4 skończony, nieujemny promień w blokach. Wymaga bitu 2. |
+| `flags` | `u32` | 12 | Bity `SoundFlag`: 1 dla ziarna, 2 dla pełnej definicji nawet przy znanym identyfikatorze i 4 dla stałego zasięgu. Inne bity są nieprawidłowe. |
+
+### LiveProjectile
+
+Bieżący stan pocisku. Nieużywane pola mają wartość zero. Wartości ze znakiem są zwracane tak, jak je zapisano, nawet przy nietypowych stanach liczników. Rozmiar 48 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | Starsze 64 bity UUID właściciela. `flags & 1` wskazuje obecność właściciela nawet wtedy, gdy cały UUID składa się z zer. |
+| `owner_least` | `u64` | 8 | Młodsze 64 bity UUID właściciela. |
+| `base_damage` | `f64` | 16 | Podstawowe obrażenia strzał zwykłych i widmowych. |
+| `grounded_ticks` | `i32` | 24 | Licznik znikania wbitych strzał i trójzębów. Może się wyzerować i nie mierzy wieku pocisku. |
+| `glow_ticks` | `i32` | 28 | Czas świecenia po trafieniu widmową strzałą, w tickach. |
+| `family` | `u32` | 32 | 1 strzała, 2 widmowa strzała, 3 trójząb, 4 rzucony obiekt (także haczyki i rakiety), 5 kula ognia (także pociski shulkera). Późniejsze wersje mogą dodać rodziny. |
+| `flags` | `u32` | 36 | 1 ma właściciela, 2 opuścił właściciela, 4 wystrzelony, 8 wbity (strzały i trójzęby), 16 krytyczny (tylko strzały). |
+| `pickup` | `i32` | 40 | Podnoszenie strzał i trójzębów. 0 nigdy, 1 dozwolone, 2 tylko w trybie kreatywnym. |
+| `pierce` | `i32` | 44 | Poziom przeszycia strzał zwykłych i widmowych. |
+
+### LiveArrowEdit
+
+Wybrane zmiany zwykłej lub widmowej strzały. Niewybrane wartości są ignorowane. Rozmiar 32 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Skończona wartość od 0 do 2147483647 włącznie. |
+| `fields` | `u32` | 8 | Połącz 1 podnoszenie, 2 trafienie krytyczne, 4 przeszycie, 8 podstawowe obrażenia i 16 czas świecenia. Wybierz co najmniej jedno pole i nie ustawiaj innych bitów. |
+| `pickup` | `i32` | 12 | 0 nigdy, 1 dozwolone, 2 tylko w trybie kreatywnym. |
+| `critical` | `u32` | 16 | 0 wyłączone, 1 włączone. |
+| `pierce` | `i32` | 20 | Poziom przeszycia od 0 do 127. |
+| `glow_ticks` | `i32` | 24 | Co najmniej 0 ticków, tylko dla widmowych strzał. |
+| `reserved` | `u32` | 28 | Musi wynosić zero nawet wtedy, gdy inne pola są ignorowane. |
+
+### LiveConversion
+
+Stan jednego rodzaju przemiany żywego moba. Odliczanie może być aktywne nawet wtedy, gdy pozostało zero ticków. Rozmiar 32 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Starsza połowa UUID gracza, któremu przypisano leczenie, lub zero. |
+| `player_least` | `u64` | 8 | Młodsza połowa UUID gracza, któremu przypisano leczenie, lub zero. |
+| `elapsed` | `i32` | 16 | Liczba ticków wystawienia na działanie wody, sypkiego śniegu lub warunków zombifikacji. Przy leczeniu wynosi zero. Po ustaniu ekspozycji może wynosić -1. |
+| `remaining` | `i32` | 20 | Liczba ticków pozostałych do końca odliczania lub -1, gdy odliczanie jest nieaktywne albo chodzi o zombifikację. |
+| `flags` | `u32` | 24 | Bity 1 trwa przemiana, 2 odporność na zombifikację, 4 wyłączona SI, 8 przypisany gracz leczący, 16 wystawienie na działanie otoczenia. Przy zombifikacji bit aktywności oznacza, że mob spełnia warunki w tym miejscu i w tej chwili. |
+| `reserved` | `u32` | 28 | Zero. |
+
+### LiveConversionEdit
+
+Zmienia wybrane pola jednego rodzaju przemiany. Pozostałe pola muszą mieć wartość zero. Rozmiar 24 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Starsza połowa UUID gracza, któremu przypisano leczenie. |
+| `player_least` | `u64` | 8 | Młodsza połowa UUID gracza, któremu przypisano leczenie. |
+| `ticks` | `i32` | 16 | Liczba ticków odliczania. Wartość -1 zatrzymuje odliczanie i zeruje czas ekspozycji. Przy zombifikacji podaj od 0 do 300 ticków, które już upłynęły. |
+| `fields` | `u32` | 20 | Bity 1 ustaw ticki, 2 przypisz lub usuń gracza leczącego, 4 gracz przypisany, 8 ustaw odporność, 16 odporny, 32 rozpocznij leczenie bez dźwięku. Leczenie zachowuje przypisanie gracza tylko podczas aktywnego odliczania. |
+
+### LiveMobTimer
+
+Jeden licznik czasu moba. Znaczenie ticków zależy od rodzaju licznika. Rozmiar 8 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `ticks` | `i32` | 0 | Ticki pozostałe do końca życia dręczyciela, ticki przeżyte przez endermita lub czas oczekiwania na powielenie się otuszka. |
+| `flags` | `u32` | 4 | Bity 1 licznik obecny, 2 wymagana trwałość, 4 otuszek może się powielić, 8 SI wyłączona. Dręczyciel bez limitu życia zwraca zero ticków i zeruje bit 1. |
+
+### LiveCreeperFuse
+
+Stan lontu creepera przed następnym tickiem. Rozmiar 24 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Liczba ticków, przez które creeper już pęczniał. Przy krótkim loncie po upadku wartość może być ujemna. |
+| `duration` | `i32` | 4 | Liczba ticków, po której creeper wybucha. |
+| `radius` | `i32` | 8 | Podstawowy promień wybuchu przed podwojeniem przez naładowanie. |
+| `direction` | `i32` | 12 | Wskazuje, czy creeper pęcznieje, czy się kurczy. |
+| `flags` | `u32` | 16 | Bity 1 lont zapalony, 2 creeper naładowany, 4 SI wyłączona. |
+| `reserved` | `u32` | 20 | Zero. |
+
+### LiveCreeperEdit
+
+Zmienia stan lontu creepera na miejscu. Pominięte pola muszą mieć wartość zero. Rozmiar 16 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Liczba ticków, które upłynęły, od zera do nowego czasu palenia włącznie. |
+| `duration` | `i32` | 4 | Czas palenia lontu od 1 do 32767 ticków. |
+| `radius` | `i32` | 8 | Podstawowy promień od 0 do 64. |
+| `fields` | `u32` | 12 | Bity 1 ustaw czas, który upłynął, 2 ustaw czas palenia, 4 ustaw promień, 8 ustaw zapłon, 16 lont zapalony, 32 ustaw naładowanie, 64 creeper naładowany. Po zgaszeniu lontu creeper zaczyna się kurczyć. |
+
+### LiveBeeTimers
+
+Liczniki i flagi pszczoły przed następnym tickiem. Rozmiar 24 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticki bez nektaru od zapylenia. |
+| `hive_delay` | `i32` | 4 | Ticki, po których pszczoła może wejść do ula. |
+| `crops` | `i32` | 8 | Liczba upraw, których wzrost pszczoła przyspieszyła od zapylenia. |
+| `since_sting` | `i32` | 12 | Ticki od użądlenia. |
+| `anger_ticks` | `i32` | 16 | Pozostały czas gniewu w tickach, najwyżej 2147483647. |
+| `flags` | `u32` | 20 | Bity 1 ma nektar, 2 już użądliła, 4 obraca się, 8 zapyla, 16 SI wyłączona. |
+
+### LiveBeeEdit
+
+Zmienia razem liczniki i flagi pszczoły. Niewybrane pola muszą mieć wartość zero. Rozmiar 24 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Nieujemna liczba ticków bez nektaru. Podaj zero, jeśli po zmianie pszczoła będzie miała nektar. |
+| `hive_delay` | `i32` | 4 | Nieujemny czas oczekiwania na wejście do ula. |
+| `crops` | `i32` | 8 | Nieujemna liczba upraw. |
+| `since_sting` | `i32` | 12 | Liczba ticków od użądlenia, od 0 do 1200. |
+| `anger_ticks` | `i32` | 16 | Nieujemna liczba ticków gniewu. Zero kończy gniew, a pszczoła z włączoną SI porzuca cel w następnym ticku. |
+| `fields` | `u32` | 20 | Bity 1 ustaw ticki bez nektaru, 2 ustaw czas oczekiwania na wejście do ula, 4 ustaw liczbę upraw, 8 ustaw ticki od użądlenia, 16 ustaw gniew, 32 ustaw stan nektaru, 64 ma nektar, 128 ustaw stan użądlenia, 256 już użądliła. |
+
+### LiveRaid
+
+Najazd w świecie. Rozmiar 64 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | Od ilu ticków trwa. |
+| `id` | `i32` | 8 | Jego identyfikator w świecie. Może nim być zero. |
+| `raid_status` | `u32` | 12 | Wartość `LiveRaidStatus`. |
+| `x` | `i32` | 16 | X jego środka. |
+| `y` | `i32` | 20 | Y jego środka. |
+| `z` | `i32` | 24 | Z jego środka. |
+| `omen` | `i32` | 28 | Poziom omenu, od 0 do 5. |
+| `waves` | `i32` | 32 | Ile fal ma przed falą dodatkową. |
+| `spawned` | `i32` | 36 | Ile fal już nadeszło, razem z dodatkową. |
+| `raiders` | `i32` | 40 | Ilu najeźdźców bierze w nim udział. |
+| `heroes` | `i32` | 44 | Ilu graczy zwraca `live_raid_heroes`. |
+| `health` | `f32` | 48 | Łączne zdrowie jego wczytanych najeźdźców. |
+| `started` | `u32` | 52 | 1, gdy zaczął już wysyłać fale. |
+| `active` | `u32` | 56 | 1, dopóki jego środek jest wczytany. |
+| `bonus` | `u32` | 60 | 1, jeśli ma falę dodatkową. |
+
+### BlockSignals
+
+Sygnały redstone przy bloku. Każde pole ma 4 bity na stronę, o wartości od 0 do 15: dół w 4 najniższych, potem góra, północ, południe, zachód i wschód. Rozmiar 16 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | Sygnał, który blok po danej stronie daje temu blokowi. |
+| `direct` | `u32` | 4 | Moc, którą blok po danej stronie bezpośrednio zasila ten blok, tak jak przekaźnik blok przed sobą. |
+| `given` | `u32` | 8 | Sygnał, który ten blok daje blokowi po danej stronie. |
+| `dust` | `u32` | 12 | Moc przewodu redstone po danej stronie, 0 dla każdego innego bloku. |

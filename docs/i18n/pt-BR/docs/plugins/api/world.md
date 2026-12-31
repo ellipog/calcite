@@ -776,3 +776,185 @@ int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* ou
 | `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
 
 Resultado: `bytes`. Uma lista NBT dos IDs dos recursos como strings. A ordem pode mudar.
+
+## world_void_damage
+
+Lê a regra com as alterações enfileiradas nesta chamada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+
+Resultado: [`layout:WorldVoid`](types.md#worldvoid). Dano do vazio a seres vivos em um mundo carregado.
+
+## world_set_void_damage
+
+Enfileira a regra para a barreira do tick. Ela vale até o mundo ser descarregado. Dano negativo ou valores não finitos resultam em `bad_argument`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+| `enabled` | `bool` | Se o vazio deve causar dano. |
+| `amount` | `f32` | Dano por golpe antes das regras normais. Zero evita o golpe. |
+| `offset` | `f64` | Altura relativa ao limite inferior de construção. Valores negativos colocam o limiar de dano abaixo desse limite. O valor padrão é -64. Só há dano abaixo do limiar. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_sound_with
+
+Como `world_sound` com opções de reprodução. Um alcance fixo, ou o que o plugin registrou para o som, substitui o raio baseado no volume. Só os jogadores a uma distância menor que o raio recebem o som, e o cliente ainda o atenua conforme o volume.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo, o desta região. |
+| `sound` | `str` | O ID do som. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | O controle de volume com que ele toca. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Onde. |
+| `volume` | `f32` | Volume, 1 para o normal. Acima de 1, chega mais longe. |
+| `pitch` | `f32` | Tom, 1 para o normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Opções de variante, codificação e alcance do som. Deixe os campos não utilizados em zero. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_clock
+
+Lê um relógio em execução ou em pausa neste mundo. Inclui as mudanças de horário pendentes desta chamada. Uma chave inválida retorna `bad_argument` e uma desconhecida retorna `not_found`. `paused` é a pausa do próprio relógio e continua falso enquanto `/tick freeze` segura os relógios. Um mundo removido retorna `stale_handle` e um que ainda está abrindo retorna `pending`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `name` | `str` | Uma chave de `world_clock` ou uma string vazia para o relógio padrão. |
+
+Resultado: `bytes`. Um composto NBT com `name` (string), `ticks` (long), `fraction` e a `rate` configurada (float), além dos indicadores de um byte `paused`, `advance_time`, `is_default` e `own_clocks`. Vazio se nenhum relógio foi especificado e o mundo não tem relógio padrão.
+
+## terrain_request_batch
+
+Solicita tickets de carregamento temporários para todos os chunks ou nenhum. O carregamento pode gerar terreno. Inscreva-se primeiro em `terrain_result`. O limite de tickets é compartilhado com `terrain_request`. O limite é do servidor inteiro. Um chunk pronto continua carregado até o resultado ser entregue. Se o plugin for recarregado, o resultado é descartado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo de destino. |
+| `chunks` | `bytes` | De um a dezesseis pares de coordenadas de chunk. Cada par contém X e depois Z como `i32` em ordem little-endian de -1875000 a 1874999, inclusive. |
+| `flags` | `u32` | 0. Outros bits retornam `bad_argument`. |
+
+Resultado: `i64`. Um número positivo para este pedido, que o `terrain_result` dele repete.
+
+## region_owns_chunks
+
+Verifica se a chamada atual controla um retângulo de chunks, incluindo os dois cantos. Os limites devem estar ordenados, caber em coordenadas de bloco de 32 bits com sinal e abranger no máximo 1.024 chunks. Não carrega nem reserva chunks.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `min_x` | `i32` | Menor X de chunk. |
+| `min_z` | `i32` | Menor Z de chunk. |
+| `max_x` | `i32` | Maior X de chunk. |
+| `max_z` | `i32` | Maior Z de chunk. |
+
+Resultado: `bool`. Verdadeiro no escopo do servidor ou quando a região controla todos os chunks, incluindo os emprestados temporariamente. Falso em chamadas globais e ao vivo.
+
+## world_drop_item
+
+Coloca na fila a criação de uma entidade de item com a pilha fornecida sem alterar o inventário. Antes de reservar um ID, verifica os vínculos da pilha e do conteúdo dela e se é possível salvá-la. Segue as regras de escopo, proteção e cancelamento de `entity_spawn`. Não dispara eventos de descarte de itens por jogadores.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `at` | [`layout:Vec3`](types.md#vec3) | A posição na região de quem fez a chamada. |
+| `stack` | `bytes` | Uma pilha não vazia em NBT, com até 262144 bytes. |
+| `settings` | `bytes` | Um composto NBT opcional de até 1024 bytes. Aceita `Health`, `Age` e `PickupDelay` como inteiros curtos e `Owner` e `Thrower` como UUIDs. O tempo de espera padrão para a coleta é de dez ticks. |
+
+Resultado: [`handle:entity`](README.md#handles). A entidade reservada. Se a criação for recusada depois, o handle poderá ficar inválido.
+
+## world_set_biome_remap
+
+Mostra aos jogadores outros biomas no mundo selecionado, trocando os IDs de bioma somente nos pacotes. A tabela vale a partir da barreira de tick e é enviada com `chunks_biomes` aos jogadores que têm chunks lá. Todos os pares valem ao mesmo tempo, então dá para trocar dois biomas entre si. Se um `from_id` aparece mais de uma vez, vale o último. Cada mundo tem uma só tabela: uma nova substitui a anterior, mesmo a de outro plugin, que não é avisado e não recebe a sua de volta. Os chunks salvos nunca mudam, e a tabela é removida quando o plugin dono é descarregado ou desativado. Um buffer vazio, ou um que não muda nada, remove a tabela deste plugin. Cada mudança envia a cada jogador de lá os biomas de todos os seus chunks, então não faça isso a cada tick. Chunks a mais de 33 chunks do jogador podem manter os biomas com que foram enviados até serem enviados de novo. Retorna `bad_argument` quando `pairs` passa de 65.536 bytes, não é múltiplo de 8 bytes ou contém um ID de bioma fora do intervalo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+| `pairs` | `bytes` | Pares little-endian empacotados `[u32 from_id, u32 to_id]` de IDs de bioma em tempo de execução, no máximo 8.192. Um ID são os 32 bits baixos do handle que `id_resolve` retorna. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_clear_biome_remap
+
+Remove na barreira de tick a tabela de biomas que este plugin definiu com `world_set_biome_remap` no mundo selecionado e envia de novo os biomas reais aos jogadores que têm chunks lá. A tabela de outro plugin permanece.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+
+Retorna 0 se a operação for bem-sucedida.

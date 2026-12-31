@@ -61,6 +61,8 @@ Mit `@command("name")` kennzeichnest du eine Funktion, die beim Laden des Plugin
 - Danach kannst du mit `src: Source` abfragen, wer den Befehl ausgeführt hat. Mögliche Werte sind `Source.Player(p)`, `Source.Console` und `Source.Rcon`. Kam der Befehl von einem Spieler, liefert `src.player()` diesen Spieler.
 - Die übrigen Parameter entsprechen der Reihe nach den Befehlsargumenten. Ein Argument mit optionalem Typ (`Player?`) oder einem Standardwert kannst du weglassen. Alle nachfolgenden Argumente müssen dann ebenfalls optional sein.
 - Mit `requires: "node"` gibst du den erforderlichen Berechtigungsknoten an. Mit `aliases: "a, b"` registrierst du denselben Befehl unter weiteren Namen.
+- Ein Name oder Alias darf aus bis zu acht Wörtern bestehen. `@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` registriert drei Pfade mit derselben Funktion, denselben Argumenten, Vorschlägen und Berechtigungen. `/help trip show` zeigt den Text nur an, wenn der Absender den Befehl ausführen darf.
+- `@command` prüft den Hilfetext beim Kompilieren. Der Host prüft ihn beim Registrieren des Befehls.
 
 Die Funktion gibt entweder nichts zurück oder einen `Text`, den der Absender als Antwort erhält. Schlägt die Funktion fehl, erscheint der zurückgegebene `Text` beim Absender in Rot. Reichst du einen fehlgeschlagenen Host-Aufruf mit `try` weiter, erscheint die Meldung „the server refused it“ mit dem Namen des Status.
 
@@ -97,13 +99,50 @@ Für einen eigenen Argumenttyp implementierst du `Argument`. Mit `READS` legst d
 | `need(value, name)` | Liefert den Wert oder meldet den Fehler „missing argument“, wenn ein Pflichtargument fehlt. |
 | `reply(ctx, text, failure)` | Sendet `text` an den Absender. Ist `failure` wahr, erscheint der Text in Rot. |
 | `suggest(ctx, options)` | Beantwortet eine Anfrage zur Vervollständigung. Der Server sendet die ersten 256 Vorschläge. Jeder ersetzt das gesamte Argument. Um bei einem `greedy`-Argument erst ab einem späteren Wort zu ergänzen, gib ein Compound mit `options` und `from` aus. Letzteres gibt die Anzahl der UTF-16-Codeeinheiten vor diesem Wort an. |
-| `command_spec(path, args, optional_from, permission, scope, replace)` | Erstellt die Spezifikation für `command_register`. `replace` ist optional und übernimmt bei true `/<name>` von Vanilla, wie der gleichnamige Schlüssel unten. Mit `arg_spec` beschreibst du die einzelnen Argumente. |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | Erstellt die Spezifikation für `command_register`. `replace` ist optional und übernimmt bei true `/<name>` von Vanilla, wie der gleichnamige Schlüssel unten. Mit `arg_spec` beschreibst du die einzelnen Argumente. |
 
 Die `arg_`-Funktionen geben `none` zurück, wenn ein Argument fehlt. Passt die Eingabe nicht zum Typ, liefern sie einen Fehler vom Typ `Text`.
 
+### Parser auswählen {#choosing-a-parser}
+
+Mit `parsers` in `@command` wählst du den Parser für einen Parameter anhand seines Namens. Trenne die Paare `name=parser` durch Kommas. Gib jeden Parameter höchstens einmal an und verwende den Typ aus der Tabelle. Die Aliasnamen nutzen dieselben Parser.
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{DoubleRange, IntRange, Text}
+
+@plugin(id: "surveyor")
+pub struct Surveyor {
+    measure: Measure
+}
+
+@command("measure", aliases: "sample", parsers: "delay=time, levels=int_range, size=float_range, anchor=entity_anchor")
+pub fn measure(_ctx: GlobalCtx, delay: i32, levels: IntRange, size: DoubleRange, anchor: String = "feet") -> Text {
+    return Text.plain("{delay} ticks {levels.contains(4)} {size.contains(1.125)} {anchor}")
+}
+```
+
+Auf `/measure 1.25s 2..4 1..2 eyes` erhältst du die Antwort `25 ticks true true eyes`. Beim Aufruf über den Alias `/sample 0 4 ..1.125` gilt der Standardwert `feet`.
+
+| Typ | Parser | Eingabe und Ergebnis |
+| --- | --- | --- |
+| `i32` | `time` | Ticks mit `t` oder ohne Einheit, Sekunden mit `s` (20 Ticks), Tage mit `d` (24000 Ticks). |
+| `IntRange` | `int_range` | Ganzzahlbereich mit eingeschlossenen Grenzen vom Typ `i32?`. |
+| `DoubleRange` | `float_range` | Dezimalbereich mit eingeschlossenen Grenzen vom Typ `f64?`. |
+| `String` | `entity_anchor` | `feet`, `eyes` |
+| `String` | `heightmap` | `world_surface`, `ocean_floor`, `motion_blocking`, `motion_blocking_no_leaves` |
+| `String` | `template_mirror` | `none`, `left_right`, `front_back` |
+| `String` | `template_rotation` | `none`, `clockwise_90`, `180`, `counterclockwise_90` |
+| `String` | `objective_criteria` | Ein Kriterium wie `dummy` oder eine gültige Statistik wie `minecraft.mined:minecraft.stone`. |
+| `i32` | `team_color` | Farbnamen nach ID von 0 bis 15 (`black`, `dark_blue`, `dark_green`, `dark_aqua`, `dark_red`, `dark_purple`, `gold`, `gray`, `dark_gray`, `blue`, `green`, `aqua`, `red`, `light_purple`, `yellow`, `white`) |
+| `i32` | `scoreboard_slot` | `list` ergibt 0, `sidebar` 1 und `below_name` 2. Bei `sidebar.team.<color>` addierst du 3 zur Farb-ID. `sidebar.team.gold` ergibt 9. |
+
+In `CommandInput.args` stehen `i32` und `String` als `Tag.Int` bzw. `Tag.String`. Ein Bereich ist ein `Tag.Compound` mit `min` und `max`. Beide haben bei ganzen Zahlen den Typ `Tag.Int` und bei Dezimalzahlen `Tag.Double`. Ein einzelner Wert setzt beide Grenzen. Bei `2..` entfällt die Obergrenze, bei `..4` die Untergrenze. Eine fehlende Grenze liest du als `none`. Fehlen beide Grenzen oder sind sie vertauscht, schlägt das Einlesen fehl.
+
 ### Befehlsspezifikation {#the-spec}
 
-Mit einer Spezifikation kannst du mehr festlegen als mit `@command`, etwa einen mehrteiligen Befehlspfad oder einen Zahlenbereich. Die Spezifikation ist ein NBT-Compound mit den folgenden Schlüsseln.
+Verwende einen NBT-Verbund für genauere Regeln für Argumente, etwa Zahlenbereiche.
 
 | Schlüssel | Inhalt |
 | --- | --- |
@@ -113,14 +152,16 @@ Mit einer Spezifikation kannst du mehr festlegen als mit `@command`, etwa einen 
 | `permission` | Erforderlicher Berechtigungsknoten oder eine leere Zeichenkette |
 | `scope` | Mit `"region"` läuft der Befehl nur für Spieler in ihrer jeweiligen Region. Mit `"global"` läuft er in der globalen Instanz und ist auch über Konsole und RCON verfügbar. Für `"live"` gilt dasselbe in der [Live-Instanz](live-instance.md#the-calls-it-gets) des Plugins. |
 | `replace` | Boolescher Wert. Hat dein Plugin die Berechtigung `whole_world`, kann es wie ein Bukkit-Plugin den Namen `/<name>` eines Vanilla-Befehls übernehmen. Der Vanilla-Befehl ist dann unter `/minecraft:<name>` erreichbar. In Funktionen bleibt er wie bisher verfügbar. Befehlsnamen von Calcite kannst du nicht übernehmen. |
+| `help` | Optionaler Klartext für `/help` mit höchstens acht Zeilen und 2048 UTF-8-Bytes. Von den C0- und C1-Steuerzeichen ist nur der Zeilenvorschub LF erlaubt. Tabulatoren, DEL und das Paragrafenzeichen (`U+00A7`) für Farbcodes sind verboten. |
 
 Gibt ein Befehlsaufruf `COMMAND_ANSWER_UNKNOWN` zurück, gilt der Befehl für den Absender als unbekannt. Er erhält die übliche Servermeldung für unbekannte Befehle.
 
-Jedes Argument hat einen Namen (`name`) und einen Parser (`parser`). Optional kannst du `props` angeben und mit `suggest: "ask_server"` Vorschläge vom Plugin anfordern. Zur Auswahl stehen die Vanilla-Parser `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` und `word`.
+Jedes Argument hat einen Namen (`name`) und einen Parser (`parser`). Optional kannst du `props` angeben und mit `suggest: "ask_server"` Vorschläge vom Plugin anfordern. Zur Auswahl stehen die Vanilla-Parser `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `entity_anchor`, `float`, `float_range`, `game_profile`, `gamemode`, `greedy_string`, `heightmap`, `hex_color`, `int_range`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `objective_criteria`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `scoreboard_slot`, `swizzle`, `team`, `team_color`, `template_mirror`, `template_rotation`, `time`, `uuid`, `vec2`, `vec3` und `word`.
 
 Welche Angaben du in `props` machen kannst, hängt vom Parser ab.
 
 - `integer`, `long`, `float` und `double` akzeptieren `min` und `max` im jeweiligen Zahlentyp. Beide Werte müssen endlich sein und `min` darf nicht größer als `max` sein. Zahlen außerhalb dieser Grenzen weist der Client schon vor dem Senden zurück.
+- `time` rechnet die Dauer in Ticks um und rundet auf die nächste ganze Zahl. Genau in der Mitte gilt die größere Zahl. Anschließend prüft der Parser die Grenzen `min` und `max` in `props`. Beide sind eingeschlossen und haben den vorzeichenbehafteten Typ `i32`. Sie müssen im Bereich `-2147483648..2147483647` liegen. Die Voreinstellung ist `0..2147483647`. Um −20 bis 200 Ticks zuzulassen, importiere `time_arg` aus `calcite.kit` und übergib `[time_arg("delay", -20, some(200))]` als `args` an `command_spec`.
 - `entity` akzeptiert die Byte-Werte `single` (nur ein Treffer) und `players` (nur Spieler).
 - Bei `resource` gibst du mit `registry` an, in welcher Registry die ID enthalten sein muss.
 - `pattern` prüft `props.pattern` auf Client und Server. Das optionale `props.error` enthält Text mit Formatierung bis zu 256 UTF-8-Bytes. Die SDK-Funktion `pattern_arg(name, pattern, error, ask_server)` nimmt einen `Text` oder `none` an und fordert standardmäßig keine Vorschläge an. Client und Server zeigen `props.error`, wenn am Anfang des Arguments nichts passt. Passt nur der erste Teil, etwa bei `vault:main!`, zeigen sie die Minecraft-Meldung über ein fehlendes Leerzeichen. Lies den Treffer mit `arg_text` oder wandle ihn mit `arg_parsed<T>` um. Beantworte Anfragen nach Vorschlägen, bevor du unvollständige Eingaben verarbeitest.

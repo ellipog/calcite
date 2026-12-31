@@ -122,3 +122,59 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | The file's bytes. |
 
 Returns 0 on success.
+
+## loot_table_add
+
+Adds pools to a loot table during load. They roll after the table's own, in the plugins' load order, and are put in again each time the data packs load. No plugin code runs when the table is rolled. The server logs an addition it can't use and loads the table without it. Changes require a restart by default. With `plugin-reload-registry-policy=reconfigure`, a reload replaces this plugin's whole list, and the tables follow at the next `/reload`. Limits are 256 additions per plugin and 1024 total.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, load phase only | `registries` | `custom_registries` | version-resilient |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `table` | `str` | The table's ID, such as `minecraft:chests/simple_dungeon` or `minecraft:blocks/stone`, up to 256 bytes. |
+| `definition` | `str` | Data pack JSON up to 8192 bytes: an object with only `pools`, a nonempty list of loot pools. |
+| `flags` | `u32` | `LootAdd` flags. 0 leaves a table alone when one of the world's data packs supplies it, and `data_packs` adds to it there as well. |
+
+Returns 0 on success.
+
+## advancement_list
+
+Lists the advancements the server has loaded, after every data pack is applied. Read all pages in one call, as a reload can change the list. Returns `bad_argument` for a malformed `after`, `not_found` if it is no longer loaded and `unsupported` in a call that can't reach the server's data.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `after` | `str` | Start with an empty string. For the next page, pass the last ID returned. It is excluded. |
+
+Result: `str`. Full IDs in the server's order, one per line, up to 1,024 of them and 1 MiB. Empty at the end of the list.
+
+## advancement_info
+
+Reads one loaded advancement, after every data pack is applied. This never reads a file. Returns `bad_argument` for a malformed ID, `not_found` for an unknown advancement, `budget_exceeded` over 1 MiB and `unsupported` in a call that can't reach the server's data.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `id` | `str` | The advancement ID. The namespace defaults to `minecraft`. |
+
+Result: `bytes`. An unnamed NBT compound. `id`, `parent` and `root` are strings, `children` and `criteria` lists of strings, and `requirements` a list of such lists, where one criterion of each is enough. `name` is the text component chat shows. `display` is a compound with `title`, `description`, `icon`, `frame` (`task`, `goal` or `challenge`), `background` and the byte flags `show_toast`, `announce_to_chat` and `hidden`. `parent` is missing for a root or if the parent isn't loaded, `root` if an ancestor isn't loaded, `display` if the advancement is never shown and `background` if there is none. Later versions can add fields.

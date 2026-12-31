@@ -11,7 +11,7 @@ Dostęp do ekwipunków przez uchwyty, wirtualne pojemniki i stosy przedmiotów w
 
 ## inventory_size
 
-Zwraca liczbę slotów w ekwipunku.
+Zwraca liczbę slotów w ekwipunku. Zwraca `conflict` dla edycji śledzonego menu, w której nie powiódł się zapis, jeśli wtyczka deklaruje API 1.174 lub nowsze.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ Zwraca liczbę elementów. Liczba slotów.
 
 ## inventory_get
 
-Stos przedmiotów w slocie.
+Stos przedmiotów w slocie. Zwraca `conflict` dla edycji śledzonego menu, w której nie powiódł się zapis, jeśli wtyczka deklaruje API 1.174 lub nowsze.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -48,7 +48,7 @@ Wynik: `bytes`. Stos przedmiotów w formacie NBT. Dla pustego slotu wynik jest p
 
 ## inventory_set
 
-Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. Zwraca też `conflict` dla ekwipunku gracza w `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` i `player_advancement_awarded`, również w wywoływanych przez nie usługach i własnych zdarzeniach.
+Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_drop_slot`, `player_drop_stack`, `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. Zwraca też `conflict` dla ekwipunku gracza w `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` i `player_advancement_awarded`, również w wywoływanych przez nie usługach i własnych zdarzeniach.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -393,3 +393,143 @@ int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t of
 | `hero` | `i32` | Wzmacniacz efektu Bohater wioski od 0 do 255 albo -1 bez efektu. Dla zapisanej ceny podaj -1. |
 
 Wynik: `i32`. Liczba przedmiotów pierwszego kosztu od 1 do limitu stosu.
+
+## enchantment_conflicts
+
+Sprawdza, czy zaklęcia są identyczne lub jedno wyklucza drugie. Podczas wczytywania zwraca `wrong_phase`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | Pierwsze zaklęcie. |
+| `second` | [`handle:registry_entry`](README.md#handles) | Drugie zaklęcie. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## enchantment_supports
+
+Sprawdza, czy bieżące reguły pozwalają nałożyć zaklęcie na ten typ przedmiotu. Podczas wczytywania zwraca `wrong_phase`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Zaklęcie. |
+| `item` | [`handle:registry_entry`](README.md#handles) | Typ przedmiotu. |
+| `primary` | `bool` | Wymaga też, by przedmiot należał do podstawowych przy wyborze według poziomów. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## item_enchantment_preview
+
+Losuje zaklęcia bez nakładania ich na przedmiot i bez użycia ziarna gracza. Pomija istniejące poziomy. Zwraca `wrong_phase` podczas wczytywania i `not_found`, jeśli brakuje tagu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Niepusty stos przedmiotów w formacie NBT z ewentualnymi zmianami `enchantable`. |
+| `cost` | `i32` | Koszt w poziomach przed losową korektą, od 1 do 238609311. |
+| `seed` | `i64` | Ziarno dla nowego generatora liczb losowych starszego typu. |
+| `tag` | `str` | Tag zaklęć bez `#` lub pusty ciąg znaków dla wszystkich zaklęć. |
+
+Wynik: `bytes`. Lista NBT w kolejności wyboru. Każdy tag złożony zawiera ciąg znaków `id` i pole `level` typu Int. Lista jest pusta, jeśli żadne zaklęcie nie spełnia warunków.
+
+## item_defaults
+
+Domyślne wartości zarejestrowane dla typu przedmiotu przed zastosowaniem nadpisań lub usunięć ze stosu. Zwraca `wrong_phase` w `on_load`, także przy ponownym wczytaniu wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Typ przedmiotu. |
+
+Wynik: `bytes`. Binarny znacznik NBT typu compound z pełnymi identyfikatorami komponentów jako kluczami.
+
+## player_drop_slot
+
+Zleca jeden wyrzut z ekwipunku gracza, który wykonuje polecenie. Dla pustego slotu zwraca `not_found`. Kolejny wyrzut, przyznanie przedmiotów, transakcja przedmiotami lub zapis do ekwipunku tego gracza w tym samym wywołaniu powoduje `conflict` niezależnie od kolejności. Zwraca `denied` dla każdego poza graczem wykonującym polecenie oraz dla przypisanego przedmiotu, `wrong_phase`, gdy polecenie działa wewnątrz innego wyrzutu lub zmiany ekwipunku, `stale_handle` dla gracza, który właśnie wychodzi, i `budget_exceeded` dla stosu zbyt dużego dla wywołania. Nawet jeśli polecenie się powiedzie, na wyrzut muszą zezwolić zarówno `item_drop`, jak i `entity_spawn`. Wyrzut zostaje odrzucony jako `changed`, jeśli od wywołania gracz zmienił położenie, świat, tryb gry lub wybrany slot albo otworzył lub zamknął menu, także za sprawą samego polecenia. Zobacz `player_drop_result`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz wykonujący to polecenie. |
+| `request` | `i64` | Liczba dodatnia wybrana przez wtyczkę do powiązania żądania z wynikiem. Ponowne użycie tej liczby nie zapobiega kolejnemu wyrzutowi. |
+| `slot` | `u32` | Slot ekwipunku od 0 do 40, w tym sloty zbroi i drugiej ręki. |
+| `amount` | `i32` | Liczba przedmiotów do pobrania. Podaj co najmniej jeden. Serwer pobierze najwyżej tyle, ile jest dostępnych. Zmiana wyrzucanego przedmiotu nie wpływa na tę liczbę. |
+| `scatter` | `bool` | Wartość true oznacza wyrzut w losowym kierunku, a false w kierunku, w którym patrzy gracz. |
+
+W razie powodzenia zwraca 0.
+
+## player_drop_stack
+
+Zleca graczowi wykonującemu polecenie wyrzucenie nowego stosu bez pobierania go z ekwipunku. Współdzieli limit z `player_drop_slot` i podlega tym samym kontrolom. Udane wywołanie jedynie dodaje żądanie do kolejki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz wykonujący to polecenie. |
+| `request` | `i64` | Liczba dodatnia wybrana przez wtyczkę do powiązania żądania z wynikiem. Ponowne użycie tej liczby nie zapobiega kolejnemu wyrzutowi. |
+| `stack` | `bytes` | Jeden bezimienny tag złożony opisujący przedmiot, do 262144 bajtów. Liczba przedmiotów nie może przekroczyć limitu stosu. |
+| `scatter` | `bool` | Wartość true oznacza wyrzut w losowym kierunku, a false w kierunku, w którym patrzy gracz. |
+
+W razie powodzenia zwraca 0.
+
+## item_compost_chance
+
+Szansa od 0 do 1, że jedna sztuka przedmiotu ze stosu doda warstwę do kompostownika. Zależy od komponentu `compostable` stosu i wczytanych paczek danych. Kompostownik z 7 lub więcej warstwami niczego nie przyjmuje, więc szansa wynosi 0. Zwraca `not_found` dla pustego stosu lub przedmiotu, którego kompostowniki nie przyjmują, `unsupported`, jeśli paczka danych uzależnia szansę od czegoś więcej niż stan bloku kompostownika, `bad_argument` dla nieprawidłowego stosu lub stanu i `wrong_phase` podczas wczytywania. Błędny format NBT lub dodatkowe bajty po danych NBT powodują błąd `bad_layout`. Prawidłowe są tylko stany kompostownika. Działania arytmetyczne i reguły wymagające ponad 256 kroków dostawców też zwracają `unsupported`, podobnie jak nazwany predykat, `uniform` lub `binomial`, których granice albo liczba prób same są losowane, oraz `binomial`, którego `p` nie jest zwykłą liczbą.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos przedmiotów w formacie NBT. |
+| `state` | `u32` | Stan bloku kompostownika. W vanilli pusty zawsze zyskuje pierwszą warstwę. |
+
+Wynik: `f64`. Szansa. 0 oznacza też przedmiot, który kompostowniki przyjmują, nigdy nie zyskując warstwy.

@@ -1575,3 +1575,120 @@ int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uin
 | `server` | `str` | O ID do servidor no `network.toml`. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## player_menu_view
+
+Lê o menu confirmado durante uma chamada de região ou servidor com acesso ao inventário. Retorna `wrong_phase` no turno de uma criatura, enquanto um clique ou uma receita ocupa o menu, quando as entidades necessárias estão indisponíveis ou quando um serviço, um provedor ou `mob_ai` lê uma tela rastreada. Retorna `denied` para telas sem rastreamento ou de outro plugin, `conflict` se o contêiner perdeu a validade ou recebeu uma `LootTable`, `unsupported` para telas de instâncias ao vivo e `budget_exceeded` acima de 1 MiB.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador nesta região. |
+
+Resultado: `bytes`. Um composto NBT sem nome. A pilha opcional `carried` acompanha `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). O composto `contents` usa índices decimais e omite os espaços vazios. Os campos adicionais dependem do menu. Use `MenuView.read` para decodificar. Os campos adicionais formam um destes grupos (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` contém o ID do menu, `mount` para uma montaria ou `inventory` para a grade de fabricação do jogador. O fabricador inclui os nove espaços de entrada e omite o resultado. Versões futuras podem acrescentar campos.
+
+## player_sound_with
+
+Como `player_sound` com opções de reprodução. O pacote leva o alcance fixo. O servidor o envia ao destinatário a qualquer distância.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `sound` | `str` | O ID do som, como `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | O controle de volume com que ele toca. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Em que ponto do mundo do jogador. |
+| `volume` | `f32` | Volume, 1 para o normal. |
+| `pitch` | `f32` | Tom, 1 para o normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Opções de variante, codificação e alcance do som. Deixe os campos não utilizados em zero. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_sky
+
+Lê a hora e o clima definidos para um jogador, incluindo as alterações pendentes desta chamada. A hora personalizada só afeta o relógio padrão. Um jogador de outra região retorna `out_of_region`. Versões futuras podem adicionar mais valores a `mode` e `weather`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador nesta região. |
+
+Resultado: `bytes`. Um composto NBT com `mode` e `ticks` de `player_set_time`, `weather` de `player_set_weather` (inteiros) e `has_weather` (byte). Se houver um relógio padrão, `clock` contém `name`, `ticks`, `fraction` e `rate` como o servidor os enviaria.
+
+## player_profile_by_name
+
+Enfileira uma consulta de perfil por nome de conta. Assine `player_profile_result` primeiro. Provedores, manipuladores de serviços, sugestões de comandos e instâncias live não podem enfileirar consultas. Isso também vale em `server_stopping` e durante o descarregamento do plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | De um a dezesseis caracteres ASCII, apenas letras, dígitos e sublinhados. A busca por nome pode ler um vínculo ainda válido com um UUID. Ela não cria identidades offline nem altera os usuários salvos ou a ordem de uso recente. |
+| `cache_only` | `bool` | Consultar apenas o cache. Nunca iniciar uma solicitação de rede. |
+
+Resultado: `i64`. O número positivo retornado pela consulta.
+
+## player_profile_by_uuid
+
+Enfileira uma consulta de perfil por UUID. Assine `player_profile_result` primeiro. Provedores, manipuladores de serviços, sugestões de comandos e instâncias live não podem enfileirar consultas. Isso também vale em `server_stopping` e durante o descarregamento do plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID da conta. |
+| `cache_only` | `bool` | Consultar apenas o cache. Nunca iniciar uma solicitação de rede. |
+
+Resultado: `i64`. O número positivo retornado pela consulta.
+
+## player_advancement
+
+Lê a situação atual do jogador em um progresso. Em uma chamada ao vivo, inclui o que a própria chamada acabou de conceder ou retirar. Retorna `bad_argument` se o ID for inválido, `not_found` se o progresso não existir, `budget_exceeded` acima de 1 MiB e `unsupported` em uma chamada sem acesso à conexão do jogador.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.171 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador, nesta região. |
+| `id` | `str` | O ID do progresso. O espaço de nomes padrão é `minecraft`. |
+
+Resultado: `bytes`. Um composto NBT sem nome com a string `id`, o indicador do tipo byte `done` e a lista `criteria`. Cada critério é um composto com a string `name` e, se o jogador o tiver, o long `obtained` em milissegundos desde 1970 UTC. O jogo salva segundos inteiros, então os milissegundos se perdem quando a situação é carregada de novo. Versões futuras podem acrescentar campos.

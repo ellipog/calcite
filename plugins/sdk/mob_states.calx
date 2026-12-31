@@ -1,0 +1,548 @@
+/// What mobs are doing, read and changed in place. A change acts at once, as if the mob's own
+/// AI had made it. With AI on, its next tick can change it again.
+module mob_states
+
+import calcite.{
+    AbiError, BlockPos, Entity, LIVE_FIELD_CROUCHING, LIVE_FIELD_DANCING, LIVE_FIELD_DEFENDING, LIVE_FIELD_EATING_TICKS,
+    LIVE_FIELD_FACEPLANTED, LIVE_FIELD_GOLEM_STATE, LIVE_FIELD_INTERESTED, LIVE_FIELD_MAX_SCHOOL_SIZE, LIVE_FIELD_ON_BACK,
+    LIVE_FIELD_POUNCING, LIVE_FIELD_ROLLING, LIVE_FIELD_SCHOOL_SIZE, LIVE_FIELD_SITTING, LIVE_FIELD_SLEEPING, LIVE_FIELD_SNEEZE_TICKS,
+    LIVE_FIELD_SNEEZING, LIVE_FIELD_SNIFFER_STATE, LIVE_FIELD_SPELL, LIVE_FIELD_UNHAPPY_TICKS, LIVE_FIELD_LASER, LIVE_FIELD_LASER_TICKS,
+    LIVE_FIELD_DANCE_TICKS, LIVE_MOB_LINK_CARAVAN_HEAD, LIVE_MOB_LINK_CARAVAN_TAIL, LIVE_MOB_LINK_HEAD_TARGET, LIVE_MOB_LINK_LEFT_HEAD_TARGET,
+    LIVE_MOB_LINK_RIGHT_HEAD_TARGET, LIVE_MOB_LINK_SCHOOL_LEADER, LIVE_MOB_LINK_TARGET, LIVE_MOB_LINK_TONGUE_TARGET, LIVE_MOB_LINK_WOLOLO_TARGET,
+    LIVE_MOB_SPOT_FLIGHT, LIVE_MOB_SPOT_JUKEBOX, LIVE_MOB_SPOT_TREASURE,
+    LiveCtx, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND,
+}
+
+/// A flag or a count of a mob by its `LIVE_FIELD_*`, for those with no type of their own here.
+pub struct MobState {}
+
+impl MobState {
+    /// Whether a flag such as `LIVE_FIELD_LYING` is on.
+    pub fn is_on(ctx: LiveCtx, mob: Entity, field: u32) -> bool ! AbiError {
+        return (try ctx.live_entity_get(mob, field)) != 0.0
+    }
+
+    pub fn turn(ctx: LiveCtx, mob: Entity, field: u32, on: bool) ! AbiError {
+        try ctx.live_entity_set(mob, field, if on { 1.0 } else { 0.0 })
+    }
+
+    /// A whole number such as `LIVE_FIELD_MAX_TEMPER`.
+    pub fn count(ctx: LiveCtx, mob: Entity, field: u32) -> i32 ! AbiError {
+        return i32.saturate(try ctx.live_entity_get(mob, field))
+    }
+}
+
+// The flags of `given` that were chosen. An edit has to choose something.
+fn chosen(given: List<(u32, bool?)>) -> List<(u32, f64)> {
+    var out = List<(u32, f64)>()
+    for (field, value) in given {
+        if let on = value { out.push((field, if on { 1.0 } else { 0.0 })) }
+    }
+    return out
+}
+
+fn write(ctx: LiveCtx, mob: Entity, changes: List<(u32, f64)>) ! AbiError {
+    if changes.is_empty() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    for (field, value) in changes { try ctx.live_entity_set(mob, field, value) }
+}
+
+pub struct PandaState {
+    pub sitting: bool
+    pub rolling: bool
+    pub on_back: bool
+    pub sneezing: bool
+    /// 0 to 20. The panda sneezes on the tick after 20.
+    pub sneeze_ticks: i32
+    /// 0 while it isn't eating.
+    pub eating_ticks: i32
+    /// Ticks left of shaking its head.
+    pub unhappy_ticks: i32
+}
+
+impl PandaState {
+    pub fn read(ctx: LiveCtx, panda: Entity) -> PandaState ! AbiError {
+        return PandaState {
+            sitting: try MobState.is_on(ctx, panda, LIVE_FIELD_SITTING),
+            rolling: try MobState.is_on(ctx, panda, LIVE_FIELD_ROLLING),
+            on_back: try MobState.is_on(ctx, panda, LIVE_FIELD_ON_BACK),
+            sneezing: try MobState.is_on(ctx, panda, LIVE_FIELD_SNEEZING),
+            sneeze_ticks: try MobState.count(ctx, panda, LIVE_FIELD_SNEEZE_TICKS),
+            eating_ticks: try MobState.count(ctx, panda, LIVE_FIELD_EATING_TICKS),
+            unhappy_ticks: try MobState.count(ctx, panda, LIVE_FIELD_UNHAPPY_TICKS),
+        }
+    }
+}
+
+/// Select at least one field. Every value is checked before the first one changes.
+pub struct PandaEdit {
+    pub sitting: bool? = none
+    pub rolling: bool? = none
+    pub on_back: bool? = none
+    /// False calls the sneeze off and resets its count.
+    pub sneezing: bool? = none
+    /// 0 to 20.
+    pub sneeze_ticks: i32? = none
+    /// 0 to 32767. Only a panda that sits and holds something keeps eating.
+    pub eating_ticks: i32? = none
+    /// 0 to 32767.
+    pub unhappy_ticks: i32? = none
+}
+
+impl PandaEdit {
+    pub fn apply(self, ctx: LiveCtx, panda: Entity) ! AbiError {
+        try write(ctx, panda, try self.changes())
+    }
+
+    // A count comes after the flag that would reset it.
+    fn changes(self) -> List<(u32, f64)> ! AbiError {
+        var out = chosen([
+            (LIVE_FIELD_SITTING, self.sitting), (LIVE_FIELD_ROLLING, self.rolling), (LIVE_FIELD_ON_BACK, self.on_back),
+            (LIVE_FIELD_SNEEZING, self.sneezing),
+        ])
+        for (field, value, most) in [
+            (LIVE_FIELD_SNEEZE_TICKS, self.sneeze_ticks, 20), (LIVE_FIELD_EATING_TICKS, self.eating_ticks, 32767),
+            (LIVE_FIELD_UNHAPPY_TICKS, self.unhappy_ticks, 32767),
+        ] {
+            let ticks = value else continue
+            if ticks < 0 or ticks > most { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+            out.push((field, f64(ticks)))
+        }
+        return out
+    }
+}
+
+pub struct FoxState {
+    pub sitting: bool
+    pub crouching: bool
+    pub sleeping: bool
+    pub interested: bool
+    pub pouncing: bool
+    pub faceplanted: bool
+    pub defending: bool
+}
+
+impl FoxState {
+    pub fn read(ctx: LiveCtx, fox: Entity) -> FoxState ! AbiError {
+        return FoxState {
+            sitting: try MobState.is_on(ctx, fox, LIVE_FIELD_SITTING),
+            crouching: try MobState.is_on(ctx, fox, LIVE_FIELD_CROUCHING),
+            sleeping: try MobState.is_on(ctx, fox, LIVE_FIELD_SLEEPING),
+            interested: try MobState.is_on(ctx, fox, LIVE_FIELD_INTERESTED),
+            pouncing: try MobState.is_on(ctx, fox, LIVE_FIELD_POUNCING),
+            faceplanted: try MobState.is_on(ctx, fox, LIVE_FIELD_FACEPLANTED),
+            defending: try MobState.is_on(ctx, fox, LIVE_FIELD_DEFENDING),
+        }
+    }
+}
+
+/// Select at least one field. The others stay as they are.
+pub struct FoxEdit {
+    pub sitting: bool? = none
+    pub crouching: bool? = none
+    pub sleeping: bool? = none
+    pub interested: bool? = none
+    pub pouncing: bool? = none
+    pub faceplanted: bool? = none
+    pub defending: bool? = none
+}
+
+impl FoxEdit {
+    pub fn apply(self, ctx: LiveCtx, fox: Entity) ! AbiError {
+        try write(ctx, fox, self.changes())
+    }
+
+    fn changes(self) -> List<(u32, f64)> {
+        return chosen([
+            (LIVE_FIELD_SITTING, self.sitting), (LIVE_FIELD_CROUCHING, self.crouching), (LIVE_FIELD_SLEEPING, self.sleeping),
+            (LIVE_FIELD_INTERESTED, self.interested), (LIVE_FIELD_POUNCING, self.pouncing), (LIVE_FIELD_FACEPLANTED, self.faceplanted),
+            (LIVE_FIELD_DEFENDING, self.defending),
+        ])
+    }
+}
+
+pub enum SnifferState {
+    Idle
+    Happy
+    Scenting
+    Sniffing
+    Searching
+    /// It drops a seed after 120 ticks of this.
+    Digging
+    Rising
+    /// A state a later server added, by its number.
+    Other(u32)
+}
+
+impl SnifferState {
+    pub fn read(ctx: LiveCtx, sniffer: Entity) -> SnifferState ! AbiError {
+        return SnifferState.of(u32.wrap(try MobState.count(ctx, sniffer, LIVE_FIELD_SNIFFER_STATE)))
+    }
+
+    /// Happy, scenting, sniffing and rising are heard as they start.
+    pub fn set(self, ctx: LiveCtx, sniffer: Entity) ! AbiError {
+        try ctx.live_entity_set(sniffer, LIVE_FIELD_SNIFFER_STATE, f64(self.id()))
+    }
+
+    fn of(id: u32) -> SnifferState {
+        return match id {
+            0u32 => SnifferState.Idle,
+            1u32 => SnifferState.Happy,
+            2u32 => SnifferState.Scenting,
+            3u32 => SnifferState.Sniffing,
+            4u32 => SnifferState.Searching,
+            5u32 => SnifferState.Digging,
+            6u32 => SnifferState.Rising,
+            n => SnifferState.Other(n),
+        }
+    }
+
+    fn id(self) -> u32 {
+        return match self {
+            SnifferState.Idle => 0u32,
+            SnifferState.Happy => 1u32,
+            SnifferState.Scenting => 2u32,
+            SnifferState.Sniffing => 3u32,
+            SnifferState.Searching => 4u32,
+            SnifferState.Digging => 5u32,
+            SnifferState.Rising => 6u32,
+            SnifferState.Other(n) => n,
+        }
+    }
+}
+
+/// What a copper golem does at a chest. It shows its arms moving and moves no items itself.
+pub enum GolemState {
+    Idle
+    TakingItem
+    FindingNothing
+    PuttingItem
+    HavingNoRoom
+    /// A state a later server added, by its number.
+    Other(u32)
+}
+
+impl GolemState {
+    pub fn read(ctx: LiveCtx, golem: Entity) -> GolemState ! AbiError {
+        return GolemState.of(u32.wrap(try MobState.count(ctx, golem, LIVE_FIELD_GOLEM_STATE)))
+    }
+
+    pub fn set(self, ctx: LiveCtx, golem: Entity) ! AbiError {
+        try ctx.live_entity_set(golem, LIVE_FIELD_GOLEM_STATE, f64(self.id()))
+    }
+
+    fn of(id: u32) -> GolemState {
+        return match id {
+            0u32 => GolemState.Idle,
+            1u32 => GolemState.TakingItem,
+            2u32 => GolemState.FindingNothing,
+            3u32 => GolemState.PuttingItem,
+            4u32 => GolemState.HavingNoRoom,
+            n => GolemState.Other(n),
+        }
+    }
+
+    fn id(self) -> u32 {
+        return match self {
+            GolemState.Idle => 0u32,
+            GolemState.TakingItem => 1u32,
+            GolemState.FindingNothing => 2u32,
+            GolemState.PuttingItem => 3u32,
+            GolemState.HavingNoRoom => 4u32,
+            GolemState.Other(n) => n,
+        }
+    }
+}
+
+fn linked(ctx: LiveCtx, mob: Entity, link: u32) -> Entity? ! AbiError {
+    return match ctx.live_mob_link(mob, link) {
+        ok(other) => some(other),
+        err(e) => if e.code == STATUS_NOT_FOUND { none } else { fail e },
+    }
+}
+
+fn spot(ctx: LiveCtx, mob: Entity, which: u32) -> BlockPos? ! AbiError {
+    return match ctx.live_mob_spot(mob, which) {
+        ok(pos) => some(pos),
+        err(e) => if e.code == STATUS_NOT_FOUND { none } else { fail e },
+    }
+}
+
+fn set_spot(ctx: LiveCtx, mob: Entity, which: u32, to: BlockPos?) ! AbiError {
+    try ctx.live_mob_spot_set(mob, which, to ?? BlockPos {}, to != none)
+}
+
+/// Where a llama is in its caravan.
+pub struct Caravan {
+    /// The llama it follows.
+    pub head: Entity?
+    /// The llama that follows it.
+    pub tail: Entity?
+}
+
+impl Caravan {
+    pub fn read(ctx: LiveCtx, llama: Entity) -> Caravan ! AbiError {
+        return Caravan {
+            head: try linked(ctx, llama, LIVE_MOB_LINK_CARAVAN_HEAD),
+            tail: try linked(ctx, llama, LIVE_MOB_LINK_CARAVAN_TAIL),
+        }
+    }
+
+    /// Puts a llama right behind another, out of the caravan it was in. `conflict` where another llama
+    /// is there already. This doesn't set it walking. One that already follows a caravan goes on behind
+    /// its new head while the llama at the front is on a lead.
+    pub fn join(ctx: LiveCtx, llama: Entity, head: Entity) ! AbiError {
+        try ctx.live_mob_link_set(llama, LIVE_MOB_LINK_CARAVAN_HEAD, some(head))
+    }
+
+    /// Takes a llama out of its caravan. Those behind it stay behind it.
+    pub fn leave(ctx: LiveCtx, llama: Entity) ! AbiError {
+        try ctx.live_mob_link_set(llama, LIVE_MOB_LINK_CARAVAN_HEAD, none)
+    }
+}
+
+/// The school of a cod, a salmon or a tropical fish.
+pub struct School {
+    /// The fish it follows, or none for one that leads or swims alone.
+    pub leader: Entity?
+    /// How many fish are in the school it leads, itself included.
+    pub size: i32
+    /// How many fish of its kind a school can have.
+    pub most: i32
+}
+
+impl School {
+    pub fn read(ctx: LiveCtx, fish: Entity) -> School ! AbiError {
+        return School {
+            leader: try linked(ctx, fish, LIVE_MOB_LINK_SCHOOL_LEADER),
+            size: try MobState.count(ctx, fish, LIVE_FIELD_SCHOOL_SIZE),
+            most: try MobState.count(ctx, fish, LIVE_FIELD_MAX_SCHOOL_SIZE),
+        }
+    }
+}
+
+pub struct AllayDance {
+    pub dancing: bool
+    /// What it dances to.
+    pub jukebox: BlockPos?
+}
+
+impl AllayDance {
+    pub fn read(ctx: LiveCtx, allay: Entity) -> AllayDance ! AbiError {
+        return AllayDance {
+            dancing: try MobState.is_on(ctx, allay, LIVE_FIELD_DANCING),
+            jukebox: try spot(ctx, allay, LIVE_MOB_SPOT_JUKEBOX),
+        }
+    }
+
+    /// Has an allay dance to a jukebox less than 10 blocks away, playing or not. It stops by itself once
+    /// the jukebox stops playing, breaks or is too far away.
+    pub fn start(ctx: LiveCtx, allay: Entity, jukebox: BlockPos) ! AbiError {
+        try set_spot(ctx, allay, LIVE_MOB_SPOT_JUKEBOX, some(jukebox))
+    }
+
+    pub fn stop(ctx: LiveCtx, allay: Entity) ! AbiError {
+        try set_spot(ctx, allay, LIVE_MOB_SPOT_JUKEBOX, none)
+    }
+}
+
+/// The block a bat flies toward.
+pub fn bat_flight(ctx: LiveCtx, bat: Entity) -> BlockPos? ! AbiError {
+    return try spot(ctx, bat, LIVE_MOB_SPOT_FLIGHT)
+}
+
+/// Sends a flying bat toward a block of air. It picks another by itself about once in 30 ticks, so set
+/// it each tick to lead the bat somewhere.
+pub fn fly_bat(ctx: LiveCtx, bat: Entity, to: BlockPos?) ! AbiError {
+    try set_spot(ctx, bat, LIVE_MOB_SPOT_FLIGHT, to)
+}
+
+/// The treasure a dolphin leads to, or led to last.
+pub fn dolphin_treasure(ctx: LiveCtx, dolphin: Entity) -> BlockPos? ! AbiError {
+    return try spot(ctx, dolphin, LIVE_MOB_SPOT_TREASURE)
+}
+
+/// Changes where a dolphin that's on its way leads. One that sets out after it's fed looks for its own.
+pub fn lead_dolphin(ctx: LiveCtx, dolphin: Entity, to: BlockPos?) ! AbiError {
+    try set_spot(ctx, dolphin, LIVE_MOB_SPOT_TREASURE, to)
+}
+
+/// What a frog's tongue goes for.
+pub fn frog_tongue(ctx: LiveCtx, frog: Entity) -> Entity? ! AbiError {
+    return try linked(ctx, frog, LIVE_MOB_LINK_TONGUE_TARGET)
+}
+
+/// Points a frog's tongue at another entity in its world. This eats nothing.
+pub fn aim_frog_tongue(ctx: LiveCtx, frog: Entity, at: Entity?) ! AbiError {
+    try ctx.live_mob_link_set(frog, LIVE_MOB_LINK_TONGUE_TARGET, at)
+}
+
+/// Whom a mob is after, or none for no one it may still attack.
+pub fn mob_target(ctx: LiveCtx, mob: Entity) -> Entity? ! AbiError {
+    return try linked(ctx, mob, LIVE_MOB_LINK_TARGET)
+}
+
+/// The spell an evoker or an illusioner shows. Its arms go up in the spell's color, and nothing is cast.
+pub enum Spell {
+    None
+    SummonVexes
+    Fangs
+    Wololo
+    Disappear
+    Blind
+    /// A spell a later server added, by its number.
+    Other(u32)
+}
+
+impl Spell {
+    pub fn read(ctx: LiveCtx, illager: Entity) -> Spell ! AbiError {
+        return Spell.of(u32.wrap(try MobState.count(ctx, illager, LIVE_FIELD_SPELL)))
+    }
+
+    pub fn show(self, ctx: LiveCtx, illager: Entity) ! AbiError {
+        try ctx.live_entity_set(illager, LIVE_FIELD_SPELL, f64(self.id()))
+    }
+
+    fn of(id: u32) -> Spell {
+        return match id {
+            0u32 => Spell.None,
+            1u32 => Spell.SummonVexes,
+            2u32 => Spell.Fangs,
+            3u32 => Spell.Wololo,
+            4u32 => Spell.Disappear,
+            5u32 => Spell.Blind,
+            n => Spell.Other(n),
+        }
+    }
+
+    fn id(self) -> u32 {
+        return match self {
+            Spell.None => 0u32,
+            Spell.SummonVexes => 1u32,
+            Spell.Fangs => 2u32,
+            Spell.Wololo => 3u32,
+            Spell.Disappear => 4u32,
+            Spell.Blind => 5u32,
+            Spell.Other(n) => n,
+        }
+    }
+}
+
+/// The sheep an evoker turns red with its spell.
+pub fn wololo_target(ctx: LiveCtx, evoker: Entity) -> Entity? ! AbiError {
+    return try linked(ctx, evoker, LIVE_MOB_LINK_WOLOLO_TARGET)
+}
+
+/// Changes which sheep, while the evoker casts that spell. None calls it off.
+pub fn set_wololo_target(ctx: LiveCtx, evoker: Entity, sheep: Entity?) ! AbiError {
+    try ctx.live_mob_link_set(evoker, LIVE_MOB_LINK_WOLOLO_TARGET, sheep)
+}
+
+/// A guardian's laser.
+pub struct Laser {
+    pub on: bool
+    /// -10 as its attack starts, or while there's none. It comes on at 0 and hits at 80, an elder
+    /// guardian's at 60.
+    pub ticks: i32
+}
+
+impl Laser {
+    pub fn read(ctx: LiveCtx, guardian: Entity) -> Laser ! AbiError {
+        return Laser { on: try MobState.is_on(ctx, guardian, LIVE_FIELD_LASER), ticks: try MobState.count(ctx, guardian, LIVE_FIELD_LASER_TICKS) }
+    }
+
+    /// Moves its attack on or back. Past 0 the laser comes on, and before it the laser goes off.
+    /// `conflict` while the guardian isn't attacking.
+    pub fn set_ticks(ctx: LiveCtx, guardian: Entity, ticks: i32) ! AbiError {
+        try ctx.live_entity_set(guardian, LIVE_FIELD_LASER_TICKS, f64(ticks))
+    }
+
+    /// Only shows the laser or hides it. `conflict` where it has no target to be on.
+    pub fn turn(ctx: LiveCtx, guardian: Entity, on: bool) ! AbiError {
+        try MobState.turn(ctx, guardian, LIVE_FIELD_LASER, on)
+    }
+}
+
+/// Has a piglin dance where it is, for so many ticks or until it's stopped.
+pub fn dance_piglin(ctx: LiveCtx, piglin: Entity, ticks: i32? = none) ! AbiError {
+    let most = ticks ?? i32.MAX
+    if most < 1 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    try ctx.live_entity_set(piglin, LIVE_FIELD_DANCE_TICKS, f64(most))
+}
+
+pub fn stop_piglin(ctx: LiveCtx, piglin: Entity) ! AbiError {
+    try ctx.live_entity_set(piglin, LIVE_FIELD_DANCE_TICKS, 0.0)
+}
+
+/// One of a wither's heads.
+pub enum WitherHead {
+    Middle
+    Left
+    Right
+}
+
+impl WitherHead {
+    /// Whom it's after.
+    pub fn target(self, ctx: LiveCtx, wither: Entity) -> Entity? ! AbiError {
+        return try linked(ctx, wither, self.link())
+    }
+
+    /// Points it at a living mob or player, or at no one. With AI, a side head shoots at them while
+    /// they're in sight within 30 blocks. The middle one goes back to the wither's own target.
+    pub fn aim(self, ctx: LiveCtx, wither: Entity, at: Entity?) ! AbiError {
+        try ctx.live_mob_link_set(wither, self.link(), at)
+    }
+
+    fn link(self) -> u32 {
+        return match self {
+            WitherHead.Middle => LIVE_MOB_LINK_HEAD_TARGET,
+            WitherHead.Left => LIVE_MOB_LINK_LEFT_HEAD_TARGET,
+            WitherHead.Right => LIVE_MOB_LINK_RIGHT_HEAD_TARGET,
+        }
+    }
+}
+
+@test
+fn panda_edits() {
+    let calm = PandaEdit { sneeze_ticks: some(3), sneezing: some(false), eating_ticks: some(0) }.changes()!
+    // The count that's asked for survives the flag that resets it.
+    assert(calm == [(LIVE_FIELD_SNEEZING, 0.0), (LIVE_FIELD_SNEEZE_TICKS, 3.0), (LIVE_FIELD_EATING_TICKS, 0.0)])
+    let all = PandaEdit {
+        sitting: some(true), rolling: some(false), on_back: some(true), sneezing: some(true), sneeze_ticks: some(20),
+        eating_ticks: some(32767), unhappy_ticks: some(32767),
+    }.changes()!
+    assert(all.len() == 7 and all[6] == (LIVE_FIELD_UNHAPPY_TICKS, 32767.0))
+    assert(PandaEdit {}.changes()!.is_empty())
+    for edit in [
+        PandaEdit { sneeze_ticks: some(21) }, PandaEdit { sneeze_ticks: some(-1) }, PandaEdit { rolling: some(true), eating_ticks: some(32768) },
+        PandaEdit { unhappy_ticks: some(i32.MIN) },
+    ] {
+        let err(e) = edit.changes() else panic("accepted an invalid panda")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@test
+fn fox_edits() {
+    assert(FoxEdit {}.changes().is_empty())
+    assert(FoxEdit { sleeping: some(false), pouncing: some(true) }.changes() == [(LIVE_FIELD_SLEEPING, 0.0), (LIVE_FIELD_POUNCING, 1.0)])
+    let all = FoxEdit {
+        sitting: some(true), crouching: some(true), sleeping: some(true), interested: some(true), pouncing: some(true),
+        faceplanted: some(true), defending: some(true),
+    }.changes()
+    assert(all.len() == 7 and all.all(|c| c.1 == 1.0))
+}
+
+@test
+fn mob_state_numbers() {
+    for id in 0u32..9 {
+        assert(SnifferState.of(id).id() == id and GolemState.of(id).id() == id and Spell.of(id).id() == id)
+    }
+    if let SnifferState.Digging = SnifferState.of(5) {} else { panic("5 isn't digging") }
+    if let SnifferState.Other(n) = SnifferState.of(7) { assert(n == 7) } else { panic("7 is known") }
+    if let GolemState.PuttingItem = GolemState.of(3) {} else { panic("3 puts nothing in") }
+    if let GolemState.Other(n) = GolemState.of(5) { assert(n == 5) } else { panic("5 is known") }
+    if let Spell.Blind = Spell.of(5) {} else { panic("5 doesn't blind") }
+    if let Spell.Other(n) = Spell.of(6) { assert(n == 6) } else { panic("6 is known") }
+    let heads = [WitherHead.Middle.link(), WitherHead.Left.link(), WitherHead.Right.link()]
+    assert(heads == [LIVE_MOB_LINK_HEAD_TARGET, LIVE_MOB_LINK_LEFT_HEAD_TARGET, LIVE_MOB_LINK_RIGHT_HEAD_TARGET])
+}

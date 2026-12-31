@@ -5,31 +5,27 @@
 module test.agents_live
 
 import calcite.{main as server_main}
+import server.agent_kit.{KIT_FOLDERS}
+import server.agent_plugins.{bundled_linker}
 import std.env.{variable}
-import std.fs.{is_dir, read_text, temp_dir, write_text}
+import std.fs.{absolute, copy_dir_all, is_dir, make_dir_all, read_text, temp_dir, write_text}
 import std.http.{Header, post}
 import std.json.{Json, parse}
-import std.net.{Net}
 import std.path.{join}
-import std.process.{Command, Stdio, current_exe, exit}
+import std.process.{Command, Stdio, current_exe, exit, which}
 import std.time.{Instant}
-import test.support.server_console.{Console, clear_folder, give_program, give_settings, give_vanilla}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx, wasmtime_library}
+import test.support.server_console.{Console, clear_folder, free_port, give_program, give_settings, give_vanilla}
 
 const ON: str = "AI agents with a key can connect at"
 const STATUS: str = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"server_status"}}"#
-
-fn free_port() -> u16 {
-    let n = Net.new()!
-    let port = n.listen("127.0.0.1", 0)!
-    n.free()
-    return port
-}
 
 fn start(startup: String, on: bool, host: str, port: u16) -> Console {
     give_settings(startup, "agent-tools={on}\ncrash-guard=true\n")
     let path = join(startup.copy(), "server.properties")
     write_text(path.copy(), "{read_text(path)!!}management-server-host={host}\nmanagement-server-port={port}\n")!
-    let command = Command.new(give_program(startup, variable("CALCITE_TEST_SERVER") ?? current_exe())).dir(startup.copy()).env("CALCITE_CI_ROLE", "server")
+    var command = Command.new(give_program(startup, variable("CALCITE_TEST_SERVER") ?? current_exe())).dir(startup.copy()).env("CALCITE_CI_ROLE", "server")
+    if let lib = wasmtime_library() { command = command.env("CALCITE_WASMTIME", absolute(lib)!) }
     var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
     console.hear(0, "Done (")
     return console
@@ -98,7 +94,51 @@ fn changes_it(console: mut Console, startup: String, port: u16, looks: String) {
     console.hear(from, "Removed the agent builder")
 }
 
+// The tool `name` asked for by the agent with `key`: its data, or the test ends.
+fn uses(console: Console, port: u16, key: String, name: str, arguments: String) -> Json {
+    let (_, got) = ask(port, key, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"#{name}","arguments":#{arguments}}}"#)
+    let doc = match parse(got.copy()) {
+        ok(d) => d,
+        err(_) => console.give_up("{name} answered {got}"),
+    }
+    return doc.pointer("/result/structuredContent") ?? console.give_up("{name} answered {got}")
+}
+
+// An agent writes a plugin, builds it and puts it on the server, which starts it at the next restart.
+// Gives the agent's key, or none where there's nothing to build with.
+fn writes_a_plugin(console: mut Console, startup: String, port: u16) -> String? {
+    if not can_build() { return none }
+    let from = console.lines.len()
+    console.enter("agents add maker full")
+    console.hear(from, "Added the agent maker (full)")
+    let key = read_text(join(startup.copy(), "agents/maker.key"))!!.trim().copy()
+    _ = uses(console, port, key, "create_plugin", #"{"plugin":"mine"}"#)
+    _ = uses(console, port, key, "build_plugin", #"{"plugin":"mine"}"#)
+    let began = unsafe { Instant.now() }
+    loop {
+        let r = uses(console, port, key, "build_result", #"{"plugin":"mine"}"#)
+        let state = (r.get(String("state")) ?? Json.Null).as_str() ?? String()
+        if state == "built" { break }
+        if state != "building" or unsafe { Instant.now() }.secs_since(began) > 300.0 { console.give_up("the build: {r}") }
+    }
+    let loaded = uses(console, port, key, "load_plugin", #"{"plugin":"mine"}"#)
+    if not "{loaded}".contains("next restart") { console.give_up("load_plugin answered {loaded}") }
+    return some(key)
+}
+
+// Whether there's all an agent's plugin takes.
+fn can_build() -> bool {
+    let calx = test_calx() else return false
+    let found = which(calx) else return false
+    return (bundled_linker(found) != none or has_wasm_ld()) and wasmtime_library() != none
+}
+
 fn turned_on(startup: String) {
+    // A released server has the SDK in its program. This one finds it beside its settings, as in a checkout.
+    for folder in KIT_FOLDERS {
+        make_dir_all(join(startup.copy(), folder))!
+        copy_dir_all(folder, join(startup.copy(), folder))!
+    }
     let port = free_port()
     var console = start(startup, true, "localhost", port)
     console.hear(0, ON)
@@ -124,6 +164,7 @@ fn turned_on(startup: String) {
     console.enter("agents list")
     console.hear(from, "claude: look")
     changes_it(mut console, startup, port, key)
+    let maker = writes_a_plugin(mut console, startup, port)
 
     let again = console.lines.len()
     console.enter("restart")
@@ -133,6 +174,16 @@ fn turned_on(startup: String) {
     let began = unsafe { Instant.now() }
     while ask(port, key).0 != 200 {
         if unsafe { Instant.now() }.secs_since(began) > 60.0 { console.give_up("the key doesn't work after a restart") }
+    }
+    if let m = maker {
+        // It answers before its loop runs, that it's still starting.
+        while ask(port, m).1.contains("still starting") {
+            if unsafe { Instant.now() }.secs_since(began) > 60.0 { console.give_up("the server is still starting") }
+        }
+        let said_of_it = uses(console, port, m, "plugin_errors", #"{"plugin":"mine"}"#)
+        if (said_of_it.get(String("state")) ?? Json.Null).as_str() != some(String("running")) or not "{said_of_it}".contains("Loaded plugin mine") { console.give_up("plugin_errors answered {said_of_it}") }
+        let ran = uses(console, port, m, "run_command", #"{"command":"mine"}"#)
+        if not "{ran}".contains("Hello from mine!") { console.give_up("the plugin's command: {ran}") }
     }
     console.enter("agents remove claude")
     console.hear(again, "Removed the agent claude")

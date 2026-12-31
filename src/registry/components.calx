@@ -578,6 +578,8 @@ pub struct ItemCodecs {
     // stays O(1).
     enchantment_effects: Shared<List<EffectNames>> = Shared(List<EffectNames>())
     default_max_stacks: Shared<Map<String, i32>> = Shared(Map<String, i32>())
+    // The items `bind_defaults` read that have no `mob_visibility` by default.
+    maskless: Shared<Set<String>> = Shared(Set<String>())
     // Precomputed 64-bit masks of built-in `minecraft:game_event` entry IDs (0..60) for the five
     // vibration tags checked on every `game_events.post`.
     pub ge_vib_mask: u64 = 0u64
@@ -603,6 +605,8 @@ struct EffectNames {
     present: List<String> = List<String>()
     // Names whose effect list in the network definition contains at least one compound.
     lists: List<String> = List<String>()
+    // Its server definition, none where that isn't a compound.
+    definition: JavaHashMap<String, Tag>? = none
 }
 
 fn effect_components(registries: Registries) -> List<EffectNames> {
@@ -621,12 +625,14 @@ fn effect_components(registries: Registries) -> List<EffectNames> {
         let separate = i < registries.synced[place].full.len() and not registries.synced[place].full[i].is_empty()
         if separate {
             if let Tag.Compound(m) = registries.synced[place].server_tag(i) {
+                kinds.definition = some(m.copy())
                 if let Tag.Compound(effects) = m.find("effects") {
                     for (name, _) in effects { kinds.present.push(name.copy()) }
                 }
             }
         }
         if let Tag.Compound(m) = read {
+            if not separate { kinds.definition = some(m.copy()) }
             if m.contains("effects") {
                 if let Tag.Compound(effects) = m["effects"] {
                     for (name, v) in effects {
@@ -816,6 +822,27 @@ impl ItemCodecs {
     pub fn bind_defaults(mut self) {
         self.codecs.shared_defaults = some(Shared(read_shared_defaults(self.codecs, self.registries.value)))
         self.codecs.own_defaults = Shared(read_own_defaults(self.codecs, self.registries.value))
+        var maskless = Set<String>()
+        for (name, _) in self.codecs.own_defaults.value {
+            let (known, mask) = self.bound_default(name, String("minecraft:mob_visibility"))
+            if known and mask == none { maskless.insert(name.copy()) }
+        }
+        self.maskless = Shared(maskless)
+    }
+
+    /// Whether `stack` may have `mob_visibility`, which most don't: false only where its patch
+    /// doesn't name it and its item is known to have none.
+    pub fn may_mask(self, stack: Tag) -> bool {
+        let Tag.Compound(m) = stack else return false
+        if let held = m.find("components") {
+            if let Tag.Compound(patch) = held {
+                if patch.contains("minecraft:mob_visibility") { return true }
+            }
+        }
+        let named = m.find("id") else return false
+        let Tag.Str(given) = named else return false
+        if not self.codecs.item_defaults.value.is_empty() and self.codecs.item_defaults.value.contains(given) { return true }
+        return not self.maskless.value.contains(given)
     }
 
     /// For tests: how many items' own default components `bind_defaults` has read.
@@ -1809,6 +1836,38 @@ impl ItemCodecs {
         return out
     }
 
+    /// Whether `enchantments` finds any on `stack`, without decoding their definitions.
+    pub fn is_enchanted(self, stack: Tag) -> bool {
+        if let Tag.Compound(m) = stack {
+            if let Tag.Compound(patch) = m.find("components") {
+                if let Tag.Compound(levels) = patch.find("minecraft:enchantments") {
+                    return self.any_defined(levels)
+                }
+            }
+        }
+        if self.plainly_unenchanted(stack) {
+            return false
+        }
+        let found = self.component(stack, String("minecraft:enchantments")) else return false
+        let Tag.Compound(levels) = found else return false
+        return self.any_defined(levels)
+    }
+
+    fn any_defined(self, levels: JavaHashMap<String, Tag>) -> bool {
+        if levels.is_empty() {
+            return false
+        }
+        let place = self.ench_reg else return false
+        for (k, _) in levels {
+            let n = self.registries.value.synced[place].id_named(k) else continue
+            let i = usize.wrap(n)
+            if i < self.enchantment_effects.value.len() and self.enchantment_effects.value[i].definition != none {
+                return true
+            }
+        }
+        return false
+    }
+
     /// The enchantment `name`'s definition, a whole ID, as the registry's contents have it, none
     /// where the world hasn't it (CAL-338).
     pub fn enchantment_definition(self, name: String) -> JavaHashMap<String, Tag>? {
@@ -1861,6 +1920,17 @@ impl ItemCodecs {
 
     /// `enchantments`, each with its name, as `minecraft:frost_walker` (D524).
     pub fn named_enchantments(self, stack: Tag) -> List<(String, i32, JavaHashMap<String, Tag>)> {
+        return self.enchantments_named(stack, none)
+    }
+
+    /// `named_enchantments`, leaving out those `has_enchantment_effects` finds no list effects of
+    /// the component `component` in, without decoding them. One with a separate server definition,
+    /// as a plugin gives, is always kept.
+    pub fn enchantments_with_effects(self, stack: Tag, component: str) -> List<(String, i32, JavaHashMap<String, Tag>)> {
+        return self.enchantments_named(stack, some(component))
+    }
+
+    fn enchantments_named(self, stack: Tag, wanted: str?) -> List<(String, i32, JavaHashMap<String, Tag>)> {
         var out = List<(String, i32, JavaHashMap<String, Tag>)>()
         let place = self.ench_reg else return out
         let found = self.component(stack, String("minecraft:enchantments")) else return out
@@ -1874,9 +1944,16 @@ impl ItemCodecs {
             if i >= self.registries.value.synced[place].contents.len() {
                 continue
             }
-            let read = self.registries.value.synced[place].server_tag(i) else continue
-            let Tag.Compound(m) = read else continue
-            out.push((self.registries.value.synced[place].entries[i].to_string(), v.number_int() ?? 0, m.copy()))
+            if let component = wanted {
+                // The effects listed are the network definition's, which a plugin's may differ from.
+                let separate = i < self.registries.value.synced[place].full.len() and not self.registries.value.synced[place].full[i].is_empty()
+                if not separate and not self.lists_effects(i, component) {
+                    continue
+                }
+            }
+            if i >= self.enchantment_effects.value.len() { continue }
+            let definition = self.enchantment_effects.value[i].definition else continue
+            out.push((self.registries.value.synced[place].entries[i].to_string(), v.number_int() ?? 0, definition.copy()))
         }
         return out
     }
@@ -1888,14 +1965,21 @@ impl ItemCodecs {
         let place = self.ench_reg else return false
         for (k, _) in levels {
             let n = self.registries.value.synced[place].id_named(k) else continue
-            let i = usize.wrap(n)
-            if i >= self.enchantment_effects.value.len() {
-                continue
+            if self.lists_effects(usize.wrap(n), component) {
+                return true
             }
-            for each in self.enchantment_effects.value[i].lists {
-                if each == component {
-                    return true
-                }
+        }
+        return false
+    }
+
+    // Whether the enchantment at `i` in its registry has list effects of the component `component`.
+    fn lists_effects(self, i: usize, component: str) -> bool {
+        if i >= self.enchantment_effects.value.len() {
+            return false
+        }
+        for each in self.enchantment_effects.value[i].lists {
+            if each == component {
+                return true
             }
         }
         return false

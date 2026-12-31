@@ -298,7 +298,7 @@ export function phases(plan = read('docs/PLAN.md')): { phases: Phase[]; passed: 
 
 /** A section of a Markdown file: from its heading to the next heading as high or higher, without
  *  the heading itself. Matches either an exact heading line or an explicit `{#id}` / slugified id. */
-export function section(md: string, headingOrId: string): string {
+export function section(md: string, headingOrId: string, { includeHeading = false } = {}): string {
 	const lines = md.split('\n');
 	const isId = headingOrId.startsWith('#') && !headingOrId.startsWith('##') && !headingOrId.includes(' ');
 	const wantId = isId ? headingOrId.slice(1) : null;
@@ -312,7 +312,7 @@ export function section(md: string, headingOrId: string): string {
 		return id === wantId;
 	});
 	if (at < 0) throw new Error(`no "${headingOrId}" heading to show on the site`);
-	const level = /^#+/.exec(lines[at].trim())![0].length, out: string[] = [];
+	const level = /^#+/.exec(lines[at].trim())![0].length, out: string[] = includeHeading ? [lines[at]] : [];
 	let fenced = false;
 	for (const l of lines.slice(at + 1)) {
 		if (l.startsWith('```')) fenced = !fenced;
@@ -331,7 +331,7 @@ export interface Sample {
 	code: string;
 }
 
-/** The five sample plugins, from plugins/samples/README.md's table, with their code. */
+/** The sample plugins from the table in plugins/samples/README.md, with their code. */
 export function samples(locale: Locale = DEFAULT_LOCALE): Sample[] {
 	const index = readLocalized('plugins/samples/README.md', locale);
 	return [...index.matchAll(/^\| ([^|]+) \| ([^|]+) \| \[`([^`]+)`\]\(([^)]+)\) \|$/gm)].map((m) => {

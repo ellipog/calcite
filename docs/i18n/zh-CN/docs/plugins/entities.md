@@ -47,6 +47,80 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 找不到实体时，它以 `stale_handle` 失败；实体位于其他区域时，以 `out_of_region` 失败。
 
+## 区块访问与实体查询 {#chunk-access-and-entity-queries}
+
+从 API 1.154 起，`ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` 检查两个角之间的所有区块，包含两端。上下界颠倒、超过 1024 个区块，或有区块的方块坐标超出 `i32` 范围时，返回 `bad_argument`。世界句柄已失效时返回 `stale_handle`。
+
+在区域作用域中，只有该区域拥有全部区块时才返回真，临时借给本次回调的区块也算在内。对于有效区域，拥有 `whole_world` 的服务器作用域返回真，全局作用域和实时作用域返回假。结果不指明所有者，也不保证区块已加载、有写入权限或下次调用仍可访问。
+
+`calcite.regions` 中的 `owns_chunk`、`owns_block` 和 `owns_location` 检查半径为 0 到 15 个区块的正方形区域，默认半径为 0。`owns_entity` 遇到 `out_of_region` 时返回假，其他错误照常传递。
+
+`ctx.entities_in_box_filtered(world, box, filter)` 接受一个 `BlockBox` 和本插件在本次加载期间注册的 `Filter`。位置判定、快照和顺序均与 `entities_in_box` 相同，过滤器不会扩大访问范围。
+
+SDK 中的 `entities` 和 `nearest` 都接受可选的过滤器。它们按精确位置判断实体是否在 `Aabb` 内，包含下界，不包含上界。`nearest` 接受一个 `Vec3` 点，距离相同时选取第一个匹配的实体。各轴的跨度必须为正，点的坐标必须是有限值。
+
+`count_in_block` 在区域外返回 `none`，在可访问但没有匹配实体的方块内返回 `some(0)`。
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
+## 攻击武器 {#attack-weapons}
+
+在区域内或拥有 `whole_world` 时使用 `AttackWeapon.read(ctx, entity)`。读取玩家时传入 `ctx.player_entity(player)` 的结果。实时实例使用 `AttackWeapon.live(ctx, entity)`（`live_entity_weapon`）。读取的是当前堆栈，排队的更改提交后才会生效。
+
+`source` 的类型为 `WeaponSource`。玩家优先使用刺击的那只手，其次是正在进行的旋转攻击，最后才是主手。即使手中有物品，旋转攻击也可能是空手攻击。生物和盔甲架使用主手。可选的 `item` 是独立的 `ItemEdit` 副本，编辑它不会改变实体。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+普通箭和光灵箭分别保存发射武器和拾取物品。`saved_launcher()` 根据保存的 ID 识别弓或弩，其他 ID 则保留为 `SavedLauncher.Other(id)`。命令可以设置该堆栈，命中时武器可能耗尽耐久。仅凭 ID 无法判断箭的实际发射方式。三叉戟、雪球和冰球使用各自的物品堆栈。SDK 会将未知来源保留为 `WeaponSource.Other(name)`。烟花火箭没有武器槽。
+
+## 使用中的物品 {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` 读取玩家、生物或盔甲架在上次更新时正在使用的物品。`ActiveUse.player(ctx, player)` 通过 `player_entity` 查找实体。两者都在 `RegionCtx` 或 `ServerCtx` 中调用 `entity_active_item`。回调必须能访问本地实体，无需额外授权。在 `LiveCtx` 中，`ActiveUse.live(ctx, entity)` 通过 `live` 权限调用 `live_entity_active_item`。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+读取不会改变状态，也不会反映尚未生效的槽位改动。未使用物品或没有可用物品堆时，空的无名 NBT 复合标签对应 `none`。否则，`hand` 为 Int（`HAND_MAIN` = 0，`HAND_OFF` = 1），`item` 为 Compound，读为独立的 `ItemEdit` 副本。可用 `item_id()` 和 `amount()` 读取物品 ID 和数量。
+
+`duration`、`remaining` 和可选的 `block_delay` 都是以游戏刻为单位的有符号 Int。只有 `remaining` 可以为负数。`elapsed()` 用 `i64` 计算 `duration` 减去 `remaining` 的差。只有玩家可能有格挡延迟，计算时会考虑默认值、覆盖和移除。存在延迟且已达到该时长时，`blocking()` 返回 true。它无法预测是否命中或造成多少伤害。玩家的 `duration` 是开始使用时确定的时长。生物的则根据当前使用的物品堆计算。
+
+句柄失效、实体没有生命、回调缺少相应绑定、实体位于其他区域或返回数据超过 1 MiB 时，读取失败。在 `entity_land` 和 `mob_item_damage` 中，无法读取事件本身的生物，会返回 `wrong_phase`。
+
+## 实体控制输入 {#actor-controls}
+
+在 `LiveCtx` 中，`calcite.actor_controls` 的 `ActorControls.read(ctx, entity)` 通过 `live` 权限调用 `live_actor_controls`。结果始终包含 `horizontal_collision` 和 `vertical_collision`。缺少地形或方块数据时，`climbing` 为 `none`。读取不会请求区块。
+
+对于玩家，`source` 为 `ControlSource.Player`，`PlayerKeys` 表示客户端上次报告的按键状态。`forward()`（1）、`backward()`（2）、`left()`（4）、`right()`（8）、`jump()`（16）、`sneak()`（32）和 `sprint()`（64）分别对应 `input_flags` 的各位。`sideways_axis()` 向左为正，`forward_axis()` 向前为正，相反的按键相互抵消。读取不会推断玩家的偏航角或向上输入。
+
+对于生物和盔甲架，`ControlSource.Mob` 中的 `MobControls` 提供 `body_yaw`、`sideways`、`upward`、`forward` 和 `jumping`。这些输入不表示位移，也不预测移动。句柄失效、实体在远端或不属于生物实体、返回数据超过 1024 字节时，读取失败。
+
 ## 掉落物 {#dropped-items}
 
 在区域内或使用 `whole_world` 时，可以通过 `calcite.dropped_items` 操作 `minecraft:item`。两个可选 UUID 各有用途。`owner` 限定只有指定玩家可以拾取，`thrower` 记录丢出物品的人。`ready_for` 只检查所有者和拾取延迟。物品堆的绑定、保护规则、事件以及物品栏剩余空间也会影响拾取。漏斗会忽略所有者和拾取延迟，生物会忽略所有者。
@@ -68,6 +142,24 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 `health` 可将掉落物的剩余生命值设为 1 至 32767，不会改变物品的耐久度。
 
 `age` 的取值范围为 -32768 到 32767。达到 6000 刻时，掉落物会消失。`FROZEN_AGE` 可以暂停计龄。`pickup_delay` 的取值范围为 0 到 32767 刻。部分生物也会检查这段延迟。`NEVER_PICKUP` 会停止倒计时。这两个特殊值都会阻止物品堆合并。将相应的字段设为 0 可重新计算寿命或结束拾取延迟。实时实例可以通过 `live_set_age` 和 `live_set_pickup_delay` 立即修改计时。
+
+要在指定的 `Vec3` 坐标生成物品，请用 `DropEdit.spawn`。要在 `BlockPos` 指定的方块内随机生成物品，请用 `DropEdit.scatter`。后者调用三次 `random_float`，从插件的随机数流中取值，在每条轴的中间一半范围内选点，再将 Y 坐标下移 0.125 格，即物品高度的一半。
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+可按需指定 `owner` 或 `thrower`。生成时不能使用 `clear_owner` 和 `clear_thrower`。默认拾取延迟为 10 刻。
+
+两种调用都需要 `world_write`。预留 ID 前，`world_drop_item` 会确认提供的物品堆可以保存，且物品堆及其内容均未绑定。`entity_spawn` 的保护和取消规则仍然适用，因此返回的句柄是临时的。不会扣除玩家的物品，也没有回执，不会触发 `item_drop` 或 `player_drop_result`。
 
 ## 区域效果云 {#area-effect-clouds}
 
@@ -113,6 +205,129 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 
 每个 `Reputation` 保留原始点数。`weighted()` 对 `major_negative`、`minor_negative`、`minor_positive`、`major_positive` 和 `trading` 分别按 −5、−1、1、5 和 1 加权求和，返回 `i64` 类型的分数。交易价格还受交易内容和其他效果影响。
 
+## 生物转化 {#mob-conversions}
+
+`calcite.conversions` 仅供获得 `live` 权限的原生插件使用。目标必须是完全加载的区块内仍存活的本地原版生物。`live_conversion_state` 读取一种转化的状态，不推进计时，也不抽取随机数。`live_conversion_edit` 立即应用修改，只有状态发生变化时才返回 `true`。保护规则可阻止修改。目标正忙时返回 `conflict`。服务器用多个线程处理实体时，在 `LIVE_CALL_ENTITY_TICK` 期间所有目标都处于忙碌状态，此时请改用 `LIVE_CALL_TICK_END`。
+
+下例将正在治疗的僵尸村民的剩余治疗时间限制在 100 刻以内，并保留玩家的 UUID。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.conversions.{Conversion, ConversionTrack}
+
+pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let cure = try Conversion.read(ctx, entity, ConversionTrack.Cure)
+    let left = cure.remaining else return false
+    if left <= 100 { return false }
+    return try Conversion.retime_cure(ctx, entity, 100)
+}
+```
+
+未开始倒计时或处于僵尸化过程时，`remaining` 为 `none`。传给 SDK 的刻数不能为负。倒计时为零表示下一个满足条件的游戏刻就会尝试转化。仍须通过正常的生成检查。
+
+`water` 适用于眼睛浸在水中的 `zombie`、`husk` 和 `frostbite`。`powder_snow` 适用于身处细雪中且未穿戴防冻装备的 `skeleton`、`zombie`、`husk` 和 `drowned`。传入 `none` 可停止转化并清除暴露记录。禁用 AI 会暂停这两种转化。脱离相应环境后，下一个 AI 刻会清除该转化的进度。对不在相应环境中的生物启动转化也是如此。
+
+`cure` 可开始治疗 `zombie_villager` 或调整剩余时间。禁用 AI 后治疗仍会继续。只有开始治疗时才会移除虚弱并施加力量效果。用 `quiet` 可关闭开始治疗的音效。力量效果有独立的持续时间。治疗途中重新加载该生物会再次施加治疗开始时的效果，力量的持续时间可能会延长。
+
+`credit` 可在治疗过程中更改记录的玩家。向 `cure` 或 `credit` 传入 `none` 可清除玩家记录。全为零的 UUID 仍算作已指定玩家。`retime_cure` 保留原玩家，若尚未开始治疗则在不指定玩家的情况下开始。`stop_cure` 停止治疗并清除玩家记录。
+
+对 `piglin`、`piglin_brute` 和 `hoglin`，`zombification` 可设置已经过的刻数（0 到 300）、免疫状态或两者。`running` 取决于生物脚下的生物群系、AI 和免疫状态。达到 300 后，下一个满足条件的游戏刻会触发转化。若生物处于安全的生物群系中或具有免疫力，下一个 AI 刻会将计数归零。
+
+## 生物计时 {#mob-timers}
+
+`calcite.mob_timers` 与生物转化使用相同的 `live` 权限和保护规则。选中的字段会立即同时更新，只有发生变化时才返回 `true`。下例熄灭手动点燃的引信并将进度清零。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_timers.{CreeperFuse, FuseEdit}
+
+pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let fuse = try CreeperFuse.read(ctx, entity)
+    if not fuse.ignited { return false }
+    let edit = FuseEdit { elapsed: some(0), ignited: some(false) }
+    return try edit.apply(ctx, entity)
+}
+```
+
+只清除 `ignited` 会让苦力怕开始收缩，AI 可以再次触发膨胀。禁用 AI 后引信仍会计时，爆炸由正常的游戏刻触发。`elapsed` 不能超过修改后的 `duration`（1 到 32767 刻）。进度和方向不会保存。客户端不会收到进度和 `duration`，因此它显示的膨胀可能与修改后的引信不一致。高压状态会使基础半径（0 到 64）翻倍。
+
+向 `MobTimer.limit_vex` 传入 `none` 可取消恼鬼的生存时限。`age_endermite` 设置末影螨已存活的刻数。只有持久保留会暂停计数。达到 2400 后，即使要求持久保留或禁用了 AI，下一刻仍会移除末影螨。`cooldown_allay` 设为 -1 可暂停悦灵复制，设为 0 则允许复制。`reset_allay` 将冷却时间设为 6000 刻。
+
+用 `BeeTimers.read` 和 `BeeEdit` 读取和修改蜜蜂的状态。将 `nectar` 设为 `true` 会把 `without_nectar` 清零。携带花蜜时该值不能为正。将 `anger_ticks` 清零会结束愤怒，启用 AI 的蜜蜂会在下一刻放弃目标。AI 仍可让蜜蜂再次发怒。`since_sting` 不会保存。禁用 AI 后，蜇刺后和无花蜜的计时暂停，进巢倒计时仍会继续。当愤怒时间为正数时，结束时刻也必须为正数且在 `i64` 的范围内。
+
+| SDK 类型 | 读取 | 修改 |
+| --- | --- | --- |
+| `CreeperFuse` | `live_creeper_fuse` | `live_creeper_fuse_edit` |
+| `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
+| `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
+
+## 生物状态 {#mob-states}
+
+自 API 1.175 起，`calcite.mob_states` 可以读取和更改生物正在做什么。访问权限和保护规则与[生物计时](#mob-timers)相同。更改立即生效，就像由生物自身的 AI 作出的一样。启用 AI 时，下一刻可能再次改变它。带有 `NoAI` 的生物会保持姿势，但计数仍会继续。下例让熊猫坐下，约半秒后打喷嚏。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_states.{PandaEdit, PandaState}
+
+pub fn sneeze_soon(ctx: LiveCtx, panda: Entity) ! AbiError {
+    let now = try PandaState.read(ctx, panda)
+    if now.rolling or now.sneezing { return }
+    let edit = PandaEdit { sitting: some(true), sneezing: some(true), sneeze_ticks: some(10) }
+    try edit.apply(ctx, panda)
+}
+```
+
+`PandaEdit` 和 `FoxEdit` 只更改你选择的字段。把表中的 `LIVE_FIELD_*` 传给 `MobState`，例如 `MobState.turn(ctx, cat, LIVE_FIELD_LYING, true)` 会让猫躺下。`is_on` 读取是否开启，`count` 读取数值。
+
+| 生物 | 可读取和更改 | 仅可读取 |
+| --- | --- | --- |
+| 熊猫 | `PandaState`, `PandaEdit` | |
+| 狐狸 | `FoxState`, `FoxEdit` | |
+| 嗅探兽 | `SnifferState` | |
+| 铜傀儡 | `GolemState` | `LIVE_FIELD_SHEARABLE` |
+| 羊驼 | `Caravan` | `LIVE_FIELD_MAX_TEMPER` |
+| 悦灵 | `AllayDance` | |
+| 蝙蝠 | `bat_flight`, `fly_bat`, `LIVE_FIELD_RESTING` | |
+| 海豚 | `dolphin_treasure`, `lead_dolphin` | |
+| 青蛙 | `frog_tongue`, `aim_frog_tongue` | |
+| 猫 | `LIVE_FIELD_LYING`, `LIVE_FIELD_HEAD_UP` | |
+| 狼 | `LIVE_FIELD_INTERESTED` | `LIVE_FIELD_WET` |
+| 马、驴、骡、亡灵马 | `LIVE_FIELD_REARING` | `LIVE_FIELD_MAX_TEMPER` |
+| 北极熊 | `LIVE_FIELD_REARING` | |
+| 骆驼 | `LIVE_FIELD_DASHING` | `LIVE_FIELD_MAX_TEMPER` |
+| 鹦鹉螺 | `LIVE_FIELD_DASHING` | |
+| 美西螈 | `LIVE_FIELD_PLAYING_DEAD` | |
+| 炽足兽 | `LIVE_FIELD_SHIVERING` | |
+| 海龟 | | `LIVE_FIELD_GOING_HOME`, `LIVE_FIELD_LAYING_EGG` |
+| 鳕鱼、鲑鱼、热带鱼 | | `School` |
+| 绵羊、哞菇、沼骸、雪傀儡 | | `LIVE_FIELD_SHEARABLE` |
+| 硫方怪 | | `LIVE_FIELD_SHEARABLE`, `LIVE_FIELD_CAN_EXPLODE` |
+| 任何生物 | `LIVE_FIELD_AGGRESSIVE` | `mob_target`, `LIVE_FIELD_GONE_IN_PEACEFUL` |
+| 末影人 | `LIVE_FIELD_SCREAMING`, `LIVE_FIELD_STARED_AT` | |
+| 守卫者 | `Laser` | `LIVE_FIELD_MOVING` |
+| 唤魔者 | `Spell`, `wololo_target`, `set_wololo_target` | |
+| 幻术师 | `Spell` | |
+| 女巫 | `LIVE_FIELD_DRINKING_TICKS` | `LIVE_FIELD_DRINKING` |
+| 女巫、灾厄村民、劫掠兽 | `LIVE_FIELD_CELEBRATING`, `LIVE_FIELD_TICKS_OUTSIDE_RAID` | |
+| 猪灵 | `dance_piglin`, `stop_piglin`, `LIVE_FIELD_DANCE_TICKS`, `LIVE_FIELD_CHARGING` | |
+| 掠夺者、恼鬼、恶魂 | `LIVE_FIELD_CHARGING` | |
+| 凋灵 | `WitherHead`, `LIVE_FIELD_PORTALS` | |
+| 嘎枝 | | `LIVE_FIELD_ACTIVE` |
+
+熊猫打滚 32 刻后停止，并且只在坐着且拿着东西时进食。启用 AI 且没有存活目标的狐狸会在下一刻停止伏低身子和歪头。启用 AI 的美西螈会装死 200 刻。马会一直用后腿站立，直到你关闭 `LIVE_FIELD_REARING`、有人骑上它或它自行扬起前蹄。开启 `LIVE_FIELD_DASHING` 会开始冷却，但不会推动它。要推动它，请使用 `live_entity_motion`。`SnifferState.Digging` 会在 120 刻后掉落种子。`GolemState` 只会让铜傀儡活动手臂，不会移动物品。
+
+悦灵跳舞需要启用 AI，并且距离不到 10 格处有唱片机。唱片机不必正在播放。`AllayDance.start` 对其他方块返回 `bad_argument`，对禁用 AI 或处于恐慌中的悦灵返回 `conflict`。唱片机停止播放、被破坏或距离过远时，悦灵会自行停下。
+
+`Caravan.join` 让羊驼离开原来的商队，直接排到另一只羊驼后面。如果那里已有羊驼，返回 `conflict`；如果商队会连成一圈，返回 `bad_argument`。只要其中一只会改变的羊驼受到保护，就什么都不会改变。加入商队不会让羊驼开始走动。已经跟着商队行走的羊驼会继续跟在新的前一只后面，前提是最前面的羊驼拴着拴绳。
+
+蝙蝠经常自行选择另一个方块，因此要引导它，请每一刻都调用 `fly_bat`。`aim_frog_tongue` 只会让舌头对准目标，不会吃掉任何东西。被喂食的海豚出发时会寻找新的宝藏。
+
+守卫者的攻击从 -10 开始计数。激光在 0 时开启，在 80 时命中，远古守卫者为 60。`Laser.set_ticks` 会把攻击提前或推后，`Laser.turn` 只会显示或隐藏激光。没有目标时，设置刻数或开启激光会返回 `conflict`。女巫的 `LIVE_FIELD_DRINKING_TICKS` 只能在它喝药水时更改。
+
+`Spell.show` 会让灾厄村民以法术的颜色抬起双臂，不会真正施法。`set_wololo_target` 接受存活的绵羊，只在唤魔者施放该法术期间有效。猪灵找到战斗对象时会提前停止跳舞。凋灵两侧的头颅会向你指定的目标射击，前提是目标在 30 格内且可见。中间的头颅会在下一刻恢复为凋灵自己的目标。
+
+如果生物已不能攻击其目标，例如玩家切换到了创造模式，`mob_target` 会返回 none。只有开启 `LIVE_FIELD_PORTALS` 后，凋灵才会穿过传送门。此设置不会保存，因此凋灵从另一侧出来后会恢复为关闭。
+
 ## 调用 {#calls}
 
 每个接受实体的调用在实体已不存在时还可能以 `stale_handle` 失败，在句柄不是实体句柄时还可能以 `bad_handle` 失败。进行更改的调用需要 `world_write`。一次调用中生成的实体，可以在同一次调用的后面部分更改。
@@ -120,6 +335,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 读取实体，如上所述。 | `stale_handle`、`out_of_region`。 |
+| `entity_weapon(entity)` | 读取当前来源和可选堆栈。 | `out_of_region`，其他类型返回 `bad_argument`，调用无法访问该视图时返回 `unsupported` 或 `wrong_phase`，超过 1 MiB 时返回 `budget_exceeded`。若该实体由其他线程处理，则返回 `conflict`。 |
 | `entities_in_box(world, box)` | 玩家按加入顺序排列，其余实体按 ID 排列。 | 方框中有任何区块在区域之外时返回 `out_of_region`。方框的最小角和最大角颠倒，或超过 1024 个区块时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
 | `entity_filter(spec)` | 返回 `spec` 所要求内容的过滤器。`spec` 是包含 `types`、`type_tag` 和 `category` 的 NBT 复合标签，均可省略。相同的 `spec` 总是得到同一个过滤器。[`@entity_filter`](events.md#entity-filters) 会调用它。 | 未知的键或类别、类型错误的值返回 `bad_argument`。字节不是 NBT 复合标签时返回 `bad_layout`。一个插件超过 64 个过滤器返回 `budget_exceeded`。加载之后，插件从未创建过的过滤器返回 `not_found`。 |
 | `entity_matches(entity, filter)` | 实体（无论是否为玩家）是否通过过滤器。 | 过滤器不属于本插件时返回 `bad_handle` 或 `stale_handle`。`out_of_region`。 |
@@ -218,6 +434,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 每次调用 `DisplayEdit.apply` 时，最后一个参数都会重新指定插值开始前的延迟，单位为游戏刻。服务器将此值发送给观察者，但不会保存。`teleport_duration` 接受 0 到 59 游戏刻。`Brightness` 分别设置方块光照和天空光照，取值范围均为 0 到 15。`clear_brightness` 会移除该设置，让展示实体重新使用世界光照。编辑器会拒绝负的尺寸和持续时间、包含非有限值的变换以及长度为零的旋转四元数。
 
+`DisplayEdit.update` 通过 `entity_display_update` 将一个已有展示实体的设置改动加入队列，无需重新加载其内容。此操作需要 `world_write`。这个例子返回原来的开始延迟，并用各轴统一缩放 2 倍的矩阵替换原来的变换。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+至少指定一项设置。不要传入 `text`、`block`、`style` 或 `item_display`。使用 `matrix` 时按行传入 16 个 `f32` 值，并省略 `transformation`。用 `clear_brightness` 恢复世界光照，将 `glow_color_override` 设为 `some(-1)` 可清除发光颜色设置。
+
+`interpolation_delay` 调用 `entity_display_delay` 读取服务器记录的有符号开始延迟，单位为游戏刻。它无法获知客户端还剩多少时间。省略 `start_interpolation` 时，客户端保留原来的开始时间。此时更改 `width`、`height`、`view_range`、`glow_color_override` 和 `teleport_duration` 不影响正在播放的动画，而更改变换、`billboard`、`brightness`、阴影设置或 `interpolation_duration` 会让动画跳变。要在动画中途更改这些设置，请把延迟设为 `some(0)`，并把 `interpolation_duration` 设为剩余的游戏刻数。`DisplayEdit.update` 也可用于同一次调用中生成的展示实体，或 `entity_spawn` 处理函数收到的展示实体。显式指定延迟会重新开始插值，即使再次指定零也一样。设置 `teleport_duration` 后，等一次实体追踪更新再移动展示实体。
+
+`entity_display_update` 接受一个不超过 4096 字节的无名 NBT 复合标签。使用存档中的字段名，还可传入 int 类型的 `start_interpolation`。`interpolation_duration`、`teleport_duration` 和 `glow_color_override` 为 int。`billboard` 为字符串。`view_range`、`shadow_radius`、`shadow_strength`、`width` 和 `height` 为有限的非负 float。`brightness` 使用含有 `block` 和 `sky` 两个 int 的复合标签，传入字节 `0b` 可清除设置。`transformation` 接受按行排列的 16 个 float 组成的列表，或包含四个 float 列表的复合标签，其中 `translation` 和 `scale` 各有 3 项，`left_rotation` 和 `right_rotation` 各有 4 项。
+
 要使用 `ItemEdit`，请将 `DisplayKind.Item(some(stack))` 传给 `DisplayEdit.spawn`。之后可以修改 `item_display` 并保留物品堆。合并物品组件无法保证完整替换物品堆。展示方块时请传入已解析的 `BlockData`。
 
 ## 给生物的命令 {#mob-orders}
@@ -273,6 +515,29 @@ pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
 }
 ```
 
+用 `ModifierEdits` 一次修改独立 `ItemEdit` 上的多个修饰符。以下示例会移除已有的旧护甲加成，并在脚部槽位增加 1 点护甲。如果 `armor` 属性已有 `trail:boots`，修改就会失败。要更新物品栏，需另行写回物品。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+属性和修饰符 ID 共同标识一个条目。省略命名空间或以 `:` 开头的名称都使用 `minecraft`。不同属性可以使用相同的 ID。`insert` 按给定顺序追加新条目。`update` 要求该组合已存在，并在原处修改数值、运算和槽位，保留显示方式。`ItemEdit.modifier` 仍可添加或更新单个条目。
+
+`remove` 接受属性和 ID 对。`remove_slots` 会整条移除适用于任一所选槽位的修饰符。`any` 包含所有槽位，`hand` 包含双手，`armor` 包含身体但不含鞍。其他条目的顺序保持不变。若属性和 ID 对重复、要更新的条目同时按槽位移除，或待提交的条目或其显示设置含有未知字段，则无法执行定向修改。单独使用 `replace` 可按顺序替换列表、消除重复项，或用 `some([])` 清空所有修饰符。显示方式有 `Default`、`Hidden` 和用于自定义文本及其样式的 `Override(Tag)`。
+
+`apply` 会先验证修改后的整个物品。出错时保留待处理的修改。只有实际生效的列表发生变化时才返回 true。空修改、仅移除不存在的条目或提供等效列表时返回 false，并保留继承值和待处理的修改。
+
 `MobEquipment.read(ctx, mob)` 获取生物已保存的装备和基础掉落概率快照。使用 `RegionCtx` 或 `ServerCtx`，后者需要 `whole_world` 权限。实体数据不得超过 1 MiB。玩家、盔甲架和假人不使用这种掉落判定。`occupied()` 按游戏顺序列出非空槽位，依次为双手、从脚到头的护甲、身体护甲和鞍。`item(ctx, slot)` 返回独立的物品副本或 `none`。
 
 ```calx
@@ -293,6 +558,27 @@ pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
 概率必须是有限的非负数。`set_drop_chance(slot)` 将概率恢复为默认值 `0.085`。同一槽位以最后一次编辑为准。`apply(ctx)` 通过一次 `world_write` 合并将改动排入队列，只写入编辑过的概率。在之后的回调中重新读取即可查看结果。实时实例使用 `MobEquipment.live(ctx, mob)` 和 `apply_live(ctx)` 立即应用改动。
 
 两种调用都会重新读取生物数据。如果任一编辑过的槽位中的物品类型、数量或组件发生了变化，整个编辑操作都会失败并返回 `STATUS_CONFLICT`。在区域内，从检查结束到执行队列中的合并操作之间，装备仍可能发生变化。
+
+`EquipmentEdit.live(ctx, entity)` 记录玩家以外的生物所在的世界、UUID、类型和已保存的装备。这个例子在一次操作中给守卫戴上头盔并配上剑。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+用 `set` 可以编辑八个槽位中的任意一个。传入 `none` 可清空该槽位。`replace_armor` 接受一个 `ArmorContents`，替换从脚到头的四个槽位。`clear_armor()` 清空这四个槽位，`clear()` 清空全部八个槽位。
+
+`apply`（`live_equipment_apply`）检查世界、UUID 和类型是否仍然匹配。它只核对本次编辑涉及的槽位中已保存的物品。发生冲突或遇到不支持的物品堆时会报错。所有改动要么立即一起生效，要么全部不生效。有改动时返回 `true`，原本就一致时返回 `false`。
+
+`quiet` 默认为 `false`。传入 `true` 只会关闭本次编辑新产生的装备音效。各槽位能放什么物品遵循普通命令的规则。生物不一定会使用放入的物品。掉落概率保持不变。
 
 ## 盔甲架 {#armor-stands}
 

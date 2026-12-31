@@ -53,7 +53,7 @@ Resultado: [`layouts:PlayerInfo`](types.md#playerinfo). Um registro por jogador 
 
 ## server_broadcast
 
-Envia uma mensagem do sistema a todos os jogadores online ou aos que têm uma permissão. A distribuição ocorre na barreira do mesmo tick.
+Envia uma mensagem do sistema a todos os jogadores online ou aos que têm uma permissão. A distribuição ocorre na barreira do mesmo tick. Retorna `denied` durante `plugin_broadcast`, inclusive em serviços chamados por um manipulador.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -259,3 +259,35 @@ int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 Resultado: `bytes`. Uma lista NBT sem nome de compostos, um para cada servidor: as strings `id` e `name`, e os bytes `entry` e `here`, que valem 1 para o servidor em que os novos jogadores entram e para este.
+
+## plugin_description
+
+Lê a descrição de um plugin ativo e verifica suas dependências em relação às versões ativas. Durante uma recarga, a descrição anterior permanece visível até a nova versão assumir. Um ID inválido gera `bad_argument`. Um plugin ausente ou desativado gera `not_found`. A descrição aceita até 128 dependências e 512 comparações de versão. O texto verificado e o resultado têm um limite de 64 KiB cada. Exceder um limite gera `budget_exceeded` e mantém `server_plugins` disponível. Um plugin ainda não consegue ler a própria descrição nova em `on_load`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.155 | region, global, net, server, live | `messaging` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `plugin` | `str` | O ID exato do plugin. |
+
+Resultado: `bytes`. Um composto NBT sem nome. Strings `id`, `name`, `version`. Dois valores long `api_major`, `api_minor`. String opcional `mc_version`. Indicador de um byte `reloadable`. Lista de compostos ordenada por ID `dependencies` (`id`, `soft`, `state`). `state` (um de `absent`, `mismatch`, `matched`). Versões futuras podem adicionar mais estados.
+
+## server_build
+
+Lê as versões do jogo, do protocolo e da API do servidor em execução e os dados públicos da versão incluídos na compilação. Uma compilação local pode omitir esses dados.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 541 | 1.155 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT sem nome. Strings `channel` e `game_version`, o int `protocol`, os long `api_major` e `api_minor` e as strings opcionais `tag`, `commit`, `commit_time` e `base_time`. `channel` é `release`, `nightly`, `maintenance`, `custom` ou `dev`, e versões futuras podem adicionar mais. `tag` é uma tag de lançamento como `v1.1.0`, `commit` é um hash de commit completo e os horários estão em UTC, como `2026-12-25T03:27:28Z`.

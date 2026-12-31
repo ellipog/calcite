@@ -1,0 +1,426 @@
+/// What a stack is called: its saved names, its rarity and the text the game makes of them. And what
+/// a block is called. Text is a tag, which `kit.to_bytes` turns into what `player_send` takes. Each
+/// client reads a translated name in its own language.
+module item_names
+
+import abi
+import calcite.{AbiError, BlockInfo, STATUS_BAD_LAYOUT}
+import items.{ItemEdit}
+import kit.{Ctx, Text, checked, from_bytes, one_tag}
+import pack_entries.{bad_entry}
+import std.nbt.{Tag, parse_snbt}
+
+/// From the most common to the rarest.
+pub enum Rarity {
+    Common
+    Uncommon
+    Rare
+    Epic
+}
+
+impl Rarity {
+    /// As the `rarity` component has it.
+    pub fn id(self) -> str {
+        return match self {
+            Rarity.Common => "common",
+            Rarity.Uncommon => "uncommon",
+            Rarity.Rare => "rare",
+            Rarity.Epic => "epic",
+        }
+    }
+
+    /// The color the game gives an item's name.
+    pub fn color(self) -> str {
+        return match self {
+            Rarity.Common => "white",
+            Rarity.Uncommon => "yellow",
+            Rarity.Rare => "aqua",
+            Rarity.Epic => "light_purple",
+        }
+    }
+
+    /// What an item of this rarity counts as with an enchantment on it.
+    pub fn enchanted(self) -> Rarity {
+        return match self {
+            Rarity.Common | Rarity.Uncommon => Rarity.Rare,
+            Rarity.Rare | Rarity.Epic => Rarity.Epic,
+        }
+    }
+
+    fn from_tag(value: Tag) -> Rarity ! AbiError {
+        let Tag.String(name) = value else fail bad_entry()
+        return match name {
+            "common" => Rarity.Common,
+            "uncommon" => Rarity.Uncommon,
+            "rare" => Rarity.Rare,
+            "epic" => Rarity.Epic,
+            _ => fail bad_entry(),
+        }
+    }
+
+    /// The effective component, before any enchantment raises it. An item without one is common.
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit) -> Rarity ! AbiError {
+        let value = try item.component(ctx, "rarity") else return Rarity.Common
+        return try Rarity.from_tag(value)
+    }
+
+    /// Replace just the `rarity` component.
+    pub fn set(self, item: mut ItemEdit) ! AbiError {
+        try item.set("rarity", Tag.String(String(self.id())))
+    }
+}
+
+/// A stack's names, read together. Later edits to the stack don't change them.
+pub struct ItemName {
+    /// `custom_name`, as an anvil or `ItemEdit.named` sets it.
+    pub custom: Tag? = none
+    /// The title of a signed book, unless it's blank.
+    pub title: String? = none
+    /// The item's own name. Potions, tipped arrows, player heads, lodestone compasses and dyed
+    /// shields go by what's on the stack, and other items by `item_name`. That includes a plugin's
+    /// item shown as one of those, which clients name by what's on the stack all the same.
+    pub base: Tag
+    /// Raised by any enchantment on the stack, though not by an inactive one.
+    pub rarity: Rarity
+    /// The stack as a `hover_event`, for any text of the plugin's own. It leaves out plugins'
+    /// components and inactive enchantments, also from stacks inside this one. Clients have
+    /// `custom_data` already, so that stays.
+    pub hover: Tag
+}
+
+impl ItemName {
+    /// Read the finished stack. Like `ItemEdit.components`, this fails with `wrong_phase` in
+    /// `on_load`.
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit) -> ItemName ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Compound(stack) = try one_tag(try item.build(ctx)) else fail bad
+        let parts = try item.components(ctx)
+        var rarity = Rarity.Common
+        if let value = parts.find("minecraft:rarity") { rarity = try Rarity.from_tag(value) }
+        if let Tag.Compound(levels) = parts.find("minecraft:enchantments") {
+            if not levels.is_empty() { rarity = rarity.enchanted() }
+        }
+        var custom: Tag? = none
+        if let name = parts.find("minecraft:custom_name") { custom = some(name.copy()) }
+        let removed = if let Tag.Compound(patch) = stack.find("components") { patch.contains("!minecraft:item_name") } else { false }
+        return ItemName {
+            custom: custom,
+            title: book_title(parts),
+            base: base_name(item.item_id(), parts, removed),
+            rarity: rarity,
+            hover: shown_item(stack),
+        }
+    }
+
+    /// The custom name, else the title, else the item's own name.
+    pub fn text(self) -> Tag {
+        if let name = self.custom { return name.copy() }
+        if let name = self.title { return Tag.String(name.copy()) }
+        return self.base.copy()
+    }
+
+    // The game slants a custom name, though not a book's title.
+    fn slant(self) -> bool? {
+        return if self.custom == none { none } else { some(true) }
+    }
+
+    /// The name as the inventory shows it, in the color of its rarity and in italics if it's a
+    /// custom one. A style in the name itself wins over both.
+    pub fn styled(self) -> Tag {
+        return wrapped(self.text(), self.rarity.color(), self.slant())
+    }
+
+    /// The name as chat shows it, in brackets, with `hover` for its tooltip.
+    pub fn label(self) -> Tag {
+        var out = LinkedMap<String, Tag>()
+        out.insert("translate", Tag.String("chat.square_brackets"))
+        out.insert("with", Tag.List([wrapped(self.text(), "", self.slant())]))
+        out.insert("color", Tag.String(String(self.rarity.color())))
+        out.insert("hover_event", self.hover.copy())
+        return Tag.Compound(out)
+    }
+
+    /// The language key of the item's own name, such as `item.minecraft.potion.effect.swiftness`,
+    /// or none if the name is written out.
+    pub fn translation_key(self) -> String? {
+        let key = self.base.get("translate") else return none
+        return key.as_str()
+    }
+}
+
+/// Text for `custom_name` or a line of lore, without the slant the game gives both. An `<italic>`
+/// part keeps its own.
+pub fn upright<C: Ctx>(ctx: C, text: Text) -> Tag ! AbiError {
+    return wrapped(try from_bytes(try text.component(ctx)), "", some(false))
+}
+
+/// The lore as a tooltip shows it, dark purple and in italics where a line has no style of its
+/// own, whether or not the stack hides it.
+pub fn shown_lore<C: Ctx>(ctx: C, item: ItemEdit) -> List<Tag> ! AbiError {
+    var shown = List<Tag>()
+    let value = try item.component(ctx, "lore") else return shown
+    let Tag.List(lines) = value else fail bad_entry()
+    for line in lines { shown.push(wrapped(line.copy(), "dark_purple", some(true))) }
+    return shown
+}
+
+/// The name of the block `state`, for any text. A torch on a wall is called a torch. A plugin's
+/// block gets the key its resource pack can translate, and its path in title case where no pack does.
+/// It needs plugin API 1.176 and fails with `wrong_phase` in `on_load`.
+pub fn block_name<C: Ctx>(ctx: C, state: u32) -> Tag ! AbiError {
+    var bytes = List<u8>()
+    _ = try checked(abi.block_info(ctx.token_of(), state, mut bytes))
+    let info = BlockInfo.decode(bytes) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    _ = try checked(abi.id_name(ctx.token_of(), info.block, mut bytes))
+    let id = String.from_utf8(bytes) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    var key = List<u8>()
+    _ = try checked(abi.id_translation_key(ctx.token_of(), info.block, mut key))
+    let text = String.from_utf8(key) else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return Tag.Compound(if id.starts_with("minecraft:") { translated(text) } else { titled(text, id) })
+}
+
+// Styles on the parent apply only where `part` has none of its own.
+fn wrapped(part: own Tag, color: str, italic: bool?) -> Tag {
+    var out = LinkedMap<String, Tag>()
+    out.insert("text", Tag.String(""))
+    out.insert("extra", Tag.List([part]))
+    if not color.is_empty() { out.insert("color", Tag.String(String(color))) }
+    if let on = italic { out.insert("italic", Tag.Byte(if on { 1 } else { 0 })) }
+    return Tag.Compound(out)
+}
+
+fn shown_item(stack: LinkedMap<String, Tag>) -> Tag {
+    var event = LinkedMap<String, Tag>()
+    event.insert("action", Tag.String("show_item"))
+    if let id = stack.find("id") { event.insert("id", id.copy()) }
+    // The game leaves out a count of one and an empty patch.
+    if let count = stack.find("count") {
+        if count != Tag.Int(1) { event.insert("count", count.copy()) }
+    }
+    if let patch = stack.find("components") {
+        let shown = public_patch(patch)
+        if shown.len() != 0 { event.insert("components", shown) }
+    }
+    return Tag.Compound(event)
+}
+
+// Without the components of any plugin. A removed one has `!` before its ID.
+fn public_patch(patch: Tag) -> Tag {
+    let Tag.Compound(parts) = patch else return patch.copy()
+    var out = LinkedMap<String, Tag>()
+    for (name, part) in parts {
+        let id = name.trim_prefix("!")
+        let at = id.find(":") ?? 0
+        if at != 0 and id[..at] != "minecraft" { continue }
+        out.insert(name.copy(), if id == "minecraft:custom_data" { part.copy() } else { public_tag(part) })
+    }
+    return Tag.Compound(out)
+}
+
+// A component can hold more stacks, as a bundle or a chest's block data does, each with a patch and
+// inactive enchantments of its own.
+fn public_tag(value: Tag) -> Tag {
+    match value {
+        Tag.List(parts) => {
+            var out = List<Tag>()
+            for part in parts { out.push(public_tag(part)) }
+            return Tag.List(out)
+        },
+        Tag.Compound(fields) => {
+            var out = LinkedMap<String, Tag>()
+            for (name, part) in fields {
+                if name == "calcite:inactive_enchantments" { continue }
+                out.insert(name.copy(), if name == "components" { public_patch(part) } else { public_tag(part) })
+            }
+            return Tag.Compound(out)
+        },
+        _ => return value.copy(),
+    }
+}
+
+fn translated(key: own String) -> LinkedMap<String, Tag> {
+    var out = LinkedMap<String, Tag>()
+    out.insert("translate", Tag.String(key))
+    return out
+}
+
+// Some components can be a string on its own, which a plugin's item default keeps.
+fn text_in(value: Tag, name: str) -> String? {
+    if let Tag.String(text) = value { return some(text.copy()) }
+    let part = value.get(name) else return none
+    return part.as_str()
+}
+
+fn book_title(parts: LinkedMap<String, Tag>) -> String? {
+    let content = parts.find("minecraft:written_book_content") else return none
+    let title = content.get("title") else return none
+    let text = text_in(title, "raw") else return none
+    return if is_blank(text) { none } else { some(text) }
+}
+
+// The game takes U+001C to U+001F for spaces, which `trim` doesn't, and not U+0085, which it does.
+fn is_blank(text: String) -> bool {
+    var rest = text.copy()
+    for mark in ["\u{1C}", "\u{1D}", "\u{1E}", "\u{1F}"] { rest = rest.replace(mark, "") }
+    return rest.trim().is_empty() and not text.contains("\u{85}")
+}
+
+fn base_name(id: String, parts: LinkedMap<String, Tag>, removed: bool) -> Tag {
+    if let name = special_name(id, parts) { return Tag.Compound(name) }
+    if let name = parts.find("minecraft:item_name") { return name.copy() }
+    return if removed or id.starts_with("minecraft:") { Tag.String("") } else { Tag.Compound(unnamed(id)) }
+}
+
+// The items the game names by what's on the stack.
+fn special_name(id: String, parts: LinkedMap<String, Tag>) -> LinkedMap<String, Tag>? {
+    match id {
+        "minecraft:potion" | "minecraft:splash_potion" | "minecraft:lingering_potion" | "minecraft:tipped_arrow" => {
+            let contents = parts.find("minecraft:potion_contents") else return none
+            return some(translated("item.minecraft.{id[10..]}.effect.{potion_name(contents)}"))
+        },
+        "minecraft:player_head" => {
+            let profile = parts.find("minecraft:profile") else return none
+            let owner = text_in(profile, "name") else return none
+            var out = translated("block.minecraft.player_head.named")
+            out.insert("with", Tag.List([Tag.String(owner)]))
+            return some(out)
+        },
+        "minecraft:compass" => {
+            if not parts.contains("minecraft:lodestone_tracker") { return none }
+            return some(translated("item.minecraft.lodestone_compass"))
+        },
+        "minecraft:shield" => {
+            let Tag.String(color) = parts.find("minecraft:base_color") else return none
+            return some(translated("item.minecraft.shield.{color}"))
+        },
+        _ => return none,
+    }
+}
+
+// Long and strong potions have the name of the ordinary one.
+fn potion_name(contents: Tag) -> String {
+    if let Tag.String(name) = contents.get("custom_name") { return name.copy() }
+    let id = text_in(contents, "potion") else return "empty"
+    var name = id.copy()
+    if let at = id.find(":") { name = id[at + 1..].copy() }
+    for kind in ["long_", "strong_"] {
+        if name.starts_with(kind) { return name[kind.len()..].copy() }
+    }
+    return name
+}
+
+// What players see on a plugin's item that has no `item_name`.
+fn unnamed(id: String) -> LinkedMap<String, Tag> {
+    let at = id.find(":") ?? 0
+    return titled("item.{id[..at]}.{id[at + 1..].replace("/", ".")}", id)
+}
+
+// A key for a plugin's resource pack, and the path of `id` in title case where no pack has the key.
+fn titled(key: own String, id: String) -> LinkedMap<String, Tag> {
+    let at = id.find(":") ?? 0
+    var words = String()
+    for word in id[at + 1..].replace("/", "_").replace(".", "_").split("_") {
+        if word.is_empty() { continue }
+        if not words.is_empty() { words.push(' ') }
+        words.push_str(word[..1].to_upper_root())
+        words.push_str(word[1..])
+    }
+    var out = translated(key)
+    out.insert("fallback", Tag.String(words))
+    return out
+}
+
+@test
+fn items_are_named_by_what_they_hold() {
+    for (id, data, want) in [
+        ("minecraft:potion", #"{'minecraft:potion_contents':{}}"#, "item.minecraft.potion.effect.empty"),
+        ("minecraft:potion", #"{'minecraft:potion_contents':'minecraft:long_swiftness'}"#, "item.minecraft.potion.effect.swiftness"),
+        ("minecraft:splash_potion", #"{'minecraft:potion_contents':{potion:'strong_healing'}}"#, "item.minecraft.splash_potion.effect.healing"),
+        ("minecraft:lingering_potion", #"{'minecraft:potion_contents':{potion:'water',custom_name:'mist'}}"#, "item.minecraft.lingering_potion.effect.mist"),
+        ("minecraft:tipped_arrow", #"{'minecraft:potion_contents':{potion:'minecraft:luck'}}"#, "item.minecraft.tipped_arrow.effect.luck"),
+        ("minecraft:compass", #"{'minecraft:lodestone_tracker':{}}"#, "item.minecraft.lodestone_compass"),
+        ("minecraft:shield", #"{'minecraft:base_color':'light_blue'}"#, "item.minecraft.shield.light_blue"),
+        ("minecraft:player_head", #"{'minecraft:profile':{name:'Alex'}}"#, "block.minecraft.player_head.named"),
+        ("minecraft:potion", #"{'minecraft:item_name':{translate:'item.minecraft.potion'}}"#, "item.minecraft.potion"),
+        ("minecraft:shield", #"{'minecraft:item_name':{translate:'item.minecraft.shield'}}"#, "item.minecraft.shield"),
+        ("minecraft:player_head", #"{'minecraft:profile':{},'minecraft:item_name':{translate:'block.minecraft.player_head'}}"#, "block.minecraft.player_head"),
+        ("smith:potion", #"{'minecraft:potion_contents':{potion:'luck'},'minecraft:item_name':{translate:'item.smith.tonic'}}"#, "item.smith.tonic"),
+    ] {
+        let Tag.Compound(parts) = parse_snbt(String(data))! else panic(data)
+        let name = base_name(String(id), parts, false)
+        assert(name.get("translate") == some(Tag.String(String(want))), "{id} {data}: {name}")
+    }
+}
+
+@test
+fn an_item_without_a_name_of_its_own_uses_its_id() {
+    let nothing = LinkedMap<String, Tag>()
+    for (id, key, fallback) in [
+        ("smith:charm", "item.smith.charm", "Charm"),
+        ("smith:odd/blue_gem", "item.smith.odd.blue_gem", "Odd Blue Gem"),
+        ("smith:old.key__2", "item.smith.old.key__2", "Old Key 2"),
+    ] {
+        let name = base_name(String(id), nothing, false)
+        assert(name.get("translate") == some(Tag.String(String(key))), "{name}")
+        assert(name.get("fallback") == some(Tag.String(String(fallback))), "{name}")
+        assert(base_name(String(id), nothing, true) == Tag.String(""))
+    }
+    assert(base_name("minecraft:stone", nothing, false) == Tag.String(""))
+}
+
+@test
+fn a_custom_name_comes_first_and_a_blank_title_never_counts() {
+    var name = ItemName { base: Tag.String("Book"), rarity: Rarity.Epic, hover: Tag.String("") }
+    assert(name.text() == Tag.String("Book") and name.translation_key() == none)
+    assert(name.styled().get("italic") == none and name.styled().get("color") == some(Tag.String("light_purple")))
+    name.title = some(String("Journal"))
+    assert(name.text() == Tag.String("Journal") and name.styled().get("italic") == none)
+    name.custom = some(Tag.String("Mine"))
+    assert(name.text() == Tag.String("Mine") and name.styled().get("italic") == some(Tag.Byte(1i8)))
+    for (data, want) in [
+        (#"{'minecraft:written_book_content':{title:{raw:'Notes',filtered:'x'}}}"#, "Notes"),
+        (#"{'minecraft:written_book_content':{title:'Short'}}"#, "Short"),
+        (#"{'minecraft:written_book_content':{title:{raw:'  '}}}"#, ""),
+        (#"{'minecraft:written_book_content':{title:{raw:''}}}"#, ""),
+        (#"{'minecraft:written_book_content':{}}"#, ""),
+        (#"{'minecraft:custom_name':'Notes'}"#, ""),
+    ] {
+        let Tag.Compound(parts) = parse_snbt(String(data))! else panic(data)
+        assert((book_title(parts) ?? String()) == want, data)
+    }
+    for text in ["", " ", "\t\n\u{B}\u{C}\r", "\u{1C}", " \u{1F}\u{1D} ", "\u{A0}\u{2007}\u{202F}", "\u{3000}\u{2028}"] { assert(is_blank(String(text)), text) }
+    for text in ["a", " a ", "\u{85}", " \u{85}", "\u{1B}", "\u{200B}", "\u{FEFF}"] { assert(not is_blank(String(text)), text) }
+}
+
+@test
+fn a_tooltip_never_holds_a_plugins_components_or_inactive_enchantments() {
+    let source = parse_snbt(#"
+        {id:'minecraft:bundle',count:1,'calcite:inactive_enchantments':{'minecraft:enchantments':{'away:ink':2}},components:{
+        'smith:charges':7,'!smith:owner':{},'!minecraft:lore':{},'minecraft:damage':1,
+        'minecraft:custom_data':{'smith:note':'seen',components:{'smith:kept':1},'calcite:inactive_enchantments':'mine'},
+        'minecraft:bundle_contents':[{id:'minecraft:book',count:2,'calcite:inactive_enchantments':{'minecraft:enchantments':{'away:ink':2}},components:{'smith:charges':3,'minecraft:rarity':'epic'}}],
+        'minecraft:block_entity_data':{id:'minecraft:chest',Items:[{Slot:0b,id:'minecraft:stone',count:1,components:{'smith:charges':9,damage:4}}]}}}
+        "#)!
+    let Tag.Compound(stack) = source else panic("not a stack")
+    let want = parse_snbt(#"
+        {action:'show_item',id:'minecraft:bundle',components:{'!minecraft:lore':{},'minecraft:damage':1,
+        'minecraft:custom_data':{'smith:note':'seen',components:{'smith:kept':1},'calcite:inactive_enchantments':'mine'},
+        'minecraft:bundle_contents':[{id:'minecraft:book',count:2,components:{'minecraft:rarity':'epic'}}],
+        'minecraft:block_entity_data':{id:'minecraft:chest',Items:[{Slot:0b,id:'minecraft:stone',count:1,components:{damage:4}}]}}}
+        "#)!
+    assert(shown_item(stack) == want, "{shown_item(stack)}")
+    let Tag.Compound(charm) = parse_snbt(#"{id:'smith:charm',count:3,components:{'smith:charges':7}}"#)! else panic("not a stack")
+    assert(shown_item(charm) == parse_snbt(#"{action:'show_item',id:'smith:charm',count:3}"#)!)
+}
+
+@test
+fn enchanting_raises_every_rarity_but_the_last() {
+    assert(Rarity.Common.enchanted() == Rarity.Rare and Rarity.Uncommon.enchanted() == Rarity.Rare)
+    assert(Rarity.Rare.enchanted() == Rarity.Epic and Rarity.Epic.enchanted() == Rarity.Epic)
+    for rarity in [Rarity.Common, Rarity.Uncommon, Rarity.Rare, Rarity.Epic] {
+        assert(Rarity.from_tag(Tag.String(String(rarity.id())))! == rarity)
+    }
+    for wrong in [Tag.String("legendary"), Tag.String("minecraft:rare"), Tag.Int(1)] {
+        if let ok(_) = Rarity.from_tag(wrong) { panic("accepted {wrong}") }
+    }
+}

@@ -1,0 +1,370 @@
+/// Edit a book away from the inventory. A filter result belongs to its raw
+/// text. Replacing a page replaces the pair, never just one half of it.
+module books
+
+import calcite.{AbiError, STATUS_BAD_ARGUMENT}
+import item_nbt.{item_size}
+import items.{ItemEdit, new_item}
+import kit.{Ctx, Text, from_bytes}
+import std.nbt.{Tag}
+
+const WRITABLE: str = "minecraft:writable_book_content"
+const WRITTEN: str = "minecraft:written_book_content"
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+/// A writable page or a title. An empty filtered string is distinct from
+/// leaving the filtered version out.
+pub struct BookText {
+    pub raw: String
+    pub filtered: String? = none
+}
+
+pub struct BookPage {
+    pub raw: Tag
+    pub filtered: Tag? = none
+}
+
+pub struct WritableBook {
+    pub pages: List<BookText> = List<BookText>()
+}
+
+pub struct WrittenBook {
+    /// A draft can be missing its title or author. A finished book needs both.
+    pub title: BookText? = none
+    pub author: String? = none
+    /// Original, first copy, second copy or tattered (0 through 3).
+    pub generation: i32 = 0
+    /// Whether selectors, scores and NBT in the pages are filled in already.
+    pub resolved: bool = false
+    pub pages: List<BookPage> = List<BookPage>()
+}
+
+// The host returns the decoded filterable value. Always put a component
+// inside raw, even a compound or a list that itself contains styled text.
+fn pair(raw: own Tag, filtered: own Tag?) -> Tag {
+    var out = LinkedMap<String, Tag>()
+    out.insert("raw", raw)
+    if let view = filtered { out.insert("filtered", view.copy()) }
+    return Tag.Compound(out)
+}
+
+fn take_pair(value: Tag) -> (Tag, Tag?) ! AbiError {
+    let Tag.Compound(fields) = value else fail invalid()
+    let raw = fields.find("raw") else fail invalid()
+    let filtered = if let view = fields.find("filtered") { some(view.copy()) } else { none }
+    return (raw.copy(), filtered)
+}
+
+// Truncation is opt-in. Never split a supplementary character across pages.
+fn clipped(text: String) -> String {
+    if text.utf16_len() <= 1024 { return text.copy() }
+    var out = String()
+    var units = 0usize
+    for ch in text.runes() {
+        units += if u32(ch) > 0xffff { 2usize } else { 1usize }
+        if units > 1024 { break }
+        out.push(ch)
+    }
+    return out
+}
+
+impl BookText {
+    pub fn plain(text: String) -> BookText {
+        return BookText { raw: text.copy() }
+    }
+
+    /// Fit each version to a writable page, leaving the original unchanged.
+    pub fn fit_page(self) -> BookText {
+        return BookText { raw: clipped(self.raw), filtered: if let v = self.filtered { some(clipped(v)) } else { none } }
+    }
+
+    fn check(self, limit: usize) ! AbiError {
+        if self.raw.utf16_len() > limit { fail invalid() }
+        if let v = self.filtered { if v.utf16_len() > limit { fail invalid() } }
+    }
+
+    fn as_page(self) -> BookPage {
+        return BookPage { raw: Tag.String(self.raw.copy()), filtered: if let v = self.filtered { some(Tag.String(v.copy())) } else { none } }
+    }
+
+    fn content(self, limit: usize) -> Tag ! AbiError {
+        try self.check(limit)
+        let text = self.as_page()
+        return pair(text.raw, text.filtered)
+    }
+
+    fn read(value: Tag) -> BookText ! AbiError {
+        let (raw, filtered) = try take_pair(value)
+        let Tag.String(text) = raw else fail invalid()
+        var out = BookText.plain(text)
+        if let v = filtered {
+            let Tag.String(view) = v else fail invalid()
+            out.filtered = some(view.copy())
+        }
+        return out
+    }
+}
+
+fn check_component(value: Tag) ! AbiError {
+    match value {
+        Tag.String(_) => {},
+        Tag.Compound(fields) => if fields.is_empty() { fail invalid() },
+        Tag.List(children) => if children.is_empty() { fail invalid() },
+        _ => fail invalid(),
+    }
+    _ = try item_size(value)
+}
+
+impl BookPage {
+    pub fn plain(text: String) -> BookPage {
+        return BookPage { raw: Tag.String(text.copy()) }
+    }
+
+    pub fn from_text<C: Ctx>(ctx: C, raw: Text, filtered: Text?) -> BookPage ! AbiError {
+        let text = try from_bytes(try raw.component(ctx))
+        var page = BookPage { raw: text }
+        if let view = filtered { page.filtered = some(try from_bytes(try view.component(ctx))) }
+        return page
+    }
+
+    fn check(self) ! AbiError {
+        try check_component(self.raw)
+        if let view = self.filtered { try check_component(view) }
+    }
+}
+
+fn index(number: i32, count: usize) -> usize ! AbiError {
+    if number < 1 or usize.wrap(number) > count { fail invalid() }
+    return usize.wrap(number - 1)
+}
+
+fn apply<C: Ctx>(ctx: C, item: mut ItemEdit, key: str, content: own Tag) ! AbiError {
+    var edited = item.copy()
+    try edited.set(String(key), content)
+    _ = try edited.build(ctx)
+    item = edited
+}
+
+fn build_book<C: Ctx>(ctx: C, id: str, key: str, content: own Tag) -> List<u8> ! AbiError {
+    var item = try new_item(String(id))
+    try item.set(String(key), content)
+    return try item.build(ctx)
+}
+
+impl WritableBook {
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit) -> WritableBook? ! AbiError {
+        let content = try item.component(ctx, String(WRITABLE)) else return none
+        let Tag.Compound(fields) = content else fail invalid()
+        var out = WritableBook {}
+        if let pages = fields.find("pages") {
+            let Tag.List(entries) = pages else fail invalid()
+            for value in entries {
+                try out.add_page(try BookText.read(value))
+            }
+        }
+        return some(out)
+    }
+
+    /// Page numbers start at one.
+    pub fn page(self, number: i32) -> BookText ! AbiError {
+        return self.pages[try index(number, self.pages.len())].copy()
+    }
+
+    pub fn set_page(mut self, number: i32, page: BookText) ! AbiError {
+        let at = try index(number, self.pages.len())
+        try page.check(1024)
+        self.pages[at] = page.copy()
+    }
+
+    pub fn add_page(mut self, page: BookText) ! AbiError {
+        if self.pages.len() >= 100 { fail invalid() }
+        try page.check(1024)
+        self.pages.push(page.copy())
+    }
+
+    /// Make an independent original. Page text stays literal, including
+    /// angle brackets. The caller can add styled pages to the new book. Set
+    /// resolved to false when one has a selector, a score or NBT to fill in.
+    pub fn signed(self, title: BookText, author: String) -> WrittenBook ! AbiError {
+        try title.check(32)
+        if self.pages.len() > 100 { fail invalid() }
+        var out = WrittenBook { title: some(title.copy()), author: some(author.copy()), resolved: true }
+        for page in self.pages {
+            try page.check(1024)
+            out.pages.push(page.as_page())
+        }
+        return out
+    }
+
+    fn content(self) -> Tag ! AbiError {
+        if self.pages.len() > 100 { fail invalid() }
+        var pages = List<Tag>()
+        for page in self.pages { pages.push(try page.content(1024)) }
+        var out = LinkedMap<String, Tag>()
+        out.insert("pages", Tag.List(pages))
+        return Tag.Compound(out)
+    }
+
+    /// Replace only writable_book_content. The stack keeps its item type.
+    pub fn write<C: Ctx>(self, ctx: C, item: mut ItemEdit) ! AbiError {
+        try apply(ctx, mut item, WRITABLE, try self.content())
+    }
+
+    pub fn build<C: Ctx>(self, ctx: C) -> List<u8> ! AbiError {
+        return try build_book(ctx, "minecraft:writable_book", WRITABLE, try self.content())
+    }
+}
+
+impl WrittenBook {
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit) -> WrittenBook? ! AbiError {
+        let content = try item.component(ctx, String(WRITTEN)) else return none
+        let Tag.Compound(fields) = content else fail invalid()
+        let title = fields.find("title") else fail invalid()
+        let Tag.String(author) = fields.find("author") else fail invalid()
+        var out = WrittenBook { title: some(try BookText.read(title)), author: some(author.copy()) }
+        if let value = fields.find("generation") {
+            let Tag.Int(n) = value else fail invalid()
+            out.generation = n
+        }
+        if let value = fields.find("resolved") {
+            let Tag.Byte(flag) = value else fail invalid()
+            out.resolved = flag != 0
+        }
+        if let pages = fields.find("pages") {
+            let Tag.List(entries) = pages else fail invalid()
+            for value in entries {
+                let (raw, filtered) = try take_pair(value)
+                out.pages.push(BookPage { raw, filtered })
+            }
+        }
+        return some(out)
+    }
+
+    /// Page numbers start at one. This returns a detached copy.
+    pub fn page(self, number: i32) -> BookPage ! AbiError {
+        return self.pages[try index(number, self.pages.len())].copy()
+    }
+
+    pub fn set_page(mut self, number: i32, page: BookPage) ! AbiError {
+        let at = try index(number, self.pages.len())
+        try page.check()
+        self.pages[at] = page.copy()
+    }
+
+    pub fn add_page(mut self, page: BookPage) ! AbiError {
+        try page.check()
+        self.pages.push(page.copy())
+    }
+
+    fn content(self) -> Tag ! AbiError {
+        let title = self.title else fail invalid()
+        let author = self.author else fail invalid()
+        // A longer name can't be sent to a client.
+        if author.utf16_len() > 32767 { fail invalid() }
+        var out = LinkedMap<String, Tag>()
+        out.insert("title", try title.content(32))
+        out.insert("author", Tag.String(author.copy()))
+        if self.generation < 0 or self.generation > 3 { fail invalid() }
+        if self.generation != 0 { out.insert("generation", Tag.Int(self.generation)) }
+        if self.resolved { out.insert("resolved", Tag.Byte(1)) }
+        var pages = List<Tag>()
+        for page in self.pages {
+            try page.check()
+            pages.push(pair(page.raw.copy(), page.filtered.copy()))
+        }
+        out.insert("pages", Tag.List(pages))
+        return Tag.Compound(out)
+    }
+
+    /// The host checks each text component and the whole stack before
+    /// written_book_content changes on the editor. A book and quill is refused:
+    /// use sign, which makes it a written book.
+    pub fn write<C: Ctx>(self, ctx: C, item: mut ItemEdit) ! AbiError {
+        if item.item_id() == "minecraft:writable_book" { fail invalid() }
+        try apply(ctx, mut item, WRITTEN, try self.content())
+    }
+
+    /// Turn a book and quill into this written book, as signing it by hand does.
+    /// The name, lore and other data stay and the draft goes. On an error the
+    /// item is unchanged.
+    pub fn sign<C: Ctx>(self, ctx: C, item: mut ItemEdit) ! AbiError {
+        if item.item_id() != "minecraft:writable_book" { fail invalid() }
+        let content = try self.content()
+        var bound = try item.with_type(ctx, "minecraft:written_book")
+        try bound.reset(WRITABLE)
+        try apply(ctx, mut bound, WRITTEN, content)
+        item = bound
+    }
+
+    pub fn build<C: Ctx>(self, ctx: C) -> List<u8> ! AbiError {
+        return try build_book(ctx, "minecraft:written_book", WRITTEN, try self.content())
+    }
+}
+
+@test
+fn writable_pages_check_both_strings_and_keep_character_boundaries() {
+    let prefix = "a".repeat(1022)
+    let both = BookText { raw: "{prefix}🌱x", filtered: some("{prefix}b🌱") }
+    let view = both.fit_page()
+    assert(view.raw == "{prefix}🌱" and view.filtered == some("{prefix}b"))
+    var draft = WritableBook {}
+    draft.add_page(view.copy())!
+    if let ok = draft.set_page(1, both) { panic("oversize page accepted") }
+    if let ok = draft.add_page(BookText { raw: "a", filtered: some("b".repeat(1025)) }) { panic("oversize alternate accepted") }
+    assert(draft.pages.len() == 1)
+    assert(draft.page(1)! == view)
+    let hidden = BookText { raw: "check", filtered: some(String()) }
+    assert(BookText.read(hidden.content(1024)!)! == hidden)
+    assert(BookText.read(BookText.plain("x").content(1024)!)!.filtered == none)
+}
+
+@test
+fn page_numbers_start_at_one_and_signing_makes_a_copy() {
+    var draft = WritableBook {}
+    for i in 1..101 { draft.add_page(BookText.plain("{i}"))! }
+    if let ok = draft.add_page(BookText.plain("101")) { panic("more than 100 pages") }
+    for number in [-1, 0, 101] {
+        if let ok = draft.set_page(number, BookText.plain("x")) { panic("bad page number") }
+    }
+    let last = BookText { raw: "<red>test", filtered: some(String("other")) }
+    draft.set_page(100, last)!
+    let title = BookText.plain("t".repeat(32))
+    var book = draft.signed(title, "Lee")!
+    draft.set_page(100, BookText.plain("after"))!
+    assert(book.page(100)!.raw == Tag.String("<red>test"))
+    assert(book.page(100)!.filtered == some(Tag.String("other")))
+    book.set_page(1, BookPage.plain("new"))!
+    assert(draft.page(1)!.raw == "1")
+    if let ok = book.set_page(1, BookPage { raw: Tag.Int(5) }) { panic("integer page accepted") }
+    if let ok = book.set_page(0, BookPage.plain("bad")) { panic("page zero") }
+    assert(book.page(1)! == BookPage.plain("new"))
+}
+
+@test
+fn a_finished_book_needs_a_title_an_author_and_a_valid_generation() {
+    var book = WrittenBook {}
+    if let ok(_) = book.content() { panic("no title") }
+    book.title = some(BookText.plain("a"))
+    if let ok(_) = book.content() { panic("no author") }
+    book.author = some(String("Lee"))
+    book.title = some(BookText { raw: "a", filtered: some("z".repeat(33)) })
+    if let ok(_) = book.content() { panic("long alternative title") }
+    book.title = some(BookText.plain("t".repeat(33)))
+    if let ok(_) = book.content() { panic("long title") }
+    book.title = some(BookText.plain("Journal"))
+    let Tag.Compound(original) = book.content()! else panic("no content")
+    assert(not original.contains("generation"))
+    book.author = some("L".repeat(32768))
+    if let ok(_) = book.content() { panic("long author") }
+    book.author = some(String("Lee"))
+    for n in 1..4 {
+        book.generation = n
+        let Tag.Compound(written) = book.content()! else panic("no generation")
+        assert(written["generation"] == Tag.Int(n))
+    }
+    for bad in [-1, 4] {
+        book.generation = bad
+        if let ok(_) = book.content() { panic("invalid generation") }
+    }
+}

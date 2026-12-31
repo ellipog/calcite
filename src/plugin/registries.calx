@@ -28,6 +28,7 @@ import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.abi_v1.{BLOCK_CALLBACK_TICK, GameEventInfo, REGISTRY_MAP_DECORATION_TYPE, STATUS_BUDGET_EXCEEDED, STATUS_UNSUPPORTED}
 import plugin.crafting.{DeclaredRecipes, RecipeReader}
+import plugin.loot_additions.{LootAdditions}
 import plugin.escape.{clipped, escaped}
 import plugin.manifest.{reserved_namespace}
 import plugin.abi_v1.{AbiHandle, HANDLE_REGISTRY_ENTRY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_DENSITY_FUNCTION, REGISTRY_DIMENSION_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_POTION, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, REGISTRY_STRUCTURE, REGISTRY_VILLAGER_PROFESSION, REGISTRY_ATTRIBUTE, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
@@ -45,12 +46,12 @@ import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.log.{Entry as LogEntry}
 import std.bytes.{put_u32_le}
-import world.attributes.{Attributes, attribute_id, attribute_id_str}
+import world.attributes.{Attributes, attribute_id, attribute_id_str, operation_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
-import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_SHARED, BLOCK_STORAGE, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, ENTITY_INTERACT, ITEM_DISPENSE, BLOCK_USE, ITEM_CALLBACK_NAMES}
+import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_SHARED, BLOCK_STORAGE, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, ENTITY_INTERACT, ITEM_DISPENSE, BLOCK_USE, ITEM_CALLBACK_NAMES, ITEM_STORAGE}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
-import world.effects.{SPEED, effect_id}
+import world.effects.{EffectFacts, SPEED, effect_facts, effect_id}
 import world.entity_facts.{FIRE_IMMUNE, TypeFacts, attribute_max, attribute_min, category_names, entity_template as vanilla_entity_template, types as vanilla_types}
 import world.mob.{CHICKEN, COW, CREEPER, DOLPHIN, GHAST, GLOW_SQUID, GUARDIAN, PHANTOM, PIG, SHEEP, SQUID, VEX, WOLF, species_named}
 import world.goals.{TEMPT_CHICKEN, TEMPT_COW, TEMPT_PIG, TEMPT_SHEEP, TEMPT_WOLF_FOOD, tempt_tags}
@@ -366,9 +367,49 @@ pub const MAX_FLUIDS: usize = 29
 /// without one, its own ID's, as `Util.makeDescriptionId` makes a block's.
 pub fn fluid_translation_key(id: String, def: FluidDef) -> String {
     if let key = def.translation_key { return key.copy() }
-    let of = def.block.copy() ?? id.copy()
-    let (space, path) = of.split_once(":") ?? (String("minecraft"), of.copy())
-    return "block.{space}.{path.replace("/", ".")}"
+    return description_key("block", def.block.copy() ?? id.copy())
+}
+
+/// `Util.makeDescriptionId`: the key a client translates for the name of what `id` is, a `block`, an
+/// `item` or an `entity`.
+pub fn description_key(kind: str, id: String) -> String {
+    let (space, path) = id.split_once(":") ?? (String("minecraft"), id.copy())
+    return "{kind}.{space}.{path.replace("/", ".")}"
+}
+
+/// The key a client translates for the block's name, `Block.getDescriptionId`. Vanilla's torches,
+/// signs, heads and banners on a wall go by the name of the one that stands (D3034). Its coral fans
+/// don't, nor does a plugin's block.
+pub fn block_translation_key(id: String) -> String {
+    let key = description_key("block", id)
+    for kind in ["torch", "sign", "hanging_sign", "head", "skull", "banner"] {
+        let end = "wall_{kind}"
+        if key.starts_with("block.minecraft.") and (key.ends_with(".{end}") or key.ends_with("_{end}")) {
+            return "{key[..key.len() - end.len()]}{kind}"
+        }
+    }
+    return key
+}
+
+@test
+fn blocks_on_a_wall_go_by_the_one_that_stands() {
+    for (id, want) in [
+        ("minecraft:stone", "stone"),
+        ("minecraft:torch", "torch"),
+        ("minecraft:wall_torch", "torch"),
+        ("minecraft:soul_wall_torch", "soul_torch"),
+        ("minecraft:oak_wall_sign", "oak_sign"),
+        ("minecraft:pale_oak_wall_hanging_sign", "pale_oak_hanging_sign"),
+        ("minecraft:wither_skeleton_wall_skull", "wither_skeleton_skull"),
+        ("minecraft:player_wall_head", "player_head"),
+        ("minecraft:light_blue_wall_banner", "light_blue_banner"),
+        ("minecraft:tube_coral_wall_fan", "tube_coral_wall_fan"),
+        ("minecraft:cobblestone_wall", "cobblestone_wall"),
+        ("wall_torch", "torch"),
+    ] {
+        assert(block_translation_key(String(id)) == "block.minecraft.{want}", id)
+    }
+    assert(block_translation_key("smith:deco/wall_torch") == "block.smith.deco.wall_torch")
 }
 
 /// What the fluid's `spread` comes to in `FlowingFluid`: how much it drops by in each block.
@@ -422,11 +463,13 @@ pub struct ArgumentDef {
 }
 
 /// A custom mob effect: `category`, `beneficial`, `harmful` or `neutral`; `color`, its particles'
-/// color as `0xRRGGBB`; and `instant`.
+/// color as `0xRRGGBB`; `instant`; and `modifiers`, what it changes while it lasts, each an attribute's
+/// ID, the amount for its first level and the operation.
 pub struct EffectDef {
     pub category: String = "neutral"
     pub color: i32 = 0
     pub instant: bool = false
+    pub modifiers: List<(u32, f64, i32)> = []
 }
 
 /// A custom map decoration type, `MapDecorationType`: `asset_id`, its sprite on the client, its
@@ -830,7 +873,10 @@ pub struct PluginRegistries {
     // Vanilla's block states, which custom blocks' go on from, and how many there are now.
     vanilla_states: u32
     states: u32
+    // Built-in mob effects stay in registry order. Copies of the plugin registries share them.
+    pub builtin_effects: Shared<List<EffectFacts>>? = none
     pub crafting: DeclaredRecipes = DeclaredRecipes()
+    pub loot: LootAdditions = LootAdditions()
     frozen: bool = false
     /// The IDs every connection's client is sent, `remap` for all.
     pub server_remap: RemapTable = RemapTable()
@@ -1243,7 +1289,16 @@ impl PluginRegistries {
             entries.push(List<Entry>())
             by_name.push(Map<String, u32>())
         }
-        return PluginRegistries { bases: b, entries: entries, by_name: by_name, vanilla_states: states, states: states }
+        var out = PluginRegistries { bases: b, entries: entries, by_name: by_name, vanilla_states: states, states: states }
+        out.prepare_effects()
+        return out
+    }
+
+    // A host started without registries gets them later, when the packs are bound.
+    fn prepare_effects(mut self) {
+        if self.builtin_effects == none and self.base(REGISTRY_MOB_EFFECT) > 0 {
+            self.builtin_effects = some(Shared(effect_facts()))
+        }
     }
 
     /// Registries over the server's `registries`, each `Registry` value's vanilla size the size
@@ -1268,11 +1323,12 @@ impl PluginRegistries {
                 }
             }
         }
+        self.prepare_effects()
     }
 
     /// Whether any plugin added an entry.
     pub fn is_empty(self) -> bool {
-        if not self.crafting.entries.is_empty() { return false }
+        if not self.crafting.entries.is_empty() or not self.loot.entries.is_empty() { return false }
         for list in self.entries {
             if not list.is_empty() {
                 return false
@@ -1320,7 +1376,7 @@ impl PluginRegistries {
     /// Whether the plugin numbered `plugin` added any entry, which clients are sent as they
     /// join, so only a restart changes it.
     pub fn owns(self, plugin: u32) -> bool {
-        if self.crafting.owns(plugin) { return true }
+        if self.crafting.owns(plugin) or self.loot.owns(plugin) { return true }
         for list in self.entries {
             for e in list {
                 if e.plugin == plugin { return true }
@@ -1340,7 +1396,7 @@ impl PluginRegistries {
     }
 
     pub fn reload_matches(mut self, plugin: u32) -> bool {
-        if not self.crafting.complete(plugin) { return false }
+        if not self.crafting.complete(plugin) or not self.loot.complete(plugin) { return false }
         var retire = List<usize>()
         for list in self.entries {
             let seen = self.reload_entries else return false
@@ -1380,6 +1436,7 @@ impl PluginRegistries {
             }
         }
         self.crafting.finish()
+        self.loot.finish()
         self.reload_entries = none
         self.reload_states.clear()
         self.reload_counts.clear()
@@ -1792,6 +1849,16 @@ impl PluginRegistries {
         let key = if name.find(":") == none { "minecraft:{name}" } else { name.copy() }
         let index = self.by_name[usize(registry)].get(key) else return none
         return some(self.bases[usize(registry)] + index)
+    }
+
+    /// Only the fields of a registered effect. Its original definition may contain unrelated data.
+    pub fn declared_effect(self, id: u32) -> (String, EffectDef)? {
+        let base = self.base(REGISTRY_MOB_EFFECT)
+        if id < base { return none }
+        let at = usize(id - base)
+        if at >= self.entries[usize(REGISTRY_MOB_EFFECT)].len() { return none }
+        let Def.Effect(value) = self.entries[usize(REGISTRY_MOB_EFFECT)][at].def else return none
+        return some((self.entries[usize(REGISTRY_MOB_EFFECT)][at].name.copy(), value.copy()))
     }
 
     /// The custom entry with the runtime ID `id` in the registry, or none for a vanilla ID or
@@ -2620,7 +2687,7 @@ fn typed_bytes(def: Def) -> usize {
 /// The keys `read_def` reads in an item's definition. The SDK's `@item` takes exactly these as
 /// fields. test.plugin_sdk_content checks both that list and `read_def`'s item branch against it,
 /// so a key read here and missing there fails that test.
-pub const ITEM_KEYS: [str; 13] = ["max_stack", "components", "block", "base", "creative", "use_duration", "crafting_remainder", "can_fit_inside_container", "swings", "breaks_blocks", "callbacks", "reloadable", "retired"]
+pub const ITEM_KEYS: [str; 14] = ["max_stack", "components", "block", "base", "creative", "use_duration", "crafting_remainder", "can_fit_inside_container", "swings", "breaks_blocks", "callbacks", "storage", "reloadable", "retired"]
 
 /// The keys `read_def` reads in a fluid's definition. The SDK's `@fluid` takes exactly these as
 /// fields, checked against it as `ITEM_KEYS` is.
@@ -2768,6 +2835,7 @@ fn read_def(registry: u32, tag: Tag, modded: bool, game_event_profiles: bool) ->
         i.swings = try bool_or(m, "swings", true)
         i.breaks_blocks = try bool_or(m, "breaks_blocks", true)
         i.callbacks = try flags_of(m, "callbacks", ITEM_CALLBACK_NAMES[..])
+        if try bool_or(m, "storage", false) { i.callbacks |= ITEM_STORAGE }
         if let Tag.Compound(components) = i.components {
             if i.reloadable and i.max_stack > 1 and components.contains("minecraft:max_damage") {
                 fail "a damageable item needs max_stack 1"
@@ -2957,6 +3025,21 @@ fn read_def(registry: u32, tag: Tag, modded: bool, game_event_profiles: bool) ->
         }
         ef.color = try int_or(m, "color", ef.color)
         ef.instant = try bool_or(m, "instant", ef.instant)
+        if m.contains("modifiers") {
+            let Tag.List(rows) = m["modifiers"] else fail "modifiers isn't a list"
+            for row in rows {
+                let Tag.Compound(change) = row else fail "a modifier isn't a compound"
+                let named = try str_or(change, "attribute", String())
+                let changed = attribute_id(named.copy()) else fail "there's no attribute {named}"
+                if ef.modifiers.any(|had| had.0 == changed) { fail "two modifiers change {named}" }
+                let amount = if change.contains("amount") { change["amount"].number_double() } else { none }
+                let by = amount else fail "amount isn't a number"
+                if not by.is_finite() { fail "amount isn't finite" }
+                let operation = operation_id_str(try str_or(change, "operation", String("add_value")))
+                if operation < 0 { fail "operation isn't add_value, add_multiplied_base or add_multiplied_total" }
+                ef.modifiers.push((changed, by, operation))
+            }
+        }
         return Def.Effect(ef)
     } else if registry == REGISTRY_MAP_DECORATION_TYPE {
         var d = DecorationDef()

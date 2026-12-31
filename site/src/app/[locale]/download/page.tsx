@@ -3,11 +3,13 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { DownloadSections } from '@/components/site/download-sections';
 import { ToolLinks } from '@/components/site/tools/tool-page';
+import { ForumLink } from '@/components/store/forum-visibility';
 import { Disclosure } from '@/components/ui/feedback';
 import { DATA } from '@/lib/data';
 import { DEFAULT_RELEASE_LINE } from '@/lib/downloads';
 import { t } from '@/lib/i18n/client-en';
 import { INTL_LOCALE, isLocale, localePath } from '@/lib/i18n/config';
+import { getForumDict } from '@/lib/i18n/forum';
 import { getServerDict } from '@/lib/i18n/server';
 import { getVersionsDict } from '@/lib/i18n/versions';
 import { JsonLd, trail } from '@/lib/ld';
@@ -52,6 +54,7 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 					<Link href={lp('/docs/start')} className="link">
 						{dl.gettingStarted}
 					</Link>
+					<ForumLink locale={locale} area="release">{getForumDict(locale).releaseLink}</ForumLink>
 					{pages?.versions.map(({ version }) => (
 						<Link key={version} href={lp(versionPath(version))} className="link">
 							{t(getVersionsDict(locale).title, { version })}

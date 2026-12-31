@@ -72,6 +72,19 @@ Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros a
 | `dimension <dimension> [<player>]` | Leva um jogador para outra dimensão, para testes |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Mostra ou troca o idioma dos comandos e avisos do Calcite (no console, muda também a interface do console e os logs do Calcite) |
 
+## No chat {#in-chat}
+
+Quando um jogador usa um dos comandos do Calcite, a resposta aparece ao lado de uma borda colorida, então fica claro onde ela começa e termina. A cor mostra como foi:
+
+| Borda | Significado | Exemplo |
+| --- | --- | --- |
+| Azul | Uma resposta, uma configuração que você mudou ou algo que começou | `tps`, `flyspeed` ou uma página da loja de plugins |
+| Verde | Está feito, ou não havia mais nada a fazer | Um backup foi salvo, ou você já tem a build mais recente |
+| Amarelo | Está esperando você, ou saiu diferente do que você pediu | Uma build nova ou um plugin que espera uma reinicialização |
+| Vermelho | Não foi feito, e por quê | Um download que falhou |
+
+Enquanto o servidor verifica ou baixa algo, ele avisa acima da hotbar. Quando começa a baixar uma build nova ou a fazer um backup, ele avisa no chat também. Passe o mouse sobre o nome de um plugin ou um texto cortado para ver o resto, e clique nas palavras entre colchetes, como `[Instalar]`, para continuar. O console, o RCON e os blocos de comando recebem as mesmas respostas como texto simples.
+
 ## Logs {#logs}
 
 Cada linha vai para o console e para `logs/latest.log`, no padrão da Mojang, `[12:04:31] [Server thread/INFO]: ...`, e o arquivo é rotacionado como o do vanilla: ao iniciar e na primeira linha de cada dia, para `logs/<day>-<N>.log.gz`, com no máximo sete por dia. O arquivo é escrito, rotacionado e comprimido fora da thread do servidor, então um disco lento nunca segura um tick.

@@ -68,6 +68,13 @@ impl RandomSource for RecordedRandom {
     }
 }
 
+// Most entities never record a draw. Allocate this only when a tape needs it.
+struct TapeMeta {
+    name: String = String()
+    lines: String = String()
+    site: String = String()
+}
+
 /// A `LegacyRandom`, `LegacyRandomSource`, whose every value comes through its own `next`, so
 /// each can be written down. While it's taping, each `next` adds a line to `lines`: the level's
 /// name, the game time it's set to, the bits drawn and the value, as the agent's tape has them,
@@ -80,15 +87,10 @@ impl RandomSource for RecordedRandom {
 pub struct TapedRandom {
     random: LegacyRandom
     gaussian: f64 = 0.0
+    pub time: i64 = 0
     has_gaussian: bool = false
     on: bool = false
-    name: String = String()
-    /// The game time the lines it writes are at, which the level sets as its tick moves it on.
-    pub time: i64 = 0
-    lines: String = String()
-    /// The part of the tick what it draws is drawn in, written after each line's value where it's
-    /// set, as the server moves through its tick (CAL-329).
-    pub site: String = String()
+    meta: Box<TapeMeta>? = none
 }
 
 impl TapedRandom {
@@ -96,20 +98,40 @@ impl TapedRandom {
         return TapedRandom { random: LegacyRandom.new(seed) }
     }
 
+    pub fn set_site(mut self, site: own String) {
+        if let m = mut self.meta {
+            m.value.site = site
+        } else if not site.is_empty() {
+            self.meta = some(Box(TapeMeta { site: site }))
+        }
+    }
+
     /// From now on, each value it draws is a line on the tape, starting with `name`.
     pub fn tape(mut self, name: own String) {
         self.on = true
-        self.name = name
+        if let m = mut self.meta {
+            m.value.name = name
+        } else {
+            self.meta = some(Box(TapeMeta { name: name }))
+        }
     }
 
     /// One drawing on from `lent`, taping as it was, with no lines of its own yet (CAL-368).
     pub fn from_lent(lent: own Lent) -> TapedRandom {
-        return TapedRandom { random: LegacyRandom.from_raw(lent.seed), gaussian: lent.gaussian, has_gaussian: lent.has_gaussian, on: lent.on, name: lent.name.copy(), time: lent.time, site: lent.site.copy() }
+        let m: Box<TapeMeta>? = if lent.on or not lent.name.is_empty() or not lent.site.is_empty() {
+            some(Box(TapeMeta { name: lent.name.copy(), site: lent.site.copy() }))
+        } else {
+            none
+        }
+        return TapedRandom { random: LegacyRandom.from_raw(lent.seed), gaussian: lent.gaussian, time: lent.time, has_gaussian: lent.has_gaussian, on: lent.on, meta: m }
     }
 
     /// Its state and the lines it's drawn, to give back to the one it was lent from.
     pub fn given_back(self) -> Lent {
-        return Lent { seed: self.random.raw_seed(), gaussian: self.gaussian, has_gaussian: self.has_gaussian, on: self.on, name: self.name.copy(), time: self.time, site: self.site.copy(), lines: self.lines.copy() }
+        if let m = self.meta {
+            return Lent { seed: self.random.raw_seed(), gaussian: self.gaussian, has_gaussian: self.has_gaussian, on: self.on, name: m.value.name.copy(), time: self.time, site: m.value.site.copy(), lines: m.value.lines.copy() }
+        }
+        return Lent { seed: self.random.raw_seed(), gaussian: self.gaussian, has_gaussian: self.has_gaussian, on: self.on, name: String(), time: self.time, site: String(), lines: String() }
     }
 
     /// Whether it's taping.
@@ -147,30 +169,47 @@ impl TapedRandom {
     // An owner keeps its own seed and Gaussian cache. Only the recorder
     // travels with the level, in the order the scheduler publishes turns.
     pub fn record_like(mut self, level: TapedRandom) {
-        self.time = level.time
         self.on = level.on
-        if self.on {
-            self.name = level.name.copy()
-            self.site = level.site.copy()
+        self.time = level.time
+        if level.on {
+            if let lm = level.meta {
+                if let sm = mut self.meta {
+                    sm.value.name = lm.value.name.copy()
+                    sm.value.site = lm.value.site.copy()
+                } else {
+                    self.meta = some(Box(TapeMeta { name: lm.value.name.copy(), site: lm.value.site.copy() }))
+                }
+            }
         }
     }
 
     pub fn collect_lines(mut self, owner: mut TapedRandom) {
         if owner.on {
-            self.lines.push_str(owner.lines)
-            owner.lines.clear()
+            if let om = mut owner.meta {
+                if let sm = mut self.meta {
+                    sm.value.lines.push_str(om.value.lines)
+                } else {
+                    self.meta = some(Box(TapeMeta { lines: om.value.lines.copy() }))
+                }
+                om.value.lines.clear()
+            }
         }
     }
 
     /// The tape's lines since this was last asked.
     pub fn take_lines(mut self) -> String {
-        let out = self.lines.copy()
-        self.lines.clear()
-        return out
+        if let m = mut self.meta {
+            let out = m.value.lines.copy()
+            m.value.lines.clear()
+            return out
+        }
+        return String()
     }
     fn record_next(mut self, bits: i32, value: i32) {
-        let line = if self.site.is_empty() { "{self.name} {self.time} {bits} {value}\n" } else { "{self.name} {self.time} {bits} {value} {self.site}\n" }
-        self.lines.push_str(line)
+        if let m = mut self.meta {
+            let line = if m.value.site.is_empty() { "{m.value.name} {self.time} {bits} {value}\n" } else { "{m.value.name} {self.time} {bits} {value} {m.value.site}\n" }
+            m.value.lines.push_str(line)
+        }
     }
 }
 
@@ -200,7 +239,13 @@ impl RandomSource for TapedRandom {
         self.random = LegacyRandom.from_raw(lent.seed)
         self.gaussian = lent.gaussian
         self.has_gaussian = lent.has_gaussian
-        self.lines.push_str(lent.lines)
+        if not lent.lines.is_empty() {
+            if let m = mut self.meta {
+                m.value.lines.push_str(lent.lines)
+            } else {
+                self.meta = some(Box(TapeMeta { lines: lent.lines }))
+            }
+        }
     }
 
     fn set_seed(mut self, seed: i64) {

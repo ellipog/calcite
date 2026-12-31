@@ -24,6 +24,7 @@ test('a text is in the language it has the characters or the common words of, an
 		['sv', 'Lägg till hem på din server och kom tillbaka till dem med ett kommando.'],
 		['de', 'Füge deinem Server Häuser hinzu und kehre mit einem Befehl zu ihnen zurück.'],
 		['pl', 'Dodaj domy na swój serwer i wracaj do nich za pomocą polecenia, gdy się zgubisz.'],
+		['ru', 'Создайте дом на сервере и вернитесь в него одной командой.'],
 		['en', 'Shows its menus in English and 中文.'],
 		['en', 'Homes, warps, kits'],
 		['en', ''],
@@ -86,6 +87,25 @@ test('commands and settings stay usable in summaries, descriptions and release n
 	}
 });
 
+test('option lists and switch values survive translation of FancyHolograms release notes', async () => {
+	const notes = '0.1.9 textshadow、seethrough、visible 支持 toggle 原地反转，新增 toggle、on、off 补全。';
+	const release = chinese();
+	const page = projectOf([{ ...release, entry: { ...release.entry, notes } }], 'nb');
+	assert.deepEqual(pageSources(page, 'nb'), { all: ['en', 'zh'], notes: ['zh'] });
+	const upper: Translate = async (t) => t.toUpperCase().replaceAll('支持', 'supports');
+	const commas: Translate = async (t) => t.toUpperCase().replaceAll('、', ', ');
+	assert.equal(await translateText(notes, 'zh', '', commas), notes.replaceAll('、', ', '));
+	const lost: Translate = async (t, from) => upper(t.replace(/\{\d+\}/g, ''), from);
+	for (const translate of [upper, lost]) {
+		const result = await translateProject(page, 'nb', translate);
+		assert.equal(result.releases[0].notes, notes.replace('支持', 'supports'));
+		const choices = '补全 help、list、create、remove/delete/del、copy 以及 text/item/block。';
+		assert.equal(await translateText(choices, 'zh', '', translate), choices);
+		assert.equal(await translateText('オプションは on、off、toggle です。', 'ja', '', translate), 'オプションは on、off、toggle です。');
+		assert.equal(await translateText('Use /home on Bedrock to toggle it on or off.', 'en', '', translate), 'USE /home ON Bedrock TO TOGGLE IT ON OR OFF.');
+	}
+});
+
 test('a plugin can name another plugin in its summary, notes and setup instructions', async () => {
 	const summary = 'Install with Bedrock Bridge and Refract.';
 	const notes = 'Run with --location, --world and @none.';
@@ -144,7 +164,7 @@ test('a page translates only what is in another language, and search finds both 
 	const release = chinese();
 	const noted = { ...release, entry: { ...release.entry, notes: '修复错误。' } };
 	const nb = projectOf([noted], 'nb');
-	assert.deepEqual(pageSources(nb, 'nb'), ['en', 'zh']);
+	assert.deepEqual(pageSources(nb, 'nb'), { all: ['en', 'zh'], notes: ['zh'] });
 	assert.deepEqual(summarySources([nb]), ['en']);
 	const shown = await translateProject(nb, 'nb', async (t, from) => `${from}:${t}`);
 	assert.equal(shown.listing.directory.summary, 'en:Adds holograms.');
@@ -154,10 +174,10 @@ test('a page translates only what is in another language, and search finds both 
 	for (const query of ['svevende', 'holograms']) assert.equal(rank([found], query, 'auto', () => []).length, 1, query);
 
 	const numbered = projectOf([{ ...release, entry: { ...release.entry, notes: '1.2.3' }, translations: { nb: { summary: 'Hologrammer.' } } }], 'nb');
-	assert.deepEqual(pageSources(numbered, 'nb'), [], 'nothing to offer');
+	assert.deepEqual(pageSources(numbered, 'nb'), { all: [], notes: [] }, 'nothing to offer');
 
 	const zh = projectOf([noted], 'zh');
-	assert.deepEqual(pageSources(zh, 'zh'), []);
+	assert.deepEqual(pageSources(zh, 'zh'), { all: [], notes: [] });
 	assert.equal(await translateSummary(zh, turned), zh);
 });
 
@@ -259,6 +279,9 @@ test('the browser downloads a language after a click, and then translates each t
 			const { create } = api;
 			has = 'downloadable';
 			await look('zh', 'nb');
+			const options = '命令 help、list、remove/delete/del';
+			const lost: Translate = async (t, from) => (await translateTo('nb')(t, from)).replace(/\{\d+\}/g, '');
+			assert.equal(await translateText(options, 'zh', '', translateTo('nb')), options, 'the original keeps its separators');
 			const m = new EventTarget();
 			let signal: AbortSignal | undefined;
 			api.create = (o) => ((signal = o.signal), o.monitor(m), new Promise(() => {}));
@@ -275,6 +298,7 @@ test('the browser downloads a language after a click, and then translates each t
 			api.create = create;
 			await start('zh', 'nb');
 			assert.deepEqual(stateOf('zh', 'nb'), { is: 'ready' }, 'a second click works');
+			assert.equal(await translateText(options, 'zh', '', lost), 'no:命令 help, list, remove/delete/del', 'even when the browser drops the markers');
 			assert.equal(due, undefined, 'nothing is left waiting');
 		} finally {
 			globalThis.setTimeout = later;

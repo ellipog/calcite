@@ -428,3 +428,141 @@ int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, siz
 | `state` | `u32` | 运行时方块状态 ID。 |
 
 结果： `bytes`. 未命名的 NBT 复合标签，包含 `type`（带命名空间的字符串）、`max_tickets`（Int，该类型的容量）和 `valid_range`（Int，生物到达该点所需接近的距离，单位为方块）。以后的版本可能会增加键，以及你不认识的类型。
+
+## chunk_structure_starts
+
+按保存顺序复制完全加载的区块自身索引中的结构起点。跳过没有部件包围盒的起点，不沿引用查找，也不加载区块。区块不再完全加载时返回 `not_found`，超过 65536 字节时返回 `budget_exceeded`，不返回部分结果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | 通过 `chunk_at` 或当前 `chunk_load` 事件取得的本区域区块。 |
+
+结果： `bytes`. 区块的 X 和 Z 坐标以小端序的 `i32` 存储，随后是结构起点记录，直至数据末尾。每个起点和每个部件都以 `u32` 类型的有效载荷长度开头，长度不含长度字段本身。每个起点依次包含 UTF-8 编码的 ID 长度（`u32`）、引用计数（`i32`）、部件数量（`u32`）、ID 和按保存顺序排列的部件。每个部件依次包含 UTF-8 编码的类型名称长度（`u32`）、包含边界的 `BlockBox` 和类型名称。类型未知时名称为空。跳过每条记录末尾的剩余字节。
+
+## block_conditions
+
+读取已完整加载的区块，不会加载或生成地形。超出建筑高度范围时返回 `bad_argument`，缺少方块、生物群系或气候数据时返回 `not_found`，超出调用方所在区域时返回 `out_of_region`。如果服务器调用能看到待生效的方块写入，则返回 `conflict`。权限判定和 `mob_ai` 调用会收到 `wrong_phase`，无法访问世界的调用会收到 `unsupported`。世界句柄无效时返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 要读取的世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 方块在该世界中的位置。 |
+
+结果： [`layout:BlockConditions`](types.md#blockconditions). 此方块的状态与环境。
+
+## block_traits
+
+`block_info` 没有给出的方块状态信息：声音、各面还能支撑什么，以及方块对活塞的要求。不读取任何世界。声音由服务器启动时加载的数据包决定。数字不是方块状态时返回 `bad_argument`；在 `block_info` 不可用的阶段或数据包读取之前返回 `wrong_phase`。各面的支撑判定只考虑形状。`unstable_bottom_center` 等放置规则仍然适用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 604 | 1.176 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | `u32` | 运行时方块状态 ID。 |
+
+结果： `bytes`. 无名称的 NBT 复合标签。`push` 是方块对活塞的要求：`push_pull`、`push`、`popped`、`immoveable` 或 `ignore_entity`。`BlockInfo.push` 是活塞随后的实际作用。如果方块能遮挡相邻方块的面，`occludes`（Byte）为 1。`center` 和 `rigid`（Int）分别标出能支撑灯笼和铁轨的面，每面一位，编号与 `BlockInfo.sturdy` 相同。`sounds` 是它的声音组，写法与数据包中相同。`sound_set` 是该组的键，游戏的静音组没有此项。以后的版本可能会增加键和未知的反应。
+
+## block_shape_at
+
+方块状态的形状在某位置的各个框，不针对特定实体。花和竹子会偏离中心，潜影盒的开启程度与该处的潜影盒相同，移动中的活塞位于其方块实体所示的位置。无论该处是什么方块，都可以试用任何状态。从不加载区块。状态、种类或高度不存在时返回 `bad_argument`，区块未完全加载或正在卸载时返回 `not_found`，超出调用方所在区域时返回 `out_of_region`，在权限判定或 `mob_ai` 调用中返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 605 | 1.176 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 该世界中的位置。 |
+| `state` | `u32` | 运行时方块状态 ID，例如 `block_get` 返回的 ID。 |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | 哪种形状。 |
+
+结果： `bytes`. 与 `block_shape` 格式相同的框，以方块为单位，从方块的最小角算起。形状为空时不返回任何内容。
+
+## block_ray
+
+线段与某一位置的方块相交的情况，不管它还经过哪里。中间的方块不会阻挡它。如果同时命中方块及其流体，则两者都返回，较近的在前，距离相同时方块在前。从不加载区块。点或高度在世界之外时返回 `bad_argument`，本次服务器调用在该处的方块更改尚未生效时返回 `conflict`，其他错误与 `block_shape_at` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 606 | 1.176 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 要检查的那个方块。 |
+| `from` | [`layout:Vec3`](types.md#vec3) | 线段的起点。 |
+| `to` | [`layout:Vec3`](types.md#vec3) | 线段的终点。 |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | 使用方块的哪种形状。 |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | 计入哪些流体。 |
+
+结果： [`layouts:LiveRayHit`](types.md#liverayhit). 每次相交对应一个 `LiveRayHit`。没有命中或线段没有长度时返回空列表。
+
+## block_signals
+
+某位置的红石信号。红石粉的指向取决于周围的方块，因此 3 格内的所有区块都必须完全加载且不在卸载中，在区域调用中还必须属于该区域，否则返回 `not_found` 或 `out_of_region`，绝不猜测。同一次调用中尚未生效的更改还不算在内。如果插件的 `block_rules` 决定此方块或 2 格以内某个方块的能量，则返回 `conflict`；服务器不了解某个方块的信号时返回 `unsupported`；高度在世界之外时返回 `bad_argument`；在权限判定或 `mob_ai` 调用中返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 607 | 1.176 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 该世界中的位置。 |
+
+结果： [`layout:BlockSignals`](types.md#blocksignals). 六个面上的信号。
+
+## block_check
+
+方块状态能否留在某位置，以及是否会使那里的实体窒息。不放置任何方块。1 格内的所有区块都必须完全加载，在区域调用中还必须属于该区域。同一次调用中尚未生效的更改还不算在内。服务器不了解某个方块的规则时返回 `unsupported`，其他错误与 `block_shape_at` 相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 608 | 1.176 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 该世界中的位置。 |
+| `state` | `u32` | 要试用的方块状态的运行时 ID。 |
+
+结果： `u32`. `BlockCheck` 的位。

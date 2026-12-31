@@ -22,7 +22,7 @@ Mit `/plugin` installierst du Plugins aus dem [Plugin-Store](https://calcitemc.c
 | `/plugin rollback` | Zeigt, was passiert, wenn du die letzte Änderung rückgängig machst. Mit `/plugin rollback confirm` führst du den Rollback aus |
 | `/plugin reload <id>`, `/plugin reload all` | Lädt die Datei eines Plugins im laufenden Betrieb neu ([Plugins neu laden](../plugins/reloading.md)) |
 
-Klicke im Chat auf den Namen eines Plugins aus dem Store, um seine Seite zu öffnen. Mit den Schaltflächen dahinter gehst du zum nächsten Schritt. Würde eine Aktion den Server verändern, fügt die Schaltfläche den Befehl nur ins Eingabefeld ein. Erst wenn du ihn abschickst, wird er ausgeführt.
+Klicke im Chat auf den Namen eines Plugins, um mehr darüber zu lesen. Der Titel dieser Antwort öffnet seine Seite im Store. Mit der Schaltfläche rechts gehst du zum nächsten Schritt. Würde eine Aktion den Server verändern, fügt die Schaltfläche den Befehl nur ins Eingabefeld ein. Erst wenn du ihn abschickst, wird er ausgeführt.
 
 Bei Befehlen über RCON stehen die Antworten im Serverlog. Nur mit `restart-into-from-rcon=true` kannst du über RCON Plugins installieren, aktualisieren oder entfernen und Änderungen rückgängig machen.
 

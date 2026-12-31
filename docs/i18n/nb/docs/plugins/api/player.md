@@ -1575,3 +1575,120 @@ int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uin
 | `server` | `str` | Serverens ID i `network.toml`. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_menu_view
+
+Leser den gjeldende menyen i et område- eller serverkall med tilgang til inventaret. Gir `wrong_phase` mens en skapning har tur, mens et klikk eller en oppskrift legger menyen til side, når nødvendige entiteter er utilgjengelige, eller når en tjeneste, en tilbyder eller `mob_ai` leser en sporet visning. Gir `denied` for en skjerm uten sporing eller fra et annet programtillegg, `conflict` for en ugyldig beholder eller en som har fått en `LootTable`, `unsupported` for en skjerm fra en aktiv instans og `budget_exceeded` over 1 MiB.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i dette området. |
+
+Resultat: `bytes`. En navnløs NBT-forbindelse. Den valgfrie stabelen `carried` følger med `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Feltet `contents` bruker desimale indekser og utelater tomme plasser. Ekstrafeltene avhenger av menyen. Les den med `MenuView.read`. Ekstrafeltene danner én av disse gruppene (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` er en meny-ID, `mount` for et ridedyr eller `inventory` for spillerens eget håndverksfelt. En automatisk arbeidsbenk har ni inndataplasser her og ingen resultatplass. Senere versjoner kan legge til felt.
+
+## player_sound_with
+
+Som `player_sound` med valgfrie innstillinger. Pakken inneholder den faste rekkevidden. Serveren sender den til spilleren uansett avstand.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `sound` | `str` | ID-en til lyden, for eksempel `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Glidebryteren den spilles under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Hvor i verdenen til spilleren. |
+| `volume` | `f32` | Volum, 1 for normalt. |
+| `pitch` | `f32` | Tonehøyde, 1 for normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Valgfrie innstillinger for lydvariant, koding og rekkevidde. Sett ubrukte felt til null. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_sky
+
+Les tiden og været som er angitt for én spiller, med ventende endringer fra dette kallet. Spillerens egen tid gjelder bare standardklokken. En spiller i en annen region gir `out_of_region`. Senere versjoner kan legge til flere verdier for `mode` og `weather`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: `bytes`. En NBT-sammensetning med `mode` og `ticks` fra `player_set_time`, `weather` fra `player_set_weather` (heltall) og `has_weather` (byte). Hvis det finnes en standardklokke, inneholder `clock` feltene `name`, `ticks`, `fraction` og `rate` slik serveren ville sendt dem.
+
+## player_profile_by_name
+
+Legger et profiloppslag etter kontonavn i kø. Abonner først på `player_profile_result`. Leverandører, tjenestebehandlere, kommandoforslag og live-instanser kan ikke legge oppslag i kø. Det samme gjelder i `server_stopping` og ved utlasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Én til seksten ASCII-bokstaver, sifre eller understreker. Et navneoppslag kan lese en gyldig kobling til en UUID. Det oppretter ingen frakoblede identiteter og endrer verken lagrede brukere eller rekkefølgen etter siste bruk. |
+| `cache_only` | `bool` | Sjekk bare mellomlageret. Ikke start en nettverksforespørsel. |
+
+Resultat: `i64`. Det positive nummeret som oppslaget ga tilbake.
+
+## player_profile_by_uuid
+
+Legger et profiloppslag etter UUID i kø. Abonner først på `player_profile_result`. Leverandører, tjenestebehandlere, kommandoforslag og live-instanser kan ikke legge oppslag i kø. Det samme gjelder i `server_stopping` og ved utlasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Kontoens UUID. |
+| `cache_only` | `bool` | Sjekk bare mellomlageret. Ikke start en nettverksforespørsel. |
+
+Resultat: `i64`. Det positive nummeret som oppslaget ga tilbake.
+
+## player_advancement
+
+Leser hvor langt spilleren er kommet i en advancement akkurat nå. I et live-kall teller det kallet selv nettopp har gitt eller tatt tilbake, med. Returnerer `bad_argument` ved ugyldig ID, `not_found` ved ukjent advancement, `budget_exceeded` over 1 MiB og `unsupported` i et kall som ikke når spillerens tilkobling.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.171 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `id` | `str` | ID for advancementen. Standard navnerom er `minecraft`. |
+
+Resultat: `bytes`. En sammensatt NBT-tagg uten navn med strengen `id`, byteflagget `done` og listen `criteria`. Hvert kriterium er en sammensatt tagg med strengen `name` og, hvis spilleren har det, long-verdien `obtained` i millisekunder siden 1970 UTC. Spillet lagrer hele sekunder, så millisekundene er borte når framgangen er lastet inn på nytt. Senere versjoner kan legge til felt.

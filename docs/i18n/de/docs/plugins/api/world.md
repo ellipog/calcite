@@ -776,3 +776,185 @@ int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* ou
 | `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
 
 Ergebnis: `bytes`. Eine NBT-Liste mit den IDs der Funktionen als Zeichenketten. Die Reihenfolge kann sich ändern.
+
+## world_void_damage
+
+Liest die Regel einschließlich der in diesem Aufruf vorgemerkten Änderungen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+
+Ergebnis: [`layout:WorldVoid`](types.md#worldvoid). Schaden durch die Leere für Lebewesen in einer geladenen Welt.
+
+## world_set_void_damage
+
+Merkt die Regel für die Tick-Grenze vor. Sie gilt bis zum Entladen der Welt. Negativer Schaden und nicht endliche Werte führen zu `bad_argument`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+| `enabled` | `bool` | Ob die Leere Schaden verursacht. |
+| `amount` | `f32` | Schaden pro Treffer vor den üblichen Schadensregeln. Bei null entfällt der Treffer. |
+| `offset` | `f64` | Höhe relativ zur unteren Baugrenze. Negative Werte legen die Grenze für den Schaden darunter. Der Standardwert ist -64. Schaden entsteht erst unterhalb dieser Schwelle. |
+
+Gibt bei Erfolg 0 zurück.
+
+## world_sound_with
+
+Wie `world_sound` mit optionalen Einstellungen. Eine feste Reichweite oder die, mit der ein Plugin den Sound registriert hat, ersetzt den von der Lautstärke abhängigen Radius. Nur Spieler innerhalb des Radius, ohne den Rand, erhalten den Sound. Der Client blendet ihn weiterhin je nach Lautstärke aus.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt dieser Region. |
+| `sound` | `str` | Die Sound-ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Der zugehörige Lautstärkeregler. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Die Position. |
+| `volume` | `f32` | Lautstärke, 1 für normale Lautstärke. Werte über 1 erhöhen die Reichweite. |
+| `pitch` | `f32` | Tonhöhe, 1 für die normale Tonhöhe. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optionale Einstellungen für Klangvariante, Kodierung und Hörweite. Ungenutzte Felder auf null setzen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## world_clock
+
+Liest eine laufende oder angehaltene Uhr dieser Welt einschließlich der in diesem Aufruf vorgemerkten Zeitänderungen. Ein ungültiger Schlüssel ergibt `bad_argument`, ein unbekannter `not_found`. `paused` ist die Pause der Uhr selbst und bleibt falsch, während `/tick freeze` die Uhren anhält. Eine entfernte Welt ergibt `stale_handle`, eine noch öffnende `pending`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `name` | `str` | Ein Schlüssel aus `world_clock` oder eine leere Zeichenfolge für die Standarduhr. |
+
+Ergebnis: `bytes`. Ein NBT-Verbund mit `name` (Zeichenfolge), `ticks` (Long), `fraction` und der eingestellten `rate` (Float) sowie den Byte-Flags `paused`, `advance_time`, `is_default` und `own_clocks`. Leer, wenn keine Uhr angegeben wurde und die Welt keine Standarduhr hat.
+
+## terrain_request_batch
+
+Fordert vorübergehende Ladetickets für alle Chunks oder keinen an. Dabei kann Gelände entstehen. Abonniere zuerst `terrain_result`. Das Ticketlimit gilt gemeinsam mit `terrain_request`. Das Limit gilt für den ganzen Server. Ein bereiter Chunk bleibt geladen, bis das Ergebnis zugestellt ist. Lädt das Plugin neu, entfällt das Ergebnis.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Zielwelt. |
+| `chunks` | `bytes` | Ein bis sechzehn Paare von Chunk-Koordinaten. Jeweils X und dann Z als `i32` in Little-Endian-Reihenfolge von -1875000 bis 1874999. |
+| `flags` | `u32` | 0. Andere Bits ergeben `bad_argument`. |
+
+Ergebnis: `i64`. Eine positive Nummer für diese Anfrage. Das zugehörige `terrain_result` enthält sie ebenfalls.
+
+## region_owns_chunks
+
+Prüft, ob der aktuelle Aufruf für ein Rechteck von Chunks einschließlich beider Ecken zuständig ist. Die Grenzen müssen geordnet sein, in vorzeichenbehaftete 32-Bit-Blockkoordinaten passen und dürfen höchstens 1.024 Chunks umfassen. Lädt und reserviert keine Chunks.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `min_x` | `i32` | Kleinste X-Koordinate der Chunks. |
+| `min_z` | `i32` | Kleinste Z-Koordinate der Chunks. |
+| `max_x` | `i32` | Größte X-Koordinate der Chunks. |
+| `max_z` | `i32` | Größte Z-Koordinate der Chunks. |
+
+Ergebnis: `bool`. Wahr im Serverbereich oder wenn alle Chunks zur Region gehören, auch vorübergehend zugewiesene. Falsch bei globalen und Live-Aufrufen.
+
+## world_drop_item
+
+Reiht den übergebenen Stapel als Gegenstandsentität ein, ohne ein Inventar zu ändern. Vor der Reservierung einer ID prüft der Server die Bindungen des Stapels und seines Inhalts sowie die Speicherbarkeit des Stapels. Für Geltungsbereich, Schutz und Abbruch gelten die Regeln von `entity_spawn`. Es werden keine Ereignisse für das Wegwerfen durch Spieler ausgelöst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Die Position in der Region des Aufrufers. |
+| `stack` | `bytes` | Ein nicht leerer Stapel als NBT, höchstens 262144 Byte. |
+| `settings` | `bytes` | Ein optionaler NBT-Verbund mit höchstens 1024 Byte. `Health`, `Age` und `PickupDelay` sind kurze Ganzzahlen, `Owner` und `Thrower` sind UUIDs. Die Wartezeit vor dem Aufheben beträgt standardmäßig zehn Ticks. |
+
+Ergebnis: [`handle:entity`](README.md#handles). Die reservierte Entität. Wird das Erzeugen später abgelehnt, kann das Handle ungültig werden.
+
+## world_set_biome_remap
+
+Zeigt Spielern in der gewählten Welt andere Biome, indem Biom-IDs nur in den Paketen ersetzt werden. Die Tabelle gilt ab der Tick-Barriere und wird mit `chunks_biomes` an Spieler gesendet, die dort Chunks haben. Alle Paare gelten gleichzeitig, sodass sich zwei Biome vertauschen lassen. Steht eine `from_id` mehrmals darin, zählt die letzte. Eine Welt hat nur eine Tabelle: Eine neue ersetzt die alte, auch die eines anderen Plugins, das davon nichts erfährt und dessen Tabelle nicht zurückkommt. Gespeicherte Chunks ändern sich nie, und die Tabelle verschwindet, wenn ihr Plugin entladen oder deaktiviert wird. Ein leerer Puffer oder einer, der nichts ändert, löscht die Tabelle dieses Plugins. Jede Änderung sendet jedem Spieler dort die Biome aller seiner Chunks, also nicht in jedem Tick ändern. Chunks, die mehr als 33 Chunks vom Spieler entfernt sind, können ihre bisherigen Biome behalten, bis sie erneut gesendet werden. Gibt `bad_argument` zurück, wenn `pairs` länger als 65.536 Bytes ist, kein Vielfaches von 8 Bytes ist oder eine ungültige Biom-ID enthält.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+| `pairs` | `bytes` | Gepackte Little-Endian-Paare `[u32 from_id, u32 to_id]` von Laufzeit-Biom-IDs, höchstens 8.192. Eine ID sind die unteren 32 Bit des Handles aus `id_resolve`. |
+
+Gibt bei Erfolg 0 zurück.
+
+## world_clear_biome_remap
+
+Löscht an der Tick-Barriere die Biom-Tabelle, die dieses Plugin mit `world_set_biome_remap` für die gewählte Welt gesetzt hat, und sendet Spielern mit Chunks dort wieder die echten Biome. Die Tabelle eines anderen Plugins bleibt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+
+Gibt bei Erfolg 0 zurück.

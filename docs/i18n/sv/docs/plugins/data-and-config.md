@@ -199,7 +199,59 @@ fn store_group(settings: mut Section, name: String, values: Section) -> String !
 }
 ```
 
+En `SectionPath` arbetar också direkt med dina inställningar. `section(settings, path)` hittar ett avsnitt under den och ger annars `none`. `create` skapar ett med en kopia av ett annat avsnitts värden, eller ett tomt med `Section.new()`. `set` och `remove` ändrar en inställning i avsnittet, och `at` ger inställningens hela sökväg för de andra metoderna i `settings`, till exempel `get_int`, `set_typed` eller `add_default`. Det överordnade avsnittet och alla andra sökvägar ser en ändring direkt. Alla dessa anrop misslyckas om sökvägen inte längre leder till ett avsnitt. När `create` ersätter ett leder äldre sökvägar till det nya.
+
+```calx
+import calcite.configuration.{SavedLocation, Section, SectionPath, quote}
+import std.toml.{Toml}
+
+fn add_arena(settings: mut Section, name: String, exit: SavedLocation) -> SectionPath ! String {
+    let arena = try SectionPath.root().create(mut settings, "arenas.{quote(name)}", try Section.parse("players = 8"))
+    try arena.set(mut settings, "open", Toml.Bool(true))
+    let key = try arena.at(settings, "exit")
+    try settings.set_typed(key, exit)
+    return arena
+}
+```
+
+För sökvägar med ett annat skiljetecken, till exempel `groups/north.east` från ett kommando, tar `SectionPath.split(text, '/')` varje namn som det står. `join('/')` sätter ihop dem igen och misslyckas om ett namn innehåller `/`.
+
 `get_bools` läser en lista med booleska värden och `get_numbers` en lista med heltal eller flyttal. Ett enda värde av fel typ gör att läsningen misslyckas. `fill_defaults` fyller i standardvärden som saknas, även i tabeller. Befintliga listor lämnas orörda. För att lägga standardvärden i lager anropar du `set_defaults` med dem som ska gälla först och sedan `fill_defaults` med nästa. `get_defaults()` ger en separat kopia av standardvärdena, även de som inställningarna åsidosätter.
+
+Ett felaktigt värde behöver inte förstöra resten. Ange standardvärdena och anropa sedan `drop_mistyped()`. Den tar bort varje inställning som har en annan typ än sitt standardvärde, så att standardvärdet gäller i stället, och ger ett meddelande om var och en. Ett heltal går bra där standardvärdet är ett flyttal, och en lista måste innehålla samma typ som standardlistan. `set_vector` och `set_location` skriver flyttal, så använd decimalpunkt i deras standardvärden, som i `y = 64.0`. [Inställningar med typ](#typed-settings) kontrolleras inte. Inställningar utan standardvärde blir kvar, och filen ändras inte. Ett värde kan ha rätt typ och ändå ge fel, till exempel ett tal utanför intervallet. Ta då bort det med `remove` och läs igen för att få standardvärdet.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx}
+import calcite.configuration.{Section}
+
+fn checked_settings(ctx: RegionCtx, defaults: Section) -> Section ! AbiError {
+    var settings = try Section.read(ctx)
+    settings.set_defaults(defaults)
+    for problem in settings.drop_mistyped() {
+        try ctx.log(LOG_LEVEL_WARN, "config.toml: {problem}")
+    }
+    return settings
+}
+```
+
+För en blandad lista väljer `array(path)` hela listan i filen, även om den är tom. Om nyckeln saknas eller värdet har fel typ används standardlistan, eller `none` om det inte finns någon. `array_or(path, fallback)` använder den angivna listan i stället för konfigurationens standardvärden. Utelämnar du den används `[]`. `is_array(path)` kontrollerar bara standardvärdena när nyckeln saknas i filen. Ogiltiga sökvägar och sökvägar genom skalärer ger fortfarande fel.
+
+Exemplet behåller vågstorlekar från 1 till 64. Med `waves.sizes = [4, "8", false, 0, 4]` får du `[4, 8, 4]`.
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+Metoderna i `ConfigArray` hoppar över värden som inte passar, behåller ordning och dubbletter och försöker inte med standardvärdena igen. `strings()` tar med strängar, tal och booleska värden. `bools()` godtar booleska värden och exakt strängarna `"true"` och `"false"`. `sections()` tar bara med tabeller.
+
+`i8s()`, `i16s()`, `i32s()` och `i64s()` kontrollerar intervallet för decimaltal i text, även med siffror från Unicode-planet BMP. När ett heltal får färre bitar behålls de lägsta. I `i8s()` blir 128 till −128 och `"128"` hoppas över. Flyttal trunkeras mot noll och begränsas till intervallets ändpunkter. NaN ger noll. För 8 och 16 bitar omvandlas flyttal först till `i32` och sedan behålls de lägsta bitarna. `f32s()` och `f64s()` godtar tal i text, NaN och oändliga värden. Kontrollera att talen är ändliga vid behov.
+
+`utf16_units()` tar med strängar med exakt en UTF-16-kodenhet och de 16 lägsta bitarna av tal som konverterats till `i32`. Resultatet har värden av typen `u16`. Redigera den fristående listan `items` och skriv tillbaka den till ögonblicksbilden med `settings.set(path, Toml.Array(values.items))`.
 
 Använd `get_rgb` för att läsa en 24-bitarsfärg som ett heltal. I en tabell med `x`, `y` och `z` kräver `get_block_pos` 32-bitars heltal med tecken och `get_vector` godtar ändliga tal. `get_location` kräver också ett världsnamn i `world`. Vinklarna `yaw` och `pitch` anges i grader och är som standard noll. Standardvärden kan fylla i enskilda fält. Om inställningen saknas får du `none`. En ofullständig inställning eller fel typ ger ett fel.
 
@@ -227,6 +279,8 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 }
 ```
 
+`get_argb` läser en färg med opaciteten först, så `0x80ff0000` är en halvgenomskinlig röd färg. `get_uuid` läser ett UUID med eller utan bindestreck. `get_timestamp` läser datum och tid med förskjutning från UTC, till exempel `2027-01-05T18:00:00Z`, och ger millisekunder sedan 1970 precis som `now_millis` i `calcite.kit`. Utan förskjutning blir det fel. Skriv dem med `set_argb`, `set_uuid` och `set_timestamp`.
+
 När föremålsregistren är tillgängliga läser `settings.get_item(ctx, "reward")` en hel stapel ur en SNBT-sträng. Innan `settings.set_item(ctx, "reward", item)` ändrar ögonblicksbilden kontrollerar den att stapeln bevaras när den skrivs och läses tillbaka. Båda anropen använder värdens föremålskontroller och begränsar SNBT-texten till 2 MiB. Inget av dem ändrar inventariet.
 
 Om inställningen för föremålet saknas ger läsningen `none`. Fel av typen `String` anger sökvägen och vad som gick fel vid tolkningen eller valideringen. Gränsen på 64 nivåer med nästlade behållare gäller hela stapeln, inklusive roten och komponenterna.
@@ -239,6 +293,113 @@ fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: 
     var item = try settings.get_item(ctx, path) else return
     item.set_amount(count)
     try settings.set_item(ctx, path, item)
+}
+```
+
+`get_text` läser en textkomponent från en SNBT-sträng, skriven som för `/tellraw`. `set_text` sparar en komponent i sin helhet, med det som händer när man klickar på texten eller håller pekaren över den. I båda fallen kontrollerar värden att det är en komponent, och gränserna är desamma som för en stapel. Resultatet är NBT för anrop som `player_send`. Vanlig text behöver egna citattecken, som `goodbye` visar. För [markering](calling-the-host.md#ids-and-text) som `<gold>Hello` läser du en sträng och skickar den till `Text.parse`.
+
+```toml
+welcome = '{text:"Welcome back",color:"gold",hover_event:{action:"show_text",value:"Type /help"}}'
+goodbye = '"See you soon"'
+starter = ['{id:"minecraft:bread",count:16}', '{id:"minecraft:stone_pickaxe"}']
+```
+
+`get_items` och `get_texts` läser en lista med sådana strängar, och `set_items` och `set_texts` skriver en. Ett enda ogiltigt värde gör att hela anropet misslyckas. Felet anger vilket, till exempel `starter[1]` för det andra. `sections(path)` ger varje tabell i en lista med tabeller som ett avsnitt, och `set_sections` skriver tillbaka dem utan deras standardvärden.
+
+`copy_to(mut target, replace)` för in ett avsnitts värden i ett annat, tabell för tabell. Med `false` behåller målet sina värden, och med `true` gäller de kopierade. En inställning med typ behålls eller ersätts alltid i sin helhet. Standardvärdena följer inte med. Vill du göra dem uttryckliga kopierar du avsnittet som `get_defaults()` ger.
+
+För en sparad post eller ett meddelande ger `snapshot()` en `SectionSnapshot` med värdena som har angetts. Anropet misslyckas om ett värde inte skulle bevaras i TOML, till exempel den 30 februari, och posten förblir som den var. `section()` ger tillbaka värdena så att du kan läsa och ändra dem, utan standardvärden. Här går varje spelares egna val före inställningarna i filen.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{Owner, save}
+import calcite.configuration.{Section, SectionSnapshot}
+
+@save(per: Owner.Player)
+pub struct Preferences {
+    pub chosen: SectionSnapshot = SectionSnapshot {}
+}
+
+fn preferences(ctx: RegionCtx, player: Player) -> Section ! AbiError {
+    let saved = try Preferences.of(ctx, player)
+    var settings = saved.chosen.section()
+    settings.set_defaults(try Section.read(ctx))
+    return settings
+}
+
+fn choose(ctx: RegionCtx, player: Player, settings: Section) ! AbiError {
+    let ok(chosen) = settings.snapshot() else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    try Preferences { chosen: chosen }.put(ctx, player)
+}
+```
+
+## Inställningar med typ {#typed-settings}
+
+Om en inställning kan innehålla olika saker sparar du typen med den. `set_typed` skriver en tabell med namnet på typen, och `typed` läser ett värde bara som den typen. Har filen en annan typ eller ingenting alls får du standardvärdet om det har rätt typ, annars `none`. `typed_or(path, fallback)` använder det angivna värdet i stället för konfigurationens standardvärde. Ett värde tas alltid i sin helhet, så standardvärden fyller inte i enskilda fält. Det gör däremot `write_defaults`, som lägger till varje nyckel som saknas i filen. Rätt `type` med ett ogiltigt fält ger ett fel.
+
+| Typ | `type` i filen | Fält |
+| --- | --- | --- |
+| `SavedLocation` | `location` | `x`, `y` och `z`, och vid behov `world`, `yaw` och `pitch` |
+| `Direction` | `direction` | `yaw` och `pitch` |
+| `Vec3` | `vector` | `x`, `y` och `z` |
+| `Color` | `color` | `argb` |
+| `PlayerRef` | `player` | `uuid` |
+| `SavedItem` | `item` | `snbt` |
+
+```toml
+[arena.exit]
+type = "location"
+world = ""
+x = 0.5
+y = 64
+z = -8.5
+yaw = 90
+
+[arena.owner]
+type = "player"
+uuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+```
+
+`capture(ctx, value)` skapar en `SavedLocation`, `PlayerRef` eller `SavedItem`, och `resolve(ctx)` hittar originalet igen: en inläst värld, en spelare som servern har sett eller ett föremål i registren. Finns det inte misslyckas `resolve`. `Direction.toward(vector)` och `vector()` omvandlar mellan vektorer och riktningar. Ett tomt `world` betyder ingen värld, så platsen ovan får världen 0. Behåll raden, för `write_defaults` fyller i ett `world` som saknas från standardvärdet. Exemplet placerar platsen i arenans värld.
+
+```calx
+import calcite.{AbiError, Location, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{SavedLocation, Section}
+
+fn arena_exit(ctx: RegionCtx, settings: Section, arena: Location) -> Location ! AbiError {
+    let ok(saved) = settings.typed<SavedLocation>("arena.exit") else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let place = saved else return arena
+    var at = try place.resolve(ctx)
+    if at.world == 0 { at.world = arena.world }
+    return at
+}
+```
+
+För en egen typ implementerar du `Setting` med ett namn som börjar med din plugins id. `@toml` från `std.toml` skriver omvandlingen. `set_typed` läser tillbaka tabellen och misslyckas om något har gått förlorat.
+
+```calx
+import calcite.configuration.{Setting}
+import std.toml.{Toml, toml}
+
+@toml
+pub struct Kit {
+    pub cooldown: i64 = 300
+    pub items: List<String> = []
+}
+
+impl Setting for Kit {
+    const TYPE = "kits:kit"
+
+    fn to_setting(self) -> Toml ! String {
+        return self.to_toml()
+    }
+
+    fn from_setting(value: Toml, path: String) -> Kit ! String {
+        return match Kit.from_toml_at(value, path) {
+            ok(kit) => kit,
+            err(e) => fail e.message,
+        }
+    }
 }
 ```
 

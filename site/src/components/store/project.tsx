@@ -19,6 +19,7 @@ import { pageSources, translateProject, type ProjectText } from '@/lib/store/tra
 import { Emblem, Picture } from './art';
 import { Avatar } from './avatar';
 import { useStore } from './context';
+import { PluginDiscussions } from './forum';
 import { CreatorName } from './creator-name';
 import { Gallery } from './gallery';
 import { Icon } from './icons';
@@ -26,7 +27,7 @@ import { AllTags, SaveButton, Select, StatusText } from './parts';
 import { TrailerButton } from './player';
 import { browseUrl, useSaved } from './prefs';
 import { RichBlocks } from './rich';
-import { useTranslated } from './translated';
+import { ReleaseHeading, useTranslated } from './translated';
 import { arrivedFrom, countView } from '@/lib/store/visits';
 
 /** An outside link from publisher text: https only, else just the text. */
@@ -287,9 +288,9 @@ export function ProjectPage({ project: written, publisher, coCreators = [], desc
 	coCreators?: Publisher[];
 	description: ReactNode;
 }) {
-	const { d, locale, intl, href } = useStore();
-	const sources = pageSources(written, locale);
-	const [project, translation] = useTranslated(written, sources, translateProject);
+	const { d, forum, forumMode, locale, intl, href } = useStore();
+	const { all, notes } = pageSources(written, locale);
+	const [project, translation, progress] = useTranslated(written, all, translateProject);
 	const router = useRouter();
 	const [saved, toggleSaved] = useSaved();
 	const [version, setVersion] = useState(project.releases[0].version);
@@ -340,6 +341,7 @@ export function ProjectPage({ project: written, publisher, coCreators = [], desc
 					{coCreators.length ? <span className="publisher">{publisherLink} ({d.credits.publisher})</span> : publisherLink}{' '}
 					{coCreators.map((c) => <Fragment key={creatorPath(c.account)}>{creatorLink(c.account, c)}{' '}</Fragment>)}
 					<span>{downloadCount(d, intl, project.downloads)}</span>{' '}
+					{forumMode !== 'off' && <a className="link" href="#discussions">{forum.discussions}</a>}{' '}
 					{port && (
 						<>
 							<Link className="port-tag" href={href(tabPath('ports'))}>
@@ -400,7 +402,7 @@ export function ProjectPage({ project: written, publisher, coCreators = [], desc
 						</section>
 					)}{' '}
 					<section>
-						<h2>{d.page.releases}</h2>{' '}
+						<ReleaseHeading notes={notes} progress={progress} />{' '}
 						{project.releases.map((r) => (
 							<button type="button" key={r.version} className="version" aria-pressed={r === release} onClick={() => setVersion(r.version)}>
 								<b>{r.version}</b>{' '}
@@ -414,7 +416,8 @@ export function ProjectPage({ project: written, publisher, coCreators = [], desc
 							</summary>
 							<Details entry={release.entry} />
 						</details>
-					</section>
+					</section>{' '}
+					{forumMode !== 'off' && <PluginDiscussions key={project.id} plugin={project.id} versions={project.releases.map((r) => r.version)} selected={release.version} />}
 				</div>{' '}
 				<div className="technical">
 					<Install project={project} release={release} onVersion={setVersion} />{' '}
