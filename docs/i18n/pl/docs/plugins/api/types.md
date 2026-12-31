@@ -584,6 +584,16 @@ Dlaczego tryb gry gracza ma się zmienić.
 | `forced` | 3 | Serwer ustawia wszystkim domyślny tryb gry. |
 | `death` | 4 | Odrodzenie jako obserwator w świecie hardcore. |
 
+### Station
+
+Blok, z którego gracz odbiera wynik w `player_station_take`.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `stonecutter` | 0 | Przecinarka do kamienia. |
+| `loom` | 1 | Krosno. |
+| `cartography_table` | 2 | Stół kartograficzny. |
+
 ### Adoption
 
 Sposób, w jaki serwer zachował sesję gracza podczas restartu na gorąco.

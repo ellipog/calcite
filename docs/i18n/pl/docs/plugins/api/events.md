@@ -2073,3 +2073,43 @@ Klient gracza wysłał niestandardową akcję kliknięcia ze zdarzenia `custom` 
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `action` | `str` | nie | ID akcji, na przykład `shop:buy`. |
 | `payload` | `nbt` | nie | Dołączona zawartość. Może to być dowolny tag NBT, nie tylko compound. Opcjonalne. |
+
+## player_trade
+
+Gracz zaraz dokona wymiany z osadnikiem lub wędrownym handlarzem. Zdarzenie zachodzi raz na każdą wymianę, przed pobraniem zapłaty, i tylko wtedy, gdy wymiana doszłaby do skutku. Shift+kliknięcie i Ctrl+Q dokonują wymian pojedynczo. Anulowanie jednej przerywa kliknięcie, a wcześniejsze pozostają w mocy. Żadnego pola nie można zmienić. Wymiana przepada także wtedy, gdy procedura obsługi zmieni ekwipunek, kursor, menu, świat, tryb gry lub pozycję gracza.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 130 | 1.184 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Osadnik lub wędrowny handlarz. |
+| `offer` | `i32` | nie | Miejsce oferty na liście handlarza, liczone od zera. |
+| `cost` | `item` | nie | Ile ta wymiana pobiera pierwszego wymaganego przedmiotu, po uwzględnieniu zniżki. |
+| `second_cost` | `item` | nie | Ile pobiera drugiego przedmiotu, jeśli jest wymagany. Opcjonalne. |
+| `result` | `item` | nie | Co daje wymiana. |
+| `batch` | `i32` | nie | Numer wymiany w ramach tego kliknięcia, liczony od jednego. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
+| `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
+
+## player_station_take
+
+Gracz zaraz odbierze wynik z przecinarki do kamienia, krosna lub stołu kartograficznego. Zdarzenie zachodzi raz na każdy odbiór, przed zużyciem składników, i tylko wtedy, gdy odbiór doszedłby do skutku. Shift+kliknięcie, Ctrl+Q i podwójne kliknięcie odbierają wyniki pojedynczo. Anulowanie jednego odbioru przerywa kliknięcie, a wcześniejsze pozostają w mocy. Żadnego pola nie można zmienić. Odbiór przepada także wtedy, gdy procedura obsługi zmieni ekwipunek, kursor, menu, świat, tryb gry lub pozycję gracza. Menu z `inventory_open_virtual` go nie wywołują.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 131 | 1.184 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Blok w świecie gracza. Pomijany, gdy menu otwarto bez bloku. Opcjonalne. |
+| `station` | [`enum:Station`](types.md#station) | nie | Który to blok. Późniejsze wersje mogą dodać kolejne. |
+| `recipe` | `str` | nie | ID receptury, tylko dla przecinarki do kamienia. Opcjonalne. |
+| `inputs` | `nbt` | nie | Całe stosy wejściowe przed tym odbiorem. Kluczami są numery slotów. Przecinarka do kamienia ma tylko `0`. Krosno ma sztandar w `0`, barwnik w `1` i ewentualny wzór w `2`. Stół kartograficzny ma mapę w `0`, a dodawany przedmiot w `1`. Puste sloty są pomijane. |
+| `result` | `item` | nie | Wynik widoczny w menu. Powiększona lub zablokowana mapa dostaje nowe ID po zdarzeniu. |
+| `batch` | `i32` | nie | Numer odbioru w ramach tego kliknięcia, liczony od jednego. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
+| `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |

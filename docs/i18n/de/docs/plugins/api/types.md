@@ -584,6 +584,16 @@ Warum sich der Spielmodus eines Spielers ändern soll.
 | `forced` | 3 | Der Server versetzt alle in den Standardspielmodus. |
 | `death` | 4 | Der Respawn als Zuschauer in einer Hardcore-Welt. |
 
+### Station
+
+Ein Block, dessen Ergebnis ein Spieler in `player_station_take` entnimmt.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `stonecutter` | 0 | Eine Steinsäge. |
+| `loom` | 1 | Ein Webstuhl. |
+| `cartography_table` | 2 | Ein Kartentisch. |
+
 ### Adoption
 
 Wie ein Spieler einen Neustart im laufenden Betrieb überbrückt hat.

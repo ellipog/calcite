@@ -584,6 +584,16 @@ Varför en spelares spelläge ska ändras.
 | `forced` | 3 | Servern sätter alla i standardspelläget. |
 | `death` | 4 | Återuppståndelse som åskådare i en hardcore-värld. |
 
+### Station
+
+Ett block vars resultat en spelare tar i `player_station_take`.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `stonecutter` | 0 | En stenskärare. |
+| `loom` | 1 | En vävstol. |
+| `cartography_table` | 2 | Ett kartritningsbord. |
+
 ### Adoption
 
 Hur en hot restart förde över en spelare.

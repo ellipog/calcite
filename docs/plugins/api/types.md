@@ -584,6 +584,16 @@ Why a player's game mode is about to change.
 | `forced` | 3 | The server puts everyone in the default game mode. |
 | `death` | 4 | Respawning in a hardcore world, as a spectator. |
 
+### Station
+
+A block whose result a player takes in `player_station_take`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `stonecutter` | 0 | A stonecutter. |
+| `loom` | 1 | A loom. |
+| `cartography_table` | 2 | A cartography table. |
+
 ### Adoption
 
 How a hot restart carried a player over.

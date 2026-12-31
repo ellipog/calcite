@@ -1,0 +1,420 @@
+/// Trades from a villager or wandering trader, and results taken from a stonecutter, a loom and a
+/// cartography table: plugins hear of each on its own and may refuse it, and nothing is lost or doubled
+/// whatever their handlers do meanwhile.
+module test.plugin_takes
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundContainerButtonClick, ServerboundContainerClose, ServerboundInteract, ServerboundSelectTrade}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, click_slot, packet, stopped, use_item, use_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
+import world.menu.{PICKUP, PICKUP_ALL, QUICK_MOVE, SWAP, THROW}
+import world.pos.{BlockPos}
+
+const CODE: str = #"
+import calcite.{AbiError, BlockPos, GAME_MODE_ADVENTURE, LOG_LEVEL_INFO, Player, REGISTRY_MENU, RegionCtx, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.items.{new_item}
+import calcite.kit.{Event, Text, compound, nbt_str, required, str_field, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "takes", api: "1.184")
+pub struct Takes {
+    trades: Trades
+    stations: Stations
+}
+
+fn stack(tag: Tag) -> String {
+    let m = compound(tag)!
+    return "{str_field(m, ["id"])!!.replace("minecraft:", "")}*{required<i32>(m, ["count"])!}"
+}
+
+// What the test asks for by the player's level: a take to refuse, or what else to do meanwhile.
+fn act(ctx: RegionCtx, e: Event, player: Player) ! AbiError {
+    let level = (try ctx.player_experience(player)).level
+    let batch = e.get<i32>("batch")!
+    let err(fixed) = ctx.event_set_field("result", to_bytes(e.fields["result"])) else panic("changed the result")
+    assert(fixed.code == STATUS_DENIED)
+    if batch == level { try Event.cancel(ctx, true) }
+    if (level == 10 and batch == 1) or (level == 12 and batch == 2) {
+        try ctx.inventory_set(try ctx.player_inventory(player), 20, try (try new_item("minecraft:gold_nugget")).build(ctx))
+    }
+    if (level == 11 and batch == 1) or (level == 13 and batch == 2) {
+        let row = try ctx.id_resolve(REGISTRY_MENU, String("minecraft:generic_9x1"))
+        _ = try ctx.inventory_open_virtual(player, row, try Text.plain("Other").component(ctx))
+    }
+    if level == 14 { try ctx.player_set_game_mode(player, GAME_MODE_ADVENTURE) }
+}
+
+fn click(e: Event) -> String {
+    return "no{e.get<i32>("batch")!} {e.get<u32>("action")!}/{e.get<i32>("button")!}"
+}
+
+@on("player_trade")
+pub fn trades(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player")!
+    let seen = try ctx.entity_snapshot(e.entity("entity")!)
+    assert(seen.health > 0.0)
+    let second = if let also = e.fields.find("second_cost") { " {stack(also)}" } else { "" }
+    try ctx.log(LOG_LEVEL_INFO, "trade {e.get<i32>("offer")!} {stack(e.fields["cost"])}{second} for {stack(e.fields["result"])} {click(e)}")
+    try act(ctx, e, player)
+}
+
+@on("player_station_take")
+pub fn stations(ctx: RegionCtx, e: Event) ! AbiError {
+    let inputs = compound(e.fields["inputs"])!
+    var parts = List<String>()
+    for n in 0..3 {
+        if let part = inputs.find("{n}") { parts.push("{n}:{stack(part)}") }
+    }
+    let recipe = if let id = e.fields.find("recipe") { " by {nbt_str(id)!}" } else { "" }
+    try ctx.log(LOG_LEVEL_INFO, "station {e.get<u32>("station")!} at {e.get<BlockPos>("pos")!.x} {parts.join(" ")} for {stack(e.fields["result"])}{recipe} {click(e)}")
+    try act(ctx, e, e.player("player")!)
+}
+"#
+
+// One of the menus: what goes into it for each take, what the plugin should hear, its result slot, and
+// for each item how many there are for each take prepared and how many come or go with one done.
+struct Bench {
+    name: str
+    x: i32 = 0
+    inputs: List<(str, i32)>
+    result: i32
+    counts: List<(str, i32, i32)>
+}
+
+const TRADE: str = "\{buy:\{id:\"minecraft:emerald\",count:2\},buyB:\{id:\"minecraft:stick\",count:1\},sell:\{id:\"minecraft:bread\",count:3\},xp:0,rewardExp:0b,maxUses:99\}"
+const BLANK: str = "white_banner[minecraft:banner_patterns=[]]"
+const WOVEN: str = "white_banner[!minecraft:banner_patterns=[]]"
+
+fn benches() -> List<Bench> {
+    return [
+        Bench { name: "villager", inputs: [("emerald", 2), ("stick", 1)], result: 2, counts: [("emerald", 2, -2), ("stick", 1, -1), ("bread", 0, 3)] },
+        Bench { name: "stonecutter", x: 1, inputs: [("smooth_stone", 1)], result: 1, counts: [("smooth_stone", 1, -1), ("smooth_stone_slab", 0, 2)] },
+        Bench { name: "loom", x: 2, inputs: [("white_banner", 1), ("red_dye", 1)], result: 3, counts: [(BLANK, 1, -1), (WOVEN, 0, 1), ("red_dye", 1, -1)] },
+        Bench { name: "cartography_table", x: 3, inputs: [("filled_map[map_id=0]", 1), ("map", 1)], result: 2, counts: [("filled_map", 1, 1), ("map", 1, -1)] },
+    ]
+}
+
+// What the plugin is told of the takes `batches`, the first with `n` takes' worth in the menu.
+fn told(b: Bench, n: i32, batches: i32, button: i32, input: i32) -> String {
+    var out = List<String>()
+    for k in 0..batches {
+        let left = n - k
+        let what = match b.name {
+            "villager" => String("trade 0 emerald*2 stick*1 for bread*3"),
+            "stonecutter" => "station 0 at 1 0:smooth_stone*{left} for smooth_stone_slab*2 by minecraft:smooth_stone_slab_from_smooth_stone_stonecutting",
+            "loom" => "station 1 at 2 0:white_banner*{left} 1:red_dye*{left} for white_banner*1",
+            _ => "station 2 at 3 0:filled_map*{left} 1:map*{left} for filled_map*2",
+        }
+        out.push("{what} no{k + 1} {input}/{button}")
+    }
+    return out.join(", ")
+}
+
+struct Scene {
+    rig: Rig
+    alex: usize
+    sequence: i32 = 10
+}
+
+impl Scene {
+    fn heard(mut self) -> String {
+        let d = mut self.rig.server.driver.value else panic("no plugin")
+        var out = List<String>()
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => out.push(text.copy()),
+                Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                _ => {},
+            }
+        }
+        return out.join(", ")
+    }
+
+    fn matches(mut self, test: String) -> i32 {
+        let said = answer(mut self.rig, "execute if items entity {test}")
+        let parts = said.split("count: ")
+        return if parts.len() == 2 { i32.parse(parts[1].trim())! } else { 0 }
+    }
+
+    // How many there are of an item on the player, their cursor and the ground.
+    fn count(mut self, item: String) -> i32 {
+        var n = 0
+        for place in ["Alex container.*", "Alex weapon.offhand", "Alex player.cursor", "@e[type=item] contents"] {
+            n += self.matches("{place} {item}")
+        }
+        return n
+    }
+
+    fn click(mut self, slot: i32, button: i32, input: i32) {
+        let (menu, state) = (self.rig.clients[self.alex].container, self.rig.clients[self.alex].state_id)
+        let p = click_slot(menu, state, i16.wrap(slot), i8.wrap(button), input)
+        self.rig.send(self.alex, p)
+        self.rig.tick()
+    }
+
+    fn give(mut self, slot: i32, item: str, count: i32) {
+        self.rig.console("item replace entity Alex container.{slot} with minecraft:{item} {count}")
+    }
+
+    fn close(mut self) {
+        let id = self.rig.clients[self.alex].container
+        self.rig.send(self.alex, packet(ServerboundContainerClose { container_id: id }, State.Play))
+        self.rig.tick()
+    }
+
+    fn interact(mut self) {
+        self.rig.tick()
+        let id = self.rig.clients[self.alex].seen[self.rig.clients[self.alex].seen.len() - 1]
+        self.rig.send(self.alex, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        self.rig.tick()
+        self.rig.send(self.alex, packet(ServerboundSelectTrade { item: 0 }, State.Play))
+        self.rig.tick()
+    }
+
+    fn block(mut self, x: i32) {
+        self.sequence += 1
+        self.rig.send(self.alex, use_on(BlockPos { x: x, y: -60, z: 2 }, self.sequence))
+        self.rig.tick()
+    }
+
+    // The bench opened with what `n` takes need in it.
+    fn open(mut self, b: Bench, n: i32) {
+        self.rig.console("clear Alex")
+        for i in 0..b.inputs.len() { self.give(i32.wrap(i), b.inputs[i].0, b.inputs[i].1 * n) }
+        for (item, each, _) in b.counts { assert(self.count(String(item)) == each * n, "{b.name}: {item} before") }
+        if b.name == "villager" {
+            self.rig.console("summon villager 0.5 -60 2.5 \{Tags:[\"trader\"],NoAI:1b,VillagerData:\{profession:\"minecraft:farmer\",type:\"minecraft:plains\",level:5\},Offers:\{Recipes:[{TRADE}]\}\}")
+            self.interact()
+            return
+        }
+        self.block(b.x)
+        for i in 0..b.inputs.len() { self.click(b.result + 28 + i32.wrap(i), 0, QUICK_MOVE) }
+        if b.name != "cartography_table" {
+            let id = self.rig.clients[self.alex].container
+            self.rig.send(self.alex, packet(ServerboundContainerButtonClick { container_id: id, button_id: 0 }, State.Play))
+            self.rig.tick()
+        }
+    }
+
+    // Closes the menu and counts it all after `taken` takes of the `n` there was enough for.
+    fn settled(mut self, b: Bench, what: str, n: i32, taken: i32) {
+        self.close()
+        for (item, each, change) in b.counts {
+            let got = self.count(String(item))
+            assert(got == each * n + change * taken, "{b.name}, {what}: {got} of {item} after {taken} takes")
+        }
+        self.rig.console("kill @e[type=item]")
+        self.rig.console("kill @e[tag=trader]")
+        self.rig.tick()
+    }
+
+    // One click on the result with three takes' worth of input: the level that tells the plugin what
+    // to do, how many takes it's asked about and how many are done.
+    fn case(mut self, b: Bench, what: str, level: i32, button: i32, input: i32, asked: i32, taken: i32) {
+        self.open(b, 3)
+        self.rig.console("xp set Alex {level} levels")
+        _ = self.heard()
+        self.rig.clients[self.alex].events.clear()
+        self.click(b.result, button, input)
+        let got = self.heard()
+        let want = told(b, 3, asked, button, input)
+        assert(got == want, "{b.name}, {what}: heard [{got}], want [{want}]")
+        if level > 0 and level < 10 { assert(self.rig.clients[self.alex].events.contains("container_set_content"), "{b.name}, {what}: the client isn't sent the menu") }
+        let gold = if level == 10 or level == 12 { 1 } else { 0 }
+        assert(self.count(String("gold_nugget")) == gold, "{b.name}, {what}: the handler's own item")
+        self.settled(b, what, 3, taken)
+        self.rig.console("xp set Alex 0 levels")
+    }
+
+    fn bench(mut self, b: Bench) {
+        self.case(b, "click", 0, 0, PICKUP, 1, 1)
+        self.case(b, "click refused", 1, 0, PICKUP, 1, 0)
+        self.case(b, "shift-click", 0, 0, QUICK_MOVE, 3, 3)
+        self.case(b, "shift-click, second refused", 2, 0, QUICK_MOVE, 2, 1)
+        self.case(b, "Ctrl+Q", 0, 1, THROW, 3, 3)
+        self.case(b, "Ctrl+Q, third refused", 3, 1, THROW, 3, 2)
+        self.case(b, "Q", 0, 0, THROW, 1, 1)
+        self.case(b, "hotbar key", 0, 5, SWAP, 1, 1)
+        self.case(b, "off-hand key", 0, 40, SWAP, 1, 1)
+        self.case(b, "hotbar key refused", 1, 5, SWAP, 1, 0)
+        self.case(b, "inventory changed", 10, 0, QUICK_MOVE, 1, 0)
+        self.case(b, "menu replaced", 11, 0, QUICK_MOVE, 1, 0)
+        self.case(b, "inventory changed later", 12, 0, QUICK_MOVE, 2, 1)
+        self.case(b, "menu replaced later", 13, 1, THROW, 2, 1)
+        self.case(b, "game mode changed", 14, 0, PICKUP, 1, 0)
+        self.rig.console("gamemode survival Alex")
+
+        // No room for it, or something else on the cursor or in the hotbar slot: nobody is asked.
+        self.open(b, 3)
+        for slot in 0..36 { self.give(slot, "dirt", 64) }
+        _ = self.heard()
+        self.click(b.result, 0, QUICK_MOVE)
+        self.click(b.result, 5, SWAP)
+        self.click(b.result + 28, 0, PICKUP)
+        self.click(b.result, 0, PICKUP)
+        self.click(b.result, 1, THROW)
+        let got = self.heard()
+        assert(got.is_empty(), "{b.name}, full: {got}")
+        assert(self.count(String("dirt")) == 36 * 64, "{b.name}, full: the dirt")
+        self.settled(b, "full", 3, 0)
+    }
+
+    // The first trade makes the villager a level 2 one, whose offers come before the second is asked
+    // about.
+    fn level_up(mut self) {
+        self.rig.console("clear Alex")
+        self.give(0, "emerald", 5)
+        self.rig.console("xp set Alex 3 levels")
+        self.rig.console(#"summon villager 0.5 -60 2.5 {Tags:["trader"],NoAI:1b,VillagerData:{profession:"minecraft:farmer",type:"minecraft:plains",level:1},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1},xp:10,rewardExp:0b,maxUses:99}]}}"#)
+        self.interact()
+        _ = self.heard()
+        self.click(2, 0, QUICK_MOVE)
+        let got = self.heard()
+        assert(got == "trade 0 emerald*1 for bread*1 no1 1/0, trade 0 emerald*1 for bread*1 no2 1/0, trade 0 emerald*1 for bread*1 no3 1/0", got)
+        let level = answer(mut self.rig, "data get entity @e[tag=trader,limit=1] VillagerData.level")
+        assert(level.ends_with(": 2"), level)
+        assert(answer(mut self.rig, "data get entity @e[tag=trader,limit=1] Offers.Recipes[1]").contains("sell"), "no new offers")
+        self.close()
+        assert(self.count(String("emerald")) == 3 and self.count(String("bread")) == 2)
+        self.rig.console("kill @e[tag=trader]")
+        self.rig.console("xp set Alex 0 levels")
+    }
+
+    // An offer that runs out, from a wandering trader, then one paid for the other way round.
+    fn offers(mut self) {
+        self.rig.console("clear Alex")
+        self.give(0, "emerald", 5)
+        self.rig.console(#"summon wandering_trader 0.5 -60 2.5 {Tags:["trader"],NoAI:1b,DespawnDelay:0,Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:1},rewardExp:0b,maxUses:2}]}}"#)
+        self.interact()
+        _ = self.heard()
+        self.click(2, 0, QUICK_MOVE)
+        self.click(2, 0, QUICK_MOVE)
+        let got = self.heard()
+        assert(got == "trade 0 emerald*1 for bread*1 no1 1/0, trade 0 emerald*1 for bread*1 no2 1/0", got)
+        self.close()
+        assert(self.count(String("emerald")) == 3 and self.count(String("bread")) == 2)
+        self.rig.console("kill @e[tag=trader]")
+
+        let b = benches()[0].copy()
+        self.open(b, 3)
+        // The payments change places.
+        self.click(0, 0, PICKUP)
+        self.click(20, 0, PICKUP)
+        self.click(1, 0, PICKUP)
+        self.click(0, 0, PICKUP)
+        self.click(20, 0, PICKUP)
+        self.click(1, 0, PICKUP)
+        _ = self.heard()
+        self.click(2, 0, PICKUP)
+        let turned = self.heard()
+        assert(turned == told(b, 3, 1, 0, PICKUP), turned)
+        self.settled(b, "turned round", 3, 1)
+    }
+
+    // A double-click takes a loom's result once in each of its two passes.
+    fn gathered(mut self) {
+        let b = benches()[2].copy()
+        for (level, asked, taken) in [(0, 2, 3), (1, 1, 1), (2, 2, 2)] {
+            self.open(b, 3)
+            self.click(3, 0, PICKUP)
+            self.rig.console("xp set Alex {level} levels")
+            _ = self.heard()
+            self.click(20, 0, PICKUP_ALL)
+            let got = self.heard()
+            let want = told(b, 2, asked, 0, PICKUP_ALL)
+            assert(got == want, "a double-click at {level}: heard [{got}], want [{want}]")
+            self.settled(b, "double-click", 3, taken)
+        }
+        self.rig.console("xp set Alex 0 levels")
+    }
+
+    // Each larger map gets an ID of its own, and a refused one none.
+    fn scaled(mut self) {
+        self.rig.console("clear Alex")
+        self.give(0, "filled_map[map_id=0]", 3)
+        self.give(1, "paper", 3)
+        self.block(3)
+        self.click(30, 0, QUICK_MOVE)
+        self.click(31, 0, QUICK_MOVE)
+        self.rig.console("xp set Alex 3 levels")
+        _ = self.heard()
+        self.click(2, 0, QUICK_MOVE)
+        let got = self.heard()
+        assert(got.split(", ").len() == 3 and got.ends_with("0:filled_map*1 1:paper*1 for filled_map*1 no3 1/0"), got)
+        self.close()
+        for (id, n) in [(0, 1), (1, 1), (2, 1), (3, 0)] {
+            assert(self.count("filled_map[map_id={id}]") == n, "map {id}")
+        }
+        assert(self.count(String("paper")) == 1)
+        self.rig.console("xp set Alex 0 levels")
+    }
+}
+
+fn scene(start: own Rig) -> Rig {
+    var rig = start
+    rig.console("gamerule spawn_mobs false")
+    let alex = rig.join("Alex")
+    rig.console("op Alex")
+    rig.console("gamemode survival Alex")
+    for b in benches() {
+        if b.x != 0 { rig.console("setblock {b.x} -60 2 minecraft:{b.name}") }
+    }
+    rig.console("tp Alex 1.5 -60 0.5")
+    rig.accept_pending(alex)
+    // The map with the ID 0.
+    rig.console("item replace entity Alex weapon.mainhand with minecraft:map")
+    rig.send(alex, use_item(1, 0.0f32, 0.0f32))
+    rig.tick_n(2)
+    var s = Scene { rig: rig, alex: alex }
+    assert(s.count("filled_map[map_id=0]") == 1, "no map")
+    for b in benches() { s.bench(b) }
+    s.level_up()
+    s.offers()
+    s.gathered()
+    s.scaled()
+    return s.rig
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TAKES_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["takes"], join(dir.copy(), "world"), exists("{dir}/plugins/takes.wasm"))
+        var rig = scene(start)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_TAKES_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["takes"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/takes.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_TAKES_FIXTURES")
+    let publish = "CALCITE_BUILD_TAKES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["takes"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "takes", String(CODE), "\"events\", \"world_write\", \"player_admin\", \"virtual\"", runtime == "wasm", "1.184"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_takes", "CALCITE_TAKES_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_takes", "CALCITE_TAKES_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} takes and 1 and 4 worker replay")
+    }
+    println("ok")
+}

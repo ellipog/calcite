@@ -2073,3 +2073,43 @@ En spelares klient skickade en anpassad klickåtgärd, från en `custom`-klickh�
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `action` | `str` | nej | Åtgärdens ID, till exempel `shop:buy`. |
 | `payload` | `nbt` | nej | Det som följde med. Det kan vara vilken NBT-tagg som helst, inte bara en compound. Valfritt. |
+
+## player_trade
+
+En spelare ska just göra en byteshandel med en bybo eller en kringresande handlare. Händelsen utlöses en gång per byte, innan något har betalats, och bara om bytet skulle gå igenom. Shift-klick och Ctrl+Q gör ett byte i taget. Om du avbryter ett stoppas klicket, och bytena före det står kvar. Inga fält kan ändras. Bytet faller också bort om en hanterare ändrar spelarens inventarium, markör, meny, värld, spelläge eller position.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 130 | 1.184 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Bybon eller den kringresande handlaren. |
+| `offer` | `i32` | nej | Erbjudandets plats i handlarens lista, från noll. |
+| `cost` | `item` | nej | Vad bytet tar av det första föremålet det kräver, med eventuell rabatt. |
+| `second_cost` | `item` | nej | Vad det tar av det andra föremålet, om det kräver ett. Valfritt. |
+| `result` | `item` | nej | Vad bytet ger. |
+| `batch` | `i32` | nej | Bytets nummer i det här klicket, från ett. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
+| `button` | `i32` | nej | Musknappen eller tangenten för snabbfältet. |
+
+## player_station_take
+
+En spelare ska just ta resultatet från en stenskärare, en vävstol eller ett kartritningsbord. Händelsen utlöses en gång per uttag, innan något har förbrukats, och bara om uttaget skulle gå igenom. Shift-klick, Ctrl+Q och dubbelklick tar ett resultat i taget. Om du avbryter ett uttag stoppas klicket, och uttagen före det står kvar. Inga fält kan ändras. Uttaget faller också bort om en hanterare ändrar spelarens inventarium, markör, meny, värld, spelläge eller position. Menyer från `inventory_open_virtual` utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 131 | 1.184 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Blocket i spelarens värld. Utelämnas för en meny som öppnades utan ett block. Valfritt. |
+| `station` | [`enum:Station`](types.md#station) | nej | Vilket block det är. Senare versioner kan lägga till fler. |
+| `recipe` | `str` | nej | Receptets id, bara för en stenskärare. Valfritt. |
+| `inputs` | `nbt` | nej | Hela indatastackarna före det här uttaget, med platsen som nyckel. En stenskärare har bara `0`. En vävstol har baneret i `0`, färgämnet i `1` och ett eventuellt mönster i `2`. Ett kartritningsbord har kartan i `0` och det som läggs till i `1`. Tomma platser utelämnas. |
+| `result` | `item` | nej | Resultatet som menyn visar det. En karta som förstoras eller låses får sitt nya id efter händelsen. |
+| `batch` | `i32` | nej | Uttagets nummer i det här klicket, från ett. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
+| `button` | `i32` | nej | Musknappen eller tangenten för snabbfältet. |
