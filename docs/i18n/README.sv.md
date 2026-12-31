@@ -140,7 +140,7 @@ Mer från samma dator:
 | Mojangs klient ansluter till en ny värld med renderingsavstånd 32 (Minecraft 26.4) | Den har alla 3 725 chunkar efter 3,2 s |
 | Den klienten flyger 269 block per sekund, 25 gånger så snabbt som vanligt | Den har i snitt 98,4 % av chunkarna i synfältet, och aldrig under 93,6 % |
 | Serverns minne utan någon inloggad, med den spelaren stående still, och som mest medan den flyger | 176 MiB, 791 MiB och 1 365 MiB |
-| Ljusberäkning av terräng, mot vanillas ljusmotor (Minecraft 26.4.1) | 2,4 till 3,7 gånger så snabbt, med samma ljus |
+| Ljusberäkning av terräng, mot vanillas ljusmotor (Minecraft 26.4.1) | 4,6 gånger så snabbt, med samma ljus |
 
 Hur lång tid en tick tar har inte jämförts med andra servrar än. [Sidan om benchmarks](../../bench/README.md) har alla resultat och hur du kör var och en.
 

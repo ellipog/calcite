@@ -140,7 +140,7 @@ Mais medições da mesma máquina:
 | O cliente da Mojang entra em um mundo novo com distância de renderização 32 (Minecraft 26.4) | Ele tem todos os 3.725 chunks depois de 3,2 s |
 | Esse cliente voa a 269 blocos por segundo, 25 vezes a velocidade normal | Ele tem em média 98,4% dos chunks à vista, e nunca menos de 93,6% |
 | Memória do servidor sem ninguém online, com esse jogador parado e, no máximo, enquanto ele voa | 176 MiB, 791 MiB e 1.365 MiB |
-| Iluminar terreno, em comparação com o motor de luz do vanilla (Minecraft 26.4.1) | De 2,4 a 3,7 vezes mais rápido, com a mesma luz |
+| Iluminar terreno, em comparação com o motor de luz do vanilla (Minecraft 26.4.1) | 4,6 vezes mais rápido, com a mesma luz |
 
 O tempo que um tick leva ainda não foi comparado com o de outros servidores. [A página de benchmarks](../../bench/README.md) tem todos os resultados e explica como rodar cada um.
 

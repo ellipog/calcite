@@ -140,7 +140,7 @@ Inne wyniki z tego samego komputera
 | Klient Mojang dołącza do nowego świata z odległością renderowania ustawioną na 32 chunki (Minecraft 26.4) | Klient wczytuje wszystkie 3725 chunków w 3,2 s |
 | Ten sam klient leci z prędkością 269 bloków na sekundę, czyli 25 razy szybciej niż zwykle | Średnio wczytane jest 98,4% chunków w zasięgu widzenia, a w najgorszym przypadku 93,6% |
 | Zużycie pamięci serwera bez graczy, z jednym nieruchomym graczem i maksymalne podczas lotu tego gracza | Odpowiednio 176 MiB, 791 MiB i 1365 MiB |
-| Obliczanie oświetlenia terenu w porównaniu z silnikiem Vanilla (Minecraft 26.4.1) | Od 2,4 do 3,7 razy szybciej przy identycznym oświetleniu |
+| Obliczanie oświetlenia terenu w porównaniu z silnikiem Vanilla (Minecraft 26.4.1) | 4,6 razy szybciej przy identycznym oświetleniu |
 
 Nie porównywaliśmy jeszcze czasu trwania ticka z wynikami innych serwerów. Na [stronie testów wydajności](../../bench/README.md) (po angielsku) znajdziesz pełne wyniki i instrukcje uruchamiania poszczególnych testów.
 
