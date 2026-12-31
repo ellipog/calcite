@@ -664,7 +664,7 @@ Resultat: [`enum:NetPayloadKind`](types.md#netpayloadkind). Typen inndata for de
 
 ## frame_next
 
-Går videre til den neste pakken som venter på oversetteren, i samme `frame`-kall. Calcite holder på spillpakkene det sender en oversatt klient og leverer dem samlet, senest når ticken slutter, så ett kall kan svare på mange av dem. Det kallet gjorde for pakken før, blir stående som svaret på den. Fra da av gjelder `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` og `frame_emit` den neste, som har hele endringsgrensen på 8 MiB på nytt. Gir 0 når det ikke er flere å ta i dette kallet: det som fortsatt venter, kommer i et eget kall. Statusen er lengden på pakkens innhold. `connection_frames` i SDK-en kaller den av seg selv. Gir `wrong_phase` utenfor et serverbound- eller clientbound-`frame`-kall.
+Går videre til den neste pakken som venter på oversetteren, i samme `frame`-kall. Calcite holder på spillpakkene det sender en klient som er overtatt med `batch_frames`, og leverer dem samlet, senest når ticken slutter, så ett kall kan svare på mange av dem. Det kallet gjorde for pakken før, blir stående som svaret på den. Fra da av gjelder `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` og `frame_emit` den neste, som har hele endringsgrensen på 8 MiB på nytt. Gir 0 når det ikke er flere å ta i dette kallet: det som fortsatt venter, kommer i et eget kall. Statusen er lengden på pakkens innhold. `connection_frames` i SDK-en kaller den av seg selv. Gir `wrong_phase` utenfor et serverbound- eller clientbound-`frame`-kall.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

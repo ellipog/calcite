@@ -664,7 +664,7 @@ Resultado: [`enum:NetPayloadKind`](types.md#netpayloadkind). El tipo de entrada 
 
 ## frame_next
 
-Pasa al siguiente paquete que espera al traductor en la misma llamada `frame`. Calcite guarda los paquetes de juego que envía a un cliente traducido y los entrega juntos, a más tardar al terminar el tick, para que una llamada pueda responder a muchos. Lo que la llamada hizo con el paquete anterior queda como su respuesta. A partir de ahí, `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` y `frame_emit` son para el siguiente, que vuelve a tener entero el límite de cambios de 8 MiB. Da 0 cuando no queda ninguno que tomar en esta llamada: lo que aún espera llega en otra. El estado es la longitud del cuerpo del paquete. `connection_frames` del SDK la llama por sí mismo. Devuelve `wrong_phase` fuera de una llamada `frame` serverbound o clientbound.
+Pasa al siguiente paquete que espera al traductor en la misma llamada `frame`. Calcite guarda los paquetes de juego que envía a un cliente reclamado con `batch_frames` y los entrega juntos, a más tardar al terminar el tick, para que una llamada pueda responder a muchos. Lo que la llamada hizo con el paquete anterior queda como su respuesta. A partir de ahí, `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` y `frame_emit` son para el siguiente, que vuelve a tener entero el límite de cambios de 8 MiB. Da 0 cuando no queda ninguno que tomar en esta llamada: lo que aún espera llega en otra. El estado es la longitud del cuerpo del paquete. `connection_frames` del SDK la llama por sí mismo. Devuelve `wrong_phase` fuera de una llamada `frame` serverbound o clientbound.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

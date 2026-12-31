@@ -664,7 +664,7 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 ## frame_next
 
-在同一次 `frame` 调用中转到下一个等待翻译器的数据包。Calcite 会留存发给被翻译客户端的游戏数据包，最迟在刻结束时一并交出，因此一次调用可以答复其中许多个。调用对前一个数据包所做的一切即为对它的答复。此后 `packet_read`、`packet_replace`、`packet_cancel`、`frame_replace` 和 `frame_emit` 针对下一个数据包，它重新拥有完整的 8 MiB 更改上限。本次调用中没有可取的数据包时给出 0：仍在等待的会在另外的调用中到来。状态值为数据包主体的长度。SDK 的 `connection_frames` 会自行调用它。在 serverbound 或 clientbound 的 `frame` 调用之外返回 `wrong_phase`。
+在同一次 `frame` 调用中转到下一个等待翻译器的数据包。Calcite 会留存发给以 `batch_frames` 认领的客户端的游戏数据包，最迟在刻结束时一并交出，因此一次调用可以答复其中许多个。调用对前一个数据包所做的一切即为对它的答复。此后 `packet_read`、`packet_replace`、`packet_cancel`、`frame_replace` 和 `frame_emit` 针对下一个数据包，它重新拥有完整的 8 MiB 更改上限。本次调用中没有可取的数据包时给出 0：仍在等待的会在另外的调用中到来。状态值为数据包主体的长度。SDK 的 `connection_frames` 会自行调用它。在 serverbound 或 clientbound 的 `frame` 调用之外返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
