@@ -98,6 +98,7 @@ Ett återanrop i Fabric som returnerar `false` eller `InteractionResult.FAIL` bl
 | `FlammableBlockRegistry` | Blockets nycklar `ignite` och `burn` |
 | Recept, taggar, framsteg och loot tables i `data/` | Samma filer i [pluginens `data/`](registries.md#in-a-data-pack) |
 | Recept som läggs till i kod | [`recipe_register`](registries.md#recipes) |
+| `LootTableEvents.MODIFY` | Lägg till pooler när tabellerna läses in med [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` i `"block_break"` och `"entity_death"` eller en [`"loot"`-leverantör](providers.md#loot) för de tabeller den täcker |
 | `BiomeModifications.addSpawn` för en egen mobb | [`spawns`](entities.md#spawning-by-itself) i mobbens definition |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |
@@ -138,5 +139,4 @@ Om inget av alternativen låter dig göra det du behöver kan du [öppna ett är
 ## Utan motsvarighet {#without-a-counterpart}
 
 - Calcite kan inte lägga till terrängdetaljer i befintliga biomer från kod som `BiomeModifications.addFeature` gör. Skicka i stället med hela biomfilen i `data/`.
-- Det går inte att återskapa `LootTableEvents.MODIFY` för kistor och andra behållare. Skicka med hela tabellen i stället.
 - En plugin kan inte använda ett Java-bibliotek och andra Fabric-moddar kan inte anropa den.

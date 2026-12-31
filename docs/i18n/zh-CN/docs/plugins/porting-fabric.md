@@ -98,6 +98,7 @@ Fabric 中返回 `false` 或 `InteractionResult.FAIL` 的回调，要改写为�
 | `FlammableBlockRegistry` | 方块的 `ignite` 和 `burn` 键 |
 | `data/` 中的配方、标签、进度和战利品表 | 将相同的文件放在[插件的 `data/`](registries.md#in-a-data-pack) 中 |
 | 在代码中添加的配方 | [`recipe_register`](registries.md#recipes) |
+| `LootTableEvents.MODIFY` | 加载战利品表时追加池，使用 [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `"block_break"` 和 `"entity_death"` 中的 `drops`，或用 [`"loot"` 提供者](providers.md#loot)处理其支持的战利品表 |
 | 为自定义生物调用 `BiomeModifications.addSpawn` | 在生物定义中设置 [`spawns`](entities.md#spawning-by-itself) |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |
@@ -138,5 +139,4 @@ Calcite 不支持 mixin。先弄清楚 mixin 要做什么，再依次尝试以�
 ## 没有对应功能的情况 {#without-a-counterpart}
 
 - Calcite 无法像 `BiomeModifications.addFeature` 那样通过代码向现有生物群系添加地物。请在 `data/` 中提供完整的生物群系文件。
-- 对于箱子和其他容器，无法照搬 `LootTableEvents.MODIFY` 的做法。请提供完整的战利品表。
 - 插件无法使用 Java 库，其他 Fabric 模组也无法调用插件。

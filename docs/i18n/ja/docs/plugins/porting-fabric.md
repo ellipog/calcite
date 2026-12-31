@@ -98,6 +98,7 @@ pub fn count(ctx: RegionCtx, e: Event) ! AbiError {
 | `FlammableBlockRegistry` | ブロックの `ignite` キーと `burn` キー |
 | `data/` にあるレシピ、タグ、進捗、ルートテーブル | 同じファイルを[プラグインの `data/`](registries.md#in-a-data-pack) に配置 |
 | コードで追加するレシピ | [`recipe_register`](registries.md#recipes) |
+| `LootTableEvents.MODIFY` | テーブルの読み込み時にプールを追加するには [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `"block_break"` と `"entity_death"` の `drops`、または [`"loot"` プロバイダー](providers.md#loot)（対応するテーブルのみ） |
 | 独自の Mob に対する `BiomeModifications.addSpawn` | その Mob の定義にある [`spawns`](entities.md#spawning-by-itself) |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |
@@ -138,5 +139,4 @@ Calcite には mixin がありません。まず mixin の目的を確認して�
 ## 対応する機能がないもの {#without-a-counterpart}
 
 - Calcite では `BiomeModifications.addFeature` のように、コードから既存のバイオームにフィーチャーを追加することはできません。代わりに、バイオームのファイルを丸ごと `data/` に含めてください。
-- チェストなどのコンテナでは `LootTableEvents.MODIFY` と同じ処理はできません。代わりに、ルートテーブル全体を同梱してください。
 - プラグインから Java ライブラリを使うことも、ほかの Fabric MOD からプラグインを呼び出すこともできません。

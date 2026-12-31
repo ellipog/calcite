@@ -98,6 +98,7 @@ A Fabric callback that returns `false` or `InteractionResult.FAIL` becomes a han
 | `FlammableBlockRegistry` | The `ignite` and `burn` keys of the block |
 | Recipes, tags, advancements and loot tables in `data/` | The same files in the [plugin's `data/`](registries.md#in-a-data-pack) |
 | Recipes added in code | [`recipe_register`](registries.md#recipes) |
+| `LootTableEvents.MODIFY` | Append pools when tables load with [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` in `"block_break"` and `"entity_death"`, or a [`"loot"` provider](providers.md#loot) for the tables it covers |
 | `BiomeModifications.addSpawn` for a mob of your own | [`spawns`](entities.md#spawning-by-itself) in its definition |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |
@@ -138,5 +139,4 @@ If none of them reaches it, [open an issue](https://github.com/ellipog/calcite/i
 ## Without a counterpart
 
 - Calcite can't add features to existing biomes from code, as `BiomeModifications.addFeature` does. Ship the whole biome file in `data/` instead.
-- `LootTableEvents.MODIFY` can't be copied for chests and other containers. Ship the whole table instead.
 - A plugin can't use a Java library, and other Fabric mods can't call it.

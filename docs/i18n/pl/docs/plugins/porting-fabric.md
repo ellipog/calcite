@@ -98,6 +98,7 @@ Funkcję zwrotną Fabric, która zwraca `false` lub `InteractionResult.FAIL`, za
 | `FlammableBlockRegistry` | Klucze `ignite` i `burn` bloku |
 | Receptury, tagi, postępy i tabele łupów w `data/` | Te same pliki w [katalogu `data/` wtyczki](registries.md#in-a-data-pack) |
 | Receptury dodawane w kodzie | [`recipe_register`](registries.md#recipes) |
+| `LootTableEvents.MODIFY` | Dodaj pule podczas wczytywania tabel za pomocą [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` w zdarzeniach `"block_break"` i `"entity_death"` lub [dostawca `"loot"`](providers.md#loot) dla obsługiwanych przez niego tabel |
 | `BiomeModifications.addSpawn` dla własnego moba | [`spawns`](entities.md#spawning-by-itself) w definicji moba |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |
@@ -138,5 +139,4 @@ Jeśli żadne z tych rozwiązań nie pozwala zareagować w odpowiednim momencie,
 ## Co nie ma odpowiednika {#without-a-counterpart}
 
 - W Calcite nie możesz z poziomu kodu dodawać elementów terenu do istniejących biomów tak jak za pomocą `BiomeModifications.addFeature`. Dołącz cały plik biomu w katalogu `data/`.
-- W przypadku skrzyń i innych pojemników nie da się odtworzyć działania `LootTableEvents.MODIFY`. Dołącz całą tabelę łupów.
 - Wtyczka nie może korzystać z bibliotek Javy, a inne mody na platformie Fabric nie mogą jej wywoływać.

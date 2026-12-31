@@ -98,6 +98,7 @@ Für `ServerEntityEvents.ENTITY_LOAD` gibt es keine genaue Entsprechung. `"entit
 | `FlammableBlockRegistry` | Die Schlüssel `ignite` und `burn` des Blocks |
 | Rezepte, Tags, Fortschritte und Beutetabellen in `data/` | Dieselben Dateien im [Ordner `data/` des Plugins](registries.md#in-a-data-pack) |
 | Im Code hinzugefügte Rezepte | [`recipe_register`](registries.md#recipes) |
+| `LootTableEvents.MODIFY` | Beim Laden der Tabellen Pools hinzufügen mit [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` in `"block_break"` und `"entity_death"` oder ein [`"loot"`-Provider](providers.md#loot) für die Tabellen, die er abdeckt |
 | `BiomeModifications.addSpawn` für einen eigenen Mob | [`spawns`](entities.md#spawning-by-itself) in der Definition des Mobs |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |
@@ -138,5 +139,4 @@ Falls du damit nicht an der richtigen Stelle eingreifen kannst, [öffne ein Issu
 ## Ohne Entsprechung {#without-a-counterpart}
 
 - In Calcite kannst du vorhandenen Biomen nicht wie mit `BiomeModifications.addFeature` per Code neue Features hinzufügen. Liefere die vollständige Biomdatei in `data/` mit.
-- Für Truhen und andere Behälter lässt sich `LootTableEvents.MODIFY` nicht nachbilden. Liefere die vollständige Beutetabelle mit.
 - Ein Plugin kann keine Java-Bibliotheken verwenden. Andere Fabric-Mods können das Plugin nicht aufrufen.

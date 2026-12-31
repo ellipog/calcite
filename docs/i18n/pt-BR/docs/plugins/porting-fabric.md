@@ -98,6 +98,7 @@ Um callback do Fabric que retorna `false` ou `InteractionResult.FAIL` vira um ha
 | `FlammableBlockRegistry` | As chaves `ignite` e `burn` do bloco |
 | Receitas, tags, progressos e tabelas de saque em `data/` | Os mesmos arquivos em [`data/` do plugin](registries.md#in-a-data-pack) |
 | Receitas adicionadas por código | [`recipe_register`](registries.md#recipes) |
+| `LootTableEvents.MODIFY` | Adicione grupos ao carregar as tabelas com [`loot_table_add`](registries.md) |
 | `LootTableEvents.MODIFY_DROPS` | `drops` em `"block_break"` e `"entity_death"`, ou um [provedor de `"loot"`](providers.md#loot) para as tabelas que ele cobre |
 | `BiomeModifications.addSpawn` para um mob próprio | [`spawns`](entities.md#spawning-by-itself) na definição dele |
 | `CommandRegistrationCallback` | [`@command`](commands-and-permissions.md) |
@@ -138,5 +139,4 @@ Se nenhuma dessas opções permitir a mudança, [abra uma issue](https://github.
 ## O que não tem equivalente {#without-a-counterpart}
 
 - O Calcite não permite adicionar elementos a biomas existentes por código como faz `BiomeModifications.addFeature`. Inclua o arquivo completo do bioma em `data/`.
-- Não dá para reproduzir o comportamento de `LootTableEvents.MODIFY` para baús e outros contêineres. Inclua a tabela inteira.
 - Um plugin não pode usar uma biblioteca Java, e outros mods do Fabric não podem chamar o plugin.
