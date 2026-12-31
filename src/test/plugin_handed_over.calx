@@ -1,0 +1,181 @@
+/// What plugins are told of a player who does something or is hit, and what they read of them in the middle
+/// of it: their connection is handed over for the event, so whatever is said of them has to be read before
+/// that, and they have to be found with all they carry (CAL-2835). They dye a sheep and hit it, break an
+/// item frame, dress an armor stand, are pushed, run out of breath and shoot.
+module test.plugin_handed_over
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundAttack, ServerboundClientTickEnd, ServerboundInteract, ServerboundPlayerAction, ServerboundUseItem}
+import protocol.state.{State}
+import std.env.{variable}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.plugin_fixture.{fixture_dir, live_server, published, run_child}
+import world.pos.{BlockPos}
+
+const WATCHER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, ServerCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "watcher", api: "1.900")
+pub struct Watcher {
+    acted: Acted
+    broke: Broke
+    dressed: Dressed
+    pushed: Pushed
+    breathed: Breathed
+    shot: Shot
+}
+
+fn text(e: Event, name: str) -> String {
+    return if let Tag.String(said) = e.fields.find(name) { said.copy() } else { String() }
+}
+
+// Says what happened, whether `named` is Steve, and whether they're found with what's in their first slot.
+fn tell(ctx: ServerCtx, what: String, named: u64?) ! AbiError {
+    let steve = try ctx.player_by_name("Steve")
+    let entity = try ctx.player_entity(steve)
+    let is_steve = named == some(entity.raw) or named == some(steve.raw)
+    let item = try ctx.inventory_get(try ctx.player_inventory(steve), 0)
+    try ctx.log(LOG_LEVEL_INFO, "{what}: Steve {is_steve}, carries {not item.is_empty()}")
+}
+
+@on("entity_act")
+pub fn acted(ctx: ServerCtx, e: Event) ! AbiError {
+    let act = text(e, "act")
+    if act == "dye" { try tell(ctx, "dye {text(e, "word")}", e.get<u64>("other")) }
+    if act == "reset_cooldown" { try tell(ctx, act, e.get<u64>("entity")) }
+}
+
+@on("hanging_break")
+pub fn broke(ctx: ServerCtx, e: Event) ! AbiError {
+    try tell(ctx, "break by {text(e, "cause")}", e.get<u64>("by"))
+}
+
+@on("stand_swap")
+pub fn dressed(ctx: ServerCtx, e: Event) ! AbiError {
+    try tell(ctx, "dress {text(e, "slot")}", e.get<u64>("player"))
+}
+
+@on("entity_knockback")
+pub fn pushed(ctx: ServerCtx, e: Event) ! AbiError {
+    try tell(ctx, String("push"), e.get<u64>("entity"))
+}
+
+@on("entity_air")
+pub fn breathed(ctx: ServerCtx, e: Event) ! AbiError {
+    if e.get<i32>("air") == some(299) { try tell(ctx, String("breath"), e.get<u64>("entity")) }
+}
+
+@on("entity_shoot")
+pub fn shot(ctx: ServerCtx, e: Event) ! AbiError {
+    try tell(ctx, String("shot"), e.get<u64>("entity"))
+}
+"#
+
+fn heard(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    let d = mut rig.server.driver.value else panic("no plugins")
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, line) => out.push(line.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn told(rig: mut Rig, what: str) {
+    let got = heard(mut rig)
+    assert(got.contains("{what}: Steve true, carries true"), "wanted {what} of Steve, who carries something, heard {got}")
+}
+
+// Runs `line`, and gives the number the client in `at` knows by which what it brought.
+fn comes(rig: mut Rig, at: usize, line: str) -> i32 {
+    rig.clients[at].seen.clear()
+    rig.console(line)
+    rig.tick_n(3)
+    let seen = rig.clients[at].seen.copy()
+    assert(not seen.is_empty(), "{line}: nothing came")
+    return seen[seen.len() - 1]
+}
+
+fn uses(rig: mut Rig, at: usize, id: i32) {
+    rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+}
+
+fn hits(rig: mut Rig, at: usize, id: i32) {
+    rig.send(at, packet(ServerboundAttack { entity_id: id }, State.Play))
+    rig.tick()
+}
+
+fn exercise(dir: String) {
+    var rig = live_server(dir.copy(), [])
+    let steve = rig.join("Steve")
+    for line in ["gamerule spawn_mobs false", "gamemode survival Steve", "tp Steve 0.5 -60 1.5 0 0", "item replace entity Steve hotbar.0 with blue_dye 5"] { rig.console(line) }
+    rig.tick_n(3)
+    rig.accept_pending(steve)
+    rig.tick_n(3)
+
+    let sheep = comes(mut rig, steve, "summon sheep 2.5 -60 1.5 \{NoAI:1b,Color:0b\}")
+    _ = heard(mut rig)
+    uses(mut rig, steve, sheep)
+    told(mut rig, "dye blue")
+    hits(mut rig, steve, sheep)
+    told(mut rig, "reset_cooldown")
+
+    rig.console("setblock 0 -59 4 stone")
+    let frame = comes(mut rig, steve, "summon item_frame 0 -59 3 \{Facing:2b\}")
+    _ = heard(mut rig)
+    hits(mut rig, steve, frame)
+    told(mut rig, "break by entity")
+
+    let stand = comes(mut rig, steve, "summon armor_stand -1.5 -60 1.5")
+    rig.console("item replace entity Steve hotbar.0 with iron_helmet 1")
+    rig.console("item replace entity Steve hotbar.1 with arrow 5")
+    rig.tick()
+    _ = heard(mut rig)
+    uses(mut rig, steve, stand)
+    told(mut rig, "dress head")
+
+    rig.console("item replace entity Steve hotbar.0 with bow")
+    rig.tick()
+    _ = heard(mut rig)
+    rig.console("damage Steve 1 mob_attack by @e[type=sheep,limit=1]")
+    rig.tick()
+    told(mut rig, "push")
+
+    rig.send(steve, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    for _ in 0..25 {
+        rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.tick()
+    }
+    _ = heard(mut rig)
+    rig.send(steve, packet(ServerboundPlayerAction { action: 5, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0, sequence: 0 }, State.Play))
+    rig.tick()
+    told(mut rig, "shot")
+
+    rig.console("execute at Steve run fill ~-1 -60 ~-1 ~1 -57 ~1 water")
+    rig.tick_n(2)
+    told(mut rig, "breath")
+
+    // They have all of it back, and are still in the game.
+    let left = answer(mut rig, "data get entity Steve Inventory")
+    assert(left.contains("minecraft:bow") and left.contains("minecraft:arrow"), "Steve is left with {left}")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_HANDED_OVER_DIR") {
+        exercise(dir)
+        println("ok")
+        return
+    }
+    let dir = fixture_dir("CALCITE_HANDED_OVER_FIXTURES", "watcher", WATCHER, "\"events\", \"whole_world\"", "1.900")
+    if published(dir.copy(), "CALCITE_BUILD_HANDED_OVER_FIXTURES", "watcher") { return }
+    run_child("plugin_handed_over", "CALCITE_HANDED_OVER_DIR", dir)
+    println("ok")
+}
