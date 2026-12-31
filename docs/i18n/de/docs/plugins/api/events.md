@@ -5104,7 +5104,7 @@ Eine Entität kommt gleich in ihre Welt. Ein Abbruch verhindert das, das Entfern
 | `kind` | `str` | nein | Ihr Typ, etwa `minecraft:zombie`. Hosts ab 1.900 senden es. Optional. |
 | `world` | [`handle:world`](README.md#handles) | nein | Ihre Welt. Hosts ab 1.900 senden es. Optional. |
 | `at` | `vec3` | nein | Wo sie erscheint. Hosts ab 1.900 senden es. Optional. |
-| `placer` | [`handle:player`](README.md#handles) | nein | Der Spieler, der sie platziert, bei allem, was aus einem Gegenstand entsteht: ein Gemälde, ein Rahmen, ein Boot, eine Lore, ein Rüstungsständer, ein Enderkristall oder ein Kissen. Hosts ab 1.900 senden es. Optional. |
+| `placer` | [`handle:player`](README.md#handles) | nein | Der Spieler, der sie platziert, bei allem, was aus einem Gegenstand entsteht: ein Gemälde, ein Rahmen, ein Leinenknoten, ein Boot, eine Lore, ein Rüstungsständer, ein Enderkristall oder ein Kissen. Hosts ab 1.900 senden es. Optional. |
 | `on` | `block_pos` | nein | Der Block, an dem `placer` sie platziert. Hosts ab 1.900 senden es. Optional. |
 | `face` | [`enum:Face`](types.md#face) | nein | Die Seite dieses Blocks. Hosts ab 1.900 senden es. Optional. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die `placer` benutzt. Hosts ab 1.900 senden es. Optional. |

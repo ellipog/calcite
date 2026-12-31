@@ -1,0 +1,228 @@
+/// What a projectile does when a converted plugin refuses its hit, on a live server (CAL-2839), as recorded on Paper 26.4.1 (round 168): at a block
+/// all it would do anyway, and past an entity it flies on to what's behind it. One of Calcite's own that refuses the same hit still has a thrown
+/// item gone without its effect, as the guide says, whichever of the two is asked first.
+module test.plugin_java_refused_hits
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, use_item}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+
+const HITS: str = #"
+field String way
+enable
+  way = "looks"
+command does
+  way = Arrays.asList(args).get(0) as String
+on ProjectileHitEvent
+  log "hits", e.getEntity().getType(), e.getHitBlockFace()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+on PotionSplashEvent
+  log "splashes", e.getAffectedEntities().size()
+on LingeringPotionSplashEvent
+  log "lingers", e.getAreaEffectCloud().getType()
+on ExpBottleEvent
+  log "spills", e.getEntity().getType()
+on EntityExplodeEvent
+  log "explodes", e.getEntity().getType()
+on FireworkExplodeEvent
+  log "bursts", e.getEntity().getType()
+on BlockIgniteEvent
+  log "lights", e.getCause()
+  if Objects.nonNull(e.getPlayer())
+    log "for", e.getPlayer().getName()
+  end
+on PlayerTeleportEvent
+  log "teleports", e.getCause()
+on EntityDamageByEntityEvent
+  log "hurts", e.getEntity().getType(), e.getDamager().getType()
+"#
+
+// Refuses every hit on a block at z = 10.
+const KEEPER: str = ##"
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "keeper", api: "1.900")
+pub struct Keeper {
+    keeps: Keeps
+}
+
+@on("projectile_hit")
+pub fn keeps(ctx: RegionCtx, e: Event) ! AbiError {
+    let pos = e.fields.find("pos") else return
+    let Tag.IntArray(at) = pos else return
+    if at[2] == 10 { try Event.cancel(ctx, true) }
+}
+"##
+
+const HEALING: str = "Item:\{id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:healing\"\}\}\},"
+const LINGERS: str = "Item:\{id:\"minecraft:lingering_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:healing\"\}\}\},"
+const WATER: str = "Item:\{id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:water\"\}\}\},"
+const ROCKET: str = "ShotAtAngle:1b,LifeTime:60,FireworksItem:\{id:\"minecraft:firework_rocket\",count:1,components:\{\"minecraft:fireworks\":\{explosions:[\{shape:\"small_ball\",colors:[I;16711680]\}]\}\}\},"
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+}
+
+impl Scene {
+    // The wall as it was, with nothing else there but what `lines` put there, and the plugin going its `way`.
+    fn sets(mut self, way: str, z: i32, lines: List<String>) {
+        self.s.rig.console("kill @e[type=!player]")
+        self.s.rig.console("fill 1 -61 -2 8 -61 12 grass_block")
+        self.s.rig.console("fill 1 -60 -2 8 -56 12 air")
+        self.s.rig.console("fill 6 -60 {z - 2} 8 -56 {z + 2} stone")
+        for l in lines { self.s.rig.console(l) }
+        self.s.rig.tick_n(2)
+        self.s.rig.console("kill @e[type=item]")
+        self.s.rig.console("does {way}")
+        self.s.rig.tick()
+        _ = self.heard()
+    }
+
+    // One of `kind` flies at the wall from 3 blocks away. Gives what the plugin heard.
+    fn shoots(mut self, kind: str, more: str, z: i32) -> List<String> {
+        self.s.rig.console("summon {kind} 2.5 -59.3 {z}.5 \{{more}NoGravity:1b,Motion:[1d,0d,0d]\}")
+        self.s.rig.tick_n(8)
+        return self.heard()
+    }
+
+    fn heard(mut self) -> List<String> {
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.starts_with("[Hits] ") or l.starts_with("[hits] ")).map(|l| l[7..].copy())
+        self.s.log.clear()
+        return all
+    }
+
+    fn is_so(mut self, what: String, test: String, is: bool) {
+        let said = answer_fast(mut self.s.rig, "execute if {test}")
+        self.s.want(said.contains("passed") == is, "{what}: whether {test}: {said}")
+    }
+
+    // At the wall, each does what it does without a word from anybody, and is gone.
+    fn at_blocks(mut self) {
+        let kinds: List<(str, str, List<String>)> = [
+            ("snowball", "", []), ("egg", "", []), ("llama_spit", "", []), ("shulker_bullet", "", []),
+            ("experience_bottle", "", ["spills EXPERIENCE_BOTTLE"]),
+            // One for the water, which goes to nobody here, and one for the cow.
+            ("splash_potion", HEALING, ["splashes 0", "splashes 1"]),
+            ("lingering_potion", LINGERS, ["splashes 0", "lingers AREA_EFFECT_CLOUD"]),
+            ("wind_charge", "", ["explodes WIND_CHARGE"]),
+            ("fireball", "ExplosionPower:1b,", ["explodes FIREBALL"]),
+            ("wither_skull", "", ["explodes WITHER_SKULL"]),
+            ("small_fireball", "", ["lights FIREBALL"]),
+            ("dragon_fireball", "", []),
+            ("firework_rocket", ROCKET, ["bursts FIREWORK_ROCKET"]),
+        ]
+        for (kind, more, then) in kinds {
+            var want: List<String> = ["hits {kind.to_upper_root()} WEST"]
+            want.extend(then)
+            for way in ["looks", "refuses"] {
+                let cow: List<String> = if kind == "splash_potion" { ["summon cow 4.5 -60 2.5 \{NoAI:1b\}"] } else { [] }
+                self.sets(way, 0, cow)
+                let told = self.shoots(kind, more, 0)
+                self.s.want(told == want, "a {kind} at a block, it {way}: {told}")
+                self.is_so("a {kind} at a block, it {way}", "entity @e[type={kind}]", false)
+                if kind == "dragon_fireball" or kind == "lingering_potion" { self.is_so("a {kind} at a block, it {way}", "entity @e[type=area_effect_cloud]", true) }
+                if kind == "experience_bottle" { self.is_so("a {kind} at a block, it {way}", "entity @e[type=experience_orb]", true) }
+            }
+        }
+        // The fire of one that a player shot is theirs (round 168).
+        let said = answer_fast(mut self.s.rig, "data get entity Ann UUID")
+        self.sets("looks", 0, [])
+        self.s.rig.console("summon small_fireball 2.5 -59.3 0.5 \{Owner:{said[said.find("[") ?? 0..].trim()},NoGravity:1b,Motion:[1d,0d,0d]\}")
+        self.s.rig.tick_n(8)
+        let anns = self.heard()
+        self.s.want(anns == ["hits SMALL_FIREBALL WEST", "lights FIREBALL", "for Ann"], "Ann's small fireball at a block: {anns}")
+        // Water puts the fire out.
+        for way in ["looks", "refuses"] {
+            self.sets(way, 0, ["setblock 5 -61 0 netherrack", "setblock 5 -60 0 fire"])
+            _ = self.shoots("splash_potion", WATER, 0)
+            self.is_so("a bottle of water, it {way}", "block 5 -60 0 fire", false)
+        }
+        // An arrow sticks, and that's the one hit.
+        self.sets("refuses", 0, [])
+        let stuck = self.shoots("arrow", "", 0)
+        self.s.want(stuck == ["hits ARROW WEST"], "an arrow at a block: {stuck}")
+        self.is_so("an arrow at a block", "entity @e[type=arrow,nbt=\{inGround:1b\}]", true)
+    }
+
+    // Ann's pearl takes her along, and hurts her.
+    fn throws_pearl(mut self) {
+        self.sets("refuses", 0, ["tp Ann 0.5 -60 0.5 -90 0", "item replace entity Ann weapon.mainhand with ender_pearl"])
+        self.s.rig.accept_pending(self.ann)
+        self.s.rig.tick()
+        _ = self.heard()
+        self.s.rig.send(self.ann, use_item(1, -90.0f32, 0.0f32))
+        self.s.rig.tick_n(10)
+        let told = self.heard()
+        self.s.want(told == ["hits ENDER_PEARL WEST", "teleports ENDER_PEARL", "hurts PLAYER ENDER_PEARL"], "a pearl at a block: {told}")
+        self.is_so("a pearl at a block", "entity @a[name=Ann,x=4,y=-61,z=-2,dx=3,dy=5,dz=5]", true)
+        self.s.rig.accept_pending(self.ann)
+        self.s.rig.console("tp Ann -6.5 -60 0.5 -90 0")
+        self.s.rig.tick_n(2)
+        self.s.rig.accept_pending(self.ann)
+    }
+
+    // Past the cow it goes on, which it doesn't meet again, to the wall behind it.
+    fn at_a_cow(mut self) {
+        for (kind, then) in [("snowball", ""), ("arrow", ""), ("wind_charge", "explodes WIND_CHARGE")] {
+            self.sets("refuses", 0, ["summon cow 4.5 -60 0.5 \{NoAI:1b\}"])
+            let told = self.shoots(kind, "", 0)
+            var want: List<String> = ["hits {kind.to_upper_root()} null", "hits {kind.to_upper_root()} WEST"]
+            if not then.is_empty() { want.push(String(then)) }
+            self.s.want(told == want, "a {kind} at a cow: {told}")
+            self.is_so("a {kind} at a cow", "entity @e[type=cow,nbt=\{Health:10f\}]", true)
+        }
+    }
+
+    // Where Calcite's own refuses it, nothing comes of a bottle, whatever the converted one says.
+    fn beside_calcites(mut self) {
+        for way in ["looks", "refuses"] {
+            self.sets(way, 10, [])
+            let told = self.shoots("experience_bottle", "", 10)
+            self.s.want(told == ["hits EXPERIENCE_BOTTLE WEST"], "refused by Calcite's own, the other {way}: {told}")
+            self.is_so("refused by Calcite's own, the other {way}", "entity @e[type=experience_bottle]", false)
+            self.is_so("refused by Calcite's own, the other {way}", "entity @e[type=experience_orb]", false)
+        }
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Hits.jar")
+    write(jar.copy(), plugin_jar("Hits", HITS))!
+    let made = convert(calx, [jar], join(plugins, "hits.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    assert(build_plugin(dir.copy(), "keeper", String(KEEPER), "\"events\"", true, "1.900"), "building keeper needs calx")
+    var t = Scene { s: Server.start(dir.copy(), plugins: 2) }
+    t.s.rig.console("gamerule minecraft:spawn_mobs false")
+    t.ann = t.s.join("Ann")
+    t.s.rig.accept_pending(t.ann)
+    for l in ["gamemode survival Ann", "effect give Ann resistance infinite 4 true", "tp Ann -6.5 -60 0.5 -90 0"] { t.s.rig.console(l) }
+    t.s.rig.tick_n(3)
+    t.s.rig.accept_pending(t.ann)
+    t.at_blocks()
+    t.throws_pearl()
+    t.at_a_cow()
+    t.beside_calcites()
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

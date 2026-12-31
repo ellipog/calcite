@@ -53078,7 +53078,10 @@ impl Network {
         let queued = self.levels[d].queue.len()
         let outcome = self.located_region_event(d, EVENT_PROJECTILE_HIT, fields, mth_floor(px), mth_floor(pz), none, 0, chunks)
         self.keep_orders(d, queued, sent)
-        return (self.take_entities(d), not outcome.cancelled)
+        var all = self.take_entities(d)
+        // For a plugin made for Paper it comes to nothing only for the block. The projectile does there what it always does (CAL-2839).
+        if outcome.cancelled and outcome.refused_by_paper and pos != none and self.follows_paper() { all.list.spare_block() }
+        return (all, not outcome.cancelled)
     }
 
     // What the queue of the level `d` has past its first `queued`, which plugins asked for as they
@@ -121217,6 +121220,41 @@ impl Network {
         return by == 0 or not cancelled
     }
 
+    // Whether plugins let the player `con` tie the leash of `m` to `to`, whose box is `b`, and it still can be then. `all`, the level's entities, are
+    // back in the level `d` while they're asked.
+    fn tie_let(mut self, all: own LevelEntities, d: usize, m: i32, to: i32, b: Aabb, con: mut Connection, hand: i32) -> (LevelEntities, bool) {
+        if not self.plugins_listen(EVENT_ENTITY_LEASH) { return (all, true) }
+        self.put_entities(d, all)
+        let may = self.leash_let(d, m, to, mut con, hand, "tie")
+        let es = self.take_entities(d)
+        let still = may and es.list.tether_may_tie(m, b, to)
+        return (es, still)
+    }
+
+    // The shears of the player `con` on the leashes of `mobs`, which `holder` holds: each let go that plugins let go, a step of it added to `steps`
+    // with the `knot` it leaves. Whether any was. The player's client is told that one they keep is still tied, as on Paper (round 169).
+    fn cut_leads(mut self, all: own LevelEntities, d: usize, mobs: List<i32>, holder: i32, knot: i32, con: mut Connection, hand: i32, steps: mut List<LeashStep>) -> (LevelEntities, bool) {
+        var es = all
+        var is_cut = false
+        let asks = self.plugins_listen(EVENT_ENTITY_LEASH)
+        for m in mobs {
+            if asks {
+                self.put_entities(d, es)
+                let may = self.leash_let(d, m, -1, mut con, hand, "player")
+                es = self.take_entities(d)
+                if not may {
+                    self.send(mut con, ClientboundSetEntityLink { source: m, dest: holder }, State.Play)
+                    continue
+                }
+            }
+            if let at = es.list.tether_untie(m) {
+                steps.push(LeashStep { source: m, dest: 0, drop: some(at), knot: knot })
+                is_cut = true
+            }
+        }
+        return (es, is_cut)
+    }
+
     // The mob `mob` of the level `d`, out of its level's entities `es`, back among them while plugins are
     // asked whether the player `con` may tie its leash to the entity `holder`, or untie it, `leash_let`.
     // The mob as they left it, none where they took it away, and whether they may.
@@ -128580,7 +128618,10 @@ impl Network {
             self.put_entities(d, es)
             knot = self.take_entity_id()
             let seed = self.entity_seed(knot)
+            // Who ties it is told of with the knot, as of what else hangs, as recorded on Paper 26.4.1 (round 166).
+            self.places(con, (x, y, z), UP, 0, held_in(con, 0) ?? Tag.Compound(JavaHashMap<String, Tag>()))
             self.add_knot_with(d, LeashKnot.made(knot, seed, (x, y, z)), mut con)
+            _ = self.kept_from_placing(mut con)
             es = self.take_entities(d)
         }
         let k = es.list.lend_knot(knot) else {
@@ -128708,25 +128749,27 @@ impl Network {
         // Its game event, made by the player where it is (CAL-708): `SHEAR` as it's cut free,
         // `dropAllLeashConnections`, else `BLOCK_ATTACH` as leashes are tied to it or taken from it.
         var knot_event: str? = none
-        if item == "minecraft:shears" {
-            let mobs = all.list.leashed_to(kid, false, 0u64, leash_area(kb))
-            for m in mobs {
-                if let at = all.list.tether_untie(m) {
-                    steps.push(LeashStep { source: m, dest: 0, drop: some(at), knot: kid })
+        for turn in 0..2 {
+            // Where plugins refused the shears and then all else a click does, they're asked about the shears once more, as on Paper (round 169).
+            if not used and item == "minecraft:shears" {
+                let mobs = all.list.leashed_to(kid, false, 0u64, leash_area(kb))
+                let (left, is_cut) = self.cut_leads(all, d, mobs, kid, kid, mut con, hand, mut steps)
+                all = left
+                if is_cut {
+                    sounds.push(EntitySound { sound: String("item.shears.snip"), x: f64(fx) + 0.5, y: f64(fy) + 0.5, z: f64(fz) + 0.5, volume: 1.0f32, pitch: 1.0f32, source: PLAYERS })
+                    used = true
+                    wear = 1
+                    knot_event = some("minecraft:shear")
                 }
             }
-            if not mobs.is_empty() {
-                sounds.push(EntitySound { sound: String("item.shears.snip"), x: f64(fx) + 0.5, y: f64(fy) + 0.5, z: f64(fz) + 0.5, volume: 1.0f32, pitch: 1.0f32, source: PLAYERS })
-                used = true
-                wear = 1
-                knot_event = some("minecraft:shear")
-            }
-        }
-        if not used {
+            if used or turn == 1 { break }
             let player_box = box_in(con.player, pose, con.player.x, con.player.y, con.player.z)
             var attached = false
             for m in all.list.leashed_to(lead_holder.id, true, lead_holder.object, leash_area(player_box)) {
                 if all.list.tether_may_tie(m, kb, kid) {
+                    let (left, may) = self.tie_let(all, d, m, kid, kb, mut con, hand)
+                    all = left
+                    if not may { continue }
                     let off = all.list.tether_tie(m, held_knot)
                     steps.push(LeashStep { source: m, dest: kid, off: off })
                     attached = true
@@ -128736,6 +128779,10 @@ impl Network {
             if not attached and not secondary {
                 for m in all.list.leashed_to(kid, false, 0u64, leash_area(kb)) {
                     if all.list.tether_may_tie(m, player_box, lead_holder.id) {
+                        // Plugins may keep it there, as on Paper (round 166).
+                        let (left, may) = self.tie_let(all, d, m, lead_holder.id, player_box, mut con, hand)
+                        all = left
+                        if not may { continue }
                         let off = all.list.tether_tie(m, lead_holder)
                         steps.push(LeashStep { source: m, dest: lead_holder.id, knot: kid, off: off })
                         moved = true
@@ -128743,7 +128790,7 @@ impl Network {
                 }
             }
             if attached or moved {
-                if let s = tied_sound {
+                if let s = tied_sound.copy() {
                     sounds.push(s)
                 }
                 used = true
@@ -155564,21 +155611,43 @@ impl Network {
             }
         }
         if before and leash_done == none and item == "minecraft:shears" {
-            let held_by_it = es.list.leashed_to(mob.living.body.id, false, 0u64, leash_area(mob_box))
+            let id = mob.living.body.id
+            let held_by_it = es.list.leashed_to(id, false, 0u64, leash_area(mob_box))
             var cut = false
             let (mx, my, mz) = (mob.living.body.x, mob.living.body.y, mob.living.body.z)
+            var may = true
+            if let held_by = mob.leash_holder() {
+                if self.plugins_listen(EVENT_ENTITY_LEASH) {
+                    let (asked, left, said) = self.mob_leash_let(es, d, mob, -1, mut con, hand, "player")
+                    es = asked
+                    may = said
+                    let there = left else {
+                        self.put_entities(d, es)
+                        self.holding_drops = false
+                        return true
+                    }
+                    mob = there
+                    if not may { self.send(mut con, ClientboundSetEntityLink { source: id, dest: held_by.id }, State.Play) }
+                }
+            }
             // The knot it was tied to, gone once nothing's tied to it, `notifyLeasheeRemoved`
             // (CAL-1069).
             let knot = mob_knot(mob)
-            if mob.untie() {
-                leash_steps.push(LeashStep { source: mob.living.body.id, dest: 0, drop: some((mx, my, mz)), knot: knot })
+            if may and mob.untie() {
+                leash_steps.push(LeashStep { source: id, dest: 0, drop: some((mx, my, mz)), knot: knot })
                 cut = true
             }
-            for other in held_by_it {
-                if let at = es.list.tether_untie(other) {
-                    leash_steps.push(LeashStep { source: other, dest: 0, drop: some(at) })
+            if not held_by_it.is_empty() {
+                es.list.give_back_mob(mob)
+                let (left, is_cut) = self.cut_leads(es, d, held_by_it, id, 0, mut con, hand, mut leash_steps)
+                es = left
+                cut = cut or is_cut
+                let there = es.list.lend_mob(id) else {
+                    self.put_entities(d, es)
+                    self.holding_drops = false
+                    return true
                 }
-                cut = true
+                mob = there
             }
             if cut {
                 var out = Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 }
