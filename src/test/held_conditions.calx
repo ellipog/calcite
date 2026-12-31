@@ -1,0 +1,130 @@
+/// A data pack's `minecraft:tick` advancements, whose player conditions each ask for something else
+/// of the player, tested in one context a tick: their scores, statistics, recipes, advancements,
+/// slots, data and flags. Those that hold are awarded and no other, whatever was read for the one
+/// before. Then what they ask changes, and the rest are awarded. Then all are revoked, which gives
+/// the player a list of listeners of their own, and those that still hold are awarded again.
+/// Run from the repository's root, as it reads the server jar in oracle/jars/.
+module test.held_conditions
+
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import storage.level.{DataPacks, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+
+// The predicate `inner` of the player as a condition.
+fn player_is(inner: String) -> String {
+    return "\{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":\{{inner}\}\}"
+}
+
+// Their score in the objective `one` as a condition.
+fn score_is(want: i32) -> String {
+    return "\{\"type\":\"minecraft:entity_scores\",\"entity\":\"this\",\"scores\":\{\"one\":{want}\}\}"
+}
+
+fn of_player(inner: str) -> String {
+    let inside = "\"minecraft:type_specific/player\":\{{inner}\}"
+    return player_is(inside)
+}
+
+// The names of those of `asked` that the player has.
+fn held(rig: mut Rig, asked: List<(str, String, bool)>) -> String {
+    var out = String()
+    for (name, _, _) in asked {
+        if answer(mut rig, "execute if entity @a[advancements=\{held:{name}=true\}]").contains("Test passed") {
+            out.push_str(" {name}")
+        }
+    }
+    return out
+}
+
+pub fn main() {
+    // Each advancement's name, what it asks, and whether that holds at first. By name, each that
+    // asks for more is followed by one that asks for less, or for the same with another answer.
+    // Several ask for two things at once, as which is tested after which goes by their hashes.
+    let asked: List<(str, String, bool)> = [
+        ("a_score", score_is(5), true),
+        ("b_flags", player_is(String(#""minecraft:flags":{"is_sneaking":false}"#)), true),
+        ("c_score_later", score_is(6), false),
+        ("d_stat", of_player(#""stats":[{"type":"minecraft:custom","stat":"minecraft:jump","value":{"max":0}}]"#), true),
+        ("e_stat_other", of_player(#""stats":[{"type":"minecraft:custom","stat":"minecraft:deaths","value":{"min":1}}]"#), false),
+        ("f_recipe", of_player(#""recipes":{"minecraft:stick":false}"#), true),
+        ("g_recipe_later", of_player(#""recipes":{"minecraft:stick":true}"#), false),
+        ("h_slot", player_is(String(#""minecraft:slots":{"hotbar.1":{"items":"minecraft:stone"}}"#)), true),
+        ("i_slot_later", player_is(String(#""minecraft:slots":{"hotbar.2":{"items":"minecraft:dirt"}}"#)), false),
+        ("i_two_ways_0", player_is(String(#""minecraft:nbt":"{foodLevel:20}","minecraft:slots":{"hotbar.1":{"items":"minecraft:stone"}}"#)), true),
+        ("i_two_ways_1", player_is(String(#""minecraft:nbt":"{foodLevel:20}","minecraft:slots":{"hotbar.1":{"items":"minecraft:stone"}}"#)), true),
+        ("i_two_ways_2", player_is(String(#""minecraft:nbt":"{foodLevel:20}","minecraft:slots":{"hotbar.1":{"items":"minecraft:stone"}}"#)), true),
+        ("i_two_ways_3", player_is(String(#""minecraft:nbt":"{foodLevel:20}","minecraft:slots":{"hotbar.1":{"items":"minecraft:stone"}}"#)), true),
+        ("j_done", of_player(#""advancements":{"held:z_never":false,"minecraft:story/root":false}"#), true),
+        ("k_done_later", of_player(#""advancements":{"held:z_never":false,"minecraft:story/root":true}"#), false),
+        ("l_data", player_is(String(#""minecraft:nbt":"{foodLevel:20}""#)), true),
+        ("m_data_later", player_is(String(#""minecraft:nbt":"{Tags:[\"later\"]}""#)), false),
+        ("n_score", score_is(5), true),
+        ("o_flags", player_is(String(#""minecraft:flags":{"is_on_fire":false}"#)), true),
+        ("z_never", player_is(String(#""minecraft:location":{"dimension":"minecraft:the_end"}"#)), false),
+    ]
+    let dir = temp_dir()!
+    let packs = join(dir.copy(), "packs")
+    let folder = join(packs.copy(), "held/data/held/advancement")
+    make_dir_all(folder.copy())!
+    write_text(join(packs.copy(), "held/pack.mcmeta"), String(#"{"pack":{"description":"held","min_format":129,"max_format":129}}"#))!
+    for (name, condition, _) in asked {
+        write_text(join(folder.copy(), "{name}.json"), "\{\"criteria\":\{\"c\":\{\"trigger\":\"minecraft:tick\",\"conditions\":\{\"player\":{condition}\}\}\}\}")!
+    }
+    var v = load_vanilla_data()
+    v.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("held-conditions"), String("Holder"), true)
+    var rig = made
+    rig.server.find_packs_at_start()
+    for c in ["scoreboard objectives add one dummy", "scoreboard players set Holder one 5", "scoreboard players set Other one 6", "item replace entity Holder hotbar.1 with minecraft:stone", "reload"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(2)
+    var first = String()
+    var all = String()
+    for (name, _, now) in asked {
+        if now {
+            first.push_str(" {name}")
+        }
+        if name != "z_never" {
+            // No one dies here.
+            if name != "e_stat_other" {
+                all.push_str(" {name}")
+            }
+        }
+    }
+    let got = held(mut rig, asked)
+    if got != first {
+        panic("at first:{got}, not{first}")
+    }
+    for c in ["scoreboard players set Holder one 6", "recipe give Holder minecraft:stick", "item replace entity Holder hotbar.2 with minecraft:dirt", "advancement grant Holder only minecraft:story/root", "tag Holder add later"] {
+        rig.console(String(c))
+    }
+    rig.tick_n(2)
+    let then = held(mut rig, asked)
+    if then != all {
+        panic("then:{then}, not{all}")
+    }
+    var again = String()
+    for (name, _, _) in asked {
+        if all.contains(" {name}") {
+            rig.console("advancement revoke Holder only held:{name}")
+            // These asked for what has changed since.
+            if name != "a_score" and name != "f_recipe" and name != "j_done" and name != "n_score" {
+                again.push_str(" {name}")
+            }
+        }
+    }
+    rig.tick_n(2)
+    let last = held(mut rig, asked)
+    if last != again {
+        panic("again:{last}, not{again}")
+    }
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+    println("ok")
+}

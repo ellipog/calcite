@@ -57007,6 +57007,56 @@ impl Network {
         return holds
     }
 
+    // `entity_condition_cached` of the player, whose context `given` one trigger's conditions share,
+    // so what they read of the player isn't copied for each of the thousands a data pack may have.
+    // What `condition` asks beyond it is given for its test alone, but for the scores, which stay,
+    // as nothing changes them till the trigger has gone over its criteria.
+    fn held_condition(mut self, con: Connection, d: usize, loot: Loot, f: Facts, condition: Tag, given: mut LootParams, reqs: CondReqs) -> bool {
+        let own_context = reqs.completion != none or reqs.asks.data or reqs.asks.components or reqs.asks.related or reqs.asks.looking or not reqs.stores.is_empty() or not reqs.attributes.is_empty() or not reqs.texts.is_empty()
+        if own_context or given.this == none {
+            let me = given.this else return false
+            return self.entity_condition_cached(con, d, loot, f, condition, me, reqs, given.clocks.copy())
+        }
+        if reqs.scores and not given.scores_given {
+            given.scores_given = true
+            for (holder, held) in self.world.scoreboard.scores {
+                for (objective, s) in held {
+                    given.scores.push((holder.copy(), objective.copy(), s.value))
+                }
+            }
+        }
+        if reqs.entities_needed {
+            if let me = given.this.take() {
+                given.this = some(self.player_asked_of(con, me, reqs.asks))
+            }
+        }
+        var missing = List<String>()
+        var random = self.levels[d].lend_level_random()
+        let holds = condition_holds(loot, f, self.levels[d], mut random, condition, given, mut missing)
+        self.levels[d].give_back_level_random(random)
+        if reqs.entities_needed {
+            if let me = given.this.take() {
+                var e = me
+                e.slots = none
+                e.stats = none
+                e.recipes = none
+                e.advancements = none
+                given.this = some(e)
+            }
+        }
+        for m in missing {
+            self.levels[d].unimplemented(m)
+        }
+        return holds
+    }
+
+    // The context `held_condition` tests the player's conditions in, their entity and the clocks as
+    // they are now, or none where the player can't be read.
+    fn held_context(mut self, con: Connection, d: usize) -> LootParams? {
+        let raw = self.looted(con) else return none
+        return some(LootParams { origin: some((con.player.x, con.player.y, con.player.z)), this_entity: true, this: self.teamed(some(raw)), clocks: self.clock_totals(d) })
+    }
+
     fn simple_trigger_plan(mut self, loot: Loot, trigger: str, entries: JavaHashMap<Listener, Shared<List<u8>>>) -> Shared<SimpleTriggerPlan> {
         self.fit_conditions(loot)
         if let found = self.simple_trigger_plans.find(trigger) {
@@ -57072,9 +57122,8 @@ impl Network {
         struct_checked: mut bool,
         cur_no_structs: mut bool,
         looted_failed: mut bool,
-        cached_me: mut LootEntity?,
+        held: mut LootParams?,
         cached_looked: mut List<LootEntity>?,
-        cached_clocks: mut List<(String, i64)>?,
         matched_ord: mut List<(usize, Listener)>,
     ) {
         for (ord, key, entry) in list {
@@ -57107,33 +57156,25 @@ impl Network {
                 if looted_failed {
                     continue
                 }
-                if cached_me == none {
-                    let raw = self.looted(con) else {
+                if held == none {
+                    held = self.held_context(con, d)
+                    if held == none {
                         looted_failed = true
                         continue
                     }
-                    cached_me = self.teamed(some(raw))
-                    if cached_me == none {
-                        looted_failed = true
-                        continue
-                    }
-                    cached_clocks = some(self.clock_totals(d))
                 }
-                if let base = cached_me {
-                    let clocks = match cached_clocks {
-                        some(c) => c.copy(),
-                        none => List<(String, i64)>(),
-                    }
+                if let given = mut held {
                     if reqs.mentions_looking {
                         if cached_looked == none {
                             cached_looked = some(self.looked_at(con))
                         }
+                        let base = given.this else continue
                         var me = base.copy()
                         me.looking_at = cached_looked.copy()
-                        if self.entity_condition_cached(con, d, loot, f, condition, me, reqs, clocks) {
+                        if self.entity_condition_cached(con, d, loot, f, condition, me, reqs, given.clocks.copy()) {
                             matched_ord.push((ord, key.copy()))
                         }
-                    } else if self.entity_condition_cached(con, d, loot, f, condition, base, reqs, clocks) {
+                    } else if self.held_condition(con, d, loot, f, condition, mut given, reqs) {
                         matched_ord.push((ord, key.copy()))
                     }
                 }
@@ -57175,10 +57216,9 @@ impl Network {
                 }
             }
             var matched_ord = List<(usize, Listener)>()
-            var cached_me: LootEntity? = none
+            var held: LootParams? = none
             var looted_failed = false
             var cached_looked: List<LootEntity>? = none
-            var cached_clocks: List<(String, i64)>? = none
             var biome_checked = false
             var cur_loaded = false
             var cur_biome_id = -1
@@ -57251,7 +57291,7 @@ impl Network {
                     con, d, shared.value, f, bx, by, bz, has_muted, dim_list,
                     mut biome_checked, mut cur_loaded, mut cur_biome_id,
                     mut struct_checked, mut cur_no_structs, mut looted_failed,
-                    mut cached_me, mut cached_looked, mut cached_clocks, mut matched_ord,
+                    mut held, mut cached_looked, mut matched_ord,
                 )
             }
             if not plan.value.any_dim_general.is_empty() {
@@ -57259,7 +57299,7 @@ impl Network {
                     con, d, shared.value, f, bx, by, bz, has_muted, plan.value.any_dim_general,
                     mut biome_checked, mut cur_loaded, mut cur_biome_id,
                     mut struct_checked, mut cur_no_structs, mut looted_failed,
-                    mut cached_me, mut cached_looked, mut cached_clocks, mut matched_ord,
+                    mut held, mut cached_looked, mut matched_ord,
                 )
             }
             if matched_ord.is_empty() {
@@ -57295,10 +57335,9 @@ impl Network {
         let env = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = env.value
         var matched = List<Listener>()
-        var cached_me: LootEntity? = none
+        var held: LootParams? = none
         var looted_failed = false
         var cached_looked: List<LootEntity>? = none
-        var cached_clocks: List<(String, i64)>? = none
         var biome_checked = false
         var cur_loaded = false
         var cur_biome_id = -1
@@ -57367,33 +57406,25 @@ impl Network {
                 if looted_failed {
                     continue
                 }
-                if cached_me == none {
-                    let raw = self.looted(con) else {
+                if held == none {
+                    held = self.held_context(con, d)
+                    if held == none {
                         looted_failed = true
                         continue
                     }
-                    cached_me = self.teamed(some(raw))
-                    if cached_me == none {
-                        looted_failed = true
-                        continue
-                    }
-                    cached_clocks = some(self.clock_totals(d))
                 }
-                if let base = cached_me {
-                    let clocks = match cached_clocks {
-                        some(c) => c.copy(),
-                        none => List<(String, i64)>(),
-                    }
+                if let given = mut held {
                     if reqs.mentions_looking {
                         if cached_looked == none {
                             cached_looked = some(self.looked_at(con))
                         }
+                        let base = given.this else continue
                         var me = base.copy()
                         me.looking_at = cached_looked.copy()
-                        if self.entity_condition_cached(con, d, shared.value, f, condition, me, reqs, clocks) {
+                        if self.entity_condition_cached(con, d, shared.value, f, condition, me, reqs, given.clocks.copy()) {
                             matched.push(key.copy())
                         }
-                    } else if self.entity_condition_cached(con, d, shared.value, f, condition, base, reqs, clocks) {
+                    } else if self.held_condition(con, d, shared.value, f, condition, mut given, reqs) {
                         matched.push(key.copy())
                     }
                 }
