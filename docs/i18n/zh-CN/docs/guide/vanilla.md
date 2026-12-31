@@ -91,6 +91,27 @@ Bukkit、Spigot 和 Paper 的插件不能在 Calcite 上运行。表中的插件
 
 ## 刻意保留的差异 {#deliberate-differences}
 
+Calcite 的目标是玩起来与原版完全一样。有意保留的差异都列在下面的清单里。其中大多与安全、崩溃、存档、日志和服务端所在的系统有关，没有一项会改变红石、战斗或生物 AI。清单之外的任何差异都是缺陷，欢迎[反馈](https://github.com/ellipog/calcite/issues/new?template=parity.yml)。
+
+### 会影响游戏内容的差异 {#what-changes-in-the-game}
+
+下面这些可能会改变游戏本身：
+
+| 差异 | 默认 | 恢复原版行为 |
+| --- | --- | --- |
+| 玩家相距较远时，生物自然生成、随机刻（例如作物生长）、降雨和降雪会在多个线程上运行。规则与原版相同，但随机结果不同，而且每个区域在一刻内各自计算生物上限，因此生物数量可能超出上限。参见[生物生成](../../../../../rig/differences/split-natural-spawning.md)、[随机刻](../../../../../rig/differences/split-random-ticks.md)和[拥挤区域](../../../../../rig/differences/split-hot-regions.md) | 有 3 个或更多处理器时开启 | `parallel-regions=false` |
+| 区块[加载和发送得更快](../../../../../rig/differences/chunk-sending.md)，因此某个区块可能更早或更晚开始运算 | 开启 | `player-chunk-loads=4`、`chunk-send-cap=64`、`chunk-send-boost=1` 和 `chunk-send-batches=1` |
+| `/locate` 能在任意距离以及其他维度找到最近的[结构](../../../../../rig/differences/locate-nearest.md)、[生物群系](../../../../../rig/differences/locate-biome-nearest.md)或[兴趣点](../../../../../rig/differences/locate-poi-anywhere.md)。末影之眼和海豚的搜索方式与原版相同 | 开启 | 无对应设置 |
+| 打开着箱子的玩家被传送走后，箱盖[不会停在错误的状态](../../../../../rig/differences/container-viewers.md) | 开启 | 无对应设置 |
+| 高速移动的玩家（例如使用激流）在卡顿后一次性送达多个移动时，[不会被拉回](../../../../../rig/differences/moves-after-hitch.md)，日志中关于移动过快的记录也更少 | 开启 | `late-move-ticks=0` 按原版方式检查移动 |
+| 大量 TNT 同时爆炸时，[可以分散到多个刻中处理](../../../../../rig/differences/tnt-max-tick-time.md) | 关闭 | 默认值 `tnt-max-tick-time=0` |
+| 矿车和船成堆时，[可以减少相互推挤的数量](../../../../../rig/differences/vehicle-crowd-limit.md) | 关闭 | 默认值 `vehicle-crowd-limit=0` |
+| 大量方块同时下落时，[可以依次等待](../../../../../rig/differences/falling-block-limit.md) | 关闭 | 默认值 `falling-block-limit=0` |
+
+这些设置位于 `calcite.properties`，修改后请重启服务器。相邻区块的树木、矿石或结构重叠时，方块[也可能不同](../../../../../rig/differences/chunk-generation-pipeline.md)，种子相同的两个原版服务器之间也会有类似差异。
+
+### 完整清单 {#the-whole-list}
+
 Calcite 每一处有意偏离原版的行为都会连同其对应的测试用例一起登记在案，确保修复不会掩盖真正的回归问题，也不会把缺陷误当成修复。每条差异均按类型归类：修复原版漏洞（`bug`）、封堵可利用缺陷（`exploit`）、Calcite 比原版多做的事（`feature`）、Calcite 表明自身身份（`identity`）、玩家察觉不到但测试框架能察觉的捷径（`performance`），或原版依赖 JVM/系统环境的行为（`platform`）。
 
 <!-- differences -->

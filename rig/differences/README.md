@@ -9,22 +9,7 @@ Calcite matches vanilla bit for bit, except where it means not to: a vanilla bug
 
 ## What changes in the game
 
-Most of the list is about security, crashes, saves, logs and the system the server runs on. These are the ones that can change something in the game itself:
-
-| What | By default | To get vanilla's |
-| --- | --- | --- |
-| Natural mob spawning, random ticks such as crops growing, rain and snow run on several threads while players are far apart. The rules are vanilla's, but the random picks differ, and each area counts the mob cap by itself during a tick, so there can be more mobs than it allows. See [spawning](split-natural-spawning.md), [random ticks](split-random-ticks.md) and [crowded areas](split-hot-regions.md) | On with 3 processors or more | `parallel-regions=false` |
-| Chunks [load and are sent faster](chunk-sending.md), so one may start ticking earlier or later | On | `player-chunk-loads=4`, `chunk-send-cap=64`, `chunk-send-boost=1` and `chunk-send-batches=1` |
-| `/locate` finds the nearest [structure](locate-nearest.md), [biome](locate-biome-nearest.md) or [point of interest](locate-poi-anywhere.md) at any distance, and in other dimensions. Eyes of ender and dolphins search as in vanilla | On | No setting |
-| A chest's lid [isn't left the wrong way round](container-viewers.md) after a player with it open is teleported away | On | No setting |
-| A fast player, as with riptide, [isn't sent back](moves-after-hitch.md) when their moves come together after a hitch, and the log says less of moves that are too quick | On | `late-move-ticks=0` checks moves as vanilla does |
-| Lots of TNT going off at once [can be spread over several ticks](tnt-max-tick-time.md) | Off | `tnt-max-tick-time=0`, the default |
-| Piles of minecarts and boats [can push fewer of each other](vehicle-crowd-limit.md) | Off | `vehicle-crowd-limit=0`, the default |
-| Lots of blocks falling at once [can wait for each other](falling-block-limit.md) | Off | `falling-block-limit=0`, the default |
-
-Where trees, ores or structures of neighbouring chunks overlap, the blocks [can also differ](chunk-generation-pipeline.md), much as they can between two vanilla servers with the same seed.
-
-The settings are in `calcite.properties`. Restart the server after changing them.
+Most of the list is about security, crashes, saves, logs and the system the server runs on. The ones that can change something in the game itself are in [the guide](../../docs/guide/vanilla.md#what-changes-in-the-game), with what they do by default and how to get vanilla's behavior. A new difference that changes the game gets a row there.
 
 No entry changes redstone, combat or mob AI. The `exploit` entries are about attacks on the server, such as too many connections or files made to fill its memory, not about farms or glitches in the game.
 

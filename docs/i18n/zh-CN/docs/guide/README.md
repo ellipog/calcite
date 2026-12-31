@@ -7,7 +7,7 @@ description: 用 Calcite 运行 Minecraft 服务器的指南。包括安装、�
 
 ## 目前支持的功能 {#what-works-today}
 
-Calcite 已通过其[开发计划](../../../../PLAN.md)中第 0 至第 6 阶段的验收门槛。第 7 阶段（插件）还有两项未通过：插件目录收录服务端模组移植，以及由插件自行存储世界。Minecraft: Java Edition 客户端目前可以：
+Minecraft: Java Edition 客户端目前可以：
 
 - 在服务器列表中发现并加入服务器，支持连接 Mojang 账号服务的正版验证模式与离线模式，支持直连或经由 Velocity 代理连接；
 - 进行聊天，且按原版规则校验签名聊天；

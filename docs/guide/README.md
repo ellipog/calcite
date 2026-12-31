@@ -7,7 +7,7 @@ description: Guides to running a Minecraft server with Calcite. Setup, friends, 
 
 ## What works today
 
-Calcite has passed the gates of Phases 0 to 6 of its [plan](../PLAN.md). Phase 7, plugins, has two gates left: listings of server-side mod ports in the plugin directory, and plugins that store worlds themselves. A Minecraft: Java Edition client can:
+A Minecraft: Java Edition client can:
 
 - find it in the server list and join, in online mode with Mojang's accounts or in offline mode, directly or through a Velocity proxy;
 - chat, with signed chat checked as vanilla checks it;

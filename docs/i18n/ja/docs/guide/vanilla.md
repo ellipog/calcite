@@ -91,6 +91,27 @@ Calcite はプレイヤー、トラップ（ファーム）、データパック
 
 ## 意図的な違い {#deliberate-differences}
 
+Calcite はバニラとまったく同じように遊べることを目指しています。意図的に変えている箇所は、下の一覧にあります。その多くはセキュリティ、クラッシュ、セーブ、ログ、サーバーが動くシステムに関するもので、レッドストーン、戦闘、モブの AI を変えるものはありません。一覧にない違いはバグなので、[報告してください](https://github.com/ellipog/calcite/issues/new?template=parity.yml)。
+
+### ゲーム内で変わること {#what-changes-in-the-game}
+
+次のものは、ゲームそのものに影響することがあります。
+
+| 内容 | 初期設定 | バニラと同じにする方法 |
+| --- | --- | --- |
+| プレイヤー同士が離れているとき、モブの自然スポーン、作物の成長などのランダムティック、雨、雪は複数のスレッドで処理されます。ルールはバニラと同じですが、乱数の結果は異なります。また、1 ティックの間は区域ごとにモブの上限を数えるため、上限を超えることがあります。[スポーン](../../../../../rig/differences/split-natural-spawning.md)、[ランダムティック](../../../../../rig/differences/split-random-ticks.md)、[混雑した区域](../../../../../rig/differences/split-hot-regions.md)を参照してください | プロセッサーが 3 個以上ならオン | `parallel-regions=false` |
+| チャンクの[読み込みと送信が速い](../../../../../rig/differences/chunk-sending.md)ため、チャンクが動き始めるのが早まったり遅れたりすることがあります | オン | `player-chunk-loads=4`、`chunk-send-cap=64`、`chunk-send-boost=1`、`chunk-send-batches=1` |
+| `/locate` は、距離に関係なく、ほかのディメンションも含めて、最も近い[構造物](../../../../../rig/differences/locate-nearest.md)、[バイオーム](../../../../../rig/differences/locate-biome-nearest.md)、[POI](../../../../../rig/differences/locate-poi-anywhere.md) を見つけます。エンダーアイとイルカの探し方はバニラと同じです | オン | 設定なし |
+| チェストを開いているプレイヤーがテレポートで離れても、ふたの[開閉がずれたままになりません](../../../../../rig/differences/container-viewers.md) | オン | 設定なし |
+| 激流などで速く動くプレイヤーの移動が、遅延のあとにまとめて届いても、[元の位置に戻されません](../../../../../rig/differences/moves-after-hitch.md)。速すぎる移動についてのログも少なくなります | オン | `late-move-ticks=0` でバニラと同じように確認します |
+| 大量の TNT が同時に爆発するとき、[複数のティックに分けられます](../../../../../rig/differences/tnt-max-tick-time.md) | オフ | 初期値の `tnt-max-tick-time=0` |
+| トロッコやボートが積み重なったとき、[押し合う数を減らせます](../../../../../rig/differences/vehicle-crowd-limit.md) | オフ | 初期値の `vehicle-crowd-limit=0` |
+| 大量のブロックが同時に落下するとき、[順番に待たせられます](../../../../../rig/differences/falling-block-limit.md) | オフ | 初期値の `falling-block-limit=0` |
+
+設定は `calcite.properties` にあります。変更したらサーバーを再起動してください。隣り合うチャンクの木、鉱石、構造物が重なる場所では、ブロックが[異なることもあります](../../../../../rig/differences/chunk-generation-pipeline.md)。これは、同じシードのバニラサーバー同士でも起こります。
+
+### すべての違い {#the-whole-list}
+
 Calcite が意図的にバニラと異なる挙動をする箇所は、対応するリグのテストケースとともにすべて記録されています。これにより、修正が不整合を隠したり、不整合が修正として見過ごされたりするのを防いでいます。各項目は、バニラのバグ修正（`bug`）、エクスプロイト対策（`exploit`）、Calcite がバニラより多くのことをする箇所（`feature`）、Calcite 自身を示す表示（`identity`）、プレイヤーには気づけないがリグには分かる処理の簡略化（`performance`）、またはバニラが JVM や OS に依存する箇所（`platform`）に分類されます。
 
 <!-- differences -->

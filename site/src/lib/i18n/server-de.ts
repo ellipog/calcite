@@ -2,8 +2,9 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_DE: ServerDict = {
 	site: {
-		title: 'Calcite: Minecraft-Java-Server mit schneller Weltgenerierung',
-		description: 'Ein Server für Minecraft: Java Edition unter Windows, Linux und macOS. Richte ihn ein und vergleiche seine Weltgenerierung mit Pumpkin, Vanilla, Paper und C2ME.',
+		title: 'Calcite: Minecraft-Java-Server mit Vanilla-Gameplay und Plugins',
+		description: 'Server für Minecraft: Java Edition mit Vanilla-Gameplay und Plugins, für Windows, Linux und macOS. Auf Linux und macOS bleiben Spieler bei Abstürzen verbunden.',
+		phrase: 'Na los, lass ihn abstürzen.',
 		lead: 'Ein Server für Minecraft: Java Edition, von Grund auf in Calx geschrieben.',
 		suffix: ' · Calcite Minecraft-Server',
 		notMojang: 'Kein offizielles Minecraft-Produkt. Weder von Mojang noch von Microsoft genehmigt oder mit ihnen verbunden.',
@@ -25,8 +26,8 @@ export const SERVER_DE: ServerDict = {
 			description: 'Weltgenerierung in Calcite, SteelMC, Pumpkin, Vanilla, Paper und C2ME im Vergleich. Dazu Beleuchtung, Beitrittszeiten und Flugtests.',
 		},
 		plugins: {
-			title: 'Plugins',
-			description: 'API für native Calx-Plugins und WASM-Plugins in der Sandbox.',
+			title: 'Plugin-API',
+			description: 'Was Plugins auf Calcite können: Blöcke, Gegenstände und Welten hinzufügen, Gelände, Mob-KI und Kampf ersetzen und im laufenden Spiel neu laden. Nativ oder in einer WASM-Sandbox.',
 		},
 		download: {
 			title: 'Download',
@@ -100,6 +101,7 @@ export const SERVER_DE: ServerDict = {
 		benchmarks: 'Benchmarks',
 		preRelease: 'Alle Hinweise zur Kompatibilität',
 		whatWorksToday: 'Was heute schon funktioniert',
+		differences: { text: 'Keine der Abweichungen ändert Redstone, Kampf oder die KI der Mobs.', link: 'Was sich im Spiel ändert' },
 		setup: 'Server konfigurieren',
 		start: 'Installationsanleitung',
 		warning: 'Sichere deine Welt, bevor du sie öffnest.',
@@ -114,10 +116,10 @@ export const SERVER_DE: ServerDict = {
 		},
 		plugins: {
 			title: 'Plugin-Unterstützung',
-			text: 'Calcite lädt native Calx-Plugins und WebAssembly-Plugins. Bukkit-Plugins werden nicht unterstützt. Probiere einen Spielerbefehl mit Berechtigungsprüfung aus.',
+			text: 'Plugins können Blöcke, Gegenstände und Welten hinzufügen und Gelände, Mob-KI oder Kampf ersetzen. Sie sind für Calcite gemacht, Bukkit-Plugins laufen also nicht.',
 		},
 		uptime: {
-			lead: 'Unter Linux und macOS bleiben Spieler bei Neustarts und Abstürzen verbunden. Unter Windows werden sie nach einem Neustart erneut verbunden, bei einem Absturz bleibt der Server jedoch stehen.',
+			lead: 'Auf Linux und macOS bleiben Spieler bei Neustarts und Abstürzen verbunden. Unter Windows werden sie nach einem Neustart erneut verbunden, bei einem Absturz bleibt der Server jedoch stehen.',
 			title: 'Neustarts und Abstürze',
 			howItWorks: 'So funktioniert es',
 			strip: {
@@ -309,8 +311,7 @@ export const SERVER_DE: ServerDict = {
 	plugins: {
 		title: 'Plugins',
 		lead: 'Calcite lädt native Calx-Plugins und WebAssembly-Plugins in einer Sandbox. Beide verwenden dieselbe API.',
-		notBuiltTitle: 'API 1.0 ist noch nicht endgültig',
-		notBuiltBody: 'Bis zur Veröffentlichung können noch Funktionen hinzukommen. Jede Seite des Leitfadens nennt die Aufrufe, Ereignisse und Provider, die noch nicht funktionieren.',
+		canTitle: 'Was Plugins können',
 		nativeTitle: 'Native Calx-Plugins',
 		nativePoints: [
 			'Jedes Plugin wird gegen die Host-API als dynamische Bibliothek kompiliert. Beim Start bereitet der Server die Plugins parallel vor und lädt sie dann der Reihe nach.',

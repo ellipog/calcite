@@ -91,6 +91,27 @@ Datapackene til en verden, i `datapacks`-mappen dens, lastes inn slik vanilla la
 
 ## Bevisste forskjeller {#deliberate-differences}
 
+Calcite skal spilles akkurat som vanilla. Det som er annerledes med vilje, står på listen nedenfor. Det meste handler om sikkerhet, krasj, lagring, logger og systemet serveren kjører på, og ingenting på listen endrer redstone, kamp eller mob-AI. Alt annet som er annerledes, er en feil, så [si gjerne fra](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
+
+### Hva som endres i spillet {#what-changes-in-the-game}
+
+Disse kan endre noe i selve spillet:
+
+| Hva | Som standard | Slik får du det som i vanilla |
+| --- | --- | --- |
+| Naturlig spawning av mobs, tilfeldige ticks (som at avlinger vokser), regn og snø kjører på flere tråder når spillerne er langt fra hverandre. Reglene er de samme som i vanilla, men tilfeldighetene slår ut annerledes, og hvert område teller mob-grensen for seg selv i løpet av et tick, så det kan bli flere mobs enn grensen tillater. Se [spawning](../../../../../rig/differences/split-natural-spawning.md), [tilfeldige ticks](../../../../../rig/differences/split-random-ticks.md) og [folksomme områder](../../../../../rig/differences/split-hot-regions.md) | På med 3 prosessorer eller flere | `parallel-regions=false` |
+| Chunker [lastes og sendes raskere](../../../../../rig/differences/chunk-sending.md), så en chunk kan begynne å ticke tidligere eller senere | På | `player-chunk-loads=4`, `chunk-send-cap=64`, `chunk-send-boost=1` og `chunk-send-batches=1` |
+| `/locate` finner nærmeste [struktur](../../../../../rig/differences/locate-nearest.md), [biom](../../../../../rig/differences/locate-biome-nearest.md) eller [interessepunkt](../../../../../rig/differences/locate-poi-anywhere.md) uansett avstand, og i andre dimensjoner. Enderøyne og delfiner leter som i vanilla | På | Ingen innstilling |
+| Lokket på en kiste [blir ikke stående feil vei](../../../../../rig/differences/container-viewers.md) når en spiller som har den åpen, blir teleportert bort | På | Ingen innstilling |
+| En rask spiller, for eksempel med riptide, [blir ikke sendt tilbake](../../../../../rig/differences/moves-after-hitch.md) når bevegelsene kommer samlet etter et hakk, og loggen sier mindre om for raske bevegelser | På | `late-move-ticks=0` sjekker bevegelser som vanilla |
+| Mye TNT som eksploderer samtidig, [kan fordeles over flere ticks](../../../../../rig/differences/tnt-max-tick-time.md) | Av | `tnt-max-tick-time=0`, som er standard |
+| I hauger av gruvevogner og båter [kan hver av dem dytte færre andre](../../../../../rig/differences/vehicle-crowd-limit.md) | Av | `vehicle-crowd-limit=0`, som er standard |
+| Mange blokker som faller samtidig, [kan vente på hverandre](../../../../../rig/differences/falling-block-limit.md) | Av | `falling-block-limit=0`, som er standard |
+
+Innstillingene står i `calcite.properties`. Start serveren på nytt etter at du har endret dem. Der trær, malm eller strukturer fra nabochunker overlapper, [kan blokkene også bli annerledes](../../../../../rig/differences/chunk-generation-pipeline.md), slik de kan mellom to vanilla-servere med samme seed.
+
+### Hele listen {#the-whole-list}
+
 Hvert sted der Calcite med vilje gjør noe annet enn vanilla, står på listen, sammen med testene i riggen det gjelder. Slik skjuler en rettelse aldri en feil, og en feil blir aldri godkjent som en rettelse. Hver forskjell er en `bug` i vanilla som Calcite retter, en `exploit` som Calcite tetter, en `feature` der Calcite gjør mer enn vanilla, at Calcite sier hva det er (`identity`), en snarvei som spillerne ikke kan merke, men som riggen kan (`performance`), eller at vanilla avhenger av JVM-en eller systemet sitt (`platform`).
 
 <!-- differences -->

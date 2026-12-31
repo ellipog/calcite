@@ -1,11 +1,24 @@
 ---
 title: プラグインのホスト API
-description: プラグインが calcite_v1 を通じて Calcite を呼び出す方法、その上にある SDK、分野別のガイドページ。
+description: 新しいブロックやワールドから独自のモブ AI や戦闘まで、Calcite のプラグインでできることと、そのための API と SDK。
 ---
 
 # プラグインのホスト API
 
 Calcite のプラグインは、ネイティブの Calx ライブラリか WebAssembly モジュールです。どちらも、[`plugins/api/v1/calcite_v1.toml`](../../../../../plugins/api/v1/calcite_v1.toml) で定義された単一のフラットな ABI `calcite_v1` を通じてサーバーを呼び出します。[リファレンス](../../../../../docs/plugins/api/README.md)（英語）はこのファイルから生成され、すべての関数、イベント、プロバイダー、ステータス、レイアウトを掲載しています。以下のページでは、それらの使い方を説明します。
+
+## プラグインでできること {#what-plugins-can-do}
+
+- **ゲームに追加する：** 独自の[ブロック、アイテム、モブ、液体、レシピ](../../docs/plugins/registries.md)。
+- **ワールドを作る：** プレイ中でも[ワールドを作成](../../docs/plugins/worlds-and-blocks.md)し、[地形を生成](../../docs/plugins/worldgen.md)できます。全体でも、一部の工程だけでもかまいません。
+- **遊び方を変える：** 戦闘、モブの AI、経路探索、スポーン、ブロックの挙動、液体、戦利品、取引、権限を[置き換えたり調整したり](../../docs/plugins/providers.md)できます。
+- **出来事に反応する：** [イベント](../../docs/plugins/events.md)がプラグインに知らせます。多くは変更や取り消しもできます。
+- **一部のプレイヤーだけに見せる：** ワールドには存在しない[ホログラム、ボスバー、偽のブロック](../../docs/plugins/virtual-objects.md)。
+- **プレイヤーの MOD とやり取りする：** [カスタムペイロードと生のパケット](../../docs/plugins/raw-packets.md)を使います。
+- **ウェブページを公開する：** [プレイヤーが参加するのと同じアドレス](../../docs/plugins/web-pages.md)で公開できます。
+- **プレイ中に再読み込みする：** [新しいバージョンに入れ替わり](../../docs/plugins/reloading.md)、プラグインが保存したデータは残ります。
+
+Create の機械、列車、からくりを移植した [Create Onward](https://calcitemc.com/ja/plugins/create) と、ブラウザーで見られるリアルタイムの 3D 地図 [Sunstone](https://calcitemc.com/ja/plugins/sunstone) は、どちらもプラグインです。
 
 ## SDK {#the-sdk}
 
@@ -104,7 +117,7 @@ Calcite 1.0 以降、プラグイン API は追加されるだけなので、1.0
 
 ## 実装状況 {#status}
 
-各ページは ABI 1.900 を説明しています。ホストはまだすべての関数を実装しておらず、すべてのイベントを発火してもいません。実装されていない関数は `unsupported` を返します。各ページでは、そのページの呼び出し、イベント、プロバイダーのうちまだ動作しないものを 1 行で示しています。
+各ページは ABI 1.900 を説明しており、ホストはそのすべての関数とイベントに対応しています。[各プレイヤーに送る内容](../../docs/plugins/providers.md#providers)は、まだプラグインで置き換えられません。要求すると `unsupported` で失敗します。
 
 ## ページ {#pages}
 

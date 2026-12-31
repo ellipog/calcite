@@ -19,14 +19,13 @@ Calcite es un servidor para Minecraft: Java Edition 26.4.1, escrito desde cero e
 - **Cuentas y chat:** modo online con cuentas de Mojang, chat firmado y proxies Velocity.
 - **Reinicios:** los jugadores siguen conectados mientras el servidor se reinicia o cambia a una compilación nueva, en Linux y macOS.
 - **Fallos:** el servidor vuelve a arrancar solo, y los jugadores están de nuevo en el mundo [alrededor de un segundo después](https://calcitemc.com/es/docs/hosting#what-a-crash-costs-a-player) sin tener que volver a entrar, en Linux y macOS.
-- **Plugins:** plugins nativos y plugins de WebAssembly en un entorno aislado, mediante la API propia de Calcite. Se pueden recargar con el servidor en marcha.
+- **Plugins:** plugins nativos y plugins de WebAssembly en un entorno aislado, mediante la API propia de Calcite. Pueden añadir bloques, objetos y mundos, y [sustituir el terreno, la IA de los mobs, el combate y más](es/docs/plugins/providers.md). Se pueden recargar con el servidor en marcha, y uno hecho para Calcite 1.0 sigue funcionando en todas las versiones 1.x.
 - **Alojamiento:** compilaciones para Windows, Linux y macOS, una imagen de Docker, eggs para Pterodactyl y Pelican, pregeneración de chunks y un profiler.
 
 ## Límites
 
 - **Un solo hilo ejecuta el tick de todas las entidades**, como en vanilla. Generar, iluminar, cargar y guardar chunks, y codificar y comprimir paquetes, se hace en otros hilos. Con tres procesadores o más, también la aparición natural, los ticks aleatorios, la lluvia y la nieve, si los jugadores están lejos unos de otros. Con [`parallel-regions=false`](https://calcitemc.com/es/docs/configuration#multithreading), eso también se hace en un solo hilo.
 - **Los plugins y mods de otros servidores no funcionan en Calcite tal como están.** Eso incluye los plugins de Bukkit, Spigot y Paper, y los mods de Fabric, Forge y NeoForge. Se está creando un [conversor](../../tools/jar2calcite.calx) para plugins de Bukkit y Paper. Todavía funcionan pocos plugins con él, y con `--inspect` dice qué le falta a cada uno.
-- **Algunos eventos y funciones de la API de plugins [todavía no funcionan](https://calcitemc.com/es/docs/host-api#status).** Un plugin hecho para Calcite 1.0 sigue funcionando en todas las versiones 1.x.
 - **En Windows**, un reinicio obliga a todos los jugadores a volver a conectarse, y un servidor que falla se queda parado hasta que lo vuelves a iniciar.
 
 ## Pon en marcha un servidor
@@ -141,7 +140,7 @@ Más mediciones de la misma máquina:
 | El cliente de Mojang entra en un mundo nuevo con distancia de renderizado 32 (Minecraft 26.4) | Tiene los 3725 chunks a los 3,2 s |
 | Ese cliente vuela a 269 bloques por segundo, 25 veces la velocidad normal | Tiene de media el 98,4 % de los chunks a la vista, y nunca menos del 93,6 % |
 | Memoria del servidor sin nadie conectado, con ese jugador quieto y, como máximo, mientras vuela | 176 MiB, 791 MiB y 1365 MiB |
-| Iluminar terreno, frente al motor de luz de vanilla (Minecraft 26.4.1) | De 2,4 a 3,7 veces más rápido, con la misma luz |
+| Iluminar terreno, frente al motor de luz de vanilla (Minecraft 26.4.1) | 4,6 veces más rápido, con la misma luz |
 
 Todavía no se ha comparado con otros servidores cuánto tarda un tick. [La página de benchmarks](../../bench/README.md) tiene todos los resultados y explica cómo ejecutar cada uno.
 

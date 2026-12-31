@@ -19,14 +19,13 @@ Calcite ist ein Server für Minecraft: Java Edition 26.4.1, von Grund auf in [Ca
 - **Konten und Chat:** Online-Modus mit Mojang-Konten, signierter Chat und Velocity-Proxys.
 - **Neustarts:** Unter Linux und macOS bleiben die Spieler verbunden, während der Server neu startet oder auf einen neuen Build wechselt.
 - **Abstürze:** Unter Linux und macOS startet der Server von selbst neu. Die Spieler sind [etwa eine Sekunde später](https://calcitemc.com/de/docs/hosting#what-a-crash-costs-a-player) wieder in der Welt, ohne sich erneut verbinden zu müssen.
-- **Plugins:** Calcites eigene API unterstützt native Plugins und WebAssembly-Plugins. Letztere laufen in einer Sandbox. Du kannst beide im laufenden Betrieb neu laden.
+- **Plugins:** Calcites eigene API unterstützt native Plugins und WebAssembly-Plugins. Letztere laufen in einer Sandbox. Plugins können Blöcke, Gegenstände und Welten hinzufügen und [Gelände, Mob-KI, Kampf und mehr ersetzen](de/docs/plugins/providers.md). Du kannst sie im laufenden Betrieb neu laden. Ein Plugin für Calcite 1.0 funktioniert in jeder Version 1.x weiter.
 - **Hosting:** Es gibt Builds für Windows, Linux und macOS, ein Docker-Image und Eggs für Pterodactyl und Pelican. Außerdem kannst du Chunks vorgenerieren und mit dem Profiler die Serverleistung untersuchen.
 
 ## Einschränkungen
 
 - **Ein einziger Thread aktualisiert alle Entitäten pro Tick**, genau wie in Vanilla. Andere Threads generieren, beleuchten, laden und speichern Chunks und übernehmen das Kodieren und Komprimieren von Paketen. Stehen mindestens drei Prozessoren zur Verfügung und sind die Spieler weit genug voneinander entfernt, übernehmen andere Threads auch das natürliche Spawnen, zufällige Ticks, Regen und Schnee. Mit [`parallel-regions=false`](https://calcitemc.com/de/docs/configuration#multithreading) bleiben auch diese vier auf einem Thread.
 - **Plugins und Mods für andere Server laufen nicht unverändert auf Calcite.** Das gilt unter anderem für Plugins für Bukkit, Spigot und Paper sowie für Mods für Fabric, Forge und NeoForge. Ein [Konverter](../../tools/jar2calcite.calx) für Bukkit- und Paper-Plugins ist in Arbeit. Bisher funktionieren nur wenige Plugins damit. Mit `--inspect` zeigt er, was einem noch fehlt.
-- **Einige Ereignisse und Funktionen der Plugin-API [sind noch nicht verfügbar](https://calcitemc.com/de/docs/host-api#status).** Ein Plugin für Calcite 1.0 funktioniert in jeder Version 1.x weiter.
 - **Unter Windows** müssen sich alle Spieler nach einem Neustart erneut verbinden. Nach einem Absturz musst du den Server selbst wieder starten.
 
 ## Einen Server einrichten
@@ -141,7 +140,7 @@ Weitere Messungen auf demselben Rechner:
 | Mojangs Client betritt mit einer Sichtweite von 32 Chunks eine neue Welt (Minecraft 26.4) | Alle 3.725 Chunks sind nach 3,2 s geladen |
 | Derselbe Client fliegt mit 269 Blöcken pro Sekunde, also mit 25-facher Normalgeschwindigkeit | Im Schnitt hat er 98,4 % der Chunks in Sichtweite empfangen, mindestens aber 93,6 % |
 | Speicherbedarf des Servers ohne Spieler, mit einem stillstehenden Spieler und als Spitzenwert während des Flugs | 176 MiB, 791 MiB und 1.365 MiB |
-| Beleuchtung des Geländes im Vergleich zur Lichtberechnung von Vanilla (Minecraft 26.4.1) | 2,4- bis 3,7-mal so schnell bei gleicher Beleuchtung |
+| Beleuchtung des Geländes im Vergleich zur Lichtberechnung von Vanilla (Minecraft 26.4.1) | 4,6-mal so schnell bei gleicher Beleuchtung |
 
 Die Dauer eines Ticks wurde bisher nicht mit anderen Servern verglichen. Auf der [Benchmark-Seite](../../bench/README.md) (auf Englisch) findest du alle Ergebnisse und Anleitungen, um die Messungen selbst durchzuführen.
 
