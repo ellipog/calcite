@@ -303,6 +303,38 @@ export interface ProfileGrowth {
 	size_after: number;
 }
 
+/** Packets of one kind. `bytes` is before compression, `wire_bytes` as they went. */
+export interface ProfilePacketKind {
+	id: string;
+	count?: number;
+	bytes?: number;
+	wire_bytes?: number;
+}
+
+/** What one player's connection had, or those that are no player's. Players are only numbers. */
+export interface ProfilePacketPlayer {
+	player?: number;
+	sent?: number;
+	sent_bytes?: number;
+	wire_bytes?: number;
+	read?: number;
+	read_bytes?: number;
+	most: ProfilePacketKind[];
+}
+
+export interface ProfilePackets {
+	encode_ns?: number;
+	compress_ns?: number;
+	flush_ns?: number;
+	/** Of the first two, the tick thread's. */
+	tick_encode_ns?: number;
+	players_met?: number;
+	sent: ProfilePacketKind[];
+	read: ProfilePacketKind[];
+	players: ProfilePacketPlayer[];
+	others: ProfilePacketPlayer;
+}
+
 /** What was done with chunks has `total` and `ticks`; what was left as a tick ended has `mean`. */
 export interface ProfileChunkWork {
 	id: string;
@@ -392,6 +424,7 @@ export interface CalciteProfile {
 	chunk_work?: ProfileChunkWork[];
 	samples?: ProfileSample[];
 	growth?: ProfileGrowth[];
+	packets?: ProfilePackets;
 	waits?: ProfileWait[];
 	tree: ProfileTreeNode;
 	entities: ProfileEntityRow[];
@@ -452,6 +485,26 @@ function sanitizePhasesArr(raw: unknown): number[] {
 		out.push(Math.max(0, num(arr[i])));
 	}
 	return out;
+}
+
+function packetKinds(raw: unknown): ProfilePacketKind[] {
+	if (!Array.isArray(raw)) return [];
+	return raw.slice(0, 512).filter(isObj).map((k) => ({ id: str(k.id, 'unknown', 64), ...optionalNumbers(k, ['count', 'bytes', 'wire_bytes']) }));
+}
+
+function packetPlayer(raw: unknown): ProfilePacketPlayer {
+	const p = isObj(raw) ? raw : {};
+	return { ...optionalNumbers(p, ['player', 'sent', 'sent_bytes', 'wire_bytes', 'read', 'read_bytes']), most: packetKinds(p.most) };
+}
+
+function packetsOf(raw: Record<string, unknown>): ProfilePackets {
+	return {
+		...optionalNumbers(raw, ['encode_ns', 'compress_ns', 'flush_ns', 'tick_encode_ns', 'players_met']),
+		sent: packetKinds(raw.sent),
+		read: packetKinds(raw.read),
+		players: Array.isArray(raw.players) ? raw.players.slice(0, 100).filter(isObj).map(packetPlayer) : [],
+		others: packetPlayer(raw.others),
+	};
 }
 
 function optionalNumbers<K extends string>(raw: Partial<Record<K, unknown>>, keys: readonly K[]): Partial<Record<K, number>> {
@@ -718,6 +771,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 				size_after: Math.max(0, num(g.size_after)),
 			})),
 		}),
+		...(isObj(raw.packets) && { packets: packetsOf(raw.packets) }),
 		...(Array.isArray(raw.chunk_work) && {
 			chunk_work: raw.chunk_work.slice(0, 32).filter(isObj).map((c) => ({ id: str(c.id, 'other', 48), ...optionalNumbers(c, ['total', 'ticks', 'mean', 'max']) })),
 		}),

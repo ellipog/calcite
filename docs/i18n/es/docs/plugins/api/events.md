@@ -1985,3 +1985,91 @@ Resultado del lanzamiento solicitado. Requiere `world_write`. Solo lo recibe la 
 | `emitted` | `i32` | no | Cantidad que apareció en el mundo tras aplicar los cambios. Es cero si se rechazó el lanzamiento. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La nueva entidad de objeto, solo si el lanzamiento tuvo éxito. Opcional. |
 | `reason` | `str` | no | `dropped` si se lanzó el objeto, `denied` si se rechazó el lanzamiento o `changed` si ya no se cumplen las condiciones previas. |
+
+## player_bed_enter
+
+Un jugador está a punto de dormirse en una cama, superadas todas las comprobaciones. Su punto de reaparición ya está fijado. Cancelar lo deja despierto y no le muestra ningún mensaje.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 124 | 1.180 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo de la cama. |
+| `pos` | `block_pos` | no | La cabecera de la cama. |
+
+## player_bed_leave
+
+Un jugador se ha levantado de la cama por la mañana, con el botón, por un golpe o por un teletransporte. Si sale del servidor mientras duerme, solo se dispara `player_quit`. Si lo despierta una llamada en vivo de un plugin, no se dispara nada.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 125 | 1.180 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo de la cama. |
+| `pos` | `block_pos` | no | La cabecera de la cama. Una cama de paja ya ha desaparecido. |
+
+## player_game_mode_change
+
+El modo de juego de un jugador está a punto de cambiar a otro. Cancelar mantiene el que tiene. Un cambio hecho por un controlador de este evento no lo vuelve a disparar.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 126 | 1.180 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `old` | [`enum:GameMode`](types.md#gamemode) | no | El modo en el que está. |
+| `new` | [`enum:GameMode`](types.md#gamemode) | no | El modo en el que estaría. |
+| `cause` | [`enum:GameModeCause`](types.md#gamemodecause) | no | Por qué cambia. Versiones posteriores pueden añadir más motivos. |
+
+## player_sign_change
+
+Un jugador ha terminado de escribir en un cartel que puede editar. Cancelar deja el cartel como estaba, y para escribir tiene que abrirlo de nuevo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 127 | 1.180 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del cartel. |
+| `pos` | `block_pos` | no | La posición del bloque del cartel. |
+| `front` | `bool` | no | Verdadero para el anverso del cartel y falso para el reverso. |
+| `lines` | `list:str` | sí | Las cuatro líneas como texto sin formato, antes del filtro de texto. Una lista asignada aquí debe tener cuatro, cada una de 384 unidades UTF-16 como máximo y sin caracteres de control ni `§`. Una línea cambiada no se filtra. |
+
+## player_book_edit
+
+Un jugador guarda o firma un libro y pluma que lleva. Cancelar deja el libro como estaba y se lo muestra así. Lo que un controlador cambie en su inventario ocurre después de guardar el libro.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 128 | 1.180 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `slot` | `i32` | no | La ranura del inventario donde está el libro, de 0 a 8 o 40 para la mano secundaria. |
+| `pages` | `list:str` | sí | Las páginas como texto sin formato, antes del filtro de texto. Como máximo 100, cada una de 1024 unidades UTF-16 como máximo. Una página cambiada no se filtra. |
+| `title` | `str` | sí | El título, solo al firmarlo. Se puede cambiar por otro de 1 a 32 unidades UTF-16, pero no añadirlo ni quitarlo. Opcional. |
+
+## player_custom_click
+
+El cliente de un jugador envió una acción de clic personalizada, de un evento de clic `custom` en un texto o de un botón de un diálogo. Un cliente puede enviar cualquier ID y contenido en cualquier momento, así que comprueba ambos. Los botones de un `dialog` de `virtual_create` no lo disparan, porque la respuesta llega a su propio controlador.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 129 | 1.180 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `action` | `str` | no | El ID de la acción, como `shop:buy`. |
+| `payload` | `nbt` | no | Lo que venía con ella. Puede ser cualquier etiqueta NBT, no solo un compound. Opcional. |

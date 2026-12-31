@@ -176,7 +176,7 @@ Ergebnis: [`enum:GameMode`](types.md#gamemode). Der Spielmodus.
 
 ## player_set_game_mode
 
-Ändert den Spielmodus eines Spielers wie bei `/gamemode`.
+Ändert den Spielmodus eines Spielers wie bei `/gamemode`. Seit API 1.180 kann ein Handler von `player_game_mode_change` das verhindern.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

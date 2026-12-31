@@ -39,6 +39,8 @@ The report also has what the server's other threads did. For each group of them,
 
 About every 5 seconds the report notes how many chunks, entities, ticking block entities and players there are and how much memory the server uses, with what loaded chunks, plugins, anti-xray and mapped files hold of it. For a plugin that's the most it has used since it loaded. A long profile notes it less often. It counts how often region files and the rescue journal were forced to the disk, and how long that took. On Linux it also has what the server read from the disk and wrote to it, its page faults, and how often its threads had to give up a processor. When the time for entities, block entities, chunks or the network, or the memory, grew at least a quarter more than the number of things it's for, the viewer lists that among its findings. It needs a profile of about 40 seconds or more for that.
 
+It also counts the packets sent and received: how many of each kind, their size before compression and, for those sent, as they went, and how much the players with the most got, up to 100 of them. Players are only numbers, in the order the profile met them, and someone who joins again gets a new number. With those are the time spent encoding and compressing packets on all threads, and the time the tick thread spent handing them to the network. A player on another game version, let in by a plugin, has packets of kinds the server doesn't know, so they're listed as unknown.
+
 When stopped:
 
 - The full report is saved locally under `debug/profiling/calcite-<timestamp>.calcite-profile.json`. Beside it, a file with the same name that ends in `.txt` says in plain text what took the time, for an AI agent or anyone who'd rather read than open the viewer.

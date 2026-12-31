@@ -30,7 +30,7 @@ import world.inventory.{Inventory, kept_pick}
 import world.recipes.{Crafting, Recipe, Recipes}
 import resources.identifier.{Identifier}
 import world.menu.{HOPPER_MENU, bundle_pick, bundle_unmarked, place_recipe, select_bundle_item, ANVIL_MENU, BEACON_MENU, BREWING_MENU, CARTOGRAPHY_MENU, CHEST_MENU, CLONE, CRAFTER_MENU, CRAFTING_MENU, Clicker, DISPENSER_MENU, ENCHANTMENT_MENU, Effect, FURNACE_MENU, GRINDSTONE_MENU, HORSE_MENU, HashedStack, INVENTORY_MENU, LECTERN_MENU, LOOM_MENU, MERCHANT_MENU, Menu, PICKUP, PICKUP_ALL, QUICK_CRAFT, QUICK_MOVE, SHULKER_MENU, SMITHING_MENU, STONECUTTER_MENU, SWAP, Slots, THROW, add_item, empty_stack, menu_removed_range, same_components, select_trade}
-import world.menu.{pickup_remaining, transfer_crafting}
+import world.menu.{BookPlaced, pickup_remaining, transfer_crafting}
 
 fn check(got: String, want: str, what: str) {
     if got != String(want) {
@@ -249,6 +249,7 @@ pub fn main() {
     let recipes = Shared(Recipes.of(loaded.registries, Streams.new(), mut logs))
     crafting(items, who, recipes)
     table(items, who, recipes)
+    recipe_book_bow(items, who, recipes)
     plugin_crafting_transfer(items, recipes)
     crafted_counts(items, who, recipes)
     adding(items, who)
@@ -262,6 +263,7 @@ pub fn main() {
     empties(items)
     colored_names()
     colored_matches(items)
+    trade_tokens(items, who)
     slot_views(items)
     println("ok")
 }
@@ -392,8 +394,7 @@ fn colored_names() {
 // Where else vanilla compares stacks or components by their objects, a name in red is the name in
 // #FF5555 (CAL-1105): a grindstone's two inputs, `ItemStack.matches`, which grind into one stack
 // of both; an armor trim, `ArmorTrim.equals`, whose material and pattern given inline are records
-// holding their descriptions, but one named by its ID isn't one given inline; and the components
-// a trade's cost names, `DataComponentExactPredicate`.
+// holding their descriptions, but one named by its ID isn't one given inline.
 fn colored_matches(items: ItemCodecs) {
     let red = stack("\{id:\"minecraft:stick\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:sharpness\":1\},\"minecraft:custom_name\":\{text:\"a\",color:\"red\"\}\}\}")
     let hex = stack("\{id:\"minecraft:stick\",count:1,components:\{\"minecraft:enchantments\":\{\"minecraft:sharpness\":1\},\"minecraft:custom_name\":\{text:\"a\",color:\"#FF5555\"\}\}\}")
@@ -404,9 +405,33 @@ fn colored_matches(items: ItemCodecs) {
     let inline_hex = parse("\{material:\{asset_name:\"gold\",description:\{translate:\"m\",color:\"#FF5555\"\}\},pattern:\"minecraft:coast\"\}")!
     let named = parse("\{material:\"minecraft:gold\",pattern:\"minecraft:coast\"\}")!
     check("{same_value(inline_red.copy(), inline_hex.copy())} {same_value(inline_red, named.copy())} {same_value(named.copy(), named)}", "true false true", "trims")
-    let wants = parse("\{\"minecraft:custom_name\":\{text:\"a\",color:\"red\"\}\}")!
-    let has = parse("\{\"minecraft:custom_name\":\{text:\"a\",color:\"#FF5555\"\}\}")!
-    check("{same_value(wants, has)}", "true", "a trade's cost")
+}
+
+// A trade can require both a red name and the literal string "red" in custom data.
+// Only the name accepts the same color written in hex.
+fn trade_tokens(items: ItemCodecs, who: Clicker) {
+    let offers = parse(String(#"{Recipes:[{buy:{id:paper,components:{custom_data:{color:red},custom_name:{text:"Pass",color:red}}},sell:{id:emerald}}]}"#))!
+    let Tag.Compound(saved) = items.strict_offers(offers) else panic("invalid offers")
+    let Tag.List(recipes) = saved["Recipes"] else panic("missing recipes")
+    let other = items.stack(parse(String(##"{id:paper,components:{custom_data:{color:"#FF5555"},custom_name:{text:"Pass",color:red}}}"##))!, false)!
+    let token = items.stack(parse(String(##"{id:paper,components:{custom_data:{color:red},custom_name:{text:"Pass",color:"#FF5555"}}}"##))!, false)!
+    var trade = Slots { inv: Inventory.empty(), container: empty_slots(3), kind: MERCHANT_MENU, offers: recipes.copy() }
+    var menu = Menu.of(trade.count())
+    var fx = List<Effect>()
+
+    // Selecting the offer must skip the first paper and spend only the second.
+    trade.inv.set_menu_slot(9, some(other.copy()))
+    trade.inv.set_menu_slot(10, some(token))
+    select_trade(mut trade, 0, items, mut fx)
+    _ = menu.click(mut trade, items, who, 2, 0, PICKUP, mut fx)
+    check(shown(menu.carried), #"{count:1,id:"minecraft:emerald"}"#, "the pass with a hex name")
+    assert(trade.inv.menu_slot(9) == some(other.copy()) and trade.inv.menu_slot(10) == none, "wrong pass spent")
+
+    // Put the emerald down and try the other paper by hand.
+    _ = menu.click(mut trade, items, who, 4, 0, PICKUP, mut fx)
+    _ = menu.click(mut trade, items, who, 3, 0, PICKUP, mut fx)
+    _ = menu.click(mut trade, items, who, 0, 0, PICKUP, mut fx)
+    assert(trade.container[0] == some(other) and trade.active == -1 and trade.container[2] == none, "accepted different custom data")
 }
 
 // A bundle's selected item goes with its stack, as vanilla keeps it on the stack (CAL-748): a
@@ -823,6 +848,32 @@ fn made_of(fx: List<Effect>) -> String {
         out.push_str(part)
     }
     return out
+}
+
+// A dispenser takes a bow. While its enchantment's pack is missing, the recipe book
+// must still leave that bow for the player to choose by hand.
+fn recipe_book_bow(items: ItemCodecs, who: Clicker, recipes: Shared<Recipes>) {
+    let recipe = recipes.value.find("minecraft:dispenser")!
+    let saved = items.saved_stack(parse(String(#"{id:"minecraft:bow",components:{"minecraft:enchantments":{"test:arc":2}}}"#))!)!
+    var s = Slots { inv: Inventory.empty(), container: empty_slots(10), kind: CRAFTING_MENU, recipes: some(recipes.copy()) }
+    s.inv.set_menu_slot(36, some(saved.copy()))
+    s.inv.set_menu_slot(37, stack(#"{id:"minecraft:cobblestone",count:7}"#))
+    s.inv.set_menu_slot(38, stack(#"{id:"minecraft:redstone",count:1}"#))
+    var fx = List<Effect>()
+    let placed = place_recipe(mut s, recipes.value.placings[recipe], recipe, true, false, false, items, who, mut fx)
+    assert(placed == BookPlaced.Ghost and s.container[5] == none, "the only bow has a saved enchantment")
+
+    // Counting a usable bow and finding it in the inventory are separate steps.
+    let plain = stack(#"{id:"minecraft:bow",count:1}"#)
+    s.inv.set_menu_slot(39, plain.copy())
+    _ = place_recipe(mut s, recipes.value.placings[recipe], recipe, true, false, false, items, who, mut fx)
+    assert(s.container[5] == plain and s.inv.menu_slot(36) == some(saved.copy()))
+    let dispenser = stack(#"{id:"minecraft:dispenser",count:1}"#)
+    assert(s.container[0] == dispenser)
+
+    var menu = Menu.of(s.count())
+    _ = menu.click(mut s, items, who, 5, 0, SWAP, mut fx)
+    assert(s.container[5] == some(saved) and s.container[0] == dispenser, "the player can still use the bow")
 }
 
 fn plugin_crafting_transfer(items: ItemCodecs, recipes: Shared<Recipes>) {

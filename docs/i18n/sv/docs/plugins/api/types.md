@@ -572,6 +572,18 @@ Varför en spelare teleporteras utanför återuppståndelse.
 | `ender_pearl` | 3 | En enderpärla som landar. |
 | `chorus_fruit` | 4 | Äter en chorusfrukt. |
 
+### GameModeCause
+
+Varför en spelares spelläge ska ändras.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `command` | 0 | Ett kommando, till exempel `/gamemode`. |
+| `client` | 1 | Spelarens egen spellägesväljare. |
+| `plugin` | 2 | Ett plugins `player_set_game_mode`. |
+| `forced` | 3 | Servern sätter alla i standardspelläget. |
+| `death` | 4 | Återuppståndelse som åskådare i en hardcore-värld. |
+
 ### Adoption
 
 Hur en hot restart förde över en spelare.

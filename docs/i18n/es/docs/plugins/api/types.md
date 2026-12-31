@@ -572,6 +572,18 @@ Por qué se teletransporta a un jugador fuera de la reaparición.
 | `ender_pearl` | 3 | El aterrizaje de una perla de ender. |
 | `chorus_fruit` | 4 | Comer una fruta coral. |
 
+### GameModeCause
+
+Por qué va a cambiar el modo de juego de un jugador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `command` | 0 | Un comando, como `/gamemode`. |
+| `client` | 1 | El selector de modo de juego del propio jugador. |
+| `plugin` | 2 | La llamada `player_set_game_mode` de un plugin. |
+| `forced` | 3 | El servidor pone a todos en el modo de juego predeterminado. |
+| `death` | 4 | La reaparición como espectador en un mundo extremo. |
+
 ### Adoption
 
 Cómo se transfirió al jugador durante un reinicio en caliente.
