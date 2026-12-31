@@ -1,13 +1,13 @@
 /// Checks the events of raids, borders, the difficulty, searches for structures, and of blocks that do
 /// something by themselves or for a player (CAL-2839) on a live server, natively and on Wasmtime: targets,
-/// sculk, vaults, locks, shears and beacons. Each that can be is let be, stopped, and changed.
+/// sculk, vaults, locks, shears, brushes and beacons. Each that can be is let be, stopped, and changed.
 module test.plugin_machine_events
 
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.wire.{Reader, Writer}
-import protocol.play.{ClientboundSystemChat, ServerboundContainerClick, ServerboundContainerClose}
+import protocol.play.{ClientboundSystemChat, ON_GROUND, ServerboundContainerClick, ServerboundContainerClose, ServerboundMovePlayerRot, ServerboundPlayerAction}
 import protocol.state.{State}
 import server.i18n.{Locale}
 import std.crypto.{RsaKey}
@@ -19,8 +19,8 @@ import std.process.{Command, current_exe}
 import storage.players.{PlayerFiles}
 import test.support.hostile.{Rig, answer, load_vanilla_data_for, named, open_server, packet, stopped, use_on}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.digging.{RELEASE_USE_ITEM}
 import world.pos.{BlockPos}
-
 // What it does with a block goes by the block two below: red concrete cancels, blue concrete changes it,
 // and a gold block has a stick tried as the key.
 const WARDER: str = #"
@@ -41,6 +41,7 @@ pub struct Warder {
     loot: Loot
     lock: Lock
     shear: Shear
+    uncover: Uncover
     effect: Effect
     pay: Pay
 }
@@ -213,6 +214,17 @@ pub fn shear(ctx: RegionCtx, e: Event) ! AbiError {
     }
 }
 
+@on("block_uncover")
+pub fn uncover(ctx: RegionCtx, e: Event) ! AbiError {
+    let was = try ctx.block_state_name(e.get<u32>("state") ?? 0)
+    if try told(ctx, "uncover", e, "{stack(field(e, "item"))} in {was}") {
+        try ctx.event_set_field("item", to_bytes(one("minecraft:gold_nugget")))
+        var more: LinkedMap<String, Tag> = LinkedMap()
+        more.insert("Glowing", Tag.Byte(1))
+        try ctx.event_set_field("item_data", to_bytes(Tag.Compound(more)))
+    }
+}
+
 @on("beacon_effect")
 pub fn effect(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Compound(of) = field(e, "effect") else fail bad()
@@ -334,12 +346,13 @@ fn exercise(dir: String, runtime: String) {
     vaults(mut rig, steve, mut lines)
     locks(mut rig, steve, mut lines)
     shears(mut rig, steve, mut lines)
+    brushes(mut rig, steve, mut lines)
     beacons(mut rig, steve, mut lines)
     raids(mut rig, steve, mut lines)
 
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
-    println("{runtime}: difficulty, borders, searches, targets, sculk, vaults, locks, shears, beacons and raids told of, stopped and changed")
+    println("{runtime}: difficulty, borders, searches, targets, sculk, vaults, locks, shears, brushes, beacons and raids told of, stopped and changed")
 }
 
 fn difficulties(rig: mut Rig, lines: mut List<String>) {
@@ -545,6 +558,37 @@ fn shears(rig: mut Rig, steve: usize, lines: mut List<String>) {
         if x == CHANGED { answers(mut rig, "{near} run data get entity @e[type=item,distance=..6,limit=1] Item.id", "minecraft:gold_nugget") }
     }
     rig.console(String("kill @e[type=item]"))
+}
+
+// Steve brushes gravel with an emerald in it to the end. The first gives it, the second gives nothing, and the third a glowing nugget. Each is plain
+// gravel then. One with nothing in it isn't told of.
+fn brushes(rig: mut Rig, steve: usize, lines: mut List<String>) {
+    lines.clear()
+    rig.console(String("item replace entity Steve weapon.mainhand with minecraft:brush"))
+    for (x, inside) in [(LEFT, "\{item:\{id:\"minecraft:emerald\",count:1\}\}"), (STOPPED, "\{item:\{id:\"minecraft:emerald\",count:1\}\}"), (CHANGED, "\{item:\{id:\"minecraft:emerald\",count:1\}\}"), (LEFT, "")] {
+        rig.console("setblock {x} -60 34 minecraft:air")
+        rig.console("setblock {x} -60 34 minecraft:suspicious_gravel{inside}")
+        goes(mut rig, steve, x, 37)
+        // A brush works where he looks.
+        rig.send(steve, packet(ServerboundMovePlayerRot { y_rot: 180.0f32, x_rot: 24.0f32, flags: ON_GROUND }, State.Play))
+        rig.tick_n(1)
+        use(mut rig, steve, x, -60, 34)
+        rig.tick_n(100)
+        rig.send(steve, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        rig.tick_n(2)
+        check(holds(mut rig, x, -60, 34, String("gravel")), "the gravel at {x} is brushed")
+        let near = "execute positioned {x}.5 -60 34.5"
+        if inside.is_empty() {
+            listen(mut rig, mut lines)
+            check(lines.count(|l| l.starts_with("uncover {x},")) == 1, "nothing is told of gravel with nothing in it: {lines}")
+        } else { says(mut rig, mut lines, "uncover {x},-60,34 1xemerald in minecraft:suspicious_gravel[dusted=3]") }
+        if x == STOPPED or inside.is_empty() { answers(mut rig, "{near} if entity @e[type=item,distance=..6]", "Test failed") }
+        else {
+            answers(mut rig, "{near} run data get entity @e[type=item,distance=..6,limit=1] Item.id", if x == LEFT { "minecraft:emerald" } else { "minecraft:gold_nugget" })
+            answers(mut rig, "{near} if entity @e[type=item,distance=..6,nbt=\{Glowing:1b\}]", if x == LEFT { "Test failed" } else { "Test passed" })
+        }
+        rig.console(String("kill @e[type=item]"))
+    }
 }
 
 // Steve pays each beacon an ingot for speed: the first gives it, the second takes nothing, and the third

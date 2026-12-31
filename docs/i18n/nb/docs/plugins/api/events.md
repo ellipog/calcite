@@ -5199,3 +5199,19 @@ Redstone er i ferd med å slå en blokk av eller på, eller gi den en annen str�
 | `pos` | `block_pos` | nei | Blokken. |
 | `old_power` | `i32` | nei | Strømmen den har nå: 0 eller 15 for en blokk som bare er av eller på. |
 | `new_power` | `i32` | ja | Strømmen den skal få, fra 0 til 15. Trykkplater, blinker, dagslyssensorer og sculk-sensorer tar det som settes her. Alle andre blokker forblir som de er når dette ikke lenger er strømmen de skulle få. En fellekiste gir hvor mange som har den åpen, uansett hva som settes. |
+
+## block_uncover
+
+Børsten til en spiller er i ferd med å avdekke itemet i mistenkelig sand eller grus, som deretter blir til vanlig sand eller grus. Den kommer ikke for en blokk uten noe i. Avbrytes den, faller ikke itemet, og det er tapt.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 757 | 1.900 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `state` | `u32` | nei | ID-en til blokktilstanden den har nå, under kjøring. |
+| `item` | `item` | ja | Det som faller. Med en tom stabel faller ingenting. |
+| `item_data` | `nbt` | ja | Det et plugin har gitt itementiteten som faller. Det flettes inn i itemet når det kommer til verden, slik `nbt` i `item_drop` gjør, og itemet får dens `UUID`. Mangler til et plugin setter det. Valgfritt. |

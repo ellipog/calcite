@@ -5199,3 +5199,19 @@ Redstone is about to switch a block or give it another current. Dust has `redsto
 | `pos` | `block_pos` | no | The block. |
 | `old_power` | `i32` | no | Its current now: 0 or 15 for a block that's only on or off. |
 | `new_power` | `i32` | yes | The current it's to have, from 0 to 15. Pressure plates, targets, daylight detectors and sculk sensors take what's set here. Any other block stays as it is once this isn't the current it was to have. A trapped chest gives how many have it open, whatever's set. |
+
+## block_uncover
+
+A player's brush is about to uncover the item in suspicious sand or gravel, which then becomes plain sand or gravel. It doesn't come for a block with nothing in it. Cancelling keeps the item from falling, and it's lost.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 757 | 1.900 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The block. |
+| `state` | `u32` | no | The runtime block-state ID it has now. |
+| `item` | `item` | yes | What falls. With an empty stack nothing does. |
+| `item_data` | `nbt` | yes | What a plugin gave the item entity that falls. It's merged into the item as it spawns, as `nbt` of `item_drop` is, and its `UUID` is the one the item gets. It's left out until a plugin sets it. Optional. |

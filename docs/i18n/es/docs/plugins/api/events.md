@@ -5199,3 +5199,19 @@ La redstone está a punto de activar o desactivar un bloque, o de darle otra cor
 | `pos` | `block_pos` | no | El bloque. |
 | `old_power` | `i32` | no | La corriente que tiene ahora: 0 o 15 para un bloque que solo está encendido o apagado. |
 | `new_power` | `i32` | sí | La corriente que va a tener, de 0 a 15. Las placas de presión, las dianas, los sensores de luz solar y los sensores de sculk toman lo que se ponga aquí. Cualquier otro bloque se queda como está en cuanto esta ya no es la corriente que iba a tener. Un cofre trampa da cuántos lo tienen abierto, se ponga lo que se ponga. |
+
+## block_uncover
+
+El pincel de un jugador está a punto de sacar a la luz el objeto que hay en arena o grava sospechosa, que después se convierte en arena o grava normal. No llega para un bloque que no tiene nada dentro. Al cancelarlo, el objeto no cae y se pierde.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 757 | 1.900 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El bloque. |
+| `state` | `u32` | no | El ID de estado de bloque en ejecución que tiene ahora. |
+| `item` | `item` | sí | Lo que cae. Con una pila vacía no cae nada. |
+| `item_data` | `nbt` | sí | Lo que un plugin dio a la entidad de objeto que cae. Se combina con el objeto cuando aparece, como `nbt` de `item_drop`, y el objeto recibe su `UUID`. Falta hasta que un plugin lo establece. Opcional. |

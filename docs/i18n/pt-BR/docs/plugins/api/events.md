@@ -5199,3 +5199,19 @@ A redstone está prestes a ligar ou desligar um bloco, ou a dar a ele outra corr
 | `pos` | `block_pos` | não | O bloco. |
 | `old_power` | `i32` | não | A corrente que ele tem agora: 0 ou 15 para um bloco que só fica ligado ou desligado. |
 | `new_power` | `i32` | sim | A corrente que ele vai ter, de 0 a 15. Placas de pressão, alvos, sensores de luz do dia e sensores de sculk aceitam o que for definido aqui. Qualquer outro bloco fica como está assim que esta deixa de ser a corrente que ele teria. Um baú com armadilha dá quantos o têm aberto, seja o que for definido. |
+
+## block_uncover
+
+O pincel de um jogador está prestes a revelar o item em areia ou cascalho suspeito, que depois vira areia ou cascalho comum. Não ocorre para um bloco sem nada dentro. Se for cancelado, o item não cai e se perde.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 757 | 1.900 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O bloco. |
+| `state` | `u32` | não | O ID de estado de bloco em execução que ele tem agora. |
+| `item` | `item` | sim | O que cai. Com uma pilha vazia, nada cai. |
+| `item_data` | `nbt` | sim | O que um plugin deu à entidade de item que cai. É mesclado ao item quando ele surge, como o `nbt` de `item_drop`, e o item recebe o `UUID` dele. Fica ausente até um plugin definir. Opcional. |

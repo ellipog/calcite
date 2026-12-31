@@ -5199,3 +5199,19 @@ Redstone är på väg att slå av eller på ett block, eller ge det en annan str
 | `pos` | `block_pos` | nej | Blocket. |
 | `old_power` | `i32` | nej | Strömmen det har nu: 0 eller 15 för ett block som bara är av eller på. |
 | `new_power` | `i32` | ja | Strömmen det ska få, från 0 till 15. Tryckplattor, måltavlor, dagsljussensorer och sculksensorer tar det som sätts här. Alla andra block förblir som de är när detta inte längre är strömmen de skulle få. En fällkista ger hur många som har den öppen, vad som än sätts. |
+
+## block_uncover
+
+En spelares borste är på väg att frilägga föremålet i misstänksam sand eller misstänksamt grus, som sedan blir vanlig sand eller vanligt grus. Den kommer inte för ett block utan något i. Avbryts den faller inte föremålet, och det är förlorat.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 757 | 1.900 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `state` | `u32` | nej | Det körande blocktillståndets ID som det har nu. |
+| `item` | `item` | ja | Det som faller. Med en tom stapel faller inget. |
+| `item_data` | `nbt` | ja | Det ett plugin har gett föremålsentiteten som faller. Det slås ihop med föremålet när det spawnar, som `nbt` i `item_drop`, och föremålet får dess `UUID`. Saknas tills ett plugin sätter det. Valfritt. |

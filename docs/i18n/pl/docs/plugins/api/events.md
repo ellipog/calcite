@@ -5199,3 +5199,19 @@ Redstone zaraz przełączy blok albo zmieni jego sygnał. Pył ma zamiast tego `
 | `pos` | `block_pos` | nie | Blok. |
 | `old_power` | `i32` | nie | Sygnał, który ma teraz: 0 lub 15 dla bloku, który jest tylko włączony albo wyłączony. |
 | `new_power` | `i32` | tak | Sygnał, który ma otrzymać, od 0 do 15. Płyty naciskowe, tarcze, czujniki światła dziennego i czujniki sculkowe przyjmują ustawioną tu wartość. Każdy inny blok pozostaje bez zmian, gdy nie jest to już sygnał, który miał otrzymać. Skrzynia z pułapką podaje, ile osób ma ją otwartą, bez względu na ustawioną wartość. |
+
+## block_uncover
+
+Pędzel gracza zaraz odsłoni przedmiot w podejrzanym piasku lub podejrzanym żwirze, który potem staje się zwykłym piaskiem lub żwirem. Zdarzenie nie pojawia się dla bloku, w którym nic nie ma. Po anulowaniu przedmiot nie wypada i przepada.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 757 | 1.900 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Blok. |
+| `state` | `u32` | nie | ID obecnego stanu bloku nadane w czasie działania serwera. |
+| `item` | `item` | tak | Co wypada. Przy pustym stosie nie wypada nic. |
+| `item_data` | `nbt` | tak | To, co plugin nadał wypadającej encji przedmiotu. Jest łączone z przedmiotem, gdy ten się pojawia, tak jak `nbt` w `item_drop`, a przedmiot dostaje jego `UUID`. Brak, dopóki plugin tego nie ustawi. Opcjonalne. |

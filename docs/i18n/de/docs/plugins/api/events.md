@@ -5199,3 +5199,19 @@ Redstone schaltet gleich einen Block oder gibt ihm eine andere Signalstärke. F�
 | `pos` | `block_pos` | nein | Der Block. |
 | `old_power` | `i32` | nein | Die jetzige Signalstärke: 0 oder 15 bei einem Block, der nur an oder aus ist. |
 | `new_power` | `i32` | ja | Die Signalstärke, die er bekommen soll, von 0 bis 15. Druckplatten, Zielblöcke, Tageslichtsensoren und Sculk-Sensoren übernehmen, was hier gesetzt wird. Jeder andere Block bleibt, wie er ist, sobald das nicht mehr die vorgesehene Signalstärke ist. Eine Redstone-Truhe gibt an, wie viele sie geöffnet haben, was auch gesetzt wird. |
+
+## block_uncover
+
+Der Pinsel eines Spielers legt gleich den Gegenstand in seltsamem Sand oder seltsamem Kies frei, der danach zu gewöhnlichem Sand oder Kies wird. Für einen Block, in dem nichts ist, kommt es nicht. Wird es abgebrochen, fällt der Gegenstand nicht herunter und ist verloren.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 757 | 1.900 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `state` | `u32` | nein | Die Laufzeit-ID des jetzigen Blockzustands. |
+| `item` | `item` | ja | Was herunterfällt. Bei einem leeren Stapel fällt nichts. |
+| `item_data` | `nbt` | ja | Was ein Plugin der fallenden Gegenstandsentität gegeben hat. Es wird beim Spawnen mit dem Gegenstand zusammengeführt, wie `nbt` bei `item_drop`, und er bekommt die `UUID` daraus. Fehlt, bis ein Plugin es setzt. Optional. |

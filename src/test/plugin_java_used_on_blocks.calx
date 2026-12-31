@@ -1,11 +1,11 @@
 /// What a converted plugin hears as a player lights something by hand or changes a block with a tool, honeycomb or an eye of ender, on a live
 /// server beside one of Calcite's own (CAL-2839). On Paper two events ask for the same thing: one before it's done, and `BlockPlaceEvent` once it's
 /// been heard, with the block as it is by then. A plugin that guards a claim may listen to only one of them, as SimpleClaimSystem does to the first
-/// and GriefPrevention to the second. Each is refused by itself here, as recorded on Paper 26.4.1 (rounds 165, 167 and 173). Calcite's own never
+/// and GriefPrevention to the second. Each is refused by itself here, as recorded on Paper 26.4.1 (rounds 165, 167, 173 and 183). Calcite's own never
 /// hears of `block_place` there.
 module test.plugin_java_used_on_blocks
 
-import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundUseItemOn}
+import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundUseItemOn}
 import protocol.state.{State}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.path.{join}
@@ -14,8 +14,8 @@ import test.support.java_lines.{plugin_jar}
 import test.support.java_server.{Server, convert}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
 import test.support.plugin_fixture.{build_plugin}
+import world.digging.{RELEASE_USE_ITEM}
 import world.pos.{BlockPos}
-
 const USED: str = #"
 field String way
 enable
@@ -25,6 +25,24 @@ command does
 on EntityChangeBlockEvent
   log "changes", e.getEntity().getName(), e.getBlock().getType(), e.getTo()
   if way.equals("first")
+    e.setCancelled(true)
+  end
+on BlockDropItemEvent
+  log "drops", e.getPlayer().getName(), e.getBlock().getType(), e.getBlockState().getType(), e.getItems().size()
+  if way.equals("undropped")
+    e.setCancelled(true)
+  end
+  if way.equals("cleared")
+    e.getItems().clear()
+  end
+  if way.equals("swapped")
+    (e.getItems().get(0) as Item).setItemStack(new ItemStack(Material.DIAMOND, 3))
+  end
+on BlockDropItemEvent MONITOR
+  log "leaves", e.getItems().size(), e.isCancelled()
+on ItemSpawnEvent
+  if way.equals("unspawned")
+    log "comes", e.getEntity().getItemStack().getType(), e.getEntity().getPickupDelay()
     e.setCancelled(true)
   end
 on PlayerBucketEmptyEvent
@@ -112,6 +130,12 @@ impl Scene {
         // An eye in a frame is heard by its level event.
         let is_heard = self.s.sent(self.ben).any(|p| p.0 == "sound" or p.0 == "level_event")
         return (self.by("used"), self.by("native"), is_heard)
+    }
+
+    // Ann lets go of what she uses, as she would go on with it otherwise when the next block's there.
+    fn lets_go(mut self) {
+        self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        self.s.rig.tick_n(1)
     }
 
     fn by(self, name: str) -> List<String> {
@@ -245,8 +269,37 @@ impl Scene {
         }
     }
 
-    // Ann brushes suspicious sand, for as long as it takes. Kept from it, the block stays as it was, and she's asked about with each stroke.
+    // Ann brushes suspicious sand, for as long as it takes. Kept from it, the block stays as it was, and she's asked about with each stroke. Where
+    // it's only the emerald in it that's refused, the block still becomes sand and the brush wears, and the emerald is lost.
     fn brushes(mut self) {
+        let step = String("changes Ann SUSPICIOUS_SAND SUSPICIOUS_SAND")
+        let ends: List<(str, List<String>, str)> = [
+            ("undropped", ["leaves 1 true"], ""),
+            ("cleared", ["leaves 0 false"], ""),
+            ("swapped", ["leaves 1 false"], "diamond[count=3]"),
+            ("unspawned", ["leaves 1 false", "comes EMERALD 0"], ""),
+        ]
+        for (way, rest, found) in ends {
+            let what = "what was in suspicious sand: {way}"
+            self.begins(way, "suspicious_sand\{item:\{id:\"minecraft:emerald\",count:1\}\}", String("brush"))
+            _ = self.uses()
+            self.s.rig.tick_n(115)
+            self.s.listen()
+            var want: List<String> = [step.copy(), step.copy(), step.copy(), "changes Ann SUSPICIOUS_SAND SAND", "drops Ann SUSPICIOUS_SAND SUSPICIOUS_SAND 1"]
+            want.extend(rest)
+            let heard = self.by("used")
+            self.s.want(heard == want, "{what}: {heard}, not {want}")
+            self.is_so(what, "block 2 -60 0 sand")
+            self.is_so(what, "items entity Ann weapon.mainhand brush[damage=1]")
+            let has = answer_fast(mut self.s.rig, "execute if items entity Ann container.* emerald")
+            self.s.want(not has.contains("passed"), "{what}: she has the emerald: {has}")
+            if not found.is_empty() { self.is_so(what, "items entity Ann container.* {found}") }
+            else {
+                let lies = answer_fast(mut self.s.rig, "execute if entity @e[type=item]")
+                self.s.want(not lies.contains("passed"), "{what}: something lies there: {lies}")
+            }
+            self.lets_go()
+        }
         for way in ["looks", "first"] {
             let what = "suspicious sand, refused: {way}"
             self.begins(way, "suspicious_sand\{item:\{id:\"minecraft:emerald\",count:1\}\}", String("brush"))
@@ -254,14 +307,15 @@ impl Scene {
             self.s.rig.tick_n(if way == "looks" { 115 } else { 43 })
             self.s.listen()
             let (heard, native) = (self.by("used"), self.by("native"))
-            let step = String("changes Ann SUSPICIOUS_SAND SUSPICIOUS_SAND")
-            let is_right = if way == "looks" { heard == [step.copy(), step.copy(), step.copy(), String("changes Ann SUSPICIOUS_SAND SAND")] } else { heard.len() >= 4 and heard.all(|l| l == step) }
-            self.s.want(is_right and native.len() == heard.len(), "{what}: {heard}, {native}")
+            let changes = heard.filter(|l| l.starts_with("changes "))
+            let is_right = if way == "looks" { heard == [step.copy(), step.copy(), step.copy(), String("changes Ann SUSPICIOUS_SAND SAND"), String("drops Ann SUSPICIOUS_SAND SUSPICIOUS_SAND 1"), String("leaves 1 false")] } else { heard.len() >= 4 and heard.all(|l| l == step) }
+            self.s.want(is_right and native.len() == changes.len(), "{what}: {heard}, {native}")
             self.is_so(what, "block 2 -60 0 {if way == "looks" { "sand" } else { "suspicious_sand[dusted=0]" }}")
             self.is_so(what, "items entity Ann weapon.mainhand brush[damage={if way == "looks" { 1 } else { 0 }}]")
             // It comes out right before her, so she has it already.
             let found = answer_fast(mut self.s.rig, "execute if items entity Ann container.* emerald")
             self.s.want(found.contains("passed") == (way == "looks"), "{what}: what came out of it: {found}")
+            self.lets_go()
         }
     }
 
