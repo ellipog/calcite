@@ -2169,7 +2169,7 @@ A comida de um jogador está prestes a mudar porque ele come, fica com fome ou t
 
 ## entity_combust
 
-Uma criatura, um jogador, um item no chão ou um orbe de experiência pegou fogo, antes de o fogo fazer efeito. Cancelar devolve o fogo que tinha antes, que quase sempre é nenhum.
+Uma criatura, um jogador, um item no chão ou um orbe de experiência pegou fogo, antes de o fogo fazer efeito. Cancelar devolve o fogo que tinha antes, que quase sempre é nenhum. Em um servidor com um plugin feito para o Paper, vem também para barcos, carrinhos de mina, suportes de armadura, projéteis e bolas de fogo, cada vez que o fogo os acende.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -2180,7 +2180,7 @@ Uma criatura, um jogador, um item no chão ou um orbe de experiência pegou fogo
 | `entity` | [`handle:entity`](README.md#handles) | não | Quem queima. |
 | `seconds` | `f32` | sim | Por quanto tempo, antes de a armadura encurtar. |
 | `by` | [`handle:entity`](README.md#handles) | não | A entidade que causou isso, como um zumbi em chamas, uma flecha ou um raio. Opcional. |
-| `why` | `str` | não | `entity`, `fire`, `lava` ou `sun`. |
+| `why` | `str` | não | `entity`, `fire`, `lava` ou `sun`. `other` é o fogo próprio de uma bola de fogo, ou um suporte de armadura aceso pelo que o fere. |
 | `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## player_fish

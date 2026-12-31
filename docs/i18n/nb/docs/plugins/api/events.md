@@ -2169,7 +2169,7 @@ Maten til en spiller skal til å endre seg fordi de spiser, blir sultne eller ha
 
 ## entity_combust
 
-En mob, en spiller, en gjenstand på bakken eller en erfaringskule har tatt fyr, før det begynner å brenne. Avbryter du, får de tilbake ilden de hadde før, som oftest ingen.
+En mob, en spiller, en gjenstand på bakken eller en erfaringskule har tatt fyr, før det begynner å brenne. Avbryter du, får de tilbake ilden de hadde før, som oftest ingen. På en server med en plugin laget for Paper kommer den også for båter, gruvevogner, rustningsstativer, prosjektiler og ildkuler, hver gang ild tenner dem.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -2180,7 +2180,7 @@ En mob, en spiller, en gjenstand på bakken eller en erfaringskule har tatt fyr,
 | `entity` | [`handle:entity`](README.md#handles) | nei | Den som brenner. |
 | `seconds` | `f32` | ja | Hvor lenge, før rustningen gjør det kortere. |
 | `by` | [`handle:entity`](README.md#handles) | nei | Entiteten som gjorde det, for eksempel en brennende zombie, en pil eller et lyn. Valgfritt. |
-| `why` | `str` | nei | `entity`, `fire`, `lava` eller `sun`. |
+| `why` | `str` | nei | `entity`, `fire`, `lava` eller `sun`. `other` er en ildkules egen ild, eller et rustningsstativ som tennes av det som skader det. |
 | `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## player_fish

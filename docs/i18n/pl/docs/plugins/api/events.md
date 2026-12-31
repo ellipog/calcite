@@ -2169,7 +2169,7 @@ Najedzenie gracza ma się zmienić, ponieważ je, głodnieje lub ma efekt nasyce
 
 ## entity_combust
 
-Podpalono moba, gracza, upuszczony przedmiot lub kulę doświadczenia, zanim zacznie się palić. Anulowanie przywraca poprzedni stan palenia, czyli zwykle jego brak.
+Podpalono moba, gracza, upuszczony przedmiot lub kulę doświadczenia, zanim zacznie się palić. Anulowanie przywraca poprzedni stan palenia, czyli zwykle jego brak. Na serwerze z wtyczką stworzoną dla Papera przychodzi też dla łodzi, wagoników, stojaków na zbroję, pocisków i kul ognistych, za każdym razem, gdy ogień je podpala.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -2180,7 +2180,7 @@ Podpalono moba, gracza, upuszczony przedmiot lub kulę doświadczenia, zanim zac
 | `entity` | [`handle:entity`](README.md#handles) | nie | Kto się pali. |
 | `seconds` | `f32` | tak | Jak długo, zanim zbroja skróci ten czas. |
 | `by` | [`handle:entity`](README.md#handles) | nie | Byt, który to zrobił, np. płonący zombie, strzała lub piorun. Opcjonalne. |
-| `why` | `str` | nie | `entity`, `fire`, `lava` lub `sun`. |
+| `why` | `str` | nie | `entity`, `fire`, `lava` lub `sun`. `other` to własny ogień kuli ognistej albo stojak na zbroję podpalony przez to, co go rani. |
 | `gone` | `nbt` | nie | Byty wymienione w zdarzeniu, których już nie ma, na przykład śnieżka, która trafiła w cel, lub TNT, które wybuchło. Lista złożonych tagów z uchwytami `entity` i `world` oraz z `body`, czyli zapisanymi danymi bytu z `id` i `UUID`. Opcjonalne. |
 
 ## player_fish

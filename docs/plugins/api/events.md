@@ -2169,7 +2169,7 @@ A player's food is about to change as they eat, get hungry or have a saturation 
 
 ## entity_combust
 
-A mob, a player, a dropped item or an experience orb has been set on fire, before it burns. Cancelling gives it back the fire it had before, which is mostly none.
+A mob, a player, a dropped item or an experience orb has been set on fire, before it burns. Cancelling gives it back the fire it had before, which is mostly none. On a server with a plugin made for Paper, it comes for boats, minecarts, armor stands, projectiles and fireballs too, each time fire lights them.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -2180,7 +2180,7 @@ A mob, a player, a dropped item or an experience orb has been set on fire, befor
 | `entity` | [`handle:entity`](README.md#handles) | no | Who burns. |
 | `seconds` | `f32` | yes | For how long, before their armor makes it shorter. |
 | `by` | [`handle:entity`](README.md#handles) | no | The entity that did it, such as a burning zombie, an arrow or a bolt of lightning. Optional. |
-| `why` | `str` | no | `entity`, `fire`, `lava` or `sun`. |
+| `why` | `str` | no | `entity`, `fire`, `lava` or `sun`. `other` is a fireball's own fire, or an armor stand lit by what hurts it. |
 | `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## player_fish

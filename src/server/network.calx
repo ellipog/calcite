@@ -253,7 +253,7 @@ import plugin.equipment.{equipment_changes}
 import world.entities.{EquipmentEffects}
 import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
 import plugin.fluid_rules.{fluid_answer_valid, fluid_handler, fluid_input}
-import world.living.{BURNS_FIRE, BURNS_LAVA, COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_DAMAGE, HEARS_DEATH, HEARS_HEAL, HEARS_KNOCKBACK, HEARS_TOTEM, HIT_FULL, HIT_IGNORE, HURT_PUSH, HitLeft, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, held_totem, knock_motion, loads_alone, protection_step, resistance_step, use_duration}
+import world.living.{BURNS_FIRE, BURNS_LAVA, BURNS_OTHER, COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_DAMAGE, HEARS_DEATH, HEARS_HEAL, HEARS_KNOCKBACK, HEARS_TOTEM, HIT_FULL, HIT_IGNORE, HURT_PUSH, HitLeft, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, held_totem, knock_motion, loads_alone, protection_step, resistance_step, use_duration}
 import world.effects.{INVISIBILITY, SATURATION}
 import world.entity_data.{BOOLEAN, GLOWING_FLAG, INT, OPTIONAL_UNSIGNED_INT, SyncedValue}
 import world.living.{HEARS_BODY_WEAR}
@@ -6354,6 +6354,13 @@ fn note_gone(fields: mut JavaHashMap<String, Tag>, list: Entities, world: u64) {
         gone.push(Tag.Compound(one))
     }
     if not gone.is_empty() { fields.insert(String("gone"), Tag.List(gone)) }
+}
+
+// Whether what went this tick, by what it `saved`, was still to be asked of in the fire: something thrown, and not a minecart that burnt up in it.
+fn went_burning(saved: Tag?) -> bool {
+    let Tag.Compound(m) = saved.copy() ?? Tag.End else return false
+    let Tag.Str(kind) = m.find("id")?.copy() ?? Tag.End else return false
+    return not kind.ends_with("minecart")
 }
 
 // The motion the handlers of an `entity_knockback` leave what moved as `was` and was to move as `to`:
@@ -84402,7 +84409,8 @@ impl Network {
             es.list.asks_loot = self.dry == none and self.plugins_listen(EVENT_MOB_PICKUP)
             es.list.asks_fishing = self.dry == none and self.plugins_listen(EVENT_PLAYER_FISH)
             es.list.asks_burns = self.dry == none and self.plugins_listen(EVENT_ENTITY_COMBUST)
-            es.list.asks_vehicles = self.dry == none and self.plugins_listen(EVENT_VEHICLE_DAMAGE) and self.follows_paper()
+            es.list.asks_all_burns = es.list.asks_burns and self.follows_paper()
+            es.list.asks_vehicles = es.list.asks_all_burns or (self.dry == none and self.plugins_listen(EVENT_VEHICLE_DAMAGE) and self.follows_paper())
             es.list.asks_hurts = self.dry == none and self.plugins_listen(EVENT_OBJECT_DAMAGE)
             es.list.asks_stands = es.list.asks_hurts or (self.dry == none and self.plugins_listen(EVENT_ARMOR_STAND_DEATH))
             es.list.asks_ends = self.dry == none and self.plugins_listen(EVENT_ITEM_DESPAWN)
@@ -89246,8 +89254,16 @@ impl Network {
             now = es.list.mob(id).living.body.fire
         } else if let b = es.list.body_at(id) {
             now = b.fire
+        } else if went_burning(es.list.passed.find(id)?.copy()) {
+            // A snowball that hit something in the same tick.
+            now = ticks
+        } else {
+            // It burnt up a moment ago.
+            return es
         }
-        self.lit(d, id, was, now, ticks, -1, if why == BURNS_LAVA { "lava" } else if why == BURNS_FIRE { "fire" } else { "sun" })
+        // One that was refused a moment ago, as fire lights a boat twice in a tick, is asked of again (CAL-2839).
+        let before = if es.list.asks_all_burns { was.min(now - 1) } else { was }
+        self.lit(d, id, before, now, ticks, -1, if why == BURNS_LAVA { "lava" } else if why == BURNS_FIRE { "fire" } else if why == BURNS_OTHER { "other" } else { "sun" })
         self.put_entities(d, es)
         self.ask_lit(d)
         return self.take_entities(d)
@@ -106103,9 +106119,10 @@ impl Network {
         let at = (a.living.body.x, a.living.body.y, a.living.body.z)
         let me = a.event_source()
         let caused = self.cause_source(d, all.list, source)
-        if not h.hurt {
+        let lit = a.living.body.fire
+        if not h.hurt and not h.lit {
             a.living.body.fire = fire
-        } else if stuck {
+        } else if stuck and h.hurt {
             a.living.arrow_in()
         }
         var kept = List<Tag>()
@@ -106145,6 +106162,11 @@ impl Network {
             return (self.take_entities(d), h.hurt)
         }
         self.put_entities(d, all)
+        // On Paper plugins are asked of the fire that a hurt gives it as well, recorded on 26.4.1 (round 205e).
+        if h.lit and self.follows_paper() {
+            self.lit(d, target, fire.max(0).min(99), lit, 100, -1, "other")
+            self.ask_lit(d)
+        }
         if h.killed { self.stand_spills(d, at, will) }
         if let r = gone {
             self.removal_effects(d, target, r)
@@ -122532,7 +122554,7 @@ impl Network {
             x = mth_floor(con.player.x)
             z = mth_floor(con.player.z)
         } else {
-            let at = self.entity_column(lit.d, lit.id) else return lit.ticks
+            let at = self.entity_column(lit.d, lit.id) ?? self.passed_column(lit.d, lit.id) else return lit.ticks
             x = at.0
             z = at.1
         }

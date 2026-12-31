@@ -2169,7 +2169,7 @@ En spelares mat ska just ändras för att spelaren äter, blir hungrig eller har
 
 ## entity_combust
 
-En mobb, en spelare, ett tappat föremål eller en erfarenhetskula har fattat eld, innan det börjar brinna. Att avbryta ger tillbaka elden som fanns innan, oftast ingen.
+En mobb, en spelare, ett tappat föremål eller en erfarenhetskula har fattat eld, innan det börjar brinna. Att avbryta ger tillbaka elden som fanns innan, oftast ingen. På en server med ett plugin gjort för Paper kommer den även för båtar, gruvvagnar, rustningsställ, projektiler och eldklot, varje gång eld tänder dem.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -2180,7 +2180,7 @@ En mobb, en spelare, ett tappat föremål eller en erfarenhetskula har fattat el
 | `entity` | [`handle:entity`](README.md#handles) | nej | Den som brinner. |
 | `seconds` | `f32` | ja | Hur länge, innan rustningen gör det kortare. |
 | `by` | [`handle:entity`](README.md#handles) | nej | Entiteten som gjorde det, till exempel en brinnande zombie, en pil eller en blixt. Valfritt. |
-| `why` | `str` | nej | `entity`, `fire`, `lava` eller `sun`. |
+| `why` | `str` | nej | `entity`, `fire`, `lava` eller `sun`. `other` är ett eldklots egen eld, eller ett rustningsställ som tänds av det som skadar det. |
 | `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
 
 ## player_fish

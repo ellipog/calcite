@@ -2169,7 +2169,7 @@ Der Hunger eines Spielers ändert sich gleich, weil er isst, hungrig wird oder e
 
 ## entity_combust
 
-Ein Mob, ein Spieler, ein fallengelassener Gegenstand oder eine Erfahrungskugel wurde angezündet, brennt aber noch nicht. Bei einem Abbruch brennt sie nur so lange wie vorher, also meist gar nicht.
+Ein Mob, ein Spieler, ein fallengelassener Gegenstand oder eine Erfahrungskugel wurde angezündet, brennt aber noch nicht. Bei einem Abbruch brennt sie nur so lange wie vorher, also meist gar nicht. Auf einem Server mit einem für Paper gemachten Plugin kommt es auch für Boote, Loren, Rüstungsständer, Geschosse und Feuerkugeln, jedes Mal, wenn Feuer sie anzündet.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2180,7 +2180,7 @@ Ein Mob, ein Spieler, ein fallengelassener Gegenstand oder eine Erfahrungskugel 
 | `entity` | [`handle:entity`](README.md#handles) | nein | Wer brennt. |
 | `seconds` | `f32` | ja | Wie lange, bevor die Rüstung es verkürzt. |
 | `by` | [`handle:entity`](README.md#handles) | nein | Die Entität, die es getan hat, etwa ein brennender Zombie, ein Pfeil oder ein Blitz. Optional. |
-| `why` | `str` | nein | `entity`, `fire`, `lava` oder `sun`. |
+| `why` | `str` | nein | `entity`, `fire`, `lava` oder `sun`. `other` ist das eigene Feuer einer Feuerkugel oder ein Rüstungsständer, den sein Schaden anzündet. |
 | `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## player_fish
