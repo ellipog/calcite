@@ -14,7 +14,7 @@ import server.profile_samples.{EVERY_NS, MOST, ProcessUse, Sample, Samples, Worl
 import server.profile_summary.{summary_text}
 import server.profiler_ui.{fmt_duration_ms, format_health_lines, format_health_lines_in, format_health_plugins_in, format_health_xray_in, format_monitor_line, format_mspt_lines, format_mspt_lines_in, format_mspt_plugins_in, format_mspt_xray_in, format_plugins_lines_in, format_profile_summary, format_profile_summary_in, format_spikes_lines, format_spikes_lines_in, format_tps_lines, format_tps_lines_in, format_tps_plugins_in, format_upload_done, format_xray_lines_in, parse_start_options, parse_stop_options}
 import std.env.{os}
-import std.fs.{create, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.fs.{File, create, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.http.server.{Response, Server}
 import std.json.{Json, parse}
 import std.thread
@@ -304,6 +304,31 @@ impl Task for Sleeper {
         thread.set_name("Codec")
         unsafe { thread.sleep(100000000) }
     }
+}
+
+// Forces a file to the disk as the threads that save do.
+struct Syncer {
+    file: File
+    done: Sender<bool>
+}
+
+impl Task for Syncer {
+    fn run(own self) {
+        let synced = match sync_counted(self.file) {
+            ok => true,
+            err(_) => false,
+        }
+        self.done.send(synced)
+    }
+}
+
+// Whether another thread gets through a sync in 20 seconds.
+fn synced_elsewhere(folder: str) -> bool {
+    var done = Receiver<bool>()
+    let worker = unsafe { Thread.spawn(Syncer { file: create("{folder}/g")!, done: done.sender() }) }
+    let synced = unsafe { done.wait_for(20000000000) } else panic("profiler: another thread's sync never came back")
+    worker.join()
+    return synced
 }
 
 fn rows_in(j: Json, path: str) -> usize {
@@ -641,10 +666,17 @@ fn samples_and_growth() {
     stop_counting()
     check("{counted() == none}", "true", "the counting ended")
     f.close()!
+    // The threads that write files go on after a profile, and count again in the next.
+    check("{synced_elsewhere(kept)} {counted() == none}", "true true", "another thread's sync once the counting ended")
+    start_counting()
+    let went = synced_elsewhere(kept)
+    let other = counted() ?? panic("profiler: another thread's sync wasn't counted")
+    check("{went} {other.times}", "true 1", "another thread's sync in the next profile")
+    stop_counting()
 
     // The rescue journal's batches, where they're forced to the disk.
     var lines = List<Entry>()
-    var journal = Journal.open(JournalSetup { folder: "{kept}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0011"), started_ms: 5, prefix: String("entities"), }, String(), mut lines)
+    var journal = Journal.open(JournalSetup { folder: "{kept}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0011"), started_ms: 5, prefix: String("entities") }, String(), mut lines)
     start_counting()
     journal.add(1, [(spatial_key(String("entities"), ChunkPos { x: 0, z: 0 }), 1u64, [])], mut lines)
     let batch = counted() ?? panic("profiler: no journal batch was counted")
