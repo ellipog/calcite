@@ -107,7 +107,7 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, LOOT_ACTION_RESUME, LOOT_ACTION_ROLL, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
-import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_DROP_RESULT, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_BLOCK_CONTACT, EVENT_PLAYER_SPIN_CONTACT, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
+import plugin.abi_v1.{EVENT_BLOCK_FORM, EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_DROP_RESULT, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_BLOCK_CONTACT, EVENT_PLAYER_SPIN_CONTACT, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_STRUCTURE_PLACED, EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, STATE_CAUSE_CLIENT, STATE_CAUSE_COMMAND, STATE_CAUSE_CYCLE, STATE_CAUSE_MANAGEMENT, STATE_CAUSE_PLUGIN, STATE_CAUSE_SLEEP, STATE_CAUSE_TEST, WORLD_FLAG_FIXED_TIME, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_CLOCK, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WORLD_FLAG_TIME_RUNNING, WORLD_STATE_FIELD_DIFFICULTY, WORLD_STATE_FIELD_PVP, WORLD_STATE_FIELD_SPAWNING, WORLD_STATE_FIELD_TIME, WORLD_STATE_FIELD_TIME_RUNNING, WORLD_STATE_FIELD_WEATHER}
@@ -5322,6 +5322,21 @@ impl BlockRuleCalls for RuleCaller {
         return cancelled
     }
 
+    fn edit_form(self, here: u64, pos: BlockPos, from: u32, to: u32) -> u32? {
+        if unsafe { count_at(self.loans) } != self.loan { return some(to) }
+        var formed = some(to)
+        if self.turn {
+            var turn = unsafe { turn_at(self.at) }
+            if let dr = mut turn.value.driver.value { formed = dispatch_block_form(mut dr, self, here, pos, from, to) }
+            unsafe { _ = turn.into_ptr() }
+            return formed
+        }
+        var slot = unsafe { driver_at(self.at) }
+        if let dr = mut slot.value { formed = dispatch_block_form(mut dr, self, here, pos, from, to) }
+        unsafe { _ = slot.into_ptr() }
+        return formed
+    }
+
     fn edit_wire_power(self, here: u64, x: i32, y: i32, z: i32, old: i32, proposed: i32) -> i32 {
         if unsafe { count_at(self.loans) } != self.loan { return proposed }
         let pos = BlockPos { x: x, y: y, z: z }
@@ -5500,6 +5515,25 @@ fn dispatch_block_physics(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPo
     return dispatch_block_decision(mut dr, c, here, world, pos, EVENT_BLOCK_PHYSICS, input, none)
 }
 
+// `block_form` of the block `from` at `pos` turning into `to`: what it turns into, or none where it was
+// cancelled.
+fn dispatch_block_form(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, from: u32, to: u32) -> u32? {
+    if dr.host.bindings.service_ctx != 0 { return some(to) }
+    let world = c.frame.worlds.value[c.d].0
+    if world == 0 { return some(to) }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+    fields.insert(String("pos"), Tag.IntArray([pos.x, pos.y, pos.z]))
+    fields.insert(String("state"), Tag.Int(i32.wrap(from)))
+    fields.insert(String("result"), Tag.Int(i32.wrap(to)))
+    let ok(input) = frame_event(fields) else return some(to)
+    let outcome = dispatch_block_event(mut dr, c, here, world, pos, EVENT_BLOCK_FORM, input, none)
+    if outcome.cancelled { return none }
+    let edited = outcome.fields else return some(to)
+    let Tag.Int(state) = edited["result"] else return some(to)
+    return some(u32.wrap(state))
+}
+
 fn dispatch_playlist(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, slot: i32, slots: own List<Tag?>, current: Tag?) -> bool {
     if not dr.host.listens(EVENT_JUKEBOX_PLAYLIST_ADVANCE) { return false }
     if dr.host.bindings.service_ctx != 0 { return dr.host.guards_playlist() }
@@ -5520,6 +5554,10 @@ fn dispatch_playlist(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, sl
 
 // The level owns its turn. The handlers read it here and queue their writes as usual.
 fn dispatch_block_decision(dr: mut Driver, c: RuleCaller, here: u64, world: u64, pos: BlockPos, event: u32, input: List<u8>, inventory: own Shared<List<Tag?>>?) -> bool {
+    return dispatch_block_event(mut dr, c, here, world, pos, event, input, inventory).cancelled
+}
+
+fn dispatch_block_event(dr: mut Driver, c: RuleCaller, here: u64, world: u64, pos: BlockPos, event: u32, input: List<u8>, inventory: own Shared<List<Tag?>>?) -> EventOutcome {
     dr.host.bindings.region = if let o = c.frame.owners { o.value.of(c.d, pos.x >> 4, pos.z >> 4) } else { GLOBAL }
     dr.host.bindings.region_world = world
     dr.host.bindings.worlds = some(c.frame.worlds.copy())
@@ -5543,7 +5581,7 @@ fn dispatch_block_decision(dr: mut Driver, c: RuleCaller, here: u64, world: u64,
     dr.host.client = client
     if not lent { dr.host.bindings.players = none }
     unbind_mob_ai(mut dr.host)
-    return outcome.cancelled
+    return outcome
 }
 
 fn dispatch_redstone_change(dr: mut Driver, c: RuleCaller, here: u64, pos: BlockPos, old: i32, proposed: i32) -> i32 {
@@ -25625,7 +25663,7 @@ impl Network {
 
     fn plugins_block_regional_weather(self, d: usize) -> bool {
         let driver = self.driver.value else return false
-        if self.levels[d].rule_claims.on or self.levels[d].physics_events or self.levels[d].wire_power_events or self.levels[d].queue.waiting() {
+        if self.levels[d].rule_claims.on or self.levels[d].physics_events or self.levels[d].wire_power_events or self.levels[d].form_events or self.levels[d].queue.waiting() {
             return true
         }
         return driver.host.blocks_regional_weather()
@@ -45811,6 +45849,7 @@ impl Network {
         self.frame_protection()
         let physics = self.plugins_listen(EVENT_BLOCK_PHYSICS)
         let wire_power = self.plugins_listen(EVENT_REDSTONE_CHANGE)
+        let forms = self.plugins_listen(EVENT_BLOCK_FORM)
         let playlist = self.plugins_listen(EVENT_JUKEBOX_PLAYLIST_ADVANCE)
         let spawns = self.plugins_listen(EVENT_ENTITY_SPAWN)
         let constructs = self.plugins_listen(EVENT_ENTITY_CONSTRUCT)
@@ -45844,11 +45883,12 @@ impl Network {
                 }
             }
         }
-        if ops.is_empty() and not physics and not wire_power and not playlist and not spawns and not constructs {
+        if ops.is_empty() and not physics and not wire_power and not forms and not playlist and not spawns and not constructs {
             for d in 0..self.levels.len() {
                 self.levels[d].spawn_events = false
                 self.levels[d].construct_events = false
                 self.levels[d].playlist_events = false
+                self.levels[d].form_events = false
                 if self.levels[d].rule_claims.on { self.levels[d].set_rule_claims(BlockRules {}) }
                 if self.levels[d].physics_events { self.levels[d].set_physics_events(false) }
                 if self.levels[d].wire_power_events { self.levels[d].set_wire_power_events(false) }
@@ -45863,6 +45903,7 @@ impl Network {
             self.levels[d].spawn_events = spawns
             self.levels[d].construct_events = constructs
             self.levels[d].playlist_events = playlist
+            self.levels[d].form_events = forms
             if self.levels[d].rule_claims.same(rules) { continue }
             self.levels[d].set_rule_claims(rules.copy())
         }
@@ -46041,7 +46082,7 @@ impl Network {
         let network = unsafe { u64(addr_of(mut self).addr()) }
         let levels = LentLevels.of(self.levels)
         for d in 0..self.levels.len() {
-            if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events and not self.levels[d].playlist_events and not self.levels[d].spawn_events and not self.levels[d].construct_events { continue }
+            if not self.levels[d].rule_claims.on and not self.levels[d].physics_events and not self.levels[d].wire_power_events and not self.levels[d].form_events and not self.levels[d].playlist_events and not self.levels[d].spawn_events and not self.levels[d].construct_events { continue }
             var framed: RuleFrame? = none
             if let frame = self.rule_frames.find(d) { framed = some(frame.copy()) }
             let frame = framed.take() else continue
@@ -71879,8 +71920,10 @@ impl Network {
             let touches = match touches_liquid(f, self.levels[d], x, y, z) { ok(v) => v, err(_) => false }
             if f.fluid_in(replaced, "minecraft:water") or touches {
                 if let ok(hard) = concrete_of(f, block) {
+                    let powder = self.levels[d].read_block(x, y, z) ?? f.default_state(block)
+                    let formed = self.levels[d].ask_form(x, y, z, powder, f.default_state(hard)) else return
                     let lent_maps = self.maps_acquire(d)
-                    _ = self.write_block(d, x, y, z, f.default_state(hard), 3)
+                    _ = self.write_block(d, x, y, z, formed, 3)
                     self.maps_release(d, lent_maps)
                 }
             }

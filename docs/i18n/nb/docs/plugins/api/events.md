@@ -2113,3 +2113,18 @@ En spiller er i ferd med å ta resultatet fra en steinkutter, en vevstol eller e
 | `batch` | `i32` | nei | Uttakets nummer i dette klikket, fra én. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. |
 | `button` | `i32` | nei | Museknappen eller hurtigtasten. |
+
+## block_form
+
+En blokk skal dannes av seg selv: brostein, obsidian, basalt eller stein der lava møter noe, sprø is eller is av vann, et lag snø, eller betong av betongpulver. Hendelsen utløses før blokken endres, og ikke for en endring et beskyttet område avviser. Avbryter du, blir blokken som den er, og serveren kan spørre igjen neste gang blokken oppdateres. Det en spiller, en skapning, en kommando eller en plugin plasserer, utløser den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 132 | 1.183 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `state` | `u32` | nei | Kjøretids-ID-en til blokktilstanden den har nå. |
+| `result` | `u32` | ja | Kjøretids-ID-en til blokktilstanden den får. Den kan endres til en hvilken som helst blokk unntatt en væske. |

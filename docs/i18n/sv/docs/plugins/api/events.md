@@ -2113,3 +2113,18 @@ En spelare ska just ta resultatet från en stenskärare, en vävstol eller ett k
 | `batch` | `i32` | nej | Uttagets nummer i det här klicket, från ett. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
 | `button` | `i32` | nej | Musknappen eller tangenten för snabbfältet. |
+
+## block_form
+
+Ett block ska just bildas av sig självt: kullersten, obsidian, basalt eller sten där lava möter något, skör is eller is av vatten, ett lager snö, eller betong av betongpulver. Händelsen utlöses innan blocket ändras, och inte för en ändring som ett skyddat område nekar. Att avbryta lämnar blocket som det är, och servern kan fråga igen nästa gång blocket uppdateras. Det som en spelare, en varelse, ett kommando eller ett plugin placerar utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 132 | 1.183 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `state` | `u32` | nej | Id vid körning för blocktillståndet det har nu. |
+| `result` | `u32` | ja | Id vid körning för blocktillståndet det får. Det kan ändras till vilket block som helst utom en vätska. |

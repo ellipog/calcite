@@ -2113,3 +2113,18 @@ Gracz zaraz odbierze wynik z przecinarki do kamienia, krosna lub stołu kartogra
 | `batch` | `i32` | nie | Numer odbioru w ramach tego kliknięcia, liczony od jednego. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
 | `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
+
+## block_form
+
+Blok ma powstać samoistnie: bruk, obsydian, bazalt lub kamień tam, gdzie lawa czegoś dotyka, kruchy lód lub lód z wody, warstwa śniegu albo beton ze swojego proszku. Zdarzenie występuje przed zmianą bloku i nie dotyczy zmiany, którą odrzuca chroniony obszar. Po anulowaniu blok pozostaje bez zmian, a serwer może zapytać ponownie przy następnej aktualizacji bloku. Nie wywołuje go to, co stawia gracz, mob, polecenie lub wtyczka.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 132 | 1.183 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok. |
+| `state` | `u32` | nie | ID obecnego stanu bloku nadane w czasie działania serwera. |
+| `result` | `u32` | tak | ID stanu, który blok otrzyma, nadane w czasie działania serwera. Można je zmienić na dowolny blok oprócz cieczy. |

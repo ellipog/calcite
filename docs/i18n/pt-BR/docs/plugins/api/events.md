@@ -2113,3 +2113,18 @@ Um jogador está prestes a retirar o resultado de um cortador de pedras, tear ou
 | `batch` | `i32` | não | Número da retirada neste clique, começando em um. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
 | `button` | `i32` | não | O botão do mouse ou a tecla da barra de acesso rápido. |
+
+## block_form
+
+Um bloco vai se formar sozinho: pedregulho, obsidiana, basalto ou pedra onde a lava encontra algo, gelo quebradiço ou gelo a partir de água, uma camada de neve, ou concreto a partir do seu pó. É disparado antes que o bloco mude, e não para uma mudança que uma área protegida recusa. Cancelar deixa o bloco como está, e o servidor pode perguntar de novo na próxima vez que o bloco for atualizado. O que um jogador, uma criatura, um comando ou um plugin coloca não o dispara.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 132 | 1.183 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `state` | `u32` | não | O ID de estado de bloco em tempo de execução que ele tem agora. |
+| `result` | `u32` | sim | O ID de estado de bloco em tempo de execução que ele recebe. Pode ser qualquer bloco, menos um líquido. |
