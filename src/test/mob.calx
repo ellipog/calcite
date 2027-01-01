@@ -30,7 +30,8 @@ module test.mob
 
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag, read_unnamed}
-import plugin.abi_v1.{LIVE_FIELD_AIR_DRAG, LIVE_FIELD_DEFAULT_GRAVITY, LIVE_FIELD_GRAVITY}
+import plugin.abi_v1.{LIVE_FIELD_AIR_DRAG, LIVE_FIELD_DEFAULT_GRAVITY, LIVE_FIELD_GRAVITY, REGISTRY_ITEM, STATUS_OK}
+import plugin.registries.{PluginRegistries}
 import plugin.value_codec.{Codec, ComponentDef}
 import random.source.{RandomSource}
 import random.legacy.{LegacyRandom}
@@ -60,7 +61,7 @@ import world.raids.{RaidView}
 import world.uuids.{uuid_of, uuid_tag}
 import world.inside.{Rain, GatewayExit, Gateways}
 import world.living.{ArmorStand, BODY_SLOT, HEARS_BODY_WEAR, Hurt, LivingFacts, Removal, Shown, Victim, Wake, Ward, Warding, kinetic_of, modified_friction, reach_of, use_vibrates, view_vector, webs_about}
-import world.loot.{Asks, LootEntity, LootParams}
+import world.loot.{Asks, Loot, LootEntity, LootParams}
 import world.lodestone.{with_component}
 import world.modes.{Difficulty}
 import world.dragon.{CHARGING_PLAYER, HOLDING_PATTERN, STRAFE_PLAYER}
@@ -75,7 +76,8 @@ import world.knot.{LeashKnot}
 import world.display.{MARKER, Prop}
 import world.thrown.{HOOK_BOBBING, HOOK_FLYING, HOOK_HOOKED, RocketBurst, Stuck, ThrownItem, rocket_item}
 import world.arrow.{ALLOWED, Arrow}
-import world.brain.{ACTIVITY_PANIC, ACTIVITY_PLAY, ACTIVITY_REST, GlobalPos, MEMORY_ADMIRING_ITEM, MEMORY_ANGRY_AT, MEMORY_JOB_SITE, MEMORY_NEAREST_HOSTILE, MEMORY_POTENTIAL_JOB_SITE, MEMORY_WALK_TARGET, Keep, Memo, Near, PLAYER, SENSOR_NEAREST_BED, Sensor}
+import world.blocks.{STATE_COUNT}
+import world.brain.{ACTIVITY_CORE, ACTIVITY_PANIC, ACTIVITY_PLAY, ACTIVITY_REST, Activity, Behavior, Brain, Deed, GlobalPos, MEMORY_ADMIRING_ITEM, MEMORY_ANGRY_AT, MEMORY_BREED_TARGET, MEMORY_INTERACTION_TARGET, MEMORY_JOB_SITE, MEMORY_NEAREST_HOSTILE, MEMORY_POTENTIAL_JOB_SITE, MEMORY_WALK_TARGET, Keep, Memo, Near, PLAYER, SENSOR_NEAREST_BED, SENSOR_NEAREST_LIVING, Sensor}
 import java.text.{string_hash}
 import world.fireball.{Fireball}
 import world.item_entity.{ItemEntity}
@@ -3074,6 +3076,56 @@ fn villager_inventory(s: Setup) {
     println("villager inventory: {counts[0]}, {counts[1]}, {counts[2]}")
 }
 
+// Run just the turn on which two villagers trade or eat, without waiting for a random partner.
+fn villager_food(setup: Setup) {
+    let regs = Registries { synced: [], builtin: builtin_registries() }
+    var plugin = PluginRegistries.of(regs, STATE_COUNT)
+    var definition = List<u8>()
+    parse(#"{base:'minecraft:cookie',max_stack:16,components:{villager_food:{nutrition:3}}}"#)!.write_any(mut definition)!
+    let (status, _) = plugin.register(1, "bakery", REGISTRY_ITEM, "bun", definition)
+    assert(status == STATUS_OK, "{plugin.last_error}")
+    plugin.freeze()
+    let loot = Shared(Loot.new(plugin.with_items(Shared(regs))!))
+    var s = setup.copy()
+    s.lf.loot = some(loot.copy())
+    let world = World { stone: f_state(s.f, "minecraft:stone") }
+    let buns = parse(#"{id:'bakery:bun',count:10}"#)!
+    let half = parse(#"{id:'bakery:bun',count:5}"#)!
+    for sharing in [false, true] {
+        var first = animal(s, VILLAGER, "villager", 1, 180)
+        var other = animal(s, VILLAGER, "villager", 2, 181)
+        first.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+        other.living.snap_to(1.5, 1.0, 0.5, 0.0f32, 0.0f32)
+        assert(first.villager_wants(s.lf, s.f, loot.value.items, buns))
+        assert(first.pick_up_into(buns, s.f) == 10)
+        let removed = parse(#"{id:'bakery:bun',count:4,components:{'!minecraft:villager_food':{}}}"#)!
+        if not sharing {
+            // The partner needs two ordinary buns after a pair worth one each and one bread.
+            let patched = parse(#"{id:'bakery:bun',count:2,components:{'minecraft:villager_food':{nutrition:1}}}"#)!
+            other.kept.insert("Inventory", Tag.List([removed.copy(), patched, parse(#"{id:'minecraft:bread',count:1}"#)!, half.copy()]))
+        }
+        let kind = if sharing { Behavior.TradeWithVillager(0) } else { Behavior.VillagerLove(0) }
+        var random = LegacyRandom.new(10)
+        var brain = Brain.made([SENSOR_NEAREST_LIVING], [Activity.counting(ACTIVITY_CORE, 0, [Deed { kind: kind, running: true }])], mut random)
+        brain.sensors[0].time_to_tick = 1
+        brain.set(if sharing { MEMORY_INTERACTION_TARGET } else { MEMORY_BREED_TARGET }, Memo.Entity(2))
+        first.put_live_brain(some(brain))
+        var store = Entities.new()
+        store.add_mob(first)
+        store.add_mob(other)
+        tick_once(s, mut store, world, [])
+        if sharing {
+            assert(store.mob(1).inventory[0] == some(half.copy()), "ten buns stack to sixteen, so five should be shared")
+            assert(store.take_shown().any(|e| match e { Shown.Tossed(t) => t.stack == half, _ => false }))
+        } else {
+            // Both parents eat before the search for a vacant bed.
+            assert(store.mob(1).inventory[0] == some(parse(#"{id:'bakery:bun',count:6}"#)!), "the first villager should eat four buns")
+            let after = store.mob(2).inventory
+            assert(after[0] == some(removed) and after[1] == none and after[2] == none and after[3] == some(parse(#"{id:'bakery:bun',count:3}"#)!), "the partner should eat only enough for twelve points")
+        }
+    }
+}
+
 // A villager wants bread only where its inventory has room, `canAddItem`: an empty slot, or bread
 // like it in a stack that isn't full, not one with a name of its own. It's the same before what it
 // saved is read and after.
@@ -5436,6 +5488,7 @@ pub fn main() {
     villager_prices(s)
     villager_room(s)
     villager_inventory(s)
+    villager_food(s)
     pillager_inventory(s)
     loaded_rotation(s)
     loaded_inventories(s)
