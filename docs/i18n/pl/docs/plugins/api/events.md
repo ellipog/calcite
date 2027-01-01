@@ -2189,3 +2189,39 @@ Blok ma powstać samoistnie: bruk, obsydian, bazalt lub kamień tam, gdzie lawa 
 | `pos` | `block_pos` | nie | Blok. |
 | `state` | `u32` | nie | ID obecnego stanu bloku nadane w czasie działania serwera. |
 | `result` | `u32` | tak | ID stanu, który blok otrzyma, nadane w czasie działania serwera. Można je zmienić na dowolny blok oprócz cieczy, a gdy `state` to proszek betonowy, także oprócz proszku betonowego. |
+
+## player_initial_spawn
+
+Przed wczytaniem chunków przy dołączaniu. Ustaw świat i pozycję razem, wybierając bezpieczne miejsce. Serwer nie sprawdza podłoża. Anulowanie rozłącza gracza. Zdarzenie nie dotyczy przejęcia sesji po gorącym restarcie ani odrodzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz przed dołączeniem. Tylko do sprawdzania uprawnień. |
+| `uuid` | `str` | nie | UUID zapisany małymi literami z łącznikami. |
+| `name` | `str` | nie | Nazwa profilu. |
+| `first_join` | `bool` | nie | Brak zapisanych danych gracza i wcześniejszych wizyt. |
+| `world` | [`handle:world`](README.md#handles) | tak | Wczytany świat docelowy. |
+| `at` | `vec3` | tak | Pozycja docelowa. |
+| `reason` | `text` | tak | Wiadomość przy anulowaniu. |
+
+## player_admission
+
+Po zakończeniu konfiguracji, tuż przed dołączeniem gracza. Cel jest ustalony. Anuluj, aby odmówić dostępu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz przed dołączeniem. Tylko do sprawdzania uprawnień. |
+| `uuid` | `str` | nie | UUID zapisany małymi literami z łącznikami. |
+| `name` | `str` | nie | Nazwa profilu. |
+| `first_join` | `bool` | nie | Brak zapisanych danych gracza i wcześniejszych wizyt. |
+| `world` | [`handle:world`](README.md#handles) | nie | Wczytany świat docelowy. |
+| `at` | `vec3` | nie | Pozycja docelowa. |
+| `reason` | `text` | tak | Wiadomość przy anulowaniu. |

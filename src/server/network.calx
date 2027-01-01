@@ -87,7 +87,7 @@ import plugin.bundle.{Artifact}
 import plugin.block_info.{BlockBook}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
-import plugin.service_host.{Departures, NetworkServer, OwnWorld, ServerFacts, Snapshot as PluginSnapshot}
+import plugin.service_host.{ArrivingPlayer, Departures, NetworkServer, OwnWorld, ServerFacts, Snapshot as PluginSnapshot}
 import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.db_copy.{CopyAsk, CopyEnd}
@@ -111,7 +111,7 @@ import plugin.abi_v1.{EVENT_VIRTUAL_MENU, LOOT_ACTION_RESUME, LOOT_ACTION_ROLL, 
 import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_FORM, EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_DROP_RESULT, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_BLOCK_CONTACT, EVENT_PLAYER_SPIN_CONTACT, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
-import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
+import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_ADMISSION, EVENT_PLAYER_INITIAL_SPAWN, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_STRUCTURE_PLACED, EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, STATE_CAUSE_CLIENT, STATE_CAUSE_COMMAND, STATE_CAUSE_CYCLE, STATE_CAUSE_MANAGEMENT, STATE_CAUSE_PLUGIN, STATE_CAUSE_SLEEP, STATE_CAUSE_TEST, WORLD_FLAG_FIXED_TIME, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_CLOCK, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WORLD_FLAG_TIME_RUNNING, WORLD_STATE_FIELD_DIFFICULTY, WORLD_STATE_FIELD_PVP, WORLD_STATE_FIELD_SPAWNING, WORLD_STATE_FIELD_TIME, WORLD_STATE_FIELD_TIME_RUNNING, WORLD_STATE_FIELD_WEATHER}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
@@ -42732,6 +42732,98 @@ impl Network {
         self.prepare_place(mut con)
     }
 
+    fn joining_mode(self, data: JavaHashMap<String, Tag>?) -> GameType {
+        if not self.world.settings.force_game_mode {
+            if let d = data {
+                if let mode = saved_game_type(d, "playerGameType") { return mode }
+            }
+        }
+        return self.world.settings.game_type
+    }
+
+    // The configuration task holds the connection outside the online directory. Only
+    // permission checks may resolve its player handle during this call.
+    fn joining_event(mut self, con: mut Connection, event: u32) -> bool {
+        if con.rejoin.carried or not self.plugins_listen(event) { return true }
+        let (id, name) = if let p = con.profile { (p.id, p.name.copy()) } else { return false }
+        let player = plugin_player(con)
+        let first = con.prepare.data == none and not self.visited_before(con)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+        fields.insert(String("uuid"), Tag.Str(id.to_string()))
+        fields.insert(String("name"), Tag.Str(name))
+        fields.insert(String("first_join"), Tag.Byte(if first { 1i8 } else { 0i8 }))
+        let world = self.plugin_world_handle(con.prepare.dim)
+        fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+        fields.insert(String("at"), Tag.List([Tag.Double(con.prepare.x), Tag.Double(con.prepare.y), Tag.Double(con.prepare.z)]))
+        var reason = Component.literal(login_refused(self.locale))
+        fields.insert(String("reason"), reason.to_nbt())
+        let ok(frame) = frame_event(fields) else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        let slots = self.by_joining()
+        let regional = self.whole_world()
+        let view = self.barrier_view(slots, regional)
+        let arriving = ArrivingPlayer {
+            player: player, id: id, level: self.access.level(id),
+            mode: u32.wrap(self.joining_mode(con.prepare.data).id()),
+            location: PluginLocation { world: world, x: con.prepare.x, y: con.prepare.y, z: con.prepare.z, yaw: con.prepare.y_rot, pitch: con.prepare.x_rot },
+            dimension: self.world.dims[con.prepare.dim].id.to_string(),
+        }
+        if let d = mut self.driver.value { d.host.arriving_permissions(some(arriving)) }
+        let outcome = self.barrier_event(event, frame, view)
+        if let d = mut self.driver.value { d.host.arriving_permissions(none) }
+        if outcome.cancelled or outcome.unanswered() {
+            if let tag = outcome.field("reason") {
+                if let ok(c) = Component.from_nbt(tag) { reason = c }
+            }
+            self.disconnect(mut con, reason)
+            return false
+        }
+        // Admission can refuse the loaded destination but cannot move the player.
+        if event == EVENT_PLAYER_ADMISSION { return true }
+        // Validate the combined edits before changing either half of the destination.
+        let edited = outcome.fields else return true
+        let Tag.Long(raw) = edited["world"] else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        let d = self.plugin_world_slot(u64.wrap(raw)) else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        let Tag.List(at) = edited["at"] else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        if at.len() != 3 {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        let Tag.Double(x) = at[0] else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        let Tag.Double(y) = at[1] else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        let Tag.Double(z) = at[2] else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        if d != con.prepare.dim or x != con.prepare.x or y != con.prepare.y or z != con.prepare.z {
+            if self.arrival_refused(con, d, x, y, z) {
+                self.disconnect(mut con, reason)
+                return false
+            }
+            con.prepare.dim = d
+            con.prepare.place(x, y, z)
+        }
+        return true
+    }
+
     fn prepare_place(mut self, con: mut Connection) {
         // Once the player's place is found, the spawn ticket loads the chunks 3 around it, and
         // the place is ready once they're full, which in a flat world, or one whose chunks are
@@ -42763,6 +42855,11 @@ impl Network {
                 self.search_new_spawn(mut con, d, origin)
             }
             if con.prepare.found {
+                // Dispatch once, before the ticket pins the destination across ticks.
+                if not con.prepare.ticketed and not self.joining_event(mut con, EVENT_PLAYER_INITIAL_SPAWN) {
+                    self.close(mut con)
+                    return
+                }
                 let chunk = con.prepare.chunk()
                 let d = con.prepare.dim
                 if not con.prepare.ticketed {
@@ -43193,6 +43290,9 @@ impl Network {
                     self.disconnect(mut con, refused)
                     return false
                 }
+                // Other players can finish configuring while the destination loads.
+                // Run the final check on the tick thread immediately before joining.
+                if not self.joining_event(mut con, EVENT_PLAYER_ADMISSION) { return false }
                 if self.plugins_listen(EVENT_PLAYER_QUIT) {
                     if let profile = con.profile { self.finish_kicked_session(profile.id) }
                 }
@@ -51712,6 +51812,9 @@ impl Network {
             if let cx_fb_29202 = entry {
                 let c = cx_fb_29202.value else panic("empty conn")
                 if in_world(c) and c.player.dim == d { return STATUS_CONFLICT }
+                // A configuring player has no live entity yet, but their ticket and
+                // the later join both refer to this exact slot.
+                if c.phase == Phase.Configuration and c.prepare.ticketed and c.prepare.dim == d and not c.closing and not c.gone { return STATUS_CONFLICT }
             }
         }
         if self.pregen_in(d) != none or self.levels[d].has_pending_io() or self.levels[d].work_away() { return STATUS_CONFLICT }
@@ -54827,7 +54930,7 @@ impl Network {
         // `calculateGameModeForNewPlayer` picks the mode: the default where `force-gamemode` is on
         // or they have none (D239).
         var kept = Abilities()
-        var saved_mode: GameType? = none
+        let mode = self.joining_mode(saved_data)
         var previous: GameType? = none
         var selected = 0
         var inventory = Inventory.empty()
@@ -54840,7 +54943,6 @@ impl Network {
         let reads_items = self.items_ready()
         if let d = saved_data {
             kept = saved_abilities(d)
-            saved_mode = saved_game_type(d, "playerGameType")
             previous = saved_game_type(d, "previousPlayerGameType")
             selected = saved_slot(d)
             if reads_items {
@@ -54861,10 +54963,6 @@ impl Network {
         let effects = PlayerEffects.read(saved_data.copy(), kinds)
         if not kinds.is_empty() {
             for e in effects.list { kinds[usize.wrap(e.id)].own_on(mut attributes, e.now.amplifier) }
-        }
-        var mode = saved_mode ?? self.world.settings.game_type
-        if self.world.settings.force_game_mode {
-            mode = self.world.settings.game_type
         }
         kept.update(mode)
         self.joins += 1
@@ -55201,8 +55299,8 @@ impl Network {
         self.send(mut con, update, State.Play)
         let level = con.player.level
         self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(24 + level) }, State.Play)
-        // The connection is still out of its slot. Load its records before the first
-        // permission vote, leaving player_join for after placement as usual.
+        // Placement votes could read saved records without starting a session.
+        // Publish the session for the command tree before player_join as usual.
         if self.has_plugin_services() and self.driver.value!.host.bindings.permissions != none {
             var view = self.plugin_snapshot()
             // Successful adoptions stay out of their slots until all joins finish.

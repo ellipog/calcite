@@ -2189,3 +2189,39 @@ Ein Block entsteht gleich von selbst: Bruchstein, Obsidian, Basalt oder Stein, w
 | `pos` | `block_pos` | nein | Der Block. |
 | `state` | `u32` | nein | Die Laufzeit-ID seines jetzigen Blockzustands. |
 | `result` | `u32` | ja | Die Laufzeit-ID des Blockzustands, den er bekommt. Möglich ist jeder Block außer einer Flüssigkeit und, wenn `state` ein Trockenbeton ist, einem Trockenbeton. |
+
+## player_initial_spawn
+
+Vor dem Laden der Chunks für den Beitritt. Welt und Position zusammen auf ein sicheres Ziel setzen. Der Server prüft den Boden nicht. Abbrechen trennt die Verbindung. Nicht bei einem laufenden Neustart oder Respawn.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler ist noch offline. Nur für Berechtigungsprüfungen. |
+| `uuid` | `str` | nein | UUID in Kleinbuchstaben mit Bindestrichen. |
+| `name` | `str` | nein | Profilname. |
+| `first_join` | `bool` | nein | Weder Spielerdaten noch ein früherer Besuch sind bekannt. |
+| `world` | [`handle:world`](README.md#handles) | ja | Geladene Zielwelt. |
+| `at` | `vec3` | ja | Zielposition. |
+| `reason` | `text` | ja | Nachricht beim Abbruch. |
+
+## player_admission
+
+Direkt nach der Konfiguration, vor dem Beitritt. Das Ziel steht fest. Abbrechen verweigert den Beitritt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler ist noch offline. Nur für Berechtigungsprüfungen. |
+| `uuid` | `str` | nein | UUID in Kleinbuchstaben mit Bindestrichen. |
+| `name` | `str` | nein | Profilname. |
+| `first_join` | `bool` | nein | Weder Spielerdaten noch ein früherer Besuch sind bekannt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Geladene Zielwelt. |
+| `at` | `vec3` | nein | Zielposition. |
+| `reason` | `text` | ja | Nachricht beim Abbruch. |

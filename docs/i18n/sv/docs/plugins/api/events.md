@@ -2189,3 +2189,39 @@ Ett block ska just bildas av sig självt: kullersten, obsidian, basalt eller ste
 | `pos` | `block_pos` | nej | Blocket. |
 | `state` | `u32` | nej | Id vid körning för blocktillståndet det har nu. |
 | `result` | `u32` | ja | Id vid körning för blocktillståndet det får. Det kan ändras till vilket block som helst utom en vätska och, när `state` är ett betongpulver, ett betongpulver. |
+
+## player_initial_spawn
+
+Innan servern laddar området där spelaren ska börja. Välj värld och position tillsammans. Servern kontrollerar inte underlaget. Avbrott kopplar från spelaren. Gäller inte vid varm omstart eller återfödelse.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren är ännu inte online. Endast för behörighetskontroller. |
+| `uuid` | `str` | nej | UUID med gemener och bindestreck. |
+| `name` | `str` | nej | Profilnamn. |
+| `first_join` | `bool` | nej | Inga sparade spelardata eller tidigare besök. |
+| `world` | [`handle:world`](README.md#handles) | ja | Inläst målvärld. |
+| `at` | `vec3` | ja | Målposition. |
+| `reason` | `text` | ja | Meddelande vid avbrott. |
+
+## player_admission
+
+Efter konfigurationen, precis före anslutning. Målet är bestämt. Avbryt för att neka tillträde.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren är ännu inte online. Endast för behörighetskontroller. |
+| `uuid` | `str` | nej | UUID med gemener och bindestreck. |
+| `name` | `str` | nej | Profilnamn. |
+| `first_join` | `bool` | nej | Inga sparade spelardata eller tidigare besök. |
+| `world` | [`handle:world`](README.md#handles) | nej | Inläst målvärld. |
+| `at` | `vec3` | nej | Målposition. |
+| `reason` | `text` | ja | Meddelande vid avbrott. |
