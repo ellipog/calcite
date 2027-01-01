@@ -1031,7 +1031,8 @@ struct LootRoll {
 }
 
 struct Wear {
-    slot: usize
+    // None for a blocking item no longer in the inventory.
+    slot: usize?
     stack: Tag
     damage: i32
     left: i32
@@ -14912,6 +14913,11 @@ enum ShotBreak {
 enum Swept {
     Living(i32, f32?)
     Player(usize, f32?)
+}
+
+// Player.doSweepAttack measures from the attacker, even though the search box surrounds the victim.
+fn within_sweep(player: Player, at: (f64, f64, f64)) -> bool {
+    return step_squared((player.x, player.y, player.z), at) < 9.0
 }
 
 // --- Hot restart (CAL-909) -----------------------------------------------------------------------
@@ -66683,6 +66689,7 @@ impl Network {
     // state so `item`, `max` and `left` stay consistent.
     fn record_wear(self, con: mut Connection, wear: Wear, after: own Tag?) {
         if self.dry != none or not self.plugins_listen(EVENT_PLAYER_ITEM_WEAR) { return }
+        let slot = wear.slot else return
         let most = wear.damage + wear.left
         if most <= 0 { return }
         let before_left = (most - (wear.damage + wear.delta)).max(0).min(most)
@@ -66690,7 +66697,7 @@ impl Network {
         let step_delta = if after == none and left == before_left { wear.delta } else { left - before_left }
         if step_delta == 0 { return }
         for i in 0..con.pending_wear.len() {
-            if con.pending_wear[i].slot == wear.slot {
+            if con.pending_wear[i].slot == slot {
                 let same = match con.pending_wear[i].after {
                     some(expected) => expected.java_equals(wear.stack),
                     none => false,
@@ -66701,12 +66708,12 @@ impl Network {
                     con.pending_wear[i].left = left
                     con.pending_wear[i].delta += step_delta
                 } else if step_delta < 0 or con.pending_wear[i].delta >= 0 {
-                    con.pending_wear[i] = PendingWear { slot: wear.slot, stack: wear.stack.copy(), after: after, max: most, left: left, delta: step_delta }
+                    con.pending_wear[i] = PendingWear { slot: slot, stack: wear.stack.copy(), after: after, max: most, left: left, delta: step_delta }
                 }
                 return
             }
         }
-        con.pending_wear.push(PendingWear { slot: wear.slot, stack: wear.stack.copy(), after: after, max: most, left: left, delta: step_delta })
+        con.pending_wear.push(PendingWear { slot: slot, stack: wear.stack.copy(), after: after, max: most, left: left, delta: step_delta })
     }
 
     fn flush_wear(mut self, con: mut Connection) {
@@ -112627,7 +112634,7 @@ impl Network {
                 // damage must not make a stale snapshot pass the next check.
                 if let base = mut con.mining_origin { base.retired = true }
             }
-        } else if worn == none {
+        } else if worn == none or at == 1 {
             set_slot_keeping_pick(mut con, slot, some(mended), false)
         } else {
             set_worn(mut con, at, mended)
@@ -112636,7 +112643,7 @@ impl Network {
         if let repaired = after_mended {
             let menu_slot = slot
             let after_damage = damage - repair
-            self.record_wear(mut con, Wear { slot: menu_slot, stack: stack.copy(), damage: after_damage, left: most - after_damage, delta: repair }, some(repaired))
+            self.record_wear(mut con, Wear { slot: some(menu_slot), stack: stack.copy(), damage: after_damage, left: most - after_damage, delta: repair }, some(repaired))
         }
         if repair > 0 {
             if self.hooks.has(EVENT_PLAYER_ACTION) {
@@ -127650,7 +127657,7 @@ impl Network {
         let amount = damage else return Mining()
         let slot = if con.player.stab_hand == some(1) { 45usize } else { usize.wrap(36 + con.player.selected) }
         let used = stack_item(held)
-        return Mining { used: some(used), wear: self.roll_wear(mut con, slot, 0, amount, true) }
+        return Mining { used: some(used), wear: self.roll_wear(mut con, some(slot), 0, amount, true) }
     }
 
     fn mine_block(mut self, con: mut Connection, f: Facts, state: u32) {
@@ -127772,7 +127779,7 @@ impl Network {
     // told and its modifiers taken off as the equipment slot `worn`'s, as `hurtAndBreak` has
     // whatever slot it's given (CAL-676, CAL-680).
     fn wear_at(mut self, con: mut Connection, slot: usize, worn: usize, amount: i32) {
-        self.wear_slot(mut con, slot, worn, amount, true)
+        self.wear_slot(mut con, some(slot), worn, amount, true)
     }
 
     // `hurtWithoutBreaking(amount, player)` of what the player has in the equipment slot `worn`:
@@ -127780,21 +127787,23 @@ impl Network {
     // (CAL-954).
     fn wear_unbroken(mut self, con: mut Connection, worn: usize, amount: i32) {
         let slot = if worn == 0 { usize.wrap(36 + con.player.selected) } else if worn == 1 { 45usize } else { 10usize - worn }
-        self.wear_slot(mut con, slot, worn, amount, false)
+        self.wear_slot(mut con, some(slot), worn, amount, false)
     }
 
     // `wear_at`, or where it `breaks` not, `hurtWithoutBreaking`'s wear, its damage at most one
     // under its most.
-    fn wear_slot(mut self, con: mut Connection, slot: usize, worn: usize, amount: i32, breaks: bool) {
+    fn wear_slot(mut self, con: mut Connection, slot: usize?, worn: usize, amount: i32, breaks: bool) {
         let wear = self.roll_wear(mut con, slot, worn, amount, breaks) else return
         self.durability_changed(mut con, wear.stack, wear.left, wear.delta)
         self.apply_wear(mut con, wear, worn, true)
     }
 
-    // A stack in menu slot `slot`, held or worn in equipment slot `worn`, loses
-    // `amount` after enchantments and plugins. A cancelled change leaves the action itself alone.
-    fn roll_wear(mut self, con: mut Connection, slot: usize, worn: usize, amount: i32, breaks: bool) -> Wear? {
-        let stack = live_stack(con, slot) else return none
+    // A stack loses `amount` after enchantments and plugins. Cancellation spares
+    // the stack and leaves the action alone. A detached shield still has an
+    // equipment slot for the action, but no inventory slot (D2748).
+    fn roll_wear(mut self, con: mut Connection, slot: usize?, worn: usize, amount: i32, breaks: bool) -> Wear? {
+        let target = if let n = slot { live_stack(con, n) } else { con.player.use_item.copy() }
+        let stack = target else return none
         let d = con.player.dim
         // A negative amount mends it, as `processDurabilityChange` passes one through as it is,
         // `change_item_damage`'s (CAL-681).
@@ -127811,7 +127820,7 @@ impl Network {
         self.items = some(taken)
         if worked > 0 and not breaks and now >= most - 1 { return none }
         let change = if self.asks_wear(worked, EVENT_ITEM_DAMAGE) {
-            self.player_wear_asked(mut con, some(slot), WearAsk { slot: if slot == 45 { 1usize } else { worn }, stack: stack.copy(), base: amount, change: worked, now: now, most: most, breaks: breaks })
+            self.player_wear_asked(mut con, slot, WearAsk { slot: if slot == some(45usize) { 1usize } else { worn }, stack: stack.copy(), base: amount, change: worked, now: now, most: most, breaks: breaks })
         } else { worked }
         if change == 0 {
             return none
@@ -127830,13 +127839,16 @@ impl Network {
         let track = self.dry == none and self.plugins_listen(EVENT_PLAYER_ITEM_WEAR)
         var after: Tag? = none
         if broken(damaged, items) {
-            set_live_stack(mut con, slot, shrunk(damaged, 1))
+            // Setting the slot clears the binding, so check it first. Two absent
+            // slots mean the blocking stack itself broke after a replacement.
+            let in_use = using_item(con) and slot == con.player.inventory.use_slot
+            if let n = slot { set_live_stack(mut con, n, shrunk(damaged, 1)) }
             // What they use is their hand's stack itself, `useItem`, so broken in the hand they
             // use, a spear's in its stab, it's air, which they go on using till they let go
             // (D599, CAL-1013); one of more is what's left of it (CAL-1068).
-            let used_slot = if used_hand(con) == 1 { 45usize } else { usize.wrap(36 + con.player.selected) }
-            if using_item(con) and slot == used_slot {
+            if in_use {
                 con.player.use_item = shrunk(damaged.copy(), 1)
+                if con.player.use_item != none { con.player.inventory.use_slot = slot }
             }
             if notify {
                 let id = con.player.entity_id
@@ -127849,12 +127861,15 @@ impl Network {
             self.location_stop(mut con, worn, damaged)
             // `ServerPlayer.onEquippedItemBroken`'s `ITEM_BROKEN` (CAL-164).
             con.player.stats.award(String("minecraft:broken"), stack_item(some(stack.copy())), 1)
-        } else if slot == usize.wrap(36 + con.player.selected) {
+        } else if let n = slot {
             if track { after = some(damaged.copy()) }
-            set_slot_keeping_pick(mut con, slot, some(damaged), false)
+            if n == 45 or n == usize.wrap(36 + con.player.selected) {
+                set_slot_keeping_pick(mut con, n, some(damaged), false)
+            } else {
+                set_live_stack(mut con, n, some(damaged))
+            }
         } else {
-            if track { after = some(damaged.copy()) }
-            set_live_stack(mut con, slot, some(damaged))
+            con.player.use_item = some(damaged)
         }
         self.items = some(items)
         if track { self.record_wear(mut con, wear, after) }
@@ -133960,7 +133975,10 @@ impl Network {
         var let_through = List<Swept>()
         for s in swept {
             let id = match s {
-                Swept.Living(at, _) => at,
+                Swept.Living(at, _) => {
+                    if not self.sweep_reaches_living(con.player, d, at) { continue }
+                    at
+                },
                 Swept.Player(at, _) => if let held = self.connections[at] { if let c = held.value { c.player.entity_id } else { -1 } } else { -1 },
             }
             if self.attack_let(mut con, d, id) { let_through.push(s) }
@@ -133968,14 +133986,20 @@ impl Network {
         return let_through
     }
 
+    // Providers and attack handlers both need the reach check before they're called. Only
+    // armor stands use pickable here, to skip markers without copying the stand.
+    fn sweep_reaches_living(self, player: Player, d: usize, id: i32) -> bool {
+        let es = self.entities[d]!.value else return false
+        let at = es.list.live_place(id) else return false
+        return within_sweep(player, at) and (not es.list.is_stand(id) or es.list.pickable(id))
+    }
+
     fn sweep_targets<const ROUTED: usize>(mut self, con: mut Connection, d: usize, b: Aabb, target: i32, base: f32, route: (CombatFrame, List<(usize, u64)>)?) -> List<Swept> {
         let around = b.inflate(1.0, 0.25, 1.0)
         let me = con.player.entity_id
-        let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
         let mine = self.player_side(con)
         let es = self.take_entities(d)
         var found = List<(i32, bool, (i64, i64)?)>()
-        var eligible = List<bool>()
         for id in es.list.find_living_and_players(around, target) {
             let player = es.list.is_player(id)
             if not player {
@@ -133985,22 +134009,11 @@ impl Network {
                     }
                 }
             }
-            if ROUTED == 2 {
-                var reachable = false
-                if not player {
-                    if let (x, y, z) = es.list.place(id) {
-                        let (dx, dy, dz) = (px - x, py - y, pz - z)
-                        reachable = dx * dx + dy * dy + dz * dz < 9.0 and (not es.list.is_stand(id) or not es.list.stand(id).marker())
-                    }
-                }
-                eligible.push(reachable)
-            }
             found.push((id, player, es.list.tame_owner_of(id)))
         }
         self.put_entities(d, es)
         var out = List<Swept>()
-        for (i, candidate) in found.enumerate() {
-            let (id, player, owner) = candidate
+        for (id, player, owner) in found {
             if not player {
                 // Not a pet of theirs or of a player of their team here, `isAlliedTo`, as
                 // `TamableAnimal.considersEntityAsAlly` and its owner's team, `getTeam`, have it
@@ -134021,7 +134034,7 @@ impl Network {
                     }
                 }
                 var changed: f32? = none
-                if ROUTED == 2 and eligible[i] {
+                if ROUTED == 2 and self.sweep_reaches_living(con.player, d, id) {
                     if let (frame, chain) = route {
                         let (take, damage) = self.route_sweep(mut con, frame, chain, mob_handle(id), base)
                         if not take { continue }
@@ -134036,8 +134049,7 @@ impl Network {
                 let cx_cb_96470 = self.connections[slot] else continue
                 let c = cx_cb_96470.value else panic("empty conn")
                 let other = box_of(c.player, c.player.x, c.player.y, c.player.z)
-                let (ox, oy, oz) = (px - c.player.x, py - c.player.y, pz - c.player.z)
-                if not (id != me and not c.player.removed and c.player.mode != GameType.Spectator and not self.allied(con, c) and other.intersects(around.min_x, around.min_y, around.min_z, around.max_x, around.max_y, around.max_z) and ox * ox + oy * oy + oz * oz < 9.0) { continue }
+                if not (id != me and not c.player.removed and c.player.mode != GameType.Spectator and not self.allied(con, c) and other.intersects(around.min_x, around.min_y, around.min_z, around.max_x, around.max_y, around.max_z) and within_sweep(con.player, (c.player.x, c.player.y, c.player.z))) { continue }
             }
             var changed: f32? = none
             if ROUTED == 2 {
@@ -134078,12 +134090,11 @@ impl Network {
         let vanilla = 1.0f32 + ratio * s.base
         let held = weapon_of(con)
         let turn = con.player.y_rot * 0.017453292f32
-        let (px, py, pz) = (con.player.x, con.player.y, con.player.z)
+        // An earlier hit or a plugin can move a target after the sweep was collected.
         var es = self.take_entities(d)
         if es.list.is_stand(id) {
             var a = es.list.lend_stand(id) ?? panic("an armor stand swept went missing")
-            let (ax, ay, az) = (px - a.living.body.x, py - a.living.body.y, pz - a.living.body.z)
-            if a.marker() or not (ax * ax + ay * ay + az * az < 9.0) {
+            if a.marker() or not within_sweep(con.player, (a.living.body.x, a.living.body.y, a.living.body.z)) {
                 es.list.give_back_stand(a)
                 self.put_entities(d, es)
                 return
@@ -134117,8 +134128,7 @@ impl Network {
             self.put_entities(d, es)
             return
         }
-        let (dx, dy, dz) = (px - m.living.body.x, py - m.living.body.y, pz - m.living.body.z)
-        if not (dx * dx + dy * dy + dz * dz < 9.0) {
+        if not within_sweep(con.player, (m.living.body.x, m.living.body.y, m.living.body.z)) {
             es.list.give_back_mob(m)
             self.put_entities(d, es)
             return
@@ -153145,8 +153155,7 @@ impl Network {
             return
         }
         var con = self.take_conn(r.owner) else return
-        let selected = con.player.selected
-        con.player.inventory.set_slot(98, selected, some(stack), replace: false)
+        change_player_stack(mut con, 98, some(stack))
         self.put_conn(r.owner, con)
     }
 
@@ -156332,7 +156341,7 @@ impl Network {
                 let stack = con.player.inventory.slot(id, selected)
                 let (taken, left) = clear_or_count(shared.value, test, stack.copy(), most - count, counting, mut missing)
                 if taken > 0 and not counting {
-                    con.player.inventory.set_slot(id, selected, left, replace: false)
+                    change_player_stack(mut con, id, left)
                 }
                 count += taken
             }
@@ -168986,7 +168995,7 @@ impl Network {
         self.send_level_events_with(d, mut con)
         let left_in = if rest.is_empty() { without_component(held.copy(), "minecraft:bundle_contents") } else { with_component(held.copy(), "minecraft:bundle_contents", Tag.List(rest)) }
         set_held(mut con, hand, some(left_in.copy()))
-        con.player.use_item = some(left_in)
+        bind_use_item(mut con, hand, left_in)
         // What it takes out, nothing where it wasn't valid, which `drop` doesn't throw (CAL-1234).
         if not unmade[at] {
             self.drop_item(mut con, offered ?? whole_stack(items[at].copy()), true, false)
@@ -169988,7 +169997,7 @@ impl Network {
         let drawn = self.draw_ammo(mut con, held.copy(), slot, projectile)
         let charged = charged_with(held, drawn) else return
         set_held(mut con, hand, some(charged.copy()))
-        con.player.use_item = some(charged)
+        bind_use_item(mut con, hand, charged)
         let end = charging.end else return
         var random = self.levels[d].lend_level_random()
         let pitch = 1.0f32 / (random.next_float() * 0.5f32 + 1.0f32) + 0.2f32
@@ -173690,7 +173699,7 @@ impl Network {
             return
         }
         let lasts = self.item_use_duration(stack) ?? ticks
-        con.player.use_item = some(stack.copy())
+        bind_use_item(mut con, hand, stack.copy())
         con.player.use_remaining = lasts
         con.player.use_duration = lasts
         let seen = self.seers_of(con)
@@ -173742,6 +173751,7 @@ impl Network {
             }
         }
         con.player.use_item = none
+        con.player.inventory.use_slot = none
         con.player.use_remaining = 0
         con.player.use_duration = 0
         con.player.use_cooled = none
@@ -173768,7 +173778,8 @@ impl Network {
         if not using_item(con) {
             return
         }
-        let held = held_in(con, used_hand(con)) else {
+        let hand = used_hand(con)
+        let held = held_in(con, hand) else {
             if con.player.use_item == none {
                 con.player.use_remaining -= 1
                 return
@@ -173780,7 +173791,7 @@ impl Network {
             self.stop_using(mut con)
             return
         }
-        con.player.use_item = some(held.copy())
+        bind_use_item(mut con, hand, held.copy())
         self.item_trigger(mut con, "minecraft:using_item", held.copy())
         let remaining = con.player.use_remaining
         if let tag = self.stack_component(held.copy(), String("minecraft:consumable")) {
@@ -173813,7 +173824,7 @@ impl Network {
             // The plugin may have changed the stack, which is the one in use still.
             if let now = held_in(con, used_hand(con)) {
                 if stack_item(some(now.copy())) == stack_item(some(held.copy())) {
-                    con.player.use_item = some(now)
+                    bind_use_item(mut con, hand, now)
                 }
             }
         }
@@ -176314,6 +176325,33 @@ impl Network {
         return self.shield_block(mut con, lf, source, damage, event)
     }
 
+    // BlocksAttacks.hurtBlockingItem wears the original useItem. The hand
+    // still determines the break event after a replacement (D848, D2494).
+    fn hurt_blocking_item(mut self, con: mut Connection, stack: Tag, c: JavaHashMap<String, Tag>, warded: f32) -> bool {
+        if let Tag.Compound(s) = stack {
+            if let Tag.Str(id) = s.find("id") {
+                con.player.stats.award(String("minecraft:used"), id.copy(), 1)
+            }
+        }
+        var threshold = 1.0f32
+        var base = 0.0f32
+        var factor = 1.0f32
+        if let Tag.Compound(f) = c.find("item_damage") {
+            threshold = float_field(f, "threshold", 1.0f32)
+            base = float_field(f, "base", 0.0f32)
+            factor = float_field(f, "factor", 1.0f32)
+        }
+        if not (warded < threshold) {
+            let wear = mth_floor(f64(base + factor * warded))
+            if wear > 0 {
+                let worn = if used_hand(con) == 1 { 1usize } else { 0usize }
+                let slot = con.player.inventory.use_slot
+                self.wear_slot(mut con, slot, worn, wear, true)
+            }
+        }
+        return con.player.use_item == none
+    }
+
     // `LivingEntity.applyItemBlocking` of `damage` of `source` by what the player uses
     // (CAL-214), with the living facts `lf`: none where it's none or they aren't blocking,
     // `getItemBlockingWith`, its `blocks_attacks` begun once it's been used its
@@ -176406,32 +176444,7 @@ impl Network {
         }
         let blocked = warded > 0.0f32
         warded = warded.max(0.0f32).min(damage)
-        // `hurtBlockingItem`.
-        if let Tag.Compound(s) = stack.copy() {
-            if s.contains("id") {
-                if let Tag.Str(id) = s["id"] {
-                    con.player.stats.award(String("minecraft:used"), id.copy(), 1)
-                }
-            }
-        }
-        var threshold = 1.0f32
-        var base = 0.0f32
-        var factor = 1.0f32
-        if c.contains("item_damage") {
-            if let Tag.Compound(f) = c["item_damage"] {
-                threshold = if f.contains("threshold") { f["threshold"].number_float() ?? 1.0f32 } else { 1.0f32 }
-                base = if f.contains("base") { f["base"].number_float() ?? 0.0f32 } else { 0.0f32 }
-                factor = if f.contains("factor") { f["factor"].number_float() ?? 1.0f32 } else { 1.0f32 }
-            }
-        }
-        if not (warded < threshold) {
-            let wear = mth_floor(f64(base + factor * warded))
-            if wear > 0 {
-                let worn = if used_hand(con) == 1 { 1usize } else { 0usize }
-                self.wear_worn(mut con, worn, wear)
-            }
-        }
-        let used_up = con.player.use_item == none
+        let used_up = self.hurt_blocking_item(mut con, stack, c, warded)
         if self.hooks.has(EVENT_PLAYER_ACTION) {
             if warded > 0.0f32 { self.record_player_action(mut con, event, item: stack_item(some(stack.copy()))) }
             if used_up { self.record_player_action(mut con, "shield_break", item: stack_item(some(stack.copy()))) }
@@ -176539,32 +176552,7 @@ impl Network {
             blocked = warded > 0.0f32
             disable = some(seconds)
         }
-        // `hurtBlockingItem`.
-        if let Tag.Compound(s) = stack.copy() {
-            if s.contains("id") {
-                if let Tag.Str(id) = s["id"] {
-                    con.player.stats.award(String("minecraft:used"), id.copy(), 1)
-                }
-            }
-        }
-        var threshold = 1.0f32
-        var base = 0.0f32
-        var factor = 1.0f32
-        if c.contains("item_damage") {
-            if let Tag.Compound(f) = c["item_damage"] {
-                threshold = if f.contains("threshold") { f["threshold"].number_float() ?? 1.0f32 } else { 1.0f32 }
-                base = if f.contains("base") { f["base"].number_float() ?? 0.0f32 } else { 0.0f32 }
-                factor = if f.contains("factor") { f["factor"].number_float() ?? 1.0f32 } else { 1.0f32 }
-            }
-        }
-        if not (warded < threshold) {
-            let wear = mth_floor(f64(base + factor * warded))
-            if wear > 0 {
-                let worn = if used_hand(con) == 1 { 1usize } else { 0usize }
-                self.wear_worn(mut con, worn, wear)
-            }
-        }
-        let used_up = con.player.use_item == none
+        let used_up = self.hurt_blocking_item(mut con, stack, c, warded)
         if self.hooks.has(EVENT_PLAYER_ACTION) {
             if warded > 0.0f32 { self.record_player_action(mut con, event, item: stack_item(some(stack.copy()))) }
             if used_up { self.record_player_action(mut con, "shield_break", item: stack_item(some(stack.copy()))) }
@@ -185701,6 +185689,26 @@ fn using_item(con: Connection) -> bool {
     return i32(con.player.entity_data.byte(LIVING_FLAGS)) & 1 > 0
 }
 
+// Keep the stack and its slot together when use starts or follows the hand
+// again. Replacing the slot can then detach the stack without ending its use.
+fn bind_use_item(con: mut Connection, hand: i32, stack: own Tag) {
+    con.player.use_item = some(stack)
+    con.player.inventory.use_slot = some(if hand == 0 { usize.wrap(36 + con.player.selected) } else { 45usize })
+}
+
+// Enchant and clear change the stack itself. Clearing the last item leaves
+// useItem empty immediately, even before the next player tick.
+fn change_player_stack(con: mut Connection, id: i32, stack: own Tag?) {
+    let selected = con.player.selected
+    if let slot = con.player.inventory.use_slot {
+        let target = if id == 98 { selected } else { id }
+        if target == player_slot_id(inventory_index(i32.wrap(slot))) {
+            con.player.use_item = stack.copy()
+        }
+    }
+    con.player.inventory.set_slot(id, selected, stack, replace: false)
+}
+
 fn block_delay_ticks(c: JavaHashMap<String, Tag>) -> i32 {
     let delay = if c.contains("block_delay_seconds") { c["block_delay_seconds"].number_float() ?? 0.0f32 } else { 0.0f32 }
     return round_float(delay * 20.0f32)
@@ -186206,6 +186214,9 @@ fn set_slot_keeping_pick(con: mut Connection, slot: usize, stack: Tag?, replace:
     if replace {
         con.player.inventory.set_menu_slot(slot, stack.copy())
     } else {
+        // A later replacement in this tick must leave the shield in use
+        // with all the wear or repairs it already received.
+        if con.player.inventory.use_slot == some(slot) { con.player.use_item = stack.copy() }
         con.player.inventory.change_menu_slot(slot, stack.copy())
     }
     if pick >= 0 {
