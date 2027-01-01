@@ -6,12 +6,15 @@
 /// encoded again at the connection's threshold.
 module test.sending
 
+import json.gson.{JsonWriter}
 import protocol.codec.{Codec, Encoder, MAX_PREFRAMED, frame_packet_for, preframe_plain, preframe_plain_into}
 import protocol.compression.{compress}
 import protocol.frame.{MAX_FRAME}
 import server.link.{Link}
+import server.packet_counts.{Traffic}
 import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, INFO, PHASE, PROFILE, Records, THRESHOLD, record}
 import server.sending.{INLINE_BYTES, Outbox, SMALL_BATCH, Sending, THREAD_BYTES}
+import std.json.{parse}
 import std.net.{Net, Event, Conn}
 
 fn check(got: String, want: String) {
@@ -49,6 +52,7 @@ pub fn main() {
     let secret: List<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     let link = Link.live(net)
     var sending = Sending.new()
+    sending.traffic = some(Traffic())
     var out = Outbox.new()
     var problems = List<String>()
 
@@ -111,6 +115,10 @@ pub fn main() {
         check("{c.body == compress(want, 64)!}", "true")
     }
     check("{sending.take_compressed().len()}", "0")
+
+    let traffic = sending.traffic.take() ?? panic("sending: nothing was counted")
+    counted(traffic, 10, 15210, received.len())
+    check("{traffic.encode_ns > 0} {traffic.compress_ns > 0}", "true true")
 
     // The client reads them back as its codec turns on what the server's did.
     var codec = Codec.new()
@@ -181,6 +189,19 @@ pub fn main() {
     test_encrypted_record_edge(net, port)
     test_small_batch_edge(net, port)
     println("ok")
+}
+
+// What a profile counts of what went (CAL-4084): `packets` of `bytes`, which came to `wire`.
+fn counted(traffic: Traffic, packets: usize, bytes: usize, wire: usize) {
+    var w = JsonWriter.new()
+    w.begin_object()
+    traffic.write(mut w)
+    w.end_object()
+    let j = parse(w.into_string())!
+    for (path, want) in [("/packets/others/sent", packets), ("/packets/others/sent_bytes", bytes), ("/packets/others/wire_bytes", wire), ("/packets/players_met", 0)] {
+        let n = if let at = j.pointer(String(path)) { at.as_u64() ?? 0 } else { 0 }
+        check("{path} {n}", "{path} {want}")
+    }
 }
 
 fn accept_pair(net: Net, port: u16) -> (Conn, Conn) {
@@ -1551,6 +1572,7 @@ fn gated_inline_wire(net: Net, port: u16, encoded: bool) -> List<u8> {
     let (conn, client) = accept_pair(net, port)
     var sending = Sending.new()
     sending.contain_test = encoded
+    sending.traffic = some(Traffic())
     var out = Outbox.through_gate()
     var problems = List<String>()
     out.packet(packet(100, 20))
@@ -1570,6 +1592,10 @@ fn gated_inline_wire(net: Net, port: u16, encoded: bool) -> List<u8> {
     sending.dispatch(conn, mut out, mut problems, link)
     let wire = drain_gated_closed(net, client, conn, mut sending, mut out, mut problems, link)
     check("{problems.len()}", "0")
+    // Without the headers of the gate's records.
+    var data = 0usize
+    for d in kinds_and_data(gate_records(wire)).1 { data += d.len() }
+    counted(sending.traffic.take()!, 5, 70, data)
     return wire
 }
 

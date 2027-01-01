@@ -7,6 +7,8 @@ description: NeoForge と Forge のイベント、レジストリ、capability �
 
 先に [Fabric MOD の移植](porting-fabric.md)をお読みください。プラグインの種類の選び方、ネットワーク通信、Mixin、対応する機能がないものは、ここでも同じです。このページでは、異なる名前と、3 つのローダーの[ストレージ](#items-fluids-and-energy)を扱います。名前は Minecraft 26.4 向けのものです。
 
+[スキャナー](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx)は、MOD が使う NeoForge または Forge のクラスと、対応する Calcite の機能を一覧表示します。
+
 ## イベント {#events}
 
 キャンセルするハンドラーは、[イベント](events.md)がキャンセル可能であれば、`Event.cancel` を呼び出すハンドラーに書き換えます。Forge で名前が異なる場合は、括弧内に示します。

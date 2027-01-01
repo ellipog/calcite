@@ -551,7 +551,7 @@ int32_t calcite_v1_connection_clicks_by_item(uint64_t ctx, uint64_t connection, 
 
 ## connection_use_once
 
-设置转译客户端的一次点击是否只使用一样东西。一次点击最多包含四次使用，顺序如下：主手对方块或实体、主手单独使用、副手对其使用、副手单独使用。与服务器版本相同的客户端会在第一次被接受或对方块失败的使用处停止。较旧的客户端看到的是替代方块或替代物品，会判断错误并继续下去。启用期间，已结束的点击中靠后的使用不起任何作用：其序列号会得到确认，物品栏和被点击的方块会重新发送。如果某次使用没有任何效果，则轮到下一次。只有在同一刻或下一刻，且中间除了挥手、对保活和 ping 的应答、区块批次回执，以及 `use_item` 之前一个指向玩家当前位置（骑乘时可为任意位置）的 `move_player_pos_rot` 及其 `client_tick_end` 之外没有其他内容时，才算同一次点击。被插件取消的使用不算被接受。默认关闭，设置后一直保持，直到再次设置或连接关闭。在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
+设置转译客户端的一次点击是否只使用一样东西。一次点击最多包含四次使用，顺序如下：主手对方块或实体、主手单独使用、副手对其使用、副手单独使用。与服务器版本相同的客户端会在第一次被接受或对方块失败的使用处停止。较旧的客户端看到的是替代方块或替代物品，会判断错误并继续下去。启用期间，已结束的点击中靠后的使用不起任何作用：其序列号会得到确认，物品栏和被点击的方块会重新发送。如果某次使用没有任何效果，则轮到下一次。只有在同一刻或下一刻，且中间除了挥手、对保活和 ping 的应答、区块批次回执，以及 `use_item` 之前一个指向玩家当前位置（骑乘时可为任意位置）的 `move_player_pos_rot` 及其 `client_tick_end` 之外没有其他内容时，才算同一次点击。在对方块或实体的使用之后，如果中间连挥手都没有，则在 10 刻内都算同一次点击，因为线路上丢失的数据包会稍后重发。这只适用于为 API 1.179 或更高版本构建的插件，与其 `plugin.toml` 中声明的版本无关。如果你省略了挥手，请在原处改发 `client_tick_end`，因为正是挥手表明客户端自己的游戏接受了这次点击。被插件取消的使用不算被接受。默认关闭，设置后一直保持，直到再次设置或连接关闭。在 `PRIORITY_OBSERVE` 中或本插件未用 `connection_translate` 接管该连接时返回 `denied`，在 play 之外以及 `closed`、`accepted` 和身份验证提供者调用中返回 `wrong_phase`，其他连接返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -661,3 +661,17 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 结果： [`enum:NetPayloadKind`](types.md#netpayloadkind). 本次调用的输入类型。
+
+## frame_next
+
+在同一次 `frame` 调用中转到下一个等待翻译器的数据包。Calcite 会留存发给以 `batch_frames` 认领的客户端的游戏数据包，最迟在刻结束时一并交出，因此一次调用可以答复其中许多个。调用对前一个数据包所做的一切即为对它的答复。此后 `packet_read`、`packet_replace`、`packet_cancel`、`frame_replace` 和 `frame_emit` 针对下一个数据包，它重新拥有完整的 8 MiB 更改上限。本次调用中没有可取的数据包时给出 0：仍在等待的会在另外的调用中到来。状态值为数据包主体的长度。SDK 的 `connection_frames` 会自行调用它。在 serverbound 或 clientbound 的 `frame` 调用之外返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+结果： `u64`. 数据包的目标，打包方式与 `frame` 调用自身的相同；没有则为 0。

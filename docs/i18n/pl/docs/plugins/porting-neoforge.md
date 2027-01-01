@@ -7,6 +7,8 @@ description: Odpowiedniki zdarzeń, rejestrów i capabilities z NeoForge i Forge
 
 Najpierw przeczytaj [Przenoszenie moda z platformy Fabric](porting-fabric.md). Wybór rodzaju wtyczki, sieć, mixiny i to, co nie ma odpowiednika, wyglądają tu tak samo. Ta strona zawiera nazwy, które się różnią, oraz [magazyny zasobów](#items-fluids-and-energy) dla wszystkich trzech platform. Nazwy dotyczą wersji Minecraft 26.4.
 
+[Skaner](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) wyświetla klasy NeoForge lub Forge używane przez mod i ich odpowiedniki w Calcite.
+
 ## Zdarzenia {#events}
 
 Funkcję obsługi, która anuluje zdarzenie, zastąp funkcją wywołującą `Event.cancel`, o ile dane [zdarzenie](events.md) można anulować. Nazwa z Forge jest w nawiasie, jeśli się różni.

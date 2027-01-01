@@ -427,7 +427,9 @@ data_folder = "SetHome"
 
 En plugin som är skriven för Calcite klarar sig bättre med posterna och konfigurationen ovan, eller med [`async_file`](async-io.md), som inte håller upp ticken.
 
-Namnet är 1 till 64 bokstäver, siffror, `_`, `-` och `.`, stavat som mappen heter. En plugin läses inte in om mappen tillhör en annan plugin eller innehåller en plugins källkod, oavsett stora och små bokstäver. Om två pluginer anger samma mapp läses ingen av dem in. Ta bort en av dem, eller lägg `data_folder` under `deny` för en av dem i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` måste operatören bevilja behörigheten eller lita på pluginen.
+Namnet är 1 till 64 bokstäver, siffror, `_`, `-` och `.`, stavat som mappen heter. En plugin läses inte in om mappen tillhör en annan plugin eller innehåller en plugins källkod, oavsett stora och små bokstäver. Om två pluginer anger samma mapp läses ingen av dem in. Ta bort en av dem, eller lägg `data_folder` under `deny` för en av dem i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` måste operatören bevilja behörigheten eller lita på pluginen. Calcite lägger en fil som heter `.calcite-owner` i mappen, med pluginens ID. Pluginen kan varken se eller ändra den. Konsolen säger en gång vilken mapp en plugin får.
+
+En plugin läses inte heller in om `plugins/<id>/` har en annan plugins `.calcite-owner`, eftersom den skulle ta den pluginens filer för sin egen konfiguration och sitt eget datapaket. Flytta eller ta bort mappen. Ska den nya pluginen ha filerna tar du bara bort `.calcite-owner`.
 
 | Anrop | Gör |
 | --- | --- |

@@ -1,0 +1,68 @@
+/// How often files were forced to the disk and how long that took, for a profile (CAL-4085). It's counted
+/// on the threads that do it, those that write the region files and the rescue journal, and only while a
+/// profile is taken (D3050).
+module storage.sync_times
+
+import std.fs.{File, FsError}
+import std.memory.{Global}
+import std.time.{Instant}
+
+// What the process has one of. It's put back whenever it's been taken, with `on` false where nothing's
+// counting: one that was kept would have every other thread that forces a file to the disk wait for it.
+struct Counting {
+    on: bool
+    times: SyncTimes
+}
+
+/// The syncs since the counting started: how many, their time added up, which can overlap, and the longest.
+pub struct SyncTimes {
+    pub times: u64 = 0
+    pub ns: u64 = 0
+    pub longest_ns: u64 = 0
+}
+
+/// Counts from nothing from here on.
+pub fn start_counting() {
+    set(true)
+}
+
+/// What has been counted, none where nothing's counting.
+pub fn counted() -> SyncTimes? {
+    let c = unsafe { Global<Counting>.take() } else return none
+    let said: SyncTimes? = if c.on { some(c.times) } else { none }
+    unsafe { Global.put(c) }
+    return said
+}
+
+/// Ends the counting.
+pub fn stop_counting() {
+    set(false)
+}
+
+// Taken first, as a thread that's counting a sync would put back what it took over this.
+fn set(on: bool) {
+    _ = unsafe { Global<Counting>.take() }
+    unsafe { Global.put(Counting { on: on, times: SyncTimes() }) }
+}
+
+/// Counts a sync that started at `began` and has just ended, where that's asked for.
+pub fn count_sync(began: Instant) {
+    let took = unsafe { Instant.now() }.nanos_since(began)
+    let c = unsafe { Global<Counting>.take() } else return
+    var now = c
+    if now.on {
+        now.times.times += 1
+        now.times.ns += took
+        now.times.longest_ns = now.times.longest_ns.max(took)
+    }
+    unsafe { Global.put(now) }
+}
+
+/// Forces `file` to the disk, and counts it.
+pub fn sync_counted(file: File) ! FsError {
+    let began = unsafe { Instant.now() }
+    var failed: FsError? = none
+    if let err(e) = file.sync() { failed = some(e) }
+    count_sync(began)
+    if let e = failed { fail e }
+}

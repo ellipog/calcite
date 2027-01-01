@@ -438,10 +438,11 @@ Flaggor som skickas till `connection_translate` vid anspråk på en anslutning f
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
 | `own_login` | 1 | Pluginen äger inloggningsutbytet på tråden i stället för Calcites X25519-flöde för 26.4.1. Calcite skickar vidare alla inkommande inloggningsramar till `frame`-anrop och väntar på `connection_login_complete` eller `connection_disconnect`. |
-| `connection_heap` | 2 | Bara för native Calx SDK. Kör ramanrop i en privat heap per anslutning som det gjorts anspråk på, med en gräns på 256 aktiva anslutningsheapar över hela servern. Använd `calcite.abi.connection_frame` för beständigt tillstånd. Pluginens heapgräns gäller för varje anslutning. Stängning, fel eller urladdning frigör den. Andra körmiljöer returnerar `unsupported`. |
+| `connection_heap` | 2 | Bara för native Calx SDK. Kör ramanrop i en privat heap per anslutning som det gjorts anspråk på, med en gräns på `max-players` + 256 aktiva anslutningsheapar över hela servern, aldrig fler än 768. Använd `calcite.abi.connection_frame` för beständigt tillstånd. Pluginens heapgräns gäller för varje anslutning. Stängning, fel eller urladdning frigör den. Andra körmiljöer returnerar `unsupported`. |
 | `notify_accepted` | 4 | Kräver `own_login`. Begär en `accepted`-ram efter alla åtkomstkontroller och eventuell väntan på dubbel inloggning. Inget besked vid nekande. |
 | `legacy_login` | 8 | Låt Calcite autentisera översatta utgåvor från 1.8 till och med 26.3 med deras protokolls nyckelutbyte. Kan inte kombineras med `own_login`. |
 | `resume` | 16 | Pluginen kan ta över anslutningen igen i play efter en varm omstart, så att spelaren förblir ansluten. Den nya processen visar klientens handskakning för pluginerna på nytt. Den som gör anspråk på anslutningen med den här flaggan får ramar till klienten i `play` som tar bort bossmätarna och spelarlistan, och sedan `start_configuration`, konfiguration och `login` som för en ny spelare. `connection_state_read` ger den det som pluginen med samma ID senast sparade i den gamla processen. Utan flaggan måste spelaren ansluta igen. |
+| `batch_frames` | 32 | Ger pluginen spelpaketen som Calcite skickar till klienten tillsammans: när ticken slutar, eller tidigare där något måste komma efter dem, som ett paket från klienten. Ett `frame`-anrop kan svara på många av dem med `frame_next`. Utan den här flaggan kommer varje paket i ett eget anrop när det skickas. Med den gäller det ett anrop gör utöver sitt svar först senare: `registry_remap` och `packet_intercept_for` påverkar inte paketen som redan väntar, det `packet_send` skickar går bakom dem, och andra anrop läser det `connection_state_write` sparar först när de har lämnats över. Kontrollera `abi_version` först, eftersom en äldre server svarar `bad_argument` på den här flaggan. |
 
 ### EventFlag
 
@@ -571,6 +572,18 @@ Varför en spelare teleporteras utanför återuppståndelse.
 | `portal` | 2 | Resa genom en portal. |
 | `ender_pearl` | 3 | En enderpärla som landar. |
 | `chorus_fruit` | 4 | Äter en chorusfrukt. |
+
+### GameModeCause
+
+Varför en spelares spelläge ska ändras.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `command` | 0 | Ett kommando, till exempel `/gamemode`. |
+| `client` | 1 | Spelarens egen spellägesväljare. |
+| `plugin` | 2 | Ett plugins `player_set_game_mode`. |
+| `forced` | 3 | Servern sätter alla i standardspelläget. |
+| `death` | 4 | Återuppståndelse som åskådare i en hardcore-värld. |
 
 ### Adoption
 

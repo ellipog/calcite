@@ -438,10 +438,11 @@ Options passed to `connection_translate` when claiming a connection for raw-fram
 | Value | Number | Means |
 | --- | --- | --- |
 | `own_login` | 1 | The plugin owns the login wire exchange instead of Calcite's 26.4.1 X25519 flow. Calcite forwards all inbound login frames to `frame` calls and waits for `connection_login_complete` or `connection_disconnect`. |
-| `connection_heap` | 2 | Native Calx SDK only. Dispatch frame calls in a private heap per claimed connection, capped at 256 active connection heaps across the server. Use calcite.abi.connection_frame for persistent state. The plugin heap limit applies to each connection. Close, failure or unload frees it. Other runtimes return unsupported. |
+| `connection_heap` | 2 | Native Calx SDK only. Dispatch frame calls in a private heap per claimed connection, capped across the server at `max-players` + 256 active connection heaps, and never more than 768. Use calcite.abi.connection_frame for persistent state. The plugin heap limit applies to each connection. Close, failure or unload frees it. Other runtimes return unsupported. |
 | `notify_accepted` | 4 | Requires `own_login`. Request one `accepted` frame after all admission checks and any duplicate login wait. No notice on refusal. |
 | `legacy_login` | 8 | Have Calcite authenticate translated release clients from 1.8 through 26.3 using their protocol's key exchange. Incompatible with `own_login`. |
 | `resume` | 16 | The plugin can take the connection up again in play after a hot restart, so the player stays connected. The new process shows the client's handshake to the plugins again. The one that claims it with this flag gets clientbound `play` frames that clear the client's boss bars and tab list, then `start_configuration`, configuration and `login` as for a new player. `connection_state_read` gives it what the plugin with the same ID last stored in the old process. Without this flag the player has to join again. |
+| `batch_frames` | 32 | Hands the plugin the play packets Calcite sends the client together: as the tick ends, or sooner where something has to come after them, such as a packet from the client. One `frame` call can answer many of them with `frame_next`. Without this flag each comes in a call of its own as it's sent. With it, what a call does beside its answer counts later: a `registry_remap` or `packet_intercept_for` misses the packets already waiting, what `packet_send` sends goes behind them, and other calls read what `connection_state_write` keeps once they're handed over. Check `abi_version` first, as an older server answers `bad_argument` to this flag. |
 
 ### EventFlag
 
@@ -571,6 +572,18 @@ Why a player is being teleported outside respawn.
 | `portal` | 2 | Travel through a portal. |
 | `ender_pearl` | 3 | An ender pearl landing. |
 | `chorus_fruit` | 4 | Eating chorus fruit. |
+
+### GameModeCause
+
+Why a player's game mode is about to change.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `command` | 0 | A command, such as `/gamemode`. |
+| `client` | 1 | The player's own game mode switcher. |
+| `plugin` | 2 | A plugin's `player_set_game_mode`. |
+| `forced` | 3 | The server puts everyone in the default game mode. |
+| `death` | 4 | Respawning in a hardcore world, as a spectator. |
 
 ### Adoption
 

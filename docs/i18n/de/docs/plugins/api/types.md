@@ -438,10 +438,11 @@ Optionen für `connection_translate` bei der Übernahme einer Verbindung zur Üb
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
 | `own_login` | 1 | Das Plugin übernimmt den Nachrichtenaustausch bei der Anmeldung anstelle des in Calcite 26.4.1 verwendeten X25519-Verfahrens. Calcite leitet alle eingehenden Anmeldeframes an `frame`-Aufrufe weiter und wartet auf `connection_login_complete` oder `connection_disconnect`. |
-| `connection_heap` | 2 | Nur im nativen Calx SDK. Frame-Aufrufe verwenden pro übernommener Verbindung einen eigenen Heap. Serverweit sind höchstens 256 solcher Heaps gleichzeitig aktiv. Verwende calcite.abi.connection_frame für dauerhaften Zustand. Das Heap-Limit des Plugins gilt pro Verbindung. Bei Verbindungsende, Fehler oder Entladen wird der Heap freigegeben. Andere Laufzeitumgebungen geben unsupported zurück. |
+| `connection_heap` | 2 | Nur im nativen Calx SDK. Frame-Aufrufe verwenden pro übernommener Verbindung einen eigenen Heap. Serverweit sind höchstens `max-players` + 256 solcher Heaps gleichzeitig aktiv, nie mehr als 768. Verwende calcite.abi.connection_frame für dauerhaften Zustand. Das Heap-Limit des Plugins gilt pro Verbindung. Bei Verbindungsende, Fehler oder Entladen wird der Heap freigegeben. Andere Laufzeitumgebungen geben unsupported zurück. |
 | `notify_accepted` | 4 | Erfordert `own_login`. Fordert nach allen Zugangsprüfungen und einer etwaigen Wartezeit bei doppelter Anmeldung einen einzelnen `accepted`-Frame an. Bei Ablehnung erfolgt keine Benachrichtigung. |
 | `legacy_login` | 8 | Calcite authentifiziert Clients der Release-Versionen 1.8 bis 26.3 mit Protokollübersetzung über den Schlüsselaustausch ihres jeweiligen Protokolls. Unvereinbar mit `own_login`. |
 | `resume` | 16 | Nach einem Neustart im laufenden Betrieb kann das Plugin die Verbindung in der Spielphase wieder übernehmen, sodass der Spieler verbunden bleibt. Der neue Prozess legt den Plugins erneut den Client-Handshake vor. Das Plugin, das die Verbindung mit diesem Flag übernimmt, erhält an den Client gerichtete `play`-Frames zum Leeren der Bossleisten und der Tab-Liste, anschließend `start_configuration`, die Konfiguration und `login` wie bei einem neuen Spieler. `connection_state_read` liefert den zuletzt im alten Prozess vom Plugin mit derselben ID gespeicherten Zustand. Ohne dieses Flag muss der Spieler erneut beitreten. |
+| `batch_frames` | 32 | Übergibt dem Plugin die Spielpakete, die Calcite dem Client sendet, gemeinsam: am Ende des Ticks oder früher, wenn etwas nach ihnen kommen muss, etwa ein Paket vom Client. Ein `frame`-Aufruf kann mit `frame_next` viele davon beantworten. Ohne dieses Flag kommt jedes beim Senden in einem eigenen Aufruf. Mit ihm gilt später, was ein Aufruf neben seiner Antwort tut: `registry_remap` und `packet_intercept_for` wirken nicht auf die bereits wartenden Pakete, mit `packet_send` Gesendetes kommt nach ihnen, und andere Aufrufe lesen das mit `connection_state_write` Gespeicherte erst nach ihrer Übergabe. Prüfe zuerst `abi_version`, denn ein älterer Server beantwortet dieses Flag mit `bad_argument`. |
 
 ### EventFlag
 
@@ -571,6 +572,18 @@ Grund für eine Teleportation außerhalb des Respawns.
 | `portal` | 2 | Reise durch ein Portal. |
 | `ender_pearl` | 3 | Eine Enderperle landet. |
 | `chorus_fruit` | 4 | Verzehr einer Chorusfrucht. |
+
+### GameModeCause
+
+Warum sich der Spielmodus eines Spielers ändern soll.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `command` | 0 | Ein Befehl wie `/gamemode`. |
+| `client` | 1 | Die Spielmodusauswahl des Spielers selbst. |
+| `plugin` | 2 | `player_set_game_mode` eines Plugins. |
+| `forced` | 3 | Der Server versetzt alle in den Standardspielmodus. |
+| `death` | 4 | Der Respawn als Zuschauer in einer Hardcore-Welt. |
 
 ### Adoption
 

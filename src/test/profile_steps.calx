@@ -1,4 +1,4 @@
-/// The steps of a tick in a profile of a running server (CAL-2866): with a player on, a profile of 60
+/// The steps of a tick in a profile of a running server (CAL-2866): with a player on, a profile of 110
 /// ticks names nearly all the time no phase covers, each step is part of the phase it says and takes no
 /// more than it, and, on Linux, the tick thread's time on a CPU is counted. The server is recorded as
 /// the profile runs, and the recording replays the same without a profile and with one, so nothing the
@@ -7,8 +7,9 @@
 /// and what the tick thread waited for, and nothing of either is timed without one (CAL-2870).
 module test.profile_steps
 
+import protocol.ids.{packet_names}
 import protocol.play.{ServerboundClientTickEnd}
-import protocol.state.{State}
+import protocol.state.{Bound, State}
 import server.link.{Link}
 import server.play.{WorldState}
 import server.profiler.{FLAG_AUTOSAVE, FLAG_PAUSED, PHASE_PERSISTENCE, STEP_COUNT, phase_id, step_id, step_phase}
@@ -21,6 +22,9 @@ import std.time.{Instant}
 import test.support.hostile.{Rig, Vanilla, WORLDS, chunks_received, load_vanilla_data, open_server_on, packet, stopped}
 import world.clocks.{Clocks}
 import world.weather.{Weather}
+
+// How many ticks `main`'s profile runs for.
+const TICKS: usize = 110
 
 // A tick, timed and given to the profiler as the server's loop does, `tick_took`.
 fn tick(rig: mut Rig, a: usize) {
@@ -72,7 +76,7 @@ fn replays_the_same(v: Vanilla, log: List<u8>, profiled: bool) {
 }
 
 fn check_profile(profile: Json) {
-    assert(number(profile, "version") == 1 and number(profile, "revision") == 5, "profile_steps: version {number(profile, "version")}, revision {number(profile, "revision")}")
+    assert(number(profile, "version") == 1 and number(profile, "revision") == 8, "profile_steps: version {number(profile, "version")}, revision {number(profile, "revision")}")
     var phases = Map<String, u64>()
     for p in rows(profile, "phases") {
         phases.insert(word(p, "id"), number(p, "total_ns"))
@@ -84,7 +88,7 @@ fn check_profile(profile: Json) {
         let total = number(s, "total_ns")
         named.insert(phase.copy(), (named.get(phase.copy()) ?? 0) + total)
         seen.insert(word(s, "id"))
-        assert(number(s, "ticks") <= 60 and number(s, "max_ns") <= total, "profile_steps: {s} doesn't add up")
+        assert(number(s, "ticks") <= u64(TICKS) and number(s, "max_ns") <= total, "profile_steps: {s} doesn't add up")
         println("{word(s, "id")} in {phase}: {total / 1000} us in {number(s, "ticks")} ticks, {number(s, "max_ns") / 1000} us at most")
     }
     for i in 0..STEP_COUNT {
@@ -97,20 +101,20 @@ fn check_profile(profile: Json) {
     let other = phases[String("other")]
     let left = other - (named.get(String("other")) ?? 0)
     println("other {other / 1000} us, {left / 1000} us of it unnamed")
-    assert(left <= other / 10 or left < 60 * 20000, "profile_steps: {left} ns of other's {other} is no step's")
+    assert(left <= other / 10 or left < u64(TICKS) * 20000, "profile_steps: {left} ns of other's {other} is no step's")
     for id in ["loop_start", "level_setup", "level_events", "services", "settle", "connections", "plugin_barrier", "send_chunks", "player_ticks", "entity_start", "journal"] {
         assert(seen.contains(String(id)), "profile_steps: no step {id}")
     }
 
     let ticked = rows(profile, "ticks")
-    assert(ticked.len() == 60, "profile_steps: {ticked.len()} ticks, not 60")
+    assert(ticked.len() == TICKS, "profile_steps: {ticked.len()} ticks, not {TICKS}")
     if os() == "linux" {
         let cpu = profile.get(String("cpu")) ?? panic("profile_steps: no cpu in the profile")
         var run: u64 = 0
         for t in ticked {
             run += number(t, "run_ns")
         }
-        assert(number(cpu, "ticks") == 60 and number(cpu, "tick_run_ns") == run and run > 0, "profile_steps: the ticks ran {run} ns, and the profile says {cpu}")
+        assert(number(cpu, "ticks") == u64(TICKS) and number(cpu, "tick_run_ns") == run and run > 0, "profile_steps: the ticks ran {run} ns, and the profile says {cpu}")
         assert(number(cpu, "process_ns") >= run, "profile_steps: the process ran less than its tick thread: {cpu}")
         println("cpu {cpu}")
     } else {
@@ -118,7 +122,91 @@ fn check_profile(profile: Json) {
     }
 }
 
-// What the pools did in the 60 ticks and what the tick thread waited for: a chunk far off, whether there's
+// What was done with chunks: the client got `got` of them, `forced` new ones were made and later read
+// again, and those were asked for while the thread that reads them stood still (CAL-4083).
+fn check_chunks(profile: Json, got: u64, forced: u64) {
+    let work = rows(profile, "chunk_work")
+    assert(work.len() == 9, "profile_steps: {work.len()} chunk figures")
+    var said = "the client got {got}: "
+    for f in work { said.push_str("{f} ") }
+    println(said)
+    for f in work {
+        match word(f, "id") {
+            "sent" => assert(got > 0 and number(f, "total") == got, "profile_steps: the client got {got} chunks: {said}"),
+            "made" | "read" | "lit" | "saved" => assert(number(f, "total") >= forced, "profile_steps: the forced chunks aren't in {f}: {said}"),
+            "asked" | "unsent" => assert(number(f, "max") >= forced, "profile_steps: too few in {f}: {said}"),
+            _ => {},
+        }
+    }
+    // The ticks' own come to the whole: none was closed without being timed.
+    for i in 0usize..5 {
+        var sum: u64 = 0
+        for t in rows(profile, "ticks") {
+            // One with nothing done or left has none.
+            if t.get(String("c")) != none { sum += rows(t, "c")[i].as_u64() ?? 0 }
+        }
+        assert(sum == number(work[i], "total"), "profile_steps: the ticks have {sum} of {work[i]}")
+    }
+}
+
+// How things were as the profile started and as it ended: the player was on, chunks were loaded and take
+// memory, and the save forced files to the disk (CAL-4085).
+fn check_samples(profile: Json) {
+    let samples = rows(profile, "samples")
+    assert(samples.len() >= 2, "profile_steps: {samples.len()} samples")
+    let first = samples[0].copy()
+    let last = samples[samples.len() - 1].copy()
+    println("samples {first} to {last}")
+    assert(number(first, "ticks") == 0 and number(last, "ticks") == u64(TICKS), "profile_steps: the samples are of {first} to {last}")
+    for s in samples {
+        let held = s.get(String("held_by")) ?? panic("profile_steps: nothing says what holds memory in {s}")
+        assert(number(s, "players") == 1 and number(s, "chunks") > 0 and number(held, "chunks") > 0 and number(s, "memory_bytes") > number(held, "chunks"), "profile_steps: {s}")
+    }
+    // The cow and the furnace are by the client as the profile starts.
+    assert(number(first, "ticking") > 0 and number(first, "ticking") <= number(first, "chunks") and number(first, "entities") > 0 and number(first, "block_entities") == 1, "profile_steps: the world at the start is {first}")
+    assert(number(last, "syncs") > 0 and number(last, "sync_max_ns") <= number(last, "sync_ns"), "profile_steps: the save forced nothing to the disk: {last}")
+    if os() == "linux" { assert(number(last, "page_faults") > 0 and number(last, "waits") > 0, "profile_steps: the process did nothing: {last}") }
+}
+
+// The packets counted are those the client got, each kind with as many and as many bytes (CAL-4084).
+fn check_packets(profile: Json, heard: List<(i32, List<u8>)>) {
+    let all = profile.get(String("packets")) ?? panic("profile_steps: no packets in the profile")
+    println("packets {all}")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var got = Map<String, (u64, u64)>()
+    for (id, rest) in heard {
+        let name = names[usize.wrap(id)].copy()
+        let (n, bytes) = got.get(name.copy()) ?? (0u64, 0u64)
+        // The ID takes a byte, or two from 128 on.
+        got.insert(name, (n + 1, bytes + u64(rest.len()) + (if id < 128 { 1u64 } else { 2 })))
+    }
+    let sent = rows(all, "sent")
+    assert(sent.len() == got.len() + 1 and got.contains(String("level_chunk_with_light")), "profile_steps: {sent.len()} kinds were counted, and the client got {got.len()}")
+    var wire: u64 = 0
+    var fences: u64 = 0
+    for r in sent {
+        // The loopback's fences, of 5 bytes that are no packet's ID, which the client leaves out.
+        if word(r, "id") == "unknown" {
+            fences = number(r, "count")
+            assert(number(r, "bytes") == fences * 5 and number(r, "wire_bytes") == fences * 6, "profile_steps: more than fences is unknown: {r}")
+            wire += number(r, "wire_bytes")
+            continue
+        }
+        let (n, bytes) = got.get(word(r, "id")) ?? (0u64, 0u64)
+        assert(number(r, "count") == n and number(r, "bytes") == bytes, "profile_steps: the client got {n} of {bytes} bytes: {r}")
+        assert(number(r, "wire_bytes") > 0, "profile_steps: nothing went: {r}")
+        wire += number(r, "wire_bytes")
+    }
+    let players = rows(all, "players")
+    assert(players.len() == 1 and number(players[0], "player") == 1 and number(players[0], "sent") == u64(heard.len()) + fences and number(players[0], "wire_bytes") == wire, "profile_steps: the one player had {heard.len()} packets of {wire} bytes: {players.len()}")
+    // The client ends each tick with a packet of one byte.
+    let ended = rows(all, "read").find(|r| word(r, "id") == "client_tick_end") ?? panic("profile_steps: nothing the client sent was counted")
+    assert(number(ended, "count") == u64(TICKS) and number(ended, "bytes") == u64(TICKS), "profile_steps: the client ended {TICKS} ticks: {ended}")
+    assert(number(all, "flush_ns") > 0, "profile_steps: no time to hand anything over: {all}")
+    assert(not "{all}".contains("Bot"), "profile_steps: a player's name is in {all}")
+}
+
+// What the pools did in the ticks and what the tick thread waited for: a chunk far off, whether there's
 // a lodestone there, and a save (CAL-2870).
 fn check_pools(profile: Json) {
     var waited = Set<String>()
@@ -211,11 +299,17 @@ pub fn main() {
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let a = rig.join("Bot")
-    ticks(mut rig, a, 20)
+    ticks(mut rig, a, 10)
+    rig.server.command("execute at Bot run summon cow ~2 ~ ~")
+    rig.server.command("execute at Bot run setblock ~ ~ ~2 furnace")
+    ticks(mut rig, a, 10)
     rig.server.start_cli_profile("{WORLDS}/profile_steps/steps.json")
+    rig.clients[a].chunk_packets = some([])
+    rig.clients[a].play_bytes = some([])
     ticks(mut rig, a, 30)
     rig.server.command("spreadplayers 3000 3000 1 40 false Bot")
     ticks(mut rig, a, 1)
+    rig.accept_pending(a)
     // The tick thread waits for the one that reads chunks to look for the lodestone.
     rig.server.command("give Bot compass[lodestone_tracker=\{target:\{pos:[I;90000,-60,90000],dimension:\"overworld\"\},tracked:true\}]")
     ticks(mut rig, a, 8)
@@ -225,13 +319,28 @@ pub fn main() {
     tick(mut rig, a)
     held.send(true)
     rig.settle()
+    ticks(mut rig, a, 10)
+    // A flat chunk nothing changed isn't saved.
+    rig.server.command("fill 6000 -60 6000 6063 -60 6063 stone")
+    ticks(mut rig, a, 1)
     rig.server.command("save-all flush")
-    ticks(mut rig, a, 20)
+    ticks(mut rig, a, 9)
+    // The forced chunks let go of, and read back from the disk.
+    rig.server.command("forceload remove 6000 6000 6063 6063")
+    ticks(mut rig, a, 40)
+    rig.server.command("save-all flush")
+    rig.server.command("forceload add 6000 6000 6063 6063")
+    ticks(mut rig, a, 10)
+    let got = if let packets = rig.clients[a].chunk_packets { u64(packets.len()) } else { 0 }
+    let heard = rig.clients[a].play_bytes.take()!
     let saved = rig.server.finish_cli_profile() else panic("profile_steps: no profile was saved")
     ticks(mut rig, a, 20)
     let profile = parse(read_text(saved)!!)!
     check_profile(profile)
     check_pools(profile)
+    check_chunks(profile, got, 16)
+    check_samples(profile)
+    check_packets(profile, heard)
     _ = rig.server.take_logs()
     let log = rig.server.take_log()
     stopped(mut rig)

@@ -81,7 +81,7 @@ grant = ["registries"]
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
-| `registry_register(registry, name, definition)` | `REGISTRY_*` のレジストリにエントリを追加し、そのハンドルを返します。`name` はプラグインの名前空間（プラグインの ID）に入ります：`lamp` と `lamps:lamp` は同じです。`definition` は下のキーからなる NBT コンパウンドです。 | `registries` がなければ `missing_capability`。読み込み後は `wrong_phase`。レジストリでないレジストリ、ID でない名前、別の名前空間にある名前、予約された名前（`minecraft` か `calcite` にあるもの、またはバニラにあるエントリ）、NBT コンパウンドでないか読み取れない定義、`modded_clients` がないときの `base` のないアイテム、`shown` がバニラのブロックステートでないブロック、または `modded_clients` がないときに、バニラのクライアントがサーバーの持つものと違うように予測するブロックは `bad_argument`。使用済みの名前は `conflict`。呼び出しに対して大きすぎる定義は `budget_exceeded`。 |
+| `registry_register(registry, name, definition)` | `REGISTRY_*` のレジストリにエントリを追加し、そのハンドルを返します。`name` はプラグインの名前空間（プラグインの ID）に入ります：`lamp` と `lamps:lamp` は同じです。`definition` は下のキーからなる NBT コンパウンドです。 | `registries` がなければ `missing_capability`。読み込み後は `wrong_phase`。レジストリでないレジストリ、ID でない名前、別の名前空間にある名前、予約された名前（`minecraft` か `calcite` にあるもの、またはバニラにあるエントリ）、NBT コンパウンドでないか読み取れない定義、`modded_clients` がないときの `base` のないアイテム、`shown` がバニラのブロックステートでないブロック、または `modded_clients` がないときに、バニラのクライアントがサーバーの持つものと違うように予測するブロックは `bad_argument`。定義のどこが誤りかは `last_error` でわかります。使用済みの名前は `conflict`。呼び出しに対して大きすぎる定義は `budget_exceeded`。 |
 | `block_states_register(block, properties)` | カスタムブロックにステートを与え、最初のステートの ID を返します。残りのステートは混合基数の順で続きます。プロパティは名前順で、最後のプロパティが最も速く変わります。 | `missing_capability`。読み込み後、ステートがすでに与えられたブロック、または次のブロックが登録された後は `wrong_phase`。カスタムブロックでないハンドルは `bad_handle`。ほかのプラグインのブロックは `denied`。読み取れないプロパティ、バニラのブロックステートでない `shown`、または `modded_clients` がないときに、バニラのクライアントがサーバーの持つものと違うように予測するステートは `bad_argument`。`budget_exceeded`。 |
 
 `properties` は次の要素からなるコンパウンドです：各プロパティの値のリストである `properties`、既定のステートの値である `default`、コンパウンドのリストである `states`。`states` の各コンパウンドは、一致するプロパティの値である `when` と、それらのステートが独自に持つ明るさ、形状、信号のブロックキーを持ちます。プロパティの名前と値は、コマンドが引用符なしで読める ASCII 英字、数字、`_`、`-`、`.`、`+` です。ブロックは 65,536 個までステートを持てます。`0`、`1`、`2` のように `i32` から 1 ずつ増える値は整数プロパティになり、`i32` に収まる必要があるため、2,147,483,647 以下から始まってそれを超える値は `bad_argument` で拒否されます。ブロックのステートは、同じキーで定義の中に書くこともできます。次のブロックが登録される前に与えてください：何も与えられなかったブロックのステートは 1 つです。
@@ -236,15 +236,31 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 | `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。`modifiers` は効果が続く間の変更のリストです。各項目の `attribute` はバニラの属性で、同じものは一度しか指定できません。`amount` はレベルごとの量、`operation` は `add_value`（既定）、`add_multiplied_base`、`add_multiplied_total` のいずれかです。それ以外の働きはプラグインが行います。プレイヤーとモブは保存後も効果を保ち、`/effect` では ID で付与できます。クライアントには、再マッピングに含まれる場合だけ伝えられます。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`（クライアントの `map_decorations` アトラスにあるスプライト、既定値は自分の ID）、`show_on_item_frame`（額縁の中の地図にも描くかどうか、既定値 false）、`track_count`（256 個の装飾の上限に数えるかどうか。超えると地図は旗を受け付けません。既定値 false）。この種類の印は [`live_map_mark`](live-instance.md#marks-on-maps) で地図に付けます。この種類を持たないクライアントには送られません。 |
 
-エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
+エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオーム、ディメンションの種類、ダメージの種類の定義はそのまま保持されます。内容はデータパックのエントリと同じです。クライアントが読むバニラのファイルのキーはすべて指定してください。足りないとクライアントが参加できません。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
 
 プラグインのダメージタイプは選択したデータパックのものに続きます。データパックでは `data/minecraft/tags/damage_type/is_freezing.json` に `frost:chill` を含められます。最初の攻撃からタグと登録済みの定義が使われます。データパックとプラグインで同じタイプを重複して定義することはできません。
+
+アイテムをスタックするときや完全一致を判定するとき、サーバーはプラグインのデータコンポーネントに保存された NBT 値を比較します。たとえば、プラグインは `color` というフィールドで `"red"` と `"#FF5555"` を別の値として扱えます。バニラの `minecraft:custom_name` では、引き続き同じ文字色として扱われます。
 
 定義に `container` があるブロックも、定義に `container_shared: 1b` がある場合だけ別のプラグインのライブインスタンスから到達できます。なければその呼び出しは `not_found` になり、ブロックのインスタンスには問い合わせず、ホッパー、ドロッパー、クラフターは引き続き到達します。
 
 定義に `storage: 1b` があるブロックは、ほかのプラグインのライブインスタンスが `live_storage_read` と `live_storage_move` でリソースストレージを使えるようにします。`StorageKind` でアイテム、液体、エネルギーを指定します。ブロックのライブインスタンスが `storage_read` と `storage_move` に応答し、対応しない種類には何も返しません。`storage` がなければ、こうした呼び出しは `not_found` になり、ブロックのインスタンスは呼び出されません。スロットを使う `container` のインターフェースは、ホッパーとインベントリのために別に残ります。呼び出す側のプラグインは、[`calcite.transfer`](live-instance.md#containers-and-stacks) の型付きストレージを使えます。
 
 アイテムの定義にも `storage: 1b` を入れられます。ほかのプラグインのライブインスタンスは、`live_item_storage_read` と `live_item_storage_move` でその中身を読み取り、変更できます。[ライブインスタンス](live-instance.md#containers-and-stacks)を参照してください。
+
+### バイオームとディメンションの種類 {#biomes-and-dimension-types}
+
+ワールドは、プラグインの `REGISTRY_BIOME` と `REGISTRY_DIMENSION_TYPE` のエントリをバニラのものと同じように扱います。[`world_create`](worlds-and-blocks.md) にはプラグインのディメンションの種類を渡せます。セクションの書き込み、編集、ワールド生成のプロバイダー、`/fillbiome`、`/locate biome` ではプラグインのバイオームを使え、チャンクには名前で保存されます。
+
+```calx
+_ = try ctx.registry_register(REGISTRY_BIOME, String("maze"), try nbt(#"{temperature: 0.8f, downfall: 0.4f, has_precipitation: 0b, effects: {water_color: 4159204}, attributes: {"minecraft:visual/fog_color": "#c8b45a"}}"#))
+_ = try ctx.registry_register(REGISTRY_DIMENSION_TYPE, String("level"), try nbt(#"{min_y: 0, height: 128, logical_height: 128, has_skylight: 0b, has_ceiling: 1b, has_fixed_time: 1b, has_ender_dragon_fight: 0b, ambient_light: 0.5f, coordinate_scale: 1.0d, infiniburn: "#minecraft:infiniburn_overworld", monster_spawn_light_level: 0, monster_spawn_block_light_limit: 0, attributes: {}}"#))
+```
+
+- `min_y` と `height` は 16 の倍数で、ワールドは -2032 から 2032 の間に収まる必要があります。そうでないとワールドは開きません。
+- バニラのジェネレーターはプラグインのバイオームを配置しません。ワールドに置くのはプラグイン自身です。
+- プラグインがない場合、そのバイオームで保存されたチャンクの該当部分は `minecraft:plains` になります。
+- データパックのタグには含めないでください。タグはこれらのエントリより先に読み込まれるため、サーバーが起動しなくなります。
 
 ### 回転するブロック {#blocks-that-turn}
 

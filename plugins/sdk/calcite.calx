@@ -20,9 +20,9 @@ pub const ABI_VERSION: u32 = 0x100b6
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 631
+pub const FN_COUNT: u32 = 632
 /// How many events the ABI defines.
-pub const EVENT_COUNT: u32 = 124
+pub const EVENT_COUNT: u32 = 130
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 16
 
@@ -1009,9 +1009,10 @@ pub const LIVE_SIGNAL_ANALOG: u32 = 4
 /// `connection_login_complete` or `connection_disconnect`.
 pub const TRANSLATE_FLAG_OWN_LOGIN: u32 = 1
 /// `TranslateFlag.connection_heap`: Native Calx SDK only. Dispatch frame calls in a private heap
-/// per claimed connection, capped at 256 active connection heaps across the server. Use
-/// calcite.abi.connection_frame for persistent state. The plugin heap limit applies to each
-/// connection. Close, failure or unload frees it. Other runtimes return unsupported.
+/// per claimed connection, capped across the server at `max-players` + 256 active connection heaps,
+/// and never more than 768. Use calcite.abi.connection_frame for persistent state. The plugin heap
+/// limit applies to each connection. Close, failure or unload frees it. Other runtimes return
+/// unsupported.
 pub const TRANSLATE_FLAG_CONNECTION_HEAP: u32 = 2
 /// `TranslateFlag.notify_accepted`: Requires `own_login`. Request one `accepted` frame after all
 /// admission checks and any duplicate login wait. No notice on refusal.
@@ -1026,6 +1027,15 @@ pub const TRANSLATE_FLAG_LEGACY_LOGIN: u32 = 8
 /// new player. `connection_state_read` gives it what the plugin with the same ID last stored in the
 /// old process. Without this flag the player has to join again.
 pub const TRANSLATE_FLAG_RESUME: u32 = 16
+/// `TranslateFlag.batch_frames`: Hands the plugin the play packets Calcite sends the client
+/// together: as the tick ends, or sooner where something has to come after them, such as a packet
+/// from the client. One `frame` call can answer many of them with `frame_next`. Without this flag
+/// each comes in a call of its own as it's sent. With it, what a call does beside its answer counts
+/// later: a `registry_remap` or `packet_intercept_for` misses the packets already waiting, what
+/// `packet_send` sends goes behind them, and other calls read what `connection_state_write` keeps
+/// once they're handed over. Check `abi_version` first, as an older server answers `bad_argument`
+/// to this flag.
+pub const TRANSLATE_FLAG_BATCH_FRAMES: u32 = 32
 /// `EventFlag.cancellable`: The handler can cancel it. Without this bit, `event_cancel` returns
 /// `denied`. A veto in `player_break_check` or `block_break_check` still can't be taken back.
 pub const EVENT_FLAG_CANCELLABLE: u32 = 1
@@ -1206,6 +1216,16 @@ pub const TELEPORT_CAUSE_PORTAL: u32 = 2
 pub const TELEPORT_CAUSE_ENDER_PEARL: u32 = 3
 /// `TeleportCause.chorus_fruit`: Eating chorus fruit.
 pub const TELEPORT_CAUSE_CHORUS_FRUIT: u32 = 4
+/// `GameModeCause.command`: A command, such as `/gamemode`.
+pub const GAME_MODE_CAUSE_COMMAND: u32 = 0
+/// `GameModeCause.client`: The player's own game mode switcher.
+pub const GAME_MODE_CAUSE_CLIENT: u32 = 1
+/// `GameModeCause.plugin`: A plugin's `player_set_game_mode`.
+pub const GAME_MODE_CAUSE_PLUGIN: u32 = 2
+/// `GameModeCause.forced`: The server puts everyone in the default game mode.
+pub const GAME_MODE_CAUSE_FORCED: u32 = 3
+/// `GameModeCause.death`: Respawning in a hardcore world, as a spectator.
+pub const GAME_MODE_CAUSE_DEATH: u32 = 4
 /// `Adoption.kept`: Kept in play on the same connection.
 pub const ADOPTION_KEPT: u32 = 0
 /// `Adoption.reconfigured`: Kept on the same connection, sent through configuration again.
@@ -2504,6 +2524,29 @@ pub const EVENT_PORTAL_EXIT: u32 = 122
 /// requesting plugin receives it, while that load and player session still exist. Failed commands
 /// discard the request.
 pub const EVENT_PLAYER_DROP_RESULT: u32 = 123
+/// The `player_bed_enter` event. A player is about to fall asleep in a bed, after every check has
+/// passed. Their spawn point is already set. Cancelling leaves them awake and tells them nothing.
+pub const EVENT_PLAYER_BED_ENTER: u32 = 124
+/// The `player_bed_leave` event. A player has got out of bed in the morning, with the button, or
+/// because of a hit or a teleport. If they leave the server asleep, only `player_quit` fires. If a
+/// plugin's live call wakes them, nothing fires.
+pub const EVENT_PLAYER_BED_LEAVE: u32 = 125
+/// The `player_game_mode_change` event. A player's game mode is about to change to another one.
+/// Cancelling keeps the one they have. A change a handler of this event makes doesn't fire it
+/// again.
+pub const EVENT_PLAYER_GAME_MODE_CHANGE: u32 = 126
+/// The `player_sign_change` event. A player is done writing on a sign they may edit. Cancelling
+/// leaves the sign as it was, and they have to open it again to write.
+pub const EVENT_PLAYER_SIGN_CHANGE: u32 = 127
+/// The `player_book_edit` event. A player saves or signs a book and quill they hold. Cancelling
+/// leaves the book as it was and shows them that. What a handler does to their inventory happens
+/// after the book is saved.
+pub const EVENT_PLAYER_BOOK_EDIT: u32 = 128
+/// The `player_custom_click` event. A player's client sent a custom click action, from a `custom`
+/// click event in a text or a dialog button. A client can send any ID and payload at any time, so
+/// check both. Buttons of a `dialog` from `virtual_create` don't fire it, as its own handler gets
+/// the answer.
+pub const EVENT_PLAYER_CUSTOM_CLICK: u32 = 129
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -13992,6 +14035,15 @@ fn do_world_clear_biome_remap(token: u64, world: World) ! AbiError {
     }
 }
 
+fn do_frame_next(token: u64) -> u64 ! AbiError {
+    var out: u64 = 0
+    let status = abi.frame_next(token, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return out
+}
+
 fn do_worldgen_generator(token: u64, target: String, priority: i32, stages: u32) -> Provider ! AbiError {
     var out: u64 = 0
     let status = abi.worldgen_generator(token, target, priority, stages, mut out)
@@ -14327,7 +14379,8 @@ impl RegionCtx {
         return try do_player_game_mode(self.token, player)
     }
 
-    /// Changes a player's game mode, as `/gamemode` does.
+    /// Changes a player's game mode, as `/gamemode` does. Since API 1.180 a handler of
+    /// `player_game_mode_change` can prevent it.
     pub fn player_set_game_mode(self, player: Player, mode: u32) ! AbiError {
         try do_player_set_game_mode(self.token, player, mode)
     }
@@ -19136,7 +19189,11 @@ impl NetCtx {
     /// same click in the same tick or the next, with nothing between but swings, answers to
     /// keep-alives and pings, chunk batch receipts and, before a `use_item`, one
     /// `move_player_pos_rot` to where the player is, or to anywhere while they ride something, with
-    /// its `client_tick_end`. A use a plugin cancelled doesn't count as taken. Off until set, and
+    /// its `client_tick_end`. Behind a use on a block or an entity they count for 10 ticks if not
+    /// even a swing came between, as a packet the line lost is sent again later. That's only for a
+    /// plugin built for API 1.179 or newer, whatever its `plugin.toml` declares. If you leave out a
+    /// swing, send a `client_tick_end` in its place, as the swing is what says that the client's
+    /// own game took the click. A use a plugin cancelled doesn't count as taken. Off until set, and
     /// kept until set again or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if
     /// this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside
     /// play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another
@@ -19460,6 +19517,19 @@ impl NetCtx {
     /// that names nothing, and `wrong_phase` during the load.
     pub fn id_translation_key(self, entry: RegistryEntry) -> String ! AbiError {
         return try do_id_translation_key(self.token, entry)
+    }
+
+    /// Goes on to the next packet waiting for the translator in the same `frame` call. Calcite
+    /// keeps the play packets it sends a client claimed with `batch_frames` and hands them over
+    /// together, at the latest as the tick ends, so one call can answer many of them. What the call
+    /// did for the packet before stays that packet's answer. From then on `packet_read`,
+    /// `packet_replace`, `packet_cancel`, `frame_replace` and `frame_emit` are for the next one,
+    /// which has the whole 8 MiB change limit again. Gives 0 when there's none left to take in this
+    /// call: what still waits comes in a call of its own. The status is the length of the packet's
+    /// body. The SDK's `connection_frames` calls it by itself. Returns `wrong_phase` outside a
+    /// serverbound or clientbound `frame` call.
+    pub fn frame_next(self) -> u64 ! AbiError {
+        return try do_frame_next(self.token)
     }
 }
 
@@ -19959,7 +20029,8 @@ impl ServerCtx {
         return try do_player_game_mode(self.token, player)
     }
 
-    /// Changes a player's game mode, as `/gamemode` does.
+    /// Changes a player's game mode, as `/gamemode` does. Since API 1.180 a handler of
+    /// `player_game_mode_change` can prevent it.
     pub fn player_set_game_mode(self, player: Player, mode: u32) ! AbiError {
         try do_player_set_game_mode(self.token, player, mode)
     }
@@ -22414,7 +22485,8 @@ impl LiveCtx {
         return try do_player_game_mode(self.token, player)
     }
 
-    /// Changes a player's game mode, as `/gamemode` does.
+    /// Changes a player's game mode, as `/gamemode` does. Since API 1.180 a handler of
+    /// `player_game_mode_change` can prevent it.
     pub fn player_set_game_mode(self, player: Player, mode: u32) ! AbiError {
         try do_player_set_game_mode(self.token, player, mode)
     }

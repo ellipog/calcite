@@ -551,7 +551,7 @@ Returnerar 0 vid framgång.
 
 ## connection_use_once
 
-Anger om ett klick från en översatt klient bara använder en sak. Ett klick är upp till fyra användningar, i den här ordningen: huvudhanden på blocket eller entiteten, huvudhanden för sig, den andra handen på det, den andra handen för sig. En klient på serverns version stannar vid den första som tas emot, eller som misslyckas på ett block. En äldre klient som får se ett annat block eller föremål i stället för ett den inte känner till tar fel och fortsätter. Medan det är på gör de senare användningarna i ett klick som är över ingenting: deras sekvens bekräftas, och inventariet och de klickade blocken skickas på nytt. Släpps en användning förbi är det nästas tur. De räknas som samma klick i samma tick eller nästa, utan något annat emellan än armrörelser, svar på keep-alive och ping, kvittenser för chunkbuntar och, före en `use_item`, en `move_player_pos_rot` till där spelaren är, eller vart som helst medan spelaren sitter i eller på något, med sin `client_tick_end`. En användning som ett plugin avbröt räknas inte som mottagen. Av tills det anges, och behålls tills det anges igen eller anslutningen stängs. Ger `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
+Anger om ett klick från en översatt klient bara använder en sak. Ett klick är upp till fyra användningar, i den här ordningen: huvudhanden på blocket eller entiteten, huvudhanden för sig, den andra handen på det, den andra handen för sig. En klient på serverns version stannar vid den första som tas emot, eller som misslyckas på ett block. En äldre klient som får se ett annat block eller föremål i stället för ett den inte känner till tar fel och fortsätter. Medan det är på gör de senare användningarna i ett klick som är över ingenting: deras sekvens bekräftas, och inventariet och de klickade blocken skickas på nytt. Släpps en användning förbi är det nästas tur. De räknas som samma klick i samma tick eller nästa, utan något annat emellan än armrörelser, svar på keep-alive och ping, kvittenser för chunkbuntar och, före en `use_item`, en `move_player_pos_rot` till där spelaren är, eller vart som helst medan spelaren sitter i eller på något, med sin `client_tick_end`. Bakom en användning på ett block eller en entitet räknas de så i 10 tickar om det inte ens kom en armrörelse emellan, eftersom ett paket som gick förlorat på linjen skickas igen senare. Det gäller bara en plugin som är byggd för API 1.179 eller senare, oavsett vad dess `plugin.toml` anger. Utelämnar du en armrörelse, skicka en `client_tick_end` på dess plats, för det är den som säger att klientens eget spel tog emot klicket. En användning som ett plugin avbröt räknas inte som mottagen. Av tills det anges, och behålls tills det anges igen eller anslutningen stängs. Ger `denied` i `PRIORITY_OBSERVE` eller om detta plugin inte tog över anslutningen med `connection_translate`, `wrong_phase` utanför play och vid `closed`, `accepted` och anrop till autentiseringsleverantörer, och `stale_handle` för en annan anslutning.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -661,3 +661,17 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 Resultat: [`enum:NetPayloadKind`](types.md#netpayloadkind). Typen av indata för det här anropet.
+
+## frame_next
+
+Går vidare till nästa paket som väntar på översättaren i samma `frame`-anrop. Calcite håller kvar spelpaketen det skickar till en klient som tagits över med `batch_frames` och lämnar över dem tillsammans, senast när ticken slutar, så ett anrop kan svara på många av dem. Det anropet gjorde för paketet innan förblir svaret på det. Därefter gäller `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` och `frame_emit` nästa paket, som har hela ändringsgränsen på 8 MiB på nytt. Ger 0 när det inte finns fler att ta i det här anropet: det som fortfarande väntar kommer i ett eget anrop. Statusen är längden på paketets innehåll. SDK:ns `connection_frames` anropar den av sig själv. Ger `wrong_phase` utanför ett serverbound- eller clientbound-`frame`-anrop.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+Resultat: `u64`. Paketets mål, packat som ett `frame`-anrops eget, eller 0 för inget.

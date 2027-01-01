@@ -551,7 +551,7 @@ Returns 0 on success.
 
 ## connection_use_once
 
-Sets whether one click of a translated client uses one thing. A click is up to four uses, in this order: the main hand on the block or entity, the main hand by itself, the other hand on it, the other hand by itself. A client of the server's version stops at the first that's taken, or that fails on a block. An older one that's shown another block or item in the place of one it doesn't know works that out wrongly and goes on. While on, the later uses of a click that's over do nothing: their sequence is acknowledged, and the inventory and the clicked blocks are sent again. Where a use passes, the next has its turn. They count as the same click in the same tick or the next, with nothing between but swings, answers to keep-alives and pings, chunk batch receipts and, before a `use_item`, one `move_player_pos_rot` to where the player is, or to anywhere while they ride something, with its `client_tick_end`. A use a plugin cancelled doesn't count as taken. Off until set, and kept until set again or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+Sets whether one click of a translated client uses one thing. A click is up to four uses, in this order: the main hand on the block or entity, the main hand by itself, the other hand on it, the other hand by itself. A client of the server's version stops at the first that's taken, or that fails on a block. An older one that's shown another block or item in the place of one it doesn't know works that out wrongly and goes on. While on, the later uses of a click that's over do nothing: their sequence is acknowledged, and the inventory and the clicked blocks are sent again. Where a use passes, the next has its turn. They count as the same click in the same tick or the next, with nothing between but swings, answers to keep-alives and pings, chunk batch receipts and, before a `use_item`, one `move_player_pos_rot` to where the player is, or to anywhere while they ride something, with its `client_tick_end`. Behind a use on a block or an entity they count for 10 ticks if not even a swing came between, as a packet the line lost is sent again later. That's only for a plugin built for API 1.179 or newer, whatever its `plugin.toml` declares. If you leave out a swing, send a `client_tick_end` in its place, as the swing is what says that the client's own game took the click. A use a plugin cancelled doesn't count as taken. Off until set, and kept until set again or the connection closes. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -661,3 +661,17 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 Result: [`enum:NetPayloadKind`](types.md#netpayloadkind). The kind of input for this invocation.
+
+## frame_next
+
+Goes on to the next packet waiting for the translator in the same `frame` call. Calcite keeps the play packets it sends a client claimed with `batch_frames` and hands them over together, at the latest as the tick ends, so one call can answer many of them. What the call did for the packet before stays that packet's answer. From then on `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` and `frame_emit` are for the next one, which has the whole 8 MiB change limit again. Gives 0 when there's none left to take in this call: what still waits comes in a call of its own. The status is the length of the packet's body. The SDK's `connection_frames` calls it by itself. Returns `wrong_phase` outside a serverbound or clientbound `frame` call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+Result: `u64`. The packet's target, packed as a `frame` call's own, or 0 for none.

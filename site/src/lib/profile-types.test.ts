@@ -102,6 +102,16 @@ test('keeps the steps and the CPU readings, and adds none to an older profile', 
 	for (const key of ['revision', 'steps', 'cpu']) assert.equal(key in older, false);
 });
 
+test('keeps the chunk figures, and adds none to an older profile', () => {
+	const sample = makeSampleProfile();
+	const work = [{ id: 'read', total: 12, ticks: 3, max: 9 }, { id: 'asked', mean: 2.5, max: 40 }];
+	const parsed = validateProfile({ ...sample, chunk_work: [{ ...work[0], extra: 1 }, 'odd', work[1]], spikes: [{ ...sample.spikes[0], c: [9, 'odd'] }] });
+	assert.deepEqual(parsed?.chunk_work, work);
+	assert.deepEqual(parsed?.spikes[0].c, [9, 0]);
+	const older = validateProfile(sample)!;
+	assert.equal('chunk_work' in older || 'c' in older.spikes[0], false);
+});
+
 test("keeps the p95 of a type's calls, and adds none to an older profile", () => {
 	const sample = makeSampleProfile();
 	const row = { type: 'minecraft:zombie', dim: 'minecraft:overworld', total_ns: 6_000_000, calls: 100, max_ns: 1_000_000, count: 5 };

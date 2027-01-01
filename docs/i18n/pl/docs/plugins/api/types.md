@@ -438,10 +438,11 @@ Opcje przekazywane do `connection_translate` przy przejmowaniu połączenia w ce
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
 | `own_login` | 1 | Wtyczka przejmuje wymianę komunikatów logowania, zastępując mechanizm Calcite 26.4.1 oparty na X25519. Calcite przekazuje wszystkie przychodzące ramki logowania do wywołań `frame` i czeka na `connection_login_complete` lub `connection_disconnect`. |
-| `connection_heap` | 2 | Tylko w natywnym SDK Calx. Wywołania obsługujące ramki korzystają z osobnej sterty dla każdego przejętego połączenia. Na całym serwerze może być aktywnych do 256 takich stert. Do przechowywania trwałego stanu użyj calcite.abi.connection_frame. Limit sterty wtyczki obowiązuje osobno dla każdego połączenia. Zamknięcie połączenia, awaria lub wyładowanie wtyczki zwalnia stertę. Inne środowiska wykonawcze zwracają unsupported. |
+| `connection_heap` | 2 | Tylko w natywnym SDK Calx. Wywołania obsługujące ramki korzystają z osobnej sterty dla każdego przejętego połączenia. Na całym serwerze może być aktywnych do `max-players` + 256 takich stert, nigdy więcej niż 768. Do przechowywania trwałego stanu użyj calcite.abi.connection_frame. Limit sterty wtyczki obowiązuje osobno dla każdego połączenia. Zamknięcie połączenia, awaria lub wyładowanie wtyczki zwalnia stertę. Inne środowiska wykonawcze zwracają unsupported. |
 | `notify_accepted` | 4 | Wymaga `own_login`. Żąda jednej ramki `accepted` po wszystkich kontrolach dostępu i ewentualnym oczekiwaniu związanym z powtórnym logowaniem. W razie odmowy powiadomienie nie jest wysyłane. |
 | `legacy_login` | 8 | Calcite uwierzytelnia klientów z wydań od 1.8 do 26.3, dla których wtyczka tłumaczy protokół. Używa przy tym mechanizmu wymiany kluczy właściwego dla protokołu klienta. Ta opcja wyklucza się z `own_login`. |
 | `resume` | 16 | Po restarcie na gorąco wtyczka może wznowić obsługę połączenia w fazie gry, dzięki czemu gracz pozostaje połączony. Nowy proces ponownie przekazuje wtyczkom dane klienta z uzgadniania parametrów połączenia. Wtyczka, która przejmie połączenie z tą flagą, otrzyma kierowane do klienta ramki `play` usuwające paski bossów i czyszczące listę graczy pod klawiszem Tab, a następnie `start_configuration`, konfigurację i `login` jak dla nowego gracza. Funkcja `connection_state_read` zwróci jej dane ostatnio zapisane w poprzednim procesie przez wtyczkę o tym samym ID. Bez tej flagi gracz musi ponownie dołączyć do serwera. |
+| `batch_frames` | 32 | Przekazuje wtyczce razem pakiety gry, które Calcite wysyła klientowi: na koniec ticku albo wcześniej, gdy coś musi iść po nich, na przykład pakiet od klienta. Jedno wywołanie `frame` może odpowiedzieć na wiele z nich dzięki `frame_next`. Bez tej flagi każdy przychodzi w osobnym wywołaniu w chwili wysłania. Z nią to, co wywołanie robi poza odpowiedzią, działa później: `registry_remap` i `packet_intercept_for` nie obejmują pakietów, które już czekają, to, co wysyła `packet_send`, trafia za nie, a inne wywołania odczytują dane zapisane przez `connection_state_write` dopiero po ich przekazaniu. Najpierw sprawdź `abi_version`, bo starszy serwer odpowiada na tę flagę `bad_argument`. |
 
 ### EventFlag
 
@@ -571,6 +572,18 @@ Przyczyna teleportacji gracza poza odrodzeniem.
 | `portal` | 2 | Przejście przez portal. |
 | `ender_pearl` | 3 | Upadek perły Endu. |
 | `chorus_fruit` | 4 | Zjedzenie owocu refrenusu. |
+
+### GameModeCause
+
+Dlaczego tryb gry gracza ma się zmienić.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `command` | 0 | Polecenie, na przykład `/gamemode`. |
+| `client` | 1 | Własny przełącznik trybu gry gracza. |
+| `plugin` | 2 | Wywołanie `player_set_game_mode` przez wtyczkę. |
+| `forced` | 3 | Serwer ustawia wszystkim domyślny tryb gry. |
+| `death` | 4 | Odrodzenie jako obserwator w świecie hardcore. |
 
 ### Adoption
 

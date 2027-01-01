@@ -52,7 +52,7 @@ During a longer download, the console says how far it is every 10 seconds, and a
 
 A plugin that another one needs can't be removed before that one is.
 
-`/plugin remove <id>` keeps the plugin's settings in `plugins/<id>/` and its data in `plugins-data/<id>/`, so they're there if you install it again. With `--data` they're deleted too. A plugin that's running would write its data again, so run the command once more with `--data` after the restart.
+`/plugin remove <id>` keeps the plugin's settings in `plugins/<id>/` and its data in `plugins-data/<id>/`, so they're there if you install it again. With `--data` they're deleted too. A plugin that's running would write its data again, so run the command once more with `--data` after the restart. Some plugins, such as those made from Java ones, have another folder in `plugins/` too, which the console names when they get it. `--data` deletes that as well, unless another plugin uses it. If its name isn't the plugin's ID, whatever the case of the letters, it also stays if it had files before.
 
 `/plugin` removes `.calcite` files. If the plugin is a folder, a link or a loose library, remove it yourself.
 

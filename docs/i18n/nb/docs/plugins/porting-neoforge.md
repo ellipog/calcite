@@ -7,6 +7,8 @@ description: Hva hendelser, registre og capabilities i NeoForge og Forge tilsvar
 
 Les [Portere en Fabric-mod](porting-fabric.md) først. Valg av plugintype, nettverk, mixins og det som ikke har noe motstykke, er likt her. Denne siden har navnene som er annerledes, og [lagring](#items-fluids-and-energy) for alle tre lasterne. Navnene gjelder for Minecraft 26.4.
 
+[Skanneren](https://github.com/ellipog/calcite/blob/main/tools/fabric_scan.calx) viser hvilke NeoForge- eller Forge-klasser en mod bruker og hva de tilsvarer i Calcite.
+
 ## Hendelser {#events}
 
 En håndterer som avbryter, blir en som kaller `Event.cancel`, når [hendelsen](events.md) kan avbrytes. Navnet i Forge står i parentes der det er et annet.

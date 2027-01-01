@@ -3197,7 +3197,7 @@ pub struct Entities {
     /// level that isn't split, the mobs ticked apart, `collect_iso_mob_wave`, and the chunk a turn
     /// is in.
     pub debug_no_hot_reads: bool = false
-    /// Track entity moves and hopper transfers for the next rescue batch (CAL-1040).
+    /// Track entity moves and item transfers for the next rescue batch (CAL-1040).
     pub journaling: bool = false
     /// Whether what happens to items is to be told, and what did since it was last taken.
     pub noting: bool = false
@@ -7379,7 +7379,7 @@ impl Entities {
         if limit == 0 or positions.len() <= 16 {
             return self.hopper_world_near_per_position(positions, limit)
         }
-        return self.hopper_world_near_swept(positions, candidates != none and limit <= 8)
+        return self.hopper_world_near_swept(positions, candidates != none and limit <= 8, none)
     }
 
     /// When an item enters a hopper, it can only take that item. It can
@@ -7410,26 +7410,35 @@ impl Entities {
     /// a container entity: every shot has it made again, so nothing is looked through where no cart
     /// or boat is within `reach`, the box about what all `positions` reach, `hopper_reach_of`.
     pub fn container_world_near(self, positions: List<BlockPos>, reach: Aabb?) -> HopperWorld {
+        var limit = self.len()
+        var few = false
         if self.hopper_candidate_count() != none {
-            var any = false
+            var held = 0usize
             if let area = reach {
                 for id in self.cart_ids {
-                    any = any or self.holds_within(self.at.get(id), area)
+                    if self.holds_within(self.at.get(id), area) { held += 1 }
                 }
                 for id in self.collider_ids {
-                    any = any or self.holds_within(self.at.get(id), area)
+                    if self.holds_within(self.at.get(id), area) { held += 1 }
                 }
             }
-            if not any {
+            if held == 0 {
                 var w = HopperWorld()
                 w.noting = self.noting
                 w.noting_held = self.noting_held
                 return w
             }
+            limit = held
+            few = held <= 8
         }
-        var w = self.hopper_world_near(positions)
-        w.items.clear()
-        return w
+        // What earlier shots let go lies all about, so items are passed over, not copied.
+        if positions.len() <= 16 {
+            return self.hopper_world_near_per_position(positions, limit, containers: true)
+        }
+        // During a tick there may be no candidate summary. A missing box
+        // would ask the swept search to include loose items as well.
+        let area = if reach == none { hopper_reach_of(positions) } else { reach }
+        return self.hopper_world_near_swept(positions, few, area)
     }
 
     // Whether the row at `row` is a cart or boat with a container that meets `area`.
@@ -7443,14 +7452,14 @@ impl Entities {
         return self.hopper_world_near_per_position(positions, self.len())
     }
 
-    fn hopper_world_near_per_position(self, positions: List<BlockPos>, limit: usize, contact: i32? = none) -> HopperWorld {
+    fn hopper_world_near_per_position(self, positions: List<BlockPos>, limit: usize, contact: i32? = none, containers: bool = false) -> HopperWorld {
         var w = HopperWorld()
         w.noting = self.noting
         w.noting_held = self.noting_held
         if positions.is_empty() or limit == 0 {
             return w
         }
-        var kinds = 1 | CARTS | BOATS
+        var kinds = if containers { CARTS | BOATS } else { 1 | CARTS | BOATS }
         if let id = contact {
             // While owners are ticking, the section search decides which
             // rows are visible. Even then, copy only the drop that entered.
@@ -7505,7 +7514,9 @@ impl Entities {
         return w
     }
 
-    fn hopper_world_near_swept(self, positions: List<BlockPos>, sparse: bool) -> HopperWorld {
+    // Where given `containers`, the box about what `positions` reach, only the carts and boats with a
+    // container are looked for.
+    fn hopper_world_near_swept(self, positions: List<BlockPos>, sparse: bool, containers: Aabb?) -> HopperWorld {
         var w = HopperWorld()
         w.noting = self.noting
         w.noting_held = self.noting_held
@@ -7563,7 +7574,7 @@ impl Entities {
             }
         }
 
-        let kinds = 1 | CARTS | BOATS
+        let kinds = if containers != none { CARTS | BOATS } else { 1 | CARTS | BOATS }
         let has_thrown = not self.thrown_off.is_empty()
         let has_players = not self.players_in.is_empty()
         let plain_source = self.commanding or (self.at.reader == none and self.shot_cause == none)
@@ -7583,7 +7594,7 @@ impl Entities {
                 }
                 // As in scan_found_section_cached, avoid chasing the cold
                 // row for unrelated mobs that share a target's section.
-                if sparse and self.reads_hot(idx) {
+                if (sparse or containers != none) and self.reads_hot(idx) {
                     let h = self.hot[idx]
                     if h.valid and h.entity_id == id and (h.kind_bit & kinds) == 0 {
                         continue
@@ -7599,6 +7610,9 @@ impl Entities {
                 }
                 if kind & kinds == 0 {
                     continue
+                }
+                if let area = containers {
+                    if not self.holds_within(some(idx), area) { continue }
                 }
                 let bounds = box_of(e.value!)
                 let reached = if sparse { intersects_hopper_positions(bounds, positions) } else { intersects_hopper_reach(bounds, by_column) }
@@ -8019,12 +8033,6 @@ impl Entities {
         return (i32.wrap(key >> 42), key, at)
     }
 
-    fn journal_hopper_change(mut self, id: i32) {
-        if let key = self.section_of.get(id) {
-            self.journal_moved.insert(section_chunk(key).pack())
-        }
-    }
-
     // Tells what each hopper, dropper or crafter did to what the container entity `c` holds, one
     // after the other, before the last of it is put back.
     fn note_steps(mut self, c: ReachedBox) {
@@ -8075,7 +8083,7 @@ impl Entities {
                 some(stack) => {
                     // A partial pickup changes the stack without moving or removing the entity.
                     if self.journaling and it.stack != stack {
-                        self.journal_hopper_change(i.id)
+                        self.journal_lent_transfer(it.body)
                     }
                     it.stack = stack
                     it.stack_changed = true
@@ -8158,7 +8166,7 @@ impl Entities {
                 self.give_back_boat(boat)
             }
             if journal {
-                self.journal_hopper_change(c.id)
+                self.journal_item_transfer(c.id)
             }
         }
         return (gone, changed_carts)
@@ -13021,7 +13029,7 @@ impl Entities {
         }
     }
 
-    /// Entity chunks due to movement or hopper transfers since the last batch (CAL-1040).
+    /// Entity chunks due to movement or item transfers since the last batch (CAL-1040).
     pub fn take_journal_moved(mut self) -> List<i64> {
         var out = List<i64>()
         for k in self.journal_moved {
@@ -13061,6 +13069,12 @@ impl Entities {
         }
         let key = self.section_of.get(self.root_vehicle(id)) else return
         self.journal_moved.insert(section_chunk(key).pack())
+    }
+
+    /// While an entity is lent out, its row can't tell `root_vehicle` what it rides.
+    /// Take the first step from its body instead.
+    pub fn journal_lent_transfer(mut self, body: Body) {
+        self.journal_item_transfer(body.vehicle ?? body.id)
     }
 
     /// The chunks with entities or kept ones in them, `getAllChunksWithExistingSections`.
@@ -18407,6 +18421,16 @@ impl Entities {
         self.unseated = kept
     }
 
+    // Outside a split tick, a mob that doesn't suspect this entity has nothing to change.
+    // Read the live row directly, leaving absent rows and cut snapshots to take_live_row.
+    fn unrelated_warden(self, i: usize, id: i32) -> bool {
+        if self.cut_active { return false }
+        let row = self.stores[self.home[i]].rows[self.offset[i]] else return false
+        let Entity.Mob(boxed) = row.value else return false
+        let m = boxed.value else return false
+        return m.warden_anger.index_of(id) == none
+    }
+
     /// Each warden here told that its suspect `id` was taken out of the level, `kept` where why
     /// keeps its anger at it by UUID: a mob unloaded or through a portal, `UNLOADED_TO_CHUNK` or
     /// `CHANGED_DIMENSION`, as `remove` tells it; a player leaving, `UNLOADED_WITH_PLAYER`, or
@@ -18422,6 +18446,11 @@ impl Entities {
                 continue
             }
             let i = self.at[w]
+            if self.unrelated_warden(i, id) {
+                // The caller records whether a mob was visited, even if its anger stayed the same.
+                touched = true
+                continue
+            }
             let held_bx = self.take_live_row(i) else continue
             let held = unbox_entity(held_bx)
             self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match held {
@@ -25621,6 +25650,23 @@ impl Entities {
         return not self.item_in_section.is_empty()
     }
 
+    /// Whether the minecart `id`, all of its slots taken and no loot to come, has no room for one of
+    /// any of `offered`, a stack going up to its `most`.
+    pub fn cart_refuses<F: Fn(Tag) -> i32>(self, id: i32, offered: List<Tag>, most: F) -> bool {
+        let idx = self.at.get(id) else return false
+        let row = self.stores[self.source(idx)].rows[self.offset[idx]] else return false
+        let Entity.Cart(c) = row.value! else return false
+        if c.body.removed or not c.has_chest() or c.loot_table != none { return false }
+        for held in c.items {
+            let here = held else return false
+            if held_count(here) >= most(here) { continue }
+            for stack in offered {
+                if same_held_components(here, stack) { return false }
+            }
+        }
+        return true
+    }
+
     /// Whether the hopper minecart `id` has a loot table of its own still to make and an item
     /// entity alive where it takes them in from: its suck box where `suck`, then its box a quarter
     /// wider across, as `cart_takes_near` looks (CAL-490, CAL-1021).
@@ -25931,6 +25977,11 @@ impl Entities {
         }
         let cart = c.body.uuid
         self.give_back_cart(c)
+        // Removal queues a whole stack's chunk. A partial pickup leaves both entities in place.
+        if count < had {
+            self.journal_item_transfer(id)
+            if count > 0 { self.journal_item_transfer(item) }
+        }
         if self.noting_held { self.settle_one(id, ChangeCause { kind: CAUSE_HOPPER, actor: some(cart), by: String("minecraft:hopper_minecart") }, false) }
         if self.noting {
             if let it = self.lend(item) {
@@ -32855,6 +32906,17 @@ impl Entities {
         }
     }
 
+    // Both rows are out while the mob takes the stack. A whole pickup also queues the
+    // item's chunk on removal, but the mob can be saved in a different chunk.
+    fn note_mob_pickup(mut self, mob: Mob, e: ItemEntity, taken: i32) {
+        if taken <= 0 { return }
+        if self.journaling {
+            self.journal_lent_transfer(mob.living.body)
+            if taken < e.count() { self.journal_lent_transfer(e.body) }
+        }
+        if self.noting { self.note_taken(e, taken, ChangeCause { kind: CAUSE_MOB, actor: some(mob.living.body.uuid), by: mob.kind_name() }) }
+    }
+
     // The banner the raider `mob`'s `ObtainRaidLeaderBannerGoal` reached this tick, `item`, picked
     // up, `pickUpItem`, whether it may pick up loot or not (CAL-396): as `raider_pick_up` has it,
     // `onItemPickup` first, taken, `take`, and gone where none's left.
@@ -32881,7 +32943,7 @@ impl Entities {
         mob.living.show(Shown.Picked((item, taken)), sounds.len())
         let mob_id = mob.living.body.id
         let bred = self.keep_shown(mob_id, mut mob)
-        if self.noting { self.note_taken(e, taken, ChangeCause { kind: CAUSE_MOB, actor: some(mob.living.body.uuid), by: mob.kind_name() }) }
+        self.note_mob_pickup(mob, e, taken)
         let as_was = e.stack.copy()
         e.stack = counted(e.stack, e.count() - taken)
         let empty = e.is_empty()
@@ -33148,7 +33210,7 @@ impl Entities {
                 // dolphin's and a raider's leader banner hold the stack itself, `setItemSlot`
                 // (CAL-1381).
                 let whole = carries or panda or dolphin or banner_whole or (piglin and held_name(some(e.stack.copy())) == "minecraft:gold_nugget")
-                if self.noting { self.note_taken(e, taken, ChangeCause { kind: CAUSE_MOB, actor: some(mob.living.body.uuid), by: mob.kind_name() }) }
+                self.note_mob_pickup(mob, e, taken)
                 let as_was = e.stack.copy()
                 e.stack = counted(e.stack, e.count() - taken)
                 let empty = e.is_empty()

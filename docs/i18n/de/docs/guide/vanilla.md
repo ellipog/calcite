@@ -106,6 +106,7 @@ Diese Punkte können etwas am Spiel selbst ändern:
 | Viel TNT, das auf einmal explodiert, [lässt sich auf mehrere Ticks verteilen](../../../../../rig/differences/tnt-max-tick-time.md) | Aus | `tnt-max-tick-time=0`, der Standard |
 | In Haufen von Loren und Booten [kann jedes Fahrzeug weniger andere schieben](../../../../../rig/differences/vehicle-crowd-limit.md) | Aus | `vehicle-crowd-limit=0`, der Standard |
 | Viele Blöcke, die auf einmal fallen, [können aufeinander warten](../../../../../rig/differences/falling-block-limit.md) | Aus | `falling-block-limit=0`, der Standard |
+| Spieler mit 1.19.2 und älter, die ein Plugin hereinlässt, [können ohne Signatur chatten](../../../../../rig/differences/unsigned-chat-for-older-versions.md), auch wenn sicherer Chat erzwungen wird | Aus | `unsigned-chat-for-older-versions=false`, der Standard |
 
 Die Einstellungen stehen in `calcite.properties`. Starte den Server neu, nachdem du sie geändert hast. Wo sich Bäume, Erze oder Bauwerke benachbarter Chunks überschneiden, [können die Blöcke ebenfalls abweichen](../../../../../rig/differences/chunk-generation-pipeline.md), so wie zwischen zwei Vanilla-Servern mit demselben Seed.
 

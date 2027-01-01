@@ -1,6 +1,7 @@
 // Schema, validation, diagnostics, diffing, ZIP/JSON loading, and sample data for `calcite-profile` v1.
 
 import { profileNoun, profileText, profileNumbers, unitsOf } from './i18n/profile';
+import { samplesText } from './i18n/profile-samples';
 import { stepText } from './i18n/profile-steps';
 import type { Locale } from './i18n/config';
 import { t as tpl } from './i18n/client-en';
@@ -283,6 +284,64 @@ export interface ProfileSpike extends ProfileTickCpu {
 	xray_part_ns?: number;
 	steps?: { id: string; ns: number }[];
 	waits?: { id: string; ns: number }[];
+	/** What it did with chunks and what was left, in `chunk_work`'s order. */
+	c?: number[];
+}
+
+const SAMPLE_KEYS = ['at_ms', 'chunks', 'ticking', 'entities', 'block_entities', 'players', 'memory_bytes', 'read_bytes', 'written_bytes', 'syncs', 'sync_ns', 'sync_max_ns', 'page_faults', 'disk_faults', 'waits', 'forced_off'] as const;
+
+/** How things were at one time: the counts then, and what the process had done since the first sample. */
+export type ProfileSample = Partial<Record<(typeof SAMPLE_KEYS)[number], number>> & { held_by: Record<string, number> };
+
+/** A cost, `memory` or a phase, that grew faster than the count `per` from the first third of the samples to the last. */
+export interface ProfileGrowth {
+	cost: string;
+	per: string;
+	cost_before: number;
+	cost_after: number;
+	size_before: number;
+	size_after: number;
+}
+
+/** Packets of one kind. `bytes` is before compression, `wire_bytes` as they went. */
+export interface ProfilePacketKind {
+	id: string;
+	count?: number;
+	bytes?: number;
+	wire_bytes?: number;
+}
+
+/** What one player's connection had, or those that are no player's. Players are only numbers. */
+export interface ProfilePacketPlayer {
+	player?: number;
+	sent?: number;
+	sent_bytes?: number;
+	wire_bytes?: number;
+	read?: number;
+	read_bytes?: number;
+	most: ProfilePacketKind[];
+}
+
+export interface ProfilePackets {
+	encode_ns?: number;
+	compress_ns?: number;
+	flush_ns?: number;
+	/** Of the first two, the tick thread's. */
+	tick_encode_ns?: number;
+	players_met?: number;
+	sent: ProfilePacketKind[];
+	read: ProfilePacketKind[];
+	players: ProfilePacketPlayer[];
+	others: ProfilePacketPlayer;
+}
+
+/** What was done with chunks has `total` and `ticks`; what was left as a tick ended has `mean`. */
+export interface ProfileChunkWork {
+	id: string;
+	total?: number;
+	ticks?: number;
+	mean?: number;
+	max?: number;
 }
 
 /** Where an anti-xray part runs: only `tick` holds up a tick. */
@@ -362,6 +421,10 @@ export interface CalciteProfile {
 	pools?: ProfilePoolUse[];
 	/** The chunks asked for and not ready at the end of a tick, in all dimensions. */
 	chunks_away?: { mean: number; max: number };
+	chunk_work?: ProfileChunkWork[];
+	samples?: ProfileSample[];
+	growth?: ProfileGrowth[];
+	packets?: ProfilePackets;
 	waits?: ProfileWait[];
 	tree: ProfileTreeNode;
 	entities: ProfileEntityRow[];
@@ -422,6 +485,26 @@ function sanitizePhasesArr(raw: unknown): number[] {
 		out.push(Math.max(0, num(arr[i])));
 	}
 	return out;
+}
+
+function packetKinds(raw: unknown): ProfilePacketKind[] {
+	if (!Array.isArray(raw)) return [];
+	return raw.slice(0, 512).filter(isObj).map((k) => ({ id: str(k.id, 'unknown', 64), ...optionalNumbers(k, ['count', 'bytes', 'wire_bytes']) }));
+}
+
+function packetPlayer(raw: unknown): ProfilePacketPlayer {
+	const p = isObj(raw) ? raw : {};
+	return { ...optionalNumbers(p, ['player', 'sent', 'sent_bytes', 'wire_bytes', 'read', 'read_bytes']), most: packetKinds(p.most) };
+}
+
+function packetsOf(raw: Record<string, unknown>): ProfilePackets {
+	return {
+		...optionalNumbers(raw, ['encode_ns', 'compress_ns', 'flush_ns', 'tick_encode_ns', 'players_met']),
+		sent: packetKinds(raw.sent),
+		read: packetKinds(raw.read),
+		players: Array.isArray(raw.players) ? raw.players.slice(0, 100).filter(isObj).map(packetPlayer) : [],
+		others: packetPlayer(raw.others),
+	};
 }
 
 function optionalNumbers<K extends string>(raw: Partial<Record<K, unknown>>, keys: readonly K[]): Partial<Record<K, number>> {
@@ -592,6 +675,7 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			...(typeof sp.xray_part === 'string' && { xray_part: str(sp.xray_part, '', 48) }),
 			...(Array.isArray(sp.steps) && { steps: namedTimes(sp.steps) }),
 			...(Array.isArray(sp.waits) && { waits: namedTimes(sp.waits) }),
+			...(Array.isArray(sp.c) && { c: sp.c.slice(0, 32).map((n) => Math.max(0, num(n))) }),
 		}));
 
 	const plugins: ProfilePlugin[] | undefined = Array.isArray(raw.plugins)
@@ -674,6 +758,23 @@ export function validateProfile(raw: unknown): CalciteProfile | null {
 			pools: raw.pools.slice(0, 32).filter(isObj).map((p) => ({ id: str(p.id, 'other', 48), ...optionalNumbers(p, ['threads', 'run_ns', 'wait_ns', 'idle_ns', 'queue_mean', 'queue_max']) })),
 		}),
 		...(isObj(raw.chunks_away) && { chunks_away: { mean: Math.max(0, num(raw.chunks_away.mean)), max: Math.max(0, num(raw.chunks_away.max)) } }),
+		...(Array.isArray(raw.samples) && {
+			samples: raw.samples.slice(0, 1000).filter(isObj).map((s) => ({ ...optionalNumbers(s, SAMPLE_KEYS), held_by: isObj(s.held_by) ? optionalNumbers(s.held_by, ['chunks', 'plugins', 'anti_xray', 'files']) as Record<string, number> : {} })),
+		}),
+		...(Array.isArray(raw.growth) && {
+			growth: raw.growth.slice(0, 32).filter(isObj).map((g) => ({
+				cost: str(g.cost, 'other', 48),
+				per: str(g.per, 'other', 48),
+				cost_before: Math.max(0, num(g.cost_before)),
+				cost_after: Math.max(0, num(g.cost_after)),
+				size_before: Math.max(0, num(g.size_before)),
+				size_after: Math.max(0, num(g.size_after)),
+			})),
+		}),
+		...(isObj(raw.packets) && { packets: packetsOf(raw.packets) }),
+		...(Array.isArray(raw.chunk_work) && {
+			chunk_work: raw.chunk_work.slice(0, 32).filter(isObj).map((c) => ({ id: str(c.id, 'other', 48), ...optionalNumbers(c, ['total', 'ticks', 'mean', 'max']) })),
+		}),
 		...(Array.isArray(raw.waits) && {
 			waits: raw.waits.slice(0, 32).filter(isObj).map((w) => ({ id: str(w.id, 'other', 48), total_ns: Math.max(0, num(w.total_ns)), max_ns: Math.max(0, num(w.max_ns)), times: Math.max(0, Math.floor(num(w.times))) })),
 		}),
@@ -816,6 +917,24 @@ export function analyzeProfile(p: CalciteProfile, locale: Locale = 'en', phases:
 				detail: tpl(ui.phaseTime, { avg: fixed(perTickMs, 2), max: fixed(top.max_ns / 1e6, 2) }),
 			});
 		}
+	}
+
+	// What grew faster than the world did
+	const over = samplesText(locale);
+	for (const g of p.growth ?? []) {
+		const memory = g.cost === 'memory';
+		const show = (v: number) => (memory ? fmtRam(v, locale) : `${fixed(v / 1e6, 2)} ${milli}`);
+		findings.push({
+			severity: 'medium',
+			title: tpl(over.grew, { cost: memory ? over.memory : (phases[g.cost as PhaseId]?.label ?? g.cost) }),
+			detail: tpl(over.grewDetail, {
+				before: show(g.cost_before),
+				after: show(g.cost_after),
+				per: Object.hasOwn(over, g.per) ? over[g.per as keyof typeof over] : g.per,
+				from: fixed(g.size_before, 1),
+				to: fixed(g.size_after, 1),
+			}),
+		});
 	}
 
 	// Hottest entity type

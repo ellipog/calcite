@@ -106,6 +106,7 @@ Disse kan endre noe i selve spillet:
 | Mye TNT som eksploderer samtidig, [kan fordeles over flere ticks](../../../../../rig/differences/tnt-max-tick-time.md) | Av | `tnt-max-tick-time=0`, som er standard |
 | I hauger av gruvevogner og båter [kan hver av dem dytte færre andre](../../../../../rig/differences/vehicle-crowd-limit.md) | Av | `vehicle-crowd-limit=0`, som er standard |
 | Mange blokker som faller samtidig, [kan vente på hverandre](../../../../../rig/differences/falling-block-limit.md) | Av | `falling-block-limit=0`, som er standard |
+| Spillere på 1.19.2 og eldre som en plugin slipper inn, [kan chatte uten å signere](../../../../../rig/differences/unsigned-chat-for-older-versions.md) selv om sikker chat kreves | Av | `unsigned-chat-for-older-versions=false`, som er standard |
 
 Innstillingene står i `calcite.properties`. Start serveren på nytt etter at du har endret dem. Der trær, malm eller strukturer fra nabochunker overlapper, [kan blokkene også bli annerledes](../../../../../rig/differences/chunk-generation-pipeline.md), slik de kan mellom to vanilla-servere med samme seed.
 

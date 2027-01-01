@@ -551,7 +551,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## connection_use_once
 
-Legt fest, ob ein Klick eines Clients mit Protokollübersetzung nur eine Aktion auslösen darf. Ein Klick umfasst bis zu vier Versuche in dieser Reihenfolge. Zuerst wird die Haupthand am Block oder an der Entität eingesetzt, dann die Haupthand allein, anschließend die Nebenhand am Ziel und zuletzt die Nebenhand allein. Ein Client mit derselben Version wie der Server hört beim ersten angenommenen Versuch oder bei einem Fehlschlag an einem Block auf. Ältere Clients können das falsch einschätzen und fortfahren, wenn sie für unbekannte Blöcke oder Gegenstände Ersatz sehen. Bei aktiver Option bleiben weitere Versuche eines abgeschlossenen Klicks wirkungslos. Der Server bestätigt ihre Sequenznummer und sendet Inventar und angeklickte Blöcke erneut. Bleibt ein Versuch unbehandelt, kommt der nächste an die Reihe. Versuche im selben oder im folgenden Tick zählen zum selben Klick, wenn dazwischen nur Schlagbewegungen, Antworten auf Keep-alives und Pings oder Empfangsbestätigungen für Chunk-Pakete liegen. Vor einem `use_item` ist außerdem ein `move_player_pos_rot` zur aktuellen Position mit zugehörigem `client_tick_end` zulässig, beim Reiten oder Fahren auch zu jeder anderen Position. Ein vom Plugin abgebrochener Versuch zählt nicht als angenommen. Die Option ist standardmäßig deaktiviert. Die Einstellung gilt bis zur nächsten Änderung oder bis die Verbindung endet. Der Aufruf liefert `denied` bei `PRIORITY_OBSERVE` oder wenn dieses Plugin die Verbindung nicht mit `connection_translate` übernommen hat, `wrong_phase` außerhalb der Spielphase sowie bei `closed`, `accepted` und Aufrufen des Authentifizierungsproviders und `stale_handle` für eine andere Verbindung.
+Legt fest, ob ein Klick eines Clients mit Protokollübersetzung nur eine Aktion auslösen darf. Ein Klick umfasst bis zu vier Versuche in dieser Reihenfolge. Zuerst wird die Haupthand am Block oder an der Entität eingesetzt, dann die Haupthand allein, anschließend die Nebenhand am Ziel und zuletzt die Nebenhand allein. Ein Client mit derselben Version wie der Server hört beim ersten angenommenen Versuch oder bei einem Fehlschlag an einem Block auf. Ältere Clients können das falsch einschätzen und fortfahren, wenn sie für unbekannte Blöcke oder Gegenstände Ersatz sehen. Bei aktiver Option bleiben weitere Versuche eines abgeschlossenen Klicks wirkungslos. Der Server bestätigt ihre Sequenznummer und sendet Inventar und angeklickte Blöcke erneut. Bleibt ein Versuch unbehandelt, kommt der nächste an die Reihe. Versuche im selben oder im folgenden Tick zählen zum selben Klick, wenn dazwischen nur Schlagbewegungen, Antworten auf Keep-alives und Pings oder Empfangsbestätigungen für Chunk-Pakete liegen. Vor einem `use_item` ist außerdem ein `move_player_pos_rot` zur aktuellen Position mit zugehörigem `client_tick_end` zulässig, beim Reiten oder Fahren auch zu jeder anderen Position. Nach einem Versuch an einem Block oder einer Entität gilt das 10 Ticks lang, wenn nicht einmal eine Schlagbewegung dazwischenliegt, da ein unterwegs verlorenes Paket später noch einmal gesendet wird. Das gilt nur für ein Plugin, das für API 1.179 oder neuer kompiliert ist, egal was seine `plugin.toml` angibt. Lässt du eine Schlagbewegung weg, sende an ihrer Stelle ein `client_tick_end`, denn sie zeigt, dass das Spiel des Clients den Klick selbst angenommen hat. Ein vom Plugin abgebrochener Versuch zählt nicht als angenommen. Die Option ist standardmäßig deaktiviert. Die Einstellung gilt bis zur nächsten Änderung oder bis die Verbindung endet. Der Aufruf liefert `denied` bei `PRIORITY_OBSERVE` oder wenn dieses Plugin die Verbindung nicht mit `connection_translate` übernommen hat, `wrong_phase` außerhalb der Spielphase sowie bei `closed`, `accepted` und Aufrufen des Authentifizierungsproviders und `stale_handle` für eine andere Verbindung.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -661,3 +661,17 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 ```
 
 Ergebnis: [`enum:NetPayloadKind`](types.md#netpayloadkind). Die Art der Eingabe für diesen Aufruf.
+
+## frame_next
+
+Geht im selben `frame`-Aufruf zum nächsten Paket weiter, das auf den Übersetzer wartet. Calcite hält die Spielpakete für einen mit `batch_frames` übernommenen Client zurück und übergibt sie zusammen, spätestens am Ende des Ticks, sodass ein Aufruf viele davon beantworten kann. Was der Aufruf für das vorige Paket getan hat, bleibt dessen Antwort. Ab dann gelten `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` und `frame_emit` für das nächste, das wieder die ganze Änderungsgrenze von 8 MiB hat. Gibt 0, wenn in diesem Aufruf keins mehr zu holen ist: Was noch wartet, kommt in einem eigenen Aufruf. Der Status ist die Länge des Paketinhalts. `connection_frames` des SDK ruft die Funktion von selbst auf. Gibt außerhalb eines serverbound- oder clientbound-`frame`-Aufrufs `wrong_phase` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | protokollgebunden |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+Ergebnis: `u64`. Das Ziel des Pakets, gepackt wie das eines `frame`-Aufrufs, oder 0 für keins.

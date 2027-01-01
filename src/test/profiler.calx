@@ -3,22 +3,33 @@ module test.profiler
 
 import chat.language.{Language}
 import java.text.{format_fixed}
+import json.gson.{JsonWriter}
+import protocol.codec.{preframe_compressed, preframe_plain_into}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
 import plugin.stats.{HandlerStat, PluginRow, SLOT_COUNT, SLOT_TASK}
 import server.cpu_probe.{CgroupStat, ThreadSched, ThreadTimes, allowed_in, container_at, limit_in, model_in, ready_in, sched_in, started_in, stolen_in, threads_in}
 import server.i18n.{Locale, cmd_profile_status_running}
-import server.pool_use.{POOL_COUNT, POOL_GENERATOR_LEAD, POOL_LIGHT, POOL_PACKETS, PoolUse, TickWaits, WAIT_CHUNK, WAIT_LIGHT, pool_id, pool_of, wait_rows}
-import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, EntryStat, FLAG_AUTOSAVE, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, ProfileResult, Profiler, STEP_LEVEL_EVENTS, STEP_RAIDS, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, ServerSnapshot, SpikeEntry, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload, stolen_since}
+import server.log.{Entry}
+import server.packet_counts.{Dialect, PacketTally, SeenIds, Traffic, body_kind}
+import server.pool_use.{CHUNKS_LIT, POOL_COUNT, POOL_GENERATOR_LEAD, POOL_LIGHT, POOL_PACKETS, PoolUse, TickWaits, WAIT_CHUNK, WAIT_LIGHT, pool_id, pool_of, wait_rows}
+import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, EntryStat, FLAG_AUTOSAVE, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_CHUNKS, PHASE_COUNT, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PluginShare, PluginTop, ProfileOptions, ProfileResult, Profiler, STEP_LEVEL_EVENTS, STEP_RAIDS, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, ServerSnapshot, SpikeEntry, XrayCounts, XrayMemory, XrayReport, XrayShare, compute_mspt_stats, parse_duration_ns, parse_upload_response, start_upload, stolen_since}
+import server.profile_samples.{EVERY_NS, MOST, ProcessUse, Sample, Samples, WorldSize, faster_than_the_world, field, mapped_bytes, process_use, write_samples}
 import server.profile_summary.{summary_text}
 import server.profiler_ui.{fmt_duration_ms, format_health_lines, format_health_lines_in, format_health_plugins_in, format_health_xray_in, format_monitor_line, format_mspt_lines, format_mspt_lines_in, format_mspt_plugins_in, format_mspt_xray_in, format_plugins_lines_in, format_profile_summary, format_profile_summary_in, format_spikes_lines, format_spikes_lines_in, format_tps_lines, format_tps_lines_in, format_tps_plugins_in, format_upload_done, format_xray_lines_in, parse_start_options, parse_stop_options}
 import std.env.{os}
-import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.fs.{File, create, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.http.server.{Response, Server}
 import std.json.{Json, parse}
+import std.net.{Conn}
 import std.thread
 import std.thread.{Task}
 import std.time.{Timestamp}
 import std.zlib.{Format, decompress}
+import storage.rescue.{Journal, JournalSetup, spatial_key}
+import storage.sync_times.{SyncTimes, counted, start_counting, stop_counting, sync_counted}
 import world.entity_classes.{entity_type_index}
+import world.pos.{ChunkPos}
 
 fn check(got: String, want: String, label: String) {
     if got != want {
@@ -300,6 +311,37 @@ impl Task for Sleeper {
     }
 }
 
+// Forces a file to the disk as the threads that save do.
+struct Syncer {
+    file: File
+    done: Sender<bool>
+}
+
+impl Task for Syncer {
+    fn run(own self) {
+        var me = self
+        let synced = match sync_counted(me.file) {
+            ok => true,
+            err(_) => false,
+        }
+        // Windows lets nobody make or remove a file that's still open.
+        let closed = match me.file.close() {
+            ok => true,
+            err(_) => false,
+        }
+        me.done.send(synced and closed)
+    }
+}
+
+// Whether another thread gets through a sync in 20 seconds.
+fn synced_elsewhere(folder: str) -> bool {
+    var done = Receiver<bool>()
+    let worker = unsafe { Thread.spawn(Syncer { file: create("{folder}/g")!, done: done.sender() }) }
+    let synced = unsafe { done.wait_for(20000000000) } else panic("profiler: another thread's sync never came back")
+    worker.join()
+    return synced
+}
+
 fn rows_in(j: Json, path: str) -> usize {
     let Json.Array(list) = json_at(j, path) else return 0
     return list.len()
@@ -449,6 +491,31 @@ fn pools_and_waits() {
     w.take_into(mut after, false)
     check("{after[WAIT_LIGHT].times} {after[WAIT_LIGHT].ns} {w.start() == none}", "0 0 true", "a tick's waits are given once")
 
+    // Chunks are counted only while a profile is taken, and given once (CAL-4083).
+    var chunks = [0u64; 9]
+    w.count(CHUNKS_LIT, 7)
+    w.take_into(mut after, true)
+    w.count(CHUNKS_LIT, 2)
+    w.count(CHUNKS_LIT, 3)
+    w.take_chunks(mut chunks)
+    w.take_chunks(mut chunks)
+    check("{chunks[CHUNKS_LIT]}", "5", "the chunks counted")
+    w.count(CHUNKS_LIT, 4)
+    w.take_into(mut after, false)
+    w.take_into(mut after, true)
+    w.take_chunks(mut chunks)
+    check("{chunks[CHUNKS_LIT]}", "5", "what one profile left isn't the next one's")
+    // Nor where the next starts before a tick has ended.
+    w.count(CHUNKS_LIT, 6)
+    w.restart()
+    w.count(CHUNKS_LIT, 1)
+    var gone = TickWaits { on: true }
+    w.give_chunks(mut gone)
+    w.take_chunks(mut chunks)
+    check("{chunks[CHUNKS_LIT]}", "5", "what a closed world counted went elsewhere")
+    gone.take_chunks(mut chunks)
+    check("{chunks[CHUNKS_LIT]}", "6", "what was counted since the profile started")
+
     // When a thread started, whatever its name has in it.
     let numbers = "S 1 2 3 0 -1 4194304 5 0 0 0 1 2 0 0 20 0 9 0 32800123 7 8"
     check("{started_in("12 (Chunk worker) {numbers}") ?? 0} {started_in("12 (a) 1 (b) {numbers}") ?? 0} {started_in(String("12 (Codec) S 1 2")) == none} {started_in(String()) == none}", "328001230000000 328001230000000 true true", "when a thread started")
@@ -539,10 +606,168 @@ fn chunk_spikes() {
     _ = p.finish(6080000000, ServerSnapshot { mc_version: String("26.4.1") }, none, none)
 }
 
+// How things changed over a profile (CAL-4085): entities cost four times as much a tick for twice as many,
+// chunks and memory grew as the world did, and the network's cost grew too little to say.
+fn samples_and_growth() {
+    var list = List<Sample>()
+    var phases = List<u64>()
+    for _ in 0..PHASE_COUNT { phases.push(0) }
+    for i in 0u64..12 {
+        let late = i >= 6
+        list.push(Sample {
+            at_ns: i * 5000000000,
+            ticks: i * 100,
+            world: WorldSize { chunks: if late { 2000 } else { 1000 }, ticking: if late { 800 } else { 400 }, entities: if late { 200 } else { 100 }, players: 2, chunk_bytes: 1048576 * i },
+            memory: if late { 2147483648 } else { 1073741824 },
+            process: ProcessUse { read: some(5000 + i), written: some(7000 + i * 1048576) },
+            syncs: some(SyncTimes { times: i, ns: i * 3000000, longest_ns: 4000000 }),
+            phases: phases.copy(),
+        })
+        phases[PHASE_ENTITIES] += if late { 800000000 } else { 200000000 }
+        phases[PHASE_CHUNKS] += if late { 400000000 } else { 200000000 }
+        phases[PHASE_NETWORK] += if late { 30000000 } else { 10000000 }
+    }
+    let per: [(usize, str, str); 4] = [(PHASE_ENTITIES, "entities", "entities"), (PHASE_BLOCK_ENTITIES, "block_entities", "block_entities"), (PHASE_CHUNKS, "chunks", "ticking"), (PHASE_NETWORK, "network", "players")]
+    let growth = faster_than_the_world(list, per)
+    check("{growth.len()} {growth[0].cost} for {growth[0].per}: {growth[0].cost_before} to {growth[0].cost_after}, {growth[0].size_before} to {growth[0].size_after}", "1 entities for entities: 2000000 to 8000000, 100.0 to 200.0", "a cost that grew faster than the world")
+    check("{faster_than_the_world(list[..8].copy(), per).len()}", "0", "too few samples to say")
+    var leaks = list.copy()
+    for i in 0usize..leaks.len() { leaks[i].world.chunks = 1000 }
+    let leaked = faster_than_the_world(leaks, per)
+    check("{leaked.len()} {leaked[leaked.len() - 1].cost}", "2 memory", "memory that grew while the world didn't")
+    // Players came to a server that had none, and what they cost says nothing of a trend.
+    var empty = list.copy()
+    for i in 0usize..empty.len() { if i < 6 { empty[i].world.entities = 0 } }
+    check("{faster_than_the_world(empty, per).len()}", "0", "a cost for things there were none of")
+
+    var w = JsonWriter.new()
+    w.begin_object()
+    w.name(String("format"))
+    w.string(String("calcite-profile"))
+    write_samples(mut w, list, growth)
+    w.end_object()
+    let j = parse(w.into_string())!
+    check("{json_num(j, "/samples/0/written_bytes")} {json_num(j, "/samples/11/written_bytes")} {json_num(j, "/samples/11/read_bytes")} {j.pointer(String("/samples/11/page_faults")) == none}", "0 11534336 11 true", "the disk since the first sample, and nothing the system doesn't say")
+    let said = summary_text("{j}")
+    for line in ["- memory: 1024 MB to 2048 MB, 2048 MB at most in 12 samples", "- entities: 100 to 200, 200 at most", "Written to it: 11 MB", "forced to the disk: 11 times, 33.0 ms added up over the threads, longest 4.000 ms", "- entities: 2.000 ms to 8.000 ms a tick, while entities went from 100.0 to 200.0"] {
+        assert(said.contains(line), "profiler: no `{line}` in {said}")
+    }
+
+    // Every other goes once there are too many, and they come half as often.
+    var many = Samples()
+    for i in 0u64..u64(MOST) { many.add(Sample { at_ns: i * EVERY_NS, ticks: i, world: WorldSize(), memory: 0, phases: [] }) }
+    let end = many.list[many.list.len() - 1].at_ns
+    check("{many.list.len()} {end / EVERY_NS} {many.is_due(end + EVERY_NS)}", "{MOST} {MOST - 1} true", "as many samples as there's room for")
+    // The one that's one too many may be the profile's last, so it's the one that's sure to stay.
+    many.add(Sample { at_ns: end + EVERY_NS, ticks: u64(MOST), world: WorldSize(), memory: 0, phases: [] })
+    let newest = many.list[many.list.len() - 1].at_ns
+    check("{many.list.len()} {many.list[0].ticks} {many.list[1].ticks} {newest / EVERY_NS} {many.is_due(newest + EVERY_NS)} {many.is_due(newest + EVERY_NS * 2)}", "121 0 2 {MOST} false true", "thinned samples")
+
+    // What the system says, and the syncs counted while a profile is taken and not after.
+    let kept = "build/profiler_sync_test"
+    make_dir_all(String(kept))!
+    let f = create("{kept}/f")!
+    sync_counted(f)!
+    check("{counted() == none}", "true", "a sync that nobody counts")
+    start_counting()
+    sync_counted(f)!
+    sync_counted(f)!
+    let t = counted() ?? panic("profiler: nothing was counted")
+    check("{t.times} {t.longest_ns <= t.ns}", "2 true", "the syncs counted")
+    stop_counting()
+    check("{counted() == none}", "true", "the counting ended")
+    f.close()!
+    // The threads that write files go on after a profile, and count again in the next.
+    check("{synced_elsewhere(kept)} {counted() == none}", "true true", "another thread's sync once the counting ended")
+    start_counting()
+    let went = synced_elsewhere(kept)
+    let other = counted() ?? panic("profiler: another thread's sync wasn't counted")
+    check("{went} {other.times}", "true 1", "another thread's sync in the next profile")
+    stop_counting()
+
+    // The rescue journal's batches, where they're forced to the disk.
+    var lines = List<Entry>()
+    var journal = Journal.open(JournalSetup { folder: "{kept}/rescue", level: String("world"), max_bytes: 1 << 30, id: String("0011"), started_ms: 5, prefix: String("entities") }, String(), mut lines)
+    start_counting()
+    journal.add(1, [(spatial_key(String("entities"), ChunkPos { x: 0, z: 0 }), 1u64, [])], mut lines)
+    let batch = counted() ?? panic("profiler: no journal batch was counted")
+    check("{batch.times} {batch.ns > 0} {lines.len()}", "1 true 0", "a journal batch forced to the disk")
+    stop_counting()
+    journal.close()
+    remove_dir_all(String(kept))!
+    let used = process_use()
+    let linux = os() == "linux"
+    check("{(used.faults ?? 0) > 0} {(used.waits ?? 0) > 0} {(mapped_bytes() ?? 0) > 0} {(used.read != none)}", "{linux} {linux} {linux} {linux}", "what the process has done")
+    check("{field("a: 1\nRssFile:\t  20 kB\n", "RssFile:") ?? 0} {field("RssFile: x", "RssFile:") == none}", "20 true", "a field of a status")
+}
+
+// Packets counted from the frames they went in, compressed and not, and by player (CAL-4084).
+fn packets_and_players() {
+    let play = Dialect { state: State.Play }
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var chunk = List<u8>()
+    var wanted: u8 = 0
+    for (i, n) in names.enumerate() { if n == "level_chunk_with_light" { wanted = u8.wrap(i) } }
+    chunk.push(wanted)
+    for i in 0..3000 { chunk.push(u8.wrap(i / 7)) }
+    var frames = List<u8>()
+    assert(preframe_plain_into([1u8, 9, 9], 256, mut frames), "profiler: a short packet is framed")
+    let short = frames.len()
+    let (wire, body) = preframe_compressed(chunk, 256) ?? panic("profiler: a long packet is compressed")
+    frames.extend(wire)
+    // Twice, as the second time its ID is remembered.
+    var ids = SeenIds()
+    for _ in 0..2 { check("{body_kind(body, 0, body.len(), 256, play, mut ids).0 == play.kind(i32(wanted))}", "true", "the kind of a compressed packet") }
+    // One as long, but another.
+    var other = chunk.copy()
+    other[0] = 1
+    let (_, another) = preframe_compressed(other, 256) ?? panic("profiler: a long packet is compressed")
+    assert(another.len() == body.len(), "profiler: {another.len()} and {body.len()} bytes")
+    check("{body_kind(another, 0, another.len(), 256, play, mut ids).0 == play.kind(1)}", "true", "the kind of another as long")
+    check("{body_kind(body, 0, body.len(), 256, play, mut ids) == (play.kind(i32(wanted)), 3001)}", "true", "the kind of a compressed packet")
+    check("{body_kind(body, 0, body.len(), 256, Dialect { state: State.Play, known: false }, mut ids).1}", "3001", "the length of one whose ID isn't the game's")
+    // One cut short is left out, and garbage is no reason to stop.
+    var t = PacketTally()
+    t.frames(frames, 0, 256, play, mut ids)
+    t.frames(wire[..wire.len() - 1].copy(), 0, 256, play, mut ids)
+    t.frames([255u8, 255, 255, 255, 255, 255], 0, 256, play, mut ids)
+    let all = t.total()
+    check("{all.times} {all.bytes} {all.wire == u64(frames.len())}", "2 3004 true", "the frames counted")
+
+    var traffic = Traffic()
+    traffic.sent_frames(Conn.from_id(7), play, frames, 0, 256)
+    traffic.sent_frames(Conn.from_id(9), play, frames, short, 256)
+    traffic.sent_frames(Conn.from_id(9), Dialect { state: State.Play, known: false }, frames, 0, 256)
+    traffic.sent_frames(Conn.from_id(3), Dialect { state: State.Login }, [2u8, 0, 2], 0, 256)
+    traffic.read(Conn.from_id(9), play, [13u8, 1])
+    traffic.read(Conn.from_id(9), Dialect { state: State.Configuration }, [3u8])
+    traffic.compress_ns = 2000000
+    var w = JsonWriter.new()
+    w.begin_object()
+    w.name(String("format"))
+    w.string(String("calcite-profile"))
+    traffic.write(mut w)
+    w.end_object()
+    let j = parse(w.into_string())!
+    var kinds = List<String>()
+    let Json.Array(rows) = json_at(j, "/packets/sent") else panic("profiler: the packets sent are a list")
+    for r in rows { kinds.push("{json_str(r, "/id")} {json_num(r, "/count")}") }
+    kinds.sort()
+    check(kinds.join(", "), "add_entity 1, level_chunk_with_light 2, login/login_finished 1, unknown 2", "the kinds sent")
+    check("{json_str(j, "/packets/read/0/id")} {json_str(j, "/packets/read/1/id")}", "client_tick_end configuration/finish_configuration", "the kinds read")
+    check("{json_num(j, "/packets/players_met")} {json_num(j, "/packets/players/0/player")} {json_num(j, "/packets/players/0/sent")} {json_num(j, "/packets/players/1/sent")} {json_num(j, "/packets/others/sent")}", "2 2 3 2 1", "the players, the one with most first")
+    let said = summary_text("{j}")
+    for line in ["0.000 ms encoding, 2.000 ms compressing", "- sent level_chunk_with_light: 2, 5.9 KB, ", "- player 2: sent 3 packets, "] {
+        assert(said.contains(line), "profiler: no `{line}` in {said}")
+    }
+}
+
 pub fn main() {
+    packets_and_players()
     chunk_spikes()
     spreads_and_summary()
     pools_and_waits()
+    samples_and_growth()
     says_it_in_every_language()
     // Duration parsing
     check("{parse_duration_ns(String("30")) ?? 0}", "30000000000", "plain seconds")
@@ -1061,7 +1286,7 @@ pub fn main() {
         var held = List<usize>()
         for _ in 0..POOL_COUNT { held.push(0) }
         held[POOL_PACKETS] = 1
-        stp.pools_ticked(waited, held, [40usize, 5, 0][usize.wrap(i)])
+        stp.pools_ticked(waited, held, [[3u64, 1, 4, 0, 6, 40, 2, 0, 90], [0u64, 0, 0, 0, 0, 5, 0, 0, 0], [0u64, 0, 2, 0, 0, 0, 0, 0, 0]][usize.wrap(i)])
         _ = stp.end_tick(wall)
         snow += 50000000
     }
@@ -1077,7 +1302,19 @@ pub fn main() {
         ok(j) => j,
         err(e) => panic("steps profile JSON invalid: {e}"),
     }
-    check("{json_num(sjson, "/version")} {json_num(sjson, "/revision")}", "1 5", "the format's version and revision")
+    check("{json_num(sjson, "/version")} {json_num(sjson, "/revision")}", "1 8", "the format's version and revision")
+    // What was done with chunks, in all, in a tick and in a slow one (CAL-4083).
+    let Json.Array(work) = json_at(sjson, "/chunk_work") else panic("chunk_work isn't a list")
+    var figures = String()
+    for f in work { figures.push_str("{f} ") }
+    for want in ["\"id\":\"read\",\"total\":3,\"ticks\":1,\"max\":3", "\"id\":\"lit\",\"total\":6,\"ticks\":2,\"max\":4", "\"id\":\"asked\",\"mean\":15.0,\"max\":40", "\"id\":\"unsent\",\"mean\":30.0,\"max\":90"] {
+        check("{figures.contains(want)}", "true", "the chunk figures have {want}: {figures}")
+    }
+    check("{json_at(sjson, "/ticks/0/c")} {json_at(sjson, "/ticks/1/c")} {json_at(sjson, "/spikes/0/c")}", "[3,1,4,0,6,40,2,0,90] [0,0,0,0,0,5,0,0,0] [3,1,4,0,6,40,2,0,90]", "the ticks' own")
+    let summed = summary_text(sres.json)
+    for line in ["- lit: 6 in 2 ticks, at most 4 in one\n", "- not sent yet, as a tick ended: 30.0 on average, 90 at most\n", "  chunks: read 3, made 1, lit 4, sent 6\n  chunks left as it ended: asked for 40, light to take 2, not sent yet 90\n"] {
+        check("{summed.contains(line)}", "true", "the summary has `{line}`:\n{summed}")
+    }
     var waits = String()
     let Json.Array(wait_list) = json_at(sjson, "/waits") else panic("waits isn't a list")
     for row in wait_list {

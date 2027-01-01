@@ -6,7 +6,9 @@ import { getClientDict } from '@/lib/i18n/client';
 import { LOCALES, type Locale } from '@/lib/i18n/config';
 import { profileText } from '@/lib/i18n/profile';
 import { profileCharts, profilePhases } from '@/lib/i18n/profile-charts';
-import { poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
+import { chunkLabel, poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
+import { packetsText } from '@/lib/i18n/profile-packets';
+import { samplesText } from '@/lib/i18n/profile-samples';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 import { analyzeProfile, diffProfiles, makeSampleProfile, parseUploadedFile, tickCause, type CalciteProfile } from '@/lib/profile-types';
 import { ChunkHeatmap } from './chunk-heatmap';
@@ -88,6 +90,80 @@ test('a profile is shown in every language, with no English left in the others',
 		for (const [key, text] of phrases('en')) {
 			if (!same.has(text)) assert.ok(!said.has(text), `${locale} still says ${text} (${key})`);
 		}
+	}
+});
+
+test('a profile says how things changed over it, what it did with the disk, and what grew faster than the world, in every language', async () => {
+	for (const locale of LOCALES) {
+		const text = samplesText(locale);
+		const p = await parseUploadedFile(new File([JSON.stringify({
+			...makeSampleProfile(),
+			samples: [
+				{ at_ms: 0, chunks: 100, entities: 3, players: 1, memory_bytes: 104857600, held_by: { chunks: 1048576, plugins: 0 }, syncs: 0, sync_ns: 0, read_bytes: 0 },
+				{ at_ms: 5000, chunks: 900, entities: 5, players: 1, memory_bytes: 419430400, held_by: { chunks: 9437184, plugins: 0 }, syncs: 77, sync_ns: 5e6, read_bytes: 3145728 },
+			],
+			growth: [{ cost: 'memory', per: 'chunks', cost_before: 104857600, cost_after: 419430400, size_before: 100, size_after: 120.5 }, { cost: 'entities', per: 'entities', cost_before: 1e6, cost_after: 5e6, size_before: 3, size_after: 4 }],
+		})], 'p.json'));
+		const html = renderToStaticMarkup(
+			<LocaleProvider locale={locale} dict={getClientDict(locale)}>
+				<SystemPanel profile={p} />
+			</LocaleProvider>,
+		);
+		for (const said of [text.title, text.memory, text.held_chunks, text.chunks, text.syncs, '>77<', '>900<']) assert.ok(html.includes(said), `${locale}: ${said}`);
+		assert.ok(!html.includes(text.held_plugins), `${locale}: text.held_plugins`);
+		assert.ok(!html.includes(text.page_faults), `${locale}: text.page_faults`);
+		const grew = analyzeProfile(p, locale).filter((f) => f.title.startsWith(text.grew.split('{')[0]));
+		assert.equal(grew.length, 2);
+		assert.ok(grew[0].title.includes(text.memory));
+		assert.ok(grew[0].detail.includes(text.chunks));
+	}
+});
+
+test('a profile says which packets went and to whom, in every language', async () => {
+	for (const locale of LOCALES) {
+		const text = packetsText(locale);
+		const p = await parseUploadedFile(new File([JSON.stringify({
+			...makeSampleProfile(),
+			packets: {
+				encode_ns: 5e6, compress_ns: 7e6, flush_ns: 3e6, tick_encode_ns: 1e6, players_met: 2,
+				sent: [{ id: 'level_chunk_with_light', count: 441, bytes: 9437184, wire_bytes: 2048 }, { id: 'unknown', count: 3, bytes: 9, wire_bytes: 12 }],
+				read: [{ id: 'client_tick_end', count: 77, bytes: 77 }],
+				players: [{ player: 2, sent: 444, sent_bytes: 9437193, wire_bytes: 2060, read: 77, read_bytes: 77, most: [{ id: 'level_chunk_with_light', count: 441 }] }, 'odd'],
+				others: { sent: 0, read: 0, most: [] },
+			},
+		})], 'p.json'));
+		assert.equal(p.packets?.players.length, 1);
+		const html = renderToStaticMarkup(
+			<LocaleProvider locale={locale} dict={getClientDict(locale)}>
+				<SystemPanel profile={p} />
+			</LocaleProvider>,
+		);
+		for (const said of [text.sent, text.read, text.players, text.time, text.unknown, text.compress, text.player.replace('{number}', '2'), '>441<', 'client_tick_end', text.kilobyte]) assert.ok(html.includes(said), `${locale}: ${said}`);
+		assert.ok(!html.includes(text.others), `${locale}: ${text.others}`);
+	}
+});
+
+test('a profile says what was done with chunks, and what a slow tick did, in every language', () => {
+	for (const locale of LOCALES) {
+		const text = runText(locale);
+		const p = makeSampleProfile();
+		p.chunks_away = { mean: 3, max: 9 };
+		p.chunk_work = [{ id: 'read', total: 120, ticks: 4, max: 77 }, { id: 'made', total: 0, ticks: 0, max: 0 }, { id: 'made_later', total: 5, ticks: 1, max: 5 }, { id: 'unsent', mean: 41.5, max: 388 }];
+		p.spikes = p.spikes.map((s, i) => (i === 0 ? { ...s, c: [77, 0, 5, 388] } : s));
+		const show = (profile: CalciteProfile) => renderToStaticMarkup(
+			<LocaleProvider locale={locale} dict={getClientDict(locale)}>
+				<SpikesPanel profile={profile} fills={phaseFills(profile)} onShow={() => {}} />
+				<SystemPanel profile={profile} />
+			</LocaleProvider>,
+		);
+		const html = show(p);
+		for (const label of [text.chunksDone, text.chunksLeft, text.inAll, text.mostTick, text.meanMost, chunkLabel(locale, 'read'), chunkLabel(locale, 'made'), chunkLabel(locale, 'unsent')]) assert.ok(html.includes(`>${label}<`), `${locale} ${label}`);
+		assert.ok(html.includes(`${chunkLabel(locale, 'read')}: 77 · made_later: 5<`), `${locale} says what a slow tick did, without what was left`);
+		assert.match(html, />41[.,]5 \/ 388</);
+		assert.ok(!html.includes(text.chunksAway), `${locale} says twice what was asked for`);
+		assert.doesNotMatch(html, /\{\w+\}|NaN/);
+		const older = show(makeSampleProfile());
+		assert.ok(!older.includes(text.chunksDone) && !older.includes(text.chunksLeft));
 	}
 });
 

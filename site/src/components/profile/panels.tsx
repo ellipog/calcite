@@ -10,11 +10,13 @@ import { useToast } from '@/components/ui/overlay';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { profileNoun, profileNumbers, profileText, profileTickTotal, unitsOf } from '@/lib/i18n/profile';
 import { profilePhases } from '@/lib/i18n/profile-charts';
-import { poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
+import { chunkLabel, poolLabel, runText, waitLabel } from '@/lib/i18n/profile-run';
+import { packetsText } from '@/lib/i18n/profile-packets';
+import { samplesText, type SamplesText } from '@/lib/i18n/profile-samples';
 import { stepLabel, stepText } from '@/lib/i18n/profile-steps';
 
 import { cn } from '@/lib/cn';
-import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, tickCause, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode, type ProfilePoolUse } from '@/lib/profile-types';
+import { FLAG_AUTOSAVE, FLAG_JOURNAL, fmtDuration, fmtMs, fmtRam, shortId, tickCause, TICK_PHASE_IDS, type CalciteProfile, type DiagnosticFinding, type DiffRow, type PhaseId, type ProfileDiff, type ProfileMode, type ProfilePoolUse, type ProfileSample } from '@/lib/profile-types';
 import { DataTable, Empty, Flag, Head, Meter, niceStep, PhaseBar, Search, Seg, Swatch, type Fill, type Fills } from './parts';
 
 const ACCEPT = '.json,.zip,application/json,application/zip';
@@ -634,6 +636,8 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 					const cause = tickCause(sp, profile.cpu?.processors);
 					const steps = sp.steps?.slice(0, 3) ?? [];
 					const waits = sp.waits?.filter((w) => w.ns * 10 >= sp.ns) ?? [];
+					// What it did with chunks, not what was left.
+					const chunks = profile.chunk_work?.flatMap((c, at) => (c.total !== undefined && sp.c?.[at] ? [`${chunkLabel(locale, c.id)}: ${fixed(sp.c[at])}`] : [])) ?? [];
 					return {
 						key: `${sp.t}-${i}`,
 						cells: [
@@ -647,7 +651,7 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 							</span>,
 							<span key="d" className="flex items-center gap-2 text-[14px] whitespace-nowrap">
 								<Swatch fill={fills[sp.dominant as PhaseId] ?? 3} />
-								{sp.plugin || xrayNamed(sp) || cause || steps.length > 0 || waits.length > 0 ? (
+								{sp.plugin || xrayNamed(sp) || cause || steps.length > 0 || waits.length > 0 || chunks.length > 0 ? (
 									<span className="grid gap-0.5">
 										<span>{phaseLabel(sp.dominant)}</span>
 										{cause && <b className="text-[12px] font-medium">{stepText(locale)[cause]}</b>}
@@ -661,6 +665,7 @@ export function SpikesPanel({ profile, fills, onShow }: { profile: CalciteProfil
 												{tpl(runText(locale).waitedFor, { what: waitLabel(locale, w.id) })}: {fmtMs(w.ns, locale)}
 											</span>
 										))}
+										{chunks.length > 0 && <span className="text-[12px] tabular-nums">{chunks.join(' · ')}</span>}
 										{sp.plugin && (
 											<span className="font-mono text-[11px]">
 												{dict.profilePlugins.plugin}: {sp.plugin}{sp.handler ? ` (${sp.handler})` : ''}
@@ -871,7 +876,28 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 		{ title: run.settings, name: run.setting, facts: Object.entries(sv.settings ?? {}) },
 		{ title: run.rules, name: run.rule, facts: Object.entries(sv.game_rules ?? {}) },
 	].filter((l) => l.facts.length > 0);
-	if (profile.chunks_away) env.push([run.chunksAway, `${fixed(profile.chunks_away.mean, 1)} / ${fixed(profile.chunks_away.max)}`]);
+	const work = profile.chunk_work ?? [];
+	const chunksDone = work.filter((c) => c.total !== undefined), chunksLeft = work.filter((c) => c.mean !== undefined);
+	if (profile.chunks_away && work.length === 0) env.push([run.chunksAway, `${fixed(profile.chunks_away.mean, 1)} / ${fixed(profile.chunks_away.max)}`]);
+	const over = samplesText(locale), samples = profile.samples ?? [];
+	const first = samples[0], last = samples[samples.length - 1];
+	const ram = (n: number) => fmtRam(n, locale), ms = (n: number) => fmtMs(n, locale), plain = (n: number) => fixed(n);
+	const changes = ([
+		['memory', ram, (s) => s.memory_bytes],
+		...(['chunks', 'plugins', 'anti_xray', 'files'] as const).map((k) => [`held_${k}`, ram, (s: ProfileSample) => s.held_by[k]] as const),
+		...(['chunks', 'ticking', 'entities', 'block_entities', 'players'] as const).map((k) => [k, plain, (s: ProfileSample) => s[k]] as const),
+	] as [keyof SamplesText, (n: number) => string, (s: ProfileSample) => number | undefined][])
+		.map(([key, show, of]) => ({ key, show, values: samples.map((s) => of(s) ?? 0) }))
+		.filter((r) => r.values.length > 1 && (!r.key.startsWith('held_') || r.values.some((v) => v > 0)));
+	const disk = ([['read_bytes', ram], ['written_bytes', ram], ['syncs', plain], ['sync_ns', ms], ['sync_max_ns', ms], ['page_faults', plain], ['disk_faults', plain], ['waits', plain], ['forced_off', plain]] as const)
+		.flatMap(([key, show]) => (last?.[key] === undefined || last === first ? [] : [{ key, cells: [over[key], show(last[key])] }]));
+	const sent = packetsText(locale), packets = profile.packets;
+	const size = (n = 0) => (n < 1048576 ? `${fixed(n / 1024, 1)} ${sent.kilobyte}` : ram(n));
+	const packetName = (id: string) => (id === 'unknown' ? sent.unknown : id);
+	const packetTimes = ([['encode', packets?.encode_ns], ['compress', packets?.compress_ns], ['tickEncode', packets?.tick_encode_ns], ['flush', packets?.flush_ns]] as const)
+		.flatMap(([key, ns]) => (ns === undefined ? [] : [{ key, cells: [sent[key], ms(ns)] }]));
+	const others = packets?.others;
+	const senders = [...(packets?.players ?? []).map((p) => ({ ...p, name: tpl(sent.player, { number: p.player ?? 0 }) })), ...(others?.sent || others?.read ? [{ ...others, name: sent.others }] : [])];
 	// A pool's threads as the server is set up, and what they did.
 	const uses = profile.pools ?? [], waits = profile.waits ?? [];
 	const timed = uses.some((u) => u.run_ns !== undefined), queued = uses.some((u) => u.queue_mean !== undefined);
@@ -906,7 +932,75 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 				</section>
 			)}
 
-			<section>
+			{changes.length > 0 && (
+				<section>
+					<Head level={3} title={over.title} />
+					<DataTable
+						cols={[{ label: '' }, { label: over.start, num: true }, { label: over.end, num: true }, { label: over.most, num: true }]}
+						rows={changes.map(({ key, show, values }) => ({ key, cells: [over[key], show(values[0]), show(values[values.length - 1]), show(Math.max(...values))] }))}
+					/>
+				</section>
+			)}
+
+			{disk.length > 0 && (
+				<section>
+					<Head level={3} title={over.disk} />
+					<DataTable cols={[{ label: '' }, { label: run.inAll, num: true }]} rows={disk} />
+				</section>
+			)}
+
+			{work.length > 0 && (
+				<div className="grid min-w-0 grid-cols-1 gap-12 lg:grid-cols-2">
+					<section className="min-w-0">
+						<Head level={3} title={run.chunksDone} />
+						<DataTable
+							cols={[{ label: '' }, { label: run.inAll, num: true }, { label: run.mostTick, num: true }]}
+							rows={chunksDone.map((c) => ({ key: c.id, cells: [chunkLabel(locale, c.id), fixed(c.total ?? 0), fixed(c.max ?? 0)] }))}
+						/>
+					</section>
+					<section className="min-w-0">
+						<Head level={3} title={run.chunksLeft} />
+						<DataTable
+							cols={[{ label: '' }, { label: run.meanMost, num: true }]}
+							rows={chunksLeft.map((c) => ({ key: c.id, cells: [chunkLabel(locale, c.id), `${fixed(c.mean ?? 0, 1)} / ${fixed(c.max ?? 0)}`] }))}
+						/>
+					</section>
+				</div>
+			)}
+
+			{packets && (
+				<>
+					<section>
+						<Head level={3} title={sent.sent} />
+						<DataTable
+							cols={[{ label: sent.kind }, { label: sent.count, num: true }, { label: sent.bytes, num: true }, { label: sent.wire, num: true }]}
+							rows={packets.sent.map((p, i) => ({ key: `${i} ${p.id}`, cells: [packetName(p.id), fixed(p.count ?? 0), size(p.bytes), size(p.wire_bytes)] }))}
+						/>
+					</section>
+					<section>
+						<Head level={3} title={sent.players} />
+						<DataTable
+							cols={[{ label: '' }, { label: sent.sent, num: true }, { label: sent.wire, num: true }, { label: sent.read, num: true }, { label: sent.received, num: true }, { label: sent.most }]}
+							rows={senders.map((p, i) => ({ key: `${i} ${p.name}`, cells: [p.name, fixed(p.sent ?? 0), size(p.wire_bytes), fixed(p.read ?? 0), size(p.read_bytes), p.most.slice(0, 2).map((m) => packetName(m.id)).join(', ')] }))}
+						/>
+					</section>
+					<div className="grid min-w-0 grid-cols-1 gap-12 lg:grid-cols-2">
+						<section className="min-w-0">
+							<Head level={3} title={sent.read} />
+							<DataTable
+								cols={[{ label: sent.kind }, { label: sent.count, num: true }, { label: sent.size, num: true }]}
+								rows={packets.read.map((p, i) => ({ key: `${i} ${p.id}`, cells: [packetName(p.id), fixed(p.count ?? 0), size(p.bytes)] }))}
+							/>
+						</section>
+						<section className="min-w-0">
+							<Head level={3} title={sent.time} />
+							<DataTable cols={[{ label: '' }, { label: run.inAll, num: true }]} rows={packetTimes} />
+						</section>
+					</div>
+				</>
+			)}
+
+			{(work.length === 0 || wgTotal > 0) && <section>
 				<Head level={3} title={ui.worldgen} note={wgTotal > 0 ? `${(wgTotal / 1e6).toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ${ui.workerTime}` : undefined} />
 				{wgTotal === 0 ? (
 					<Empty>{ui.noneGenerated}</Empty>
@@ -924,7 +1018,7 @@ export function SystemPanel({ profile }: { profile: CalciteProfile }) {
 						))}
 					</div>
 				)}
-			</section>
+			</section>}
 
 			<section>
 				<Head level={3} title={ui.environment} className="mb-0" />
