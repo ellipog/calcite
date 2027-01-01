@@ -8352,6 +8352,16 @@ impl PluginHost {
                     return invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
                 }
             }
+            // Nor does any other call need a copy that reaches no other plugin, and answers no event, mob
+            // or piece of a world, what it does to which is in the bindings themselves (CAL-2141). Not
+            // here: the other calls of a live instance, which run in its memory, frames, which change
+            // what the bindings say of their connection, and a reload's, whose clocks are recorded.
+            let plain = kind != CALL_KIND_PROVIDER and kind != CALL_KIND_FRAME and budget != Budget.Service and budget != Budget.Load and not self.plugins[i].keeps_live(scope, kind)
+            if plain and not self.bindings.lent and self.bindings.event == none and self.bindings.mob == none and self.bindings.worldgen == none {
+                if let Backend.Native(_) = self.plugins[i].backend {
+                    return invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
+                }
+            }
             return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
         }
         let owner = usize(winner!)
@@ -10001,8 +10011,9 @@ impl PluginHost {
         if let s = mut self.services {
             if not succeeded {
                 s.value.abort(t)
-            } else if let call = s.value.end(t) {
-                out.effects.value.replies = call.replies.copy()
+            } else {
+                let replies = s.value.end_replies(t)
+                if not replies.is_empty() { out.effects.value.replies = replies }
             }
             undos = s.value.take_service_undos(t)
         }
@@ -11636,8 +11647,9 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
 // `invoke` for a call of a native plugin that reaches no other plugin: it's lent the loader's own
 // `bindings`, as a copy of them costs more than most of these calls. One is a call of its live instance
 // with the server lent to it, which the server makes for nearly every block entity in each tick
-// (CAL-2676). The other is a frame of a translated connection with a heap of its own, which comes for
-// every packet of every such player.
+// (CAL-2676). Another is a frame of a translated connection with a heap of its own, which comes for
+// every packet of every such player. The rest are `invoke_call`'s, such as tasks and commands
+// (CAL-2141).
 fn invoke_lent(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
     let nest = bindings.nest
     let outer = clock_ns(nest)
@@ -11646,21 +11658,29 @@ fn invoke_lent(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usi
     // What the call does to these is for its own reads: the loader's change as it ends well.
     let online = bindings.online.copy()
     let draws = bindings.draws
+    let minors = (bindings.api_minor, bindings.built_minor)
     let epoch = p.reload_epoch
     let out = if let Backend.Native(lib) = mut p.backend {
         let live = scope == SCOPE_LIVE
+        let rooted = live or (scope == SCOPE_NET and kind == CALL_KIND_FRAME and bindings.net.connection_heap)
+        if not rooted {
+            bindings.api_minor = p.manifest.api_minor
+            bindings.built_minor = lib.abi & 0xffff
+        }
         let root = if live { LIVE_ROOT } else { bindings.net.connection }
         let state = lib.lend(mut bindings, epoch)
         let token = lib.begin(scope, false, input).raw
         let n = u32.wrap(input.len())
         let at = lib.call_entry()
-        let frame = if lib.frame_root != 0 { some(FrameCall { connection: root, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: live }) } else { none }
+        let frame = if rooted and lib.frame_root != 0 { some(FrameCall { connection: root, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: live }) } else { none }
         let ended = p.guard.run(handler, budget, statuses_fault, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: clock)
         lib.end_lent(mut bindings)
         ended
     } else { Outcome { status: none, fault: none, micros: 0 } }
     bindings.online = online
     bindings.draws = draws
+    bindings.api_minor = minors.0
+    bindings.built_minor = minors.1
     let inner = clock_ns(nest)
     set_clock(nest, outer + out.wall)
     if out.ran { p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault_class(out.fault)) }
