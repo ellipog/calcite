@@ -993,3 +993,21 @@ int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t ou
 ```
 
 結果: `str`. 各行。1 つもなければ空。
+
+## world_regenerate
+
+無人のワールドのスナップショットを置き換えてから同じ設定で再生成します。`world_snapshot` と同様に確認してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.188 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | プラグインの動的 Anvil ワールド。 |
+
+成功時は 0 を返します。

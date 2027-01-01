@@ -52,6 +52,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` or `WORLD_OPEN_STATE_FAILED`, as of the last tick boundary. A failure's reason is in the server log. A world that isn't ready can't be found by name. | `stale_handle` for a handle that isn't one of these or a world that's gone. |
 | `world_unload(world, save)` | Saves and unloads a world the plugin created. `save` must be true. It fails with `pending` until it's done: call it again on later ticks. | `conflict` while a player is in the world or it's still loading or saving chunks. Nobody is moved, so teleport them out and call it again. `bad_argument` when `save` is false. `denied` for another plugin's world. `io_error` when it couldn't be saved. |
 | `world_snapshot(world)` | Saves and unloads the world, then keeps a copy of it, in place of the last one. | As `world_unload`, and see below. |
+| `world_regenerate(world)` | Replaces the snapshot before regenerating the empty world with the same settings. Poll as for `world_snapshot`. | As for `world_snapshot`. A second rescue journal causes `conflict`. If the reset fails after the save, the new snapshot stays in place. |
 | `world_rollback(world)` | Unloads the world and puts the snapshot back. | The same. |
 | `world_delete(world)` | Unloads the world and deletes it and its snapshot. The template stays. | The same. |
 
@@ -68,6 +69,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `structures` | Optional. Use `0b` to disable structures or `1b` to enable them. |
 | `storage` | Optional. `anvil`, the default, or the name of a plugin's [storage claim](STORAGE.md). |
 | `source` | Optional, with `anvil` only. The name of a template to copy when the world doesn't exist yet. |
+| `snapshot` | Requires API 1.188. Older hosts ignore this field. Copy a snapshot to a fresh Anvil world in the same namespace with matching settings and no provider pins. `snapshot:"vault:arena"` |
 | `seamless` | Optional. The byte 1 lets players go in and out without a loading screen, where both worlds have the same dimension type: their client isn't told that it's another world, and only gets other chunks and entities. It isn't saved with the world, so give it each time. A server that doesn't know it yet ignores it, and players get the loading screen. |
 
 Omit `flat`, `biome` and `structures` with `like`. Otherwise, use the same values each time you open the world.

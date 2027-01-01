@@ -52,6 +52,7 @@ Jeder Aufruf reiht den Auftrag nur in die Warteschlange ein. Die Verarbeitung er
 | `world_open_state(world)` | Liefert den Status an der letzten Tick-Grenze (`WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` oder `WORLD_OPEN_STATE_FAILED`). Die Fehlerursache steht im Serverprotokoll. Erst wenn die Welt bereit ist, kannst du sie über ihren Namen finden. | `stale_handle` bei einem Handle, das nicht zu diesen Welten gehört, oder wenn die Welt nicht mehr existiert. |
 | `world_unload(world, save)` | Speichert und entlädt eine vom Plugin erstellte Welt. `save` muss wahr sein. Solange du `pending` erhältst, wiederhole den Aufruf in späteren Ticks. | `conflict`, solange sich Spieler in der Welt befinden oder die Welt noch Chunks lädt oder speichert. Teleportiere die Spieler selbst hinaus und wiederhole den Aufruf. `bad_argument`, wenn `save` falsch ist. `denied` bei einer Welt eines anderen Plugins. `io_error`, wenn das Speichern scheitert. |
 | `world_snapshot(world)` | Speichert und entlädt die Welt und erstellt anschließend eine Kopie. Diese ersetzt die bisherige Kopie. | Wie bei `world_unload`. Weitere Hinweise findest du unten. |
+| `world_regenerate(world)` | Ersetzt vor der Neuerzeugung der leeren Welt den Schnappschuss. Einstellungen bleiben gleich. Wie bei `world_snapshot` abfragen. | Wie bei `world_snapshot`. Ein zweites Rettungsjournal führt zu `conflict`. Scheitert das Zurücksetzen nach dem Speichern, bleibt der neue Schnappschuss erhalten. |
 | `world_rollback(world)` | Entlädt die Welt und stellt den Snapshot wieder her. | Wie oben. |
 | `world_delete(world)` | Entlädt die Welt und löscht sie samt Snapshot. Die Vorlage bleibt erhalten. | Wie oben. |
 
@@ -68,6 +69,7 @@ Jeder Aufruf reiht den Auftrag nur in die Warteschlange ein. Die Verarbeitung er
 | `structures` | Optional. `0b` deaktiviert Strukturen, `1b` aktiviert sie. |
 | `storage` | Optional. Entweder `anvil` (Standard) oder der Name eines vom Plugin registrierten [Speicherproviders](../../../../plugins/STORAGE.md). |
 | `source` | Optional, nur mit `anvil`. Name der Vorlage, die der Server kopiert, falls die Welt noch nicht existiert. |
+| `snapshot` | Ab API 1.188. Ältere Hosts ignorieren dieses Feld. Kopiert einen Snapshot in eine neue Anvil-Welt im selben Namensraum mit gleichen Einstellungen und ohne Anbieterbindung. `snapshot:"vault:arena"` |
 | `seamless` | Optional. Mit dem Byte 1 wechseln Spieler ohne Ladebildschirm in die Welt und wieder hinaus, sofern beide Welten denselben Dimensionstyp haben. Ihr Client erfährt nicht, dass es eine andere Welt ist, und erhält nur andere Chunks und Entitäten. Die Angabe wird nicht mit der Welt gespeichert, übergib sie daher jedes Mal. Ein Server, der sie noch nicht kennt, ignoriert sie, und die Spieler sehen den Ladebildschirm. |
 
 Lass `flat`, `biome` und `structures` bei `like` weg. Gib sonst bei jedem Öffnen dieselben Werte an.

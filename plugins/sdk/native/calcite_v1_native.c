@@ -4984,4 +4984,12 @@ int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t ou
     return t->world_template_list(t->host, ctx, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 618u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_regenerate) + sizeof(t->world_regenerate) || t->world_regenerate == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_regenerate(t->host, ctx, world);
+}
+
 #endif
