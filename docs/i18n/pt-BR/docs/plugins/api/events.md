@@ -2328,7 +2328,7 @@ Um jogador lança uma vara de pescar ou a recolhe, ou um peixe se aproxima, mord
 | `xp` | `i32` | sim | A experiência que uma captura dá. Não menos que 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura a vara. |
 
-## entity_shear
+## player_shear
 
 Um jogador está prestes a tosquiar uma criatura. Cancelar deixa a criatura e a tesoura como estão.
 
@@ -2476,7 +2476,7 @@ O laço de uma entidade está prestes a ser preso em algo, ou se solta. Cancelar
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que ele usa. Opcional. |
 | `why` | `str` | não | `tie`, ou `player`, `distance` ou `holder_gone` quando se solta. |
 
-## entity_tame
+## entity_tamed
 
 Um jogador domesticou uma criatura. Cancelar a mantém selvagem, como se não tivesse funcionado.
 
@@ -2722,7 +2722,7 @@ Uma poção arremessada quebrou, antes de fazer algo a alguém. Cancelar evita o
 | `cloud` | [`handle:entity`](README.md#handles) | não | A nuvem que uma poção prolongada deixa. Ela ainda não está no mundo, e um manipulador pode mudá-la. Opcional. |
 | `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
-## entity_breed
+## entity_birth
 
 Dois animais ou aldeões estão prestes a ter um filhote. Cancelar impede que ele nasça. `entity_coming` vem depois. Não é enviado para os que põem ovos ou desovam: tartarugas, sapos e farejadores.
 

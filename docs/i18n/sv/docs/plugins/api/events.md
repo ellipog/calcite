@@ -2328,7 +2328,7 @@ En spelare kastar ut ett fiskespö eller drar in det, eller en fisk kommer, napp
 | `xp` | `i32` | ja | Erfarenheten en fångst ger. Inte under 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller spöet. |
 
-## entity_shear
+## player_shear
 
 En spelare ska just klippa en mobb. Att avbryta låter mobben och saxen vara som de är.
 
@@ -2476,7 +2476,7 @@ En entitets koppel ska just knytas fast vid något, eller lossnar. Att avbryta h
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som används. Valfritt. |
 | `why` | `str` | nej | `tie`, eller när det lossnar `player`, `distance` eller `holder_gone`. |
 
-## entity_tame
+## entity_tamed
 
 En spelare har tämjt en mobb. Att avbryta låter den vara vild, som om det inte hade lyckats.
 
@@ -2722,7 +2722,7 @@ En kastad brygd gick sönder, innan den gör något med någon. Att avbryta hind
 | `cloud` | [`handle:entity`](README.md#handles) | nej | Molnet som en dröjande brygd lämnar. Det finns inte i världen än, och en hanterare kan ändra det. Valfritt. |
 | `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
 
-## entity_breed
+## entity_birth
 
 Två djur eller bybor ska just få en unge. Att avbryta hindrar att den föds. `entity_coming` kommer efteråt. Skickas inte för dem som lägger ägg eller rom: sköldpaddor, grodor och sniffare.
 

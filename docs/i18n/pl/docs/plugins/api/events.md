@@ -2328,7 +2328,7 @@ Gracz zarzuca wędkę lub ją zwija albo ryba podpływa, bierze lub ucieka. Anul
 | `xp` | `i32` | tak | Doświadczenie za zdobycz. Nie mniej niż 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka trzymająca wędkę. |
 
-## entity_shear
+## player_shear
 
 Gracz ma ostrzyc moba. Po anulowaniu mob i nożyce pozostają bez zmian.
 
@@ -2476,7 +2476,7 @@ Smycz bytu ma zostać do czegoś przywiązana albo się odczepia. Jeśli robi to
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka, której używa gracz. Opcjonalne. |
 | `why` | `str` | nie | `tie`, a przy odczepieniu `player`, `distance` lub `holder_gone`. |
 
-## entity_tame
+## entity_tamed
 
 Gracz oswoił moba. Po anulowaniu mob pozostaje dziki, jakby oswajanie się nie udało.
 
@@ -2722,7 +2722,7 @@ Rzucona mikstura się rozbiła, ale jeszcze na nikogo nie zadziałała. Po anulo
 | `cloud` | [`handle:entity`](README.md#handles) | nie | Chmura, którą zostawia trwała mikstura. Nie ma jej jeszcze w świecie, a funkcja obsługi może ją zmienić. Opcjonalne. |
 | `gone` | `nbt` | nie | Byty wymienione w zdarzeniu, których już nie ma, na przykład śnieżka, która trafiła w cel, lub TNT, które wybuchło. Lista złożonych tagów z uchwytami `entity` i `world` oraz z `body`, czyli zapisanymi danymi bytu z `id` i `UUID`. Opcjonalne. |
 
-## entity_breed
+## entity_birth
 
 Dwa zwierzęta lub dwoje osadników ma mieć potomstwo. Anulowanie zapobiega narodzinom. Następnie występuje `entity_coming`. Zdarzenie nie dotyczy zwierząt składających jaja lub skrzek, czyli żółwi, żab i niuchaczy.
 

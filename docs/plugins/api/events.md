@@ -2328,7 +2328,7 @@ A player casts a fishing rod or reels it in, or a fish comes, bites at their hoo
 | `xp` | `i32` | yes | The experience a catch gives. Not below 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the rod. |
 
-## entity_shear
+## player_shear
 
 A player is about to shear a mob. Cancelling leaves the mob and the shears as they are.
 
@@ -2476,7 +2476,7 @@ An entity's lead is about to be tied to something, or comes off. Cancelling prev
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand they use. Optional. |
 | `why` | `str` | no | `tie`, or as it comes off `player`, `distance` or `holder_gone`. |
 
-## entity_tame
+## entity_tamed
 
 A player tamed a mob. Cancelling leaves it wild, as if it hadn't worked.
 
@@ -2722,7 +2722,7 @@ A thrown potion broke, before it does anything to anybody. Cancelling keeps its 
 | `cloud` | [`handle:entity`](README.md#handles) | no | The cloud a lingering potion leaves. It isn't in the world yet, and a handler can change it. Optional. |
 | `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
-## entity_breed
+## entity_birth
 
 Two animals or villagers are about to have a baby. Cancelling keeps it from being born. `entity_coming` comes after. Not fired for those that lay eggs or spawn: turtles, frogs and sniffers.
 

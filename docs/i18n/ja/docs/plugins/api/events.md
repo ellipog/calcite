@@ -2328,7 +2328,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `xp` | `i32` | はい | 釣果で得られる経験値。0 未満にはできません。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 釣り竿を持つ手。 |
 
-## entity_shear
+## player_shear
 
 プレイヤーがモブの毛などを刈る直前です。キャンセルすると、モブもハサミもそのままです。
 
@@ -2476,7 +2476,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使う手。 省略できます。 |
 | `why` | `str` | いいえ | `tie`。外れるときは `player`、`distance`、`holder_gone` のいずれか。 |
 
-## entity_tame
+## entity_tamed
 
 プレイヤーがモブを手なずけました。キャンセルすると、失敗したときのように野生のままです。
 
@@ -2722,7 +2722,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `cloud` | [`handle:entity`](README.md#handles) | いいえ | 残留ポーションが残す雲。まだワールドにはありません。ハンドラーで変更できます。 省略できます。 |
 | `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
-## entity_breed
+## entity_birth
 
 2 匹の動物か 2 人の村人に子どもが生まれる直前です。キャンセルすると生まれません。`entity_coming` はこのあとに発火します。卵を産むカメ、カエル、スニッファーでは発火しません。
 

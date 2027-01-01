@@ -2328,7 +2328,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `xp` | `i32` | 是 | 钓获给予的经验。不小于 0。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 持钓鱼竿的手。 |
 
-## entity_shear
+## player_shear
 
 玩家即将对生物使用剪刀。取消会让生物和剪刀保持原样。
 
@@ -2476,7 +2476,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 玩家使用的手。 可选。 |
 | `why` | `str` | 否 | `tie`；脱落时为 `player`、`distance` 或 `holder_gone`。 |
 
-## entity_tame
+## entity_tamed
 
 玩家驯服了生物。取消会让它保持野生，就像没有成功一样。
 
@@ -2722,7 +2722,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `cloud` | [`handle:entity`](README.md#handles) | 否 | 滞留药水留下的云雾。它还不在世界里，处理程序可以更改它。 可选。 |
 | `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
-## entity_breed
+## entity_birth
 
 两只动物或两个村民即将生下幼崽。取消会让它不出生。`entity_coming` 随后触发。产卵的海龟、青蛙和嗅探兽不会触发。
 

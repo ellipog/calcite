@@ -2328,7 +2328,7 @@ Un jugador lanza una caña de pescar o la recoge, o un pez se acerca, pica o se 
 | `xp` | `i32` | sí | La experiencia que da una captura. No menos de 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que sostiene la caña. |
 
-## entity_shear
+## player_shear
 
 Un jugador está a punto de esquilar a una criatura. Cancelar deja a la criatura y las tijeras como están.
 
@@ -2476,7 +2476,7 @@ La correa de una entidad está a punto de atarse a algo, o se suelta. Cancelar l
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que usa. Opcional. |
 | `why` | `str` | no | `tie`, o `player`, `distance` o `holder_gone` cuando se suelta. |
 
-## entity_tame
+## entity_tamed
 
 Un jugador ha domado a una criatura. Cancelar la deja salvaje, como si no hubiera funcionado.
 
@@ -2722,7 +2722,7 @@ Una poción arrojada se rompió, antes de que le haga nada a nadie. Cancelar evi
 | `cloud` | [`handle:entity`](README.md#handles) | no | La nube que deja una poción persistente. Aún no está en el mundo, y un manejador puede cambiarla. Opcional. |
 | `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
-## entity_breed
+## entity_birth
 
 Dos animales o aldeanos están a punto de tener una cría. Cancelar impide que nazca. `entity_coming` llega después. No se envía para los que ponen huevos o desovan: tortugas, ranas y olfateadores.
 

@@ -2328,7 +2328,7 @@ En spiller kaster ut en fiskestang eller drar den inn, eller en fisk kommer, bit
 | `xp` | `i32` | ja | Erfaringen en fangst gir. Ikke under 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder stangen. |
 
-## entity_shear
+## player_shear
 
 En spiller skal til å klippe en mob. Avbryter du, blir moben og saksen som de er.
 
@@ -2476,7 +2476,7 @@ Båndet til en entitet skal til å festes til noe, eller løsner. Gjør en spill
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden de bruker. Valgfritt. |
 | `why` | `str` | nei | `tie`, eller når det løsner `player`, `distance` eller `holder_gone`. |
 
-## entity_tame
+## entity_tamed
 
 En spiller har temmet en mob. Avbryter du, er den fortsatt vill, som om det ikke hadde virket.
 
@@ -2722,7 +2722,7 @@ En kastet eliksir gikk i stykker, før den gjør noe med noen. Avbryter du, virk
 | `cloud` | [`handle:entity`](README.md#handles) | nei | Skyen en dvelende eliksir etterlater. Den er ikke i verdenen ennå, og en håndterer kan endre den. Valgfritt. |
 | `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
-## entity_breed
+## entity_birth
 
 To dyr eller landsbyboere skal til å få en unge. Avbryter du, blir den ikke født. `entity_coming` kommer etterpå. Sendes ikke for dem som legger egg eller gyter: skilpadder, frosker og snusere.
 

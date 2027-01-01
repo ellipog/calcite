@@ -2328,7 +2328,7 @@ Ein Spieler wirft eine Angel aus oder holt sie ein, oder ein Fisch kommt, beißt
 | `xp` | `i32` | ja | Die Erfahrung für einen Fang. Nicht unter 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die die Angel hält. |
 
-## entity_shear
+## player_shear
 
 Ein Spieler schert gleich einen Mob. Bei einem Abbruch bleiben Mob und Schere unverändert.
 
@@ -2476,7 +2476,7 @@ Die Leine einer Entität wird gleich an etwas befestigt oder löst sich. Tut das
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die der Spieler benutzt. Optional. |
 | `why` | `str` | nein | `tie` oder beim Lösen `player`, `distance` oder `holder_gone`. |
 
-## entity_tame
+## entity_tamed
 
 Ein Spieler hat einen Mob gezähmt. Bei einem Abbruch bleibt er wild, als hätte es nicht geklappt.
 
@@ -2722,7 +2722,7 @@ Ein geworfener Trank ist zerbrochen, hat aber noch nichts bewirkt. Bei einem Abb
 | `cloud` | [`handle:entity`](README.md#handles) | nein | Die Wolke, die ein Verweiltrank hinterlässt. Sie ist noch nicht in der Welt, und ein Handler kann sie ändern. Optional. |
 | `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
-## entity_breed
+## entity_birth
 
 Zwei Tiere oder Dorfbewohner bekommen gleich Nachwuchs. Ein Abbruch verhindert die Geburt. Danach folgt `entity_coming`. Bei Tieren, die Eier legen oder laichen, also Schildkröten, Fröschen und Schnüfflern, tritt das Ereignis nicht auf.
 
