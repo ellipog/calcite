@@ -602,6 +602,18 @@ Przyczyna teleportacji gracza poza odrodzeniem.
 | `dismount` | 5 | Zejście z tego, na czym jechali, tam, gdzie się wtedy znajdą. Wysyłane tylko, gdy działa wtyczka z `follows = "paper"`. |
 | `exit_bed` | 6 | Wstanie z łóżka, tam, gdzie wtedy staną. Wysyłane tylko, gdy działa wtyczka z `follows = "paper"`. |
 
+### GameModeCause
+
+Dlaczego tryb gry gracza ma się zmienić.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `command` | 0 | Polecenie, na przykład `/gamemode`. |
+| `client` | 1 | Własny przełącznik trybu gry gracza. |
+| `plugin` | 2 | Wywołanie `player_set_game_mode` przez wtyczkę. |
+| `forced` | 3 | Serwer ustawia wszystkim domyślny tryb gry. |
+| `death` | 4 | Odrodzenie jako obserwator w świecie hardcore. |
+
 ### Adoption
 
 Sposób, w jaki serwer zachował sesję gracza podczas restartu na gorąco.

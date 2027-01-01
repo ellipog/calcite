@@ -2102,6 +2102,94 @@ Resultado do arremesso solicitado. Requer `world_write`. Só a instância do plu
 | `entity` | [`handle:entity`](README.md#handles) | não | A nova entidade de item, apenas em caso de sucesso. Opcional. |
 | `reason` | `str` | não | `dropped` em caso de sucesso, `denied` se o arremesso foi recusado ou `changed` se as condições iniciais deixaram de valer. `vanished` se um manipulador de `item_drop` definiu `spawns` como false: a pilha saiu do inventário e nenhum item apareceu. |
 
+## player_bed_enter
+
+Um jogador está prestes a dormir em uma cama, depois de passar por todas as verificações. O ponto de renascimento dele já está definido. Cancelar o mantém acordado e não mostra nenhuma mensagem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 124 | 1.180 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da cama. |
+| `pos` | `block_pos` | não | A cabeceira da cama. |
+
+## player_bed_leave
+
+Um jogador saiu da cama de manhã, pelo botão, por um golpe ou por um teletransporte. Se ele sair do servidor dormindo, só `player_quit` dispara. Se uma chamada ao vivo de um plugin o acordar, nada dispara.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 125 | 1.180 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da cama. |
+| `pos` | `block_pos` | não | A cabeceira da cama. Uma cama de palha já sumiu nesse momento. |
+
+## player_game_mode_change
+
+O modo de jogo de um jogador está prestes a mudar para outro. Cancelar mantém o atual. Uma mudança feita por um handler deste evento não o dispara de novo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 126 | 1.180 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `old` | [`enum:GameMode`](types.md#gamemode) | não | O modo em que ele está. |
+| `new` | [`enum:GameMode`](types.md#gamemode) | não | O modo em que ele ficaria. |
+| `cause` | [`enum:GameModeCause`](types.md#gamemodecause) | não | Por que muda. Versões posteriores podem adicionar outros motivos. |
+
+## player_sign_change
+
+Um jogador terminou de escrever em uma placa que pode editar. Cancelar deixa a placa como estava, e ele precisa abri-la de novo para escrever.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 127 | 1.180 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da placa. |
+| `pos` | `block_pos` | não | A posição do bloco da placa. |
+| `front` | `bool` | não | Verdadeiro para a frente da placa e falso para o verso. |
+| `lines` | `list:str` | sim | As quatro linhas como texto simples, antes do filtro de texto. Uma lista definida aqui precisa ter quatro, cada uma com no máximo 384 unidades UTF-16 e sem caracteres de controle nem `§`. Uma linha alterada não é filtrada. |
+
+## player_book_edit
+
+Um jogador salva ou assina um livro e pena que está segurando. Cancelar deixa o livro como estava e mostra isso a ele. O que um handler faz no inventário acontece depois que o livro é salvo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 128 | 1.180 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `slot` | `i32` | não | O slot do inventário em que o livro está, de 0 a 8 ou 40 para a mão secundária. |
+| `pages` | `list:str` | sim | As páginas como texto simples, antes do filtro de texto. No máximo 100, cada uma com no máximo 1024 unidades UTF-16. Uma página alterada não é filtrada. |
+| `title` | `str` | sim | O título, só quando ele assina. Pode ser trocado por outro de 1 a 32 unidades UTF-16, mas não adicionado nem omitido. Opcional. |
+
+## player_custom_click
+
+O cliente de um jogador enviou uma ação de clique personalizada, de um evento de clique `custom` em um texto ou de um botão de diálogo. Um cliente pode enviar qualquer ID e conteúdo a qualquer momento, então verifique os dois. Botões de um `dialog` de `virtual_create` não o disparam, pois a resposta vai para o handler dele.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 129 | 1.180 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `action` | `str` | não | O ID da ação, como `shop:buy`. |
+| `payload` | `nbt` | não | O que veio com ela. Pode ser qualquer tag NBT, não só um compound. Opcional. |
+
 ## entity_change_block
 
 Uma entidade está prestes a mudar um bloco: um enderman pega ou deixa um, um bloco em queda se assenta, uma ovelha pasta, um zumbi quebra uma porta, uma criatura ou um jogador pisoteia terra arada, um jogador come um pedaço de bolo, põe uma vela nele, enche uma composteira, trabalha um bloco com enxada, pá ou machado, encera cobre, põe um olho de ender em uma moldura, derrama água na terra, escova areia ou cascalho suspeito, colhe bagas brilhantes, ilumina minério de redstone, derrete neve fofa ou inclina uma gotejafolha grande, uma flecha em chamas acende TNT, uma garrafa de água arremessada apaga um fogo, um devastador ou um wither quebra o que está no caminho, ou um barco uma vitória-régia. Cancelar mantém o bloco. Um bloco em queda recusado some e não solta nada.

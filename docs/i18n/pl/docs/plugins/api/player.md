@@ -176,7 +176,7 @@ Wynik: [`enum:GameMode`](types.md#gamemode). Tryb gry.
 
 ## player_set_game_mode
 
-Zmienia tryb gry gracza tak jak `/gamemode`.
+Zmienia tryb gry gracza tak jak `/gamemode`. Od API 1.180 funkcja obsługująca `player_game_mode_change` może temu zapobiec.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

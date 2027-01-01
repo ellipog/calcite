@@ -176,7 +176,7 @@ Result: [`enum:GameMode`](types.md#gamemode). The game mode.
 
 ## player_set_game_mode
 
-Changes a player's game mode, as `/gamemode` does.
+Changes a player's game mode, as `/gamemode` does. Since API 1.180 a handler of `player_game_mode_change` can prevent it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

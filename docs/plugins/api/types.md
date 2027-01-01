@@ -602,6 +602,18 @@ Why a player is being teleported outside respawn.
 | `dismount` | 5 | Getting off what they rode, to where that leaves them. Only sent while a plugin with `follows = "paper"` runs. |
 | `exit_bed` | 6 | Getting out of a bed, to where they stand then. Only sent while a plugin with `follows = "paper"` runs. |
 
+### GameModeCause
+
+Why a player's game mode is about to change.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `command` | 0 | A command, such as `/gamemode`. |
+| `client` | 1 | The player's own game mode switcher. |
+| `plugin` | 2 | A plugin's `player_set_game_mode`. |
+| `forced` | 3 | The server puts everyone in the default game mode. |
+| `death` | 4 | Respawning in a hardcore world, as a spectator. |
+
 ### Adoption
 
 How a hot restart carried a player over.

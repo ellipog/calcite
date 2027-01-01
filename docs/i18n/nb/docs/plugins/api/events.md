@@ -2102,6 +2102,94 @@ Resultatet av kastet som ble lagt i kø. Krever `world_write`. Bare plugininstan
 | `entity` | [`handle:entity`](README.md#handles) | nei | Den nye gjenstandsentiteten, bare hvis kastet lyktes. Valgfritt. |
 | `reason` | `str` | nei | `dropped` hvis kastet lyktes, `denied` hvis det ble avvist, eller `changed` hvis forutsetningene ikke lenger var oppfylt. `vanished` hvis en behandler av `item_drop` satte `spawns` til false: Stabelen er borte fra inventaret, og ingen gjenstand dukket opp. |
 
+## player_bed_enter
+
+En spiller er i ferd med å sovne i en seng, etter at alle sjekker er bestått. Spawnpunktet er allerede satt. Avbryter du, forblir spilleren våken og får ingen melding.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 124 | 1.180 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen sengen står i. |
+| `pos` | `block_pos` | nei | Hodeenden av sengen. |
+
+## player_bed_leave
+
+En spiller har stått opp av sengen om morgenen, med knappen, på grunn av et treff eller en teleportering. Forlater spilleren serveren i søvne, utløses bare `player_quit`. Vekkes spilleren av et live-kall fra en plugin, utløses ingenting.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 125 | 1.180 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen sengen står i. |
+| `pos` | `block_pos` | nei | Hodeenden av sengen. En halmseng er allerede borte. |
+
+## player_game_mode_change
+
+Spillmodusen til en spiller er i ferd med å endres til en annen. Avbryter du, beholder spilleren den gamle. En endring gjort av en handler for denne hendelsen utløser den ikke på nytt.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 126 | 1.180 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `old` | [`enum:GameMode`](types.md#gamemode) | nei | Modusen spilleren er i. |
+| `new` | [`enum:GameMode`](types.md#gamemode) | nei | Modusen spilleren skal over i. |
+| `cause` | [`enum:GameModeCause`](types.md#gamemodecause) | nei | Hvorfor den endres. Senere versjoner kan legge til flere. |
+
+## player_sign_change
+
+En spiller er ferdig med å skrive på et skilt de kan redigere. Avbryter du, blir skiltet som før, og spilleren må åpne det på nytt for å skrive.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 127 | 1.180 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen skiltet står i. |
+| `pos` | `block_pos` | nei | Blokkposisjonen til skiltet. |
+| `front` | `bool` | nei | Sann for forsiden av skiltet og usann for baksiden. |
+| `lines` | `list:str` | ja | De fire linjene som ren tekst, før tekstfilteret. En liste som settes her, må ha fire linjer, hver på høyst 384 UTF-16-enheter og uten kontrolltegn eller `§`. En endret linje filtreres ikke. |
+
+## player_book_edit
+
+En spiller lagrer eller signerer en bok og fjærpenn de holder. Avbryter du, blir boken som før, og spilleren ser det. Det en handler endrer i inventaret, skjer etter at boken er lagret.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 128 | 1.180 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `slot` | `i32` | nei | Inventarplassen boken ligger i, 0 til 8 eller 40 for sekundærhånden. |
+| `pages` | `list:str` | ja | Sidene som ren tekst, før tekstfilteret. Høyst 100, hver på høyst 1024 UTF-16-enheter. En endret side filtreres ikke. |
+| `title` | `str` | ja | Tittelen, bare ved signering. Den kan endres til en annen på 1 til 32 UTF-16-enheter, men ikke legges til eller utelates. Valgfritt. |
+
+## player_custom_click
+
+Klienten til en spiller sendte en egendefinert klikkhandling, fra en `custom`-klikkhendelse i en tekst eller en dialogknapp. En klient kan når som helst sende hvilken som helst ID og hvilket som helst innhold, så kontroller begge. Knapper i en `dialog` fra `virtual_create` utløser den ikke, for svaret går til dialogens egen handler.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 129 | 1.180 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `action` | `str` | nei | ID-en til handlingen, for eksempel `shop:buy`. |
+| `payload` | `nbt` | nei | Det som fulgte med. Det kan være en hvilken som helst NBT-tagg, ikke bare en compound. Valgfritt. |
+
 ## entity_change_block
 
 En entitet skal til å endre en blokk: en enderman tar eller setter ned en, en fallende blokk lander, en sau gresser, en zombie bryter ned en dør, en mob eller en spiller tråkker ned åkerjord, en spiller spiser av en kake, setter et lys på en, fyller en kompostbinge, bearbeider en blokk med hakke, spade eller øks, vokser kobber, setter et enderøye i en ramme, heller vann på jord, børster mistenkelig sand eller grus, plukker glødebær, får redstonemalm til å lyse, smelter puddersnø eller vipper et stort dryppblad, en brennende pil tenner TNT, en kastet vannflaske slukker en ild, en ravager eller en wither knuser det som står i veien, eller en båt en vannlilje. Avbryter du, blir blokken som den er. En fallende blokk som nektes, blir borte og slipper ingenting.

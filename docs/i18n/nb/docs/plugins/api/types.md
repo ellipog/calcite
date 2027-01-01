@@ -602,6 +602,18 @@ Hvorfor spilleren teleporteres utenom respawn.
 | `dismount` | 5 | Spilleren gikk av det de red på, dit de da havner. Sendes bare mens en plugin med `follows = "paper"` kjører. |
 | `exit_bed` | 6 | Spilleren sto opp av en seng, dit de da står. Sendes bare mens en plugin med `follows = "paper"` kjører. |
 
+### GameModeCause
+
+Hvorfor spillmodusen til en spiller skal endres.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `command` | 0 | En kommando, for eksempel `/gamemode`. |
+| `client` | 1 | Spillerens egen spillmodusvelger. |
+| `plugin` | 2 | `player_set_game_mode` fra en plugin. |
+| `forced` | 3 | Serveren setter alle i standard spillmodus. |
+| `death` | 4 | Respawn som tilskuer i en hardcore-verden. |
+
 ### Adoption
 
 Hvordan en spiller ble overført ved hot restart.

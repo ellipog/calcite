@@ -483,6 +483,11 @@ extern "C" {
 #define CALCITE_V1_TELEPORT_CAUSE_CHORUS_FRUIT 4u
 #define CALCITE_V1_TELEPORT_CAUSE_DISMOUNT 5u
 #define CALCITE_V1_TELEPORT_CAUSE_EXIT_BED 6u
+#define CALCITE_V1_GAME_MODE_CAUSE_COMMAND 0u
+#define CALCITE_V1_GAME_MODE_CAUSE_CLIENT 1u
+#define CALCITE_V1_GAME_MODE_CAUSE_PLUGIN 2u
+#define CALCITE_V1_GAME_MODE_CAUSE_FORCED 3u
+#define CALCITE_V1_GAME_MODE_CAUSE_DEATH 4u
 #define CALCITE_V1_ADOPTION_KEPT 0u
 #define CALCITE_V1_ADOPTION_RECONFIGURED 1u
 #define CALCITE_V1_ADOPTION_TRANSFERRED 2u
@@ -987,6 +992,12 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_PROFILE_RESULT 121u
 #define CALCITE_V1_EVENT_PORTAL_EXIT 122u
 #define CALCITE_V1_EVENT_PLAYER_DROP_RESULT 123u
+#define CALCITE_V1_EVENT_PLAYER_BED_ENTER 124u
+#define CALCITE_V1_EVENT_PLAYER_BED_LEAVE 125u
+#define CALCITE_V1_EVENT_PLAYER_GAME_MODE_CHANGE 126u
+#define CALCITE_V1_EVENT_PLAYER_SIGN_CHANGE 127u
+#define CALCITE_V1_EVENT_PLAYER_BOOK_EDIT 128u
+#define CALCITE_V1_EVENT_PLAYER_CUSTOM_CLICK 129u
 #define CALCITE_V1_EVENT_ENTITY_CHANGE_BLOCK 501u
 #define CALCITE_V1_EVENT_ENTITY_SHOOT 502u
 #define CALCITE_V1_EVENT_PLAYER_TOGGLE 503u
@@ -3564,7 +3575,9 @@ CALCITE_V1_IMPORT("player_location") int32_t calcite_v1_player_location(uint64_t
 CALCITE_V1_IMPORT("player_teleport") int32_t calcite_v1_player_teleport(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len);
 /* A player's game mode. (ID 33) */
 CALCITE_V1_IMPORT("player_game_mode") int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out);
-/* Changes a player's game mode, as `/gamemode` does. (ID 34) */
+/* Changes a player's game mode, as `/gamemode` does. Since API 1.180 a handler of
+ * `player_game_mode_change` can prevent it. (ID 34)
+ */
 CALCITE_V1_IMPORT("player_set_game_mode") int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t mode);
 /* Disconnects a player with a reason, as `/kick` does. The disconnect is queued: once the handler
  * or callback that made the call returns, `player_kick` fires as it does for `/kick`, and a cancel

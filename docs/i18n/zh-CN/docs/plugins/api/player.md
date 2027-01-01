@@ -176,7 +176,7 @@ int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out
 
 ## player_set_game_mode
 
-像 `/gamemode` 一样更改玩家的游戏模式。
+像 `/gamemode` 一样更改玩家的游戏模式。自 API 1.180 起，`player_game_mode_change` 的处理函数可以阻止更改。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

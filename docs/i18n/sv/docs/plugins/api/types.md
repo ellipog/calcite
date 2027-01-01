@@ -602,6 +602,18 @@ Varför en spelare teleporteras utanför återuppståndelse.
 | `dismount` | 5 | Kliver av det de red på, dit de då hamnar. Skickas bara medan ett plugin med `follows = "paper"` körs. |
 | `exit_bed` | 6 | Kliver ur en säng, dit de då står. Skickas bara medan ett plugin med `follows = "paper"` körs. |
 
+### GameModeCause
+
+Varför en spelares spelläge ska ändras.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `command` | 0 | Ett kommando, till exempel `/gamemode`. |
+| `client` | 1 | Spelarens egen spellägesväljare. |
+| `plugin` | 2 | Ett plugins `player_set_game_mode`. |
+| `forced` | 3 | Servern sätter alla i standardspelläget. |
+| `death` | 4 | Återuppståndelse som åskådare i en hardcore-värld. |
+
 ### Adoption
 
 Hur en hot restart förde över en spelare.

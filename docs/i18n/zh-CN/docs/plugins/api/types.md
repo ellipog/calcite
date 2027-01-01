@@ -602,6 +602,18 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `dismount` | 5 | 从所骑乘的对象上下来，到达落脚的位置。仅在有 `follows = "paper"` 的插件运行时发送。 |
 | `exit_bed` | 6 | 从床上起来，到达站立的位置。仅在有 `follows = "paper"` 的插件运行时发送。 |
 
+### GameModeCause
+
+玩家的游戏模式即将改变的原因。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `command` | 0 | 命令，例如 `/gamemode`。 |
+| `client` | 1 | 玩家自己的游戏模式切换菜单。 |
+| `plugin` | 2 | 插件的 `player_set_game_mode`。 |
+| `forced` | 3 | 服务器将所有人设为默认游戏模式。 |
+| `death` | 4 | 在极限模式世界中以旁观者身份重生。 |
+
 ### Adoption
 
 热重启如何接续玩家。

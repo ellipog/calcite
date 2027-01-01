@@ -2102,6 +2102,94 @@ Das Ergebnis des vorgemerkten Wurfs. Erfordert `world_write`. Nur die anfragende
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die neue Gegenstandsentität, nur bei Erfolg. Optional. |
 | `reason` | `str` | nein | `dropped` bei Erfolg, `denied` bei Ablehnung oder `changed`, wenn die Voraussetzungen nicht mehr erfüllt sind. `vanished`, wenn ein Handler von `item_drop` `spawns` auf false gesetzt hat: Der Stapel ist aus dem Inventar verschwunden, und kein Gegenstand ist erschienen. |
 
+## player_bed_enter
+
+Ein Spieler schläft gleich in einem Bett ein, alle Prüfungen sind bestanden. Sein Spawnpunkt ist bereits gesetzt. Bei einem Abbruch bleibt er wach und erhält keine Meldung.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 124 | 1.180 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Betts. |
+| `pos` | `block_pos` | nein | Das Kopfende des Betts. |
+
+## player_bed_leave
+
+Ein Spieler ist aus dem Bett aufgestanden, am Morgen, über die Schaltfläche, durch einen Treffer oder eine Teleportation. Verlässt er den Server im Schlaf, wird nur `player_quit` ausgelöst. Weckt ihn der Live-Aufruf eines Plugins, wird nichts ausgelöst.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 125 | 1.180 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Betts. |
+| `pos` | `block_pos` | nein | Das Kopfende des Betts. Ein Strohbett ist dann schon verschwunden. |
+
+## player_game_mode_change
+
+Der Spielmodus eines Spielers wechselt gleich zu einem anderen. Bei einem Abbruch behält er den bisherigen. Eine Änderung durch einen Handler dieses Ereignisses löst es nicht erneut aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 126 | 1.180 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `old` | [`enum:GameMode`](types.md#gamemode) | nein | Der bisherige Modus. |
+| `new` | [`enum:GameMode`](types.md#gamemode) | nein | Der neue Modus. |
+| `cause` | [`enum:GameModeCause`](types.md#gamemodecause) | nein | Der Grund für die Änderung. Spätere Versionen können weitere ergänzen. |
+
+## player_sign_change
+
+Ein Spieler hat ein Schild fertig beschriftet, das er bearbeiten darf. Bei einem Abbruch bleibt das Schild, wie es war, und er muss es zum Schreiben erneut öffnen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 127 | 1.180 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Schilds. |
+| `pos` | `block_pos` | nein | Die Blockposition des Schilds. |
+| `front` | `bool` | nein | Wahr für die Vorderseite des Schilds, falsch für die Rückseite. |
+| `lines` | `list:str` | ja | Die vier Zeilen als reiner Text, vor dem Textfilter. Eine hier gesetzte Liste muss vier Zeilen haben, jede mit höchstens 384 UTF-16-Einheiten und ohne Steuerzeichen oder `§`. Eine geänderte Zeile wird nicht gefiltert. |
+
+## player_book_edit
+
+Ein Spieler speichert oder signiert ein Buch mit Feder, das er hält. Bei einem Abbruch bleibt das Buch, wie es war, und das sieht er auch. Was ein Handler am Inventar ändert, geschieht nach dem Speichern des Buchs.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 128 | 1.180 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `slot` | `i32` | nein | Der Inventarslot des Buchs, 0 bis 8 oder 40 für die Nebenhand. |
+| `pages` | `list:str` | ja | Die Seiten als reiner Text, vor dem Textfilter. Höchstens 100, jede mit höchstens 1024 UTF-16-Einheiten. Eine geänderte Seite wird nicht gefiltert. |
+| `title` | `str` | ja | Der Titel, nur beim Signieren. Er lässt sich durch einen anderen mit 1 bis 32 UTF-16-Einheiten ersetzen, aber nicht hinzufügen oder weglassen. Optional. |
+
+## player_custom_click
+
+Der Client eines Spielers hat eine benutzerdefinierte Klickaktion gesendet, aus einem `custom`-Klickereignis in einem Text oder einer Dialogschaltfläche. Ein Client kann jederzeit jede ID und jeden Inhalt senden, prüfe daher beides. Schaltflächen eines `dialog` aus `virtual_create` lösen es nicht aus, denn die Antwort geht an dessen eigenen Handler.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 129 | 1.180 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `action` | `str` | nein | Die ID der Aktion, etwa `shop:buy`. |
+| `payload` | `nbt` | nein | Was mitgesendet wurde. Es kann jedes NBT-Tag sein, nicht nur ein Compound. Optional. |
+
 ## entity_change_block
 
 Eine Entität ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, ein fallender Block landet, ein Schaf grast, ein Zombie bricht eine Tür auf, ein Mob oder ein Spieler zertrampelt Ackerboden, ein Spieler isst von einem Kuchen, steckt eine Kerze darauf, füllt einen Komposter, bearbeitet einen Block mit Hacke, Schaufel oder Axt, wachst Kupfer, setzt ein Enderauge in einen Rahmen, gießt Wasser auf Erde, bürstet seltsamen Sand oder Kies, pflückt Leuchtbeeren, bringt Redstone-Erz zum Leuchten, schmilzt Pulverschnee oder neigt ein großes Tropfblatt, ein brennender Pfeil zündet TNT, eine geworfene Wasserflasche löscht ein Feuer, ein Verwüster oder Wither zerstört, was im Weg ist, oder ein Boot ein Seerosenblatt. Bei einem Abbruch bleibt der Block. Ein abgelehnter fallender Block verschwindet und lässt nichts fallen.
