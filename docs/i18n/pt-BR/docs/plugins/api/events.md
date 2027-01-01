@@ -3311,7 +3311,7 @@ Um bloco está prestes a se espalhar para outro lugar, como fazem o fogo, a gram
 | `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
 | `from` | `block_pos` | não | O bloco de onde vem, se houver. Opcional. |
 
-## block_form
+## block_formed
 
 Um bloco está prestes a se formar: neve e gelo no frio, pedra onde lava e água se encontram, concreto, cobre mais velho, e o que um golem de neve ou passos gelados deixam.
 

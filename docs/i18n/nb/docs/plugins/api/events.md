@@ -3311,7 +3311,7 @@ En blokk er i ferd med å spre seg til et annet sted, slik ild, gress og sopp gj
 | `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
 | `from` | `block_pos` | nei | Blokken det kommer fra, hvis det er noen. Valgfritt. |
 
-## block_form
+## block_formed
 
 En blokk er i ferd med å dannes: snø og is i kulden, stein der lava og vann møtes, betong, eldre kobber, og det en snøgolem eller frostvandrer etterlater.
 

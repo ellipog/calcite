@@ -3311,7 +3311,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
 | `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
 
-## block_form
+## block_formed
 
 ブロックができようとしています。寒さによる雪や氷、溶岩と水が出会ってできる石、コンクリート、古びた銅、スノーゴーレムや氷渡りが残すものです。
 

@@ -3311,7 +3311,7 @@ Ett block är på väg att sprida sig till en annan plats, som eld, gräs och sv
 | `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
 | `from` | `block_pos` | nej | Blocket det kommer från, om det finns något. Valfritt. |
 
-## block_form
+## block_formed
 
 Ett block är på väg att bildas: snö och is i kylan, sten där lava och vatten möts, betong, äldre koppar, och det en snögolem eller frostvandrare lämnar.
 

@@ -3311,7 +3311,7 @@ A block is about to spread to another place, as fire, grass and mushrooms do.
 | `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
 | `from` | `block_pos` | no | The block it comes from, if any. Optional. |
 
-## block_form
+## block_formed
 
 A block is about to form: snow and ice in the cold, stone where lava and water meet, concrete, older copper, and what a snow golem or frost walker leaves.
 

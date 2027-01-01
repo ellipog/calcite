@@ -3311,7 +3311,7 @@ Un bloque está a punto de extenderse a otro lugar, como hacen el fuego, la hier
 | `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
 | `from` | `block_pos` | no | El bloque del que viene, si lo hay. Opcional. |
 
-## block_form
+## block_formed
 
 Un bloque está a punto de formarse: nieve y hielo con el frío, piedra donde se juntan lava y agua, hormigón, cobre más viejo, y lo que dejan un gólem de nieve o el paso helado.
 

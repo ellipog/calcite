@@ -3311,7 +3311,7 @@ Ein Block breitet sich gleich an eine andere Stelle aus, wie Feuer, Gras und Pil
 | `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
 | `from` | `block_pos` | nein | Der Block, von dem es ausgeht, falls es einen gibt. Optional. |
 
-## block_form
+## block_formed
 
 Ein Block entsteht gleich: Schnee und Eis bei Kälte, Stein, wo Lava und Wasser aufeinandertreffen, Beton, oxidierendes Kupfer und was ein Schneegolem oder Eisläufer hinterlässt.
 

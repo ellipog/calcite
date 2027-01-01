@@ -3311,7 +3311,7 @@ Blok ma się rozprzestrzenić w inne miejsce, tak jak ogień, trawa i grzyby.
 | `actor` | `nbt` | nie | Kto za tym stoi, jako złożony tag z `uuid` w postaci czterech wartości int. Opcjonalne. |
 | `from` | `block_pos` | nie | Blok, od którego to pochodzi, jeśli taki jest. Opcjonalne. |
 
-## block_form
+## block_formed
 
 Ma powstać blok: śnieg i lód na mrozie, kamień w miejscu zetknięcia lawy z wodą, beton, starzejąca się miedź oraz to, co zostawia śnieżny golem lub zaklęcie Mroźny piechur.
 
