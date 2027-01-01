@@ -1,4 +1,4 @@
-/// A native plugin's ordinary calls are lent the loader's own bindings, not a copy (CAL-2141). What
+/// A plugin's ordinary calls are lent the loader's own bindings, not a copy (CAL-2141, CAL-4187). What
 /// a call does to them goes no further than it did with a copy: where it fails, panics or is stopped,
 /// neither the game mode it set nor the entity IDs it drew are there for the next call, and where it
 /// ends well, both are. The bindings themselves are back after each, and no call leaves another
@@ -9,8 +9,8 @@ module test.plugin_lent_calls
 
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{ABI_MINOR, AbiHandle, CALL_KIND_TASK, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, SCOPE_LIVE, SCOPE_REGION}
-import plugin.host.{EntityDraws, OnlinePlayer, PlayerItems}
+import plugin.abi_v1.{ABI_MINOR, AbiHandle, CALL_KIND_TASK, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, SCOPE_LIVE, SCOPE_REGION}
+import plugin.host.{Bindings, EntityDraws, HostBox, OnlinePlayer, PlayerItems}
 import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost}
 import plugin.registries.{PluginRegistries}
@@ -20,6 +20,7 @@ import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import std.env.{variable}
 import std.fs.{remove_dir_all, temp_dir}
+import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.plugin_fixture.{build_plugin, plugin_host, run_child}
 
 const CLERK: str = #"
@@ -103,8 +104,9 @@ fn stone(marked: bool) -> Tag {
     return parse("\{id:'minecraft:stone',count:1{mark}\}")!
 }
 
-// Set in the child that makes the calls.
+// Set in the children that make the calls, of native plugins and of a WASM one.
 const CHILD: str = "CALCITE_LENT_CALLS"
+const CHILD_WASM: str = "CALCITE_LENT_CALLS_WASM"
 
 // The ID the next entity gets.
 fn next_id(host: PluginHost) -> i32 {
@@ -134,9 +136,14 @@ fn ask(host: mut PluginHost, target: u64, id: str = "clerk", scope: u32 = SCOPE_
 
 pub fn main() {
     if let dir = variable(CHILD) {
-        calls(dir)
+        calls(dir, false)
         return
     }
+    if let dir = variable(CHILD_WASM) {
+        calls(dir, true)
+        return
+    }
+    puts_by()
     let dir = temp_dir()!
     if not build_plugin(dir.copy(), "clerk", String(CLERK), "\"world_write\", \"player_admin\"", api: "1.50", interrupt: true) {
         println("lent call checks skipped: no calx to build a plugin with")
@@ -146,11 +153,35 @@ pub fn main() {
     }
     _ = build_plugin(dir.copy(), "keeper", String(KEEPER), "\"live\"", api: "1.50", interrupt: true)
     run_child("plugin_lent_calls", CHILD, dir)
+    if has_wasm_ld() {
+        let guests = temp_dir()!
+        assert(build_plugin(guests.copy(), "clerk", String(CLERK), "\"world_write\", \"player_admin\"", true, "1.50"), "the WASM clerk")
+        run_child("plugin_lent_calls", CHILD_WASM, guests)
+    } else { println("no wasm-ld, so the calls of a WASM plugin are left out") }
     println("ok")
 }
 
-fn calls(dir: String) {
-    var host = plugin_host(dir.copy(), ["clerk", "keeper"], fault_limit: 100)
+// The bindings come back from each call they're lent to, and nothing of a call that had a copy in between
+// is in what the host swaps in for them.
+fn puts_by() {
+    var host = HostBox.new(String("demo"), 0, FEATURES_ALL)
+    var ours = Bindings.empty(none)
+    let empty = ours.region
+    ours.region = empty + 3
+    for round in 0..3 {
+        _ = host.lend(mut ours, 0)
+        assert(ours.region == empty, "round {round} swapped in region {ours.region}")
+        host.end_lent(mut ours)
+        assert(ours.region == empty + 3, "round {round} gave back region {ours.region}")
+        for _ in 0..round {
+            _ = host.attach(ours)
+            host.end()
+        }
+    }
+}
+
+fn calls(dir: String, wasm: bool) {
+    var host = plugin_host(dir.copy(), ["clerk", "keeper"], fault_limit: 100, wasm: wasm)
     let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
     let info = PlayerInfo { player: AbiHandle.make(HANDLE_PLAYER, 1, 1).raw, world: world, x: 1.5, y: 64.0, z: 1.5 }
     host.bindings.online = some(Shared([OnlinePlayer { region: 3, info: info.copy(), name: "Alex" }]))
@@ -165,7 +196,7 @@ fn calls(dir: String) {
     host.bindings.region_world = world
     host.bindings.draws = some(EntityDraws { ids: IdBlock.alone(100), seeds: Seeds { base: some(77) }, now: 0, peaceful: false })
     let first = next_id(host)
-    for (target, why) in [(2u64, "returned -3"), (3, "dropped the file"), (4, "ran past its"), (2, "returned -3")] {
+    for (target, why) in [(2u64, "returned -3"), (3, "dropped the file"), (4, if wasm { "ran " } else { "ran past its" }), (2, "returned -3")] {
         let (told, wrong) = ask(mut host, target)
         assert(told == "mode 0", "call {target} found {told}")
         assert(wrong.contains(why), "call {target}: {wrong}")
@@ -176,6 +207,11 @@ fn calls(dir: String) {
     assert(next_id(host) == first + 1, "its pig has the ID it drew")
     let (after, _) = ask(mut host, 0)
     assert(after == "mode 1", "the call after it found {after}")
+    // Only a native plugin can have a live instance.
+    if wasm {
+        host.shutdown()
+        return
+    }
     for (target, want) in [(0u64, "call 1"), (0, "call 2"), (3, "call 3"), (0, "call 1")] {
         let (count, failed) = ask(mut host, target, id: "keeper")
         assert(count == want and failed.is_empty() == (target != 3), "the live plugin's task {target} told {count}, not {want}: {failed}")
