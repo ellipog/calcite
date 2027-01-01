@@ -274,6 +274,8 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 
 `features` 中的调用所放置的内容会在调用结束后按请求顺序生效，因此同一次调用无法读回它们。写入整个区块段会丢弃此前在其中设置的方块。
 
+区块的一个阶段所能放置的 256 个地物和模板由所有插件共用。如果包装层在 `provider_call_next` 之前放置了一些，而内层插件放置的数量超过剩余额度，该调用会返回 `budget_exceeded`，内层的结果也会丢失。请先调用，再放置。
+
 `worldgen_sections_read()` 和 `worldgen_sections_write(bytes)` 一次传输整个阶段的区块段。缓冲区包含从下到上排列的恰好 `height / 16` 条小端序 `ChunkSection` 记录。使用 `ChunkSection.decode_all` 和 `ChunkSection.encode_all` 转换。读取包括待提交的写入；批量写入被拒绝时不会替换任何待提交的区块段。`bytes` 不是 `height / 16` 条记录，或某条记录的 `reserved` 不为 0 时返回 `bad_layout`；方块状态 ID 或生物群系 ID 未知时返回 `bad_argument`；在 `initial_mobs` 中返回 `wrong_phase`。
 
 调用成功后才应用区块段、高度图和实体的更改。

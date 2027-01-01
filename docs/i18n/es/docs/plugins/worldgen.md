@@ -274,6 +274,8 @@ Estas responden por el generador propio de vanilla en la dimensión, en cualquie
 
 Lo que una llamada coloca en `features` se aplica cuando termina, en el orden en que lo pidió, así que la misma llamada no puede volver a leerlo. Escribir una sección entera descarta los bloques puestos antes en ella.
 
+Todos los plugins comparten los 256 elementos y plantillas de una etapa de un chunk. Si un wrap coloca algunos antes de `provider_call_next` y los plugins de dentro colocan más de los que quedan, esa llamada devuelve `budget_exceeded` y su resultado se pierde. Haz primero la llamada y coloca después.
+
 `worldgen_sections_read()` y `worldgen_sections_write(bytes)` transfieren una etapa entera. El búfer contiene exactamente `height / 16` registros `ChunkSection` consecutivos en orden little-endian, de abajo arriba. Usa `ChunkSection.decode_all` y `ChunkSection.encode_all` para convertirlo. La lectura incluye las escrituras pendientes; una escritura en bloque rechazada no sustituye ninguna sección pendiente. `bad_layout` si `bytes` no son `height / 16` registros o un registro tiene `reserved` distinto de 0; `bad_argument` para un ID de estado o de bioma desconocido; `wrong_phase` en `initial_mobs`.
 
 Las secciones, los mapas de altura y las entidades solo se aplican si la llamada termina con éxito.

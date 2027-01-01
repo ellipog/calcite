@@ -274,6 +274,8 @@ Disse svarer for vanillas egen generator i dimensjonen, hvor som helst i verdene
 
 Det et kall i `features` plasserer, kommer på plass etter at kallet er ferdig, i rekkefølgen det ble bedt om, så samme kall kan ikke lese det tilbake. Å skrive en hel seksjon forkaster blokker som er satt i den tidligere.
 
+Alle plugins deler de 256 featurene og malene i ett trinn av en chunk. Hvis en wrap plasserer noen før `provider_call_next`, og pluginene innenfor plasserer flere enn det er igjen, returnerer kallet `budget_exceeded`, og resultatet deres går tapt. Gjør kallet først, og plasser etterpå.
+
 Les eller skriv hele trinnet med `worldgen_sections_read()` og `worldgen_sections_write(bytes)`. Bufferen inneholder nøyaktig `height / 16` sammenhengende `ChunkSection`-poster i little-endian med den nederste først. Bruk `ChunkSection.decode_all` og `ChunkSection.encode_all` for å konvertere den. Lesinger får med ventende endringer. En avvist masseskriving erstatter ingen ventende seksjoner. `bad_layout` hvis `bytes` ikke er `height / 16` poster eller en post har `reserved` som ikke er 0; `bad_argument` for en ukjent tilstands- eller biom-ID; `wrong_phase` i `initial_mobs`.
 
 Endringer i seksjoner, høydekart og entiteter blir bare synlige hvis kallet lykkes.

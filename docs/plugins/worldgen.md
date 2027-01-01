@@ -274,6 +274,8 @@ These answer for vanilla's own generator in the dimension, anywhere in the world
 
 What a call in `features` places happens after it returns, in the order it asked, so the same call can't read it back. Writing a whole section drops the blocks set in it before.
 
+All plugins share the 256 features and templates of a chunk's stage. If a wrap places some before `provider_call_next` and the plugins inside it place too many for the rest, that call returns `budget_exceeded` and their result is lost. Call it first, then place.
+
 Read or write the whole stage with `worldgen_sections_read()` and `worldgen_sections_write(bytes)`. The buffer holds exactly `height / 16` consecutive `ChunkSection` records in little-endian order, bottom first. Use `ChunkSection.decode_all` and `ChunkSection.encode_all` to convert it. Reads include pending writes; a rejected bulk write does not replace any pending sections. `bad_layout` if `bytes` isn't `height / 16` records or a record has a non-zero `reserved`; `bad_argument` for an unknown state or biome ID; `wrong_phase` in `initial_mobs`.
 
 Section, heightmap and entity effects are published only on success.

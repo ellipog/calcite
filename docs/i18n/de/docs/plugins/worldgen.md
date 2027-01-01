@@ -274,6 +274,8 @@ Diese antworten für den eigenen Generator von Vanilla in der Dimension, überal
 
 Was ein Aufruf in `features` platziert, kommt erst nach seinem Ende in die Welt, in der angeforderten Reihenfolge. Derselbe Aufruf kann es also nicht zurücklesen. Wer einen ganzen Abschnitt schreibt, verwirft die Blöcke, die vorher darin gesetzt wurden.
 
+Alle Plugins teilen sich die 256 Features und Vorlagen einer Chunk-Phase. Platziert ein Wrap welche vor `provider_call_next` und platzieren die Plugins darin mehr, als noch übrig sind, gibt dieser Aufruf `budget_exceeded` zurück und ihr Ergebnis geht verloren. Rufe es zuerst auf und platziere danach.
+
 Mit `worldgen_sections_read()` und `worldgen_sections_write(bytes)` liest oder schreibst du alle Abschnitte einer Phase auf einmal. Der Puffer enthält genau `height / 16` aufeinanderfolgende `ChunkSection`-Datensätze im Little-Endian-Format, beginnend mit dem untersten Abschnitt. Verwende zur Umwandlung `ChunkSection.decode_all` und `ChunkSection.encode_all`. Beim Lesen siehst du auch ausstehende Änderungen. Lehnt der Host einen Sammelschreibvorgang ab, bleiben alle ausstehenden Abschnitte erhalten. `bad_layout`, wenn `bytes` nicht aus `height / 16` Datensätzen besteht oder ein Datensatz ein `reserved` ungleich 0 hat; `bad_argument` bei unbekannter Zustands- oder Biom-ID; `wrong_phase` in `initial_mobs`.
 
 Änderungen an Abschnitten, Höhenkarten und Entitäten werden erst bei erfolgreichem Abschluss wirksam.

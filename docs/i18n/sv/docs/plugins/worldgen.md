@@ -274,6 +274,8 @@ De här svarar för vanillas egen generator i dimensionen, var som helst i värl
 
 Det som ett anrop i `features` placerar kommer på plats efter att anropet är klart, i den ordning det begärdes, så samma anrop kan inte läsa tillbaka det. Att skriva en hel sektion kastar block som har satts i den tidigare.
 
+Alla plugins delar på de 256 features och mallar som ett steg av en chunk får ha. Om en wrap placerar några före `provider_call_next` och pluginerna innanför placerar fler än vad som är kvar returnerar anropet `budget_exceeded`, och deras resultat går förlorat. Gör anropet först och placera sedan.
+
 Läs eller skriv hela steget med `worldgen_sections_read()` och `worldgen_sections_write(bytes)`. Bufferten håller exakt `height / 16` på varandra följande `ChunkSection`-poster i little-endian-ordning, nedersta först. Använd `ChunkSection.decode_all` och `ChunkSection.encode_all` för att konvertera den. Läsningar inkluderar väntande skrivningar; en avvisad bulkskrivning ersätter inga väntande sektioner. `bad_layout` om `bytes` inte är `height / 16` poster eller en post har `reserved` som inte är 0; `bad_argument` för ett okänt tillstånds- eller biom-id; `wrong_phase` i `initial_mobs`.
 
 Effekter på sektioner, höjdkartor och entiteter publiceras bara vid framgång.

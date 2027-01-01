@@ -274,6 +274,8 @@ Te wywołania odpowiadają za generator samej gry w tym wymiarze, w dowolnym mie
 
 To, co wywołanie umieszcza w etapie `features`, trafia do świata po jego zakończeniu, w kolejności żądań, więc to samo wywołanie nie może tego odczytać. Zapis całej sekcji usuwa bloki ustawione w niej wcześniej.
 
+Wszystkie wtyczki dzielą 256 elementów terenu i szablonów jednego etapu chunka. Jeśli wrap umieści część z nich przed `provider_call_next`, a wtyczki w środku umieszczą więcej, niż zostało, to wywołanie zwraca `budget_exceeded`, a ich wynik przepada. Najpierw je wywołaj, a potem umieszczaj.
+
 Aby odczytać lub zapisać wszystkie sekcje na danym etapie, użyj `worldgen_sections_read()` i `worldgen_sections_write(bytes)`. Bufor zawiera dokładnie `height / 16` kolejnych rekordów `ChunkSection` w porządku little-endian, począwszy od najniższej sekcji. Do konwersji użyj `ChunkSection.decode_all` i `ChunkSection.encode_all`. Odczyt uwzględnia oczekujące zapisy. Odrzucenie zapisu zbiorczego pozostawia wszystkie oczekujące sekcje bez zmian. `bad_layout`, jeśli `bytes` nie zawiera `height / 16` rekordów lub rekord ma `reserved` różne od 0; `bad_argument`, jeśli identyfikator stanu lub biomu jest nieznany; `wrong_phase` w `initial_mobs`.
 
 Zmiany sekcji, map wysokości i bytów stają się widoczne dopiero po pomyślnym zakończeniu wywołania.

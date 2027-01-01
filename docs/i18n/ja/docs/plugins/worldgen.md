@@ -274,6 +274,8 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 
 `features` の呼び出しで配置したものは、呼び出しが終わった後に、要求した順で反映されます。そのため、同じ呼び出しの中で読み戻すことはできません。セクション全体を書き込むと、それより前にそこへ置いたブロックは破棄されます。
 
+チャンクの 1 ステージの地物とテンプレート 256 個は、すべてのプラグインで共有されます。ラップが `provider_call_next` の前にいくつか配置し、内側のプラグインが残りの数を超えて配置すると、この呼び出しは `budget_exceeded` を返し、内側の結果は失われます。先に呼び出してから配置してください。
+
 `worldgen_sections_read()` と `worldgen_sections_write(bytes)` でステージ全体を転送できます。バッファーには正確に `height / 16` 個のリトルエンディアンの `ChunkSection` が最下段から順に並びます。変換には `ChunkSection.decode_all` と `ChunkSection.encode_all` を使います。読み取りには保留中の書き込みが含まれ、一括書き込みが拒否されても保留中のセクションは変わりません。`bytes` が `height / 16` 個のレコードでない場合、またはレコードの `reserved` が 0 でない場合は `bad_layout`。不明なステート ID やバイオーム ID は `bad_argument`。`initial_mobs` では `wrong_phase`。
 
 セクション、高さマップ、エンティティは、呼び出しが成功した場合だけ反映されます。
