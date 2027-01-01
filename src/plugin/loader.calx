@@ -71,7 +71,7 @@ import plugin.storage.{DiskFiles, Owner, SessionRecord, Store}
 import plugin.storage_instance.{StorageFactory, StorageRunner}
 import server.saving.{Save, Saving}
 import java.uuid.{Uuid}
-import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
+import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, unread_names, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, Pack as AssetPack, snapshot as snapshot_assets}
 import plugin.host.{AuthCompletion, PermissionSubject, Staged, StorageClaim, VirtualInventoryOpen, VirtualMenuOp, services_at}
 import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, TerrainTicket, WorldgenCall, WorldgenContinuation}
@@ -426,6 +426,9 @@ pub enum Problem {
     DuplicateLibrary(String)
     /// The data folder it names is another plugin's, given with that plugin's ID (CAL-2839).
     FolderTaken(String, String)
+    /// Its own folder in `plugins/`, its ID, was the data folder of another plugin, given with that
+    /// plugin's ID (CAL-2954).
+    FolderLeft(String, String)
     /// It's several Java plugins in one, and one of them, given by its folder, is in another plugin too, given by
     /// its ID (CAL-2835).
     InTwoBundles(String, String)
@@ -597,6 +600,9 @@ pub enum Notice {
     /// ticks since the last such line, the milliseconds they took in all, and the handler that took
     /// longest with its milliseconds. At most once in ten seconds per plugin.
     HeldTick(String, u64, u64, String, u64)
+    /// A plugin has a data folder it hadn't had (CAL-2955): its ID, the folder in `plugins/` and the plugin
+    /// that had it before, if one did.
+    DataFolder(String, String, String?)
     /// The tick's deadline stopped calls of a plugin (CAL-3132): its ID, the handler and how many since
     /// the last such line. At most once a minute per plugin and handler.
     CutOff(String, String, u64)
@@ -5467,12 +5473,16 @@ impl PluginHost {
     fn check(mut self, found: List<Artifact>, policy: Policy, refused: mut usize, peek_native: bool = true) -> List<Candidate> {
         var out: List<Candidate> = []
         var seen = Map<String, String>()
+        // The plugins that can't be read, by the names an install would have given their files.
+        var broken = Set<String>()
+        for name in unread_names(self.settings.dir.copy(), found) { broken.insert(id_from_file(name).to_lower_root()) }
         for a in found {
             var m = match a.manifest.copy() {
                 some(text) => match Manifest.parse(text) {
                     ok(m) => m,
                     err(e) => {
                         self.notices.push(Notice.Refused(a.path.copy(), Problem.Unreadable(e)))
+                        broken.insert(id_from_file(a.path.copy()).to_lower_root())
                         refused += 1
                         continue
                     },
@@ -5540,7 +5550,7 @@ impl PluginHost {
             out.push(Candidate { manifest: m.copy(), artifact: art, trusted: trusted, granted: d.granted, auto_elevated: d.auto_elevated.copy(), wasm_missed: pick == WasmPick.Native })
         }
         for i in 0..out.len() {
-            if let p = folder_problem(i, out, seen, found) { out[i].problem = some(p) }
+            if let p = folder_problem(i, out, seen, broken, found) { out[i].problem = some(p) }
         }
         if peek_native {
             for id in self.settings.wasm_only {
@@ -5737,6 +5747,14 @@ impl PluginHost {
         }
         if attached {
             if self.services == none { self.open_services(mut tape) }
+            // One that's denied the capability has no folder.
+            let folders: List<String> = if c.granted & (1u64 << u64(CAP_DATA_FOLDER)) != 0 { c.manifest.data_folders.copy() } else { [] }
+            if let s = mut self.services {
+                if let other = s.value.folders.left_by(id, folders) {
+                    self.notices.push(Notice.Refused(id.copy(), Problem.FolderLeft(id.copy(), other)))
+                    return false
+                }
+            }
             self.enter_services(c.manifest, c.granted, p.guard.budgets, mut tape)
             if let s = mut self.services {
                 s.value.io.set_listen(id, policy.listen(id.copy()))
@@ -5870,7 +5888,10 @@ impl PluginHost {
             }
             self.fold_carried(id)
             self.load_order.push(id.copy())
-            if let s = mut self.services { s.value.plugin_started(p.manifest) }
+            if let s = mut self.services {
+                s.value.plugin_started(p.manifest)
+                s.value.folders.loaded(id)
+            }
         } else {
             p.guard.disable()
             self.drop_services(id)
@@ -5883,6 +5904,7 @@ impl PluginHost {
                 _ => {},
             }
         }
+        self.tell_folders()
         p.guard.connection_heap_limit = self.connection_heaps
         self.plugins.push(p)
         self.settle_follows()
@@ -5892,6 +5914,13 @@ impl PluginHost {
             self.set_pause_hold(last, 0, out.effects.value.pause_hold!)
         }
         return ok_load
+    }
+
+    // Says which plugins got a data folder.
+    fn tell_folders(mut self) {
+        if let s = mut self.services {
+            for (id, folder, was) in s.value.folders.take_told() { self.notices.push(Notice.DataFolder(id.copy(), folder.copy(), was.copy())) }
+        }
     }
 
     fn settle_follows(mut self) {
@@ -5955,7 +5984,8 @@ impl PluginHost {
         }
         if m.follows_paper { s.value.randoms.guard(id, tape.tape_pass(random_bytes(32))) }
         s.value.made_for_paper(id.copy(), m.follows_paper)
-        if not m.data_folders.is_empty() { s.value.folders.open(id, m.data_folders, m.names_folders) }
+        // One that's denied the capability has no folder.
+        if granted & (1u64 << u64(CAP_DATA_FOLDER)) != 0 and not m.data_folders.is_empty() { s.value.folders.open(id, m.data_folders, m.names_folders) }
         s.value.folders.may_read_worlds(id, granted & (1u64 << CAP_WORLD_FILES) != 0)
         if budgets.holds { s.value.may_hold(id, budgets.hold_wait_ms) }
         if m.between_ticks {
@@ -10145,6 +10175,7 @@ impl PluginHost {
         }
         self.waiting_clients.clear()
         self.tell_held()
+        self.tell_folders()
         let window = u64.wrap(self.settings.fault_window_seconds) * 20
         let waits = self.held_ns >= self.settings.hold_start_ns
         for p in mut self.plugins {
@@ -10641,6 +10672,7 @@ impl PluginHost {
     pub fn shutdown(mut self) {
         self.running = false
         self.run_unloads(true)
+        self.tell_folders()
         self.pause_holds.clear()
         // Recording or replaying, what's not settled by the last tick stays out of the log, as
         // a replay settles nothing past its log's last tick (CAL-1689).
@@ -12950,13 +12982,14 @@ fn no_live(native: bool) -> Problem {
 // in `plugins/`, loaded or not, or of its sources, whatever the case of its letters, as some disks
 // take one for the other. Two plugins that name one folder are both refused, since which was first
 // would decide whose old data the other gets (CAL-2839). A plugin that isn't granted the capability
-// has no folder, so an operator settles it with `deny`.
-fn folder_problem(i: usize, all: List<Candidate>, ids: Map<String, String>, found: List<Artifact>) -> Problem? {
+// has no folder, so an operator settles it with `deny`. One that can't be read has the folder its file
+// is named after, as that's its config and data once the file is right again.
+fn folder_problem(i: usize, all: List<Candidate>, ids: Map<String, String>, broken: Set<String>, found: List<Artifact>) -> Problem? {
     let mask = 1u64 << u64(CAP_DATA_FOLDER)
     if all[i].granted & mask == 0 { return none }
     for mine in all[i].manifest.data_folders {
         let folded = mine.to_lower_root()
-        if folded != all[i].manifest.id and ids.contains(folded) {
+        if folded != all[i].manifest.id and (ids.contains(folded) or broken.contains(folded)) {
             return some(if all[i].manifest.names_folders { Problem.InTwoBundles(mine.copy(), folded) } else { Problem.FolderTaken(mine.copy(), folded) })
         }
         for a in found {

@@ -240,6 +240,8 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 
 プラグインのダメージタイプは選択したデータパックのものに続きます。データパックでは `data/minecraft/tags/damage_type/is_freezing.json` に `frost:chill` を含められます。最初の攻撃からタグと登録済みの定義が使われます。データパックとプラグインで同じタイプを重複して定義することはできません。
 
+アイテムをスタックするときや完全一致を判定するとき、サーバーはプラグインのデータコンポーネントに保存された NBT 値を比較します。たとえば、プラグインは `color` というフィールドで `"red"` と `"#FF5555"` を別の値として扱えます。バニラの `minecraft:custom_name` では、引き続き同じ文字色として扱われます。
+
 定義に `container` があるブロックも、定義に `container_shared: 1b` がある場合だけ別のプラグインのライブインスタンスから到達できます。なければその呼び出しは `not_found` になり、ブロックのインスタンスには問い合わせず、ホッパー、ドロッパー、クラフターは引き続き到達します。
 
 定義に `storage: 1b` があるブロックは、ほかのプラグインのライブインスタンスが `live_storage_read` と `live_storage_move` でリソースストレージを使えるようにします。`StorageKind` でアイテム、液体、エネルギーを指定します。ブロックのライブインスタンスが `storage_read` と `storage_move` に応答し、対応しない種類には何も返しません。`storage` がなければ、こうした呼び出しは `not_found` になり、ブロックのインスタンスは呼び出されません。スロットを使う `container` のインターフェースは、ホッパーとインベントリのために別に残ります。呼び出す側のプラグインは、[`calcite.transfer`](live-instance.md#containers-and-stacks) の型付きストレージを使えます。

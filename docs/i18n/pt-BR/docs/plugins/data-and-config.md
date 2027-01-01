@@ -427,7 +427,9 @@ data_folder = "SetHome"
 
 Um plugin escrito para o Calcite fica melhor com os registros e a configuração acima, ou com [`async_file`](async-io.md), que não segura o tick.
 
-O nome tem de 1 a 64 letras, dígitos, `_`, `-` e `.`, escrito como a pasta. Um plugin não é carregado se a pasta dele for a de outro plugin ou a do código-fonte de algum plugin, sem diferenciar maiúsculas de minúsculas. Se dois plugins indicarem a mesma pasta, nenhum é carregado: remova um deles ou coloque `data_folder` em `deny` para um deles em `plugins/capabilities.toml`. Com `require-trusted-plugins=true`, o operador precisa conceder a capacidade ou confiar no plugin.
+O nome tem de 1 a 64 letras, dígitos, `_`, `-` e `.`, escrito como a pasta. Um plugin não é carregado se a pasta dele for a de outro plugin ou a do código-fonte de algum plugin, sem diferenciar maiúsculas de minúsculas. Se dois plugins indicarem a mesma pasta, nenhum é carregado: remova um deles ou coloque `data_folder` em `deny` para um deles em `plugins/capabilities.toml`. Com `require-trusted-plugins=true`, o operador precisa conceder a capacidade ou confiar no plugin. O Calcite coloca na pasta um arquivo chamado `.calcite-owner` com o ID do plugin, que o plugin não consegue ver nem alterar. O console diz uma vez qual pasta um plugin recebe.
+
+Um plugin também não é carregado se `plugins/<id>/` tiver o `.calcite-owner` de outro plugin, porque ele tomaria os arquivos desse plugin como a própria configuração e o próprio pacote de dados. Mova ou apague a pasta. Para deixar os arquivos com o plugin novo, apague só o `.calcite-owner`.
 
 `data_folder` também pode ser uma lista, como `["Vault", "Shop"]`, para um plugin que era vários plugins Java. Cada nome segue as mesmas regras, e um caminho então começa com o nome da pasta: `Vault/config.yml`. `data_folder_rename` pode mover um arquivo de uma pasta para outra. Uma linha do log que começa com `[Vault] ` aparece com esse nome no lugar do ID do plugin, e um comando pode ter o nome de uma pasta na frente: veja [comandos](commands-and-permissions.md).
 

@@ -427,7 +427,9 @@ data_folder = "SetHome"
 
 A un plugin escrito para Calcite le convienen más los registros y la configuración de arriba, o [`async_file`](async-io.md), que no retiene el tick.
 
-El nombre tiene de 1 a 64 letras, dígitos, `_`, `-` y `.`, escrito igual que la carpeta. Un plugin no se carga si su carpeta es la de otro plugin o la del código fuente de alguno, sin distinguir mayúsculas de minúsculas. Si dos plugins indican la misma carpeta, no se carga ninguno: quita uno o pon `data_folder` en `deny` para uno de ellos en `plugins/capabilities.toml`. Con `require-trusted-plugins=true`, el operador debe conceder la capacidad o confiar en el plugin.
+El nombre tiene de 1 a 64 letras, dígitos, `_`, `-` y `.`, escrito igual que la carpeta. Un plugin no se carga si su carpeta es la de otro plugin o la del código fuente de alguno, sin distinguir mayúsculas de minúsculas. Si dos plugins indican la misma carpeta, no se carga ninguno: quita uno o pon `data_folder` en `deny` para uno de ellos en `plugins/capabilities.toml`. Con `require-trusted-plugins=true`, el operador debe conceder la capacidad o confiar en el plugin. Calcite pone en la carpeta un archivo llamado `.calcite-owner` con el ID del plugin, que este no puede ver ni cambiar. La consola dice una vez qué carpeta recibe un plugin.
+
+Un plugin tampoco se carga si `plugins/<id>/` tiene el `.calcite-owner` de otro plugin, porque tomaría los archivos de ese plugin por su propia configuración y su paquete de datos. Mueve o borra la carpeta. Para dejar los archivos al plugin nuevo, borra solo `.calcite-owner`.
 
 `data_folder` también puede ser una lista, como `["Vault", "Shop"]`, para un plugin que era varios plugins de Java. Cada nombre sigue las mismas reglas, y entonces una ruta empieza por el nombre de su carpeta: `Vault/config.yml`. `data_folder_rename` puede mover un archivo de una carpeta a otra. Una línea del registro que empieza por `[Vault] ` se muestra con ese nombre en lugar del ID del plugin, y un comando puede llevar delante el nombre de una carpeta: consulta [comandos](commands-and-permissions.md).
 

@@ -20,10 +20,11 @@
 /// rollback point, so `/update rollback` puts the set from before back.
 ///
 /// **Removal.** `remove` takes the same snapshot and records the same rollback point, then moves
-/// the plugin's bundle aside and only then, where its data goes too, its `plugins-data/<id>` and
-/// `plugins/<id>`. What's aside is deleted once all of it has moved. A failure before that moves
-/// it all back. It never follows a link, and takes out only what's named after the ID in those
-/// two folders and the bundle the loader would load for it.
+/// the plugin's bundle aside and only then, where its data goes too, its `plugins-data/<id>`,
+/// `plugins/<id>` and the `data_folder` it had, whose `OWNER` names it (CAL-2906). What's aside is
+/// deleted once all of it has moved. A failure before that moves it all back. It never follows a
+/// link, and takes out nothing else but the bundle the loader would load for the ID. A folder stays, and
+/// the owner is told, where it's another plugin's too or may be: see `Keeps`.
 ///
 /// **Rollback.** `mark_restore` only records that the rollback point goes back at the next boot.
 /// `apply_pending` does it at boot, before any plugin loads, on a start no old server can take
@@ -35,14 +36,15 @@
 module server.plugin_set
 
 import plugin.db_copy.{CopyAsk, CopyAsks, CopyEnd, DATABASE, FILES, Wanted, copy_files}
-import plugin.bundle.{BUNDLE_EXT, Kind as ArtifactKind, MANIFEST, ReadError, discover, may_have_plugins, read_bundle_bytes}
+import plugin.bundle.{BUNDLE_EXT, Kind as ArtifactKind, MANIFEST, ReadError, discover, unread_names, may_have_plugins, read_bundle_bytes}
+import plugin.data_folder.{Owner, owner_of}
 import plugin.directory_index.{VerifiedFile}
 import plugin.directory_review.{submission}
 import plugin.loader.{made_manifest}
 import plugin.manifest.{Manifest, id_problem}
 import server.i18n.{
     updater_plugin_already_installed,
-    Locale, plugin_set_bad_id, plugin_set_bad_name, plugin_set_bundle_unreadable, plugin_set_by_hand, plugin_set_copy_failed, plugin_set_several,
+    Locale, plugin_set_bad_id, plugin_set_bad_name, plugin_set_bundle_unreadable, plugin_set_by_hand, plugin_set_copy_failed, plugin_set_folder_found, plugin_set_folder_kept, plugin_set_folder_unread, plugin_set_folder_was, plugin_set_several,
     plugin_set_damaged, plugin_set_exists, plugin_set_from_folder, plugin_set_injected, plugin_set_mismatch,
     plugin_set_move_failed, plugin_set_remove_failed, plugin_set_stopping, plugin_set_twice, plugin_set_wrong_id, plugin_set_wrong_sha256,
     plugin_set_wrong_version, plugin_set_write_failed,
@@ -1449,6 +1451,8 @@ pub enum RemoveProblem {
     Several(String)
     /// A source folder, a loose library, or a link, which an owner removes themselves: the path.
     ByHand(String)
+    /// All that was to go are folders that stay.
+    InUse(List<Kept>)
     /// Backing up or moving failed, and everything is as it was.
     Set(SetProblem)
     /// It failed part way and couldn't put everything back: why, and the snapshot.
@@ -1463,8 +1467,40 @@ impl RemoveProblem {
             RemoveProblem.NotThere => String(),
             RemoveProblem.Several(paths) => plugin_set_several(loc, paths.copy()),
             RemoveProblem.ByHand(at) => plugin_set_by_hand(loc, at.copy()),
+            RemoveProblem.InUse(kept) => kept.map(|k| k.describe(loc)).join("; "),
             RemoveProblem.Set(e) => e.describe(loc),
             RemoveProblem.Stuck(e, _) => e.describe(loc),
+        }
+    }
+}
+
+/// Why a folder stays as its plugin's data goes.
+pub enum Keeps {
+    /// Another plugin in `plugins/` has it as its own or names it, loaded or not.
+    Uses(String)
+    /// It was another plugin's data folder, by the `OWNER` in it.
+    Had(String)
+    /// Files were there before Calcite wrote that the plugin, by its ID, has it. They may be another's that's
+    /// gone.
+    Found(String)
+    /// This file in `plugins/` can't be read, so nobody knows which folder it names.
+    Unread(String)
+}
+
+/// A folder that stays.
+pub struct Kept {
+    pub at: String
+    pub why: Keeps
+}
+
+impl Kept {
+    /// In words for `loc`.
+    pub fn describe(self, loc: Locale) -> String {
+        return match self.why {
+            Keeps.Uses(other) => plugin_set_folder_kept(loc, self.at.copy(), other.copy()),
+            Keeps.Had(other) => plugin_set_folder_was(loc, self.at.copy(), other.copy()),
+            Keeps.Found(id) => plugin_set_folder_found(loc, self.at.copy(), id.copy()),
+            Keeps.Unread(file) => plugin_set_folder_unread(loc, self.at.copy(), file.copy()),
         }
     }
 }
@@ -1476,6 +1512,8 @@ pub struct Removed {
     /// Whether the plugin was there, and whether its data went.
     pub plugin: bool
     pub data: bool
+    /// The folders of its that stay.
+    pub kept: List<Kept> = []
     /// Why what was moved aside couldn't all be deleted, if it couldn't.
     pub left: SetProblem? = none
 }
@@ -1498,7 +1536,83 @@ pub fn own_bundle(plugins: String, id: String) -> String? {
     return if names.contains(name.copy()) { some(path.join(plugins.copy(), name)) } else { none }
 }
 
-/// Takes plugin `id` out of `paths`, and with `data` its data and its folder in `plugins/`, as
+// What plugins other than `id` have in `plugins/`, loaded or not.
+struct Claims {
+    // Their own folders, the ones they name as their `data_folder` and their sources, in small letters, as
+    // some disks take `Shop` and `shop` for one.
+    folders: Map<String, Keeps> = Map<String, Keeps>()
+    // A file that can't be read, which could name any folder.
+    unread: String? = none
+}
+
+impl Claims {
+    fn unreadable(mut self, name: String, id: String) {
+        // An install names a plugin's file after its ID, and what's called after this one is its own.
+        let stem = (path.file_stem(name.copy()) ?? String()).to_lower_root()
+        if stem == id { return }
+        for n in [stem, name.to_lower_root()] { self.folders.insert(n.copy(), Keeps.Unread(name.copy())) }
+        if self.unread == none { self.unread = some(name.copy()) }
+    }
+
+    fn of(plugins: String, id: String) -> Claims {
+        var out = Claims {}
+        let (found, _) = discover(plugins.copy(), concurrent: false)
+        for name in unread_names(plugins.copy(), found) { out.unreadable(name, id) }
+        for a in found {
+            let file = path.file_name(a.path.copy()) ?? String()
+            let m = match a.manifest.copy() {
+                none => made_manifest(a),
+                some(text) => match Manifest.parse(text) {
+                    ok(m) => m,
+                    err(_) => {
+                        out.unreadable(file, id)
+                        continue
+                    },
+                },
+            }
+            if m.id == id { continue }
+            out.folders.insert(m.id.copy(), Keeps.Uses(m.id.copy()))
+            if a.kind == ArtifactKind.Source { out.folders.insert(file.to_lower_root(), Keeps.Uses(m.id.copy())) }
+            for folder in m.data_folders { out.folders.insert(folder.to_lower_root(), Keeps.Uses(m.id.copy())) }
+        }
+        return out
+    }
+
+    // Why the folder `name` stays as plugin `id`'s data goes, or none. `owner` is whose it says it is.
+    fn keeps(self, name: String, owner: Owner?, id: String) -> Keeps? {
+        let small = name.to_lower_root()
+        if let why = self.folders.find(small) { return some(why.copy()) }
+        if let o = owner {
+            if o.id != id { return some(Keeps.Had(o.id.copy())) }
+            if o.found { return some(Keeps.Found(id.copy())) }
+        }
+        // What can't be read doesn't hold this one, as the loader refuses a plugin that names another's.
+        if small == id { return none }
+        return if let file = self.unread { some(Keeps.Unread(file.copy())) } else { none }
+    }
+}
+
+// The folders in `plugins/` that are plugin `id`'s: the one named after it, and those it had as its
+// `data_folder`. Each with what it says of whose it is.
+fn folders_of(plugins: String, id: String) -> List<(String, Owner?)> {
+    var out = List<(String, Owner?)>()
+    let ok(names) = list(plugins.copy()) else return out
+    var named = String()
+    // `plugins/sdk` is the plugin SDK's, which the loader passes over too.
+    if id != "sdk" and exists_at(path.join(plugins.copy(), id.copy())) {
+        // It's `Shop` that's found by `shop` on a disk that takes them for one.
+        named = if names.contains(id.copy()) { id.copy() } else { (names.find(|n| n.to_lower_root() == id) ?? id.copy()).copy() }
+        out.push((named.copy(), owner_of(path.join(plugins.copy(), named.copy()))))
+    }
+    for name in names {
+        // What a removal moved aside starts with a dot.
+        if name == named or name.starts_with(".") { continue }
+        let owner = owner_of(path.join(plugins.copy(), name.copy())) else continue
+        if owner.id == id { out.push((name.copy(), some(owner))) }
+    }
+    return out
+}
+/// Takes plugin `id` out of `paths`, and with `data` its data and its folders in `plugins/`, as
 /// described above. Data can go for a plugin that's no longer there. The caller says `data` only
 /// for a plugin that isn't running, as one that runs writes its data again. `plugins_only` is
 /// false where a Calcite build waits for the same restart, so `/update rollback` takes both back.
@@ -1535,27 +1649,37 @@ pub fn remove(paths: PluginPaths, backups: String, id: String, data: bool, fault
     for f in files {
         taken.push(Taken { from: f.copy(), dir: paths.plugins.copy(), stem: id.copy() })
     }
-    // `plugins/sdk` is the plugin SDK's, which the loader passes over too.
+    var kept = List<Kept>()
     if data {
-        for (root, name) in [(paths.data.copy(), "data"), (paths.plugins.copy(), "files")] {
-            let at = path.join(root.copy(), id.copy())
-            if (name == "files" and id == "sdk") or not exists_at(at.copy()) { continue }
+        let records = path.join(paths.data.copy(), id.copy())
+        if exists_at(records.copy()) {
+            if not is_plain(records.copy(), Kind.Dir) { fail RemoveProblem.ByHand(records) }
+            taken.push(Taken { from: records, dir: paths.data.copy(), stem: "{id}-data" })
+        }
+        let claims = Claims.of(paths.plugins.copy(), id.copy())
+        for (name, owner) in folders_of(paths.plugins.copy(), id.copy()) {
+            let at = path.join(paths.plugins.copy(), name.copy())
+            if let why = claims.keeps(name.copy(), owner, id.copy()) {
+                kept.push(Kept { at: at, why: why })
+                continue
+            }
             // A folder with a plugin.toml is a plugin's source, whatever ID that gives.
-            if not is_plain(at.copy(), Kind.Dir) or (name == "files" and exists_at(path.join(at.copy(), String(MANIFEST)))) {
+            if not is_plain(at.copy(), Kind.Dir) or exists_at(path.join(at.copy(), String(MANIFEST))) {
                 fail RemoveProblem.ByHand(at)
             }
-            taken.push(Taken { from: at, dir: root.copy(), stem: "{id}-{name}" })
+            taken.push(Taken { from: at, dir: paths.plugins.copy(), stem: "{id}-files" })
         }
     }
     if taken.is_empty() {
+        if not kept.is_empty() { fail RemoveProblem.InUse(kept) }
         fail RemoveProblem.NotThere
     }
     sweep(paths)
     for i in 0..taken.len() {
-        // What `sweep` couldn't delete keeps its name.
+        // What `sweep` couldn't delete keeps its name, and it can have two folders in `plugins/`.
         var n = 1
         var aside = path.join(taken[i].dir.copy(), "{REMOVED}{taken[i].stem}{PART}")
-        while exists_at(aside.copy()) {
+        while exists_at(aside.copy()) or taken.any(|t| t.aside == aside) {
             n += 1
             aside = path.join(taken[i].dir.copy(), "{REMOVED}{taken[i].stem}-{n}{PART}")
         }
@@ -1584,7 +1708,7 @@ pub fn remove(paths: PluginPaths, backups: String, id: String, data: bool, fault
             }
         },
     }
-    var out = Removed { snapshot: snap.dir, plugin: not files.is_empty(), data: taken.len() > files.len() }
+    var out = Removed { snapshot: snap.dir, plugin: not files.is_empty(), data: taken.len() > files.len(), kept: kept }
     for t in taken {
         if let err(e) = delete_at(t.aside.copy()) {
             out.left = some(e)

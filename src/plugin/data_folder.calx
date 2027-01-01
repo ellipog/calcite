@@ -14,6 +14,10 @@
 /// - **Others' folders.** None is ever in reach. A plugin made of one of Paper's has a folder of its own
 ///   for each it asks for, in `.plugins` in its data folder (D2925). It finds nothing there of what the real
 ///   one has, so where that has something, the log says once why, and what the server's owner can do.
+/// - **Whose it is.** `OWNER` right in the folder names the plugin that has it (CAL-2954), so it's
+///   known once the plugin is gone, and goes with the folder. It has the folder's name too, so a copy
+///   an owner makes under another name is theirs. No plugin sees that file or can name it. One with
+///   several folders has it in each.
 /// - **Writing.** A file is replaced by one written beside it, as `.calcite-tmp`, and renamed over it,
 ///   so a server that stops part way leaves the old file or the new one. It isn't synced, as
 ///   Java's `Files.write` isn't, so a power cut can lose the last writes. No plugin sees what a stop
@@ -47,6 +51,7 @@ import plugin.abi_v1.{
 import plugin.async_io.{valid_relative}
 import plugin.escape.{escaped}
 import plugin.db_copy.{CopyAsk, CopyEnd, EngineCopier, Wanted}
+import plugin.manifest.{id_problem}
 import plugin.sql_engine.{Engine, SqlAsk, Trouble}
 import plugin.world_reads.{Source, WorldReads, WorldWriters, kept_beside}
 import plugin.thread_clock.{WaitStart, WaitTime}
@@ -57,7 +62,7 @@ import std.fs.{FsError, Kind, append, create_new, disk_usage, kind, list, make_d
 import std.env.{os}
 import std.lz4.{xxh32}
 import std.net.{Waker}
-import std.path.{join, parent_dir}
+import std.path.{file_name, join, parent_dir}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
 
@@ -105,6 +110,8 @@ pub const MAX_HELD: usize = 67108864
 const TEMP: str = ".calcite-tmp"
 /// What's put after the name of a file that couldn't be written and may be nowhere else.
 const KEPT: str = ".calcite-kept"
+/// The file in a data folder that says whose it is, an `Owner`.
+pub const OWNER: str = ".calcite-owner"
 /// Where a plugin made of one of Paper's has a folder of its own for each other in `plugins/` it asks for.
 const OTHERS: str = ".plugins"
 /// What SQLite keeps beside a database, after its name.
@@ -249,6 +256,15 @@ impl Ask {
         }
     }
 
+    // Whether it can leave more in the folder than there was.
+    fn changes(self) -> bool {
+        return match self {
+            Ask.Write(_, _) | Ask.Append(_, _) | Ask.Make(_) | Ask.Rename(_, _) | Ask.Place(_) => true,
+            Ask.Sql(ask) => ask.path() != none,
+            _ => false,
+        }
+    }
+
     // Why it's refused whatever is on the disk, so a replay refuses it too, or none.
     fn refused(self, of: Folders) -> Failure? {
         return match self {
@@ -383,7 +399,7 @@ fn path_problem(path: String, top: usize) -> Failure? {
     // Nor is one with a control character, which could write lines of its own in the log.
     if not valid_relative(path) or path.to_bytes().any(|b| b < 32 or b == 127) { return some(denied(path, String("not a path in the data folder"))) }
     for (i, part) in path.split("/").enumerate() {
-        if is_temp(part) or (i == top and plain(part) == "plugin.toml") { return some(denied(path, String("a name Calcite keeps for itself"))) }
+        if is_temp(part) or (i == top and (plain(part) == "plugin.toml" or plain(part) == OWNER)) { return some(denied(path, String("a name Calcite keeps for itself"))) }
     }
     return none
 }
@@ -410,6 +426,49 @@ fn way_to(path: String) -> List<String> {
 }
 
 fn now_ms() -> i64 { return unsafe { Timestamp.now() }.unix_ms }
+
+// What a plugin's folder is known by in `DataFolders.marked`.
+fn mark_key(id: String, name: String) -> String { return "{id}/{name}" }
+
+/// What `OWNER` in a data folder says.
+pub struct Owner {
+    pub id: String
+    /// The folder's name in `plugins/` as it was written.
+    pub folder: String
+    /// Whether files were there before the plugin had it, under a name that isn't its ID. They may be
+    /// what another plugin left, so they don't go with this one.
+    pub found: bool
+}
+
+impl Owner {
+    fn text(self) -> String { return "{self.id}\n{self.folder}\n{if self.found { "found\n" } else { "" }}" }
+}
+
+// Whether `one` and `other` in `plugins` are one folder: the same name, or where only the letters' case
+// differs, on a disk that takes the two for one.
+fn one_folder(plugins: String, one: String, other: String) -> bool {
+    if one == other { return true }
+    if one.to_lower_root() != other.to_lower_root() { return false }
+    let ok(names) = list(plugins) else return false
+    if names.contains(one) and names.contains(other) { return false }
+    let ok(some(_)) = kind(join(plugins, one)) else return false
+    let ok(some(_)) = kind(join(plugins, other)) else return false
+    return true
+}
+
+/// Whose the folder at `folder` is, or none where no plugin had it. A copy under another name, or one
+/// that was moved, is nobody's. A link isn't followed.
+pub fn owner_of(folder: String) -> Owner? {
+    let ok(some(Kind.Dir)) = kind(folder) else return none
+    let file = join(folder, OWNER)
+    let ok(some(Kind.File)) = kind(file) else return none
+    let ok(bytes) = read_part(file, 0, 256) else return none
+    let text = String.from_utf8(bytes) else return none
+    let lines = text.trim().split("\n").map(|l| l.trim().copy())
+    if lines.len() < 2 or id_problem(lines[0]) != none { return none }
+    if not one_folder(parent_dir(folder) ?? String("."), file_name(folder) ?? String(), lines[1]) { return none }
+    return some(Owner { id: lines[0].copy(), folder: lines[1].copy(), found: lines.len() > 2 })
+}
 
 // --- one plugin's folder ----------------------------------------------------------------------------
 
@@ -510,12 +569,24 @@ impl View {
         return if path.is_empty() { self.root.copy() } else { join(self.root, path) }
     }
 
+    // Whether the last name of `path` is a short one, like `CALCIT~1`, that a disk of Windows takes for
+    // a longer name: something is there, and the folder doesn't list it.
+    fn is_short(self, path: String) -> bool {
+        if os() != "windows" { return false }
+        let name = if let slash = path.find_last("/") { path[slash + 1..].copy() } else { path.copy() }
+        if not name.contains("~") { return false }
+        let ok(some(_)) = kind(self.at(path)) else return false
+        let ok(names) = list(self.at(parent_of(path))) else return true
+        return not names.any(|n| n.to_lower_root() == name.to_lower_root())
+    }
+
     // What's on the disk at `path`, looking at each name on the way so no link is ever followed.
     fn on_disk(self, path: String) -> Look ! Failure {
         var way = way_to(path)
         way.push(path.copy())
         for step in way {
             if self.named and step.is_empty() { continue }
+            if self.is_short(step) { fail denied(step, String("another name of a file")) }
             match kind(self.at(step)) {
                 ok(some(Kind.Dir)) => {},
                 ok(some(Kind.File)) => if step != path { return Look.Missing },
@@ -769,7 +840,8 @@ impl View {
                 err(e) => fail failed(path, e),
             }
         }
-        out.retain(|n| not is_temp(n))
+        let is_top = if self.named { not path.contains("/") } else { path.is_empty() }
+        out.retain(|n| not is_temp(n) and not (is_top and n == OWNER))
         if let held = self.held {
             let inside = if path.is_empty() { String() } else { "{path}/" }
             for (at, change) in held.changes {
@@ -1361,6 +1433,12 @@ pub struct DataFolders {
     replays: bool
     // Each plugin's folders, by its ID.
     folders: Map<String, Folders> = Map<String, Folders>()
+    // The folders that have their plugin's ID in them, by `mark_key`.
+    marked: Set<String> = Set<String>()
+    // What `found` was for the ones that couldn't be marked.
+    before: Map<String, bool> = Map<String, bool>()
+    // What `take_told` gives.
+    told: List<(String, String, String?)> = []
     used: Map<String, Used> = Map<String, Used>()
     /// The server's world folder, none where it saves nothing, and the IDs of the worlds that are open.
     pub world: String? = none
@@ -1438,7 +1516,19 @@ impl DataFolders {
     /// wrong with and no other plugin has. Where they're `named`, each path starts with one's name,
     /// and otherwise there's one.
     pub fn open(mut self, id: String, names: List<String>, named: bool = false) {
+        self.forget_marks(id)
         self.folders.insert(id.copy(), Folders { names: names.copy(), named: named })
+        self.forget_marks(id)
+    }
+
+    // Whose the folders are that plugin `id` has now is to be looked at anew.
+    fn forget_marks(mut self, id: String) {
+        var keys: List<String> = []
+        if let of = self.folders.find(id) { keys = of.names.map(|n| mark_key(id, n)) }
+        for key in keys {
+            self.marked.remove(key)
+            _ = self.before.remove(key)
+        }
     }
 
     /// The names of plugin `id`'s folders in small letters.
@@ -1456,7 +1546,97 @@ impl DataFolders {
         return out
     }
 
+    /// The plugin whose data folder `plugins/<id>/` was, before plugin `id` takes the config and the data
+    /// pack there for its own (CAL-2954), or none. `named` are the data folders `id` is given: one that
+    /// names `plugins/<id>/` itself goes on with the files there. A recording keeps what's found, and a
+    /// replay takes it from there.
+    pub fn left_by(mut self, id: String, named: List<String>) -> String? {
+        let key = "{id} own folder"
+        if self.tape.replay != none {
+            let next = self.tape.next
+            if next >= self.tape.replay!.len() or self.tape.replay![next].key != key { return none }
+            self.tape.next += 1
+            return String.from_utf8(self.tape.replay![next].data.copy())
+        }
+        if self.replays { return none }
+        let owner = owner_of(join(self.plugins, id)) else return none
+        if owner.id == id or named.any(|folder| one_folder(self.plugins, id, folder)) { return none }
+        if self.tape.recording { self.tape.kept.push(PlayerFileInput { key: key, data: owner.id.to_bytes() }) }
+        return some(owner.id.copy())
+    }
+
+    /// Plugin `id` has loaded, so its folders are its, those that are there.
+    pub fn loaded(mut self, id: String) {
+        for name in self.unmarked(id) {
+            let found = self.found(id, name)
+            self.mark(id, name, found)
+        }
+    }
+
+    // Whether plugin `id`'s folder `name` is still to be marked. A version that hasn't taken over yet doesn't.
+    fn marks(self, id: String, name: String) -> bool { return not self.replays and not self.holding and not self.marked.contains(mark_key(id, name)) }
+
+    // Its folders that are.
+    fn unmarked(self, id: String) -> List<String> {
+        let of = self.folders.find(id) else return []
+        return of.names.filter(|n| self.marks(id, n))
+    }
+
+    // Whether files are in plugin `id`'s folder `name` that may be another plugin's, before it changes any.
+    fn found(self, id: String, name: String) -> bool {
+        // Its own files may be there by now.
+        if let first = self.before.get(mark_key(id, name)) { return first }
+        if name.to_lower_root() == id { return false }
+        return match list(join(self.plugins, name)) {
+            ok(names) => names.any(|n| n != OWNER),
+            // What can't be seen may be somebody's.
+            err(e) => e != FsError.NotFound,
+        }
+    }
+
+    // Puts plugin `id`'s ID in its folder `name`, if that's there. What fails is tried again as the folder is
+    // next written to.
+    fn mark(mut self, id: String, name: String, found: bool) {
+        let view = View { root: join(self.plugins, name) }
+        let ok(some(Kind.Dir)) = kind(view.root) else return
+        let owner = owner_of(view.root)
+        if let o = owner {
+            if o.id == id {
+                self.marked.insert(mark_key(id, name))
+                return
+            }
+        }
+        let now = Owner { id: id.copy(), folder: name.copy(), found: found }
+        if let err(_) = view.replace(String(OWNER), now.text().to_bytes()) {
+            self.before.insert(mark_key(id, name), found)
+            return
+        }
+        self.marked.insert(mark_key(id, name))
+        self.told.push((id.copy(), name.copy(), if let o = owner { some(o.id.copy()) } else { none }))
+    }
+
+    // The folder of plugin `id` that `ask` may leave more in, if that's still to be marked, and what `found` says
+    // of it before that.
+    fn fresh(self, id: String, of: Folders, ask: Ask) -> (String, bool)? {
+        if not ask.changes() { return none }
+        let path = ask.about() else return none
+        let name = if not of.named { of.names[0].copy() } else if let (first, _) = path.split_once("/") { first.copy() } else { path }
+        if not self.marks(id, name) { return none }
+        let found = self.found(id, name)
+        return some((name, found))
+    }
+
+    /// The plugins that got a data folder since it was last asked, each with the folder and the plugin
+    /// that had it before, if one did (CAL-2955).
+    pub fn take_told(mut self) -> List<(String, String, String?)> {
+        if self.told.is_empty() { return [] }
+        let told = self.told.copy()
+        self.told.clear()
+        return told
+    }
+
     pub fn drop_plugin(mut self, id: String) {
+        self.forget_marks(id)
         _ = self.folders.remove(id.copy())
         _ = self.used.remove(id.copy())
         _ = self.outside.remove(id.copy())
@@ -1727,6 +1907,10 @@ impl DataFolders {
     /// written, by its plugin's ID, in words.
     pub fn release(mut self) -> List<(String, String)> {
         self.holding = false
+        var fresh = List<(String, String, bool)>()
+        for (id, _) in self.folders {
+            for name in self.unmarked(id) { fresh.push((id.copy(), name.copy(), self.found(id, name))) }
+        }
         var problems = List<(String, String)>()
         while let (id, held) = self.held.pop_first() {
             if not self.folders.contains(id) { continue }
@@ -1736,6 +1920,7 @@ impl DataFolders {
             var view = View { root: of.root(self.plugins), named: of.named, held: some(held) }
             for f in view.settle() { problems.push((id.copy(), "a change to the data folder was lost: {escaped(of.said(f))}")) }
         }
+        for (id, name, found) in fresh { self.mark(id, name, found) }
         return problems
     }
 
@@ -1847,7 +2032,7 @@ impl DataFolders {
         let key = "{plugin}/{name}"
         if self.asked_for.contains(key) { return }
         self.asked_for.insert(key)
-        let has_some = |at: String| if let ok(names) = list(at) { not names.is_empty() } else { false }
+        let has_some = |at: String| if let ok(names) = list(at) { names.any(|n| n != OWNER) } else { false }
         let place = "{home}/{OTHERS}/{name}"
         if not has_some(join(self.plugins, name)) or has_some(join(self.plugins, place)) { return }
         self.notes.push((plugin.copy(), escaped("looked for plugins/{name}, which is out of its reach. It has plugins/{place} in place of that folder, so copy there what it should find")))
@@ -1881,11 +2066,16 @@ impl DataFolders {
         let most = if self.untimed_ns != 0 { self.untimed_ns } else if used.stops { STOP_SQL_NS } else { LOAD_SQL_NS }
         let time = if used.untimed { most } else if is_late { MOMENT_NS } else { self.wait_left_ns() }
         let holds: u64? = if here { none } else { some(self.later_ns(plugin)) }
+        let fresh = self.fresh(plugin, of, ask)
         let answer = match self.act(plugin, mut view, ask, room, time, holds) {
             ok(a) => a,
             err(f) => Answer { status: f.status, why: said_of(ask, of, f) },
         }
         if let held = view.held.take() { self.held.insert(plugin.copy(), held) }
+        // The folder may be new.
+        if let (name, found) = fresh {
+            if answer.status >= 0 { self.mark(plugin, name, found) }
+        }
         if ask.counted() { used.calls += 1 }
         used.bytes += u64(ask.written() + answer.data.len())
         let took = if self.counted_ns != 0 { self.counted_ns } else { unsafe { Instant.now() }.nanos_since(began) }
