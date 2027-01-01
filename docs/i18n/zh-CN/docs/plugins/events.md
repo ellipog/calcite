@@ -260,7 +260,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"tab_complete"` | 否 | `player`、`command`、`suggestions`* |
 | `"player_teleport"` | 是 | `player`、`from`、`to`*、`to_world`*、`cause`、`relatives` |
 | `"player_change_world"` | 否 | `player`、`from`、`to` |
-| `"player_respawn"` | 否 | `player`、`world`*、`at`* |
+| `"player_respawn"` | 否 | `player`、`world`*、`at`*, `reason` |
 | `"player_death"` | 否 | `player`、`pos`、`drops`*、`xp`*、`source`?、`attacker`?、`direct`?、`killer`?、`weapon`? |
 | `"player_chat"` | 是 | `player`、`message`、`filter_mask`*?、`excluded_recipients`*? |
 | `"command_preprocess"` | 是 | `player`?、`command`* |

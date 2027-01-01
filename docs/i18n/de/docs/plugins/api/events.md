@@ -157,6 +157,7 @@ Ein Spieler respawnt.
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `world` | [`handle:world`](README.md#handles) | ja | Die Welt, in der der Spieler respawnt. |
 | `at` | `vec3` | ja | Die Respawn-Position des Spielers. |
+| `reason` | `str` | nein | Ursprünglicher Grund (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 

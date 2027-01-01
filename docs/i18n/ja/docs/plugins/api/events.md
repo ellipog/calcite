@@ -157,6 +157,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `world` | [`handle:world`](README.md#handles) | はい | プレイヤーがリスポーンするワールド。 |
 | `at` | `vec3` | はい | プレイヤーのリスポーン位置。 |
+| `reason` | `str` | いいえ | 元の理由 (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 

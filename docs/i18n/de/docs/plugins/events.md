@@ -260,7 +260,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"tab_complete"` | Nein | `player`, `command`, `suggestions`* |
 | `"player_teleport"` | Ja | `player`, `from`, `to`*, `to_world`*, `cause`, `relatives` |
 | `"player_change_world"` | Nein | `player`, `from`, `to` |
-| `"player_respawn"` | Nein | `player`, `world`*, `at`* |
+| `"player_respawn"` | Nein | `player`, `world`*, `at`*, `reason` |
 | `"player_death"` | Nein | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | Ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | Ja | `player`?, `command`* |

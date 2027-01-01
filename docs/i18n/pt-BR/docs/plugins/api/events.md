@@ -157,6 +157,7 @@ Um jogador está renascendo.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `world` | [`handle:world`](README.md#handles) | sim | O mundo em que o jogador renasce. |
 | `at` | `vec3` | sim | A posição em que o jogador renasce. |
+| `reason` | `str` | não | Motivo original (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 
