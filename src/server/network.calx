@@ -13342,9 +13342,6 @@ pub struct Network {
     /// The IDs of the plugins that didn't load as the server started.
     pub plugins_refused: List<String> = List<String>()
     player_locales: Map<String, Locale> = Map<String, Locale>()
-    // The overworld clock's ticks, game time, and difficulty the generators were last told, for
-    // their structures' mobs (CAL-266, CAL-1453).
-    gen_time_told: (i64, i64, Difficulty)? = none
     // The server's tick time chart (CAL-465): the ops that asked for it as the last tick ended,
     // by slot, `isTickTimeLoggingEnabled`; when the last tick started, on the caller's clock; and
     // the nanoseconds its work took, `TICK_SERVER_METHOD`.
@@ -37716,7 +37713,7 @@ impl Network {
             ambient_light: self.world.dims[d].ambient_light,
             slime_chances: chances,
             difficulty: self.difficulty_in(d),
-            clock: self.overworld_clock(),
+            clock: self.overworld_clock(d),
             moon: self.moon_table(d),
             halloween: self.is_halloween(),
             monsters: self.enemies_in(d),
@@ -37782,37 +37779,22 @@ impl Network {
             local = t
             moon = self.moon_at_block(d, x, y, z)
         }
-        return LocalDifficulty.new(self.difficulty_in(d), self.overworld_clock(), local, moon)
+        return LocalDifficulty.new(self.difficulty_in(d), self.overworld_clock(d), local, moon)
     }
 
-    // Each level's generator told the level's time, `GenTime`, which the decorations it hands out
-    // after finalize their structures' mobs at, as vanilla's workers read the level's as they
-    // decorate (CAL-266, CAL-1453): the world's difficulty, the overworld clock, game time, and
-    // the level's moon.
+    // Structures finalize their mobs with the level's local difficulty (CAL-266, CAL-1453).
+    // A plugin can change one level's time or difficulty while game time stands still.
     fn gen_times_out(mut self) {
-        var any = false
-        for d in 0..self.levels.len() {
-            if self.levels[d].has_generator() {
-                any = true
-            }
-        }
-        if not any {
-            return
-        }
-        let total = self.overworld_clock()
-        let game_time = self.world.game_time
-        let base = self.world.settings.difficulty
-        if let (told, told_game, was) = self.gen_time_told {
-            if was == base and total == told and game_time == told_game {
-                return
-            }
-        }
-        self.gen_time_told = some((total, game_time, base))
         // Whether it's Halloween, which a structure's zombie or skeleton is finalized on as a new
         // chunk's decorated, `SpecialDates.isHalloween` (CAL-1067).
         let halloween = self.is_halloween()
         for d in 0..self.levels.len() {
             if not self.levels[d].has_generator() {
+                continue
+            }
+            let total = self.overworld_clock(d)
+            let base = self.difficulty_in(d)
+            if not self.levels[d].needs_gen_time(total, base) {
                 continue
             }
             let moon = self.moon_table(d)
@@ -37821,15 +37803,10 @@ impl Network {
         }
     }
 
-    // The overworld clock's ticks, `getOverworldClockTime`: the clock the overworld goes by
-    // (CAL-156).
-    fn overworld_clock(self) -> i64 {
-        for dim in self.world.dims {
-            if dim.id.namespace == "minecraft" and dim.id.path == "overworld" {
-                return self.world.clocks.total_ticks(dim.default_clock)
-            }
-        }
-        return self.world.clocks.total_ticks(some(0))
+    // `Level.getOverworldClockTime` asks the level's clock manager for WorldClocks.OVERWORLD
+    // even when a dimension type picks a different default clock (CAL-156).
+    fn overworld_clock(self, d: usize) -> i64 {
+        return self.clock_ticks_in(d, self.clock_named(Identifier { namespace: "minecraft", path: "overworld" }))
     }
 
     // The players in the dimension at `d` as the spawners see them, in the order they came into
@@ -50879,6 +50856,12 @@ impl Network {
 
     fn clocks_in(self, d: usize) -> Clocks {
         return self.world.dims[d].clocks_override.copy() ?? self.world.clocks.copy()
+    }
+
+    // Read a single clock without copying every clock for each local difficulty check.
+    fn clock_ticks_in(self, d: usize, id: i32?) -> i64 {
+        if let clocks = self.world.dims[d].clocks_override { return clocks.total_ticks(id) }
+        return self.world.clocks.total_ticks(id)
     }
 
     fn set_plugin_world_time(mut self, d: usize, ticks: i32) {
@@ -69052,12 +69035,12 @@ impl Network {
             es.list.hard = self.difficulty_in(d) == Difficulty.Hard
             es.list.difficulty = self.difficulty_in(d).id()
             es.list.base_difficulty = self.difficulty_in(d)
-            es.list.clock_total = self.overworld_clock()
+            es.list.clock_total = self.overworld_clock(d)
             es.list.moon = self.moon_table(d)
             let (adult, baby) = self.villager_activities_now(d)
             es.list.villager_activity = adult
             es.list.baby_activity = baby
-            es.list.day = self.overworld_days()
+            es.list.day = self.overworld_days(d)
             if es.list.dimension.is_empty() {
                 es.list.dimension = self.world.dims[d].id.to_string()
             }
@@ -69102,12 +69085,12 @@ impl Network {
         }
     }
 
-    // The overworld's day's count, `getPeriodCount` of `Timelines.OVERWORLD_DAY` on the world's
-    // clocks: the ticks its clock has run by its period, cut to an `int` as Java's cast cuts it; 0
-    // where the registries haven't it (CAL-160).
-    fn overworld_days(self) -> i64 {
+    // `Villager.shouldRestock` counts periods of Timelines.OVERWORLD_DAY on the same level's
+    // clocks as the work schedule. The timeline picks its clock and `getPeriodCount` narrows
+    // the count to a Java int before the villager stores it as a long (CAL-160).
+    fn overworld_days(self, d: usize) -> i64 {
         let (clock, period) = self.world.overworld_day else return 0
-        return i64(i32.wrap(self.world.clocks.total_ticks(some(clock)) / i64(period)))
+        return i64(i32.wrap(self.clock_ticks_in(d, some(clock)) / i64(period)))
     }
 
     // The activities the level `d`'s villager schedules have now, a grown villager's and a
@@ -151248,10 +151231,8 @@ impl Network {
                     some(cur) => cur.value.scores_at != scores_at or cur.value.storage_at != storage_at,
                     none => true,
                 }
-                let rain = self.world.dims[d].weather.rain_level()
-                let thunder = self.world.dims[d].weather.thunder_level()
                 need_env = match cur_loan.environment {
-                    some(cur) => cur.value.rain != rain or cur.value.thunder != thunder or not cur.value.clocks.matches(self.world.clocks),
+                    some(cur) => not self.environment_matches(d, cur.value),
                     none => true,
                 }
             }
@@ -151286,6 +151267,16 @@ impl Network {
         }
         loan.environment = some(self.lent_environment(d))
         self.levels[d].loot_loan = some(loan)
+    }
+
+    // A plugin can give a world its own clocks between rolls in the same tick. Compare the
+    // snapshot with the clocks the next roll would read, even if the shared clocks stood still.
+    fn environment_matches(self, d: usize, snapshot: LentEnvironment) -> bool {
+        if snapshot.rain != self.world.dims[d].weather.rain_level() or snapshot.thunder != self.world.dims[d].weather.thunder_level() {
+            return false
+        }
+        if let clocks = self.world.dims[d].clocks_override { return snapshot.clocks.matches(clocks) }
+        return snapshot.clocks.matches(self.world.clocks)
     }
 
     // The level `d`'s environment as its own rolls read an attribute no table names, a stack's
@@ -151344,11 +151335,7 @@ impl Network {
                 if d < self.envs_lent.len() and self.envs_lent[d] != none {
                     if let loan = self.levels[d].loot_loan {
                         if let cur = loan.environment {
-                            let rain = self.world.dims[d].weather.rain_level()
-                            let thunder = self.world.dims[d].weather.thunder_level()
-                            if cur.value.rain == rain and cur.value.thunder == thunder and cur.value.clocks.matches(self.clocks_in(d)) {
-                                need_env = false
-                            }
+                            need_env = not self.environment_matches(d, cur.value)
                         }
                     }
                 }
@@ -157782,7 +157769,7 @@ impl Network {
     fn ready_placing(mut self, d: usize) {
         self.give_env(d)
         let moon = self.moon_table(d)
-        self.levels[d].placing = some(LiveMobs { base: self.world.settings.difficulty, total: self.overworld_clock(), moon: moon, halloween: self.is_halloween(), game_time: self.levels[d].game_time, ids: self.lend_ids(), seeds: self.lend_seeds(), now: self.now })
+        self.levels[d].placing = some(LiveMobs { base: self.difficulty_in(d), total: self.overworld_clock(d), moon: moon, halloween: self.is_halloween(), game_time: self.levels[d].game_time, ids: self.lend_ids(), seeds: self.lend_seeds(), now: self.now })
     }
 
     // What the placements into the level `d` added, in their order, `addFreshEntityWithPassengers`
@@ -158770,7 +158757,7 @@ impl Network {
 
     pub fn world_settings_for_test(self, d: usize) -> (bool, bool, i32, i64, bool, bool) {
         let weather = self.weather_for_test(d)
-        let ticks = self.clocks_in(d).total_ticks(self.world.dims[d].default_clock)
+        let ticks = self.clock_ticks_in(d, self.world.dims[d].default_clock)
         return (self.pvp_in(d), self.spawn_mobs_in(d), self.difficulty_in(d).id(), ticks, weather.raining, weather.thundering)
     }
 
@@ -160119,7 +160106,7 @@ impl Network {
                     fail Failure.alone(Component.translatable_args("commands.time.set.already_at_time_marker", [named_text(name), named_text(marked)]))
                 }
                 self.success(source, Component.translatable_args("commands.time.set.time_marker", [named_text(name), named_text(marked)]), true)
-                return wrap_time(self.clocks_in(d).total_ticks(some(id)))
+                return wrap_time(self.clock_ticks_in(d, some(id)))
             },
             TimeAction.Add(t) => {
                 let to = (total + i64(t)).max(0)
@@ -160193,7 +160180,7 @@ impl Network {
     fn timeline_at(self, d: usize, name: Identifier) -> (i32, i64, i32)? {
         for t in self.world.timelines {
             if t.name.namespace == name.namespace and t.name.path == name.path {
-                let ticks = self.clocks_in(d).total_ticks(some(t.clock))
+                let ticks = self.clock_ticks_in(d, some(t.clock))
                 return some((t.clock, t.current_ticks(ticks), t.period_count(ticks)))
             }
         }
@@ -197121,6 +197108,66 @@ fn check_op_feedback(server: mut Network, slot: usize, expected: bool) {
         let chat = ClientboundSystemChat.read(mut reader)!
         assert(chat.content.to_json().contains(messages[i]))
     }
+}
+
+@test
+fn mobs_follow_their_world_clock() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    server.world.overworld_day = some((0, 24000))
+    server.world.clocks.clocks[0].total_ticks = 25000
+    server.world.settings.difficulty = Difficulty.Normal
+
+    // The local day rolls over without moving the shared clock or the game time.
+    server.set_plugin_world_time(0, 30000)
+    server.begin_items(0)
+    assert(server.entities[0]!.value!.list.day == 1)
+    server.set_plugin_world_time(0, 51000)
+    server.begin_items(0)
+    let day = server.entities[0]!.value!.list.day
+    assert(day == 2, "villagers still restock on day {day}")
+
+    // At 63 days the age contribution to local difficulty is at its maximum.
+    server.set_plugin_world_time(0, 1512000)
+    server.begin_items(0)
+    assert(server.entities[0]!.value!.list.clock_total == 1512000)
+    assert(server.spawn_place(0, [], []).clock == 1512000)
+    assert(server.difficulty_at(0, 1024, 64, 1024).effective == 2.0f32)
+    server.begin_items(1)
+    assert(server.entities[1]!.value!.list.day == 1)
+    assert(server.entities[1]!.value!.list.clock_total == 25000)
+
+    server.world.dims[0].difficulty_override = some(Difficulty.Hard)
+    server.ready_placing(0)
+    assert(server.levels[0].placing!.base == Difficulty.Hard and server.levels[0].placing!.total == 1512000)
+}
+
+@test
+fn local_difficulty_uses_the_named_overworld_clock() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    // A dimension type can choose a different default clock. Difficulty
+    // always uses minecraft:overworld, even in a world with its own clocks.
+    server.world.dims[0].default_clock = some(1)
+    server.world.clocks.clocks[0].total_ticks = 1512000
+    server.set_plugin_world_time(0, 1000)
+    let ticks = server.spawn_place(0, [], []).clock
+    assert(ticks == 1512000, "spawn age followed the default clock at {ticks}")
+}
+
+@test
+fn loot_follows_a_new_world_clock_in_the_same_tick() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    server.levels[0].loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+    server.lend_loot(0)
+    server.set_plugin_world_time(0, 13000)
+    server.lend_loot(0)
+    let ticks = server.levels[0].loot_loan!.environment!.value.clocks.total_ticks(some(0))
+    assert(ticks == 13000, "loot still reads the shared clock at {ticks}")
 }
 
 @test
