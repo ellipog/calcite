@@ -310,7 +310,7 @@ Un jugador está a punto de recoger una entidad de objeto.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad de objeto. |
-| `item` | `item` | no | Su pila de objetos. |
+| `item` | `item` | sí | Su pila de objetos. Otra puesta aquí se recoge en su lugar. Se puede cambiar desde 1.900. |
 | `remaining` | `i32` | no | Cuántos objetos quedarían en el suelo con el inventario que había antes de ejecutar los manejadores. Desde 1.108. |
 | `show_pickup` | `bool` | sí | Indica si se envía la animación de recogida a quienes ven el objeto cuando se recoge la pila entera. Empieza en true. Los clientes reproducen con ella el sonido de recogida. Desde 1.108. |
 

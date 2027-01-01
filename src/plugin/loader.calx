@@ -4773,6 +4773,8 @@ pub struct PluginHost {
     pub world_lifecycle_requests: List<(u64, u8)> = []
     pub player_changes: List<(usize, PlayerChange)> = []
     pub entity_orders: List<EntityOrder> = []
+    // What the handlers of the event that runs handed on to those after them, `Effects.handed_on`.
+    handed_on: List<u8> = []
     /// Accepted inventory writes in callback order, keyed by the original player session.
     pub inventory_changes: List<InventoryChange> = []
     /// Those of handlers of events in the middle of something, `keep_inventory`, given to the players
@@ -8135,6 +8137,7 @@ impl PluginHost {
         // faulted spawned nothing, so what it drew is drawn again (CAL-1592).
         if let draws = out.effects.value.draws.take() { self.bindings.draws = some(draws) }
         if not out.effects.value.entity_orders.is_empty() { self.entity_orders.extend(out.effects.value.entity_orders) }
+        if not out.effects.value.handed_on.is_empty() { self.handed_on = out.effects.value.handed_on.copy() }
         // In place: taking the plugin out and back moves every plugin after it, twice.
         drain_logs_into(mut self.notices, mut self.plugins[i])
         if let f = out.fault {
@@ -8272,31 +8275,37 @@ impl PluginHost {
         return (self.block_writes.len(), self.entity_orders.len())
     }
 
-    // The event `input` for a plugin made for Paper, with what the entities in it were that an earlier handler of it took away, in the
-    // orders past the first `asked`. On Paper each handler is given the same entity, which is dead by then, and here none of a plugin's
-    // reads has it any more. They come in `gone`, like those that went before the event, each with `out` (CAL-2839).
-    fn with_taken(self, input: own List<u8>, asked: usize) -> List<u8> {
-        let lent = self.bindings.region_entities.copy() else return input
+    // The event `input` for a plugin made for Paper, with what the handlers before it asked for, in the orders past the first `asked`, or
+    // none where there's nothing to say. On Paper each handler is given the same entity, and sees at once what the ones before it did to
+    // it. Here that waits, so what they handed on comes in `waits`, which the plugin's library lays over all it reads. And one that was
+    // taken away is dead by then, and none of the plugin's reads has it any more. What it was comes in `gone`, like those that went before
+    // the event, with `out` (CAL-2839).
+    fn with_earlier(self, input: List<u8>, asked: usize) -> List<u8>? {
         var fields = compound_of(input)
         var gone = List<Tag>()
-        for i in asked..self.entity_orders.len() {
-            if not self.entity_orders[i].takes_away() { continue }
-            let (raw, world) = (self.entity_orders[i].target, self.entity_orders[i].world)
-            if self.entity_orders[i].player != 0 or not names_entity(fields, raw) { continue }
-            let body = lent.saved_anywhere(raw) else continue
-            var one = JavaHashMap<String, Tag>()
-            one.insert(String("entity"), Tag.Long(i64.wrap(raw)))
-            one.insert(String("world"), Tag.Long(i64.wrap(world)))
-            one.insert(String("body"), body)
-            one.insert(String("out"), Tag.Byte(1))
-            gone.push(Tag.Compound(one))
+        if let lent = self.bindings.region_entities {
+            for i in asked..self.entity_orders.len() {
+                if not self.entity_orders[i].takes_away() { continue }
+                let (raw, world) = (self.entity_orders[i].target, self.entity_orders[i].world)
+                if self.entity_orders[i].player != 0 or not names_entity(fields, raw) { continue }
+                let body = lent.saved_anywhere(raw) else continue
+                var one = JavaHashMap<String, Tag>()
+                one.insert(String("entity"), Tag.Long(i64.wrap(raw)))
+                one.insert(String("world"), Tag.Long(i64.wrap(world)))
+                one.insert(String("body"), body)
+                one.insert(String("out"), Tag.Byte(1))
+                gone.push(Tag.Compound(one))
+            }
         }
-        if gone.is_empty() { return input }
-        if let Tag.List(before) = fields.find("gone") { gone.extend(before) }
-        fields.insert(String("gone"), Tag.List(gone))
+        if gone.is_empty() and self.handed_on.is_empty() { return none }
+        if not gone.is_empty() {
+            if let Tag.List(before) = fields.find("gone") { gone.extend(before) }
+            fields.insert(String("gone"), Tag.List(gone))
+        }
+        if not self.handed_on.is_empty() { fields.insert(String("waits"), Tag.Compound(compound_of(self.handed_on))) }
         return match frame_event(fields) {
-            ok(bytes) => bytes,
-            err(_) => input,
+            ok(bytes) => some(bytes),
+            err(_) => none,
         }
     }
 
@@ -9446,6 +9455,15 @@ impl PluginHost {
     }
 
     fn dispatch<T: IoTape>(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, tape: mut T, chunk: (String, i32, i32)?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false, retry: u32? = none, reserved_presentation: bool = false) -> EventOutcome {
+        // What its handlers hand on to each other ends with it, and an event inside another has its own.
+        let outer = self.handed_on.copy()
+        self.handed_on.clear()
+        let outcome = self.dispatch_each(event, scope, input, original, cancellable, inventory, mut tape, chunk, fixed, cancelled, only, entity, notice, live_inventory, retry, reserved_presentation)
+        self.handed_on = outer
+        return outcome
+    }
+
+    fn dispatch_each<T: IoTape>(mut self, event: u32, scope: u32, input: List<u8>, original: own Shared<Tag>?, cancellable: bool, inventory: Shared<List<Tag?>>?, tape: mut T, chunk: (String, i32, i32)?, fixed: List<String> = [], cancelled: bool = false, only: usize? = none, entity: EventEntity? = none, notice: PluginNotice? = none, live_inventory: bool = false, retry: u32? = none, reserved_presentation: bool = false) -> EventOutcome {
         var outcome = EventOutcome { cancelled: cancelled }
         if not self.hooks.has(event) { return outcome }
         let info = event_info(event) else return outcome
@@ -9585,7 +9603,6 @@ impl PluginHost {
                         },
                     }
                 }
-                if self.entity_orders.len() > asked and frame == none and self.plugins[plugin].manifest.follows_paper { call_input = self.with_taken(call_input, asked) }
                 // Keep the reservation for the whole call, including its services and custom
                 // events. Their own event (if any) replaces this one while they run.
                 var held_back = fixed.copy()
@@ -9606,10 +9623,18 @@ impl PluginHost {
                         call_input = visible
                     }
                 }
+                let is_older = full != none
+                // What the ones before it asked for is beside what it's told, and not in what it may change.
+                if (self.entity_orders.len() > asked or not self.handed_on.is_empty()) and not is_older and self.plugins[plugin].manifest.follows_paper {
+                    if let more = self.with_earlier(call_input, asked) {
+                        full = some(Shared(call_input))
+                        call_input = more
+                    }
+                }
                 // One that can cancel it is asked however late the tick is, or what it would refuse
                 // happens (CAL-3388, D2716).
                 let refuses = info.cancellable and cancellable and not observe and self.may_cancel(plugin, event)
-                self.bindings.event = some(EventCall { full_input: full, cancelled: outcome.cancelled, writable: refuses, event: event, mutable: not observe and notice == none, global: scope == SCOPE_GLOBAL, break_frame: frame.copy(), fixed: held_back, inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
+                self.bindings.event = some(EventCall { full_input: full, is_older: is_older, cancelled: outcome.cancelled, writable: refuses, event: event, mutable: not observe and notice == none, global: scope == SCOPE_GLOBAL, break_frame: frame.copy(), fixed: held_back, inventory: snapshot, inventory_writable: live_inventory and not observe, entity: entity })
                 if event == EVENT_ITEM_MEND and outcome.changed("amount") {
                     if let call = mut self.bindings.event { call.mend_edited = true }
                 }

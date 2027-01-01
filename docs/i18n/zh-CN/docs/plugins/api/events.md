@@ -310,7 +310,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 物品实体。 |
-| `item` | `item` | 否 | 其物品堆叠。 |
+| `item` | `item` | 是 | 其物品堆叠。在此填入另一堆叠，则改为拾取那一堆叠。自 1.900 起可修改。 |
 | `remaining` | `i32` | 否 | 按首个处理器运行前的物品栏状态，预计会留在地上的物品数量。自 1.108 起可用。 |
 | `show_pickup` | `bool` | 是 | 拾取整堆物品时，是否向追踪该物品的玩家发送拾取动画。初始值为 true。客户端会同时播放拾取音效。自 1.108 起可用。 |
 

@@ -459,7 +459,7 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 | `"block_place"` | ja | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"player_drop_result"` | nej | `player`, `request`, `slot`, `removed`, `emitted`, `entity`?, `reason` |
-| `"item_pickup"` | ja | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
+| `"item_pickup"` | ja | `player`, `entity`, `item`*, `remaining`, `show_pickup`* |
 | `"arrow_pickup"` | ja | `player`, `entity`, `item`* |
 | `"orb_pickup"` | ja | `player`, `entity` |
 | `"block_break_check"` | ja | `player`, `record` |
@@ -611,7 +611,7 @@ pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
 
 Använd `"player_crafted"` för att räkna lyckade tillverkningar. Den rapporterar varje omgång i ordning efter att hela klicket har bekräftats, inklusive eventuella kontroller av släppta föremål. Om den andra omgången får veto rapporteras ingen av omgångarna. Fälten är skrivskyddade. `batch` börjar på 1 och `batches` är totalen för det här klicket. `result` innehåller ändringar från `"craft_item"` och kommer före kartbehandling och ändringar av släppta föremål. Den garanterar inte att stacken nådde inventariet.
 
-`"item_pickup"` körs när en spelare kan plocka upp minst ett föremål. `item` är hela stacken som erbjuds. Att avbryta lämnar den på marken för ett nytt försök. Ändringar av inventariet tillämpas före överföringen, så även ett tillåtet försök kan flytta färre föremål eller inga. Om en hanterare ställer en borttagning av entiteten i kö bör den också avbryta upplockningen.
+`"item_pickup"` körs när en spelare kan plocka upp minst ett föremål. `item` är hela stacken som erbjuds. Sedan 1.900 kan en hanterare sätta en annan stack där, som plockas upp i stället. Att avbryta lämnar den på marken för ett nytt försök. Ändringar av inventariet tillämpas före överföringen, så även ett tillåtet försök kan flytta färre föremål eller inga. Om en hanterare ställer en borttagning av entiteten i kö bör den också avbryta upplockningen.
 
 Från API 1.108 uppskattar `remaining` hur många föremål som skulle bli kvar på marken innan den första hanteraren körs. Ändringar i inventariet kan påverka resultatet. Se `"item_pickup_committed"` för antalet som faktiskt lades till. Sätt `show_pickup` till `false` för att dölja animationen för alla som följer föremålet, även spelaren som plockar upp det. Värdet börjar på `true` vid varje försök. I vanliga fall skickas animationen bara när hela stapeln plockas upp. Entiteten tas bort även om animationen döljs. Då hörs inte heller ljudet när föremålet plockas upp, eftersom klienter spelar det med animationen.
 

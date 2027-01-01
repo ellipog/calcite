@@ -1,0 +1,153 @@
+module jrt.handed
+
+import jrt.bodies.{AttributeChange, Modifier, Waiting, tag_uuid, uuid_tag}
+import jrt.outside.{Uuid}
+import std.nbt.{Tag}
+
+// What a handler of an event hands on to the ones after it. On Paper each of them is given the same entity and sees at once what the ones
+// before it did to it. Here the server does all of it once the event is over, and until then `Waiting` has what this plugin asked for, to
+// be laid over all it reads. So that's what the next one begins with, this plugin again or another one: whatever a plugin sees of its own
+// changes, those after it see too. The server only passes it on, `waits`, and only where there is anything.
+
+/// Another way to write it gets another number, which a plugin that was converted before then leaves alone.
+const FORM: i32 = 1
+/// Stands for a value that's to go, as no tag can hold an end.
+const GONE: str = "calcite:gone"
+
+fn kept(t: Tag) -> Tag {
+    return match t {
+        End => {
+            var m = LinkedMap<String, Tag>()
+            m.insert(GONE, Tag.Byte(1))
+            Tag.Compound(m)
+        },
+        Compound(all) => {
+            var m = LinkedMap<String, Tag>()
+            for (key, value) in all { m.insert(key.copy(), kept(value)) }
+            Tag.Compound(m)
+        },
+        _ => t.copy(),
+    }
+}
+
+fn given(t: Tag) -> Tag {
+    let Compound(all) = t else return t.copy()
+    if all.len() == 1 and all.contains(GONE) { return Tag.End }
+    var m = LinkedMap<String, Tag>()
+    for (key, value) in all { m.insert(key.copy(), given(value)) }
+    return Tag.Compound(m)
+}
+
+// One thing that was asked for: what kind it is, of whom, which, and to what.
+fn row(kind: str, of: Uuid, which: String, to: Tag) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert("kind", Tag.String(String(kind)))
+    m.insert("of", uuid_tag(of))
+    if not which.is_empty() { m.insert("which", Tag.String(which.copy())) }
+    if to != Tag.End { m.insert("to", to.copy()) }
+    return Tag.Compound(m)
+}
+
+fn flag(on: bool) -> Tag { return Tag.Byte(if on { 1 } else { 0 }) }
+
+fn other(who: Uuid?) -> Tag { return if let id = who { uuid_tag(id) } else { Tag.End } }
+
+/// `w` as it's handed on, or none where nothing was asked for.
+pub fn written(w: Waiting) -> Tag? {
+    var rows: List<Tag> = []
+    for (of, key) in w.replaced { rows.push(row("replaced", of, key, Tag.End)) }
+    for (of, what, on) in w.flags { rows.push(row("flag", of, what, flag(on))) }
+    for (of, what, n) in w.numbers { rows.push(row("number", of, what, Tag.Int(n))) }
+    for (of, word, to) in w.words { rows.push(row("word", of, word, to)) }
+    for (of, through) in w.cameras { rows.push(row("camera", of, "", other(through))) }
+    for (of, key, change) in w.attributes { rows.push(row("attribute", of, key, change_tag(change))) }
+    for (of, to) in w.motions { rows.push(row("motion", of, "", Tag.List([Tag.Double(to.0), Tag.Double(to.1), Tag.Double(to.2)]))) }
+    for of in w.moved { rows.push(row("moved", of, "", Tag.End)) }
+    for (of, amount) in w.last_damages { rows.push(row("last_damage", of, "", Tag.Float(amount))) }
+    for (of, goal) in w.targets { rows.push(row("target", of, "", other(goal))) }
+    for (of, on) in w.rides { rows.push(row("ride", of, "", other(on))) }
+    for of in w.gone { rows.push(row("gone", of, "", Tag.End)) }
+    for (of, whom, on) in w.sights { rows.push(row("sight", of, if on { "on" } else { "off" }, uuid_tag(whom))) }
+    for (of, on) in w.by_default { rows.push(row("by_default", of, "", flag(on))) }
+    if rows.is_empty() and w.saved.is_empty() { return none }
+    var saved = LinkedMap<String, Tag>()
+    for (who, patch) in w.saved { saved.insert(who.copy(), kept(patch)) }
+    var all = LinkedMap<String, Tag>()
+    all.insert("form", Tag.Int(FORM))
+    all.insert("saved", Tag.Compound(saved))
+    all.insert("rows", Tag.List(rows))
+    return some(Tag.Compound(all))
+}
+
+/// What was handed on, for the one it's handed to, to go on with.
+pub fn taken_on(all: Tag) -> Waiting {
+    var w = Waiting()
+    if (all.get("form") ?? Tag.End).as_int() != some(i64(FORM)) { return w }
+    w.is_later = true
+    if let Compound(saved) = all.get("saved") ?? Tag.End {
+        for (who, patch) in saved { w.saved.insert(who.copy(), given(patch)) }
+    }
+    let List(rows) = all.get("rows") ?? Tag.End else return w
+    for r in rows {
+        let (String(kind), some(of)) = (r.get("kind") ?? Tag.End, tag_uuid(r.get("of") ?? Tag.End)) else continue
+        let which = (r.get("which") ?? Tag.End).as_str() ?? ""
+        let to = r.get("to") ?? Tag.End
+        match kind {
+            "replaced" => w.replaced.push((of, which)),
+            "flag" => w.flags.push((of, which, to.as_int() == some(1))),
+            "number" => w.numbers.push((of, which, i32.wrap(to.as_int() ?? 0))),
+            "word" => w.words.push((of, which, to)),
+            "camera" => w.cameras.push((of, tag_uuid(to))),
+            "attribute" => if let change = change_in(to) { w.attributes.push((of, which, change)) },
+            "motion" => if let List(v) = to { if v.len() == 3 { w.motions.push((of, (v[0].as_float() ?? 0.0, v[1].as_float() ?? 0.0, v[2].as_float() ?? 0.0))) } },
+            "moved" => w.moved.push(of),
+            "last_damage" => w.last_damages.push((of, f32.nearest(to.as_float() ?? 0.0))),
+            "target" => w.targets.push((of, tag_uuid(to))),
+            "ride" => w.rides.push((of, tag_uuid(to))),
+            "gone" => w.gone.push(of),
+            "sight" => if let whom = tag_uuid(to) { w.sights.push((of, whom, which == "on")) },
+            "by_default" => w.by_default.push((of, to.as_int() == some(1))),
+            _ => {},
+        }
+    }
+    return w
+}
+
+fn change_tag(c: AttributeChange) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    let (kind, n) = match c {
+        Base(v) => ("base", v),
+        Add(one, is_kept) => {
+            m.insert("id", Tag.String(one.id.copy()))
+            m.insert("operation", Tag.String(one.operation.copy()))
+            m.insert("slot", Tag.String(one.slot.copy()))
+            m.insert("keep", flag(is_kept))
+            ("add", one.amount)
+        },
+        Remove(id) => {
+            m.insert("id", Tag.String(id.copy()))
+            ("remove", 0.0)
+        },
+        Reset => ("reset", 0.0),
+        Register(v) => ("register", v),
+        Make => ("make", 0.0),
+    }
+    m.insert("change", Tag.String(String(kind)))
+    m.insert("n", Tag.Double(n))
+    return Tag.Compound(m)
+}
+
+fn change_in(t: Tag) -> AttributeChange? {
+    let String(kind) = t.get("change") ?? Tag.End else return none
+    let n = (t.get("n") ?? Tag.End).as_float() ?? 0.0
+    let id = (t.get("id") ?? Tag.End).as_str() ?? ""
+    return match kind {
+        "base" => some(AttributeChange.Base(n)),
+        "add" => some(AttributeChange.Add(Modifier { id: id, amount: n, operation: (t.get("operation") ?? Tag.End).as_str() ?? "", slot: (t.get("slot") ?? Tag.End).as_str() ?? "any" }, (t.get("keep") ?? Tag.End).as_int() == some(1))),
+        "remove" => some(AttributeChange.Remove(id)),
+        "reset" => some(AttributeChange.Reset),
+        "register" => some(AttributeChange.Register(n)),
+        "make" => some(AttributeChange.Make),
+        _ => none,
+    }
+}

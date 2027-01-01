@@ -5,7 +5,7 @@ import jrt.classes.{BLOCK_FACE, CRAFT_LIVING_ENTITY, CRAFT_PLAYER, CRAFT_TNTPRIM
 import jrt.bodies.{Unborn, merged, tag_at, tag_of}
 import jrt.damage.{DIRECT, cause_of, new_source, type_ref}
 import jrt.damage_numbers.{Guards, final_damage, has_own_parts, part_of, put_damage, put_guarded}
-import jrt.entities.{LAST_DAMAGE, last_place, never_came, uuid_of}
+import jrt.entities.{GONE, LAST_DAMAGE, TAKEN, last_place, never_came, uuid_of, value}
 import jrt.ids.{uuid_from_text}
 import jrt.entity_host.{give_effect}
 import jrt.enums_bukkit.{find_constant, known}
@@ -13,12 +13,13 @@ import jrt.outside.{Uuid}
 import jrt.events.{is_heard, new_event}
 import jrt.game.{component, json_of, listed, log_thrown}
 import jrt.happenings.{Happening, Reply}
-import jrt.player_events.{tell, tell_off}
+import jrt.player_events.{tell, tell_ahead, tell_off}
 import jrt.players.{entity_ref, for_one, get_type, made_for_everybody, player_ref}
 import jrt.potions.{effect_of, effect_ref, effect_type_ref}
 import jrt.stack.{Effect, Stack}
 import jrt.touches.{hurting, touched}
 import jrt.vm.{Vm, int}
+import jrt.lost_entities.{keep_last}
 import jrt.worlds.{new_block, world_ref}
 import std.nbt.{Tag}
 
@@ -540,17 +541,23 @@ pub fn dropped(vm: mut Vm, e: Happening, reply: mut Reply) {
     let is_off = tell(mut vm, event)
     let at = vm.host.unborn.position(|u| u.id == id) else return
     let now = vm.host.unborn.swap_remove(at)
+    let left = tag_at(now.tag, "Item") ?? Tag.End
     if is_off {
         reply.cancel()
         if now.is_gone { reply.set("spawns", Tag.Byte(0)) }
-        never_came(mut vm, item, id)
+        // Whoever hears of it after this reads what was done to it all the same.
+        if left != stack and not Stack.from_nbt(left).is_empty() { reply.set("item", left) }
+        let changed = merged(now.tag, tag_of("Item", Tag.End))
+        if changed != merged(other, tag_of("Item", Tag.End)) { reply.set("nbt", changed) }
+        never_came(mut vm, item)
+        keep_last(mut vm, item, id, now)
         return
     }
-    let left = tag_at(now.tag, "Item") ?? Tag.End
     // One that's of nothing now doesn't lie there either.
     if was_gone or now.is_gone or Stack.from_nbt(left).is_empty() {
         reply.set("spawns", Tag.Byte(0))
-        never_came(mut vm, item, id)
+        never_came(mut vm, item)
+        keep_last(mut vm, item, id, now)
         return
     }
     if left != stack {
@@ -575,14 +582,25 @@ pub fn picked_up(vm: mut Vm, e: Happening, reply: mut Reply) {
         let event = new_event(mut vm, class, player)
         vm.put_r(event, 2, item)
         vm.put_i(event, 2, e.int("remaining") ?? 0)
-        if class != ENTITY_PICKUP_ITEM_EVENT {
-            vm.put_i(event, 3, 1)
-        }
-        if tell(mut vm, event) {
+        // A refusal by another plugin is most likely of the last one, which those after it are told of all the same.
+        if class != ENTITY_PICKUP_ITEM_EVENT { vm.put_i(event, 3, 1) }
+        if if class == ENTITY_PICKUP_ITEM_EVENT { tell(mut vm, event) } else { tell_ahead(mut vm, event) } {
             reply.cancel()
             return
         }
     }
+    // What's done to one that's still there the server does before they get it. One that was taken away they get as well, and with the
+    // stack it has by then, as recorded on Paper 26.4.1 (round 217), which only its object here has.
+    if let ok(id) = uuid_of(vm, item) {
+        if vm.peek_i(item, GONE) != TAKEN and not vm.host.unborn.any(|u| u.id == id and u.is_taken) { return }
+        if let ok(Tag.Compound(now)) = value_or_end(mut vm, item, "Item") {
+            if some(Tag.Compound(now.copy())) != e.tag("item") { reply.set("item", Tag.Compound(now)) }
+        }
+    }
+}
+
+fn value_or_end(vm: mut Vm, entity: Ref, what: str) -> Tag ! Thrown {
+    return (try value(mut vm, entity, String(what))) ?? Tag.End
 }
 
 /// A mob's has only the one. For what a mob would leave it's refused before anybody hears of it, and the mob takes it where a listener takes that back,

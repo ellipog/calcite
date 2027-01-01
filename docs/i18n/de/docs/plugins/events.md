@@ -459,7 +459,7 @@ Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits ve
 | `"block_place"` | Ja | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | Ja | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"player_drop_result"` | Nein | `player`, `request`, `slot`, `removed`, `emitted`, `entity`?, `reason` |
-| `"item_pickup"` | Ja | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
+| `"item_pickup"` | Ja | `player`, `entity`, `item`*, `remaining`, `show_pickup`* |
 | `"arrow_pickup"` | Ja | `player`, `entity`, `item`* |
 | `"orb_pickup"` | Ja | `player`, `entity` |
 | `"block_break_check"` | Ja | `player`, `record` |
@@ -611,7 +611,7 @@ pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
 
 Zähle erfolgreiche Herstellungsvorgänge mit `"player_crafted"`. Erst wenn der gesamte Klick einschließlich aller Abwurfprüfungen abgeschlossen ist, meldet das Ereignis die einzelnen Vorgänge in ihrer Reihenfolge. Scheitert der zweite an einem Veto, wird auch der erste nicht gemeldet. Alle Felder sind schreibgeschützt. `batch` beginnt bei 1, `batches` ist die Gesamtzahl für diesen Klick. `result` enthält Änderungen aus `"craft_item"` und zeigt den Stand vor der Kartenverarbeitung und Änderungen beim Abwurf. Daraus folgt nicht, dass der Stapel im Inventar angekommen ist.
 
-`"item_pickup"` läuft, wenn ein Spieler mindestens einen Gegenstand aufnehmen kann. `item` enthält den gesamten angebotenen Stapel. Bei einem Abbruch bleibt er für einen weiteren Versuch liegen. Inventaränderungen greifen vor der Übertragung. Daher kann der Spieler trotz Freigabe weniger oder gar nichts aufnehmen. Plant ein Handler die Entfernung der Entität ein, sollte er auch die Aufnahme abbrechen.
+`"item_pickup"` läuft, wenn ein Spieler mindestens einen Gegenstand aufnehmen kann. `item` enthält den gesamten angebotenen Stapel. Seit 1.900 kann ein Handler dort einen anderen Stapel eintragen, der an seiner Stelle aufgenommen wird. Bei einem Abbruch bleibt er für einen weiteren Versuch liegen. Inventaränderungen greifen vor der Übertragung. Daher kann der Spieler trotz Freigabe weniger oder gar nichts aufnehmen. Plant ein Handler die Entfernung der Entität ein, sollte er auch die Aufnahme abbrechen.
 
 Ab API 1.108 gibt `remaining` an, wie viele Gegenstände vor dem ersten Handler voraussichtlich am Boden bleiben würden. Änderungen am Inventar können das Ergebnis beeinflussen. Was tatsächlich ins Inventar gelangt, meldet `"item_pickup_committed"`. Setze `show_pickup` auf `false`, um die Animation für alle auszublenden, die den Gegenstand sehen, auch für den Spieler, der ihn aufsammelt. Bei jedem Angebot steht der Wert zunächst auf `true`. Die Animation erscheint normalerweise nur beim Aufsammeln des ganzen Stapels. Auch ohne Animation wird die aufgesammelte Entität entfernt. Dann fehlt auch das Geräusch beim Aufsammeln, denn Clients spielen es mit der Animation ab.
 

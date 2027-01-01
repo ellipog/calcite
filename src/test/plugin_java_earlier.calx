@@ -1,0 +1,310 @@
+/// What a later listener of an event reads of an entity that an earlier one changed in it, in converted plugins (CAL-2839). On Paper a call like `setHealth` is
+/// done at once, so everyone who hears the event after it reads the new value. Here it waits till the event is over, and only the listener that made the call read it
+/// so: another plugin, and the same one at a later priority, still got the old one. The plugin Early changes everything at LOWEST and reads it there, at LOW and at
+/// MONITOR, and the plugin Late reads it at NORMAL. All four must say the same, of a mob, a player, a dropped item and one that's picked up, and that's what Paper
+/// 26.4.1 says (round 219). Then Late changes some of it once more by what it reads, and both changes count in the end.
+module test.plugin_java_earlier
+
+import protocol.play.{ServerboundPlayerAction, ServerboundPlayerLoaded}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{DROP_ITEM}
+import world.pos.{BlockPos}
+
+const DAMAGE: str = "EntityDamageByEntityEvent"
+const DROP: str = "PlayerDropItemEvent"
+const PICKUP: str = "EntityPickupItemEvent"
+
+// What's changed: its name, the call that changes it, the one that reads it, and what that says then.
+const LIVING: [(str, str, str, str); 24] = [
+    ("most", "l.getAttribute(Attribute.MAX_HEALTH).setBaseValue(40.0)", "l.getAttribute(Attribute.MAX_HEALTH).getBaseValue()", "40.0"),
+    ("health", "l.setHealth(13.0)", "l.getHealth()", "13.0"),
+    ("fire", "l.setFireTicks(77)", "l.getFireTicks()", "77"),
+    ("speed", "l.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, 200, 1))", "l.hasPotionEffect(PotionEffectType.SPEED)", "true"),
+    // The teleport after it has them stand still.
+    ("velocity", "l.setVelocity(new Vector(0.0, 0.5, 0.0))", "l.getVelocity().getY()", "0.0"),
+    ("place", "l.teleport(l.getLocation().add(0.0, 0.0, 2.0))", "l.getLocation().getZ()", "2.5"),
+    ("name", "l.setCustomName(\"Early\")", "l.getCustomName()", "Early"),
+    ("shown", "l.setCustomNameVisible(true)", "l.isCustomNameVisible()", "true"),
+    ("helmet", "l.getEquipment().setHelmet(new ItemStack(Material.IRON_HELMET))", "l.getEquipment().getHelmet()", "ItemStack\{IRON_HELMET x 1\}"),
+    ("tags", "l.addScoreboardTag(\"early\")", "l.getScoreboardTags().size()", "1"),
+    ("glows", "l.setGlowing(true)", "l.isGlowing()", "true"),
+    ("silent", "l.setSilent(true)", "l.isSilent()", "true"),
+    ("falls", "l.setGravity(false)", "l.hasGravity()", "false"),
+    ("spared", "l.setNoDamageTicks(9)", "l.getNoDamageTicks()", "9"),
+    ("last", "l.setLastDamage(4.0)", "l.getLastDamage()", "4.0"),
+    ("cold", "l.setFreezeTicks(50)", "l.getFreezeTicks()", "50"),
+    ("air", "l.setRemainingAir(123)", "l.getRemainingAir()", "123"),
+    ("lived", "l.setTicksLived(555)", "l.getTicksLived()", "555"),
+    ("fell", "l.setFallDistance(3.0f)", "l.getFallDistance()", "3.0"),
+    ("solid", "l.setCollidable(false)", "l.isCollidable()", "false"),
+    ("arrows", "l.setArrowsInBody(3)", "l.getArrowsInBody()", "3"),
+    ("stays", "l.setPersistent(false)", "l.isPersistent()", "false"),
+    ("picks", "l.setCanPickupItems(true)", "l.getCanPickupItems()", "true"),
+    ("safe", "l.setInvulnerable(false)", "l.isInvulnerable()", "false"),
+]
+
+// A turn of its own, as it's somewhere else by that.
+const RIDES: (str, str, str, str) = ("rides", "cart.addPassenger(l)", "l.isInsideVehicle()", "true")
+
+const PLAYER: [(str, str, str, str); 8] = [
+    ("mode", "p.setGameMode(GameMode.ADVENTURE)", "p.getGameMode()", "ADVENTURE"),
+    ("food", "p.setFoodLevel(7)", "p.getFoodLevel()", "7"),
+    ("level", "p.setLevel(5)", "p.getLevel()", "5"),
+    ("exp", "p.setExp(0.5f)", "p.getExp()", "0.5"),
+    ("flies", "p.setAllowFlight(true)", "p.getAllowFlight()", "true"),
+    ("walks", "p.setWalkSpeed(0.3f)", "p.getWalkSpeed()", "0.3"),
+    ("held", "p.getInventory().setItem(0, new ItemStack(Material.DIRT, 5))", "p.getInventory().getItem(0)", "ItemStack\{DIRT x 5\}"),
+    ("listed", "p.setPlayerListName(\"Listed\")", "p.getPlayerListName()", "Listed"),
+]
+
+const ITEM: [(str, str, str, str); 6] = [
+    ("stack", "i.setItemStack(new ItemStack(Material.DIRT, 5))", "i.getItemStack()", "ItemStack\{DIRT x 5\}"),
+    ("delay", "i.setPickupDelay(99)", "i.getPickupDelay()", "99"),
+    ("named", "i.setCustomName(\"Early\")", "i.getCustomName()", "Early"),
+    ("bright", "i.setGlowing(true)", "i.isGlowing()", "true"),
+    ("speed", "i.setVelocity(new Vector(0.0, 0.5, 0.0))", "i.getVelocity().getY()", "0.5"),
+    ("tags", "i.addScoreboardTag(\"early\")", "i.getScoreboardTags().size()", "1"),
+]
+
+// Of whoever dropped it or picks it up.
+const WHO: [(str, str, str, str); 2] = [
+    ("health", "w.setHealth(13.0)", "w.getHealth()", "13.0"),
+    ("level", "(w as Player).setLevel(5)", "(w as Player).getLevel()", "5"),
+]
+
+const EARLY: str = #"
+field String does
+field Minecart cart
+enable
+  does = "none"
+command early
+  does = Arrays.asList(args).get(0) as String
+command mob
+  World w = Bukkit.getWorlds().get(0) as World
+  Location at = new Location(w, 10.5, -60.0, 0.5)
+  if Arrays.asList(args).get(0).equals("zombie")
+    Zombie z = w.spawn(at, Zombie.class) as Zombie
+    z.setAI(false)
+  else
+    Cow c = w.spawn(at, Cow.class) as Cow
+    c.setAI(false)
+  end
+command cart
+  World w = Bukkit.getWorlds().get(0) as World
+  cart = w.spawn(new Location(w, 12.5, -60.0, 5.5), Minecart.class) as Minecart
+command shoots
+  World w = Bukkit.getWorlds().get(0) as World
+  Arrow made = w.spawnArrow(new Location(w, 7.5, -59.3, 0.5), new Vector(1.0, 0.0, 0.0), 1.5f, 0.0f) as Arrow
+  made.setShooter(Bukkit.getPlayerExact("Ann"))
+  made.setDamage(0.5)
+command lays
+  Player p = Bukkit.getPlayerExact("Ann") as Player
+  Item i = p.getWorld().dropItem(p.getLocation(), new ItemStack(Material.STONE, 3)) as Item
+  i.setPickupDelay(3)
+"#
+
+const LATE: str = #"
+field String does
+enable
+  does = "none"
+command late
+  does = Arrays.asList(args).get(0) as String
+"#
+
+// What Late does to a mob once it has read it, by what it reads.
+const MORE: str = #"
+    if does.equals("more")
+      l.setHealth(Double.sum(l.getHealth(), 1.0))
+      l.setFireTicks(Integer.sum(l.getFireTicks(), 100))
+      l.teleport(l.getLocation().add(0.0, 0.0, 2.0))
+      l.setCustomName(l.getCustomName().concat(" and Late"))
+      l.addScoreboardTag("late")
+      log "more", l.getHealth(), l.getFireTicks(), l.getLocation().getZ(), l.getCustomName(), l.getScoreboardTags().size()
+    end
+"#
+
+// The lines that change all of `what` where `sets`, and log each of it as AT.
+fn lines(what: List<(str, str, str, str)>, at: str, sets: bool, deep: str) -> String {
+    var out = String()
+    if sets {
+        out.push_str("{deep}if does.equals(\"rides\")\n{deep}else\n")
+        for (_, call, _, _) in what { out.push_str("{deep}  {call}\n") }
+        out.push_str("{deep}end\n")
+    }
+    for (name, _, get, _) in what { out.push_str("{deep}log \"{at}\", \"{name}\", {get}\n") }
+    return out
+}
+
+// The listener of `event` at `priority`, which reads as AT what it's about, and changes it first where `sets`.
+fn listener(event: str, priority: str, at: str, sets: bool) -> String {
+    var out = "on {event} {priority}\n  if does.equals(\"none\")\n  else\n"
+    if event == DAMAGE {
+        out.push_str("    LivingEntity l = e.getEntity() as LivingEntity\n")
+        if sets { out.push_str("    if does.equals(\"rides\")\n      {RIDES.1}\n    end\n") }
+        out.push_str("{lines(LIVING.to_list(), at, sets, "    ")}    log \"{at}\", \"rides\", {RIDES.2}\n")
+        out.push_str("    if Player.class.isInstance(l)\n      Player p = l as Player\n{lines(PLAYER.to_list(), at, sets, "      ")}    end\n")
+        if at == "late" { out.push_str("{MORE}\n") }
+        if at == "last" { out.push_str("    log \"after\", l.getHealth(), l.getFireTicks(), l.getLocation().getZ(), l.getCustomName(), l.getScoreboardTags().size()\n") }
+    } else {
+        out.push_str("    Item i = e.{if event == DROP { "getItemDrop()" } else { "getItem()" }}\n    LivingEntity w = e.{if event == DROP { "getPlayer()" } else { "getEntity()" }} as LivingEntity\n")
+        // One that's refused tells everyone who doesn't say that they don't want to hear of it.
+        if sets { out.push_str("    if does.equals(\"refuse\")\n      e.setCancelled(true)\n    end\n") }
+        if at == "late" { out.push_str("    if does.equals(\"allow\")\n      log \"was refused\", e.isCancelled()\n      e.setCancelled(false)\n    end\n") }
+        out.push_str("{lines(ITEM.to_list(), at, sets, "    ")}{lines(WHO.to_list(), at, sets, "    ")}    log \"refused\", \"{at}\", e.isCancelled()\n")
+    }
+    out.push_str("  end\n")
+    return out
+}
+
+fn code(is_late: bool) -> String {
+    var out = "{if is_late { LATE } else { EARLY }}\n"
+    for event in [DAMAGE, DROP, PICKUP] {
+        if is_late { out.push_str(listener(event, "NORMAL", "late", false)) } else {
+            out.push_str(listener(event, "LOWEST", "first", true))
+            out.push_str(listener(event, "LOW", "next", false))
+            out.push_str(listener(event, "MONITOR", "last", false))
+        }
+    }
+    return out
+}
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+    bob: usize = 0
+}
+
+impl Scene {
+    // `how` happens, and Early does `early` and Late does `late` as they hear of it. What they say.
+    fn plays(mut self, how: str, early: str, late: str) -> List<String> {
+        for l in ["early none", "late none", "kill @e[type=!player]", "clear @a", "xp set @a 0 levels", "effect give @a instant_health 1 10", "gamemode survival @a", "tp Ann 0.5 -60 0.5", "tp Bob 0.5 -60 30.5", "cart"] { self.s.rig.console(l) }
+        if how == "cow" or how == "zombie" { self.s.rig.console("mob {how}") }
+        if how == "player" { self.s.rig.console("tp Bob 10.5 -60 0.5") }
+        if how == "drop" { self.s.rig.console("item replace entity Ann weapon.mainhand with stone 3") }
+        self.s.rig.tick_n(25)
+        for p in [self.ann, self.bob] { self.s.rig.accept_pending(p) }
+        for l in ["early {early}", "late {late}"] { self.s.rig.console(l) }
+        self.s.listen()
+        self.s.log.clear()
+        if how == "drop" {
+            self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: DROP_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        } else { self.s.rig.console(if how == "pickup" { "lays" } else { "shoots" }) }
+        // An item has to be seen before it can be seen to fly to somebody.
+        self.s.rig.tick_n(if how == "pickup" { 10 } else { 6 })
+        for l in ["early none", "late none"] { self.s.rig.console(l) }
+        self.s.listen()
+        let told = self.s.log.map(|l| match l.find("] ") {
+            some(at) => l[at + 2..].copy(),
+            none => l.copy(),
+        })
+        self.s.log.clear()
+        return told
+    }
+
+    // Each of `all` is read by all four as it was changed.
+    fn same(mut self, how: String, told: List<String>, all: List<(str, str, str, str)>) {
+        for (name, _, _, want) in all {
+            for at in ["first", "next", "late", "last"] {
+                let said = told.find(|l| l.starts_with("{at} {name} ")) ?? "nothing"
+                self.s.want(said == "{at} {name} {want}", "{how}: {at} reads {said}, and not {name} {want}")
+            }
+        }
+    }
+
+    fn says(mut self, command: str) -> String {
+        return answer(mut self.s.rig, String(command))
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    for (name, is_late) in [("Early", false), ("Late", true)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, code(is_late)))!
+        let report = convert(calx.copy(), [jar], join(folder.copy(), "{name}.calcite"))
+        assert(not report.contains("aren't there"), report)
+    }
+    var t = Scene { s: Server.start(dir.copy(), plugins: 2, saves: true) }
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:natural_health_regeneration false", "difficulty normal", "time set midnight", "forceload add 0 0 20 0"] { t.s.rig.console(l) }
+    t.ann = t.s.join("Ann")
+    t.bob = t.s.join("Bob")
+    for p in [t.ann, t.bob] {
+        t.s.rig.accept_pending(p)
+        t.s.rig.send(p, packet(ServerboundPlayerLoaded {}, State.Play))
+    }
+    t.s.rig.tick_n(70)
+    for p in [t.ann, t.bob] { t.s.rig.accept_pending(p) }
+
+    for how in ["cow", "zombie"] {
+        let told = t.plays(how, "sets", "look")
+        t.same(String(how), told, LIVING.to_list())
+    }
+    // Both count: Late's by what it read, in what's told after it and in what the mob is then. The arrow takes one of its health.
+    let told = t.plays("cow", "sets", "more")
+    for at in ["more", "after"] {
+        let said = told.find(|l| l.starts_with("{at} ")) ?? "nothing"
+        t.s.want(said == "{at} 14.0 177 4.5 Early and Late 2", "Late changes it again: {said}")
+    }
+    let health = t.says("data get entity @e[type=cow,limit=1] Health")
+    t.s.want(health.contains("13.0f"), "the cow's health after both: {health}")
+    let name = t.says("data get entity @e[type=cow,limit=1] CustomName")
+    t.s.want(name.contains("Early and Late"), "the cow's name after both: {name}")
+
+    // Where a player who was only just put in a cart is isn't looked at: Paper has them there at once, and here it's once the event is over.
+    for how in ["player", "zombie"] {
+        let riding = t.plays(how, "rides", "look")
+        t.same("{how} in a cart", riding, [RIDES])
+    }
+
+    let player = t.plays("player", "sets", "look")
+    t.same(String("player"), player, LIVING.to_list())
+    t.same(String("player"), player, PLAYER.to_list())
+    // The helmet is there for the hit, which wears it. What the hit takes is from before, and no spared ticks stop it that were only set in the event.
+    let worn = t.says("data get entity Bob equipment.head")
+    t.s.want(worn.contains("iron_helmet") and worn.contains("\"minecraft:damage\": 1"), "the helmet Bob was given in the event: {worn}")
+    let left = t.says("data get entity Bob Health")
+    t.s.want(left.contains("12.0f"), "Bob's health after the hit: {left}")
+
+    for how in ["drop", "pickup"] {
+        for (does, then) in [("sets", "look"), ("refuse", "look"), ("refuse", "allow")] {
+            _ = t.s.sent(t.ann)
+            let items = t.plays(how, does, then)
+            let what = "{how}, {does}, {then}"
+            t.same(what, items, ITEM.to_list())
+            t.same(what, items, WHO.to_list())
+            for (at, is_so) in [("first", does == "refuse"), ("next", does == "refuse"), ("late", does == "refuse" and then == "look"), ("last", does == "refuse" and then == "look")] {
+                t.s.want(items.contains("refused {at} {is_so}"), "{what}: {at} isn't told so: {items}")
+            }
+            if then == "allow" { t.s.want(items.contains("was refused true"), "{what}: Late isn't told of the refusal: {items}") }
+            // What's carried is the changed stack, all of it, and the clients are told the amount there was before. A delay set in the event doesn't stop it.
+            let has = t.says("data get entity Ann Inventory")
+            let dirt = has.contains("minecraft:dirt") and has.contains("count: 5")
+            if how == "pickup" {
+                t.s.want(dirt == (does == "sets" or then == "allow"), "{what}: what Ann has: {has}")
+                let flew = t.s.sent(t.ann).find(|p| p.0.ends_with("take_item_entity"))
+                let amount = if let (_, bytes) = flew { i32(bytes[bytes.len() - 1]) } else { 0 }
+                t.s.want(amount == (if does == "sets" or then == "allow" { 3 } else { 0 }), "{what}: the amount that flies to Ann: {amount}")
+            } else { t.s.want(not dirt and has.contains(if does == "sets" or then == "allow" { "count: 2" } else { "count: 3" }), "{what}: what Ann has: {has}") }
+        }
+    }
+    // Nobody changed anything: nothing is left of an event before it.
+    let plain = t.plays("cow", "none", "look")
+    t.s.want(plain.contains("late health 10.0") and plain.contains("late name null") and plain.contains("late tags 0"), "a new cow: {plain}")
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

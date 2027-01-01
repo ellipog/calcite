@@ -310,7 +310,7 @@ Gracz ma podnieść przedmiot leżący w świecie.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt przedmiotu. |
-| `item` | `item` | nie | Stos przedmiotów tego bytu. |
+| `item` | `item` | tak | Stos przedmiotów tego bytu. Inny wpisany tutaj zostanie podniesiony zamiast niego. Można go zmieniać od wersji 1.900. |
 | `remaining` | `i32` | nie | Ile przedmiotów zostałoby na ziemi przy stanie ekwipunku sprzed wywołania procedur obsługi. Od 1.108. |
 | `show_pickup` | `bool` | tak | Czy po podniesieniu całego stosu wysłać animację graczom śledzącym przedmiot. Początkowo true. Klient odtwarza razem z nią dźwięk podnoszenia. Od 1.108. |
 

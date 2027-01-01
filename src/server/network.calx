@@ -53558,22 +53558,7 @@ impl Network {
     // ask of the projectile waits all the same, as its own end doesn't stop its hit there either. What any
     // other plugin asked waits too, as the guide has it, and with it all that was changed of players.
     fn orders_before_hit(mut self, d: usize, queued: usize, projectile: u64) {
-        var rest = List<LateOrder>()
-        for q in self.levels[d].queue.take_past(queued) {
-            let LevelEntry.Entity(order) = q.entry else {
-                rest.push(q.copy())
-                continue
-            }
-            if order.target == projectile or not self.made_for_paper(order.plugin) {
-                rest.push(q.copy())
-                continue
-            }
-            let outer = self.levels[d].queue.generation
-            self.levels[d].queue.generation = q.generation + 1
-            self.plugin_entity_order(d, order)
-            self.levels[d].queue.generation = outer
-        }
-        self.levels[d].queue.put_back(mut rest)
+        self.paper_orders_now(d, queued, |order| order.target != projectile)
         if let driver = mut self.driver.value {
             let theirs = driver.host.plugins.map(|p| p.manifest.follows_paper)
             var waiting = driver.host.player_changes.copy()
@@ -53584,6 +53569,27 @@ impl Network {
             self.deferred_effect_writes.players = waiting
         }
         self.flush_effect_writes()
+    }
+
+    // Does now what plugins made for Paper asked of entities in the level `d`, past the first `queued` of its queue, where it's one
+    // of those `goes`. The rest keeps its place.
+    fn paper_orders_now<F: Fn(EntityOrder) -> bool>(mut self, d: usize, queued: usize, goes: F) {
+        var rest = List<LateOrder>()
+        for q in self.levels[d].queue.take_past(queued) {
+            let LevelEntry.Entity(order) = q.entry else {
+                rest.push(q.copy())
+                continue
+            }
+            if not goes(order) or not self.made_for_paper(order.plugin) {
+                rest.push(q.copy())
+                continue
+            }
+            let outer = self.levels[d].queue.generation
+            self.levels[d].queue.generation = q.generation + 1
+            self.plugin_entity_order(d, order)
+            self.levels[d].queue.generation = outer
+        }
+        self.levels[d].queue.put_back(mut rest)
     }
 
     fn made_for_paper(self, plugin: String) -> bool {
@@ -131497,6 +131503,7 @@ impl Network {
                 self.touch_mob(mut con, id)
             } else if not orbs.contains(id) and not self.entities[d]!.value!.list.is_mob(id) {
                 var show_pickup = true
+                var offered: i32? = none
                 if self.plugins_listen(EVENT_ITEM_PICKUP) {
                     let teleport = con.player.teleport_id
                     let allowed = self.allow_item_pickup(mut con, id, mut pickup_writes)
@@ -131505,10 +131512,11 @@ impl Network {
                         orbs.clear()
                         break
                     }
-                    let show = allowed else continue
+                    let (show, amount) = allowed else continue
                     show_pickup = show
+                    offered = amount
                 }
-                self.touch_item(mut con, id, show_pickup)
+                self.touch_item(mut con, id, show_pickup, offered)
             }
         }
         if not orbs.is_empty() {
@@ -132671,7 +132679,7 @@ impl Network {
     // The item stays in the world during the call. A handler can inspect its entity and
     // change the player's inventory, so let the normal pickup try the current slots.
     // Only an allowed contact returns a choice of whether to show the pickup.
-    fn allow_item_pickup(mut self, con: mut Connection, id: i32, queued: mut bool) -> bool? {
+    fn allow_item_pickup(mut self, con: mut Connection, id: i32, queued: mut bool) -> (bool, i32?)? {
         let d = con.player.dim
         let offered = self.offered_item(d, id) else return none
         if not may_touch_item(con, offered) or not self.items_ready() { return none }
@@ -132681,13 +132689,34 @@ impl Network {
         fields.insert(String("item"), offered.stack.copy())
         fields.insert(String("remaining"), Tag.Int(remaining))
         fields.insert(String("show_pickup"), Tag.Byte(1))
+        let before = self.levels[d].queue.len()
         let outcome = self.client_player_event(mut con, EVENT_ITEM_PICKUP, fields)
+        // On Paper what a plugin does to the item is done by now, and they get it as it is then. One that was taken away they get all
+        // the same, where the pickup isn't refused (round 217, CAL-2839).
+        let follows = self.follows_paper()
+        if follows {
+            let raw = mob_handle(id)
+            self.paper_orders_now(d, before, |order| order.target == raw and not order.takes_away())
+        }
         if self.levels[d].queue.waiting() { queued = true }
         if outcome.cancelled or con.player.dim != d { return none }
+        if outcome.changed("item") {
+            let other = outcome.field("item") ?? Tag.End
+            if count_of(other) < 1 { return none }
+            var there = self.take_entities(d)
+            if let lent = there.list.lend(id) {
+                var item = lent
+                item.stack = other
+                there.list.give_back(item)
+            }
+            self.put_entities(d, there)
+        }
         let now = self.offered_item(d, id) else return none
-        if now.body.uuid != offered.body.uuid or not now.stack.java_equals(offered.stack) or
-            (now.body.x, now.body.y, now.body.z) != (offered.body.x, offered.body.y, offered.body.z) { return none }
-        return some(outcome.field("show_pickup") != some(Tag.Byte(0)))
+        if now.body.uuid != offered.body.uuid { return none }
+        if not follows and not outcome.changed("item") and (not now.stack.java_equals(offered.stack) or
+            (now.body.x, now.body.y, now.body.z) != (offered.body.x, offered.body.y, offered.body.z)) { return none }
+
+        return some((outcome.field("show_pickup") != some(Tag.Byte(0)), if follows { some(count_of(offered.stack)) } else { none }))
     }
 
     // `ItemEntity.playerTouch`: an item that may be picked up, and is for them if it's for
@@ -132695,8 +132724,9 @@ impl Network {
     // those who see it are told they took it, `take`, their menu's changes sent at once (D417),
     // and it goes; then `ITEM_PICKED_UP` and its thrower's `THROWN_ITEM_PICKED_UP_BY_PLAYER`
     // (CAL-164). Where only some fit, the item keeps the rest, which isn't sent, and that's all
-    // (CAL-1109).
-    fn touch_item(mut self, con: mut Connection, id: i32, show_pickup: bool) {
+    // (CAL-1109). `asked` is how many it held as plugins were asked on a server that follows Paper. There the clients are told of so many, whatever a plugin
+    // put into it since, and a delay that one gave it in the meantime doesn't stop it, as recorded on Paper 26.4.1 (round 219).
+    fn touch_item(mut self, con: mut Connection, id: i32, show_pickup: bool, asked: i32?) {
         let d = con.player.dim
         if not self.items_ready() {
             return
@@ -132706,7 +132736,11 @@ impl Network {
             self.put_entities(d, es)
             return
         }
-        if not may_touch_item(con, e) {
+        let delay = e.pickup_delay
+        if asked != none { e.pickup_delay = 0 }
+        let may = may_touch_item(con, e)
+        e.pickup_delay = delay
+        if not may {
             es.list.give_back(e)
             self.put_entities(d, es)
             return
@@ -132769,7 +132803,7 @@ impl Network {
         let pid = con.player.entity_id
         if show_pickup and es.trackers.contains(id) {
             let seen = es.trackers[id].seen_by.copy()
-            self.send_to_seen_with(seen, encode_play(ClientboundTakeItemEntity { item_id: id, collector_id: pid, amount: org }), mut con)
+            self.send_to_seen_with(seen, encode_play(ClientboundTakeItemEntity { item_id: id, collector_id: pid, amount: asked ?? org }), mut con)
         }
         // Put back to go as anything goes, so its level keeps where it went, which a brain
         // tracking it reads it at after (CAL-1134).

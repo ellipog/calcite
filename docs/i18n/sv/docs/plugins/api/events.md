@@ -310,7 +310,7 @@ En spelare ska just plocka upp en föremålsentitet.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Föremålsentiteten. |
-| `item` | `item` | nej | Dess stack. |
+| `item` | `item` | ja | Dess stack. En annan som sätts här plockas upp i stället. Kan ändras sedan 1.900. |
 | `remaining` | `i32` | nej | Hur många föremål som skulle bli kvar på marken med det inventarium som spelaren hade innan hanterarna kördes. Från 1.108. |
 | `show_pickup` | `bool` | ja | Om spelare som följer föremålet ska få animationen när hela stapeln plockas upp. Börjar som true. Klienter spelar ljudet när föremålet plockas upp tillsammans med animationen. Från 1.108. |
 

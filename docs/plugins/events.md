@@ -459,7 +459,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | `"block_place"` | yes | `player`, `pos`, `state`*, `against`, `hand`, `data`*? |
 | `"item_drop"` | yes | `player`, `item`*, `uuid`?, `entity_id`?, `nbt`*?, `spawns`*? |
 | `"player_drop_result"` | no | `player`, `request`, `slot`, `removed`, `emitted`, `entity`?, `reason` |
-| `"item_pickup"` | yes | `player`, `entity`, `item`, `remaining`, `show_pickup`* |
+| `"item_pickup"` | yes | `player`, `entity`, `item`*, `remaining`, `show_pickup`* |
 | `"arrow_pickup"` | yes | `player`, `entity`, `item`* |
 | `"orb_pickup"` | yes | `player`, `entity` |
 | `"block_break_check"` | yes | `player`, `record` |
@@ -611,7 +611,7 @@ pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
 
 Use `"player_crafted"` to count successful crafts. It reports each batch in order after the full click commits, including any drop checks. If the second batch is vetoed, neither batch is reported. Fields are read-only. `batch` starts at 1 and `batches` is the total for this click. `result` includes edits from `"craft_item"` and precedes map processing and drop edits. It does not guarantee that the stack reached the inventory.
 
-`"item_pickup"` runs when a player can collect at least one item. `item` is the full stack offered. Cancelling leaves it on the ground for another attempt. Inventory edits apply before the transfer, so even an allowed attempt can move fewer items or none. If a handler queues removal of the entity, it should cancel the pickup too.
+`"item_pickup"` runs when a player can collect at least one item. `item` is the full stack offered. Since 1.900 a handler can put another stack in it, which is picked up in its place. Cancelling leaves it on the ground for another attempt. Inventory edits apply before the transfer, so even an allowed attempt can move fewer items or none. If a handler queues removal of the entity, it should cancel the pickup too.
 
 Since API 1.108, `remaining` estimates how many items would stay on the ground before any handler runs. Inventory edits can change the result. For actual gains, use `"item_pickup_committed"`. Set `show_pickup` to `false` to hide the collection animation for everyone tracking the item, including the collector. It starts `true` on every offer. The server normally sends the animation only when the whole stack is taken. It still removes the collected entity if you hide the animation. Hiding it silences the pickup sound too, since clients play it with the animation.
 
