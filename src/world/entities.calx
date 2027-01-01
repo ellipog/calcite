@@ -4984,6 +4984,14 @@ impl Entities {
         return self.reads_hot(i) and self.hot[i].valid
     }
 
+    /// What the minecart or boat `id`, or a mob riding one where `rider`, finds to push within `reach`
+    /// blocks of it, `crowd_found`, as the tick begins, for a test.
+    pub fn crowd_for_test(mut self, id: i32, reach: f64, rider: bool) -> List<i32> {
+        self.note_crowds()
+        let b = self.read_at(id, |b| b.bounding_box()) else return List<i32>()
+        return self.crowd_found(b.inflate(reach, reach, reach), id, 8 | BOATS | CARTS, rider)
+    }
+
     // The row `i` was pushed in place, `Entity.push`, so its tracker is to send it.
     fn hot_pushed(mut self, i: usize) {
         if i < self.hot.len() {
@@ -8642,17 +8650,24 @@ impl Entities {
             if sec.len() < CROWDED_SECTION { continue }
             var others = List<i32>()
             for (id, _) in sec {
-                if id != i32.MIN and not self.is_cart(id) and not self.is_boat(id) { others.push(id) }
+                if id != i32.MIN and not self.in_crowd(id) { others.push(id) }
             }
             if others.len() * 2 < sec.len() { self.crowds.insert(key, others) }
         }
+    }
+
+    // Whether the entity `id` counts towards `vehicle_crowd`: a minecart or boat, or what rides one. Each
+    // would otherwise still push every rider in the pile.
+    fn in_crowd(self, id: i32) -> bool {
+        let root = self.root_vehicle(id)
+        return self.is_cart(root) or self.is_boat(root)
     }
 
     // `found`, as the minecart or boat `except` looks for what it pushes or is held up by, with no
     // more minecarts and boats than `vehicle_crowd`, where that's set, others for each that looks. In
     // a section packed with them it stops at the last it wants, and looks at what else was there as
     // the tick began apart.
-    fn crowd_found(self, b: Aabb, except: i32, kinds: i32) -> List<i32> {
+    fn crowd_found(self, b: Aabb, except: i32, kinds: i32, rider: bool = false) -> List<i32> {
         if self.vehicle_crowd <= 0 { return self.found(b, except, kinds) }
         let (x0, x1, z0, z1) = (section(b.min_x - 2.0), section(b.max_x + 2.0), section(b.min_z - 2.0), section(b.max_z + 2.0))
         let (y0, y1) = (section(b.min_y - 4.0), section(b.max_y))
@@ -8660,7 +8675,8 @@ impl Entities {
         if self.crowds.is_empty() or not plain or not self.thrown_off.is_empty() or i64(x1) - i64(x0) > 3 or i64(z1) - i64(z0) > 3 or i64(y1) - i64(y0) > 3 {
             return self.crowd(self.found(b, except, kinds), except)
         }
-        let most = usize.wrap(self.vehicle_crowd)
+        // What rides in a packed section leaves the pile to what it rides.
+        let most = if rider and self.crowds.contains(self.section_of.get(except) ?? i64.MIN) { 0usize } else { usize.wrap(self.vehicle_crowd) }
         var out = List<i32>()
         var vehicles = 0usize
         // In the order `found` goes through them.
@@ -8683,9 +8699,9 @@ impl Entities {
                         }
                         let idx = self.resolve_section_idx(id, cached) else continue
                         let (kind, box) = self.kind_and_box(idx) else continue
-                        let vehicle = kind == CARTS or kind == BOATS
-                        if (kinds & kind) == 0 or (vehicle and vehicles == most) or (packed and not vehicle) { continue }
-                        if not b.intersects(box.min_x, box.min_y, box.min_z, box.max_x, box.max_y, box.max_z) { continue }
+                        if (kinds & kind) == 0 or not b.intersects(box.min_x, box.min_y, box.min_z, box.max_x, box.max_y, box.max_z) { continue }
+                        let vehicle = kind == CARTS or kind == BOATS or self.in_crowd(id)
+                        if (vehicle and vehicles == most) or (packed and not vehicle) { continue }
                         if vehicle {
                             // One that went from one of the sections to another this tick is in both.
                             if out.contains(id) { continue }
@@ -8702,7 +8718,8 @@ impl Entities {
                         }
                         let idx = self.at.get(id) else continue
                         let (kind, box) = self.kind_and_box(idx) else continue
-                        if (kinds & kind) != 0 and b.intersects(box.min_x, box.min_y, box.min_z, box.max_x, box.max_y, box.max_z) { out.push(id) }
+                        // One that got on since the tick began is among those above.
+                        if (kinds & kind) != 0 and b.intersects(box.min_x, box.min_y, box.min_z, box.max_x, box.max_y, box.max_z) and not self.in_crowd(id) { out.push(id) }
                     }
                 }
             }
@@ -8735,7 +8752,7 @@ impl Entities {
         let first = crowd_start(except, found.len())
         for n in 0..found.len() {
             let id = found[(first + n) % found.len()]
-            if self.is_cart(id) or self.is_boat(id) {
+            if self.in_crowd(id) {
                 if vehicles == most { continue }
                 vehicles += 1
             }
@@ -23197,7 +23214,9 @@ impl Entities {
         if let fast = self.fast_hard_boxes(area, me, some(root), ghast) {
             return fast
         }
-        for id in self.found(area, me, BOATS | 8) {
+        // One that rides in a pile is put back in its seat whatever it meets.
+        let piled = root != me and self.vehicle_crowd > 0 and (self.is_cart(root) or self.is_boat(root))
+        for id in if piled { self.crowd_found(area, me, BOATS | 8, true) } else { self.found(area, me, BOATS | 8) } {
             if self.root_vehicle(id) == root {
                 continue
             }
@@ -26154,7 +26173,11 @@ impl Entities {
     // or push, for it to know of, `AbstractMinecart.move` (CAL-732). Its first rider's move, where
     // that's a player, `getFirstPassenger`.
     fn cart_ready<B: CollisionBlocks + EntityTicking + Rain + Gateways>(mut self, c: mut Minecart, lf: LivingFacts, f: Facts, blocks: B, players: List<Follower>) -> (f64, f64, f64)? {
-        let reach = c.body.vx.abs() + c.body.vy.abs() + c.body.vz.abs() + 0.5
+        // `OldMinecartBehavior` moves it at most 0.4 blocks across, and under 2 to set it on its rail,
+        // however fast it is. In a pile that speed grows without end.
+        let far = if self.carts_experimental { f64.INFINITY } else { 2.0 }
+        let (ax, az) = (c.body.vx.abs(), c.body.vz.abs())
+        let reach = (if ax > far { far } else { ax }) + c.body.vy.abs() + (if az > far { far } else { az }) + 0.5
         c.body.others = self.boat_others(lf, f, blocks, c.body, c.body.bounding_box().inflate(reach, reach, reach), players)
         var intent: (f64, f64, f64)? = none
         if not c.body.passengers.is_empty() {
@@ -27683,16 +27706,22 @@ impl Entities {
             }
             self.give_back_boat(o)
         } else {
-            var o = self.lend_mob(other) else return
-            if o.sleeping() {
-                self.give_back_mob(o)
-                return
+            // Pushed where it's stored, as `push_pair` has it: a copy costs more than the push.
+            let i = self.at.get(other) else return
+            let (x, z, sleeping, free) = match self.stores[self.source(i)].rows[self.offset[i]] {
+                some(row) => match row.value! {
+                    Entity.Mob(boxed) => {
+                        let o = boxed.value else panic("empty mob")
+                        (o.living.body.x, o.living.body.z, o.sleeping(), o.living.body.passengers.is_empty())
+                    },
+                    _ => return,
+                },
+                none => return,
             }
-            let ticks = ticking_at(blocks, o.living.body.x, o.living.body.z)
-            if o.living.body.passengers.is_empty() and not paused_at(blocks, o.living.body.x, o.living.body.z) and o.pushable(lf, f, blocks, ticks) {
-                o.living.body.push(-xa, 0.0, -za)
+            if sleeping { return }
+            if free and not paused_at(blocks, x, z) {
+                _ = self.pushable_in_place(i, none, some((-xa, -za)), false, lf, f, blocks)
             }
-            self.give_back_mob(o)
         }
         if empty and not paused_at(blocks, cx, cz) {
             var c = self.lend_cart(cart) else return
@@ -34221,6 +34250,11 @@ impl Entities {
         }
         let watched = if due { a.watched() } else { a.watched_items() }
         for w in watched {
+            // Most it remembers aren't items, and none of those are among these.
+            if let idx = self.at.get(w) {
+                let slot = self.stores[self.source(idx)].rows[self.offset[idx]] else continue
+                let Entity.Item(_) = slot.value else continue
+            }
             var known = false
             for n in out {
                 if n.id == w {
@@ -36659,7 +36693,11 @@ impl Entities {
         var stacked = 0usize
         var column = 0usize
         let simple = species != VEX and species != WARDEN and species != IRON_GOLEM and species != SULFUR_CUBE
-        if not self.cut_active and self.area_players.is_empty() and self.running == none {
+        if riding and self.vehicle_crowd > 0 and self.in_crowd(id) {
+            self.ensure_player_push_index(players)
+            candidates = self.crowd_found(b, id, 8 | PLAYERS | BOATS | CARTS, true)
+            did_fast_scan = true
+        } else if not self.cut_active and self.area_players.is_empty() and self.running == none {
             let x0 = section(b.min_x - 2.0)
             let y0 = section(b.min_y - 4.0)
             let z0 = section(b.min_z - 2.0)

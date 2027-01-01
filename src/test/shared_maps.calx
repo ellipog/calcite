@@ -1,0 +1,144 @@
+/// Three players carry the same map, and each is sent where the others are as they change
+/// (`MapItemSavedData.tickCarriedBy`): one turns, hides under what hides them from maps and is back,
+/// loses the map and has it again, and goes to another level and comes back. Then what a player wears, or
+/// what hides them, changes between two players' turns in one tick.
+module test.shared_maps
+
+import pack.repository.{Setup as PackSetup}
+import protocol.ids.{packet_names}
+import protocol.play.{ClientboundMapItemData}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, write_text}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, WORLDS, answer, load_nether, load_vanilla_data, one_player, stopped, use_item}
+import world.modes.{Difficulty, GameType}
+
+// How many the client `at` was last shown on the map, of the packets since last asked, or none
+// where none had decorations.
+fn shown(rig: mut Rig, at: usize) -> usize? {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var last: usize? = none
+    if let got = rig.clients[at].play_bytes {
+        for (id, body) in got {
+            if names[usize.wrap(id)] != "map_item_data" { continue }
+            var r = Reader.new(body.copy())
+            if let d = ClientboundMapItemData.read(mut r)!.decorations.shown { last = some(d.len()) }
+        }
+    }
+    rig.clients[at].play_bytes = some([])
+    return last
+}
+
+// Runs `command`, and checks how many the first and the last player are then shown.
+fn then(rig: mut Rig, command: str, first: usize?, last: usize?) {
+    _ = answer(mut rig, String(command))
+    // A map's decorations are sent every fifth time it's asked for.
+    rig.tick_n(12)
+    for (at, want) in [(0usize, first), (2usize, last)] {
+        let got = shown(mut rig, at)
+        assert(got == want, "{command}: client {at} was shown {got}, not {want}")
+    }
+}
+
+const PACKS: str = "build/hostile/shared_maps_packs"
+
+// What a pack's function may do between two players' maps in one tick: the advancement is Bob's every
+// 20th tick, once it's taken from him, and its reward, run in his turn after his maps, is what his tags say.
+fn write_pack() {
+    for dir in ["tags/item", "advancement", "function"] { make_dir_all("{PACKS}/hides/data/hides/{dir}")! }
+    make_dir_all("{PACKS}/hides/data/minecraft/tags/item")!
+    write_text("{PACKS}/hides/pack.mcmeta", String(#"{"pack":{"description":"","min_format":1,"max_format":9999}}"#))!
+    write_text("{PACKS}/hides/data/hides/advancement/turn.json", String(#"{"criteria":{"here":{"trigger":"minecraft:location"}},"rewards":{"function":"hides:turn"}}"#))!
+    let lines = [
+        #"execute if entity @s[tag=first] run item replace entity Ann armor.body with carved_pumpkin[equippable={slot:"body"}]"#,
+        #"execute if entity @s[tag=second] run item replace entity Ann armor.body with stone[equippable={slot:"body"}]"#,
+        "execute if entity @s[tag=reload] run reload",
+        "tag @s add done",
+    ]
+    write_text("{PACKS}/hides/data/hides/function/turn.mcfunction", lines.join("\n"))!
+    hides("")
+}
+
+// What hides who wears it from maps, from the next reload on, besides what vanilla has.
+fn hides(what: str) {
+    write_text("{PACKS}/hides/data/minecraft/tags/item/map_invisibility_equipment.json", "\{\"values\":[{what}]\}")!
+}
+
+// Bob's reward changes whether Ann is hidden, after his maps read what she carries and before Cat's turn.
+// Where Cat is sent decorations in that same tick, which is every fifth while they change, she's shown
+// what it came to. Bob turns to have them change, and stands still for a tick to move which fifth it is.
+fn in_turn(rig: mut Rig, reload: bool) {
+    var seen = [0, 0]
+    for n in 0usize..20 {
+        let k = n % 2
+        if reload { hides(if k == 0 { "\"minecraft:stone\"" } else { "" }) }
+        rig.console_fast("tag Bob {if reload or k == 1 { "remove" } else { "add" }} first")
+        rig.console_fast("tag Bob {if reload or k == 0 { "remove" } else { "add" }} second")
+        rig.console_fast(String("tag Bob remove done"))
+        rig.console_fast(String("advancement revoke Bob only hides:turn"))
+        var still = false
+        var done = false
+        for t in 0..40 {
+            if not still { rig.console_fast("execute as Bob at @s run tp @s ~ ~ ~ {t % 2 * 90} 0") }
+            _ = shown(mut rig, 2)
+            rig.tick()
+            let got = shown(mut rig, 2)
+            if answer(mut rig, "execute if entity @a[name=Bob,tag=done]").contains("Test passed") {
+                if let count = got {
+                    let want = if k == 0 { 2usize } else { 3usize }
+                    assert(count == want, "reload {reload}, turn {n}: Cat was shown {count}, not {want}")
+                    seen[k] += 1
+                }
+                done = true
+                break
+            }
+            // Once a turn, right after one is sent.
+            still = got != none and t < 6
+        }
+        assert(done, "reload {reload}, turn {n}: Bob's reward never ran")
+    }
+    assert(seen[0] > 0 and seen[1] > 0, "reload {reload}: Cat was shown {seen[0]} and {seen[1]} times")
+}
+
+pub fn main() {
+    write_pack()
+    var v = load_vanilla_data()
+    v.world.packs_setup = some(PackSetup { datapacks: String(PACKS), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, a) = one_player(v, RsaKey.generate(1024), "{WORLDS}/shared_maps", String("Ann"), true)
+    var rig = made
+    rig.server.set_level(some(LevelData.new_world(String("shared_maps"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)), String("shared_maps"), String("calcite"))
+    rig.server.find_packs_at_start()
+    for name in ["Bob", "Cat"] { _ = rig.join(String(name)) }
+    load_nether(mut rig)
+    for command in ["gamemode creative @a", "item replace entity Ann weapon.mainhand with map"] { _ = answer(mut rig, String(command)) }
+    rig.tick_n(2)
+    rig.send(a, use_item(1, 0.0f32, 0.0f32))
+    rig.tick_n(2)
+    for at in 0usize..3 { rig.clients[at].play_bytes = some([]) }
+    then(mut rig, "item replace entity @a inventory.0 with filled_map[map_id=0]", some(3), some(3))
+    then(mut rig, "time set 1", none, none)
+    then(mut rig, "execute as Bob at @s run tp @s ~ ~ ~ 90 0", some(3), some(3))
+    then(mut rig, "item replace entity Bob armor.head with carved_pumpkin", some(2), some(2))
+    then(mut rig, "item replace entity Bob armor.head with air", some(3), some(3))
+    then(mut rig, "item replace entity Bob inventory.0 with air", some(2), some(2))
+    then(mut rig, "item replace entity Bob inventory.0 with filled_map[map_id=0]", some(3), some(3))
+    // One in another level is left where they last were.
+    then(mut rig, "execute in the_nether run tp Bob 0 100 0", none, none)
+    rig.accept_pending(1)
+    then(mut rig, "execute in overworld run tp Bob 30 -60 0", some(3), some(3))
+    // Body equipment swapped for other, the slot full both before and after.
+    rig.console(#"item replace entity Ann armor.body with stone[equippable={slot:"body"}]"#)
+    rig.console(String("reload"))
+    assert(answer(mut rig, String("datapack list enabled")).contains("file/hides"), "the pack isn't on")
+    rig.tick_n(12)
+    in_turn(mut rig, false)
+    // And what hides a player changed by a reload.
+    rig.console(String("tag Bob add reload"))
+    in_turn(mut rig, true)
+    stopped(mut rig)
+    println("ok")
+}
