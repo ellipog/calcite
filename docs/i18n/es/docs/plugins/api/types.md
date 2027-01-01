@@ -585,6 +585,16 @@ Por qué va a cambiar el modo de juego de un jugador.
 | `forced` | 3 | El servidor pone a todos en el modo de juego predeterminado. |
 | `death` | 4 | La reaparición como espectador en un mundo extremo. |
 
+### Station
+
+Un bloque cuyo resultado recoge un jugador en `player_station_take`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `stonecutter` | 0 | Un cortapiedras. |
+| `loom` | 1 | Un telar. |
+| `cartography_table` | 2 | Una mesa de cartografía. |
+
 ### Adoption
 
 Cómo se transfirió al jugador durante un reinicio en caliente.

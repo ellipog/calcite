@@ -2073,3 +2073,43 @@ O cliente de um jogador enviou uma ação de clique personalizada, de um evento 
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `action` | `str` | não | O ID da ação, como `shop:buy`. |
 | `payload` | `nbt` | não | O que veio com ela. Pode ser qualquer tag NBT, não só um compound. Opcional. |
+
+## player_trade
+
+Um jogador está prestes a fazer uma troca com um aldeão ou vendedor ambulante. O evento é disparado uma vez por troca, antes de qualquer pagamento, e só se a troca fosse mesmo acontecer. Shift+clique e Ctrl+Q fazem uma troca por vez. Cancelar uma interrompe o clique, e as anteriores permanecem. Nenhum campo pode ser alterado. A troca também é descartada se um manipulador mudar as ofertas do comerciante ou o inventário, o cursor, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Matar o jogador ou remover o comerciante só acontece depois do clique inteiro, então cancele também.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | O aldeão ou vendedor ambulante. |
+| `offer` | `i32` | não | A posição da oferta na lista do comerciante, a partir de zero. |
+| `cost` | `item` | não | O que esta troca cobra do primeiro item pedido, já com desconto. |
+| `second_cost` | `item` | não | O que ela cobra do segundo item, se pedir um. Opcional. |
+| `result` | `item` | não | O que a troca dá. |
+| `batch` | `i32` | não | Número da troca neste clique, começando em um. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
+| `button` | `i32` | não | O botão do mouse ou a tecla da barra de acesso rápido. |
+
+## player_station_take
+
+Um jogador está prestes a retirar o resultado de um cortador de pedras, tear ou bancada de cartografia. O evento é disparado uma vez por retirada, antes de qualquer material ser gasto, e só se a retirada fosse mesmo acontecer. Shift+clique, Ctrl+Q e o clique duplo retiram um resultado por vez. Cancelar uma retirada interrompe o clique, e as anteriores permanecem. Nenhum campo pode ser alterado. A retirada também é descartada se um manipulador mudar o que está selecionado no menu ou o inventário, o cursor, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Matar o jogador ou remover o bloco só acontece depois do clique inteiro, então cancele também. Menus de `inventory_open_virtual` não o disparam.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O bloco, no mundo do jogador. Omitido se o menu foi aberto sem um bloco. Opcional. |
+| `station` | [`enum:Station`](types.md#station) | não | Qual é o bloco. Versões futuras podem acrescentar outros. |
+| `recipe` | `str` | não | O ID da receita, só para um cortador de pedras. Opcional. |
+| `inputs` | `nbt` | não | As pilhas de entrada inteiras antes desta retirada, por espaço. Um cortador de pedras tem só `0`. Um tear tem o estandarte em `0`, o corante em `1` e o desenho, se houver, em `2`. Uma bancada de cartografia tem o mapa em `0` e o que é acrescentado a ele em `1`. Espaços vazios são omitidos. |
+| `result` | `item` | não | O resultado como o menu o mostra. Um mapa ampliado ou bloqueado recebe o novo ID depois do evento. |
+| `batch` | `i32` | não | Número da retirada neste clique, começando em um. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
+| `button` | `i32` | não | O botão do mouse ou a tecla da barra de acesso rápido. |

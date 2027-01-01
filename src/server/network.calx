@@ -18,7 +18,7 @@ import plugin.abi_v1.{EVENT_THROWN_EGG_HATCH, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND
 import plugin.abi_v1.{CAP_MODDED_CLIENTS}
 import plugin.net_hooks.{CraftingTransfer, MAX_PAYLOAD}
 import plugin.recipes.{prepare as prepare_recipe_stream}
-import world.menu.{transfer_crafting}
+import world.menu.{taken_slot, trade_cost, transfer_crafting}
 
 import server.address_limit.{LatelyNamed, is_public, origin_key}
 import server.profile_cache.{ProfileCache}
@@ -73,6 +73,7 @@ import pack.vanilla.{data_path, vanilla_data}
 import pack.data.{Data}
 import pack.resources.{Resource, Resources, folder_ids, templates_now}
 import plugin.abi_v1.{EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_PLAYER_LEVEL_CHANGE}
+import plugin.abi_v1.{EVENT_PLAYER_STATION_TAKE, EVENT_PLAYER_TRADE, STATION_CARTOGRAPHY_TABLE, STATION_LOOM, STATION_STONECUTTER}
 import plugin.abi_v1.{EVENT_PLAYER_BED_ENTER, EVENT_PLAYER_BED_LEAVE, EVENT_PLAYER_BOOK_EDIT, EVENT_PLAYER_CUSTOM_CLICK, EVENT_PLAYER_GAME_MODE_CHANGE, EVENT_PLAYER_SIGN_CHANGE, GAME_MODE_CAUSE_CLIENT, GAME_MODE_CAUSE_COMMAND, GAME_MODE_CAUSE_DEATH, GAME_MODE_CAUSE_FORCED, GAME_MODE_CAUSE_PLUGIN}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE, event_info}
 import plugin.abi_v1.{AbiHandle, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_NORMAL, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_HANDLE, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE}
@@ -60019,13 +60020,7 @@ impl Network {
     // copy. A change to that source must survive the rejected plan.
     fn offered_craft(mut self, con: mut Connection, recipe: String, stack: Tag, slots: Slots, button: i32, input: i32, batch: i32) -> Tag? {
         let (result, _) = bundle_unmarked(stack)
-        let dim = con.player.dim
-        let teleport = con.player.teleport_id
-        let mode = con.player.mode
-        let selected = con.player.selected
-        let state = drop_cursor(con)
-        let menu = menu_identity(con)
-        let source = self.container_slots(con)
+        let seen = self.click_seen(con)
         // During shift crafting the live window still shows the first batch.
         // Read the private grid just before this take, without exposing its cursor.
         let width = if slots.kind == CRAFTING_MENU { 3 } else { 2 }
@@ -60038,15 +60033,7 @@ impl Network {
         }
         let fields = craft_fields(recipe, result, grid, width, button, input, batch)
         let outcome = self.client_player_event(mut con, EVENT_CRAFT_ITEM, fields, u64.MAX)
-        if outcome.cancelled or con.closing or con.gone or not in_world(con) or not player_alive(con) or con.player.dim != dim or con.player.teleport_id != teleport or con.player.mode != mode or con.player.selected != selected { return none }
-        if menu_identity(con) != menu or state != drop_cursor(con) or not self.container_valid(con) { return none }
-        if con.player.container != none {
-            let after = self.container_slots(con)
-            if source.kind != after.kind or source.container != after.container or source.next_map != after.next_map or source.map_facts != after.map_facts { return none }
-        }
-        for n in 0..MENU_SLOTS {
-            if not same_stack(source.inv.menu_slot(n), con.player.inventory.menu_slot(n)) or source.inv.bundle_pick(n) != con.player.inventory.bundle_pick(n) { return none }
-        }
+        if outcome.cancelled or not self.click_stands(con, seen) { return none }
         if outcome.changed("result") {
             let edited = outcome.field("result") else return none
             if not edited.java_equals(result) {
@@ -60055,6 +60042,123 @@ impl Network {
             }
         }
         return some(stack.copy())
+    }
+
+    // What a click staged on copies was planned from, before a handler could change it.
+    fn click_seen(self, con: Connection) -> ClickSeen {
+        return ClickSeen { dim: con.player.dim, teleport: con.player.teleport_id, mode: con.player.mode, selected: con.player.selected, cursor: drop_cursor(con), menu: menu_identity(con), slots: self.container_slots(con) }
+    }
+
+    // Whether all of it is still so, and the staged click may be done.
+    fn click_stands(mut self, con: Connection, seen: ClickSeen) -> bool {
+        if con.closing or con.gone or not in_world(con) or not player_alive(con) or con.player.dim != seen.dim or con.player.teleport_id != seen.teleport or con.player.mode != seen.mode or con.player.selected != seen.selected { return false }
+        if menu_identity(con) != seen.menu or seen.cursor != drop_cursor(con) or not self.container_valid(con) { return false }
+        if con.player.container != none {
+            let now = self.container_slots(con)
+            if seen.slots.kind != now.kind or seen.slots.container != now.container or seen.slots.next_map != now.next_map or seen.slots.map_facts != now.map_facts { return false }
+            // A merchant's offers can change without its menu, and a station's pick without its slots.
+            if seen.slots.offers != now.offers or seen.slots.hint != now.hint or seen.slots.active != now.active or seen.slots.selected != now.selected or seen.slots.patterns != now.patterns { return false }
+        }
+        for n in 0..MENU_SLOTS {
+            if not same_stack(seen.slots.inv.menu_slot(n), con.player.inventory.menu_slot(n)) or seen.slots.inv.bundle_pick(n) != con.player.inventory.bundle_pick(n) { return false }
+        }
+        return true
+    }
+
+    // Whether plugins are asked about each trade or take from the result of the menu `open`.
+    fn takes_asked(self, open: OpenContainer) -> bool {
+        if open.virtual_slots != none { return false }
+        if open.opening.kind == MERCHANT_MENU { return open.opening.trader != none and self.plugins_listen(EVENT_PLAYER_TRADE) }
+        return taken_slot(open.opening.kind) != none and self.plugins_listen(EVENT_PLAYER_STATION_TAKE)
+    }
+
+    // Asks plugins about the trade or the take that the staged step with the effects `fx` makes from
+    // the menu the player has open, the click's `batch`th. True where it makes none. The player still
+    // has everything as it was before the step.
+    fn take_allowed(mut self, con: mut Connection, fx: List<Effect>, button: i32, input: i32, batch: i32) -> bool {
+        var trade: i32? = none
+        var taken = false
+        for e in fx {
+            match e {
+                Effect.Traded(index) => trade = some(index),
+                Effect.Cut | Effect.Woven | Effect.Charted => taken = true,
+                _ => {},
+            }
+        }
+        if trade == none and not taken { return true }
+        let seen = self.click_seen(con)
+        let slots = seen.slots.copy()
+        let from = taken_slot(slots.kind) else return true
+        let result = stack_in(slots, from) else return false
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("result"), bundle_unmarked(result).0)
+        fields.insert(String("batch"), Tag.Int(batch))
+        fields.insert(String("action"), Tag.Int(input))
+        fields.insert(String("button"), Tag.Int(button))
+        if let index = trade {
+            let trader = trader_of(con) else return false
+            let (cost, second) = trade_cost(slots, index, self.items!) else return false
+            fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(trader))))
+            fields.insert(String("offer"), Tag.Int(index))
+            fields.insert(String("cost"), bundle_unmarked(cost).0)
+            if let also = second { fields.insert(String("second_cost"), bundle_unmarked(also).0) }
+        } else {
+            let station = if slots.kind == STONECUTTER_MENU { STATION_STONECUTTER } else if slots.kind == LOOM_MENU { STATION_LOOM } else { STATION_CARTOGRAPHY_TABLE }
+            fields.insert(String("station"), Tag.Int(i32.wrap(station)))
+            let at = if let open = con.player.container { open.opening.at } else { none }
+            if let (x, y, z) = at { fields.insert(String("pos"), Tag.IntArray([x, y, z])) }
+            if let (_, recipe) = taken_recipe(fx) { fields.insert(String("recipe"), Tag.Str(recipe)) }
+            var inputs = JavaHashMap<String, Tag>()
+            for n in 0..(if slots.kind == STONECUTTER_MENU { 1usize } else if slots.kind == LOOM_MENU { 3usize } else { 2usize }) {
+                if let part = stack_in(slots, n) { inputs.insert("{n}", bundle_unmarked(part).0) }
+            }
+            fields.insert(String("inputs"), Tag.Compound(inputs))
+        }
+        let outcome = self.client_player_event(mut con, if trade != none { EVENT_PLAYER_TRADE } else { EVENT_PLAYER_STATION_TAKE }, fields, u64.MAX)
+        return not outcome.cancelled and self.click_stands(con, seen)
+    }
+
+    // The takes of a station's click after its first, which left the slots `first`, each asked about
+    // and done before the next. True where it all went through, and false where a take was refused or
+    // something it set off closed the menu, once the client has been sent what there is.
+    fn station_takes(mut self, con: mut Connection, first: Slots, who: Clicker, slot: i32, button: i32, input: i32) -> bool {
+        let window = menu_identity(con)
+        var last = first.copy()
+        var more = last.quick_clicked != none or last.throw_clicked != none or last.gather != none
+        var batch = 1
+        while more {
+            let open = con.player.container.copy() else return true
+            var menu = open.menu.copy()
+            var next = self.container_slots(con)
+            next.used = menu.used.copy()
+            let items = self.items.take() else return true
+            var fx = List<Effect>()
+            more = menu.take_again(mut next, last, items, who, slot, button, mut fx)
+            self.items = some(items)
+            batch += 1
+            let kept = keeps_bound(con.player.inventory, next.inv, player_id(con), fx, self.items!, open.menu.carried, menu.carried)
+            if not kept or not self.take_allowed(mut con, fx, button, input, batch) or (input == THROW and self.drops_asked(con) and not self.allow_menu_throws(mut con, mut fx)) {
+                self.correct_drop(mut con, true)
+                return false
+            }
+            self.make_menu_maps(next.made_maps)
+            con.player.inventory = next.inv.copy()
+            if let now = mut con.player.container {
+                menu.used = next.used.copy()
+                now.menu = menu
+                now.held = next.container.copy()
+                now.selected = next.selected
+                now.cut = next.cut.copy()
+                now.patterns = next.patterns.copy()
+            }
+            self.menu_effects(mut con, fx)
+            if menu_identity(con) != window {
+                self.send_unclicked(mut con)
+                return false
+            }
+            last = next
+        }
+        return true
     }
 
     // The first edited batch can fill the last empty slot. The displayed
@@ -63054,7 +63158,8 @@ impl Network {
         }
         let watched = (input == THROW or input == SWAP or slot == OUTSIDE) and self.drops_asked(con)
         let crafting = slot == 0 and open.opening.kind == CRAFTING_MENU and self.watches_crafts() and open.menu.used != none
-        if watched or crafting or reserved != none { con.player.container = some(open.copy()) }
+        let asking = (taken_slot(open.opening.kind) == some(usize.wrap(slot)) or (open.opening.kind == LOOM_MENU and input == PICKUP_ALL)) and self.takes_asked(open)
+        if watched or crafting or asking or reserved != none { con.player.container = some(open.copy()) }
         open.menu.suppress()
         var fx = List<Effect>()
         slots.used = open.menu.used.copy()
@@ -63064,6 +63169,7 @@ impl Network {
         if open.opening.kind == MERCHANT_MENU and slot == 2 and ((input == QUICK_MOVE and (i32(c.button) == 0 or i32(c.button) == 1)) or (input == THROW and i32(c.button) == 1)) {
             slots.single_trade = true
         }
+        if asking { slots.single_trade = true }
         var receipts = List<(usize, Tag)>()
         // Whether a handler gave the craft another result than the one the client has shown.
         var remade = false
@@ -63085,18 +63191,18 @@ impl Network {
         // The client reports a prediction. Only the slots, cursor and effects
         // staged by the server decide whether this click can commit.
         if not keeps_bound(con.player.inventory, slots.inv, player_id(con), fx, self.items!, carried_was, open.menu.carried, input == CLONE or input == QUICK_CRAFT) {
-            if not watched and not crafting and reserved == none {
+            if not watched and not crafting and not asking and reserved == none {
                 open.menu.set_carried_marked(carried_was)
                 con.player.container = some(open)
             }
             if anvil { con.player.status.sent_xp = -1 }
-            self.correct_drop(mut con, true)
+            self.correct_take(mut con, fx)
             if off_hand { self.send_off_hand(mut con) }
             return true
         }
-        if watched or crafting or reserved != none {
-            if watched and not self.allow_menu_throws(mut con, mut fx) {
-                self.correct_drop(mut con, true)
+        if watched or crafting or asking or reserved != none {
+            if (asking and not self.take_allowed(mut con, fx, i32(c.button), input, 1)) or (watched and not self.allow_menu_throws(mut con, mut fx)) {
+                self.correct_take(mut con, fx)
                 if off_hand { self.send_off_hand(mut con) }
                 return true
             }
@@ -63138,7 +63244,7 @@ impl Network {
             spin_to(mut con, at, last)
         }
         self.make_menu_maps(slots.made_maps.copy())
-        open.menu.used = slots.used
+        open.menu.used = slots.used.copy()
         let broadcast = slots.broadcast
         con.player.inventory = slots.inv.copy()
         if holds_own(open.opening.kind) {
@@ -63199,6 +63305,8 @@ impl Network {
         // `MerchantResultSlot.onTake` -> `Villager.notifyTrade` -> `updateTrades` inside each
         // iteration, so newly unlocked level-up offers are visible to the next iteration
         // (CAL-1458).
+        if asking and trader_of(con) == none and not self.station_takes(mut con, slots, who, slot, i32(c.button), input) { return true }
+        var batch = 1
         var chained = slots.quick_clicked.copy()
         while chained != none and trader_of(con) != none {
             var next_slots = self.container_slots(con)
@@ -63212,8 +63320,9 @@ impl Network {
             let protected = if let current = con.player.container {
                 keeps_bound(con.player.inventory, next_slots.inv, player_id(con), next_fx, self.items!, current.menu.carried, current.menu.carried)
             } else { false }
-            if not protected {
-                self.correct_drop(mut con, true)
+            batch += 1
+            if not protected or (asking and not self.take_allowed(mut con, next_fx, i32(c.button), input, batch)) {
+                self.correct_take(mut con, next_fx)
                 return true
             }
             con.player.inventory = next_slots.inv.copy()
@@ -63244,12 +63353,13 @@ impl Network {
             let protected = if let current = con.player.container {
                 keeps_bound(con.player.inventory, next_slots.inv, player_id(con), next_fx, self.items!, current.menu.carried, current.menu.carried)
             } else { false }
-            if not protected {
-                self.correct_drop(mut con, true)
+            batch += 1
+            if not protected or (asking and not self.take_allowed(mut con, next_fx, i32(c.button), input, batch)) {
+                self.correct_take(mut con, next_fx)
                 return true
             }
             if self.drops_asked(con) and not self.allow_menu_throws(mut con, mut next_fx) {
-                self.correct_drop(mut con, true)
+                self.correct_take(mut con, next_fx)
                 return true
             }
             con.player.inventory = next_slots.inv.copy()
@@ -123978,6 +124088,29 @@ impl Network {
         }
     }
 
+    // `correct_drop` for a click whose staged step had the effects `fx`, where a trade may be among
+    // them. The client has already raised the offer's uses for each trade it expected, so it's sent the
+    // merchant's offers as they are. They go first: the slots that follow have it pick the offer its
+    // payments buy again, `MerchantContainer.updateSellItem`, and it has to find it among these. A
+    // server where no plugin could refuse the trade sends what vanilla does.
+    fn correct_take(mut self, con: mut Connection, fx: List<Effect>) {
+        var traded = false
+        for e in fx {
+            if let Effect.Traded(_) = e { traded = true }
+        }
+        if traded and (self.plugins_listen(EVENT_PLAYER_TRADE) or self.drops_asked(con)) and not (con.closing or con.gone or not in_world(con) or con.player.removed) {
+            if let trader = trader_of(con) {
+                let d = con.player.dim
+                if self.merchant_valid(con, trader) {
+                    let now = self.entities[d]!.value!.list.merchant_offers(trader)
+                    let villager = if let (kept, _, _, _) = self.entities[d]!.value!.list.merchant_state(trader) { kept } else { false }
+                    if let (offers, level, xp) = now { self.send_offers(mut con, offers, level, xp, villager) }
+                }
+            }
+        }
+        self.correct_drop(mut con, true)
+    }
+
     // `correct_drop` for a click in the player's own inventory. A menu a handler has opened by then
     // has no slots for the off hand, the armor or the 2x2 grid.
     fn correct_own_click(mut self, con: mut Connection) {
@@ -184004,7 +184137,7 @@ fn missed_durability(event: u32) -> EventOutcome? {
 fn missed_player_event(event: u32) -> EventOutcome {
     if event == EVENT_PLAYER_SIGN_COMMAND { return EventOutcome { cancelled: true, skipped: true } }
     if let change = missed_durability(event) { return change }
-    let transfer = event == EVENT_SULFUR_CUBE_SWALLOW or event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_ANVIL_PREPARE or event == EVENT_GRINDSTONE_PREPARE or event == EVENT_SMITHING_PREPARE or event == EVENT_ENCHANTING_PREPARE or event == EVENT_ENCHANTING_APPLY
+    let transfer = event == EVENT_SULFUR_CUBE_SWALLOW or event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PLAYER_TRADE or event == EVENT_PLAYER_STATION_TAKE or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_ANVIL_PREPARE or event == EVENT_GRINDSTONE_PREPARE or event == EVENT_SMITHING_PREPARE or event == EVENT_ENCHANTING_PREPARE or event == EVENT_ENCHANTING_APPLY
     return EventOutcome { cancelled: transfer, skipped: transfer }
 }
 
@@ -187463,6 +187596,18 @@ fn edited_int(outcome: EventOutcome, name: str, value: i32) -> i32 {
     if not outcome.changed(name) { return value }
     let Tag.Int(n) = outcome.field(name) ?? Tag.End else return value
     return n
+}
+
+// What a staged click was planned from (CAL-4088): where the player was and how, their cursor, the
+// menu they had open and its slots.
+struct ClickSeen {
+    dim: usize
+    teleport: i32
+    mode: GameType
+    selected: i32
+    cursor: (i32, Tag?)
+    menu: (u64, i32)
+    slots: Slots
 }
 
 fn menu_identity(con: Connection) -> (u64, i32) {
@@ -196067,6 +196212,8 @@ fn pickup_requires_a_deliverable_event() {
     assert(server.client_player_event(mut c, EVENT_ITEM_PICKUP, JavaHashMap<String, Tag>()).cancelled)
     assert(server.client_player_event(mut c, EVENT_ITEM_DROP, JavaHashMap<String, Tag>()).cancelled)
     assert(server.client_player_event(mut c, EVENT_CRAFT_ITEM, JavaHashMap<String, Tag>()).cancelled)
+    assert(server.client_player_event(mut c, EVENT_PLAYER_TRADE, JavaHashMap<String, Tag>()).cancelled)
+    assert(server.client_player_event(mut c, EVENT_PLAYER_STATION_TAKE, JavaHashMap<String, Tag>()).cancelled)
     assert(not server.client_player_event(mut c, EVENT_ITEM_CONSUMED, JavaHashMap<String, Tag>()).cancelled)
 }
 

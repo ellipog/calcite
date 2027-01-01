@@ -2073,3 +2073,43 @@ Klienten til en spiller sendte en egendefinert klikkhandling, fra en `custom`-kl
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `action` | `str` | nei | ID-en til handlingen, for eksempel `shop:buy`. |
 | `payload` | `nbt` | nei | Det som fulgte med. Det kan være en hvilken som helst NBT-tagg, ikke bare en compound. Valgfritt. |
+
+## player_trade
+
+En spiller er i ferd med å gjøre en byttehandel med en landsbyboer eller en omreisende handelsmann. Hendelsen utløses én gang per handel, før noe er betalt, og bare hvis handelen ville gått gjennom. Skift+klikk og Ctrl+Q gjør én handel om gangen. Avbryter du en, stopper klikket, og handlene før den blir stående. Ingen felter kan endres. Handelen faller også bort hvis en handler endrer tilbudene til handelsmannen eller inventaret, markøren, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. Å drepe spilleren eller fjerne handelsmannen skjer først når hele klikket er ferdig, så avbryt også.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Landsbyboeren eller den omreisende handelsmannen. |
+| `offer` | `i32` | nei | Tilbudets plass i listen til handelsmannen, fra null. |
+| `cost` | `item` | nei | Det denne handelen tar av den første varen den krever, med eventuell rabatt. |
+| `second_cost` | `item` | nei | Det den tar av den andre varen, hvis den krever en. Valgfritt. |
+| `result` | `item` | nei | Det handelen gir. |
+| `batch` | `i32` | nei | Handelens nummer i dette klikket, fra én. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. |
+| `button` | `i32` | nei | Museknappen eller hurtigtasten. |
+
+## player_station_take
+
+En spiller er i ferd med å ta resultatet fra en steinkutter, en vevstol eller et kartbord. Hendelsen utløses én gang per uttak, før noe er brukt opp, og bare hvis uttaket ville gått gjennom. Skift+klikk, Ctrl+Q og dobbeltklikk tar ett resultat om gangen. Avbryter du et uttak, stopper klikket, og uttakene før det blir stående. Ingen felter kan endres. Uttaket faller også bort hvis en handler endrer det som er valgt i menyen, eller inventaret, markøren, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. Å drepe spilleren eller fjerne blokken skjer først når hele klikket er ferdig, så avbryt også. Menyer fra `inventory_open_virtual` utløser den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Blokken i verdenen til spilleren. Utelates for en meny som ble åpnet uten en blokk. Valgfritt. |
+| `station` | [`enum:Station`](types.md#station) | nei | Hvilken blokk det er. Senere versjoner kan legge til flere. |
+| `recipe` | `str` | nei | ID-en til oppskriften, bare for en steinkutter. Valgfritt. |
+| `inputs` | `nbt` | nei | Hele stablene som ligger inne før dette uttaket, med plassnummer som nøkkel. En steinkutter har bare `0`. En vevstol har banneret i `0`, fargestoffet i `1` og et eventuelt mønster i `2`. Et kartbord har kartet i `0` og det som legges til, i `1`. Tomme plasser utelates. |
+| `result` | `item` | nei | Resultatet slik menyen viser det. Et kart som forstørres eller låses, får den nye ID-en etter hendelsen. |
+| `batch` | `i32` | nei | Uttakets nummer i dette klikket, fra én. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. |
+| `button` | `i32` | nei | Museknappen eller hurtigtasten. |
