@@ -3571,6 +3571,14 @@ impl LentWorlds for LentLevels {
         unsafe { _ = level.into_ptr() }
         return room
     }
+
+    fn previews(self, dim: usize, plugin: String) -> usize {
+        let lent = self.level(dim) else return 0
+        let level = unsafe { level_at(lent.at) }
+        let n = level.value.edits.previews(plugin)
+        unsafe { _ = level.into_ptr() }
+        return n
+    }
 }
 
 // The most bytes a page of a world's changes or an edit's undo takes.
@@ -19288,6 +19296,7 @@ impl Network {
     /// With `coalesce` off, recovery tests exercise every unheld request boundary.
     pub fn set_world_templates(mut self, folder: String) {
         self.world_templates = some(folder.copy())
+        if let d = mut self.driver.value { d.host.set_world_templates(folder) }
     }
 
     pub fn open_saving(mut self, players: own PlayerFiles, world: own String, coalesce: bool = true) {
@@ -43652,6 +43661,7 @@ impl Network {
         // (CAL-1737) is recorded, and a replay forces it: a host replacing another carries on
         // with its verdicts and its tape.
         var next = host
+        if let folder = self.world_templates { next.set_world_templates(folder) }
         next.start_chunk_events(mut self.link)
         next.bindings.world_borders = some(self.plugin_border_view())
         let (world_clocks, world_weather) = self.plugin_world_features()
@@ -51363,11 +51373,13 @@ impl Network {
         if provider { settings.insert("storage", Tag.Str(storage.copy())) }
         let expected = Tag.Compound(settings)
         var template: (String, String)? = none
+        var area: (i32, i32, i32, i32)? = none
         if let given = fields.find(String("source")) {
             if provider { fail String("Anvil templates cannot open in provider storage") }
             let Tag.Str(name) = given else fail String("invalid Anvil template name")
             let templates = job.templates else fail String("world-templates is not configured")
             template = some((templates.copy(), name.copy()))
+            if let Tag.IntArray(a) = fields.find(String("source_area")) { area = some((a[0], a[1], a[2], a[3])) }
         }
         // What's new is made beside its place and moved in whole, so a server killed meanwhile leaves
         // neither a world it doesn't know as its own nor one without settings, which never opens.
@@ -51379,7 +51391,7 @@ impl Network {
         let place = if not fresh {
             folder.copy()
         } else if let (templates, name) = template {
-            try stage_template(root, templates, name, copy_gate)
+            try stage_template(root, templates, name, area, copy_gate)
         } else {
             try stage_new(folder.copy())
         }
@@ -125296,6 +125308,9 @@ impl Network {
         for d in 0..self.levels.len() {
             if self.levels[d].edits.is_empty() { continue }
             self.levels[d].edits.expire(self.world.game_time)
+            // Placing one can take most of a tick and can't be split, so a world tries one a tick. The
+            // others don't ask for their chunks before it's their turn.
+            if let i = self.levels[d].edits.next_preview() { self.go_on_previewing(d, i) }
             let working = self.levels[d].edits.working()
             if working == 0 { continue }
             let share = (MAX_EDIT_RATE / working).max(1)
@@ -125308,6 +125323,7 @@ impl Network {
                     self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
                     continue
                 }
+                if self.levels[d].edits.jobs[i].previewing != none { continue }
                 if let area = self.levels[d].edits.jobs[i].copying { self.go_on_copying(d, i, area, share) } else { self.go_on_editing(d, i, share) }
                 self.levels[d].edits.jobs[i].close_row()
             }
@@ -125793,6 +125809,45 @@ impl Network {
         put_u64_le(mut ids, u64.wrap(uuid.0))
         put_u64_le(mut ids, u64.wrap(uuid.1))
         self.levels[d].edits.jobs[i].replaced(EditRow { x: r.x, y: r.y, z: r.z, state: 0, kind: ROW_REMOVE, data: ids })
+    }
+
+    // Tries the feature of the `i`th edit in the level `d` once the nine chunks about it are loaded,
+    // and keeps what it would change as rows.
+    fn go_on_previewing(mut self, d: usize, i: usize) {
+        let what = self.levels[d].edits.jobs[i].previewing.copy() else return
+        self.give_env(d)
+        self.levels[d].edits.jobs[i].phase = EDIT_RUNNING
+        let (x, y, z) = what.at
+        var missing = List<(i32, i32)>()
+        for cz in (z >> 4) - 1..(z >> 4) + 2 {
+            for cx in (x >> 4) - 1..(x >> 4) + 2 {
+                if not self.levels[d].full(ChunkPos { x: cx, z: cz }) { missing.push((cx, cz)) }
+            }
+        }
+        if not missing.is_empty() {
+            self.ask_plugin_chunks(d, missing)
+            return
+        }
+        let limit = self.edit_limit(d, i)
+        let now = self.world.game_time
+        self.levels[d].edits.jobs[i].done = 1
+        let (rows, entities) = match self.levels[d].preview_feature(Json.Str(what.feature.copy()), x, y, z, what.seed) {
+            ok(tried) => tried,
+            err(sign) => {
+                self.levels[d].edits.jobs[i].failed = sign
+                self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, now)
+                return
+            },
+        }
+        self.levels[d].edits.jobs[i].failed = entities
+        for r in rows {
+            if self.levels[d].edits.jobs[i].held() >= limit {
+                self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, now)
+                return
+            }
+            self.levels[d].edits.jobs[i].add_row(r)
+        }
+        self.levels[d].edits.jobs[i].finish(EDIT_DONE, now)
     }
 
     // Copies the next `share` blocks at most of the `i`th edit's area in the level `d` into rows, or

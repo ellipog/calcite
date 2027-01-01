@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | O ID da nova dimensão no namespace do plugin. |
-| `settings` | `bytes` | Um composto NBT: strings `dimension_type` e `generator` (ID de configurações de ruído do jogo base), inteiro longo `seed`, string opcional `storage` (`anvil` por padrão, ou o nome da `storage_claim` de um plugin) e string opcional `source` (nome do modelo Anvil, usado somente com `anvil` e se o destino não existir). Desde a API 1.11, a string `like` pode nomear um mundo carregado no lugar de `dimension_type`, `generator` e `seed`. O mundo novo é então gerado como ele, sem revelar a semente ao plugin. |
+| `settings` | `bytes` | Um composto NBT: strings `dimension_type` e `generator` (ID de configurações de ruído do jogo base), inteiro longo `seed`, string opcional `storage` (`anvil` por padrão, ou o nome da `storage_claim` de um plugin) e string opcional `source` (nome do modelo Anvil, usado somente com `anvil` e se o destino não existir). Desde a API 1.11, a string `like` pode nomear um mundo carregado no lugar de `dimension_type`, `generator` e `seed`. O mundo novo é então gerado como ele, sem revelar a semente ao plugin. A partir da API 1.186, `source_area`, um array de inteiros com o menor x e z e o maior x e z em blocos, copia só os arquivos de região do modelo que têm algum bloco dessa área. O resto é gerado, e os chunks forçados do modelo ficam de fora. É ignorado quando o mundo já existe, assim como `source`. |
 
 Resultado: [`handle:world`](README.md#handles). O mundo pendente.
 
@@ -958,3 +958,38 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 | `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## world_feature_preview
+
+Coloca na fila o teste de uma feature, como `minecraft:oak`, em qualquer posição de um mundo, sem mudar o mundo. Carrega os nove chunks ao redor da posição, e cada mundo testa uma feature por tick. Acompanhe-a com `world_edit_read`, que dá os blocos e os dados de entidades de bloco que ela colocaria como linhas que `world_edit` aceita, e esqueça-a com `world_edit_end`. Cada linha espera o bloco que estava ali, então, passadas a `world_edit`, elas respeitam as caixas de outros plugins, podem ser desfeitas e não mexem no que mudou desde então. Features de pacotes de dados e tipos de feature de plugins também funcionam. A mesma semente em um mundo sem mudanças dá as mesmas linhas. As linhas não são tudo o que `/place feature` faz: entidades não entram e são contadas como falhas, e ticks de bloco e atualizações de vizinhos também não entram. Uma feature desconhecida termina parada com -1 em `failed`, e uma que falha no meio, com -2, ambas sem linhas. Se uma parada tem 0 ou mais, faltou espaço e as linhas não estão completas. Uma que não encontra espaço termina como concluída, geralmente sem linhas. Retorna `bad_argument` para um ID sem namespace ou uma posição fora do mundo, e `budget_exceeded` se não houver mais espaço ou se 64 prévias do plugin já estiverem esperando nesse mundo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `feature` | `str` | O ID da feature, como `/place feature` aceita. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Onde testá-la. |
+| `seed` | `i64` | A semente de suas escolhas aleatórias. |
+
+Resultado: `i64`. O número da prévia, como o de uma edição.
+
+## world_template_list
+
+Os modelos de mundo que o dono do servidor colocou em `world-templates`, que `world_create` aceita como `source`. Cada um é uma linha com o nome, um espaço e quando a pasta `region` mudou pela última vez em milissegundos Unix, o mais novo primeiro. Versões futuras podem acrescentar mais dados à linha depois de outro espaço, então leia a data só até o próximo. A data é de quando arquivos foram adicionados ou removidos dessa pasta pela última vez, então um backup atualizado no lugar mantém a antiga. O dono pode guardar backups ali para um plugin restaurar. Lê o disco a cada chamada, então não a chame em todo tick. Lista no máximo 4.096, que nem sempre são os mais novos quando há mais, e deixa de fora pastas sem uma pasta `region` ou com um nome que `source` não aceita. Retorna `unsupported` se o dono não configurou uma pasta, `io_error` se ela não puder ser lida e `budget_exceeded` se os plugins esperaram demais por arquivos neste tick.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `str`. As linhas, vazio se não houver nenhuma.

@@ -91,7 +91,7 @@ import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_MI
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
-import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows, fits_page}
+import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, MAX_PREVIEWS, Previewing, count_rows, fits_page}
 import world.change_log.{MISSED_UNKNOWN}
 import world.guards.{GUARD_PAGE, GuardMessage, GuardSet, MAX_COMPONENT, MAX_MESSAGE, MAX_NAMES, read_guards}
 import world.chunk.{Chunk}
@@ -837,6 +837,10 @@ pub interface LentWorlds {
     }
     /// How many more bytes of edits `plugin` may queue in world `dim`.
     fn edit_room(self, dim: usize, plugin: String) -> usize {
+        return 0
+    }
+    /// How many previews of `plugin` in world `dim` haven't ended.
+    fn previews(self, dim: usize, plugin: String) -> usize {
         return 0
     }
     /// The guards of `plugin` in world `dim`, as `read_guards` takes them; none where the world is
@@ -2976,6 +2980,8 @@ pub struct Bindings {
     pub edit_serial: i64 = 0
     /// The bytes of the edits the plugin's calls before this one queued since the last tick, by world.
     pub edits_waiting: List<(u64, usize)> = []
+    /// How many of those are previews, by world.
+    pub previews_waiting: List<u64> = []
     /// The worlds the plugin watches the changes of.
     pub watching: List<u64> = []
     pub secondary_break: bool = false
@@ -3189,6 +3195,7 @@ pub struct CallAside {
     travelling: (String, usize, i64, List<(u64, usize)>)?
     edit_serial: i64
     edits_waiting: List<(u64, usize)>
+    previews_waiting: List<u64>
     watching: List<u64>
     secondary_break: bool
     online: Shared<List<OnlinePlayer>>?
@@ -3249,7 +3256,7 @@ impl Bindings {
         self.fill_online()
         let held = CallAside {
             menu_owner: self.menu_owner.take(), menu_serial: self.menu_serial, mining: self.mining.take(), batch_mining: self.batch_mining.take(),
-            restoring: self.restoring.take(), resolving: self.resolving.take(), travelling: self.travelling.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), watching: self.watching.copy(),
+            restoring: self.restoring.take(), resolving: self.resolving.take(), travelling: self.travelling.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), previews_waiting: self.previews_waiting.copy(), watching: self.watching.copy(),
             secondary_break: self.secondary_break, online: self.online.take(), everyone: self.everyone.take(), profiles: self.profiles.take(), worlds: self.worlds.take(), owners: self.owners.take(),
             region: self.region, region_world: self.region_world, region_player: self.region_player, unrouted: self.unrouted, service_clock: self.service_clock,
             whole: self.whole, placed: self.placed.take(), ordered: self.ordered.take(), in_level: self.in_level, midway: self.midway, plugin: self.plugin,
@@ -3262,6 +3269,7 @@ impl Bindings {
         self.menu_serial = 0
         self.edit_serial = 0
         self.edits_waiting = []
+        self.previews_waiting = []
         self.watching = []
         self.secondary_break = false
         self.region = 0
@@ -3289,6 +3297,7 @@ impl Bindings {
         self.travelling = held.travelling
         self.edit_serial = held.edit_serial
         self.edits_waiting = held.edits_waiting
+        self.previews_waiting = held.previews_waiting
         self.watching = held.watching
         self.secondary_break = held.secondary_break
         self.online = held.online
@@ -9191,6 +9200,24 @@ impl HostV1 for CoreHost {
         return self.change_ally_rule(ctx, player, key, String())
     }
 
+    // `player_send` by UUID, from any world. Someone who isn't here is an answer and not an error, so
+    // a handler that told them as they left doesn't fail for it.
+    fn player_send_to(mut self, ctx: CtxToken, uuid: Uuid, text: List<u8>, overlay: bool) -> i32 {
+        if text.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        let (checked, bytes) = match checked_wire(text, self.message_codecs()) {
+            ok(c) => c,
+            err(status) => return status,
+        }
+        let online = self.directory() else return STATUS_WRONG_PHASE
+        for p in online.value {
+            if p.info.uuid_most != uuid.most or p.info.uuid_least != uuid.least { continue }
+            if p.departing { return 0 }
+            let status = self.queue_player(PlayerChange.Send(p.info.player, checked, overlay), bytes)
+            return if status == STATUS_OK { 1 } else { status }
+        }
+        return 0
+    }
+
     fn player_set_prefix(mut self, ctx: CtxToken, player: AbiHandle, prefix: String) -> i32 {
         if prefix.len() > 256 { return STATUS_BAD_ARGUMENT }
         return self.queue_player(PlayerChange.Prefix(player.raw, prefix.copy()), prefix.len(), some(player))
@@ -10447,6 +10474,33 @@ impl HostV1 for CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    fn world_feature_preview(mut self, ctx: CtxToken, world: AbiHandle, feature: String, pos: BlockPos, seed: i64, out: mut i64) -> i32 {
+        if not valid_target(feature) or feature == "*" { return STATUS_BAD_ARGUMENT }
+        let (levels, dim, id) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let (low, high) = levels.height(dim) else return STATUS_STALE_HANDLE
+        // The chunks beside it are read too.
+        if pos.y < low or pos.y >= high or pos.x < -29999984 or pos.x >= 29999984 or pos.z < -29999984 or pos.z >= 29999984 { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        let serial = s.value.bindings!.edit_serial
+        if serial == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        let left = edits_left(levels.edit_room(dim, id), s.value.bindings!.edits_waiting, e.value.edits, world.raw)
+        var previews = levels.previews(dim, id)
+        for at in s.value.bindings!.previews_waiting { if at == world.raw { previews += 1 } }
+        for (at, job) in e.value.edits { if at == world.raw and job.previewing != none { previews += 1 } }
+        if previews >= MAX_PREVIEWS or e.value.edits.len() >= MAX_CALL_EDITS or left == 0 or not s.value.reserve(64 + feature.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        out = serial + i64.wrap(e.value.edits.len())
+        let what = Previewing { feature: feature.copy(), at: (pos.x, pos.y, pos.z), seed: seed }
+        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, flags: 0, rate: 1, rows: [], total: 1, previewing: some(what) }))
+        return leave(s, e, STATUS_OK)
+    }
+
     fn world_copy(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, kinds: u32, rate: i32, out: mut i64) -> i32 {
         if rate < 1 or rate > MAX_EDIT_RATE or kinds > 7 { return STATUS_BAD_ARGUMENT }
         let (levels, dim, id) = match self.own_world(world) {
@@ -11379,6 +11433,11 @@ impl HostV1 for CoreHost {
                 let Tag.Str(template) = given else return STATUS_BAD_ARGUMENT
                 if not template_name(template) { return STATUS_BAD_ARGUMENT }
                 if not anvil { return STATUS_UNSUPPORTED }
+            }
+            if let given = fields.find(String("source_area")) {
+                let Tag.IntArray(area) = given else return STATUS_BAD_ARGUMENT
+                if area.len() != 4 or not fields.contains("source") or area[0] > area[2] or area[1] > area[3] { return STATUS_BAD_ARGUMENT }
+                for at in area { if at < -30000000 or at >= 30000000 { return STATUS_BAD_ARGUMENT } }
             }
         }
         if not same_ns or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
@@ -13880,6 +13939,16 @@ impl HostV1 for CoreHost {
     fn data_folder_list(mut self, ctx: CtxToken, path: String, out: mut String) -> i32 {
         _ = ctx
         let answer = self.data_folder(FolderAsk.List(path.copy()))
+        out = String.from_utf8(answer.data) ?? String()
+        return answer.status
+    }
+
+    fn world_template_list(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        if self.sensing() or ctx.in_load() { return STATUS_WRONG_PHASE }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let answer = h.value.world_templates(token)
+        unsafe { _ = h.into_ptr() }
         out = String.from_utf8(answer.data) ?? String()
         return answer.status
     }

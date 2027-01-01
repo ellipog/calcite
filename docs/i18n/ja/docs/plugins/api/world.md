@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | プラグインの名前空間内にある新しいディメンションの ID。 |
-| `settings` | `bytes` | NBT コンパウンド: 文字列の `dimension_type` と `generator`（バニラのノイズ設定 ID）、long 型の `seed`、任意の文字列 `storage`（既定値の `anvil`、またはプラグインの `storage_claim` の名前）、任意の文字列 `source`（`anvil` を使い、保存先が存在しない場合にだけ使う Anvil テンプレート名）。API 1.11 以降は、`dimension_type`、`generator`、`seed` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。 |
+| `settings` | `bytes` | NBT コンパウンド: 文字列の `dimension_type` と `generator`（バニラのノイズ設定 ID）、long 型の `seed`、任意の文字列 `storage`（既定値の `anvil`、またはプラグインの `storage_claim` の名前）、任意の文字列 `source`（`anvil` を使い、保存先が存在しない場合にだけ使う Anvil テンプレート名）。API 1.11 以降は、`dimension_type`、`generator`、`seed` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。API 1.186 以降の `source_area` は、ブロック単位の最小の x と z、最大の x と z を並べた int 配列で、その範囲のブロックを含むテンプレートのリージョンファイルだけをコピーします。残りは生成され、テンプレートの強制読み込みチャンクはコピーされません。ワールドがすでに存在する場合は、`source` と同じく無視されます。 |
 
 結果: [`handle:world`](README.md#handles). 保留中のワールド。
 
@@ -958,3 +958,38 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 | `world` | [`handle:world`](README.md#handles) | 読み込み済みのワールド。 |
 
 成功時は 0 を返します。
+
+## world_feature_preview
+
+`minecraft:oak` などの feature を、ワールドを変えずに任意の位置で試す処理をキューに入れます。位置の周囲 9 チャンクを読み込み、1 つのワールドで試すのは 1 ティックに 1 つです。`world_edit_read` で進み具合を確認すると、設置されるはずのブロックとブロックエンティティのデータを `world_edit` が受け取る行として読めます。不要になったら `world_edit_end` で破棄します。各行は元のブロックを期待値に持つので、`world_edit` に渡すと、ほかのプラグインの保護範囲を守り、取り消しができ、その後に変わった場所には触れません。データパックの feature とプラグインの feature タイプも使えます。変わっていないワールドで同じシードを使うと、同じ行になります。行は `/place feature` の動作すべてではありません。エンティティは含まれず失敗として数えられ、ブロックティックと隣接ブロックの更新も含まれません。不明な feature は `failed` が -1、途中で失敗した feature は -2 で停止し、どちらも行はありません。停止して 0 以上なら空きが足りず、行は途中までです。置く場所が見つからない feature は完了になり、たいてい行はありません。名前空間のない ID やワールド外の位置には `bad_argument`、空きがないときや、そのワールドでこのプラグインのプレビューがすでに 64 件待っているときは `budget_exceeded` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `feature` | `str` | `/place feature` が受け取る feature の ID。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 試す位置。 |
+| `seed` | `i64` | ランダムな選択に使うシード。 |
+
+結果: `i64`. プレビューの番号。編集の番号と同じように使います。
+
+## world_template_list
+
+サーバーの所有者が `world-templates` に置いたワールドテンプレートの一覧です。`world_create` の `source` に使えます。1 行に 1 つ、名前、空白、`region` フォルダーが最後に変わった時刻（Unix ミリ秒）が入り、新しいものから順に並びます。今後のバージョンでは、さらに空白を挟んで項目が増えることがあるので、時刻は次の空白までを読んでください。時刻は、そのフォルダーに最後にファイルが追加または削除された時点です。その場で更新したバックアップの時刻は古いままです。所有者がここにバックアップを置けば、プラグインはそこから復元できます。呼び出すたびにディスクを読むので、毎ティック呼び出さないでください。最大 4,096 件で、それより多い場合は最新のものとは限りません。`region` フォルダーがないものや、`source` が受け取らない名前のものは含まれません。所有者がフォルダーを設定していなければ `unsupported`、読めなければ `io_error`、そのティックでプラグインがファイルを待ちすぎていれば `budget_exceeded` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `str`. 各行。1 つもなければ空。

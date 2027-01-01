@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `name` | `str` | Den nye dimensjonens ID i pluginens navnerom. |
-| `settings` | `bytes` | En NBT-compound med strengene `dimension_type` og `generator` (ID for støyinnstillinger i vanilla), `seed` som long og eventuelt strengene `storage` (standard er `anvil`, ellers navnet fra en plugins `storage_claim`) og `source` (navn på en Anvil-mal, bare brukt med `anvil` og hvis målet ikke finnes). Fra API 1.11 kan strengen `like` navngi en lastet verden i stedet for `dimension_type`, `generator` og `seed`. Den nye verdenen genereres da som den, uten at pluginen får vite seedet. |
+| `settings` | `bytes` | En NBT-compound med strengene `dimension_type` og `generator` (ID for støyinnstillinger i vanilla), `seed` som long og eventuelt strengene `storage` (standard er `anvil`, ellers navnet fra en plugins `storage_claim`) og `source` (navn på en Anvil-mal, bare brukt med `anvil` og hvis målet ikke finnes). Fra API 1.11 kan strengen `like` navngi en lastet verden i stedet for `dimension_type`, `generator` og `seed`. Den nye verdenen genereres da som den, uten at pluginen får vite seedet. Fra API 1.186 kopierer `source_area`, en int-array med minste x og z og største x og z i blokker, bare de regionfilene i malen som har en blokk i det området. Resten genereres, og malens tvangslastede chunker blir ikke med. Det ignoreres når verdenen allerede finnes, slik `source` blir. |
 
 Resultat: [`handle:world`](README.md#handles). Verdenen som venter på å bli åpnet.
 
@@ -958,3 +958,38 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 | `world` | [`handle:world`](README.md#handles) | Den lastede verdenen. |
 
 Returnerer 0 når kallet lykkes.
+
+## world_feature_preview
+
+Setter i kø en prøve av en feature, for eksempel `minecraft:oak`, hvor som helst i en verden, uten å endre verdenen. Den laster de ni chunkene rundt posisjonen, og en verden prøver én feature per tick. Følg den med `world_edit_read`, som gir blokkene og blokkenhetsdataene den ville satt, som rader `world_edit` tar imot, og glem den med `world_edit_end`. Hver rad forventer blokken som var der. Sendt gjennom `world_edit` respekterer radene derfor boksene til andre plugins, kan angres og lar det som er endret siden, være i fred. Features fra datapakker og feature-typer fra plugins virker også. Samme seed i en uendret verden gir de samme radene. Radene er ikke alt `/place feature` gjør: Entiteter er ikke med og telles som mislykket, og blokkticks og nabooppdateringer er heller ikke med. En ukjent feature ender stoppet med -1 i `failed`, og en som feiler underveis, med -2, begge uten rader. Har en stoppet 0 eller mer, var det ikke plass nok, og radene er ufullstendige. En som ikke finner plass, ender som ferdig, vanligvis uten rader. Returnerer `bad_argument` for en ID uten navnerom eller en posisjon utenfor verdenen, og `budget_exceeded` når det ikke er plass igjen eller 64 av pluginens forhåndsvisninger allerede venter i den verdenen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `feature` | `str` | ID-en til featuren, slik `/place feature` tar den. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Hvor den skal prøves. |
+| `seed` | `i64` | Seeden for de tilfeldige valgene. |
+
+Resultat: `i64`. Nummeret på forhåndsvisningen, som for en redigering.
+
+## world_template_list
+
+Verdensmalene serverens eier har lagt i `world-templates`, som `world_create` tar som `source`. Hver er en linje med navnet, et mellomrom og når mappen `region` sist ble endret i Unix-millisekunder, den nyeste først. Senere versjoner kan legge til mer på linjen etter et nytt mellomrom, så les tidspunktet bare frem til det neste. Tidspunktet er når filer sist ble lagt til i eller fjernet fra mappen, så en sikkerhetskopi som oppdateres på stedet, beholder det gamle. En eier kan ha sikkerhetskopier der som en plugin gjenoppretter fra. Den leser disken hver gang, så ikke kall den hver tick. Lister høyst 4 096, som ikke alltid er de nyeste når det finnes flere, og utelater mapper uten en `region`-mappe eller med et navn `source` ikke tar. Returnerer `unsupported` når eieren ikke har satt en mappe, `io_error` hvis den ikke kan leses, og `budget_exceeded` når plugins har ventet for lenge på filer i denne ticken.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Linjene, tomt hvis det ikke er noen.
