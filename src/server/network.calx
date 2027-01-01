@@ -483,7 +483,7 @@ import plugin.abi_v1.{STATUS_OUT_OF_REGION, STATUS_SERVICE_FAILED}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{FirstLevel, file_date, gzipped, join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{WorldGenSettings, stem_type, world_gen_id}
-import server.i18n.{log_world_is_copy, log_older_world_brought, log_older_world_brings, log_older_world_fallback, log_older_world_kind, log_older_world_no_level, log_older_world_rules, log_older_world_unused, log_world_folder_slow, rule_everywhere}
+import server.i18n.{log_world_is_copy, log_older_world_brought, log_older_world_brings, log_older_world_fallback, log_older_world_kind, log_older_world_no_level, log_older_world_rules, log_older_world_unused, log_world_folder_slow, rule_everywhere, rule_here}
 import server.watchdog.{Watch as WatchdogNote}
 import storage.older_worlds.{clear_older, OlderKind, bring_in, is_noted, look_beside, note_older, older_beside, rules_kept, stage_older}
 import storage.world_templates.{FolderProblem, clone_world as clone_world_folder, look_to_clone, look_to_remove, move_world_out, remove_world as remove_world_folder, replace_settings, stage_new, write_settings}
@@ -724,7 +724,7 @@ import world.maps.{Carrier, Carriers, DECORATION_TYPES, MapData, MapLoan, MapSen
 import world.boss_bars.{BossBar, BossSent, Viewer as BarViewer, color_named, overlay_named, same_text, saved_id as boss_bars_id, BarWish}
 import world.map_items.{is_filled_map}
 import world.scheduled.{ScheduledEvents, Scheduled as ScheduledRun, saved_id as scheduled_id}
-import world.game_rule_map.{GameRuleMap, RULES, game_rules_id, rule_enabled, rule_is_number, rule_of_world, rule_range}
+import world.game_rule_map.{GameRuleMap, RULES, game_rules_id, read_rules, rule_enabled, rule_is_number, rule_of_world, rule_range}
 import world.raids.{RaidNews, RaidView, raid_at, LOSS, MAX_OMEN, ONGOING, PRE_RAID_TICKS, Raid, Raids, STOPPED, VICTORY, dist_sqr as raid_dist, raider_types, raid_name, raid_name_remaining, raid_over_name, raids_id, ravager_rider, status_name as raid_status_word}
 import world.stopwatches.{Watch, stopwatches_id}
 import world.scoreboard.{ALLY_TAME, Allegiance, Change, Objective, Scoreboard, RULE_ALWAYS, RULE_OTHER_TEAMS, RULE_OWN_TEAM, ScoreSent, Team, collision_name, color_name, color_rgb, format_on_wire, read_only, saved_id as scoreboard_id, slot_name, slot_of, team_pushes, visibility_name, criteria_named}
@@ -16760,6 +16760,8 @@ pub struct Network {
     // What plugins are told of the settings that stay as they were at the start.
     start_settings: List<(str, Tag)> = List<(str, Tag)>()
     dynamic_root: String? = none
+    // Whether `set_world_state` already read each dimension's own saved rules and clocks.
+    world_rules_loaded: bool = false
     // The threads that write each open world's region files, once a plugin may read those, `know_writers`.
     writers: List<WorldWriters> = []
     world_templates: String? = none
@@ -21942,12 +21944,29 @@ impl Network {
     /// as `applyInitialSettings` sets it up, each level's random is seeded, and each level that
     /// can have weather has its rain and thunder as `prepareWeather` sets them.
     pub fn set_world_state(mut self, state: own WorldState) {
-        let WorldState { weather: weather, clocks: clocks, borders: given_borders, dimension_settings: dimension_settings, rules: rules, pause_when_empty: pause_when_empty, max_world_size: max_world_size, max_chained: max_chained, seeds: given_seeds, trader: trader, trader_seed: trader_seed, tickets: given_tickets, sequences: sequences, allow_flight: allow_flight, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: given_fights, game_rules: game_rules, stopwatches: stopwatches, plugin_types: plugin_types, guards: given_guards, raids: given_raids, raid_seeds: raid_seeds } = state
+        let WorldState { weather: weather, clocks: clocks, borders: given_borders, dimension_settings: dimension_settings, rules: rules, pause_when_empty: pause_when_empty, max_world_size: max_world_size, max_chained: max_chained, seeds: given_seeds, trader: trader, trader_seed: trader_seed, tickets: given_tickets, sequences: sequences, allow_flight: allow_flight, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: given_fights, game_rules: game_rules, dimension_rules: given_dimension_rules, dimension_clocks: given_dimension_clocks, stopwatches: stopwatches, plugin_types: plugin_types, guards: given_guards, raids: given_raids, raid_seeds: raid_seeds } = state
         var borders = given_borders
         var seeds = given_seeds
         var fights = given_fights
         var raids = given_raids
         var guards = given_guards
+        var dimension_rules = given_dimension_rules
+        var dimension_clocks = given_dimension_clocks
+        if not dimension_rules.is_empty() or not dimension_clocks.is_empty() {
+            self.world_rules_loaded = true
+        }
+        let was_apart = self.world.rules_apart
+        if was_apart {
+            self.world.rules_apart = false
+            for d in 1..self.world.dims.len() {
+                self.world.dims[d].own_rules = none
+                self.world.dims[d].own_rules_shown = none
+                if self.world.dims[d].clocks_apart {
+                    self.world.dims[d].clocks_apart = false
+                    self.world.dims[d].clocks_override = none
+                }
+            }
+        }
         self.world.weather = weather
         self.world.clocks = clocks
         self.world.game_rules = game_rules
@@ -21969,6 +21988,20 @@ impl Network {
             if d < dimension_settings.len() {
                 if let saved = dimension_settings[d] {
                     self.world.dims[d].settings_from(saved, self.world.clocks, mut self.logs)
+                }
+            }
+            if d > 0 and d < dimension_rules.len() {
+                if let saved = dimension_rules[d].take() {
+                    var mine = saved
+                    if let on = self.world.dims[d].pvp_override { mine.set(String("pvp"), if on { 1 } else { 0 }) }
+                    if let on = self.world.dims[d].spawn_mobs_override { mine.set(String("spawn_mobs"), if on { 1 } else { 0 }) }
+                    self.world.dims[d].own_rules = some(mine)
+                }
+            }
+            if d > 0 and d < dimension_clocks.len() {
+                if let saved = dimension_clocks[d].take() {
+                    self.world.dims[d].clocks_override = some(saved)
+                    self.world.dims[d].clocks_apart = true
                 }
             }
             // Its dragon fight, as it saved it or new (D586).
@@ -22025,6 +22058,7 @@ impl Network {
             let sky_clocks = self.clocks_in(d)
             self.world.dims[d].update_sky_brightness(sky_clocks)
         }
+        if was_apart { self.settle_rules() }
         self.rules_shown = none
         self.publish_world_state()
     }
@@ -22356,7 +22390,11 @@ impl Network {
     }
 
     pub fn open_saving(mut self, players: own PlayerFiles, world: own String, coalesce: bool = true) {
+        let had_root = self.dynamic_root != none
         self.dynamic_root = some(world.copy())
+        if not had_root and self.world.rules_apart and not self.levels_ready and not self.world_rules_loaded {
+            self.load_own_rules_from_disk()
+        }
         // The plugins were told of none as they were installed, before this.
         self.facts_told = none
         if let err(why) = clear_older(world.copy()) { self.logs.push(Entry.warn("Could not clear away the copy of an older world that a stop cut short: {why}")) }
@@ -25576,6 +25614,8 @@ impl Network {
                 saving.save(Save.DimensionData(self.world.dims[d].id.copy(), guards_id(), packed))
             }
             if let own_one = self.unkept_uuids.remove(d) { saving.save(Save.DimensionData(self.world.dims[d].id.copy(), metadata_id(), uuid_data(own_one))) }
+            if let packed = self.world.dims[d].take_clocks_save() { saving.save(Save.DimensionData(self.world.dims[d].id.copy(), clocks_id(), packed)) }
+            if let packed = self.world.dims[d].take_rules_save() { saving.save(Save.DimensionData(self.world.dims[d].id.copy(), game_rules_id(), packed)) }
             // Its raids, where they've changed or are new (CAL-170).
             if self.world.dims[d].raids.dirty {
                 self.world.dims[d].raids.dirty = false
@@ -26571,6 +26611,12 @@ impl Network {
             let dim = self.world.dims[d].id.copy()
             if let packed = self.guards_to_save(d) { out.push(Save.DimensionData(dim.copy(), guards_id(), packed)) }
             if let own_one = self.unkept_uuids.get(d) { out.push(Save.DimensionData(dim.copy(), metadata_id(), uuid_data(own_one))) }
+            if let clocks = self.world.dims[d].clocks_override {
+                if self.world.dims[d].clocks_apart and clocks.dirty { out.push(Save.DimensionData(dim.copy(), clocks_id(), clocks.pack())) }
+            }
+            if let own_ones = self.world.dims[d].own_rules {
+                if own_ones.dirty { out.push(Save.DimensionData(dim.copy(), game_rules_id(), own_ones.pack())) }
+            }
             if self.world.dims[d].raids.dirty {
                 out.push(Save.DimensionData(dim.copy(), raids_id(), self.world.dims[d].raids.pack()))
             }
@@ -30321,7 +30367,7 @@ impl WholeTick for Network {
                 if self.world.dims[d].inactive { continue }
                 let goes_on = self.world.dims[d].rules.advance_time
                 if let clocks = mut self.world.dims[d].clocks_override { clocks.tick(goes_on) }
-                if goes_on and self.world.dims[d].clocks_override != none { self.world.dims[d].border.dirty = true }
+                if goes_on and self.world.dims[d].clocks_override != none and not self.world.dims[d].clocks_apart { self.world.dims[d].border.dirty = true }
             }
             self.share_clocks()
             // The time that passes is no change to tell.
@@ -47529,6 +47575,7 @@ impl Network {
         self.bind_plugin_recipes()
         self.refresh_plugin_previews(previous, Set<String>())
         self.rules_shown = none
+        self.settle_rules()
         self.publish_world_state()
         self.refresh_plugin_resource_pack()
         self.plugin_hosts += 1
@@ -48234,7 +48281,20 @@ impl Network {
         if temporary { self.temporary_worlds.insert(d) }
         if is_new {
             if let Tag.Compound(own_rules) = wanted.find(String("rules")) {
-                for (rule, value) in own_rules { self.give_own_rule(d, rule, value.number_bool() ?? false) }
+                for (rule, value) in own_rules {
+                    let on = value.number_bool() ?? false
+                    if self.world.has_own_rules(d) {
+                        let v = if on { 1 } else { 0 }
+                        if let mine = mut self.world.dims[d].own_rules { mine.set(rule.copy(), v) }
+                        self.rule_put(d, rule, v)
+                    } else {
+                        self.give_own_rule(d, rule, on)
+                    }
+                }
+                if self.world.has_own_rules(d) {
+                    self.show_own_rules(d)
+                    self.publish_world_state()
+                }
             }
         }
         if let parts = asked { self.worlds_made.insert(d, parts) }
@@ -48340,7 +48400,7 @@ impl Network {
                 if its.number_int() != some(value) { differing.push(rule.copy()) }
             }
         }
-        if not differing.is_empty() { self.logs.push(Entry.warn(log_older_world_rules(self.locale, name.to_string(), differing.join(", "), join_path(place, "data/minecraft/game_rules.dat")))) }
+        if not self.world.rules_apart and not differing.is_empty() { self.logs.push(Entry.warn(log_older_world_rules(self.locale, name.to_string(), differing.join(", "), join_path(place, "data/minecraft/game_rules.dat")))) }
     }
 
     // The open world with the UUID that Paper left in the folder of `name`, none where it left none there.
@@ -56662,6 +56722,14 @@ impl Network {
             self.open_dynamic_anvil_journal(d)
         }
         self.dynamic_handles.insert(d, WorldOpens.handle(sequence).raw)
+        if self.world.rules_apart and d > 0 {
+            // A new world begins with vanilla's.
+            let fresh = GameRuleMap.fresh(self.world_features() & MINECART_IMPROVEMENTS != 0)
+            self.take_own_rules(d, fresh)
+            self.take_own_clocks(d, true)
+            self.go_by_rules(d)
+            self.share_clocks()
+        }
         self.publish_world_state()
         return d
     }
@@ -57195,6 +57263,7 @@ impl Network {
         }
         self.plugins_leave()
         self.live_reloading()
+        self.settle_rules()
         let due = if let d = self.driver.value { d.host.starts_due() } else { List<u32>() }
         for p in due { self.interactive_menus_close(p) }
         let swapped = if self.allowed() {
@@ -57774,7 +57843,7 @@ impl Network {
     }
 
     fn world_row(self, d: usize, clocks: Clocks, frame: own Shared<ClockFrame>) -> WorldRow {
-        var row = WorldRow { void_rule: self.levels[d].void_rule, clocks: some(frame), own_clocks: self.world.dims[d].clocks_override != none, world: self.plugin_world_handle(d), type_id: u32.wrap(self.world.dims[d].type_id), difficulty: u32.wrap(self.difficulty_in(d).id()), biome_count: u32.wrap(self.biome_count()) }
+        var row = WorldRow { void_rule: self.levels[d].void_rule, clocks: some(frame), own_clocks: self.world.dims[d].clocks_override != none, world: self.plugin_world_handle(d), rules: if self.world.has_own_rules(d) { self.world.dims[d].own_rules_shown.copy() } else { none }, type_id: u32.wrap(self.world.dims[d].type_id), difficulty: u32.wrap(self.difficulty_in(d).id()), biome_count: u32.wrap(self.biome_count()) }
         if let clock = self.world.dims[d].default_clock {
             if let i = clocks.index_of(clock) {
                 row.default_clock = some(clock)
@@ -57804,12 +57873,14 @@ impl Network {
     }
 
     // Each rule the world's features enable, by its name, as `/gamerule` shows its value.
-    fn rules_now(self) -> Map<String, String> {
+    fn rules_now(self) -> Map<String, String> { return self.rules_shown_of(self.world.game_rules) }
+
+    fn rules_shown_of(self, all: GameRuleMap) -> Map<String, String> {
         var out = Map<String, String>()
         let minecarts = self.world_features() & MINECART_IMPROVEMENTS != 0
         for (name, number, _, _, _) in RULES {
             if not rule_enabled(String(name), minecarts) { continue }
-            out.insert(String(name), rule_shown(number, self.world.game_rules.value_of(String(name)) ?? 0))
+            out.insert(String(name), rule_shown(number, all.value_of(String(name)) ?? 0))
         }
         return out
     }
@@ -57905,7 +57976,8 @@ impl Network {
         self.bind_world_rows()
         let why = cause else return
         if not self.hooks.has(EVENT_GAME_RULE_CHANGE) { return }
-        self.note_state(StateNotice { what: StateNoted.Rule(name.copy(), 0), cause: why, before: Tag.Str(before), after: Tag.Str(after) })
+        let world = if self.world.rules_apart { self.plugin_world_handle(0) } else { 0 }
+        self.note_state(StateNotice { what: StateNoted.Rule(name.copy(), world), cause: why, before: Tag.Str(before), after: Tag.Str(after) })
     }
 
     // Whether a plugin made the level `d`, rather than opened one of the server's own again.
@@ -57913,15 +57985,15 @@ impl Network {
         return self.dynamic_handles.contains(d) and self.own_closed_at(self.world.dims[d].id) == none
     }
 
-    // Whether the level `d` has its own value of the rule `name`, as the worlds plugins make can have
-    // of some (CAL-3260).
+    // Whether the level `d` has its own value of the rule `name`: of each while the worlds have rules of their own, and else of some,
+    // as the worlds plugins make can (CAL-3260).
     fn has_own_rule(self, d: usize, name: String) -> bool {
-        return rule_of_world(name) and self.plugin_made(d)
+        return self.world.has_own_rules(d) or (rule_of_world(name) and self.plugin_made(d))
     }
 
     // The rule `name` as `/gamerule` in the level `d` tells it; none where there's no such rule.
     fn rule_in(self, d: usize, name: String) -> i32? {
-        if not self.has_own_rule(d, name) { return self.world.game_rules.value_of(name.copy()) }
+        if self.world.has_own_rules(d) or not self.has_own_rule(d, name) { return self.world.rule_at(d, name) }
         return some(if if name == "pvp" { self.pvp_in(d) } else { self.spawn_mobs_in(d) } { 1 } else { 0 })
     }
 
@@ -57951,6 +58023,10 @@ impl Network {
     // The rule `name` set to `value` in the level `d`: its own where it has one, saved with it, else the
     // server's, which every other world goes by.
     fn set_rule_in(mut self, d: usize, name: String, value: i32, cause: u32) {
+        if self.world.has_own_rules(d) {
+            self.set_own_rule(d, name, value, cause)
+            return
+        }
         if not self.has_own_rule(d, name) {
             self.follow_rule(d, name)
             self.world.game_rules.set(name.copy(), value)
@@ -57964,6 +58040,164 @@ impl Network {
             self.note_state(StateNotice { what: StateNoted.Rule(name.copy(), world), cause: cause, before: Tag.Str("{was}"), after: Tag.Str("{on}") })
         }
         self.world_state_changed(some(cause))
+    }
+
+    // The rule `name` set to `value` in the level `d` alone, which has rules of its own.
+    fn set_own_rule(mut self, d: usize, name: String, value: i32, cause: u32) {
+        let was = self.world.rule_at(d, name) ?? value
+        if let own_ones = mut self.world.dims[d].own_rules { own_ones.set(name.copy(), value) }
+        self.follow_rule(d, name)
+        self.rule_put(d, name, value)
+        self.show_own_rules(d)
+        self.rule_told_in(some(d), name.copy(), value)
+        if was != value and self.hooks.has(EVENT_GAME_RULE_CHANGE) {
+            let number = rule_is_number(name.copy()) ?? false
+            let world = self.plugin_world_handle(d)
+            self.note_state(StateNotice { what: StateNoted.Rule(name.copy(), world), cause: cause, before: Tag.Str(rule_shown(number, was)), after: Tag.Str(rule_shown(number, value)) })
+        }
+        self.world_state_changed(some(cause))
+    }
+
+    // Has plugins read the own rules of the level `d` as they are now.
+    fn show_own_rules(mut self, d: usize) {
+        let shown = if let own_ones = self.world.dims[d].own_rules { some(Shared(self.rules_shown_of(own_ones))) } else { none }
+        self.world.dims[d].own_rules_shown = shown
+    }
+
+    // Has each world go by game rules of its own from here on, where a plugin made for Paper runs, or by the Overworld's again, where none
+    // does any more (CAL-3260). The first time each has those the server had, and after that its own of the last time.
+    fn settle_rules(mut self) {
+        let apart = self.follows_paper()
+        if apart == self.world.rules_apart { return }
+        self.world.rules_apart = apart
+        for d in 1..self.world.dims.len() {
+            if self.world.dims[d].inactive { continue }
+            if apart {
+                let shared = self.world.game_rules.copy()
+                self.take_own_rules(d, shared)
+            }
+            self.take_own_clocks(d, apart)
+            self.go_by_rules(d)
+        }
+        // What a plugin made of the Overworld's time is the server's.
+        if apart {
+            if let clocks = self.world.dims[0].clocks_override.take() {
+                self.world.clocks = clocks
+                self.world.clocks.dirty = true
+                self.world.dims[0].border.dirty = true
+            }
+        }
+        for d in 0..self.world.dims.len() { self.world.dims[d].environment.invalidate() }
+        self.share_clocks()
+        self.refresh_tick_spawning()
+        self.world_state_changed(none)
+    }
+
+    // The level `d`'s own rules, as it saved them, or `else_these` where it has none yet.
+    fn take_own_rules(mut self, d: usize, else_these: own GameRuleMap) {
+        if self.world.dims[d].own_rules == none {
+            let id = self.world.dims[d].id.copy()
+            let files = if let root = self.dynamic_root { some(SavedFiles.at(join_path(root, "dimensions/{id.namespace}/{id.path}/data"))) } else { none }
+            var lines = List<Entry>()
+            let saved = self.dynamic_saved(files, game_rules_id(), mut lines)
+            var mine = else_these
+            mine.dirty = true
+            if let root = saved {
+                if let data = root.find("data") {
+                    if let Tag.Compound(given) = data {
+                        let (known, problem) = read_rules(given)
+                        if let why = problem { lines.push(Entry.error(why)) }
+                        mine = GameRuleMap.load(known, self.world_features() & MINECART_IMPROVEMENTS != 0)
+                    }
+                }
+            }
+            self.logs.extend(lines)
+            // What a plugin had set there alone.
+            if let on = self.world.dims[d].pvp_override { mine.set(String("pvp"), if on { 1 } else { 0 }) }
+            if let on = self.world.dims[d].spawn_mobs_override { mine.set(String("spawn_mobs"), if on { 1 } else { 0 }) }
+            self.world.dims[d].own_rules = some(mine)
+        }
+        self.show_own_rules(d)
+    }
+
+    // Gives the level `d` clocks of its own, as it saved them or as the server's are now, or has it go by the server's again.
+    fn take_own_clocks(mut self, d: usize, apart: bool) {
+        if not apart {
+            if self.world.dims[d].clocks_apart {
+                self.world.dims[d].clocks_apart = false
+                self.world.dims[d].clocks_override = none
+            }
+            return
+        }
+        if self.world.dims[d].clocks_override == none {
+            let id = self.world.dims[d].id.copy()
+            let files = if let root = self.dynamic_root { some(SavedFiles.at(join_path(root, "dimensions/{id.namespace}/{id.path}/data"))) } else { none }
+            var lines = List<Entry>()
+            var mine = self.world.clocks.copy()
+            if let root = self.dynamic_saved(files, clocks_id(), mut lines) {
+                var names = List<Identifier>()
+                for c in self.world.clocks.clocks { names.push(c.name.copy()) }
+                mine = Clocks.load(names, root, mut lines)
+            }
+            self.logs.extend(lines)
+            self.world.dims[d].clocks_override = some(mine)
+        } else if not self.world.dims[d].clocks_apart {
+            // They were with its border until now.
+            self.world.dims[d].border.dirty = true
+        }
+        if let clocks = mut self.world.dims[d].clocks_override { clocks.dirty = true }
+        self.world.dims[d].clocks_apart = true
+    }
+
+    // Reads each dimension's saved rules and clocks from `dynamic_root`, where `install_plugins` ran before `open_saving`.
+    fn load_own_rules_from_disk(mut self) {
+        let root = self.dynamic_root.copy() else return
+        var any = false
+        for d in 1..self.world.dims.len() {
+            if self.world.dims[d].inactive { continue }
+            let id = self.world.dims[d].id.copy()
+            let files = some(SavedFiles.at(join_path(root.copy(), "dimensions/{id.namespace}/{id.path}/data")))
+            var lines = List<Entry>()
+            if let saved = self.dynamic_saved(files.copy(), game_rules_id(), mut lines) {
+                if let data = saved.find("data") {
+                    if let Tag.Compound(given) = data {
+                        let (known, problem) = read_rules(given)
+                        if let why = problem { lines.push(Entry.error(why)) }
+                        var mine = GameRuleMap.load(known, self.world_features() & MINECART_IMPROVEMENTS != 0)
+                        if let on = self.world.dims[d].pvp_override { mine.set(String("pvp"), if on { 1 } else { 0 }) }
+                        if let on = self.world.dims[d].spawn_mobs_override { mine.set(String("spawn_mobs"), if on { 1 } else { 0 }) }
+                        self.world.dims[d].own_rules = some(mine)
+                        self.show_own_rules(d)
+                        self.go_by_rules(d)
+                        any = true
+                    }
+                }
+            }
+            if let saved = self.dynamic_saved(files, clocks_id(), mut lines) {
+                var names = List<Identifier>()
+                for c in self.world.clocks.clocks { names.push(c.name.copy()) }
+                var mine = Clocks.load(names, saved, mut lines)
+                mine.dirty = true
+                self.world.dims[d].clocks_override = some(mine)
+                self.world.dims[d].clocks_apart = true
+                any = true
+            }
+            self.logs.extend(lines)
+        }
+        if any {
+            for d in 0..self.world.dims.len() { self.world.dims[d].environment.invalidate() }
+            self.share_clocks()
+            self.refresh_tick_spawning()
+            self.publish_world_state()
+        }
+    }
+
+    // Has the level `d` go by the rules it has now, all at once, and tells its players of those their clients go by.
+    fn go_by_rules(mut self, d: usize) {
+        for (name, v) in self.world.rules_at(d) {
+            self.rule_put(d, name, v)
+            self.rule_told_in(some(d), name.copy(), v)
+        }
     }
 
     // Tells plugins what changed since the last barrier. Not where it's changed, as some of those
@@ -58990,6 +59224,10 @@ impl Network {
                 WorldChange.Size(size, ticks) => self.set_border_size(d, size, i64(ticks)),
                 WorldChange.Center(x, z) => self.set_border_center(d, x, z),
                 WorldChange.Pvp(on) => {
+                    if self.world.rules_apart {
+                        self.set_rule_in(d, "pvp", if on { 1 } else { 0 }, STATE_CAUSE_PLUGIN)
+                        continue
+                    }
                     self.world.dims[d].pvp_override = some(on)
                     self.world_state_changed(some(STATE_CAUSE_PLUGIN))
                 },
@@ -58998,6 +59236,10 @@ impl Network {
                     self.world_state_changed(none)
                 },
                 WorldChange.Spawning(on) => {
+                    if self.world.rules_apart {
+                        self.set_rule_in(d, "spawn_mobs", if on { 1 } else { 0 }, STATE_CAUSE_PLUGIN)
+                        continue
+                    }
                     self.world.dims[d].spawn_mobs_override = some(on)
                     self.refresh_tick_spawning()
                     self.world_state_changed(some(STATE_CAUSE_PLUGIN))
@@ -59210,15 +59452,18 @@ impl Network {
             clocks.clocks[i].total_ticks = (total + amount).max(0)
         }
         clocks.clocks[i].partial_tick = 0.0f32
-        self.put_own_clocks(d, clocks, i, some(STATE_CAUSE_PLUGIN))
+        // The Overworld's are the server's where each world has its own.
+        if self.world.rules_apart { self.put_clocks(d, clocks, i, some(STATE_CAUSE_PLUGIN)) } else { self.put_own_clocks(d, clocks, i, some(STATE_CAUSE_PLUGIN)) }
     }
 
     // The level `d` goes by `clocks` and no longer by the server's. The one at `i` is what changed.
     fn put_own_clocks(mut self, d: usize, clocks: own Clocks, i: usize, cause: u32?) {
         let update = clocks.update_at(i, self.world.dims[d].rules.advance_time)
-        self.world.dims[d].clocks_override = some(clocks)
-        // They're saved with its border and its other settings.
-        self.world.dims[d].border.dirty = true
+        var mine = clocks
+        mine.dirty = true
+        self.world.dims[d].clocks_override = some(mine)
+        // They're saved with its border and its other settings, or in a file of their own.
+        if not self.world.dims[d].clocks_apart { self.world.dims[d].border.dirty = true }
         self.world.dims[d].environment.invalidate()
         self.share_clocks()
         self.world_state_changed(cause)
@@ -82070,6 +82315,7 @@ impl Network {
         if self.follows_paper() { self.send_own_attributes(mut con) }
         let slot = con.player.selected
         self.send(mut con, ClientboundSetHeldSlot { slot: slot }, State.Play)
+        self.tell_world_rules(mut con)
         // `sendActivePlayerEffects` and `sendPostEffects` (D514).
         self.send_active_effects(mut con)
         self.send_post_effects(mut con)
@@ -150077,7 +150323,7 @@ impl Network {
                     // `sendGameRuleValues` (CAL-505).
                     var values = List<GameRuleValue>()
                     for (id, value) in self.world.game_rules.shown() {
-                        let here = if self.has_own_rule(con.player.dim, id.path) { rule_shown(false, self.rule_in(con.player.dim, id.path) ?? 0) } else { value.copy() }
+                        let here = if self.has_own_rule(con.player.dim, id.path) { rule_shown(rule_is_number(id.path.copy()) ?? false, self.rule_in(con.player.dim, id.path) ?? 0) } else { value.copy() }
                         values.push(GameRuleValue { id: id.copy(), value: here })
                     }
                     self.send(mut con, ClientboundGameRuleValues { values: values }, State.Play)
@@ -177615,13 +177861,15 @@ impl Network {
             self.set_rule_in(source.dim, name, chosen, STATE_CAUSE_COMMAND)
         }
         self.success(source, Component.translatable_args("commands.gamerule.set", [named_text(name.copy()), named_text(shown)]), true)
-        if self.plugin_made(source.dim) and not self.has_own_rule(source.dim, name) {
+        let is_apart = self.world.rules_apart
+        if is_apart or (self.plugin_made(source.dim) and not self.has_own_rule(source.dim, name)) {
             // RCON has all it's told in one line otherwise.
             let gap = if source.output == Output.Rcon { "\n" } else { "" }
-            let note = Component.literal("{gap}{rule_everywhere(self.source_locale(source), name)}")
+            let loc = self.source_locale(source)
+            let note = Component.literal("{gap}{if is_apart { rule_here(loc, name, self.world.dims[source.dim].id.to_string()) } else { rule_everywhere(loc, name) }}")
             let outer = self.open_card(source)
             self.success(source, note, false)
-            if let open = mut self.card { open.card.tone = Tone.Warn }
+            if not is_apart { if let open = mut self.card { open.card.tone = Tone.Warn } }
             self.close_card(outer)
         }
         return given
@@ -177646,10 +177894,23 @@ impl Network {
     // it starts.
     fn rule_changed(mut self, name: own String, v: i32, cause: u32?) {
         self.rpc_notify("gamerules/updated", some(rule_json(name.copy(), v)))
+        // It's the Overworld's alone where the others have their own.
+        let apart = self.world.rules_apart
+        for d in 0..self.world.dims.len() {
+            if d == 0 or not self.world.has_own_rules(d) { self.rule_put(d, name, v) }
+        }
+        self.rule_told_in(if apart { some(0) } else { none }, name.copy(), v)
+        self.rule_noted(name, v, cause)
+        // PvP, mob spawning and whether the time runs are the rules' too.
+        if name == "pvp" or name == "spawn_mobs" or name == "advance_time" { self.world_state_changed(cause) }
+    }
+
+    // The rule `name` is `v` in the level `d` from here on, for whatever reads it there.
+    fn rule_put(mut self, d: usize, name: String, v: i32) {
         let on = v != 0
-        for d in 0..self.world.dims.len() { self.world.dims[d].rules.put(name, v) }
+        self.world.dims[d].rules.put(name, v)
         // Each level has some of its own, which its blocks read, given it once with its env as well, `give_env` (CAL-997).
-        for d in 0..self.levels.len() {
+        if d < self.levels.len() {
             match name {
                 "water_source_conversion" => self.levels[d].water_source_conversion = on,
                 "lava_source_conversion" => self.levels[d].lava_source_conversion = on,
@@ -177664,30 +177925,49 @@ impl Network {
             }
         }
         if name == "spawn_mobs" or name == "spawn_monsters" { self.refresh_tick_spawning() }
-        if name == "tnt_explodes" {
-            for d in 0..self.entities.len() {
-                if let had = self.take_es_raw(d) {
-                    var es = had
-                    es.list.tnt_explodes = on
-                    self.entities[d] = some(Box(some(es)))
-                }
+        if name == "tnt_explodes" and d < self.entities.len() {
+            if let had = self.take_es_raw(d) {
+                var es = had
+                es.list.tnt_explodes = on
+                self.entities[d] = some(Box(some(es)))
             }
         }
+    }
+
+    // Tells the client of `con` two rules of the world it has come into, where each world has its own. Paper does so each time, whether
+    // they're other ones or not, and says nothing of `limited_crafting` (round 213).
+    fn tell_world_rules(mut self, con: mut Connection) {
+        if not self.world.rules_apart { return }
+        let (id, d) = (con.player.entity_id, con.player.dim)
+        let (reduced, at_once) = (self.rule_on(d, "reduced_debug_info"), self.rule_on(d, "immediate_respawn"))
+        self.send(mut con, ClientboundEntityEvent { entity_id: id, event: if reduced { 22i8 } else { 23i8 } }, State.Play)
+        self.send(mut con, ClientboundGameEvent { event: 11, param: if at_once { 1.0f32 } else { 0.0f32 } }, State.Play)
+    }
+
+    // Tells the players in the level `only`, or everybody, of the rule `name`, now `v`, where their clients go by it.
+    fn rule_told_in(mut self, only: usize?, name: String, v: i32) {
+        let on = v != 0
         if name == "reduced_debug_info" {
             for slot in 0..self.connections.len() {
                 if not self.playing(slot) {
                     continue
                 }
                 var con = self.take_conn(slot) else continue
+                if only != none and only != some(con.player.dim) {
+                    self.put_conn(slot, con)
+                    continue
+                }
                 let id = con.player.entity_id
                 self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(if on { 22 } else { 23 }) }, State.Play)
                 self.put_conn(slot, con)
             }
         } else if name == "limited_crafting" or name == "immediate_respawn" {
             let event = if name == "limited_crafting" { 12u8 } else { 11u8 }
-            self.broadcast(encode_play(ClientboundGameEvent { event: event, param: if on { 1.0f32 } else { 0.0f32 } }))
+            let packet = encode_play(ClientboundGameEvent { event: event, param: if on { 1.0f32 } else { 0.0f32 } })
+            if let d = only { self.broadcast_in(d, packet) } else { self.broadcast(packet) }
         } else if name == "locator_bar" {
             for d in 0..self.levels.len() {
+                if only != none and only != some(d) { continue }
                 if on {
                     for slot in self.level_slots(d) {
                         var con = self.take_conn(slot) else continue
@@ -177703,8 +177983,9 @@ impl Network {
                 }
             }
         } else if name == "advance_time" {
-            if self.world.dims.any(|dim| dim.clocks_override != none and not dim.inactive) {
+            if only != none or self.world.dims.any(|dim| dim.clocks_override != none and not dim.inactive) {
                 for d in 0..self.world.dims.len() {
+                    if only != none and only != some(d) { continue }
                     let time = encode_play(ClientboundSetTime { game_time: self.world.game_time, clocks: self.clock_updates(d) })
                     self.broadcast_sky(time, some(d))
                 }
@@ -177713,9 +177994,6 @@ impl Network {
                 self.broadcast_sky(sync)
             }
         }
-        self.rule_noted(name, v, cause)
-        // PvP, mob spawning and whether the time runs are the rules' too.
-        if name == "pvp" or name == "spawn_mobs" or name == "advance_time" { self.world_state_changed(cause) }
     }
 
     // What `rule_changed` tells every player, told the one whose connection is out of its slot
@@ -202316,6 +202594,7 @@ impl Network {
         } else {
             self.init_inventory(mut con)
         }
+        self.tell_world_rules(mut con)
         if not keep_all and not rerouted {
             self.anchor_depletes(mut con, original)
         }
