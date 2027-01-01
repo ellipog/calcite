@@ -4062,7 +4062,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `item` | `item` | 否 | 它收到的物品。 |
 | `items` | `list:item` | 是 | 它给出的物品。 |
 
-## player_trade
+## merchant_trade
 
 玩家即将在商人的菜单中取走交易所得。按住 Shift 点击时，每交易一次触发一次。取消后，交易和支付的物品保持原样。
 

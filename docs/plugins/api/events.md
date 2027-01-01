@@ -4062,7 +4062,7 @@ A piglin is about to throw what it gives in a barter. Cancelling makes it give n
 | `item` | `item` | no | What it was given. |
 | `items` | `list:item` | yes | What it gives for it. |
 
-## player_trade
+## merchant_trade
 
 A player is about to take what a trade gives in a merchant's menu. A shift-click fires it once for each time they trade. Cancelling leaves the trade and what they pay as they are.
 

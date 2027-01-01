@@ -4062,7 +4062,7 @@ Piglin ma rzucić to, co daje w barterze. Po anulowaniu nic nie daje, a otrzyman
 | `item` | `item` | nie | Co otrzymał. |
 | `items` | `list:item` | tak | Co daje w zamian. |
 
-## player_trade
+## merchant_trade
 
 Gracz ma zabrać z menu handlarza to, co daje wymiana. Kliknięcie z klawiszem Shift wywołuje zdarzenie raz dla każdej wymiany. Po anulowaniu oferta i zapłata pozostają bez zmian.
 

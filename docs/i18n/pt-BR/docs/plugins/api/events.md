@@ -4062,7 +4062,7 @@ Um piglin está prestes a jogar o que dá em um escambo. Ao cancelar, ele não d
 | `item` | `item` | não | O que ele recebeu. |
 | `items` | `list:item` | sim | O que ele dá em troca. |
 
-## player_trade
+## merchant_trade
 
 Um jogador está prestes a pegar o que uma troca dá no menu de um mercador. Um clique com Shift dispara uma vez para cada troca. Cancelar deixa a troca e o que ele paga como estão.
 

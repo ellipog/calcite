@@ -4062,7 +4062,7 @@ En piglin ska just kasta det den ger i ett byte. Avbryter du ger den ingenting, 
 | `item` | `item` | nej | Vad den fick. |
 | `items` | `list:item` | ja | Vad den ger för det. |
 
-## player_trade
+## merchant_trade
 
 En spelare ska just ta det ett byte ger i en handlares meny. Ett skiftklick utlöser den en gång för varje byte. Avbryter du blir bytet och det de betalar med som de är.
 

@@ -4062,7 +4062,7 @@ Un piglin está a punto de lanzar lo que da en un trueque. Al cancelar no da nad
 | `item` | `item` | no | Lo que recibió. |
 | `items` | `list:item` | sí | Lo que da a cambio. |
 
-## player_trade
+## merchant_trade
 
 Un jugador está a punto de coger lo que da un intercambio en el menú de un comerciante. Con mayúsculas y clic se dispara una vez por cada intercambio. Cancelar deja el intercambio y lo que paga como están.
 

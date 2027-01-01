@@ -4062,7 +4062,7 @@ Ein Piglin wirft gleich, was er beim Tauschhandel gibt. Bei einem Abbruch gibt e
 | `item` | `item` | nein | Was er erhalten hat. |
 | `items` | `list:item` | ja | Was er dafür gibt. |
 
-## player_trade
+## merchant_trade
 
 Ein Spieler nimmt gleich das Ergebnis eines Handels aus dem Händlermenü. Ein Klick mit Umschalttaste löst es für jeden Handel einmal aus. Bei einem Abbruch bleiben Handel und Bezahlung unverändert.
 

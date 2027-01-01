@@ -4062,7 +4062,7 @@ En piglin skal til å kaste det den gir i en byttehandel. Avbryter du, gir den i
 | `item` | `item` | nei | Hva den fikk. |
 | `items` | `list:item` | ja | Hva den gir for det. |
 
-## player_trade
+## merchant_trade
 
 En spiller skal til å ta det en byttehandel gir, i menyen til en handler. Et skiftklikk utløser den én gang for hver handel. Avbryter du, blir byttehandelen og det de betaler med, som de er.
 
