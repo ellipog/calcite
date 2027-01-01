@@ -2073,6 +2073,34 @@ fn merge_part(t: Tag, budget: usize) -> i32 {
         Tag.Long(n) => i32.wrap(n ^ (n >> 32)),
         Tag.Byte(b) => i32(b),
         Tag.Short(v) => i32(v),
+        Tag.Float(v) => i32.wrap(v.to_bits()),
+        Tag.Double(v) => {
+            let bits = v.to_bits()
+            i32.wrap(bits ^ (bits >> 32))
+        },
+        // An array can hold a stack ID. Sample within the same budget as lists.
+        Tag.ByteArray(bytes) => {
+            var h = i32.wrap(bytes.len())
+            for j in 0usize..bytes.len().min(budget - 1) {
+                h = h.wrapping_mul(31).wrapping_add(i32(bytes[j]))
+            }
+            h
+        },
+        Tag.IntArray(ints) => {
+            var h = i32.wrap(ints.len())
+            for j in 0usize..ints.len().min(budget - 1) {
+                h = h.wrapping_mul(31).wrapping_add(ints[j])
+            }
+            h
+        },
+        Tag.LongArray(longs) => {
+            var h = i32.wrap(longs.len())
+            for j in 0usize..longs.len().min(budget - 1) {
+                let v = longs[j]
+                h = h.wrapping_mul(31).wrapping_add(i32.wrap(v ^ (v >> 32)))
+            }
+            h
+        },
         Tag.Compound(m) => {
             var sum = i32.wrap(m.len())
             if not m.is_empty() and m.len() < budget {
@@ -2095,7 +2123,7 @@ fn merge_part(t: Tag, budget: usize) -> i32 {
             }
             h
         },
-        _ => 0,
+        Tag.End => 0,
     }
 }
 
@@ -2909,6 +2937,26 @@ struct MobWatch {
     villager: u64 = 0u64
 }
 
+// Keep a second list only where there are drops to skip. The first one
+// may arrive before the first arrow or thrown item. Either way the
+// positions are in arrival order, with the same holes as the section.
+struct NonThrown {
+    slots: List<usize> = List<usize>()
+    targets: List<usize>? = none
+}
+
+impl NonThrown {
+    fn add(mut self, pos: usize, id: i32, row: usize, hot: List<EntityHot>) {
+        // A player, an unknown row or one out on loan stays a candidate.
+        if row < hot.len() and hot[row].valid and hot[row].entity_id == id and (hot[row].kind_bit == 1 or hot[row].kind_bit == 2) {
+            if self.targets == none { self.targets = some(self.slots.copy()) }
+        } else if let targets = mut self.targets {
+            targets.push(pos)
+        }
+        self.slots.push(pos)
+    }
+}
+
 // Only matching values can merge. A wrapped ID difference divisible by
 // 40 must also be divisible by 8, even across the signed integer boundary.
 struct OrbLane {
@@ -3093,7 +3141,7 @@ pub struct Entities {
     // not known yet) and its place in `home`.
     non_player_sections: OpenHashMap<i64, List<(i32, i32, usize)>> = OpenHashMap<i64, List<(i32, i32, usize)>>()
     // Positions in sections excluding arrows and thrown items, in the same hit order.
-    non_thrown_slots: OpenHashMap<i64, List<usize>> = OpenHashMap<i64, List<usize>>()
+    non_thrown_slots: OpenHashMap<i64, NonThrown> = OpenHashMap<i64, NonThrown>()
     thrown_in_section: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     removed_since_prune: bool = false
     shulker_bullet_ids: List<i32> = List<i32>()
@@ -4874,10 +4922,27 @@ impl Entities {
                 panic("CALCITE_CHECK_ENTITIES ({phase}): sleeping villager {id} has its sleeper bit clear")
             }
         }
-        for (key, slots) in self.non_thrown_slots {
+        for (key, index) in self.non_thrown_slots {
+            if let targets = index.targets {
+                var at = 0usize
+                for pos in index.slots {
+                    if at < targets.len() and targets[at] == pos {
+                        at += 1
+                        continue
+                    }
+                    let (id, row) = self.sections[key][pos]
+                    let kind = self.entity_kind(id)
+                    if id != i32.MIN and (row == u32.MAX or kind > 2u8) {
+                        panic("CALCITE_CHECK_ENTITIES ({phase}): section {key} leaves {id} out of its targets")
+                    }
+                }
+                if at != targets.len() {
+                    panic("CALCITE_CHECK_ENTITIES ({phase}): section {key} has targets out of order")
+                }
+            }
             var next = 0usize
             for (pos, entry) in self.sections[key].enumerate() {
-                if next < slots.len() and slots[next] == pos {
+                if next < index.slots.len() and index.slots[next] == pos {
                     next += 1
                     continue
                 }
@@ -4887,8 +4952,8 @@ impl Entities {
                     panic("CALCITE_CHECK_ENTITIES ({phase}): section {key} leaves {entry.0} out of what isn't shot or thrown")
                 }
             }
-            if next != slots.len() {
-                panic("CALCITE_CHECK_ENTITIES ({phase}): section {key} has {slots}, not places in order")
+            if next != index.slots.len() {
+                panic("CALCITE_CHECK_ENTITIES ({phase}): section {key} has {index.slots}, not places in order")
             }
         }
     }
@@ -20874,7 +20939,7 @@ impl Entities {
                         }
                     } else if y0 == y1 and not merging {
                         let key = pack(sx, y0, sz)
-                        if skip_thrown and self.scan_non_thrown(key, b, except, kinds, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out) {
+                        if skip_thrown and self.scan_non_thrown(key, b, except, kinds, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out, orb_value) {
                             continue
                         }
                         if non_player_only {
@@ -20905,7 +20970,7 @@ impl Entities {
                             if sy < y0 or sy > y1 {
                                 continue
                             }
-                            if skip_thrown and self.scan_non_thrown(key, b, except, kinds, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out) {
+                            if skip_thrown and self.scan_non_thrown(key, b, except, kinds, has_thrown, has_players, plain_source, all_local, filter_player_push, mut out, orb_value) {
                                 continue
                             }
                             let sec = self.non_player_sections.find(key) else continue
@@ -20976,15 +21041,27 @@ impl Entities {
         }
     }
 
-    fn scan_non_thrown(self, key: i64, b: Aabb, except: i32, kinds: i32, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>) -> bool {
-        let slots = self.non_thrown_slots.find(key) else return false
+    fn scan_non_thrown(self, key: i64, b: Aabb, except: i32, kinds: i32, has_thrown: bool, has_players: bool, plain_source: bool, all_local: bool, filter_player_push: bool, out: mut List<i32>, orb_value: i32? = none) -> bool {
+        let index = self.non_thrown_slots.find(key) else return false
+        // The caller has ruled out arrows, thrown items and lent rows.
+        // Most projectiles can hit neither a dropped item nor an orb.
+        let targets_only = (kinds & (1 | 2)) == 0 and index.targets != none
+        let count = if targets_only { index.targets!.len() } else { index.slots.len() }
         let sec = self.sections.find(key) else return false
         let want_players = (kinds & PLAYERS) != 0
         let full = if want_players { sec.len() } else { self.np_section_live.get(key) ?? 0usize }
-        if slots.len() * 2 >= full { return false }
+        if count * 2 >= full { return false }
+        // A merge has a narrower list for this value and ID group. Leave it
+        // to scan_merge_orbs unless we would be reading another owner's list.
+        if orb_value != none and self.shot_cause == none and not self.commanding {
+            if let groups = self.orb_merge_slots.find(key) {
+                if groups.owner == self.running { return false }
+            }
+        }
         if not self.chunk_accessible(section_chunk(key).pack()) { return true }
         let fast_push = want_players and has_players and self.area_players.is_empty() and filter_player_push and self.places[0].player_idx_ready
-        for pos in slots {
+        for j in 0..count {
+            let pos = if targets_only { index.targets![j] } else { index.slots[j] }
             let (id, idx) = sec[pos]
             if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) { continue }
             if not want_players and idx == u32.MAX and not self.np_section_pos.contains(id) { continue }
@@ -39574,7 +39651,7 @@ impl Entities {
         }
         let pos = self.sections[key].len()
         self.section_pos.insert(id, pos)
-        self.index_non_thrown(key, pos, usize(sec_idx))
+        self.index_non_thrown(key, pos, id, usize(sec_idx))
         self.sections[key].push((id, sec_idx))
         self.section_live.insert(key, (self.section_live.get(key) ?? 0usize) + 1usize)
         if not is_player {
@@ -39716,14 +39793,15 @@ impl Entities {
                             compacted.push((other, oidx))
                         }
                     }
-                    if self.non_thrown_slots.remove(key) != none {
-                        _ = self.thrown_in_section.remove(key)
-                        for (pos, entry) in compacted.enumerate() {
-                            self.index_non_thrown(key, pos, usize(entry.1))
-                        }
-                    }
                     if let grid = self.push_sections.get(key) { self.push_grids[grid].reset() }
                     self.sections.insert(key, compacted)
+                    if self.non_thrown_slots.remove(key) != none {
+                        _ = self.thrown_in_section.remove(key)
+                        for pos in 0..live {
+                            let (other, row) = self.sections[key][pos]
+                            self.index_non_thrown(key, pos, other, usize(row))
+                        }
+                    }
                 }
             }
         }
@@ -39778,16 +39856,19 @@ impl Entities {
     }
 
     // Start the index on the first arrow or thrown item. Removed slots stay tombstones until compaction.
-    fn index_non_thrown(mut self, key: i64, pos: usize, row: usize) {
+    fn index_non_thrown(mut self, key: i64, pos: usize, id: i32, row: usize) {
         if row < self.hot.len() and self.hot[row].kind_bit & SHOT_KINDS != 0 {
             self.thrown_in_section.insert(key, (self.thrown_in_section.get(key) ?? 0usize) + 1usize)
             if not self.non_thrown_slots.contains(key) {
-                var slots = List<usize>()
-                for j in 0..pos { slots.push(j) }
-                self.non_thrown_slots.insert(key, slots)
+                var index = NonThrown {}
+                for j in 0..pos {
+                    let (other, place) = self.sections[key][j]
+                    index.add(j, other, usize(place), self.hot)
+                }
+                self.non_thrown_slots.insert(key, index)
             }
-        } else if self.non_thrown_slots.contains(key) {
-            self.non_thrown_slots[key].push(pos)
+        } else if let index = mut self.non_thrown_slots.find(key) {
+            index.add(pos, id, row, self.hot)
         }
     }
 
@@ -45301,6 +45382,19 @@ fn boat_player_boxes_keep_order_and_exclude_other_riders_of_the_vehicle() {
     assert(out == [right, area, left])
 }
 
+// The budget bounds the prefix, so two different serials may still need
+// the exact comparison in next_merge. Numeric values compare by their bits.
+@test
+fn merge_key_samples_typed_components() {
+    assert(merge_part(Tag.IntArray([1, 2]), 3) != merge_part(Tag.IntArray([1, 3]), 3))
+    assert(merge_part(Tag.IntArray([1, 2]), 2) == merge_part(Tag.IntArray([1, 3]), 2))
+    assert(merge_part(Tag.IntArray([1, 2]), 1) != merge_part(Tag.IntArray([1]), 1))
+    assert(merge_part(Tag.LongArray([1i64 << 40]), 2) != merge_part(Tag.LongArray([0i64]), 2))
+    assert(merge_part(Tag.ByteArray([-2i8]), 2) != merge_part(Tag.ByteArray([2i8]), 2))
+    assert(merge_part(Tag.Float(0.5f32), 1) != merge_part(Tag.Float(1.0f32), 1))
+    assert(merge_part(Tag.Double(0.5), 1) != merge_part(Tag.Double(1.0), 1))
+}
+
 // A span with a NaN or infinite row in it is apart from nothing, wherever the row came in, and a
 // widened span is as far apart as its widening leaves it (CAL-2591).
 @test
@@ -45506,6 +45600,45 @@ fn orb_merges_agree_on_both_sides_of_the_section_limit() {
     }
 }
 
+// Snowballs make the non-thrown list shorter than half the section. It
+// still includes every orb, so prefer a ready merge group for this owner.
+@test
+fn orb_groups_among_thrown_items() {
+    for y in [8.0, 1.0] {
+        var list = Entities.new()
+        for id in 1..=128 {
+            let value = if id == 81 { 2 } else { 3 }
+            list.add_orb(ExperienceOrb.new(id, i64(id), 8.0, y, 8.0, value))
+        }
+        for id in 129..=384 {
+            list.add_thrown(ThrownItem.snowball_thrown(id, i64(id), 8.0, y, 8.0, (1i64, 2i64), Tag.End))
+        }
+        list.begin_tick()
+        let me = list.orb(1)
+        let key = list.section_of[1]
+        let box = me.body.bounding_box()
+        var before = List<i32>()
+        assert(list.scan_non_thrown(key, box, 1, 2, false, false, true, true, false, mut before, some(3)))
+        assert(before.len() == 127)
+        assert(list.merge_candidates(me)! == [41, 121])
+        // Check the search itself before the final filter can hide a longer list.
+        assert(list.found_in(box, 1, 2, false, false, false, some(3)) == [41, 121])
+        var after = List<i32>()
+        assert(not list.scan_non_thrown(key, box, 1, 2, false, false, true, true, false, mut after, some(3)))
+        assert(after.is_empty())
+        assert(list.find_orbs(box, 1) == before)
+        // A group prepared by a different owner must not hide its neighbours.
+        list.orb_merge_slots[key].owner = some(1usize)
+        var other = List<i32>()
+        assert(list.scan_non_thrown(key, box, 1, 2, false, false, true, true, false, mut other, some(3)))
+        assert(other == before)
+        list.orb_merge_slots[key].owner = none
+        list.remove(41)
+        assert(list.merge_candidates(me)! == [121])
+        list.end_tick()
+    }
+}
+
 // Keep the order of a full search through holes, arrivals and compaction.
 @test
 fn orb_merge_groups_follow_section_order() {
@@ -45525,6 +45658,12 @@ fn orb_merge_groups_follow_section_order() {
     moved.body.x = 16.125
     list.give_back_orb(moved)
     assert(list.merge_candidates(first)! == [161, 241, 281, 321, 41])
+    // Changing the value without moving must also add a previously
+    // missing match in its original place in the section.
+    var joining = list.lend_orb(81)!
+    joining.value = 3
+    list.give_back_orb(joining)
+    assert(list.merge_candidates(first)! == [81, 161, 241, 281, 321, 41])
     for id in 2..=163 {
         if id != 41 { list.remove(id) }
     }
@@ -45582,8 +45721,6 @@ fn orb_merge_groups_use_each_owners_live_rows() {
     list.end_tick()
 }
 
-// A search that skips arrows and thrown items by `non_thrown_slots` finds what a search through whole sections
-// does, in the same order, as entities and players come, move between two sections and go.
 @test
 fn projectile_edits_wait_for_the_hit_and_the_owner() {
     var list = Entities.new()
@@ -45624,6 +45761,51 @@ fn only_projectiles_a_pack_redirects_are_searched() {
     assert(not list.redirect_named("minecraft:arrow"))
 }
 
+// Drops before and after the first snowball, a player without a row and
+// two carts at the same place. A pack may also make thrown items targets.
+@test
+fn targets_among_drops_stay_in_order() {
+    var list = Entities.new()
+    list.set_check_entities(true)
+    let box = Aabb { min_x: 0.0, min_y: 63.0, min_z: 0.0, max_x: 4.0, max_y: 68.0, max_z: 4.0 }
+    list.add_cart(Minecart.placed(1, 1, 1.5, 64.0, 1.5, String("minecraft:minecart")))
+    list.add_orb(ExperienceOrb.new(2, 2, 1.5, 64.0, 1.5, 3))
+    list.place_player(3, 1.5, 64.0, 1.5)
+    for id in 4..148 {
+        list.add_thrown(ThrownItem.snowball_thrown(id, i64(id), 1.5, 64.0, 1.5, (1i64, 2i64), Tag.End))
+    }
+    list.add(ItemEntity.new(148, 148, 1.5, 64.0, 1.5, Tag.End))
+    list.add_cart(Minecart.placed(149, 149, 1.5, 64.0, 1.5, String("minecraft:minecart")))
+    list.add_orb(ExperienceOrb.new(150, 150, 1.5, 64.0, 1.5, 4))
+    for cold in [false, true] {
+        if cold {
+            // Removing half the entries renumbers the remaining section slots.
+            for id in 4..104 { list.remove(id) }
+            list.compact()
+            list.debug_no_hot_reads = true
+        }
+        list.check_hot("projectile targets")
+        let key = list.section_of[149]
+        let index = list.non_thrown_slots.find(key) else panic("snowballs left out of the index")
+        assert(index.targets!.len() == 3 and index.slots.len() == 6)
+        assert(list.found(box, -1, CARTS | PLAYERS) == [1, 3, 149])
+        assert(list.found(box, 1, CARTS) == [149])
+        assert(list.found(box, -1, 1 | 2) == [2, 148, 150])
+        assert(list.found(box, -1, 32).len() == (if cold { 44usize } else { 144usize }))
+    }
+    // There are now seven non-player entries. Three targets make the
+    // shorter scan worthwhile, where all six non-thrown slots would not.
+    for id in 104..146 { list.remove(id) }
+    var hits = List<i32>()
+    assert(list.scan_non_thrown(list.section_of[149], box, -1, CARTS, false, false, true, true, false, mut hits))
+    assert(hits == [1, 149])
+    for id in 146..148 { list.remove(id) }
+    assert(list.non_thrown_slots.is_empty())
+    assert(list.found(box, -1, CARTS | PLAYERS) == [1, 3, 149])
+}
+
+// A search that skips arrows and thrown items by `non_thrown_slots` finds what a search through whole sections
+// does, in the same order, as entities and players come, move between two sections and go.
 @test
 fn searches_that_skip_thrown_items_miss_nothing() {
     var list = Entities.new()
@@ -45671,11 +45853,11 @@ fn searches_that_skip_thrown_items_miss_nothing() {
         }
         list.check_hot("test")
         let b = Aabb { min_x: x - 6.0, min_y: 60.0, min_z: z - 6.0, max_x: x + 6.0, max_y: 90.0, max_z: z + 6.0 }
-        for kinds in [2, 2 | PLAYERS, 700 & ~SHOT_KINDS, 700 & ~16, 700 & ~32, -1 ^ LENT ^ SHOT_KINDS] {
+        for kinds in [2, 2 | PLAYERS, 700 & ~SHOT_KINDS, 700 & ~16, 700 & ~32, 8 | PLAYERS | BOATS | CARTS, -1 ^ LENT ^ SHOT_KINDS] {
             let quick = list.found(b, -1, kinds)
             let index = list.non_thrown_slots.copy()
-            for (key, slots) in index {
-                if slots.len() * 2 < list.sections[key].len() { skipped += 1 }
+            for (key, entry) in index {
+                if entry.slots.len() * 2 < list.sections[key].len() { skipped += 1 }
             }
             list.non_thrown_slots.clear()
             assert(quick == list.found(b, -1, kinds), "step {step}, kinds {kinds}: {quick}")
