@@ -188,7 +188,7 @@ import world.block_updates.{crafter_craft, crafter_front, crafter_throws}
 import world.block_updates.{tick_cause, after_removal, after_removal_with_notice, blank, command_block_automatic, dripleaf_entered, falling_free, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
 import world.pistons.{PistonPlan, moving_pieces, piston_whole, tick_moving, trigger_event}
 import world.block_sounds.{default_place_sound}
-import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced}
+import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced, placement_state, second_half, state_from_stack}
 import world.speleothem.{DripShapes}
 import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
@@ -5764,8 +5764,7 @@ pub struct Level {
     /// What the brush's and TNT's dispenser behaviors last said of how they did, the server's,
     /// lent the level as it ticks (CAL-1087).
     pub dispense_said: DispenseSuccess = DispenseSuccess()
-    /// What placing reads of blocks and items, the network's, lent the level as it ticks, for a
-    /// dispensed shulker box (CAL-1087).
+    /// The network's placement tables, lent to the level for dispensed block items (CAL-1087).
     pub place_facts: PlaceFacts? = none
     transformers: Transformers? = none
     /// The game rule `spread_vines`, which vines' random ticks ask (CAL-380).
@@ -43967,14 +43966,63 @@ impl BlockLevel for Level {
         self.dispense_said = s
     }
 
-    fn placing_replaces(self, e: Env, x: i32, y: i32, z: i32, face: i32, block: u32, stack: Tag) -> bool ! Thrown {
+    fn place_dispensed(mut self, e: Env, x: i32, y: i32, z: i32, front: i32, face: i32, id: String, stack: Tag) -> u32? ! Thrown {
         let Env { facts: f, .. } = e
-        let state = try self.state(f, x, y, z)
-        let p = self.place_facts.copy() else return f.replaceable(state)
-        // `new BlockHitResult(Vec3.atBottomCenterOf(pos), clickedFace, pos, false)`, no one
-        // placing it.
-        let c = BlockPlacement { x: x, y: y, z: z, clicked_x: x, clicked_y: y, clicked_z: z, face: face, at_x: f64(x) + 0.5, at_y: f64(y), at_z: f64(z) + 0.5, inside: false, item: p.item_of(block), held: some(stack.copy()) }
-        return try can_be_replaced(e, p, self, state, c)
+        // The item need not share its block's name, as with wheat seeds.
+        // A standalone level may have only block names for vanilla shulker boxes.
+        let p = self.place_facts.copy() ?? PlaceFacts.build(none, some(f.copy()))
+        let item = if let items = self.shared_items {
+            items.value.builtin_id("item", id) ?? -1
+        } else if let loot = self.loot {
+            loot.value.items.builtin_id("item", id) ?? -1
+        } else {
+            let block = f.block_named(id) else return none
+            p.item_of(block)
+        }
+        let block = p.block_of(item) else return none
+        var c = BlockPlacement.dispensed(x, y, z, face, front, item, stack.copy())
+        c.max_y = self.top_y()
+        c.border_min_x = self.place.border_min_x
+        c.border_min_z = self.place.border_min_z
+        c.border_max_x = self.place.border_max_x
+        c.border_max_z = self.place.border_max_z
+        if not try can_be_replaced(e, p, self, try self.state(f, x, y, z), c) { return none }
+
+        var missing = List<String>()
+        let found = try placement_state(e, p, mut self, block, c, mut missing)
+        for m in missing { self.unimplemented(m) }
+        let state = found else return none
+        // Standing and wall variants already checked support in placement_state.
+        if p.wall_of(item) == none and not try can_survive(e, self, state, x, y, z) { return none }
+        if not f.collision_empty(state) and self.place.building_blocked(f64(x), f64(y), f64(z), f64(x + 1), f64(y + 1), f64(z + 1)) { return none }
+        if self.loot_rules != none and f.is_a(f.block(state), "ChestBlock") {
+            if let (ox, oy, oz) = try chest_connected_pos(f, state, x, y, z) {
+                if self.loot_owner(f, ox, oy, oz) != none { return none }
+            }
+        }
+
+        // A double-height item clears its upper space only after both fit.
+        if p.kind_of(item) == "DoubleHighBlockItem" {
+            let above = try self.state(f, x, y + 1, z)
+            let left = if f.is_water(above) { f.default_state(f.ids.water) } else { f.ids.air_state }
+            _ = self.set_block_limited(x, y + 1, z, left, 27, UPDATE_LIMIT)
+        }
+        if not self.set_block_limited(x, y, z, state, 11, UPDATE_LIMIT) { return none }
+        let live = try self.state(f, x, y, z)
+        if not f.is(live, f.block(state)) { return some(live) }
+        let placed = state_from_stack(f, live, stack)
+        if placed != live { _ = self.set_block_limited(x, y, z, placed, 2, UPDATE_LIMIT) }
+        if f.has_block_entity(placed) {
+            let items = self.shared_items.copy()
+            match self.take_item_components(x, y, z, stack, items, false) {
+                ok => {},
+                err(what) => fail Thrown { exception: "Unimplemented", message: "A dispensed block's block entity from its item's components: {what}" },
+            }
+        }
+        if let (ox, oy, oz, other) = try second_half(f, self, p.placed_by_class(f.block(placed)), placed, x, y, z) {
+            _ = self.set_block_limited(ox, oy, oz, other, 3, UPDATE_LIMIT)
+        }
+        return some(placed)
     }
 
     fn vines_spread(self) -> bool {
@@ -45201,10 +45249,6 @@ impl BlockLevel for Level {
         return self.place.entities_touching(min_x, min_y, min_z, max_x, max_y, max_z, living)
     }
 
-    fn building_blocked(self, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> bool {
-        return self.place.building_blocked(min_x, min_y, min_z, max_x, max_y, max_z)
-    }
-
     fn arrows_touching(self, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> bool {
         return self.place.arrows_touching(min_x, min_y, min_z, max_x, max_y, max_z)
     }
@@ -46030,11 +46074,6 @@ impl BlockLevel for Level {
             }
         }
         return false
-    }
-
-    fn place_components(mut self, x: i32, y: i32, z: i32, stack: own Tag) ! String {
-        let items = self.shared_items.copy()
-        try self.take_item_components(x, y, z, stack, items, false)
     }
 
     fn sign_editor(self, x: i32, y: i32, z: i32) -> (i64, i64)? {
