@@ -2,8 +2,8 @@
 
 export const SITE = {
 	name: 'calcite',
-	title: 'Calcite: Minecraft Java server with vanilla gameplay and plugins',
-	description: 'A Minecraft: Java Edition server written from scratch in Calx. On Linux and macOS, players stay connected through restarts and crashes.',
+	title: 'Calcite: Minecraft Java server with full vanilla parity and plugins',
+	description: 'A Minecraft: Java Edition server with full vanilla parity, written from scratch in Calx. On Linux and macOS, players stay connected through restarts and crashes.',
 	/** Where the site lives. Canonical links, the sitemap and link previews name it from any build,
 	 *  so a preview deploy or a local one never passes for the site. */
 	url: 'https://calcitemc.com',

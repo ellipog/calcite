@@ -2,10 +2,10 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_DE: ServerDict = {
 	site: {
-		title: 'Calcite: Minecraft-Java-Server mit Vanilla-Gameplay und Plugins',
-		description: 'Server für Minecraft: Java Edition mit Vanilla-Gameplay und Plugins, für Windows, Linux und macOS. Auf Linux und macOS bleiben Spieler bei Abstürzen verbunden.',
+		title: 'Calcite: Minecraft-Java-Server mit voller Vanilla-Übereinstimmung und Plugins',
+		description: 'Minecraft-Java-Server mit voller Vanilla-Übereinstimmung, Plugins und schneller Weltgenerierung. Auf Linux und macOS bleiben Spieler bei Abstürzen verbunden.',
 		phrase: 'Na los, lass ihn abstürzen.',
-		lead: 'Ein Server für Minecraft: Java Edition, von Grund auf in Calx geschrieben.',
+		lead: 'Ein Server für Minecraft: Java Edition mit voller Vanilla-Übereinstimmung, von Grund auf in Calx geschrieben.',
 		suffix: ' · Calcite Minecraft-Server',
 		notMojang: 'Kein offizielles Minecraft-Produkt. Weder von Mojang noch von Microsoft genehmigt oder mit ihnen verbunden.',
 		skipToPage: 'Zum Seiteninhalt',
@@ -99,9 +99,9 @@ export const SERVER_DE: ServerDict = {
 		srSubtitle: ', ein in Calx geschriebener Minecraft-Server',
 		download: 'Download',
 		benchmarks: 'Benchmarks',
-		preRelease: 'Alle Hinweise zur Kompatibilität',
-		whatWorksToday: 'Was heute schon funktioniert',
-		differences: { text: 'Keine der Abweichungen ändert Redstone, Kampf oder die KI der Mobs.', link: 'Was sich im Spiel ändert' },
+		preRelease: 'Übersicht zur vollen Vanilla-Übereinstimmung',
+		whatWorksToday: 'Vanilla-Übereinstimmung',
+		differences: { text: 'Voller Vanilla-Überlebensmodus sowie Weltgenerierung, Redstone, Mob-KI, Befehle und Datenpakete wie in Vanilla. Keine der bewussten Abweichungen ändert Redstone, Kampf oder die KI der Mobs.', link: 'Was sich im Spiel ändert' },
 		setup: 'Server konfigurieren',
 		start: 'Installationsanleitung',
 		warning: 'Sichere deine Welt, bevor du sie öffnest.',
@@ -164,7 +164,8 @@ export const SERVER_DE: ServerDict = {
 		},
 		parity: {
 			title: 'So prüfen wir die Übereinstimmung mit Vanilla',
-			lead: 'Wir vergleichen jede Phase mit Vanilla und verwenden dafür dieselben Seeds. Wähle eine Phase aus, um den gesamten Querschnitt zu diesem Zeitpunkt zu sehen.',
+			summary: 'Unser Testsystem führt dieselben Seeds, Prüfläufe und {sessions} Spielsitzungen auf dem Server von Mojang und auf Calcite aus und vergleicht Gelände, Beleuchtung, Pakete, Redstone, Mobs und Befehle Bit für Bit. Jede Abweichung außerhalb der bewussten Abweichungen ist ein Fehler.',
+			lead: 'Wir vergleichen jede Phase der Weltgenerierung mit Vanilla und verwenden dafür dieselben Seeds. Wähle eine Phase aus, um den gesamten Querschnitt zu diesem Zeitpunkt zu sehen.',
 			moreLink: 'Bewusste Abweichungen ansehen ({diffs})',
 			steps: [
 				'Strukturstartpunkte',
@@ -342,7 +343,7 @@ export const SERVER_DE: ServerDict = {
 	download: {
 		title: 'Download',
 		devBefore: 'Sichere deine Welt, bevor du sie öffnest.',
-		devLink: 'Was heute schon funktioniert',
+		devLink: 'Vanilla-Übereinstimmung',
 		licenseTitle: 'Lizenz',
 		licenseLead: 'Calcite ist Open Source unter der MIT-Lizenz. Jeder darf den Server betreiben oder anbieten, auch kommerzielle Serverbetreiber und Hosting-Anbieter. Jedes Archiv enthält LICENSE und NOTICE.',
 		gettingStarted: 'Erste Schritte',

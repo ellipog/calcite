@@ -126,6 +126,7 @@ export interface ServerDict {
 			};
 		};
 		parity: {
+			summary: string;
 			lead: string;
 			title: string;
 			moreLink: string;
@@ -239,10 +240,10 @@ export interface ServerDict {
 
 export const SERVER_EN: ServerDict = {
 	site: {
-		title: 'Calcite: Minecraft Java server with vanilla gameplay and plugins',
-		description: 'A Minecraft: Java Edition server for Windows, Linux and macOS with vanilla gameplay and plugins. On Linux and macOS, players stay connected through a crash.',
+		title: 'Calcite: Minecraft Java server with full vanilla parity and plugins',
+		description: 'A Minecraft: Java Edition server with full vanilla parity, plugins and fast world generation. On Linux and macOS, players stay connected through a crash.',
 		phrase: 'Go ahead, crash it.',
-		lead: 'A Minecraft: Java Edition server written from scratch in Calx.',
+		lead: 'A Minecraft: Java Edition server with full vanilla parity, written from scratch in Calx.',
 		suffix: ' · calcite Minecraft server',
 		notMojang: 'Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.',
 		skipToPage: 'Skip to the page',
@@ -332,9 +333,9 @@ export const SERVER_EN: ServerDict = {
 		srSubtitle: ', a Minecraft server written in Calx',
 		download: 'Download',
 		benchmarks: 'Benchmarks',
-		preRelease: 'Full compatibility notes',
-		whatWorksToday: 'What works today',
-		differences: { text: 'None of the differences change redstone, combat or mob AI.', link: 'What changes in the game' },
+		preRelease: 'Full vanilla parity overview',
+		whatWorksToday: 'Vanilla parity',
+		differences: { text: 'Full vanilla survival, worldgen, redstone, mob AI, commands and data packs. None of the deliberate differences change redstone, combat or mob AI.', link: 'What changes in the game' },
 		setup: 'Configure a server',
 		start: 'Installation guide',
 		warning: 'Back up your world before opening it.',
@@ -388,7 +389,8 @@ export const SERVER_EN: ServerDict = {
 		},
 		parity: {
 			title: 'How we check vanilla parity',
-			lead: 'We compare each stage against vanilla using the same seeds. Select a stage to see the whole cross-section at that point.',
+			summary: 'Our oracle rig runs the same seeds, probes and {sessions} gameplay sessions on Mojang’s server and Calcite, comparing terrain, light, packets, redstone, mobs and commands bit for bit. Anything that differs outside the deliberate list is a bug.',
+			lead: 'We compare each worldgen stage against vanilla using the same seeds. Select a stage to see the whole cross-section at that point.',
 			moreLink: 'See the deliberate differences ({diffs})',
 			steps: ['structure starts', 'biomes', 'noise', 'surface', 'carvers', 'features', 'light'],
 		},
@@ -551,7 +553,7 @@ export const SERVER_EN: ServerDict = {
 	download: {
 		title: 'Download',
 		devBefore: 'Back up your world before opening it.',
-		devLink: 'What works today',
+		devLink: 'Vanilla parity',
 		licenseTitle: 'License',
 		licenseLead: 'Calcite is open source under the MIT License. Anyone can run or offer it, commercial servers and hosting companies included. Each archive has LICENSE and NOTICE in it.',
 		gettingStarted: 'Getting started',

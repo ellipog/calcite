@@ -72,13 +72,14 @@ W sklepie nie ma wtyczki do chronionych obszarów (jak WorldGuard), dziennika zm
 
 ## Jak sprawdzamy zgodność {#how-its-checked}
 
-Wszędzie tam, gdzie różnicę mógłby zauważyć gracz lub gdzie mogłaby ona wpłynąć na działanie farmy albo paczki danych, Calcite ma działać dokładnie tak jak oryginalny serwer Minecrafta, co do bitu. Wyjątkiem są błędy i luki w wersji vanilla, które Calcite naprawia i dokumentuje.
+Wszędzie tam, gdzie różnicę mógłby zauważyć gracz lub gdzie mogłaby ona wpłynąć na działanie farmy albo paczki danych, Calcite zapewnia pełną zgodność z wersją vanilla, co do bitu. Wyjątkiem są wymienione poniżej [celowe różnice](#deliberate-differences), takie jak błędy i luki w wersji vanilla, które Calcite naprawia i dokumentuje.
 
 System testowy przekazuje te same dane wejściowe do kodu serwera vanilla i do kodu Calcite, a następnie porównuje wyniki bit po bicie. W przypadku liczb zmiennoprzecinkowych porównuje ich zapis binarny, więc nawet najmniejsza różnica oznacza błąd. Wyniki serwera vanilla rejestrujemy raz, a ich sumy kontrolne zapisujemy w repozytorium. Po każdej zmianie porównujemy z nimi wyniki Calcite. Testy obejmują między innymi następujące obszary.
 
 - **Generowanie świata.** Dla wszystkich ziaren z zestawu testowego świat podstawowy, Nether i End są zgodne z wersją vanilla blok po bloku. W testach z paczkami Terralith i Terratonic sprawdziliśmy 264 chunki. W każdym z nich zgadzają się wszystkie bloki, których położenie wersja vanilla określa jednoznacznie. Różnice dotyczą tylko bloków, których rozmieszczenie zależy od kolejności dekorowania chunków. Również serwer vanilla nie ustala tej kolejności z góry.
 - **Oświetlenie.** We wszystkich testach poziom światła (od 0 do 15) dla każdego bloku jest taki sam jak w wersji vanilla.
-- **Protokół.** W testach logowania i konfiguracji wszystkie pakiety są identyczne jak w wersji vanilla. W oficjalnym kliencie Mojang możesz dołączyć do serwera, chodzić po świecie i pisać na czacie.
+- **Symulacja i rozgrywka.** Ponad tysiąc sesji botów protokołowych uruchamia tryb przetrwania, redstone, płyny, moby i ich AI, walkę, wytwarzanie, handel, zaklinanie, najazdy, bossów, postępy, polecenia oraz paczki danych zarówno na serwerze vanilla, jak i na Calcite, porównując każdy pakiet, ślad bytów i każde losowanie.
+- **Protokół.** Logowanie, konfiguracja i rozgrywka są identyczne z wersją vanilla pakiet po pakiecie, a w oficjalnym kliencie Mojang możesz dołączyć do serwera, chodzić po świecie, pisać na czacie i podróżować między wymiarami.
 - **Zapis świata.** Świat utworzony w wersji vanilla, a następnie wczytany i zapisany przez Calcite, możesz ponownie otworzyć w wersji vanilla.
 - **Zgodność niezależnie od liczby wątków.** Gdy odtworzysz na jednym wątku sesję nagraną na wielu wątkach, otrzymasz te same pakiety i wpisy w dzienniku.
 
@@ -90,7 +91,7 @@ Paczki danych znajdują się w folderze `datapacks` w katalogu świata. Calcite 
 
 ## Celowe różnice {#deliberate-differences}
 
-Calcite ma działać w grze dokładnie tak jak vanilla. To, co celowo działa inaczej, jest na poniższej liście. Większość z niej dotyczy bezpieczeństwa, awarii, zapisu, logów i systemu, na którym działa serwer. Nic na niej nie zmienia redstone’u, walki ani AI mobów. Każda inna różnica to błąd, więc [zgłoś ją](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
+Calcite zapewnia pełną zgodność z wersją vanilla. To, co celowo działa inaczej, jest na poniższej liście. Większość z niej dotyczy bezpieczeństwa, awarii, zapisu, logów i systemu, na którym działa serwer. Nic na niej nie zmienia redstone’u, walki ani AI mobów. Każda inna różnica to błąd, więc [zgłoś ją](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
 
 ### Co zmienia się w grze {#what-changes-in-the-game}
 

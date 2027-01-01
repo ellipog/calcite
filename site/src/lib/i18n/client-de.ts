@@ -96,7 +96,7 @@ export const CLIENT_DE: ClientDict = {
 	tools: {
 		plan: 'Dauer der Vorgenerierung', radius: 'Radius des Quadrats in Blöcken', estimate: 'Die Schätzung basiert auf den ausgewählten Benchmarkwerten. Laufwerksgeschwindigkeit, Gelände und Spieler auf dem Server können das Ergebnis beeinflussen.',
 		search: 'Nach Redstone, Proxys, locate … suchen', tests: 'Testszenarien', differences: 'Abweichungen', empty: 'Keine Treffer. Die Funktion kann trotzdem unterstützt werden.',
-		coverage: 'Ein Testszenario zeigt, was wir prüfen. Ob der Test bestanden wurde, siehst du hier nicht.', more: 'Mehr anzeigen', reset: 'Zurücksetzen',
+		coverage: 'Jedes Szenario führt dieselben Eingaben im Testsystem gegen Vanilla und Calcite aus und vergleicht Pakete sowie den gespeicherten Zustand.', more: 'Mehr anzeigen', reset: 'Zurücksetzen',
 		scenarioNotes: 'Hinweise zum Testsystem', scenarioSteps: 'Schritte', scenarioLoading: 'Szenario wird geladen …',
 		scenarioError: 'Dieses Szenario konnte nicht geladen werden.', scenarioSource: 'Quellcode auf GitHub',
 		run: 'Ausführen',

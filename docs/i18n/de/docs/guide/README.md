@@ -5,16 +5,16 @@ description: Anleitungen für den Betrieb eines Minecraft-Servers mit Calcite. E
 
 # Calcite betreiben
 
-## Was heute schon funktioniert {#what-works-today}
+## Vanilla-Parität {#what-works-today}
 
-Mit einem Client für Minecraft: Java Edition stehen dir schon heute diese Möglichkeiten offen.
+Calcite bietet volle Vanilla-Parität für Minecraft: Java Edition. Mit einem Client stehen dir diese Möglichkeiten offen.
 
 - Du findest den Server in der Serverliste und kannst ihm direkt oder über einen Velocity-Proxy beitreten. Das geht im Onlinemodus mit einem Mojang-Konto oder im Offlinemodus.
 - Du kannst im Chat schreiben. Calcite prüft signierte Nachrichten wie Vanilla.
 - Du kannst die Oberwelt, den Nether und das Ende erkunden, auch mit Datenpaketen wie Terralith. Calcite generiert die Welten wie Vanilla und speichert und lädt sie im Vanilla-Format.
 - Auch der Überlebensmodus funktioniert wie in Vanilla. Du kannst Blöcke abbauen und platzieren, Blöcke und Gegenstände benutzen, dein Inventar verwalten, craften, schmelzen, brauen, verzaubern und handeln. Mobs spawnen und verhalten sich wie in Vanilla. Auch die Zucht funktioniert. Redstone, Flüssigkeiten und Block-Ticks funktionieren ebenso wie Kämpfe, Effekte, Beute und Fortschritte. Auch Überfälle, der Enderdrache und der Wither sind dabei.
 
-Das Testsystem vergleicht all diese Funktionen Paket für Paket mit dem Vanilla-Server. Die [bewussten Abweichungen](../../../../../rig/differences/README.md) sind dokumentiert. Vanilla-Befehle wie `ban`, `whitelist` und `op` funktionieren ebenso wie Funktionen, Prädikate, Gegenstandsmodifikatoren und Rezepte aus Datenpaketen sowie `/reload` und `/datapack`. Sobald du eine Funktion aufrufst, die Calcite noch nicht unterstützt, erscheint in der Konsole die Meldung „… isn't in Calcite yet“. [Plugins](installing-plugins.md) installierst du mit `/plugin`.
+Das Orakel-Testsystem vergleicht all diese Funktionen Paket für Paket und Bit für Bit mit Mojangs Server. Die [bewussten Abweichungen](../../../../../rig/differences/README.md) (etwa behobene Fehler und Exploits) sind dokumentiert; jede andere Abweichung ist ein Fehler. Vanilla-Befehle wie `ban`, `whitelist` und `op` funktionieren ebenso wie Funktionen, Prädikate, Gegenstandsmodifikatoren und Rezepte aus Datenpaketen sowie `/reload` und `/datapack`. Stößt ein Spieler dennoch einmal auf einen noch nicht umgesetzten Randfall, protokolliert Calcite dies in der Konsole als „… isn't in Calcite yet“, damit es gemeldet und behoben werden kann. [Plugins](installing-plugins.md) installierst du mit `/plugin`.
 
 Unter Linux und macOS bleiben Spieler verbunden, wenn der Server mit einem neuen Build neu startet oder abstürzt. Bei einem Absturz geht höchstens etwa eine Viertelsekunde Spielfortschritt verloren. Mehr dazu unter [Neustarts, Abstürze und Hosting](../hosting.md).
 

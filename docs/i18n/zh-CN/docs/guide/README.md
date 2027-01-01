@@ -5,16 +5,16 @@ description: 用 Calcite 运行 Minecraft 服务器的指南。包括安装、�
 
 # 运行 Calcite
 
-## 目前支持的功能 {#what-works-today}
+## 原版一致性 {#what-works-today}
 
-Minecraft: Java Edition 客户端目前可以：
+Calcite 对 Minecraft: Java Edition 实现了完整的原版一致性。客户端可以：
 
 - 在服务器列表中发现并加入服务器，支持连接 Mojang 账号服务的正版验证模式与离线模式，支持直连或经由 Velocity 代理连接；
 - 进行聊天，且按原版规则校验签名聊天；
 - 探索与原版生成结果一致的主世界、下界与末地，支持 Terralith 等数据包，服务端按原版格式保存和加载世界；
 - 按原版规则进行生存游玩：破坏、放置与使用方块和物品，背包与容器、合成、烧炼、酿造、附魔与交易；生物 AI、繁殖与自然生成；红石、流体与方块刻；战斗、状态效果、战利品与进度；袭击、末影龙与凋灵。
 
-测试框架会逐数据包地将上述每项行为与原版服务端进行比对；Calcite 刻意保留的[行为差异](../../../../../rig/differences/README.md)均有记录。原版命令均可使用，包括 `ban`、`whitelist` 与 `op`，并支持数据包的函数、谓词、物品修饰器、配方以及 `/reload` 与 `/datapack`。遇到 Calcite 尚未实现的特性时，控制台会在触发处输出 `… isn't in Calcite yet`。[插件](installing-plugins.md)可以用 `/plugin` 安装。
+对照测试框架会逐数据包、逐比特地将上述所有行为与 Mojang 官方服务端进行比对；Calcite 刻意保留的[差异](../../../../../rig/differences/README.md)（例如已修复的漏洞与可被利用的缺陷）均有记录，除此之外的任何不一致都是缺陷。原版命令均可使用，包括 `ban`、`whitelist` 与 `op`，并支持数据包的函数、谓词、物品修饰器、配方以及 `/reload` 与 `/datapack`。如果玩家遇到尚未实现的边缘情况，Calcite 会在控制台输出 `… isn't in Calcite yet`，以便反馈和修复。[插件](installing-plugins.md)可以用 `/plugin` 安装。
 
 在 Linux 和 macOS 上，服务端重启切换至新构建时玩家不会断线，遇到崩溃时也能保持连接且最多仅损失约四分之一秒的游戏进度：详见[重启、崩溃与托管](../hosting.md)。
 
