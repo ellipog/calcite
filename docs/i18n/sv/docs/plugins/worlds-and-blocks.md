@@ -60,12 +60,17 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 | Nyckel | Håller |
 | --- | --- |
 | `dimension_type` | En dimensionstyps id, som `minecraft:overworld` eller [pluginets egen](registries.md#biomes-and-dimension-types). |
-| `generator` | Ett id för brusinställningar, som `minecraft:overworld`. |
+| `generator` | Ett id för brusinställningar (som `minecraft:overworld`) eller `minecraft:flat`. |
 | `seed` | En long. |
 | `like` | Från API 1.11, i stället för de tre ovan. Namnet på en laddad värld. Den nya genereras som den, utan att pluginen får veta fröet. |
+| `flat` | Krävs för `minecraft:flat`, till exempel `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | Valfri fast biom för brusgenerering, som `minecraft:desert`. |
+| `structures` | Valfritt. `0b` stänger av strukturer och `1b` aktiverar dem. |
 | `storage` | Valfri. `anvil`, som är standard, eller namnet på en plugins [lagringsanspråk](../../../../../docs/plugins/STORAGE.md) (på engelska). |
 | `source` | Valfri, bara med `anvil`. Namnet på en mall att kopiera när världen inte finns ännu. |
 | `seamless` | Valfri. Byten 1 låter spelare gå in och ut utan laddningsskärm när båda världarna har samma dimensionstyp: klienten får inte veta att det är en annan värld, utan får bara andra chunkar och entiteter. Den sparas inte med världen, så ange den varje gång. En server som inte känner till den än bortser från den, och spelarna får laddningsskärmen. |
+
+Utelämna `flat`, `biome` och `structures` med `like`. Använd annars samma värden varje gång du öppnar världen.
 
 En värld som redan är sparad öppnas bara med den `dimension_type`, `generator`, `seed` och `storage` som den skapades med. Spelare och terräng i en skapad värld fungerar som i vilken annan som helst, och efter en omstart är den borta från listan tills pluginen skapar den igen, med sina sparade chunkar.
 

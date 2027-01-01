@@ -60,12 +60,17 @@ Cada chamada só enfileira o trabalho, que acontece fora do tick. Guarde o handl
 | Chave | Contém |
 | --- | --- |
 | `dimension_type` | O ID de um tipo de dimensão, como `minecraft:overworld` ou [um do próprio plugin](registries.md#biomes-and-dimension-types). |
-| `generator` | O ID de configurações de ruído, como `minecraft:overworld`. |
+| `generator` | O ID de configurações de ruído (como `minecraft:overworld`) ou `minecraft:flat`. |
 | `seed` | Um long. |
 | `like` | Desde a API 1.11, no lugar das três acima. O nome de um mundo carregado. O novo é gerado como ele, sem revelar a semente ao plugin. |
+| `flat` | Obrigatório para `minecraft:flat`, por exemplo `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | Bioma fixo opcional para geração por ruído, como `minecraft:desert`. |
+| `structures` | Opcional. `0b` desativa as estruturas e `1b` as ativa. |
 | `storage` | Opcional. `anvil`, o padrão, ou o nome da [oferta de armazenamento](../../../../../docs/plugins/STORAGE.md) de um plugin. |
 | `source` | Opcional, só com `anvil`. O nome de um modelo a copiar quando o mundo ainda não existe. |
 | `seamless` | Opcional. O byte 1 deixa os jogadores entrarem e saírem sem tela de carregamento quando os dois mundos têm o mesmo tipo de dimensão: o cliente não fica sabendo que é outro mundo e só recebe outros chunks e entidades. Não é salvo com o mundo, então informe-o todas as vezes. Um servidor que ainda não o conhece o ignora, e os jogadores veem a tela de carregamento. |
+
+Omita `flat`, `biome` e `structures` com `like`. Caso contrário, use os mesmos valores sempre que abrir o mundo.
 
 Um mundo que já está salvo só abre com o `dimension_type`, o `generator`, a `seed` e o `storage` com que foi criado. Jogadores e terreno em um mundo criado funcionam como em qualquer outro. Depois de um reinício ele some da lista até o plugin criá-lo de novo, com os chunks salvos dele.
 

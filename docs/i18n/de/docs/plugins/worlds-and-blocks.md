@@ -60,12 +60,17 @@ Jeder Aufruf reiht den Auftrag nur in die Warteschlange ein. Die Verarbeitung er
 | Schlüssel | Inhalt |
 | --- | --- |
 | `dimension_type` | Die ID eines Dimensionstyps, etwa `minecraft:overworld` oder [ein eigener des Plugins](registries.md#biomes-and-dimension-types). |
-| `generator` | Die ID der Rauscheinstellungen für die Geländegenerierung, etwa `minecraft:overworld`. |
+| `generator` | Die ID einer Rauscheinstellung (etwa `minecraft:overworld`) oder `minecraft:flat`. |
 | `seed` | Ein Wert vom Typ Long. |
 | `like` | Ab API 1.11 kannst du anstelle der drei vorigen Angaben den Namen einer geladenen Welt verwenden. Die neue Welt wird genauso generiert, ohne dass dein Plugin den Seed erfährt. |
+| `flat` | Für `minecraft:flat` erforderlich, z. B. `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | Optionales festes Biom für Rauschgeneratoren, etwa `minecraft:desert`. |
+| `structures` | Optional. `0b` deaktiviert Strukturen, `1b` aktiviert sie. |
 | `storage` | Optional. Entweder `anvil` (Standard) oder der Name eines vom Plugin registrierten [Speicherproviders](../../../../plugins/STORAGE.md). |
 | `source` | Optional, nur mit `anvil`. Name der Vorlage, die der Server kopiert, falls die Welt noch nicht existiert. |
 | `seamless` | Optional. Mit dem Byte 1 wechseln Spieler ohne Ladebildschirm in die Welt und wieder hinaus, sofern beide Welten denselben Dimensionstyp haben. Ihr Client erfährt nicht, dass es eine andere Welt ist, und erhält nur andere Chunks und Entitäten. Die Angabe wird nicht mit der Welt gespeichert, übergib sie daher jedes Mal. Ein Server, der sie noch nicht kennt, ignoriert sie, und die Spieler sehen den Ladebildschirm. |
+
+Lass `flat`, `biome` und `structures` bei `like` weg. Gib sonst bei jedem Öffnen dieselben Werte an.
 
 Eine gespeicherte Welt lässt sich nur mit denselben Werten für `dimension_type`, `generator`, `seed` und `storage` öffnen, mit denen sie erstellt wurde. Für Spieler und Gelände gelten die gleichen Regeln wie in jeder anderen Welt. Nach einem Neustart erscheint die Welt erst wieder in der Liste, wenn das Plugin sie erneut erstellt. Dabei lädt der Server die gespeicherten Chunks.
 

@@ -60,12 +60,17 @@ Parametr `settings` to tag złożony NBT o następujących kluczach.
 | Klucz | Zawartość |
 | --- | --- |
 | `dimension_type` | Identyfikator typu wymiaru, np. `minecraft:overworld` lub [własnego typu wtyczki](registries.md#biomes-and-dimension-types). |
-| `generator` | Identyfikator ustawień szumu, np. `minecraft:overworld`. |
+| `generator` | Identyfikator ustawień szumu (np. `minecraft:overworld`) lub `minecraft:flat`. |
 | `seed` | Ziarno typu Long. |
 | `like` | Od wersji 1.11 API możesz zamiast trzech powyższych kluczy podać nazwę wczytanego świata. Serwer wygeneruje nowy świat w taki sam sposób, nie ujawniając wtyczce ziarna. |
+| `flat` | Wymagane dla `minecraft:flat`, np. `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | Opcjonalny stały biom dla generatora szumu, np. `minecraft:desert`. |
+| `structures` | Opcjonalne. `0b` wyłącza generowanie struktur, a `1b` je włącza. |
 | `storage` | Opcjonalnie. Domyślnie `anvil`. Możesz też podać nazwę [dostawcy zapisu](../../../../plugins/STORAGE.md) zarejestrowanego przez wtyczkę. |
 | `source` | Opcjonalnie, tylko z `anvil`. Nazwa szablonu, który serwer skopiuje, jeśli świat jeszcze nie istnieje. |
 | `seamless` | Opcjonalnie. Bajt o wartości 1 pozwala graczom wchodzić i wychodzić bez ekranu wczytywania, jeśli oba światy mają ten sam typ wymiaru. Klient nie dowiaduje się, że to inny świat, i dostaje tylko inne chunki i byty. Wartość nie jest zapisywana ze światem, więc podawaj ją za każdym razem. Serwer, który jej jeszcze nie zna, ignoruje ją, a gracze widzą ekran wczytywania. |
+
+Przy `like` pomiń `flat`, `biome` i `structures`. W pozostałych przypadkach podawaj te same wartości przy każdym otwarciu świata.
 
 Aby otworzyć zapisany świat, podaj te same wartości `dimension_type`, `generator`, `seed` i `storage` co przy jego tworzeniu. Gracze i teren podlegają w nim tym samym zasadom co w innych światach. Po restarcie serwera świat pojawi się na liście dopiero wtedy, gdy wtyczka ponownie go utworzy. Serwer wczyta przy tym również zapisane chunki.
 
