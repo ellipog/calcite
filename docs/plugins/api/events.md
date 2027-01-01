@@ -2188,3 +2188,39 @@ A block is about to form by itself: cobblestone, obsidian, basalt or stone where
 | `pos` | `block_pos` | no | The block. |
 | `state` | `u32` | no | The runtime block-state ID it has now. |
 | `result` | `u32` | yes | The runtime block-state ID it gets. It can be changed to any block but a liquid or, where `state` is a concrete powder, a concrete powder. |
+
+## player_initial_spawn
+
+The server has selected a joining player's destination and is about to load the surrounding chunks, before play starts. Change the world and position together to route the player to a known safe location. The server loads terrain there but does not search for safe footing. Cancelling disconnects the player. Does not fire for a hot restart handoff or a respawn.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The joining player, for permission checks only. They are not online yet. |
+| `uuid` | `str` | no | Their UUID in lowercase with hyphens. |
+| `name` | `str` | no | Their profile name. |
+| `first_join` | `bool` | no | Whether the server found neither saved player data nor a previous visit. |
+| `world` | [`handle:world`](README.md#handles) | yes | The loaded destination world. |
+| `at` | `vec3` | yes | The destination position. |
+| `reason` | `text` | yes | The disconnect message if cancelled. |
+
+## player_admission
+
+After the client finishes configuration, immediately before joining. The destination is fixed. Cancel to deny admission, for example if another player took the last place while this one loaded.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The joining player, for permission checks only. They are not online yet. |
+| `uuid` | `str` | no | Their UUID in lowercase with hyphens. |
+| `name` | `str` | no | Their profile name. |
+| `first_join` | `bool` | no | Whether the server found neither saved player data nor a previous visit. |
+| `world` | [`handle:world`](README.md#handles) | no | The loaded destination world. |
+| `at` | `vec3` | no | The destination position. |
+| `reason` | `text` | yes | The disconnect message if cancelled. |

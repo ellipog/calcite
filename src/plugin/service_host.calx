@@ -907,6 +907,8 @@ pub struct Aside {
 
 /// The services, behind `HostV1`.
 pub struct ServiceHost {
+    // Only permission lookups may use this identity before the player joins.
+    pub arriving: (u64, Uuid, i32)? = none
     pub store: Store
     pub permissions: Permissions
     pub commands: CommandRegistry
@@ -1801,8 +1803,7 @@ impl ServiceHost {
     // Release the services before entering another guest. It gets a separate invocation
     // and can read its own config and data without aliasing the caller's borrow.
     pub fn permission_query(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> Uuid ! i32 {
-        if not player.is(HANDLE_PLAYER) { fail STATUS_BAD_HANDLE }
-        let id = self.world.player_uuid(player.raw) else fail STATUS_STALE_HANDLE
+        let id = try self.permission_subject(player)
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
         if not self.caches.contains(key) { self.caches.insert(key, RegionCache.new()) }
         self.caches[key].begin(u64.wrap(self.elapsed))
@@ -1814,7 +1815,7 @@ impl ServiceHost {
 
     pub fn permission_vote(mut self, ctx: CtxToken, player: AbiHandle, node: String, answer: Answer) -> i32 {
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
-        let level = self.world.op_level(player.raw)
+        let level = self.permission_level(player.raw)
         return if self.permissions.decide(mut self.caches[key], player.raw, level, node, answer) { 1 } else { 0 }
     }
 
@@ -1841,7 +1842,7 @@ impl ServiceHost {
         let has = match answer {
             Answer.Granted => true,
             Answer.Denied => false,
-            Answer.Default => default_allows(self.permissions.default_or(node, granted_to), self.world.op_level(player.raw)),
+            Answer.Default => default_allows(self.permissions.default_or(node, granted_to), self.permission_level(player.raw)),
         }
         return if has { 1 } else { 0 }
     }
@@ -1849,8 +1850,18 @@ impl ServiceHost {
     /// The UUID of the player `player` names, for a permission provider to be asked about.
     pub fn permission_subject(self, player: AbiHandle) -> Uuid ! i32 {
         if not player.is(HANDLE_PLAYER) { fail STATUS_BAD_HANDLE }
+        if let (raw, id, _) = self.arriving {
+            if raw == player.raw { return id }
+        }
         let id = self.world.player_uuid(player.raw) else fail STATUS_STALE_HANDLE
         return id
+    }
+
+    fn permission_level(self, player: u64) -> i32 {
+        if let (raw, _, level) = self.arriving {
+            if raw == player { return level }
+        }
+        return self.world.op_level(player)
     }
 
     /// The operator level of the player `id`, whose handle is `online` where they're on the server.
@@ -2945,11 +2956,8 @@ impl HostV1 for ServiceHost {
     }
 
     fn permission_check(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> i32 {
-        if not player.is(HANDLE_PLAYER) {
-            return STATUS_BAD_HANDLE
-        }
-        let id = self.world.player_uuid(player.raw) else return STATUS_STALE_HANDLE
-        let level = self.world.op_level(player.raw)
+        let id = match self.permission_subject(player) { ok(id) => id, err(status) => return status }
+        let level = self.permission_level(player.raw)
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
         if not self.caches.contains(key) {
             self.caches.insert(key, RegionCache.new())
