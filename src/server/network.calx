@@ -83398,9 +83398,7 @@ impl Network {
                     // changes before the horn.
                     self.send_boss(sent.copy())
                     sent.clear()
-                    let raid_claimed = if let dr = self.driver.value { dr.host.may_have_raid_wave_claims() } else { false }
-                    let handled = raid_claimed and self.try_spawn_claimed_raid_group(d, mut raid, at, mut sent)
-                    if not handled and not self.spawn_raid_group(d, mut raid, at, mut sent) {
+                    if not self.spawn_raid_group(d, mut raid, at, mut sent) {
                         break
                     }
                     if not heard {
@@ -83481,30 +83479,45 @@ impl Network {
         }
     }
 
-    // `Raid.spawnGroup` of `raid`'s next wave at `at` in the level `d` (CAL-167): its total health
-    // 0; of each kind of raider in turn, as many as the wave has, `getDefaultNumSpawns`, and its
-    // bonus, `getPotentialBonusSpawns`, drawn from the raid's random, each made, `EVENT`, the
-    // first that may lead its leader, `setLeader`, then joined to it, `joinRaid`: among its
-    // raiders and their health counted, placed a block over the middle of `at`, finalized with
-    // the difficulty there, its raid's buffs given, on the ground, and added. A ravager in the
-    // fifth wave, normal's last, ridden by a pillager, and from the seventh, hard's, by an evoker,
-    // the first of the wave's, else a vindicator: made, joined and added as the ravager was, after
-    // it, riding nothing; then put at the bottom middle of `at`, turned to 0, and on the ravager,
-    // `startRiding`, so those who see them are sent its riders as their tracker next runs
-    // (CAL-1071). Then no place for the next wave, a wave more come, its bar's progress its
-    // raiders' health over the total, and the raids marked to be saved. False where the mobs'
-    // facts aren't there.
+    fn choose_raid_wave(mut self, d: usize, raid: Raid, at: (i32, i32, i32), difficulty: i32) -> RaidWaveAnswer {
+        let claimed = if let dr = self.driver.value { dr.host.may_have_raid_wave_claims() } else { false }
+        if not claimed { return RaidWaveAnswer.Vanilla }
+        var caller = self.spawning_caller(d) else return RaidWaveAnswer.Vanilla
+        let chain = caller.chains.value[RAID_CHAIN].copy()
+        if chain.is_empty() { return RaidWaveAnswer.Vanilla }
+        return caller.raid_wave(raid, at, difficulty, chain)
+    }
+
+    // `Raid.spawnGroup` (CAL-167). A provider can choose the number and offsets of each kind
+    // of raider. The host still joins them to the raid in type order, picks the first eligible
+    // leader, finalizes each with its local difficulty and raid buffs, and adds the riders.
+    // Returns false if the mobs' facts aren't available.
     fn spawn_raid_group(mut self, d: usize, raid: mut Raid, at: (i32, i32, i32), sent: mut List<BossSent>) -> bool {
         if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
             self.levels[d].unimplemented(String("A raid's wave without its mobs' facts (CAL-167)"))
             return false
         }
-        let wave = raid.groups_spawned + 1
+        // The raid's length was set at creation. Its bonus rolls and the provider's limits
+        // both use the difficulty in this world when the wave comes.
+        let difficulty = self.difficulty_in(d).id()
+        let answer = self.choose_raid_wave(d, raid, at, difficulty)
         raid.total_health = 0.0f32
+        let positions: List<List<(f32, f32)>>? = match answer {
+            RaidWaveAnswer.Vanilla => none,
+            RaidWaveAnswer.Replace(choices) => some(choices),
+            RaidWaveAnswer.Skip => {
+                self.finish_raid_wave(d, mut raid, mut sent)
+                if raid.more_waves() {
+                    raid.cooldown = PRE_RAID_TICKS
+                    raid.bar.set_name(raid_name(), mut sent)
+                }
+                return true
+            },
+        }
+        let wave = raid.groups_spawned + 1
         let (sx, sy, sz) = at
         let local = self.difficulty_at(d, sx, sy, sz)
         let bonus = raid.bonus_group_due()
-        let difficulty = self.difficulty_in(d).id()
         let o = Occasion { monsters: self.enemies_in(d), ominous_layers: self.ominous_layers(), local: local, natural: false, event: true, game_time: self.levels[d].game_time }
         let types = raider_types()
         var kinds = List<i32>()
@@ -83521,9 +83534,16 @@ impl Network {
         maker.facts = self.mob_facts.take()
         var random = self.levels[d].lend_random()
         for kind in 0..types.len() {
-            let n = raid.default_spawns(kind, wave, bonus) + raid.bonus_spawns(kind, wave, difficulty, bonus)
+            // Draw the vanilla bonus in type order, and only for a vanilla wave.
+            let n = if let chosen = positions {
+                chosen[kind].len()
+            } else {
+                usize.wrap(raid.default_spawns(kind, wave, bonus) + raid.bonus_spawns(kind, wave, difficulty, bonus))
+            }
             var ravagers = 0
-            for _ in 0..n {
+            for i in 0..n {
+                let (dx, dz) = if let chosen = positions { chosen[kind][i] } else { (0.5f32, 0.5f32) }
+                let (x, z) = (f64(sx) + f64(dx), f64(sz) + f64(dz))
                 let made = maker.make(kinds[kind], 0.0, 0.0, 0.0) else break
                 var mob = made
                 let leads = not leader_set and mob.species != WITCH and mob.species != RAVAGER
@@ -83536,124 +83556,7 @@ impl Network {
                 raid.total_health += mob.living.health()
                 // `setPos`, which keeps the turn its constructor drew (CAL-405).
                 let (turned, tilted) = (mob.living.body.y_rot, mob.living.body.x_rot)
-                mob.living.snap_to(f64(sx) + 0.5, f64(sy) + 1.0, f64(sz) + 0.5, turned, tilted)
-                _ = mob.finalize_spawn(none, o, mut maker, mut random)
-                mob.apply_raid_buffs(wave, raid.enchant_odds(), local.special(), maker.world_loot())
-                mob.living.body.on_ground = true
-                let ravager = if mob.species == RAVAGER { some(mob.living.body.id) } else { none }
-                maker.add(mob)
-                if let vehicle = ravager {
-                    let rider = if wave == 5 { 2 } else if wave >= 7 { if ravagers == 0 { 1 } else { 0 } } else { -1 }
-                    ravagers += 1
-                    if rider >= 0 {
-                        // Joined as the ravager was, `joinRaid`, a block up and turned as it was
-                        // made, and added riding nothing; then put at the bottom middle of `at`,
-                        // turned to 0, and on the ravager, once both are in the level (CAL-1071).
-                        if let made_rider = maker.make(kinds[usize.wrap(rider)], 0.0, 0.0, 0.0) {
-                            var r = made_rider
-                            r.join_raid(raid.id, wave, false)
-                            raid.raiders.push((wave, r.living.body.id))
-                            raid.total_health += r.living.health()
-                            let (r_turned, r_tilted) = (r.living.body.y_rot, r.living.body.x_rot)
-                            r.living.snap_to(f64(sx) + 0.5, f64(sy) + 1.0, f64(sz) + 0.5, r_turned, r_tilted)
-                            _ = r.finalize_spawn(none, o, mut maker, mut random)
-                            r.apply_raid_buffs(wave, raid.enchant_odds(), local.special(), maker.world_loot())
-                            r.living.body.on_ground = true
-                            mounts.push((r.living.body.id, vehicle))
-                            maker.add(r)
-                        }
-                    }
-                }
-            }
-        }
-        self.levels[d].give_back_random(random)
-        self.give_back_ids(maker.ids)
-        self.give_back_seeds(maker.seeds)
-        self.living_facts = maker.lf.take()
-        self.mob_facts = maker.facts.take()
-        for m in maker.made {
-            let id = m.living.body.id
-            self.add_mob(d, m.copy())
-            if self.spawn_refused(d, id) {
-                raid.refused(id, m.living.health())
-                continue
-            }
-            for (r, vehicle) in mounts {
-                if r == id {
-                    var es = self.take_entities(d)
-                    if let lent = es.list.lend_mob(r) {
-                        var on = lent
-                        on.living.snap_to(f64(sx) + 0.5, f64(sy), f64(sz) + 0.5, 0.0f32, 0.0f32)
-                        es.list.give_back_mob(on)
-                    }
-                    _ = es.list.start_riding(r, vehicle, false)
-                    self.put_entities(d, es)
-                }
-            }
-        }
-        raid.wave_spawn = none
-        raid.groups_spawned += 1
-        self.update_raid_bar(d, mut raid, mut sent)
-        self.world.dims[d].raids.dirty = true
-        return true
-    }
-
-    fn try_spawn_claimed_raid_group(mut self, d: usize, raid: mut Raid, at: (i32, i32, i32), sent: mut List<BossSent>) -> bool {
-        if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() { return false }
-        var caller = self.spawning_caller(d) else return false
-        let chain = caller.chains.value[RAID_CHAIN].copy()
-        if chain.is_empty() { return false }
-        match caller.raid_wave(raid, at, self.world.settings.difficulty.id(), chain) {
-            RaidWaveAnswer.Vanilla => return false,
-            RaidWaveAnswer.Skip => {
-                raid.total_health = 0.0f32
-                self.finish_raid_wave(d, mut raid, mut sent)
-                if raid.more_waves() {
-                    raid.cooldown = PRE_RAID_TICKS
-                    raid.bar.set_name(raid_name(), mut sent)
-                }
-            },
-            RaidWaveAnswer.Replace(choices) => self.spawn_replaced_raid_mobs(d, mut raid, at, mut sent, choices),
-        }
-        return true
-    }
-
-    fn spawn_replaced_raid_mobs(mut self, d: usize, raid: mut Raid, at: (i32, i32, i32), sent: mut List<BossSent>, choices: List<List<(f32, f32)>>) {
-        let wave = raid.groups_spawned + 1
-        raid.total_health = 0.0f32
-        let (sx, sy, sz) = at
-        let local = self.difficulty_at(d, sx, sy, sz)
-        let o = Occasion { monsters: self.world.spawn_rules.enemies(), ominous_layers: self.ominous_layers(), local: local, natural: false, event: true, game_time: self.levels[d].game_time }
-        let types = raider_types()
-        var kinds = List<i32>()
-        for t in types {
-            kinds.push(self.entity_type(t))
-        }
-        var leader_set = false
-        // Each rider made with what it rides, which it gets on once both are added.
-        var mounts = List<(i32, i32)>()
-        var maker = self.mob_making(d)
-        maker.ids = self.lend_ids()
-        maker.seeds = self.lend_seeds()
-        maker.lf = self.living_facts.take()
-        maker.facts = self.mob_facts.take()
-        var random = self.levels[d].lend_random()
-        for kind in 0..types.len() {
-            var ravagers = 0
-            for (dx, dz) in choices[kind] {
-                let made = maker.make(kinds[kind], 0.0, 0.0, 0.0) else break
-                var mob = made
-                let leads = not leader_set and mob.species != WITCH and mob.species != RAVAGER
-                if leads {
-                    leader_set = true
-                    raid.leaders.push((wave, mob.living.body.id))
-                }
-                mob.join_raid(raid.id, wave, leads)
-                raid.raiders.push((wave, mob.living.body.id))
-                raid.total_health += mob.living.health()
-                // `setPos`, which keeps the turn its constructor drew (CAL-405).
-                let (turned, tilted) = (mob.living.body.y_rot, mob.living.body.x_rot)
-                mob.living.snap_to(f64(sx) + f64(dx), f64(sy) + 1.0, f64(sz) + f64(dz), turned, tilted)
+                mob.living.snap_to(x, f64(sy) + 1.0, z, turned, tilted)
                 _ = mob.finalize_spawn(none, o, mut maker, mut random)
                 mob.apply_raid_buffs(wave, raid.enchant_odds(), local.special(), maker.world_loot())
                 mob.living.body.on_ground = true
@@ -83664,15 +83567,15 @@ impl Network {
                     ravagers += 1
                     if rider >= 0 {
                         // Joined as the ravager was, `joinRaid`, a block up and turned as it was
-                        // made, and added riding nothing; then put at the bottom middle of `at`,
-                        // turned to 0, and on the ravager, once both are in the level (CAL-1071).
+                        // made, and added riding nothing. Once both are in the level, lower it
+                        // at the same offset, turn it to 0 and mount it (CAL-1071).
                         if let made_rider = maker.make(kinds[usize.wrap(rider)], 0.0, 0.0, 0.0) {
                             var r = made_rider
                             r.join_raid(raid.id, wave, false)
                             raid.raiders.push((wave, r.living.body.id))
                             raid.total_health += r.living.health()
                             let (r_turned, r_tilted) = (r.living.body.y_rot, r.living.body.x_rot)
-                            r.living.snap_to(f64(sx) + f64(dx), f64(sy) + 1.0, f64(sz) + f64(dz), r_turned, r_tilted)
+                            r.living.snap_to(x, f64(sy) + 1.0, z, r_turned, r_tilted)
                             _ = r.finalize_spawn(none, o, mut maker, mut random)
                             r.apply_raid_buffs(wave, raid.enchant_odds(), local.special(), maker.world_loot())
                             r.living.body.on_ground = true
@@ -83710,6 +83613,7 @@ impl Network {
             }
         }
         self.finish_raid_wave(d, mut raid, mut sent)
+        return true
     }
 
     fn finish_raid_wave(mut self, d: usize, raid: mut Raid, sent: mut List<BossSent>) {
