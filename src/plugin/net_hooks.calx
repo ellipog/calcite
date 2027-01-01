@@ -14,8 +14,8 @@
 /// network does exactly what vanilla's does.
 module plugin.net_hooks
 
-import plugin.abi_v1.{NET_PAYLOAD_KIND_CONFIG_PAYLOAD, NET_PAYLOAD_KIND_LOGIN_DECLINED, NET_PAYLOAD_KIND_LOGIN_REPLY, NET_PAYLOAD_KIND_PLAY_PAYLOAD, NET_PAYLOAD_KIND_TASK_REPLY, NET_PAYLOAD_KIND_TASK_START}
-import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FRAME_DIRECTION_CLOSED as ABI_FRAME_DIRECTION_CLOSED, HANDLE_CONFIG_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN}
+import plugin.abi_v1.{FRAME_DIRECTION_CLIENTBOUND, NET_PAYLOAD_KIND_CONFIG_PAYLOAD, NET_PAYLOAD_KIND_LOGIN_DECLINED, NET_PAYLOAD_KIND_LOGIN_REPLY, NET_PAYLOAD_KIND_PLAY_PAYLOAD, NET_PAYLOAD_KIND_TASK_REPLY, NET_PAYLOAD_KIND_TASK_START}
+import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FRAME_DIRECTION_CLOSED as ABI_FRAME_DIRECTION_CLOSED, HANDLE_CONFIG_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_BATCH_FRAMES, TRANSLATE_FLAG_OWN_LOGIN}
 import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.block_views.{BlockView}
 import plugin.registries.{RemapTable, decode_fallback}
@@ -86,6 +86,14 @@ pub interface NetPlugins {
     /// The same call with the source of its input. Zero for a packet or frame.
     fn call_input(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>, payload_kind: u32) -> NetActions {
         return self.call(plugin, kind, target, connection, input)
+    }
+
+    /// The `frame` calls for the packets `frames` the server sends in play, from `at` on: what the
+    /// plugin made of the first ones, in order, as many as one call took. A call that fails gives one
+    /// that did.
+    fn call_frames(mut self, plugin: u32, connection: u64, frames: mut List<WaitingFrame>, at: usize) -> List<NetActions> {
+        let first = frames[at].packet[frames[at].body_at..].copy()
+        return [self.call_input(plugin, CALL_KIND_FRAME, frame_target(PROTOCOL_STATE_PLAY, FRAME_DIRECTION_CLIENTBOUND, frames[at].id), connection, first, 0)]
     }
 
     fn in_state(mut self, state: u32) {}
@@ -595,6 +603,16 @@ pub enum FrameResult {
     Disabled
 }
 
+/// A packet the server sends in play, its ID and body, which waits for its connection's translator.
+pub struct WaitingFrame {
+    pub packet: List<u8>
+    pub id: u32
+    /// Where in `packet` its body starts, behind its ID.
+    pub body_at: usize
+    /// Whether a replay looks for it, `Link.sent`.
+    pub replay_check: bool = true
+}
+
 /// What a plugin's host calls asked for in one invocation, which the hooks apply once it ends.
 pub struct NetActions {
     /// No successful callback, distinct from a task waiting for a client reply.
@@ -800,6 +818,14 @@ impl NetActions {
         return STATUS_OK
     }
 
+    /// Whether the call disconnects the client.
+    pub fn disconnects(self) -> bool {
+        for op in self.frame_ops {
+            if let FrameOp.Disconnect(_) = op { return true }
+        }
+        return false
+    }
+
     /// `frame_emit`: queues a raw wire frame in `direction`.
     pub fn emit_frame(mut self, direction: u32, packet: u32, data: List<u8>) -> i32 {
         let raw = packet_bytes(packet, data)
@@ -954,6 +980,11 @@ pub struct ConnHooks {
     pub frame_ops: List<FrameOp> = List<FrameOp>()
     /// Serverbound frames emitted by `frame_emit(DIRECTION_SERVERBOUND, ...)` awaiting decode.
     pub injected_in: List<List<u8>> = List<List<u8>>()
+    /// The packets sent in play since its translator was last called, which it's handed together where
+    /// it asked for that, `batches_frames`.
+    pub waiting: List<WaitingFrame> = List<WaitingFrame>()
+    /// How many of them it has taken. The list is emptied with the last.
+    pub waiting_at: usize = 0
     /// Whether the close `CALL_KIND_FRAME` notification has already been sent for this connection.
     pub close_notified: bool = false
     /// Re-entrancy guard while sending a `FrameOp.Disconnect` packet.
@@ -961,6 +992,12 @@ pub struct ConnHooks {
 }
 
 impl ConnHooks {
+    /// Lets go of the packets that wait for its translator.
+    pub fn drop_waiting(mut self) {
+        self.waiting.clear()
+        self.waiting_at = 0
+    }
+
     /// The ID its client knows the server's `id` in the registry by: its own remapping's, then
     /// the server's, then for a custom block a vanilla client's, then `id` itself; a block
     /// entity type as `block_entity_id` gives it. A block entity type a vanilla client isn't sent
@@ -1054,6 +1091,12 @@ impl ConnHooks {
     /// Whether a translator plugin owns the login wire exchange for this connection.
     pub fn own_login(self) -> bool {
         return self.translator != none and (self.translate_flags & TRANSLATE_FLAG_OWN_LOGIN) != 0
+    }
+
+    /// Whether what it's sent in play waits for its translator, which asked for it,
+    /// `TranslateFlag.batch_frames`.
+    pub fn batches_frames(self) -> bool {
+        return self.translator != none and (self.translate_flags & TRANSLATE_FLAG_BATCH_FRAMES) != 0
     }
 
     /// Reads plugin `plugin`'s private state bytes for this connection, or empty if unset.
@@ -1710,10 +1753,7 @@ impl NetHooks {
         if actions.failed {
             return FrameResult.Disabled
         }
-        self.apply_settings(mut con, plugin, actions)
-        apply_conn_state(mut con, plugin, actions)
-        apply_conn_actions(mut con, plugin, actions)
-        _ = self.apply_sends_and_remaps(mut con, plugin, state, actions)
+        self.frame_answered(mut con, plugin, state, actions)
         if actions.cancelled {
             return FrameResult.Dropped
         }
@@ -1724,6 +1764,32 @@ impl NetHooks {
             return FrameResult.Replaced(packet, new_body)
         }
         return FrameResult.Pass(data)
+    }
+
+    /// Hands a translator the packets `frames` the server sends its connection in play, from `at` on, and gives
+    /// what it made of the first ones, in order, each for `frame_answered` to apply: as many as it
+    /// took in one call. One that failed ends the connection.
+    pub fn translate_frames_with<T: NetPlugins>(mut self, driver: mut T?, con: ConnHooks, plugin: u32, frames: mut List<WaitingFrame>, at: usize) -> List<NetActions> {
+        let enabled = if let d = driver { d.enabled(plugin) } else { self.plugins.enabled(plugin) }
+        if not enabled {
+            return [NetActions { failed: true }]
+        }
+        if let d = mut driver {
+            d.in_state(PROTOCOL_STATE_PLAY)
+            d.sync_conn(con)
+            return d.call_frames(plugin, con.handle, mut frames, at)
+        }
+        self.plugins.in_state(PROTOCOL_STATE_PLAY)
+        self.plugins.sync_conn(con)
+        return self.plugins.call_frames(plugin, con.handle, mut frames, at)
+    }
+
+    /// Applies what a translator asked for beside its answer to one packet.
+    pub fn frame_answered(mut self, con: mut ConnHooks, plugin: u32, state: u32, actions: NetActions) {
+        self.apply_settings(mut con, plugin, actions)
+        apply_conn_state(mut con, plugin, actions)
+        apply_conn_actions(mut con, plugin, actions)
+        _ = self.apply_sends_and_remaps(mut con, plugin, state, actions)
     }
 
     /// Notifies a connection's translator plugin that the connection has closed.
@@ -1945,6 +2011,17 @@ impl NetHooks {
             if h.direction == DIRECTION_CLIENTBOUND and h.state == state and i32.wrap(h.packet) == packet and self.on_for(con, h) { all.push(h.plugin) }
         }
         return all
+    }
+
+    /// Whether `con`'s own translator intercepts the play packet `packet` it's sent.
+    pub fn translator_hooks(self, con: ConnHooks, packet: i32) -> bool {
+        if not self.sends_hooked(con, PROTOCOL_STATE_PLAY, packet) { return false }
+        for h in self.registered.packets {
+            if h.direction == DIRECTION_CLIENTBOUND and h.state == PROTOCOL_STATE_PLAY and i32.wrap(h.packet) == packet and some(h.plugin) == con.translator and self.on_for(con, h) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Brings what `sends_hooked` reads of `con` up to date (CAL-2072).

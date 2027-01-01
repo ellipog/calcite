@@ -662,6 +662,20 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 结果： [`enum:NetPayloadKind`](types.md#netpayloadkind). 本次调用的输入类型。
 
+## frame_next
+
+在同一次 `frame` 调用中转到下一个等待翻译器的数据包。Calcite 会留存发给以 `batch_frames` 认领的客户端的游戏数据包，最迟在刻结束时一并交出，因此一次调用可以答复其中许多个。调用对前一个数据包所做的一切即为对它的答复。此后 `packet_read`、`packet_replace`、`packet_cancel`、`frame_replace` 和 `frame_emit` 针对下一个数据包，它重新拥有完整的 8 MiB 更改上限。本次调用中没有可取的数据包时给出 0：仍在等待的会在另外的调用中到来。状态值为数据包主体的长度。SDK 的 `connection_frames` 会自行调用它。在 serverbound 或 clientbound 的 `frame` 调用之外返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+结果： `u64`. 数据包的目标，打包方式与 `frame` 调用自身的相同；没有则为 0。
+
 ## channel_open
 
 随时打开一个游戏阶段的自定义数据通道，在调用结束后生效。与 `channel_register` 的通道不同，任意数量的插件都可以打开它。当前在游戏中的客户端和之后加入的客户端都会通过 `minecraft:register` 得知，它们在该通道上发送的内容会触发 `client_payload`。插件被禁用或重新加载时会释放其通道。对于某个插件在加载时注册的通道、`minecraft:register`、`minecraft:unregister` 以及 Velocity 的通道，返回 `conflict`。

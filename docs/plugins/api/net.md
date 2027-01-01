@@ -662,6 +662,20 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 Result: [`enum:NetPayloadKind`](types.md#netpayloadkind). The kind of input for this invocation.
 
+## frame_next
+
+Goes on to the next packet waiting for the translator in the same `frame` call. Calcite keeps the play packets it sends a client claimed with `batch_frames` and hands them over together, at the latest as the tick ends, so one call can answer many of them. What the call did for the packet before stays that packet's answer. From then on `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` and `frame_emit` are for the next one, which has the whole 8 MiB change limit again. Gives 0 when there's none left to take in this call: what still waits comes in a call of its own. The status is the length of the packet's body. The SDK's `connection_frames` calls it by itself. Returns `wrong_phase` outside a serverbound or clientbound `frame` call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+Result: `u64`. The packet's target, packed as a `frame` call's own, or 0 for none.
+
 ## channel_open
 
 Opens a custom payload channel in play, at any time, once the call is over. Unlike one from `channel_register`, any number of plugins can have it open. Clients are told of it in `minecraft:register`, those in the game now and those who join, and what they send on it fires `client_payload`. A plugin that's disabled or reloaded lets go of its channels. `conflict` for a channel some plugin registered at load, `minecraft:register`, `minecraft:unregister` and Velocity's.

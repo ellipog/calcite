@@ -662,6 +662,20 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 Ergebnis: [`enum:NetPayloadKind`](types.md#netpayloadkind). Die Art der Eingabe für diesen Aufruf.
 
+## frame_next
+
+Geht im selben `frame`-Aufruf zum nächsten Paket weiter, das auf den Übersetzer wartet. Calcite hält die Spielpakete für einen mit `batch_frames` übernommenen Client zurück und übergibt sie zusammen, spätestens am Ende des Ticks, sodass ein Aufruf viele davon beantworten kann. Was der Aufruf für das vorige Paket getan hat, bleibt dessen Antwort. Ab dann gelten `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` und `frame_emit` für das nächste, das wieder die ganze Änderungsgrenze von 8 MiB hat. Gibt 0, wenn in diesem Aufruf keins mehr zu holen ist: Was noch wartet, kommt in einem eigenen Aufruf. Der Status ist die Länge des Paketinhalts. `connection_frames` des SDK ruft die Funktion von selbst auf. Gibt außerhalb eines serverbound- oder clientbound-`frame`-Aufrufs `wrong_phase` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | protokollgebunden |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+Ergebnis: `u64`. Das Ziel des Pakets, gepackt wie das eines `frame`-Aufrufs, oder 0 für keins.
+
 ## channel_open
 
 Öffnet jederzeit einen Kanal für eigene Nutzdaten in der Spielphase, sobald der Aufruf vorbei ist. Anders als einen Kanal von `channel_register` können ihn beliebig viele Plugins offen haben. Clients erfahren davon über `minecraft:register`, sowohl die im Spiel als auch beitretende. Was sie darauf senden, löst `client_payload` aus. Ein deaktiviertes oder neu geladenes Plugin gibt seine Kanäle frei. `conflict` für einen beim Laden registrierten Kanal, `minecraft:register`, `minecraft:unregister` und die Kanäle von Velocity.

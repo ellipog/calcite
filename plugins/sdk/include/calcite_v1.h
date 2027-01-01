@@ -412,6 +412,7 @@ extern "C" {
 #define CALCITE_V1_TRANSLATE_FLAG_NOTIFY_ACCEPTED 4u
 #define CALCITE_V1_TRANSLATE_FLAG_LEGACY_LOGIN 8u
 #define CALCITE_V1_TRANSLATE_FLAG_RESUME 16u
+#define CALCITE_V1_TRANSLATE_FLAG_BATCH_FRAMES 32u
 #define CALCITE_V1_EVENT_FLAG_CANCELLABLE 1u
 #define CALCITE_V1_EVENT_FLAG_WRITABLE 2u
 #define CALCITE_V1_EVENT_FLAG_CANCELLED 4u
@@ -3338,7 +3339,8 @@ typedef struct CalciteHostV1 {
     int32_t (*id_translation_key)(void* host, uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_set_biome_remap)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
     int32_t (*world_clear_biome_remap)(void* host, uint64_t ctx, uint64_t world);
-    void* reserved_613[888];
+    int32_t (*frame_next)(void* host, uint64_t ctx, uint64_t* out);
+    void* reserved_614[887];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -6607,6 +6609,17 @@ CALCITE_V1_IMPORT("world_set_biome_remap") int32_t calcite_v1_world_set_biome_re
  * stays. (ID 612)
  */
 CALCITE_V1_IMPORT("world_clear_biome_remap") int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+/* Goes on to the next packet waiting for the translator in the same `frame` call. Calcite keeps
+ * the play packets it sends a client claimed with `batch_frames` and hands them over together, at
+ * the latest as the tick ends, so one call can answer many of them. What the call did for the
+ * packet before stays that packet's answer. From then on `packet_read`, `packet_replace`,
+ * `packet_cancel`, `frame_replace` and `frame_emit` are for the next one, which has the whole 8
+ * MiB change limit again. Gives 0 when there's none left to take in this call: what still waits
+ * comes in a call of its own. The status is the length of the packet's body. The SDK's
+ * `connection_frames` calls it by itself. Returns `wrong_phase` outside a serverbound or
+ * clientbound `frame` call. (ID 613)
+ */
+CALCITE_V1_IMPORT("frame_next") int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 1501)

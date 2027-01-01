@@ -446,6 +446,7 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `notify_accepted` | 4 | 需要 `own_login`。在所有准入检查和重复连接等待结束后接收一次 `accepted` 通知。拒绝时不通知。 |
 | `legacy_login` | 8 | 由 Calcite 使用各协议的密钥交换流程验证 1.8 至 26.3 正式版客户端。不能与 `own_login` 同时使用。 |
 | `resume` | 16 | 热重启后，插件可以在 play 状态下重新接管连接，玩家因此保持在线。新进程会把客户端的握手再次交给插件。使用此选项认领连接的插件会先收到 `play` 状态下发往客户端、用于清除 Boss 栏和玩家列表的帧，然后是 `start_configuration`，随后像新玩家一样收到配置阶段和 `login`。`connection_state_read` 会返回 ID 相同的插件在旧进程中最后保存的内容。没有此选项时，玩家需要重新加入。 |
+| `batch_frames` | 32 | 将 Calcite 在 play 状态下发给客户端的数据包一并交给插件：在 tick 结束时，或在有内容必须排在它们之后时提前交付，例如来自客户端的数据包。一次 `frame` 调用可以用 `frame_next` 答复其中许多个。没有此选项时，每个数据包在发送时各有一次调用。使用此选项后，调用在答复之外所做的操作会较晚生效：`registry_remap` 和 `packet_intercept_for` 对已在等待的数据包不起作用，`packet_send` 发送的内容排在它们之后，其他调用要等它们交付后才能读到 `connection_state_write` 保存的内容。请先检查 `abi_version`，因为较旧的服务器会对此选项返回 `bad_argument`。 |
 
 ### EventFlag
 

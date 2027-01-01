@@ -662,6 +662,20 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 Resultat: [`enum:NetPayloadKind`](types.md#netpayloadkind). Typen av indata för det här anropet.
 
+## frame_next
+
+Går vidare till nästa paket som väntar på översättaren i samma `frame`-anrop. Calcite håller kvar spelpaketen det skickar till en klient som tagits över med `batch_frames` och lämnar över dem tillsammans, senast när ticken slutar, så ett anrop kan svara på många av dem. Det anropet gjorde för paketet innan förblir svaret på det. Därefter gäller `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` och `frame_emit` nästa paket, som har hela ändringsgränsen på 8 MiB på nytt. Ger 0 när det inte finns fler att ta i det här anropet: det som fortfarande väntar kommer i ett eget anrop. Statusen är längden på paketets innehåll. SDK:ns `connection_frames` anropar den av sig själv. Ger `wrong_phase` utanför ett serverbound- eller clientbound-`frame`-anrop.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+Resultat: `u64`. Paketets mål, packat som ett `frame`-anrops eget, eller 0 för inget.
+
 ## channel_open
 
 Öppnar en kanal för egna datapaket i spel, när som helst, när anropet är över. Till skillnad från en från `channel_register` kan hur många plugins som helst ha den öppen. Klienterna får veta om den i `minecraft:register`, både de som är i spelet nu och de som ansluter senare, och det de skickar på den utlöser `client_payload`. En plugin som inaktiveras eller laddas om släpper sina kanaler. `conflict` för en kanal som en plugin registrerade vid inläsningen, `minecraft:register`, `minecraft:unregister` och Velocitys.

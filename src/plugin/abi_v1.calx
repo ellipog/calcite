@@ -1070,6 +1070,15 @@ pub const TRANSLATE_FLAG_LEGACY_LOGIN: u32 = 8
 /// new player. `connection_state_read` gives it what the plugin with the same ID last stored in the
 /// old process. Without this flag the player has to join again.
 pub const TRANSLATE_FLAG_RESUME: u32 = 16
+/// `TranslateFlag.batch_frames`: Hands the plugin the play packets Calcite sends the client
+/// together: as the tick ends, or sooner where something has to come after them, such as a packet
+/// from the client. One `frame` call can answer many of them with `frame_next`. Without this flag
+/// each comes in a call of its own as it's sent. With it, what a call does beside its answer counts
+/// later: a `registry_remap` or `packet_intercept_for` misses the packets already waiting, what
+/// `packet_send` sends goes behind them, and other calls read what `connection_state_write` keeps
+/// once they're handed over. Check `abi_version` first, as an older server answers `bad_argument`
+/// to this flag.
+pub const TRANSLATE_FLAG_BATCH_FRAMES: u32 = 32
 /// `EventFlag.cancellable`: The handler can cancel it. Without this bit, `event_cancel` returns
 /// `denied`. A veto in `player_break_check` or `block_break_check` still can't be taken back.
 pub const EVENT_FLAG_CANCELLABLE: u32 = 1
@@ -4847,6 +4856,8 @@ pub const FN_ID_TRANSLATION_KEY: u32 = 610
 pub const FN_WORLD_SET_BIOME_REMAP: u32 = 611
 /// The `world_clear_biome_remap` function's ID.
 pub const FN_WORLD_CLEAR_BIOME_REMAP: u32 = 612
+/// The `frame_next` function's ID.
+pub const FN_FRAME_NEXT: u32 = 613
 /// The `command_add` function's ID.
 pub const FN_COMMAND_ADD: u32 = 1501
 /// The `command_remove` function's ID.
@@ -11364,7 +11375,7 @@ pub fn valid_live_signal(v: u64) -> bool {
 
 /// Whether `v` is a `TranslateFlag` value this version defines, or a set of them.
 pub fn valid_translate_flag(v: u64) -> bool {
-    return (v & ~0x1f) == 0
+    return (v & ~0x3f) == 0
 }
 
 /// Whether `v` is a `EventFlag` value this version defines, or a set of them.
@@ -12365,6 +12376,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         610 => some(FnInfo { id: 610, name: "id_translation_key", group: "id", scopes: 127, load_only: false, feature: 0, capability: -1, since_minor: 176, protocol: false, arity: 3, wire: "u64 u64 mptr len" }),
         611 => some(FnInfo { id: 611, name: "world_set_biome_remap", group: "world", scopes: 98, load_only: false, feature: 5, capability: 6, since_minor: 178, protocol: false, arity: 3, wire: "u64 u64 cptr len" }),
         612 => some(FnInfo { id: 612, name: "world_clear_biome_remap", group: "world", scopes: 98, load_only: false, feature: 5, capability: 6, since_minor: 178, protocol: false, arity: 1, wire: "u64 u64" }),
+        613 => some(FnInfo { id: 613, name: "frame_next", group: "net", scopes: 8, load_only: false, feature: 7, capability: 15, since_minor: 181, protocol: true, arity: 1, wire: "u64 out_u64" }),
         1501 => some(FnInfo { id: 1501, name: "command_add", group: "command", scopes: 98, load_only: false, feature: 0, capability: 1, since_minor: 900, protocol: false, arity: 3, wire: "u64 cptr len out_u64" }),
         1502 => some(FnInfo { id: 1502, name: "command_remove", group: "command", scopes: 98, load_only: false, feature: 0, capability: 1, since_minor: 900, protocol: false, arity: 1, wire: "u64 u64" }),
         1503 => some(FnInfo { id: 1503, name: "player_run_command", group: "command", scopes: 99, load_only: false, feature: 0, capability: 3, since_minor: 900, protocol: false, arity: 3, wire: "u64 u64 cptr len" }),
@@ -13119,6 +13131,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "id_translation_key" => some(610),
         "world_set_biome_remap" => some(611),
         "world_clear_biome_remap" => some(612),
+        "frame_next" => some(613),
         "command_add" => some(1501),
         "command_remove" => some(1502),
         "player_run_command" => some(1503),
@@ -21201,6 +21214,19 @@ pub interface HostV1 {
         return STATUS_UNSUPPORTED
     }
 
+    /// Goes on to the next packet waiting for the translator in the same `frame` call. Calcite
+    /// keeps the play packets it sends a client claimed with `batch_frames` and hands them over
+    /// together, at the latest as the tick ends, so one call can answer many of them. What the call
+    /// did for the packet before stays that packet's answer. From then on `packet_read`,
+    /// `packet_replace`, `packet_cancel`, `frame_replace` and `frame_emit` are for the next one,
+    /// which has the whole 8 MiB change limit again. Gives 0 when there's none left to take in this
+    /// call: what still waits comes in a call of its own. The status is the length of the packet's
+    /// body. The SDK's `connection_frames` calls it by itself. Returns `wrong_phase` outside a
+    /// serverbound or clientbound `frame` call.
+    fn frame_next(mut self, ctx: CtxToken, out: mut u64) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
+
     /// Registers a command, as `command_register` does, once the plugin has loaded. Players have it
     /// in the commands they're sent next, by the next tick. If the call faults, it isn't
     /// registered. A plugin can have 4096 commands.
@@ -22970,6 +22996,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         610 => call_id_translation_key(mut host, mut mem, ctx, args),
         611 => call_world_set_biome_remap(mut host, mem, ctx, args),
         612 => call_world_clear_biome_remap(mut host, ctx, args),
+        613 => call_frame_next(mut host, mut mem, ctx, args),
         1501 => call_command_add(mut host, mut mem, ctx, args),
         1502 => call_command_remove(mut host, ctx, args),
         1503 => call_player_run_command(mut host, mem, ctx, args),
@@ -31451,6 +31478,21 @@ fn call_world_clear_biome_remap(host: mut dyn HostV1, ctx: CtxToken, args: List<
         return STATUS_BAD_HANDLE
     }
     return host.world_clear_biome_remap(ctx, world)
+}
+
+fn call_frame_next(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    if not mem.fits(args[0], 8) {
+        return STATUS_BAD_ARGUMENT
+    }
+    var out: u64 = 0
+    let status = host.frame_next(ctx, mut out)
+    if status < 0 {
+        return status
+    }
+    if not mem.write(args[0], le_u64(out)) {
+        return STATUS_BAD_ARGUMENT
+    }
+    return status
 }
 
 fn call_command_add(host: mut dyn HostV1, mem: mut dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
