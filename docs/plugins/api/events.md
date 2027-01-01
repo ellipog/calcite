@@ -157,6 +157,7 @@ A player is respawning.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `world` | [`handle:world`](README.md#handles) | yes | The world they respawn in. |
 | `at` | `vec3` | yes | Where they respawn. |
+| `reason` | `str` | no | How the server chose the destination before plugin edits. A usable bed, respawn anchor or forced position gives `bed`, `anchor` or `forced`. The world spawn gives `default`. Returning from the End gives `end`. Older servers omit this field. |
 
 ## player_chat
 

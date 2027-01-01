@@ -157,6 +157,7 @@ En spiller respawner.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren respawner i. |
 | `at` | `vec3` | ja | Hvor spilleren respawner. |
+| `reason` | `str` | nei | Opprinnelig årsak (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 

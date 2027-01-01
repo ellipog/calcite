@@ -260,7 +260,7 @@ Hver tick utløser opptil 16 `"status_ping"`- og 16 `"pre_auth"`-hendelser. En k
 | `"tab_complete"` | nei | `player`, `command`, `suggestions`* |
 | `"player_teleport"` | ja | `player`, `from`, `to`*, `to_world`*, `cause`, `relatives` |
 | `"player_change_world"` | nei | `player`, `from`, `to` |
-| `"player_respawn"` | nei | `player`, `world`*, `at`* |
+| `"player_respawn"` | nei | `player`, `world`*, `at`*, `reason` |
 | `"player_death"` | nei | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | ja | `player`?, `command`* |

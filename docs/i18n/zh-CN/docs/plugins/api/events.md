@@ -157,6 +157,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `world` | [`handle:world`](README.md#handles) | 是 | 玩家重生的世界。 |
 | `at` | `vec3` | 是 | 玩家的重生位置。 |
+| `reason` | `str` | 否 | 最初的原因 (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 

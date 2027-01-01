@@ -157,6 +157,7 @@ Gracz się odradza.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `world` | [`handle:world`](README.md#handles) | tak | Świat, w którym gracz się odradza. |
 | `at` | `vec3` | tak | Miejsce odrodzenia gracza. |
+| `reason` | `str` | nie | Pierwotna przyczyna (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 

@@ -260,7 +260,7 @@ W jednym ticku serwer wywołuje najwyżej 16 zdarzeń `"status_ping"` i 16 zdarz
 | `"tab_complete"` | Nie | `player`, `command`, `suggestions`* |
 | `"player_teleport"` | Tak | `player`, `from`, `to`*, `to_world`*, `cause`, `relatives` |
 | `"player_change_world"` | Nie | `player`, `from`, `to` |
-| `"player_respawn"` | Nie | `player`, `world`*, `at`* |
+| `"player_respawn"` | Nie | `player`, `world`*, `at`*, `reason` |
 | `"player_death"` | Nie | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | Tak | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | Tak | `player`?, `command`* |
