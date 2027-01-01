@@ -27,9 +27,10 @@ import plugin.abi_v1.{
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
 import plugin.packs.{listed, pack_address}
 import plugin.noted.{Mark, Noted}
-import plugin.paper_worlds.{uuid_in}
+import plugin.paper_worlds.{uuid_in, values_beside}
 import plugin.abi_v1.{Uuid as PluginUuid}
 import std.fs.{is_file, list, metadata, read_part}
+import std.nbt.{Tag as KeptTag, decode_any}
 import plugin.commands.{ArgumentParsers, CommandRegistry, Registered, VanillaParsers}
 import plugin.config.{PluginConfig}
 import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, DataFolders}
@@ -39,7 +40,7 @@ import plugin.permissions.{Answer, MAX_GIVEN, PermissionProvider, Permissions, R
 import plugin.manifest.{Dependency, Manifest}
 import plugin.rpc_methods.{RpcMethod, RpcMethods}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
-import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
+import plugin.storage.{DataFiles, DiskFiles, Owner, Patch, Pending, RegionalWrites, SHARED, SHARED_VALUES, SetAside, Store, MAX_RECORD, values_bytes}
 import plugin.pause_dialogs.{PauseDialogs}
 import plugin.text.{checked_wire, component_bytes, component_tag, markup as parse_markup, read_component}
 import plugin.virtual.{Draft, Step, VirtualTable, object_handle, object_id, read_spec_given, read_spec_with, read_step}
@@ -670,6 +671,27 @@ fn listed_services(services: List<Service>) -> String {
 // What a plugin made for Paper asks for what they all note on things by (D3145).
 const MARKS: str = "bukkit:marks"
 
+// What a plugin made for Paper asks for a record by that all of them share, `SHARED_VALUES` in the store (D3142). One converted before they did asks by
+// that other name, and has its own.
+const ASKED_SHARED: str = "bukkit:shared"
+// What's in the answer while the server doesn't know yet what Paper saved with the thing, and what it's handed over as.
+const PAPERS: str = "paper"
+// What it asks for how often those changed by: a number of eight bytes, the smallest first.
+const SHARED_CHANGES: str = "bukkit:changes"
+
+// What `nbt`, a write to a shared record, hands over of what Paper saved, or none where it's changes.
+fn papers_in(nbt: List<u8>) -> LinkedMap<String, KeptTag>? {
+    var at = 0usize
+    let ok(t) = decode_any(nbt, mut at) else return none
+    let KeptTag.Compound(values) = t.get(PAPERS) else return none
+    return some(values.copy())
+}
+
+// When the plugin data file `key` was last written, 0 where nobody knows.
+fn written_at(root: String, key: String) -> i64 {
+    return if let ok(known) = metadata(join(root, key)) { known.modified.unix_ms } else { 0 }
+}
+
 // A plugin that looked a service up, with the requirements it asked, or `exact` where it asked
 // more than `MOST_ASKED` of them.
 struct Caller {
@@ -1055,6 +1077,8 @@ pub struct ServiceHost {
     papers: Set<String> = Set<String>()
     // What those note on things for each other (D3145).
     noted: Noted = Noted()
+    // The shared records for which it's known by now what Paper saved with the thing, by file and entry, and then by name (D3142).
+    papers_asked: Map<String, Set<String>> = Map<String, Set<String>>()
     // The entity the call under way names, by its handle and UUID, set around each such call.
     named: (u64, Uuid)? = none
     // The entities and chunks with session records, tasks or loaded files, so the barrier looks
@@ -1894,6 +1918,10 @@ impl ServiceHost {
             for (id, _) in self.plugins {
                 self.store.unload(id, owner)
             }
+            if not self.papers.is_empty() {
+                self.store.unload(SHARED, owner)
+                _ = self.papers_asked.remove("{owner.file(SHARED)} {owner.entry()}")
+            }
             self.attached.remove(owner)
         }
     }
@@ -2683,8 +2711,171 @@ impl ServiceHost {
         return if self.noted.set(thing, key, mark) { STATUS_OK } else { STATUS_BUDGET_EXCEEDED }
     }
 
+    // The name of the record that all plugins made for Paper share, where one of them asks for it, or none. How often they've changed is `bukkit:changes`.
+    fn shared_name(self, ctx: CtxToken, lifetime: u32, name: String) -> String? {
+        if lifetime != LIFETIME_SAVED or not name.starts_with(ASKED_SHARED) or not self.asks_for_paper(ctx) { return none }
+        let rest = name[ASKED_SHARED.len()..]
+        return if rest.is_empty() or rest.starts_with("/") { some("{SHARED_VALUES}{rest}") } else { none }
+    }
+
+    // Whether what Paper saved with `o` is in its shared record already, or there's nothing of it, or nobody has to ask for it.
+    fn has_papers(mut self, o: Owner, name: String) -> bool {
+        if let names = self.papers_asked.find("{o.file(SHARED)} {o.entry()}") { if names.contains(name) { return true } }
+        if not self.store.took_papers(o, name) { return false }
+        self.note_papers(o, name)
+        return true
+    }
+
+    fn note_papers(mut self, o: Owner, name: String) {
+        let key = "{o.file(SHARED)} {o.entry()}"
+        if not self.papers_asked.contains(key) { self.papers_asked.insert(key.copy(), Set<String>()) }
+        self.papers_asked[key].insert(name.copy())
+    }
+
+    // Has the shared records of `o` here, with what the plugins had of their own before they shared them (D3142). False where their file doesn't read.
+    fn reach_shared(mut self, o: Owner) -> bool {
+        self.attach(o)
+        if self.store.knows_file(o.file(SHARED)) { return true }
+        if not self.reach_file(SHARED, o) { return false }
+        var old = List<String>()
+        for id in self.papers { if self.plugins.contains(id) { old.push(id.copy()) } }
+        old.sort()
+        if let Owner.Entity(id) = o { old.retain(|p| self.store.has_of(p, id)) }
+        self.take_in(o, old)
+        // A world's are in a file of Paper's. The library hands over those of everything else.
+        if let Owner.World(name) = o { self.take_worlds(o, name) }
+        return true
+    }
+
+    /// Puts what each of the plugins `old` kept of its own on `o` into what they share, which has to be here.
+    pub fn take_in(mut self, o: Owner, old: List<String>) {
+        for p in old { _ = self.reach_file(p, o) }
+        let times = self.times_of(o, old)
+        for (key, whose) in self.store.take_in(self.files, o, old, |file: String| times.get(file) ?? 0i64) {
+            self.logs.push((whose.copy(), 3, "Two plugins kept {key} on the same thing. It has what {whose} kept there, and the other's is still in its own file."))
+        }
+    }
+
+    // When the files of those `plugins` that kept something on `o` were last written, which says whose a key is that two had. A replay goes by what it was while
+    // recording.
+    fn times_of(mut self, o: Owner, plugins: List<String>) -> Map<String, i64> {
+        var out = Map<String, i64>()
+        let some_had = plugins.filter(|p| self.store.has_old(o, p))
+        if some_had.len() < 2 { return out }
+        for p in some_had {
+            let file = o.file(p)
+            let key = "written {file}"
+            var said = List<u8>()
+            if let had = self.replayed(key) { said = had } else {
+                var n = u64.wrap(written_at(self.files.root, file))
+                for _ in 0..8 {
+                    said.push(u8.wrap(n))
+                    n >>= 8
+                }
+                if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: key, data: said.copy() }) }
+            }
+            var time = 0u64
+            for (i, b) in said.enumerate() { if i < 8 { time |= u64(b) << (8 * u32.wrap(i)) } }
+            out.insert(file, i64.wrap(time))
+        }
+        return out
+    }
+
+    fn take_worlds(mut self, o: Owner, name: String) {
+        if self.has_papers(o, SHARED_VALUES) { return }
+        let key = "worlds/{name}/persistent_data_container.dat"
+        var said = List<u8>()
+        if let had = self.replayed(key) { said = had } else {
+            if let facts = self.facts.copy() {
+                for w in facts.value.worlds {
+                    if w.name != name { continue }
+                    match values_beside(w.paper) {
+                        ok(bytes) => said = bytes,
+                        err(why) => self.logs.push((String(SHARED), 3, why)),
+                    }
+                }
+            }
+            if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: key, data: said.copy() }) }
+        }
+        var at = 0usize
+        if let ok(KeptTag.Compound(values)) = decode_any(said, mut at) { self.store.take_papers(o, SHARED_VALUES, values) }
+        self.note_papers(o, SHARED_VALUES)
+    }
+
+    // What a shared record has as this call sees it: what's kept, and over it what its region and the calls it's among have changed since.
+    fn shared_values(self, ctx: CtxToken, o: Owner, name: String) -> LinkedMap<String, KeptTag> {
+        var values = self.store.shared(o, name)
+        if let r = self.region_of(ctx) { self.pending.lay_over(r, o, name, mut values) }
+        for at in self.calls_about(ctx) {
+            if let writes = self.calls[at]!.writes { writes.lay_over(o, name, mut values) }
+        }
+        return values
+    }
+
+    // The calls whose changes this one sees, from the outermost in: that one, those within it that have returned, those still running, and itself.
+    fn calls_about(self, ctx: CtxToken) -> List<usize> {
+        let mine = usize(ctx.slot())
+        let root = self.root_of(ctx)
+        var out = List<usize>()
+        if usize(root) != mine { out.push(usize(root)) }
+        if let kept = self.nested.find(root) {
+            for t in kept { out.push(usize(t.slot())) }
+        }
+        if usize(root) != mine {
+            for at in 0..self.calls.len() {
+                let c = self.calls[at] else continue
+                if c.root == some(root) and at != mine and not out.contains(at) { out.push(at) }
+            }
+        }
+        out.push(mine)
+        return out.filter(|at| at < self.calls.len() and self.calls[at] != none)
+    }
+
+    fn change_shared(mut self, ctx: CtxToken, o: Owner, name: String, patch: own Patch) -> i32 {
+        if not self.record_available(ctx, String(SHARED), o, LIFETIME_SAVED) { return STATUS_WRONG_PHASE }
+        if not self.reach_shared(o) { return STATUS_IO_ERROR }
+        if let Owner.Entity(id) = o {
+            if not self.store.has_records(SHARED, o) { self.born.push((String(SHARED), id)) }
+        }
+        if let c = mut self.calls[usize(ctx.slot())] {
+            var writes = c.writes.take() ?? Pending.new()
+            writes.patch(o, name, patch)
+            c.writes = some(writes)
+            c.dirty = true
+        }
+        return STATUS_OK
+    }
+
+    // How often the shared records have changed as this call sees it. A plugin that holds what a thing had reads it anew once that's another number.
+    fn shared_changes(self, ctx: CtxToken) -> i64 {
+        var count = self.store.patched
+        if let r = self.region_of(ctx) { count += self.pending.patched_in(r) }
+        for at in self.calls_about(ctx) {
+            if let writes = self.calls[at]!.writes { count += writes.patched }
+        }
+        return count
+    }
+
     fn read_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, player: u64?, out: mut List<u8>) -> i32 {
         if let status = self.read_marks(ctx, name, mut out) { return status }
+        if name == SHARED_CHANGES and self.asks_for_paper(ctx) {
+            var n = u64.wrap(self.shared_changes(ctx))
+            for _ in 0..8 {
+                out.push(u8.wrap(n))
+                n >>= 8
+            }
+            return 8
+        }
+        if let kept_as = self.shared_name(ctx, lifetime, name) {
+            if not self.record_available(ctx, String(SHARED), o, lifetime) { return STATUS_WRONG_PHASE }
+            // A file that doesn't read is logged once, and reads as empty.
+            if not self.reach_shared(o) { return 0 }
+            var values = self.shared_values(ctx, o, kept_as)
+            // The plugin's library looks up what Paper saved with the thing and hands it over, once. Nothing a plugin sets is called so.
+            if not self.has_papers(o, kept_as) { values.insert(String(PAPERS), KeptTag.Byte(0)) }
+            if not values.is_empty() { out = values_bytes(values) }
+            return i32.wrap(u64(out.len()))
+        }
         let plugin = self.plugin_of(ctx)
         let ci = usize(ctx.slot())
         if not self.record_available(ctx, plugin, o, lifetime) { return STATUS_WRONG_PHASE }
@@ -2714,6 +2905,17 @@ impl ServiceHost {
 
     fn write_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
         if name == MARKS and self.asks_for_paper(ctx) { return self.write_mark(ctx, nbt) }
+        if let kept_as = self.shared_name(ctx, lifetime, name) {
+            if nbt.len() > MAX_RECORD { return STATUS_BAD_ARGUMENT }
+            if let papers = papers_in(nbt) {
+                if not self.reach_shared(o) { return STATUS_IO_ERROR }
+                self.store.take_papers(o, kept_as, papers)
+                self.note_papers(o, kept_as)
+                return STATUS_OK
+            }
+            let patch = Patch.read(nbt) else return STATUS_BAD_LAYOUT
+            return self.change_shared(ctx, o, kept_as, patch)
+        }
         let plugin = self.plugin_of(ctx)
         if not self.record_available(ctx, plugin, o, lifetime) { return STATUS_WRONG_PHASE }
         if lifetime == LIFETIME_SAVED and not self.reach_saved(plugin, o) { return STATUS_IO_ERROR }

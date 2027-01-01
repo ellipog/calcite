@@ -2,7 +2,7 @@ module jrt.persistence
 
 import jrt.bags.{Keeper}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BOOLEAN, BOOLEAN_DATA_TYPE, BYTE, BYTE_ARRAY, CLASS, CRAFT_BLOCK_ENTITY_STATE, CRAFT_CHUNK, CRAFT_ENTITY, CRAFT_PLAYER, CRAFT_WORLD, DATA_ADAPTER_CONTEXT, DATA_CONTAINER, DATA_LIST_TYPE, DATA_LIST_TYPES, DATA_TYPE, DOUBLE, FLOAT, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, IOEXCEPTION, ITEM_META, ITEM_STACK, LATE_VALUES, LONG, NO_SUCH_FIELD_ERROR, SHORT, STRING}
+import jrt.classes.{BOOLEAN, BOOLEAN_DATA_TYPE, BYTE, BYTE_ARRAY, CLASS, CRAFT_BLOCK_ENTITY_STATE, CRAFT_CHUNK, CRAFT_ENTITY, CRAFT_OFFLINE_PLAYER, CRAFT_PLAYER, CRAFT_WORLD, DATA_ADAPTER_CONTEXT, DATA_CONTAINER, DATA_LIST_TYPE, DATA_LIST_TYPES, DATA_TYPE, DOUBLE, FLOAT, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, IOEXCEPTION, ITEM_META, ITEM_STACK, LATE_VALUES, LONG, NO_SUCH_FIELD_ERROR, SHORT, STRING}
 import jrt.bodies.{merged, tag_at, tag_of}
 import jrt.data.{Data}
 import jrt.enums_bukkit.{new_key, whole_key}
@@ -10,7 +10,7 @@ import jrt.game.{ENUMS, elements, name_in, named_in, need, table_in}
 import jrt.jobs.{after_ticks}
 import jrt.object.{box_bool, box_double, box_float, box_int, box_long, new_table, shared_box, table_put}
 import jrt.outside.{Uuid}
-import jrt.players.{LEFT_VALUES}
+import jrt.players.{LEFT_VALUES, uuid_of}
 import jrt.slots.{catch_up, set_stack, stack_of}
 import jrt.stack.{Stack, child, compound, same_parts}
 import jrt.tile_data.{field, put_field}
@@ -27,7 +27,8 @@ import std.nbt.{Compression, NbtFile, Tag}
 const VALUES: str = "PublicBukkitValues"
 /// Where an entity has them in what's saved of it.
 const KEPT: str = "BukkitValues"
-/// Where a block entity has them. An item placed leaves its own beside them, which the block's aren't.
+/// Where a block entity has them. An item placed leaves its own beside them, which the block's aren't. One that Paper saved has them under `VALUES`
+/// itself, which stays as it came: it's what the block has until a plugin changes something, and from then on all of it is here (D3142).
 const BLOCK_VALUES: str = "PublicBukkitValues.block"
 const CUSTOM_DATA: str = "minecraft:custom_data"
 const OWNER: usize = 0
@@ -127,10 +128,16 @@ pub fn values_of(vm: Vm, this: Ref) -> LinkedMap<String, Tag> ! Thrown {
         return child(compound((try stack_of(vm, owner)).part("custom_data")), VALUES)
     }
     if vm.is_a(owner, CRAFT_BLOCK_ENTITY_STATE) {
-        return child(child(compound(try field(vm, owner, "components")), CUSTOM_DATA), BLOCK_VALUES)
+        let data = child(compound(try field(vm, owner, "components")), CUSTOM_DATA)
+        return if data.contains(BLOCK_VALUES) { child(data, BLOCK_VALUES) } else { compound(try field(vm, owner, VALUES)) }
     }
     if has_own(vm, owner) {
-        if let mine = own_values(vm, owner) { return mine.value.parts.copy() }
+        if let mine = own_values(vm, owner) { return changed_since(vm, owner) ?? mine.value.parts.copy() }
+    }
+    // One who isn't here has what's saved of them, and one who is what they have by now.
+    if vm.is_a(owner, CRAFT_OFFLINE_PLAYER) {
+        let who = try uuid_of(vm, owner)
+        return if vm.host.is_online(who) { vm.host.bags.kept(Keeper.Entity(who)) } else { vm.host.bags.kept_saved(who) }
     }
     let k = keeper(vm, owner) else return LinkedMap()
     let reads = vm.read_kept
@@ -142,6 +149,7 @@ pub fn values_of(vm: Vm, this: Ref) -> LinkedMap<String, Tag> ! Thrown {
 fn looked<T, F: Fn(LinkedMap<String, Tag>) -> T>(vm: Vm, this: Ref, nothing: own T, look: F) -> T ! Thrown {
     let owner = try vm.get_r(this, OWNER)
     if owner != NULL and has_own(vm, owner) {
+        if let now = changed_since(vm, owner) { return look(now) }
         if let mine = own_values(vm, owner) { return look(mine.value.parts) }
     }
     if owner != NULL and not is_item(vm, owner) {
@@ -200,17 +208,43 @@ fn write_kept(vm: mut Vm, k: Keeper, values: LinkedMap<String, Tag>) {
     vm.host.bags.keep(k, values)
 }
 
-// An entity that isn't a player has them with its object too, from the first time a plugin asks. Nobody else changes
-// them, so the server isn't asked again, and they're there for as long as the plugin holds an entity that has gone.
+// An entity that isn't a player has them with its object too, from the first time a plugin asks. They're what it has until the server says that
+// something any plugin keeps has changed (D3142), and they're there for as long as the plugin holds an entity that has gone.
 fn has_own(vm: Vm, owner: Ref) -> bool {
     return vm.is_a(owner, CRAFT_ENTITY) and not vm.is_a(owner, CRAFT_PLAYER)
 }
 
 fn get_ready(vm: mut Vm, owner: Ref) {
-    if owner == NULL or not has_own(vm, owner) or own_values(vm, owner) != none { return }
+    if owner == NULL or not has_own(vm, owner) { return }
+    if own_values(vm, owner) != none {
+        if let now = changed_since(vm, owner) { hold_own(mut vm, owner, now) }
+        return
+    }
     let k = keeper(vm, owner) else return
     let values = read_kept(vm, k)
     hold_own(mut vm, owner, values)
+}
+
+// Where the count is that what an object has of them was read at, in its container, and what's there in its place while the server is yet to get them.
+const READ_AT: usize = 0
+const TO_GIVE: i64 = -1
+
+// What an entity has now where that can be something else than its object has: a plugin changed something somewhere since, and it's still there.
+fn changed_since(vm: Vm, owner: Ref) -> LinkedMap<String, Tag>? {
+    let Refs(held) = vm.objects[owner.page()].value[owner.slot()].data else return none
+    if held.len() < 2 { return none }
+    let at = vm.peek_l(held[1], READ_AT)
+    if at == TO_GIVE or at == vm.host.bags.data_changes() { return none }
+    let k = keeper(vm, owner) else return none
+    if let Entity(who) = k { if coming_at(vm, who) != none { return none } }
+    return vm.host.bags.kept_now(k)
+}
+
+// Has what the object of an entity holds wait for the server to get it, or not any more.
+fn note_read(vm: mut Vm, owner: Ref, at: i64) {
+    var mine = NULL
+    if let Refs(held) = vm.objects[owner.page()].value[owner.slot()].data { if held.len() > 1 { mine = held[1] } }
+    if mine != NULL { vm.put_l(mine, READ_AT, at) }
 }
 
 // They're the second of what the object holds, after its UUID, `jrt.worlds`.
@@ -220,6 +254,8 @@ fn hold_own(vm: mut Vm, owner: Ref, values: own LinkedMap<String, Tag>) {
     if let Refs(all) = vm.objects[owner.page()].value[owner.slot()].data { held = all.copy() }
     if held.len() > 1 { held[1] = made } else { held.push(made) }
     vm.set_data(owner, Data.Refs(held))
+    let now = vm.host.bags.data_changes()
+    vm.put_l(made, READ_AT, now)
 }
 
 /// Has what's kept on an entity with its object from now on, before the plugin takes it away.
@@ -241,6 +277,8 @@ pub fn late_values(vm: mut Vm, this: Ref) {
     let values = own_values(vm, owner) else return
     if vm.host.mob(who) != none and coming_at(vm, who) == none {
         vm.host.bags.keep(Keeper.Entity(who), values.value.parts)
+        let now = vm.host.bags.data_changes()
+        note_read(mut vm, owner, now)
     }
 }
 
@@ -278,7 +316,7 @@ fn set_values(vm: mut Vm, this: Ref, values: own LinkedMap<String, Tag>) ! Throw
     if vm.is_a(owner, CRAFT_BLOCK_ENTITY_STATE) {
         var parts = compound(try field(vm, owner, "components"))
         var data = child(parts, CUSTOM_DATA)
-        if values.is_empty() {
+        if values.is_empty() and compound(try field(vm, owner, VALUES)).is_empty() {
             _ = data.remove(BLOCK_VALUES)
         } else {
             data.insert(BLOCK_VALUES, Tag.Compound(values))
@@ -302,6 +340,7 @@ fn set_values(vm: mut Vm, this: Ref, values: own LinkedMap<String, Tag>) ! Throw
                         let later = vm.new_object(LATE_VALUES)
                         vm.put_r(later, 0, owner)
                         _ = after_ticks(mut vm, later, NULL, 0, 0)
+                        note_read(mut vm, owner, TO_GIVE)
                     }
                 }
             }

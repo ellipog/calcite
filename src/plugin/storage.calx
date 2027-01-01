@@ -26,7 +26,7 @@ import plugin.abi_v1.{
     LIFETIME_SAVED, LIFETIME_SESSION, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_IO_ERROR, STATUS_NOT_FOUND,
     STATUS_OK,
 }
-import plugin.manifest.{id_problem}
+import plugin.manifest.{SHARED_FOLDER, id_problem}
 import protocol.wire.{DecodeError, Reader, Writer}
 import std.fs.{FsError, list, read}
 import std.nbt.{NbtFile, Tag, decode_any, encode_any}
@@ -41,6 +41,50 @@ pub const FORMAT: i32 = 1
 
 /// The most bytes one record may take, its NBT as the plugin encoded it.
 pub const MAX_RECORD: usize = 1048576
+
+/// Whose records the plugins made for Paper share: what they keep on things with a `PersistentDataContainer`, which on Paper every plugin reads of every
+/// other (D3142). No plugin can be called so.
+pub const SHARED: str = SHARED_FOLDER
+/// The name of such a record. A block's has its place behind it.
+pub const SHARED_VALUES: str = "bukkit:values"
+// What an owner's shared records have taken in already, beside them in the same file, so neither is ever saved without the other: `plugins`, those that
+// had records of their own here, and `paper`, the names of the records that took in what Paper saved.
+const TAKEN: str = "bukkit:taken"
+
+/// Changes to the keys of a shared record: what each has now, or none for one that's gone.
+pub struct Patch {
+    pub keys: LinkedMap<String, Tag?> = LinkedMap<String, Tag?>()
+}
+
+impl Patch {
+    /// As a plugin sends it: `set`, a compound of keys with what they have now, and `gone`, a list of those it takes away.
+    pub fn read(nbt: List<u8>) -> Patch? {
+        let t = compound_of(nbt) else return none
+        var out = Patch()
+        if let Tag.List(gone) = t.get("gone") {
+            for g in gone { if let key = g.as_str() { out.keys.insert(key, none) } }
+        }
+        if let Tag.Compound(set) = t.get("set") {
+            for (key, value) in set { out.keys.insert(key.copy(), some(value.copy())) }
+        }
+        return some(out)
+    }
+
+    /// Lays it over `values`.
+    pub fn onto(self, values: mut LinkedMap<String, Tag>) {
+        for (key, value) in self.keys {
+            match value {
+                some(v) => values.insert(key.copy(), v.copy()),
+                none => _ = values.remove(key),
+            }
+        }
+    }
+
+    // Has the changes of `later` too, which came after its own.
+    fn add(mut self, later: Patch) {
+        for (key, value) in later.keys { self.keys.insert(key.copy(), value.copy()) }
+    }
+}
 
 /// What a record belongs to, by a key that's the same in every server run.
 pub enum Owner {
@@ -159,11 +203,15 @@ impl DataFiles for DiskFiles {
 enum Change {
     Write(Tag)
     Remove
+    // Of a shared record alone.
+    Patch(Patch)
 }
 
 /// What one region wrote this tick, in order, which reads in that region see first.
 pub struct Pending {
     changes: LinkedMap<String, (String, Owner, u32, String, Change)>
+    /// How often it was given changes to a shared record.
+    pub patched: i64 = 0
 }
 
 impl Pending {
@@ -177,7 +225,28 @@ impl Pending {
         return self.changes.is_empty()
     }
 
+    /// Notes changes to the keys of a shared record, over those it has of it already.
+    pub fn patch(mut self, owner: Owner, name: String, patch: own Patch) {
+        self.patched += 1
+        let key = record_key(SHARED, owner, LIFETIME_SAVED, name)
+        if let (_, _, _, _, change) = mut self.changes.find(key) {
+            if let Change.Patch(had) = mut change {
+                had.add(patch)
+                return
+            }
+        }
+        self.changes.insert(key, (String(SHARED), owner.copy(), LIFETIME_SAVED, name.copy(), Change.Patch(patch)))
+    }
+
+    /// Lays what it has of a shared record over `values`.
+    pub fn lay_over(self, owner: Owner, name: String, values: mut LinkedMap<String, Tag>) {
+        if self.patched == 0 { return }
+        let (_, _, _, _, change) = self.changes.find(record_key(SHARED, owner, LIFETIME_SAVED, name)) else return
+        if let Change.Patch(patch) = change { patch.onto(mut values) }
+    }
+
     pub fn write_journal(self, w: mut Writer) {
+        // An act service is never given a shared record.
         w.count(self.changes.len())
         for (_, (_, owner, lifetime, name, change)) in self.changes {
             match owner {
@@ -189,7 +258,7 @@ impl Pending {
             }
             w.i32(i32.wrap(lifetime))
             w.string(name, i32.MAX)
-            let bytes = match change { Change.Write(tag) => to_bytes(tag), Change.Remove => [] }
+            let bytes = match change { Change.Write(tag) => to_bytes(tag), _ => [] }
             w.count(bytes.len())
             w.raw(bytes)
         }
@@ -227,10 +296,11 @@ impl Pending {
 
     pub fn lookup(self, plugin: String, owner: Owner, lifetime: u32, name: String) -> List<u8>? {
         let (_, _, _, _, change) = self.changes.find(record_key(plugin, owner, lifetime, name)) else return none
-        return some(match change {
-            Change.Write(t) => to_bytes(t),
-            Change.Remove => List<u8>(),
-        })
+        return match change {
+            Change.Write(t) => some(to_bytes(t)),
+            Change.Remove => some(List<u8>()),
+            Change.Patch(_) => none,
+        }
     }
 }
 
@@ -262,6 +332,11 @@ impl RegionalWrites {
     pub fn accept(mut self, region: u32, player: (u64, Uuid)?, writes: Pending, command: bool) {
         if not self.regions.contains(region) { self.regions.insert(region, Pending.new()) }
         for (k, change) in writes.changes {
+            // Every region's changes to it count, one's after the other's, so nothing has to follow anybody here.
+            if let Change.Patch(patch) = change.4 {
+                self.regions[region].patch(change.1, change.3, patch.copy())
+                continue
+            }
             var bound: u64? = none
             if let (raw, id) = player {
                 if change.1 == Owner.Player(id) { bound = some(raw) }
@@ -306,6 +381,16 @@ impl RegionalWrites {
         }
         let pending = self.regions.find(source) else return none
         return pending.lookup(plugin, owner, lifetime, name)
+    }
+
+    /// Lays what `region` has of a shared record over `values`.
+    pub fn lay_over(self, region: u32, owner: Owner, name: String, values: mut LinkedMap<String, Tag>) {
+        if let pending = self.regions.find(region) { pending.lay_over(owner, name, mut values) }
+    }
+
+    /// How often `region` was given changes to a shared record since the last barrier.
+    pub fn patched_in(self, region: u32) -> i64 {
+        return if let pending = self.regions.find(region) { pending.patched } else { 0 }
     }
 
     pub fn end_session(mut self, owner: Owner) {
@@ -414,6 +499,8 @@ pub struct Store {
     // The entities each plugin has saved records of, on the disk or in `files`, so those of one
     // that's gone for good can be removed whether or not they were read in this run.
     entities: Map<String, Set<Uuid>> = Map<String, Set<Uuid>>()
+    /// How often a shared record has changed.
+    pub patched: i64 = 0
 }
 
 impl Store {
@@ -500,6 +587,11 @@ impl Store {
             if not ids.is_empty() { return true }
         }
         return false
+    }
+
+    /// Whether `plugin` has saved records of the entity `id`.
+    pub fn has_of(self, plugin: String, id: Uuid) -> bool {
+        return if let ids = self.entities.find(plugin) { ids.contains(id) } else { false }
     }
 
     /// Whether any plugin has saved records of the entity `id`.
@@ -744,7 +836,136 @@ impl Store {
                     self.put(plugin, owner, lifetime, name, none)
                 }
             },
+            Change.Patch(patch) => {
+                var values = self.shared(owner, name)
+                patch.onto(mut values)
+                self.put_shared(owner, name, values)
+            },
         }
+    }
+
+    /// What a shared record has, its file being loaded.
+    pub fn shared(self, owner: Owner, name: String) -> LinkedMap<String, Tag> {
+        if let data = self.files.find(owner.file(SHARED)) {
+            if let records = data.entries.find(owner.entry()) {
+                if let Tag.Compound(values) = records.find(name) { return values.copy() }
+            }
+        }
+        return LinkedMap<String, Tag>()
+    }
+
+    fn put_shared(mut self, owner: Owner, name: String, values: own LinkedMap<String, Tag>) {
+        self.patched += 1
+        if not values.is_empty() {
+            self.put(SHARED, owner, LIFETIME_SAVED, name, some(Tag.Compound(values)))
+        } else if self.has(SHARED, owner, LIFETIME_SAVED, name) {
+            self.put(SHARED, owner, LIFETIME_SAVED, name, none)
+        }
+    }
+
+    // What the shared records of `owner` took in of `what`, `plugins` or `paper`.
+    fn taken(self, owner: Owner, what: str) -> List<String> {
+        var out = List<String>()
+        if let Tag.List(all) = Tag.Compound(self.shared(owner, TAKEN)).get(what) {
+            for one in all { if let name = one.as_str() { out.push(name) } }
+        }
+        return out
+    }
+
+    // Notes that they took in `more` of `what`. It stays when the last key goes, or the next load would bring back what was taken away since.
+    fn note_taken(mut self, owner: Owner, what: str, more: List<String>) {
+        var all = self.taken(owner, what)
+        all.extend(more.copy())
+        var noted = self.shared(owner, TAKEN)
+        noted.insert(String(what), Tag.List(all.map(|n| Tag.String(n.copy()))))
+        self.put(SHARED, owner, LIFETIME_SAVED, TAKEN, some(Tag.Compound(noted)))
+    }
+
+    /// Takes in what each of `plugins`, those made for Paper, had of its own on `owner` before they shared it, once (D3142). Their own records stay as they
+    /// were. A key that two had is the one's whose name it begins with, or else of the one whose file `written` says is newer. Gives each such key with
+    /// whose it is now. Call it once the shared file is loaded, where only one thread changes the store.
+    pub fn take_in<F: Fn(String) -> i64>(mut self, files: dyn DataFiles, owner: Owner, plugins: List<String>, written: F) -> List<(String, String)> {
+        var twice = List<(String, String)>()
+        let had = self.taken(owner, "plugins")
+        var from = List<String>()
+        var found = LinkedMap<(String, String), List<(String, Tag)>>()
+        for plugin in plugins {
+            if had.contains(plugin) or plugin == SHARED { continue }
+            if let Owner.Entity(id) = owner {
+                // Most have none, and that's known without asking the disk.
+                if let ids = self.entities.find(plugin) { if not ids.contains(id) { continue } }
+            }
+            if self.load(files, plugin, owner) != none { continue }
+            var any = false
+            if let data = self.files.find(owner.file(plugin)) {
+                if let records = data.entries.find(owner.entry()) {
+                    for (name, record) in records {
+                        if name != SHARED_VALUES and not name.starts_with("{SHARED_VALUES}/") { continue }
+                        any = true
+                        if let Tag.Compound(values) = record {
+                            for (key, value) in values {
+                                let at = (name.copy(), key.copy())
+                                if not found.contains(at) { found.insert(at.copy(), List<(String, Tag)>()) }
+                                found[at].push((plugin.copy(), value.copy()))
+                            }
+                        }
+                    }
+                }
+            }
+            if any { from.push(plugin.copy()) }
+        }
+        if from.is_empty() { return twice }
+        var changed = LinkedMap<String, LinkedMap<String, Tag>>()
+        for ((name, key), all) in found {
+            if not changed.contains(name) { changed.insert(name.copy(), self.shared(owner, name)) }
+            // What's there already is newer than any of theirs.
+            if changed[name].contains(key) { continue }
+            var best = 0usize
+            if all.len() > 1 {
+                let space = key[..key.find(":") ?? 0].to_lower_root()
+                if let at = all.position(|one| one.0 == space) { best = at } else {
+                    var newest = i64.MIN
+                    for (i, one) in all.enumerate() {
+                        let at = written(owner.file(one.0))
+                        if at > newest {
+                            newest = at
+                            best = i
+                        }
+                    }
+                }
+                twice.push((key.copy(), all[best].0.copy()))
+            }
+            changed[name].insert(key.copy(), all[best].1.copy())
+        }
+        for (name, values) in changed { self.put_shared(owner, name, values.copy()) }
+        self.note_taken(owner, "plugins", from)
+        return twice
+    }
+
+    /// Whether `plugin` kept something of its own on `owner` before records were shared, which hasn't been taken in yet. Its file has to be here.
+    pub fn has_old(self, owner: Owner, plugin: String) -> bool {
+        if plugin == SHARED or self.taken(owner, "plugins").contains(plugin) { return false }
+        if let data = self.files.find(owner.file(plugin)) {
+            if let records = data.entries.find(owner.entry()) {
+                for (name, _) in records { if name == SHARED_VALUES or name.starts_with("{SHARED_VALUES}/") { return true } }
+            }
+        }
+        return false
+    }
+
+    /// Whether the shared record `name` of `owner` has taken in what Paper saved with it.
+    pub fn took_papers(self, owner: Owner, name: String) -> bool {
+        return self.taken(owner, "paper").contains(name)
+    }
+
+    /// Takes in `values`, what Paper saved with a thing before its world came here, as the shared record `name` of `owner`, once. Never over a key that's
+    /// there, which is newer (D3142).
+    pub fn take_papers(mut self, owner: Owner, name: String, values: LinkedMap<String, Tag>) {
+        if values.is_empty() or self.taken(owner, "paper").contains(name) { return }
+        var now = self.shared(owner, name)
+        for (key, value) in values { if not now.contains(key) { now.insert(key.copy(), value.copy()) } }
+        self.put_shared(owner, name, now)
+        self.note_taken(owner, "paper", [name.copy()])
     }
 
     /// Drops the session records `owner` has, of every plugin, as it goes away: a player logging
@@ -993,6 +1214,11 @@ pub struct SetAside {
 fn plugin_of(key: String) -> String {
     let parts = key.split("/")
     return if parts.len() >= 2 { parts[1].copy() } else { String() }
+}
+
+/// `values` as a plugin reads them.
+pub fn values_bytes(values: LinkedMap<String, Tag>) -> List<u8> {
+    return to_bytes(Tag.Compound(values.copy()))
 }
 
 fn to_bytes(t: Tag) -> List<u8> {

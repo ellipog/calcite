@@ -3,6 +3,7 @@ module jrt.bag_host
 import calcite.{AbiError, BlockPos, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER, DATA_OWNER_WORLD, ENTITY_TYPE_FLAG_PEACEFUL, Entity, Inventory, LIFETIME_SAVED, LOG_LEVEL_WARN, Player, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_DAMAGE_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_GAME_EVENT, REGISTRY_ITEM, REGISTRY_MOB_EFFECT, REGISTRY_POTION, REGISTRY_STRUCTURE, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, ServerCtx, Vec3, World, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{from_bytes, to_bytes}
+import jrt.bodies.{uuid_tag}
 import jrt.bags.{Bag, Keeper, Made, MenuInfo, Seeming, Station, menu_from}
 import jrt.outside.{Uuid}
 import jrt.awaited_blocks.{Shown}
@@ -16,10 +17,17 @@ import std.nbt.{Tag}
 // `jrt/bag_host.calx`, which says what each is for. The server shows what this call did so far, so
 // nothing is kept here but what takes a call to find out and doesn't change.
 
-/// The record plugins' values are kept in, which Bukkit has in an entity's `BukkitValues`.
-const VALUES: str = "bukkit:values"
 /// What the server has of what plugins note on things for each other, D3145.
 const MARKS: str = "bukkit:marks"
+/// The record plugins' values are kept in, which Bukkit has in an entity's `BukkitValues`. All plugins made for Paper share it, and change it a key at
+/// a time (D3142).
+const VALUES: str = "bukkit:shared"
+/// What's in the server's answer where it doesn't know yet what Paper saved with the thing, and what it's handed over as. No key is called so.
+const PAPERS: str = "paper"
+/// What Paper saves an entity's and a player's as.
+const PAPERS_OWN: str = "BukkitValues"
+/// What the server answers with how often those have changed.
+const CHANGES: str = "bukkit:changes"
 /// How many places a player's inventory has on the server. Bukkit has two more, for what's on their body and their
 /// saddle, which come after the six others an entity wears.
 const PLAYER_SLOTS: i32 = 41
@@ -135,6 +143,19 @@ pub fn key_of(bag: Bag) -> String {
         QuietMenu(who) => "quiet menu {who.text()}",
         Container(number) => "container {number}",
     }
+}
+
+// What to tell the server so that what has `had` has `now`: the keys that are set, and those that are gone. None where that's the same.
+fn changed_keys(had: LinkedMap<String, Tag>, now: LinkedMap<String, Tag>) -> Tag? {
+    var set = LinkedMap<String, Tag>()
+    for (key, value) in now {
+        if let was = had.find(key) { if was == value { continue } }
+        set.insert(key.copy(), value.copy())
+    }
+    var gone: List<Tag> = []
+    for (key, _) in had { if not now.contains(key) { gone.push(Tag.String(key.copy())) } }
+    if set.is_empty() and gone.is_empty() { return none }
+    return some(compound([("set", Tag.Compound(set)), ("gone", Tag.List(gone))]))
 }
 
 fn long(raw: u64) -> Tag {
@@ -806,36 +827,101 @@ impl BagHost {
         _ = self.mark(about)
     }
 
-    pub fn kept(self, by: Keeper) -> LinkedMap<String, Tag> {
-        let (owner, key, name) = self.record(by) else return LinkedMap()
-        return self.kept_at(owner, key, name)
+    /// How often what plugins keep on things has changed, as this call sees it. While it's the same, so is all of it.
+    pub fn data_changes(self) -> i64 {
+        let ok(bytes) = self.ctx().data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SAVED, CHANGES) else return 0
+        var n = 0u64
+        for (i, b) in bytes.enumerate() { if i < 8 { n |= u64(b) << (8 * u32.wrap(i)) } }
+        return i64.wrap(n)
     }
 
-    fn kept_at(self, owner: u32, key: u64, name: String) -> LinkedMap<String, Tag> {
+    /// `kept`, or none where the server doesn't know the thing any more.
+    pub fn kept_now(self, by: Keeper) -> LinkedMap<String, Tag>? {
+        let (owner, key, name) = self.record(by) else return none
+        let ok(bytes) = self.ctx().data_read(owner, key, LIFETIME_SAVED, name) else return none
+        let ok(Compound(all)) = from_bytes(bytes) else return some(LinkedMap())
+        return some(self.with_papers(by, owner, key, name, all))
+    }
+
+    pub fn kept(self, by: Keeper) -> LinkedMap<String, Tag> {
+        let (owner, key, name) = self.record(by) else return LinkedMap()
+        return self.kept_at(by, owner, key, name)
+    }
+
+    fn kept_at(self, by: Keeper, owner: u32, key: u64, name: String) -> LinkedMap<String, Tag> {
         let ok(bytes) = self.ctx().data_read(owner, key, LIFETIME_SAVED, name) else return LinkedMap()
         let ok(Compound(all)) = from_bytes(bytes) else return LinkedMap()
+        return self.with_papers(by, owner, key, name, all)
+    }
+
+    // `all`, which the server has of something, with what Paper saved with it before its world came here. The server asks for that in its answer, once
+    // for each thing, and has it with the rest from then on (D3142).
+    fn with_papers(self, by: Keeper, owner: u32, key: u64, name: String, all: own LinkedMap<String, Tag>) -> LinkedMap<String, Tag> {
+        if all.remove(PAPERS) == none { return all }
+        var from = LinkedMap<String, Tag>()
+        if owner == DATA_OWNER_CHUNK {
+            if let Chunk(id, x, z) = by {
+                let about = to_bytes(compound([("x", Tag.Int(x)), ("z", Tag.Int(z))]))
+                if let ok(said) = self.ctx().world_act(World { raw: self.world(id) ?? 0 }, "get_papers", about) {
+                    if let ok(Compound(values)) = from_bytes(said) { from = values }
+                }
+            }
+        } else {
+            let e = if owner == DATA_OWNER_PLAYER { if let ok(own_one) = self.ctx().player_entity(Player { raw: key }) { own_one.raw } else { 0 } } else { key }
+            if let ok(said) = self.ctx().entity_act(Entity { raw: e }, "get_data", to_bytes(compound([("keys", Tag.List([Tag.String(PAPERS_OWN)]))]))) {
+                if let ok(Compound(saved)) = from_bytes(said) { if let Compound(values) = saved.find(PAPERS_OWN) { from = values.copy() } }
+            }
+        }
+        if let err(_) = self.ctx().data_write(owner, key, LIFETIME_SAVED, name, to_bytes(compound([(PAPERS, Tag.Compound(from.copy()))]))) {}
+        for (k, v) in from { if not all.contains(k) { all.insert(k.copy(), v.copy()) } }
         return all
     }
 
     /// The persistent data of a player who may not be here, as it's saved.
     pub fn kept_saved(self, who: Uuid) -> LinkedMap<String, Tag> {
         let ok(bytes) = self.ctx().player_data_read(ServerUuid { most: u64.wrap(who.most), least: u64.wrap(who.least) }, String(VALUES)) else return LinkedMap()
-        return if let ok(Compound(all)) = from_bytes(bytes) { all } else { LinkedMap() }
+        let ok(Compound(all)) = from_bytes(bytes) else return LinkedMap()
+        var known = all
+        if known.remove(PAPERS) == none { return known }
+        // What Paper saved of them is in their file, and counts from now on, whether they come back or not.
+        var from = LinkedMap<String, Tag>()
+        if not self.worlds.is_empty() {
+            let about = to_bytes(compound([("uuid", uuid_tag(who))]))
+            if let ok(said) = self.ctx().world_act(World { raw: self.worlds[0].0 }, "get_saved", about) {
+                if let ok(answer) = from_bytes(said) { if let Compound(values) = field(field(answer, "data"), PAPERS_OWN) { from = values } }
+            }
+        }
+        let id = ServerUuid { most: u64.wrap(who.most), least: u64.wrap(who.least) }
+        if let err(_) = self.ctx().player_data_write(id, String(VALUES), to_bytes(compound([(PAPERS, Tag.Compound(from.copy()))]))) {}
+        for (k, v) in from { if not known.contains(k) { known.insert(k.copy(), v.copy()) } }
+        return known
     }
 
     /// Keeps the persistent data of a player who isn't here with what else is saved of them.
     pub fn keep_saved(mut self, who: Uuid, values: LinkedMap<String, Tag>) {
-        let code = if let err(e) = self.ctx().player_data_write(ServerUuid { most: u64.wrap(who.most), least: u64.wrap(who.least) }, String(VALUES), to_bytes(Tag.Compound(values.copy()))) { e.code } else { 0 }
+        let patch = changed_keys(self.kept_saved(who), values) else return
+        let code = if let err(e) = self.ctx().player_data_write(ServerUuid { most: u64.wrap(who.most), least: u64.wrap(who.least) }, String(VALUES), to_bytes(patch)) { e.code } else { 0 }
         self.did("player_data_write", code)
     }
 
     /// The same of an entity that has just gone, by the server's handle for it.
     pub fn kept_of_gone(self, raw: u64) -> LinkedMap<String, Tag> {
-        return self.kept_at(DATA_OWNER_ENTITY, raw, String(VALUES))
+        let ok(bytes) = self.ctx().data_read(DATA_OWNER_ENTITY, raw, LIFETIME_SAVED, String(VALUES)) else return LinkedMap()
+        let ok(Compound(all)) = from_bytes(bytes) else return LinkedMap()
+        var left = all
+        _ = left.remove(PAPERS)
+        return left
     }
 
+    /// Has the thing keep `values`. Only what's another than it has goes to the server, as other plugins keep theirs beside it.
     pub fn keep(mut self, by: Keeper, values: LinkedMap<String, Tag>) {
         let (owner, key, name) = self.record(by) else return
+        if name.starts_with(VALUES) {
+            let patch = changed_keys(self.kept_at(by, owner, key, name), values) else return
+            let code = if let err(e) = self.ctx().data_write(owner, key, LIFETIME_SAVED, name, to_bytes(patch)) { e.code } else { 0 }
+            self.did("data_write", code)
+            return
+        }
         if values.is_empty() {
             let code = if let err(e) = self.ctx().data_remove(owner, key, LIFETIME_SAVED, name) { e.code } else { 0 }
             self.did("data_remove", code)
