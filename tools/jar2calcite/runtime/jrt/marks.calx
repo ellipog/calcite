@@ -1,0 +1,532 @@
+module jrt.marks
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{bool_value, byte_value, double_value, float_value, int_value, long_value, short_value}
+import jrt.chars.{char_value, value_of}
+import jrt.classes.{ANOTHERS_VALUE, BOOLEAN, BYTE, CACHE_STRATEGY, CHARACTER, CRAFT_ENTITY, DOUBLE, ENUM, FIXED_METADATA_VALUE, FLOAT, HASH_MAP, INTEGER, JAVA_PLUGIN, LAZY_METADATA_VALUE, LIST, LOCATION, LONG, METADATA_STORE, NUMBER, OTHER_PLUGIN, SHORT, STRING, UUID}
+import jrt.enums_bukkit.{constant_name, find_constant, known}
+import jrt.entities.{forget_gone}
+import jrt.game.{all_plugins, listed, name_in, named_in, set_listed}
+import jrt.iterators.{elements}
+import jrt.locations.{PITCH, YAW, new_location, spot}
+import jrt.logging.{new_logger}
+import jrt.object.{box_bool, box_double, box_float, box_int, box_long, new_table, table_entries, table_remove, text_of}
+import jrt.outside.{Uuid}
+import jrt.plugins.{about_another}
+import jrt.reflection.{class_called}
+import jrt.vm.{PLUGIN_DESCRIPTION, PLUGIN_LOGGER, PLUGIN_NAME, Vm}
+import jrt.worlds.{id_of, new_uuid, world_ref}
+import std.nbt.{Tag}
+
+// What plugins in other files note on players, entities, blocks and worlds, and what those in this one tell them (D3145). On Paper all plugins share
+// one table of metadata. Here each file is a machine of its own, so the server has the values as data, and each file a list for every name, in the
+// order they were first set: its own values as the objects they are, and the others' as values made from that data.
+
+/// The places of what the store holds: every list of values by what it's on and its name, the plugins of other files, and the entities that have
+/// gone for good.
+pub const VALUES: usize = 0
+const OTHERS: usize = 1
+const GONE: usize = 2
+/// How many changes of the server's this file has heard of, one more than that so 0 is none yet, and how often the collector has to have run before it
+/// looks who still has an object of one that's gone, 0 while it isn't about to.
+const HEARD: usize = 0
+const LOOKED: usize = 1
+/// And how many that are gone it waits for before it looks again.
+const PATIENCE: usize = 2
+const LEAST_GONE: i64 = 256
+
+/// What a stand-in for another's object holds: its text, and for a number whether it's one, and it as a whole number and with its fraction.
+const ITS_TEXT: usize = 0
+const IS_NUMBER: usize = 0
+const WHOLE: usize = 1
+const EXACT: usize = 2
+
+/// What another file's plugin has besides what every plugin has: that file, as the server calls it.
+const FILE: usize = 5
+/// Whether the log has said that its objects can't be had here. It's where a plugin of this file has whether it isn't nagged any more.
+const SAID: usize = 1
+
+/// How deep lists within lists go along, how long one may be, and how long a text may be that NBT has as one.
+const MOST_DEEP: i32 = 8
+const MOST_LONG: usize = 4096
+const MOST_TEXT: usize = 16000
+
+/// What a value can be, as `written` names it.
+const KINDS: [str; 16] = ["null", "text", "bool", "int", "long", "double", "float", "short", "byte", "char", "uuid", "at", "constant", "plugin", "list", "other"]
+
+/// The object that holds them all.
+pub fn store(vm: mut Vm) -> Ref {
+    let o = vm.single(METADATA_STORE)
+    if vm.peek_r(o, VALUES) == NULL {
+        for at in [VALUES, OTHERS] {
+            let all = new_table(mut vm, HASH_MAP, false)
+            vm.put_r(o, at, all)
+        }
+        let gone = vm.new_list([])
+        vm.put_r(o, GONE, gone)
+        vm.put_l(o, PATIENCE, LEAST_GONE)
+    }
+    return o
+}
+
+fn field(all: LinkedMap<String, Tag>, name: str) -> Tag {
+    return if let t = all.find(name) { t.copy() } else { Tag.End }
+}
+
+fn text_in(all: LinkedMap<String, Tag>, name: str) -> String {
+    return if let Tag.String(s) = field(all, name) { s } else { String() }
+}
+
+fn items_in(all: LinkedMap<String, Tag>, name: str) -> List<Tag> {
+    return if let Tag.List(each) = field(all, name) { each } else { List<Tag>() }
+}
+
+/// Takes in what plugins of other files have noted since this one last asked. It comes before every look at the lists.
+pub fn freshen(vm: mut Vm) ! Thrown {
+    let (count, _) = vm.host.bags.marks_count() else return
+    let o = store(mut vm)
+    let heard = vm.peek_l(o, HEARD)
+    if heard != count + 1 {
+        if let news = vm.host.bags.marks_since(heard - 1) {
+            try take_in(mut vm, o, news)
+        }
+    }
+    if i64.wrap(u64(listed(vm, vm.peek_r(o, GONE)).len())) >= vm.peek_l(o, PATIENCE) {
+        // Once the library has none of them itself, the next collection tells which ones a plugin has.
+        if vm.peek_l(o, LOOKED) == 0 {
+            let gone = try texts(vm, vm.peek_r(o, GONE))
+            forget_gone(mut vm, gone.map(|t| t.trim_prefix("entity ").copy()))
+            let next = vm.collections() + 1
+            vm.put_l(o, LOOKED, next)
+        } else if vm.peek_l(o, LOOKED) <= vm.collections() {
+            try let_go(mut vm, o)
+        }
+    }
+}
+
+fn take_in(vm: mut Vm, o: Ref, news: LinkedMap<String, Tag>) ! Thrown {
+    let Tag.Long(count) = field(news, "count") else return
+    let mine = vm.host.own_id()
+    let all = vm.peek_r(o, VALUES)
+    let gone = vm.peek_r(o, GONE)
+    var told = Set<String>()
+    for tag in items_in(news, "marks") {
+        if let Tag.Compound(mark) = tag {
+            let name = "{text_in(mark, "thing")} {text_in(mark, "key")}"
+            try lay(mut vm, o, mine, name, items_in(mark, "values"))
+            told.insert(name)
+        }
+    }
+    if news.contains("whole") {
+        // Everything there is came along, so what didn't isn't there any more, but for what the server has forgotten of whoever's gone.
+        var kept = Set<String>()
+        for t in try texts(vm, gone) { kept.insert(t.copy()) }
+        for (key, _) in try table_entries(vm, all) {
+            let name = try vm.text(key)
+            if not told.contains(name) and not kept.contains(name[..thing_end(name)].copy()) { _ = try table_remove(mut vm, all, key) }
+        }
+    }
+    var left = listed(vm, gone)
+    for tag in items_in(news, "gone") {
+        if let Tag.String(thing) = tag {
+            let held = vm.new_text(thing.copy())
+            left.push(held)
+        }
+    }
+    set_listed(mut vm, gone, left)
+    var off: List<String> = []
+    for tag in items_in(news, "off") {
+        if let Tag.String(file) = tag { off.push(file.copy()) }
+    }
+    for (_, plugin) in try table_entries(vm, vm.peek_r(o, OTHERS)) {
+        let file = try vm.text(vm.peek_r(plugin, FILE))
+        let its_name = try vm.text(vm.peek_r(plugin, PLUGIN_NAME))
+        vm.put_i(plugin, 0, if off.contains(file) or off.contains("{file} {its_name}") { 0 } else { 1 })
+    }
+    vm.put_l(o, HEARD, count + 1)
+}
+
+fn texts(vm: Vm, list: Ref) -> List<String> ! Thrown {
+    var out: List<String> = []
+    for t in listed(vm, list) { out.push(try vm.text(t)) }
+    return out
+}
+
+// Puts the values the server has under a name in this file's list, its own as the objects they were set as.
+fn lay(vm: mut Vm, o: Ref, mine: String, name: String, values: List<Tag>) ! Thrown {
+    let all = vm.peek_r(o, VALUES)
+    var list = named_in(vm, all, name)
+    if list == NULL {
+        if values.is_empty() { return }
+        list = vm.new_list([])
+        name_in(mut vm, all, name, list)
+    }
+    let had = listed(vm, list)
+    var now: List<Ref> = []
+    for tag in values {
+        let Tag.Compound(v) = tag else continue
+        let (file, owner) = (text_in(v, "bundle"), text_in(v, "owner"))
+        if text_in(v, "by") == mine {
+            if let own_one = try of_owner(mut vm, had, file == mine, owner) {
+                now.push(own_one)
+                continue
+            }
+        }
+        let plugin = try plugin_as(mut vm, o, mine, file, owner, text_in(v, "version"))
+        let Tag.Compound(about) = field(v, "value") else continue
+        let held = try read(mut vm, about)
+        let made = vm.new_object(FIXED_METADATA_VALUE)
+        vm.put_r(made, 0, plugin)
+        vm.put_r(made, 1, held)
+        now.push(made)
+    }
+    if now.is_empty() {
+        let key = vm.new_text(name.copy())
+        _ = try table_remove(mut vm, all, key)
+    }
+    set_listed(mut vm, list, now)
+}
+
+// The value of the plugin `name`'s in a list, one in this file or one in another.
+fn of_owner(vm: mut Vm, list: List<Ref>, here: bool, name: String) -> Ref? ! Thrown {
+    for v in list {
+        let plugin = try (vm.hooks.metadata_owner)(mut vm, v)
+        if plugin != NULL and vm.is_a(plugin, OTHER_PLUGIN) != here and (try name_of(mut vm, plugin)) == name { return some(v) }
+    }
+    return none
+}
+
+/// What a plugin is called.
+fn name_of(vm: mut Vm, plugin: Ref) -> String ! Thrown {
+    let name = if vm.is_a(plugin, JAVA_PLUGIN) { vm.peek_r(plugin, PLUGIN_NAME) } else { try (vm.hooks.plugin_name)(mut vm, plugin) }
+    return try vm.text(name)
+}
+
+// The plugin that a value is from: its own object in this file, and for one in another an object that says what it's called, which is the same each time.
+fn plugin_as(vm: mut Vm, o: Ref, mine: String, file: String, name: String, version: String) -> Ref ! Thrown {
+    if file == mine {
+        for p in all_plugins(mut vm) {
+            if (try name_of(mut vm, p)) == name { return p }
+        }
+    }
+    let others = vm.peek_r(o, OTHERS)
+    let known_as = "{file} {name}"
+    let had = named_in(vm, others, known_as)
+    if had != NULL { return had }
+    let made = vm.new_object(OTHER_PLUGIN)
+    let about = try about_another(mut vm, name, version)
+    vm.put_r(made, PLUGIN_DESCRIPTION, about)
+    let called = vm.new_text(name.copy())
+    vm.put_r(made, PLUGIN_NAME, called)
+    let logger = new_logger(mut vm, name)
+    vm.put_r(made, PLUGIN_LOGGER, logger)
+    let held = vm.new_text(file.copy())
+    vm.put_r(made, FILE, held)
+    vm.put_i(made, 0, 1)
+    name_in(mut vm, others, known_as, made)
+    return made
+}
+
+// Telling the others.
+
+/// Tells plugins in other files that a value was set, or that `value` is null as it was taken away. `plugin` is who the value is from.
+pub fn tell(vm: mut Vm, thing: String, key: String, plugin: Ref, value: Ref) ! Thrown {
+    let (_, are_others) = vm.host.bags.marks_count() else return
+    var mark: LinkedMap<String, Tag> = LinkedMap()
+    mark.insert("thing", Tag.String(thing.copy()))
+    mark.insert("key", Tag.String(key.copy()))
+    let name = try name_of(mut vm, plugin)
+    mark.insert("owner", Tag.String(name))
+    if vm.is_a(plugin, OTHER_PLUGIN) {
+        let file = try vm.text(vm.peek_r(plugin, FILE))
+        mark.insert("bundle", Tag.String(file))
+    }
+    if value != NULL {
+        let version = try version_of(mut vm, plugin)
+        mark.insert("version", Tag.String(version))
+        let about = try write(mut vm, value, are_others)
+        mark.insert("value", Tag.Compound(about))
+    }
+    if not vm.host.bags.mark(mark) { return }
+    // Where nobody else did anything since, this was the only change, and there's nothing to ask for.
+    let (after, _) = vm.host.bags.marks_count() else return
+    let o = store(mut vm)
+    if after == vm.peek_l(o, HEARD) { vm.put_l(o, HEARD, after + 1) }
+}
+
+fn version_of(vm: mut Vm, plugin: Ref) -> String ! Thrown {
+    let about = if vm.is_a(plugin, JAVA_PLUGIN) { vm.peek_r(plugin, PLUGIN_DESCRIPTION) } else { try (vm.hooks.plugin_description)(mut vm, plugin) }
+    if about == NULL { return String() }
+    let version = vm.peek_r(about, 1)
+    return if version == NULL { String() } else { try vm.text(version) }
+}
+
+/// Whether plugins in other files are there to read what's noted.
+pub fn has_others(vm: Vm) -> bool {
+    return if let (_, there) = vm.host.bags.marks_count() { there } else { false }
+}
+
+// What a value of this file's is for the others. A lazy one is worked out now if anybody's there to read it, and otherwise it stays as it is.
+fn write(vm: mut Vm, value: Ref, are_others: bool) -> LinkedMap<String, Tag> ! Thrown {
+    if vm.is_a(value, LAZY_METADATA_VALUE) and not vm.is_a(value, FIXED_METADATA_VALUE) and not are_others { return one("other", Tag.String(String())) }
+    let held = match (vm.hooks.metadata_value)(mut vm, value) {
+        ok(v) => v,
+        err(e) => {
+            if e.passes() { fail e }
+            return one("other", Tag.String(String()))
+        },
+    }
+    return try written(mut vm, held, are_others, 0)
+}
+
+fn one(kind: str, tag: Tag) -> LinkedMap<String, Tag> {
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    out.insert(String(kind), tag.copy())
+    return out
+}
+
+// A text as NBT has it: as bytes where it's too long for one of its own.
+fn long_text(t: String) -> Tag {
+    return if t.len() <= MOST_TEXT { Tag.String(t.copy()) } else { Tag.ByteArray(t.to_bytes().map(|b| i8.wrap(b))) }
+}
+
+fn text_from(tag: Tag) -> String {
+    return match tag {
+        Tag.String(s) => s.copy(),
+        Tag.ByteArray(b) => String.from_utf8(b.map(|x| u8.wrap(x))) ?? String(),
+        _ => String(),
+    }
+}
+
+fn written(vm: mut Vm, v: Ref, are_others: bool, deep: i32) -> LinkedMap<String, Tag> ! Thrown {
+    if v == NULL { return one("null", Tag.Byte(1)) }
+    let class = vm.class_at(v)
+    if class == STRING { return one("text", long_text(try vm.text(v))) }
+    if class == BOOLEAN { return one("bool", Tag.Byte(if try bool_value(vm, v) { 1 } else { 0 })) }
+    if class == INTEGER { return one("int", Tag.Int(try int_value(vm, v))) }
+    if class == LONG { return one("long", Tag.Long(try long_value(vm, v))) }
+    if class == DOUBLE { return one("double", Tag.Double(try double_value(vm, v))) }
+    if class == FLOAT { return one("float", Tag.Float(try float_value(vm, v))) }
+    if class == SHORT { return one("short", Tag.Short(try short_value(vm, v))) }
+    if class == BYTE { return one("byte", Tag.Byte(try byte_value(vm, v))) }
+    if class == CHARACTER { return one("char", Tag.Int(i32(try char_value(vm, v)))) }
+    if class == UUID { return one("uuid", Tag.LongArray([vm.peek_l(v, 0), vm.peek_l(v, 1)])) }
+    if class == LOCATION {
+        let (x, y, z) = try spot(vm, v)
+        var at = one("at", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z), Tag.Double(f64(vm.peek_f(v, YAW))), Tag.Double(f64(vm.peek_f(v, PITCH)))]))
+        let world = vm.peek_r(v, 0)
+        if world != NULL { at.insert("world", Tag.String(try id_of(vm, world))) }
+        return at
+    }
+    if vm.is_a(v, JAVA_PLUGIN) {
+        var who = one("plugin", Tag.String(try name_of(mut vm, v)))
+        who.insert("version", Tag.String(try version_of(mut vm, v)))
+        who.insert("file", Tag.String(if class == OTHER_PLUGIN { try vm.text(vm.peek_r(v, FILE)) } else { vm.host.own_id() }))
+        return who
+    }
+    if vm.source_of(class) < 0 and vm.is_a(v, ENUM) {
+        var which = one("constant", Tag.String(try constant_name(vm, v)))
+        which.insert("class", Tag.String(vm.class_name(class)))
+        return which
+    }
+    if vm.source_of(class) < 0 and vm.is_a(v, LIST) and deep < MOST_DEEP {
+        let each = try elements(mut vm, v)
+        if each.len() <= MOST_LONG {
+            var items: List<Tag> = []
+            for x in each {
+                let item = try written(mut vm, x, are_others, deep + 1)
+                items.push(Tag.Compound(item))
+            }
+            return one("list", Tag.List(items))
+        }
+    }
+    if class == ANOTHERS_VALUE {
+        // One that another file noted, which a plugin here sets on something else.
+        var again = one("other", long_text(try vm.text(vm.peek_r(v, ITS_TEXT))))
+        if vm.peek_i(v, IS_NUMBER) != 0 {
+            again.insert("whole", Tag.Long(vm.peek_l(v, WHOLE)))
+            again.insert("exact", Tag.Double(vm.peek_d(v, EXACT)))
+        }
+        return again
+    }
+    var out = one("other", long_text(try shown(mut vm, v, class, are_others)))
+    if vm.is_a(v, NUMBER) {
+        out.insert("whole", Tag.Long(try long_value(vm, v)))
+        out.insert("exact", Tag.Double(try double_value(vm, v)))
+    }
+    return out
+}
+
+// What an object of a class of the plugin's own says it is. Its `toString` only runs where somebody is there to read it.
+fn shown(vm: mut Vm, v: Ref, class: i32, are_others: bool) -> String ! Thrown {
+    if are_others {
+        match text_of(mut vm, v) {
+            ok(t) => return t,
+            err(e) => if e.passes() { fail e },
+        }
+    }
+    return vm.class_name(class)
+}
+
+// An object as another file's plugin gave it. What there is beside its kind can come before it.
+fn read(vm: mut Vm, about: LinkedMap<String, Tag>) -> Ref ! Thrown {
+    for kind in KINDS {
+        let tag = field(about, kind)
+        match tag {
+            Tag.Byte(n) => {
+                if kind == "null" { return NULL }
+                return if kind == "bool" { box_bool(mut vm, n != 0) } else { boxed(mut vm, BYTE, i64(n)) }
+            },
+            Tag.Short(n) => return boxed(mut vm, SHORT, i64(n)),
+            Tag.Int(n) => return if kind == "char" { value_of(mut vm, u16.wrap(n)) } else { box_int(mut vm, n) },
+            Tag.Long(n) => return box_long(mut vm, n),
+            Tag.Float(x) => return box_float(mut vm, x),
+            Tag.Double(x) => return box_double(mut vm, x),
+            Tag.LongArray(n) => {
+                if n.len() == 2 { return new_uuid(mut vm, Uuid { most: n[0], least: n[1] }) }
+            },
+            Tag.List(each) => {
+                if kind == "at" { return place(mut vm, about, each) }
+                var out: List<Ref> = []
+                for item in each {
+                    let Tag.Compound(inner) = item else continue
+                    let x = try read(mut vm, inner)
+                    out.push(x)
+                }
+                return vm.new_list(out)
+            },
+            Tag.String(_) | Tag.ByteArray(_) => {
+                let text = text_from(tag)
+                if kind == "text" { return vm.new_text(text) }
+                if kind == "plugin" {
+                    let (o, mine) = (store(mut vm), vm.host.own_id())
+                    return try plugin_as(mut vm, o, mine, text_in(about, "file"), text, text_in(about, "version"))
+                }
+                if kind == "constant" {
+                    let found = constant(mut vm, text_in(about, "class"), text)
+                    if found != NULL { return found }
+                }
+                return stand_in(mut vm, text, about)
+            },
+            _ => {},
+        }
+    }
+    return NULL
+}
+
+fn constant(vm: mut Vm, class_name: String, name: String) -> Ref {
+    let class = class_called(mut vm, 0, class_name.replace("/", ".")) else return NULL
+    return if vm.source_of(class) < 0 { find_constant(mut vm, class, name) } else { NULL }
+}
+
+fn place(vm: mut Vm, about: LinkedMap<String, Tag>, each: List<Tag>) -> Ref {
+    var n: [f64; 5] = [0.0; 5]
+    for i in 0..n.len() {
+        if i < each.len() {
+            if let Tag.Double(x) = each[i] { n[i] = x }
+        }
+    }
+    let id = text_in(about, "world")
+    let world = if id.is_empty() { NULL } else { world_ref(mut vm, id) }
+    return new_location(mut vm, world, (n[0], n[1], n[2]), f32.nearest(n[3]), f32.nearest(n[4]))
+}
+
+fn boxed(vm: mut Vm, class: i32, n: i64) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_l(o, 0, n)
+    return o
+}
+
+fn stand_in(vm: mut Vm, text: String, about: LinkedMap<String, Tag>) -> Ref {
+    let o = vm.new_object(ANOTHERS_VALUE)
+    let held = vm.new_text(text.copy())
+    vm.put_r(o, ITS_TEXT, held)
+    if let Tag.Long(n) = field(about, "whole") {
+        vm.put_i(o, IS_NUMBER, 1)
+        vm.put_l(o, WHOLE, n)
+    }
+    if let Tag.Double(x) = field(about, "exact") { vm.put_d(o, EXACT, x) }
+    return o
+}
+
+//@ calcite/AnothersValue.toString()Ljava/lang/String;
+pub fn to_text(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ITS_TEXT)
+}
+
+/// Says in the log, once for each, that a plugin here asked for an object of `plugin`'s, which is in another file and so can't be given.
+pub fn say_apart(vm: mut Vm, plugin: Ref) {
+    if plugin == NULL or vm.class_at(plugin) != OTHER_PLUGIN or vm.peek_i(plugin, SAID) != 0 { return }
+    vm.put_i(plugin, SAID, 1)
+    let name = if let ok(t) = vm.text(vm.peek_r(plugin, PLUGIN_NAME)) { t } else { String() }
+    vm.host.log("WARN", "A plugin in this file asked for an object that {name} noted on something with setMetadata. {name} is in another file, so only what it says of itself can be read here. Plugins that share such objects work together if they're converted into one file.")
+}
+
+/// A value to make a number of: another file's own kind of number as one of Java's, and any other as it is.
+pub fn plain(vm: mut Vm, v: Ref, exact: bool) -> Ref {
+    if v == NULL or vm.class_at(v) != ANOTHERS_VALUE or vm.peek_i(v, IS_NUMBER) == 0 { return v }
+    if exact {
+        let x = vm.peek_d(v, EXACT)
+        return box_double(mut vm, x)
+    }
+    let n = vm.peek_l(v, WHOLE)
+    return box_long(mut vm, n)
+}
+
+// Lazy values.
+
+/// Has the others hear of a lazy value again that's to be worked out anew, wherever this file's plugins have set it.
+pub fn tell_again(vm: mut Vm, value: Ref) ! Thrown {
+    if not has_others(vm) or vm.peek_r(value, 3) == known(mut vm, CACHE_STRATEGY, "CACHE_ETERNALLY") { return }
+    let plugin = try (vm.hooks.metadata_owner)(mut vm, value)
+    let o = store(mut vm)
+    for (key, list) in try table_entries(vm, vm.peek_r(o, VALUES)) {
+        if not listed(vm, list).contains(value) { continue }
+        let name = try vm.text(key)
+        let at = thing_end(name)
+        try tell(mut vm, name[..at].copy(), name[at + 1..].copy(), plugin, value)
+    }
+}
+
+// Where a name in the table goes from what it's on to the key: after the second word, and after the fifth for a block.
+fn thing_end(name: String) -> usize {
+    var left = if name.starts_with("block ") { 5 } else { 2 }
+    for (i, b) in name.to_bytes().enumerate() {
+        if b == 32 {
+            left -= 1
+            if left == 0 { return i }
+        }
+    }
+    return name.len()
+}
+
+// Whoever's gone for good.
+
+// Lets go of the values on entities that are gone for good and that no plugin of this file has an object of any more, so nobody can ask for them. On
+// Paper they stay for as long as the server runs.
+fn let_go(vm: mut Vm, all_of_it: Ref) ! Thrown {
+    let gone = vm.peek_r(all_of_it, GONE)
+    var waiting = Set<String>()
+    for t in try texts(vm, gone) { waiting.insert(t.copy()) }
+    var held = Set<String>()
+    for id in 1..vm.object_count() {
+        let o = Ref { id: u32.wrap(id) }
+        let class = vm.class_at(o)
+        if class < 0 or not vm.extends(class, CRAFT_ENTITY) { continue }
+        let thing = "entity {Uuid { most: vm.peek_l(o, 0), least: vm.peek_l(o, 1) }.text()}"
+        if waiting.contains(thing) { held.insert(thing) }
+    }
+    let all = vm.peek_r(all_of_it, VALUES)
+    for (key, _) in try table_entries(vm, all) {
+        let name = try vm.text(key)
+        let thing = name[..thing_end(name)].copy()
+        if waiting.contains(thing) and not held.contains(thing) { _ = try table_remove(mut vm, all, key) }
+    }
+    var left: List<Ref> = []
+    for t in listed(vm, gone) {
+        if held.contains(try vm.text(t)) { left.push(t) }
+    }
+    vm.put_l(all_of_it, LOOKED, 0)
+    vm.put_l(all_of_it, PATIENCE, LEAST_GONE.max(2 * i64.wrap(u64(left.len()))))
+    set_listed(mut vm, gone, left)
+}

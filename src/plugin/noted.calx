@@ -1,0 +1,197 @@
+/// What plugins made for Paper note on a player, an entity, a block or a world for each other, Bukkit's `setMetadata` (D3145). It's kept as long as the server
+/// runs, in memory alone, whoever leaves and whatever plugin goes off. Each bundle has a copy of its own, asks how often anything has changed before it trusts
+/// that, and is given only what has changed since it last asked.
+module plugin.noted
+
+import nbt.tag.{Tag}
+
+/// One plugin's value under a key. `bundle` is the file the plugin is in, `owner` the plugin's name there, `version` its version, `by` the file that set
+/// it, which is nearly always the same one, and `value` what the library wrote of it.
+pub struct Mark {
+    pub bundle: String
+    pub owner: String
+    pub version: String = String()
+    pub by: String
+    pub value: Tag
+}
+
+/// The most marks one thing has, and the most changes that are remembered one by one. A bundle that's further behind is given everything.
+const MOST_ON_ONE: usize = 65536
+const MOST_CHANGES: usize = 8192
+
+pub struct Noted {
+    // By the thing and then by the key, each with its values in the order their plugins first set them.
+    things: Map<String, LinkedMap<String, List<Mark>>> = Map<String, LinkedMap<String, List<Mark>>>()
+    // The thing and key of each change since the one numbered `first`, in their order.
+    changes: List<(String, String)> = List<(String, String)>()
+    first: i64 = 0
+    // The entities that have gone for good with marks on them, each with the number of changes there were by then.
+    gone: List<(String, i64)> = List<(String, i64)>()
+    // How many of the changes each bundle that reads marks has heard of.
+    heard: Map<String, i64> = Map<String, i64>()
+    // The bundles that noted something and aren't loaded any more, and the plugins that are off in one that is, as `bundle plugin`.
+    off: List<String> = List<String>()
+}
+
+impl Noted {
+    /// How often anything has changed. It never goes back.
+    pub fn count(self) -> i64 {
+        return self.first + i64.wrap(u64(self.changes.len()))
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.things.is_empty()
+    }
+
+    fn changed(mut self, thing: String, key: String) {
+        if self.changes.len() >= MOST_CHANGES {
+            self.first += i64.wrap(u64(self.changes.len()))
+            self.changes.clear()
+        }
+        self.changes.push((thing.copy(), key.copy()))
+    }
+
+    /// Notes `m`. A plugin that sets a key again keeps its place, as recorded on Paper 26.4.1 (round 222). False where there's no room for it.
+    pub fn set(mut self, thing: String, key: String, m: own Mark) -> bool {
+        self.back_on(m.by)
+        if not self.things.contains(thing) { self.things.insert(thing.copy(), LinkedMap<String, List<Mark>>()) }
+        var all = self.things[thing].remove(key) ?? List<Mark>()
+        let at = all.position(|x| x.bundle == m.bundle and x.owner == m.owner)
+        var fits = true
+        if let i = at { all[i] = m } else if self.things[thing].len() < MOST_ON_ONE { all.push(m) } else { fits = false }
+        self.put_back(thing, key, all)
+        if fits { self.changed(thing, key) }
+        return fits
+    }
+
+    /// Takes away what the plugin `owner` of `bundle` has under `key`.
+    pub fn remove(mut self, thing: String, key: String, bundle: String, owner: String) {
+        if not self.things.contains(thing) { return }
+        var all = self.things[thing].remove(key) ?? List<Mark>()
+        let at = all.position(|x| x.bundle == bundle and x.owner == owner)
+        if let i = at { _ = all.remove(i) }
+        self.put_back(thing, key, all)
+        if at != none { self.changed(thing, key) }
+    }
+
+    fn put_back(mut self, thing: String, key: String, all: own List<Mark>) {
+        if not all.is_empty() { self.things[thing].insert(key.copy(), all) } else if self.things[thing].is_empty() { _ = self.things.remove(thing) }
+    }
+
+    /// The plugin `owner` of `bundle` goes off or on, which the others read of whoever noted something.
+    pub fn turned(mut self, bundle: String, owner: String, is_on: bool) {
+        let name = "{bundle} {owner}"
+        let at = self.off.position(|x| x == name)
+        if is_on == (at == none) or (not is_on and not self.has_from(bundle, some(owner.copy()))) { return }
+        if let i = at { _ = self.off.remove(i) } else { self.off.push(name) }
+        self.changed(String(), String())
+    }
+
+    // A bundle that asks or notes something is loaded, so its plugins are on again for the others.
+    fn back_on(mut self, bundle: String) {
+        if let at = self.off.position(|x| x == bundle) {
+            _ = self.off.remove(at)
+            self.changed(String(), String())
+        }
+    }
+
+    fn values(self, thing: String, key: String) -> Tag {
+        var out = List<Tag>()
+        if let keys = self.things.find(thing) {
+            if let all = keys.find(key) {
+                for m in all {
+                    var one = JavaHashMap<String, Tag>()
+                    one.insert(String("bundle"), Tag.Str(m.bundle.copy()))
+                    one.insert(String("owner"), Tag.Str(m.owner.copy()))
+                    one.insert(String("version"), Tag.Str(m.version.copy()))
+                    one.insert(String("by"), Tag.Str(m.by.copy()))
+                    one.insert(String("value"), m.value.copy())
+                    out.push(Tag.Compound(one))
+                }
+            }
+        }
+        return Tag.List(out)
+    }
+
+    fn told(self, thing: String, key: String) -> Tag {
+        var one = JavaHashMap<String, Tag>()
+        one.insert(String("thing"), Tag.Str(thing.copy()))
+        one.insert(String("key"), Tag.Str(key.copy()))
+        one.insert(String("values"), self.values(thing, key))
+        return Tag.Compound(one)
+    }
+
+    /// What has changed since `since` changes, for `bundle`: `count`, `marks`, each a `thing` and `key` with all its `values` by now, and `gone`, the
+    /// entities that won't come back, and `off`, the bundles and plugins that noted something and are off. With `whole` it's everything there is, in place of
+    /// what the bundle has.
+    pub fn since(mut self, bundle: String, since: i64) -> Tag {
+        self.back_on(bundle)
+        let now = self.count()
+        var marks = List<Tag>()
+        let is_whole = since < self.first or since > now
+        if is_whole {
+            for (thing, keys) in self.things { for (key, _) in keys { marks.push(self.told(thing, key)) } }
+        } else {
+            var seen = Set<String>()
+            for i in usize.wrap(since - self.first)..self.changes.len() {
+                let (thing, key) = self.changes[i]
+                let name = "{thing}\u{0}{key}"
+                if seen.contains(name) { continue }
+                seen.insert(name)
+                marks.push(self.told(thing, key))
+            }
+        }
+        var gone = List<Tag>()
+        for (thing, at) in self.gone { if at >= since or is_whole { gone.push(Tag.Str(thing.copy())) } }
+        self.heard.insert(bundle.copy(), now)
+        self.forget_gone()
+        var out = JavaHashMap<String, Tag>()
+        out.insert(String("count"), Tag.Long(now))
+        out.insert(String("marks"), Tag.List(marks))
+        if not gone.is_empty() { out.insert(String("gone"), Tag.List(gone)) }
+        if is_whole { out.insert(String("whole"), Tag.Byte(1)) }
+        if not self.off.is_empty() { out.insert(String("off"), Tag.List(self.off.map(|b| Tag.Str(b.copy())))) }
+        return Tag.Compound(out)
+    }
+
+    /// The entity `thing` has gone for good. Its marks go once every bundle that reads marks knows, as its UUID never comes back. Each of those keeps its
+    /// own copy for as long as one of its plugins holds the entity's object.
+    pub fn died(mut self, thing: String) {
+        if not self.things.contains(thing) { return }
+        self.changed(thing, String())
+        self.gone.push((thing.copy(), self.count()))
+        self.forget_gone()
+    }
+
+    fn forget_gone(mut self) {
+        if self.gone.is_empty() { return }
+        var least = self.count()
+        for (_, n) in self.heard { least = least.min(n) }
+        var left = List<(String, i64)>()
+        for (thing, at) in self.gone {
+            if at <= least { _ = self.things.remove(thing) } else { left.push((thing.copy(), at)) }
+        }
+        self.gone = left
+    }
+
+    // Whether any plugin of `bundle` noted something, or the one called `owner`.
+    fn has_from(self, bundle: String, owner: String?) -> bool {
+        for (_, keys) in self.things {
+            for (_, all) in keys { if all.any(|m| m.bundle == bundle and (owner == none or owner == some(m.owner.copy()))) { return true } }
+        }
+        return false
+    }
+
+    /// `bundle` isn't loaded any more, so nobody waits for it to hear of anything. What its plugins noted stays, as on Paper.
+    pub fn unloaded(mut self, bundle: String) {
+        _ = self.heard.remove(bundle)
+        self.forget_gone()
+        if self.off.contains(bundle) or not self.has_from(bundle, none) { return }
+        let its_own = "{bundle} "
+        var left = List<String>()
+        for x in self.off { if not x.starts_with(its_own) { left.push(x.copy()) } }
+        left.push(bundle.copy())
+        self.off = left
+        self.changed(String(), String())
+    }
+}

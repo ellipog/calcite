@@ -26,6 +26,7 @@ import plugin.abi_v1.{
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
 import plugin.packs.{listed, pack_address}
+import plugin.noted.{Mark, Noted}
 import plugin.paper_worlds.{uuid_in}
 import plugin.abi_v1.{Uuid as PluginUuid}
 import std.fs.{is_file, list, metadata, read_part}
@@ -666,6 +667,9 @@ fn listed_services(services: List<Service>) -> String {
     return rows
 }
 
+// What a plugin made for Paper asks for what they all note on things by (D3145).
+const MARKS: str = "bukkit:marks"
+
 // A plugin that looked a service up, with the requirements it asked, or `exact` where it asked
 // more than `MOST_ASKED` of them.
 struct Caller {
@@ -1049,6 +1053,8 @@ pub struct ServiceHost {
     world: dyn World
     // The plugins made for Paper, which find whoever is leaving where they ask for rights or persistent data.
     papers: Set<String> = Set<String>()
+    // What those note on things for each other (D3145).
+    noted: Noted = Noted()
     // The entity the call under way names, by its handle and UUID, set around each such call.
     named: (u64, Uuid)? = none
     // The entities and chunks with session records, tasks or loaded files, so the barrier looks
@@ -1519,6 +1525,7 @@ impl ServiceHost {
     /// and streams. Its saved data stays with the host.
     pub fn remove_plugin(mut self, id: String) {
         self.plugin_stopped(id)
+        self.noted.unloaded(id)
         self.invalidate_calls(id)
         _ = self.plugins.remove(id.copy())
         _ = self.swapping.remove(id.copy())
@@ -1901,7 +1908,7 @@ impl ServiceHost {
 
     /// Whether anything is kept on an entity or a chunk.
     pub fn keeps_owners(self) -> bool {
-        return not self.attached.is_empty() or self.store.has_entities()
+        return not self.attached.is_empty() or self.store.has_entities() or not self.noted.is_empty()
     }
 
     /// Lets go of the entities and chunks that went since the last barrier, those `gone` has that
@@ -1910,6 +1917,10 @@ impl ServiceHost {
     /// changed dimension keeps everything, as it's here again with the same UUID. One that never
     /// came, as its world refused it, takes what was saved on it since along (CAL-2746).
     pub fn settle_owners(mut self, finder: dyn Finder, gone: Departures) {
+        if not self.noted.is_empty() {
+            // One put back with the UUID it had is the same entity.
+            for id in gone.destroyed { if not here(finder, Owner.Entity(id)) { self.noted.died("entity {id.to_string()}") } }
+        }
         if self.attached.is_empty() and (gone.destroyed.is_empty() or not self.store.has_entities()) { return }
         var leaving = Set<Owner>()
         for id in gone.destroyed {
@@ -2627,7 +2638,53 @@ impl ServiceHost {
         return none
     }
 
+    // What plugins made for Paper note on things for each other: how often that has changed, eight bytes, the smallest first, and one that
+    // says whether there's anybody else to read it. With a number behind the name it's what has changed since there were so many, `Noted.since`. None where
+    // it's another record that's asked for.
+    fn read_marks(mut self, ctx: CtxToken, name: String, out: mut List<u8>) -> i32? {
+        if not name.starts_with(MARKS) or not self.asks_for_paper(ctx) { return none }
+        if name.len() == MARKS.len() {
+            var n = u64.wrap(self.noted.count())
+            for _ in 0..8 {
+                out.push(u8.wrap(n))
+                n >>= 8
+            }
+            out.push(if self.papers.len() > 1 { 1 } else { 0 })
+            return some(9)
+        }
+        let since = i64.parse(name[MARKS.len() + 1..]) ?? -1
+        let plugin = self.plugin_of(ctx)
+        if let err(_) = self.noted.since(plugin, since).write_any(mut out) { return some(STATUS_INTERNAL) }
+        return some(i32.wrap(u64(out.len())))
+    }
+
+    // A mark that a plugin sets or takes away: `owner`, the plugin's name, and its `version`, `thing` and `key`, and `value`, which isn't there where it's
+    // taken away. `bundle` is the file that plugin is in where it's another one, as any plugin may take away what another noted. It counts at once, as
+    // on Paper, whatever comes of the call. With `on` the plugin itself goes on or off.
+    fn write_mark(mut self, ctx: CtxToken, nbt: List<u8>) -> i32 {
+        var at = 0usize
+        var limits = Accounter.new(DEFAULT_QUOTA, 512)
+        let ok(Tag.Compound(m)) = read_any(nbt, mut at, mut limits) else return STATUS_BAD_LAYOUT
+        let Tag.Str(owner) = m.find("owner") else return STATUS_BAD_ARGUMENT
+        if let Tag.Byte(on) = m.find("on") {
+            self.noted.turned(self.plugin_of(ctx), owner, on != 0)
+            return STATUS_OK
+        }
+        let Tag.Str(thing) = m.find("thing") else return STATUS_BAD_ARGUMENT
+        let Tag.Str(key) = m.find("key") else return STATUS_BAD_ARGUMENT
+        let plugin = self.plugin_of(ctx)
+        let bundle = if let Tag.Str(other) = m.find("bundle") { other.copy() } else { plugin.copy() }
+        if not m.contains("value") {
+            self.noted.remove(thing, key, bundle, owner)
+            return STATUS_OK
+        }
+        let version = if let Tag.Str(v) = m.find("version") { v.copy() } else { String() }
+        let mark = Mark { bundle: bundle, owner: owner.copy(), version: version, by: plugin, value: m["value"].copy() }
+        return if self.noted.set(thing, key, mark) { STATUS_OK } else { STATUS_BUDGET_EXCEEDED }
+    }
+
     fn read_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, player: u64?, out: mut List<u8>) -> i32 {
+        if let status = self.read_marks(ctx, name, mut out) { return status }
         let plugin = self.plugin_of(ctx)
         let ci = usize(ctx.slot())
         if not self.record_available(ctx, plugin, o, lifetime) { return STATUS_WRONG_PHASE }
@@ -2656,6 +2713,7 @@ impl ServiceHost {
     }
 
     fn write_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
+        if name == MARKS and self.asks_for_paper(ctx) { return self.write_mark(ctx, nbt) }
         let plugin = self.plugin_of(ctx)
         if not self.record_available(ctx, plugin, o, lifetime) { return STATUS_WRONG_PHASE }
         if lifetime == LIFETIME_SAVED and not self.reach_saved(plugin, o) { return STATUS_IO_ERROR }

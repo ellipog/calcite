@@ -1,0 +1,187 @@
+/// What one converted plugin notes on a player, an entity, a block or a world with `setMetadata` is there for every other one, with its value, its owner and its place
+/// in the order, for as long as the server runs: through leaving and joining, and when the plugin that noted it is off (D3145, CAL-2839). Each plugin had its own, so one
+/// that looked for `NPC` or `vanished` never found what another had set. All as on Paper 26.4.1 (round 222). The plugin Puts notes, and Takes reads, notes its own and
+/// takes away.
+module test.plugin_java_shared_metadata
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PUTS: str = #"
+known org/bukkit/metadata/MetadataValue.asString()Ljava/lang/String;
+field Entity cow
+field Player kept
+command put
+  World w = Bukkit.getWorlds().get(0) as World
+  Player a = Bukkit.getPlayerExact("Ann") as Player
+  MetadataValue v = new FixedMetadataValue(this, "from Puts")
+  a.setMetadata("mark", v)
+  w.setMetadata("mark", v)
+  w.getBlockAt(1, -60, 1).setMetadata("mark", v)
+  cow = w.spawnEntity(new Location(w, 3.5, -60.0, 3.5), EntityType.COW)
+  cow.setMetadata("mark", v)
+command again
+  Player a = Bukkit.getPlayerExact("Ann") as Player
+  a.setMetadata("mark", new FixedMetadataValue(this, "once more"))
+command kinds
+  World w = Bukkit.getWorlds().get(0) as World
+  w.setMetadata("text", new FixedMetadataValue(this, "12"))
+  w.setMetadata("yes", new FixedMetadataValue(this, Boolean.TRUE))
+  w.setMetadata("number", new FixedMetadataValue(this, Double.valueOf(1.5)))
+  w.setMetadata("list", new FixedMetadataValue(this, Arrays.asList(args)))
+  w.setMetadata("stone", new FixedMetadataValue(this, Material.STONE))
+  w.setMetadata("place", new FixedMetadataValue(this, new Location(w, 1.5, 64.0, -2.5)))
+  w.setMetadata("none", new FixedMetadataValue(this, null))
+  w.setMetadata("counter", new FixedMetadataValue(this, new AtomicInteger(7)))
+  w.setMetadata("plugin", new FixedMetadataValue(this, this))
+command marks
+  Player a = Bukkit.getPlayerExact("Ann") as Player
+  for MetadataValue v : a.getMetadata("mark")
+    log v.getOwningPlugin().getName(), v.asString()
+  end
+command bob
+  Player b = Bukkit.getPlayerExact("Bob") as Player
+  kept = b
+  b.setMetadata("mark", new FixedMetadataValue(this, "Bob's"))
+command old
+  log "the old Bob", kept.hasMetadata("mark"), kept.isOnline()
+command stops
+  Bukkit.getPluginManager().disablePlugin(this)
+"#
+
+const TAKES: str = #"
+known org/bukkit/metadata/MetadataValue.asString()Ljava/lang/String;
+known org/bukkit/metadata/MetadataValue.asInt()I
+known org/bukkit/metadata/MetadataValue.asDouble()D
+known org/bukkit/metadata/MetadataValue.asBoolean()Z
+field Plugin puts
+command reads
+  World w = Bukkit.getWorlds().get(0) as World
+  Player a = Bukkit.getPlayerExact("Ann") as Player
+  log "has", a.hasMetadata("mark"), w.hasMetadata("mark"), w.getBlockAt(1, -60, 1).hasMetadata("mark"), w.getBlockAt(1, -60, 2).hasMetadata("mark")
+  for Entity x : w.getEntities()
+    log x.getType(), x.hasMetadata("mark")
+  end
+command marks
+  Player a = Bukkit.getPlayerExact("Ann") as Player
+  for MetadataValue v : a.getMetadata("mark")
+    log v.getOwningPlugin().getName(), v.asString(), v.getOwningPlugin().isEnabled()
+  end
+command kinds
+  World w = Bukkit.getWorlds().get(0) as World
+  for String k : Arrays.asList(args)
+    MetadataValue v = w.getMetadata(k).get(0) as MetadataValue
+    log k, v.asString(), v.asInt(), v.asDouble(), v.asBoolean()
+  end
+command same
+  World w = Bukkit.getWorlds().get(0) as World
+  log ((w.getMetadata("stone").get(0) as MetadataValue).value()).equals(Material.STONE), ((w.getMetadata("place").get(0) as MetadataValue).value()).equals(new Location(w, 1.5, 64.0, -2.5))
+command sets
+  Player a = Bukkit.getPlayerExact("Ann") as Player
+  a.setMetadata("mark", new FixedMetadataValue(this, "from Takes"))
+command away
+  Player a = Bukkit.getPlayerExact("Ann") as Player
+  puts = (a.getMetadata("mark").get(0) as MetadataValue).getOwningPlugin()
+  a.removeMetadata("mark", puts)
+  log "left", a.getMetadata("mark").size(), puts.getName(), puts.getDescription().getVersion()
+command own
+  Player a = Bukkit.getPlayerExact("Ann") as Player
+  a.removeMetadata("mark", this)
+  log "left", a.getMetadata("mark").size(), a.hasMetadata("mark")
+on PlayerQuitEvent
+  log "quits with", e.getPlayer().getMetadata("mark").size()
+on PlayerJoinEvent
+  log "joins with", e.getPlayer().getMetadata("mark").size()
+"#
+
+// What the two log of `commands`, in their order.
+fn says(s: mut Server, commands: List<str>) -> List<String> {
+    s.listen()
+    s.log.clear()
+    for c in commands { s.rig.console(c) }
+    return told(mut s)
+}
+
+// What they've logged since.
+fn told(s: mut Server) -> List<String> {
+    s.listen()
+    let all = s.log.copy()
+    s.log.clear()
+    return all
+}
+
+fn wants(s: mut Server, commands: List<str>, want: List<str>, why: str) {
+    let all = says(mut s, commands)
+    s.want(all == want.map(|w| String(w)), "{why}: {all}\n  and not {want}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    for (name, code) in [("Puts", PUTS), ("Takes", TAKES)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, String(code)))!
+        let report = convert(calx.copy(), [jar], join(folder.copy(), "{name}.calcite"))
+        assert(not report.contains("aren't there"), report)
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
+    _ = s.join("Ann")
+    let bob = s.join("Bob")
+    s.rig.tick_n(3)
+    _ = told(mut s)
+    wants(mut s, ["reads"], ["[takes] has false false false false", "[takes] PLAYER false", "[takes] PLAYER false"], "before anybody noted anything")
+    _ = says(mut s, ["put"])
+    s.rig.tick_n(2)
+    wants(mut s, ["reads"], ["[takes] has true true true false", "[takes] PLAYER true", "[takes] PLAYER false", "[takes] COW true"], "on a player, a world, a block and a cow")
+    // Each has its own value, in the order they first noted one, and who notes another keeps the place.
+    wants(mut s, ["takes:marks"], ["[takes] Puts from Puts true"], "what Puts noted")
+    wants(mut s, ["sets", "takes:marks", "puts:marks"], ["[takes] Puts from Puts true", "[takes] Takes from Takes true", "[puts] Puts from Puts", "[puts] Takes from Takes"], "both read both, in one order")
+    wants(mut s, ["again", "takes:marks"], ["[takes] Puts once more true", "[takes] Takes from Takes true"], "Puts stays first")
+    // The values themselves.
+    _ = says(mut s, ["puts:kinds one 2"])
+    wants(mut s, ["takes:kinds text yes number list stone none counter plugin"], [
+        "[takes] text 12 12 12.0 false", "[takes] yes true 0 0.0 true", "[takes] number 1.5 1 1.5 true", "[takes] list [one, 2] 0 0.0 true", "[takes] stone STONE 0 0.0 true",
+        "[takes] none  0 0.0 false", "[takes] counter 7 7 7.0 true", "[takes] plugin Puts v1 0 0.0 true",
+    ], "what each kind says of itself")
+    wants(mut s, ["same"], ["[takes] true true"], "equal objects")
+    // One takes the other's away, and only that one.
+    wants(mut s, ["away", "puts:marks", "own"], ["[takes] left 1 Puts 1", "[puts] Takes from Takes", "[takes] left 0 false"], "one after the other")
+    // Through leaving and joining, on the new player and on the old one.
+    _ = says(mut s, ["bob"])
+    s.rig.net.close(s.rig.clients[bob].conn)
+    s.rig.clients[bob].closed = true
+    s.rig.settle()
+    s.rig.tick_n(3)
+    let quits = told(mut s)
+    s.want(quits == [String("[takes] quits with 1")], "as they leave: {quits}")
+    wants(mut s, ["old"], ["[puts] the old Bob true false"], "the one who left")
+    _ = s.join("Bob")
+    s.rig.tick_n(3)
+    let joins = told(mut s)
+    s.want(joins == [String("[takes] joins with 1")], "as they're back: {joins}")
+    // A plugin that's taken out and begins anew, as after a fault, finds what it noted before, and so do the others.
+    _ = says(mut s, ["again"])
+    s.rig.console("plugin reload puts")
+    let start = unsafe { Instant.now() }
+    while (if let d = s.rig.server.driver.value { d.host.reloading() } else { false }) and unsafe { Instant.now() }.secs_since(start) < 60.0 { s.rig.tick_n(1) }
+    s.rig.tick_n(1)
+    _ = told(mut s)
+    wants(mut s, ["takes:marks", "puts:marks"], ["[takes] Puts once more true", "[puts] Puts once more"], "once Puts has begun anew")
+    // And with Puts off.
+    _ = says(mut s, ["stops"])
+    wants(mut s, ["takes:marks"], ["[takes] Puts once more false"], "what a plugin that's off noted")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

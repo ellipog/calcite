@@ -2,71 +2,80 @@ module jrt.metadata
 
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.boxes.{bool_value, parse_bool}
-import jrt.classes.{BOOLEAN, CACHE_STRATEGY, CRAFT_BLOCK, CRAFT_BLOCK_STATE, CRAFT_WORLD, HASH_MAP, METADATA_EVALUATION_EXCEPTION, METADATA_STORE, NUMBER, STRING}
+import jrt.classes.{ANOTHERS_VALUE, BOOLEAN, CACHE_STRATEGY, CRAFT_BLOCK, CRAFT_BLOCK_STATE, CRAFT_WORLD, ENTITY, FIXED_METADATA_VALUE, METADATA_EVALUATION_EXCEPTION, NUMBER, PLAYER, STRING}
 import jrt.enums_bukkit.{known}
-import jrt.game.{listed, need, set_listed}
+import jrt.game.{listed, name_in, named_in, need, set_listed}
 import jrt.lists.{unmodifiable_list}
+import jrt.marks.{VALUES, freshen, plain, say_apart, store, tell, tell_again}
 import jrt.number_conversions.{to_byte, to_double, to_float, to_int, to_long, to_short}
-import jrt.object.{new_table, table_get, table_put, text_of}
+import jrt.object.{text_of}
 import jrt.players.{uuid_of}
 import jrt.throwable.{init_both}
 import jrt.vm.{Vm}
 import jrt.worlds.{id_of}
 
 // Metadata: what plugins note on an entity, a block or a world by name, for as long as the server runs, whoever
-// leaves and whatever plugin is disabled in the meantime. Each name has one value for each plugin.
+// leaves and whatever plugin is disabled in the meantime. Each name has one value for each plugin, in the order they first set it. What plugins of
+// other files noted is there too, `jrt.marks`.
 
-const VALUES: usize = 0
-
-// Every value, by whom it's on and its name, each list an ArrayList of `MetadataValue`s.
-fn store(vm: mut Vm) -> Ref {
-    let o = vm.single(METADATA_STORE)
-    if vm.peek_r(o, VALUES) == NULL {
-        let all = new_table(mut vm, HASH_MAP, false)
-        vm.put_r(o, VALUES, all)
-    }
-    return vm.peek_r(o, VALUES)
-}
-
-// The values under a name on an entity, a block or a world, or null while there are none.
+// The values under a name on an entity, a block or a world, an ArrayList of `MetadataValue`s, or null while there are none.
 fn values(vm: mut Vm, this: Ref, name: Ref, make: bool) -> Ref ! Thrown {
     try vm.not_null(this)
     if name == NULL and not make {
         return NULL
     }
     try need(mut vm, name, "Value cannot be null")
-    let key = "{try owner(vm, this)} {try vm.text(name)}"
-    let all = store(mut vm)
-    let text = vm.new_text(key)
-    let had = try table_get(mut vm, all, text)
+    if not make { try freshen(mut vm) }
+    let key = "{try thing_of(vm, this)} {try vm.text(name)}"
+    let all = vm.peek_r(store(mut vm), VALUES)
+    let had = named_in(vm, all, key)
     if had != NULL or not make {
         return had
     }
     let made = vm.new_list([])
-    _ = try table_put(mut vm, all, text, made)
+    name_in(mut vm, all, key, made)
     return made
 }
 
-fn owner(vm: Vm, this: Ref) -> String ! Thrown {
+// What a value is on, as every file calls it: what it is and then its UUID, or a world's ID and a block's place.
+fn thing_of(vm: Vm, this: Ref) -> String ! Thrown {
     // A block's state has its values where the block has them, and its place where a block has it.
     if vm.is_a(this, CRAFT_BLOCK) or vm.is_a(this, CRAFT_BLOCK_STATE) {
-        return "{try id_of(vm, vm.peek_r(this, 0))} {vm.peek_i(this, 0)} {vm.peek_i(this, 1)} {vm.peek_i(this, 2)}"
+        return "block {try id_of(vm, vm.peek_r(this, 0))} {vm.peek_i(this, 0)} {vm.peek_i(this, 1)} {vm.peek_i(this, 2)}"
     }
     if vm.is_a(this, CRAFT_WORLD) {
-        return try id_of(vm, this)
+        return "world {try id_of(vm, this)}"
     }
-    return (try uuid_of(vm, this)).text()
+    let id = (try uuid_of(vm, this)).text()
+    return if vm.is_a(this, ENTITY) and not vm.is_a(this, PLAYER) { "entity {id}" } else { "player {id}" }
 }
 
-/// Takes the value of a plugin's out of a list of them.
-pub fn take_out(vm: mut Vm, list: Ref, plugin: Ref) ! Thrown {
+/// Takes the value of a plugin's out of a list of them, and says whether there was one.
+pub fn take_out(vm: mut Vm, list: Ref, plugin: Ref) -> bool ! Thrown {
     var kept: List<Ref> = []
-    for v in listed(vm, list) {
+    let all = listed(vm, list)
+    for v in all {
         if (try (vm.hooks.metadata_owner)(mut vm, v)) != plugin {
             kept.push(v)
         }
     }
+    let left = kept.len()
     set_listed(mut vm, list, kept)
+    return left < all.len()
+}
+
+/// Puts a plugin's value in a list of them: where its last one was, or behind the others'. Recorded on Paper 26.4.1 (round 222).
+pub fn put_in(vm: mut Vm, list: Ref, plugin: Ref, value: Ref) ! Thrown {
+    var all = listed(vm, list)
+    for i in 0..all.len() {
+        if (try (vm.hooks.metadata_owner)(mut vm, all[i])) == plugin {
+            all[i] = value
+            set_listed(mut vm, list, all)
+            return
+        }
+    }
+    all.push(value)
+    set_listed(mut vm, list, all)
 }
 
 //@ org/bukkit/metadata/Metadatable.setMetadata(Ljava/lang/String;Lorg/bukkit/metadata/MetadataValue;)V
@@ -75,10 +84,9 @@ pub fn set_metadata(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
     let plugin = try (vm.hooks.metadata_owner)(mut vm, value)
     try need(mut vm, plugin, "Plugin cannot be null")
     let list = try values(mut vm, this, name, true)
-    try take_out(mut vm, list, plugin)
-    var all = listed(vm, list)
-    all.push(value)
-    set_listed(mut vm, list, all)
+    try put_in(mut vm, list, plugin, value)
+    let (thing, key) = (try thing_of(vm, this), try vm.text(name))
+    try tell(mut vm, thing, key, plugin, value)
 }
 
 //@ org/bukkit/metadata/Metadatable.getMetadata(Ljava/lang/String;)Ljava/util/List;
@@ -102,8 +110,9 @@ pub fn has_metadata(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
 pub fn remove_metadata(vm: mut Vm, this: Ref, name: Ref, plugin: Ref) ! Thrown {
     try need(mut vm, plugin, "Plugin cannot be null")
     let list = try values(mut vm, this, name, false)
-    if list != NULL {
-        try take_out(mut vm, list, plugin)
+    if list != NULL and try take_out(mut vm, list, plugin) {
+        let (thing, key) = (try thing_of(vm, this), try vm.text(name))
+        try tell(mut vm, thing, key, plugin, NULL)
     }
 }
 
@@ -148,11 +157,16 @@ pub fn owning_plugin(vm: Vm, this: Ref) -> Ref ! Thrown {
 }
 
 //@ org/bukkit/metadata/FixedMetadataValue.value()Ljava/lang/Object;
-pub fn fixed_value(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, VALUE)
+pub fn fixed_value(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try vm.get_r(this, VALUE)
+    if held != NULL and vm.class_at(held) == ANOTHERS_VALUE {
+        let whose = vm.peek_r(this, OWNER)
+        say_apart(mut vm, whose)
+    }
+    return held
 }
 
-// Whether a lazy one has been worked out, which its number says.
+// Its number says whether it has been worked out.
 //@ org/bukkit/metadata/LazyMetadataValue.value()Ljava/lang/Object;
 pub fn lazy_value(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
@@ -188,52 +202,61 @@ pub fn invalidate(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
     if vm.peek_r(this, STRATEGY) != known(mut vm, CACHE_STRATEGY, "CACHE_ETERNALLY") {
         vm.put_i(this, 0, 0)
+        try tell_again(mut vm, this)
     }
 }
 
 fn value_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if this != NULL and vm.class_at(this) == FIXED_METADATA_VALUE { return vm.peek_r(this, VALUE) }
     return try (vm.hooks.metadata_value)(mut vm, this)
 }
 
 //@ org/bukkit/metadata/MetadataValueAdapter.asInt()I
 pub fn as_int(vm: mut Vm, this: Ref) -> i32 ! Thrown {
     let v = try value_of(mut vm, this)
-    return try to_int(mut vm, v)
+    let n = plain(mut vm, v, false)
+    return try to_int(mut vm, n)
 }
 
 //@ org/bukkit/metadata/MetadataValueAdapter.asLong()J
 pub fn as_long(vm: mut Vm, this: Ref) -> i64 ! Thrown {
     let v = try value_of(mut vm, this)
-    return try to_long(mut vm, v)
+    let n = plain(mut vm, v, false)
+    return try to_long(mut vm, n)
 }
 
 //@ org/bukkit/metadata/MetadataValueAdapter.asShort()S
 pub fn as_short(vm: mut Vm, this: Ref) -> i16 ! Thrown {
     let v = try value_of(mut vm, this)
-    return try to_short(mut vm, v)
+    let n = plain(mut vm, v, false)
+    return try to_short(mut vm, n)
 }
 
 //@ org/bukkit/metadata/MetadataValueAdapter.asByte()B
 pub fn as_byte(vm: mut Vm, this: Ref) -> i8 ! Thrown {
     let v = try value_of(mut vm, this)
-    return try to_byte(mut vm, v)
+    let n = plain(mut vm, v, false)
+    return try to_byte(mut vm, n)
 }
 
 //@ org/bukkit/metadata/MetadataValueAdapter.asFloat()F
 pub fn as_float(vm: mut Vm, this: Ref) -> f32 ! Thrown {
     let v = try value_of(mut vm, this)
-    return try to_float(mut vm, v)
+    let n = plain(mut vm, v, true)
+    return try to_float(mut vm, n)
 }
 
 //@ org/bukkit/metadata/MetadataValueAdapter.asDouble()D
 pub fn as_double(vm: mut Vm, this: Ref) -> f64 ! Thrown {
     let v = try value_of(mut vm, this)
-    return try to_double(mut vm, v)
+    let n = plain(mut vm, v, true)
+    return try to_double(mut vm, n)
 }
 
 //@ org/bukkit/metadata/MetadataValueAdapter.asBoolean()Z
 pub fn as_boolean(vm: mut Vm, this: Ref) -> bool ! Thrown {
-    let v = try value_of(mut vm, this)
+    let held = try value_of(mut vm, this)
+    let v = plain(mut vm, held, false)
     if v == NULL {
         return false
     }
