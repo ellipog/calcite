@@ -148303,25 +148303,23 @@ impl Network {
         let min_z = f64(cz - range)
         let max_x = f64(cx + range)
         let max_z = f64(cz + range)
-        // Each entity's team, none for one that isn't a player or is in none, as
-        // `getNumberOfTeams` and `setPlayerPositions` tell them apart.
-        var team_of = List<String?>()
-        for p in found {
-            team_of.push(match p {
-                Picked.Player(slot) => match self.connections[slot] {
-                    some(cx_cb_107705) => { let c = cx_cb_107705.value else panic("empty conn"); self.team_name_of(c) },
-                    none => none,
-                },
-                Picked.Entity(_, _) => none,
-            })
-        }
+        // Assign positions in first-seen order before any teleport can be refused.
+        // Players without a team share one position with all the non-players.
+        var team_position = List<usize>()
         var count = found.len()
         if teams {
-            var seen = List<String?>()
-            for t in team_of {
-                if not seen.contains(t) {
-                    seen.push(t.copy())
+            var seen = List<i32?>()
+            for p in found {
+                let team = match p {
+                    Picked.Player(slot) => match self.connections[slot] {
+                        some(cell) => { let c = cell.value else panic("empty conn"); self.team_serial_of(c) },
+                        none => none,
+                    },
+                    Picked.Entity(_, _) => none,
                 }
+                let at = seen.position(|t| t == team) ?? seen.len()
+                if at == seen.len() { seen.push(team) }
+                team_position.push(at)
             }
             count = seen.len()
         }
@@ -148409,56 +148407,42 @@ impl Network {
             let key = if teams { "commands.spreadplayers.failed.teams" } else { "commands.spreadplayers.failed.entities" }
             fail Failure.alone(Component.translatable_args(String(key), [Argument.Number(Tag.Int(i32.wrap(count))), Argument.Number(Tag.Float(cx)), Argument.Number(Tag.Float(cz)), Argument.Text(Component.literal(format_fixed(least, 2)))]))
         }
-        // `setPlayerPositions`.
-        var total = 0.0
-        // The entities a box keeps out of where they'd go.
-        var kept: usize = 0
-        var next: usize = 0
-        var teams_placed = List<(String?, usize)>()
-        for k in 0usize..found.len() {
-            var at = next
-            if teams {
-                var given: usize? = none
-                for (t, i) in teams_placed {
-                    if t == team_of[k] {
-                        given = some(i)
-                    }
-                }
-                if let i = given {
-                    at = i
-                } else {
-                    teams_placed.push((team_of[k].copy(), next))
-                    next += 1
-                }
-            } else {
-                next += 1
-            }
+        // `setPlayerPositions` counts positions but averages once per entity.
+        // One teammate can still use a position that another was denied.
+        var placed = List<usize>()
+        var used = Set<usize>()
+        for (k, target) in found.enumerate() {
+            let at = if teams { team_position[k] } else { k }
             let x = f64(mth_floor(xs[at])) + 0.5
             let z = f64(mth_floor(zs[at])) + 0.5
             let y = f64(self.spawn_y(d, f, xs[at], zs[at], height))
-            match found[k] {
-                Picked.Player(slot) => {
-                    var turn: (f32, f32)? = none
-                    if let cx_cb_107833 = self.connections[slot] {
-                        let c = cx_cb_107833.value else panic("empty conn")
-                        turn = some((c.player.y_rot, c.player.x_rot))
-                    }
-                    if let (y_rot, x_rot) = turn {
-                        _ = try self.perform_teleport(slot, d, x, y, z, 0, y_rot, x_rot, none, false, false, source.client)
-                    }
-                },
-                Picked.Entity(ed, id) => {
-                    if let pose = self.picked_pose(found[k]) {
+            // As in `perform_teleport`, a target already gone still counts as done.
+            if let pose = self.picked_pose(target) {
+                match target {
+                    Picked.Player(slot) => {
+                        if not try self.perform_teleport(slot, d, x, y, z, 0, pose.y_rot, pose.x_rot, none, false, false, source.client) {
+                            continue
+                        }
+                    },
+                    Picked.Entity(ed, id) => {
                         if self.levels[d].change_guarded(mth_floor(x), mth_floor(y), mth_floor(z)) {
-                            kept += 1
                             continue
                         }
                         try self.entity_teleport(ed, id, d, x, y, z, 0, pose.y_rot, pose.x_rot, none, false, source.client)
-                    }
-                },
+                    },
+                }
             }
+            placed.push(at)
+            used.insert(at)
+        }
+        if placed.is_empty() { return 0 }
+
+        // Only now do we know which positions have a neighbour. Keep vanilla's
+        // addition order and distances before rounding to block centres.
+        var total = 0.0
+        for at in placed {
             var closest = f64.MAX
-            for i in 0usize..count {
+            for i in used {
                 if i != at {
                     let dist = ((xs[at] - xs[i]) * (xs[at] - xs[i]) + (zs[at] - zs[i]) * (zs[at] - zs[i])).sqrt()
                     if dist < closest {
@@ -148468,10 +148452,11 @@ impl Network {
             }
             total += closest
         }
-        let moved = found.len() - kept
-        if moved == 0 { return 0 }
-        if not teams { count = moved }
-        let distance = if moved < 2 { 0.0 } else { total / f64(i32.wrap(moved)) }
+        let moved = placed.len()
+        count = used.len()
+        // Vanilla checks the number of entities even if all share a position.
+        // After a refusal, report zero spacing if only one position was used.
+        let distance = if moved < 2 or (moved < found.len() and count == 1) { 0.0 } else { total / f64(i32.wrap(moved)) }
         let key = if teams { "commands.spreadplayers.success.teams" } else { "commands.spreadplayers.success.entities" }
         self.success(source, Component.translatable_args(String(key), [Argument.Number(Tag.Int(i32.wrap(count))), Argument.Number(Tag.Float(cx)), Argument.Number(Tag.Float(cz)), Argument.Text(Component.literal(format_fixed(distance, 2)))]), true)
         return i32.wrap(count)
