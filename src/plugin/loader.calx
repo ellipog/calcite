@@ -96,7 +96,7 @@ import world.goals.{GoalAdded, GoalEdits, GoalMove, GoalRemoval, GoalTable, Plug
 import world.brain.{BrainEdit, BrainTable}
 import world.paths.{PathTable}
 import world.states.{StateCodec}
-import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LIVE_ROOT, LOAD_BUDGET_MS, MAX_STAGE_REPORTS, Outcome, ReportQueue, SPARE_CONNECTION_HEAPS, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, clock_past, connection_heaps_for, fault_cpu_clock, own_ns, real_wait_clock, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop, HELD_UP_NS, HOLD_START_NS, HOLD_TICK_MS}
+import plugin.isolation.{Budget, CLOCK_CUTOFF, CLOCK_EPOCH, CLOCK_FUEL, CPU_READ_NS, CallClock, Clocked, DeadlineWatch, FUEL_PER_MS, Fault, FaultKind, FaultReport, FrameAbout, FrameCall, Guard, LIVE_ROOT, load_budget_ms, MAX_STAGE_REPORTS, Outcome, ReportQueue, SPARE_CONNECTION_HEAPS, Stamp, StageAccount, StageReport, StageSettled, WorkerScope, caller_fuel_cell, clock_ns, clock_past, connection_heaps_for, fault_cpu_clock, own_ns, real_wait_clock, routed_clock, set_clock, set_table, stalled_clock, valid_clock_stop, HELD_UP_NS, HOLD_START_NS, HOLD_TICK_MS}
 import plugin.data_folder.{TICK_WAIT_NS, hold_deadlines_times}
 import plugin.db_copy.{CopyAsk, CopyEnd}
 import plugin.clocks.{ClockTape, call_begin, call_end, gate, unfollowed_at}
@@ -621,6 +621,9 @@ pub struct Plugin {
     pub starts_again: bool = false
     // When it last was.
     started_again: Instant? = none
+    // Whether what broke its instance was no fault of its own: a service stopped as its caller ran out
+    // of time.
+    broken_by_caller: bool = false
     /// The microseconds it took to get ready and to load.
     pub ready_micros: u64
     pub load_micros: u64
@@ -670,8 +673,8 @@ pub struct Plugin {
     cache_entry: String
 }
 
-// Where its owner has plugins never disabled, how many seconds pass between two fresh starts of one, or
-// one that's stopped each time would have the server do nothing else.
+// How many seconds pass between two fresh starts of a plugin where no fault limit ends them, or one
+// that's stopped each time would have the server do nothing else.
 const AGAIN_APART_SECONDS: f64 = 10.0
 
 // The calls a plugin granted `whole_world` has in the server scope (CAL-2839). Its providers,
@@ -1878,9 +1881,12 @@ impl Plugin {
 
     // Itself as a version made ready, for starting it again.
     fn ready_again(self) -> Readied {
+        // The server is running, so its `on_load` may take no longer than its calls.
+        var budgets = self.guard.budgets
+        budgets.load_ms = budgets.hold_ms
         return Readied {
             id: self.manifest.id.copy(), manifest: some(self.manifest.copy()), artifact: some(self.artifact.copy()), assets: self.assets.copy(),
-            trusted: self.trusted, granted: self.granted, budgets: self.guard.budgets, faults: i32.wrap(i64.wrap(self.guard.fault_limit())),
+            trusted: self.trusted, granted: self.granted, budgets: budgets, faults: i32.wrap(i64.wrap(self.guard.fault_limit())),
             mining_radius: self.mining_radius, foreign: true, cache_entry: self.cache_entry.copy(), again: true,
         }
     }
@@ -3251,7 +3257,10 @@ impl Router {
                     if let Backend.Wasm(w, _) = mut lent.value.backend { _ = w.replace_global(saved) }
                 }
             } else if end == ROUTE_CAPPED and clocked.fault != CLOCK_CUTOFF {
-                if let Backend.Wasm(w, _) = mut lent.value.backend { w.reset_global() }
+                // One that keeps its state in that memory waits to be started again instead.
+                if lent.value.starts_again {
+                    if lent.value.waits_to_start() { lent.value.broken_by_caller = true }
+                } else if let Backend.Wasm(w, _) = mut lent.value.backend { w.reset_global() }
             }
             // The fault report and the fresh instance are the call's time too.
             let took = timer.took(called.wall)
@@ -5608,7 +5617,7 @@ impl PluginHost {
         // A fast machine burns several times the usual fuel in a millisecond, so a plugin that may be
         // slow has enough for its time to run out first (CAL-2839).
         if budgets.holds { rate = rate.saturating_mul(HOLD_FUEL) }
-        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(LOAD_BUDGET_MS), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock), renews: not self.settings.stay_broken and not budgets.keeps_state }
+        return WasmLimits { tick_ms: u32.wrap(budgets.tick_ms), worldgen_ms: u32.wrap(budgets.worldgen_ms), load_ms: u32.wrap(load_budget_ms(budgets)), memory_bytes: u64.wrap(budgets.heap_mb) * 1048576, fuel_per_ms: rate, cpu_floor: wall_floor(self.settings.wall_clock), renews: not self.settings.stay_broken and not budgets.keeps_state }
     }
 
     /// The plugin with ID `id`, by its place, or none.
@@ -12118,10 +12127,11 @@ impl PluginHost {
     /// their menus first.
     pub fn starts_due(self) -> List<u32> {
         var out = List<u32>()
-        if self.unload_prepared { return out }
+        // Nor once plugins have held this tick up for long enough: a later one starts it.
+        if self.unload_prepared or self.held_ns >= self.settings.hold_start_ns { return out }
         for (i, p) in self.plugins.enumerate() {
             if not p.enabled or not p.waits_to_start() { continue }
-            if p.guard.fault_limit() == 0 {
+            if p.guard.fault_limit() == 0 or p.broken_by_caller {
                 if let last = p.started_again {
                     if unsafe { Instant.now() }.secs_since(last) < AGAIN_APART_SECONDS { continue }
                 }
@@ -12137,11 +12147,13 @@ impl PluginHost {
     pub fn start_again_with<R: ReloadRegistries>(mut self, registries: mut R) -> bool {
         var started = false
         for place in self.starts_due() {
-            // Files being written for the plugins hold up a reload too, until they're done.
+            // While what plugins asked of the disk is held, as after a hot restart, a reload waits too.
             if let s = self.services {
                 if s.value.holds_io() { return started }
             }
+            if self.held_ns >= self.settings.hold_start_ns { return started }
             let i = usize(place)
+            let began = self.call_clock.begins_ns()
             let code = if let Backend.Wasm(w, _) = self.plugins[i].backend { some(w.module_again()) } else { none }
             let r = self.plugins[i].ready_again()
             if not self.unload_prepared { self.publish_changes(true) }
@@ -12156,6 +12168,8 @@ impl PluginHost {
             }
             self.starting_again = false
             if not self.unload_prepared { self.publish_changes(true) }
+            // It held the server up as its calls do.
+            self.held_ns += self.call_clock.took(began)
         }
         return started
     }

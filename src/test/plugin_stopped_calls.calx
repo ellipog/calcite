@@ -12,7 +12,7 @@ module test.plugin_stopped_calls
 import plugin.abi_v1.{CALL_KIND_TASK, LOG_LEVEL_INFO, SCOPE_REGION}
 import plugin.clocks.{CPU_MARK, Decision, FRESH_MARK, encode}
 import plugin.isolation.{Budget, CLOCK_EPOCH, Clocked}
-import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
+import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.wasm.{WasmConfig, WasmLimits}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ServerboundPlayerAction}
@@ -635,7 +635,9 @@ fn counter_guest() -> List<u8> {
     // log(context, level, text, 7), whose status is the answer of the function it ends.
     let logs: List<u8> = [0x20, 0, 0x41, level, 0x41, text, 0x41, 7, 0x10, 0, 0x0B]
     let version: List<u8> = [0, 0x41, 0x80, 0x80, 0x04, 0x0B]
-    let load: List<u8> = [0, 0x41, digit, 0x41, 53, 0x3A, 0, 0, 0x41, 0, 0x0B]
+    // A count in memory to 200,000, which takes more fuel than the version does, and then *digit = '5'.
+    let counts: List<u8> = [0, 0x03, 0x40, 0x41, 32, 0x41, 32, 0x28, 2, 0, 0x41, 1, 0x6A, 0x36, 2, 0, 0x41, 32, 0x28, 2, 0, 0x41, 0xC0, 0x9A, 0x0C, 0x49, 0x0D, 0, 0x0B]
+    let load = joined([counts, [0x41, digit, 0x41, 53, 0x3A, 0, 0, 0x41, 0, 0x0B]])
     // *digit += 1, then two more pages and a loop with no end where the target is 1.
     let count: List<u8> = [0, 0x41, digit, 0x41, digit, 0x2D, 0, 0, 0x41, 1, 0x6A, 0x3A, 0, 0]
     let spin: List<u8> = [0x20, 2, 0x42, 1, 0x51, 0x04, 0x40, 0x41, 2, 0x40, 0, 0x1A, 0x03, 0x40, 0x0C, 0, 0x0B, 0x0B]
@@ -663,10 +665,11 @@ fn joined(parts: List<List<u8>>) -> List<u8> {
     return out
 }
 
-// `bytes`, fewer than 128, after their number.
+// `bytes`, fewer than 16,384, after their number.
 fn counted(bytes: List<u8>) -> List<u8> {
-    assert(bytes.len() < 128)
-    return joined([[u8.wrap(bytes.len())], bytes.copy()])
+    let n = bytes.len()
+    assert(n < 16384)
+    return joined([if n < 128 { [u8.wrap(n)] } else { [u8.wrap((n & 127) | 128), u8.wrap(n >> 7)] }, bytes.copy()])
 }
 
 fn section(id: u8, parts: List<List<u8>>) -> List<u8> {
@@ -783,6 +786,32 @@ fn kept_unstarted(dir: String) {
     same_rows(called(mut host, "counter", 0), [], "it's called no more")
     host.shutdown()
 
+    // Its `on_load` runs out of fuel as it's started: the old one is put back, and then disabled.
+    var failing = started(keeper(dir.copy(), "kept-failing", "", 5))
+    _ = told(mut failing)
+    same_rows(called(mut failing, "counter", 1), ["task out_of_fuel false"], "a stopped call of one that can't load")
+    if let w = mut failing.settings.wasm { w.limits.fuel_per_ms = 1 }
+    assert(not failing.start_again(), "it started with too little fuel")
+    var reasons = 0
+    for n in failing.take_notices() {
+        if let Notice.NotStartedAgain(_, Problem.OnLoadFault(_)) = n { reasons += 1 }
+    }
+    assert(reasons == 1, "its `on_load` fails")
+    assert(not failing.plugin_enabled("counter") and failing.starts_due().is_empty(), "it's disabled too")
+    same_rows(called(mut failing, "counter", 0), [], "it's called no more either")
+    failing.shutdown()
+
+    // Once plugins have held a tick up long enough, a later tick starts it.
+    var late = started(keeper(dir.copy(), "kept-late", "", 5))
+    _ = told(mut late)
+    same_rows(called(mut late, "counter", 1), ["task out_of_fuel false"], "a stopped call in a tick that's held up")
+    let most = late.settings.hold_start_ns
+    late.settings.hold_start_ns = 0
+    assert(late.starts_due().is_empty() and not late.start_again(), "it's started in a tick that's held up")
+    late.settings.hold_start_ns = most
+    assert(late.start_again(), "a later tick starts it")
+    late.shutdown()
+
     var free = started(keeper(dir, "kept-free", "", 0))
     _ = told(mut free)
     same_rows(called(mut free, "counter", 1), ["task out_of_fuel false"], "the first stop where none disables it")
@@ -816,10 +845,12 @@ fn served(dir: String) {
     let home = join(dir.copy(), "served")
     let plugins = join(home.copy(), "plugins")
     copy_dir_all(join(dir, "plugins"), plugins.copy())!
-    let manifest = join(plugins.copy(), "fragile.toml")
-    let asks = read_text(manifest.copy())!!.replace("\"commands\", ", "\"commands\", \"hold_tick\", ")
-    assert(asks.contains("hold_tick"), "the manifest: {asks}")
-    write_text(manifest, asks)!
+    for id in ["fragile", "asker"] {
+        let manifest = join(plugins.copy(), "{id}.toml")
+        let text = read_text(manifest.copy())!!.replace("\"commands\", ", "\"commands\", \"hold_tick\", ")
+        assert(text.contains("hold_tick"), "the manifest: {text}")
+        write_text(manifest, text)!
+    }
     write_text(join(plugins, "capabilities.toml"), String(GRANTS).replace("tick-budget-ms = 100\nfault-limit = 1000", "tick-budget-ms = 100\nfault-limit = 3"))!
     var rig = served_with_data(home.copy(), trusted(), join(home, "world"), true)
     if let d = mut rig.server.driver.value { d.host.use_set_clock() }
@@ -856,6 +887,25 @@ fn served(dir: String) {
         rig.console("frag helper fine")
         expect(mut rig, mut trace, "a service after crash {crash}", ["worked fine", "answered 7", "command helper fine"])
     }
+    // A service stopped as its caller ran out of time had no fault, so the limit wouldn't end it: it's
+    // started again at once, but the next time not before some seconds have passed.
+    rig.console("frag asker burn")
+    rig.tick_n(2)
+    var stops = List<String>()
+    if let d = mut rig.server.driver.value { stops = told_of(mut d.host) }
+    assert(stops == ["failed -15", "command asker burn", "started again"], "a service stopped for its caller: {stops}")
+    rig.console("frag asker fine")
+    expect(mut rig, mut trace, "the service after it", ["worked fine", "answered 7", "command asker fine"])
+    types(mut rig, "asks given")
+    expect(mut rig, mut trace, "its command after it", ["given true"])
+    rig.console("frag asker burn")
+    rig.tick_n(2)
+    if let d = mut rig.server.driver.value { stops = told_of(mut d.host) }
+    assert(stops == ["failed -15", "command asker burn"], "the same again right away: {stops}")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugin_enabled("asker") and d.host.plugins[d.host.find("asker")!].waits_to_start(), "the service doesn't wait to be started")
+    }
+
     rig.console("frag here panic")
     rig.tick_n(2)
     var last = List<String>()
