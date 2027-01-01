@@ -1,0 +1,103 @@
+/// A native plugin's ordinary calls are lent the loader's own bindings, not a copy (CAL-2141). What
+/// a call does to them goes no further than it did with a copy: where it fails, panics or is stopped,
+/// neither the game mode it set nor the entity IDs it drew are there for the next call, and where it
+/// ends well, both are. The bindings themselves are back after each, and no call leaves another
+/// plugin's API version in them.
+module test.plugin_lent_calls
+
+import plugin.abi_v1.{ABI_MINOR, AbiHandle, CALL_KIND_TASK, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, SCOPE_REGION}
+import plugin.host.{EntityDraws, OnlinePlayer}
+import plugin.isolation.{Budget}
+import plugin.loader.{Notice, PluginHost}
+import server.counters.{IdBlock, Seeds}
+import server.regions.{Owners}
+import std.fs.{remove_dir_all, temp_dir}
+import test.support.plugin_fixture.{build_plugin, plugin_host}
+
+const CLERK: str = #"
+import calcite.{LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, RegionCtx, Vec3, World}
+
+@export_c("calcite_v1_on_load")
+fn load(token: u64) -> i32 {
+    _ = token
+    return 0
+}
+
+// Tells the player's game mode. All but 0 then set it to creative and spawn a pig, and 2 returns a
+// fault, 3 panics and 4 never ends.
+@export_c("calcite_v1_on_call")
+fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
+    _ = kind
+    _ = len
+    let ctx = RegionCtx { token: token }
+    let info = ctx.server_players()![0]
+    let player = Player { raw: info.player }
+    ctx.log(LOG_LEVEL_INFO, "mode {ctx.player_game_mode(player)!}")!
+    if target == 0 { return 0 }
+    ctx.player_set_game_mode(player, 1)!
+    assert(ctx.player_game_mode(player)! == 1)
+    _ = ctx.entity_spawn(World { raw: info.world }, ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("minecraft:pig"))!, Vec3 { x: 1.5, y: 64.0, z: 1.5 }, [])!
+    if target == 2 { return -3 }
+    if target == 3 { panic("dropped the file") }
+    var turns = 0u64
+    while target == 4 { turns = (turns + 3) % 1000003 }
+    return 0
+}
+"#
+
+// The ID the next entity gets.
+fn next_id(host: PluginHost) -> i32 {
+    var d = host.bindings.draws!
+    return d.ids.take()
+}
+
+// Calls `target`, and gives the mode it found and whether it was at fault.
+fn ask(host: mut PluginHost, target: u64) -> (String, bool) {
+    host.new_tick()
+    let clerk = host.find("clerk")!
+    _ = host.call(clerk, String("task"), SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, target, [])
+    var told = String()
+    var wrong = false
+    for n in host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => told = text.copy(),
+            Notice.Faulted(_) => wrong = true,
+            _ => {},
+        }
+    }
+    assert(host.bindings.region == 3 and host.bindings.worlds != none and host.bindings.owners != none, "call {target} kept the bindings")
+    assert(host.bindings.api_minor == ABI_MINOR and host.bindings.built_minor == ABI_MINOR, "call {target} left its API version")
+    return (told, wrong)
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    if not build_plugin(dir.copy(), "clerk", String(CLERK), "\"world_write\"", api: "1.100", interrupt: true) {
+        println("lent call checks skipped: no calx to build a plugin with")
+        remove_dir_all(dir)!
+        return
+    }
+    var host = plugin_host(dir.copy(), ["clerk"], fault_limit: 100)
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let info = PlayerInfo { player: AbiHandle.make(HANDLE_PLAYER, 1, 1).raw, world: world, x: 1.5, y: 64.0, z: 1.5 }
+    host.bindings.online = some(Shared([OnlinePlayer { region: 3, info: info, name: "Alex" }]))
+    host.bindings.worlds = some(Shared([(world, String("minecraft:overworld"))]))
+    host.bindings.owners = some(Shared(Owners.whole(3)))
+    host.bindings.region = 3
+    host.bindings.region_world = world
+    host.bindings.draws = some(EntityDraws { ids: IdBlock.alone(100), seeds: Seeds { base: some(77) }, now: 0, peaceful: false })
+    let first = next_id(host)
+    for target in [2u64, 3, 4, 2] {
+        let (told, wrong) = ask(mut host, target)
+        assert(told == "mode 0", "call {target} found {told}")
+        assert(wrong, "call {target} is at fault")
+        assert(next_id(host) == first, "call {target} kept the ID it drew")
+    }
+    let (told, wrong) = ask(mut host, 1)
+    assert(told == "mode 0" and not wrong, "the call that ends well found {told}, at fault {wrong}")
+    assert(next_id(host) == first + 1, "its pig has the ID it drew")
+    let (after, _) = ask(mut host, 0)
+    assert(after == "mode 1", "the call after it found {after}")
+    remove_dir_all(dir)!
+    println("ok")
+}
