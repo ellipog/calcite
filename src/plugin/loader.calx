@@ -567,6 +567,11 @@ pub enum Notice {
     /// A live reload of a plugin, by ID, didn't happen, and the version running, if any, runs on:
     /// that version, empty where none runs, and why.
     NotReloaded(String, String, Problem)
+    /// A plugin that keeps all it knows in its own memory was started again after a call of it was cut
+    /// short: its ID and the microseconds it took (CAL-3024).
+    StartedAgain(String, u64)
+    /// One that couldn't be, and so was disabled: its ID and why.
+    NotStartedAgain(String, Problem)
 }
 
 /// Work put off until the server is listening.
@@ -612,6 +617,10 @@ pub struct Plugin {
     /// Whether it loaded and hasn't been disabled.
     pub enabled: bool
     pub reload_epoch: u64 = 0
+    /// Whether it's started again from the beginning once a fault breaks its instance (D3057).
+    pub starts_again: bool = false
+    // When it last was.
+    started_again: Instant? = none
     /// The microseconds it took to get ready and to load.
     pub ready_micros: u64
     pub load_micros: u64
@@ -660,6 +669,10 @@ pub struct Plugin {
     // The cache entry its library came from, kept by `PruneCache`.
     cache_entry: String
 }
+
+// Where its owner has plugins never disabled, how many seconds pass between two fresh starts of one, or
+// one that's stopped each time would have the server do nothing else.
+const AGAIN_APART_SECONDS: f64 = 10.0
 
 // The calls a plugin granted `whole_world` has in the server scope (CAL-2839). Its providers,
 // services, loading and network calls keep the scopes any plugin's have.
@@ -1856,6 +1869,33 @@ impl TerrainOwner {
 }
 
 impl Plugin {
+    /// Whether a fault broke its instance and it waits to be started again. It's called no more until
+    /// then, as one with no time left in the tick is.
+    pub fn waits_to_start(self) -> bool {
+        if not self.starts_again or self.guard.disabled or self.guard.query { return false }
+        return if let Backend.Wasm(w, _) = self.backend { not w.healthy() } else { false }
+    }
+
+    // Itself as a version made ready, for starting it again.
+    fn ready_again(self) -> Readied {
+        return Readied {
+            id: self.manifest.id.copy(), manifest: some(self.manifest.copy()), artifact: some(self.artifact.copy()), assets: self.assets.copy(),
+            trusted: self.trusted, granted: self.granted, budgets: self.guard.budgets, faults: i32.wrap(i64.wrap(self.guard.fault_limit())),
+            mining_radius: self.mining_radius, foreign: true, cache_entry: self.cache_entry.copy(), again: true,
+        }
+    }
+
+    // Whether it can be started again while the server runs, as it loaded. One that keeps its state in
+    // its own memory has to be, and the others get a new instance instead. Not one that says it can't
+    // be reloaded, nor one that has to register what only a start takes.
+    fn may_start_again(self, settings: Settings) -> bool {
+        if not self.guard.budgets.keeps_state or not self.manifest.reloadable { return false }
+        // The input log has nothing for it, so a recording's goes on as its replay does.
+        if settings.terrain_inputs or settings.replays or settings.stay_broken { return false }
+        if self.worldgen or not self.pack_files.is_empty() { return false }
+        return if let Backend.Wasm(_, _) = self.backend { true } else { false }
+    }
+
     /// Whether it's a native library, which can do what the server can.
     pub fn is_native(self) -> bool {
         if let Backend.Native(_) = self.backend { return true }
@@ -4505,6 +4545,8 @@ pub struct PluginHost {
     pause_holds: Map<usize, u32> = Map<usize, u32>()
     // The names of the compiled code this run's plugins came from, kept by `PruneCache`.
     code_used: Set<String> = Set<String>()
+    // Whether the plugin `swap_in` puts in place is the one running, started again.
+    starting_again: bool = false
     /// The locks of the packs `find_packs` made, held until the server stops, so that no other process
     /// clears a pack this one reads.
     pub made_packs: List<Held> = []
@@ -5467,6 +5509,7 @@ impl PluginHost {
             }
             self.posts.extend(out.effects.value.posts)
             p.enabled = true
+            p.starts_again = p.may_start_again(self.settings)
             self.brew_policy_epoch += 1
             let total = p.ready_micros + p.load_micros
             if runtime == "native" and not c.trusted and prebuilt_native(c.artifact) {
@@ -11359,6 +11402,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             }
         }
     }
+    if p.waits_to_start() { return Outcome { status: none, fault: none, micros: 0 } }
     let status_faults = entry == Entry.Call and statuses_fault
     let service_clock = call_clock(bindings)
     // A service's own time leaves out every service it calls; any other call's, only those that
@@ -11704,6 +11748,8 @@ struct Readied {
     // A loose library without a manifest, which says its version itself once it's mapped, at the
     // barrier, so its constructors run on the tick as every mapping's do (CAL-1980).
     asks_version: bool = false
+    // Whether it's the version running, started again after a call of it was cut short.
+    again: bool = false
     // Whether its copy is mapped, by that version check, and counted toward the limit.
     mapped: bool = false
     foreign: bool = false
@@ -12027,6 +12073,12 @@ impl PluginHost {
         return self.finish_reloads_with(mut registries)
     }
 
+    /// `start_again_with` where no registry can change.
+    pub fn start_again(mut self) -> bool {
+        var registries = RefuseRegistryReload {}
+        return self.start_again_with(mut registries)
+    }
+
     pub fn finish_reloads_with<R: ReloadRegistries>(mut self, registries: mut R) -> bool {
         let readied = self.take_readied() else return false
         return self.swap_all(readied, mut registries)
@@ -12060,6 +12112,52 @@ impl PluginHost {
             if not self.unload_prepared { self.publish_changes(true) }
         }
         return swapped
+    }
+
+    /// The plugins `start_again_with` would now start again, by their place, so the server can close
+    /// their menus first.
+    pub fn starts_due(self) -> List<u32> {
+        var out = List<u32>()
+        if self.unload_prepared { return out }
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled or not p.waits_to_start() { continue }
+            if p.guard.fault_limit() == 0 {
+                if let last = p.started_again {
+                    if unsafe { Instant.now() }.secs_since(last) < AGAIN_APART_SECONDS { continue }
+                }
+            }
+            out.push(u32.wrap(i))
+        }
+        return out
+    }
+
+    /// At the barrier: starts each plugin that waits for it again, from the code it's running, as a
+    /// live reload puts a new version in place, but with no `on_unload`, as the instance it would run
+    /// in is broken. One that can't be started is disabled. Whether any was started.
+    pub fn start_again_with<R: ReloadRegistries>(mut self, registries: mut R) -> bool {
+        var started = false
+        for place in self.starts_due() {
+            // Files being written for the plugins hold up a reload too, until they're done.
+            if let s = self.services {
+                if s.value.holds_io() { return started }
+            }
+            let i = usize(place)
+            let code = if let Backend.Wasm(w, _) = self.plugins[i].backend { some(w.module_again()) } else { none }
+            let r = self.plugins[i].ready_again()
+            if not self.unload_prepared { self.publish_changes(true) }
+            self.starting_again = true
+            if self.swap_in(r, code, [], mut registries) {
+                started = true
+            } else if self.plugins[i].enabled {
+                self.plugins[i].guard.disable()
+                let claims = self.worldgen_claim_count()
+                self.disable_plugin(i)
+                self.resolve_after_disables(claims)
+            }
+            self.starting_again = false
+            if not self.unload_prepared { self.publish_changes(true) }
+        }
+        return started
     }
 
     // Maps the copy of `r`'s loose library to read the version it says, where it asks and could
@@ -12190,11 +12288,12 @@ impl PluginHost {
         if self.call_clock.is_set() { guard.keep_call_times(self.plugins[i].guard) }
         if self.clocks != none or self.settings.terrain_inputs { guard.input_time(self.tick_ns) }
         guard.connection_heap_limit = self.connection_heaps
+        if r.again { guard.keep_faults(self.plugins[i].guard) }
 
         // The old version's region writes land, it unloads, and what the host keeps of it is set
         // aside.
         if let s = mut self.services { s.value.commit_writes() }
-        self.unload_for_reload(i)
+        if r.again { self.tell_untold(i) } else { self.unload_for_reload(i) }
         let aside = match mut self.services {
             some(s) => s.value.set_aside(id.copy()),
             none => none,
@@ -12341,7 +12440,12 @@ impl PluginHost {
             self.bindings.brain_edits = brain_edits
             self.bindings.path_edits = path_edits
             if let s = mut self.services { s.value.put_back(id.copy(), held) }
-            self.notices.push(Notice.NotReloaded(id.copy(), from, why))
+            if r.again {
+                self.plugins[i].guard.disable()
+                self.notices.push(Notice.NotStartedAgain(id.copy(), why))
+            } else {
+                self.notices.push(Notice.NotReloaded(id.copy(), from, why))
+            }
             if self.plugins[i].guard.disabled {
                 let claims = self.worldgen_claim_count()
                 self.disable_plugin(i)
@@ -12363,6 +12467,8 @@ impl PluginHost {
         self.brew_policy_epoch += 1
         if self.bindings.auth_owner == some(u32.wrap(i)) { self.auth_revision += 1 }
         fresh.enabled = true
+        fresh.starts_again = fresh.may_start_again(self.settings)
+        if r.again { fresh.started_again = some(unsafe { Instant.now() }) }
         let to = "{fresh.manifest.version}"
         let was_mob = old.mob_ai
         let was_combat = old.combat
@@ -12484,7 +12590,7 @@ impl PluginHost {
         if was_loot or is_loot { self.resolve_loot() }
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         if r.bad_mining_radius { self.notices.push(Notice.BadMiningRadius(id.copy())) }
-        self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
+        self.notices.push(if r.again { Notice.StartedAgain(id.copy(), took) } else { Notice.Reloaded(id.copy(), from.copy(), to, runtime, took) })
         // A later plugin in the batch can change a recipe or the defaults of
         // the item it makes. Even global readers need the final stream.
         if self.plugins[i].whole() or (checking.append_reload and self.plugins[i].granted & (1u64 << CAP_MODDED_CLIENTS) != 0) {
@@ -12683,7 +12789,7 @@ impl PluginHost {
 
     // Says a live reload of `id` didn't happen, `from` running on, and why: false.
     fn not_reloaded(mut self, id: String, from: String, why: Problem) -> bool {
-        self.notices.push(Notice.NotReloaded(id.copy(), from.copy(), why.copy()))
+        self.notices.push(if self.starting_again { Notice.NotStartedAgain(id.copy(), why.copy()) } else { Notice.NotReloaded(id.copy(), from.copy(), why.copy()) })
         return false
     }
 }
