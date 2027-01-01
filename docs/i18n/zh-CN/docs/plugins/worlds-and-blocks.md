@@ -52,6 +52,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`、`WORLD_OPEN_STATE_READY` 或 `WORLD_OPEN_STATE_FAILED`，以上一个游戏刻边界时的状态为准。失败原因记录在服务器日志中。尚未就绪的世界无法按名称查找。 | 句柄不是这类句柄，或世界已不存在时返回 `stale_handle`。 |
 | `world_unload(world, save)` | 保存并卸载插件创建的世界。`save` 必须为 true。完成之前返回 `pending`：请在之后的游戏刻再次调用。 | 世界中有玩家，或仍在加载或保存区块时返回 `conflict`。不会移动任何人，因此请先将玩家传送出去，再重新调用。`save` 为 false 时返回 `bad_argument`。世界属于其他插件时返回 `denied`。无法保存时返回 `io_error`。 |
 | `world_snapshot(world)` | 保存并卸载世界，然后保留它的一份副本，取代上一份。 | 与 `world_unload` 相同，另见下文。 |
+| `world_regenerate(world)` | 先替换快照，再用相同设置重新生成无人的世界。按 `world_snapshot` 的方式轮询。 | 与 `world_snapshot` 相同。如果存在另一份救援日志，则返回 `conflict`。如果保存新快照后重置失败，新快照仍会保留。 |
 | `world_rollback(world)` | 卸载世界并恢复快照。 | 同上。 |
 | `world_delete(world)` | 卸载世界，并删除它及其快照。模板会保留。 | 同上。 |
 | `world_open(name, settings)` | 在调用等待期间打开任意命名空间中的世界，不存在时会创建它。句柄立即可用。 | 世界已经打开或正在打开时为 `conflict`。`bad_argument` 与 `world_create` 相同。无法创建或读取时为 `io_error`。在加载期间、服务调用中，以及正在对世界做其他工作时（例如方块自行变化的事件中）为 `wrong_phase`。在原生插件中，以及录制或回放输入时为 `unsupported`。 |
@@ -73,6 +74,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `structures` | 可选。`0b` 禁用结构生成，`1b` 启用结构生成。 |
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
+| `snapshot` | 需要 API 1.188。旧版主机会忽略此字段。 将没有绑定提供程序的快照复制到同一命名空间中设置相同的新 Anvil 世界。 `snapshot:"vault:arena"` |
 | `seamless` | 可选。设为字节 1 时，只要两个世界的维度类型相同，玩家进出就不会出现加载画面：客户端不会得知这是另一个世界，只会收到不同的区块和实体。它不会随世界保存，因此每次都要给出。尚不支持它的服务器会忽略它，玩家会看到加载画面。 |
 
 使用 `like` 时请省略 `flat`、`biome` 和 `structures`。否则，每次打开世界时请使用相同的值。

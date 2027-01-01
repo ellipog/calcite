@@ -3364,7 +3364,8 @@ typedef struct CalciteHostV1 {
     int32_t (*world_feature_preview)(void* host, uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
     int32_t (*player_send_to)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
     int32_t (*world_template_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-    void* reserved_618[883];
+    int32_t (*world_regenerate)(void* host, uint64_t ctx, uint64_t world);
+    void* reserved_619[882];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -6698,6 +6699,11 @@ CALCITE_V1_IMPORT("player_send_to") int32_t calcite_v1_player_send_to(uint64_t c
  * for files this tick. (ID 617)
  */
 CALCITE_V1_IMPORT("world_template_list") int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Saves and unloads an empty managed Anvil world, replaces its snapshot with that save, then
+ * resets the world with the same generation settings. Poll as for `world_snapshot`. Reopen by
+ * name. Use `world_rollback` to restore the previous terrain. (ID 618)
+ */
+CALCITE_V1_IMPORT("world_regenerate") int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 1501)

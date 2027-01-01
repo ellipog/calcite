@@ -994,6 +994,24 @@ int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t ou
 
 Ergebnis: `str`. Die Zeilen, leer, wenn es keine gibt.
 
+## world_regenerate
+
+Ersetzt vor der Neuerzeugung der leeren Welt den Schnappschuss. Einstellungen bleiben gleich. Wie bei `world_snapshot` abfragen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.188 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die dynamische Anvil-Welt des Plugins. |
+
+Gibt bei Erfolg 0 zurück.
+
 ## world_look
 
 Liest einen Teil einer geladenen Welt, einschließlich dessen, was dieser Aufruf und die davor an ihr geändert haben. `time` hat `clock`, die Uhr, nach der sie geht, falls sie eine hat, `time`, deren Ticks oder 0 ohne eine, `paused`, wenn sie steht, `rate`, wie schnell sie läuft, `game_time`, `fixed`, wenn der Tag stillsteht, `bright`, wenn der Himmel so hell ist, dass niemand schlafen kann, und `burns`, wenn die Sonne Monster in Brand setzt. `weather` hat `raining`, `thundering` und wie viele Ticks das klare Wetter (`clear`), der Regen (`rain`) und das Gewitter (`thunder`) noch dauern. `rules` hat die Spielregeln des Servers, eine Ja-Nein-Regel als Byte. `settings` hat `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, 1, wenn Bauwerke erzeugt werden, `weather`, 1, wenn es regnen kann, sowie `made` und `without`, wie `world_open` sie erhalten hat, oder 0. `spawning` hat `monsters` und `animals`, 1, wenn sie von selbst spawnen, und `limits` und `every`, wie viele es je Spieler geben kann und alle wie viele Ticks weitere kommen, der Reihe nach für `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` und `water_ambient`. `ticks` hat die Tick-`rate` des Servers, ob er `frozen` oder `sprinting` ist, wie viele `steps` und wie viel eines `sprint` noch ausstehen, wie lange die letzten Ticks gedauert haben, `times`, und ihren Durchschnitt `average`, in Nanosekunden. `raids` hat `raids`, jeweils mit der Nummer `raid`, `started`, dem `status`, also `ongoing`, `victory`, `loss` oder `stopped`, `ticks`, `omen`, wie viele der `waves` gekommen sind (`spawned`), `pos`, den UUIDs der `heroes`, den Handles der `raiders` und deren `health` zusammen. `battle` hat in einer Welt mit Drachenkampf `killed`, `previously_killed`, die UUID des `dragon`, wo das Ausgangsportal `portal` ist, die `stage` seiner Rückkehr, 0 bis 4, wie viele `gateways` noch kommen, und die UUIDs der `crystals`, die ihn zurückbringen. Beide haben eine `bar`, die Bossleiste auf den Bildschirmen der Spieler: `title`, `color` und `style`, je eine Zahl, `flags`, 1 zum Verdunkeln des Himmels, 2 für Musik und 4 für Nebel, zusammengezählt, `visible`, `progress` und die UUIDs der `players`, die sie sehen. `border` hat `damage` für jeden Block jenseits von `buffer`, `warning_distance` und `warning_time` in Ticks. `spawn` hat `pos`, `yaw` und `pitch` oder nur `height`, das Y, auf das ihr Generator ihn legen würde, wenn die Welt keinen bekommen hat. `spawn` sagt mit `first` auch, ob Spieler zuerst in diese Welt kommen. `generator` hat `stem`, `type` und `generator` der Welt, wie eine Dimension in einem Datenpaket sie hat, `seed`, `structures` und `server`, 1 für eine Welt, die der Server von selbst erstellt. `chunks` hat die geladenen Chunks (`loaded`) und die dauerhaft geladenen (`forced`), gepackt als `x & 0xFFFFFFFF | z << 32`. Liefert `bad_argument` für einen anderen Teil.
