@@ -149,7 +149,7 @@ import server.terrain_loan.{BlockChange, TerrainLoan}
 import server.threads.{MAX_IO_WORKERS_BULK}
 import world.rails.{CartLoot, CartOutput, detector_read}
 import world.analog_output.{container_id_matches, container_signal_of, slots_signal}
-import world.sources.{arrow_press, arrows_press, button_bounds, plate_entered, rail_entered, rod_struck, sculk_activate, tripwire_entered}
+import world.sources.{arrow_press, arrows_press, button_bounds, hook_placed, plate_entered, rail_entered, rod_struck, sculk_activate, tripwire_entered}
 import world.implicit_components.{data_loads, with_item_components}
 import world.block_entity_updates.{block_entity_class, block_entity_ids, block_entity_infos, block_entity_map, filter_update_fields, in_spawnable_bounds, is_dummy, ordered_block_entity_map, kept_packed, kind_of, load_static, made_block_entity, place_of, pos_from_tag, put_all_waiting, saved_block_entities, saved_block_entities_in, sends_update_packet, slots_dropped, update_tag, with_hit_direction}
 import world.block_entity_ticks.{HeartState, EMERGENCY, empty_hive, BEEHIVE_TICKER, CATALYST_TICKER, CRAFTER_TICKER, VIBRATION_TICKER, POTENT_SULFUR_TICKER, COOKING_TICKER, COOLING_TICKER, CREAKING_HEART_TICKER, BELL_TICKER, CONDUIT_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BREWING_TICKER, FURNACE_TICKER, HOPPER_TICKER, GATEWAY_COOLDOWN, NO_TICKER, PISTON_TICKER, add_occupant, playing_song, song_changed_with_notice, stop_song, stop_song_with_notice, tick_block_entity, ticker_of}
@@ -184,11 +184,12 @@ import world.random_sequences.{SequenceRandom}
 import world.containers.{Opening, Part, chest_connected_pos, chest_parts, chest_parts_where, items_at, shulker_event, slots_of, start_open, stop_open}
 import world.container_loot.{removed_loot, unpack_loot, vehicle_loot}
 import world.copper.{first as copper_first, previous as copper_previous, waxed, waxed_state, weathers}
-import world.block_updates.{crafter_craft, crafter_front, crafter_throws}
+import world.block_updates.{command_block_placed, comparator_turns_on, crafter_craft, crafter_front, crafter_throws, diode_input}
 import world.block_updates.{tick_cause, after_removal, after_removal_with_notice, blank, command_block_automatic, dripleaf_entered, falling_free, fire_state, note_block_event, on_neighbour_changed, on_place, shape_order, tick_block, update_order}
-import world.pistons.{PistonPlan, moving_pieces, piston_whole, tick_moving, trigger_event}
+import world.golem_building.{check_wither_spawn}
+import world.pistons.{PistonPlan, check_if_extend, moving_pieces, piston_whole, tick_moving, trigger_event}
 import world.block_sounds.{default_place_sound}
-import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced}
+import world.placing.{PlaceFacts, Placement as BlockPlacement, can_be_replaced, component_of, placement_state, second_half, state_from_stack}
 import world.speleothem.{DripShapes}
 import world.bone_meal.{Meal, grow_crop, grow_water_plant}
 import world.level_writer.{LevelWriter, UPDATE_CLIENTS, UPDATE_KNOWN_SHAPE, UPDATE_LIMIT, UPDATE_MOVE_BY_PISTON, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SKIP_ON_PLACE, UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE}
@@ -237,8 +238,8 @@ import worldgen.references.{ChunkBitset, StartsCame}
 import worldgen.region.{BlockEntity, Placing, RegionChunk, Tick, even_layers, light_value as region_light_value}
 import worldgen.pieces.{LateStarts, StartPatch, with_late_pieces}
 import worldgen.scheduler.{Generator, Saved, WholeChunk}
-import worldgen.shapes.{Shape, edge_faces, is_in_playlist_mode, update_from_neighbours, update_shape}
-import worldgen.survive.{Env, can_survive, collision_full_at, facing_of}
+import worldgen.shapes.{Shape, edge_faces, is_in_playlist_mode, mossy_topper, update_from_neighbours, update_shape}
+import worldgen.survive.{Env, can_survive, collision_full_at, facing_of, scaffolding_distance}
 import worldgen.temperature.{Temperatures}
 import worldgen.template.{Bounds, EntityInfo, Template, TemplateAsk, empty_template, template_file_parts, template_from, template_of, tree_report}
 import worldgen.terrain.{Filled}
@@ -5764,9 +5765,10 @@ pub struct Level {
     /// What the brush's and TNT's dispenser behaviors last said of how they did, the server's,
     /// lent the level as it ticks (CAL-1087).
     pub dispense_said: DispenseSuccess = DispenseSuccess()
-    /// What placing reads of blocks and items, the network's, lent the level as it ticks, for a
-    /// dispensed shulker box (CAL-1087).
+    /// The network's placement tables, lent to the level for dispensed block items (CAL-1087).
     pub place_facts: PlaceFacts? = none
+    /// The game rule used to initialize a new command block's TrackOutput.
+    pub send_command_feedback: bool = true
     transformers: Transformers? = none
     /// The game rule `spread_vines`, which vines' random ticks ask (CAL-380).
     pub spread_vines: bool = true
@@ -43187,6 +43189,186 @@ impl Level {
     }
 }
 
+/// Only a player receives a message when scaffolding reaches the build limit.
+pub enum ScaffoldTarget {
+    At(BlockPlacement),
+    Blocked,
+    AboveLimit,
+}
+
+impl Level {
+    /// `ScaffoldingBlockItem.updatePlacementContext` (CAL-444). A new scaffold needs
+    /// support. From existing scaffolding, follow the clicked direction up or
+    /// across to the first replaceable block, at most seven blocks horizontally.
+    pub fn scaffolding_context(mut self, e: Env, p: PlaceFacts, block: u32, c: BlockPlacement) -> ScaffoldTarget {
+        let Env { facts: f, .. } = e
+        let here = self.state_or_report(f, c.x, c.y, c.z) ?? f.ids.air_state
+        if not f.is(here, block) {
+            let distance = match scaffolding_distance(f, self, c.x, c.y, c.z) {
+                ok(n) => n,
+                err(thrown) => {
+                    self.unimplemented(thrown.message)
+                    7
+                },
+            }
+            return if distance == 7 { ScaffoldTarget.Blocked } else { ScaffoldTarget.At(c.copy()) }
+        }
+        let dir = if c.sneaking { if c.inside { opposite(c.face) } else { c.face } } else if c.face == UP { c.horizontal_direction() } else { UP }
+        let min_y = self.min_y()
+        var across = 0
+        var (x, y, z) = (c.x + step_x(dir), c.y + step_y(dir), c.z + step_z(dir))
+        while across < 7 {
+            if y < min_y or y > c.max_y or x < -30000000 or z < -30000000 or x >= 30000000 or z >= 30000000 {
+                return if y > c.max_y { ScaffoldTarget.AboveLimit } else { ScaffoldTarget.Blocked }
+            }
+            let there = self.state_or_report(f, x, y, z) ?? f.ids.air_state
+            if not f.is(there, block) {
+                if not self.scaffold_replaces(e, p, there, c) {
+                    return ScaffoldTarget.Blocked
+                }
+                var moved = c.copy()
+                moved.x = x
+                moved.y = y
+                moved.z = z
+                moved.clicked_x = x
+                moved.clicked_y = y
+                moved.clicked_z = z
+                moved.face = dir
+                moved.at_x = f64(x) + 0.5 + f64(step_x(dir)) * 0.5
+                moved.at_y = f64(y) + 0.5 + f64(step_y(dir)) * 0.5
+                moved.at_z = f64(z) + 0.5 + f64(step_z(dir)) * 0.5
+                moved.inside = false
+                moved.replace_clicked = true
+                // The new context asks again whether the block it goes in can be replaced, in
+                // itself, `replaceClicked`; a vine of all five faces can't, so it goes in the block
+                // past it, `getClickedPos`, which nothing asks of after (CAL-1339).
+                if not self.scaffold_replaces(e, p, there, moved) {
+                    moved.replace_clicked = false
+                    moved.x = x + step_x(dir)
+                    moved.y = y + step_y(dir)
+                    moved.z = z + step_z(dir)
+                }
+                return ScaffoldTarget.At(moved)
+            }
+            x += step_x(dir)
+            y += step_y(dir)
+            z += step_z(dir)
+            if step_y(dir) == 0 {
+                across += 1
+            }
+        }
+        return ScaffoldTarget.Blocked
+    }
+
+    fn scaffold_replaces(mut self, e: Env, p: PlaceFacts, state: u32, c: BlockPlacement) -> bool {
+        return match can_be_replaced(e, p, self, state, c) {
+            ok(replaced) => replaced,
+            err(thrown) => {
+                self.unimplemented(thrown.message)
+                true
+            },
+        }
+    }
+
+    /// The player-independent part of `Block.setPlacedBy`. The item has already
+    /// set its block state and block entity data. A failed hook cannot undo the
+    /// placement or let a dispenser try the same item again.
+    pub fn placed_by(mut self, f: Facts, kind: String, state: u32, c: BlockPlacement) {
+        if kind == "Block" or kind == "PitcherCropBlock" {
+            return
+        }
+        match self.placed_by_as(f, kind, state, c) {
+            ok => {},
+            err(thrown) => self.unimplemented(thrown.message),
+        }
+    }
+
+    fn placed_by_as(mut self, f: Facts, kind: String, state: u32, c: BlockPlacement) ! Thrown {
+        let block = f.block(state)
+        let (x, y, z) = (c.x, c.y, c.z)
+        if let (ox, oy, oz, other) = try second_half(f, self, kind, state, x, y, z) {
+            _ = self.set_block_limited(ox, oy, oz, other, 3, UPDATE_LIMIT)
+            return
+        }
+        if kind == "PistonBaseBlock" {
+            try check_if_extend(f, mut self, state, x, y, z)
+            return
+        }
+        if kind == "CrafterBlock" {
+            if f.get_bool(state, "triggered") {
+                self.schedule_block(block, x, y, z, 4, 0)
+            }
+            return
+        }
+        if kind == "DiodeBlock" {
+            // `setPlacedBy`: its tick 1 on where it should turn on, `shouldTurnOn`, a
+            // comparator's its own, a repeater's `getInputSignal`, with the wire behind it
+            // as `Blocks.REDSTONE_WIRE` is (CAL-1154).
+            if f.is_a(block, "ComparatorBlock") {
+                if try comparator_turns_on(f, mut self, state, x, y, z) {
+                    self.schedule_block(block, x, y, z, 1, 0)
+                }
+                return
+            }
+            if try diode_input(f, self, state, x, y, z) > 0 {
+                self.schedule_block(block, x, y, z, 1, 0)
+            }
+            return
+        }
+        if kind == "TripWireHookBlock" {
+            // `TripWireHookBlock.setPlacedBy` (CAL-465): its line worked out, `calculateState`.
+            try hook_placed(f, mut self, state, x, y, z)
+            return
+        }
+        if kind == "JukeboxBlock" {
+            // `JukeboxBlock.setPlacedBy` (CAL-465): one placed from an item whose block entity
+            // data holds a record has one, flags 2.
+            if let Tag.Compound(m) = component_of(c.held, "minecraft:block_entity_data") ?? Tag.End {
+                if m.contains("RecordItem") {
+                    _ = self.set_block_limited(x, y, z, try f.with_bool(state, "has_record", true), 2, UPDATE_LIMIT)
+                }
+            }
+            return
+        }
+        if kind == "MossyCarpetBlock" {
+            // `MossyCarpetBlock.setPlacedBy` (CAL-465): a topper above, each side kept on a coin
+            // from the level's random, `createTopperWithSideChance`, set with flags 3.
+            let topper = try mossy_topper(f, mut self, block, x, y, z)
+            if not f.is_air(topper) {
+                _ = self.set_block_limited(x, y + 1, z, topper, 3, UPDATE_LIMIT)
+            }
+            return
+        }
+        if kind == "DriedGhastBlock" {
+            let sound = if f.get_bool(state, "waterlogged") { "block.dried_ghast.place_in_water" } else { "block.dried_ghast.place" }
+            self.play_sound(x, y, z, String(sound), 1.0f32, 1.0f32)
+            return
+        }
+        if kind == "SignBlock" or kind == "StructureBlock" {
+            // Its editor opened for the player who placed it, which `place_block_item` does
+            // (CAL-443); a structure block's author theirs, which it sets too (CAL-503).
+            return
+        }
+        if kind == "CommandBlock" {
+            // `CommandBlock.setPlacedBy` (CAL-530): its output tracked as the rule says and a
+            // chain's always active, where the item has no block entity data; then powered.
+            let own_data = component_of(c.held, "minecraft:block_entity_data") != none
+            let track = self.send_command_feedback
+            if self.block_entity_tag(x, y, z) != none {
+                try command_block_placed(f, mut self, state, x, y, z, own_data, track)
+            }
+            return
+        }
+        if kind == "WitherSkullBlock" or kind == "WitherWallSkullBlock" {
+            // `WitherSkullBlock.setPlacedBy`, `checkSpawn` (CAL-401).
+            let min_y = self.min_y()
+            try check_wither_spawn(f, mut self, x, y, z, min_y)
+            return
+        }
+        self.unimplemented("What placing {f.codec.blocks.name(block)} sets up, `{kind}.setPlacedBy`")
+    }
+}
+
 impl BlockLevel for Level {
     type NoticeLevel = Level
 
@@ -44038,14 +44220,70 @@ impl BlockLevel for Level {
         self.dispense_said = s
     }
 
-    fn placing_replaces(self, e: Env, x: i32, y: i32, z: i32, face: i32, block: u32, stack: Tag) -> bool ! Thrown {
+    fn place_dispensed(mut self, e: Env, tx: i32, ty: i32, tz: i32, front: i32, face: i32, id: String, stack: Tag) -> (i32, i32, i32, u32)? ! Thrown {
         let Env { facts: f, .. } = e
-        let state = try self.state(f, x, y, z)
-        let p = self.place_facts.copy() else return f.replaceable(state)
-        // `new BlockHitResult(Vec3.atBottomCenterOf(pos), clickedFace, pos, false)`, no one
-        // placing it.
-        let c = BlockPlacement { x: x, y: y, z: z, clicked_x: x, clicked_y: y, clicked_z: z, face: face, at_x: f64(x) + 0.5, at_y: f64(y), at_z: f64(z) + 0.5, inside: false, item: p.item_of(block), held: some(stack.copy()) }
-        return try can_be_replaced(e, p, self, state, c)
+        // The item need not share its block's name, as with wheat seeds.
+        // A standalone level may have only block names for vanilla shulker boxes.
+        let p = self.place_facts.copy() ?? PlaceFacts.build(none, some(f.copy()))
+        let item = if let items = self.shared_items {
+            items.value.builtin_id("item", id) ?? -1
+        } else if let loot = self.loot {
+            loot.value.items.builtin_id("item", id) ?? -1
+        } else {
+            let block = f.block_named(id) else return none
+            p.item_of(block)
+        }
+        let block = p.block_of(item) else return none
+        var c = BlockPlacement.dispensed(tx, ty, tz, face, front, item, stack.copy())
+        c.max_y = self.top_y()
+        c.border_min_x = self.place.border_min_x
+        c.border_min_z = self.place.border_min_z
+        c.border_max_x = self.place.border_max_x
+        c.border_max_z = self.place.border_max_z
+        if not try can_be_replaced(e, p, self, try self.state(f, tx, ty, tz), c) { return none }
+        let kind = p.kind_of(item)
+        let scaffolding = kind == "ScaffoldingBlockItem"
+        if scaffolding {
+            let ScaffoldTarget.At(moved) = self.scaffolding_context(e, p, block, c) else return none
+            c = moved
+        }
+        let (x, y, z) = (c.x, c.y, c.z)
+
+        var missing = List<String>()
+        let found = try placement_state(e, p, mut self, block, c, mut missing)
+        for m in missing { self.unimplemented(m) }
+        let state = found else return none
+        // Scaffolding checks support when finding its target and has no placement collision.
+        if not scaffolding {
+            if p.wall_of(item) == none and not try can_survive(e, self, state, x, y, z) { return none }
+            if not f.collision_empty(state) and self.place.building_blocked(f64(x), f64(y), f64(z), f64(x + 1), f64(y + 1), f64(z + 1)) { return none }
+        }
+        if self.loot_rules != none and f.is_a(f.block(state), "ChestBlock") {
+            if let (ox, oy, oz) = try chest_connected_pos(f, state, x, y, z) {
+                if self.loot_owner(f, ox, oy, oz) != none { return none }
+            }
+        }
+
+        // A double-height item clears its upper space only after both fit.
+        if kind == "DoubleHighBlockItem" {
+            let above = try self.state(f, x, y + 1, z)
+            let left = if f.is_water(above) { f.default_state(f.ids.water) } else { f.ids.air_state }
+            _ = self.set_block_limited(x, y + 1, z, left, 27, UPDATE_LIMIT)
+        }
+        if not self.set_block_limited(x, y, z, state, 11, UPDATE_LIMIT) { return none }
+        let live = try self.state(f, x, y, z)
+        if not f.is(live, f.block(state)) { return some((x, y, z, live)) }
+        let placed = state_from_stack(f, live, stack)
+        if placed != live { _ = self.set_block_limited(x, y, z, placed, 2, UPDATE_LIMIT) }
+        if f.has_block_entity(placed) {
+            let items = self.shared_items.copy()
+            match self.take_item_components(x, y, z, stack, items, false) {
+                ok => {},
+                err(what) => fail Thrown { exception: "Unimplemented", message: "A dispensed block's block entity from its item's components: {what}" },
+            }
+        }
+        self.placed_by(f, p.placed_by_class(f.block(placed)), placed, c)
+        return some((x, y, z, placed))
     }
 
     fn vines_spread(self) -> bool {
@@ -45272,10 +45510,6 @@ impl BlockLevel for Level {
         return self.place.entities_touching(min_x, min_y, min_z, max_x, max_y, max_z, living)
     }
 
-    fn building_blocked(self, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> bool {
-        return self.place.building_blocked(min_x, min_y, min_z, max_x, max_y, max_z)
-    }
-
     fn arrows_touching(self, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> bool {
         return self.place.arrows_touching(min_x, min_y, min_z, max_x, max_y, max_z)
     }
@@ -46110,11 +46344,6 @@ impl BlockLevel for Level {
             }
         }
         return false
-    }
-
-    fn place_components(mut self, x: i32, y: i32, z: i32, stack: own Tag) ! String {
-        let items = self.shared_items.copy()
-        try self.take_item_components(x, y, z, stack, items, false)
     }
 
     fn sign_editor(self, x: i32, y: i32, z: i32) -> (i64, i64)? {
