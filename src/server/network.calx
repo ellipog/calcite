@@ -6247,6 +6247,10 @@ struct Player {
     // How fast they've thrown stacks out of the creative inventory lately, `dropSpamThrottler`,
     // `TickThrottler(20, 1480)` (CAL-496).
     drop_spam: Throttler = Throttler { step: 20, threshold: 1480 }
+    // The inventory menu's slots to send again, with the shortened stack the client has in each, and the
+    // first tick the next one may go in.
+    refused: List<(usize, Tag?)> = List<(usize, Tag?)>()
+    refused_next: i64 = 0
     // The request for suggestions waiting, by its ID, and whether the budget of one a tick is
     // left, as `ServerCommandSuggestionsProvider` keeps them (CAL-165).
     suggest_request: (i32, String)? = none
@@ -11999,13 +12003,14 @@ fn varint_byte_len(v: i32) -> usize {
 
 // A creative slot's stack as it's read: nothing to read it by, a component whose stream Calcite
 // doesn't read yet, why it doesn't read, a custom item shown as its base that can't be made in
-// creative, as the client sent it (CAL-2079), or the stack and whether its count is no more than
-// its item stacks to.
+// creative, as the client sent it (CAL-2079), a shortened stack that isn't made whole (D3039), or
+// the stack and whether its count is no more than its item stacks to.
 enum CreativeStack {
     Unready
     Unread(String)
     Fault(String)
     Kept(Tag?)
+    Short(Tag)
     Read(Tag?, bool)
 }
 
@@ -14675,6 +14680,8 @@ pub const AUTOSAVE_TICKS: i32 = 6000
 // How often the rescue journal's batches hold each player's statistics and advancements, in ticks:
 // every 30 seconds (CAL-1039). Spread across batches via `journal_progress_share` (CAL-1761).
 const JOURNAL_PROGRESS_TICKS: i32 = 600
+// How many ticks are between two slots sent again for a shortened stack that wasn't made whole.
+const REFUSED_TICKS: i64 = 10
 
 // How long the rescue journal copies changed chunks in one tick (CAL-1761, D2604): 2 ms in the tick
 // a batch is due, 2 ms more in each tick it's overdue, and never more than 10 ms, a fifth of a
@@ -55731,6 +55738,18 @@ impl Network {
         }
     }
 
+    // Sends the client a slot again that it put a shortened stack in which wasn't made whole: one every
+    // `REFUSED_TICKS`, as what's there may be large, and a client can ask for it with a few bytes (D3056).
+    // It waits while they have a plugin's menu open, which their cursor belongs to.
+    fn send_refused(mut self, con: mut Connection) {
+        if con.player.refused.is_empty() or i64(self.ticks) < con.player.refused_next { return }
+        if let open = con.player.container { if open.virtual_slots != none { return } }
+        let (n, stack) = con.player.refused.remove(0)
+        con.player.refused_next = i64(self.ticks) + REFUSED_TICKS
+        con.player.menu.set_remote(n, stack)
+        self.broadcast_inventory(mut con)
+    }
+
     // `initInventoryMenu`: the inventory menu's listener added, whose `broadcastChanges`, before
     // there's anything to send the client by, tells it of each slot as a new menu's, setting off
     // `inventory_changed` for each stack in the inventory (CAL-164); then all of it sent,
@@ -65394,7 +65413,7 @@ impl Network {
                         if short and back == none {
                             self.items = some(items)
                             self.streams = some(streams)
-                            return CreativeStack.Kept(some(s.copy()))
+                            return CreativeStack.Short(s.copy())
                         }
                         whole = back
                     }
@@ -65470,6 +65489,7 @@ impl Network {
         }
         var stack: Tag? = none
         var kept = false
+        var short = false
         // Only who may have it has a shortened stack made whole.
         match self.creative_stack(c, if con.player.abilities.instabuild { some(con.conn.slot()) } else { none }) {
             CreativeStack.Unready => return true,
@@ -65484,6 +65504,11 @@ impl Network {
             CreativeStack.Kept(t) => {
                 kept = true
                 stack = t
+            },
+            CreativeStack.Short(t) => {
+                kept = true
+                short = true
+                stack = some(t)
             },
             CreativeStack.Read(t, valid) => {
                 if not valid {
@@ -65513,6 +65538,17 @@ impl Network {
             // the crafting grid tells the menu of; then the client has it, and what it hasn't is
             // sent (D374).
             let n = usize.wrap(slot)
+            // What the client has in the slot is this now, not one refused before.
+            for i in 0..con.player.refused.len() {
+                if con.player.refused[i].0 == n {
+                    _ = con.player.refused.remove(i)
+                    break
+                }
+            }
+            if short {
+                con.player.refused.push((n, stack))
+                return true
+            }
             // A custom item shown as its base that can't be made in creative isn't put in the
             // slot, nor taken from it: the client is sent the slot again (CAL-2079).
             var refused = kept
@@ -66531,6 +66567,7 @@ impl Network {
         con.player.chat_spam.tick()
         con.player.command_spam.tick()
         con.player.drop_spam.tick()
+        self.send_refused(mut con)
         // `ServerCommandSuggestionsProvider.tick`: a request a tick (CAL-165).
         con.player.suggest_budget = true
         return some(alive)
