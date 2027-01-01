@@ -10,7 +10,7 @@
 ///   time, so one that may hold the tick, which its time stops long before its fuel would, runs
 ///   without it, unless a log is to replay its calls (D2992).
 /// - `WasmCompiler` compiles a module, or takes it as it was compiled at an earlier start, from the
-///   server's cache (`plugin.module_cache`, D2994).
+///   server's cache (`plugin.kept_code`, D3054), and has it run from that file (D2994).
 /// - `WasmPlugin` is one compiled plugin, from a standalone `.wasm` file or a `.calcite` bundle's
 ///   `plugin.wasm` bytes, with one dedicated `Store` for its global instance and per-worker pools of
 ///   `Store` + `Instance` for region and worldgen dispatches, one per worker so no two threads share
@@ -40,7 +40,7 @@ import plugin.host.{part_now}
 import plugin.isolation.{WasmTiming, backstop_ns, clock_ns, native_heap, own_ns, real_wait_clock, set_clock, stalled_clock}
 import plugin.load_watch.{Compiling, LoadWatch}
 import server.crash.{culprit_of}
-import plugin.module_cache.{PIECE, begin_module, code_in, forget_module, kept_module, module_key}
+import plugin.kept_code.{KeptCode}
 import plugin.thread_clock.{call_clock_ns, call_time_since, leave_out_waits}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
@@ -73,9 +73,6 @@ pub const EXPORT_ON_CALL: u32 = 3
 pub const OUTPUT_LIMIT: usize = 65536
 // Caps for guest-supplied strings and random buffers in Calx hooks.
 const PANIC_TEXT_LIMIT: u64 = 4096
-// Part of what a kept module is called by, as one compiled without its stack pointer exposed can't have it given back.
-// It counts up when `expose_stack_pointer` makes something else of a module.
-const STACK_EXPOSED: str = "stack pointer 1"
 const RANDOM_LIMIT: u64 = 1048576
 
 // What an import's callback does.
@@ -187,8 +184,11 @@ pub struct WasmConfig {
     pub allow_download: bool = false
     /// Where a downloaded sidecar is kept.
     pub cache: String = "cache"
-    /// The folder compiled modules are kept in from one start to the next, or an empty text to keep none (D2994).
-    pub modules: String = ""
+    /// Where plugins' compiled code is kept for the next start, or empty to keep none (CAL-3182).
+    pub kept: String = String()
+    /// The size of the smallest module that's worth it. A smaller one is compiled in a moment, and telling
+    /// which Wasmtime made the code means reading its whole library.
+    pub kept_from: usize = 262144
     /// The default limits.
     pub limits: WasmLimits = WasmLimits {}
     /// The running server's startup selection, including a missing or unusable library.
@@ -909,7 +909,10 @@ pub fn wasmtime_version() -> str {
 pub struct WasmCompiler {
     api: Api
     engines: Engines
-    modules: String
+    kept: KeptCode?
+    kept_from: usize
+    // Whether it keeps what it compiles.
+    keeps: bool
     gives_back: bool
 }
 
@@ -990,9 +993,8 @@ fn append_bytes(out: mut List<u8>, src: List<u8>, start: usize, end: usize) {
 // or when its init expression is a 16-byte-aligned `i32.const N` (`N >= 16`), the code section
 // contains an LLVM-style downward stack prologue (`global.get 0; i32.const N; i32.sub`), and it
 // is neither exported under another name nor named otherwise in a `name` custom section. Returns
-// `(none, ...)` when the original bytes should be compiled untouched, and without the bytes where
-// it's not to rewrite them, for a module that's compiled already.
-fn expose_stack_pointer(bytes: List<u8>, rewrites: bool = true) -> (List<u8>?, String?) {
+// `(none, ...)` when the original bytes should be compiled untouched.
+fn expose_stack_pointer(bytes: List<u8>) -> (List<u8>?, String?) {
     if bytes.len() < 8 { return (none, none) }
     if bytes[0] != 0x00 or bytes[1] != 0x61 or bytes[2] != 0x73 or bytes[3] != 0x6d { return (none, none) }
     if bytes[4] != 0x01 or bytes[5] != 0x00 or bytes[6] != 0x00 or bytes[7] != 0x00 { return (none, none) }
@@ -1209,7 +1211,6 @@ fn expose_stack_pointer(bytes: List<u8>, rewrites: bool = true) -> (List<u8>?, S
         synthetic = "__calcite_stack_pointer_{suffix}"
         suffix += 1
     }
-    if not rewrites { return (none, some(synthetic)) }
     let name_bytes = synthetic.to_bytes()
     var entry = List<u8>()
     write_u32_leb(mut entry, u32.wrap(name_bytes.len()))
@@ -1244,68 +1245,55 @@ fn expose_stack_pointer(bytes: List<u8>, rewrites: bool = true) -> (List<u8>?, S
 }
 
 impl WasmCompiler {
-    /// Compiles `bytes` into a module whose calls count fuel where `counts_fuel`, or gives
-    /// Wasmtime's words. One that's kept from an earlier start is taken as it is, and one that isn't
-    /// is kept for the next (D2994).
+    /// Compiles `bytes` into a module whose calls count fuel where `counts_fuel`, or gives Wasmtime's words. Where an
+    /// earlier start kept the code, it's that.
     pub fn compile(self, bytes: List<u8>, counts_fuel: bool) -> WasmModule ! String {
         return try self.compile_for(bytes, counts_fuel, none)
     }
 
     /// The same for the plugin `whose`, which the log is told of first where there isn't the memory for it.
     pub fn compile_for(self, bytes: List<u8>, counts_fuel: bool, whose: Compiling?) -> WasmModule ! String {
+        let (rewritten, stack_export) = expose_stack_pointer(bytes)
+        let (compiled, name) = match rewritten {
+            some(prepared) => try self.module_of(prepared, counts_fuel, whose),
+            none => try self.module_of(bytes, counts_fuel, whose),
+        }
+        return WasmModule { api: self.api, compiled: compiled, stack_export: stack_export, counts_fuel: counts_fuel, kept: name }
+    }
+
+    // The module of `bytes`, and the name its code is kept by, empty where none is.
+    fn module_of(self, bytes: List<u8>, counts_fuel: bool, whose: Compiling?) -> (Raw, String) ! String {
         let engine = self.engines.of(counts_fuel)
-        let keeps = not self.modules.is_empty()
-        let key = if keeps { module_key(bytes, WASMTIME_VERSION, "{if counts_fuel { "fuel" } else { "no fuel" }}, {engine_settings()}{if self.engines.roomy { "" } else { ", little space" }}, {STACK_EXPOSED}") } else { String() }
-        if keeps {
-            if let m = self.open_kept(engine, key) { return WasmModule { api: self.api, compiled: m, stack_export: expose_stack_pointer(bytes, rewrites: false).1, counts_fuel: counts_fuel, key: key, kept: true } }
+        let kept: KeptCode? = if bytes.len() < self.kept_from { none } else { self.kept.copy() }
+        var name = String()
+        if let k = kept {
+            name = k.name(bytes, if counts_fuel { "fuel" } else { "no fuel" })
+            if let m = self.kept_module(k, engine, name) { return (m, name) }
         }
         if let plugin = whose { plugin.begins(bytes.len()) }
-        let (rewritten, stack_export) = expose_stack_pointer(bytes)
-        var compiled = match rewritten {
-            some(prepared) => match unsafe { self.api.compile(engine, prepared) } {
-                ok(m) => m,
-                err(why) => fail why,
-            },
-            none => match unsafe { self.api.compile(engine, bytes) } {
-                ok(m) => m,
-                err(why) => fail why,
-            },
-        }
-        if self.gives_back { _ = unsafe { give_back_memory() } }
-        if keeps {
-            self.keep(compiled, key)
-            // From its file it takes hardly any memory. Without one, as where the disk is full, it runs as it was
-            // compiled, and the next start compiles it again.
-            if let m = self.open_kept(engine, key) {
-                unsafe { self.api.delete_module(compiled) }
-                compiled = m
+        var made = try unsafe { self.api.compile(engine, bytes) }
+        if let k = kept {
+            if self.keeps {
+                if let ok(code) = unsafe { self.api.serialize(made) } { k.keep(name.copy(), code) }
+                // From its file it takes hardly any memory (D2994).
+                if let m = self.kept_module(k, engine, name) {
+                    unsafe { self.api.delete_module(made) }
+                    made = m
+                }
             }
         }
-        return WasmModule { api: self.api, compiled: compiled, stack_export: stack_export, counts_fuel: counts_fuel, key: key }
+        if self.gives_back { _ = unsafe { give_back_memory() } }
+        return (made, name)
     }
 
-    fn keep(self, compiled: Raw, key: String) {
-        let ok(code) = unsafe { self.api.code_of(compiled) } else return
-        var file = begin_module(self.modules, key, code.len()) else return
-        var at: usize = 0
-        while at < code.len() {
-            let piece = code.piece(at, PIECE)
-            at += piece.len()
-            file.add(piece)
-        }
-        _ = file.finish()
-    }
-
-    // The module `key` from its file, or none where there's no good one.
-    fn open_kept(self, engine: Raw, key: String) -> Raw? {
-        let path = kept_module(self.modules, key) else return none
+    // The module kept as `name`, which runs from its file, or none where there's none that can be used.
+    fn kept_module(self, kept: KeptCode, engine: Raw, name: String) -> Raw? {
+        let path = kept.find(name.copy()) else return none
         if let ok(m) = unsafe { self.api.load_file(engine, path) } { return some(m) }
-        // The disk may be one that nothing runs from (`noexec`). Its bytes do in memory.
-        if let code = code_in(path) {
-            if let ok(m) = unsafe { self.api.load_code(engine, code) } { return some(m) }
-        }
-        forget_module(self.modules, key)
-        return none
+        // The disk may be one that nothing runs from (`noexec`), and the code does in memory. Another processor may have
+        // made it too, and Wasmtime refuses it then.
+        let code = kept.read(name.copy()) else return none
+        return if let ok(m) = unsafe { self.api.deserialize(engine, code) } { some(m) } else { none }
     }
 }
 
@@ -1318,9 +1306,8 @@ pub struct WasmModule {
     stack_export: String? = none
     /// Whether its calls count fuel, as `WasmLimits.counts_fuel` has to say too.
     pub counts_fuel: bool
-    /// What it's called where compiled modules are kept, empty where none are, and whether it came from there.
-    pub key: String = ""
-    pub kept: bool = false
+    /// The name its code is kept by, empty where none is.
+    pub kept: String = String()
 }
 
 impl WasmModule {
@@ -1354,6 +1341,8 @@ pub struct WasmRuntime {
     pub downloads: List<String>
     /// Whether a plugin's memory has address space of its own, so its code needs no check before each access.
     pub roomy: bool
+    kept: KeptCode? = none
+    looked: bool = false
 }
 
 impl WasmRuntime {
@@ -1385,11 +1374,22 @@ impl WasmRuntime {
         return WasmRuntime { wasmtime: wasmtime, engines: engines, ticker: some(ticker), config: config, library: path, downloads: downloads, roomy: roomy }
     }
 
-    /// What compiles modules for this runtime on another thread. With `gives_back`, the memory each module took goes back
-    /// to the system at once. A tick can wait for that, so it's not for when players are on: then it goes back once
-    /// nobody is.
-    pub fn compiler(self, gives_back: bool = false) -> WasmCompiler {
-        return WasmCompiler { api: self.wasmtime.value.api, engines: self.engines, modules: self.config.modules.copy(), gives_back: gives_back }
+    /// Has this runtime look for kept code and keep more, from the first module on that's large enough: call it
+    /// before one of `size` bytes is compiled. It hashes Wasmtime's library once, which a server with only small
+    /// plugins doesn't need.
+    pub fn use_kept_code(mut self, size: usize) {
+        if self.looked or self.config.kept.is_empty() or size < self.config.kept_from { return }
+        self.looked = true
+        if let stamp = self.wasmtime.value.stamp.copy() {
+            self.kept = KeptCode.open(self.config.kept.copy(), stamp, "{if self.roomy { "roomy" } else { "checked" }}, {engine_settings()}")
+        }
+    }
+
+    /// What compiles modules for this runtime on another thread. With `keeps` it keeps their code for the next
+    /// start, where the runtime has a folder for it. With `gives_back`, the memory each module took goes back to the
+    /// system at once. A tick can wait for that, so it's not for when players are on: then it goes back once nobody is.
+    pub fn compiler(self, keeps: bool = true, gives_back: bool = false) -> WasmCompiler {
+        return WasmCompiler { api: self.wasmtime.value.api, engines: self.engines, kept: self.kept.copy(), kept_from: self.config.kept_from, keeps: keeps, gives_back: gives_back }
     }
 
     /// Compiles and links plugin `id` from its module's bytes, a standalone `.wasm` file's or a
@@ -1410,6 +1410,7 @@ impl WasmRuntime {
         let api = self.wasmtime.value.api
         var held = precompiled
         let stack_export = held.stack_export.take()
+        let kept = held.kept.copy()
         let compiled = held.take()
         let engine = self.engines.of(held.counts_fuel)
         var own_limits = limits.copy()
@@ -1423,6 +1424,7 @@ impl WasmRuntime {
             granted: granted,
             limits: own_limits,
             abi_version: 0,
+            kept: kept,
             stubbed: List<String>(),
             global: none,
             pools: List<List<WasmInstance?>>(),
@@ -1625,6 +1627,8 @@ pub struct WasmPlugin {
     pub limits: WasmLimits
     /// What its `calcite_v1_plugin_abi` export says it was built for.
     pub abi_version: u32
+    /// The name its compiled code is kept by, empty where none is.
+    pub kept: String
     /// The `calcite_v1` imports it has that this host doesn't know, linked to stubs.
     pub stubbed: List<String>
     global: WasmInstance?

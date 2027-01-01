@@ -125,6 +125,7 @@ import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.packs.{FOLDER as PACKS_FOLDER, Pack as PublishedPack, pack_address, read_base}
 import plugin.web.{Place as WebPlace, Route}
 import plugin.world_reads.{FOLDER as READS_FOLDER}
+import plugin.kept_code.{FOLDER as CODE_FOLDER, prune_code}
 import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, prune_folders, run_name}
 import plugin.reload.{Held, MADE_FOLDER}
 import plugin.rpc_methods.{RpcMethod}
@@ -139,7 +140,6 @@ import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
 import pack.repository.{PluginPack}
 import plugin.load_watch.{Compiling, LoadWatch}
-import plugin.module_cache.{MODULES_FOLDER, prune_modules}
 import plugin.load_packs.{GIVEN_FOLDER, LoadPacks, MadePack, PackSource, made_root}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
 import plugin.net_hooks.{ConnHooks, NetActions, NetPlugins, OutCall, WaitingFrame, frame_target}
@@ -326,10 +326,10 @@ impl Settings {
         self.features |= (1u64 << FEATURE_DYNAMIC_WORLDS) | (1u64 << FEATURE_STORAGE_JOBS)
     }
 
-    // How its WebAssembly runtime is set up: with the modules it compiles kept in the server's cache (D2994).
+    // How Wasmtime is opened, with the plugin cache's folder for the code it compiles, or none without it.
     fn wasm_config(self) -> WasmConfig? {
         var config = self.wasm.copy() else return none
-        if not self.cache.is_empty() { config.modules = join(self.cache, MODULES_FOLDER) }
+        if not self.cache.is_empty() { config.kept = join(self.cache.copy(), CODE_FOLDER) }
         return some(config)
     }
 
@@ -4750,6 +4750,8 @@ pub struct PluginHost {
     // Load-order slots stay put. A replacement must ask for its own hold.
     // The value is how many server ticks are left, or `PAUSE_HOLD_UNTIL_RELEASED`.
     pause_holds: Map<usize, u32> = Map<usize, u32>()
+    // The names of the compiled code this run's plugins came from, kept by `PruneCache`.
+    code_used: Set<String> = Set<String>()
     /// The locks of the packs `find_packs` made, held until the server stops, so that no other process
     /// clears a pack this one reads.
     pub made_packs: List<Held> = []
@@ -5271,8 +5273,9 @@ impl PluginHost {
                         }
                     }
                 }
-                let compiled = if let runtime = warm.wasm {
+                let compiled = if let runtime = mut warm.wasm {
                     if let ok(bytes) = wasm_bytes(c.artifact) {
+                        runtime.use_kept_code(bytes.len())
                         let counts_fuel = settings.meters(settings.budgets_of(policy, c.manifest, c.granted))
                         if let ok(code) = runtime.compiler(gives_back: true).compile(bytes, counts_fuel) { some(code) } else { none }
                     } else { none }
@@ -5709,6 +5712,8 @@ impl PluginHost {
                 if self.settings.fresh_generator { features |= 1u64 << FEATURE_COMPLETE_WORLDGEN }
                 match self.open_compiled_or_wasm(c.artifact, c.manifest, precompiled, c.granted, budgets) {
                     ok(instance) => {
+                        // Also of one whose `on_load` refuses, which may start once its owner has set it up.
+                        self.code_used.insert(instance.kept.copy())
                         backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features, budgets.limits(false)))
                         loaded = true
                     },
@@ -6024,13 +6029,13 @@ impl PluginHost {
             self.say_checked()
         }
         let limits = self.wasm_limits(budgets)
-        let compiler = if let runtime = self.wasm { runtime.compiler(gives_back: not self.crowded) } else { fail id.copy() }
         let bytes = try wasm_bytes(a)
-        let compiled = match compiler.compile_for(bytes, limits.counts_fuel, self.settings.compiling(m)) {
+        if let runtime = mut self.wasm { runtime.use_kept_code(bytes.len()) }
+        let engine = self.wasm else fail id.copy()
+        let compiled = match engine.compiler(gives_back: not self.crowded).compile_for(bytes, limits.counts_fuel, self.settings.compiling(m)) {
             ok(code) => code,
             err(why) => fail WasmError.Invalid(id.copy(), why).message(self.settings.locale),
         }
-        let engine = self.wasm else fail id.copy()
         return match engine.load_compiled(id.copy(), compiled, granted, limits) {
             ok(instance) => instance,
             err(e) => fail e.message(self.settings.locale),
@@ -10534,7 +10539,6 @@ impl PluginHost {
         }
         prune_copies(self.settings.cache.copy(), self.reloads.run.copy())
         prune_folders(join(self.settings.cache.copy(), MADE_FOLDER), String(), keep_locks: true)
-        prune_modules(join(self.settings.cache.copy(), MODULES_FOLDER))
         let given = join(self.settings.cache.copy(), GIVEN_FOLDER)
         if let ok(ids) = list(given.copy()) {
             for id in ids {
@@ -10548,6 +10552,7 @@ impl PluginHost {
                 keep.insert(p.cache_entry.copy())
             }
         }
+        prune_code(join(self.settings.cache.copy(), CODE_FOLDER), self.code_used)
         for sub in [String(""), String("bundles"), String("src")] {
             let dir = if sub.is_empty() { self.settings.cache.copy() } else { join(self.settings.cache.copy(), sub.copy()) }
             if let err(_) = cache_directory(dir.copy()) {
@@ -13290,7 +13295,9 @@ impl PluginHost {
             }
         }
         let queue = Receiver<List<Readied>>()
-        let compiler = if let w = self.wasm { some(w.compiler(gives_back: not self.crowded)) } else { none }
+        // What it compiles isn't kept: a plugin that's worked on is reloaded over and over, each time with
+        // other code, and only a start clears what no plugin uses.
+        let compiler = if let w = self.wasm { some(w.compiler(keeps: false, gives_back: not self.crowded)) } else { none }
         let job = Readying { settings: self.settings.copy(), ids: chosen.copy(), folder: self.reloads.run.copy(), serial: self.reloads.serial, compiler: compiler, out: queue.sender() }
         self.reloads.serial += u32.wrap(chosen.len())
         _ = unsafe { Thread.spawn(job) }
