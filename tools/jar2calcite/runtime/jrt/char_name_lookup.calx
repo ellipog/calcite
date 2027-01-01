@@ -1,0 +1,217 @@
+module jrt.char_name_lookup
+
+import jrt.char_name_data.{UNNAMED, packed_names}
+import std.zlib.{Format, decompress}
+
+// Pure Unicode 16.0 character-name lookup over the codepoint-sorted 3-stream table in
+// `jrt.char_name_data`. Kept free of `jrt.vm`/`jrt.data` imports so both `jrt.snbt` and
+// `jrt.char_names` share it without import cycles.
+
+pub fn unpack_names() -> List<i8> {
+    let raw = packed_names()
+    if raw.is_empty() {
+        return []
+    }
+    return match decompress(raw, Format.Raw, 1 << 20) {
+        ok(b) => b.map(|v| i8.wrap(v)),
+        err(_) => [],
+    }
+}
+
+pub fn unnamed_block(cp: i32) -> str? {
+    for (lo, hi, block) in UNNAMED {
+        if cp >= lo and cp <= hi {
+            return some(block)
+        }
+    }
+    return none
+}
+
+pub fn normalize_name(raw: String) -> String {
+    var from: usize = 0
+    var to = raw.len()
+    while from < to and raw.byte_at(from) <= 32 {
+        from += 1
+    }
+    while to > from and raw.byte_at(to - 1) <= 32 {
+        to -= 1
+    }
+    return raw[from..to].to_upper_root()
+}
+
+pub fn is_ascii(s: String) -> bool {
+    for i in 0..s.len() {
+        if s.byte_at(i) >= 0x80 {
+            return false
+        }
+    }
+    return true
+}
+
+fn parse_hex_exact(s: String) -> i32? {
+    if s.is_empty() or s.len() > 6 {
+        return none
+    }
+    if s.len() > 1 and s.byte_at(0) == b'0' {
+        return none
+    }
+    var v: i32 = 0
+    for i in 0..s.len() {
+        let b = s.byte_at(i)
+        let d: i32 = if b >= b'0' and b <= b'9' {
+            i32(b - b'0')
+        } else if b >= b'A' and b <= b'F' {
+            i32(b - b'A' + 10)
+        } else {
+            return none
+        }
+        v = (v << 4) | d
+    }
+    return if v <= 0x10FFFF { some(v) } else { none }
+}
+
+pub fn block_code_point(wanted: String) -> i32? {
+    let space = wanted.find_last(" ") else return none
+    let prefix = wanted[..space]
+    let hex_part = wanted[space + 1..]
+    let cp = parse_hex_exact(hex_part.copy()) else return none
+    let block = unnamed_block(cp) else return none
+    return if block == prefix { some(cp) } else { none }
+}
+
+fn read_u32_le(table: List<i8>, at: usize) -> usize {
+    let b0 = usize(u8.wrap(table[at]))
+    let b1 = usize(u8.wrap(table[at + 1]))
+    let b2 = usize(u8.wrap(table[at + 2]))
+    let b3 = usize(u8.wrap(table[at + 3]))
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn find_name_in(table: List<i8>, wanted: List<u8>) -> i32? {
+    if table.len() < 8 or wanted.is_empty() {
+        return none
+    }
+    let count = read_u32_le(table, 0)
+    let dlen = read_u32_le(table, 4)
+    let hdr_at: usize = 8
+    var d_at = hdr_at + count
+    var s_at = d_at + dlen
+    if s_at > table.len() {
+        return none
+    }
+    let wlen = wanted.len()
+    var cp: i32 = -1
+    var matched: usize = 0
+    for i in 0..count {
+        let hdr = u8.wrap(table[hdr_at + i])
+        let sh = usize(hdr & 0x7F)
+        if (hdr & 0x80) == 0 {
+            cp += 1
+        } else {
+            var d: i32 = 0
+            var shift: u32 = 0
+            loop {
+                let x = u8.wrap(table[d_at])
+                d_at += 1
+                d |= i32(x & 0x7F) << shift
+                if (x & 0x80) == 0 {
+                    break
+                }
+                shift += 7
+            }
+            cp += d
+        }
+        if matched > sh {
+            matched = sh
+        }
+        var cur_len = sh
+        loop {
+            let b = u8.wrap(table[s_at])
+            s_at += 1
+            if b == 0 {
+                break
+            }
+            if cur_len == matched and matched < wlen and b == wanted[matched] {
+                matched += 1
+            }
+            cur_len += 1
+        }
+        if cur_len == wlen and matched == wlen {
+            return some(cp)
+        }
+    }
+    return none
+}
+
+pub fn find_code_point_in(table: List<i8>, point: i32) -> String? {
+    if table.len() < 8 or point < 0 {
+        return none
+    }
+    let count = read_u32_le(table, 0)
+    let dlen = read_u32_le(table, 4)
+    let hdr_at: usize = 8
+    var d_at = hdr_at + count
+    var s_at = d_at + dlen
+    if s_at > table.len() {
+        return none
+    }
+    var cur: List<u8> = []
+    cur.reserve(96)
+    var cp: i32 = -1
+    for i in 0..count {
+        let hdr = u8.wrap(table[hdr_at + i])
+        let sh = usize(hdr & 0x7F)
+        if (hdr & 0x80) == 0 {
+            cp += 1
+        } else {
+            var d: i32 = 0
+            var shift: u32 = 0
+            loop {
+                let x = u8.wrap(table[d_at])
+                d_at += 1
+                d |= i32(x & 0x7F) << shift
+                if (x & 0x80) == 0 {
+                    break
+                }
+                shift += 7
+            }
+            cp += d
+        }
+        if cp > point {
+            return none
+        }
+        while cur.len() > sh {
+            _ = cur.pop()
+        }
+        loop {
+            let b = u8.wrap(table[s_at])
+            s_at += 1
+            if b == 0 {
+                break
+            }
+            cur.push(b)
+        }
+        if cp == point {
+            return String.from_utf8(cur)
+        }
+    }
+    return none
+}
+
+/// The code point Java's `Character.codePointOf` gives for `raw`, using `cache` lazily.
+pub fn lookup_code_point(raw: String, cache: mut List<i8>) -> u32? {
+    let wanted = normalize_name(raw)
+    if wanted.is_empty() or not is_ascii(wanted) {
+        return none
+    }
+    if let cp = block_code_point(wanted) {
+        return some(u32.wrap(cp))
+    }
+    if cache.is_empty() {
+        cache = unpack_names()
+    }
+    if let cp = find_name_in(cache, wanted.to_bytes()) {
+        return some(u32.wrap(cp))
+    }
+    return none
+}

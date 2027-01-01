@@ -1,5 +1,6 @@
 module tools.jar2calcite.emit
 
+import std.bytes.{from_base64}
 import std.zlib.{Format, compress}
 import tools.jar2calcite.classfile.{ACC_STATIC, Member, Signature, is_half, signature}
 import tools.jar2calcite.ir.{Block, Body, CallKind, End, Kind, Label, Lambda, Stmt, Val, kind_of, loop_starts, reads}
@@ -153,6 +154,7 @@ struct Writer {
     materials_data: List<u8> = []
     sounds_data: List<u8> = []
     zones_data: List<u8> = []
+    char_names_data: List<u8> = []
     dynamic_enums: bool = false
 }
 
@@ -220,15 +222,25 @@ pub fn write(given: own Program, mains: List<String>, resources: List<(String, L
     }
     try w.start(mains)
     let functions = w.p.functions.len()
-    let (held, data) = resource_module(resources, w.classes_data, w.materials_data, w.sounds_data, w.zones_data)
-    return Written { files: [("jrt/classes.calx", class_constants(w.p)), ("jrt/enum_lines.calx", w.enum_lines()), ("resources.calx", held), ("code.calx", w.whole())], data: data, functions: functions }
+    let (held, packed_mod, data, char_names_range) = resource_module(resources, w.classes_data, w.materials_data, w.sounds_data, w.zones_data, w.char_names_data)
+    var files: List<(String, String)> = [
+        ("jrt/classes.calx", class_constants(w.p)),
+        ("jrt/enum_lines.calx", w.enum_lines()),
+        ("packed_data.calx", packed_mod),
+        ("resources.calx", held),
+        ("code.calx", w.whole()),
+    ]
+    if not mains.is_empty() {
+        files.push(("jrt/char_name_data.calx", char_name_data_module(w.p.lib.files, char_names_range)))
+    }
+    return Written { files: files, data: data, functions: functions }
 }
 
 // The jar's own files, which the plugin reads with `getResource`, plus compressed static tables.
-fn resource_module(resources: List<(String, List<u8>)>, classes: List<u8>, materials: List<u8>, sounds: List<u8>, zones: List<u8>) -> (String, List<u8>) {
+fn resource_module(resources: List<(String, List<u8>)>, classes: List<u8>, materials: List<u8>, sounds: List<u8>, zones: List<u8>, char_names: List<u8>) -> (String, String, List<u8>, (usize, usize)) {
     let has_packed = not materials.is_empty() or not sounds.is_empty() or not zones.is_empty()
     let zlib_import = if has_packed { "import std.zlib.\{Format, decompress\}\n" } else { "" }
-    var out = "module resources\n\nimport jrt.vm.\{Vm\}\n{zlib_import}\n/// Puts the files from the plugin's jar in the machine.\npub fn add_resources(_vm: mut Vm) \{\n    _vm.touch()\n"
+    var out = "module resources\n\nimport jrt.vm.\{Vm\}\nimport packed_data.\{DATA\}\n{zlib_import}\n/// Puts the files from the plugin's jar in the machine.\npub fn add_resources(_vm: mut Vm) \{\n    _vm.touch()\n"
     var data: List<u8> = []
     for (name, bytes) in resources {
         if let text = String.from_utf8(bytes.copy()) {
@@ -259,8 +271,14 @@ fn resource_module(resources: List<(String, List<u8>)>, classes: List<u8>, mater
         data.extend(zones)
         out.push_str("\n/// The compressed table of time zone rules.\npub fn zone_words() -> String \{\n    return String.from_utf8(decompress(DATA[{from}..{data.len()}], Format.Raw, 1 << 20)!)!\n\}\n")
     }
-    out.push_str("\n// As bytes, since they'd take twice the room as text.\nconst DATA: [u8; {data.len()}] = embed(\"{DATA_FILE}\")\n")
-    return (out, data)
+    var char_names_range: (usize, usize) = (0, 0)
+    if not char_names.is_empty() {
+        let from = data.len()
+        data.extend(char_names)
+        char_names_range = (from, data.len())
+    }
+    let packed_mod = "module packed_data\n\n// As bytes, since they'd take twice the room as text.\npub const DATA: [u8; {data.len()}] = embed(\"{DATA_FILE}\")\n"
+    return (out, packed_mod, data, char_names_range)
 }
 
 // The library classes' numbers, by their names in the runtime.
@@ -3090,6 +3108,7 @@ impl Writer {
         let needs_materials = dynamic_enums or self.needs_class("org/bukkit/Material")
         let needs_sounds = dynamic_enums or self.needs_class("org/bukkit/Sound") or self.needs_class("org/bukkit/craftbukkit/CraftSound")
         let needs_zones = mains.is_empty() or self.p.uses("zones.is_zone") or self.p.uses("zones.names") or self.p.uses("zones.load")
+        let needs_char_names = not mains.is_empty() and self.p.uses("char_name_data.packed_names")
         if needs_materials {
             if mains.is_empty() {
                 self.modules.insert("enums_bukkit", true)
@@ -3116,6 +3135,9 @@ impl Writer {
                 self.zones_data = pack_quoted_const(self.p.lib.files, "jrt/zone_data.calx", "ZONES")
                 rows.push_str("    vm.zone_words = zone_words\n")
             }
+        }
+        if needs_char_names {
+            self.char_names_data = unpack_base64_const(self.p.lib.files, "jrt/char_name_data.calx", "NAMES")
         }
         if self.modules.contains("players") and self.modules.contains("inventories") {
             self.modules.insert("given_back", true)
@@ -3424,6 +3446,26 @@ fn pack_quoted_const(files: List<(String, String)>, path: str, name: str) -> Lis
     let end = rest.find("\"") ?? panic("unterminated {name} in {path}")
     let body = rest[..end].replace("\\n", "\n")
     return compress(body.to_bytes(), Format.Raw, 9)
+}
+
+fn unpack_base64_const(files: List<(String, String)>, path: str, name: str) -> List<u8> {
+    let text = file_text(files, path)
+    let marker = "pub const {name}: str = \""
+    let start = (text.find(marker) ?? panic("missing {name} in {path}")) + marker.len()
+    let rest = text[start..]
+    let end = rest.find("\"") ?? panic("unterminated {name} in {path}")
+    return from_base64(rest[..end]) ?? panic("bad base64 for {name} in {path}")
+}
+
+fn char_name_data_module(files: List<(String, String)>, range: (usize, usize)) -> String {
+    let text = file_text(files, "jrt/char_name_data.calx")
+    let start = text.find("pub const UNNAMED:") ?? panic("missing UNNAMED in jrt/char_name_data.calx")
+    let end = text.find("\n/// Compressed") ?? panic("missing packed_names in jrt/char_name_data.calx")
+    let unnamed = text[start..end]
+    if range.1 > range.0 {
+        return "module jrt.char_name_data\n\nimport packed_data.\{DATA\}\n\n{unnamed}\n/// Compressed Unicode 16.0 name table bytes from `resources.bin`.\npub fn packed_names() -> List<u8> \{\n    return DATA[{range.0}..{range.1}]\n\}\n"
+    }
+    return "module jrt.char_name_data\n\n{unnamed}\n/// Unused in this plugin.\npub fn packed_names() -> List<u8> \{\n    return []\n\}\n"
 }
 
 fn dead_name(kinds: List<Kind>, result: String) -> String {

@@ -1,9 +1,10 @@
 module jrt.snbt
 
+import jrt.char_name_lookup.{lookup_code_point}
 import std.nbt.{SnbtError, Tag}
 
-// Vanilla 26.3 SNBT parsing without `std.unicode.names`, avoiding the 347 KB Unicode character
-// name table that `std.nbt.parse_snbt` pulls in only for `\N{...}` escapes.
+// Vanilla 26.3 SNBT parsing backed by the compact packed Unicode 16.0 name table in `jrt.char_names`
+// for `\N{...}` escapes, avoiding the uncompressed 347 KB `std.unicode.names` table.
 
 const MAX_DEPTH: usize = 512
 
@@ -24,11 +25,12 @@ fn bare_char(c: u8) -> bool {
     return (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'_' or c == b'-' or c == b'.' or c == b'+'
 }
 
-/// The tag in `text`, matching `std.nbt.parse_snbt` without embedding the Unicode name table.
+/// The tag in `text`, matching `std.nbt.parse_snbt` with compact `\N{...}` name lookup.
 pub fn parse_snbt(text: String) -> Tag ! SnbtError {
     var at: usize = 0
     var keys = new_keys()
-    let tag = try snbt_value(text, mut at, 0, mut keys)
+    var names: List<i8> = []
+    let tag = try snbt_value(text, mut at, 0, mut keys, mut names)
     skip_white(text, mut at)
     if at < text.len() {
         fail snbt_error(text, at, "{found(text, at)} after the tag, where the text should end")
@@ -159,7 +161,7 @@ fn is_word(t: String, from: usize, to: usize, word: str) -> bool {
     return true
 }
 
-fn snbt_value(t: String, at: mut usize, depth: usize, keys: mut List<String>) -> Tag ! SnbtError {
+fn snbt_value(t: String, at: mut usize, depth: usize, keys: mut List<String>, names: mut List<i8>) -> Tag ! SnbtError {
     skip_white(t, mut at)
     if at >= t.len() {
         fail snbt_error(t, at, "the end, where a tag should be")
@@ -170,12 +172,12 @@ fn snbt_value(t: String, at: mut usize, depth: usize, keys: mut List<String>) ->
             fail snbt_error(t, at, "lists and compounds nest more than 512 deep")
         }
         if c == b'[' {
-            return try snbt_list(t, mut at, depth + 1, mut keys)
+            return try snbt_list(t, mut at, depth + 1, mut keys, mut names)
         }
-        return Tag.Compound(try snbt_compound(t, mut at, depth + 1, mut keys))
+        return Tag.Compound(try snbt_compound(t, mut at, depth + 1, mut keys, mut names))
     }
     if c == b'"' or c == b'\'' {
-        return Tag.String(try snbt_quoted(t, mut at))
+        return Tag.String(try snbt_quoted(t, mut at, mut names))
     }
     if is_digit(c) or c == b'-' or c == b'+' or c == b'.' {
         return try snbt_number(t, mut at, 32)
@@ -190,7 +192,7 @@ fn snbt_value(t: String, at: mut usize, depth: usize, keys: mut List<String>) ->
     let end = at
     skip_white(t, mut at)
     if at < t.len() and t.byte_at(at) == b'(' {
-        return try snbt_operation(t, mut at, t[start..end], start, depth, mut keys)
+        return try snbt_operation(t, mut at, t[start..end], start, depth, mut keys, mut names)
     }
     at = end
     if is_word(t, start, end, "true") {
@@ -202,7 +204,7 @@ fn snbt_value(t: String, at: mut usize, depth: usize, keys: mut List<String>) ->
     return Tag.String(t[start..end])
 }
 
-fn snbt_list(t: String, at: mut usize, depth: usize, keys: mut List<String>) -> Tag ! SnbtError {
+fn snbt_list(t: String, at: mut usize, depth: usize, keys: mut List<String>, names: mut List<i8>) -> Tag ! SnbtError {
     at += 1
     skip_white(t, mut at)
     if at < t.len() {
@@ -221,7 +223,7 @@ fn snbt_list(t: String, at: mut usize, depth: usize, keys: mut List<String>) -> 
         return Tag.List(items)
     }
     loop {
-        items.push(try snbt_value(t, mut at, depth, mut keys))
+        items.push(try snbt_value(t, mut at, depth, mut keys, mut names))
         if try snbt_next(t, mut at, b']', "a list") {
             break
         }
@@ -288,7 +290,7 @@ fn array_of(bits: u32) -> str {
     return if bits == 8 { "bytes" } else { "ints" }
 }
 
-fn snbt_compound(t: String, at: mut usize, depth: usize, keys: mut List<String>) -> LinkedMap<String, Tag> ! SnbtError {
+fn snbt_compound(t: String, at: mut usize, depth: usize, keys: mut List<String>, names: mut List<i8>) -> LinkedMap<String, Tag> ! SnbtError {
     at += 1
     var m = LinkedMap<String, Tag>()
     skip_white(t, mut at)
@@ -298,13 +300,13 @@ fn snbt_compound(t: String, at: mut usize, depth: usize, keys: mut List<String>)
     }
     loop {
         skip_white(t, mut at)
-        let key = try snbt_key(t, mut at, mut keys)
+        let key = try snbt_key(t, mut at, mut keys, mut names)
         skip_white(t, mut at)
         if at >= t.len() or t.byte_at(at) != b':' {
             fail snbt_error(t, at, "{found(t, at)} after a key, where `:` should be")
         }
         at += 1
-        let value = try snbt_value(t, mut at, depth, mut keys)
+        let value = try snbt_value(t, mut at, depth, mut keys, mut names)
         m.insert(key, value)
         if try snbt_next(t, mut at, b'}', "a compound") {
             break
@@ -313,7 +315,7 @@ fn snbt_compound(t: String, at: mut usize, depth: usize, keys: mut List<String>)
     return m
 }
 
-fn snbt_key(t: String, at: mut usize, keys: mut List<String>) -> String ! SnbtError {
+fn snbt_key(t: String, at: mut usize, keys: mut List<String>, names: mut List<i8>) -> String ! SnbtError {
     let start = at
     if at < t.len() and (t.byte_at(at) == b'"' or t.byte_at(at) == b'\'') {
         let q = t.byte_at(at)
@@ -325,7 +327,7 @@ fn snbt_key(t: String, at: mut usize, keys: mut List<String>) -> String ! SnbtEr
             at = end + 1
             return intern_key(t, start + 1, end, mut keys)
         }
-        let k = try snbt_quoted(t, mut at)
+        let k = try snbt_quoted(t, mut at, mut names)
         if k.is_empty() {
             fail snbt_error(t, start, "an empty key, which SNBT doesn't take")
         }
@@ -367,7 +369,7 @@ fn intern_key(t: String, from: usize, to: usize, keys: mut List<String>) -> Stri
     return k
 }
 
-fn snbt_quoted(t: String, at: mut usize) -> String ! SnbtError {
+fn snbt_quoted(t: String, at: mut usize, names: mut List<i8>) -> String ! SnbtError {
     let open = at
     let q = t.byte_at(at)
     at += 1
@@ -424,19 +426,23 @@ fn snbt_quoted(t: String, at: mut usize) -> String ! SnbtError {
             push_unit(mut out, mut high, 12)
         } else if e == b'r' {
             push_unit(mut out, mut high, 13)
-        } else if e == b'x' or e == b'u' or e == b'U' {
+        } else if e == b'x' or e == b'u' or e == b'U' or e == b'N' {
             var v: u32 = 0
-            let n: usize = if e == b'x' { 2 } else if e == b'u' { 4 } else { 8 }
-            for i in 0..n {
-                let d = if at + i < t.len() { digit_value(t.byte_at(at + i)) } else { 99 }
-                if d >= 16 {
-                    fail snbt_error(t, esc, "`\\{rune(e)}` takes {n} hexadecimal digits")
+            if e == b'N' {
+                v = try snbt_named(t, mut at, esc, mut names)
+            } else {
+                let n: usize = if e == b'x' { 2 } else if e == b'u' { 4 } else { 8 }
+                for i in 0..n {
+                    let d = if at + i < t.len() { digit_value(t.byte_at(at + i)) } else { 99 }
+                    if d >= 16 {
+                        fail snbt_error(t, esc, "`\\{rune(e)}` takes {n} hexadecimal digits")
+                    }
+                    v = v * 16 + d
                 }
-                v = v * 16 + d
-            }
-            at += n
-            if v > 0x10FFFF {
-                fail snbt_error(t, esc, "U+{t[at - n..at]} is past the last Unicode character")
+                at += n
+                if v > 0x10FFFF {
+                    fail snbt_error(t, esc, "U+{t[at - n..at]} is past the last Unicode character")
+                }
             }
             if v >= 0x10000 {
                 if high != 0 {
@@ -447,8 +453,6 @@ fn snbt_quoted(t: String, at: mut usize) -> String ! SnbtError {
             } else {
                 push_unit(mut out, mut high, v)
             }
-        } else if e == b'N' {
-            fail snbt_error(t, esc, "named character escapes are not available here")
         } else {
             fail snbt_error(t, esc, "`\\` then {found(t, at - 1)} isn't an escape SNBT has")
         }
@@ -458,6 +462,34 @@ fn snbt_quoted(t: String, at: mut usize) -> String ! SnbtError {
         out.push('?')
     }
     return out
+}
+
+fn snbt_named(t: String, at: mut usize, esc: usize, names: mut List<i8>) -> u32 ! SnbtError {
+    skip_white(t, mut at)
+    if at >= t.len() or t.byte_at(at) != b'{' {
+        fail snbt_error(t, esc, "`\\N` takes a character's name in braces, as `\\N\{SNOWMAN\}`")
+    }
+    at += 1
+    let start = at
+    while at < t.len() {
+        let b = t.byte_at(at)
+        if not (is_digit(b) or (b >= b'A' and b <= b'Z') or (b >= b'a' and b <= b'z') or b == b' ' or b == b'-') {
+            break
+        }
+        at += 1
+    }
+    if at == start {
+        fail snbt_error(t, esc, "`\\N\{\}` needs a character's name, as `\\N\{SNOWMAN\}`")
+    }
+    if at >= t.len() or t.byte_at(at) != b'}' {
+        fail snbt_error(t, at, "{found(t, at)} in a character's name, which has only letters, digits, spaces and `-`")
+    }
+    let name = t[start..at]
+    at += 1
+    let c = lookup_code_point(name, mut names) else {
+        fail snbt_error(t, esc, "no character is named `{name}`, as Java's `Character.codePointOf` reads names")
+    }
+    return c
 }
 
 fn push_unit(out: mut String, high: mut u32, u: u32) {
@@ -479,7 +511,7 @@ fn push_unit(out: mut String, high: mut u32, u: u32) {
     }
 }
 
-fn snbt_operation(t: String, at: mut usize, name: String, start: usize, depth: usize, keys: mut List<String>) -> Tag ! SnbtError {
+fn snbt_operation(t: String, at: mut usize, name: String, start: usize, depth: usize, keys: mut List<String>, names: mut List<i8>) -> Tag ! SnbtError {
     if depth >= MAX_DEPTH {
         fail snbt_error(t, start, "lists and compounds nest more than 512 deep")
     }
@@ -490,7 +522,7 @@ fn snbt_operation(t: String, at: mut usize, name: String, start: usize, depth: u
         at += 1
     } else {
         loop {
-            args.push(try snbt_value(t, mut at, depth + 1, mut keys))
+            args.push(try snbt_value(t, mut at, depth + 1, mut keys, mut names))
             if try snbt_next(t, mut at, b')', "`{name}(...)`") {
                 break
             }
