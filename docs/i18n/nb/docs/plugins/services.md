@@ -231,7 +231,7 @@ Ved angreoperasjonen tilbakestilles det kallet ba hosten om å gjøre. Tjenestep
 
 Før opp eksporterte navn i `service_undo = ["bank"]` i `plugin.toml` for å motta `CALL_KIND_SERVICE_UNDO` én gang per kjøring som angres. Når det ytterste kallet er ferdig, sender hosten varselet i samme virkeområde med opprinnelig handle og inndata. Varselet kan ikke videresende kall til andre tjenester.
 
-En tjeneste som feiler eller krasjer, får angret sitt eget arbeid og alt den kalte. Den som kalte tjenesten, får statusen og fortsetter. En kjørefeil belastes alltid tjenesten der den oppsto. Nok slike feil deaktiverer pluginen som for andre plugins. En WebAssembly-tjeneste som utløser en felle, får en [ny instans](capabilities-and-budgets.md#faults) ved neste kall, med mindre pluginen ber om `hold_tick`. Når pluginen er deaktivert, gir kallene `stale_handle`.
+En tjeneste som feiler eller krasjer, får angret sitt eget arbeid og alt den kalte. Den som kalte tjenesten, får statusen og fortsetter. En kjørefeil belastes alltid tjenesten der den oppsto. Nok slike feil deaktiverer pluginen som for andre plugins. En WebAssembly-tjeneste som utløser en felle, får en [ny instans](capabilities-and-budgets.md#faults) ved neste kall. Ber pluginen om `hold_tick`, startes den på nytt i stedet. Når pluginen er deaktivert, gir kallene `stale_handle`.
 
 En spillerendring som tjenesten gjør, for eksempel et prefiks, tilhører tjenestepluginen. Den kan oppheve endringen, og endringen forsvinner når den deaktiveres.
 

@@ -266,7 +266,7 @@ A plugin forced to WASM keeps its capabilities: under `require-trusted-plugins=t
 - `usize` and `isize` are 32 bits, not 64.
 - `plugin-heap-mb` caps the memory of each of its instances rather than what one call holds, and that memory lasts between calls and never shrinks. Its calls share one instance, and a terrain plugin has up to 16 more for its worldgen stages.
 - A call over its time budget is stopped where it is, about 1 ms past it (16 ms on Windows). A native call is stopped only when its fuel runs out, where it was built with fuel, and one that returns late counts as a fault.
-- After a panic, a trap or a call stopped over its budget, the plugin's next call runs in a new instance, so whatever it kept in its own memory is gone. What the server keeps for it, such as its data and its tasks, stays. A plugin that asks for `hold_tick` gets no new instance: its later calls fault until it's reloaded or disabled.
+- After a panic, a trap or a call stopped over its budget, the plugin's next call runs in a new instance, so whatever it kept in its own memory is gone. What the server keeps for it, such as its data and its tasks, stays. A plugin that asks for `hold_tick`, as those converted from Java do, is started again from the beginning as the tick ends and loses what it hadn't saved.
 
 A replay runs the plugins in `plugins/` with the current `calcite.properties`, whatever the recording ran. Replaying a recording with a different `wasm-plugins` matches only where both builds behave the same.
 

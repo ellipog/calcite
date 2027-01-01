@@ -18,7 +18,8 @@
 /// infested block's silverfish, let out but for silk touch or where blocks don't drop (CAL-172). And a
 /// pack's `mob_experience` on a killer's gear, a crossbow's charge by its enchantments and a
 /// trident's loyalty (CAL-547). And a pack's `projectile_count` that asks of a mob loading its
-/// crossbow, worked out by its level (CAL-702).
+/// crossbow, worked out by its level (CAL-702), and what that mob's crossbow
+/// loads and spends with Infinity or a pack's `ammo_use`.
 module test.drops
 
 import nbt.snbt.{parse}
@@ -35,14 +36,19 @@ import world.digging.{enchanted_value, value_effect}
 import world.dispenser.{worn_by}
 import world.drops.{get_drops, loot_table_of, set_stack_component, spill_stack}
 import world.menu.{count_of, with_count}
-import world.mob.{charge_duration, charging_sounds, projectile_count, projectile_count_asks}
+import world.mob.{Mob, PILLAGER, charge_duration, charged_of, charging_sounds, projectile_count, projectile_count_asks}
+import world.body.{BodyFacts, EntitySound}
+import world.entity_data.{MOB_FLAGS, NO_AI_FLAG}
+import world.movement.{MovementStates}
+import world.paths.{PathTypeCache}
+import world.variants.{MobFacts}
 import worldgen.providers.{FloatProvider, GenContext}
 import worldgen.survive.{Env}
 import world.damage.{DamageTypes, resists}
 import world.environment.{Environment, Kind, Reading, Value}
 import world.clocks.{Clocks}
 import resources.identifier.{Identifier}
-import world.living.{after_absorb, after_magic_absorb, armor_share}
+import world.living.{LivingFacts, after_absorb, after_magic_absorb, armor_share}
 import world.loot.{Attacked, EffectCursor, LentAttribute, LentEntity, LentEnvironment, Loot, LootEntity, LootLoan, LootParams, PostAttack, context_float, context_int, distance_holds, enchanted_amount, equipment_drop_chance, hit_block_until, item_entity_value, item_filtered_value, mob_experience, post_attack_effects, post_attack_until, random_sequence, roll_table, spawned_effects, spawned_until, weapon_effects, worn_amount, worn_immune}
 import world.lent_world.{LentWorld}
 import world.scoreboard.{Objective, Scoreboard}
@@ -918,6 +924,7 @@ pub fn main() {
     contexts(f, level, loot, loaded.items.value.copy(), r.copy())
     crossbow_counts(f, level, loot, loaded.items.value.copy(), r.copy())
     shot_counted(f, r.copy())
+    crossbow_ammo(f, r.copy())
     dispensed(f, mut level, loot, r.copy())
     struck(f, mut level, loot, r.copy())
     dampening(loaded.items.value.copy())
@@ -1418,6 +1425,60 @@ fn shot_counted(f: Facts, given: own Registries) {
         }
         if theirs.next_int() != fresh.next_int() {
             panic("shot_counted for a {kind} drew from the shooter's random")
+        }
+    }
+}
+
+// Tick a pillager at full draw. Infinity spares ordinary arrows. The pack charges
+// two spectral arrows for the first shot and rolls its condition once per load.
+fn crossbow_ammo(f: Facts, given: own Registries) {
+    let double = #"{requirements:{type:"minecraft:all_of",terms:[{type:"minecraft:match_tool",predicate:{items:"minecraft:spectral_arrow"}},{type:"minecraft:random_chance",chance:1.0f}]},effect:{type:"minecraft:add",value:1}}"#
+    // Test the size of the original stack and a negative split.
+    let discount = #"{requirements:{type:"minecraft:match_tool",predicate:{items:"minecraft:arrow",count:3}},effect:{type:"minecraft:add",value:-2}}"#
+    let (items, loot) = mended_as(given, "\"minecraft:ammo_use\":[{double},{discount}]")
+    var level = Level.new(10, 10)
+    level.loot = some(Shared(loot))
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    var lf = LivingFacts.new(f)
+    lf.loot = level.loot.copy()
+    let kind = u32.wrap(items.builtin_id("entity_type", "minecraft:pillager")!)
+    let facts = MobFacts.vanilla(4, [1], [2])
+    let movement = MovementStates.new(f)
+    let body = BodyFacts.new(f)
+    let free = #"{id:"minecraft:arrow",components:{"minecraft:intangible_projectile":{}}}"#
+    let extra = #"{id:"minecraft:spectral_arrow",components:{"minecraft:intangible_projectile":{}}}"#
+    let multi = #""minecraft:mending":1,"minecraft:multishot":1"#
+    let shots: List<(str, str, i32, i32, String, usize)> = [
+        (#""minecraft:infinity":1"#, "arrow", 3, 3, "[{free}]", 1),
+        (multi, "spectral_arrow", 3, 1, "[\{id:\"minecraft:spectral_arrow\",count:2\},{extra},{extra}]", 2),
+        (multi, "spectral_arrow", 1, 1, "[{extra},{extra}]", 2),
+        (#""minecraft:mending":1"#, "spectral_arrow", 1, 1, "[]", 1),
+        (#""minecraft:mending":1"#, "arrow", 3, 4, "[]", 0),
+    ]
+    for (enchantments, name, before, left, expected, want_draws) in shots {
+        var mob = Mob.made(lf, facts, PILLAGER, kind, 7, 155, 0.5, 5.0, 0.5)
+        mob.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true)
+        mob.living.equipment[0] = some(armor(items, "crossbow", enchantments))
+        mob.living.equipment[1] = some(parse("\{id:\"minecraft:{name}\",count:{before}\}")!)
+        mob.living.start_using(0, 0)
+        mob.living.use_remaining = 71975
+        var random = TapedRandom.new(9)
+        random.tape("level")
+        mob.level_random = some(random)
+        var paths = PathTypeCache.new()
+        var sounds = List<EntitySound>()
+        mob.tick(lf, f, movement, body, level.ro_view(), items, mut paths, [], -64, false, mut sounds)
+        let held = mob.living.equipment[0].copy()!
+        let loaded = charged_of(held)
+        let remaining = count_of(mob.living.equipment[1])
+        if remaining != left or Tag.List(loaded.copy()) != parse(expected)! or mob.living.use_item != some(held) {
+            panic("pillager with {enchantments} and {before} {name} has {remaining} left and loaded {loaded}, want {left} and {expected}")
+        }
+        // Only a successful load draws the pitch of the loading sound.
+        var after = mob.level_random.take()!
+        let draws = after.take_lines().split("\n").count(|line| not line.is_empty())
+        if draws != want_draws {
+            panic("pillager with {enchantments} and {before} {name} drew {draws} times, want {want_draws}")
         }
     }
 }

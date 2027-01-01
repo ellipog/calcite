@@ -5,17 +5,20 @@
 /// whose guest gets a new instance, and all of it replays on 1 and 4 workers. A stop as it loads
 /// refuses the plugin, and one in a live reload leaves the old version answering or lets the new
 /// one take over. A guest's own memory starts over, for `on_unload` too, and its random numbers go
-/// on. Faults still add up to the limit, and a log made before replays as it went.
+/// on. Faults still add up to the limit, and a log made before replays as it went. A guest that asks
+/// for `hold_tick` is started again at the barrier instead, as all it knows is in that memory.
 module test.plugin_stopped_calls
 
 import plugin.abi_v1.{CALL_KIND_TASK, LOG_LEVEL_INFO, SCOPE_REGION}
 import plugin.clocks.{CPU_MARK, Decision, FRESH_MARK, encode}
 import plugin.isolation.{Budget, CLOCK_EPOCH, Clocked}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings}
+import plugin.notices.{why}
 import plugin.wasm.{WasmConfig, WasmLimits}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ServerboundPlayerAction}
 import protocol.state.{State}
+import server.i18n.{Locale}
 import server.link.{Link}
 import std.env.{variable}
 import std.fs.{copy_dir_all, exists, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
@@ -25,7 +28,7 @@ import std.pool.{set_workers}
 import std.thread.{sleep}
 import std.time.{Instant}
 import test.support.hostile.{Rig, packet, stopped}
-import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, recorded_with_data, replayed_with_data, run_child, run_child_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, recorded_with_data, replayed_with_data, run_child, run_child_on, served_with_data}
 import world.digging.{START_DESTROY_BLOCK}
 import world.pos.{BlockPos}
 
@@ -508,6 +511,8 @@ fn told(host: mut PluginHost) -> List<String> {
             Notice.Faulted(f) => rows.push("{f.handler} {f.kind.name()} {f.disabled}"),
             Notice.Reloaded(_, _, _, _, _) => rows.push("reloaded"),
             Notice.NotReloaded(_, _, _) => rows.push("not reloaded"),
+            Notice.StartedAgain(_, _) => rows.push("started again"),
+            Notice.NotStartedAgain(_, _) => rows.push("not started again"),
             Notice.Refused(_, _) => rows.push("refused"),
             _ => {},
         }
@@ -632,7 +637,9 @@ fn counter_guest() -> List<u8> {
     // log(context, level, text, 7), whose status is the answer of the function it ends.
     let logs: List<u8> = [0x20, 0, 0x41, level, 0x41, text, 0x41, 7, 0x10, 0, 0x0B]
     let version: List<u8> = [0, 0x41, 0x80, 0x80, 0x04, 0x0B]
-    let load: List<u8> = [0, 0x41, digit, 0x41, 53, 0x3A, 0, 0, 0x41, 0, 0x0B]
+    // A count in memory to 200,000, which takes more fuel than the version does, and then *digit = '5'.
+    let counts: List<u8> = [0, 0x03, 0x40, 0x41, 32, 0x41, 32, 0x28, 2, 0, 0x41, 1, 0x6A, 0x36, 2, 0, 0x41, 32, 0x28, 2, 0, 0x41, 0xC0, 0x9A, 0x0C, 0x49, 0x0D, 0, 0x0B]
+    let load = joined([counts, [0x41, digit, 0x41, 53, 0x3A, 0, 0, 0x41, 0, 0x0B]])
     // *digit += 1, then two more pages and a loop with no end where the target is 1.
     let count: List<u8> = [0, 0x41, digit, 0x41, digit, 0x2D, 0, 0, 0x41, 1, 0x6A, 0x3A, 0, 0]
     let spin: List<u8> = [0x20, 2, 0x42, 1, 0x51, 0x04, 0x40, 0x41, 2, 0x40, 0, 0x1A, 0x03, 0x40, 0x0C, 0, 0x0B, 0x0B]
@@ -660,10 +667,11 @@ fn joined(parts: List<List<u8>>) -> List<u8> {
     return out
 }
 
-// `bytes`, fewer than 128, after their number.
+// `bytes`, fewer than 16,384, after their number.
 fn counted(bytes: List<u8>) -> List<u8> {
-    assert(bytes.len() < 128)
-    return joined([[u8.wrap(bytes.len())], bytes.copy()])
+    let n = bytes.len()
+    assert(n < 16384)
+    return joined([if n < 128 { [u8.wrap(n)] } else { [u8.wrap((n & 127) | 128), u8.wrap(n >> 7)] }, bytes.copy()])
 }
 
 fn section(id: u8, parts: List<List<u8>>) -> List<u8> {
@@ -694,8 +702,9 @@ fn memory(dir: String) {
 }
 
 // A plugin that asks for `hold_tick`, as one converted from Java does, has all it knows in its own
-// memory, so it isn't given an empty one: its later calls fault until the limit disables it. An
-// operator who denies it the capability doesn't change that.
+// memory, so it isn't given an empty one: it's called no more until the barrier, where it's started
+// again with its `on_load`, and the limit still disables it. An operator who denies it the capability
+// doesn't change that.
 fn kept(dir: String) {
     for denied in [false, true] {
         let build = if denied { "paper-denied" } else { "paper" }
@@ -710,18 +719,111 @@ fn kept(dir: String) {
         assert(host.plugins[host.find("counter")!].guard.budgets.holds != denied, "denied {denied}")
         same_rows(called(mut host, "counter", 0), ["count 6"], "its first call")
         same_rows(called(mut host, "counter", 1), ["task out_of_fuel false"], "a stopped call")
-        same_rows(called(mut host, "counter", 0), ["task panicked false"], "the call after it isn't given an empty instance")
-        same_rows(reloads(mut host, dir.copy(), build, build, "counter"), ["on_unload panicked false", "reloaded", "count 6"], "a reload loads it again and calls its `on_reload`")
+        same_rows(called(mut host, "counter", 0), [], "it isn't called until it's started again")
+        assert(host.starts_due() == [u32.wrap(host.find("counter")!)] and host.start_again(), "it's started at the barrier")
+        same_rows(told(mut host), ["started again", "count 6"], "with its `on_load`, no `on_unload` and then its `on_reload`")
+        assert(host.starts_due().is_empty() and not host.start_again(), "and only once")
+        assert(host.plugins[host.find("counter")!].guard.budgets.holds != denied, "denied {denied} once it's started again")
+        same_rows(called(mut host, "counter", 0), ["count 7"], "the call after that")
+        same_rows(called(mut host, "counter", 1), ["task out_of_fuel false"], "a second stopped call")
+        same_rows(reloads(mut host, dir.copy(), build, build, "counter"), ["reloaded", "count 6"], "a reload of one that waits loads it too")
         assert(host.plugins[host.find("counter")!].guard.budgets.holds != denied, "denied {denied} after a reload")
         same_rows(called(mut host, "counter", 0), ["count 7"], "the call after that")
-        same_rows(called(mut host, "counter", 1), ["task out_of_fuel false"], "a stopped call of the reloaded one")
-        same_rows(called(mut host, "counter", 0), ["task panicked false"], "the call after it isn't given an empty instance either")
-        same_rows(called(mut host, "counter", 0), ["task panicked false"], "nor the next")
-        same_rows(called(mut host, "counter", 0), ["task panicked true"], "the fourth fault disables it")
+        // A reload begins counting its faults anew, and a start after a stopped call goes on counting.
+        for k in 1..4 {
+            same_rows(called(mut host, "counter", 1), ["task out_of_fuel false"], "stopped call {k} of the reloaded one")
+            assert(host.start_again(), "start {k} of the reloaded one")
+            same_rows(told(mut host), ["started again", "count 6"], "start {k} of the reloaded one")
+        }
+        same_rows(called(mut host, "counter", 1), ["task out_of_fuel true"], "the fourth disables it")
         same_rows(called(mut host, "counter", 0), [], "it's called no more")
+        assert(host.starts_due().is_empty() and not host.start_again(), "nor started")
         host.shutdown()
         same_rows(told(mut host), [], "nor as the server stops")
     }
+    kept_as_it_was(dir.copy())
+    kept_unstarted(dir)
+}
+
+// A counter with `hold_tick` in a folder of its own, with `more` in its manifest.
+fn keeper(dir: String, name: str, more: str, limit: i32) -> Settings {
+    make_dir_all("{dir}/{name}/plugins")!
+    write("{dir}/{name}/plugins/counter.wasm", counter_guest())!
+    write_text("{dir}/{name}/plugins/counter.toml", "id = \"counter\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"hold_tick\"]\n{more}")!
+    return swapper(dir, String(name), name, limit)
+}
+
+// Where it can't be started again, its later calls fault until the limit disables it: while inputs are
+// recorded, which have nothing for it, and where it says that it can't be reloaded.
+fn kept_as_it_was(dir: String) {
+    for recorded in [true, false] {
+        let name = if recorded { "kept-recorded" } else { "kept-pinned" }
+        var settings = keeper(dir.copy(), name, if recorded { "" } else { "reloadable = false\n" }, 3)
+        settings.terrain_inputs = recorded
+        var host = PluginHost.start(settings, [])
+        _ = host.take_notices()
+        same_rows(called(mut host, "counter", 1), ["task out_of_fuel false"], "{name}: a stopped call")
+        assert(host.starts_due().is_empty() and not host.start_again(), "{name}: it isn't started again")
+        same_rows(called(mut host, "counter", 0), ["task panicked false"], "{name}: its next call")
+        same_rows(called(mut host, "counter", 0), ["task panicked true"], "{name}: the third fault disables it")
+        host.shutdown()
+    }
+}
+
+// One that can't be started, here for a plugin it needs that's gone, is disabled and that's said. Where
+// plugins are never disabled, one that's stopped again right away waits before it's started once more.
+fn kept_unstarted(dir: String) {
+    let settings = keeper(dir.copy(), "kept-needs", "[dependencies]\nbase = \">=1.0\"\n", 5)
+    write("{dir}/plugins-kept-needs/base.wasm", counter_guest())!
+    write_text("{dir}/plugins-kept-needs/base.toml", "id = \"base\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = []\n")!
+    var host = started(settings)
+    same_rows(told(mut host), [], "both start")
+    same_rows(called(mut host, "counter", 1), ["task out_of_fuel false"], "a stopped call of one that needs another")
+    let base = host.find("base")!
+    host.plugins[base].enabled = false
+    assert(not host.start_again(), "it started without the plugin it needs")
+    host.plugins[base].enabled = true
+    same_rows(told(mut host), ["not started again"], "why it isn't there")
+    assert(not host.plugin_enabled("counter") and host.starts_due().is_empty(), "it's disabled")
+    same_rows(called(mut host, "counter", 0), [], "it's called no more")
+    host.shutdown()
+
+    // Its `on_load` runs out of fuel as it's started: the old one is put back, and then disabled. What's
+    // left is enough to set the instance up, for which Windows copies its first page of memory on fuel.
+    var failing = started(keeper(dir.copy(), "kept-failing", "", 5))
+    _ = told(mut failing)
+    same_rows(called(mut failing, "counter", 1), ["task out_of_fuel false"], "a stopped call of one that can't load")
+    if let w = mut failing.settings.wasm { w.limits.fuel_per_ms = 10 }
+    assert(not failing.start_again(), "it started with too little fuel")
+    var reasons = List<String>()
+    for n in failing.take_notices() {
+        if let Notice.NotStartedAgain(_, p) = n { reasons.push(why(p, Locale.En)) }
+    }
+    assert(reasons.len() == 1 and reasons[0].contains("on_load"), "its `on_load` fails: {reasons}")
+    assert(not failing.plugin_enabled("counter") and failing.starts_due().is_empty(), "it's disabled too")
+    same_rows(called(mut failing, "counter", 0), [], "it's called no more either")
+    failing.shutdown()
+
+    // Once plugins have held a tick up long enough, a later tick starts it.
+    var late = started(keeper(dir.copy(), "kept-late", "", 5))
+    _ = told(mut late)
+    same_rows(called(mut late, "counter", 1), ["task out_of_fuel false"], "a stopped call in a tick that's held up")
+    let most = late.settings.hold_start_ns
+    late.settings.hold_start_ns = 0
+    assert(late.starts_due().is_empty() and not late.start_again(), "it's started in a tick that's held up")
+    late.settings.hold_start_ns = most
+    assert(late.start_again(), "a later tick starts it")
+    late.shutdown()
+
+    var free = started(keeper(dir, "kept-free", "", 0))
+    _ = told(mut free)
+    same_rows(called(mut free, "counter", 1), ["task out_of_fuel false"], "the first stop where none disables it")
+    assert(free.start_again(), "its first start")
+    _ = told(mut free)
+    same_rows(called(mut free, "counter", 1), ["task out_of_fuel false"], "the second stop")
+    assert(free.starts_due().is_empty() and not free.start_again(), "it's started again at once")
+    same_rows(called(mut free, "counter", 0), [], "its calls while it waits")
+    free.shutdown()
 }
 
 // A log with no tape keeps that the clock stopped a mob's `mob_ai` call, but not after how much
@@ -737,6 +839,91 @@ fn unmeasured(dir: String) {
         assert(host.clocks_unmatched() == (0u64, 0usize))
         host.shutdown()
     }
+}
+
+// In a server that records nothing, the plugin of `scene`, here one that asks for `hold_tick`, is
+// started again a tick after a call of it crashed: nothing it registers as it loads is there twice, and
+// what the world keeps for it is as it was. The third crash disables it.
+fn served(dir: String) {
+    let home = join(dir.copy(), "served")
+    let plugins = join(home.copy(), "plugins")
+    copy_dir_all(join(dir, "plugins"), plugins.copy())!
+    for id in ["fragile", "asker"] {
+        let manifest = join(plugins.copy(), "{id}.toml")
+        let text = read_text(manifest.copy())!!.replace("\"commands\", ", "\"commands\", \"hold_tick\", ")
+        assert(text.contains("hold_tick"), "the manifest: {text}")
+        write_text(manifest, text)!
+    }
+    write_text(join(plugins, "capabilities.toml"), String(GRANTS).replace("tick-budget-ms = 100\nfault-limit = 1000", "tick-budget-ms = 100\nfault-limit = 3"))!
+    var rig = served_with_data(home.copy(), trusted(), join(home, "world"), true)
+    if let d = mut rig.server.driver.value { d.host.use_set_clock() }
+    var trace = List<String>()
+    rig.console("gamerule spawn_mobs false")
+    _ = rig.join("Steve")
+    rig.console("gamemode creative Steve")
+    rig.console("tp Steve 1.5 -60 0.5")
+    rig.accept_pending(0)
+    rig.tick_n(2)
+    rig.console("frag grant asker.given")
+    expect(mut rig, mut trace, "set up", ["command grant asker.given"])
+    for crash in 1..3 {
+        rig.console("frag here panic")
+        rig.console("frag here fine")
+        rig.tick_n(2)
+        var heard = List<String>()
+        if let d = mut rig.server.driver.value { heard = told_of(mut d.host) }
+        assert(heard == ["command panicked false", "started again"], "crash {crash}: {heard}")
+        rig.console("frag here fine")
+        types(mut rig, "frag here fine")
+        expect(mut rig, mut trace, "commands after crash {crash}", ["command here fine", "command here fine"])
+        rig.tick_n(20)
+        let (rows, beats) = said(mut rig)
+        assert(rows.is_empty() and beats == 10, "{beats} beats in 20 ticks after crash {crash}, and {rows}")
+        dig(mut rig, 3)
+        expect(mut rig, mut trace, "an event after crash {crash}", ["event 3"])
+        rig.console("setblock 3 -60 4 fragile:pane")
+        expect(mut rig, mut trace, "a block after crash {crash}", ["placed 3"])
+        rig.console("setblock 3 -60 4 minecraft:air")
+        types(mut rig, "asks given")
+        types(mut rig, "asks denied")
+        expect(mut rig, mut trace, "permissions after crash {crash}", ["given true", "denied false"])
+        rig.console("frag helper fine")
+        expect(mut rig, mut trace, "a service after crash {crash}", ["worked fine", "answered 7", "command helper fine"])
+    }
+    // A service stopped as its caller ran out of time had no fault, so the limit wouldn't end it: it's
+    // started again at once, but the next time not before some seconds have passed.
+    rig.console("frag asker burn")
+    rig.tick_n(2)
+    var stops = List<String>()
+    if let d = mut rig.server.driver.value { stops = told_of(mut d.host) }
+    assert(stops == ["failed -15", "command asker burn", "started again"], "a service stopped for its caller: {stops}")
+    rig.console("frag asker fine")
+    expect(mut rig, mut trace, "the service after it", ["worked fine", "answered 7", "command asker fine"])
+    types(mut rig, "asks given")
+    expect(mut rig, mut trace, "its command after it", ["given true"])
+    rig.console("frag asker burn")
+    rig.tick_n(2)
+    if let d = mut rig.server.driver.value { stops = told_of(mut d.host) }
+    assert(stops == ["failed -15", "command asker burn"], "the same again right away: {stops}")
+    if let d = rig.server.driver.value {
+        assert(d.host.plugin_enabled("asker") and d.host.plugins[d.host.find("asker")!].waits_to_start(), "the service doesn't wait to be started")
+    }
+
+    rig.console("frag here panic")
+    rig.tick_n(2)
+    var last = List<String>()
+    if let d = mut rig.server.driver.value {
+        last = told_of(mut d.host)
+        assert(not d.host.plugin_enabled("fragile") and d.host.starts_due().is_empty(), "it runs on after three crashes")
+    }
+    assert(last == ["command panicked true"], "the third crash: {last}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+// What `told` gives but the beats.
+fn told_of(host: mut PluginHost) -> List<String> {
+    return told(mut host).filter(|row| row != "beat")
 }
 
 // Where each fixture's built, under the test's folder.
@@ -767,6 +954,10 @@ pub fn main() {
     }
     if let dir = variable("CALCITE_STOPPED_REPLAY") {
         replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_STOPPED_SERVED") {
+        served(dir)
         return
     }
     if let dir = variable("CALCITE_STOPPED_SWAPS") {
@@ -800,7 +991,10 @@ pub fn main() {
         for workers in [1usize, 4usize] {
             run_child_on(NAME, "CALCITE_STOPPED_REPLAY", dir.copy(), workers, true)
         }
-        if wasm { run_child(NAME, "CALCITE_STOPPED_SWAPS", dir.copy(), true) }
+        if wasm {
+            run_child(NAME, "CALCITE_STOPPED_SWAPS", dir.copy(), true)
+            run_child(NAME, "CALCITE_STOPPED_SERVED", dir.copy(), true)
+        }
         remove_dir_all(dir)!
         println("{runtime} calls stopped in every kind, 1 and 4 worker replay")
     }

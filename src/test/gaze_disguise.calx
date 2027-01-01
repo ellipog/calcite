@@ -1,0 +1,80 @@
+/// A pack replaces the carved pumpkin with an iron helmet and air while a player looks at an
+/// enderman. An active creaking ignores the same player's gaze under the same conditions.
+module test.gaze_disguise
+
+import pack.repository.{Setup as PackSetup}
+import protocol.ids.{DATA_PACK_MAJOR}
+import protocol.play.{ON_GROUND, ServerboundMovePlayerRot}
+import protocol.state.{State}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{answer, load_vanilla_data, one_player, packet, stopped}
+import world.modes.{Difficulty, GameType}
+
+pub fn main() {
+    let dir = temp_dir()!
+    let packs = "{dir}/packs"
+    make_dir_all(packs.copy())!
+    var v = load_vanilla_data()
+    let on = DataPacks { enabled: [String("vanilla")], disabled: [] }
+    v.world.packs_setup = some(PackSetup { datapacks: packs.copy(), make: false, safe: false, init: true, features: VANILLA_FEATURES, config: on.copy() })
+    v.world.allow = some(AllowList.nothing())
+    let sounds = v.registries.value.find_builtin("sound_event")!
+    let freeze = v.registries.value.builtin[sounds].id_named("entity.creaking.freeze")!
+    let unfreeze = v.registries.value.builtin[sounds].id_named("entity.creaking.unfreeze")!
+    let (made, c) = one_player(v, RsaKey.generate(1024), "gaze-disguise", "Alex", true)
+    var rig = made
+    var data = LevelData.new_world("gaze", GameType.Survival, Difficulty.Normal, false, on, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), "gaze", "calcite")
+    rig.server.find_packs_at_start()
+    rig.console("time set midnight")
+    rig.console("gamemode survival Alex")
+    rig.console("tp Alex 0.5 -60 0.5")
+    rig.accept_pending(c)
+    // The test client accepts teleports facing south. Turn east to the enderman's eyes,
+    // 0.93 blocks above Alex's from eight blocks away. Keep both mobs still between checks.
+    rig.send(c, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: -6.63f32, flags: ON_GROUND }, State.Play))
+    rig.console("item replace entity Alex armor.head with carved_pumpkin")
+    rig.console(#"summon enderman 8.5 -60 0.5 {attributes:[{id:"minecraft:movement_speed",base:0.0d}]}"#)
+    rig.tick_n(16)
+    let ids = rig.server.mob_ids_for_test(0)
+    assert(ids.len() == 1, "expected just the enderman, got {ids}")
+    let enderman = ids[0]
+    assert(rig.server.mob_target(0, enderman) == none, "the default pumpkin failed to disguise Alex")
+
+    let tags = "{packs}/mask/data/minecraft/tags/item"
+    make_dir_all(tags.copy())!
+    write_text("{packs}/mask/pack.mcmeta", "\{\"pack\":\{\"description\":\"mask\",\"min_format\":{DATA_PACK_MAJOR},\"max_format\":{DATA_PACK_MAJOR}\}\}")!
+    write_text("{tags}/gaze_disguise_equipment.json", #"{"replace":true,"values":["minecraft:iron_helmet","minecraft:air"]}"#)!
+    rig.console("reload")
+    let enabled = answer(mut rig, "datapack list enabled")
+    assert(enabled.contains("file/mask"), "the disguise pack didn't load: {enabled}")
+    rig.console("item replace entity Alex armor.head with iron_helmet")
+    rig.clients[c].listening = true
+    rig.console(#"summon creaking 8.5 -60 4.5 {attributes:[{id:"minecraft:movement_speed",base:0.0d}]}"#)
+    rig.tick_n(24)
+    // Even a disguised player activates a creaking. Once active it can move under their gaze.
+    let target = rig.server.mob_target(0, enderman)
+    let unfroze = rig.clients[c].sound_ids.contains(unfreeze)
+    assert(target == none and unfroze, "wearing the tagged helmet, enderman target {target}, creaking unfroze {unfroze}")
+
+    // An empty head slot matches air, even with nothing else in the inventory.
+    rig.clients[c].sound_ids.clear()
+    let cleared = answer(mut rig, "clear Alex iron_helmet")
+    assert(cleared.contains("Removed 1 item"), "couldn't clear Alex's helmet: {cleared}")
+    rig.tick_n(12)
+    assert(rig.server.mob_target(0, enderman) == none and not rig.clients[c].sound_ids.contains(freeze), "the tag didn't hide a bare head")
+
+    // The pack removed the pumpkin, and holding the helmet doesn't count.
+    rig.console("item replace entity Alex weapon.offhand with iron_helmet")
+    rig.console("item replace entity Alex armor.head with carved_pumpkin")
+    rig.tick_n(16)
+    assert(rig.server.mob_target(0, enderman) == some(rig.clients[c].id), "the removed pumpkin still hid Alex from the enderman")
+    assert(rig.clients[c].sound_ids.contains(freeze), "the creaking ignored Alex in the removed pumpkin")
+    stopped(mut rig)
+    remove_dir_all(dir)!
+    println("ok")
+}
