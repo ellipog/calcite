@@ -17,7 +17,7 @@ const ROOTS: [str; 6] = ["plugins", "server", "wire", "host", "jobs", "vm"]
 
 /// The modules that list classes for others to look them up in, most of which the converter writes. What
 /// needs a part of the library for one of those names it as well.
-const LISTS: [str; 3] = ["enum_lines", "event_lists", "packet_lists"]
+const LISTS: [str; 4] = ["enum_lines", "entity_words", "event_lists", "packet_lists"]
 
 struct Node {
     /// The nodes it leads to.
@@ -56,7 +56,7 @@ pub fn read_reach(files: List<(String, String)>, constants: Map<String, String>,
         parts.push(r.split(name, text))
     }
     for (i, (name, text)) in files.enumerate() {
-        r.read(parts[i], text, names_in(name, text), constants, names)
+        r.read(parts[i], names_in(name, text), constants, names)
     }
     return r
 }
@@ -76,8 +76,18 @@ impl Reach {
         let rest = self.node("{name}.")
         var out: List<Part> = [Part { node: rest, text: String() }]
         var at: usize = 0
+        var in_import = false
         for line in text.lines() {
+            if in_import {
+                if line.contains("\}") {
+                    in_import = false
+                }
+                continue
+            }
             if line.starts_with("import ") {
+                if line.contains("\{") and not line.contains("\}") {
+                    in_import = true
+                }
                 continue
             }
             if at == 0 and (line.starts_with("fn ") or line.starts_with("pub fn ")) {
@@ -100,20 +110,7 @@ impl Reach {
         return out
     }
 
-    fn read(mut self, parts: List<Part>, text: String, around: Names, constants: Map<String, String>, names: Set<String>) {
-        // What's in a module can have come from any it imports.
-        let rest = self.node("{around.module_name}.")
-        for line in text.lines() {
-            if line.starts_with("import jrt.") {
-                let what = line[11..].copy()
-                let from = what[..what.find(".\{") ?? what.find(" as ") ?? what.len()].copy()
-                if let to = self.places.get("{from}.") {
-                    if not self.nodes[rest].calls.contains(to) {
-                        self.nodes[rest].calls.push(to)
-                    }
-                }
-            }
-        }
+    fn read(mut self, parts: List<Part>, around: Names, constants: Map<String, String>, names: Set<String>) {
         for p in parts {
             var found = Node()
             self.scan(p.text, around, constants, names, mut found)
@@ -159,6 +156,10 @@ impl Reach {
                 i += 1
             }
             let name = text[from..i].copy()
+            // A name immediately before `:` is a field label, parameter, or typed local, not a call.
+            if i < text.len() and text.byte_at(i) == b':' {
+                continue
+            }
             if from > 0 and text.byte_at(from - 1) == b'.' {
                 var start = from - 1
                 while start > 0 and is_name_byte(text.byte_at(start - 1)) {
@@ -178,19 +179,45 @@ impl Reach {
                         found.hooks.push(String(HANDLERS))
                     }
                 } else if let m = around.modules.find(whose) {
-                    self.add_call("{m}.{name}", mut found)
+                    if m == "classes" {
+                        if let class = constants.find(name) {
+                            if not is_asked(text, from, i) and not LISTS.any(|lm| lm == around.module_name) and not found.classes.contains(class) {
+                                found.classes.push(class.copy())
+                            }
+                        }
+                    } else {
+                        self.add_imported("{m}.{name}", mut found)
+                    }
                 }
                 continue
             }
-            if let class = constants.find(name) {
-                // Asking whether something is one makes none.
-                if not is_asked(text, from) and not LISTS.any(|m| m == around.module_name) and not found.classes.contains(class) {
-                    found.classes.push(class.copy())
+            if let whole = around.names.find(name) {
+                if whole.starts_with("classes.") {
+                    if let class = constants.find(whole[8..].copy()) {
+                        // Asking whether something is one makes none.
+                        if not is_asked(text, from, i) and not LISTS.any(|m| m == around.module_name) and not found.classes.contains(class) {
+                            found.classes.push(class.copy())
+                        }
+                    }
+                } else {
+                    self.add_imported(whole.copy(), mut found)
                 }
-            } else if let whole = around.names.find(name) {
-                self.add_call(whole.copy(), mut found)
             } else {
                 self.add_call("{around.module_name}.{name}", mut found)
+            }
+        }
+    }
+
+    fn add_imported(self, name: String, found: mut Node) {
+        if let to = self.places.get(name) {
+            if not found.calls.contains(to) {
+                found.calls.push(to)
+            }
+        } else if let dot = name.find(".") {
+            if let to = self.places.get(name[..dot + 1].copy()) {
+                if not found.calls.contains(to) {
+                    found.calls.push(to)
+                }
             }
         }
     }
@@ -240,8 +267,11 @@ impl Reach {
     }
 }
 
-// Whether the name at `at` is what `vm.is_a(o, NAME)` asks for, or `class == NAME`.
-fn is_asked(text: String, at: usize) -> bool {
+// Whether the name at `at..end` is what `vm.is_a(o, NAME)` asks for, `class == NAME`, or a match arm `NAME =>`.
+fn is_asked(text: String, at: usize, end: usize) -> bool {
+    if text[end..].starts_with(" =>") {
+        return true
+    }
     let line = if let n = text[..at].find_last("\n") { n + 1 } else { 0 }
     let before = text[line..at].copy()
     if before.ends_with(" == ") or before.ends_with(" != ") {
@@ -275,9 +305,24 @@ struct Names {
 
 fn names_in(module_name: String, text: String) -> Names {
     var out = Names { module_name: module_name.copy(), modules: Map(), names: Map() }
+    var pending = String()
     for line in text.lines() {
+        if not pending.is_empty() {
+            pending.push(' ')
+            pending.push_str(line.trim())
+            if line.contains("\}") {
+                read_import(pending, mut out.names, mut out.modules)
+                pending = String()
+            }
+            continue
+        }
         if line.starts_with("import jrt.") {
-            read_import(line[11..].copy(), mut out.names, mut out.modules)
+            let what = line[11..].copy()
+            if what.contains("\{") and not what.contains("\}") {
+                pending = what
+            } else {
+                read_import(what, mut out.names, mut out.modules)
+            }
         }
     }
     return out

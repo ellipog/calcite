@@ -1,5 +1,6 @@
 module tools.jar2calcite.emit
 
+import std.zlib.{Format, compress}
 import tools.jar2calcite.classfile.{ACC_STATIC, Member, Signature, is_half, signature}
 import tools.jar2calcite.ir.{Block, Body, CallKind, End, Kind, Label, Lambda, Stmt, Val, kind_of, loop_starts, reads}
 import tools.jar2calcite.parts.{Part, is_long, parts_of}
@@ -143,10 +144,16 @@ struct Writer {
     leaving: i32 = 0
     crossing: Set<i32> = Set()
     block_now: usize = 0
-    /// Where its `monitorenter`s that can wait are, by the block each starts now, and whether the
-    /// statement being written is a block's first.
+    /// Whether the statement being written is a block's first.
     entries_here: Set<usize> = Set()
     is_first: bool = false
+    /// Dead hook stub signatures already emitted, and compressed static tables for `resources.bin`.
+    dead_hooks: Set<String> = Set()
+    classes_data: List<u8> = []
+    materials_data: List<u8> = []
+    sounds_data: List<u8> = []
+    zones_data: List<u8> = []
+    dynamic_enums: bool = false
 }
 
 /// `p` as Calx, starting from `mains`, the main class of each plugin. `resources` is the files of each
@@ -213,13 +220,15 @@ pub fn write(given: own Program, mains: List<String>, resources: List<(String, L
     }
     try w.start(mains)
     let functions = w.p.functions.len()
-    let (held, data) = resource_module(resources)
-    return Written { files: [("jrt/classes.calx", class_constants(w.p)), ("resources.calx", held), ("code.calx", w.whole())], data: data, functions: functions }
+    let (held, data) = resource_module(resources, w.classes_data, w.materials_data, w.sounds_data, w.zones_data)
+    return Written { files: [("jrt/classes.calx", class_constants(w.p)), ("jrt/enum_lines.calx", w.enum_lines()), ("resources.calx", held), ("code.calx", w.whole())], data: data, functions: functions }
 }
 
-// The jar's own files, which the plugin reads with `getResource`.
-fn resource_module(resources: List<(String, List<u8>)>) -> (String, List<u8>) {
-    var out = String("module resources\n\nimport jrt.vm.\{Vm\}\n\n/// Puts the files from the plugin's jar in the machine.\npub fn add_resources(_vm: mut Vm) \{\n    _vm.touch()\n")
+// The jar's own files, which the plugin reads with `getResource`, plus compressed static tables.
+fn resource_module(resources: List<(String, List<u8>)>, classes: List<u8>, materials: List<u8>, sounds: List<u8>, zones: List<u8>) -> (String, List<u8>) {
+    let has_packed = not materials.is_empty() or not sounds.is_empty() or not zones.is_empty()
+    let zlib_import = if has_packed { "import std.zlib.\{Format, decompress\}\n" } else { "" }
+    var out = "module resources\n\nimport jrt.vm.\{Vm\}\n{zlib_import}\n/// Puts the files from the plugin's jar in the machine.\npub fn add_resources(_vm: mut Vm) \{\n    _vm.touch()\n"
     var data: List<u8> = []
     for (name, bytes) in resources {
         if let text = String.from_utf8(bytes.copy()) {
@@ -231,9 +240,26 @@ fn resource_module(resources: List<(String, List<u8>)>) -> (String, List<u8>) {
         }
     }
     out.push_str("\}\n")
-    if not data.is_empty() {
-        out.push_str("\n// As bytes, since they'd take twice the room as text.\nconst DATA: [u8; {data.len()}] = embed(\"{DATA_FILE}\")\n")
+    let classes_from = data.len()
+    data.extend(classes)
+    let classes_to = data.len()
+    out.push_str("\n/// The compressed table of classes, for `Vm.new_packed`.\npub fn classes_data() -> List<u8> \{\n    return DATA[{classes_from}..{classes_to}]\n\}\n")
+    if not materials.is_empty() {
+        let from = data.len()
+        data.extend(materials)
+        out.push_str("\n/// The compressed table of `Material` words.\npub fn material_words() -> String \{\n    return String.from_utf8(decompress(DATA[{from}..{data.len()}], Format.Raw, 1 << 20)!)!\n\}\n")
     }
+    if not sounds.is_empty() {
+        let from = data.len()
+        data.extend(sounds)
+        out.push_str("\n/// The compressed table of `Sound` words.\npub fn sound_words() -> String \{\n    return String.from_utf8(decompress(DATA[{from}..{data.len()}], Format.Raw, 1 << 20)!)!\n\}\n")
+    }
+    if not zones.is_empty() {
+        let from = data.len()
+        data.extend(zones)
+        out.push_str("\n/// The compressed table of time zone rules.\npub fn zone_words() -> String \{\n    return String.from_utf8(decompress(DATA[{from}..{data.len()}], Format.Raw, 1 << 20)!)!\n\}\n")
+    }
+    out.push_str("\n// As bytes, since they'd take twice the room as text.\nconst DATA: [u8; {data.len()}] = embed(\"{DATA_FILE}\")\n")
     return (out, data)
 }
 
@@ -1149,12 +1175,17 @@ impl Writer {
         }
     }
 
-    // A method the library calls only from code this plugin never gets to.
+    // A method the library calls only from code this plugin never gets to, shared by signature.
     fn dead_hook(mut self, h: usize) ! String {
         let call = self.p.virtuals[h].copy()
         let (kinds, names, result) = try hook_shape(call)
-        self.header("dead_{h}", kinds, names, result)
-        let c = self.absent("{call.owner}.{call.name}{call.desc}, which nothing here calls", result)
+        let stub = dead_name(kinds, result)
+        if self.dead_hooks.contains(stub) {
+            return
+        }
+        self.dead_hooks.insert(stub.copy())
+        self.header(stub, kinds, names, result)
+        let c = self.absent("a method nothing here calls", result)
         self.arm_alone(c, result)
         self.out.push_str("\}\n")
     }
@@ -2935,7 +2966,7 @@ impl Writer {
         }
         // Writing the code can name an array the program didn't have.
         self.p.link_arrays()
-        self.out.push_str("\nconst CLASSES: str = #\"\n")
+        var classes_text = String()
         let (ranked, ranks) = self.ranks()
         // How many words of bits they get, with an empty one after each class's and one before all.
         var words: usize = 1
@@ -2947,15 +2978,14 @@ impl Writer {
             words += last + 1
         }
         let class_count = self.p.classes.len()
-        self.out.push_str("    {class_count} {words} {ranked.map(|a| "{a}").join(",")}\n")
+        classes_text.push_str("{class_count} {words} {ranked.map(|a| "{a}").join(",")}\n")
         var before = String()
         for (i, c) in self.p.classes.enumerate() {
             let kind = match c.origin {
                 Unknown => if self.p.reflected.elsewhere.contains(i32.wrap(i)) { "e" } else { "u" },
                 _ => if c.is_interface { "i" } else if self.p.is_abstract(i32.wrap(i)) { "a" } else { "c" },
             }
-            // The table splits at spaces and is a raw string, so a name that isn't an ordinary one is
-            // set after it's read.
+            // The table splits at spaces, so a name that isn't an ordinary one is set after it's read.
             var name = c.name.copy()
             if not is_ordinary(name) {
                 name = "?"
@@ -2969,9 +2999,10 @@ impl Writer {
             let shared = same_start(before, name)
             let parent = if c.parent < 0 { String("-") } else { "{c.parent}" }
             let gap = if others.is_empty() { "" } else { " " }
-            self.out.push_str("    {shared}{kind}{name[shared..]} {c.refs} {c.prims} {parent}{gap}{others.map(|a| "{ranks[a]}").join(",")}\n")
+            classes_text.push_str("{shared}{kind}{name[shared..]} {c.refs} {c.prims} {parent}{gap}{others.map(|a| "{ranks[a]}").join(",")}\n")
             before = name.copy()
         }
+        self.classes_data = compress(classes_text.to_bytes(), Format.Raw, 9)
         if not self.set_up_by_number().is_empty() {
             rows.push_str("    vm.set_up = set_up_class\n")
         }
@@ -3024,7 +3055,7 @@ impl Writer {
         let text_count = self.texts.len()
         let static_refs = self.p.static_refs
         let static_prims = self.p.static_prims
-        self.out.push_str("    \"#\n\nconst TEXTS: [str; {text_count}] = [\n")
+        self.out.push_str("\nconst TEXTS: [str; {text_count}] = [\n")
         for (i, t) in self.texts.enumerate() {
             self.out.push_str("    {quoted(t)},\n")
             if without_halves(t) != t {
@@ -3042,15 +3073,48 @@ impl Writer {
             self.out.push_str("]\n\nfn null_words(place: i32) -> String \{\n    return null_places.null_words(NULL_TEXTS, NULL_PLACES[usize.wrap(place)])\n\}\n")
         }
         self.mirrors()
-        self.out.push_str("\n/// A machine with the plugin's classes, before any of its code has run.\npub fn start() -> Vm \{\n    var vm = Vm.new(CLASSES, {static_refs}, {static_prims}, Hooks \{\n")
+        self.out.push_str("\n/// A machine with the plugin's classes, before any of its code has run.\npub fn start() -> Vm \{\n    var vm = Vm.new_packed(classes_data(), {static_refs}, {static_prims}, Hooks \{\n")
         for (i, h) in self.p.lib.hooks.enumerate() {
             if not self.p.is_live(i) {
-                self.out.push_str("        {h.field}: dead_{i},\n")
+                let (kinds, _, result) = try hook_shape(self.p.virtuals[i].copy())
+                self.out.push_str("        {h.field}: {dead_name(kinds, result)},\n")
             } else if self.p.virtual_waits[i] {
                 self.out.push_str("        {h.field}: pinned_{i},\n")
                 rows.push_str("    vm.pausable.{h.field} = call_{i}_{plain(h.name)}\n")
             } else {
                 self.out.push_str("        {h.field}: call_{i}_{plain(h.name)},\n")
+            }
+        }
+        let dynamic_enums = mains.is_empty() or self.p.uses("reflection.class_called") or self.p.uses("reflection.get_enum_constants") or self.p.uses("lang.enum_value_of") or self.p.uses("registries.registry_ref") or self.p.uses("registries.registry_constant")
+        self.dynamic_enums = dynamic_enums
+        let needs_materials = dynamic_enums or self.needs_class("org/bukkit/Material")
+        let needs_sounds = dynamic_enums or self.needs_class("org/bukkit/Sound") or self.needs_class("org/bukkit/craftbukkit/CraftSound")
+        let needs_zones = mains.is_empty() or self.p.uses("zones.is_zone") or self.p.uses("zones.names") or self.p.uses("zones.load")
+        if needs_materials {
+            if mains.is_empty() {
+                self.modules.insert("enums_bukkit", true)
+                rows.push_str("    vm.material_words = enums_bukkit.material_words\n")
+            } else {
+                self.materials_data = pack_raw_const(self.p.lib.files, "jrt/enums_data.calx", "MATERIALS")
+                rows.push_str("    vm.material_words = material_words\n")
+            }
+        }
+        if needs_sounds {
+            if mains.is_empty() {
+                self.modules.insert("enums_bukkit", true)
+                rows.push_str("    vm.sound_words = enums_bukkit.sound_words\n")
+            } else {
+                self.sounds_data = pack_raw_const(self.p.lib.files, "jrt/enums_data.calx", "SOUNDS")
+                rows.push_str("    vm.sound_words = sound_words\n")
+            }
+        }
+        if needs_zones {
+            if mains.is_empty() {
+                self.modules.insert("zones", true)
+                rows.push_str("    vm.zone_words = zones.default_words\n")
+            } else {
+                self.zones_data = pack_quoted_const(self.p.lib.files, "jrt/zone_data.calx", "ZONES")
+                rows.push_str("    vm.zone_words = zone_words\n")
             }
         }
         if self.modules.contains("players") and self.modules.contains("inventories") {
@@ -3293,10 +3357,82 @@ impl Writer {
             }
             out.push_str("import jrt.{m}\n")
         }
-        out.push_str("import resources.\{add_resources\}\n")
+        var res_imports: List<String> = [String("add_resources"), String("classes_data")]
+        if not self.materials_data.is_empty() {
+            res_imports.push(String("material_words"))
+        }
+        if not self.sounds_data.is_empty() {
+            res_imports.push(String("sound_words"))
+        }
+        if not self.zones_data.is_empty() {
+            res_imports.push(String("zone_words"))
+        }
+        out.push_str("import resources.\{{res_imports.join(", ")}\}\n")
         out.push_str(self.out)
         return out
     }
+
+    fn needs_class(self, name: String) -> bool {
+        let id = self.p.class_ids.get(name) else return false
+        return self.p.has_made(id) or self.p.has_calls_to(id) or self.p.named.contains(id)
+    }
+
+    fn enum_lines(self) -> String {
+        var names: List<String> = []
+        var arms = String()
+        for c in self.p.lib.classes {
+            if c.words.is_empty() {
+                continue
+            }
+            if not self.dynamic_enums and not self.needs_class(c.name) {
+                continue
+            }
+            names.push(c.constant.copy())
+            arms.push_str("        {c.constant} => \"{c.words.join(" ")}\",\n")
+        }
+        if names.is_empty() {
+            return "module jrt.enum_lines\n\n/// The constants of an enum whose line in `classes/` has them.\npub fn line_words(_class: i32) -> str \{\n    return \"\"\n\}\n"
+        }
+        return "module jrt.enum_lines\n\nimport jrt.classes.\{{names.join(", ")}\}\n\n/// The constants of an enum whose line in `classes/` has them.\npub fn line_words(class: i32) -> str \{\n    return match class \{\n{arms}        _ => \"\",\n    \}\n\}\n"
+    }
+}
+
+fn file_text(files: List<(String, String)>, path: str) -> String {
+    for (name, text) in files {
+        if name == path {
+            return text.copy()
+        }
+    }
+    panic("missing runtime file {path}")
+}
+
+fn pack_raw_const(files: List<(String, String)>, path: str, name: str) -> List<u8> {
+    let text = file_text(files, path)
+    let marker = "pub const {name}: str = #\"\n"
+    let start = (text.find(marker) ?? panic("missing {name} in {path}")) + marker.len()
+    let rest = text[start..]
+    let end = rest.find("\n    \"#") ?? panic("unterminated {name} in {path}")
+    let normalized = rest[..end].split_whitespace().join(" ")
+    return compress(normalized.to_bytes(), Format.Raw, 9)
+}
+
+fn pack_quoted_const(files: List<(String, String)>, path: str, name: str) -> List<u8> {
+    let text = file_text(files, path)
+    let marker = "pub const {name}: str = \""
+    let start = (text.find(marker) ?? panic("missing {name} in {path}")) + marker.len()
+    let rest = text[start..]
+    let end = rest.find("\"") ?? panic("unterminated {name} in {path}")
+    let body = rest[..end].replace("\\n", "\n")
+    return compress(body.to_bytes(), Format.Raw, 9)
+}
+
+fn dead_name(kinds: List<Kind>, result: String) -> String {
+    var sig = String()
+    for k in kinds {
+        sig.push_str(letter(k))
+    }
+    let ret = if result == "V" { "v" } else { letter(kind_of(result)) }
+    return "dead_{sig}_{ret}"
 }
 
 // Whether a logger gets its name from the class that asks for it.
