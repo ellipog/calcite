@@ -163,7 +163,7 @@ import storage.generators.{CONFIGS_MAX, GeneratorPin, PACK_PART, PinPart, PinPro
 import storage.pin.{Pin, pin_first, pin_read}
 import world.chunk.{BlockStates, Chunk, RegionEdit}
 import worldgen.provider_starts.{encode_starts}
-import worldgen.shared_cache.{SharedCache}
+import worldgen.shared_cache.{CacheThreads, SharedCache}
 
 // How much of other plugins' time in one tick lets another of their block entities be read, on a server
 // without a watchdog.
@@ -1984,8 +1984,8 @@ impl Plugin {
         return some(plan)
     }
 
-    fn shared_cache(mut self) -> Shared<SharedCache>? {
-        if self.shared == none { self.shared = some(Shared(SharedCache.new())) }
+    fn shared_cache(mut self, threads: Shared<CacheThreads>) -> Shared<SharedCache>? {
+        if self.shared == none { self.shared = some(Shared(SharedCache.new(threads.copy()))) }
         return self.shared.copy()
     }
 
@@ -4682,6 +4682,8 @@ pub struct PluginHost {
     pub permission_conflict: Notice? = none
     pub worldgen_conflicts: List<Notice> = []
     generation_policy: Selection = Selection()
+    // What keeps the plugins' shared caches from waiting for each other, from the first one (CAL-2663).
+    generator_threads: Shared<CacheThreads>? = none
     stage_claims: List<(usize, String, StageClaim)> = []
     // The claims of the plugins disabled since, for a dimension opened after.
     lost_claims: List<Claimant> = []
@@ -6803,7 +6805,7 @@ impl PluginHost {
         let handler = if stage == WORLDGEN_LOCATE { String("worldgen.locate_structure") } else if stage == WORLDGEN_LOCATE_BIOME { String("worldgen.locate_biome") } else { String("worldgen.spawn_position") }
         self.bindings.worldgen_raw_seed = some(seed)
         self.bindings.worldgen_config = self.config_in(i, world)
-        self.bindings.worldgen_shared = self.plugins[i].shared_cache()
+        self.bindings.worldgen_shared = self.plugins[i].shared_cache(self.cache_threads())
         self.bindings.worldgen_world = world
         let out = self.call(i, handler, SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input, slot: SLOT_WORLDGEN)
         self.bindings.worldgen_raw_seed = none
@@ -7112,6 +7114,13 @@ impl PluginHost {
         return choices
     }
 
+    fn cache_threads(mut self) -> Shared<CacheThreads> {
+        if let made = self.generator_threads { return made.copy() }
+        let made = Shared(CacheThreads.new())
+        self.generator_threads = some(made.copy())
+        return made
+    }
+
     fn terrain_choice(mut self, i: usize, claim: AbiHandle, info: StageInfo, seed: i64) -> TerrainChoice? {
         let ops = self.generation_policy.for_stage(info.stage, self.stage_claims).claim_ops(claim)
         var b = Bindings.empty(none)
@@ -7125,7 +7134,7 @@ impl PluginHost {
         b.worldgen_config = self.config_in(i, info.world)
         var slot = self.plugins[i].terrain_plan(self.settings, b, info, seed, claim) else return none
         slot.ops = ops
-        slot.shared = self.plugins[i].shared_cache()
+        slot.shared = self.plugins[i].shared_cache(self.cache_threads())
         slot.whole = self.generation_policy.for_stage(info.stage, self.stage_claims).claim_owns(claim)
         if self.plugins[i].pool == none {
             if self.settings.terrain_inputs { self.plugins[i].guard.input_time(0) }

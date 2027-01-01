@@ -3,9 +3,12 @@
 /// the config alone, so which worker keeps it, and whether it's still there, changes no chunk.
 ///
 /// The first call to miss a key works its bytes out, and the others that want it wait until it has
-/// put them or ends. A call that would wait on itself through others works them out too.
+/// put them or ends. A call that would wait on itself through others works them out too. So does one
+/// that runs inside a call with keys others wait for, in any plugin's cache: were it to wait, two
+/// threads could each have what the other wants.
 module worldgen.shared_cache
 
+import std.stacks.{thread_id}
 import std.sync.{Held, Lock, wait_word, wake_all}
 import std.thread
 import std.thread.{Task}
@@ -30,10 +33,49 @@ struct Entry {
     read: u64
 }
 
-// A key the call `owner` is working the bytes out for, and whether a call waits for it.
+// A key the call `owner` is working the bytes out for, on `thread`, and whether a call waits for it.
 struct Flight {
     owner: u64
+    thread: u64
     waited: bool = false
+}
+
+/// The call on each thread that works keys out for others, and how many, in all the caches made
+/// with it. A call inside that one has none, so a thread has one such call at most.
+@handle
+pub struct CacheThreads {
+    // Taken with a cache's own lock held, never the other way round.
+    lock: Lock
+    // A `Box<Map<u64, (u64, usize)>>`'s, as `SharedCache.state` is.
+    working: u64
+}
+
+impl CacheThreads {
+    pub fn new() -> CacheThreads {
+        unsafe { return CacheThreads { lock: Lock.new("the generators' shared caches"), working: u64(Box(Map<u64, (u64, usize)>()).into_ptr().addr()) } }
+    }
+
+    fn drop(mut self) {
+        unsafe { _ = usize.wrap(self.working).to_ptr<Map<u64, (u64, usize)>>().to_box() }
+    }
+
+    // Adds `by` keys to those the call `owner` works out on the thread `on`, and gives whether another call
+    // there has some.
+    fn count(self, on: u64, owner: u64, by: i32) -> bool {
+        unsafe {
+            let held = self.lock.take_brief()
+            var all = usize.wrap(self.working).to_ptr<Map<u64, (u64, usize)>>().to_box()
+            let (has, keys) = all.value.get(on) ?? (owner, 0usize)
+            let other = has != owner
+            if not other and by != 0 {
+                let left = if by > 0 { keys + 1 } else { keys.saturating_sub(1) }
+                if left == 0 { _ = all.value.remove(on) } else { all.value.insert(on, (owner, left)) }
+            }
+            _ = all.into_ptr()
+            held.give()
+            return other
+        }
+    }
 }
 
 struct CacheState {
@@ -73,21 +115,23 @@ impl CacheState {
         return true
     }
 
-    fn take_off(mut self, owner: u64, key: List<u8>) {
+    // Whether the call `owner` is now the one that works `key` out.
+    fn take_off(mut self, owner: u64, on: u64, key: List<u8>) -> bool {
         if not self.working.contains(owner) { self.working.insert(owner, Set<List<u8>>()) }
-        if self.working[owner].len() >= MAX_FLIGHTS { return }
+        if self.working[owner].len() >= MAX_FLIGHTS { return false }
         self.working[owner].insert(key.copy())
-        self.flights.insert(key.copy(), Flight { owner: owner })
+        self.flights.insert(key.copy(), Flight { owner: owner, thread: on })
+        return true
     }
 
-    // Ends the flight for `key`, and gives whether a call waits for it.
-    fn land(mut self, key: List<u8>) -> bool {
-        let flight = self.flights.remove(key) else return false
+    // Ends the flight for `key`, and gives it.
+    fn land(mut self, key: List<u8>) -> Flight? {
+        let flight = self.flights.remove(key) else return none
         if self.working.contains(flight.owner) {
             self.working[flight.owner].remove(key)
             if self.working[flight.owner].is_empty() { _ = self.working.remove(flight.owner) }
         }
-        return flight.waited
+        return some(flight)
     }
 
     // Keeps `bytes` under `key`, and gives what made way for them, to free once the lock is let go.
@@ -129,12 +173,15 @@ pub struct SharedCache {
     // A `Box<u32>`'s. The calls that wait sleep on it, and it goes up when a key one waits for is
     // no longer worked out.
     turn: u64
+    threads: Shared<CacheThreads>
 }
 
 impl SharedCache {
-    pub fn new(limit: u64 = SHARED_CACHE_BYTES) -> SharedCache {
+    /// A cache whose calls may run inside those of the others made with the same `threads`.
+    pub fn new(threads: own Shared<CacheThreads>, limit: u64 = SHARED_CACHE_BYTES) -> SharedCache {
         unsafe {
             return SharedCache {
+                threads: threads,
                 lock: Lock.new("a generator's shared cache"),
                 state: u64(Box(CacheState { limit: limit }).into_ptr().addr()),
                 turn: u64(Box(0u32).into_ptr().addr()),
@@ -169,15 +216,20 @@ impl SharedCache {
 
     /// Whether `key` is kept, `out` set to its bytes where it is. Where another call is working
     /// them out, this waits for it. Where none is, the call `owner` is to: the others wait until it
-    /// puts them or `leave`s. A call whose `owner` is 0 neither waits nor keeps others waiting.
-    pub fn get(self, owner: u64, key: List<u8>, out: mut List<u8>) -> bool {
+    /// puts them or `leave`s. A call whose `owner` is 0 neither waits nor keeps others waiting, and
+    /// nor does one while another call on its thread, which it runs inside, has keys others wait for.
+    pub fn get(self, owner: u64, key: List<u8>, out: mut List<u8>) -> bool { return self.ask(0, owner, key, mut out) }
+
+    // As `get`, on the thread `asker`, which is this one where it's 0.
+    fn ask(self, asker: u64, owner: u64, key: List<u8>, out: mut List<u8>) -> bool {
         var open = self.open()
         var found = open.state.value.read(key)
-        if found == none and owner != 0 {
+        let on = if found != none or owner == 0 { 0u64 } else if asker != 0 { asker } else { thread_id() }
+        if on != 0 and not self.threads.value.count(on, owner, 0) {
             let began = unsafe { Instant.now() }
             while not open.state.value.closed {
                 if not open.state.value.flights.contains(key) {
-                    open.state.value.take_off(owner, key)
+                    if open.state.value.take_off(owner, on, key) { _ = self.threads.value.count(on, owner, 1) }
                     break
                 }
                 let waited = unsafe { Instant.now() }.nanos_since(began)
@@ -201,13 +253,20 @@ impl SharedCache {
         return true
     }
 
+    // Ends the flight for `key` in the open state, and gives whether a call waits for it.
+    fn land(self, open: mut Open, key: List<u8>) -> bool {
+        let flight = open.state.value.land(key) else return false
+        _ = self.threads.value.count(flight.thread, flight.owner, -1)
+        return flight.waited
+    }
+
     /// Ends the call `owner`: what it was working out and didn't put is anyone's again.
     pub fn leave(self, owner: u64) {
         var open = self.open()
         var wake = false
         if let keys = open.state.value.working.remove(owner) {
             for key in keys {
-                if open.state.value.land(key) { wake = true }
+                if self.land(mut open, key) { wake = true }
             }
         }
         self.shut(open, wake)
@@ -220,7 +279,7 @@ impl SharedCache {
         var dropped = List<Entry>()
         var wake = false
         if not open.state.value.closed {
-            wake = open.state.value.land(key)
+            wake = self.land(mut open, key)
             dropped = open.state.value.keep(key, bytes)
         }
         self.shut(open, wake)
@@ -230,6 +289,7 @@ impl SharedCache {
     /// Drops all that's kept, ends every wait, and keeps nothing from now on.
     pub fn close(self) {
         var open = self.open()
+        for (_, flight) in open.state.value.flights { _ = self.threads.value.count(flight.thread, flight.owner, -1) }
         open.state.value = CacheState { limit: 0, closed: true }
         self.shut(open, wake: true)
     }
@@ -248,6 +308,36 @@ impl SharedCache {
         let flights = open.state.value.flights.len()
         self.shut(open)
         return (held, flights)
+    }
+}
+
+fn alone(limit: u64 = SHARED_CACHE_BYTES) -> SharedCache { return SharedCache.new(Shared(CacheThreads.new()), limit) }
+
+// A call `owner` that misses `key` in one cache, and asks for the key `inner` of the other from
+// inside, as a wrapped plugin's call does, once told that the other thread's call has that.
+struct WrapCall {
+    outside: Shared<SharedCache>
+    inside: Shared<SharedCache>
+    owner: u64
+    key: List<u8>
+    inner: List<u8>
+    turns: Receiver<bool>
+    done: Sender<bool>
+}
+
+impl Task for WrapCall {
+    fn run(own self) {
+        thread.set_name("Cache test")
+        var out = List<u8>()
+        self.done.send(self.outside.value.get(self.owner, self.key, mut out))
+        _ = self.turns.wait()
+        self.done.send(self.inside.value.get(self.owner + 1, self.inner, mut out))
+        self.inside.value.leave(self.owner + 1)
+        _ = self.turns.wait()
+        // What it put is there for a call inside it.
+        self.outside.value.put(self.key, [1])
+        self.done.send(self.outside.value.get(self.owner + 1, self.key, mut out))
+        self.outside.value.leave(self.owner)
     }
 }
 
@@ -275,7 +365,7 @@ impl Task for TestCall {
 
 @test
 fn one_call_works_a_key_out_for_all() {
-    let cache = Shared(SharedCache.new())
+    let cache = Shared(alone())
     let key: List<u8> = [1, 2]
     var out = List<u8>()
     assert(not cache.value.get(1, key, mut out), "nothing's kept yet")
@@ -300,7 +390,7 @@ fn one_call_works_a_key_out_for_all() {
 
 @test
 fn a_call_that_ends_without_putting_hands_the_key_on() {
-    let cache = Shared(SharedCache.new())
+    let cache = Shared(alone())
     let key: List<u8> = [3]
     var out = List<u8>()
     assert(not cache.value.get(1, key, mut out), "nothing's kept yet")
@@ -319,9 +409,9 @@ fn a_call_that_ends_without_putting_hands_the_key_on() {
 
 @test
 fn calls_that_would_wait_for_each_other_dont() {
-    let cache = Shared(SharedCache.new())
+    let cache = Shared(alone())
     var out = List<u8>()
-    assert(not cache.value.get(1, [1], mut out) and not cache.value.get(2, [2], mut out), "a key each")
+    assert(not cache.value.get(1, [1], mut out) and not cache.value.ask(2, 2, [2], mut out), "a key each")
     var found = Receiver<(bool, List<u8>)>()
     let turn = Receiver<bool>()
     var next = turn.sender()
@@ -336,9 +426,59 @@ fn calls_that_would_wait_for_each_other_dont() {
 }
 
 @test
+fn calls_inside_others_dont_wait_across_caches() {
+    let threads = Shared(CacheThreads.new())
+    let ridge = Shared(SharedCache.new(threads.copy()))
+    let cave = Shared(SharedCache.new(threads.copy()))
+    var done = Receiver<bool>()
+    var turns = List<Sender<bool>>()
+    var running = List<Thread>()
+    let began = unsafe { Instant.now() }
+    for (outside, inside, owner) in [(ridge.copy(), cave.copy(), 11u64), (cave.copy(), ridge.copy(), 21u64)] {
+        let turn = Receiver<bool>()
+        turns.push(turn.sender())
+        running.push(unsafe { Thread.spawn(WrapCall { outside: outside.copy(), inside: inside.copy(), owner: owner, key: [u8.wrap(owner)], inner: [u8.wrap(32 - owner)], turns: turn, done: done.sender() }) })
+    }
+    for _ in 0..2 { assert(not done.wait()!, "a key each to work out") }
+    for turn in mut turns { turn.send(true) }
+    for _ in 0..2 { assert(not done.wait()!, "each works the other's out too") }
+    assert(unsafe { Instant.now() }.nanos_since(began) < 10000000000, "they waited for each other")
+    assert(ridge.value.calls_for_test() == (1, 0) and cave.value.calls_for_test() == (1, 0), "the calls inside have no key others wait for")
+    for turn in mut turns { turn.send(true) }
+    for _ in 0..2 { assert(done.wait()!, "what each put is kept") }
+    while let t = running.pop() { t.join() }
+    assert(ridge.value.calls_for_test() == (0, 0) and cave.value.calls_for_test() == (0, 0), "nothing's left")
+}
+
+@test
+fn a_call_inside_its_own_plugins_doesnt_wait_for_it() {
+    let cache = alone()
+    var out = List<u8>()
+    assert(not cache.get(1, [1], mut out), "1 works it out")
+    let began = unsafe { Instant.now() }
+    assert(not cache.get(2, [1], mut out) and not cache.get(2, [2], mut out), "nor has 2 them")
+    assert(unsafe { Instant.now() }.nanos_since(began) < 10000000000, "it waited for the call it's in")
+    assert(cache.held_for_test().1 == 1, "2 has no key others wait for")
+    cache.leave(1)
+    assert(not cache.get(2, [2], mut out) and cache.held_for_test().1 == 1, "once 1 has ended, 2 has")
+}
+
+@test
+fn closing_frees_the_threads_of_its_calls() {
+    let threads = Shared(CacheThreads.new())
+    let ridge = SharedCache.new(threads.copy())
+    let cave = SharedCache.new(threads.copy())
+    var out = List<u8>()
+    assert(not ridge.get(1, [1], mut out) and not cave.get(2, [1], mut out), "nothing's kept yet")
+    assert(cave.held_for_test().1 == 0, "1 has a key")
+    ridge.close()
+    assert(not cave.get(2, [1], mut out) and cave.held_for_test().1 == 1, "1's key is gone with its cache")
+}
+
+@test
 fn the_least_lately_read_makes_way() {
     // Room for three values of 100 bytes.
-    let cache = SharedCache.new(3 * (ENTRY_BYTES + 101))
+    let cache = alone(3 * (ENTRY_BYTES + 101))
     var out = List<u8>()
     for i in 1..=3u8 { cache.put([i], [i; 100]) }
     assert(cache.held_for_test().0 == 3 * (ENTRY_BYTES + 101), "each counts its key, its bytes and what it takes to keep: {cache.held_for_test().0}")
@@ -354,7 +494,7 @@ fn the_least_lately_read_makes_way() {
 
 @test
 fn a_value_with_no_room_isnt_kept() {
-    let cache = SharedCache.new(ENTRY_BYTES + 101)
+    let cache = alone(ENTRY_BYTES + 101)
     var out = List<u8>()
     cache.put([1], [1; 100])
     assert(not cache.get(1, [2], mut out), "nothing's kept yet")
@@ -368,7 +508,7 @@ fn a_value_with_no_room_isnt_kept() {
 
 @test
 fn closing_ends_each_wait_and_keeps_nothing() {
-    let cache = Shared(SharedCache.new())
+    let cache = Shared(alone())
     var out = List<u8>()
     cache.value.put([8], [8])
     assert(not cache.value.get(1, [1], mut out), "1 works it out")
@@ -393,12 +533,12 @@ fn closing_ends_each_wait_and_keeps_nothing() {
 
 @test
 fn a_call_keeps_others_waiting_for_so_many_keys() {
-    let cache = SharedCache.new()
+    let cache = alone()
     var out = List<u8>()
     for i in 0..40000u32 { assert(not cache.get(1, [u8.wrap(i), u8.wrap(i >> 8)], mut out), "nothing's kept") }
     assert(cache.held_for_test() == (0, MAX_FLIGHTS), "a call has {cache.held_for_test().1} keys at a time")
     // One past them is anyone's to work out.
-    assert(not cache.get(2, [0x3F, 0x9C], mut out), "2 works it out without a wait")
+    assert(not cache.ask(2, 2, [0x3F, 0x9C], mut out), "2 works it out without a wait")
     // A key it put makes room for another.
     cache.put([0, 0], [1])
     assert(not cache.get(1, [1, 2, 3], mut out) and cache.held_for_test().1 == MAX_FLIGHTS + 1, "a new key of 1's, and 2's: {cache.held_for_test().1}")
@@ -408,7 +548,7 @@ fn a_call_keeps_others_waiting_for_so_many_keys() {
 
 @test
 fn a_call_without_an_owner_waits_for_nobody() {
-    let cache = SharedCache.new()
+    let cache = alone()
     var out = List<u8>()
     assert(not cache.get(1, [1], mut out), "1 works it out")
     let began = unsafe { Instant.now() }
