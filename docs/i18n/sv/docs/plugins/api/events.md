@@ -2290,6 +2290,21 @@ En varelse ska just bli en annan sort. Inget av den nya finns ännu. Om du avbry
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nej | Orsaken. Senare versioner kan lägga till fler. |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som klipper en svampko. Saknas annars. Valfritt. |
 
+## block_form
+
+Ett block ska just bildas av sig självt: kullersten, obsidian, basalt eller sten där lava möter något, skör is eller is av vatten, ett lager snö, eller betong av betongpulver. Händelsen utlöses innan blocket ändras, och inte för en ändring som ett skyddat område nekar. Att avbryta lämnar blocket som det är, och servern kan fråga igen nästa gång blocket uppdateras. Det som en spelare, en mob, ett kommando eller ett plugin placerar utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `state` | `u32` | nej | Id vid körning för blocktillståndet det har nu. |
+| `result` | `u32` | ja | Id vid körning för blocktillståndet det får. Det kan ändras till vilket block som helst utom en vätska och, när `state` är ett betongpulver, ett betongpulver. |
+
 ## entity_change_block
 
 En entitet ska just ändra ett block: en enderman tar eller ställer ner ett, ett fallande block landar, ett får betar, en zombie slår sönder en dörr, en mobb eller en spelare trampar ner åkerjord, en spelare äter av en tårta, sätter ett ljus på en, fyller en kompost, bearbetar ett block med hacka, spade eller yxa, vaxar koppar, sätter ett enderöga i en ram, häller vatten på jord, borstar misstänkt sand eller grus, plockar lysbär, får redstonemalm att lysa, smälter pudersnö eller tippar ett stort droppblad, en brinnande pil tänder TNT, en kastad vattenflaska släcker en eld, en ravager eller en wither krossar det som står i vägen, eller en båt ett näckrosblad. Att avbryta låter blocket vara. Ett fallande block som nekas försvinner och släpper inget.

@@ -33,15 +33,47 @@ pub fn directory(path: String) ! String {
     }
 }
 
-fn files_from(from: String, to: String, gate: mut Receiver<bool>?) ! String {
+// What's in a dimension's `data` of its forced chunks (current and pre-datafix).
+const TICKETS: str = "chunk_tickets.dat"
+const OLD_TICKETS: str = "chunks.dat"
+
+// The region file `name`, or a chunk's own file, is of: its place counted in regions. None for any
+// other file.
+fn region_of(name: String) -> (i32, i32)? {
+    let parts = name.split(".")
+    if parts.len() != 4 { return none }
+    let x = i32.parse(parts[1]) else return none
+    let z = i32.parse(parts[2]) else return none
+    if parts[0] == "r" and parts[3] == "mca" { return some((x, z)) }
+    if parts[0] == "c" and parts[3] == "mcc" { return some((x >> 5, z >> 5)) }
+    return none
+}
+
+// Copies the region files in the folder `from` that hold a block of `area`, its least and greatest
+// x and z, both in it.
+fn regions_from(from: String, to: String, area: (i32, i32, i32, i32), gate: mut Receiver<bool>?) ! String {
+    let names = match list(from.copy()) { ok(v) => v, err(e) => fail "{from}: {e}" }
+    try directory(to.copy())
+    for name in names {
+        let (x, z) = region_of(name) else continue
+        if x < area.0 >> 9 or x > area.2 >> 9 or z < area.1 >> 9 or z > area.3 >> 9 { continue }
+        let a = join(from.copy(), name.copy())
+        let ok(some(Kind.File)) = kind(a.copy()) else fail "{a} is not a regular file"
+        try copy_file(a, join(to.copy(), name), mut gate)
+    }
+}
+
+// Copies all in the folder `from`, leaving out forced-chunk files when `drop_tickets` is set.
+fn files_from(from: String, to: String, drop_tickets: bool, gate: mut Receiver<bool>?) ! String {
     let names = match list(from.copy()) { ok(v) => v, err(e) => fail "{from}: {e}" }
     try directory(to.copy())
     for name in names {
         if name == METADATA { fail "nested world in {from}" }
+        if drop_tickets and (name == TICKETS or name == OLD_TICKETS) { continue }
         let a = join(from.copy(), name.copy())
         let b = join(to.copy(), name)
         match kind(a.copy()) {
-            ok(some(Kind.Dir)) => try files_from(a, b, mut gate),
+            ok(some(Kind.Dir)) => try files_from(a, b, drop_tickets, mut gate),
             ok(some(Kind.File)) => try copy_file(a, b, mut gate),
             _ => fail "{a} is not a regular file or directory",
         }
@@ -74,7 +106,9 @@ fn clear_stage(path: String) ! String {
     }
 }
 
-pub fn stage_template(root: String, templates: String, name: String, pause: own Receiver<bool>?) -> String ! String {
+/// A copy of the template `name`, or with `area`, of only the region files that hold a block of it,
+/// beside its `data` without the forced chunks, as those outside the area would be generated.
+pub fn stage_template(root: String, templates: String, name: String, area: (i32, i32, i32, i32)?, pause: own Receiver<bool>?) -> String ! String {
     var gate = pause
     if not template_name(name) { fail String("invalid Anvil template name") }
     let source = join(templates, name)
@@ -94,7 +128,7 @@ pub fn stage_template(root: String, templates: String, name: String, pause: own 
         let to = join(stage.copy(), String(part))
         match kind(from.copy()) {
             ok(none) => try directory(to),
-            ok(some(Kind.Dir)) => try files_from(from, to, mut gate),
+            ok(some(Kind.Dir)) => if part != "data" and area != none { try regions_from(from, to, area!, mut gate) } else { try files_from(from, to, area != none, mut gate) },
             _ => fail "{from} is not a directory",
         }
     }
@@ -368,7 +402,7 @@ fn copy_world(from: String, to: String, pause: own Receiver<bool>?) ! String {
         if name == METADATA {
             try copy_file(a, b, mut gate)
         } else {
-            try files_from(a, b, mut gate)
+            try files_from(a, b, false, mut gate)
         }
     }
     try copy_file(join(from, MANAGED_MARKER), join(to, MANAGED_MARKER), mut gate)
@@ -611,7 +645,7 @@ fn clone_parts(source: String, stage: String) ! String {
         let to = join(stage.copy(), String(part))
         match kind(from.copy()) {
             ok(none) => try directory(to),
-            ok(some(Kind.Dir)) => try files_from(from, to, mut gate),
+            ok(some(Kind.Dir)) => try files_from(from, to, false, mut gate),
             _ => fail "{from} is not a directory",
         }
     }
@@ -626,10 +660,28 @@ fn a_templates_list_of_generators_isnt_its_worlds() {
     let template = join(root.copy(), "templates/arena")
     make_dir_all(join(template.copy(), "region"))!
     save_generators(template.copy(), [PinnedDimension { dimension: String("vault:arena"), pins: [] }])!
-    let stage = stage_template(root.copy(), join(root.copy(), "templates"), "arena", none)!
+    let stage = stage_template(root.copy(), join(root.copy(), "templates"), "arena", none, none)!
     assert(kind(join(stage.copy(), "data"))! == some(Kind.Dir), "the template's data wasn't copied")
     assert(kind(generators_path(stage))! == none, "the template's list came with it")
     assert(kind(generators_path(template))! == some(Kind.File), "the template was changed")
+    remove_dir_all(root)!
+}
+
+@test
+fn an_area_comes_without_the_forced_chunks() {
+    let root = temp_dir()!
+    let template = join(root.copy(), "templates/arena")
+    make_dir_all(join(template.copy(), "region"))!
+    make_dir_all(join(template.copy(), "data/minecraft"))!
+    for name in ["region/r.0.0.mca", "region/r.1.0.mca", "data/minecraft/chunk_tickets.dat", "data/chunks.dat", "data/minecraft/raids.dat"] { write(join(template.copy(), String(name)), [1])! }
+    let areas: List<(i32, i32, i32, i32)?> = [none, some((0, 0, 15, 15))]
+    for area in areas {
+        let stage = stage_template(root.copy(), join(root.copy(), "templates"), "arena", area, none)!
+        for (name, outside) in [("region/r.0.0.mca", false), ("region/r.1.0.mca", true), ("data/minecraft/chunk_tickets.dat", true), ("data/chunks.dat", true), ("data/minecraft/raids.dat", false)] {
+            let there = kind(join(stage.copy(), String(name)))! != none
+            assert(there == (area == none or not outside), "{name} with the area {area}: {there}")
+        }
+    }
     remove_dir_all(root)!
 }
 

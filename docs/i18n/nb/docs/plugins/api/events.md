@@ -2290,6 +2290,21 @@ Et vesen er i ferd med å bli til en annen art. Ingenting av det nye finnes enn�
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nei | Årsaken. Senere versjoner kan legge til flere. |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som klipper en soppku. Mangler ellers. Valgfritt. |
 
+## block_form
+
+En blokk skal dannes av seg selv: brostein, obsidian, basalt eller stein der lava møter noe, sprø is eller is av vann, et lag snø, eller betong av betongpulver. Hendelsen utløses før blokken endres, og ikke for en endring et beskyttet område avviser. Avbryter du, blir blokken som den er, og serveren kan spørre igjen neste gang blokken oppdateres. Det en spiller, en mob, en kommando eller en plugin plasserer, utløser den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `state` | `u32` | nei | Kjøretids-ID-en til blokktilstanden den har nå. |
+| `result` | `u32` | ja | Kjøretids-ID-en til blokktilstanden den får. Den kan endres til en hvilken som helst blokk unntatt en væske og, når `state` er et betongpulver, et betongpulver. |
+
 ## entity_change_block
 
 En entitet skal til å endre en blokk: en enderman tar eller setter ned en, en fallende blokk lander, en sau gresser, en zombie bryter ned en dør, en mob eller en spiller tråkker ned åkerjord, en spiller spiser av en kake, setter et lys på en, fyller en kompostbinge, bearbeider en blokk med hakke, spade eller øks, vokser kobber, setter et enderøye i en ramme, heller vann på jord, børster mistenkelig sand eller grus, plukker glødebær, får redstonemalm til å lyse, smelter puddersnø eller vipper et stort dryppblad, en brennende pil tenner TNT, en kastet vannflaske slukker en ild, en ravager eller en wither knuser det som står i veien, eller en båt en vannlilje. Avbryter du, blir blokken som den er. En fallende blokk som nektes, blir borte og slipper ingenting.

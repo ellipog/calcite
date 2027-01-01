@@ -538,6 +538,8 @@ Un objeto con `max_damage` y un `max_stack` de 1 empieza con un `damage` de 0, c
 
 Un dispensador suelta el objeto de un plugin, haga lo que haga con la `base`, salvo que sus `components` den un `dispense_behavior`.
 
+Si el objeto indicado en `bucket` no existe o se ha retirado, los jugadores y los dispensadores dejan intacta la fuente del fluido. Al restaurar el objeto, los jugadores pueden volver a vaciar los cubos que tenían guardados.
+
 En el modo creativo `custom_data` lo escribe el cliente, como en vanilla, así que un jugador en creativo puede crear un stack de cualquier objeto personalizado dando la marca a un stack de su base. El servidor lo convierte en el objeto personalizado, sin los componentes propios del plugin, que nunca se envían al cliente. Un objeto con `creative` en false (por defecto true) no se puede crear así. El servidor ignora un slot de creativo que lo llenaría, y en creativo un stack que lo es o lo contiene no se puede mover ni quitar: al cliente se le vuelve a enviar el slot.
 
 `"calcite:item"` en `custom_data` es del servidor: `registry_register` rechaza una definición de objeto cuyos componentes lo ponen, y `item_make` rechaza componentes que lo ponen.

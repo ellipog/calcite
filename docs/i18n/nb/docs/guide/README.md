@@ -5,16 +5,16 @@ description: Veiledninger for å kjøre en Minecraft-server med Calcite. Oppsett
 
 # Kjøre Calcite
 
-## Dette virker i dag {#what-works-today}
+## Vanilla-paritet {#vanilla-parity}
 
-En Minecraft: Java Edition-klient kan:
+Calcite har full vanilla-paritet for Minecraft: Java Edition. En klient kan:
 
 - finne serveren i serverlisten og koble til, i online-modus med Mojang-kontoer eller i offline-modus, direkte eller gjennom en Velocity-proxy
 - chatte, med signert chat som sjekkes slik vanilla sjekker den
 - utforske verdener som genereres slik vanilla genererer dem, i Oververdenen, Nether og Enden, med datapacks som Terralith, mens serveren lagrer og laster dem i vanillas format
 - spille survival som i vanilla: knuse, plassere og bruke blokker og items, inventar, crafting, smelting, brygging, enchanting og handel; mobs med AI, avl og spawning; redstone, væsker og tick for blokker; kamp, effekter, loot og advancements; raid, Enderdragen og Wither.
 
-Riggen sammenligner hver av disse med vanillas egen server, pakke for pakke. [Forskjellene](../../../../../rig/differences/README.md) som Calcite beholder med vilje, er listet opp. Vanillas kommandoer virker, blant dem `ban`, `whitelist` og `op`, sammen med funksjoner, predikater, item-modifikatorer og oppskrifter fra datapacks, `/reload` og `/datapack`. Når noen støter på noe Calcite ikke har ennå, skrives det i konsollen som «… isn't in Calcite yet». [Plugins](installing-plugins.md) installeres med `/plugin`.
+Orakelriggen sammenligner alt dette med Mojangs server, pakke for pakke og bit for bit. De [bevisste forskjellene](../../../../../rig/differences/README.md) som Calcite beholder med vilje (for eksempel rettede feil og exploits), er listet opp, og alt annet som avviker, er en feil. Vanillas kommandoer virker, blant dem `ban`, `whitelist` og `op`, sammen med funksjoner, predikater, item-modifikatorer og oppskrifter fra datapacks, `/reload` og `/datapack`. Hvis en spiller noen gang støter på et uimplementert kanttilfelle, logger Calcite det i konsollen som «… isn't in Calcite yet» slik at det kan rapporteres og fikses. [Plugins](installing-plugins.md) installeres med `/plugin`.
 
 På Linux og macOS holder spillerne seg tilkoblet mens serveren starter på nytt med en ny versjon, og gjennom et krasj, som koster høyst omtrent et kvart sekund med spilling: se [Omstarter, krasj og hosting](../hosting.md).
 

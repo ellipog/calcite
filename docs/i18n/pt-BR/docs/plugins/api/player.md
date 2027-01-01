@@ -1693,6 +1693,26 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 
 Resultado: `bytes`. Um composto NBT sem nome com a string `id`, o indicador do tipo byte `done` e a lista `criteria`. Cada critério é um composto com a string `name` e, se o jogador o tiver, o long `obtained` em milissegundos desde 1970 UTC. O jogo salva segundos inteiros, então os milissegundos se perdem quando a situação é carregada de novo. Versões futuras podem acrescentar campos.
 
+## player_send_to
+
+Envia a um jogador online, pelo UUID, uma mensagem do sistema ou uma linha acima da barra rápida, em qualquer mundo em que ele esteja. A mensagem sai quando a chamada termina com sucesso. Retorna 0, sem erro, para quem não está online ou está saindo, então um jogador que saiu não faz o handler falhar. 1 significa que ela está na fila, não que chegou.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.186 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID do jogador. |
+| `text` | `bytes` | A mensagem como componente de texto NBT. |
+| `overlay` | `bool` | Se aparece acima da barra rápida em vez de no chat. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
 ## players_known
 
 Todos que têm dados salvos neste servidor, conectados ou não. Ela lê os nomes dos arquivos, então serve para uma lista que alguém pediu e não para cada tick. Um jogador que está aqui pela primeira vez não aparece até ser salvo.

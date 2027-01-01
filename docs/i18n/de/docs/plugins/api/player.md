@@ -1693,6 +1693,26 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 
 Ergebnis: `bytes`. Ein unbenannter NBT-Verbund mit der Zeichenkette `id`, dem Byte-Flag `done` und der Liste `criteria`. Jedes Kriterium ist ein Verbund mit der Zeichenkette `name` und, falls der Spieler es hat, dem Long `obtained` in Millisekunden seit 1970 UTC. Das Spiel speichert ganze Sekunden, daher gehen die Millisekunden verloren, sobald der Stand neu geladen wird. Spätere Versionen können Felder hinzufügen.
 
+## player_send_to
+
+Sendet einem Online-Spieler anhand seiner UUID eine Systemnachricht oder eine Zeile über der Hotbar, egal in welcher Welt er ist. Die Nachricht wird gesendet, sobald der Aufruf erfolgreich war. Gibt ohne Fehler 0 zurück, wenn der Spieler nicht online ist oder gerade geht. So kann ein Spieler, der gegangen ist, den Handler nicht scheitern lassen. Eine 1 heißt, dass die Nachricht eingereiht ist, nicht, dass sie angekommen ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.186 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Die UUID des Spielers. |
+| `text` | `bytes` | Die Nachricht als NBT-Textkomponente. |
+| `overlay` | `bool` | Über der Hotbar statt im Chat anzeigen. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
 ## players_known
 
 Alle mit gespeicherten Daten auf diesem Server, online oder nicht. Es werden die Dateinamen gelesen. Nimm es also für eine angeforderte Liste und nicht in jedem Tick. Wer zum ersten Mal hier ist, fehlt darin, bis er gespeichert ist.

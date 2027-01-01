@@ -2290,6 +2290,21 @@ Uma criatura está prestes a virar outro tipo. Nada da nova existe ainda. Ao can
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | não | O motivo. Versões futuras podem acrescentar mais. |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que tosquia uma coguvaca. Ausente nos outros casos. Opcional. |
 
+## block_form
+
+Um bloco vai se formar sozinho: pedregulho, obsidiana, basalto ou pedra onde a lava encontra algo, gelo quebradiço ou gelo a partir de água, uma camada de neve, ou concreto a partir do seu pó. É disparado antes que o bloco mude, e não para uma mudança que uma área protegida recusa. Cancelar deixa o bloco como está, e o servidor pode perguntar de novo na próxima vez que o bloco for atualizado. O que um jogador, um mob, um comando ou um plugin coloca não o dispara.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `state` | `u32` | não | O ID de estado de bloco em tempo de execução que ele tem agora. |
+| `result` | `u32` | sim | O ID de estado de bloco em tempo de execução que ele recebe. Pode ser qualquer bloco, menos um líquido ou, quando `state` é um pó de concreto, um pó de concreto. |
+
 ## entity_change_block
 
 Uma entidade está prestes a mudar um bloco: um enderman pega ou deixa um, um bloco em queda se assenta, uma ovelha pasta, um zumbi quebra uma porta, uma criatura ou um jogador pisoteia terra arada, um jogador come um pedaço de bolo, põe uma vela nele, enche uma composteira, trabalha um bloco com enxada, pá ou machado, encera cobre, põe um olho de ender em uma moldura, derrama água na terra, escova areia ou cascalho suspeito, colhe bagas brilhantes, ilumina minério de redstone, derrete neve fofa ou inclina uma gotejafolha grande, uma flecha em chamas acende TNT, uma garrafa de água arremessada apaga um fogo, um devastador ou um wither quebra o que está no caminho, ou um barco uma vitória-régia. Cancelar mantém o bloco. Um bloco em queda recusado some e não solta nada.

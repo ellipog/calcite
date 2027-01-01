@@ -74,13 +74,14 @@ The store has no plugin for protected regions (as WorldGuard has), a log of bloc
 
 ## How it's checked
 
-Calcite means to do what vanilla does, to the bit, wherever a player, a farm or a data pack could tell. The exceptions are vanilla's bugs and exploits, which it fixes and lists.
+Calcite has full vanilla parity, to the bit, wherever a player, a farm or a data pack could tell. The exceptions are the [deliberate differences](#deliberate-differences) below, such as vanilla's bugs and exploits, which it fixes and lists.
 
 An oracle rig runs the same inputs through vanilla's server code and through Calcite's, and compares the results bit for bit: floats as raw bits, so a near miss is a failure. Vanilla's results are recorded once and their hashes committed, and Calcite is scored against them on every change. The rig covers, among the rest:
 
 - **Worldgen.** The Overworld, the Nether and the End pass the worldgen suites on the rig's grid of seeds, block for block. With Terralith and Terratonic, every one of 264 sampled chunks has what must be vanilla's; the blocks that differ are those the order chunks are decorated in decides, which vanilla doesn't fix either.
 - **Light.** Every block gets the same light level, from 0 to 15, as in vanilla, in every workload.
-- **The protocol.** The login and configuration suites match vanilla packet for packet, and Mojang's own client joins, walks and chats.
+- **Simulation and gameplay.** Over a thousand protocol-bot sessions run survival gameplay, redstone, fluids, mobs and AI, combat, crafting, trading, enchanting, raids, bosses, advancements, commands and data packs on both vanilla and Calcite, comparing every packet, entity trace and random draw.
+- **The protocol.** Login, configuration and play match vanilla packet for packet, and Mojang's own client joins, walks, chats and travels between dimensions.
 - **Saves.** A world vanilla made, loaded and saved by Calcite, reads back in vanilla.
 - **Lockstep.** A session recorded on many threads, replayed on one, gives the same packets and lines.
 
@@ -92,7 +93,7 @@ A world's data packs, in its `datapacks` folder, load as vanilla loads them, wit
 
 ## Deliberate differences
 
-Calcite is meant to play exactly like vanilla. Where it differs on purpose, the difference is on the list below. Most of the list is about security, crashes, saves, logs and the system the server runs on, and nothing on it changes redstone, combat or mob AI. Anything else that differs is a bug, so please [report it](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
+Calcite has full vanilla parity. Where it differs on purpose, the difference is on the list below. Most of the list is about security, crashes, saves, logs and the system the server runs on, and nothing on it changes redstone, combat or mob AI. Anything else that differs is a bug, so please [report it](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
 
 ### What changes in the game
 

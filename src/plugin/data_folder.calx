@@ -65,6 +65,7 @@ import std.net.{Waker}
 import std.path.{file_name, join, parent_dir}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
+import storage.world_templates.{template_name}
 
 /// The most bytes a file read, a write or an append may be.
 pub const MAX_FILE: usize = 16777216
@@ -150,6 +151,9 @@ pub fn off_so_far(at: u64) -> WaitTime {
 pub fn hold_deadlines_times(adjusted_ns: u64, raw_ns: u64) {
     if adjusted_ns != 0 or raw_ns != 0 { unsafe { calcite_deadline_hold_times(adjusted_ns, raw_ns) } }
 }
+
+/// The most world templates one list has.
+const MAX_TEMPLATES: usize = 4096
 
 /// What a plugin asks of its data folder, each path relative to it.
 pub enum Ask {
@@ -1431,6 +1435,8 @@ pub struct DataFolders {
     plugins: String
     // Whether this is a replay, which touches no disk even where the log has no calls to take.
     replays: bool
+    /// Where the owner keeps world templates, `world-templates`, if they set it.
+    pub templates: String? = none
     // Each plugin's folders, by its ID.
     folders: Map<String, Folders> = Map<String, Folders>()
     // The folders that have their plugin's ID in them, by `mark_key`.
@@ -2036,6 +2042,52 @@ impl DataFolders {
         let place = "{home}/{OTHERS}/{name}"
         if not has_some(join(self.plugins, name)) or has_some(join(self.plugins, place)) { return }
         self.notes.push((plugin.copy(), escaped("looked for plugins/{name}, which is out of its reach. It has plugins/{place} in place of that folder, so copy there what it should find")))
+    }
+
+    /// The world templates there are, for `world_template_list`: a line for each of its name and when
+    /// its `region` folder last changed, in Unix milliseconds, the newest first. Kept in a recording and
+    /// taken from one as the calls on a plugin's folder are.
+    pub fn list_templates(mut self, plugin: String) -> Answer {
+        let key = "{plugin} templates"
+        if self.tape.replay != none { return self.replayed(key, 0) }
+        if self.replays { return Answer { status: STATUS_IO_ERROR, why: String("the recording has no template lists") } }
+        let answer = self.templates_now(plugin)
+        if self.tape.recording { self.tape.kept.push(PlayerFileInput { key: key, data: encode(answer, 0) }) }
+        return answer
+    }
+
+    fn templates_now(mut self, plugin: String) -> Answer {
+        let root = self.templates.copy() else return Answer { status: STATUS_UNSUPPORTED, why: String("world-templates is not configured") }
+        var used = self.used.get(plugin) ?? Used {}
+        if used.calls >= TICK_CALLS or (not used.untimed and self.wait_left_ns() == 0) {
+            return Answer { status: STATUS_BUDGET_EXCEEDED, why: String("too much waiting for files this tick") }
+        }
+        let began = unsafe { Instant.now() }
+        let names = match list(root) {
+            ok(names) => names,
+            err(e) => {
+                used.calls += 1
+                let took = if self.counted_ns != 0 { self.counted_ns } else { unsafe { Instant.now() }.nanos_since(began) }
+                if not used.untimed { self.waited(took) }
+                self.used.insert(plugin.copy(), used)
+                return Answer { status: STATUS_IO_ERROR, why: "world-templates can't be read: {e}" }
+            },
+        }
+        var found = List<(i64, String)>()
+        for name in names {
+            if not template_name(name) { continue }
+            let region = join(join(root, name.copy()), "region")
+            let ok(some(Kind.Dir)) = kind(region.copy()) else continue
+            let ok(about) = metadata(region) else continue
+            found.push((about.modified.unix_ms, name.copy()))
+            if found.len() == MAX_TEMPLATES { break }
+        }
+        found.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+        used.calls += 1
+        let took = if self.counted_ns != 0 { self.counted_ns } else { unsafe { Instant.now() }.nanos_since(began) }
+        if not used.untimed { self.waited(took) }
+        self.used.insert(plugin.copy(), used)
+        return Answer { data: found.map(|one| "{one.1} {one.0}").join("\n").to_bytes() }
     }
 
     fn live(mut self, plugin: String, of: Folders, ask: Ask) -> Answer {

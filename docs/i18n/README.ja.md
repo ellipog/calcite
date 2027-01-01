@@ -5,13 +5,13 @@
   </picture>
 </p>
 
-Calcite は、[Calx](https://calxlang.com) でゼロから書かれた Minecraft: Java Edition 26.4.1 用のサーバーです。プレイヤーは通常のゲームからそのまま参加できます。ワールド、データパック、`server.properties` は、Mojang 公式サーバー（バニラ）と同じものを読み書きします。
+Calcite は、完全なバニラ互換性を備え、[Calx](https://calxlang.com) でゼロから書かれた Minecraft: Java Edition 26.4.1 用のサーバーです。プレイヤーは通常のゲームからそのまま参加でき、Mojang 公式サーバーと同じように遊べるうえ、ワールド、データパック、`server.properties` も同じものを読み書きします。
 
 [ダウンロード](https://calcitemc.com/ja/download) · [ドキュメント](https://calcitemc.com/ja/docs) · [プラグイン](https://calcitemc.com/ja/plugins) · [統計](https://calcitemc.com/ja/github) · [Discord](https://calcitemc.com/discord)
 
 [English](../../README.md) · [简体中文](README.zh-CN.md) · 日本語 · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md) · [Русский](README.ru.md)
 
-## できること
+## 機能
 
 - **サバイバル：** モブ、戦闘、レッドストーン、農業、取引、エンチャント、襲撃、ネザー、エンド、ボスが、バニラと同じように動きます。
 - **ワールド：** 同じシード値からバニラと同じ地形を生成します。ワールドは[バニラから Calcite へ移すことも、元に戻すこともできます](https://calcitemc.com/ja/docs/vanilla#moving-a-world)。移す前にバックアップを取ってください。
@@ -171,9 +171,9 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## バニラとの照合
 
-[検証基盤](../../rig/README.md)は、バニラと Calcite に同じ入力を与え、地形、光、パケット、モブ、レッドストーン、流体、戦闘、アイテム、コマンドの出力をビット単位で比較します。プルリクエストごとに、その変更が影響しうる部分を実行します。
+[検証基盤](../../rig/README.md)は、1,000 を超えるゲームプレイセッションとプローブスイートを通じてバニラと Calcite に同じ入力を与え、地形、光、パケット、モブ、レッドストーン、流体、戦闘、アイテム、データパック、コマンドの出力をビット単位で比較します。プルリクエストごとに、その変更が影響しうる部分を実行します。
 
-プレイヤー、装置、データパックが違いに気づきうるところでは、Calcite はバニラと同じ動作をすることを目指しています。バグや不正利用の修正などで意図的に変えている点は、[一覧](../../rig/differences/README.md)にまとめています。
+プレイヤー、装置、データパックが違いに気づきうるところでは、Calcite は完全なバニラ互換性を備えています。意図的な違いの中にレッドストーン、戦闘、モブの AI を変えるものはなく、バグや不正利用の修正などで意図的に変えている点はすべて[一覧](../../rig/differences/README.md)にまとめており、それ以外はすべてバグです。
 
 ## ドキュメント
 

@@ -538,6 +538,8 @@ Ett föremål med `max_damage` och `max_stack` på 1 börjar med `damage` på 0,
 
 En utmatare släpper ett föremål från en plugin, vad den än gör med `base`, om inte dess `components` anger `dispense_behavior`.
 
+Om föremålet som anges i `bucket` saknas eller har inaktiverats lämnar spelare och utmatare vätskekällan orörd. När föremålet återställs kan spelarna tömma sina sparade hinkar igen.
+
 `custom_data` får klienten skriva i kreativt läge, som i vanilla, så en kreativ spelare kan skapa en stack av vilket eget föremål som helst genom att ge en stack av dess bas markören. Servern gör den till det egna föremålet, utan pluginens egna komponenter, som klienten aldrig får skickade. Ett föremål med `creative` satt till false (standard true) kan inte skapas på det sättet. Servern ignorerar en kreativ plats som det skulle fylla, och i kreativt läge kan en stack som är eller håller ett sådant inte flyttas eller tas bort: klienten får platsen skickad igen.
 
 `"calcite:item"` i `custom_data` tillhör servern: `registry_register` nekar en föremålsdefinition vars komponenter sätter den, och `item_make` nekar komponenter som sätter den.

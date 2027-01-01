@@ -5,13 +5,13 @@
   </picture>
 </p>
 
-O Calcite é um servidor para Minecraft: Java Edition 26.4.1, escrito do zero em [Calx](https://calxlang.com). Os jogadores entram com o jogo normal, e o Calcite lê e grava os mesmos mundos, datapacks e `server.properties` que o vanilla, o servidor da própria Mojang.
+O Calcite é um servidor para Minecraft: Java Edition 26.4.1 com paridade completa com o vanilla, escrito do zero em [Calx](https://calxlang.com). Os jogadores entram com o jogo normal, e ele roda como o servidor da própria Mojang enquanto lê e grava os mesmos mundos, datapacks e `server.properties`.
 
 [Baixar](https://calcitemc.com/pt/download) · [Documentação](https://calcitemc.com/pt/docs) · [Plugins](https://calcitemc.com/pt/plugins) · [Estatísticas](https://calcitemc.com/pt/github) · [Discord](https://calcitemc.com/discord)
 
 [English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · Português · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md) · [Русский](README.ru.md)
 
-## O que funciona
+## Recursos
 
 - **Sobrevivência:** mobs, combate, redstone, plantações, comércio, encantamentos, invasões, o Nether, o End e os chefes, como no vanilla.
 - **Mundos:** o mesmo terreno do vanilla a partir da mesma seed. Um mundo pode [ir do vanilla para o Calcite e voltar](https://calcitemc.com/pt/docs/vanilla#moving-a-world). Faça backup antes.
@@ -171,9 +171,9 @@ Comece pelo [seu primeiro plugin](pt-BR/docs/plugins/first-plugin.md), ou leia o
 
 ## Como ele é conferido com o vanilla
 
-O [banco de testes](../../rig/README.md) dá ao vanilla e ao Calcite a mesma entrada e compara bit a bit o que sai: terreno, luz, pacotes, mobs, redstone, fluidos, combate, itens e comandos. Cada pull request executa as partes que pode afetar.
+O [banco de testes](../../rig/README.md) dá ao vanilla e ao Calcite a mesma entrada e compara bit a bit o que sai: terreno, luz, pacotes, mobs, redstone, fluidos, combate, itens, datapacks e comandos em mais de mil sessões de jogo e suítes de verificação. Cada pull request executa as partes que pode afetar.
 
-O Calcite deve fazer o mesmo que o vanilla em tudo o que um jogador, uma farm ou um datapack possa perceber. Onde ele é diferente de propósito, por exemplo por corrigir um bug ou um exploit, a diferença está [em uma lista](../../rig/differences/README.md).
+O Calcite tem paridade completa com o vanilla em tudo o que um jogador, uma farm ou um datapack possa perceber. Nenhuma das diferenças deliberadas muda a redstone, o combate ou a IA dos mobs; todo ponto em que ele é diferente de propósito, como bugs e exploits corrigidos, está [em uma lista](../../rig/differences/README.md), e qualquer outra coisa é um bug.
 
 ## Documentação
 

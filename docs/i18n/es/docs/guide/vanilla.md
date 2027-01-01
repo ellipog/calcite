@@ -74,13 +74,14 @@ La tienda no tiene ningún plugin para regiones protegidas (como WorldGuard), un
 
 ## Cómo se verifica {#how-its-checked}
 
-Calcite busca hacer lo mismo que vanilla, bit por bit, en todo aquello que un jugador, una granja o un datapack pueda notar. Las excepciones son los errores y exploits de vanilla, que corrige y documenta.
+Calcite tiene paridad completa con vanilla, bit por bit, en todo aquello que un jugador, una granja o un datapack pueda notar. Las excepciones son las [diferencias deliberadas](#deliberate-differences) que se detallan abajo, como los errores y exploits de vanilla, que corrige y documenta.
 
 Un banco de pruebas oráculo ejecuta las mismas entradas sobre el código del servidor vanilla y sobre el de Calcite, y compara los resultados bit por bit: los flotantes como bits sin procesar, así que un resultado casi igual cuenta como fallo. Los resultados de vanilla se graban una vez y sus hashes se guardan en el repositorio, y Calcite se evalúa contra ellos en cada cambio. El banco cubre, entre otras cosas:
 
 - **Generación de mundo.** El Overworld, el Nether y el End pasan las suites de generación de mundo sobre la cuadrícula de semillas del banco, bloque por bloque. Con Terralith y Terratonic, cada uno de los 264 chunks muestreados tiene todo lo que debe coincidir con vanilla; los bloques que difieren son aquellos que dependen del orden en que se decoran los chunks, algo que vanilla tampoco fija.
 - **Iluminación.** Cada bloque obtiene el mismo nivel de luz, de 0 a 15, que en vanilla, en todas las cargas de trabajo.
-- **El protocolo.** Las suites de inicio de sesión y configuración coinciden con vanilla paquete por paquete, y el cliente oficial de Mojang se conecta, camina y chatea.
+- **Simulación y jugabilidad.** Más de mil sesiones de bots de protocolo ejecutan supervivencia, redstone, fluidos, mobs e IA, combate, fabricación, comercio, encantamientos, incursiones, jefes, avances, comandos y datapacks tanto en vanilla como en Calcite, comparando cada paquete, rastro de entidades y tirada aleatoria.
+- **El protocolo.** El inicio de sesión, la configuración y la fase de juego coinciden con vanilla paquete por paquete, y el cliente oficial de Mojang se conecta, camina, chatea y viaja entre dimensiones.
 - **Guardado.** Un mundo creado por vanilla, cargado y guardado por Calcite, se vuelve a leer en vanilla.
 - **Determinismo (lockstep).** Una sesión grabada en varios hilos, reproducida en uno solo, produce los mismos paquetes y las mismas líneas de registro.
 
@@ -92,7 +93,7 @@ Los datapacks de un mundo, en su carpeta `datapacks`, se cargan igual que en van
 
 ## Diferencias deliberadas {#deliberate-differences}
 
-Calcite está hecho para jugarse exactamente igual que vanilla. Lo que cambia a propósito está en la lista de abajo. Casi todo tiene que ver con la seguridad, los fallos, el guardado, los registros y el sistema en el que corre el servidor, y nada de la lista cambia la redstone, el combate ni la IA de los mobs. Cualquier otra diferencia es un error, así que [avísanos](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
+Calcite tiene paridad completa con vanilla. Lo que cambia a propósito está en la lista de abajo. Casi todo tiene que ver con la seguridad, los fallos, el guardado, los registros y el sistema en el que corre el servidor, y nada de la lista cambia la redstone, el combate ni la IA de los mobs. Cualquier otra diferencia es un error, así que [avísanos](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
 
 ### Qué cambia en el juego {#what-changes-in-the-game}
 

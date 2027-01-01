@@ -2290,6 +2290,21 @@ Stworzenie zaraz zmieni się w inny rodzaj. Z nowego stworzenia nic jeszcze nie 
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nie | Przyczyna. Późniejsze wersje mogą dodać kolejne. |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz, który strzyże grzybową krowę. W pozostałych przypadkach brak. Opcjonalne. |
 
+## block_form
+
+Blok ma powstać samoistnie: bruk, obsydian, bazalt lub kamień tam, gdzie lawa czegoś dotyka, kruchy lód lub lód z wody, warstwa śniegu albo beton ze swojego proszku. Zdarzenie występuje przed zmianą bloku i nie dotyczy zmiany, którą odrzuca chroniony obszar. Po anulowaniu blok pozostaje bez zmian, a serwer może zapytać ponownie przy następnej aktualizacji bloku. Nie wywołuje go to, co stawia gracz, mob, polecenie lub wtyczka.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok. |
+| `state` | `u32` | nie | ID obecnego stanu bloku nadane w czasie działania serwera. |
+| `result` | `u32` | tak | ID stanu, który blok otrzyma, nadane w czasie działania serwera. Można je zmienić na dowolny blok oprócz cieczy, a gdy `state` to proszek betonowy, także oprócz proszku betonowego. |
+
 ## entity_change_block
 
 Byt ma zmienić blok: enderman zabiera lub stawia blok, spadający blok ląduje, owca skubie trawę, zombie wyłamuje drzwi, mob lub gracz tratuje pole uprawne, gracz zjada kawałek ciasta, stawia na nim świecę, napełnia kompostownik, obrabia blok motyką, łopatą lub siekierą, woskuje miedź, wkłada oko Endera w ramę, polewa ziemię wodą, oczyszcza pędzlem podejrzany piasek lub żwir, zbiera świecące jagody, rozświetla złoże redstone, topi sypki śnieg lub przechyla duży spadkoliść, płonąca strzała podpala TNT, rzucona butelka wody gasi ogień, dewastator lub Wither niszczy to, co stoi mu na drodze, a łódź liść lilii wodnej. Po anulowaniu blok pozostaje. Spadający blok, któremu odmówiono, znika i nic z niego nie wypada.

@@ -45,7 +45,7 @@ import plugin.abi_v1.{COMMAND_ANSWER_UNKNOWN}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE, EVENT_PHANTOM_SPAWN}
 import plugin.abi_v1.{PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_4}
-import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
+import plugin.abi_v1.{EVENT_BLOCK_FORM, EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
 import plugin.abi_v1.{CAP_PAUSE_HOLD, PAUSE_HOLD_RELEASE, PAUSE_HOLD_UNTIL_RELEASED, CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.abi_v1.{EVENT_CODE_OF_CONDUCT, EVENT_CONFIGURATION_CLICK, EVENT_CONNECTION_CONFIGURED, EVENT_COOKIE_ANSWER, EVENT_QUERY, EVENT_WHITELIST_CHANGE, EVENT_WHITELIST_TOGGLED}
@@ -7971,8 +7971,11 @@ impl PluginHost {
             self.edit_serial += i64.wrap(MAX_CALL_EDITS)
         }
         self.bindings.edits_waiting = []
+        self.bindings.previews_waiting = []
         for (world, job) in self.edits {
-            if job.plugin == id { self.bindings.edits_waiting.push((world, JOB_BYTES + job.rows.len())) }
+            if job.plugin != id { continue }
+            self.bindings.edits_waiting.push((world, JOB_BYTES + job.rows.len()))
+            if job.previewing != none { self.bindings.previews_waiting.push(world) }
         }
         self.bindings.watching = []
         if not self.watches.is_empty() {
@@ -9376,7 +9379,7 @@ impl PluginHost {
     pub fn blocks_regional_weather(self) -> bool {
         if not self.entity_orders.is_empty() or not self.block_writes.is_empty() { return true }
         if self.has_block_rules() { return true }
-        if self.listens(EVENT_BLOCK_PHYSICS) or self.listens(EVENT_REDSTONE_CHANGE) { return true }
+        if self.listens(EVENT_BLOCK_PHYSICS) or self.listens(EVENT_REDSTONE_CHANGE) or self.listens(EVENT_BLOCK_FORM) { return true }
         if self.bindings.custom.value.has_weather_block_callbacks() { return true }
         for p in self.plugins {
             if let Backend.Foreign(_, _) = p.backend { return true }
@@ -11520,6 +11523,10 @@ impl PluginHost {
         return usize.wrap(upto.saturating_sub(self.menus_taken)).min(self.menu_ops.len())
     }
 
+    /// Where the owner keeps world templates, for `world_template_list`.
+    pub fn set_world_templates(mut self, folder: String) {
+        if let s = mut self.services { s.value.folders.templates = some(folder.copy()) }
+    }
     pub fn authority_changed(mut self) {
         if let s = mut self.services { s.value.permissions.changed() }
     }
@@ -13548,17 +13555,17 @@ impl PluginHost {
     /// The plugins with a live instance that `finish_reloads` would now put a new version in place
     /// of, by their place, so the server can have the instances save and stop first (CAL-2676).
     pub fn reloads_due(mut self) -> List<u32> {
-        var rest = self.take_readied() else return []
-        var seen = List<Readied>()
+        let readied = self.take_readied() else return []
         var out = List<u32>()
-        while not rest.is_empty() {
-            let r = rest.remove(0)
+        // Only versions after this one can still change a dependent's requirements.
+        var start = 0usize
+        for r in readied {
+            start += 1
             if let i = self.find(r.id.copy()) {
-                if self.plugins[i].enabled and self.holds_live(u32.wrap(i)) and r.problem == none and self.reload_problem(i, r, rest) == none { out.push(u32.wrap(i)) }
+                if self.plugins[i].enabled and self.holds_live(u32.wrap(i)) and r.problem == none and self.reload_problem(i, r, readied, start) == none { out.push(u32.wrap(i)) }
             }
-            seen.push(r)
         }
-        self.reloads.arrived = some(seen)
+        self.reloads.arrived = some(readied)
         return out
     }
 
@@ -14211,7 +14218,7 @@ impl PluginHost {
 
     // Why the new version `r` can't take plugin `i`'s place live, or none. A plugin that depends
     // on it and is put in place `later` in the same reload is judged by its new version's needs.
-    fn reload_problem(self, i: usize, r: Readied, later: List<Readied>) -> Problem? {
+    fn reload_problem(self, i: usize, r: Readied, later: List<Readied>, start: usize = 0) -> Problem? {
         if self.unload_prepared {
             return some(Problem.ReloadBusy)
         }
@@ -14240,7 +14247,7 @@ impl PluginHost {
                 continue
             }
             var needs = q.manifest.depends.copy()
-            if let next = self.swapped_later(later, q.manifest.id.copy()) {
+            if let next = self.swapped_later(later, q.manifest.id.copy(), start) {
                 needs = next.depends.copy()
             }
             for d in needs {
@@ -14304,14 +14311,14 @@ impl PluginHost {
     // place after the one going in now, where only the other plugins' versions could still refuse
     // it: none where its plugin isn't running, it was refused as it was made ready, or
     // `own_problem` refuses it, as those refuse it whatever goes in before it.
-    fn swapped_later(self, later: List<Readied>, id: String) -> Manifest? {
+    fn swapped_later(self, later: List<Readied>, id: String, start: usize = 0) -> Manifest? {
         let j = self.find(id.copy()) else return none
         if not self.plugins[j].reloads() {
             return none
         }
-        for n in later {
-            if n.id == id and n.problem == none and self.own_problem(j, n) == none {
-                return n.manifest.copy()
+        for at in start..later.len() {
+            if later[at].id == id and later[at].problem == none and self.own_problem(j, later[at]) == none {
+                return later[at].manifest.copy()
             }
         }
         return none
@@ -14657,4 +14664,35 @@ fn unload_for_reload_defers_biome_remap_clear() {
     assert(host.plugin_generation(String("mail")) == some(0))
     host.unload_for_reload(0)
     assert(host.biome_remap_clears.is_empty(), "unload_for_reload must not queue biome_remap_clears before replacement succeeds")
+}
+
+@test
+fn reload_preview_keeps_the_batch_for_the_barrier() {
+    let rx = Receiver<u64>()
+    var host = mail_host("reload-preview", rx.sender())
+    host.reloads.arrived = some([host.plugins[0].ready_again()])
+    assert(host.reloads_due().is_empty())
+    assert(host.reloads_ready() == [0u32])
+    let single = host.take_readied()!
+    assert(single.len() == 1 and single[0].id == "mail")
+
+    host.reloads.arrived = some([Readied { id: "missing" }, host.plugins[0].ready_again(), Readied { id: "failed", problem: some(Problem.ReloadBusy) }])
+    assert(host.reloads_due().is_empty())
+    assert(host.reloads_due().is_empty())
+    let batch = host.take_readied()!
+    assert(batch.len() == 3 and batch[0].id == "missing" and batch[1].id == "mail" and batch[2].id == "failed")
+    assert(batch[2].problem == some(Problem.ReloadBusy))
+}
+
+@test
+fn only_later_reloads_can_replace_dependency_requirements() {
+    let rx = Receiver<u64>()
+    var host = mail_host("reload-suffix", rx.sender())
+    // The test runtime is foreign, which would otherwise rule out every replacement.
+    host.plugins[0].backend = Backend.None
+    let batch: List<Readied> = [Readied { id: "mail", problem: some(Problem.ReloadBusy) }, host.plugins[0].ready_again()]
+    // This fixture has no configuration registered with the service host.
+    host.services = none
+    assert(host.swapped_later(batch, "mail", 1) != none)
+    assert(host.swapped_later(batch, "mail", 2) == none)
 }

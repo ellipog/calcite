@@ -74,13 +74,14 @@ Butikken har ingen plugin for beskyttede områder (som WorldGuard), logg over bl
 
 ## Slik blir det sjekket {#how-its-checked}
 
-Calcite skal gjøre det samme som vanilla, helt ned på bitnivå, overalt der en spiller, en farm eller en datapack kan merke forskjell. Unntakene er bugs og exploits i vanilla, som Calcite retter og lister opp.
+Calcite har full vanilla-paritet, helt ned på bitnivå, overalt der en spiller, en farm eller en datapack kan merke forskjell. Unntakene er de [bevisste forskjellene](#deliberate-differences) nedenfor, som bugs og exploits i vanilla, som Calcite retter og lister opp.
 
 Orakelriggen kjører de samme inndataene gjennom serverkoden til vanilla og gjennom Calcite, og sammenligner resultatene bit for bit. Flyttall sammenlignes som rå bits, så selv det minste avvik regnes som feil. Resultatene fra vanilla tas opp én gang, og hashene av dem blir committet. Deretter blir Calcite målt mot dem ved hver endring. Riggen dekker blant annet dette:
 
 - **Verdensgenerering.** Oververdenen, Nether og Enden består testene for verdensgenerering på riggens rutenett av seeds, blokk for blokk. Med Terralith og Terratonic har hver eneste av 264 utvalgte chunker det som må være likt vanilla. Blokkene som er ulike, er de som avhenger av rekkefølgen chunkene blir dekorert i, og den ligger ikke fast i vanilla heller.
 - **Lys.** Hver blokk får samme lysnivå som i vanilla, fra 0 til 15, i alle testscenarioene.
-- **Protokollen.** Testene for innlogging og konfigurasjon er like vanilla pakke for pakke, og Mojangs egen klient kommer inn, går rundt og chatter.
+- **Simulering og spilling.** Over tusen økter med protokollboter kjører survival, redstone, væsker, mobs og AI, kamp, crafting, handel, enchanting, raids, bosser, advancements, kommandoer og datapacks på både vanilla og Calcite, og sammenligner hver pakke, hvert entitetsspor og hvert tilfeldig trekk.
+- **Protokollen.** Innlogging, konfigurasjon og spillfasen er like vanilla pakke for pakke, og Mojangs egen klient kommer inn, går rundt, chatter og reiser mellom dimensjoner.
 - **Lagring.** En verden som vanilla har laget, og som Calcite har lastet inn og lagret, kan leses inn igjen i vanilla.
 - **Lockstep.** En økt som er tatt opp på mange tråder og spilt av på én, gir de samme pakkene og linjene.
 
@@ -92,7 +93,7 @@ Datapackene til en verden, i `datapacks`-mappen dens, lastes inn slik vanilla la
 
 ## Bevisste forskjeller {#deliberate-differences}
 
-Calcite skal spilles akkurat som vanilla. Det som er annerledes med vilje, står på listen nedenfor. Det meste handler om sikkerhet, krasj, lagring, logger og systemet serveren kjører på, og ingenting på listen endrer redstone, kamp eller mob-AI. Alt annet som er annerledes, er en feil, så [si gjerne fra](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
+Calcite har full vanilla-paritet. Det som er annerledes med vilje, står på listen nedenfor. Det meste handler om sikkerhet, krasj, lagring, logger og systemet serveren kjører på, og ingenting på listen endrer redstone, kamp eller mob-AI. Alt annet som er annerledes, er en feil, så [si gjerne fra](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
 
 ### Hva som endres i spillet {#what-changes-in-the-game}
 

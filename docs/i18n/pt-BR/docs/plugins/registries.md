@@ -538,6 +538,8 @@ Um item com `max_damage` e um `max_stack` de 1 começa com um `damage` de 0, com
 
 Um ejetor solta o item de um plugin, seja o que for que faça com a `base`, a menos que os `components` dele deem um `dispense_behavior`.
 
+Se o item indicado em `bucket` não estiver registrado ou tiver sido desativado, os jogadores e os ejetores deixam a fonte do fluido intacta. Quando o item é restaurado, os jogadores podem voltar a esvaziar os baldes que tinham guardado.
+
 No modo criativo quem escreve `custom_data` é o cliente, como no vanilla, então um jogador no criativo pode criar uma pilha de qualquer item personalizado dando a marca a uma pilha da base dele. O servidor a transforma no item personalizado, sem os componentes do próprio plugin, que nunca são enviados ao cliente. Um item com `creative` em false (padrão true) não pode ser criado assim. O servidor ignora um slot do criativo que ele preencheria, e no criativo uma pilha que é ou contém um desses itens não pode ser movida nem removida: o cliente recebe o slot de novo.
 
 `"calcite:item"` em `custom_data` é do servidor: `registry_register` recusa uma definição de item cujos componentes o definem, e `item_make` recusa componentes que o definem.

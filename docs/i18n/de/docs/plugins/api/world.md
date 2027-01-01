@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `name` | `str` | Die ID der neuen Dimension im Namensraum des Plugins. |
-| `settings` | `bytes` | Ein NBT-Compound mit `dimension_type` (String), `generator` (String, ID der Vanilla-Rauscheinstellungen) und `seed` (Long). Optional sind `storage` (String, standardmäßig `anvil` oder der Name einer `storage_claim`-Registrierung eines Plugins) und `source` (String, Name einer Anvil-Vorlage, nur bei `anvil` und noch nicht vorhandenem Ziel). Ab API 1.11 kann der String `like` anstelle von `dimension_type`, `generator` und `seed` eine geladene Welt benennen. Die neue Welt wird dann auf dieselbe Weise generiert, ohne dass das Plugin den Seed der Vorlage erfährt. |
+| `settings` | `bytes` | Ein NBT-Compound mit `dimension_type` (String), `generator` (String, ID der Vanilla-Rauscheinstellungen) und `seed` (Long). Optional sind `storage` (String, standardmäßig `anvil` oder der Name einer `storage_claim`-Registrierung eines Plugins) und `source` (String, Name einer Anvil-Vorlage, nur bei `anvil` und noch nicht vorhandenem Ziel). Ab API 1.11 kann der String `like` anstelle von `dimension_type`, `generator` und `seed` eine geladene Welt benennen. Die neue Welt wird dann auf dieselbe Weise generiert, ohne dass das Plugin den Seed der Vorlage erfährt. Ab API 1.186 kopiert `source_area`, ein Int-Array aus dem kleinsten x und z und dem größten x und z in Blöcken, nur die Regionsdateien der Vorlage, die einen Block dieses Bereichs enthalten. Der Rest wird generiert, und dauerhaft geladene Chunks der Vorlage werden nicht übernommen. Wie `source` wird es ignoriert, wenn es die Welt schon gibt. |
 
 Ergebnis: [`handle:world`](README.md#handles). Die Welt mit dem Status pending.
 
@@ -958,6 +958,41 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 | `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
 
 Gibt bei Erfolg 0 zurück.
+
+## world_feature_preview
+
+Merkt vor, ein Feature wie `minecraft:oak` an einer beliebigen Position einer Welt zu erproben, ohne die Welt zu ändern. Dafür werden die neun Chunks um die Position geladen, und pro Welt wird höchstens ein Feature je Tick erprobt. Mit `world_edit_read` verfolgst du den Fortschritt und erhältst die Blöcke und Blockentitätsdaten, die es setzen würde, als Zeilen für `world_edit`. Mit `world_edit_end` gibst du die Vorschau frei. Jede Zeile erwartet den bisherigen Block. Über `world_edit` eingereicht, beachten die Zeilen deshalb die Schutzbereiche anderer Plugins, lassen sich rückgängig machen und überschreiben nichts, was sich seither geändert hat. Features aus Datenpaketen und Feature-Typen von Plugins funktionieren ebenfalls. Derselbe Seed liefert in einer unveränderten Welt dieselben Zeilen. Die Zeilen enthalten nicht alles, was `/place feature` tut: Entitäten fehlen und werden als fehlgeschlagen gezählt, Block-Ticks und Nachbar-Updates fehlen ebenfalls. Ein unbekanntes Feature endet gestoppt mit -1 in `failed`, eines, das mittendrin fehlschlägt, mit -2, beide ohne Zeilen. Steht dort bei einem gestoppten 0 oder mehr, hat der Platz nicht gereicht und die Zeilen sind unvollständig. Eines, das keinen Platz findet, endet als fertig, meist ohne Zeilen. Gibt `bad_argument` für eine ID ohne Namensraum oder eine Position außerhalb der Welt zurück und `budget_exceeded`, wenn kein Platz mehr frei ist oder schon 64 Vorschauen des Plugins in dieser Welt warten.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `feature` | `str` | Die ID des Features, wie `/place feature` sie annimmt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Wo es erprobt wird. |
+| `seed` | `i64` | Der Seed für seine Zufallsentscheidungen. |
+
+Ergebnis: `i64`. Die Nummer der Vorschau, wie bei einer Bearbeitung.
+
+## world_template_list
+
+Die Weltvorlagen, die der Serverbetreiber in `world-templates` abgelegt hat und die `world_create` als `source` annimmt. Jede Zeile enthält den Namen, ein Leerzeichen und den Zeitpunkt der letzten Änderung des Ordners `region` in Unix-Millisekunden, die neueste zuerst. Spätere Versionen können nach einem weiteren Leerzeichen mehr anhängen, lies den Zeitpunkt also nur bis zum nächsten. Er gibt an, wann in dem Ordner zuletzt Dateien hinzukamen oder entfernt wurden. Ein an Ort und Stelle aktualisiertes Backup behält deshalb den alten. Betreiber können dort Backups ablegen, aus denen ein Plugin wiederherstellt. Jeder Aufruf liest vom Datenträger, also nicht in jedem Tick aufrufen. Listet höchstens 4.096 Vorlagen, bei mehr nicht unbedingt die neuesten, und lässt Ordner aus, die keinen Ordner `region` enthalten oder deren Namen `source` nicht annimmt. Gibt `unsupported` zurück, wenn kein Ordner eingestellt ist, `io_error`, wenn er nicht lesbar ist, und `budget_exceeded`, wenn Plugins in diesem Tick zu lange auf Dateien gewartet haben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `str`. Die Zeilen, leer, wenn es keine gibt.
 
 ## world_look
 

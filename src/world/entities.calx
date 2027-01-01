@@ -105,6 +105,7 @@ import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
 import world.mob.{ALLAY, COW, FrozenMobSink, LootAsk, MobOrder, MobPart, OMINOUS_LAYERS, OWN, SLIME, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, ENDERMITE, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, RABBIT, TURTLE, BAT, WOLF, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOGLIN, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name, Passer, Sought, SHEEP}
 import world.mob.{SPECIES_TOP, SavedMob, WakeBedWriter, WakeCtx, despawn_distance, species_named}
+import world.mob.{PUFF_RANGE}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets, swept}
 import world.navigation.{MoveControl, NavLevel, SentBlock}
@@ -116,7 +117,7 @@ import world.pos.{BlockPos, ChunkPos, pack_chunk}
 import world.vibrations.{EntityListener, post_chunk_reads}
 import std.panic.{pop_context, push_context_values}
 import world.lodestone.{TrackerTick, lodestone_tick}
-import world.loot.{Asks, Attacked, LootEntity, LootParams}
+import world.loot.{Asks, Attacked, Loot, LootEntity, LootParams}
 import world.slots.{range_slots}
 import java.uuid.{Uuid}
 import world.thrown.{Doser, HOOK_BOBBING, HOOK_FLYING, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, fishing_limit, mark_hurt, pass_by}
@@ -10584,11 +10585,10 @@ impl Entities {
     /// it, here, each so in turn, `Passengers` (D708).
     pub fn saved(self, id: i32) -> Tag {
         // An ender dragon's part's, which nothing rides here (CAL-892).
-        if not self.at.contains(id) {
-            return self.part_saved(id, true) ?? Tag.Compound(JavaHashMap<String, Tag>())
-        }
-        let own_tag = self.saved_alone(id)
+        let row = self.at.get(id) else return self.part_saved(id, true) ?? Tag.Compound(JavaHashMap<String, Tag>())
+        let own_tag = self.saved_alone(id, row)
         let riders = self.passengers_of(id)
+        if riders.is_empty() { return own_tag }
         let (vx, _, vz) = self.place(id) ?? (0.0, 0.0, 0.0)
         return self.with_riders(own_tag, vx, vz, riders)
     }
@@ -10701,8 +10701,8 @@ impl Entities {
     }
 
     // What the entity `id` is saved as by itself.
-    fn saved_alone(self, id: i32) -> Tag {
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else panic("no entity {id}")
+    fn saved_alone(self, id: i32, row: usize) -> Tag {
+        let slot = self.stores[self.source(row)].rows[self.offset[row]] else panic("no entity {id}")
         return match slot.value! {
             Entity.Item(e) => e.saved(),
             Entity.Orb(o) => o.saved(),
@@ -12582,7 +12582,7 @@ impl Entities {
         if id < 0 or self.asked[usize.wrap(id) % ASKED_PLACES] != id { return }
         let (box, eyes, ticks) = self.seen_leaving(i) else return
         var all = JavaHashMap<String, Tag>()
-        all.insert(String("data"), self.saved_alone(id))
+        all.insert(String("data"), self.saved_alone(id, i))
         all.insert(String("box"), Tag.List([Tag.Double(box.min_x), Tag.Double(box.min_y), Tag.Double(box.min_z), Tag.Double(box.max_x), Tag.Double(box.max_y), Tag.Double(box.max_z)]))
         all.insert(String("eyes"), Tag.Double(f64(eyes)))
         all.insert(String("ticks"), Tag.Int(ticks))
@@ -14111,10 +14111,8 @@ impl Entities {
 
     /// Where the entity `id` is, if it's here.
     pub fn place(self, id: i32) -> (f64, f64, f64)? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return none
+        let row = self.at.get(id) else return none
+        let e = self.stores[self.source(row)].rows[self.offset[row]] else return none
         return some(place_of(e.value!))
     }
 
@@ -31903,7 +31901,7 @@ impl Entities {
                 },
                 MobPause.PausedRest((entered, bred, told)) => {
                     self.heard = sounds.len()
-                    self.tell_others(told, f, mut sounds)
+                    self.tell_others(told, f, mut sounds, lf.loot)
                     self.paused = some((i, entered, bred))
                     return
                 },
@@ -31966,7 +31964,7 @@ impl Entities {
         if d.sneezed {
             self.panda_sneezed(id, d.sneeze_box, lf, f, m, t, blocks)
         }
-        self.tell_others(d.told, f, mut sounds)
+        self.tell_others(d.told, f, mut sounds, lf.loot)
         if d.removed {
             if not d.converting and not d.pushed and not d.gone_before {
                 self.push_entities(id, lf, f, m, mut blocks, items, players, mut sounds, leave_bed)
@@ -33795,7 +33793,7 @@ impl Entities {
     // then, as vanilla's hisses in the phantom's tick (CAL-201).
     // Each is lent and given back once, around the one match, so a debug build's frame holds one
     // mob, not one for each kind of `Told` (CAL-1366).
-    pub fn tell_others(mut self, told: List<Told>, f: Facts, sounds: mut List<EntitySound>) {
+    pub fn tell_others(mut self, told: List<Told>, f: Facts, sounds: mut List<EntitySound>, loot: Shared<Loot>?) {
         for r in told {
             if self.running != none and self.owner_slot(told_mob(r)) != self.running {
                 self.mail(EntityMail.Brain(r))
@@ -33822,7 +33820,7 @@ impl Entities {
                         let (_, with) = b
                         other.breed_with(with)
                     },
-                    Told.Digest(_) => other.eat_and_digest(f),
+                    Told.Digest(_) => other.eat_and_digest(f, loot),
                     Told.Unloved(_) => other.in_love = 0,
                     Told.Lead(l) => {
                         let (_, leader) = l
@@ -35495,7 +35493,14 @@ impl Entities {
         // golem's as far as 32, for the villagers who want a golem it walks toward,
         // `getPositionTowardsVillagerWhoWantsGolem`'s `inflate(32)` (CAL-1257).
         let follow = a.living.cached_follow_range_val(lf)
-        let own_reach = if a.species == EVOKER and follow < 16.0 { 16.0 } else if a.species == WOLF and follow < 24.0 { 24.0 } else if (a.species == FOX or a.species == IRON_GOLEM) and follow < 32.0 { 32.0 } else { follow }
+        let own_reach = match a.species {
+            EVOKER => follow.max(16.0),
+            WOLF => follow.max(24.0),
+            FOX | IRON_GOLEM => follow.max(32.0),
+            // Even with a shorter follow range, the puff goal checks the full two blocks.
+            PUFFERFISH => follow.max(PUFF_RANGE),
+            _ => follow,
+        }
         // A plugin's mob's as far as its own goals look for what it flees (CAL-3392).
         let reach = if let o = a.plugin { own_reach.max(o.value.flees_within()) } else { own_reach }
         let r = reach + jump
@@ -36111,6 +36116,7 @@ impl Entities {
             Entity.Mob(__mb392) => {
                 let e = __mb392.value else panic("empty mob")
                 let (profession, xp, site, here, seeks) = if e.species == VILLAGER { e.job_seen(site_dimension) } else { (0, 0, none, false, false) }
+                let (food, can_breed) = e.food_and_breeding(lf.loot)
                 let box = e.living.body.bounding_box()
                 let hitbox: Aabb? = if e.living.body.vehicle == none { none } else { self.riding_hitbox(o, e.living.body.vehicle, box) }
                 let kbits = lf.near_kind_bits(e.living.kind)
@@ -36145,10 +36151,10 @@ impl Entities {
                     job_site_shared: here,
                     seeks_job_site: seeks,
                     through: e.path_about(),
-                    food: if e.species == VILLAGER { e.food_points() } else { 0 },
+                    food: food,
                     sleeping: e.sleeping(),
                     interacting: e.interaction_target(),
-                    can_breed: e.species == VILLAGER and e.can_breed(),
+                    can_breed: can_breed,
                     villager_type: e.villager_kind(),
                     passenger: e.living.body.vehicle != none,
                     huntable: e.species == HOGLIN and not e.cannot_be_hunted,

@@ -5,13 +5,13 @@
   </picture>
 </p>
 
-Calcite to serwer Minecraft: Java Edition 26.4.1 napisany od podstaw w języku [Calx](https://calxlang.com). Gracze mogą dołączyć za pomocą zwykłego klienta gry. Calcite odczytuje i zapisuje światy, paczki danych oraz plik `server.properties` w tych samych formatach co Vanilla, czyli oficjalny serwer Mojang.
+Calcite to serwer Minecraft: Java Edition 26.4.1 z pełną zgodnością z wersją vanilla, napisany od podstaw w języku [Calx](https://calxlang.com). Gracze dołączają za pomocą zwykłego klienta gry, a rozgrywka jest taka sama jak na oficjalnym serwerze Mojang przy jednoczesnym odczycie i zapisie tych samych światów, paczek danych i pliku `server.properties`.
 
 [Pobierz](https://calcitemc.com/pl/download) · [Dokumentacja](https://calcitemc.com/pl/docs) · [Sklep z wtyczkami](https://calcitemc.com/pl/plugins) · [Statystyki](https://calcitemc.com/pl/github) · [Discord](https://calcitemc.com/discord)
 
 [English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md) · Polski · [Русский](README.ru.md)
 
-## Co już działa
+## Funkcje
 
 - **Tryb przetrwania.** Moby, walka, redstone, uprawy, handel, zaklinanie, najazdy, Nether, End i bossowie działają jak w Vanilla.
 - **Światy.** To samo ziarno daje taki sam teren jak w Vanilla. Świat można [przenieść z serwera Vanilla do Calcite i z powrotem](https://calcitemc.com/pl/docs/vanilla#moving-a-world). Najpierw zrób jego kopię zapasową.
@@ -171,9 +171,9 @@ Zacznij od poradnika [Twoja pierwsza wtyczka](pl/docs/plugins/first-plugin.md) l
 
 ## Jak sprawdzamy zgodność z Vanilla
 
-[Zestaw testowy](../../rig/README.md) przekazuje serwerom Vanilla i Calcite te same dane wejściowe, a następnie porównuje wyniki bit po bicie. Sprawdza teren, oświetlenie, pakiety, moby, redstone, płyny, walkę, przedmioty i polecenia. Przy każdym pull requeście uruchamiamy te testy, na których wyniki mogą wpłynąć proponowane zmiany.
+[Zestaw testowy](../../rig/README.md) przekazuje serwerom Vanilla i Calcite te same dane wejściowe, a następnie porównuje wyniki bit po bicie: teren, oświetlenie, pakiety, moby, redstone, płyny, walkę, przedmioty, paczki danych i polecenia w ponad tysiącu sesji rozgrywki i zestawów kontrolnych. Przy każdym pull requeście uruchamiamy te testy, na których wyniki mogą wpłynąć proponowane zmiany.
 
-Calcite ma działać tak samo jak Vanilla wszędzie tam, gdzie różnica byłaby zauważalna dla gracza lub wpłynęłaby na działanie farmy albo paczki danych. [Lista zamierzonych różnic](../../rig/differences/README.md) obejmuje m.in. poprawki błędów i luk umożliwiających nadużycia.
+Calcite zapewnia pełną zgodność z Vanilla wszędzie tam, gdzie różnica byłaby zauważalna dla gracza lub wpłynęłaby na działanie farmy albo paczki danych. Żadna z zamierzonych różnic nie zmienia redstone’u, walki ani AI mobów; każde miejsce, w którym Calcite celowo się różni — na przykład poprawki błędów i luk — znajduje się [na liście](../../rig/differences/README.md), a wszystko inne jest błędem.
 
 ## Dokumentacja
 
