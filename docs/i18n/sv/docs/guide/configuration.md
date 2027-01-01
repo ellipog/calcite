@@ -266,7 +266,7 @@ En plugin som tvingas till WASM behåller sina behörigheter: under `require-tru
 - `usize` och `isize` är 32 bitar, inte 64.
 - `plugin-heap-mb` begränsar minnet för var och en av dess instanser i stället för vad ett anrop håller, och det minnet finns kvar mellan anropen och krymper aldrig. Dess anrop delar en instans, och en terrängplugin har upp till 16 till för sina steg i världsgenereringen.
 - Ett anrop som går över sin tidsbudget stoppas där det är, ungefär 1 ms efter (16 ms på Windows). Ett native anrop stoppas bara när dess bränsle tar slut, där det byggts med bränsle, och ett som returnerar för sent räknas som ett fel.
-- Efter en panik, en trap eller ett anrop som stoppats över sin budget körs pluginens nästa anrop i en ny instans, så allt den hade i sitt eget minne är borta. Det som servern förvarar åt den, som dess data och uppgifter, finns kvar. En plugin som begär `hold_tick` får ingen ny instans: dess följande anrop kraschar tills den laddas om eller stängs av.
+- Efter en panik, en trap eller ett anrop som stoppats över sin budget körs pluginens nästa anrop i en ny instans, så allt den hade i sitt eget minne är borta. Det som servern förvarar åt den, som dess data och uppgifter, finns kvar. En plugin som begär `hold_tick`, som de som är konverterade från Java, startas om från början när ticken är slut och förlorar det den inte hade sparat.
 
 En uppspelning kör pluginerna i `plugins/` med nuvarande `calcite.properties`, oavsett vad inspelningen körde. En uppspelning av en inspelning med en annan `wasm-plugins` stämmer bara där båda byggena beter sig likadant.
 
