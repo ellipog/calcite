@@ -1023,6 +1023,9 @@ pub const TROPICAL_VARIANT: usize = 17
 /// (CAL-201).
 pub const PUFF_STATE: usize = 17
 
+/// How far `PufferfishPuffGoal` looks beyond the fish's box on each side.
+pub const PUFF_RANGE: f64 = 2.0
+
 /// A glow squid's ticks left dark, `GlowSquid.DATA_DARK_TICKS_REMAINING`, after an ageable mob's
 /// own (CAL-201).
 pub const GLOW_DARK: usize = 18
@@ -1134,8 +1137,7 @@ pub fn fish_kind(species: i32) -> bool {
     return species == COD or species == SALMON or species == TROPICAL_FISH or species == PUFFERFISH or species == TADPOLE
 }
 
-/// Whether the kind `species` is one a pufferfish doesn't puff up at nor sting,
-/// `#not_scary_for_pufferfish` (CAL-201, CAL-530).
+/// Vanilla's `#not_scary_for_pufferfish` for worlds without registries (CAL-201, CAL-530).
 pub fn pufferfish_fearless(species: i32) -> bool {
     return species == TURTLE or species == GUARDIAN or species == ELDER_GUARDIAN or fish_kind(species) or squid_kind(species) or species == DOLPHIN or species == NAUTILUS or species == ZOMBIE_NAUTILUS or species == SULFUR_CUBE
 }
@@ -2418,8 +2420,9 @@ pub struct Mob {
     eating_counter: i32 = 0
     /// How many of its pack may spawn at a place, `getMaxSpawnClusterSize`.
     pub max_cluster: i32 = 4
-    /// Whether it's a monster, `Monster`, and burns in daylight, `#burn_in_daylight` (CAL-156).
+    /// Whether it's a monster, `Monster` (CAL-156).
     pub monster: bool = false
+    /// The species' daylight default when running without registry tags.
     pub burns: bool = false
     /// A zombie's: whether it may break doors.
     pub can_break_doors: bool = false
@@ -9289,12 +9292,20 @@ impl Mob {
         }
     }
 
-    // Whether the living entity seen as `p` puffs a pufferfish up, `Pufferfish.TARGETING_CONDITIONS`
-    // (CAL-201): not it, alive and no spectator, `canBeSeenByAnyone`, an armor stand's seen and no
-    // marker, and `SCARY_MOB`: no creative player nor a kind of `#not_scary_for_pufferfish`.
-    fn scares_puffer(self, p: Follower) -> bool {
+    // The puff goal and stings on mobs use the same `Pufferfish.TARGETING_CONDITIONS`
+    // in different boxes. A player's contact with a puffed fish doesn't use this selector.
+    fn scares_puffer(self, lf: LivingFacts, p: Follower, area: Aabb) -> bool {
         if p.id == self.living.body.id or p.dead or p.spectator or p.creative {
             return false
+        }
+        let b = p.bounds else return false
+        if not b.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+            return false
+        }
+        // A plugin mob has its own entity type even when it shares a vanilla species.
+        // Player followers don't carry a kind.
+        if let types = lf.not_scary_for_pufferfish {
+            return not types.contains(if p.mob { p.kind } else { lf.player_kind })
         }
         return not (p.mob and pufferfish_fearless(p.species))
     }
@@ -9303,22 +9314,17 @@ impl Mob {
     // has its box within 2 of its own, the players and those near it, `getEntitiesOfClass`; as it
     // starts, puffing up from its first tick, `inflateCounter`, its going down's count none; as it
     // stops, no longer puffing up.
-    fn puff_goal(mut self, call: i32, players: List<Follower>) -> bool {
+    fn puff_goal(mut self, call: i32, lf: LivingFacts, players: List<Follower>) -> bool {
         if call == GOAL_CAN_USE or call == GOAL_CONTINUE {
-            let b = self.living.body.bounding_box()
-            let near = Aabb { min_x: b.min_x - 2.0, min_y: b.min_y - 2.0, min_z: b.min_z - 2.0, max_x: b.max_x + 2.0, max_y: b.max_y + 2.0, max_z: b.max_z + 2.0 }
+            let near = self.living.body.bounding_box().inflate(PUFF_RANGE, PUFF_RANGE, PUFF_RANGE)
             for p in self.prey {
-                if let pb = p.value.bounds {
-                    if self.scares_puffer(p.value) and pb.intersects(near.min_x, near.min_y, near.min_z, near.max_x, near.max_y, near.max_z) {
-                        return true
-                    }
+                if self.scares_puffer(lf, p.value, near) {
+                    return true
                 }
             }
             for p in players {
-                if let pb = p.bounds {
-                    if self.scares_puffer(p) and pb.intersects(near.min_x, near.min_y, near.min_z, near.max_x, near.max_y, near.max_z) {
-                        return true
-                    }
+                if self.scares_puffer(lf, p, near) {
+                    return true
                 }
             }
             return false
@@ -9873,20 +9879,15 @@ impl Mob {
     // `getEntitiesOfClass(Mob.class, ...)` finds them, so no mannequin, which isn't a `Mob`
     // (CAL-1307), touched, `touch`, which its level deals, `Shown.Sting`: hurt by 1 more than
     // its puff, `mobAttack`, then poisoned and its sting heard.
-    fn puffer_stings(mut self, heard: usize) {
+    fn puffer_stings(mut self, lf: LivingFacts, heard: usize) {
         let state = self.puff_state()
         if not self.living.alive() or state <= 0 {
             return
         }
-        let b = self.living.body.bounding_box()
-        let near = Aabb { min_x: b.min_x - 0.3, min_y: b.min_y - 0.3, min_z: b.min_z - 0.3, max_x: b.max_x + 0.3, max_y: b.max_y + 0.3, max_z: b.max_z + 0.3 }
+        let near = self.living.body.bounding_box().inflate(0.3, 0.3, 0.3)
         var stung = List<i32>()
         for p in self.prey {
-            if not p.value.mob or p.value.species == MANNEQUIN or not self.scares_puffer(p.value) {
-                continue
-            }
-            let pb = p.value.bounds else continue
-            if pb.intersects(near.min_x, near.min_y, near.min_z, near.max_x, near.max_y, near.max_z) {
+            if p.value.mob and p.value.species != MANNEQUIN and self.scares_puffer(lf, p.value, near) {
                 stung.push(p.value.id)
             }
         }
@@ -11112,7 +11113,9 @@ impl Mob {
     /// landing ticks, step-sound ticks, or any non-plain state without mutating `self`. Else how far
     /// it was to move, before the ground stopped it.
     pub fn try_fast_flat_slime_tick(mut self, lf: LivingFacts, surf_y: i32, min_y: i32, sounds: mut List<EntitySound>) -> (f64, f64, f64)? {
-        if self.species != SLIME or self.no_ai() or self.leash != none {
+        // The shortcut skips the light check and its random draw. A change of tags
+        // also forces a full tick through fast_slime_ready before we use them again.
+        if self.species != SLIME or self.no_ai() or self.leash != none or self.burns_in_daylight() {
             return none
         }
         if not self.living.fast_slime_ready(lf, surf_y) {
@@ -12899,7 +12902,7 @@ impl Mob {
                     self.snow_golem_step(lf, f, m, mut blocks, items, mut sounds, mut rows, mut wake_ctx)
                 },
                 PUFFERFISH => {
-                    self.puffer_stings(sounds.len())
+                    self.puffer_stings(lf, sounds.len())
                 },
                 RAVAGER => {
                     self.ravager_step(lf, f, m, t, blocks, players, mut sounds)
@@ -12909,7 +12912,7 @@ impl Mob {
                 },
                 _ => {},
             }
-            if self.burns {
+            if self.burns_in_daylight() {
                 self.burn_undead(blocks, items, sounds.len())
             }
             if self.ageable and self.forced_age_timer > 0 {
@@ -14031,6 +14034,11 @@ impl Mob {
         let y = i32.saturate((self.living.body.y + f64(self.living.body.eyes)).floor())
         let z = i32.saturate(self.living.body.z.floor())
         return blocks.magic_light(x, y, z)
+    }
+
+    // Mob.aiStep checks the current tag. A mannequin runs LivingEntity.aiStep only.
+    fn burns_in_daylight(self) -> bool {
+        return (self.living.daylight_override ?? self.burns) and self.species != MANNEQUIN
     }
 
     // `Mob.burnUndead` (D437), `heard` the sounds before: alive where monsters burn, the light at
@@ -29642,7 +29650,7 @@ impl Mob {
                 answer = self.squid_flee_goal(mut n, call, f, blocks, players)
             },
             Goal.Puff(_) => {
-                answer = self.puff_goal(call, players)
+                answer = self.puff_goal(call, lf, players)
             },
             Goal.CubeAttack(left) => {
                 answer = self.cube_attack_goal(mut left, call, players)
