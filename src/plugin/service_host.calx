@@ -26,6 +26,7 @@ import plugin.abi_v1.{
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
 import plugin.packs.{listed, pack_address}
+import plugin.boards.{Boards}
 import plugin.noted.{Mark, Noted}
 import plugin.paper_worlds.{uuid_in, values_beside}
 import plugin.abi_v1.{Uuid as PluginUuid}
@@ -695,6 +696,8 @@ fn listed_services(services: List<Service>) -> String {
 
 // What a plugin made for Paper asks for what they all note on things by (D3145).
 const MARKS: str = "bukkit:marks"
+// And for the scoreboards they give players by (D3146).
+const BOARDS: str = "bukkit:boards"
 
 // What a plugin made for Paper asks for a record by that all of them share, `SHARED_VALUES` in the store (D3142). One converted before they did asks by
 // that other name, and has its own.
@@ -1102,6 +1105,8 @@ pub struct ServiceHost {
     papers: Set<String> = Set<String>()
     // What those note on things for each other (D3145).
     noted: Noted = Noted()
+    // The scoreboards those give players (D3146).
+    pub boards: Boards = Boards()
     // The shared records for which it's known by now what Paper saved with the thing, by file and entry, and then by name (D3142).
     papers_asked: Map<String, Set<String>> = Map<String, Set<String>>()
     // The entity the call under way names, by its handle and UUID, set around each such call.
@@ -2723,6 +2728,54 @@ impl ServiceHost {
         return some(i32.wrap(u64(out.len())))
     }
 
+    // What plugins made for Paper ask of the scoreboards players have: how many changes others made, eight bytes, the smallest first; with `/of/UUID` behind the
+    // name the `board` of that player, which isn't there for the world's own; and with `/SINCE/BOARD` what has changed on that one, `Boards.since`, and nothing for
+    // one that isn't here any more.
+    fn read_boards(self, ctx: CtxToken, name: String, out: mut List<u8>) -> i32? {
+        if not name.starts_with(BOARDS) or not self.asks_for_paper(ctx) { return none }
+        if name.len() == BOARDS.len() {
+            var n = u64.wrap(self.boards.by_others(self.plugin_of(ctx)))
+            for _ in 0..8 {
+                out.push(u8.wrap(n))
+                n >>= 8
+            }
+            return some(8)
+        }
+        let asked = name[BOARDS.len() + 1..]
+        var said: Tag? = none
+        if asked.starts_with("of/") {
+            let who = Uuid.parse(asked[3..].copy()) else return some(STATUS_BAD_ARGUMENT)
+            var m = JavaHashMap<String, Tag>()
+            if let key = self.boards.of(who) { m.insert(String("board"), Tag.Str(key)) }
+            said = some(Tag.Compound(m))
+        } else {
+            let at = asked.find("/") else return some(STATUS_BAD_ARGUMENT)
+            said = self.boards.since(asked[at + 1..].copy(), i64.parse(asked[..at]) ?? -1)
+        }
+        if let answer = said { if let err(_) = answer.write_any(mut out) { return some(STATUS_INTERNAL) } }
+        return some(i32.wrap(u64(out.len())))
+    }
+
+    // What a plugin does to one of them, at once for all: `changes` to the `board`, each as `scoreboard_change` has it, with `whole` for all there is on one that
+    // isn't here yet, and then `give`, the UUID of a player who has it from now on, or the world's own without a `board`.
+    fn write_boards(mut self, ctx: CtxToken, nbt: List<u8>) -> i32 {
+        var at = 0usize
+        var limits = Accounter.new(DEFAULT_QUOTA, 512)
+        let ok(Tag.Compound(m)) = read_any(nbt, mut at, mut limits) else return STATUS_BAD_LAYOUT
+        let plugin = self.plugin_of(ctx)
+        let key: String? = if let Tag.Str(s) = m.find("board") { some(s.copy()) } else { none }
+        if let Tag.List(changes) = m.find("changes") {
+            let board = key else return STATUS_BAD_ARGUMENT
+            if not self.boards.change(plugin, board, changes, m.contains("whole")) { return STATUS_NOT_FOUND }
+        }
+        if let given = m.find("give") {
+            let Tag.IntArray(ints) = given else return STATUS_BAD_ARGUMENT
+            if ints.len() != 4 { return STATUS_BAD_ARGUMENT }
+            if not self.boards.give(plugin, Uuid.from_ints(ints), key) { return STATUS_NOT_FOUND }
+        }
+        return STATUS_OK
+    }
+
     // A mark that a plugin sets or takes away: `owner`, the plugin's name, and its `version`, `thing` and `key`, and `value`, which isn't there where it's
     // taken away. `bundle` is the file that plugin is in where it's another one, as any plugin may take away what another noted. It counts at once, as
     // on Paper, whatever comes of the call. With `on` the plugin itself goes on or off.
@@ -2895,6 +2948,7 @@ impl ServiceHost {
 
     fn read_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, player: u64?, out: mut List<u8>) -> i32 {
         if let status = self.read_marks(ctx, name, mut out) { return status }
+        if let status = self.read_boards(ctx, name, mut out) { return status }
         if name == SHARED_CHANGES and self.asks_for_paper(ctx) {
             var n = u64.wrap(self.shared_changes(ctx))
             for _ in 0..8 {
@@ -2942,6 +2996,7 @@ impl ServiceHost {
 
     fn write_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
         if name == MARKS and self.asks_for_paper(ctx) { return self.write_mark(ctx, nbt) }
+        if name == BOARDS and self.asks_for_paper(ctx) { return self.write_boards(ctx, nbt) }
         if let kept_as = self.shared_name(ctx, lifetime, name) {
             if nbt.len() > MAX_RECORD { return STATUS_BAD_ARGUMENT }
             if let papers = papers_in(nbt) {

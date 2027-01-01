@@ -1,0 +1,211 @@
+/// The scoreboards that plugins made for Paper give players, one for all of them as Bukkit's are (D3146). A board somebody was given is here as rows, which every
+/// such plugin reads and changes, and the server shows it to who has it, as it shows the world's own. So it doesn't matter who made it, nor whether that one is
+/// still there. A board nobody has been given stays with its plugin, and one that nobody has any more goes. In memory alone.
+module plugin.boards
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+
+/// The most rows a board has, and the most changes that are remembered one by one. Who's further behind is given every row.
+const MOST_ROWS: usize = 65536
+const MOST_CHANGES: usize = 1024
+
+/// What's left for the server to do, in the order it was asked for.
+pub enum BoardOrder {
+    /// The board with this number changes, each as `scoreboard_change` has it. One the server doesn't know yet is a new one.
+    Change(u64, List<Tag>)
+    /// The player has this board from now on, and the world's own for none.
+    Give(Uuid, u64?)
+    /// Nobody has it any more.
+    Drop(u64)
+}
+
+struct GivenBoard {
+    number: u64
+    // What's on it, each the change that makes it, by what it's about.
+    rows: LinkedMap<String, Tag>
+    // The changes since the one numbered `first`.
+    changes: List<Tag>
+    first: i64
+    viewers: i32
+}
+
+pub struct Boards {
+    all: Map<String, GivenBoard> = Map<String, GivenBoard>()
+    // Who has which, and whose it is by its number.
+    has: Map<Uuid, String> = Map<Uuid, String>()
+    numbers: Map<u64, String> = Map<u64, String>()
+    last: u64 = 0
+    pub orders: List<BoardOrder> = List<BoardOrder>()
+    // How many changes there have been, and how many of them each bundle made.
+    total: i64 = 0
+    by: Map<String, i64> = Map<String, i64>()
+}
+
+fn word(m: JavaHashMap<String, Tag>, key: str) -> String {
+    return if let Tag.Str(s) = m.find(key) { s.copy() } else { String() }
+}
+
+impl GivenBoard {
+    fn count(self) -> i64 {
+        return self.first + i64.wrap(u64(self.changes.len()))
+    }
+
+    fn take(mut self, changes: List<Tag>) {
+        if self.changes.len() + changes.len() > MOST_CHANGES {
+            self.first += i64.wrap(u64(self.changes.len()))
+            self.changes.clear()
+        }
+        for c in changes {
+            let Tag.Compound(m) = c else continue
+            self.apply(m)
+            self.changes.push(c.copy())
+        }
+    }
+
+    // Puts what `c` says of a row over what the row has, or begins it.
+    fn lay(mut self, key: String, c: JavaHashMap<String, Tag>) {
+        if let Tag.Compound(had) = mut self.rows.find(key) {
+            for (name, value) in c { had.insert(name.copy(), value.copy()) }
+            return
+        }
+        if self.rows.len() < MOST_ROWS { self.rows.insert(key.copy(), Tag.Compound(c.copy())) }
+    }
+
+    // Takes out the rows whose `field` is `what`, of those that `op` made.
+    fn drop_with(mut self, op: str, field: str, what: String) {
+        var gone = List<String>()
+        for (key, row) in self.rows {
+            if let Tag.Compound(m) = row { if word(m, "op") == op and word(m, field) == what { gone.push(key.copy()) } }
+        }
+        for key in gone { _ = self.rows.remove(key) }
+    }
+
+    fn apply(mut self, c: JavaHashMap<String, Tag>) {
+        let (name, holder, objective) = (word(c, "name"), word(c, "holder"), word(c, "objective"))
+        match word(c, "op") {
+            "objective" => self.lay("objective {name}", c),
+            "remove_objective" => {
+                _ = self.rows.remove("objective {name}")
+                self.drop_with("score", "objective", name)
+                self.drop_with("display", "objective", name)
+            },
+            "score" => self.lay("score {objective}\n{holder}", c),
+            "reset" => if objective.is_empty() { self.drop_with("score", "holder", holder) } else { _ = self.rows.remove("score {objective}\n{holder}") },
+            "display" => {
+                let key = "display {word(c, "slot")}"
+                _ = self.rows.remove(key)
+                if not objective.is_empty() { self.rows.insert(key, Tag.Compound(c.copy())) }
+            },
+            "team" => self.lay("team {name}", c),
+            "remove_team" => {
+                _ = self.rows.remove("team {name}")
+                self.drop_with("join", "name", name)
+            },
+            "join" => {
+                // The last to join is the last of its team.
+                _ = self.rows.remove("join {holder}")
+                self.rows.insert("join {holder}", Tag.Compound(c.copy()))
+            },
+            "leave" => _ = self.rows.remove("join {holder}"),
+            _ => {},
+        }
+    }
+}
+
+impl Boards {
+    pub fn is_empty(self) -> bool {
+        return self.all.is_empty() and self.has.is_empty()
+    }
+
+    /// How many changes other bundles than `bundle` have made, to a board or to who has one. While it's the same, so is all that `bundle` knows of them.
+    pub fn by_others(self, bundle: String) -> i64 {
+        return self.total - (self.by.get(bundle) ?? 0)
+    }
+
+    fn counted(mut self, bundle: String, n: usize) {
+        self.total += i64.wrap(u64(n))
+        self.by.insert(bundle.copy(), (self.by.get(bundle) ?? 0) + i64.wrap(u64(n)))
+    }
+
+    /// `bundle` changes the board `key`, in this order, over what anybody did before. With `whole` it's all there is on one that isn't here, as it's about to
+    /// be given to somebody. False for one that isn't here, which nobody has any more.
+    pub fn change(mut self, bundle: String, key: String, changes: List<Tag>, whole: bool) -> bool {
+        if not self.all.contains(key) {
+            if not whole { return false }
+            self.last += 1
+            self.all.insert(key.copy(), GivenBoard { number: self.last, rows: LinkedMap<String, Tag>(), changes: List<Tag>(), first: 0, viewers: 0 })
+            self.numbers.insert(self.last, key.copy())
+        }
+        self.all[key].take(changes)
+        self.orders.push(BoardOrder.Change(self.all[key].number, changes.copy()))
+        self.counted(bundle, changes.len())
+        return true
+    }
+
+    /// The server changed the board with this number itself, as it counts something for one of its objectives.
+    pub fn counted_here(mut self, number: u64, changes: List<Tag>) {
+        let key = if let held = self.numbers.find(number) { held.copy() } else { String() }
+        if key.is_empty() { return }
+        self.all[key].take(changes)
+        self.total += i64.wrap(u64(changes.len()))
+    }
+
+    /// The player `who` has the board `key` from now on, in place of the one before, or the world's own for none. False for a board that isn't here.
+    pub fn give(mut self, bundle: String, who: Uuid, key: String?) -> bool {
+        if let to = key { if not self.all.contains(to) { return false } }
+        let had = self.of(who)
+        if had == key { return true }
+        _ = self.has.remove(who)
+        var number: u64? = none
+        if let to = key {
+            self.has.insert(who, to.copy())
+            self.all[to].viewers += 1
+            number = some(self.all[to].number)
+        }
+        self.orders.push(BoardOrder.Give(who, number))
+        if let old = had { self.seen_less(old) }
+        self.counted(bundle, 1)
+        return true
+    }
+
+    fn seen_less(mut self, key: String) {
+        if not self.all.contains(key) { return }
+        self.all[key].viewers -= 1
+        if self.all[key].viewers > 0 { return }
+        let number = self.all[key].number
+        _ = self.all.remove(key)
+        _ = self.numbers.remove(number)
+        self.orders.push(BoardOrder.Drop(number))
+    }
+
+    /// The player `who` has left, and whoever comes back has the world's own, as on Paper.
+    pub fn left(mut self, who: Uuid) {
+        if let old = self.has.remove(who) {
+            self.seen_less(old)
+            self.total += 1
+        }
+    }
+
+    /// The board of the player `who`, none for the world's own.
+    pub fn of(self, who: Uuid) -> String? {
+        return if let key = self.has.find(who) { some(key.copy()) } else { none }
+    }
+
+    /// What has changed on the board `key` since `since` changes: `count`, and `changes`. With `whole` it's every row, in place of what who asks has of it.
+    /// None for one that isn't here.
+    pub fn since(self, key: String, since: i64) -> Tag? {
+        let b = self.all.find(key) else return none
+        var out = JavaHashMap<String, Tag>()
+        out.insert(String("count"), Tag.Long(b.count()))
+        var changes = List<Tag>()
+        if since < b.first or since > b.count() {
+            for (_, row) in b.rows { changes.push(row.copy()) }
+            out.insert(String("whole"), Tag.Byte(1))
+        } else {
+            for i in usize.wrap(since - b.first)..b.changes.len() { changes.push(b.changes[i].copy()) }
+        }
+        out.insert(String("changes"), Tag.List(changes))
+        return some(Tag.Compound(out))
+    }
+}

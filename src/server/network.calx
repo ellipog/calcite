@@ -93,6 +93,7 @@ import plugin.loader.{Trip}
 import plugin.net_hooks.{Outgoing as PluginSend}
 import plugin.net_hooks.{WaitingFrame}
 import plugin.bundle.{Artifact}
+import plugin.boards.{BoardOrder}
 import plugin.block_info.{BlockBook}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
@@ -304,6 +305,7 @@ import random.taped.{RecordedRandom, TapedRandom}
 import resources.identifier.{Identifier, portable_name}
 import protocol.play.{ClientboundDebugBlockValue, ClientboundDebugChunkValue, ClientboundDebugEntityValue, DEBUG_BEES, DEBUG_BEE_HIVES, DEBUG_BRAINS, DEBUG_BREEZES, DEBUG_ENTITY_BLOCK_INTERSECTIONS, DEBUG_ENTITY_PATHS, DEBUG_GAME_EVENT_LISTENERS, DEBUG_GOAL_SELECTORS, DEBUG_NEIGHBOR_UPDATES, DEBUG_POIS, DEBUG_RAIDS, DEBUG_STRUCTURES, DEBUG_SUBSCRIPTION_COUNT, DEBUG_VILLAGE_SECTIONS, DebugBee, DebugBox, DebugGoal, DebugHive, DebugNode, DebugPath, DebugPiece, DebugStructure, DebugUpdate, DebugValue}
 import server.debug_views.{ChunkKey, DebugSent, EntitySource, POI_SYNC, SYNC_COUNT, ValueSource, VILLAGE_SYNC, poi_value, game_event_id}
+import server.given_boards.{BoardPacket, GivenBoards, board_packets, change_packets, removal_packets, team_params, wire_format}
 import server.plugin_state.{ban_in, format_in, list_tag, named_in, number_in, objective_with, team_with, text_in}
 import server.access.{Access, Ban, CHECK_WHITELIST, Change as ListChange, NameLookup, Named, Refusal, ban_ip, is_inet_address}
 import server.access.{CHECK_FULL}
@@ -1582,6 +1584,8 @@ struct Connection {
     virtual_dialog: Box<(u64, u64, Dialog)>? = none
     virtual_borders: SortedMap<u64, ShownBorder> = SortedMap<u64, ShownBorder>()
     virtual_hud: SortedMap<u64, HudView> = SortedMap<u64, HudView>()
+    // The scoreboard a plugin made for Paper gave them, `given_boards`, 0 for the world's own (D3146).
+    given: u64 = 0
     // What plugins hide from the player, none while they hide nothing from anyone (CAL-2835).
     hiding: Box<Hiding>? = none
     // Which entities their client is shown, where a plugin listens to that (CAL-2835).
@@ -16236,6 +16240,8 @@ pub struct Network {
     // last entity ID given out, and the server's ticks.
     world: World
     levels: List<Level>
+    // The scoreboards plugins made for Paper gave players (D3146).
+    boards_given: GivenBoards = GivenBoards()
     // What crashed the server before, kept from running (CAL-1045); the crash keeper's queue, and
     // when it's next told how things are (CAL-1044); with `--crash-test entity=NAME`, the custom
     // name of an entity that panics in its tick; and the regions' work the crash rig has asked to
@@ -41874,7 +41880,7 @@ impl Network {
     // Whether what entities' trackers send can be framed once for all who see them, `Sent`'s packets
     // among them: no plugin intercepts one.
     fn can_frame_entities(self) -> bool {
-        return self.can_frame() and self.world.scoreboard.objectives.is_empty() and not intercepts_tracked(self.net_hooks)
+        return self.can_frame() and self.scores_nothing() and not intercepts_tracked(self.net_hooks)
     }
 
     // Whether packets can be framed once for all they're sent to, where no plugin intercepts them, and none
@@ -42109,7 +42115,7 @@ impl Network {
     fn sync_fast_send(mut self, slot: usize, con: Connection) {
         self.ensure_fast_send(slot)
         let (can_raw, idle_raw, thr, is_gated) = con.out.is_fast_plain()
-        let can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and con.made == none and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and takes_framed(con)
+        let can_fast = can_raw and self.scores_nothing() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and con.made == none and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and takes_framed(con)
         let no_fakes = con.shown_mobs.is_empty() and con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
         self.fast_send[slot].entity_id = con.player.entity_id
         self.fast_send[slot].conn = some(con.conn)
@@ -42171,7 +42177,7 @@ impl Network {
             if let con = cx_cb.value {
                 present = true
                 let (can_raw, ir, t, g) = con.out.is_fast_plain()
-                can_fast = can_raw and self.world.scoreboard.objectives.is_empty() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and con.made == none and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and takes_framed(con)
+                can_fast = can_raw and self.scores_nothing() and in_world(con) and not con.gone and not con.closing and not con.carried.adopting and con.made == none and not con.player.stats.has_scored() and con.outbound == State.Play and not mapped(con.hooks, self.net_hooks) and takes_framed(con)
                 no_fakes = con.shown_mobs.is_empty() and con.fakes.is_empty() and con.virtual_borders.is_empty() and con.virtual_camera == none and con.virtual_hud.is_empty() and con.type_displays.entities.is_empty() and con.type_displays.blocks.is_empty() and not con.type_displays.loaded and con.fake_entities.is_empty() and not con.fake_entities.any_taken()
                 hides_none = con.hiding == none
                 idle_raw = ir
@@ -52449,6 +52455,7 @@ impl Network {
     }
 
     fn apply_player_changes_with(mut self, pending: List<(usize, PlayerChange)>, inventory: List<InventoryChange>, menus: List<VirtualInventoryOpen>, slots: List<usize>, leaving: u64? = none) {
+        self.show_given_boards(false)
         // A nested command cannot see writes detached from the host's queues.
         let was_busy = self.item_drop_busy
         if not inventory.is_empty() or not menus.is_empty() { self.item_drop_busy = true }
@@ -57575,6 +57582,7 @@ impl Network {
         let gone = self.take_departures(world)
         self.lend_finder(world)
         if let d = mut self.driver.value { d.host.barrier_services_after(world, gone) }
+        self.show_given_boards(true)
         self.return_finder()
         self.plugin_broadcasts()
     }
@@ -69713,6 +69721,12 @@ impl Network {
         if arriving { _ = self.client_player_event(mut con, EVENT_PLAYER_ARRIVING, JavaHashMap<String, Tag>()) }
         if con.made == none { self.send_commands(mut con) }
         self.send_recipe_book(mut con)
+        // Whoever comes back sees the world's, whatever they had before.
+        if not self.boards_given.is_empty() {
+            self.boards_given.seen.retain(|s| s.2 != profile.id)
+            self.boards_given.waiting.retain(|w| w.0 != profile.id)
+            if let d = mut self.driver.value { d.host.board_left(profile.id) }
+        }
         self.send_scoreboard(mut con)
         if con.rejoin.carried and not con.carried.adopting { self.adopt_hud(mut con, false) }
         // The status rebuilt at the tick's end, `invalidateStatus` (CAL-506).
@@ -73593,42 +73607,96 @@ impl Network {
     // IDs, the first time it comes up, as `getStartTrackingPackets` starts it: the objective, each
     // slot showing it, then each of its scores, by holder.
     fn send_scoreboard(mut self, con: mut Connection) {
-        con.player.stats.scoring = not self.world.scoreboard.objectives.is_empty()
-        var packets = List<List<u8>>()
-        for (name, t) in self.world.scoreboard.teams {
-            var players = List<String>()
-            for p in t.players {
-                players.push(p.copy())
-            }
-            let body = TeamBody { method: 0, params: some(team_params(t)), players: players }
-            packets.push(encode_play_with(ClientboundSetPlayerTeam { name: name.copy(), body: body }, self.world.registries))
+        con.player.stats.scoring = not self.scores_nothing()
+        let packets = if con.given != 0 { self.boards_given.packets(con.given) } else { board_packets(self.world.scoreboard) }
+        self.send_board_packets(mut con, packets)
+    }
+
+    fn board_bytes(self, p: BoardPacket) -> List<u8> {
+        return match p {
+            BoardPacket.Objective(o) => encode_play_with(o, self.world.registries),
+            BoardPacket.Display(d) => encode_play(d),
+            BoardPacket.Score(s) => encode_play_with(s, self.world.registries),
+            BoardPacket.Reset(r) => encode_play(r),
+            BoardPacket.Team(t) => encode_play_with(t, self.world.registries),
         }
-        var seen = List<String>()
-        for id in 0..self.world.scoreboard.display.len() {
-            let shown = self.world.scoreboard.display[id].copy() else continue
-            if seen.contains(shown) {
-                continue
-            }
-            seen.push(shown.copy())
-            let o = self.world.scoreboard.objectives[shown].copy()
-            let body = ObjectiveBody { method: 0, display_name: o.display_name.copy(), hearts: o.hearts, format: wire_format(o.format) }
-            packets.push(encode_play_with(ClientboundSetObjective { name: shown.copy(), body: body }, self.world.registries))
-            for slot in 0..self.world.scoreboard.display.len() {
-                if self.world.scoreboard.display[slot] == some(shown.copy()) {
-                    packets.push(encode_play_with(ClientboundSetDisplayObjective { slot: i32.wrap(slot), objective: shown.copy() }, self.world.registries))
-                }
-            }
-            for s in self.world.scoreboard.scores_of(shown.copy()) {
-                let value = ScoreValue { value: s.value, display: s.display.copy(), format: wire_format(s.format) }
-                packets.push(encode_play_with(ClientboundSetScore { owner: s.owner.copy(), objective: shown.copy(), value: value }, self.world.registries))
-            }
-        }
-        for packet in packets {
+    }
+
+    // What's told of the scoreboard `con`'s player has, the world's or one a plugin gave them.
+    fn send_board_packets(mut self, con: mut Connection, packets: List<BoardPacket>) {
+        for p in packets {
+            let packet = self.board_bytes(p)
             if let (id, problem) = unwritable(packet) {
                 self.unwritten(mut con, State.Play, id, problem)
                 continue
             }
-            self.send_bytes(mut con, packet.copy())
+            self.send_bytes_as(mut con, packet.copy(), false, given: true)
+        }
+    }
+
+    // Does what plugins made for Paper asked of the scoreboards players have (D3146), in the order they did, and tells each client what it takes. It comes after
+    // their calls and once a tick, in which `is_tick` looks for who has left as well.
+    fn show_given_boards(mut self, is_tick: bool) {
+        for (number, packets, told) in self.boards_given.take_counted() {
+            self.tell_given(number, packets)
+            if let d = mut self.driver.value { d.host.board_counted(number, told) }
+        }
+        if is_tick and not self.boards_given.is_empty() {
+            var gone = self.boards_given.wait_on()
+            for (slot, accepted, who) in self.boards_given.seen {
+                let is_here = if let held = self.connections[slot] { if let c = held.value { c.accepted == accepted and not c.gone } else { true } } else { false }
+                if not is_here { gone.push(who) }
+            }
+            for who in gone {
+                self.boards_given.seen.retain(|s| s.2 != who)
+                if let d = mut self.driver.value { d.host.board_left(who) }
+            }
+            for (who, number, _) in self.boards_given.waiting.copy() { self.give_board(who, number) }
+        }
+        let orders = if let d = mut self.driver.value { d.host.take_board_orders() } else { return }
+        if orders.is_empty() { return }
+        let counted = self.boards_given.counts
+        for o in orders {
+            match o {
+                BoardOrder.Change(number, changes) => {
+                    let packets = self.boards_given.change(number, changes)
+                    self.tell_given(number, packets)
+                },
+                BoardOrder.Give(who, number) => self.give_board(who, number ?? 0),
+                BoardOrder.Drop(number) => self.boards_given.take_out(number),
+            }
+        }
+        if self.boards_given.counts != counted { self.scoring_changed() }
+    }
+
+    // Has the player `who` see the scoreboard `number` in place of the one they have, 0 for the world's: the old one is taken away from their client, its objectives and
+    // then its teams, and then the new one's teams come, and its objectives (round 222). One who isn't in the world yet gets it once they are.
+    fn give_board(mut self, who: Uuid, number: u64) {
+        self.boards_given.waiting.retain(|w| w.0 != who)
+        let slot = self.slot_of_uuid_anywhere((who.most, who.least)) else {
+            if number != 0 { self.boards_given.waiting.push((who, number, 0)) }
+            return
+        }
+        var con = self.take_conn(slot) else return
+        if con.given != number and (number == 0 or self.boards_given.has(number)) {
+            let before = if con.given != 0 { self.boards_given.removal(con.given) } else { removal_packets(self.world.scoreboard) }
+            self.send_board_packets(mut con, before)
+            con.given = number
+            self.send_scoreboard(mut con)
+            self.boards_given.seen.retain(|s| s.2 != who)
+            if number != 0 { self.boards_given.seen.push((slot, con.accepted, who)) }
+        }
+        self.put_conn(slot, con)
+    }
+
+    // `packets` of the scoreboard `number` to who has it.
+    fn tell_given(mut self, number: u64, packets: List<BoardPacket>) {
+        if packets.is_empty() { return }
+        for (slot, accepted, _) in self.boards_given.seen.copy() {
+            if not self.playing(slot) { continue }
+            var con = self.take_conn(slot) else continue
+            if con.accepted == accepted and con.given == number { self.send_board_packets(mut con, packets) }
+            self.put_conn(slot, con)
         }
     }
 
@@ -73636,7 +73704,7 @@ impl Network {
     // scores of it `count` more, `ScoreAccess.add`, or set to `value` where it's given,
     // `ScoreAccess.set`, those of objectives shown sent to every player.
     fn score_criteria(mut self, con: mut Connection, criteria: String, count: i32, value: i32?) {
-        if self.world.scoreboard.objectives.is_empty() {
+        if self.scores_nothing() {
             return
         }
         let p = con.profile.copy() else return
@@ -73661,6 +73729,7 @@ impl Network {
             some(v) => self.world.scoreboard.set_for(criteria, holder, shown, v),
             none => self.world.scoreboard.add_for(criteria, holder, shown, count),
         }
+        self.boards_given.count(criteria, holder, shown, count, value)
         return score_packets(sent, self.world.registries)
     }
 
@@ -73670,6 +73739,7 @@ impl Network {
     fn score_holder(mut self, con: mut Connection, criteria: String, holder: String, shown: Tag?) {
         self.dry_save()
         let sent = self.world.scoreboard.add_for(criteria, holder, shown, 1)
+        self.boards_given.count(criteria, holder, shown, 1, none)
         self.relend_world()
         let packets = score_packets(sent, self.world.registries)
         self.send_all(mut con, packets)
@@ -117236,7 +117306,7 @@ impl Network {
     }
 
     fn send_fanout_slot(mut self, slot: usize, fan: mut Fanout, packet: List<u8>) {
-        if not fan.global_slow and self.dry == none and not fan.intercepting and not fan.is_boss and not fan.is_gate_transition and fan.link_live and self.world.scoreboard.objectives.is_empty() and slot < self.fast_send.len() {
+        if not fan.global_slow and self.dry == none and not fan.intercepting and not fan.is_boss and not fan.is_gate_transition and fan.link_live and self.scores_nothing() and slot < self.fast_send.len() {
             if self.fast_send[slot].fast_play and self.fast_send[slot].threshold == fan.threshold and (not packet_can_fake(fan.pid, fan.fake_add) or (not fan.fake_add and self.fast_send[slot].plain)) {
                 if fan.framed == none and fan.compressed == none and not self.sending.contain_test and fan.threshold >= 0 and packet.len() >= usize.wrap(fan.threshold) {
                     if let (wire, body) = self.sending.compress_frame(packet, fan.threshold) {
@@ -117552,7 +117622,7 @@ impl Network {
         if tr.seen_by.is_empty() {
             return
         }
-        if tr.seen_slots.len() == tr.seen_by.len() and self.can_frame() and self.world.scoreboard.objectives.is_empty() {
+        if tr.seen_slots.len() == tr.seen_by.len() and self.can_frame() and self.scores_nothing() {
             let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
             var f = self.fanout_buf.take() ?? List<u8>()
             f.clear()
@@ -117638,7 +117708,7 @@ impl Network {
                     let n = tr.seen_by.len()
                     let conns_len = self.connections.len()
                     let fast_len = self.fast_send.len()
-                    let no_sb = self.world.scoreboard.objectives.is_empty()
+                    let no_sb = self.scores_nothing()
                     var fallbacks = List<i32>()
                     for i in 0..n {
                         let id = tr.seen_by[i]
@@ -117729,7 +117799,7 @@ impl Network {
                     let fast_len = self.entity_slot_fast.len()
                     let conns_len = self.connections.len()
                     let fs_len = self.fast_send.len()
-                    let no_sb = self.world.scoreboard.objectives.is_empty()
+                    let no_sb = self.scores_nothing()
                     var fallbacks = List<i32>()
                     for p in seen {
                         var handled = false
@@ -117870,7 +117940,7 @@ impl Network {
                 let fast_len = self.entity_slot_fast.len()
                 let conns_len = self.connections.len()
                 let fs_len = self.fast_send.len()
-                let use_fast = self.world.scoreboard.objectives.is_empty()
+                let use_fast = self.scores_nothing()
                 var fallbacks = List<i32>()
                 for p in seen {
                     if p == me {
@@ -118226,7 +118296,7 @@ impl Network {
     }
 
     fn compact_fast_valid0(self, d: usize) -> (bool, i32, u64) {
-        let fast_ok = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.active() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty()
+        let fast_ok = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() and not self.net_hooks.active() and not self.sending.contain_test and self.scores_nothing()
         let threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
         var valid0 = 0u64
         if fast_ok {
@@ -171330,24 +171400,22 @@ impl Network {
 
     // Each of `changes` to every player, as `ServerScoreboard` broadcasts it (CAL-165).
     fn tell_scoreboard(mut self, changes: List<Change>) {
-        for c in changes {
-            let packet = match c {
-                Change.Objective(o, method) => encode_play_with(ClientboundSetObjective { name: o.name.copy(), body: ObjectiveBody { method: method, display_name: o.display_name.copy(), hearts: o.hearts, format: wire_format(o.format.copy()) } }, self.world.registries),
-                Change.Display(slot, name) => encode_play(ClientboundSetDisplayObjective { slot: i32.wrap(slot), objective: name.copy() ?? String() }),
-                Change.Score(s) => {
-                    let value = ScoreValue { value: s.value, display: s.display.copy(), format: wire_format(s.format.copy()) }
-                    encode_play_with(ClientboundSetScore { owner: s.owner.copy(), objective: s.objective.copy(), value: value }, self.world.registries)
-                },
-                Change.Reset(owner, objective) => encode_play(ClientboundResetScore { owner: owner.copy(), objective: objective.copy() }),
-            }
+        for p in change_packets(changes) {
+            let packet = self.board_bytes(p)
             self.broadcast(packet)
         }
+    }
+
+    // Whether nothing a player does counts for an objective, of the world's scoreboard or of one a plugin gave somebody.
+    @inline
+    fn scores_nothing(self) -> bool {
+        return self.world.scoreboard.objectives.is_empty() and not self.boards_given.counts
     }
 
     // Each player's statistics counted for the scoreboard where it has objectives, as a stat's
     // award goes to each objective of its criteria, once they've changed (CAL-165).
     fn scoring_changed(mut self) {
-        let scoring = not self.world.scoreboard.objectives.is_empty()
+        let scoring = not self.scores_nothing()
         for i in 0..self.connections.len() {
             var con = self.take_conn(i) else continue
             con.player.stats.scoring = scoring
@@ -185922,7 +185990,7 @@ impl Network {
             // Zero-alloc direct wire framing when below compression threshold on plain `fast_play` connections.
             let chat_threshold = if self.settings.compression_threshold < 0 { -1 } else { self.settings.compression_threshold }
             let chat_plain_cap = pid_len + 5usize + pass_tail.len()
-            let chat_fast_global = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.sends_seen(pid) and not self.link.recording() and not self.link.replaying() and not self.sending.contain_test and self.world.scoreboard.objectives.is_empty() and not filters_packet(self.net_hooks, self.packet_items, State.Play, pid) and (chat_threshold < 0 or chat_plain_cap < usize.wrap(chat_threshold)) and chat_plain_cap + 16usize <= 2048usize
+            let chat_fast_global = self.dry == none and self.rider_pending.is_empty() and not self.world.settings.rig_gate and not self.sends_seen(pid) and not self.link.recording() and not self.link.replaying() and not self.sending.contain_test and self.scores_nothing() and not filters_packet(self.net_hooks, self.packet_items, State.Play, pid) and (chat_threshold < 0 or chat_plain_cap < usize.wrap(chat_threshold)) and chat_plain_cap + 16usize <= 2048usize
             let fast_len_chat = self.fast_send.len()
             var fast_wire = List<u8>()
             if chat_fast_global {
@@ -204625,7 +204693,7 @@ impl Network {
     }
 
     // `send_bytes`, of a packet that already has the client's IDs where `translated`.
-    fn send_bytes_as(mut self, con: mut Connection, packet: own List<u8>, translated: bool, hud: bool = false, virtual_view: bool = false, replay_check: bool = true, part: bool = false) {
+    fn send_bytes_as(mut self, con: mut Connection, packet: own List<u8>, translated: bool, hud: bool = false, virtual_view: bool = false, replay_check: bool = true, part: bool = false, given: bool = false) {
         self.drain_fast_send(mut con)
         // A packet a plugin built, which no interception sees, is this one alone (CAL-2072).
         let plugins_own = self.plugin_bytes
@@ -204668,6 +204736,8 @@ impl Network {
                 if not con.virtual_borders.is_empty() and border_update(pid) { return }
                 if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return }
             }
+            // Who has a scoreboard of a plugin's hears nothing of the world's (D3146).
+            if con.given != 0 and not given and not hud and not plugins_own and about_boards(pid) { return }
             // What names someone a plugin hides from the player (CAL-2835, D2585), but for a
             // packet a plugin built itself.
             if not hud and not plugins_own and con.hiding != none and names_someone(pid) {
@@ -205259,7 +205329,7 @@ impl Network {
             for (id, view) in con.virtual_hud.copy() {
                 if let HudView.Scores(s) = view {
                     if let score = s.scores.get(who.copy()) {
-                        self.send(mut con, ClientboundSetScore { owner: who.copy(), objective: hud_key(id), value: ScoreValue { value: score } }, State.Play)
+                        self.send(mut con, ClientboundSetScore { owner: who.copy(), objective: hud_key(id), value: ScoreValue { value: score } }, State.Play, hud: true)
                     }
                 }
             }
@@ -205662,10 +205732,10 @@ impl Network {
                     let prior = if let HudView.Sidebar(p) = old { some(p.copy()) } else { none }
                     let is_same = if let p = prior { same_text(s.title, p.title) and s.explicit == p.explicit } else { false }
                     let body = ObjectiveBody { method: if old == none { 0i8 } else { 2i8 }, display_name: s.title.to_nbt(), format: if s.explicit { none } else { some(NumberFormat { kind: 0 }) } }
-                    if not is_same { self.send(mut con, ClientboundSetObjective { name: name.copy(), body: body }, State.Play) }
+                    if not is_same { self.send(mut con, ClientboundSetObjective { name: name.copy(), body: body }, State.Play, hud: true) }
                     if let p = prior {
                         for i in s.lines.len()..p.lines.len() {
-                            self.send(mut con, ClientboundResetScore { owner: hud_line(id, i), objective: some(name.copy()) }, State.Play)
+                            self.send(mut con, ClientboundResetScore { owner: hud_line(id, i), objective: some(name.copy()) }, State.Play, hud: true)
                         }
                     }
                     for (i, line) in s.lines.enumerate() {
@@ -205673,7 +205743,7 @@ impl Network {
                             if i < p.lines.len() and same_line(line, p.lines[i]) { continue }
                         }
                         let score = ScoreValue { value: line.score, display: some(line.label.to_nbt()), format: line.format.copy() }
-                        self.send(mut con, ClientboundSetScore { owner: hud_line(id, i), objective: name.copy(), value: score }, State.Play)
+                        self.send(mut con, ClientboundSetScore { owner: hud_line(id, i), objective: name.copy(), value: score }, State.Play, hud: true)
                     }
                 },
                 HudView.Scores(s) => {
@@ -205681,11 +205751,11 @@ impl Network {
                     let prior = if let HudView.Scores(p) = old { some(p.copy()) } else { none }
                     let is_same = if let p = prior { same_text(s.title, p.title) } else { false }
                     let body = ObjectiveBody { method: if old == none { 0i8 } else { 2i8 }, display_name: s.title.to_nbt() }
-                    if not is_same { self.send(mut con, ClientboundSetObjective { name: name.copy(), body: body }, State.Play) }
+                    if not is_same { self.send(mut con, ClientboundSetObjective { name: name.copy(), body: body }, State.Play, hud: true) }
                     if let p = prior {
                         for (who, _) in p.scores {
                             if not s.scores.contains(who.copy()) {
-                                self.send(mut con, ClientboundResetScore { owner: who.copy(), objective: some(name.copy()) }, State.Play)
+                                self.send(mut con, ClientboundResetScore { owner: who.copy(), objective: some(name.copy()) }, State.Play, hud: true)
                             }
                         }
                     }
@@ -205693,7 +205763,7 @@ impl Network {
                         if let p = prior {
                             if let had = p.scores.find(who) { if had == score { continue } }
                         }
-                        self.send(mut con, ClientboundSetScore { owner: who.copy(), objective: name.copy(), value: ScoreValue { value: score } }, State.Play)
+                        self.send(mut con, ClientboundSetScore { owner: who.copy(), objective: name.copy(), value: ScoreValue { value: score } }, State.Play, hud: true)
                     }
                 },
                 HudView.Team(t) => {
@@ -205747,10 +205817,11 @@ impl Network {
                 if team_id < id {
                     self.send(mut con, ClientboundSetPlayerTeam { name: hud_key(team_id), body: TeamBody { method: 3, players: [who.copy()] } }, State.Play, hud: true)
                 }
-            } else if let team = self.world.scoreboard.team_name(who) {
+            } else if let team = self.team_shown(con, who) {
                 self.send(mut con, ClientboundSetPlayerTeam { name: team, body: TeamBody { method: 3, players: [who.copy()] } }, State.Play, hud: true)
             }
         }
+        let slots = self.slots_shown(con)
         let after = hud_objective(con.virtual_hud, 1)
         if sidebar != after { self.show_hud_sidebar(mut con, sidebar, after) }
         for (slot, before) in [(0usize, list), (2usize, below)] {
@@ -205758,8 +205829,8 @@ impl Network {
             if next != before {
                 let name = if let winner = next {
                     hud_key(winner)
-                } else if slot < self.world.scoreboard.display.len() {
-                    self.world.scoreboard.display[slot].copy() ?? String()
+                } else if slot < slots.len() {
+                    slots[slot].copy() ?? String()
                 } else { String() }
                 self.send(mut con, ClientboundSetDisplayObjective { slot: i32.wrap(slot), objective: name }, State.Play, hud: true)
             }
@@ -205794,23 +205865,33 @@ impl Network {
     }
 
     fn remove_hud_objective(mut self, con: mut Connection, id: u64) {
-        self.send(mut con, ClientboundSetObjective { name: hud_key(id), body: ObjectiveBody { method: 1, display_name: Tag.Str(String()) } }, State.Play)
+        self.send(mut con, ClientboundSetObjective { name: hud_key(id), body: ObjectiveBody { method: 1, display_name: Tag.Str(String()) } }, State.Play, hud: true)
+    }
+
+    // What each display slot of the scoreboard `con`'s player has shows, the world's or one a plugin gave them, and the team of `who` on it.
+    fn slots_shown(self, con: Connection) -> List<String?> {
+        return if con.given != 0 { self.boards_given.display(con.given) } else { self.world.scoreboard.display.copy() }
+    }
+
+    fn team_shown(self, con: Connection, who: String) -> String? {
+        return if con.given != 0 { self.boards_given.team_name(con.given, who) } else { self.world.scoreboard.team_name(who) }
     }
 
     fn show_hud_sidebar(mut self, con: mut Connection, before: u64?, after: u64?) {
+        let slots = self.slots_shown(con)
         if let id = after {
             if before == none {
-                for i in 3..self.world.scoreboard.display.len() {
-                    if self.world.scoreboard.display[i] != none {
+                for i in 3..slots.len() {
+                    if slots[i] != none {
                         self.send(mut con, ClientboundSetDisplayObjective { slot: i32.wrap(i), objective: "" }, State.Play, hud: true)
                     }
                 }
             }
             self.send(mut con, ClientboundSetDisplayObjective { slot: 1, objective: hud_key(id) }, State.Play, hud: true)
         } else {
-            for i in 1..self.world.scoreboard.display.len() {
+            for i in 1..slots.len() {
                 if i == 2 { continue }
-                if let actual = self.world.scoreboard.display[i].copy() {
+                if let actual = slots[i].copy() {
                     self.send(mut con, ClientboundSetDisplayObjective { slot: i32.wrap(i), objective: actual.copy() }, State.Play, hud: true)
                 }
             }
@@ -213257,9 +213338,10 @@ fn reachable_bed(con: Connection, x: i32, y: i32, z: i32) -> bool {
     return (con.player.x - (f64(x) + 0.5)).abs() <= 3.0 and (con.player.y - f64(y)).abs() <= 2.0 and (con.player.z - (f64(z) + 0.5)).abs() <= 3.0
 }
 
-// `ClientboundSetPlayerTeamPacket.Parameters` of `t` (CAL-164).
-fn team_params(t: Team) -> TeamParams {
-    return TeamParams { display_name: t.display_name.copy(), prefix: t.prefix.copy(), suffix: t.suffix.copy(), name_tags: t.name_tags, collision: t.collision, color: t.color, options: t.options() }
+// Whether a packet tells of a scoreboard.
+fn about_boards(pid: i32) -> bool {
+    let play = State.Play
+    return pid == ClientboundSetObjective.id(play) or pid == ClientboundSetDisplayObjective.id(play) or pid == ClientboundSetScore.id(play) or pid == ClientboundResetScore.id(play) or pid == ClientboundSetPlayerTeam.id(play)
 }
 
 // `ClientboundSetScorePacket`s of the scores `sent` (CAL-164).
@@ -213270,12 +213352,6 @@ fn score_packets(sent: List<ScoreSent>, registries: Shared<Registries>?) -> List
         out.push(encode_play_with(ClientboundSetScore { owner: s.owner.copy(), objective: s.objective.copy(), value: value }, registries))
     }
     return out
-}
-
-// A number format as it's saved, as it's sent, where there's one (CAL-164).
-fn wire_format(saved: Tag?) -> NumberFormat? {
-    let (kind, payload) = format_on_wire(saved) else return none
-    return some(NumberFormat { kind: kind, payload: payload })
 }
 
 // A player's tags, `entityTags`, as their data had them when they joined, which their saves
@@ -217647,6 +217723,7 @@ fn faked_packet(con: Connection, pid: i32, fake_add: bool) -> bool {
     // What `send_bytes` goes through for those hidden from the player (CAL-2835).
     if con.hiding != none and names_someone(pid) { return true }
     if con.virtual_camera != none and pid == ClientboundSetCamera.id(State.Play) { return true }
+    if con.given != 0 and about_boards(pid) { return true }
     if not con.virtual_hud.is_empty() and (pid == ClientboundSetDisplayObjective.id(State.Play) or pid == ClientboundSetPlayerTeam.id(State.Play) or pid == ClientboundTabList.id(State.Play) or pid == ClientboundResetScore.id(State.Play)) { return true }
     if pid == ClientboundPlayerInfoUpdate.id(State.Play) and hud_hides_players(con.virtual_hud) { return true }
     // What `send_bytes` checks against the plugins' fake entities (CAL-2075).

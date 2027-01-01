@@ -13,7 +13,6 @@ import jrt.legacy.{section_component}
 import jrt.object.{hash_of, same, text_of}
 import jrt.player_list
 import jrt.players.{player_ref}
-import jrt.plugins
 import jrt.scoreboards
 import jrt.statistics
 import jrt.text_tags.{json_tag}
@@ -102,9 +101,15 @@ fn shown(vm: mut Vm, o: Ref) -> String {
 }
 
 fn done(vm: mut Vm) -> List<String> {
-    let all = vm.host.done.copy()
-    vm.host.done.clear()
+    var all = vm.host.done.copy()
+    all.extend(vm.host.bags.done.copy())
+    forget(mut vm)
     return all
+}
+
+fn forget(vm: mut Vm) {
+    vm.host.done.clear()
+    vm.host.bags.done.clear()
 }
 
 fn throws(vm: mut Vm, got: Thrown, class: i32, message: str) {
@@ -161,28 +166,70 @@ fn own_board() {
     board_parts.set_team_part_text(mut vm, "suffix", team, suffix)!
     assert(done(mut vm).is_empty(), "nobody sees it yet")
 
+    // The server has all of it once Ann is given it, and only what's new after that, as the call ends.
     board_views.set_scoreboard(mut vm, ann, board)!
     assert(board_views.get_scoreboard(mut vm, ann)! == board, "Ann has it")
-    vm.host.done.clear()
-    plugins.tick(mut vm)
     let first = done(mut vm)
-    assert(first.len() == 2 and first[0].starts_with("hud board ") and first[0].contains("Online: ") and first[0].contains("score:5") and first[0].contains("Kills") and first[1].starts_with("show board ") and first[1].ends_with(" Ann"), "the sidebar: {first}")
-    assert(first[0].find("Online: ")! < first[0].find("Kills")!, "the highest score is first")
-    plugins.tick(mut vm)
+    let key = vm.host.bags.board_of(ann_id) ?? ""
+    assert(first.len() == 7 and first[first.len() - 1] == "give {ann_id.text()} {key}" and key.starts_with("asker "), "all of it: {first}")
+    for (at, part) in [(0, "name:side,op:objective"), (1, "name:line,name_tags:0,op:team"), (1, "Online: "), (2, "holder:Kills,locked:1b,objective:side,op:score,value:3"), (3, "holder:§1,locked:1b,objective:side,op:score,value:5"), (4, "objective:side,op:display,slot:sidebar"), (5, "holder:§1,name:line,op:join")] {
+        assert(tidied(first[usize.wrap(at)]).contains(part), "{part} in {first[usize.wrap(at)]}")
+    }
+    ends(mut vm)
     assert(done(mut vm).is_empty(), "nothing's new")
-    // Many changes in a tick are shown once.
-    for n in 0..5 {
+    for n in 0..2 {
+        set_score(mut vm, side, "Kills", 10 + n)
         set_score(mut vm, side, "Kills", 10 + n)
     }
-    plugins.tick(mut vm)
+    assert(done(mut vm).is_empty(), "not before the call ends")
+    ends(mut vm)
     let second = done(mut vm)
-    assert(second.len() == 1 and second[0].contains("score:14"), "one change: {second}")
-    // A team with a player in it is shown as one.
-    let player = text(mut vm, "Bob")
-    board_parts.add_entry(mut vm, team, player)!
-    plugins.tick(mut vm)
+    assert(second.map(|l| tidied(l)) == ["given \{holder:Kills,objective:side,op:score,value:10\}", "given \{holder:Kills,objective:side,op:score,value:11\}"], "what has changed alone: {second}")
+    board_parts.set_team_part_text(mut vm, "prefix", team, prefix)!
+    board_parts.set_team_part_text(mut vm, "suffix", team, prefix)!
+    ends(mut vm)
     let third = done(mut vm)
-    assert(third.len() == 2 and third[0].contains(" team line ") and third[0].contains("members:[Bob]") and third[1].starts_with("show board "), "a team: {third}")
+    assert(third.len() == 1 and tidied(third[0]).starts_with("given \{name:line,op:team,suffix:"), "one text of the team: {third}")
+
+    // A plugin of another file changes it. This one reads that in its next call, and what it changes in the same call comes after it.
+    elsewhere(mut vm, key, [#"{"op":"score","holder":"Kills","objective":"side","value":50}"#, #"{"op":"team","name":"line","prefix":"Theirs: "}"#, #"{"op":"objective","name":"theirs","criteria":"dummy","display_name":"T"}"#])
+    set_score(mut vm, side, "§1", 6)
+    let kills = text(mut vm, "Kills")
+    let score = board_parts.get_score(mut vm, side, kills)!
+    assert(board_parts.score_value(mut vm, score)! == 50, "theirs")
+    let prefix_now = board_parts.team_part_text(mut vm, "prefix", team)!
+    let suffix_now = board_parts.team_part_text(mut vm, "suffix", team)!
+    assert(shown(mut vm, prefix_now) == "Theirs: " and shown(mut vm, suffix_now) == "Online: ", "the same team, with one text changed")
+    let theirs_name = text(mut vm, "theirs")
+    assert(scoreboards.get_objective(mut vm, board, theirs_name)! != NULL, "and an objective of theirs")
+    ends(mut vm)
+    _ = done(mut vm)
+    // Bob is given one by another file, and has an object here that changes it.
+    let bob_id = vm.host.players[1].id
+    let bob = player_ref(mut vm, bob_id)
+    let ops: List<Tag> = [#"{"op":"objective","name":"b","criteria":"dummy","display_name":"B"}"#, #"{"op":"score","holder":"x","objective":"b","value":1}"#, #"{"op":"team","name":"t","color":3}"#, #"{"op":"join","holder":"Bob","name":"t"}"#].map(|o| saved(o)).to_list()
+    _ = vm.host.bags.change_board("other 1", ops, true)
+    _ = vm.host.bags.give_board(bob_id, "other 1")
+    vm.host.bags.boards_others += 5
+    vm.host.call += 1
+    forget(mut vm)
+    let bobs = board_views.get_scoreboard(mut vm, bob)!
+    assert(bobs != board and bobs == board_views.get_scoreboard(mut vm, bob)!, "another one, the same each time")
+    let b_name = text(mut vm, "b")
+    let b_goal = scoreboards.get_objective(mut vm, bobs, b_name)!
+    assert(b_goal != NULL, "with what's on it")
+    set_score(mut vm, b_goal, "x", 2)
+    ends(mut vm)
+    let changed = done(mut vm)
+    assert(changed.len() == 1 and tidied(changed[0]) == "given \{holder:x,objective:b,op:score,value:2\}", "and it's changed for all: {changed}")
+    // Once nobody has it, who holds it goes on with it alone.
+    _ = vm.host.bags.give_board(bob_id, "")
+    vm.host.bags.boards_others += 1
+    vm.host.call += 1
+    set_score(mut vm, b_goal, "x", 3)
+    forget(mut vm)
+    ends(mut vm)
+    assert(done(mut vm).is_empty(), "nobody is told")
 
     board_parts.unregister_team(mut vm, team)!
     let err(late) = board_parts.team_name(mut vm, team) else panic("it's gone")
@@ -190,7 +237,26 @@ fn own_board() {
     let worlds = scoreboards.main_board(mut vm, manager)
     board_views.set_scoreboard(mut vm, ann, worlds)!
     let last = done(mut vm)
-    assert(last.len() == 2 and last.all(|l| l.ends_with(" gone")), "she sees none of it: {last}")
+    assert(last == ["give {ann_id.text()} the world's"] and board_views.get_scoreboard(mut vm, ann)! == worlds, "she sees none of it: {last}")
+}
+
+// What ends a call of the plugin's.
+fn ends(vm: mut Vm) {
+    board_views.send_all(mut vm)
+    vm.host.call += 1
+}
+
+// A change as it's written, without the quotes around names and texts.
+fn tidied(line: String) -> String {
+    return line.replace("\"", "").replace("minecraft:", "")
+}
+
+// Plugins of another file do these to the board `key`.
+fn elsewhere(vm: mut Vm, key: String, changes: List<str>) {
+    _ = vm.host.bags.change_board(key, changes.map(|c| saved(c)), false)
+    vm.host.bags.boards_others += i64.wrap(u64(changes.len()))
+    vm.host.call += 1
+    forget(mut vm)
 }
 
 // NBT from JSON, for the world's saved board.

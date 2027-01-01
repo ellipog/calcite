@@ -16,10 +16,10 @@ import jrt.vm.{Vm}
 import std.nbt.{Tag}
 
 // Scoreboards. The world's is the server's own, read again in each call that asks for it, and what a
-// plugin changes there is changed on the server. Any other board is the plugin's: who's given it sees its
-// sidebar, lists and teams as the server's virtual ones, brought up to date once a tick.
+// plugin changes there is changed on the server. Any other board is the plugin's until somebody is given it, and then
+// the server's for all of them, `jrt.board_views`.
 
-// The places of what's kept: the world's board, each of a plugin's that somebody sees or saw, by itself, and the criteria by name.
+// The places of what's kept: the world's board, each that somebody was given, by what the server calls it, and the criteria by name.
 pub const MAIN: usize = 0
 pub const SHOWN: usize = 1
 pub const CRITERIA: usize = 2
@@ -45,7 +45,7 @@ pub fn kept(vm: mut Vm) -> Ref {
     return o
 }
 
-fn new_board(vm: mut Vm, is_main: bool) -> Ref {
+pub fn new_board(vm: mut Vm, is_main: bool) -> Ref {
     vm.boards_made += 1
     let id = vm.boards_made
     return vm.new_with(CRAFT_SCOREBOARD, Data.Board(Box(Board { is_main: is_main, id: id })))
@@ -140,19 +140,149 @@ fn read_board(saved: Tag, id: i32, call: i64) -> Board {
     return b
 }
 
-// Brings the world's board up to date, if that's the one and this is another call.
+// Brings a board up to date, the world's or one that somebody was given, if this is another call.
 pub fn refresh(vm: mut Vm, board: Ref) ! Thrown {
     try vm.not_null(board)
     let call = vm.host.call_number()
     var id = 0
+    var is_given = false
     if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
-        if not b.value.is_main or b.value.read_at == call {
+        if b.value.read_at == call {
+            return
+        }
+        is_given = not b.value.key.is_empty()
+        if not b.value.is_main and not is_given {
             return
         }
         id = b.value.id
     }
+    if is_given {
+        try catch_up(mut vm, board)
+        return
+    }
     let read = read_board(vm.host.board_read(), id, call)
     vm.set_data(board, Data.Board(Box(read)))
+}
+
+/// Has a board that somebody was given have what plugins of other files changed on it. What's changed here and not with the server yet comes after that,
+/// and stays. One that nobody has any more is only this file's from now on.
+pub fn catch_up(vm: mut Vm, board: Ref) ! Thrown {
+    let call = vm.host.call_number()
+    let (key, known, heard) = if let Board(b) = vm.objects[board.page()].value[board.slot()].data { (b.value.key.copy(), b.value.known, b.value.heard) } else { return }
+    if key.is_empty() { return }
+    let others = vm.host.bags.boards_by_others() else return
+    if others == heard {
+        if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data { b.value.read_at = call }
+        return
+    }
+    let said = vm.host.bags.board_since(key, known) else return
+    if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data {
+        b.value.read_at = call
+        b.value.heard = others
+        let Compound(news) = said else {
+            b.value.key = ""
+            b.value.unsent = []
+            return
+        }
+        if news.contains("whole") {
+            b.value.goals.clear()
+            b.value.scores.clear()
+            b.value.slots.clear()
+            b.value.sides.clear()
+            b.value.side_of.clear()
+        }
+        for c in some_of(field(said, "changes")) { lay(mut b.value, c) }
+        for c in b.value.unsent.copy() { lay(mut b.value, c) }
+        b.value.known = field(said, "count").as_int() ?? known
+    }
+}
+
+fn word_in(c: Tag, name: str) -> String {
+    return field(c, name).as_str() ?? ""
+}
+
+// Does one change to a board that's written as `scoreboard_change` has it.
+fn lay(b: mut Board, c: Tag) {
+    let (name, holder, objective) = (word_in(c, "name"), word_in(c, "holder"), word_in(c, "objective"))
+    let changed: Edit? = match word_in(c, "op") {
+        "objective" => {
+            let old = b.goals.find(name)?.copy()
+            var g = old.copy() ?? Goal { name: name.copy(), criteria: field(c, "criteria").as_str() ?? "dummy", title: "\"\"" }
+            if old == none {
+                b.serials += 1
+                g.serial = b.serials
+            }
+            if let json = tag_json(field(c, "display_name")) { if json != g.title {
+                g.title = json
+                g.title_of = NULL
+            } }
+            if let on = field(c, "hearts").as_bool() { g.hearts = on }
+            if let on = field(c, "auto_update").as_bool() { g.auto_update = on }
+            g.format = said_or(c, "format", g.format)
+            some(Edit.SetGoal(g))
+        },
+        "remove_objective" => some(Edit.DropGoal(name)),
+        "score" => {
+            var p = b.points(holder, objective) ?? Points()
+            if let n = field(c, "value").as_int() { p.value = i32.wrap(n) }
+            let title = said_or(c, "display_name", if let had = p.title { some(json_tag(had)) } else { none })
+            let json = if let t = title { tag_json(t) } else { none }
+            if json != p.title {
+                p.title = json
+                p.title_of = NULL
+            }
+            p.format = said_or(c, "format", p.format)
+            if let on = field(c, "locked").as_bool() { p.locked = on }
+            some(Edit.SetPoints(holder, objective, p))
+        },
+        "reset" => some(Edit.Reset(holder, if objective.is_empty() { none } else { some(objective) })),
+        "display" => some(Edit.Slot(word_in(c, "slot"), if objective.is_empty() { none } else { some(objective) })),
+        "team" => {
+            let old = b.sides.find(name)?.copy()
+            var s = old.copy() ?? Side { name: name.copy(), title: json_text(name) }
+            if old == none {
+                b.serials += 1
+                s.serial = b.serials
+            }
+            if let json = tag_json(field(c, "display_name")) { if json != s.title {
+                s.title = json
+                s.title_of = NULL
+            } }
+            if let json = tag_json(field(c, "prefix")) { if json != s.prefix {
+                s.prefix = json
+                s.prefix_of = NULL
+            } }
+            if let json = tag_json(field(c, "suffix")) { if json != s.suffix {
+                s.suffix = json
+                s.suffix_of = NULL
+            } }
+            if let n = field(c, "color").as_int() { s.color = i32.wrap(n) }
+            if let on = field(c, "friendly_fire").as_bool() { s.friendly_fire = on }
+            if let on = field(c, "see_friendly_invisibles").as_bool() { s.sees_invisible = on }
+            if let n = field(c, "name_tags").as_int() { s.name_tags = i32.wrap(n) }
+            if let n = field(c, "death_messages").as_int() { s.death_messages = i32.wrap(n) }
+            if let n = field(c, "collision").as_int() { s.collision = i32.wrap(n) }
+            some(Edit.SetSide(s))
+        },
+        "remove_team" => some(Edit.DropSide(name)),
+        "join" => some(Edit.Join(holder, name)),
+        "leave" => some(Edit.Leave(holder)),
+        _ => none,
+    }
+    if let e = changed { b.apply(e) }
+}
+
+fn json_text(s: String) -> String {
+    return tag_json(Tag.String(s.copy())) ?? "\"\""
+}
+
+// What a change says of `name`, where an empty compound is none, or what there was where it says nothing.
+fn said_or(c: Tag, name: str, had: Tag?) -> Tag? {
+    return match field(c, name) {
+        End => had.copy(),
+        Compound(m) => if m.is_empty() { none } else { some(Tag.Compound(m.copy())) },
+        other => some(other.copy()),
+    }
 }
 
 // Looking.
@@ -256,7 +386,8 @@ fn yes_no(on: bool) -> Tag {
     return Tag.Byte(if on { 1 } else { 0 })
 }
 
-fn change_of(e: Edit) -> Tag {
+/// A change as `scoreboard_change` has it.
+pub fn change_of(e: Edit) -> Tag {
     let nothing = Tag.Compound(LinkedMap())
     return match e {
         SetGoal(g) => op("objective", [("name", Tag.String(g.name.copy())), ("criteria", Tag.String(g.criteria.copy())), ("display_name", json_tag(g.title)), ("hearts", yes_no(g.hearts)), ("auto_update", yes_no(g.auto_update)), ("format", g.format.copy() ?? nothing)]),
@@ -274,16 +405,61 @@ fn change_of(e: Edit) -> Tag {
     }
 }
 
-// Makes a change on a board, and on the server where it's the world's.
+// The change without what's on the board already, or none where all of it is. Plugins draw the same lines over and over, many of them each tick.
+fn news_of(b: Board, e: Edit) -> Tag? {
+    let was: Edit? = match e {
+        SetGoal(g) => if let had = b.goals.find(g.name) { some(Edit.SetGoal(had.copy())) } else { none },
+        SetSide(s) => if let had = b.sides.find(s.name) { some(Edit.SetSide(had.copy())) } else { none },
+        SetPoints(holder, objective, _) => if let had = b.points(holder, objective) { some(Edit.SetPoints(holder.copy(), objective.copy(), had)) } else { none },
+        Slot(slot, shows) => {
+            if b.slots.find(slot)?.copy() == shows.copy() { return none }
+            none
+        },
+        Join(holder, name) => {
+            if b.side_of.find(holder)?.copy() == some(name.copy()) { return none }
+            none
+        },
+        _ => none,
+    }
+    let now = change_of(e)
+    let had = was else return some(now)
+    let (Compound(new), Compound(old)) = (now, change_of(had)) else return none
+    var out = LinkedMap<String, Tag>()
+    var any = false
+    for (key, value) in new {
+        let is_same = if let v = old.find(key) { v == value } else { false }
+        if is_same and not ["op", "name", "holder", "objective"].any(|k| k == key) { continue }
+        if not is_same { any = true }
+        out.insert(key.copy(), value.copy())
+    }
+    return if any { some(Tag.Compound(out)) } else { none }
+}
+
+/// The change `c` with what the board `b` has there by now, as where its texts are in another language than they were written in.
+pub fn now_on(b: Board, c: Tag) -> Tag {
+    let (name, holder, objective) = (field(c, "name").as_str() ?? "", field(c, "holder").as_str() ?? "", field(c, "objective").as_str() ?? "")
+    return match field(c, "op").as_str() ?? "" {
+        "objective" => if let g = b.goals.find(name) { change_of(Edit.SetGoal(g.copy())) } else { c.copy() },
+        "team" => if let s = b.sides.find(name) { change_of(Edit.SetSide(s.copy())) } else { c.copy() },
+        "score" => if let p = b.points(holder, objective) { change_of(Edit.SetPoints(holder, objective, p)) } else { c.copy() },
+        _ => c.copy(),
+    }
+}
+
+// Makes a change on a board, and on the server where it's the world's. One that somebody was given goes there as the call ends.
 pub fn edit(vm: mut Vm, board: Ref, e: Edit) {
     var is_main = false
+    var is_given = false
     if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data {
-        b.value.apply(e)
         is_main = b.value.is_main
+        is_given = not b.value.key.is_empty()
+        let news = if is_given { news_of(b.value, e) } else { none }
+        b.value.apply(e)
+        if let c = news { b.value.unsent.push(c) }
     }
     if is_main {
         vm.host.board_change(change_of(e))
-    } else {
+    } else if is_given {
         vm.boards_changed = true
         paint(mut vm, board)
     }

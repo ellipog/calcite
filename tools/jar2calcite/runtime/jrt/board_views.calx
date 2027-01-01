@@ -1,42 +1,62 @@
 module jrt.board_views
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.boards.{Board, Goal, Points}
+import jrt.boards.{Board, whole_board}
 import jrt.classes.{CRAFT_PLAYER}
-import jrt.chat.{COLOR_NAMES}
 import jrt.entities.{GONE}
-import jrt.game.{in_language, log_thrown, need, said_in, values_of}
-import jrt.legacy.{text_json}
-import jrt.object.{table_put, table_remove}
-import jrt.outside.{Uuid}
-import jrt.players.{OWN_BOARD, language_of_all, player_ref, uuid_of}
-import jrt.scoreboards.{MAIN, SHOWN, is_main_board, kept}
-import jrt.text_tags.{json_tag}
+import jrt.game.{in_language, log_thrown, name_in, named_in, need, said_in, values_of}
+import jrt.object.{table_remove}
+import jrt.players.{OWN_BOARD, everyone, is_here, language_of_all, uuid_of}
+import jrt.scoreboards.{MAIN, SHOWN, catch_up, change_of, is_main_board, kept, new_board, now_on}
 import jrt.unfinished.{is_unfinished}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
 
-// What a player given a plugin's own board sees of it: its sidebar, its list and what's below names, and
-// its teams, each one of the server's virtual objects. It's brought up to date at the end of a tick, so a
-// plugin that redraws a sidebar line by line sends it once.
+// Which scoreboard a player has. One a plugin made is the server's from when somebody is given it, for all plugins made for Paper, also those in
+// other files, and it's the server that shows it (D3146). Each file has an object for every board that it gave or asked for, which catches up with
+// what the others changed before it's read, `scoreboards.refresh`, and what's changed here goes to the server as the call ends.
 
-/// The most lines a client shows in a sidebar, and holders one of the server's virtual objects takes.
-const LINES: usize = 15
-const HOLDERS: usize = 64
-const LONGEST: usize = 40
+/// How many of them there are before it's looked which ones nobody has any more.
+const MOST_KEPT: i32 = 32
 
-// The plugin's board somebody sees, or null for the world's. It's on their object, so it ends with their stay: whoever comes
-// back has another one, and sees the world's board until a plugin gives them one again.
-fn seen_by(vm: Vm, player: Ref) -> Ref {
-    return if vm.is_a(player, CRAFT_PLAYER) { vm.peek_r(player, OWN_BOARD) } else { NULL }
+fn board_in(vm: Vm, board: Ref) -> Board? {
+    return if let Board(b) = vm.objects[board.page()].value[board.slot()].data { some(b.value.copy()) } else { none }
+}
+
+fn key_of(vm: Vm, board: Ref) -> String {
+    return if let Board(b) = vm.objects[board.page()].value[board.slot()].data { b.value.key.copy() } else { String() }
+}
+
+// The object of the board that the server calls `key`.
+fn board_called(vm: mut Vm, key: String) -> Ref ! Thrown {
+    let all = vm.peek_r(kept(mut vm), SHOWN)
+    let had = named_in(vm, all, key)
+    if had != NULL { return had }
+    let made = new_board(mut vm, false)
+    if let Board(b) = mut vm.objects[made.page()].value[made.slot()].data { b.value.key = key.copy() }
+    name_in(mut vm, all, key, made)
+    try catch_up(mut vm, made)
+    return made
 }
 
 //@ org/bukkit/entity/Player.getScoreboard()Lorg/bukkit/scoreboard/Scoreboard;
 pub fn get_scoreboard(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    _ = try uuid_of(vm, this)
-    let store = kept(mut vm)
-    let board = seen_by(vm, this)
-    return if board == NULL { vm.peek_r(store, MAIN) } else { board }
+    let who = try uuid_of(vm, this)
+    let main = vm.peek_r(kept(mut vm), MAIN)
+    if not vm.is_a(this, CRAFT_PLAYER) { return main }
+    // It's on their object, so it ends with their stay: whoever comes back has another one, and sees the world's board until a plugin gives them one
+    // again.
+    let last = vm.peek_r(this, OWN_BOARD)
+    if vm.peek_i(this, GONE) != 0 or not (try is_here(vm, this)) { return if last == NULL { main } else { last } }
+    let said = vm.host.bags.board_of(who) else return if last == NULL { main } else { last }
+    if said.is_empty() {
+        vm.put_r(this, OWN_BOARD, NULL)
+        return main
+    }
+    if last != NULL and key_of(vm, last) == said { return last }
+    let now = try board_called(mut vm, said)
+    vm.put_r(this, OWN_BOARD, now)
+    return now
 }
 
 //@ org/bukkit/entity/Player.setScoreboard(Lorg/bukkit/scoreboard/Scoreboard;)V
@@ -48,138 +68,124 @@ pub fn set_scoreboard(vm: mut Vm, this: Ref, board: Ref) ! Thrown {
     if had == board or not vm.is_a(this, CRAFT_PLAYER) or vm.peek_i(this, GONE) != 0 {
         return
     }
-    view(mut vm, had, who, false)
-    view(mut vm, board, who, true)
     if is_main_board(vm, board) {
         vm.put_r(this, OWN_BOARD, NULL)
-    } else {
-        vm.put_r(this, OWN_BOARD, board)
-        let store = kept(mut vm)
-        let all = vm.peek_r(store, SHOWN)
-        _ = try table_put(mut vm, all, board, board)
+        _ = vm.host.bags.give_board(who, "")
+        return
     }
-    // Nobody may have the old one after this, so it's shown its last here.
-    show(mut vm, had)
-    vm.boards_changed = true
+    vm.put_r(this, OWN_BOARD, board)
+    try share(mut vm, board)
+    let key = key_of(vm, board)
+    _ = vm.host.bags.give_board(who, key)
+}
+
+// Has the server have a board with all that's on it, as it's about to be given to somebody.
+fn share(vm: mut Vm, board: Ref) ! Thrown {
+    try catch_up(mut vm, board)
+    if not key_of(vm, board).is_empty() {
+        // In the language of who sees it from now on, where a plugin has words of its own.
+        if vm.translate != none { say_all_again(mut vm, board) }
+        send(mut vm, board)
+        return
+    }
+    // Another name each time, as others may still have a copy of what had the one before.
+    vm.boards_made += 1
+    let key = "{vm.host.own_id()} {vm.host.current_tick()} {vm.boards_made}"
+    let all = vm.peek_r(kept(mut vm), SHOWN)
+    look_who_is_left(mut vm, all)
+    name_in(mut vm, all, key, board)
+    var b = board_in(vm, board) ?? Board()
+    if vm.translate != none { b = in_words(mut vm, b, board) }
+    let rows = whole_board(b).map(|e| change_of(e))
+    if not vm.host.bags.change_board(key, rows, true) { return }
+    if let Board(one) = mut vm.objects[board.page()].value[board.slot()].data {
+        one.value.key = key
+        one.value.known = i64.wrap(u64(rows.len()))
+        one.value.heard = -1
+        one.value.unsent = []
+    }
     if not vm.shows_boards {
         vm.shows_boards = true
-        vm.tickers.push(show_all)
+        vm.enders.push(send_all)
     }
 }
 
-// Has somebody see a board, or not any more.
-fn view(vm: mut Vm, board: Ref, who: Uuid, on: bool) {
-    if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data {
-        if b.value.is_main {
-            return
+// Lets go of the boards nobody has any more once there are many. Who still holds one goes on with it alone.
+fn look_who_is_left(vm: mut Vm, all: Ref) {
+    let each = values_of(vm, all)
+    let store = kept(mut vm)
+    let most = vm.peek_i(store, 0).max(MOST_KEPT)
+    if i32.wrap(each.len()) < most { return }
+    var left = 0
+    for board in each {
+        let key = key_of(vm, board)
+        if not key.is_empty() and vm.host.bags.has_board(key) {
+            left += 1
+            continue
         }
-        b.value.viewers.retain(|v| v != who)
-        if on {
-            b.value.viewers.push(who)
-            b.value.shown_to.retain(|v| v != who)
-        }
-        b.value.is_changed = true
+        if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data { b.value.key = String() }
+        let text = vm.new_text(key)
+        if let err(why) = table_remove(mut vm, all, text) { log_thrown(mut vm, "ERROR", "Could not let go of a scoreboard", why) }
     }
+    vm.put_i(store, 0, left * 2 + MOST_KEPT)
 }
 
-// Lets go of whoever saw a board and has left since, also if they're back. Whether anybody still sees it.
-fn part_with_leavers(vm: mut Vm, board: Ref) -> bool {
-    var those: List<Uuid> = []
-    if let Board(b) = vm.objects[board.page()].value[board.slot()].data { those = b.value.viewers.copy() }
-    var here: List<Uuid> = []
-    for who in those {
-        if vm.host.is_online(who) {
-            let player = player_ref(mut vm, who)
-            if seen_by(vm, player) == board { here.push(who) }
-        }
-    }
-    let stays = not here.is_empty()
-    if here.len() < those.len() {
-        if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data {
-            b.value.shown_to.retain(|v| here.contains(v))
-            b.value.viewers = here
-            b.value.is_changed = true
-        }
-    }
-    return stays
-}
-
-/// Shows every board that changed to those who see it. Once a tick.
-pub fn show_all(vm: mut Vm) {
+/// Sends the server what this call changed on every board somebody has, but for one a thread is still in the middle of.
+pub fn send_all(vm: mut Vm) {
     if not vm.boards_changed {
         return
     }
     vm.boards_changed = false
-    let store = kept(mut vm)
-    let all = vm.peek_r(store, SHOWN)
+    let all = vm.peek_r(kept(mut vm), SHOWN)
     for board in values_of(vm, all) {
         if is_unfinished(mut vm, board) {
             vm.boards_changed = true
             continue
         }
-        let stays = part_with_leavers(mut vm, board)
-        show(mut vm, board)
-        if not stays {
-            if let err(why) = table_remove(mut vm, all, board) { log_thrown(mut vm, "ERROR", "Could not let go of a scoreboard", why) }
-        }
+        send(mut vm, board)
     }
 }
 
-fn taken(vm: Vm, board: Ref) -> Board? {
+fn send(vm: mut Vm, board: Ref) {
+    var changes: List<Tag> = []
     if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
-        if not b.value.is_main and b.value.is_changed {
-            return some(b.value.copy())
+        if b.value.key.is_empty() or b.value.unsent.is_empty() { return }
+        changes = b.value.unsent.copy()
+    }
+    // What others changed comes first, and then this over it, as on Paper, where the later one counts.
+    if let err(why) = catch_up(mut vm, board) {
+        log_thrown(mut vm, "ERROR", "Could not read a scoreboard", why)
+        return
+    }
+    let b = board_in(vm, board) else return
+    if b.key.is_empty() { return }
+    if vm.translate != none {
+        let said = in_words(mut vm, b, board)
+        changes = changes.map(|c| now_on(said, c))
+    }
+    let sent = vm.host.bags.change_board(b.key, changes, false)
+    if let Board(one) = mut vm.objects[board.page()].value[board.slot()].data {
+        if sent {
+            one.value.known += i64.wrap(u64(changes.len()))
+            one.value.unsent = []
         }
     }
-    return none
+    if not sent { vm.boards_changed = true }
 }
 
-fn show(vm: mut Vm, board: Ref) {
-    let b = taken(vm, board) else return
-    let here = b.viewers.filter(|v| vm.host.is_online(v))
-    var now = LinkedMap<String, Tag>()
-    if not here.is_empty() {
-        let shown = in_words(mut vm, b, here)
-        now = objects(mut vm, shown)
-    }
-    for (key, _) in b.shown {
-        if not now.contains(key) {
-            vm.host.hud(key, none)
-        }
-    }
-    for (key, spec) in now {
-        let is_new = not b.shown.contains(key)
-        let is_same = if let had = b.shown.find(key) { had == spec } else { false }
-        if not is_same {
-            vm.host.hud(key, some(spec.copy()))
-        }
-        for v in here {
-            if is_new or not b.shown_to.contains(v) {
-                vm.host.hud_show(key, v, true)
-            }
-        }
-        if not is_new {
-            for v in b.shown_to {
-                if not here.contains(v) and vm.host.is_online(v) {
-                    vm.host.hud_show(key, v, false)
-                }
-            }
-        }
-    }
-    if let Board(kept_one) = mut vm.objects[board.page()].value[board.slot()].data {
-        kept_one.value.is_changed = false
-        kept_one.value.shown = now
-        kept_one.value.shown_to = here.copy()
-        kept_one.value.viewers = here
+// Has all its texts be sent once more.
+fn say_all_again(vm: mut Vm, board: Ref) {
+    if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data {
+        let all = whole_board(b.value).map(|e| change_of(e))
+        b.value.unsent = all
     }
 }
 
-// The board with the plugin's own translations put in, in the language its viewers have. Most boards have one viewer.
-fn in_words(vm: mut Vm, b: Board, viewers: List<Uuid>) -> Board {
+// The board with the plugin's own translations put in, in the language of those who see it. Most boards have one viewer.
+fn in_words(vm: mut Vm, b: Board, board: Ref) -> Board {
     var out = b.copy()
-    if vm.translate == none { return out }
     var here: List<Ref> = []
-    for who in viewers { here.push(player_ref(mut vm, who)) }
+    for player in everyone(mut vm) { if vm.peek_r(player, OWN_BOARD) == board { here.push(player) } }
     let language = language_of_all(vm, here)
     for g in mut out.goals.values() { g.title = worded(mut vm, g.title, g.title_of, language) }
     for held in mut out.scores.values() {
@@ -208,120 +214,4 @@ fn worded(vm: mut Vm, json: String, whole: Ref, language: String) -> String {
             json.copy()
         },
     }
-}
-
-fn compound(fields: List<(str, Tag)>) -> Tag {
-    var out = LinkedMap<String, Tag>()
-    for (name, t) in fields {
-        out.insert(String(name), t.copy())
-    }
-    return Tag.Compound(out)
-}
-
-// Every virtual object a board comes to, by a name of its own.
-fn objects(vm: mut Vm, b: Board) -> LinkedMap<String, Tag> {
-    var out = LinkedMap<String, Tag>()
-    if let name = b.slots.find("sidebar") {
-        if let g = b.goals.find(name) {
-            out.insert("board {b.id} sidebar", sidebar(mut vm, b, g))
-        }
-    }
-    for (slot, mode) in [("list", "list"), ("below_name", "below_name")] {
-        if let name = b.slots.find(slot) {
-            if let g = b.goals.find(name) {
-                out.insert("board {b.id} {slot}", numbers(b, g, mode))
-            }
-        }
-    }
-    for (name, s) in b.sides {
-        // Only one with somebody in it changes how a name looks. The lines of a sidebar have the text of
-        // theirs already.
-        let members = s.members.filter(|m| m.len() <= LONGEST and not m.is_empty() and not m.contains("§"))
-        if members.is_empty() {
-            continue
-        }
-        out.insert("board {b.id} team {name}", compound([
-            ("mode", Tag.String("team")), ("title", json_tag(s.title)), ("prefix", json_tag(s.prefix)), ("suffix", json_tag(s.suffix)), ("color", Tag.Int(s.color)),
-            ("name_tag_visibility", Tag.String(String(["always", "never", "hideForOtherTeams", "hideForOwnTeam"][usize.wrap(s.name_tags)]))),
-            ("collision_rule", Tag.String(String(["always", "never", "pushOtherTeams", "pushOwnTeam"][usize.wrap(s.collision)]))),
-            ("friendly_fire", Tag.Byte(if s.friendly_fire { 1 } else { 0 })), ("see_friendly_invisibles", Tag.Byte(if s.sees_invisible { 1 } else { 0 })),
-            ("members", Tag.List(members[..members.len().min(HOLDERS)].map(|m| Tag.String(m.copy())))),
-        ]))
-    }
-    return out
-}
-
-// The scores a client shows of an objective: the highest first, and those alike by name in any case.
-fn ranked(b: Board, g: Goal) -> List<(String, Points)> {
-    var out: List<(String, Points)> = []
-    for (holder, held) in b.scores {
-        if let p = held.find(g.name) {
-            // A holder whose name starts with this isn't shown.
-            if not holder.starts_with("#") {
-                out.push((holder.copy(), p.copy()))
-            }
-        }
-    }
-    out.sort_by(|x, y| if x.1.value != y.1.value { y.1.value.cmp(x.1.value) } else { x.0.to_lower_root().cmp(y.0.to_lower_root()) })
-    return out
-}
-
-fn sidebar(vm: mut Vm, b: Board, g: Goal) -> Tag {
-    var lines: List<Tag> = []
-    for (holder, p) in ranked(b, g) {
-        if lines.len() == LINES {
-            break
-        }
-        let label = p.title.copy() ?? shown_name(mut vm, b, holder)
-        var line = LinkedMap<String, Tag>()
-        line.insert("label", json_tag(label))
-        line.insert("score", Tag.Int(p.value))
-        if let f = p.format.copy() ?? g.format.copy() {
-            line.insert("number_format", number_format(f))
-        }
-        lines.push(Tag.Compound(line))
-    }
-    return compound([("mode", Tag.String("sidebar")), ("title", json_tag(g.title)), ("entries", Tag.List(lines))])
-}
-
-// A holder's name as their team has it: what's before it, the name in the team's color, and what's after.
-fn shown_name(vm: mut Vm, b: Board, holder: String) -> String {
-    let name = if let ok(json) = text_json(mut vm, holder) { json } else { "\"\"" }
-    let s = b.side(holder) else return name
-    let color = if s.color < 0 { String() } else { ",\"color\":\"{COLOR_NAMES[usize.wrap(s.color)]}\"" }
-    return "\{\"text\":\"\",\"extra\":[{s.prefix},\{\"text\":\"\"{color},\"extra\":[{name}]\},{s.suffix}]\}"
-}
-
-// A number format as the server's virtual sidebar takes it.
-fn number_format(f: Tag) -> Tag {
-    let Compound(m) = f else return compound([("mode", Tag.String("blank"))])
-    var kind = String()
-    var value = Tag.String("")
-    var style = LinkedMap<String, Tag>()
-    for (k, v) in m {
-        if k == "type" {
-            kind = (v.as_str() ?? "").trim_prefix("minecraft:").copy()
-        } else if k == "value" {
-            value = v.copy()
-        } else {
-            style.insert(k.copy(), v.copy())
-        }
-    }
-    if kind == "blank" {
-        return compound([("mode", Tag.String("blank"))])
-    }
-    if kind == "fixed" {
-        return compound([("mode", Tag.String("fixed")), ("text", value)])
-    }
-    return compound([("mode", Tag.String("styled")), ("style", Tag.Compound(style))])
-}
-
-fn numbers(b: Board, g: Goal, mode: str) -> Tag {
-    var scores = LinkedMap<String, Tag>()
-    for (holder, p) in ranked(b, g) {
-        if scores.len() < HOLDERS and holder.len() <= LONGEST and not holder.is_empty() {
-            scores.insert(holder.copy(), Tag.Int(p.value))
-        }
-    }
-    return compound([("mode", Tag.String(String(mode))), ("title", json_tag(g.title)), ("scores", Tag.Compound(scores))])
 }
