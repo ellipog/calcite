@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `name` | `str` | プラグインの名前空間内にある新しいディメンションの ID。 |
-| `settings` | `bytes` | NBT コンパウンド: 文字列の `dimension_type` と `generator`（バニラのノイズ設定 ID または `minecraft:flat`）、long 型の `seed`、任意の文字列 `storage`（既定値の `anvil`、またはプラグインの `storage_claim` の名前）、任意の文字列 `source`（`anvil` を使い、保存先が存在しない場合にだけ使う Anvil テンプレート名）。API 1.11 以降は、`dimension_type`、`generator`、`seed` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。API 1.186 以降の `source_area` は、ブロック単位の最小の x と z、最大の x と z を並べた int 配列で、その範囲のブロックを含むテンプレートのリージョンファイルだけをコピーします。残りは生成され、テンプレートの強制読み込みチャンクはコピーされません。ワールドがすでに存在する場合は、`source` と同じく無視されます。 `minecraft:flat` では `biome` と `layers` を含む `flat` が必要です。ノイズ生成では `biome` でバイオームを固定できます。どちらも `structures`（`0b` または `1b`）を指定できます。`like` と併用せず、再び開くときは同じ設定を使います。 |
+| `settings` | `bytes` | NBT コンパウンド: 文字列の `dimension_type` と `generator`（バニラのノイズ設定 ID または `minecraft:flat`）、long 型の `seed`、任意の文字列 `storage`（既定値の `anvil`、またはプラグインの `storage_claim` の名前）、任意の文字列 `source`（`anvil` を使い、保存先が存在しない場合にだけ使う Anvil テンプレート名）。API 1.11 以降は、`dimension_type`、`generator`、`seed` の代わりに、文字列 `like` で読み込み済みのワールドを指定できます。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。API 1.186 以降の `source_area` は、ブロック単位の最小の x と z、最大の x と z を並べた int 配列で、その範囲のブロックを含むテンプレートのリージョンファイルだけをコピーします。残りは生成され、テンプレートの強制読み込みチャンクはコピーされません。ワールドがすでに存在する場合は、`source` と同じく無視されます。API 1.188 以降の任意の文字列 `snapshot` は、同じ名前空間で設定が一致しプロバイダーの固定がない新しい Anvil ワールドへスナップショットをコピーします（例: `vault:arena`）。古いホストでは無視されます。`minecraft:flat` では `biome` と `layers` を含む `flat` が必要です。ノイズ生成では `biome` でバイオームを固定できます。どちらも `structures`（`0b` または `1b`）を指定できます。`like` と併用せず、再び開くときは同じ設定を使います。 |
 
 結果: [`handle:world`](README.md#handles). 保留中のワールド。
 
