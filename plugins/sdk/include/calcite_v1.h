@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 179u
-#define CALCITE_V1_ABI_VERSION 0x100b3u
-#define CALCITE_V1_FN_COUNT 613u
+#define CALCITE_V1_ABI_MINOR 181u
+#define CALCITE_V1_ABI_VERSION 0x100b5u
+#define CALCITE_V1_FN_COUNT 614u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -405,6 +405,7 @@ extern "C" {
 #define CALCITE_V1_TRANSLATE_FLAG_NOTIFY_ACCEPTED 4u
 #define CALCITE_V1_TRANSLATE_FLAG_LEGACY_LOGIN 8u
 #define CALCITE_V1_TRANSLATE_FLAG_RESUME 16u
+#define CALCITE_V1_TRANSLATE_FLAG_BATCH_FRAMES 32u
 #define CALCITE_V1_EVENT_FLAG_CANCELLABLE 1u
 #define CALCITE_V1_EVENT_FLAG_WRITABLE 2u
 #define CALCITE_V1_EVENT_FLAG_CANCELLED 4u
@@ -464,6 +465,11 @@ extern "C" {
 #define CALCITE_V1_TELEPORT_CAUSE_PORTAL 2u
 #define CALCITE_V1_TELEPORT_CAUSE_ENDER_PEARL 3u
 #define CALCITE_V1_TELEPORT_CAUSE_CHORUS_FRUIT 4u
+#define CALCITE_V1_GAME_MODE_CAUSE_COMMAND 0u
+#define CALCITE_V1_GAME_MODE_CAUSE_CLIENT 1u
+#define CALCITE_V1_GAME_MODE_CAUSE_PLUGIN 2u
+#define CALCITE_V1_GAME_MODE_CAUSE_FORCED 3u
+#define CALCITE_V1_GAME_MODE_CAUSE_DEATH 4u
 #define CALCITE_V1_ADOPTION_KEPT 0u
 #define CALCITE_V1_ADOPTION_RECONFIGURED 1u
 #define CALCITE_V1_ADOPTION_TRANSFERRED 2u
@@ -956,6 +962,12 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_PROFILE_RESULT 121u
 #define CALCITE_V1_EVENT_PORTAL_EXIT 122u
 #define CALCITE_V1_EVENT_PLAYER_DROP_RESULT 123u
+#define CALCITE_V1_EVENT_PLAYER_BED_ENTER 124u
+#define CALCITE_V1_EVENT_PLAYER_BED_LEAVE 125u
+#define CALCITE_V1_EVENT_PLAYER_GAME_MODE_CHANGE 126u
+#define CALCITE_V1_EVENT_PLAYER_SIGN_CHANGE 127u
+#define CALCITE_V1_EVENT_PLAYER_BOOK_EDIT 128u
+#define CALCITE_V1_EVENT_PLAYER_CUSTOM_CLICK 129u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -3050,6 +3062,7 @@ typedef struct CalciteHostV1 {
     int32_t (*id_translation_key)(void* host, uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_set_biome_remap)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
     int32_t (*world_clear_biome_remap)(void* host, uint64_t ctx, uint64_t world);
+    int32_t (*frame_next)(void* host, uint64_t ctx, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3142,7 +3155,9 @@ CALCITE_V1_IMPORT("player_location") int32_t calcite_v1_player_location(uint64_t
 CALCITE_V1_IMPORT("player_teleport") int32_t calcite_v1_player_teleport(uint64_t ctx, uint64_t player, const uint8_t* to_ptr, size_t to_len);
 /* A player's game mode. (ID 33) */
 CALCITE_V1_IMPORT("player_game_mode") int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out);
-/* Changes a player's game mode, as `/gamemode` does. (ID 34) */
+/* Changes a player's game mode, as `/gamemode` does. Since API 1.180 a handler of
+ * `player_game_mode_change` can prevent it. (ID 34)
+ */
 CALCITE_V1_IMPORT("player_set_game_mode") int32_t calcite_v1_player_set_game_mode(uint64_t ctx, uint64_t player, uint32_t mode);
 /* Disconnects a player with a reason, as `/kick` does. The disconnect is queued: once the handler
  * or callback that made the call returns, `player_kick` fires as it does for `/kick`, and a cancel
@@ -6148,6 +6163,17 @@ CALCITE_V1_IMPORT("world_set_biome_remap") int32_t calcite_v1_world_set_biome_re
  * stays. (ID 612)
  */
 CALCITE_V1_IMPORT("world_clear_biome_remap") int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+/* Goes on to the next packet waiting for the translator in the same `frame` call. Calcite keeps
+ * the play packets it sends a client claimed with `batch_frames` and hands them over together, at
+ * the latest as the tick ends, so one call can answer many of them. What the call did for the
+ * packet before stays that packet's answer. From then on `packet_read`, `packet_replace`,
+ * `packet_cancel`, `frame_replace` and `frame_emit` are for the next one, which has the whole 8
+ * MiB change limit again. Gives 0 when there's none left to take in this call: what still waits
+ * comes in a call of its own. The status is the length of the packet's body. The SDK's
+ * `connection_frames` calls it by itself. Returns `wrong_phase` outside a serverbound or
+ * clientbound `frame` call. (ID 613)
+ */
+CALCITE_V1_IMPORT("frame_next") int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

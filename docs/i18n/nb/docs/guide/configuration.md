@@ -296,7 +296,7 @@ Når et ferdigbygd native-bibliotek åpnes, kan det kjøre kode før Calcite rek
 
 Under utvikling legger du bare til ID-er med kildekode du stoler på, i `trusted-source-plugins` (kommaseparert). Det tillater bygg med `--safe-only` uten å gi ekstra rettigheter fra hosten eller tillate ferdigbygde biblioteker. Det er ingen sandbox: Selv en hjelpemodul kan skrive filer eller stoppe serveren. Kildekode som bruker `unsafe`, `extern`, C (`[c]`) eller ekstra avhengigheter, krever `trusted-plugins` i stedet.
 
-Verken `--dev` eller `compile-source-plugins` gjør en plugin klarert. Calcite sjekker klareringen for mapper, kildekode i pakker og mellomlagrede bygg, og kontrollerer mellomlagrede biblioteker mot byggeregisteret. Sørg for at `plugins/` og `cache/plugins/` er under serverens kontroll. En plugin som krasjer serveren, blir værende i karantene til du kjører `quarantine release <id>`.
+Verken `--dev` eller `compile-source-plugins` gjør en plugin klarert. Calcite sjekker klareringen for mapper, kildekode i pakker og mellomlagrede bygg, og kontrollerer mellomlagrede biblioteker mot byggeregisteret. Sørg for at `plugins/` og `cache/plugins/` er under serverens kontroll. `cache/plugins/compiled/` inneholder den kompilerte koden til WebAssembly-plugins, så de ikke kompileres på nytt ved hver oppstart. Mappen tar opptil tre ganger så mye plass som `.wasm`-filene deres, og du kan slette den mens serveren er stoppet. En plugin som krasjer serveren, blir værende i karantene til du kjører `quarantine release <id>`.
 
 [Kameraer og grenser](../plugins/virtual-objects.md#camera-and-border) gjelder per spiller. [Lyder og partikler](../plugins/worlds-and-blocks.md) kan sendes til én spiller eller til spillere i nærheten.
 

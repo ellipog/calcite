@@ -1985,3 +1985,91 @@ The outcome of a staged drop. Requires `world_write`. Only the requesting plugin
 | `emitted` | `i32` | no | How many appeared in the world after any edits. Zero on refusal. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The new item entity, only on success. Optional. |
 | `reason` | `str` | no | `dropped` on success, `denied` for a refused drop or `changed` if its preconditions no longer hold. |
+
+## player_bed_enter
+
+A player is about to fall asleep in a bed, after every check has passed. Their spawn point is already set. Cancelling leaves them awake and tells them nothing.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 124 | 1.180 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The bed's world. |
+| `pos` | `block_pos` | no | The head of the bed. |
+
+## player_bed_leave
+
+A player has got out of bed in the morning, with the button, or because of a hit or a teleport. If they leave the server asleep, only `player_quit` fires. If a plugin's live call wakes them, nothing fires.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 125 | 1.180 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The bed's world. |
+| `pos` | `block_pos` | no | The head of the bed. A straw bed is gone by now. |
+
+## player_game_mode_change
+
+A player's game mode is about to change to another one. Cancelling keeps the one they have. A change a handler of this event makes doesn't fire it again.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 126 | 1.180 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `old` | [`enum:GameMode`](types.md#gamemode) | no | The mode they're in. |
+| `new` | [`enum:GameMode`](types.md#gamemode) | no | The mode they'd be in. |
+| `cause` | [`enum:GameModeCause`](types.md#gamemodecause) | no | Why it changes. Later versions may add more. |
+
+## player_sign_change
+
+A player is done writing on a sign they may edit. Cancelling leaves the sign as it was, and they have to open it again to write.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 127 | 1.180 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The sign's world. |
+| `pos` | `block_pos` | no | The sign's block position. |
+| `front` | `bool` | no | True for the front of the sign, false for the back. |
+| `lines` | `list:str` | yes | The four lines as plain text, before the text filter. A list set here must have four, each at most 384 UTF-16 units without control characters or `§`. A changed line isn't filtered. |
+
+## player_book_edit
+
+A player saves or signs a book and quill they hold. Cancelling leaves the book as it was and shows them that. What a handler does to their inventory happens after the book is saved.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 128 | 1.180 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `slot` | `i32` | no | The inventory slot the book is in, 0 to 8 or 40 for the off hand. |
+| `pages` | `list:str` | yes | The pages as plain text, before the text filter. At most 100, each at most 1024 UTF-16 units. A changed page isn't filtered. |
+| `title` | `str` | yes | The title, only when they sign it. It can be changed to another of 1 to 32 UTF-16 units, but not added or left out. Optional. |
+
+## player_custom_click
+
+A player's client sent a custom click action, from a `custom` click event in a text or a dialog button. A client can send any ID and payload at any time, so check both. Buttons of a `dialog` from `virtual_create` don't fire it, as its own handler gets the answer.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 129 | 1.180 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `action` | `str` | no | The action's ID, such as `shop:buy`. |
+| `payload` | `nbt` | no | What came with it. It can be any NBT tag, not only a compound. Optional. |

@@ -442,6 +442,7 @@ Opciones pasadas a `connection_translate` al reclamar una conexión para traducc
 | `notify_accepted` | 4 | Requiere `own_login`. Solicita un aviso `accepted` tras todos los controles de acceso y la espera por otra conexión. No se envía si se deniega el acceso. |
 | `legacy_login` | 8 | Calcite autentica a los clientes traducidos de las versiones estables de 1.8 a 26.3 con el intercambio de claves de cada protocolo. Incompatible con `own_login`. |
 | `resume` | 16 | El plugin puede volver a hacerse cargo de la conexión en play tras un reinicio en caliente, así que el jugador sigue conectado. El proceso nuevo vuelve a mostrar a los plugins el handshake del cliente. El que la reclama con esta opción recibe tramas de `play` hacia el cliente que le quitan las barras de jefe y la lista de jugadores, y luego `start_configuration`, la configuración y `login` como con un jugador nuevo. `connection_state_read` le da lo último que guardó en el proceso antiguo el plugin con el mismo ID. Sin esta opción el jugador tiene que volver a entrar. |
+| `batch_frames` | 32 | Entrega juntos al plugin los paquetes de juego que Calcite envía al cliente: al terminar el tick, o antes si algo tiene que ir detrás de ellos, como un paquete del cliente. Una llamada `frame` puede responder a muchos con `frame_next`. Sin esta opción cada uno llega en una llamada propia al enviarse. Con ella, lo que una llamada hace además de responder cuenta más tarde: `registry_remap` y `packet_intercept_for` no alcanzan a los paquetes que ya esperan, lo que envía `packet_send` va detrás de ellos, y las demás llamadas leen lo que guarda `connection_state_write` cuando ya se han entregado. Comprueba antes `abi_version`, porque un servidor más antiguo responde `bad_argument` a esta opción. |
 
 ### EventFlag
 
@@ -571,6 +572,18 @@ Por qué se teletransporta a un jugador fuera de la reaparición.
 | `portal` | 2 | Viaje por un portal. |
 | `ender_pearl` | 3 | El aterrizaje de una perla de ender. |
 | `chorus_fruit` | 4 | Comer una fruta coral. |
+
+### GameModeCause
+
+Por qué va a cambiar el modo de juego de un jugador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `command` | 0 | Un comando, como `/gamemode`. |
+| `client` | 1 | El selector de modo de juego del propio jugador. |
+| `plugin` | 2 | La llamada `player_set_game_mode` de un plugin. |
+| `forced` | 3 | El servidor pone a todos en el modo de juego predeterminado. |
+| `death` | 4 | La reaparición como espectador en un mundo extremo. |
 
 ### Adoption
 

@@ -176,7 +176,7 @@ int32_t calcite_v1_player_game_mode(uint64_t ctx, uint64_t player, uint32_t* out
 
 ## player_set_game_mode
 
-`/gamemode` と同様にプレイヤーのゲームモードを変更します。
+`/gamemode` と同様にプレイヤーのゲームモードを変更します。API 1.180 以降、`player_game_mode_change` のハンドラーがこれを止めることがあります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

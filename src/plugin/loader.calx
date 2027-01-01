@@ -28,12 +28,13 @@ module plugin.loader
 
 import plugin.filters.{HeldFilter, KindSet, filter_slot, filterable}
 import plugin.host.{MOB_HANDLE_GENERATION}
-import plugin.abi_v1.{EVENT_SULFUR_CUBE_SWALLOW}
+import plugin.abi_v1.{FRAME_DIRECTION_CLIENTBOUND, PROTOCOL_STATE_PLAY, EVENT_SULFUR_CUBE_SWALLOW}
 import plugin.abi_v1.{EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_ENTER_LIQUID, EVENT_PROJECTILE_FIRED, EVENT_PROJECTILE_HIT, EVENT_PROJECTILE_LAUNCH, EVENT_PROJECTILE_PREPARE}
 import plugin.legacy_items.{older_event}
 import plugin.registries.{entry_of}
 import chat.component.{Component}
 import chat.language.{Language}
+import plugin.abi_v1.{EVENT_PLAYER_BOOK_EDIT, EVENT_PLAYER_CUSTOM_CLICK, EVENT_PLAYER_SIGN_CHANGE}
 import plugin.abi_v1.{EVENT_PLAYER_LEVEL_CHANGE, CALL_KIND_DIALOG, CAP_WHOLE_WORLD, SCOPE_SERVER, CAP_DATA_FOLDER, FEATURE_DATA_FOLDER}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, FEATURE_WEB, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_LIVE, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
@@ -84,7 +85,7 @@ import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
-import plugin.host.{Bindings, ENCHANTMENT_STACKS_MINOR, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, event_quota, frame_event, log_lines, ordered_players, swap_values, take_effects}
+import plugin.host.{Bindings, ENCHANTMENT_STACKS_MINOR, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LentFrames, LogLine, NetCall, PlayerChange, PlayerItems, event_quota, frame_event, log_lines, ordered_players, swap_values, take_effects}
 import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, ProfileQuery, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
 import plugin.host.{Fare, InventoryGrant, MAX_CALL_EDITS, SPARED_SHIFT}
@@ -104,6 +105,7 @@ import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.packs.{FOLDER as PACKS_FOLDER, Pack as PublishedPack, pack_address, read_base}
 import plugin.web.{Place as WebPlace, Route}
+import plugin.kept_code.{FOLDER as CODE_FOLDER, prune_code}
 import plugin.reload.{Held, MADE_FOLDER, MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, prune_folders, run_name}
 import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_FEATURE_TYPES, FEATURE_STORAGE_JOBS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
@@ -116,7 +118,7 @@ import worldgen.worker_cache
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
-import plugin.net_hooks.{ConnHooks, NetActions, NetPlugins, OutCall}
+import plugin.net_hooks.{ConnHooks, NetActions, NetPlugins, OutCall, WaitingFrame, frame_target}
 import plugin.source_compiler.{Request, calx_version, compile}
 import server.build_info.{BUILD_CPU}
 import nbt.tag.{Accounter, Tag, read_any}
@@ -259,6 +261,13 @@ pub struct Settings {
 impl Settings {
     pub fn configure_dynamic_worlds(mut self) {
         self.features |= (1u64 << FEATURE_DYNAMIC_WORLDS) | (1u64 << FEATURE_STORAGE_JOBS)
+    }
+
+    // How Wasmtime is opened, with the plugin cache's folder for the code it compiles, or none without it.
+    fn wasm_config(self) -> WasmConfig? {
+        var config = self.wasm.copy() else return none
+        if not self.cache.is_empty() { config.kept = join(self.cache.copy(), CODE_FOLDER) }
+        return some(config)
     }
 }
 
@@ -4494,6 +4503,8 @@ pub struct PluginHost {
     // Load-order slots stay put. A replacement must ask for its own hold.
     // The value is how many server ticks are left, or `PAUSE_HOLD_UNTIL_RELEASED`.
     pause_holds: Map<usize, u32> = Map<usize, u32>()
+    // The names of the compiled code this run's plugins came from, kept by `PruneCache`.
+    code_used: Set<String> = Set<String>()
     /// The locks of the packs `find_packs` made, held until the server stops, so that no other process
     /// clears a pack this one reads.
     pub made_packs: List<Held> = []
@@ -4805,6 +4816,7 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_PLAYER_JOIN | EVENT_PLAYER_QUIT | EVENT_HOT_RESTART_ADOPT | EVENT_PLAYER_RESPAWN => true,
         EVENT_PLAYER_MOVE | EVENT_PLAYER_MOVE_BLOCK | EVENT_PLAYER_CLIENT_TICK_END | EVENT_PLAYER_CHAT | EVENT_COMMAND_PREPROCESS | EVENT_TAB_COMPLETE => true,
         EVENT_PLAYER_INTERACT_BLOCK | EVENT_PLAYER_ATTACK_BLOCK | EVENT_PLAYER_INTERACT_ENTITY | EVENT_VIRTUAL_INTERACT | EVENT_PLAYER_SWING | EVENT_PLAYER_SIGN_COMMAND | EVENT_PLAYER_SLOT_CHANGE => true,
+        EVENT_PLAYER_SIGN_CHANGE | EVENT_PLAYER_BOOK_EDIT | EVENT_PLAYER_CUSTOM_CLICK => true,
         EVENT_PLAYER_USE_ITEM | EVENT_PLAYER_CRAFTED | EVENT_PLAYER_BREAK_RESULT | EVENT_PLAYER_EFFECT_REMOVED | EVENT_PLAYER_LEVEL_CHANGE => true,
         EVENT_BLOCK_PLACE | EVENT_PISTON_MOVE | EVENT_BREW | EVENT_BREW_START | EVENT_JUKEBOX_PLAYLIST_ADVANCE => true,
         // Insomnia runs at the end of the chunk tick, before any split entity turns.
@@ -4887,14 +4899,15 @@ impl PluginHost {
             if c.problem != none { continue }
             if c.foreign {
                 if warm.wasm == none {
-                    if let config = settings.wasm {
-                        if let ok(runtime) = unsafe { WasmRuntime.open(config.copy()) } {
+                    if let config = settings.wasm_config() {
+                        if let ok(runtime) = unsafe { WasmRuntime.open(config) } {
                             warm.wasm = some(runtime)
                         }
                     }
                 }
-                let compiled = if let runtime = warm.wasm {
+                let compiled = if let runtime = mut warm.wasm {
                     if let ok(bytes) = wasm_bytes(c.artifact) {
+                        runtime.use_kept_code(bytes.len())
                         if let ok(code) = runtime.compiler().compile(bytes) { some(code) } else { none }
                     } else { none }
                 } else { none }
@@ -5309,6 +5322,8 @@ impl PluginHost {
                 if self.settings.fresh_generator { features |= 1u64 << FEATURE_COMPLETE_WORLDGEN }
                 match self.open_compiled_or_wasm(c.artifact, id, precompiled, c.granted, budgets) {
                     ok(instance) => {
+                        // Also of one whose `on_load` refuses, which may start once its owner has set it up.
+                        self.code_used.insert(instance.kept.copy())
                         backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features, budgets.limits(false)))
                         loaded = true
                     },
@@ -5503,7 +5518,7 @@ impl PluginHost {
 
     fn open_wasm(mut self, a: Artifact, id: String, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
         if self.wasm == none {
-            let config = self.settings.wasm.copy() else fail id.copy()
+            let config = self.settings.wasm_config() else fail id.copy()
             self.wasm = some(match unsafe { WasmRuntime.open(config) } {
                 ok(runtime) => runtime,
                 err(e) => fail e.message(self.settings.locale),
@@ -5511,8 +5526,9 @@ impl PluginHost {
             self.say_checked()
         }
         let limits = self.wasm_limits(budgets)
-        let engine = self.wasm else fail id.copy()
         let bytes = try wasm_bytes(a)
+        if let runtime = mut self.wasm { runtime.use_kept_code(bytes.len()) }
+        let engine = self.wasm else fail id.copy()
         return match engine.load(id.copy(), bytes, granted, limits) {
             ok(instance) => instance,
             err(e) => fail e.message(self.settings.locale),
@@ -9469,6 +9485,7 @@ impl PluginHost {
                 keep.insert(p.cache_entry.copy())
             }
         }
+        prune_code(join(self.settings.cache.copy(), CODE_FOLDER), self.code_used)
         for sub in [String(""), String("bundles"), String("src")] {
             let dir = if sub.is_empty() { self.settings.cache.copy() } else { join(self.settings.cache.copy(), sub.copy()) }
             if let err(_) = cache_directory(dir.copy()) {
@@ -11440,6 +11457,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 },
             }
             p.guard.end_call()
+            p.guard.at_frame(state)
             let effects = take_effects(state, stop == none and (returned ?? -1) >= 0)
             // These limits are this call's only, not a new instance's or reload's after it.
             wasm.limits.cpu_floor = wall_floor(p.guard.call_on_wall())
@@ -11903,7 +11921,9 @@ impl PluginHost {
             }
         }
         let queue = Receiver<List<Readied>>()
-        let compiler = if let w = self.wasm { some(w.compiler()) } else { none }
+        // What it compiles isn't kept: a plugin that's worked on is reloaded over and over, each time with
+        // other code, and only a start clears what no plugin uses.
+        let compiler = if let w = self.wasm { some(w.compiler(keeps: false)) } else { none }
         let job = Readying { settings: self.settings.copy(), ids: chosen.copy(), folder: self.reloads.run.copy(), serial: self.reloads.serial, compiler: compiler, out: queue.sender() }
         self.reloads.serial += u32.wrap(chosen.len())
         _ = unsafe { Thread.spawn(job) }
@@ -12678,6 +12698,8 @@ pub struct Driver {
     // (CAL-2072).
     out: OutCall? = none
     observe: bool = false
+    // What a translator's call did for the packets before its last one.
+    answered: List<NetActions> = List<NetActions>()
     /// How many `block_rules` calls were made at the game time `rule_time`, which seeds each
     /// (CAL-2203). Kept with the driver, which a mob's turn borrows, so a call counts the same
     /// wherever the driver is.
@@ -12793,7 +12815,26 @@ impl NetPlugins for Driver {
         }
         var actions = NetActions()
         swap_values(mut actions, mut out.effects.value.actions)
+        if not out.effects.value.answered.is_empty() { swap_values(mut self.answered, mut out.effects.value.answered) }
         return actions
+    }
+
+    fn call_frames(mut self, plugin: u32, connection: u64, frames: mut List<WaitingFrame>, at: usize) -> List<NetActions> {
+        let target = frame_target(PROTOCOL_STATE_PLAY, FRAME_DIRECTION_CLIENTBOUND, frames[at].id)
+        let first = frames[at].packet[frames[at].body_at..].copy()
+        // A tenth of the time a call has, so the packet it's at then still has most of it.
+        let most = if usize(plugin) < self.host.plugins.len() { self.host.plugins[usize(plugin)].guard.budgets.frame_limit_ms() } else { 0 }
+        var lent = LentFrames { frames: [], at: at + 1, until_ns: unsafe { cx_clock_ns() } + u64.wrap(most.max(1)) * 100000 }
+        swap_values(mut lent.frames, mut frames)
+        self.host.bindings.frames = unsafe { u64(addr_of(mut lent).addr()) }
+        let last = self.call_input(plugin, CALL_KIND_FRAME, target, connection, first, 0)
+        self.host.bindings.frames = 0
+        swap_values(mut lent.frames, mut frames)
+        if last.failed { return [last] }
+        var answers = List<NetActions>()
+        swap_values(mut answers, mut self.answered)
+        answers.push(last)
+        return answers
     }
 }
 

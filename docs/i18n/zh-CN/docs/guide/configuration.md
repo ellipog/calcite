@@ -296,7 +296,7 @@ heap-mb = 512
 
 开发时，只将源码可信的插件 ID 加入 `trusted-source-plugins`，用逗号分隔。这允许使用 `--safe-only` 构建，不会授予额外的宿主权限，也不允许加载预编译库。它不是沙箱：即使是辅助模块也能写入文件或停止服务端。使用 `unsafe`、`extern`、C（`[c]`）或额外依赖的插件需要改用 `trusted-plugins`。
 
-`--dev` 和 `compile-source-plugins` 都不会自动信任插件。对于文件夹、包内源码和缓存的构建，Calcite 都会检查信任设置，并根据构建记录校验缓存的库。请确保 `plugins/` 和 `cache/plugins/` 由服务端控制。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。
+`--dev` 和 `compile-source-plugins` 都不会自动信任插件。对于文件夹、包内源码和缓存的构建，Calcite 都会检查信任设置，并根据构建记录校验缓存的库。请确保 `plugins/` 和 `cache/plugins/` 由服务端控制。`cache/plugins/compiled/` 保存 WebAssembly 插件编译后的代码，这样启动时无需重新编译。它占用的空间最多约为 `.wasm` 文件的三倍，可以在服务端停止时删除。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。
 
 [相机和边界](../plugins/virtual-objects.md#camera-and-border)按玩家设置。[声音和粒子](../plugins/worlds-and-blocks.md)可以发送给单个玩家或附近玩家。
 

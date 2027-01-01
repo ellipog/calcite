@@ -442,6 +442,7 @@ Valg som sendes til `connection_translate` når en plugin tar over en tilkobling
 | `notify_accepted` | 4 | Krever `own_login`. Be om én `accepted`-melding etter alle adgangskontroller, også venting på en tidligere tilkobling. Ingen melding ved avslag. |
 | `legacy_login` | 8 | La Calcite autentisere oversatte klienter fra utgitte versjoner fra 1.8 til og med 26.3 med klientens egen nøkkelutveksling. Kan ikke kombineres med `own_login`. |
 | `resume` | 16 | Pluginen kan ta over tilkoblingen igjen i play etter en varm omstart, så spilleren fortsatt er tilkoblet. Den nye prosessen viser pluginene klientens håndtrykk på nytt. Den som gjør krav på tilkoblingen med dette valget, får rammer til klienten i `play` som fjerner bosslinjene og spillerlisten, og deretter `start_configuration`, konfigurasjon og `login` som for en ny spiller. `connection_state_read` gir den det pluginen med samme ID sist lagret i den gamle prosessen. Uten dette valget må spilleren koble til på nytt. |
+| `batch_frames` | 32 | Gir pluginen spillpakkene Calcite sender klienten, samlet: når ticken slutter, eller før det der noe må komme etter dem, som en pakke fra klienten. Ett `frame`-kall kan svare på mange av dem med `frame_next`. Uten dette valget kommer hver pakke i et eget kall når den sendes. Med det gjelder det et kall gjør utenom svaret, først senere: `registry_remap` og `packet_intercept_for` virker ikke på pakkene som alt venter, det `packet_send` sender, går bak dem, og andre kall leser det `connection_state_write` lagrer, først når de er levert. Sjekk `abi_version` først, for en eldre server svarer `bad_argument` på dette valget. |
 
 ### EventFlag
 
@@ -571,6 +572,18 @@ Hvorfor spilleren teleporteres utenom respawn.
 | `portal` | 2 | Reise gjennom en portal. |
 | `ender_pearl` | 3 | En enderperle landet. |
 | `chorus_fruit` | 4 | Spilleren spiste en chorusfrukt. |
+
+### GameModeCause
+
+Hvorfor spillmodusen til en spiller skal endres.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `command` | 0 | En kommando, for eksempel `/gamemode`. |
+| `client` | 1 | Spillerens egen spillmodusvelger. |
+| `plugin` | 2 | `player_set_game_mode` fra en plugin. |
+| `forced` | 3 | Serveren setter alle i standard spillmodus. |
+| `death` | 4 | Respawn som tilskuer i en hardcore-verden. |
 
 ### Adoption
 

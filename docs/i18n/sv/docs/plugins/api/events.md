@@ -1985,3 +1985,91 @@ Resultatet av det köade kastet. Kräver `world_write`. Bara den plugininstans s
 | `emitted` | `i32` | nej | Antalet som dök upp i världen efter eventuella ändringar. Noll om kastet nekades. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Den nya föremålsentiteten, bara om kastet lyckades. Valfritt. |
 | `reason` | `str` | nej | `dropped` om kastet lyckades, `denied` om det nekades eller `changed` om villkoren inte längre var uppfyllda. |
+
+## player_bed_enter
+
+En spelare ska just somna i en säng, efter att alla kontroller har godkänts. Spelarens återuppståndelsepunkt är redan satt. Om du avbryter förblir spelaren vaken och får inget meddelande.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 124 | 1.180 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där sängen står. |
+| `pos` | `block_pos` | nej | Sängens huvudände. |
+
+## player_bed_leave
+
+En spelare har stigit upp ur sängen på morgonen, med knappen, av en träff eller en teleportering. Lämnar spelaren servern sovande utlöses bara `player_quit`. Väcks spelaren av ett live-anrop från ett plugin utlöses inget.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 125 | 1.180 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där sängen står. |
+| `pos` | `block_pos` | nej | Sängens huvudände. En halmsäng är redan borta. |
+
+## player_game_mode_change
+
+En spelares spelläge ska just ändras till ett annat. Om du avbryter behåller spelaren det gamla. En ändring som en hanterare av den här händelsen gör utlöser den inte igen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 126 | 1.180 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `old` | [`enum:GameMode`](types.md#gamemode) | nej | Läget spelaren är i. |
+| `new` | [`enum:GameMode`](types.md#gamemode) | nej | Läget spelaren skulle hamna i. |
+| `cause` | [`enum:GameModeCause`](types.md#gamemodecause) | nej | Varför det ändras. Senare versioner kan lägga till fler. |
+
+## player_sign_change
+
+En spelare har skrivit klart på en skylt som de får redigera. Om du avbryter förblir skylten som den var, och spelaren måste öppna den igen för att skriva.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 127 | 1.180 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där skylten står. |
+| `pos` | `block_pos` | nej | Skyltens blockposition. |
+| `front` | `bool` | nej | Sant för skyltens framsida och falskt för baksidan. |
+| `lines` | `list:str` | ja | De fyra raderna som ren text, före textfiltret. En lista som sätts här måste ha fyra rader, var och en på högst 384 UTF-16-enheter och utan styrtecken eller `§`. En ändrad rad filtreras inte. |
+
+## player_book_edit
+
+En spelare sparar eller signerar en bok med fjäderpenna som de håller. Om du avbryter förblir boken som den var, och spelaren ser det. Det en hanterare ändrar i inventariet sker efter att boken har sparats.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 128 | 1.180 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `slot` | `i32` | nej | Inventarieplatsen där boken ligger, 0 till 8 eller 40 för andra handen. |
+| `pages` | `list:str` | ja | Sidorna som ren text, före textfiltret. Högst 100, var och en på högst 1024 UTF-16-enheter. En ändrad sida filtreras inte. |
+| `title` | `str` | ja | Titeln, bara när boken signeras. Den kan ändras till en annan på 1 till 32 UTF-16-enheter, men inte läggas till eller utelämnas. Valfritt. |
+
+## player_custom_click
+
+En spelares klient skickade en anpassad klickåtgärd, från en `custom`-klickhändelse i en text eller en dialogknapp. En klient kan när som helst skicka vilket ID och innehåll som helst, så kontrollera båda. Knappar i en `dialog` från `virtual_create` utlöser den inte, eftersom svaret går till dialogens egen hanterare.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 129 | 1.180 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `action` | `str` | nej | Åtgärdens ID, till exempel `shop:buy`. |
+| `payload` | `nbt` | nej | Det som följde med. Det kan vara vilken NBT-tagg som helst, inte bara en compound. Valfritt. |

@@ -296,7 +296,7 @@ heap-mb = 512
 
 開発時はソースを信頼できるプラグインの ID だけを `trusted-source-plugins` にカンマ区切りで指定してください。`--safe-only` でのビルドが許可されますが、ホストの追加権限やビルド済みライブラリの読み込みは許可されません。サンドボックスではないので、補助モジュールからでもファイルへの書き込みやサーバーの終了が可能です。`unsafe`、`extern`、C（`[c]`）や追加の依存関係を使う場合は、代わりに `trusted-plugins` が必要です。
 
-`--dev` も `compile-source-plugins` も信頼設定を変更しません。Calcite はフォルダー、バンドル内のソース、キャッシュ済みのビルドのいずれでも信頼設定を確認し、キャッシュしたライブラリをビルド記録と照合します。`plugins/` と `cache/plugins/` はサーバー側で管理してください。サーバーをクラッシュさせたプラグインは `quarantine release <id>` を実行するまで隔離されます。
+`--dev` も `compile-source-plugins` も信頼設定を変更しません。Calcite はフォルダー、バンドル内のソース、キャッシュ済みのビルドのいずれでも信頼設定を確認し、キャッシュしたライブラリをビルド記録と照合します。`plugins/` と `cache/plugins/` はサーバー側で管理してください。`cache/plugins/compiled/` には WebAssembly プラグインのコンパイル済みコードが保存され、起動のたびにコンパイルし直す必要がなくなります。容量は `.wasm` ファイルの最大 3 倍ほどで、サーバーの停止中なら削除できます。サーバーをクラッシュさせたプラグインは `quarantine release <id>` を実行するまで隔離されます。
 
 [カメラとボーダー](../plugins/virtual-objects.md#camera-and-border)はプレイヤーごとに設定できます。[サウンドとパーティクル](../plugins/worlds-and-blocks.md)は一人または近くのプレイヤーに送れます。
 
