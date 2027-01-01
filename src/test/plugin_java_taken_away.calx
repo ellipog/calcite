@@ -1,0 +1,382 @@
+/// What a converted plugin gets of an entity that was taken away as an earlier listener heard of the same event, and what comes of the event then (CAL-2839). On Paper
+/// 26.4.1 every listener is told and is given the same entity (round 217): one that was taken away is dead by then, keeps what it was, and never comes back, whatever
+/// a later one does to it. Here another plugin got null for it, or wasn't told at all. The plugin Gone has four listeners for each event: the first does something to
+/// the entity, the third something else, and the others only look, as does the one of the plugin Late between them.
+module test.plugin_java_taken_away
+
+import protocol.play.{ServerboundInteract, ServerboundPlayerAction, ServerboundPlayerLoaded}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{DROP_ITEM}
+import world.pos.{BlockPos}
+
+const HIT: str = "ProjectileHitEvent"
+const DAMAGE: str = "EntityDamageByEntityEvent"
+const CLICK: str = "PlayerInteractEntityEvent"
+const DROP: str = "PlayerDropItemEvent"
+const PICKUP: str = "EntityPickupItemEvent"
+const SPAWN: str = "CreatureSpawnEvent"
+const DEATH: str = "EntityDeathEvent"
+
+const EVENTS: [(str, str); 7] = [
+    (HIT, "getHitEntity()"),
+    (DAMAGE, "getEntity()"),
+    (CLICK, "getRightClicked()"),
+    (DROP, "getItemDrop()"),
+    (PICKUP, "getItem()"),
+    (SPAWN, "getEntity()"),
+    (DEATH, "getEntity()"),
+]
+
+// How `seen` is, told as AT.
+const HOW: str = #"
+log "AT", seen.getType(), seen.isValid(), seen.isDead(), seen.isInvulnerable(), Objects.nonNull(Bukkit.getEntity(seen.getUniqueId()))
+if Item.class.isInstance(seen)
+  log "  of", (seen as Item).getItemStack().getType(), (seen as Item).getItemStack().getAmount()
+else
+  log "  has", (seen as LivingEntity).getHealth(), seen.getLocation().getX(), seen.getWorld().getEnvironment(), seen.getCustomName(), (seen as LivingEntity).hasPotionEffect(PotionEffectType.SPEED)
+end
+"#
+
+const GONE: str = #"
+field String event
+field Entity seen
+field String does
+field String then
+enable
+  event = "none"
+command case
+  event = Arrays.asList(args).get(0) as String
+  does = Arrays.asList(args).get(1) as String
+  then = Arrays.asList(args).get(2) as String
+  seen = null
+command cow
+  World w = Bukkit.getWorlds().get(0) as World
+  Cow made = w.spawn(new Location(w, Double.parseDouble(Arrays.asList(args).get(0) as String), -60.0, Double.parseDouble(Arrays.asList(args).get(1) as String)), Cow.class) as Cow
+  made.setAI(false)
+  made.setCustomName("Rose")
+  made.getPersistentDataContainer().set(new NamespacedKey("gone", "mark"), PersistentDataType.STRING, "early")
+  log "id", made.getEntityId()
+command arrow
+  World w = Bukkit.getWorlds().get(0) as World
+  Arrow made = w.spawnArrow(new Location(w, 7.5, -59.3, 0.5), new Vector(1.0, 0.0, 0.0), 1.5f, 0.0f) as Arrow
+  made.setShooter(Bukkit.getPlayerExact("Ann"))
+  made.setDamage(Double.parseDouble(Arrays.asList(args).get(0) as String))
+command lays
+  Player p = Bukkit.getPlayerExact("Ann") as Player
+  Item i = p.getWorld().dropItem(p.getLocation(), new ItemStack(Material.STONE, 3)) as Item
+  i.setPickupDelay(0)
+command says
+  event = "none"
+  HOW SEEN
+  if Item.class.isInstance(seen)
+  else
+    log "mark", seen.getPersistentDataContainer().get(new NamespacedKey("gone", "mark"), PersistentDataType.STRING)
+  end
+  for World w : Bukkit.getWorlds()
+    for Entity x : w.getEntities()
+      if Player.class.isInstance(x)
+      else
+        log "there", x.getType(), w.getEnvironment()
+      end
+    end
+  end
+  for ItemStack i : Bukkit.getPlayerExact("Ann").getInventory().getContents()
+    if Objects.nonNull(i)
+      log "Ann has", i.getType(), i.getAmount()
+    end
+  end
+on EntityRemoveEvent MONITOR
+  log "removed", e.getEntity().getType(), e.getCause()
+on EntityDamageEvent MONITOR
+  log "damage", e.getEntity().getType(), e.getFinalDamage(), e.isCancelled()
+on EntityDeathEvent MONITOR
+  log "death", e.getEntity().getType(), e.getDrops().isEmpty()
+"#
+
+const LISTENERS: str = #"
+on EVENT LOWEST
+  if event.equals("EVENT")
+    if Objects.nonNull(e.GETTER)
+      seen = e.GETTER
+      if does.equals("removerefuse")
+        e.setCancelled(true)
+      end
+      if does.startsWith("remove")
+        seen.remove()
+      end
+      if does.equals("nether")
+        log "teleport", seen.teleport(new Location(Bukkit.getWorlds().get(1) as World, 0.5, 100.0, 0.5))
+      end
+    end
+  end
+on EVENT LOW
+  if event.equals("EVENT")
+    if Objects.nonNull(e.GETTER)
+      log "same", e.GETTER.equals(seen), e.isCancelled()
+      HOW LOW
+    end
+  end
+on EVENT HIGH
+  if event.equals("EVENT")
+    if Objects.nonNull(e.GETTER)
+      if then.equals("refuse")
+        e.setCancelled(true)
+      end
+      if then.equals("allow")
+        e.setCancelled(false)
+      end
+      if then.equals("heal")
+        (seen as LivingEntity).setHealth(5.0)
+      end
+      if then.equals("near")
+        log "teleport", seen.teleport(seen.getLocation().add(0.0, 0.0, 4.0))
+      end
+      if then.equals("effect")
+        log "effect", (seen as LivingEntity).addPotionEffect(new PotionEffect(PotionEffectType.SPEED, 200, 1))
+      end
+      if then.equals("hurt")
+        (seen as LivingEntity).damage(1.0)
+      end
+      if then.equals("name")
+        seen.setCustomName("Late")
+      end
+      if then.equals("tag")
+        seen.getPersistentDataContainer().set(new NamespacedKey("gone", "mark"), PersistentDataType.STRING, "late")
+      end
+      if then.equals("stack")
+        (seen as Item).setItemStack(new ItemStack(Material.DIRT, 5))
+      end
+    end
+  end
+on EVENT MONITOR
+  if event.equals("EVENT")
+    if Objects.nonNull(e.GETTER)
+      log "same", e.GETTER.equals(seen), e.isCancelled()
+      HOW MONITOR
+    end
+  end
+"#
+
+const LATE: str = #"
+on EVENT
+  if event.equals("EVENT")
+    if Objects.nonNull(e.GETTER)
+      seen = e.GETTER
+      log "cancelled", e.isCancelled()
+      HOW NORMAL
+    end
+  end
+"#
+
+// `code` of the event `event`, with each `HOW AT` as the lines above, as far in as it is.
+fn whole(code: str, event: str = "", getter: str = "") -> String {
+    var out = String()
+    for line in code.replace("EVENT", event).replace("GETTER", getter).split("\n") {
+        if let at = line.find("HOW ") {
+            for one in HOW.replace("AT", line[at + 4..]).split("\n") { out.push_str("{line[..at]}{one}\n") }
+        } else { out.push_str("{line}\n") }
+    }
+    return out
+}
+
+// How an entity is: still there, not there yet, or taken away.
+enum Is {
+    Here
+    Coming
+    Taken
+}
+
+fn state(is: Is) -> String {
+    return match is {
+        Here => "true false false true",
+        Coming => "false false false false",
+        Taken => "false true true false",
+    }
+}
+
+struct Case {
+    event: str
+    how: str
+    does: str
+    then: str
+    // What's after it, but for the entity itself: what's in the worlds, what Ann has and what was removed, by its cause.
+    left: str
+    health: str = "10.0"
+    hurts: str = ""
+}
+
+fn cases() -> List<Case> {
+    let (two, thirty) = ("arrow 2", "arrow 30")
+    let summon = "summon cow 10.5 -60 0.5 \{NoAI:1b\}"
+    return [
+        Case { event: DAMAGE, how: two, does: "look", then: "look", left: "there COW NORMAL, ARROW HIT", hurts: "3.0 false" },
+        // Nothing comes of the hit, but the arrow is used up, refused or not.
+        Case { event: DAMAGE, how: two, does: "remove", then: "look", left: "ARROW HIT, COW PLUGIN", hurts: "3.0 false" },
+        Case { event: DAMAGE, how: two, does: "remove", then: "refuse", left: "ARROW HIT, COW PLUGIN", hurts: "3.0 true" },
+        Case { event: DAMAGE, how: two, does: "removerefuse", then: "allow", left: "ARROW HIT, COW PLUGIN", hurts: "3.0 false" },
+        Case { event: DAMAGE, how: thirty, does: "remove", then: "look", left: "ARROW HIT, COW PLUGIN", hurts: "45.0 false" },
+        // What a later one does to it stays with its object.
+        Case { event: DAMAGE, how: two, does: "remove", then: "heal", left: "ARROW HIT, COW PLUGIN", hurts: "3.0 false" },
+        Case { event: DAMAGE, how: two, does: "remove", then: "near", left: "ARROW HIT, COW PLUGIN", hurts: "3.0 false" },
+        Case { event: DAMAGE, how: two, does: "remove", then: "effect", left: "ARROW HIT, COW PLUGIN", hurts: "3.0 false" },
+        Case { event: DAMAGE, how: two, does: "remove", then: "hurt", left: "ARROW HIT, COW PLUGIN", hurts: "3.0 false" },
+        Case { event: DAMAGE, how: two, does: "remove", then: "name", left: "ARROW HIT, COW PLUGIN", hurts: "3.0 false" },
+        Case { event: DAMAGE, how: two, does: "remove", then: "tag", left: "ARROW HIT, COW PLUGIN", hurts: "3.0 false" },
+        // In the Nether it isn't hurt either.
+        Case { event: DAMAGE, how: two, does: "nether", then: "look", left: "there COW NETHER, ARROW HIT", hurts: "3.0 false" },
+        Case { event: HIT, how: two, does: "remove", then: "look", left: "there ARROW NORMAL, COW PLUGIN" },
+        Case { event: HIT, how: two, does: "remove", then: "refuse", left: "there ARROW NORMAL, COW PLUGIN" },
+        Case { event: CLICK, how: "milk", does: "look", then: "look", left: "there COW NORMAL, Ann has MILK_BUCKET 1" },
+        Case { event: CLICK, how: "milk", does: "remove", then: "look", left: "Ann has BUCKET 1, COW PLUGIN" },
+        Case { event: CLICK, how: "milk", does: "remove", then: "refuse", left: "Ann has BUCKET 1, COW PLUGIN" },
+        // Nobody has anything twice.
+        Case { event: DROP, how: "drop", does: "look", then: "look", left: "there ITEM NORMAL, Ann has STONE 2" },
+        Case { event: DROP, how: "drop", does: "remove", then: "look", left: "Ann has STONE 2" },
+        Case { event: DROP, how: "drop", does: "remove", then: "refuse", left: "Ann has STONE 3" },
+        Case { event: DROP, how: "drop", does: "removerefuse", then: "look", left: "Ann has STONE 3" },
+        Case { event: DROP, how: "drop", does: "remove", then: "stack", left: "Ann has STONE 2" },
+        Case { event: PICKUP, how: "lays", does: "look", then: "look", left: "Ann has STONE 3, ITEM PICKUP" },
+        Case { event: PICKUP, how: "lays", does: "remove", then: "look", left: "Ann has STONE 3, ITEM PICKUP" },
+        Case { event: PICKUP, how: "lays", does: "remove", then: "refuse", left: "ITEM PLUGIN" },
+        Case { event: SPAWN, how: summon, does: "look", then: "look", left: "there COW NORMAL" },
+        Case { event: SPAWN, how: summon, does: "remove", then: "look", left: "COW PLUGIN" },
+        Case { event: SPAWN, how: summon, does: "remove", then: "near", left: "COW PLUGIN" },
+        Case { event: SPAWN, how: summon, does: "remove", then: "name", left: "COW PLUGIN" },
+        // It leaves its loot, and goes at once.
+        Case { event: DEATH, how: thirty, does: "remove", then: "look", left: "there loot, ARROW HIT, COW PLUGIN", health: "0.0", hurts: "45.0 false" },
+    ]
+}
+
+// What the two log of it, in their order.
+fn wanted(c: Case) -> List<String> {
+    let is_item = c.event == DROP or c.event == PICKUP
+    let taken = c.does.starts_with("remove")
+    let kind = if is_item { "ITEM" } else { "COW" }
+    let now = if taken { Is.Taken } else if c.event == DROP or c.event == SPAWN { Is.Coming } else { Is.Here }
+    let off = c.does == "removerefuse"
+    let ends_off = (off and c.then != "allow") or c.then == "refuse"
+    let count = if c.event == DROP { "STONE 1" } else { "STONE 3" }
+    let named = if c.event == SPAWN { "null" } else { "Rose" }
+    let place = if c.does == "nether" { "0.5 NETHER" } else if c.how == "milk" { "0.5 NORMAL" } else { "10.5 NORMAL" }
+    let plain = if is_item { "  of {count}" } else { "  has {c.health} {place} {named} false" }
+    let set = match c.then {
+        "heal" => "  has 5.0 {place} {named} false",
+        "name" => "  has {c.health} {place} Late false",
+        "effect" => "  has {c.health} {place} {named} true",
+        "stack" => "  of DIRT 5",
+        _ => plain.copy(),
+    }
+    var out = List<String>()
+    if c.event == DEATH { out.push("[gone] damage COW {c.hurts}") }
+    if c.does == "nether" { out.push("[gone] teleport true") }
+    out.extend(["[gone] same true {off}", "[gone] LOW {kind} {state(now)}", "[gone] {plain}", "[late] cancelled {off}", "[late] NORMAL {kind} {state(now)}", "[late] {plain}"])
+    if c.then == "near" { out.push("[gone] teleport false") }
+    if c.then == "effect" { out.push("[gone] effect true") }
+    if c.event == DAMAGE { out.push("[gone] damage COW {c.hurts}") }
+    if c.event == DEATH { out.push("[gone] death COW false") }
+    out.extend(["[gone] same true {ends_off}", "[gone] MONITOR {kind} {state(now)}", "[gone] {set}"])
+    // A second later.
+    let later = if taken or c.event == PICKUP { Is.Taken } else { Is.Here }
+    let hurt = c.event == DAMAGE and c.does == "look"
+    out.push("[gone] SEEN {kind} {state(later)}")
+    out.push(if hurt { "[gone]   has 7.0 {place} {named} false" } else { "[gone] {set}" })
+    if not is_item { out.push("[gone] mark {if c.event == SPAWN { "null" } else if c.then == "tag" { "late" } else { "early" }}") }
+    return out
+}
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+}
+
+impl Scene {
+    fn plays(mut self, c: Case) {
+        for l in ["case none look look", "kill @e[type=!player]", "clear Ann", "tp Ann 0.5 -60 0.5 0 0"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(25)
+        self.s.rig.accept_pending(self.ann)
+        for l in ["kill @e[type=!player]", "late none"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(2)
+        if c.how.starts_with("arrow") { self.s.rig.console("cow 10.5 0.5") }
+        if c.how == "milk" { for l in ["cow 0.5 2.5", "item replace entity Ann weapon.mainhand with bucket"] { self.s.rig.console(l) } }
+        if c.how == "drop" { self.s.rig.console("item replace entity Ann weapon.mainhand with stone 3") }
+        for l in ["case {c.event} {c.does} {c.then}", "late {c.event}"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        let id = self.s.log.find(|l| l.starts_with("[gone] id ")) ?? "[gone] id 0"
+        let cow = i32.parse(id.trim_prefix("[gone] id "))!
+        self.s.log.clear()
+        _ = self.s.sent(self.ann)
+        if c.how == "milk" {
+            self.s.rig.send(self.ann, packet(ServerboundInteract { entity_id: cow, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        } else if c.how == "drop" {
+            self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: DROP_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        } else { self.s.rig.console(c.how) }
+        self.s.rig.tick_n(14)
+        // No client hears of a hit that nothing came of.
+        let hears = self.s.sent(self.ann).any(|p| p.0.ends_with("damage_event"))
+        if c.event == DAMAGE { self.s.want(hears == (c.does == "look"), "{c.does}, then {c.then}: Ann's client hears of damage: {hears}") }
+        self.s.rig.console("says")
+        self.s.rig.tick_n(1)
+        self.s.listen()
+        // What's left is held against it apart, as a removal is told once the call is over here.
+        var told = List<String>()
+        var left = List<String>()
+        var gone = List<String>()
+        for l in self.s.log {
+            if l.starts_with("[gone] removed ") { gone.push(l.trim_prefix("[gone] removed ").copy()) } else if l.starts_with("[gone] there ") or l.starts_with("[gone] Ann has ") {
+                let one = l.trim_prefix("[gone] ").copy()
+                let thing = if one.starts_with("there ITEM") or one.starts_with("there EXPERIENCE_ORB") { if c.event == DEATH { String("there loot") } else { one } } else { one }
+                if not left.contains(thing) { left.push(thing) }
+            } else { told.push(l.copy()) }
+        }
+        gone.sort()
+        left.extend(gone)
+        let what = "{c.event} by {c.how}, first {c.does}, then {c.then}"
+        let want = wanted(c)
+        self.s.want(told == want, "{what}: {told}\n  and not: {want}")
+        self.s.want(left.join(", ") == c.left, "{what}, what's left: {left}, not {c.left}")
+        self.s.log.clear()
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    var gone = whole(GONE)
+    var late = String("field String event\nfield Entity seen\nenable\n  event = \"none\"\ncommand late\n  event = Arrays.asList(args).get(0) as String\n")
+    for (event, getter) in EVENTS {
+        gone.push_str(whole(LISTENERS, event, getter))
+        late.push_str(whole(LATE, event, getter))
+    }
+    for (name, code) in [("Gone", gone), ("Late", late)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, code))!
+        let report = convert(calx.copy(), [jar], join(folder.copy(), "{name}.calcite"))
+        assert(not report.contains("aren't there"), report)
+    }
+    var t = Scene { s: Server.start(dir.copy(), plugins: 2, saves: true) }
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:natural_health_regeneration false", "forceload add 0 0 20 0", "execute in minecraft:the_nether run forceload add 0 0", "execute in minecraft:the_nether run fill -2 99 -2 2 104 2 stone", "execute in minecraft:the_nether run fill -1 100 -1 1 103 1 air"] { t.s.rig.console(l) }
+    t.ann = t.s.join("Ann")
+    t.s.rig.accept_pending(t.ann)
+    t.s.rig.send(t.ann, packet(ServerboundPlayerLoaded {}, State.Play))
+    t.s.rig.console("gamemode survival @a")
+    t.s.rig.tick_n(70)
+    t.s.rig.accept_pending(t.ann)
+    for c in cases() { t.plays(c) }
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

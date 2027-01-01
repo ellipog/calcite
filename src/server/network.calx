@@ -2827,8 +2827,13 @@ fn players_orders_at_once(host: mut PluginHost) -> List<EntityOrder> {
 
 // Whether an order of a plugin's with `whole_world` takes its target away.
 fn takes_away(o: EntityOrder) -> bool {
-    if let EntityAction.Remove = o.action { return o.whole }
-    return false
+    return o.whole and o.takes_away()
+}
+
+// Whether the order `o` of a plugin made for Paper sends its target to another world. To Bukkit it's there at once.
+fn sends_away(host: PluginHost, o: EntityOrder) -> bool {
+    let EntityAction.Teleport(to) = o.action else return false
+    return to.world != o.world and host.plugins.any(|p| p.manifest.id == o.plugin and p.manifest.follows_paper)
 }
 
 fn is_at_once(o: EntityOrder) -> bool {
@@ -4595,6 +4600,26 @@ fn conn_address(con: Connection) -> u64 {
     return unsafe { u64(addr_of(con).addr()) }
 }
 
+// What the mob lent at `addr` saves, with its type.
+fn saved_mob_at(addr: u64) -> Tag? {
+    if addr == 0 { return none }
+    let mob = unsafe { mob_at(addr) }
+    let saved = mob.value.saved()
+    unsafe { _ = mob.into_ptr() }
+    return some(saved)
+}
+
+// What the entity `raw` of the level's entities at `at` saves, with its type.
+fn saved_entity_at(at: u64, raw: u64) -> Tag? {
+    let handle = AbiHandle { raw: raw }
+    if at == 0 or not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return none }
+    let id = i32.wrap(handle.index())
+    let es = unsafe { level_entities_at(at) }
+    let saved = if es.value.list.present(id) { some(es.value.list.saved(id)) } else { none }
+    unsafe { _ = es.into_ptr() }
+    return saved
+}
+
 // The NBT of the mob at `addr`, `Mob.address`, as `/data get entity` shows it, with no type, as
 // `saveWithoutId` writes none; nothing to read where that's 0.
 fn nbt_of_mob_at(addr: u64) -> EntityNbtRead {
@@ -5061,6 +5086,17 @@ impl LentRegionEntities for LentEntities {
         return EntityNbtRead.Missing
     }
 
+    fn saved_anywhere(self, raw: u64) -> Tag? {
+        if let (s, _, at) = self.striker {
+            if raw == s.snapshot.entity { return saved_mob_at(at) }
+        }
+        for dim in 0..self.count {
+            if self.worlds.value[dim].0 == 0 { continue }
+            if let saved = saved_entity_at(self.place(dim), raw) { return some(saved) }
+        }
+        return none
+    }
+
     fn by_uuid(self, id: Uuid) -> u64? {
         if let (s, _, _) = self.striker {
             if u64.wrap(id.most) == s.snapshot.uuid_most and u64.wrap(id.least) == s.snapshot.uuid_least { return some(s.snapshot.entity) }
@@ -5228,6 +5264,13 @@ impl LentRegionEntities for TurnEntities {
     fn nbt_anywhere(self, raw: u64) -> EntityNbtRead {
         if raw == self.subject.snapshot.entity { return nbt_of_mob_at(self.mob) }
         return if self.anywhere(raw) == none { EntityNbtRead.Missing } else { EntityNbtRead.Empty }
+    }
+
+    fn saved_anywhere(self, raw: u64) -> Tag? {
+        if raw == self.subject.snapshot.entity { return saved_mob_at(self.mob) }
+        if let saved = saved_entity_at(self.at, raw) { return some(saved) }
+        let rest = self.rest else return none
+        return rest.saved_anywhere(raw)
     }
 
     fn by_uuid(self, id: Uuid) -> u64? {
@@ -6277,7 +6320,7 @@ impl CombatCalls for CombatCaller {
                     }
                 }
                 unsafe { _ = whole.into_ptr() }
-                is_gone = if let dr = turn.value.driver.value { dr.host.entity_orders.any(|o| o.target == raw and takes_away(o)) } else { false }
+                is_gone = if let dr = turn.value.driver.value { dr.host.entity_orders.any(|o| o.target == raw and (takes_away(o) or sends_away(dr.host, o))) } else { false }
             }
         }
         unsafe { _ = turn.into_ptr() }
@@ -59921,7 +59964,7 @@ impl Network {
             return
         }
         let id = i32.wrap(AbiHandle { raw: order.target }.index())
-        let owner = self.plugin_entity_ticked_by(d, id) else return
+        let owner = self.plugin_order_owner(d, id, order) else return
         // A hit can touch several owners' entities or explode. Deal it once
         // at the barrier, after all those turns, even for a local projectile.
         let contact = match order.action { EntityAction.Contact(_, _, _) => true, _ => false }
@@ -59943,7 +59986,7 @@ impl Network {
     fn deliver_plugin_order(mut self, d: usize, n: usize) {
         let (generation, order) = self.plugin_orders_due[n].copy()
         let id = i32.wrap(AbiHandle { raw: order.target }.index())
-        if self.plugin_entity_ticked_by(d, id) == none { return }
+        if self.plugin_order_owner(d, id, order) == none { return }
         let outer = self.levels[d].queue.generation
         self.levels[d].queue.generation = generation
         self.plugin_entity_act(d, id, order)
@@ -60146,6 +60189,16 @@ impl Network {
         let p = es.list.picking(id) else return none
         if not p.alive { return none }
         return if let (parent, _) = es.list.part_of(id) { some(parent) } else { some(id) }
+    }
+
+    // `plugin_entity_ticked_by` for the order `order`. A plugin made for Paper can take away one that's dying too, which
+    // then doesn't fall over any more, as recorded there (round 217, CAL-2839).
+    fn plugin_order_owner(self, d: usize, id: i32, order: EntityOrder) -> i32? {
+        if let owner = self.plugin_entity_ticked_by(d, id) { return some(owner) }
+        if not order.takes_away() or not self.made_for_paper(order.plugin) { return none }
+        let held = self.entities[d] else return none
+        let es = held.value else return none
+        return if es.list.is_mob(id) { some(id) } else { none }
     }
 
     // Who dealt or caused a queued hit, as it is now. One that's gone, as a snowball is after its
@@ -157225,6 +157278,8 @@ impl Network {
                 self.send_inventory(mut con)
                 return true
             }
+            // With one that a plugin made for Paper took away there's nothing left to do, as recorded there (round 217, CAL-2839).
+            if let by = self.levels[d].queue.taken_by(mob_handle(p.entity_id)) { if self.made_for_paper(by) { return true } }
             drop_leads = outcome.field("drop_leads") != some(Tag.Byte(0))
         }
         if not self.bucket_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.name_let(mut con, d, p.entity_id, hand) or con.player.dim != d or not self.treat_let(mut con, d, p.entity_id, hand) or con.player.dim != d {
