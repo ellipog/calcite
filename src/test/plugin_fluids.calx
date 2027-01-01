@@ -7,7 +7,7 @@
 module test.plugin_fluids
 
 import nbt.snbt.{parse}
-import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_FLUID, STATUS_BAD_ARGUMENT, STATUS_OK}
+import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_FLUID, REGISTRY_ITEM, STATUS_BAD_ARGUMENT, STATUS_OK}
 import plugin.registries.{MAX_FLUIDS, PluginRegistries}
 import registry.names.{Names}
 import registry.registries.{Registries, builtin_registries}
@@ -66,7 +66,7 @@ fn liquid_block(name: str) -> String {
 fn plugins(regs: Registries, states: u32) -> PluginRegistries {
     var p = PluginRegistries.of(regs, states)
     for (name, more) in [
-        ("syrup", "tick_rate:25,spread:3,slope_distance:3,source_conversion:0b,bucket:\"mod:syrup_bucket\",turns_lava:[\"minecraft:obsidian\",\"minecraft:oak_log[axis=x]\"],physics:\"water\",fall_distance:0.5f"),
+        ("syrup", "tick_rate:25,spread:3,slope_distance:3,source_conversion:0b,bucket:\"tools:syrup_bucket\",turns_lava:[\"minecraft:obsidian\",\"minecraft:oak_log[axis=x]\"],physics:\"water\",fall_distance:0.5f"),
         ("brine", "tick_rate:5,spread:7,slope_distance:8"),
         ("tar", "tick_rate:10,spread:1,turns_lava:[\"other:rock\",\"minecraft:stone\"],physics:\"lava\""),
     ] {
@@ -80,11 +80,18 @@ fn plugins(regs: Registries, states: u32) -> PluginRegistries {
         assert(status == STATUS_OK, p.last_error.copy())
     }
     // One of those a block state's byte has no room for.
-    let (status, _) = p.register(7, "mod", REGISTRY_FLUID, String("oil"), bytes(String("\{block:\"mod:oil\"\}")))
+    let (status, _) = p.register(7, "mod", REGISTRY_FLUID, String("oil"), bytes(String("\{block:\"mod:oil\",bucket:\"minecraft:lava_bucket\"\}")))
     assert(status == STATUS_OK, p.last_error.copy())
     let (placed, _) = p.register(7, "mod", REGISTRY_BLOCK, String("oil"), bytes(liquid_block("oil")))
     assert(placed == STATUS_OK, "oil's block: {p.last_error}")
+    syrup_bucket(mut p)
     return p
+}
+
+// A second plugin supplies the bucket after the fluid has been registered.
+fn syrup_bucket(p: mut PluginRegistries) {
+    let (status, _) = p.register(8, "tools", REGISTRY_ITEM, "syrup_bucket", bytes(#"{base:'minecraft:milk_bucket',max_stack:1,reloadable:1b}"#))
+    assert(status == STATUS_OK, p.last_error.copy())
 }
 
 struct World {
@@ -198,7 +205,31 @@ fn resolved() {
     assert(f.own_flow(LAVA_FLUID + 3) == some((4, 4, 10, true)), "tar's flow")
     assert(f.own_flow(LAVA_FLUID + 4) == none, "mist has no block to flow with")
     assert(f.own_flow(LAVA_FLUID + 8) == some((2, 4, 5, true)), "oil's flow")
-    assert(f.own_bucket_fluid(String("mod:syrup_bucket")) == some(LAVA_FLUID + 1) and f.own_bucket_fluid(String("mod:brine_bucket")) == none, "the buckets")
+    assert(f.own_bucket_fluid(String("tools:syrup_bucket")) == some(LAVA_FLUID + 1) and f.own_bucket_fluid(String("mod:brine_bucket")) == none, "the buckets")
+    assert(f.own_fluid_bucket(LAVA_FLUID + 8) == some(String("minecraft:lava_bucket")), "a vanilla bucket")
+}
+
+fn bucket_reload() {
+    let regs = registries()
+    let vanilla = Facts.new(builtin(regs, "block"), builtin(regs, "fluid"), BlockStates.new([1], [1], 1))!
+    var p = plugins(regs, vanilla.table.len())
+    p.freeze()
+    let codec = p.states_codec(vanilla.codec)
+    let table = p.states_table(vanilla.table, codec)
+    let bucket = String("tools:syrup_bucket")
+    let syrup = LAVA_FLUID + 1
+
+    // Omit just the bucket on reload. Its ID is still reserved for saved stacks.
+    p.check_reload(append: true)
+    assert(p.reload_matches(8) and p.finish_reload(), "retire the bucket")
+    let retired = p.world_facts(vanilla, codec, table)
+    assert(retired.own_fluid_bucket(syrup) == none and retired.own_bucket_fluid(bucket) == none, "a retired bucket still fills or pours")
+
+    p.check_reload(append: true)
+    syrup_bucket(mut p)
+    assert(p.reload_matches(8) and p.finish_reload(), "restore the bucket")
+    let restored = p.world_facts(vanilla, codec, table)
+    assert(restored.own_bucket_fluid(bucket) == some(syrup) and restored.own_fluid_bucket(syrup) == some(bucket), "the restored bucket must fill and pour again")
 }
 
 fn flows() {
@@ -356,11 +387,11 @@ fn paths() {
 fn buckets() {
     var w = world()
     let f = w.f.copy()
-    let syrup = f.own_bucket_fluid(String("mod:syrup_bucket")) ?? panic("no syrup")
+    let syrup = f.own_bucket_fluid(String("tools:syrup_bucket")) ?? panic("no syrup")
     let poured = empty_contents(w.e, mut w.level, syrup, 1, false, false, 5, Y, 5, none)!
     assert(poured == Poured.At((5, Y, 5)) and w.level.spawn_state(5, Y, 5) == named(f, "mod:syrup"), "syrup wasn't poured")
     let taken = pickup_block(w.e, mut w.level, 5, Y, 5, false)! ?? panic("syrup wasn't taken up")
-    assert(taken.item == "mod:syrup_bucket" and taken.sound == "item.bucket.fill" and w.level.spawn_state(5, Y, 5) == AIR_STATE, "took {taken.item}")
+    assert(taken.item == "tools:syrup_bucket" and taken.sound == "item.bucket.fill" and w.level.spawn_state(5, Y, 5) == AIR_STATE, "took {taken.item}")
     // What flows, and what has no bucket, stay.
     set(mut w, 7, Y, 7, at_level(f, "mod:syrup", 2))
     assert(pickup_block(w.e, mut w.level, 7, Y, 7, false)! == none, "flowing syrup was taken up")
@@ -371,6 +402,7 @@ fn buckets() {
 pub fn main() {
     definitions()
     resolved()
+    bucket_reload()
     flows()
     slopes()
     gives_way()

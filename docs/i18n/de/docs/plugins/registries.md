@@ -538,6 +538,8 @@ Ein Gegenstand mit `max_damage` und dem Wert 1 für `max_stack` beginnt wie in V
 
 Ein Werfer wirft den eigenen Gegenstand als solchen aus, unabhängig vom Verhalten seiner `base`. Das lässt sich mit `dispense_behavior` in den `components` ändern.
 
+Fehlt der unter `bucket` angegebene Gegenstand oder wurde er stillgelegt, lassen Spieler und Werfer die Flüssigkeitsquelle unangetastet. Sobald der Gegenstand wieder verfügbar ist, können Spieler bereits gefüllte Eimer wieder ausleeren.
+
 Im Kreativmodus darf der Client wie in Vanilla `custom_data` schreiben. Spieler können deshalb einen Stapel eines eigenen Gegenstands erzeugen, indem sie den Basisstapel mit der entsprechenden Markierung versehen. Der Server wandelt ihn in den eigenen Gegenstand um. Die eigenen Komponenten des Plugins fehlen dabei, denn der Client erhält sie nie. Setze `creative` auf false (Standardwert true), um diese Art der Erzeugung zu verhindern. Der Server ignoriert dann den Versuch, einen Kreativslot damit zu füllen. Im Kreativmodus lassen sich weder solche Stapel noch Stapel, die sie enthalten, verschieben oder entfernen. Der Server sendet dem Client den Slot erneut.
 
 Der Schlüssel `"calcite:item"` in `custom_data` ist dem Server vorbehalten. `registry_register` lehnt Gegenstandsdefinitionen ab, deren Komponenten ihn setzen. Auch `item_make` weist solche Komponenten zurück.

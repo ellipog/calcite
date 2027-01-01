@@ -538,6 +538,8 @@ An item with a `max_damage` and a `max_stack` of 1 starts with a `damage` of 0, 
 
 A dispenser drops a plugin's item, whatever it does with the item's `base`, unless its `components` give a `dispense_behavior`.
 
+If a fluid's `bucket` item is missing or retired, players and dispensers leave the source in place. Once the item is restored, players can pour the fluid from saved buckets again.
+
 `custom_data` is the client's to write in creative mode, as it is in vanilla, so a creative player can make a stack of any custom item by giving a stack of its base the marker. The server makes it the custom item, without the plugin's own components, which the client is never sent. An item with `creative` set to false (default true) can't be made that way. The server ignores a creative slot it would fill, and in creative a stack that is or holds one can't be moved or taken away: the client is sent the slot again.
 
 `"calcite:item"` in `custom_data` is the server's: `registry_register` refuses an item definition whose components set it, and `item_make` refuses components that set it.
