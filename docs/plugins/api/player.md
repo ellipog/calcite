@@ -1699,7 +1699,7 @@ Sends an online player a system message, or a line over the hotbar, by UUID, whi
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 616 | 1.184 | region, global, server, live | none | `core` | version-resilient |
+| 616 | 1.186 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);

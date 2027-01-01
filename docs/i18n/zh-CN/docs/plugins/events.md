@@ -739,6 +739,10 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"entity_construct"` | 是 | `entity`、`world`、`blocks`、`states` |
 | `"entity_spawn"` | 是 | `entity`、`reason`、`parent`?、`orb_source`? |
 | `"phantom_spawn"` | 是 | `player`、`world`、`pos`、`index`、`count`、`abort_group`* |
+| `"entity_tame"` | 是 | `entity`、`player` |
+| `"entity_breed"` | 是 | `entity`、`partner`、`player`?、`kind`、`egg` |
+| `"entity_shear"` | 是 | `entity`、`player`?、`pos`?、`tool`、`equipment`? |
+| `"entity_convert"` | 是 | `entity`、`kind`、`cause`、`player`? |
 | `"entity_remove"` | 否 | `entity`、`reason` |
 | `"entity_damage"` | 是 | `entity`、`source`、`attacker`?、`amount`*、`knockback`*, `context_owner`?, `context`? |
 | `"entity_death"` | 否 | `entity`、`killer`?、`weapon`?、`drops`*、`xp`*、`source`?、`attacker`?、`direct`? |
@@ -786,6 +790,15 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 取消后实体就不会出现。引起它的东西不会退还：刷怪蛋、船或箭已被消耗，亲代已完成繁殖，刷怪笼照常等待，掉落物或经验会丢失。要更改掉落，请使用 `"item_drop"` 以及 `"block_break"` 和 `"entity_death"` 的 `drops`。实体原本由之而来的东西会保留：即将转化为其他生物的生物保持原样并重新开始等待，下落的方块、TNT、傀儡或凋灵的方块留在原处。`/summon` 会失败。玩家破坏的 `unstable` TNT 无论如何都会消失，猪灵仍会掉落携带的物品，被拒绝的袭击者算作已被击败。
 
 从 1.91 起，潜影贝复制自身时，`"entity_spawn"` 会包含 `parent`。以后的版本可能会为其他生成设置它，因此请检查实体的类型。新潜影贝的生成原因仍是 `breeding`。取消事件后，原来的潜影贝留在传送目的地。读取其数据仍需拥有它所在区域的访问权限。
+
+`"entity_tame"`、`"entity_breed"`、`"entity_shear"` 和 `"entity_convert"`（1.184）分别在生物被驯服、繁殖、被剪刀取下东西或变成另一种生物之前询问。此时原版已作出决定，但还没有执行任何操作。所有字段都不能修改。取消后的结果如下：
+
+- `"entity_tame"`：按失败的尝试处理。食物照样消耗，被骑的马会把玩家甩下来。
+- `"entity_breed"`：没有幼崽、卵、经验或进度。动物不再处于求爱状态，可以马上再次喂食。村民的表现与没有空床时相同。
+- `"entity_shear"`：生物和剪刀保持原样。发射器会像失败时一样发出咔哒声。
+- `"entity_convert"`：生物保持原样。已结束的等待（例如水下的僵尸）会从头开始。被僵尸杀死的村民会死亡，闪电会伤害猪或村民。
+
+如果处理函数移除或移动了该生物或另一方亲本，或改变了其装备，该操作同样作废。玩家喂食或修剪时，改变其手中的物品、选中的快捷栏格子、菜单、世界、游戏模式或位置也是如此，此时食物会保留。这两种情况使用客户端的预算，如果处理函数因此被跳过，则视为拒绝。幼崽或新生物随后会经过 `"entity_spawn"`。如果只取消那一个，双亲的状态仍与生下幼崽时相同。哞菇会先触发 `"entity_shear"`，再触发 `"entity_convert"`，之后才会掉落东西。插件自身的操作不会触发其中任何一个。
 
 `"phantom_spawn"` (1.91) 会在生成失眠引来的整群幻翼之前逐只询问。`player` 指明长时间没有睡觉的玩家。整群共用同一个 `pos`。`index` 从零开始，`count` 始终为原定的群体大小。取消事件可跳过一只幻翼，同时将 `abort_group` 设为 `true` 还会跳过这一群中余下的幻翼。其他玩家的生成尝试不受影响。每只实际生成的幻翼仍会触发原因是 `natural` 的 `"entity_spawn"`。如果有 `spawning` 提供者为 `minecraft:phantom` 作答，它会自行生成整群幻翼，此时不会触发 `"phantom_spawn"`。
 
@@ -900,6 +913,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"structure_placed"` | 否 | `world`、`structure`、`pos`、`min`、`max`、`piece_count` |
 | `"brew_start"` | 否 | `world`、`pos`、`ingredient`、`bottles`、`recipes`、`ticks`* |
 | `"brew"` | 是 | `world`、`pos`、`ingredient`、`bottles`、`recipes`、`results`*、`ticks` |
+| `"block_form"` | 是 | `world`、`pos`、`state`、`result`* |
 | `"block_physics"` | 是 | `world`、`pos`、`state`、`source` |
 | `"redstone_change"` | 否 | `world`、`pos`、`old_power`、`new_power`* |
 | `"piston_move"` | 是 | `world`、`pos`、`extending`、`blocks`、`destroyed`、`affected` |
@@ -934,6 +948,8 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 ```
 
 修改文件后运行 `/reload`。重载成功后，正在酿造的批次保留剩余时间，并在完成时检查当前配方。暂停的酿造台如果仍有燃料且原料仍符合配方，就可以开始新一批酿造。重载不会改写已完成的药水。
+
+`"block_form"` 在方块即将自行形成时，于该方块所在的区域内使用 tick 预算运行：由熔岩形成的圆石、黑曜石、玄武岩和石头，因寒冷形成的脆冰、冰和雪层，以及由粉末凝固成的混凝土。将 `result` 设为另一个方块状态的 ID，即可改变形成的方块，例如让刷石机产出矿石。可以设为任何状态，但液体的状态，以及混凝土粉末凝固时另一种混凝土粉末的状态除外，这些值会以 `bad_argument` 失败。取消后方块保持原样，也没有嘶嘶声，下次方块更新时服务器可能再次询问。受保护区域的拒绝优先判定，不会触发事件。玩家、生物、命令或插件放置的方块不会触发此事件，因此冰霜行者、雪傀儡以及直接放入水中的粉末也不会触发。服务器在加载区块时补完的方块同样不会触发。对于被活塞推动的粉末，服务器会在放下它之前询问，因此 `block_get` 在该位置得到的仍是移动中的活塞。
 
 `"block_physics"` 在响应方方块所在的区域内使用 tick 预算，先于其邻居变化处理器运行。即使通知经过转发，`source` 仍是发出通知的位置。取消只会跳过这次响应，不会撤销来源方块的变化，也不会阻止单独的形状更新。
 
@@ -991,4 +1007,4 @@ API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告�
 
 具有 `events` 和 `messaging` 的插件会在相应的插件通知后，按导出顺序为每项服务收到一次 `"service_change"`。只报告订阅后其他插件的变更。`export` 表示注册，其余原因表示注销。重新加载成功后，先以 `reload` 报告旧版本的导出，再以 `export` 报告新版本的导出，即使句柄不变也是如此。替换失败时不发送通知。如果监听器用完了本刻的时间，服务器会在下一刻先重试该监听器错过的优先级，再发送后续变更。服务器关闭时，监听器收到 `unload` 通知时服务就已经不可用了。
 
-当前已触发：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"dragon_cloud"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_construct"`、`"entity_damage"`、`"entity_death"`、`"entity_effect_tick"`、`"entity_heal"`、`"entity_land"`、`"mob_block_contact"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"experience_orb_rules"`、`"explosion"`、`"falling_block_land"`、`"fishing_hook_progress"`、`"fishing_hook_state"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"jukebox_playlist_advance"`、`"mob_block_contact"`、 `"mob_item_damage"`、`"phantom_spawn"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_bed_enter"`、`"player_bed_leave"`、`"player_block_contact"`、`"player_book_edit"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_server"`、`"player_change_world"`、`"player_chat"`、`"player_client_tick_end"`、`"player_crafted"`、`"player_custom_click"`、`"player_death"`、`"player_drop_result"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_game_mode_change"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_natural_spawning"`、`"player_profile_result"`、`"player_quit"`、`"player_respawn"`、`"player_sign_change"`、`"player_sign_command"`、`"player_slot_change"`、`"player_spin_contact"`、`"player_station_take"`、`"player_swing"`、`"player_teleport"`、`"player_teleport_result"`、`"player_trade"`、`"player_transfer"`、`"player_use_item"`、`"plugin_broadcast"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_exit"`、`"portal_use"`、`"pre_auth"`、`"projectile_enter_liquid"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"service_change"`、`"sulfur_cube_swallow"`、`"sulfur_launch"`、`"smithing_prepare"`、`"status_ping"`、`"structure_placed"`、`"tab_complete"`、`"terrain_result"`、`"thrown_egg_hatch"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。
+当前已触发：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_form"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"dragon_cloud"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_breed"`、`"entity_construct"`、`"entity_convert"`、`"entity_damage"`、`"entity_death"`、`"entity_effect_tick"`、`"entity_heal"`、`"entity_land"`、`"mob_block_contact"`、`"entity_remove"`、`"entity_shear"`、`"entity_spawn"`、`"entity_tame"`、`"entity_target"`、`"experience_orb_rules"`、`"explosion"`、`"falling_block_land"`、`"fishing_hook_progress"`、`"fishing_hook_state"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"jukebox_playlist_advance"`、`"mob_block_contact"`、 `"mob_item_damage"`、`"phantom_spawn"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_bed_enter"`、`"player_bed_leave"`、`"player_block_contact"`、`"player_book_edit"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_server"`、`"player_change_world"`、`"player_chat"`、`"player_client_tick_end"`、`"player_crafted"`、`"player_custom_click"`、`"player_death"`、`"player_drop_result"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_game_mode_change"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_natural_spawning"`、`"player_profile_result"`、`"player_quit"`、`"player_respawn"`、`"player_sign_change"`、`"player_sign_command"`、`"player_slot_change"`、`"player_spin_contact"`、`"player_station_take"`、`"player_swing"`、`"player_teleport"`、`"player_teleport_result"`、`"player_trade"`、`"player_transfer"`、`"player_use_item"`、`"plugin_broadcast"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_exit"`、`"portal_use"`、`"pre_auth"`、`"projectile_enter_liquid"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"service_change"`、`"sulfur_cube_swallow"`、`"sulfur_launch"`、`"smithing_prepare"`、`"status_ping"`、`"structure_placed"`、`"tab_complete"`、`"terrain_result"`、`"thrown_egg_hatch"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。

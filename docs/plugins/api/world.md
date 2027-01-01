@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). From API 1.11, string `like` may name a loaded world in place of `dimension_type`, `generator` and `seed`. The new world is then generated as that one was, without telling the plugin its seed. From API 1.184, `source_area`, an int array of the least block x and z and the greatest x and z, copies only the template's region files that hold a block of that area. The rest is generated, and the template's forced chunks are left out. It's ignored where the world already exists, as `source` is. |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). From API 1.11, string `like` may name a loaded world in place of `dimension_type`, `generator` and `seed`. The new world is then generated as that one was, without telling the plugin its seed. From API 1.186, `source_area`, an int array of the least block x and z and the greatest x and z, copies only the template's region files that hold a block of that area. The rest is generated, and the template's forced chunks are left out. It's ignored where the world already exists, as `source` is. |
 
 Result: [`handle:world`](README.md#handles). The pending world.
 
@@ -965,7 +965,7 @@ Queues a try of a feature, such as `minecraft:oak`, at a position anywhere in a 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 615 | 1.184 | region, global, server, live | `world_write` | `core` | version-resilient |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
@@ -986,7 +986,7 @@ The world templates the server's owner put in `world-templates`, which `world_cr
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 617 | 1.184 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

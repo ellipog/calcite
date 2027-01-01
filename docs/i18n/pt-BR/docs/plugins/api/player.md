@@ -1699,7 +1699,7 @@ Envia a um jogador online, pelo UUID, uma mensagem do sistema ou uma linha acima
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 616 | 1.184 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 616 | 1.186 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);

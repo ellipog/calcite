@@ -194,7 +194,7 @@ pub fn to_go(ctx: RegionCtx, player: Player) -> String ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | 发送一条系统消息，`overlay` 为 true 时改为在快捷栏上方显示一行。`text` 是 NBT 文本组件，可由 `Text.component` 生成。`tell` 对其进行了封装。 | `text` 不是 NBT 时返回 `bad_layout`，不是文本组件或超过 1 MiB 时返回 `bad_argument`。玩家正在离开时返回 `stale_handle`。 |
-| `player_send_to(uuid, text, overlay)` | 玩家是否在线。自 API 1.184 起，可从任何区域或全局实例按 UUID 发送相同内容。`kit.tell_uuid` 对其进行了封装。 | 玩家不在线或正在离开时返回 0，而不是错误。`bad_layout` 和 `bad_argument` 与 `player_send` 相同。 |
+| `player_send_to(uuid, text, overlay)` | 玩家是否在线。自 API 1.186 起，可从任何区域或全局实例按 UUID 发送相同内容。`kit.tell_uuid` 对其进行了封装。 | 玩家不在线或正在离开时返回 0，而不是错误。`bad_layout` 和 `bad_argument` 与 `player_send` 相同。 |
 | `player_teleport(player, to)` | 将玩家移动到某个 `Location`。在本区域内会立即完成。否则在目标处的区块加载后，将玩家移交给目标所在的区域。需要 `world_write`。 | 坐标、yaw 或 pitch 不是有限值，或 X、Z 不在 -30,000,000（含）到 30,000,000（不含）之间，或 Y 不在 -20,000,000（含）到 20,000,000（不含）之间时，返回 `bad_argument`。`to.world` 不是世界时返回 `bad_handle`。世界未加载，或玩家已死亡、正在重生或正在离开时返回 `stale_handle`。在 `"player_teleport"` 处理函数中返回 `denied`，此时应改为修改事件自己的 `to`。 |
 | `player_teleport_request(player, to)` | 请求在目标区块就绪后传送玩家。需要订阅 `player_teleport_result`。即使目标在同一区域，也要等到同步点。未订阅或不在自己的调用中时返回 `wrong_phase`，该玩家已有 8 个请求或整个服务器（所有插件合计）已有 256 个请求待处理时返回 `budget_exceeded`。 | 对玩家和目标的检查与 `player_teleport` 相同。需要 `world_write`。 |
 | `player_move_by(player, by)` | 将玩家在其所在世界中移动一段距离，与 `/tp @s ~100 ~ ~` 相同。客户端会把这段距离加到自己当时的位置上，因此玩家可以继续行走和转动视角，而 `player_teleport` 会打断这些动作。适合在两个看起来一样的地点之间使用。需要 `world_write`。 | 与 `player_teleport` 的错误相同；距离的任一分量不是有限值，或目的地超出上述范围时，返回 `bad_argument`。 |

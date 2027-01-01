@@ -104,7 +104,7 @@ import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, 
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
 import world.mob.{ALLAY, COW, SHEEP, FrozenMobSink, MobOrder, OMINOUS_LAYERS, OWN, SLIME, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, ENDERMITE, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, RABBIT, TURTLE, BAT, WOLF, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOGLIN, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name, Passer, Sought}
-import world.mob.{SPECIES_TOP, SavedMob, WakeBedWriter, WakeCtx, despawn_distance, species_named}
+import world.mob.{PUFF_RANGE, SPECIES_TOP, SavedMob, WakeBedWriter, WakeCtx, despawn_distance, species_named}
 import world.crafting.{dye_name}
 import world.movement.{MovementStates, Mover, meets, swept}
 import world.navigation.{MoveControl, NavLevel, SentBlock}
@@ -3429,6 +3429,9 @@ pub struct Entities {
     /// A listener for armor wear only needs a callback during a hurt
     /// on a wolf or horse with body armor.
     pub hears_body_wear: bool = false
+    /// What plugins may refuse of what a mob does in its own turn, as `HEARS_*` bits, which keeps
+    /// only the mobs that may do it on the server's thread (CAL-4089).
+    pub mob_choices: u32 = 0
     /// With `--crash-test entity=NAME`, the custom name of an entity that panics as its tick
     /// begins, for the crash rig (CAL-1045).
     pub crash_test: String? = none
@@ -5585,7 +5588,7 @@ impl Entities {
         let row = self.stores[self.home[i]].rows[self.offset[i]] else return false
         let Entity.Mob(__mb12) = row.value else return false
         let a = __mb12.value else panic("empty mob")
-        if not worker_mob(a) or self.asks_in_turn(a.living.kind) or (physics and blocks.serial_travel(a.living.kind)) {
+        if not worker_mob(a) or self.asks_in_turn(a) or (physics and blocks.serial_travel(a.living.kind)) {
             return false
         }
         let pos = ChunkPos.containing(a.living.body.x, a.living.body.z)
@@ -5619,14 +5622,15 @@ impl Entities {
         if has_equip and (a.species == SULFUR_CUBE or any_worn_enchanted(a.living.equipment, items) or any_worn_enchanted(a.located_worn, items)) {
             return false
         }
-        return worker_mob(a) and not self.asks_in_turn(a.living.kind)
+        return worker_mob(a) and not self.asks_in_turn(a)
     }
 
-    // Whether plugins may be asked something in the middle of the turn of a mob of the type `kind`,
-    // which only the server's thread does: they've a claim on its combat, or hear of hurts,
-    // heals, block reactions or effect ticks.
-    fn asks_in_turn(self, kind: u32) -> bool {
-        return self.plugins_hear or self.block_turn_types.has(kind) or self.effect_tick_types.has(kind) or self.combat_claims.asks_any(kind, WORKER_COMBAT_OPS)
+    // Whether plugins may be asked something in the middle of the turn of the mob `a`, which only
+    // the server's thread does: they've a claim on its combat, or hear of hurts, heals, block
+    // reactions, effect ticks or what it may be about to do itself.
+    fn asks_in_turn(self, a: Mob) -> bool {
+        let kind = a.living.kind
+        return self.plugins_hear or (self.mob_choices != 0 and a.may_choose(self.mob_choices)) or self.block_turn_types.has(kind) or self.effect_tick_types.has(kind) or self.combat_claims.asks_any(kind, WORKER_COMBAT_OPS)
     }
 
     /// Combined single-lookup head inspection for an owner queue:
@@ -10230,11 +10234,10 @@ impl Entities {
     /// it, here, each so in turn, `Passengers` (D708).
     pub fn saved(self, id: i32) -> Tag {
         // An ender dragon's part's, which nothing rides here (CAL-892).
-        if not self.at.contains(id) {
-            return self.part_saved(id, true) ?? Tag.Compound(JavaHashMap<String, Tag>())
-        }
-        let own_tag = self.saved_alone(id)
+        let row = self.at.get(id) else return self.part_saved(id, true) ?? Tag.Compound(JavaHashMap<String, Tag>())
+        let own_tag = self.saved_alone(id, row)
         let riders = self.passengers_of(id)
+        if riders.is_empty() { return own_tag }
         let (vx, _, vz) = self.place(id) ?? (0.0, 0.0, 0.0)
         return self.with_riders(own_tag, vx, vz, riders)
     }
@@ -10347,8 +10350,8 @@ impl Entities {
     }
 
     // What the entity `id` is saved as by itself.
-    fn saved_alone(self, id: i32) -> Tag {
-        let slot = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else panic("no entity {id}")
+    fn saved_alone(self, id: i32, row: usize) -> Tag {
+        let slot = self.stores[self.source(row)].rows[self.offset[row]] else panic("no entity {id}")
         return match slot.value! {
             Entity.Item(e) => e.saved(),
             Entity.Orb(o) => o.saved(),
@@ -13400,10 +13403,8 @@ impl Entities {
 
     /// Where the entity `id` is, if it's here.
     pub fn place(self, id: i32) -> (f64, f64, f64)? {
-        if not self.at.contains(id) {
-            return none
-        }
-        let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return none
+        let row = self.at.get(id) else return none
+        let e = self.stores[self.source(row)].rows[self.offset[row]] else return none
         return some(place_of(e.value!))
     }
 
@@ -32738,6 +32739,7 @@ impl Entities {
                         other.breed_with(with)
                     },
                     Told.Digest(_) => other.eat_and_digest(f),
+                    Told.Unloved(_) => other.in_love = 0,
                     Told.Lead(l) => {
                         let (_, leader) = l
                         other.leader = some(leader)
@@ -34363,7 +34365,14 @@ impl Entities {
         // golem's as far as 32, for the villagers who want a golem it walks toward,
         // `getPositionTowardsVillagerWhoWantsGolem`'s `inflate(32)` (CAL-1257).
         let follow = a.living.cached_follow_range_val(lf)
-        let own_reach = if a.species == EVOKER and follow < 16.0 { 16.0 } else if a.species == WOLF and follow < 24.0 { 24.0 } else if (a.species == FOX or a.species == IRON_GOLEM) and follow < 32.0 { 32.0 } else { follow }
+        let own_reach = match a.species {
+            EVOKER => follow.max(16.0),
+            WOLF => follow.max(24.0),
+            FOX | IRON_GOLEM => follow.max(32.0),
+            // Even with a shorter follow range, the puff goal checks the full two blocks.
+            PUFFERFISH => follow.max(PUFF_RANGE),
+            _ => follow,
+        }
         // A plugin's mob's as far as its own goals look for what it flees (CAL-3392).
         let reach = if let o = a.plugin { own_reach.max(o.value.flees_within()) } else { own_reach }
         let r = reach + jump
@@ -41473,6 +41482,7 @@ fn told_mob(r: Told) -> i32 {
             of
         },
         Told.Digest(of) => of,
+        Told.Unloved(of) => of,
         Told.Lead(l) => {
             let (of, _) = l
             of

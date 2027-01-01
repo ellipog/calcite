@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `name` | `str` | El ID de la nueva dimensión en el espacio de nombres del plugin. |
-| `settings` | `bytes` | Un compuesto NBT: las cadenas `dimension_type` y `generator` (ID de ajustes de ruido de vanilla), el entero largo `seed`, la cadena opcional `storage` (`anvil` por defecto, o el nombre del `storage_claim` de un plugin) y la cadena opcional `source` (nombre de la plantilla Anvil, solo con `anvil` y si el destino no existe). Desde la API 1.11, la cadena `like` puede nombrar un mundo cargado en lugar de `dimension_type`, `generator` y `seed`. El mundo nuevo se genera entonces como aquel, sin revelar su semilla al plugin. Desde la API 1.184, `source_area`, un array de enteros con la x y la z menores y la x y la z mayores en bloques, copia solo los archivos de región de la plantilla que contienen algún bloque de esa zona. El resto se genera, y los chunks forzados de la plantilla no se copian. Se ignora si el mundo ya existe, igual que `source`. |
+| `settings` | `bytes` | Un compuesto NBT: las cadenas `dimension_type` y `generator` (ID de ajustes de ruido de vanilla), el entero largo `seed`, la cadena opcional `storage` (`anvil` por defecto, o el nombre del `storage_claim` de un plugin) y la cadena opcional `source` (nombre de la plantilla Anvil, solo con `anvil` y si el destino no existe). Desde la API 1.11, la cadena `like` puede nombrar un mundo cargado en lugar de `dimension_type`, `generator` y `seed`. El mundo nuevo se genera entonces como aquel, sin revelar su semilla al plugin. Desde la API 1.186, `source_area`, un array de enteros con la x y la z menores y la x y la z mayores en bloques, copia solo los archivos de región de la plantilla que contienen algún bloque de esa zona. El resto se genera, y los chunks forzados de la plantilla no se copian. Se ignora si el mundo ya existe, igual que `source`. |
 
 Resultado: [`handle:world`](README.md#handles). El mundo pendiente.
 
@@ -965,7 +965,7 @@ Pone en cola la prueba de una feature, como `minecraft:oak`, en cualquier posici
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 615 | 1.184 | region, global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
@@ -986,7 +986,7 @@ Las plantillas de mundo que el dueño del servidor puso en `world-templates`, qu
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 617 | 1.184 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

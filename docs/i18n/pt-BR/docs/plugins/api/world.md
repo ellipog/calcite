@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | O ID da nova dimensão no namespace do plugin. |
-| `settings` | `bytes` | Um composto NBT: strings `dimension_type` e `generator` (ID de configurações de ruído do jogo base), inteiro longo `seed`, string opcional `storage` (`anvil` por padrão, ou o nome da `storage_claim` de um plugin) e string opcional `source` (nome do modelo Anvil, usado somente com `anvil` e se o destino não existir). Desde a API 1.11, a string `like` pode nomear um mundo carregado no lugar de `dimension_type`, `generator` e `seed`. O mundo novo é então gerado como ele, sem revelar a semente ao plugin. A partir da API 1.184, `source_area`, um array de inteiros com o menor x e z e o maior x e z em blocos, copia só os arquivos de região do modelo que têm algum bloco dessa área. O resto é gerado, e os chunks forçados do modelo ficam de fora. É ignorado quando o mundo já existe, assim como `source`. |
+| `settings` | `bytes` | Um composto NBT: strings `dimension_type` e `generator` (ID de configurações de ruído do jogo base), inteiro longo `seed`, string opcional `storage` (`anvil` por padrão, ou o nome da `storage_claim` de um plugin) e string opcional `source` (nome do modelo Anvil, usado somente com `anvil` e se o destino não existir). Desde a API 1.11, a string `like` pode nomear um mundo carregado no lugar de `dimension_type`, `generator` e `seed`. O mundo novo é então gerado como ele, sem revelar a semente ao plugin. A partir da API 1.186, `source_area`, um array de inteiros com o menor x e z e o maior x e z em blocos, copia só os arquivos de região do modelo que têm algum bloco dessa área. O resto é gerado, e os chunks forçados do modelo ficam de fora. É ignorado quando o mundo já existe, assim como `source`. |
 
 Resultado: [`handle:world`](README.md#handles). O mundo pendente.
 
@@ -965,7 +965,7 @@ Coloca na fila o teste de uma feature, como `minecraft:oak`, em qualquer posiç�
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 615 | 1.184 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
@@ -986,7 +986,7 @@ Os modelos de mundo que o dono do servidor colocou em `world-templates`, que `wo
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 617 | 1.184 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

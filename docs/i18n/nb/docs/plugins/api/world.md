@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `name` | `str` | Den nye dimensjonens ID i pluginens navnerom. |
-| `settings` | `bytes` | En NBT-compound med strengene `dimension_type` og `generator` (ID for støyinnstillinger i vanilla), `seed` som long og eventuelt strengene `storage` (standard er `anvil`, ellers navnet fra en plugins `storage_claim`) og `source` (navn på en Anvil-mal, bare brukt med `anvil` og hvis målet ikke finnes). Fra API 1.11 kan strengen `like` navngi en lastet verden i stedet for `dimension_type`, `generator` og `seed`. Den nye verdenen genereres da som den, uten at pluginen får vite seedet. Fra API 1.184 kopierer `source_area`, en int-array med minste x og z og største x og z i blokker, bare de regionfilene i malen som har en blokk i det området. Resten genereres, og malens tvangslastede chunker blir ikke med. Det ignoreres når verdenen allerede finnes, slik `source` blir. |
+| `settings` | `bytes` | En NBT-compound med strengene `dimension_type` og `generator` (ID for støyinnstillinger i vanilla), `seed` som long og eventuelt strengene `storage` (standard er `anvil`, ellers navnet fra en plugins `storage_claim`) og `source` (navn på en Anvil-mal, bare brukt med `anvil` og hvis målet ikke finnes). Fra API 1.11 kan strengen `like` navngi en lastet verden i stedet for `dimension_type`, `generator` og `seed`. Den nye verdenen genereres da som den, uten at pluginen får vite seedet. Fra API 1.186 kopierer `source_area`, en int-array med minste x og z og største x og z i blokker, bare de regionfilene i malen som har en blokk i det området. Resten genereres, og malens tvangslastede chunker blir ikke med. Det ignoreres når verdenen allerede finnes, slik `source` blir. |
 
 Resultat: [`handle:world`](README.md#handles). Verdenen som venter på å bli åpnet.
 
@@ -965,7 +965,7 @@ Setter i kø en prøve av en feature, for eksempel `minecraft:oak`, hvor som hel
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 615 | 1.184 | region, global, server, live | `world_write` | `core` | versjonsuavhengig |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
@@ -986,7 +986,7 @@ Verdensmalene serverens eier har lagt i `world-templates`, som `world_create` ta
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 617 | 1.184 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

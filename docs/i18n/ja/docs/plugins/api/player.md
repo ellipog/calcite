@@ -1699,7 +1699,7 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 616 | 1.184 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 616 | 1.186 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);

@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `name` | `str` | Identyfikator nowego wymiaru w przestrzeni nazw wtyczki. |
-| `settings` | `bytes` | Złożony tag NBT zawierający ciąg znaków `dimension_type`, ciąg znaków `generator` (identyfikator ustawień szumu z podstawowej wersji gry), liczbę typu long `seed`, opcjonalny ciąg znaków `storage` (domyślnie `anvil` lub nazwa podana przez wtyczkę w `storage_claim`) oraz opcjonalny ciąg znaków `source` (nazwa szablonu Anvil, używana tylko z `anvil` i tylko wtedy, gdy świat docelowy jeszcze nie istnieje). Od wersji API 1.11 można w ciągu znaków `like` podać nazwę wczytanego świata zamiast `dimension_type`, `generator` i `seed`. Nowy świat jest wtedy generowany tak samo jak wskazany świat, bez ujawniania wtyczce jego ziarna. Od wersji 1.184 API `source_area`, tablica liczb całkowitych z najmniejszymi x i z oraz największymi x i z w blokach, kopiuje tylko te pliki regionów szablonu, które zawierają blok z tego obszaru. Reszta zostaje wygenerowana, a chunki szablonu ładowane na stałe nie są kopiowane. Podobnie jak `source` jest ignorowane, gdy świat już istnieje. |
+| `settings` | `bytes` | Złożony tag NBT zawierający ciąg znaków `dimension_type`, ciąg znaków `generator` (identyfikator ustawień szumu z podstawowej wersji gry), liczbę typu long `seed`, opcjonalny ciąg znaków `storage` (domyślnie `anvil` lub nazwa podana przez wtyczkę w `storage_claim`) oraz opcjonalny ciąg znaków `source` (nazwa szablonu Anvil, używana tylko z `anvil` i tylko wtedy, gdy świat docelowy jeszcze nie istnieje). Od wersji API 1.11 można w ciągu znaków `like` podać nazwę wczytanego świata zamiast `dimension_type`, `generator` i `seed`. Nowy świat jest wtedy generowany tak samo jak wskazany świat, bez ujawniania wtyczce jego ziarna. Od wersji 1.186 API `source_area`, tablica liczb całkowitych z najmniejszymi x i z oraz największymi x i z w blokach, kopiuje tylko te pliki regionów szablonu, które zawierają blok z tego obszaru. Reszta zostaje wygenerowana, a chunki szablonu ładowane na stałe nie są kopiowane. Podobnie jak `source` jest ignorowane, gdy świat już istnieje. |
 
 Wynik: [`handle:world`](README.md#handles). Świat oczekujący na otwarcie.
 
@@ -965,7 +965,7 @@ Zleca próbę umieszczenia elementu generatora (feature), na przykład `minecraf
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 615 | 1.184 | region, global, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
@@ -986,7 +986,7 @@ Szablony światów, które właściciel serwera umieścił w `world-templates` i
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 617 | 1.184 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

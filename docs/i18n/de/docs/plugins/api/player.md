@@ -1699,7 +1699,7 @@ Sendet einem Online-Spieler anhand seiner UUID eine Systemnachricht oder eine Ze
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 616 | 1.184 | region, global, server, live | keine | `core` | versionsunabhängig |
+| 616 | 1.186 | region, global, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);

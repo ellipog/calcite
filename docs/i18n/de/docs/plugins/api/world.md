@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `name` | `str` | Die ID der neuen Dimension im Namensraum des Plugins. |
-| `settings` | `bytes` | Ein NBT-Compound mit `dimension_type` (String), `generator` (String, ID der Vanilla-Rauscheinstellungen) und `seed` (Long). Optional sind `storage` (String, standardmäßig `anvil` oder der Name einer `storage_claim`-Registrierung eines Plugins) und `source` (String, Name einer Anvil-Vorlage, nur bei `anvil` und noch nicht vorhandenem Ziel). Ab API 1.11 kann der String `like` anstelle von `dimension_type`, `generator` und `seed` eine geladene Welt benennen. Die neue Welt wird dann auf dieselbe Weise generiert, ohne dass das Plugin den Seed der Vorlage erfährt. Ab API 1.184 kopiert `source_area`, ein Int-Array aus dem kleinsten x und z und dem größten x und z in Blöcken, nur die Regionsdateien der Vorlage, die einen Block dieses Bereichs enthalten. Der Rest wird generiert, und dauerhaft geladene Chunks der Vorlage werden nicht übernommen. Wie `source` wird es ignoriert, wenn es die Welt schon gibt. |
+| `settings` | `bytes` | Ein NBT-Compound mit `dimension_type` (String), `generator` (String, ID der Vanilla-Rauscheinstellungen) und `seed` (Long). Optional sind `storage` (String, standardmäßig `anvil` oder der Name einer `storage_claim`-Registrierung eines Plugins) und `source` (String, Name einer Anvil-Vorlage, nur bei `anvil` und noch nicht vorhandenem Ziel). Ab API 1.11 kann der String `like` anstelle von `dimension_type`, `generator` und `seed` eine geladene Welt benennen. Die neue Welt wird dann auf dieselbe Weise generiert, ohne dass das Plugin den Seed der Vorlage erfährt. Ab API 1.186 kopiert `source_area`, ein Int-Array aus dem kleinsten x und z und dem größten x und z in Blöcken, nur die Regionsdateien der Vorlage, die einen Block dieses Bereichs enthalten. Der Rest wird generiert, und dauerhaft geladene Chunks der Vorlage werden nicht übernommen. Wie `source` wird es ignoriert, wenn es die Welt schon gibt. |
 
 Ergebnis: [`handle:world`](README.md#handles). Die Welt mit dem Status pending.
 
@@ -965,7 +965,7 @@ Merkt vor, ein Feature wie `minecraft:oak` an einer beliebigen Position einer We
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 615 | 1.184 | region, global, server, live | `world_write` | `core` | versionsunabhängig |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
@@ -986,7 +986,7 @@ Die Weltvorlagen, die der Serverbetreiber in `world-templates` abgelegt hat und 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 617 | 1.184 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
