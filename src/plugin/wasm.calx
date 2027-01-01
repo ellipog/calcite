@@ -45,7 +45,7 @@ import plugin.thread_clock.{call_clock_ns, call_time_since, leave_out_waits}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
     Api, EXTERN_WORDS, INSTANCE_WORDS, Raw, TRAP_INTERRUPT, TRAP_OUT_OF_FUEL, Trapped, UPDATE_DEADLINE_CONTINUE,
-    Wasmtime, engine_settings, give_back_memory, has_space, null, words,
+    Wasmtime, engine_settings, give_back_memory, has_space, null, prepare_compile_memory, words,
 }
 import plugin.wasm_sidecar.{SidecarError, WASMTIME_VERSION, library_name, locate, startup_library}
 import plugin.wasm_v1.{IMPORT_MODULE, WASM_F64, WASM_I32, WASM_I64, valkinds, wasm_exports, wasm_import}
@@ -316,6 +316,10 @@ struct StoreState {
     late_step: u32 = 0
     late_memory: List<u64> = []
     late_again_ns: u64 = 0
+    // Cached exported `memory` extern handle for this store; avoids caller_export_get + heap alloc per host call.
+    memory_known: bool = false
+    memory_found: bool = false
+    memory_ext: List<u64> = []
     watch: Shared<LoadWatch>? = none
     folder_clock: u64 = 0
     // What it held of waits on the real clock as the call began.
@@ -393,12 +397,13 @@ impl Registrations {
     }
 }
 
-// A plugin's linear memory, as `dispatch` reaches it: the caller's exported `memory`, found again
-// on every access since the plugin can grow it.
+// A plugin's linear memory, as `dispatch` reaches it: points to the cached `wasmtime_extern_t`
+// union in `StoreState.memory_ext` (valid for the duration of the import call). Base and size are
+// queried through Wasmtime on every access since the plugin can grow linear memory.
 struct WasmMemory {
     api: Api
     ctx: Raw
-    ext: List<u64>
+    ext_union: Raw
     found: bool
 }
 
@@ -410,7 +415,7 @@ impl Memory for WasmMemory {
         if not self.fits(ptr, len) {
             return none
         }
-        return some(unsafe { self.api.memory_read(self.ctx, self.ext, usize.wrap(ptr), usize.wrap(len)) })
+        return some(unsafe { self.api.memory_read_at(self.ctx, self.ext_union, usize.wrap(ptr), usize.wrap(len)) })
     }
 
     fn fits(self, ptr: u64, len: u64) -> bool {
@@ -420,7 +425,7 @@ impl Memory for WasmMemory {
         if not self.found {
             return false
         }
-        let size = unsafe { self.api.memory_size(self.ctx, self.ext) }
+        let size = unsafe { self.api.memory_size_at(self.ctx, self.ext_union) }
         return ptr <= size and len <= size - ptr
     }
 
@@ -428,7 +433,7 @@ impl Memory for WasmMemory {
         if not self.fits(ptr, u64(data.len())) {
             return false
         }
-        unsafe { self.api.memory_write(self.ctx, self.ext, usize.wrap(ptr), data) }
+        unsafe { self.api.memory_write_at(self.ctx, self.ext_union, usize.wrap(ptr), data) }
         return true
     }
 }
@@ -469,7 +474,7 @@ fn answered(call: mut ImportCall) -> i32 {
     }
     if call.id == FN_INVOCATION_OUTPUT and call.capture_output { return handoff_out(mut call) }
     if call.id == FN_INVOCATION_INPUT and call.handoff_in != none { return handoff_in(mut call) }
-    return dispatch(mut call.host, mut call.mem, call.id, call.ctx, call.args.copy())
+    return dispatch(mut call.host, mut call.mem, call.id, call.ctx, call.args)
 }
 
 // Whether `call` may run now, by the same checks `dispatch` makes.
@@ -629,34 +634,49 @@ unsafe fn run_import_callback(env: *u8, caller: *u8, raw: *u8) -> *u8 {
             return null().p
         }
     }
-    var args = List<u64>()
-    for k in 0..e.params {
-        let at = usize(k) * 16
-        args.push(unsafe { if ((e.wide >> u64(k)) & 1) == 1 { raw.add(at).cast<u64>().read() } else { u64(raw.add(at).cast<u32>().read()) } })
-    }
     let at_caller = unsafe { Raw { p: caller } }
     let ctx = unsafe { api.context_of_caller(at_caller) }
-    var ext = words(EXTERN_WORDS)
-    let found = unsafe { api.caller_memory(at_caller, mut ext) }
-    var mem = WasmMemory { api: api, ctx: ctx, ext: ext, found: found }
     var state = unsafe { api.get_data(ctx).p.cast<StoreState>().to_box() }
     if e.hook == HOOK_REGISTRATION {
-        let result = state.value.registrations.access(u32.wrap(args[0]), u32.wrap(args[1]), i64.wrap(args[2]))
+        let a0 = unsafe { if (e.wide & 1) == 1 { raw.cast<u64>().read() } else { u64(raw.cast<u32>().read()) } }
+        let a1 = unsafe { if ((e.wide >> 1) & 1) == 1 { raw.add(16).cast<u64>().read() } else { u64(raw.add(16).cast<u32>().read()) } }
+        let a2 = unsafe { if ((e.wide >> 2) & 1) == 1 { raw.add(32).cast<u64>().read() } else { u64(raw.add(32).cast<u32>().read()) } }
+        let result = state.value.registrations.access(u32.wrap(a0), u32.wrap(a1), i64.wrap(a2))
         unsafe {
             raw.cast<i64>().write(result)
             api.set_data(ctx, Raw { p: state.into_ptr().cast<u8>() })
             return null().p
         }
     }
+    if not state.value.memory_known {
+        var ext = words(EXTERN_WORDS)
+        state.value.memory_found = unsafe { api.caller_memory(at_caller, mut ext) }
+        state.value.memory_ext = ext
+        state.value.memory_known = true
+    }
+    let ext_union = if state.value.memory_found { unsafe { Raw { p: state.value.memory_ext.as_mut_ptr().add(1).cast<u8>() } } } else { null() }
+    var mem = WasmMemory { api: api, ctx: ctx, ext_union: ext_union, found: state.value.memory_found }
     if e.hook != HOOK_ABI {
+        var args = List<u64>()
+        for k in 0..e.params {
+            let at = usize(k) * 16
+            args.push(unsafe { if ((e.wide >> u64(k)) & 1) == 1 { raw.add(at).cast<u64>().read() } else { u64(raw.add(at).cast<u32>().read()) } })
+        }
         run_hook(e.hook, mut state.value, mut mem, args)
         unsafe {
             api.set_data(ctx, Raw { p: state.into_ptr().cast<u8>() })
             return null().p
         }
     }
-    let token = CtxToken { raw: args[0] }
-    let rest: List<u64> = args[1..]
+    let token = CtxToken { raw: unsafe { if (e.wide & 1) == 1 { raw.cast<u64>().read() } else { u64(raw.cast<u32>().read()) } } }
+    var rest = List<u64>()
+    if e.params > 1 {
+        rest.reserve(usize(e.params - 1))
+        for k in 1..e.params {
+            let at = usize(k) * 16
+            rest.push(unsafe { if ((e.wide >> u64(k)) & 1) == 1 { raw.add(at).cast<u64>().read() } else { u64(raw.add(at).cast<u32>().read()) } })
+        }
+    }
     let lent = state.value.host.take()
     if lent == none {
         unsafe {
@@ -698,13 +718,10 @@ unsafe fn run_import_callback(env: *u8, caller: *u8, raw: *u8) -> *u8 {
     match isolate_owned(call, run_import) {
         ok(done) => {
             set_clock(written, 0)
-            if e.id == FN_LATE_MARK and done.status == STATUS_OK {
-                var held = words(EXTERN_WORDS)
-                if unsafe { api.caller_memory(at_caller, mut held) } {
-                    state.value.late_at = args[1]
-                    state.value.late_step = u32.wrap(args[2])
-                    state.value.late_memory = held
-                }
+            if e.id == FN_LATE_MARK and done.status == STATUS_OK and state.value.memory_found {
+                state.value.late_at = done.args[0]
+                state.value.late_step = u32.wrap(done.args[1])
+                state.value.late_memory = state.value.memory_ext.copy()
             }
             if e.id == FN_TERRAIN_NEXT and done.status >= STATUS_OK and counts_fuel { state.value.fuel_at_chunk = unsafe { api.fuel_left(ctx) } }
             if e.id == FN_TERRAIN_MAKE and done.status == STATUS_OK {
@@ -774,7 +791,8 @@ fn late_room(api: Api, ctx: Raw, state: mut StoreState, room: u64, end: u64, now
     if room_left != 0 { return room_left }
     if now >= state.late_again_ns {
         state.late_again_ns = now + grace.max(1000000)
-        var mem = WasmMemory { api: api, ctx: ctx, ext: state.late_memory.copy(), found: true }
+        let ext_union = unsafe { Raw { p: state.late_memory.as_mut_ptr().add(1).cast<u8>() } }
+        var mem = WasmMemory { api: api, ctx: ctx, ext_union: ext_union, found: true }
         if let b = mem.read(state.late_at, 4) {
             let marked = (u32(b[0]) | (u32(b[1]) << 8) | (u32(b[2]) << 16) | (u32(b[3]) << 24)).wrapping_add(state.late_step)
             _ = mem.write(state.late_at, [u8.wrap(marked), u8.wrap(marked >> 8), u8.wrap(marked >> 16), u8.wrap(marked >> 24)])
@@ -1144,13 +1162,14 @@ fn expose_stack_pointer(bytes: List<u8>) -> (List<u8>?, String?) {
         } else if sec_id == 10 {
             // Code section: require an LLVM-style downward stack prologue
             // (`global.get 0; i32.const N; i32.sub`, N > 0) for unnamed global 0.
-            var p = payload_start
-            let body_count = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
-            for _ in 0..body_count {
-                let body_size = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
-                if p > sec_end or usize(body_size) > sec_end - p { return (none, none) }
-                let body_end = p + usize(body_size)
-                if not has_stack_prologue {
+            // Skip scanning function bodies when global 0 is already exported or cannot be a stack pointer.
+            if not exported_as_stack and existing_export == none and has_mutable_i32_global0 and global0_looks_like_stack {
+                var p = payload_start
+                let body_count = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                for _ in 0..body_count {
+                    let body_size = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                    if p > sec_end or usize(body_size) > sec_end - p { return (none, none) }
+                    let body_end = p + usize(body_size)
                     var bp = p
                     let decl_count = read_u32_leb(bytes, mut bp, body_end) else return (none, none)
                     for _ in 0..decl_count {
@@ -1176,10 +1195,10 @@ fn expose_stack_pointer(bytes: List<u8>) -> (List<u8>?, String?) {
                         }
                         i += 1
                     }
+                    p = body_end
+                    if has_stack_prologue { break }
                 }
-                p = body_end
             }
-            if p != sec_end { return (none, none) }
         }
 
         pos = sec_end
@@ -1271,14 +1290,23 @@ impl WasmCompiler {
             if let m = self.kept_module(k, engine, name) { return (m, name) }
         }
         if let plugin = whose { plugin.begins(bytes.len()) }
+        if self.gives_back and bytes.len() >= self.kept_from {
+            unsafe { prepare_compile_memory() }
+        }
         var made = try unsafe { self.api.compile(engine, bytes) }
         if let k = kept {
             if self.keeps {
-                if let ok(code) = unsafe { self.api.serialize(made) } { k.keep(name.copy(), code) }
-                // From its file it takes hardly any memory (D2994).
-                if let m = self.kept_module(k, engine, name) {
-                    unsafe { self.api.delete_module(made) }
-                    made = m
+                // Return Cranelift's freed temporary buffers before allocating the serialized code.
+                if self.gives_back { _ = unsafe { give_back_memory() } }
+                if let ok(some(path)) = unsafe { self.api.serialize_to_kept(made, k, name.copy()) } {
+                    // From its file it takes hardly any memory (D2994).
+                    if let ok(m) = unsafe { self.api.load_file(engine, path) } {
+                        unsafe { self.api.delete_module(made) }
+                        made = m
+                    } else if let m = self.kept_module(k, engine, name) {
+                        unsafe { self.api.delete_module(made) }
+                        made = m
+                    }
                 }
             }
         }

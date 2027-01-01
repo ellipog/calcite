@@ -8,7 +8,7 @@
 module plugin.wasm_capi
 
 import plugin.capabilities.{WASM_STACK}
-import plugin.kept_code.{LibraryStamp}
+import plugin.kept_code.{KeptCode, LibraryStamp}
 import std.c.{CLibrary}
 import std.env.{os}
 import std.text.utf8
@@ -73,6 +73,21 @@ pub unsafe fn has_space() -> bool {
         if at.addr() == usize.wrap(-1) { return false }
         _ = give.to_fn<extern "C" fn(*u8, usize) -> i32>()(at, usize.wrap(PLENTY))
         return true
+    }
+}
+
+/// Tunes glibc before compiling a large module so Cranelift's large temporary buffers go through
+/// mmap and return to the system on free instead of raising the dynamic mmap threshold to 32 MiB.
+pub unsafe fn prepare_compile_memory() {
+    if os() != "linux" { return }
+    unsafe {
+        let ok(libc) = CLibrary.open("libc.so.6") else return
+        let opt = libc.symbol("mallopt")
+        if opt.is_null() { return }
+        let f = opt.to_fn<extern "C" fn(i32, i32) -> i32>()
+        // M_MMAP_THRESHOLD (-3) and M_TRIM_THRESHOLD (-1) at 64 KiB.
+        _ = f(-3, 65536)
+        _ = f(-1, 65536)
     }
 }
 
@@ -533,6 +548,23 @@ impl Api {
         }
     }
 
+    /// Streams `module_ptr`'s serialized code directly into `kept` under `name`, avoiding a second full
+    /// in-memory copy of the compiled ELF. Gives the saved file's path, or none if it couldn't be written.
+    pub unsafe fn serialize_to_kept(self, module_ptr: Raw, kept: KeptCode, name: String) -> String? ! String {
+        var vec = words(2)
+        unsafe {
+            let e = Raw { p: (self.module_serialize)(module_ptr.p, vec.as_mut_ptr().cast<u8>()) }
+            if not e.is_null() {
+                fail self.take_error(e)
+            }
+            let ptr = vec.as_mut_ptr().cast<*const u8>().add(1).read()
+            let len = usize.wrap(vec[0])
+            let path = kept.keep_raw(name, ptr, len)
+            (self.byte_vec_delete)(vec.as_mut_ptr().cast<u8>())
+            return path
+        }
+    }
+
     /// The module `serialize` made `bytes` of, or Wasmtime's words where another version of it did, an engine
     /// set up another way or a processor with something this one lacks. Wasmtime runs what's in there as it is,
     /// so `bytes` have to be just what `serialize` gave.
@@ -808,10 +840,23 @@ impl Api {
         return unsafe { u64((self.memory_data_size)(ctx.p, ext.as_ptr().add(1).cast<u8>())) }
     }
 
+    /// The bytes the memory whose union is at `ext_union` has now.
+    pub unsafe fn memory_size_at(self, ctx: Raw, ext_union: Raw) -> u64 {
+        return unsafe { u64((self.memory_data_size)(ctx.p, ext_union.p)) }
+    }
+
     /// A copy of the `len` bytes at `at` in the memory in `ext`, which the caller has checked fit.
     pub unsafe fn memory_read(self, ctx: Raw, ext: List<u64>, at: usize, len: usize) -> List<u8> {
         unsafe {
             let base = (self.memory_data)(ctx.p, ext.as_ptr().add(1).cast<u8>())
+            return copy_out(base.add(at), len)
+        }
+    }
+
+    /// A copy of the `len` bytes at `at` in the memory whose union is at `ext_union`, which the caller has checked fit.
+    pub unsafe fn memory_read_at(self, ctx: Raw, ext_union: Raw, at: usize, len: usize) -> List<u8> {
+        unsafe {
+            let base = (self.memory_data)(ctx.p, ext_union.p)
             return copy_out(base.add(at), len)
         }
     }
@@ -823,6 +868,17 @@ impl Api {
                 return
             }
             let base = (self.memory_data)(ctx.p, ext.as_ptr().add(1).cast<u8>())
+            _ = memcpy(base.add(at), data.as_ptr(), data.len())
+        }
+    }
+
+    /// Writes `data` at `at` in the memory whose union is at `ext_union`, which the caller has checked it fits.
+    pub unsafe fn memory_write_at(self, ctx: Raw, ext_union: Raw, at: usize, data: List<u8>) {
+        unsafe {
+            if data.is_empty() {
+                return
+            }
+            let base = (self.memory_data)(ctx.p, ext_union.p)
             _ = memcpy(base.add(at), data.as_ptr(), data.len())
         }
     }

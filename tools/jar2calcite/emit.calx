@@ -2155,6 +2155,12 @@ impl Writer {
             return
         }
         let (some_of, other) = self.p.choices(v)
+        var gen_arms: usize = 0
+        for (t, _) in some_of {
+            if is_generated(t) { gen_arms += 1 }
+        }
+        if is_generated(other) { gen_arms += 1 }
+        let hoist = gen_arms >= 2
         var kinds: List<Kind> = [Kind.R]
         var names: List<String> = ["_o"]
         for (i, p) in sig.params.enumerate() {
@@ -2163,20 +2169,30 @@ impl Writer {
         }
         self.out.push_str(comment("{call.owner}.{call.name}{call.desc}, on any class"))
         self.header("call_{v}_{plain(call.name)}", kinds, names, sig.result)
+        let match_head = if hoist {
+            var fn_params = String("mut Vm")
+            for k in kinds {
+                fn_params.push_str(", {calx_type(k)}")
+            }
+            let fn_gives = if sig.result == "V" { String() } else { " -> {calx_type(kind_of(sig.result))}" }
+            "let _f: fn({fn_params}){fn_gives} ! Thrown = match "
+        } else {
+            String("match ")
+        }
         // Its class is looked up once: few objects are of one made as the plugin runs, and calls are many.
         if self.can_be_dynamic(v) {
             self.line("let _own = try _vm.class_of(_o)")
             self.extra = 0
             try self.dynamic_call(v, sig, names)
             if self.p.reflected.extended.is_empty() {
-                self.line("match _own \{")
+                self.line("{match_head}_own \{")
             } else {
                 self.modules.insert("written", true)
                 self.line("let _class = if _vm.is_made(_own) \{ try written.class_behind(_vm, _o) \} else \{ _own \}")
-                self.line("match _class \{")
+                self.line("{match_head}_class \{")
             }
         } else {
-            self.line("match try _vm.class_of(_o) \{")
+            self.line("{match_head}try _vm.class_of(_o) \{")
         }
         self.indent = "        "
         var inside = names.copy()
@@ -2187,21 +2203,59 @@ impl Writer {
                 // The same call again, on the object it's around.
                 self.line("{pattern} => \{")
                 self.line("    let _in = try _vm.get_r(_o, {at})")
-                self.line("    {if sig.result == "V" { "" } else { "return " }}try call_{v}_{plain(call.name)}({with_vm(inside)})")
+                if sig.result == "V" {
+                    self.line("    try call_{v}_{plain(call.name)}({with_vm(inside)})")
+                    if hoist { self.line("    return") }
+                } else {
+                    self.line("    return try call_{v}_{plain(call.name)}({with_vm(inside)})")
+                }
                 self.line("\},")
                 continue
             }
+            if hoist and is_generated(t) {
+                let fn_name = self.target_fn_name(t)
+                self.line("{pattern} => {fn_name},")
+                continue
+            }
             let c = self.target_call(t, sig, names, "")
-            self.arm(pattern, c, sig.result, is_generated(t))
+            self.arm(pattern, c, sig.result, is_generated(t), hoist)
         }
-        let rest = self.target_call(other, sig, names, "{call.owner}.{call.name}{call.desc}")
-        self.arm("_", rest, sig.result, is_generated(other))
+        if hoist and is_generated(other) {
+            let fn_name = self.target_fn_name(other)
+            self.line("_ => {fn_name},")
+        } else {
+            let rest = self.target_call(other, sig, names, "{call.owner}.{call.name}{call.desc}")
+            self.arm("_", rest, sig.result, is_generated(other), hoist)
+        }
         self.indent = "    "
         self.line("\}")
+        if hoist {
+            self.line("let _deep = (try _vm.deeper({CALLED_BACK})) - {CALLED_BACK}")
+            self.line("match _f({with_vm(names)}) \{")
+            self.line(if sig.result == "V" { "    ok => _vm.back(_deep)," } else { "    ok(_v) => \{" })
+            if sig.result != "V" {
+                self.line("        _vm.back(_deep)")
+                self.line("        return _v")
+                self.line("    \},")
+            }
+            self.line("    err(_e) => \{")
+            self.line("        _vm.back(_deep)")
+            self.line("        fail _e")
+            self.line("    \},")
+            self.line("\}")
+        }
         self.out.push_str("\}\n")
     }
 
-    fn arm(mut self, pattern: String, c: Call, result: String, generated: bool) {
+    fn target_fn_name(self, t: Target) -> String {
+        return match t {
+            Function(i) => self.p.functions[i].name.copy(),
+            Lambda(k) => "lambda_{k}",
+            _ => String(),
+        }
+    }
+
+    fn arm(mut self, pattern: String, c: Call, result: String, generated: bool, diverge: bool = false) {
         if generated {
             // This is how the library calls the plugin, so it counts what the library has of the stack
             // too. The library may catch what the plugin throws, and call it again.
@@ -2225,7 +2279,15 @@ impl Writer {
         let head = if c.fails { "try " } else { "" }
         if result == "V" {
             let nothing_there = is_absent(c)
-            self.line("{pattern} => {if nothing_there { "_ = " } else { "" }}{head}{c.text},")
+            let stmt = "{if nothing_there { "_ = " } else { "" }}{head}{c.text}"
+            if diverge {
+                self.line("{pattern} => \{")
+                self.line("    {stmt}")
+                self.line("    return")
+                self.line("\},")
+            } else {
+                self.line("{pattern} => {stmt},")
+            }
         } else if c.wrap.is_empty() {
             self.line("{pattern} => return {head}{c.text},")
         } else {
@@ -2613,7 +2675,30 @@ impl Writer {
         if all.is_empty() {
             return
         }
-        self.out.push_str("\n// Sets up a class that something uses by its number\nfn set_up_class(_vm: mut Vm, _class: i32) -> bool ! Thrown \{\n    _vm.touch()\n    match _class \{\n")
+        var with_setup: List<i32> = []
+        var without_setup: List<i32> = []
+        for id in all {
+            if self.p.has_setup(id) {
+                with_setup.push(id)
+            } else {
+                without_setup.push(id)
+            }
+        }
+        self.out.push_str("\n// Sets up a class that something uses by its number\nfn set_up_class(_vm: mut Vm, _class: i32) -> bool ! Thrown \{\n    _vm.touch()\n")
+        if with_setup.len() >= 2 {
+            self.out.push_str("    let _f: fn(mut Vm) ! Thrown = match _class \{\n")
+            for id in with_setup {
+                self.need_ready(id)
+                self.line("    {id} => ready_{id},")
+            }
+            if not without_setup.is_empty() {
+                let empty_pat = without_setup.map(|i| "{i}").join(" | ")
+                self.line("    {empty_pat} => return true,")
+            }
+            self.out.push_str("        _ => return false,\n    \}\n    try _f(mut _vm)\n    return true\n\}\n")
+            return
+        }
+        self.out.push_str("    match _class \{\n")
         for id in all {
             if self.p.has_setup(id) {
                 self.need_ready(id)

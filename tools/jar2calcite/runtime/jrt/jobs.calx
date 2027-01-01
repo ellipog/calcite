@@ -324,13 +324,18 @@ pub fn take_interrupt(vm: mut Vm) -> bool {
 
 // Whether a thread is in the middle of a job, waiting in it or not.
 fn is_busy(vm: mut Vm, thread: Ref) -> bool {
-    if thread == NULL {
-        let q = queue(mut vm)
-        if vm.peek_i(q, IS_AT_IT) == 0 {
-            return true
+    let q = queue(mut vm)
+    if thread == NULL and vm.peek_i(q, IS_AT_IT) == 0 {
+        return true
+    }
+    if let Items(xs) = vm.objects[q.page()].value[q.slot()].data {
+        for j in xs.list {
+            if vm.peek_i(j, STATE) == RUNS and vm.peek_r(j, ON) == thread {
+                return true
+            }
         }
     }
-    return jobs(mut vm).any(|j| vm.peek_i(j, STATE) == RUNS and vm.peek_r(j, ON) == thread)
+    return false
 }
 
 // What a job that has stopped waits for.
@@ -431,15 +436,54 @@ pub fn has_more(vm: mut Vm) -> bool {
     }
     vm.waits.gave = false
     vm.waits.has_more = false
+    let q = queue(mut vm)
     let now = vm.now_nanos()
+    var any_running = false
+    var stopped_candidates: List<(Ref, bool)> = []
+    var ready_waiting = false
+    var waiting_candidates: List<Ref> = []
+    if let Items(xs) = vm.objects[q.page()].value[q.slot()].data {
+        if xs.list.is_empty() {
+            return false
+        }
+        for job in xs.list {
+            let st = vm.peek_i(job, STATE)
+            if st == RUNS {
+                any_running = true
+            }
+            if not is_for_between(vm, job) {
+                continue
+            }
+            let is_due = vm.peek_l(job, DUE) <= now
+            if vm.stopped.contains(job.id) {
+                stopped_candidates.push((job, is_due))
+            } else if is_due and st == WAITS {
+                waiting_candidates.push(job)
+            }
+        }
+    }
+    if not any_running and not waiting_candidates.is_empty() {
+        ready_waiting = true
+    }
+    if ready_waiting {
+        return true
+    }
     let was = vm.waits.is_awaited
     vm.waits.is_awaited = true
     var has = false
-    for job in jobs(mut vm) {
-        let is_due = vm.peek_l(job, DUE) <= now
-        if is_for_between(vm, job) and can_run(mut vm, job, is_due, true) {
+    for (job, is_due) in stopped_candidates {
+        if can_run(mut vm, job, is_due, true) {
             has = true
             break
+        }
+    }
+    if not has {
+        for job in waiting_candidates {
+            let on = vm.peek_r(job, ON)
+            if not is_busy(mut vm, on) {
+                has = true
+                break
+            }
         }
     }
     vm.waits.is_awaited = was
@@ -471,26 +515,52 @@ fn run_queue(vm: mut Vm, is_between: bool) {
         let at_first = vm.waits.rounds != round
         round = vm.waits.rounds
         var due: List<(i64, i64, i64, Ref)> = []
-        for job in jobs(mut vm) {
-            if is_between and not is_for_between(vm, job) {
-                continue
+        var any_running = false
+        var check_stopped: List<(Ref, bool)> = []
+        var check_waiting: List<(Ref, bool)> = []
+        let now_ns = vm.now_nanos()
+        if let Items(xs) = vm.objects[q.page()].value[q.slot()].data {
+            if xs.list.is_empty() {
+                break
             }
-            let by_tick = vm.peek_i(job, IN_TICKS) == 1
-            let too_new = if vm.peek_r(job, ON) == NULL { first_new } else { vm.waits.newest }
-            let is_new = not by_tick and vm.peek_l(job, TURN) >= too_new
-            let is_due = not is_new and vm.peek_l(job, DUE) <= (if by_tick { tick } else { vm.now_nanos() })
+            for job in xs.list {
+                let st = vm.peek_i(job, STATE)
+                if st == RUNS {
+                    any_running = true
+                }
+                if is_between and not is_for_between(vm, job) {
+                    continue
+                }
+                let by_tick = vm.peek_i(job, IN_TICKS) == 1
+                let too_new = if vm.peek_r(job, ON) == NULL { first_new } else { vm.waits.newest }
+                let is_new = not by_tick and vm.peek_l(job, TURN) >= too_new
+                let is_due = not is_new and vm.peek_l(job, DUE) <= (if by_tick { tick } else { now_ns })
+                if vm.stopped.contains(job.id) {
+                    check_stopped.push((job, is_due))
+                } else if is_due and st == WAITS {
+                    check_waiting.push((job, by_tick))
+                }
+            }
+        }
+        for (job, is_due) in check_stopped {
             if can_run(mut vm, job, is_due, at_first) {
                 if let s = vm.stopped.find(job.id) {
                     due.push((0, 0, s.turn, job))
-                } else {
-                    due.push((if by_tick { 1 } else { 2 }, vm.peek_l(job, DUE), vm.peek_l(job, TURN), job))
                 }
+            }
+        }
+        for (job, by_tick) in check_waiting {
+            let on = vm.peek_r(job, ON)
+            if not any_running or not is_busy(mut vm, on) {
+                due.push((if by_tick { 1 } else { 2 }, vm.peek_l(job, DUE), vm.peek_l(job, TURN), job))
             }
         }
         if due.is_empty() {
             break
         }
-        due.sort_by_key(|d| (d.0, d.1, d.2))
+        if due.len() > 1 {
+            due.sort_by_key(|d| (d.0, d.1, d.2))
+        }
         for d in due {
             // An earlier one can have cancelled it, taken what it waited for or be on its thread.
             if vm.waits.left > 0 and can_run(mut vm, d.3, true, at_first) {
