@@ -411,6 +411,76 @@ fn run_silent_zero_player_then_enter(v: Vanilla, rsa: RsaKey, compact_on: bool) 
     return (pkts, peak_compact)
 }
 
+fn first_add_entity_y(pkts: List<(i32, List<u8>)>) -> f64? {
+    let add_pid = ClientboundAddEntity.id(State.Play)
+    for (pid, body) in pkts {
+        if pid != add_pid {
+            continue
+        }
+        var r = Reader.new(body.copy())
+        let ok(_) = r.varint() else continue
+        let ok(_) = r.i64() else continue
+        let ok(_) = r.i64() else continue
+        let ok(_) = r.varint() else continue
+        let ok(_) = r.f64() else continue
+        if let ok(y) = r.f64() {
+            return some(y)
+        }
+    }
+    return none
+}
+
+fn run_silent_zero_player_spawn_then_enter(v: Vanilla, rsa: RsaKey, compact_on: bool) -> (List<(i32, List<u8>)>, usize) {
+    let tag = if compact_on { "on" } else { "off" }
+    let (made, c) = one_player(v, rsa, "cal-2515-silent-spawn-{tag}", String("Traveler"), true)
+    var rig = made
+    rig.server.compact_falling_online_enabled = compact_on
+    rig.server.seed_entities(251507)
+    rig.console(String("gamerule spawn_mobs false"))
+    rig.console(String("gamemode creative Traveler"))
+    rig.console(String("forceload add 0 0"))
+    rig.console(String("tp Traveler 0.5 63 -6.5 0 0"))
+    rig.accept_pending(c)
+    rig.tick_n(3)
+
+    // Move Traveler to the Nether BEFORE spawning sand in the Overworld so the Overworld
+    // creates the falling block with 0 players present (CAL-4121).
+    _ = answer_fast(mut rig, String("execute in minecraft:the_nether run tp Traveler 0.5 64 0.5"))
+    rig.accept_pending(c)
+    rig.send(c, chunks_received())
+    rig.tick_n(2)
+
+    _ = answer_fast(mut rig, String("execute in minecraft:overworld run setblock 0 200 0 minecraft:sand"))
+    var peak_compact: usize = 0usize
+    for _ in 0..38 {
+        rig.tick()
+        let live = rig.server.compact_falling_live(0usize)
+        if live > peak_compact {
+            peak_compact = live
+        }
+    }
+
+    // Re-enter Overworld mid-fall (past the tick-20 sync, before tick-40 sync) and record all wire packets.
+    rig.clients[c].play_bytes = some([])
+    _ = answer_fast(mut rig, String("execute in minecraft:overworld run tp Traveler 0.5 63 -6.5"))
+    rig.accept_pending(c)
+    rig.send(c, chunks_received())
+    for step in 0..120 {
+        if step == 1 or step == 3 {
+            rig.send(c, chunks_received())
+        }
+        rig.tick()
+        let live = rig.server.compact_falling_live(0usize)
+        if live > peak_compact {
+            peak_compact = live
+        }
+    }
+    let pkts = rig.clients[c].play_bytes.copy()!
+    assert(rig.server.compact_falling_live(0usize) == 0usize, "silent-spawn ({tag}): compact falling leaked")
+    stopped(mut rig)
+    return (pkts, peak_compact)
+}
+
 pub fn main() {
     let v = load_vanilla_data()
     let rsa = RsaKey.generate(1024)
@@ -491,5 +561,17 @@ pub fn main() {
     assert(sil_adds >= 4usize, "expected >=4 AddEntity after re-entering Overworld mid-fall, got {sil_adds}")
     assert(sil_rems >= 4usize, "expected >=4 RemoveEntities after landing, got {sil_rems}")
     println("ok silent_zero_player_then_enter ({sil_on.len()} wire packets identical, peak compact={sil_peak}, adds={sil_adds}, rems={sil_rems})")
+
+    let (ss_on, ss_peak) = run_silent_zero_player_spawn_then_enter(v, rsa, true)
+    let (ss_off, ss_off_peak) = run_silent_zero_player_spawn_then_enter(v, rsa, false)
+    assert(ss_peak >= 1usize, "expected >=1 compact falling block in silent-spawn test, got {ss_peak}")
+    assert(ss_off_peak == 0usize, "expected 0 compact falling blocks when disabled")
+    check_packets_equal("silent_zero_player_spawn_then_enter", ss_on, ss_off)
+    let add_y = first_add_entity_y(ss_off) ?? panic("expected AddEntity in silent-spawn test")
+    assert(add_y > 185.0, "expected AddEntity y from tick-20 tracked base (>185), got {add_y}")
+    let ss_syncs = count_pid(ss_off, ClientboundEntityPositionSync.id(State.Play))
+    let ss_moves = count_pid(ss_off, ClientboundMoveEntityPos.id(State.Play))
+    assert(ss_syncs >= 1usize and ss_moves == 0usize, "expected EntityPositionSync (not MoveEntityPos) after mid-fall join, got syncs={ss_syncs} moves={ss_moves}")
+    println("ok silent_zero_player_spawn_then_enter ({ss_on.len()} wire packets identical, add_y={add_y}, syncs={ss_syncs})")
     println("ok")
 }

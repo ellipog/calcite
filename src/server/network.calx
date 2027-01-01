@@ -9694,7 +9694,6 @@ struct LevelEntities {
     tracked_gen: u64 = 1
     tracked_snap_gen: u64 = 0
     tracked_snap: List<(i32, bool)> = List<(i32, bool)>()
-    deferred_falling: bool = false
     has_tracked_falling: bool = false
     see_state: Box<TrackSeeState>? = none
     recording_adds: bool = false
@@ -9827,24 +9826,6 @@ impl LevelEntities {
         let built = regions.value.followers(k, now, mut self.list)
         self.regions = some(regions)
         return built
-    }
-
-    fn materialize_deferred_falling(mut self) {
-        if not self.deferred_falling {
-            return
-        }
-        let added = self.list.materialize_falling_trackers(mut self.trackers, mut self.tracked)
-        if not added.is_empty() {
-            self.tracked_gen += 1
-            self.has_tracked_falling = true
-            self.list.sec_moved_all = true
-            if self.recording_adds {
-                for aid in added {
-                    self.recorded_adds.push((aid, false))
-                }
-            }
-        }
-        self.deferred_falling = false
     }
 
     fn track_add(mut self, id: i32, player: bool) {
@@ -23206,7 +23187,7 @@ impl Network {
                 }
             }
         }
-        self.ensure_falling_materialized(d, false)
+        self.ensure_falling_materialized(d)
         var es_bx = self.take_entities_box(d)
         if let es = mut es_bx.value {
             for k in es.list.take_journal_moved() {
@@ -28186,7 +28167,7 @@ impl Network {
         }
         let dim_inactive_empty = d > 0 and self.levels[d].empty_time >= EMPTY_TICKS and not self.levels[d].dm.tickets.keeps_dimension_active() and self.levels[d].dm.entity_ticking_chunk_count() == 0 and dim_empty_entities and not dim_has_players
         if dim_has_players and not self.can_compact_falling_online(d) {
-            self.ensure_falling_materialized(d, true)
+            self.ensure_falling_materialized(d)
         }
         var dim_has_mobs = false
         if d < self.entities.len() {
@@ -30808,7 +30789,7 @@ impl Network {
             }
             if has_cf_sec {
                 if not self.can_compact_falling_online(d) {
-                    self.ensure_falling_materialized(d, true)
+                    self.ensure_falling_materialized(d)
                 } else {
                     self.update_compact_falling_sec_changed(d)
                 }
@@ -31101,7 +31082,7 @@ impl Network {
             }
             if has_cf {
                 if not self.can_compact_falling_online(d) {
-                    self.ensure_falling_materialized(d, true)
+                    self.ensure_falling_materialized(d)
                 } else {
                     for (_, slot) in moved_slots {
                         var con_box = self.connections[slot].take() else continue
@@ -31125,7 +31106,7 @@ impl Network {
         if let cx_eb_17546 = self.entities[d] {
             let es_ref = cx_eb_17546.value else panic("empty es")
             has_cf_peek = es_ref.list.has_compact_falling()
-            if es_ref.tracked.is_empty() and not es_ref.deferred_falling and not has_cf_peek {
+            if es_ref.tracked.is_empty() and not has_cf_peek {
                 return
             }
         }
@@ -31196,9 +31177,6 @@ impl Network {
                     } else {
                         self.materialize_compact_falling(d, mut es)
                     }
-                }
-                if es.deferred_falling {
-                    es.materialize_deferred_falling()
                 }
                 if es.tracked_snap_gen != es.tracked_gen {
                     es.tracked_snap.clear()
@@ -45858,7 +45836,7 @@ impl Network {
     }
 
     fn custom_overlaps(mut self, d: usize, id: i32, caller: (u32, u64, u32), entity: u64, world: u64) {
-        self.ensure_falling_materialized(d, false)
+        self.ensure_falling_materialized(d)
         let b = self.entities[d]!.value!.list.bearing(id) else return
         let area = b.box
         let frame = self.callback_frame()
@@ -70826,14 +70804,10 @@ impl Network {
                         if let cf = cf_promoted {
                             let tag = self.falling_block_tag_with(codecs, cf.state)
                             let p = FallingBlock.from_compact(cf.id, cf.seed, cf.bx, cf.bz, cf.y, cf.yo, cf.vy, cf.fall, cf.state, cf.start_x, cf.start_y, cf.start_z, cf.time, cf.tick_count, cf.entered, tag, cf.tr_dirty)
-                            if cf.viewers != 0u64 or cf.tr_tick > 0 or cf.tr_tp_delay > 0 or cf.tr_sec_changed or not cf.tr_dirty {
-                                let tr = self.tracker_from_compact(cf, p.data.pack_non_default())
-                                fast_es.track_add(cf.id, false)
-                                fast_es.trackers.insert(cf.id, tr)
-                                fast_es.has_tracked_falling = true
-                            } else {
-                                fast_es.deferred_falling = true
-                            }
+                            let tr = self.tracker_from_compact(cf, p.data.pack_non_default())
+                            fast_es.track_add(cf.id, false)
+                            fast_es.trackers.insert(cf.id, tr)
+                            fast_es.has_tracked_falling = true
                             if cf_expired {
                                 fast_es.list.add_falling_promoted(p, cf.arrival_seq, true, cf.bx, i32.saturate(cf.y.floor()), cf.bz)
                                 pending_ticking = some(cf.id)
@@ -96509,7 +96483,7 @@ impl Network {
                 if con.conn.slot() < 64usize and self.can_compact_falling_online(d) {
                     self.update_compact_falling_for_player(d, mut con)
                 } else {
-                    self.ensure_falling_materialized(d, true)
+                    self.ensure_falling_materialized(d)
                 }
             }
             var can_fast = false
@@ -101202,29 +101176,22 @@ impl Network {
         return tr
     }
 
-    fn ensure_falling_materialized(mut self, d: usize, with_trackers: bool) {
+    fn ensure_falling_materialized(mut self, d: usize) {
         if d >= self.entities.len() {
             return
         }
         var need_compact = false
-        var need_deferred = false
         if let cx_eb = self.entities[d] {
             if let es = cx_eb.value {
                 need_compact = es.list.has_compact_falling()
-                need_deferred = with_trackers and (es.deferred_falling or need_compact)
             }
         }
-        if not need_compact and not need_deferred {
+        if not need_compact {
             return
         }
         var es_bx = self.take_entities_box(d)
         if let es = mut es_bx.value {
-            if need_compact {
-                self.materialize_compact_falling(d, mut es)
-            }
-            if with_trackers and es.deferred_falling {
-                es.materialize_deferred_falling()
-            }
+            self.materialize_compact_falling(d, mut es)
         }
         self.put_entities_box_inner(d, es_bx, false)
     }
@@ -101244,21 +101211,15 @@ impl Network {
         var pre_ids = List<(u64, i32)>()
         var mid_ids = List<(u64, i32)>()
         var post_ids = List<(u64, i32)>()
-        var any_deferred = false
         var idx: usize = 0usize
         for cf in cfs {
             if cf.alive {
                 let tag = self.falling_block_tag(cf.state) ?? Shared(Tag.End)
                 let p = FallingBlock.from_compact(cf.id, cf.seed, cf.bx, cf.bz, cf.y, cf.yo, cf.vy, cf.fall, cf.state, cf.start_x, cf.start_y, cf.start_z, cf.time, cf.tick_count, cf.entered, tag, cf.tr_dirty)
-                let need_tr = cf.viewers != 0u64 or cf.tr_tick > 0 or cf.tr_tp_delay > 0 or cf.tr_sec_changed or not cf.tr_dirty
-                if need_tr {
-                    let tr = self.tracker_from_compact(cf, p.data.pack_non_default())
-                    es.track_add(cf.id, false)
-                    es.trackers.insert(cf.id, tr)
-                    es.has_tracked_falling = true
-                } else {
-                    any_deferred = true
-                }
+                let tr = self.tracker_from_compact(cf, p.data.pack_non_default())
+                es.track_add(cf.id, false)
+                es.trackers.insert(cf.id, tr)
+                es.has_tracked_falling = true
                 es.list.add_falling_no_tick_list(p, cf.arrival_seq)
                 if idx < old_cursor {
                     pre_ids.push((cf.entered, cf.id))
@@ -101271,9 +101232,6 @@ impl Network {
             idx += 1usize
         }
         es.list.splice_materialized_tick_list(pre_ids, mid_ids, post_ids)
-        if any_deferred {
-            es.deferred_falling = true
-        }
     }
 
     fn materialize_compact_falling_with(mut self, codecs: ItemCodecs, es: mut LevelEntities) {
@@ -101291,21 +101249,15 @@ impl Network {
         var pre_ids = List<(u64, i32)>()
         var mid_ids = List<(u64, i32)>()
         var post_ids = List<(u64, i32)>()
-        var any_deferred = false
         var idx: usize = 0usize
         for cf in cfs {
             if cf.alive {
                 let tag = self.falling_block_tag_with(codecs, cf.state)
                 let p = FallingBlock.from_compact(cf.id, cf.seed, cf.bx, cf.bz, cf.y, cf.yo, cf.vy, cf.fall, cf.state, cf.start_x, cf.start_y, cf.start_z, cf.time, cf.tick_count, cf.entered, tag, cf.tr_dirty)
-                let need_tr = cf.viewers != 0u64 or cf.tr_tick > 0 or cf.tr_tp_delay > 0 or cf.tr_sec_changed or not cf.tr_dirty
-                if need_tr {
-                    let tr = self.tracker_from_compact(cf, p.data.pack_non_default())
-                    es.track_add(cf.id, false)
-                    es.trackers.insert(cf.id, tr)
-                    es.has_tracked_falling = true
-                } else {
-                    any_deferred = true
-                }
+                let tr = self.tracker_from_compact(cf, p.data.pack_non_default())
+                es.track_add(cf.id, false)
+                es.trackers.insert(cf.id, tr)
+                es.has_tracked_falling = true
                 es.list.add_falling_no_tick_list(p, cf.arrival_seq)
                 if idx < old_cursor {
                     pre_ids.push((cf.entered, cf.id))
@@ -101318,9 +101270,6 @@ impl Network {
             idx += 1usize
         }
         es.list.splice_materialized_tick_list(pre_ids, mid_ids, post_ids)
-        if any_deferred {
-            es.deferred_falling = true
-        }
     }
 
     fn put_entities(mut self, d: usize, es: own LevelEntities) {
@@ -107114,23 +107063,17 @@ impl Network {
         var falling = p
         falling.body.entered = self.entries
         let id = falling.body.id
-        if not check_players {
-            es.deferred_falling = true
-            if falling.data.lazy_falling {
-                falling.data.clear_dirty()
-            }
-            es.list.add_falling_fast(falling)
-            return
-        }
         var tr = Tracker.of_falling(falling.body, falling.data.pack_non_default())
-        for slot in self.level_slots(d) {
-            var viewer = self.take_tracking_viewer(slot) else continue
-            if let con = mut viewer.value {
-                if except != some(con.player.entity_id) {
-                    self.falling_seen(mut tr, falling, mut con)
+        if check_players {
+            for slot in self.level_slots(d) {
+                var viewer = self.take_tracking_viewer(slot) else continue
+                if let con = mut viewer.value {
+                    if except != some(con.player.entity_id) {
+                        self.falling_seen(mut tr, falling, mut con)
+                    }
                 }
+                self.put_tracking_viewer(slot, viewer)
             }
-            self.put_tracking_viewer(slot, viewer)
         }
         es.track_add(id, false)
         es.trackers.insert(id, tr)
@@ -204833,7 +204776,7 @@ impl Network {
             }
         }
         if what & ~LIVE_ENTITIES_PLAYERS == 0 { return STATUS_OK }
-        if what & LIVE_ENTITIES_OTHERS != 0 { self.ensure_falling_materialized(d, true) }
+        if what & LIVE_ENTITIES_OTHERS != 0 { self.ensure_falling_materialized(d) }
         var ids = List<i32>()
         if let held = self.entities[d] {
             if let es = held.value {
