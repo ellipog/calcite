@@ -2080,7 +2080,7 @@ En spelare ska just göra en byteshandel med en bybo eller en kringresande handl
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 130 | 1.184 | region | ja | `core` |
+| 130 | 1.182 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2100,7 +2100,7 @@ En spelare ska just ta resultatet från en stenskärare, en vävstol eller ett k
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 131 | 1.184 | region | ja | `core` |
+| 131 | 1.182 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

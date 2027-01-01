@@ -2080,7 +2080,7 @@ Un jugador está a punto de completar un intercambio con un aldeano o un vendedo
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 130 | 1.184 | region | sí | `core` |
+| 130 | 1.182 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2100,7 +2100,7 @@ Un jugador está a punto de recoger el resultado de un cortapiedras, un telar o 
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 131 | 1.184 | region | sí | `core` |
+| 131 | 1.182 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

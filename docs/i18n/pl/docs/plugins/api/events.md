@@ -2080,7 +2080,7 @@ Gracz zaraz dokona wymiany z osadnikiem lub wędrownym handlarzem. Zdarzenie zac
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 130 | 1.184 | region | tak | `core` |
+| 130 | 1.182 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2100,7 +2100,7 @@ Gracz zaraz odbierze wynik z przecinarki do kamienia, krosna lub stołu kartogra
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 131 | 1.184 | region | tak | `core` |
+| 131 | 1.182 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

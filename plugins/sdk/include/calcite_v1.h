@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 184u
-#define CALCITE_V1_ABI_VERSION 0x100b8u
-#define CALCITE_V1_FN_COUNT 613u
+#define CALCITE_V1_ABI_MINOR 182u
+#define CALCITE_V1_ABI_VERSION 0x100b6u
+#define CALCITE_V1_FN_COUNT 614u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -405,6 +405,7 @@ extern "C" {
 #define CALCITE_V1_TRANSLATE_FLAG_NOTIFY_ACCEPTED 4u
 #define CALCITE_V1_TRANSLATE_FLAG_LEGACY_LOGIN 8u
 #define CALCITE_V1_TRANSLATE_FLAG_RESUME 16u
+#define CALCITE_V1_TRANSLATE_FLAG_BATCH_FRAMES 32u
 #define CALCITE_V1_EVENT_FLAG_CANCELLABLE 1u
 #define CALCITE_V1_EVENT_FLAG_WRITABLE 2u
 #define CALCITE_V1_EVENT_FLAG_CANCELLED 4u
@@ -3066,6 +3067,7 @@ typedef struct CalciteHostV1 {
     int32_t (*id_translation_key)(void* host, uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_set_biome_remap)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
     int32_t (*world_clear_biome_remap)(void* host, uint64_t ctx, uint64_t world);
+    int32_t (*frame_next)(void* host, uint64_t ctx, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -6166,6 +6168,17 @@ CALCITE_V1_IMPORT("world_set_biome_remap") int32_t calcite_v1_world_set_biome_re
  * stays. (ID 612)
  */
 CALCITE_V1_IMPORT("world_clear_biome_remap") int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+/* Goes on to the next packet waiting for the translator in the same `frame` call. Calcite keeps
+ * the play packets it sends a client claimed with `batch_frames` and hands them over together, at
+ * the latest as the tick ends, so one call can answer many of them. What the call did for the
+ * packet before stays that packet's answer. From then on `packet_read`, `packet_replace`,
+ * `packet_cancel`, `frame_replace` and `frame_emit` are for the next one, which has the whole 8
+ * MiB change limit again. Gives 0 when there's none left to take in this call: what still waits
+ * comes in a call of its own. The status is the length of the packet's body. The SDK's
+ * `connection_frames` calls it by itself. Returns `wrong_phase` outside a serverbound or
+ * clientbound `frame` call. (ID 613)
+ */
+CALCITE_V1_IMPORT("frame_next") int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

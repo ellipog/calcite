@@ -2080,7 +2080,7 @@ A player is about to take a trade from a villager or wandering trader. It fires 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 130 | 1.184 | region | yes | `core` |
+| 130 | 1.182 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2100,7 +2100,7 @@ A player is about to take the result of a stonecutter, loom or cartography table
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 131 | 1.184 | region | yes | `core` |
+| 131 | 1.182 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

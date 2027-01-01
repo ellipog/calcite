@@ -2080,7 +2080,7 @@ Um jogador está prestes a fazer uma troca com um aldeão ou vendedor ambulante.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 130 | 1.184 | region | sim | `core` |
+| 130 | 1.182 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -2100,7 +2100,7 @@ Um jogador está prestes a retirar o resultado de um cortador de pedras, tear ou
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 131 | 1.184 | region | sim | `core` |
+| 131 | 1.182 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

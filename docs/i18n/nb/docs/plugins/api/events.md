@@ -2080,7 +2080,7 @@ En spiller er i ferd med å gjøre en byttehandel med en landsbyboer eller en om
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 130 | 1.184 | region | ja | `core` |
+| 130 | 1.182 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2100,7 +2100,7 @@ En spiller er i ferd med å ta resultatet fra en steinkutter, en vevstol eller e
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 131 | 1.184 | region | ja | `core` |
+| 131 | 1.182 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |

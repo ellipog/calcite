@@ -2080,7 +2080,7 @@ Ein Spieler schließt gleich einen Handel mit einem Dorfbewohner oder fahrenden 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 130 | 1.184 | region | ja | `core` |
+| 130 | 1.182 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2100,7 +2100,7 @@ Ein Spieler entnimmt gleich das Ergebnis einer Steinsäge, eines Webstuhls oder 
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 131 | 1.184 | region | ja | `core` |
+| 131 | 1.182 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
