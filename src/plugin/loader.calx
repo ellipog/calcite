@@ -53,8 +53,8 @@ import plugin.async_io.{Completion, IoTape, MemoryTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
-import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PLUGIN_BROADCAST, EVENT_TAB_COMPLETE}
-import plugin.service_host.{Broadcast, Departures, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot}
+import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_ADMISSION, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_INITIAL_SPAWN, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PLUGIN_BROADCAST, EVENT_TAB_COMPLETE}
+import plugin.service_host.{ArrivingPlayer, Broadcast, Departures, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot}
 import plugin.services.{Delivery, Finder, Firing, Follows, MAX_BEHIND, MAX_BEHIND_BYTES, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
 import plugin.stats.{FAULT_BUDGET, FAULT_NONE, FAULT_OTHER, PluginRow, PluginStats, PluginTick, SLOT_BY_KIND, SLOT_CALLBACK, SLOT_COMMAND, SLOT_LOAD, SLOT_MOB_ACT, SLOT_MOB_SENSE, SLOT_PERMISSIONS, SLOT_POST_LISTEN, SLOT_SERVICE, SLOT_UNLOAD, SLOT_WORLDGEN, slot_of}
@@ -2406,21 +2406,38 @@ impl ProviderFrame {
                 if handle == info.world { subject.dimension = name.copy() }
             }
         }
+        let input = permission_input(player, node)
+        var services = unsafe { services_at(b.services) }
+        if let a = services.value.arriving {
+            if a.player == player {
+                subject.mode = a.mode
+                subject.location = a.location
+                subject.dimension = a.dimension.copy()
+            }
+        }
+        let token = services.value.begin(p.manifest.id, SCOPE_REGION, some(b.region), false, input, some(b.region_player))
+        unsafe { _ = services.into_ptr() }
+        // Join and placement listeners still run late in the tick. Their provider
+        // needs the same opportunity to answer, within its own tick budget.
+        let joining = if let call = b.event {
+            match call.event {
+                EVENT_PLAYER_INITIAL_SPAWN | EVENT_PLAYER_ADMISSION | EVENT_PLAYER_JOIN | EVENT_HOT_RESTART_ADOPT => true,
+                _ => false,
+            }
+        } else { false }
         b.subject = some(subject)
         b.whole = false
         b.event = none
         b.menu_owner = none
         b.menu_serial = 0
         b.plugin = b.permissions!
-        let input = permission_input(player, node)
-        var services = unsafe { services_at(b.services) }
-        let token = services.value.begin(p.manifest.id, SCOPE_REGION, some(b.region), false, input, some(b.region_player))
-        unsafe { _ = services.into_ptr() }
         b.service_ctx = token.raw
         let claim = AbiHandle.make(HANDLE_PROVIDER, b.plugin, 1)
         var runtimes = List<dyn Runtime>()
         let taped = call_begin(b.clocks, mut p.guard)
+        let cutoff = if joining { p.guard.swap_tick_cutoff(0) } else { 0u64 }
         let out = invoke(mut p, mut runtimes, b, "permissions.check", SLOT_PERMISSIONS, Entry.Call, SCOPE_REGION, false, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input)
+        if joining { _ = p.guard.swap_tick_cutoff(cutoff) }
         call_end(b.clocks, taped, p.guard)
         var resumed = unsafe { services_at(b.services) }
         let success = out.fault == none and out.status != none and out.code() >= 0
@@ -7708,7 +7725,7 @@ impl PluginHost {
         if let s = mut self.services { s.value.facts = some(Shared(facts)) }
     }
 
-    pub fn arriving_permissions(mut self, subject: (u64, Uuid, i32)?) {
+    pub fn arriving_permissions(mut self, subject: own ArrivingPlayer?) {
         if let s = mut self.services { s.value.arriving = subject }
     }
 

@@ -87,7 +87,7 @@ import plugin.bundle.{Artifact}
 import plugin.block_info.{BlockBook}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
-import plugin.service_host.{Departures, NetworkServer, OwnWorld, ServerFacts, Snapshot as PluginSnapshot}
+import plugin.service_host.{ArrivingPlayer, Departures, NetworkServer, OwnWorld, ServerFacts, Snapshot as PluginSnapshot}
 import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.db_copy.{CopyAsk, CopyEnd}
@@ -42733,6 +42733,15 @@ impl Network {
         self.prepare_place(mut con)
     }
 
+    fn joining_mode(self, data: JavaHashMap<String, Tag>?) -> GameType {
+        if not self.world.settings.force_game_mode {
+            if let d = data {
+                if let mode = saved_game_type(d, "playerGameType") { return mode }
+            }
+        }
+        return self.world.settings.game_type
+    }
+
     // The configuration task holds the connection outside the online directory. Only
     // permission checks may resolve its player handle during this call.
     fn joining_event(mut self, con: mut Connection, event: u32) -> bool {
@@ -42745,7 +42754,8 @@ impl Network {
         fields.insert(String("uuid"), Tag.Str(id.to_string()))
         fields.insert(String("name"), Tag.Str(name))
         fields.insert(String("first_join"), Tag.Byte(if first { 1i8 } else { 0i8 }))
-        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(con.prepare.dim))))
+        let world = self.plugin_world_handle(con.prepare.dim)
+        fields.insert(String("world"), Tag.Long(i64.wrap(world)))
         fields.insert(String("at"), Tag.List([Tag.Double(con.prepare.x), Tag.Double(con.prepare.y), Tag.Double(con.prepare.z)]))
         var reason = Component.literal(login_refused(self.locale))
         fields.insert(String("reason"), reason.to_nbt())
@@ -42753,8 +42763,13 @@ impl Network {
         let slots = self.by_joining()
         let regional = self.whole_world()
         let view = self.barrier_view(slots, regional)
-        let level = self.access.level(id)
-        if let d = mut self.driver.value { d.host.arriving_permissions(some((player, id, level))) }
+        let arriving = ArrivingPlayer {
+            player: player, id: id, level: self.access.level(id),
+            mode: u32.wrap(self.joining_mode(con.prepare.data).id()),
+            location: PluginLocation { world: world, x: con.prepare.x, y: con.prepare.y, z: con.prepare.z, yaw: con.prepare.y_rot, pitch: con.prepare.x_rot },
+            dimension: self.world.dims[con.prepare.dim].id.to_string(),
+        }
+        if let d = mut self.driver.value { d.host.arriving_permissions(some(arriving)) }
         let outcome = self.barrier_event(event, frame, view)
         if let d = mut self.driver.value { d.host.arriving_permissions(none) }
         if outcome.cancelled or outcome.unanswered() {
@@ -54880,7 +54895,7 @@ impl Network {
         // `calculateGameModeForNewPlayer` picks the mode: the default where `force-gamemode` is on
         // or they have none (D239).
         var kept = Abilities()
-        var saved_mode: GameType? = none
+        let mode = self.joining_mode(saved_data)
         var previous: GameType? = none
         var selected = 0
         var inventory = Inventory.empty()
@@ -54893,7 +54908,6 @@ impl Network {
         let reads_items = self.items_ready()
         if let d = saved_data {
             kept = saved_abilities(d)
-            saved_mode = saved_game_type(d, "playerGameType")
             previous = saved_game_type(d, "previousPlayerGameType")
             selected = saved_slot(d)
             if reads_items {
@@ -54914,10 +54928,6 @@ impl Network {
         let effects = PlayerEffects.read(saved_data.copy(), kinds)
         if not kinds.is_empty() {
             for e in effects.list { kinds[usize.wrap(e.id)].own_on(mut attributes, e.now.amplifier) }
-        }
-        var mode = saved_mode ?? self.world.settings.game_type
-        if self.world.settings.force_game_mode {
-            mode = self.world.settings.game_type
         }
         kept.update(mode)
         self.joins += 1
@@ -55254,8 +55264,8 @@ impl Network {
         self.send(mut con, update, State.Play)
         let level = con.player.level
         self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(24 + level) }, State.Play)
-        // The connection is still out of its slot. Load its records before the first
-        // permission vote, leaving player_join for after placement as usual.
+        // Placement votes could read saved records without starting a session.
+        // Publish the session for the command tree before player_join as usual.
         if self.has_plugin_services() and self.driver.value!.host.bindings.permissions != none {
             var view = self.plugin_snapshot()
             // Successful adoptions stay out of their slots until all joins finish.
