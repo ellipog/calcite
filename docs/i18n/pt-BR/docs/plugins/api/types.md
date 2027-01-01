@@ -1333,6 +1333,21 @@ Como um estado de bloco ficaria em uma posição, nos bits de `block_check`. Tes
 | `survives` | 1 | Ele pode ficar ali, como uma tocha em cima de pedra. Haver outra coisa no lugar não conta. |
 | `suffocates` | 2 | Quem estiver com a cabeça dentro sufoca. Uma caixa de shulker precisa estar fechada. |
 
+### ConversionCause
+
+Por que uma criatura vira outra em `entity_convert`. Versões futuras podem acrescentar mais.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `drowning` | 0 | Um zumbi, zumbi-múmia ou `frostbite` ficou tempo demais debaixo d'água. |
+| `freezing` | 1 | Um esqueleto, zumbi, zumbi-múmia ou afogado ficou tempo demais na neve fofa. |
+| `curing` | 2 | A cura de um aldeão zumbi terminou. |
+| `infection` | 3 | Um zumbi matou um aldeão. |
+| `lightning` | 4 | Um raio atingiu um porco ou um aldeão. |
+| `zombification` | 5 | Um piglin, piglin bárbaro ou hoglin ficou tempo demais fora do Nether. |
+| `growth` | 6 | Um girino cresceu. |
+| `shearing` | 7 | Uma coguvaca foi tosquiada. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

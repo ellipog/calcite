@@ -2113,3 +2113,63 @@ Um jogador está prestes a retirar o resultado de um cortador de pedras, tear ou
 | `batch` | `i32` | não | Número da retirada neste clique, começando em um. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
 | `button` | `i32` | não | O botão do mouse ou a tecla da barra de acesso rápido. |
+
+## entity_tame
+
+Uma criatura está prestes a ter um jogador como dono, porque ele a alimentou ou porque o cavalo que ele monta cede. O evento é disparado antes que qualquer coisa disso aconteça, e nunca por uma tentativa que falha. Cancelar transforma isso em uma tentativa falha: a comida é gasta, e o cavalo montado derruba o jogador. Nenhum campo pode ser alterado. Ao alimentar, nada acontece e a comida fica se um manipulador remover ou mover a criatura, mudar o equipamento dela, ou mudar o item na mão, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Com um cavalo montado, mover o jogador ou o cavalo, remover o cavalo ou mudar o equipamento dele conta como cancelar. Não o disparam uma raposa ou jaguatirica que passa a confiar em um jogador, filhotes que já nascem domesticados, comandos nem o que os plugins fazem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que seria o dono. |
+
+## entity_breed
+
+Duas criaturas estão prestes a ter um filhote. O evento é disparado antes de o filhote existir e de qualquer um dos pais mudar, também para aldeões que encontraram uma cama livre e para tartarugas, sapos e farejadores, que põem ovos. Ao cancelar, não há filhote, ovo, experiência nem progresso. Os animais saem do modo de acasalamento e podem ser alimentados de novo na hora. Os aldeões agem como se não tivessem encontrado uma cama, e a comida que gastaram não volta. Remover ou mover um dos pais, ou mudar o equipamento dele, conta como cancelar. Nenhum campo pode ser alterado. Depois vem `entity_spawn` com o motivo `breeding` para o filhote. Se só esse for cancelado, os pais ficam como se tivessem tido o filhote. Não o disparam um ovo gerador usado em uma criatura, ovos que chocam, nem um allay ou shulker que se duplica.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O pai ou a mãe de quem é a vez. |
+| `partner` | [`handle:entity`](README.md#handles) | não | O outro dos pais. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que alimentou `entity` ou, se não houver, o que alimentou `partner`. Ausente se nenhum dos dois estiver online, e para aldeões. Opcional. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | não | O tipo de entidade do filhote, ou do que sai dos ovos. |
+| `egg` | `bool` | não | Se em vez disso eles põem ovos. |
+
+## entity_shear
+
+Uma tesoura está prestes a tirar algo de uma criatura: lã, cogumelos, uma abóbora, a flor de um golem de cobre, o bloco de um cubo de enxofre, ou uma sela, um tapete, um arreio ou uma armadura de lobo. O evento é disparado para jogadores e para ejetores, antes de qualquer coisa cair e de a tesoura se gastar. Ao cancelar, a criatura e a tesoura ficam como estavam, e o ejetor faz o clique de quando falha. Nenhum campo pode ser alterado. O mesmo acontece se um manipulador remover ou mover a criatura, mudar o equipamento dela, ou mudar o item na mão, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Com uma coguvaca, `entity_convert` vem em seguida, antes de qualquer coisa cair. Não o disparam uma guia cortada, uma colmeia nem o que os plugins fazem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador com a tesoura. Opcional. |
+| `pos` | `block_pos` | não | O ejetor, no mundo da criatura. Opcional. |
+| `tool` | `item` | não | A tesoura. |
+| `equipment` | `item` | não | O que a criatura veste ou segura e perderia. Ausente para lã, cogumelos e uma abóbora. Opcional. |
+
+## entity_convert
+
+Uma criatura está prestes a virar outro tipo. Nada da nova existe ainda. Ao cancelar, ela fica como está, e uma espera que acabou recomeça por inteiro, então só se pergunta de novo sobre um zumbi na água depois dela. Um aldeão zumbi precisa ser curado outra vez, e um girino volta a crescer do começo. Um aldeão morto por um zumbi morre como por qualquer outro golpe, o raio fere um porco ou aldeão como fere os outros, e a coguvaca não é tosquiada. Remover ou mover a criatura, ou mudar o equipamento dela, conta como cancelar. Nenhum campo pode ser alterado. Depois vem `entity_spawn` com o motivo `conversion` para a nova criatura. Não o disparam slimes que se dividem, um golem de cobre que vira estátua, criaturas em um chunk que é carregado nem o que os plugins fazem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura como é agora. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | não | O tipo de entidade que ela vira. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | não | O motivo. Versões futuras podem acrescentar mais. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que tosquia uma coguvaca. Ausente nos outros casos. Opcional. |

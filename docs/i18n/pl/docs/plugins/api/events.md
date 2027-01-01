@@ -2113,3 +2113,63 @@ Gracz zaraz odbierze wynik z przecinarki do kamienia, krosna lub stołu kartogra
 | `batch` | `i32` | nie | Numer odbioru w ramach tego kliknięcia, liczony od jednego. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
 | `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
+
+## entity_tame
+
+Gracz zaraz zostanie właścicielem stworzenia, bo je nakarmił albo bo dosiadany przez niego koń ulega. Zdarzenie zachodzi, zanim cokolwiek z tego się stanie, i nigdy przy nieudanej próbie. Anulowanie zmienia to w nieudaną próbę: jedzenie jest zużyte, a dosiadany koń zrzuca gracza. Żadnego pola nie można zmienić. Przy karmieniu nic się nie dzieje, a jedzenie zostaje, jeśli procedura obsługi usunie lub przeniesie stworzenie, zmieni jego wyposażenie albo zmieni trzymany przedmiot, wybrane pole paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Przy dosiadanym koniu za anulowanie uznaje się przeniesienie gracza lub konia, usunięcie konia lub zmianę jego wyposażenia. Zdarzenia nie wywołuje lis ani ocelot, który zaczyna ufać graczowi, młode urodzone jako oswojone, polecenia ani działania wtyczek.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Stworzenie. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który zostałby właścicielem. |
+
+## entity_breed
+
+Dwa stworzenia zaraz będą mieć młode. Zdarzenie zachodzi, zanim młode istnieje i zanim zmieni się którykolwiek z rodziców, także u osadników, którzy znaleźli wolne łóżko, oraz u żółwi, żab i niuchaczy, które składają jaja. Po anulowaniu nie ma młodego, jaja, doświadczenia ani postępu. Zwierzęta nie są już gotowe do rozrodu i można je od razu znów nakarmić. Osadnicy zachowują się tak, jakby nie znaleźli łóżka, a zjedzone jedzenie nie wraca. Usunięcie lub przeniesienie któregoś z rodziców albo zmiana jego wyposażenia liczy się jako anulowanie. Żadnego pola nie można zmienić. Potem dla młodego zachodzi `entity_spawn` z powodem `breeding`. Jeśli anulować tylko je, rodzice są w takim stanie, jakby mieli młode. Zdarzenia nie wywołuje jajo przyzywające użyte na stworzeniu, wykluwanie się jaj ani powielający się allay lub shulker.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Rodzic, którego tura właśnie trwa. |
+| `partner` | [`handle:entity`](README.md#handles) | nie | Drugi rodzic. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który nakarmił `entity`, a w przeciwnym razie ten, który nakarmił `partner`. Brak, gdy żaden z nich nie jest online, oraz u osadników. Opcjonalne. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nie | Typ bytu młodego albo tego, co wykluje się z jaj. |
+| `egg` | `bool` | nie | Czy zamiast tego składają jaja. |
+
+## entity_shear
+
+Nożyce zaraz zdejmą coś ze stworzenia: wełnę, grzyby, dynię, kwiat miedzianego golema, blok z kostki siarki albo siodło, dywan, uprząż lub zbroję wilka. Zdarzenie zachodzi dla gracza i dla dozownika, zanim cokolwiek wypadnie i zanim nożyce się zużyją. Po anulowaniu stworzenie i nożyce pozostają bez zmian, a dozownik klika tak jak przy niepowodzeniu. Żadnego pola nie można zmienić. To samo dzieje się, jeśli procedura obsługi usunie lub przeniesie stworzenie, zmieni jego wyposażenie albo zmieni trzymany przedmiot, wybrane pole paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Przy grzybowej krowie następnie zachodzi `entity_convert`, zanim cokolwiek wypadnie. Zdarzenia nie wywołuje przecięcie smyczy, ul ani działania wtyczek.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Stworzenie. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz z nożycami. Opcjonalne. |
+| `pos` | `block_pos` | nie | Dozownik w świecie stworzenia. Opcjonalne. |
+| `tool` | `item` | nie | Nożyce. |
+| `equipment` | `item` | nie | To, co stworzenie nosi lub trzyma i co by spadło. Brak przy wełnie, grzybach i dyni. Opcjonalne. |
+
+## entity_convert
+
+Stworzenie zaraz zmieni się w inny rodzaj. Z nowego stworzenia nic jeszcze nie istnieje. Po anulowaniu pozostaje, jakie jest, a odliczanie, które dobiegło końca, zaczyna się w całości od nowa, więc o zombie w wodzie wtyczki są pytane ponownie dopiero po nim. Osadnika zombie trzeba wyleczyć od nowa, a kijanka rośnie od początku. Osadnik zabity przez zombie umiera jak od każdego innego ciosu, piorun rani świnię lub osadnika tak jak inne stworzenia, a grzybowa krowa nie zostaje ostrzyżona. Usunięcie lub przeniesienie stworzenia albo zmiana jego wyposażenia liczy się jako anulowanie. Żadnego pola nie można zmienić. Potem dla nowego stworzenia zachodzi `entity_spawn` z powodem `conversion`. Zdarzenia nie wywołują dzielące się szlamy, miedziany golem zmieniający się w posąg, stworzenia we wczytywanym chunku ani działania wtyczek.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Stworzenie w obecnej postaci. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nie | Typ bytu, w który się zmienia. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nie | Przyczyna. Późniejsze wersje mogą dodać kolejne. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który strzyże grzybową krowę. W pozostałych przypadkach brak. Opcjonalne. |
