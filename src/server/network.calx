@@ -14508,6 +14508,11 @@ pub struct Network {
     // How many NBT components the text being resolved has resolved, `resolvedComponentCount`,
     // from none at each resolution's start (CAL-874).
     resolved_nbt: i32 = 0
+    // The players in play as maps see them, `see_carriers`, what each slot's was made of, and the
+    // tick they're of: what the item tags say of them is asked again each tick.
+    map_seen: Carriers = Carriers()
+    map_seen_of: List<MapSeen?> = List<MapSeen?>()
+    map_seen_tick: i32 = 0
     // The weapon of a mob's attack or a shot on a mob, `getWeaponItem`, while `shoot_mob` deals it,
     // whose armor effectiveness it works out for the mob's ward (CAL-675).
     armor_weapon: Tag? = none
@@ -109396,7 +109401,7 @@ impl Network {
             return
         }
         // Everyone in play as the map sees them, once for all it's ticked by.
-        let players = self.map_carriers(none)
+        let players = self.map_carriers()
         var settled = false
         for slot in slots {
             var con = self.take_conn(slot) else continue
@@ -122409,6 +122414,7 @@ impl Network {
             return
         }
         let d = con.player.dim
+        var me: Carrier? = none
         while mask != 0u64 {
             let i = usize.wrap(mask.trailing_zeros())
             mask &= mask - 1u64
@@ -122417,7 +122423,7 @@ impl Network {
             }
             if is_filled_map(con.player.inventory.items[i]) {
                 let stack = con.player.inventory.items[i].copy()
-                self.map_carried(con, stack, i32.wrap(i) == con.player.selected)
+                self.map_carried(con, stack, i32.wrap(i) == con.player.selected, mut me)
                 continue
             }
             if stack_is_item(con.player.inventory.items[i], "minecraft:compass") {
@@ -122438,6 +122444,7 @@ impl Network {
             return
         }
         let d = con.player.dim
+        var me: Carrier? = none
         while mask != 0u32 {
             let k = usize.wrap(mask.trailing_zeros())
             mask &= mask - 1u32
@@ -122446,7 +122453,7 @@ impl Network {
             }
             if is_filled_map(con.player.inventory.equipment[k]) {
                 let stack = con.player.inventory.equipment[k].copy()
-                self.map_carried(con, stack, k <= 1)
+                self.map_carried(con, stack, k <= 1, mut me)
                 continue
             }
             if stack_is_item(con.player.inventory.equipment[k], "minecraft:compass") {
@@ -122460,7 +122467,9 @@ impl Network {
     // `MapItem.inventoryTick` of the stack `stack` the player `con` carries (CAL-167): where it's
     // a filled map whose data there is, read the first time it's asked for, `tickCarriedBy`; and
     // where it's in a hand, `hand`, and isn't locked, `update`, which draws what's about them.
-    fn map_carried(mut self, con: Connection, stack: Tag?, hand: bool) {
+    // `seen` is the player as maps see them, worked out with the others, `see_carriers`, for the
+    // first of the maps they carry, as nobody moves till the rest have ticked.
+    fn map_carried(mut self, con: Connection, stack: Tag?, hand: bool, seen: mut Carrier?) {
         if not is_filled_map(stack.copy()) {
             return
         }
@@ -122469,11 +122478,14 @@ impl Network {
         self.ready_map(id)
         var data = self.world.maps.lend(id) else return
         self.marks_follow(mut data)
-        let me = self.map_carrier(con)
-        let players = self.map_carriers(some(data.carried_by()))
+        if seen == none {
+            seen = some(self.map_carrier(con))
+            self.see_carriers()
+        }
+        let me = seen!.copy()
         let d = con.player.dim
         let time = self.levels[d].time_now()
-        _ = data.tick_carried_by(me, s, id, players, time, none)
+        _ = data.tick_carried_by(me, s, id, self.map_seen, time, none)
         if not data.locked and hand {
             let ceiling = self.world.dims[d].ceiling
             var needed = List<(i32, i32)>()
@@ -122597,9 +122609,8 @@ impl Network {
         return Carrier { entity: con.player.entity_id, serial: con.player.serial, name: name, dimension: dimension, x: con.player.x, z: con.player.z, y_rot: con.player.y_rot, maps: maps, hidden: hidden }
     }
 
-    // The players in play as maps see them, but one that's out of the connections as it ticks: only
-    // those of `carrying`, where it's given, as a map looks for no others.
-    fn map_carriers(mut self, carrying: Set<(i32, i64)>?) -> Carriers {
+    // The players in play as maps see them, but one that's out of the connections as it ticks.
+    fn map_carriers(mut self) -> Carriers {
         _ = self.items_ready()
         var out = Carriers()
         for slot in 0..self.connections.len() {
@@ -122608,15 +122619,48 @@ impl Network {
                 if not in_world(c) or c.player.removed {
                     continue
                 }
-                if let them = carrying {
-                    if not them.contains((c.player.entity_id, c.player.serial)) {
-                        continue
-                    }
-                }
                 out.add(self.map_carrier_with(c))
             }
         }
         return out
+    }
+
+    // `map_carriers`, kept in `map_seen` from one player's maps to the next's in a tick: only where
+    // each is and faces is read again, unless what they carry, their level or who they are changed.
+    fn see_carriers(mut self) {
+        _ = self.items_ready()
+        if self.map_seen_tick != self.ticks {
+            self.map_seen = Carriers()
+            self.map_seen_of.clear()
+            self.map_seen_tick = self.ticks
+        }
+        while self.map_seen_of.len() < self.connections.len() { self.map_seen_of.push(none) }
+        for slot in 0..self.connections.len() {
+            var now: MapSeen? = none
+            var made: Carrier? = none
+            var at = (0.0, 0.0, 0.0f32)
+            if let held = self.connections[slot] {
+                let c = held.value else panic("empty conn")
+                if in_world(c) and not c.player.removed {
+                    now = some(MapSeen { entity: c.player.entity_id, serial: c.player.serial, dim: c.player.dim, revision: c.player.inventory.revision, items: c.player.inventory.ticking_items, worn: c.player.inventory.equip_mask })
+                    at = (c.player.x, c.player.z, c.player.y_rot)
+                    if self.map_seen_of[slot] != now { made = some(self.map_carrier_with(c)) }
+                }
+            }
+            if self.map_seen_of[slot] == now {
+                if let of = now {
+                    if let p = mut self.map_seen.players.find((of.entity, of.serial)) {
+                        p.x = at.0
+                        p.z = at.1
+                        p.y_rot = at.2
+                    }
+                }
+                continue
+            }
+            if let old = self.map_seen_of[slot] { _ = self.map_seen.players.remove((old.entity, old.serial)) }
+            if let p = made { self.map_seen.add(p) }
+            self.map_seen_of[slot] = now
+        }
     }
 
     // `synchronizeSpecialItemUpdates` (CAL-167): for each stack in the player's inventory's 43
@@ -192519,6 +192563,16 @@ fn hud_removed_members(objects: SortedMap<u64, HudView>, id: u64, old: List<Stri
         if not now.contains(who.copy()) and (hud_team(objects, who) ?? 0) < id { removed.push(who.copy()) }
     }
     return removed
+}
+
+// What a player's `Carrier` is made of but where they are: the same while none of it changes.
+struct MapSeen {
+    entity: i32
+    serial: i64
+    dim: usize
+    revision: u64
+    items: u64
+    worn: u32
 }
 
 struct Fanout {
