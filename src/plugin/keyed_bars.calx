@@ -1,0 +1,158 @@
+/// The keyed boss bars shared by converted Paper plugins and the server's `/bossbar` registry (`world.boss_bars`).
+/// Every bundle reads and changes the same bars immediately through `ServiceHost`, while queued orders apply each
+/// creation, edit, and removal to `world.boss_bars` and send packets to viewers.
+module plugin.keyed_bars
+
+import chat.component.{Component}
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import resources.identifier.{Identifier}
+import world.boss_bars.{BarWish, BossBars}
+
+/// What is left for the server to apply to `world.boss_bars`, in the order plugins asked.
+pub enum KeyedBarOrder {
+    /// Creates (or replaces) the bar `id` with its assigned `serial` and initial fields.
+    Create(Identifier, i64, Tag)
+    /// Applies a `BarWish` (and optional `"clear"` flag for `removeAll`) to `id`.
+    Change(Identifier, i64, Tag)
+    /// Removes the bar `id`, taking it away from all viewers.
+    Remove(Identifier)
+}
+
+struct SharedBar {
+    serial: i64
+    state: JavaHashMap<String, Tag>
+}
+
+pub struct KeyedBars {
+    bars: LinkedMap<String, SharedBar> = LinkedMap<String, SharedBar>()
+    uuids: Map<String, Uuid> = Map<String, Uuid>()
+    next_serial: i64 = 1
+    pub orders: List<KeyedBarOrder> = List<KeyedBarOrder>()
+}
+
+fn bar_entry(key: String, bar: SharedBar) -> Tag {
+    var m = bar.state.copy()
+    m.insert(String("key"), Tag.Str(key.copy()))
+    m.insert(String("serial"), Tag.Long(bar.serial))
+    return Tag.Compound(m)
+}
+
+impl KeyedBars {
+    pub fn is_empty(self) -> bool {
+        return self.bars.is_empty() and self.orders.is_empty()
+    }
+
+    /// All current keyed boss bars, each compound including `key`, `serial`, and the fields of `BossBar.told`.
+    pub fn list(self) -> Tag {
+        var out = List<Tag>()
+        for (key, bar) in self.bars {
+            out.push(bar_entry(key, bar))
+        }
+        return Tag.List(out)
+    }
+
+    /// The keyed boss bar at `key`, or `none` if absent.
+    pub fn get(self, key: String) -> Tag? {
+        let ok(id) = Identifier.parse(key.copy()) else return none
+        let canon = id.to_string()
+        let bar = self.bars.find(canon) else return none
+        return some(bar_entry(canon, bar))
+    }
+
+    /// Creates or replaces the keyed bar `key` with its initial fields, queuing `KeyedBarOrder.Create`.
+    pub fn create(mut self, key: String, spec: JavaHashMap<String, Tag>) -> bool {
+        let ok(id) = Identifier.parse(key.copy()) else return false
+        let title_tag = spec.find("title") else return false
+        let ok(name) = Component.from_nbt(title_tag) else return false
+        let color = spec.find("color")?.number_long() ?? -1
+        if color < 0 or color > 6 { return false }
+        let style = spec.find("style")?.number_long() ?? -1
+        if style < 0 or style > 4 { return false }
+        let flags = i32.wrap(spec.find("flags")?.number_long() ?? 0) & 7
+        var progress = 0.0f32
+        if let t = spec.find("progress") {
+            let p = t.number_float() ?? -1.0f32
+            if not (p >= 0.0f32 and p <= 1.0f32) { return false }
+            progress = p
+        }
+        let visible = if let t = spec.find("visible") { (t.number_long() ?? 0) != 0 } else { true }
+        var state = JavaHashMap<String, Tag>()
+        state.insert(String("title"), name.to_nbt())
+        state.insert(String("progress"), Tag.Float(progress))
+        state.insert(String("color"), Tag.Int(i32.wrap(color)))
+        state.insert(String("style"), Tag.Int(i32.wrap(style)))
+        state.insert(String("flags"), Tag.Int(flags))
+        state.insert(String("visible"), Tag.Byte(if visible { 1 } else { 0 }))
+        state.insert(String("players"), Tag.List([]))
+        let canon = id.to_string()
+        let serial = self.next_serial
+        self.next_serial += 1
+        _ = self.bars.remove(canon)
+        _ = self.uuids.remove(canon)
+        self.bars.insert(canon, SharedBar { serial: serial, state: state.copy() })
+        self.orders.push(KeyedBarOrder.Create(id, serial, Tag.Compound(state)))
+        return true
+    }
+
+    /// Applies `m` (`BarWish` fields plus optional `clear`) to `key` if its live serial matches `serial`.
+    /// Returns `none` for a malformed request, `some(false)` if absent or stale, `some(true)` on success.
+    pub fn change(mut self, key: String, serial: i64, m: JavaHashMap<String, Tag>) -> bool? {
+        let ok(id) = Identifier.parse(key.copy()) else return none
+        let wish = BarWish.read(m) else return none
+        let canon = id.to_string()
+        let had_serial = if let current = self.bars.find(canon) { current.serial } else { return some(false) }
+        if had_serial != serial { return some(false) }
+        if (m.find("clear")?.number_long() ?? 0) != 0 {
+            self.bars[canon].state.insert(String("players"), Tag.List([]))
+        }
+        wish.tell(mut self.bars[canon].state)
+        self.orders.push(KeyedBarOrder.Change(id, serial, Tag.Compound(m.copy())))
+        return some(true)
+    }
+
+    /// Removes the bar `key`, returning `none` for an invalid key, `some(false)` if absent, `some(true)` if removed.
+    pub fn remove(mut self, key: String) -> bool? {
+        let ok(id) = Identifier.parse(key.copy()) else return none
+        let canon = id.to_string()
+        if self.bars.remove(canon) == none { return some(false) }
+        _ = self.uuids.remove(canon)
+        self.orders.push(KeyedBarOrder.Remove(id))
+        return some(true)
+    }
+
+    /// Records the server UUID of a bar created by plugins so subsequent syncs preserve its serial.
+    pub fn bind_uuid(mut self, key: String, serial: i64, uuid: Uuid) {
+        let matches = if let bar = self.bars.find(key) { bar.serial == serial } else { false }
+        if matches {
+            self.uuids.insert(key.copy(), uuid)
+        }
+    }
+
+    /// Synchronizes the shared view from the server's authoritative `world.boss_bars`.
+    pub fn sync_from(mut self, world_bars: BossBars) {
+        if not self.orders.is_empty() { return }
+        var next_bars = LinkedMap<String, SharedBar>()
+        var next_uuids = Map<String, Uuid>()
+        for (id, bar) in world_bars.bars {
+            let key = id.to_string()
+            let Tag.Compound(state) = bar.told() else continue
+            var serial: i64 = 0
+            if let u = self.uuids.find(key) {
+                if u == bar.uuid {
+                    if let old = self.bars.find(key) {
+                        serial = old.serial
+                    }
+                }
+            }
+            if serial == 0 {
+                serial = self.next_serial
+                self.next_serial += 1
+            }
+            next_bars.insert(key.copy(), SharedBar { serial: serial, state: state })
+            next_uuids.insert(key, bar.uuid)
+        }
+        self.bars = next_bars
+        self.uuids = next_uuids
+    }
+}

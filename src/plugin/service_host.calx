@@ -27,6 +27,7 @@ import plugin.abi_v1.{
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
 import plugin.packs.{listed, pack_address}
 import plugin.boards.{Boards}
+import plugin.keyed_bars.{KeyedBars}
 import plugin.noted.{Mark, Noted}
 import plugin.players_own.{PlayersOwn}
 import plugin.paper_worlds.{uuid_in, values_beside}
@@ -701,6 +702,8 @@ const MARKS: str = "bukkit:marks"
 const BOARDS: str = "bukkit:boards"
 // And for what they give one player alone by (D3147).
 const OWN: str = "bukkit:own"
+// And for the keyed boss bars shared with the server's `/bossbar` registry.
+const BOSS_BARS: str = "bukkit:boss_bars"
 
 // What a plugin made for Paper asks for a record by that all of them share, `SHARED_VALUES` in the store (D3142). One converted before they did asks by
 // that other name, and has its own.
@@ -1123,6 +1126,8 @@ pub struct ServiceHost {
     pub boards: Boards = Boards()
     // What they give one player alone (D3147).
     pub players_own: PlayersOwn = PlayersOwn()
+    // The keyed boss bars shared across bundles and with `world.boss_bars`.
+    pub keyed_bars: KeyedBars = KeyedBars()
     // The shared records for which it's known by now what Paper saved with the thing, by file and entry, and then by name (D3142).
     papers_asked: Map<String, Set<String>> = Map<String, Set<String>>()
     // The entity the call under way names, by its handle and UUID, set around each such call.
@@ -2863,6 +2868,49 @@ impl ServiceHost {
         return STATUS_OK
     }
 
+    // What plugins made for Paper ask of keyed boss bars: all of them as a list, or `/one/KEY` for one by its
+    // canonical identifier (empty bytes if absent).
+    fn read_keyed_bars(self, ctx: CtxToken, name: String, out: mut List<u8>) -> i32? {
+        if not name.starts_with(BOSS_BARS) or not self.asks_for_paper(ctx) { return none }
+        var said: Tag? = none
+        if name.len() == BOSS_BARS.len() {
+            said = some(self.keyed_bars.list())
+        } else {
+            let asked = name[BOSS_BARS.len()..]
+            if not asked.starts_with("/one/") { return some(STATUS_BAD_ARGUMENT) }
+            said = self.keyed_bars.get(asked[5..].copy())
+        }
+        if let answer = said { if let err(_) = answer.write_any(mut out) { return some(STATUS_INTERNAL) } }
+        return some(i32.wrap(u64(out.len())))
+    }
+
+    // Creates, changes, or removes a shared keyed boss bar: `op` is `"create"`, `"change"`, or `"remove"`.
+    fn write_keyed_bars(mut self, _ctx: CtxToken, nbt: List<u8>) -> i32 {
+        var at = 0usize
+        var limits = Accounter.new(DEFAULT_QUOTA, 512)
+        let ok(Tag.Compound(m)) = read_any(nbt, mut at, mut limits) else return STATUS_BAD_LAYOUT
+        let Tag.Str(op) = m.find("op") else return STATUS_BAD_ARGUMENT
+        let Tag.Str(key) = m.find("key") else return STATUS_BAD_ARGUMENT
+        return match op {
+            "create" => if self.keyed_bars.create(key, m) { STATUS_OK } else { STATUS_BAD_ARGUMENT },
+            "change" => {
+                let serial = m.find("serial")?.number_long() ?? 0
+                if serial <= 0 { return STATUS_BAD_ARGUMENT }
+                match self.keyed_bars.change(key, serial, m) {
+                    none => STATUS_BAD_ARGUMENT,
+                    some(false) => STATUS_NOT_FOUND,
+                    some(true) => STATUS_OK,
+                }
+            },
+            "remove" => match self.keyed_bars.remove(key) {
+                none => STATUS_BAD_ARGUMENT,
+                some(false) => STATUS_NOT_FOUND,
+                some(true) => STATUS_OK,
+            },
+            _ => STATUS_BAD_ARGUMENT,
+        }
+    }
+
     // A mark that a plugin sets or takes away: `owner`, the plugin's name, and its `version`, `thing` and `key`, and `value`, which isn't there where it's
     // taken away. `bundle` is the file that plugin is in where it's another one, as any plugin may take away what another noted. It counts at once, as
     // on Paper, whatever comes of the call. With `on` the plugin itself goes on or off.
@@ -3037,6 +3085,7 @@ impl ServiceHost {
         if let status = self.read_marks(ctx, name, mut out) { return status }
         if let status = self.read_boards(ctx, name, mut out) { return status }
         if let status = self.read_own(ctx, name, mut out) { return status }
+        if let status = self.read_keyed_bars(ctx, name, mut out) { return status }
         if name == SHARED_CHANGES and self.asks_for_paper(ctx) {
             var n = u64.wrap(self.shared_changes(ctx))
             for _ in 0..8 {
@@ -3086,6 +3135,7 @@ impl ServiceHost {
         if name == MARKS and self.asks_for_paper(ctx) { return self.write_mark(ctx, nbt) }
         if name == BOARDS and self.asks_for_paper(ctx) { return self.write_boards(ctx, nbt) }
         if name == OWN and self.asks_for_paper(ctx) { return self.write_own(ctx, nbt) }
+        if name == BOSS_BARS and self.asks_for_paper(ctx) { return self.write_keyed_bars(ctx, nbt) }
         if let kept_as = self.shared_name(ctx, lifetime, name) {
             if nbt.len() > MAX_RECORD { return STATUS_BAD_ARGUMENT }
             if let papers = papers_in(nbt) {

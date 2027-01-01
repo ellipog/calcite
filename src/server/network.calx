@@ -94,6 +94,7 @@ import plugin.net_hooks.{Outgoing as PluginSend}
 import plugin.net_hooks.{WaitingFrame}
 import plugin.bundle.{Artifact}
 import plugin.boards.{BoardOrder}
+import plugin.keyed_bars.{KeyedBarOrder}
 import plugin.block_info.{BlockBook}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
@@ -722,7 +723,7 @@ import world.random_sequences.{SequenceRandom, saved_id as sequences_id}
 import world.command_storage.{CommandStorage, StorageEdit, storage_id}
 import world.lodestone.{TrackerTick, lodestone_tick, with_component}
 import world.maps.{Carrier, Carriers, DECORATION_TYPES, MapData, MapLoan, MapSent, collect_map_ids, decoration_type, tracks as decoration_counts, decoration_name, filled_map, index_id, map_id, map_of, next_map_id}
-import world.boss_bars.{BossBar, BossSent, Viewer as BarViewer, color_named, overlay_named, same_text, saved_id as boss_bars_id, BarWish}
+import world.boss_bars.{BossBar, BossSent, Viewer as BarViewer, WHITE as BAR_WHITE, color_named, overlay_named, same_text, saved_id as boss_bars_id, BarWish}
 import world.map_items.{is_filled_map}
 import world.scheduled.{ScheduledEvents, Scheduled as ScheduledRun, saved_id as scheduled_id}
 import world.game_rule_map.{GameRuleMap, RULES, game_rules_id, read_rules, rule_enabled, rule_is_number, rule_of_world, rule_range}
@@ -22026,6 +22027,7 @@ impl Network {
         self.world.scoreboard = scoreboard
         self.world.scheduled = scheduled
         self.world.boss_bars = boss_bars
+        self.sync_keyed_boss_bars()
         self.world.allow_flight = allow_flight
         var tickets = given_tickets
         self.world.spawners = Spawners.new(trader_seed, trader)
@@ -47256,6 +47258,7 @@ impl Network {
         if let driver = mut self.driver.value {
             if stays { driver.host.rest_for_moment() } else if handoff { driver.host.prepare_unload() } else { driver.host.shutdown() }
         }
+        self.apply_keyed_boss_bars()
     }
 
     // Takes back what plugins made for Paper gave players, before the server hands them over to its next process: their scoreboards, the texts of their lists, the
@@ -47769,6 +47772,7 @@ impl Network {
         self.rules_shown = none
         self.settle_rules()
         self.publish_world_state()
+        self.sync_keyed_boss_bars()
         self.refresh_plugin_resource_pack()
         self.plugin_hosts += 1
         // Put in where a window of `block_rules` calls is open, it goes on with this host's claims
@@ -73833,6 +73837,7 @@ impl Network {
             }
             for (who, number, _) in self.boards_given.waiting.copy() { self.give_board(who, number) }
         }
+        self.apply_keyed_boss_bars()
         let borders = if let d = mut self.driver.value { d.host.take_own_borders() } else { return }
         // Below those that native plugins show, which the later one of counts.
         for (who, border) in borders { self.change_virtual_border(0, some([who]), border, false) }
@@ -73850,6 +73855,100 @@ impl Network {
             }
         }
         if self.boards_given.counts != counted { self.scoring_changed() }
+    }
+
+    fn sync_keyed_boss_bars(mut self) {
+        if let d = mut self.driver.value {
+            d.host.sync_keyed_bars(self.world.boss_bars)
+        } else if let away = mut self.driver_away.value {
+            away.host.sync_keyed_bars(self.world.boss_bars)
+        }
+    }
+
+    fn apply_keyed_boss_bars(mut self) {
+        let orders = if let d = mut self.driver.value {
+            d.host.take_keyed_bar_orders()
+        } else if let away = mut self.driver_away.value {
+            away.host.take_keyed_bar_orders()
+        } else {
+            return
+        }
+        if orders.is_empty() { return }
+        for o in orders {
+            match o {
+                KeyedBarOrder.Create(id, serial, spec) => {
+                    let Tag.Compound(m) = spec else continue
+                    let title_tag = m.find("title") else continue
+                    let ok(name) = Component.from_nbt(title_tag) else continue
+                    if let had = self.world.boss_bars.get(id) {
+                        var old = had
+                        var gone = List<BossSent>()
+                        old.remove_all(mut gone)
+                        self.send_boss(gone)
+                    }
+                    let color = i32.wrap(m.find("color")?.number_long() ?? i64(BAR_WHITE))
+                    let overlay = i32.wrap(m.find("style")?.number_long() ?? 0)
+                    let flags = i32.wrap(m.find("flags")?.number_long() ?? 0)
+                    let progress = m.find("progress")?.number_float() ?? 0.0f32
+                    let visible = if let t = m.find("visible") { (t.number_long() ?? 0) != 0 } else { true }
+                    let uuid = Uuid.random()
+                    let bar = BossBar {
+                        id: id.copy(),
+                        uuid: uuid,
+                        name: name,
+                        progress: progress,
+                        color: color,
+                        overlay: overlay,
+                        darkens: flags & 1 != 0,
+                        music: flags & 2 != 0,
+                        fog: flags & 4 != 0,
+                        visible: visible,
+                    }
+                    self.world.boss_bars.put(bar, true)
+                    if let d = mut self.driver.value {
+                        d.host.bind_keyed_bar_uuid(id.to_string(), serial, uuid)
+                    } else if let away = mut self.driver_away.value {
+                        away.host.bind_keyed_bar_uuid(id.to_string(), serial, uuid)
+                    }
+                },
+                KeyedBarOrder.Change(id, _, spec) => {
+                    let Tag.Compound(m) = spec else continue
+                    let wish = BarWish.read(m) else continue
+                    let found = self.world.boss_bars.get(id) else continue
+                    var bar = found
+                    var sent = List<BossSent>()
+                    if (m.find("clear")?.number_long() ?? 0) != 0 {
+                        bar.remove_all(mut sent)
+                    }
+                    for u in wish.taken_from {
+                        for v in bar.viewers.copy() {
+                            if v.profile.id == u { _ = bar.remove_player(v, mut sent) }
+                        }
+                        if bar.players.contains(u) { bar.players.remove(u) }
+                    }
+                    if let n = wish.name { bar.set_name(n, mut sent) }
+                    if let p = wish.progress { bar.set_progress(p, mut sent) }
+                    if let c = wish.color { bar.set_color(c, mut sent) }
+                    if let ov = wish.overlay { bar.set_overlay(ov, mut sent) }
+                    if let f = wish.flags { bar.set_flags(f & 1 != 0, f & 2 != 0, f & 4 != 0, mut sent) }
+                    if let on = wish.visible { bar.set_visible(on, mut sent) }
+                    for v in self.bar_viewers_of(wish.shown_to) {
+                        _ = bar.add_player(v, mut sent)
+                    }
+                    self.world.boss_bars.put(bar, true)
+                    self.send_boss(sent)
+                },
+                KeyedBarOrder.Remove(id) => {
+                    let found = self.world.boss_bars.get(id) else continue
+                    var bar = found
+                    var sent = List<BossSent>()
+                    bar.remove_all(mut sent)
+                    self.send_boss(sent)
+                    self.world.boss_bars.remove(id)
+                },
+            }
+        }
+        self.sync_keyed_boss_bars()
     }
 
     // Has the player `who` see the scoreboard `number` in place of the one they have, 0 for the world's: the old one is taken away from their client, its objectives and
@@ -168517,6 +168616,7 @@ impl Network {
             },
             StoreTo.Bossbar(id, uuid, value_of) => {
                 // The bar found, `setValue` or `setMax`; one taken away since is shown to no one.
+                self.apply_keyed_boss_bars()
                 let found = self.world.boss_bars.get(id) else return
                 var bar = found
                 if bar.uuid != uuid {
@@ -168530,6 +168630,7 @@ impl Network {
                 }
                 self.world.boss_bars.put(bar, true)
                 self.send_boss(sent)
+                self.sync_keyed_boss_bars()
             },
             StoreTo.Data(a, path, kind, scale) => {
                 // `storeData`: what the path finds set, then the data loaded back, what fails
@@ -168720,6 +168821,7 @@ impl Network {
                         StoreTo.Score(who, o)
                     },
                     StoreTarget.Bossbar(id, value) => {
+                        self.apply_keyed_boss_bars()
                         let bar = try self.boss_bar(id)
                         StoreTo.Bossbar(id.copy(), bar.uuid, value)
                     },
@@ -170645,6 +170747,7 @@ impl Network {
     // bar's made with a UUID from the source's level's random, `createInsecureUUID`, its name
     // resolved first.
     fn bossbar_command(mut self, source: Source, action: own BossBarAction) -> i32 ! Failure {
+        self.apply_keyed_boss_bars()
         var sent = List<BossSent>()
         match action {
             BossBarAction.List => {
@@ -170677,6 +170780,7 @@ impl Network {
                 let bar = BossBar { id: id.copy(), uuid: Uuid.new(most, least), name: resolved }
                 let shown = bar.display_name()
                 self.world.boss_bars.put(bar, true)
+                self.sync_keyed_boss_bars()
                 self.success(source, Component.translatable(String("commands.bossbar.create.success"), [shown]), true)
                 return i32.wrap(self.world.boss_bars.bars.len())
             },
@@ -170685,6 +170789,7 @@ impl Network {
                 bar.remove_all(mut sent)
                 self.send_boss(sent)
                 self.world.boss_bars.remove(id)
+                self.sync_keyed_boss_bars()
                 self.success(source, Component.translatable(String("commands.bossbar.remove.success"), [bar.display_name()]), true)
                 return i32.wrap(self.world.boss_bars.bars.len())
             },
@@ -170731,6 +170836,7 @@ impl Network {
                 let message = Component.translatable_args("commands.bossbar.set.{key}.success", [Argument.Text(bar.display_name()), Argument.Number(Tag.Int(n))])
                 self.world.boss_bars.put(bar, true)
                 self.send_boss(sent)
+                self.sync_keyed_boss_bars()
                 self.success(source, message, true)
                 return n
             },
@@ -170772,6 +170878,7 @@ impl Network {
                 }
                 self.world.boss_bars.put(bar, true)
                 self.send_boss(sent)
+                self.sync_keyed_boss_bars()
                 self.success(source, message, true)
                 return i32.wrap(shown_to)
             },
@@ -170809,6 +170916,7 @@ impl Network {
         let message = Component.translatable(key, [bar.display_name()])
         self.world.boss_bars.put(bar, true)
         self.send_boss(sent)
+        self.sync_keyed_boss_bars()
         self.success(source, message, true)
         return result
     }
@@ -170859,11 +170967,13 @@ impl Network {
     // they're among shown them (D606).
     fn boss_bars_join(mut self, con: mut Connection) {
         let p = con.profile.copy() else return
+        self.apply_keyed_boss_bars()
         var sent = List<BossSent>()
         self.world.boss_bars.connected(BarViewer { entity: con.player.entity_id, serial: con.player.serial, profile: p }, mut sent)
         for s in sent {
             self.send(mut con, ClientboundBossEvent { bar: s.id, operation: s.operation.copy() }, State.Play)
         }
+        self.sync_keyed_boss_bars()
     }
 
     fn resume_custom_boss_bars(mut self, con: mut Connection) {
@@ -204735,7 +204845,9 @@ impl Network {
         let had_settle = self.settle_with_post_work()
         // No boss bar shown to them any longer, their UUID kept among its players,
         // `onPlayerDisconnect` (D606).
+        self.apply_keyed_boss_bars()
         self.world.boss_bars.disconnected(BarViewer { entity: con.player.entity_id, serial: con.player.serial, profile: p.copy() })
+        self.sync_keyed_boss_bars()
         // Out of the list, `players/left` (CAL-509).
         con.listed_out = true
         self.rpc_notify("players/left", some(player_json(Named { id: p.id, name: p.name.copy() })))
@@ -204781,7 +204893,9 @@ impl Network {
             }
         }
         let board_after_save = self.world.scoreboard.stamp()
+        self.apply_keyed_boss_bars()
         self.world.boss_bars.disconnected(BarViewer { entity: con.player.entity_id, serial: con.player.serial, profile: p.copy() })
+        self.sync_keyed_boss_bars()
         self.broadcast(encode_play(ClientboundPlayerInfoRemove { profile_ids: [p.id] }))
         // Then `TextFilter.leave`, their chat chain closed and nothing more of theirs taken from
         // the filter (CAL-506).

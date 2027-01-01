@@ -1,0 +1,106 @@
+/// Checks `plugin.keyed_bars.KeyedBars`: shared keyed boss bars across converted plugins and
+/// synchronization with `world.boss_bars.BossBars`, including serial detachment on replacement or removal.
+module test.plugin_keyed_bars
+
+import auth.profile.{GameProfile}
+import chat.component.{Component}
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import plugin.keyed_bars.{KeyedBarOrder, KeyedBars}
+import resources.identifier.{Identifier}
+import world.boss_bars.{BossBar, BossBars, BossSent, Viewer}
+
+const BLUE: i32 = 1
+const RED: i32 = 2
+const GREEN: i32 = 3
+const PROGRESS: i32 = 0
+const NOTCHED_10: i32 = 2
+
+const ANN: Uuid = Uuid { most: 1, least: 1 }
+
+fn compound(pairs: List<(str, Tag)>) -> JavaHashMap<String, Tag> {
+    var m = JavaHashMap<String, Tag>()
+    for (k, v) in pairs { m.insert(String(k), v.copy()) }
+    return m
+}
+
+pub fn main() {
+    var kb = KeyedBars()
+    assert(kb.get("test:raid") == none, "empty initially")
+    let Tag.List(empty) = kb.list() else panic("list")
+    assert(empty.is_empty(), "list empty initially")
+
+    // Plugin creates a keyed bar.
+    assert(kb.create("test:raid", compound([
+        ("title", Tag.Str("Phase 1")),
+        ("color", Tag.Int(RED)),
+        ("style", Tag.Int(PROGRESS)),
+        ("flags", Tag.Int(1)),
+    ])), "create succeeds")
+
+    let Tag.Compound(one) = kb.get("test:raid") ?? Tag.End else panic("missing bar")
+    let serial1 = one[String("serial")].number_long() ?? 0
+    assert(serial1 > 0, "positive serial")
+    assert(one[String("key")] == Tag.Str("test:raid"), "canonical key")
+    assert(one[String("color")] == Tag.Int(RED), "initial color")
+
+    // Another plugin mutates it with the live serial.
+    assert(kb.change("test:raid", serial1, compound([
+        ("progress", Tag.Float(0.5f32)),
+        ("color", Tag.Int(BLUE)),
+        ("add", Tag.List([Tag.IntArray([0, 1, 0, 1])])),
+    ])) == some(true), "change succeeds")
+
+    // Stale serial is rejected.
+    assert(kb.change("test:raid", serial1 + 99, compound([("progress", Tag.Float(0.9f32))])) == some(false), "stale serial rejected")
+
+    let orders = kb.orders.copy()
+    kb.orders.clear()
+    assert(orders.len() == 2, "create + change orders queued")
+    match orders[0] { KeyedBarOrder.Create(id, s, _) => assert(id.to_string() == "test:raid" and s == serial1, "create order"), _ => panic("expected create") }
+    match orders[1] { KeyedBarOrder.Change(id, s, _) => assert(id.to_string() == "test:raid" and s == serial1, "change order"), _ => panic("expected change") }
+
+    // Bind server UUID and sync from world.boss_bars; serial is preserved while UUID matches.
+    let bar_uuid = Uuid.new(10, 20)
+    kb.bind_uuid("test:raid", serial1, bar_uuid)
+    var wb = BossBars()
+    var bar = BossBar {
+        id: Identifier.parse("test:raid")!,
+        uuid: bar_uuid,
+        name: Component.literal("Server Renamed"),
+        progress: 0.4f32,
+        color: GREEN,
+        overlay: NOTCHED_10,
+        visible: true,
+    }
+    var sent = List<BossSent>()
+    _ = bar.add_player(Viewer { entity: 1, serial: 1, profile: GameProfile { id: ANN, name: String("Ann"), properties: [] } }, mut sent)
+    wb.put(bar, true)
+    // Also add a server-only /bossbar entry.
+    wb.put(BossBar { id: Identifier.parse("minecraft:srv")!, uuid: Uuid.new(30, 40), name: Component.literal("Console") }, true)
+
+    kb.sync_from(wb)
+    let Tag.Compound(synced) = kb.get("test:raid") ?? Tag.End else panic("missing after sync")
+    assert(synced[String("serial")].number_long() == some(serial1), "serial preserved across matching UUID")
+    assert(synced[String("color")] == Tag.Int(GREEN), "color synced from world.boss_bars")
+    let Tag.Compound(srv) = kb.get("minecraft:srv") ?? Tag.End else panic("missing server /bossbar")
+    assert((srv[String("serial")].number_long() ?? 0) > serial1, "server bar assigned serial")
+
+    // Replacing a bar with a different UUID allocates a new serial so old plugin refs detach.
+    wb.put(BossBar { id: Identifier.parse("test:raid")!, uuid: Uuid.new(50, 60), name: Component.literal("Replaced") }, true)
+    kb.sync_from(wb)
+    let Tag.Compound(replaced) = kb.get("test:raid") ?? Tag.End else panic("missing replaced")
+    let serial2 = replaced[String("serial")].number_long() ?? 0
+    assert(serial2 > serial1, "replaced UUID gets fresh serial")
+    assert(kb.change("test:raid", serial1, compound([("progress", Tag.Float(0.1f32))])) == some(false), "old serial rejected after replacement")
+
+    // Remove works and queues a Remove order.
+    assert(kb.remove("test:raid") == some(true), "remove succeeds")
+    assert(kb.remove("test:raid") == some(false), "second remove returns false")
+    assert(kb.get("test:raid") == none, "removed bar absent")
+    let rem_orders = kb.orders.copy()
+    kb.orders.clear()
+    assert(rem_orders.len() == 1, "remove order queued")
+    match rem_orders[0] { KeyedBarOrder.Remove(id) => assert(id.to_string() == "test:raid", "remove order id"), _ => panic("expected remove") }
+    println("ok")
+}

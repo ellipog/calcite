@@ -1,0 +1,172 @@
+// Shared keyed boss bars: Bukkit createBossBar/getBossBar/getBossBars/removeBossBar,
+// Registry.BOSS_BARS, cross-plugin visibility, server /bossbar visibility, and stale-reference detachment.
+import code.{start}
+import jrt.base.{NULL, Ref}
+import jrt.bodies.{uuid_tag}
+import jrt.boss_bars
+import jrt.classes.{BAR_COLOR, BAR_FLAG, BAR_STYLE, OBJECT_ARRAY}
+import jrt.enums_bukkit.{constant, new_key}
+import jrt.game.{listed}
+import jrt.object.{text_of}
+import jrt.players.{player_ref}
+import jrt.registries
+import jrt.text_tags.{json_tag}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+fn main() {
+    create_modify_remove()
+    sees_external_and_server_bars()
+    stale_reference_detaches()
+    println("keyed_boss_bars: all passed")
+}
+
+fn said(vm: mut Vm, o: Ref) -> String {
+    return if o == NULL { String("null") } else { text_of(mut vm, o)! }
+}
+
+fn bar_title_text(vm: mut Vm, bar: Ref) -> String {
+    let t = boss_bars.keyed_get_title(mut vm, bar)!
+    return said(mut vm, t)
+}
+
+fn create_modify_remove() {
+    var vm = start()
+    let ann_id = vm.host.add_player("Ann", 0.0, 64.0, 0.0)
+    let ann = player_ref(mut vm, ann_id)
+    let key = new_key(mut vm, "mine", "raid")
+    let title = vm.new_text("Phase 1")
+    let red = constant(mut vm, BAR_COLOR, "RED")!
+    let blue = constant(mut vm, BAR_COLOR, "BLUE")!
+    let solid = constant(mut vm, BAR_STYLE, "SOLID")!
+    let seg6 = constant(mut vm, BAR_STYLE, "SEGMENTED_6")!
+    let darken = constant(mut vm, BAR_FLAG, "DARKEN_SKY")!
+    let fog = constant(mut vm, BAR_FLAG, "CREATE_FOG")!
+    let flags = vm.new_refs(OBJECT_ARRAY, 1)!
+    vm.store_r(flags, 0, darken)!
+
+    let bar = boss_bars.create_keyed(mut vm, NULL, key, title, red, solid, flags)!
+    assert(boss_bars.keyed_get_progress(mut vm, bar)! == 0.0, "initial progress is 0.0")
+    assert(boss_bars.keyed_is_visible(mut vm, bar)!, "initial visible is true")
+    assert(bar_title_text(mut vm, bar) == "Phase 1", "initial title")
+    assert(boss_bars.keyed_get_color(mut vm, bar)! == red, "initial color")
+    assert(boss_bars.keyed_get_style(mut vm, bar)! == solid, "initial style")
+    assert(boss_bars.keyed_has_flag(mut vm, bar, darken)!, "initial darken flag")
+    assert(not boss_bars.keyed_has_flag(mut vm, bar, fog)!, "no fog flag initially")
+
+    // Lookup by equal key returns the same cached wrapper.
+    let same_key = new_key(mut vm, "mine", "raid")
+    assert(boss_bars.get_keyed(mut vm, NULL, same_key)! == bar, "getBossBar returns same wrapper")
+
+    // Mutations immediately sync to the shared host store.
+    let title2 = vm.new_text("Phase 2")
+    boss_bars.keyed_set_title(mut vm, bar, title2)!
+    boss_bars.keyed_set_color(mut vm, bar, blue)!
+    boss_bars.keyed_set_style(mut vm, bar, seg6)!
+    boss_bars.keyed_add_flag(mut vm, bar, fog)!
+    boss_bars.keyed_remove_flag(mut vm, bar, darken)!
+    boss_bars.keyed_set_progress(mut vm, bar, 0.75)!
+    boss_bars.keyed_add_player(mut vm, bar, ann)!
+    boss_bars.keyed_set_visible(mut vm, bar, false)!
+
+    // Shared keyed bars do not emit duplicate virtual HUD entries.
+    boss_bars.show_bars(mut vm)
+    assert(not vm.host.done.any(|line| line.starts_with("hud ")), "shared keyed bar does not create virtual HUD")
+
+    let stored = vm.host.bags.boss_bar("mine:raid") ?? Tag.End
+    assert((stored.get("progress") ?? Tag.End).as_float() == some(0.75), "host progress")
+    assert((stored.get("visible") ?? Tag.End).as_int() == some(0), "host visible")
+    assert((stored.get("flags") ?? Tag.End).as_int() == some(4), "host flags")
+
+    assert(bar_title_text(mut vm, bar) == "Phase 2", "updated title")
+    assert(boss_bars.keyed_get_color(mut vm, bar)! == blue, "updated color")
+    assert(boss_bars.keyed_get_style(mut vm, bar)! == seg6, "updated style")
+    assert(boss_bars.keyed_has_flag(mut vm, bar, fog)! and not boss_bars.keyed_has_flag(mut vm, bar, darken)!, "updated flags")
+    assert(boss_bars.keyed_get_progress(mut vm, bar)! == 0.75, "updated progress")
+    assert(not boss_bars.keyed_is_visible(mut vm, bar)!, "updated visible")
+    assert(listed(vm, boss_bars.keyed_get_players(mut vm, bar)!) == [ann], "updated players")
+
+    boss_bars.keyed_remove_player(mut vm, bar, ann)!
+    assert(listed(vm, boss_bars.keyed_get_players(mut vm, bar)!).is_empty(), "removed player")
+    boss_bars.keyed_add_player(mut vm, bar, ann)!
+    boss_bars.keyed_remove_all(mut vm, bar)!
+    assert(listed(vm, boss_bars.keyed_get_players(mut vm, bar)!).is_empty(), "removed all players")
+
+    assert(boss_bars.remove_keyed(mut vm, NULL, same_key)!, "remove returns true")
+    assert(not boss_bars.remove_keyed(mut vm, NULL, same_key)!, "second remove returns false")
+    assert(boss_bars.get_keyed(mut vm, NULL, same_key)! == NULL, "removed bar is null")
+}
+
+fn sees_external_and_server_bars() {
+    var vm = start()
+    let ann_id = vm.host.add_player("Ann", 0.0, 64.0, 0.0)
+    let ann = player_ref(mut vm, ann_id)
+    let green = constant(mut vm, BAR_COLOR, "GREEN")!
+    let yellow = constant(mut vm, BAR_COLOR, "YELLOW")!
+
+    // Simulate a server /bossbar or another plugin creating a bar in the shared host store.
+    let serial = vm.host.bags.create_boss_bar("minecraft:srv", json_tag("\"Server Bar\""), 3, 2, 0) else panic("create failed")
+    _ = vm.host.bags.change_boss_bar("minecraft:srv", serial, [
+        ("progress", Tag.Float(0.5f32)),
+        ("add", Tag.List([uuid_tag(ann_id)])),
+    ])
+
+    let key = new_key(mut vm, "minecraft", "srv")
+    let bar = boss_bars.get_keyed(mut vm, NULL, key)!
+    assert(bar != NULL, "getBossBar sees server /bossbar")
+    assert(bar_title_text(mut vm, bar) == "Server Bar", "server title")
+    assert(boss_bars.keyed_get_color(mut vm, bar)! == green, "server color")
+    assert(boss_bars.keyed_get_progress(mut vm, bar)! == 0.5, "server progress")
+    assert(listed(vm, boss_bars.keyed_get_players(mut vm, bar)!) == [ann], "server viewers")
+
+    // getBossBars() and Registry.BOSS_BARS both see it.
+    let it = boss_bars.all_keyed(mut vm, NULL)!
+    var all: List<Ref> = []
+    while (vm.hooks.has_next)(mut vm, it)! != 0 {
+        all.push((vm.hooks.next)(mut vm, it)!)
+    }
+    assert(all == [bar], "getBossBars iterator sees server bar")
+    let reg = registries.registry_constant(mut vm, "BOSS_BARS")!
+    assert(registries.registry_get(mut vm, reg, key)! == bar, "Registry.BOSS_BARS sees server bar")
+    assert(registries.registry_size(mut vm, reg)! == 1, "Registry.BOSS_BARS size")
+
+    // External modification (e.g. /bossbar set) is reflected on the existing wrapper immediately.
+    _ = vm.host.bags.change_boss_bar("minecraft:srv", serial, [
+        ("title", json_tag("\"Updated By Server\"")),
+        ("color", Tag.Int(4)),
+        ("progress", Tag.Float(0.25f32)),
+    ])
+    assert(bar_title_text(mut vm, bar) == "Updated By Server", "refreshed title")
+    assert(boss_bars.keyed_get_color(mut vm, bar)! == yellow, "refreshed color")
+    assert(boss_bars.keyed_get_progress(mut vm, bar)! == 0.25, "refreshed progress")
+
+    // External removal via server /bossbar remove detaches wrapper and clears Registry.BOSS_BARS.
+    assert(vm.host.bags.remove_boss_bar("minecraft:srv") == some(true), "external remove")
+    assert(registries.registry_get(mut vm, reg, key)! == NULL, "Registry.BOSS_BARS returns null after external remove")
+    assert(registries.registry_size(mut vm, reg)! == 0, "Registry.BOSS_BARS empty after external remove")
+}
+
+fn stale_reference_detaches() {
+    var vm = start()
+    let key = new_key(mut vm, "test", "swap")
+    let red = constant(mut vm, BAR_COLOR, "RED")!
+    let blue = constant(mut vm, BAR_COLOR, "BLUE")!
+    let solid = constant(mut vm, BAR_STYLE, "SOLID")!
+    let flags = vm.new_refs(OBJECT_ARRAY, 0)!
+
+    let first_text = vm.new_text("First")
+    let old_bar = boss_bars.create_keyed(mut vm, NULL, key, first_text, red, solid, flags)!
+    // Another plugin or /bossbar replaces the key with a new bar.
+    _ = vm.host.bags.create_boss_bar("test:swap", json_tag("\"Second\""), 1, 0, 0)
+
+    // Mutating the stale reference must not affect the replacement bar.
+    let stale_text = vm.new_text("Stale")
+    boss_bars.keyed_set_title(mut vm, old_bar, stale_text)!
+    boss_bars.keyed_set_progress(mut vm, old_bar, 0.9)!
+
+    let fresh = boss_bars.get_keyed(mut vm, NULL, key)!
+    assert(fresh != NULL and fresh != old_bar, "replacement yields a new wrapper")
+    assert(bar_title_text(mut vm, fresh) == "Second", "stale write did not overwrite title")
+    assert(boss_bars.keyed_get_color(mut vm, fresh)! == blue, "replacement color intact")
+    assert(boss_bars.keyed_get_progress(mut vm, fresh)! == 0.0, "stale write did not overwrite progress")
+}

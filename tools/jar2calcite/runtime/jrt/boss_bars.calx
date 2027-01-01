@@ -1,18 +1,19 @@
 module jrt.boss_bars
 
 import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{tag_uuid, uuid_tag}
 import jrt.bukkit_text.{coded_text}
-import jrt.classes.{ADVENTURE_BAR_FLAG, BOSS_BARS, COMPONENT, CRAFT_BOSS_BAR, CRAFT_KEYED_BOSS_BAR, CRAFT_PLAYER, GAME_BAR, ILLEGAL_ARGUMENT_EXCEPTION, KYORI_BOSS_BAR, LINKED_HASH_MAP, LINKED_HASH_SET}
+import jrt.classes.{ADVENTURE_BAR_FLAG, BAR_COLOR, BAR_STYLE, BOSS_BARS, COMPONENT, CRAFT_BOSS_BAR, CRAFT_KEYED_BOSS_BAR, CRAFT_PLAYER, GAME_BAR, ILLEGAL_ARGUMENT_EXCEPTION, KYORI_BOSS_BAR, LINKED_HASH_MAP, LINKED_HASH_SET}
 import jrt.component.{like, new_component, node_of}
-import jrt.enums_bukkit.{constant_at, whole_key}
+import jrt.enums_bukkit.{constant_at, new_key, whole_key}
 import jrt.game.{component, elements, json_of, listed, log_thrown, need, said_in, set_listed, values_of}
 import jrt.legacy.{text_json}
 import jrt.lists.{unmodifiable_collection}
 import jrt.iterators.{enums_in}
 import jrt.object.{new_table, same, table_get, table_put, table_remove, text_of}
-import jrt.players.{is_here, language_of_all, uuid_of}
+import jrt.players.{is_here, language_of_all, player_ref, uuid_of}
 import jrt.sets.{unmodifiable_set}
-import jrt.text_tags.{json_tag}
+import jrt.text_tags.{json_tag, tag_json}
 import jrt.unfinished.{is_unfinished, paint}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
@@ -40,6 +41,8 @@ pub const FLAGS: usize = 2
 pub const PROGRESS: usize = 3
 /// Whether the server has it.
 const EXISTS: usize = 4
+/// A shared keyed bar's server serial (stored in the same slot, 0 when detached or local).
+const SERIAL: usize = 4
 
 // The places of what's kept: the bars that changed, and the keyed ones.
 const CHANGED: usize = 0
@@ -84,6 +87,13 @@ pub fn new_bar(vm: mut Vm, class: i32, title: String, color: Ref, style: Ref, fl
 
 /// Notes that a bar has to be shown again.
 pub fn changed(vm: mut Vm, bar: Ref) {
+    if is_shared_keyed(vm, bar) {
+        if let ok(id) = whole_key(vm, vm.peek_r(bar, KEY)) {
+            let title = if let ok(j) = json_of(vm, vm.peek_r(bar, TITLE)) { j ?? "\"\"" } else { "\"\"" }
+            _ = vm.host.bags.change_boss_bar(id, vm.peek_l(bar, SERIAL), [("title", json_tag(title))])
+        }
+        return
+    }
     paint(mut vm, bar)
     show_later(mut vm, bar)
 }
@@ -117,8 +127,8 @@ pub fn show_bars(vm: mut Vm) {
 }
 
 fn show(vm: mut Vm, bar: Ref) {
-    // The server shows those of the game's.
-    if vm.class_at(bar) == GAME_BAR and vm.peek_r(bar, WHOSE) != NULL {
+    // The server shows those of the game's and shared keyed bars.
+    if (vm.class_at(bar) == GAME_BAR and vm.peek_r(bar, WHOSE) != NULL) or is_shared_keyed(vm, bar) {
         return
     }
     let key = "bar {vm.peek_i(bar, ID)}"
@@ -269,6 +279,120 @@ pub fn create(vm: mut Vm, _this: Ref, title: Ref, color: Ref, style: Ref, flags:
     return new_bar(mut vm, CRAFT_BOSS_BAR, text, color, style, bits)
 }
 
+fn is_shared_keyed(vm: Vm, bar: Ref) -> bool {
+    return bar != NULL and vm.class_at(bar) == CRAFT_KEYED_BOSS_BAR and vm.peek_l(bar, SERIAL) > 0
+}
+
+fn key_from_id(vm: mut Vm, id: String) -> Ref {
+    let parts = id.split(":")
+    return if parts.len() == 2 {
+        new_key(mut vm, parts[0].copy(), parts[1].copy())
+    } else {
+        new_key(mut vm, String("minecraft"), id.copy())
+    }
+}
+
+fn take_in_keyed(vm: mut Vm, bar: Ref, m: LinkedMap<String, Tag>) {
+    for (field, to) in m {
+        let n = i32.wrap(to.as_int() ?? 0)
+        match field {
+            "title" => {
+                let name = component(mut vm, tag_json(to))
+                vm.put_r(bar, TITLE, name)
+            },
+            "color" => {
+                let color = constant_at(mut vm, BAR_COLOR, n)
+                vm.put_r(bar, COLOR, color)
+            },
+            "style" => {
+                let style = constant_at(mut vm, BAR_STYLE, n)
+                vm.put_r(bar, STYLE, style)
+            },
+            "flags" => vm.put_i(bar, FLAGS, n),
+            "visible" => vm.put_i(bar, VISIBLE, n),
+            "progress" => vm.put_d(bar, PROGRESS, to.as_float() ?? 0.0),
+            "players" => if let List(all) = to {
+                var them: List<Ref> = []
+                for one in all {
+                    if let who = tag_uuid(one) {
+                        them.push(player_ref(mut vm, who))
+                    }
+                }
+                let viewers = vm.peek_r(bar, VIEWERS)
+                set_listed(mut vm, viewers, them)
+            },
+            _ => {},
+        }
+    }
+}
+
+fn field_in(m: LinkedMap<String, Tag>, name: str) -> Tag {
+    return if let v = m.find(name) { v.copy() } else { Tag.End }
+}
+
+fn detach_keyed(vm: mut Vm, bar: Ref) {
+    vm.put_l(bar, SERIAL, 0)
+    let viewers = vm.peek_r(bar, VIEWERS)
+    set_listed(mut vm, viewers, [])
+}
+
+fn bar_from_tag(vm: mut Vm, m: LinkedMap<String, Tag>) -> Ref? ! Thrown {
+    let id = field_in(m, "key").as_str() else return none
+    let serial = field_in(m, "serial").as_int() ?? 0
+    let key_obj = key_from_id(mut vm, id)
+    let store = kept(mut vm)
+    let all = vm.peek_r(store, KEYED)
+    let cached = try table_get(mut vm, all, key_obj)
+    var bar = NULL
+    if cached != NULL and vm.peek_l(cached, SERIAL) == serial {
+        bar = cached
+    } else {
+        if cached != NULL {
+            detach_keyed(mut vm, cached)
+        }
+        let color = constant_at(mut vm, BAR_COLOR, i32.wrap(field_in(m, "color").as_int() ?? 6))
+        let style = constant_at(mut vm, BAR_STYLE, i32.wrap(field_in(m, "style").as_int() ?? 0))
+        bar = new_bar(mut vm, CRAFT_KEYED_BOSS_BAR, "\"\"", color, style, 0)
+        vm.put_r(bar, KEY, key_obj)
+        vm.put_l(bar, SERIAL, serial)
+        _ = try table_put(mut vm, all, key_obj, bar)
+    }
+    take_in_keyed(mut vm, bar, m)
+    return some(bar)
+}
+
+fn refresh_keyed(vm: mut Vm, bar: Ref) -> bool ! Thrown {
+    try vm.not_null(bar)
+    if not is_shared_keyed(vm, bar) {
+        return false
+    }
+    let id = try whole_key(vm, vm.peek_r(bar, KEY))
+    let serial = vm.peek_l(bar, SERIAL)
+    let got = vm.host.bags.boss_bar(id) else return true
+    if let Compound(m) = got {
+        if field_in(m, "serial").as_int() == some(serial) {
+            take_in_keyed(mut vm, bar, m)
+            return true
+        }
+    }
+    detach_keyed(mut vm, bar)
+    return false
+}
+
+fn tell_keyed(vm: mut Vm, bar: Ref, changes: List<(str, Tag)>) -> bool ! Thrown {
+    if not is_shared_keyed(vm, bar) {
+        return false
+    }
+    let id = try whole_key(vm, vm.peek_r(bar, KEY))
+    let serial = vm.peek_l(bar, SERIAL)
+    let updated = vm.host.bags.change_boss_bar(id, serial, changes) else return false
+    if not updated {
+        detach_keyed(mut vm, bar)
+        return false
+    }
+    return true
+}
+
 //@ org/bukkit/Server.createBossBar(Lorg/bukkit/NamespacedKey;Ljava/lang/String;Lorg/bukkit/boss/BarColor;Lorg/bukkit/boss/BarStyle;[Lorg/bukkit/boss/BarFlag;)Lorg/bukkit/boss/KeyedBossBar;
 pub fn create_keyed(vm: mut Vm, _this: Ref, key: Ref, title: Ref, color: Ref, style: Ref, flags: Ref) -> Ref ! Thrown {
     try need(mut vm, key, "key cannot be null")
@@ -276,12 +400,20 @@ pub fn create_keyed(vm: mut Vm, _this: Ref, key: Ref, title: Ref, color: Ref, st
     let bits = try array_flags(vm, flags)
     try vm.not_null(color)
     try vm.not_null(style)
-    let bar = new_bar(mut vm, CRAFT_KEYED_BOSS_BAR, text, color, style, bits)
+    let id = try whole_key(vm, key)
+    let bar = new_bar(mut vm, CRAFT_KEYED_BOSS_BAR, text.copy(), color, style, bits)
     vm.put_r(bar, KEY, key)
     // Empty until the plugin fills it, unlike a bar without a key.
     vm.put_d(bar, PROGRESS, 0.0)
     let store = kept(mut vm)
     let all = vm.peek_r(store, KEYED)
+    let previous = try table_get(mut vm, all, key)
+    if previous != NULL {
+        detach_keyed(mut vm, previous)
+    }
+    if let serial = vm.host.bags.create_boss_bar(id, json_tag(text), vm.peek_i(color, 0), vm.peek_i(style, 0), bits) {
+        vm.put_l(bar, SERIAL, serial)
+    }
     _ = try table_put(mut vm, all, key, bar)
     return bar
 }
@@ -289,6 +421,19 @@ pub fn create_keyed(vm: mut Vm, _this: Ref, key: Ref, title: Ref, color: Ref, st
 //@ org/bukkit/Server.getBossBar(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/boss/KeyedBossBar;
 pub fn get_keyed(vm: mut Vm, _this: Ref, key: Ref) -> Ref ! Thrown {
     try need(mut vm, key, "key cannot be null")
+    let id = try whole_key(vm, key)
+    if let got = vm.host.bags.boss_bar(id) {
+        if let Compound(m) = got {
+            return (try bar_from_tag(mut vm, m)) ?? NULL
+        }
+        let store = kept(mut vm)
+        let all = vm.peek_r(store, KEYED)
+        let old = try table_remove(mut vm, all, key)
+        if old != NULL {
+            detach_keyed(mut vm, old)
+        }
+        return NULL
+    }
     let store = kept(mut vm)
     let all = vm.peek_r(store, KEYED)
     return try table_get(mut vm, all, key)
@@ -296,14 +441,42 @@ pub fn get_keyed(vm: mut Vm, _this: Ref, key: Ref) -> Ref ! Thrown {
 
 //@ org/bukkit/Server.getBossBars()Ljava/util/Iterator;
 pub fn all_keyed(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
-    let store = kept(mut vm)
-    let all = values_of(vm, vm.peek_r(store, KEYED))
+    let all = keyed_bars(mut vm)
     let list = vm.new_list(all)
     return try (vm.hooks.iterator)(mut vm, list)
 }
 
-/// The bars plugins made with a key, for `Registry.BOSS_BARS`. Asking makes no store for them.
+/// The bars plugins made with a key (and the server's `/bossbar` bars), for `Registry.BOSS_BARS`.
 pub fn keyed_bars(vm: mut Vm) -> List<Ref> {
+    if let entries = vm.host.bags.boss_bars() {
+        var out: List<Ref> = []
+        var live: Set<String> = Set()
+        for one in entries {
+            let Compound(m) = one else continue
+            if let key = field_in(m, "key").as_str() {
+                live.insert(key)
+            }
+            if let ok(found) = bar_from_tag(mut vm, m) {
+                if let bar = found {
+                    out.push(bar)
+                }
+            }
+        }
+        let store = vm.single(BOSS_BARS)
+        let cached = vm.peek_r(store, KEYED)
+        if cached != NULL {
+            for bar in values_of(vm, cached) {
+                let k = vm.peek_r(bar, KEY)
+                if let ok(id) = whole_key(vm, k) {
+                    if not live.contains(id) {
+                        detach_keyed(mut vm, bar)
+                        if let ok(_) = table_remove(mut vm, cached, k) {}
+                    }
+                }
+            }
+        }
+        return out
+    }
     let store = vm.single(BOSS_BARS)
     let all = vm.peek_r(store, KEYED)
     return if all == NULL { [] } else { values_of(vm, all) }
@@ -311,6 +484,19 @@ pub fn keyed_bars(vm: mut Vm) -> List<Ref> {
 
 /// The bar with a whole key, or null.
 pub fn keyed_bar(vm: mut Vm, id: String) -> Ref ! Thrown {
+    if let got = vm.host.bags.boss_bar(id.copy()) {
+        if let Compound(m) = got {
+            return (try bar_from_tag(mut vm, m)) ?? NULL
+        }
+        let store = kept(mut vm)
+        let all = vm.peek_r(store, KEYED)
+        let key_obj = key_from_id(mut vm, id)
+        let old = try table_remove(mut vm, all, key_obj)
+        if old != NULL {
+            detach_keyed(mut vm, old)
+        }
+        return NULL
+    }
     for bar in keyed_bars(mut vm) {
         if (try whole_key(vm, vm.peek_r(bar, KEY))) == id {
             return bar
@@ -321,6 +507,17 @@ pub fn keyed_bar(vm: mut Vm, id: String) -> Ref ! Thrown {
 
 //@ org/bukkit/Server.removeBossBar(Lorg/bukkit/NamespacedKey;)Z
 pub fn remove_keyed(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
+    try need(mut vm, key, "key cannot be null")
+    let id = try whole_key(vm, key)
+    if let removed = vm.host.bags.remove_boss_bar(id) {
+        let store = kept(mut vm)
+        let all = vm.peek_r(store, KEYED)
+        let old = try table_remove(mut vm, all, key)
+        if old != NULL {
+            detach_keyed(mut vm, old)
+        }
+        return removed
+    }
     let bar = try get_keyed(mut vm, this, key)
     if bar == NULL {
         return false
@@ -335,6 +532,174 @@ pub fn remove_keyed(vm: mut Vm, this: Ref, key: Ref) -> bool ! Thrown {
 //@ org/bukkit/boss/KeyedBossBar.getKey()Lorg/bukkit/NamespacedKey;
 pub fn bar_key(vm: Vm, this: Ref) -> Ref ! Thrown {
     return try vm.get_r(this, KEY)
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.getTitle()Ljava/lang/String;
+pub fn keyed_get_title(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try refresh_keyed(mut vm, this)
+    return try get_title(mut vm, this)
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.setTitle(Ljava/lang/String;)V
+pub fn keyed_set_title(vm: mut Vm, this: Ref, title: Ref) ! Thrown {
+    let live = try refresh_keyed(mut vm, this)
+    let json = try bar_title(mut vm, title)
+    let made = component(mut vm, some(json.copy()))
+    try vm.set_r(this, TITLE, made)
+    if live {
+        _ = try tell_keyed(mut vm, this, [("title", json_tag(json))])
+    }
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.getColor()Lorg/bukkit/boss/BarColor;
+pub fn keyed_get_color(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try refresh_keyed(mut vm, this)
+    return try vm.get_r(this, COLOR)
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.setColor(Lorg/bukkit/boss/BarColor;)V
+pub fn keyed_set_color(vm: mut Vm, this: Ref, color: Ref) ! Thrown {
+    let live = try refresh_keyed(mut vm, this)
+    try vm.not_null(color)
+    try vm.set_r(this, COLOR, color)
+    if live {
+        let ordinal = try vm.get_i(color, 0)
+        _ = try tell_keyed(mut vm, this, [("color", Tag.Int(ordinal))])
+    }
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.getStyle()Lorg/bukkit/boss/BarStyle;
+pub fn keyed_get_style(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try refresh_keyed(mut vm, this)
+    return try vm.get_r(this, STYLE)
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.setStyle(Lorg/bukkit/boss/BarStyle;)V
+pub fn keyed_set_style(vm: mut Vm, this: Ref, style: Ref) ! Thrown {
+    let live = try refresh_keyed(mut vm, this)
+    try vm.not_null(style)
+    try vm.set_r(this, STYLE, style)
+    if live {
+        let ordinal = try vm.get_i(style, 0)
+        _ = try tell_keyed(mut vm, this, [("style", Tag.Int(ordinal))])
+    }
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.hasFlag(Lorg/bukkit/boss/BarFlag;)Z
+pub fn keyed_has_flag(vm: mut Vm, this: Ref, flag: Ref) -> bool ! Thrown {
+    _ = try refresh_keyed(mut vm, this)
+    return try has_flag(vm, this, flag)
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.addFlag(Lorg/bukkit/boss/BarFlag;)V
+pub fn keyed_add_flag(vm: mut Vm, this: Ref, flag: Ref) ! Thrown {
+    let live = try refresh_keyed(mut vm, this)
+    let bits = (try vm.get_i(this, FLAGS)) | (1 << try vm.get_i(flag, 0))
+    vm.put_i(this, FLAGS, bits)
+    if live {
+        _ = try tell_keyed(mut vm, this, [("flags", Tag.Int(bits))])
+    }
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.removeFlag(Lorg/bukkit/boss/BarFlag;)V
+pub fn keyed_remove_flag(vm: mut Vm, this: Ref, flag: Ref) ! Thrown {
+    let live = try refresh_keyed(mut vm, this)
+    let bits = (try vm.get_i(this, FLAGS)) & ~(1 << try vm.get_i(flag, 0))
+    vm.put_i(this, FLAGS, bits)
+    if live {
+        _ = try tell_keyed(mut vm, this, [("flags", Tag.Int(bits))])
+    }
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.getProgress()D
+pub fn keyed_get_progress(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    _ = try refresh_keyed(mut vm, this)
+    return vm.peek_d(this, PROGRESS)
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.setProgress(D)V
+pub fn keyed_set_progress(vm: mut Vm, this: Ref, to: f64) ! Thrown {
+    let live = try refresh_keyed(mut vm, this)
+    try possible_progress(mut vm, to)
+    let clamped = f32.nearest(to)
+    vm.put_d(this, PROGRESS, f64(clamped))
+    if live {
+        _ = try tell_keyed(mut vm, this, [("progress", Tag.Float(clamped))])
+    }
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.addPlayer(Lorg/bukkit/entity/Player;)V
+pub fn keyed_add_player(vm: mut Vm, this: Ref, player: Ref) ! Thrown {
+    let live = try refresh_keyed(mut vm, this)
+    try need(mut vm, player, "player == null")
+    if not try is_here(vm, player) {
+        return
+    }
+    let list = try vm.get_r(this, VIEWERS)
+    var all = listed(vm, list)
+    if not all.contains(player) {
+        all.push(player)
+        set_listed(mut vm, list, all)
+    }
+    if live {
+        let who = try uuid_of(vm, player)
+        _ = try tell_keyed(mut vm, this, [("add", Tag.List([uuid_tag(who)]))])
+    }
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.removePlayer(Lorg/bukkit/entity/Player;)V
+pub fn keyed_remove_player(vm: mut Vm, this: Ref, player: Ref) ! Thrown {
+    let live = try refresh_keyed(mut vm, this)
+    try need(mut vm, player, "player == null")
+    let list = try vm.get_r(this, VIEWERS)
+    var all = listed(vm, list)
+    all.retain(|p| p != player)
+    set_listed(mut vm, list, all)
+    if live {
+        let who = try uuid_of(vm, player)
+        _ = try tell_keyed(mut vm, this, [("remove", Tag.List([uuid_tag(who)]))])
+    }
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.removeAll()V
+pub fn keyed_remove_all(vm: mut Vm, this: Ref) ! Thrown {
+    let live = try refresh_keyed(mut vm, this)
+    let list = try vm.get_r(this, VIEWERS)
+    set_listed(mut vm, list, [])
+    if live {
+        _ = try tell_keyed(mut vm, this, [("clear", Tag.Byte(1))])
+    }
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.getPlayers()Ljava/util/List;
+pub fn keyed_get_players(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try refresh_keyed(mut vm, this)
+    return try get_players(mut vm, this)
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.isVisible()Z
+pub fn keyed_is_visible(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    _ = try refresh_keyed(mut vm, this)
+    return (try vm.get_i(this, VISIBLE)) != 0
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.setVisible(Z)V
+pub fn keyed_set_visible(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    let live = try refresh_keyed(mut vm, this)
+    try vm.set_i(this, VISIBLE, if on { 1 } else { 0 })
+    if live {
+        _ = try tell_keyed(mut vm, this, [("visible", Tag.Byte(if on { 1 } else { 0 }))])
+    }
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.show()V
+pub fn keyed_show_it(vm: mut Vm, this: Ref) ! Thrown {
+    try keyed_set_visible(mut vm, this, true)
+}
+
+//@ org/bukkit/craftbukkit/boss/CraftKeyedBossbar.hide()V
+pub fn keyed_hide_it(vm: mut Vm, this: Ref) ! Thrown {
+    try keyed_set_visible(mut vm, this, false)
 }
 
 //@ org/bukkit/boss/BossBar.getTitle()Ljava/lang/String;
