@@ -2230,6 +2230,66 @@ En spiller er i ferd med å ta resultatet fra en steinkutter, en vevstol eller e
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. |
 | `button` | `i32` | nei | Museknappen eller hurtigtasten. |
 
+## entity_tame
+
+Et vesen er i ferd med å få en spiller som eier, fordi spilleren matet det eller fordi hesten de rir på gir etter. Hendelsen utløses før noe av dette skjer, og aldri for et forsøk som mislykkes. Avbryter du, blir det et mislykket forsøk: Maten er brukt opp, og en hest som ris, kaster av spilleren. Ingen felter kan endres. Ved mating skjer ingenting, og maten blir igjen, hvis en handler fjerner eller flytter vesenet, endrer utstyret dets, eller endrer gjenstanden i hånden, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. For en hest som ris, regnes det som å avbryte hvis en handler flytter spilleren eller hesten, fjerner hesten eller endrer utstyret dens. Den utløses ikke når en rev eller ozelot begynner å stole på en spiller, for unger som er født tamme, eller for kommandoer og det plugins gjør.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som ville blitt eieren. |
+
+## entity_breed
+
+To vesener er i ferd med å få unger. Hendelsen utløses før ungen finnes og før noen av foreldrene endres, også for landsbyboere som har funnet en ledig seng, og for skilpadder, frosker og snusere, som legger egg. Avbryter du, blir det ingen unge, egg, erfaring eller fremskritt. Dyr er da ikke lenger forelsket og kan mates igjen med en gang. Landsbyboere oppfører seg som om de ikke fant noen seng, og maten de spiste, kommer ikke tilbake. Det regnes som å avbryte hvis en handler fjerner eller flytter en av foreldrene eller endrer utstyret dens. Ingen felter kan endres. Etterpå kommer `entity_spawn` med årsaken `breeding` for ungen. Avbryter du bare den, blir foreldrene som om de hadde fått ungen. Den utløses ikke for et spawn-egg brukt på et vesen, for egg som klekkes, eller når en allay eller shulker blir til to.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Forelderen som har turen sin nå. |
+| `partner` | [`handle:entity`](README.md#handles) | nei | Den andre forelderen. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som matet `entity`, ellers den som matet `partner`. Mangler hvis ingen av dem er pålogget, og for landsbyboere. Valgfritt. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nei | Entitetstypen til ungen, eller til det som kommer ut av eggene. |
+| `egg` | `bool` | nei | Om de legger egg i stedet. |
+
+## entity_shear
+
+En saks er i ferd med å ta noe av et vesen: ull, sopp, et gresskar, blomsten til en kobbergolem, blokken i en svovelkube, eller en sal, et teppe, seletøy eller ulverustning. Hendelsen utløses både for spillere og for utskytere, før noe faller og før saksen slites. Avbryter du, blir vesenet og saksen som de var, og en utskyter klikker slik den gjør når den mislykkes. Ingen felter kan endres. Det samme skjer hvis en handler fjerner eller flytter vesenet, endrer utstyret dets, eller endrer gjenstanden i hånden, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. For en soppku følger `entity_convert` før noe faller. Den utløses ikke for et bånd som klippes, for bikuber eller for det plugins gjør.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren med saksen. Valgfritt. |
+| `pos` | `block_pos` | nei | Utskyteren, i verdenen til vesenet. Valgfritt. |
+| `tool` | `item` | nei | Saksen. |
+| `equipment` | `item` | nei | Det vesenet har på seg eller holder, som ville falt av. Mangler for ull, sopp og et gresskar. Valgfritt. |
+
+## entity_convert
+
+Et vesen er i ferd med å bli til en annen art. Ingenting av det nye finnes ennå. Avbryter du, blir det som det er, og en ventetid som gikk ut, starter helt på nytt, så en zombie i vann blir det ikke spurt om igjen før etter den. En zombielandsbyboer må kureres på nytt, og et rumpetroll begynner å vokse fra starten. En landsbyboer som drepes av en zombie, dør som av et hvilket som helst annet slag, lynet skader en gris eller landsbyboer som det skader andre, og en soppku blir ikke klippet. Det regnes som å avbryte hvis en handler fjerner eller flytter vesenet eller endrer utstyret dets. Annet en handler gjør med vesenet, som skade eller en effekt, kan komme etter at det er blitt til det nye og gå tapt, så avbryt også hvis det må telle. Ingen felter kan endres. Etterpå kommer `entity_spawn` med årsaken `conversion` for det nye. Den utløses ikke for slim som deler seg, for en kobbergolem som blir en statue, for vesener i en chunk som lastes, eller for det plugins gjør.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet slik det er nå. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nei | Entitetstypen det blir til. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nei | Årsaken. Senere versjoner kan legge til flere. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som klipper en soppku. Mangler ellers. Valgfritt. |
+
 ## entity_change_block
 
 En entitet skal til å endre en blokk: en enderman tar eller setter ned en, en fallende blokk lander, en sau gresser, en zombie bryter ned en dør, en mob eller en spiller tråkker ned åkerjord, en spiller spiser av en kake, setter et lys på en, fyller en kompostbinge, bearbeider en blokk med hakke, spade eller øks, vokser kobber, setter et enderøye i en ramme, heller vann på jord, børster mistenkelig sand eller grus, plukker glødebær, får redstonemalm til å lyse, smelter puddersnø eller vipper et stort dryppblad, en brennende pil tenner TNT, en kastet vannflaske slukker en ild, en ravager eller en wither knuser det som står i veien, eller en båt en vannlilje. Avbryter du, blir blokken som den er. En fallende blokk som nektes, blir borte og slipper ingenting.
@@ -2330,7 +2390,7 @@ En spiller kaster ut en fiskestang eller drar den inn, eller en fisk kommer, bit
 
 ## player_shear
 
-En spiller skal til å klippe en mob. Avbryter du, blir moben og saksen som de er.
+En spiller skal til å klippe en mob, og det er avgjort hva som kommer av. Avbryter du, blir moben og saksen som de er. `entity_shear` spør før det og kommer først. Den gjelder også for en sal og annet en mob har på seg.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -2478,7 +2538,7 @@ Båndet til en entitet skal til å festes til noe, eller løsner. Gjør en spill
 
 ## entity_tamed
 
-En spiller har temmet en mob. Avbryter du, er den fortsatt vill, som om det ikke hadde virket.
+En spiller har nettopp temmet en mob. Den er alt spillerens når en handler hører om det. Avbryter du, blir den vill igjen, som om det ikke hadde virket. `entity_tame` spør før alt dette og kommer først.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -2724,7 +2784,7 @@ En kastet eliksir gikk i stykker, før den gjør noe med noen. Avbryter du, virk
 
 ## entity_birth
 
-To dyr eller landsbyboere skal til å få en unge. Avbryter du, blir den ikke født. `entity_coming` kommer etterpå. Sendes ikke for dem som legger egg eller gyter: skilpadder, frosker og snusere.
+To dyr eller landsbyboere skal til å få en unge, som alt er laget, med alt den har fra dem. Avbryter du, blir den ikke født. `entity_breed` spør før den finnes og kommer først. `entity_coming` kommer etterpå. Sendes ikke for dem som legger egg eller gyter: skilpadder, frosker og snusere.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

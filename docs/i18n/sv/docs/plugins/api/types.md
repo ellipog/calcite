@@ -1311,6 +1311,21 @@ Hur ett blocktillstånd skulle klara sig på en position, som bitarna från `blo
 | `survives` | 1 | Det kan stå kvar där, som en fackla ovanpå sten. Att något annat är i vägen räknas inte. |
 | `suffocates` | 2 | Den som har huvudet i det kvävs. En shulkerlåda måste vara stängd. |
 
+### ConversionCause
+
+Varför en varelse blir en annan i `entity_convert`. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `drowning` | 0 | En zombie, ökenzombie eller `frostbite` var under vatten för länge. |
+| `freezing` | 1 | Ett skelett, en zombie, ökenzombie eller drunknad var i pudersnö för länge. |
+| `curing` | 2 | Botandet av en bybozombie är klart. |
+| `infection` | 3 | En zombie dödade en bybo. |
+| `lightning` | 4 | Blixten slog ner i en gris eller en bybo. |
+| `zombification` | 5 | En piglin, piglinbuse eller hoglin var utanför Nether för länge. |
+| `growth` | 6 | Ett grodyngel växte upp. |
+| `shearing` | 7 | En svampko klipptes. |
+
 ### NetPayloadKind
 
 Orsaken till nätverksanropet. Senare versioner kan lägga till fler fall, men indata som redan har ett av dem behåller det.

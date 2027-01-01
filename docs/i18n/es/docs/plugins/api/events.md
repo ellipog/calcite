@@ -2230,6 +2230,66 @@ Un jugador está a punto de recoger el resultado de un cortapiedras, un telar o 
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | La acción del clic. |
 | `button` | `i32` | no | El botón del ratón o la tecla de la barra de acceso rápido. |
 
+## entity_tame
+
+Una criatura está a punto de tener a un jugador como dueño, porque le dio de comer o porque el caballo que monta cede. Se dispara antes de que ocurra nada de eso, y nunca por un intento fallido. Al cancelar, pasa a ser un intento fallido: la comida se gasta y el caballo tira al jugador. No se puede cambiar ningún campo. Al dar de comer, no ocurre nada y la comida se conserva si un manejador elimina o mueve a la criatura, cambia su equipo, o cambia el objeto en la mano, la ranura seleccionada de la barra de acceso rápido, el menú, el mundo, el modo de juego o la posición del jugador. Con un caballo montado, mover al jugador o al caballo, eliminar al caballo o cambiar su equipo cuenta como cancelar. No lo disparan un zorro u ocelote que empieza a confiar en un jugador, las crías que nacen domesticadas, los comandos ni lo que hacen los plugins.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que sería su dueño. |
+
+## entity_breed
+
+Dos criaturas están a punto de tener una cría. Se dispara antes de que exista la cría y de que cambie ninguno de los padres, también con aldeanos que han encontrado una cama libre y con tortugas, ranas y sniffers, que ponen huevos. Al cancelar no hay cría, huevo, experiencia ni progreso. Los animales dejan de estar en celo y se les puede volver a alimentar enseguida. Los aldeanos actúan como si no hubieran encontrado cama, y la comida que gastaron no vuelve. Eliminar o mover a uno de los padres, o cambiar su equipo, cuenta como cancelar. No se puede cambiar ningún campo. Después llega `entity_spawn` con el motivo `breeding` para la cría. Si solo se cancela ese, los padres quedan como si la hubieran tenido. No lo disparan un huevo generador usado sobre una criatura, los huevos que eclosionan, ni un allay o un shulker que se duplica.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | El progenitor al que le toca. |
+| `partner` | [`handle:entity`](README.md#handles) | no | El otro progenitor. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que alimentó a `entity` o, si no, el que alimentó a `partner`. No está si ninguno está conectado, ni con aldeanos. Opcional. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | no | El tipo de entidad de la cría, o de lo que sale de los huevos. |
+| `egg` | `bool` | no | Si en su lugar ponen huevos. |
+
+## entity_shear
+
+Unas tijeras están a punto de quitarle algo a una criatura: lana, setas, una calabaza, la flor de un gólem de cobre, el bloque de un cubo de azufre, o una silla de montar, alfombra, arnés o armadura de lobo. Se dispara con jugadores y con dispensadores, antes de que caiga nada y de que se gasten las tijeras. Al cancelar, la criatura y las tijeras quedan como estaban, y el dispensador suena como cuando falla. No se puede cambiar ningún campo. Ocurre lo mismo si un manejador elimina o mueve a la criatura, cambia su equipo, o cambia el objeto en la mano, la ranura seleccionada de la barra de acceso rápido, el menú, el mundo, el modo de juego o la posición del jugador. Con una champivaca, `entity_convert` llega después y antes de que caiga nada. No lo disparan una rienda cortada, una colmena ni lo que hacen los plugins.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que usa las tijeras. Opcional. |
+| `pos` | `block_pos` | no | El dispensador, en el mundo de la criatura. Opcional. |
+| `tool` | `item` | no | Las tijeras. |
+| `equipment` | `item` | no | Lo que la criatura lleva o sostiene y perdería. No está con la lana, las setas ni la calabaza. Opcional. |
+
+## entity_convert
+
+Una criatura está a punto de convertirse en otra. De la nueva todavía no existe nada. Al cancelar se queda como está, y una espera que se agotó vuelve a empezar completa, así que por un zombi en el agua solo se pregunta de nuevo después de ella. A un aldeano zombi hay que curarlo otra vez, y un renacuajo vuelve a crecer desde el principio. Un aldeano al que mata un zombi muere como con cualquier otro golpe, un rayo daña a un cerdo o a un aldeano como a los demás, y la champivaca no se esquila. Eliminar o mover a la criatura, o cambiar su equipo, cuenta como cancelar. Lo demás que un manejador le haga a la criatura, como daño o un efecto, puede llegar después de la conversión y perderse, así que cancela también si tiene que contar. No se puede cambiar ningún campo. Después llega `entity_spawn` con el motivo `conversion` para la nueva. No lo disparan los slimes que se dividen, un gólem de cobre que se vuelve estatua, las criaturas de un chunk que se carga ni lo que hacen los plugins.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura tal como es ahora. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | no | El tipo de entidad en el que se convierte. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | no | El motivo. Versiones posteriores pueden añadir más. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que esquila una champivaca. No está en los demás casos. Opcional. |
+
 ## entity_change_block
 
 Una entidad está a punto de cambiar un bloque: un enderman coge o deja uno, un bloque que cae se asienta, una oveja pasta, un zombi rompe una puerta, una criatura o un jugador pisotea tierra de cultivo, un jugador come de una tarta, le pone una vela, llena un compostador, trabaja un bloque con una azada, una pala o un hacha, encera cobre, pone un ojo de ender en un marco, vierte agua sobre tierra, cepilla arena o grava sospechosa, recoge bayas luminosas, ilumina mena de redstone, derrite nieve polvo o inclina una foliogota grande, una flecha en llamas prende dinamita, una botella de agua arrojada apaga un fuego, un devastador o un wither rompe lo que le estorba, o una barca un nenúfar. Cancelar deja el bloque como está. Un bloque que cae y se rechaza desaparece y no suelta nada.
@@ -2330,7 +2390,7 @@ Un jugador lanza una caña de pescar o la recoge, o un pez se acerca, pica o se 
 
 ## player_shear
 
-Un jugador está a punto de esquilar a una criatura. Cancelar deja a la criatura y las tijeras como están.
+Un jugador está a punto de esquilar a una criatura, y ya está decidido qué se le quita. Cancelar deja a la criatura y las tijeras como están. `entity_shear` pregunta antes de eso y llega primero. También es el evento para una silla de montar y otras cosas que lleva una criatura.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -2478,7 +2538,7 @@ La correa de una entidad está a punto de atarse a algo, o se suelta. Cancelar l
 
 ## entity_tamed
 
-Un jugador ha domado a una criatura. Cancelar la deja salvaje, como si no hubiera funcionado.
+Un jugador acaba de domar a una criatura. Ya es suya cuando un manejador se entera. Cancelar la vuelve salvaje, como si no hubiera funcionado. `entity_tame` pregunta antes de todo eso y llega primero.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -2724,7 +2784,7 @@ Una poción arrojada se rompió, antes de que le haga nada a nadie. Cancelar evi
 
 ## entity_birth
 
-Dos animales o aldeanos están a punto de tener una cría. Cancelar impide que nazca. `entity_coming` llega después. No se envía para los que ponen huevos o desovan: tortugas, ranas y olfateadores.
+Dos animales o aldeanos están a punto de tener una cría, que ya está hecha, con todo lo que recibe de ellos. Cancelar impide que nazca. `entity_breed` pregunta antes de que exista y llega primero. `entity_coming` llega después. No se envía para los que ponen huevos o desovan: tortugas, ranas y olfateadores.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

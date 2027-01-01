@@ -2230,6 +2230,66 @@ En spelare ska just ta resultatet från en stenskärare, en vävstol eller ett k
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
 | `button` | `i32` | nej | Musknappen eller tangenten för snabbfältet. |
 
+## entity_tame
+
+En varelse ska just få en spelare som ägare, för att spelaren matade den eller för att hästen de rider ger med sig. Händelsen utlöses innan något av det sker, och aldrig för ett försök som misslyckas. Om du avbryter blir det ett misslyckat försök: maten är förbrukad, och en häst som rids kastar av spelaren. Inga fält kan ändras. Vid matning händer ingenting och maten finns kvar om en hanterare tar bort eller flyttar varelsen, ändrar dess utrustning, eller ändrar spelarens föremål i handen, valda plats i snabbfältet, meny, värld, spelläge eller position. För en häst som rids räknas det som att avbryta om en hanterare flyttar spelaren eller hästen, tar bort hästen eller ändrar dess utrustning. Den utlöses inte när en räv eller ozelot börjar lita på en spelare, för ungar som föds tama, eller för kommandon och det plugins gör.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Varelsen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som skulle bli ägaren. |
+
+## entity_breed
+
+Två varelser ska just få ungar. Händelsen utlöses innan ungen finns och innan någon av föräldrarna ändras, även för bybor som har hittat en ledig säng och för sköldpaddor, grodor och snifflare, som lägger ägg. Om du avbryter blir det ingen unge, inget ägg, ingen erfarenhet och inget framsteg. Djur är då inte längre kära och kan matas igen direkt. Bybor beter sig som om de inte hittade någon säng, och maten de åt kommer inte tillbaka. Det räknas som att avbryta om en hanterare tar bort eller flyttar en förälder eller ändrar dess utrustning. Inga fält kan ändras. Sedan följer `entity_spawn` med orsaken `breeding` för ungen. Avbryts bara den blir föräldrarna som om de hade fått ungen. Den utlöses inte för ett spawnägg som används på en varelse, för ägg som kläcks eller när en allay eller shulker blir två.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Föräldern som är i tur. |
+| `partner` | [`handle:entity`](README.md#handles) | nej | Den andra föräldern. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som matade `entity`, annars den som matade `partner`. Saknas om ingen av dem är online, och för bybor. Valfritt. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nej | Entitetstypen för ungen, eller för det som kommer ur äggen. |
+| `egg` | `bool` | nej | Om de lägger ägg i stället. |
+
+## entity_shear
+
+En sax ska just ta något från en varelse: ull, svampar, en pumpa, en koppargolems blomma, blocket i en svavelkub, eller en sadel, matta, sele eller vargrustning. Händelsen utlöses för både spelare och utskjutare, innan något faller och innan saxen slits. Om du avbryter förblir varelsen och saxen som de var, och en utskjutare klickar som när den misslyckas. Inga fält kan ändras. Samma sak händer om en hanterare tar bort eller flyttar varelsen, ändrar dess utrustning, eller ändrar spelarens föremål i handen, valda plats i snabbfältet, meny, värld, spelläge eller position. För en svampko följer `entity_convert` innan något faller. Den utlöses inte för ett koppel som klipps av, för bikupor eller för det plugins gör.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Varelsen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren med saxen. Valfritt. |
+| `pos` | `block_pos` | nej | Utskjutaren, i varelsens värld. Valfritt. |
+| `tool` | `item` | nej | Saxen. |
+| `equipment` | `item` | nej | Det varelsen bär eller håller som skulle falla av. Saknas för ull, svampar och en pumpa. Valfritt. |
+
+## entity_convert
+
+En varelse ska just bli en annan sort. Inget av den nya finns ännu. Om du avbryter förblir den som den är, och en väntan som gått ut börjar om helt, så om en zombie i vatten frågas det inte igen förrän efter den. En bybozombie måste botas på nytt, och ett grodyngel börjar växa från början. En bybo som dödas av en zombie dör som av vilket annat slag som helst, blixten skadar en gris eller bybo som den skadar andra, och en svampko klipps inte. Det räknas som att avbryta om en hanterare tar bort eller flyttar varelsen eller ändrar dess utrustning. Annat som en hanterare gör med varelsen, som skada eller en effekt, kan komma efter förvandlingen och gå förlorat, så avbryt också om det måste räknas. Inga fält kan ändras. Sedan följer `entity_spawn` med orsaken `conversion` för den nya. Den utlöses inte för slem som delar sig, för en koppargolem som blir en staty, för varelser i en chunk som laddas eller för det plugins gör.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Varelsen som den är nu. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nej | Entitetstypen den blir. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nej | Orsaken. Senare versioner kan lägga till fler. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som klipper en svampko. Saknas annars. Valfritt. |
+
 ## entity_change_block
 
 En entitet ska just ändra ett block: en enderman tar eller ställer ner ett, ett fallande block landar, ett får betar, en zombie slår sönder en dörr, en mobb eller en spelare trampar ner åkerjord, en spelare äter av en tårta, sätter ett ljus på en, fyller en kompost, bearbetar ett block med hacka, spade eller yxa, vaxar koppar, sätter ett enderöga i en ram, häller vatten på jord, borstar misstänkt sand eller grus, plockar lysbär, får redstonemalm att lysa, smälter pudersnö eller tippar ett stort droppblad, en brinnande pil tänder TNT, en kastad vattenflaska släcker en eld, en ravager eller en wither krossar det som står i vägen, eller en båt ett näckrosblad. Att avbryta låter blocket vara. Ett fallande block som nekas försvinner och släpper inget.
@@ -2330,7 +2390,7 @@ En spelare kastar ut ett fiskespö eller drar in det, eller en fisk kommer, napp
 
 ## player_shear
 
-En spelare ska just klippa en mobb. Att avbryta låter mobben och saxen vara som de är.
+En spelare ska just klippa en mobb, och det är avgjort vad som kommer av. Att avbryta låter mobben och saxen vara som de är. `entity_shear` frågar före det och kommer först. Den gäller också för en sadel och annat som en mobb bär.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -2478,7 +2538,7 @@ En entitets koppel ska just knytas fast vid något, eller lossnar. Att avbryta h
 
 ## entity_tamed
 
-En spelare har tämjt en mobb. Att avbryta låter den vara vild, som om det inte hade lyckats.
+En spelare har just tämjt en mobb. Den är redan spelarens när en hanterare får veta det. Att avbryta gör den vild igen, som om det inte hade lyckats. `entity_tame` frågar före allt detta och kommer först.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -2724,7 +2784,7 @@ En kastad brygd gick sönder, innan den gör något med någon. Att avbryta hind
 
 ## entity_birth
 
-Två djur eller bybor ska just få en unge. Att avbryta hindrar att den föds. `entity_coming` kommer efteråt. Skickas inte för dem som lägger ägg eller rom: sköldpaddor, grodor och sniffare.
+Två djur eller bybor ska just få en unge, som redan är gjord, med allt den har från dem. Att avbryta hindrar att den föds. `entity_breed` frågar innan den finns och kommer först. `entity_coming` kommer efteråt. Skickas inte för dem som lägger ägg eller rom: sköldpaddor, grodor och sniffare.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

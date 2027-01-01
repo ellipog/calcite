@@ -1311,6 +1311,21 @@ Jak stan bloku sprawdziłby się na danej pozycji, jako bity z `block_check`. Sp
 | `survives` | 1 | Może tam pozostać, jak pochodnia na kamieniu. To, że miejsce zajmuje coś innego, nie ma znaczenia. |
 | `suffocates` | 2 | Dusi tego, kto ma w nim głowę. Shulkerowa skrzynia musi być zamknięta. |
 
+### ConversionCause
+
+Dlaczego stworzenie zmienia się w inne w `entity_convert`. Późniejsze wersje mogą dodać kolejne przyczyny.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `drowning` | 0 | Zombie, posuch lub `frostbite` był zbyt długo pod wodą. |
+| `freezing` | 1 | Szkielet, zombie, posuch lub utopiec był zbyt długo w sypkim śniegu. |
+| `curing` | 2 | Leczenie osadnika zombie dobiegło końca. |
+| `infection` | 3 | Zombie zabił osadnika. |
+| `lightning` | 4 | Piorun uderzył w świnię lub osadnika. |
+| `zombification` | 5 | Piglin, piglin brutal lub hoglin był zbyt długo poza Netherem. |
+| `growth` | 6 | Kijanka dorosła. |
+| `shearing` | 7 | Ostrzyżono grzybową krowę. |
+
 ### NetPayloadKind
 
 Powód wywołania sieciowego. Kolejne wersje mogą dodać więcej przypadków, ale dane, które już mają jeden z nich, go zachowają.

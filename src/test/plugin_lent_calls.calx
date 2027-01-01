@@ -2,13 +2,14 @@
 /// a call does to them goes no further than it did with a copy: where it fails, panics or is stopped,
 /// neither the game mode it set nor the entity IDs it drew are there for the next call, and where it
 /// ends well, both are. The bindings themselves are back after each, and no call leaves another
-/// plugin's API version in them, though each goes by its own plugin's. The tasks of a plugin with a live
-/// instance aren't lent them: they run in its memory, which they share, till one panics.
+/// plugin's API version in them, though each goes by its own plugin's, a live one too (CAL-4190). The
+/// tasks of a plugin with a live instance aren't lent them: they run in its memory, which they share,
+/// till one panics.
 module test.plugin_lent_calls
 
 import nbt.snbt.{parse}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{ABI_MINOR, AbiHandle, CALL_KIND_TASK, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, SCOPE_REGION}
+import plugin.abi_v1.{ABI_MINOR, AbiHandle, CALL_KIND_TASK, HANDLE_PLAYER, HANDLE_WORLD, PlayerInfo, SCOPE_LIVE, SCOPE_REGION}
 import plugin.host.{EntityDraws, OnlinePlayer, PlayerItems}
 import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost}
@@ -57,9 +58,10 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
 }
 "#
 
-// Counts its calls in its live instance. Task 3 panics.
+// Counts its calls in its live instance. Task 3 panics, and 5 says whether the player's first two stacks
+// look the same, as they do to a plugin for an API version before 1.56.
 const KEEPER: str = #"
-import calcite.{LOG_LEVEL_INFO, RegionCtx}
+import calcite.{LOG_LEVEL_INFO, Player, RegionCtx}
 import calcite.abi
 
 struct Count {
@@ -73,6 +75,11 @@ impl abi.LiveInstance for Count {
         self.calls += 1
         RegionCtx { token: ctx }.log(LOG_LEVEL_INFO, "call {self.calls}")!
         if target == 3 { panic("lost count") }
+        if target == 5 {
+            let region = RegionCtx { token: ctx }
+            let bag = region.player_inventory(Player { raw: region.server_players()![0].player })!
+            region.log(LOG_LEVEL_INFO, "the same {region.inventory_get(bag, 0)! == region.inventory_get(bag, 1)!}")!
+        }
         return 0
     }
 }
@@ -105,11 +112,12 @@ fn next_id(host: PluginHost) -> i32 {
     return d.ids.take()
 }
 
-// Calls task `target` of plugin `id`, and gives what it told and its fault, empty where it has none.
-fn ask(host: mut PluginHost, target: u64, id: str = "clerk") -> (String, String) {
+// Calls task `target` of plugin `id` in `scope`, and gives what it told and its fault, empty where it has
+// none.
+fn ask(host: mut PluginHost, target: u64, id: str = "clerk", scope: u32 = SCOPE_REGION) -> (String, String) {
     host.new_tick()
     let at = host.find(String(id))!
-    _ = host.call(at, String("task"), SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, target, [])
+    _ = host.call(at, String("task"), scope, Budget.Tick, CALL_KIND_TASK, target, [])
     var told = String()
     var wrong = String()
     for n in host.take_notices() {
@@ -136,7 +144,7 @@ pub fn main() {
         println("ok")
         return
     }
-    _ = build_plugin(dir.copy(), "keeper", String(KEEPER), "\"live\"", api: "1.100", interrupt: true)
+    _ = build_plugin(dir.copy(), "keeper", String(KEEPER), "\"live\"", api: "1.50", interrupt: true)
     run_child("plugin_lent_calls", CHILD, dir)
     println("ok")
 }
@@ -171,6 +179,10 @@ fn calls(dir: String) {
     for (target, want) in [(0u64, "call 1"), (0, "call 2"), (3, "call 3"), (0, "call 1")] {
         let (count, failed) = ask(mut host, target, id: "keeper")
         assert(count == want and failed.is_empty() == (target != 3), "the live plugin's task {target} told {count}, not {want}: {failed}")
+    }
+    for (scope, what) in [(SCOPE_REGION, "an ordinary"), (SCOPE_LIVE, "a live")] {
+        let (same, failed) = ask(mut host, 5, id: "keeper", scope: scope)
+        assert(same == "the same true" and failed.is_empty(), "{what} call of an older plugin told {same}: {failed}")
     }
     host.shutdown()
 }
