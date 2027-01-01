@@ -2126,6 +2126,11 @@ impl Columns {
         }
     }
 
+    fn needs_hopper_flush(self, k: i64) -> bool {
+        let batch = self.hopper_batch else return false
+        return batch.chunks.contains(k) or batch.neighbors.contains(k)
+    }
+
     // Takes out the body of the column at `k`, if it has one, with its rest back in it, with the
     // block entities it has now where a block set changed them, and those still waiting as they
     // were saved (CAL-913).
@@ -2137,10 +2142,7 @@ impl Columns {
         cf_clear(mut self.chunk_flags, mut self.grid_flags, self.cf_origin_x, self.cf_origin_z, k, CF_FLAT)
         self.update_flat_around(k)
         self.note_arrived(k)
-        let needs_hopper_flush = if let batch = self.hopper_batch {
-            batch.chunks.contains(k) or batch.neighbors.contains(k)
-        } else { false }
-        if needs_hopper_flush {
+        if self.needs_hopper_flush(k) {
             _ = self.flush_hoppers()
         }
         self.invalidate_rtick()
@@ -6820,6 +6822,7 @@ impl Level {
         self.drop_chunk_vibrations(k)
         let tracked = self.tracks_weather_readiness()
         let before = tracked and self.weather_ready_key(k)
+        self.flush_hoppers()
         self.columns.put(k, column)
         if tracked { self.note_weather_readiness(k, before) }
     }
@@ -6827,6 +6830,9 @@ impl Level {
     fn take_column_body(mut self, k: i64) -> Body? {
         let tracked = self.tracks_weather_readiness()
         let before = tracked and self.weather_ready_key(k)
+        if self.columns.slots.contains(k) and self.columns.needs_hopper_flush(k) {
+            self.flush_hoppers()
+        }
         let column = self.columns.take(k)
         if not self.flat_zooms.is_empty() { self.flat_zooms.remove(k) }
         if not self.flat_kept.is_empty() { self.flat_kept.remove(k) }
@@ -38585,6 +38591,81 @@ fn mob_terrain_keeps_block_entity_led_as_it_was() {
     assert(led_value(terrain, k, pos, "q") == none)
     let fresh = level.mob_terrain(none)
     assert(led_value(fresh, k, pos, "total_mobs_spawned") == some(Tag.Int(1)))
+}
+
+// Putting a column or taking a column in or beside a live hopper batch flushes that batch into
+// its chunks' raw block-entity maps, so those flushed chunks must be marked for mob terrain
+// updates as well (CAL-2570).
+@test
+fn mob_terrain_marks_chunks_flushed_by_column_put_and_take() {
+    var level = Level.new(0, 0)
+    level.opened = true
+    level.set_bounds(0, 16, 0)
+    level.check_terrain = true
+    let k0 = ChunkPos { x: 0, z: 0 }.pack()
+    let k_neighbor = ChunkPos { x: 1, z: 0 }.pack()
+    let k_other = ChunkPos { x: 4, z: 0 }.pack()
+    let table = BlockStates.new([1], [1], 1)
+    for k in [k0, k_neighbor] {
+        level.accept(k, Loaded.Generate)
+        level.lit.insert(k)
+        level.sync_loaded(k)
+        level.confirm_at(k, FULL)
+        level.columns.put_live(k, Chunk.new(table, 0, 1, 0))
+    }
+    let pos = BlockPos { x: 5, y: 2, z: 3 }
+    var hopper = JavaHashMap<String, Tag>()
+    hopper.insert(String("id"), Tag.Str(String("minecraft:hopper")))
+    hopper.insert(String("x"), Tag.Int(pos.x))
+    hopper.insert(String("y"), Tag.Int(pos.y))
+    hopper.insert(String("z"), Tag.Int(pos.z))
+    hopper.insert(String("TransferCooldown"), Tag.Int(8))
+    level.put_block_entity_tag(pos.x, pos.y, pos.z, Tag.Compound(hopper))
+
+    // Case 1: putting an unrelated column flushes the live batch.
+    var put_batch = HopperBatch { cooldown: 3, moved: 0 }
+    put_batch.chunks.push(k0)
+    put_batch.neighbors.push(k_neighbor)
+    put_batch.roles.insert(pos, -1)
+    level.columns.hopper_batch = some(put_batch)
+    var terrain = level.mob_terrain(none)
+    level.put_column_body(k_other, Body.Flat)
+    level.mark_terrain_dirty(k_other)
+    assert(level.columns.hopper_batch == none)
+    assert(level.columns.terrain_dirty.contains(k0))
+    terrain = level.mob_terrain(some(terrain))
+    assert(led_value(terrain, k0, pos, "TransferCooldown") == some(Tag.Int(3)))
+
+    // Case 2: taking a neighboring column flushes the live batch.
+    var take_batch = HopperBatch { cooldown: 1, moved: 0 }
+    take_batch.chunks.push(k0)
+    take_batch.neighbors.push(k_neighbor)
+    take_batch.roles.insert(pos, -1)
+    level.columns.hopper_batch = some(take_batch)
+    level.mark_terrain_global()
+    terrain = level.mob_terrain(some(terrain))
+    assert(level.take_column_body(k_neighbor) != none)
+    level.mark_terrain_dirty(k_neighbor)
+    assert(level.columns.hopper_batch == none)
+    assert(level.columns.terrain_dirty.contains(k0))
+    terrain = level.mob_terrain(some(terrain))
+    assert(led_value(terrain, k0, pos, "TransferCooldown") == some(Tag.Int(1)))
+
+    // Case 3: taking an unrelated or absent column keeps the live batch intact.
+    var keep_batch = HopperBatch { cooldown: 2, moved: 0 }
+    keep_batch.chunks.push(k0)
+    keep_batch.neighbors.push(k_neighbor)
+    keep_batch.roles.insert(pos, -1)
+    level.columns.hopper_batch = some(keep_batch)
+    level.mark_terrain_global()
+    terrain = level.mob_terrain(some(terrain))
+    assert(level.take_column_body(k_neighbor) == none)
+    assert(level.columns.hopper_batch != none)
+    assert(level.take_column_body(k_other) != none)
+    level.mark_terrain_dirty(k_other)
+    assert(level.columns.hopper_batch != none)
+    terrain = level.mob_terrain(some(terrain))
+    assert(led_value(terrain, k0, pos, "TransferCooldown") == some(Tag.Int(2)))
 }
 
 @test
