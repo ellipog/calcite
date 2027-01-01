@@ -703,7 +703,7 @@ Result: [`layout:WorldState`](types.md#worldstate). The world's state.
 
 ## world_game_rule
 
-Reads a game rule in a loaded world. Worlds share their rules, but `pvp` and `spawn_mobs` give what `world_set_pvp` and `world_set_spawning` set for this world. Returns `not_found` for a rule the server doesn't have, or one whose experiment is off, `stale_handle` for a world that isn't loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened, `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads.
+Reads a game rule in a loaded world. For `pvp`, `spawn_mobs` and `natural_health_regeneration`, it returns this world's override when set. Returns `not_found` for a rule the server doesn't have, or one whose experiment is off, `stale_handle` for a world that isn't loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened, `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1009,5 +1009,47 @@ int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The plugin's dynamic Anvil world. |
+
+Returns 0 on success.
+
+## world_set_game_rule
+
+Queues a saved override for one dimension at the tick barrier. The global rule stays unchanged.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `rule` | `str` | Currently only `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` or an empty string to inherit the global rule. |
+
+Returns 0 on success.
+
+## world_set_border_effects
+
+Queues border warnings and damage together. All values must be finite and nonnegative.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `distance` | `i32` | Warning distance in blocks. |
+| `ticks` | `i32` | Warning time in ticks. |
+| `buffer` | `f64` | Safe distance outside the border in blocks. |
+| `damage` | `f64` | Damage per block beyond the buffer. |
 
 Returns 0 on success.

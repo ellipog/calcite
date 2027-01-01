@@ -703,7 +703,7 @@ Resultat: [`layout:WorldState`](types.md#worldstate). Världens tillstånd.
 
 ## world_game_rule
 
-Läser en spelregel i en inläst värld. Världarna delar regler, men `pvp` och `spawn_mobs` ger det som `world_set_pvp` och `world_set_spawning` har satt för den här världen. Ger `not_found` för en regel som servern inte har, eller en vars experiment är avstängt, `stale_handle` för en värld som inte är inläst, `pending` för en som fortfarande öppnas, `io_error` för en som inte kunde öppnas, `bad_handle` för ett handtag som inte är en världs och `wrong_phase` medan pluginen laddas.
+Läser en spelregel i en inläst värld. För `pvp`, `spawn_mobs` och `natural_health_regeneration` får du världens eget värde om en plugin har angett det. Ger `not_found` för en regel som servern inte har, eller en vars experiment är avstängt, `stale_handle` för en värld som inte är inläst, `pending` för en som fortfarande öppnas, `io_error` för en som inte kunde öppnas, `bad_handle` för ett handtag som inte är en världs och `wrong_phase` medan pluginen laddas.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1009,5 +1009,47 @@ int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Pluginens dynamiska Anvil-värld. |
+
+Returnerar 0 vid framgång.
+
+## world_set_game_rule
+
+Sparar regeln vid tickens slut bara för denna dimension.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Inläst värld. |
+| `rule` | `str` | Endast `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` eller tomt för att ärva. |
+
+Returnerar 0 vid framgång.
+
+## world_set_border_effects
+
+Ställer in varningar och skada tillsammans. Värdena måste vara ändliga och inte negativa.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Inläst värld. |
+| `distance` | `i32` | Varningsavstånd i block. |
+| `ticks` | `i32` | Varningstid i tick. |
+| `buffer` | `f64` | Säkert avstånd utanför i block. |
+| `damage` | `f64` | Skada per ytterligare block. |
 
 Returnerar 0 vid framgång.

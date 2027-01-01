@@ -185,7 +185,7 @@ Seit API 1.23 kannst du mit diesen Funktionen aus einer Region oder der globalen
 | Aufruf | Funktion | Fehler |
 | --- | --- | --- |
 | `world_state(world)` | Ein `WorldState` mit Uhrzeit (`time`), aktuellem Tag (`day`), Tageslänge (`day_length`), Mondphase (`moon_phase`), Schwierigkeitsgrad (`difficulty`) und `WORLD_FLAG_`-Bits unter anderem für Regen, Gewitter, PvP und das Spawnen von Mobs. | `stale_handle` für eine nicht geladene Welt, `pending` während des Öffnens und `io_error`, wenn das Öffnen fehlgeschlagen ist. `bad_handle`, wenn das Handle zu keiner Welt gehört. `wrong_phase` beim Laden des Plugins. |
-| `world_game_rule(world, rule)` | Der Wert der Spielregel, wie ihn `/gamerule` anzeigt, also `true`, `false` oder eine Zahl. Für `pvp` und `spawn_mobs` gelten die weltspezifischen Werte, sofern ein Plugin sie gesetzt hat. | Wie oben, zusätzlich `not_found` für eine dem Server unbekannte Spielregel. |
+| `world_game_rule(world, rule)` | Der Wert der Spielregel, wie ihn `/gamerule` anzeigt, also `true`, `false` oder eine Zahl. Für `pvp`, `spawn_mobs` und `natural_health_regeneration` gibt die Funktion den Wert dieser Welt zurück, sofern ein Plugin ihn gesetzt hat. | Wie oben, zusätzlich `not_found` für eine dem Server unbekannte Spielregel. |
 
 Beide Abfragen berücksichtigen bereits Änderungen, die du im selben Aufruf mit den unten beschriebenen Funktionen vorgemerkt hast. Nur die Mondphase folgt der neuen Uhrzeit erst, wenn diese tatsächlich gilt. `WORLD_FLAG_TIME_RUNNING` bleibt auch während `/tick freeze` gesetzt. Für häufige Abfragen bietet `calcite.worlds` Hilfsfunktionen.
 
@@ -206,6 +206,8 @@ Die folgenden Funktionen ändern die Einstellungen einer beliebigen geladenen We
 | Aufruf | Funktion | Fehler |
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | Legt fest, ob Spieler einander in dieser Welt Schaden zufügen können. | `stale_handle`. |
+| `world_set_game_rule(world, "natural_health_regeneration", value)` | Natürliche Heilung überschreiben. Leer bedeutet erben. | `not_found`, `bad_argument` |
+| `world_set_border_effects(world, distance, ticks, buffer, damage)` | Warnabstand, Warnzeit, Puffer und Schaden pro Block setzen. | `bad_argument` |
 | `world_set_spawning(world, enabled)` | Legt fest, ob in dieser Welt Mobs spawnen. | `stale_handle`. |
 | `world_set_difficulty(world, difficulty)` | Wählt den Schwierigkeitsgrad (0 friedlich, 1 einfach, 2 normal, 3 schwer). | `bad_argument` für andere Werte. |
 | `world_set_time(world, ticks)` | Stellt die Standarduhr der Welt. Ab dann hat die Welt eine eigene Zeit, die du auch mit `/time` in dieser Welt ändern kannst. | `bad_argument` bei negativer Tickzahl. `unsupported` für eine Welt ohne Uhr. |

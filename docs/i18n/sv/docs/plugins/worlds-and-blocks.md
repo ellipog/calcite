@@ -185,7 +185,7 @@ De här läser vilken inläst värld som helst, från en region eller den global
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `world_state(world)` | En `WorldState`: klockans `time`, dagen den är på (`day`), dagens längd (`day_length`), månfasen (`moon_phase`), svårighetsgraden (`difficulty`) och `WORLD_FLAG_`-bitar för regn, åska, PvP, mobbar som dyker upp och mer. | `stale_handle` för en värld som inte är inläst, `pending` för en som fortfarande öppnas och `io_error` för en som inte kunde öppnas. `bad_handle` för ett handtag som inte är en världs. `wrong_phase` medan pluginen laddas. |
-| `world_game_rule(world, rule)` | Regelns värde så som `/gamerule` visar det: `true`, `false` eller ett tal. `pvp` och `spawn_mobs` är världens egna där en plugin har satt dem. | Detsamma, och `not_found` för en regel som servern inte har. |
+| `world_game_rule(world, rule)` | Regelns värde så som `/gamerule` visar det: `true`, `false` eller ett tal. För `pvp`, `spawn_mobs` och `natural_health_regeneration` får du världens eget värde om en plugin har angett det. | Detsamma, och `not_found` för en regel som servern inte har. |
 
 Båda visar redan det som samma anrop har ändrat med anropen nedan, utom månen, som följer en ny tid först när den har tillämpats. `WORLD_FLAG_TIME_RUNNING` förblir satt under `/tick freeze`. `calcite.worlds` svarar på de vanliga frågorna utifrån dem:
 
@@ -206,6 +206,8 @@ Anropen som ändrar dem körs i den globala instansen på vilken inläst värld 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | Om spelare kan skada varandra där. | `stale_handle`. |
+| `world_set_game_rule(world, "natural_health_regeneration", value)` | Ändra naturlig läkning. Tomt värde återställer arv. | `not_found`, `bad_argument` |
+| `world_set_border_effects(world, distance, ticks, buffer, damage)` | Ange varningsavstånd, varningstid, marginal och skada per block. | `bad_argument` |
 | `world_set_spawning(world, enabled)` | Om mobbar spawnar där. | `stale_handle`. |
 | `world_set_difficulty(world, difficulty)` | 0 fredlig, 1 lätt, 2 normal eller 3 svår. | `bad_argument` för ett annat tal. |
 | `world_set_time(world, ticks)` | Ställer världens standardklocka. Därefter har världen en egen tid, som `/time` kört i den också flyttar. | `bad_argument` för ett negativt antal tickar. `unsupported` för en värld utan klocka. |

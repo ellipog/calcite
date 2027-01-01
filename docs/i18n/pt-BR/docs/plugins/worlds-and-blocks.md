@@ -185,7 +185,7 @@ Estas leem qualquer mundo carregado, de uma região ou da instância global, e n
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `world_state(world)` | Um `WorldState`: a hora (`time`) do relógio, o dia (`day`) em que está, a duração do dia (`day_length`), a fase da lua (`moon_phase`), a dificuldade (`difficulty`) e bits `WORLD_FLAG_` para chuva, trovoada, PvP, surgimento de mobs e mais. | `stale_handle` para um mundo que não está carregado, `pending` para um que ainda está abrindo e `io_error` para um que não pôde ser aberto. `bad_handle` para um handle que não é de um mundo. `wrong_phase` enquanto o plugin carrega. |
-| `world_game_rule(world, rule)` | O valor da regra como `/gamerule` mostra: `true`, `false` ou um número. `pvp` e `spawn_mobs` são os do próprio mundo onde um plugin os definiu. | O mesmo, e `not_found` para uma regra que o servidor não tem. |
+| `world_game_rule(world, rule)` | O valor da regra como `/gamerule` mostra: `true`, `false` ou um número. Para `pvp`, `spawn_mobs` e `natural_health_regeneration`, retorna o valor específico do mundo se um plugin o tiver definido. | O mesmo, e `not_found` para uma regra que o servidor não tem. |
 
 As duas já mostram o que a mesma chamada mudou com as de baixo, exceto a lua, que acompanha uma nova hora depois que ela é aplicada. `WORLD_FLAG_TIME_RUNNING` continua ativo durante `/tick freeze`. `calcite.worlds` responde às perguntas comuns a partir delas:
 
@@ -206,6 +206,8 @@ As chamadas que os mudam rodam na instância global em qualquer mundo carregado,
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | Se os jogadores podem ferir uns aos outros ali. | `stale_handle`. |
+| `world_set_game_rule(world, "natural_health_regeneration", value)` | Altera a regeneração natural. Um valor vazio restaura a herança. | `not_found`, `bad_argument` |
+| `world_set_border_effects(world, distance, ticks, buffer, damage)` | Define distância e tempo de aviso, margem e dano por bloco. | `bad_argument` |
 | `world_set_spawning(world, enabled)` | Se criaturas surgem ali. | `stale_handle`. |
 | `world_set_difficulty(world, difficulty)` | 0 pacífica, 1 fácil, 2 normal ou 3 difícil. | `bad_argument` para outro número. |
 | `world_set_time(world, ticks)` | Define o relógio padrão do mundo. A partir daí o mundo tem um horário próprio, que `/time` executado nele também muda. | `bad_argument` para ticks negativos. `unsupported` para um mundo sem relógio. |

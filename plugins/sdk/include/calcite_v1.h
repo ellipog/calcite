@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 188u
-#define CALCITE_V1_ABI_VERSION 0x100bcu
-#define CALCITE_V1_FN_COUNT 619u
+#define CALCITE_V1_ABI_MINOR 189u
+#define CALCITE_V1_ABI_VERSION 0x100bdu
+#define CALCITE_V1_FN_COUNT 621u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -3088,6 +3088,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_send_to)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
     int32_t (*world_template_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*world_regenerate)(void* host, uint64_t ctx, uint64_t world);
+    int32_t (*world_set_game_rule)(void* host, uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+    int32_t (*world_set_border_effects)(void* host, uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5111,12 +5113,11 @@ CALCITE_V1_IMPORT("live_guarded") int32_t calcite_v1_live_guarded(uint64_t ctx, 
  * loads. (ID 422)
  */
 CALCITE_V1_IMPORT("world_state") int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
-/* Reads a game rule in a loaded world. Worlds share their rules, but `pvp` and `spawn_mobs` give
- * what `world_set_pvp` and `world_set_spawning` set for this world. Returns `not_found` for a rule
- * the server doesn't have, or one whose experiment is off, `stale_handle` for a world that isn't
- * loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened,
- * `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads. (ID
- * 423)
+/* Reads a game rule in a loaded world. For `pvp`, `spawn_mobs` and `natural_health_regeneration`,
+ * it returns this world's override when set. Returns `not_found` for a rule the server doesn't
+ * have, or one whose experiment is off, `stale_handle` for a world that isn't loaded, `pending`
+ * for one that's still opening, `io_error` for one that couldn't be opened, `bad_handle` for a
+ * handle that isn't a world's, and `wrong_phase` while the plugin loads. (ID 423)
  */
 CALCITE_V1_IMPORT("world_game_rule") int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
 /* Moves a player by a distance in the world they're in, as `/tp @s ~100 ~ ~` does. Their client
@@ -6254,6 +6255,12 @@ CALCITE_V1_IMPORT("world_template_list") int32_t calcite_v1_world_template_list(
  * name. Use `world_rollback` to restore the previous terrain. (ID 618)
  */
 CALCITE_V1_IMPORT("world_regenerate") int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+/* Queues a saved override for one dimension at the tick barrier. The global rule stays unchanged.
+ * (ID 619)
+ */
+CALCITE_V1_IMPORT("world_set_game_rule") int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+/* Queues border warnings and damage together. All values must be finite and nonnegative. (ID 620) */
+CALCITE_V1_IMPORT("world_set_border_effects") int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
