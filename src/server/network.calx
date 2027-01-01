@@ -1406,6 +1406,27 @@ struct TickAttrMask {
     eyeblossom: BiomeEntry? = none
 }
 
+fn mob_foreign_owners(m: Mob) -> List<(i64, i64)> {
+    var out = List<(i64, i64)>()
+    if m.tamable() {
+        if let u = m.living.data.uuid(MOB_OWN + 1) {
+            out.push(u)
+        }
+    } else if m.orders_ask_owner() {
+        if let u = m.owner_reference() {
+            out.push(u)
+        }
+    }
+    if m.species == WARDEN {
+        for u in m.vibration_owners() {
+            if not out.contains(u) {
+                out.push(u)
+            }
+        }
+    }
+    return out
+}
+
 fn menu_fields(view: VirtualMenu, phase: u32) -> JavaHashMap<String, Tag> {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("uuid"), Tag.Str(view.uuid.to_string()))
@@ -14306,6 +14327,8 @@ pub struct Network {
     tick_followers_illager: bool = false
     tick_followers_any_riding: bool = false
     tick_followers_active: bool = false
+    // Dimension currently between `begin_items` and `end_items` (CAL-2923).
+    items_ticking: usize? = none
     // The player whose ride was all that changed one in the turn that just ended, so only they are
     // read again.
     only_rode: i32? = none
@@ -69367,6 +69390,7 @@ impl Network {
 
     // Starts the tick of the level `d`'s items (CAL-148).
     fn begin_items(mut self, d: usize) {
+        self.items_ticking = some(d)
         self.clear_tick_followers()
         var cut = List<Follower>()
         let split = d < self.entities.len() and self.entities[d]!.value!.regions != none
@@ -69747,6 +69771,7 @@ impl Network {
     }
 
     fn end_items(mut self, d: usize) {
+        self.items_ticking = none
         self.clear_tick_followers()
         self.lightning_teams.clear()
         if not self.mob_ai_frames.is_empty() { _ = self.mob_ai_frames.remove(d) }
@@ -95791,6 +95816,72 @@ impl Network {
         }
     }
 
+    fn ticking_level_entities(self, d: usize) -> bool {
+        return self.items_ticking == some(d) or (self.tick_followers_es_synced and self.tick_followers_dim == some(d))
+    }
+
+    // Resolves a foreign entity UUID written mid-tick onto a projectile or mob in level `d`
+    // without re-running `turn_dependencies` over every entity (CAL-2923).
+    fn note_foreign_ref(mut self, d: usize, es: mut LevelEntities, u: (i64, i64), homing: bool, owner: bool, projectile: bool = false) {
+        if not self.ticking_level_entities(d) {
+            return
+        }
+        if self.slot_of_uuid_anywhere(u) != none {
+            return
+        }
+        let split = es.regions != none
+        let split_proj = split and projectile
+        var in_away = false
+        if not split_proj {
+            for p in es.list.away {
+                if p.uuid == some(u) {
+                    in_away = true
+                    break
+                }
+            }
+        }
+        var need_homing = homing and (split or not in_away) and not es.list.far_homing.contains(u) and es.list.homing_here(u, List<Follower>()) == none
+        var need_owner = owner and (split_proj or not in_away) and es.list.living_by_uuid(u) == none
+        let need_shooter = owner and split_proj and not self.shooter_ids.contains((d, u)) and not self.shooters.contains((d, u)) and es.list.id_with_uuid(u) == none
+        if not need_homing and not need_owner and not need_shooter {
+            return
+        }
+        for k in 0..self.entities.len() {
+            if k == d {
+                continue
+            }
+            let cx = self.entities[k] else continue
+            let other = cx.value else continue
+            if need_homing {
+                if let h = other.list.homing_here(u, List<Follower>()) {
+                    es.list.far_homing.insert(u, h)
+                    need_homing = false
+                }
+            }
+            if need_owner {
+                if let oid = other.list.living_by_uuid(u) {
+                    if split_proj {
+                        es.list.observe_foreign(other.list, oid, u, false)
+                        need_owner = false
+                    } else if let found = other.list.living_follower(oid) {
+                        var p = found
+                        p.elsewhere = true
+                        es.list.away.push(p)
+                        need_owner = false
+                    }
+                }
+            }
+            if not need_homing and not need_owner {
+                break
+            }
+        }
+        if need_shooter {
+            if let by = self.snapshot_shooter(d, es, u, -1) {
+                self.shooters.insert((d, u), some(by))
+            }
+        }
+    }
+
     // The players out of the level `d`, as an orb that was following one sees them where they've
     // gone (CAL-172): those in other levels, and not those dead out of theirs, whose place is
     // as it was. With their UUID, box, team and whether they hold a fishing rod, as a fishing
@@ -103740,7 +103831,11 @@ impl Network {
                 self.tell_trader_hero(mut t)
                 repriced = t.reprice() and t.has_offers()
             }
+            let mob_owners = if self.ticking_level_entities(d) { mob_foreign_owners(t) } else { List<(i64, i64)>() }
             es.list.give_back_mob(t)
+            for u in mob_owners {
+                self.note_foreign_ref(d, mut es, u, false, true)
+            }
             if repriced {
                 es = self.repriced_for(es, d, id)
             }
@@ -103794,7 +103889,15 @@ impl Network {
             let uuid = t.body.uuid
             _ = t.load_onto(m, mut lines)
             t.body.uuid = uuid
+            let b_target = if t.kind == SHULKER_BULLET { t.target } else { none }
+            let b_owner = t.owner
             es.list.give_back_fireball(t)
+            if let u = b_target {
+                self.note_foreign_ref(d, mut es, u, true, false, projectile: true)
+            }
+            if let u = b_owner {
+                self.note_foreign_ref(d, mut es, u, false, true, projectile: true)
+            }
         } else if let lent = es.list.lend_falling(id) {
             var t = lent
             let uuid = t.body.uuid
@@ -103859,7 +103962,11 @@ impl Network {
                 self.trident_loyalty(d, shot_item ?? trident_item(), mut t)
             }
             t.body.uuid = uuid
+            let a_owner = t.owner
             es.list.give_back_arrow(t)
+            if let u = a_owner {
+                self.note_foreign_ref(d, mut es, u, false, true, projectile: true)
+            }
         } else if let lent = es.list.lend_thrown(id) {
             // A thrown item: its stack, a rocket's own, and a pearl among its owner's (CAL-165).
             var t = lent
@@ -103873,7 +103980,11 @@ impl Network {
                 t.registered = self.serial_of(t.owner)
             }
             t.body.uuid = uuid
+            let t_owner = t.owner
             es.list.give_back_thrown(t)
+            if let u = t_owner {
+                self.note_foreign_ref(d, mut es, u, false, true, projectile: true)
+            }
         } else if let lent = es.list.lend_fangs(id) {
             // Fangs, their warmup and owner (CAL-165).
             var t = lent
@@ -107024,7 +107135,11 @@ impl Network {
         }
         es.track_add(id, false)
         es.trackers.insert(id, tr)
+        let a_owner = arrow.owner
         es.list.add_arrow(arrow)
+        if let u = a_owner {
+            self.note_foreign_ref(d, mut es, u, false, true, projectile: true)
+        }
         self.put_entities(d, es)
     }
 
@@ -107054,7 +107169,11 @@ impl Network {
         }
         es.track_add(id, false)
         es.trackers.insert(id, tr)
+        let t_owner = thrown.owner
         es.list.add_thrown(thrown)
+        if let u = t_owner {
+            self.note_foreign_ref(d, mut es, u, false, true, projectile: true)
+        }
         self.put_entities(d, es)
     }
 
@@ -107356,7 +107475,15 @@ impl Network {
         }
         es.track_add(id, false)
         es.trackers.insert(id, tr)
+        let b_target = if fireball.kind == SHULKER_BULLET { fireball.target } else { none }
+        let b_owner = fireball.owner
         es.list.add_fireball(fireball)
+        if let u = b_target {
+            self.note_foreign_ref(d, mut es, u, true, false, projectile: true)
+        }
+        if let u = b_owner {
+            self.note_foreign_ref(d, mut es, u, false, true, projectile: true)
+        }
         self.put_entities(d, es)
     }
 
@@ -111496,7 +111623,11 @@ impl Network {
             es.trackers.insert(id, tr)
         }
         let here = self.activities_added(d, mb)
+        let mob_owners = if self.ticking_level_entities(d) { mob_foreign_owners(mb) } else { List<(i64, i64)>() }
         es.list.add_mob_scheduled(mb, here, self.world.game_time)
+        for u in mob_owners {
+            self.note_foreign_ref(d, mut es, u, false, true)
+        }
         if back_in != none {
             // The raids it's back in among those its level's entities know of, should it be saved
             // before they tick (CAL-1161).
@@ -111595,7 +111726,11 @@ impl Network {
             es.trackers.insert(id, tr)
         }
         let here = self.activities_added(d, mb)
+        let mob_owners = if self.ticking_level_entities(d) { mob_foreign_owners(mb) } else { List<(i64, i64)>() }
         es.list.add_mob_scheduled(mb, here, self.world.game_time)
+        for u in mob_owners {
+            self.note_foreign_ref(d, mut es, u, false, true)
+        }
         self.put_entities(d, es)
         if listens {
             self.debug_listener_radii_with(d, id, radii, mut con)
