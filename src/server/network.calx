@@ -27951,7 +27951,7 @@ impl Network {
         self.share_templates()
         // The world's jukebox songs, for its jukeboxes to play, once its registries are read
         // (CAL-143).
-        if not self.songs_given {
+        if not self.songs_given and self.items_ready() {
             self.give_songs()
         }
         // The random sequences, which what it drops draws from (CAL-153).
@@ -64472,17 +64472,14 @@ impl Network {
         con.player.menu.transfer_from(menu, first)
     }
 
-    // Gives each level the world's jukebox songs, from the item codecs, once there are some
-    // (CAL-143).
+    // The jukeboxes in all dimensions use the same song registry and item defaults.
     fn give_songs(mut self) {
-        if not self.items_ready() {
-            return
+        let songs = match self.items {
+            some(codecs) => codecs.songs(),
+            none => return,
         }
-        let codecs = self.items.take() else return
-        let songs = codecs.songs()
-        self.items = some(codecs)
-        for d in 0..self.levels.len() {
-            self.levels[d].songs = songs.copy()
+        for level in mut self.levels {
+            level.songs = songs.copy()
         }
         self.songs_given = true
     }
@@ -65670,6 +65667,9 @@ impl Network {
         self.sending.fit = some(Shared(Fit.new(items)))
         self.packet_items = some(items.copy())
         self.items = some(items)
+        // A plugin can change a disc's song without changing the item's ID. Publish
+        // the new lookup with the codecs, before the next use or playlist advance.
+        if self.songs_given { self.give_songs() }
     }
 
     // The server's own item codecs to lend out, a copy that shares all they hold, so nothing makes
@@ -137193,14 +137193,7 @@ impl Network {
             }
         }
         if let born = hatched {
-            var parts = JavaHashMap<String, Tag>()
-            if let Tag.Compound(stack) = held.copy() ?? Tag.End {
-                if stack.contains("components") {
-                    if let Tag.Compound(given) = stack["components"] {
-                        parts = given.copy()
-                    }
-                }
-            }
+            let parts = self.spawn_components(held!)
             self.egg_baby(d, born, parts, hatch_loot, mut con)
         }
         if mooshroom_shorn {
@@ -170949,6 +170942,25 @@ impl Network {
         self.send_level_events(d)
     }
 
+    // `Entity.applyComponentsFromItemStack` reads the whole stack. A plugin's egg can supply
+    // the mob's name, variants and entity data even when the stack has no patch.
+    fn spawn_components(self, held: Tag) -> JavaHashMap<String, Tag> {
+        let Tag.Compound(stack) = held else return JavaHashMap<String, Tag>()
+        // A nether portal's zombified piglin has no item to load from (CAL-605).
+        let Tag.Str(id) = stack.find("id") else return JavaHashMap<String, Tag>()
+        var components = self.items!.default_components(id.copy())
+        if let Tag.Compound(patch) = stack.find("components") {
+            for (key, value) in patch {
+                if key.starts_with("!") {
+                    _ = components.remove(key[1..].copy())
+                } else {
+                    components.insert(key.copy(), value.copy())
+                }
+            }
+        }
+        return components
+    }
+
     // What `spawn_from_item` and `dispensed_egg` spawn, the mobs made and their sounds, as below.
     fn mobs_from_item(mut self, d: usize, f: Facts, name: String, held: Tag, x: i32, y: i32, z: i32, move_down: bool, moved_up: bool, bucket: bool, egg_user: Aabb?) -> (List<Mob>, List<EntitySound>)? {
         if not self.items_ready() or not self.living_ready(d) or not self.mob_facts_ready() {
@@ -171000,19 +171012,7 @@ impl Network {
             _ = mob.finalize_spawn(none, o, mut maker, mut drawing)
             self.levels[d].give_back_random(drawing)
             if let lf = maker.lf {
-                var components = JavaHashMap<String, Tag>()
-                // Whether there's a stack at all: a nether portal's zombified piglin is spawned
-                // with none, `EntityType.spawn(level, pos, STRUCTURE)`, so nothing's loaded into
-                // it (CAL-605).
-                var from_stack = false
-                if let Tag.Compound(stack) = held {
-                    from_stack = stack.contains("id")
-                    if stack.contains("components") {
-                        if let Tag.Compound(parts) = stack["components"] {
-                            components = parts.copy()
-                        }
-                    }
-                }
+                let components = self.spawn_components(held)
                 if bucket {
                     // A bucket's `entity_data` loaded into it after its components, of its own
                     // type, as its type's isn't for operators only, with no one using it,
@@ -171043,25 +171043,13 @@ impl Network {
                     mob.let_out_of_bucket(lf, components)
                 } else {
                     self.mob_takes_components(d, mut mob, lf, components)
-                    // `appendCustomEntityStackConfig` (CAL-513): an egg's `entity_data`, which
-                    // every spawn egg has, `Item.Properties.spawnEgg`, loaded into it,
-                    // `TypedEntityData.loadInto`: it saved without its ID, the egg's data but
-                    // its `id` merged in, and loaded from that, keeping its UUID. An egg whose
-                    // stack doesn't change it has its item's, of no data but its type, so it's
-                    // loaded too, which its loading's side effects show, such as an enderman's
-                    // or a zombie's speed made and sent as it's paired (CAL-530).
-                    var egg_data: Tag? = none
-                    if components.contains("minecraft:entity_data") {
-                        egg_data = some(components["minecraft:entity_data"].copy())
-                    } else if from_stack and not components.contains("!minecraft:entity_data") {
-                        egg_data = some(Tag.Compound(JavaHashMap<String, Tag>()))
-                    }
-                    if let given_data = egg_data {
-                        if let Tag.Compound(given) = given_data {
-                            var data = given.copy()
-                            _ = data.remove("id")
-                            self.mob_load_into(d, mut mob, lf, data, true)
-                        }
+                    // `appendCustomEntityStackConfig` loads the egg's entity data after the
+                    // components (CAL-513). Even a plain egg with only an id loads the mob
+                    // again, which sets e.g. a zombie's speed before pairing (CAL-530).
+                    if let Tag.Compound(given) = components.find("minecraft:entity_data") {
+                        var data = given.copy()
+                        _ = data.remove("id")
+                        self.mob_load_into(d, mut mob, lf, data, true)
                     }
                 }
             }
