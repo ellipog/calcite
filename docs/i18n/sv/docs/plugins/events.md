@@ -982,7 +982,7 @@ En del av detta frågar mobbar om gång på gång, som en blick, en besvärjelse
 
 `"entity_coming"` utlöses när en entitet kommer in i en värld, innan någon spelare ser den och i tid för att ändra den genom dess handtag. Avbryter du kommer den inte in. En mob som skulle bli en annan förblir då som den är, och föremålet som användes för att placera eller kasta entiteten förbrukas inte. Sätt `spends` till false för att låta spelaren behålla det de kastar. Det som sparats eller genererats med sin chunk eller kommer från en annan dimension utlöser den inte. Det som en plugins anrop skapar direkt utlöser den när anropet är slut. Då finns det redan i världen, och avbryter du tas det bort igen.
 
-`"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` och `"hanging_break"` utlöses innan det sker, så allt förblir som det är när du avbryter. Samma sak kan komma igen direkt: en mob som står i eld brinner längre för varje tick, och en som inte får ha ett mål letar efter ett igen. Se till att de här hanterarna är snabba.
+`"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` och `"hanging_break"` utlöses innan det sker, så allt förblir som det är när du avbryter. Samma sak kan komma igen direkt: en mob som står i eld brinner längre för varje tick, och en som inte får ha ett mål letar efter ett igen. En spelare står i elden i en sekund innan de börjar brinna, och `"entity_combust"` utlöses först från och med då. Se till att de här hanterarna är snabba.
 
 `"entity_mount"` och `"entity_leash"` utlöses både när det börjar och när det slutar. En ryttare som dör och ett koppel som sträcks för långt lossnar vad en hanterare än säger.
 

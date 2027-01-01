@@ -982,7 +982,7 @@ As criaturas perguntam algumas dessas coisas repetidamente, como um olhar, um fe
 
 `"entity_coming"` dispara quando uma entidade entra em um mundo, antes que qualquer jogador a veja e a tempo de alterá-la pelo identificador. Cancelar a deixa de fora. Nesse caso, uma criatura que viraria outra continua como está, e o item usado para colocar ou arremessar a entidade não é gasto. Defina `spends` como false para o jogador ficar com o que arremessa. O que é salvo ou gerado com o chunk ou vem de outra dimensão não o dispara. O que a chamada de um plugin gera na hora o dispara quando a chamada termina. Nesse momento já está no mundo, e cancelar o retira.
 
-`"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` e `"hanging_break"` disparam antes que aconteça, então cancelar deixa tudo como está. A mesma coisa pode voltar logo em seguida: uma criatura parada no fogo queima por mais tempo a cada tick, e uma que não pode ter um alvo procura outro de novo. Faça com que esses manipuladores sejam rápidos.
+`"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` e `"hanging_break"` disparam antes que aconteça, então cancelar deixa tudo como está. A mesma coisa pode voltar logo em seguida: uma criatura parada no fogo queima por mais tempo a cada tick, e uma que não pode ter um alvo procura outro de novo. Um jogador fica um segundo no fogo antes de queimar, e `"entity_combust"` só dispara a partir daí. Faça com que esses manipuladores sejam rápidos.
 
 `"entity_mount"` e `"entity_leash"` disparam tanto no começo quanto no fim. Um montador que morre e uma guia esticada demais se soltam, não importa o que um manipulador diga.
 

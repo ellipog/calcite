@@ -982,7 +982,7 @@ Noe av dette spør mobber om igjen og igjen, som et blikk, en trylleformel eller
 
 `"entity_coming"` utløses når en entitet kommer inn i en verden, før noen spiller ser den, og tidsnok til å endre den gjennom håndtaket. Avbryter du, kommer den ikke inn. En mob som skulle bli til en annen, forblir da som den er, og gjenstanden som ble brukt til å sette ut eller kaste entiteten, brukes ikke opp. Sett `spends` til false for å la spilleren beholde det de kaster. Det som er lagret eller generert med chunken sin, eller som kommer fra en annen dimensjon, utløser den ikke. Det kallet til en plugin setter ut med en gang, utløser den når kallet er ferdig. Da er det alt i verdenen, og avbryter du, tas det ut igjen.
 
-`"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` og `"hanging_break"` utløses før det skjer, så alt forblir som det er når du avbryter. Det samme kan komme igjen med en gang: en mob som står i ild, brenner lenger for hvert tick, og en som ikke får ha et mål, leter etter et nytt. Sørg for at disse behandlerne er raske.
+`"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` og `"hanging_break"` utløses før det skjer, så alt forblir som det er når du avbryter. Det samme kan komme igjen med en gang: en mob som står i ild, brenner lenger for hvert tick, og en som ikke får ha et mål, leter etter et nytt. En spiller står i ilden i et sekund før de begynner å brenne, og `"entity_combust"` utløses først fra da av. Sørg for at disse behandlerne er raske.
 
 `"entity_mount"` og `"entity_leash"` utløses både når det begynner, og når det slutter. En rytter som dør, og et bånd som strekkes for langt, løsner uansett hva en behandler sier.
 

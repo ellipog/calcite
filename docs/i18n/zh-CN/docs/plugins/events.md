@@ -982,7 +982,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 
 `"entity_coming"` 在实体进入世界时触发，此时还没有玩家看到它，可以通过句柄修改它。取消后，实体不会进入世界。这时，本来要变成另一种生物的生物保持原样，用来放置或投掷实体的物品也不会消耗。把 `spends` 设为 false，玩家就会保留投出的物品。随区块保存或生成的实体，以及来自其他维度的实体，不会触发它。插件的调用当场生成的实体会在调用结束时触发它。这时实体已在世界中，取消会把它移除。
 
-`"mob_target"`、`"mob_pickup"`、`"entity_combust"`、`"entity_interact"`、`"creeper_charge"`、`"vehicle_damage"` 和 `"hanging_break"` 在事情发生之前触发，因此取消后一切保持原样。同样的事情可能马上再次发生：站在火中的生物每刻都会燃烧得更久，不能选定目标的生物会再次寻找目标。请让这些处理函数尽快结束。
+`"mob_target"`、`"mob_pickup"`、`"entity_combust"`、`"entity_interact"`、`"creeper_charge"`、`"vehicle_damage"` 和 `"hanging_break"` 在事情发生之前触发，因此取消后一切保持原样。同样的事情可能马上再次发生：站在火中的生物每刻都会燃烧得更久，不能选定目标的生物会再次寻找目标。玩家在火中停留一秒后才会燃烧，`"entity_combust"` 从那时起才会触发。请让这些处理函数尽快结束。
 
 `"entity_mount"` 和 `"entity_leash"` 在开始和结束时都会触发。死亡的骑乘者和拉得过长的拴绳总会脱离，与处理函数的结果无关。
 

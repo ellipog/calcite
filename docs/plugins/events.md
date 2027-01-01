@@ -982,7 +982,7 @@ Mobs ask some of these over and over, such as a stare, a spell or a slime's way.
 
 `"entity_coming"` fires as an entity comes into a world, before any player sees it and in time to change it through its handle. Cancelling keeps it out. A mob that was to turn into another stays as it is then, and an item used to place or throw the entity isn't used up. Set `spends` to false to let the player keep what they throw. What's saved or generated with its chunk or comes from another dimension doesn't fire it. What a plugin's call spawns at once fires it when the call has ended. It's in the world by then, and cancelling takes it out.
 
-`"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` and `"hanging_break"` fire before the thing happens, so cancelling leaves everything as it is. The same thing can come again right away: a mob standing in fire burns for longer every tick, and one that may not have a target looks for one again. Keep these handlers quick.
+`"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` and `"hanging_break"` fire before the thing happens, so cancelling leaves everything as it is. The same thing can come again right away: a mob standing in fire burns for longer every tick, and one that may not have a target looks for one again. A player is in a fire for a second before they burn, and `"entity_combust"` fires only from then on. Keep these handlers quick.
 
 `"entity_mount"` and `"entity_leash"` fire both when it starts and when it ends. A rider who dies and a lead stretched too far come off whatever a handler says.
 
