@@ -993,3 +993,21 @@ int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t ou
 ```
 
 Result: `str`. The lines, empty for none.
+
+## world_regenerate
+
+Saves and unloads an empty managed Anvil world, replaces its snapshot with that save, then resets the world with the same generation settings. Poll as for `world_snapshot`. Reopen by name. Use `world_rollback` to restore the previous terrain.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.188 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The plugin's dynamic Anvil world. |
+
+Returns 0 on success.

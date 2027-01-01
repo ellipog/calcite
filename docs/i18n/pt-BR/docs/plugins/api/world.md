@@ -993,3 +993,21 @@ int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t ou
 ```
 
 Resultado: `str`. As linhas, vazio se não houver nenhuma.
+
+## world_regenerate
+
+Substitui o instantâneo antes de regenerar o mundo vazio com as mesmas configurações. Consulte como em `world_snapshot`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.188 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo Anvil dinâmico do plugin. |
+
+Retorna 0 se a operação for bem-sucedida.

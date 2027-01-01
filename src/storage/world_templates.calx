@@ -181,6 +181,7 @@ pub fn publish(stage: String, target: String) ! String {
 pub const SNAPSHOT: u8 = 0
 pub const ROLLBACK: u8 = 1
 pub const DELETE: u8 = 2
+pub const REGENERATE: u8 = 3
 const MANAGED_MARKER: str = "calcite-world-managed"
 const METADATA: str = "calcite-world.dat"
 
@@ -309,6 +310,25 @@ fn copy_world(from: String, to: String, pause: own Receiver<bool>?) ! String {
     try copy_file(join(from, MANAGED_MARKER), join(to, MANAGED_MARKER), mut gate)
 }
 
+/// Stage an immutable snapshot for another dimension. The worker serializes this
+/// with snapshot replacement and deletion. The caller checks the saved recipe
+/// before publishing the stage under the new name.
+pub fn stage_snapshot(root: String, name: String, gate: own Receiver<bool>?) -> String ! String {
+    let work = join(root.copy(), ".calcite-world-ops")
+    let ok(some(Kind.Dir)) = kind(work.copy()) else fail String("no snapshots")
+    let ok(none) = kind(backup_for(root.copy(), name.copy(), "deleted")) else fail String("source was deleted")
+    let from = backup_for(root.copy(), name.copy(), "snapshot")
+    try recover(from.copy(), backup_for(root, name.copy(), "snapshot-previous"))
+    try check_managed(from.copy())
+    // A provider binding belongs to the source name. Don't silently lose it.
+    let history = try list_in(from.copy()) else fail String("missing snapshot generator history")
+    if history.len() != 1 or history[0].dimension != name or not history[0].pins.is_empty() { fail String("snapshot needs its original generator") }
+    let stage = join(work, "copy")
+    try copy_world(from, stage.copy(), gate)
+    try drop_list(stage.copy())
+    return stage
+}
+
 fn replace_world(stage: String, target: String, backup: String) ! String {
     let ok(existing) = kind(target.copy()) else fail "could not inspect {target}"
     if existing != none { try publish(target.copy(), backup.copy()) }
@@ -356,11 +376,21 @@ pub fn lifecycle(root: String, namespace: String, path: String, op: u8, gate: ow
         if let err(_) = clear_deleted(root, name) {}
         return
     }
-    if op == SNAPSHOT {
+    if op == SNAPSHOT or op == REGENERATE {
         try copy_world(target, stage.copy(), gate)
         // Not one that an earlier rollback left there.
         if let one = made { try save_generators(stage, [one.copy()]) } else { try drop_list(stage) }
-        try replace_world(stage, snapshot, backup_for(root, name, "snapshot-previous"))
+        try replace_world(stage.copy(), snapshot, backup_for(root.copy(), name.copy(), "snapshot-previous"))
+        if op == REGENERATE {
+            // Publish the snapshot before moving the live folder.
+            // Reuse rollback's recovery path for an interrupted replacement.
+            try directory(stage.copy())
+            var pause: Receiver<bool>? = none
+            try copy_file(join(target.copy(), METADATA), join(stage.copy(), METADATA), mut pause)
+            for part in ["region", "entities", "poi"] { try directory(join(stage.copy(), String(part))) }
+            try mark_managed(stage.copy())
+            try replace_world(stage, target, backup_for(root, name, "previous"))
+        }
     } else {
         assert(op == ROLLBACK)
         try copy_world(snapshot, stage.copy(), gate)

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 187u
-#define CALCITE_V1_ABI_VERSION 0x100bbu
-#define CALCITE_V1_FN_COUNT 618u
+#define CALCITE_V1_ABI_MINOR 188u
+#define CALCITE_V1_ABI_VERSION 0x100bcu
+#define CALCITE_V1_FN_COUNT 619u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -3087,6 +3087,7 @@ typedef struct CalciteHostV1 {
     int32_t (*world_feature_preview)(void* host, uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
     int32_t (*player_send_to)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
     int32_t (*world_template_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_regenerate)(void* host, uint64_t ctx, uint64_t world);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -6248,6 +6249,11 @@ CALCITE_V1_IMPORT("player_send_to") int32_t calcite_v1_player_send_to(uint64_t c
  * for files this tick. (ID 617)
  */
 CALCITE_V1_IMPORT("world_template_list") int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Saves and unloads an empty managed Anvil world, replaces its snapshot with that save, then
+ * resets the world with the same generation settings. Poll as for `world_snapshot`. Reopen by
+ * name. Use `world_rollback` to restore the previous terrain. (ID 618)
+ */
+CALCITE_V1_IMPORT("world_regenerate") int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

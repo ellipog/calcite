@@ -993,3 +993,21 @@ int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t ou
 ```
 
 Ergebnis: `str`. Die Zeilen, leer, wenn es keine gibt.
+
+## world_regenerate
+
+Ersetzt vor der Neuerzeugung der leeren Welt den Schnappschuss. Einstellungen bleiben gleich. Wie bei `world_snapshot` abfragen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.188 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die dynamische Anvil-Welt des Plugins. |
+
+Gibt bei Erfolg 0 zurück.

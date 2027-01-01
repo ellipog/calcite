@@ -993,3 +993,21 @@ int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t ou
 ```
 
 Resultat: `str`. Linjene, tomt hvis det ikke er noen.
+
+## world_regenerate
+
+Erstatter øyeblikksbildet før den tomme verdenen genereres på nytt med samme innstillinger. Sjekk som ved `world_snapshot`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.188 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Pluginens dynamiske Anvil-verden. |
+
+Returnerer 0 når kallet lykkes.

@@ -52,6 +52,7 @@ Cada chamada só enfileira o trabalho, que acontece fora do tick. Guarde o handl
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` ou `WORLD_OPEN_STATE_FAILED`, conforme o último limite de tick. O motivo de uma falha fica no log do servidor. Um mundo que não está pronto não pode ser encontrado pelo nome. | `stale_handle` para um handle que não é um desses ou um mundo que não existe mais. |
 | `world_unload(world, save)` | Salva e descarrega um mundo que o plugin criou. `save` precisa ser true. Falha com `pending` até terminar: chame de novo em ticks posteriores. | `conflict` enquanto há um jogador no mundo ou ele ainda está carregando ou salvando chunks. Ninguém é movido, então teletransporte os jogadores para fora e chame de novo. `bad_argument` quando `save` é false. `denied` para o mundo de outro plugin. `io_error` quando não foi possível salvá-lo. |
 | `world_snapshot(world)` | Salva e descarrega o mundo, e depois guarda uma cópia dele, no lugar da anterior. | Como `world_unload`, e veja abaixo. |
+| `world_regenerate(world)` | Substitui o instantâneo antes de regenerar o mundo vazio com as mesmas configurações. Consulte como em `world_snapshot`. | Como em `world_snapshot`. Um segundo diário de recuperação causa `conflict`. Se a redefinição falhar após salvar o novo instantâneo, ele será mantido. |
 | `world_rollback(world)` | Descarrega o mundo e restaura o snapshot. | O mesmo. |
 | `world_delete(world)` | Descarrega o mundo e o exclui com o snapshot dele. O modelo fica. | O mesmo. |
 
@@ -68,6 +69,7 @@ Cada chamada só enfileira o trabalho, que acontece fora do tick. Guarde o handl
 | `structures` | Opcional. `0b` desativa as estruturas e `1b` as ativa. |
 | `storage` | Opcional. `anvil`, o padrão, ou o nome da [oferta de armazenamento](../../../../../docs/plugins/STORAGE.md) de um plugin. |
 | `source` | Opcional, só com `anvil`. O nome de um modelo a copiar quando o mundo ainda não existe. |
+| `snapshot` | Requer a API 1.188. Servidores mais antigos ignoram este campo. Copia um instantâneo para um novo mundo Anvil no mesmo espaço de nomes com configurações iguais e sem provedores fixados. `snapshot:"vault:arena"` |
 | `seamless` | Opcional. O byte 1 deixa os jogadores entrarem e saírem sem tela de carregamento quando os dois mundos têm o mesmo tipo de dimensão: o cliente não fica sabendo que é outro mundo e só recebe outros chunks e entidades. Não é salvo com o mundo, então informe-o todas as vezes. Um servidor que ainda não o conhece o ignora, e os jogadores veem a tela de carregamento. |
 
 Omita `flat`, `biome` e `structures` com `like`. Caso contrário, use os mesmos valores sempre que abrir o mundo.
