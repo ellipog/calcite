@@ -614,6 +614,7 @@ Diese gelten für Spieler:
 | `hide` | Verbirgt einen Spieler oder eine Entität vor ihm oder zeigt sie. Das gilt, bis das Plugin endet oder der oder die Verborgene geht oder entladen wird. Mit einem Namen unter `by` zählt es für ein Plugin dieses Namens und bleibt, wenn dein Plugin endet. Liefert `changed`, ob sich dadurch etwas an seiner Sicht geändert hat. | `uuid`, `on` und eventuell `by`. |
 | `list` | Hält einen Spieler aus seiner Tab-Liste heraus oder nimmt ihn auf. | `uuid` und `on`. |
 | `tab_name`, `tab_order` | Setzt seinen Namen in der Tab-Liste oder seinen Platz. | `name` oder `order`. |
+| `display_name` | Setzt den Namen, unter dem der Chat und andere Plugins ihn zeigen, bis er den Server verlässt. Ohne `name` ist es wieder sein eigener. | `name` und `end`, die `§`-Codes, mit denen ein Text endet. |
 | `tab_text` | Setzt den Text über und unter seiner Tab-Liste. | `header` und `footer`. |
 | `transfer` | Schickt ihn auf einen anderen Server. | `host` und `port`. |
 | `store_cookie` | Hinterlegt Bytes bei seinem Client. | `key` und `value`, bis zu 5120 Bytes. |
@@ -673,7 +674,7 @@ Eine Aktion, deren Name mit `get_` beginnt, sieht nur nach und antwortet mit dem
 | `get_viewers` | `viewers`, die UUIDs der Spieler, deren Clients sie haben, und `by_default`. | |
 | `get_guards` | `guards`, was jede Art von Schutz von einem Schaden abzöge. | `type` und `amount`. |
 | `get_sees` | 1 oder 0, wenn ein Plugin etwas vor dem Spieler verbirgt. | `uuid`. |
-| `get_client` | Was der Server über den Client des Spielers weiß, etwa `brand`, `address`, `input` und `idle_ms`. `loaded` ist 1, sobald er die Welt um sich hat. `made` ist mit dem Wert 1 da, wenn ein Plugin den Spieler erstellt hat, der dann keinen hat. | |
+| `get_client` | Was der Server über den Client des Spielers weiß, etwa `brand`, `address`, `input` und `idle_ms`. `loaded` ist 1, sobald er die Welt um sich hat. `made` ist mit dem Wert 1 da, wenn ein Plugin den Spieler erstellt hat, der dann keinen hat. `display_name` und `display_end` sind da, solange ein Plugin ihn anders nennt. Mit `display_name` in `only` antwortet es nur mit diesen beiden. | `only`. |
 | `get_respawn` | Wo der Spieler durch sein Bett oder seinen Anker respawnen würde: `dimension`, `at`, `yaw` und `pitch`. | |
 | `get_break` | Was den Spieler davon abhielte, einen Block abzubauen, jeweils mit 1 und nur, wenn es zutrifft: `refused`, dass das, was er hält, es im Kreativmodus nicht kann, etwa ein Schwert, `stays`, dass es nur Spielleiter dürfen, und `barred`, sein Spielmodus. Mit `xp` auch, wie viel Erfahrung der Block gibt, `xp`, durch einen Probelauf ermittelt, wenn den Spieler nichts davon abhält, der Block welche geben kann und kein Schritt des Servers halb fertig ist. Mit `drops` in einem `"block_break"` auch, was der Block des Ereignisses jetzt gibt, `drops`, wenn der Spieler inzwischen etwas anderes hält, etwa weil sein Werkzeug beim Abbauen anderer Blöcke in diesem Ereignis verbraucht wurde. | `pos` sowie `xp` und `drops`, 0 oder 1. |
 | `get_stat`, `get_cooldown` | `count` oder `ticks`. | `kind` und `value` oder `group`. |

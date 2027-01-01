@@ -614,6 +614,7 @@ These are for players:
 | `hide` | Hides a player or an entity from them, or shows it. That lasts until the plugin goes, or until who's hidden leaves or is unloaded. With a name under `by` it counts for a plugin of that name, and stays when your plugin goes. Gives `changed`, whether that changed what they see. | `uuid`, `on` and maybe `by`. |
 | `list` | Keeps a player off their tab list, or puts them on it. | `uuid` and `on`. |
 | `tab_name`, `tab_order` | Sets their name in the tab list, or their place. | `name` or `order`. |
+| `display_name` | Sets the name chat and other plugins show them by until they leave, or without `name` their own again. | `name`, and `end`, the `§` codes a text ends with. |
 | `tab_text` | Sets the text above and below their tab list. | `header` and `footer`. |
 | `transfer` | Sends them to another server. | `host` and `port`. |
 | `store_cookie` | Leaves bytes with their client. | `key` and `value`, up to 5120 bytes. |
@@ -673,7 +674,7 @@ An act whose name starts with `get_` only looks and answers with what it found, 
 | `get_viewers` | `viewers`, the UUIDs of the players whose clients have it, and `by_default`. | |
 | `get_guards` | `guards`, what each kind of protection would take off some damage. | `type` and `amount`. |
 | `get_sees` | 1, or 0 where a plugin hides something from the player. | `uuid`. |
-| `get_client` | What the server knows of the player's client, such as `brand`, `address`, `input` and `idle_ms`. `loaded` is 1 once it has the world around them. `made` is there, as 1, for a player a plugin made, who has none. | |
+| `get_client` | What the server knows of the player's client, such as `brand`, `address`, `input` and `idle_ms`. `loaded` is 1 once it has the world around them. `made` is there, as 1, for a player a plugin made, who has none. `display_name` and `display_end` are there while a plugin has them called otherwise, and with `only` as `display_name` they're all it answers. | `only`. |
 | `get_respawn` | Where the player's bed or anchor would have them respawn: `dimension`, `at`, `yaw` and `pitch`. | |
 | `get_break` | What would keep the player from breaking a block, each there with 1 only where it does: `refused`, that what they hold can't in creative mode, such as a sword, `stays`, that only game masters may, and `barred`, the game mode they're in. With `xp`, also how much experience the block gives, `xp`, found by a trial where nothing keeps them from it, it can give any and no step of the server's is half done. With `drops`, in a `"block_break"`, also what the event's own block gives now, `drops`, if they hold something else by then, as when breaks within that event used their tool up. | `pos`, and `xp` and `drops`, 0 or 1. |
 | `get_stat`, `get_cooldown` | `count` or `ticks`. | `kind` and `value`, or `group`. |

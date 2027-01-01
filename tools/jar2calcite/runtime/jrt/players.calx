@@ -7,7 +7,7 @@ import jrt.classes.{CRAFT_BLOCK_COMMAND_SENDER, CRAFT_ENTITY, CRAFT_MINECART_COM
 import jrt.component.{like}
 import jrt.entities
 import jrt.entities.{GONE, NAME, body_of, info, kind_of, known_as, last_place, loaded_ref, note, last_info, logs_in, set_value, value}
-import jrt.entity_host.{act, mount, mount_gone, move_told}
+import jrt.entity_host.{act, change_client, mount, mount_gone, move_told, shown_as}
 import jrt.entity_kinds.{type_ref}
 import jrt.entity_names.{type_name, type_words}
 import jrt.entity_values.{block_name, custom_name_text, saved_component}
@@ -19,6 +19,7 @@ import jrt.locations.{check_finite, clone_location, spot}
 import jrt.legacy.{last_colors, message_json, section_component, section_text, text_json}
 import jrt.ride_events.{may_ride}
 import jrt.stack.{flag}
+import jrt.text_tags.{json_tag, tag_json}
 import jrt.vm.{Vm}
 import jrt.worlds.{category_name, id_of, its_uuid, location_at, new_uuid, place_at, uuid_hash, world_ref}
 import std.hash.{md5}
@@ -28,10 +29,12 @@ import std.nbt.{Tag, decode_any}
 // leaving, so `==` and maps work, and a new one the next time they join, as on Paper. One a plugin
 // still holds after that stays where the player left, and what's sent to it goes nowhere.
 
-/// The place of the name chat shows, a component or null, after what every entity has.
+/// The place of the name chat shows as a component, made from what's at `SHOWN_TEXT`, after what every entity has.
 const SHOWN_NAME: usize = 3
-/// The place of the codes the name chat shows ends with, if a plugin gave it as a text, or null.
+/// The place of the codes it ends with, a text, where the server didn't take it, as of somebody who has left, or null.
 const SHOWN_END: usize = 8
+/// The place of the name's JSON as the server last had it (D3144).
+const SHOWN_TEXT: usize = 16
 /// The place of the address they were connected from, once they've left.
 pub const LEFT_FROM: usize = 10
 /// The place of the container with the persistent data they left with, or null for one who hasn't.
@@ -517,11 +520,50 @@ pub fn name_component(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return component(mut vm, some(plain_component(name)))
 }
 
-// The name a plugin's own chat shows. Only plugins see it: Minecraft's messages have the player's own.
+// The name chat and other plugins show somebody by. The server keeps it for all plugins, as on Paper, until they leave (D3144).
+
+// What a plugin gave them as it, or null, and the codes it ends with where it was given as a text, which count for what's written behind it.
+fn given_name(vm: mut Vm, this: Ref) -> (Ref, String) ! Thrown {
+    let who = try uuid_of(vm, this)
+    let held = vm.peek_r(this, SHOWN_END)
+    if held != NULL { return (vm.peek_r(this, SHOWN_NAME), try vm.text(held)) }
+    let here = try is_here(vm, this)
+    let said = if here { shown_as(vm.host, who) ?? Tag.End } else { left_client(vm, this) }
+    let json = tag_json(said.get("display_name") ?? Tag.End) else return (NULL, "")
+    let end = if let t = said.get("display_end") { t.as_str() ?? "" } else { "" }
+    let had = vm.peek_r(this, SHOWN_TEXT)
+    if had != NULL { if let ok(text) = vm.text(had) { if text == json { return (vm.peek_r(this, SHOWN_NAME), end) } } }
+    let name = component(mut vm, some(json.copy()))
+    vm.put_r(this, SHOWN_NAME, name)
+    let text = vm.new_text(json)
+    vm.put_r(this, SHOWN_TEXT, text)
+    return (name, end)
+}
+
+// Their own again for no `json`.
+fn show_as(vm: mut Vm, this: Ref, json: String?, end: String) ! Thrown {
+    let who = try uuid_of(vm, this)
+    let name = if let text = json { json_tag(text) } else { Tag.End }
+    let code = if end.is_empty() { Tag.End } else { Tag.String(end.copy()) }
+    var fields: List<(str, Tag)> = []
+    if name != Tag.End { fields.push(("name", name.copy())) }
+    if code != Tag.End { fields.push(("end", code.copy())) }
+    var now = LinkedMap<String, Tag>()
+    now.insert("display_name", name)
+    now.insert("display_end", code)
+    vm.put_r(this, SHOWN_END, NULL)
+    if (try is_here(vm, this)) and change_client(mut vm.host, who, "display_name", fields, Tag.Compound(now)) { return }
+    // Somebody who has left is only an object of this plugin's any more, which keeps it. Recorded on Paper 26.4.1 (round 64).
+    let made = component(mut vm, json)
+    vm.put_r(this, SHOWN_NAME, made)
+    vm.put_r(this, SHOWN_TEXT, NULL)
+    let held = vm.new_text(end.copy())
+    vm.put_r(this, SHOWN_END, held)
+}
 
 //@ org/bukkit/entity/Player.displayName()Lnet/kyori/adventure/text/Component;
 pub fn display_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let given = try vm.get_r(this, SHOWN_NAME)
+    let (given, _) = try given_name(mut vm, this)
     if given != NULL { return given }
     let joined = name_joined(mut vm, this)
     let text = if joined == NULL { String() } else { try vm.text(joined) }
@@ -530,22 +572,17 @@ pub fn display_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 
 //@ org/bukkit/entity/Player.displayName(Lnet/kyori/adventure/text/Component;)V
 pub fn set_display_name(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
-    try vm.set_r(this, SHOWN_NAME, to)
-    vm.put_r(this, SHOWN_END, NULL)
+    let json = try json_of(vm, to)
+    try show_as(mut vm, this, json, "")
 }
 
 //@ org/bukkit/entity/Player.getDisplayName()Ljava/lang/String;
 pub fn get_display_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let given = try vm.get_r(this, SHOWN_NAME)
-    if given == NULL {
-        return name_joined(mut vm, this)
-    }
-    let shown = try section_text(mut vm, given)
-    let end = vm.peek_r(this, SHOWN_END)
-    if end == NULL {
-        return shown
-    }
-    let whole = "{try vm.text(shown)}{try vm.text(end)}"
+    let (given, end) = try given_name(mut vm, this)
+    if given == NULL { return name_joined(mut vm, this) }
+    let text = try section_text(mut vm, given)
+    if end.is_empty() { return text }
+    let whole = "{try vm.text(text)}{end}"
     return vm.new_text(whole)
 }
 
@@ -553,10 +590,11 @@ pub fn get_display_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 pub fn set_display_name_text(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
     try vm.not_null(this)
     let made = try section_component(mut vm, to)
-    vm.put_r(this, SHOWN_NAME, made)
+    let json = try json_of(vm, made)
     // What it ends with counts for what a plugin writes behind it.
     let end = if to == NULL { NULL } else { try last_colors(mut vm, to) }
-    vm.put_r(this, SHOWN_END, end)
+    let code = if end == NULL { String() } else { try vm.text(end) }
+    try show_as(mut vm, this, json, code)
 }
 
 /// One object for as long as `this` is, a player's for as long as they stay: some plugins compare two of them with `==`, which

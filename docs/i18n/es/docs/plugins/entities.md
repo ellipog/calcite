@@ -614,6 +614,7 @@ Estas son para jugadores:
 | `hide` | Le oculta un jugador o una entidad, o se lo muestra. Dura hasta que se va el plugin, o hasta que quien está oculto sale o se descarga. Con un nombre en `by` cuenta como de un plugin con ese nombre, y sigue así cuando se va tu plugin. Da `changed`, si eso cambió lo que ve. | `uuid`, `on` y quizá `by`. |
 | `list` | Deja a un jugador fuera de su lista de jugadores, o lo pone en ella. | `uuid` y `on`. |
 | `tab_name`, `tab_order` | Fija su nombre en la lista de jugadores, o su lugar. | `name` u `order`. |
+| `display_name` | Fija el nombre con el que lo muestran el chat y otros plugins hasta que se vaya, o sin `name` vuelve a ser el suyo. | `name`, y `end`, los códigos `§` con los que acaba un texto. |
 | `tab_text` | Fija el texto de encima y de debajo de su lista de jugadores. | `header` y `footer`. |
 | `transfer` | Lo envía a otro servidor. | `host` y `port`. |
 | `store_cookie` | Deja bytes en su cliente. | `key` y `value`, hasta 5120 bytes. |
@@ -673,7 +674,7 @@ Una acción cuyo nombre empieza por `get_` solo mira y responde con lo que encon
 | `get_viewers` | `viewers`, los UUID de los jugadores cuyos clientes la tienen, y `by_default`. | |
 | `get_guards` | `guards`, lo que cada tipo de protección quitaría de un daño. | `type` y `amount`. |
 | `get_sees` | 1, o 0 donde un plugin oculta algo al jugador. | `uuid`. |
-| `get_client` | Lo que el servidor sabe del cliente del jugador, como `brand`, `address`, `input` e `idle_ms`. `loaded` es 1 cuando ya tiene el mundo a su alrededor. `made` está, como 1, para un jugador que ha creado un plugin, que no tiene cliente. | |
+| `get_client` | Lo que el servidor sabe del cliente del jugador, como `brand`, `address`, `input` e `idle_ms`. `loaded` es 1 cuando ya tiene el mundo a su alrededor. `made` está, como 1, para un jugador que ha creado un plugin, que no tiene cliente. `display_name` y `display_end` están mientras un plugin lo llame de otra forma, y con `only` en `display_name` solo responde esos dos. | `only`. |
 | `get_respawn` | Dónde lo harían reaparecer su cama o su nexo: `dimension`, `at`, `yaw` y `pitch`. | |
 | `get_break` | Qué impediría al jugador romper un bloque, cada cosa con 1 y solo si se da: `refused`, que lo que sostiene no puede en modo creativo, como una espada; `stays`, que solo pueden los maestros del juego, y `barred`, el modo de juego en que está. Con `xp`, también cuánta experiencia da el bloque, `xp`, hallada con una prueba si nada se lo impide, puede dar alguna y el servidor no está a mitad de un paso. Con `drops`, en un `"block_break"`, también lo que da ahora el bloque del evento, `drops`, si el jugador ya sostiene otra cosa, como cuando otras roturas dentro de ese evento le gastaron la herramienta. | `pos`, y `xp` y `drops`, 0 o 1. |
 | `get_stat`, `get_cooldown` | `count` o `ticks`. | `kind` y `value`, o `group`. |

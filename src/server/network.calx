@@ -1321,6 +1321,13 @@ impl Belongings {
     }
 }
 
+// What a plugin made for Paper has a player called to the other plugins, `setDisplayName`, for as long as they stay (D3144).
+struct DisplayName {
+    name: Component
+    // The codes it ends with where it was given as a text, which count for what's written behind it, as `getDisplayName` has them.
+    end: String
+}
+
 // A name that a plugin made for Paper gave a player (D3140). They're shown by it. Commands and plugins find them by the one they joined with, and
 // once they've respawned, `found`, by this one too, as on Paper.
 struct Called {
@@ -1481,6 +1488,7 @@ struct Connection {
     skins: Box<SkinLayers>? = none
     // The name that a plugin made for Paper gave the player (D3140). `profile` keeps the one they joined with.
     called: Box<Called>? = none
+    display_name: Box<DisplayName>? = none
     item_lore: Box<ViewerLore>? = none
     // The time and the weather only they see, and the plugin and its epoch that set each: a mode,
     // 1 held or 2 shifted, and its ticks; and 0 clear, 1 rain or 2 thunder.
@@ -63325,6 +63333,7 @@ impl Network {
                 con.player.tab_name = if m.contains("name") { some(Box(component_field(m, "name"))) } else { none }
                 if let shown = self.tab_entry(con) { self.tab_rank(mut con, shown.display_name) }
             },
+            "display_name" => con.display_name = if m.contains("name") { some(Box(DisplayName { name: component_field(m, "name"), end: text_field(m, "end") ?? String() })) } else { none },
             "tab_text" => self.send(mut con, ClientboundTabList { header: component_field(m, "header"), footer: component_field(m, "footer") }, State.Play),
             "show_block" => {
                 let (x, y, z) = block_field(m, "pos")
@@ -63737,9 +63746,15 @@ impl Network {
     }
 
     // What the server knows of the client of the player at `slot`, and what a plugin has it shown.
-    fn plugin_client_look(mut self, slot: usize) -> LiveAnswer {
+    // With `only` it's one of them by itself, for what's read often.
+    fn plugin_client_look(mut self, slot: usize, only: String?) -> LiveAnswer {
+        if only == some("display_name") {
+            let held = self.connections[slot] else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
+            let c = held.value else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
+            return LiveAnswer.Done(Tag.Compound(shown_fields(c)))
+        }
         let con = self.take_conn(slot) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
-        var out = JavaHashMap<String, Tag>()
+        var out = shown_fields(con)
         out.insert(String("address"), Tag.Str(con.ip.copy()))
         out.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(slot, con.accepted).raw)))
         out.insert(String("transferred"), Tag.Byte(if con.transferred { 1 } else { 0 }))
@@ -65119,7 +65134,7 @@ impl Network {
             },
             "get_client" | "get_respawn" => {
                 let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
-                return if what == "get_client" { self.plugin_client_look(slot) } else { self.plugin_respawn_look(slot) }
+                return if what == "get_client" { self.plugin_client_look(slot, if let Tag.Compound(m) = with { text_field(m, "only") } else { none }) } else { self.plugin_respawn_look(slot) }
             },
             // Whether what has the UUID isn't hidden from the player by a plugin.
             "get_sees" => {
@@ -67190,6 +67205,15 @@ impl Network {
     // Who a chat message is from, as its line has it. On Paper that's their name alone, with nothing to click or hover, whether they wrote it or a
     // plugin has them say it: recorded on 26.4.1 of players in no team (rounds 93, 97 and 154). Every other line has both there too.
     fn name_on(self, c: Connection, profile: GameProfile) -> Component {
+        // What a plugin made for Paper has them called, with what ranks put around a name (D3144).
+        if let given = c.display_name {
+            let rb = c.player.rank else return given.value.name.copy()
+            var shown = Component.empty()
+            shown.extra.push(rb.value.prefix.copy())
+            shown.extra.push(given.value.name.copy())
+            if let (_, suffix) = rb.value.suffix { shown.extra.push(suffix.copy()) }
+            return shown
+        }
         // It's their display name, which stays the one they joined with whatever a plugin calls them since (D3140).
         if c.called != none and c.player.rank == none { return Component.literal(profile.name) }
         let named = self.ranked_name(c, profile)
@@ -67789,6 +67813,7 @@ impl Network {
             information: some(con.information.copy()),
             transferred: con.transferred,
             brand: con.debug_info.brand.copy(),
+            shown: if con.display_name != none { shown_fields(con) } else { JavaHashMap<String, Tag>() },
             mods: con.debug_info.lists.copy(),
         }
     }
@@ -185240,7 +185265,7 @@ impl Network {
         if not self.local_chat_active(con) { return }
         let profile = con.profile.copy() else return
         if message.signature != none or message.sender != profile.id { return }
-        let sender = self.ranked_name(con, profile)
+        let sender = if con.display_name != none { self.name_on(con, profile) } else { self.ranked_name(con, profile) }
         let tagged = self.settings.local_identity_chat_tag
         let look_name = if tagged { "{local_chat_tag(self.locale)} {profile.name}" } else { profile.name.copy() }
         let log_line = if tagged { "[Bridge] <{profile.name}> {message.body.content}" } else { "<{profile.name}> {message.body.content}" }
@@ -206607,6 +206632,16 @@ fn player_tag(player: Player, id: Uuid, dimension: own String, ridden: (f64, f64
         data.insert(String("ShoulderEntityRight"), t)
     }
     return data
+}
+
+// What plugins are told of the name one of them has a player called, `get_client` and `connection_info`.
+fn shown_fields(c: Connection) -> JavaHashMap<String, Tag> {
+    var out = JavaHashMap<String, Tag>()
+    if let given = c.display_name {
+        out.insert(String("display_name"), given.value.name.to_nbt())
+        if not given.value.end.is_empty() { out.insert(String("display_end"), Tag.Str(given.value.end.copy())) }
+    }
+    return out
 }
 
 fn saved_returns(saved: JavaHashMap<String, Tag>?, items: ItemCodecs) -> List<Tag> {

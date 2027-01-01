@@ -614,6 +614,7 @@ Disse er for spillere:
 | `hide` | Skjuler en spiller eller en entitet for spilleren, eller viser den. Det varer til pluginen forsvinner, eller til den som er skjult, går ut eller lastes ut. Med et navn i `by` teller det for en plugin med det navnet, og blir stående når din plugin forsvinner. Gir `changed`, om det endret hva spilleren ser. | `uuid`, `on` og eventuelt `by`. |
 | `list` | Holder en spiller utenfor spillerens spillerliste, eller tar med spilleren der. | `uuid` og `on`. |
 | `tab_name`, `tab_order` | Setter spillerens navn eller plass i spillerlisten. | `name` eller `order`. |
+| `display_name` | Setter navnet som chatten og andre plugins viser spilleren med til spilleren går, eller uten `name` spillerens eget igjen. | `name`, og `end`, `§`-kodene en tekst slutter med. |
 | `tab_text` | Setter teksten over og under spillerlisten. | `header` og `footer`. |
 | `transfer` | Sender spilleren til en annen server. | `host` og `port`. |
 | `store_cookie` | Legger igjen byte hos klienten. | `key` og `value`, opptil 5120 byte. |
@@ -673,7 +674,7 @@ En handling som begynner med `get_`, ser bare etter og svarer med det den fant, 
 | `get_viewers` | `viewers`, UUID-ene til spillerne som har den i klienten, og `by_default`. | |
 | `get_guards` | `guards`, hva hver type beskyttelse ville tatt av for en skade. | `type` og `amount`. |
 | `get_sees` | 1, eller 0 der en plugin skjuler noe for spilleren. | `uuid`. |
-| `get_client` | Det serveren vet om klienten til spilleren, for eksempel `brand`, `address`, `input` og `idle_ms`. `loaded` er 1 når den har verdenen rundt spilleren. `made` finnes, som 1, for en spiller en plugin har laget, og som ikke har noen klient. | |
+| `get_client` | Det serveren vet om klienten til spilleren, for eksempel `brand`, `address`, `input` og `idle_ms`. `loaded` er 1 når den har verdenen rundt spilleren. `made` finnes, som 1, for en spiller en plugin har laget, og som ikke har noen klient. `display_name` og `display_end` er med så lenge en plugin kaller spilleren noe annet, og med `only` satt til `display_name` svarer den bare med de to. | `only`. |
 | `get_respawn` | Hvor sengen eller ankeret til spilleren ville latt spilleren respawne: `dimension`, `at`, `yaw` og `pitch`. | |
 | `get_break` | Hva som ville hindret spilleren i å ødelegge en blokk, hver med 1 og bare når det gjelder: `refused`, at det spilleren holder, ikke kan i kreativ modus, som et sverd, `stays`, at bare spillmestere kan, og `barred`, spillmodusen de er i. Med `xp` også hvor mye erfaring blokken gir, `xp`, funnet ved en prøve når ingenting hindrer spilleren, blokken kan gi noe og serveren ikke er midt i et steg. Med `drops`, i en `"block_break"`, også hva hendelsens egen blokk gir nå, `drops`, når spilleren holder noe annet enn før, som når andre blokker som ble ødelagt i den hendelsen, brukte opp verktøyet. | `pos`, og `xp` og `drops`, 0 eller 1. |
 | `get_stat`, `get_cooldown` | `count` eller `ticks`. | `kind` og `value`, eller `group`. |

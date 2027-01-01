@@ -1,0 +1,179 @@
+/// The name one converted plugin gives a player with `setDisplayName` is the one every other plugin reads, in an event and outside of one, for as long as the
+/// player stays (D3144, CAL-2839). Each plugin had its own, so one for nicknames and one for chat never agreed. Chat shows it too, and the messages of a death, of
+/// leaving and of joining don't. All as on Paper 26.4.1 (round 219). The plugin Names gives them, and Reads reads.
+module test.plugin_java_display_names
+
+import protocol.chat.{LastSeenUpdate, ServerboundChat}
+import protocol.state.{State}
+import std.bytes.{hex}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const NAMES: str = #"
+field Player kept
+field Boolean renames
+enable
+  renames = Boolean.FALSE
+command renames
+  renames = Boolean.TRUE
+on PlayerDeathEvent LOWEST
+  if renames.booleanValue()
+    (e.getEntity() as Player).setDisplayName("Dying")
+  end
+command call
+  Player p = Bukkit.getPlayerExact("Bob") as Player
+  kept = p
+  p.setDisplayName(Arrays.asList(args).get(0) as String)
+  log "gave", p.getDisplayName()
+command calls
+  Player p = Bukkit.getPlayerExact("Bob") as Player
+  p.displayName(Component.text("Robert", NamedTextColor.GOLD))
+  log "gave", p.getDisplayName()
+command uncall
+  Player p = Bukkit.getPlayerExact("Bob") as Player
+  p.setDisplayName(null)
+  log "gave", p.getDisplayName()
+command old
+  log "old", kept.getDisplayName()
+  kept.setDisplayName("Later")
+  log "old", kept.getDisplayName()
+on PlayerQuitEvent MONITOR
+  log "quits as", e.getPlayer().getDisplayName()
+"#
+
+const READS: str = #"
+field Player kept
+field Boolean formats
+enable
+  formats = Boolean.FALSE
+command formats
+  formats = Boolean.TRUE
+on AsyncPlayerChatEvent
+  log "hears", e.getPlayer().getDisplayName(), e.getMessage()
+  if formats.booleanValue()
+    e.setFormat("[%251$s] says %252$s")
+  end
+command reads
+  Player p = Bukkit.getPlayerExact("Bob") as Player
+  kept = p
+  log "reads", p.getDisplayName(), PlainTextComponentSerializer.plainText().serialize(p.displayName()), p.getName()
+command readold
+  log "old", kept.getDisplayName()
+on PlayerDeathEvent
+  log "dies as", (e.getEntity() as Player).getDisplayName()
+on PlayerQuitEvent
+  log "quits as", e.getPlayer().getDisplayName()
+on PlayerJoinEvent
+  log "joins as", e.getPlayer().getDisplayName()
+"#
+
+// What the two log of `commands`, in their order.
+fn says(s: mut Server, commands: List<str>) -> List<String> {
+    s.listen()
+    s.log.clear()
+    for c in commands { s.rig.console(c) }
+    return told(mut s)
+}
+
+// What they've logged since.
+fn told(s: mut Server) -> List<String> {
+    s.listen()
+    let all = s.log.copy()
+    s.log.clear()
+    return all
+}
+fn wants(s: mut Server, commands: List<str>, want: List<str>, why: str) {
+    let all = says(mut s, commands)
+    s.want(all == want.map(|w| String(w)), "{why}: {all}\n  and not {want}")
+}
+
+// Bob writes `hello`: each client is sent `line` with `part` in it, the console has it as `logged`, and the other plugin knows who it is.
+fn writes(s: mut Server, ann: usize, bob: usize, part: str, logged: str, name: str) {
+    for p in [ann, bob] { _ = s.sent(p) }
+    s.listen()
+    s.log.clear()
+    _ = s.rig.server.take_logs()
+    s.rig.send(bob, packet(ServerboundChat { message: "hello", time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+    s.rig.tick_n(3)
+    let heard = told(mut s)
+    s.want(heard.contains("[reads] hears {name} hello"), "the plugin that hears it: {heard}")
+    for p in [ann, bob] {
+        let sent = s.sent(p).filter(|m| m.0.ends_with("_chat"))
+        s.want(sent.len() == 1 and hex(sent[0].1).contains(hex(part.to_bytes())), "what player {p} is sent has no {part}: {sent.map(|m| "{m.0} {hex(m.1)}")}")
+    }
+    let lines = s.rig.server.take_logs().map(|e| e.message.copy())
+    s.want(lines.any(|l| l.contains(logged)), "the console has no {logged}: {lines}")
+}
+
+// The console has a line with `part` and none with the other name.
+fn said(s: mut Server, part: str, other: str) {
+    let lines = s.rig.server.take_logs().map(|e| e.message.copy())
+    s.want(lines.any(|l| l.contains(part)) and not lines.any(|l| l.contains(other)), "the console has {part}: {lines}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    for (name, code) in [("Names", NAMES), ("Reads", READS)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, String(code)))!
+        let report = convert(calx.copy(), [jar], join(folder.copy(), "{name}.calcite"))
+        assert(not report.contains("aren't there"), report)
+    }
+    var s = Server.start(dir.copy(), plugins: 2, saves: true)
+    let ann = s.join("Ann")
+    let bob = s.join("Bob")
+    s.rig.tick_n(5)
+    wants(mut s, ["reads"], ["[reads] reads Bob Bob Bob"], "before anybody named them")
+    // In one tick, so the second look isn't what it was as the tick began.
+    wants(mut s, ["reads", "call Bobby", "reads"], ["[reads] reads Bob Bob Bob", "[names] gave Bobby", "[reads] reads Bobby Bobby Bob"], "a new name")
+    // The codes it ends with are part of it, with the color they go with.
+    wants(mut s, ["call §aBob§l", "reads"], ["[names] gave §aBob§a§l", "[reads] reads §aBob§a§l Bob Bob"], "a name that ends with a code")
+    wants(mut s, ["calls", "reads"], ["[names] gave §6Robert", "[reads] reads §6Robert Robert Bob"], "a component")
+    wants(mut s, ["uncall", "reads"], ["[names] gave Bob", "[reads] reads Bob Bob Bob"], "their own again")
+    // In chat, with nobody changing the line and with one that makes its own of it.
+    writes(mut s, ann, bob, "Bob", "<Bob> hello", "Bob")
+    wants(mut s, ["call §aBob§lby"], ["[names] gave §aBob§lby§a§l"], "a name for chat")
+    writes(mut s, ann, bob, "by", "<Bobby> hello", "§aBob§lby§a§l")
+    _ = says(mut s, ["formats"])
+    writes(mut s, ann, bob, "] says hello", "[Bobby] says hello", "§aBob§lby§a§l")
+    // One that's given in an event is there for who hears the event next. It's not in the message of the death, and theirs through it.
+    _ = s.rig.server.take_logs()
+    let heard = says(mut s, ["gamerule minecraft:immediate_respawn true", "renames", "kill Bob"])
+    s.want(heard == [String("[reads] dies as Dying")], "in one event: {heard}")
+    s.rig.tick_n(3)
+    let dies = s.rig.server.take_logs().map(|e| e.message.copy())
+    s.want(dies.any(|l| l.contains("Bob was killed")) and not dies.any(|l| l.contains("Bobby was") or l.contains("Dying was")), "the message of a death: {dies}")
+    s.rig.accept_pending(bob)
+    wants(mut s, ["reads"], ["[reads] reads Dying Dying Bob"], "once they're back from death")
+    // They leave with it, and both keep what it was with the object they had of them.
+    wants(mut s, ["call Bobby", "reads"], ["[names] gave Bobby", "[reads] reads Bobby Bobby Bob"], "once more")
+    s.rig.net.close(s.rig.clients[bob].conn)
+    s.rig.clients[bob].closed = true
+    s.rig.settle()
+    s.rig.tick_n(3)
+    let quits = told(mut s)
+    said(mut s, "Bob left the game", "Bobby left")
+    s.want(quits.join(", ") == "[reads] quits as Bobby, [names] quits as Bobby", "as they leave: {quits}")
+    wants(mut s, ["old", "readold"], ["[names] old Bobby", "[names] old Later", "[reads] old Bobby"], "once they've left")
+    let back = s.join("Bob")
+    s.rig.tick_n(3)
+    let joins = told(mut s)
+    s.want(joins.join(", ") == "[reads] joins as Bob", "as they're back: {joins}")
+    wants(mut s, ["reads", "old"], ["[reads] reads Bob Bob Bob", "[names] old Later", "[names] old Later"], "once they're back")
+    assert(ann != back, "two of them")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
