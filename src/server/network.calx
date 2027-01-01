@@ -394,7 +394,7 @@ import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{FirstLevel, file_date, join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{world_gen_id}
-import storage.world_templates.{stage_new, write_settings}
+import storage.world_templates.{check_settings, stage_new, write_settings}
 import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, PARTS as DRAGON_PARTS, part_size}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
@@ -51166,6 +51166,10 @@ impl Network {
         return self.world.dims[d].spawn_mobs_override ?? self.world.spawn_rules.mobs
     }
 
+    fn structures_in(self, d: usize) -> bool {
+        return self.world.dims[d].generate_structures ?? self.structures_on
+    }
+
     // A command block can change these after the level took its tick snapshot.
     // Portal blocks check them before drawing from the level's random.
     fn refresh_tick_spawning(mut self) {
@@ -51329,13 +51333,17 @@ impl Network {
         let Tag.Str(dimension_type) = fields.find(String("dimension_type")) else fail String("missing dimension type")
         let Tag.Str(generator) = fields.find(String("generator")) else fail String("missing generator")
         let Tag.Long(seed) = fields.find(String("seed")) else fail String("missing seed")
-        return try source.build(open.name, dimension_type, generator, seed)
+        let flat = if let written = fields.find(String("flat")) { some(written.copy()) } else { none }
+        let biome = if let Tag.Str(fixed) = fields.find(String("biome")) { some(fixed.copy()) } else { none }
+        var dim = try source.build(open.name, dimension_type, generator, seed, flat, biome)
+        if let Tag.Byte(on) = fields.find(String("structures")) { dim.generate_structures = some(on == 1) }
+        return dim
     }
 
     fn finish_anvil_template(self, dim: mut Dimension) {
         var gen = dim.gen.take()!
         gen.difficulty = self.world.settings.difficulty
-        gen.structures = self.structures_on
+        gen.structures = dim.generate_structures ?? self.structures_on
         gen.generated = self.generated_folder.copy()
         gen.entity_base = self.entity_base()
         gen.lang = some(Shared(self.lang.copy()))
@@ -51375,6 +51383,10 @@ impl Network {
             settings.insert("dimension_type", Tag.Str(dimension_type.copy()))
             settings.insert("generator", Tag.Str(generator.copy()))
             settings.insert("seed", Tag.Long(gen.seed))
+            // Reopening with a different terrain recipe would leave seams at old chunks.
+            for key in ["flat", "biome", "structures"] {
+                if let value = fields.find(String(key)) { settings.insert(String(key), value.copy()) }
+            }
         }
         if provider { settings.insert("storage", Tag.Str(storage.copy())) }
         let expected = Tag.Compound(settings)
@@ -51415,11 +51427,7 @@ impl Network {
         let metadata = join_path(place, "calcite-world.dat")
         match fs_kind(metadata) {
             ok(none) => try write_settings(metadata, expected),
-            ok(some(FsKind.File)) => {
-                var meta_limit = Accounter.new(65536, 16)
-                let given = try read_compressed(metadata, mut meta_limit)
-                if not Tag.Compound(given).java_equals(expected) { fail "world settings differ from {metadata}" }
-            },
+            ok(some(FsKind.File)) => try check_settings(metadata, expected),
             _ => fail "{metadata} is not a regular file",
         }
         if fresh { try publish_template(place, folder.copy()) }
@@ -69387,7 +69395,8 @@ impl Network {
                 let seen = if not quiet { List<Follower>() } else if let regions = es.regions { regions.value.players.copy() } else { List<Follower>() }
                 es.list.plan_skips(self.levels[d], seen, self.living_facts, quiet)
             }
-            let (missing_hurters, seeking_out, has_thrown) = es.list.begin_scan(self.structures_on)
+            let structures = self.structures_in(d)
+            let (missing_hurters, seeking_out, has_thrown) = es.list.begin_scan(structures)
             seeking = seeking_out
             es.list.elsewhere = self.hurters_elsewhere(d, missing_hurters)
             es.list.online_players.clear()
@@ -69442,7 +69451,7 @@ impl Network {
             es.list.note_crowds()
             es.list.max_cart_speed = self.world.game_rules.value_of(String("max_minecart_speed")) ?? 8
             es.list.mob_griefing = self.world.mob_griefing
-            es.list.structures = self.structures_on
+            es.list.structures = structures
             es.list.universal_anger = self.world.universal_anger
             es.list.forgive_dead_players = self.world.forgive_dead_players
             es.list.border = some(self.border_of(d))
@@ -169036,7 +169045,7 @@ impl Network {
         // Ask before other players can see the use or the search reads any starts.
         if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         self.start_using(mut con, hand, 0)
-        if self.structures_on {
+        if self.structures_in(d) {
             let (bx, by, bz) = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
             var lines = List<Entry>()
             let found = self.levels[d].locate(Sought.Tag(String("minecraft:eye_of_ender_located")), bx, by, bz, Reach.Sectors(STRUCTURE_SEARCH_RADIUS), Searcher.Eye, mut lines)

@@ -60,12 +60,17 @@ Hvert kall setter bare arbeidet i kø, og selve arbeidet skjer utenfor ticken. B
 | Nøkkel | Inneholder |
 | --- | --- |
 | `dimension_type` | ID-en til en dimensjonstype, for eksempel `minecraft:overworld` eller [pluginens egen](registries.md#biomes-and-dimension-types). |
-| `generator` | En ID for støyinnstillinger, for eksempel `minecraft:overworld`. |
+| `generator` | En ID for støyinnstillinger (for eksempel `minecraft:overworld`) eller `minecraft:flat`. |
 | `seed` | En Long. |
 | `like` | Fra API 1.11, i stedet for de tre over. Navnet på en lastet verden. Den nye genereres som den, uten at pluginen får vite seedet. |
+| `flat` | Kreves for `minecraft:flat`, for eksempel `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | Valgfritt fast biom ved støygenerering, for eksempel `minecraft:desert`. |
+| `structures` | Valgfritt. `0b` slår av strukturer, og `1b` slår dem på. |
 | `storage` | Valgfri. `anvil`, som er standard, eller navnet på en [lagring en plugin har registrert](../../../../../docs/plugins/STORAGE.md). |
 | `source` | Valgfri, bare med `anvil`. Navnet på en mal som kopieres når verdenen ikke finnes ennå. |
 | `seamless` | Valgfri. Byten 1 lar spillere gå inn og ut uten lasteskjerm når begge verdenene har samme dimensjonstype: klienten får ikke vite at det er en annen verden, og får bare andre chunker og entiteter. Den lagres ikke med verdenen, så oppgi den hver gang. En server som ikke kjenner den ennå, ser bort fra den, og spillerne får lasteskjermen. |
+
+Utelat `flat`, `biome` og `structures` med `like`. Bruk ellers de samme verdiene hver gang du åpner verden.
 
 En verden som allerede er lagret, kan bare åpnes med samme `dimension_type`, `generator`, `seed` og `storage` som den ble laget med. Spillere og terreng i en opprettet verden virker som i alle andre verdener. Etter en omstart er verdenen borte fra listen til pluginen oppretter den igjen. Da er de lagrede chunkene fortsatt der.
 

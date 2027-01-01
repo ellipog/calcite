@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `name` | `str` | 新维度的 ID，位于插件命名空间中。 |
-| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type` 和 `generator`（原版噪声设置 ID）、长整数 `seed`、可选字符串 `storage`（默认为 `anvil`，也可以是插件的 `storage_claim` 的名称）和可选字符串 `source`（Anvil 模板名称，仅在使用 `anvil` 且目标不存在时使用）。自 API 1.11 起，可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator` 和 `seed`。新世界会按它的方式生成，但不会把种子告诉插件。自 API 1.186 起，`source_area` 是一个整数数组，依次为方块坐标的最小 x、最小 z、最大 x、最大 z，只复制模板中包含该区域方块的区域文件，其余部分会重新生成，模板的强制加载区块不会复制。世界已存在时，它与 `source` 一样会被忽略。 |
+| `settings` | `bytes` | 一个 NBT 复合标签：字符串 `dimension_type` 和 `generator`（原版噪声设置 ID 或 `minecraft:flat`）、长整数 `seed`、可选字符串 `storage`（默认为 `anvil`，也可以是插件的 `storage_claim` 的名称）和可选字符串 `source`（Anvil 模板名称，仅在使用 `anvil` 且目标不存在时使用）。自 API 1.11 起，可以用字符串 `like` 指定一个已加载的世界，代替 `dimension_type`、`generator` 和 `seed`。新世界会按它的方式生成，但不会把种子告诉插件。自 API 1.186 起，`source_area` 是一个整数数组，依次为方块坐标的最小 x、最小 z、最大 x、最大 z，只复制模板中包含该区域方块的区域文件，其余部分会重新生成，模板的强制加载区块不会复制。世界已存在时，它与 `source` 一样会被忽略。 使用 `minecraft:flat` 时，必须提供含 `biome` 和 `layers` 的 `flat`。使用噪声生成时，可以用 `biome` 固定生物群系。两者都支持 `structures`（`0b` 或 `1b`）。使用 `like` 时请省略这些选项，重新打开世界时请保持原设置。 |
 
 结果： [`handle:world`](README.md#handles). 等待中的世界。
 

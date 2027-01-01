@@ -60,12 +60,17 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | Key | Holds |
 | --- | --- |
 | `dimension_type` | A dimension type's ID, such as `minecraft:overworld` or [the plugin's own](registries.md#biomes-and-dimension-types). |
-| `generator` | A noise settings ID, such as `minecraft:overworld`. |
+| `generator` | A noise settings ID such as `minecraft:overworld`, or `minecraft:flat`. |
 | `seed` | A long. |
 | `like` | From API 1.11, in place of the three above. The name of a loaded world. The new one is generated as it was, without telling the plugin the seed. |
+| `flat` | Required for `minecraft:flat`. Example `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | Optional fixed biome for noise generation, such as `minecraft:desert`. |
+| `structures` | Optional. Use `0b` to disable structures or `1b` to enable them. |
 | `storage` | Optional. `anvil`, the default, or the name of a plugin's [storage claim](STORAGE.md). |
 | `source` | Optional, with `anvil` only. The name of a template to copy when the world doesn't exist yet. |
 | `seamless` | Optional. The byte 1 lets players go in and out without a loading screen, where both worlds have the same dimension type: their client isn't told that it's another world, and only gets other chunks and entities. It isn't saved with the world, so give it each time. A server that doesn't know it yet ignores it, and players get the loading screen. |
+
+Omit `flat`, `biome` and `structures` with `like`. Otherwise, use the same values each time you open the world.
 
 A world that's saved already opens only with the `dimension_type`, `generator`, `seed` and `storage` it was made with. Players and terrain in a created world work as in any other, and it's gone from the list after a restart until the plugin creates it again, with its saved chunks.
 

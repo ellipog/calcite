@@ -60,12 +60,17 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | キー | 内容 |
 | --- | --- |
 | `dimension_type` | ディメンションの種類の ID。`minecraft:overworld` や[プラグイン独自のもの](registries.md#biomes-and-dimension-types)など。 |
-| `generator` | ノイズ設定の ID。`minecraft:overworld` など。 |
+| `generator` | ノイズ設定の ID（例 `minecraft:overworld`）または `minecraft:flat`。 |
 | `seed` | Long。 |
 | `like` | API 1.11 以降。上の3つの代わりに、読み込み済みのワールドの名前を指定します。新しいワールドは、シード値をプラグインに知らせずに、そのワールドと同じように生成されます。 |
+| `flat` | `minecraft:flat` で必須。例 `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | ノイズ生成でバイオームを固定する場合に指定します。例 `minecraft:desert`。 |
+| `structures` | 任意。`0b` で構造物の生成を無効にし、`1b` で有効にします。 |
 | `storage` | 任意。既定値の `anvil`、またはプラグインの[ストレージの取得](../../../../../docs/plugins/STORAGE.md)の名前。 |
 | `source` | 任意。`anvil` でのみ使えます。ワールドがまだないときにコピーするテンプレートの名前。 |
 | `seamless` | 任意。バイト値 1 にすると、両方のワールドのディメンションタイプが同じとき、プレイヤーは読み込み画面なしで出入りできます。クライアントには別のワールドだと知らされず、別のチャンクとエンティティだけが届きます。ワールドには保存されないので、毎回指定してください。まだ対応していないサーバーはこれを無視し、読み込み画面が表示されます。 |
+
+`like` を使う場合は `flat`、`biome`、`structures` を省略します。それ以外の場合は毎回同じ値を指定します。
 
 すでに保存されているワールドは、作成時と同じ `dimension_type`、`generator`、`seed`、`storage` でのみ開けます。作成したワールドのプレイヤーと地形は、ほかのワールドと同じように動作します。再起動するとワールドは一覧から消えますが、プラグインがもう一度作成すると、保存済みのチャンクとともに戻ります。
 

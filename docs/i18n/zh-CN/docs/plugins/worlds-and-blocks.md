@@ -60,12 +60,17 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | 键 | 内容 |
 | --- | --- |
 | `dimension_type` | 维度类型的 ID，例如 `minecraft:overworld` 或[插件自己的类型](registries.md#biomes-and-dimension-types)。 |
-| `generator` | 噪声设置的 ID，例如 `minecraft:overworld`。 |
+| `generator` | 噪声设置的 ID（例如 `minecraft:overworld`）或 `minecraft:flat`。 |
 | `seed` | 一个 long。 |
 | `like` | 自 API 1.11 起，可代替上面三项。一个已加载世界的名称。新世界会按它的方式生成，但不会把种子告诉插件。 |
+| `flat` | `minecraft:flat` 必填，例如 `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | 噪声生成时可选的固定生物群系，例如 `minecraft:desert`。 |
+| `structures` | 可选。`0b` 禁用结构生成，`1b` 启用结构生成。 |
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
 | `seamless` | 可选。设为字节 1 时，只要两个世界的维度类型相同，玩家进出就不会出现加载画面：客户端不会得知这是另一个世界，只会收到不同的区块和实体。它不会随世界保存，因此每次都要给出。尚不支持它的服务器会忽略它，玩家会看到加载画面。 |
+
+使用 `like` 时请省略 `flat`、`biome` 和 `structures`。否则，每次打开世界时请使用相同的值。
 
 已经保存过的世界只能用创建时的 `dimension_type`、`generator`、`seed` 和 `storage` 打开。所创建世界中的玩家和地形与其他世界中的一样。重启后它会从列表中消失，直到插件再次创建它，届时已保存的区块仍在。
 

@@ -60,12 +60,17 @@ Cada llamada solo pone en cola el trabajo, que se hace fuera del tick. Conserva 
 | Clave | Contiene |
 | --- | --- |
 | `dimension_type` | El ID de un tipo de dimensión, como `minecraft:overworld` o [uno del propio plugin](registries.md#biomes-and-dimension-types). |
-| `generator` | El ID de unos ajustes de ruido, como `minecraft:overworld`. |
+| `generator` | Un ID de ajustes de ruido (como `minecraft:overworld`) o `minecraft:flat`. |
 | `seed` | Un long. |
 | `like` | Desde la API 1.11, en lugar de las tres anteriores. El nombre de un mundo cargado. El nuevo se genera como aquel, sin revelar la semilla al plugin. |
+| `flat` | Obligatorio para `minecraft:flat`, por ejemplo `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | Bioma fijo opcional para la generación por ruido, como `minecraft:desert`. |
+| `structures` | Opcional. `0b` desactiva las estructuras y `1b` las activa. |
 | `storage` | Opcional. `anvil`, el valor por defecto, o el nombre de la [reclamación de almacenamiento](../../../../../docs/plugins/STORAGE.md) de un plugin. |
 | `source` | Opcional, solo con `anvil`. El nombre de una plantilla que copiar cuando el mundo aún no existe. |
 | `seamless` | Opcional. El byte 1 deja que los jugadores entren y salgan sin pantalla de carga cuando ambos mundos tienen el mismo tipo de dimensión: su cliente no se entera de que es otro mundo y solo recibe otros chunks y entidades. No se guarda con el mundo, así que indícalo cada vez. Un servidor que aún no lo conoce lo ignora, y los jugadores ven la pantalla de carga. |
+
+Omite `flat`, `biome` y `structures` con `like`. En los demás casos, usa los mismos valores cada vez que abras el mundo.
 
 Un mundo que ya está guardado solo se abre con los `dimension_type`, `generator`, `seed` y `storage` con los que se creó. Los jugadores y el terreno de un mundo creado funcionan como en cualquier otro. Tras un reinicio, el mundo desaparece de la lista hasta que el plugin lo crea otra vez, con sus chunks guardados.
 
