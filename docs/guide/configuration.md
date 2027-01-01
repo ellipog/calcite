@@ -296,7 +296,7 @@ Opening a prebuilt native library can run code before Calcite can inspect it. Na
 
 For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.
 
-Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
+Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. `cache/plugins/compiled/` holds the compiled code of WebAssembly plugins, so that a start doesn't compile them again. It takes up to three times the size of their `.wasm` files, and you can delete it while the server is stopped. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
 
 [Cameras and borders](../plugins/virtual-objects.md#camera-and-border) are per player. [Sounds and particles](../plugins/worlds-and-blocks.md) can target one player or nearby players.
 
