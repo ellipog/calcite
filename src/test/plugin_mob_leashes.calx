@@ -2,6 +2,7 @@
 /// done and may refuse it, and no lead is lost or doubled whatever their handlers do meanwhile.
 module test.plugin_mob_leashes
 
+import plugin.isolation.{CallClock}
 import plugin.loader.{Notice}
 import protocol.play.{ServerboundClientTickEnd, ServerboundInteract, ServerboundMovePlayerPos, ServerboundPlayerCommand, ServerboundUseItem}
 import protocol.state.{State}
@@ -9,13 +10,13 @@ import std.env.{variable}
 import std.fs.{copy_dir_all, exists, list, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
 import std.pool.{set_workers}
-import std.time.{Instant}
+
 import test.support.hostile.{Rig, answer, packet, stopped, use_on}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
 import world.pos.{BlockPos}
 
 const CODE: str = #"
-import calcite.{AbiError, BlockPos, Entity, LOG_LEVEL_INFO, Location, RegionCtx, RegistryEntry, STATUS_DENIED}
+import calcite.{AbiError, BlockPos, Entity, LOG_LEVEL_INFO, Location, Player, RegionCtx, RegistryEntry, STATUS_DENIED}
 import calcite.attrs.{on, plugin}
 import calcite.items.{new_item}
 import calcite.kit.{Event, compound, from_bytes, to_bytes}
@@ -47,11 +48,7 @@ fn act(ctx: RegionCtx, e: Event, event: str, said: own String) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, text)
     let err(fixed) = ctx.event_set_field("entity", to_bytes(e.fields["entity"])) else panic("changed the entity")
     assert(fixed.code == STATUS_DENIED)
-    for t in tags {
-        if not t.starts_with("slow") { continue }
-        // Time the server spends counts too, and takes little fuel.
-        for _ in 0..i32.parse(t[4..])! { assert(not (try ctx.entity_nbt_read(entity)).is_empty()) }
-    }
+    if tags.contains("fault") { panic("as asked") }
     if tags.contains("no") or tags.contains("no_{event}") { try Event.cancel(ctx, true) }
     if tags.contains("gone") { try ctx.entity_remove(entity) }
     if tags.contains("moved") {
@@ -59,6 +56,13 @@ fn act(ctx: RegionCtx, e: Event, event: str, said: own String) ! AbiError {
         try ctx.entity_teleport(entity, Location { world: (try ctx.entity_world(entity)).raw, x: at.x, y: at.y + 2.0, z: at.z })
     }
     if tags.contains("holder") { if let holder = e.entity("holder") { try ctx.entity_remove(holder) } }
+    if tags.contains("all_walk") {
+        for p in try ctx.server_players() {
+            var to = try ctx.player_location(Player { raw: p.player })
+            to.x += 0.25
+            try ctx.player_teleport(Player { raw: p.player }, to)
+        }
+    }
     if let player = e.player("player") {
         if tags.contains("hand") {
             try ctx.inventory_set(try ctx.player_inventory(player), 0, try (try new_item("minecraft:dirt")).build(ctx))
@@ -98,6 +102,10 @@ struct Scene {
     // server without it.
     listens: bool
     traces: bool
+    // A player far off, whose region's mobs have their turns apart from those here.
+    bob: usize? = none
+    // What the plugin's calls are timed by once it's set.
+    clock: Box<[u64; 2]>? = none
     sequence: i32 = 0
     trace: List<String> = List<String>()
     wrong: List<String> = List<String>()
@@ -231,6 +239,7 @@ impl Scene {
         self.rig.tick_n(22)
         self.rig.console("kill @e[type=!player]")
         self.rig.console("clear Alex")
+        if self.bob != none { self.rig.console("summon sheep 2002 -60 4") }
         self.rig.tick()
         _ = self.heard()
         self.rig.clients[self.alex].heard.clear()
@@ -526,13 +535,27 @@ impl Scene {
         self.clean()
     }
 
-    // A boat takes in what's tied to a fence next to it.
-    fn boarded(mut self, tag: str) {
-        let name = "cow boarding a boat, {tag}"
+    // A boat takes in what's tied to a fence next to it: one made there, or `from_afar`, from the
+    // other region, in whose turn it does.
+    fn boarded(mut self, tag: str, from_afar: bool = false) {
+        let name = "cow boarding a boat, {tag}, from afar {from_afar}"
         self.rig.console("setblock {FENCE} oak_fence")
         _ = self.summon("cow", "4.5 -60 2.5", "one", tag, ",leash:[I;2,-60,2]")
+        // The cow, as the knot is shown after it.
+        let cow = self.rig.clients[self.alex].seen[0]
         self.tied(name.copy())
-        self.rig.console("summon oak_boat 4.5 -60 2.5 \{Tags:[\"post\"]\}")
+        if from_afar {
+            let bob = self.bob!
+            self.rig.clients[bob].seen.clear()
+            self.rig.console("summon oak_boat 2004.5 -60 2.5 \{Tags:[\"post\"]\}")
+            self.rig.tick_n(3)
+            let boat = self.rig.clients[bob].seen[0]
+            self.rig.console("tp @e[tag=post] 4.5 -60 2.5")
+            let apart = self.rig.server.entity_region(0, boat) != self.rig.server.entity_region(0, cow)
+            self.expect(apart, "{name}: one region has both")
+        } else {
+            self.rig.console("summon oak_boat 4.5 -60 2.5 \{Tags:[\"post\"]\}")
+        }
         self.rig.tick_n(20)
         self.said(name.copy(), [String("unleash cow from leash_knot cause 5")])
         let done = tag == "yes"
@@ -578,32 +601,89 @@ impl Scene {
         return said[at..].trim().copy()
     }
 
-    // A handler that takes longer than one client's part of what the plugin has in a tick: the player's
-    // next use in that tick finds no one to ask, so it's refused, and a later one is asked about again.
+    // A refused use leaves even a mob that any use keeps from despawning as it was.
+    fn kept(mut self, tag: str) {
+        let name = "zombie horse led, {tag}"
+        self.hold("lead")
+        self.rig.clients[self.alex].seen.clear()
+        self.rig.console("summon zombie_horse 0.5 -60 2.5 \{NoAI:1b,Tags:[\"one\",\"{tag}\"]\}")
+        self.rig.tick()
+        let id = self.rig.clients[self.alex].seen[0]
+        self.interact(id)
+        self.said(name.copy(), [String("leash zombie_horse to player by Alex")])
+        self.led_still(name.copy(), "one", tag == "yes")
+        let stays = answer(mut self.rig, String("data get entity @e[tag=one,limit=1] PersistenceRequired"))
+        self.expect(stays.contains(if tag == "yes" { "1b" } else { "0b" }), "{name}: {stays}")
+        if tag == "yes" { self.traced(name) }
+        self.clean()
+    }
+
+    // The plugin kept them past the snap, then was turned off for its faults: they're let go.
+    fn unheard(mut self) {
+        self.rig.console("setblock {FENCE} oak_fence")
+        for (kind, z) in [("cow", 2), ("oak_boat", 5)] {
+            self.rig.console("summon {kind} 4.5 -60 {z}.5 \{PersistenceRequired:1b,Tags:[\"{kind}\",\"far\",\"no_unleash\"],leash:[I;2,-60,2]\}")
+        }
+        self.rig.tick_n(4)
+        self.rig.console("tp @e[tag=cow] 20.5 -60 2.5")
+        self.rig.console("tp @e[tag=oak_boat] 20.5 -60 5.5")
+        self.rig.tick_n(3)
+        self.led_still(String("kept too far off"), "cow", true)
+        self.led_still(String("kept too far off"), "oak_boat", true)
+        _ = self.heard()
+        var faults = 0
+        while self.runs() and faults < 20 {
+            faults += 1
+            self.hold("lead")
+            let id = self.summon("pig", "0.5 -60 2.5", "one", "fault", ",NoAI:1b")
+            self.interact(id)
+            self.rig.console("kill @e[type=pig]")
+        }
+        let runs = self.runs()
+        self.expect(not runs, "the plugin is still on after {faults} faults")
+        // Back within reach isn't what lets them go.
+        self.rig.console("tp @e[tag=cow] 20.5 -60 2.5")
+        self.rig.console("tp @e[tag=oak_boat] 20.5 -60 5.5")
+        self.rig.tick_n(3)
+        self.led_still(String("too far off with no plugin"), "cow", false)
+        self.led_still(String("too far off with no plugin"), "oak_boat", false)
+    }
+
+    // Whether the plugin is on, whatever its faults.
+    fn runs(mut self) -> bool {
+        let d = mut self.rig.server.driver.value else return false
+        _ = d.host.take_notices()
+        return d.host.plugins[0].enabled
+    }
+
+    // Where each region's mobs have their turns apart, some of them on workers, leashes that come off by
+    // themselves are still asked about.
+    fn split(mut self) {
+        for tag in ["yes", "no", "gone"] {
+            for kind in ["cow", "oak_boat"] {
+                self.strained(kind, tag, false)
+                self.strained(kind, tag, true)
+                self.dispensed(kind, tag, false)
+            }
+            self.boarded(tag)
+            self.boarded(tag, from_afar: true)
+        }
+        for tag in ["yes", "no"] {
+            self.orphaned("cow", tag)
+            self.orphaned("oak_boat", tag)
+        }
+        self.unheard()
+    }
+
+    // Each call takes 60 ms of a set clock, more than a client's quarter of 200: the player's next use in
+    // that tick finds no one to ask, so it's refused, and a later one is asked about again.
     fn spent(mut self) {
         if not self.listens { return }
         let want = String("leash cow to player by Alex")
-        let before = self.budget(20000)
-        // How much work takes this machine long enough, and how long.
-        var work = 250
-        var ms = 0i32
-        while ms < 60 {
-            work *= 2
-            self.hold("lead")
-            let id = self.summon("cow", "0.5 -60 2.5", "one", "yes", ",NoAI:1b")
-            self.rig.console("tag @e[type=cow] add slow{work}")
-            let from = unsafe { Instant.now() }
-            self.interact(id)
-            ms = i32.saturate(unsafe { Instant.now() }.secs_since(from) * 1000.0)
-            self.said(String("a slow use"), [want.copy()])
-            self.clean()
-        }
-        // Once is more than a client's quarter and less than all of it.
-        _ = self.budget(ms * 2)
+        self.timed(200, 60000000)
         self.hold("lead", 2)
         let a = self.summon("cow", "0.5 -60 2.5", "one", "yes", ",NoAI:1b")
         let b = self.summon("cow", "2.5 -60 2.5", "two", "yes", ",NoAI:1b")
-        self.rig.console("tag @e[type=cow] add slow{work}")
         self.rig.clients[self.alex].heard.clear()
         for id in [a, b] { self.rig.send(self.alex, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play)) }
         self.rig.tick()
@@ -615,15 +695,22 @@ impl Scene {
         self.interact(b)
         self.said(String("a use later on"), [want])
         self.leads(String("a use later on"), "two", true, 0, 0)
-        _ = self.budget(before)
+        self.timed(200, 0)
         self.clean()
     }
 
-    fn budget(mut self, ms: i32) -> i32 {
-        let d = mut self.rig.server.driver.value else return ms
-        let was = d.host.plugins[0].guard.budgets.tick_ms
+    // Has the plugin's calls take `ns` each of a set clock, out of `ms` in a tick.
+    fn timed(mut self, ms: i32, ns: u64) {
+        let d = mut self.rig.server.driver.value else return
+        if self.clock == none {
+            unsafe {
+                let cells = Box([1000000000u64, 1000000000u64]).into_ptr()
+                d.host.plugins[0].guard.use_call_clock(CallClock.set_at(u64(cells.addr())))
+                self.clock = some(cells.to_box())
+            }
+        }
         d.host.plugins[0].guard.budgets.tick_ms = ms
-        return was
+        d.host.plugins[0].guard.set_call_time(ns, 0)
     }
 
     fn all(mut self) {
@@ -633,7 +720,15 @@ impl Scene {
             self.let_go("cow", tag)
             self.let_go("oak_boat", tag)
         }
-        for tag in self.tags(["yes", "no"]) { self.taken(tag) }
+        for tag in self.tags(["yes", "no"]) {
+            self.taken(tag)
+            self.kept(tag)
+        }
+        // A handler that sends off the player who leads what a dispenser cuts.
+        if not self.traces {
+            self.dispensed("cow", "all_walk", false)
+            self.dispensed("cow", "all_walk", true)
+        }
         let pairs: List<(str, str)> = if self.traces { [("yes", "yes")] } else { [("yes", "yes"), ("yes", "no"), ("no", "yes"), ("no", "no"), ("gone", "yes"), ("yes", "gone")] }
         for (one, other) in pairs {
             self.cut(one, other)
@@ -711,6 +806,22 @@ pub fn main() {
             return
         }
     }
+    if let dir = variable("CALCITE_MOB_LEASHES_SPLIT") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["leashes"], join(dir.copy(), "world-split"), exists("{dir}/plugins/leashes.wasm"))
+        var s = prepared(start, true, false)
+        s.rig.server.split_entities_for_test()
+        let bob = s.rig.join("Bob")
+        s.rig.console("tp Bob 2000 -60 0")
+        s.rig.accept_pending(bob)
+        s.rig.tick_n(3)
+        s.bob = some(bob)
+        s.clean()
+        s.split()
+        assert(s.wrong.is_empty(), "{s.wrong.len()} wrong:\n{s.wrong.join("\n")}")
+        stopped(mut s.rig)
+        return
+    }
     if let dir = variable("CALCITE_MOB_LEASHES_REPLAY") {
         let workers = case_workers()
         set_workers(workers)
@@ -732,6 +843,7 @@ pub fn main() {
         run_child_on("plugin_mob_leashes", "CALCITE_MOB_LEASHES_RECORD", dir.copy(), 1, true)
         for workers in [1usize, 4usize] {
             run_child_on("plugin_mob_leashes", "CALCITE_MOB_LEASHES_REPLAY", dir.copy(), workers, true)
+            run_child_on("plugin_mob_leashes", "CALCITE_MOB_LEASHES_SPLIT", dir.copy(), workers, true)
         }
         let bare = temp_dir()!
         make_dir_all("{bare}/plugins")!

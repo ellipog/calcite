@@ -11,6 +11,7 @@ import std.path.{join}
 import std.pool.{set_workers}
 import test.support.hostile.{Rig, answer, click_slot, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
+import world.mob.{OMINOUS_LAYERS, ominous_banner}
 
 const CODE: str = #"
 import calcite.{AbiError, BlockBox, BlockPos, Entity, LOG_LEVEL_INFO, Location, RegionCtx, RegistryEntry, STATUS_DENIED}
@@ -84,6 +85,8 @@ struct Scene {
     // server without it.
     listens: bool
     traces: bool
+    // Whether another region's mobs have their turns apart from those here.
+    split: bool = false
     trace: List<String> = List<String>()
     wrong: List<String> = List<String>()
 }
@@ -176,6 +179,7 @@ impl Scene {
         // What died is in the level until its last tick.
         self.rig.tick_n(22)
         self.rig.console("kill @e[type=!player]")
+        if self.split { self.rig.console("summon sheep 2002 -60 4") }
         self.rig.tick()
         _ = self.heard()
         self.rig.clients[self.alex].heard.clear()
@@ -288,6 +292,81 @@ impl Scene {
         self.clean()
     }
 
+    // A carpet dragged onto a llama in its menu. A refused drag is over, so the next click counts.
+    fn dragged(mut self, tag: str) {
+        let name = "llama menu, a drag, {tag}"
+        self.hold("white_carpet", 2)
+        let id = self.summon("llama", "0.5 -60 2.5", tag, ",Tame:1b,Owner:ALEX")
+        self.interact(id, true)
+        let menu = self.rig.clients[self.alex].container
+        self.click(menu, 29i16, 0i8, 0)
+        self.rig.clients[self.alex].heard.clear()
+        self.click(menu, -999i16, 0i8, 5)
+        self.click(menu, 1i16, 1i8, 5)
+        self.said("{name}, on its way", [])
+        self.click(menu, -999i16, 2i8, 5)
+        self.said(name.copy(), [String("llama body white_carpet x1 source 1 by Alex")])
+        let done = tag == "yes"
+        let (worn, held) = if done { (1, 1) } else { (0, 2) }
+        self.has(name.copy(), "armor.body", "white_carpet", worn, held, 0)
+        if not done { self.corrected(name.copy()) }
+        self.click(menu, 30i16, 0i8, 0)
+        let carried = self.counted(String("items entity Alex player.cursor white_carpet"))
+        self.expect(carried == 0, "{name}: {carried} still carried after the next click")
+        self.has("{name}, put down", "armor.body", "white_carpet", worn, held, 0)
+        if done { self.traced(name) }
+        self.clean()
+    }
+
+    // A raider whose wave has no leader takes an ominous banner. Refused, it leaves it alone as any mob
+    // does.
+    fn led(mut self, tag: str) {
+        let name = "raider takes a banner, {tag}"
+        // A raid goes on only about a village.
+        self.rig.console("setblock 8 -60 1 white_bed[facing=north,part=foot]")
+        self.rig.console("setblock 8 -60 0 white_bed[facing=north,part=head]")
+        self.rig.console("summon villager 9.5 -60 0.5 \{Tags:[\"lives\"]\}")
+        for _ in 0..300 {
+            self.rig.tick()
+            if answer(mut self.rig, String("data get entity @e[tag=lives,limit=1] Brain.memories")).contains("minecraft:home") { break }
+        }
+        self.rig.console("data merge entity @e[tag=lives,limit=1] \{NoAI:1b\}")
+        let id = self.summon("pillager", "2.5 -60 6.5", tag, "")
+        _ = self.rig.server.stage_raid(0, [id], 24.0f32, some((8, -60, 0)))
+        let banner = ominous_banner(OMINOUS_LAYERS).to_snbt()
+        self.rig.console("summon item 2.5 -60 6.5 \{Item:{banner},Motion:[0.0,0.0,0.0]\}")
+        self.rig.tick_n(45)
+        let want = String("pillager head white_banner x1 source 0")
+        self.said(name.copy(), [want.copy()])
+        let done = tag == "yes"
+        self.has(name.copy(), "armor.head", "white_banner", if done { 1 } else { 0 }, 0, if done { 0 } else { 1 })
+        if not done {
+            self.rig.tick_n(540)
+            self.said("{name}, a while later", [])
+            self.rig.tick_n(60)
+            self.said("{name}, after 30 seconds", [want])
+        }
+        self.rig.console("gamerule raids false")
+        self.rig.console("setblock 8 -60 1 air")
+        self.rig.console("setblock 8 -60 0 air")
+        self.clean()
+        self.rig.console("gamerule raids true")
+    }
+
+    // Where each region's mobs have their turns apart, some of them on workers, they still ask.
+    fn apart(mut self) {
+        for tag in ["yes", "no", "item"] {
+            self.picked("zombie", tag, "", "iron_sword", 1, "weapon.mainhand", "mainhand", 1)
+            self.picked("panda", tag, "", "bamboo", 3, "weapon.mainhand", "mainhand", 3)
+            self.picked("piglin", tag, ",IsImmuneToZombification:1b", "gold_ingot", 2, "weapon.offhand", "offhand", 1)
+        }
+        for tag in ["yes", "no", "gone"] {
+            self.dispensed("zombie", tag, ",CanPickUpLoot:1b", "iron_helmet", "armor.head", "head")
+            self.dispensed("sulfur_cube", tag, "", "stone", "armor.body", "body")
+        }
+        for tag in ["yes", "no"] { self.led(tag) }
+    }
+
     // A dispenser puts one of two on a mob in front of it.
     fn dispensed(mut self, kind: str, tag: str, more: str, item: str, slot: str, named: str) {
         let name = "{kind} dispensed {item}, {tag}"
@@ -365,6 +444,7 @@ impl Scene {
             self.given("piglin", tag, ",IsImmuneToZombification:1b", "gold_ingot", "weapon.offhand", "offhand")
             for way in ["shift", "cursor", "key"] { self.in_menu(way, tag) }
         }
+        for tag in self.tags(["yes", "no"]) { self.dragged(tag) }
         for tag in self.tags(["yes", "no", "gone", "moved"]) {
             self.dispensed("zombie", tag, ",CanPickUpLoot:1b", "iron_helmet", "armor.head", "head")
             self.dispensed("pig", tag, "", "saddle", "saddle", "saddle")
@@ -414,6 +494,23 @@ pub fn main() {
             return
         }
     }
+    if let dir = variable("CALCITE_MOB_EQUIPS_SPLIT") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["equips"], join(dir.copy(), "world-split"), exists("{dir}/plugins/equips.wasm"))
+        var s = prepared(start, true, false)
+        for tag in ["yes", "no"] { s.led(tag) }
+        s.rig.server.split_entities_for_test()
+        let bob = s.rig.join("Bob")
+        s.rig.console("tp Bob 2000 -60 0")
+        s.rig.accept_pending(bob)
+        s.rig.tick_n(3)
+        s.split = true
+        s.clean()
+        s.apart()
+        assert(s.wrong.is_empty(), "{s.wrong.len()} wrong:\n{s.wrong.join("\n")}")
+        stopped(mut s.rig)
+        return
+    }
     if let dir = variable("CALCITE_MOB_EQUIPS_REPLAY") {
         let workers = case_workers()
         set_workers(workers)
@@ -435,6 +532,7 @@ pub fn main() {
         run_child_on("plugin_mob_equips", "CALCITE_MOB_EQUIPS_RECORD", dir.copy(), 1, true)
         for workers in [1usize, 4usize] {
             run_child_on("plugin_mob_equips", "CALCITE_MOB_EQUIPS_REPLAY", dir.copy(), workers, true)
+            run_child_on("plugin_mob_equips", "CALCITE_MOB_EQUIPS_SPLIT", dir.copy(), workers, true)
         }
         let bare = temp_dir()!
         make_dir_all("{bare}/plugins")!

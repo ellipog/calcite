@@ -48817,6 +48817,9 @@ impl Network {
         for other in ids { asks.push(LeashAsk { ties: false, id: other, holder: me }) }
         if asks.is_empty() { return none }
         var out = LeashLets { asked: true }
+        // The player who holds them, whom a handler may send away too.
+        let led_by = if slot != none { slot } else if let h = theirs { if h.player { self.slot_of_entity(h.id) } else { none } } else { none }
+        let changes = if let dr = self.driver.value { dr.host.player_changes.len() } else { 0 }
         for a in asks {
             var fields = JavaHashMap<String, Tag>()
             if let h = a.holder { fields.insert(String("holder"), Tag.Long(i64.wrap(h))) }
@@ -48828,6 +48831,18 @@ impl Network {
             if self.levels[d].queue.takes_away(0, mob_handle(a.id)) { out.gone = true }
             if let h = a.holder {
                 if self.levels[d].queue.takes_away(0, h) { out.gone = true }
+            }
+        }
+        if let s = led_by {
+            if let held = self.connections[s] {
+                if let c = held.value {
+                    let who = plugin_player(c)
+                    if let dr = self.driver.value {
+                        for i in changes..dr.host.player_changes.len() {
+                            if change_moves(dr.host.player_changes[i].1, who) { out.gone = true }
+                        }
+                    }
+                }
             }
         }
         return some(out)
@@ -63783,6 +63798,8 @@ impl Network {
             if not watched and not crafting and not asking and not gearing and reserved == none {
                 open.menu.set_carried_marked(carried_was)
                 con.player.container = some(open)
+            } else if let kept = mut con.player.container {
+                kept.menu.reset_quickcraft()
             }
             if anvil { con.player.status.sent_xp = -1 }
             self.correct_take(mut con, fx)
@@ -63791,6 +63808,8 @@ impl Network {
         }
         if watched or crafting or asking or gearing or reserved != none {
             if (gearing and not self.mount_gear_allowed(mut con, fx)) or (asking and not self.take_allowed(mut con, fx, i32(c.button), input, 1)) or (watched and not self.allow_menu_throws(mut con, mut fx)) {
+                // The drag this click ended is over, though nothing came of it.
+                if let kept = mut con.player.container { kept.menu.reset_quickcraft() }
                 self.correct_take(mut con, fx)
                 if off_hand { self.send_off_hand(mut con) }
                 return true
@@ -69435,8 +69454,8 @@ impl Network {
                             self.play_item_sound(d, sound)
                         }
                     },
-                    EntityMail.Mount(id, vehicle, force, at) => {
-                        _ = self.mount_entity(d, id, vehicle, force, some(at))
+                    EntityMail.Mount(id, vehicle, force, at, asked) => {
+                        _ = self.mount_entity(d, id, vehicle, force, some(at), asked)
                     },
                     EntityMail.Pearl(od, id, uuid, at) => {
                         if self.entities[od] != none and self.entities[od]!.value!.list.id_with_uuid(uuid) == some(id) {
@@ -91655,14 +91674,15 @@ impl Network {
     }
 
     /// For tests (CAL-2633): a raid of the raiders `raiders` in the level `d`, won, so its tick
-    /// leaves them and its bar be for a while, its total health `total`. Its ID.
-    pub fn stage_raid(mut self, d: usize, raiders: List<i32>, total: f32) -> i32 {
+    /// leaves them and its bar be for a while, its total health `total`; or one that goes on about
+    /// `village`, its wave without a leader. Its ID.
+    pub fn stage_raid(mut self, d: usize, raiders: List<i32>, total: f32, village: (i32, i32, i32)? = none) -> i32 {
         var id = 1
         while self.world.dims[d].raids.index_of(id) != none {
             id += 1
         }
-        var raid = Raid.new(id, (0, 64, 0), 1, 0)
-        raid.status = VICTORY
+        var raid = Raid.new(id, village ?? (0, 64, 0), 1, 0)
+        raid.status = if village == none { VICTORY } else { ONGOING }
         raid.groups_spawned = 1
         raid.total_health = total
         var es = self.take_entities(d)
@@ -136498,13 +136518,16 @@ impl Network {
                 }
             }
         }
-        return self.used_on(mut con, p, d, hand, secondary, drop_leads, false)
+        var gear_let = false
+        let done = self.used_on(mut con, p, d, hand, secondary, drop_leads, mut gear_let)
+        if not gear_let { return done }
+        return self.used_on(mut con, p, d, hand, secondary, drop_leads, mut gear_let)
     }
 
     // The rest of `interact_with`, where nothing keeps the player's hand `hand` from the entity. Where
-    // plugins let it put something on a mob, it's done over from here, `gear_let`, as they saw the mob
-    // before any of it (CAL-4199).
-    fn used_on(mut self, con: mut Connection, p: ServerboundInteract, d: usize, hand: i32, secondary: bool, drop_leads: bool, gear_let: bool) -> bool {
+    // plugins let it put something on a mob, it sets `gear_let` and has done nothing: it's to be called
+    // again with that, and does it, as they saw the mob before any of it (CAL-4199).
+    fn used_on(mut self, con: mut Connection, p: ServerboundInteract, d: usize, hand: i32, secondary: bool, drop_leads: bool, gear_let: mut bool) -> bool {
         var es = self.take_entities(d)
         var mob = es.list.lend_mob(p.entity_id) else {
             if let knot = es.list.lend_knot(p.entity_id) {
@@ -136593,7 +136616,6 @@ impl Network {
             return true
         }
         var unused: Box<Mob>? = if gear_let or held == none or self.dry != none or not self.plugins_listen(EVENT_ENTITY_EQUIP) { none } else { some(Box(mob.copy())) }
-        mob.interacted()
         let (kind, duration) = self.interact_animation(con, hand)
         // What the use gives the player that has no room, held till its level's entities are back
         // (CAL-1226).
@@ -136783,6 +136805,8 @@ impl Network {
                 entity_event = some(("minecraft:shear", (mob.living.body.x, mob.living.body.y, mob.living.body.z)))
             }
         }
+        // First of all in vanilla, which nothing above reads, so only once plugins let it go on.
+        mob.interacted()
         // Then its own leash (CAL-179): held by the player, let go, its lead dropped unless they
         // have infinite materials, `item.lead.untied` heard, `SUCCESS` without the item; else a
         // lead, where no player holds it and it may be tied to them, ties it to them, what held it
@@ -136971,7 +136995,10 @@ impl Network {
                     es.list.give_back_mob(before_use.value.copy())
                     self.put_entities(d, es)
                     self.holding_drops = false
-                    if self.mob_use_asked(mut con, d, p.entity_id, EVENT_ENTITY_EQUIP, equip_fields(slot, old, now, EQUIP_SOURCE_PLAYER), hand, held) == MobUse.Allowed { return self.used_on(mut con, p, d, hand, secondary, drop_leads, true) }
+                    if self.mob_use_asked(mut con, d, p.entity_id, EVENT_ENTITY_EQUIP, equip_fields(slot, old, now, EQUIP_SOURCE_PLAYER), hand, held) == MobUse.Allowed {
+                        gear_let = true
+                        return true
+                    }
                     self.unsheared(mut con, d, p.entity_id, some(slot))
                     return true
                 }
@@ -156104,13 +156131,13 @@ impl Network {
     // `start_riding` has it, and its game event and triggers. One an owner's turn deferred has
     // where `vid` was then in `seen`, which its game event comes from, as a single owner's run has
     // it (CAL-2632).
-    fn mount_entity(mut self, d: usize, id: i32, vid: i32, force: bool, seen: (f64, f64, f64)?) -> bool {
+    fn mount_entity(mut self, d: usize, id: i32, vid: i32, force: bool, seen: (f64, f64, f64)?, asked: bool = false) -> bool {
         var es = self.take_entities(d)
         // The players here where they are now, which a happy ghast boarded looks for above
         // it (CAL-950).
         es.list.set_players_now(self.players_as_targets(d))
         let before_pos = es.list.place(id)
-        let on = es.list.start_riding(id, vid, force)
+        let on = es.list.start_riding_asked(id, vid, force, asked)
         if on and es.list.vehicle_of(id) == none {
             self.put_entities(d, es)
             return true
