@@ -172,7 +172,7 @@ import world.end_portal.{PortalMatch, exit_portal_match}
 import world.combat.{LADDER_FALL, OTHER_CLIMBABLE_FALL, SCAFFOLDING_FALL, TWISTING_VINES_FALL, VINES_FALL, WEEPING_VINES_FALL}
 import world.effects.{ActiveEffect}
 import world.modes.{Difficulty}
-import world.living.{CombatAsks, CombatCalls, HealOrigin, Knock, LivingFacts, Reductions, Victim, Wake, Warding, random_teleport_spot}
+import world.living.{CombatAsks, CombatCalls, HealOrigin, Knock, LivingFacts, MobAsk, Reductions, Victim, Wake, Warding, random_teleport_spot}
 import math.mth.{floor as mth_floor}
 import world.explosion.{Calculator, Explosion, Rays, seen_percent, trace_rays}
 import world.movement.{MovementStates, Mover}
@@ -4992,7 +4992,7 @@ pub struct Level {
     dropping: OpenHashSet<i64> = OpenHashSet<i64>()
     // What's to go to the IO thread at the next `dispatch`.
     asks: List<Ask> = List<Ask>()
-    terrain_batches: List<List<Ask>> = []
+    terrain_batches: Deque<List<Ask>> = Deque<List<Ask>>()
     terrain_backlog: Deque<Done>? = none
     spawn_failed: bool = false
     spawn_terrain_retried: Instant? = none
@@ -6218,7 +6218,8 @@ pub struct Level {
     /// The mob types with a listener for direct block reactions.
     pub mob_contact_types: KindSet = KindSet()
     /// What plugins are asked about in the middle of a turn here this tick, as the bits
-    /// `HEARS_DAMAGE`, `HEARS_HEAL`, `HEARS_LAND`, `HEARS_MOB_BLOCK_CONTACT`, `HEARS_EFFECT_TICK` and `HEARS_BODY_WEAR` (CAL-2822).
+    /// `HEARS_DAMAGE`, `HEARS_HEAL`, `HEARS_LAND`, `HEARS_MOB_BLOCK_CONTACT`, `HEARS_EFFECT_TICK`, `HEARS_BODY_WEAR`,
+    /// `HEARS_BREED`, `HEARS_TAME` and `HEARS_CONVERT` (CAL-2822, CAL-4089).
     /// Mobs that can ask are kept on the server thread.
     pub hears: u32 = 0
     /// What calls plugins' `combat` ops for hurts in it, which the network lends it around what
@@ -28047,9 +28048,9 @@ impl Level {
                     _ => control.push(a),
                 }
             }
-            if not batch.is_empty() { self.terrain_batches.push(batch) }
+            if not batch.is_empty() { self.terrain_batches.push_last(batch) }
             while not blocked and not self.terrain_batches.is_empty() {
-                let next = self.terrain_batches.remove(0)
+                let next = self.terrain_batches.pop_first()!
                 var reads = false
                 for a in next {
                     match a {
@@ -41240,6 +41241,12 @@ impl Rain for Level {
 
 // What a mob's navigation reads of its level besides its blocks (CAL-157).
 impl NavLevel for Level {
+    fn lets_mob(self, hears: u32, mob: u64, ask: MobAsk) -> bool {
+        if self.hears & hears == 0 { return true }
+        let calls = self.plugin_combat else return true
+        return calls.mob_choice(unsafe { u64(addr_of(self).addr()) }, mob, ask)
+    }
+
     fn brain_edits_for(self, species: i32) -> List<BrainEdit>? {
         if let edits = self.brain_edits.edits.find(species) {
             return some(edits.copy())
@@ -50024,6 +50031,32 @@ fn body(loaded: own Loaded) -> Body {
         Loaded.Saved(s) => Body.Saved(s),
         Loaded.Lit(s) => Body.Saved(s),
     }
+}
+
+@test
+fn terrain_controls_follow_the_latest_queued_read() {
+    var level = Level.new(0, 0)
+    let p = ChunkPos { x: 3, z: 4 }
+    let other = ChunkPos { x: 7, z: 8 }
+    level.terrain_batches.push_last([Ask.Chunk(p)])
+    level.terrain_batches.push_last([Ask.Ahead(p)])
+    level.terrain_batches.push_last([Ask.Spawn])
+    assert(not level.queue_control(other, Ask.Drop(other)))
+    assert(level.queue_control(p, Ask.Drop(p)))
+    let first = level.terrain_batches.pop_first()!
+    assert(first.len() == 1 and queued_for(first, p))
+    level.terrain_batches.push_last([Ask.Init(other, INIT_WANT)])
+    assert(level.queue_control(other, Ask.Sooner(other)))
+    let second = level.terrain_batches.pop_first()!
+    assert(second.len() == 2)
+    let Ask.Drop(dropped) = second[1] else panic("missing drop")
+    assert(dropped == p)
+    assert(not level.queue_control(p, Ask.Drop(p)))
+    let spawn = level.terrain_batches.pop_first()!
+    assert(spawn.len() == 1)
+    let last = level.terrain_batches.pop_first()!
+    let Ask.Sooner(sooner) = last[1] else panic("missing priority change")
+    assert(sooner == other and level.terrain_batches.is_empty())
 }
 
 fn queued_for(batch: List<Ask>, pos: ChunkPos) -> bool {

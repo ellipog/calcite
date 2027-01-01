@@ -208,6 +208,31 @@ fn description_limits_are_independent_of_plugin_discovery() {
 }
 
 @test
+fn ending_replies_preserves_order_and_slot_ownership() {
+    var host = ServiceHost.new(String(), String(), 0, false, Snapshot {})
+    let first = host.begin(String("example"), 1, none, false, [])
+    assert(host.end_replies(first).is_empty())
+    let next = host.begin(String("example"), 1, none, false, [])
+    assert(first.slot() == next.slot())
+    for i in 0..16 { _ = host.stage_reply(next, [u8.wrap(i)], i % 2 == 1) }
+    assert(host.end_replies(first).is_empty())
+    let replies = host.end_replies(next)
+    assert(replies.len() == 16)
+    for (i, reply) in replies.enumerate() {
+        assert(reply.0 == [u8.wrap(i)] and reply.1 == (i % 2 == 1))
+    }
+    assert(host.end_replies(next).is_empty())
+
+    let dirty = host.begin(String("example"), 1, none, false, [])
+    _ = host.stage_reply(dirty, [1u8], false)
+    _ = host.stage_broadcast(dirty, [2u8], String())
+    _ = host.stage_reply(dirty, [3u8], true)
+    assert(host.end_replies(dirty) == [([1u8], false), ([3u8], true)])
+    assert(host.broadcasts.len() == 1 and host.broadcasts[0].text == [2u8])
+    assert(host.end_replies(dirty).is_empty() and host.broadcasts.len() == 1)
+}
+
+@test
 fn server_plugins_keeps_the_order_and_limits_the_whole_reply() {
     var host = ServiceHost.new(String(), String(), 0, false, Snapshot {})
     let ctx = CtxToken { raw: 0 }
@@ -1871,6 +1896,35 @@ impl ServiceHost {
     /// Ends a successful invocation, publishing its load result and exports.
     pub fn end(mut self, token: CtxToken) -> Call? {
         return self.finish(token, true)
+    }
+
+    /// `end`, giving only its replies. Most calls leave nothing to commit, and theirs end where they are.
+    pub fn end_replies(mut self, token: CtxToken) -> List<(List<u8>, bool)> {
+        let idx = usize(token.slot())
+        var clean = false
+        if idx < self.calls.len() and self.nested.is_empty() and self.held.is_empty() and not token.in_load() {
+            var empty = true
+            if let c = self.calls[idx] {
+                clean = c.token.raw == token.raw and not c.dirty
+                empty = c.replies.is_empty()
+            }
+            if clean and empty {
+                self.calls[idx] = none
+                self.free_slots.push(token.slot())
+                return []
+            }
+        }
+        return self.finish_replies(token, clean)
+    }
+
+    // Keep the whole call off the common path where there is nothing to return or commit.
+    fn finish_replies(mut self, token: CtxToken, clean: bool) -> List<(List<u8>, bool)> {
+        if clean {
+            let call = self.calls[usize(token.slot())].take()!
+            self.free_slots.push(token.slot())
+            return call.replies
+        }
+        return if let call = self.finish(token, true) { call.replies } else { [] }
     }
 
     /// Ends a failed invocation without publishing its load result or exports.

@@ -2,6 +2,7 @@
 /// Periodic and packet requests share a cooldown and adaptive backoff (CAL-2598).
 module server.alloc_trim
 
+import std.c.{CLibrary}
 import std.env.{os}
 import std.memory.{trim}
 import std.pool.{workers}
@@ -70,6 +71,42 @@ pub fn idle_pool() {
     unsafe { cx_alloc_idle() }
 }
 
+/// libc, which `trim_system_malloc` opens on a thread's first trim and keeps, rather than opening
+/// it again on every trim (CAL-2587). It's never closed: closing a library has the runtime write out
+/// every live panic trace with frames in it, nearly every trace for libc, under the lock a native
+/// plugin call takes as it leaves its heap after a panic or with a reset, which held plugin calls
+/// up for seconds while the chunk workers' helpers closed theirs (CAL-2578). Dropping one leaves it
+/// loaded. `lib` is none where Linux has no libc.so.6 to open, so later trims don't look again.
+pub struct TrimLibc {
+    lib: CLibrary?
+}
+
+impl TrimLibc {
+    pub fn open() -> TrimLibc {
+        return TrimLibc { lib: match unsafe { CLibrary.open(String("libc.so.6")) } {
+            ok(lib) => some(lib),
+            err(_) => none,
+        } }
+    }
+}
+
+/// glibc's `malloc_trim(0)`, handing the system's allocator's free pages back. It walks every
+/// arena, whichever thread calls it. Nothing to do off Linux.
+pub fn trim_system_malloc(held: mut TrimLibc?) {
+    if os() != "linux" { return }
+    let libc = held.take() ?? TrimLibc.open()
+    if let lib = libc.lib {
+        unsafe {
+            let sym = lib.symbol(String("malloc_trim"))
+            if not sym.is_null() {
+                let f = sym.to_fn<extern "C" fn(usize) -> i32>()
+                _ = f(0)
+            }
+        }
+    }
+    held = some(libc)
+}
+
 @test
 fn each_worker_released_its_own_cache() {
     var all: List<u64> = [5, 4, 8, 7]
@@ -135,6 +172,7 @@ impl Task for TrimWorker {
         thread.set_name("Alloc trim")
         var rx = self.rx
         var done = self.done
+        var libc: TrimLibc? = none
         while let req = rx.wait() {
             let began = unsafe { Instant.now() }
             match req {
@@ -146,7 +184,10 @@ impl Task for TrimWorker {
                 },
                 // The pool and tick threads already gave up their own free blocks.
                 // Finish an accepted sweep even when shutdown immediately follows it.
-                TrimWork.Sweep => trim(),
+                TrimWork.Sweep => {
+                    trim()
+                    trim_system_malloc(mut libc)
+                },
             }
             let elapsed = unsafe { Instant.now() }.nanos_since(began)
             done.send(elapsed)
@@ -162,6 +203,8 @@ pub struct BgTrim {
     done_rx: Receiver<u64>? = none
     in_flight: bool = false
     sweeping: bool = false
+    /// How many sweeps the worker has been handed.
+    pub sweeps: u32 = 0
     has_requested: bool = false
     last_request_ns: u64 = 0u64
     backoff_ns: u64 = 0u64
@@ -230,6 +273,7 @@ impl BgTrim {
         self.poll_done()
         if self.in_flight { return false }
         self.sweeping = true
+        self.sweeps += 1
         self.dispatch(TrimWork.Sweep)
         return true
     }

@@ -1,0 +1,649 @@
+/// Mobs about to be tamed, bred, sheared or turned into another: plugins hear of each before any of it
+/// is done and may refuse it, and nothing is lost or doubled whatever their handlers do meanwhile.
+module test.plugin_mob_choices
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundInteract}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
+
+const CODE: str = #"
+import calcite.{AbiError, BlockPos, Entity, LOG_LEVEL_INFO, Location, RegionCtx, RegistryEntry, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.items.{new_item}
+import calcite.kit.{Event, compound, from_bytes, str_field, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "choices", api: "1.184")
+pub struct Choices {
+    tames: Tames
+    breeds: Breeds
+    shears: Shears
+    converts: Converts
+}
+
+fn kind(ctx: RegionCtx, entity: Entity) -> String ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: (try ctx.entity_snapshot(entity)).kind })).replace("minecraft:", "")
+}
+
+fn named(ctx: RegionCtx, e: Event, field: str) -> String ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: e.get<u64>(field)! })).replace("minecraft:", "")
+}
+
+fn by(ctx: RegionCtx, e: Event) -> String ! AbiError {
+    let player = e.player("player") else return String()
+    return " by {try ctx.player_name(player)}"
+}
+
+fn item(tag: Tag) -> String {
+    return str_field(compound(tag)!, ["id"])!!.replace("minecraft:", "")
+}
+
+// Does what the mob's tags ask for, which are read from its NBT as the event comes.
+fn act(ctx: RegionCtx, e: Event, event: str, said: String) ! AbiError {
+    let entity = e.entity("entity")!
+    let nbt = compound(try from_bytes(try ctx.entity_nbt_read(entity)))!
+    var tags = List<String>()
+    if let given = nbt.find("Tags") {
+        if let Tag.List(all) = given {
+            for t in all { if let Tag.String(name) = t { tags.push(name.copy()) } }
+        }
+    }
+    try ctx.log(LOG_LEVEL_INFO, said)
+    let err(fixed) = ctx.event_set_field("entity", to_bytes(e.fields["entity"])) else panic("changed the entity")
+    assert(fixed.code == STATUS_DENIED)
+    if tags.contains("no") or tags.contains("no_{event}") { try Event.cancel(ctx, true) }
+    if tags.contains("gone") { try ctx.entity_remove(entity) }
+    if tags.contains("moved") {
+        let at = try ctx.entity_snapshot(entity)
+        try ctx.entity_teleport(entity, Location { world: (try ctx.entity_world(entity)).raw, x: at.x, y: at.y + 4.0, z: at.z })
+    }
+    if tags.contains("mate_gone") { try ctx.entity_remove(e.entity("partner")!) }
+    if tags.contains("bare") { try ctx.entity_nbt_remove(entity, "equipment") }
+    if let player = e.player("player") {
+        if tags.contains("hand") {
+            try ctx.inventory_set(try ctx.player_inventory(player), 0, try (try new_item("minecraft:dirt")).build(ctx))
+        }
+        if tags.contains("walk") {
+            var to = try ctx.player_location(player)
+            to.x += 0.25
+            try ctx.player_teleport(player, to)
+        }
+    }
+}
+
+@on("entity_tame")
+pub fn tames(ctx: RegionCtx, e: Event) ! AbiError {
+    try act(ctx, e, "tame", "tame {try kind(ctx, e.entity("entity")!)}{try by(ctx, e)}")
+}
+
+@on("entity_breed")
+pub fn breeds(ctx: RegionCtx, e: Event) ! AbiError {
+    let egg = if e.get<bool>("egg")! { " egg" } else { "" }
+    let (one, other) = (e.entity("entity")!, e.entity("partner")!)
+    assert(one.raw != other.raw)
+    try act(ctx, e, "breed", "breed {try kind(ctx, one)}+{try kind(ctx, other)} for {try named(ctx, e, "kind")}{egg}{try by(ctx, e)}")
+}
+
+@on("entity_shear")
+pub fn shears(ctx: RegionCtx, e: Event) ! AbiError {
+    let worn = if let w = e.fields.find("equipment") { " of {item(w)}" } else { "" }
+    let from = if let p = e.get<BlockPos>("pos") { " from {p.x} {p.y} {p.z}" } else { "" }
+    try act(ctx, e, "shear", "shear {try kind(ctx, e.entity("entity")!)}{worn} with {item(e.fields["tool"])}{try by(ctx, e)}{from}")
+}
+
+@on("entity_convert")
+pub fn converts(ctx: RegionCtx, e: Event) ! AbiError {
+    try act(ctx, e, "convert", "convert {try kind(ctx, e.entity("entity")!)} to {try named(ctx, e, "kind")} cause {e.get<u32>("cause")!}{try by(ctx, e)}")
+}
+"#
+
+const DISPENSER: str = "0 -60 4"
+
+struct Scene {
+    rig: Rig
+    alex: usize
+    // Whether the plugin is there, and whether only what it doesn't refuse is played, to compare with a
+    // server without it.
+    listens: bool
+    traces: bool
+    trace: List<String> = List<String>()
+    wrong: List<String> = List<String>()
+}
+
+impl Scene {
+    fn heard(mut self) -> List<String> {
+        var out = List<String>()
+        let d = mut self.rig.server.driver.value else return out
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => out.push(text.copy()),
+                Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                _ => {},
+            }
+        }
+        return out
+    }
+
+    fn expect(mut self, right: bool, what: own String) {
+        if not right { self.wrong.push(what) }
+    }
+
+    fn counted(mut self, test: String) -> i32 {
+        let said = answer(mut self.rig, "execute if {test}")
+        let parts = said.split("Count: ")
+        if parts.len() == 2 { return i32.parse(parts[1].trim())! }
+        assert(said.contains("Test failed") or said.contains("No entity was found"), "{test}: {said}")
+        return 0
+    }
+
+    fn mobs(mut self, what: String, kind: str, want: i32, where: String = "") {
+        let got = self.counted("entity @e[type={kind}{where}]")
+        self.expect(got == want, "{what}: {got} {kind}{where}, want {want}")
+    }
+
+    // How many of an item there are on the player, on mobs and on the ground.
+    fn items(mut self, what: String, item: str, want: i32) {
+        var got = 0
+        for place in ["Alex container.*", "@e[type=item] contents", "@e[type=!player,type=!item] saddle", "@e[type=!player,type=!item] armor.body"] {
+            got += self.counted("items entity {place} {item}")
+        }
+        self.expect(got == want, "{what}: {got} of {item}, want {want}")
+    }
+
+    fn hold(mut self, item: str, count: i32 = 1) {
+        self.rig.console("item replace entity Alex container.0 with minecraft:{item} {count}")
+        self.rig.tick()
+        _ = self.heard()
+    }
+
+    fn summon(mut self, kind: str, at: str, nbt: String) -> i32 {
+        self.rig.clients[self.alex].seen.clear()
+        self.rig.console("summon {kind} {at} \{{nbt}\}")
+        self.rig.tick()
+        let seen = self.rig.clients[self.alex].seen.copy()
+        assert(not seen.is_empty(), "{kind} isn't shown")
+        return seen[seen.len() - 1]
+    }
+
+    fn interact(mut self, id: i32) {
+        self.rig.send(self.alex, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        self.rig.tick()
+    }
+
+    // Everything but the player gone, and them back where they were with nothing.
+    fn clean(mut self) {
+        self.rig.console("kill @e[type=!player]")
+        self.rig.console("clear Alex")
+        self.rig.console("tp Alex 0.5 -60 0.5")
+        self.rig.accept_pending(self.alex)
+        // What died is in the level until its last tick.
+        self.rig.tick_n(22)
+        self.rig.console("kill @e[type=!player]")
+        self.rig.tick()
+        _ = self.heard()
+        self.rig.clients[self.alex].heard.clear()
+    }
+
+    // What's left of a scene without anything for the plugin to refuse, and what the player was sent.
+    fn traced(mut self, name: String) {
+        self.trace.push("{name} packets {self.rig.clients[self.alex].heard.join(" ")}")
+        for of in ["@e[type=!player,limit=1,sort=nearest]", "@e[type=!player,limit=1,sort=furthest]", "@e[type=item,limit=1,sort=furthest]", "Alex"] {
+            self.trace.push("{name} {answer(mut self.rig, "data get entity {of}")}")
+        }
+        self.trace.push("{name} {answer(mut self.rig, String("execute if entity @e"))}")
+        self.trace.push("{name} {answer(mut self.rig, String("random value 0..1000000"))}")
+    }
+
+    // Those of `all` that are played.
+    fn tags(self, all: List<str>) -> List<str> {
+        return if self.traces { ["yes"] } else { all.copy() }
+    }
+
+    // Whether what's waited for came: the plugin heard of it, or, to be as long on both servers, it's
+    // there to see.
+    fn came(mut self, got: List<String>, test: String) -> bool {
+        return if self.traces { self.counted(test) > 0 } else { not got.is_empty() }
+    }
+
+    fn said(mut self, name: String, got: List<String>, want: String) {
+        if self.listens { self.expect(got == [want.copy()], "{name}: heard {got}, want {want}") }
+    }
+
+    // Feeds a mob till it gives in. Each try uses one of what's held, the refused one too; where the
+    // handlers left nothing to do it with, that one isn't used.
+    fn fed(mut self, kind: str, food: str, tag: str) {
+        let name = "{kind} fed, {tag}"
+        self.hold(food, 64)
+        let id = self.summon(kind, "0.5 -60 2.5", "NoAI:1b,PersistenceRequired:1b,Tags:[\"{tag}\"]")
+        self.rig.clients[self.alex].heard.clear()
+        var got = List<String>()
+        var tries = 0
+        while tries < 60 {
+            self.interact(id)
+            tries += 1
+            got = self.heard()
+            if if self.traces { self.owned(kind) > 0 } else { not got.is_empty() } { break }
+        }
+        self.said(name.copy(), got, "tame {kind} by Alex")
+        let owned = self.owned(kind)
+        self.expect(owned == (if tag == "yes" { 1 } else { 0 }), "{name}: {owned} owned")
+        let left = match tag {
+            "yes" => 64 - tries,
+            "no" => 64 - tries,
+            "hand" => 0,
+            _ => 65 - tries,
+        }
+        self.items(name.copy(), food, left)
+        if tag == "hand" { self.items(name.copy(), "dirt", 1) }
+        self.rig.tick_n(2)
+        self.mobs(name.copy(), kind, if tag == "gone" { 0 } else { 1 })
+        if tag == "no" {
+            // It may be tried again.
+            var more = List<String>()
+            while more.is_empty() and tries < 60 {
+                self.interact(id)
+                tries += 1
+                more = self.heard()
+            }
+            self.said("{name}, again", more, "tame {kind} by Alex")
+        }
+        if tag == "yes" { self.traced(name) }
+        self.clean()
+    }
+
+    fn owned(mut self, kind: str) -> i32 {
+        return if answer(mut self.rig, "data get entity @e[type={kind},limit=1] Owner").contains("[I;") { 1 } else { 0 }
+    }
+
+    // Rides a horse whose temper always gives in, asked about in its own turn.
+    fn ridden(mut self, tag: str) {
+        let name = "horse ridden, {tag}"
+        let id = self.summon("horse", "0.5 -60 2.5", "Temper:90,PersistenceRequired:1b,Tags:[\"{tag}\"]")
+        self.rig.clients[self.alex].heard.clear()
+        var got = List<String>()
+        self.interact(id)
+        for _ in 0..1000 {
+            self.rig.tick()
+            got.extend(self.heard())
+            if self.came(got, String("entity @e[type=horse,nbt=\{Tame:1b\}]")) { break }
+        }
+        self.said(name.copy(), got, "tame horse by Alex")
+        self.rig.tick_n(2)
+        self.mobs(name.copy(), "horse", if tag == "yes" { 1 } else { 0 }, ",nbt=\{Tame:1b\}")
+        self.mobs(name.copy(), "horse", if tag == "gone" { 0 } else { 1 })
+        let up = answer(mut self.rig, String("data get entity Alex RootVehicle.Entity.id")).contains("horse")
+        self.expect(up == (tag == "yes"), "{name}: riding {up}")
+        if tag == "yes" { self.traced(name) }
+        self.rig.console("ride Alex dismount")
+        self.clean()
+    }
+
+    // Two mobs in love next to each other: what the plugin hears, once, and how many there are after.
+    fn pair(mut self, one: str, other: str, want: str, tag: str, young: str, eggs: str = "", more: str = "", love: i32 = 600) {
+        let name = "{one} and {other}, {tag}, in love for {love}"
+        self.rig.console("summon {one} 2.5 -60 2.5 \{InLove:{love},Tags:[\"{tag}\"]{more}\}")
+        self.rig.console("summon {other} 3.3 -60 2.5 \{InLove:600,Tags:[\"{tag}\"]{more}\}")
+        self.rig.clients[self.alex].heard.clear()
+        var got = List<String>()
+        for _ in 0..300 {
+            self.rig.tick()
+            got.extend(self.heard())
+            if self.came(got, String("entity @e[type=experience_orb]")) { break }
+        }
+        let orbs = self.counted(String("entity @e[type=experience_orb]"))
+        self.expect((orbs > 0) == (tag == "yes"), "{name}: {orbs} orbs")
+        self.rig.tick_n(5)
+        got.extend(self.heard())
+        // Either of two kinds may be the one whose turn it is.
+        if got == [want.replace("{one}+{other}", "{other}+{one}")] { got = [String(want)] }
+        self.said(name.copy(), got, String(want))
+        let babies = if tag == "yes" and eggs.is_empty() { 1 } else { 0 }
+        self.mobs(name.copy(), young, babies, ",tag=!{tag}")
+        let parents = if tag == "gone" or tag == "mate_gone" { 1 } else { 2 }
+        let (ones, others) = (self.counted("entity @e[type={one},tag={tag}]"), self.counted("entity @e[type={other},tag={tag}]"))
+        self.expect((if one == other { ones } else { ones + others }) == parents, "{name}: {ones} and {others} parents")
+        if tag != "yes" {
+            // Neither is in love any more, and both may be again at once. A frog saves no age.
+            let calm = if one == "frog" { ",nbt=\{InLove:0\}" } else { ",nbt=\{InLove:0,Age:0\}" }
+            self.mobs(name.copy(), one, if one == other { parents } else { 1 }, String(calm))
+        } else {
+            self.traced(name)
+        }
+        self.clean()
+    }
+
+    // Both fed by the player, who the event names.
+    fn fed_pair(mut self) {
+        self.hold("wheat", 10)
+        let a = self.summon("cow", "0.5 -60 2.5", String("Tags:[\"yes\"]"))
+        let b = self.summon("cow", "1.3 -60 2.5", String("Tags:[\"yes\"]"))
+        self.interact(a)
+        self.interact(b)
+        var got = List<String>()
+        for _ in 0..300 {
+            self.rig.tick()
+            got.extend(self.heard())
+            if self.came(got, String("entity @e[type=experience_orb]")) { break }
+        }
+        self.said(String("cows fed"), got, "breed cow+cow for cow by Alex")
+        if self.traces { self.traced(String("cows fed")) }
+        self.clean()
+    }
+
+    fn villagers(mut self, tag: str) {
+        let name = "villagers, {tag}"
+        for (x, z) in [(5, 5), (7, 5), (9, 5)] {
+            self.rig.console("setblock {x} -60 {z} red_bed[facing=south,part=foot]")
+            self.rig.console("setblock {x} -60 {z + 1} red_bed[facing=south,part=head]")
+        }
+        for x in [6, 8] {
+            self.rig.console("summon villager {x}.5 -60 3.5 \{Tags:[\"{tag}\"],FoodLevel:30b,Inventory:[\{id:\"minecraft:bread\",count:20\}]\}")
+        }
+        self.rig.console("time set 2000")
+        var got = List<String>()
+        for _ in 0..1500 {
+            self.rig.tick()
+            got.extend(self.heard())
+            if self.came(got, "entity @e[type=villager,tag=!{tag}]") { break }
+        }
+        self.said(name.copy(), got, "breed villager+villager for villager")
+        self.rig.tick_n(2)
+        self.mobs(name.copy(), "villager", if tag == "yes" { 1 } else { 0 }, ",tag=!{tag}")
+        self.mobs(name.copy(), "villager", if tag == "gone" or tag == "mate_gone" { 1 } else { 2 }, ",tag={tag}")
+        if self.traces { self.traced(name) }
+        self.rig.console("time set 18000")
+        self.rig.console("fill 5 -60 5 9 -60 6 air")
+        self.clean()
+    }
+
+    // Shears in the player's hand on a mob, whose level drops `drop` of it, `many` at least. What it
+    // wears or holds is `worn`. Without a tag it's allowed.
+    fn shorn(mut self, kind: str, nbt: str, worn: str, drop: str, tag: str) {
+        let name = "{kind}{worn} shorn, {tag}"
+        self.hold("shears")
+        let id = self.summon(kind, "0.5 -60 2.5", "NoAI:1b,PersistenceRequired:1b,Tags:[\"{tag}\"]{nbt}")
+        self.rig.clients[self.alex].heard.clear()
+        self.interact(id)
+        let sent = self.rig.clients[self.alex].heard.copy()
+        let got = self.heard()
+        let of = if worn.is_empty() { String() } else { " of {worn}" }
+        var want: List<String> = ["shear {kind}{of} with shears by Alex"]
+        if kind == "mooshroom" and (tag == "yes" or tag == "no_convert") { want.push(String("convert mooshroom to cow cause 7 by Alex")) }
+        if self.listens { self.expect(got == want, "{name}: heard {got}") }
+        self.rig.tick_n(2)
+        let done = tag == "yes"
+        let drops = self.counted("items entity @e[type=item] contents {drop}")
+        if worn.is_empty() {
+            self.expect((drops > 0) == done, "{name}: {drops} of {drop} dropped")
+        } else {
+            self.expect(drops == (if done { 1 } else { 0 }), "{name}: {drops} of {drop} dropped")
+            self.items(name.copy(), drop, if tag == "gone" or tag == "bare" { 0 } else { 1 })
+        }
+        self.items(name.copy(), "shears[damage=1]", if done { 1 } else { 0 })
+        self.items(name.copy(), "shears", if tag == "hand" { 0 } else { 1 })
+        let stays = if tag == "gone" or (done and kind == "mooshroom") { 0 } else { 1 }
+        self.mobs(name.copy(), kind, stays)
+        if kind == "mooshroom" { self.mobs(name.copy(), "cow", if done { 1 } else { 0 }) }
+        if not done {
+            self.expect(sent.contains("container_set_content"), "{name}: the client isn't sent what it holds, {sent}")
+            if worn == "saddle" and tag == "no" { self.expect(sent.contains("set_equipment"), "{name}: the client isn't sent the saddle, {sent}") }
+        } else {
+            self.traced(name)
+        }
+        self.clean()
+    }
+
+    fn dispensed(mut self, kind: str, nbt: str, heard: str, drop: str, tag: str) {
+        let name = "{kind} shorn by a dispenser, {tag}"
+        self.rig.console("setblock {DISPENSER} dispenser[facing=south]\{Items:[\{Slot:0b,id:\"minecraft:shears\",count:1\}]\}")
+        _ = self.summon(kind, "0.5 -60 5.5", "NoAI:1b,PersistenceRequired:1b,Tags:[\"{tag}\"]{nbt}")
+        self.rig.clients[self.alex].heard.clear()
+        self.rig.console("setblock 0 -60 3 redstone_block")
+        self.rig.tick_n(6)
+        let got = self.heard()
+        var want: List<String> = ["shear {heard} with shears from {DISPENSER}"]
+        if kind == "mooshroom" and tag == "yes" { want.push(String("convert mooshroom to cow cause 7")) }
+        if self.listens { self.expect(got == want, "{name}: heard {got}") }
+        let done = tag == "yes"
+        let drops = self.counted("items entity @e[type=item] contents {drop}")
+        self.expect((drops > 0) == done, "{name}: {drops} of {drop} dropped")
+        let worn = self.counted("items block {DISPENSER} container.0 shears[damage=1]")
+        let whole = self.counted("items block {DISPENSER} container.0 shears")
+        self.expect(whole == 1 and worn == (if done { 1 } else { 0 }), "{name}: {whole} shears, {worn} worn")
+        self.mobs(name.copy(), kind, if tag == "gone" or (done and kind == "mooshroom") { 0 } else { 1 })
+        if done { self.traced(name) }
+        self.rig.console("setblock 0 -60 3 air")
+        self.rig.console("setblock {DISPENSER} air")
+        self.clean()
+    }
+
+    // A mob that turns into another: `start` is run once it's there. Refused, it's asked about once and
+    // stays, and nothing of the other is there.
+    fn turned(mut self, kind: str, into: str, cause: i32, nbt: str, at: str, start: List<String>, tag: str, who: str = "") {
+        let name = "{kind} to {into} by {cause}, {tag}"
+        self.rig.console("summon {kind} {at} \{PersistenceRequired:1b,Tags:[\"{tag}\",\"old\"]{nbt}\}")
+        self.rig.clients[self.alex].heard.clear()
+        // A mob isn't in powder snow yet on its first tick, which would stop its wait.
+        if not start.is_empty() { self.rig.tick_n(3) }
+        for c in start { self.rig.console(c.copy()) }
+        var got = List<String>()
+        for _ in 0..40 {
+            self.rig.tick()
+            got.extend(self.heard())
+        }
+        self.said(name.copy(), got, "convert {kind} to {into} cause {cause}{who}")
+        self.mobs(name.copy(), into, if tag == "yes" { 1 } else { 0 })
+        // A villager that isn't infected dies as it would have, and one struck by lightning is hurt.
+        let dies = cause == 3
+        if not dies { self.mobs(name.copy(), kind, if tag == "no" or tag == "moved" { 1 } else { 0 }, ",tag=old") }
+        if dies and tag != "moved" { self.mobs(name.copy(), kind, 0, ",tag=old") }
+        if tag == "yes" { self.traced(name) }
+        self.clean()
+    }
+
+    fn all(mut self) {
+        for tag in self.tags(["yes", "no", "gone", "moved", "hand", "walk"]) {
+            self.fed("wolf", "bone", tag)
+            self.ridden_if(tag)
+            self.shorn("sheep", "", "", "white_wool", tag)
+        }
+        for tag in self.tags(["yes", "no", "gone"]) {
+            self.fed("cat", "cod", tag)
+            self.fed("parrot", "wheat_seeds", tag)
+            self.fed("nautilus", "pufferfish", tag)
+            self.shorn("snow_golem", "", "", "carved_pumpkin", tag)
+            self.shorn("bogged", "", "", "*", tag)
+        }
+        for tag in self.tags(["yes", "no", "no_convert", "gone"]) {
+            self.shorn("mooshroom", "", "", "red_mushroom", tag)
+        }
+        for tag in self.tags(["yes", "no", "gone", "moved", "bare", "hand"]) {
+            self.shorn("pig", ",equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}", "saddle", "saddle", tag)
+            self.shorn("copper_golem", ",equipment:\{saddle:\{id:\"minecraft:poppy\",count:1\}\}", "poppy", "poppy", tag)
+            self.shorn("sulfur_cube", ",equipment:\{body:\{id:\"minecraft:stone\",count:1\}\}", "stone", "stone", tag)
+        }
+        for tag in self.tags(["yes", "no", "gone", "moved"]) {
+            self.dispensed("sheep", "", "sheep", "white_wool", tag)
+            self.dispensed("mooshroom", "", "mooshroom", "red_mushroom", tag)
+            self.dispensed("copper_golem", ",equipment:\{saddle:\{id:\"minecraft:poppy\",count:1\}\}", "copper_golem of poppy", "poppy", tag)
+        }
+        self.breeding()
+        self.turning()
+        self.aged()
+    }
+
+    fn ridden_if(mut self, tag: str) {
+        if tag != "hand" { self.ridden(tag) }
+    }
+
+    fn breeding(mut self) {
+        for tag in self.tags(["yes", "no", "gone", "mate_gone", "moved"]) {
+            self.pair("cow", "cow", "breed cow+cow for cow", tag, "cow")
+            // The first one's love is over before they breed, which goes on by the other's.
+            self.pair("cow", "cow", "breed cow+cow for cow", tag, "cow", love: 20)
+            self.pair("axolotl", "axolotl", "breed axolotl+axolotl for axolotl", tag, "axolotl")
+            self.villagers(tag)
+        }
+        for tag in self.tags(["yes", "no"]) {
+            self.pair("turtle", "turtle", "breed turtle+turtle for turtle egg", tag, "turtle", "turtle_egg")
+            self.pair("frog", "frog", "breed frog+frog for tadpole egg", tag, "tadpole", "frogspawn")
+            self.pair("sniffer", "sniffer", "breed sniffer+sniffer for sniffer egg", tag, "sniffer", "sniffer_egg")
+            self.pair("horse", "donkey", "breed horse+donkey for mule", tag, "mule", "", ",Tame:1b")
+        }
+        self.fed_pair()
+    }
+
+    // A tadpole given the age of a frog by a command, which plugins aren't asked about.
+    fn aged(mut self) {
+        self.rig.console("summon tadpole 0.5 -60 5.5 \{PersistenceRequired:1b,Tags:[\"no\"]\}")
+        self.rig.tick()
+        self.rig.console("data merge entity @e[type=tadpole,limit=1] \{Age:24000\}")
+        self.rig.tick_n(2)
+        let got = self.heard()
+        self.expect(got.is_empty(), "tadpole given an age: heard {got}")
+        self.mobs(String("tadpole given an age"), "frog", 1)
+        self.mobs(String("tadpole given an age"), "tadpole", 0)
+        self.clean()
+    }
+
+    // Where each region's mobs have their turns apart, some of them on workers, what may be asked about
+    // still is.
+    fn split(mut self) {
+        for tag in ["yes", "no"] {
+            for love in [20, 600] {
+                self.rig.console("summon sheep 2002 -60 4")
+                self.pair("cow", "cow", "breed cow+cow for cow", tag, "cow", love: love)
+            }
+            self.villagers(tag)
+            self.ridden(tag)
+            self.turned("piglin", "zombified_piglin", 5, ",TimeInOverworld:299", "0.5 -60 5.5", [], tag)
+        }
+    }
+
+    fn turning(mut self) {
+        // A pool in glass, and powder snow.
+        self.rig.console("fill 2 -60 8 4 -58 10 glass")
+        self.rig.console("fill 3 -60 9 3 -59 9 water")
+        self.rig.console("fill 6 -60 8 8 -58 10 glass")
+        self.rig.console("fill 7 -60 9 7 -59 9 powder_snow")
+        // Enough health for all of a bolt's hits.
+        let sturdy = ",NoAI:1b,Health:100f,attributes:[\{id:\"minecraft:max_health\",base:100d\}]"
+        let (pool, snow, open) = ("3.5 -60 9.5", "7.5 -60 9.5", "0.5 -60 5.5")
+        for tag in self.tags(["yes", "no", "gone", "moved"]) {
+            self.turned("zombie", "drowned", 0, ",DrownedConversionTime:2", pool, [], tag)
+            self.turned("husk", "zombie", 0, ",DrownedConversionTime:2", pool, [], tag)
+            self.turned("skeleton", "stray", 1, "", snow, ["data merge entity @e[tag=old,limit=1] \{StrayConversionTime:2\}"], tag)
+            for (kind, into) in [("zombie", "frostbite"), ("husk", "zombie"), ("drowned", "zombie")] {
+                self.turned(kind, into, 1, "", snow, ["data merge entity @e[tag=old,limit=1] \{FrostbiteConversionTime:2\}"], tag)
+            }
+            self.turned("zombie_villager", "villager", 2, ",ConversionTime:2", open, [], tag)
+            self.turned("villager", "zombie_villager", 3, ",Health:1f,NoAI:1b", open, [
+                "summon zombie 4.5 -60 5.5 \{NoAI:1b,Tags:[\"biter\"]\}",
+                "damage @e[tag=old,limit=1] 50 minecraft:mob_attack by @e[tag=biter,limit=1]",
+            ], tag)
+            self.turned("pig", "zombified_piglin", 4, sturdy, open, ["summon lightning_bolt {open}"], tag)
+            self.turned("villager", "witch", 4, sturdy, open, ["summon lightning_bolt {open}"], tag)
+            self.turned("piglin", "zombified_piglin", 5, ",TimeInOverworld:299", open, [], tag)
+            self.turned("piglin_brute", "zombified_piglin", 5, ",TimeInOverworld:299", open, [], tag)
+            self.turned("hoglin", "zoglin", 5, ",TimeInOverworld:299", open, [], tag)
+            self.turned("tadpole", "frog", 6, ",Age:23999", pool, [], tag)
+        }
+        self.rig.console("fill 2 -60 8 8 -58 10 air")
+    }
+}
+
+fn prepared(start: own Rig, listens: bool, traces: bool) -> Scene {
+    var rig = start
+    if traces {
+        // The same draws on both servers.
+        rig.server.reseed_levels(0, 4089)
+        rig.server.seed_entities(4089)
+    }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "gamerule fire_spread_radius_around_player 0", "difficulty hard", "time set 18000"] { rig.console(String(c)) }
+    let alex = rig.join("Alex")
+    rig.console("gamemode survival Alex")
+    rig.console("effect give Alex resistance infinite 4 true")
+    rig.clients[alex].listening = true
+    var s = Scene { rig: rig, alex: alex, listens: listens, traces: traces }
+    s.clean()
+    return s
+}
+
+pub fn main() {
+    for (key, traces) in [("CALCITE_MOB_CHOICES_RECORD", false), ("CALCITE_MOB_CHOICES_TRACE", true)] {
+        if let dir = variable(key) {
+            set_workers(case_workers())
+            // `dir` has the plugin in it or none.
+            let listens = not list(join(dir.copy(), "plugins"))!.is_empty()
+            let (start, _) = recorded_with_data(dir.copy(), ["choices"], join(dir.copy(), if traces { "world-traced" } else { "world" }), exists("{dir}/plugins/choices.wasm"))
+            var s = prepared(start, listens, traces)
+            s.all()
+            assert(s.wrong.is_empty(), "{s.wrong.len()} wrong:\n{s.wrong.join("\n")}")
+            stopped(mut s.rig)
+            if traces {
+                write_text(join(dir, "trace"), s.trace.join("\n"))!
+                return
+            }
+            _ = s.rig.server.take_logs()
+            write(join(dir, "inputs"), s.rig.server.take_log())!
+            return
+        }
+    }
+    if let dir = variable("CALCITE_MOB_CHOICES_SPLIT") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["choices"], join(dir.copy(), "world-split"), exists("{dir}/plugins/choices.wasm"))
+        var s = prepared(start, true, false)
+        s.rig.server.split_entities_for_test()
+        let far = s.rig.join("Bob")
+        s.rig.console("tp Bob 2000 -60 0")
+        s.rig.accept_pending(far)
+        s.rig.tick_n(3)
+        s.split()
+        assert(s.wrong.is_empty(), "{s.wrong.len()} wrong:\n{s.wrong.join("\n")}")
+        stopped(mut s.rig)
+        return
+    }
+    if let dir = variable("CALCITE_MOB_CHOICES_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["choices"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/choices.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_MOB_CHOICES_FIXTURES")
+    let publish = "CALCITE_BUILD_MOB_CHOICES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["choices"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "choices", String(CODE), "\"events\", \"world_write\", \"player_admin\"", runtime == "wasm", "1.184"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_mob_choices", "CALCITE_MOB_CHOICES_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_mob_choices", "CALCITE_MOB_CHOICES_REPLAY", dir.copy(), workers, true)
+            run_child_on("plugin_mob_choices", "CALCITE_MOB_CHOICES_SPLIT", dir.copy(), workers, true)
+        }
+        let bare = temp_dir()!
+        make_dir_all("{bare}/plugins")!
+        for workers in [1usize, 4usize] {
+            for at in [dir.copy(), bare.copy()] { run_child_on("plugin_mob_choices", "CALCITE_MOB_CHOICES_TRACE", at, workers, true) }
+            let with = read_text("{dir}/trace")!!.split("\n")
+            let without = read_text("{bare}/trace")!!.split("\n")
+            assert(with.len() == without.len() and with.len() > 100, "{with.len()} and {without.len()} lines")
+            for i in 0..with.len() { assert(with[i] == without[i], "{runtime}, {workers} workers, with the plugin: {with[i]}\nwithout: {without[i]}") }
+        }
+        remove_dir_all(bare)!
+        remove_dir_all(dir)!
+        println("{runtime} mob choices and 1 and 4 worker replay")
+    }
+    println("ok")
+}

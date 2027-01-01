@@ -2114,13 +2114,73 @@ Ein Spieler entnimmt gleich das Ergebnis einer Steinsäge, eines Webstuhls oder 
 | `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die Aktion des Klicks. |
 | `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
 
+## entity_tame
+
+Eine Kreatur bekommt gleich einen Spieler als Besitzer, weil er sie gefüttert hat oder weil das Pferd, das er reitet, nachgibt. Das Ereignis wird ausgelöst, bevor etwas davon geschieht, und nie bei einem misslungenen Versuch. Ein Abbruch macht daraus einen misslungenen Versuch: Das Futter ist verbraucht, und ein gerittenes Pferd wirft den Spieler ab. Kein Feld lässt sich ändern. Beim Füttern geschieht nichts und das Futter bleibt, wenn ein Handler die Kreatur entfernt oder versetzt, ihre Ausrüstung ändert oder den gehaltenen Gegenstand, den gewählten Platz der Schnellzugriffsleiste, das Menü, die Welt, den Spielmodus oder die Position des Spielers ändert. Bei einem gerittenen Pferd gilt es als Abbruch, wenn ein Handler den Spieler oder das Pferd versetzt, das Pferd entfernt oder dessen Ausrüstung ändert. Das Ereignis wird nicht ausgelöst, wenn ein Fuchs oder Ozelot Vertrauen fasst, wenn ein Jungtier schon zahm geboren wird, sowie bei Befehlen und dem, was Plugins tun.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kreatur. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, dem sie gehören würde. |
+
+## entity_breed
+
+Zwei Kreaturen bekommen gleich Nachwuchs. Das Ereignis wird ausgelöst, bevor es das Junge gibt und bevor sich ein Elternteil ändert, auch bei Dorfbewohnern, die ein freies Bett gefunden haben, und bei Schildkröten, Fröschen und Schnüfflern, die Eier legen. Nach einem Abbruch gibt es kein Junges, kein Ei, keine Erfahrung und keinen Fortschritt. Tiere sind dann nicht mehr paarungsbereit und können sofort wieder gefüttert werden. Dorfbewohner verhalten sich, als hätten sie kein Bett gefunden, und ihre verzehrte Nahrung bleibt verbraucht. Es gilt als Abbruch, wenn ein Handler einen Elternteil entfernt, versetzt oder dessen Ausrüstung ändert. Kein Feld lässt sich ändern. Für das Junge folgt `entity_spawn` mit dem Grund `breeding`. Wird nur das abgebrochen, sind die Eltern so, als hätten sie es bekommen. Das Ereignis wird nicht ausgelöst, wenn ein Spawn-Ei auf eine Kreatur angewendet wird, wenn Eier schlüpfen oder wenn sich ein Hilfsgeist oder Shulker verdoppelt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Elternteil, der gerade am Zug ist. |
+| `partner` | [`handle:entity`](README.md#handles) | nein | Der andere Elternteil. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der `entity` gefüttert hat, sonst der, der `partner` gefüttert hat. Fehlt, wenn keiner von beiden online ist, und bei Dorfbewohnern. Optional. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nein | Der Entitätstyp des Jungen oder dessen, was aus den Eiern schlüpft. |
+| `egg` | `bool` | nein | Ob sie stattdessen Eier dafür legen. |
+
+## entity_shear
+
+Eine Schere nimmt einer Kreatur gleich etwas ab: Wolle, Pilze, einen Kürbis, die Blume eines Kupfergolems, den Block in einem Schwefelwürfel oder einen Sattel, Teppich, ein Geschirr oder eine Wolfsrüstung. Das Ereignis wird für Spieler und Werfer ausgelöst, bevor etwas fällt und bevor sich die Schere abnutzt. Nach einem Abbruch bleiben Kreatur und Schere, wie sie waren, und ein Werfer klickt wie bei einem Fehlschlag. Kein Feld lässt sich ändern. Dasselbe geschieht, wenn ein Handler die Kreatur entfernt oder versetzt, ihre Ausrüstung ändert oder den gehaltenen Gegenstand, den gewählten Platz der Schnellzugriffsleiste, das Menü, die Welt, den Spielmodus oder die Position des Spielers ändert. Bei einer Mooshroom folgt `entity_convert`, bevor etwas fällt. Das Ereignis wird nicht ausgelöst, wenn eine Leine durchgeschnitten wird, bei Bienenstöcken und bei dem, was Plugins tun.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kreatur. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler mit der Schere. Optional. |
+| `pos` | `block_pos` | nein | Der Werfer in der Welt der Kreatur. Optional. |
+| `tool` | `item` | nein | Die Schere. |
+| `equipment` | `item` | nein | Was die Kreatur trägt oder hält und verlieren würde. Fehlt bei Wolle, Pilzen und einem Kürbis. Optional. |
+
+## entity_convert
+
+Eine Kreatur verwandelt sich gleich in eine andere Art. Von der neuen gibt es noch nichts. Bei einem Abbruch bleibt sie, wie sie ist, und eine abgelaufene Wartezeit beginnt wieder ganz von vorn. Zu einem Zombie im Wasser wird also erst danach wieder gefragt. Ein Zombiedorfbewohner muss neu geheilt werden, und eine Kaulquappe wächst wieder von Anfang an. Ein von einem Zombie getöteter Dorfbewohner stirbt wie durch jeden anderen Treffer, ein Blitz verletzt ein Schwein oder einen Dorfbewohner wie andere Kreaturen, und eine Mooshroom wird nicht geschoren. Es gilt als Abbruch, wenn ein Handler die Kreatur entfernt, versetzt oder ihre Ausrüstung ändert. Was ein Handler der Kreatur sonst antut, etwa Schaden oder ein Effekt, kommt womöglich erst nach der Verwandlung und geht verloren. Brich also zusätzlich ab, wenn es zählen soll. Kein Feld lässt sich ändern. Für die neue Kreatur folgt `entity_spawn` mit dem Grund `conversion`. Das Ereignis wird nicht ausgelöst, wenn sich ein Schleim teilt, wenn ein Kupfergolem zur Statue wird, für Kreaturen in einem Chunk, der geladen wird, und für das, was Plugins tun.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kreatur, wie sie jetzt ist. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nein | Der Entitätstyp, in den sie sich verwandelt. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nein | Der Grund. Spätere Versionen können weitere ergänzen. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der eine Mooshroom schert. Fehlt in allen anderen Fällen. Optional. |
+
 ## block_form
 
 Ein Block entsteht gleich von selbst: Bruchstein, Obsidian, Basalt oder Stein, wo Lava auf etwas trifft, brüchiges Eis oder Eis aus Wasser, eine Schneeschicht oder Beton aus seinem Trockenbeton. Das Ereignis tritt ein, bevor sich der Block ändert, und nicht bei einer Änderung, die ein geschützter Bereich verweigert. Bei einem Abbruch bleibt der Block, wie er ist, und der Server kann bei der nächsten Aktualisierung des Blocks erneut fragen. Was ein Spieler, ein Mob, ein Befehl oder ein Plugin platziert, löst es nicht aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 132 | 1.184 | region | ja | `core` |
+| 136 | 1.185 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |

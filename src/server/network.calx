@@ -14,6 +14,9 @@ import world.mob.{OWN as MOB_OWN, SNIFFER_SEED_AT}
 import world.mob_fields.{MobStateEdit, StateEffects, has_link, has_spot, is_state, link_reads_only, mob_field, mob_link, mob_spot, reads_only}
 import plugin.abi_v1.{LiveArrowEdit, LiveProjectile}
 import plugin.abi_v1.{EVENT_DRAGON_CLOUD, EVENT_SULFUR_CUBE_SWALLOW, EVENT_SULFUR_LAUNCH}
+import plugin.abi_v1.{CONVERSION_CAUSE_CURING, CONVERSION_CAUSE_DROWNING, CONVERSION_CAUSE_FREEZING, CONVERSION_CAUSE_GROWTH, CONVERSION_CAUSE_INFECTION, CONVERSION_CAUSE_LIGHTNING, CONVERSION_CAUSE_SHEARING, CONVERSION_CAUSE_ZOMBIFICATION}
+import plugin.abi_v1.{EVENT_ENTITY_BREED, EVENT_ENTITY_CONVERT, EVENT_ENTITY_SHEAR, EVENT_ENTITY_TAME}
+import world.living.{HEARS_BREED, HEARS_CONVERT, HEARS_TAME, MobAsk}
 import plugin.abi_v1.{EVENT_THROWN_EGG_HATCH, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE}
 import plugin.abi_v1.{CAP_MODDED_CLIENTS}
 import plugin.net_hooks.{CraftingTransfer, MAX_PAYLOAD}
@@ -326,7 +329,7 @@ import render.colors.{WATER}
 import server.agent_world.{AgentEntities, AgentEntity, AgentTop, AgentWorld, Box3, LOOK_DOWN}
 import server.agents.{AGENTS_MAX, AgentProblem, Agents}
 import server.i18n.{cmd_agents_added, cmd_agents_bad_name, cmd_agents_disk, cmd_agents_none, cmd_agents_off, cmd_agents_recording, cmd_agents_removed, cmd_agents_taken, cmd_agents_too_many, cmd_agents_typed, cmd_agents_unknown}
-import server.alloc_trim.{BgTrim, idle_pool}
+import server.alloc_trim.{BgTrim, TrimLibc, idle_pool, trim_system_malloc}
 import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_anew, log_rescue_prune_resumed, log_rescue_prune_waiting, log_rescue_stays, plugin_pack_source, replay_plugin_trust, restart_stores}
@@ -358,7 +361,6 @@ import storage.world_templates.{DELETE as WORLD_DELETE, ROLLBACK as WORLD_ROLLBA
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals, remove_logs}
 import server.wave_audit.{RegionAudit, WORK_AFTER, WORK_ALONE, WORK_MOBS, WORK_RANDOM, WORK_SCHEDULED, WORK_SPAWNING, WORK_TICK_THREAD, WaveAudit, WaveTiming}
 import server.waypoints.{Beacon, DimBounds, OddOne, PeerLookup, PeerView, Told, ToldBatch, Waypoints, odd_one, past_quick, receives, told_the_same, transmits}
-import std.c.{CLibrary}
 import std.memory.{Global, trim as trim_memory}
 import std.io.{is_terminal}
 import std.crypto.{RsaKey, RsaPublicKey, X25519Key, compare_digest, random_bytes}
@@ -609,54 +611,24 @@ fn no_team(name: String) -> Failure {
 // start that read the data packs (CAL-3149).
 fn trim_all_mem(bg: mut BgTrim, offload: bool = false) {
     idle_pool()
-    // Only the process-wide page walk can move. Keep the calling thread's allocator
-    // release and the libc handle on this thread. If a periodic trim is busy the
-    // current idle trim still runs in full, as it did before.
-    if not offload or not bg.request_sweep() {
-        trim_memory()
+    // What's left walks all of the process's memory, over 100 ms where players had been
+    // exploring, so it moves to the worker. Each thread can only give up its own free blocks, so
+    // the pool's and this one's stay here. If a periodic trim is busy the current idle trim still
+    // runs in full, as it did before.
+    if offload and bg.request_sweep() { return }
+    trim_memory()
+    // Only the tick thread gets here, outside a `parallel for` or a plugin call, where a `Global`
+    // would panic.
+    unsafe {
+        var libc = Global<TrimLibc>.take()
+        trim_system_malloc(mut libc)
+        if let held = libc { Global<TrimLibc>.put(held) }
     }
-    trim_system_malloc()
 }
 
 // What the scoreboard knows the entity `p`, which isn't a player, by, `getScoreboardName`: its UUID.
 fn holder_of(p: Picking) -> String {
     return Uuid.new(p.uuid.0, p.uuid.1).to_string()
-}
-
-// libc, which `trim_system_malloc` opens on the first trim and keeps for the process, rather
-// than opening it again on every trim (CAL-2587). It's never closed: closing a library has the
-// runtime write out every live panic trace with frames in it, nearly every trace for libc, under
-// the lock a native plugin call takes as it leaves its heap after a panic or with a reset, which
-// held plugin calls up for seconds while the chunk workers' helpers closed theirs (CAL-2578).
-// Dropping one leaves it loaded. None where Linux has no libc.so.6 to open, so later trims don't
-// look for it again.
-struct TrimLibc {
-    lib: CLibrary?
-}
-
-// glibc's `malloc_trim(0)`, handing the system's allocator's free pages back. Only the tick
-// thread calls it, outside a `parallel for` or a plugin call, where a `Global` would panic.
-fn trim_system_malloc() {
-    if os() != "linux" {
-        return
-    }
-    unsafe {
-        let libc = match Global<TrimLibc>.take() {
-            some(held) => held,
-            none => TrimLibc { lib: match CLibrary.open(String("libc.so.6")) {
-                ok(lib) => some(lib),
-                err(_) => none,
-            } },
-        }
-        if let lib = libc.lib {
-            let sym = lib.symbol(String("malloc_trim"))
-            if not sym.is_null() {
-                let f = sym.to_fn<extern "C" fn(usize) -> i32>()
-                _ = f(0)
-            }
-        }
-        Global<TrimLibc>.put(libc)
-    }
 }
 
 /// With anti-xray's `near`, how many columns of sections near a player they're owed are looked up
@@ -4866,6 +4838,61 @@ impl CombatCalls for CombatCaller {
         return allowed
     }
 
+    // Whether plugins let the mob at the address `mob` do what `ask` says. One of them having either
+    // mob leave, or the player who rides it, leaves nothing to do it with, so that's a no too.
+    fn mob_choice(self, here: u64, mob: u64, ask: MobAsk) -> bool {
+        var turn = unsafe { turn_at(self.at) }
+        var allowed = true
+        if let frame = turn.value.combat.copy() {
+            let whole = unsafe { mob_at(mob) }
+            let victim = whole.value.living.victim()
+            let fed = whole.value.love_cause()
+            unsafe { _ = whole.into_ptr() }
+            let entity = mob_handle(victim.id)
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
+            var with = 0u64
+            var rider = 0u64
+            let event = match ask {
+                MobAsk.Breed(b) => {
+                    let (partner, young, egg) = b
+                    with = mob_handle(partner)
+                    fields.insert(String("partner"), Tag.Long(i64.wrap(with)))
+                    var who = player_named(frame, fed)
+                    if who == none { who = player_named(frame, turn_love_cause(turn.value, partner)) }
+                    if let p = who { fields.insert(String("player"), Tag.Long(i64.wrap(p))) }
+                    fields.insert(String("kind"), Tag.Long(i64.wrap(turn_kind(frame, young, victim.kind))))
+                    fields.insert(String("egg"), Tag.Byte(if egg { 1 } else { 0 }))
+                    EVENT_ENTITY_BREED
+                },
+                MobAsk.Tame(owner) => {
+                    rider = player_named(frame, some(owner)) ?? 0
+                    fields.insert(String("player"), Tag.Long(i64.wrap(rider)))
+                    EVENT_ENTITY_TAME
+                },
+                MobAsk.Zombify(into) => {
+                    fields.insert(String("kind"), Tag.Long(i64.wrap(turn_kind(frame, some(into), victim.kind))))
+                    fields.insert(String("cause"), Tag.Int(i32.wrap(CONVERSION_CAUSE_ZOMBIFICATION)))
+                    EVENT_ENTITY_CONVERT
+                },
+            }
+            let (orders, changes) = if let dr = turn.value.driver.value { (dr.host.entity_orders.len(), dr.host.player_changes.len()) } else { (0, 0) }
+            if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, event, fields) { allowed = not outcome.cancelled }
+            if let dr = turn.value.driver.value {
+                for i in orders..dr.host.entity_orders.len() {
+                    if dr.host.entity_orders[i].takes_away(entity) or (with != 0 and dr.host.entity_orders[i].takes_away(with)) { allowed = false }
+                }
+                if rider != 0 {
+                    for i in changes..dr.host.player_changes.len() {
+                        if change_moves(dr.host.player_changes[i].1, rider) { allowed = false }
+                    }
+                }
+            }
+        }
+        unsafe { _ = turn.into_ptr() }
+        return allowed
+    }
+
     fn heal(self, here: u64, mob: u64, victim: Victim, amount: f32, origin: HealOrigin) -> f32? {
         var turn = unsafe { turn_at(self.at) }
         var left: f32? = some(amount)
@@ -4874,6 +4901,48 @@ impl CombatCalls for CombatCaller {
         }
         unsafe { _ = turn.into_ptr() }
         return left
+    }
+}
+
+// The handle of the player of the UUID `who` as `frame` has them, none where they aren't online.
+fn player_named(frame: CombatFrame, who: (i64, i64)?) -> u64? {
+    let (most, least) = who else return none
+    for p in frame.directory.value {
+        if p.snapshot.uuid_most == u64.wrap(most) and p.snapshot.uuid_least == u64.wrap(least) { return some(p.info.player) }
+    }
+    return none
+}
+
+// Who put the mob `id` in love, as it is in its level during `turn`.
+fn turn_love_cause(turn: GoalTurn, id: i32) -> (i64, i64)? {
+    if turn.entities == 0 { return none }
+    let es = unsafe { level_entities_at(turn.entities) }
+    let cause = if es.value.list.is_mob(id) { es.value.list.mob(id).love_cause() } else { none }
+    unsafe { _ = es.into_ptr() }
+    return cause
+}
+
+// The handle of the entity type called `name`, or for none that of the type `same`.
+fn turn_kind(frame: CombatFrame, name: str?, same: u32) -> u64 {
+    var kind = same
+    if let key = name {
+        if let items = frame.codecs { kind = u32.wrap(items.value.builtin_id("entity_type", String(key)) ?? 0) }
+    }
+    return entry_handle(REGISTRY_ENTITY_TYPE, kind).raw
+}
+
+// Whether `change` takes the player `who` from where they are, or out of the mode they're in.
+fn change_moves(change: PlayerChange, who: u64) -> bool {
+    return match change {
+        PlayerChange.Teleport(p, _) => p == who,
+        PlayerChange.Handoff(p, _) => p == who,
+        PlayerChange.MoveBy(p, _, _) => p == who,
+        PlayerChange.HandoffBy(p, _, _) => p == who,
+        PlayerChange.TeleportCost(p, _, _, _) => p == who,
+        PlayerChange.HandoffCost(p, _, _, _) => p == who,
+        PlayerChange.Mode(p, _) => p == who,
+        PlayerChange.Kick(p, _) => p == who,
+        _ => false,
     }
 }
 
@@ -4977,8 +5046,8 @@ fn hurt_left(outcome: EventOutcome, amount: f32, push: f64) -> (f32, f64)? {
 fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: u64, victim: Victim, event: u32, fields: own JavaHashMap<String, Tag>, by: u64 = 0) -> EventOutcome? {
     let world = frame.worlds.value[d].0
     // A live call lends this turn for hurts and heals only. Another listener for one
-    // of those mustn't call a plugin for armor, a block contact or an effect tick.
-    if world == 0 or (turn.live and (event == EVENT_MOB_ITEM_DAMAGE or event == EVENT_MOB_BLOCK_CONTACT or event == EVENT_ENTITY_EFFECT_TICK)) { return none }
+    // of those mustn't call a plugin for armor, a block contact, an effect tick or a mob's choice.
+    if world == 0 or (turn.live and (event == EVENT_MOB_ITEM_DAMAGE or event == EVENT_MOB_BLOCK_CONTACT or event == EVENT_ENTITY_EFFECT_TICK or event == EVENT_ENTITY_BREED or event == EVENT_ENTITY_TAME or event == EVENT_ENTITY_CONVERT)) { return none }
     let ok(input) = frame_event(fields) else return missed_durability(event)
     if not turn.live { return turn_asked(mut turn, frame, d, here, mob, victim, event, input, by) }
     let out = if let dr = mut turn.driver.value { dr.host.heard_outside(event) and dr.host.step_out() } else { false }
@@ -23638,10 +23707,8 @@ impl Network {
                     self.levels[d].shrink_idle()
                 }
             }
-            // Keep startup, unloaded dimensions, pause and any remaining connection
-            // on the synchronous path. A new player never waits for an accepted walk.
-            let offload = self.started and any_chunks and not paused_now and self.may_sleep()
-            trim_all_mem(mut self.bg_trim, offload)
+            // Only a server that's still starting walks its memory in a tick.
+            trim_all_mem(mut self.bg_trim, self.started)
             self.alloc_trims += 1
             self.post_trim_idle = 1
         } else if self.post_trim_idle > 0 {
@@ -23654,10 +23721,7 @@ impl Network {
                         self.post_trim_idle -= 1
                         return
                     }
-                    // Recheck the first sweep's conditions. The last column
-                    // may have unloaded or a login may have started since then.
-                    let offload = self.started and not paused_now and self.has_loaded_chunks() and self.may_sleep()
-                    trim_all_mem(mut self.bg_trim, offload)
+                    trim_all_mem(mut self.bg_trim, self.started)
                     if self.post_trim_idle == 100 {
                         self.post_trim_idle = 0
                     }
@@ -23674,7 +23738,7 @@ impl Network {
                 self.pause_trim_due = true
                 return
             }
-            trim_all_mem(mut self.bg_trim)
+            trim_all_mem(mut self.bg_trim, self.started)
             self.alloc_trims += 1
         }
     }
@@ -23682,6 +23746,11 @@ impl Network {
     /// How many main-thread idle allocator trims have run.
     pub fn alloc_trim_count(self) -> u32 {
         return self.alloc_trims
+    }
+
+    /// How many walks of the process's memory went to the background worker, not a tick.
+    pub fn swept_aside_for_test(self) -> u32 {
+        return self.bg_trim.sweeps
     }
 
     /// Whether the server is already paused-when-empty with no active connections, pending
@@ -43705,6 +43774,16 @@ impl Network {
         for f in mut self.functions { f.instances.clear() }
     }
 
+    // Whether nothing has changed that a player's command tree was last worked out from.
+    fn tree_rests(self, slot: usize) -> bool {
+        let d = self.driver.value else return false
+        let entry = self.connections[slot] else return false
+        let con = entry.value else return false
+        let access = con.command_access else return false
+        return access.commands == self.command_version and access.version == d.host.bindings.permission_version and access.level == con.player.level and
+            access.subject.location.world == self.plugin_world_handle(con.player.dim) and access.rests(d.host, u32.wrap(con.player.mode.id()))
+    }
+
     fn refresh_command_trees(mut self) {
         self.sync_command_registry()
         let provider = if let d = self.driver.value { d.host.bindings.permissions != none } else { false }
@@ -43726,10 +43805,14 @@ impl Network {
                 self.permission_restore -= 1
                 self.permission_restore
             } else {
-                if let d = self.driver.value {
-                    if provider and not d.host.permission_budget(true) { break }
-                }
                 let next = self.permission_cursor % count
+                if provider {
+                    if self.tree_rests(next) {
+                        self.permission_cursor = next + 1
+                        continue
+                    }
+                    if not self.driver.value!.host.permission_budget(true) { break }
+                }
                 self.permission_cursor = next + 1
                 next
             }
@@ -45028,7 +45111,7 @@ impl Network {
         let waiting = found_waiting else return false
         let forced = if with_goals { self.link.mob_ai_clocks() } else { none }
         self.combat_clock()
-        let hears = (passage != none and not live) or (with_combat and self.levels[d].hears_of(HEARS_DAMAGE | HEARS_HEAL | HEARS_BODY_WEAR | HEARS_LAND | HEARS_MOB_BLOCK_CONTACT | HEARS_EFFECT_TICK))
+        let hears = (passage != none and not live) or (with_combat and self.levels[d].hears_of(HEARS_DAMAGE | HEARS_HEAL | HEARS_BODY_WEAR | HEARS_LAND | HEARS_MOB_BLOCK_CONTACT | HEARS_EFFECT_TICK | HEARS_BREED | HEARS_TAME | HEARS_CONVERT))
         let draws: EntityDraws? = if hears { some(self.lend_draws()) } else { none }
         let spare = self.driver_spare.take() ?? Box<Driver?>(none)
         self.goal_turn.push(GoalTurn { driver: spare, d: d, frame: found, combat: combat, forced: forced, calls: self.combat_calls, entities: entities, network: unsafe { u64(addr_of(self).addr()) }, draws: draws, waiting: waiting })
@@ -46382,6 +46465,9 @@ impl Network {
                 if effect_ticks.has_other(player) { hears |= HEARS_EFFECT_TICK } else { effect_ticks = KindSet() }
             }
             if self.plugins_listen(EVENT_MOB_ITEM_DAMAGE) { hears |= HEARS_BODY_WEAR }
+            if self.plugins_listen(EVENT_ENTITY_BREED) { hears |= HEARS_BREED }
+            if self.plugins_listen(EVENT_ENTITY_TAME) { hears |= HEARS_TAME }
+            if self.plugins_listen(EVENT_ENTITY_CONVERT) { hears |= HEARS_CONVERT }
             // Target changes are recorded for the barrier only
             // where a plugin subscribes. A dry run tells nothing, as it asks nothing.
             telling_targets = self.plugins_listen(EVENT_ENTITY_TARGET)
@@ -46403,6 +46489,7 @@ impl Network {
                         es.list.plugins_hear = hears & (HEARS_DAMAGE | HEARS_HEAL) != 0
                         es.list.effect_tick_types = effect_ticks.copy()
                         es.list.hears_body_wear = hears & HEARS_BODY_WEAR != 0
+                        es.list.mob_choices = hears & (HEARS_BREED | HEARS_TAME | HEARS_CONVERT)
                         es.list.block_turn_types = block_turns.copy()
                         if es.list.telling_entity_targets != telling_targets {
                             es.list.telling_entity_targets = telling_targets
@@ -48439,6 +48526,115 @@ impl Network {
     // it stays as it is, its conversion over (CAL-2896).
     fn conversion_let(mut self, d: usize, old: i32, new: Mob) -> bool {
         if not self.asks_spawns() or self.ask_spawn(d, new.living.body.id, sight_of_mob(new), SPAWN_REASON_CONVERSION) { return true }
+        self.conversion_over(d, old)
+        return false
+    }
+
+    // Whether plugins let the mob `id` of the level `d` turn into the kind called `into` because of
+    // `cause`, asked before anything is drawn for or made of what it'd be. Refused, it stays as it is,
+    // its conversion over (CAL-4089).
+    fn convert_let(mut self, d: usize, id: i32, into: str, cause: u32) -> bool {
+        if self.dry != none or not self.plugins_listen(EVENT_ENTITY_CONVERT) { return true }
+        let fields = self.convert_fields(into, cause)
+        if self.mob_let(d, id, EVENT_ENTITY_CONVERT, fields) { return true }
+        self.conversion_over(d, id)
+        return false
+    }
+
+    fn convert_fields(mut self, into: str, cause: u32) -> JavaHashMap<String, Tag> {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("kind"), Tag.Long(i64.wrap(entry_handle(REGISTRY_ENTITY_TYPE, u32.wrap(self.entity_type(into))).raw)))
+        fields.insert(String("cause"), Tag.Int(i32.wrap(cause)))
+        return fields
+    }
+
+    // Whether plugins let the mob `id` of the level `d` turn as the wait in water or powder snow is up.
+    // One that zombifies was asked about in its own turn, before its sound and what it dropped.
+    fn wait_over_let(mut self, d: usize, id: i32, species: i32) -> bool {
+        if self.dry != none or not self.plugins_listen(EVENT_ENTITY_CONVERT) { return true }
+        var cause = CONVERSION_CAUSE_FREEZING
+        if let bx = self.entities[d] {
+            if let es = bx.value {
+                if not es.list.is_mob(id) { return true }
+                let m = es.list.mob(id)
+                if m.converted_living != none { return true }
+                if m.drowned_over() { cause = CONVERSION_CAUSE_DROWNING }
+            }
+        }
+        return self.convert_let(d, id, type_name(species), cause)
+    }
+
+    // Whether plugins let `event`, with `fields`, happen to the mob `id` of the level `d`, which no
+    // player's client asked for. A handler that removes or moves it leaves nothing for it to happen to.
+    // What they ask for waits for the step to be done, behind what they asked for of a hit it's part of.
+    fn mob_let(mut self, d: usize, id: i32, event: u32, fields: own JavaHashMap<String, Tag>) -> bool {
+        let seen = self.interaction_snapshot(d, id, none) else return true
+        var with = fields
+        with.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        // Shears or gear too large to tell of are refused, as a player's are.
+        let ok(input) = frame_event(with) else return false
+        let queued = self.levels[d].queue.len()
+        let frame = self.spawn_frame(d)
+        let (x, z) = (i32.saturate(seen.snapshot.x.floor()), i32.saturate(seen.snapshot.z.floor()))
+        let outcome = self.framed_region_event(frame, d, event, input, x, z, some(seen.snapshot), 0, [(x >> 4, z >> 4)])
+        let gone = self.levels[d].queue.takes_away(queued, mob_handle(id))
+        self.after_hit(d, queued)
+        return not outcome.cancelled and not gone
+    }
+
+    // Asks plugins, before any of it is done, about `event`, with `fields`, which the player of `con`
+    // is about to do to the mob `id` of the level `d` with `held` in the hand `hand`. Their client pays
+    // for it. The mob is in the level and the player is lent back, so handlers see both as they are.
+    fn mob_use_asked(mut self, con: mut Connection, d: usize, id: i32, event: u32, fields: own JavaHashMap<String, Tag>, hand: i32, held: Tag?) -> MobUse {
+        let was = HeldUse.of(mut con, hand)
+        let queued = self.levels[d].queue.len()
+        var with = fields
+        with.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        with.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
+        let lent = self.lend_moved(mut con)
+        if not lent { return MobUse.Refused }
+        let outcome = self.slot_event_with_inventory(con.conn.slot(), event, with, true, none, target: some((d, id)))
+        self.take_lent(mut con, lent)
+        if not was.stands(con, held) or self.levels[d].queue.takes_away(queued, mob_handle(id)) { return MobUse.Gone }
+        return if outcome.cancelled { MobUse.Refused } else { MobUse.Allowed }
+    }
+
+    // `mob_use_asked` of shears: about `worn`, what comes off of what it wears or holds, if that's what
+    // does, then for a mooshroom about the cow it becomes.
+    fn shearing_asked(mut self, con: mut Connection, d: usize, id: i32, species: i32, hand: i32, held: Tag?, worn: Tag?) -> MobUse {
+        if self.plugins_listen(EVENT_ENTITY_SHEAR) {
+            let answer = self.mob_use_asked(mut con, d, id, EVENT_ENTITY_SHEAR, shear_fields(held, worn), hand, held)
+            if answer != MobUse.Allowed { return answer }
+        }
+        if species != MOOSHROOM or not self.plugins_listen(EVENT_ENTITY_CONVERT) { return MobUse.Allowed }
+        let fields = self.convert_fields("minecraft:cow", CONVERSION_CAUSE_SHEARING)
+        return self.mob_use_asked(mut con, d, id, EVENT_ENTITY_CONVERT, fields, hand, held)
+    }
+
+    // Whether plugins let the shears `tool` of the dispenser at `at` shear the mob `id` of the level
+    // `d`, and a mooshroom become a cow by it (CAL-4089).
+    fn dispensed_shear_let(mut self, d: usize, id: i32, tool: Tag, at: BlockPos) -> bool {
+        if self.dry != none { return true }
+        var species = -1
+        var worn: Tag? = none
+        if let bx = self.entities[d] {
+            if let es = bx.value {
+                if not es.list.is_mob(id) { return true }
+                let m = es.list.mob(id)
+                species = m.species
+                worn = held_to_shear(m)
+            }
+        }
+        if self.plugins_listen(EVENT_ENTITY_SHEAR) {
+            var fields = shear_fields(some(tool.copy()), worn)
+            fields.insert(String("pos"), Tag.IntArray([at.x, at.y, at.z]))
+            if not self.mob_let(d, id, EVENT_ENTITY_SHEAR, fields) { return false }
+        }
+        return species != MOOSHROOM or self.convert_let(d, id, "minecraft:cow", CONVERSION_CAUSE_SHEARING)
+    }
+
+    // The conversion of the mob `old` of the level `d` is over, as plugins refused it.
+    fn conversion_over(mut self, d: usize, old: i32) {
         var es = self.take_entities(d)
         if let lent = es.list.lend_mob(old) {
             var kept = lent
@@ -48446,7 +48642,6 @@ impl Network {
             es.list.give_back_mob(kept)
         }
         self.put_entities(d, es)
-        return false
     }
 
     // Has what's added from now on spawn because of `why`, none where plugins don't hear of it. Gives what
@@ -65006,7 +65201,7 @@ impl Network {
             },
             Dropped.DispensedTool(id, pending) => {
                 let env = self.levels[d].shared_env() else return none
-                let success = if pending.brush { self.dispensed_brush(d, id, pending.tool) } else { self.dispensed_shear(d, id, pending.tool) }
+                let success = if pending.brush { self.dispensed_brush(d, id, pending.tool) } else { self.dispensed_shear_let(d, id, pending.tool, pending.pos) and self.dispensed_shear(d, id, pending.tool) }
                 if self.live_dispensing {
                     match finish_loose(env.value.facts, mut self.levels[d], pending, success) {
                         ok(left) => self.live_dispensed = left,
@@ -75022,7 +75217,7 @@ impl Network {
             self.cure(d, id)
         } else if species == FROG {
             // A tadpole grown up (CAL-207).
-            self.grow_tadpole(d, id)
+            self.grow_tadpole(d, id, false)
         } else {
             self.convert_mob(d, id, species, event)
         }
@@ -92573,6 +92768,7 @@ impl Network {
         if not self.mob_facts_ready() {
             return true
         }
+        if not self.convert_let(d, id, "minecraft:zombie_villager", CONVERSION_CAUSE_INFECTION) { return false }
         var es = self.take_entities(d)
         var heard_at: (i32, i32, i32)? = none
         if es.list.is_mob(by) {
@@ -92808,7 +93004,7 @@ impl Network {
     // `addFreshEntity`, taking what rode the zombie villager and what that rode,
     // `hand_over_riders`; then the zombie villager gone, its removal sent at once, `gone_now`.
     fn cure(mut self, d: usize, id: i32) {
-        if not self.mob_facts_ready() {
+        if not self.mob_facts_ready() or not self.convert_let(d, id, "minecraft:villager", CONVERSION_CAUSE_CURING) {
             return
         }
         var es = self.take_entities(d)
@@ -93014,6 +93210,12 @@ impl Network {
         if not self.mob_facts_ready() {
             return
         }
+        let kind = self.entity_type(type_name(species))
+        // `EntityType.create` returns null for non-Peaceful types on Peaceful (CAL-1419).
+        if self.difficulty_in(d) == Difficulty.Peaceful and type_facts()[usize.wrap(kind)].flags & PEACEFUL == 0 {
+            return
+        }
+        if not self.wait_over_let(d, id, species) { return }
         var es = self.take_entities(d)
         let lent = es.list.lend_mob(id) else {
             self.put_entities(d, es)
@@ -93024,14 +93226,6 @@ impl Network {
         let (x, y, z) = (old.living.body.x, old.living.body.y, old.living.body.z)
         let pusher = old.living.body.bounding_box()
         let mid_tick = old.converted_living != none
-        let kind = self.entity_type(type_name(species))
-        if self.difficulty_in(d) == Difficulty.Peaceful and type_facts()[usize.wrap(kind)].flags & PEACEFUL == 0 {
-            // `EntityType.create` returns null for non-Peaceful types on Peaceful (CAL-1419).
-            var back = self.take_entities(d)
-            back.list.give_back_mob(old)
-            self.put_entities(d, back)
-            return
-        }
         var maker = self.mob_making(d)
         maker.ids = self.lend_ids()
         maker.seeds = self.lend_seeds()
@@ -93154,6 +93348,7 @@ impl Network {
         if not self.mob_facts_ready() {
             return true
         }
+        if not self.convert_let(d, id, type_name(species), CONVERSION_CAUSE_LIGHTNING) { return false }
         var es = self.take_entities(d)
         let lent = es.list.lend_mob(id) else {
             self.put_entities(d, es)
@@ -93257,9 +93452,9 @@ impl Network {
     // the level's random, kept, `setPersistenceRequired`, and moved where its larger box fits,
     // `fudgePositionAfterSizeChange`; its growing up heard from the tadpole at 0.15 where it isn't
     // silent; the frog added, taking what rode the tadpole, then the tadpole gone, its removal
-    // sent at once.
-    fn grow_tadpole(mut self, d: usize, id: i32) {
-        if not self.mob_facts_ready() {
+    // sent at once. Plugins aren't asked where its age was `given`, by a command or one of them.
+    fn grow_tadpole(mut self, d: usize, id: i32, given: bool) {
+        if not self.mob_facts_ready() or not (given or self.convert_let(d, id, "minecraft:frog", CONVERSION_CAUSE_GROWTH)) {
             return
         }
         var es = self.take_entities(d)
@@ -103638,7 +103833,7 @@ impl Network {
         if grows {
             let named = self.picked_display_name(d, id)
             self.grown_name = some((d, id, named))
-            self.grow_tadpole(d, id)
+            self.grow_tadpole(d, id, true)
         }
         for e in lines {
             self.logs.push(e.copy())
@@ -108737,10 +108932,23 @@ impl Network {
                         self.logs.push(Entry.info("Villager {struck} was struck by lightning {by}."))
                     }
                 }
-                self.put_entities(d, all)
-                let turned = self.struck_into(d, id, if species == PIG { ZOMBIFIED_PIGLIN } else { WITCH })
-                all = self.take_entities(d)
-                if turned { return all }
+                // A bolt strikes on several ticks. Refused once, it only hurts.
+                var spared = false
+                if let lent = all.list.lend_bolt(bolt) {
+                    spared = lent.spared.contains(id)
+                    all.list.give_back_bolt(lent)
+                }
+                if not spared {
+                    self.put_entities(d, all)
+                    let turned = self.struck_into(d, id, if species == PIG { ZOMBIFIED_PIGLIN } else { WITCH })
+                    all = self.take_entities(d)
+                    if turned { return all }
+                    if let lent = all.list.lend_bolt(bolt) {
+                        var by = lent
+                        by.spared.push(id)
+                        all.list.give_back_bolt(by)
+                    }
+                }
             }
             if species == MOOSHROOM {
                 var sounds = List<EntitySound>()
@@ -135423,18 +135631,10 @@ impl Network {
     fn sulfur_offer(mut self, con: mut Connection, mob: Mob, hand: i32, held: Tag?, depth: i32) -> (bool, Tag?) {
         let marked = held else return (false, none)
         let offered = with_count(bundle_unmarked(marked).0, 1) else return (false, none)
-        let player = plugin_player(con)
-        let serial = con.player.serial
-        let dim = con.player.dim
-        let here = (con.player.x, con.player.y, con.player.z)
-        let teleport = con.player.teleport_id
-        let mode = con.player.mode
-        let menu = menu_identity(con)
-        let selected = con.player.selected
-        let slot = if hand == 0 { selected } else { 40 }
-        let epoch = if hand == 0 { con.player.inventory.watch_hand(selected) } else { 0u64 }
+        let was = HeldUse.of(mut con, hand)
+        let slot = if hand == 0 { was.selected } else { 40 }
         var fields = JavaHashMap<String, Tag>()
-        fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+        fields.insert(String("player"), Tag.Long(i64.wrap(was.player)))
         fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(mob.living.body.id))))
         fields.insert(String("hand"), Tag.Int(hand))
         fields.insert(String("item"), offered.copy())
@@ -135446,10 +135646,7 @@ impl Network {
         if not lent { return (false, none) }
         let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_SULFUR_CUBE_SWALLOW, fields, true, none, drop_slots: 1u64 << u64.wrap(slot), striker: some(cube))
         self.take_lent(mut con, lent)
-        if outcome.cancelled or con.gone or con.closing or con.player.awaiting or not in_world(con) or not player_alive(con) { return (false, none) }
-        if plugin_player(con) != player or con.player.serial != serial or con.player.dim != dim or con.player.teleport_id != teleport or con.player.mode != mode { return (false, none) }
-        if here != (con.player.x, con.player.y, con.player.z) or con.player.selected != selected or menu_identity(con) != menu { return (false, none) }
-        if (hand == 0 and con.player.inventory.hand_epoch != epoch) or held_marked(con, hand) != held or not owns_hand(con, hand) { return (false, none) }
+        if outcome.cancelled or not was.stands(con, held) { return (false, none) }
         if not outcome.changed("item") { return (true, none) }
         let edited = outcome.field("item") else return (false, none)
         if edited.java_equals(offered) { return (true, none) }
@@ -135475,6 +135672,24 @@ impl Network {
         let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_PLAYER_INTERACT_ENTITY, fields, true, none, target: non_player)
         self.take_lent(mut con, lent)
         return outcome
+    }
+
+    // What the player of `con` has is sent them again, as their client went ahead with something they
+    // did to the mob `id` of the level `d` that didn't happen; and what it wears in `slot`.
+    fn unsheared(mut self, con: mut Connection, d: usize, id: i32, slot: usize?) {
+        if con.gone or con.closing { return }
+        self.send_inventory(mut con)
+        let n = slot else return
+        if con.player.dim != d { return }
+        var stack: Tag? = none
+        if let bx = self.entities[d] {
+            if let es = bx.value {
+                if not es.list.is_mob(id) { return }
+                stack = es.list.mob(id).living.equipment[n].copy()
+            }
+        }
+        let shown = self.sent_stack(stack)
+        self.send(mut con, ClientboundSetEquipment { entity_id: id, slots: WornSlots { slots: [WornSlot { slot: i32.wrap(n), stack: shown }] } }, State.Play)
     }
 
     // Whether plugins let the player hit the entity `id` in their reach, and they're still where
@@ -135958,7 +136173,7 @@ impl Network {
             return true
         }
         let held = held_marked(con, hand)
-        let lf = self.living_facts.take() else {
+        var lf = self.living_facts.take() else {
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
             return true
@@ -136114,6 +136329,32 @@ impl Network {
         // no `Mob` (CAL-485).
         var sheared_off: (usize, Tag, Tag)? = none
         if before and leash_done == none and item == "minecraft:shears" and mob.species != MANNEQUIN and (if mob.species == WOLF { mob.tame_owner() == some((who.most, who.least)) } else { mob.living.body.passengers.is_empty() }) and not secondary {
+            if self.dry == none and self.plugins_listen(EVENT_ENTITY_SHEAR) {
+                var tried = mob.copy()
+                var off: (usize, Tag, Tag)? = none
+                if let items = self.items.take() {
+                    off = tried.shear_equipment(items, con.player.mode == GameType.Creative)
+                    self.items = some(items)
+                }
+                if let (worn_in_slot, worn, _) = off {
+                    let was = self.kept_for_live(mob)
+                    self.living_facts = some(lf)
+                    es.list.give_back_mob(mob)
+                    self.put_entities(d, es)
+                    self.holding_drops = false
+                    let answer = self.mob_use_asked(mut con, d, p.entity_id, EVENT_ENTITY_SHEAR, shear_fields(held, some(worn.copy())), hand, held)
+                    es = self.take_entities(d)
+                    if answer != MobUse.Allowed {
+                        self.put_entities(d, es)
+                        // The client has already worn the shears and taken it off the mob.
+                        self.unsheared(mut con, d, p.entity_id, some(worn_in_slot))
+                        return true
+                    }
+                    mob = lent_again(mut es.list, p.entity_id, was, "a mob to shear")
+                    lf = self.living_facts.take() ?? panic("no living facts")
+                    self.holding_drops = true
+                }
+            }
             if let items = self.items.take() {
                 sheared_off = mob.shear_equipment(items, con.player.mode == GameType.Creative)
                 self.items = some(items)
@@ -136273,6 +136514,8 @@ impl Network {
             }
         }
         let shown_before = mob.living.shown.len()
+        mob.asks_taming = self.dry == none and self.plugins_listen(EVENT_ENTITY_TAME)
+        mob.asks_shearing = self.dry == none and self.plugins_listen(EVENT_ENTITY_SHEAR)
         var done = if let name = tag_name { mob.named_by(lf, name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), held.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary, dandelion) }
         self.living_facts = some(lf)
         var sulfur_replacement: Tag? = none
@@ -136299,6 +136542,37 @@ impl Network {
                 sulfur_replacement = replacement
                 // The client has already taken one off its stack.
                 self.send_inventory(mut con)
+            }
+        }
+        // A taming or a shearing is asked about before any of it is done, the mob in its level. A
+        // refused taming is a failed try; a refused shearing, or what the handlers left nothing to do it
+        // with, doesn't happen at all (CAL-4089).
+        if done.tames != none or (done.shorn and self.dry == none and (mob.asks_shearing or (mob.species == MOOSHROOM and self.plugins_listen(EVENT_ENTITY_CONVERT)))) {
+            let worn = held_to_shear(mob)
+            let species = mob.species
+            let was = self.kept_for_live(mob)
+            es.list.give_back_mob(mob)
+            self.put_entities(d, es)
+            self.holding_drops = false
+            let answer = if done.tames != none { self.mob_use_asked(mut con, d, p.entity_id, EVENT_ENTITY_TAME, JavaHashMap<String, Tag>(), hand, held) } else { self.shearing_asked(mut con, d, p.entity_id, species, hand, held, worn) }
+            es = self.take_entities(d)
+            mob = lent_again(mut es.list, p.entity_id, was, "a mob used")
+            if answer == MobUse.Gone or mob.living.body.removed or (answer == MobUse.Refused and done.shorn) {
+                while mob.living.shown.len() > shown_before {
+                    _ = mob.living.shown.pop()
+                    _ = mob.living.shown_after.pop()
+                }
+                es.list.give_back_mob(mob)
+                self.put_entities(d, es)
+                // The client has already used what it holds.
+                self.unsheared(mut con, d, p.entity_id, none)
+                return true
+            }
+            self.holding_drops = true
+            if let after = done.tames {
+                mob.tame_answered(if answer == MobUse.Allowed { some((who.most, who.least)) } else { none }, after)
+            } else if mob.asks_shearing and mob.is_sulfur_cube() {
+                mob.sulfur_shear(mut done)
             }
         }
         // What it ate heals it, once plugins have heard of it: cancelled, it's eaten all the same
@@ -154417,7 +154691,7 @@ impl Network {
     // by its UUID, as `getScoreboardName` names it, as its scores are; its type, or one of a
     // tag's; its tags; its turn; its data holding what's given, `NbtPredicate`, as
     // `compareNbt` compares, lists partly, its data as `saveWithoutId` writes it,
-    // `entity_tag_to_compare`. A player's game mode, advancements and level it hasn't.
+    // `entity_matches_nbt`. A player's game mode, advancements and level it hasn't.
     fn entity_selects(mut self, dim: usize, es: LevelEntities, s: Selector, p: Picking, x: f64, y: f64, z: f64, preds: mut Map<String, PreparedSelectorPred>, told: mut List<(usize, String, bool)>) -> bool {
         for (i, t) in s.tests.enumerate() {
             let passes = match t {
@@ -154457,22 +154731,17 @@ impl Network {
                 Test.YRotation(d) => d.admits(p.y_rot),
                 Test.Level(_) => false,
                 Test.Nbt(tag, inverted) => {
-                    var entity_nbt = Tag.Compound(JavaHashMap<String, Tag>())
                     if es.list.place(p.id) != none {
-                        let fields = match tag {
-                            Tag.Compound(wanted) => es.list.saved_fields(p.id, wanted),
-                            _ => none,
-                        }
-                        entity_nbt = fields ?? entity_tag_to_compare(es.list.saved(p.id))
-                    }
-                    if es.list.place(p.id) == none {
+                        entity_matches_nbt(es, p.id, tag) != inverted
+                    } else {
+                        var entity_nbt = Tag.Compound(JavaHashMap<String, Tag>())
                         if let (pid, held) = self.pending_loot {
                             if pid == p.id {
                                 entity_nbt = held.data.copy() ?? Tag.Compound(JavaHashMap<String, Tag>())
                             }
                         }
+                        compare_nbt(tag, some(entity_nbt), true) != inverted
                     }
-                    compare_nbt(tag, some(entity_nbt), true) != inverted
                 },
             }
             if not passes {
@@ -182665,6 +182934,22 @@ fn still_asked(e: LootEntity, asks: Asks) -> Asks {
     return out
 }
 
+// Compare the requested fields directly, without building another compound for each candidate.
+fn entity_matches_nbt(es: LevelEntities, id: i32, tag: Tag) -> bool {
+    if let Tag.Compound(wanted) = tag {
+        // The selector compares a save without the top-level type ID.
+        if wanted.contains("id") { return false }
+        for (key, expected) in wanted {
+            if key == "Pos" { return compare_nbt(tag, some(es.list.saved(id)), true) }
+            let (handled, value) = es.list.saved_field(id, key)
+            if not handled { return compare_nbt(tag, some(es.list.saved(id)), true) }
+            if not compare_nbt(expected, value, true) { return false }
+        }
+        return true
+    }
+    return compare_nbt(tag, some(es.list.saved(id)), true)
+}
+
 // What the condition of `reads` reads of the entity `id` in `es`, where that's little of it: its
 // place and ticks, or some fields of its data; none where it's more, or it isn't here.
 fn little_read(es: LevelEntities, id: i32, reads: WorldAsks, players: List<(i32, LootEntity)>) -> LootEntity? {
@@ -184243,7 +184528,7 @@ fn missed_durability(event: u32) -> EventOutcome? {
 fn missed_player_event(event: u32) -> EventOutcome {
     if event == EVENT_PLAYER_SIGN_COMMAND { return EventOutcome { cancelled: true, skipped: true } }
     if let change = missed_durability(event) { return change }
-    let transfer = event == EVENT_SULFUR_CUBE_SWALLOW or event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PLAYER_TRADE or event == EVENT_PLAYER_STATION_TAKE or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_ANVIL_PREPARE or event == EVENT_GRINDSTONE_PREPARE or event == EVENT_SMITHING_PREPARE or event == EVENT_ENCHANTING_PREPARE or event == EVENT_ENCHANTING_APPLY
+    let transfer = event == EVENT_ENTITY_TAME or event == EVENT_ENTITY_SHEAR or event == EVENT_ENTITY_CONVERT or event == EVENT_SULFUR_CUBE_SWALLOW or event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PLAYER_TRADE or event == EVENT_PLAYER_STATION_TAKE or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_ANVIL_PREPARE or event == EVENT_GRINDSTONE_PREPARE or event == EVENT_SMITHING_PREPARE or event == EVENT_ENCHANTING_PREPARE or event == EVENT_ENCHANTING_APPLY
     return EventOutcome { cancelled: transfer, skipped: transfer }
 }
 
@@ -184257,6 +184542,61 @@ fn may_touch_item(con: Connection, e: ItemEntity) -> bool {
     let target = e.target else return true
     let p = con.profile else return false
     return target == (p.id.most, p.id.least)
+}
+
+// What became of asking plugins about what a player is about to do to a mob: it's let, it's refused, or
+// the handlers left nothing to do it with (CAL-4089).
+enum MobUse {
+    Allowed
+    Refused
+    Gone
+}
+
+// What a player's use of something they hold was worked out from, for after handlers ran.
+struct HeldUse {
+    player: u64
+    serial: i64
+    dim: usize
+    here: (f64, f64, f64)
+    teleport: i32
+    mode: GameType
+    menu: (u64, i32)
+    selected: i32
+    hand: i32
+    epoch: u64
+}
+
+impl HeldUse {
+    fn of(con: mut Connection, hand: i32) -> HeldUse {
+        let selected = con.player.selected
+        let epoch = if hand == 0 { con.player.inventory.watch_hand(selected) } else { 0u64 }
+        return HeldUse {
+            player: plugin_player(con), serial: con.player.serial, dim: con.player.dim, here: (con.player.x, con.player.y, con.player.z),
+            teleport: con.player.teleport_id, mode: con.player.mode, menu: menu_identity(con), selected: selected, hand: hand, epoch: epoch,
+        }
+    }
+
+    // Whether the player of `con` is still there as they were, with `held` in that hand.
+    fn stands(self, con: Connection, held: Tag?) -> bool {
+        if con.gone or con.closing or con.player.awaiting or not in_world(con) or not player_alive(con) { return false }
+        if plugin_player(con) != self.player or con.player.serial != self.serial or con.player.dim != self.dim or con.player.teleport_id != self.teleport or con.player.mode != self.mode { return false }
+        if self.here != (con.player.x, con.player.y, con.player.z) or con.player.selected != self.selected or menu_identity(con) != self.menu { return false }
+        return not (self.hand == 0 and con.player.inventory.hand_epoch != self.epoch) and held_marked(con, self.hand) == held and owns_hand(con, self.hand)
+    }
+}
+
+fn shear_fields(tool: Tag?, worn: Tag?) -> JavaHashMap<String, Tag> {
+    var fields = JavaHashMap<String, Tag>()
+    if let t = tool { fields.insert(String("tool"), bundle_unmarked(t).0) }
+    if let w = worn { fields.insert(String("equipment"), bundle_unmarked(w).0) }
+    return fields
+}
+
+// What shears take out of the slot of a copper golem's antenna or a sulfur cube's body, none for what
+// grows on a mob.
+fn held_to_shear(m: Mob) -> Tag? {
+    if m.species == COPPER_GOLEM { return m.living.equipment[7].copy() }
+    return if m.is_sulfur_cube() { m.living.equipment[BODY_SLOT].copy() } else { none }
 }
 
 // What a click needs of the player: infinite materials, creative mode and the slot they hold.
@@ -187834,15 +188174,6 @@ impl Tracked {
             self.nonzero += 1
         }
     }
-}
-
-// `NbtPredicate.getEntityTagToCompare` of an entity that isn't a player, saved as `saved` with its
-// ID (CAL-165): as `saveWithoutId` writes it, without its `id`.
-fn entity_tag_to_compare(saved: own Tag) -> Tag {
-    let Tag.Compound(m) = saved else return saved
-    var t = m.copy()
-    _ = t.remove("id")
-    return Tag.Compound(t)
 }
 
 // An exception that isn't a `CommandSyntaxException` thrown with `message` inside a command, which
@@ -193633,6 +193964,50 @@ fn live_conversion_checks_all_zombification_kinds_and_both_immunity_slots() {
 }
 
 @test
+fn fast_mob_fields_match_the_full_save() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    var rows = server.take_entities(0)
+    for kind in [VILLAGER, ZOMBIE_VILLAGER, PIGLIN, ZOGLIN, TADPOLE, PARROT, HUSK, BEE, ALLAY, SULFUR_CUBE] {
+        let id = 1000 + kind
+        var m = Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), kind, 0, id, 73, 8.5, 64.0, 8.5)
+        m.persistence_required = true
+        m.living.death_time = 3
+        m.age = -15
+        m.forced_age = 42
+        if kind == HUSK { m.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true) }
+        rows.list.add_mob(m)
+        let Tag.Compound(full) = rows.list.saved(id) else panic("missing mob save")
+        for key in ["Health", "DeathTime", "NoAI", "CanPickUpLoot", "PersistenceRequired", "IsBaby", "VillagerData", "Inventory", "Age", "ForcedAge"] {
+            let (handled, value) = rows.list.saved_field(id, String(key))
+            if handled {
+                let saved = if let v = full.find(key) { some(v.copy()) } else { none }
+                assert(value == saved, "field {key} on {kind}")
+            } else {
+                assert(key == "Inventory", "unexpected fallback {key} on {kind}")
+            }
+        }
+        var wanted = JavaHashMap<String, Tag>()
+        wanted.insert(String("PersistenceRequired"), Tag.Byte(1i8))
+        wanted.insert(String("DeathTime"), Tag.Short(3i16))
+        if kind == HUSK { wanted.insert(String("NoAI"), Tag.Byte(1i8)) }
+        assert(rows.list.saved_fields(id, wanted) != none)
+        assert(entity_matches_nbt(rows, id, Tag.Compound(wanted.copy())))
+        wanted.insert(String("unhandled"), Tag.Int(1))
+        assert(not entity_matches_nbt(rows, id, Tag.Compound(wanted.copy())))
+        assert(rows.list.saved_fields(id, wanted) == none)
+        var all = full.copy()
+        assert(not entity_matches_nbt(rows, id, Tag.Compound(all.copy())))
+        _ = all.remove("id")
+        assert(entity_matches_nbt(rows, id, Tag.Compound(all)))
+    }
+    assert(rows.list.saved_field(-1, String("Age")) == (false, none))
+    server.put_entities(0, rows)
+}
+
+@test
 fn live_mob_timers_preserve_random_state_and_saved_fields() {
     let net = Net.new()!
     let (network, _) = ticking_server(net)
@@ -196320,6 +196695,9 @@ fn pickup_requires_a_deliverable_event() {
     assert(server.client_player_event(mut c, EVENT_CRAFT_ITEM, JavaHashMap<String, Tag>()).cancelled)
     assert(server.client_player_event(mut c, EVENT_PLAYER_TRADE, JavaHashMap<String, Tag>()).cancelled)
     assert(server.client_player_event(mut c, EVENT_PLAYER_STATION_TAKE, JavaHashMap<String, Tag>()).cancelled)
+    assert(server.client_player_event(mut c, EVENT_ENTITY_TAME, JavaHashMap<String, Tag>()).cancelled)
+    assert(server.client_player_event(mut c, EVENT_ENTITY_SHEAR, JavaHashMap<String, Tag>()).cancelled)
+    assert(server.client_player_event(mut c, EVENT_ENTITY_CONVERT, JavaHashMap<String, Tag>()).cancelled)
     assert(not server.client_player_event(mut c, EVENT_ITEM_CONSUMED, JavaHashMap<String, Tag>()).cancelled)
 }
 

@@ -1333,6 +1333,21 @@ Wie sich ein Blockzustand an einer Position verhalten würde, als Bits von `bloc
 | `survives` | 1 | Er kann dort bestehen, so wie eine Fackel auf Stein. Ob dort etwas anderes im Weg ist, zählt nicht. |
 | `suffocates` | 2 | Wer mit dem Kopf darin steckt, erstickt. Eine Shulkerkiste muss dafür geschlossen sein. |
 
+### ConversionCause
+
+Warum sich eine Kreatur in `entity_convert` in eine andere verwandelt. Spätere Versionen können weitere Gründe ergänzen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `drowning` | 0 | Ein Zombie, Wüstenzombie oder `frostbite` war zu lange unter Wasser. |
+| `freezing` | 1 | Ein Skelett, Zombie, Wüstenzombie oder Ertrunkener war zu lange in Pulverschnee. |
+| `curing` | 2 | Die Heilung eines Zombiedorfbewohners ist abgeschlossen. |
+| `infection` | 3 | Ein Zombie hat einen Dorfbewohner getötet. |
+| `lightning` | 4 | Ein Blitz hat ein Schwein oder einen Dorfbewohner getroffen. |
+| `zombification` | 5 | Ein Piglin, Piglin-Barbar oder Hoglin war zu lange außerhalb des Nethers. |
+| `growth` | 6 | Eine Kaulquappe ist ausgewachsen. |
+| `shearing` | 7 | Eine Mooshroom wurde geschoren. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.
