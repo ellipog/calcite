@@ -30,7 +30,7 @@ import plugin.boards.{Boards}
 import plugin.noted.{Mark, Noted}
 import plugin.players_own.{PlayersOwn}
 import plugin.paper_worlds.{uuid_in, values_beside}
-import plugin.abi_v1.{Uuid as PluginUuid}
+import plugin.abi_v1.{Location, PERMISSION_DEFAULT_OP_LEVEL_4, Uuid as PluginUuid}
 import std.fs.{is_file, list, metadata, read_part}
 import std.nbt.{Tag as KeptTag, decode_any}
 import plugin.commands.{ArgumentParsers, CommandRegistry, Registered, VanillaParsers}
@@ -1048,8 +1048,19 @@ pub struct Aside {
     dialog: Tag? = none
 }
 
+/// The destination being checked during one placement event. The player has no session yet.
+pub struct ArrivingPlayer {
+    pub player: u64
+    pub id: Uuid
+    pub level: i32
+    pub mode: u32
+    pub location: Location
+    pub dimension: String
+}
+
 /// The services, behind `HostV1`.
 pub struct ServiceHost {
+    pub arriving: ArrivingPlayer? = none
     pub store: Store
     pub permissions: Permissions
     pub commands: CommandRegistry
@@ -1519,7 +1530,7 @@ impl ServiceHost {
     // Has the log say once that a plugin gives players commands in vain.
     fn note_in_vain(mut self, plugin: String, player: u64, nodes: Map<String, bool>) {
         if self.told_in_vain.contains(plugin) { return }
-        let vain = self.permissions.in_vain(plugin, nodes, self.world.op_level(player))
+        let vain = self.permissions.in_vain(plugin, nodes, self.permission_level(player))
         if not vain.is_empty() {
             self.told_in_vain.insert(plugin.copy())
             self.in_vain.push((plugin.copy(), vain))
@@ -2082,8 +2093,9 @@ impl ServiceHost {
     // Release the services before entering another guest. It gets a separate invocation
     // and can read its own config and data without aliasing the caller's borrow.
     pub fn permission_query(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> Uuid ! i32 {
-        if not player.is(HANDLE_PLAYER) { fail STATUS_BAD_HANDLE }
-        let id = self.world.player_uuid(player.raw) else fail STATUS_STALE_HANDLE
+        let id = try self.permission_subject(player)
+        // A redirect can change the world before admission in the same tick.
+        if self.is_arriving(player.raw) { return id }
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
         if not self.caches.contains(key) { self.caches.insert(key, RegionCache.new()) }
         self.caches[key].begin(u64.wrap(self.elapsed))
@@ -2094,8 +2106,9 @@ impl ServiceHost {
     }
 
     pub fn permission_vote(mut self, ctx: CtxToken, player: AbiHandle, node: String, answer: Answer) -> i32 {
+        if self.is_arriving(player.raw) { return self.permission_vote_default(player, node, PERMISSION_DEFAULT_OP_LEVEL_4, answer) }
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
-        let level = self.world.op_level(player.raw)
+        let level = self.permission_level(player.raw)
         return if self.permissions.decide(mut self.caches[key], player.raw, level, node, answer) { 1 } else { 0 }
     }
 
@@ -2138,11 +2151,38 @@ impl ServiceHost {
         return if has { 1 } else { 0 }
     }
 
+    pub fn is_arriving(self, player: u64) -> bool {
+        return if let a = self.arriving { a.player == player } else { false }
+    }
+
+    /// Only the voting provider may read its records by this handle. A refusal never
+    /// starts a session or holds a new file open until the player next connects.
+    pub fn arriving_record(mut self, ctx: CtxToken, lifetime: u32, name: String, out: mut List<u8>) -> i32 {
+        if lifetime == LIFETIME_SESSION {
+            out = []
+            return 0
+        }
+        let plugin = self.plugin_of(ctx)
+        let owner = Owner.Player(self.arriving!.id)
+        let held = self.store.knows_file(owner.file(plugin))
+        let loaded = self.reach_file(plugin, owner)
+        if loaded { out = self.store.read(self.files, plugin, owner, lifetime, name) }
+        if not held { self.store.unload(plugin, owner) }
+        return if loaded { i32.wrap(u64(out.len())) } else { STATUS_IO_ERROR }
+    }
+
     /// The UUID of the player `player` names, for a permission provider to be asked about.
     pub fn permission_subject(self, player: AbiHandle, for_paper: bool = false) -> Uuid ! i32 {
         if not player.is(HANDLE_PLAYER) { fail STATUS_BAD_HANDLE }
         let (id, _) = self.asked_about(player.raw, for_paper) else fail STATUS_STALE_HANDLE
         return id
+    }
+
+    fn permission_level(self, player: u64) -> i32 {
+        if let a = self.arriving {
+            if a.player == player { return a.level }
+        }
+        return self.world.op_level(player)
     }
 
     /// Has the services know that the plugin `id` is made for Paper, or that it isn't.
@@ -2153,6 +2193,9 @@ impl ServiceHost {
     // Who the player `handle` names is, with their operator level, for a question about rights or persistent data. Whoever is leaving is
     // found only for a plugin made for Paper.
     fn asked_about(self, handle: u64, for_paper: bool) -> (Uuid, i32)? {
+        if let a = self.arriving {
+            if a.player == handle { return some((a.id, a.level)) }
+        }
         if let id = self.world.player_uuid(handle) { return some((id, self.world.op_level(handle))) }
         return if for_paper { self.world.leaver(handle) } else { none }
     }
@@ -3832,7 +3875,7 @@ impl HostV1 for ServiceHost {
         if not player.is(HANDLE_PLAYER) {
             return STATUS_BAD_HANDLE
         }
-        let is_here = self.world.player_uuid(player.raw) != none
+        let is_here = self.is_arriving(player.raw) or self.world.player_uuid(player.raw) != none
         let (id, level) = self.asked_about(player.raw, not is_here and self.asks_for_paper(ctx)) else return STATUS_STALE_HANDLE
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
         if not self.caches.contains(key) {

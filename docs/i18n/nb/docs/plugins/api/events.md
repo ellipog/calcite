@@ -169,6 +169,7 @@ En spiller respawner.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren respawner i. |
 | `at` | `vec3` | ja | Hvor spilleren respawner. |
+| `reason` | `str` | nei | Opprinnelig årsak (`bed`, `anchor`, `forced`, `default`, `end`). |
 | `yaw` | `f32` | ja | Hvilken vei de kommer til å se. Siden 1.900. |
 | `pitch` | `f32` | ja | Hvor langt opp eller ned. Siden 1.900. |
 | `kind` | `str` | nei | Hva de kommer tilbake ved: `bed`, `anchor`, `forced` for et sted en kommando eller en plugin ga dem, eller `world`. Siden 1.900. |
@@ -2304,6 +2305,42 @@ En blokk skal dannes av seg selv: brostein, obsidian, basalt eller stein der lav
 | `pos` | `block_pos` | nei | Blokken. |
 | `state` | `u32` | nei | Kjøretids-ID-en til blokktilstanden den har nå. |
 | `result` | `u32` | ja | Kjøretids-ID-en til blokktilstanden den får. Den kan endres til en hvilken som helst blokk unntatt en væske og, når `state` er et betongpulver, et betongpulver. |
+
+## player_initial_spawn
+
+Før serveren laster inn området der spilleren skal starte. Velg verden og posisjon sammen. Serveren kontrollerer ikke fotfestet. Avbrudd kobler spilleren fra. Gjelder ikke ved varm omstart eller gjenoppstandelse.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren er ennå ikke tilkoblet. Bare for rettighetssjekk. |
+| `uuid` | `str` | nei | UUID med små bokstaver og bindestreker. |
+| `name` | `str` | nei | Profilnavn. |
+| `first_join` | `bool` | nei | Ingen lagrede data eller tidligere besøk. |
+| `world` | [`handle:world`](README.md#handles) | ja | Innlastet målverden. |
+| `at` | `vec3` | ja | Målposisjon. |
+| `reason` | `text` | ja | Melding ved avbrudd. |
+
+## player_admission
+
+Etter konfigurasjon, rett før spilleren blir med. Målet ligger fast. Avbryt for å nekte adgang.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren er ennå ikke tilkoblet. Bare for rettighetssjekk. |
+| `uuid` | `str` | nei | UUID med små bokstaver og bindestreker. |
+| `name` | `str` | nei | Profilnavn. |
+| `first_join` | `bool` | nei | Ingen lagrede data eller tidligere besøk. |
+| `world` | [`handle:world`](README.md#handles) | nei | Innlastet målverden. |
+| `at` | `vec3` | nei | Målposisjon. |
+| `reason` | `text` | ja | Melding ved avbrudd. |
 
 ## entity_change_block
 

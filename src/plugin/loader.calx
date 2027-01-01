@@ -61,8 +61,8 @@ import plugin.abi_v1.{VIRTUAL_KIND_WORLD_BORDER}
 import protocol.play.{ClientboundInitializeBorder}
 import plugin.virtual.{Spec, VirtualOp, read_spec}
 import plugin.abi_v1.{STATUS_PENDING}
-import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_MOB_MOVE, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, EVENT_VEHICLE_TICK}
-import plugin.service_host.{Broadcast, Departures, GivenLine, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot}
+import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_MOB_MOVE, EVENT_PLAYER_ADMISSION, EVENT_PLAYER_INITIAL_SPAWN, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE, EVENT_VEHICLE_TICK}
+import plugin.service_host.{ArrivingPlayer, Broadcast, Departures, GivenLine, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot}
 import plugin.abi_v1.{EVENT_PLAYER_CHANGE_SERVER, EVENT_PLUGIN_BROADCAST}
 import plugin.services.{Delivery, Finder, Firing, Follows, MAX_BEHIND, MAX_BEHIND_BYTES, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
@@ -2555,6 +2555,25 @@ impl ProviderFrame {
                 if handle == info.world { subject.dimension = name.copy() }
             }
         }
+        let input = permission_input(player, node)
+        var services = unsafe { services_at(b.services) }
+        if let a = services.value.arriving {
+            if a.player == player {
+                subject.mode = a.mode
+                subject.location = a.location
+                subject.dimension = a.dimension.copy()
+            }
+        }
+        let token = services.value.begin(p.manifest.id, SCOPE_REGION, some(b.region), false, input, some(b.region_player))
+        unsafe { _ = services.into_ptr() }
+        // Join and placement listeners still run late in the tick. Their provider
+        // needs the same opportunity to answer, within its own tick budget.
+        let joining = if let call = b.event {
+            match call.event {
+                EVENT_PLAYER_INITIAL_SPAWN | EVENT_PLAYER_ADMISSION | EVENT_PLAYER_JOIN | EVENT_HOT_RESTART_ADOPT => true,
+                _ => false,
+            }
+        } else { false }
         b.subject = some(subject)
         b.whole = false
         b.event = none
@@ -2562,15 +2581,13 @@ impl ProviderFrame {
         b.bag_owner = none
         b.menu_serial = 0
         b.plugin = b.permissions!
-        let input = permission_input(player, node)
-        var services = unsafe { services_at(b.services) }
-        let token = services.value.begin(p.manifest.id, SCOPE_REGION, some(b.region), false, input, some(b.region_player))
-        unsafe { _ = services.into_ptr() }
         b.service_ctx = token.raw
         let claim = AbiHandle.make(HANDLE_PROVIDER, b.plugin, 1)
         var runtimes = List<dyn Runtime>()
         let taped = call_begin(b.clocks, mut p.guard)
+        let cutoff = if joining { p.guard.swap_tick_cutoff(0) } else { 0u64 }
         let out = invoke(mut p, mut runtimes, b, "permissions.check", SLOT_PERMISSIONS, Entry.Call, SCOPE_REGION, false, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input)
+        if joining { _ = p.guard.swap_tick_cutoff(cutoff) }
         call_end(b.clocks, taped, p.guard)
         var resumed = unsafe { services_at(b.services) }
         let success = out.fault == none and out.status != none and out.code() >= 0
@@ -5274,7 +5291,7 @@ fn paid_travel(change: PlayerChange) -> bool {
 // answers. Any other event may come in a player's or an entity's turn, as may one added later.
 fn seal_safe_event(event: u32) -> bool {
     return match event {
-        EVENT_STATUS_PING | EVENT_PRE_AUTH | EVENT_CONFIGURATION_START | EVENT_LOGIN_PROFILE | EVENT_PLAYER_LOGIN | EVENT_PLAYER_ENTERING | EVENT_RESOURCE_PACK_STATUS => true,
+        EVENT_STATUS_PING | EVENT_PRE_AUTH | EVENT_CONFIGURATION_START | EVENT_LOGIN_PROFILE | EVENT_PLAYER_LOGIN | EVENT_PLAYER_ENTERING | EVENT_PLAYER_INITIAL_SPAWN | EVENT_PLAYER_ADMISSION | EVENT_RESOURCE_PACK_STATUS => true,
         EVENT_PLAYER_JOIN | EVENT_PLAYER_QUIT | EVENT_HOT_RESTART_ADOPT | EVENT_PLAYER_RESPAWN => true,
         EVENT_PLAYER_MOVE | EVENT_PLAYER_MOVE_BLOCK | EVENT_PLAYER_CLIENT_TICK_END | EVENT_PLAYER_CHAT | EVENT_COMMAND_PREPROCESS | EVENT_TAB_COMPLETE => true,
         EVENT_PLAYER_INTERACT_BLOCK | EVENT_PLAYER_ATTACK_BLOCK | EVENT_PLAYER_INTERACT_ENTITY | EVENT_VIRTUAL_INTERACT | EVENT_PLAYER_SWING | EVENT_PLAYER_SIGN_COMMAND | EVENT_PLAYER_SLOT_CHANGE => true,
@@ -8177,7 +8194,16 @@ impl PluginHost {
                 self.terrain_requests.extend(out.effects.value.terrain_requests)
                 self.terrain_held_cache = none
             }
-            for (number, targets) in out.effects.value.terrain_batches {
+            for (number, targets, renew) in out.effects.value.terrain_batches {
+                // Cold requests still expire on schedule. If the operator lowered
+                // the limit, let the old tickets drain before allowing renewals.
+                if renew and self.terrain_tickets.len() <= self.settings.terrain_ticket_limit {
+                    for ticket in mut self.terrain_tickets {
+                        if ticket.ready and targets.contains(ticket.request) {
+                            ticket.left = self.settings.terrain_ready_ticks
+                        }
+                    }
+                }
                 self.terrain_receipts.add(i, self.plugins[i].reload_epoch, number, targets)
             }
         }
@@ -8340,6 +8366,10 @@ impl PluginHost {
 
     pub fn know_facts(mut self, facts: own ServerFacts) {
         if let s = mut self.services { s.value.facts = some(Shared(facts)) }
+    }
+
+    pub fn arriving_permissions(mut self, subject: own ArrivingPlayer?) {
+        if let s = mut self.services { s.value.arriving = subject }
     }
 
     /// Whether the player `id` is known to have been here before.
@@ -9748,8 +9778,8 @@ impl PluginHost {
                         call.item_planned = outcome.item_plan != none
                     }
                 }
-                // A sign's command or a disc swap only goes on if everyone who was asked answered.
-                let answer_needed = (playlist or event == EVENT_PLAYER_SIGN_COMMAND or event == EVENT_SULFUR_CUBE_SWALLOW) and not observe and self.calls_run(plugin)
+                // A sign's command, a disc swap or a joining gate only goes on if everyone who was asked answered.
+                let answer_needed = (playlist or event == EVENT_PLAYER_SIGN_COMMAND or event == EVENT_SULFUR_CUBE_SWALLOW or event == EVENT_PLAYER_INITIAL_SPAWN or event == EVENT_PLAYER_ADMISSION) and not observe and self.calls_run(plugin)
                 let turns_bare = (event == EVENT_PLAYER_DEATH or self.is_dying) and self.bare_player == 0 and not self.plugins[plugin].manifest.follows_paper
                 if turns_bare { self.turn_bare(true) }
                 let is_thrown = event == EVENT_ITEM_DROP and self.thrown != none
@@ -9805,7 +9835,7 @@ impl PluginHost {
                         outcome.item_plan = some((plugin, Box(plan.copy())))
                     }
                 }
-                if unjudged and (mining_check(event) or reserved or playlist or event == EVENT_PLAYER_SIGN_COMMAND or event == EVENT_SULFUR_CUBE_SWALLOW) { outcome.cancelled = true }
+                if unjudged and (mining_check(event) or reserved or playlist or event == EVENT_PLAYER_SIGN_COMMAND or event == EVENT_SULFUR_CUBE_SWALLOW or event == EVENT_PLAYER_INITIAL_SPAWN or event == EVENT_PLAYER_ADMISSION) { outcome.cancelled = true }
                 if not out.effects.value.container_slots.is_empty() and out.fault == none and out.code() >= 0 {
                     var shown = contents!.value.copy()
                     for (slot, stack) in out.effects.value.container_slots {
@@ -13696,8 +13726,8 @@ impl PluginHost {
     /// since that it wasn't put in place.
     pub fn refuse_reloads(mut self) {
         var readied = self.take_readied() else return
-        while not readied.is_empty() {
-            let r = readied.remove(0)
+        readied.reverse()
+        while let r = readied.pop() {
             var from = String()
             if let i = self.find(r.id.copy()) {
                 from = "{self.plugins[i].manifest.version}"
@@ -14735,6 +14765,23 @@ fn unload_for_reload_defers_biome_remap_clear() {
     assert(host.plugin_generation(String("mail")) == some(0))
     host.unload_for_reload(0)
     assert(host.biome_remap_clears.is_empty(), "unload_for_reload must not queue biome_remap_clears before replacement succeeds")
+}
+
+@test
+fn refused_reloads_report_each_version_once_in_order() {
+    let rx = Receiver<u64>()
+    var host = mail_host("reload-refusal", rx.sender())
+    _ = host.take_notices()
+    let version = "{host.plugins[0].manifest.version}"
+    host.reloads.arrived = some([Readied { id: "missing" }, host.plugins[0].ready_again(), Readied { id: "failed", problem: some(Problem.ReloadRegistries) }])
+    host.refuse_reloads()
+    assert(host.take_notices() == [
+        Notice.NotReloaded(String("missing"), String(), Problem.ReloadBusy),
+        Notice.NotReloaded(String("mail"), version, Problem.ReloadBusy),
+        Notice.NotReloaded(String("failed"), String(), Problem.ReloadBusy),
+    ])
+    host.refuse_reloads()
+    assert(not host.has_notices())
 }
 
 @test

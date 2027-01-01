@@ -169,6 +169,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `world` | [`handle:world`](README.md#handles) | 是 | 玩家重生的世界。 |
 | `at` | `vec3` | 是 | 玩家的重生位置。 |
+| `reason` | `str` | 否 | 最初的原因 (`bed`, `anchor`, `forced`, `default`, `end`). |
 | `yaw` | `f32` | 是 | 玩家将面朝的方向。自 1.900 起。 |
 | `pitch` | `f32` | 是 | 抬头或低头的角度。自 1.900 起。 |
 | `kind` | `str` | 否 | 在何处重生：`bed`、`anchor`、由命令或插件指定位置的 `forced`，或 `world`。自 1.900 起。 |
@@ -2304,6 +2305,42 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `pos` | `block_pos` | 否 | 方块。 |
 | `state` | `u32` | 否 | 当前的运行时方块状态 ID。 |
 | `result` | `u32` | 是 | 将变成的运行时方块状态 ID。可以改为任何方块，但液体除外；当 `state` 是混凝土粉末时，混凝土粉末也除外。 |
+
+## player_initial_spawn
+
+在加载玩家加入时的目标区块之前触发。请同时修改世界和位置，选择安全的落脚点。服务器不会检查脚下是否安全。取消将断开连接。热重启接管和重生时不会触发。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 尚未上线的玩家，仅用于权限检查。 |
+| `uuid` | `str` | 否 | 带连字符的小写 UUID。 |
+| `name` | `str` | 否 | 档案名称。 |
+| `first_join` | `bool` | 否 | 没有玩家存档且没有访问记录。 |
+| `world` | [`handle:world`](README.md#handles) | 是 | 已加载的目标世界。 |
+| `at` | `vec3` | 是 | 目标位置。 |
+| `reason` | `text` | 是 | 取消时的断开连接消息。 |
+
+## player_admission
+
+客户端配置完成后、加入前触发。目的地已确定，取消即可拒绝加入。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 尚未上线的玩家，仅用于权限检查。 |
+| `uuid` | `str` | 否 | 带连字符的小写 UUID。 |
+| `name` | `str` | 否 | 档案名称。 |
+| `first_join` | `bool` | 否 | 没有玩家存档且没有访问记录。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 已加载的目标世界。 |
+| `at` | `vec3` | 否 | 目标位置。 |
+| `reason` | `text` | 是 | 取消时的断开连接消息。 |
 
 ## entity_change_block
 

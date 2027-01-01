@@ -65,12 +65,17 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | 键 | 内容 |
 | --- | --- |
 | `dimension_type` | 维度类型的 ID，例如 `minecraft:overworld` 或[插件自己的类型](registries.md#biomes-and-dimension-types)。 |
-| `generator` | 噪声设置的 ID，例如 `minecraft:overworld`。 |
+| `generator` | 噪声设置的 ID（例如 `minecraft:overworld`）或 `minecraft:flat`。 |
 | `seed` | 一个 long。 |
 | `like` | 自 API 1.11 起，可代替上面三项。一个已加载世界的名称。新世界会按它的方式生成，但不会把种子告诉插件。 |
+| `flat` | `minecraft:flat` 必填，例如 `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | 噪声生成时可选的固定生物群系，例如 `minecraft:desert`。 |
+| `structures` | 可选。`0b` 禁用结构生成，`1b` 启用结构生成。 |
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
 | `seamless` | 可选。设为字节 1 时，只要两个世界的维度类型相同，玩家进出就不会出现加载画面：客户端不会得知这是另一个世界，只会收到不同的区块和实体。它不会随世界保存，因此每次都要给出。尚不支持它的服务器会忽略它，玩家会看到加载画面。 |
+
+使用 `like` 时请省略 `flat`、`biome` 和 `structures`。否则，每次打开世界时请使用相同的值。
 
 `world_open` 适合需要在同一次调用中使用世界的代码，例如由 Java 转换来的插件，期间会占住当前刻。它不接受 `storage` 和 `source`；已保存的世界保留原来的设置，不受给出的设置影响。这些设置保存在该世界的 `data/minecraft/world_gen_settings.dat` 中，因此插件在世界关闭期间对它的修改会生效。它还支持另外八个键。当 `generator` 为 `minecraft:flat` 时，复合标签 `flat` 的内容与 `server.properties` 中的 `generator_settings` 相同；`minecraft:debug` 会生成包含所有方块状态的世界。`biome` 是使用噪声设置的世界中唯一生物群系的 ID。复合标签 `stem` 包含世界的 `type` 和 `generator`，格式与数据包中的维度相同，用来代替 `dimension_type`、`generator` 和 `flat`。`structures` 是一个字节，为 0 时世界中没有结构。`temporary` 是一个字节，为 1 时世界会在关闭时删除，若服务器崩溃则在下次启动时删除，并且 `world_load` 和 `world_unload` 都不会通知它。`made` 和 `without` 用于由插件[自己生成地形](worldgen.md#in-the-running-plugin)的世界。复合标签 `rules` 用值为 1 或 0 的字节给出 `pvp`、`spawn_mobs` 或两者，新世界会单独拥有这些值。已存在的世界或从旧世界复制来的世界保留原有的值。`older` 是插件在 26.1 之前的 Bukkit 服务器上创建的世界的名称，其文件夹位于服务器世界旁边。如果 `name` 还没有文件夹，服务器会先复制该文件夹，并且绝不修改它。这需要 `whole_world`。新世界的出生点与原版为新世界选择的位置相同，除非插件自己生成其中的部分地形；`world_look` 用 `spawn` 给出它。
 
@@ -296,7 +301,7 @@ pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
 }
 ```
 
-保存返回的正数请求编号。区块票与 `terrain_request` 共用额度。对于新票，服务器最多检查地形 101 次。世界暂停时，连续检查可能具有相同的刻数。再次请求同一区块时，只能使用原有票的剩余时间。等待投递结果的批次每个插件最多 8 个，整个服务器最多 256 个。世界正在打开时返回 `pending`，打开失败时返回 `io_error`。区块票上限由整个服务器共用，一个插件就可能用完。每次请求少量区块，返回 `budget_exceeded` 后稍后再试。已就绪的区块会保持加载，直到结果送达，之后通常再保留 20 个游戏刻。如果插件在此之前重新加载，就不会收到结果，需要重新请求。
+保存返回的正数请求编号。区块票与 `terrain_request` 共用额度。对于新票，服务器最多检查地形 101 次。世界暂停时，连续检查可能具有相同的刻数。默认情况下，重复请求使用原有票的剩余时间。向 `request` 或 `request_area` 传入 `renew: true`，可为已就绪的区块重新计算 `plugin-terrain-ready-ticks`。加载期限不变。票数超过上限时暂停续期。旧版服务器会对此选项返回 `bad_argument`。等待投递结果的批次每个插件最多 8 个，整个服务器最多 256 个。世界正在打开时返回 `pending`，打开失败时返回 `io_error`。区块票上限由整个服务器共用，一个插件就可能用完。每次请求少量区块，返回 `budget_exceeded` 后稍后再试。已就绪的区块会保持加载，直到结果送达，之后通常再保留 20 个游戏刻。如果插件在此之前重新加载，就不会收到结果，需要重新请求。
 
 未订阅、加载或关闭期间，以及在实时调用、提供者调用、服务调用或补全建议调用中请求时，都会返回 `wrong_phase`。如果命令报告失败，即使请求已经返回编号，服务器也会丢弃整批请求。
 

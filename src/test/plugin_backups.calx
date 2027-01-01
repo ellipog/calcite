@@ -17,15 +17,17 @@ import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, r
 const CAPABILITIES: str = "\"commands\", \"dynamic_worlds\", \"persistence\", \"world_write\""
 
 const KEEPER: str = #"
-import calcite.{AbiError, BlockPos, GlobalCtx, WORLD_OPEN_STATE_READY, World}
+import calcite.{AbiError, BlockPos, GlobalCtx, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_READY, World}
 import calcite.attrs.{Owner, command, plugin, session}
 import calcite.kit.{Text, to_bytes}
 import calcite.world_tools.{copy_area, open_template_area, queue_rows, read_edit, world_templates}
-import std.nbt.{Tag}
+import std.nbt.{Tag, parse_snbt}
 
 @plugin(id: "keeper", api: "1.186")
 pub struct Keeper {
     opening: Opening
+    terrain: Terrain
+    close: Close
     backups: Backups
     fetch: Fetch
     refused: Refused
@@ -40,6 +42,24 @@ pub struct Keeper {
 @session(per: Owner.Global)
 pub struct Opening {
     pub world: u64 = 0
+}
+
+@command("terrain")
+pub fn terrain(ctx: GlobalCtx, height: i32, structures: bool) -> Text ! Text {
+    let flag = if structures { 1 } else { 0 }
+    let recipe = "\{dimension_type:'minecraft:overworld',generator:'minecraft:flat',seed:42L,structures:{flag}b,flat:\{biome:'minecraft:desert',layers:[\{block:'minecraft:gold_block',height:{height}\}]\}\}"
+    let noise = "\{dimension_type:'minecraft:overworld',generator:'minecraft:overworld',biome:'minecraft:desert',seed:42L,structures:0b\}"
+    let name = if height == 0 { String("keeper:fixed") } else { String("keeper:flat") }
+    let w = try ctx.world_create(name, to_bytes(parse_snbt(if height == 0 { String(noise) } else { recipe })!))
+    try (Opening { world: w.raw }).put(ctx)
+    return Text.plain("opening.")
+}
+
+@command("closeflat")
+pub fn close(ctx: GlobalCtx) -> Text {
+    let ok(w) = ctx.world_by_name("keeper:flat") else return Text.plain("gone.")
+    if let err(e) = ctx.world_unload(w, true) { return Text.plain(String(e.name())) }
+    return Text.plain("closed.")
 }
 
 fn listed(ctx: GlobalCtx) -> String ! AbiError {
@@ -78,7 +98,9 @@ pub fn refused(ctx: GlobalCtx) -> Text {
 
 fn state(ctx: GlobalCtx) -> String ! AbiError {
     let w = World { raw: (try Opening.of(ctx)).world }
-    return if try ctx.world_open_state(w) == WORLD_OPEN_STATE_READY { "ready." } else { "waiting." }
+    let status = try ctx.world_open_state(w)
+    if status == WORLD_OPEN_STATE_FAILED { return "failed." }
+    return if status == WORLD_OPEN_STATE_READY { "ready." } else { "waiting." }
 }
 
 @command("isready")
@@ -112,7 +134,7 @@ fn progress(ctx: GlobalCtx, copy: bool, number: i64) -> String ! AbiError {
 pub fn how(ctx: GlobalCtx, copy: bool, number: i32) -> Text { return Text.plain(match progress(ctx, copy, i64(number)) { ok(s) => s, err(e) => "failed {e.name()}." }) }
 
 fn dropped(ctx: GlobalCtx) -> String ! AbiError {
-    try ctx.world_delete(try ctx.world_by_name(String("keeper:restore")))
+    try ctx.world_delete(World { raw: (try Opening.of(ctx)).world })
     return "deleted."
 }
 
@@ -171,6 +193,25 @@ fn live(dir: String, wasm: bool) {
     make_dir_all(templates.copy())!
     rig.server.set_world_templates(templates.copy())
     _ = says(mut rig, "backups", "backups .")
+    _ = says(mut rig, "terrain 0 false", "opening.")
+    _ = until(mut rig, "isready", "ready.")
+    rig.console("execute in keeper:fixed run forceload add 0 0")
+    _ = until(mut rig, "execute in keeper:fixed if loaded 0 64 0", "passed")
+    holds(mut rig, "execute in keeper:fixed if biome 0 64 0 minecraft:desert")
+
+    _ = says(mut rig, "terrain 3 false", "opening.")
+    _ = until(mut rig, "isready", "ready.")
+    rig.console("execute in keeper:flat run forceload add 0 0")
+    _ = until(mut rig, "execute in keeper:flat if loaded 0 -62 0", "passed")
+    holds(mut rig, "execute in keeper:flat if block 0 -62 0 gold_block if block 0 -61 0 air if biome 0 -62 0 minecraft:desert")
+    rig.console("execute in keeper:flat run forceload remove 0 0")
+    _ = until(mut rig, "closeflat", "gone.")
+    _ = says(mut rig, "terrain 4 false", "opening.")
+    _ = until(mut rig, "isready", "failed.")
+    _ = says(mut rig, "terrain 3 true", "opening.")
+    _ = until(mut rig, "isready", "failed.")
+    _ = says(mut rig, "terrain 3 false", "opening.")
+    _ = until(mut rig, "isready", "ready.")
 
     // A house, and something in another region file, saved and backed up.
     rig.console("forceload add 0 0 15 15")
@@ -216,7 +257,7 @@ fn live(dir: String, wasm: bool) {
     holds(mut rig, "execute if block 8 -60 8 air if block 9 -60 8 stone")
 
     // The copy goes and the backup stays.
-    _ = until(mut rig, "dropcopy", "failed not_found.")
+    _ = until(mut rig, "dropcopy", "deleted.")
     assert(not is_dir(copy) and is_file("{templates}/daily-2/region/r.0.0.mca"), "the wrong world went")
     stopped(mut rig)
 }

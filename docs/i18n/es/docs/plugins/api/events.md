@@ -169,6 +169,7 @@ Un jugador está reapareciendo.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `world` | [`handle:world`](README.md#handles) | sí | El mundo en el que reaparece el jugador. |
 | `at` | `vec3` | sí | La posición de reaparición del jugador. |
+| `reason` | `str` | no | Motivo inicial (`bed`, `anchor`, `forced`, `default`, `end`). |
 | `yaw` | `f32` | sí | Hacia dónde mirará. Desde la 1.900. |
 | `pitch` | `f32` | sí | Cuánto hacia arriba o hacia abajo. Desde la 1.900. |
 | `kind` | `str` | no | Dónde reaparece: `bed`, `anchor`, `forced` para un lugar que le dio un comando o un plugin, o `world`. Desde la 1.900. |
@@ -2304,6 +2305,42 @@ Un bloque va a formarse por sí solo: roca, obsidiana, basalto o piedra donde la
 | `pos` | `block_pos` | no | El bloque. |
 | `state` | `u32` | no | El ID de estado de bloque en tiempo de ejecución que tiene ahora. |
 | `result` | `u32` | sí | El ID de estado de bloque en tiempo de ejecución que recibe. Puede ser cualquier bloque menos un líquido o, si `state` es un polvo de hormigón, un polvo de hormigón. |
+
+## player_initial_spawn
+
+Antes de cargar los chunks de entrada. Cambia el mundo y la posición juntos a un destino seguro. El servidor no comprueba el suelo. Cancelar desconecta al jugador. No se aplica al reinicio en caliente ni a la reaparición.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | Jugador aún sin conectar, solo para consultar permisos. |
+| `uuid` | `str` | no | UUID en minúsculas con guiones. |
+| `name` | `str` | no | Nombre del perfil. |
+| `first_join` | `bool` | no | No hay datos guardados ni visitas anteriores. |
+| `world` | [`handle:world`](README.md#handles) | sí | Mundo de destino cargado. |
+| `at` | `vec3` | sí | Posición de destino. |
+| `reason` | `text` | sí | Mensaje al cancelar. |
+
+## player_admission
+
+Tras configurar el cliente, justo antes de entrar. El destino es fijo. Cancela para denegar el acceso.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | Jugador aún sin conectar, solo para consultar permisos. |
+| `uuid` | `str` | no | UUID en minúsculas con guiones. |
+| `name` | `str` | no | Nombre del perfil. |
+| `first_join` | `bool` | no | No hay datos guardados ni visitas anteriores. |
+| `world` | [`handle:world`](README.md#handles) | no | Mundo de destino cargado. |
+| `at` | `vec3` | no | Posición de destino. |
+| `reason` | `text` | sí | Mensaje al cancelar. |
 
 ## entity_change_block
 

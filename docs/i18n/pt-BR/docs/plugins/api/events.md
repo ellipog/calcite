@@ -169,6 +169,7 @@ Um jogador está renascendo.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `world` | [`handle:world`](README.md#handles) | sim | O mundo em que o jogador renasce. |
 | `at` | `vec3` | sim | A posição em que o jogador renasce. |
+| `reason` | `str` | não | Motivo original (`bed`, `anchor`, `forced`, `default`, `end`). |
 | `yaw` | `f32` | sim | Para onde ele vai olhar. Desde a 1.900. |
 | `pitch` | `f32` | sim | Quanto para cima ou para baixo. Desde a 1.900. |
 | `kind` | `str` | não | Onde ele renasce: `bed`, `anchor`, `forced` para um lugar dado por um comando ou plugin, ou `world`. Desde a 1.900. |
@@ -2304,6 +2305,42 @@ Um bloco vai se formar sozinho: pedregulho, obsidiana, basalto ou pedra onde a l
 | `pos` | `block_pos` | não | O bloco. |
 | `state` | `u32` | não | O ID de estado de bloco em tempo de execução que ele tem agora. |
 | `result` | `u32` | sim | O ID de estado de bloco em tempo de execução que ele recebe. Pode ser qualquer bloco, menos um líquido ou, quando `state` é um pó de concreto, um pó de concreto. |
+
+## player_initial_spawn
+
+Antes de carregar os chunks de entrada. Altere o mundo e a posição juntos para um destino seguro. O servidor não verifica o chão. Cancelar desconecta o jogador. Não ocorre na reinicialização a quente nem ao renascer.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | Jogador ainda offline, apenas para verificar permissões. |
+| `uuid` | `str` | não | UUID em minúsculas com hífens. |
+| `name` | `str` | não | Nome do perfil. |
+| `first_join` | `bool` | não | Não há dados salvos nem visitas anteriores. |
+| `world` | [`handle:world`](README.md#handles) | sim | Mundo de destino carregado. |
+| `at` | `vec3` | sim | Posição de destino. |
+| `reason` | `text` | sim | Mensagem ao cancelar. |
+
+## player_admission
+
+Após a configuração, logo antes da entrada. O destino é fixo. Cancele para negar a entrada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | Jogador ainda offline, apenas para verificar permissões. |
+| `uuid` | `str` | não | UUID em minúsculas com hífens. |
+| `name` | `str` | não | Nome do perfil. |
+| `first_join` | `bool` | não | Não há dados salvos nem visitas anteriores. |
+| `world` | [`handle:world`](README.md#handles) | não | Mundo de destino carregado. |
+| `at` | `vec3` | não | Posição de destino. |
+| `reason` | `text` | sim | Mensagem ao cancelar. |
 
 ## entity_change_block
 

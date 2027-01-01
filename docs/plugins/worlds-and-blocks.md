@@ -65,12 +65,17 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | Key | Holds |
 | --- | --- |
 | `dimension_type` | A dimension type's ID, such as `minecraft:overworld` or [the plugin's own](registries.md#biomes-and-dimension-types). |
-| `generator` | A noise settings ID, such as `minecraft:overworld`. |
+| `generator` | A noise settings ID such as `minecraft:overworld`, or `minecraft:flat`. |
 | `seed` | A long. |
 | `like` | From API 1.11, in place of the three above. The name of a loaded world. The new one is generated as it was, without telling the plugin the seed. |
+| `flat` | Required for `minecraft:flat`. Example `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | Optional fixed biome for noise generation, such as `minecraft:desert`. |
+| `structures` | Optional. Use `0b` to disable structures or `1b` to enable them. |
 | `storage` | Optional. `anvil`, the default, or the name of a plugin's [storage claim](STORAGE.md). |
 | `source` | Optional, with `anvil` only. The name of a template to copy when the world doesn't exist yet. |
 | `seamless` | Optional. The byte 1 lets players go in and out without a loading screen, where both worlds have the same dimension type: their client isn't told that it's another world, and only gets other chunks and entities. It isn't saved with the world, so give it each time. A server that doesn't know it yet ignores it, and players get the loading screen. |
+
+Omit `flat`, `biome` and `structures` with `like`. Otherwise, use the same values each time you open the world.
 
 `world_open` is for code that needs the world in the same call, such as a plugin converted from Java, and holds the tick up meanwhile. It takes no `storage` or `source`, a world that's saved already keeps its settings whatever is given, and it knows eight more keys. Those settings are in the world's `data/minecraft/world_gen_settings.dat`, so what a plugin changes there while the world is closed counts. With `minecraft:flat` as `generator`, the compound `flat` has what `generator_settings` in `server.properties` would, and `minecraft:debug` makes the world with every block state. `biome` is the ID of the one biome of a world with noise settings. `stem` is a compound with the world's `type` and `generator` as a dimension in a data pack has them, in place of `dimension_type`, `generator` and `flat`. `structures` is a byte, 0 for a world without any. `temporary` is a byte, 1 for a world that's deleted when it closes, or at the next start after a crash, and that `world_load` and `world_unload` don't tell of. `made` and `without` are for a world whose terrain the plugin [makes itself](worldgen.md#in-the-running-plugin). `rules` is a compound with a byte, 1 or 0, for `pvp`, `spawn_mobs` or both, which a new world then has of its own. One that's there already or copied from an older one keeps what it has. `older` is the name of a world that a plugin made on a Bukkit server from before 26.1, whose folder is beside the server's world. Where `name` has no folder yet, the server copies that one first and never changes it. It takes `whole_world`. A new world gets its spawn where vanilla would put a new world's, unless the plugin makes some of its terrain, and `world_look` has it as `spawn`.
 
@@ -296,7 +301,7 @@ pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
 }
 ```
 
-Keep the positive request number. Tickets share the limit with `terrain_request`. For a new ticket the server checks the terrain up to 101 times. While the world is paused, successive checks can have the same tick number. Asking again uses the time left on the existing ticket. Up to 8 batches per plugin and 256 across the server can await delivery. A world still opening gives `pending`. If it failed to open, the call gives `io_error`. The ticket limit is for the whole server, so one plugin can use it up. Ask for few chunks at a time and try again after `budget_exceeded`. A chunk that is ready stays loaded until the result is delivered and normally for 20 ticks after it. If the plugin reloads first, no result comes, so ask again.
+Keep the positive request number. Tickets share the limit with `terrain_request`. For a new ticket the server checks the terrain up to 101 times. While the world is paused, successive checks can have the same tick number. By default a repeat request uses the remaining time. Pass `renew: true` to `request` or `request_area` to restart `plugin-terrain-ready-ticks` for ready chunks. Loading deadlines stay fixed. Renewal pauses above the ticket limit. Older hosts return `bad_argument` for this option. Up to 8 batches per plugin and 256 across the server can await delivery. A world still opening gives `pending`. If it failed to open, the call gives `io_error`. The ticket limit is for the whole server, so one plugin can use it up. Ask for few chunks at a time and try again after `budget_exceeded`. A chunk that is ready stays loaded until the result is delivered and normally for 20 ticks after it. If the plugin reloads first, no result comes, so ask again.
 
 Without the subscription you get `wrong_phase`. The same applies during load and shutdown and in live, provider, service and suggestion calls. A command that reports failure discards the batch even if the request returned a number.
 

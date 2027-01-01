@@ -224,8 +224,8 @@ pub struct Advancements {
     trigger_order: Shared<Map<String, List<(usize, usize)>>>? = none
     // One shared empty compound tag for empty trigger conditions.
     empty_tag: Shared<Tag>? = none
-    // A leaf without a display can only be shown by completing it.
-    undisplayed_leaf: List<bool> = List<bool>()
+    // One byte per node for both the undisplayed leaf shortcut and visibility walks.
+    display_kind: List<u8> = List<u8>()
     // Precomputed identifiers, hashes, tree roots, requirement name lists, and non-leaf children
     // to eliminate repeated parsing, tree walks, and full-tree visibility scans.
     ids: List<Identifier> = List<Identifier>()
@@ -343,11 +343,14 @@ impl Advancements {
         out.all = all
         out.add_all(mut logs)
         out.reposition()
-        out.undisplayed_leaf.reserve(n)
+        out.display_kind.reserve(n)
         out.root_of.reserve(n)
         out.non_leaf_children.reserve(n)
         for i in 0..n {
-            out.undisplayed_leaf.push(out.children[i].is_empty() and not is_shown(out.all[i]))
+            let kind = if let d = out.all[i].display {
+                if d.hidden { HIDDEN_DISPLAY } else { NORMAL_DISPLAY }
+            } else if out.children[i].is_empty() { UNDISPLAYED_LEAF } else { NO_DISPLAY }
+            out.display_kind.push(kind)
             out.root_of.push(out.root(i))
             if let names = out.all[i].name_set() {
                 out.name_sets.insert(i, names)
@@ -361,7 +364,7 @@ impl Advancements {
             for pos in 0..out.children[i].len() {
                 let c = out.children[i][pos]
                 out.child_pos[c] = pos
-                if not out.undisplayed_leaf[c] {
+                if out.display_kind[c] != UNDISPLAYED_LEAF {
                     non_leaves.push(c)
                 }
             }
@@ -543,7 +546,7 @@ impl Advancements {
         for c in self.children[i] {
             // A leaf without a display always has Rule.Hide, even under a shown parent.
             // It is therefore shown exactly when it is done.
-            if c < self.undisplayed_leaf.len() and self.undisplayed_leaf[c] {
+            if c < self.display_kind.len() and self.display_kind[c] == UNDISPLAYED_LEAF {
                 any_done = any_done or done[c]
                 if visible.is_empty() or visible[c] != done[c] {
                     out.push((c, done[c]))
@@ -569,11 +572,42 @@ fn is_shown(a: Advancement) -> bool {
     }
 }
 
+const UNDISPLAYED_LEAF: u8 = 0
+const NO_DISPLAY: u8 = 1
+const HIDDEN_DISPLAY: u8 = 2
+const NORMAL_DISPLAY: u8 = 3
+
+fn cached_rule(kind: u8, done: bool) -> Rule {
+    if kind == NO_DISPLAY or kind == UNDISPLAYED_LEAF { return Rule.Hide }
+    if done { return Rule.Show }
+    return if kind == HIDDEN_DISPLAY { Rule.Hide } else { Rule.Same }
+}
+
 // What an advancement says of its own and its children's being shown, `VisibilityRule`.
 enum Rule {
     Show
     Hide
     Same
+}
+
+@test
+fn cached_visibility_matches_the_display_for_both_completion_states() {
+    let normal = DisplayInfo { title: Tag.End, description: Tag.End, icon: Tag.End }
+    var hidden = normal.copy()
+    hidden.hidden = true
+    var logs = List<Entry>()
+    let tree = Advancements.made([
+        Advancement { id: "test:root" },
+        Advancement { id: "test:leaf", parent: some(String("test:root")) },
+        Advancement { id: "test:shown", parent: some(String("test:root")), display: some(normal) },
+        Advancement { id: "test:hidden", parent: some(String("test:root")), display: some(hidden) },
+    ], mut logs)
+    assert(tree.display_kind == [NO_DISPLAY, UNDISPLAYED_LEAF, NORMAL_DISPLAY, HIDDEN_DISPLAY])
+    for i in 0..tree.all.len() {
+        for done in [false, true] {
+            assert(cached_rule(tree.display_kind[i], done) == rule(tree.all[i], done))
+        }
+    }
 }
 
 // `evaluateVisibilityRule`: one not shown hides; one done shows; one hidden hides till it's done.
@@ -1363,7 +1397,7 @@ pub struct PlayerAdvancements {
     // it without starting progress or rechecking every sibling's requirements.
     done: List<bool> = List<bool>()
     visible: List<bool> = List<bool>()
-    // Count of completed `undisplayed_leaf` direct children per parent node, and pending leaf
+    // Count of completed undisplayed leaf direct children per parent node, and pending leaf
     // indices whose `done` changed since the last flush (for O(1) incremental visibility).
     leaf_done_count: List<u32> = List<u32>()
     dirty_leaves: List<usize> = List<usize>()
@@ -2380,7 +2414,7 @@ impl PlayerAdvancements {
         self.progress[i] = some(Shared(p))
         self.completed_snapshot = none
         // Something else in its tree may have had it shown meanwhile.
-        if self.visible[i] and a.undisplayed_leaf[i] and not self.done[i] {
+        if self.visible[i] and a.display_kind[i] == UNDISPLAYED_LEAF and not self.done[i] {
             self.look_at_leaf(a, i)
             self.roots.insert(adv_key(a, a.root_of[i]))
         }
@@ -2433,7 +2467,7 @@ impl PlayerAdvancements {
     fn set_done(mut self, a: Advancements, i: usize, done: bool) -> bool {
         if self.done[i] == done { return false }
         self.done[i] = done
-        if i < a.undisplayed_leaf.len() and a.undisplayed_leaf[i] {
+        if i < a.display_kind.len() and a.display_kind[i] == UNDISPLAYED_LEAF {
             if let p = a.parents[i] {
                 if done {
                     self.leaf_done_count[p] += 1u32
@@ -2447,7 +2481,7 @@ impl PlayerAdvancements {
 
     // The next update looks at whether the advancement `i` is shown, if it's a leaf without a display.
     fn look_at_leaf(mut self, a: Advancements, i: usize) {
-        if self.leaf_vis_reset or i >= a.undisplayed_leaf.len() or not a.undisplayed_leaf[i] { return }
+        if self.leaf_vis_reset or i >= a.display_kind.len() or a.display_kind[i] != UNDISPLAYED_LEAF { return }
         if a.parents[i] != none { self.dirty_leaves.push(i) }
     }
 
@@ -2585,7 +2619,7 @@ impl PlayerAdvancements {
     }
 
     fn update_visibility_no_dirty(mut self, a: Advancements, i: usize, parent: Rule, grandparent: Rule, added: mut JavaHashSet<AdvKey>, removed: mut JavaHashSet<AdvKey>) -> bool {
-        let here = rule(a.all[i], self.done[i])
+        let here = cached_rule(a.display_kind[i], self.done[i])
         var any_done = self.done[i] or self.leaf_done_count[i] > 0u32
         for c in a.non_leaf_children[i] {
             if self.update_visibility_no_dirty(a, c, here, parent, mut added, mut removed) {
@@ -2601,7 +2635,7 @@ impl PlayerAdvancements {
     }
 
     fn update_visibility_one_dirty(mut self, a: Advancements, i: usize, parent: Rule, grandparent: Rule, single_parent: usize, single_leaf: usize, added: mut JavaHashSet<AdvKey>, removed: mut JavaHashSet<AdvKey>) -> bool {
-        let here = rule(a.all[i], self.done[i])
+        let here = cached_rule(a.display_kind[i], self.done[i])
         var any_done = self.done[i] or self.leaf_done_count[i] > 0u32
         if i == single_parent {
             let leaf_pos = a.child_pos[single_leaf]
@@ -2639,11 +2673,11 @@ impl PlayerAdvancements {
         return any_done
     }
 
-    // Incremental `updateTreeVisibility`: skips unchanged `undisplayed_leaf` children in O(1)
+    // Incremental `updateTreeVisibility`: skips unchanged undisplayed leaf children in O(1)
     // via `leaf_done_count` while visiting dirty leaves and non-leaf children in exact
     // `a.children[i]` DFS order.
     fn update_visibility_fast(mut self, a: Advancements, i: usize, parent: Rule, grandparent: Rule, by_parent: Map<usize, List<usize>>, added: mut JavaHashSet<AdvKey>, removed: mut JavaHashSet<AdvKey>) -> bool {
-        let here = rule(a.all[i], self.done[i])
+        let here = cached_rule(a.display_kind[i], self.done[i])
         var any_done = self.done[i] or self.leaf_done_count[i] > 0u32
         let nl_len = a.non_leaf_children[i].len()
         if let dirty_raw = by_parent.find(i) {

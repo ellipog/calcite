@@ -65,12 +65,17 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 | Nyckel | Håller |
 | --- | --- |
 | `dimension_type` | En dimensionstyps id, som `minecraft:overworld` eller [pluginets egen](registries.md#biomes-and-dimension-types). |
-| `generator` | Ett id för brusinställningar, som `minecraft:overworld`. |
+| `generator` | Ett id för brusinställningar (som `minecraft:overworld`) eller `minecraft:flat`. |
 | `seed` | En long. |
 | `like` | Från API 1.11, i stället för de tre ovan. Namnet på en laddad värld. Den nya genereras som den, utan att pluginen får veta fröet. |
+| `flat` | Krävs för `minecraft:flat`, till exempel `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | Valfri fast biom för brusgenerering, som `minecraft:desert`. |
+| `structures` | Valfritt. `0b` stänger av strukturer och `1b` aktiverar dem. |
 | `storage` | Valfri. `anvil`, som är standard, eller namnet på en plugins [lagringsanspråk](../../../../../docs/plugins/STORAGE.md) (på engelska). |
 | `source` | Valfri, bara med `anvil`. Namnet på en mall att kopiera när världen inte finns ännu. |
 | `seamless` | Valfri. Byten 1 låter spelare gå in och ut utan laddningsskärm när båda världarna har samma dimensionstyp: klienten får inte veta att det är en annan värld, utan får bara andra chunkar och entiteter. Den sparas inte med världen, så ange den varje gång. En server som inte känner till den än bortser från den, och spelarna får laddningsskärmen. |
+
+Utelämna `flat`, `biome` och `structures` med `like`. Använd annars samma värden varje gång du öppnar världen.
 
 `world_open` är för kod som behöver världen i samma anrop, som ett plugin konverterat från Java, och håller upp ticken under tiden. Den tar varken `storage` eller `source`, en värld som redan är sparad behåller sina inställningar vad som än anges, och den känner till åtta nycklar till. Inställningarna finns i världens `data/minecraft/world_gen_settings.dat`, så det ett plugin ändrar där medan världen är stängd gäller. Med `minecraft:flat` som `generator` har compounden `flat` samma innehåll som `generator_settings` i `server.properties`, och `minecraft:debug` gör världen med alla blocktillstånd. `biome` är id:t för den enda biomen i en värld med brusinställningar. `stem` är en compound med världens `type` och `generator` så som en dimension i ett datapaket har dem, i stället för `dimension_type`, `generator` och `flat`. `structures` är en byte, 0 för en värld utan strukturer. `temporary` är en byte, 1 för en värld som raderas när den stängs, eller vid nästa start efter en krasch, och som `world_load` och `world_unload` inte säger till om. `made` och `without` är för en värld vars terräng pluginet [gör självt](worldgen.md#in-the-running-plugin). `rules` är en compound med en byte, 1 eller 0, för `pvp`, `spawn_mobs` eller båda, som en ny värld då har för sig själv. En som redan finns eller är kopierad från en äldre behåller det den har. `older` är namnet på en värld som ett plugin gjorde på en Bukkit-server från före 26.1, med mappen bredvid serverns värld. Har `name` ingen mapp än kopierar servern den först, och ändrar den aldrig. Det kräver `whole_world`. En ny värld får sin spawn där vanilla skulle lägga en ny världs, om inte pluginet gör en del av terrängen, och `world_look` har den som `spawn`.
 
@@ -296,7 +301,7 @@ pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
 }
 ```
 
-Spara det positiva numret på begäran. Biljetterna delar gräns med `terrain_request`. För en ny biljett kontrollerar servern terrängen upp till 101 gånger. När världen är pausad kan flera kontroller ha samma ticknummer. Begär du samma chunk igen får du den tid som återstår på biljetten. Upp till 8 grupper per plugin och 256 på hela servern kan vänta på att resultatet ska levereras. En värld som fortfarande öppnas ger `pending`. Om den inte gick att öppna ger anropet `io_error`. Biljettgränsen gäller hela servern, så en enda plugin kan förbruka den. Begär få chunkar åt gången och försök igen efter `budget_exceeded`. En klar chunk förblir inläst tills resultatet har levererats och normalt 20 tick därefter. Om pluginen laddas om innan dess kommer inget resultat. Begär då chunkarna igen.
+Spara det positiva numret på begäran. Biljetterna delar gräns med `terrain_request`. För en ny biljett kontrollerar servern terrängen upp till 101 gånger. När världen är pausad kan flera kontroller ha samma ticknummer. En ny begäran använder normalt återstående tid. Ange `renew: true` i `request` eller `request_area` för att starta om `plugin-terrain-ready-ticks` för färdiga chunkar. Tidsgränsen för inläsning ändras inte. Över biljettgränsen förnyas inga biljetter. Äldre servrar svarar med `bad_argument` för det här alternativet. Upp till 8 grupper per plugin och 256 på hela servern kan vänta på att resultatet ska levereras. En värld som fortfarande öppnas ger `pending`. Om den inte gick att öppna ger anropet `io_error`. Biljettgränsen gäller hela servern, så en enda plugin kan förbruka den. Begär få chunkar åt gången och försök igen efter `budget_exceeded`. En klar chunk förblir inläst tills resultatet har levererats och normalt 20 tick därefter. Om pluginen laddas om innan dess kommer inget resultat. Begär då chunkarna igen.
 
 Du får `wrong_phase` utan prenumeration, under inläsning och avstängning samt i liveanrop eller anrop till leverantörer, tjänster eller förslagsfunktioner. Om ett kommando rapporterar att det misslyckades kasseras hela begäran, även om du redan har fått ett nummer.
 

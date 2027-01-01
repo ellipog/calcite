@@ -221,6 +221,8 @@ pub struct Dimension {
     /// Whether players go in and out of it without their client being told it's another world, as a
     /// plugin's `world_create` asks with `seamless` (D2687).
     pub seamless: bool = false
+    // Dynamic worlds inherit the server setting unless the creator chose one.
+    pub generate_structures: bool? = none
     /// Its ID, such as `minecraft:the_nether`, and its type's ID in `dimension_type`.
     pub id: Identifier
     pub type_id: i32
@@ -1187,12 +1189,12 @@ impl DynamicDimensions {
     /// One with noise has the `biome` everywhere, where it's given one. `minecraft:debug` is the debug
     /// world's generator.
     pub fn build(self, id: Identifier, dimension_type: String, noise: String, seed: i64, flat: Tag?, biome: String? = none) -> Dimension ! String {
-        return try self.build_stem(id, try asked_stem(dimension_type, noise, flat, biome), seed)
+        return try self.build_stem(id, try asked_stem(dimension_type, noise, flat, biome), seed, strict: true)
     }
 
     /// A level of the type and generator `stem` has, as a data pack's `dimension` file and a world's
     /// `world_gen_settings.dat` write them.
-    pub fn build_stem(self, id: Identifier, stem: Tag, seed: i64) -> Dimension ! String {
+    pub fn build_stem(self, id: Identifier, stem: Tag, seed: i64, strict: bool = false) -> Dimension ! String {
         let registries = self.registries.copy()
         let known = noise_ids(registries.value)
         try self.check_stem(stem, known)
@@ -1223,7 +1225,7 @@ impl DynamicDimensions {
             stem: some(stem.copy()) }
         try spawning_of_type(registries.value, type_id, mut dim)
         match generator {
-            StemGen.Flat(written) => try flat_dimension(registries, table, light, plains, self.difficulty, seed, name, written, mut dim),
+            StemGen.Flat(written) => try flat_dimension(registries, table, light, plains, self.difficulty, seed, name, written, mut dim, strict: strict),
             StemGen.Debug => try debug_dimension(registries, table, seed, name, mut dim),
             StemGen.Noise(noise, source, inline) => {
                 var gen = try gen_setup(registries.value, table.copy(), noise.copy(), seed)
@@ -1295,9 +1297,11 @@ impl DynamicDimensions {
 pub fn asked_stem(dimension_type: String, noise: String, flat: Tag?, biome: String?) -> Tag ! String {
     let kind = (try Identifier.parse(dimension_type)).to_string()
     if noise == "minecraft:flat" {
-        let written = flat.copy() else fail String("a flat world needs its layers")
+        if biome != none { fail String("put the biome in the flat settings") }
+        let written = flat.copy() else fail String("flat settings are required only for minecraft:flat")
         return flat_stem(kind, written)
     }
+    if flat != none { fail String("flat settings are required only for minecraft:flat") }
     if noise == "minecraft:debug" { return debug_stem(kind) }
     let settings = if noise == "minecraft:normal" or noise == "minecraft:noise" { String("minecraft:overworld") } else { (try Identifier.parse(noise)).to_string() }
     let everywhere = if let given = biome { some((try Identifier.parse(given)).to_string()) } else { none }
@@ -1342,7 +1346,8 @@ impl World {
         context.light = some(light.copy())
         let ground = FlatWorld.empty_lit(context.table, from.min_y, from.height >> 4, (try flat_blocks(registries.value)).biome, light)
         return Dimension { id: id.copy(), type_id: from.type_id, context: some(context), gen: some(gen), ground: ground,
-            sea_level: from.sea_level, flat: from.flat, gen_min_y: from.gen_min_y, gen_depth: from.gen_depth, stone: from.stone.copy(),
+            sea_level: from.sea_level, flat: from.flat, generate_structures: from.generate_structures,
+            gen_min_y: from.gen_min_y, gen_depth: from.gen_depth, stone: from.stone.copy(),
             deep_stone: from.deep_stone.copy(), deep_below: from.deep_below, min_y: from.min_y, height: from.height,
             logical_height: from.logical_height, ceiling: from.ceiling, scale: from.scale, weathered: from.weathered,
             environment: from.environment.copy(), fixed_time: from.fixed_time, sky_light: from.sky_light, default_clock: from.default_clock,
@@ -1417,17 +1422,18 @@ enum StemGen {
 // Overworld's chunks are all the same, its ground of its layers, unless the world's settings
 // make them vary (`World.generate_flat`); the others', which keep no ground of their own, are
 // generated. Settings that don't read are the codec's error, which stops the server.
-fn flat_dimension(registries: Shared<Registries>, table: BlockStates, light: LightStates, plains: u32, difficulty: Difficulty, seed: i64, name: String, written: Tag, dim: mut Dimension) ! String {
+fn flat_dimension(registries: Shared<Registries>, table: BlockStates, light: LightStates, plains: u32, difficulty: Difficulty, seed: i64, name: String, written: Tag, dim: mut Dimension, strict: bool = false) ! String {
     let block = try block_registry(registries.value)
     let biome_registry = registries.value.find(String("worldgen/biome")) else fail String("there's no biome registry")
     let read = FlatSettings.read_saved(written, registries.value)
     let settings = read.settings else fail "{name}'s flat generator doesn't read: {read.errors[0]}"
+    if strict and (read.unknown_biome or settings.total_height() > dim.height) { fail "invalid biome or layer height for {name}" }
     if not read.errors.is_empty() {
         fail "{name}'s flat generator doesn't read: {read.errors[0]}"
     }
     let biome = registries.value.synced[biome_registry].id_named(settings.biome) ?? i32.wrap(plains)
     var gen = try gen_setup(registries.value, table.copy(), String("minecraft:overworld"), seed)
-    gen.source = some(Json.Object([Member { key: String("type"), value: Json.Str(String("minecraft:fixed")) }, Member { key: String("biome"), value: Json.Str(settings.biome.copy()) }]))
+    gen.source = some(fixed_biome(settings.biome))
     gen.min_y = dim.min_y
     gen.height = dim.height
     gen.sky_light = dim.sky_light
@@ -1456,6 +1462,10 @@ fn flat_dimension(registries: Shared<Registries>, table: BlockStates, light: Lig
         gen.flat = some(flat_gen)
         dim.gen = some(gen)
     }
+}
+
+fn fixed_biome(biome: String) -> Json {
+    return Json.Object([Member { key: String("type"), value: Json.Str(String("minecraft:fixed")) }, Member { key: String("biome"), value: Json.Str(biome.copy()) }])
 }
 
 // Makes `dim`, of the stem `name`, the debug world's level, `DebugLevelSource` (CAL-499): plains

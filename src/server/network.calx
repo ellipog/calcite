@@ -97,9 +97,8 @@ import plugin.boards.{BoardOrder}
 import plugin.block_info.{BlockBook}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
-import plugin.service_host.{AskedLine, Departures, GivenLine, OwnWorld, ServerFacts, Snapshot as PluginSnapshot, TypedLine}
+import plugin.service_host.{ArrivingPlayer, AskedLine, Departures, GivenLine, NetworkServer, OwnWorld, ServerFacts, Snapshot as PluginSnapshot, TypedLine}
 import plugin.permissions.{Answer as PermissionAnswer, COMMAND_BLOCK_NODE, COPY_NODE, DEBUG_STICK_ALWAYS_NODE, DEBUG_STICK_NODE, FEEDBACK_NODE, PLACE_NODE}
-import plugin.service_host.{NetworkServer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.db_copy.{CopyAsk, CopyEnd}
 import plugin.manifest.{Manifest}
@@ -129,7 +128,7 @@ import plugin.abi_v1.{HEAL_SOURCE_FOOD, HEAL_SOURCE_INSTANT_EFFECT, HEAL_SOURCE_
 import plugin.abi_v1.{EVENT_MOB_BLOCK_CONTACT, EVENT_PLUGIN_BROADCAST, EVENT_PORTAL_EXIT}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
-import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_ARRIVING, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_OP_CHANGE, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_RESPAWNED}
+import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_ADMISSION, EVENT_PLAYER_ARRIVING, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_INITIAL_SPAWN, EVENT_PLAYER_OP_CHANGE, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_RESPAWNED}
 import plugin.host.{BeforeClosing, LentLive, LentPacketWorld, LiveAnswer, LiveCommand, LiveRun, NowAct, Staged}
 import plugin.abi_v1.{EVENT_PLAYER_BLOCK_CONTACT, EVENT_PLAYER_SPIN_CONTACT}
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
@@ -488,7 +487,7 @@ import storage.world_gen.{WorldGenSettings, stem_type, world_gen_id}
 import server.i18n.{log_world_is_copy, log_older_world_brought, log_older_world_brings, log_older_world_fallback, log_older_world_kind, log_older_world_no_level, log_older_world_rules, log_older_world_unused, log_world_folder_slow, rule_everywhere, rule_here}
 import server.watchdog.{Watch as WatchdogNote}
 import storage.older_worlds.{clear_older, OlderKind, bring_in, is_noted, look_beside, note_older, older_beside, rules_kept, stage_older}
-import storage.world_templates.{FolderProblem, clone_world as clone_world_folder, look_to_clone, look_to_remove, move_world_out, remove_world as remove_world_folder, replace_settings, stage_new, write_settings}
+import storage.world_templates.{FolderProblem, check_settings, clone_world as clone_world_folder, look_to_clone, look_to_remove, move_world_out, remove_world as remove_world_folder, replace_settings, stage_new, write_settings}
 import world.dragon.{BODY as DRAGON_BODY, HEAD as DRAGON_HEAD, HOLDING_PATTERN, PARTS as DRAGON_PARTS, part_size}
 import world.dragon_fight.{ARENA_REACH, BEAMS_Y, CRYSTAL_SCANS, DragonFight, GATEWAY_Y as FIGHT_GATEWAY_Y, HIGHEST, LOWEST, PILLAR_BLAST, PILLAR_CLEARED, PILLAR_TICKS, PLAYER_SCANS, DRAGON_TICKS, PREPARING_PILLARS, PREPARING_TICKS, RESPAWN_START, SUMMONING_DRAGON, SUMMONING_PILLARS, SUMMON_ROAR, UNSEEN_TICKS, saved_id as fight_id}
 import world.border.{Border, BorderSettings, max_size, saved_id as border_id}
@@ -1669,6 +1668,8 @@ struct Prepare {
     // that block's missing, which the player's told, their spawn forgotten (D576).
     block: bool = false
     missing: bool = false
+    // Recorded only after the bed, anchor or forced position was usable.
+    respawn_source: str = "default"
     respawn_wait: (usize, List<ChunkPos>)? = none
     // Whether it's where an end portal takes the player out of the End, not a respawn, as
     // `getPortalDestination` asks `findRespawnPositionAndUseSpawnBlock`; whether the block their
@@ -11840,7 +11841,6 @@ struct LevelEntities {
     tracked_gen: u64 = 1
     tracked_snap_gen: u64 = 0
     tracked_snap: List<(i32, bool)> = List<(i32, bool)>()
-    deferred_falling: bool = false
     has_tracked_falling: bool = false
     see_state: Box<TrackSeeState>? = none
     recording_adds: bool = false
@@ -11973,24 +11973,6 @@ impl LevelEntities {
         let built = regions.value.followers(k, now, mut self.list)
         self.regions = some(regions)
         return built
-    }
-
-    fn materialize_deferred_falling(mut self) {
-        if not self.deferred_falling {
-            return
-        }
-        let added = self.list.materialize_falling_trackers(mut self.trackers, mut self.tracked)
-        if not added.is_empty() {
-            self.tracked_gen += 1
-            self.has_tracked_falling = true
-            self.list.sec_moved_all = true
-            if self.recording_adds {
-                for aid in added {
-                    self.recorded_adds.push((aid, false))
-                }
-            }
-        }
-        self.deferred_falling = false
     }
 
     fn track_add(mut self, id: i32, player: bool) {
@@ -21398,7 +21380,9 @@ impl Network {
             con.carried.pack = p.pack.copy()
             con.carried.pack_unsettled = p.pack_known
             // A game that loads a pack as the server restarts has what's left of its time (D3047).
-            con.loads = p.loads.taken_up(now, self.pack_load_ns())
+            // This handover is already a private copy. Keep its offered packs with the connection.
+            swap_values(mut con.loads, mut p.loads)
+            con.loads.take_up(now, self.pack_load_ns())
             // Where their client connected, which plugins read and a restart by transfer sends them
             // back to (CAL-2821).
             if let said = p.handshake {
@@ -26530,7 +26514,7 @@ impl Network {
                 }
             }
         }
-        self.ensure_falling_materialized(d, false)
+        self.ensure_falling_materialized(d)
         var es_bx = self.take_entities_box(d)
         if let es = mut es_bx.value {
             for k in es.list.take_journal_moved() {
@@ -31583,7 +31567,7 @@ impl Network {
         }
         let dim_inactive_empty = d > 0 and self.levels[d].empty_time >= EMPTY_TICKS and not self.levels[d].dm.tickets.keeps_dimension_active() and self.levels[d].dm.entity_ticking_chunk_count() == 0 and dim_empty_entities and not dim_has_players
         if dim_has_players and not self.can_compact_falling_online(d) {
-            self.ensure_falling_materialized(d, true)
+            self.ensure_falling_materialized(d)
         }
         var dim_has_mobs = false
         if d < self.entities.len() {
@@ -34206,7 +34190,7 @@ impl Network {
             }
             if has_cf_sec {
                 if not self.can_compact_falling_online(d) {
-                    self.ensure_falling_materialized(d, true)
+                    self.ensure_falling_materialized(d)
                 } else {
                     self.update_compact_falling_sec_changed(d)
                 }
@@ -34499,7 +34483,7 @@ impl Network {
             }
             if has_cf {
                 if not self.can_compact_falling_online(d) {
-                    self.ensure_falling_materialized(d, true)
+                    self.ensure_falling_materialized(d)
                 } else {
                     for (_, slot) in moved_slots {
                         var con_box = self.connections[slot].take() else continue
@@ -34523,7 +34507,7 @@ impl Network {
         if let cx_eb_17546 = self.entities[d] {
             let es_ref = cx_eb_17546.value else panic("empty es")
             has_cf_peek = es_ref.list.has_compact_falling()
-            if es_ref.tracked.is_empty() and not es_ref.deferred_falling and not has_cf_peek {
+            if es_ref.tracked.is_empty() and not has_cf_peek {
                 return
             }
         }
@@ -34594,9 +34578,6 @@ impl Network {
                     } else {
                         self.materialize_compact_falling(d, mut es)
                     }
-                }
-                if es.deferred_falling {
-                    es.materialize_deferred_falling()
                 }
                 if es.tracked_snap_gen != es.tracked_gen {
                     es.tracked_snap.clear()
@@ -37781,7 +37762,7 @@ impl Network {
             if i < n_hot {
                 let ph = self.player_hot[i]
                 if ph.valid {
-                    if ph.in_world and not ph.gone and not ph.closing and ph.dim == d {
+                    if ph.in_world and not ph.gone and not ph.closing and not ph.removed and ph.dim == d {
                         any_players = true
                         hot_slots.push(i)
                         let r = ph.sender_view + 2
@@ -37798,7 +37779,7 @@ impl Network {
             }
             if let cx_cb_20194 = self.connections[i] {
                 let c = cx_cb_20194.value else panic("empty conn")
-                if c.player.dim == d {
+                if not c.player.removed and c.player.dim == d {
                     any_players = true
                     all_hot = false
                     hot_slots.push(i)
@@ -46587,6 +46568,98 @@ impl Network {
         self.prepare_place(mut con)
     }
 
+    fn joining_mode(self, data: JavaHashMap<String, Tag>?) -> GameType {
+        if not self.world.settings.force_game_mode {
+            if let d = data {
+                if let mode = saved_game_type(d, "playerGameType") { return mode }
+            }
+        }
+        return self.world.settings.game_type
+    }
+
+    // The configuration task holds the connection outside the online directory. Only
+    // permission checks may resolve its player handle during this call.
+    fn joining_event(mut self, con: mut Connection, event: u32) -> bool {
+        if con.rejoin.carried or not self.plugins_listen(event) { return true }
+        let (id, name) = if let p = con.profile { (p.id, p.name.copy()) } else { return false }
+        let player = plugin_player(con)
+        let first = con.prepare.data == none and not self.visited_before(con)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+        fields.insert(String("uuid"), Tag.Str(id.to_string()))
+        fields.insert(String("name"), Tag.Str(name))
+        fields.insert(String("first_join"), Tag.Byte(if first { 1i8 } else { 0i8 }))
+        let world = self.plugin_world_handle(con.prepare.dim)
+        fields.insert(String("world"), Tag.Long(i64.wrap(world)))
+        fields.insert(String("at"), Tag.List([Tag.Double(con.prepare.x), Tag.Double(con.prepare.y), Tag.Double(con.prepare.z)]))
+        var reason = Component.literal(login_refused(self.locale))
+        fields.insert(String("reason"), reason.to_nbt())
+        let ok(frame) = frame_event(fields) else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        let slots = self.by_joining()
+        let regional = self.whole_world()
+        let view = self.barrier_view(slots, regional)
+        let arriving = ArrivingPlayer {
+            player: player, id: id, level: self.access.level(id),
+            mode: u32.wrap(self.joining_mode(con.prepare.data).id()),
+            location: PluginLocation { world: world, x: con.prepare.x, y: con.prepare.y, z: con.prepare.z, yaw: con.prepare.y_rot, pitch: con.prepare.x_rot },
+            dimension: self.world.dims[con.prepare.dim].id.to_string(),
+        }
+        if let d = mut self.driver.value { d.host.arriving_permissions(some(arriving)) }
+        let outcome = self.barrier_event(event, frame, view)
+        if let d = mut self.driver.value { d.host.arriving_permissions(none) }
+        if outcome.cancelled or outcome.unanswered() {
+            if let tag = outcome.field("reason") {
+                if let ok(c) = Component.from_nbt(tag) { reason = c }
+            }
+            self.disconnect(mut con, reason)
+            return false
+        }
+        // Admission can refuse the loaded destination but cannot move the player.
+        if event == EVENT_PLAYER_ADMISSION { return true }
+        // Validate the combined edits before changing either half of the destination.
+        let edited = outcome.fields else return true
+        let Tag.Long(raw) = edited["world"] else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        let d = self.plugin_world_slot(u64.wrap(raw)) else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        let Tag.List(at) = edited["at"] else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        if at.len() != 3 {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        let Tag.Double(x) = at[0] else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        let Tag.Double(y) = at[1] else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        let Tag.Double(z) = at[2] else {
+            self.disconnect(mut con, reason)
+            return false
+        }
+        if d != con.prepare.dim or x != con.prepare.x or y != con.prepare.y or z != con.prepare.z {
+            if self.arrival_refused(con, d, x, y, z) {
+                self.disconnect(mut con, reason)
+                return false
+            }
+            con.prepare.dim = d
+            con.prepare.place(x, y, z)
+        }
+        return true
+    }
+
     fn prepare_place(mut self, con: mut Connection) {
         // Once the player's place is found, the spawn ticket loads the chunks 3 around it, and
         // the place is ready once they're full, which in a flat world, or one whose chunks are
@@ -46619,6 +46692,11 @@ impl Network {
             }
             if con.prepare.found and not con.prepare.ticketed and not con.rejoin.carried { self.join_place_asked(mut con) }
             if con.prepare.found {
+                // Dispatch once, before the ticket pins the destination across ticks.
+                if not con.prepare.ticketed and not self.joining_event(mut con, EVENT_PLAYER_INITIAL_SPAWN) {
+                    self.close(mut con)
+                    return
+                }
                 let chunk = con.prepare.chunk()
                 let d = con.prepare.dim
                 if not con.prepare.ticketed {
@@ -47108,6 +47186,9 @@ impl Network {
                     self.disconnect(mut con, reason)
                     return false
                 }
+                // Other players can finish configuring while the destination loads.
+                // Run the final check on the tick thread immediately before joining.
+                if not self.joining_event(mut con, EVENT_PLAYER_ADMISSION) { return false }
                 if self.plugins_listen(EVENT_PLAYER_QUIT) {
                     if let profile = con.profile { self.finish_kicked_session(profile.id) }
                 }
@@ -51163,7 +51244,7 @@ impl Network {
     }
 
     fn custom_overlaps(mut self, d: usize, id: i32, caller: (u32, u64, u32), entity: u64, world: u64) {
-        self.ensure_falling_materialized(d, false)
+        self.ensure_falling_materialized(d)
         let b = self.entities[d]!.value!.list.bearing(id) else return
         let area = b.box
         let frame = self.callback_frame()
@@ -59555,6 +59636,10 @@ impl Network {
         return self.world.dims[d].spawn_mobs_override ?? self.world.dims[d].rules.spawn.mobs
     }
 
+    fn structures_in(self, d: usize) -> bool {
+        return self.world.dims[d].generate_structures ?? self.structures_on
+    }
+
     // A command block can change these after the level took its tick snapshot.
     // Portal blocks check them before drawing from the level's random.
     fn refresh_tick_spawning(mut self) {
@@ -59737,8 +59822,9 @@ impl Network {
         var limit = Accounter.new(2097152, 510)
         let ok(Tag.Compound(fields)) = read_any(open.settings, mut at, mut limit) else fail String("missing world settings")
         let Tag.Long(seed) = fields.find(String("seed")) else fail String("missing seed")
-        var dim = try source.build_stem(open.name, try Network.stem_asked(fields), seed)
+        var dim = try source.build_stem(open.name, try Network.stem_asked(fields), seed, strict: not fields.contains("stem"))
         if let Tag.Byte(structures) = fields.find(String("structures")) {
+            dim.generate_structures = some(structures != 0)
             var gen = dim.gen.take()!
             gen.structures = structures != 0
             dim.gen = some(gen)
@@ -59803,7 +59889,7 @@ impl Network {
     fn finish_anvil_template(self, dim: mut Dimension) {
         var gen = dim.gen.take()!
         gen.difficulty = self.world.settings.difficulty
-        gen.structures = gen.structures and self.structures_on
+        gen.structures = dim.generate_structures ?? self.structures_on
         gen.generated = self.generated_folder.copy()
         gen.entity_base = self.entity_base()
         gen.lang = some(Shared(self.lang.copy()))
@@ -59847,8 +59933,9 @@ impl Network {
             settings.insert("dimension_type", Tag.Str(dimension_type.copy()))
             settings.insert("generator", Tag.Str(generator.copy()))
             settings.insert("seed", Tag.Long(gen.seed))
-            for name in ["flat", "biome", "structures"] {
-                if let given = fields.find(String(name)) { settings.insert(String(name), given.copy()) }
+            // Reopening with a different terrain recipe would leave seams at old chunks.
+            for key in ["flat", "biome", "structures"] {
+                if let value = fields.find(String(key)) { settings.insert(String(key), value.copy()) }
             }
         }
         if provider { settings.insert("storage", Tag.Str(storage.copy())) }
@@ -59896,11 +59983,7 @@ impl Network {
         let metadata = join_path(place, "calcite-world.dat")
         match fs_kind(metadata) {
             ok(none) => try write_settings(metadata, expected),
-            ok(some(FsKind.File)) => {
-                var meta_limit = Accounter.new(65536, 16)
-                let given = try read_compressed(metadata, mut meta_limit)
-                if not Tag.Compound(given).java_equals(expected) { fail "world settings differ from {metadata}" }
-            },
+            ok(some(FsKind.File)) => try check_settings(metadata, expected),
             _ => fail "{metadata} is not a regular file",
         }
         if fresh { try publish_template(place, folder.copy()) }
@@ -60224,6 +60307,9 @@ impl Network {
             if let cx_fb_29202 = entry {
                 let c = cx_fb_29202.value else panic("empty conn")
                 if in_world(c) and c.player.dim == d { return STATUS_CONFLICT }
+                // A configuring player has no live entity yet, but their ticket and
+                // the later join both refer to this exact slot.
+                if c.phase == Phase.Configuration and c.prepare.ticketed and c.prepare.dim == d and not c.closing and not c.gone { return STATUS_CONFLICT }
             }
         }
         return self.flush_level(d)
@@ -64718,7 +64804,7 @@ impl Network {
         self.falls_due = false
         for d in 0..self.entities.len() {
             let is_here = if let bx = self.entities[d] { bx.value != none } else { true }
-            if is_here { self.ensure_falling_materialized(d, true) } else { self.falls_due = true }
+            if is_here { self.ensure_falling_materialized(d) } else { self.falls_due = true }
         }
     }
 
@@ -69407,7 +69493,7 @@ impl Network {
         // `calculateGameModeForNewPlayer` picks the mode: the default where `force-gamemode` is on
         // or they have none (D239).
         var kept = Abilities()
-        var saved_mode: GameType? = none
+        let mode = self.joining_mode(saved_data)
         var previous: GameType? = none
         var selected = 0
         var inventory = Inventory.empty()
@@ -69420,7 +69506,6 @@ impl Network {
         let reads_items = self.items_ready()
         if let d = saved_data {
             kept = saved_abilities(d)
-            saved_mode = saved_game_type(d, "playerGameType")
             previous = saved_game_type(d, "previousPlayerGameType")
             selected = saved_slot(d)
             if reads_items {
@@ -69441,10 +69526,6 @@ impl Network {
         let effects = PlayerEffects.read(saved_data.copy(), kinds)
         if not kinds.is_empty() {
             for e in effects.list { kinds[usize.wrap(e.id)].own_on(mut attributes, e.now.amplifier) }
-        }
-        var mode = saved_mode ?? self.world.settings.game_type
-        if self.world.settings.force_game_mode {
-            mode = self.world.settings.game_type
         }
         kept.update(mode)
         self.joins += 1
@@ -69796,8 +69877,8 @@ impl Network {
         self.send(mut con, update, State.Play)
         let level = con.player.level
         self.send(mut con, ClientboundEntityEvent { entity_id: id, event: i8.wrap(24 + level) }, State.Play)
-        // The connection is still out of its slot. Load its records before the first
-        // permission vote, leaving player_join for after placement as usual. A plugin that's told which
+        // Placement votes could read saved records without starting a session.
+        // Publish the session for the command tree before player_join as usual. A plugin that's told which
         // commands they're sent asks for their permissions then too, by their level (CAL-2835).
         let arriving = self.plugins_listen(EVENT_PLAYER_ARRIVING)
         // One a plugin makes comes in the middle of its call, when no plugin can be asked (D3005).
@@ -82764,6 +82845,7 @@ impl Network {
                 con.player.sender.leave(c)
             }
         }
+        con.player.sender.clear_view()
     }
 
     // The chunks whose ticking chunk came in, in the player's level, since their sender last took
@@ -85576,7 +85658,8 @@ impl Network {
                 let seen = if not quiet { List<Follower>() } else if let regions = es.regions { regions.value.players.copy() } else { List<Follower>() }
                 es.list.plan_skips(self.levels[d], seen, self.living_facts, quiet)
             }
-            let (missing_hurters, seeking_out, has_thrown) = es.list.begin_scan(self.structures_on)
+            let structures = self.structures_in(d)
+            let (missing_hurters, seeking_out, has_thrown) = es.list.begin_scan(structures)
             seeking = seeking_out
             es.list.elsewhere = self.hurters_elsewhere(d, missing_hurters)
             es.list.online_players.clear()
@@ -85632,7 +85715,7 @@ impl Network {
             es.list.note_crowds()
             es.list.max_cart_speed = self.rule_in(d, "max_minecart_speed") ?? 8
             es.list.mob_griefing = self.world.dims[d].rules.mob_griefing
-            es.list.structures = self.structures_on
+            es.list.structures = structures
             es.list.universal_anger = self.world.dims[d].rules.universal_anger
             es.list.forgive_dead_players = self.world.dims[d].rules.forgive_dead_players
             es.list.border = some(self.border_of(d))
@@ -87021,14 +87104,10 @@ impl Network {
                         if let cf = cf_promoted {
                             let tag = self.falling_block_tag_with(codecs, cf.state)
                             let p = FallingBlock.from_compact(cf.id, cf.seed, cf.bx, cf.bz, cf.y, cf.yo, cf.vy, cf.fall, cf.state, cf.start_x, cf.start_y, cf.start_z, cf.time, cf.tick_count, cf.entered, tag, cf.tr_dirty)
-                            if cf.viewers != 0u64 or cf.tr_tick > 0 or cf.tr_tp_delay > 0 or cf.tr_sec_changed or not cf.tr_dirty {
-                                let tr = self.tracker_from_compact(cf, p.data.pack_non_default())
-                                fast_es.track_add(cf.id, false)
-                                fast_es.trackers.insert(cf.id, tr)
-                                fast_es.has_tracked_falling = true
-                            } else {
-                                fast_es.deferred_falling = true
-                            }
+                            let tr = self.tracker_from_compact(cf, p.data.pack_non_default())
+                            fast_es.track_add(cf.id, false)
+                            fast_es.trackers.insert(cf.id, tr)
+                            fast_es.has_tracked_falling = true
                             if cf_expired {
                                 fast_es.list.add_falling_promoted(p, cf.arrival_seq, true, cf.bx, i32.saturate(cf.y.floor()), cf.bz)
                                 pending_ticking = some(cf.id)
@@ -114344,7 +114423,7 @@ impl Network {
                 if con.conn.slot() < 64usize and self.can_compact_falling_online(d) {
                     self.update_compact_falling_for_player(d, mut con)
                 } else {
-                    self.ensure_falling_materialized(d, true)
+                    self.ensure_falling_materialized(d)
                 }
             }
             var can_fast = false
@@ -119056,29 +119135,22 @@ impl Network {
         return tr
     }
 
-    fn ensure_falling_materialized(mut self, d: usize, with_trackers: bool) {
+    fn ensure_falling_materialized(mut self, d: usize) {
         if d >= self.entities.len() {
             return
         }
         var need_compact = false
-        var need_deferred = false
         if let cx_eb = self.entities[d] {
             if let es = cx_eb.value {
                 need_compact = es.list.has_compact_falling()
-                need_deferred = with_trackers and (es.deferred_falling or need_compact)
             }
         }
-        if not need_compact and not need_deferred {
+        if not need_compact {
             return
         }
         var es_bx = self.take_entities_box(d)
         if let es = mut es_bx.value {
-            if need_compact {
-                self.materialize_compact_falling(d, mut es)
-            }
-            if with_trackers and es.deferred_falling {
-                es.materialize_deferred_falling()
-            }
+            self.materialize_compact_falling(d, mut es)
         }
         self.put_entities_box_inner(d, es_bx, false)
     }
@@ -119098,21 +119170,15 @@ impl Network {
         var pre_ids = List<(u64, i32)>()
         var mid_ids = List<(u64, i32)>()
         var post_ids = List<(u64, i32)>()
-        var any_deferred = false
         var idx: usize = 0usize
         for cf in cfs {
             if cf.alive {
                 let tag = self.falling_block_tag(cf.state) ?? Shared(Tag.End)
                 let p = FallingBlock.from_compact(cf.id, cf.seed, cf.bx, cf.bz, cf.y, cf.yo, cf.vy, cf.fall, cf.state, cf.start_x, cf.start_y, cf.start_z, cf.time, cf.tick_count, cf.entered, tag, cf.tr_dirty)
-                let need_tr = cf.viewers != 0u64 or cf.tr_tick > 0 or cf.tr_tp_delay > 0 or cf.tr_sec_changed or not cf.tr_dirty
-                if need_tr {
-                    let tr = self.tracker_from_compact(cf, p.data.pack_non_default())
-                    es.track_add(cf.id, false)
-                    es.trackers.insert(cf.id, tr)
-                    es.has_tracked_falling = true
-                } else {
-                    any_deferred = true
-                }
+                let tr = self.tracker_from_compact(cf, p.data.pack_non_default())
+                es.track_add(cf.id, false)
+                es.trackers.insert(cf.id, tr)
+                es.has_tracked_falling = true
                 es.list.add_falling_no_tick_list(p, cf.arrival_seq)
                 if idx < old_cursor {
                     pre_ids.push((cf.entered, cf.id))
@@ -119125,9 +119191,6 @@ impl Network {
             idx += 1usize
         }
         es.list.splice_materialized_tick_list(pre_ids, mid_ids, post_ids)
-        if any_deferred {
-            es.deferred_falling = true
-        }
     }
 
     fn materialize_compact_falling_with(mut self, codecs: ItemCodecs, es: mut LevelEntities) {
@@ -119145,21 +119208,15 @@ impl Network {
         var pre_ids = List<(u64, i32)>()
         var mid_ids = List<(u64, i32)>()
         var post_ids = List<(u64, i32)>()
-        var any_deferred = false
         var idx: usize = 0usize
         for cf in cfs {
             if cf.alive {
                 let tag = self.falling_block_tag_with(codecs, cf.state)
                 let p = FallingBlock.from_compact(cf.id, cf.seed, cf.bx, cf.bz, cf.y, cf.yo, cf.vy, cf.fall, cf.state, cf.start_x, cf.start_y, cf.start_z, cf.time, cf.tick_count, cf.entered, tag, cf.tr_dirty)
-                let need_tr = cf.viewers != 0u64 or cf.tr_tick > 0 or cf.tr_tp_delay > 0 or cf.tr_sec_changed or not cf.tr_dirty
-                if need_tr {
-                    let tr = self.tracker_from_compact(cf, p.data.pack_non_default())
-                    es.track_add(cf.id, false)
-                    es.trackers.insert(cf.id, tr)
-                    es.has_tracked_falling = true
-                } else {
-                    any_deferred = true
-                }
+                let tr = self.tracker_from_compact(cf, p.data.pack_non_default())
+                es.track_add(cf.id, false)
+                es.trackers.insert(cf.id, tr)
+                es.has_tracked_falling = true
                 es.list.add_falling_no_tick_list(p, cf.arrival_seq)
                 if idx < old_cursor {
                     pre_ids.push((cf.entered, cf.id))
@@ -119172,9 +119229,6 @@ impl Network {
             idx += 1usize
         }
         es.list.splice_materialized_tick_list(pre_ids, mid_ids, post_ids)
-        if any_deferred {
-            es.deferred_falling = true
-        }
     }
 
     fn put_entities(mut self, d: usize, es: own LevelEntities) {
@@ -122947,7 +123001,7 @@ impl Network {
         let asks = self.dry == none and self.hooks.has(EVENT_ENTITY_TRACK)
         if not asks and not self.asks_sights { return }
         if asks and not self.asks_sights {
-            for d in 0..self.entities.len() { self.ensure_falling_materialized(d, true) }
+            for d in 0..self.entities.len() { self.ensure_falling_materialized(d) }
         }
         self.asks_sights = asks
         var let_in = List<(usize, List<i32>)>()
@@ -127260,23 +127314,17 @@ impl Network {
         var falling = p
         falling.body.entered = self.entries
         let id = falling.body.id
-        if not check_players {
-            es.deferred_falling = true
-            if falling.data.lazy_falling {
-                falling.data.clear_dirty()
-            }
-            es.list.add_falling_fast(falling)
-            return
-        }
         var tr = Tracker.of_falling(falling.body, falling.data.pack_non_default())
-        for slot in self.level_slots(d) {
-            var viewer = self.take_tracking_viewer(slot) else continue
-            if let con = mut viewer.value {
-                if except != some(con.player.entity_id) {
-                    self.falling_seen(mut tr, falling, mut con)
+        if check_players {
+            for slot in self.level_slots(d) {
+                var viewer = self.take_tracking_viewer(slot) else continue
+                if let con = mut viewer.value {
+                    if except != some(con.player.entity_id) {
+                        self.falling_seen(mut tr, falling, mut con)
+                    }
                 }
+                self.put_tracking_viewer(slot, viewer)
             }
-            self.put_tracking_viewer(slot, viewer)
         }
         es.track_add(id, false)
         es.trackers.insert(id, tr)
@@ -192820,7 +192868,7 @@ impl Network {
         // Ask before other players can see the use or the search reads any starts.
         if not self.prepare_projectile(mut con, hand, held, Tag.End) { return }
         self.start_using(mut con, hand, 0)
-        if self.structures_on {
+        if self.structures_in(d) {
             let (bx, by, bz) = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
             var lines = List<Entry>()
             let lent = self.plugins_listen(EVENT_STRUCTURE_LOCATE) and self.lend_moved(mut con)
@@ -202112,6 +202160,7 @@ impl Network {
         } }
         match at {
             some((px, py, pz, yaw, pitch)) => {
+                con.prepare.respawn_source = if anchor { "anchor" } else if bed { "bed" } else { "forced" }
                 con.prepare.dim = d
                 con.prepare.y_rot = yaw
                 con.prepare.x_rot = pitch
@@ -203056,6 +203105,8 @@ impl Network {
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
         fields.insert(String("at"), Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+        let reason = if con.prepare.keep_all { "end" } else if con.prepare.rerouted { "default" } else { con.prepare.respawn_source }
+        fields.insert(String("reason"), Tag.Str(String(reason)))
         fields.insert(String("yaw"), Tag.Float(if finite(yaw) { yaw } else { 0.0f32 }))
         fields.insert(String("pitch"), Tag.Float(if finite(pitch) { pitch } else { 0.0f32 }))
         fields.insert(String("kind"), Tag.Str(String(kind)))
@@ -225849,6 +225900,72 @@ fn broadcast_blocks_reaches_the_same_players_as_a_full_walk() {
     }
 }
 
+@test
+fn drop_view_clears_sender_and_broadcast_blocks_skips_removed_player() {
+    let net = Net.new()!
+    let pos = ChunkPos { x: -1, z: 0 }
+    for (cold, held) in [(false, false), (true, false), (false, true), (true, true)] {
+        var server = network_for_test(Link.record(net))
+        if held {
+            server.levels[0].make_weather_ready_for_test(pos, true)
+        } else {
+            server.levels[0] = Level.new(4, 4)
+            server.levels[0].add_player(pos, 1)
+            server.levels[0].pump()
+        }
+        server.levels[0].track_broadcasts = true
+        for i in 0usize..3usize {
+            server.take_connection(Conn.from_id(u32.wrap(i)), none, Outbox.new(), 0)
+            var con = server.take_conn(i)!
+            con.phase = Phase.Play
+            con.outbound = State.Play
+            con.player.entity_id = i32.wrap(i) + 1
+            con.player.center_x = pos.x
+            con.player.center_z = pos.z
+            con.player.view = 2
+            con.player.sender.move_to(pos, 2)
+            con.player.sender.mark_all()
+            for p in con.player.sender.view_chunks() { con.player.sender.enter(p) }
+            var rings = Spiral()
+            var all = AllReady()
+            while not con.player.sender.all_sent() {
+                _ = con.player.sender.next_batch(mut rings, mut all)
+                con.player.sender.batch_received(64.0f32)
+            }
+            assert(con.player.sender.all_sent() and con.player.sender.has(pos))
+            if i == 0 {
+                con.player.removed = true
+                _ = con.player.sender.light_again([LightAgain { chunk: pos.pack(), lowest: 0, highest: 1 }])
+                assert(con.player.sender.owes_light())
+                server.drop_view(mut con)
+                assert(not con.player.sender.all_sent(), "drop_view must clear all_sent")
+                assert(not con.player.sender.sees(pos), "drop_view must clear sees")
+                assert(not con.player.sender.has(pos), "drop_view must clear has")
+                assert(not con.player.sender.owes_light(), "drop_view must clear pending light")
+                assert(not server.chunk_tracked(con, pos), "drop_view must clear chunk_tracked")
+            } else if i == 2 {
+                con.player.removed = true
+            }
+            server.put_conn(i, con)
+        }
+        assert(not server.player_hot[0].sender_all_sent, "player_hot must reflect cleared view")
+        if cold {
+            server.clear_player_hot(0)
+            server.clear_player_hot(2)
+        }
+        server.levels[0].block_updated_from_air(pos.x * 16, 38, pos.z * 16)
+        server.broadcast_blocks(0)
+        assert(not server.connections[0]!.value!.out.waiting(), "cold={cold}, held={held}: dropped removed player must not receive block updates")
+        assert(server.connections[1]!.value!.out.waiting(), "cold={cold}, held={held}: live player must still receive block updates")
+        assert(not server.connections[2]!.value!.out.waiting(), "cold={cold}, held={held}: removed player with active view must not receive block updates")
+        var respawned = server.take_conn(0)!
+        respawned.player.sender.move_to(pos, 2)
+        assert(respawned.player.sender.sees(pos), "move_to after clear_view must restore view")
+        server.put_conn(0, respawned)
+        end_server(server)
+    }
+}
+
 // Every chunk is ready to send.
 struct AllReady {}
 
@@ -230951,7 +231068,7 @@ impl Network {
             }
         }
         if what & ~LIVE_ENTITIES_PLAYERS == 0 { return STATUS_OK }
-        if what & LIVE_ENTITIES_OTHERS != 0 { self.ensure_falling_materialized(d, true) }
+        if what & LIVE_ENTITIES_OTHERS != 0 { self.ensure_falling_materialized(d) }
         var ids = List<i32>()
         if let held = self.entities[d] {
             if let es = held.value {
