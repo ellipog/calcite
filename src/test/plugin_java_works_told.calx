@@ -1,0 +1,218 @@
+/// What a converted plugin hears of blocks at work, and how they're left where it refuses them, each as Paper 26.4.1 logged it (CAL-2839, round
+/// 205b): a dropper that fills a chest, a pressure plate something falls on, and a sticky piston that goes back in. Also that what a plugin
+/// puts in a player's hand in the middle of a click is told as gear first and as a slot after it (round 205a).
+module test.plugin_java_works_told
+
+import protocol.play.{ServerboundInteract}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String way
+enable
+  way = "lets"
+command does
+  way = Arrays.asList(args).get(0) as String
+on BlockPreDispenseEvent
+  log "goes", e.getBlock().getType(), e.getItemStack().getType(), e.getItemStack().getAmount(), e.getSlot()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+on BlockDispenseEvent
+  log "dispenses", e.getItem().getType(), e.getItem().getAmount()
+on InventoryMoveItemEvent
+  log "moves", e.getItem().getType(), e.getItem().getAmount(), e.getSource().getType(), e.getDestination().getType()
+on EntityInteractEvent
+  log "steps", e.getEntity().getType(), e.getBlock().getType()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+on BlockPistonRetractEvent
+  log "pulls", e.getBlocks().size()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+on PlayerInteractEntityEvent
+  if way.equals("gives")
+    (e.getPlayer().getInventory() as PlayerInventory).setItemInMainHand(new ItemStack(Material.STICK, 2))
+    e.setCancelled(true)
+  end
+on EntityEquipmentChangedEvent
+  if way.equals("gives")
+    if e.getEntity().getType().equals(EntityType.PLAYER)
+      log "gear"
+    end
+  end
+on PlayerInventorySlotChangeEvent
+  if way.equals("gives")
+    log "slot", e.getSlot(), e.getOldItemStack().getType(), e.getNewItemStack().getType()
+  end
+"#
+
+struct Scene {
+    s: Server
+    ann: usize
+    cases: i32 = 0
+}
+
+impl Scene {
+    fn console(mut self, lines: List<String>) {
+        for l in lines { self.s.rig.console(l) }
+    }
+
+    // Nothing there but Ann and the blocks of `lines`, with the plugin going its `way`.
+    fn sets(mut self, lines: List<String>, way: str) {
+        self.console(["does lets", "kill @e[type=!player]", "fill 2 100 2 7 103 6 air strict"])
+        // What died lies there for a second, and presses a plate down.
+        self.s.rig.tick_n(22)
+        self.console(lines)
+        self.s.rig.tick_n(6)
+        self.console(["does {way}"])
+        self.forget()
+    }
+
+    fn forget(mut self) {
+        self.s.rig.tick_n(1)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    // What the plugin says as `line` is done and for `ticks` after it.
+    fn hears(mut self, line: String, ticks: i32) -> List<String> {
+        self.s.rig.console(line)
+        self.s.rig.tick_n(ticks)
+        return self.heard()
+    }
+
+    fn heard(mut self) -> List<String> {
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.starts_with("[works] ")).map(|l| l[8..].copy())
+        self.s.log.clear()
+        return all
+    }
+
+    // `is` has to be `should`, line by line.
+    fn same(mut self, what: String, is: List<String>, should: List<String>) {
+        self.cases += 1
+        self.s.want(is == should, "{what}:\n  {is.join("\n  ")}\nnot\n  {should.join("\n  ")}")
+    }
+
+    fn holds(mut self, what: String, test: String, should: bool = true) {
+        let said = answer_fast(mut self.s.rig, "execute if {test}")
+        self.s.want(said.contains("passed") == should, "{what}: `{test}` should be {should}: {said}")
+    }
+}
+
+fn drops(t: mut Scene) {
+    let dropper = "setblock 3 100 4 dropper[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:dirt\",count:3\}]\}"
+    for way in ["lets", "refuses"] {
+        let what = "a dropper fills a chest, the plugin {way} it"
+        t.sets([String(dropper), "setblock 4 100 4 chest"], way)
+        let said = t.hears("setblock 3 101 4 redstone_block", 6)
+        var want: List<String> = ["goes DROPPER DIRT 3 0"]
+        if way == "lets" { want.push("moves DIRT 1 DROPPER CHEST") }
+        t.same(what.copy(), said, want)
+        t.holds("{what}: in the dropper", "items block 3 100 4 container.0 dirt[count={if way == "lets" { 2 } else { 3 }}]")
+        t.holds("{what}: in the chest", "items block 4 100 4 container.0 dirt[count=1]", way == "lets")
+
+        let alone = "a dropper drops, the plugin {way} it"
+        t.sets([String(dropper)], way)
+        let heard = t.hears("setblock 3 101 4 redstone_block", 6)
+        var wanted: List<String> = ["goes DROPPER DIRT 3 0"]
+        if way == "lets" { wanted.push("dispenses DIRT 1") }
+        t.same(alone.copy(), heard, wanted)
+        t.holds("{alone}: in the dropper", "items block 3 100 4 container.0 dirt[count={if way == "lets" { 2 } else { 3 }}]")
+    }
+}
+
+fn steps(t: mut Scene) {
+    let pig = "summon pig 5.5 100.5 4.5 \{Silent:1b,attributes:[\{id:\"minecraft:movement_speed\",base:0.0\}]\}"
+    let item = "summon item 5.5 101 4.5 \{Item:\{id:\"minecraft:dirt\",count:1\}\}"
+    for (kind, falls, name) in [("oak", pig, "PIG"), ("oak", item, "ITEM"), ("stone", pig, "PIG")] {
+        let plate = "{kind}_pressure_plate"
+        let named = "steps {name} {plate.to_upper_root()}"
+        t.sets(["setblock 5 100 4 {plate}"], "lets")
+        let once = t.hears(String(falls), 14)
+        t.same("{name} falls on a plate of {kind}", once, [named.copy()])
+        t.holds("{name} falls on a plate of {kind}", "block 5 100 4 {plate}[powered=true]")
+
+        // Refused it's asked again each tick, and not before it's down.
+        t.sets(["setblock 5 100 4 {plate}"], "refuses")
+        let again = t.hears(String(falls), 14)
+        t.cases += 1
+        t.s.want(again.len() >= 4 and again.len() <= 12 and not again.any(|l| l != named), "{name} falls on a plate of {kind}, refused:\n  {again.join("\n  ")}")
+        t.holds("{name} falls on a plate of {kind}, refused", "block 5 100 4 {plate}[powered=false]")
+    }
+    t.sets(["setblock 5 100 4 stone_pressure_plate"], "lets")
+    let of_item = t.hears(String(item), 14)
+    t.same("an item falls on a stone plate", of_item, [])
+    t.holds("an item falls on a stone plate", "block 5 100 4 stone_pressure_plate[powered=false]")
+}
+
+fn pulls(t: mut Scene) {
+    for way in ["lets", "refuses"] {
+        let what = "a sticky piston goes back in, the plugin {way} it"
+        t.sets(["setblock 3 100 4 sticky_piston[facing=east]", "setblock 4 100 4 stone", "setblock 2 100 4 redstone_block"], way)
+        t.holds("{what}: out before", "block 5 100 4 stone")
+        let said = t.hears("setblock 2 100 4 air", 8)
+        t.same(what.copy(), said, ["pulls 1"])
+        t.holds("{what}: in", "block 3 100 4 sticky_piston[extended=false]")
+        t.holds("{what}: the stone pulled", "block 4 100 4 stone", way == "lets")
+        t.holds("{what}: the stone where it was", "block 5 100 4 stone", way == "refuses")
+        t.holds("{what}: air before it", "block 4 100 4 air", way == "refuses")
+    }
+}
+
+fn gives(t: mut Scene) {
+    t.sets(["clear Ann", "item replace entity Ann weapon.mainhand with wheat 3"], "lets")
+    t.s.rig.clients[t.ann].seen.clear()
+    t.console(["summon cow 0.5 100 2.5 \{NoAI:1b\}"])
+    t.s.rig.tick_n(3)
+    let seen = t.s.rig.clients[t.ann].seen.copy()
+    t.s.want(not seen.is_empty(), "Ann is shown no cow")
+    if seen.is_empty() { return }
+    t.console(["does gives"])
+    t.forget()
+    t.s.rig.send(t.ann, packet(ServerboundInteract { entity_id: seen[seen.len() - 1], hand: 0, rest: [0u8, 0u8] }, State.Play))
+    t.s.rig.tick_n(3)
+    let told = t.heard()
+    t.same("sticks given in the middle of a click", told, ["gear", "slot 0 WHEAT STICK"])
+    t.holds("sticks given in the middle of a click", "items entity Ann weapon.mainhand stick[count=2]")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Works.jar")
+    write(jar.copy(), plugin_jar("Works", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "works.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it") and not made.contains("never calls either"), made)
+    var t = Scene { s: Server.start(dir.copy()), ann: 0 }
+    t.console(["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamerule advance_weather false"])
+    t.ann = t.s.join("Ann")
+    t.console(["gamemode survival Ann", "fill -3 99 -3 8 99 8 stone", "fill -3 100 -3 8 104 8 air", "tp Ann 0.5 100 0.5 0 20"])
+    t.s.rig.tick_n(2)
+    t.s.rig.accept_pending(t.ann)
+    t.s.rig.tick_n(2)
+
+    drops(mut t)
+    steps(mut t)
+    pulls(mut t)
+    gives(mut t)
+    t.s.want(t.cases == 14, "{t.cases} cases played and not 14")
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
