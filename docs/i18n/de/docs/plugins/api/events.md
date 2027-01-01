@@ -2076,7 +2076,7 @@ Der Client eines Spielers hat eine benutzerdefinierte Klickaktion gesendet, aus 
 
 ## player_trade
 
-Ein Spieler schließt gleich einen Handel mit einem Dorfbewohner oder fahrenden Händler ab. Das Ereignis wird einmal pro Handel ausgelöst, bevor etwas bezahlt ist, und nur, wenn der Handel zustande käme. Umschalt-Klick und Strg+Q handeln einzeln nacheinander. Ein Abbruch beendet den Klick, die Handel davor bleiben bestehen. Kein Feld lässt sich ändern. Der Handel entfällt auch, wenn ein Handler Inventar, Mauszeiger, Menü, Welt, Spielmodus oder Position des Spielers ändert.
+Ein Spieler schließt gleich einen Handel mit einem Dorfbewohner oder fahrenden Händler ab. Das Ereignis wird einmal pro Handel ausgelöst, bevor etwas bezahlt ist, und nur, wenn der Handel zustande käme. Umschalt-Klick und Strg+Q handeln einzeln nacheinander. Ein Abbruch beendet den Klick, die Handel davor bleiben bestehen. Kein Feld lässt sich ändern. Der Handel entfällt auch, wenn ein Handler die Angebote des Händlers oder Inventar, Mauszeiger, gewählten Schnellzugriffsslot, Menü, Welt, Spielmodus oder Position des Spielers ändert. Wird der Spieler getötet oder der Händler entfernt, geschieht das erst nach dem ganzen Klick. Brich das Ereignis dann ebenfalls ab.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2096,7 +2096,7 @@ Ein Spieler schließt gleich einen Handel mit einem Dorfbewohner oder fahrenden 
 
 ## player_station_take
 
-Ein Spieler entnimmt gleich das Ergebnis einer Steinsäge, eines Webstuhls oder eines Kartentischs. Das Ereignis wird einmal pro Entnahme ausgelöst, bevor etwas verbraucht ist, und nur, wenn die Entnahme zustande käme. Umschalt-Klick, Strg+Q und Doppelklick entnehmen die Ergebnisse einzeln nacheinander. Ein Abbruch beendet den Klick, die Entnahmen davor bleiben bestehen. Kein Feld lässt sich ändern. Die Entnahme entfällt auch, wenn ein Handler Inventar, Mauszeiger, Menü, Welt, Spielmodus oder Position des Spielers ändert. Menüs aus `inventory_open_virtual` lösen es nicht aus.
+Ein Spieler entnimmt gleich das Ergebnis einer Steinsäge, eines Webstuhls oder eines Kartentischs. Das Ereignis wird einmal pro Entnahme ausgelöst, bevor etwas verbraucht ist, und nur, wenn die Entnahme zustande käme. Umschalt-Klick, Strg+Q und Doppelklick entnehmen die Ergebnisse einzeln nacheinander. Ein Abbruch beendet den Klick, die Entnahmen davor bleiben bestehen. Kein Feld lässt sich ändern. Die Entnahme entfällt auch, wenn ein Handler die Auswahl im Menü oder Inventar, Mauszeiger, gewählten Schnellzugriffsslot, Menü, Welt, Spielmodus oder Position des Spielers ändert. Wird der Spieler getötet oder der Block entfernt, geschieht das erst nach dem ganzen Klick. Brich das Ereignis dann ebenfalls ab. Menüs aus `inventory_open_virtual` lösen es nicht aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

@@ -2076,7 +2076,7 @@ A player's client sent a custom click action, from a `custom` click event in a t
 
 ## player_trade
 
-A player is about to take a trade from a villager or wandering trader. It fires once per trade, before anything is paid, and only if the trade would go through. A shift-click or Ctrl+Q makes one trade at a time. Cancelling one stops the click, and the trades before it stay. No field can be changed. The trade is also dropped if a handler changes the player's inventory, cursor, menu, world, game mode or position.
+A player is about to take a trade from a villager or wandering trader. It fires once per trade, before anything is paid, and only if the trade would go through. A shift-click or Ctrl+Q makes one trade at a time. Cancelling one stops the click, and the trades before it stay. No field can be changed. The trade is also dropped if a handler changes the merchant's offers or the player's inventory, cursor, selected hotbar slot, menu, world, game mode or position. Killing the player or removing the merchant waits until the whole click is done, so cancel as well.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -2096,7 +2096,7 @@ A player is about to take a trade from a villager or wandering trader. It fires 
 
 ## player_station_take
 
-A player is about to take the result of a stonecutter, loom or cartography table. It fires once per take, before any input is used up, and only if the take would go through. A shift-click, Ctrl+Q or double-click takes one result at a time. Cancelling one stops the click, and the takes before it stay. No field can be changed. The take is also dropped if a handler changes the player's inventory, cursor, menu, world, game mode or position. Menus from `inventory_open_virtual` don't fire it.
+A player is about to take the result of a stonecutter, loom or cartography table. It fires once per take, before any input is used up, and only if the take would go through. A shift-click, Ctrl+Q or double-click takes one result at a time. Cancelling one stops the click, and the takes before it stay. No field can be changed. The take is also dropped if a handler changes what's selected in the menu or the player's inventory, cursor, selected hotbar slot, menu, world, game mode or position. Killing the player or removing the block waits until the whole click is done, so cancel as well. Menus from `inventory_open_virtual` don't fire it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

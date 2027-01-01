@@ -2076,7 +2076,7 @@ Klient gracza wysłał niestandardową akcję kliknięcia ze zdarzenia `custom` 
 
 ## player_trade
 
-Gracz zaraz dokona wymiany z osadnikiem lub wędrownym handlarzem. Zdarzenie zachodzi raz na każdą wymianę, przed pobraniem zapłaty, i tylko wtedy, gdy wymiana doszłaby do skutku. Shift+kliknięcie i Ctrl+Q dokonują wymian pojedynczo. Anulowanie jednej przerywa kliknięcie, a wcześniejsze pozostają w mocy. Żadnego pola nie można zmienić. Wymiana przepada także wtedy, gdy procedura obsługi zmieni ekwipunek, kursor, menu, świat, tryb gry lub pozycję gracza.
+Gracz zaraz dokona wymiany z osadnikiem lub wędrownym handlarzem. Zdarzenie zachodzi raz na każdą wymianę, przed pobraniem zapłaty, i tylko wtedy, gdy wymiana doszłaby do skutku. Shift+kliknięcie i Ctrl+Q dokonują wymian pojedynczo. Anulowanie jednej przerywa kliknięcie, a wcześniejsze pozostają w mocy. Żadnego pola nie można zmienić. Wymiana przepada także wtedy, gdy procedura obsługi zmieni oferty handlarza albo ekwipunek, kursor, wybrany slot paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Zabicie gracza lub usunięcie handlarza następuje dopiero po zakończeniu całego kliknięcia, więc anuluj też zdarzenie.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -2096,7 +2096,7 @@ Gracz zaraz dokona wymiany z osadnikiem lub wędrownym handlarzem. Zdarzenie zac
 
 ## player_station_take
 
-Gracz zaraz odbierze wynik z przecinarki do kamienia, krosna lub stołu kartograficznego. Zdarzenie zachodzi raz na każdy odbiór, przed zużyciem składników, i tylko wtedy, gdy odbiór doszedłby do skutku. Shift+kliknięcie, Ctrl+Q i podwójne kliknięcie odbierają wyniki pojedynczo. Anulowanie jednego odbioru przerywa kliknięcie, a wcześniejsze pozostają w mocy. Żadnego pola nie można zmienić. Odbiór przepada także wtedy, gdy procedura obsługi zmieni ekwipunek, kursor, menu, świat, tryb gry lub pozycję gracza. Menu z `inventory_open_virtual` go nie wywołują.
+Gracz zaraz odbierze wynik z przecinarki do kamienia, krosna lub stołu kartograficznego. Zdarzenie zachodzi raz na każdy odbiór, przed zużyciem składników, i tylko wtedy, gdy odbiór doszedłby do skutku. Shift+kliknięcie, Ctrl+Q i podwójne kliknięcie odbierają wyniki pojedynczo. Anulowanie jednego odbioru przerywa kliknięcie, a wcześniejsze pozostają w mocy. Żadnego pola nie można zmienić. Odbiór przepada także wtedy, gdy procedura obsługi zmieni wybór w menu albo ekwipunek, kursor, wybrany slot paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Zabicie gracza lub usunięcie bloku następuje dopiero po zakończeniu całego kliknięcia, więc anuluj też zdarzenie. Menu z `inventory_open_virtual` go nie wywołują.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

@@ -2076,7 +2076,7 @@ El cliente de un jugador envió una acción de clic personalizada, de un evento 
 
 ## player_trade
 
-Un jugador está a punto de completar un intercambio con un aldeano o un vendedor ambulante. Se dispara una vez por intercambio, antes de pagar nada, y solo si el intercambio llegaría a hacerse. Mayús+clic o Ctrl+Q hacen los intercambios de uno en uno. Cancelar uno detiene el clic, y los anteriores se mantienen. No se puede cambiar ningún campo. El intercambio también se descarta si un manejador cambia el inventario, el cursor, el menú, el mundo, el modo de juego o la posición del jugador.
+Un jugador está a punto de completar un intercambio con un aldeano o un vendedor ambulante. Se dispara una vez por intercambio, antes de pagar nada, y solo si el intercambio llegaría a hacerse. Mayús+clic o Ctrl+Q hacen los intercambios de uno en uno. Cancelar uno detiene el clic, y los anteriores se mantienen. No se puede cambiar ningún campo. El intercambio también se descarta si un manejador cambia las ofertas del comerciante o el inventario, el cursor, la casilla seleccionada de la barra de acceso rápido, el menú, el mundo, el modo de juego o la posición del jugador. Matar al jugador o eliminar al comerciante no surte efecto hasta que termina todo el clic, así que cancela también.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -2096,7 +2096,7 @@ Un jugador está a punto de completar un intercambio con un aldeano o un vendedo
 
 ## player_station_take
 
-Un jugador está a punto de recoger el resultado de un cortapiedras, un telar o una mesa de cartografía. Se dispara una vez por recogida, antes de gastar nada, y solo si la recogida llegaría a hacerse. Mayús+clic, Ctrl+Q o el doble clic recogen los resultados de uno en uno. Cancelar una recogida detiene el clic, y las anteriores se mantienen. No se puede cambiar ningún campo. La recogida también se descarta si un manejador cambia el inventario, el cursor, el menú, el mundo, el modo de juego o la posición del jugador. Los menús de `inventory_open_virtual` no lo disparan.
+Un jugador está a punto de recoger el resultado de un cortapiedras, un telar o una mesa de cartografía. Se dispara una vez por recogida, antes de gastar nada, y solo si la recogida llegaría a hacerse. Mayús+clic, Ctrl+Q o el doble clic recogen los resultados de uno en uno. Cancelar una recogida detiene el clic, y las anteriores se mantienen. No se puede cambiar ningún campo. La recogida también se descarta si un manejador cambia lo seleccionado en el menú o el inventario, el cursor, la casilla seleccionada de la barra de acceso rápido, el menú, el mundo, el modo de juego o la posición del jugador. Matar al jugador o eliminar el bloque no surte efecto hasta que termina todo el clic, así que cancela también. Los menús de `inventory_open_virtual` no lo disparan.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

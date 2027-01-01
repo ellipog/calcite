@@ -2076,7 +2076,7 @@ Klienten til en spiller sendte en egendefinert klikkhandling, fra en `custom`-kl
 
 ## player_trade
 
-En spiller er i ferd med å gjøre en byttehandel med en landsbyboer eller en omreisende handelsmann. Hendelsen utløses én gang per handel, før noe er betalt, og bare hvis handelen ville gått gjennom. Skift+klikk og Ctrl+Q gjør én handel om gangen. Avbryter du en, stopper klikket, og handlene før den blir stående. Ingen felter kan endres. Handelen faller også bort hvis en handler endrer inventaret, markøren, menyen, verdenen, spillmodusen eller posisjonen til spilleren.
+En spiller er i ferd med å gjøre en byttehandel med en landsbyboer eller en omreisende handelsmann. Hendelsen utløses én gang per handel, før noe er betalt, og bare hvis handelen ville gått gjennom. Skift+klikk og Ctrl+Q gjør én handel om gangen. Avbryter du en, stopper klikket, og handlene før den blir stående. Ingen felter kan endres. Handelen faller også bort hvis en handler endrer tilbudene til handelsmannen eller inventaret, markøren, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. Å drepe spilleren eller fjerne handelsmannen skjer først når hele klikket er ferdig, så avbryt også.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -2096,7 +2096,7 @@ En spiller er i ferd med å gjøre en byttehandel med en landsbyboer eller en om
 
 ## player_station_take
 
-En spiller er i ferd med å ta resultatet fra en steinkutter, en vevstol eller et kartbord. Hendelsen utløses én gang per uttak, før noe er brukt opp, og bare hvis uttaket ville gått gjennom. Skift+klikk, Ctrl+Q og dobbeltklikk tar ett resultat om gangen. Avbryter du et uttak, stopper klikket, og uttakene før det blir stående. Ingen felter kan endres. Uttaket faller også bort hvis en handler endrer inventaret, markøren, menyen, verdenen, spillmodusen eller posisjonen til spilleren. Menyer fra `inventory_open_virtual` utløser den ikke.
+En spiller er i ferd med å ta resultatet fra en steinkutter, en vevstol eller et kartbord. Hendelsen utløses én gang per uttak, før noe er brukt opp, og bare hvis uttaket ville gått gjennom. Skift+klikk, Ctrl+Q og dobbeltklikk tar ett resultat om gangen. Avbryter du et uttak, stopper klikket, og uttakene før det blir stående. Ingen felter kan endres. Uttaket faller også bort hvis en handler endrer det som er valgt i menyen, eller inventaret, markøren, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. Å drepe spilleren eller fjerne blokken skjer først når hele klikket er ferdig, så avbryt også. Menyer fra `inventory_open_virtual` utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

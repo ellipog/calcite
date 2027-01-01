@@ -2076,7 +2076,7 @@ En spelares klient skickade en anpassad klickåtgärd, från en `custom`-klickh�
 
 ## player_trade
 
-En spelare ska just göra en byteshandel med en bybo eller en kringresande handlare. Händelsen utlöses en gång per byte, innan något har betalats, och bara om bytet skulle gå igenom. Shift-klick och Ctrl+Q gör ett byte i taget. Om du avbryter ett stoppas klicket, och bytena före det står kvar. Inga fält kan ändras. Bytet faller också bort om en hanterare ändrar spelarens inventarium, markör, meny, värld, spelläge eller position.
+En spelare ska just göra en byteshandel med en bybo eller en kringresande handlare. Händelsen utlöses en gång per byte, innan något har betalats, och bara om bytet skulle gå igenom. Shift-klick och Ctrl+Q gör ett byte i taget. Om du avbryter ett stoppas klicket, och bytena före det står kvar. Inga fält kan ändras. Bytet faller också bort om en hanterare ändrar handlarens erbjudanden eller spelarens inventarium, markör, valda snabbfältsplats, meny, värld, spelläge eller position. Att döda spelaren eller ta bort handlaren sker först när hela klicket är klart, så avbryt också.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -2096,7 +2096,7 @@ En spelare ska just göra en byteshandel med en bybo eller en kringresande handl
 
 ## player_station_take
 
-En spelare ska just ta resultatet från en stenskärare, en vävstol eller ett kartritningsbord. Händelsen utlöses en gång per uttag, innan något har förbrukats, och bara om uttaget skulle gå igenom. Shift-klick, Ctrl+Q och dubbelklick tar ett resultat i taget. Om du avbryter ett uttag stoppas klicket, och uttagen före det står kvar. Inga fält kan ändras. Uttaget faller också bort om en hanterare ändrar spelarens inventarium, markör, meny, värld, spelläge eller position. Menyer från `inventory_open_virtual` utlöser den inte.
+En spelare ska just ta resultatet från en stenskärare, en vävstol eller ett kartritningsbord. Händelsen utlöses en gång per uttag, innan något har förbrukats, och bara om uttaget skulle gå igenom. Shift-klick, Ctrl+Q och dubbelklick tar ett resultat i taget. Om du avbryter ett uttag stoppas klicket, och uttagen före det står kvar. Inga fält kan ändras. Uttaget faller också bort om en hanterare ändrar det som är valt i menyn eller spelarens inventarium, markör, valda snabbfältsplats, meny, värld, spelläge eller position. Att döda spelaren eller ta bort blocket sker först när hela klicket är klart, så avbryt också. Menyer från `inventory_open_virtual` utlöser den inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
