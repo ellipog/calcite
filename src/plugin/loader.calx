@@ -8373,24 +8373,26 @@ impl PluginHost {
             if scope == SCOPE_LIVE and not self.bindings.lent and self.plugins[i].keeps_live(scope, kind) {
                 if let Backend.Native(_) = self.plugins[i].backend {
                     self.living_lent = true
-                    let out = invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
+                    let out = invoke_lent(mut self.plugins[i], mut self.runtimes, mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
                     self.living_lent = false
                     return out
                 }
             }
             if scope == SCOPE_NET and kind == CALL_KIND_FRAME and self.bindings.net.connection_heap and not self.bindings.lent {
                 if let Backend.Native(_) = self.plugins[i].backend {
-                    return invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
+                    return invoke_lent(mut self.plugins[i], mut self.runtimes, mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
                 }
             }
             // Nor does any other call need a copy that reaches no other plugin, and answers no event, mob
             // or piece of a world, what it does to which is in the bindings themselves (CAL-2141). Not
             // here: the other calls of a live instance, which run in its memory, frames, which change
-            // what the bindings say of their connection, and a reload's, whose clocks are recorded.
+            // what the bindings say of their connection, and a reload's, whose clocks are recorded. Nor a
+            // WASM plugin's in the server scope, the only ones that can load a chunk: the server does that
+            // in the middle of the call, and reads and sets the loader's bindings as it does.
             let plain = kind != CALL_KIND_PROVIDER and kind != CALL_KIND_FRAME and budget != Budget.Service and budget != Budget.Load and not self.plugins[i].keeps_live(scope, kind)
             if plain and not self.bindings.lent and self.bindings.event == none and self.bindings.mob == none and self.bindings.worldgen == none {
-                if let Backend.Native(_) = self.plugins[i].backend {
-                    return invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
+                if (match self.plugins[i].backend { Backend.Native(_) => true, Backend.Wasm(_, _) => scope != SCOPE_SERVER, _ => false }) {
+                    return invoke_lent(mut self.plugins[i], mut self.runtimes, mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
                 }
             }
             return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
@@ -11432,7 +11434,9 @@ fn call_clock(bindings: Bindings) -> u64 {
     return if bindings.service_clock == 0 { bindings.folder_clock } else { bindings.service_clock }
 }
 
-fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool, replay_cap: bool = false) -> Outcome {
+// Where it's `attached`, a WASM plugin's host has the call's bindings already, and `bindings` only what
+// this reads of them.
+fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, handler: String, entry: Entry, scope: u32, load: bool, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool, replay_cap: bool = false, attached: bool = false) -> Outcome {
     // A `sense` call that ran ahead on a worker takes what it came to there (CAL-1801). A replay's
     // takes a run ahead where the recording's turn took one, and only there: its lanes, which only
     // their fuel stops, can finish a call the recording's ran in its turn, as their time stopped
@@ -11513,7 +11517,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let cap_fuel = if not serving or bindings.service_fuel < 0 { 0u64 } else if u64.wrap(bindings.service_fuel) > u64.MAX / wasm.limits.fuel_per_ms { u64.MAX } else { u64.wrap(bindings.service_fuel) * wasm.limits.fuel_per_ms / u64.wrap(FUEL_PER_MS) }
             let cap_ns = if serving { bindings.service_cap_ns } else { 0u64 }
             let capped = not bindings.service_own and ((cap_fuel > 0 and bindings.service_fuel < ms * FUEL_PER_MS) or (cap_ns > 0 and cap_ns < u64.wrap(ms) * 1000000))
-            let state = host.attach(bindings, p.reload_epoch, p.manifest.api_minor, wasm.abi_version & 0xffff)
+            let state = if attached { host.state_addr() } else { host.attach(bindings, p.reload_epoch, p.manifest.api_minor, wasm.abi_version & 0xffff) }
             let ctx = host.begin(scope, load, input)
             var api: (dyn HostV1)? = some(host.wasm_host())
             push_plugin_context(p.manifest.id, handler)
@@ -11591,7 +11595,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let fuel_stop = if let Stop.OutOfFuel(_) = stop.copy() { true } else { false }
             let import_stop = wasm.global_import_stop()
             if (replay_cap and not forced_cutoff) or (capped and not cutoff and not forced_epoch and not forced_cutoff and (epoch or fuel_stop)) {
-                host.end(false)
+                if attached { host.end_call() } else { host.end(false) }
                 let clocked = if replay_cap { forced! } else { Clocked { ms: ms, fault: if epoch { CLOCK_EPOCH } else { CLOCK_FUEL } } }
                 var stopped = p.guard.stopped_outer(budget, ns, some(start), clock_ns(cpu_clock).saturating_sub(cpu_before), clocked)
                 if import_stop < -1 {
@@ -11623,7 +11627,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             if let f = forced {
                 if (f.fault == CLOCK_FUEL or f.fault == CLOCK_EPOCH) and stop == none { wasm.poison_global() }
             }
-            host.end(load and out.fault == none and out.code() >= 0)
+            if attached { host.end_call() } else { host.end(load and out.fault == none and out.code() >= 0) }
             // A call cut short leaves its guest's memory half changed. The next one runs in a new
             // instance, as a library's next call runs in a new heap, so the fault is only its own.
             // A plugin that isn't staying gets none, nor does a service's answer, whose instance
@@ -11684,13 +11688,13 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
     return out
 }
 
-// `invoke` for a call of a native plugin that reaches no other plugin: it's lent the loader's own
-// `bindings`, as a copy of them costs more than most of these calls. One is a call of its live instance
+// `invoke` for a call of a plugin that reaches no other plugin: it's lent the loader's own `bindings`,
+// as a copy of them costs more than most of these calls. One is a call of a native plugin's live instance
 // with the server lent to it, which the server makes for nearly every block entity in each tick
 // (CAL-2676). Another is a frame of a translated connection with a heap of its own, which comes for
 // every packet of every such player. The rest are `invoke_call`'s, such as tasks and commands
-// (CAL-2141).
-fn invoke_lent(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
+// (CAL-2141), and those of a WASM plugin too (CAL-4187).
+fn invoke_lent(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: mut Bindings, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
     let nest = bindings.nest
     let outer = clock_ns(nest)
     set_clock(nest, 0)
@@ -11713,6 +11717,19 @@ fn invoke_lent(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usi
         let frame = if rooted and lib.frame_root != 0 { some(FrameCall { connection: root, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: live }) } else { none }
         let ended = p.guard.run(handler, budget, statuses_fault, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: clock)
         lib.end_lent(mut bindings)
+        ended
+    } else if (if let Backend.Wasm(_, _) = p.backend { true } else { false }) {
+        if let Backend.Wasm(wasm, host) = mut p.backend {
+            bindings.api_minor = p.manifest.api_minor
+            bindings.built_minor = wasm.abi_version & 0xffff
+            let clocks = (bindings.folder_clock, bindings.service_clock)
+            _ = host.lend(mut bindings, epoch)
+            // Those the host had lend the call nothing, and all its limits go by is its clocks.
+            bindings.folder_clock = clocks.0
+            bindings.service_clock = clocks.1
+        }
+        let ended = invoke_backend(mut p, mut runtimes, bindings, handler, Entry.Call, scope, false, budget, kind, subject, input, statuses_fault, attached: true)
+        if let Backend.Wasm(_, host) = mut p.backend { host.end_lent(mut bindings) }
         ended
     } else { Outcome { status: none, fault: none, micros: 0 } }
     bindings.online = online
