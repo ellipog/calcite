@@ -2173,3 +2173,18 @@ A mob is about to turn into another kind. Nothing of the new mob exists yet. Can
 | `kind` | [`handle:registry_entry`](README.md#handles) | no | The entity type it turns into. |
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | no | Why. Later versions may add more. |
 | `player` | [`handle:player`](README.md#handles) | no | The player who shears a mooshroom. Left out for everything else. Optional. |
+
+## block_form
+
+A block is about to form by itself: cobblestone, obsidian, basalt or stone where lava meets something, brittle ice or ice from water, a layer of snow, or concrete from its powder. It fires before the block changes, and not for a change a protected area refuses. Cancelling leaves the block as it is, and the server may ask again the next time the block updates. What a player, a mob, a command or a plugin places doesn't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `state` | `u32` | no | The runtime block-state ID it has now. |
+| `result` | `u32` | yes | The runtime block-state ID it gets. It can be changed to any block but a liquid or, where `state` is a concrete powder, a concrete powder. |

@@ -2173,3 +2173,18 @@ Eine Kreatur verwandelt sich gleich in eine andere Art. Von der neuen gibt es no
 | `kind` | [`handle:registry_entry`](README.md#handles) | nein | Der Entitätstyp, in den sie sich verwandelt. |
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nein | Der Grund. Spätere Versionen können weitere ergänzen. |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der eine Mooshroom schert. Fehlt in allen anderen Fällen. Optional. |
+
+## block_form
+
+Ein Block entsteht gleich von selbst: Bruchstein, Obsidian, Basalt oder Stein, wo Lava auf etwas trifft, brüchiges Eis oder Eis aus Wasser, eine Schneeschicht oder Beton aus seinem Trockenbeton. Das Ereignis tritt ein, bevor sich der Block ändert, und nicht bei einer Änderung, die ein geschützter Bereich verweigert. Bei einem Abbruch bleibt der Block, wie er ist, und der Server kann bei der nächsten Aktualisierung des Blocks erneut fragen. Was ein Spieler, ein Mob, ein Befehl oder ein Plugin platziert, löst es nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `state` | `u32` | nein | Die Laufzeit-ID seines jetzigen Blockzustands. |
+| `result` | `u32` | ja | Die Laufzeit-ID des Blockzustands, den er bekommt. Möglich ist jeder Block außer einer Flüssigkeit und, wenn `state` ein Trockenbeton ist, einem Trockenbeton. |

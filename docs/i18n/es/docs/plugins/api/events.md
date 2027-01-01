@@ -2173,3 +2173,18 @@ Una criatura está a punto de convertirse en otra. De la nueva todavía no exist
 | `kind` | [`handle:registry_entry`](README.md#handles) | no | El tipo de entidad en el que se convierte. |
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | no | El motivo. Versiones posteriores pueden añadir más. |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador que esquila una champivaca. No está en los demás casos. Opcional. |
+
+## block_form
+
+Un bloque va a formarse por sí solo: roca, obsidiana, basalto o piedra donde la lava toca algo, hielo quebradizo o hielo a partir de agua, una capa de nieve, u hormigón a partir de su polvo. Se dispara antes de que el bloque cambie, y no por un cambio que rechaza una zona protegida. Si se cancela, el bloque queda como está y el servidor puede volver a preguntar la próxima vez que el bloque se actualice. Lo que coloca un jugador, un mob, un comando o un plugin no lo dispara.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque. |
+| `state` | `u32` | no | El ID de estado de bloque en tiempo de ejecución que tiene ahora. |
+| `result` | `u32` | sí | El ID de estado de bloque en tiempo de ejecución que recibe. Puede ser cualquier bloque menos un líquido o, si `state` es un polvo de hormigón, un polvo de hormigón. |

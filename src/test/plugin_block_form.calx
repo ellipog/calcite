@@ -1,0 +1,240 @@
+/// Blocks that form by themselves: plugins hear of each before it does, and may refuse it or have
+/// another block form, with the weather's ice and snow too.
+module test.plugin_block_form
+
+import plugin.loader.{Notice}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
+
+// What it does goes by where the block is: for a case, by its row's z, and for the weather by its x.
+const CODE: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, to_bytes}
+import calcite.world_tools.{CAUSE_FLUID_FORM, Guard, mask_of, set_guards}
+import std.nbt.{Tag}
+
+@plugin(id: "forms", api: "1.185")
+pub struct Forms {
+    guard: GuardRow
+    form: Form
+}
+
+@on("tick_start")
+pub fn guard_row(ctx: GlobalCtx, _e: Event) ! AbiError {
+    let row = Guard { min: BlockPos { x: 0, y: -64, z: 40 }, max: BlockPos { x: 60, y: 0, z: 47 }, deny: mask_of([CAUSE_FLUID_FORM]) }
+    try set_guards(ctx, try ctx.world_by_name(String("minecraft:overworld")), [row])
+}
+
+fn turn(ctx: RegionCtx, block: str) ! AbiError {
+    let state = try ctx.block_state_resolve(String(block))
+    try ctx.event_set_field(String("result"), to_bytes(Tag.Int(i32.wrap(state))))
+}
+
+@on("block_form")
+pub fn form(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = e.get<BlockPos>("pos")!
+    let (state, result) = (e.get<u32>("state")!, e.get<u32>("result")!)
+    // A powder a piston pushed isn't set down yet.
+    let there = try ctx.block_get(World { raw: e.get<u64>("world")! }, at)
+    assert(there == state or (at.x == 47 and (try ctx.block_state_name(there)).contains("moving_piston")))
+    try ctx.log(LOG_LEVEL_INFO, "{at.x} {at.y} {at.z} {try ctx.block_state_name(state)} {try ctx.block_state_name(result)}")
+    if at.x >= 64 {
+        if at.x % 3 == 1 { try Event.cancel(ctx, true) }
+        if at.x % 3 == 2 { try turn(ctx, "minecraft:diamond_block") }
+        return
+    }
+    if at.z / 10 == 1 { try Event.cancel(ctx, true) }
+    if at.z / 10 == 2 { try turn(ctx, "minecraft:diamond_block") }
+    if at.z / 10 == 5 { try turn(ctx, "minecraft:air") }
+    if at.z / 10 == 3 {
+        if (try ctx.block_state_name(state)).contains("concrete_powder") {
+            let err(x) = turn(ctx, "minecraft:blue_concrete_powder") else panic("took another powder")
+            assert(x.code == STATUS_BAD_ARGUMENT)
+        }
+        for bad in [-1, 2147483647, i32.wrap(try ctx.block_state_resolve(String("minecraft:water"))), i32.wrap(try ctx.block_state_resolve(String("minecraft:lava[level=3]")))] {
+            let err(x) = ctx.event_set_field(String("result"), to_bytes(Tag.Int(bad))) else panic("took {bad}")
+            assert(x.code == STATUS_BAD_ARGUMENT)
+        }
+        let err(x) = ctx.event_set_field(String("state"), to_bytes(Tag.Int(1))) else panic("changed the state")
+        assert(x.code == STATUS_DENIED)
+    }
+}
+"#
+
+// How each row's handler takes it: let through, cancelled, another block, refused edits, and a guard
+// that refuses what fluids form first.
+const ROWS: [(str, i32); 5] = [("allow", 2), ("cancel", 12), ("swap", 22), ("bad edits", 32), ("guard", 42)]
+
+// A block that forms: the commands that bring it about, with its place as X and Z; how long it takes;
+// and what it was and would be.
+struct Case {
+    x: i32
+    setup: List<str>
+    ticks: i32 = 0
+    from: str
+    to: str
+    fluid: bool = true
+}
+
+// The place of a powder that a piston pushed, which the handler knows too.
+const PUSHED: i32 = 47
+
+const PIT: str = "fill X-1 -60 Z-1 X+1 -58 Z+1 stone"
+
+fn cases() -> List<Case> {
+    return [
+        Case { x: 5, setup: ["setblock X -60 Z lava", "setblock X -59 Z water"], from: "lava", to: "obsidian" },
+        Case { x: 11, setup: ["setblock X -60 Z lava[level=1]", "setblock X -59 Z water"], from: "lava", to: "cobblestone" },
+        Case { x: 17, setup: ["setblock X -61 Z soul_soil", "setblock X -60 Z lava", "setblock X+1 -60 Z blue_ice"], from: "lava", to: "basalt" },
+        Case { x: 23, setup: ["setblock X -60 Z water", "setblock X+1 -60 Z blue_ice"], from: "water", to: "brittle_ice" },
+        Case { x: 29, setup: [PIT, "fill X -59 Z X -58 Z air", "setblock X -60 Z water", "setblock X -59 Z lava"], ticks: 40, from: "water", to: "stone" },
+        Case { x: 35, setup: ["setblock X -60 Z white_concrete_powder", "setblock X -59 Z water"], from: "white_concrete_powder", to: "white_concrete", fluid: false },
+        Case { x: 41, setup: [PIT, "fill X -59 Z X -58 Z air", "setblock X -60 Z water", "summon falling_block X.5 -57 Z.5 \{BlockState:\"minecraft:red_concrete_powder\",Time:1\}"], ticks: 40, from: "red_concrete_powder", to: "red_concrete", fluid: false },
+        // The piston sets the powder down before the water gets to it.
+        Case { x: PUSHED, setup: ["setblock X-2 -60 Z piston[facing=east]", "setblock X-1 -60 Z lime_concrete_powder", "setblock X+1 -60 Z water", "setblock X-2 -60 Z+1 redstone_block"], ticks: 4, from: "lime_concrete_powder", to: "lime_concrete", fluid: false },
+    ]
+}
+
+// `X+1` and the like in `command` worked out.
+fn placed(command: str, x: i32, z: i32) -> String {
+    var out = String(command)
+    for (name, at) in [("X", x), ("Z", z)] {
+        out = out.replace("{name}-2", "{at - 2}").replace("{name}-1", "{at - 1}").replace("{name}+1", "{at + 1}").replace("{name}", "{at}")
+    }
+    return out
+}
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugin")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn is_block(rig: mut Rig, x: i32, y: i32, z: i32, block: str) -> bool {
+    return answer(mut rig, "execute if block {x} {y} {z} minecraft:{block}").contains("Test passed")
+}
+
+fn formed(rig: mut Rig, row: str, z: i32, c: Case) {
+    _ = heard(mut rig)
+    for command in c.setup { rig.console(placed(command, c.x, z)) }
+    if c.ticks > 0 { rig.tick_n(c.ticks) }
+    let told = heard(mut rig)
+    let guarded = row == "guard" and c.fluid
+    let want = if row == "cancel" or guarded { c.from } else if row == "swap" { "diamond_block" } else { c.to }
+    assert(is_block(mut rig, c.x, -60, z, want), "{row}: {c.to} isn't {want}; heard {told}")
+    if guarded {
+        assert(told.is_empty(), "{row}: {c.to} heard {told}")
+    } else {
+        // One that's cancelled may be asked about again.
+        assert(told.len() == 1 or (row == "cancel" and told.len() > 1), "{row}: {c.to} heard {told}")
+        for line in told {
+            let parts = line.split(" ")
+            assert(parts.len() == 5 and line.starts_with("{c.x} -60 {z} minecraft:{c.from}") and parts[4].starts_with("minecraft:{c.to}"), "{row}: {c.to} heard {line}")
+        }
+    }
+    rig.console("fill {c.x - 2} -60 {z - 1} {c.x + 1} -57 {z + 1} air")
+}
+
+// Air in place of what powder hardens to leaves nothing behind, no item either.
+fn cleared(rig: mut Rig) {
+    _ = heard(mut rig)
+    rig.console("setblock 5 -60 52 white_concrete_powder")
+    rig.console("setblock 5 -59 52 water")
+    let told = heard(mut rig)
+    assert(told.len() == 1 and is_block(mut rig, 5, -60, 52, "air"), "air: heard {told}")
+    assert(not answer(mut rig, "execute if entity @e[type=item]").contains("Test passed"), "the powder dropped")
+    rig.console("setblock 5 -59 52 air")
+}
+
+// Snow and ice in the cold: x by threes lets them form, cancels them and has diamond blocks instead.
+fn weather(rig: mut Rig) {
+    rig.console("fillbiome 64 -64 0 95 -40 31 minecraft:snowy_plains")
+    for z in 0..16 { rig.console("fill 80 -61 {2 * z} 95 -61 {2 * z} water") }
+    rig.console("gamerule max_snow_accumulation_height 3")
+    rig.console("weather rain 100000")
+    rig.console("gamerule random_tick_speed 400")
+    _ = heard(mut rig)
+    rig.tick_n(60)
+    rig.console("gamerule random_tick_speed 0")
+    let told = heard(mut rig)
+    let what = ["water[level=0] minecraft:ice", "air minecraft:snow[layers=1]", "snow[layers=1] minecraft:snow[layers=2]"]
+    for w in what { assert(told.any(|l| l.ends_with(" minecraft:{w}")), "nothing heard of {w} in {told.len()} lines") }
+    var found = [0, 0, 0]
+    for x in 64..96 {
+        for (block, y) in [("snow", -60), ("ice", -61), ("diamond_block", -60), ("diamond_block", -61)] {
+            let said = answer(mut rig, "fill {x} {y} 0 {x} {y} 31 structure_void replace minecraft:{block}")
+            if said.contains("No blocks were filled") { continue }
+            assert((x % 3 == 0) == (block != "diamond_block") and x % 3 != 1, "{block} at {x} {y}: {said}")
+            found[usize.wrap(x % 3)] += 1
+        }
+    }
+    assert(found[0] > 0 and found[2] > 0, "{found}")
+}
+
+fn scene(start: own Rig) -> Rig {
+    var rig = start
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    for area in ["0 0 63 63", "64 0 95 31"] { rig.console("forceload add {area}") }
+    for _ in 0..400 {
+        rig.tick()
+        if answer(mut rig, "execute if loaded 63 0 63").contains("Test passed") and answer(mut rig, "execute if loaded 95 0 31").contains("Test passed") { break }
+    }
+    rig.tick_n(5)
+    for (row, z) in ROWS {
+        for c in cases() { formed(mut rig, row, z, c) }
+    }
+    cleared(mut rig)
+    weather(mut rig)
+    return rig
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BLOCK_FORM_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["forms"], join(dir.copy(), "world"), exists("{dir}/plugins/forms.wasm"))
+        var rig = scene(start)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_BLOCK_FORM_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["forms"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/forms.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_BLOCK_FORM_FIXTURES")
+    let publish = "CALCITE_BUILD_BLOCK_FORM_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["forms"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "forms", String(CODE), "\"events\", \"world_write\"", runtime == "wasm", "1.185"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_block_form", "CALCITE_BLOCK_FORM_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_block_form", "CALCITE_BLOCK_FORM_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} blocks forming and 1 and 4 worker replay")
+    }
+    println("ok")
+}
