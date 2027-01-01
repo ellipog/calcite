@@ -91,7 +91,7 @@ import plugin.abi_v1.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_MI
 import plugin.abi_v1.{CHUNK_SECTION_SIZE, ChunkSection, FEATURE_WORLDGEN, PROVIDER_WORLDGEN, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_DENSITY_FUNCTION, SCOPE_WORLDGEN, StageInfo}
 import plugin.worldgen.{Generation, SectionEdits}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
-import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, Previewing, count_rows, fits_page}
+import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, MAX_PREVIEWS, Previewing, count_rows, fits_page}
 import world.change_log.{MISSED_UNKNOWN}
 import world.guards.{GUARD_PAGE, GuardMessage, GuardSet, MAX_COMPONENT, MAX_MESSAGE, MAX_NAMES, read_guards}
 import world.chunk.{Chunk}
@@ -187,8 +187,6 @@ const PLAYER_TRIPS: usize = 8
 
 /// The most edits one call queues, for which the loader sets numbers aside.
 pub const MAX_CALL_EDITS: usize = 256
-/// The most chunks one `world_delete_chunks` takes.
-pub const MAX_DELETED_CHUNKS: usize = 4096
 
 /// The largest natural hatch from one thrown egg.
 pub const MAX_EGG_HATCH: i32 = 4
@@ -841,9 +839,9 @@ pub interface LentWorlds {
     fn edit_room(self, dim: usize, plugin: String) -> usize {
         return 0
     }
-    /// Whether another plugin than `plugin` guards some of the chunk at `cx`, `cz` in world `dim`.
-    fn chunk_guarded(self, dim: usize, plugin: String, cx: i32, cz: i32) -> bool {
-        return true
+    /// How many previews of `plugin` in world `dim` haven't ended.
+    fn previews(self, dim: usize, plugin: String) -> usize {
+        return 0
     }
     /// The guards of `plugin` in world `dim`, as `read_guards` takes them; none where the world is
     /// out of reach.
@@ -2206,7 +2204,6 @@ pub struct Effects {
     /// The edits it queued and ended, each with its world.
     pub edits: List<(u64, EditJob)> = []
     pub edits_ended: List<(u64, i64)> = []
-    pub chunk_deletes: List<(u64, List<(i32, i32)>)> = []
     /// How far it has read the rows of edits that forget those read.
     pub edits_read: List<(u64, i64, i64)> = []
 }
@@ -2958,6 +2955,8 @@ pub struct Bindings {
     pub edit_serial: i64 = 0
     /// The bytes of the edits the plugin's calls before this one queued since the last tick, by world.
     pub edits_waiting: List<(u64, usize)> = []
+    /// How many of those are previews, by world.
+    pub previews_waiting: List<u64> = []
     /// The worlds the plugin watches the changes of.
     pub watching: List<u64> = []
     pub secondary_break: bool = false
@@ -3171,6 +3170,7 @@ pub struct CallAside {
     travelling: (String, usize, i64, List<(u64, usize)>)?
     edit_serial: i64
     edits_waiting: List<(u64, usize)>
+    previews_waiting: List<u64>
     watching: List<u64>
     secondary_break: bool
     online: Shared<List<OnlinePlayer>>?
@@ -3231,7 +3231,7 @@ impl Bindings {
         self.fill_online()
         let held = CallAside {
             menu_owner: self.menu_owner.take(), menu_serial: self.menu_serial, mining: self.mining.take(), batch_mining: self.batch_mining.take(),
-            restoring: self.restoring.take(), resolving: self.resolving.take(), travelling: self.travelling.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), watching: self.watching.copy(),
+            restoring: self.restoring.take(), resolving: self.resolving.take(), travelling: self.travelling.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), previews_waiting: self.previews_waiting.copy(), watching: self.watching.copy(),
             secondary_break: self.secondary_break, online: self.online.take(), everyone: self.everyone.take(), profiles: self.profiles.take(), worlds: self.worlds.take(), owners: self.owners.take(),
             region: self.region, region_world: self.region_world, region_player: self.region_player, unrouted: self.unrouted, service_clock: self.service_clock,
             whole: self.whole, placed: self.placed.take(), ordered: self.ordered.take(), in_level: self.in_level, midway: self.midway, plugin: self.plugin,
@@ -3244,6 +3244,7 @@ impl Bindings {
         self.menu_serial = 0
         self.edit_serial = 0
         self.edits_waiting = []
+        self.previews_waiting = []
         self.watching = []
         self.secondary_break = false
         self.region = 0
@@ -3271,6 +3272,7 @@ impl Bindings {
         self.travelling = held.travelling
         self.edit_serial = held.edit_serial
         self.edits_waiting = held.edits_waiting
+        self.previews_waiting = held.previews_waiting
         self.watching = held.watching
         self.secondary_break = held.secondary_break
         self.online = held.online
@@ -10464,7 +10466,10 @@ impl HostV1 for CoreHost {
         }
         var e = s.value.changes()
         let left = edits_left(levels.edit_room(dim, id), s.value.bindings!.edits_waiting, e.value.edits, world.raw)
-        if e.value.edits.len() >= MAX_CALL_EDITS or left == 0 or not s.value.reserve(64 + feature.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        var previews = levels.previews(dim, id)
+        for at in s.value.bindings!.previews_waiting { if at == world.raw { previews += 1 } }
+        for (at, job) in e.value.edits { if at == world.raw and job.previewing != none { previews += 1 } }
+        if previews >= MAX_PREVIEWS or e.value.edits.len() >= MAX_CALL_EDITS or left == 0 or not s.value.reserve(64 + feature.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         out = serial + i64.wrap(e.value.edits.len())
         let what = Previewing { feature: feature.copy(), at: (pos.x, pos.y, pos.z), seed: seed }
         e.value.edits.push((world.raw, EditJob { id: out, plugin: id, flags: 0, rate: 1, rows: [], total: 1, previewing: some(what) }))
@@ -10511,31 +10516,6 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(0) { return exhausted(s) }
         var e = s.value.changes()
         e.value.edits_read.push((world.raw, edit, from))
-        return leave(s, e, STATUS_OK)
-    }
-
-    fn world_delete_chunks(mut self, ctx: CtxToken, world: AbiHandle, chunks: List<u8>, out: mut List<u8>) -> i32 {
-        if chunks.is_empty() or chunks.len() % 8 != 0 or chunks.len() > MAX_DELETED_CHUNKS * 8 { return STATUS_BAD_ARGUMENT }
-        let (levels, dim, id) = match self.own_world(world) {
-            ok(found) => found,
-            err(status) => return status,
-        }
-        // One a plugin opened goes whole with `world_delete`, and isn't open as a start deletes these.
-        if world.generation() == 2 { return STATUS_UNSUPPORTED }
-        var listed = List<(i32, i32)>()
-        var each = List<u8>()
-        for i in 0..chunks.len() / 8 {
-            let (cx, cz) = (i32.wrap(i64(u32_le(chunks, i * 8))), i32.wrap(i64(u32_le(chunks, i * 8 + 4))))
-            if cx < -1875000 or cx >= 1875000 or cz < -1875000 or cz >= 1875000 { return STATUS_BAD_ARGUMENT }
-            let refused = levels.chunk_guarded(dim, id, cx, cz)
-            each.push(if refused { 1 } else { 0 })
-            if not refused { listed.push((cx, cz)) }
-        }
-        var s = unsafe { state_at(self.state) }
-        if not s.value.reserve(chunks.len()) { return exhausted(s) }
-        var e = s.value.changes()
-        if not listed.is_empty() { e.value.chunk_deletes.push((world.raw, listed)) }
-        out = each
         return leave(s, e, STATUS_OK)
     }
 

@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `name` | `str` | Die ID der neuen Dimension im Namensraum des Plugins. |
-| `settings` | `bytes` | Ein NBT-Compound mit `dimension_type` (String), `generator` (String, ID der Vanilla-Rauscheinstellungen) und `seed` (Long). Optional sind `storage` (String, standardmäßig `anvil` oder der Name einer `storage_claim`-Registrierung eines Plugins) und `source` (String, Name einer Anvil-Vorlage, nur bei `anvil` und noch nicht vorhandenem Ziel). Ab API 1.11 kann der String `like` anstelle von `dimension_type`, `generator` und `seed` eine geladene Welt benennen. Die neue Welt wird dann auf dieselbe Weise generiert, ohne dass das Plugin den Seed der Vorlage erfährt. Ab API 1.184 kopiert `source_area`, ein Int-Array aus dem kleinsten x und z und dem größten x und z in Blöcken, nur die Regionsdateien der Vorlage, die einen Block dieses Bereichs enthalten. Der Rest wird generiert. |
+| `settings` | `bytes` | Ein NBT-Compound mit `dimension_type` (String), `generator` (String, ID der Vanilla-Rauscheinstellungen) und `seed` (Long). Optional sind `storage` (String, standardmäßig `anvil` oder der Name einer `storage_claim`-Registrierung eines Plugins) und `source` (String, Name einer Anvil-Vorlage, nur bei `anvil` und noch nicht vorhandenem Ziel). Ab API 1.11 kann der String `like` anstelle von `dimension_type`, `generator` und `seed` eine geladene Welt benennen. Die neue Welt wird dann auf dieselbe Weise generiert, ohne dass das Plugin den Seed der Vorlage erfährt. Ab API 1.184 kopiert `source_area`, ein Int-Array aus dem kleinsten x und z und dem größten x und z in Blöcken, nur die Regionsdateien der Vorlage, die einen Block dieses Bereichs enthalten. Der Rest wird generiert, und dauerhaft geladene Chunks der Vorlage werden nicht übernommen. Wie `source` wird es ignoriert, wenn es die Welt schon gibt. |
 
 Ergebnis: [`handle:world`](README.md#handles). Die Welt mit dem Status pending.
 
@@ -961,7 +961,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## world_feature_preview
 
-Merkt vor, ein Feature wie `minecraft:oak` an einer beliebigen Position einer Welt zu erproben, ohne die Welt zu ändern. Dafür werden die neun Chunks um die Position geladen, und pro Welt wird höchstens ein Feature je Tick erprobt. Mit `world_edit_read` verfolgst du den Fortschritt und erhältst die Blöcke und Blockentitätsdaten, die es setzen würde, als Zeilen für `world_edit`. Mit `world_edit_end` gibst du die Vorschau frei. Jede Zeile erwartet den bisherigen Block. Über `world_edit` eingereicht, beachten die Zeilen deshalb die Schutzbereiche anderer Plugins, lassen sich rückgängig machen und überschreiben nichts, was sich seither geändert hat. Features aus Datenpaketen und Feature-Typen von Plugins funktionieren ebenfalls. Derselbe Seed liefert in einer unveränderten Welt dieselben Zeilen. Die Zeilen enthalten nicht alles, was `/place feature` tut: Entitäten fehlen und werden als fehlgeschlagen gezählt, Block-Ticks und Nachbar-Updates fehlen ebenfalls. Ein unbekanntes Feature endet gestoppt mit 1 Fehlschlag. Eines, das keinen Platz findet, endet als fertig, meist ohne Zeilen. Gibt `bad_argument` für eine ID ohne Namensraum oder eine Position außerhalb der Welt zurück und `budget_exceeded`, wenn kein Platz mehr frei ist.
+Merkt vor, ein Feature wie `minecraft:oak` an einer beliebigen Position einer Welt zu erproben, ohne die Welt zu ändern. Dafür werden die neun Chunks um die Position geladen, und pro Welt wird höchstens ein Feature je Tick erprobt. Mit `world_edit_read` verfolgst du den Fortschritt und erhältst die Blöcke und Blockentitätsdaten, die es setzen würde, als Zeilen für `world_edit`. Mit `world_edit_end` gibst du die Vorschau frei. Jede Zeile erwartet den bisherigen Block. Über `world_edit` eingereicht, beachten die Zeilen deshalb die Schutzbereiche anderer Plugins, lassen sich rückgängig machen und überschreiben nichts, was sich seither geändert hat. Features aus Datenpaketen und Feature-Typen von Plugins funktionieren ebenfalls. Derselbe Seed liefert in einer unveränderten Welt dieselben Zeilen. Die Zeilen enthalten nicht alles, was `/place feature` tut: Entitäten fehlen und werden als fehlgeschlagen gezählt, Block-Ticks und Nachbar-Updates fehlen ebenfalls. Ein unbekanntes Feature endet gestoppt mit -1 in `failed`, eines, das mittendrin fehlschlägt, mit -2, beide ohne Zeilen. Steht dort bei einem gestoppten 0 oder mehr, hat der Platz nicht gereicht und die Zeilen sind unvollständig. Eines, das keinen Platz findet, endet als fertig, meist ohne Zeilen. Gibt `bad_argument` für eine ID ohne Namensraum oder eine Position außerhalb der Welt zurück und `budget_exceeded`, wenn kein Platz mehr frei ist oder schon 64 Vorschauen des Plugins in dieser Welt warten.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -982,7 +982,7 @@ Ergebnis: `i64`. Die Nummer der Vorschau, wie bei einer Bearbeitung.
 
 ## world_template_list
 
-Die Weltvorlagen, die der Serverbetreiber in `world-templates` abgelegt hat und die `world_create` als `source` annimmt. Jede Zeile enthält den Namen, ein Leerzeichen und den Zeitpunkt der letzten Änderung des Ordners `region` in Unix-Millisekunden, die neueste zuerst. Betreiber können dort Backups ablegen, aus denen ein Plugin wiederherstellt. Jeder Aufruf liest vom Datenträger, also nicht in jedem Tick aufrufen. Listet höchstens 4.096 Vorlagen und lässt Ordner aus, die keinen Ordner `region` enthalten oder deren Namen `source` nicht annimmt. Gibt `unsupported` zurück, wenn kein Ordner eingestellt ist, `io_error`, wenn er nicht lesbar ist, und `budget_exceeded`, wenn Plugins in diesem Tick zu lange auf Dateien gewartet haben.
+Die Weltvorlagen, die der Serverbetreiber in `world-templates` abgelegt hat und die `world_create` als `source` annimmt. Jede Zeile enthält den Namen, ein Leerzeichen und den Zeitpunkt der letzten Änderung des Ordners `region` in Unix-Millisekunden, die neueste zuerst. Spätere Versionen können nach einem weiteren Leerzeichen mehr anhängen, lies den Zeitpunkt also nur bis zum nächsten. Er gibt an, wann in dem Ordner zuletzt Dateien hinzukamen oder entfernt wurden. Ein an Ort und Stelle aktualisiertes Backup behält deshalb den alten. Betreiber können dort Backups ablegen, aus denen ein Plugin wiederherstellt. Jeder Aufruf liest vom Datenträger, also nicht in jedem Tick aufrufen. Listet höchstens 4.096 Vorlagen, bei mehr nicht unbedingt die neuesten, und lässt Ordner aus, die keinen Ordner `region` enthalten oder deren Namen `source` nicht annimmt. Gibt `unsupported` zurück, wenn kein Ordner eingestellt ist, `io_error`, wenn er nicht lesbar ist, und `budget_exceeded`, wenn Plugins in diesem Tick zu lange auf Dateien gewartet haben.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -993,22 +993,3 @@ int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t ou
 ```
 
 Ergebnis: `str`. Die Zeilen, leer, wenn es keine gibt.
-
-## world_delete_chunks
-
-Fordert das endgültige Löschen von Chunks einer Welt an, die der Server selbst speichert, samt ihren Entitäten und Points of Interest. Das geschieht beim nächsten Serverstart, bevor etwas geladen wird. Bis dahin bleiben die Chunks bestehen und können sich noch ändern. Beim nächsten Laden werden sie neu generiert, ihre Nachbarn aber nicht, sodass Bäume und Strukturen am Rand abgeschnitten sein können. Das lässt sich nicht rückgängig machen. Um einen Bereich zurückzusetzen, kopiere ein Backup oder eine mit `like` geöffnete Welt darüber. Das Serverlog nennt die Anforderung und weist darauf hin, dass die Chunks erhalten bleiben, wenn `data/calcite/delete-chunks.txt` aus dem Weltordner entfernt wird. Ein Hot Restart löscht nichts. Chunks, in die der Schutzbereich eines anderen Plugins reicht, der Änderungen durch Plugins verbietet, werden ausgelassen. Höchstens 65.536 Chunks warten gleichzeitig. Was nicht mehr passt, wird protokolliert und bleibt bestehen. Gibt `unsupported` für eine von einem Plugin geöffnete Welt zurück, die `world_delete` ganz löscht, und `bad_argument` für keine Chunks, mehr als 4.096 oder einen außerhalb der Welt.
-
-| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
-| --- | --- | --- | --- | --- | --- |
-| 618 | 1.184 | global, server, live | `world_write` | `core` | versionsunabhängig |
-
-```c
-int32_t calcite_v1_world_delete_chunks(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint8_t* out_ptr, size_t out_cap);
-```
-
-| Parameter | Typ | Beschreibung |
-| --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Die Welt. |
-| `chunks` | `bytes` | Little-Endian-Paare aus `i32`, jeweils x und z eines Chunks in Chunks. |
-
-Ergebnis: `bytes`. Ein Byte je Chunk, in derselben Reihenfolge: 0, wenn er gelöscht wird, 1, wenn der Schutzbereich eines anderen Plugins es verboten hat.

@@ -34,6 +34,7 @@ import storage.rescue.{JournalSetup, Recovery, recover}
 import test.disconnect_journal_save.{stop_server, wait_saves}
 import test.support.hostile.{Rig, answer, click_slot, load_vanilla_data_for, open_server_on, packet, stopped, use_on}
 import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
+import world.edits.{MAX_PREVIEWS}
 import world.pos.{BlockPos}
 import world.random_sequences.{RandomSequences}
 
@@ -84,8 +85,10 @@ pub struct Smith {
     unturn: Unturn
     part_size: PartSize
     try_feature: TryFeature
+    try_many: TryMany
     rows_alike: RowsAlike
     notify: Notify
+    notify_from: NotifyFrom
     file_written: FileWritten
     file_read: FileRead
 }
@@ -430,6 +433,19 @@ pub fn try_feature(ctx: GlobalCtx, name: String, x: i32, y: i32, z: i32, seed: i
     return Text.plain(match preview_feature(ctx, world, feature, at(x, y, z), i64(seed)) { ok(n) => "trying {n}.", err(e) => "failed {e.code}." })
 }
 
+// Queues previews of an oak until no more are taken.
+@command("trymany")
+pub fn try_many(ctx: GlobalCtx, most: i32) -> Text {
+    let ok(world) = overworld(ctx) else return Text.plain("failed.")
+    var (n, last) = (0, 0i64)
+    while n < most {
+        let ok(number) = preview_feature(ctx, world, "minecraft:oak", at(24, -60, 24), i64(n)) else break
+        n += 1
+        last = number
+    }
+    return Text.plain("queued {n} last {last}.")
+}
+
 // Whether two previews gave the same rows, and how many of the first's have block entity data.
 fn rows_of_both(ctx: GlobalCtx, a: i64, b: i64) -> String ! AbiError {
     let world = try overworld(ctx)
@@ -448,6 +464,13 @@ pub fn rows_alike(ctx: GlobalCtx, a: i32, b: i32) -> Text { return Text.plain(ma
 pub fn notify(ctx: GlobalCtx, most: String, least: String) -> Text {
     let id = Uuid { most: u64.parse(most)!, least: u64.parse(least)! }
     return Text.plain(match kit.tell_uuid(ctx, id, Text.plain("psst {least}")) { ok(told) => "told {told}.", err(e) => "failed {e.code}." })
+}
+
+// The same from a region's own handler.
+@command("notifyfrom")
+pub fn notify_from(ctx: RegionCtx, most: String, least: String) -> Text {
+    let id = Uuid { most: u64.parse(most)!, least: u64.parse(least)! }
+    return Text.plain(match kit.tell_uuid(ctx, id, Text.plain("over {least}")) { ok(told) => "told {told}.", err(e) => "failed {e.code}." })
 }
 
 fn counted(ctx: GlobalCtx, name: String) -> String ! AbiError {
@@ -1268,7 +1291,17 @@ fn previews(rig: mut Rig) {
     assert(number_after(data, "data") == 1, "a bonus chest without its loot: {data}")
 
     let (_, unknown) = tried(mut rig, "no_such_feature", "24 -60 24")
-    assert(unknown.contains("phase 3 ") and unknown.contains("failed 1 undo 0"), unknown.copy())
+    assert(unknown.contains("phase 3 ") and unknown.contains("failed -1 undo 0"), unknown.copy())
+    // Only so many wait at once, one is tried a tick and an edit goes on at its own rate meanwhile.
+    let last = number_after(says(mut rig, "trymany 70", "queued {MAX_PREVIEWS} "), "last")
+    _ = says(mut rig, "trymany 1", "queued 0 ")
+    let beside = number_after(says(mut rig, "putback {oak}", "queued "), "queued")
+    for _ in 0..4 { rig.tick() }
+    assert(answer(mut rig, "how {beside}").contains("phase 2 ") and answer(mut rig, "how {last}").contains("phase 0 "), "an edit waited for previews: {answer(mut rig, "how {beside}")}")
+    _ = until_ended(mut rig, last)
+    _ = says(mut rig, "trymany 1", "queued 1 ")
+    rig.console("fill 16 -60 16 32 -45 32 air")
+
     for refused in ["bare 24 -60 24", "oak 24 4000 24", "oak 24 -65 24", "oak 30000000 -60 24"] {
         _ = says(mut rig, "tryfeature {refused} 7", "failed {STATUS_BAD_ARGUMENT}.")
     }
@@ -1286,7 +1319,7 @@ fn heard_by(rig: Rig, client: usize, text: String) -> bool {
     return found
 }
 
-// Players in two regions told from the global instance, and what one who isn't here answers.
+// Players in two regions told from the global instance and from each other's region, and what one who isn't here answers.
 fn told_by_uuid(rig: mut Rig, steve: usize, alex: usize) {
     for (client, name) in [(steve, "Steve"), (alex, "Alex")] {
         let id = GameProfile.offline(name).id
@@ -1295,7 +1328,15 @@ fn told_by_uuid(rig: mut Rig, steve: usize, alex: usize) {
         _ = says(mut rig, "notify {most} {least}", "told true.")
         rig.tick_n(2)
         assert(heard_by(rig, client, "psst {least}"), "{name} wasn't told")
-        rig.clients[client].command_packets = none
+        // From the region the other one is in, whose handler answers their command there.
+        let other = if client == steve { alex } else { steve }
+        rig.clients[client].command_packets = some([])
+        rig.clients[other].command_packets = some([])
+        rig.send(other, packet(ServerboundChatCommand { command: "notifyfrom {most} {least}" }, State.Play))
+        rig.tick_n(3)
+        assert(heard_by(rig, other, "told true."), "the other region's handler couldn't tell {name}")
+        assert(heard_by(rig, client, "over {least}"), "{name} wasn't told from another region")
+        for at in [client, other] { rig.clients[at].command_packets = none }
     }
     _ = says(mut rig, "notify 1 2", "told false.")
 }

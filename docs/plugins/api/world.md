@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). From API 1.11, string `like` may name a loaded world in place of `dimension_type`, `generator` and `seed`. The new world is then generated as that one was, without telling the plugin its seed. From API 1.184, `source_area`, an int array of the least block x and z and the greatest x and z, copies only the template's region files that hold a block of that area. The rest is generated. |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). From API 1.11, string `like` may name a loaded world in place of `dimension_type`, `generator` and `seed`. The new world is then generated as that one was, without telling the plugin its seed. From API 1.184, `source_area`, an int array of the least block x and z and the greatest x and z, copies only the template's region files that hold a block of that area. The rest is generated, and the template's forced chunks are left out. It's ignored where the world already exists, as `source` is. |
 
 Result: [`handle:world`](README.md#handles). The pending world.
 
@@ -961,7 +961,7 @@ Returns 0 on success.
 
 ## world_feature_preview
 
-Queues a try of a feature, such as `minecraft:oak`, at a position anywhere in a world, without changing the world. It loads the nine chunks about the position, and a world tries one feature a tick. Follow it with `world_edit_read`, which gives the blocks and block entity data it would set as rows `world_edit` takes, and forget it with `world_edit_end`. Each row expects the block that was there, so queued through `world_edit` it respects other plugins' boxes, can be undone and leaves what changed since. Data packs' features and plugins' feature types work too. The same seed in an unchanged world gives the same rows. The rows aren't all `/place feature` does: entities aren't in them and are counted as failed, and block ticks and neighbor updates aren't either. An unknown feature ends stopped with 1 failed. One that finds no room to place ends done, usually without rows. Returns `bad_argument` for an ID that isn't namespaced or a position outside the world, and `budget_exceeded` with no room left.
+Queues a try of a feature, such as `minecraft:oak`, at a position anywhere in a world, without changing the world. It loads the nine chunks about the position, and a world tries one feature a tick. Follow it with `world_edit_read`, which gives the blocks and block entity data it would set as rows `world_edit` takes, and forget it with `world_edit_end`. Each row expects the block that was there, so queued through `world_edit` it respects other plugins' boxes, can be undone and leaves what changed since. Data packs' features and plugins' feature types work too. The same seed in an unchanged world gives the same rows. The rows aren't all `/place feature` does: entities aren't in them and are counted as failed, and block ticks and neighbor updates aren't either. An unknown feature ends stopped with -1 failed, and one that fails partway with -2, both without rows. One stopped with 0 or more failed ran out of room, so its rows aren't all of it. One that finds no room to place ends done, usually without rows. Returns `bad_argument` for an ID that isn't namespaced or a position outside the world, and `budget_exceeded` with no room left or 64 of the plugin's previews waiting in that world.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -982,7 +982,7 @@ Result: `i64`. The preview's number, as an edit's.
 
 ## world_template_list
 
-The world templates the server's owner put in `world-templates`, which `world_create` takes as `source`. Each is a line of its name, a space and when its `region` folder last changed in Unix milliseconds, the newest first. An owner can keep backups there for a plugin to restore from. It reads the disk each time, so don't call it every tick. Lists at most 4,096, leaving out folders with no `region` folder in them or a name `source` doesn't take. Returns `unsupported` where the owner set no folder, `io_error` if it can't be read and `budget_exceeded` when plugins waited too long for files this tick.
+The world templates the server's owner put in `world-templates`, which `world_create` takes as `source`. Each is a line of its name, a space and when its `region` folder last changed in Unix milliseconds, the newest first. Later versions may add more to a line after another space, so read the date only up to the next one. The date is when files were last added to that folder or removed from it, so a backup updated in place keeps its old one. An owner can keep backups there for a plugin to restore from. It reads the disk each time, so don't call it every tick. Lists at most 4,096, which aren't always the newest where there are more, leaving out folders with no `region` folder in them or a name `source` doesn't take. Returns `unsupported` where the owner set no folder, `io_error` if it can't be read and `budget_exceeded` when plugins waited too long for files this tick.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -993,22 +993,3 @@ int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t ou
 ```
 
 Result: `str`. The lines, empty for none.
-
-## world_delete_chunks
-
-Asks to delete chunks of a world the server saves itself, for good, with their entities and points of interest. The server's next start does it, before it loads anything, so until then the chunks stay and can still change. They're generated anew when next loaded, which their neighbors aren't, so trees and structures can be cut at the edge. There's no undo: to change an area back, copy a backup or a world opened with `like` over it. The server's log says what was asked and that removing `data/calcite/delete-chunks.txt` from the world's folder keeps the chunks. A hot restart deletes nothing. A chunk any other plugin's box reaches that refuses plugins' changes is left out. At most 65,536 chunks wait at once, and what doesn't fit is logged and stays. Returns `unsupported` for a world a plugin opened, which `world_delete` deletes whole, and `bad_argument` for no chunks, more than 4,096 or one outside the world.
-
-| ID | Since | Scopes | Capability | Feature | API |
-| --- | --- | --- | --- | --- | --- |
-| 618 | 1.184 | global, server, live | `world_write` | `core` | version-resilient |
-
-```c
-int32_t calcite_v1_world_delete_chunks(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint8_t* out_ptr, size_t out_cap);
-```
-
-| Parameter | Type | Description |
-| --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | The world. |
-| `chunks` | `bytes` | Little-endian pairs of `i32`s, each chunk's x and z in chunks. |
-
-Result: `bytes`. A byte for each chunk, in order: 0 if it will be deleted, 1 if another plugin's box refused it.

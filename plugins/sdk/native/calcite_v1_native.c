@@ -4984,12 +4984,4 @@ int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t ou
     return t->world_template_list(t->host, ctx, out_ptr, out_cap);
 }
 
-int32_t calcite_v1_world_delete_chunks(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint8_t* out_ptr, size_t out_cap) {
-    const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 618u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_delete_chunks) + sizeof(t->world_delete_chunks) || t->world_delete_chunks == NULL) {
-        return CALCITE_V1_STATUS_UNSUPPORTED;
-    }
-    return t->world_delete_chunks(t->host, ctx, world, chunks_ptr, chunks_len, out_ptr, out_cap);
-}
-
 #endif

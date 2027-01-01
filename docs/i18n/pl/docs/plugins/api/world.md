@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `name` | `str` | Identyfikator nowego wymiaru w przestrzeni nazw wtyczki. |
-| `settings` | `bytes` | Złożony tag NBT zawierający ciąg znaków `dimension_type`, ciąg znaków `generator` (identyfikator ustawień szumu z podstawowej wersji gry), liczbę typu long `seed`, opcjonalny ciąg znaków `storage` (domyślnie `anvil` lub nazwa podana przez wtyczkę w `storage_claim`) oraz opcjonalny ciąg znaków `source` (nazwa szablonu Anvil, używana tylko z `anvil` i tylko wtedy, gdy świat docelowy jeszcze nie istnieje). Od wersji API 1.11 można w ciągu znaków `like` podać nazwę wczytanego świata zamiast `dimension_type`, `generator` i `seed`. Nowy świat jest wtedy generowany tak samo jak wskazany świat, bez ujawniania wtyczce jego ziarna. Od wersji 1.184 API `source_area`, tablica liczb całkowitych z najmniejszymi x i z oraz największymi x i z w blokach, kopiuje tylko te pliki regionów szablonu, które zawierają blok z tego obszaru. Reszta zostaje wygenerowana. |
+| `settings` | `bytes` | Złożony tag NBT zawierający ciąg znaków `dimension_type`, ciąg znaków `generator` (identyfikator ustawień szumu z podstawowej wersji gry), liczbę typu long `seed`, opcjonalny ciąg znaków `storage` (domyślnie `anvil` lub nazwa podana przez wtyczkę w `storage_claim`) oraz opcjonalny ciąg znaków `source` (nazwa szablonu Anvil, używana tylko z `anvil` i tylko wtedy, gdy świat docelowy jeszcze nie istnieje). Od wersji API 1.11 można w ciągu znaków `like` podać nazwę wczytanego świata zamiast `dimension_type`, `generator` i `seed`. Nowy świat jest wtedy generowany tak samo jak wskazany świat, bez ujawniania wtyczce jego ziarna. Od wersji 1.184 API `source_area`, tablica liczb całkowitych z najmniejszymi x i z oraz największymi x i z w blokach, kopiuje tylko te pliki regionów szablonu, które zawierają blok z tego obszaru. Reszta zostaje wygenerowana, a chunki szablonu ładowane na stałe nie są kopiowane. Podobnie jak `source` jest ignorowane, gdy świat już istnieje. |
 
 Wynik: [`handle:world`](README.md#handles). Świat oczekujący na otwarcie.
 
@@ -961,7 +961,7 @@ W razie powodzenia zwraca 0.
 
 ## world_feature_preview
 
-Zleca próbę umieszczenia elementu generatora (feature), na przykład `minecraft:oak`, w dowolnym miejscu świata, bez zmieniania świata. Wczytuje dziewięć chunków wokół pozycji, a jeden świat próbuje jednego elementu na tick. Postęp sprawdzisz za pomocą `world_edit_read`, która zwraca bloki i dane encji bloków, jakie zostałyby ustawione, jako wiersze przyjmowane przez `world_edit`. Usuń podgląd za pomocą `world_edit_end`. Każdy wiersz oczekuje bloku, który tam był, więc wiersze przekazane do `world_edit` respektują obszary chronione innych wtyczek, można je cofnąć i nie ruszają tego, co się od tego czasu zmieniło. Działają też elementy z paczek danych i typy dodane przez wtyczki. To samo ziarno w niezmienionym świecie daje te same wiersze. Wiersze nie obejmują wszystkiego, co robi `/place feature`: brakuje encji, które są liczone jako nieudane, a także ticków bloków i aktualizacji sąsiadów. Nieznany element kończy się zatrzymaniem z 1 niepowodzeniem. Element, dla którego nie ma miejsca, kończy się jako gotowy, zwykle bez wierszy. Funkcja zwraca `bad_argument` dla ID bez przestrzeni nazw lub pozycji poza światem oraz `budget_exceeded`, gdy nie ma już miejsca.
+Zleca próbę umieszczenia elementu generatora (feature), na przykład `minecraft:oak`, w dowolnym miejscu świata, bez zmieniania świata. Wczytuje dziewięć chunków wokół pozycji, a jeden świat próbuje jednego elementu na tick. Postęp sprawdzisz za pomocą `world_edit_read`, która zwraca bloki i dane encji bloków, jakie zostałyby ustawione, jako wiersze przyjmowane przez `world_edit`. Usuń podgląd za pomocą `world_edit_end`. Każdy wiersz oczekuje bloku, który tam był, więc wiersze przekazane do `world_edit` respektują obszary chronione innych wtyczek, można je cofnąć i nie ruszają tego, co się od tego czasu zmieniło. Działają też elementy z paczek danych i typy dodane przez wtyczki. To samo ziarno w niezmienionym świecie daje te same wiersze. Wiersze nie obejmują wszystkiego, co robi `/place feature`: brakuje encji, które są liczone jako nieudane, a także ticków bloków i aktualizacji sąsiadów. Nieznany element kończy się zatrzymaniem z wartością -1 w `failed`, a taki, który zawiedzie w trakcie, z wartością -2, w obu przypadkach bez wierszy. Jeśli zatrzymany podgląd ma tam 0 lub więcej, zabrakło miejsca i wiersze są niepełne. Element, dla którego nie ma miejsca, kończy się jako gotowy, zwykle bez wierszy. Funkcja zwraca `bad_argument` dla ID bez przestrzeni nazw lub pozycji poza światem oraz `budget_exceeded`, gdy nie ma już miejsca lub w tym świecie czekają już 64 podglądy wtyczki.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -982,7 +982,7 @@ Wynik: `i64`. Numer podglądu nadawany tak samo jak numer edycji.
 
 ## world_template_list
 
-Szablony światów, które właściciel serwera umieścił w `world-templates` i które `world_create` przyjmuje jako `source`. Każdy wiersz zawiera nazwę, spację i czas ostatniej zmiany folderu `region` w milisekundach uniksowych, od najnowszego. Właściciel może tam trzymać kopie zapasowe, z których wtyczka przywraca dane. Funkcja za każdym razem czyta dysk, więc nie wywołuj jej w każdym ticku. Zwraca najwyżej 4096 szablonów i pomija foldery bez folderu `region` lub o nazwie, której `source` nie przyjmuje. Zwraca `unsupported`, jeśli właściciel nie ustawił folderu, `io_error`, jeśli nie da się go odczytać, oraz `budget_exceeded`, jeśli wtyczki zbyt długo czekały na pliki w tym ticku.
+Szablony światów, które właściciel serwera umieścił w `world-templates` i które `world_create` przyjmuje jako `source`. Każdy wiersz zawiera nazwę, spację i czas ostatniej zmiany folderu `region` w milisekundach uniksowych, od najnowszego. Późniejsze wersje mogą dodać w wierszu kolejne dane po następnej spacji, więc czytaj datę tylko do niej. Data mówi, kiedy ostatnio dodano lub usunięto pliki w tym folderze, więc kopia aktualizowana na miejscu zachowuje starą. Właściciel może tam trzymać kopie zapasowe, z których wtyczka przywraca dane. Funkcja za każdym razem czyta dysk, więc nie wywołuj jej w każdym ticku. Zwraca najwyżej 4096 szablonów, a gdy jest ich więcej, niekoniecznie najnowsze, i pomija foldery bez folderu `region` lub o nazwie, której `source` nie przyjmuje. Zwraca `unsupported`, jeśli właściciel nie ustawił folderu, `io_error`, jeśli nie da się go odczytać, oraz `budget_exceeded`, jeśli wtyczki zbyt długo czekały na pliki w tym ticku.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -993,22 +993,3 @@ int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t ou
 ```
 
 Wynik: `str`. Wiersze albo pusty tekst, jeśli nie ma żadnego.
-
-## world_delete_chunks
-
-Prosi o trwałe usunięcie chunków świata zapisywanego przez sam serwer, razem z ich encjami i punktami zainteresowania. Dzieje się to przy następnym uruchomieniu serwera, zanim cokolwiek zostanie wczytane, więc do tego czasu chunki pozostają i nadal mogą się zmieniać. Przy następnym wczytaniu są generowane od nowa, ale ich sąsiedzi nie, więc drzewa i struktury na krawędzi mogą być ucięte. Tego nie można cofnąć. Aby przywrócić obszar, skopiuj na niego kopię zapasową lub świat otwarty z `like`. Dziennik serwera podaje, o co poproszono, oraz że usunięcie `data/calcite/delete-chunks.txt` z folderu świata zachowa chunki. Szybki restart niczego nie usuwa. Chunk, do którego sięga obszar chroniony innej wtyczki odrzucający zmiany wtyczek, jest pomijany. Naraz może czekać najwyżej 65 536 chunków, a te, które się nie zmieszczą, trafiają do dziennika i pozostają. Zwraca `unsupported` dla świata otwartego przez wtyczkę, który `world_delete` usuwa w całości, oraz `bad_argument` w razie braku chunków, ponad 4096 chunków lub chunka poza światem.
-
-| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
-| --- | --- | --- | --- | --- | --- |
-| 618 | 1.184 | global, server, live | `world_write` | `core` | odporne na zmiany wersji |
-
-```c
-int32_t calcite_v1_world_delete_chunks(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint8_t* out_ptr, size_t out_cap);
-```
-
-| Parametr | Typ | Opis |
-| --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Świat. |
-| `chunks` | `bytes` | Pary `i32` w kolejności little-endian, x i z każdego chunka w chunkach. |
-
-Wynik: `bytes`. Jeden bajt na chunk, w tej samej kolejności: 0, jeśli zostanie usunięty, 1, jeśli odrzucił to obszar innej wtyczki.

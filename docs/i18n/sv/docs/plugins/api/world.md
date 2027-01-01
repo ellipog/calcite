@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `name` | `str` | Den nya dimensionens id, i pluginens namnrymd. |
-| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för vanillas brusinställningar), long `seed`, valfri sträng `storage` (`anvil` som standard, eller namnet på en plugins `storage_claim`), och valfri sträng `source` (ett namn på en Anvil-mall, som bara används med `anvil` och när målet inte finns). Från API 1.11 kan strängen `like` namnge en laddad värld i stället för `dimension_type`, `generator` och `seed`. Den nya världen genereras då som den, utan att pluginen får veta fröet. Från API 1.184 kopierar `source_area`, en int-array med minsta x och z och största x och z i block, bara de regionfiler i mallen som har ett block i det området. Resten genereras. |
+| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för vanillas brusinställningar), long `seed`, valfri sträng `storage` (`anvil` som standard, eller namnet på en plugins `storage_claim`), och valfri sträng `source` (ett namn på en Anvil-mall, som bara används med `anvil` och när målet inte finns). Från API 1.11 kan strängen `like` namnge en laddad värld i stället för `dimension_type`, `generator` och `seed`. Den nya världen genereras då som den, utan att pluginen får veta fröet. Från API 1.184 kopierar `source_area`, en int-array med minsta x och z och största x och z i block, bara de regionfiler i mallen som har ett block i det området. Resten genereras, och mallens tvångsladdade chunkar följer inte med. Det ignoreras när världen redan finns, precis som `source`. |
 
 Resultat: [`handle:world`](README.md#handles). Den väntande världen.
 
@@ -961,7 +961,7 @@ Returnerar 0 vid framgång.
 
 ## world_feature_preview
 
-Köar ett försök med en feature, till exempel `minecraft:oak`, var som helst i en värld, utan att ändra världen. Den laddar de nio chunkarna runt platsen, och en värld provar en feature per tick. Följ den med `world_edit_read`, som ger blocken och blockentitetsdatan den skulle sätta som rader som `world_edit` tar emot, och glöm den med `world_edit_end`. Varje rad förväntar sig blocket som fanns där. Skickade genom `world_edit` respekterar raderna därför andra pluginers boxar, kan ångras och låter det som ändrats sedan dess vara. Features från datapaket och feature-typer från pluginer fungerar också. Samma seed i en oförändrad värld ger samma rader. Raderna är inte allt som `/place feature` gör: entiteter är inte med och räknas som misslyckade, och blocktick och grannuppdateringar är inte heller med. En okänd feature slutar stoppad med 1 misslyckad. En som inte hittar plats slutar som klar, oftast utan rader. Returnerar `bad_argument` för ett ID utan namnrymd eller en plats utanför världen, och `budget_exceeded` när det inte finns plats kvar.
+Köar ett försök med en feature, till exempel `minecraft:oak`, var som helst i en värld, utan att ändra världen. Den laddar de nio chunkarna runt platsen, och en värld provar en feature per tick. Följ den med `world_edit_read`, som ger blocken och blockentitetsdatan den skulle sätta som rader som `world_edit` tar emot, och glöm den med `world_edit_end`. Varje rad förväntar sig blocket som fanns där. Skickade genom `world_edit` respekterar raderna därför andra pluginers boxar, kan ångras och låter det som ändrats sedan dess vara. Features från datapaket och feature-typer från pluginer fungerar också. Samma seed i en oförändrad värld ger samma rader. Raderna är inte allt som `/place feature` gör: entiteter är inte med och räknas som misslyckade, och blocktick och grannuppdateringar är inte heller med. En okänd feature slutar stoppad med -1 i `failed`, och en som misslyckas halvvägs med -2, båda utan rader. Har en stoppad 0 eller mer räckte inte platsen, och raderna är ofullständiga. En som inte hittar plats slutar som klar, oftast utan rader. Returnerar `bad_argument` för ett ID utan namnrymd eller en plats utanför världen, och `budget_exceeded` när det inte finns plats kvar eller 64 av pluginens förhandsvisningar redan väntar i den världen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -982,7 +982,7 @@ Resultat: `i64`. Förhandsvisningens nummer, som för en redigering.
 
 ## world_template_list
 
-Världsmallarna som serverns ägare har lagt i `world-templates`, som `world_create` tar som `source`. Var och en är en rad med namnet, ett mellanslag och när mappen `region` senast ändrades i Unix-millisekunder, den nyaste först. En ägare kan ha säkerhetskopior där som en plugin återställer från. Den läser disken varje gång, så anropa den inte varje tick. Listar högst 4 096 och utelämnar mappar utan en `region`-mapp eller med ett namn som `source` inte tar. Returnerar `unsupported` när ägaren inte har angett någon mapp, `io_error` om den inte kan läsas och `budget_exceeded` när pluginer har väntat för länge på filer i den här ticken.
+Världsmallarna som serverns ägare har lagt i `world-templates`, som `world_create` tar som `source`. Var och en är en rad med namnet, ett mellanslag och när mappen `region` senast ändrades i Unix-millisekunder, den nyaste först. Senare versioner kan lägga till mer på raden efter ännu ett mellanslag, så läs tidpunkten bara fram till nästa. Tidpunkten är när filer senast lades till i eller togs bort från mappen, så en säkerhetskopia som uppdateras på plats behåller den gamla. En ägare kan ha säkerhetskopior där som en plugin återställer från. Den läser disken varje gång, så anropa den inte varje tick. Listar högst 4 096, som inte alltid är de nyaste när det finns fler, och utelämnar mappar utan en `region`-mapp eller med ett namn som `source` inte tar. Returnerar `unsupported` när ägaren inte har angett någon mapp, `io_error` om den inte kan läsas och `budget_exceeded` när pluginer har väntat för länge på filer i den här ticken.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -993,22 +993,3 @@ int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t ou
 ```
 
 Resultat: `str`. Raderna, tomt om det inte finns några.
-
-## world_delete_chunks
-
-Ber om att för gott ta bort chunkar i en värld som servern själv sparar, med deras entiteter och intressepunkter. Det sker när servern startar nästa gång, innan något laddas, så till dess finns chunkarna kvar och kan fortfarande ändras. De genereras på nytt nästa gång de laddas, men det gör inte deras grannar, så träd och strukturer kan bli avklippta vid kanten. Det kan inte ångras: för att återställa ett område kopierar du en säkerhetskopia eller en värld öppnad med `like` över det. Serverns logg säger vad som begärdes och att chunkarna behålls om `data/calcite/delete-chunks.txt` tas bort ur världens mapp. En hot restart tar inte bort något. En chunk som nås av en annan plugins box som nekar pluginers ändringar utelämnas. Högst 65 536 chunkar väntar åt gången, och det som inte får plats loggas och blir kvar. Returnerar `unsupported` för en värld som en plugin har öppnat, som `world_delete` tar bort helt, och `bad_argument` för inga chunkar, fler än 4 096 eller en utanför världen.
-
-| Id | Sedan | Omfång | Behörighet | Funktion | API |
-| --- | --- | --- | --- | --- | --- |
-| 618 | 1.184 | global, server, live | `world_write` | `core` | versionstålig |
-
-```c
-int32_t calcite_v1_world_delete_chunks(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint8_t* out_ptr, size_t out_cap);
-```
-
-| Parameter | Typ | Beskrivning |
-| --- | --- | --- |
-| `world` | [`handle:world`](README.md#handles) | Världen. |
-| `chunks` | `bytes` | Little-endian-par av `i32`, varje chunks x och z i chunkar. |
-
-Resultat: `bytes`. En byte för varje chunk, i ordning: 0 om den tas bort, 1 om en annan plugins box nekade det.

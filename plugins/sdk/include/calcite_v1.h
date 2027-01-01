@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 184u
 #define CALCITE_V1_ABI_VERSION 0x100b8u
-#define CALCITE_V1_FN_COUNT 619u
+#define CALCITE_V1_FN_COUNT 618u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -3072,7 +3072,6 @@ typedef struct CalciteHostV1 {
     int32_t (*world_feature_preview)(void* host, uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
     int32_t (*player_send_to)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
     int32_t (*world_template_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*world_delete_chunks)(void* host, uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -6208,9 +6207,11 @@ CALCITE_V1_IMPORT("connection_loads_pack") int32_t calcite_v1_connection_loads_p
  * and leaves what changed since. Data packs' features and plugins' feature types work too. The
  * same seed in an unchanged world gives the same rows. The rows aren't all `/place feature` does:
  * entities aren't in them and are counted as failed, and block ticks and neighbor updates aren't
- * either. An unknown feature ends stopped with 1 failed. One that finds no room to place ends
- * done, usually without rows. Returns `bad_argument` for an ID that isn't namespaced or a position
- * outside the world, and `budget_exceeded` with no room left. (ID 615)
+ * either. An unknown feature ends stopped with -1 failed, and one that fails partway with -2, both
+ * without rows. One stopped with 0 or more failed ran out of room, so its rows aren't all of it.
+ * One that finds no room to place ends done, usually without rows. Returns `bad_argument` for an
+ * ID that isn't namespaced or a position outside the world, and `budget_exceeded` with no room
+ * left or 64 of the plugin's previews waiting in that world. (ID 615)
  */
 CALCITE_V1_IMPORT("world_feature_preview") int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
 /* Sends an online player a system message, or a line over the hotbar, by UUID, whichever world
@@ -6221,25 +6222,16 @@ CALCITE_V1_IMPORT("world_feature_preview") int32_t calcite_v1_world_feature_prev
 CALCITE_V1_IMPORT("player_send_to") int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
 /* The world templates the server's owner put in `world-templates`, which `world_create` takes as
  * `source`. Each is a line of its name, a space and when its `region` folder last changed in Unix
- * milliseconds, the newest first. An owner can keep backups there for a plugin to restore from. It
- * reads the disk each time, so don't call it every tick. Lists at most 4,096, leaving out folders
- * with no `region` folder in them or a name `source` doesn't take. Returns `unsupported` where the
- * owner set no folder, `io_error` if it can't be read and `budget_exceeded` when plugins waited
- * too long for files this tick. (ID 617)
+ * milliseconds, the newest first. Later versions may add more to a line after another space, so
+ * read the date only up to the next one. The date is when files were last added to that folder or
+ * removed from it, so a backup updated in place keeps its old one. An owner can keep backups there
+ * for a plugin to restore from. It reads the disk each time, so don't call it every tick. Lists at
+ * most 4,096, which aren't always the newest where there are more, leaving out folders with no
+ * `region` folder in them or a name `source` doesn't take. Returns `unsupported` where the owner
+ * set no folder, `io_error` if it can't be read and `budget_exceeded` when plugins waited too long
+ * for files this tick. (ID 617)
  */
 CALCITE_V1_IMPORT("world_template_list") int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-/* Asks to delete chunks of a world the server saves itself, for good, with their entities and
- * points of interest. The server's next start does it, before it loads anything, so until then the
- * chunks stay and can still change. They're generated anew when next loaded, which their neighbors
- * aren't, so trees and structures can be cut at the edge. There's no undo: to change an area back,
- * copy a backup or a world opened with `like` over it. The server's log says what was asked and
- * that removing `data/calcite/delete-chunks.txt` from the world's folder keeps the chunks. A hot
- * restart deletes nothing. A chunk any other plugin's box reaches that refuses plugins' changes is
- * left out. At most 65,536 chunks wait at once, and what doesn't fit is logged and stays. Returns
- * `unsupported` for a world a plugin opened, which `world_delete` deletes whole, and
- * `bad_argument` for no chunks, more than 4,096 or one outside the world. (ID 618)
- */
-CALCITE_V1_IMPORT("world_delete_chunks") int32_t calcite_v1_world_delete_chunks(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
