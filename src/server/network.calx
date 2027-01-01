@@ -154665,7 +154665,7 @@ impl Network {
     // by its UUID, as `getScoreboardName` names it, as its scores are; its type, or one of a
     // tag's; its tags; its turn; its data holding what's given, `NbtPredicate`, as
     // `compareNbt` compares, lists partly, its data as `saveWithoutId` writes it,
-    // `entity_tag_to_compare`. A player's game mode, advancements and level it hasn't.
+    // `entity_matches_nbt`. A player's game mode, advancements and level it hasn't.
     fn entity_selects(mut self, dim: usize, es: LevelEntities, s: Selector, p: Picking, x: f64, y: f64, z: f64, preds: mut Map<String, PreparedSelectorPred>, told: mut List<(usize, String, bool)>) -> bool {
         for (i, t) in s.tests.enumerate() {
             let passes = match t {
@@ -154705,22 +154705,17 @@ impl Network {
                 Test.YRotation(d) => d.admits(p.y_rot),
                 Test.Level(_) => false,
                 Test.Nbt(tag, inverted) => {
-                    var entity_nbt = Tag.Compound(JavaHashMap<String, Tag>())
                     if es.list.place(p.id) != none {
-                        let fields = match tag {
-                            Tag.Compound(wanted) => es.list.saved_fields(p.id, wanted),
-                            _ => none,
-                        }
-                        entity_nbt = fields ?? entity_tag_to_compare(es.list.saved(p.id))
-                    }
-                    if es.list.place(p.id) == none {
+                        entity_matches_nbt(es, p.id, tag) != inverted
+                    } else {
+                        var entity_nbt = Tag.Compound(JavaHashMap<String, Tag>())
                         if let (pid, held) = self.pending_loot {
                             if pid == p.id {
                                 entity_nbt = held.data.copy() ?? Tag.Compound(JavaHashMap<String, Tag>())
                             }
                         }
+                        compare_nbt(tag, some(entity_nbt), true) != inverted
                     }
-                    compare_nbt(tag, some(entity_nbt), true) != inverted
                 },
             }
             if not passes {
@@ -182913,6 +182908,22 @@ fn still_asked(e: LootEntity, asks: Asks) -> Asks {
     return out
 }
 
+// Compare the requested fields directly, without building another compound for each candidate.
+fn entity_matches_nbt(es: LevelEntities, id: i32, tag: Tag) -> bool {
+    if let Tag.Compound(wanted) = tag {
+        // The selector compares a save without the top-level type ID.
+        if wanted.contains("id") { return false }
+        for (key, expected) in wanted {
+            if key == "Pos" { return compare_nbt(tag, some(es.list.saved(id)), true) }
+            let (handled, value) = es.list.saved_field(id, key)
+            if not handled { return compare_nbt(tag, some(es.list.saved(id)), true) }
+            if not compare_nbt(expected, value, true) { return false }
+        }
+        return true
+    }
+    return compare_nbt(tag, some(es.list.saved(id)), true)
+}
+
 // What the condition of `reads` reads of the entity `id` in `es`, where that's little of it: its
 // place and ticks, or some fields of its data; none where it's more, or it isn't here.
 fn little_read(es: LevelEntities, id: i32, reads: WorldAsks, players: List<(i32, LootEntity)>) -> LootEntity? {
@@ -188137,15 +188148,6 @@ impl Tracked {
             self.nonzero += 1
         }
     }
-}
-
-// `NbtPredicate.getEntityTagToCompare` of an entity that isn't a player, saved as `saved` with its
-// ID (CAL-165): as `saveWithoutId` writes it, without its `id`.
-fn entity_tag_to_compare(saved: own Tag) -> Tag {
-    let Tag.Compound(m) = saved else return saved
-    var t = m.copy()
-    _ = t.remove("id")
-    return Tag.Compound(t)
 }
 
 // An exception that isn't a `CommandSyntaxException` thrown with `message` inside a command, which
@@ -193933,6 +193935,50 @@ fn live_conversion_checks_all_zombification_kinds_and_both_immunity_slots() {
         assert(server.on_live_conversion_state(here, 4, mut state) == STATUS_OK)
         assert(state.flags == initial.flags and state.elapsed == 300)
     }
+}
+
+@test
+fn fast_mob_fields_match_the_full_save() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    var rows = server.take_entities(0)
+    for kind in [VILLAGER, ZOMBIE_VILLAGER, PIGLIN, ZOGLIN, TADPOLE, PARROT, HUSK, BEE, ALLAY, SULFUR_CUBE] {
+        let id = 1000 + kind
+        var m = Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), kind, 0, id, 73, 8.5, 64.0, 8.5)
+        m.persistence_required = true
+        m.living.death_time = 3
+        m.age = -15
+        m.forced_age = 42
+        if kind == HUSK { m.living.data.set_flag(MOB_FLAGS, NO_AI_FLAG, true) }
+        rows.list.add_mob(m)
+        let Tag.Compound(full) = rows.list.saved(id) else panic("missing mob save")
+        for key in ["Health", "DeathTime", "NoAI", "CanPickUpLoot", "PersistenceRequired", "IsBaby", "VillagerData", "Inventory", "Age", "ForcedAge"] {
+            let (handled, value) = rows.list.saved_field(id, String(key))
+            if handled {
+                let saved = if let v = full.find(key) { some(v.copy()) } else { none }
+                assert(value == saved, "field {key} on {kind}")
+            } else {
+                assert(not full.contains(key) or key == "Inventory", "unexpected fallback {key} on {kind}")
+            }
+        }
+        var wanted = JavaHashMap<String, Tag>()
+        wanted.insert(String("PersistenceRequired"), Tag.Byte(1i8))
+        wanted.insert(String("DeathTime"), Tag.Short(3i16))
+        if kind == HUSK { wanted.insert(String("NoAI"), Tag.Byte(1i8)) }
+        assert(rows.list.saved_fields(id, wanted) != none)
+        assert(entity_matches_nbt(rows, id, Tag.Compound(wanted.copy())))
+        wanted.insert(String("unhandled"), Tag.Int(1))
+        assert(not entity_matches_nbt(rows, id, Tag.Compound(wanted.copy())))
+        assert(rows.list.saved_fields(id, wanted) == none)
+        var all = full.copy()
+        assert(not entity_matches_nbt(rows, id, Tag.Compound(all.copy())))
+        _ = all.remove("id")
+        assert(entity_matches_nbt(rows, id, Tag.Compound(all)))
+    }
+    assert(rows.list.saved_field(-1, String("Age")) == (false, none))
+    server.put_entities(0, rows)
 }
 
 @test
