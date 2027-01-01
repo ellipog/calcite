@@ -2120,7 +2120,7 @@ Um bloco vai se formar sozinho: pedregulho, obsidiana, basalto ou pedra onde a l
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 132 | 1.183 | region | sim | `core` |
+| 132 | 1.184 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

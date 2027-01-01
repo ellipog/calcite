@@ -103,6 +103,7 @@ Calcite はバニラとまったく同じように遊べることを目指して
 | `/locate` は、距離に関係なく、ほかのディメンションも含めて、最も近い[構造物](../../../../../rig/differences/locate-nearest.md)、[バイオーム](../../../../../rig/differences/locate-biome-nearest.md)、[POI](../../../../../rig/differences/locate-poi-anywhere.md) を見つけます。エンダーアイとイルカの探し方はバニラと同じです | オン | 設定なし |
 | チェストを開いているプレイヤーがテレポートで離れても、ふたの[開閉がずれたままになりません](../../../../../rig/differences/container-viewers.md) | オン | 設定なし |
 | 激流などで速く動くプレイヤーの移動が、遅延のあとにまとめて届いても、[元の位置に戻されません](../../../../../rig/differences/moves-after-hitch.md)。速すぎる移動についてのログも少なくなります | オン | `late-move-ticks=0` でバニラと同じように確認します |
+| プラグインが参加させた 1.12.2 以前のプレイヤーは、リソースパックを読み込む間、切断されるまでの[応答の猶予が長くなります](../../../../../rig/differences/resource-pack-load-seconds.md) | オン | `resource-pack-load-seconds=0` |
 | 大量の TNT が同時に爆発するとき、[複数のティックに分けられます](../../../../../rig/differences/tnt-max-tick-time.md) | オフ | 初期値の `tnt-max-tick-time=0` |
 | トロッコやボートが積み重なったとき、[押し合う数を減らせます](../../../../../rig/differences/vehicle-crowd-limit.md) | オフ | 初期値の `vehicle-crowd-limit=0` |
 | 大量のブロックが同時に落下するとき、[順番に待たせられます](../../../../../rig/differences/falling-block-limit.md) | オフ | 初期値の `falling-block-limit=0` |

@@ -675,3 +675,22 @@ int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
 ```
 
 Resultado: `u64`. O alvo do pacote, empacotado como o de uma chamada `frame`, ou 0 se não houver nenhum.
+
+## connection_loads_pack
+
+Avisa que um cliente traduzido começa a carregar um pacote de recursos ou, com `on` desligado, que ele volta a responder. Serve para todo pacote que o Calcite não oferece ele mesmo, seja este plugin que o oferece ou outro com `packet_send`. Um jogo até a 1.12.2 fica parado enquanto carrega um pacote de recursos: não lê nada nem responde aos keep-alives, então um computador lento seria desconectado por isso. Depois de ligado, o cliente pode não responder nada por `resource-pack-load-seconds` de `calcite.properties`, 120 se o dono não mudou, contados a partir da chamada. Ligue quando o cliente disser que aceita o pacote e de novo quando disser que o baixou, que é quando um jogo antigo começa a carregá-lo. Ligar de novo não faz nada se nada foi lido do cliente desde a última vez. Desligue assim que o cliente voltar a responder, senão um que suma depois disso mantém o lugar até o tempo acabar. Isso encerra o tempo de todos os pacotes que ele carrega. Para um pacote que o Calcite oferece a um jogo até a 1.12.2, ele mesmo lê as respostas do cliente. Retorna `denied` em `PRIORITY_OBSERVE` ou se este plugin não reivindicou a conexão com `connection_translate`, `wrong_phase` fora da configuração e do jogo e nas chamadas `closed`, `accepted` e de provedores de autenticação, e `stale_handle` para outra conexão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 614 | 1.183 | net | `raw_packets` | `raw_packets` | vinculada à versão do protocolo |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | A conexão atual, reivindicada por este plugin. |
+| `on` | `bool` | Se o cliente começa a carregar um pacote ou volta a responder. |
+
+Retorna 0 se a operação for bem-sucedida.

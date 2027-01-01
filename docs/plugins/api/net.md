@@ -675,3 +675,22 @@ int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
 ```
 
 Result: `u64`. The packet's target, packed as a `frame` call's own, or 0 for none.
+
+## connection_loads_pack
+
+Says that a translated client begins to load a resource pack, or with `on` off that it answers again. It's for every pack that Calcite doesn't offer itself, whether this plugin offers it or another one with `packet_send`. A game up to 1.12.2 stands still while it loads a pack: it reads nothing and doesn't answer keep-alives, so a slow computer would be let go for it. Once on, the client may answer nothing for `resource-pack-load-seconds` from `calcite.properties`, 120 unless the owner changed it, counted from the call. Turn it on when the client says that it takes the pack, and again when it says that it has fetched it, which is when an old game begins to load it. Turning it on again does nothing where nothing was read from the client since the last time. Turn it off as soon as the client answers again, or one that's gone after that keeps its place until the time is over. That ends the time of every pack it loads. For a pack Calcite offers to a game up to 1.12.2, it reads the client's answers itself. Returns `denied` in `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`, `wrong_phase` outside configuration and play and on `closed`, `accepted` and auth-provider calls, and `stale_handle` for another connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 614 | 1.183 | net | `raw_packets` | `raw_packets` | protocol-pinned |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | The current connection, claimed by this plugin. |
+| `on` | `bool` | Whether the client begins to load a pack, or answers again. |
+
+Returns 0 on success.

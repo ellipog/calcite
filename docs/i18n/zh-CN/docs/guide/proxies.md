@@ -34,6 +34,7 @@ velocity-secret=the text of forwarding.secret
 - 玩家将获得代理转发的地址、UUID、名称与皮肤，日志中记录的也是代理转发的真实地址。
 - 由于代理已完成账号验证，`online-mode` 会被忽略，且不会输出离线模式警告。
 - 由于所有连接均来自代理地址，`login-throttle` 和 `pending-connections-per-address` 也会被忽略。
+- 无论 `resource-pack-load-seconds` 设为多少，Velocity 都会断开 30 秒没有任何消息的玩家。如果 1.12.2 及更早版本的玩家在加载资源包时掉线，请同时调高 `velocity.toml` 中的 `read-timeout`。
 
 绕过代理直连服务端的客户端会被拒绝，并收到 `This server only lets players in through its Velocity proxy`。签名不匹配或数据无法解析的连接同样会被拒绝，日志会写明具体原因。
 

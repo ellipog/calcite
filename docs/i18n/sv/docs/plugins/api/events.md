@@ -2120,7 +2120,7 @@ Ett block ska just bildas av sig självt: kullersten, obsidian, basalt eller ste
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 132 | 1.183 | region | ja | `core` |
+| 132 | 1.184 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

@@ -2120,7 +2120,7 @@ Un bloque va a formarse por sí solo: roca, obsidiana, basalto o piedra donde la
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 132 | 1.183 | region | sí | `core` |
+| 132 | 1.184 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

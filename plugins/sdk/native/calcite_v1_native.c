@@ -4952,4 +4952,12 @@ int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out) {
     return t->frame_next(t->host, ctx, out);
 }
 
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 614u || (size_t)t->struct_size < offsetof(CalciteHostV1, connection_loads_pack) + sizeof(t->connection_loads_pack) || t->connection_loads_pack == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->connection_loads_pack(t->host, ctx, connection, on);
+}
+
 #endif

@@ -2120,7 +2120,7 @@ En blokk skal dannes av seg selv: brostein, obsidian, basalt eller stein der lav
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 132 | 1.183 | region | ja | `core` |
+| 132 | 1.184 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |

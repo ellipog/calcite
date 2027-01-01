@@ -2120,7 +2120,7 @@ A block is about to form by itself: cobblestone, obsidian, basalt or stone where
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 132 | 1.183 | region | yes | `core` |
+| 132 | 1.184 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

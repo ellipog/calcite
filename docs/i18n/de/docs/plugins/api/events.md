@@ -2120,7 +2120,7 @@ Ein Block entsteht gleich von selbst: Bruchstein, Obsidian, Basalt oder Stein, w
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 132 | 1.183 | region | ja | `core` |
+| 132 | 1.184 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |

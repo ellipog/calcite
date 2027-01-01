@@ -2120,7 +2120,7 @@ Blok ma powstać samoistnie: bruk, obsydian, bazalt lub kamień tam, gdzie lawa 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 132 | 1.183 | region | tak | `core` |
+| 132 | 1.184 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
