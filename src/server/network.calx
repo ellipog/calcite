@@ -326,7 +326,7 @@ import render.colors.{WATER}
 import server.agent_world.{AgentEntities, AgentEntity, AgentTop, AgentWorld, Box3, LOOK_DOWN}
 import server.agents.{AGENTS_MAX, AgentProblem, Agents}
 import server.i18n.{cmd_agents_added, cmd_agents_bad_name, cmd_agents_disk, cmd_agents_none, cmd_agents_off, cmd_agents_recording, cmd_agents_removed, cmd_agents_taken, cmd_agents_too_many, cmd_agents_typed, cmd_agents_unknown}
-import server.alloc_trim.{BgTrim, idle_pool}
+import server.alloc_trim.{BgTrim, TrimLibc, idle_pool, trim_system_malloc}
 import server.entity_regions.{EntityRegions, RegionTally}
 import server.crash.{LevelPlace, ServerNow, culprit_of, frames_in}
 import server.i18n.{RescuePruneWait, StoreEvent, journal_kept_unflushed, log_replay_plugin, log_rescue_anew, log_rescue_prune_resumed, log_rescue_prune_waiting, log_rescue_stays, plugin_pack_source, replay_plugin_trust, restart_stores}
@@ -358,7 +358,6 @@ import storage.world_templates.{DELETE as WORLD_DELETE, ROLLBACK as WORLD_ROLLBA
 import storage.rescue.{JournalSetup, LiveJournal, remove_journals, remove_logs}
 import server.wave_audit.{RegionAudit, WORK_AFTER, WORK_ALONE, WORK_MOBS, WORK_RANDOM, WORK_SCHEDULED, WORK_SPAWNING, WORK_TICK_THREAD, WaveAudit, WaveTiming}
 import server.waypoints.{Beacon, DimBounds, OddOne, PeerLookup, PeerView, Told, ToldBatch, Waypoints, odd_one, past_quick, receives, told_the_same, transmits}
-import std.c.{CLibrary}
 import std.memory.{Global, trim as trim_memory}
 import std.io.{is_terminal}
 import std.crypto.{RsaKey, RsaPublicKey, X25519Key, compare_digest, random_bytes}
@@ -609,54 +608,24 @@ fn no_team(name: String) -> Failure {
 // start that read the data packs (CAL-3149).
 fn trim_all_mem(bg: mut BgTrim, offload: bool = false) {
     idle_pool()
-    // Only the process-wide page walk can move. Keep the calling thread's allocator
-    // release and the libc handle on this thread. If a periodic trim is busy the
-    // current idle trim still runs in full, as it did before.
-    if not offload or not bg.request_sweep() {
-        trim_memory()
+    // What's left walks all of the process's memory, over 100 ms where players had been
+    // exploring, so it moves to the worker. Each thread can only give up its own free blocks, so
+    // the pool's and this one's stay here. If a periodic trim is busy the current idle trim still
+    // runs in full, as it did before.
+    if offload and bg.request_sweep() { return }
+    trim_memory()
+    // Only the tick thread gets here, outside a `parallel for` or a plugin call, where a `Global`
+    // would panic.
+    unsafe {
+        var libc = Global<TrimLibc>.take()
+        trim_system_malloc(mut libc)
+        if let held = libc { Global<TrimLibc>.put(held) }
     }
-    trim_system_malloc()
 }
 
 // What the scoreboard knows the entity `p`, which isn't a player, by, `getScoreboardName`: its UUID.
 fn holder_of(p: Picking) -> String {
     return Uuid.new(p.uuid.0, p.uuid.1).to_string()
-}
-
-// libc, which `trim_system_malloc` opens on the first trim and keeps for the process, rather
-// than opening it again on every trim (CAL-2587). It's never closed: closing a library has the
-// runtime write out every live panic trace with frames in it, nearly every trace for libc, under
-// the lock a native plugin call takes as it leaves its heap after a panic or with a reset, which
-// held plugin calls up for seconds while the chunk workers' helpers closed theirs (CAL-2578).
-// Dropping one leaves it loaded. None where Linux has no libc.so.6 to open, so later trims don't
-// look for it again.
-struct TrimLibc {
-    lib: CLibrary?
-}
-
-// glibc's `malloc_trim(0)`, handing the system's allocator's free pages back. Only the tick
-// thread calls it, outside a `parallel for` or a plugin call, where a `Global` would panic.
-fn trim_system_malloc() {
-    if os() != "linux" {
-        return
-    }
-    unsafe {
-        let libc = match Global<TrimLibc>.take() {
-            some(held) => held,
-            none => TrimLibc { lib: match CLibrary.open(String("libc.so.6")) {
-                ok(lib) => some(lib),
-                err(_) => none,
-            } },
-        }
-        if let lib = libc.lib {
-            let sym = lib.symbol(String("malloc_trim"))
-            if not sym.is_null() {
-                let f = sym.to_fn<extern "C" fn(usize) -> i32>()
-                _ = f(0)
-            }
-        }
-        Global<TrimLibc>.put(libc)
-    }
 }
 
 /// With anti-xray's `near`, how many columns of sections near a player they're owed are looked up
@@ -23600,10 +23569,8 @@ impl Network {
                     self.levels[d].shrink_idle()
                 }
             }
-            // Keep startup, unloaded dimensions, pause and any remaining connection
-            // on the synchronous path. A new player never waits for an accepted walk.
-            let offload = self.started and any_chunks and not paused_now and self.may_sleep()
-            trim_all_mem(mut self.bg_trim, offload)
+            // Only a server that's still starting walks its memory in a tick.
+            trim_all_mem(mut self.bg_trim, self.started)
             self.alloc_trims += 1
             self.post_trim_idle = 1
         } else if self.post_trim_idle > 0 {
@@ -23616,10 +23583,7 @@ impl Network {
                         self.post_trim_idle -= 1
                         return
                     }
-                    // Recheck the first sweep's conditions. The last column
-                    // may have unloaded or a login may have started since then.
-                    let offload = self.started and not paused_now and self.has_loaded_chunks() and self.may_sleep()
-                    trim_all_mem(mut self.bg_trim, offload)
+                    trim_all_mem(mut self.bg_trim, self.started)
                     if self.post_trim_idle == 100 {
                         self.post_trim_idle = 0
                     }
@@ -23636,7 +23600,7 @@ impl Network {
                 self.pause_trim_due = true
                 return
             }
-            trim_all_mem(mut self.bg_trim)
+            trim_all_mem(mut self.bg_trim, self.started)
             self.alloc_trims += 1
         }
     }
@@ -23644,6 +23608,11 @@ impl Network {
     /// How many main-thread idle allocator trims have run.
     pub fn alloc_trim_count(self) -> u32 {
         return self.alloc_trims
+    }
+
+    /// How many walks of the process's memory went to the background worker, not a tick.
+    pub fn swept_aside_for_test(self) -> u32 {
+        return self.bg_trim.sweeps
     }
 
     /// Whether the server is already paused-when-empty with no active connections, pending
