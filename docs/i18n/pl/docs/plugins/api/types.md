@@ -1361,6 +1361,16 @@ Dlaczego byt schodzi ze smyczy w `entity_unleash`. Późniejsze wersje mogą dod
 | `firework` | 4 | Gracz, który go trzyma, użył fajerwerku podczas szybowania. |
 | `boarding` | 5 | Wsiadł do łodzi lub wagonika. |
 
+### EquipSource
+
+Skąd stworzenie ma to, co zakłada w `entity_equip`. Późniejsze wersje mogą dodać kolejne wartości.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `picked_up` | 0 | Podnosi to z ziemi. |
+| `player` | 1 | Gracz daje mu przedmiot lub mu go zakłada, ręcznie albo w menu stworzenia. |
+| `dispenser` | 2 | Zakłada mu go dozownik. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.

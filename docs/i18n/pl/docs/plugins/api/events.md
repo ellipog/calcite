@@ -2204,3 +2204,21 @@ Byt zaraz zejdzie ze smyczy i będzie wolny. Zdarzenie zachodzi raz dla każdego
 | `cause` | [`enum:UnleashCause`](types.md#unleashcause) | nie | Powód. Późniejsze wersje mogą dodać kolejne. |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz, który to robi. Brak, gdy nie robi tego gracz. Opcjonalne. |
 | `pos` | `block_pos` | nie | Dozownik, który ją przecina, w świecie bytu. Opcjonalne. |
+
+## entity_equip
+
+Stworzenie zaraz założy nowy przedmiot lub weźmie go do ręki: podniesiony z ziemi, otrzymany od gracza lub z dozownika. Zdarzenie zachodzi, zanim cokolwiek zmieni właściciela. Po anulowaniu stworzenie pozostaje bez zmian. Przedmiot na ziemi tam zostaje, a stworzenie nie zwraca na niego uwagi przez 30 sekund. Gracz zachowuje przedmiot, a dozownik klika tak jak przy niepowodzeniu. Żadnego pola nie można zmienić. To samo dzieje się, jeśli procedura obsługi usunie lub przeniesie stworzenie, zmieni jego wyposażenie, usunie przedmiot z ziemi albo zmieni trzymany przedmiot, ekwipunek, wybrane pole paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Zdarzenia nie wywołuje to, z czym stworzenie się pojawia lub wczytuje, nowa liczba lub zużycie tego samego przedmiotu, to, co jest zdejmowane, ani to, co stworzenie samo wytwarza, przekłada lub zużywa. Nie wywołuje go też to, co trafia do ekwipunku osadnika lub allaya, gracze, stojaki na zbroję i manekiny, polecenia ani działania wtyczek. Blok, który gracz daje kostce siarki, wywołuje zamiast tego `sulfur_cube_swallow`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 138 | 1.185 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Stworzenie. |
+| `slot` | `str` | nie | Miejsce wyposażenia, na przykład mainhand lub chest. |
+| `old` | `item` | nie | To, co jest tam teraz. Brak, gdy miejsce jest puste. Opcjonalne. |
+| `item` | `item` | nie | To, co tam trafia. |
+| `source` | [`enum:EquipSource`](types.md#equipsource) | nie | Skąd stworzenie to ma. Późniejsze wersje mogą dodać kolejne wartości. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który to daje. Brak, gdy nie robi tego gracz. Opcjonalne. |
+| `pos` | `block_pos` | nie | Dozownik w świecie stworzenia. Opcjonalne. |

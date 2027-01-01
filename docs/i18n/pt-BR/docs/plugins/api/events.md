@@ -2204,3 +2204,21 @@ Uma entidade está prestes a se soltar da guia e ficar livre. O evento é dispar
 | `cause` | [`enum:UnleashCause`](types.md#unleashcause) | não | O motivo. Versões posteriores podem acrescentar outros. |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que faz isso. Ausente se não for um jogador. Opcional. |
 | `pos` | `block_pos` | não | O ejetor que a corta, no mundo da entidade. Opcional. |
+
+## entity_equip
+
+Uma criatura está prestes a vestir um item novo ou a pegá-lo na mão: um que ela pega do chão, um que um jogador dá ou um de um ejetor. O evento é disparado antes que qualquer coisa mude de mãos. Ao cancelar, a criatura fica como estava. Um item no chão continua lá, e a criatura o ignora por 30 segundos. Um jogador fica com o item, e um ejetor faz o clique de quando falha. Nenhum campo pode ser alterado. O mesmo acontece se um manipulador remover ou mover a criatura, mudar o equipamento dela, remover o item do chão, ou mudar o item na mão, o inventário, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Não o disparam o que uma criatura já tem ao surgir ou ser carregada, uma nova quantidade ou um novo desgaste do mesmo item, o que é tirado, nem o que uma criatura faz, move ou gasta por conta própria. Também não o disparam o que vai para o inventário de um aldeão ou de um allay, jogadores, suportes de armadura e manequins, comandos nem o que os plugins fazem. Um bloco que um jogador dá a um cubo de enxofre dispara `sulfur_cube_swallow` em vez disso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 138 | 1.185 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `slot` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `old` | `item` | não | O que está no espaço agora. Ausente se estiver vazio. Opcional. |
+| `item` | `item` | não | O que vai para o espaço. |
+| `source` | [`enum:EquipSource`](types.md#equipsource) | não | Como a criatura o consegue. Versões posteriores podem acrescentar outros. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que o dá. Ausente se não for um jogador. Opcional. |
+| `pos` | `block_pos` | não | O ejetor, no mundo da criatura. Opcional. |

@@ -1361,6 +1361,16 @@ Hvorfor en entitet kommer av båndet i `entity_unleash`. Senere versjoner kan le
 | `firework` | 4 | Spilleren som holder den, brukte en fyrverkerirakett i glideflukt. |
 | `boarding` | 5 | Den gikk om bord i en båt eller en gruvevogn. |
 
+### EquipSource
+
+Hvordan et vesen får det som det tar på seg i `entity_equip`. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `picked_up` | 0 | Det plukker det opp fra bakken. |
+| `player` | 1 | En spiller gir det gjenstanden eller tar den på det, for hånd eller i menyen til vesenet. |
+| `dispenser` | 2 | En utskyter tar den på det. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

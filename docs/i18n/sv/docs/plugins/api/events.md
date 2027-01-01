@@ -2204,3 +2204,21 @@ En entitet ska just komma loss från kopplet och bli fri. Händelsen utlöses en
 | `cause` | [`enum:UnleashCause`](types.md#unleashcause) | nej | Orsaken. Senare versioner kan lägga till fler. |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som gör det. Saknas om ingen spelare gör det. Valfritt. |
 | `pos` | `block_pos` | nej | Utskjutaren som klipper av det, i entitetens värld. Valfritt. |
+
+## entity_equip
+
+En varelse ska just ta på sig ett nytt föremål eller ta det i handen: ett som den plockar upp från marken, ett som en spelare ger den eller ett från en utskjutare. Händelsen utlöses innan något byter ägare. Om du avbryter förblir varelsen som den var. Ett föremål på marken ligger kvar, och varelsen låter det vara i 30 sekunder. En spelare behåller föremålet, och en utskjutare klickar som när den misslyckas. Inga fält kan ändras. Samma sak händer om en hanterare tar bort eller flyttar varelsen, ändrar dess utrustning, tar bort föremålet på marken, eller ändrar spelarens föremål i handen, inventarie, valda plats i snabbfältet, meny, värld, spelläge eller position. Den utlöses inte för det en varelse dyker upp eller laddas med, för nytt antal eller nytt slitage på samma föremål, för det som tas av, eller för det en varelse själv tillverkar, flyttar eller förbrukar. Den utlöses inte heller för det som hamnar i en bybos eller allays inventarie, för spelare, rustningsställ och skyltdockor, eller för kommandon och det plugins gör. Ett block som en spelare ger en svavelkub utlöser `sulfur_cube_swallow` i stället.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 138 | 1.185 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Varelsen. |
+| `slot` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `old` | `item` | nej | Det som finns på platsen nu. Saknas om den är tom. Valfritt. |
+| `item` | `item` | nej | Det som hamnar på platsen. |
+| `source` | [`enum:EquipSource`](types.md#equipsource) | nej | Hur varelsen får det. Senare versioner kan lägga till fler. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som ger det. Saknas om ingen spelare gör det. Valfritt. |
+| `pos` | `block_pos` | nej | Utskjutaren, i varelsens värld. Valfritt. |

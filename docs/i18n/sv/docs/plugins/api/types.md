@@ -1361,6 +1361,16 @@ Varför en entitet kommer loss från kopplet i `entity_unleash`. Senare versione
 | `firework` | 4 | Spelaren som håller den använde en fyrverkeriraket i glidflykt. |
 | `boarding` | 5 | Den steg i en båt eller en gruvvagn. |
 
+### EquipSource
+
+Hur en varelse får det som den tar på sig i `entity_equip`. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `picked_up` | 0 | Den plockar upp det från marken. |
+| `player` | 1 | En spelare ger den föremålet eller sätter det på den, för hand eller i varelsens meny. |
+| `dispenser` | 2 | En utskjutare sätter det på den. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.

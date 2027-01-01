@@ -1361,6 +1361,16 @@ Warum eine Entität in `entity_unleash` von der Leine kommt. Spätere Versionen 
 | `firework` | 4 | Der Spieler, der sie hält, hat beim Gleiten eine Feuerwerksrakete benutzt. |
 | `boarding` | 5 | Sie ist in ein Boot oder eine Lore gestiegen. |
 
+### EquipSource
+
+Wie eine Kreatur in `entity_equip` an das kommt, was sie anlegt. Spätere Versionen können weitere Werte ergänzen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `picked_up` | 0 | Sie hebt es vom Boden auf. |
+| `player` | 1 | Ein Spieler gibt ihr den Gegenstand oder legt ihn ihr an, von Hand oder in ihrem Menü. |
+| `dispenser` | 2 | Ein Werfer legt ihn ihr an. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.

@@ -1361,6 +1361,16 @@ Por qué una entidad se suelta de su rienda en `entity_unleash`. Las versiones p
 | `firework` | 4 | El jugador que la sujeta usó un cohete mientras planeaba. |
 | `boarding` | 5 | Se subió a una barca o a una vagoneta. |
 
+### EquipSource
+
+Cómo consigue una criatura lo que se pone en `entity_equip`. Las versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `picked_up` | 0 | Lo recoge del suelo. |
+| `player` | 1 | Un jugador le da el objeto o se lo pone, a mano o en el menú de la criatura. |
+| `dispenser` | 2 | Se lo pone un dispensador. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

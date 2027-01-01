@@ -2204,3 +2204,21 @@ En entitet er i ferd med å komme av båndet og bli fri. Hendelsen utløses én 
 | `cause` | [`enum:UnleashCause`](types.md#unleashcause) | nei | Årsaken. Senere versjoner kan legge til flere. |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som gjør det. Mangler hvis ingen spiller gjør det. Valgfritt. |
 | `pos` | `block_pos` | nei | Utskyteren som klipper det, i verdenen til entiteten. Valgfritt. |
+
+## entity_equip
+
+Et vesen er i ferd med å ta på seg en ny gjenstand eller ta den i hånden: en det plukker opp fra bakken, en det får av en spiller, eller en fra en utskyter. Hendelsen utløses før noe bytter hender. Avbryter du, blir vesenet som det var. En gjenstand på bakken blir liggende, og vesenet lar den være i 30 sekunder. En spiller beholder gjenstanden, og en utskyter klikker slik den gjør når den mislykkes. Ingen felter kan endres. Det samme skjer hvis en handler fjerner eller flytter vesenet, endrer utstyret dets, fjerner gjenstanden på bakken, eller endrer gjenstanden i hånden, inventaret, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. Den utløses ikke for det et vesen dukker opp eller lastes med, for nytt antall eller ny slitasje på samme gjenstand, for det som tas av, eller for det et vesen lager, flytter eller bruker opp selv. Den utløses heller ikke for det som havner i inventaret til en landsbyboer eller allay, for spillere, rustningsstativer og utstillingsdukker, eller for kommandoer og det plugins gjør. En blokk som en spiller gir en svovelkube, utløser `sulfur_cube_swallow` i stedet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 138 | 1.185 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet. |
+| `slot` | `str` | nei | Utstyrsplassen, for eksempel mainhand eller chest. |
+| `old` | `item` | nei | Det som er på plassen nå. Mangler hvis den er tom. Valgfritt. |
+| `item` | `item` | nei | Det som havner på plassen. |
+| `source` | [`enum:EquipSource`](types.md#equipsource) | nei | Hvordan vesenet får det. Senere versjoner kan legge til flere. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som gir det. Mangler hvis ingen spiller gjør det. Valgfritt. |
+| `pos` | `block_pos` | nei | Utskyteren, i verdenen til vesenet. Valgfritt. |

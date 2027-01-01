@@ -2204,3 +2204,21 @@ Eine Entität kommt gleich von der Leine und ist dann frei. Das Ereignis wird f�
 | `cause` | [`enum:UnleashCause`](types.md#unleashcause) | nein | Der Grund. Spätere Versionen können weitere Werte ergänzen. |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der es tut. Fehlt, wenn es kein Spieler ist. Optional. |
 | `pos` | `block_pos` | nein | Der Werfer, der sie durchschneidet, in der Welt der Entität. Optional. |
+
+## entity_equip
+
+Eine Kreatur trägt gleich einen neuen Gegenstand oder nimmt ihn in die Hand: einen, den sie vom Boden aufhebt, einen, den ihr ein Spieler gibt, oder einen aus einem Werfer. Das Ereignis wird ausgelöst, bevor etwas den Besitzer wechselt. Nach einem Abbruch bleibt die Kreatur, wie sie war. Ein Gegenstand am Boden bleibt liegen, und die Kreatur beachtet ihn 30 Sekunden lang nicht. Ein Spieler behält den Gegenstand, und ein Werfer klickt wie bei einem Fehlschlag. Kein Feld lässt sich ändern. Dasselbe geschieht, wenn ein Handler die Kreatur entfernt oder versetzt, ihre Ausrüstung ändert, den Gegenstand am Boden entfernt oder den gehaltenen Gegenstand, das Inventar, den gewählten Platz der Schnellzugriffsleiste, das Menü, die Welt, den Spielmodus oder die Position des Spielers ändert. Das Ereignis wird nicht ausgelöst für das, womit eine Kreatur erscheint oder geladen wird, für eine neue Anzahl oder Abnutzung desselben Gegenstands, für das, was abgelegt wird, und für das, was eine Kreatur selbst herstellt, umräumt oder verbraucht. Es wird auch nicht ausgelöst für das, was ins Inventar eines Dorfbewohners oder Hilfsgeists kommt, für Spieler, Rüstungsständer und Mannequins sowie bei Befehlen und dem, was Plugins tun. Ein Block, den ein Spieler einem Schwefelwürfel gibt, löst stattdessen `sulfur_cube_swallow` aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 138 | 1.185 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kreatur. |
+| `slot` | `str` | nein | Der Ausrüstungsplatz, etwa mainhand oder chest. |
+| `old` | `item` | nein | Was jetzt auf dem Platz ist. Fehlt, wenn er leer ist. Optional. |
+| `item` | `item` | nein | Was auf den Platz kommt. |
+| `source` | [`enum:EquipSource`](types.md#equipsource) | nein | Wie die Kreatur daran kommt. Spätere Versionen können weitere Werte ergänzen. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der ihn gibt. Fehlt, wenn es kein Spieler ist. Optional. |
+| `pos` | `block_pos` | nein | Der Werfer in der Welt der Kreatur. Optional. |

@@ -2204,3 +2204,21 @@ An entity is about to come off its leash and be free. It fires once for each ent
 | `cause` | [`enum:UnleashCause`](types.md#unleashcause) | no | Why. Later versions may add more. |
 | `player` | [`handle:player`](README.md#handles) | no | The player who does it. Left out if no player does. Optional. |
 | `pos` | `block_pos` | no | The dispenser that cuts it, in the entity's world. Optional. |
+
+## entity_equip
+
+A mob is about to wear a new item or take it in its hand: one it picks up from the ground, one a player gives it, or one from a dispenser. It fires before anything changes hands. Cancelling leaves the mob as it was. An item on the ground stays there, and the mob leaves it alone for 30 seconds. A player keeps the item, and a dispenser clicks as it does when it fails. No field can be changed. The same happens if a handler removes or moves the mob, changes its equipment, removes the item on the ground, or changes the player's held item, inventory, selected hotbar slot, menu, world, game mode or position. It doesn't fire for what a mob spawns or loads with, for a new count or wear of the same item, for what is taken off, or for what a mob makes, moves or uses up by itself. Nor does it fire for what goes into a villager's or an allay's inventory, for players, armor stands and mannequins, or for commands and what plugins do. A block that a player gives a sulfur cube fires `sulfur_cube_swallow` instead.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 138 | 1.185 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `slot` | `str` | no | The equipment slot, such as mainhand or chest. |
+| `old` | `item` | no | What is in the slot now. Left out if it's empty. Optional. |
+| `item` | `item` | no | What goes in the slot. |
+| `source` | [`enum:EquipSource`](types.md#equipsource) | no | How the mob gets it. Later versions may add more. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who gives it. Left out if no player does. Optional. |
+| `pos` | `block_pos` | no | The dispenser, in the mob's world. Optional. |

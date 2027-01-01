@@ -1361,6 +1361,16 @@ Why an entity comes off its leash in `entity_unleash`. Later versions may add mo
 | `firework` | 4 | The player who holds it used a firework rocket while gliding. |
 | `boarding` | 5 | It got into a boat or a minecart. |
 
+### EquipSource
+
+How a mob gets what it puts on in `entity_equip`. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `picked_up` | 0 | It picks it up from the ground. |
+| `player` | 1 | A player gives it the item or puts it on, by hand or in the mob's menu. |
+| `dispenser` | 2 | A dispenser puts it on. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.

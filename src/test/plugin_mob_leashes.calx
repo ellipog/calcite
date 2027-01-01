@@ -9,6 +9,7 @@ import std.env.{variable}
 import std.fs.{copy_dir_all, exists, list, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
 import std.pool.{set_workers}
+import std.time.{Instant}
 import test.support.hostile.{Rig, answer, packet, stopped, use_on}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
 import world.pos.{BlockPos}
@@ -46,9 +47,10 @@ fn act(ctx: RegionCtx, e: Event, event: str, said: own String) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, text)
     let err(fixed) = ctx.event_set_field("entity", to_bytes(e.fields["entity"])) else panic("changed the entity")
     assert(fixed.code == STATUS_DENIED)
-    if tags.contains("slow") {
-        let from = try ctx.server_now_millis()
-        while try ctx.server_now_millis() < from + 60 {}
+    for t in tags {
+        if not t.starts_with("slow") { continue }
+        // Time the server spends counts too, and takes little fuel.
+        for _ in 0..i32.parse(t[4..])! { assert(not (try ctx.entity_nbt_read(entity)).is_empty()) }
     }
     if tags.contains("no") or tags.contains("no_{event}") { try Event.cancel(ctx, true) }
     if tags.contains("gone") { try ctx.entity_remove(entity) }
@@ -56,7 +58,7 @@ fn act(ctx: RegionCtx, e: Event, event: str, said: own String) ! AbiError {
         let at = try ctx.entity_snapshot(entity)
         try ctx.entity_teleport(entity, Location { world: (try ctx.entity_world(entity)).raw, x: at.x, y: at.y + 2.0, z: at.z })
     }
-    if tags.contains("holder") { try ctx.entity_remove(e.entity("holder")!) }
+    if tags.contains("holder") { if let holder = e.entity("holder") { try ctx.entity_remove(holder) } }
     if let player = e.player("player") {
         if tags.contains("hand") {
             try ctx.inventory_set(try ctx.player_inventory(player), 0, try (try new_item("minecraft:dirt")).build(ctx))
@@ -171,7 +173,9 @@ impl Scene {
         let on = self.leashed(who)
         self.expect(on == want, "{name}: {who} leashed {on}")
         let (got, lie) = (self.held("lead"), self.dropped())
-        self.expect(got == held and lie == dropped, "{name}: {got} leads held and {lie} dropped, want {held} and {dropped}")
+        if got == held and lie == dropped { return }
+        let inventory = answer(mut self.rig, String("data get entity Alex Inventory"))
+        self.wrong.push("{name}: {got} leads held and {lie} dropped, want {held} and {dropped}: {inventory}")
     }
 
     fn corrected(mut self, name: String) {
@@ -226,6 +230,7 @@ impl Scene {
         // What died is in the level until its last tick.
         self.rig.tick_n(22)
         self.rig.console("kill @e[type=!player]")
+        self.rig.console("clear Alex")
         self.rig.tick()
         _ = self.heard()
         self.rig.clients[self.alex].heard.clear()
@@ -270,7 +275,9 @@ impl Scene {
         let name = "cow taken off a fence with a lead, {tag}"
         self.rig.console("setblock {FENCE} oak_fence")
         self.hold("lead", 2)
-        let id = self.summon("cow", "0.5 -60 2.5", "one", tag, ",NoAI:1b,leash:[I;2,-60,2]")
+        _ = self.summon("cow", "0.5 -60 2.5", "one", tag, ",NoAI:1b,leash:[I;2,-60,2]")
+        // The knot is shown after it.
+        let id = self.rig.clients[self.alex].seen[0]
         self.tied(name.copy())
         self.interact(id)
         self.said(name.copy(), ["leash cow to player by Alex"])
@@ -311,6 +318,8 @@ impl Scene {
         self.interact(id)
         var want: List<String> = ["unleash pig from player cause 1 by Alex"]
         if pig != "gone" and pig != "hand" { want.push(String("unleash oak_boat from pig cause 1 by Alex")) }
+        // Without the pig the boat is let go all the same.
+        if pig == "gone" or boat == "holder" { want.push(String("unleash oak_boat cause 3")) }
         self.said(name.copy(), want)
         // A handler that takes one of them away ends all of it.
         let over = pig == "gone" or pig == "hand" or boat == "gone" or boat == "holder"
@@ -410,11 +419,11 @@ impl Scene {
     fn cart_cut(mut self, tag: str) {
         let name = "cow cut off a minecart, {tag}"
         self.hold("shears")
-        let id = self.summon("chest_minecart", "0.5 -60 2.5", "post", "yes", ",UUID:{HOLDER}")
+        let id = self.summon("tnt_minecart", "0.5 -60 2.5", "post", "yes", ",UUID:{HOLDER}")
         _ = self.summon("cow", "2.5 -60 3.5", "one", tag, ",NoAI:1b,leash:\{UUID:{HOLDER}\}")
         self.tied(name.copy())
         self.interact(id)
-        self.said(name.copy(), [String("unleash cow from chest_minecart cause 1 by Alex")])
+        self.said(name.copy(), [String("unleash cow from tnt_minecart cause 1 by Alex")])
         let done = tag == "yes"
         self.leads(name.copy(), "one", not done, 0, if done { 1 } else { 0 })
         self.worn(name.copy(), "shears[damage=1]", (if done { 1 } else { 0 }))
@@ -573,14 +582,31 @@ impl Scene {
     // next use in that tick finds no one to ask, so it's refused, and a later one is asked about again.
     fn spent(mut self) {
         if not self.listens { return }
-        let before = self.budget(200)
+        let want = String("leash cow to player by Alex")
+        let before = self.budget(20000)
+        // How much work takes this machine long enough, and how long.
+        var work = 250
+        var ms = 0i32
+        while ms < 60 {
+            work *= 2
+            self.hold("lead")
+            let id = self.summon("cow", "0.5 -60 2.5", "one", "yes", ",NoAI:1b")
+            self.rig.console("tag @e[type=cow] add slow{work}")
+            let from = unsafe { Instant.now() }
+            self.interact(id)
+            ms = i32.saturate(unsafe { Instant.now() }.secs_since(from) * 1000.0)
+            self.said(String("a slow use"), [want.copy()])
+            self.clean()
+        }
+        // Once is more than a client's quarter and less than all of it.
+        _ = self.budget(ms * 2)
         self.hold("lead", 2)
-        let a = self.summon("cow", "0.5 -60 2.5", "one", "slow", ",NoAI:1b")
-        let b = self.summon("cow", "2.5 -60 2.5", "two", "slow", ",NoAI:1b")
+        let a = self.summon("cow", "0.5 -60 2.5", "one", "yes", ",NoAI:1b")
+        let b = self.summon("cow", "2.5 -60 2.5", "two", "yes", ",NoAI:1b")
+        self.rig.console("tag @e[type=cow] add slow{work}")
         self.rig.clients[self.alex].heard.clear()
         for id in [a, b] { self.rig.send(self.alex, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play)) }
         self.rig.tick()
-        let want = String("leash cow to player by Alex")
         self.said(String("two slow uses"), [want.copy()])
         self.corrected(String("two slow uses"))
         self.leads(String("two slow uses"), "one", true, 1, 0)

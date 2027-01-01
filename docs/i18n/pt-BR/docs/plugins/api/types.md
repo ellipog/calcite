@@ -1361,6 +1361,16 @@ Por que uma entidade se solta da guia em `entity_unleash`. Versões posteriores 
 | `firework` | 4 | O jogador que a segura usou um foguete enquanto planava. |
 | `boarding` | 5 | Ela entrou em um barco ou em um carrinho. |
 
+### EquipSource
+
+Como uma criatura consegue o que veste em `entity_equip`. Versões posteriores podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `picked_up` | 0 | Ela o pega do chão. |
+| `player` | 1 | Um jogador dá o item a ela ou o coloca nela, com a mão ou no menu da criatura. |
+| `dispenser` | 2 | Um ejetor o coloca nela. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.
