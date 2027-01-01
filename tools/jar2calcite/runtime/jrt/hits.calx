@@ -9,7 +9,9 @@ import jrt.happenings.{Happening, Reply}
 import jrt.locations.{new_vector}
 import jrt.player_events.{tell}
 import jrt.players.{entity_ref, player_ref}
+import jrt.outside.{Uuid}
 import jrt.plugins.{Spot, player_interact}
+import jrt.rays.{looked_at}
 import jrt.slots.{new_server_item}
 import jrt.stack.{Stack}
 import jrt.vm.{LastClick, Vm, int}
@@ -152,34 +154,60 @@ pub fn used_block(vm: mut Vm, e: Happening, reply: mut Reply) {
     }
 }
 
+/// How many ticks behind a click its second packet still belongs to it. Longer isn't recorded.
+const MOST_BEHIND: i64 = 4
+
+/// A client uses the item by a packet of its own behind the click where the block did nothing. Recorded on Paper 26.4.1 (rounds 221 and 223): as long as
+/// its player looks at the block they clicked that's the same click and no event, and only what the plugin left of the item counts for it, once. So
+/// water is poured where only the block was denied, and a plugin has the bucket's own event to refuse that. Any other is an event of its own, which
+/// comes as if it were cancelled already.
 //@on player_use_item org/bukkit/event/player/PlayerInteractEvent
 pub fn used_item(vm: mut Vm, e: Happening, reply: mut Reply) {
     let who = e.player(vm, "player") else return
     let block = e.block("block")
+    var behind: bool? = none
     if let was = vm.last_click {
         let is_theirs = was.who.most == who.most and was.who.least == who.least and was.hand == (e.int("hand") ?? 0)
-        // The second half of a click can come a tick late.
-        if is_theirs and (was.tick == vm.ticks or (was.tick + 1 == vm.ticks and block == some(was.block))) {
-            if was.item_denied {
-                reply.cancel()
-            }
-            return
+        if is_theirs and not was.is_used and block == some(was.block) and vm.ticks - was.tick <= MOST_BEHIND { behind = some(was.item_denied) }
+    }
+    var is_off = false
+    if let denied = behind {
+        is_off = denied
+        // Other plugins may be asked in between, and then this one again.
+        if vm.is_last {
+            if let was = mut vm.last_click { was.is_used = true }
         }
-    }
-    // One at an entity, or with nothing in reach: a block behind the entity is told of, and does nothing.
-    var spot: Spot? = none
-    if let (x, y, z) = block {
-        let here = vm.host.place_of(who) else return
-        spot = some(Spot { world: here.world, x: x, y: y, z: z })
-    }
-    let clicked = if spot != none {
-        player_interact(mut vm, who, "RIGHT_CLICK_BLOCK", spot, face_of(e), hand_of(e), at: e.point("at"), starts_denied: true)
     } else {
-        player_interact(mut vm, who, "RIGHT_CLICK_AIR", none, "SOUTH", hand_of(e))
+        var spot: Spot? = none
+        if let (x, y, z) = block {
+            let here = vm.host.place_of(who) else return
+            spot = some(Spot { world: here.world, x: x, y: y, z: z })
+        }
+        let clicked = if spot != none {
+            player_interact(mut vm, who, "RIGHT_CLICK_BLOCK", spot, face_of(e), hand_of(e), at: e.point("at"), starts_denied: true)
+        } else {
+            player_interact(mut vm, who, "RIGHT_CLICK_AIR", none, "SOUTH", hand_of(e))
+        }
+        is_off = clicked.item_denied
     }
-    if clicked.item_denied {
-        reply.cancel()
-    }
+    if is_off or (not e.is_cancelled and is_boat(e) and not boat_let(mut vm, who, e)) { reply.cancel() }
+}
+
+fn is_boat(e: Happening) -> bool {
+    let id = Stack.from_nbt(e.tag("item") ?? Tag.End).id
+    return id.ends_with("_boat") or id.ends_with("_raft")
+}
+
+// Before a boat is put down there's one more event, of the block or the water it goes on, as if it were clicked. Here the block's result counts too.
+fn boat_let(vm: mut Vm, who: Uuid, e: Happening) -> bool {
+    let here = vm.host.place_of(who) else return true
+    let player = player_ref(mut vm, who)
+    let far = if vm.host.game_mode(who) == CREATIVE { 5.0 } else { 4.5 }
+    let ok(seen) = looked_at(mut vm, player, far) else return true
+    let hit = seen else return true
+    let (x, y, z) = hit.block
+    let clicked = player_interact(mut vm, who, "RIGHT_CLICK_BLOCK", some(Spot { world: here.world, x: x, y: y, z: z }), FACES[usize.wrap(hit.face.max(0).min(5))], hand_of(e), at: some(hit.at))
+    return not clicked.block_denied and not clicked.item_denied
 }
 
 /// Bukkit has two events for this and Paper one object, which goes to those who listen to either: both have the same `HandlerList`, recorded on
