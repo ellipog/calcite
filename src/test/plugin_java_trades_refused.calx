@@ -1,0 +1,181 @@
+/// A converted plugin refuses a trade, with a villager and with a merchant of its own, on a live server (CAL-2839). The player's client has counted it
+/// by then, so it's sent the offers again, or the offer would look sold out. Nothing else of it happens: the offer's uses are as they were, and so are
+/// the payment and what it buys. What Paper sends then isn't recorded. This is what Calcite does for `player_trade`.
+module test.plugin_java_trades_refused
+
+import protocol.play.{ServerboundContainerClose, ServerboundInteract, ServerboundSelectTrade}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, click_slot, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.menu.{PICKUP, QUICK_MOVE, THROW}
+
+const PLUGIN: str = #"
+field String way
+field Merchant shop
+enable
+  way = "lets"
+command does
+  way = Arrays.asList(args).get(0) as String
+command opens
+  shop = Bukkit.createMerchant("Shop")
+  MerchantRecipe r = new MerchantRecipe(new ItemStack(Material.BREAD, 3), 3)
+  r.addIngredient(new ItemStack(Material.EMERALD, 2))
+  List all = new ArrayList()
+  all.add(r)
+  shop.setRecipes(all)
+  Bukkit.getPlayer("Ann").openMerchant(shop, true)
+command counts
+  log "used", shop.getRecipe(0).getUses()
+on PlayerPurchaseEvent
+  log "trades", e.getTrade().getUses()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+  if way.equals("second")
+    way = "refuses"
+  end
+"#
+
+const VILLAGER: str = "summon villager 0.5 100 2.5 \{Tags:[\"trader\"],NoAI:1b,Silent:1b,VillagerData:\{profession:\"minecraft:farmer\",type:\"minecraft:plains\",level:5\},Offers:\{Recipes:[\{buy:\{id:\"minecraft:emerald\",count:2\},sell:\{id:\"minecraft:bread\",count:3\},xp:0,rewardExp:0b,maxUses:3\}]\}\}"
+
+struct Scene {
+    s: Server
+    ann: usize
+    cases: i32 = 0
+}
+
+impl Scene {
+    fn console(mut self, lines: List<String>) {
+        for l in lines { self.s.rig.console(l) }
+    }
+
+    fn heard(mut self) -> List<String> {
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.starts_with("[trades] ")).map(|l| l.trim_prefix("[trades] ").copy())
+        self.s.log.clear()
+        return all
+    }
+
+    fn holds(mut self, what: String, test: String, should: bool) {
+        let said = answer_fast(mut self.s.rig, "execute if {test}")
+        self.s.want(said.contains("passed") == should, "{what}: `{test}` should be {should}: {said}")
+    }
+
+    // Ann with six emeralds before the villager, or in the plugin's shop, and two of them paid.
+    fn opens(mut self, is_villager: bool) {
+        self.console(["does lets", "kill @e[type=!player]", "clear Ann", "item replace entity Ann hotbar.0 with emerald 6"])
+        if is_villager {
+            self.s.rig.console(String(VILLAGER))
+            self.s.rig.tick_n(2)
+            let seen = self.s.rig.clients[self.ann].seen.copy()
+            self.s.rig.send(self.ann, packet(ServerboundInteract { entity_id: seen[seen.len() - 1], hand: 0, rest: [0u8, 0u8] }, State.Play))
+        } else {
+            self.s.rig.console("opens")
+        }
+        self.s.rig.tick_n(2)
+        self.s.rig.send(self.ann, packet(ServerboundSelectTrade { item: 0 }, State.Play))
+        self.s.rig.tick_n(2)
+        _ = self.s.sent(self.ann)
+        _ = self.heard()
+    }
+
+    // A click on what the trade gives. How often the offers she's sent say it was used, if she's sent any.
+    fn takes(mut self, button: i8, input: i32) -> List<i32> {
+        let (menu, state) = (self.s.rig.clients[self.ann].container, self.s.rig.clients[self.ann].state_id)
+        self.s.rig.send(self.ann, click_slot(menu, state, 2, button, input))
+        self.s.rig.tick_n(2)
+        var out = List<i32>()
+        for (name, body) in self.s.sent(self.ann) {
+            if name != "merchant_offers" { continue }
+            // From the end: whether it restocks and shows its progress, its experience and its level, a byte each, and before them six numbers of
+            // the one offer, the first its uses.
+            let at = body.len() - 28
+            out.push(i32.wrap(u32(body[at]) << 24 | u32(body[at + 1]) << 16 | u32(body[at + 2]) << 8 | u32(body[at + 3])))
+        }
+        return out
+    }
+
+    // The offer was used `used` times, and once she's closed the menu she has the rest.
+    fn ends(mut self, what: String, is_villager: bool, used: i32) {
+        if is_villager {
+            self.holds(what.copy(), "entity @e[tag=trader,nbt=\{Offers:\{Recipes:[\{uses:{used}\}]\}\}]", true)
+        } else {
+            self.s.rig.console("counts")
+            let said = self.heard()
+            self.s.want(said == ["used {used}"], "{what}: the shop says {said}")
+        }
+        let menu = self.s.rig.clients[self.ann].container
+        self.s.rig.send(self.ann, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+        self.s.rig.tick_n(2)
+        for (item, left) in [("emerald", 6 - 2 * used), ("bread", 3 * used)] {
+            self.holds(what.copy(), if left == 0 { "items entity Ann container.* {item}" } else { "items entity Ann container.* {item}[count={left}]" }, left != 0)
+        }
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Trades.jar")
+    write(jar.copy(), plugin_jar("Trades", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "trades.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it") and not made.contains("never calls either"), made)
+    var t = Scene { s: Server.start(dir.copy()), ann: 0 }
+    t.console(["gamerule spawn_mobs false", "gamerule advance_weather false"])
+    t.ann = t.s.join("Ann")
+    t.console(["gamemode survival Ann", "fill -3 99 -3 4 99 6 stone", "fill -3 100 -3 4 104 6 air", "tp Ann 0.5 100 0.5 0 0"])
+    t.s.rig.tick_n(2)
+    t.s.rig.accept_pending(t.ann)
+    t.s.rig.tick_n(2)
+
+    for is_villager in [true, false] {
+        let whose = if is_villager { "a villager's trade" } else { "a trade in the plugin's shop" }
+
+        // Refused. What she paid is still there, as the same click works once it's let.
+        t.opens(is_villager)
+        t.console(["does refuses"])
+        let refused = t.takes(0, PICKUP)
+        t.cases += 1
+        let asked = t.heard()
+        t.s.want(asked == ["trades 0"], "{whose} refused is asked about once: {asked}")
+        t.s.want(refused == [0], "{whose} refused: the offers sent say {refused}")
+        t.console(["does lets"])
+        let let_after = t.takes(0, QUICK_MOVE)
+        t.s.want(let_after.is_empty(), "{whose} let after that: no offers are sent, but {let_after}")
+        t.ends("{whose} refused and then let", is_villager, 3)
+
+        // Refused, and nothing after it.
+        t.opens(is_villager)
+        t.console(["does refuses"])
+        _ = t.takes(0, QUICK_MOVE)
+        t.cases += 1
+        t.ends("{whose} refused", is_villager, 0)
+
+        // As many as she can: the first is let, and the second refused.
+        for (button, input, name) in [(0i8, QUICK_MOVE, "with shift"), (1i8, THROW, "thrown out")] {
+            t.opens(is_villager)
+            t.console(["does second"])
+            let sent = t.takes(button, input)
+            t.cases += 1
+            let twice = t.heard()
+            t.s.want(twice == ["trades 0", "trades 1"], "{whose} {name}, the second refused, is asked about twice: {twice}")
+            t.s.want(sent == [1], "{whose} {name}, the second refused: the offers sent say {sent}")
+            if input == QUICK_MOVE { t.ends("{whose} {name}, the second refused", is_villager, 1) }
+        }
+    }
+    t.s.want(t.cases == 8, "{t.cases} cases played and not 8")
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
