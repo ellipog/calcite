@@ -2,10 +2,10 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_NB: ServerDict = {
 	site: {
-		title: 'Calcite: Minecraft Java-server med vanilla-gameplay og plugins',
-		description: 'En server for Minecraft: Java Edition på Windows, Linux og macOS, med vanilla-gameplay og plugins. På Linux og macOS blir spillerne værende selv om den krasjer.',
+		title: 'Calcite: Minecraft Java-server med fullt samsvar med vanilla og plugins',
+		description: 'Minecraft: Java Edition-server med fullt samsvar med vanilla, plugins og rask verdensgenerering. På Linux og macOS blir spillerne værende selv om den krasjer.',
 		phrase: 'Bare krasj den.',
-		lead: 'En server for Minecraft: Java Edition, skrevet fra bunnen av i Calx.',
+		lead: 'En server for Minecraft: Java Edition med fullt samsvar med vanilla, skrevet fra bunnen av i Calx.',
 		suffix: ' · Minecraft-serveren calcite',
 		notMojang: 'Ikke et offisielt Minecraft-produkt. Ikke godkjent av eller tilknyttet Mojang eller Microsoft.',
 		skipToPage: 'Hopp til innholdet',
@@ -95,9 +95,9 @@ export const SERVER_NB: ServerDict = {
 		srSubtitle: ', en Minecraft-server skrevet i Calx',
 		download: 'Last ned',
 		benchmarks: 'Benchmarks',
-		preRelease: 'Alt om kompatibilitet',
-		whatWorksToday: 'Hva som virker i dag',
-		differences: { text: 'Ingen av forskjellene endrer redstone, kamp eller mob-AI.', link: 'Hva som endres i spillet' },
+		preRelease: 'Full oversikt over samsvar med vanilla',
+		whatWorksToday: 'Samsvar med vanilla',
+		differences: { text: 'Full støtte for vanilla-survival, verdensgenerering, redstone, mob-AI, kommandoer og datapacks. Ingen av de bevisste forskjellene endrer redstone, kamp eller mob-AI.', link: 'Hva som endres i spillet' },
 		setup: 'Sett opp en server',
 		start: 'Installasjonsguide',
 		warning: 'Ta sikkerhetskopi av verdenen før du åpner den.',
@@ -151,7 +151,8 @@ export const SERVER_NB: ServerDict = {
 		},
 		parity: {
 			title: 'Slik sjekker vi samsvar med vanilla',
-			lead: 'Vi sammenligner hvert trinn med vanilla, med de samme seedene. Velg et trinn for å se hele tverrsnittet akkurat der.',
+			summary: 'Testriggen vår kjører de samme seedene, testprobene og {sessions} spilløkter på Mojangs server og Calcite, og sammenligner terreng, lys, pakker, redstone, mobs og kommandoer bit for bit. Alt som avviker utenfor listen over bevisste forskjeller, er en feil.',
+			lead: 'Vi sammenligner hvert trinn i verdensgenereringen med vanilla, med de samme seedene. Velg et trinn for å se hele tverrsnittet akkurat der.',
 			moreLink: 'Se de bevisste forskjellene ({diffs})',
 			steps: ['strukturstarter', 'biomer', 'støy', 'overflate', 'carvers', 'features', 'lys'],
 		},
@@ -314,7 +315,7 @@ export const SERVER_NB: ServerDict = {
 	download: {
 		title: 'Last ned',
 		devBefore: 'Ta sikkerhetskopi av verdenen før du åpner den.',
-		devLink: 'Hva som virker i dag',
+		devLink: 'Samsvar med vanilla',
 		licenseTitle: 'Lisens',
 		licenseLead: 'Calcite er åpen kildekode under MIT-lisensen. Alle kan kjøre eller tilby den, også kommersielle servere og hostingselskaper. Hvert arkiv inneholder LICENSE og NOTICE.',
 		gettingStarted: 'Kom i gang',

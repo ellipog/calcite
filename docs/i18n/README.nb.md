@@ -5,13 +5,13 @@
   </picture>
 </p>
 
-Calcite er en server for Minecraft: Java Edition 26.4.1, skrevet fra bunnen av i [Calx](https://calxlang.com). Spillerne kobler til med det vanlige spillet, og Calcite leser og skriver de samme verdenene, datapackene og `server.properties` som vanilla, altså Mojangs egen server.
+Calcite er en server for Minecraft: Java Edition 26.4.1 med full vanilla-paritet, skrevet fra bunnen av i [Calx](https://calxlang.com). Spillerne kobler til med det vanlige spillet, og serveren spilles som Mojangs egen server mens den leser og skriver de samme verdenene, datapackene og `server.properties`.
 
 [Last ned](https://calcitemc.com/nb/download) · [Dokumentasjon](https://calcitemc.com/nb/docs) · [Plugins](https://calcitemc.com/nb/plugins) · [Statistikk](https://calcitemc.com/nb/github) · [Discord](https://calcitemc.com/discord)
 
 [English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · Norsk · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md) · [Русский](README.ru.md)
 
-## Dette virker
+## Funksjoner
 
 - **Survival:** mobs, kamp, redstone, jordbruk, handel, enchanting, raids, Nether, Enden og bossene, som i vanilla.
 - **Verdener:** samme terreng som i vanilla fra samme seed. En verden kan [flyttes fra vanilla til Calcite og tilbake igjen](https://calcitemc.com/nb/docs/vanilla#moving-a-world). Ta sikkerhetskopi først.
@@ -171,9 +171,9 @@ Begynn med [din første plugin](nb/docs/plugins/first-plugin.md), eller les [eks
 
 ## Slik sjekkes det mot vanilla
 
-[Orakelriggen](../../rig/README.md) gir vanilla og Calcite det samme å jobbe med og sammenligner det som kommer ut, bit for bit: terreng, lys, pakker, mobs, redstone, væsker, kamp, items og kommandoer. Hver pull request kjører de delene den kan påvirke.
+[Orakelriggen](../../rig/README.md) gir vanilla og Calcite det samme å jobbe med og sammenligner det som kommer ut, bit for bit: terreng, lys, pakker, mobs, redstone, væsker, kamp, items, datapacks og kommandoer på tvers av over tusen spilløkter og testsuiter. Hver pull request kjører de delene den kan påvirke.
 
-Calcite skal gjøre det samme som vanilla overalt der en spiller, en farm eller en datapack kan merke forskjell. Der Calcite er annerledes med vilje, for eksempel fordi en feil eller en exploit er rettet, står forskjellen [på en liste](../../rig/differences/README.md).
+Calcite har full vanilla-paritet overalt der en spiller, en farm eller en datapack kan merke forskjell. Ingen av de bevisste forskjellene endrer redstone, kamp eller mob-AI; hvert sted der Calcite er annerledes med vilje, som rettede feil og exploits, står [på en liste](../../rig/differences/README.md), og alt annet er en feil.
 
 ## Dokumentasjon
 

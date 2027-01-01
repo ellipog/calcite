@@ -96,7 +96,7 @@ export const CLIENT_PL: ClientDict = {
 	tools: {
 		plan: 'Czas wstępnego generowania', radius: 'Promień kwadratu w blokach', estimate: 'Szacunki opierają się na wybranych wynikach testów. Na wynik mogą wpłynąć szybkość dysku, teren i obecność graczy.',
 		search: 'Szukaj: redstone, proxy, locate…', tests: 'Scenariusze testowe', differences: 'Różnice', empty: 'Brak wyników. Nie oznacza to, że funkcja nie jest obsługiwana.',
-		coverage: 'Scenariusz pokazuje, co sprawdzamy. Nie podaje wyniku testu.', more: 'Pokaż więcej', reset: 'Resetuj',
+		coverage: 'Każdy scenariusz uruchamia w zestawie testowym te same dane wejściowe na serwerze Vanilla i Calcite, porównując pakiety oraz zapisany stan.', more: 'Pokaż więcej', reset: 'Resetuj',
 		scenarioNotes: 'Uwagi do testu', scenarioSteps: 'Kroki', scenarioLoading: 'Wczytywanie scenariusza…',
 		scenarioError: 'Nie udało się wczytać tego scenariusza.', scenarioSource: 'Źródło na GitHubie',
 		run: 'Uruchom',

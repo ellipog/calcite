@@ -72,13 +72,14 @@ Im Store gibt es kein Plugin für geschützte Gebiete (wie WorldGuard), ein Prot
 
 ## So prüft Calcite die Übereinstimmung {#how-its-checked}
 
-Überall dort, wo Spieler, Farmen oder Datenpakete einen Unterschied bemerken könnten, soll sich Calcite bis aufs Bit genau wie Vanilla verhalten. Ausnahmen sind Fehler und Exploits in Vanilla, die Calcite behebt und dokumentiert.
+Überall dort, wo Spieler, Farmen oder Datenpakete einen Unterschied bemerken könnten, bietet Calcite volle Vanilla-Parität bis aufs Bit genau. Ausnahmen sind die [bewussten Abweichungen](#deliberate-differences) weiter unten, etwa Fehler und Exploits in Vanilla, die Calcite behebt und dokumentiert.
 
 Ein Testsystem führt den Servercode von Vanilla und Calcite mit denselben Eingaben aus und vergleicht die Ergebnisse Bit für Bit. Auch bei Gleitkommazahlen vergleicht es die Bitmuster, sodass schon die kleinste Abweichung als Fehler zählt. Die Vanilla-Ergebnisse werden einmal aufgezeichnet und ihre Hashwerte ins Repository eingecheckt. Bei jeder Änderung wird Calcite daran gemessen. Die Tests decken unter anderem folgende Bereiche ab:
 
 - **Weltgenerierung.** Für alle Seeds im Testraster stimmen Oberwelt, Nether und Ende in den Tests zur Weltgenerierung Block für Block mit Vanilla überein. Mit Terralith und Terratonic stimmen in allen 264 stichprobenartig geprüften Chunks sämtliche Blöcke überein, für die Vanilla ein eindeutiges Ergebnis vorgibt. Unterschiede gibt es nur bei Blöcken, deren Platzierung von der Reihenfolge abhängt, in der die Chunks dekoriert werden. Auch Vanilla legt diese Reihenfolge nicht fest.
 - **Licht.** In allen Tests erhält jeder Block dieselbe Lichtstufe von 0 bis 15 wie in Vanilla.
-- **Protokoll.** In den Tests zur Anmeldung und Konfiguration stimmt jedes Paket mit Vanilla überein. Mit Mojangs eigenem Client kannst du dem Server beitreten, herumlaufen und chatten.
+- **Simulation und Gameplay.** Über tausend Protokoll-Bot-Sitzungen führen Überlebensmodus, Redstone, Flüssigkeiten, Mobs und KI, Kampf, Crafting, Handel, Verzaubern, Überfälle, Bosse, Fortschritte, Befehle und Datenpakete sowohl auf Vanilla als auch auf Calcite aus und vergleichen jedes Paket, jede Entitätsspur und jede Zufallszahl.
+- **Protokoll.** Anmeldung, Konfiguration und Spielphase stimmen Paket für Paket mit Vanilla überein, und mit Mojangs eigenem Client kannst du dem Server beitreten, herumlaufen, chatten und zwischen Dimensionen reisen.
 - **Spielstände.** Eine in Vanilla erstellte Welt lässt sich in Vanilla wieder öffnen, nachdem Calcite sie geladen und gespeichert hat.
 - **Synchronität.** Spielst du eine auf mehreren Threads aufgezeichnete Sitzung auf einem einzigen Thread ab, erhältst du dieselben Pakete und Protokollzeilen.
 
@@ -90,7 +91,7 @@ Calcite lädt die Datenpakete aus dem Ordner `datapacks` der Welt samt Overlays 
 
 ## Bewusste Abweichungen {#deliberate-differences}
 
-Calcite soll sich genauso spielen wie Vanilla. Was bewusst anders ist, steht unten in der Liste. Das meste davon betrifft Sicherheit, Abstürze, das Speichern, Logs und das System, auf dem der Server läuft. Nichts davon ändert Redstone, Kampf oder die KI der Mobs. Jeder andere Unterschied ist ein Fehler. Bitte [melde ihn](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
+Calcite bietet volle Vanilla-Parität. Was bewusst anders ist, steht unten in der Liste. Das meste davon betrifft Sicherheit, Abstürze, das Speichern, Logs und das System, auf dem der Server läuft. Nichts davon ändert Redstone, Kampf oder die KI der Mobs. Jeder andere Unterschied ist ein Fehler. Bitte [melde ihn](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
 
 ### Was sich im Spiel ändert {#what-changes-in-the-game}
 

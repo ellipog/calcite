@@ -143,6 +143,7 @@ export default async function Home({ params }: { params: Promise<{ locale: strin
 				<SectionHead
 					split
 					title={h.parity.title}
+					lead={<p>{t(h.parity.summary, { sessions: n0(index.tests.length) })}</p>}
 					more={<Link href={lp('/docs/vanilla#deliberate-differences')} className="link">{t(h.parity.moreLink, { diffs: n0(index.changes.length) })}</Link>}
 				/>
 				<GenSteps className="bleed" steps={GEN(h.parity.steps)} overview={h.parity.lead} />

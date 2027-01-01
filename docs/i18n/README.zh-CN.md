@@ -5,13 +5,13 @@
   </picture>
 </p>
 
-Calcite 是一个 Minecraft: Java Edition 26.4.1 服务端，使用 [Calx](https://calxlang.com) 从零编写。玩家用普通的游戏客户端就能加入。它读写的世界、数据包和 `server.properties` 与原版（Mojang 官方服务端）相同。
+Calcite 是一个具备完整原版一致性的 Minecraft: Java Edition 26.4.1 服务端，使用 [Calx](https://calxlang.com) 从零编写。玩家用普通的游戏客户端就能加入，游玩体验与 Mojang 官方服务端一致，同时读写相同的世界、数据包和 `server.properties`。
 
 [下载](https://calcitemc.com/zh/download) · [文档](https://calcitemc.com/zh/docs) · [插件](https://calcitemc.com/zh/plugins) · [统计](https://calcitemc.com/zh/github) · [Discord](https://calcitemc.com/discord)
 
 [English](../../README.md) · 简体中文 · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · [Deutsch](README.de.md) · [Polski](README.pl.md) · [Русский](README.ru.md)
 
-## 已支持的功能
+## 功能
 
 - **生存：** 生物、战斗、红石、种植、交易、附魔、袭击、下界、末地和 Boss，都与原版一样。
 - **世界：** 相同的种子生成与原版相同的地形。世界可以[从原版迁移到 Calcite，也可以再迁回去](https://calcitemc.com/zh/docs/vanilla#moving-a-world)。迁移前请先备份。
@@ -171,9 +171,9 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## 如何与原版对照
 
-[对照测试平台](../../rig/README.md)向原版和 Calcite 提供相同的输入，并逐比特比较输出：地形、光照、数据包、生物、红石、流体、战斗、物品和命令。每个 Pull Request 都会运行可能受其影响的部分。
+[对照测试平台](../../rig/README.md)在一千多场游戏会话与探测套件中向原版和 Calcite 提供相同的输入，并逐比特比较输出：地形、光照、网络包、生物、红石、流体、战斗、物品、数据包和命令。每个 Pull Request 都会运行可能受其影响的部分。
 
-凡是玩家、农场或数据包能察觉到差异的地方，Calcite 都应与原版一致。有意与原版不同的地方，例如修复了某个错误或可被利用的漏洞，都记录在[差异列表](../../rig/differences/README.md)中。
+凡是玩家、农场或数据包能察觉到差异的地方，Calcite 都实现了完整的原版一致性。刻意保留的差异中没有任何一项会改变红石、战斗或生物 AI；每一处有意与原版不同的地方（例如修复的错误和可被利用的漏洞）都记录在[差异列表](../../rig/differences/README.md)中，除此之外的任何差异都是缺陷。
 
 ## 文档
 

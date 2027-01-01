@@ -95,7 +95,7 @@ export function Compatibility({ index, title, notes, differences, children }: {
 					{differences.text}{' '}
 					<Link className="link" href={href('/docs/vanilla#what-changes-in-the-game')}>{differences.link}</Link>
 				</p>
-				<Link className="link mt-5 inline-block" href={href('/docs#what-works-today')}>{notes}</Link>
+				<Link className="link mt-5 inline-block" href={href('/docs#vanilla-parity')}>{notes}</Link>
 			</div>
 			{!active ? children : (
 				<div className="min-w-0">

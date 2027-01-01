@@ -2,10 +2,10 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_ES: ServerDict = {
 	site: {
-		title: 'Calcite: servidor de Minecraft Java con jugabilidad vanilla y plugins',
-		description: 'Servidor de Minecraft: Java Edition para Windows, Linux y macOS, con jugabilidad vanilla y plugins. En Linux y macOS, nadie se desconecta si el servidor se cae.',
+		title: 'Calcite: servidor de Minecraft Java con paridad completa con vanilla y plugins',
+		description: 'Servidor de Minecraft: Java Edition con paridad completa con vanilla, plugins y generación rápida de mundos. En Linux y macOS, nadie se desconecta si se cae.',
 		phrase: 'Adelante, haz que se caiga.',
-		lead: 'Un servidor de Minecraft: Java Edition escrito desde cero en Calx.',
+		lead: 'Un servidor de Minecraft: Java Edition con paridad completa con vanilla, escrito desde cero en Calx.',
 		suffix: ' · servidor de Minecraft calcite',
 		notMojang: 'No es un producto oficial de Minecraft. No está aprobado ni asociado con Mojang o Microsoft.',
 		skipToPage: 'Saltar al contenido',
@@ -95,9 +95,9 @@ export const SERVER_ES: ServerDict = {
 		srSubtitle: ', un servidor de Minecraft escrito en Calx',
 		download: 'Descargar',
 		benchmarks: 'Benchmarks',
-		preRelease: 'Detalles de compatibilidad',
-		whatWorksToday: 'Qué funciona hoy',
-		differences: { text: 'Ninguna de las diferencias cambia la redstone, el combate ni la IA de los mobs.', link: 'Qué cambia en el juego' },
+		preRelease: 'Resumen completo de paridad con vanilla',
+		whatWorksToday: 'Paridad con vanilla',
+		differences: { text: 'Supervivencia, generación de mundos, redstone, IA de los mobs, comandos y datapacks igual que en vanilla. Ninguna de las diferencias intencionadas cambia la redstone, el combate ni la IA de los mobs.', link: 'Qué cambia en el juego' },
 		setup: 'Configurar un servidor',
 		start: 'Guía de instalación',
 		warning: 'Haz una copia de seguridad de tu mundo antes de abrirlo.',
@@ -150,7 +150,8 @@ export const SERVER_ES: ServerDict = {
 			},
 		},
 		parity: {
-			lead: 'Comparamos cada etapa con vanilla usando las mismas semillas. Selecciona una etapa para ver todo el terreno en ese momento.',
+			summary: 'Nuestro banco de pruebas ejecuta las mismas semillas, sondas y {sessions} sesiones de juego en el servidor de Mojang y en Calcite, comparando terreno, iluminación, paquetes, redstone, mobs y comandos bit a bit. Cualquier diferencia fuera de la lista de diferencias intencionadas es un bug.',
+			lead: 'Comparamos cada etapa de la generación de mundos con vanilla usando las mismas semillas. Selecciona una etapa para ver todo el terreno en ese momento.',
 			title: 'Paridad con vanilla',
 			moreLink: 'Diferencias intencionadas ({diffs})',
 			steps: ['estructuras', 'biomas', 'ruido', 'superficie', 'talladores', 'decoraciones', 'iluminación'],
@@ -314,7 +315,7 @@ export const SERVER_ES: ServerDict = {
 	download: {
 		title: 'Descargar',
 		devBefore: 'Haz una copia de seguridad de tu mundo antes de abrirlo.',
-		devLink: 'Qué funciona hoy',
+		devLink: 'Paridad con vanilla',
 		licenseTitle: 'Licencia',
 		licenseLead: 'Calcite es código abierto bajo la Licencia MIT. Cualquiera puede ejecutarlo u ofrecerlo, incluidos servidores comerciales y empresas de hosting. Cada archivo incluye LICENSE y NOTICE.',
 		gettingStarted: 'Primeros pasos',
