@@ -2767,6 +2767,14 @@ enum Region {
     Known(List<u64>)
 }
 
+// Local to one dispatch. Only reads select a batch, so appending controls leaves the
+// index valid until the dispatcher starts removing batches.
+struct TerrainLookup {
+    large: bool = false
+    searches: usize = 0
+    by_pos: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
+}
+
 // What's to be asked of the IO thread, or told the generator: a chunk being read that nothing
 // wants any more (D243).
 enum Ask {
@@ -28013,6 +28021,7 @@ impl Level {
         if blocked or not self.terrain_batches.is_empty() {
             var batch = List<Ask>()
             var control = List<Ask>()
+            var lookup = TerrainLookup { large: asks.len() >= 32 }
             for a in asks {
                 match a {
                     Ask.Chunk(_) | Ask.Ahead(_) | Ask.Spawn => batch.push(a),
@@ -28022,28 +28031,28 @@ impl Level {
                         // before admitting the promotion, just like read_again.
                         if what == INIT_WANT or what == INIT_FINISH or queued_for(batch, p) {
                             batch.push(a)
-                        } else if not self.queue_control(p, a) {
+                        } else if not self.queue_control(p, a, mut lookup) {
                             control.push(a)
                         }
                     },
                     Ask.Sooner(p) => {
                         if queued_for(batch, p) {
                             batch.push(a)
-                        } else if not self.queue_control(p, a) {
+                        } else if not self.queue_control(p, a, mut lookup) {
                             control.push(a)
                         }
                     },
                     Ask.Drop(p) => {
                         if queued_for(batch, p) {
                             batch.push(a)
-                        } else if not self.queue_control(p, a) {
+                        } else if not self.queue_control(p, a, mut lookup) {
                             control.push(a)
                         }
                     },
                     Ask.TicketLevel(p, _) => {
                         if queued_for(batch, p) {
                             batch.push(a)
-                        } else if not self.queue_control(p, a) {
+                        } else if not self.queue_control(p, a, mut lookup) {
                             control.push(a)
                         }
                     },
@@ -28085,7 +28094,29 @@ impl Level {
         self.jobs = some(jobs)
     }
 
-    fn queue_control(mut self, p: ChunkPos, a: Ask) -> bool {
+    fn queue_control(mut self, p: ChunkPos, a: Ask, lookup: mut TerrainLookup) -> bool {
+        if self.terrain_batches.is_empty() { return false }
+        // Defer building the index until enough controls actually search older batches.
+        if lookup.large { lookup.searches += 1 }
+        if lookup.searches == 16 {
+            for j in 0..self.terrain_batches.len() {
+                for ask in self.terrain_batches[j] {
+                    match ask {
+                        Ask.Chunk(q) => lookup.by_pos.insert(pack_chunk(q.x, q.z), j),
+                        Ask.Ahead(q) => lookup.by_pos.insert(pack_chunk(q.x, q.z), j),
+                        Ask.Init(q, what) => {
+                            if what == INIT_WANT { lookup.by_pos.insert(pack_chunk(q.x, q.z), j) }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        if lookup.searches >= 16 {
+            let j = lookup.by_pos.get(pack_chunk(p.x, p.z)) else return false
+            self.terrain_batches[j].push(a)
+            return true
+        }
         var i = self.terrain_batches.len()
         while i > 0 {
             i -= 1
@@ -50315,6 +50346,28 @@ fn body(loaded: own Loaded) -> Body {
 }
 
 @test
+fn indexed_terrain_controls_follow_the_latest_read_across_batches() {
+    var level = Level.new(0, 0)
+    let p = ChunkPos { x: -3, z: 4 }
+    let q = ChunkPos { x: 7, z: -8 }
+    let missing = ChunkPos { x: 3, z: 4 }
+    level.terrain_batches.push_last([Ask.Chunk(p), Ask.Ahead(q)])
+    level.terrain_batches.push_last([Ask.Ahead(p), Ask.Init(q, INIT_WANT)])
+    level.terrain_batches.push_last([Ask.Init(p, INIT_FINISH), Ask.Spawn])
+    var lookup = TerrainLookup { large: true }
+    for _ in 0..15 { assert(not level.queue_control(missing, Ask.Drop(missing), mut lookup)) }
+    assert(level.queue_control(p, Ask.Drop(p), mut lookup))
+    assert(level.queue_control(q, Ask.Sooner(q), mut lookup))
+    assert(not level.queue_control(missing, Ask.Drop(missing), mut lookup))
+    assert(level.terrain_batches[0].len() == 2 and level.terrain_batches[2].len() == 2)
+    let batch = level.terrain_batches[1].copy()
+    assert(batch.len() == 4)
+    let Ask.Drop(dropped) = batch[2] else panic("missing drop")
+    let Ask.Sooner(sooner) = batch[3] else panic("missing priority change")
+    assert(dropped == p and sooner == q)
+}
+
+@test
 fn terrain_controls_follow_the_latest_queued_read() {
     var level = Level.new(0, 0)
     let p = ChunkPos { x: 3, z: 4 }
@@ -50322,17 +50375,18 @@ fn terrain_controls_follow_the_latest_queued_read() {
     level.terrain_batches.push_last([Ask.Chunk(p)])
     level.terrain_batches.push_last([Ask.Ahead(p)])
     level.terrain_batches.push_last([Ask.Spawn])
-    assert(not level.queue_control(other, Ask.Drop(other)))
-    assert(level.queue_control(p, Ask.Drop(p)))
+    var lookup = TerrainLookup()
+    assert(not level.queue_control(other, Ask.Drop(other), mut lookup))
+    assert(level.queue_control(p, Ask.Drop(p), mut lookup))
     let first = level.terrain_batches.pop_first()!
     assert(first.len() == 1 and queued_for(first, p))
     level.terrain_batches.push_last([Ask.Init(other, INIT_WANT)])
-    assert(level.queue_control(other, Ask.Sooner(other)))
+    assert(level.queue_control(other, Ask.Sooner(other), mut lookup))
     let second = level.terrain_batches.pop_first()!
     assert(second.len() == 2)
     let Ask.Drop(dropped) = second[1] else panic("missing drop")
     assert(dropped == p)
-    assert(not level.queue_control(p, Ask.Drop(p)))
+    assert(not level.queue_control(p, Ask.Drop(p), mut lookup))
     let spawn = level.terrain_batches.pop_first()!
     assert(spawn.len() == 1)
     let last = level.terrain_batches.pop_first()!
