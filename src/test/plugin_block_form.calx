@@ -39,7 +39,9 @@ fn turn(ctx: RegionCtx, block: str) ! AbiError {
 pub fn form(ctx: RegionCtx, e: Event) ! AbiError {
     let at = e.get<BlockPos>("pos")!
     let (state, result) = (e.get<u32>("state")!, e.get<u32>("result")!)
-    assert(try ctx.block_get(World { raw: e.get<u64>("world")! }, at) == state)
+    // A powder a piston pushed isn't set down yet.
+    let there = try ctx.block_get(World { raw: e.get<u64>("world")! }, at)
+    assert(there == state or (at.x == 47 and (try ctx.block_state_name(there)).contains("moving_piston")))
     try ctx.log(LOG_LEVEL_INFO, "{at.x} {at.y} {at.z} {try ctx.block_state_name(state)} {try ctx.block_state_name(result)}")
     if at.x >= 64 {
         if at.x % 3 == 1 { try Event.cancel(ctx, true) }
@@ -48,7 +50,12 @@ pub fn form(ctx: RegionCtx, e: Event) ! AbiError {
     }
     if at.z / 10 == 1 { try Event.cancel(ctx, true) }
     if at.z / 10 == 2 { try turn(ctx, "minecraft:diamond_block") }
+    if at.z / 10 == 5 { try turn(ctx, "minecraft:air") }
     if at.z / 10 == 3 {
+        if (try ctx.block_state_name(state)).contains("concrete_powder") {
+            let err(x) = turn(ctx, "minecraft:blue_concrete_powder") else panic("took another powder")
+            assert(x.code == STATUS_BAD_ARGUMENT)
+        }
         for bad in [-1, 2147483647, i32.wrap(try ctx.block_state_resolve(String("minecraft:water"))), i32.wrap(try ctx.block_state_resolve(String("minecraft:lava[level=3]")))] {
             let err(x) = ctx.event_set_field(String("result"), to_bytes(Tag.Int(bad))) else panic("took {bad}")
             assert(x.code == STATUS_BAD_ARGUMENT)
@@ -74,6 +81,9 @@ struct Case {
     fluid: bool = true
 }
 
+// The place of a powder that a piston pushed, which the handler knows too.
+const PUSHED: i32 = 47
+
 const PIT: str = "fill X-1 -60 Z-1 X+1 -58 Z+1 stone"
 
 fn cases() -> List<Case> {
@@ -85,6 +95,8 @@ fn cases() -> List<Case> {
         Case { x: 29, setup: [PIT, "fill X -59 Z X -58 Z air", "setblock X -60 Z water", "setblock X -59 Z lava"], ticks: 40, from: "water", to: "stone" },
         Case { x: 35, setup: ["setblock X -60 Z white_concrete_powder", "setblock X -59 Z water"], from: "white_concrete_powder", to: "white_concrete", fluid: false },
         Case { x: 41, setup: [PIT, "fill X -59 Z X -58 Z air", "setblock X -60 Z water", "summon falling_block X.5 -57 Z.5 \{BlockState:\"minecraft:red_concrete_powder\",Time:1\}"], ticks: 40, from: "red_concrete_powder", to: "red_concrete", fluid: false },
+        // The piston sets the powder down before the water gets to it.
+        Case { x: PUSHED, setup: ["setblock X-2 -60 Z piston[facing=east]", "setblock X-1 -60 Z lime_concrete_powder", "setblock X+1 -60 Z water", "setblock X-2 -60 Z+1 redstone_block"], ticks: 4, from: "lime_concrete_powder", to: "lime_concrete", fluid: false },
     ]
 }
 
@@ -92,7 +104,7 @@ fn cases() -> List<Case> {
 fn placed(command: str, x: i32, z: i32) -> String {
     var out = String(command)
     for (name, at) in [("X", x), ("Z", z)] {
-        out = out.replace("{name}-1", "{at - 1}").replace("{name}+1", "{at + 1}").replace("{name}", "{at}")
+        out = out.replace("{name}-2", "{at - 2}").replace("{name}-1", "{at - 1}").replace("{name}+1", "{at + 1}").replace("{name}", "{at}")
     }
     return out
 }
@@ -132,7 +144,18 @@ fn formed(rig: mut Rig, row: str, z: i32, c: Case) {
             assert(parts.len() == 5 and line.starts_with("{c.x} -60 {z} minecraft:{c.from}") and parts[4].starts_with("minecraft:{c.to}"), "{row}: {c.to} heard {line}")
         }
     }
-    rig.console("fill {c.x - 1} -60 {z - 1} {c.x + 1} -57 {z + 1} air")
+    rig.console("fill {c.x - 2} -60 {z - 1} {c.x + 1} -57 {z + 1} air")
+}
+
+// Air in place of what powder hardens to leaves nothing behind, no item either.
+fn cleared(rig: mut Rig) {
+    _ = heard(mut rig)
+    rig.console("setblock 5 -60 52 white_concrete_powder")
+    rig.console("setblock 5 -59 52 water")
+    let told = heard(mut rig)
+    assert(told.len() == 1 and is_block(mut rig, 5, -60, 52, "air"), "air: heard {told}")
+    assert(not answer(mut rig, "execute if entity @e[type=item]").contains("Test passed"), "the powder dropped")
+    rig.console("setblock 5 -59 52 air")
 }
 
 // Snow and ice in the cold: x by threes lets them form, cancels them and has diamond blocks instead.
@@ -164,15 +187,16 @@ fn scene(start: own Rig) -> Rig {
     var rig = start
     rig.console("gamerule spawn_mobs false")
     rig.console("gamerule random_tick_speed 0")
-    for area in ["0 0 47 47", "64 0 95 31"] { rig.console("forceload add {area}") }
+    for area in ["0 0 63 63", "64 0 95 31"] { rig.console("forceload add {area}") }
     for _ in 0..400 {
         rig.tick()
-        if answer(mut rig, "execute if loaded 47 0 47").contains("Test passed") and answer(mut rig, "execute if loaded 95 0 31").contains("Test passed") { break }
+        if answer(mut rig, "execute if loaded 63 0 63").contains("Test passed") and answer(mut rig, "execute if loaded 95 0 31").contains("Test passed") { break }
     }
     rig.tick_n(5)
     for (row, z) in ROWS {
         for c in cases() { formed(mut rig, row, z, c) }
     }
+    cleared(mut rig)
     weather(mut rig)
     return rig
 }

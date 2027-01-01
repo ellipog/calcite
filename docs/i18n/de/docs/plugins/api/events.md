@@ -2116,7 +2116,7 @@ Ein Spieler entnimmt gleich das Ergebnis einer Steinsäge, eines Webstuhls oder 
 
 ## block_form
 
-Ein Block entsteht gleich von selbst: Bruchstein, Obsidian, Basalt oder Stein, wo Lava auf etwas trifft, brüchiges Eis oder Eis aus Wasser, eine Schneeschicht oder Beton aus seinem Trockenbeton. Das Ereignis tritt ein, bevor sich der Block ändert, und nicht bei einer Änderung, die ein geschützter Bereich verweigert. Bei einem Abbruch bleibt der Block, wie er ist, und der Server kann bei der nächsten Aktualisierung des Blocks erneut fragen. Was ein Spieler, eine Kreatur, ein Befehl oder ein Plugin platziert, löst es nicht aus.
+Ein Block entsteht gleich von selbst: Bruchstein, Obsidian, Basalt oder Stein, wo Lava auf etwas trifft, brüchiges Eis oder Eis aus Wasser, eine Schneeschicht oder Beton aus seinem Trockenbeton. Das Ereignis tritt ein, bevor sich der Block ändert, und nicht bei einer Änderung, die ein geschützter Bereich verweigert. Bei einem Abbruch bleibt der Block, wie er ist, und der Server kann bei der nächsten Aktualisierung des Blocks erneut fragen. Was ein Spieler, ein Mob, ein Befehl oder ein Plugin platziert, löst es nicht aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2127,4 +2127,4 @@ Ein Block entsteht gleich von selbst: Bruchstein, Obsidian, Basalt oder Stein, w
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
 | `pos` | `block_pos` | nein | Der Block. |
 | `state` | `u32` | nein | Die Laufzeit-ID seines jetzigen Blockzustands. |
-| `result` | `u32` | ja | Die Laufzeit-ID des Blockzustands, den er bekommt. Möglich ist jeder Block außer einer Flüssigkeit. |
+| `result` | `u32` | ja | Die Laufzeit-ID des Blockzustands, den er bekommt. Möglich ist jeder Block außer einer Flüssigkeit und, wenn `state` ein Trockenbeton ist, einem Trockenbeton. |

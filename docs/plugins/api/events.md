@@ -2127,4 +2127,4 @@ A block is about to form by itself: cobblestone, obsidian, basalt or stone where
 | `world` | [`handle:world`](README.md#handles) | no | The world. |
 | `pos` | `block_pos` | no | The block. |
 | `state` | `u32` | no | The runtime block-state ID it has now. |
-| `result` | `u32` | yes | The runtime block-state ID it gets. It can be changed to any block but a liquid. |
+| `result` | `u32` | yes | The runtime block-state ID it gets. It can be changed to any block but a liquid or, where `state` is a concrete powder, a concrete powder. |

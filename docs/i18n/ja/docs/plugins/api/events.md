@@ -2127,4 +2127,4 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
 | `pos` | `block_pos` | いいえ | ブロック。 |
 | `state` | `u32` | いいえ | 現在のブロック状態の実行時 ID。 |
-| `result` | `u32` | はい | 変化後のブロック状態の実行時 ID。液体以外の任意のブロックに変更できます。 |
+| `result` | `u32` | はい | 変化後のブロック状態の実行時 ID。液体と、`state` がコンクリートパウダーの場合のコンクリートパウダーを除く、任意のブロックに変更できます。 |

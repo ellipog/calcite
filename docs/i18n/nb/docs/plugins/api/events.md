@@ -2116,7 +2116,7 @@ En spiller er i ferd med å ta resultatet fra en steinkutter, en vevstol eller e
 
 ## block_form
 
-En blokk skal dannes av seg selv: brostein, obsidian, basalt eller stein der lava møter noe, sprø is eller is av vann, et lag snø, eller betong av betongpulver. Hendelsen utløses før blokken endres, og ikke for en endring et beskyttet område avviser. Avbryter du, blir blokken som den er, og serveren kan spørre igjen neste gang blokken oppdateres. Det en spiller, en skapning, en kommando eller en plugin plasserer, utløser den ikke.
+En blokk skal dannes av seg selv: brostein, obsidian, basalt eller stein der lava møter noe, sprø is eller is av vann, et lag snø, eller betong av betongpulver. Hendelsen utløses før blokken endres, og ikke for en endring et beskyttet område avviser. Avbryter du, blir blokken som den er, og serveren kan spørre igjen neste gang blokken oppdateres. Det en spiller, en mob, en kommando eller en plugin plasserer, utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -2127,4 +2127,4 @@ En blokk skal dannes av seg selv: brostein, obsidian, basalt eller stein der lav
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
 | `pos` | `block_pos` | nei | Blokken. |
 | `state` | `u32` | nei | Kjøretids-ID-en til blokktilstanden den har nå. |
-| `result` | `u32` | ja | Kjøretids-ID-en til blokktilstanden den får. Den kan endres til en hvilken som helst blokk unntatt en væske. |
+| `result` | `u32` | ja | Kjøretids-ID-en til blokktilstanden den får. Den kan endres til en hvilken som helst blokk unntatt en væske og, når `state` er et betongpulver, et betongpulver. |

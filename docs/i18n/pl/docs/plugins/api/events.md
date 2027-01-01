@@ -2127,4 +2127,4 @@ Blok ma powstać samoistnie: bruk, obsydian, bazalt lub kamień tam, gdzie lawa 
 | `world` | [`handle:world`](README.md#handles) | nie | Świat. |
 | `pos` | `block_pos` | nie | Blok. |
 | `state` | `u32` | nie | ID obecnego stanu bloku nadane w czasie działania serwera. |
-| `result` | `u32` | tak | ID stanu, który blok otrzyma, nadane w czasie działania serwera. Można je zmienić na dowolny blok oprócz cieczy. |
+| `result` | `u32` | tak | ID stanu, który blok otrzyma, nadane w czasie działania serwera. Można je zmienić na dowolny blok oprócz cieczy, a gdy `state` to proszek betonowy, także oprócz proszku betonowego. |
