@@ -875,7 +875,7 @@ int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uin
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 対象のワールド。 |
 | `chunks` | `bytes` | 1 ～ 16 組のチャンク座標。各組は X、Z の順で、それぞれ -1875000 以上 1874999 以下のリトルエンディアン `i32` です。 |
-| `flags` | `u32` | 0 を指定します。ほかのビットでは `bad_argument` を返します。 |
+| `flags` | `u32` | ビット 0 はサーバーの上限内で準備済みのチケットを更新します。他のビットは `bad_argument` になります。 |
 
 結果: `i64`. この要求を表す正の番号。対応する `terrain_result` にも同じ番号が入ります。
 

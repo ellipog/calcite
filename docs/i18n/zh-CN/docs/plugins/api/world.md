@@ -875,7 +875,7 @@ int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uin
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 目标世界。 |
 | `chunks` | `bytes` | 1 至 16 对区块坐标。每对先写 X，再写 Z，均为小端序 `i32`，取值范围为 -1875000 至 1874999（含两端）。 |
-| `flags` | `u32` | 填 0。设置其他位时返回 `bad_argument`。 |
+| `flags` | `u32` | 第 0 位在服务器限额内为已就绪的区块票续期。其他位返回 `bad_argument`。 |
 
 结果： `i64`. 此请求的正数编号，对应的 `terrain_result` 中也有该编号。
 

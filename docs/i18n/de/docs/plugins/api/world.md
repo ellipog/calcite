@@ -875,7 +875,7 @@ int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uin
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die Zielwelt. |
 | `chunks` | `bytes` | Ein bis sechzehn Paare von Chunk-Koordinaten. Jeweils X und dann Z als `i32` in Little-Endian-Reihenfolge von -1875000 bis 1874999. |
-| `flags` | `u32` | 0. Andere Bits ergeben `bad_argument`. |
+| `flags` | `u32` | Bit 0 verlängert bereite Tickets innerhalb des Serverlimits. Andere Bits ergeben `bad_argument`. |
 
 Ergebnis: `i64`. Eine positive Nummer für diese Anfrage. Das zugehörige `terrain_result` enthält sie ebenfalls.
 
