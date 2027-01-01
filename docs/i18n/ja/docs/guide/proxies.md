@@ -34,6 +34,7 @@ velocity-secret=the text of forwarding.secret
 - プレイヤーにはプロキシから送られた IP アドレス、UUID、名前、スキンが割り当てられ、ログにもそのアドレスが記録されます。
 - アカウント認証はプロキシが行うため、`online-mode` は無視され、関連する警告ログも出力されません。
 - すべてのプレイヤーがプロキシのアドレスから接続するため、`login-throttle` と `pending-connections-per-address` も無視されます。
+- Velocity は、`resource-pack-load-seconds` の値にかかわらず、30 秒間何も送ってこないプレイヤーを切断します。1.12.2 以前のプレイヤーがリソースパックの読み込み中に切断される場合は、`velocity.toml` の `read-timeout` も大きくしてください。
 
 プロキシを通さず直接サーバーに接続してきたクライアントには `This server only lets players in through its Velocity proxy` と表示して切断します。別のシークレットで署名されたデータや読み取れないデータは拒否され、理由がログに記録されます。
 

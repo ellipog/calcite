@@ -675,3 +675,22 @@ int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
 ```
 
 Resultado: `u64`. El objetivo del paquete, empaquetado como el de una llamada `frame`, o 0 si no hay ninguno.
+
+## connection_loads_pack
+
+Indica que un cliente traducido empieza a cargar un paquete de recursos o, con `on` desactivado, que vuelve a responder. Sirve para todo paquete que Calcite no ofrece él mismo, lo ofrezca este plugin u otro con `packet_send`. Un juego hasta 1.12.2 se queda parado mientras carga un paquete: no lee nada ni responde a los keep-alive, así que un ordenador lento sería expulsado por ello. Una vez activado, el cliente puede no responder nada durante `resource-pack-load-seconds` de `calcite.properties`, 120 si el dueño no lo ha cambiado, contados desde la llamada. Actívalo cuando el cliente diga que acepta el paquete y otra vez cuando diga que lo ha descargado, que es cuando un juego antiguo empieza a cargarlo. Activarlo de nuevo no hace nada si no se ha leído nada del cliente desde la última vez. Desactívalo en cuanto el cliente vuelva a responder, o uno que se vaya después conservará su sitio hasta que acabe el tiempo. Eso termina el tiempo de todos los paquetes que carga. Si el paquete lo ofrece Calcite a un juego hasta 1.12.2, él mismo lee las respuestas del cliente. Devuelve `denied` en `PRIORITY_OBSERVE` o si este plugin no reclamó la conexión con `connection_translate`, `wrong_phase` fuera de la configuración y del juego y en las llamadas `closed`, `accepted` y de proveedores de autenticación, y `stale_handle` para otra conexión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 614 | 1.183 | net | `raw_packets` | `raw_packets` | ligada a la versión del protocolo |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | La conexión actual, reclamada por este plugin. |
+| `on` | `bool` | Si el cliente empieza a cargar un paquete o vuelve a responder. |
+
+Devuelve 0 si la operación se completa correctamente.

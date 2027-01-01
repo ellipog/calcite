@@ -93,6 +93,16 @@ An address can also have at most 32 connections open whose players haven't joine
 
 `127.0.0.1` and the addresses of private networks, Tailscale's `100.64.0.0/10` included, have no limit, since a proxy or tunnel you run may give every player one of those. With `velocity-forwarding` on, no address has one. If a proxy or tunnel elsewhere gives all players one public address, raise the limit.
 
+## Slow resource packs
+
+A game up to 1.12.2, let in by a plugin such as [Refract](older-versions.md#calcite), stands still while it loads a resource pack and answers nothing until it's done. On a slow computer that can take longer than the 15 to 30 seconds vanilla waits for an answer. So Calcite waits longer for a player on one of those versions who was offered a pack.
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `resource-pack-load-seconds` | `120` | How many seconds Minecraft 1.12.2 and older, where a plugin lets them in, may answer nothing while they load a resource pack, from 0 to 600. Everyone else has vanilla's time, and with `0` so have they |
+
+If their connection breaks meanwhile, the player can be seen as online for that long. Games from 1.13 on answer while they load, so they get no extra time.
+
 ## Late moves
 
 When the server or a player's connection hitches for a moment, several of the player's moves come at once. Vanilla then sends back whoever is fast, such as with a riptide trident or an elytra. Calcite takes those moves if they're no more than the player had time for, each no longer than a single move may be.

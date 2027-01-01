@@ -103,6 +103,7 @@ These can change something in the game itself:
 | `/locate` finds the nearest [structure](../../rig/differences/locate-nearest.md), [biome](../../rig/differences/locate-biome-nearest.md) or [point of interest](../../rig/differences/locate-poi-anywhere.md) at any distance, and in other dimensions. Eyes of ender and dolphins search as in vanilla | On | No setting |
 | A chest's lid [isn't left the wrong way round](../../rig/differences/container-viewers.md) after a player with it open is teleported away | On | No setting |
 | A fast player, as with riptide, [isn't sent back](../../rig/differences/moves-after-hitch.md) when their moves come together after a hitch, and the log says less of moves that are too quick | On | `late-move-ticks=0` checks moves as vanilla does |
+| A player on 1.12.2 or older, whom a plugin lets in, [has longer to answer](../../rig/differences/resource-pack-load-seconds.md) while they load a resource pack before the server lets them go | On | `resource-pack-load-seconds=0` |
 | Lots of TNT going off at once [can be spread over several ticks](../../rig/differences/tnt-max-tick-time.md) | Off | `tnt-max-tick-time=0`, the default |
 | Piles of minecarts and boats [can push fewer of each other](../../rig/differences/vehicle-crowd-limit.md) | Off | `vehicle-crowd-limit=0`, the default |
 | Lots of blocks falling at once [can wait for each other](../../rig/differences/falling-block-limit.md) | Off | `falling-block-limit=0`, the default |

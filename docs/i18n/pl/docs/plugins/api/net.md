@@ -675,3 +675,22 @@ int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
 ```
 
 Wynik: `u64`. Cel pakietu, spakowany tak jak cel wywołania `frame`, albo 0, gdy żadnego nie ma.
+
+## connection_loads_pack
+
+Informuje, że klient z translacją protokołu zaczyna wczytywać paczkę zasobów, a przy wyłączonym `on`, że znów odpowiada. Dotyczy każdej paczki, której Calcite nie oferuje samo, niezależnie od tego, czy oferuje ją ta wtyczka, czy inna przez `packet_send`. Gra do wersji 1.12.2 włącznie zatrzymuje się na czas wczytywania paczki. Nic nie odczytuje i nie odpowiada na pakiety keep-alive, więc wolny komputer zostałby z tego powodu rozłączony. Po włączeniu klient może nie odpowiadać przez liczbę sekund z ustawienia `resource-pack-load-seconds` w `calcite.properties`, domyślnie 120, licząc od wywołania. Włącz to, gdy klient przyjmuje paczkę, i ponownie, gdy zgłasza, że ją pobrał. Dopiero wtedy stara gra zaczyna ją wczytywać. Ponowne włączenie nic nie daje, jeśli od poprzedniego razu nic nie odczytano od klienta. Wyłącz to, gdy tylko klient znów odpowiada, bo inaczej ten, który potem zniknie, zajmuje miejsce do końca czasu. Kończy to czas wszystkich wczytywanych paczek. Gdy paczkę oferuje Calcite grze do wersji 1.12.2 włącznie, samo odczytuje odpowiedzi klienta. Zwraca `denied` w `PRIORITY_OBSERVE` lub gdy ta wtyczka nie przejęła połączenia przez `connection_translate`, `wrong_phase` poza konfiguracją i rozgrywką oraz w wywołaniach `closed`, `accepted` i dostawców uwierzytelniania, a `stale_handle` dla innego połączenia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 614 | 1.183 | net | `raw_packets` | `raw_packets` | zależne od wersji protokołu |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Bieżące połączenie przejęte przez tę wtyczkę. |
+| `on` | `bool` | Czy klient zaczyna wczytywać paczkę, czy znów odpowiada. |
+
+W razie powodzenia zwraca 0.

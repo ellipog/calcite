@@ -34,6 +34,7 @@ The same goes for plugins' web pages. Set `plugin-web-url` to an address browser
 - The player gets the address, UUID, name and skin the proxy sends. The log shows that address.
 - The proxy has checked the account, so `online-mode` is ignored, and its warning isn't logged.
 - `login-throttle` and `pending-connections-per-address` are ignored, since every player comes from the proxy's address.
+- Velocity lets a player go who has said nothing for 30 seconds, whatever `resource-pack-load-seconds` says. If players on 1.12.2 and older are thrown out while they load a resource pack, raise `read-timeout` in `velocity.toml` too.
 
 A client that comes straight to the server, past the proxy, is told `This server only lets players in through its Velocity proxy`. Data signed with another secret, or that can't be read, is turned away with a line in the log saying which.
 

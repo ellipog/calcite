@@ -34,6 +34,7 @@ O mesmo vale para as páginas web dos plugins. Defina em `plugin-web-url` um end
 - O jogador recebe o endereço, o UUID, o nome e a skin que o proxy envia. O log mostra esse endereço.
 - O proxy já verificou a conta, então `online-mode` é ignorado e o aviso dele não aparece no log.
 - `login-throttle` e `pending-connections-per-address` são ignorados, já que todo jogador vem do endereço do proxy.
+- O Velocity desconecta um jogador que passa 30 segundos sem dizer nada, seja qual for o valor de `resource-pack-load-seconds`. Se jogadores na 1.12.2 e anteriores caem enquanto carregam um pacote de recursos, aumente também o `read-timeout` em `velocity.toml`.
 
 Um cliente que chega direto ao servidor, sem passar pelo proxy, recebe `This server only lets players in through its Velocity proxy`. Dados assinados com outro segredo, ou que não podem ser lidos, são recusados com uma linha no log dizendo qual foi o caso.
 
