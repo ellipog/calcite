@@ -5,7 +5,7 @@ description: Guides to running a Minecraft server with Calcite. Setup, friends, 
 
 # Running Calcite
 
-## Vanilla parity {#what-works-today}
+## Vanilla parity
 
 Calcite has full vanilla parity for Minecraft: Java Edition. A client can:
 

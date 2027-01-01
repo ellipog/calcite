@@ -5,7 +5,7 @@ description: Gu√≠as para llevar un servidor de Minecraft con Calcite. Instalaci√
 
 # Ejecutar Calcite
 
-## Paridad con vanilla {#what-works-today}
+## Paridad con vanilla {#vanilla-parity}
 
 Calcite ofrece paridad completa con vanilla para Minecraft: Java Edition. Un cliente puede:
 

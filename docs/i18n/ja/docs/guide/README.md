@@ -5,7 +5,7 @@ description: Calcite で Minecraft サーバーを動かすためのガイドで
 
 # Calcite の運用
 
-## バニラ互換性 {#what-works-today}
+## バニラ互換性 {#vanilla-parity}
 
 Calcite は Minecraft: Java Edition の完全なバニラ互換性を備えています。クライアントで以下のことができます。
 

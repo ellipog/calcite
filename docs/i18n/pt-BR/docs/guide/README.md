@@ -5,7 +5,7 @@ description: Guias para rodar um servidor de Minecraft com o Calcite. Instala√ß√
 
 # Rodando o Calcite
 
-## Paridade com o vanilla {#what-works-today}
+## Paridade com o vanilla {#vanilla-parity}
 
 O Calcite tem paridade completa com o vanilla para Minecraft: Java Edition. Um cliente consegue:
 

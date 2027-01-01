@@ -5,7 +5,7 @@ description: 用 Calcite 运行 Minecraft 服务器的指南。包括安装、�
 
 # 运行 Calcite
 
-## 原版一致性 {#what-works-today}
+## 原版一致性 {#vanilla-parity}
 
 Calcite 对 Minecraft: Java Edition 实现了完整的原版一致性。客户端可以：
 

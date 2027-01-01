@@ -5,7 +5,7 @@ description: Guider till att köra en Minecraft-server med Calcite. Installation
 
 # Köra Calcite
 
-## Vanilla-paritet {#what-works-today}
+## Vanilla-paritet {#vanilla-parity}
 
 Calcite har full vanilla-paritet för Minecraft: Java Edition. En klient kan:
 

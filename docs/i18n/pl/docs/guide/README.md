@@ -5,7 +5,7 @@ description: Poradniki o prowadzeniu serwera Minecraft z Calcite. Instalacja, gr
 
 # Jak prowadzić serwer Calcite
 
-## Pełna zgodność z vanilla {#what-works-today}
+## Pełna zgodność z vanilla {#vanilla-parity}
 
 Calcite zapewnia pełną zgodność z wersją vanilla w Minecraft: Java Edition. Jako gracz możesz korzystać z poniższych funkcji.
 

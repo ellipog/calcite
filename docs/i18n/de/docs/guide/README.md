@@ -5,7 +5,7 @@ description: Anleitungen für den Betrieb eines Minecraft-Servers mit Calcite. E
 
 # Calcite betreiben
 
-## Vanilla-Parität {#what-works-today}
+## Vanilla-Parität {#vanilla-parity}
 
 Calcite bietet volle Vanilla-Parität für Minecraft: Java Edition. Mit einem Client stehen dir diese Möglichkeiten offen.
 
