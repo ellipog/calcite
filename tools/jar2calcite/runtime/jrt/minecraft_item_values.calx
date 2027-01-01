@@ -4,8 +4,8 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.boxes.{int_value}
 import jrt.classes.{ENCHANTMENT_LEVEL, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_SET, MATERIAL, MINECRAFT_COMPONENT, MINECRAFT_CUSTOM_DATA, MINECRAFT_ENCHANTMENTS, MINECRAFT_LORE, MINECRAFT_POTION_CONTENTS, MOB_EFFECT_INSTANCE, NBT_COMPOUND, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.component.{each}
-import jrt.component_types.{held as held_part, put_data}
-import jrt.component_values.{CUSTOM_DATA_COMPONENT, CUSTOM_DATA_LIVE, CUSTOM_DATA_OWNER, field, fields_of, new_value, put_field, value_tag}
+import jrt.component_types.{put_data}
+import jrt.component_values.{field, fields_of, new_value, put_field, stored_value_tag, value_tag}
 import jrt.data.{Data}
 import jrt.enchants.{enchantment_key, enchantment_ref}
 import jrt.entries.{entry_key}
@@ -14,13 +14,13 @@ import jrt.item_meta.{get_item_meta, set_item_meta}
 import jrt.items.{tag_component}
 import jrt.lists.{unmodifiable_list}
 import jrt.minecraft_items.{OF}
-import jrt.minecraft_nbt.{attach_parent, new_tag, tag_in}
+import jrt.minecraft_nbt.{attach_parent, new_tag, on_nbt_list_change, tag_in}
 import jrt.minecraft_registries.{COMPONENT_TYPES, ENCHANTMENTS, ITEMS, MOB_EFFECTS, POTIONS, held, holder_of, thing_in}
 import jrt.minecraft_text.{minecraft_text, text_tag}
 import jrt.object.{box_int, hash_of, new_table, same, table_put, text_of}
 import jrt.optionals.{of_nullable}
 import jrt.potions.{effect_of, effect_ref, effect_tag, effect_type, potion_key, potion_ref, tag_effect}
-import jrt.slots.{stack_of}
+import jrt.slots.{CUSTOM_DATA_COMPONENT, CUSTOM_DATA_LIVE, CUSTOM_DATA_OWNER, live_custom_data}
 import jrt.stack.{Stack, compound, listed_tags, same_tag, tag_hash}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
@@ -85,12 +85,57 @@ pub fn data_of(vm: mut Vm, tag: Ref) -> Ref ! Thrown {
     return new_value(mut vm, MINECRAFT_CUSTOM_DATA, given)
 }
 
+fn live_tag_of(vm: Vm, data: Ref) -> Tag? ! Thrown {
+    if data == NULL or vm.class_at(data) != MINECRAFT_CUSTOM_DATA {
+        return none
+    }
+    let live = vm.peek_r(data, CUSTOM_DATA_LIVE)
+    if live == NULL {
+        return none
+    }
+    return some(try tag_in(vm, live))
+}
+
+fn flush_all_custom_data(vm: mut Vm) {
+    if vm.flushing_custom_data or vm.live_custom_data.is_empty() {
+        return
+    }
+    vm.flushing_custom_data = true
+    var kept: List<Ref> = []
+    let pending = vm.live_custom_data.copy()
+    for data in pending {
+        if data == NULL or vm.class_at(data) != MINECRAFT_CUSTOM_DATA {
+            continue
+        }
+        let live = vm.peek_r(data, CUSTOM_DATA_LIVE)
+        let craft = vm.peek_r(data, CUSTOM_DATA_OWNER)
+        let which = vm.peek_r(data, CUSTOM_DATA_COMPONENT)
+        if live == NULL or craft == NULL or which == NULL {
+            continue
+        }
+        let ok(id) = entry_key(vm, which) else continue
+        if live_custom_data(vm, craft, id) != data {
+            vm.put_r(data, CUSTOM_DATA_OWNER, NULL)
+            vm.put_r(data, CUSTOM_DATA_COMPONENT, NULL)
+            continue
+        }
+        kept.push(data)
+        let ok(now) = tag_in(vm, live) else continue
+        let ok(old) = stored_value_tag(vm, data) else continue
+        if not same_tag(now, old) {
+            begin_with(mut vm, data, now.copy())
+            if let err(_) = put_data(mut vm, craft, which, now) {}
+        }
+    }
+    vm.live_custom_data = kept
+    vm.flushing_custom_data = false
+}
+
 fn sync_custom_data(vm: mut Vm, data: Ref) ! Thrown {
     let live = vm.peek_r(data, CUSTOM_DATA_LIVE)
     if live == NULL {
         return
     }
-    let old = try value_tag(vm, data)
     let now = try tag_in(vm, live)
     begin_with(mut vm, data, now.copy())
     let craft = vm.peek_r(data, CUSTOM_DATA_OWNER)
@@ -99,12 +144,9 @@ fn sync_custom_data(vm: mut Vm, data: Ref) ! Thrown {
         return
     }
     let id = try entry_key(vm, which)
-    let stack = try stack_of(vm, craft)
-    if let current = held_part(mut vm, stack, id) {
-        if same_tag(current, old) {
-            try put_data(mut vm, craft, which, now)
-            return
-        }
+    if live_custom_data(vm, craft, id) == data {
+        try put_data(mut vm, craft, which, now)
+        return
     }
     vm.put_r(data, CUSTOM_DATA_OWNER, NULL)
     vm.put_r(data, CUSTOM_DATA_COMPONENT, NULL)
@@ -119,15 +161,24 @@ pub fn copy_data(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 /// Gives the compound in this `CustomData` itself; changes to it write back to this `CustomData` and any item it came from.
 //@ net/minecraft/world/item/component/CustomData.getUnsafe()Lnet/minecraft/nbt/CompoundTag;
 pub fn unsafe_data(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    vm.on_custom_data = some(sync_custom_data)
+    vm.live_custom_tag = some(live_tag_of)
+    vm.flush_custom_data = some(flush_all_custom_data)
+    vm.on_nbt_list = some(on_nbt_list_change)
     let existing = try vm.get_r(this, CUSTOM_DATA_LIVE)
     if existing != NULL {
+        if vm.peek_r(this, CUSTOM_DATA_OWNER) != NULL and not vm.live_custom_data.contains(this) {
+            vm.live_custom_data.push(this)
+        }
         return existing
     }
-    let had = try value_tag(vm, this)
+    let had = try stored_value_tag(vm, this)
     let live = try new_tag(mut vm, had)
     vm.put_r(this, CUSTOM_DATA_LIVE, live)
     try attach_parent(mut vm, live, this)
-    vm.on_custom_data = some(sync_custom_data)
+    if vm.peek_r(this, CUSTOM_DATA_OWNER) != NULL and not vm.live_custom_data.contains(this) {
+        vm.live_custom_data.push(this)
+    }
     return live
 }
 

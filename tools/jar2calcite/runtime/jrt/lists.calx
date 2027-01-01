@@ -1,7 +1,7 @@
 module jrt.lists
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, COPIES_LIST, COPY_ON_WRITE_ARRAY_LIST, EMPTY_LIST, FIXED_COLLECTION, FIXED_LIST, FIXED_RANDOM_LIST, HELD_LIST, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LINKED_LIST, LIST, LIST_12, LIST_N, NULL_POINTER_EXCEPTION, OBJECT_ARRAY, RANDOM_ACCESS, REVERSED_LINKED_LIST, REVERSED_LIST, SINGLETON_LIST, SUB_LIST, OLD_VECTOR}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, COPIES_LIST, COPY_ON_WRITE_ARRAY_LIST, EMPTY_LIST, FIXED_COLLECTION, FIXED_LIST, FIXED_RANDOM_LIST, HELD_LIST, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LINKED_LIST, LIST, LIST_12, LIST_N, NBT_LIST, NULL_POINTER_EXCEPTION, OBJECT_ARRAY, RANDOM_ACCESS, REVERSED_LINKED_LIST, REVERSED_LIST, SINGLETON_LIST, SUB_LIST, OLD_VECTOR}
 import jrt.data.{Data, Items}
 import jrt.functions.{compare, hash_in_order, sorted, test}
 import jrt.iterators.{AS_IS, array_items, changes_of, elements, gathered, give_rest, held, held_at, list_iterator, no_element, part_iterator, unsupported, was_changed}
@@ -539,6 +539,21 @@ pub fn clear_list(vm: mut Vm, this: Ref) ! Thrown {
     try remove_range(mut vm, this, 0, n)
 }
 
+// Snapshots a `ListTag`'s items before a bulk `HeldList` mutation when live `CustomData` tracking is active.
+fn nbt_list_before(vm: Vm, list: Ref) -> List<Ref>? ! Thrown {
+    if vm.on_nbt_list != none and vm.class_at(list) == NBT_LIST {
+        return some(try vm.items(list))
+    }
+    return none
+}
+
+fn nbt_list_after(vm: mut Vm, list: Ref, before: List<Ref>?) ! Thrown {
+    let prev = before else return
+    if let cb = vm.on_nbt_list {
+        try cb(mut vm, list, prev)
+    }
+}
+
 // Takes out the places from `from` up to `to`.
 fn remove_range(vm: mut Vm, list: Ref, from: i32, to: i32) ! Thrown {
     if vm.is_a(list, SUB_LIST) {
@@ -548,12 +563,14 @@ fn remove_range(vm: mut Vm, list: Ref, from: i32, to: i32) ! Thrown {
         return
     }
     if vm.is_a(list, HELD_LIST) or (vm.is_a(list, LINKED_LIST) and held(vm, list) >= 0) {
+        let before = if to > from { try nbt_list_before(vm, list) } else { none }
         if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
             var left = xs.list[..usize.wrap(from)]
             left.extend(xs.list[usize.wrap(to)..])
             xs.list = left
             xs.changes += 1
         }
+        try nbt_list_after(mut vm, list, before)
         return
     }
     for _ in from..to {
@@ -764,6 +781,7 @@ pub fn add_all_held(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
     let more = try elements(mut vm, c)
     // An ArrayList counts it as a change even if there was nothing to add.
     try vm.list_room(this, more.len())
+    let before = if not more.is_empty() { try nbt_list_before(vm, this) } else { none }
     let counts = not more.is_empty() or vm.is_a(this, HELD_LIST)
     if let Items(xs) = mut vm.objects[this.page()].value[this.slot()].data {
         xs.list.extend(more)
@@ -771,6 +789,7 @@ pub fn add_all_held(vm: mut Vm, this: Ref, c: Ref) -> bool ! Thrown {
             xs.changes += 1
         }
     }
+    try nbt_list_after(mut vm, this, before)
     return not more.is_empty()
 }
 
@@ -782,6 +801,7 @@ pub fn insert_all_held(vm: mut Vm, this: Ref, at: i32, c: Ref) -> bool ! Thrown 
     try check_insert(mut vm, at, n)
     let more = try elements(mut vm, c)
     try vm.list_room(this, more.len())
+    let before = if not more.is_empty() { try nbt_list_before(vm, this) } else { none }
     let counts = not more.is_empty() or vm.is_a(this, HELD_LIST)
     if let Items(xs) = mut vm.objects[this.page()].value[this.slot()].data {
         let after = xs.list[usize.wrap(at)..]
@@ -792,6 +812,7 @@ pub fn insert_all_held(vm: mut Vm, this: Ref, at: i32, c: Ref) -> bool ! Thrown 
             xs.changes += 1
         }
     }
+    try nbt_list_after(mut vm, this, before)
     return not more.is_empty()
 }
 
@@ -808,6 +829,9 @@ fn keep_only_held(vm: mut Vm, this: Ref, c: Ref, wanted: bool) -> bool ! Thrown 
     let gone = i32.wrap(xs.len() - kept.len())
     if gone > 0 {
         replace_all_with(mut vm, this, kept, gone)
+        if vm.on_nbt_list != none and vm.class_at(this) == NBT_LIST {
+            try nbt_list_after(mut vm, this, some(xs))
+        }
     }
     return gone > 0
 }
@@ -845,6 +869,9 @@ pub fn remove_if_held(vm: mut Vm, this: Ref, f: Ref) -> bool ! Thrown {
         return false
     }
     replace_all_with(mut vm, this, kept, 1)
+    if vm.on_nbt_list != none and vm.class_at(this) == NBT_LIST {
+        try nbt_list_after(mut vm, this, some(xs))
+    }
     return true
 }
 
@@ -854,10 +881,22 @@ pub fn replace_all_held(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     try vm.not_null(f)
     let expected = changes_of(vm, this)
     let n = held(vm, this)
+    let before = if n > 0 { try nbt_list_before(vm, this) } else { none }
     for i in 0..n {
         let x = held_at(vm, this, i)
-        let y = try (vm.hooks.apply)(mut vm, f, x)
+        let y = match (vm.hooks.apply)(mut vm, f, x) {
+            ok(v) => v,
+            err(e) => {
+                if i > 0 {
+                    if let err(_) = nbt_list_after(mut vm, this, before) {}
+                }
+                fail e
+            },
+        }
         if changes_of(vm, this) != expected {
+            if i > 0 {
+                if let err(_) = nbt_list_after(mut vm, this, before) {}
+            }
             fail was_changed(mut vm)
         }
         if let Items(xs) = mut vm.objects[this.page()].value[this.slot()].data {
@@ -867,6 +906,7 @@ pub fn replace_all_held(vm: mut Vm, this: Ref, f: Ref) ! Thrown {
     if let Items(xs) = mut vm.objects[this.page()].value[this.slot()].data {
         xs.changes += 1
     }
+    try nbt_list_after(mut vm, this, before)
 }
 
 //@ calcite/HeldList.sort(Ljava/util/Comparator;)V
@@ -874,11 +914,13 @@ pub fn sort_held(vm: mut Vm, this: Ref, order: Ref) ! Thrown {
     try vm.not_null(this)
     let expected = changes_of(vm, this)
     let xs = try vm.items(this)
+    let before = if not xs.is_empty() { try nbt_list_before(vm, this) } else { none }
     let now = try sorted(mut vm, xs, order)
     if changes_of(vm, this) != expected {
         fail was_changed(mut vm)
     }
     replace_all_with(mut vm, this, now, 1)
+    try nbt_list_after(mut vm, this, before)
 }
 
 //@ java/util/ArrayList.trimToSize()V

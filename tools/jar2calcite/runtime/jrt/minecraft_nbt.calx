@@ -21,7 +21,8 @@ pub const HELD: usize = 0
 /// Where a compound or a list keeps its enclosing compound, list, or `CustomData` for live write-back.
 const COMPOUND_PARENT: usize = 1
 const LIST_PARENT: usize = 0
-const MAX_PARENT_DEPTH: usize = 64
+/// Matches Minecraft's `Tag.MAX_DEPTH` = 512.
+const MAX_PARENT_DEPTH: usize = 512
 
 fn parent_slot(class: i32) -> usize? {
     return match class {
@@ -33,7 +34,7 @@ fn parent_slot(class: i32) -> usize? {
 
 fn live_root(vm: Vm, tag: Ref) -> Ref {
     var cur = tag
-    for _ in 0..MAX_PARENT_DEPTH {
+    for _ in 0..MAX_PARENT_DEPTH + 2 {
         if cur == NULL {
             return NULL
         }
@@ -47,27 +48,32 @@ fn live_root(vm: Vm, tag: Ref) -> Ref {
     return NULL
 }
 
-fn attach_depth(vm: mut Vm, tag: Ref, parent: Ref, depth: usize) ! Thrown {
-    if tag == NULL or depth >= MAX_PARENT_DEPTH {
-        return
-    }
-    let class = vm.class_at(tag)
-    if class == NBT_COMPOUND {
-        vm.put_r(tag, COMPOUND_PARENT, parent)
-        for (_, child_tag) in try table_entries(vm, try vm.get_r(tag, HELD)) {
-            try attach_depth(mut vm, child_tag, tag, depth + 1)
-        }
-    } else if class == NBT_LIST {
-        vm.put_r(tag, LIST_PARENT, parent)
-        for child_tag in try vm.items(tag) {
-            try attach_depth(mut vm, child_tag, tag, depth + 1)
-        }
-    }
-}
-
 /// Links `tag` and its nested compounds/lists to `parent` so mutations write back to an owning `CustomData`.
 pub fn attach_parent(vm: mut Vm, tag: Ref, parent: Ref) ! Thrown {
-    try attach_depth(mut vm, tag, parent, 0)
+    if tag == NULL {
+        return
+    }
+    var work: List<(Ref, Ref, usize)> = [(tag, parent, 0)]
+    var seen: Map<u32, bool> = Map()
+    while let (cur, up, depth) = work.pop() {
+        if cur == NULL or depth > MAX_PARENT_DEPTH or seen.contains(cur.id) {
+            continue
+        }
+        let class = vm.class_at(cur)
+        if class == NBT_COMPOUND {
+            seen.insert(cur.id, true)
+            vm.put_r(cur, COMPOUND_PARENT, up)
+            for (_, child_tag) in try table_entries(vm, try vm.get_r(cur, HELD)) {
+                work.push((child_tag, cur, depth + 1))
+            }
+        } else if class == NBT_LIST {
+            seen.insert(cur.id, true)
+            vm.put_r(cur, LIST_PARENT, up)
+            for child_tag in try vm.items(cur) {
+                work.push((child_tag, cur, depth + 1))
+            }
+        }
+    }
 }
 
 fn detach_if_parent(vm: mut Vm, tag: Ref, parent: Ref) {
@@ -86,6 +92,22 @@ fn notify_change(vm: mut Vm, tag: Ref) ! Thrown {
     let root = live_root(vm, tag)
     if root != NULL {
         try cb(mut vm, root)
+    }
+}
+
+/// Reconciles child parent links and notifies any owning `CustomData` after a bulk `ListTag` mutation.
+pub fn on_nbt_list_change(vm: mut Vm, list: Ref, before: List<Ref>) ! Thrown {
+    let after = try vm.items(list)
+    for old in before {
+        if not after.contains(old) {
+            detach_if_parent(mut vm, old, list)
+        }
+    }
+    if live_root(vm, list) != NULL {
+        for cur in after {
+            try attach_parent(mut vm, cur, list)
+        }
+        try notify_change(mut vm, list)
     }
 }
 
@@ -944,7 +966,7 @@ pub fn list_insert(vm: mut Vm, this: Ref, i: i32, tag: Ref) ! Thrown {
 //@ net/minecraft/nbt/ListTag.set(ILjava/lang/Object;)Ljava/lang/Object;
 pub fn list_set(vm: mut Vm, this: Ref, i: i32, tag: Ref) -> Ref ! Thrown {
     let prev = try lists.set(mut vm, this, i, tag)
-    if prev != tag {
+    if prev != tag and not (try vm.items(this)).contains(prev) {
         detach_if_parent(mut vm, prev, this)
     }
     if live_root(vm, this) != NULL {
@@ -958,19 +980,21 @@ pub fn list_set(vm: mut Vm, this: Ref, i: i32, tag: Ref) -> Ref ! Thrown {
 //@ net/minecraft/nbt/ListTag.remove(I)Lnet/minecraft/nbt/Tag;
 pub fn list_remove_at(vm: mut Vm, this: Ref, i: i32) -> Ref ! Thrown {
     let prev = try lists.remove_at(mut vm, this, i)
-    detach_if_parent(mut vm, prev, this)
+    if not (try vm.items(this)).contains(prev) {
+        detach_if_parent(mut vm, prev, this)
+    }
     try notify_change(mut vm, this)
     return prev
 }
 
 //@ net/minecraft/nbt/ListTag.remove(Ljava/lang/Object;)Z
 pub fn list_remove(vm: mut Vm, this: Ref, tag: Ref) -> bool ! Thrown {
-    let removed = try lists.remove_held(mut vm, this, tag)
-    if removed {
-        detach_if_parent(mut vm, tag, this)
-        try notify_change(mut vm, this)
+    let at = try lists.place_of(mut vm, this, tag, false)
+    if at < 0 {
+        return false
     }
-    return removed
+    _ = try list_remove_at(mut vm, this, at)
+    return true
 }
 
 //@ net/minecraft/nbt/ListTag.clear()V

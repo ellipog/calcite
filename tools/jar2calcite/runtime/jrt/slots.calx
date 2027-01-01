@@ -6,7 +6,7 @@ import jrt.classes.{CRAFT_INVENTORY, CRAFT_INVENTORY_CHISELED_BOOKSHELF, CRAFT_I
 import jrt.data.{Data}
 import jrt.lecterns.{show_laid, show_shelved}
 import jrt.outside.{Uuid}
-import jrt.stack.{Stack, child, compound}
+import jrt.stack.{Stack, child, compound, same_tag}
 import jrt.unfinished.{keep_slot, lay_over, shows_other}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
@@ -64,12 +64,105 @@ const PLACES: i64 = 1024
 const LOOKED: usize = 2
 /// The `MaterialData` a plugin gave it, which only `getData` tells.
 pub const GIVEN: usize = 1
+/// The bound `CustomData` objects for `minecraft:custom_data` and `minecraft:bucket_entity_data`, or null.
+pub const LIVE_CUSTOM: usize = 2
+pub const LIVE_BUCKET: usize = 3
+
+/// Where a `CustomData` holds its live `CompoundTag`, the Bukkit `ItemStack` it came from, and its component type.
+pub const CUSTOM_DATA_LIVE: usize = 0
+pub const CUSTOM_DATA_OWNER: usize = 1
+pub const CUSTOM_DATA_COMPONENT: usize = 2
+
+/// The ref slot on an `ItemStack` that caches a `CustomData` component, or `none` for other components.
+pub fn custom_data_slot(id: String) -> usize? {
+    return match id {
+        "minecraft:custom_data" => some(LIVE_CUSTOM),
+        "minecraft:bucket_entity_data" => some(LIVE_BUCKET),
+        _ => none,
+    }
+}
+
+/// The cached `CustomData` on `o` for component `id`, or `NULL`.
+pub fn live_custom_data(vm: Vm, o: Ref, id: String) -> Ref {
+    if o == NULL or not vm.is_a(o, ITEM_STACK) {
+        return NULL
+    }
+    let slot = custom_data_slot(id) else return NULL
+    return vm.peek_r(o, slot)
+}
+
+/// Flushes any dirty live `CustomData` (such as in-place array edits) to their owning items and inventory slots.
+pub fn flush_live_custom(vm: mut Vm) {
+    if not vm.live_custom_data.is_empty() {
+        if let flush = vm.flush_custom_data {
+            flush(mut vm)
+        }
+    }
+}
+
+// Overlays any live `CustomData.getUnsafe()` tags onto `stack`, so in-place array edits are immediately visible.
+fn overlay_live_custom(vm: Vm, o: Ref, stack: mut Stack) ! Thrown {
+    if not vm.is_a(o, ITEM_STACK) {
+        return
+    }
+    let read = vm.live_custom_tag else return
+    for (slot, id) in [(LIVE_CUSTOM, "minecraft:custom_data"), (LIVE_BUCKET, "minecraft:bucket_entity_data")] {
+        let cd = vm.peek_r(o, slot)
+        if cd != NULL {
+            if let live = try read(vm, cd) {
+                _ = stack.parts.remove("!{id}")
+                stack.parts.insert(String(id), live)
+            }
+        }
+    }
+}
+
+// Detaches any cached `CustomData` on `o` whose component was removed or replaced in `stack`.
+fn reconcile_custom_data(vm: mut Vm, o: Ref, stack: Stack) {
+    if o == NULL or not vm.is_a(o, ITEM_STACK) {
+        return
+    }
+    for (slot, id) in [(LIVE_CUSTOM, "minecraft:custom_data"), (LIVE_BUCKET, "minecraft:bucket_entity_data")] {
+        let cd = vm.peek_r(o, slot)
+        if cd == NULL {
+            continue
+        }
+        var current: Tag? = none
+        if let read = vm.live_custom_tag {
+            if let ok(live) = read(vm, cd) {
+                current = live
+            }
+        }
+        if current == none {
+            if let Item(cs) = vm.objects[cd.page()].value[cd.slot()].data {
+                if let whole = cs.value.parts.find(".") {
+                    current = some(whole.copy())
+                }
+            }
+        }
+        var matches = false
+        if let next = stack.parts.find(id) {
+            if let cur = current {
+                matches = same_tag(next, cur)
+            }
+        }
+        if not matches {
+            vm.put_r(o, slot, NULL)
+            if vm.peek_r(cd, CUSTOM_DATA_OWNER) == o {
+                vm.put_r(cd, CUSTOM_DATA_OWNER, NULL)
+                vm.put_r(cd, CUSTOM_DATA_COMPONENT, NULL)
+            }
+        }
+    }
+}
 
 /// The item a reference has.
 pub fn stack_of(vm: Vm, o: Ref) -> Stack ! Thrown {
     try vm.not_null(o)
     if let Item(s) = vm.objects[o.page()].value[o.slot()].data {
-        return s.value.copy()
+        var out = s.value.copy()
+        try overlay_live_custom(vm, o, mut out)
+        return out
     }
     return Stack()
 }
@@ -87,6 +180,11 @@ pub fn seen<T, F: Fn(Stack) -> T>(vm: Vm, o: Ref, look: F) -> T ! Thrown {
 /// The same without a copy, for another object that's to have it as it is now.
 pub fn shared_of(vm: Vm, o: Ref) -> Shared<Stack> ! Thrown {
     try vm.not_null(o)
+    if vm.is_a(o, ITEM_STACK) and vm.live_custom_tag != none {
+        if vm.peek_r(o, LIVE_CUSTOM) != NULL or vm.peek_r(o, LIVE_BUCKET) != NULL {
+            return Shared(try stack_of(vm, o))
+        }
+    }
     if let Item(s) = vm.objects[o.page()].value[o.slot()].data {
         return s.copy()
     }
@@ -116,6 +214,7 @@ pub fn new_item_in(vm: mut Vm, stack: own Stack, inventory: Ref, slot: i32) -> R
 /// game has worn or used some of since. In the game it's the same object all the time. With another there, or none,
 /// it's in no slot from then on, so it can't become one that comes there later.
 pub fn catch_up(vm: mut Vm, o: Ref) {
+    flush_live_custom(mut vm)
     let turn = vm.host.bags.turn
     if o == NULL or vm.class_at(o) != CRAFT_ITEM_STACK or vm.peek_l(o, SAME) == 0 or vm.peek_l(o, LOOKED) == turn { return }
     let inventory = vm.peek_r(o, IN)
@@ -126,6 +225,7 @@ pub fn catch_up(vm: mut Vm, o: Ref) {
     if is_as(vm, o, there) { return }
     if is_worn_as(vm, o, there) {
         let now = Shared(there)
+        reconcile_custom_data(mut vm, o, now.value)
         vm.set_data(o, Data.Item(now.copy()))
         tell_others(mut vm, o, now)
     } else {
@@ -135,6 +235,7 @@ pub fn catch_up(vm: mut Vm, o: Ref) {
 
 // What the server has in a slot.
 fn outside_in(vm: mut Vm, inventory: Ref, slot: i32) -> Stack? {
+    flush_live_custom(mut vm)
     if vm.peek_i(inventory, KIND) == CURSOR {
         let who = uuid_in(vm, vm.peek_r(inventory, OWNER))
         return vm.host.bags.cursor(who)
@@ -218,9 +319,20 @@ fn tell_others(vm: mut Vm, from: Ref, now: Shared<Stack>) {
     if number == 0 { return }
     let turn = vm.peek_l(from, LOOKED)
     let known = vm.in_slots.find(i32.wrap(number % PLACES))?.copy() ?? List<Ref>()
+    let from_custom = if vm.is_a(from, ITEM_STACK) { vm.peek_r(from, LIVE_CUSTOM) } else { NULL }
+    let from_bucket = if vm.is_a(from, ITEM_STACK) { vm.peek_r(from, LIVE_BUCKET) } else { NULL }
     for o in known {
         if o != from and vm.peek_l(o, SAME) == number {
+            reconcile_custom_data(mut vm, o, now.value)
             vm.set_data(o, Data.Item(now.copy()))
+            if vm.is_a(o, ITEM_STACK) {
+                if from_custom != NULL and vm.peek_r(o, LIVE_CUSTOM) == NULL {
+                    vm.put_r(o, LIVE_CUSTOM, from_custom)
+                }
+                if from_bucket != NULL and vm.peek_r(o, LIVE_BUCKET) == NULL {
+                    vm.put_r(o, LIVE_BUCKET, from_bucket)
+                }
+            }
             vm.put_l(o, LOOKED, turn)
         }
     }
@@ -251,11 +363,15 @@ pub fn change_in(vm: mut Vm, inventory: Ref, slot: i32, was: Stack, to: own Stac
     if has_its_own(vm, inventory) {
         refresh(mut vm, inventory)
         let there = held(vm, inventory, slot)
-        if there != NULL { vm.set_data(there, Data.Item(now.copy())) }
+        if there != NULL {
+            reconcile_custom_data(mut vm, there, now.value)
+            vm.set_data(there, Data.Item(now.copy()))
+        }
     } else {
         let known = vm.in_slots.find(place_in(vm, inventory, slot))?.copy() ?? List<Ref>()
         for o in known {
             if is_from(vm, o, inventory, slot) and is_as(vm, o, was) {
+                reconcile_custom_data(mut vm, o, now.value)
                 vm.set_data(o, Data.Item(now.copy()))
                 tell_others(mut vm, o, now)
             }
@@ -294,6 +410,7 @@ pub fn set_stack(vm: mut Vm, o: Ref, to: own Stack) ! Thrown {
     let inventory = try vm.get_r(o, IN)
     if inventory == NULL {
         let alone = Shared(to)
+        reconcile_custom_data(mut vm, o, alone.value)
         vm.set_data(o, Data.Item(alone.copy()))
         tell_others(mut vm, o, alone)
         return
@@ -301,6 +418,7 @@ pub fn set_stack(vm: mut Vm, o: Ref, to: own Stack) ! Thrown {
     let slot = vm.peek_i(o, SLOT)
     let is_there = still_has(mut vm, inventory, slot, o)
     let now = Shared(to)
+    reconcile_custom_data(mut vm, o, now.value)
     vm.set_data(o, Data.Item(now.copy()))
     tell_others(mut vm, o, now)
     if is_there {
@@ -311,6 +429,7 @@ pub fn set_stack(vm: mut Vm, o: Ref, to: own Stack) ! Thrown {
 /// Has an item, and whatever else is the same one, look like `to` to the plugin. The server isn't told.
 pub fn appear(vm: mut Vm, o: Ref, to: own Stack) {
     let now = Shared(to)
+    reconcile_custom_data(mut vm, o, now.value)
     vm.set_data(o, Data.Item(now.copy()))
     tell_others(mut vm, o, now)
 }
@@ -533,6 +652,7 @@ fn unborn_with(vm: Vm, bag: Bag) -> usize? {
 
 /// Everything in a bag.
 pub fn slots_at(vm: mut Vm, bag: Bag) -> List<Stack?> {
+    flush_live_custom(mut vm)
     let at = unborn_with(vm, bag) else return vm.host.bags.slots(bag)
     let worn = child(compound(some(vm.host.unborn[at].tag.copy())), "equipment")
     var out: List<Stack?> = []
@@ -565,6 +685,7 @@ pub fn put_at(vm: mut Vm, bag: Bag, place: i32, stack: Stack?) {
 
 /// The item in a slot, or null for none. `slot` is one the inventory has.
 pub fn item_in(vm: mut Vm, inventory: Ref, slot: i32) -> Ref {
+    flush_live_custom(mut vm)
     if has_its_own(vm, inventory) {
         refresh(mut vm, inventory)
         let number = vm.peek_l(inventory, NUMBER)
@@ -599,6 +720,7 @@ pub fn is_empty(vm: Vm, o: Ref) -> bool {
 
 /// Every slot's item, or null, in order.
 pub fn items_in(vm: mut Vm, inventory: Ref) -> List<Ref> {
+    flush_live_custom(mut vm)
     let size = vm.peek_i(inventory, SIZE)
     var out: List<Ref> = []
     let bag = bag_of(vm, inventory)
@@ -620,6 +742,7 @@ pub fn items_in(vm: mut Vm, inventory: Ref) -> List<Ref> {
 
 /// Every slot's item as it is, without an object for each.
 pub fn stacks_in(vm: mut Vm, inventory: Ref) -> List<Stack?> {
+    flush_live_custom(mut vm)
     var out: List<Stack?> = []
     let size = usize.wrap(vm.peek_i(inventory, SIZE))
     if has_its_own(vm, inventory) {
@@ -651,6 +774,7 @@ pub fn stacks_in(vm: mut Vm, inventory: Ref) -> List<Stack?> {
 
 /// Puts a copy of an item in a slot the inventory has, or empties it.
 pub fn put_in(vm: mut Vm, inventory: Ref, slot: i32, stack: Stack?) {
+    flush_live_custom(mut vm)
     let there = stack.copy() ?? Stack()
     if has_its_own(vm, inventory) {
         refresh(mut vm, inventory)

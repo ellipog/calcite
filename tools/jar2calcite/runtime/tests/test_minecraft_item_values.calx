@@ -1,8 +1,9 @@
 // Minecraft's values of an item's components, and what saves whole stacks, against the stand-in host. What makes
 // the results of Mojang's serialization library is this file's own.
 import code.{start}
+import jrt.bags.{Bag}
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{BYTE_BUF, DECODER_EXCEPTION, ENCODER_EXCEPTION, ERROR_WORDS, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_SET, MATERIAL, MINECRAFT_CUSTOM_DATA, MINECRAFT_DYED_COLOR, MINECRAFT_ENCHANTMENTS, MINECRAFT_LORE, MINECRAFT_POTION_CONTENTS, MINECRAFT_RARITY, MINECRAFT_TOOLTIP, MINECRAFT_UNIT, ENCHANTMENTS_BUILDER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{BYTE_BUF, CRAFT_INVENTORY, DECODER_EXCEPTION, ENCODER_EXCEPTION, ERROR_WORDS, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_SET, MATERIAL, MINECRAFT_CUSTOM_DATA, MINECRAFT_DYED_COLOR, MINECRAFT_ENCHANTMENTS, MINECRAFT_LORE, MINECRAFT_POTION_CONTENTS, MINECRAFT_RARITY, MINECRAFT_TOOLTIP, MINECRAFT_UNIT, ENCHANTMENTS_BUILDER, OBJECT, UNSUPPORTED_OPERATION_EXCEPTION, UUID}
 import jrt.component.{each}
 import jrt.enchants.{enchantment_key, enchantment_ref}
 import jrt.enums_bukkit.{find_constant}
@@ -19,7 +20,9 @@ import jrt.minecraft_text as texts
 import jrt.netty.{buffer_with, readable}
 import jrt.object.{box_int, new_table, table_put}
 import jrt.optionals
+import jrt.outside.{Uuid}
 import jrt.potions.{effect_ref, potion_key, potion_ref, tag_effect}
+import jrt.slots
 import jrt.stack.{Stack}
 import jrt.vm.{Vm}
 import std.nbt.{Tag, parse_snbt}
@@ -31,6 +34,10 @@ fn main() {
         ("plain_ones", plain_ones),
         ("data_of_plugins", data_of_plugins),
         ("custom_data_get_unsafe", custom_data_get_unsafe),
+        ("custom_data_shared_views", custom_data_shared_views),
+        ("custom_data_array_mutation", custom_data_array_mutation),
+        ("custom_data_list_bulk_mutations", custom_data_list_bulk_mutations),
+        ("custom_data_deep_nesting", custom_data_deep_nesting),
         ("a_lore", a_lore),
         ("a_tooltip", a_tooltip),
         ("enchanting", enchanting),
@@ -209,6 +216,261 @@ fn custom_data_get_unsafe(faults: mut List<String>) {
     _ = items.remove_component(mut vm, stone, which)!
     nbt.put_int(mut vm, rep_live, key_a, 555)!
     want(mut faults, not items.has_component(mut vm, stone, which)!, "mutating removed CustomData resurrected component on item")
+}
+
+fn custom_data_shared_views(faults: mut List<String>) {
+    var vm = start()
+    let tag = nbt.new_tag(mut vm, parse_snbt("\{a:1\}")!)!
+    let initial = values.data_of(mut vm, tag)!
+    let stone = stack(mut vm, "minecraft:stone")
+    let which = items.component_constant(mut vm, "CUSTOM_DATA")!
+    _ = items.set_component(mut vm, stone, which, initial)!
+
+    // Two get(CUSTOM_DATA) views and a getComponents().get(CUSTOM_DATA) view share the same CustomData and live tag.
+    let d1 = items.get_component(mut vm, stone, which)!
+    let d2 = items.get_component(mut vm, stone, which)!
+    let comps = component_maps.all_of(mut vm, stone)!
+    let d3 = component_maps.get(mut vm, comps, which)!
+    let craft_mirror = items.mirror(vm, stone)!
+    let mirror = items.item_around(mut vm, craft_mirror)
+    let d4 = items.get_component(mut vm, mirror, which)!
+    want(mut faults, d1 == d2 and d1 == d3 and d1 == d4, "multiple get(CUSTOM_DATA) views should share the same CustomData")
+
+    let key_a = vm.new_text("a")
+    let key_b = vm.new_text("b")
+    let u1 = values.unsafe_data(mut vm, d1)!
+    let u2 = values.unsafe_data(mut vm, d2)!
+    nbt.put_int(mut vm, u1, key_a, 11)!
+    nbt.put_int(mut vm, u2, key_a, 22)!
+    nbt.put_int(mut vm, u1, key_b, 33)!
+
+    let current_held = items.get_component(mut vm, stone, which)!
+    let check_copy = values.copy_data(mut vm, current_held)!
+    want(mut faults, nbt.int_or(mut vm, check_copy, key_a, 0)! == 22, "d2 write after d1 write should leave a=22, got {saved(vm, stone, "custom_data")}")
+    want(mut faults, nbt.int_or(mut vm, check_copy, key_b, 0)! == 33, "d1 follow-up write should leave b=33, got {saved(vm, stone, "custom_data")}")
+
+    // Replacing with an equal-content CustomData still detaches the old view.
+    let equal_tag = nbt.new_tag(mut vm, parse_snbt("\{a:22,b:33\}")!)!
+    let other = values.data_of(mut vm, equal_tag)!
+    let prev = items.set_component(mut vm, stone, which, other)!
+    want(mut faults, prev == d1, "set(CUSTOM_DATA, other) should return previous CustomData")
+    want(mut faults, items.get_component(mut vm, stone, which)! == other, "get(CUSTOM_DATA) should now return replacement")
+    nbt.put_int(mut vm, u1, key_a, 999)!
+    let after_held = items.get_component(mut vm, stone, which)!
+    let after_replace = values.copy_data(mut vm, after_held)!
+    want(mut faults, nbt.int_or(mut vm, after_replace, key_a, 0)! == 22, "detached old view mutated replaced component: {saved(vm, stone, "custom_data")}")
+    let d1_copy = values.copy_data(mut vm, d1)!
+    want(mut faults, nbt.int_or(mut vm, d1_copy, key_a, 0)! == 999, "detached old view should still mutate itself")
+
+    // Mutating the replacement writes back, and removing detaches it.
+    let other_live = values.unsafe_data(mut vm, other)!
+    nbt.put_int(mut vm, other_live, key_a, 44)!
+    let rep_held = items.get_component(mut vm, stone, which)!
+    let rep_copy = values.copy_data(mut vm, rep_held)!
+    want(mut faults, nbt.int_or(mut vm, rep_copy, key_a, 0)! == 44, "replacement view should write back")
+    let removed = items.remove_component(mut vm, stone, which)!
+    want(mut faults, removed == other, "remove(CUSTOM_DATA) should return replacement")
+    nbt.put_int(mut vm, other_live, key_a, 88)!
+    want(mut faults, not items.has_component(mut vm, stone, which)!, "removed view should stay detached")
+}
+
+fn custom_data_array_mutation(faults: mut List<String>) {
+    let (made_vm, ops_inst) = library()
+    var vm = made_vm
+    let tag = nbt.new_tag(mut vm, parse_snbt("\{ba:[B;1b,2b],ia:[I;10,20],la:[L;100L,200L]\}")!)!
+    let data = values.data_of(mut vm, tag)!
+    let stone = stack(mut vm, "minecraft:stone")
+    let which = items.component_constant(mut vm, "CUSTOM_DATA")!
+    _ = items.set_component(mut vm, stone, which, data)!
+
+    let held = items.get_component(mut vm, stone, which)!
+    let live = values.unsafe_data(mut vm, held)!
+    let key_ba = vm.new_text("ba")
+    let key_ia = vm.new_text("ia")
+    let key_la = vm.new_text("la")
+
+    let ba = nbt.what_it_holds(vm, nbt.child(mut vm, live, key_ba)!)!
+    let ia = nbt.what_it_holds(vm, nbt.child(mut vm, live, key_ia)!)!
+    let la = nbt.what_it_holds(vm, nbt.child(mut vm, live, key_la)!)!
+    vm.store_b(ba, 0, 9)!
+    vm.store_i(ia, 0, 99)!
+    vm.store_l(la, 0, 999)!
+
+    // Immediately visible via get(CUSTOM_DATA).copyTag(), item NBT, ItemMeta, codec encode, and copy().
+    let got_cd = items.get_component(mut vm, stone, which)!
+    let copied = values.copy_data(mut vm, got_cd)!
+    let ba_copy = nbt.what_it_holds(vm, nbt.child(mut vm, copied, key_ba)!)!
+    let ia_copy = nbt.what_it_holds(vm, nbt.child(mut vm, copied, key_ia)!)!
+    let la_copy = nbt.what_it_holds(vm, nbt.child(mut vm, copied, key_la)!)!
+    want(mut faults, vm.load_b(ba_copy, 0)! == 9 and vm.load_b(ba_copy, 1)! == 2, "byte[] in-place edit not visible in copyTag")
+    want(mut faults, vm.load_i(ia_copy, 0)! == 99 and vm.load_i(ia_copy, 1)! == 20, "int[] in-place edit not visible in copyTag")
+    want(mut faults, vm.load_l(la_copy, 0)! == 999 and vm.load_l(la_copy, 1)! == 200, "long[] in-place edit not visible in copyTag")
+
+    let snbt = saved(vm, stone, "custom_data")
+    want(mut faults, snbt.contains("[B;9B,2B]") and snbt.contains("[I;99,20]") and snbt.contains("[L;999L,200L]"), "item NBT missed array edits: {snbt}")
+
+    let meta = values.meta_of(mut vm, stone)!
+    let meta_stack = slots.stack_of(vm, meta)!
+    let meta_snbt = if let t = meta_stack.parts.find("minecraft:custom_data") { t.to_snbt() } else { String("nothing") }
+    want(mut faults, meta_snbt.contains("[B;9B,2B]") and meta_snbt.contains("[I;99,20]") and meta_snbt.contains("[L;999L,200L]"), "ItemMeta missed array edits: {meta_snbt}")
+
+    let codec = codecs.stack_codec(mut vm)
+    let encoded = codecs.encode_item(mut vm, codec, stone, ops_inst, NULL)!
+    let encoded_snbt = nbt.tag_in(vm, encoded)!.to_snbt()
+    want(mut faults, encoded_snbt.contains("[B;9B,2B]") and encoded_snbt.contains("[I;99,20]") and encoded_snbt.contains("[L;999L,200L]"), "codec encode missed array edits: {encoded_snbt}")
+
+    // ItemStack.copy() captures the edits and stays independent of later edits.
+    let cloned = items.copy_of(mut vm, stone)!
+    vm.store_b(ba, 0, 5)!
+    want(mut faults, saved(vm, cloned, "custom_data").contains("[B;9B,2B]"), "copy() should not see later in-place array edits")
+    want(mut faults, saved(vm, stone, "custom_data").contains("[B;5B,2B]"), "original should see later in-place array edits")
+
+    // Host inventory sync: an item from a server inventory slot flushes in-place array edits to the host bag.
+    let who = Uuid { most: 1, least: 2 }
+    let bag = Bag.Player(who)
+    let initial_stack = items.item_in(vm, stone)!
+    vm.host.bags.put(bag, 0, some(initial_stack))
+    let owner = vm.new_object(UUID)
+    vm.put_l(owner, 0, 1)
+    vm.put_l(owner, 1, 2)
+    let inv = vm.new_object(CRAFT_INVENTORY)
+    vm.put_i(inv, slots.KIND, slots.PLAYER)
+    vm.put_i(inv, slots.SIZE, 36)
+    vm.put_r(inv, slots.OWNER, owner)
+    let slot_craft = slots.item_in(mut vm, inv, 0)
+    let slot_item = items.item_around(mut vm, slot_craft)
+    let slot_cd = items.get_component(mut vm, slot_item, which)!
+    let slot_live = values.unsafe_data(mut vm, slot_cd)!
+    let slot_ba = nbt.what_it_holds(vm, nbt.child(mut vm, slot_live, key_ba)!)!
+    vm.store_b(slot_ba, 0, 7)!
+    vm.tidy()
+    let host_stack = vm.host.bags.slot(bag, 0) ?? Stack()
+    let host_snbt = if let t = host_stack.parts.find("minecraft:custom_data") { t.to_snbt() } else { String("nothing") }
+    want(mut faults, host_snbt.contains("[B;7B,2B]"), "host bag missed in-place array edit after tidy: {host_snbt}")
+}
+
+fn is_drop_tag(vm: mut Vm, _pred: Ref, tag: Ref) -> i32 ! Thrown {
+    let written = try nbt.written(mut vm, tag)
+    return if (try vm.text(written)) == "\"drop\"" { 1 } else { 0 }
+}
+
+fn wrap_in_compound(vm: mut Vm, _op: Ref, tag: Ref) -> Ref ! Thrown {
+    let made = nbt.new_tag(mut vm, Tag.Compound(LinkedMap()))!
+    let key = vm.new_text("v")
+    _ = try nbt.put(mut vm, made, key, tag)
+    return made
+}
+
+fn compare_tag_text(vm: mut Vm, _cmp: Ref, a: Ref, b: Ref) -> i32 ! Thrown {
+    let sa = try vm.text(try nbt.written(mut vm, a))
+    let sb = try vm.text(try nbt.written(mut vm, b))
+    return if sa < sb { -1 } else if sa > sb { 1 } else { 0 }
+}
+
+fn custom_data_list_bulk_mutations(faults: mut List<String>) {
+    var vm = start()
+    vm.hooks.test_one = is_drop_tag
+    vm.hooks.apply = wrap_in_compound
+    vm.hooks.compare = compare_tag_text
+
+    let tag = nbt.new_tag(mut vm, parse_snbt("\{list:[\"c\",\"drop\",\"a\"]\}")!)!
+    let data = values.data_of(mut vm, tag)!
+    let stone = stack(mut vm, "minecraft:stone")
+    let which = items.component_constant(mut vm, "CUSTOM_DATA")!
+    _ = items.set_component(mut vm, stone, which, data)!
+
+    let cd = items.get_component(mut vm, stone, which)!
+    let live = values.unsafe_data(mut vm, cd)!
+    let key_list = vm.new_text("list")
+    let list_tag = nbt.child(mut vm, live, key_list)!
+
+    // addAll (including a nested CompoundTag whose later mutation must also write back).
+    let added_compound = nbt.new_tag(mut vm, parse_snbt("\{n:1\}")!)!
+    let b_str = nbt.new_tag(mut vm, Tag.String("b"))!
+    let more = vm.new_list([b_str, added_compound])
+    want(mut faults, lists.add_all_held(mut vm, list_tag, more)!, "addAll should report change")
+    want(mut faults, saved(vm, stone, "custom_data").contains("\{n:1\}"), "addAll did not write back: {saved(vm, stone, "custom_data")}")
+    let key_n = vm.new_text("n")
+    nbt.put_int(mut vm, added_compound, key_n, 2)!
+    want(mut faults, saved(vm, stone, "custom_data").contains("\{n:2\}"), "nested compound added via addAll did not attach parent: {saved(vm, stone, "custom_data")}")
+
+    // removeAll detaches removed compounds and writes back.
+    let to_remove = vm.new_list([added_compound])
+    want(mut faults, lists.remove_all_held(mut vm, list_tag, to_remove)!, "removeAll should report change")
+    want(mut faults, not saved(vm, stone, "custom_data").contains("\{n:2\}"), "removeAll did not write back: {saved(vm, stone, "custom_data")}")
+    nbt.put_int(mut vm, added_compound, key_n, 999)!
+    want(mut faults, not saved(vm, stone, "custom_data").contains("999"), "compound removed via removeAll should be detached")
+
+    // addAll(index, Collection) writes back and attaches parent links.
+    let z_str = nbt.new_tag(mut vm, Tag.String("z"))!
+    let z_list = vm.new_list([z_str])
+    want(mut faults, lists.insert_all_held(mut vm, list_tag, 0, z_list)!, "addAll(index, c) should report change")
+    want(mut faults, saved(vm, stone, "custom_data") == "\{list:[\"z\",\"c\",\"drop\",\"a\",\"b\"]\}", "addAll(index, c) did not write back: {saved(vm, stone, "custom_data")}")
+
+    // removeIf writes back.
+    let dummy_fn = vm.new_object(OBJECT)
+    want(mut faults, lists.remove_if_held(mut vm, list_tag, dummy_fn)!, "removeIf should report change")
+    want(mut faults, saved(vm, stone, "custom_data") == "\{list:[\"z\",\"c\",\"a\",\"b\"]\}", "removeIf did not write back: {saved(vm, stone, "custom_data")}")
+
+    // retainAll writes back.
+    let c_keep = nbt.new_tag(mut vm, Tag.String("c"))!
+    let a_keep = nbt.new_tag(mut vm, Tag.String("a"))!
+    let b_keep = nbt.new_tag(mut vm, Tag.String("b"))!
+    let keep = vm.new_list([c_keep, a_keep, b_keep])
+    want(mut faults, lists.retain_all_held(mut vm, list_tag, keep)!, "retainAll should report change")
+    want(mut faults, saved(vm, stone, "custom_data") == "\{list:[\"c\",\"a\",\"b\"]\}", "retainAll did not write back: {saved(vm, stone, "custom_data")}")
+
+    // sort writes back.
+    lists.sort_held(mut vm, list_tag, dummy_fn)!
+    want(mut faults, saved(vm, stone, "custom_data") == "\{list:[\"a\",\"b\",\"c\"]\}", "sort did not write back: {saved(vm, stone, "custom_data")}")
+
+    // subList().clear() writes back.
+    let sub = lists.sub_list(mut vm, list_tag, 1, 2)!
+    lists.clear_list(mut vm, sub)!
+    want(mut faults, saved(vm, stone, "custom_data") == "\{list:[\"a\",\"c\"]\}", "subList().clear() did not write back: {saved(vm, stone, "custom_data")}")
+
+    // replaceAll writes back and attaches parent links for replacement compounds.
+    lists.replace_all_held(mut vm, list_tag, dummy_fn)!
+    want(mut faults, saved(vm, stone, "custom_data") == "\{list:[\{v:\"a\"\},\{v:\"c\"\}]\}", "replaceAll did not write back: {saved(vm, stone, "custom_data")}")
+    let first_replaced = nbt.list_get(mut vm, list_tag, 0)!
+    let key_v = vm.new_text("v")
+    let replaced_val = vm.new_text("replaced_live")
+    nbt.put_string(mut vm, first_replaced, key_v, replaced_val)!
+    want(mut faults, saved(vm, stone, "custom_data").contains("replaced_live"), "compound installed by replaceAll did not attach parent: {saved(vm, stone, "custom_data")}")
+}
+
+fn custom_data_deep_nesting(faults: mut List<String>) {
+    var vm = start()
+    // Build a 70-level nested CompoundTag (exceeding the old 64 cap, well within Minecraft's 512).
+    var deep = Tag.Compound(LinkedMap())
+    for _ in 0..70 {
+        var outer: LinkedMap<String, Tag> = LinkedMap()
+        outer.insert("n", deep)
+        deep = Tag.Compound(outer)
+    }
+    let tag = nbt.new_tag(mut vm, deep)!
+    let data = values.data_of(mut vm, tag)!
+    let stone = stack(mut vm, "minecraft:stone")
+    let which = items.component_constant(mut vm, "CUSTOM_DATA")!
+    _ = items.set_component(mut vm, stone, which, data)!
+
+    let cd = items.get_component(mut vm, stone, which)!
+    let live = values.unsafe_data(mut vm, cd)!
+    let key_n = vm.new_text("n")
+    let key_leaf = vm.new_text("leaf")
+    var cur = live
+    for _ in 0..70 {
+        cur = nbt.child(mut vm, cur, key_n)!
+    }
+    nbt.put_int(mut vm, cur, key_leaf, 777)!
+
+    let cd_check = items.get_component(mut vm, stone, which)!
+    var check = values.copy_data(mut vm, cd_check)!
+    for _ in 0..70 {
+        check = nbt.child(mut vm, check, key_n)!
+    }
+    want(mut faults, nbt.int_or(mut vm, check, key_leaf, 0)! == 777, "70-deep nested putInt did not write back")
+    want(mut faults, saved(vm, stone, "custom_data").contains("leaf:777"), "item NBT did not reflect 70-deep mutation")
 }
 
 fn a_lore(faults: mut List<String>) {
