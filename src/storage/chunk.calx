@@ -82,6 +82,11 @@ fn layout_marker(state: SectionState) -> u8? {
 // The light in a section of `keep_old_light`'s is of an earlier save, which no reader is to take for the
 // chunk's: a chunk whose light isn't on is given it anew.
 const OLD_LIGHT_KEY: str = "calcite:old_light"
+/// What plugins keep with a chunk on Paper, its `PersistentDataContainer`. Nothing here reads it. It's carried along, as nothing would bring it back (D3143).
+pub const PAPERS_VALUES: str = "ChunkBukkitValues"
+// What a packed rest has of its two parts that few chunks have, in the byte before them.
+const HAS_BLENDING: u8 = 1
+const HAS_VALUES: u8 = 2
 
 // A section's bytes as a provider has them, taken apart: all but its light, that light's entries, where
 // they go in the rest, and whether the rest is its height alone.
@@ -301,7 +306,7 @@ fn a_save_without_its_light_keeps_the_last_ones_but_reads_without() ! String {
 
 pub fn join_chunk_sections(state: SectionState) -> List<u8> {
     if has_old_light(state) { return join_chunk_sections(without_old_light(state)) }
-    let before: List<str> = ["zPos", "calcite:provider_biomes", "block_entities", "yPos", "calcite:flat_noise", "LastUpdate", "structures", "InhabitedTime", "xPos", "blending_data", "Heightmaps"]
+    let before: List<str> = ["zPos", "calcite:provider_biomes", "block_entities", "yPos", "calcite:flat_noise", "LastUpdate", "structures", "InhabitedTime", "xPos", PAPERS_VALUES, "blending_data", "Heightmaps"]
     let after: List<str> = ["isLightOn", "retrogen", "entities", "UpgradeData", "block_ticks", "PostProcessing", "DataVersion", "fluid_ticks", "status"]
     let layout = layout_marker(state)
     let no_root = if let marker = layout { marker == 0u8 and state.sections.is_empty() } else { false }
@@ -1295,6 +1300,8 @@ pub struct ChunkRest {
     /// The `blending_data` of a chunk from before the world was made with 26.3's generator, which it
     /// keeps once it's full, `getBlendingData`, as the blender worked it out (CAL-502).
     pub blending: Blending? = none
+    /// What plugins kept with it on Paper, `PAPERS_VALUES`, carried along (D3143).
+    pub values: Tag? = none
     /// What the upgrade from before 1.13 of a chunk made again below zero left to do, which the
     /// server does as it starts to tick and doesn't keep packed (CAL-74).
     pub upgrade: Upgrade? = none
@@ -1385,7 +1392,7 @@ impl PackedRest {
             t.write_unnamed(mut out)
         }
         rest.structures.write_unnamed(mut out)
-        put_blending(mut out, rest.blending)
+        put_blending(mut out, rest.blending, rest.values)
         let any_ent = not rest.entities.is_empty()
         put_entities(mut out, rest.entities)
         let idx = StructureIndex.of(rest.structures)
@@ -1537,12 +1544,21 @@ impl PackedRest {
         put_entry(mut out, "structures", read_unnamed(self.bytes, mut at, mut accounter)!)
     }
 
+    /// Streams what plugins kept on Paper directly from packed NBT bytes at `at`, which it leaves there, when present.
+    fn write_values_at(self, at: usize, out: mut List<u8>) {
+        if at >= self.bytes.len() or (self.bytes[at] & HAS_VALUES) == 0u8 { return }
+        var next = at + 1usize
+        var accounter = Accounter.unlimited()
+        put_entry(mut out, PAPERS_VALUES, read_unnamed(self.bytes, mut next, mut accounter)!)
+    }
+
     /// Streams `blending_data` directly from packed NBT bytes at `at` when present.
     fn write_blending_at(self, at: mut usize, out: mut List<u8>) {
-        if at >= self.bytes.len() or self.bytes[at] == 0u8 {
+        if at >= self.bytes.len() or (self.bytes[at] & HAS_BLENDING) == 0u8 {
             return
         }
-        let bstart = at + 1usize
+        var bstart = at + 1usize
+        if (self.bytes[at] & HAS_VALUES) != 0u8 { skip_unnamed(self.bytes, mut bstart) }
         if bstart + 3usize <= self.bytes.len() and self.bytes[bstart] == 10u8 and self.bytes[bstart + 1usize] == 0u8 and self.bytes[bstart + 2usize] == 0u8 {
             var bend = bstart
             skip_unnamed(self.bytes, mut bend)
@@ -2899,24 +2915,30 @@ fn unpacked(b: List<u8>) -> ChunkRest {
     }
     let structures = read_unnamed(b, mut at, mut accounter)!
     let entities = entities_in(b, 0, b.len())
-    return ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending_at(b, mut at, mut accounter) }
+    let values = values_at(b, at, mut accounter)
+    return ChunkRest { values: values, block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending_at(b, mut at, mut accounter) }
 }
 
-// A packed rest's blending data, after its structures: a byte of 0 where it has none, else 1 and
-// the data as NBT, as `blending_data` saves it (CAL-502).
-fn put_blending(out: mut List<u8>, blending: Blending?) {
-    let b = blending else {
-        out.push(0)
-        return
-    }
-    out.push(1)
-    blending_tag(b).write_unnamed(mut out)
+// A packed rest's blending data and what plugins kept on Paper, after its structures: a byte that says which of them it has, 0 for
+// neither, and then the values (D3143) and the data as NBT, as `blending_data` saves it (CAL-502).
+fn put_blending(out: mut List<u8>, blending: Blending?, values: Tag?) {
+    out.push((if blending != none { HAS_BLENDING } else { 0u8 }) | (if values != none { HAS_VALUES } else { 0u8 }))
+    if let v = values { v.write_unnamed(mut out) }
+    if let b = blending { blending_tag(b).write_unnamed(mut out) }
+}
+
+// The values before the blending data, with `at` still at the byte before both.
+fn values_at(b: List<u8>, at: usize, accounter: mut Accounter) -> Tag? {
+    if (b[at] & HAS_VALUES) == 0u8 { return none }
+    var next = at + 1
+    return some(read_unnamed(b, mut next, mut accounter)!)
 }
 
 fn blending_at(b: List<u8>, at: mut usize, accounter: mut Accounter) -> Blending? {
     let flag = b[at]
     at += 1
-    if flag == 0 {
+    if (flag & HAS_VALUES) != 0u8 { skip_unnamed(b, mut at) }
+    if (flag & HAS_BLENDING) == 0u8 {
         return none
     }
     let tag = read_unnamed(b, mut at, mut accounter)!
@@ -3639,6 +3661,8 @@ pub struct ChunkData {
     pub inhabited_time: i64
     pub status: u32
     pub blending: Blending?
+    /// What plugins kept with it on Paper, `PAPERS_VALUES`, carried along (D3143).
+    pub values: Tag? = none
     pub retrogen: Retrogen?
     /// The upgrade data, if there's a compound of it, even an empty one.
     pub upgrade: Upgrade?
@@ -3680,7 +3704,7 @@ impl ChunkData {
         for i in 0..chunk.section_count() {
             sections.push(SectionData { y: min_section + i32.wrap(i), blocks: some(chunk.section_blocks(i)), biomes: some(chunk.section_biomes(i)), noise_biomes: chunk.section_noise_biomes(i), packed_blocks: chunk.section_packed_blocks(i), block_light: none, sky_light: none, broken: none })
         }
-        let ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending, upgrade: kept_upgrade, .. } = rest
+        let ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending, values: values, upgrade: kept_upgrade, .. } = rest
         var heightmaps = List<List<i64>?>()
         for kind in 0..6usize {
             let k = i32.wrap(kind)
@@ -3695,6 +3719,7 @@ impl ChunkData {
             inhabited_time: 0,
             status: format.full_status,
             blending: blending,
+            values: values,
             retrogen: none,
             upgrade: kept_upgrade,
             heightmaps: heightmaps,
@@ -3732,7 +3757,7 @@ impl ChunkData {
             }
             sections.push(SectionData { y: min_section + i32.wrap(i), blocks: blocks, biomes: some(chunk.section_biomes(i)), noise_biomes: chunk.section_noise_biomes(i), packed_blocks: packed, blocks_direct: direct_blk, single_block: single_blk, block_light: none, sky_light: none, broken: none })
         }
-        let ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending, upgrade: kept_upgrade, .. } = rest
+        let ChunkRest { block_entities: block_entities, block_ticks: block_ticks, fluid_ticks: fluid_ticks, post_processing: post, structures: structures, entities: entities, blending: blending, values: values, upgrade: kept_upgrade, .. } = rest
         var heightmaps = List<List<i64>?>()
         heightmaps.reserve(6usize)
         for kind in 0..6usize {
@@ -3748,6 +3773,7 @@ impl ChunkData {
             inhabited_time: 0,
             status: format.full_status,
             blending: blending,
+            values: values,
             retrogen: none,
             upgrade: kept_upgrade,
             heightmaps: heightmaps,
@@ -3903,7 +3929,7 @@ impl ChunkData {
         self.post_processing = List<List<i16>?>()
         let structures = self.structures.copy()
         self.structures = Tag.Compound(JavaHashMap<String, Tag>())
-        let rest = ChunkRest { block_entities: self.block_entities.copy(), block_ticks: self.block_ticks.copy(), fluid_ticks: self.fluid_ticks.copy(), post_processing: post, structures: structures, entities: self.entities.copy(), blending: self.blending.copy() }
+        let rest = ChunkRest { block_entities: self.block_entities.copy(), block_ticks: self.block_ticks.copy(), fluid_ticks: self.fluid_ticks.copy(), post_processing: post, structures: structures, entities: self.entities.copy(), blending: self.blending.copy(), values: self.values.take() }
         self.entities = List<Tag>()
         self.block_entities = List<Tag>()
         self.block_ticks = List<SavedTick>()
@@ -4209,7 +4235,7 @@ impl ChunkData {
                 if pos_z != expected.z {
                     return none
                 }
-            } else if eq_key(bytes, kstart, klen, "UpgradeData") or eq_key(bytes, kstart, klen, "blending_data") or eq_key(bytes, kstart, klen, "retrogen") {
+            } else if eq_key(bytes, kstart, klen, "UpgradeData") or eq_key(bytes, kstart, klen, "blending_data") or eq_key(bytes, kstart, klen, PAPERS_VALUES) or eq_key(bytes, kstart, klen, "retrogen") {
                 return none
             } else if eq_key(bytes, kstart, klen, "structures") {
                 if (seen & 16u32) != 0u32 or kind != 10u8 {
@@ -4525,7 +4551,7 @@ impl ChunkData {
                 }
                 old_light = true
                 at += 1
-            } else if eq_key(bytes, kstart, klen, "UpgradeData") or eq_key(bytes, kstart, klen, "blending_data") or eq_key(bytes, kstart, klen, "retrogen") {
+            } else if eq_key(bytes, kstart, klen, "UpgradeData") or eq_key(bytes, kstart, klen, "blending_data") or eq_key(bytes, kstart, klen, PAPERS_VALUES) or eq_key(bytes, kstart, klen, "retrogen") {
                 return none
             } else if eq_key(bytes, kstart, klen, "Heightmaps") {
                 if (seen & 128u32) != 0u32 {
@@ -4740,6 +4766,7 @@ impl ChunkData {
             }
         }
         let entities = compounds(tags.remove("entities"))
+        let values = tags.remove(PAPERS_VALUES)
         // A beacon's levels as it loads, 0, as it saves them but doesn't read them (D520); a
         // vault's ejections needed, none, as it doesn't read them; a crafter's disabled slots and
         // an end gateway's exit as they load (CAL-747).
@@ -4773,6 +4800,7 @@ impl ChunkData {
             inhabited_time: inhabited_time,
             status: status,
             blending: blending,
+            values: values,
             flat_noise: byte_or(tags, "calcite:flat_noise", 0) == 1,
             provider_biomes: read_provider_biomes(format, tags, pos, min_section, sections, mut lines),
             retrogen: retrogen,
@@ -4971,6 +4999,9 @@ impl ChunkData {
             if record { spans.push(("InhabitedTime", out.len())) }
             put_int_entry(mut out, "xPos", self.pos.x)
             if record { spans.push(("xPos", out.len())) }
+            let before_values = out.len()
+            pr.write_values_at(cur, mut out)
+            if record and out.len() != before_values { spans.push((PAPERS_VALUES, out.len())) }
             let before_blend = out.len()
             pr.write_blending_at(mut cur, mut out)
             if record and out.len() != before_blend { spans.push(("blending_data", out.len())) }
@@ -4991,6 +5022,10 @@ impl ChunkData {
             if record { spans.push(("InhabitedTime", out.len())) }
             put_int_entry(mut out, "xPos", self.pos.x)
             if record { spans.push(("xPos", out.len())) }
+            if let v = self.values.take() {
+                put_entry(mut out, PAPERS_VALUES, v)
+                if record { spans.push((PAPERS_VALUES, out.len())) }
+            }
             if let b = self.blending.take() {
                 put_entry(mut out, "blending_data", blending_tag(b))
                 if record { spans.push(("blending_data", out.len())) }
@@ -5097,6 +5132,7 @@ impl ChunkData {
         if let pr = me.raw_rest.take() {
             let rest = pr.unpack()
             me.blending = rest.blending
+            me.values = rest.values
             me.block_ticks = rest.block_ticks
             me.fluid_ticks = rest.fluid_ticks
             me.post_processing = rest.post_processing
@@ -5116,6 +5152,7 @@ impl ChunkData {
         if let quarts = me.provider_biomes {
             root.insert("calcite:provider_biomes", provider_tag(format, quarts.value))
         }
+        if let v = me.values.take() { root.insert(PAPERS_VALUES, v) }
         if let b = me.blending {
             root.insert("blending_data", blending_tag(b))
         }

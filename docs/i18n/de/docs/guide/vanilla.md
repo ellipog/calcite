@@ -22,6 +22,7 @@ Hast du Calcite unter Linux als root installiert oder verwendest du Docker, müs
 Beim Wechsel von Paper:
 
 - Plugins für Bukkit, Spigot und Paper laufen nicht auf Calcite. Auch ihre Daten und die eigenen Einstellungen von Paper liest Calcite nicht. Hier steht, [was du stattdessen verwenden kannst](#plugins-to-use-instead-of-papers).
+- Was Plugins an Spielern, Mobs und anderen Entitäten, an Chunks und an Blöcken wie Truhen und Schildern gespeichert haben, bleibt mit ihnen gespeichert: `BukkitValues`, `ChunkBukkitValues` und `PublicBukkitValues` von Paper. Calcite liest es nicht, aber es ist noch da, wenn die Welt zu Paper zurückkehrt.
 - Eine Welt aus Paper 26.4.1 kannst du direkt öffnen. Paper speichert Seed, Spielregeln, Wetter, Zeit, den fahrenden Händler und geplante Funktionen für jede Dimension im jeweiligen Ordner. Calcite übernimmt die Werte der Oberwelt für die ganze Welt. Die Paper-eigenen Dateien bleiben unverändert.
 - Ein [aus Java konvertiertes Plugin](configuration.md#plugins-converted-from-java) findet wieder, was es für jede Welt gespeichert hat, zum Beispiel Homes. Es bekommt die UUID jeder Welt aus Papers `data/paper/metadata.dat` im Ordner der Dimension. Kopiere diese Datei also mit.
 - Paper vor 26.1 bewahrt den Nether und das Ende außerhalb des Weltordners auf. Kopiere `world_nether/DIM-1` und `world_the_end/DIM1` als `DIM-1` und `DIM1` in den Weltordner, bevor Calcite die Welt zum ersten Mal öffnet. Sonst erzeugt Calcite einen neuen Nether und ein neues Ende.
