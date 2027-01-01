@@ -28,7 +28,7 @@ module plugin.loader
 
 import plugin.filters.{HeldFilter, KindSet, filter_slot, filterable}
 import plugin.host.{MOB_HANDLE_GENERATION}
-import plugin.abi_v1.{EVENT_SULFUR_CUBE_SWALLOW}
+import plugin.abi_v1.{FRAME_DIRECTION_CLIENTBOUND, PROTOCOL_STATE_PLAY, EVENT_SULFUR_CUBE_SWALLOW}
 import plugin.abi_v1.{EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PROJECTILE_ENTER_LIQUID, EVENT_PROJECTILE_FIRED, EVENT_PROJECTILE_HIT, EVENT_PROJECTILE_LAUNCH, EVENT_PROJECTILE_PREPARE}
 import plugin.legacy_items.{older_event}
 import plugin.registries.{entry_of}
@@ -85,7 +85,7 @@ import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
 import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
 import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
-import plugin.host.{Bindings, ENCHANTMENT_STACKS_MINOR, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LogLine, NetCall, PlayerChange, PlayerItems, event_quota, frame_event, log_lines, ordered_players, swap_values, take_effects}
+import plugin.host.{Bindings, ENCHANTMENT_STACKS_MINOR, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LentFrames, LogLine, NetCall, PlayerChange, PlayerItems, event_quota, frame_event, log_lines, ordered_players, swap_values, take_effects}
 import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, ProfileQuery, WorldChange, WorldRow}
 import plugin.restore.{RestoreRequest}
 import plugin.host.{Fare, InventoryGrant, MAX_CALL_EDITS, SPARED_SHIFT}
@@ -117,7 +117,7 @@ import worldgen.worker_cache
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
-import plugin.net_hooks.{ConnHooks, NetActions, NetPlugins, OutCall}
+import plugin.net_hooks.{ConnHooks, NetActions, NetPlugins, OutCall, WaitingFrame, frame_target}
 import plugin.source_compiler.{Request, calx_version, compile}
 import server.build_info.{BUILD_CPU}
 import nbt.tag.{Accounter, Tag, read_any}
@@ -11442,6 +11442,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
                 },
             }
             p.guard.end_call()
+            p.guard.at_frame(state)
             let effects = take_effects(state, stop == none and (returned ?? -1) >= 0)
             // These limits are this call's only, not a new instance's or reload's after it.
             wasm.limits.cpu_floor = wall_floor(p.guard.call_on_wall())
@@ -12680,6 +12681,8 @@ pub struct Driver {
     // (CAL-2072).
     out: OutCall? = none
     observe: bool = false
+    // What a translator's call did for the packets before its last one.
+    answered: List<NetActions> = List<NetActions>()
     /// How many `block_rules` calls were made at the game time `rule_time`, which seeds each
     /// (CAL-2203). Kept with the driver, which a mob's turn borrows, so a call counts the same
     /// wherever the driver is.
@@ -12795,7 +12798,26 @@ impl NetPlugins for Driver {
         }
         var actions = NetActions()
         swap_values(mut actions, mut out.effects.value.actions)
+        if not out.effects.value.answered.is_empty() { swap_values(mut self.answered, mut out.effects.value.answered) }
         return actions
+    }
+
+    fn call_frames(mut self, plugin: u32, connection: u64, frames: mut List<WaitingFrame>, at: usize) -> List<NetActions> {
+        let target = frame_target(PROTOCOL_STATE_PLAY, FRAME_DIRECTION_CLIENTBOUND, frames[at].id)
+        let first = frames[at].packet[frames[at].body_at..].copy()
+        // A tenth of the time a call has, so the packet it's at then still has most of it.
+        let most = if usize(plugin) < self.host.plugins.len() { self.host.plugins[usize(plugin)].guard.budgets.frame_limit_ms() } else { 0 }
+        var lent = LentFrames { frames: [], at: at + 1, until_ns: unsafe { cx_clock_ns() } + u64.wrap(most.max(1)) * 100000 }
+        swap_values(mut lent.frames, mut frames)
+        self.host.bindings.frames = unsafe { u64(addr_of(mut lent).addr()) }
+        let last = self.call_input(plugin, CALL_KIND_FRAME, target, connection, first, 0)
+        self.host.bindings.frames = 0
+        swap_values(mut lent.frames, mut frames)
+        if last.failed { return [last] }
+        var answers = List<NetActions>()
+        swap_values(mut answers, mut self.answered)
+        answers.push(last)
+        return answers
     }
 }
 

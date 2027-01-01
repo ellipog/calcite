@@ -25,28 +25,29 @@ import plugin.abi_v1.{
     PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, REGISTRY_BIOME, REGISTRY_BLOCK, REGISTRY_ITEM,
     SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_OK,
     STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP,
-    TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN,
-    TRANSLATE_FLAG_RESUME,
+    TRANSLATE_FLAG_BATCH_FRAMES, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED,
+    TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME,
 }
 import plugin.block_views.{BlockView}
 import plugin.bundle.{native_ext}
 import plugin.host.{Bindings, ConnSnapshot, HostBox, LATE_USES_MINOR, NetCall, collect_effects, parse_login_profile}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.net_hooks.{
-    ConnHooks, FrameOp, FrameResult, NetActions, NetHooks, NetPlugins, body, connection_handle,
+    ConnHooks, FrameOp, FrameResult, NetActions, NetHooks, NetPlugins, OutSetting, body, connection_handle,
     frame_target, packet_bytes,
 }
 import plugin.notices.{why}
 import plugin.packs.{Pack}
 import plugin.registries.{RemapTable}
+import plugin.wasm.{WasmConfig}
 import protocol.codec.{Codec}
 import protocol.common.{ClientboundDisconnect, ClientboundUpdateTags, RegistryTags, TagIds}
 import protocol.configuration.{ClientboundFinishConfiguration, ClientboundRegistryData, RegistryEntry, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
 import protocol.handshake.{ClientIntent, ClientIntention}
-import protocol.ids.{PROTOCOL_VERSION}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.login.{ClientboundCookieRequest, ClientboundKey, ClientboundLoginDisconnect, ClientboundLoginFinished, KeySignature, ServerboundHello, ServerboundKey, ServerboundLoginAcknowledged}
-import protocol.play.{ClientboundBlockUpdate, ClientboundContainerSetContent, ClientboundLogin}
-import protocol.state.{State}
+import protocol.play.{ClientboundBlockUpdate, ClientboundChangeDifficulty, ClientboundContainerSetContent, ClientboundEntityEvent, ClientboundLogin, ClientboundPlayerAbilities, ClientboundSetHealth, ClientboundSetHeldSlot, ClientboundStartConfiguration}
+import protocol.state.{Bound, State}
 import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import registry.registries.{Registries}
@@ -70,8 +71,8 @@ import std.path.{join}
 import std.process.{Command}
 import test.support.loopback
 import test.support.loopback.{Peer}
-import test.support.plugin_compiler.{test_calx}
-import test.support.plugin_fixture.{run_child}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin, run_child}
 import world.pos.{BlockPos, ChunkPos}
 
 fn yes(cond: bool, what: String) {
@@ -332,6 +333,8 @@ fn host_v1_calls() {
     check("{host.connection_translate(tok, current, 777, 0x80u32)}", "{STATUS_BAD_ARGUMENT}", "unknown translate flag")
     check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_NOTIFY_ACCEPTED)}", "{STATUS_BAD_ARGUMENT}", "accepted requires login ownership")
     check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_RESUME)}", "{STATUS_OK}", "a translator that can begin in play")
+    check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_BATCH_FRAMES)}", "{STATUS_OK}", "a translator that takes many packets in a call")
+    check("{host.connection_translate(tok, current, 777, 64)}", "{STATUS_BAD_ARGUMENT}", "a flag nobody knows")
     check("{host.connection_translate(tok, current, 777, TRANSLATE_FLAG_OWN_LOGIN | TRANSLATE_FLAG_NOTIFY_ACCEPTED)}", "{STATUS_OK}", "connection_translate in handshake")
     check("{host.connection_state_write(tok, current, [1u8, 2, 3])}", "{STATUS_OK}", "state write")
     var rdata = List<u8>()
@@ -2924,6 +2927,524 @@ fn exercise_native_translator(dir: String) {
     c_rig.settle()
 }
 
+// ---------------------------------------------------------------------------
+// 8. A translator that answers the packets waiting for its client in one call, `frame_next`
+// ---------------------------------------------------------------------------
+
+// Sends each play packet on as 0x70, with its ID and which of them it is, and a 0x71 behind it. A
+// client called `Fault` has the third one panic, `Kick` is disconnected at it, and `Slow` takes a
+// third of a call's time for each of the first four. One that comes to `single` is claimed without
+// `batch_frames`.
+const MANY_FRAMES_SRC: str = #"
+import calcite.{CALL_KIND_FRAME, CALL_KIND_PACKET, Connection, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, GlobalCtx, AbiError, LOG_LEVEL_INFO, NetCtx, PRIORITY_NORMAL, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_INTERNAL, TRANSLATE_FLAG_BATCH_FRAMES, TRANSLATE_FLAG_CONNECTION_HEAP}
+import calcite.abi.{ConnectionFrames, connection_frames}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part, to_bytes}
+import std.nbt.{Tag}
+
+const CURRENT: Connection = Connection { raw: 0x0900000000000000 }
+
+@plugin(id: "many_frames", api: "1.181")
+pub struct ManyFrames {
+    wire: WirePart
+}
+
+struct Many {
+    name: String = String()
+    packets: u8 = 0
+}
+
+fn many() -> dyn ConnectionFrames { return Many() }
+
+impl Many {
+    fn answer(mut self, net: NetCtx, target: u64, input_len: u32) ! AbiError {
+        let state = u32.wrap(target & 255)
+        let direction = u32.wrap((target >> 8) & 255)
+        let id = u32.wrap(target >> 16)
+        if state == PROTOCOL_STATE_LOGIN and direction == DIRECTION_SERVERBOUND and id == 0 {
+            let hello = try net.packet_read()
+            self.name = String.from_utf8(hello[1..1 + usize(hello[0])]) ?? String()
+        }
+        if state != PROTOCOL_STATE_PLAY or direction != DIRECTION_CLIENTBOUND { return }
+        // The call is at this packet: its body, and what the one before had kept.
+        if (try net.packet_read()).len() != usize(input_len) { fail AbiError { code: STATUS_INTERNAL } }
+        let kept = try net.connection_state_read(CURRENT)
+        if kept != (if self.packets == 0 { [] } else { [self.packets] }) { fail AbiError { code: STATUS_INTERNAL } }
+        self.packets += 1
+        try net.connection_state_write(CURRENT, [self.packets])
+        if self.packets == 3 {
+            if self.name == "Fault" { panic("the third packet") }
+            if self.name == "Kick" {
+                try net.connection_disconnect(CURRENT, to_bytes(Tag.String(String("kicked at the third"))))
+                return
+            }
+        }
+        if self.name == "Slow" and self.packets <= 4 {
+            var spun: u64 = 0
+            for i in 0u64..20000000 { spun = (spun ^ i).rotate_left(5) }
+            if spun == 1 { try net.log(LOG_LEVEL_INFO, String("spun")) }
+        }
+        try net.frame_replace(0x70, [u8.wrap(id), self.packets])
+        try net.frame_emit(CURRENT, DIRECTION_CLIENTBOUND, 0x71, [self.packets])
+    }
+}
+
+impl ConnectionFrames for Many {
+    fn frame(mut self, ctx: u64, target: u64, input_len: u32) -> i32 {
+        return match self.answer(NetCtx { token: ctx }, target, input_len) { ok => 0, err(e) => e.code }
+    }
+}
+
+fn claim(net: NetCtx, data: List<u8>) ! AbiError {
+    var hello: List<u8> = [0x8B, 0x06]
+    hello.extend(data[2..])
+    try net.packet_replace(hello)
+    let batches = if String.from_utf8(data[3..3 + usize(data[2])]) == some(String("single")) { 0u32 } else { TRANSLATE_FLAG_BATCH_FRAMES }
+    try net.connection_translate(CURRENT, 778, TRANSLATE_FLAG_CONNECTION_HEAP | batches)
+}
+
+pub struct WirePart {}
+
+impl Part for WirePart {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.packet_intercept(PROTOCOL_STATE_HANDSHAKE, DIRECTION_SERVERBOUND, 0, PRIORITY_NORMAL)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        let net = NetCtx { token: token }
+        if kind == CALL_KIND_PACKET {
+            return match claim(net, data) { ok => some(0), err(e) => some(e.code) }
+        }
+        if kind != CALL_KIND_FRAME { return none }
+        if u32.wrap(target & 0xFFFF) == (PROTOCOL_STATE_PLAY | (DIRECTION_CLIENTBOUND << 8)) { if let err(e) = net.log(LOG_LEVEL_INFO, String("call")) { return some(e.code) } }
+        return some(connection_frames(token, target, u32.wrap(data.len()), many))
+    }
+}
+"#
+
+fn many_frames_in_a_call() {
+    let calx = test_calx() else return
+    let dir = temp_dir()!
+    let src = join(dir.copy(), "many_frames")
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(src.copy())!
+    make_dir_all(plugins.copy())!
+    let sdk = join(current_dir()!, "plugins/sdk").replace("\\", "/")
+    write_text(join(src.copy(), "calx.toml"), "[package]\nname = \"many_frames\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
+    write_text(join(src.copy(), "many_frames.calx"), MANY_FRAMES_SRC)!
+    write_text(join(plugins.copy(), "many_frames.toml"), "id = \"many_frames\"\nversion = \"1.0.0\"\napi_version = \"1.181\"\nprotocol = [779]\ncapabilities = [\"raw_packets\"]\n")!
+    let built = Command.new(calx).args([String("build"), String("--plugin"), String("many_frames.calx"), String("-o"), join(plugins, "many_frames.{native_ext()}")]).dir(src).env_remove(String("CALX_CC")).output()!
+    assert(built.status.success(), "{built.text()}{built.error_text()}")
+    run_child("plugin_protocol_translate", "CALCITE_MANY_FRAMES_DIR", dir)
+}
+
+// Has the client `name` of protocol 778 come to `host` and enter play, and gives its place, with what
+// it was sent before that taken.
+fn join_play(rig: mut Rig, name: str, host: str) -> usize {
+    let who = rig.connect()
+    rig.send(packet(ClientIntention { protocol_version: 778, host_name: String(host), port: 25565, intention: ClientIntent.Login }, State.Handshake), who)
+    rig.send(packet(ServerboundHello { name: String(name), profile_id: Uuid.new(0, 0) }, State.Login), who)
+    rig.tick(50)
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login), who)
+    rig.send(packet(ServerboundSelectKnownPacks { packs: [] }, State.Configuration), who)
+    rig.tick(50)
+    while let _ = rig.clients[who].frame() {}
+    _ = plugin_logs(mut rig)
+    rig.send(packet(ServerboundFinishConfiguration {}, State.Configuration), who)
+    rig.tick(50)
+    return who
+}
+
+// What the client `name` was sent as it entered play, a number for each packet: its ID and the
+// plugin's count of them.
+fn enter_play(rig: mut Rig, name: str, host: str = "localhost") -> (usize, List<(u8, u8)>) {
+    let who = join_play(mut rig, name, host)
+    var got = List<(u8, u8)>()
+    var behind = true
+    while let frame = rig.clients[who].frame() {
+        if frame[0] == 0x70 {
+            yes(behind, "{name}: what's sent behind a packet comes before the next one")
+            got.push((frame[1], frame[2]))
+            behind = false
+        } else {
+            yes(frame[0] == 0x71 and not behind and frame[1] == got[got.len() - 1].1, "{name}: a packet went by the translator: {frame}")
+            behind = true
+        }
+    }
+    return (who, got)
+}
+
+fn count_calls(logs: List<String>) -> usize {
+    var calls: usize = 0
+    for line in logs { if line == "call" { calls += 1 } }
+    return calls
+}
+
+fn exercise_many_frames(dir: String) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("many_frames")] }
+    settings.budgets.tick_ms = 60
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("many_frames refused ({id}): {why(problem, Locale.En)}") }
+    }
+    var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, none, some(host))
+
+    let (plain, sent) = enter_play(mut rig, "Plain")
+    let calls = count_calls(plugin_logs(mut rig))
+    for i in 0..sent.len() { yes(usize(sent[i].1) == i + 1, "the packets are in order: {sent}") }
+    yes(sent.len() > 5 and i32(sent[0].0) == ClientboundLogin.id(State.Play), "a player joining is sent the login and more: {sent}")
+    yes(calls > 0 and calls * 3 <= sent.len(), "{sent.len()} packets took {calls} calls")
+    rig.close(plain)
+    rig.tick(50)
+
+    // One that didn't ask for more has a call for each, with the same packets.
+    let (single, one_by_one) = enter_play(mut rig, "Plain", "single")
+    yes(count_calls(plugin_logs(mut rig)) == sent.len() and one_by_one == sent, "without the flag {sent} came as {one_by_one}")
+    rig.close(single)
+    rig.tick(50)
+
+    // Each takes more than the part of a call's time that another packet is given in.
+    let (slow, late) = enter_play(mut rig, "Slow")
+    let more = count_calls(plugin_logs(mut rig))
+    yes(not rig.clients[slow].closed and late.len() == sent.len(), "a slow client gets all of its packets: {late}")
+    yes(more >= calls + 3, "four slow packets took {more} calls, and none {calls}")
+    rig.close(slow)
+    rig.tick(50)
+
+    // What came before it is there, and the reason is the only one after it, a packet like the rest.
+    let (kick, told) = enter_play(mut rig, "Kick")
+    yes(rig.clients[kick].closed, "the third packet's call disconnects its client")
+    yes(told == [sent[0], sent[1], (u8.wrap(ClientboundDisconnect.id(State.Play)), 4)], "told {told}")
+
+    let (fault, after) = enter_play(mut rig, "Fault")
+    yes(rig.clients[fault].closed and after.is_empty(), "a fault closes the connection, and nothing is sent after it: {after}")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var said = String()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { said = f.message.copy() }
+        }
+    }
+    yes(said.contains("the third packet, in play/minecraft:{names[usize(sent[2].0)]} to Fault, "), "a fault names the packet its call was at: {said}")
+    yes(connection_heap_count() == 0, "no connection heap is left")
+    rig.server.halt()
+    rig.settle()
+}
+
+// ---------------------------------------------------------------------------
+// 9. What waits for a translator comes in the order it does for one that gets each packet as it's sent
+// ---------------------------------------------------------------------------
+
+// Plugin 1 sends each play packet on as 0x70 with its ID and the state it's read with. As the client's
+// name says, it does more in its interception of the difficulty, which follows the login, or in its
+// answers. Plugin 2 intercepts the difficulty too.
+struct OrderTranslator {
+    flags: u32
+    name: String = String()
+    kept: u8 = 0
+    off: bool = false
+}
+
+fn subscription(n: u32) -> AbiHandle {
+    return AbiHandle.make(HANDLE_SUBSCRIPTION, n, 1)
+}
+
+impl OrderTranslator {
+    fn intercepted(self, plugin: u32, out: mut NetActions) {
+        if plugin == 2 {
+            if self.name == "Other" or self.name == "Alone" { out.frame_ops.push(FrameOp.Disconnect(nbt_text("no"))) }
+            return
+        }
+        if self.name == "Cancel" or self.name == "Emit" or self.name == "Send" {
+            _ = out.emit_frame(DIRECTION_CLIENTBOUND, 0x71, [])
+        }
+        if self.name == "Cancel" { _ = out.cancel() }
+        if self.name == "Send" { _ = out.send_packet(PROTOCOL_STATE_PLAY, u32.wrap(ClientboundSetHealth.id(State.Play)), [1u8]) }
+        if self.name == "Kick" { out.frame_ops.push(FrameOp.Disconnect(nbt_text("no"))) }
+        if self.name == "Kept" { out.state_write = some([1u8]) }
+    }
+}
+
+impl NetPlugins for OrderTranslator {
+    fn enabled(self, plugin: u32) -> bool {
+        return not (self.off and plugin == 1)
+    }
+
+    fn sync_conn(mut self, con: ConnHooks) {
+        self.kept = if con.plugin_state.contains(1) and not con.plugin_state[1].is_empty() { con.plugin_state[1][0] } else { 0u8 }
+    }
+
+    fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions {
+        _ = connection
+        var out = NetActions()
+        if kind == CALL_KIND_PACKET {
+            if target == subscription(0).raw {
+                var r = Reader.new(input.copy())
+                var p = ClientIntention.read(mut r)!
+                p.protocol_version = PROTOCOL_VERSION
+                _ = out.replace(body(p))
+                out.translate_claim = some((778, self.flags))
+            } else if target == subscription(3).raw {
+                _ = out.cancel()
+            } else {
+                self.intercepted(plugin, mut out)
+            }
+            return out
+        }
+        if kind != CALL_KIND_FRAME { return out }
+        let state = u32.wrap(target & 0xFFu64)
+        let dir = u32.wrap((target >> 8) & 0xFFu64)
+        let pid = i32.wrap(u32.wrap(target >> 16))
+        if state == PROTOCOL_STATE_LOGIN and dir == DIRECTION_SERVERBOUND and pid == 0 {
+            self.name = String.from_utf8(input[1..1 + usize(input[0])]) ?? String()
+        }
+        if state != PROTOCOL_STATE_PLAY or dir != DIRECTION_CLIENTBOUND { return out }
+        if self.name == "Fail" { return NetActions { failed: true } }
+        if self.name == "Off" { self.off = true }
+        if self.name == "Loop" and pid == ClientboundChangeDifficulty.id(State.Play) {
+            _ = out.send_packet(PROTOCOL_STATE_PLAY, u32.wrap(pid), input.copy())
+        }
+        if self.name == "Back" and pid == ClientboundSetHeldSlot.id(State.Play) {
+            _ = out.send_packet(PROTOCOL_STATE_PLAY, u32.wrap(ClientboundSetHealth.id(State.Play)), [1u8])
+        }
+        if self.name == "Later" and pid == ClientboundLogin.id(State.Play) {
+            out.settings.push(OutSetting { subscription: subscription(3).raw, all: false, on: true })
+        }
+        _ = out.replace_frame(0x70, [u8.wrap(u32.wrap(pid)), self.kept])
+        return out
+    }
+}
+
+// Whether the client `name` was closed as it entered play, and what it was sent: each packet's ID and
+// the state it was read with, and 0x71 for a frame an interception emitted.
+fn ordered(flags: u32, name: str) -> (bool, List<(u8, u8)>) {
+    let difficulty = u32.wrap(ClientboundChangeDifficulty.id(State.Play))
+    var h = NetHooks()
+    check("{h.intercept_handshake(1, subscription(0), PRIORITY_NORMAL)}", "{STATUS_OK}", "handshake hook")
+    // An interception of its own hands a translator what waits first, so `Later` is without.
+    for plugin in 1u32..=2 {
+        // `Alone` leaves only the other plugin's.
+        if name == "Later" or (name == "Alone" and plugin == 1) { continue }
+        check("{h.register_intercept(plugin, subscription(plugin), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, difficulty, PRIORITY_NORMAL)}", "{STATUS_OK}", "difficulty hook")
+    }
+    check("{h.register_intercept(1, subscription(3), PROTOCOL_STATE_PLAY, DIRECTION_CLIENTBOUND, u32.wrap(ClientboundEntityEvent.id(State.Play)), PRIORITY_NORMAL)}", "{STATUS_OK}", "event hook")
+    check("{h.registered.start_on(1, subscription(3), 0, false)}", "{STATUS_OK}", "the event hook starts off")
+    h.plugins = OrderTranslator { flags: flags }
+    h.freeze()
+    var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, some(h), none)
+    let who = join_play(mut rig, name, "localhost")
+    rig.tick(50)
+    if name == "Back" {
+        while rig.clients[who].frame() != none {}
+        rig.server.back_to_configuration_for_test(rig.clients[who].server_conn!)
+        rig.settle()
+    }
+    var got = List<(u8, u8)>()
+    while let frame = rig.clients[who].frame() {
+        if frame[0] == 0x71 { got.push((0x71, 0)) } else {
+            yes(frame[0] == 0x70, "{name}: a packet went by the translator: {frame}")
+            got.push((frame[1], frame[2]))
+        }
+    }
+    let closed = rig.clients[who].closed
+    rig.server.halt()
+    rig.settle()
+    return (closed, got)
+}
+
+fn waiting_frames_keep_their_order() {
+    let login = (u8.wrap(ClientboundLogin.id(State.Play)), 0u8)
+    let difficulty = (u8.wrap(ClientboundChangeDifficulty.id(State.Play)), 0u8)
+    let abilities = (u8.wrap(ClientboundPlayerAbilities.id(State.Play)), 0u8)
+    let health = (u8.wrap(ClientboundSetHealth.id(State.Play)), 0u8)
+    let reason = (u8.wrap(ClientboundDisconnect.id(State.Play)), 0u8)
+    let emitted = (0x71u8, 0u8)
+    // What the first packets are, and whether the client is closed after them.
+    let cases: List<(str, List<(u8, u8)>, bool)> = [
+        ("Plain", [login, difficulty, abilities], false),
+        ("Cancel", [login, emitted, abilities], false),
+        ("Emit", [login, difficulty, emitted, abilities], false),
+        ("Send", [login, difficulty, emitted, health, abilities], false),
+        ("Kick", [login, reason], true),
+        ("Other", [login, reason], true),
+        ("Alone", [login, reason], true),
+        ("Kept", [login, (difficulty.0, 1), (abilities.0, 1)], false),
+        ("Off", [login], true),
+        ("Fail", [], true),
+    ]
+    for (name, first, ends) in cases {
+        for flags in [0u32, TRANSLATE_FLAG_BATCH_FRAMES] {
+            let (closed, got) = ordered(flags, name)
+            yes(closed == ends and got.len() >= first.len() and got[0..first.len()] == first and (not ends or got.len() == first.len()), "{name} with flags {flags} was sent {got}, closed {closed}")
+        }
+        yes(ordered(0, name).1 == ordered(TRANSLATE_FLAG_BATCH_FRAMES, name).1, "{name}: the same packets either way")
+    }
+
+    // What an answer sends comes before the end of play.
+    let held = (u8.wrap(ClientboundSetHeldSlot.id(State.Play)), 0u8)
+    let back = (u8.wrap(ClientboundStartConfiguration.id(State.Play)), 0u8)
+    for flags in [0u32, TRANSLATE_FLAG_BATCH_FRAMES] {
+        let (_, got) = ordered(flags, "Back")
+        yes(got == [held, health, back], "back to configuration with flags {flags} was sent {got}")
+    }
+
+    // An interception turned on in the answer to a packet is on for the next one, but not for those
+    // already waiting.
+    let event = (u8.wrap(ClientboundEntityEvent.id(State.Play)), 0u8)
+    yes(not ordered(0, "Later").1.contains(event), "an interception turned on for the next packet")
+    yes(ordered(TRANSLATE_FLAG_BATCH_FRAMES, "Later").1.contains(event), "an interception turned on while packets wait")
+
+    // An answer that sends a packet of the same kind goes 16 rounds after the packet, and on with the
+    // next packet sent. Without the flag the packet itself isn't part of the rounds, and with it they
+    // begin with the packet the last ones left.
+    for (flags, each, before) in [(0u32, 16usize, 1usize), (TRANSLATE_FLAG_BATCH_FRAMES, 17, 0)] {
+        let (closed, got) = ordered(flags, "Loop")
+        let rounds = got.filter(|p| p == difficulty).len()
+        yes(not closed and rounds >= 17 and rounds % each == before, "flags {flags}: {rounds} rounds, closed {closed}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Many packets in a call without a connection's own heap, native and WebAssembly
+// ---------------------------------------------------------------------------
+
+// Sends each play packet on as 0x70, with its ID and the state it's read with, which a player's join
+// changes between two packets of its own. A client that comes to `fault` has the third one panic, and
+// one that comes to `left` can't go on after a hot restart.
+const PLAIN_FRAMES_SRC: str = #"
+module plain_frames
+
+import calcite.{AbiError, CALL_KIND_EVENT, CALL_KIND_FRAME, CALL_KIND_PACKET, Connection, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, EVENT_PLAYER_JOIN, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PRIORITY_NORMAL, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_PLAY, Player, RegionCtx, TRANSLATE_FLAG_BATCH_FRAMES, TRANSLATE_FLAG_RESUME}
+import calcite.kit.{from_bytes, input_of}
+import std.nbt.{Tag}
+
+const CURRENT: Connection = Connection { raw: 0x0900000000000000 }
+const MARK: u32 = MARK_ID
+
+fn load(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.packet_intercept(PROTOCOL_STATE_HANDSHAKE, DIRECTION_SERVERBOUND, 0, PRIORITY_NORMAL)
+    _ = try ctx.event_subscribe(EVENT_PLAYER_JOIN, PRIORITY_NORMAL)
+}
+
+fn claim(net: NetCtx, data: List<u8>) ! AbiError {
+    var hello: List<u8> = [0x8B, 0x06]
+    hello.extend(data[2..])
+    try net.packet_replace(hello)
+    try net.connection_state_write(CURRENT, [data[3], 0, 0])
+    try net.connection_translate(CURRENT, 778, if data[3] == b'l' { TRANSLATE_FLAG_BATCH_FRAMES } else { TRANSLATE_FLAG_BATCH_FRAMES | TRANSLATE_FLAG_RESUME })
+}
+
+fn joined(region: RegionCtx, data: List<u8>) ! AbiError {
+    let Tag.Compound(event) = try from_bytes(data) else return
+    let Tag.Long(player) = event["player"] else return
+    let conn = try region.player_connection(Player { raw: u64.wrap(player) })
+    try region.packet_send(conn, PROTOCOL_STATE_PLAY, MARK, [])
+    var kept = try region.connection_state_read(conn)
+    kept[1] = 1
+    try region.connection_state_write(conn, kept)
+    try region.packet_send(conn, PROTOCOL_STATE_PLAY, MARK, [])
+}
+
+fn frames(net: NetCtx, target: u64) ! AbiError {
+    if u32.wrap(target & 0xFFFF) != (PROTOCOL_STATE_PLAY | (DIRECTION_CLIENTBOUND << 8)) { return }
+    try net.log(LOG_LEVEL_INFO, String("call"))
+    var at = target
+    while at != 0 {
+        var kept = try net.connection_state_read(CURRENT)
+        if kept[0] == b'f' {
+            kept[2] += 1
+            if kept[2] == 3 { panic("the third packet") }
+            try net.connection_state_write(CURRENT, kept.copy())
+        }
+        try net.frame_replace(0x70, [u8.wrap(u32.wrap(at >> 16)), kept[1]])
+        at = try net.frame_next()
+    }
+}
+
+fn call(token: u64, kind: u32, target: u64) ! AbiError {
+    if kind == CALL_KIND_FRAME { try frames(NetCtx { token: token }, target) }
+    if kind == CALL_KIND_PACKET { try claim(NetCtx { token: token }, try input_of(token)) }
+    if kind == CALL_KIND_EVENT { try joined(RegionCtx { token: token }, try input_of(token)) }
+}
+
+@export_c("calcite_v1_on_load")
+fn on_load(token: u64) -> i32 {
+    return match load(GlobalCtx { token: token }) { ok => 0, err(e) => e.code }
+}
+
+@export_c("calcite_v1_on_unload")
+fn on_unload(token: u64) -> i32 {
+    return match (GlobalCtx { token: token }).log(LOG_LEVEL_INFO, String("unloaded")) { ok => 0, err(e) => e.code }
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(token: u64, kind: u32, target: u64, _input_len: u32) -> i32 {
+    return match call(token, kind, target) { ok => 0, err(e) => e.code }
+}
+"#
+
+fn plain_mark() -> u8 {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for i in 0..names.len() { if names[i] == "set_titles_animation" { return u8.wrap(i) } }
+    panic("no packet to mark with")
+}
+
+fn plain_frames_in_a_call() {
+    if test_calx() == none { return }
+    for wasm in [false, true] {
+        if wasm and not has_wasm_ld() { return }
+        let dir = temp_dir()!
+        yes(build_plugin(dir.copy(), "plain_frames", PLAIN_FRAMES_SRC.replace("MARK_ID", "{plain_mark()}"), "\"events\", \"raw_packets\"", wasm, "1.181"), "the plugin is built")
+        write_text(join(dir.copy(), "plugins/plain_frames.toml"), "id = \"plain_frames\"\nversion = \"1.0.0\"\napi_version = \"1.181\"\nprotocol = [779]\ncapabilities = [\"events\", \"raw_packets\"]\n")!
+        run_child("plugin_protocol_translate", if wasm { "CALCITE_PLAIN_FRAMES_WASM_DIR" } else { "CALCITE_PLAIN_FRAMES_DIR" }, dir)
+    }
+}
+
+fn exercise_plain_frames(dir: String, wasm: bool) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("plain_frames")] }
+    settings.budgets.tick_ms = 60
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("plain_frames refused ({id}): {why(problem, Locale.En)}") }
+    }
+    var rig = open_rig(LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }, none, some(host))
+
+    // What's sent before a state is written from another call is read with the one before.
+    let stay = join_play(mut rig, "Stay", "stay")
+    rig.tick(50)
+    let calls = count_calls(plugin_logs(mut rig))
+    var sent = List<(u8, u8)>()
+    while let frame = rig.clients[stay].frame() {
+        yes(frame.len() == 3 and frame[0] == 0x70, "a packet went by the translator: {frame}")
+        sent.push((frame[1], frame[2]))
+    }
+    let mark = plain_mark()
+    let written = sent.position(|p| p == (mark, 0)) ?? panic("no mark in {sent}, {plugin_logs(mut rig)}")
+    for i in 0..sent.len() { yes(sent[i].1 == (if i <= written { 0u8 } else { 1u8 }), "a state written after packet {written} is read from then on: {sent}") }
+    yes(written > 2 and sent[written + 1].0 == mark, "the marks are around it: {sent}")
+    yes(calls > 0 and calls * 3 <= sent.len(), "{sent.len()} packets took {calls} calls")
+
+    let fault = join_play(mut rig, "Fault", "fault")
+    yes(rig.clients[fault].closed and rig.clients[fault].frame() == none, "a fault closes the connection, and nothing is sent after it")
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var said = String()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { said = f.message.copy() }
+        }
+    }
+    yes(said.contains("in play/minecraft:{names[usize(sent[2].0)]} to Fault, "), "a fault names the packet its call was at: {said}")
+
+    // Stopping for a hot restart tells the client that stays of the one that can't, which still waits
+    // as the plugins stop.
+    _ = join_play(mut rig, "Left", "left")
+    _ = plugin_logs(mut rig)
+    rig.server.freeze_for_restart(rig.now)
+    let lines = plugin_logs(mut rig)
+    yes(count_calls(lines) > 0 and lines[lines.len() - 1] == "unloaded", "a call after the plugin's unload: {lines}")
+}
+
 // How many of the frames waiting for the first client are packets `id`.
 fn frames_of(rig: mut Rig, id: i32) -> i32 {
     var n = 0
@@ -2937,6 +3458,18 @@ fn frames_of(rig: mut Rig, id: i32) -> i32 {
 pub fn main() {
     if let dir = variable("CALCITE_PROTOCOL_TRANSLATE_DIR") {
         exercise_native_translator(dir)
+        return
+    }
+    if let dir = variable("CALCITE_MANY_FRAMES_DIR") {
+        exercise_many_frames(dir)
+        return
+    }
+    if let dir = variable("CALCITE_PLAIN_FRAMES_DIR") {
+        exercise_plain_frames(dir, false)
+        return
+    }
+    if let dir = variable("CALCITE_PLAIN_FRAMES_WASM_DIR") {
+        exercise_plain_frames(dir, true)
         return
     }
     fallback_remapping()
@@ -2953,5 +3486,8 @@ pub fn main() {
     tcp_own_login_ack_waits_until_max_login_ticks()
     tcp_own_login_disconnect_mid_wait()
     native_plugin_sdk_e2e()
+    waiting_frames_keep_their_order()
+    many_frames_in_a_call()
+    plain_frames_in_a_call()
     println("ok")
 }
