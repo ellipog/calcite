@@ -9313,6 +9313,63 @@ fn a_refused_save_while_held_needs_a_late_write_on_unload() {
 }
 
 @test
+fn chunk_waiters_keep_request_order() {
+    let net = Net.new()!
+    let pos = ChunkPos { x: -4, z: 3 }
+    let whole = SavedChunk { chunk: Shared(Chunk.new(BlockStates.new([1], [1], 1), 0, 1, 0)), sources: none, sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(ChunkRest.empty(1))) }
+    for count in [1, 4] {
+        for (drop, spawn, read_only) in [(true, false, false), (false, false, false), (false, true, false), (false, false, true)] {
+            let io = Receiver<Ask>()
+            var done = Receiver<Done>()
+            var out = GenOut { done: done.sender(), waker: net.waker()! }
+            var s = GenState { sched: none, to_tasks: none, to_io: io.sender(), workers: 1, began: unsafe { Instant.now() }, stage_nanos: [0, 0, 0, 0, 0, 0] }
+            if read_only {
+                let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+                var sched = Scheduler.new(structures, [])
+                sched.by_asking = true
+                sched.peeked(pos.x, pos.z, Saved.Full)
+                sched.want(pos.x, pos.z)
+                assert(sched.saved_full(pos.x, pos.z))
+                s.sched = some(sched)
+            }
+            s.spawn_wanted = spawn
+            var works = List<GenWork>()
+            for i in 0..count {
+                var lines = List<Entry>()
+                for _ in 0..i { lines.push(failed_load(pos)) }
+                let read = if i % 2 == 0 { ChunkRead.Stored(pending_read([u8.wrap(i)])) } else { ChunkRead.Absent }
+                works.push(GenWork { pos: pos, io: lines, read: read, made: [] })
+            }
+            s.asked.insert(pos.pack(), works)
+            if drop {
+                out.drop_chunk(mut s, pos)
+            } else {
+                out.finished(mut s, 0, pos.x, pos.z, whole.copy())
+            }
+            for i in 0..count {
+                match done.next()! {
+                    Done.Withdrawn(_, lines, _) => assert((drop or read_only) and lines.len() == usize.wrap(i)),
+                    Done.Chunk(_, lines, read, _, _) => {
+                        assert(not drop and not read_only and lines.len() == usize.wrap(i))
+                        if i % 2 == 0 {
+                            assert(read == ChunkRead.Stored(pending_read([u8.wrap(i)])))
+                        } else {
+                            assert(read == ChunkRead.Absent)
+                        }
+                    },
+                    _ => panic("unexpected reply"),
+                }
+            }
+            assert(done.next() == none and not s.asked.contains(pos.pack()))
+            if drop {
+                let last = if count == 1 { 0u8 } else { 2u8 }
+                assert(s.dropped_reads[pos.pack()] == ChunkRead.Stored(pending_read([last])))
+            }
+        }
+    }
+}
+
+@test
 fn finishing_leaves_the_full_save_in_charge() {
     let net = Net.new()!
     let pos = ChunkPos { x: -4, z: 3 }
@@ -9521,16 +9578,13 @@ impl GenState {
         return none
     }
 
-    // The generator must have read vanilla's archive, and the same
-    // archive must still be there when a tree needs it.
+    // Pack JSON is held in memory. Only the disk-backed vanilla archive needs
+    // checking here and on wake, independently of the stronghold searches.
     fn keep_trees(mut self) {
         if not self.tree_source_ok { return }
         let made = self.made.copy() else return
         let trees = made.value.trees() else return
-        // A stronghold search may have checked the same archive already.
-        // Leave any pending check for that search in place.
-        if not self.keep_rings { return }
-        if let path = self.check_ring_file {
+        if let path = trees.file {
             if not data_kept(path) { return }
         }
         self.trees = some(trees)
@@ -11367,8 +11421,9 @@ impl GenOut {
                 sched.finished_at(x, z)
             }
             var waiting = s.asked.remove(chunk_key(x, z)) ?? List<GenWork>()
-            while not waiting.is_empty() {
-                self.withdraw(mut s, waiting.remove(0))
+            if waiting.len() > 1 { waiting.reverse() }
+            while let w = waiting.pop() {
+                self.withdraw(mut s, w)
             }
             if spawn_tries(s, x, z) {
                 self.check_spawn(mut s, saved.chunk.value)
@@ -11417,14 +11472,15 @@ impl GenOut {
             }
             return
         }
+        // Hand reads back in request order, leaving the last one to take the saved chunk.
+        if works.len() > 1 { works.reverse() }
         if spawn_here or s.spawn_wanted or s.spawn != none {
             // One the spawn's search tried that nothing asked for is saved, as one let go is, so
             // it's on the disk, full, for a scheduler started again to find (CAL-114).
             if works.is_empty() and epoch == s.epoch {
                 save_finished(mut s, x, z, saved)
             }
-            while not works.is_empty() {
-                let w = works.remove(0)
+            while let w = works.pop() {
                 let hand = if let ChunkRead.Stored(_) = w.read {
                     if let ctx = s.context {
                         with_read_light(w.pos, saved.copy(), w.read.copy(), ctx.value)
@@ -11446,7 +11502,7 @@ impl GenOut {
             return
         }
         while works.len() > 1 {
-            let w = works.remove(0)
+            let w = works.pop()!
             let hand = if let ChunkRead.Stored(_) = w.read {
                 if let ctx = s.context {
                     with_read_light(w.pos, saved.copy(), w.read.copy(), ctx.value)
@@ -11621,8 +11677,8 @@ impl GenOut {
             return
         }
         var read: ChunkRead? = none
-        while not works.is_empty() {
-            let w = works.remove(0)
+        if works.len() > 1 { works.reverse() }
+        while let w = works.pop() {
             if let ChunkRead.Stored(_) = w.read {
                 read = some(w.read.copy())
             }

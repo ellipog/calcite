@@ -36,7 +36,7 @@ module plugin.isolation
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, FRAME_DIRECTION_CLIENTBOUND, FRAME_DIRECTION_CLOSED, STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.data_folder.{TICK_WAIT_NS}
 import plugin.capabilities.{Budgets}
-import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, disarm_native_deadline, reserved_only, take_effects}
+import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, disarm_native_deadline, frame_now, reserved_only, take_effects}
 import plugin.thread_clock.{call_begins_ns, call_clock_ns, call_time_since, leave_out_waits, leave_out_waits_at, thread_can_run, thread_waited_ns}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
@@ -193,6 +193,11 @@ pub fn hold_start_ns(hang_seconds: i32) -> u64 {
 /// `TICK_WAIT_NS` on such a server.
 pub fn tick_wait_ns(hang_seconds: i32) -> u64 {
     return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { TICK_WAIT_NS } else { u64.wrap(hang_seconds) * (TICK_WAIT_NS / u64.wrap(HANG_ROOM)) }
+}
+
+/// What `on_load` may take with `budgets`, in milliseconds.
+pub fn load_budget_ms(budgets: Budgets) -> i32 {
+    return if budgets.load_ms > 0 { budgets.load_ms.min(LOAD_BUDGET_MS) } else { LOAD_BUDGET_MS }
 }
 
 /// Which budget a call runs on.
@@ -1583,6 +1588,13 @@ impl Guard {
         self.set_call_stall(old.call_clock.stall_ns)
     }
 
+    /// Goes on counting from the faults `old` had, for a plugin started again after one: it's disabled
+    /// in the end where that doesn't help.
+    pub fn keep_faults(mut self, old: Guard) {
+        self.window = old.window.copy()
+        self.faults = old.faults
+    }
+
     pub fn end_call(self) {
         self.call_clock.end()
     }
@@ -2105,7 +2117,7 @@ impl Guard {
                 if left <= 0 { 0 } else { (left + 999999) / 1000000 }
             },
             Budget.Worldgen => i64(self.budgets.worldgen_ms),
-            Budget.Load => i64(LOAD_BUDGET_MS),
+            Budget.Load => i64(load_budget_ms(self.budgets)),
             Budget.Live => if self.live_spent { 0 } else { i64(self.live_ms()) },
             Budget.Service => i64(self.budgets.tick_ms),
             Budget.Client => {
@@ -2518,6 +2530,7 @@ impl Guard {
         self.in_own_heap = ran_frame and not live_call and not self.foreign
         let settle_start = if trace { unsafe { cx_clock_ns() } } else { 0u64 }
         let excluded_cpu = clock_ns(cpu_clock).saturating_sub(cpu_before)
+        self.at_frame(state)
         let settled = self.judge(handler, budget, status_faults, ms, returned, stop, ns, some(start), stopped_at, late_fuel: late_fuel, excluded_cpu: excluded_cpu, cutoff: cutoff)
         let good = settled.fault == none and (settled.status ?? STATUS_BUDGET_EXCEEDED) >= 0
         var rejected = false
@@ -2561,6 +2574,17 @@ impl Guard {
             }
         }
         return out
+    }
+
+    /// Has a fault name the packet a translator's call in the state at `state` was at, which may be some
+    /// past the one it began with.
+    pub fn at_frame(mut self, state: u64) {
+        if let about = mut self.about {
+            if let (target, len) = frame_now(state) {
+                about.target = target
+                about.len = len
+            }
+        }
     }
 
     /// Counts a service call that ran `ns` nanoseconds and stopped on the cap its caller's

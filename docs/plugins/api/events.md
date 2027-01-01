@@ -1985,3 +1985,131 @@ The outcome of a staged drop. Requires `world_write`. Only the requesting plugin
 | `emitted` | `i32` | no | How many appeared in the world after any edits. Zero on refusal. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The new item entity, only on success. Optional. |
 | `reason` | `str` | no | `dropped` on success, `denied` for a refused drop or `changed` if its preconditions no longer hold. |
+
+## player_bed_enter
+
+A player is about to fall asleep in a bed, after every check has passed. Their spawn point is already set. Cancelling leaves them awake and tells them nothing.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 124 | 1.180 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The bed's world. |
+| `pos` | `block_pos` | no | The head of the bed. |
+
+## player_bed_leave
+
+A player has got out of bed in the morning, with the button, or because of a hit or a teleport. If they leave the server asleep, only `player_quit` fires. If a plugin's live call wakes them, nothing fires.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 125 | 1.180 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The bed's world. |
+| `pos` | `block_pos` | no | The head of the bed. A straw bed is gone by now. |
+
+## player_game_mode_change
+
+A player's game mode is about to change to another one. Cancelling keeps the one they have. A change a handler of this event makes doesn't fire it again.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 126 | 1.180 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `old` | [`enum:GameMode`](types.md#gamemode) | no | The mode they're in. |
+| `new` | [`enum:GameMode`](types.md#gamemode) | no | The mode they'd be in. |
+| `cause` | [`enum:GameModeCause`](types.md#gamemodecause) | no | Why it changes. Later versions may add more. |
+
+## player_sign_change
+
+A player is done writing on a sign they may edit. Cancelling leaves the sign as it was, and they have to open it again to write.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 127 | 1.180 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The sign's world. |
+| `pos` | `block_pos` | no | The sign's block position. |
+| `front` | `bool` | no | True for the front of the sign, false for the back. |
+| `lines` | `list:str` | yes | The four lines as plain text, before the text filter. A list set here must have four, each at most 384 UTF-16 units without control characters or `§`. A changed line isn't filtered. |
+
+## player_book_edit
+
+A player saves or signs a book and quill they hold. Cancelling leaves the book as it was and shows them that. What a handler does to their inventory happens after the book is saved.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 128 | 1.180 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `slot` | `i32` | no | The inventory slot the book is in, 0 to 8 or 40 for the off hand. |
+| `pages` | `list:str` | yes | The pages as plain text, before the text filter. At most 100, each at most 1024 UTF-16 units. A changed page isn't filtered. |
+| `title` | `str` | yes | The title, only when they sign it. It can be changed to another of 1 to 32 UTF-16 units, but not added or left out. Optional. |
+
+## player_custom_click
+
+A player's client sent a custom click action, from a `custom` click event in a text or a dialog button. A client can send any ID and payload at any time, so check both. Buttons of a `dialog` from `virtual_create` don't fire it, as its own handler gets the answer.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 129 | 1.180 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `action` | `str` | no | The action's ID, such as `shop:buy`. |
+| `payload` | `nbt` | no | What came with it. It can be any NBT tag, not only a compound. Optional. |
+
+## player_trade
+
+A player is about to take a trade from a villager or wandering trader. It fires once per trade, before anything is paid, and only if the trade would go through. A shift-click or Ctrl+Q makes one trade at a time. Cancelling one stops the click, and the trades before it stay. No field can be changed. The trade is also dropped if a handler changes the merchant's offers or the player's inventory, cursor, selected hotbar slot, menu, world, game mode or position. Killing the player or removing the merchant waits until the whole click is done, so cancel as well.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The villager or wandering trader. |
+| `offer` | `i32` | no | The offer's place in the merchant's list, starting at zero. |
+| `cost` | `item` | no | What this trade takes of the first item it asks for, with any discount. |
+| `second_cost` | `item` | no | What it takes of the second item, if it asks for one. Optional. |
+| `result` | `item` | no | What the trade gives. |
+| `batch` | `i32` | no | The trade's number in this click, starting at one. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
+| `button` | `i32` | no | The mouse button or hotbar key. |
+
+## player_station_take
+
+A player is about to take the result of a stonecutter, loom or cartography table. It fires once per take, before any input is used up, and only if the take would go through. A shift-click, Ctrl+Q or double-click takes one result at a time. Cancelling one stops the click, and the takes before it stay. No field can be changed. The take is also dropped if a handler changes what's selected in the menu or the player's inventory, cursor, selected hotbar slot, menu, world, game mode or position. Killing the player or removing the block waits until the whole click is done, so cancel as well. Menus from `inventory_open_virtual` don't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The block, in the player's world. Left out for a menu opened without one. Optional. |
+| `station` | [`enum:Station`](types.md#station) | no | Which block it is. Later versions may add more. |
+| `recipe` | `str` | no | The recipe's ID, only for a stonecutter. Optional. |
+| `inputs` | `nbt` | no | The whole input stacks before this take, keyed by slot. A stonecutter has only `0`. A loom has the banner in `0`, the dye in `1` and any pattern item in `2`. A cartography table has the map in `0` and what's added to it in `1`. Empty slots are omitted. |
+| `result` | `item` | no | The result as the menu shows it. A map that is scaled or locked gets its new ID after the event. |
+| `batch` | `i32` | no | The take's number in this click, starting at one. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
+| `button` | `i32` | no | The mouse button or hotbar key. |

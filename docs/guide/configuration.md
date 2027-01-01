@@ -276,7 +276,7 @@ A plugin forced to WASM keeps its capabilities: under `require-trusted-plugins=t
 - `usize` and `isize` are 32 bits, not 64.
 - `plugin-heap-mb` caps the memory of each of its instances rather than what one call holds, and that memory lasts between calls and never shrinks. Its calls share one instance, and a terrain plugin has up to 16 more for its worldgen stages.
 - A call over its time budget is stopped where it is, about 1 ms past it (16 ms on Windows). A native call is stopped only when its fuel runs out, where it was built with fuel, and one that returns late counts as a fault.
-- After a panic, a trap or a call stopped over its budget, the plugin's next call runs in a new instance, so whatever it kept in its own memory is gone. What the server keeps for it, such as its data and its tasks, stays. A plugin that asks for `hold_tick` gets no new instance: its later calls fault until it's reloaded or disabled.
+- After a panic, a trap or a call stopped over its budget, the plugin's next call runs in a new instance, so whatever it kept in its own memory is gone. What the server keeps for it, such as its data and its tasks, stays. A plugin that asks for `hold_tick`, as those converted from Java do, is started again from the beginning as the tick ends and loses what it hadn't saved.
 
 A replay runs the plugins in `plugins/` with the current `calcite.properties`, whatever the recording ran. Replaying a recording with a different `wasm-plugins` matches only where both builds behave the same.
 
@@ -306,7 +306,7 @@ Opening a prebuilt native library can run code before Calcite can inspect it. Na
 
 For development, add only IDs whose source you trust to `trusted-source-plugins` (comma-separated). This permits `--safe-only` builds without granting extra host capabilities or allowing prebuilt libraries. It is not a sandbox: even a helper module can write files or stop the server. Source using `unsafe`, `extern`, C (`[c]`) or extra dependencies requires `trusted-plugins` instead.
 
-Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
+Neither `--dev` nor `compile-source-plugins` grants trust. Calcite checks trust for folders, bundled source and cached builds, and verifies cached libraries against the build record. Keep `plugins/` and `cache/plugins/` under server control. `cache/plugins/compiled/` holds the compiled code of WebAssembly plugins, so that a start doesn't compile them again. It takes up to three times the size of their `.wasm` files, and you can delete it while the server is stopped. A plugin that crashes the server stays quarantined until `quarantine release <id>`.
 
 [Cameras and borders](../plugins/virtual-objects.md#camera-and-border) are per player. [Sounds and particles](../plugins/worlds-and-blocks.md) can target one player or nearby players.
 

@@ -442,6 +442,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `notify_accepted` | 4 | `own_login` が必要です。重複接続の待機を含むすべての検査の後に `accepted` 通知を一度受け取ります。拒否時は通知されません。 |
 | `legacy_login` | 8 | 1.8 から 26.3 までの正式版クライアントを、Calcite が各プロトコルの鍵交換で認証します。`own_login` とは併用できません。 |
 | `resume` | 16 | ホットリスタートの後、プラグインが play の途中から接続を引き継げるため、プレイヤーは接続したままになります。新しいプロセスはクライアントのハンドシェイクをもう一度プラグインに渡します。このフラグで接続を取得したプラグインには、まずクライアントのボスバーとプレイヤーリストを消す `play` のクライアント向けフレームが届き、続いて `start_configuration`、そして新しいプレイヤーと同じように設定と `login` が届きます。同じ ID のプラグインが旧プロセスで最後に保存した内容は `connection_state_read` で読み取れます。このフラグがない場合、プレイヤーは入り直す必要があります。 |
+| `batch_frames` | 32 | Calcite がクライアントへ送る play パケットを、まとめてプラグインに渡します。渡されるのは tick の終わりか、クライアントからのパケットのように後に続くべきものがあればその前です。1 回の `frame` 呼び出しで、`frame_next` を使って多くのパケットに答えられます。このフラグがなければ、パケットは送られるたびに 1 回ずつの呼び出しで届きます。このフラグを使うと、答え以外に呼び出しが行うことは遅れて有効になります。`registry_remap` と `packet_intercept_for` はすでに待っているパケットには効かず、`packet_send` で送るものはそれらの後に続き、`connection_state_write` で保存した内容をほかの呼び出しが読めるのは、それらが渡された後です。古いサーバーはこのフラグに `bad_argument` を返すため、先に `abi_version` を確認してください。 |
 
 ### EventFlag
 
@@ -571,6 +572,28 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `portal` | 2 | ポータルを通る移動。 |
 | `ender_pearl` | 3 | エンダーパールの着地。 |
 | `chorus_fruit` | 4 | コーラスフルーツを食べる。 |
+
+### GameModeCause
+
+プレイヤーのゲームモードが変わろうとしている理由。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `command` | 0 | `/gamemode` などのコマンド。 |
+| `client` | 1 | プレイヤー自身のゲームモード切り替え画面。 |
+| `plugin` | 2 | プラグインの `player_set_game_mode`。 |
+| `forced` | 3 | サーバーが全員をデフォルトのゲームモードにする場合。 |
+| `death` | 4 | ハードコアのワールドでスペクテイターとしてリスポーンする場合。 |
+
+### Station
+
+`player_station_take` でプレイヤーが完成品を取り出すブロック。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `stonecutter` | 0 | 石切台。 |
+| `loom` | 1 | 機織り機。 |
+| `cartography_table` | 2 | 製図台。 |
 
 ### Adoption
 

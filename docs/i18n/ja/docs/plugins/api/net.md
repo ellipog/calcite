@@ -662,13 +662,27 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 結果: [`enum:NetPayloadKind`](types.md#netpayloadkind). この呼び出しの入力の種類。
 
+## frame_next
+
+同じ `frame` 呼び出しの中で、トランスレーターを待っている次のパケットへ進みます。Calcite は `batch_frames` で取得されたクライアントへ送るプレイパケットをためておき、遅くともティックの終わりにまとめて渡すため、1 回の呼び出しで多くのパケットに答えられます。前のパケットに対して行ったことは、そのままそのパケットへの答えになります。以後の `packet_read`、`packet_replace`、`packet_cancel`、`frame_replace`、`frame_emit` は次のパケットに対するもので、変更上限の 8 MiB も改めて全部使えます。この呼び出しで取れるものがなければ 0 を返します。まだ待っているものは別の呼び出しで届きます。ステータスはパケット本体の長さです。SDK の `connection_frames` は自動でこれを呼びます。serverbound または clientbound の `frame` 呼び出しの外では `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+結果: `u64`. パケットのターゲット。`frame` 呼び出しのものと同じ形式で、なければ 0。
+
 ## connection_loads_pack
 
 変換されたクライアントがリソースパックの読み込みを始めたこと、`on` がオフの場合は再び応答するようになったことを伝えます。このプラグインが提示するものでも、別のプラグインが `packet_send` で提示するものでも、Calcite 自身が提示しないすべてのパックが対象です。1.12.2 までのゲームはパックを読み込む間止まり、何も読まず keep-alive にも応答しないため、遅いコンピューターではそのせいで切断されてしまいます。オンにすると、クライアントは呼び出しの時点から `calcite.properties` の `resource-pack-load-seconds`（既定では 120）秒の間、何も応答しなくてもかまいません。クライアントがパックを受け入れると言ったときと、ダウンロードが終わったと言ったときにオンにしてください。古いゲームが読み込みを始めるのは後者のときです。前回からクライアントの送信を何も読んでいない場合、再びオンにしても何も起こりません。クライアントが再び応答したらすぐにオフにしてください。そうしないと、その後いなくなったクライアントが時間切れまで席を占めます。オフにすると、読み込み中のすべてのパックの時間が終わります。Calcite が 1.12.2 までのゲームに提示するパックについては、クライアントの応答を Calcite が自分で読みます。`PRIORITY_OBSERVE` の場合、またはこのプラグインが `connection_translate` で接続を取得していない場合は `denied`、設定とプレイ以外の状態、および `closed`、`accepted`、認証プロバイダーの呼び出しでは `wrong_phase`、別の接続では `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 613 | 1.182 | net | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
+| 614 | 1.183 | net | `raw_packets` | `raw_packets` | プロトコルバージョンに依存 |
 
 ```c
 int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);

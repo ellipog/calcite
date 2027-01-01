@@ -1985,3 +1985,131 @@ Das Ergebnis des vorgemerkten Wurfs. Erfordert `world_write`. Nur die anfragende
 | `emitted` | `i32` | nein | Anzahl der Gegenstände, die nach allen Änderungen in der Welt erschienen sind. Null bei Ablehnung. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die neue Gegenstandsentität, nur bei Erfolg. Optional. |
 | `reason` | `str` | nein | `dropped` bei Erfolg, `denied` bei Ablehnung oder `changed`, wenn die Voraussetzungen nicht mehr erfüllt sind. |
+
+## player_bed_enter
+
+Ein Spieler schläft gleich in einem Bett ein, alle Prüfungen sind bestanden. Sein Spawnpunkt ist bereits gesetzt. Bei einem Abbruch bleibt er wach und erhält keine Meldung.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 124 | 1.180 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Betts. |
+| `pos` | `block_pos` | nein | Das Kopfende des Betts. |
+
+## player_bed_leave
+
+Ein Spieler ist aus dem Bett aufgestanden, am Morgen, über die Schaltfläche, durch einen Treffer oder eine Teleportation. Verlässt er den Server im Schlaf, wird nur `player_quit` ausgelöst. Weckt ihn der Live-Aufruf eines Plugins, wird nichts ausgelöst.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 125 | 1.180 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Betts. |
+| `pos` | `block_pos` | nein | Das Kopfende des Betts. Ein Strohbett ist dann schon verschwunden. |
+
+## player_game_mode_change
+
+Der Spielmodus eines Spielers wechselt gleich zu einem anderen. Bei einem Abbruch behält er den bisherigen. Eine Änderung durch einen Handler dieses Ereignisses löst es nicht erneut aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 126 | 1.180 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `old` | [`enum:GameMode`](types.md#gamemode) | nein | Der bisherige Modus. |
+| `new` | [`enum:GameMode`](types.md#gamemode) | nein | Der neue Modus. |
+| `cause` | [`enum:GameModeCause`](types.md#gamemodecause) | nein | Der Grund für die Änderung. Spätere Versionen können weitere ergänzen. |
+
+## player_sign_change
+
+Ein Spieler hat ein Schild fertig beschriftet, das er bearbeiten darf. Bei einem Abbruch bleibt das Schild, wie es war, und er muss es zum Schreiben erneut öffnen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 127 | 1.180 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Schilds. |
+| `pos` | `block_pos` | nein | Die Blockposition des Schilds. |
+| `front` | `bool` | nein | Wahr für die Vorderseite des Schilds, falsch für die Rückseite. |
+| `lines` | `list:str` | ja | Die vier Zeilen als reiner Text, vor dem Textfilter. Eine hier gesetzte Liste muss vier Zeilen haben, jede mit höchstens 384 UTF-16-Einheiten und ohne Steuerzeichen oder `§`. Eine geänderte Zeile wird nicht gefiltert. |
+
+## player_book_edit
+
+Ein Spieler speichert oder signiert ein Buch mit Feder, das er hält. Bei einem Abbruch bleibt das Buch, wie es war, und das sieht er auch. Was ein Handler am Inventar ändert, geschieht nach dem Speichern des Buchs.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 128 | 1.180 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `slot` | `i32` | nein | Der Inventarslot des Buchs, 0 bis 8 oder 40 für die Nebenhand. |
+| `pages` | `list:str` | ja | Die Seiten als reiner Text, vor dem Textfilter. Höchstens 100, jede mit höchstens 1024 UTF-16-Einheiten. Eine geänderte Seite wird nicht gefiltert. |
+| `title` | `str` | ja | Der Titel, nur beim Signieren. Er lässt sich durch einen anderen mit 1 bis 32 UTF-16-Einheiten ersetzen, aber nicht hinzufügen oder weglassen. Optional. |
+
+## player_custom_click
+
+Der Client eines Spielers hat eine benutzerdefinierte Klickaktion gesendet, aus einem `custom`-Klickereignis in einem Text oder einer Dialogschaltfläche. Ein Client kann jederzeit jede ID und jeden Inhalt senden, prüfe daher beides. Schaltflächen eines `dialog` aus `virtual_create` lösen es nicht aus, denn die Antwort geht an dessen eigenen Handler.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 129 | 1.180 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `action` | `str` | nein | Die ID der Aktion, etwa `shop:buy`. |
+| `payload` | `nbt` | nein | Was mitgesendet wurde. Es kann jedes NBT-Tag sein, nicht nur ein Compound. Optional. |
+
+## player_trade
+
+Ein Spieler schließt gleich einen Handel mit einem Dorfbewohner oder fahrenden Händler ab. Das Ereignis wird einmal pro Handel ausgelöst, bevor etwas bezahlt ist, und nur, wenn der Handel zustande käme. Umschalt-Klick und Strg+Q handeln einzeln nacheinander. Ein Abbruch beendet den Klick, die Handel davor bleiben bestehen. Kein Feld lässt sich ändern. Der Handel entfällt auch, wenn ein Handler die Angebote des Händlers oder Inventar, Mauszeiger, gewählten Schnellzugriffsslot, Menü, Welt, Spielmodus oder Position des Spielers ändert. Wird der Spieler getötet oder der Händler entfernt, geschieht das erst nach dem ganzen Klick. Brich das Ereignis dann ebenfalls ab.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Dorfbewohner oder fahrende Händler. |
+| `offer` | `i32` | nein | Die Stelle des Angebots in der Liste des Händlers, beginnend bei null. |
+| `cost` | `item` | nein | Was dieser Handel vom ersten verlangten Gegenstand nimmt, Rabatte eingerechnet. |
+| `second_cost` | `item` | nein | Was er vom zweiten Gegenstand nimmt, falls einer verlangt wird. Optional. |
+| `result` | `item` | nein | Was der Handel gibt. |
+| `batch` | `i32` | nein | Nummer des Handels bei diesem Klick, beginnend bei eins. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die Aktion des Klicks. |
+| `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
+
+## player_station_take
+
+Ein Spieler entnimmt gleich das Ergebnis einer Steinsäge, eines Webstuhls oder eines Kartentischs. Das Ereignis wird einmal pro Entnahme ausgelöst, bevor etwas verbraucht ist, und nur, wenn die Entnahme zustande käme. Umschalt-Klick, Strg+Q und Doppelklick entnehmen die Ergebnisse einzeln nacheinander. Ein Abbruch beendet den Klick, die Entnahmen davor bleiben bestehen. Kein Feld lässt sich ändern. Die Entnahme entfällt auch, wenn ein Handler die Auswahl im Menü oder Inventar, Mauszeiger, gewählten Schnellzugriffsslot, Menü, Welt, Spielmodus oder Position des Spielers ändert. Wird der Spieler getötet oder der Block entfernt, geschieht das erst nach dem ganzen Klick. Brich das Ereignis dann ebenfalls ab. Menüs aus `inventory_open_virtual` lösen es nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Block in der Welt des Spielers. Entfällt bei einem Menü, das ohne Block geöffnet wurde. Optional. |
+| `station` | [`enum:Station`](types.md#station) | nein | Welcher Block es ist. Spätere Versionen können weitere hinzufügen. |
+| `recipe` | `str` | nein | Die ID des Rezepts, nur bei einer Steinsäge. Optional. |
+| `inputs` | `nbt` | nein | Die ganzen Eingabestapel vor dieser Entnahme, mit dem Slot als Schlüssel. Eine Steinsäge hat nur `0`. Ein Webstuhl hat das Banner in `0`, den Farbstoff in `1` und eine etwaige Bannervorlage in `2`. Ein Kartentisch hat die Karte in `0` und das Hinzugefügte in `1`. Leere Slots entfallen. |
+| `result` | `item` | nein | Das Ergebnis, wie das Menü es zeigt. Eine vergrößerte oder gesperrte Karte bekommt ihre neue ID erst nach dem Ereignis. |
+| `batch` | `i32` | nein | Nummer der Entnahme bei diesem Klick, beginnend bei eins. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die Aktion des Klicks. |
+| `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |

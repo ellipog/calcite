@@ -8,6 +8,7 @@
 module plugin.wasm_capi
 
 import plugin.capabilities.{WASM_STACK}
+import plugin.kept_code.{LibraryStamp}
 import std.c.{CLibrary}
 import std.env.{os}
 import std.text.utf8
@@ -128,6 +129,9 @@ pub struct Api {
     engine_increment_epoch: extern "C" fn(*u8)
     module_new: extern "C" fn(*u8, *const u8, usize, *u8) -> *u8
     module_delete: extern "C" fn(*u8)
+    module_clone: extern "C" fn(*u8) -> *u8
+    module_serialize: extern "C" fn(*u8, *u8) -> *u8
+    module_deserialize: extern "C" fn(*u8, *const u8, usize, *u8) -> *u8
     module_imports: extern "C" fn(*u8, *u8)
     importtype_vec_delete: extern "C" fn(*u8)
     importtype_module: extern "C" fn(*u8) -> *u8
@@ -187,6 +191,8 @@ pub struct Wasmtime {
     pub api: Api
     /// Where it was opened from.
     pub path: String
+    /// Which file that was then, or none where it can't be told.
+    pub stamp: LibraryStamp?
 }
 
 /// For the upgrade probe process. Neither a store nor an instance is created.
@@ -227,6 +233,7 @@ impl Wasmtime {
     /// says why it can't. Opening a library runs its code, so it's `unsafe`.
     pub unsafe fn open(path: String) -> Wasmtime ! String {
         unsafe {
+            let stamp = LibraryStamp.of(path.copy())
             let lib = try CLibrary.open(path.copy())
             let api = Api {
                 config_new: (try find(lib, "wasm_config_new", path.copy())).p.to_fn<extern "C" fn() -> *u8>(),
@@ -250,6 +257,9 @@ impl Wasmtime {
                 engine_increment_epoch: (try find(lib, "wasmtime_engine_increment_epoch", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
                 module_new: (try find(lib, "wasmtime_module_new", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8, usize, *u8) -> *u8>(),
                 module_delete: (try find(lib, "wasmtime_module_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
+                module_clone: (try find(lib, "wasmtime_module_clone", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
+                module_serialize: (try find(lib, "wasmtime_module_serialize", path.copy())).p.to_fn<extern "C" fn(*u8, *u8) -> *u8>(),
+                module_deserialize: (try find(lib, "wasmtime_module_deserialize", path.copy())).p.to_fn<extern "C" fn(*u8, *const u8, usize, *u8) -> *u8>(),
                 module_imports: (try find(lib, "wasmtime_module_imports", path.copy())).p.to_fn<extern "C" fn(*u8, *u8)>(),
                 importtype_vec_delete: (try find(lib, "wasm_importtype_vec_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
                 importtype_module: (try find(lib, "wasm_importtype_module", path.copy())).p.to_fn<extern "C" fn(*u8) -> *u8>(),
@@ -297,7 +307,7 @@ impl Wasmtime {
                 error_delete: (try find(lib, "wasmtime_error_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
                 byte_vec_delete: (try find(lib, "wasm_byte_vec_delete", path.copy())).p.to_fn<extern "C" fn(*u8)>(),
             }
-            return Wasmtime { lib: lib, api: api, path: path.copy() }
+            return Wasmtime { lib: lib, api: api, path: path.copy(), stamp: stamp }
         }
     }
 }
@@ -471,6 +481,39 @@ impl Api {
             }
             return Raw { p: slot.as_mut_ptr().cast<*u8>().read() }
         }
+    }
+
+    /// The code of `module_ptr` as bytes, which `deserialize` makes the module of again, or Wasmtime's words.
+    pub unsafe fn serialize(self, module_ptr: Raw) -> List<u8> ! String {
+        var vec = words(2)
+        unsafe {
+            let e = Raw { p: (self.module_serialize)(module_ptr.p, vec.as_mut_ptr().cast<u8>()) }
+            if not e.is_null() {
+                fail self.take_error(e)
+            }
+            let out = copy_out(vec.as_mut_ptr().cast<*u8>().add(1).read(), usize.wrap(vec[0]))
+            (self.byte_vec_delete)(vec.as_mut_ptr().cast<u8>())
+            return out
+        }
+    }
+
+    /// The module `serialize` made `bytes` of, or Wasmtime's words where another version of it did, an engine
+    /// set up another way or a processor with something this one lacks. Wasmtime runs what's in there as it is,
+    /// so `bytes` have to be just what `serialize` gave.
+    pub unsafe fn deserialize(self, engine: Raw, bytes: List<u8>) -> Raw ! String {
+        var slot = words(1)
+        unsafe {
+            let e = Raw { p: (self.module_deserialize)(engine.p, bytes.as_ptr(), bytes.len(), slot.as_mut_ptr().cast<u8>()) }
+            if not e.is_null() {
+                fail self.take_error(e)
+            }
+            return Raw { p: slot.as_mut_ptr().cast<*u8>().read() }
+        }
+    }
+
+    /// Another hold on `module_ptr`'s code, which takes a `delete_module` of its own.
+    pub unsafe fn clone_module(self, module_ptr: Raw) -> Raw {
+        return unsafe { Raw { p: (self.module_clone)(module_ptr.p) } }
     }
 
     /// Deletes `module`. Instances made from it keep what they need of it.

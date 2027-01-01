@@ -276,7 +276,7 @@ Um plugin forçado a WASM mantém suas capacidades: com `require-trusted-plugins
 - `usize` e `isize` têm 32 bits, não 64.
 - `plugin-heap-mb` limita a memória de cada uma das instâncias dele, e não o que uma única chamada ocupa, e essa memória dura entre chamadas e nunca diminui. As chamadas dele compartilham uma instância, e um plugin de terreno tem até 16 a mais para as etapas de geração do mundo.
 - Uma chamada que passa do orçamento de tempo é interrompida onde estiver, cerca de 1 ms depois (16 ms no Windows). Uma chamada nativa só é interrompida quando o combustível acaba, se foi compilada com ele, e uma que termina atrasada conta como falha.
-- Depois de um pânico, uma trap ou uma chamada interrompida por passar do orçamento, a próxima chamada do plugin roda numa instância nova, então o que ele guardava na própria memória se perde. O que o servidor guarda para ele, como os dados e as tarefas, permanece. Um plugin que pede `hold_tick` não recebe uma instância nova: as próximas chamadas dele falham até ele ser recarregado ou desativado.
+- Depois de um pânico, uma trap ou uma chamada interrompida por passar do orçamento, a próxima chamada do plugin roda numa instância nova, então o que ele guardava na própria memória se perde. O que o servidor guarda para ele, como os dados e as tarefas, permanece. Um plugin que pede `hold_tick`, como os convertidos de Java, é iniciado de novo desde o começo no fim do tick e perde o que não tinha salvado.
 
 Um replay roda os plugins de `plugins/` com o `calcite.properties` atual, seja qual for o que a gravação rodou. Fazer o replay de uma gravação com outro `wasm-plugins` só bate se os dois builds se comportarem igual.
 
@@ -306,7 +306,7 @@ Abrir uma biblioteca nativa pré-compilada pode executar código antes que o Cal
 
 Durante o desenvolvimento, adicione a `trusted-source-plugins` apenas os IDs dos plugins em cujo código-fonte você confia, separados por vírgulas. Isso permite compilar com `--safe-only` sem conceder permissões extras nem autorizar bibliotecas pré-compiladas. Não há isolamento do sistema: até um módulo auxiliar pode gravar arquivos ou parar o servidor. Se o código usar `unsafe`, `extern`, C (`[c]`) ou dependências extras, use `trusted-plugins` em vez disso.
 
-Nem `--dev` nem `compile-source-plugins` alteram a lista de confiança. O Calcite verifica a lista para pastas, código-fonte em pacotes e compilações em cache, e confere as bibliotecas em cache com o registro de compilação. Mantenha `plugins/` e `cache/plugins/` sob controle do servidor. Se um plugin derrubar o servidor, ele fica em quarentena até você executar `quarantine release <id>`.
+Nem `--dev` nem `compile-source-plugins` alteram a lista de confiança. O Calcite verifica a lista para pastas, código-fonte em pacotes e compilações em cache, e confere as bibliotecas em cache com o registro de compilação. Mantenha `plugins/` e `cache/plugins/` sob controle do servidor. `cache/plugins/compiled/` guarda o código compilado dos plugins WebAssembly, para que não sejam compilados de novo a cada inicialização. Ela ocupa até três vezes o tamanho dos arquivos `.wasm` deles e pode ser apagada com o servidor parado. Se um plugin derrubar o servidor, ele fica em quarentena até você executar `quarantine release <id>`.
 
 As [câmeras e bordas](../plugins/virtual-objects.md#camera-and-border) são por jogador. Os [sons e partículas](../plugins/worlds-and-blocks.md) podem ser enviados a um jogador ou a quem estiver por perto.
 

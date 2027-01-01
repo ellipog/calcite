@@ -39,6 +39,8 @@ Rapporten viser også hva de andre trådene i serveren gjorde. For hver gruppe t
 
 Omtrent hvert 5. sekund noterer rapporten hvor mange chunker, entiteter, tickende blokkentiteter og spillere det er, og hvor mye minne serveren bruker, med det lastede chunker, plugins, anti-xray og filer lagt inn i minnet holder av det. For en plugin er det det meste den har brukt siden den ble lastet. I en lang profil skjer det sjeldnere. Den teller hvor ofte regionfiler og redningsjournalen ble tvunget til disken, og hvor lang tid det tok. På Linux har den også hva serveren leste fra disken og skrev til den, sidefeilene og hvor ofte trådene måtte gi fra seg en prosessor. Når tiden til entiteter, blokkentiteter, chunker eller nettverket, eller minnet, vokste minst en fjerdedel mer enn antallet det er til for, står det blant funnene i visningen. Det krever en profil på omtrent 40 sekunder eller mer.
 
+Den teller også pakkene som ble sendt og mottatt: hvor mange det var av hver type, størrelsen før komprimering og, for de sendte, også etterpå, og hvor mye spillerne med mest data fikk, opptil 100 av dem. Spillere er bare numre, i den rekkefølgen profilen møtte dem, og den som blir med på nytt, får et nytt nummer. I tillegg står tiden alle trådene brukte på å kode og komprimere pakker, og tiden ticktråden brukte på å levere dem til nettverket. En spiller med en annen spillversjon, som en plugin slipper inn, har pakketyper serveren ikke kjenner, så de står som ukjent.
+
 Når du stopper den:
 
 - Hele rapporten blir lagret lokalt i `debug/profiling/calcite-<timestamp>.calcite-profile.json`. Ved siden av ligger en fil med samme navn som slutter på `.txt`. Den sier i ren tekst hva som tok tid, for en AI-agent eller andre som heller vil lese enn åpne visningen.

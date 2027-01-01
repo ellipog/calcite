@@ -662,13 +662,27 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 Resultat: [`enum:NetPayloadKind`](types.md#netpayloadkind). Typen inndata for dette kallet.
 
+## frame_next
+
+Går videre til den neste pakken som venter på oversetteren, i samme `frame`-kall. Calcite holder på spillpakkene det sender en klient som er overtatt med `batch_frames`, og leverer dem samlet, senest når ticken slutter, så ett kall kan svare på mange av dem. Det kallet gjorde for pakken før, blir stående som svaret på den. Fra da av gjelder `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` og `frame_emit` den neste, som har hele endringsgrensen på 8 MiB på nytt. Gir 0 når det ikke er flere å ta i dette kallet: det som fortsatt venter, kommer i et eget kall. Statusen er lengden på pakkens innhold. `connection_frames` i SDK-en kaller den av seg selv. Gir `wrong_phase` utenfor et serverbound- eller clientbound-`frame`-kall.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+Resultat: `u64`. Pakkens mål, pakket som et `frame`-kalls eget, eller 0 for ingen.
+
 ## connection_loads_pack
 
 Sier fra om at en oversatt klient begynner å laste en ressurspakke, eller med `on` av at den svarer igjen. Den er for alle ressurspakker Calcite ikke tilbyr selv, enten denne pluginen tilbyr dem eller en annen gjør det med `packet_send`. Et spill til og med 1.12.2 står stille mens det laster en ressurspakke. Det leser ingenting og svarer ikke på keep-alive, så en treg datamaskin ville blitt koblet fra for det. Når den er på, kan klienten la være å svare så lenge `resource-pack-load-seconds` i `calcite.properties` sier, 120 sekunder hvis ikke eieren har endret det, regnet fra kallet. Slå den på når klienten sier at den tar imot ressurspakken, og igjen når den sier at den har lastet den ned. Det er da et gammelt spill begynner å laste den. Å slå den på igjen gjør ingenting når det ikke er lest noe fra klienten siden sist. Slå den av så snart klienten svarer igjen, ellers beholder en som forsvinner etter det, plassen sin til tiden er ute. Det avslutter tiden for alle ressurspakker den laster. Når det er Calcite som tilbyr ressurspakken til et spill til og med 1.12.2, leser det svarene fra klienten selv. Returnerer `denied` i `PRIORITY_OBSERVE` eller hvis denne pluginen ikke har tatt tilkoblingen med `connection_translate`, `wrong_phase` utenfor konfigurasjon og spill og i kall for `closed`, `accepted` og innloggingsleverandører, og `stale_handle` for en annen tilkobling.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 613 | 1.182 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
+| 614 | 1.183 | net | `raw_packets` | `raw_packets` | bundet til protokollversjonen |
 
 ```c
 int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);

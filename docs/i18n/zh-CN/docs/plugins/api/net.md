@@ -662,13 +662,27 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 结果： [`enum:NetPayloadKind`](types.md#netpayloadkind). 本次调用的输入类型。
 
+## frame_next
+
+在同一次 `frame` 调用中转到下一个等待翻译器的数据包。Calcite 会留存发给以 `batch_frames` 认领的客户端的游戏数据包，最迟在刻结束时一并交出，因此一次调用可以答复其中许多个。调用对前一个数据包所做的一切即为对它的答复。此后 `packet_read`、`packet_replace`、`packet_cancel`、`frame_replace` 和 `frame_emit` 针对下一个数据包，它重新拥有完整的 8 MiB 更改上限。本次调用中没有可取的数据包时给出 0：仍在等待的会在另外的调用中到来。状态值为数据包主体的长度。SDK 的 `connection_frames` 会自行调用它。在 serverbound 或 clientbound 的 `frame` 调用之外返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+结果： `u64`. 数据包的目标，打包方式与 `frame` 调用自身的相同；没有则为 0。
+
 ## connection_loads_pack
 
 说明一个转译客户端开始加载资源包；`on` 为关时，说明它又开始回应。适用于所有不是由 Calcite 自己提供的资源包，无论是由本插件提供，还是由其他插件用 `packet_send` 提供。1.12.2 及更早版本的游戏在加载资源包时会停住：不读取任何内容，也不回应 keep-alive，因此较慢的电脑会因此被断开。打开后，从调用时起，客户端可以在 `calcite.properties` 中 `resource-pack-load-seconds` 规定的秒数内（默认 120）不作任何回应。客户端表示接受资源包时打开，表示已下载完时再打开一次，旧游戏正是在这时开始加载。如果自上次以来没有从客户端读到任何内容，再次打开不起作用。客户端一重新回应就应关闭，否则此后离开的客户端会一直占用位置，直到时间结束。关闭会结束它正在加载的所有资源包的时间。对于由 Calcite 提供给 1.12.2 及更早版本游戏的资源包，Calcite 会自行读取客户端的回应。在 `PRIORITY_OBSERVE` 中，或本插件没有用 `connection_translate` 接管该连接时返回 `denied`；在配置和游玩状态之外，以及在 `closed`、`accepted` 和认证提供者调用中返回 `wrong_phase`；对其他连接返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 613 | 1.182 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
+| 614 | 1.183 | net | `raw_packets` | `raw_packets` | 绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);

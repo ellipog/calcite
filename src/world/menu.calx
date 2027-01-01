@@ -234,7 +234,7 @@ pub struct Slots {
     /// only what isn't special or they know, `setRecipeUsed`; none where it's off (CAL-496).
     pub limited: RecipeBook? = none
     /// When true, `Menu.click` executes one `QUICK_MOVE` or `THROW` (`button == 1`, Ctrl+Q)
-    /// iteration on a merchant's result slot and stores its returned stack in `quick_clicked` or
+    /// iteration on the slot `taken_slot` names and stores its returned stack in `quick_clicked` or
     /// `throw_clicked` so the caller can flush `Effect.Traded` (adding level-up offers, repricing,
     /// and updating slot 2) before calling `continue_quick_move` or `continue_throw` (CAL-1458,
     /// CAL-1470).
@@ -242,6 +242,8 @@ pub struct Slots {
     pub quick_clicked: Tag? = none
     pub throw_clicked: Tag? = none
     pub throw_amount: i32 = 0
+    /// Where a double-click that stopped after a loom's result goes on: its pass, then its slot.
+    pub gather: (i32, i32)? = none
 }
 
 // A plugin can provide a recipe in on_load or match one from a data pack.
@@ -1209,6 +1211,27 @@ impl Menu {
         return (done, (moved or thrown) and same_item(shown, get(s, 0)))
     }
 
+    /// The next take of a station's click that stopped after one, `last` the slots it left: one more
+    /// iteration of the shift-click's or Ctrl+Q's loop, or the rest of a double-click up to its next
+    /// take. `s` are the slots as they are now. Whether there may be another after it.
+    pub fn take_again(mut self, s: mut Slots, last: Slots, items: ItemCodecs, who: Clicker, slot: i32, button: i32, fx: mut List<Effect>) -> bool {
+        let n = taken_slot(s.kind) else return false
+        s.single_trade = true
+        if last.gather != none {
+            if self.carried == none { return false }
+            s.gather = last.gather
+            _ = self.click(mut s, items, who, slot, button, PICKUP_ALL, mut fx)
+            return s.gather != none
+        }
+        if last.throw_clicked != none {
+            s.throw_amount = last.throw_amount
+            s.throw_clicked = continue_throw(mut s, n, last.throw_amount, items, who, last.throw_clicked.copy(), mut fx)
+            return s.throw_clicked != none
+        }
+        s.quick_clicked = continue_quick_move(mut s, n, items, who, last.quick_clicked.copy(), mut fx)
+        return s.quick_clicked != none
+    }
+
     // `click`'s, each bundle's selected item marked on its stack (CAL-748).
     fn click_marked(mut self, s: mut Slots, items: ItemCodecs, who: Clicker, slot: i32, button: i32, input: i32, fx: mut List<Effect>, single_craft: bool = false) -> bool {
         if input == QUICK_CRAFT {
@@ -1301,7 +1324,7 @@ impl Menu {
                     return true
                 }
                 var clicked = quick_move(mut s, n, items, who, mut fx)
-                if single_craft or (s.single_trade and s.kind == MERCHANT_MENU and n == 2) {
+                if single_craft or (s.single_trade and taken_slot(s.kind) == some(n)) {
                     s.quick_clicked = clicked
                     return true
                 }
@@ -1469,7 +1492,7 @@ impl Menu {
                 fx.push(Effect.Thrown(t))
             }
             if button == 1 {
-                if single_craft or (s.single_trade and s.kind == MERCHANT_MENU and n == 2) {
+                if single_craft or (s.single_trade and taken_slot(s.kind) == some(n)) {
                     s.throw_clicked = thrown
                     s.throw_amount = amount
                     return true
@@ -1486,7 +1509,8 @@ impl Menu {
         if input == PICKUP_ALL and slot >= 0 {
             let n = usize.wrap(slot)
             let c0 = self.carried.copy() else return true
-            if not slot_is_empty(s, n) and may_pickup(s, n, items, who) {
+            let resumed = s.gather.take()
+            if resumed == none and not slot_is_empty(s, n) and may_pickup(s, n, items, who) {
                 return true
             }
             let total = s.count()
@@ -1494,8 +1518,9 @@ impl Menu {
             let step = if button == 0 { 1 } else { -1 }
             let max = items.max_stack_size(c0)
             var carried_count = held_count(c0)
-            for pass in 0..2 {
-                var i = start
+            let (first_pass, first_slot) = resumed ?? (0, start)
+            for pass in first_pass..2 {
+                var i = if pass == first_pass { first_slot } else { start }
                 while i >= 0 and i < i32.wrap(total) and carried_count < max {
                     let m = usize.wrap(i)
                     if not slot_is_empty(s, m) {
@@ -1516,6 +1541,10 @@ impl Menu {
                                         carried_count += held_count(taken)
                                         self.carried = with_count(c0, carried_count)
                                         on_take(mut s, m, items, who, some(taken), mut fx)
+                                        if s.single_trade and taken_slot(s.kind) == some(m) {
+                                            s.gather = some((pass, i + step))
+                                            return true
+                                        }
                                     }
                                 }
                             }
@@ -2199,6 +2228,26 @@ fn merchant_take(s: mut Slots, items: ItemCodecs, fx: mut List<Effect>) {
     update_sell(mut s, items, mut fx)
     put(mut s, 1, left_b)
     update_sell(mut s, items, mut fx)
+}
+
+/// What the offer at `index` takes of a merchant's payments, in the offer's own order whichever way
+/// round they lie. None where they don't buy it.
+pub fn trade_cost(s: Slots, index: i32, items: ItemCodecs) -> (Tag, Tag?)? {
+    if index < 0 or usize.wrap(index) >= s.offers.len() { return none }
+    let offer = s.offers[usize.wrap(index)].copy()
+    var a = get(s, 0)
+    var b = get(s, 1)
+    var left = paid_with(offer, a, b, items)
+    if left == none {
+        a = get(s, 1)
+        b = get(s, 0)
+        left = paid_with(offer, a, b, items)
+    }
+    let (left_a, left_b) = left else return none
+    let first = a.copy() else return none
+    let paid = with_count(first, count_of(a) - count_of(left_a)) else return none
+    let second = b.copy() else return some((paid, none))
+    return some((paid, with_count(second, count_of(b) - count_of(left_b))))
 }
 
 // `MerchantOffers.getRecipeFor`: the picked offer, where it isn't the first and is among them,
@@ -3739,6 +3788,15 @@ fn set(s: mut Slots, n: usize, stack: Tag?, items: ItemCodecs, fx: mut List<Effe
 // slot 2 (CAL-336), or a stonecutter's, its slot 1, or a grindstone's, its slot 2 (CAL-338).
 fn is_result(s: Slots, n: usize) -> bool {
     return ((s.kind == INVENTORY_MENU or s.kind == CRAFTING_MENU) and n == 0) or ((s.kind == MERCHANT_MENU or s.kind == FURNACE_MENU) and n == 2) or (s.kind == STONECUTTER_MENU and n == 1) or ((s.kind == GRINDSTONE_MENU or s.kind == ANVIL_MENU) and n == 2) or (s.kind == SMITHING_MENU and n == 3)
+}
+
+/// The result slot plugins are asked about each take from: a merchant's, a stonecutter's, a loom's
+/// or a cartography table's. None for another menu.
+pub fn taken_slot(kind: i32) -> usize? {
+    if kind == MERCHANT_MENU or kind == CARTOGRAPHY_MENU { return some(2) }
+    if kind == STONECUTTER_MENU { return some(1) }
+    if kind == LOOM_MENU { return some(3) }
+    return none
 }
 
 // Whether slot `n` is one of a merchant's payments, its slots 0 and 1 (CAL-160).

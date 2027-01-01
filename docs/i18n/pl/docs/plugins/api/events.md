@@ -1985,3 +1985,131 @@ Wynik zleconego wyrzutu. Wymaga `world_write`. Otrzymuje go tylko instancja wtyc
 | `emitted` | `i32` | nie | Liczba przedmiotów, które pojawiły się w świecie po uwzględnieniu zmian. Zero w razie odmowy. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Nowy byt przedmiotu, tylko w razie powodzenia. Opcjonalne. |
 | `reason` | `str` | nie | `dropped` po udanym wyrzucie, `denied` w razie odmowy lub `changed`, jeśli warunki wstępne nie są już spełnione. |
+
+## player_bed_enter
+
+Gracz zaraz zaśnie w łóżku, a wszystkie warunki są spełnione. Jego punkt odrodzenia jest już ustawiony. Po anulowaniu gracz nie zasypia i nie dostaje żadnego komunikatu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 124 | 1.180 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym stoi łóżko. |
+| `pos` | `block_pos` | nie | Wezgłowie łóżka. |
+
+## player_bed_leave
+
+Gracz wstał z łóżka: nastał ranek, użył przycisku, został trafiony albo teleportowany. Gdy opuści serwer we śnie, występuje tylko `player_quit`. Gdy obudzi go wywołanie na żywo z wtyczki, nie występuje nic.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 125 | 1.180 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym stoi łóżko. |
+| `pos` | `block_pos` | nie | Wezgłowie łóżka. Łóżka ze słomy już wtedy nie ma. |
+
+## player_game_mode_change
+
+Tryb gry gracza zaraz zmieni się na inny. Po anulowaniu pozostaje dotychczasowy. Zmiana wykonana przez funkcję obsługującą to zdarzenie nie wywołuje go ponownie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 126 | 1.180 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `old` | [`enum:GameMode`](types.md#gamemode) | nie | Obecny tryb. |
+| `new` | [`enum:GameMode`](types.md#gamemode) | nie | Nowy tryb. |
+| `cause` | [`enum:GameModeCause`](types.md#gamemodecause) | nie | Powód zmiany. Późniejsze wersje mogą dodać kolejne. |
+
+## player_sign_change
+
+Gracz skończył pisać na tabliczce, którą może edytować. Po anulowaniu tabliczka pozostaje bez zmian, a gracz musi otworzyć ją ponownie, aby pisać.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 127 | 1.180 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym znajduje się tabliczka. |
+| `pos` | `block_pos` | nie | Położenie bloku tabliczki. |
+| `front` | `bool` | nie | Prawda dla przedniej strony tabliczki, fałsz dla tylnej. |
+| `lines` | `list:str` | tak | Cztery wiersze jako zwykły tekst, przed filtrem tekstu. Ustawiona tu lista musi mieć cztery wiersze, każdy o długości do 384 jednostek UTF-16, bez znaków sterujących i `§`. Zmieniony wiersz nie jest filtrowany. |
+
+## player_book_edit
+
+Gracz zapisuje lub podpisuje trzymaną książkę z piórem. Po anulowaniu książka pozostaje bez zmian i gracz to widzi. Zmiany w ekwipunku wykonane przez funkcję obsługującą zdarzenie następują po zapisaniu książki.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 128 | 1.180 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `slot` | `i32` | nie | Slot ekwipunku z książką, od 0 do 8 lub 40 dla drugiej ręki. |
+| `pages` | `list:str` | tak | Strony jako zwykły tekst, przed filtrem tekstu. Najwyżej 100, każda o długości do 1024 jednostek UTF-16. Zmieniona strona nie jest filtrowana. |
+| `title` | `str` | tak | Tytuł, tylko przy podpisywaniu. Można go zmienić na inny o długości od 1 do 32 jednostek UTF-16, ale nie można go dodać ani pominąć. Opcjonalne. |
+
+## player_custom_click
+
+Klient gracza wysłał niestandardową akcję kliknięcia ze zdarzenia `custom` w tekście lub z przycisku okna dialogowego. Klient może w każdej chwili wysłać dowolne ID i dowolną zawartość, więc sprawdzaj jedno i drugie. Przyciski `dialog` z `virtual_create` nie wywołują tego zdarzenia, bo odpowiedź trafia do jego własnej funkcji obsługi.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 129 | 1.180 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `action` | `str` | nie | ID akcji, na przykład `shop:buy`. |
+| `payload` | `nbt` | nie | Dołączona zawartość. Może to być dowolny tag NBT, nie tylko compound. Opcjonalne. |
+
+## player_trade
+
+Gracz zaraz dokona wymiany z osadnikiem lub wędrownym handlarzem. Zdarzenie zachodzi raz na każdą wymianę, przed pobraniem zapłaty, i tylko wtedy, gdy wymiana doszłaby do skutku. Shift+kliknięcie i Ctrl+Q dokonują wymian pojedynczo. Anulowanie jednej przerywa kliknięcie, a wcześniejsze pozostają w mocy. Żadnego pola nie można zmienić. Wymiana przepada także wtedy, gdy procedura obsługi zmieni oferty handlarza albo ekwipunek, kursor, wybrany slot paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Zabicie gracza lub usunięcie handlarza następuje dopiero po zakończeniu całego kliknięcia, więc anuluj też zdarzenie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Osadnik lub wędrowny handlarz. |
+| `offer` | `i32` | nie | Miejsce oferty na liście handlarza, liczone od zera. |
+| `cost` | `item` | nie | Ile ta wymiana pobiera pierwszego wymaganego przedmiotu, po uwzględnieniu zniżki. |
+| `second_cost` | `item` | nie | Ile pobiera drugiego przedmiotu, jeśli jest wymagany. Opcjonalne. |
+| `result` | `item` | nie | Co daje wymiana. |
+| `batch` | `i32` | nie | Numer wymiany w ramach tego kliknięcia, liczony od jednego. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
+| `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
+
+## player_station_take
+
+Gracz zaraz odbierze wynik z przecinarki do kamienia, krosna lub stołu kartograficznego. Zdarzenie zachodzi raz na każdy odbiór, przed zużyciem składników, i tylko wtedy, gdy odbiór doszedłby do skutku. Shift+kliknięcie, Ctrl+Q i podwójne kliknięcie odbierają wyniki pojedynczo. Anulowanie jednego odbioru przerywa kliknięcie, a wcześniejsze pozostają w mocy. Żadnego pola nie można zmienić. Odbiór przepada także wtedy, gdy procedura obsługi zmieni wybór w menu albo ekwipunek, kursor, wybrany slot paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Zabicie gracza lub usunięcie bloku następuje dopiero po zakończeniu całego kliknięcia, więc anuluj też zdarzenie. Menu z `inventory_open_virtual` go nie wywołują.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Blok w świecie gracza. Pomijany, gdy menu otwarto bez bloku. Opcjonalne. |
+| `station` | [`enum:Station`](types.md#station) | nie | Który to blok. Późniejsze wersje mogą dodać kolejne. |
+| `recipe` | `str` | nie | ID receptury, tylko dla przecinarki do kamienia. Opcjonalne. |
+| `inputs` | `nbt` | nie | Całe stosy wejściowe przed tym odbiorem. Kluczami są numery slotów. Przecinarka do kamienia ma tylko `0`. Krosno ma sztandar w `0`, barwnik w `1` i ewentualny wzór w `2`. Stół kartograficzny ma mapę w `0`, a dodawany przedmiot w `1`. Puste sloty są pomijane. |
+| `result` | `item` | nie | Wynik widoczny w menu. Powiększona lub zablokowana mapa dostaje nowe ID po zdarzeniu. |
+| `batch` | `i32` | nie | Numer odbioru w ramach tego kliknięcia, liczony od jednego. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
+| `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |

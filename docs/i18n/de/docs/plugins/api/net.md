@@ -662,13 +662,27 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 Ergebnis: [`enum:NetPayloadKind`](types.md#netpayloadkind). Die Art der Eingabe für diesen Aufruf.
 
+## frame_next
+
+Geht im selben `frame`-Aufruf zum nächsten Paket weiter, das auf den Übersetzer wartet. Calcite hält die Spielpakete für einen mit `batch_frames` übernommenen Client zurück und übergibt sie zusammen, spätestens am Ende des Ticks, sodass ein Aufruf viele davon beantworten kann. Was der Aufruf für das vorige Paket getan hat, bleibt dessen Antwort. Ab dann gelten `packet_read`, `packet_replace`, `packet_cancel`, `frame_replace` und `frame_emit` für das nächste, das wieder die ganze Änderungsgrenze von 8 MiB hat. Gibt 0, wenn in diesem Aufruf keins mehr zu holen ist: Was noch wartet, kommt in einem eigenen Aufruf. Der Status ist die Länge des Paketinhalts. `connection_frames` des SDK ruft die Funktion von selbst auf. Gibt außerhalb eines serverbound- oder clientbound-`frame`-Aufrufs `wrong_phase` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.181 | net | `raw_packets` | `raw_packets` | protokollgebunden |
+
+```c
+int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+```
+
+Ergebnis: `u64`. Das Ziel des Pakets, gepackt wie das eines `frame`-Aufrufs, oder 0 für keins.
+
 ## connection_loads_pack
 
 Sagt, dass ein Client mit Protokollübersetzung beginnt, ein Ressourcenpaket zu laden, oder mit ausgeschaltetem `on`, dass er wieder antwortet. Die Funktion ist für jedes Paket, das Calcite nicht selbst anbietet, ob dieses Plugin es anbietet oder ein anderes mit `packet_send`. Ein Spiel bis 1.12.2 steht still, solange es ein Ressourcenpaket lädt. Es liest nichts und beantwortet keine Keep-Alives, sodass ein langsamer Computer deshalb getrennt würde. Nach dem Einschalten darf der Client ab dem Aufruf so lange schweigen, wie `resource-pack-load-seconds` in `calcite.properties` angibt, standardmäßig 120 Sekunden. Schalte es ein, wenn der Client das Paket annimmt, und noch einmal, wenn er meldet, dass er es heruntergeladen hat. Erst dann beginnt ein altes Spiel, es zu laden. Erneutes Einschalten bewirkt nichts, wenn seit dem letzten Mal nichts vom Client gelesen wurde. Schalte es aus, sobald der Client wieder antwortet, sonst behält einer, der danach verschwindet, seinen Platz, bis die Zeit um ist. Das beendet die Zeit für jedes Paket, das er lädt. Bei einem Paket, das Calcite einem Spiel bis 1.12.2 anbietet, liest es die Antworten des Clients selbst. Gibt `denied` in `PRIORITY_OBSERVE` zurück oder wenn dieses Plugin die Verbindung nicht mit `connection_translate` übernommen hat, `wrong_phase` außerhalb von Konfiguration und Spiel sowie bei Aufrufen für `closed`, `accepted` und Auth-Provider und `stale_handle` für eine andere Verbindung.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 613 | 1.182 | net | `raw_packets` | `raw_packets` | protokollgebunden |
+| 614 | 1.183 | net | `raw_packets` | `raw_packets` | protokollgebunden |
 
 ```c
 int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);

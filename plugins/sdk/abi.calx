@@ -15,13 +15,14 @@ extern "C" fn calx_write(stream: u32, ptr: *const u8, len: usize)
 extern "C" fn calx_random(ptr: *u8, len: usize)
 
 const STATUS_INTERNAL: i32 = -19
+const FRAME_DIRECTION_CLIENTBOUND: u64 = 1
 const FRAME_DIRECTION_CLOSED: u64 = 2
 
 /// The ABI version this SDK was generated for, as `major << 16 | minor`. The host reads it before
 /// anything else and refuses another major version (D35).
 @export_c("calcite_v1_plugin_abi")
 fn plugin_abi() -> u32 {
-    return 0x100b6
+    return 0x100b7
 }
 
 /// A native translator's state, owned by one claimed connection. The SDK calls the
@@ -40,9 +41,22 @@ extern "C" fn calcite_sdk_frame_root(value: u64) -> u64
 /// inaccessible during dispatch, including to a recursive call. Only this module
 /// can turn it into a box. A trap abandons the entire instance.
 pub fn connection_frame(ctx: u64, target: u64, input_len: u32, create: fn() -> dyn ConnectionFrames) -> i32 {
+    return dispatch_frames(ctx, target, input_len, create, false)
+}
+
+/// `connection_frame`, and then the same for each packet that waits for the same client,
+/// `frame_next`: a call for each of them costs more than most packets do. The handler has to
+/// do all there is to do for a packet, as the call is at the last one once this returns. None waits
+/// for a client that wasn't claimed with `TRANSLATE_FLAG_BATCH_FRAMES`.
+pub fn connection_frames(ctx: u64, target: u64, input_len: u32, create: fn() -> dyn ConnectionFrames) -> i32 {
+    return dispatch_frames(ctx, target, input_len, create, true)
+}
+
+fn dispatch_frames(ctx: u64, target: u64, input_len: u32, create: fn() -> dyn ConnectionFrames, all: bool) -> i32 {
     let raw = unsafe { calcite_sdk_frame_root(0) }
+    let direction = (target >> 8) & 0xFFu64
     if raw == 0 {
-        if ((target >> 8) & 0xFFu64) == FRAME_DIRECTION_CLOSED { return 0 }
+        if direction == FRAME_DIRECTION_CLOSED { return 0 }
         return STATUS_INTERNAL
     }
     let cell: [u64; 1] = [raw]
@@ -51,7 +65,13 @@ pub fn connection_frame(ctx: u64, target: u64, input_len: u32, create: fn() -> d
     } else {
         unsafe { cell.as_ptr().cast<*FrameRoot>().read().to_box() }
     }
-    let result = root.value.handler.frame(ctx, target, input_len)
+    var result = root.value.handler.frame(ctx, target, input_len)
+    while all and result >= 0 and direction == FRAME_DIRECTION_CLIENTBOUND {
+        var next: u64 = 0
+        let len = frame_next(ctx, mut next)
+        if len < 0 or next == 0 { break }
+        result = root.value.handler.frame(ctx, next, u32.wrap(len))
+    }
     unsafe { _ = calcite_sdk_frame_root(u64(root.into_ptr().addr())) }
     return result
 }
@@ -597,7 +617,8 @@ pub fn player_game_mode(ctx: u64, player: u64, out: mut u32) -> i32 {
 @import_module("calcite_v1", "player_set_game_mode")
 extern "C" fn calcite_v1_player_set_game_mode(ctx: u64, player: u64, mode: u32) -> i32
 
-/// Changes a player's game mode, as `/gamemode` does.
+/// Changes a player's game mode, as `/gamemode` does. Since API 1.180 a handler of
+/// `player_game_mode_change` can prevent it.
 pub fn player_set_game_mode(ctx: u64, player: u64, mode: u32) -> i32 {
     return unsafe { calcite_v1_player_set_game_mode(ctx, player, mode) }
 }
@@ -9279,6 +9300,28 @@ extern "C" fn calcite_v1_world_clear_biome_remap(ctx: u64, world: u64) -> i32
 /// stays.
 pub fn world_clear_biome_remap(ctx: u64, world: u64) -> i32 {
     return unsafe { calcite_v1_world_clear_biome_remap(ctx, world) }
+}
+
+/// The raw import of `frame_next`.
+@import_module("calcite_v1", "frame_next")
+extern "C" fn calcite_v1_frame_next(ctx: u64, out: *u64) -> i32
+
+/// Goes on to the next packet waiting for the translator in the same `frame` call. Calcite keeps
+/// the play packets it sends a client claimed with `batch_frames` and hands them over together, at
+/// the latest as the tick ends, so one call can answer many of them. What the call did for the
+/// packet before stays that packet's answer. From then on `packet_read`, `packet_replace`,
+/// `packet_cancel`, `frame_replace` and `frame_emit` are for the next one, which has the whole 8
+/// MiB change limit again. Gives 0 when there's none left to take in this call: what still waits
+/// comes in a call of its own. The status is the length of the packet's body. The SDK's
+/// `connection_frames` calls it by itself. Returns `wrong_phase` outside a serverbound or
+/// clientbound `frame` call.
+pub fn frame_next(ctx: u64, out: mut u64) -> i32 {
+    var cell: [u64; 1] = [0]
+    let status = unsafe { calcite_v1_frame_next(ctx, cell.as_mut_ptr()) }
+    if status >= 0 {
+        out = cell[0]
+    }
+    return status
 }
 
 /// The raw import of `connection_loads_pack`.

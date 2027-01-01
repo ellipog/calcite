@@ -276,7 +276,7 @@ En plugin som tvingas till WASM behåller sina behörigheter: under `require-tru
 - `usize` och `isize` är 32 bitar, inte 64.
 - `plugin-heap-mb` begränsar minnet för var och en av dess instanser i stället för vad ett anrop håller, och det minnet finns kvar mellan anropen och krymper aldrig. Dess anrop delar en instans, och en terrängplugin har upp till 16 till för sina steg i världsgenereringen.
 - Ett anrop som går över sin tidsbudget stoppas där det är, ungefär 1 ms efter (16 ms på Windows). Ett native anrop stoppas bara när dess bränsle tar slut, där det byggts med bränsle, och ett som returnerar för sent räknas som ett fel.
-- Efter en panik, en trap eller ett anrop som stoppats över sin budget körs pluginens nästa anrop i en ny instans, så allt den hade i sitt eget minne är borta. Det som servern förvarar åt den, som dess data och uppgifter, finns kvar. En plugin som begär `hold_tick` får ingen ny instans: dess följande anrop kraschar tills den laddas om eller stängs av.
+- Efter en panik, en trap eller ett anrop som stoppats över sin budget körs pluginens nästa anrop i en ny instans, så allt den hade i sitt eget minne är borta. Det som servern förvarar åt den, som dess data och uppgifter, finns kvar. En plugin som begär `hold_tick`, som de som är konverterade från Java, startas om från början när ticken är slut och förlorar det den inte hade sparat.
 
 En uppspelning kör pluginerna i `plugins/` med nuvarande `calcite.properties`, oavsett vad inspelningen körde. En uppspelning av en inspelning med en annan `wasm-plugins` stämmer bara där båda byggena beter sig likadant.
 
@@ -306,7 +306,7 @@ Att öppna ett förbyggt native bibliotek kan köra kod innan Calcite kan gransk
 
 För utveckling, lägg bara till id:n vars källkod du litar på i `trusted-source-plugins` (kommaseparerat). Det tillåter byggen med `--safe-only` utan att ge extra värdbehörigheter eller tillåta förbyggda bibliotek. Det är ingen sandlåda: även en hjälpmodul kan skriva filer eller stoppa servern. Källkod som använder `unsafe`, `extern`, C (`[c]`) eller extra beroenden kräver `trusted-plugins` i stället.
 
-Varken `--dev` eller `compile-source-plugins` ger förtroende. Calcite kontrollerar förtroende för mappar, paketerad källkod och cachade byggen, och kontrollerar cachade bibliotek mot byggposten. Håll `plugins/` och `cache/plugins/` under serverns kontroll. En plugin som kraschar servern stannar i karantän tills `quarantine release <id>`.
+Varken `--dev` eller `compile-source-plugins` ger förtroende. Calcite kontrollerar förtroende för mappar, paketerad källkod och cachade byggen, och kontrollerar cachade bibliotek mot byggposten. Håll `plugins/` och `cache/plugins/` under serverns kontroll. `cache/plugins/compiled/` innehåller den kompilerade koden för WebAssembly-plugins, så att de inte kompileras om vid varje start. Mappen tar upp till tre gånger så mycket plats som deras `.wasm`-filer och kan tas bort när servern är stoppad. En plugin som kraschar servern stannar i karantän tills `quarantine release <id>`.
 
 [Kameror och gränser](../plugins/virtual-objects.md#camera-and-border) gäller per spelare. [Ljud och partiklar](../plugins/worlds-and-blocks.md) kan riktas mot en spelare eller spelare i närheten.
 

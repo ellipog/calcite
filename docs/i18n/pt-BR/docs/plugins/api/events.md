@@ -1985,3 +1985,131 @@ Resultado do arremesso solicitado. Requer `world_write`. Só a instância do plu
 | `emitted` | `i32` | não | Quantidade que apareceu no mundo após as edições. É zero se o arremesso foi recusado. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A nova entidade de item, apenas em caso de sucesso. Opcional. |
 | `reason` | `str` | não | `dropped` em caso de sucesso, `denied` se o arremesso foi recusado ou `changed` se as condições iniciais deixaram de valer. |
+
+## player_bed_enter
+
+Um jogador está prestes a dormir em uma cama, depois de passar por todas as verificações. O ponto de renascimento dele já está definido. Cancelar o mantém acordado e não mostra nenhuma mensagem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 124 | 1.180 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da cama. |
+| `pos` | `block_pos` | não | A cabeceira da cama. |
+
+## player_bed_leave
+
+Um jogador saiu da cama de manhã, pelo botão, por um golpe ou por um teletransporte. Se ele sair do servidor dormindo, só `player_quit` dispara. Se uma chamada ao vivo de um plugin o acordar, nada dispara.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 125 | 1.180 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da cama. |
+| `pos` | `block_pos` | não | A cabeceira da cama. Uma cama de palha já sumiu nesse momento. |
+
+## player_game_mode_change
+
+O modo de jogo de um jogador está prestes a mudar para outro. Cancelar mantém o atual. Uma mudança feita por um handler deste evento não o dispara de novo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 126 | 1.180 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `old` | [`enum:GameMode`](types.md#gamemode) | não | O modo em que ele está. |
+| `new` | [`enum:GameMode`](types.md#gamemode) | não | O modo em que ele ficaria. |
+| `cause` | [`enum:GameModeCause`](types.md#gamemodecause) | não | Por que muda. Versões posteriores podem adicionar outros motivos. |
+
+## player_sign_change
+
+Um jogador terminou de escrever em uma placa que pode editar. Cancelar deixa a placa como estava, e ele precisa abri-la de novo para escrever.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 127 | 1.180 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo da placa. |
+| `pos` | `block_pos` | não | A posição do bloco da placa. |
+| `front` | `bool` | não | Verdadeiro para a frente da placa e falso para o verso. |
+| `lines` | `list:str` | sim | As quatro linhas como texto simples, antes do filtro de texto. Uma lista definida aqui precisa ter quatro, cada uma com no máximo 384 unidades UTF-16 e sem caracteres de controle nem `§`. Uma linha alterada não é filtrada. |
+
+## player_book_edit
+
+Um jogador salva ou assina um livro e pena que está segurando. Cancelar deixa o livro como estava e mostra isso a ele. O que um handler faz no inventário acontece depois que o livro é salvo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 128 | 1.180 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `slot` | `i32` | não | O slot do inventário em que o livro está, de 0 a 8 ou 40 para a mão secundária. |
+| `pages` | `list:str` | sim | As páginas como texto simples, antes do filtro de texto. No máximo 100, cada uma com no máximo 1024 unidades UTF-16. Uma página alterada não é filtrada. |
+| `title` | `str` | sim | O título, só quando ele assina. Pode ser trocado por outro de 1 a 32 unidades UTF-16, mas não adicionado nem omitido. Opcional. |
+
+## player_custom_click
+
+O cliente de um jogador enviou uma ação de clique personalizada, de um evento de clique `custom` em um texto ou de um botão de diálogo. Um cliente pode enviar qualquer ID e conteúdo a qualquer momento, então verifique os dois. Botões de um `dialog` de `virtual_create` não o disparam, pois a resposta vai para o handler dele.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 129 | 1.180 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `action` | `str` | não | O ID da ação, como `shop:buy`. |
+| `payload` | `nbt` | não | O que veio com ela. Pode ser qualquer tag NBT, não só um compound. Opcional. |
+
+## player_trade
+
+Um jogador está prestes a fazer uma troca com um aldeão ou vendedor ambulante. O evento é disparado uma vez por troca, antes de qualquer pagamento, e só se a troca fosse mesmo acontecer. Shift+clique e Ctrl+Q fazem uma troca por vez. Cancelar uma interrompe o clique, e as anteriores permanecem. Nenhum campo pode ser alterado. A troca também é descartada se um manipulador mudar as ofertas do comerciante ou o inventário, o cursor, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Matar o jogador ou remover o comerciante só acontece depois do clique inteiro, então cancele também.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | O aldeão ou vendedor ambulante. |
+| `offer` | `i32` | não | A posição da oferta na lista do comerciante, a partir de zero. |
+| `cost` | `item` | não | O que esta troca cobra do primeiro item pedido, já com desconto. |
+| `second_cost` | `item` | não | O que ela cobra do segundo item, se pedir um. Opcional. |
+| `result` | `item` | não | O que a troca dá. |
+| `batch` | `i32` | não | Número da troca neste clique, começando em um. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
+| `button` | `i32` | não | O botão do mouse ou a tecla da barra de acesso rápido. |
+
+## player_station_take
+
+Um jogador está prestes a retirar o resultado de um cortador de pedras, tear ou bancada de cartografia. O evento é disparado uma vez por retirada, antes de qualquer material ser gasto, e só se a retirada fosse mesmo acontecer. Shift+clique, Ctrl+Q e o clique duplo retiram um resultado por vez. Cancelar uma retirada interrompe o clique, e as anteriores permanecem. Nenhum campo pode ser alterado. A retirada também é descartada se um manipulador mudar o que está selecionado no menu ou o inventário, o cursor, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Matar o jogador ou remover o bloco só acontece depois do clique inteiro, então cancele também. Menus de `inventory_open_virtual` não o disparam.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O bloco, no mundo do jogador. Omitido se o menu foi aberto sem um bloco. Opcional. |
+| `station` | [`enum:Station`](types.md#station) | não | Qual é o bloco. Versões futuras podem acrescentar outros. |
+| `recipe` | `str` | não | O ID da receita, só para um cortador de pedras. Opcional. |
+| `inputs` | `nbt` | não | As pilhas de entrada inteiras antes desta retirada, por espaço. Um cortador de pedras tem só `0`. Um tear tem o estandarte em `0`, o corante em `1` e o desenho, se houver, em `2`. Uma bancada de cartografia tem o mapa em `0` e o que é acrescentado a ele em `1`. Espaços vazios são omitidos. |
+| `result` | `item` | não | O resultado como o menu o mostra. Um mapa ampliado ou bloqueado recebe o novo ID depois do evento. |
+| `batch` | `i32` | não | Número da retirada neste clique, começando em um. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
+| `button` | `i32` | não | O botão do mouse ou a tecla da barra de acesso rápido. |

@@ -1985,3 +1985,131 @@ Resultatet av det köade kastet. Kräver `world_write`. Bara den plugininstans s
 | `emitted` | `i32` | nej | Antalet som dök upp i världen efter eventuella ändringar. Noll om kastet nekades. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Den nya föremålsentiteten, bara om kastet lyckades. Valfritt. |
 | `reason` | `str` | nej | `dropped` om kastet lyckades, `denied` om det nekades eller `changed` om villkoren inte längre var uppfyllda. |
+
+## player_bed_enter
+
+En spelare ska just somna i en säng, efter att alla kontroller har godkänts. Spelarens återuppståndelsepunkt är redan satt. Om du avbryter förblir spelaren vaken och får inget meddelande.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 124 | 1.180 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där sängen står. |
+| `pos` | `block_pos` | nej | Sängens huvudände. |
+
+## player_bed_leave
+
+En spelare har stigit upp ur sängen på morgonen, med knappen, av en träff eller en teleportering. Lämnar spelaren servern sovande utlöses bara `player_quit`. Väcks spelaren av ett live-anrop från ett plugin utlöses inget.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 125 | 1.180 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där sängen står. |
+| `pos` | `block_pos` | nej | Sängens huvudände. En halmsäng är redan borta. |
+
+## player_game_mode_change
+
+En spelares spelläge ska just ändras till ett annat. Om du avbryter behåller spelaren det gamla. En ändring som en hanterare av den här händelsen gör utlöser den inte igen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 126 | 1.180 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `old` | [`enum:GameMode`](types.md#gamemode) | nej | Läget spelaren är i. |
+| `new` | [`enum:GameMode`](types.md#gamemode) | nej | Läget spelaren skulle hamna i. |
+| `cause` | [`enum:GameModeCause`](types.md#gamemodecause) | nej | Varför det ändras. Senare versioner kan lägga till fler. |
+
+## player_sign_change
+
+En spelare har skrivit klart på en skylt som de får redigera. Om du avbryter förblir skylten som den var, och spelaren måste öppna den igen för att skriva.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 127 | 1.180 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen där skylten står. |
+| `pos` | `block_pos` | nej | Skyltens blockposition. |
+| `front` | `bool` | nej | Sant för skyltens framsida och falskt för baksidan. |
+| `lines` | `list:str` | ja | De fyra raderna som ren text, före textfiltret. En lista som sätts här måste ha fyra rader, var och en på högst 384 UTF-16-enheter och utan styrtecken eller `§`. En ändrad rad filtreras inte. |
+
+## player_book_edit
+
+En spelare sparar eller signerar en bok med fjäderpenna som de håller. Om du avbryter förblir boken som den var, och spelaren ser det. Det en hanterare ändrar i inventariet sker efter att boken har sparats.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 128 | 1.180 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `slot` | `i32` | nej | Inventarieplatsen där boken ligger, 0 till 8 eller 40 för andra handen. |
+| `pages` | `list:str` | ja | Sidorna som ren text, före textfiltret. Högst 100, var och en på högst 1024 UTF-16-enheter. En ändrad sida filtreras inte. |
+| `title` | `str` | ja | Titeln, bara när boken signeras. Den kan ändras till en annan på 1 till 32 UTF-16-enheter, men inte läggas till eller utelämnas. Valfritt. |
+
+## player_custom_click
+
+En spelares klient skickade en anpassad klickåtgärd, från en `custom`-klickhändelse i en text eller en dialogknapp. En klient kan när som helst skicka vilket ID och innehåll som helst, så kontrollera båda. Knappar i en `dialog` från `virtual_create` utlöser den inte, eftersom svaret går till dialogens egen hanterare.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 129 | 1.180 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `action` | `str` | nej | Åtgärdens ID, till exempel `shop:buy`. |
+| `payload` | `nbt` | nej | Det som följde med. Det kan vara vilken NBT-tagg som helst, inte bara en compound. Valfritt. |
+
+## player_trade
+
+En spelare ska just göra en byteshandel med en bybo eller en kringresande handlare. Händelsen utlöses en gång per byte, innan något har betalats, och bara om bytet skulle gå igenom. Shift-klick och Ctrl+Q gör ett byte i taget. Om du avbryter ett stoppas klicket, och bytena före det står kvar. Inga fält kan ändras. Bytet faller också bort om en hanterare ändrar handlarens erbjudanden eller spelarens inventarium, markör, valda snabbfältsplats, meny, värld, spelläge eller position. Att döda spelaren eller ta bort handlaren sker först när hela klicket är klart, så avbryt också.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Bybon eller den kringresande handlaren. |
+| `offer` | `i32` | nej | Erbjudandets plats i handlarens lista, från noll. |
+| `cost` | `item` | nej | Vad bytet tar av det första föremålet det kräver, med eventuell rabatt. |
+| `second_cost` | `item` | nej | Vad det tar av det andra föremålet, om det kräver ett. Valfritt. |
+| `result` | `item` | nej | Vad bytet ger. |
+| `batch` | `i32` | nej | Bytets nummer i det här klicket, från ett. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
+| `button` | `i32` | nej | Musknappen eller tangenten för snabbfältet. |
+
+## player_station_take
+
+En spelare ska just ta resultatet från en stenskärare, en vävstol eller ett kartritningsbord. Händelsen utlöses en gång per uttag, innan något har förbrukats, och bara om uttaget skulle gå igenom. Shift-klick, Ctrl+Q och dubbelklick tar ett resultat i taget. Om du avbryter ett uttag stoppas klicket, och uttagen före det står kvar. Inga fält kan ändras. Uttaget faller också bort om en hanterare ändrar det som är valt i menyn eller spelarens inventarium, markör, valda snabbfältsplats, meny, värld, spelläge eller position. Att döda spelaren eller ta bort blocket sker först när hela klicket är klart, så avbryt också. Menyer från `inventory_open_virtual` utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Blocket i spelarens värld. Utelämnas för en meny som öppnades utan ett block. Valfritt. |
+| `station` | [`enum:Station`](types.md#station) | nej | Vilket block det är. Senare versioner kan lägga till fler. |
+| `recipe` | `str` | nej | Receptets id, bara för en stenskärare. Valfritt. |
+| `inputs` | `nbt` | nej | Hela indatastackarna före det här uttaget, med platsen som nyckel. En stenskärare har bara `0`. En vävstol har baneret i `0`, färgämnet i `1` och ett eventuellt mönster i `2`. Ett kartritningsbord har kartan i `0` och det som läggs till i `1`. Tomma platser utelämnas. |
+| `result` | `item` | nej | Resultatet som menyn visar det. En karta som förstoras eller låses får sitt nya id efter händelsen. |
+| `batch` | `i32` | nej | Uttagets nummer i det här klicket, från ett. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
+| `button` | `i32` | nej | Musknappen eller tangenten för snabbfältet. |

@@ -1,0 +1,337 @@
+/// What a player asks for and plugins may refuse or change: falling asleep, a game mode, the text of
+/// a sign and of a book. A plugin also hears them get up and the custom clicks their client sends.
+module test.plugin_player_choices
+
+import nbt.tag.{Tag}
+import plugin.loader.{Notice}
+import protocol.common.{ClickPayload, ServerboundCustomClickAction}
+import protocol.play.{ClientboundSetPlayerInventory, ServerboundChangeGameMode, ServerboundEditBook, ServerboundPlayerCommand, ServerboundSignUpdate}
+import protocol.state.{State}
+import resources.identifier.{Identifier}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
+import world.pos.{BlockPos}
+
+const CODE: str = #"
+import calcite.{AbiError, BlockPos, GAME_MODE_ADVENTURE, GAME_MODE_CREATIVE, GAME_MODE_SPECTATOR, GlobalCtx, LOG_LEVEL_INFO, REGISTRY_ITEM, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, Part, nbt_str, str_field, to_bytes}
+import std.nbt.{Tag, encode_any, parse_snbt}
+
+@plugin(id: "choices", api: "1.180")
+pub struct Choices {
+    journal: Journal
+    beds: Beds
+    woke: Woke
+    modes: Modes
+    signs: Signs
+    signed: Signed
+    books: Books
+    clicks: Clicks
+}
+
+pub struct Journal {}
+
+// A book whose first page comes with the item, so its stacks have no component for it.
+impl Part for Journal {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        var definition = List<u8>()
+        encode_any(parse_snbt("\{base:'minecraft:writable_book',max_stack:1,components:\{writable_book_content:\{pages:[\{raw:'Notes'\}]\}\}\}")!, mut definition)
+        _ = try ctx.registry_register(REGISTRY_ITEM, String("journal"), definition)
+    }
+}
+
+fn say(ctx: RegionCtx, text: String) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, text)
+}
+
+fn texts(e: Event, name: str) -> List<String> {
+    let Tag.List(items) = e.fields[name] else panic("{name} isn't a list")
+    return items.map(|t| nbt_str(t)!)
+}
+
+fn listed(values: List<String>) -> Tag {
+    return Tag.List(values.map(|v| Tag.String(v.copy())))
+}
+
+fn change(ctx: RegionCtx, name: str, value: Tag) ! AbiError {
+    try ctx.event_set_field(name, to_bytes(value))
+}
+
+fn refused(ctx: RegionCtx, name: str, value: Tag) {
+    let err(failure) = change(ctx, name, value) else panic("took a wrong {name}")
+    assert(failure.code == STATUS_BAD_ARGUMENT)
+}
+
+@on("player_bed_enter")
+pub fn beds(ctx: RegionCtx, e: Event) ! AbiError {
+    let pos = e.get<BlockPos>("pos")!
+    try say(ctx, "bed {pos.x}")
+    if pos.x == 2 { try Event.cancel(ctx, true) }
+}
+
+@on("player_bed_leave")
+pub fn woke(ctx: RegionCtx, e: Event) ! AbiError {
+    let pos = e.get<BlockPos>("pos")!
+    try say(ctx, "up {pos.x}")
+    let err(failure) = Event.cancel(ctx, true) else panic("cancelled getting up")
+    assert(failure.code == STATUS_DENIED)
+}
+
+@on("player_game_mode_change")
+pub fn modes(ctx: RegionCtx, e: Event) ! AbiError {
+    let (old, new) = (e.get<u32>("old")!, e.get<u32>("new")!)
+    try say(ctx, "mode {old} to {new} by {e.get<u32>("cause")!}")
+    if new == GAME_MODE_ADVENTURE { try Event.cancel(ctx, true) }
+    if new == GAME_MODE_SPECTATOR {
+        // Another one in its place, which nobody is asked about.
+        try Event.cancel(ctx, true)
+        try ctx.player_set_game_mode(e.player("player")!, GAME_MODE_CREATIVE)
+    }
+}
+
+@on("player_sign_change")
+pub fn signs(ctx: RegionCtx, e: Event) ! AbiError {
+    let lines = texts(e, "lines")
+    assert(lines.len() == 4)
+    try say(ctx, "sign {e.get<bool>("front")!} {lines.join("/")}")
+    refused(ctx, "lines", listed(["a", "b", "c"]))
+    refused(ctx, "lines", listed(["a", "b", "c", "d\ne"]))
+    refused(ctx, "lines", listed(["a", "b", "c", "x".repeat(385)]))
+    if lines[0] == "no" { try Event.cancel(ctx, true) }
+    if lines[0] == "shop" { try change(ctx, "lines", listed(["[Shop]", lines[1].copy(), "", "open"])) }
+}
+
+@on("player_sign_change", priority: Priority.Observe)
+pub fn signed(ctx: RegionCtx, e: Event) ! AbiError {
+    let lines = texts(e, "lines")
+    try say(ctx, "left {lines[0]} {try ctx.event_cancelled()}")
+}
+
+@on("player_book_edit")
+pub fn books(ctx: RegionCtx, e: Event) ! AbiError {
+    let pages = texts(e, "pages")
+    let title = str_field(e.fields, ["title"])!
+    let unsigned = title == none
+    try say(ctx, "book {e.get<i32>("slot")!} {pages.join("/")} {title ?? String("unsigned")}")
+    refused(ctx, "pages", listed(["x".repeat(1025)]))
+    if unsigned {
+        refused(ctx, "title", Tag.String("Mine"))
+    } else {
+        var edit = e.copy()
+        let err(gone) = edit.unset(ctx, "title") else panic("took the title away")
+        assert(gone.code == STATUS_BAD_ARGUMENT)
+        refused(ctx, "title", Tag.String("x".repeat(33)))
+        try change(ctx, "title", Tag.String("Better"))
+    }
+    if pages[0] == "no" { try Event.cancel(ctx, true) }
+    if pages[0] == "draft" { try change(ctx, "pages", listed(["edited", "more"])) }
+}
+
+@on("player_custom_click")
+pub fn clicks(ctx: RegionCtx, e: Event) ! AbiError {
+    try say(ctx, "click {nbt_str(e.fields["action"])!} {str_field(e.fields, ["payload"])! ?? "nothing"}")
+}
+"#
+
+fn heard(rig: mut Rig) -> String {
+    let d = mut rig.server.driver.value else panic("no plugin")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out.join(", ")
+}
+
+fn expect(rig: mut Rig, want: String) {
+    let got = heard(mut rig)
+    assert(got == want, "heard [{got}], want [{want}]")
+}
+
+fn test(rig: mut Rig, condition: String, want: bool) {
+    let got = answer(mut rig, "execute if {condition}")
+    assert(got.contains("Test passed") == want, "{condition}: {got}")
+}
+
+const PAGES: str = "data get entity Alex Inventory[0].components"
+
+// How often the client was sent the inventory slot 0 on its own since it was last asked.
+fn slots_sent(rig: mut Rig, client: usize) -> i32 {
+    var n = 0
+    let packets = rig.clients[client].play_bytes.copy() ?? List<(i32, List<u8>)>()
+    for (id, _) in packets {
+        if id == ClientboundSetPlayerInventory.id(State.Play) { n += 1 }
+    }
+    rig.clients[client].play_bytes = some([])
+    return n
+}
+
+fn scene(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule advance_time false")
+    rig.console("time set 18000")
+    let alex = rig.join("Alex")
+    rig.console("op Alex")
+    rig.tick_n(2)
+    _ = heard(mut rig)
+
+    // Game modes: a command, the client's own switcher and a refusal.
+    rig.console("gamemode creative Alex")
+    rig.console("gamemode survival Alex")
+    expect(mut rig, "mode 0 to 1 by 0, mode 1 to 0 by 0")
+    rig.send(alex, packet(ServerboundChangeGameMode { mode: 1 }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, "mode 0 to 1 by 1")
+    rig.console("gamemode adventure Alex")
+    expect(mut rig, "mode 1 to 2 by 0")
+    test(mut rig, String("entity @a[gamemode=creative]"), true)
+    rig.console("gamemode survival Alex")
+    rig.console("gamemode spectator Alex")
+    rig.tick()
+    expect(mut rig, "mode 1 to 0 by 0, mode 0 to 3 by 0")
+    test(mut rig, String("entity @a[gamemode=creative]"), true)
+
+    // The bed at 2 is refused, the one at 1 is slept in.
+    rig.console("fill 1 -60 3 2 -60 3 minecraft:red_bed[part=head,facing=south]")
+    rig.console("fill 1 -60 2 2 -60 2 minecraft:red_bed[part=foot,facing=south]")
+    rig.send(alex, use_on(BlockPos { x: 2, y: -60, z: 3 }, 1))
+    rig.tick()
+    expect(mut rig, "bed 2")
+    test(mut rig, String("block 2 -60 3 minecraft:red_bed[occupied=true]"), false)
+    rig.send(alex, use_on(BlockPos { x: 1, y: -60, z: 3 }, 2))
+    rig.tick()
+    expect(mut rig, "bed 1")
+    test(mut rig, String("block 1 -60 3 minecraft:red_bed[occupied=true]"), true)
+    let entity = rig.clients[alex].id
+    rig.send(alex, packet(ServerboundPlayerCommand { entity_id: entity, action: 0, data: 0 }, State.Play))
+    rig.tick()
+    expect(mut rig, "up 1")
+    test(mut rig, String("block 1 -60 3 minecraft:red_bed[occupied=true]"), false)
+    rig.accept_pending(alex)
+    // A hit wakes them too.
+    rig.send(alex, use_on(BlockPos { x: 1, y: -60, z: 3 }, 3))
+    rig.tick()
+    expect(mut rig, "bed 1")
+    rig.console("damage Alex 1 minecraft:out_of_world")
+    expect(mut rig, "up 1")
+    test(mut rig, String("block 1 -60 3 minecraft:red_bed[occupied=true]"), false)
+    rig.accept_pending(alex)
+
+    // Signs: as written, changed and refused.
+    rig.console("tp Alex 0.5 -60 0.5")
+    rig.accept_pending(alex)
+    let at = BlockPos { x: 0, y: -60, z: 2 }
+    rig.console("setblock 0 -60 2 minecraft:oak_sign[rotation=8]")
+    var sequence = 4
+    for (first, second, kept) in [("plain", "text", "plain"), ("shop", "10", "[Shop]"), ("no", "way", "[Shop]")] {
+        rig.send(alex, use_on(at, sequence))
+        sequence += 1
+        rig.tick()
+        rig.send(alex, packet(ServerboundSignUpdate { pos: at, line0: String(first), line1: String(second), line2: String(), line3: String(), slot: 1 }, State.Play))
+        rig.tick_n(2)
+        expect(mut rig, "sign true {first}/{second}//, left {if first == "shop" { "[Shop]" } else { first }} {first == "no"}")
+        let said = answer(mut rig, "data get block 0 -60 2 front_text.messages[0]")
+        assert(said.contains("\"{kept}\""), "the sign after {first}: {said}")
+    }
+    let last = answer(mut rig, "data get block 0 -60 2 front_text.messages[3]")
+    assert(last.contains("\"open\""), last)
+
+    // Books: refused and shown as it was, changed, then signed under another title.
+    rig.console("item replace entity Alex hotbar.0 with minecraft:writable_book[writable_book_content=\{pages:[\"first\"]\}]")
+    rig.tick_n(2)
+    rig.clients[alex].play_bytes = some([])
+    rig.send(alex, packet(ServerboundEditBook { slot: 0, pages: ["no"], title: none }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, "book 0 no unsigned")
+    assert(slots_sent(mut rig, alex) == 1, "the client isn't shown the book as it was")
+    assert(answer(mut rig, PAGES).contains("\"first\""))
+    rig.send(alex, packet(ServerboundEditBook { slot: 0, pages: ["draft"], title: none }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, "book 0 draft unsigned")
+    assert(slots_sent(mut rig, alex) == 1, "the client isn't shown the changed book")
+    let edited = answer(mut rig, PAGES)
+    assert(edited.contains("\"edited\"") and edited.contains("\"more\""), edited)
+    rig.send(alex, packet(ServerboundEditBook { slot: 0, pages: ["done"], title: some("Mine") }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, "book 0 done Mine")
+    let signed = answer(mut rig, PAGES)
+    assert(signed.contains("\"Better\"") and signed.contains("written_book_content") and signed.contains("done"), signed)
+    // It's a written book now, so there's nothing to ask about.
+    rig.send(alex, packet(ServerboundEditBook { slot: 0, pages: ["again"], title: none }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, "")
+
+    // A plugin's book, whose pages come with the item, is asked about like any other.
+    rig.console("item replace entity Alex hotbar.0 with choices:journal")
+    rig.tick_n(2)
+    rig.clients[alex].play_bytes = some([])
+    rig.send(alex, packet(ServerboundEditBook { slot: 0, pages: ["no"], title: none }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, "book 0 no unsigned")
+    assert(slots_sent(mut rig, alex) == 1, "the client isn't shown the journal as it was")
+    test(mut rig, String("items entity Alex hotbar.0 choices:journal[writable_book_content=\{pages:[\"Notes\"]\}]"), true)
+    rig.send(alex, packet(ServerboundEditBook { slot: 0, pages: ["draft"], title: none }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, "book 0 draft unsigned")
+    let journal = answer(mut rig, PAGES)
+    assert(journal.contains("\"edited\"") and journal.contains("\"more\""), journal)
+    rig.send(alex, packet(ServerboundEditBook { slot: 0, pages: ["done"], title: some("Mine") }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, "book 0 done Mine")
+    let kept = answer(mut rig, PAGES)
+    assert(kept.contains("\"Better\"") and kept.contains("written_book_content") and kept.contains("done"), kept)
+
+    rig.send(alex, packet(ServerboundCustomClickAction { action: Identifier.parse("shop:buy")!, payload: ClickPayload { tag: some(Tag.Str("apple")) } }, State.Play))
+    rig.send(alex, packet(ServerboundCustomClickAction { action: Identifier.parse("shop:close")!, payload: ClickPayload { tag: none } }, State.Play))
+    // One of the server's own dialogs' that isn't open.
+    rig.send(alex, packet(ServerboundCustomClickAction { action: Identifier.parse("calcite:dialog")!, payload: ClickPayload { tag: none } }, State.Play))
+    rig.tick()
+    expect(mut rig, "click shop:buy apple, click shop:close nothing")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_CHOICES_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["choices"], join(dir.copy(), "world"), exists("{dir}/plugins/choices.wasm"), items: true)
+        var rig = start
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_CHOICES_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["choices"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/choices.wasm"), items: true)
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_CHOICES_FIXTURES")
+    let publish = "CALCITE_BUILD_CHOICES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["choices"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "choices", String(CODE), "\"events\", \"world_write\", \"player_admin\", \"registries\"", runtime == "wasm", "1.180"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_player_choices", "CALCITE_CHOICES_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_player_choices", "CALCITE_CHOICES_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} choices and 1 and 4 worker replay")
+    }
+    println("ok")
+}

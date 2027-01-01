@@ -276,7 +276,7 @@ Legacy x86-64-v2 构建（见[下载每夜构建](start.md#download-a-nightly)�
 - `usize` 和 `isize` 是 32 位，而不是 64 位。
 - `plugin-heap-mb` 限制的是它每个实例的内存，而不是单次调用占用的内存。这部分内存在调用之间保留，且不会缩小。它的调用共用一个实例，地形插件另有最多 16 个实例用于世界生成阶段。
 - 超出时间预算的调用会在当前位置被停止，大约超出 1 ms（Windows 上为 16 ms）。原生调用只有在带燃料构建时才会在燃料耗尽时被停止，返回过晚的调用计为一次故障。
-- 发生 panic、陷阱或调用因超出预算被停止后，插件的下一次调用会在新的实例中运行，因此它保留在自己内存中的内容会丢失。服务器替它保管的内容（例如数据和任务）会保留。请求 `hold_tick` 的插件不会得到新的实例：在它被重新加载或停用之前，之后的调用都会出现故障。
+- 发生 panic、陷阱或调用因超出预算被停止后，插件的下一次调用会在新的实例中运行，因此它保留在自己内存中的内容会丢失。服务器替它保管的内容（例如数据和任务）会保留。请求 `hold_tick` 的插件（例如从 Java 转换来的插件）会在该刻结束时从头重新启动，并丢失未保存的内容。
 
 回放会用当前的 `calcite.properties` 运行 `plugins/` 中的插件，而不管录制时运行的是什么。用不同的 `wasm-plugins` 回放录制，只有在两种构建行为相同时才会一致。
 
@@ -306,7 +306,7 @@ heap-mb = 512
 
 开发时，只将源码可信的插件 ID 加入 `trusted-source-plugins`，用逗号分隔。这允许使用 `--safe-only` 构建，不会授予额外的宿主权限，也不允许加载预编译库。它不是沙箱：即使是辅助模块也能写入文件或停止服务端。使用 `unsafe`、`extern`、C（`[c]`）或额外依赖的插件需要改用 `trusted-plugins`。
 
-`--dev` 和 `compile-source-plugins` 都不会自动信任插件。对于文件夹、包内源码和缓存的构建，Calcite 都会检查信任设置，并根据构建记录校验缓存的库。请确保 `plugins/` 和 `cache/plugins/` 由服务端控制。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。
+`--dev` 和 `compile-source-plugins` 都不会自动信任插件。对于文件夹、包内源码和缓存的构建，Calcite 都会检查信任设置，并根据构建记录校验缓存的库。请确保 `plugins/` 和 `cache/plugins/` 由服务端控制。`cache/plugins/compiled/` 保存 WebAssembly 插件编译后的代码，这样启动时无需重新编译。它占用的空间最多约为 `.wasm` 文件的三倍，可以在服务端停止时删除。导致服务端崩溃的插件会被隔离，直到执行 `quarantine release <id>`。
 
 [相机和边界](../plugins/virtual-objects.md#camera-and-border)按玩家设置。[声音和粒子](../plugins/worlds-and-blocks.md)可以发送给单个玩家或附近玩家。
 
