@@ -4,7 +4,7 @@ import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
 import jrt.block_data.{block_table}
 import jrt.boxes.{float_box, int_value}
-import jrt.classes.{BYTE_ARRAY, ERROR_WORDS, LINKED_HASH_MAP, MINECRAFT_ITEM_STACK, NBT_COMPOUND, NBT_LIST, NBT_OPS, REGISTRY_OPS}
+import jrt.classes.{BYTE_ARRAY, ERROR_WORDS, LINKED_HASH_MAP, MINECRAFT_ITEM_STACK, NBT_COMPOUND, NBT_LIST, NBT_OPS, NULL_POINTER_EXCEPTION, REGISTRY_OPS, RUNTIME_EXCEPTION}
 import jrt.buffers
 import jrt.data.{Data}
 import jrt.lists
@@ -21,8 +21,9 @@ import jrt.minecraft_stacks as stacks
 import jrt.minecraft_text as texts
 import jrt.minecraft_upgrades as upgrades
 import jrt.object.{box_int, new_table}
+import jrt.optionals.{of_nullable}
 import jrt.streams.{stream_of_ints, stream_of_list, to_list}
-import jrt.vm.{Vm}
+import jrt.vm.{MESSAGE, Vm}
 import std.nbt.{parse_snbt}
 
 fn main() {
@@ -37,6 +38,7 @@ fn main() {
         ("what_a_stack_has", what_a_stack_has),
         ("older_data", older_data),
         ("states_and_boxes_of_them", states_and_boxes_of_them),
+        ("legacy_data_result", legacy_data_result),
     ]
     for (name, part) in parts {
         var faults: List<String> = []
@@ -439,4 +441,89 @@ fn a_text_in_nbt(faults: mut List<String>) {
     let number = tag(mut vm, "[I;1]")
     let no_text = codecs.decode_text(mut vm, codec, it, number)!
     want(mut faults, vm.class_of(no_text)! == ERROR_WORDS, "numbers aren't a text")
+}
+
+// Stand-in DFU DataResult: a 3-element list [value_or_null, partial_or_null, error_message_or_null].
+fn fake_result_optional(vm: mut Vm, res: Ref) -> Ref ! Thrown {
+    let items = try vm.items(res)
+    return of_nullable(mut vm, items[0])
+}
+
+fn fake_result_partial(vm: mut Vm, res: Ref, on_error: Ref) -> Ref ! Thrown {
+    let items = try vm.items(res)
+    if items[2] != NULL {
+        try (vm.hooks.accept)(mut vm, on_error, items[2])
+    }
+    return of_nullable(mut vm, if items[0] != NULL { items[0] } else { items[1] })
+}
+
+fn fake_result_error(vm: mut Vm, res: Ref) -> Ref ! Thrown {
+    let items = try vm.items(res)
+    return of_nullable(mut vm, if items[2] != NULL { res } else { NULL })
+}
+
+fn fake_result_error_message(vm: mut Vm, err_obj: Ref) -> Ref ! Thrown {
+    return try lists.get(mut vm, err_obj, 2)
+}
+
+fn collect_error(vm: mut Vm, target: Ref, item: Ref) ! Thrown {
+    _ = try lists.add(mut vm, target, item)
+}
+
+fn legacy_data_result(faults: mut List<String>) {
+    var vm = start()
+    vm.hooks.result_optional = fake_result_optional
+    vm.hooks.result_partial = fake_result_partial
+    vm.hooks.result_error = fake_result_error
+    vm.hooks.result_error_message = fake_result_error_message
+    vm.hooks.accept = collect_error
+
+    let ok_val = vm.new_text("good")
+    let partial_val = vm.new_text("half")
+    let msg = vm.new_text("bad input")
+    let success = vm.new_list([ok_val, NULL, NULL])
+    let partial_err = vm.new_list([NULL, partial_val, msg])
+    let hard_err = vm.new_list([NULL, NULL, msg])
+
+    // Success returns its value without invoking onError.
+    let log1 = vm.new_list([])
+    want(mut faults, codecs.result_or_throw_legacy(mut vm, success, false, log1)! == ok_val, "success with allowPartial=false")
+    want(mut faults, codecs.result_or_throw_legacy(mut vm, success, true, log1)! == ok_val, "success with allowPartial=true")
+    want(mut faults, vm.items(log1)!.is_empty(), "success does not invoke onError")
+
+    // Error with partial + allowPartial=true invokes onError and returns partial.
+    let log2 = vm.new_list([])
+    want(mut faults, codecs.result_or_throw_legacy(mut vm, partial_err, true, log2)! == partial_val, "partial error with allowPartial=true returns partial")
+    let seen2 = vm.items(log2)!
+    want(mut faults, seen2.len() == 1 and vm.text(seen2[0])! == "bad input", "partial error invokes onError once")
+
+    // Error with partial + allowPartial=false invokes onError and throws RuntimeException with message.
+    let log3 = vm.new_list([])
+    match codecs.result_or_throw_legacy(mut vm, partial_err, false, log3) {
+        ok(_) => faults.push("partial error with allowPartial=false should throw"),
+        err(e) => {
+            let ex = vm.caught(e)
+            want(mut faults, vm.class_at(ex) == RUNTIME_EXCEPTION and vm.text(vm.peek_r(ex, MESSAGE))! == "bad input", "throws RuntimeException with error message")
+        },
+    }
+    let seen3 = vm.items(log3)!
+    want(mut faults, seen3.len() == 1 and vm.text(seen3[0])! == "bad input", "partial error with allowPartial=false still invokes onError")
+
+    // Error without partial throws even when allowPartial=true.
+    let log4 = vm.new_list([])
+    match codecs.result_or_throw_legacy(mut vm, hard_err, true, log4) {
+        ok(_) => faults.push("hard error should throw even with allowPartial=true"),
+        err(e) => {
+            let ex = vm.caught(e)
+            want(mut faults, vm.class_at(ex) == RUNTIME_EXCEPTION and vm.text(vm.peek_r(ex, MESSAGE))! == "bad input", "hard error throws RuntimeException")
+        },
+    }
+    let seen4 = vm.items(log4)!
+    want(mut faults, seen4.len() == 1 and vm.text(seen4[0])! == "bad input", "hard error invokes onError")
+
+    // Null receiver throws NullPointerException.
+    match codecs.result_or_throw_legacy(mut vm, NULL, false, log4) {
+        ok(_) => faults.push("null DataResult should throw"),
+        err(e) => want(mut faults, vm.class_at(vm.caught(e)) == NULL_POINTER_EXCEPTION, "null DataResult throws NPE"),
+    }
 }

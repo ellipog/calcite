@@ -8,6 +8,7 @@ import jrt.enchants.{enchantment_key, enchantment_ref}
 import jrt.enums_bukkit.{find_constant}
 import jrt.lists
 import jrt.minecraft_codecs as texts_of
+import jrt.minecraft_component_maps as component_maps
 import jrt.minecraft_item_codecs as codecs
 import jrt.minecraft_item_values as values
 import jrt.minecraft_items as items
@@ -29,6 +30,7 @@ fn main() {
     let parts: List<(str, fn(mut List<String>))> = [
         ("plain_ones", plain_ones),
         ("data_of_plugins", data_of_plugins),
+        ("custom_data_get_unsafe", custom_data_get_unsafe),
         ("a_lore", a_lore),
         ("a_tooltip", a_tooltip),
         ("enchanting", enchanting),
@@ -124,6 +126,89 @@ fn data_of_plugins(faults: mut List<String>) {
     let none_of_it = values.no_data(mut vm)
     want(mut faults, values.has_no_data(vm, none_of_it)! and not values.has_no_data(vm, held)! and vm.class_at(held) == MINECRAFT_CUSTOM_DATA, "one of them is empty")
     want(mut faults, not values.is_same_value(vm, held, none_of_it)!, "they aren't the same")
+}
+
+fn custom_data_get_unsafe(faults: mut List<String>) {
+    var vm = start()
+    let tag = nbt.new_tag(mut vm, parse_snbt("\{a:1,b:\{c:\"x\"\},list:[\"one\"]\}")!)!
+    let data = values.data_of(mut vm, tag)!
+    let stone = stack(mut vm, "minecraft:stone")
+    let which = items.component_constant(mut vm, "CUSTOM_DATA")!
+    _ = items.set_component(mut vm, stone, which, data)!
+
+    // getUnsafe returns the same live CompoundTag across calls and writes back to the item and CustomData.
+    let held = items.get_component(mut vm, stone, which)!
+    let live = values.unsafe_data(mut vm, held)!
+    let live_again = values.unsafe_data(mut vm, held)!
+    want(mut faults, live == live_again, "getUnsafe should return the same live CompoundTag")
+
+    let key_a = vm.new_text("a")
+    let key_b = vm.new_text("b")
+    let key_c = vm.new_text("c")
+    let key_list = vm.new_text("list")
+    let key_added = vm.new_text("added")
+    let empty_text = vm.new_text("")
+    let yes_text = vm.new_text("yes")
+    let updated_text = vm.new_text("updated")
+
+    // Top-level put and remove write back to both CustomData and the owning item.
+    nbt.put_int(mut vm, live, key_a, 42)!
+    nbt.put_string(mut vm, live, key_added, yes_text)!
+    let fresh = items.get_component(mut vm, stone, which)!
+    let fresh_copy = values.copy_data(mut vm, fresh)!
+    want(mut faults, nbt.int_or(mut vm, fresh_copy, key_a, 0)! == 42, "top-level putInt did not write back: {saved(vm, stone, "custom_data")}")
+    let added_val = nbt.string_or(mut vm, fresh_copy, key_added, empty_text)!
+    want(mut faults, vm.text(added_val)! == "yes", "top-level putString did not write back")
+
+    // Mutating copyTag() stays detached from the item.
+    nbt.put_int(mut vm, fresh_copy, key_a, 999)!
+    let held_after_copy = items.get_component(mut vm, stone, which)!
+    let after_copy = values.copy_data(mut vm, held_after_copy)!
+    want(mut faults, nbt.int_or(mut vm, after_copy, key_a, 0)! == 42, "copyTag mutation should not write back")
+
+    // Nested compound and list mutations write back to the item.
+    let nested = nbt.child(mut vm, live, key_b)!
+    nbt.put_string(mut vm, nested, key_c, updated_text)!
+    let list_tag = nbt.child(mut vm, live, key_list)!
+    let two_tag = nbt.new_tag(mut vm, Tag.String("two"))!
+    _ = nbt.list_add(mut vm, list_tag, two_tag)!
+    _ = nbt.remove(mut vm, live, key_added)!
+    let held_after_nested = items.get_component(mut vm, stone, which)!
+    let after_nested = values.copy_data(mut vm, held_after_nested)!
+    let after_b = nbt.child(mut vm, after_nested, key_b)!
+    let after_c = nbt.string_or(mut vm, after_b, key_c, empty_text)!
+    want(mut faults, vm.text(after_c)! == "updated", "nested compound mutation did not write back: {saved(vm, stone, "custom_data")}")
+    let after_list = nbt.child(mut vm, after_nested, key_list)!
+    let list_second = nbt.string_at_or(vm, after_list, 1, empty_text)!
+    want(mut faults, vm.text(list_second)! == "two", "nested list mutation did not write back: {saved(vm, stone, "custom_data")}")
+    want(mut faults, not nbt.contains(mut vm, after_nested, key_added)!, "remove did not write back")
+
+    // getComponents().get(CUSTOM_DATA).getUnsafe() also writes back to the item.
+    let comps = component_maps.all_of(mut vm, stone)!
+    let from_map = component_maps.get(mut vm, comps, which)!
+    let map_live = values.unsafe_data(mut vm, from_map)!
+    nbt.put_int(mut vm, map_live, key_a, 77)!
+    let held_after_map = items.get_component(mut vm, stone, which)!
+    let after_map = values.copy_data(mut vm, held_after_map)!
+    want(mut faults, nbt.int_or(mut vm, after_map, key_a, 0)! == 77, "getComponents().get().getUnsafe() did not write back")
+
+    // Replacing or removing the component detaches older live views so they cannot clobber the item.
+    let rep_tag = nbt.new_tag(mut vm, parse_snbt("\{a:100\}")!)!
+    let replacement = values.data_of(mut vm, rep_tag)!
+    _ = items.set_component(mut vm, stone, which, replacement)!
+    nbt.put_int(mut vm, live, key_a, 1234)!
+    let held_after_replace = items.get_component(mut vm, stone, which)!
+    let after_replace = values.copy_data(mut vm, held_after_replace)!
+    want(mut faults, nbt.int_or(mut vm, after_replace, key_a, 0)! == 100, "stale live view clobbered replaced component: {saved(vm, stone, "custom_data")}")
+    // Mutating the stale live view still updates its own CustomData object.
+    let stale_copy = values.copy_data(mut vm, held)!
+    want(mut faults, nbt.int_or(mut vm, stale_copy, key_a, 0)! == 1234, "stale CustomData did not reflect its own live mutation")
+
+    // Removing the component also detaches its live view.
+    let rep_live = values.unsafe_data(mut vm, replacement)!
+    _ = items.remove_component(mut vm, stone, which)!
+    nbt.put_int(mut vm, rep_live, key_a, 555)!
+    want(mut faults, not items.has_component(mut vm, stone, which)!, "mutating removed CustomData resurrected component on item")
 }
 
 fn a_lore(faults: mut List<String>) {
