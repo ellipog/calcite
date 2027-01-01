@@ -1,0 +1,130 @@
+/// The compiled code of WASM plugins, kept between starts (CAL-3182, D3054): Wasmtime makes a plugin's module
+/// machine code, which takes seconds for a large one, and gives it as bytes that a later start reads back in a
+/// fraction of that. Each is a file in `cache/plugins/compiled/`, named for the module, the Wasmtime library
+/// and the engine's setup, and ends in the SHA-256 of its name and what's before.
+///
+/// Wasmtime runs what it's given back as it is. The sum finds a file that's damaged or cut short, not one that
+/// somebody made: who can write here can also replace the libraries `cache/plugins/` holds for native
+/// plugins. A WASM plugin has no call that reaches it.
+module plugin.kept_code
+
+import plugin.cache.{cache_directory}
+import std.bytes.{hex}
+import std.fs.{Kind, create_new, kind, list, metadata, read, remove_file, rename, set_mode}
+import std.hash.{Algorithm, Digest, file_digest, sha256}
+import std.path.{join, parts}
+import std.uuid.{Uuid}
+
+/// The folder of the plugin cache with the code.
+pub const FOLDER: str = "compiled"
+// Raised with what a file holds.
+const FORMAT: str = "calcite compiled code 1"
+// The bytes of a SHA-256.
+const SUM: usize = 32
+
+/// Which file a library was as it was opened, so that its bytes are looked at only where they matter.
+pub struct LibraryStamp {
+    path: String
+    size: u64
+    modified_ms: i64
+}
+
+impl LibraryStamp {
+    /// The file at `path` now, or none where that can't be told, as for a name without a folder: the system
+    /// looks for one of those in places of its own.
+    pub fn of(path: String) -> LibraryStamp? {
+        if parts(path.copy()).len() < 2 { return none }
+        let ok(m) = metadata(path.copy()) else return none
+        return some(LibraryStamp { path: path.copy(), size: m.size, modified_ms: m.modified.unix_ms })
+    }
+
+    // The SHA-256 of the library, or none where the file is another by now, as after an update: the library
+    // that was opened isn't on the disk any more.
+    fn sum(self) -> List<u8>? {
+        let ok(sum) = file_digest(Algorithm.Sha256, self.path.copy()) else return none
+        let now = LibraryStamp.of(self.path.copy()) else return none
+        return if now.size == self.size and now.modified_ms == self.modified_ms { some(sum) } else { none }
+    }
+}
+
+/// The folder with the code, for one library and one setup of its engine.
+pub struct KeptCode {
+    dir: String
+    made_by: List<u8>
+}
+
+impl KeptCode {
+    /// The code in `dir` that `library` made for an engine set up as `setup` tells, or none where the library
+    /// can't be told from another.
+    pub fn open(dir: String, library: LibraryStamp, setup: String) -> KeptCode? {
+        let sum = library.sum() else return none
+        var d = Digest.new(Algorithm.Sha256)
+        d.add("{FORMAT}\n{setup}\n".to_bytes())
+        d.add(sum)
+        return some(KeptCode { dir: dir.copy(), made_by: d.finish() })
+    }
+
+    /// The name of the file with the code of the module `bytes`.
+    pub fn name(self, bytes: List<u8>) -> String {
+        var d = Digest.new(Algorithm.Sha256)
+        d.add(self.made_by)
+        d.add(sha256(bytes))
+        return hex(d.finish())
+    }
+
+    /// The code kept as `name`, or none where there's none or it isn't as it was written.
+    pub fn read(self, name: String) -> List<u8>? {
+        if let err(_) = cache_directory(self.dir.copy()) { return none }
+        let path = join(self.dir.copy(), name.copy())
+        // Never through a link.
+        let ok(some(Kind.File)) = kind(path.copy()) else return none
+        let ok(whole) = read(path) else return none
+        var code = whole
+        if code.len() <= SUM { return none }
+        let at = code.len() - SUM
+        var said = List<u8>()
+        for i in at..code.len() { said.push(code[i]) }
+        code.truncate(at)
+        return if sum_of(name, code) == said { some(code) } else { none }
+    }
+
+    /// Keeps `code` as `name` for the next start. Where it can't, that one compiles the module again.
+    pub fn keep(self, name: String, code: own List<u8>) {
+        if let err(_) = cache_directory(self.dir.copy()) {
+            if let err(_) = cache_directory(self.dir.copy(), true) { return }
+            // Only the server's own account may put anything here.
+            if let err(_) = set_mode(self.dir.copy(), 0o700) { return }
+        }
+        let sum = sum_of(name.copy(), code)
+        let end = u64(code.len())
+        let part = join(self.dir.copy(), "{name}.{Uuid.random()}.part")
+        let ok(file) = create_new(part.copy(), 0o600) else return
+        var whole = true
+        if let err(_) = file.write_parts([(0u64, code), (end, sum)], false) { whole = false }
+        if let err(_) = file.close() { whole = false }
+        if whole {
+            if let ok = rename(part.copy(), join(self.dir.copy(), name)) { return }
+        }
+        if let err(_) = remove_file(part) {}
+    }
+}
+
+/// Removes what's in `dir` but the code `used` names.
+pub fn prune_code(dir: String, used: Set<String>) {
+    if let err(_) = cache_directory(dir.copy()) { return }
+    let ok(names) = list(dir.copy()) else return
+    for name in names {
+        if used.contains(name.copy()) { continue }
+        let path = join(dir.copy(), name)
+        if let ok(some(Kind.File)) = kind(path.copy()) {
+            if let err(_) = remove_file(path) {}
+        }
+    }
+}
+
+fn sum_of(name: String, code: List<u8>) -> List<u8> {
+    var d = Digest.new(Algorithm.Sha256)
+    d.add(name.to_bytes())
+    d.add(code)
+    return d.finish()
+}

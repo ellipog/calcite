@@ -105,6 +105,7 @@ import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.packs.{FOLDER as PACKS_FOLDER, Pack as PublishedPack, pack_address, read_base}
 import plugin.web.{Place as WebPlace, Route}
+import plugin.kept_code.{FOLDER as CODE_FOLDER, prune_code}
 import plugin.reload.{Held, MADE_FOLDER, MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, prune_folders, run_name}
 import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_FEATURE_TYPES, FEATURE_STORAGE_JOBS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
@@ -263,6 +264,13 @@ pub struct Settings {
 impl Settings {
     pub fn configure_dynamic_worlds(mut self) {
         self.features |= (1u64 << FEATURE_DYNAMIC_WORLDS) | (1u64 << FEATURE_STORAGE_JOBS)
+    }
+
+    // How Wasmtime is opened, with the plugin cache's folder for the code it compiles, or none without it.
+    fn wasm_config(self) -> WasmConfig? {
+        var config = self.wasm.copy() else return none
+        if not self.cache.is_empty() { config.kept = join(self.cache.copy(), CODE_FOLDER) }
+        return some(config)
     }
 }
 
@@ -4655,6 +4663,8 @@ pub struct PluginHost {
     // Load-order slots stay put. A replacement must ask for its own hold.
     // The value is how many server ticks are left, or `PAUSE_HOLD_UNTIL_RELEASED`.
     pause_holds: Map<usize, u32> = Map<usize, u32>()
+    // The names of the compiled code this run's plugins came from, kept by `PruneCache`.
+    code_used: Set<String> = Set<String>()
     /// The locks of the packs `find_packs` made, held until the server stops, so that no other process
     /// clears a pack this one reads.
     pub made_packs: List<Held> = []
@@ -5051,14 +5061,15 @@ impl PluginHost {
             if c.problem != none { continue }
             if c.foreign {
                 if warm.wasm == none {
-                    if let config = settings.wasm {
-                        if let ok(runtime) = unsafe { WasmRuntime.open(config.copy()) } {
+                    if let config = settings.wasm_config() {
+                        if let ok(runtime) = unsafe { WasmRuntime.open(config) } {
                             warm.wasm = some(runtime)
                         }
                     }
                 }
-                let compiled = if let runtime = warm.wasm {
+                let compiled = if let runtime = mut warm.wasm {
                     if let ok(bytes) = wasm_bytes(c.artifact) {
+                        runtime.use_kept_code(bytes.len())
                         if let ok(code) = runtime.compiler().compile(bytes) { some(code) } else { none }
                     } else { none }
                 } else { none }
@@ -5473,6 +5484,8 @@ impl PluginHost {
                 if self.settings.fresh_generator { features |= 1u64 << FEATURE_COMPLETE_WORLDGEN }
                 match self.open_compiled_or_wasm(c.artifact, id, precompiled, c.granted, budgets) {
                     ok(instance) => {
+                        // Also of one whose `on_load` refuses, which may start once its owner has set it up.
+                        self.code_used.insert(instance.kept.copy())
                         backend = Backend.Wasm(instance, HostBox.new(id.copy(), c.granted, features, budgets.limits(false)))
                         loaded = true
                     },
@@ -5667,7 +5680,7 @@ impl PluginHost {
 
     fn open_wasm(mut self, a: Artifact, id: String, granted: u64, budgets: Budgets) -> WasmPlugin ! String {
         if self.wasm == none {
-            let config = self.settings.wasm.copy() else fail id.copy()
+            let config = self.settings.wasm_config() else fail id.copy()
             self.wasm = some(match unsafe { WasmRuntime.open(config) } {
                 ok(runtime) => runtime,
                 err(e) => fail e.message(self.settings.locale),
@@ -5675,8 +5688,9 @@ impl PluginHost {
             self.say_checked()
         }
         let limits = self.wasm_limits(budgets)
-        let engine = self.wasm else fail id.copy()
         let bytes = try wasm_bytes(a)
+        if let runtime = mut self.wasm { runtime.use_kept_code(bytes.len()) }
+        let engine = self.wasm else fail id.copy()
         return match engine.load(id.copy(), bytes, granted, limits) {
             ok(instance) => instance,
             err(e) => fail e.message(self.settings.locale),
@@ -9725,6 +9739,7 @@ impl PluginHost {
                 keep.insert(p.cache_entry.copy())
             }
         }
+        prune_code(join(self.settings.cache.copy(), CODE_FOLDER), self.code_used)
         for sub in [String(""), String("bundles"), String("src")] {
             let dir = if sub.is_empty() { self.settings.cache.copy() } else { join(self.settings.cache.copy(), sub.copy()) }
             if let err(_) = cache_directory(dir.copy()) {
@@ -12160,7 +12175,9 @@ impl PluginHost {
             }
         }
         let queue = Receiver<List<Readied>>()
-        let compiler = if let w = self.wasm { some(w.compiler()) } else { none }
+        // What it compiles isn't kept: a plugin that's worked on is reloaded over and over, each time with
+        // other code, and only a start clears what no plugin uses.
+        let compiler = if let w = self.wasm { some(w.compiler(keeps: false)) } else { none }
         let job = Readying { settings: self.settings.copy(), ids: chosen.copy(), folder: self.reloads.run.copy(), serial: self.reloads.serial, compiler: compiler, out: queue.sender() }
         self.reloads.serial += u32.wrap(chosen.len())
         _ = unsafe { Thread.spawn(job) }

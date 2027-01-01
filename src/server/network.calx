@@ -490,7 +490,7 @@ import worldgen.portal_shape.{find_any_shape}
 import world.block_use.{Handed, Used, User, douse_fire, douse_places, douse_target, item_counts, item_stack, proper_bell_hit, resolves_text, sign_editable, sign_lines_of, styled_line, use_item_on, use_without_item, water_bottle, water_potion}
 import world.level_writer.{UPDATE_ALL, UPDATE_LIMIT, UPDATE_NEIGHBORS, UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, UPDATE_SUPPRESS_DROPS}
 import world.pistons.{PistonPlan, base_push, honey_carries, check_if_extend, push_area, push_by, push_step, stuck_area}
-import world.placing.{PlaceFacts, Placement, bucket_stack, can_be_replaced, component_of, placement_state, stack_has_enchantments, stack_is_item, stack_item}
+import world.placing.{PlaceFacts, Placement, bucket_stack, can_be_replaced, component_of, entity_data_type, placement_state, stack_has_enchantments, stack_is_item, stack_item}
 import world.anti_xray.{columns_near, look_ahead}
 import world.attributes.{AttributeAction, AttributeOutcome, Attributes, LUCK_ATTR_ID, Modifier, WAYPOINT_RECEIVE_RANGE_ID, WAYPOINT_TRANSMIT_RANGE_ID, attribute_command, Snapshot, attribute_id, attribute_id_str, broken, equip, operation_names, slot_names, sprint, stack_modifiers, unworn, update_player}
 import world.hopper_reach.{Shearable, Wearer}
@@ -6248,6 +6248,10 @@ struct Player {
     // How fast they've thrown stacks out of the creative inventory lately, `dropSpamThrottler`,
     // `TickThrottler(20, 1480)` (CAL-496).
     drop_spam: Throttler = Throttler { step: 20, threshold: 1480 }
+    // The inventory menu's slots to send again, with the shortened stack the client has in each, and the
+    // first tick the next one may go in.
+    refused: List<(usize, Tag?)> = List<(usize, Tag?)>()
+    refused_next: i64 = 0
     // The request for suggestions waiting, by its ID, and whether the budget of one a tick is
     // left, as `ServerCommandSuggestionsProvider` keeps them (CAL-165).
     suggest_request: (i32, String)? = none
@@ -12000,13 +12004,14 @@ fn varint_byte_len(v: i32) -> usize {
 
 // A creative slot's stack as it's read: nothing to read it by, a component whose stream Calcite
 // doesn't read yet, why it doesn't read, a custom item shown as its base that can't be made in
-// creative, as the client sent it (CAL-2079), or the stack and whether its count is no more than
-// its item stacks to.
+// creative, as the client sent it (CAL-2079), a shortened stack that isn't made whole (D3039), or
+// the stack and whether its count is no more than its item stacks to.
 enum CreativeStack {
     Unready
     Unread(String)
     Fault(String)
     Kept(Tag?)
+    Short(Tag)
     Read(Tag?, bool)
 }
 
@@ -14676,6 +14681,8 @@ pub const AUTOSAVE_TICKS: i32 = 6000
 // How often the rescue journal's batches hold each player's statistics and advancements, in ticks:
 // every 30 seconds (CAL-1039). Spread across batches via `journal_progress_share` (CAL-1761).
 const JOURNAL_PROGRESS_TICKS: i32 = 600
+// How many ticks are between two slots sent again for a shortened stack that wasn't made whole.
+const REFUSED_TICKS: i64 = 10
 
 // How long the rescue journal copies changed chunks in one tick (CAL-1761, D2604): 2 ms in the tick
 // a batch is due, 2 ms more in each tick it's overdue, and never more than 10 ms, a fifth of a
@@ -43790,7 +43797,7 @@ impl Network {
 
     // `player_directory`, in the regions of `laid` where they're worked out already, and then without
     // their owners.
-    fn directory_in(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>, regional: bool, leaving: usize?, laid: Shared<Layout>?) -> (Shared<List<OnlinePlayer>>, Shared<Owners>?) {
+    fn directory_in(mut self, slots: List<usize>, joins: bool, joined: mut List<usize>, regional: bool, leaving: usize?, laid: Shared<Layout>?, owners_only: bool = false) -> (Shared<List<OnlinePlayer>>, Shared<Owners>?) {
         var online = List<OnlinePlayer>()
         var online_slots = List<usize>()
         // Each joining player's callback is due where its own event has a listener (D2336).
@@ -43809,6 +43816,11 @@ impl Network {
                         c.player.join_sent = true
                     }
                     let skin = visible_skin(mut c)
+                    // Keep both lazy initializations in joining order even on a failed lookup.
+                    if owners_only {
+                        _ = player_handle(mut c.player, mut self.plugin_entities)
+                        continue
+                    }
                     let p = c.profile else continue
                     let full = skin == none and p.properties.len() >= 16
                     let info = DirectoryInfo {
@@ -50095,7 +50107,10 @@ impl Network {
         if not handle.is(HANDLE_ENTITY) or raw == mob_handle(id) { return none }
         let slots = self.by_joining()
         var joined = List<usize>()
-        let (directory, laid) = self.player_directory(slots, false, mut joined, true)
+        // A mob target only needs the region owners. Mining observers can reset
+        // a player's view journal here, so keep the full pass for them.
+        let owners_only = handle.generation() == MOB_HANDLE_GENERATION and self.mining_clock == 0
+        let (directory, laid) = self.directory_in(slots, false, mut joined, true, none, none, owners_only)
         let owners = laid else return none
         let region = owners.value.of(d, x >> 4, z >> 4)
         if region == 0 { return none }
@@ -55741,6 +55756,18 @@ impl Network {
             let sent = self.viewer_stack(con, con.player.menu.carried)
             self.send(mut con, ClientboundSetCursorItem { stack: sent }, State.Play)
         }
+    }
+
+    // Sends the client a slot again that it put a shortened stack in which wasn't made whole: one every
+    // `REFUSED_TICKS`, as what's there may be large, and a client can ask for it with a few bytes (D3056).
+    // It waits while they have a plugin's menu open, which their cursor belongs to.
+    fn send_refused(mut self, con: mut Connection) {
+        if con.player.refused.is_empty() or i64(self.ticks) < con.player.refused_next { return }
+        if let open = con.player.container { if open.virtual_slots != none { return } }
+        let (n, stack) = con.player.refused.remove(0)
+        con.player.refused_next = i64(self.ticks) + REFUSED_TICKS
+        con.player.menu.set_remote(n, stack)
+        self.broadcast_inventory(mut con)
     }
 
     // `initInventoryMenu`: the inventory menu's listener added, whose `broadcastChanges`, before
@@ -65406,7 +65433,7 @@ impl Network {
                         if short and back == none {
                             self.items = some(items)
                             self.streams = some(streams)
-                            return CreativeStack.Kept(some(s.copy()))
+                            return CreativeStack.Short(s.copy())
                         }
                         whole = back
                     }
@@ -65482,6 +65509,7 @@ impl Network {
         }
         var stack: Tag? = none
         var kept = false
+        var short = false
         // Only who may have it has a shortened stack made whole.
         match self.creative_stack(c, if con.player.abilities.instabuild { some(con.conn.slot()) } else { none }) {
             CreativeStack.Unready => return true,
@@ -65496,6 +65524,11 @@ impl Network {
             CreativeStack.Kept(t) => {
                 kept = true
                 stack = t
+            },
+            CreativeStack.Short(t) => {
+                kept = true
+                short = true
+                stack = some(t)
             },
             CreativeStack.Read(t, valid) => {
                 if not valid {
@@ -65525,6 +65558,17 @@ impl Network {
             // the crafting grid tells the menu of; then the client has it, and what it hasn't is
             // sent (D374).
             let n = usize.wrap(slot)
+            // What the client has in the slot is this now, not one refused before.
+            for i in 0..con.player.refused.len() {
+                if con.player.refused[i].0 == n {
+                    _ = con.player.refused.remove(i)
+                    break
+                }
+            }
+            if short {
+                con.player.refused.push((n, stack))
+                return true
+            }
             // A custom item shown as its base that can't be made in creative isn't put in the
             // slot, nor taken from it: the client is sent the slot again (CAL-2079).
             var refused = kept
@@ -66543,6 +66587,7 @@ impl Network {
         con.player.chat_spam.tick()
         con.player.command_spam.tick()
         con.player.drop_spam.tick()
+        self.send_refused(mut con)
         // `ServerCommandSuggestionsProvider.tick`: a request a tick (CAL-165).
         con.player.suggest_budget = true
         return some(alive)
@@ -66679,8 +66724,7 @@ impl Network {
                 con.player.own_ticks += 1
                 if not con.player.pending_returns.is_empty() and con.player.own_ticks % 20 == 1 {
                     if let items = self.packet_items {
-                        var who = clicker(con)
-                        who.infinite = false
+                        let who = clicker_with_remainder(con)
                         var left = List<Tag>()
                         for stack in con.player.pending_returns {
                             if let rest = add_item(mut con.player.inventory, stack, items, who) {
@@ -67358,9 +67402,11 @@ impl Network {
         if not es.list.is_mob(id) {
             return none
         }
-        let m = es.list.mob(id)
-        let custom = custom_name_of(m.living) else return none
-        return some((mob_class(m.species), custom.get_string(self.lang)))
+        return es.list.read_mob(id, |m| {
+            if let custom = custom_name_of(m.living) {
+                some((mob_class(m.species), custom.get_string(self.lang)))
+            } else { none }
+        })
     }
 
     // The combat tracker `combat` of a mob of the level `d` whose entities are `es`, who hurt it
@@ -67448,7 +67494,7 @@ impl Network {
         let es = self.take_entities(d)
         var victim = Component.literal(String())
         if es.list.is_mob(id) {
-            victim = self.mob_shown(d, mob_display_name(es.list.mob(id)), es.list.mob(id))
+            victim = es.list.read_mob(id, |m| self.mob_shown(d, mob_display_name(m), m))
         }
         let c = self.named_now(es, d, combat, none)
         var credit: Component? = none
@@ -67510,8 +67556,7 @@ impl Network {
             return none
         }
         if es.list.is_mob(id) {
-            let m = es.list.mob(id)
-            return some(self.mob_shown(d, mob_display_name(m), m))
+            return some(es.list.read_mob(id, |m| self.mob_shown(d, mob_display_name(m), m)))
         }
         let g = es.list.gone_name(id) else return none
         let custom = match g.name {
@@ -67533,11 +67578,9 @@ impl Network {
             return none
         }
         if es.list.is_mob(id) {
-            let m = es.list.mob(id)
-            if not m.living.body.removed {
-                return some(self.mob_shown(d, mob_display_name(m), m))
-            }
-            return none
+            return es.list.read_mob(id, |m| {
+                if not m.living.body.removed { some(self.mob_shown(d, mob_display_name(m), m)) } else { none }
+            })
         }
         if let (b, kind) = es.list.cart_body(id) {
             // A minecart's, as a TNT minecart's explosion names it (CAL-315).
@@ -67596,8 +67639,9 @@ impl Network {
             return self.shooter_gear[(es.list.combat_level, id)].worn[0].copy()
         }
         if es.list.is_mob(id) {
-            let held = es.list.mob(id).living.equipment
-            return if held.is_empty() { none } else { held[0].copy() }
+            return es.list.read_mob(id, |m| {
+                if not m.living.equipment.is_empty() { m.living.equipment[0].copy() } else { none }
+            })
         }
         if es.list.is_stand(id) {
             let held = es.list.stand(id).living.equipment
@@ -101241,8 +101285,7 @@ impl Network {
             // Never put a /give pickup animation back into the inventory.
             if kind != DROP_FAKE {
                 if let items = self.packet_items {
-                    var who = clicker(con)
-                    who.infinite = false
+                    let who = clicker_with_remainder(con)
                     let (stack, _) = bundle_unmarked(marked)
                     if let rest = add_item(mut con.player.inventory, stack, items, who) {
                         con.player.pending_returns.push(rest)
@@ -118038,11 +118081,12 @@ impl Network {
         var anchor: (i32, i32, i32)? = none
         var harvested: (i32, i32, i32, bool)? = none
         var wear = 0
+        var spend = true
         for h in handed {
             let held = if hand == 0 { con.player.inventory.selected(con.player.selected) } else { con.player.inventory.menu_slot(45) }
             match h {
                 Handed.Spent => {
-                    if not who.infinite {
+                    if spend and not con.player.abilities.instabuild {
                         if let s = held {
                             set_held(mut con, hand, shrunk(s, 1))
                         }
@@ -118106,10 +118150,13 @@ impl Network {
                 Handed.SignEdit(sx, sy, sz, front) => self.open_sign_editor(mut con, sx, sy, sz, front),
                 Handed.ClickDisabled => self.send(mut con, ClientboundSystemChat { content: Component.translatable("sign.click_actions_disabled", []).colored("red"), overlay: true }, State.Play),
                 Handed.SignClicks(at, front, events) => {
-                    // Run as they come, with the items back for the commands (CAL-503).
+                    // SignBlock.useItemOn consumes its original stack after the commands.
+                    // A replacement belongs to the player, even if it looks identical.
+                    con.player.inventory.sign_applicator = some(if hand == 0 { con.player.selected } else { 99 })
                     self.items = some(items.copy())
                     self.sign_clicked(mut con, at, front, events)
                     _ = self.items.take()
+                    spend = con.player.inventory.sign_applicator.take() != none
                 },
                 Handed.Revived(sx, sy, sz) => {
                     // With the items back, for the axe it wears (CAL-871).
@@ -121656,7 +121703,7 @@ impl Network {
                 places = [(cx, cy, cz), beside]
             } else if item == "minecraft:end_crystal" {
                 places = [(cx, cy + 1, cz)]
-            } else if item == "minecraft:item_frame" or item == "minecraft:glow_item_frame" or item == "minecraft:painting" or item == "minecraft:armor_stand" or item.ends_with("_cushion") {
+            } else if item == "minecraft:item_frame" or item == "minecraft:glow_item_frame" or item == "minecraft:painting" or item == "minecraft:armor_stand" or is_cushion_item(item) {
                 places = [beside]
             } else if item == "minecraft:brush" {
                 if let brushed = self.block_at(d, f, cx, cy, cz) {
@@ -121690,7 +121737,7 @@ impl Network {
         if item == "minecraft:item_frame" or item == "minecraft:glow_item_frame" or item == "minecraft:painting" {
             return self.hanging_on(mut con, hand, held, c, item.copy())
         }
-        if item.ends_with("_cushion") {
+        if is_cushion_item(item) {
             return self.cushion_on(mut con, hand, held, c)
         }
         if item.ends_with("_spawn_egg") {
@@ -121726,9 +121773,6 @@ impl Network {
         if kind.is_empty() {
             if self.stack_component(held.copy(), String("minecraft:block_transformer")) != none {
                 return self.base_use_on(mut con, hand, held, c) ?? false
-            }
-            if item.ends_with("minecart") and not is_minecart_kind(item.copy()) {
-                self.levels[d].unimplemented("Using {item} on blocks")
             }
             return false
         }
@@ -121861,7 +121905,7 @@ impl Network {
         return true
     }
 
-    // `MinecartItem.useOn` of a minecart or chest minecart (CAL-315), of the type of its item: only on a block in `#rails`, a minecart made
+    // `MinecartItem.useOn` (CAL-315): only on a block in `#rails`, a minecart of the stack's type made
     // over its middle, a sixteenth up, half a block more on a slope, `createMinecart`, named as the
     // stack is; added, the player paired with it as it is; the stack used up but in creative, and
     // the use counted, `ITEM_USED`.
@@ -121876,17 +121920,8 @@ impl Network {
         }
         let shape = if is_rail(f, state) { rail_shape(f, state) } else { 0 }
         let offset = if shape >= 2 and shape <= 5 { 0.5 } else { 0.0 }
-        var cart_kind = stack_item(some(held.copy()))
-        if let Tag.Compound(ed) = self.stack_component(held.copy(), String("minecraft:entity_data")) ?? Tag.End {
-            if let id_str = text_field(ed, "id") {
-                let ok(parsed) = Identifier.read_codec(id_str) else return false
-                let full = parsed.to_string()
-                if not is_minecart_kind(full.copy()) {
-                    return false
-                }
-                cart_kind = full
-            }
-        }
+        let cart_kind = entity_data_type(self.stack_component(held, String("minecraft:entity_data"))) else return false
+        if not is_minecart_kind(cart_kind) { return false }
         let id = self.take_entity_id()
         let seed = self.entity_seed(id)
         var cart = Minecart.placed(id, seed, f64(x) + 0.5, f64(y) + 0.0625 + offset, f64(z) + 0.5, cart_kind)
@@ -135451,7 +135486,7 @@ impl Network {
             let Tag.Str(kind) = egg.find("id") else return there
             return What { item: there.item, entity: self.entity_number(kind.copy()) }
         }
-        return What { item: there.item, entity: self.entity_number(if item.ends_with("_cushion") { String("minecraft:cushion") } else { item.copy() }) }
+        return What { item: there.item, entity: self.entity_number(if is_cushion_item(item) { String("minecraft:cushion") } else { item.copy() }) }
     }
 
     // What an act on the entity `id` is about, a part of a dragon the dragon.
@@ -153017,7 +153052,7 @@ impl Network {
         }
         var con = self.take_conn(r.owner) else return
         let selected = con.player.selected
-        con.player.inventory.set_slot(98, selected, some(stack))
+        con.player.inventory.set_slot(98, selected, some(stack), replace: false)
         self.put_conn(r.owner, con)
     }
 
@@ -156208,7 +156243,7 @@ impl Network {
                 let stack = con.player.inventory.slot(id, selected)
                 let (taken, left) = clear_or_count(shared.value, test, stack.copy(), most - count, counting, mut missing)
                 if taken > 0 and not counting {
-                    con.player.inventory.set_slot(id, selected, left)
+                    con.player.inventory.set_slot(id, selected, left, replace: false)
                 }
                 count += taken
             }
@@ -168500,10 +168535,8 @@ impl Network {
             self.use_rod(mut con, hand, held)
             return
         }
-        if own_use(item.copy()) {
-            self.levels[d].unimplemented("Using {item}")
-            return
-        }
+        // The special uses above include buckets registered by plugins. Other items use their
+        // components, even where a plugin's item name ends in _bucket, _boat or _raft.
         let consumable = self.stack_component(held.copy(), String("minecraft:consumable"))
         if let tag = consumable {
             self.use_ends = self.start_consuming(mut con, hand, held, tag, true)
@@ -169332,20 +169365,10 @@ impl Network {
             self.movement = some(m)
             return
         }
-        var boat_kind = item.copy()
-        if let Tag.Compound(ed) = self.stack_component(held.copy(), String("minecraft:entity_data")) ?? Tag.End {
-            if let id_str = text_field(ed, "id") {
-                let ok(parsed) = Identifier.read_codec(id_str) else {
-                    self.movement = some(m)
-                    return
-                }
-                let full = parsed.to_string()
-                if not is_boat_kind(full.copy()) {
-                    self.movement = some(m)
-                    return
-                }
-                boat_kind = full
-            }
+        let boat_kind = entity_data_type(self.stack_component(held, String("minecraft:entity_data"))) ?? String()
+        if not is_boat_kind(boat_kind) {
+            self.movement = some(m)
+            return
         }
         let id = self.take_entity_id()
         let seed = self.entity_seed(id)
@@ -183257,7 +183280,7 @@ fn fails_on_blocks(stack: Tag, kind: String) -> bool {
     ] {
         if item == name { return true }
     }
-    return is_minecart_kind(item.copy()) or item.ends_with("_spawn_egg") or item.ends_with("_cushion")
+    return is_minecart_kind(item.copy()) or item.ends_with("_spawn_egg") or is_cushion_item(item)
 }
 
 // Where in a click a use comes, as `Minecraft.startUseItem` tries them: each hand on what's
@@ -184148,6 +184171,14 @@ fn may_touch_item(con: Connection, e: ItemEntity) -> bool {
 // What a click needs of the player: infinite materials, creative mode and the slot they hold.
 fn clicker(con: Connection) -> Clicker {
     return Clicker { infinite: con.player.abilities.instabuild, creative: con.player.mode == GameType.Creative, selected: con.player.selected, levels: con.player.status.xp_level }
+}
+
+// Inventory.add discards overflow in creative. A plugin giving items and the server
+// returning them need the exact remainder, with the usual slot order in either mode.
+fn clicker_with_remainder(con: Connection) -> Clicker {
+    var who = clicker(con)
+    who.infinite = false
+    return who
 }
 
 // How many entries the built-in registry `name` has.
@@ -185900,15 +185931,9 @@ fn rocket_left_of(c: Connection) -> bool {
     return left != off_only
 }
 
-fn own_use(item: String) -> bool {
-    let name = if item.starts_with("minecraft:") { item[10..].copy() } else { item.copy() }
-    let named: List<str> = ["ender_pearl", "carrot_on_a_stick", "warped_fungus_on_a_stick", "lingering_potion", "snowball", "ice_ball", "splash_potion", "wind_charge"]
-    for n in named {
-        if name == String(n) {
-            return true
-        }
-    }
-    return name.ends_with("_boat") or name.ends_with("_raft") or (name.ends_with("_bucket") and name != "milk_bucket" and name != "powder_snow_bucket")
+// Only vanilla's dyed cushions place a cushion entity. A plugin's item may place its own block.
+fn is_cushion_item(item: String) -> bool {
+    return item.starts_with("minecraft:") and item.ends_with("_cushion")
 }
 
 // Whether the item `item` is a bundle, plain or dyed, a `BundleItem`.
@@ -193297,6 +193322,39 @@ fn load_live_mob_chunk(server: mut Network) {
 }
 
 @test
+fn mob_target_uses_region_owners_without_player_snapshots() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var con = server.take_conn(slot)!
+    var profile = GameProfile.offline("Alex")
+    profile.properties.push(ProfileProperty { name: "textures", value: "sample", signature: none })
+    con.profile = some(profile)
+    con.player.plugin_entity = 0
+    con.player.x = 8.5
+    con.player.z = 8.5
+    server.put_conn(slot, con)
+    assert(server.living_ready(0))
+    var rows = server.take_entities(0)
+    rows.list.add_mob(Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), HUSK, 0, 7, 123, 8.5, 64.0, 8.5))
+    server.put_entities(0, rows)
+    let before = server.plugin_entities
+    assert(server.plugin_target_id(0, 6, 8, 8, mob_handle(9)) == none)
+    assert(server.connections[slot]!.value!.skins != none)
+    assert(server.connections[slot]!.value!.player.plugin_entity != 0)
+    assert(server.plugin_entities == before + 1)
+    assert(server.plugin_target_id(0, 6, 8, 8, mob_handle(7)) == some(7))
+    assert(server.plugin_entities == before + 1)
+    assert(server.plugin_target_id(0, 7, 8, 8, mob_handle(7)) == none)
+    assert(server.plugin_target_id(0, 6, 8, 8, mob_handle(9)) == none)
+    var joined = List<usize>()
+    let (players, owners) = server.directory_in([slot], false, mut joined, true, none, none, true)
+    assert(players.value.is_empty() and owners != none)
+    server.mining_clock = 1
+    assert(server.plugin_target_id(0, 6, 8, 8, mob_handle(7)) == some(7))
+}
+
+@test
 fn live_conversion_keeps_the_other_tracker_and_checks_the_whole_edit() {
     let net = Net.new()!
     let (network, _) = ticking_server(net)
@@ -194369,6 +194427,34 @@ fn active_item_reads_do_not_advance_use() {
     server.put_conn(slot, con)
 }
 
+@test
+fn combat_names_and_weapons_follow_the_live_mob() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    var rows = server.take_entities(0)
+    for id in [3, 4] {
+        var mob = Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), ZOMBIE, 0, id, 91, 8.0, 64.0, 8.0)
+        if id == 3 {
+            mob.living.body.extras.insert("CustomName", Tag.Str("Keeper"))
+            mob.living.body.extras.insert("Other", Tag.Int(42))
+            mob.living.equipment[0] = some(stack_of("minecraft:iron_sword"))
+        }
+        rows.list.add_mob(mob)
+    }
+    server.put_entities(0, rows)
+    let (_, name) = server.named_mob(0, 3)!
+    assert(name == "Keeper" and server.named_mob(0, 4) == none)
+    let es = server.take_entities(0)
+    let original = es.list.mob(3)
+    let shown = server.mob_shown(0, mob_display_name(original), original)
+    assert(server.entry_name_in(es, 0, 3)!.to_json() == shown.to_json())
+    assert(server.main_hand_stack(es, 3) == original.living.equipment[0])
+    assert(server.main_hand_stack(es, 4) == none)
+    assert(es.list.mob(3).living.body.extras["Other"] == Tag.Int(42))
+    server.put_entities(0, es)
+}
 @test
 fn active_item_reads_follow_the_live_mob() {
     let net = Net.new()!
@@ -205034,7 +205120,7 @@ impl Network {
             self.put_conn(p, con)
             return if drop { STATUS_OK } else { self.live_put_stack(none, mut out) }
         }
-        let who = clicker(con)
+        let who = clicker_with_remainder(con)
         let left = add_item(mut con.player.inventory, whole, items, who)
         self.items = some(items)
         if let rest = left {
