@@ -984,7 +984,7 @@ Las criaturas preguntan algunas de estas cosas una y otra vez, como una mirada, 
 
 `"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` y `"hanging_break"` se disparan antes de que ocurra, así que cancelarlos lo deja todo como está. Lo mismo puede volver enseguida: una criatura que está en el fuego arde más tiempo en cada tick, y una que no puede tener un objetivo vuelve a buscar otro. Un jugador pasa un segundo en el fuego antes de arder, y `"entity_combust"` solo se dispara a partir de entonces. Haz que estos manejadores sean rápidos.
 
-`"entity_mount"` y `"entity_leash"` se disparan tanto al empezar como al terminar. Un jinete que muere y una correa demasiado estirada se sueltan diga lo que diga un manejador.
+`"entity_mount"` y `"entity_leash"` se disparan tanto al empezar como al terminar. Si impides que un jinete se baje, tampoco se teletransporta. Un jugador que muere se baja al volver. Una criatura que muere, un jinete cuyo vehículo ya no está y una correa demasiado estirada se sueltan diga lo que diga un manejador.
 
 `"entity_knockback"` se dispara antes de que un golpe o una explosión empuje a una criatura o a un jugador. Un golpe puede empujar dos veces, una por sí mismo y otra por correr o por un encantamiento, y lo dispara cada vez. Asigna `push` para cambiar lo que se suma a su movimiento.
 

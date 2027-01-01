@@ -984,7 +984,7 @@ Noe av dette spør mobber om igjen og igjen, som et blikk, en trylleformel eller
 
 `"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` og `"hanging_break"` utløses før det skjer, så alt forblir som det er når du avbryter. Det samme kan komme igjen med en gang: en mob som står i ild, brenner lenger for hvert tick, og en som ikke får ha et mål, leter etter et nytt. En spiller står i ilden i et sekund før de begynner å brenne, og `"entity_combust"` utløses først fra da av. Sørg for at disse behandlerne er raske.
 
-`"entity_mount"` og `"entity_leash"` utløses både når det begynner, og når det slutter. En rytter som dør, og et bånd som strekkes for langt, løsner uansett hva en behandler sier.
+`"entity_mount"` og `"entity_leash"` utløses både når det begynner, og når det slutter. Hindrer du en rytter i å gå av, blir den heller ikke teleportert. En spiller som dør, går av når den kommer tilbake. En mob som dør, en rytter som har mistet det den rir på, og et bånd som strekkes for langt, løsner uansett hva en behandler sier.
 
 `"entity_knockback"` utløses før et slag eller en eksplosjon dytter en mob eller en spiller. Ett slag kan dytte to ganger, én gang for selve slaget og én gang for sprint eller en fortryllelse, og utløser den hver gang. Sett `push` for å endre det som legges til bevegelsen.
 

@@ -984,7 +984,7 @@ En del av detta frågar mobbar om gång på gång, som en blick, en besvärjelse
 
 `"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` och `"hanging_break"` utlöses innan det sker, så allt förblir som det är när du avbryter. Samma sak kan komma igen direkt: en mob som står i eld brinner längre för varje tick, och en som inte får ha ett mål letar efter ett igen. En spelare står i elden i en sekund innan de börjar brinna, och `"entity_combust"` utlöses först från och med då. Se till att de här hanterarna är snabba.
 
-`"entity_mount"` och `"entity_leash"` utlöses både när det börjar och när det slutar. En ryttare som dör och ett koppel som sträcks för långt lossnar vad en hanterare än säger.
+`"entity_mount"` och `"entity_leash"` utlöses både när det börjar och när det slutar. Hindrar du en ryttare från att stiga av teleporteras den inte heller. En spelare som dör stiger av när den kommer tillbaka. En mob som dör, en ryttare vars fordon är borta och ett koppel som sträcks för långt lossnar vad en hanterare än säger.
 
 `"entity_knockback"` utlöses innan ett slag eller en explosion knuffar en mob eller en spelare. Ett slag kan knuffa två gånger, en gång för själva slaget och en gång för språng eller en förtrollning, och utlöser den varje gång. Sätt `push` för att ändra det som läggs till rörelsen.
 

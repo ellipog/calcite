@@ -984,7 +984,7 @@ Manches davon fragen Mobs immer wieder, etwa einen starrenden Blick, einen Zaube
 
 `"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` und `"hanging_break"` kommen, bevor es geschieht. Ein Abbruch lässt also alles, wie es ist. Dasselbe kann gleich noch einmal kommen: Ein Mob, der im Feuer steht, brennt mit jedem Tick länger, und einer, der ein Ziel nicht haben darf, sucht wieder eines. Ein Spieler steht eine Sekunde im Feuer, bevor er brennt, und `"entity_combust"` kommt erst ab dann. Halte diese Handler schnell.
 
-`"entity_mount"` und `"entity_leash"` kommen sowohl am Anfang als auch am Ende. Ein Reiter, der stirbt, steigt ab, und eine zu weit gespannte Leine löst sich, was auch immer ein Handler sagt.
+`"entity_mount"` und `"entity_leash"` kommen sowohl am Anfang als auch am Ende. Hinderst du einen Reiter am Absteigen, wird er auch nicht teleportiert. Ein Spieler, der stirbt, steigt ab, wenn er zurückkommt. Ein Mob, der stirbt, ein Reiter, dessen Gefährt weg ist, und eine zu weit gespannte Leine lösen sich, was auch immer ein Handler sagt.
 
 `"entity_knockback"` tritt auf, bevor ein Treffer oder eine Explosion einen Mob oder Spieler wegstößt. Ein Treffer kann zweimal stoßen, einmal selbst und einmal durch einen Sprint oder eine Verzauberung, und löst es jedes Mal aus. Setze `push`, um zu ändern, was zur Bewegung hinzukommt.
 

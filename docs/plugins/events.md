@@ -984,7 +984,7 @@ Mobs ask some of these over and over, such as a stare, a spell or a slime's way.
 
 `"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` and `"hanging_break"` fire before the thing happens, so cancelling leaves everything as it is. The same thing can come again right away: a mob standing in fire burns for longer every tick, and one that may not have a target looks for one again. A player is in a fire for a second before they burn, and `"entity_combust"` fires only from then on. Keep these handlers quick.
 
-`"entity_mount"` and `"entity_leash"` fire both when it starts and when it ends. A rider who dies and a lead stretched too far come off whatever a handler says.
+`"entity_mount"` and `"entity_leash"` fire both when it starts and when it ends. Where you keep a rider from getting off, they aren't teleported either. A player who dies gets off as they come back. A mob that dies, a rider whose vehicle is gone and a lead stretched too far come off whatever a handler says.
 
 `"entity_knockback"` fires before a hit or an explosion pushes a mob or a player. One hit can push twice, once for itself and once for a sprint or an enchantment, and fires it each time. Set `push` to change what's added to their motion.
 

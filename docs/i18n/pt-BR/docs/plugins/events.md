@@ -984,7 +984,7 @@ As criaturas perguntam algumas dessas coisas repetidamente, como um olhar, um fe
 
 `"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` e `"hanging_break"` disparam antes que aconteça, então cancelar deixa tudo como está. A mesma coisa pode voltar logo em seguida: uma criatura parada no fogo queima por mais tempo a cada tick, e uma que não pode ter um alvo procura outro de novo. Um jogador fica um segundo no fogo antes de queimar, e `"entity_combust"` só dispara a partir daí. Faça com que esses manipuladores sejam rápidos.
 
-`"entity_mount"` e `"entity_leash"` disparam tanto no começo quanto no fim. Um montador que morre e uma guia esticada demais se soltam, não importa o que um manipulador diga.
+`"entity_mount"` e `"entity_leash"` disparam tanto no começo quanto no fim. Se você impede um montador de descer, ele também não é teletransportado. Um jogador que morre desce quando volta. Uma criatura que morre, um montador cujo veículo sumiu e uma guia esticada demais se soltam, não importa o que um manipulador diga.
 
 `"entity_knockback"` dispara antes que um golpe ou uma explosão empurre uma criatura ou um jogador. Um golpe pode empurrar duas vezes, uma por si mesmo e outra pela corrida ou por um encantamento, e dispara a cada vez. Defina `push` para mudar o que é somado ao movimento.
 

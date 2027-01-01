@@ -8813,6 +8813,8 @@ struct Player {
     waiting_for_respawn: bool = false
     // What plugins left them of what they had as they died, for their respawn; none where none was asked.
     death_kept: DeathKept? = none
+    // The level and the vehicle they died in, where a plugin won't have them off it, `remove_player`.
+    seat_kept: (usize, i32)? = none
     last_death: GlobalPos? = none
     // Whether they've asked to respawn and the server's waiting on where, which holds its tick
     // (D428).
@@ -92923,8 +92925,9 @@ impl Network {
         if self.plugins_listen(EVENT_ENTITY_MOUNT) {
             if let v = all.list.vehicle_of(id) {
                 self.put_entities(d, all)
-                _ = self.mount_let(d, id, v, false, false)
+                let may = self.mount_let(d, id, v, false, true)
                 all = self.take_entities(d)
+                if not may { return all }
             }
         }
         let by = all.list.event_source(id)
@@ -95288,10 +95291,7 @@ impl Network {
             }
         }
         var dismounted = false
-        if s.dismounts and con.player.vehicle != none and self.can_stab_dismount_player() {
-            self.stop_riding_now(d, mut con)
-            dismounted = true
-        }
+        if s.dismounts and con.player.vehicle != none and self.can_stab_dismount_player() { dismounted = self.gets_off(d, mut con) }
         if hurt {
             let context = mob_damage_context(con, self.brief_of(con), frozen.copy() ?? self.mob_brief(con.player.dim, mob), self.damage_types(), source.kind)
             mob = self.victim_post_attack(mut con, d, mob, context)
@@ -137141,9 +137141,7 @@ impl Network {
                     let es = self.take_entities(d)
                     let off = es.list.dismounts_underwater_of(v, lf)
                     self.put_entities(d, es)
-                    if off {
-                        self.stop_riding_now(d, mut con)
-                    }
+                    if off { _ = self.gets_off(d, mut con) }
                 }
             } else if air < con.player.most_air {
                 var more = (air + 4).min(con.player.most_air)
@@ -137814,9 +137812,7 @@ impl Network {
         self.movement = some(m)
         let h = height else return false
         // Off what they ride first, `stopRiding` (CAL-708).
-        if con.player.vehicle != none {
-            self.stop_riding_now(d, mut con)
-        }
+        if con.player.vehicle != none and not self.gets_off(d, mut con) { return false }
         self.write_bed(d, x, y, z, true)
         con.player.entity_data.set(POSE_ID, Value.Number(SLEEPING))
         con.player.sleeping = some((x, y, z))
@@ -178629,7 +178625,7 @@ impl Network {
             Picked.Player(slot) => {
                 if let held = self.take_conn(slot) {
                     var con = held
-                    self.stop_riding_now(rd, mut con)
+                    _ = self.gets_off(rd, mut con)
                     self.put_conn(slot, con)
                 }
             },
@@ -183199,6 +183195,16 @@ impl Network {
             return TripLanding.Denied
         }
         con.player.let_at = none
+        // They get off what they ride for it. Whom a plugin keeps on it goes nowhere, to another world neither.
+        let leaves = con.player.dim
+        if not quiet and not self.off_let(leaves, mut con) {
+            self.put_conn(slot, con)
+            return TripLanding.Denied
+        }
+        if con.player.removed or con.closing or con.gone {
+            self.put_conn(slot, con)
+            return TripLanding.Unavailable
+        }
         // A previous move or a teleport listener may have spent the same experience.
         // Commit after cancellation and redirects, before arrival events or rewards.
         if let (owner, epoch, fare) = charge {
@@ -191925,9 +191931,7 @@ impl Network {
             let zz = con.player.z + (random.next_double() - 0.5) * span
             con.player.random = some(random)
             let yy = if drawn_y < lo { lo } else { drawn_y.min(hi) }
-            if con.player.vehicle != none {
-                self.stop_riding_now(d, mut con)
-            }
+            if con.player.vehicle != none and not self.gets_off(d, mut con) { return }
             if i == 0 {
                 let colliders = self.take_entities(d)
                 others = colliders.list.teleport_colliders(-1)
@@ -191973,6 +191977,28 @@ impl Network {
             con.player.impulse_at = none
             return
         }
+    }
+
+    // Whether plugins let the player of `con` off what they ride in the level `d`, before they are. They're told then, and not
+    // once more as it happens. As recorded on Paper 26.4.1 (round 224), who may not stays on it.
+    fn off_let(mut self, d: usize, con: mut Connection) -> bool {
+        let v = con.player.vehicle else return true
+        if self.dry != none or not self.plugins_listen(EVENT_ENTITY_MOUNT) { return true }
+        let me = con.player.entity_id
+        let lent = self.lend_moved(mut con)
+        if not lent { return true }
+        let may = self.mount_let(d, me, v, false, true)
+        self.take_lent(mut con, lent)
+        self.left_told.retain(|t| t != (me, v))
+        if may and con.player.vehicle == some(v) { self.left_told.push((me, v)) }
+        return may
+    }
+
+    // `stop_riding_now` where plugins let them off. Whether they're off.
+    fn gets_off(mut self, d: usize, con: mut Connection) -> bool {
+        if not self.off_let(d, mut con) { return false }
+        self.stop_riding_now(d, mut con)
+        return true
     }
 
     // `stopRiding` of the player in the level `d` (CAL-214), as `unseat_player` with their
@@ -199722,10 +199748,7 @@ impl Network {
             }
         }
         var dismounted = false
-        if s.dismounts and target.player.vehicle != none and self.can_stab_dismount_player() {
-            self.stop_riding_now(d, mut target)
-            dismounted = true
-        }
+        if s.dismounts and target.player.vehicle != none and self.can_stab_dismount_player() { dismounted = self.gets_off(d, mut target) }
         let initial_dealt = old_health - target.player.entity_data.float(HEALTH)
         let height = f64(size_of_player(target.player).1)
         let at = (target.player.x, target.player.y + height * 0.5, target.player.z)
@@ -202614,6 +202637,7 @@ impl Network {
         let client_world = con.player.client_world.copy()
         let tab_name = con.player.tab_name.take()
         let old_health = con.player.entity_data.float(HEALTH)
+        let seat = con.player.seat_kept
         var next = respawned_player(con.player, con.information.copy(), random, d, keeps, keep_all, keeps_level)
         next.rank = rank
         next.tab_name = tab_name
@@ -202752,6 +202776,16 @@ impl Network {
             self.anchor_depletes(mut con, original)
         }
         reset_position(mut con)
+        // Only where that's still there, in the world they come back to.
+        if let (was_in, v) = seat {
+            if was_in == d and (self.entity_present(d, v) or self.is_bearer(d, v)) {
+                let rider: (i64, i64)? = match con.profile {
+                    some(p) => some((p.id.most, p.id.least)),
+                    none => none,
+                }
+                if let theirs = rider { _ = self.board_with(d, mut con, theirs, v, none, true, false) }
+            }
+        }
         // After the credits, from the End into the Overworld, wherever they are (D586).
         if keep_all {
             let destination = if d == original { String("minecraft:overworld") } else { self.world.dims[d].id.to_string() }
@@ -203206,15 +203240,12 @@ impl Network {
             con.player.effects.cleared()
             self.tell_effects(mut con)
         }
-        // Plugins hear that they get off a player, as they do of who rides one.
+        // Plugins hear of it as they get off what they died in, not as they die. Who may not is on it again once they're
+        // back, `respawned`, as recorded on Paper 26.4.1 (round 224).
         if killed {
             if let v = con.player.vehicle {
-                if self.is_bearer(d, v) {
-                    let me = con.player.entity_id
-                    let lent = self.lend_moved(mut con)
-                    _ = self.mount_let(d, me, v, false, false)
-                    self.take_lent(mut con, lent)
-                }
+                if not self.off_let(d, mut con) { con.player.seat_kept = some((d, v)) }
+                _ = self.told_left(con.player.entity_id, v)
             }
         }
         self.ridden_leaves(mut con, true)

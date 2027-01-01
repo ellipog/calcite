@@ -984,7 +984,7 @@ O niektóre z tych rzeczy moby pytają bez przerwy, np. o gapienie się, zaklęc
 
 `"mob_target"`, `"mob_pickup"`, `"entity_combust"`, `"entity_interact"`, `"creeper_charge"`, `"vehicle_damage"` i `"hanging_break"` występują, zanim coś się stanie, więc po anulowaniu wszystko pozostaje bez zmian. To samo może zaraz nastąpić ponownie: mob stojący w ogniu z każdym tickiem będzie płonął dłużej, a ten, któremu odmówiono celu, znów go szuka. Gracz stoi w ogniu przez sekundę, zanim zacznie płonąć, i `"entity_combust"` występuje dopiero od tej chwili. Te funkcje obsługi powinny działać szybko.
 
-`"entity_mount"` i `"entity_leash"` występują zarówno na początku, jak i na końcu. Jeździec, który ginie, i zbyt mocno naciągnięta smycz odczepiają się niezależnie od decyzji funkcji obsługi.
+`"entity_mount"` i `"entity_leash"` występują zarówno na początku, jak i na końcu. Jeśli nie pozwolisz jeźdźcowi zsiąść, nie zostanie też przeteleportowany. Gracz, który ginie, zsiada, gdy wraca. Mob, który ginie, jeździec, którego pojazd zniknął, i zbyt mocno naciągnięta smycz odczepiają się niezależnie od decyzji funkcji obsługi.
 
 `"entity_knockback"` występuje, zanim trafienie lub wybuch odepchnie moba lub gracza. Jedno trafienie może odepchnąć dwa razy, raz samo i raz przez sprint lub zaklęcie, i za każdym razem wywołuje zdarzenie. Ustaw `push`, aby zmienić to, co zostaje dodane do ruchu.
 

@@ -984,7 +984,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 
 `"mob_target"`、`"mob_pickup"`、`"entity_combust"`、`"entity_interact"`、`"creeper_charge"`、`"vehicle_damage"` 和 `"hanging_break"` 在事情发生之前触发，因此取消后一切保持原样。同样的事情可能马上再次发生：站在火中的生物每刻都会燃烧得更久，不能选定目标的生物会再次寻找目标。玩家在火中停留一秒后才会燃烧，`"entity_combust"` 从那时起才会触发。请让这些处理函数尽快结束。
 
-`"entity_mount"` 和 `"entity_leash"` 在开始和结束时都会触发。死亡的骑乘者和拉得过长的拴绳总会脱离，与处理函数的结果无关。
+`"entity_mount"` 和 `"entity_leash"` 在开始和结束时都会触发。阻止骑乘者离开时，它也不会被传送。死亡的玩家会在重生时离开。死亡的生物、坐骑已消失的骑乘者和拉得过长的拴绳总会脱离，与处理函数的结果无关。
 
 `"entity_knockback"` 在攻击或爆炸推动生物或玩家之前触发。一次攻击可能推动两次，一次来自攻击本身，一次来自疾跑或魔咒，每次都会触发。设置 `push` 可以改变加到其运动上的量。
 
