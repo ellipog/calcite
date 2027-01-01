@@ -164,7 +164,7 @@ import world.event_source.{EventSource}
 import world.loot.{Drawless, Loot, LootEntity, LootParams, effect_list, provider_enchanted, spawn_enchanted}
 import world.callbacks.{BLOCK_OPEN}
 
-import world.living.{HEARS_DAMAGE, HEARS_HEAL, KNOCK_HURT, SavedLiving, WornLocated, consumed_sound, CubeKnock, infested_silverfish, BODY_SLOT, Spread, drawn_block, HealOrigin, Hunt, Barter, FireballFired, Common, CrossbowShot, equip_sound, Creep, Death, Fired, Flung, Hurled, Hurt, Kinetic, Laid, Living, LivingFacts, Listening, Wings, Reach, Removed, Sent, Shown, Spilled, Split, StabDue, Stepped, Tossed, Wake, Ward, Warding, floatable_depth, kinetic_of, random_teleport_spot, reach_of, view_vector}
+import world.living.{HEARS_BREED, HEARS_CONVERT, HEARS_DAMAGE, HEARS_HEAL, HEARS_TAME, MobAsk, KNOCK_HURT, SavedLiving, WornLocated, consumed_sound, CubeKnock, infested_silverfish, BODY_SLOT, Spread, drawn_block, HealOrigin, Hunt, Barter, FireballFired, Common, CrossbowShot, equip_sound, Creep, Death, Fired, Flung, Hurled, Hurt, Kinetic, Laid, Living, LivingFacts, Listening, Wings, Reach, Removed, Sent, Shown, Spilled, Split, StabDue, Stepped, Tossed, Wake, Ward, Warding, floatable_depth, kinetic_of, random_teleport_spot, reach_of, view_vector}
 import java.uuid.{Uuid as JavaUuid}
 import chat.component.{Component, template_string}
 import world.menu.{count_of, empty_stack, held_count, same_components, same_held_components, same_stack, with_count}
@@ -3075,6 +3075,10 @@ pub struct Mob {
     /// `customServerAiStep`: what the zoglin takes of it, `convertTo`, as the rest of its tick
     /// goes on (CAL-200).
     pub converted_living: Box<Living>? = none
+    /// Whether its level asks plugins before its food tames it or shears shear it, as it's used
+    /// (CAL-4089).
+    pub asks_taming: bool = false
+    pub asks_shearing: bool = false
     /// The pitch of a hoglin's attack sound, drawn as its `MeleeAttack` hits, `makeSound`, which
     /// its level plays dealing the hit (CAL-200).
     pub attack_pitch: f32 = 1.0f32
@@ -14136,6 +14140,12 @@ impl Mob {
         return false
     }
 
+    /// Whether the wait that ran out as it's about to turn is the one under water, which comes before
+    /// the one in powder snow (CAL-4089).
+    pub fn drowned_over(self) -> bool {
+        return self.converts_in_water() and self.living.data.flag(MONSTER_OWN + 2) and self.conversion_time < 0
+    }
+
     /// Plugins refused what it was turning into (CAL-2896): it stays as it is, in its level again where its
     /// tick took it out, and its conversion is over, so it only turns after all of its wait again.
     pub fn conversion_refused(mut self) {
@@ -21230,6 +21240,31 @@ impl Mob {
         return self.can_breed(loot) and n.can_breed
     }
 
+    /// Whether it may be about to do one of `choices`, `HEARS_*` bits, in its next turn.
+    pub fn may_choose(self, choices: u32) -> bool {
+        // A running `BreedGoal` goes on by its partner's love once its own is over.
+        if choices & HEARS_BREED != 0 and (self.in_love > 0 or self.species == VILLAGER or (not self.live_ai.is_empty() and self.live_ai[0].goals.breeding())) { return true }
+        if choices & HEARS_TAME != 0 and self.equine() and not self.living.body.passengers.is_empty() { return true }
+        return choices & HEARS_CONVERT != 0 and (self.species == HOGLIN or self.species == PIGLIN or self.species == PIGLIN_BRUTE)
+    }
+
+    // Whether plugins let it have young with the mob `partner` of the kind `species`, or lay eggs
+    // for it. Nothing of it is done or drawn yet.
+    fn may_breed<B: NavLevel>(self, partner: i32, species: i32, blocks: B) -> bool {
+        let s = self.species
+        let egg = s == TURTLE or s == FROG or s == SNIFFER
+        let mule = (s == HORSE and species == DONKEY) or (s == DONKEY and species == HORSE)
+        let young: str? = if s == FROG { some("minecraft:tadpole") } else if mule { some("minecraft:mule") } else { none }
+        return blocks.lets_mob(HEARS_BREED, self.address(), MobAsk.Breed((partner, young, egg)))
+    }
+
+    // Plugins refused its young with the mob `partner`: neither is in love any more, and both may
+    // be fed again at once.
+    fn breeding_refused(mut self, partner: i32) {
+        self.in_love = 0
+        self.told.push(Told.Unloved(partner))
+    }
+
     // `VillagerMakeLove.tick` (CAL-160): within about 2 of the villager it breeds with, 5 squared,
     // their gazes locked again; at the baby's time, both eat and digest, `eatAndDigestFood`, the
     // other's done by its level once its tick is, and the baby tried for, `tryToGiveBirth`; else
@@ -21254,7 +21289,7 @@ impl Mob {
     // `VillagerMakeLove.tryToGiveBirth` with the villager `n` (CAL-160): a bed taken for the baby,
     // `takeVacantBed`, of the beds within 48 of its block with a ticket free, in their order, the
     // first a path found to it, `createPath` within its type's valid range, reaches, `canReach`;
-    // with none, entity event 13 shown of the other, then of it. Else the baby's type drawn from
+    // with none, or where plugins refuse the baby, entity event 13 shown of the other, then of it. Else the baby's type drawn from
     // its own random, `getBreedOffspring`: under a half the biome's at its block, under three
     // quarters its own, else the other's; it 6000 ticks from breeding again, `setAge`, as the
     // other is, and the baby made, with the bed its home, `Bred`, which its level does.
@@ -21274,6 +21309,7 @@ impl Mob {
                 }
             }
         }
+        if bed != none and not self.may_breed(n.id, n.species, blocks) { bed = none }
         let taken = bed else {
             self.pois = some(pois)
             self.living.show(Shown.EventOf((n.id, 13i8)), sounds.len())
@@ -21380,17 +21416,21 @@ impl Mob {
     // `AnimalMakeLove.tick` (CAL-160): their gazes locked again; within 3 of its partner at the
     // baby's time, the baby made, `spawnChildFromBreeding`, as a farm animal's breeding makes it,
     // and both forget what they breed with, the partner's done by its level once its tick is.
-    fn mate_tick(mut self, brain: mut Brain, l: MakeLove, child_at: i64, now: i64, sounds: List<EntitySound>) {
+    fn mate_tick<B: NavLevel>(mut self, brain: mut Brain, l: MakeLove, child_at: i64, now: i64, blocks: B, sounds: List<EntitySound>) {
         let id = brain.entity(MEMORY_BREED_TARGET) else return
         let n = self.near_of(id) else return
         self.lock_gaze_at(mut brain, id, l.speed, l.close_enough)
         if self.distance_sqr_to(n.x, n.y, n.z) < 9.0 and now >= child_at {
             let k = Kin { id: n.id, species: n.species, key: n.species, x: n.x, y: n.y, z: n.z, eyes: n.eyes, bounds: n.bounds, age: 0, in_love: n.in_love, alive: n.alive, panicking: n.panicking, variant: n.variant }
-            self.breed(k, sounds.len())
-            // A frog's to lay spawn, `IS_PREGNANT`, in the brain it ticks with, which isn't its
-            // own while it does (CAL-207).
-            if self.species == FROG {
-                brain.set(MEMORY_IS_PREGNANT, Memo.Flag(true))
+            if self.may_breed(k.id, k.species, blocks) {
+                self.breed(k, sounds.len())
+                // A frog's to lay spawn, `IS_PREGNANT`, in the brain it ticks with, which isn't its
+                // own while it does (CAL-207).
+                if self.species == FROG {
+                    brain.set(MEMORY_IS_PREGNANT, Memo.Flag(true))
+                }
+            } else {
+                self.breeding_refused(k.id)
             }
             brain.erase(MEMORY_BREED_TARGET)
             self.told.push(Told.Erase((id, MEMORY_BREED_TARGET)))
@@ -22302,7 +22342,7 @@ impl Mob {
             Behavior.FollowTrader(speed) => self.follow_trader(mut brain, speed),
             Behavior.TradeWithVillager(_) => self.trade_with_villager_tick(mut brain, keep, now, lf.loot, f, sounds),
             Behavior.VillagerLove(_) => self.make_love_tick(mut brain, keep, now, lf, f, m, blocks, mut cache, min_y, sounds),
-            Behavior.MakeLove(l) => self.mate_tick(mut brain, l, keep.child_at, now, sounds),
+            Behavior.MakeLove(l) => self.mate_tick(mut brain, l, keep.child_at, now, blocks, sounds),
             Behavior.GoToJobSite(speed) => {
                 // `GoToPotentialJobSite.tick`: the job site it found looked at and walked to till
                 // it's within 1, `setWalkAndLookTargetMemories`.
@@ -24668,6 +24708,7 @@ impl Mob {
         }
         if self.hoglin_converting(blocks) {
             self.time_in_overworld += 1
+            if self.time_in_overworld > 300 and not self.zombifies("minecraft:zoglin", blocks) { return false }
             if self.time_in_overworld > 300 {
                 let pitch = self.voice_pitch()
                 self.living.play(mut sounds, String("entity.hoglin.converted_to_zombified"), self.sound_volume, pitch)
@@ -24753,12 +24794,13 @@ impl Mob {
     // to 0, `isConverting`; past 300, its conversion's sound, `playConvertedSound`, but on peaceful,
     // and its conversion into a zombified piglin, `finishConversion`, which its level makes once
     // its tick's done, of it as it is now, `converted_living`, it gone for the rest of its tick.
-    fn piglin_converting_step<B: MobLight>(mut self, blocks: B, sounds: mut List<EntitySound>) {
+    fn piglin_converting_step<B: MobLight + NavLevel>(mut self, blocks: B, sounds: mut List<EntitySound>) {
         if self.hoglin_converting(blocks) {
             self.time_in_overworld += 1
         } else {
             self.time_in_overworld = 0
         }
+        if self.time_in_overworld > 300 and not self.zombifies("minecraft:zombified_piglin", blocks) { return }
         if self.time_in_overworld > 300 {
             if self.difficulty != 0 {
                 let pitch = self.voice_pitch()
@@ -24795,6 +24837,14 @@ impl Mob {
                 self.living.body.removed = true
             }
         }
+    }
+
+    // Whether plugins let it turn into the kind `into` now that its ticks outside the Nether are up.
+    // Where they don't, it waits for all of them again. On Peaceful there's nothing to turn into.
+    fn zombifies<B: NavLevel>(mut self, into: str, blocks: B) -> bool {
+        if self.difficulty == 0 or blocks.lets_mob(HEARS_CONVERT, self.address(), MobAsk.Zombify(into)) { return true }
+        self.conversion_refused()
+        return false
     }
 
     // `spawnAtLocation` of `stack` where it stands, which its level drops, `heard` its sounds so far
@@ -28830,12 +28880,7 @@ impl Mob {
                 }
                 if not tame {
                     if self.living.body.random.next_int_below(3) == 0 {
-                        self.living.data.set_flag(OWN, 4, true)
-                        let (most, least) = player
-                        self.living.data.set(OWN + 1, Value.Uuid(most, least))
-                        self.living.show(Shown.Tamed(player), heard)
-                        self.live_ai[0].navigation.stop()
-                        self.living.show(Shown.Event(7i8), heard)
+                        out.tames = self.tamed_or_asked(player, heard)
                     } else {
                         self.living.show(Shown.Event(6i8), heard)
                     }
@@ -36308,7 +36353,7 @@ impl Mob {
             // `heard` before it.
             let after = heard + out.sounds.len()
             if self.living.body.random.next_int_below(10) == 0 {
-                self.parrot_tamed(player, after)
+                out.tames = self.tamed_or_asked(player, after)
             } else {
                 self.living.show(Shown.Event(6i8), after)
             }
@@ -37637,6 +37682,41 @@ impl Mob {
         self.living.data.set(HEALTH, Value.Float(most))
     }
 
+    // A nautilus's taming by the player of the UUID `owner` (CAL-316): tame, theirs, shown, its
+    // path stopped, and entity event 7 after the sounds `heard`.
+    fn nautilus_tamed(mut self, owner: (i64, i64), heard: usize) {
+        self.living.data.set_flag(OWN, 4, true)
+        let (most, least) = owner
+        self.living.data.set(OWN + 1, Value.Uuid(most, least))
+        self.living.show(Shown.Tamed(owner), heard)
+        self.live_ai[0].navigation.stop()
+        self.living.show(Shown.Event(7i8), heard)
+    }
+
+    // Its food's draw tamed it: it's the player's of the UUID `owner` now, or, where its level has
+    // plugins to ask first, `asks_taming`, after how many sounds its entity event is shown, for
+    // `tame_answered` once they've answered (CAL-4089).
+    fn tamed_or_asked(mut self, owner: (i64, i64), heard: usize) -> usize? {
+        if self.asks_taming { return some(heard) }
+        self.tame_answered(some(owner), heard)
+        return none
+    }
+
+    /// Tamed by what the player of the UUID `owner` fed it; or none, where plugins refused it, which
+    /// leaves it as a failed try does, entity event 6. Either is shown after the sounds `heard`.
+    pub fn tame_answered(mut self, owner: (i64, i64)?, heard: usize) {
+        let who = owner else {
+            self.living.show(Shown.Event(6i8), heard)
+            return
+        }
+        match self.species {
+            WOLF => self.wolf_tamed(who, heard),
+            CAT => self.cat_tamed(who, heard),
+            PARROT => self.parrot_tamed(who, heard),
+            _ => self.nautilus_tamed(who, heard),
+        }
+    }
+
     // A wolf's taming by the player of the UUID `owner` (CAL-201), a bone's one in three: tame,
     // `setTame(true, true)`, its most health 40 and its health with it; theirs, `setOwner`, shown;
     // its path stopped, no target, ordered to sit, and entity event 7 after the sounds `heard`; and
@@ -37697,12 +37777,13 @@ impl Mob {
             return none
         }
         if item == "minecraft:bone" and not self.angry() {
+            var out = Interaction { result: INTERACT_SERVER, used: true, consumed_only: true }
             if self.living.body.random.next_int_below(3) == 0 {
-                self.wolf_tamed(player, heard)
+                out.tames = self.tamed_or_asked(player, heard)
             } else {
                 self.living.show(Shown.Event(6i8), heard)
             }
-            return some(Interaction { result: INTERACT_SERVER, used: true, consumed_only: true })
+            return some(out)
         }
         return none
     }
@@ -37815,7 +37896,7 @@ impl Mob {
         }
         var out = Interaction { result: INTERACT_SUCCESS, used: true }
         if self.living.body.random.next_int_below(3) == 0 {
-            self.cat_tamed(player, heard)
+            out.tames = self.tamed_or_asked(player, heard)
         } else {
             self.living.show(Shown.Event(6i8), heard)
         }
@@ -38769,10 +38850,11 @@ impl Mob {
             }
             // A player riding it tames it where its temper beats a number drawn below 100, its
             // most, `tameWithName`: theirs, `setOwner`, tamed, their `TAME_ANIMAL`, then entity
-            // event 7; else it's 5 more tempered, to 100, and throws them (CAL-179).
+            // event 7; else, or where plugins refuse it, it's 5 more tempered, to 100, and throws
+            // them (CAL-179).
             if let owner = self.player_rider {
                 let most_temper = self.max_temper()
-                if self.living.body.random.next_int_below(most_temper) < self.temper {
+                if self.living.body.random.next_int_below(most_temper) < self.temper and blocks.lets_mob(HEARS_TAME, self.address(), MobAsk.Tame(owner)) {
                     self.kept.insert(String("Owner"), uuid_tag(owner))
                     self.set_horse_flag(2, true)
                     self.living.show(Shown.Tamed(owner), sounds.len())
@@ -41003,7 +41085,7 @@ impl Mob {
         if item == "minecraft:shears" and self.has_body_item() {
             // Its `SHEAR` made by the player, which its level posts, `shorn` (CAL-708).
             var out = Interaction { result: INTERACT_SUCCESS, used: false, wear: 1, shorn: true }
-            self.sulfur_shear(mut out)
+            if not self.asks_shearing { self.sulfur_shear(mut out) }
             return some(out)
         }
         if lf.tempting.of(item.copy()) & TEMPT_SULFUR_SWALLOWABLE != 0u64 {
@@ -41076,8 +41158,9 @@ impl Mob {
 
     // `SulfurCube.shear` (CAL-402): the block it holds taken out and dropped at its passenger
     // place, its top, `getAttachments().getAverage(PASSENGER)`, shorn off (CAL-755), its eject
-    // heard, and its pickup timer 100.
-    fn sulfur_shear(mut self, out: mut Interaction) {
+    // heard, and its pickup timer 100. Its level does it where plugins are asked first,
+    // `asks_shearing` (CAL-4089).
+    pub fn sulfur_shear(mut self, out: mut Interaction) {
         let held = self.living.equipment[BODY_SLOT].take() else return
         let (bx, by, bz, bh) = (self.living.body.x, self.living.body.y, self.living.body.z, self.living.body.height)
         out.ejected = some((bx, by + f64(bh), bz, held))
@@ -42149,7 +42232,7 @@ impl Mob {
             _ = self.move_to_entity(lf, f, m, blocks, mut wake_ctx.cache, min_y, k.x, k.y, k.z, g.speed)
             g.love_time += 1
             if g.love_time >= reduced_tick_delay(60) and self.distance_sqr_to(k.x, k.y, k.z) < 9.0 {
-                self.breed(k, heard)
+                if self.may_breed(k.id, k.species, blocks) { self.breed(k, heard) } else { self.breeding_refused(k.id) }
             }
         }
         return false
@@ -50906,6 +50989,8 @@ pub struct Interaction {
     /// What it's healed of what it was given, for its level to heal it once plugins have heard of
     /// it (CAL-2822).
     pub heals: f32 = 0.0f32
+    /// That it tames the mob once plugins let it, `tame_answered`, with the sounds heard before (CAL-4089).
+    pub tames: usize? = none
     /// Whether that was shorn off, which is the player's `PLAYER_SHEARED_EQUIPMENT` of it once
     /// their shears are worn, `SulfurCube.mobInteract` (CAL-755).
     pub sheared: bool = false

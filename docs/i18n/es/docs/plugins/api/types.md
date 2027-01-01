@@ -1333,6 +1333,21 @@ Cómo quedaría un estado de bloque en una posición, como los bits de `block_ch
 | `survives` | 1 | Puede quedarse ahí, como una antorcha sobre piedra. No cuenta que haya otra cosa en ese lugar. |
 | `suffocates` | 2 | Quien tenga la cabeza dentro se asfixia. Una caja de shulker tiene que estar cerrada. |
 
+### ConversionCause
+
+Por qué una criatura se convierte en otra en `entity_convert`. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `drowning` | 0 | Un zombi, zombi momificado o `frostbite` estuvo demasiado tiempo bajo el agua. |
+| `freezing` | 1 | Un esqueleto, zombi, zombi momificado o ahogado estuvo demasiado tiempo en nieve polvo. |
+| `curing` | 2 | Terminó la cura de un aldeano zombi. |
+| `infection` | 3 | Un zombi mató a un aldeano. |
+| `lightning` | 4 | Un rayo alcanzó a un cerdo o a un aldeano. |
+| `zombification` | 5 | Un piglin, piglin bruto o hoglin estuvo demasiado tiempo fuera del Nether. |
+| `growth` | 6 | Un renacuajo creció. |
+| `shearing` | 7 | Una champivaca fue esquilada. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

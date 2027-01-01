@@ -2113,3 +2113,63 @@ A player is about to take the result of a stonecutter, loom or cartography table
 | `batch` | `i32` | no | The take's number in this click, starting at one. |
 | `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
 | `button` | `i32` | no | The mouse button or hotbar key. |
+
+## entity_tame
+
+A mob is about to get a player as its owner, because they fed it or because the horse they ride gives in. It fires before anything of that happens, and never for a try that fails. Cancelling turns it into a failed try: the food is used up, and a ridden horse bucks the player off. No field can be changed. For a mob that's fed, nothing happens and the food stays if a handler removes or moves the mob, changes its equipment, or changes the player's held item, selected hotbar slot, menu, world, game mode or position. For a ridden horse, moving the player or the horse, removing the horse or changing its equipment counts as a cancel. It doesn't fire for a fox or ocelot that starts to trust a player, for young born tame, or for commands and what plugins do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who would own it. |
+
+## entity_breed
+
+Two mobs are about to have young. It fires before the young exists and before either parent changes, also for villagers that have found a free bed, and for turtles, frogs and sniffers, which lay eggs. Cancelling leaves no young, egg, experience or advancement. Animals are then out of love and can be fed again at once. Villagers act as if they'd found no bed, and the food they ate stays gone. Removing or moving either parent, or changing its equipment, counts as a cancel. No field can be changed. `entity_spawn` with the reason `breeding` follows for the young. Cancelling only that one leaves the parents as if they'd had it. It doesn't fire for a spawn egg used on a mob, for eggs that hatch, or for an allay or a shulker that makes another.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The parent whose turn it is. |
+| `partner` | [`handle:entity`](README.md#handles) | no | The other parent. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who fed `entity`, or else the one who fed `partner`. Left out if neither is online, and for villagers. Optional. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | no | The entity type of the young, or of what comes out of the eggs. |
+| `egg` | `bool` | no | Whether they lay eggs for it instead. |
+
+## entity_shear
+
+Shears are about to take something off a mob: wool, mushrooms, a pumpkin, a copper golem's flower, the block in a sulfur cube, or a saddle, carpet, harness or wolf armor. It fires for a player and for a dispenser, before anything drops and before the shears wear. Cancelling leaves the mob and the shears as they were, and a dispenser clicks as it does when it fails. No field can be changed. The same happens if a handler removes or moves the mob, changes its equipment, or changes the player's held item, selected hotbar slot, menu, world, game mode or position. For a mooshroom, `entity_convert` follows before anything drops. It doesn't fire for a leash that's cut, for a beehive, or for what plugins do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `player` | [`handle:player`](README.md#handles) | no | The player with the shears. Optional. |
+| `pos` | `block_pos` | no | The dispenser, in the mob's world. Optional. |
+| `tool` | `item` | no | The shears. |
+| `equipment` | `item` | no | What the mob wears or holds that would come off. Left out for wool, mushrooms and a pumpkin. Optional. |
+
+## entity_convert
+
+A mob is about to turn into another kind. Nothing of the new mob exists yet. Cancelling leaves it as it is, and a wait that ran out starts over in full, so a zombie in water is asked about again only after that. A zombie villager has to be cured anew, and a tadpole starts growing from the beginning. A villager killed by a zombie dies as from any other hit, lightning hurts a pig or a villager as it does others, and a mooshroom isn't sheared. Removing or moving the mob, or changing its equipment, counts as a cancel. Anything else a handler does to the mob, such as damage or an effect, may come after it has turned and be lost, so cancel as well if that has to count. No field can be changed. `entity_spawn` with the reason `conversion` follows for the new mob. It doesn't fire for slimes that split, for a copper golem that becomes a statue, for mobs in a chunk that loads, or for what plugins do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob as it is. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | no | The entity type it turns into. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | no | Why. Later versions may add more. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who shears a mooshroom. Left out for everything else. Optional. |

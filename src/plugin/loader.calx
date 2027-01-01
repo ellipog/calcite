@@ -87,7 +87,7 @@ import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capa
 import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
 import plugin.host.{Bindings, ENCHANTMENT_STACKS_MINOR, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LentFrames, LogLine, NetCall, PlayerChange, PlayerItems, event_quota, frame_event, log_lines, ordered_players, swap_values, take_effects}
 import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, ProfileQuery, WorldChange, WorldRow}
-import plugin.restore.{RestoreRequest}
+import plugin.restore.{RestorePlan, RestoreRequest}
 import plugin.host.{Fare, InventoryGrant, MAX_CALL_EDITS, SPARED_SHIFT}
 import world.edits.{EditJob, JOB_BYTES}
 import world.guards.{GuardBox, GuardSet, Guards}
@@ -4426,6 +4426,34 @@ fn terrain_trips_count_promoted_mail_once() {
 }
 
 @test
+fn single_requests_keep_tick_order_across_reload() {
+    var host = PluginHost.empty()
+    for i in 0usize..20 {
+        let mine = MineRequest { player: 1, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: i64.wrap(i) }
+        let restore = RestoreRequest { world: 1, request: i64.wrap(i), plan: RestorePlan() }
+        host.mines.push_last((i % 2, if i == 18 { 2u64 } else { 1u64 }, mine))
+        host.restores.push_last((0, 1, restore))
+    }
+    host.new_tick()
+    assert(host.ready_mines.len() == 16 and host.ready_restores.len() == 16)
+    for i in 0usize..16 {
+        assert(host.ready_mines[i].2.request == i64.wrap(i))
+        assert(host.ready_restores[i].2.request == i64.wrap(i))
+    }
+    host.discard_mining(0, 1)
+    host.new_tick()
+    assert(host.ready_mines.len() == 8 and host.ready_restores.len() == 16)
+    for i in 0usize..8 { assert(host.ready_mines[i].2.request == i64.wrap(2 * i + 1)) }
+    host.ready_mines.clear()
+    host.ready_restores.clear()
+    host.new_tick()
+    assert(host.ready_mines.len() == 3 and host.ready_restores.len() == 4)
+    for i in 0usize..3 { assert(host.ready_mines[i].2.request == i64.wrap(17 + i)) }
+    for i in 0usize..4 { assert(host.ready_restores[i].2.request == i64.wrap(16 + i)) }
+    assert(host.mines.is_empty() and host.restores.is_empty())
+}
+
+@test
 fn mining_turns_cross_ticks_and_keep_the_next_player_on_reload() {
     var host = PluginHost.empty()
     var request = MineRequest { player: 1, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: 0, batch: 1, count: 1 }
@@ -4679,7 +4707,7 @@ pub struct PluginHost {
     pub terrain_tickets: List<TerrainTicket> = []
     pub terrain_receipts: TerrainReceipts = TerrainReceipts {}
     terrain_held_cache: Shared<Map<TerrainRequest, TerrainNeed>>? = none
-    mines: List<(usize, u64, MineRequest)> = []
+    mines: Deque<(usize, u64, MineRequest)> = Deque<(usize, u64, MineRequest)>()
     batch_mines: MiningQueue = MiningQueue {}
     batch_serial: i64 = 0
     batch_expiry: Deque<(u64, usize, u64, i64)> = Deque<(u64, usize, u64, i64)>()
@@ -4688,7 +4716,7 @@ pub struct PluginHost {
     // tick runs, and the results of those run that a plugin's budget left no time to tell it, with
     // the priorities whose handlers didn't have it, none for all (CAL-2537). Those the network has
     // taken to run or tell, and not yet finished, still count as waiting.
-    restores: List<(usize, u64, RestoreRequest)> = []
+    restores: Deque<(usize, u64, RestoreRequest)> = Deque<(usize, u64, RestoreRequest)>()
     pub ready_restores: List<(usize, u64, RestoreRequest)> = []
     pub restore_results: List<(usize, u64, List<u8>, u32?)> = []
     pub restores_in_hand: usize = 0
@@ -7463,7 +7491,7 @@ impl PluginHost {
             }
             self.virtual_inventory_opens.extend(out.effects.value.virtual_inventories)
             for request in out.effects.value.mines {
-                self.mines.push((i, self.plugins[i].reload_epoch, request))
+                self.mines.push_last((i, self.plugins[i].reload_epoch, request))
             }
             for request in out.effects.value.batch_mines {
                 if request.request == 0 { _ = self.update_batch(i, request.batch, MineUpdate.Start(request.origin, request.count)) }
@@ -7485,7 +7513,7 @@ impl PluginHost {
                 }
             }
             for request in out.effects.value.restores {
-                self.restores.push((i, self.plugins[i].reload_epoch, request.copy()))
+                self.restores.push_last((i, self.plugins[i].reload_epoch, request.copy()))
             }
             if let answer = out.effects.value.auth_completion {
                 self.remove_auth_token(answer.token)
@@ -9187,7 +9215,11 @@ impl PluginHost {
 
     // Remove only the retiring instance. Failed reloads leave its queue untouched.
     fn discard_mining(mut self, owner: usize, epoch: u64) {
-        self.mines.retain(|entry| entry.0 != owner or entry.1 != epoch)
+        let pending = self.mines.len()
+        for _ in 0..pending {
+            let entry = self.mines.pop_first()!
+            if entry.0 != owner or entry.1 != epoch { self.mines.push_last(entry) }
+        }
         self.ready_mines.retain(|entry| entry.0 != owner or entry.1 != epoch)
         self.batch_mines.discard(owner, epoch)
         let expiring = self.batch_expiry.len()
@@ -9273,7 +9305,7 @@ impl PluginHost {
         if self.ready_mines.is_empty() {
             // Limit work independently of queue space. A break may set off more callbacks.
             let count = self.mines.len().min(16)
-            for _ in 0..count { self.ready_mines.push(self.mines.remove(0)) }
+            for _ in 0..count { self.ready_mines.push(self.mines.pop_first()!) }
         }
         while let (tick, owner, epoch, ticket) = self.batch_expiry.first() {
             if self.permission_tick.wrapping_sub(tick) <= 200 { break }
@@ -9284,7 +9316,7 @@ impl PluginHost {
         }
         if self.ready_restores.is_empty() and not self.restores.is_empty() {
             let count = self.restores.len().min(16)
-            for _ in 0..count { self.ready_restores.push(self.restores.remove(0)) }
+            for _ in 0..count { self.ready_restores.push(self.restores.pop_first()!) }
         }
         self.waiting_clients.clear()
         self.tell_held()
