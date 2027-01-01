@@ -1,9 +1,10 @@
 module jrt.borders
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ARITHMETIC_EXCEPTION, CRAFT_WORLD_BORDER, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NULL_POINTER_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
-import jrt.game.{listed, need, set_listed}
+import jrt.classes.{ARITHMETIC_EXCEPTION, CRAFT_WORLD_BORDER, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, NULL_POINTER_EXCEPTION, OWN_BORDERS, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.game.{name_in, named_in, need}
 import jrt.locations.{block_spot, new_location, spot, world_of}
+import jrt.object.{new_table}
 import jrt.outside.{Border}
 import jrt.players.{get_world, is_here, uuid_of}
 import jrt.times.{unit_nanos}
@@ -13,12 +14,12 @@ import jrt.worlds.{AT, id_of}
 import std.nbt.{Tag}
 
 // World borders: the one each world has, and those a plugin makes for players to see, which are of no
-// world. Of one of those only the clients it's shown to know, and it's one of the server's virtual ones,
-// there for as long as somebody sees it.
+// world. One of those is the server's from when a player is given it, for the plugins of every file (D3147), and the
+// server shows it, for as long as somebody has it.
 
-/// What one that a plugin made has: who sees it, a list or null, its center, the size it goes from and to,
-/// since which tick and in how many, and the rest of what a border has.
-const VIEWERS: usize = 1
+/// What one that a plugin made has: what the server calls it, or null while nobody has been given it, its center, the size
+/// it goes from and to, since which tick and in how many, and the rest of what a border has.
+const CALLED: usize = 1
 const X: usize = 0
 const Z: usize = 1
 const FROM: usize = 2
@@ -29,8 +30,11 @@ const SINCE: usize = 6
 const TAKES: usize = 7
 const DISTANCE: usize = 8
 const WARNING: usize = 9
-/// Its number, by which the server's virtual one is known.
-const NUMBER: usize = 10
+/// The call in which it was last read from the server.
+const READ_IN: usize = 10
+
+/// What the server calls the border of the world a player is in, where a plugin gave them that one.
+const WORLDS: str = "world"
 
 /// The place of the border a player was shown, or null.
 const OWN_BORDER: usize = 5
@@ -49,8 +53,6 @@ pub fn get_border(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@ org/bukkit/Server.createWorldBorder()Lorg/bukkit/WorldBorder;
 pub fn create_border(vm: mut Vm, _this: Ref) -> Ref {
     let o = vm.new_object(CRAFT_WORLD_BORDER)
-    let number = i64.wrap(vm.host.random_bits())
-    vm.put_l(o, NUMBER, number)
     begin(mut vm, o)
     return o
 }
@@ -65,10 +67,29 @@ fn begin(vm: mut Vm, this: Ref) {
     vm.put_i(this, WARNING, 300)
 }
 
-// Whether a plugin made it.
-fn is_made(vm: Vm, this: Ref) -> bool ! Thrown {
-    return (try vm.get_r(this, AT)) == NULL
+// Whether a plugin made it. One of those that a player was given is as the plugins of every file left it by now.
+fn is_made(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    if (try vm.get_r(this, AT)) != NULL { return false }
+    let name = vm.peek_r(this, CALLED)
+    let call = vm.host.call_number()
+    if name == NULL or vm.peek_l(this, READ_IN) == call { return true }
+    let key = try vm.text(name)
+    let said = vm.host.bags.own_border(key) else return true
+    vm.put_l(this, READ_IN, call)
+    let Compound(all) = said else {
+        // Nobody has it any more, so it's this plugin's alone.
+        vm.put_r(this, CALLED, NULL)
+        return true
+    }
+    for (place, name_of) in DOUBLES { if let n = all.find(name_of)?.as_float() { vm.put_d(this, place, n) } }
+    for (place, name_of) in LONGS { if let n = all.find(name_of)?.as_int() { vm.put_l(this, place, n) } }
+    for (place, name_of) in INTS { if let n = all.find(name_of)?.as_int() { vm.put_i(this, place, i32.wrap(n)) } }
+    return true
 }
+
+const DOUBLES: [(usize, str); 6] = [(X, "x"), (Z, "z"), (FROM, "from"), (TO, "to"), (DAMAGE, "damage"), (BUFFER, "buffer")]
+const LONGS: [(usize, str); 2] = [(SINCE, "since"), (TAKES, "takes")]
+const INTS: [(usize, str); 2] = [(DISTANCE, "distance"), (WARNING, "warning")]
 
 fn border_of(vm: mut Vm, this: Ref) -> Border ! Thrown {
     let world = try vm.get_r(this, AT)
@@ -90,7 +111,7 @@ fn border_of(vm: mut Vm, this: Ref) -> Border ! Thrown {
 /// One that a plugin made says the size it goes from until it's set again, since only the clients move it.
 //@ org/bukkit/WorldBorder.getSize()D
 pub fn border_size(vm: mut Vm, this: Ref) -> f64 ! Thrown {
-    if try is_made(vm, this) {
+    if try is_made(mut vm, this) {
         return vm.peek_d(this, if vm.peek_l(this, TAKES) > 0 { FROM } else { TO })
     }
     return (try border_of(mut vm, this)).size
@@ -154,7 +175,7 @@ pub fn change_border_size(vm: mut Vm, this: Ref, size: f64, ticks: i64) ! Thrown
 }
 
 fn resize(vm: mut Vm, this: Ref, to: f64, ticks: i64) ! Thrown {
-    if try is_made(vm, this) {
+    if try is_made(mut vm, this) {
         let now = (try border_of(mut vm, this)).size
         vm.put_d(this, FROM, now)
         vm.put_d(this, TO, to)
@@ -170,7 +191,7 @@ fn resize(vm: mut Vm, this: Ref, to: f64, ticks: i64) ! Thrown {
 
 //@ org/bukkit/WorldBorder.setCenter(DD)V
 pub fn set_border_center(vm: mut Vm, this: Ref, x: f64, z: f64) ! Thrown {
-    let is_made_one = try is_made(vm, this)
+    let is_made_one = try is_made(mut vm, this)
     for (name, one) in [("x", x), ("z", z)] {
         if one.abs() > FARTHEST {
             fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{name} coordinate cannot be outside +- 2.9999984E7")
@@ -207,7 +228,7 @@ pub fn border_max_center() -> f64 {
 
 //@ org/bukkit/WorldBorder.reset()V
 pub fn reset_border(vm: mut Vm, this: Ref) ! Thrown {
-    if try is_made(vm, this) {
+    if try is_made(mut vm, this) {
         begin(mut vm, this)
         try draw(mut vm, this)
         return
@@ -232,7 +253,7 @@ fn place_of(what: str) -> usize {
 //@ org/bukkit/WorldBorder.getDamageBuffer()D = buffer
 //@ org/bukkit/WorldBorder.getDamageAmount()D = damage
 pub fn border_damage(vm: mut Vm, what: str, this: Ref) -> f64 ! Thrown {
-    if try is_made(vm, this) { return vm.peek_d(this, place_of(what)) }
+    if try is_made(mut vm, this) { return vm.peek_d(this, place_of(what)) }
     let world = vm.peek_r(this, AT)
     return (try says(mut vm, world, "border", what)).as_float() ?? 0.0
 }
@@ -240,8 +261,9 @@ pub fn border_damage(vm: mut Vm, what: str, this: Ref) -> f64 ! Thrown {
 //@ org/bukkit/WorldBorder.setDamageBuffer(D)V = buffer
 //@ org/bukkit/WorldBorder.setDamageAmount(D)V = damage
 pub fn set_border_damage(vm: mut Vm, what: str, this: Ref, to: f64) ! Thrown {
-    if try is_made(vm, this) {
+    if try is_made(mut vm, this) {
         vm.put_d(this, place_of(what), to)
+        try draw(mut vm, this)
         return
     }
     let world = vm.peek_r(this, AT)
@@ -251,7 +273,7 @@ pub fn set_border_damage(vm: mut Vm, what: str, this: Ref, to: f64) ! Thrown {
 //@ org/bukkit/WorldBorder.getWarningDistance()I = warning_distance
 //@ org/bukkit/WorldBorder.getWarningTimeTicks()I = warning_time
 pub fn border_warning(vm: mut Vm, what: str, this: Ref) -> i32 ! Thrown {
-    if try is_made(vm, this) { return vm.peek_i(this, place_of(what)) }
+    if try is_made(mut vm, this) { return vm.peek_i(this, place_of(what)) }
     let world = vm.peek_r(this, AT)
     return i32.wrap((try says(mut vm, world, "border", what)).as_int() ?? 0)
 }
@@ -262,7 +284,7 @@ pub fn set_border_warning(vm: mut Vm, what: str, this: Ref, to: i32) ! Thrown {
     if to < 0 and what == "warning_time" {
         fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "ticks cannot be lower than 0")
     }
-    if try is_made(vm, this) {
+    if try is_made(mut vm, this) {
         vm.put_i(this, place_of(what), to)
         try draw(mut vm, this)
         return
@@ -286,88 +308,104 @@ pub fn set_border_warning_seconds(vm: mut Vm, this: Ref, seconds: i32) ! Thrown 
 
 // What players see of one that a plugin made.
 
-fn key_of(vm: Vm, this: Ref) -> String {
-    return "border {vm.peek_l(this, NUMBER)}"
-}
-
-// Those who see it and are still here.
-fn viewers_of(vm: Vm, this: Ref) -> List<Ref> ! Thrown {
-    var here: List<Ref> = []
-    let all = vm.peek_r(this, VIEWERS)
-    if all == NULL { return here }
-    for p in listed(vm, all) {
-        if try is_here(vm, p) { here.push(p) }
-    }
-    return here
-}
-
-fn set_viewers(vm: mut Vm, this: Ref, to: own List<Ref>) {
-    var all = vm.peek_r(this, VIEWERS)
-    if all == NULL {
-        all = vm.new_list([])
-        vm.put_r(this, VIEWERS, all)
-    }
-    set_listed(mut vm, all, to)
-}
-
-// Shows it as it is now to those who see it.
-fn draw(vm: mut Vm, this: Ref) ! Thrown {
-    if (try viewers_of(vm, this)).is_empty() { return }
+// What one is by now, as the server keeps it, with `look` for how clients see it.
+fn state_of(vm: mut Vm, this: Ref) -> Tag ! Thrown {
     let b = try border_of(mut vm, this)
-    var spec: LinkedMap<String, Tag> = LinkedMap()
-    spec.insert("center", Tag.List([Tag.Double(b.x), Tag.Double(b.z)]))
-    spec.insert("size", Tag.Double(b.size))
+    var look: LinkedMap<String, Tag> = LinkedMap()
+    look.insert("center", Tag.List([Tag.Double(b.x), Tag.Double(b.z)]))
+    look.insert("size", Tag.Double(b.size))
     if b.remaining_ticks > 0 {
-        spec.insert("target", Tag.Double(b.target))
-        spec.insert("ticks", Tag.Int(i32.wrap(b.remaining_ticks.min(i64(i32.MAX)))))
+        look.insert("target", Tag.Double(b.target))
+        look.insert("ticks", Tag.Int(i32.wrap(b.remaining_ticks.min(i64(i32.MAX)))))
     }
-    spec.insert("warning_blocks", Tag.Int(vm.peek_i(this, DISTANCE).max(0)))
-    spec.insert("warning_time", Tag.Int(vm.peek_i(this, WARNING).max(0)))
-    let key = key_of(vm, this)
-    vm.host.hud(key, some(Tag.Compound(spec)))
+    look.insert("warning_blocks", Tag.Int(vm.peek_i(this, DISTANCE).max(0)))
+    look.insert("warning_time", Tag.Int(vm.peek_i(this, WARNING).max(0)))
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    out.insert("look", Tag.Compound(look))
+    for (place, name) in DOUBLES { out.insert(String(name), Tag.Double(vm.peek_d(this, place))) }
+    for (place, name) in LONGS { out.insert(String(name), Tag.Long(vm.peek_l(this, place))) }
+    for (place, name) in INTS { out.insert(String(name), Tag.Int(vm.peek_i(this, place))) }
+    return Tag.Compound(out)
 }
 
-fn hide_from(vm: mut Vm, this: Ref, player: Ref) ! Thrown {
-    var left = try viewers_of(vm, this)
-    let at = left.position(|p| p == player) else return
-    _ = left.remove(at)
-    let is_last = left.is_empty()
-    set_viewers(mut vm, this, left)
-    let key = key_of(vm, this)
-    if is_last {
-        vm.host.hud(key, none)
-    } else {
-        let who = try uuid_of(vm, player)
-        vm.host.hud_show(key, who, false)
+// Has the server have it as it is now, which shows it so to those who have it.
+fn draw(vm: mut Vm, this: Ref) ! Thrown {
+    let name = vm.peek_r(this, CALLED)
+    if name == NULL { return }
+    let state = try state_of(mut vm, this)
+    if not vm.host.bags.change_own_border(try vm.text(name), state) { vm.put_r(this, CALLED, NULL) }
+}
+
+// The borders that players were given, by what the server calls them.
+fn given(vm: mut Vm) -> Ref {
+    let store = vm.single(OWN_BORDERS)
+    if vm.peek_r(store, 0) == NULL {
+        let all = new_table(mut vm, HASH_MAP, false)
+        vm.put_r(store, 0, all)
     }
+    return vm.peek_r(store, 0)
 }
 
 /// Shows a player this border instead of their world's, or that one again for null.
 //@ org/bukkit/entity/Player.setWorldBorder(Lorg/bukkit/WorldBorder;)V
 pub fn show_border(vm: mut Vm, this: Ref, border: Ref) ! Thrown {
     try vm.not_null(this)
-    let had = vm.peek_r(this, OWN_BORDER)
-    if border != NULL and not (try is_made(vm, border)) {
+    let is_one = border != NULL and try is_made(mut vm, border)
+    if border != NULL and not is_one {
         let world = try get_world(mut vm, this)
         if vm.peek_r(border, AT) != world {
             fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Cannot set player world border to that of another world")
         }
     }
     vm.put_r(this, OWN_BORDER, border)
-    if had != NULL and had != border and try is_made(vm, had) {
-        try hide_from(mut vm, had, this)
-    }
-    if border == NULL or had == border or not (try is_made(vm, border)) or not (try is_here(vm, this)) { return }
-    var all = try viewers_of(vm, border)
-    all.push(this)
-    set_viewers(mut vm, border, all)
-    try draw(mut vm, border)
-    let key = key_of(vm, border)
+    if not (try is_here(vm, this)) { return }
     let who = try uuid_of(vm, this)
-    vm.host.hud_show(key, who, true)
+    if not is_one {
+        _ = vm.host.bags.give_own_border(who, if border == NULL { "" } else { WORLDS }, Tag.End)
+        return
+    }
+    if vm.peek_r(border, CALLED) == NULL {
+        // Another name each time, as others may still have a copy of what had the one before.
+        vm.boards_made += 1
+        let key = "{vm.host.own_id()} {vm.host.current_tick()} {vm.boards_made}"
+        let name = vm.new_text(key.copy())
+        vm.put_r(border, CALLED, name)
+        let all = given(mut vm)
+        name_in(mut vm, all, key, border)
+    }
+    let state = try state_of(mut vm, border)
+    let key = try vm.text(vm.peek_r(border, CALLED))
+    _ = vm.host.bags.give_own_border(who, key, state)
 }
 
 //@ org/bukkit/entity/Player.getWorldBorder()Lorg/bukkit/WorldBorder;
-pub fn shown_border(vm: Vm, this: Ref) -> Ref ! Thrown {
-    return try vm.get_r(this, OWN_BORDER)
+pub fn shown_border(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let last = try vm.get_r(this, OWN_BORDER)
+    if not (try is_here(vm, this)) { return last }
+    let said = vm.host.bags.own_of(try uuid_of(vm, this)) else return last
+    let key = (said.get("border") ?? Tag.End).as_str() ?? ""
+    if key.is_empty() {
+        vm.put_r(this, OWN_BORDER, NULL)
+        return NULL
+    }
+    var now = last
+    if key == WORLDS {
+        if last == NULL or vm.peek_r(last, AT) == NULL {
+            let world = try get_world(mut vm, this)
+            now = try get_border(mut vm, world)
+        }
+    } else if last == NULL or vm.peek_r(last, CALLED) == NULL or (try vm.text(vm.peek_r(last, CALLED))) != key {
+        let all = given(mut vm)
+        now = named_in(vm, all, key)
+        if now == NULL {
+            now = vm.new_object(CRAFT_WORLD_BORDER)
+            begin(mut vm, now)
+            let name = vm.new_text(key.copy())
+            vm.put_r(now, CALLED, name)
+            vm.put_l(now, READ_IN, -1)
+            name_in(mut vm, all, key, now)
+        }
+    }
+    vm.put_r(this, OWN_BORDER, now)
+    return now
 }

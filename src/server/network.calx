@@ -47128,9 +47128,48 @@ impl Network {
         // A translator is handed what still waits for it while it runs.
         self.send_all_held()
         self.translate_listed(false)
+        if handoff { self.take_back_given() }
         if let driver = mut self.driver.value {
             if stays { driver.host.rest_for_moment() } else if handoff { driver.host.prepare_unload() } else { driver.host.shutdown() }
         }
+    }
+
+    // Takes back what plugins made for Paper gave players, before the server hands them over to its next process: their scoreboards, the texts of their lists, the
+    // name they're shown by, and a time, weather and border of their own. A hot restart is a stop and a start to those plugins, in which every player joins anew (D2584),
+    // and their clients would go on with what nobody knows of any more.
+    fn take_back_given(mut self) {
+        for (_, _, who) in self.boards_given.seen.copy() { self.give_board(who, 0) }
+        self.boards_given.waiting.clear()
+        self.change_virtual_border(0, none, none, true)
+        for slot in 0..self.connections.len() {
+            var con = self.take_conn(slot) else continue
+            if let p = con.profile {
+                if let d = mut self.driver.value {
+                    d.host.board_left(p.id)
+                    d.host.nothing_own(p.id)
+                }
+            }
+            con.display_name = none
+            if con.list_texts != none {
+                con.list_texts = none
+                if con.outbound == State.Play { self.send(mut con, list_packet(ListTexts()), State.Play) }
+            }
+            if let (owner, _, _, _) = con.own_time {
+                if self.is_owner_for_paper(owner) {
+                    con.own_time = none
+                    self.tell_time(mut con)
+                }
+            }
+            if let (owner, _, _) = con.own_weather {
+                if self.is_owner_for_paper(owner) {
+                    con.own_weather = none
+                    con.own_rain_fades = false
+                    self.tell_weather(mut con)
+                }
+            }
+            self.put_conn(slot, con)
+        }
+        self.tick_callbacks = none
     }
 
     /// Has the listener of `settings` serve the pack made of the plugins' assets, and those plugins
@@ -52851,6 +52890,7 @@ impl Network {
             }
             if let d = mut self.driver.value {
                 let writes = d.host.finish_quit(view, id, leaving)
+                d.host.nothing_own(id)
                 changed = commands or writes or self.quit_changed or not pending.is_empty() or not d.host.inventory_changes.is_empty()
             }
         } else {
@@ -67448,8 +67488,8 @@ impl Network {
     // Whether `expire_player_change` would do anything to `c`.
     fn player_change_expires(self, c: Connection) -> bool {
         if c.item_lore != none or self.ally_rules_expire(c) { return true }
-        if let (owner, epoch, _, _) = c.own_time { if self.plugin_epoch(owner) != some(epoch) { return true } }
-        if let (owner, epoch, _) = c.own_weather { if self.plugin_epoch(owner) != some(epoch) { return true } }
+        if let (owner, epoch, _, _) = c.own_time { if self.sky_ends(owner, epoch) { return true } }
+        if let (owner, epoch, _) = c.own_weather { if self.sky_ends(owner, epoch) { return true } }
         if let origin = c.mining_origin {
             if self.driver.value == none or self.driver.value!.host.permission_tick.wrapping_sub(origin.tick) > 200 { return true }
         }
@@ -67476,17 +67516,22 @@ impl Network {
         c.ally_rules = if kept.is_empty() { none } else { some(Shared(kept)) }
     }
 
+    // Whether a time or weather of a player's own ends with the plugin, or the version of it, that set it. One of a plugin made for Paper stays, as on Paper (round 222).
+    fn sky_ends(self, owner: usize, epoch: u64) -> bool {
+        return self.plugin_epoch(owner) != some(epoch) and not self.is_owner_for_paper(owner)
+    }
+
     // A time or weather of theirs goes with the plugin, or the version of it, that set it.
     fn expire_own_sky(mut self, c: mut Connection) {
         if let (owner, epoch, _, _) = c.own_time {
-            if self.plugin_epoch(owner) != some(epoch) {
+            if self.sky_ends(owner, epoch) {
                 c.own_time = none
                 self.tick_callbacks = none
                 self.tell_time(mut c)
             }
         }
         if let (owner, epoch, _) = c.own_weather {
-            if self.plugin_epoch(owner) != some(epoch) {
+            if self.sky_ends(owner, epoch) {
                 c.own_weather = none
                 c.own_rain_fades = false
                 self.tick_callbacks = none
@@ -69721,6 +69766,7 @@ impl Network {
         if arriving { _ = self.client_player_event(mut con, EVENT_PLAYER_ARRIVING, JavaHashMap<String, Tag>()) }
         if con.made == none { self.send_commands(mut con) }
         self.send_recipe_book(mut con)
+        if let d = mut self.driver.value { d.host.nothing_own(profile.id) }
         // Whoever comes back sees the world's, whatever they had before.
         if not self.boards_given.is_empty() {
             self.boards_given.seen.retain(|s| s.2 != profile.id)
@@ -73653,6 +73699,9 @@ impl Network {
             }
             for (who, number, _) in self.boards_given.waiting.copy() { self.give_board(who, number) }
         }
+        let borders = if let d = mut self.driver.value { d.host.take_own_borders() } else { return }
+        // Below those that native plugins show, which the later one of counts.
+        for (who, border) in borders { self.change_virtual_border(0, some([who]), border, false) }
         let orders = if let d = mut self.driver.value { d.host.take_board_orders() } else { return }
         if orders.is_empty() { return }
         let counted = self.boards_given.counts

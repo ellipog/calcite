@@ -28,6 +28,7 @@ import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen
 import plugin.packs.{listed, pack_address}
 import plugin.boards.{Boards}
 import plugin.noted.{Mark, Noted}
+import plugin.players_own.{PlayersOwn}
 import plugin.paper_worlds.{uuid_in, values_beside}
 import plugin.abi_v1.{Uuid as PluginUuid}
 import std.fs.{is_file, list, metadata, read_part}
@@ -698,6 +699,8 @@ fn listed_services(services: List<Service>) -> String {
 const MARKS: str = "bukkit:marks"
 // And for the scoreboards they give players by (D3146).
 const BOARDS: str = "bukkit:boards"
+// And for what they give one player alone by (D3147).
+const OWN: str = "bukkit:own"
 
 // What a plugin made for Paper asks for a record by that all of them share, `SHARED_VALUES` in the store (D3142). One converted before they did asks by
 // that other name, and has its own.
@@ -1107,6 +1110,8 @@ pub struct ServiceHost {
     noted: Noted = Noted()
     // The scoreboards those give players (D3146).
     pub boards: Boards = Boards()
+    // What they give one player alone (D3147).
+    pub players_own: PlayersOwn = PlayersOwn()
     // The shared records for which it's known by now what Paper saved with the thing, by file and entry, and then by name (D3142).
     papers_asked: Map<String, Set<String>> = Map<String, Set<String>>()
     // The entity the call under way names, by its handle and UUID, set around each such call.
@@ -2776,6 +2781,45 @@ impl ServiceHost {
         return STATUS_OK
     }
 
+    // What plugins made for Paper gave a player alone, `/of/UUID` behind the name, or the border called so, `/border/NAME`, which is nothing for one nobody has.
+    fn read_own(self, ctx: CtxToken, name: String, out: mut List<u8>) -> i32? {
+        if not name.starts_with(OWN) or not self.asks_for_paper(ctx) { return none }
+        let asked = name[OWN.len()..]
+        var said: Tag? = none
+        if asked.starts_with("/of/") {
+            let who = Uuid.parse(asked[4..].copy()) else return some(STATUS_BAD_ARGUMENT)
+            said = some(self.players_own.read(who))
+        } else if asked.starts_with("/border/") { said = self.players_own.border(asked[8..].copy()) } else { return some(STATUS_BAD_ARGUMENT) }
+        if let answer = said { if let err(_) = answer.write_any(mut out) { return some(STATUS_INTERNAL) } }
+        return some(i32.wrap(u64(out.len())))
+    }
+
+    // Sets it, at once for all: `set` with what the player `who` has from now on, each an empty compound for none of it; `border` and its `state` for that border as
+    // it is from now on; and with `give` the player `who` has it, the world's where it's called `world`, or none of their own without a name.
+    fn write_own(mut self, ctx: CtxToken, nbt: List<u8>) -> i32 {
+        var at = 0usize
+        var limits = Accounter.new(DEFAULT_QUOTA, 512)
+        let ok(Tag.Compound(m)) = read_any(nbt, mut at, mut limits) else return STATUS_BAD_LAYOUT
+        if ctx.raw == 0 { return STATUS_WRONG_PHASE }
+        var who: Uuid? = none
+        if let Tag.IntArray(ints) = m.find("who") { if ints.len() == 4 { who = some(Uuid.from_ints(ints)) } }
+        let name: String? = if let Tag.Str(s) = m.find("border") { some(s.copy()) } else { none }
+        let state: Tag? = if let s = m.find("state") { some(s.copy()) } else { none }
+        if m.contains("give") {
+            let player = who else return STATUS_BAD_ARGUMENT
+            self.players_own.give_border(player, name, state)
+            return STATUS_OK
+        }
+        if let key = name {
+            let now = state else return STATUS_BAD_ARGUMENT
+            return if self.players_own.change_border(key, now) { STATUS_OK } else { STATUS_NOT_FOUND }
+        }
+        let id = who else return STATUS_BAD_ARGUMENT
+        let Tag.Compound(given) = m.find("set") else return STATUS_BAD_ARGUMENT
+        self.players_own.set(id, given)
+        return STATUS_OK
+    }
+
     // A mark that a plugin sets or takes away: `owner`, the plugin's name, and its `version`, `thing` and `key`, and `value`, which isn't there where it's
     // taken away. `bundle` is the file that plugin is in where it's another one, as any plugin may take away what another noted. It counts at once, as
     // on Paper, whatever comes of the call. With `on` the plugin itself goes on or off.
@@ -2949,6 +2993,7 @@ impl ServiceHost {
     fn read_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, player: u64?, out: mut List<u8>) -> i32 {
         if let status = self.read_marks(ctx, name, mut out) { return status }
         if let status = self.read_boards(ctx, name, mut out) { return status }
+        if let status = self.read_own(ctx, name, mut out) { return status }
         if name == SHARED_CHANGES and self.asks_for_paper(ctx) {
             var n = u64.wrap(self.shared_changes(ctx))
             for _ in 0..8 {
@@ -2997,6 +3042,7 @@ impl ServiceHost {
     fn write_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
         if name == MARKS and self.asks_for_paper(ctx) { return self.write_mark(ctx, nbt) }
         if name == BOARDS and self.asks_for_paper(ctx) { return self.write_boards(ctx, nbt) }
+        if name == OWN and self.asks_for_paper(ctx) { return self.write_own(ctx, nbt) }
         if let kept_as = self.shared_name(ctx, lifetime, name) {
             if nbt.len() > MAX_RECORD { return STATUS_BAD_ARGUMENT }
             if let papers = papers_in(nbt) {

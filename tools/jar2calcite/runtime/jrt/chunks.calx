@@ -6,13 +6,14 @@ import jrt.block_states.{get_state_as}
 import jrt.bounds.{corners}
 import jrt.chunk_host.{chunk_biomes, chunk_blocks, chunk_field, chunk_viewers}
 import jrt.biomes.{biome_text}
-import jrt.classes.{CHUNK_GENERATION_STATE, CHUNK_TICKETS, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, LOAD_LEVEL, NULL_POINTER_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.classes.{CHUNK_GENERATION_STATE, CHUNK_TICKETS, FIXED_METADATA_VALUE, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, LOAD_LEVEL, NULL_POINTER_EXCEPTION, UNSUPPORTED_OPERATION_EXCEPTION}
 import jrt.entity_host.{entities_in}
 import jrt.enums_bukkit.{known}
 import jrt.events.{is_enabled}
 import jrt.game.{add_to, array_of, listed, log_thrown, name_in, named_in, need, set_listed, values_of}
 import jrt.locations.{block_spot, world_of}
 import jrt.maps.{new_linked_hash_map, unmodifiable_map}
+import jrt.marks.{heard_by_now, note, owners_of, things_with}
 import jrt.object.{new_table, table_put, table_remove}
 import jrt.players.{player_ref}
 import jrt.vm.{Vm}
@@ -301,7 +302,46 @@ pub fn forced_chunks(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 }
 
 // Tickets: a chunk stays loaded while a plugin has one on it. The server has the plugins of a bundle as one,
-// so which of them it is is kept here.
+// so which of them it is is kept here. Plugins of other files read who has one and can take it away as well, so it's
+// noted for them like what plugins note on things with `setMetadata`, `jrt.marks` (D3147).
+
+const TICKET: str = "ticket"
+
+fn ticket_name(vm: Vm, world: Ref, x: i32, z: i32) -> String ! Thrown {
+    return "chunk {try id_of(vm, world)} {x} {z}"
+}
+
+// Notes that a plugin has one, or for `yes` false that it has none any more.
+fn note_ticket(vm: mut Vm, world: Ref, x: i32, z: i32, plugin: Ref, yes: bool) ! Thrown {
+    var value = NULL
+    if yes {
+        value = vm.new_object(FIXED_METADATA_VALUE)
+        vm.put_r(value, 0, plugin)
+    }
+    let thing = try ticket_name(vm, world, x, z)
+    try note(mut vm, thing, TICKET, plugin, value)
+}
+
+// Lets go of what a plugin of another file took from one of this file's. Once a tick while any here has one.
+fn watch(vm: mut Vm) {
+    if let err(e) = look_for_taken(mut vm) { log_thrown(mut vm, "ERROR", "Could not look at the chunks plugins hold", e) }
+}
+
+fn look_for_taken(vm: mut Vm) ! Thrown {
+    let all = tickets(mut vm)
+    if values_of(vm, all).is_empty() { return }
+    let heard = try heard_by_now(mut vm)
+    let store = vm.single(CHUNK_TICKETS)
+    if vm.peek_l(store, 0) == heard { return }
+    vm.put_l(store, 0, heard)
+    for list in values_of(vm, all) {
+        let held = listed(vm, list)
+        let (world, x, z) = try spot_of(vm, held[0])
+        let thing = try ticket_name(vm, world, x, z)
+        let noted = try owners_of(mut vm, thing, TICKET)
+        for plugin in held[1..] { if not noted.contains(plugin) { _ = try take_ticket(mut vm, list, plugin) } }
+    }
+}
 
 fn tickets(vm: mut Vm) -> Ref {
     let o = vm.single(CHUNK_TICKETS)
@@ -309,6 +349,7 @@ fn tickets(vm: mut Vm) -> Ref {
         let all = new_table(mut vm, HASH_MAP, true)
         vm.put_r(o, 0, all)
         vm.leavers.push(leave)
+        vm.tickers.push(watch)
     }
     return vm.peek_r(o, 0)
 }
@@ -349,6 +390,7 @@ fn take_ticket(vm: mut Vm, list: Ref, plugin: Ref) -> bool ! Thrown {
     let is_last = all.len() == 1
     let (world, x, z) = try spot_of(vm, all[0])
     set_listed(mut vm, list, all)
+    try note_ticket(mut vm, world, x, z, plugin, false)
     if is_last {
         let id = try id_of(vm, world)
         let name = vm.new_text("{x} {z} {id}")
@@ -376,6 +418,7 @@ pub fn add_ticket_at(vm: mut Vm, this: Ref, x: i32, z: i32, plugin: Ref) -> bool
         try hold(mut vm, this, x, z, true)
     }
     add_to(mut vm, list, plugin)
+    try note_ticket(mut vm, this, x, z, plugin, true)
     return true
 }
 
@@ -383,7 +426,12 @@ pub fn add_ticket_at(vm: mut Vm, this: Ref, x: i32, z: i32, plugin: Ref) -> bool
 pub fn remove_ticket_at(vm: mut Vm, this: Ref, x: i32, z: i32, plugin: Ref) -> bool ! Thrown {
     try is_plugin(mut vm, plugin)
     let list = try holders(mut vm, this, x, z, false)
-    return list != NULL and try take_ticket(mut vm, list, plugin)
+    if list != NULL and try take_ticket(mut vm, list, plugin) { return true }
+    // One that a plugin of another file has goes once that file hears of it, by the next tick.
+    let thing = try ticket_name(vm, this, x, z)
+    if not (try owners_of(mut vm, thing, TICKET)).contains(plugin) { return false }
+    try note_ticket(mut vm, this, x, z, plugin, false)
+    return true
 }
 
 // Taking one away for nobody isn't the exception that adding one is, on Paper either.
@@ -406,8 +454,8 @@ pub fn remove_tickets(vm: mut Vm, this: Ref, plugin: Ref) ! Thrown {
 
 //@ org/bukkit/World.getPluginChunkTickets(II)Ljava/util/Collection;
 pub fn tickets_at(vm: mut Vm, this: Ref, x: i32, z: i32) -> Ref ! Thrown {
-    let list = try holders(mut vm, this, x, z, false)
-    let all = if list == NULL { List<Ref>() } else { listed(vm, list)[1..].copy() }
+    let thing = try ticket_name(vm, this, x, z)
+    let all = try owners_of(mut vm, thing, TICKET)
     return vm.new_list(all)
 }
 
@@ -415,17 +463,17 @@ pub fn tickets_at(vm: mut Vm, this: Ref, x: i32, z: i32) -> Ref ! Thrown {
 //@ org/bukkit/World.getPluginChunkTickets()Ljava/util/Map;
 pub fn tickets_by_plugin(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     var found: List<(Ref, List<Ref>)> = []
-    let all = tickets(mut vm)
-    for list in values_of(vm, all) {
-        let held = listed(vm, list)
-        if vm.peek_r(held[0], AT) != this {
-            continue
-        }
-        for plugin in held[1..] {
+    let start = "chunk {try id_of(vm, this)} "
+    for (thing, plugins) in try things_with(mut vm, TICKET) {
+        if not thing.starts_with(start) { continue }
+        let at_place = thing[start.len()..].split(" ")
+        let (x, z) = (i32.parse(at_place[0]) ?? 0, i32.parse(at_place[1]) ?? 0)
+        let chunk = new_chunk(mut vm, this, x, z)
+        for plugin in plugins {
             if let at = found.position(|f| f.0 == plugin) {
-                found[at].1.push(held[0])
+                found[at].1.push(chunk)
             } else {
-                found.push((plugin, [held[0]]))
+                found.push((plugin, [chunk]))
             }
         }
     }
