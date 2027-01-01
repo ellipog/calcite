@@ -93,6 +93,16 @@ En adresse kan også ha høyst 32 åpne tilkoblinger der spilleren ikke har blit
 
 `127.0.0.1` og adressene i private nettverk, også Tailscales `100.64.0.0/10`, har ingen grense, siden en proxy eller tunnel du selv kjører, kan gi alle spillere en slik adresse. Med `velocity-forwarding` på har ingen adresser noen grense. Hvis en proxy eller tunnel et annet sted gir alle spillere én offentlig adresse, bør du øke grensen.
 
+## Trege ressurspakker {#slow-resource-packs}
+
+Et spill til og med 1.12.2, som en plugin som [Refract](older-versions.md#calcite) slipper inn, står stille mens det laster en ressurspakke, og svarer ikke før det er ferdig. På en treg datamaskin kan det ta lengre tid enn de 15 til 30 sekundene vanilla venter på svar. Derfor venter Calcite lenger på en spiller på en av disse versjonene som har blitt tilbudt en pakke.
+
+| Innstilling | Standard | Hva den styrer |
+| --- | --- | --- |
+| `resource-pack-load-seconds` | `120` | Hvor mange sekunder Minecraft 1.12.2 og eldre, når en plugin slipper dem inn, kan la være å svare mens de laster en ressurspakke, fra 0 til 600. Alle andre har samme tid som i vanilla, og med `0` har de det også |
+
+Hvis forbindelsen blir brutt imens, kan spilleren se ut til å være pålogget så lenge. Fra 1.13 svarer spillene mens de laster, så de får ingen ekstra tid.
+
 ## Forsinkede bevegelser {#late-moves}
 
 Når serveren eller tilkoblingen til en spiller hakker et øyeblikk, kommer flere av spillerens bevegelser på en gang. Vanilla sender da tilbake den som er rask, for eksempel med en trefork med virvelstrøm eller elytra. Calcite godtar bevegelsene hvis de ikke er flere enn spilleren hadde tid til, og ingen er lengre enn en enkelt bevegelse får være.

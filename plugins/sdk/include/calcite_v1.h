@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 184u
 #define CALCITE_V1_ABI_VERSION 0x100b8u
-#define CALCITE_V1_FN_COUNT 614u
+#define CALCITE_V1_FN_COUNT 615u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -3080,6 +3080,7 @@ typedef struct CalciteHostV1 {
     int32_t (*world_set_biome_remap)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
     int32_t (*world_clear_biome_remap)(void* host, uint64_t ctx, uint64_t world);
     int32_t (*frame_next)(void* host, uint64_t ctx, uint64_t* out);
+    int32_t (*connection_loads_pack)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -6191,6 +6192,22 @@ CALCITE_V1_IMPORT("world_clear_biome_remap") int32_t calcite_v1_world_clear_biom
  * clientbound `frame` call. (ID 613)
  */
 CALCITE_V1_IMPORT("frame_next") int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+/* Says that a translated client begins to load a resource pack, or with `on` off that it answers
+ * again. It's for every pack that Calcite doesn't offer itself, whether this plugin offers it or
+ * another one with `packet_send`. A game up to 1.12.2 stands still while it loads a pack: it reads
+ * nothing and doesn't answer keep-alives, so a slow computer would be let go for it. Once on, the
+ * client may answer nothing for `resource-pack-load-seconds` from `calcite.properties`, 120 unless
+ * the owner changed it, counted from the call. Turn it on when the client says that it takes the
+ * pack, and again when it says that it has fetched it, which is when an old game begins to load
+ * it. Turning it on again does nothing where nothing was read from the client since the last time.
+ * Turn it off as soon as the client answers again, or one that's gone after that keeps its place
+ * until the time is over. That ends the time of every pack it loads. For a pack Calcite offers to
+ * a game up to 1.12.2, it reads the client's answers itself. Returns `denied` in
+ * `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`,
+ * `wrong_phase` outside configuration and play and on `closed`, `accepted` and auth-provider
+ * calls, and `stale_handle` for another connection. (ID 614)
+ */
+CALCITE_V1_IMPORT("connection_loads_pack") int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
