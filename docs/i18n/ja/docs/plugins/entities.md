@@ -615,7 +615,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `list` | プレイヤーを本人のプレイヤーリストから外すか、載せます。 | `uuid` と `on`。 |
 | `tab_name`、`tab_order` | プレイヤーリストでの名前、または順番を設定します。 | `name` または `order`。 |
 | `display_name` | チャットやほかのプラグインに表示される名前を、退出するまで設定します。`name` がなければ本来の名前に戻します。 | `name` と `end`（文字列の末尾にある `§` コード）。 |
-| `tab_text` | プレイヤーリストの上と下のテキストを設定します。 | `header` と `footer`。 |
+| `tab_text` | プレイヤーリストの上と下のテキストを、退出するまで設定します。すべてのプラグインで共通です。どちらかを省くとそのテキストは消え、`keep` が 1 なら残ります。空の compound を渡すと消えます。`again` を渡すと、設定された回数がその値と同じ場合に、もう一度送るだけになります。設定された回数を `count` で返します。 | `header` と `footer`、`keep`、`again`。 |
 | `transfer` | 別のサーバーへ移します。 | `host` と `port`。 |
 | `store_cookie` | クライアントにバイト列を預けます。 | `key` と、5120 バイトまでの `value`。 |
 | `completions` | チャットの補完候補を変更します。 | `action`（0 追加、1 削除、2 設定）と `words`。 |
@@ -674,7 +674,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_viewers` | クライアントがそれを持っているプレイヤーの UUID `viewers` と、`by_default`。 | |
 | `get_guards` | あるダメージを各種の防御がどれだけ減らすかを示す `guards`。 | `type` と `amount`。 |
 | `get_sees` | 1。プラグインがプレイヤーから隠しているものは 0。 | `uuid`。 |
-| `get_client` | `brand`、`address`、`input`、`idle_ms` など、プレイヤーのクライアントについてサーバーが知っていること。周りのワールドが届くと `loaded` が 1 になります。プラグインが作った、クライアントのないプレイヤーには `made` が 1 として入ります。プラグインが別の名前を付けている間は `display_name` と `display_end` も入ります。`only` を `display_name` にすると、この 2 つだけを返します。 | `only`. |
+| `get_client` | `brand`、`address`、`input`、`idle_ms` など、プレイヤーのクライアントについてサーバーが知っていること。周りのワールドが届くと `loaded` が 1 になります。プラグインが作った、クライアントのないプレイヤーには `made` が 1 として入ります。プラグインが別の名前を付けている間は `display_name` と `display_end` も入ります。`only` を `display_name` にすると、この 2 つだけを返します。`header` と `footer` はプレイヤーリストのテキスト、`tab_count` はそれが設定された回数で、`only` を `tab_text` にするとこれらだけを返します。 | `only`. |
 | `get_respawn` | プレイヤーのベッドやアンカーでリスポーンする場所。`dimension`、`at`、`yaw`、`pitch`。 | |
 | `get_break` | プレイヤーがブロックを壊せない理由。当てはまるものだけが 1 で含まれます。`refused` は剣のように、クリエイティブモードで持っているものでは壊せないこと、`stays` はゲームマスターだけが壊せること、`barred` は現在のゲームモードのためです。 `xp` があれば、ブロックが出す経験値 `xp` も返します。壊すのを妨げるものがなく、経験値を出しうるブロックで、サーバーの処理が途中でないときに、試しに壊して求めます。 `drops` があれば、`"block_break"` の中でほかのブロックを壊して道具が壊れたときのように、手に持つものが変わっていた場合、イベントのブロックが今落とすもの `drops` も返します。 | `pos` と、0 か 1 の `xp` と `drops`。 |
 | `get_stat`、`get_cooldown` | `count` または `ticks`。 | `kind` と `value`、または `group`。 |

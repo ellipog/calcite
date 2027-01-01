@@ -7,13 +7,15 @@ import jrt.chars.{looked}
 import jrt.legacy.{section_component, section_text}
 import jrt.outside.{Uuid}
 import jrt.players.{OVER_LIST, everyone, is_here, told_to, uuid_of}
-import jrt.text_tags.{json_tag}
-import jrt.game.{log_thrown}
+import jrt.entity_host.{list_texts, set_list_texts, show_list_again}
+import jrt.text_tags.{json_tag, tag_json}
+import jrt.game.{component, log_thrown}
 import jrt.unfinished.{is_unfinished, paint}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
 
-// What's over and under the list of players that Tab shows: the header and the footer, each player's own.
+// What's over and under the list of players that Tab shows: the header and the footer, each player's own. The server keeps them, one for all plugins
+// as on Paper (D3147), and this file the components it gave or was told of last.
 
 const HEADER: usize = 0
 const FOOTER: usize = 1
@@ -21,25 +23,30 @@ const FOOTER: usize = 1
 // How much further on the text is that one of them was made of.
 const MADE_OF: usize = 2
 
-// The numbers that say whether what was shown last is these two, and whether they're to be shown once the thread that set
-// them is done. One more of these, which is nobody's, has the second set while any of them wait.
-const IS_SHOWN: usize = 1
-const WAITS: usize = 2
+// How often the two had been set when these were the ones, one more than that so 0 is never. And which were given since and not told yet, a bit for each,
+// with the bit `SAME` where they're those that were given last, and `SHOWS` once the thread that set them is done. One more of these, which is
+// nobody's, has the second set while any of them wait.
+const COUNT: usize = 0
+const WAITS: usize = 1
+const SAME: i32 = 4
+const SHOWS: i32 = 8
 
 // Puts one of them there, with the text it was made of or null. A component never changes, so the same one is the
 // same text.
-fn put_text(vm: mut Vm, texts: Ref, which: usize, component: Ref, made_of: Ref) {
-    if vm.peek_r(texts, which) != component {
-        vm.put_r(texts, which, component)
-        vm.put_i(texts, IS_SHOWN, 0)
-    }
+fn put_text(vm: mut Vm, texts: Ref, which: usize, to: Ref, made_of: Ref) {
+    let waits = vm.peek_i(texts, WAITS)
+    let is_same = vm.peek_r(texts, which) == to and (waits & 3 == 0 or waits & SAME != 0)
+    vm.put_r(texts, which, to)
     vm.put_r(texts, which + MADE_OF, made_of)
+    vm.put_i(texts, WAITS, ((waits | (1 << i32.wrap(which))) & ~SAME) | if is_same { SAME } else { 0 })
 }
 
 // The same with one that's a text with § codes. Plugins give the same one over and over, many of them each tick.
 fn put_section(vm: mut Vm, texts: Ref, which: usize, text: Ref) ! Thrown {
     let was = vm.peek_r(texts, which + MADE_OF)
     if text != NULL and was != NULL and (try same_text(vm, was, text)) {
+        let held = vm.peek_r(texts, which)
+        put_text(mut vm, texts, which, held, was)
         return
     }
     let made = try section_component(mut vm, text)
@@ -69,8 +76,24 @@ fn texts_of(vm: mut Vm, player: Ref) -> Ref ! Thrown {
     return made
 }
 
+// As the server takes it, an empty compound for none.
 fn as_tag(vm: mut Vm, who: Uuid, text: Ref) -> Tag ! Thrown {
-    return json_tag((try told_to(mut vm, who, text)) ?? "\"\"")
+    return if let json = try told_to(mut vm, who, text) { json_tag(json) } else { Tag.Compound(LinkedMap()) }
+}
+
+// Has these be what the server has by now, where anybody else has set them since.
+fn catch_up(vm: mut Vm, player: Ref, texts: Ref) ! Thrown {
+    if vm.peek_i(texts, WAITS) != 0 or vm.host.in_packet or not (try is_here(vm, player)) { return }
+    let said = list_texts(vm.host, try uuid_of(vm, player)) else return
+    let count = i32.wrap((said.get("tab_count") ?? Tag.End).as_int() ?? 0) + 1
+    if count == vm.peek_i(texts, COUNT) or (count == 1 and vm.peek_i(texts, COUNT) == 0) { return }
+    for (which, name) in [(HEADER, "header"), (FOOTER, "footer")] {
+        let json = tag_json(said.get(name) ?? Tag.End)
+        let text = if json == none { NULL } else { component(mut vm, json) }
+        vm.put_r(texts, which, text)
+        vm.put_r(texts, which + MADE_OF, NULL)
+    }
+    vm.put_i(texts, COUNT, count)
 }
 
 fn show(vm: mut Vm, player: Ref) ! Thrown {
@@ -80,11 +103,12 @@ fn show(vm: mut Vm, player: Ref) ! Thrown {
     }
     let texts = try texts_of(mut vm, player)
     paint(mut vm, texts)
-    vm.put_i(texts, WAITS, 1)
+    let waits = vm.peek_i(texts, WAITS)
+    vm.put_i(texts, WAITS, waits | SHOWS)
     let store = vm.single(LIST_TEXTS)
     vm.put_i(store, WAITS, 1)
-    if vm.peek_i(store, IS_SHOWN) == 0 {
-        vm.put_i(store, IS_SHOWN, 1)
+    if vm.peek_i(store, COUNT) == 0 {
+        vm.put_i(store, COUNT, 1)
         vm.enders.push(show_finished)
     }
 }
@@ -98,7 +122,7 @@ fn show_finished(vm: mut Vm) {
     vm.put_i(store, WAITS, 0)
     for player in everyone(mut vm) {
         let texts = vm.peek_r(player, OVER_LIST)
-        if texts == NULL or vm.peek_i(texts, WAITS) == 0 {
+        if texts == NULL or vm.peek_i(texts, WAITS) & SHOWS == 0 {
             continue
         }
         if is_unfinished(mut vm, texts) {
@@ -111,28 +135,27 @@ fn show_finished(vm: mut Vm) {
 
 fn show_now(vm: mut Vm, player: Ref) ! Thrown {
     let texts = try texts_of(mut vm, player)
+    let waits = vm.peek_i(texts, WAITS)
     vm.put_i(texts, WAITS, 0)
     if not (try is_here(vm, player)) {
         return
     }
     let who = try uuid_of(vm, player)
-    let key = "tab {who.text()}"
-    let is_new = vm.peek_i(texts, 0) == 0
+    let count = vm.peek_i(texts, COUNT).max(1)
     // A plugin's own translations can say something else by now, or in another language.
-    if vm.peek_i(texts, IS_SHOWN) != 0 and vm.translate == none and vm.host.hud_again(key) {
+    if waits & SAME != 0 and count > 1 and vm.translate == none and show_list_again(mut vm.host, who, count - 1) {
         return
     }
-    var spec = LinkedMap<String, Tag>()
-    spec.insert("mode", Tag.String("header_footer"))
-    let (header, footer) = (vm.peek_r(texts, HEADER), vm.peek_r(texts, FOOTER))
-    spec.insert("header", try as_tag(mut vm, who, header))
-    spec.insert("footer", try as_tag(mut vm, who, footer))
-    vm.host.hud(key, some(Tag.Compound(spec)))
-    vm.put_i(texts, IS_SHOWN, 1)
-    if is_new {
-        vm.put_i(texts, 0, 1)
-        vm.host.hud_show(key, who, true)
+    // What another plugin set since stays, but for what's given here.
+    var given: List<(str, Tag)> = []
+    for (which, name) in [(HEADER, "header"), (FOOTER, "footer")] {
+        if waits & (1 << i32.wrap(which)) == 0 { continue }
+        let text = vm.peek_r(texts, which)
+        given.push((name, try as_tag(mut vm, who, text)))
     }
+    let now = set_list_texts(mut vm.host, who, given) else return
+    // With one of them given, the other may be somebody else's by now, which `catch_up` sees.
+    vm.put_i(texts, COUNT, if given.len() == 2 or now == count { now + 1 } else { 0 })
 }
 
 /// No component is no text.
@@ -200,6 +223,7 @@ pub fn keep_one(vm: mut Vm, which: str, this: Ref, text: Ref) ! Thrown {
 //@ org/bukkit/entity/Player.playerListFooter()Lnet/kyori/adventure/text/Component; = 1
 pub fn get_one(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
     let texts = try texts_of(mut vm, this)
+    try catch_up(mut vm, this, texts)
     return vm.peek_r(texts, if which == "1" { FOOTER } else { HEADER })
 }
 

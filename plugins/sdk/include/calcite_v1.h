@@ -4480,7 +4480,9 @@ CALCITE_V1_IMPORT("connection_protocol_set") int32_t calcite_v1_connection_proto
  * (Int, a bit each), `main_hand` (String: `left` or `right`), `text_filtering` (Byte),
  * `server_listing` (Byte) and `particles` (String: `all`, `decreased` or `minimal`), and, while a
  * plugin has the player called otherwise, `display_name`, a text component, and `display_end`
- * (String), the `§` codes it ends with. (ID 212)
+ * (String), the `§` codes it ends with. Once a plugin has set them, `header` and `footer`, text
+ * components, are what's above and below the player's list, and `tab_count` (Int) is how often
+ * that was set. (ID 212)
  */
 CALCITE_V1_IMPORT("connection_info") int32_t calcite_v1_connection_info(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
 /* Cleanly disconnects `connection` with `reason`, sending the appropriate state disconnect packet

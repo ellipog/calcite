@@ -615,7 +615,7 @@ Estas são para jogadores:
 | `list` | Deixa um jogador fora da lista de jogadores dele, ou o põe nela. | `uuid` e `on`. |
 | `tab_name`, `tab_order` | Define o nome dele na lista de jogadores, ou o lugar. | `name` ou `order`. |
 | `display_name` | Define o nome com que o chat e outros plugins o mostram até ele sair, ou sem `name` volta a ser o dele. | `name`, e `end`, os códigos `§` com que um texto termina. |
-| `tab_text` | Define o texto acima e abaixo da lista de jogadores dele. | `header` e `footer`. |
+| `tab_text` | Define o texto acima e abaixo da lista de jogadores dele até ele sair, um só para todos os plugins. Se faltar um dos dois, esse some, ou fica com `keep` em 1, e um compound vazio o remove. Com `again` ele só é enviado mais uma vez, se foi definido exatamente esse número de vezes. Retorna `count`, quantas vezes foi definido. | `header` e `footer`, `keep` e `again`. |
 | `transfer` | Envia o jogador a outro servidor. | `host` e `port`. |
 | `store_cookie` | Deixa bytes no cliente dele. | `key` e `value`, até 5120 bytes. |
 | `completions` | Muda o que o chat completa para ele. | `action`, 0 adicionar, 1 remover e 2 definir, e `words`. |
@@ -674,7 +674,7 @@ Uma ação cujo nome começa com `get_` só olha e responde com o que encontrou,
 | `get_viewers` | `viewers`, os UUIDs dos jogadores cujos clientes a têm, e `by_default`. | |
 | `get_guards` | `guards`, o que cada tipo de proteção tiraria de um dano. | `type` e `amount`. |
 | `get_sees` | 1, ou 0 onde um plugin esconde algo do jogador. | `uuid`. |
-| `get_client` | O que o servidor sabe do cliente do jogador, como `brand`, `address`, `input` e `idle_ms`. `loaded` é 1 quando ele já tem o mundo ao redor. `made` está lá, como 1, para um jogador criado por um plugin, que não tem cliente. `display_name` e `display_end` estão lá enquanto um plugin o chama de outra forma, e com `only` como `display_name` ele responde só esses dois. | `only`. |
+| `get_client` | O que o servidor sabe do cliente do jogador, como `brand`, `address`, `input` e `idle_ms`. `loaded` é 1 quando ele já tem o mundo ao redor. `made` está lá, como 1, para um jogador criado por um plugin, que não tem cliente. `display_name` e `display_end` estão lá enquanto um plugin o chama de outra forma, e com `only` como `display_name` ele responde só esses dois. `header` e `footer` são os textos da lista de jogadores dele e `tab_count` quantas vezes foram definidos, e com `only` como `tab_text` ele responde só esses. | `only`. |
 | `get_respawn` | Onde a cama ou a âncora fariam o jogador renascer: `dimension`, `at`, `yaw` e `pitch`. | |
 | `get_break` | O que impediria o jogador de quebrar um bloco, cada item com 1 e só quando se aplica: `refused`, que o que ele segura não consegue no modo criativo, como uma espada, `stays`, que só mestres de jogo podem, e `barred`, o modo de jogo em que ele está. Com `xp`, também quanta experiência o bloco dá, `xp`, descoberta por um teste quando nada o impede, o bloco pode dar alguma e o servidor não está no meio de um passo. Com `drops`, em um `"block_break"`, também o que o bloco do evento dá agora, `drops`, se o jogador já segura outra coisa, como quando outras quebras dentro desse evento gastaram a ferramenta. | `pos`, e `xp` e `drops`, 0 ou 1. |
 | `get_stat`, `get_cooldown` | `count` ou `ticks`. | `kind` e `value`, ou `group`. |

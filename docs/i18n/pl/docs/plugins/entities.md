@@ -615,7 +615,7 @@ Te dotyczą graczy:
 | `list` | Usuwa gracza z jego listy graczy lub go na nią wpisuje. | `uuid` i `on`. |
 | `tab_name`, `tab_order` | Ustawia jego nazwę na liście graczy lub miejsce. | `name` lub `order`. |
 | `display_name` | Ustawia nazwę, pod którą pokazują go czat i inne wtyczki, aż wyjdzie z serwera, a bez `name` przywraca jego własną. | `name` oraz `end`, czyli kody `§`, którymi kończy się tekst. |
-| `tab_text` | Ustawia tekst nad i pod jego listą graczy. | `header` i `footer`. |
+| `tab_text` | Ustawia tekst nad i pod jego listą graczy, dopóki nie wyjdzie, wspólny dla wszystkich wtyczek. Gdy brakuje jednego z nich, ten znika albo zostaje przy `keep` równym 1, a pusty compound go usuwa. Z `again` jest tylko wysyłany jeszcze raz, jeśli ustawiono go dokładnie tyle razy. Zwraca `count`, czyli ile razy go ustawiono. | `header` i `footer`, `keep` oraz `again`. |
 | `transfer` | Przenosi go na inny serwer. | `host` i `port`. |
 | `store_cookie` | Zostawia bajty u jego klienta. | `key` i `value`, do 5120 bajtów. |
 | `completions` | Zmienia podpowiedzi czatu dla niego. | `action`, 0 dodaj, 1 usuń i 2 ustaw, oraz `words`. |
@@ -674,7 +674,7 @@ Czynność o nazwie zaczynającej się od `get_` tylko odczytuje i odpowiada tym
 | `get_viewers` | `viewers`, czyli UUID graczy, których klienci mają byt, i `by_default`. | |
 | `get_guards` | `guards`, czyli ile z obrażeń odjąłby każdy rodzaj ochrony. | `type` i `amount`. |
 | `get_sees` | 1 lub 0, jeśli wtyczka ukrywa coś przed graczem. | `uuid`. |
-| `get_client` | Co serwer wie o kliencie gracza, np. `brand`, `address`, `input` i `idle_ms`. `loaded` ma wartość 1, gdy klient ma już świat wokół siebie. `made` jest obecne, z wartością 1, dla gracza utworzonego przez wtyczkę, który klienta nie ma. `display_name` i `display_end` są obecne, dopóki wtyczka nazywa go inaczej, a z `only` równym `display_name` odpowiedź zawiera tylko te dwa pola. | `only`. |
+| `get_client` | Co serwer wie o kliencie gracza, np. `brand`, `address`, `input` i `idle_ms`. `loaded` ma wartość 1, gdy klient ma już świat wokół siebie. `made` jest obecne, z wartością 1, dla gracza utworzonego przez wtyczkę, który klienta nie ma. `display_name` i `display_end` są obecne, dopóki wtyczka nazywa go inaczej, a z `only` równym `display_name` odpowiedź zawiera tylko te dwa pola. `header` i `footer` to teksty jego listy graczy, a `tab_count` mówi, ile razy je ustawiono. Z `only` równym `tab_text` odpowiedź zawiera tylko te pola. | `only`. |
 | `get_respawn` | Gdzie gracz odrodziłby się dzięki łóżku lub kotwicy: `dimension`, `at`, `yaw` i `pitch`. | |
 | `get_break` | Co nie pozwoliłoby graczowi zniszczyć bloku; każde z wartością 1 i tylko wtedy, gdy zachodzi: `refused`, że nie może tego zrobić to, co trzyma w trybie kreatywnym, na przykład miecz, `stays`, że mogą to tylko mistrzowie gry, oraz `barred`, czyli jego tryb gry. Z `xp` także ile doświadczenia daje blok, `xp`, ustalone przez próbę, gdy nic nie stoi na przeszkodzie, blok może je dać i serwer nie jest w połowie kroku. Z `drops`, w `"block_break"`, także co daje teraz blok tego zdarzenia, `drops`, gdy gracz trzyma już coś innego, na przykład gdy narzędzie zużyło się przy niszczeniu innych bloków w tym zdarzeniu. | `pos` oraz `xp` i `drops`, 0 lub 1. |
 | `get_stat`, `get_cooldown` | `count` lub `ticks`. | `kind` i `value` lub `group`. |

@@ -1297,6 +1297,14 @@ impl Belongings {
     }
 }
 
+// What's above and below a player's list of who's here, one for all plugins, for as long as they stay (D3147). None is no text, and a plugin is told so.
+struct ListTexts {
+    header: Component? = none
+    footer: Component? = none
+    // How often they've been set, so a plugin knows whether anybody else did since.
+    count: i32 = 0
+}
+
 // What a plugin made for Paper has a player called to the other plugins, `setDisplayName`, for as long as they stay (D3144).
 struct DisplayName {
     name: Component
@@ -1467,6 +1475,7 @@ struct Connection {
     // The name that a plugin made for Paper gave the player (D3140). `profile` keeps the one they joined with.
     called: Box<Called>? = none
     display_name: Box<DisplayName>? = none
+    list_texts: Box<ListTexts>? = none
     item_lore: Box<ViewerLore>? = none
     // The time and the weather only they see, and the plugin and its epoch that set each: a mode,
     // 1 held or 2 shifted, and its ticks; and 0 clear, 1 rain or 2 thunder.
@@ -63851,7 +63860,22 @@ impl Network {
                 if let shown = self.tab_entry(con) { self.tab_rank(mut con, shown.display_name) }
             },
             "display_name" => con.display_name = if m.contains("name") { some(Box(DisplayName { name: component_field(m, "name"), end: text_field(m, "end") ?? String() })) } else { none },
-            "tab_text" => self.send(mut con, ClientboundTabList { header: component_field(m, "header"), footer: component_field(m, "footer") }, State.Play),
+            "tab_text" => {
+                var texts = if let held = con.list_texts { held.value.copy() } else { ListTexts() }
+                // As it is once more, which costs less than giving it anew, unless somebody else has set it since.
+                let is_again = m.contains("again")
+                if not is_again {
+                    let keeps = int_or(m, "keep", 0) != 0
+                    if m.contains("header") or not keeps { texts.header = list_text(m, "header") }
+                    if m.contains("footer") or not keeps { texts.footer = list_text(m, "footer") }
+                    texts.count += 1
+                    con.list_texts = some(Box(texts.copy()))
+                }
+                if not is_again or int_or(m, "again", 0) == texts.count { self.send(mut con, list_packet(texts), State.Play) }
+                var out = JavaHashMap<String, Tag>()
+                out.insert(String("count"), Tag.Int(texts.count))
+                answer = LiveAnswer.Done(Tag.Compound(out))
+            },
             "show_block" => {
                 let (x, y, z) = block_field(m, "pos")
                 self.send(mut con, ClientboundBlockUpdate { pos: BlockPos { x: x, y: y, z: z }, state: int_or(m, "state", 0) }, State.Play)
@@ -64270,8 +64294,13 @@ impl Network {
             let c = held.value else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
             return LiveAnswer.Done(Tag.Compound(shown_fields(c)))
         }
+        if only == some("tab_text") {
+            let held = self.connections[slot] else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
+            let c = held.value else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
+            return LiveAnswer.Done(Tag.Compound(list_fields(c)))
+        }
         let con = self.take_conn(slot) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
-        var out = shown_fields(con)
+        var out = given_fields(con)
         out.insert(String("address"), Tag.Str(con.ip.copy()))
         out.insert(String("connection"), Tag.Long(i64.wrap(connection_handle(slot, con.accepted).raw)))
         out.insert(String("transferred"), Tag.Byte(if con.transferred { 1 } else { 0 }))
@@ -68337,7 +68366,7 @@ impl Network {
             information: some(con.information.copy()),
             transferred: con.transferred,
             brand: con.debug_info.brand.copy(),
-            shown: if con.display_name != none { shown_fields(con) } else { JavaHashMap<String, Tag>() },
+            shown: if con.display_name != none or con.list_texts != none { given_fields(con) } else { JavaHashMap<String, Tag>() },
             mods: con.debug_info.lists.copy(),
         }
     }
@@ -205741,7 +205770,7 @@ impl Network {
                 let HudView.TabText(t) = con.virtual_hud.find(winner) else return
                 ClientboundTabList { header: t.header.copy(), footer: t.footer.copy() }
             } else {
-                ClientboundTabList { header: Component.literal(""), footer: Component.literal("") }
+                list_packet(if let held = con.list_texts { held.value.copy() } else { ListTexts() })
             }
             self.send(mut con, shown, State.Play, hud: true)
         }
@@ -207178,6 +207207,35 @@ fn player_tag(player: Player, id: Uuid, dimension: own String, ridden: (f64, f64
         data.insert(String("ShoulderEntityRight"), t)
     }
     return data
+}
+
+// Both of these, `connection_info`.
+fn given_fields(c: Connection) -> JavaHashMap<String, Tag> {
+    var out = shown_fields(c)
+    for (name, value) in list_fields(c) { out.insert(name.copy(), value.copy()) }
+    return out
+}
+
+// What plugins are told of the texts of a player's list, `get_client`: nothing where nobody has set any, and neither one that's none.
+fn list_fields(c: Connection) -> JavaHashMap<String, Tag> {
+    var out = JavaHashMap<String, Tag>()
+    if let held = c.list_texts {
+        out.insert(String("tab_count"), Tag.Int(held.value.count))
+        if let text = held.value.header { out.insert(String("header"), text.to_nbt()) }
+        if let text = held.value.footer { out.insert(String("footer"), text.to_nbt()) }
+    }
+    return out
+}
+
+// The text `key` of a player's list that a plugin gives, and none for an empty compound or where it isn't there.
+fn list_text(m: JavaHashMap<String, Tag>, key: str) -> Component? {
+    if not m.contains(key) { return none }
+    if let Tag.Compound(held) = m[key] { if held.is_empty() { return none } }
+    return some(component_field(m, key))
+}
+
+fn list_packet(texts: ListTexts) -> ClientboundTabList {
+    return ClientboundTabList { header: texts.header.copy() ?? Component.literal(""), footer: texts.footer.copy() ?? Component.literal("") }
 }
 
 // What plugins are told of the name one of them has a player called, `get_client` and `connection_info`.
