@@ -2553,7 +2553,7 @@ An entity's lead is about to be tied to something, or comes off. Cancelling prev
 
 ## entity_tamed
 
-A player has just tamed a mob. It's already theirs as a handler hears of this. Cancelling makes it wild again, as if it hadn't worked. `entity_tame` asks before any of that, and comes first.
+A player is about to tame a mob. It is still wild as a handler hears of this. Cancelling keeps it wild, as if the try had failed. `entity_tame` asks first and, if cancelled, this does not fire.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

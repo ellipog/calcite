@@ -2553,7 +2553,7 @@ En entitets koppel ska just knytas fast vid något, eller lossnar. Att avbryta h
 
 ## entity_tamed
 
-En spelare har just tämjt en mobb. Den är redan spelarens när en hanterare får veta det. Att avbryta gör den vild igen, som om det inte hade lyckats. `entity_tame` frågar före allt detta och kommer först.
+En spelare är på väg att tämja en mobb. Den är fortfarande vild när en hanterare får veta det. Att avbryta håller den vild, som om försöket hade misslyckats. `entity_tame` frågar först, och om det avbryts utlöses inte det här.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

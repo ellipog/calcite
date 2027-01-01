@@ -2553,7 +2553,7 @@ Smycz bytu ma zostać do czegoś przywiązana albo się odczepia. Jeśli robi to
 
 ## entity_tamed
 
-Gracz właśnie oswoił moba. Gdy procedura obsługi się o tym dowiaduje, mob już do niego należy. Po anulowaniu mob znów jest dziki, jakby oswajanie się nie udało. `entity_tame` pyta przed tym wszystkim i zachodzi pierwsze.
+Gracz ma właśnie oswoić moba. Gdy procedura obsługi się o tym dowiaduje, mob jest jeszcze dziki. Anulowanie pozostawia go dzikim, jakby próba się nie powiodła. `entity_tame` pyta jako pierwsze i po jego anulowaniu to zdarzenie nie zachodzi.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

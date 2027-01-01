@@ -6302,6 +6302,8 @@ impl CombatCalls for CombatCaller {
             fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
             var with = 0u64
             var rider = 0u64
+            var asked_tame = false
+            var ask_tamed = false
             let event = match ask {
                 MobAsk.Breed(b) => {
                     let (partner, young, egg) = b
@@ -6316,6 +6318,10 @@ impl CombatCalls for CombatCaller {
                 },
                 MobAsk.Tame(owner) => {
                     rider = player_named(frame, some(owner)) ?? 0
+                    if let dr = turn.value.driver.value {
+                        asked_tame = dr.host.listens(EVENT_ENTITY_TAME)
+                        ask_tamed = dr.host.listens(EVENT_ENTITY_TAMED) and rider != 0
+                    }
                     fields.insert(String("player"), Tag.Long(i64.wrap(rider)))
                     EVENT_ENTITY_TAME
                 },
@@ -6325,13 +6331,30 @@ impl CombatCalls for CombatCaller {
                     EVENT_ENTITY_CONVERT
                 },
             }
-            let (orders, changes) = if let dr = turn.value.driver.value { (dr.host.entity_orders.len(), dr.host.player_changes.len()) } else { (0, 0) }
-            if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, event, fields) { allowed = not outcome.cancelled }
-            if let dr = turn.value.driver.value {
-                for i in orders..dr.host.entity_orders.len() {
-                    if dr.host.entity_orders[i].takes_away(entity) or (with != 0 and dr.host.entity_orders[i].takes_away(with)) { allowed = false }
+            if event != EVENT_ENTITY_TAME or asked_tame {
+                let (orders, changes) = if let dr = turn.value.driver.value { (dr.host.entity_orders.len(), dr.host.player_changes.len()) } else { (0, 0) }
+                if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, event, fields) { allowed = not outcome.cancelled }
+                if let dr = turn.value.driver.value {
+                    for i in orders..dr.host.entity_orders.len() {
+                        if dr.host.entity_orders[i].takes_away(entity) or (with != 0 and dr.host.entity_orders[i].takes_away(with)) { allowed = false }
+                    }
+                    if rider != 0 {
+                        for i in changes..dr.host.player_changes.len() {
+                            if change_moves(dr.host.player_changes[i].1, rider) { allowed = false }
+                        }
+                    }
                 }
-                if rider != 0 {
+            }
+            if allowed and ask_tamed {
+                var tamed_fields = JavaHashMap<String, Tag>()
+                tamed_fields.insert(String("entity"), Tag.Long(i64.wrap(entity)))
+                tamed_fields.insert(String("owner"), Tag.Long(i64.wrap(rider)))
+                let (orders, changes) = if let dr = turn.value.driver.value { (dr.host.entity_orders.len(), dr.host.player_changes.len()) } else { (0, 0) }
+                if let outcome = turn_event(mut turn.value, frame, self.d, here, mob, victim, EVENT_ENTITY_TAMED, tamed_fields) { allowed = not outcome.cancelled }
+                if let dr = turn.value.driver.value {
+                    for i in orders..dr.host.entity_orders.len() {
+                        if dr.host.entity_orders[i].takes_away(entity) { allowed = false }
+                    }
                     for i in changes..dr.host.player_changes.len() {
                         if change_moves(dr.host.player_changes[i].1, rider) { allowed = false }
                     }
@@ -6640,7 +6663,7 @@ fn turn_event(turn: mut GoalTurn, frame: CombatFrame, d: usize, here: u64, mob: 
     let world = frame.worlds.value[d].0
     // A live call lends this turn for hurts and heals only. Another listener for one
     // of those mustn't call a plugin for armor, a block contact, an effect tick or a mob's choice.
-    if world == 0 or (turn.live and (event == EVENT_MOB_ITEM_DAMAGE or event == EVENT_MOB_BLOCK_CONTACT or event == EVENT_ENTITY_EFFECT_TICK or event == EVENT_ENTITY_BREED or event == EVENT_ENTITY_TAME or event == EVENT_ENTITY_CONVERT)) { return none }
+    if world == 0 or (turn.live and (event == EVENT_MOB_ITEM_DAMAGE or event == EVENT_MOB_BLOCK_CONTACT or event == EVENT_ENTITY_EFFECT_TICK or event == EVENT_ENTITY_BREED or event == EVENT_ENTITY_TAME or event == EVENT_ENTITY_TAMED or event == EVENT_ENTITY_CONVERT)) { return none }
     var told = fields
     if turn.entities != 0 {
         let es = unsafe { level_entities_at(turn.entities) }
@@ -17203,10 +17226,8 @@ pub struct Network {
     launch_refused: bool = false
     cast_refused: bool = false
     spawner_at: ((i32, i32, i32), str)? = none
-    // What was set alight since plugins were last asked of it, `ask_lit`, and the mob they won't have
-    // tamed, whose hearts come next.
+    // What was set alight since plugins were last asked of it, `ask_lit`.
     lit_now: List<Lit> = List<Lit>()
-    tame_refused: i32 = -1
     // The players that plugins heard get off what they rode before they did, `entity_mount`, each with it.
     left_told: List<(i32, i32)> = List<(i32, i32)>()
     // Whether a plugin that deals the hurt that's going on told its listeners of it itself (CAL-2835).
@@ -51817,7 +51838,7 @@ impl Network {
             if self.plugins_listen(EVENT_MOB_ITEM_DAMAGE) { hears |= HEARS_BODY_WEAR }
             if self.plugins_listen(EVENT_MOB_EFFECT_END) { hears |= HEARS_EFFECT_END }
             if self.plugins_listen(EVENT_ENTITY_BREED) { hears |= HEARS_BREED }
-            if self.plugins_listen(EVENT_ENTITY_TAME) { hears |= HEARS_TAME }
+            if self.plugins_listen(EVENT_ENTITY_TAME) or self.plugins_listen(EVENT_ENTITY_TAMED) { hears |= HEARS_TAME }
             if self.plugins_listen(EVENT_ENTITY_CONVERT) { hears |= HEARS_CONVERT }
             // Target changes are recorded for the barrier only
             // where a plugin subscribes. A dry run tells nothing, as it asks nothing.
@@ -54214,11 +54235,11 @@ impl Network {
     // Asks plugins, before any of it is done, about `event`, with `fields`, which the player of `con`
     // is about to do to the mob `id` of the level `d` with `held` in the hand `hand`. Their client pays
     // for it. The mob is in the level and the player is lent back, so handlers see both as they are.
-    fn mob_use_asked(mut self, con: mut Connection, d: usize, id: i32, event: u32, fields: own JavaHashMap<String, Tag>, hand: i32, held: Tag?) -> MobUse {
+    fn mob_use_asked(mut self, con: mut Connection, d: usize, id: i32, event: u32, fields: own JavaHashMap<String, Tag>, hand: i32, held: Tag?, who: str = "player") -> MobUse {
         let was = HeldUse.of(mut con, hand)
         let queued = self.levels[d].queue.len()
         var with = fields
-        with.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
+        with.insert(String(who), Tag.Long(i64.wrap(plugin_player(con))))
         with.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
         let lent = self.lend_moved(mut con)
         if not lent { return MobUse.Refused }
@@ -54226,6 +54247,15 @@ impl Network {
         self.take_lent(mut con, lent)
         if not was.stands(con, held) or self.levels[d].queue.takes_away(queued, mob_handle(id)) { return MobUse.Gone }
         return if outcome.cancelled { MobUse.Refused } else { MobUse.Allowed }
+    }
+
+    fn taming_asked(mut self, con: mut Connection, d: usize, id: i32, hand: i32, held: Tag?) -> MobUse {
+        if self.plugins_listen(EVENT_ENTITY_TAME) {
+            let answer = self.mob_use_asked(mut con, d, id, EVENT_ENTITY_TAME, JavaHashMap<String, Tag>(), hand, held)
+            if answer != MobUse.Allowed { return answer }
+        }
+        if not self.plugins_listen(EVENT_ENTITY_TAMED) { return MobUse.Allowed }
+        return self.mob_use_asked(mut con, d, id, EVENT_ENTITY_TAMED, JavaHashMap<String, Tag>(), hand, held, who: "owner")
     }
 
     // `mob_use_asked` of shears: about `worn`, what comes off of what it wears or holds, if that's what
@@ -88458,13 +88488,6 @@ impl Network {
             all = asked
             if not may { return all }
         }
-        if self.tame_refused == id {
-            // The hearts of one that a plugin won't have tamed are smoke, `untamed`.
-            if let Shown.Event(7) = what {
-                self.tame_refused = -1
-                return self.show(all, d, id, Shown.Event(6i8))
-            }
-        }
         // The projectile itself may already be gone. Keep nested damage and
         // loot reads on the same shooter snapshot as the hit.
         let previous = all.list.observed_cause()
@@ -90501,16 +90524,6 @@ impl Network {
         kept.list.give_back_mob(mob)
         let slot = self.slot_of_uuid(d, owner) else return kept
         self.put_entities(d, kept)
-        if not self.tame_let(d, id, slot) {
-            var refused = self.take_entities(d)
-            if let lent = refused.list.lend_mob(id) {
-                var wild = lent
-                wild.untamed()
-                refused.list.give_back_mob(wild)
-            }
-            self.tame_refused = id
-            return refused
-        }
         var con = self.take_conn(slot) else return self.take_entities(d)
         self.tamed_for(mut con, seen)
         self.put_conn(slot, con)
@@ -123627,61 +123640,6 @@ impl Network {
         let may = not self.located_region_event(d, EVENT_STAND_SWAP, fields, x, z, none, 0, [(x >> 4, z >> 4)]).cancelled
         self.take_lent(mut con, lent)
         return may
-    }
-
-    // Whether plugins let the player in `slot` tame the mob `id` of the level `d`, `entity_tamed`: it is
-    // tame as they hear of it, and wild again where not (CAL-2835).
-    fn tame_let(mut self, d: usize, id: i32, slot: usize) -> bool {
-        if not self.plugins_listen(EVENT_ENTITY_TAMED) { return true }
-        var owner: u64 = 0
-        if let bx = self.connections[slot] { if let con = bx.value { owner = plugin_player(con) } }
-        return owner == 0 or self.tame_told(d, id, owner)
-    }
-
-    // `tame_let` for the player whose handle is `owner`.
-    fn tame_told(mut self, d: usize, id: i32, owner: u64) -> bool {
-        let (x, z) = self.entity_column(d, id) else return true
-        var fields = JavaHashMap<String, Tag>()
-        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(id))))
-        fields.insert(String("owner"), Tag.Long(i64.wrap(owner)))
-        return not self.located_region_event(d, EVENT_ENTITY_TAMED, fields, x, z, none, 0, [(x >> 4, z >> 4)]).cancelled
-    }
-
-    // The mob `mob` of the level `d`, out of its level's entities `es`, back among them while plugins are
-    // asked whether the player `con`, out of the connections, may tame it with what they gave it. The mob
-    // as they left it, none where they took it away, and whether it's tame: it's wild again where not.
-    fn mob_tame_let(mut self, es: own LevelEntities, d: usize, mob: own Mob, con: mut Connection) -> (LevelEntities, Mob?, bool) {
-        let id = mob.living.body.id
-        var asked = mob
-        // What it has to show waits, as it may be shown something else now.
-        let shown = asked.living.shown.copy()
-        let after = asked.living.shown_after.copy()
-        asked.living.shown.clear()
-        asked.living.shown_after.clear()
-        var all = es
-        all.list.give_back_mob(asked)
-        self.put_entities(d, all)
-        let lent = self.lend_moved(mut con)
-        let may = self.tame_told(d, id, plugin_player(con))
-        self.take_lent(mut con, lent)
-        all = self.take_entities(d)
-        var back = all.list.lend_mob(id) else return (all, none, may)
-        if not may { back.untamed() }
-        for i in 0..shown.len() {
-            match shown[i] {
-                Shown.Tamed(_) => if not may { continue },
-                // Smoke in place of its hearts.
-                Shown.Event(7) => if not may {
-                    back.living.shown.push(Shown.Event(6i8))
-                    back.living.shown_after.push(after[i])
-                    continue
-                },
-                _ => {},
-            }
-            back.living.shown.push(shown[i].copy())
-            back.living.shown_after.push(after[i])
-        }
-        return (all, some(back), may)
     }
 
     // Whether plugins let the leash of the entity `id` of the level `d` be tied to the entity `holder`, or
@@ -158743,7 +158701,7 @@ impl Network {
         let worn_off = if item == "minecraft:shears" { mob.shears_off() } else { List<Tag?>() }
         let shears_cube = not worn_off.is_empty() and mob.is_sulfur_cube()
         let cube_before = mob.sulfur.copy()
-        mob.asks_taming = self.dry == none and self.plugins_listen(EVENT_ENTITY_TAME)
+        mob.asks_taming = self.dry == none and (self.plugins_listen(EVENT_ENTITY_TAME) or self.plugins_listen(EVENT_ENTITY_TAMED))
         mob.asks_shearing = self.dry == none and self.plugins_listen(EVENT_ENTITY_SHEAR)
         var done = if let name = tag_name { mob.named_by(lf, name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), held.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary, dandelion) }
         if tag_name != none and not stays { mob.persistence_required = persisted }
@@ -158784,7 +158742,7 @@ impl Network {
             es.list.give_back_mob(mob)
             self.put_entities(d, es)
             self.holding_drops = false
-            let answer = if done.tames != none { self.mob_use_asked(mut con, d, p.entity_id, EVENT_ENTITY_TAME, JavaHashMap<String, Tag>(), hand, held) } else { self.shearing_asked(mut con, d, p.entity_id, species, hand, held, worn) }
+            let answer = if done.tames != none { self.taming_asked(mut con, d, p.entity_id, hand, held) } else { self.shearing_asked(mut con, d, p.entity_id, species, hand, held, worn) }
             es = self.take_entities(d)
             mob = lent_again(mut es.list, p.entity_id, was, "a mob used")
             if answer == MobUse.Gone or mob.living.body.removed or (answer == MobUse.Refused and done.shorn) {
@@ -159319,18 +159277,6 @@ impl Network {
         }
         if let m = done.missing.take() {
             self.levels[d].unimplemented(m)
-        }
-        // Plugins are asked of a mob the use tamed before anybody's shown it (CAL-2835).
-        if self.plugins_listen(EVENT_ENTITY_TAMED) and mob.living.shown.any(|s| if let Shown.Tamed(_) = s { true } else { false }) {
-            let (asked, left, _) = self.mob_tame_let(es, d, mob, mut con)
-            es = asked
-            let there = left else {
-                self.put_entities(d, es)
-                self.holding_drops = false
-                self.drop_kept(d, mut con)
-                return true
-            }
-            mob = there
         }
         // A wolf tamed, `Wolf.tryToTame`: the player's `TAME_ANIMAL` with it (CAL-201), and how
         // many sounds preceded taming (e.g. `Parrot.mobInteract`'s `entity.parrot.eat`, CAL-1484).
@@ -209561,7 +209507,7 @@ fn missed_durability(event: u32) -> EventOutcome? {
 fn missed_player_event(event: u32) -> EventOutcome {
     if event == EVENT_PLAYER_SIGN_COMMAND { return EventOutcome { cancelled: true, skipped: true } }
     if let change = missed_durability(event) { return change }
-    let transfer = event == EVENT_ENTITY_TAME or event == EVENT_ENTITY_SHEAR or event == EVENT_ENTITY_CONVERT or event == EVENT_SULFUR_CUBE_SWALLOW or event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PLAYER_TRADE or event == EVENT_PLAYER_STATION_TAKE or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_ANVIL_PREPARE or event == EVENT_GRINDSTONE_PREPARE or event == EVENT_SMITHING_PREPARE or event == EVENT_ENCHANTING_PREPARE or event == EVENT_ENCHANTING_APPLY
+    let transfer = event == EVENT_ENTITY_TAME or event == EVENT_ENTITY_TAMED or event == EVENT_ENTITY_SHEAR or event == EVENT_ENTITY_CONVERT or event == EVENT_SULFUR_CUBE_SWALLOW or event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PLAYER_TRADE or event == EVENT_PLAYER_STATION_TAKE or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_ANVIL_PREPARE or event == EVENT_GRINDSTONE_PREPARE or event == EVENT_SMITHING_PREPARE or event == EVENT_ENCHANTING_PREPARE or event == EVENT_ENCHANTING_APPLY
     return EventOutcome { cancelled: transfer, skipped: transfer }
 }
 
@@ -222441,6 +222387,7 @@ fn pickup_requires_a_deliverable_event() {
     assert(server.client_player_event(mut c, EVENT_PLAYER_TRADE, JavaHashMap<String, Tag>()).cancelled)
     assert(server.client_player_event(mut c, EVENT_PLAYER_STATION_TAKE, JavaHashMap<String, Tag>()).cancelled)
     assert(server.client_player_event(mut c, EVENT_ENTITY_TAME, JavaHashMap<String, Tag>()).cancelled)
+    assert(server.client_player_event(mut c, EVENT_ENTITY_TAMED, JavaHashMap<String, Tag>()).cancelled)
     assert(server.client_player_event(mut c, EVENT_ENTITY_SHEAR, JavaHashMap<String, Tag>()).cancelled)
     assert(server.client_player_event(mut c, EVENT_ENTITY_CONVERT, JavaHashMap<String, Tag>()).cancelled)
     assert(not server.client_player_event(mut c, EVENT_ITEM_CONSUMED, JavaHashMap<String, Tag>()).cancelled)

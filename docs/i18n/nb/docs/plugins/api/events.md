@@ -2553,7 +2553,7 @@ Båndet til en entitet skal til å festes til noe, eller løsner. Gjør en spill
 
 ## entity_tamed
 
-En spiller har nettopp temmet en mob. Den er alt spillerens når en handler hører om det. Avbryter du, blir den vill igjen, som om det ikke hadde virket. `entity_tame` spør før alt dette og kommer først.
+En spiller er i ferd med å temme en mob. Den er fortsatt vill når en handler hører om det. Avbryter du, forblir den vill, som om forsøket hadde mislyktes. `entity_tame` spør først, og hvis det avbrytes, utløses ikke dette.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

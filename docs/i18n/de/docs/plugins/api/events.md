@@ -2553,7 +2553,7 @@ Die Leine einer Entität wird gleich an etwas befestigt oder löst sich. Tut das
 
 ## entity_tamed
 
-Ein Spieler hat gerade einen Mob gezähmt. Er gehört ihm schon, wenn ein Handler davon erfährt. Ein Abbruch macht ihn wieder wild, als hätte es nicht geklappt. `entity_tame` fragt vor all dem und kommt zuerst.
+Ein Spieler ist dabei, einen Mob zu zähmen. Er ist noch wild, wenn ein Handler davon erfährt. Ein Abbruch lässt ihn wild, als hätte der Versuch nicht geklappt. `entity_tame` fragt zuerst und verhindert bei Abbruch dieses Ereignis.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

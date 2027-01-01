@@ -2553,7 +2553,7 @@ La correa de una entidad está a punto de atarse a algo, o se suelta. Cancelar l
 
 ## entity_tamed
 
-Un jugador acaba de domar a una criatura. Ya es suya cuando un manejador se entera. Cancelar la vuelve salvaje, como si no hubiera funcionado. `entity_tame` pregunta antes de todo eso y llega primero.
+Un jugador está a punto de domar a una criatura. Sigue siendo salvaje cuando un manejador se entera. Cancelar la mantiene salvaje, como si el intento hubiera fallado. `entity_tame` pregunta primero y, si se cancela, este no se dispara.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

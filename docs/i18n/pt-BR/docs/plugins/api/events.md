@@ -2553,7 +2553,7 @@ O laço de uma entidade está prestes a ser preso em algo, ou se solta. Cancelar
 
 ## entity_tamed
 
-Um jogador acabou de domesticar uma criatura. Ela já é dele quando um manipulador fica sabendo. Cancelar a torna selvagem de novo, como se não tivesse funcionado. `entity_tame` pergunta antes de tudo isso e vem primeiro.
+Um jogador está prestes a domesticar uma criatura. Ela ainda está selvagem quando um manipulador fica sabendo. Cancelar a mantém selvagem, como se a tentativa tivesse falhado. `entity_tame` pergunta primeiro e, se for cancelado, este não é disparado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
