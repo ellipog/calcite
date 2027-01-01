@@ -17,6 +17,7 @@
 ///   the client does without.
 module server.packet_fit
 
+import json.tree.{Json}
 import nbt.tag.{Accounter, DEFAULT_QUOTA, Tag}
 import protocol.play.{ClientboundBlockEntityData, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundLevelChunkWithLight, ClientboundMerchantOffers, ClientboundPlayerCombatKill, ClientboundSetActionBarText, ClientboundSetCursorItem, ClientboundSetEntityData, ClientboundSetEquipment, ClientboundSetPlayerInventory, ClientboundSetSubtitleText, ClientboundSetTitleText, ClientboundSystemChat}
 import protocol.state.{State}
@@ -44,15 +45,22 @@ const STACK_MOST: [usize; 3] = [1500000, 150000, 15000]
 const DATA_PART_MOST: usize = 10000
 // How deep streams and NBT are walked.
 const DEEPEST: i32 = 512
+// How long a stack, or a value in data that a codec reads, such as text, takes to read, next to another value.
+const STACK_VALUES: usize = 8
+const DECODED_VALUES: usize = 4
+// How many numbers of an NBT array take as long to read as a value.
+const ARRAY_NUMBERS: usize = 4
 // How an `NbtAccounter` past its quota fails.
 const TOO_BIG: str = "Tried to read NBT tag that was too big"
 
-/// A stack as it was before it was shortened: its name in `MARK`, its item and patch as sent, and what its NBT
-/// counts for by the client's quota.
+/// A stack as it was before it was shortened: its name in `MARK`, its item and patch as sent, what its NBT
+/// counts for by the client's quota, and how many values it's made of, those of the stacks in it too, a stack
+/// as `STACK_VALUES` and one in data that a codec reads as `DECODED_VALUES`.
 pub struct Whole {
     pub name: String
     pub bytes: List<u8>
     pub nbt: usize = 0
+    pub values: usize = 0
 }
 
 /// What's sent for a packet: the packets, and the stacks shortened in them.
@@ -73,8 +81,9 @@ struct Walk {
     most: usize
     whole: List<Whole> = List<Whole>()
     cut: bool = false
-    // What the NBT walked so far counts for.
+    // What the NBT walked so far counts for, and how many values were walked.
     nbt: usize = 0
+    values: usize = 0
 }
 
 impl Fit {
@@ -306,7 +315,8 @@ impl Fit {
     // `walk.most` bytes. One something's left out of has `MARK`.
     fn patch(self, walk: mut Walk, r: mut Reader, w: mut Writer, item: i32, depth: i32) ! DecodeError {
         let start = r.position()
-        let counted = walk.nbt
+        let (counted, before_it) = (walk.nbt, walk.values)
+        walk.values += STACK_VALUES
         let limit = r.left()
         let added = try r.count(limit)
         let removed = try r.count(limit)
@@ -331,7 +341,7 @@ impl Fit {
             let bytes = before.into_bytes()
             let name = hex(sha256(bytes.copy()))
             try self.mark(mut parts, name)
-            walk.whole.push(Whole { name: name, bytes: bytes, nbt: walk.nbt - counted })
+            walk.whole.push(Whole { name: name, bytes: bytes, nbt: walk.nbt - counted, values: walk.values - before_it })
         }
         w.count(parts.len())
         w.count(removed)
@@ -352,7 +362,7 @@ impl Fit {
             let name = self.items.builtin_name("data_component_type", kind) else fail DecodeError { message: "no component type {kind}" }
             let start = r.position()
             let nested = r.nested
-            let counted = walk.nbt
+            let (counted, before_it) = (walk.nbt, walk.values)
             var one = Writer.new()
             match self.component(mut walk, name, mut r, mut one, depth) {
                 ok => out.push((kind, one.into_bytes())),
@@ -362,6 +372,7 @@ impl Fit {
                     r.rewind(start)
                     r.nested = nested
                     walk.nbt = counted
+                    walk.values = before_it
                     let was = r.unbounded
                     r.unbounded = true
                     var end = Writer.new()
@@ -380,13 +391,15 @@ impl Fit {
             return
         }
         let start = r.position()
-        try self.items.skip_component(name, mut r, self.streams)
+        let read = try self.items.component_read(name, mut r, self.streams)
+        walk.values += 1 + inside(read, 0)
         try copied(mut r, mut w, start)
     }
 
     // The value of the stream at `at`, copied, but for the stacks in it.
     fn value(self, walk: mut Walk, at: usize, r: mut Reader, w: mut Writer, depth: i32, nesting: i32) ! DecodeError {
         if nesting >= DEEPEST { fail DecodeError { message: String("a component nests too deep") } }
+        walk.values += 1
         match self.streams.all[at] {
             Stream.Record(fields) => {
                 for f in fields { try self.value(mut walk, f.of, mut r, mut w, depth, nesting + 1) }
@@ -424,14 +437,15 @@ impl Fit {
             Stream.Nbt => try stepped(mut walk, mut r, mut w, false),
             Stream.Compound => try stepped(mut walk, mut r, mut w, false),
             Stream.Snbt => try stepped(mut walk, mut r, mut w, false),
-            Stream.Decoded(_, trusted) => try stepped(mut walk, mut r, mut w, trusted),
+            Stream.Decoded(name, trusted) => try stepped(mut walk, mut r, mut w, trusted, decoded: name != "component minecraft:custom_data"),
             Stream.Typed(kind) => {
                 try self.value(mut walk, kind, mut r, mut w, depth, nesting + 1)
                 try stepped(mut walk, mut r, mut w, false)
             },
             _ => {
                 let start = r.position()
-                _ = try self.items.read_stream(at, mut r, self.streams)
+                let read = try self.items.read_stream(at, mut r, self.streams)
+                walk.values += inside(read, 0)
                 try copied(mut r, mut w, start)
             },
         }
@@ -479,8 +493,8 @@ pub struct Shortened {
     // What the whole stacks each connection had read in the tick `tick` come to, and who had the last ones, with
     // what it was before those.
     tick: i64 = 0
-    spent: Map<usize, usize> = Map<usize, usize>()
-    last: (usize, usize) = (0, 0)
+    spent: Map<usize, Work> = Map<usize, Work>()
+    last: (usize, Work) = (0, Work())
 }
 
 struct Known {
@@ -489,12 +503,24 @@ struct Known {
     // Its bytes, or what its NBT counts for where that's more: a list of empty compounds is a byte for each,
     // which the client counts as 52, and takes as long to read as that.
     cost: usize
+    values: usize
+}
+
+// What the stacks to be made whole come to.
+struct Work {
+    bytes: usize = 0
+    values: usize = 0
+    stacks: usize = 0
 }
 
 const KEPT_BYTES: usize = 268435456
 /// The most that the whole stacks come to that what a client sends in a tick is made of, as the client's quota
 /// counts NBT. One stack by itself may come to more, as one that large was shown to it.
 pub const WHOLE_MOST: usize = 16777216
+/// The most values they're made of, one stack by itself too, as `Whole.values` counts them: 65,536 stacks that are
+/// nothing but their item, which a client can also send itself in one packet. Few bytes may be far more, as such a
+/// stack is 5, and 2 million of them take 7 seconds (D3056).
+pub const VALUES_MOST: usize = 655360
 
 impl Shortened {
     pub fn keep(mut self, w: own Whole) {
@@ -504,7 +530,7 @@ impl Shortened {
         }
         self.bytes += w.bytes.len()
         let cost = w.bytes.len().max(w.nbt)
-        self.by_name.insert(w.name.copy(), Known { bytes: w.bytes, used: 0, cost: cost })
+        self.by_name.insert(w.name.copy(), Known { bytes: w.bytes, used: 0, cost: cost, values: w.values })
         self.touch(w.name)
         while self.bytes > KEPT_BYTES and self.by_name.len() > 1 {
             let (oldest, used) = self.order.pop_first() else break
@@ -534,17 +560,18 @@ impl Shortened {
     /// Whether what the connection `who` sent, `stack`, may be made whole in the tick `tick`: a few bytes can
     /// name a large stack many times, and each is read anew on the tick thread.
     pub fn allows(mut self, stack: Tag, who: usize, tick: i64) -> bool {
-        var (bytes, marks) = (0usize, 0usize)
-        self.count(stack, 0, mut bytes, mut marks)
-        if marks == 0 { return true }
+        var work = Work()
+        self.count(stack, 0, mut work)
+        if work.stacks == 0 { return true }
         if tick != self.tick {
             self.tick = tick
             self.spent.clear()
         }
-        let before = self.spent.get(who) ?? 0
-        if before + bytes > WHOLE_MOST and (before > 0 or marks > 1) { return false }
+        let before = self.spent.get(who) ?? Work()
+        if before.bytes + work.bytes > WHOLE_MOST and (before.bytes > 0 or work.stacks > 1) { return false }
+        if before.values + work.values > VALUES_MOST { return false }
         self.last = (who, before)
-        self.spent.insert(who, before + bytes)
+        self.spent.insert(who, Work { bytes: before.bytes + work.bytes, values: before.values + work.values })
         return true
     }
 
@@ -554,18 +581,21 @@ impl Shortened {
         self.spent.insert(who, before)
     }
 
-    // Adds how many stacks of `tag` are to be made whole, one that comes twice twice, and what they come to.
-    fn count(self, tag: Tag, depth: i32, bytes: mut usize, marks: mut usize) {
+    // Adds the stacks of `tag` that are to be made whole, one that comes twice twice, and what they come to.
+    fn count(self, tag: Tag, depth: i32, work: mut Work) {
         if depth >= DEEPEST { return }
         match tag {
-            Tag.List(l) => { for t in l { self.count(t, depth + 1, mut bytes, mut marks) } },
+            Tag.List(l) => { for t in l { self.count(t, depth + 1, mut work) } },
             Tag.Compound(m) => {
                 if let name = marked(m) {
-                    marks += 1
-                    if let k = self.by_name.find(name) { bytes += k.cost }
+                    work.stacks += 1
+                    if let k = self.by_name.find(name) {
+                        work.bytes += k.cost
+                        work.values += k.values
+                    }
                     return
                 }
-                for (_, v) in m { self.count(v, depth + 1, mut bytes, mut marks) }
+                for (_, v) in m { self.count(v, depth + 1, mut work) }
             },
             _ => {},
         }
@@ -618,6 +648,41 @@ impl Shortened {
     }
 }
 
+// How many values `t` is, with those in it: each tag as `each`, and the numbers of its arrays.
+fn tags(t: Tag, each: usize, depth: i32) -> usize {
+    if depth >= DEEPEST { return each }
+    var n = each
+    match t {
+        Tag.List(l) => { for v in l { n += tags(v, each, depth + 1) } },
+        Tag.Compound(m) => { for (_, v) in m { n += tags(v, each, depth + 1) } },
+        Tag.ByteArray(a) => n += a.len() / ARRAY_NUMBERS,
+        Tag.IntArray(a) => n += a.len() / ARRAY_NUMBERS,
+        Tag.LongArray(a) => n += a.len() / ARRAY_NUMBERS,
+        _ => {},
+    }
+    return n
+}
+
+// How many values are in `j`.
+fn inside(j: Json, depth: i32) -> usize {
+    if depth >= DEEPEST { return 0 }
+    var n: usize = 0
+    match j {
+        Json.Array(l) => {
+            if not l.is_empty() {
+                // An NBT array's, as `Tag.to_typed_json` writes them.
+                if let Json.Number(s) = l[0] {
+                    if s.ends_with("B") or s.ends_with("I") or s.ends_with("l") { return l.len() / ARRAY_NUMBERS }
+                }
+            }
+            for v in l { n += 1 + inside(v, depth + 1) }
+        },
+        Json.Object(m) => { for v in m { n += 1 + inside(v.value, depth + 1) } },
+        _ => {},
+    }
+    return n
+}
+
 // The name `MARK` has in the stack `m`'s `custom_data`.
 fn marked(m: JavaHashMap<String, Tag>) -> String? {
     let parts = m.find("components") else return none
@@ -654,10 +719,12 @@ fn has_stacks(id: i32) -> bool {
 }
 
 // Copies NBT, read with the client's quota unless it's `trusted` or `r` has none, and counts it.
-fn stepped(walk: mut Walk, r: mut Reader, w: mut Writer, trusted: bool) ! DecodeError {
+fn stepped(walk: mut Walk, r: mut Reader, w: mut Writer, trusted: bool, decoded: bool = false) ! DecodeError {
     let start = r.position()
     let most = if trusted or r.unbounded { Accounter.unlimited() } else { Accounter.with_quota(DEFAULT_QUOTA) }
-    walk.nbt += try r.nbt_counted(most)
+    let (tag, counted) = try r.nbt_counted(most)
+    walk.nbt += counted
+    walk.values += tags(tag, if decoded { DECODED_VALUES } else { 1 }, 0)
     try copied(mut r, mut w, start)
 }
 
