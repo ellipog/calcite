@@ -2173,3 +2173,34 @@ Stworzenie zaraz zmieni się w inny rodzaj. Z nowego stworzenia nic jeszcze nie 
 | `kind` | [`handle:registry_entry`](README.md#handles) | nie | Typ bytu, w który się zmienia. |
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nie | Przyczyna. Późniejsze wersje mogą dodać kolejne. |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz, który strzyże grzybową krowę. W pozostałych przypadkach brak. Opcjonalne. |
+
+## entity_leash
+
+Gracz zaraz przywiąże byt do czegoś nowego: smyczą użytą na stworzeniu lub łodzi, przywiązując to, co prowadzi, do płotu lub innego bytu, albo odbierając to z płotu. Zdarzenie zachodzi raz dla każdego bytu, zanim smycz się zużyje, pojawi się węzeł lub zejdzie smycz, którą byt już ma. Po anulowaniu ten byt pozostaje bez zmian, a użycie na tym się kończy, jeśli nie ma już czego przywiązać. Żadnego pola nie można zmienić. Nic nie zostaje przywiązane, jeśli procedura obsługi usunie lub przeniesie któryś z bytów albo to, co miałoby je trzymać, zmieni ich wyposażenie albo zmieni trzymany przedmiot, wybrane pole paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Zdarzenia nie wywołują lamy wędrownego handlarza, stworzenie, które zmienia się w inne i zachowuje smycz, smycz wczytana razem z chunkiem, polecenia ani działania wtyczek.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Przywiązywane stworzenie lub łódź. |
+| `holder` | [`handle:entity`](README.md#handles) | nie | To, co by go trzymało: gracz, stworzenie, łódź lub węzeł na płocie. Brak, gdy na płocie nie ma jeszcze węzła. Opcjonalne. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który to robi. |
+| `pos` | `block_pos` | nie | Płot w świecie bytu. Brak, gdy byt nie jest przywiązywany do płotu. Opcjonalne. |
+
+## entity_unleash
+
+Byt zaraz zejdzie ze smyczy i będzie wolny. Zdarzenie zachodzi raz dla każdego bytu, zanim wypadnie smycz i zanim zużyją się nożyce. Po anulowaniu byt zostaje na smyczy, z wyjątkiem powodu `holder_gone`, przy którym nie ma już nic, co mogłoby go trzymać, więc anulowanie nic nie daje. Przy `distance` byt jest potem przyciągany z powrotem, a zdarzenie zachodzi ponownie dopiero wtedy, gdy byt znów był w zasięgu. Przy `boarding` zachodzi w następnym ticku stworzenia, gdy już jedzie, a po anulowaniu jedzie ono na smyczy. Jeśli wszystkie smycze zostają, nożyce się nie zużywają, a dozownik klika tak jak przy niepowodzeniu, ale fajerwerk zostaje użyty jak zwykle. Żadnego pola nie można zmienić. Gdy robi to gracz lub dozownik, nic nie schodzi ze smyczy, jeśli procedura obsługi usunie lub przeniesie któryś z bytów, zmieni jego wyposażenie albo zmieni trzymany przedmiot, wybrane pole paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Zdarzenia nie wywołuje byt przywiązywany do czegoś nowego, bo to jest `entity_leash`, byt, który umiera, jest usuwany, trafia do wiadra lub ula, zmienia świat lub zmienia się w inny, polecenia ani działania wtyczek.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 137 | 1.185 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Stworzenie lub łódź na smyczy. |
+| `holder` | [`handle:entity`](README.md#handles) | nie | To, co go trzyma: gracz, stworzenie, łódź lub węzeł na płocie. Brak przy powodzie `holder_gone`. Opcjonalne. |
+| `cause` | [`enum:UnleashCause`](types.md#unleashcause) | nie | Powód. Późniejsze wersje mogą dodać kolejne. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który to robi. Brak, gdy nie robi tego gracz. Opcjonalne. |
+| `pos` | `block_pos` | nie | Dozownik, który ją przecina, w świecie bytu. Opcjonalne. |

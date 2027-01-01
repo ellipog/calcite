@@ -2173,3 +2173,34 @@ Una criatura está a punto de convertirse en otra. De la nueva todavía no exist
 | `kind` | [`handle:registry_entry`](README.md#handles) | no | El tipo de entidad en el que se convierte. |
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | no | El motivo. Versiones posteriores pueden añadir más. |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador que esquila una champivaca. No está en los demás casos. Opcional. |
+
+## entity_leash
+
+Un jugador está a punto de atar una entidad a algo nuevo que la sujete: con una rienda usada en una criatura o una barca, al atar lo que lleva a una valla o a otra entidad, o al recuperarlo de una valla. Se dispara una vez por cada entidad, antes de que se gaste una rienda, aparezca un nudo o se suelte la rienda que ya tiene. Al cancelar, esa entidad queda como estaba, y el uso termina ahí si no queda ninguna que atar. No se puede cambiar ningún campo. No se ata nada si un manejador elimina o mueve a una de ellas o a quien la sujetaría, cambia su equipo, o cambia el objeto en la mano, la ranura seleccionada de la barra de acceso rápido, el menú, el mundo, el modo de juego o la posición del jugador. No lo disparan las llamas de un vendedor ambulante, una criatura que se convierte en otra y conserva su rienda, una rienda que se carga con su chunk, los comandos ni lo que hacen los plugins.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura o la barca que se ata. |
+| `holder` | [`handle:entity`](README.md#handles) | no | Lo que la sujetaría: un jugador, una criatura, una barca o el nudo de una valla. No está si la valla aún no tiene nudo. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que lo hace. |
+| `pos` | `block_pos` | no | La valla, en el mundo de la entidad. No está si no se ata a una. Opcional. |
+
+## entity_unleash
+
+Una entidad está a punto de soltarse de su rienda y quedar libre. Se dispara una vez por cada entidad, antes de que caiga una rienda y de que se gasten las tijeras. Al cancelar sigue atada, salvo con la causa `holder_gone`, en la que no queda nada que la sujete y cancelar no hace nada. Con `distance`, después se tira de ella de vuelta, y solo se dispara otra vez cuando la entidad ha vuelto a estar al alcance. Con `boarding` se dispara en el siguiente tick de la criatura, cuando ya va montada, y al cancelar viaja con la rienda puesta. Si se conservan todas las riendas, las tijeras no se gastan y el dispensador suena como cuando falla, pero un cohete se usa como siempre. No se puede cambiar ningún campo. Cuando lo hace un jugador o un dispensador, no se suelta nada si un manejador elimina o mueve a una de las entidades, cambia su equipo, o cambia el objeto en la mano, la ranura seleccionada de la barra de acceso rápido, el menú, el mundo, el modo de juego o la posición del jugador. No lo disparan una entidad que pasa a estar sujeta por otra cosa, que es `entity_leash`, una que muere, es eliminada, entra en un cubo o una colmena, cambia de mundo o se convierte en otra, los comandos ni lo que hacen los plugins.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 137 | 1.185 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura o la barca atada. |
+| `holder` | [`handle:entity`](README.md#handles) | no | Lo que la sujeta: un jugador, una criatura, una barca o el nudo de una valla. No está con la causa `holder_gone`. Opcional. |
+| `cause` | [`enum:UnleashCause`](types.md#unleashcause) | no | El motivo. Las versiones posteriores pueden añadir más. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que lo hace. No está si no lo hace un jugador. Opcional. |
+| `pos` | `block_pos` | no | El dispensador que la corta, en el mundo de la entidad. Opcional. |

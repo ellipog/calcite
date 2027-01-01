@@ -2173,3 +2173,34 @@ Uma criatura está prestes a virar outro tipo. Nada da nova existe ainda. Ao can
 | `kind` | [`handle:registry_entry`](README.md#handles) | não | O tipo de entidade que ela vira. |
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | não | O motivo. Versões futuras podem acrescentar mais. |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que tosquia uma coguvaca. Ausente nos outros casos. Opcional. |
+
+## entity_leash
+
+Um jogador está prestes a prender uma entidade a algo novo: com uma guia usada em uma criatura ou em um barco, ao prender o que conduz a uma cerca ou a outra entidade, ou ao pegá-lo de volta de uma cerca. O evento é disparado uma vez para cada entidade, antes de uma guia ser gasta, de um nó aparecer ou de a guia que ela já tem se soltar. Ao cancelar, essa entidade fica como estava, e o uso termina ali se não restar nenhuma para prender. Nenhum campo pode ser alterado. Nada é preso se um manipulador remover ou mover uma delas ou quem a seguraria, mudar o equipamento delas, ou mudar o item na mão, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Não o disparam as lhamas de um vendedor ambulante, uma criatura que vira outra e mantém a guia, uma guia que é carregada com seu chunk, comandos nem o que os plugins fazem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura ou o barco que é preso. |
+| `holder` | [`handle:entity`](README.md#handles) | não | O que a seguraria: um jogador, uma criatura, um barco ou o nó em uma cerca. Ausente se a cerca ainda não tiver nó. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que faz isso. |
+| `pos` | `block_pos` | não | A cerca, no mundo da entidade. Ausente se ela não for presa a uma. Opcional. |
+
+## entity_unleash
+
+Uma entidade está prestes a se soltar da guia e ficar livre. O evento é disparado uma vez para cada entidade, antes de uma guia cair e de a tesoura se gastar. Ao cancelar, ela continua na guia, exceto com a causa `holder_gone`, em que não resta nada para segurá-la e cancelar não faz nada. Com `distance`, ela é então puxada de volta, e o evento só é disparado outra vez depois de a entidade ter voltado ao alcance. Com `boarding`, ele é disparado no tick seguinte da criatura, quando ela já está a bordo, e ao cancelar ela viaja com a guia. Se todas as guias forem mantidas, a tesoura não se gasta e o ejetor faz o clique de quando falha, mas um foguete é usado normalmente. Nenhum campo pode ser alterado. Quando é um jogador ou um ejetor que faz isso, nada se solta se um manipulador remover ou mover uma das entidades, mudar o equipamento dela, ou mudar o item na mão, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Não o disparam uma entidade que passa a ser segurada por outra coisa, que é `entity_leash`, uma que morre, é removida, entra em um balde ou em uma colmeia, muda de mundo ou vira outra, comandos nem o que os plugins fazem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 137 | 1.185 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura ou o barco na guia. |
+| `holder` | [`handle:entity`](README.md#handles) | não | O que a segura: um jogador, uma criatura, um barco ou o nó em uma cerca. Ausente com a causa `holder_gone`. Opcional. |
+| `cause` | [`enum:UnleashCause`](types.md#unleashcause) | não | O motivo. Versões posteriores podem acrescentar outros. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que faz isso. Ausente se não for um jogador. Opcional. |
+| `pos` | `block_pos` | não | O ejetor que a corta, no mundo da entidade. Opcional. |

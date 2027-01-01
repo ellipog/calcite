@@ -2173,3 +2173,34 @@ A mob is about to turn into another kind. Nothing of the new mob exists yet. Can
 | `kind` | [`handle:registry_entry`](README.md#handles) | no | The entity type it turns into. |
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | no | Why. Later versions may add more. |
 | `player` | [`handle:player`](README.md#handles) | no | The player who shears a mooshroom. Left out for everything else. Optional. |
+
+## entity_leash
+
+A player is about to tie an entity to a new holder: with a lead used on a mob or a boat, by tying what they lead to a fence or to another entity, or by taking it back from a fence. It fires once for each entity, before a lead is used up, a knot appears or the leash it already has comes off. Cancelling leaves that entity as it was, and the use ends there if none is left to tie. No field can be changed. Nothing at all is tied if a handler removes or moves one of them or the holder, changes its equipment, or changes the player's held item, selected hotbar slot, menu, world, game mode or position. It doesn't fire for a wandering trader's llamas, for a mob that turns into another and keeps its leash, for a leash that loads with its chunk, or for commands and what plugins do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob or boat that gets tied. |
+| `holder` | [`handle:entity`](README.md#handles) | no | What would hold it: a player, a mob, a boat or the knot on a fence. Left out if the fence has no knot yet. Optional. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who does it. |
+| `pos` | `block_pos` | no | The fence, in the entity's world. Left out if it isn't tied to one. Optional. |
+
+## entity_unleash
+
+An entity is about to come off its leash and be free. It fires once for each entity, before a lead drops and before shears wear. Cancelling keeps it on the leash, except with the cause `holder_gone`, where nothing is left to hold it and cancelling does nothing. With `distance` it's then pulled back, and it fires again only after the entity has been back within reach. With `boarding` it fires in the mob's next tick, when it already rides, and cancelling lets it ride on the leash. If every leash is kept, shears don't wear and a dispenser clicks as it does when it fails, but a firework rocket is used as usual. No field can be changed. For a player's use or a dispenser's, nothing comes off if a handler removes or moves one of the entities, changes its equipment, or changes the player's held item, selected hotbar slot, menu, world, game mode or position. It doesn't fire for an entity that gets a new holder, which is `entity_leash`, for one that dies, is removed, goes into a bucket or a hive, changes world or turns into another, or for commands and what plugins do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 137 | 1.185 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob or boat on the leash. |
+| `holder` | [`handle:entity`](README.md#handles) | no | What holds it: a player, a mob, a boat or the knot on a fence. Left out with the cause `holder_gone`. Optional. |
+| `cause` | [`enum:UnleashCause`](types.md#unleashcause) | no | Why. Later versions may add more. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who does it. Left out if no player does. Optional. |
+| `pos` | `block_pos` | no | The dispenser that cuts it, in the entity's world. Optional. |

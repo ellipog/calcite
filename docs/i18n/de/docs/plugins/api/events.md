@@ -2173,3 +2173,34 @@ Eine Kreatur verwandelt sich gleich in eine andere Art. Von der neuen gibt es no
 | `kind` | [`handle:registry_entry`](README.md#handles) | nein | Der Entitätstyp, in den sie sich verwandelt. |
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nein | Der Grund. Spätere Versionen können weitere ergänzen. |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der eine Mooshroom schert. Fehlt in allen anderen Fällen. Optional. |
+
+## entity_leash
+
+Ein Spieler bindet eine Entität gleich an einen neuen Halter: mit einer Leine, die er auf eine Kreatur oder ein Boot anwendet, indem er das, was er führt, an einen Zaun oder eine andere Entität bindet, oder indem er es von einem Zaun zurücknimmt. Das Ereignis wird für jede Entität einmal ausgelöst, bevor eine Leine verbraucht wird, ein Knoten erscheint oder die bisherige Leine abgeht. Nach einem Abbruch bleibt diese Entität, wie sie war, und die Benutzung endet dort, wenn keine zum Anbinden übrig ist. Kein Feld lässt sich ändern. Es wird gar nichts angebunden, wenn ein Handler eine der Entitäten oder den Halter entfernt oder versetzt, deren Ausrüstung ändert oder den gehaltenen Gegenstand, den gewählten Platz der Schnellzugriffsleiste, das Menü, die Welt, den Spielmodus oder die Position des Spielers ändert. Das Ereignis wird nicht ausgelöst für die Lamas eines fahrenden Händlers, für eine Kreatur, die sich verwandelt und ihre Leine behält, für eine Leine, die mit ihrem Chunk geladen wird, sowie bei Befehlen und dem, was Plugins tun.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kreatur oder das Boot, das angebunden wird. |
+| `holder` | [`handle:entity`](README.md#handles) | nein | Was sie halten würde: ein Spieler, eine Kreatur, ein Boot oder der Knoten an einem Zaun. Fehlt, wenn der Zaun noch keinen Knoten hat. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der es tut. |
+| `pos` | `block_pos` | nein | Der Zaun in der Welt der Entität. Fehlt, wenn sie nicht an einen gebunden wird. Optional. |
+
+## entity_unleash
+
+Eine Entität kommt gleich von der Leine und ist dann frei. Das Ereignis wird für jede Entität einmal ausgelöst, bevor eine Leine fällt und bevor sich eine Schere abnutzt. Nach einem Abbruch bleibt sie an der Leine. Nur beim Grund `holder_gone` hat ein Abbruch keine Wirkung, weil nichts mehr da ist, das sie halten könnte. Bei `distance` wird sie dann zurückgezogen, und das Ereignis wird erst wieder ausgelöst, nachdem sie in Reichweite war. Bei `boarding` wird es im nächsten Tick der Kreatur ausgelöst, wenn sie schon mitfährt, und nach einem Abbruch fährt sie an der Leine mit. Bleiben alle Leinen dran, nutzt sich die Schere nicht ab und ein Werfer klickt wie bei einem Fehlschlag, eine Feuerwerksrakete wird aber wie üblich benutzt. Kein Feld lässt sich ändern. Bei der Benutzung durch einen Spieler oder Werfer kommt nichts von der Leine, wenn ein Handler eine der Entitäten entfernt oder versetzt, deren Ausrüstung ändert oder den gehaltenen Gegenstand, den gewählten Platz der Schnellzugriffsleiste, das Menü, die Welt, den Spielmodus oder die Position des Spielers ändert. Das Ereignis wird nicht ausgelöst für eine Entität, die einen neuen Halter bekommt, denn das ist `entity_leash`, für eine, die stirbt, entfernt wird, in einen Eimer oder Bienenstock kommt, die Welt wechselt oder sich verwandelt, sowie bei Befehlen und dem, was Plugins tun.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 137 | 1.185 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kreatur oder das Boot an der Leine. |
+| `holder` | [`handle:entity`](README.md#handles) | nein | Was sie hält: ein Spieler, eine Kreatur, ein Boot oder der Knoten an einem Zaun. Fehlt beim Grund `holder_gone`. Optional. |
+| `cause` | [`enum:UnleashCause`](types.md#unleashcause) | nein | Der Grund. Spätere Versionen können weitere Werte ergänzen. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der es tut. Fehlt, wenn es kein Spieler ist. Optional. |
+| `pos` | `block_pos` | nein | Der Werfer, der sie durchschneidet, in der Welt der Entität. Optional. |

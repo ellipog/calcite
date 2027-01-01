@@ -1348,6 +1348,19 @@ Varför en varelse blir en annan i `entity_convert`. Senare versioner kan lägga
 | `growth` | 6 | Ett grodyngel växte upp. |
 | `shearing` | 7 | En svampko klipptes. |
 
+### UnleashCause
+
+Varför en entitet kommer loss från kopplet i `entity_unleash`. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `player` | 0 | Spelaren som håller kopplet släppte det. |
+| `shears` | 1 | En spelare eller en utskjutare klippte av det med en sax. |
+| `distance` | 2 | Den är för långt från det som håller den. |
+| `holder_gone` | 3 | Det som höll den dog, lämnade servern, blev åskådare eller togs bort. |
+| `firework` | 4 | Spelaren som håller den använde en fyrverkeriraket i glidflykt. |
+| `boarding` | 5 | Den steg i en båt eller en gruvvagn. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.
