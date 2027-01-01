@@ -12,7 +12,9 @@ import plugin.abi_v1.{ABI_MINOR, AbiHandle, CALL_KIND_TASK, HANDLE_PLAYER, HANDL
 import plugin.host.{EntityDraws, OnlinePlayer, PlayerItems}
 import plugin.isolation.{Budget}
 import plugin.loader.{Notice, PluginHost}
+import plugin.registries.{PluginRegistries}
 import registry.pending_enchantments.{INACTIVE}
+import registry.registries.{Registries, builtin_registries}
 import server.counters.{IdBlock, Seeds}
 import server.regions.{Owners}
 import std.fs.{remove_dir_all, temp_dir}
@@ -42,9 +44,10 @@ fn call(token: u64, kind: u32, target: u64, len: u32) -> i32 {
     assert(ctx.inventory_get(bag, 0)! == ctx.inventory_get(bag, 1)!, "stacks")
     ctx.log(LOG_LEVEL_INFO, "mode {ctx.player_game_mode(player)!}")!
     if target == 0 { return 0 }
-    ctx.player_set_game_mode(player, 1)!
+    if let err(e) = ctx.player_set_game_mode(player, 1) { panic("the mode: {e.code}") }
     assert(ctx.player_game_mode(player)! == 1)
-    _ = ctx.entity_spawn(World { raw: info.world }, ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("minecraft:pig"))!, Vec3 { x: 1.5, y: 64.0, z: 1.5 }, [])!
+    let pig = ctx.id_resolve(REGISTRY_ENTITY_TYPE, String("minecraft:pig"))!
+    if let err(e) = ctx.entity_spawn(World { raw: info.world }, pig, Vec3 { x: 1.5, y: 64.0, z: 1.5 }, []) { panic("the pig: {e.code}") }
     if target == 2 { return -3 }
     if target == 3 { panic("dropped the file") }
     var turns = 0u64
@@ -98,17 +101,17 @@ fn next_id(host: PluginHost) -> i32 {
     return d.ids.take()
 }
 
-// Calls task `target` of plugin `id`, and gives what it told and whether it was at fault.
-fn ask(host: mut PluginHost, target: u64, id: str = "clerk") -> (String, bool) {
+// Calls task `target` of plugin `id`, and gives what it told and its fault, empty where it has none.
+fn ask(host: mut PluginHost, target: u64, id: str = "clerk") -> (String, String) {
     host.new_tick()
     let at = host.find(String(id))!
     _ = host.call(at, String("task"), SCOPE_REGION, Budget.Tick, CALL_KIND_TASK, target, [])
     var told = String()
-    var wrong = false
+    var wrong = String()
     for n in host.take_notices() {
         match n {
             Notice.Log(_, _, text) => told = text.copy(),
-            Notice.Faulted(_) => wrong = true,
+            Notice.Faulted(f) => wrong = f.message.copy(),
             _ => {},
         }
     }
@@ -119,7 +122,7 @@ fn ask(host: mut PluginHost, target: u64, id: str = "clerk") -> (String, bool) {
 
 pub fn main() {
     let dir = temp_dir()!
-    if not build_plugin(dir.copy(), "clerk", String(CLERK), "\"world_write\"", api: "1.50", interrupt: true) {
+    if not build_plugin(dir.copy(), "clerk", String(CLERK), "\"world_write\", \"player_admin\"", api: "1.50", interrupt: true) {
         println("lent call checks skipped: no calx to build a plugin with")
         remove_dir_all(dir)!
         return
@@ -133,24 +136,27 @@ pub fn main() {
     host.bindings.owners = some(Shared(Owners.whole(3)))
     let slots: List<Tag?> = [some(stone(true)), some(stone(false))]
     host.bindings.inventories = some(Shared([PlayerItems { player: info.player, slots: slots }]))
+    let vanilla = Registries { synced: [], builtin: builtin_registries() }
+    host.bindings.custom = Shared(PluginRegistries.of(vanilla, 0))
+    host.bindings.vanilla = some(Shared(vanilla))
     host.bindings.region = 3
     host.bindings.region_world = world
     host.bindings.draws = some(EntityDraws { ids: IdBlock.alone(100), seeds: Seeds { base: some(77) }, now: 0, peaceful: false })
     let first = next_id(host)
-    for target in [2u64, 3, 4, 2] {
+    for (target, why) in [(2u64, "returned -3"), (3, "dropped the file"), (4, "ran past its"), (2, "returned -3")] {
         let (told, wrong) = ask(mut host, target)
         assert(told == "mode 0", "call {target} found {told}")
-        assert(wrong, "call {target} is at fault")
+        assert(wrong.contains(why), "call {target}: {wrong}")
         assert(next_id(host) == first, "call {target} kept the ID it drew")
     }
     let (told, wrong) = ask(mut host, 1)
-    assert(told == "mode 0" and not wrong, "the call that ends well found {told}, at fault {wrong}")
+    assert(told == "mode 0" and wrong.is_empty(), "the call that ends well found {told}: {wrong}")
     assert(next_id(host) == first + 1, "its pig has the ID it drew")
     let (after, _) = ask(mut host, 0)
     assert(after == "mode 1", "the call after it found {after}")
     for (target, want) in [(0u64, "call 1"), (0, "call 2"), (3, "call 3"), (0, "call 1")] {
         let (count, failed) = ask(mut host, target, id: "keeper")
-        assert(count == want and failed == (target == 3), "the live plugin's task {target} told {count}, at fault {failed}, not {want}")
+        assert(count == want and failed.is_empty() == (target != 3), "the live plugin's task {target} told {count}, not {want}: {failed}")
     }
     remove_dir_all(dir)!
     println("ok")
