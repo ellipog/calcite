@@ -497,7 +497,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"swap_hands"` | はい | `player`, `main`*?, `off`*? |
 | `"item_break"` | いいえ | `player`, `item`, `slot` |
 | `"menu_result"` | いいえ | `player`, `info`, `slot`, `result`*?, `recipe`? |
-| `"enchant_offers"` | はい | `player`, `info`, `item`, `offers`*, `shelves` |
+| `"enchant_offers"` | はい | `player`, `info`, `item`, `offers`*, `shelves`, `allowed`*? |
 | `"enchant_item"` | はい | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
 | `"trade_select"` | はい | `player`, `info`, `index` |
 | `"trade_result"` | いいえ | `player`, `info`, `index`, `result`? |

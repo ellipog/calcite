@@ -497,7 +497,7 @@ Se dispara después de que desaparezcan los objetos con maldición de desaparici
 | `"swap_hands"` | sí | `player`, `main`*?, `off`*? |
 | `"item_break"` | no | `player`, `item`, `slot` |
 | `"menu_result"` | no | `player`, `info`, `slot`, `result`*?, `recipe`? |
-| `"enchant_offers"` | sí | `player`, `info`, `item`, `offers`*, `shelves` |
+| `"enchant_offers"` | sí | `player`, `info`, `item`, `offers`*, `shelves`, `allowed`*? |
 | `"enchant_item"` | sí | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
 | `"trade_select"` | sí | `player`, `info`, `index` |
 | `"trade_result"` | no | `player`, `info`, `index`, `result`? |

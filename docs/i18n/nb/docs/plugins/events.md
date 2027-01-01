@@ -497,7 +497,7 @@ Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe sl
 | `"swap_hands"` | ja | `player`, `main`*?, `off`*? |
 | `"item_break"` | nei | `player`, `item`, `slot` |
 | `"menu_result"` | nei | `player`, `info`, `slot`, `result`*?, `recipe`? |
-| `"enchant_offers"` | ja | `player`, `info`, `item`, `offers`*, `shelves` |
+| `"enchant_offers"` | ja | `player`, `info`, `item`, `offers`*, `shelves`, `allowed`*? |
 | `"enchant_item"` | ja | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
 | `"trade_select"` | ja | `player`, `info`, `index` |
 | `"trade_result"` | nei | `player`, `info`, `index`, `result`? |

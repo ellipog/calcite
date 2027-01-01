@@ -660,7 +660,7 @@ import world.goal_names.{debug_goals, edit_name}
 import world.goals.{Bred, GoalSelector, GoalTable, Grazed, HeldGoal, PluginGoal, sees as line_of_sight}
 import world.mob.{GOAL_PHASE_START, GoalAnswer, GoalCalls, takes_orders, follows_paths, MobAct, data_of, dye_name}
 import world.mob.{LootAsk, TARGET_ATTACKED_IT, TARGET_ATTACKED_KIN, TARGET_ATTACKED_OWNER, TARGET_CLOSEST, TARGET_COLLIDED, TARGET_OF_OWNER, TARGET_OF_VILLAGE, TARGET_REINFORCED, TARGET_TEMPTED, TargetAsk}
-import world.enchanting_table.{bookshelves, enchantable, enchanted_with, table_offers, table_picks}
+import world.enchanting_table.{bookshelves, enchantable, enchanted_with, offers_of, table_offers, table_picks}
 import world.anvil.{Anvil, anvil_result, remove_component_named, repairs, valid_name}
 import world.enchanting_table.{Offers}
 import world.anvil.{ANVIL_LIMIT, anvil_work}
@@ -76717,21 +76717,39 @@ impl Network {
         let stack = open.held[0].copy()
         var shelves: i32 = 0
         if let s = stack.copy() {
-            if enchantable(s, items) { shelves = self.shelves_at(d, open.opening.at) }
+            if enchantable(s, items) or self.asks_offers(s, items) { shelves = self.shelves_at(d, open.opening.at) }
         }
         let made = table_offers(shared.value.enchanting, stack, items, open.offers[3], shelves)
         show_offers(mut open, made)
         open.given = none
         open.prepare_due = false
         con.player.container = some(open)
-        if let s = stack { if self.plugins_listen(EVENT_ENCHANT_OFFERS) and enchantable(s, items) { self.asked_offers(mut con, s, shelves) } }
+        if let s = stack { if self.asks_offers(s, items) { self.asked_offers(mut con, s, shelves) } }
+    }
+
+    // Whether plugins are asked about what an enchanting table offers for `stack`: where it can be enchanted, and on a
+    // server with a plugin made for Paper for anything else too, as they can allow it there (CAL-2839).
+    fn asks_offers(self, stack: Tag, items: ItemCodecs) -> bool {
+        return self.plugins_listen(EVENT_ENCHANT_OFFERS) and (enchantable(stack, items) or self.follows_paper())
     }
 
     // Asks plugins of the offers an enchanting table makes for what's in it, and takes what they say
-    // instead (CAL-2835).
+    // instead (CAL-2835). For what the table doesn't take they hear of the offers it would make, `allowed` false, and
+    // it shows them where a handler sets that (round 205c).
     fn asked_offers(mut self, con: mut Connection, stack: Tag, shelves: i32) {
         let shared = self.levels[con.player.dim].world_loot() else return
-        let shown = if let open = con.player.container { open.offers.copy() } else { return }
+        let items = self.items.copy() else return
+        var shown = if let open = con.player.container { open.offers.copy() } else { return }
+        // What a handler of `enchanting_prepare` offers for it stands.
+        let takes = enchantable(stack, items) or shown[0] > 0 or shown[1] > 0 or shown[2] > 0
+        if not takes {
+            let would = offers_of(shared.value.enchanting, stack, items, shown[3], shelves)
+            for i in 0usize..3 {
+                shown[i] = would.costs[i]
+                shown[4 + i] = would.clues[i]
+                shown[7 + i] = would.levels[i]
+            }
+        }
         var offers = List<Tag>()
         for i in 0usize..3 {
             var one = JavaHashMap<String, Tag>()
@@ -76749,11 +76767,13 @@ impl Network {
         list.insert(String("offers"), Tag.List(offers))
         fields.insert(String("offers"), Tag.Compound(list))
         fields.insert(String("shelves"), Tag.Int(shelves))
+        if not takes { fields.insert(String("allowed"), Tag.Byte(0i8)) }
         let menu = menu_identity(con)
         let outcome = self.client_player_event(mut con, EVENT_ENCHANT_OFFERS, fields)
         if con.closing or con.gone or menu_identity(con) != menu { return }
         var now = List<(i32, i32, i32)>()
-        if outcome.cancelled {
+        let is_allowed = if takes { true } else if let Tag.Byte(b) = outcome.field("allowed") ?? Tag.End { b != 0i8 } else { false }
+        if outcome.cancelled or not is_allowed {
             now = [(0, -1, -1), (0, -1, -1), (0, -1, -1)]
         } else if outcome.changed("offers") {
             let Tag.Compound(said) = outcome.field("offers") ?? Tag.End else return
@@ -76767,7 +76787,11 @@ impl Network {
                 }
                 now.push(row)
             }
-        } else { return }
+        } else if takes {
+            return
+        } else {
+            for i in 0usize..3 { now.push((shown[i], shown[4 + i], shown[7 + i])) }
+        }
         var changed = con.player.container.take() else return
         for i in 0usize..now.len().min(3) {
             let (cost, clue, level) = now[i]
@@ -76853,7 +76877,7 @@ impl Network {
         // Offers that are made again next tick are told of then, and so are those of another item.
         let stands = not now.prepare_due and same_stack(now.held[0], some(stack.copy()))
         con.player.container = some(now)
-        if stands and self.plugins_listen(EVENT_ENCHANT_OFFERS) and enchantable(stack, items) { self.asked_offers(mut con, stack, shelves) }
+        if stands and self.asks_offers(stack, items) { self.asked_offers(mut con, stack, shelves) }
     }
 
     // `enchanting_apply` fired for the item `stack` in the table the player has open, about to get

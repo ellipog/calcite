@@ -497,7 +497,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 | `"swap_hands"` | yes | `player`, `main`*?, `off`*? |
 | `"item_break"` | no | `player`, `item`, `slot` |
 | `"menu_result"` | no | `player`, `info`, `slot`, `result`*?, `recipe`? |
-| `"enchant_offers"` | yes | `player`, `info`, `item`, `offers`*, `shelves` |
+| `"enchant_offers"` | yes | `player`, `info`, `item`, `offers`*, `shelves`, `allowed`*? |
 | `"enchant_item"` | yes | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
 | `"trade_select"` | yes | `player`, `info`, `index` |
 | `"trade_result"` | no | `player`, `info`, `index`, `result`? |

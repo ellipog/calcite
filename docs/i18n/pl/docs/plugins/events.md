@@ -497,7 +497,7 @@ Zdarzenie występuje po zniknięciu przedmiotów z Klątwą znikania, zanim coko
 | `"swap_hands"` | Tak | `player`, `main`*?, `off`*? |
 | `"item_break"` | Nie | `player`, `item`, `slot` |
 | `"menu_result"` | Nie | `player`, `info`, `slot`, `result`*?, `recipe`? |
-| `"enchant_offers"` | Tak | `player`, `info`, `item`, `offers`*, `shelves` |
+| `"enchant_offers"` | Tak | `player`, `info`, `item`, `offers`*, `shelves`, `allowed`*? |
 | `"enchant_item"` | Tak | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
 | `"trade_select"` | Tak | `player`, `info`, `index` |
 | `"trade_result"` | Nie | `player`, `info`, `index`, `result`? |

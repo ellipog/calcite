@@ -3093,6 +3093,7 @@ Uma mesa de encantamentos está prestes a mostrar a um jogador o que pode fazer 
 | `item` | `item` | não | O item na mesa. |
 | `offers` | `nbt` | sim | `offers`, uma lista de três compostos com `enchantment`, o ID dele, `level` e `cost`, o nível de experiência que pede. Um composto vazio não é oferta nenhuma. |
 | `shelves` | `i32` | não | Quantas estantes a mesa tem. |
+| `allowed` | `bool` | sim | Se a mesa faz ofertas para o item. Só vem em um servidor com um plugin feito para o Paper, e só para um item que a mesa não aceita, como um já encantado. Nesse caso é falso: `offers` são as ofertas que ela faria, e ela não mostra nenhuma até um handler definir isto como verdadeiro. Opcional. |
 
 ## enchant_item
 

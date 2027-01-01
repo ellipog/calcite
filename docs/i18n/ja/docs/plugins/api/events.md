@@ -3093,6 +3093,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `item` | `item` | いいえ | テーブルのアイテム。 |
 | `offers` | `nbt` | はい | `offers`は3つの複合タグのリストで、それぞれIDの`enchantment`、`level`、必要な経験値レベルの`cost`を持ちます。空の複合タグは提示なしです。 |
 | `shelves` | `i32` | いいえ | テーブルにある本棚の数。 |
+| `allowed` | `bool` | はい | テーブルがこのアイテムに提示をするかどうか。Paper 用に作られたプラグインがあるサーバーで、すでにエンチャントされたものなど、テーブルが受け付けないアイテムのときだけ届きます。そのときは false で、`offers` はテーブルが出すはずの提示です。ハンドラーが true にするまで、どれも表示されません。 省略できます。 |
 
 ## enchant_item
 

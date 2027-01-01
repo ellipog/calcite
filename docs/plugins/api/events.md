@@ -3093,6 +3093,7 @@ An enchanting table is about to show a player what it can do to an item. Cancell
 | `item` | `item` | no | The item in the table. |
 | `offers` | `nbt` | yes | `offers`, a list of three compounds with `enchantment`, its ID, `level` and `cost`, the experience level it takes. An empty compound is no offer. |
 | `shelves` | `i32` | no | How many bookshelves the table has. |
+| `allowed` | `bool` | yes | Whether the table makes offers for the item. Only sent on a server with a plugin made for Paper, and only for an item the table doesn't take, such as one that's enchanted already. It's false then: `offers` are the ones it would make, and it shows none of them until a handler sets this to true. Optional. |
 
 ## enchant_item
 

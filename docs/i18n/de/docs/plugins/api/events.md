@@ -3093,6 +3093,7 @@ Ein Zaubertisch zeigt einem Spieler gleich, was er mit einem Gegenstand tun kann
 | `item` | `item` | nein | Der Gegenstand im Tisch. |
 | `offers` | `nbt` | ja | `offers`, eine Liste aus drei Compounds mit `enchantment`, der ID der Verzauberung, `level` und `cost`, dem benötigten Erfahrungslevel. Ein leeres Compound ist kein Angebot. |
 | `shelves` | `i32` | nein | Wie viele Bücherregale der Tisch hat. |
+| `allowed` | `bool` | ja | Ob der Tisch für den Gegenstand Angebote macht. Kommt nur auf einem Server mit einem für Paper gemachten Plugin und nur bei einem Gegenstand, den der Tisch nicht annimmt, etwa einem schon verzauberten. Dann ist es falsch: `offers` sind die Angebote, die er machen würde, und er zeigt keines davon, bis ein Handler das hier auf wahr setzt. Optional. |
 
 ## enchant_item
 

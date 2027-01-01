@@ -3093,6 +3093,7 @@ Stół do zaklinania ma pokazać graczowi, co można zrobić z przedmiotem. Po a
 | `item` | `item` | nie | Przedmiot w stole. |
 | `offers` | `nbt` | tak | `offers`, lista trzech złożonych tagów z `enchantment`, czyli ID zaklęcia, `level` i `cost`, czyli wymaganym poziomem doświadczenia. Pusty tag oznacza brak propozycji. |
 | `shelves` | `i32` | nie | Liczba biblioteczek przy stole. |
+| `allowed` | `bool` | tak | Czy stół daje propozycje dla przedmiotu. Pojawia się tylko na serwerze z wtyczką stworzoną dla Paper i tylko dla przedmiotu, którego stół nie przyjmuje, na przykład już zaklętego. Ma wtedy wartość fałsz: `offers` to propozycje, które stół by dał, i nie pokazuje żadnej z nich, dopóki handler nie ustawi prawdy. Opcjonalne. |
 
 ## enchant_item
 

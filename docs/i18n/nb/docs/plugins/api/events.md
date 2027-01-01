@@ -3093,6 +3093,7 @@ Et fortryllelsesbord er i ferd med å vise en spiller hva det kan gjøre med en 
 | `item` | `item` | nei | Gjenstanden på bordet. |
 | `offers` | `nbt` | ja | `offers`, en liste med tre sammensetninger med `enchantment`, ID-en, `level` og `cost`, erfaringsnivået som kreves. En tom sammensetning er ikke noe tilbud. |
 | `shelves` | `i32` | nei | Hvor mange bokhyller bordet har. |
+| `allowed` | `bool` | ja | Om bordet gir tilbud for gjenstanden. Kommer bare på en server med en plugin laget for Paper, og bare for en gjenstand bordet ikke tar imot, for eksempel en som er fortryllet allerede. Da er den usann: `offers` er tilbudene det ville gitt, og det viser ingen av dem før en handler setter den til sann. Valgfritt. |
 
 ## enchant_item
 

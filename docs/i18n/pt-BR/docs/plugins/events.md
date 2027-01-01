@@ -497,7 +497,7 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 | `"swap_hands"` | sim | `player`, `main`*?, `off`*? |
 | `"item_break"` | não | `player`, `item`, `slot` |
 | `"menu_result"` | não | `player`, `info`, `slot`, `result`*?, `recipe`? |
-| `"enchant_offers"` | sim | `player`, `info`, `item`, `offers`*, `shelves` |
+| `"enchant_offers"` | sim | `player`, `info`, `item`, `offers`*, `shelves`, `allowed`*? |
 | `"enchant_item"` | sim | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
 | `"trade_select"` | sim | `player`, `info`, `index` |
 | `"trade_result"` | não | `player`, `info`, `index`, `result`? |

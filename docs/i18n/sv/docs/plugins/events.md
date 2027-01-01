@@ -497,7 +497,7 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 | `"swap_hands"` | ja | `player`, `main`*?, `off`*? |
 | `"item_break"` | nej | `player`, `item`, `slot` |
 | `"menu_result"` | nej | `player`, `info`, `slot`, `result`*?, `recipe`? |
-| `"enchant_offers"` | ja | `player`, `info`, `item`, `offers`*, `shelves` |
+| `"enchant_offers"` | ja | `player`, `info`, `item`, `offers`*, `shelves`, `allowed`*? |
 | `"enchant_item"` | ja | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
 | `"trade_select"` | ja | `player`, `info`, `index` |
 | `"trade_result"` | nej | `player`, `info`, `index`, `result`? |

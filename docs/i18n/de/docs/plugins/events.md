@@ -497,7 +497,7 @@ Zu diesem Zeitpunkt sind Gegenstände mit dem Fluch des Verschwindens bereits ve
 | `"swap_hands"` | Ja | `player`, `main`*?, `off`*? |
 | `"item_break"` | Nein | `player`, `item`, `slot` |
 | `"menu_result"` | Nein | `player`, `info`, `slot`, `result`*?, `recipe`? |
-| `"enchant_offers"` | Ja | `player`, `info`, `item`, `offers`*, `shelves` |
+| `"enchant_offers"` | Ja | `player`, `info`, `item`, `offers`*, `shelves`, `allowed`*? |
 | `"enchant_item"` | Ja | `player`, `info`, `item`, `cost`*, `button`, `enchantments`*, `hint`?, `hint_level`? |
 | `"trade_select"` | Ja | `player`, `info`, `index` |
 | `"trade_result"` | Nein | `player`, `info`, `index`, `result`? |

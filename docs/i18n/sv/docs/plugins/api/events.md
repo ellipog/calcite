@@ -3093,6 +3093,7 @@ Ett förtrollningsbord är på väg att visa en spelare vad det kan göra med et
 | `item` | `item` | nej | Föremålet på bordet. |
 | `offers` | `nbt` | ja | `offers`, en lista med tre sammansättningar med `enchantment`, dess ID, `level` och `cost`, erfarenhetsnivån som krävs. En tom sammansättning är inget erbjudande. |
 | `shelves` | `i32` | nej | Hur många bokhyllor bordet har. |
+| `allowed` | `bool` | ja | Om bordet ger erbjudanden för föremålet. Kommer bara på en server med en plugin gjord för Paper, och bara för ett föremål som bordet inte tar emot, till exempel ett som redan är förtrollat. Då är det falskt: `offers` är de erbjudanden det skulle ge, och det visar inget av dem förrän en hanterare sätter det till sant. Valfritt. |
 
 ## enchant_item
 

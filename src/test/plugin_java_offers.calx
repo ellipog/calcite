@@ -1,0 +1,128 @@
+/// What a converted plugin hears of an item an enchanting table doesn't take (CAL-2839): `PrepareItemEnchantEvent` comes refused already, with the
+/// costs of the offers the table would make, as Paper 26.4.1 logged it for a sword that's enchanted already (round 205c). Left so there's nothing
+/// to choose, and where the plugin takes the refusal back the sword can be enchanted once more.
+module test.plugin_java_offers
+
+import protocol.play.{ServerboundContainerButtonClick}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_menus.{Hands, QUICK_MOVE}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String way
+enable
+  way = "lets"
+command does
+  way = Arrays.asList(args).get(0) as String
+command table
+  Player p = sender as Player
+  p.openEnchanting(p.getLocation(), true)
+on PrepareItemEnchantEvent
+  log "offers", e.getItem().getType(), e.isCancelled(), Arrays.toString(e.getExpLevelCostsOffered())
+  if way.equals("allows")
+    e.setCancelled(false)
+  end
+on EnchantItemEvent
+  log "enchants", e.getItem().getType(), e.whichButton(), e.isCancelled()
+"#
+
+struct Scene {
+    s: Server
+    hands: Hands
+}
+
+impl Scene {
+    fn heard(mut self) -> List<String> {
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.starts_with("[offers] ")).map(|l| l[9..].copy())
+        self.s.log.clear()
+        return all
+    }
+
+    fn holds(mut self, what: str, test: str, should: bool = true) {
+        let said = answer_fast(mut self.s.rig, "execute if {test}")
+        self.s.want(said.contains("passed") == should, "{what}: `{test}` should be {should}: {said}")
+    }
+
+    // Ann puts `item` and five lapis lazuli in a table, with the plugin going its `way`. Each time it's asked it has to hear of the item, refused
+    // where `off`, and of a first offer that costs something where `costs`.
+    fn lays(mut self, what: str, item: str, way: str, off: bool, costs: bool) {
+        for line in ["does {way}", "clear Ann", "xp set Ann 30 levels", "item replace entity Ann hotbar.0 with {item}", "item replace entity Ann hotbar.1 with lapis_lazuli 5"] { self.s.rig.console(line) }
+        self.s.rig.tick_n(2)
+        self.hands.run(mut self.s, String("table"))
+        self.s.want(self.hands.window != 0, "{what}: the table opens")
+        _ = self.heard()
+        self.hands.click(mut self.s, 29, 0, QUICK_MOVE)
+        self.hands.click(mut self.s, 30, 0, QUICK_MOVE)
+        self.s.rig.tick_n(2)
+        let said = self.heard()
+        let name = if let end = item.find("[") { item[..end].to_upper_root() } else { item.to_upper_root() }
+        self.s.want(said.len() >= 2 and said.all(|l| l.starts_with("offers {name} {off} [") and l.contains("[0, ") != costs), "{what}: {said.join("; ")}")
+    }
+
+    fn picks(mut self) -> List<String> {
+        self.s.rig.send(self.hands.at, packet(ServerboundContainerButtonClick { container_id: self.hands.window, button_id: 0 }, State.Play))
+        self.s.rig.tick_n(2)
+        return self.heard()
+    }
+
+    // The item back in Ann's hotbar and the table closed.
+    fn takes_back(mut self) {
+        self.hands.click(mut self.s, 0, 0, QUICK_MOVE)
+        self.hands.click(mut self.s, 1, 0, QUICK_MOVE)
+        self.hands.close(mut self.s)
+        self.s.rig.tick_n(2)
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Offers.jar")
+    write(jar.copy(), plugin_jar("Offers", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "offers.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it") and not made.contains("never calls either"), made)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    var t = Scene { s: s, hands: Hands { at: ann } }
+    for line in ["gamemode survival Ann", "gamerule spawn_mobs false"] { t.s.rig.console(String(line)) }
+    t.s.rig.tick_n(2)
+    let sword = "iron_sword[enchantments=\{\"minecraft:unbreaking\":1\}]"
+
+    t.lays("a plain sword", "iron_sword", "lets", false, true)
+    t.takes_back()
+
+    t.lays("an enchanted sword", sword, "lets", true, true)
+    let nothing = t.picks()
+    t.s.want(nothing.is_empty(), "an enchanted sword, nothing to choose: {nothing.join("; ")}")
+    t.takes_back()
+    t.holds("an enchanted sword", "items entity Ann container.* iron_sword[enchantments=\{\"minecraft:unbreaking\":1\}]")
+    t.holds("an enchanted sword, the lapis lazuli", "items entity Ann container.* lapis_lazuli[count=5]")
+
+    t.lays("an enchanted sword the plugin allows", sword, "allows", true, true)
+    let done = t.picks()
+    t.s.want(not done.is_empty() and done[0] == "enchants IRON_SWORD 0 false", "an enchanted sword, the first offer: {done.join("; ")}")
+    t.takes_back()
+    t.holds("an enchanted sword the plugin allows, as it was", "items entity Ann container.* iron_sword[enchantments=\{\"minecraft:unbreaking\":1\}]", false)
+    t.holds("an enchanted sword the plugin allows, still one", "items entity Ann container.* iron_sword")
+    t.holds("an enchanted sword the plugin allows, one of the lapis lazuli used", "items entity Ann container.* lapis_lazuli[count=4]")
+
+    // What no table enchants has no offers at all.
+    t.lays("a stick", "stick", "lets", true, false)
+    t.takes_back()
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
