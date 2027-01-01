@@ -31,6 +31,7 @@ import plugin.abi_v1.{
     STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
 }
 import plugin.isolation.{WasmTiming, backstop_ns, clock_ns, native_heap, own_ns, real_wait_clock, set_clock, stalled_clock}
+import plugin.kept_code.{KeptCode}
 import plugin.thread_clock.{call_clock_ns, call_time_since, leave_out_waits}
 import plugin.wasm_bridge.{EndpointCall, FaultKind, PluginEndpoint, PluginFault, PluginRuntime}
 import plugin.wasm_capi.{
@@ -159,6 +160,11 @@ pub struct WasmConfig {
     pub allow_download: bool = false
     /// Where a downloaded sidecar is kept.
     pub cache: String = "cache"
+    /// Where plugins' compiled code is kept for the next start, or empty to keep none (CAL-3182).
+    pub kept: String = String()
+    /// The size of the smallest module that's worth it. A smaller one is compiled in a moment, and telling
+    /// which Wasmtime made the code means reading its whole library.
+    pub kept_from: usize = 262144
     /// The default limits.
     pub limits: WasmLimits = WasmLimits {}
     /// The running server's startup selection, including a missing or unusable library.
@@ -785,6 +791,10 @@ pub fn wasmtime_version() -> str {
 pub struct WasmCompiler {
     api: Api
     engine: Raw
+    kept: KeptCode?
+    kept_from: usize
+    // Whether it keeps what it compiles.
+    keeps: bool
 }
 
 fn read_u32_leb(bytes: List<u8>, pos: mut usize, limit: usize) -> u32? {
@@ -1116,20 +1126,31 @@ fn expose_stack_pointer(bytes: List<u8>) -> (List<u8>?, String?) {
 }
 
 impl WasmCompiler {
-    /// Compiles `bytes` into a module, or gives Wasmtime's words.
+    /// Compiles `bytes` into a module, or gives Wasmtime's words. Where an earlier start kept the code, it's
+    /// that.
     pub fn compile(self, bytes: List<u8>) -> WasmModule ! String {
         let (rewritten, stack_export) = expose_stack_pointer(bytes)
-        let compiled = match rewritten {
-            some(prepared) => match unsafe { self.api.compile(self.engine, prepared) } {
-                ok(m) => m,
-                err(why) => fail why,
-            },
-            none => match unsafe { self.api.compile(self.engine, bytes) } {
-                ok(m) => m,
-                err(why) => fail why,
-            },
+        let (compiled, name) = match rewritten {
+            some(prepared) => try self.module_of(prepared),
+            none => try self.module_of(bytes),
         }
-        return WasmModule { api: self.api, compiled: compiled, stack_export: stack_export }
+        return WasmModule { api: self.api, compiled: compiled, stack_export: stack_export, kept: name }
+    }
+
+    // The module of `bytes`, and the name its code is kept by, empty where none is.
+    fn module_of(self, bytes: List<u8>) -> (Raw, String) ! String {
+        let kept = self.kept else return (try unsafe { self.api.compile(self.engine, bytes) }, String())
+        if bytes.len() < self.kept_from { return (try unsafe { self.api.compile(self.engine, bytes) }, String()) }
+        let name = kept.name(bytes)
+        if let code = kept.read(name.copy()) {
+            // Another processor may have made it, and Wasmtime refuses it then.
+            if let ok(m) = unsafe { self.api.deserialize(self.engine, code) } { return (m, name) }
+        }
+        let made = try unsafe { self.api.compile(self.engine, bytes) }
+        if self.keeps {
+            if let ok(code) = unsafe { self.api.serialize(made) } { kept.keep(name.copy(), code) }
+        }
+        return (made, name)
     }
 }
 
@@ -1140,6 +1161,7 @@ pub struct WasmModule {
     api: Api
     compiled: Raw
     stack_export: String? = none
+    kept: String = String()
 }
 
 impl WasmModule {
@@ -1173,6 +1195,8 @@ pub struct WasmRuntime {
     pub downloads: List<String>
     /// Whether a plugin's memory has address space of its own, so its code needs no check before each access.
     pub roomy: bool
+    kept: KeptCode? = none
+    looked: bool = false
 }
 
 impl WasmRuntime {
@@ -1204,9 +1228,21 @@ impl WasmRuntime {
         return WasmRuntime { wasmtime: wasmtime, engine: engine, ticker: some(ticker), config: config, library: path, downloads: downloads, roomy: roomy }
     }
 
-    /// What compiles modules for this runtime on another thread.
-    pub fn compiler(self) -> WasmCompiler {
-        return WasmCompiler { api: self.wasmtime.value.api, engine: self.engine }
+    /// Has this runtime look for kept code and keep more, from the first module on that's large enough: call it
+    /// before one of `size` bytes is compiled. It hashes Wasmtime's library once, which a server with only small
+    /// plugins doesn't need.
+    pub fn use_kept_code(mut self, size: usize) {
+        if self.looked or self.config.kept.is_empty() or size < self.config.kept_from { return }
+        self.looked = true
+        if let stamp = self.wasmtime.value.stamp.copy() {
+            self.kept = KeptCode.open(self.config.kept.copy(), stamp, if self.roomy { "roomy" } else { "checked" })
+        }
+    }
+
+    /// What compiles modules for this runtime on another thread. With `keeps` it keeps their code for the next
+    /// start, where the runtime has a folder for it.
+    pub fn compiler(self, keeps: bool = true) -> WasmCompiler {
+        return WasmCompiler { api: self.wasmtime.value.api, engine: self.engine, kept: self.kept.copy(), kept_from: self.config.kept_from, keeps: keeps }
     }
 
     /// Compiles and links plugin `id` from its module's bytes, a standalone `.wasm` file's or a
@@ -1226,6 +1262,7 @@ impl WasmRuntime {
         let api = self.wasmtime.value.api
         var held = precompiled
         let stack_export = held.stack_export.take()
+        let kept = held.kept.copy()
         let compiled = held.take()
         var plugin = WasmPlugin {
             generation: Uuid.random(),
@@ -1236,6 +1273,7 @@ impl WasmRuntime {
             granted: granted,
             limits: limits,
             abi_version: 0,
+            kept: kept,
             stubbed: List<String>(),
             global: none,
             pools: List<List<WasmInstance?>>(),
@@ -1438,6 +1476,8 @@ pub struct WasmPlugin {
     pub limits: WasmLimits
     /// What its `calcite_v1_plugin_abi` export says it was built for.
     pub abi_version: u32
+    /// The name its compiled code is kept by, empty where none is.
+    pub kept: String
     /// The `calcite_v1` imports it has that this host doesn't know, linked to stubs.
     pub stubbed: List<String>
     global: WasmInstance?

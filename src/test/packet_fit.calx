@@ -7,6 +7,11 @@
 ///   and is the whole one again when the client sends it back. One with an unknown mark isn't taken.
 /// - `limits`: what a client sends names a large stack many times, in one stack, in boxes in boxes and in one
 ///   packet after another. Past `WHOLE_MOST` it isn't read. One larger stack by itself is.
+/// - `values`: a stack of few bytes with very many stacks, effects or tags in it isn't read past `VALUES_MOST`,
+///   nor two in a tick that come to more. One of as many bytes that's all text is.
+/// - `many_keys`: a `block_state` of very many keys, some there twice and many of one hash, Java's or a `Map`'s,
+///   comes out in the order of fastutil's map, the last value of each, and doesn't take long.
+/// - `plugin_component`: a plugin's component counts by its values, four numbers of an array as one.
 /// - `stays_known`: a stack that's shown or sent back stays known, however many others come.
 /// - `unreadable`: a stack in a shulker box has NBT past the client's quota, in a packet of ordinary
 ///   size. The client gets the box, and what else is in it.
@@ -16,23 +21,29 @@
 ///   arrives with each of them in its place, and the data of every sign with it or right after.
 /// - `text`: a message whose hover text has a stack that fits no packet.
 /// - `creative`: on a server, a player in creative mode moves such a stack, and has all of it still.
+///   Slots it put a stack with an unknown mark in are sent again once each, ten ticks apart, however many
+///   packets there were.
 module test.packet_fit
 
+import plugin.value_codec.{Codec as PluginCodec, ComponentDef}
+import java.text.{string_hash}
 import json.tree.{Json}
 import nbt.tag.{Accounter, Tag}
 import protocol.play.{BlockEntityInfo, ClientboundBlockEntityData, ClientboundContainerSetContent, ClientboundContainerSetSlot, ClientboundLevelChunkWithLight, LightData, LightLayer, ClientboundSetCursorItem, ClientboundSetEntityData, ClientboundSetEquipment, ClientboundSystemChat}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
+import registry.codec.{Codecs}
 import registry.components.{ItemCodecs}
-import registry.registries.{Registries, builtin_registries}
+import registry.registries.{ItemExtensions, Registries, builtin_registries}
 import registry.registry.{Registry}
 import registry.streams.{Streams}
 import resources.identifier.{Identifier}
-import server.packet_fit.{Fit, MARK, SURE, Shortened, WHOLE_MOST, Whole}
+import server.packet_fit.{Fit, MARK, SURE, Shortened, VALUES_MOST, WHOLE_MOST, Whole}
 import server.play.{block_states}
 import server.sending.{encode_chunk_packet}
 import std.crypto.{RsaKey}
 import std.fs.{read_text}
+import std.time.{Instant}
 import test.support.hostile.{WORLDS, answer, load_vanilla_data, named, one_player, stopped}
 import world.entity_data.{BYTE, ITEM_STACK}
 import world.chunk.{Chunk}
@@ -242,7 +253,170 @@ fn limits() {
     known.take_back()
     assert(known.allows(box, 1, 10), "what was known of it counts twice")
     assert(not known.allows(marked("six"), 1, 10), "the box doesn't count")
+    // Few bytes may be a lot of values, for one stack by itself too.
+    known.keep(Whole { name: String("many"), bytes: [0u8; 1000], values: VALUES_MOST / 2 + 1 })
+    known.keep(Whole { name: String("most"), bytes: [0u8; 1000], values: VALUES_MOST })
+    known.keep(Whole { name: String("past"), bytes: [0u8; 1000], values: VALUES_MOST + 1 })
+    assert(not known.allows(marked("past"), 1, 11) and known.allows(marked("most"), 1, 11), "a stack isn't counted by its values")
+    assert(known.allows(marked("many"), 1, 12) and not known.allows(marked("many"), 1, 12) and known.allows(marked("many"), 2, 12), "values aren't counted by connection and tick")
+    assert(not known.allows(boxed([marked("many"), marked("many")]), 1, 13) and known.allows(marked("many"), 1, 13), "what's refused counts, or two in a box don't")
     println("ok limits")
+}
+
+fn repeated(t: Tag, n: usize) -> Tag {
+    var l = List<Tag>()
+    for _ in 0..n { l.push(t.copy()) }
+    return Tag.List(l)
+}
+
+// How many values `Fit` finds in a stack with `parts` that it shortens, and how many bytes it has.
+fn found_in(t: Tools, fit: Fit, parts: List<(str, Tag)>) -> (usize, usize) {
+    var all = parts.copy()
+    all.push(("minecraft:custom_data", compound([("a", repeated(Tag.Str("x".repeat(50000)), 32))])))
+    var w = Writer.new()
+    w.varint(ClientboundContainerSetSlot.id(State.Play))
+    w.varint(0)
+    w.varint(1)
+    w.i16(5)
+    w.raw(wire(t, some(stack("chest", all))))
+    let sent = fit.fitted(w.into_bytes(), true) else panic("the stack isn't shortened")
+    assert(sent.whole.len() == 1, "{sent.whole.len()} are shortened")
+    return (sent.whole[0].values, sent.whole[0].bytes.len())
+}
+
+// The keys of an `Object2ObjectOpenHashMap` made for `expected` entries, as it iterates them.
+fn open_order(keys: List<String>, expected: usize) -> List<String> {
+    var size: usize = 2
+    while size < (expected * 4 + 2) / 3 { size *= 2 }
+    var slots = List<String?>()
+    for _ in 0..size { slots.push(none) }
+    for k in keys {
+        let h = string_hash(k).wrapping_mul(-1640531527)
+        var at = usize.wrap(i64(h ^ (h >>> 16)) & i64.wrap(size - 1))
+        while slots[at] != none { at = (at + 1) % size }
+        slots[at] = some(k.copy())
+    }
+    var out = List<String>()
+    for i in 0..size { if let k = slots[size - 1 - i] { out.push(k.copy()) } }
+    return out
+}
+
+fn plugin_component() {
+    var builtin = builtin_registries()
+    for i in 0..builtin.len() {
+        if builtin[i].name.is_named(String("data_component_type")) { builtin[i].add(Identifier { namespace: "test", path: String("data") }, none) }
+    }
+    var ext = ItemExtensions()
+    ext.components.insert("test:data", ComponentDef { codec: PluginCodec.Nbt })
+    let registries = Shared(Registries { synced: [], builtin: builtin, item_extensions: some(Shared(ext)) })
+    let t = Tools { items: ItemCodecs.new(registries.copy()), streams: Streams.new(), registries: registries }
+    let fit = Fit.new(t.items)
+    var numbers = List<i8>()
+    for i in 0..1000000 { numbers.push(i8.wrap(i)) }
+    let (array, _) = found_in(t, fit, [("test:data", Tag.ByteArray(numbers))])
+    assert(array >= 250000 and array < 260000, "an array of 1,000,000 bytes is {array} values")
+    let (each, _) = found_in(t, fit, [("test:data", repeated(Tag.Int(1), 100000))])
+    assert(each >= 100000 and each < 110000, "a list of 100,000 numbers is {each} values")
+    println("ok plugin_component")
+}
+
+// `n` texts of one hash in a `Map`, whose hash is the same in every run.
+fn folded(n: usize) -> List<String> {
+    for len in 24..30000 {
+        let w = 0x243F6A8885A308D3u64 ^ u64.wrap(len).wrapping_mul(0x9E3779B97F4A7C15u64)
+        var bytes = List<u8>()
+        for i in 0..8 { bytes.push(u8.wrap(w >> u64.wrap(i * 8))) }
+        let middle = String.from_utf8(bytes) else continue
+        let rest = "x".repeat(usize.wrap(len) - 16)
+        var out = List<String>()
+        for i in 0..n { out.push("{10000000 + i}{middle}{rest}") }
+        return out
+    }
+    panic("no such text")
+}
+
+fn many_keys(t: Tools) {
+    let codecs = Codecs.new()
+    for (n, one_hash) in [(3usize, false), (15, false), (16, false), (17, false), (40, false), (3000, false), (60000, false), (60000, true)] {
+        var keys = if one_hash { folded(n) } else { List<String>() }
+        for i in keys.len()..n {
+            // Every other one has the hash of 255 others.
+            var k = "k{i}"
+            if i % 2 == 1 {
+                k = "{i / 512}"
+                for b in 0..8 { k.push_str(if ((i / 2) >> b) & 1 == 1 { "Aa" } else { "BB" }) }
+            }
+            keys.push(k)
+        }
+        let again = n / 3
+        var w = Writer.new()
+        w.varint(i32.wrap(n + again))
+        for k in keys {
+            w.string(k, 32767)
+            w.string("a", 32767)
+        }
+        for i in 0..again {
+            w.string(keys[i * 2], 32767)
+            w.string("b{i}", 32767)
+        }
+        var r = Reader.new(w.into_bytes())
+        let began = unsafe { Instant.now() }
+        let Json.Object(found) = t.streams.read_component(String("minecraft:block_state"), mut r, codecs, t.registries.value)! else panic("no object")
+        let took = unsafe { Instant.now() }.nanos_since(began)
+        assert(took < 5000000000, "{n} keys take {took} ns")
+        let want = open_order(keys, (n + again).min(65536))
+        assert(found.len() == n, "{n} keys are {found.len()}")
+        var last = JavaHashMap<String, String>()
+        for i in 0..again { last.insert(keys[i * 2].copy(), "b{i}") }
+        for i in 0..n {
+            let Json.Str(v) = found[i].value else panic("no text")
+            assert(found[i].key == want[i], "key {i} of {n} is {found[i].key}, not {want[i]}")
+            assert(v == (if let l = last.find(want[i]) { l.copy() } else { String("a") }), "{want[i]} of {n} is {v}")
+        }
+    }
+    println("ok many_keys")
+}
+
+fn values(t: Tools, fit: Fit) {
+    // 256 chests of 256 stones, 5 bytes for each stone.
+    var stones = List<Tag>()
+    for i in 0..256 { stones.push(compound([("slot", Tag.Int(i)), ("item", stack("stone", []))])) }
+    let chest = stack("chest", [("minecraft:container", Tag.List(stones))])
+    var chests = List<Tag>()
+    for i in 0..256 { chests.push(compound([("slot", Tag.Int(i)), ("item", chest.copy())])) }
+    let many = stack("chest", [("minecraft:container", Tag.List(chests))])
+    let (stacks, bytes) = found_in(t, fit, [("minecraft:bundle_contents", Tag.List([many.copy(), many.copy()]))])
+    assert(stacks > VALUES_MOST and bytes < 2500000, "131,072 stones are {stacks} values in {bytes} bytes")
+    let (few, _) = found_in(t, fit, [("minecraft:container", Tag.List([compound([("slot", Tag.Int(0)), ("item", chest)])]))])
+    assert(few >= 256 * 8 and few < 4000, "256 stones are {few} values")
+    let effect = compound([("id", Tag.Str("minecraft:speed")), ("duration", Tag.Int(100))])
+    let (effects, _) = found_in(t, fit, [("minecraft:potion_contents", compound([("custom_effects", repeated(effect, 70000))]))])
+    assert(effects > VALUES_MOST, "70,000 effects are {effects} values")
+    let (tags, _) = found_in(t, fit, [("minecraft:block_entity_data", compound([("id", Tag.Str("minecraft:chest")), ("a", repeated(Tag.Byte(1i8), 700000))]))])
+    assert(tags > VALUES_MOST, "700,000 tags are {tags} values")
+    // A tag of `custom_data` is one value, and one of text four.
+    let (data, _) = found_in(t, fit, [("minecraft:bundle_contents", Tag.List([stack("stone", [("minecraft:custom_data", compound([("a", repeated(Tag.Int(1), 100000))]))])]))])
+    assert(data > 100000 and data < 101000, "100,000 tags of custom_data are {data} values")
+    let part = compound([("text", Tag.Str("a"))])
+    let (name, _) = found_in(t, fit, [("minecraft:custom_name", compound([("text", Tag.Str("")), ("extra", repeated(part, 90000))]))])
+    assert(name > VALUES_MOST, "90,000 parts of a name are {name} values")
+    let (long, large) = found_in(t, fit, [("minecraft:block_entity_data", compound([("id", Tag.Str("minecraft:chest")), ("a", repeated(Tag.Str("x".repeat(50000)), 100))]))])
+    assert(long < 200 and large > 6000000, "text of {large} bytes is {long} values")
+    // A chest of 27 shulker boxes of 27 full books each isn't refused.
+    let pages = repeated(compound([("raw", Tag.Str("a"))]), 100)
+    let book = stack("written_book", [("minecraft:written_book_content", compound([("title", compound([("raw", Tag.Str("t"))])), ("author", Tag.Str("a")), ("pages", pages)]))])
+    var books = List<Tag>()
+    for i in 0..27 { books.push(compound([("slot", Tag.Int(i)), ("item", book.copy())])) }
+    let shelf = stack("shulker_box", [("minecraft:container", Tag.List(books))])
+    var shelves = List<Tag>()
+    for i in 0..27 { shelves.push(compound([("slot", Tag.Int(i)), ("item", shelf.copy())])) }
+    let (library, _) = found_in(t, fit, [("minecraft:container", Tag.List(shelves))])
+    assert(library > 400000 and library < VALUES_MOST, "729 full books are {library} values")
+    var numbers = List<i8>()
+    for i in 0..4000000 { numbers.push(i8.wrap(i)) }
+    let (array, _) = found_in(t, fit, [("minecraft:bucket_entity_data", compound([("a", Tag.ByteArray(numbers))]))])
+    assert(array > VALUES_MOST, "an array of 4,000,000 bytes is {array} values")
+    println("ok values")
 }
 
 // A small stack as `Fit` keeps it: as sent, without its count.
@@ -461,6 +635,29 @@ fn creative(t: Tools) {
     rig.send(c, named(String("set_creative_mode_slot"), w))
     rig.tick()
     assert(not rig.clients[c].closed and answer(mut rig, last).len() > 50000, "a stack with an unknown mark took its place")
+    for _ in 0..12 { rig.tick() }
+    rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    for i in 0..40 {
+        var more = Writer.new()
+        more.i16(40 + i16.wrap(i % 2))
+        more.raw(forged)
+        rig.clients[c].send(rig.net, named(String("set_creative_mode_slot"), more))
+    }
+    rig.settle()
+    // The tick each slot was sent again in.
+    var sent_in = List<(i16, i32)>()
+    for tick in 0..30 {
+        rig.tick()
+        for (id, body) in rig.clients[c].play_bytes! {
+            if id != ClientboundContainerSetSlot.id(State.Play) { continue }
+            var at_slot = Reader.new(body.copy())
+            for _ in 0..2 { _ = at_slot.varint()! }
+            sent_in.push((at_slot.i16()!, tick))
+        }
+        rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    assert(sent_in.len() == 2 and sent_in[0].0 != sent_in[1].0, "the slots sent again are {sent_in}")
+    assert(sent_in[1].1 - sent_in[0].1 >= 9, "they're sent again in {sent_in}")
     stopped(mut rig)
     println("ok creative")
 }
@@ -473,6 +670,9 @@ pub fn main() {
     container(mut t, fit)
     one_stack(mut t, fit)
     limits()
+    values(t, fit)
+    many_keys(t)
+    plugin_component()
     stays_known(mut t)
     unreadable(mut t, fit)
     others(mut t, fit)
