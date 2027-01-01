@@ -615,6 +615,16 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `forced` | 3 | サーバーが全員をデフォルトのゲームモードにする場合。 |
 | `death` | 4 | ハードコアのワールドでスペクテイターとしてリスポーンする場合。 |
 
+### Station
+
+`player_station_take` でプレイヤーが完成品を取り出すブロック。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `stonecutter` | 0 | 石切台。 |
+| `loom` | 1 | 機織り機。 |
+| `cartography_table` | 2 | 製図台。 |
+
 ### Adoption
 
 ホット再起動がプレイヤーを引き継いだ方法。

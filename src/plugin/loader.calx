@@ -38,6 +38,7 @@ import plugin.abi_v1.{CALL_KIND_DIALOG, CAP_WHOLE_WORLD, EVENT_ENTITY_DEATH, EVE
 import plugin.abi_v1.{CAP_DATA_FOLDER, CAP_WORLD_FILES, EVENT_PLAYER_LEVEL_CHANGE, FEATURE_DATA_FOLDER}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_WEB, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{EVENT_PLAYER_BOOK_EDIT, EVENT_PLAYER_CUSTOM_CLICK, EVENT_PLAYER_SIGN_CHANGE}
+import plugin.abi_v1.{EVENT_PLAYER_STATION_TAKE, EVENT_PLAYER_TRADE}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_BETWEEN, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_PACKET, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{COMMAND_ANSWER_UNKNOWN}
@@ -681,6 +682,11 @@ pub enum Notice {
     /// A live reload of a plugin, by ID, didn't happen, and the version running, if any, runs on:
     /// that version, empty where none runs, and why.
     NotReloaded(String, String, Problem)
+    /// A plugin that keeps all it knows in its own memory was started again after a call of it was cut
+    /// short: its ID and the microseconds it took (CAL-3024).
+    StartedAgain(String, u64)
+    /// One that couldn't be, and so was disabled: its ID and why.
+    NotStartedAgain(String, Problem)
 }
 
 /// Work put off until the server is listening.
@@ -730,6 +736,13 @@ pub struct Plugin {
     // Whether it has refused something that matters to whoever plays, as one that protects land does. Its new versions know it too.
     refuses: bool = false
     pub reload_epoch: u64 = 0
+    /// Whether it's started again from the beginning once a fault breaks its instance (D3057).
+    pub starts_again: bool = false
+    // When it last was.
+    started_again: Instant? = none
+    // Whether what broke its instance was no fault of its own: a service stopped as its caller ran out
+    // of time.
+    broken_by_caller: bool = false
     /// The microseconds it took to get ready and to load.
     pub ready_micros: u64
     pub load_micros: u64
@@ -782,6 +795,10 @@ pub struct Plugin {
     /// The hash of the data pack it made as it loaded, or empty for none (D2980).
     pub made_pack: String = String()
 }
+
+// How many seconds pass between two fresh starts of a plugin where no fault limit ends them, or one
+// that's stopped each time would have the server do nothing else.
+const AGAIN_APART_SECONDS: f64 = 10.0
 
 // The calls a plugin granted `whole_world` has in the server scope (CAL-2839). Its providers,
 // services, loading and network calls keep the scopes any plugin's have.
@@ -1996,6 +2013,34 @@ impl Plugin {
     /// Whether a reload can put a version in its place: it runs, or did until it was stopped for its faults.
     pub fn reloads(self) -> bool {
         return self.enabled or self.stopped
+    }
+
+    /// Whether a fault broke its instance and it waits to be started again. It's called no more until
+    /// then, as one with no time left in the tick is.
+    pub fn waits_to_start(self) -> bool {
+        if not self.starts_again or self.guard.disabled or self.guard.query { return false }
+        return if let Backend.Wasm(w, _) = self.backend { not w.healthy() } else { false }
+    }
+
+    // Itself as a version made ready, for starting it again. Its `on_load` has the time a reload's has,
+    // `loading_begins`.
+    fn ready_again(self) -> Readied {
+        return Readied {
+            id: self.manifest.id.copy(), manifest: some(self.manifest.copy()), artifact: some(self.artifact.copy()), assets: self.assets.copy(),
+            trusted: self.trusted, granted: self.granted, budgets: self.guard.budgets, faults: i32.wrap(i64.wrap(self.guard.fault_limit())),
+            mining_radius: self.mining_radius, foreign: true, cache_entry: self.cache_entry.copy(), again: true,
+        }
+    }
+
+    // Whether it can be started again while the server runs, as it loaded. One that keeps its state in
+    // its own memory has to be, and the others get a new instance instead. Not one that says it can't
+    // be reloaded, nor one that has to register what only a start takes.
+    fn may_start_again(self, settings: Settings) -> bool {
+        if not self.guard.budgets.keeps_state or not self.manifest.reloadable { return false }
+        // The input log has nothing for it, so a recording's goes on as its replay does.
+        if settings.terrain_inputs or settings.replays or settings.stay_broken { return false }
+        if self.worldgen or not self.pack_files.is_empty() { return false }
+        return if let Backend.Wasm(_, _) = self.backend { true } else { false }
     }
 
     /// Whether it's a native library, which can do what the server can.
@@ -3376,7 +3421,10 @@ impl Router {
                     if let Backend.Wasm(w, _) = mut lent.value.backend { _ = w.replace_global(saved) }
                 }
             } else if end == ROUTE_CAPPED and clocked.fault != CLOCK_CUTOFF {
-                if let Backend.Wasm(w, _) = mut lent.value.backend { w.reset_global() }
+                // One that keeps its state in that memory waits to be started again instead.
+                if lent.value.starts_again {
+                    if lent.value.waits_to_start() { lent.value.broken_by_caller = true }
+                } else if let Backend.Wasm(w, _) = mut lent.value.backend { w.reset_global() }
             }
             // The fault report and the fresh instance are the call's time too.
             let took = timer.took(called.wall)
@@ -4762,6 +4810,8 @@ pub struct PluginHost {
     pause_holds: Map<usize, u32> = Map<usize, u32>()
     // The names of the compiled code this run's plugins came from, kept by `PruneCache`.
     code_used: Set<String> = Set<String>()
+    // Whether the plugin `swap_in` puts in place is the one running, started again.
+    starting_again: bool = false
     /// The locks of the packs `find_packs` made, held until the server stops, so that no other process
     /// clears a pack this one reads.
     pub made_packs: List<Held> = []
@@ -5200,6 +5250,7 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_PHANTOM_SPAWN => true,
         EVENT_ITEM_DROP | EVENT_PLAYER_DROP_RESULT | EVENT_ITEM_PICKUP | EVENT_ITEM_PICKUP_COMMITTED | EVENT_ITEM_CONSUMED => true,
         EVENT_INVENTORY_CLICK | EVENT_CRAFT_ITEM | EVENT_RECIPE_BOOK_PLACE => true,
+        EVENT_PLAYER_TRADE | EVENT_PLAYER_STATION_TAKE => true,
         // Asked for a click or a name typed, or between ticks after a reload.
         EVENT_ANVIL_PREPARE | EVENT_GRINDSTONE_PREPARE | EVENT_SMITHING_PREPARE | EVENT_ENCHANTING_PREPARE | EVENT_ENCHANTING_APPLY => true,
         EVENT_CHUNK_LOAD | EVENT_CHUNK_UNLOAD => true,
@@ -5892,6 +5943,7 @@ impl PluginHost {
             }
             self.posts.extend(out.effects.value.posts)
             p.enabled = true
+            p.starts_again = p.may_start_again(self.settings)
             self.brew_policy_epoch += 1
             let total = p.ready_micros + p.load_micros
             if runtime == "native" and not c.trusted and prebuilt_native(c.artifact) {
@@ -9118,6 +9170,18 @@ impl PluginHost {
                     return invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
                 }
             }
+            // Nor does any other call need a copy that reaches no other plugin, and answers no event, mob
+            // or piece of a world, what it does to which is in the bindings themselves (CAL-2141). Not
+            // here: the other calls of a live instance, which run in its memory, frames, which change
+            // what the bindings say of their connection, and a reload's, whose clocks are recorded. Nor those
+            // of a plugin with `whole_world`: what it does at once changes far more of what the rest of its
+            // call finds there, such as what waits and what's in the players' slots (CAL-2835).
+            let plain = kind != CALL_KIND_PROVIDER and kind != CALL_KIND_FRAME and budget != Budget.Service and budget != Budget.Load and not self.plugins[i].whole() and not self.plugins[i].keeps_live(scope, kind)
+            if plain and not self.bindings.lent and self.bindings.event == none and self.bindings.mob == none and self.bindings.worldgen == none {
+                if let Backend.Native(_) = self.plugins[i].backend {
+                    return invoke_lent(mut self.plugins[i], mut self.bindings, handler, slot, scope, budget, kind, subject, input, faults)
+                }
+            }
             return invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
         }
         let owner = usize(winner!)
@@ -11103,8 +11167,9 @@ impl PluginHost {
         if let s = mut self.services {
             if not succeeded {
                 s.value.abort(t)
-            } else if let call = s.value.end(t) {
-                out.effects.value.replies = call.replies.copy()
+            } else {
+                let replies = s.value.end_replies(t)
+                if not replies.is_empty() { out.effects.value.replies = replies }
             }
             undos = s.value.take_service_undos(t)
         }
@@ -12775,6 +12840,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             }
         }
     }
+    if p.waits_to_start() { return Outcome { status: none, fault: none, micros: 0 } }
     let status_faults = entry == Entry.Call and statuses_fault
     let service_clock = call_clock(bindings)
     // A service's own time leaves out every service it calls; any other call's, only those that
@@ -13012,8 +13078,9 @@ fn invoke(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bindings, ha
 // `invoke` for a call of a native plugin that reaches no other plugin: it's lent the loader's own
 // `bindings`, as a copy of them costs more than most of these calls. One is a call of its live instance
 // with the server lent to it, which the server makes for nearly every block entity in each tick
-// (CAL-2676). The other is a frame of a translated connection with a heap of its own, which comes for
-// every packet of every such player.
+// (CAL-2676). Another is a frame of a translated connection with a heap of its own, which comes for
+// every packet of every such player. The rest are `invoke_call`'s, such as tasks and commands
+// (CAL-2141).
 fn invoke_lent(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
     let nest = bindings.nest
     let outer = clock_ns(nest)
@@ -13022,21 +13089,29 @@ fn invoke_lent(p: mut Plugin, bindings: mut Bindings, handler: String, slot: usi
     // What the call does to these is for its own reads: the loader's change as it ends well.
     let online = bindings.online.copy()
     let draws = bindings.draws
+    let minors = (bindings.api_minor, bindings.built_minor)
     let epoch = p.reload_epoch
     let out = if let Backend.Native(lib) = mut p.backend {
         let live = scope == SCOPE_LIVE
+        let rooted = live or (scope == SCOPE_NET and kind == CALL_KIND_FRAME and bindings.net.connection_heap)
+        if not rooted {
+            bindings.api_minor = p.manifest.api_minor
+            bindings.built_minor = lib.abi & 0xffff
+        }
         let root = if live { LIVE_ROOT } else { bindings.net.connection }
         let state = lib.lend(mut bindings, epoch)
         let token = lib.begin(scope, false, input).raw
         let n = u32.wrap(input.len())
         let at = lib.call_entry()
-        let frame = if lib.frame_root != 0 { some(FrameCall { connection: root, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: live }) } else { none }
+        let frame = if rooted and lib.frame_root != 0 { some(FrameCall { connection: root, setter: lib.frame_root, entry: at, token: token, kind: kind, target: subject, len: n, invoke: run_call, live: live }) } else { none }
         let ended = p.guard.run(handler, budget, statuses_fault, || run_call(at, token, kind, subject, n), state, frame: frame, service_clock: clock)
         lib.end_lent(mut bindings)
         ended
     } else { Outcome { status: none, fault: none, micros: 0 } }
     bindings.online = online
     bindings.draws = draws
+    bindings.api_minor = minors.0
+    bindings.built_minor = minors.1
     let inner = clock_ns(nest)
     set_clock(nest, outer + out.wall)
     if out.ran { p.stats.value.record(slot, if out.wall > inner { out.wall - inner } else { 0 }, fault_class(out.fault)) }
@@ -13141,6 +13216,8 @@ struct Readied {
     // A loose library without a manifest, which says its version itself once it's mapped, at the
     // barrier, so its constructors run on the tick as every mapping's do (CAL-1980).
     asks_version: bool = false
+    // Whether it's the version running, started again after a call of it was cut short.
+    again: bool = false
     // Whether its copy is mapped, by that version check, and counted toward the limit.
     mapped: bool = false
     foreign: bool = false
@@ -13493,6 +13570,12 @@ impl PluginHost {
         return self.finish_reloads_with(mut registries)
     }
 
+    /// `start_again_with` where no registry can change.
+    pub fn start_again(mut self) -> bool {
+        var registries = RefuseRegistryReload {}
+        return self.start_again_with(mut registries)
+    }
+
     pub fn finish_reloads_with<R: ReloadRegistries>(mut self, registries: mut R) -> bool {
         let readied = self.take_readied() else return false
         let swapped = self.swap_all(readied, mut registries)
@@ -13528,6 +13611,57 @@ impl PluginHost {
             if not self.unload_prepared { self.publish_changes(true) }
         }
         return swapped
+    }
+
+    /// The plugins `start_again_with` would now start again, by their place, so the server can close
+    /// their menus first.
+    pub fn starts_due(self) -> List<u32> {
+        var out = List<u32>()
+        // Nor once plugins have held this tick up for long enough: a later one starts it.
+        if self.unload_prepared or self.held_ns >= self.settings.hold_start_ns { return out }
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled or not p.waits_to_start() { continue }
+            if p.guard.fault_limit() == 0 or p.broken_by_caller {
+                if let last = p.started_again {
+                    if unsafe { Instant.now() }.secs_since(last) < AGAIN_APART_SECONDS { continue }
+                }
+            }
+            out.push(u32.wrap(i))
+        }
+        return out
+    }
+
+    /// At the barrier: starts each plugin that waits for it again, from the code it's running, as a
+    /// live reload puts a new version in place, but with no `on_unload`, as the instance it would run
+    /// in is broken. One that can't be started is disabled. Whether any was started.
+    pub fn start_again_with<R: ReloadRegistries>(mut self, registries: mut R) -> bool {
+        var started = false
+        for place in self.starts_due() {
+            // While what plugins asked of the disk is held, as after a hot restart, a reload waits too.
+            if let s = self.services {
+                if s.value.holds_io() { return started }
+            }
+            if self.held_ns >= self.settings.hold_start_ns { return started }
+            let i = usize(place)
+            let began = self.call_clock.begins_ns()
+            let code = if let Backend.Wasm(w, _) = self.plugins[i].backend { some(w.module_again()) } else { none }
+            let r = self.plugins[i].ready_again()
+            if not self.unload_prepared { self.publish_changes(true) }
+            self.starting_again = true
+            if self.swap_in(r, code, [], mut registries) {
+                started = true
+            } else if self.plugins[i].enabled {
+                self.plugins[i].guard.disable()
+                let claims = self.worldgen_claim_count()
+                self.disable_plugin(i)
+                self.resolve_after_disables(claims)
+            }
+            self.starting_again = false
+            if not self.unload_prepared { self.publish_changes(true) }
+            // It held the server up as its calls do.
+            self.held_ns += self.call_clock.took(began)
+        }
+        return started
     }
 
     // Maps the copy of `r`'s loose library to read the version it says, where it asks and could
@@ -13660,11 +13794,12 @@ impl PluginHost {
         if self.call_clock.is_set() { guard.keep_call_times(self.plugins[i].guard) }
         if self.clocks != none or self.settings.terrain_inputs { guard.input_time(self.tick_ns) }
         guard.connection_heap_limit = self.connection_heaps
+        if r.again { guard.keep_faults(self.plugins[i].guard) }
 
         // The old version's region writes land, it unloads, and what the host keeps of it is set
         // aside.
         if let s = mut self.services { s.value.commit_writes() }
-        if self.plugins[i].is_broken() { self.tell_untold(i) } else if not was_stopped { self.unload_for_reload(i) }
+        if r.again or self.plugins[i].is_broken() { self.tell_untold(i) } else if not was_stopped { self.unload_for_reload(i) }
         let aside = match mut self.services {
             some(s) => s.value.set_aside(id.copy()),
             none => none,
@@ -13719,8 +13854,11 @@ impl PluginHost {
         // What the operator's file says now counts for the old version too, should that run on.
         if let s = mut self.services {
             s.value.io.comes_from(id.copy(), some(a.copy()))
-            s.value.io.set_listen(id, r.listen)
-            s.value.io.set_certificates(id, r.certificates)
+            // One started again has what it had, as its file wasn't read anew.
+            if not r.again {
+                s.value.io.set_listen(id, r.listen)
+                s.value.io.set_certificates(id, r.certificates)
+            }
         }
         self.lend_packs(r.granted)
         let token = self.begin_service_call(id.copy(), SCOPE_GLOBAL, true, [])
@@ -13835,7 +13973,12 @@ impl PluginHost {
             self.bindings.brain_edits = brain_edits
             self.bindings.path_edits = path_edits
             if let s = mut self.services { s.value.put_back(id.copy(), held) }
-            self.notices.push(Notice.NotReloaded(id.copy(), from, why))
+            if r.again {
+                self.plugins[i].guard.disable()
+                self.notices.push(Notice.NotStartedAgain(id.copy(), why))
+            } else {
+                self.notices.push(Notice.NotReloaded(id.copy(), from, why))
+            }
             // One that was stopped stays so, and has none of what the new version got from the host.
             if self.plugins[i].guard.disabled or was_stopped {
                 let claims = self.worldgen_claim_count()
@@ -13858,6 +14001,8 @@ impl PluginHost {
         self.brew_policy_epoch += 1
         if self.bindings.auth_owner == some(u32.wrap(i)) { self.auth_revision += 1 }
         fresh.enabled = true
+        fresh.starts_again = fresh.may_start_again(self.settings)
+        if r.again { fresh.started_again = some(unsafe { Instant.now() }) }
         let to = "{fresh.manifest.version}"
         let was_mob = old.mob_ai
         let was_combat = old.combat
@@ -13994,7 +14139,7 @@ impl PluginHost {
         if was_recipes or is_recipes { self.resolve_recipes() }
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         if r.bad_mining_radius { self.notices.push(Notice.BadMiningRadius(id.copy())) }
-        self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
+        self.notices.push(if r.again { Notice.StartedAgain(id.copy(), took) } else { Notice.Reloaded(id.copy(), from.copy(), to, runtime, took) })
         self.tell_unmarked(i)
         // A later plugin in the batch can change a recipe or the defaults of
         // the item it makes. Even global readers need the final stream.
@@ -14291,7 +14436,7 @@ impl PluginHost {
 
     // Says a live reload of `id` didn't happen, `from` running on, and why: false.
     fn not_reloaded(mut self, id: String, from: String, why: Problem) -> bool {
-        self.notices.push(Notice.NotReloaded(id.copy(), from.copy(), why.copy()))
+        self.notices.push(if self.starting_again { Notice.NotStartedAgain(id.copy(), why.copy()) } else { Notice.NotReloaded(id.copy(), from.copy(), why.copy()) })
         return false
     }
 }

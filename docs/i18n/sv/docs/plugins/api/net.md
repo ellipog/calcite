@@ -676,6 +676,25 @@ int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
 
 Resultat: `u64`. Paketets mål, packat som ett `frame`-anrops eget, eller 0 för inget.
 
+## connection_loads_pack
+
+Säger att en översatt klient börjar läsa in ett resurspaket, eller med `on` av att den svarar igen. Den är för alla resurspaket som Calcite inte erbjuder självt, oavsett om det här pluginet erbjuder dem eller ett annat gör det med `packet_send`. Ett spel till och med 1.12.2 står stilla medan det läser in ett resurspaket. Det läser ingenting och svarar inte på keep-alive, så en långsam dator skulle kopplas från för det. När den är på får klienten låta bli att svara så länge som `resource-pack-load-seconds` i `calcite.properties` anger, 120 sekunder om ägaren inte har ändrat det, räknat från anropet. Slå på den när klienten säger att den tar emot resurspaketet och igen när den säger att den har hämtat det. Det är då ett gammalt spel börjar läsa in det. Att slå på den igen gör ingenting när inget har lästs från klienten sedan förra gången. Slå av den så fort klienten svarar igen, annars behåller en som försvinner efter det sin plats tills tiden är slut. Det avslutar tiden för alla resurspaket som den läser in. När det är Calcite som erbjuder resurspaketet till ett spel till och med 1.12.2 läser det klientens svar självt. Returnerar `denied` i `PRIORITY_OBSERVE` eller om det här pluginet inte har tagit över anslutningen med `connection_translate`, `wrong_phase` utanför konfiguration och spel och i anrop för `closed`, `accepted` och inloggningsleverantörer, och `stale_handle` för en annan anslutning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 614 | 1.183 | net | `raw_packets` | `raw_packets` | protokollbunden |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Den aktuella anslutningen, övertagen av detta plugin. |
+| `on` | `bool` | Om klienten börjar läsa in ett resurspaket eller svarar igen. |
+
+Returnerar 0 vid framgång.
+
 ## channel_open
 
 Öppnar en kanal för egna datapaket i spel, när som helst, när anropet är över. Till skillnad från en från `channel_register` kan hur många plugins som helst ha den öppen. Klienterna får veta om den i `minecraft:register`, både de som är i spelet nu och de som ansluter senare, och det de skickar på den utlöser `client_payload`. En plugin som inaktiveras eller laddas om släpper sina kanaler. `conflict` för en kanal som en plugin registrerade vid inläsningen, `minecraft:register`, `minecraft:unregister` och Velocitys.

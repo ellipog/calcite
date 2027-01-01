@@ -376,6 +376,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`storage_loop_bench.calx`](../src/rig/storage_loop_bench.calx) | A datapack function interleaving 200 `data modify storage` and `scoreboard players add` commands with 0 to 500 storage entries |
 | [`ring_search_bench.calx`](../src/rig/ring_search_bench.calx) | Serial stronghold placement, including biome searches, for 1 to 4,095 positions |
 | [`map_marks_bench.calx`](../src/rig/map_marks_bench.calx) | Adding up to 2,000 visible plugin marks and checking 1,000 marks against 10, 100 and 500 loaded plugins |
+| [`packet_profile_bench.calx`](../src/rig/packet_profile_bench.calx) | Writing the packet section of a profile with 0, 1, 20 and 100 players |
 | [`map_fluid_bench.calx`](../src/rig/map_fluid_bench.calx) | 40 ticks of flowing water with 0 and 1,000 loaded maps in the world |
 | [`loot_chest_maps_bench.calx`](../src/rig/loot_chest_maps_bench.calx) | Opening a chest whose loot isn't made yet, with 0, 100 and 1,000 loaded maps |
 | [`selector_predicate_bench.calx`](../src/rig/selector_predicate_bench.calx) | `@e[predicate=...]` over 500 cows with 1 and 30 players on the server, beside `@e[type=cow]` without a predicate |
@@ -401,7 +402,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`loot_cache_bench.calx`](../src/rig/loot_cache_bench.calx) | 100 `/loot replace block` rolls of `chests/simple_dungeon` and `chests/end_city_treasure` |
 | [`gate_cost.calx`](../src/rig/gate_cost.calx) | What passing connections through the supervisor costs, for `crash-keep-players` |
 | [`item_level_bench.calx`](../src/rig/item_level_bench.calx), [`item_ticks_bench.calx`](../src/rig/item_ticks_bench.calx) | Item entities' collisions and ticks |
-| [`item_merge_bench.calx`](../src/rig/item_merge_bench.calx) | Server ticks with dropped items, including the ticks when they look for stacks to merge with |
+| [`item_merge_bench.calx`](../src/rig/item_merge_bench.calx) | Server ticks with dropped items, including merge checks for named items and items with distinct serial numbers in custom data |
 | [`mass_teleport_bench.calx`](../src/rig/mass_teleport_bench.calx) | Time to show a crowd in enchanted armour to each other after a teleport, with and without shared spawn packets |
 | [`registry_load_bench.calx`](../src/rig/registry_load_bench.calx) | Loading the registries |
 | [`entity_tick_bench.calx`](../src/rig/entity_tick_bench.calx) | Server ticks with one kind of entity, including orbs, displays and mobs with waypoints (1,000 by default) |

@@ -159,6 +159,7 @@ import world.goals.{nearest_player_in, nearest_avoided_in, PlayerOrder, player_c
 import world.inside.{BlockEffect, Collector, FIRE_IGNITE, LAVA_IGNITE, fluid_met, Gateways, Inside, Movement, Rain, SweptBox, swept_boxes, swept_into, Told as InsideTold, Touched, inside_check_cached}
 import world.goals.{TS_BABY, TS_BRIGHT, TS_CONTROLLED, TS_FOX_PANDA, TS_HARD, TS_HAS_HELMET, TS_HAS_HURT_BY, TS_HAS_TARGET, TS_HAS_TEMPT, TS_HEAL_CD, TS_HELD_KINETIC, TS_HOLDING_BOW, TS_H_COLLISION, TS_IN_FLUID, TS_IN_LOVE, TS_IS_BABY, TS_MOB_GRIEFING, TS_MONSTER_OWN_POS, TS_NAV_DONE, TS_NO_ACTION_100, TS_ON_FIRE, TS_ON_GROUND, TS_PEACEFUL, TS_PLAYER_RIDER, TS_RECENTLY_HURT, TS_SPIDER_PLAIN, TS_USING_ITEM, TRY_START_ALLOW, TRY_START_DRAWN, TRY_START_FALLBACK, towards_tries_within_arr, away_any_tries_arr, air_tries_arr, hover_tries_arr, away_tries_arr, default_tries_arr, land_tries_arr, towards_tries_arr}
 import world.goals.{nearest_player_in_with_obj, nearest_avoided_step}
+import world.goals.{TEMPT_GOAT_FOOD}
 import world.item_binding.{bound as is_bound}
 import world.leash.{ELASTIC_DISTANCE, GHAST_ELASTIC_DISTANCE, GHAST_SNAP_DISTANCE, Held, Holding, Leash, SNAP_DISTANCE, box_distance, center as box_middle, lead_stack, leash_data, leash_pull, quad_leash_pull}
 import world.fireball.{BREEZE_WIND_CHARGE, Homing, LARGE_FIREBALL, SHULKER_BULLET, SMALL_FIREBALL, WITHER_SKULL}
@@ -2866,9 +2867,8 @@ pub struct Mob {
     trap_let: bool = false
     // Its pose as they know it, -1 where they've not asked.
     known_pose: i32 = -1
-    // The same of the arrows stuck in it, and the crossbow it loads as it was.
+    // The same of the arrows stuck in it.
     known_arrows: i32 = -1
-    unloaded: Tag? = none
     pub leash_snapped: bool = false
     known_target: KnownTarget? = none
     /// A wither's friends, `#wither_friends`, by the kinds of mob in it and whether players are,
@@ -18069,7 +18069,7 @@ impl Mob {
                 // What it held for it is back where it isn't used up.
                 if (not may or amount == 0.0) and act.was != 0 {
                     if let still = self.living.equipment[ammo].copy() {
-                        self.living.equipment[ammo] = with_count(still.copy(), count_of(some(still)) + 1)
+                        self.living.equipment[ammo] = with_count(still.copy(), count_of(some(still)) + i32.wrap(act.was))
                     } else if let one = act.arms.copy() {
                         self.living.equipment[ammo] = some(one)
                     }
@@ -34819,13 +34819,8 @@ impl Mob {
         }
     }
 
-    // `tryLoadProjectiles` for a mob (CAL-200): its crossbow's `projectile_count` first,
-    // `crossbow_count`, `draw`'s `processProjectileCount`, none loaded and the crossbow left
-    // uncharged where it's 0, before any ammo's used (CAL-681); then what it'd shoot,
-    // `Monster.getProjectile`, an arrow or a firework rocket it holds, `ARROW_OR_FIREWORK`, its off
-    // hand's first, which one is drawn out of, `useAmmo` (CAL-489), else an arrow; one of it, then,
-    // for each more, a copy that's only seen, `INTANGIBLE_PROJECTILE`; its crossbow, in the hand it
-    // uses and its use, charged with them, `CHARGED_PROJECTILES`.
+    // `CrossbowItem.tryLoadProjectiles` for a mob (CAL-200). A zero projectile
+    // count skips the ammo effects and their random draws (CAL-681).
     fn load_crossbow<B: NavLevel>(mut self, lf: LivingFacts, blocks: B, sounds: List<EntitySound>) -> bool {
         let hand = self.used_hand_slot()
         let weapon = self.living.equipment[hand].copy() else return false
@@ -34833,42 +34828,46 @@ impl Mob {
         if count < 1 {
             return false
         }
-        self.unloaded = if self.asks_act { some(weapon.copy()) } else { none }
-        var item = stack_of(String("minecraft:arrow"))
+        // `Monster.getProjectile` prefers the off hand, then the main hand.
+        // Its fallback arrow costs the same but has no equipment slot.
         var from: usize? = none
         for k in [1usize, 0usize] {
             let name = held_name(self.living.equipment[k])
-            if from == none and (is_arrow_item(name.copy()) or name == "minecraft:firework_rocket") {
+            if is_arrow_item(name) or name == "minecraft:firework_rocket" {
                 from = some(k)
+                break
             }
+        }
+        let item = if let k = from { self.living.equipment[k].copy()! } else { stack_of(String("minecraft:arrow")) }
+        var missing = List<String>()
+        let cost = if let random = mut self.level_random {
+            blocks.ammo_use(weapon, item, mut random, mut missing)
+        } else { 1 }
+        for m in missing {
+            self.living.show(Shown.Missing(m.copy()), sounds.len())
+        }
+
+        // Check the whole charge at the mob's save depth before changing either hand.
+        let (drawn, used) = draw_projectiles(item, count, cost)
+        if let charged = charged_with(weapon, drawn) {
+            if let limit = self.equipment_limit {
+                if not charged.fits_depth(limit) { return false }
+            }
+            self.living.equipment[hand] = some(charged.copy())
+            self.living.use_item = some(charged)
         }
         if let k = from {
-            item = one_of(self.living.equipment[k].copy())
-        }
-        // Each as `ItemStackTemplate` writes it, its count of 1 left out.
-        var loaded = List<Tag>()
-        loaded.push(uncounted(item.copy()))
-        for _ in 1..count {
-            loaded.push(uncounted(with_component(item.copy(), "minecraft:intangible_projectile", Tag.Compound(JavaHashMap<String, Tag>()))))
-        }
-        let charged = with_component(weapon, "minecraft:charged_projectiles", Tag.List(loaded))
-        if let limit = self.equipment_limit {
-            if not charged.fits_depth(limit) {
-                return false
+            if used != 0 {
+                self.living.equipment[k] = with_count(item, held_count(item) - used)
             }
         }
-        if let k = from {
-            if let held = self.living.equipment[k].copy() {
-                self.living.equipment[k] = with_count(held.copy(), count_of(some(held)) - 1)
-            }
-        }
-        self.living.equipment[hand] = some(charged.copy())
-        self.living.use_item = some(charged)
+        if drawn.is_empty() { return false }
         if self.asks_act {
             let word = if hand == 0 { "mainhand" } else { "offhand" }
             let slots: List<i32> = [i32.wrap(hand), i32.wrap(from ?? 0)]
-            let had = self.unloaded.take()
-            self.act_waits(MobAct { act: "load_crossbow", word: String(word), amount: 1.0, data: had, was: if from == none { 0 } else { 1 }, spare: slots, arms: some(item) }, sounds.len())
+            // How much of what it holds it took, to give it back.
+            let taken = if from == none { 0i32 } else { used }
+            self.act_waits(MobAct { act: "load_crossbow", word: String(word), amount: 1.0, data: some(weapon), was: i64(taken), spare: slots, arms: with_count(item, taken) }, sounds.len())
         }
         return true
     }
@@ -43073,9 +43072,11 @@ impl Mob {
     // nothing so far.
     fn food_set(self) -> u64 {
         let s = self.species
-        if s == COW or s == MOOSHROOM or s == GOAT {
-            // A goat's `#goat_food`, wheat, as a cow's (CAL-207).
+        if s == COW or s == MOOSHROOM {
             return TEMPT_COW
+        }
+        if s == GOAT {
+            return TEMPT_GOAT_FOOD
         }
         if s == PIG {
             return TEMPT_PIG
@@ -49883,6 +49884,35 @@ impl Mob {
         return SavedMob { species: self.species, plugin: self.plugin.copy(), living: self.living.to_save(), rest: rest }
     }
 
+    fn saved_villager_data(self) -> Tag {
+        let (kind, profession, level) = self.living.data.villager(if self.species == VILLAGER { OWN + 1 } else { MONSTER_OWN + 5 })
+        var v = JavaHashMap<String, Tag>()
+        v.insert(String("type"), Tag.Str(builtin_name(25, kind)))
+        v.insert(String("profession"), Tag.Str(builtin_name(26, profession)))
+        v.insert(String("level"), Tag.Int(level))
+        return Tag.Compound(v)
+    }
+
+    /// Common saved fields for selectors and predicates. Unknown fields still need the full save.
+    pub fn saved_field(self, key: String) -> (bool, Tag?) {
+        return match key {
+            "IsBaby" if self.zombie_class() or self.species == ZOGLIN or self.species == PIGLIN => (true, some(flag_tag(self.baby()))),
+            "VillagerData" if self.species == VILLAGER or self.species == ZOMBIE_VILLAGER => (true, some(self.saved_villager_data())),
+            "Inventory" if self.species == VILLAGER => (true, some(Tag.List(self.stacks()))),
+            "PersistenceRequired" => (true, some(flag_tag(self.persistence_required))),
+            "CanPickUpLoot" => (true, some(flag_tag(self.picks_up_loot()))),
+            "NoAI" => (true, if self.no_ai() { some(flag_tag(true)) } else { none }),
+            "DeathTime" => (true, some(Tag.Short(i16.wrap(self.living.death_time)))),
+            "Age" if self.saves_age() or self.species == TADPOLE => (true, some(Tag.Int(self.age))),
+            "ForcedAge" if self.saves_age() => (true, some(Tag.Int(self.forced_age))),
+            _ => self.living.body.saved_field(key),
+        }
+    }
+
+    fn saves_age(self) -> bool {
+        return self.ageable and self.species != PARROT and self.species != ZOMBIE_NAUTILUS and self.species != CAMEL_HUSK and self.species != FROG
+    }
+
     // What `saved` says it saves after what every living entity does.
     fn save_kind(self, t: mut JavaHashMap<String, Tag>) {
         if self.species == MANNEQUIN {
@@ -49936,7 +49966,7 @@ impl Mob {
         if self.ageable {
             // A parrot's never a baby, `canBeABaby`, and saves no age (CAL-201), nor a zombie
             // nautilus's (CAL-316), nor a camel husk's nor a frog's (CAL-207).
-            if self.species != PARROT and self.species != ZOMBIE_NAUTILUS and self.species != CAMEL_HUSK and self.species != FROG {
+            if self.saves_age() {
                 t.insert(String("Age"), Tag.Int(self.age))
                 t.insert(String("ForcedAge"), Tag.Int(self.forced_age))
                 t.insert(String("AgeLocked"), flag_tag(self.living.data.flag(AGE_LOCKED)))
@@ -50015,12 +50045,7 @@ impl Mob {
                 // Its villager data by name, whether that's final, its offers and gossips, its
                 // cure's time, -1 where it isn't being cured, and who's curing it, and its
                 // experience.
-                let (kind, profession, level) = self.living.data.villager(MONSTER_OWN + 5)
-                var v = JavaHashMap<String, Tag>()
-                v.insert(String("type"), Tag.Str(builtin_name(25, kind)))
-                v.insert(String("profession"), Tag.Str(builtin_name(26, profession)))
-                v.insert(String("level"), Tag.Int(level))
-                t.insert(String("VillagerData"), Tag.Compound(v))
+                t.insert(String("VillagerData"), self.saved_villager_data())
                 t.insert(String("VillagerDataFinalized"), flag_tag(self.living.data.flag(MONSTER_OWN + 6)))
                 self.put_offers(mut t)
                 if let g = self.zombie_gossips {
@@ -50145,12 +50170,7 @@ impl Mob {
             // last restock, its gossip's last decay and its restocks today (CAL-160).
             self.put_offers(mut t)
             t.insert(String("Inventory"), Tag.List(self.stacks()))
-            let (kind, profession, level) = self.living.data.villager(OWN + 1)
-            var v = JavaHashMap<String, Tag>()
-            v.insert(String("type"), Tag.Str(builtin_name(25, kind)))
-            v.insert(String("profession"), Tag.Str(builtin_name(26, profession)))
-            v.insert(String("level"), Tag.Int(level))
-            t.insert(String("VillagerData"), Tag.Compound(v))
+            t.insert(String("VillagerData"), self.saved_villager_data())
             t.insert(String("VillagerDataFinalized"), flag_tag(self.living.data.flag(OWN + 2)))
             t.insert(String("FoodLevel"), Tag.Byte(i8.wrap(self.food_level)))
             t.insert(String("Gossips"), self.gossips.saved())
@@ -53628,6 +53648,39 @@ pub fn own_enchantment_level(stack: Tag?, name: str) -> i32 {
         return 0
     }
     return levels[name].number_int() ?? 0
+}
+
+/// `ProjectileWeaponItem.draw` for a positive projectile count. Returns the
+/// shots and the amount to subtract from the selected stack after validation.
+pub fn draw_projectiles(projectile: Tag, count: i32, cost: i32) -> (List<Tag>, i32) {
+    var drawn = List<Tag>()
+    // Only the first shot can cost ammo. An unaffordable first shot is
+    // skipped, but Multishot still draws its copies from the original stack.
+    // A negative split changes the held count too, but its result is empty.
+    let used = if cost <= held_count(projectile) { cost } else { 0 }
+    if let first = with_count(projectile, used) {
+        drawn.push(first)
+    }
+    let copies = if cost == 0 { count } else { count - 1 }
+    if copies > 0 {
+        let one = with_count(projectile, 1)!
+        let free = with_component(one, "minecraft:intangible_projectile", Tag.Compound(JavaHashMap<String, Tag>()))
+        for _ in 0..copies {
+            drawn.push(free.copy())
+        }
+    }
+    return (drawn, used)
+}
+
+/// `CrossbowItem.tryLoadProjectiles` only installs a nonempty charge. Its
+/// templates omit unit counts but retain what a multi-item split cost.
+pub fn charged_with(weapon: Tag, drawn: List<Tag>) -> Tag? {
+    if drawn.is_empty() { return none }
+    var loaded = List<Tag>()
+    for p in drawn {
+        loaded.push(uncounted(p))
+    }
+    return some(with_component(weapon, "minecraft:charged_projectiles", Tag.List(loaded)))
 }
 
 // What a crossbow's charged with, `CHARGED_PROJECTILES`, none where it's not (CAL-200).

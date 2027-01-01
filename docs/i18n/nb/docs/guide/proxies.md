@@ -34,6 +34,7 @@ Det samme gjelder nettsider fra plugins. Sett `plugin-web-url` til en adresse ne
 - Spilleren får adressen, UUID-en, navnet og skinnet som proxyen sender. Loggen viser den adressen.
 - Proxyen har allerede sjekket kontoen, så `online-mode` blir ignorert, og advarselen om den logges ikke.
 - `login-throttle` og `pending-connections-per-address` blir ignorert, siden alle spillere kommer fra adressen til proxyen.
+- Velocity kobler fra en spiller som ikke har sagt noe på 30 sekunder, uansett hva `resource-pack-load-seconds` er. Hvis spillere på 1.12.2 og eldre blir kastet ut mens de laster en ressurspakke, øker du også `read-timeout` i `velocity.toml`.
 
 En klient som kobler rett til serveren, forbi proxyen, får beskjeden `Denne serveren slipper bare inn spillere gjennom Velocity-proxyen sin`. Data som er signert med en annen hemmelighet, eller som ikke kan leses, blir avvist med en linje i loggen som sier hvilket av de to det var.
 

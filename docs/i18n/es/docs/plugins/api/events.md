@@ -2190,6 +2190,46 @@ El cliente de un jugador envió una acción de clic personalizada, de un evento 
 | `action` | `str` | no | El ID de la acción, como `shop:buy`. |
 | `payload` | `nbt` | no | Lo que venía con ella. Puede ser cualquier etiqueta NBT, no solo un compound. Opcional. |
 
+## player_trade
+
+Un jugador está a punto de completar un intercambio con un aldeano o un vendedor ambulante. Se dispara una vez por intercambio, antes de pagar nada, y solo si el intercambio llegaría a hacerse. Mayús+clic o Ctrl+Q hacen los intercambios de uno en uno. Cancelar uno detiene el clic, y los anteriores se mantienen. No se puede cambiar ningún campo. El intercambio también se descarta si un manejador cambia las ofertas del comerciante o el inventario, el cursor, la casilla seleccionada de la barra de acceso rápido, el menú, el mundo, el modo de juego o la posición del jugador. Matar al jugador o eliminar al comerciante no surte efecto hasta que termina todo el clic, así que cancela también.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `entity` | [`handle:entity`](README.md#handles) | no | El aldeano o el vendedor ambulante. |
+| `offer` | `i32` | no | La posición de la oferta en la lista del comerciante, empezando en cero. |
+| `cost` | `item` | no | Lo que este intercambio cobra del primer objeto que pide, con los descuentos. |
+| `second_cost` | `item` | no | Lo que cobra del segundo objeto, si pide uno. Opcional. |
+| `result` | `item` | no | Lo que da el intercambio. |
+| `batch` | `i32` | no | Número del intercambio en este clic, empezando en uno. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | no | La acción del clic. |
+| `button` | `i32` | no | El botón del ratón o la tecla de la barra de acceso rápido. |
+
+## player_station_take
+
+Un jugador está a punto de recoger el resultado de un cortapiedras, un telar o una mesa de cartografía. Se dispara una vez por recogida, antes de gastar nada, y solo si la recogida llegaría a hacerse. Mayús+clic, Ctrl+Q o el doble clic recogen los resultados de uno en uno. Cancelar una recogida detiene el clic, y las anteriores se mantienen. No se puede cambiar ningún campo. La recogida también se descarta si un manejador cambia lo seleccionado en el menú o el inventario, el cursor, la casilla seleccionada de la barra de acceso rápido, el menú, el mundo, el modo de juego o la posición del jugador. Matar al jugador o eliminar el bloque no surte efecto hasta que termina todo el clic, así que cancela también. Los menús de `inventory_open_virtual` no lo disparan.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `pos` | `block_pos` | no | El bloque, en el mundo del jugador. Se omite si el menú se abrió sin un bloque. Opcional. |
+| `station` | [`enum:Station`](types.md#station) | no | Qué bloque es. Las versiones posteriores pueden añadir más. |
+| `recipe` | `str` | no | El ID de la receta, solo en un cortapiedras. Opcional. |
+| `inputs` | `nbt` | no | Las pilas de entrada completas antes de esta recogida, por casilla. Un cortapiedras solo tiene `0`. Un telar tiene el estandarte en `0`, el tinte en `1` y el diseño, si lo hay, en `2`. Una mesa de cartografía tiene el mapa en `0` y lo que se le añade en `1`. Se omiten las casillas vacías. |
+| `result` | `item` | no | El resultado tal como lo muestra el menú. Un mapa ampliado o bloqueado recibe su nuevo ID después del evento. |
+| `batch` | `i32` | no | Número de la recogida en este clic, empezando en uno. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | no | La acción del clic. |
+| `button` | `i32` | no | El botón del ratón o la tecla de la barra de acceso rápido. |
+
 ## entity_change_block
 
 Una entidad está a punto de cambiar un bloque: un enderman coge o deja uno, un bloque que cae se asienta, una oveja pasta, un zombi rompe una puerta, una criatura o un jugador pisotea tierra de cultivo, un jugador come de una tarta, le pone una vela, llena un compostador, trabaja un bloque con una azada, una pala o un hacha, encera cobre, pone un ojo de ender en un marco, vierte agua sobre tierra, cepilla arena o grava sospechosa, recoge bayas luminosas, ilumina mena de redstone, derrite nieve polvo o inclina una foliogota grande, una flecha en llamas prende dinamita, una botella de agua arrojada apaga un fuego, un devastador o un wither rompe lo que le estorba, o una barca un nenúfar. Cancelar deja el bloque como está. Un bloque que cae y se rechaza desaparece y no suelta nada.
@@ -4064,7 +4104,7 @@ Un piglin está a punto de lanzar lo que da en un trueque. Al cancelar no da nad
 
 ## merchant_trade
 
-Un jugador está a punto de coger lo que da un intercambio en el menú de un comerciante. Con mayúsculas y clic se dispara una vez por cada intercambio. Cancelar deja el intercambio y lo que paga como están.
+Un jugador está a punto de coger lo que da un intercambio en el menú de un comerciante. Con mayúsculas y clic se dispara una vez por cada intercambio. Cancelar deja el intercambio y lo que paga como están. A diferencia de `player_trade`, también se dispara con un comerciante creado por un plugin, y un manejador puede cambiar el intercambio. Va primero.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

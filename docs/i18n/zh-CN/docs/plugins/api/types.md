@@ -615,6 +615,16 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `forced` | 3 | 服务器将所有人设为默认游戏模式。 |
 | `death` | 4 | 在极限模式世界中以旁观者身份重生。 |
 
+### Station
+
+`player_station_take` 中玩家取出产物的方块。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `stonecutter` | 0 | 切石机。 |
+| `loom` | 1 | 织布机。 |
+| `cartography_table` | 2 | 制图台。 |
+
 ### Adoption
 
 热重启如何接续玩家。

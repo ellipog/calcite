@@ -615,6 +615,16 @@ Hvorfor spillmodusen til en spiller skal endres.
 | `forced` | 3 | Serveren setter alle i standard spillmodus. |
 | `death` | 4 | Respawn som tilskuer i en hardcore-verden. |
 
+### Station
+
+En blokk som en spiller tar resultatet fra i `player_station_take`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `stonecutter` | 0 | En steinkutter. |
+| `loom` | 1 | En vevstol. |
+| `cartography_table` | 2 | Et kartbord. |
+
 ### Adoption
 
 Hvordan en spiller ble overført ved hot restart.

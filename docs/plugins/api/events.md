@@ -2190,6 +2190,46 @@ A player's client sent a custom click action, from a `custom` click event in a t
 | `action` | `str` | no | The action's ID, such as `shop:buy`. |
 | `payload` | `nbt` | no | What came with it. It can be any NBT tag, not only a compound. Optional. |
 
+## player_trade
+
+A player is about to take a trade from a villager or wandering trader. It fires once per trade, before anything is paid, and only if the trade would go through. A shift-click or Ctrl+Q makes one trade at a time. Cancelling one stops the click, and the trades before it stay. No field can be changed. The trade is also dropped if a handler changes the merchant's offers or the player's inventory, cursor, selected hotbar slot, menu, world, game mode or position. Killing the player or removing the merchant waits until the whole click is done, so cancel as well.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The villager or wandering trader. |
+| `offer` | `i32` | no | The offer's place in the merchant's list, starting at zero. |
+| `cost` | `item` | no | What this trade takes of the first item it asks for, with any discount. |
+| `second_cost` | `item` | no | What it takes of the second item, if it asks for one. Optional. |
+| `result` | `item` | no | What the trade gives. |
+| `batch` | `i32` | no | The trade's number in this click, starting at one. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
+| `button` | `i32` | no | The mouse button or hotbar key. |
+
+## player_station_take
+
+A player is about to take the result of a stonecutter, loom or cartography table. It fires once per take, before any input is used up, and only if the take would go through. A shift-click, Ctrl+Q or double-click takes one result at a time. Cancelling one stops the click, and the takes before it stay. No field can be changed. The take is also dropped if a handler changes what's selected in the menu or the player's inventory, cursor, selected hotbar slot, menu, world, game mode or position. Killing the player or removing the block waits until the whole click is done, so cancel as well. Menus from `inventory_open_virtual` don't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The block, in the player's world. Left out for a menu opened without one. Optional. |
+| `station` | [`enum:Station`](types.md#station) | no | Which block it is. Later versions may add more. |
+| `recipe` | `str` | no | The recipe's ID, only for a stonecutter. Optional. |
+| `inputs` | `nbt` | no | The whole input stacks before this take, keyed by slot. A stonecutter has only `0`. A loom has the banner in `0`, the dye in `1` and any pattern item in `2`. A cartography table has the map in `0` and what's added to it in `1`. Empty slots are omitted. |
+| `result` | `item` | no | The result as the menu shows it. A map that is scaled or locked gets its new ID after the event. |
+| `batch` | `i32` | no | The take's number in this click, starting at one. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
+| `button` | `i32` | no | The mouse button or hotbar key. |
+
 ## entity_change_block
 
 An entity is about to change a block: an enderman takes or leaves one, a falling block settles, a sheep grazes, a zombie breaks a door, a mob or a player tramples farmland, a player eats of a cake, puts a candle on one, fills a composter, hoes, strips or scrapes a block, waxes copper, puts an eye of ender in a frame, pours water on dirt, brushes suspicious sand or gravel, picks glow berries, lights up redstone ore, melts powder snow or tilts a big dripleaf, a burning arrow lights TNT, a thrown bottle of water puts a fire out, a ravager or a wither breaks what's in its way, or a boat a lily pad. Cancelling keeps the block. A falling block that's refused is gone and drops nothing.
@@ -4064,7 +4104,7 @@ A piglin is about to throw what it gives in a barter. Cancelling makes it give n
 
 ## merchant_trade
 
-A player is about to take what a trade gives in a merchant's menu. A shift-click fires it once for each time they trade. Cancelling leaves the trade and what they pay as they are.
+A player is about to take what a trade gives in a merchant's menu. A shift-click fires it once for each time they trade. Cancelling leaves the trade and what they pay as they are. Unlike `player_trade`, it also fires for a merchant a plugin made, and a handler can change the trade. It comes first.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

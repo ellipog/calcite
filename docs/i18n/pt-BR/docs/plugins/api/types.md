@@ -615,6 +615,16 @@ Por que o modo de jogo de um jogador vai mudar.
 | `forced` | 3 | O servidor coloca todos no modo de jogo padrão. |
 | `death` | 4 | O renascimento como espectador em um mundo hardcore. |
 
+### Station
+
+Um bloco do qual o jogador retira o resultado em `player_station_take`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `stonecutter` | 0 | Um cortador de pedras. |
+| `loom` | 1 | Um tear. |
+| `cartography_table` | 2 | Uma bancada de cartografia. |
+
 ### Adoption
 
 Como o jogador foi transferido durante uma reinicialização a quente.

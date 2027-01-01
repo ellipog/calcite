@@ -489,6 +489,9 @@ extern "C" {
 #define CALCITE_V1_GAME_MODE_CAUSE_PLUGIN 2u
 #define CALCITE_V1_GAME_MODE_CAUSE_FORCED 3u
 #define CALCITE_V1_GAME_MODE_CAUSE_DEATH 4u
+#define CALCITE_V1_STATION_STONECUTTER 0u
+#define CALCITE_V1_STATION_LOOM 1u
+#define CALCITE_V1_STATION_CARTOGRAPHY_TABLE 2u
 #define CALCITE_V1_ADOPTION_KEPT 0u
 #define CALCITE_V1_ADOPTION_RECONFIGURED 1u
 #define CALCITE_V1_ADOPTION_TRANSFERRED 2u
@@ -999,6 +1002,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_SIGN_CHANGE 127u
 #define CALCITE_V1_EVENT_PLAYER_BOOK_EDIT 128u
 #define CALCITE_V1_EVENT_PLAYER_CUSTOM_CLICK 129u
+#define CALCITE_V1_EVENT_PLAYER_TRADE 130u
+#define CALCITE_V1_EVENT_PLAYER_STATION_TAKE 131u
 #define CALCITE_V1_EVENT_ENTITY_CHANGE_BLOCK 501u
 #define CALCITE_V1_EVENT_ENTITY_SHOOT 502u
 #define CALCITE_V1_EVENT_PLAYER_TOGGLE 503u
@@ -3340,7 +3345,8 @@ typedef struct CalciteHostV1 {
     int32_t (*world_set_biome_remap)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
     int32_t (*world_clear_biome_remap)(void* host, uint64_t ctx, uint64_t world);
     int32_t (*frame_next)(void* host, uint64_t ctx, uint64_t* out);
-    void* reserved_614[887];
+    int32_t (*connection_loads_pack)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
+    void* reserved_615[886];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -6620,6 +6626,22 @@ CALCITE_V1_IMPORT("world_clear_biome_remap") int32_t calcite_v1_world_clear_biom
  * clientbound `frame` call. (ID 613)
  */
 CALCITE_V1_IMPORT("frame_next") int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+/* Says that a translated client begins to load a resource pack, or with `on` off that it answers
+ * again. It's for every pack that Calcite doesn't offer itself, whether this plugin offers it or
+ * another one with `packet_send`. A game up to 1.12.2 stands still while it loads a pack: it reads
+ * nothing and doesn't answer keep-alives, so a slow computer would be let go for it. Once on, the
+ * client may answer nothing for `resource-pack-load-seconds` from `calcite.properties`, 120 unless
+ * the owner changed it, counted from the call. Turn it on when the client says that it takes the
+ * pack, and again when it says that it has fetched it, which is when an old game begins to load
+ * it. Turning it on again does nothing where nothing was read from the client since the last time.
+ * Turn it off as soon as the client answers again, or one that's gone after that keeps its place
+ * until the time is over. That ends the time of every pack it loads. For a pack Calcite offers to
+ * a game up to 1.12.2, it reads the client's answers itself. Returns `denied` in
+ * `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`,
+ * `wrong_phase` outside configuration and play and on `closed`, `accepted` and auth-provider
+ * calls, and `stale_handle` for another connection. (ID 614)
+ */
+CALCITE_V1_IMPORT("connection_loads_pack") int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 1501)

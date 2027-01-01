@@ -34,6 +34,7 @@ Dasselbe gilt für Webseiten von Plugins. Setze `plugin-web-url` auf eine Adress
 - Calcite übernimmt die Adresse, die UUID, den Namen und den Skin, die der Proxy übermittelt. Im Log steht die übermittelte Adresse.
 - Da der Proxy das Konto bereits geprüft hat, ignoriert Calcite `online-mode` und gibt die zugehörige Warnung nicht aus.
 - Calcite ignoriert `login-throttle` und `pending-connections-per-address`, da alle Verbindungen von der Adresse des Proxys kommen.
+- Velocity trennt Spieler, von denen 30 Sekunden lang nichts kommt, egal was in `resource-pack-load-seconds` steht. Wenn Spieler mit 1.12.2 und älter beim Laden eines Ressourcenpakets hinausfliegen, erhöhe auch `read-timeout` in `velocity.toml`.
 
 Wer sich direkt mit dem Server verbindet und dabei den Proxy umgeht, erhält die Meldung `This server only lets players in through its Velocity proxy`. Wenn die Daten mit einem anderen Schlüssel signiert wurden oder nicht lesbar sind, lehnt Calcite die Verbindung ab und nennt den Grund im Log.
 

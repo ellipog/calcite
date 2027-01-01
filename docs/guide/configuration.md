@@ -93,6 +93,16 @@ An address can also have at most 32 connections open whose players haven't joine
 
 `127.0.0.1` and the addresses of private networks, Tailscale's `100.64.0.0/10` included, have no limit, since a proxy or tunnel you run may give every player one of those. With `velocity-forwarding` on, no address has one. If a proxy or tunnel elsewhere gives all players one public address, raise the limit.
 
+## Slow resource packs
+
+A game up to 1.12.2, let in by a plugin such as [Refract](older-versions.md#calcite), stands still while it loads a resource pack and answers nothing until it's done. On a slow computer that can take longer than the 15 to 30 seconds vanilla waits for an answer. So Calcite waits longer for a player on one of those versions who was offered a pack.
+
+| Setting | Default | What it sets |
+| --- | --- | --- |
+| `resource-pack-load-seconds` | `120` | How many seconds Minecraft 1.12.2 and older, where a plugin lets them in, may answer nothing while they load a resource pack, from 0 to 600. Everyone else has vanilla's time, and with `0` so have they |
+
+If their connection breaks meanwhile, the player can be seen as online for that long. Games from 1.13 on answer while they load, so they get no extra time.
+
 ## Late moves
 
 When the server or a player's connection hitches for a moment, several of the player's moves come at once. Vanilla then sends back whoever is fast, such as with a riptide trident or an elytra. Calcite takes those moves if they're no more than the player had time for, each no longer than a single move may be.
@@ -266,7 +276,7 @@ A plugin forced to WASM keeps its capabilities: under `require-trusted-plugins=t
 - `usize` and `isize` are 32 bits, not 64.
 - `plugin-heap-mb` caps the memory of each of its instances rather than what one call holds, and that memory lasts between calls and never shrinks. Its calls share one instance, and a terrain plugin has up to 16 more for its worldgen stages.
 - A call over its time budget is stopped where it is, about 1 ms past it (16 ms on Windows). A native call is stopped only when its fuel runs out, where it was built with fuel, and one that returns late counts as a fault.
-- After a panic, a trap or a call stopped over its budget, the plugin's next call runs in a new instance, so whatever it kept in its own memory is gone. What the server keeps for it, such as its data and its tasks, stays. A plugin that asks for `hold_tick` gets no new instance: its later calls fault until it's reloaded or disabled.
+- After a panic, a trap or a call stopped over its budget, the plugin's next call runs in a new instance, so whatever it kept in its own memory is gone. What the server keeps for it, such as its data and its tasks, stays. A plugin that asks for `hold_tick`, as those converted from Java do, is started again from the beginning as the tick ends and loses what it hadn't saved.
 
 A replay runs the plugins in `plugins/` with the current `calcite.properties`, whatever the recording ran. Replaying a recording with a different `wasm-plugins` matches only where both builds behave the same.
 

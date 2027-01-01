@@ -2190,6 +2190,46 @@ Der Client eines Spielers hat eine benutzerdefinierte Klickaktion gesendet, aus 
 | `action` | `str` | nein | Die ID der Aktion, etwa `shop:buy`. |
 | `payload` | `nbt` | nein | Was mitgesendet wurde. Es kann jedes NBT-Tag sein, nicht nur ein Compound. Optional. |
 
+## player_trade
+
+Ein Spieler schließt gleich einen Handel mit einem Dorfbewohner oder fahrenden Händler ab. Das Ereignis wird einmal pro Handel ausgelöst, bevor etwas bezahlt ist, und nur, wenn der Handel zustande käme. Umschalt-Klick und Strg+Q handeln einzeln nacheinander. Ein Abbruch beendet den Klick, die Handel davor bleiben bestehen. Kein Feld lässt sich ändern. Der Handel entfällt auch, wenn ein Handler die Angebote des Händlers oder Inventar, Mauszeiger, gewählten Schnellzugriffsslot, Menü, Welt, Spielmodus oder Position des Spielers ändert. Wird der Spieler getötet oder der Händler entfernt, geschieht das erst nach dem ganzen Klick. Brich das Ereignis dann ebenfalls ab.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Dorfbewohner oder fahrende Händler. |
+| `offer` | `i32` | nein | Die Stelle des Angebots in der Liste des Händlers, beginnend bei null. |
+| `cost` | `item` | nein | Was dieser Handel vom ersten verlangten Gegenstand nimmt, Rabatte eingerechnet. |
+| `second_cost` | `item` | nein | Was er vom zweiten Gegenstand nimmt, falls einer verlangt wird. Optional. |
+| `result` | `item` | nein | Was der Handel gibt. |
+| `batch` | `i32` | nein | Nummer des Handels bei diesem Klick, beginnend bei eins. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die Aktion des Klicks. |
+| `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
+
+## player_station_take
+
+Ein Spieler entnimmt gleich das Ergebnis einer Steinsäge, eines Webstuhls oder eines Kartentischs. Das Ereignis wird einmal pro Entnahme ausgelöst, bevor etwas verbraucht ist, und nur, wenn die Entnahme zustande käme. Umschalt-Klick, Strg+Q und Doppelklick entnehmen die Ergebnisse einzeln nacheinander. Ein Abbruch beendet den Klick, die Entnahmen davor bleiben bestehen. Kein Feld lässt sich ändern. Die Entnahme entfällt auch, wenn ein Handler die Auswahl im Menü oder Inventar, Mauszeiger, gewählten Schnellzugriffsslot, Menü, Welt, Spielmodus oder Position des Spielers ändert. Wird der Spieler getötet oder der Block entfernt, geschieht das erst nach dem ganzen Klick. Brich das Ereignis dann ebenfalls ab. Menüs aus `inventory_open_virtual` lösen es nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Block in der Welt des Spielers. Entfällt bei einem Menü, das ohne Block geöffnet wurde. Optional. |
+| `station` | [`enum:Station`](types.md#station) | nein | Welcher Block es ist. Spätere Versionen können weitere hinzufügen. |
+| `recipe` | `str` | nein | Die ID des Rezepts, nur bei einer Steinsäge. Optional. |
+| `inputs` | `nbt` | nein | Die ganzen Eingabestapel vor dieser Entnahme, mit dem Slot als Schlüssel. Eine Steinsäge hat nur `0`. Ein Webstuhl hat das Banner in `0`, den Farbstoff in `1` und eine etwaige Bannervorlage in `2`. Ein Kartentisch hat die Karte in `0` und das Hinzugefügte in `1`. Leere Slots entfallen. |
+| `result` | `item` | nein | Das Ergebnis, wie das Menü es zeigt. Eine vergrößerte oder gesperrte Karte bekommt ihre neue ID erst nach dem Ereignis. |
+| `batch` | `i32` | nein | Nummer der Entnahme bei diesem Klick, beginnend bei eins. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die Aktion des Klicks. |
+| `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
+
 ## entity_change_block
 
 Eine Entität ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, ein fallender Block landet, ein Schaf grast, ein Zombie bricht eine Tür auf, ein Mob oder ein Spieler zertrampelt Ackerboden, ein Spieler isst von einem Kuchen, steckt eine Kerze darauf, füllt einen Komposter, bearbeitet einen Block mit Hacke, Schaufel oder Axt, wachst Kupfer, setzt ein Enderauge in einen Rahmen, gießt Wasser auf Erde, bürstet seltsamen Sand oder Kies, pflückt Leuchtbeeren, bringt Redstone-Erz zum Leuchten, schmilzt Pulverschnee oder neigt ein großes Tropfblatt, ein brennender Pfeil zündet TNT, eine geworfene Wasserflasche löscht ein Feuer, ein Verwüster oder Wither zerstört, was im Weg ist, oder ein Boot ein Seerosenblatt. Bei einem Abbruch bleibt der Block. Ein abgelehnter fallender Block verschwindet und lässt nichts fallen.
@@ -4064,7 +4104,7 @@ Ein Piglin wirft gleich, was er beim Tauschhandel gibt. Bei einem Abbruch gibt e
 
 ## merchant_trade
 
-Ein Spieler nimmt gleich das Ergebnis eines Handels aus dem Händlermenü. Ein Klick mit Umschalttaste löst es für jeden Handel einmal aus. Bei einem Abbruch bleiben Handel und Bezahlung unverändert.
+Ein Spieler nimmt gleich das Ergebnis eines Handels aus dem Händlermenü. Ein Klick mit Umschalttaste löst es für jeden Handel einmal aus. Bei einem Abbruch bleiben Handel und Bezahlung unverändert. Anders als `player_trade` wird es auch bei einem Händler ausgelöst, den ein Plugin erstellt hat, und ein Handler kann den Handel ändern. Es kommt zuerst.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
