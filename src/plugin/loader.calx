@@ -2352,13 +2352,38 @@ fn permission_input(player: u64, node: String) -> List<u8> {
     return input
 }
 
+// The time now, the thread's CPU time, and what plugins have waited for so far with none of it:
+// their files, and chunks being read or made.
+fn held_stamp_of(clock: CallClock, folder_clock: u64) -> (u64, u64, u64) {
+    return (clock.begins_ns(), clock.cpu_now(), clock_ns(folder_clock).saturating_sub(clock_ns(fault_cpu_clock(folder_clock))))
+}
+
+// How long a call that began at `start` took, and how much of that it held the server's thread
+// up: its CPU time and what it waited for. Time the thread had no processor on a busy machine
+// isn't the plugin's doing (CAL-1967). On a set clock both are the call's own time, `ns`.
+fn held_since_of(clock: CallClock, folder_clock: u64, start: (u64, u64, u64), ns: u64) -> (u64, u64) {
+    if folder_clock == 0 { return (ns, ns) }
+    let wall = clock.took(start.0)
+    let (_, cpu, waited) = held_stamp_of(clock, folder_clock)
+    return (wall, (cpu.saturating_sub(start.1) + waited.saturating_sub(start.2)).min(wall))
+}
+
 struct ProviderFrame {
     plugins: PluginSlots
     bindings: Bindings
     worlds: List<(u64, String)>
     faults: List<Fault> = []
-    // The service frame, if any, shares availability and log bookkeeping.
+    // The service frame, if any, shares availability, held_tick and log bookkeeping.
     lender: u64 = 0
+    // Where the thread's stack was as the enclosing call started (CAL-2956).
+    stack_at: u64 = 0
+    call_clock: CallClock
+    held_ns: u64 = 0
+    hold_start_ns: u64 = 0
+    // (owner, handler, wall, ns, excluded_by_clock): `excluded_by_clock` is true for layers whose
+    // time `Router.run_lent` writes into `service_clock`, so `folder_clock == 0` does not subtract
+    // them from `out.nanos` twice (CAL-2956).
+    held: List<(usize, String, u64, u64, bool)> = []
     owner: usize
 }
 
@@ -2370,6 +2395,8 @@ impl PermissionProvider for Voter {
     fn answer(mut self, player: u64, uuid: Uuid, node: String) -> Answer {
         let cell: [u64; 1] = [self.at]
         var frame = unsafe { cell.as_ptr().cast<*ProviderFrame>().read().to_box() }
+        var here: u64 = 0
+        let deep = frame.value.stack_at != 0 and frame.value.stack_at.saturating_sub(unsafe { u64(addr_of(mut here).addr()) }) > NESTED_STACK
         let lender: [u64; 1] = [frame.value.lender]
         if lender[0] != 0 {
             var services = unsafe { lender.as_ptr().cast<*ServiceFrame>().read().to_box() }
@@ -2378,8 +2405,16 @@ impl PermissionProvider for Voter {
                 unsafe { _ = frame.into_ptr() }
                 return Answer.Default
             }
+            if deep {
+                unsafe { _ = services.into_ptr() }
+                unsafe { _ = frame.into_ptr() }
+                return Answer.Denied
+            }
             services.value.mark_called(frame.value.owner)
             unsafe { _ = services.into_ptr() }
+        } else if deep {
+            unsafe { _ = frame.into_ptr() }
+            return Answer.Denied
         }
         var p = unsafe { frame.value.plugins.at(frame.value.owner) }
         let vote = frame.value.vote(mut p.value, player, uuid, node)
@@ -2390,11 +2425,34 @@ impl PermissionProvider for Voter {
 }
 
 impl ProviderFrame {
+    fn held_now(self) -> u64 {
+        if self.lender == 0 { return self.held_ns }
+        let lender: [u64; 1] = [self.lender]
+        let services = unsafe { lender.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        let ns = services.value.held_ns
+        unsafe { _ = services.into_ptr() }
+        return ns
+    }
+
+    fn record_held(mut self, owner: usize, handler: own String, wall: u64, ns: u64) {
+        if self.lender == 0 {
+            self.held_ns += wall
+            self.held.push((owner, handler, wall, ns, false))
+            return
+        }
+        let lender: [u64; 1] = [self.lender]
+        var services = unsafe { lender.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        services.value.held_ns += wall
+        services.value.held.push((owner, handler, wall, ns, false))
+        unsafe { _ = services.into_ptr() }
+    }
+
     fn vote(mut self, p: mut Plugin, player: u64, uuid: Uuid, node: String) -> Answer {
         // Whether it has time left to be asked, and what the clock decides of the call, are
         // recorded, and a replay forces them (CAL-1737). A provider that can't answer has said
         // nothing, which isn't no opinion: the default could let in a player it denies.
-        if p.guard.disabled or not gate(self.bindings.clocks, p.guard.tick_below_percent(90)) { return Answer.Denied }
+        let waiting = p.guard.waits or (p.guard.budgets.holds and self.held_now() >= self.hold_start_ns)
+        if p.guard.disabled or not gate(self.bindings.clocks, not waiting and p.guard.tick_below_percent(90)) { return Answer.Denied }
         var b = self.bindings.copy()
         b.unrouted = true
         var subject = PermissionSubject { player: player, mode: 0, uuid: PluginUuid { most: u64.wrap(uuid.most), least: u64.wrap(uuid.least) }, location: Location {}, dimension: String() }
@@ -2436,8 +2494,16 @@ impl ProviderFrame {
         var runtimes = List<dyn Runtime>()
         let taped = call_begin(b.clocks, mut p.guard)
         let cutoff = if joining { p.guard.swap_tick_cutoff(0) } else { 0u64 }
+        let since = if p.guard.budgets.holds { some(held_stamp_of(self.call_clock, b.folder_clock)) } else { none }
         let out = invoke(mut p, mut runtimes, b, "permissions.check", SLOT_PERMISSIONS, Entry.Call, SCOPE_REGION, false, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input)
         if joining { _ = p.guard.swap_tick_cutoff(cutoff) }
+        if let start = since {
+            if out.ran {
+                let (wall, held) = held_since_of(self.call_clock, b.folder_clock, start, out.nanos)
+                let owner = self.owner
+                self.record_held(owner, String("permissions.check"), wall, held)
+            }
+        }
         call_end(b.clocks, taped, p.guard)
         var resumed = unsafe { services_at(b.services) }
         let success = out.fault == none and out.status != none and out.code() >= 0
@@ -2553,6 +2619,10 @@ struct ServiceFrame {
     // The plugins whose calls this invocation is made in the middle of, `PluginHost.living_all`
     // (CAL-2676).
     within: List<usize> = []
+    // Time held by `hold_tick` votes and layers in this tick so far, and those recorded here (CAL-2956).
+    held_ns: u64 = 0
+    hold_start_ns: u64 = 0
+    held: List<(usize, String, u64, u64, bool)> = []
 }
 
 impl ServiceFrame {
@@ -3086,7 +3156,8 @@ impl Router {
         }
         let reserve_fuel = SERVICE_RESERVE_MS * FUEL_PER_MS
         var lent = unsafe { frame.value.plugins.at(k) }
-        let budget_ns = lent.value.guard.left_ns(lending.budget)
+        let held_waits = layer and lent.value.guard.budgets.holds and frame.value.held_ns >= frame.value.hold_start_ns
+        let budget_ns = if held_waits { 0u64 } else { lent.value.guard.left_ns(lending.budget) }
         let room_ns = if begun_at >= deadline or deadline - begun_at <= reserve_ns { 0u64 } else { deadline - begun_at - reserve_ns }
         let cap_ns = if budget_ns < room_ns { budget_ns } else { room_ns }
         let own_fuel = i64.wrap(cap_ns / 1000) * (FUEL_PER_MS / 1000)
@@ -3172,6 +3243,8 @@ impl Router {
         b.menu_serial = 0
         if layer { b.mob = lending.mob.copy() }
         if layer { frame.value.act_failed = false }
+        let holds = layer and lent.value.guard.budgets.holds
+        let held_before = frame.value.held.len()
         // Release the frame before the call runs: its own calls take it again.
         unsafe { _ = frame.into_ptr() }
         let clock = b.service_clock
@@ -3183,6 +3256,10 @@ impl Router {
         var exhausted = false
         var fault: Fault? = none
         var ran: Outcome? = none
+        var held_start: (u64, u64, u64)? = none
+        var layer_ran = false
+        var layer_nanos: u64 = 0
+        var clock_excluded = false
         var journal: List<u8>? = if lending.act_service { some([]) } else { none }
         if let token = begun {
             b.plugin = u32.wrap(k)
@@ -3231,11 +3308,14 @@ impl Router {
                 }
                 lent.value.guard.query = true
             }
+            if holds { held_start = some(held_stamp_of(timer, b.folder_clock)) }
             let out = if ready {
                 invoke_backend(mut lent.value, mut runtimes, b, lending.handler, Entry.Call, scope, false, lending.budget, lending.kind, lending.subject, given, layer, replay_cap: replay_cap)
             } else {
                 Outcome { status: none, fault: none, micros: 0 }
             }
+            layer_ran = out.ran
+            layer_nanos = out.nanos
             if caller_fuel >= 0 { unsafe { cx_fuel_set(caller_fuel) } }
             let ran_ns = timer.took(called.wall)
             let nested_ns = clock_ns(b.nest)
@@ -3349,11 +3429,35 @@ impl Router {
             }
             resumed.value.end_service(token, mark, kept, if lending.undo and out.ran { some(lending.subject) } else { none })
             unsafe { _ = resumed.into_ptr() }
+            clock_excluded = layer or failed != none
             fault = failed
             if kept { ran = some(out) }
         }
         unsafe { _ = lent.into_ptr() }
         var back = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        var own_held: (u64, u64)? = none
+        if let start = held_start {
+            if layer_ran {
+                let (wall, held) = held_since_of(timer, b.folder_clock, start, layer_nanos)
+                var inner_wall: u64 = 0
+                var inner_ns: u64 = 0
+                for idx in held_before..back.value.held.len() {
+                    if b.folder_clock == 0 and back.value.held[idx].4 { continue }
+                    inner_wall += back.value.held[idx].2
+                    inner_ns += back.value.held[idx].3
+                }
+                own_held = some((wall.saturating_sub(inner_wall), held.saturating_sub(inner_ns)))
+            }
+        }
+        if clock_excluded {
+            for idx in held_before..back.value.held.len() {
+                back.value.held[idx].4 = true
+            }
+        }
+        if let (own_wall, self_ns) = own_held {
+            back.value.held_ns += own_wall
+            back.value.held.push((k, lending.handler.copy(), own_wall, self_ns, true))
+        }
         back.value.depth -= 1
         back.value.deadline_ns = deadline
         back.value.room_ns = room
@@ -7458,7 +7562,8 @@ impl PluginHost {
             self.living_lent = false
         }
         if scope == SCOPE_LIVE { self.living = some(i) }
-        var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
+        var nested_held = List<(usize, String, u64, u64, bool)>()
+        var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input, mut nested_held)
         if scope == SCOPE_LIVE { self.bindings.service_clock = previous_clock }
         self.calling = false
         if scope == SCOPE_LIVE { self.living = none }
@@ -7473,9 +7578,18 @@ impl PluginHost {
         self.bindings.restoring = none
         self.bindings.resolving = none
         self.bindings.travelling = none
+        var nested_wall: u64 = 0
+        var nested_ns: u64 = 0
+        for (owner, what, wall, ns, excluded) in nested_held {
+            if self.bindings.folder_clock != 0 or not excluded {
+                nested_wall += wall
+                nested_ns += ns
+            }
+            self.note_held(owner, what, wall, ns)
+        }
         if let start = since {
             let (wall, held) = self.held_since(start, out.nanos)
-            self.note_held(i, handler, wall, held)
+            self.note_held(i, handler, wall.saturating_sub(nested_wall), held.saturating_sub(nested_ns))
         }
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or kind == CALL_KIND_LIVE or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
@@ -8383,7 +8497,7 @@ impl PluginHost {
         return taken
     }
 
-    fn invoke_call(mut self, i: usize, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
+    fn invoke_call(mut self, i: usize, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, nested_held: mut List<(usize, String, u64, u64, bool)>) -> Outcome {
         // A management RPC method's negative status is its error answer, as a service's failure
         // is, not a fault, so clients sending bad requests can't get its plugin disabled (CAL-2090).
         let faults = kind != CALL_KIND_RPC
@@ -8397,7 +8511,7 @@ impl PluginHost {
             if let Backend.Foreign(_, _) = self.plugins[usize(winner!)].backend { voting = false }
         }
         if not self.bindings.unrouted and (self.routes_services(i, scope) or self.layered()) {
-            return self.invoke_routed(i, if voting { winner } else { none }, handler, slot, scope, budget, kind, subject, input, faults)
+            return self.invoke_routed(i, if voting { winner } else { none }, handler, slot, scope, budget, kind, subject, input, faults, mut nested_held)
         }
         if not voting {
             if scope == SCOPE_LIVE and not self.bindings.lent and self.plugins[i].keeps_live(scope, kind) {
@@ -8433,10 +8547,13 @@ impl PluginHost {
             bindings.online = bindings.net_players.copy()
             bindings.everyone = none
         }
-        var frame = ProviderFrame { plugins: PluginSlots.of(mut self.plugins), owner: owner, bindings: bindings, worlds: self.dimensions.copy() }
-        self.bindings.voter = some(Voter { at: unsafe { u64(addr_of(mut frame).addr()) } })
+        var frame = ProviderFrame { plugins: PluginSlots.of(mut self.plugins), owner: owner, bindings: bindings, worlds: self.dimensions.copy(), call_clock: self.call_clock, held_ns: self.held_ns, hold_start_ns: self.settings.hold_start_ns }
+        let frame_at = unsafe { u64(addr_of(mut frame).addr()) }
+        frame.stack_at = frame_at
+        self.bindings.voter = some(Voter { at: frame_at })
         let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
         self.bindings.voter = none
+        nested_held.extend(frame.held)
         drain_logs_into(mut self.notices, mut self.plugins[owner])
         for f in frame.faults {
             if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
@@ -9050,8 +9167,9 @@ impl PluginHost {
     /// Leave half the tick for on-demand checks and other handlers when polling client trees.
     pub fn permission_budget(self, polling: bool) -> bool {
         let owner = self.bindings.permissions else return false
+        let i = usize(owner)
         // Recorded, and a replay forces it (CAL-1737).
-        return gate(self.bindings.clocks, self.plugins[usize(owner)].guard.tick_below_percent(if polling { 50 } else { 90 }))
+        return gate(self.bindings.clocks, not self.plugins[i].guard.waits and self.plugins[i].guard.tick_below_percent(if polling { 50 } else { 90 }))
     }
 
     pub fn registered_commands(self) -> CommandRegistry? {
@@ -9386,18 +9504,14 @@ impl PluginHost {
     // The time now, the thread's CPU time, and what plugins have waited for so far with none of it:
     // their files, and chunks being read or made.
     fn held_stamp(self) -> (u64, u64, u64) {
-        let waits = self.bindings.folder_clock
-        return (self.call_clock.begins_ns(), self.call_clock.cpu_now(), clock_ns(waits).saturating_sub(clock_ns(fault_cpu_clock(waits))))
+        return held_stamp_of(self.call_clock, self.bindings.folder_clock)
     }
 
     // How long a call that began at `start` took, and how much of that it held the server's thread
     // up: its CPU time and what it waited for. Time the thread had no processor on a busy machine
     // isn't the plugin's doing (CAL-1967). On a set clock both are the call's own time, `ns`.
     fn held_since(self, start: (u64, u64, u64), ns: u64) -> (u64, u64) {
-        if self.bindings.folder_clock == 0 { return (ns, ns) }
-        let wall = self.call_clock.took(start.0)
-        let (_, cpu, waited) = self.held_stamp()
-        return (wall, (cpu.saturating_sub(start.1) + waited.saturating_sub(start.2)).min(wall))
+        return held_since_of(self.call_clock, self.bindings.folder_clock, start, ns)
     }
 
     // Notes that a call of `handler` in plugin `i`, which may hold the tick up, took `wall`, its
@@ -10121,7 +10235,7 @@ impl PluginHost {
     // Runs plugin `i`'s call with the other plugins lent to a service frame (CAL-1760), the
     // permission provider `voter` among them, voting from there. Its services' faults are
     // settled once the call has ended with the services.
-    fn invoke_routed(mut self, i: usize, voter: u32?, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
+    fn invoke_routed(mut self, i: usize, voter: u32?, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool, nested_held: mut List<(usize, String, u64, u64, bool)>) -> Outcome {
         let plugins = PluginSlots.of(mut self.plugins)
         // The time of service calls that faulted, kept out of each caller's own, then that of every
         // service call, kept out of a calling service's own, then a WebAssembly caller's fuel left
@@ -10132,7 +10246,7 @@ impl PluginHost {
         let left = self.plugins[i].guard.left_ns(budget)
         var active = [0usize; 1 + usize(MAX_SERVICE_DEPTH)]
         active[0] = i
-        var frame = ServiceFrame { plugins: plugins, active: active, bindings_at: unsafe { u64(addr_of(mut self.bindings).addr()) }, service_clock: self.bindings.service_clock, call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: self.plugins[i].guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy(), within: if self.aside.is_empty() { [] } else { self.living_all() } }
+        var frame = ServiceFrame { plugins: plugins, active: active, bindings_at: unsafe { u64(addr_of(mut self.bindings).addr()) }, service_clock: self.bindings.service_clock, call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: self.plugins[i].guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy(), within: if self.aside.is_empty() { [] } else { self.living_all() }, held_ns: self.held_ns, hold_start_ns: self.settings.hold_start_ns }
         let lent_at = unsafe { u64(addr_of(mut frame).addr()) }
         frame.stack_at = lent_at
         if scope == SCOPE_LIVE { self.living_frame = lent_at }
@@ -10143,7 +10257,7 @@ impl PluginHost {
                 bindings.online = bindings.net_players.copy()
                 bindings.everyone = none
             }
-            let votes = ProviderFrame { plugins: plugins, bindings: bindings, worlds: self.dimensions.copy(), lender: lent_at, owner: usize(owner) }
+            let votes = ProviderFrame { plugins: plugins, bindings: bindings, worlds: self.dimensions.copy(), lender: lent_at, stack_at: lent_at, call_clock: self.call_clock, held_ns: self.held_ns, hold_start_ns: self.settings.hold_start_ns, owner: usize(owner) }
             provider = some(unsafe {
                 let ptr = Box(votes).into_ptr()
                 self.bindings.voter = some(Voter { at: u64(ptr.addr()) })
@@ -10162,6 +10276,7 @@ impl PluginHost {
         self.bindings.router = none
         self.bindings.voter = none
         self.bindings.service_clock = 0
+        nested_held.extend(frame.held)
         frame.called.sort()
         for called in frame.called {
             drain_logs_into(mut self.notices, mut self.plugins[called])
@@ -13141,4 +13256,70 @@ fn only_later_reloads_can_replace_dependency_requirements() {
     host.services = none
     assert(host.swapped_later(batch, "mail", 1) != none)
     assert(host.swapped_later(batch, "mail", 2) == none)
+}
+
+@test
+fn permission_vote_checks_nested_stack() {
+    let rx = Receiver<u64>()
+    var host = mail_host("vote-stack", rx.sender())
+    let uuid = Uuid { most: 0, least: 1 }
+    var here: u64 = 0
+    let deep_stack = unsafe { u64(addr_of(mut here).addr()) } + NESTED_STACK + 4096
+    var standalone = ProviderFrame {
+        plugins: PluginSlots.of(mut host.plugins),
+        bindings: host.bindings.copy(),
+        worlds: [],
+        stack_at: deep_stack,
+        call_clock: host.call_clock,
+        owner: 0,
+    }
+    var voter = Voter { at: unsafe { u64(addr_of(mut standalone).addr()) } }
+    assert(voter.answer(1, uuid, String("demo.node")) == Answer.Denied, "standalone vote fails closed past NESTED_STACK")
+
+    var active = [0usize; 1 + usize(MAX_SERVICE_DEPTH)]
+    active[0] = 1
+    var services = ServiceFrame {
+        plugins: PluginSlots.of(mut host.plugins),
+        active: active,
+        bindings_at: unsafe { u64(addr_of(mut host.bindings).addr()) },
+        service_clock: 0,
+        call_clock: host.call_clock,
+        began: host.call_clock.stamp(),
+        deadline_ns: 10000000,
+        room_ns: 10000000,
+        subs: host.plugin_subs.copy(),
+    }
+    var routed = ProviderFrame {
+        plugins: PluginSlots.of(mut host.plugins),
+        bindings: host.bindings.copy(),
+        worlds: [],
+        lender: unsafe { u64(addr_of(mut services).addr()) },
+        stack_at: deep_stack,
+        call_clock: host.call_clock,
+        owner: 0,
+    }
+    var routed_voter = Voter { at: unsafe { u64(addr_of(mut routed).addr()) } }
+    assert(routed_voter.answer(1, uuid, String("demo.node")) == Answer.Denied, "routed vote fails closed past NESTED_STACK")
+    assert(services.called.is_empty(), "refused vote must not mark provider as called")
+
+    services.active[0] = 0
+    assert(routed_voter.answer(1, uuid, String("demo.node")) == Answer.Default, "re-entrant provider stays Answer.Default even when stack is deep")
+    assert(services.called.is_empty())
+}
+
+@test
+fn hold_tick_waits_stops_left_ns_and_permission_budget() {
+    let rx = Receiver<u64>()
+    var host = mail_host("vote-waits", rx.sender())
+    host.bindings.permissions = some(0)
+    assert(host.plugins[0].guard.left_ns(Budget.Tick) > 0)
+    assert(host.permission_budget(false) and host.permission_budget(true))
+    host.plugins[0].guard.waits = true
+    assert(host.plugins[0].guard.left_ns(Budget.Tick) == 0, "waits must zero left_ns on Budget.Tick")
+    assert(host.plugins[0].guard.left_ns(Budget.Outbound) == 0, "waits must zero left_ns on Budget.Outbound")
+    assert(host.plugins[0].guard.left_ns(Budget.Service) > 0, "waits must leave Budget.Service alone")
+    assert(not host.permission_budget(false) and not host.permission_budget(true), "waits must stop permission_budget")
+    host.plugins[0].guard.waits = false
+    assert(host.plugins[0].guard.left_ns(Budget.Tick) > 0)
+    assert(host.permission_budget(false) and host.permission_budget(true))
 }
