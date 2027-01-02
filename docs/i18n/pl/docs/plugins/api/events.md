@@ -2225,3 +2225,17 @@ Po zakończeniu konfiguracji, tuż przed dołączeniem gracza. Cel jest ustalony
 | `world` | [`handle:world`](README.md#handles) | nie | Wczytany świat docelowy. |
 | `at` | `vec3` | nie | Pozycja docelowa. |
 | `reason` | `text` | tak | Wiadomość przy anulowaniu. |
+
+## player_advancement_criterion
+
+Przed zaliczeniem nowego kryterium poza wywołaniem na żywo. Anulowanie zachowuje dotychczasowe postępy.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `advancement` | `str` | nie | Identyfikator postępu. |
+| `criterion` | `str` | nie | Nazwa kryterium. |

@@ -2225,3 +2225,17 @@ Direkt nach der Konfiguration, vor dem Beitritt. Das Ziel steht fest. Abbrechen 
 | `world` | [`handle:world`](README.md#handles) | nein | Geladene Zielwelt. |
 | `at` | `vec3` | nein | Zielposition. |
 | `reason` | `text` | ja | Nachricht beim Abbruch. |
+
+## player_advancement_criterion
+
+Vor dem Gewähren eines neuen Kriteriums außerhalb eines Live-Aufrufs. Abbrechen lässt den Fortschritt unverändert.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Spieler. |
+| `advancement` | `str` | nein | ID des Fortschritts. |
+| `criterion` | `str` | nein | Name des Kriteriums. |

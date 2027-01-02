@@ -2225,3 +2225,17 @@ Tras configurar el cliente, justo antes de entrar. El destino es fijo. Cancela p
 | `world` | [`handle:world`](README.md#handles) | no | Mundo de destino cargado. |
 | `at` | `vec3` | no | Posición de destino. |
 | `reason` | `text` | sí | Mensaje al cancelar. |
+
+## player_advancement_criterion
+
+Antes de conceder un criterio nuevo fuera de una llamada en vivo. Cancelar mantiene el progreso.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | Jugador. |
+| `advancement` | `str` | no | ID del avance. |
+| `criterion` | `str` | no | Nombre del criterio. |

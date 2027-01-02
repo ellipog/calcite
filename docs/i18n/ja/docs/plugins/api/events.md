@@ -2225,3 +2225,17 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `world` | [`handle:world`](README.md#handles) | いいえ | 読み込み済みの移動先ワールド。 |
 | `at` | `vec3` | いいえ | 移動先の座標。 |
 | `reason` | `text` | はい | キャンセル時の切断メッセージ。 |
+
+## player_advancement_criterion
+
+ライブ呼び出し以外で新しい条件を達成する直前。キャンセルすると進捗は変わりません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `advancement` | `str` | いいえ | 進捗 ID。 |
+| `criterion` | `str` | いいえ | 条件名。 |

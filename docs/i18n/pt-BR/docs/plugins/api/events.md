@@ -2225,3 +2225,17 @@ Após a configuração, logo antes da entrada. O destino é fixo. Cancele para n
 | `world` | [`handle:world`](README.md#handles) | não | Mundo de destino carregado. |
 | `at` | `vec3` | não | Posição de destino. |
 | `reason` | `text` | sim | Mensagem ao cancelar. |
+
+## player_advancement_criterion
+
+Antes de conceder um novo critério fora de uma chamada ao vivo. Cancelar mantém o progresso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | Jogador. |
+| `advancement` | `str` | não | ID do progresso. |
+| `criterion` | `str` | não | Nome do critério. |

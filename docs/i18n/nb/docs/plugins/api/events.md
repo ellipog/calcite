@@ -2225,3 +2225,17 @@ Etter konfigurasjon, rett før spilleren blir med. Målet ligger fast. Avbryt fo
 | `world` | [`handle:world`](README.md#handles) | nei | Innlastet målverden. |
 | `at` | `vec3` | nei | Målposisjon. |
 | `reason` | `text` | ja | Melding ved avbrudd. |
+
+## player_advancement_criterion
+
+Før et nytt kriterium tildeles utenfor et direktekall. Avbrudd lar fremdriften være uendret.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spiller. |
+| `advancement` | `str` | nei | Fremdrifts-ID. |
+| `criterion` | `str` | nei | Navn på kriteriet. |
