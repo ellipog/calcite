@@ -1,0 +1,1103 @@
+module jrt.minecraft_bytebuf_codecs
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bitsets.{to_longs, value_of}
+import jrt.boxes.{bool_box, bool_value, byte_box, byte_value, double_box, double_value, float_box, float_value, int_box, int_value, long_box, long_value, short_box, short_value}
+import jrt.classes.{ARRAY_LIST, AUTHLIB_PROPERTY, BYTE_ARRAY, BYTE_BUF, BYTE_BUF_CODEC, CODEC_OP, DECODER_EXCEPTION, ENCODER_EXCEPTION, ENUM_STREAM_CODEC, GAME_PROFILE, HOLDER_DIRECT, ILLEGAL_ARGUMENT_EXCEPTION, INSTANT, LONG_ARRAY, PROPERTY_MAP}
+import jrt.data.{Data, Items}
+import jrt.iterators.{elements}
+import jrt.minecraft_buffer.{read_any_nbt, read_byte_array_up_to, read_nbt, read_text_up_to, read_uuid, read_varint, read_varlong, write_byte_array, write_nbt, write_text_up_to, write_uuid, write_varint, write_varlong}
+import jrt.minecraft_codecs.{ops_with, registry_access}
+import jrt.minecraft_nbt_ops.{instance as nbt_ops}
+import jrt.minecraft_registries.{by_id, direct, get_id, held, holder_at, holder_of, lookup_or_throw, number_held}
+import jrt.netty.{buffer, next_bytes, read_boolean, read_byte, read_double, read_float, read_int, read_long, read_short, read_unsigned_short, readable, rest_of, write_array, write_boolean, write_byte, write_double, write_float, write_int, write_long, write_short}
+import jrt.object.{shared_box}
+import jrt.optionals.{empty, empty_int, get, get_int, is_present, number_is_present, of, of_int, of_nullable}
+import jrt.reflection.{get_enum_constants}
+import jrt.regex.{compile, pattern_text}
+import jrt.times.{pair, read_pair}
+import jrt.vm.{Vm}
+
+// Minecraft's `ByteBufCodecs`: standard StreamCodecs and combinators over Netty `ByteBuf`s,
+// matching Paper 26.4.1 signatures.
+
+// Built-in ByteBufCodec kinds stored in prim 0 of `calcite/ByteBufCodec`.
+const K_BOOL: i32 = 0
+const K_BYTE: i32 = 1
+const K_SHORT: i32 = 2
+const K_UNSIGNED_SHORT: i32 = 3
+const K_INT: i32 = 4
+const K_VAR_INT: i32 = 5
+const K_OPTIONAL_VAR_INT: i32 = 6
+const K_LONG: i32 = 7
+const K_VAR_LONG: i32 = 8
+const K_FLOAT: i32 = 9
+const K_DOUBLE: i32 = 10
+const K_BYTE_ARRAY: i32 = 11
+const K_FIXED_BYTE_ARRAY: i32 = 12
+const K_LONG_ARRAY: i32 = 13
+const K_BIT_SET: i32 = 14
+const K_STRING_UTF8: i32 = 15
+const K_TAG: i32 = 16
+const K_COMPOUND_TAG: i32 = 17
+const K_OPTIONAL_COMPOUND_TAG: i32 = 18
+const K_VECTOR3F: i32 = 19
+const K_QUATERNIONF: i32 = 20
+const K_INSTANT: i32 = 21
+const K_PATTERN: i32 = 22
+const K_GAME_PROFILE_PROPERTIES: i32 = 23
+const K_GAME_PROFILE: i32 = 24
+const K_OPTIONAL: i32 = 25
+const K_COLLECTION: i32 = 26
+const K_FIXED_COLLECTION: i32 = 27
+const K_LIST: i32 = 28
+const K_FIXED_LIST: i32 = 29
+const K_MAP: i32 = 30
+const K_EITHER: i32 = 31
+const K_LENGTH_PREFIXED: i32 = 32
+const K_ID_MAPPER: i32 = 33
+const K_ID_MAP: i32 = 34
+const K_REGISTRY: i32 = 35
+const K_HOLDER_REGISTRY: i32 = 36
+const K_HOLDER_OR_DIRECT: i32 = 37
+const K_FROM_CODEC: i32 = 38
+const K_FROM_CODEC_REGISTRIES: i32 = 39
+const K_FROM_CODEC_OPS: i32 = 40
+const K_LENIENT_JSON: i32 = 41
+const K_ROTATION_BYTE: i32 = 42
+
+// `calcite/CodecOp` kinds stored in prim 0.
+const OP_LIST: i32 = 0
+const OP_FIXED_LIST: i32 = 1
+const OP_COLLECTION: i32 = 2
+const OP_FIXED_COLLECTION: i32 = 3
+const OP_LENGTH_PREFIXED: i32 = 4
+const OP_FROM_CODEC: i32 = 5
+
+const SINGLETON_COUNT: usize = 32
+const DEFAULT_MAX_STRING: i32 = 32767
+const MAX_PLAYER_NAME: i32 = 16
+
+fn make_codec(vm: mut Vm, kind: i32, limit: i32, r0: Ref = NULL, r1: Ref = NULL, r2: Ref = NULL) -> Ref {
+    let made = vm.new_object(BYTE_BUF_CODEC)
+    vm.put_i(made, 0, kind)
+    vm.put_i(made, 1, limit)
+    vm.put_r(made, 0, r0)
+    vm.put_r(made, 1, r1)
+    vm.put_r(made, 2, r2)
+    return made
+}
+
+fn shared_codec(vm: mut Vm, slot: usize, kind: i32, limit: i32) -> Ref {
+    let made = shared_box(mut vm, BYTE_BUF_CODEC, slot, SINGLETON_COUNT, i64(kind))
+    vm.put_i(made, 1, limit)
+    return made
+}
+
+fn make_op(vm: mut Vm, kind: i32, limit: i32, r0: Ref = NULL, r1: Ref = NULL) -> Ref {
+    let made = vm.new_object(CODEC_OP)
+    vm.put_i(made, 0, kind)
+    vm.put_i(made, 1, limit)
+    vm.put_r(made, 0, r0)
+    vm.put_r(made, 1, r1)
+    return made
+}
+
+// Static int constants on ByteBufCodecs.
+
+//@ net/minecraft/network/codec/ByteBufCodecs.MAX_INITIAL_COLLECTION_SIZE:I
+pub fn max_initial_collection_size() -> i32 {
+    return 65536
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.MAX_PUBLIC_KEY_HEADER_SIZE:I
+pub fn max_public_key_header_size() -> i32 {
+    return 256
+}
+
+// Static StreamCodec constants on ByteBufCodecs.
+
+//@ net/minecraft/network/codec/ByteBufCodecs.BOOL:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_bool(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 0, K_BOOL, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.BYTE:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_byte(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 1, K_BYTE, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.ROTATION_BYTE:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_rotation_byte(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 25, K_ROTATION_BYTE, 0)
+}
+
+fn pack_degrees(deg: f32) -> i8 {
+    let scaled = f64(deg * 256.0f32 / 360.0f32)
+    return i8.wrap(i32.saturate(scaled.floor()))
+}
+
+fn unpack_degrees(packed: i8) -> f32 {
+    return f32.nearest(i32(packed) * 360) / 256.0f32
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.SHORT:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_short(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 2, K_SHORT, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.UNSIGNED_SHORT:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_unsigned_short(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 3, K_UNSIGNED_SHORT, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.INT:Lnet/minecraft/network/codec/StreamCodec;
+//@ net/minecraft/network/codec/ByteBufCodecs.RGB_COLOR:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_int(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 4, K_INT, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.VAR_INT:Lnet/minecraft/network/codec/StreamCodec;
+//@ net/minecraft/network/codec/ByteBufCodecs.CONTAINER_ID:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_var_int(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 5, K_VAR_INT, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.OPTIONAL_VAR_INT:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_optional_var_int(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 6, K_OPTIONAL_VAR_INT, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.LONG:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_long(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 7, K_LONG, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.VAR_LONG:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_var_long(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 8, K_VAR_LONG, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.FLOAT:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_float(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 9, K_FLOAT, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.DOUBLE:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_double(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 10, K_DOUBLE, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.BYTE_ARRAY:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_byte_array(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 11, K_BYTE_ARRAY, i32.MAX)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.LONG_ARRAY:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_long_array(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 12, K_LONG_ARRAY, i32.MAX)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.BIT_SET:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_bit_set(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 13, K_BIT_SET, i32.MAX)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.STRING_UTF8:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_string_utf8(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 14, K_STRING_UTF8, DEFAULT_MAX_STRING)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.PLAYER_NAME:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_player_name(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 15, K_STRING_UTF8, MAX_PLAYER_NAME)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.TAG:Lnet/minecraft/network/codec/StreamCodec;
+//@ net/minecraft/network/codec/ByteBufCodecs.TRUSTED_TAG:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_tag(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 16, K_TAG, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.COMPOUND_TAG:Lnet/minecraft/network/codec/StreamCodec;
+//@ net/minecraft/network/codec/ByteBufCodecs.TRUSTED_COMPOUND_TAG:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_compound_tag(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 17, K_COMPOUND_TAG, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.OPTIONAL_COMPOUND_TAG:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_optional_compound_tag(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 18, K_OPTIONAL_COMPOUND_TAG, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.VECTOR3F:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_vector3f(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 19, K_VECTOR3F, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.QUATERNIONF:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_quaternionf(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 20, K_QUATERNIONF, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.INSTANT:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_instant(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 21, K_INSTANT, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.PATTERN:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_pattern(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 22, K_PATTERN, DEFAULT_MAX_STRING)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.GAME_PROFILE_PROPERTIES:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_game_profile_properties(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 23, K_GAME_PROFILE_PROPERTIES, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.GAME_PROFILE:Lnet/minecraft/network/codec/StreamCodec;
+pub fn codec_game_profile(vm: mut Vm) -> Ref {
+    return shared_codec(mut vm, 24, K_GAME_PROFILE, 0)
+}
+
+// Static factory methods on ByteBufCodecs.
+
+//@ net/minecraft/network/codec/ByteBufCodecs.stringUtf8(I)Lnet/minecraft/network/codec/StreamCodec;
+pub fn string_utf8(vm: mut Vm, max_length: i32) -> Ref {
+    return make_codec(mut vm, K_STRING_UTF8, max_length)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.byteArray(I)Lnet/minecraft/network/codec/StreamCodec;
+pub fn byte_array(vm: mut Vm, max_size: i32) -> Ref {
+    return make_codec(mut vm, K_BYTE_ARRAY, max_size)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.fixedSizeByteArray(I)Lnet/minecraft/network/codec/StreamCodec;
+pub fn fixed_size_byte_array(vm: mut Vm, size: i32) -> Ref {
+    return make_codec(mut vm, K_FIXED_BYTE_ARRAY, size)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.fixedBitSet(I)Lnet/minecraft/network/codec/StreamCodec;
+pub fn fixed_bit_set(vm: mut Vm, size: i32) -> Ref {
+    return make_codec(mut vm, K_BIT_SET, size)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.tagCodec(Ljava/util/function/Supplier;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn tag_codec(vm: mut Vm, _accounter: Ref) -> Ref {
+    return make_codec(mut vm, K_TAG, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.compoundTagCodec(Ljava/util/function/Supplier;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn compound_tag_codec(vm: mut Vm, _accounter: Ref) -> Ref {
+    return make_codec(mut vm, K_COMPOUND_TAG, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.optionalTagCodec(Ljava/util/function/Supplier;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn optional_tag_codec(vm: mut Vm, _accounter: Ref) -> Ref {
+    return make_codec(mut vm, K_OPTIONAL_COMPOUND_TAG, 0)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.fromCodec(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;
+//@ net/minecraft/network/codec/ByteBufCodecs.fromCodecTrusted(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn from_codec_trusted(vm: mut Vm, codec: Ref) -> Ref {
+    return make_codec(mut vm, K_FROM_CODEC, 0, codec)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.fromCodec(Lcom/mojang/serialization/Codec;Ljava/util/function/Supplier;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn from_codec_limited(vm: mut Vm, codec: Ref, _accounter: Ref) -> Ref {
+    return make_codec(mut vm, K_FROM_CODEC, 0, codec)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.fromCodec(Lcom/mojang/serialization/DynamicOps;Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;
+pub fn from_codec_ops(vm: mut Vm, ops: Ref, codec: Ref) -> Ref {
+    return make_op(mut vm, OP_FROM_CODEC, 0, ops, codec)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.fromCodecWithRegistries(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;
+//@ net/minecraft/network/codec/ByteBufCodecs.fromCodecWithRegistriesTrusted(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn from_codec_with_registries(vm: mut Vm, codec: Ref) -> Ref {
+    return make_codec(mut vm, K_FROM_CODEC_REGISTRIES, 0, codec)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.fromCodecWithRegistries(Lcom/mojang/serialization/Codec;Ljava/util/function/Supplier;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn from_codec_with_registries_limited(vm: mut Vm, codec: Ref, _accounter: Ref) -> Ref {
+    return make_codec(mut vm, K_FROM_CODEC_REGISTRIES, 0, codec)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.optional(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn optional_codec(vm: mut Vm, element: Ref) -> Ref {
+    return make_codec(mut vm, K_OPTIONAL, 0, element)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.readCount(Lio/netty/buffer/ByteBuf;I)I
+pub fn read_count(vm: mut Vm, buf: Ref, max_size: i32) -> i32 ! Thrown {
+    let n = try read_varint(mut vm, buf)
+    if n < 0 or n > max_size {
+        fail vm.raise(DECODER_EXCEPTION, "{n} elements exceeded max size of: {max_size}")
+    }
+    return n
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.writeCount(Lio/netty/buffer/ByteBuf;II)V
+pub fn write_count(vm: mut Vm, buf: Ref, count: i32, max_size: i32) ! Thrown {
+    if count < 0 or count > max_size {
+        fail vm.raise(ENCODER_EXCEPTION, "{count} elements exceeded max size of: {max_size}")
+    }
+    _ = try write_varint(mut vm, buf, count)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.collection(Ljava/util/function/IntFunction;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn collection_unbounded(vm: mut Vm, factory: Ref, element: Ref) -> Ref {
+    return make_codec(mut vm, K_COLLECTION, i32.MAX, factory, element)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.collection(Ljava/util/function/IntFunction;Lnet/minecraft/network/codec/StreamCodec;I)Lnet/minecraft/network/codec/StreamCodec;
+pub fn collection_bounded(vm: mut Vm, factory: Ref, element: Ref, max_size: i32) -> Ref {
+    return make_codec(mut vm, K_COLLECTION, max_size, factory, element)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.collection(Ljava/util/function/IntFunction;)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;
+pub fn collection_op(vm: mut Vm, factory: Ref) -> Ref {
+    return make_op(mut vm, OP_COLLECTION, i32.MAX, factory)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.collection(Ljava/util/function/IntFunction;I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;
+pub fn collection_op_bounded(vm: mut Vm, factory: Ref, max_size: i32) -> Ref {
+    return make_op(mut vm, OP_COLLECTION, max_size, factory)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.list()Lnet/minecraft/network/codec/StreamCodec$CodecOperation;
+pub fn list_op(vm: mut Vm) -> Ref {
+    return make_op(mut vm, OP_LIST, i32.MAX)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.list(I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;
+pub fn list_op_bounded(vm: mut Vm, max_size: i32) -> Ref {
+    return make_op(mut vm, OP_LIST, max_size)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.fixedSizeCollection(Ljava/util/function/IntFunction;Lnet/minecraft/network/codec/StreamCodec;I)Lnet/minecraft/network/codec/StreamCodec;
+pub fn fixed_size_collection(vm: mut Vm, factory: Ref, element: Ref, size: i32) -> Ref {
+    return make_codec(mut vm, K_FIXED_COLLECTION, size, factory, element)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.fixedSizeCollection(Ljava/util/function/IntFunction;I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;
+pub fn fixed_size_collection_op(vm: mut Vm, factory: Ref, size: i32) -> Ref {
+    return make_op(mut vm, OP_FIXED_COLLECTION, size, factory)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.fixedSizeList(I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;
+pub fn fixed_size_list_op(vm: mut Vm, size: i32) -> Ref {
+    return make_op(mut vm, OP_FIXED_LIST, size)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.map(Ljava/util/function/IntFunction;Lnet/minecraft/network/codec/StreamCodec;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn map_unbounded(vm: mut Vm, factory: Ref, key_codec: Ref, val_codec: Ref) -> Ref {
+    return make_codec(mut vm, K_MAP, i32.MAX, factory, key_codec, val_codec)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.map(Ljava/util/function/IntFunction;Lnet/minecraft/network/codec/StreamCodec;Lnet/minecraft/network/codec/StreamCodec;I)Lnet/minecraft/network/codec/StreamCodec;
+pub fn map_bounded(vm: mut Vm, factory: Ref, key_codec: Ref, val_codec: Ref, max_size: i32) -> Ref {
+    return make_codec(mut vm, K_MAP, max_size, factory, key_codec, val_codec)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.either(Lnet/minecraft/network/codec/StreamCodec;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn either_codec(vm: mut Vm, left_codec: Ref, right_codec: Ref) -> Ref {
+    return make_codec(mut vm, K_EITHER, 0, left_codec, right_codec)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.lengthPrefixed(I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;
+//@ net/minecraft/network/codec/ByteBufCodecs.registryFriendlyLengthPrefixed(I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;
+pub fn length_prefixed(vm: mut Vm, max_size: i32) -> Ref {
+    return make_op(mut vm, OP_LENGTH_PREFIXED, max_size)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.lengthPrefixed(ILjava/util/function/BiFunction;)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;
+pub fn length_prefixed_with(vm: mut Vm, max_size: i32, _factory: Ref) -> Ref {
+    return make_op(mut vm, OP_LENGTH_PREFIXED, max_size)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.idMapper(Ljava/util/function/IntFunction;Ljava/util/function/ToIntFunction;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn id_mapper(vm: mut Vm, by_id_fn: Ref, to_id_fn: Ref) -> Ref {
+    return make_codec(mut vm, K_ID_MAPPER, 0, by_id_fn, to_id_fn)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.idMapper(Lnet/minecraft/core/IdMap;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn id_map_codec(vm: mut Vm, id_map: Ref) -> Ref {
+    return make_codec(mut vm, K_ID_MAP, 0, id_map)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.registry(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn registry_codec(vm: mut Vm, key: Ref) -> Ref {
+    return make_codec(mut vm, K_REGISTRY, 0, key)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.holderRegistry(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn holder_registry_codec(vm: mut Vm, key: Ref) -> Ref {
+    return make_codec(mut vm, K_HOLDER_REGISTRY, 0, key)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.holder(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn holder_or_direct_codec(vm: mut Vm, key: Ref, direct_codec: Ref) -> Ref {
+    return make_codec(mut vm, K_HOLDER_OR_DIRECT, 0, key, direct_codec)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.lenientJson(I)Lnet/minecraft/network/codec/StreamCodec;
+pub fn lenient_json(vm: mut Vm, max_length: i32) -> Ref {
+    return make_codec(mut vm, K_LENIENT_JSON, max_length)
+}
+
+// `CodecOp.apply(StreamCodec) -> StreamCodec`.
+
+//@ calcite/CodecOp.apply(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;
+pub fn apply_op(vm: mut Vm, this: Ref, inner: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    let limit = vm.peek_i(this, 1)
+    let r0 = vm.peek_r(this, 0)
+    let r1 = vm.peek_r(this, 1)
+    return match kind {
+        OP_LIST => make_codec(mut vm, K_LIST, limit, inner),
+        OP_FIXED_LIST => make_codec(mut vm, K_FIXED_LIST, limit, inner),
+        OP_COLLECTION => make_codec(mut vm, K_COLLECTION, limit, r0, inner),
+        OP_FIXED_COLLECTION => make_codec(mut vm, K_FIXED_COLLECTION, limit, r0, inner),
+        OP_LENGTH_PREFIXED => make_codec(mut vm, K_LENGTH_PREFIXED, limit, inner),
+        OP_FROM_CODEC => make_codec(mut vm, K_FROM_CODEC_OPS, 0, r0, r1, inner),
+        _ => inner,
+    }
+}
+
+// `EnumStreamCodec` + `ByteBufCodecs.enumCodec` / `sparseEnumCodec`.
+
+//@ net/minecraft/network/codec/ByteBufCodecs.enumCodec(Ljava/lang/Class;Ljava/util/function/ToIntFunction;)Lnet/minecraft/network/codec/EnumStreamCodec;
+pub fn enum_codec_default(vm: mut Vm, enum_cls: Ref, to_id_fn: Ref) -> Ref ! Thrown {
+    return try enum_codec(mut vm, enum_cls, to_id_fn, NULL)
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.enumCodec(Ljava/lang/Class;Ljava/util/function/ToIntFunction;Lnet/minecraft/util/ByIdMap$OutOfBoundsStrategy;)Lnet/minecraft/network/codec/EnumStreamCodec;
+//@ net/minecraft/network/codec/EnumStreamCodec.continuous(Ljava/lang/Class;Ljava/util/function/ToIntFunction;Lnet/minecraft/util/ByIdMap$OutOfBoundsStrategy;)Lnet/minecraft/network/codec/EnumStreamCodec;
+pub fn enum_codec(vm: mut Vm, enum_cls: Ref, to_id_fn: Ref, _strategy: Ref) -> Ref ! Thrown {
+    let made = vm.new_object(ENUM_STREAM_CODEC)
+    vm.put_r(made, 0, enum_cls)
+    vm.put_r(made, 1, to_id_fn)
+    return made
+}
+
+//@ net/minecraft/network/codec/ByteBufCodecs.sparseEnumCodec(Ljava/lang/Class;Ljava/util/function/ToIntFunction;Ljava/lang/Enum;)Lnet/minecraft/network/codec/EnumStreamCodec;
+//@ net/minecraft/network/codec/EnumStreamCodec.sparse(Ljava/lang/Class;Ljava/util/function/ToIntFunction;Ljava/lang/Enum;)Lnet/minecraft/network/codec/EnumStreamCodec;
+pub fn sparse_enum_codec(vm: mut Vm, enum_cls: Ref, to_id_fn: Ref, _fallback: Ref) -> Ref ! Thrown {
+    return try enum_codec(mut vm, enum_cls, to_id_fn, NULL)
+}
+
+//@ net/minecraft/network/codec/EnumStreamCodec.encode(Ljava/lang/Object;Ljava/lang/Object;)V
+//@ net/minecraft/network/codec/EnumStreamCodec.encode(Lio/netty/buffer/ByteBuf;Ljava/lang/Enum;)V
+pub fn enum_encode(vm: mut Vm, this: Ref, buf: Ref, value: Ref) ! Thrown {
+    let to_id = try vm.get_r(this, 1)
+    let id = if to_id != NULL { try (vm.hooks.to_int)(mut vm, to_id, value) } else { try vm.get_i(value, 0) }
+    _ = try write_varint(mut vm, buf, id)
+}
+
+//@ net/minecraft/network/codec/EnumStreamCodec.decode(Ljava/lang/Object;)Ljava/lang/Object;
+//@ net/minecraft/network/codec/EnumStreamCodec.decode(Lio/netty/buffer/ByteBuf;)Ljava/lang/Enum;
+pub fn enum_decode(vm: mut Vm, this: Ref, buf: Ref) -> Ref ! Thrown {
+    let id = try read_varint(mut vm, buf)
+    return try enum_by_id(mut vm, this, id)
+}
+
+//@ net/minecraft/network/codec/EnumStreamCodec.byId(I)Ljava/lang/Enum;
+pub fn enum_by_id(vm: mut Vm, this: Ref, id: i32) -> Ref ! Thrown {
+    let cls_obj = try vm.get_r(this, 0)
+    let arr = try get_enum_constants(mut vm, cls_obj)
+    if arr == NULL {
+        fail vm.raise(DECODER_EXCEPTION, "No enum constants for id {id}")
+    }
+    let len = try vm.array_length(arr)
+    if len == 0 {
+        fail vm.raise(DECODER_EXCEPTION, "No enum constants for id {id}")
+    }
+    let to_id = vm.peek_r(this, 1)
+    if to_id != NULL {
+        for i in 0..len {
+            let c = try vm.load_r(arr, i)
+            if (try (vm.hooks.to_int)(mut vm, to_id, c)) == id {
+                return c
+            }
+        }
+    }
+    let at = if id >= 0 and id < len { id } else { 0 }
+    return try vm.load_r(arr, at)
+}
+
+// Encoding & decoding for `calcite/ByteBufCodec`.
+
+fn encode_properties(vm: mut Vm, buf: Ref, props: Ref) ! Thrown {
+    let map = try vm.get_r(props, 0)
+    let vals = try (vm.hooks.values)(mut vm, map)
+    let entries = try elements(mut vm, vals)
+    _ = try write_varint(mut vm, buf, i32.wrap(entries.len()))
+    for prop in entries {
+        let p = try vm.cast(prop, AUTHLIB_PROPERTY)
+        let p_name = vm.peek_r(p, 0)
+        let p_val = vm.peek_r(p, 1)
+        let sig = vm.peek_r(p, 2)
+        _ = try write_text_up_to(mut vm, buf, p_name, 64)
+        _ = try write_text_up_to(mut vm, buf, p_val, DEFAULT_MAX_STRING)
+        _ = try write_boolean(mut vm, buf, sig != NULL)
+        if sig != NULL {
+            _ = try write_text_up_to(mut vm, buf, sig, 1024)
+        }
+    }
+}
+
+fn decode_properties(vm: mut Vm, buf: Ref) -> Ref ! Thrown {
+    let count = try read_count(mut vm, buf, 16)
+    let made = vm.new_object(PROPERTY_MAP)
+    var items: List<Ref> = []
+    for _ in 0..count {
+        let name = try read_text_up_to(mut vm, buf, 64)
+        let val = try read_text_up_to(mut vm, buf, DEFAULT_MAX_STRING)
+        let sig = if try read_boolean(mut vm, buf) { try read_text_up_to(mut vm, buf, 1024) } else { NULL }
+        let prop = vm.new_object(AUTHLIB_PROPERTY)
+        vm.put_r(prop, 0, name)
+        vm.put_r(prop, 1, val)
+        vm.put_r(prop, 2, sig)
+        items.push(prop)
+    }
+    let list = vm.new_list(items)
+    vm.put_r(made, 0, list)
+    return made
+}
+
+//@ calcite/ByteBufCodec.encode(Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn encode(vm: mut Vm, this: Ref, buf_obj: Ref, value: Ref) ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    let limit = vm.peek_i(this, 1)
+    let buf = try vm.cast(buf_obj, BYTE_BUF)
+    match kind {
+        K_BOOL => {
+            let v = try bool_value(vm, value)
+            _ = try write_boolean(mut vm, buf, v)
+        },
+        K_BYTE => {
+            let v = i32(try byte_value(vm, value))
+            _ = try write_byte(mut vm, buf, v)
+        },
+        K_ROTATION_BYTE => {
+            let deg = try float_value(vm, value)
+            _ = try write_byte(mut vm, buf, i32(pack_degrees(deg)))
+        },
+        K_SHORT => {
+            let v = i32(try short_value(vm, value))
+            _ = try write_short(mut vm, buf, v)
+        },
+        K_UNSIGNED_SHORT => {
+            let v = try int_value(vm, value)
+            _ = try write_short(mut vm, buf, v)
+        },
+        K_INT => {
+            let v = try int_value(vm, value)
+            _ = try write_int(mut vm, buf, v)
+        },
+        K_VAR_INT => {
+            let v = try int_value(vm, value)
+            _ = try write_varint(mut vm, buf, v)
+        },
+        K_OPTIONAL_VAR_INT => {
+            if try number_is_present(vm, value) {
+                let n = try get_int(mut vm, value)
+                _ = try write_varint(mut vm, buf, n + 1)
+            } else {
+                _ = try write_varint(mut vm, buf, 0)
+            }
+        },
+        K_LONG => {
+            let v = try long_value(vm, value)
+            _ = try write_long(mut vm, buf, v)
+        },
+        K_VAR_LONG => {
+            let v = try long_value(vm, value)
+            _ = try write_varlong(mut vm, buf, v)
+        },
+        K_FLOAT => {
+            let v = try float_value(vm, value)
+            _ = try write_float(mut vm, buf, v)
+        },
+        K_DOUBLE => {
+            let v = try double_value(vm, value)
+            _ = try write_double(mut vm, buf, v)
+        },
+        K_BYTE_ARRAY => {
+            let n = try vm.array_length(value)
+            if n > limit {
+                fail vm.raise(ENCODER_EXCEPTION, "ByteArray with size {n} is bigger than allowed {limit}")
+            }
+            _ = try write_byte_array(mut vm, buf, value)
+        },
+        K_FIXED_BYTE_ARRAY => {
+            let n = try vm.array_length(value)
+            if n != limit {
+                fail vm.raise(ENCODER_EXCEPTION, "ByteArray with size {n} is not equal to {limit}")
+            }
+            _ = try write_array(mut vm, buf, value)
+        },
+        K_LONG_ARRAY => {
+            let n = try vm.array_length(value)
+            _ = try write_varint(mut vm, buf, n)
+            for i in 0..n {
+                let v = try vm.load_l(value, i)
+                _ = try write_long(mut vm, buf, v)
+            }
+        },
+        K_BIT_SET => {
+            let longs = try to_longs(mut vm, value)
+            let n = try vm.array_length(longs)
+            _ = try write_varint(mut vm, buf, n)
+            for i in 0..n {
+                let v = try vm.load_l(longs, i)
+                _ = try write_long(mut vm, buf, v)
+            }
+        },
+        K_STRING_UTF8 => {
+            _ = try write_text_up_to(mut vm, buf, value, limit)
+        },
+        K_TAG => {
+            _ = try write_nbt(mut vm, buf, value)
+        },
+        K_COMPOUND_TAG => {
+            _ = try write_nbt(mut vm, buf, value)
+        },
+        K_OPTIONAL_COMPOUND_TAG => {
+            let tag = if try is_present(vm, value) { try get(mut vm, value) } else { NULL }
+            _ = try write_nbt(mut vm, buf, tag)
+        },
+        K_VECTOR3F => {
+            let vx = try (vm.hooks.vector_x)(mut vm, value)
+            let vy = try (vm.hooks.vector_y)(mut vm, value)
+            let vz = try (vm.hooks.vector_z)(mut vm, value)
+            _ = try write_float(mut vm, buf, vx)
+            _ = try write_float(mut vm, buf, vy)
+            _ = try write_float(mut vm, buf, vz)
+        },
+        K_QUATERNIONF => {
+            let qx = try (vm.hooks.quaternion_x)(mut vm, value)
+            let qy = try (vm.hooks.quaternion_y)(mut vm, value)
+            let qz = try (vm.hooks.quaternion_z)(mut vm, value)
+            let qw = try (vm.hooks.quaternion_w)(mut vm, value)
+            _ = try write_float(mut vm, buf, qx)
+            _ = try write_float(mut vm, buf, qy)
+            _ = try write_float(mut vm, buf, qz)
+            _ = try write_float(mut vm, buf, qw)
+        },
+        K_INSTANT => {
+            let (secs, nanos) = try read_pair(vm, value)
+            _ = try write_long(mut vm, buf, secs)
+            _ = try write_int(mut vm, buf, i32.wrap(nanos))
+        },
+        K_PATTERN => {
+            let pat = try pattern_text(vm, value)
+            _ = try write_text_up_to(mut vm, buf, pat, limit)
+        },
+        K_GAME_PROFILE_PROPERTIES => {
+            try encode_properties(mut vm, buf, value)
+        },
+        K_GAME_PROFILE => {
+            let gp = try vm.cast(value, GAME_PROFILE)
+            let id = vm.peek_r(gp, 0)
+            let name = vm.peek_r(gp, 1)
+            let props = vm.peek_r(gp, 2)
+            _ = try write_uuid(mut vm, buf, id)
+            _ = try write_text_up_to(mut vm, buf, name, MAX_PLAYER_NAME)
+            try encode_properties(mut vm, buf, props)
+        },
+        K_OPTIONAL => {
+            let element = vm.peek_r(this, 0)
+            if try is_present(vm, value) {
+                _ = try write_boolean(mut vm, buf, true)
+                let inner = try get(mut vm, value)
+                try (vm.hooks.stream_encode)(mut vm, element, buf, inner)
+            } else {
+                _ = try write_boolean(mut vm, buf, false)
+            }
+        },
+        K_COLLECTION | K_LIST => {
+            let element = if kind == K_LIST { vm.peek_r(this, 0) } else { vm.peek_r(this, 1) }
+            let items = try elements(mut vm, value)
+            try write_count(mut vm, buf, i32.wrap(items.len()), limit)
+            for item in items {
+                try (vm.hooks.stream_encode)(mut vm, element, buf, item)
+            }
+        },
+        K_FIXED_COLLECTION | K_FIXED_LIST => {
+            let element = if kind == K_FIXED_LIST { vm.peek_r(this, 0) } else { vm.peek_r(this, 1) }
+            let items = try elements(mut vm, value)
+            if i32.wrap(items.len()) != limit {
+                fail vm.raise(ENCODER_EXCEPTION, "Collection size {items.len()} is not equal to {limit}")
+            }
+            for item in items {
+                try (vm.hooks.stream_encode)(mut vm, element, buf, item)
+            }
+        },
+        K_MAP => {
+            let key_codec = vm.peek_r(this, 1)
+            let val_codec = vm.peek_r(this, 2)
+            let eset = try (vm.hooks.entry_set)(mut vm, value)
+            let entries = try elements(mut vm, eset)
+            try write_count(mut vm, buf, i32.wrap(entries.len()), limit)
+            for entry in entries {
+                let k = try (vm.hooks.get_key)(mut vm, entry)
+                let v = try (vm.hooks.get_value)(mut vm, entry)
+                try (vm.hooks.stream_encode)(mut vm, key_codec, buf, k)
+                try (vm.hooks.stream_encode)(mut vm, val_codec, buf, v)
+            }
+        },
+        K_EITHER => {
+            let left_codec = vm.peek_r(this, 0)
+            let right_codec = vm.peek_r(this, 1)
+            let left_opt = try (vm.hooks.either_left)(mut vm, value)
+            if try is_present(vm, left_opt) {
+                _ = try write_boolean(mut vm, buf, true)
+                let lv = try get(mut vm, left_opt)
+                try (vm.hooks.stream_encode)(mut vm, left_codec, buf, lv)
+            } else {
+                _ = try write_boolean(mut vm, buf, false)
+                let right_opt = try (vm.hooks.either_right_opt)(mut vm, value)
+                let rv = try get(mut vm, right_opt)
+                try (vm.hooks.stream_encode)(mut vm, right_codec, buf, rv)
+            }
+        },
+        K_LENGTH_PREFIXED => {
+            let inner = vm.peek_r(this, 0)
+            let tmp = try buffer(mut vm)
+            try (vm.hooks.stream_encode)(mut vm, inner, tmp, value)
+            let n = try readable(vm, tmp)
+            if n > limit {
+                fail vm.raise(ENCODER_EXCEPTION, "Buffer size {n} is larger than allowed limit of {limit}")
+            }
+            _ = try write_varint(mut vm, buf, n)
+            let bytes = try rest_of(mut vm, tmp)
+            let arr = try vm.new_bytes(BYTE_ARRAY, n)
+            vm.set_data(arr, Data.Bytes(bytes))
+            _ = try write_array(mut vm, buf, arr)
+        },
+        K_ID_MAPPER => {
+            let to_id = vm.peek_r(this, 1)
+            let id = try (vm.hooks.to_int)(mut vm, to_id, value)
+            _ = try write_varint(mut vm, buf, id)
+        },
+        K_ID_MAP => {
+            let id_map = vm.peek_r(this, 0)
+            let id = try get_id(mut vm, id_map, value)
+            _ = try write_varint(mut vm, buf, id)
+        },
+        K_REGISTRY => {
+            let key = vm.peek_r(this, 0)
+            let reg = try lookup_or_throw(mut vm, NULL, key)
+            let id = try get_id(mut vm, reg, value)
+            _ = try write_varint(mut vm, buf, id)
+        },
+        K_HOLDER_REGISTRY => {
+            let key = vm.peek_r(this, 0)
+            let reg = try lookup_or_throw(mut vm, NULL, key)
+            let which = vm.peek_i(reg, 0)
+            let id = try number_held(mut vm, which, value)
+            _ = try write_varint(mut vm, buf, id)
+        },
+        K_HOLDER_OR_DIRECT => {
+            let key = vm.peek_r(this, 0)
+            let direct_codec = vm.peek_r(this, 1)
+            if vm.class_at(value) == HOLDER_DIRECT {
+                _ = try write_varint(mut vm, buf, 0)
+                let inner_val = try held(vm, value)
+                try (vm.hooks.stream_encode)(mut vm, direct_codec, buf, inner_val)
+            } else {
+                let reg = try lookup_or_throw(mut vm, NULL, key)
+                let which = vm.peek_i(reg, 0)
+                let id = try number_held(mut vm, which, value)
+                _ = try write_varint(mut vm, buf, id + 1)
+            }
+        },
+        K_FROM_CODEC | K_FROM_CODEC_REGISTRIES => {
+            let codec = vm.peek_r(this, 0)
+            let base_ops = nbt_ops(mut vm)
+            let ops = if kind == K_FROM_CODEC_REGISTRIES {
+                let access = registry_access(mut vm)
+                try ops_with(mut vm, base_ops, access)
+            } else {
+                base_ops
+            }
+            let result = try (vm.hooks.encode_start)(mut vm, codec, ops, value)
+            let tag = try (vm.hooks.result_or_throw)(mut vm, result)
+            _ = try write_nbt(mut vm, buf, tag)
+        },
+        K_FROM_CODEC_OPS => {
+            let ops = vm.peek_r(this, 0)
+            let codec = vm.peek_r(this, 1)
+            let carrier = vm.peek_r(this, 2)
+            let result = try (vm.hooks.encode_start)(mut vm, codec, ops, value)
+            let encoded = try (vm.hooks.result_or_throw)(mut vm, result)
+            try (vm.hooks.stream_encode)(mut vm, carrier, buf, encoded)
+        },
+        K_LENIENT_JSON => {
+            let text = try (vm.hooks.to_string)(mut vm, value)
+            _ = try write_text_up_to(mut vm, buf, text, limit)
+        },
+        _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Unknown ByteBufCodec kind {kind}"),
+    }
+}
+
+//@ calcite/ByteBufCodec.decode(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn decode(vm: mut Vm, this: Ref, buf_obj: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    let limit = vm.peek_i(this, 1)
+    let buf = try vm.cast(buf_obj, BYTE_BUF)
+    return match kind {
+        K_BOOL => {
+            let v = try read_boolean(mut vm, buf)
+            bool_box(mut vm, v)
+        },
+        K_BYTE => {
+            let v = try read_byte(mut vm, buf)
+            byte_box(mut vm, v)
+        },
+        K_ROTATION_BYTE => {
+            let v = try read_byte(mut vm, buf)
+            float_box(mut vm, unpack_degrees(v))
+        },
+        K_SHORT => {
+            let v = try read_short(mut vm, buf)
+            short_box(mut vm, v)
+        },
+        K_UNSIGNED_SHORT => {
+            let v = try read_unsigned_short(mut vm, buf)
+            int_box(mut vm, v)
+        },
+        K_INT => {
+            let v = try read_int(mut vm, buf)
+            int_box(mut vm, v)
+        },
+        K_VAR_INT => {
+            let v = try read_varint(mut vm, buf)
+            int_box(mut vm, v)
+        },
+        K_OPTIONAL_VAR_INT => {
+            let n = try read_varint(mut vm, buf)
+            if n == 0 { empty_int(mut vm) } else { of_int(mut vm, n - 1) }
+        },
+        K_LONG => {
+            let v = try read_long(mut vm, buf)
+            long_box(mut vm, v)
+        },
+        K_VAR_LONG => {
+            let v = try read_varlong(mut vm, buf)
+            long_box(mut vm, v)
+        },
+        K_FLOAT => {
+            let v = try read_float(mut vm, buf)
+            float_box(mut vm, v)
+        },
+        K_DOUBLE => {
+            let v = try read_double(mut vm, buf)
+            double_box(mut vm, v)
+        },
+        K_BYTE_ARRAY => try read_byte_array_up_to(mut vm, buf, limit),
+        K_FIXED_BYTE_ARRAY => {
+            let bytes = try next_bytes(mut vm, buf, limit)
+            let made = try vm.new_bytes(BYTE_ARRAY, limit)
+            vm.set_data(made, Data.Bytes(bytes))
+            made
+        },
+        K_LONG_ARRAY => {
+            let n = try read_count(mut vm, buf, limit)
+            var out: List<i64> = []
+            for _ in 0..n {
+                out.push(try read_long(mut vm, buf))
+            }
+            vm.new_with(LONG_ARRAY, Data.Longs(out))
+        },
+        K_BIT_SET => {
+            let n = try read_count(mut vm, buf, i32.MAX)
+            var out: List<i64> = []
+            for _ in 0..n {
+                out.push(try read_long(mut vm, buf))
+            }
+            let longs = vm.new_with(LONG_ARRAY, Data.Longs(out))
+            try value_of(mut vm, longs)
+        },
+        K_STRING_UTF8 => try read_text_up_to(mut vm, buf, limit),
+        K_TAG => try read_any_nbt(mut vm, buf),
+        K_COMPOUND_TAG => {
+            let tag = try read_nbt(mut vm, buf)
+            if tag == NULL {
+                fail vm.raise(DECODER_EXCEPTION, "Expected non-null compound tag")
+            }
+            tag
+        },
+        K_OPTIONAL_COMPOUND_TAG => {
+            let tag = try read_nbt(mut vm, buf)
+            of_nullable(mut vm, tag)
+        },
+        K_VECTOR3F => {
+            let x = try read_float(mut vm, buf)
+            let y = try read_float(mut vm, buf)
+            let z = try read_float(mut vm, buf)
+            try (vm.hooks.new_vector3f)(mut vm, x, y, z)
+        },
+        K_QUATERNIONF => {
+            let x = try read_float(mut vm, buf)
+            let y = try read_float(mut vm, buf)
+            let z = try read_float(mut vm, buf)
+            let w = try read_float(mut vm, buf)
+            try (vm.hooks.new_quaternionf)(mut vm, x, y, z, w)
+        },
+        K_INSTANT => {
+            let secs = try read_long(mut vm, buf)
+            let nanos = try read_int(mut vm, buf)
+            pair(mut vm, INSTANT, secs, i64(nanos))
+        },
+        K_PATTERN => {
+            let text = try read_text_up_to(mut vm, buf, limit)
+            try compile(mut vm, text)
+        },
+        K_GAME_PROFILE_PROPERTIES => try decode_properties(mut vm, buf),
+        K_GAME_PROFILE => {
+            let id = try read_uuid(mut vm, buf)
+            let name = try read_text_up_to(mut vm, buf, MAX_PLAYER_NAME)
+            let props = try decode_properties(mut vm, buf)
+            let gp = vm.new_object(GAME_PROFILE)
+            vm.put_r(gp, 0, id)
+            vm.put_r(gp, 1, name)
+            vm.put_r(gp, 2, props)
+            gp
+        },
+        K_OPTIONAL => {
+            let element = vm.peek_r(this, 0)
+            if try read_boolean(mut vm, buf) {
+                let decoded = try (vm.hooks.stream_decode)(mut vm, element, buf)
+                try of(mut vm, decoded)
+            } else {
+                empty(mut vm)
+            }
+        },
+        K_LIST | K_FIXED_LIST => {
+            let element = vm.peek_r(this, 0)
+            let n = if kind == K_FIXED_LIST { limit } else { try read_count(mut vm, buf, limit) }
+            var out: List<Ref> = []
+            for _ in 0..n {
+                out.push(try (vm.hooks.stream_decode)(mut vm, element, buf))
+            }
+            vm.new_with(ARRAY_LIST, Data.Items(Items { list: out }))
+        },
+        K_COLLECTION | K_FIXED_COLLECTION => {
+            let factory = vm.peek_r(this, 0)
+            let element = vm.peek_r(this, 1)
+            let n = if kind == K_FIXED_COLLECTION { limit } else { try read_count(mut vm, buf, limit) }
+            let col = try (vm.hooks.apply_int)(mut vm, factory, n.min(65536))
+            for _ in 0..n {
+                let item = try (vm.hooks.stream_decode)(mut vm, element, buf)
+                _ = try (vm.hooks.add)(mut vm, col, item)
+            }
+            col
+        },
+        K_MAP => {
+            let factory = vm.peek_r(this, 0)
+            let key_codec = vm.peek_r(this, 1)
+            let val_codec = vm.peek_r(this, 2)
+            let n = try read_count(mut vm, buf, limit)
+            let m = try (vm.hooks.apply_int)(mut vm, factory, n.min(65536))
+            for _ in 0..n {
+                let k = try (vm.hooks.stream_decode)(mut vm, key_codec, buf)
+                let v = try (vm.hooks.stream_decode)(mut vm, val_codec, buf)
+                _ = try (vm.hooks.map_put)(mut vm, m, k, v)
+            }
+            m
+        },
+        K_EITHER => {
+            let left_codec = vm.peek_r(this, 0)
+            let right_codec = vm.peek_r(this, 1)
+            if try read_boolean(mut vm, buf) {
+                let lv = try (vm.hooks.stream_decode)(mut vm, left_codec, buf)
+                try (vm.hooks.either_left_of)(mut vm, lv)
+            } else {
+                let rv = try (vm.hooks.stream_decode)(mut vm, right_codec, buf)
+                try (vm.hooks.either_right)(mut vm, rv)
+            }
+        },
+        K_LENGTH_PREFIXED => {
+            let inner = vm.peek_r(this, 0)
+            let n = try read_count(mut vm, buf, limit)
+            let bytes = try next_bytes(mut vm, buf, n)
+            let sub = try buffer(mut vm)
+            let arr = try vm.new_bytes(BYTE_ARRAY, n)
+            vm.set_data(arr, Data.Bytes(bytes))
+            _ = try write_array(mut vm, sub, arr)
+            try (vm.hooks.stream_decode)(mut vm, inner, sub)
+        },
+        K_ID_MAPPER => {
+            let by_id_fn = vm.peek_r(this, 0)
+            let id = try read_varint(mut vm, buf)
+            try (vm.hooks.apply_int)(mut vm, by_id_fn, id)
+        },
+        K_ID_MAP => {
+            let id_map = vm.peek_r(this, 0)
+            let id = try read_varint(mut vm, buf)
+            try by_id(mut vm, id_map, id)
+        },
+        K_REGISTRY => {
+            let key = vm.peek_r(this, 0)
+            let reg = try lookup_or_throw(mut vm, NULL, key)
+            let id = try read_varint(mut vm, buf)
+            try by_id(mut vm, reg, id)
+        },
+        K_HOLDER_REGISTRY => {
+            let key = vm.peek_r(this, 0)
+            let reg = try lookup_or_throw(mut vm, NULL, key)
+            let which = vm.peek_i(reg, 0)
+            let id = try read_varint(mut vm, buf)
+            let h = holder_at(mut vm, which, id)
+            if h == NULL {
+                let entry = try by_id(mut vm, reg, id)
+                if entry == NULL { NULL } else { holder_of(mut vm, entry) }
+            } else {
+                h
+            }
+        },
+        K_HOLDER_OR_DIRECT => {
+            let key = vm.peek_r(this, 0)
+            let direct_codec = vm.peek_r(this, 1)
+            let raw = try read_varint(mut vm, buf)
+            if raw == 0 {
+                let decoded = try (vm.hooks.stream_decode)(mut vm, direct_codec, buf)
+                direct(mut vm, decoded)
+            } else {
+                let reg = try lookup_or_throw(mut vm, NULL, key)
+                let which = vm.peek_i(reg, 0)
+                holder_at(mut vm, which, raw - 1)
+            }
+        },
+        K_FROM_CODEC | K_FROM_CODEC_REGISTRIES => {
+            let codec = vm.peek_r(this, 0)
+            let tag = try read_any_nbt(mut vm, buf)
+            let base_ops = nbt_ops(mut vm)
+            let ops = if kind == K_FROM_CODEC_REGISTRIES {
+                let access = registry_access(mut vm)
+                try ops_with(mut vm, base_ops, access)
+            } else {
+                base_ops
+            }
+            let result = try (vm.hooks.parse_with)(mut vm, codec, ops, tag)
+            try (vm.hooks.result_or_throw)(mut vm, result)
+        },
+        K_FROM_CODEC_OPS => {
+            let ops = vm.peek_r(this, 0)
+            let codec = vm.peek_r(this, 1)
+            let carrier = vm.peek_r(this, 2)
+            let raw = try (vm.hooks.stream_decode)(mut vm, carrier, buf)
+            let result = try (vm.hooks.parse_with)(mut vm, codec, ops, raw)
+            try (vm.hooks.result_or_throw)(mut vm, result)
+        },
+        K_LENIENT_JSON => {
+            let text = try read_text_up_to(mut vm, buf, limit)
+            try (vm.hooks.parse_json)(mut vm, text)
+        },
+        _ => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Unknown ByteBufCodec kind {kind}"),
+    }
+}
