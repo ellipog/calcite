@@ -82,7 +82,7 @@ pub fn select_slot(ctx: GlobalCtx, reply: Reply, operation: i64, slot: i32) -> i
 
 用玩家的 UUID 调用 `inspect`。取得管理人员授权并收到 `ok` 回复后，才能调用 `select_slot`。保留原始快照以供比对，其中包括 41 个物品栏槽位、末影箱的 27 个槽位、当前选中的槽位和精确的经验值。空槽位用空复合标签表示。先关闭菜单，清空光标和合成栏。发生冲突、重新连接、重生或切换世界后，重新获取快照。快照上限为 4 MiB，玩家事务上限为 256 KiB。
 
-写入还需要 `recovery_write`、`world_write` 和 `action_audit`。发放补偿时必须同时设置 `compensation` 并获得 `recovery_compensate` 权限。为每次新操作分配递增的编号，原样保存请求和操作编号。请求编号只表示请求已进入队列。若回复丢失，先查询 `Recovery.receipt(Target.Player(uuid), operation)`，再决定是否重试。结果未知时应保留为待核实状态。调用 `Recovery.undo` 时，使用新操作编号和原样保留的已提交结果。带有 `busy`、`prior_save` 或 `backpressure` 的 `unavailable` 回复表示没有任何更改，请稍后再次提交同一请求。
+写入还需要 `recovery_write`、`world_write` 和 `action_audit`。发放补偿时必须同时设置 `compensation` 并获得 `recovery_compensate` 权限。为每次新操作分配递增的编号，原样保存请求和操作编号。请求编号只表示请求已进入队列。若回复丢失，先查询 `Recovery.receipt(Target.Player(uuid), operation)`，再决定是否重试。结果未知时应保留为待核实状态。调用 `Recovery.undo` 时，使用新操作编号和原样保留的已提交结果。带有 `busy`、`prior_save` 或 `backpressure` 的 `unavailable` 回复表示没有任何更改，请稍后再次提交同一请求。服务器会永久保留每个编号，但在需要空间时会丢弃旧结果的详细内容。`expired` 表示该请求已经结束，并且绝不会再次执行，因此请保存你需要的结果。
 
 向离线玩家发放补偿时，请在插件中持久化请求。`Recovery.grant_on_join` 需要玩家上次在线时已确认且没有待处理变更的最新快照，同时要求历史记录连续无中断。队列保存在内存中。若结果为 `queued` 或 `pending`，请在玩家登录后查询回执。如果玩家加入时服务器正忙于保存，授予会等到其下次加入。
 

@@ -23,6 +23,10 @@ const BATCH_ROWS: usize = 512
 const RESERVE: i64 = 513
 // Charge at least 1 KiB per record so tiny entries can't keep an unbounded number of rows.
 const HISTORY_BYTES: i64 = 33554432
+// As in the table. Receipts start to go while there's still room for a few requests at once.
+const CLAIMED_BYTES: i64 = 142606336
+const SPARE_BYTES: i64 = 33554432
+const EXPIRE_ROWS: i64 = 256
 
 pub struct Record {
     pub id: i64
@@ -46,6 +50,8 @@ pub struct Operation {
     pub session: i64
     pub intent: List<u8>
     pub receipt: List<u8>? = none
+    /// It finished, and its receipt was let go of to make room. What it was is still known.
+    pub expired: bool = false
     pub digest: String
 }
 
@@ -94,7 +100,7 @@ pub struct Store {
 }
 
 // Keep the operation keys even after completion. Reserve room for a maximum-size result for
-// every pending intent. If either quota fills, the insert fails before anything can execute.
+// every pending intent. If the quota fills, the insert fails before anything can execute.
 const SCHEMA: str = #"
     BEGIN IMMEDIATE;
     CREATE TABLE state (
@@ -174,6 +180,44 @@ const WITHDRAWN: str = #"
     COMMIT;
     "#
 
+// What's kept of every operation counts, so there's no separate limit to their number, and the
+// receipts of the oldest finished ones can go. The total has room for the 16,384 an earlier format
+// could hold at most.
+const EXPIRY: str = #"
+    BEGIN IMMEDIATE;
+    ALTER TABLE operations ADD COLUMN expired INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX finished ON operations(session) WHERE receipt IS NOT NULL AND expired=0;
+    DROP TRIGGER reserve_result;
+    DROP TRIGGER size_result;
+    DROP TRIGGER release_result;
+    CREATE TABLE totals (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        session INTEGER NOT NULL CHECK(session>=0),
+        reserved INTEGER NOT NULL CHECK(reserved>=0),
+        weight INTEGER NOT NULL CHECK(weight>=0),
+        operations INTEGER NOT NULL CHECK(operations>=0),
+        claimed INTEGER NOT NULL CHECK(claimed BETWEEN 0 AND 142606336),
+        finished INTEGER NOT NULL CHECK(finished>=0)
+    );
+    INSERT INTO totals SELECT singleton,session,reserved,weight,operations,claimed+512*operations,
+        (SELECT coalesce(sum(length(receipt)),0) FROM operations) FROM state;
+    DROP TABLE state;
+    ALTER TABLE totals RENAME TO state;
+    CREATE TRIGGER reserve_result AFTER INSERT ON operations BEGIN
+        UPDATE state SET operations=operations+1, claimed=claimed+4194816+length(NEW.intent);
+    END;
+    CREATE TRIGGER size_result AFTER UPDATE OF receipt ON operations BEGIN
+        UPDATE state SET claimed=claimed-coalesce(length(OLD.receipt),4194304)+length(NEW.receipt),
+            finished=finished-(OLD.expired=0)*coalesce(length(OLD.receipt),0)+(NEW.expired=0)*length(NEW.receipt);
+    END;
+    CREATE TRIGGER release_result AFTER DELETE ON operations BEGIN
+        UPDATE state SET operations=operations-1, claimed=claimed-512-length(OLD.intent)-coalesce(length(OLD.receipt),4194304),
+            finished=finished-(OLD.expired=0)*coalesce(length(OLD.receipt),0);
+    END;
+    PRAGMA user_version = 5;
+    COMMIT;
+    "#
+
 fn one(db: Database, sql: String, params: List<Value> = []) -> List<Value>? ! String {
     return match db.query_one(sql, params) {
         ok(row) => row,
@@ -242,7 +286,7 @@ fn prepare(db: Database, path: String?) -> (i64, i64, i64) ! String {
         if marker != 0 or try one(db, "SELECT 1 FROM sqlite_master LIMIT 1") != none {
             fail String("unrecognized recovery database")
         }
-    } else if marker != 1129466417 or format < 1 or format > 4 {
+    } else if marker != 1129466417 or format < 1 or format > 5 {
         fail String("unsupported recovery format")
     }
     if let file = path {
@@ -268,6 +312,9 @@ fn prepare(db: Database, path: String?) -> (i64, i64, i64) ! String {
     if format < 3 { try index_rows(db) }
     if format < 4 {
         if let err(_) = db.execute_script(String(WITHDRAWN)) { fail String("could not recount recovery operations") }
+    }
+    if format < 5 {
+        if let err(_) = db.execute_script(String(EXPIRY)) { fail String("could not index finished operations") }
     }
     let head = try one(db, "SELECT session,reserved,weight FROM state WHERE singleton=1") else fail String("missing recovery state")
     let session = try number(head[0])
@@ -623,7 +670,7 @@ impl Store {
         try self.usable()
         try check_owner(owner)
         if key.is_empty() or key.len() > 512 or key.contains("\u{0}") { fail String("invalid recovery key") }
-        let row = try one(self.db, "SELECT session,digest,intent,receipt FROM operations WHERE owner=? AND name=?",
+        let row = try one(self.db, "SELECT session,digest,intent,receipt,expired FROM operations WHERE owner=? AND name=?",
             [Value.Text(owner.copy()), Value.Text(key.copy())]) else return none
         let session = try number(row[0])
         let digest = row[1].as_text() else fail String("invalid recovery digest")
@@ -636,7 +683,7 @@ impl Store {
             Value.Null => {},
             Value.Blob(b) => {
                 if b.is_empty() or b.len() > MAX_RECORD { fail String("invalid recovery receipt size") }
-                out.receipt = some(b.copy())
+                if (try number(row[4])) == 1 { out.expired = true } else { out.receipt = some(b.copy()) }
             },
             _ => fail String("invalid recovery receipt"),
         }
@@ -661,10 +708,29 @@ impl Store {
             if try one(self.db, "SELECT name FROM operations WHERE owner=? AND batch_row=?",
                 [Value.Text(owner.copy()), Value.Text(label.copy())]) != none { fail String("batch_row") }
         }
+        try self.expire(i64.wrap(intent.len()))
         try write_row(self.db, "INSERT INTO operations(owner,name,digest,session,intent,batch_row) VALUES(?,?,?,?,coalesce(?,X''),nullif(?,''))",
             [Value.Text(owner.copy()), Value.Text(key.copy()), Value.Text(digest.copy()),
                 Value.Int(self.session), Value.Blob(intent.copy()), Value.Text(label)])
         return Operation { fresh: true, session: self.session, digest: digest, intent: intent.copy() }
+    }
+
+    // Lets go of the oldest finished receipts once a new intent of `bytes` leaves little room. Their
+    // names, digests and intents stay, so none of them can ever be carried out again. Where it's the
+    // unfinished ones that take the room, a few small receipts wouldn't help, and stay.
+    fn expire(self, bytes: i64) ! String {
+        loop {
+            let held = try one(self.db, "SELECT claimed,finished FROM state WHERE singleton=1") else fail String("missing recovery state")
+            let wanted = (try number(held[0])) + i64.wrap(MAX_RECORD) + 512 + bytes
+            let finished = try number(held[1])
+            let short = wanted - CLAIMED_BYTES
+            let soon = wanted > CLAIMED_BYTES - SPARE_BYTES and finished > SPARE_BYTES
+            if not soon and (short <= 0 or finished < short) { return }
+            let sql = String("UPDATE operations SET receipt=X'00',expired=1 WHERE rowid IN (SELECT rowid FROM operations WHERE receipt IS NOT NULL AND expired=0 ORDER BY session,rowid LIMIT ?)")
+            let ok(gone) = self.db.execute(sql, [Value.Int(EXPIRE_ROWS)]) else fail String("could not expire recovery receipts")
+            // One round is enough as a rule.
+            if gone == 0 or short <= 0 { return }
+        }
     }
 
     /// A finalized receipt is immutable. Only the identical completion can be acknowledged twice.
@@ -687,6 +753,7 @@ impl Store {
         }
         let old = try self.lookup(owner, key) else fail String("missing recovery intent")
         if old.digest != digest { fail String("recovery request conflict") }
+        if old.expired { return }
         if let prior = old.receipt {
             if prior != receipt { fail String("recovery receipt conflict") }
             return

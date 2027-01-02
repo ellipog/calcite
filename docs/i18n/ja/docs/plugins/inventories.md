@@ -82,7 +82,7 @@ pub fn select_slot(ctx: GlobalCtx, reply: Reply, operation: i64, slot: i32) -> i
 
 プレイヤーの UUID を指定して `inspect` を呼び出します。`select_slot` はスタッフの承認と `ok` の応答を得てから呼び出してください。比較のために元のスナップショットを保持します。これには 41 スロット、エンダーチェストの 27 スロット、選択位置、正確な経験値が含まれます。空きスロットは空の複合タグです。先にメニューを閉じ、カーソルとクラフト欄を空にします。競合、再接続、リスポーン、ワールド移動の後は再取得してください。スナップショットは最大 4 MiB、プレイヤーのトランザクションは最大 256 KiB です。
 
-書き込みには `recovery_write`、`world_write`、`action_audit` も必要です。補償には `compensation` と `recovery_compensate` の両方が必要です。前回より大きい新しい操作番号とともに、要求をそのまま保存します。チケットは受付の確認にすぎません。応答を失ったら、再試行の前に `Recovery.receipt(Target.Player(uuid), operation)` で照会してください。結果が不明なら未解決として扱います。`Recovery.undo` には新しい番号と確定時の結果をそのまま使います。`busy`、`prior_save`、`backpressure` の付いた `unavailable` では何も変わっていないため、少し後に同じリクエストをもう一度送ってください。
+書き込みには `recovery_write`、`world_write`、`action_audit` も必要です。補償には `compensation` と `recovery_compensate` の両方が必要です。前回より大きい新しい操作番号とともに、要求をそのまま保存します。チケットは受付の確認にすぎません。応答を失ったら、再試行の前に `Recovery.receipt(Target.Player(uuid), operation)` で照会してください。結果が不明なら未解決として扱います。`Recovery.undo` には新しい番号と確定時の結果をそのまま使います。`busy`、`prior_save`、`backpressure` の付いた `unavailable` では何も変わっていないため、少し後に同じリクエストをもう一度送ってください。サーバーはすべての番号を保持し続けますが、空きが必要になると古い結果の詳細を破棄します。`expired` は、その要求がすでに終わっており、二度と実行されないことを示します。必要な結果は保存しておいてください。
 
 オフラインのプレイヤーへの補償要求はプラグイン側で永続化します。`Recovery.grant_on_join` には未処理の変更がない最後の確定済みオンラインスナップショットと、途切れのない記録が必要です。キューはメモリ上にあります。`queued` または `pending` の場合、プレイヤーのログイン後に処理結果を照会してください。プレイヤーの参加時にサーバーが保存中の場合、付与は次の参加まで待ちます。
 

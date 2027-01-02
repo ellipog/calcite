@@ -127357,7 +127357,7 @@ impl Network {
         let key = "world/{id.world}/{id.operation}"
         let db = self.recovery.store else return
         let ok(some(old)) = db.lookup(id.plugin, key) else return
-        if old.receipt != none { return }
+        if old.receipt != none or old.expired { return }
         let proof = Network.recovery_world_mark(id.plugin, id.world, id.operation, old) else return
         if proof.batch != id.batch or proof.row != id.row or proof.digest != id.digest { return }
         let bytes = recovery_encode(result) else return
@@ -127742,7 +127742,7 @@ impl Network {
     // Look for evidence at the participant even after the server stopped between saving the
     // change and completing the intent. A missing result is never permission to execute again.
     fn recovery_resolved(self, job: RecoveryJob, old: RecoveryOperation, result: Tag) -> Tag {
-        if old.receipt != none { return result.copy() }
+        if old.receipt != none or old.expired { return result.copy() }
         let status = recovery_status(result)
         if job.request.key.starts_with("player/") {
             if status == "committed" or status == "conflict" or status == "refused" {
@@ -127767,10 +127767,38 @@ impl Network {
         return result.copy()
     }
 
+    // It finished, but its receipt is gone from the store. What was saved with the world, the entity or
+    // the player may still tell how, if it's of the very same request. Otherwise nobody can any more.
+    fn recovery_expired(mut self, job: RecoveryJob, old: RecoveryOperation) -> Tag {
+        let r = job.request.copy()
+        let op = r.operation
+        let retired = recovery_result(op, "expired", "operation_retired")
+        if r.key.starts_with("world/") {
+            return self.recovery_world_result(job.owner.id.copy(), r.target.copy(), op) ?? retired
+        }
+        if r.key.starts_with("player/") {
+            let absent = recovery_result(op, "uncertain", "participant")
+            let slot = self.recovery_slot(r.target.copy()) else return absent
+            let cell = self.connections[slot] else return absent
+            let con = cell.value else return absent
+            let evidence = self.recovery_receipt(con, job.owner.id.copy(), op)
+            let status = recovery_status(evidence)
+            if status == "expired" or status == "uncertain" { return evidence }
+            let Tag.Compound(row) = evidence else return absent
+            let Tag.Str(saved) = row.find("digest") else return absent
+            let Tag.Str(asked) = recovery_decode(old.intent) else return absent
+            return if saved == asked { evidence.copy() } else { absent }
+        }
+        self.entity_receipts_load()
+        let found = self.entity_receipts.previous(job.owner.id, r.key, op, old, none)
+        return if recovery_status(found) == "uncertain" { retired } else { found }
+    }
+
     fn recovery_previous(mut self, job: RecoveryJob, old: RecoveryOperation) -> Tag {
         let r = job.request.copy()
         let op = r.operation
         if old.conflict { return recovery_result(op, "conflict", "operation") }
+        if old.expired { return self.recovery_expired(job, old) }
         let prior = if let bytes = old.receipt { recovery_decode(bytes) } else { none }
         if old.receipt != none and prior == none { return recovery_result(op, "unknown", "damaged") }
         let action = if let saved = prior { recovery_status(saved) } else { String() }

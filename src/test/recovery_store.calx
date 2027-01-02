@@ -184,6 +184,7 @@ fn retained_interruptions(path: String) {
     prior.close()!
     // Reopen a journal in the format used before per-reader restart gaps.
     let legacy = Database.open(path.copy())!
+    older(legacy)
     legacy.execute_script("DROP INDEX world_batch; ALTER TABLE operations DROP COLUMN batch_row; DROP TRIGGER replayed; DROP TABLE watch_gaps; PRAGMA user_version=1;")!
     legacy.close()!
     var middle = Store.open(path.copy())!
@@ -372,6 +373,7 @@ fn world_rows(path: String) {
     first.close()!
     // Simulate a journal written before batch coordinates had an index.
     let legacy = Database.open(path.copy())!
+    older(legacy)
     legacy.execute_script("DROP INDEX world_batch; ALTER TABLE operations DROP COLUMN batch_row; PRAGMA user_version=2;")!
     legacy.close()!
     let reopened = Store.open(path.copy())!
@@ -387,7 +389,7 @@ fn world_rows(path: String) {
 fn capacity(path: String) {
     let store = Store.open(path)!
     // Each outstanding request reserves its full possible receipt, even with no intent body.
-    for i in 0..32 { assert(store.begin("a", "{i}", [1], [])!.fresh) }
+    for i in 0..33 { assert(store.begin("a", "{i}", [1], [])!.fresh) }
     assert(match store.begin("a", "full", [1], []) { ok(_) => false, err(_) => true })
     assert(store.lookup("a", "full")! == none)
     assert(not store.begin("a", "0", [1], [])!.fresh)
@@ -543,6 +545,60 @@ fn ephemeral() {
     empty.close()!
 }
 
+// Takes a journal back to the format before receipts could expire.
+fn older(db: Database) {
+    db.execute_script(#"
+        DROP INDEX finished; DROP TRIGGER reserve_result; DROP TRIGGER size_result; DROP TRIGGER release_result;
+        ALTER TABLE operations DROP COLUMN expired;
+        CREATE TABLE before (singleton INTEGER PRIMARY KEY CHECK(singleton=1), session INTEGER NOT NULL, reserved INTEGER NOT NULL, weight INTEGER NOT NULL,
+            operations INTEGER NOT NULL CHECK(operations BETWEEN 0 AND 16384), claimed INTEGER NOT NULL CHECK(claimed BETWEEN 0 AND 134217728));
+        INSERT INTO before SELECT singleton,session,reserved,weight,operations,claimed-512*operations FROM state;
+        DROP TABLE state; ALTER TABLE before RENAME TO state;
+        CREATE TRIGGER reserve_result AFTER INSERT ON operations BEGIN UPDATE state SET operations=operations+1, claimed=claimed+4194304+length(NEW.intent); END;
+        CREATE TRIGGER size_result AFTER UPDATE OF receipt ON operations WHEN OLD.receipt IS NULL BEGIN UPDATE state SET claimed=claimed-4194304+length(NEW.receipt); END;
+        CREATE TRIGGER release_result AFTER DELETE ON operations BEGIN
+            UPDATE state SET operations=operations-1, claimed=claimed-length(OLD.intent)-coalesce(length(OLD.receipt),4194304); END;
+        "#)!
+}
+
+// Long past what fits. The newest receipts stay, and an old request is still known for what it was.
+fn expiry() {
+    let store = Store.memory()!
+    var large = List<u8>()
+    for _ in 0..1048576 { large.push(7) }
+    assert(store.begin("a", "waiting", [9], [9])!.fresh)
+    for n in 0..400 {
+        assert(store.begin("a", "{n}", [1, u8.wrap(n)], [5])!.fresh, "no room for {n}")
+        store.finish("a", "{n}", [1, u8.wrap(n)], large)!
+    }
+    let first = store.lookup("a", "0")!!
+    assert(first.expired and first.receipt == none and first.intent == [5] and first.digest.len() == 64)
+    let again = store.begin("a", "0", [1, 0], [5])!
+    assert(not again.fresh and not again.conflict and again.expired)
+    assert(store.begin("a", "0", [2, 0], [5])!.conflict)
+    assert(match store.withdraw("a", "0", [1, 0]) { ok => false, err(_) => true })
+    store.finish("a", "0", [1, 0], [3])!
+    assert(store.lookup("a", "0")!!.receipt == none)
+    let last = store.lookup("a", "399")!!
+    assert(not last.expired and last.receipt == some(large.copy()))
+    // One that hasn't finished is never touched.
+    assert(store.lookup("a", "waiting")!!.receipt == none and not store.lookup("a", "waiting")!!.expired)
+    store.finish("a", "waiting", [9], [8])!
+    assert(store.lookup("a", "waiting")!!.receipt == some([8u8]))
+    store.close()!
+}
+
+// A rollback has a request for each block, so many more than an earlier format's 16,384 have to fit.
+fn many() {
+    let store = Store.memory()!
+    for n in 0..40000 {
+        assert(store.begin("a", "{n}", [1], [5])!.fresh, "no room for {n}")
+        store.finish("a", "{n}", [1], [6, 7])!
+    }
+    assert(store.lookup("a", "0")!!.receipt == some([6u8, 7]))
+    store.close()!
+}
+
 fn totals(path: String) -> (i64, i64) {
     let db = Database.open(path)!
     let row = db.query_one("SELECT operations,claimed FROM state")!!
@@ -562,10 +618,12 @@ fn withdrawals(path: String) {
     store.finish("a", "kept", [1], [4, 5, 6])!
     assert(store.begin("a", "open", [1], [2])!.fresh)
     store.close()!
-    assert(totals(path) == (2i64, 4194310i64))
-    for version in 1..4 {
+    assert(totals(path) == (2i64, 4195334i64))
+    for version in 1..5 {
         let old = Database.open(path.copy())!
-        old.execute_script("DROP TRIGGER release_result; UPDATE state SET operations=40, claimed=134217728; PRAGMA user_version={version};")!
+        older(old)
+        if version < 4 { old.execute_script("DROP TRIGGER release_result; UPDATE state SET operations=40, claimed=134217728;")! }
+        old.execute_script("PRAGMA user_version={version};")!
         if version == 1 { old.execute_script("DROP TRIGGER replayed; DROP TABLE watch_gaps;")! }
         if version < 3 { old.execute_script("DROP INDEX world_batch; ALTER TABLE operations DROP COLUMN batch_row;")! }
         old.close()!
@@ -574,7 +632,7 @@ fn withdrawals(path: String) {
         assert(again.begin("a", "next", [1], [])!.fresh)
         again.withdraw("a", "next", [1])!
         again.close()!
-        assert(totals(path) == (2i64, 4194310i64), "the journal of version {version} was counted again")
+        assert(totals(path) == (2i64, 4195334i64), "the journal of version {version} was counted again")
     }
 }
 
@@ -606,6 +664,8 @@ pub fn main() {
     world_rows("{dir}/batch.sqlite")
     capacity("{dir}/capacity.sqlite")
     withdrawals("{dir}/withdrawals.sqlite")
+    expiry()
+    many()
     let other = Database.open("{dir}/other.sqlite")!
     other.execute_script("CREATE TABLE existing(x INTEGER); INSERT INTO existing VALUES(42); PRAGMA user_version = 1;")!
     let mode = other.query("PRAGMA journal_mode")!
