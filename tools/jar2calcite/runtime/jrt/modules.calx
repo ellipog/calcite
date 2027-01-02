@@ -1,7 +1,8 @@
 module jrt.modules
 
 import jrt.base.{JAVA_VERSION, NULL, Ref, Thrown}
-import jrt.classes.{ANNOTATION_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_CALLER_EXCEPTION, MODULE, MODULE_CONFIGURATION, MODULE_DESCRIPTOR, MODULE_LAYER, MODULE_REFERENCE, RESOLVED_MODULE}
+import jrt.boxes.{int_box}
+import jrt.classes.{ANNOTATION_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_CALLER_EXCEPTION, MODULE, MODULE_CONFIGURATION, MODULE_DESCRIPTOR, MODULE_LAYER, MODULE_REFERENCE, MODULE_VERSION, RESOLVED_MODULE}
 import jrt.data.{Data, Items}
 import jrt.game.{elements}
 import jrt.loaders.{loader_of, loader_resource_stream}
@@ -590,6 +591,14 @@ pub fn raw_version(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return try optional_of(mut vm, version)
 }
 
+//@ java/lang/module/ModuleDescriptor.version()Ljava/util/Optional;
+pub fn descriptor_version(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let raw = vm.new_text(String(JAVA_VERSION))
+    let parsed = try version_parse(mut vm, raw)
+    return try optional_of(mut vm, parsed)
+}
+
 //@ java/lang/module/ModuleDescriptor.packages()Ljava/util/Set;
 pub fn described_packages(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let name = try vm.text(try vm.get_r(this, 0))
@@ -607,4 +616,319 @@ pub fn described_name(vm: Vm, this: Ref) -> Ref ! Thrown {
 pub fn is_loose(vm: Vm, this: Ref) -> bool ! Thrown {
     try vm.not_null(this)
     return false
+}
+
+// `ModuleDescriptor$Version`. refs: raw string, pre-release text or null, build text or null, optional text or null.
+const VER_RAW: usize = 0
+const VER_PRE: usize = 1
+const VER_BUILD: usize = 2
+const VER_OPTIONAL: usize = 3
+
+enum VersionToken {
+    Num(i32)
+    Str(String)
+}
+
+struct ParsedVersion {
+    sequence: List<VersionToken>
+    pre: List<VersionToken>
+    build: List<VersionToken>
+    pre_text: String?
+    build_text: String?
+    opt_text: String?
+}
+
+fn is_ascii_digit(c: rune) -> bool {
+    return c >= '0' and c <= '9'
+}
+
+fn runes_slice(chars: List<rune>, start: usize, end: usize) -> String {
+    var out = String()
+    for k in start..end {
+        out.push(chars[k])
+    }
+    return out
+}
+
+fn take_number(chars: List<rune>, at: mut usize) -> VersionToken {
+    var d = i32(chars[at]) - 48
+    at += 1
+    while at < chars.len() and is_ascii_digit(chars[at]) {
+        d = i32.wrap(i64(d) * 10 + i64(i32(chars[at]) - 48))
+        at += 1
+    }
+    return VersionToken.Num(d)
+}
+
+fn take_word(chars: List<rune>, at: mut usize) -> VersionToken {
+    let start = at
+    at += 1
+    while at < chars.len() {
+        let c = chars[at]
+        if c != '.' and c != '-' and c != '+' and not is_ascii_digit(c) {
+            at += 1
+            continue
+        }
+        break
+    }
+    return VersionToken.Str(runes_slice(chars, start, at))
+}
+
+// OpenJDK 25 `java.lang.module.ModuleDescriptor$Version` parser (including JDK-8250677 behavior where
+// `+` terminating the version sequence falls into the `pre` loop and punctuation tokens are skipped).
+fn parse_version_string(raw: String) -> ParsedVersion ! String {
+    var chars: List<rune> = []
+    for r in raw.runes() {
+        chars.push(r)
+    }
+    let n = chars.len()
+    if n == 0 {
+        fail "Empty version string"
+    }
+    var i: usize = 0
+    var c = chars[0]
+    if not is_ascii_digit(c) {
+        fail "{raw}: Version string does not start with a number"
+    }
+    var sequence: List<VersionToken> = []
+    var pre: List<VersionToken> = []
+    var build: List<VersionToken> = []
+
+    sequence.push(take_number(chars, mut i))
+
+    while i < n {
+        c = chars[i]
+        if c == '.' {
+            i += 1
+            continue
+        }
+        if c == '-' or c == '+' {
+            i += 1
+            break
+        }
+        if is_ascii_digit(c) {
+            sequence.push(take_number(chars, mut i))
+        } else {
+            sequence.push(take_word(chars, mut i))
+        }
+    }
+
+    if c == '-' and i >= n {
+        fail "{raw}: Empty pre-release"
+    }
+
+    var pre_start = n
+    var pre_end: usize = 0
+    while i < n {
+        c = chars[i]
+        if c == '.' or c == '-' {
+            i += 1
+            continue
+        }
+        if c == '+' {
+            i += 1
+            break
+        }
+        if pre_start == n {
+            pre_start = i
+        }
+        if is_ascii_digit(c) {
+            pre.push(take_number(chars, mut i))
+        } else {
+            pre.push(take_word(chars, mut i))
+        }
+        pre_end = i
+    }
+
+    if c == '+' and i >= n {
+        fail "{raw}: Empty pre-release"
+    }
+
+    var build_start = n
+    var build_end: usize = 0
+    while i < n {
+        c = chars[i]
+        if c == '.' or c == '-' or c == '+' {
+            i += 1
+            continue
+        }
+        if build_start == n {
+            build_start = i
+        }
+        if is_ascii_digit(c) {
+            build.push(take_number(chars, mut i))
+        } else {
+            build.push(take_word(chars, mut i))
+        }
+        build_end = i
+    }
+
+    var pre_text: String? = none
+    if not pre.is_empty() and pre_start < pre_end {
+        pre_text = some(runes_slice(chars, pre_start, pre_end))
+    }
+    var build_text: String? = none
+    var opt_text: String? = none
+    if not build.is_empty() and build_start < build_end {
+        let whole_build = runes_slice(chars, build_start, build_end)
+        if let (b, opt) = whole_build.split_once("-") {
+            build_text = some(b)
+            opt_text = some(opt)
+        } else {
+            build_text = some(whole_build)
+        }
+    }
+    return ParsedVersion {
+        sequence: sequence,
+        pre: pre,
+        build: build,
+        pre_text: pre_text,
+        build_text: build_text,
+        opt_text: opt_text,
+    }
+}
+
+fn cmp_text(a: String, b: String) -> i32 {
+    if a < b { return -1 }
+    if a > b { return 1 }
+    return 0
+}
+
+fn cmp_token_lists(ts1: List<VersionToken>, ts2: List<VersionToken>) -> i32 {
+    let n = if ts1.len() < ts2.len() { ts1.len() } else { ts2.len() }
+    for k in 0..n {
+        let c = match (ts1[k].copy(), ts2[k].copy()) {
+            (Num(x), Num(y)) => if x < y { -1 } else if x > y { 1 } else { 0 },
+            (Str(x), Str(y)) => cmp_text(x, y),
+            (Num(x), Str(y)) => cmp_text("{x}", y),
+            (Str(x), Num(y)) => cmp_text(x, "{y}"),
+        }
+        if c != 0 {
+            return c
+        }
+    }
+    if ts1.len() > ts2.len() {
+        for k in n..ts1.len() {
+            if let Num(v) = ts1[k] {
+                if v == 0 {
+                    continue
+                }
+            }
+            return i32.wrap(i64.wrap(ts1.len()) - i64.wrap(ts2.len()))
+        }
+    } else if ts2.len() > ts1.len() {
+        for k in n..ts2.len() {
+            if let Num(v) = ts2[k] {
+                if v == 0 {
+                    continue
+                }
+            }
+            return i32.wrap(i64.wrap(ts1.len()) - i64.wrap(ts2.len()))
+        }
+    }
+    return 0
+}
+
+fn cmp_parsed_versions(a: ParsedVersion, b: ParsedVersion) -> i32 {
+    let c = cmp_token_lists(a.sequence, b.sequence)
+    if c != 0 {
+        return c
+    }
+    if a.pre.is_empty() {
+        if not b.pre.is_empty() {
+            return 1
+        }
+    } else if b.pre.is_empty() {
+        return -1
+    }
+    let p = cmp_token_lists(a.pre, b.pre)
+    if p != 0 {
+        return p
+    }
+    return cmp_token_lists(a.build, b.build)
+}
+
+//@ java/lang/module/ModuleDescriptor$Version.parse(Ljava/lang/String;)Ljava/lang/module/ModuleDescriptor$Version;
+pub fn version_parse(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    if text == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Null version string")
+    }
+    let raw = try vm.text(text)
+    let parsed = match parse_version_string(raw.copy()) {
+        ok(p) => p,
+        err(msg) => fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, msg),
+    }
+    let made = vm.new_object(MODULE_VERSION)
+    let raw_ref = vm.new_text(raw)
+    vm.put_r(made, VER_RAW, raw_ref)
+    if let p = parsed.pre_text {
+        let pr = vm.new_text(p.copy())
+        vm.put_r(made, VER_PRE, pr)
+    }
+    if let b = parsed.build_text {
+        let br = vm.new_text(b.copy())
+        vm.put_r(made, VER_BUILD, br)
+    }
+    if let o = parsed.opt_text {
+        let or_ref = vm.new_text(o.copy())
+        vm.put_r(made, VER_OPTIONAL, or_ref)
+    }
+    return made
+}
+
+//@ java/lang/module/ModuleDescriptor$Version.compareTo(Ljava/lang/module/ModuleDescriptor$Version;)I
+//@ java/lang/module/ModuleDescriptor$Version.compareTo(Ljava/lang/Object;)I
+pub fn version_compare(vm: Vm, this: Ref, other: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(other)
+    let that = try vm.cast(other, MODULE_VERSION)
+    let ok(a) = parse_version_string(try vm.text(try vm.get_r(this, VER_RAW))) else return 0
+    let ok(b) = parse_version_string(try vm.text(try vm.get_r(that, VER_RAW))) else return 0
+    return cmp_parsed_versions(a, b)
+}
+
+//@ java/lang/module/ModuleDescriptor$Version.equals(Ljava/lang/Object;)Z
+pub fn version_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if other == NULL or not vm.is_a(other, MODULE_VERSION) {
+        return false
+    }
+    return (try version_compare(vm, this, other)) == 0
+}
+
+//@ java/lang/module/ModuleDescriptor$Version.hashCode()I
+pub fn version_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let raw = try vm.text(try vm.get_r(this, VER_RAW))
+    return raw.java_hash()
+}
+
+//@ java/lang/module/ModuleDescriptor$Version.toString()Ljava/lang/String;
+pub fn version_to_string(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, VER_RAW)
+}
+
+//@ java/lang/module/ModuleDescriptor$Version.pre()Ljava/util/Optional;
+pub fn version_pre(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let pre = try vm.get_r(this, VER_PRE)
+    return if pre == NULL { empty(mut vm) } else { try optional_of(mut vm, pre) }
+}
+
+//@ java/lang/module/ModuleDescriptor$Version.build()Ljava/util/Optional;
+pub fn version_build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let build = try vm.get_r(this, VER_BUILD)
+    if build == NULL {
+        return empty(mut vm)
+    }
+    let text = try vm.text(build)
+    if let num = i32.parse(text) {
+        let boxed = int_box(mut vm, num)
+        return try optional_of(mut vm, boxed)
+    }
+    return try optional_of(mut vm, build)
+}
+
+//@ java/lang/module/ModuleDescriptor$Version.optional()Ljava/util/Optional;
+pub fn version_optional(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let opt = try vm.get_r(this, VER_OPTIONAL)
+    return if opt == NULL { empty(mut vm) } else { try optional_of(mut vm, opt) }
 }
