@@ -4435,6 +4435,22 @@ fn a_message_the_tick_stopped_comes_once_more() {
 }
 
 @test
+fn same_tick_messages_wait_behind_a_stopped_one() {
+    var rx = Receiver<u64>()
+    var host = mail_host("cut-mail-fifo", rx.sender())
+    host.mail.push_last(letter(1))
+    host.mail.push_last(letter(2))
+    host.new_tick()
+    stop_next(mut host)
+    host.global_services(1, 1, 0, Snapshot {})
+    assert(all_got(mut rx) == [1u64] and host.late.len() == 2, "later same-tick message must wait: {host.late.len()}")
+    host.new_tick()
+    host.global_services(2, 2, 0, Snapshot {})
+    let next = all_got(mut rx)
+    assert(next == [1u64, 2u64] and host.late.is_empty(), "FIFO order next tick: {next}")
+}
+
+@test
 fn a_task_the_tick_stopped_runs_once_more() {
     var rx = Receiver<u64>()
     var host = mail_host("cut-task", rx.sender())
@@ -4511,6 +4527,16 @@ fn a_result_the_tick_had_no_time_for_comes_the_next() {
     }
     host.new_tick()
     assert(host.cut_io(mut tape).is_empty() and host.services!.value.io.handles_of("mail").is_empty(), "each comes once")
+}
+
+@test
+fn dropping_a_plugin_frees_its_late_io_bytes() {
+    let rx = Receiver<u64>()
+    var host = mail_host("drop-late-io", rx.sender())
+    host.late_io.push(Completion { op: 1, plugin: String("mail"), callback: 1, result: [1u8, 2u8, 3u8, 4u8] })
+    host.late_io_bytes = 4
+    host.drop_services(String("mail"))
+    assert(host.late_io.is_empty() and host.late_io_bytes == 0, "late_io_bytes={host.late_io_bytes}")
 }
 
 @test
@@ -10696,6 +10722,13 @@ impl PluginHost {
         self.late_bytes = 0
         for d in self.late { self.late_bytes += d.message.payload.len() }
         self.late_io.retain(|c| c.plugin != id)
+        var io_bytes: usize = 0
+        if let s = self.services {
+            for c in self.late_io {
+                if s.value.io.streams(c.op) { io_bytes += c.result.len() }
+            }
+        }
+        self.late_io_bytes = io_bytes
         if let s = mut self.services {
             s.value.remove_plugin(id)
         }
@@ -11311,6 +11344,17 @@ impl PluginHost {
     fn deliver(mut self, d: own Delivery) {
         let i = self.find(d.message.plugin) else return
         if not self.plugins[i].enabled { return }
+        var deferred = false
+        for h in self.late {
+            if h.message.plugin == d.message.plugin {
+                deferred = true
+                break
+            }
+        }
+        if deferred {
+            self.hold(d)
+            return
+        }
         let bound = match d.message.target {
             Target.Global => true,
             Target.Player(id) => self.bind_target(id),
