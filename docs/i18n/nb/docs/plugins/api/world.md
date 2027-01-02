@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `name` | `str` | Den nye dimensjonens ID i pluginens navnerom. |
-| `settings` | `bytes` | En NBT-compound med strengene `dimension_type` og `generator` (ID for støyinnstillinger i vanilla), `seed` som long og eventuelt strengene `storage` (standard er `anvil`, ellers navnet fra en plugins `storage_claim`) og `source` (navn på en Anvil-mal, bare brukt med `anvil` og hvis målet ikke finnes). Fra API 1.11 kan strengen `like` navngi en lastet verden i stedet for `dimension_type`, `generator` og `seed`. Den nye verdenen genereres da som den, uten at pluginen får vite seedet. |
+| `settings` | `bytes` | En NBT-compound med strengene `dimension_type` og `generator` (ID for støyinnstillinger i vanilla eller `minecraft:flat`), `seed` som long og eventuelt strengene `storage` (standard er `anvil`, ellers navnet fra en plugins `storage_claim`) og `source` (navn på en Anvil-mal, bare brukt med `anvil` og hvis målet ikke finnes). Fra API 1.11 kan strengen `like` navngi en lastet verden i stedet for `dimension_type`, `generator` og `seed`. Den nye verdenen genereres da som den, uten at pluginen får vite seedet. Fra API 1.186 kopierer `source_area`, en int-array med minste x og z og største x og z i blokker, bare de regionfilene i malen som har en blokk i det området. Resten genereres, og malens tvangslastede chunker blir ikke med. Det ignoreres når verdenen allerede finnes, slik `source` blir. Fra API 1.188 kopierer den valgfrie strengen `snapshot` et øyeblikksbilde inn i en ny Anvil-verden i samme navnerom med samsvarende innstillinger og uten leverandørbindinger (for eksempel `vault:arena`); eldre servere ignorerer den. For `minecraft:flat` kreves `flat` med `biome` og `layers`. Ved støygenerering kan `biome` angi ett fast biom. Begge godtar `structures` (`0b` eller `1b`). Utelat disse valgene med `like` og behold dem uendret når verden åpnes igjen. |
 
 Resultat: [`handle:world`](README.md#handles). Verdenen som venter på å bli åpnet.
 
@@ -476,7 +476,7 @@ Resultat: `bytes`. Little-endian: `i64`-nummeret å lese videre fra, `i64`-numme
 
 ## world_guards_set
 
-Erstatter boksene i en verden denne pluginen beskytter. Serveren avviser selv det en boks nekter, uten å kalle pluginen, på hver tråd som kjører verdenen, og fortsetter med det om pluginen slås av etter en feil eller av budsjettet. Boksene gjelder fra neste tick til de erstattes eller pluginen lastes ut. En omlasting beholder dem, og det gjør en omstart også: de lagres med verdenen og gjelder før dens første tick. Boksene til en plugin som ikke er der, venter på den. Blant en plugins bokser avgjør den med høyest prioritet som sier noe om en årsak, og en avvisning vinner ved likhet; ingen boks kan tillate det en annen plugins boks avviser. Årsakene en boks kan nevne, er 2 det en annen plugin endrer, 3 det en kommando endrer, 4 TNT, 5 creepere, 6 ildkuler, 7 wither, 8 andre eksplosjoner, 9 ild som sprer seg, 10 ild som brenner bort blokker, 11 lava som tenner ild, 12 lyn, 13 vann, 14 lava, 15 lava eller vann som blir til stein eller is, 16 stempler, 17 fallende blokker, 18 utskytere, 20 mobs, 21 vekst, også med beinmel, 22 gress, sopp og sculk som sprer seg, 23 løv, koraller, gress og nylium som dør, 24 snø og is som dannes, 25 snø og is som smelter, 26 dyrket jord som tørker, og 27 kobber som anløper. Fire til er ikke blokkendringer: 32 en spiller som skader en annen når en av dem er i boksen, 33 mobs som dukker opp av seg selv eller fra en mobskaper, 34 all skade på en spiller, og 35 rammer, malerier, rustningsstativer, fartøyer og End-krystaller som skades av et prosjektil, en mob eller en eksplosjon. Resten er det spillere gjør, som en boks avviser for alle andre enn medlemmene: 36 å ødelegge blokker, det som henger, stativer og fartøyer, 37 å plassere eller endre dem, 38 å bruke dører, knapper, spaker, senger og arbeidsbenker, 39 å åpne det som holder items, selv om boka på en lesepult kan leses, 40 å bruke mobs og fartøyer, 41 å skade dyr, 42 å skade monstre, 43 å tråkke ned dyrket jord, skilpaddeegg og is, 44 trykkplater, snubletråder og store dryppblader, 45 å gå inn i boksen og 46 ut av den, til fots, ridende, gjennom en portal eller flyttet av en annen plugin, 47 å slippe items, 48 å plukke dem opp, og 49 en enderperle eller korusfrukt derfra eller dit. Det samme gjelder 53, å komme til boksen med en kommandos teleportering, ved å bli med eller ved å gjenoppstå. En som ville blitt med eller gjenoppstått der, havner ved verdenens startpunkt, selv om en boks avviser det også. En spillers skudd mot en blokk regnes som spillerens egen handling, også etter at spilleren har gått, og det samme gjelder når det spilleren rir på, går over noe av 44. Skudd fra en utskyter eller en mob og items som er sluppet, er ingens. Medlemmer slipper også 2 og 3, og ingen boks stopper sin egen plugin. De siste er 50 en spiller som skades av et fall, 51 en spiller som skades av en mob, 52 monstre som dukker opp der andre mobs får lov, 54 å bli frisk av mat eller i fredelig modus, og 55 å bli sulten, de to siste også for medlemmer. Både 2 og 3 omfatter å legge til, flytte, skade og fjerne andre entiteter enn spillere, og å endre dataene og itemene deres. En eksplosjon en boks avviser, sparer også rammene, maleriene, stativene, fartøyene og itemene på bakken i den. Alt en boks med en liste over typer sier, gjelder bare dem, eller alt unntatt dem, og resten overlater den til boksene under. Den kan nevne 4 til 8, om entiteten som eksploderer, som senger og livsankre ikke har; 20, om moben; 21, 22, 23 og 25, om blokken som vokser, sprer seg, dør eller smelter, eller det stedet dens blir til; 24, om det som dannes; 33 og 52, om moben; 35 og 40 til 42, om entiteten; 36, om blokken eller entiteten som ødelegges; 37, om blokken som plasseres eller endres, entiteten som settes opp eller endres, eller itemet som brukes der den har noe med det å gjøre, noe den ikke har når man stiller en forsterker, plukker bær eller dreier det som er i en ramme; 38, 39, 43 og 44, om blokken, eller entiteten som åpnes; og 49, om itemet. Et navn gjelder i alle registre som har det, et som ingen av dem har, gjelder ingenting, og en tagg står for det den inneholder, også etter `/reload`. Bokser med samme nummer er ett sted for det som kommer utenfra. Returnerer `bad_argument` for en feilformet boks, en melding som er for lang til å vises, lister som er lengre enn de får være, eller en annen årsak, og for en årsak som ikke handler om noen type, i en boks med en liste over typer. En melding som er en tekstkomponent, feiler slik `player_send` gjør: med `bad_layout` for byte som ikke er NBT, `bad_argument` for en som ikke er en komponent, og `wrong_phase` før serveren kan lese en.
+Erstatter boksene i en verden denne pluginen beskytter. Serveren avviser selv det en boks nekter, uten å kalle pluginen, på hver tråd som kjører verdenen, og fortsetter med det om pluginen slås av etter en feil eller av budsjettet. Boksene gjelder fra neste tick til de erstattes eller pluginen lastes ut. En omlasting beholder dem, og det gjør en omstart også: de lagres med verdenen og gjelder før dens første tick. Boksene til en plugin som ikke er der, venter på den. Blant en plugins bokser avgjør den med høyest prioritet som sier noe om en årsak, og en avvisning vinner ved likhet; ingen boks kan tillate det en annen plugins boks avviser. Årsakene en boks kan nevne, er 2 det en annen plugin endrer, 3 det en kommando endrer, 4 TNT, 5 creepere, 6 ildkuler, 7 wither, 8 andre eksplosjoner, 9 ild som sprer seg, 10 ild som brenner bort blokker, 11 lava som tenner ild, 12 lyn, 13 vann, 14 lava, 15 lava eller vann som blir til stein eller is, 16 stempler, 17 fallende blokker, 18 utskytere, 20 mobs, 21 vekst, også med beinmel, 22 gress, sopp og sculk som sprer seg, 23 løv, koraller, gress og nylium som dør, 24 snø og is som dannes, 25 snø og is som smelter, 26 dyrket jord som tørker, og 27 kobber som anløper. Kode 29 gjelder tenning av en Nether-portal. Et forbud ett sted innenfor rammen stopper hele portalen. Ilden er utgangspunktet. Fire til er ikke blokkendringer: 32 en spiller som skader en annen når en av dem er i boksen, 33 mobs som dukker opp av seg selv eller fra en mobskaper, 34 all skade på en spiller, og 35 rammer, malerier, rustningsstativer, fartøyer og End-krystaller som skades av et prosjektil, en mob eller en eksplosjon. Resten er det spillere gjør, som en boks avviser for alle andre enn medlemmene: 36 å ødelegge blokker, det som henger, stativer og fartøyer, 37 å plassere eller endre dem, 38 å bruke dører, knapper, spaker, senger og arbeidsbenker, 39 å åpne det som holder items, selv om boka på en lesepult kan leses, 40 å bruke mobs og fartøyer, 41 å skade dyr, 42 å skade monstre, 43 å tråkke ned dyrket jord, skilpaddeegg og is, 44 trykkplater, snubletråder og store dryppblader, 45 å gå inn i boksen og 46 ut av den, til fots, ridende, gjennom en portal eller flyttet av en annen plugin, 47 å slippe items, 48 å plukke dem opp, og 49 en enderperle eller korusfrukt derfra eller dit. Det samme gjelder 53, å komme til boksen med en kommandos teleportering, ved å bli med eller ved å gjenoppstå. En som ville blitt med eller gjenoppstått der, havner ved verdenens startpunkt, selv om en boks avviser det også. En spillers skudd mot en blokk regnes som spillerens egen handling, også etter at spilleren har gått, og det samme gjelder når det spilleren rir på, går over noe av 44. Skudd fra en utskyter eller en mob og items som er sluppet, er ingens. Medlemmer slipper også 2 og 3, og ingen boks stopper sin egen plugin. De siste er 50 en spiller som skades av et fall, 51 en spiller som skades av en mob, 52 monstre som dukker opp der andre mobs får lov, 54 å bli frisk av mat eller i fredelig modus, og 55 å bli sulten, de to siste også for medlemmer. Både 2 og 3 omfatter å legge til, flytte, skade og fjerne andre entiteter enn spillere, og å endre dataene og itemene deres. En eksplosjon en boks avviser, sparer også rammene, maleriene, stativene, fartøyene og itemene på bakken i den. Alt en boks med en liste over typer sier, gjelder bare dem, eller alt unntatt dem, og resten overlater den til boksene under. Den kan nevne 4 til 8, om entiteten som eksploderer, som senger og livsankre ikke har; 20, om moben; 21, 22, 23 og 25, om blokken som vokser, sprer seg, dør eller smelter, eller det stedet dens blir til; 24, om det som dannes; 33 og 52, om moben; 35 og 40 til 42, om entiteten; 36, om blokken eller entiteten som ødelegges; 37, om blokken som plasseres eller endres, entiteten som settes opp eller endres, eller itemet som brukes der den har noe med det å gjøre, noe den ikke har når man stiller en forsterker, plukker bær eller dreier det som er i en ramme; 38, 39, 43 og 44, om blokken, eller entiteten som åpnes; og 49, om itemet. Et navn gjelder i alle registre som har det, et som ingen av dem har, gjelder ingenting, og en tagg står for det den inneholder, også etter `/reload`. Bokser med samme nummer er ett sted for det som kommer utenfra. Returnerer `bad_argument` for en feilformet boks, en melding som er for lang til å vises, lister som er lengre enn de får være, eller en annen årsak, og for en årsak som ikke handler om noen type, i en boks med en liste over typer. En melding som er en tekstkomponent, feiler slik `player_send` gjør: med `bad_layout` for byte som ikke er NBT, `bad_argument` for en som ikke er en komponent, og `wrong_phase` før serveren kan lese en.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -703,7 +703,7 @@ Resultat: [`layout:WorldState`](types.md#worldstate). Verdenens tilstand.
 
 ## world_game_rule
 
-Leser en spillregel i en innlastet verden. Verdenene deler reglene, men `pvp` og `spawn_mobs` gir det `world_set_pvp` og `world_set_spawning` har satt for denne verdenen. Gir `not_found` for en regel serveren ikke har, eller en regel der eksperimentet er slått av, `stale_handle` for en verden som ikke er lastet inn, `pending` for en som fortsatt åpnes, `io_error` for en som ikke kunne åpnes, `bad_handle` for et handle som ikke tilhører en verden, og `wrong_phase` mens pluginen lastes.
+Leser en spillregel i en innlastet verden. For `pvp`, `spawn_mobs` og `natural_health_regeneration` får du verdien for denne verdenen hvis en plugin har satt den. Gir `not_found` for en regel serveren ikke har, eller en regel der eksperimentet er slått av, `stale_handle` for en verden som ikke er lastet inn, `pending` for en som fortsatt åpnes, `io_error` for en som ikke kunne åpnes, `bad_handle` for et handle som ikke tilhører en verden, og `wrong_phase` mens pluginen lastes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -875,7 +875,7 @@ int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uin
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Målverdenen. |
 | `chunks` | `bytes` | Ett til seksten par chunkkoordinater. Hvert par er X fulgt av Z som `i32` i little-endian-rekkefølge fra og med -1875000 til og med 1874999. |
-| `flags` | `u32` | 0. Andre biter gir `bad_argument`. |
+| `flags` | `u32` | Bit 0 fornyer klare billetter innenfor serverens grense. Andre biter gir `bad_argument`. |
 
 Resultat: `i64`. Et positivt nummer for denne forespørselen, som også står i `terrain_result`.
 
@@ -956,5 +956,100 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Den lastede verdenen. |
+
+Returnerer 0 når kallet lykkes.
+
+## world_feature_preview
+
+Setter i kø en prøve av en feature, for eksempel `minecraft:oak`, hvor som helst i en verden, uten å endre verdenen. Den laster de ni chunkene rundt posisjonen, og en verden prøver én feature per tick. Følg den med `world_edit_read`, som gir blokkene og blokkenhetsdataene den ville satt, som rader `world_edit` tar imot, og glem den med `world_edit_end`. Hver rad forventer blokken som var der. Sendt gjennom `world_edit` respekterer radene derfor boksene til andre plugins, kan angres og lar det som er endret siden, være i fred. Features fra datapakker og feature-typer fra plugins virker også. Samme seed i en uendret verden gir de samme radene. Radene er ikke alt `/place feature` gjør: Entiteter er ikke med og telles som mislykket, og blokkticks og nabooppdateringer er heller ikke med. En ukjent feature ender stoppet med -1 i `failed`, og en som feiler underveis, med -2, begge uten rader. Har en stoppet 0 eller mer, var det ikke plass nok, og radene er ufullstendige. En som ikke finner plass, ender som ferdig, vanligvis uten rader. Returnerer `bad_argument` for en ID uten navnerom eller en posisjon utenfor verdenen, og `budget_exceeded` når det ikke er plass igjen eller 64 av pluginens forhåndsvisninger allerede venter i den verdenen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `feature` | `str` | ID-en til featuren, slik `/place feature` tar den. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Hvor den skal prøves. |
+| `seed` | `i64` | Seeden for de tilfeldige valgene. |
+
+Resultat: `i64`. Nummeret på forhåndsvisningen, som for en redigering.
+
+## world_template_list
+
+Verdensmalene serverens eier har lagt i `world-templates`, som `world_create` tar som `source`. Hver er en linje med navnet, et mellomrom og når mappen `region` sist ble endret i Unix-millisekunder, den nyeste først. Senere versjoner kan legge til mer på linjen etter et nytt mellomrom, så les tidspunktet bare frem til det neste. Tidspunktet er når filer sist ble lagt til i eller fjernet fra mappen, så en sikkerhetskopi som oppdateres på stedet, beholder det gamle. En eier kan ha sikkerhetskopier der som en plugin gjenoppretter fra. Den leser disken hver gang, så ikke kall den hver tick. Lister høyst 4 096, som ikke alltid er de nyeste når det finnes flere, og utelater mapper uten en `region`-mappe eller med et navn `source` ikke tar. Returnerer `unsupported` når eieren ikke har satt en mappe, `io_error` hvis den ikke kan leses, og `budget_exceeded` når plugins har ventet for lenge på filer i denne ticken.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Linjene, tomt hvis det ikke er noen.
+
+## world_regenerate
+
+Erstatter øyeblikksbildet før den tomme verdenen genereres på nytt med samme innstillinger. Sjekk som ved `world_snapshot`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.188 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Pluginens dynamiske Anvil-verden. |
+
+Returnerer 0 når kallet lykkes.
+
+## world_set_game_rule
+
+Lagrer regelen ved slutten av tikket bare for denne dimensjonen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Innlastet verden. |
+| `rule` | `str` | Bare `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` eller tom for å arve. |
+
+Returnerer 0 når kallet lykkes.
+
+## world_set_border_effects
+
+Setter varsler og skade sammen. Verdiene må være endelige og ikke negative.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Innlastet verden. |
+| `distance` | `i32` | Varselavstand i blokker. |
+| `ticks` | `i32` | Varseltid i tikk. |
+| `buffer` | `f64` | Trygg avstand utenfor i blokker. |
+| `damage` | `f64` | Skade per blokk utover dette. |
 
 Returnerer 0 når kallet lykkes.

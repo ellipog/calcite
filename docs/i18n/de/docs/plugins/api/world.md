@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `name` | `str` | Die ID der neuen Dimension im Namensraum des Plugins. |
-| `settings` | `bytes` | Ein NBT-Compound mit `dimension_type` (String), `generator` (String, ID der Vanilla-Rauscheinstellungen) und `seed` (Long). Optional sind `storage` (String, standardmäßig `anvil` oder der Name einer `storage_claim`-Registrierung eines Plugins) und `source` (String, Name einer Anvil-Vorlage, nur bei `anvil` und noch nicht vorhandenem Ziel). Ab API 1.11 kann der String `like` anstelle von `dimension_type`, `generator` und `seed` eine geladene Welt benennen. Die neue Welt wird dann auf dieselbe Weise generiert, ohne dass das Plugin den Seed der Vorlage erfährt. |
+| `settings` | `bytes` | Ein NBT-Compound mit `dimension_type` (String), `generator` (String, ID der Vanilla-Rauscheinstellungen oder `minecraft:flat`) und `seed` (Long). Optional sind `storage` (String, standardmäßig `anvil` oder der Name einer `storage_claim`-Registrierung eines Plugins) und `source` (String, Name einer Anvil-Vorlage, nur bei `anvil` und noch nicht vorhandenem Ziel). Ab API 1.11 kann der String `like` anstelle von `dimension_type`, `generator` und `seed` eine geladene Welt benennen. Die neue Welt wird dann auf dieselbe Weise generiert, ohne dass das Plugin den Seed der Vorlage erfährt. Ab API 1.186 kopiert `source_area`, ein Int-Array aus dem kleinsten x und z und dem größten x und z in Blöcken, nur die Regionsdateien der Vorlage, die einen Block dieses Bereichs enthalten. Der Rest wird generiert, und dauerhaft geladene Chunks der Vorlage werden nicht übernommen. Wie `source` wird es ignoriert, wenn es die Welt schon gibt. Ab API 1.188 kopiert der optionale String `snapshot` einen Schnappschuss in eine neue Anvil-Welt im selben Namensraum mit passenden Einstellungen und ohne Provider-Pins (zum Beispiel `vault:arena`); ältere Server ignorieren ihn. Für `minecraft:flat` ist `flat` mit `biome` und `layers` erforderlich. Bei Rauschen legt `biome` ein festes Biom fest. Beide akzeptieren `structures` (`0b` oder `1b`). Diese Optionen bei `like` weglassen und beim erneuten Öffnen beibehalten. |
 
 Ergebnis: [`handle:world`](README.md#handles). Die Welt mit dem Status pending.
 
@@ -476,7 +476,7 @@ Ergebnis: `bytes`. Im Little-Endian-Format folgen die `i64`-Startnummer für den
 
 ## world_guards_set
 
-Ersetzt die Schutzbereiche dieses Plugins in einer Welt. Auf jedem Thread, der die Welt aktualisiert, setzt der Server die Verbote selbst durch, ohne das Plugin aufzurufen. Das gilt auch, wenn ein Fehler oder eine Budgetüberschreitung das Plugin deaktiviert. Die Bereiche gelten ab dem nächsten Tick, bis sie ersetzt werden oder das Plugin entladen wird. Sie überstehen ein Neuladen und einen Neustart, werden mit der Welt gespeichert und sind schon vor dem ersten Tick wirksam. Bei fehlendem Plugin warten sie auf dessen Rückkehr. Unter den Bereichen eines Plugins entscheidet für jede Ursache die Regel mit der höchsten Priorität. Bei Gleichstand hat ein Verbot Vorrang. Kein Plugin kann das Verbot eines anderen aufheben. Für Blockänderungen gelten folgende Ursachencodes. 2 Änderungen durch ein anderes Plugin, 3 Änderungen durch Befehle, 4 TNT, 5 Creeper, 6 Feuerbälle, 7 Wither, 8 andere Explosionen, 9 Feuerausbreitung, 10 Verbrennen von Blöcken, 11 Entzündung durch Lava, 12 Blitzschlag, 13 Wasser, 14 Lava, 15 Umwandlung von Lava oder Wasser in Stein oder Eis, 16 Kolben, 17 fallende Blöcke, 18 Werfer, 20 Mobs, 21 Wachstum auch durch Knochenmehl, 22 Ausbreitung von Gras, Pilzen und Sculk, 23 Absterben von Laub, Korallen, Gras und Nylium, 24 Bildung von Schnee und Eis, 25 Schmelzen von Schnee und Eis, 26 Austrocknen von Ackerboden und 27 Verwitterung von Kupfer. Vier weitere Codes betreffen andere Vorgänge. 32 steht für Schaden zwischen Spielern, wenn mindestens einer im Bereich ist, 33 für natürliches Spawnen von Mobs oder Spawnen durch Spawner, 34 für jeglichen Schaden an Spielern und 35 für Schäden durch Geschosse, Mobs oder Explosionen an Rahmen, Gemälden, Rüstungsständern, Fahrzeugen und Enderkristallen. Bei den folgenden Spieleraktionen gelten Verbote nur für Nichtmitglieder. 36 Abbau von Blöcken und Entfernen hängender Entitäten, Rüstungsständer und Fahrzeuge, 37 Platzieren oder Ändern dieser Objekte, 38 Benutzen von Türen, Knöpfen, Hebeln, Betten und Arbeitsstationen, 39 Öffnen von Behältern, wobei Bücher auf Lesepulten lesbar bleiben, 40 Interaktion mit Mobs und Fahrzeugen, 41 Verletzen von Tieren, 42 Verletzen von Monstern, 43 Zertreten von Ackerboden, Schildkröteneiern und Eis, 44 Auslösen von Druckplatten, Stolperdrähten und großen Tropfblättern, 45 Betreten und 46 Verlassen des Bereichs zu Fuß, reitend, durch ein Portal oder durch ein anderes Plugin, 47 Fallenlassen und 48 Aufheben von Gegenständen sowie 49 Teleportation mit Enderperle oder Chorusfrucht aus dem Bereich oder in ihn hinein. Auch 53 gilt nur für Nichtmitglieder und erfasst die Ankunft per Teleportbefehl, beim Beitritt oder beim Respawn. Wer dort beitreten oder respawnen würde, landet am Weltspawn, selbst wenn dort ebenfalls ein Verbot gilt. Schüsse eines Spielers auf Blöcke werden ihm auch nach seinem Weggang zugerechnet. Dasselbe gilt, wenn sein Reittier oder Fahrzeug einen Auslöser aus 44 aktiviert. Schüsse von Werfern oder Mobs und fallengelassene Gegenstände werden niemandem zugerechnet. Mitglieder sind auch von 2 und 3 ausgenommen. Eigene Schutzbereiche schränken das Plugin selbst nie ein. Die übrigen Codes gelten auch für Mitglieder. 50 Fallschaden an Spielern, 51 Schaden durch Mobs an Spielern, 52 Spawnen von Monstern, wo andere Mobs spawnen dürfen, 54 Heilung durch Nahrung oder im Schwierigkeitsgrad Friedlich und 55 Zunahme des Hungers. Sowohl 2 als auch 3 erfassen das Hinzufügen, Bewegen, Verletzen und Entfernen von Entitäten außer Spielern sowie Änderungen an ihren Daten und Gegenständen. Eine verhinderte Explosion verschont im Bereich auch Rahmen, Gemälde, Rüstungsständer, Fahrzeuge und fallengelassene Gegenstände. Ein Bereich mit einer Typenliste legt alles nur für diese Typen oder für alle außer diesen fest und überlässt den Rest den Bereichen darunter. Er darf folgende Codes nennen. Bei 4 bis 8 zählt die explodierende Entität, die es bei einem Bett oder Seelenanker nicht gibt, bei 20 der Mob, bei 21, 22, 23 und 25 der Block, der wächst, sich ausbreitet, abstirbt oder schmilzt, oder was an seiner Stelle entsteht, bei 24 das, was sich bildet, bei 33 und 52 der Mob, bei 35 und 40 bis 42 die Entität und bei 36 der abgebaute Block oder die entfernte Entität. Bei 37 zählt der platzierte oder geänderte Block, die platzierte oder geänderte Entität oder der benutzte Gegenstand, sofern er eine Rolle spielt. Beim Einstellen eines Verstärkers, beim Pflücken von Beeren und beim Drehen des Inhalts eines Rahmens spielt er keine. Bei 38, 39, 43 und 44 zählt der Block oder die geöffnete Entität und bei 49 der Gegenstand. Ein Name gilt in jeder Registry, die ihn enthält. Ein nirgends vorhandener Name betrifft nichts. Ein Tag umfasst auch nach `/reload` seinen jeweils aktuellen Inhalt. Bereiche mit derselben Nummer gelten für alles, was von außen kommt, als ein Ort. Fehlerhafte Bereiche, zu lange Anzeigetexte oder Listen und andere Ursachencodes liefern `bad_argument`, ebenso Codes ohne Bezug zu einem Typ in einem Bereich mit Typenliste. Eine Nachricht als Textkomponente schlägt wie bei `player_send` fehl. Bytes, die kein NBT sind, liefern `bad_layout`, NBT-Daten, die keine Komponente bilden, `bad_argument`, und solange der Server noch keine Komponente lesen kann, lautet das Ergebnis `wrong_phase`.
+Ersetzt die Schutzbereiche dieses Plugins in einer Welt. Auf jedem Thread, der die Welt aktualisiert, setzt der Server die Verbote selbst durch, ohne das Plugin aufzurufen. Das gilt auch, wenn ein Fehler oder eine Budgetüberschreitung das Plugin deaktiviert. Die Bereiche gelten ab dem nächsten Tick, bis sie ersetzt werden oder das Plugin entladen wird. Sie überstehen ein Neuladen und einen Neustart, werden mit der Welt gespeichert und sind schon vor dem ersten Tick wirksam. Bei fehlendem Plugin warten sie auf dessen Rückkehr. Unter den Bereichen eines Plugins entscheidet für jede Ursache die Regel mit der höchsten Priorität. Bei Gleichstand hat ein Verbot Vorrang. Kein Plugin kann das Verbot eines anderen aufheben. Für Blockänderungen gelten folgende Ursachencodes. 2 Änderungen durch ein anderes Plugin, 3 Änderungen durch Befehle, 4 TNT, 5 Creeper, 6 Feuerbälle, 7 Wither, 8 andere Explosionen, 9 Feuerausbreitung, 10 Verbrennen von Blöcken, 11 Entzündung durch Lava, 12 Blitzschlag, 13 Wasser, 14 Lava, 15 Umwandlung von Lava oder Wasser in Stein oder Eis, 16 Kolben, 17 fallende Blöcke, 18 Werfer, 20 Mobs, 21 Wachstum auch durch Knochenmehl, 22 Ausbreitung von Gras, Pilzen und Sculk, 23 Absterben von Laub, Korallen, Gras und Nylium, 24 Bildung von Schnee und Eis, 25 Schmelzen von Schnee und Eis, 26 Austrocknen von Ackerboden und 27 Verwitterung von Kupfer. Code 29 betrifft das Entzünden eines Netherportals. Ein Verbot an einer Stelle im Rahmen verhindert das ganze Portal. Als Ursprung gilt das Feuer. Vier weitere Codes betreffen andere Vorgänge. 32 steht für Schaden zwischen Spielern, wenn mindestens einer im Bereich ist, 33 für natürliches Spawnen von Mobs oder Spawnen durch Spawner, 34 für jeglichen Schaden an Spielern und 35 für Schäden durch Geschosse, Mobs oder Explosionen an Rahmen, Gemälden, Rüstungsständern, Fahrzeugen und Enderkristallen. Bei den folgenden Spieleraktionen gelten Verbote nur für Nichtmitglieder. 36 Abbau von Blöcken und Entfernen hängender Entitäten, Rüstungsständer und Fahrzeuge, 37 Platzieren oder Ändern dieser Objekte, 38 Benutzen von Türen, Knöpfen, Hebeln, Betten und Arbeitsstationen, 39 Öffnen von Behältern, wobei Bücher auf Lesepulten lesbar bleiben, 40 Interaktion mit Mobs und Fahrzeugen, 41 Verletzen von Tieren, 42 Verletzen von Monstern, 43 Zertreten von Ackerboden, Schildkröteneiern und Eis, 44 Auslösen von Druckplatten, Stolperdrähten und großen Tropfblättern, 45 Betreten und 46 Verlassen des Bereichs zu Fuß, reitend, durch ein Portal oder durch ein anderes Plugin, 47 Fallenlassen und 48 Aufheben von Gegenständen sowie 49 Teleportation mit Enderperle oder Chorusfrucht aus dem Bereich oder in ihn hinein. Auch 53 gilt nur für Nichtmitglieder und erfasst die Ankunft per Teleportbefehl, beim Beitritt oder beim Respawn. Wer dort beitreten oder respawnen würde, landet am Weltspawn, selbst wenn dort ebenfalls ein Verbot gilt. Schüsse eines Spielers auf Blöcke werden ihm auch nach seinem Weggang zugerechnet. Dasselbe gilt, wenn sein Reittier oder Fahrzeug einen Auslöser aus 44 aktiviert. Schüsse von Werfern oder Mobs und fallengelassene Gegenstände werden niemandem zugerechnet. Mitglieder sind auch von 2 und 3 ausgenommen. Eigene Schutzbereiche schränken das Plugin selbst nie ein. Die übrigen Codes gelten auch für Mitglieder. 50 Fallschaden an Spielern, 51 Schaden durch Mobs an Spielern, 52 Spawnen von Monstern, wo andere Mobs spawnen dürfen, 54 Heilung durch Nahrung oder im Schwierigkeitsgrad Friedlich und 55 Zunahme des Hungers. Sowohl 2 als auch 3 erfassen das Hinzufügen, Bewegen, Verletzen und Entfernen von Entitäten außer Spielern sowie Änderungen an ihren Daten und Gegenständen. Eine verhinderte Explosion verschont im Bereich auch Rahmen, Gemälde, Rüstungsständer, Fahrzeuge und fallengelassene Gegenstände. Ein Bereich mit einer Typenliste legt alles nur für diese Typen oder für alle außer diesen fest und überlässt den Rest den Bereichen darunter. Er darf folgende Codes nennen. Bei 4 bis 8 zählt die explodierende Entität, die es bei einem Bett oder Seelenanker nicht gibt, bei 20 der Mob, bei 21, 22, 23 und 25 der Block, der wächst, sich ausbreitet, abstirbt oder schmilzt, oder was an seiner Stelle entsteht, bei 24 das, was sich bildet, bei 33 und 52 der Mob, bei 35 und 40 bis 42 die Entität und bei 36 der abgebaute Block oder die entfernte Entität. Bei 37 zählt der platzierte oder geänderte Block, die platzierte oder geänderte Entität oder der benutzte Gegenstand, sofern er eine Rolle spielt. Beim Einstellen eines Verstärkers, beim Pflücken von Beeren und beim Drehen des Inhalts eines Rahmens spielt er keine. Bei 38, 39, 43 und 44 zählt der Block oder die geöffnete Entität und bei 49 der Gegenstand. Ein Name gilt in jeder Registry, die ihn enthält. Ein nirgends vorhandener Name betrifft nichts. Ein Tag umfasst auch nach `/reload` seinen jeweils aktuellen Inhalt. Bereiche mit derselben Nummer gelten für alles, was von außen kommt, als ein Ort. Fehlerhafte Bereiche, zu lange Anzeigetexte oder Listen und andere Ursachencodes liefern `bad_argument`, ebenso Codes ohne Bezug zu einem Typ in einem Bereich mit Typenliste. Eine Nachricht als Textkomponente schlägt wie bei `player_send` fehl. Bytes, die kein NBT sind, liefern `bad_layout`, NBT-Daten, die keine Komponente bilden, `bad_argument`, und solange der Server noch keine Komponente lesen kann, lautet das Ergebnis `wrong_phase`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -703,7 +703,7 @@ Ergebnis: [`layout:WorldState`](types.md#worldstate). Der Zustand der Welt.
 
 ## world_game_rule
 
-Liest eine Spielregel einer geladenen Welt. Die Regeln gelten weltübergreifend, doch `pvp` und `spawn_mobs` liefern die mit `world_set_pvp` und `world_set_spawning` für diese Welt gesetzten Werte. Bei unbekannter Regel oder deaktiviertem zugehörigem Experiment lautet das Ergebnis `not_found`, bei nicht geladener Welt `stale_handle`, während des Öffnens `pending` und nach fehlgeschlagenem Öffnen `io_error`. Ein Handle, das keine Welt bezeichnet, liefert `bad_handle`, ein Aufruf während des Ladens des Plugins `wrong_phase`.
+Liest eine Spielregel einer geladenen Welt. Für `pvp`, `spawn_mobs` und `natural_health_regeneration` gibt die Funktion den Wert dieser Welt zurück, sofern ein Plugin ihn gesetzt hat. Bei unbekannter Regel oder deaktiviertem zugehörigem Experiment lautet das Ergebnis `not_found`, bei nicht geladener Welt `stale_handle`, während des Öffnens `pending` und nach fehlgeschlagenem Öffnen `io_error`. Ein Handle, das keine Welt bezeichnet, liefert `bad_handle`, ein Aufruf während des Ladens des Plugins `wrong_phase`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -875,7 +875,7 @@ int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uin
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die Zielwelt. |
 | `chunks` | `bytes` | Ein bis sechzehn Paare von Chunk-Koordinaten. Jeweils X und dann Z als `i32` in Little-Endian-Reihenfolge von -1875000 bis 1874999. |
-| `flags` | `u32` | 0. Andere Bits ergeben `bad_argument`. |
+| `flags` | `u32` | Bit 0 verlängert bereite Tickets innerhalb des Serverlimits. Andere Bits ergeben `bad_argument`. |
 
 Ergebnis: `i64`. Eine positive Nummer für diese Anfrage. Das zugehörige `terrain_result` enthält sie ebenfalls.
 
@@ -956,5 +956,100 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+
+Gibt bei Erfolg 0 zurück.
+
+## world_feature_preview
+
+Merkt vor, ein Feature wie `minecraft:oak` an einer beliebigen Position einer Welt zu erproben, ohne die Welt zu ändern. Dafür werden die neun Chunks um die Position geladen, und pro Welt wird höchstens ein Feature je Tick erprobt. Mit `world_edit_read` verfolgst du den Fortschritt und erhältst die Blöcke und Blockentitätsdaten, die es setzen würde, als Zeilen für `world_edit`. Mit `world_edit_end` gibst du die Vorschau frei. Jede Zeile erwartet den bisherigen Block. Über `world_edit` eingereicht, beachten die Zeilen deshalb die Schutzbereiche anderer Plugins, lassen sich rückgängig machen und überschreiben nichts, was sich seither geändert hat. Features aus Datenpaketen und Feature-Typen von Plugins funktionieren ebenfalls. Derselbe Seed liefert in einer unveränderten Welt dieselben Zeilen. Die Zeilen enthalten nicht alles, was `/place feature` tut: Entitäten fehlen und werden als fehlgeschlagen gezählt, Block-Ticks und Nachbar-Updates fehlen ebenfalls. Ein unbekanntes Feature endet gestoppt mit -1 in `failed`, eines, das mittendrin fehlschlägt, mit -2, beide ohne Zeilen. Steht dort bei einem gestoppten 0 oder mehr, hat der Platz nicht gereicht und die Zeilen sind unvollständig. Eines, das keinen Platz findet, endet als fertig, meist ohne Zeilen. Gibt `bad_argument` für eine ID ohne Namensraum oder eine Position außerhalb der Welt zurück und `budget_exceeded`, wenn kein Platz mehr frei ist oder schon 64 Vorschauen des Plugins in dieser Welt warten.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `feature` | `str` | Die ID des Features, wie `/place feature` sie annimmt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Wo es erprobt wird. |
+| `seed` | `i64` | Der Seed für seine Zufallsentscheidungen. |
+
+Ergebnis: `i64`. Die Nummer der Vorschau, wie bei einer Bearbeitung.
+
+## world_template_list
+
+Die Weltvorlagen, die der Serverbetreiber in `world-templates` abgelegt hat und die `world_create` als `source` annimmt. Jede Zeile enthält den Namen, ein Leerzeichen und den Zeitpunkt der letzten Änderung des Ordners `region` in Unix-Millisekunden, die neueste zuerst. Spätere Versionen können nach einem weiteren Leerzeichen mehr anhängen, lies den Zeitpunkt also nur bis zum nächsten. Er gibt an, wann in dem Ordner zuletzt Dateien hinzukamen oder entfernt wurden. Ein an Ort und Stelle aktualisiertes Backup behält deshalb den alten. Betreiber können dort Backups ablegen, aus denen ein Plugin wiederherstellt. Jeder Aufruf liest vom Datenträger, also nicht in jedem Tick aufrufen. Listet höchstens 4.096 Vorlagen, bei mehr nicht unbedingt die neuesten, und lässt Ordner aus, die keinen Ordner `region` enthalten oder deren Namen `source` nicht annimmt. Gibt `unsupported` zurück, wenn kein Ordner eingestellt ist, `io_error`, wenn er nicht lesbar ist, und `budget_exceeded`, wenn Plugins in diesem Tick zu lange auf Dateien gewartet haben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `str`. Die Zeilen, leer, wenn es keine gibt.
+
+## world_regenerate
+
+Ersetzt vor der Neuerzeugung der leeren Welt den Schnappschuss. Einstellungen bleiben gleich. Wie bei `world_snapshot` abfragen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.188 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die dynamische Anvil-Welt des Plugins. |
+
+Gibt bei Erfolg 0 zurück.
+
+## world_set_game_rule
+
+Speichert die Regel am Tickende nur für diese Dimension.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Geladene Welt. |
+| `rule` | `str` | Nur `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` oder leer zum Vererben. |
+
+Gibt bei Erfolg 0 zurück.
+
+## world_set_border_effects
+
+Setzt Warnungen und Schaden gemeinsam. Alle Werte müssen endlich und nicht negativ sein.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Geladene Welt. |
+| `distance` | `i32` | Warnabstand in Blöcken. |
+| `ticks` | `i32` | Warnzeit in Ticks. |
+| `buffer` | `f64` | Sicherer Abstand außerhalb in Blöcken. |
+| `damage` | `f64` | Schaden pro Block danach. |
 
 Gibt bei Erfolg 0 zurück.

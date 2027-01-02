@@ -1617,6 +1617,9 @@ pub struct LivingFacts {
     /// The items in `#freeze_immune_wearables`, whose wearer doesn't freeze, `canFreeze`, leather's
     /// armor till the world's tags are read (CAL-1107).
     pub freeze_immune: List<String> = List<String>()
+    /// Headgear that hides a player's gaze from endermen and active creakings. A world without
+    /// registries uses the vanilla contents of `#gaze_disguise_equipment`.
+    pub gaze_disguise_equipment: List<String> = List<String>()
     /// The items in `#piglin_loved`, which a piglin admires, `#piglin_safe_armor`, which keeps it calm,
     /// `#piglin_food`, which it eats, `#piglin_repellents`, which it won't pick up,
     /// `#ignored_by_piglin_babies` and `#piglin_preferred_weapons` (CAL-200).
@@ -1658,6 +1661,9 @@ pub struct LivingFacts {
     /// ravager follows, as the world's tags have it where its network reads them; none for
     /// vanilla's, `raider_kind` (CAL-1372).
     pub raiders: List<u32>? = none
+    /// Entity types in `#not_scary_for_pufferfish`. Only worlds without registries use the
+    /// vanilla species list. A loaded tag can be empty.
+    pub not_scary_for_pufferfish: List<u32>? = none
     /// The entity types, by their IDs, of `#candidate_for_iron_golem_gift` and
     /// `#accepts_iron_golem_gift` (`OfferFlowerGoal`), as the world's tags have them where its
     /// network reads them; none for vanilla's (`villager`/`copper_golem` and `copper_golem`)
@@ -1716,6 +1722,7 @@ pub struct LivingFacts {
     pub stack_sizes: Map<String, i32> = Map<String, i32>()
     /// Dynamic entity-type tags loaded from the world's registries; `none` falls back to vanilla
     /// defaults when running unit tests without registry tags (CAL-1441).
+    pub burn_in_daylight: List<u32>? = none
     pub dismounts_underwater: List<String>? = none
     pub non_controlling_rider: List<u32>? = none
     pub cannot_be_pushed_onto_boats: List<u32>? = none
@@ -2008,6 +2015,7 @@ impl LivingFacts {
             scaffolding: f.block_named(String("minecraft:scaffolding")) ?? u32.MAX,
             sounds: sounds,
             freeze_immune: [String("minecraft:leather_boots"), String("minecraft:leather_leggings"), String("minecraft:leather_chestplate"), String("minecraft:leather_helmet"), String("minecraft:leather_horse_armor")],
+            gaze_disguise_equipment: [String("minecraft:carved_pumpkin")],
             max_health: attribute("max_health"),
             gravity: attribute("gravity"),
             jump_strength: attribute("jump_strength"),
@@ -2106,6 +2114,16 @@ impl LivingFacts {
             }
         }
         return true
+    }
+
+    /// `resolveMobResponsibleForDamage` (D676). A living target remembers the attacker unless
+    /// the damage type is in `#no_anger` or a wind charge hit a type in `#no_anger_from_wind_charge`.
+    /// Player credit is independent of this check.
+    pub fn angered_by(self, kind: u32, types: DamageTypes, damage_type: i32) -> bool {
+        if types.is(damage_type, NO_ANGER) {
+            return false
+        }
+        return not (damage_type == types.id("wind_charge") and self.calm_in_wind.contains(kind))
     }
 
     // Whether the state is climbable to a moving entity, `isStateClimbable`: climbable, or powder
@@ -2404,6 +2422,8 @@ pub struct Living {
     /// preserved when `#can_breathe_under_water` is read dynamically from `LivingFacts` (CAL-1441).
     pub extra_breathes_water: bool = false
     pub fall_immune: bool = false
+    /// Membership in the world's `#burn_in_daylight`. With no registry, a mob uses its species.
+    pub daylight_override: bool? = none
     tags_synced_gen: u64 = 0
     /// How much less a fall hurts it, `calculateFallDamage`, a goat's 10 (CAL-207).
     pub fall_less: i32 = 0
@@ -3460,14 +3480,9 @@ impl Living {
         return out
     }
 
-    /// Whether the damage `d` of `types` angers it at what caused it, as
-    /// `resolveMobResponsibleForDamage` has it (D676): its type not `#no_anger`, nor a wind
-    /// charge's where its kind is `#no_anger_from_wind_charge`.
+    /// Whether the hit updates its attacker and, for villagers, its gossip (D676).
     pub fn angered_by(self, lf: LivingFacts, types: DamageTypes, d: Damage) -> bool {
-        if types.is(d.kind, NO_ANGER) {
-            return false
-        }
-        return not (d.kind == types.id("wind_charge") and lf.calm_in_wind.contains(self.kind))
+        return lf.angered_by(self.kind, types, d.kind)
     }
 
     // `checkTotemDeathProtection` (D518): unless the damage `d` bypasses invulnerability, the
@@ -4325,17 +4340,12 @@ impl Living {
         return in_wall
     }
 
-    /// `LivingEntity.baseTick`'s air, alive (D424): with its eyes in water but for a bubble
-    /// column there, running out where it can't breathe in water, by its type,
-    /// `can_breathe_under_water`, or its effects, `breathing`, at -20 given back as 0 with event
-    /// 67, then whether it drowns; where it can, coming back 4 a tick, as its effects let it,
-    /// `refills`; and out of water, coming back; `heard` the sounds of its tick so far.
-    /// Refreshes cached entity-type movement tag flags from `lf` when registry tags are loaded
-    /// (CAL-1441).
+    /// Refresh the entity type flags once per set of registry tags (CAL-1441).
     pub fn sync_tags(mut self, lf: LivingFacts) {
         if lf.tag_gen != 0 and self.tags_synced_gen == lf.tag_gen {
             return
         }
+        self.daylight_override = if let list = lf.burn_in_daylight { some(list.contains(self.kind)) } else { none }
         if let list = lf.powder_snow_walkable {
             self.snow_walker = list.contains(self.kind)
         }
@@ -4354,6 +4364,11 @@ impl Living {
         self.sync_tags(lf)
     }
 
+    /// `LivingEntity.baseTick`'s air, alive (D424): with its eyes in water but for a bubble
+    /// column there, running out where it can't breathe in water, by its type,
+    /// `can_breathe_under_water`, or its effects, `breathing`, at -20 given back as 0 with event
+    /// 67, then whether it drowns; where it can, coming back 4 a tick, as its effects let it,
+    /// `refills`; and out of water, coming back; `heard` the sounds of its tick so far.
     pub fn breathe<B: CollisionBlocks>(mut self, f: Facts, t: BodyFacts, blocks: B, lf: LivingFacts, breathing: bool, refills: bool, heard: usize) -> bool {
         let (drowns, _) = self.breathe_with_eye(f, t, blocks, lf, breathing, refills, heard)
         return drowns
@@ -8742,6 +8757,10 @@ pub const HEARS_LAND: u32 = 8
 pub const HEARS_EFFECT_TICK: u32 = 16
 /// A handler can decline one block's contribution to a mob's movement through it.
 pub const HEARS_MOB_BLOCK_CONTACT: u32 = 32
+/// A handler can refuse what a mob is about to do in its own turn, `MobAsk`.
+pub const HEARS_BREED: u32 = 64
+pub const HEARS_TAME: u32 = 128
+pub const HEARS_CONVERT: u32 = 256
 
 /// How hard a hurt pushes what it hurts, `dealDefaultKnockback`'s `0.4F` made a double.
 pub const HURT_PUSH: f64 = 0.4000000059604645
@@ -8932,6 +8951,17 @@ pub enum HealOrigin {
     WitherSkull
 }
 
+/// What a mob is about to do in its own turn that plugins may refuse (CAL-4089). A kind is named by
+/// its key, none for the mob's own.
+pub enum MobAsk {
+    /// Have young with the mob of this ID, of this kind, or lay eggs for it.
+    Breed((i32, str?, bool))
+    /// Give in to the player of this UUID, who rides it.
+    Tame((i64, i64))
+    /// Turn into this kind as it zombifies.
+    Zombify(str)
+}
+
 /// What calls plugins' `combat` ops for a level's hurts and pushes on the server's thread, as
 /// `Warding`'s `combat_damage`, `combat_cooldown` and `combat_knockback` ask (CAL-2186, CAL-2187):
 /// none where the op's plugins can't answer, for vanilla's own.
@@ -8945,6 +8975,7 @@ pub interface CombatCalls {
     fn mob_contact(self, here: u64, victim: Victim, state: u32, at: (i32, i32, i32)) -> bool
     fn effect_tick(self, here: u64, mob: u64, victim: Victim, effect: ActiveEffect) -> bool
     fn body_wear(self, here: u64, victim: Victim, stack: Tag, amount: i32, change: i32) -> (i32, bool)?
+    fn mob_choice(self, here: u64, mob: u64, ask: MobAsk) -> bool
 }
 
 /// The ops plugins' `combat` claims ask of hurts in a level this tick, by the victim's entity type

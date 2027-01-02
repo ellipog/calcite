@@ -157,6 +157,7 @@ Ein Spieler respawnt.
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `world` | [`handle:world`](README.md#handles) | ja | Die Welt, in der der Spieler respawnt. |
 | `at` | `vec3` | ja | Die Respawn-Position des Spielers. |
+| `reason` | `str` | nein | Ursprünglicher Grund (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 
@@ -2073,3 +2074,154 @@ Der Client eines Spielers hat eine benutzerdefinierte Klickaktion gesendet, aus 
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `action` | `str` | nein | Die ID der Aktion, etwa `shop:buy`. |
 | `payload` | `nbt` | nein | Was mitgesendet wurde. Es kann jedes NBT-Tag sein, nicht nur ein Compound. Optional. |
+
+## player_trade
+
+Ein Spieler schließt gleich einen Handel mit einem Dorfbewohner oder fahrenden Händler ab. Das Ereignis wird einmal pro Handel ausgelöst, bevor etwas bezahlt ist, und nur, wenn der Handel zustande käme. Umschalt-Klick und Strg+Q handeln einzeln nacheinander. Ein Abbruch beendet den Klick, die Handel davor bleiben bestehen. Kein Feld lässt sich ändern. Der Handel entfällt auch, wenn ein Handler die Angebote des Händlers oder Inventar, Mauszeiger, gewählten Schnellzugriffsslot, Menü, Welt, Spielmodus oder Position des Spielers ändert. Wird der Spieler getötet oder der Händler entfernt, geschieht das erst nach dem ganzen Klick. Brich das Ereignis dann ebenfalls ab.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Dorfbewohner oder fahrende Händler. |
+| `offer` | `i32` | nein | Die Stelle des Angebots in der Liste des Händlers, beginnend bei null. |
+| `cost` | `item` | nein | Was dieser Handel vom ersten verlangten Gegenstand nimmt, Rabatte eingerechnet. |
+| `second_cost` | `item` | nein | Was er vom zweiten Gegenstand nimmt, falls einer verlangt wird. Optional. |
+| `result` | `item` | nein | Was der Handel gibt. |
+| `batch` | `i32` | nein | Nummer des Handels bei diesem Klick, beginnend bei eins. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die Aktion des Klicks. |
+| `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
+
+## player_station_take
+
+Ein Spieler entnimmt gleich das Ergebnis einer Steinsäge, eines Webstuhls oder eines Kartentischs. Das Ereignis wird einmal pro Entnahme ausgelöst, bevor etwas verbraucht ist, und nur, wenn die Entnahme zustande käme. Umschalt-Klick, Strg+Q und Doppelklick entnehmen die Ergebnisse einzeln nacheinander. Ein Abbruch beendet den Klick, die Entnahmen davor bleiben bestehen. Kein Feld lässt sich ändern. Die Entnahme entfällt auch, wenn ein Handler die Auswahl im Menü oder Inventar, Mauszeiger, gewählten Schnellzugriffsslot, Menü, Welt, Spielmodus oder Position des Spielers ändert. Wird der Spieler getötet oder der Block entfernt, geschieht das erst nach dem ganzen Klick. Brich das Ereignis dann ebenfalls ab. Menüs aus `inventory_open_virtual` lösen es nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `pos` | `block_pos` | nein | Der Block in der Welt des Spielers. Entfällt bei einem Menü, das ohne Block geöffnet wurde. Optional. |
+| `station` | [`enum:Station`](types.md#station) | nein | Welcher Block es ist. Spätere Versionen können weitere hinzufügen. |
+| `recipe` | `str` | nein | Die ID des Rezepts, nur bei einer Steinsäge. Optional. |
+| `inputs` | `nbt` | nein | Die ganzen Eingabestapel vor dieser Entnahme, mit dem Slot als Schlüssel. Eine Steinsäge hat nur `0`. Ein Webstuhl hat das Banner in `0`, den Farbstoff in `1` und eine etwaige Bannervorlage in `2`. Ein Kartentisch hat die Karte in `0` und das Hinzugefügte in `1`. Leere Slots entfallen. |
+| `result` | `item` | nein | Das Ergebnis, wie das Menü es zeigt. Eine vergrößerte oder gesperrte Karte bekommt ihre neue ID erst nach dem Ereignis. |
+| `batch` | `i32` | nein | Nummer der Entnahme bei diesem Klick, beginnend bei eins. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nein | Die Aktion des Klicks. |
+| `button` | `i32` | nein | Die Maustaste oder Taste der Schnellzugriffsleiste. |
+
+## entity_tame
+
+Eine Kreatur bekommt gleich einen Spieler als Besitzer, weil er sie gefüttert hat oder weil das Pferd, das er reitet, nachgibt. Das Ereignis wird ausgelöst, bevor etwas davon geschieht, und nie bei einem misslungenen Versuch. Ein Abbruch macht daraus einen misslungenen Versuch: Das Futter ist verbraucht, und ein gerittenes Pferd wirft den Spieler ab. Kein Feld lässt sich ändern. Beim Füttern geschieht nichts und das Futter bleibt, wenn ein Handler die Kreatur entfernt oder versetzt, ihre Ausrüstung ändert oder den gehaltenen Gegenstand, den gewählten Platz der Schnellzugriffsleiste, das Menü, die Welt, den Spielmodus oder die Position des Spielers ändert. Bei einem gerittenen Pferd gilt es als Abbruch, wenn ein Handler den Spieler oder das Pferd versetzt, das Pferd entfernt oder dessen Ausrüstung ändert. Das Ereignis wird nicht ausgelöst, wenn ein Fuchs oder Ozelot Vertrauen fasst, wenn ein Jungtier schon zahm geboren wird, sowie bei Befehlen und dem, was Plugins tun.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kreatur. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, dem sie gehören würde. |
+
+## entity_breed
+
+Zwei Kreaturen bekommen gleich Nachwuchs. Das Ereignis wird ausgelöst, bevor es das Junge gibt und bevor sich ein Elternteil ändert, auch bei Dorfbewohnern, die ein freies Bett gefunden haben, und bei Schildkröten, Fröschen und Schnüfflern, die Eier legen. Nach einem Abbruch gibt es kein Junges, kein Ei, keine Erfahrung und keinen Fortschritt. Tiere sind dann nicht mehr paarungsbereit und können sofort wieder gefüttert werden. Dorfbewohner verhalten sich, als hätten sie kein Bett gefunden, und ihre verzehrte Nahrung bleibt verbraucht. Es gilt als Abbruch, wenn ein Handler einen Elternteil entfernt, versetzt oder dessen Ausrüstung ändert. Kein Feld lässt sich ändern. Für das Junge folgt `entity_spawn` mit dem Grund `breeding`. Wird nur das abgebrochen, sind die Eltern so, als hätten sie es bekommen. Das Ereignis wird nicht ausgelöst, wenn ein Spawn-Ei auf eine Kreatur angewendet wird, wenn Eier schlüpfen oder wenn sich ein Hilfsgeist oder Shulker verdoppelt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Elternteil, der gerade am Zug ist. |
+| `partner` | [`handle:entity`](README.md#handles) | nein | Der andere Elternteil. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der `entity` gefüttert hat, sonst der, der `partner` gefüttert hat. Fehlt, wenn keiner von beiden online ist, und bei Dorfbewohnern. Optional. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nein | Der Entitätstyp des Jungen oder dessen, was aus den Eiern schlüpft. |
+| `egg` | `bool` | nein | Ob sie stattdessen Eier dafür legen. |
+
+## entity_shear
+
+Eine Schere nimmt einer Kreatur gleich etwas ab: Wolle, Pilze, einen Kürbis, die Blume eines Kupfergolems, den Block in einem Schwefelwürfel oder einen Sattel, Teppich, ein Geschirr oder eine Wolfsrüstung. Das Ereignis wird für Spieler und Werfer ausgelöst, bevor etwas fällt und bevor sich die Schere abnutzt. Nach einem Abbruch bleiben Kreatur und Schere, wie sie waren, und ein Werfer klickt wie bei einem Fehlschlag. Kein Feld lässt sich ändern. Dasselbe geschieht, wenn ein Handler die Kreatur entfernt oder versetzt, ihre Ausrüstung ändert oder den gehaltenen Gegenstand, den gewählten Platz der Schnellzugriffsleiste, das Menü, die Welt, den Spielmodus oder die Position des Spielers ändert. Bei einer Mooshroom folgt `entity_convert`, bevor etwas fällt. Das Ereignis wird nicht ausgelöst, wenn eine Leine durchgeschnitten wird, bei Bienenstöcken und bei dem, was Plugins tun.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kreatur. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler mit der Schere. Optional. |
+| `pos` | `block_pos` | nein | Der Werfer in der Welt der Kreatur. Optional. |
+| `tool` | `item` | nein | Die Schere. |
+| `equipment` | `item` | nein | Was die Kreatur trägt oder hält und verlieren würde. Fehlt bei Wolle, Pilzen und einem Kürbis. Optional. |
+
+## entity_convert
+
+Eine Kreatur verwandelt sich gleich in eine andere Art. Von der neuen gibt es noch nichts. Bei einem Abbruch bleibt sie, wie sie ist, und eine abgelaufene Wartezeit beginnt wieder ganz von vorn. Zu einem Zombie im Wasser wird also erst danach wieder gefragt. Ein Zombiedorfbewohner muss neu geheilt werden, und eine Kaulquappe wächst wieder von Anfang an. Ein von einem Zombie getöteter Dorfbewohner stirbt wie durch jeden anderen Treffer, ein Blitz verletzt ein Schwein oder einen Dorfbewohner wie andere Kreaturen, und eine Mooshroom wird nicht geschoren. Es gilt als Abbruch, wenn ein Handler die Kreatur entfernt, versetzt oder ihre Ausrüstung ändert. Was ein Handler der Kreatur sonst antut, etwa Schaden oder ein Effekt, kommt womöglich erst nach der Verwandlung und geht verloren. Brich also zusätzlich ab, wenn es zählen soll. Kein Feld lässt sich ändern. Für die neue Kreatur folgt `entity_spawn` mit dem Grund `conversion`. Das Ereignis wird nicht ausgelöst, wenn sich ein Schleim teilt, wenn ein Kupfergolem zur Statue wird, für Kreaturen in einem Chunk, der geladen wird, und für das, was Plugins tun.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kreatur, wie sie jetzt ist. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nein | Der Entitätstyp, in den sie sich verwandelt. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nein | Der Grund. Spätere Versionen können weitere ergänzen. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der eine Mooshroom schert. Fehlt in allen anderen Fällen. Optional. |
+
+## block_form
+
+Ein Block entsteht gleich von selbst: Bruchstein, Obsidian, Basalt oder Stein, wo Lava auf etwas trifft, brüchiges Eis oder Eis aus Wasser, eine Schneeschicht oder Beton aus seinem Trockenbeton. Das Ereignis tritt ein, bevor sich der Block ändert, und nicht bei einer Änderung, die ein geschützter Bereich verweigert. Bei einem Abbruch bleibt der Block, wie er ist, und der Server kann bei der nächsten Aktualisierung des Blocks erneut fragen. Was ein Spieler, ein Mob, ein Befehl oder ein Plugin platziert, löst es nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `state` | `u32` | nein | Die Laufzeit-ID seines jetzigen Blockzustands. |
+| `result` | `u32` | ja | Die Laufzeit-ID des Blockzustands, den er bekommt. Möglich ist jeder Block außer einer Flüssigkeit und, wenn `state` ein Trockenbeton ist, einem Trockenbeton. |
+
+## player_initial_spawn
+
+Vor dem Laden der Chunks für den Beitritt. Welt und Position zusammen auf ein sicheres Ziel setzen. Der Server prüft den Boden nicht. Abbrechen trennt die Verbindung. Nicht bei einem laufenden Neustart oder Respawn.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler ist noch offline. Nur für Berechtigungsprüfungen. |
+| `uuid` | `str` | nein | UUID in Kleinbuchstaben mit Bindestrichen. |
+| `name` | `str` | nein | Profilname. |
+| `first_join` | `bool` | nein | Weder Spielerdaten noch ein früherer Besuch sind bekannt. |
+| `world` | [`handle:world`](README.md#handles) | ja | Geladene Zielwelt. |
+| `at` | `vec3` | ja | Zielposition. |
+| `reason` | `text` | ja | Nachricht beim Abbruch. |
+
+## player_admission
+
+Direkt nach der Konfiguration, vor dem Beitritt. Das Ziel steht fest. Abbrechen verweigert den Beitritt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler ist noch offline. Nur für Berechtigungsprüfungen. |
+| `uuid` | `str` | nein | UUID in Kleinbuchstaben mit Bindestrichen. |
+| `name` | `str` | nein | Profilname. |
+| `first_join` | `bool` | nein | Weder Spielerdaten noch ein früherer Besuch sind bekannt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Geladene Zielwelt. |
+| `at` | `vec3` | nein | Zielposition. |
+| `reason` | `text` | ja | Nachricht beim Abbruch. |

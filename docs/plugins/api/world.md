@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | The new dimension's ID, in the plugin's namespace. |
-| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). From API 1.11, string `like` may name a loaded world in place of `dimension_type`, `generator` and `seed`. The new world is then generated as that one was, without telling the plugin its seed. |
+| `settings` | `bytes` | An NBT compound: string `dimension_type`, string `generator` (a vanilla noise settings ID or `minecraft:flat`), long `seed`, optional string `storage` (`anvil` by default, or the name of a plugin's `storage_claim`), and optional string `source` (an Anvil template name, used only with `anvil` and when the destination does not exist). From API 1.11, string `like` may name a loaded world in place of `dimension_type`, `generator` and `seed`. The new world is then generated as that one was, without telling the plugin its seed. From API 1.186, `source_area`, an int array of the least block x and z and the greatest x and z, copies only the template's region files that hold a block of that area. The rest is generated, and the template's forced chunks are left out. It's ignored where the world already exists, as `source` is. From API 1.188, optional string `snapshot` copies a snapshot into a fresh Anvil world in the same namespace with matching settings and no provider pins (such as `vault:arena`); older hosts ignore it. For `minecraft:flat`, supply `flat` with `biome` and `layers`. With noise, an optional `biome` fixes the biome. Either accepts `structures` (`0b` or `1b`). Omit these options with `like` and keep them unchanged on reopen. |
 
 Result: [`handle:world`](README.md#handles). The pending world.
 
@@ -476,7 +476,7 @@ Result: `bytes`. Little-endian: the `i64` number to read from next, the `i64` nu
 
 ## world_guards_set
 
-Replaces the boxes of a world this plugin guards. The server refuses what a box denies by itself, without calling the plugin, on every thread that ticks the world, and goes on doing so if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're saved with the world and hold before its first tick. Those of a plugin that isn't there wait for it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7 the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17 falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block: 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure plates, tripwires and big dripleaves, 45 going into the box and 46 out of it, on foot, riding, through a portal or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport, joining or respawning. Someone who would join or respawn there goes to the world's spawn, even if a box refuses that too. A player's shot at a block counts as their own act, even after they leave, and so does what they ride going over one of 44. A dispenser's or a mob's shot and a dropped item are nobody's. Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than players, and changing their data and items. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and dropped items in it. A box with a list of types says all it says about those only, or about all but those, and leaves the rest to boxes below it. It may name 4 to 8, about the entity that blows up, which a bed or a respawn anchor hasn't got; 20, about the mob; 21, 22, 23 and 25, about the block that grows, spreads, dies or melts or what its place turns into; 24, about what forms; 33 and 52, about the mob; 35 and 40 to 42, about the entity; 36, about the block or entity broken; 37, about the block placed or changed, the entity put up or changed, or the item used where it has a part in it, which it hasn't in setting a repeater, picking berries or turning what's in an item frame; 38, 39, 43 and 44, about the block, or the entity opened; and 49, about the item. A name counts in every registry that has it, one that none has is about nothing, and a tag is what it holds after `/reload` too. Boxes with the same number are one place for what comes from outside. Returns `bad_argument` for a malformed box, a message too long to show or lists longer than they may be, and for any other cause, or one that is about no type in a box with a list of types. A message that is a text component fails as `player_send` does: with `bad_layout` for bytes that aren't NBT, `bad_argument` for one that isn't a component, and `wrong_phase` before the server can read one.
+Replaces the boxes of a world this plugin guards. The server refuses what a box denies by itself, without calling the plugin, on every thread that ticks the world, and goes on doing so if the plugin is disabled by a fault or its budget. The boxes hold from the next tick until they're replaced or the plugin unloads. A reload keeps them, and so does a restart: they're saved with the world and hold before its first tick. Those of a plugin that isn't there wait for it. Among a plugin's boxes the highest priority that says anything of a cause decides, and a refusal wins a tie; no plugin's box can allow what another's refuses. The causes a box may name are 2 what another plugin changes, 3 what a command changes, 4 TNT, 5 creepers, 6 fireballs, 7 the wither, 8 other explosions, 9 fire spreading, 10 fire burning blocks away, 11 lava lighting fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17 falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and ice melting, 26 farmland drying, 27 copper weathering and 29 fire lighting a Nether portal. A refusal anywhere inside the frame stops the whole portal. The fire is the source for an outside rule. Four more aren't changes of a block: 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations, 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure plates, tripwires and big dripleaves, 45 going into the box and 46 out of it, on foot, riding, through a portal or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit from there or to there. So is 53, arriving in the box by a command's teleport, joining or respawning. Someone who would join or respawn there goes to the world's spawn, even if a box refuses that too. A player's shot at a block counts as their own act, even after they leave, and so does what they ride going over one of 44. A dispenser's or a mob's shot and a dropped item are nobody's. Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than players, and changing their data and items. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles and dropped items in it. A box with a list of types says all it says about those only, or about all but those, and leaves the rest to boxes below it. It may name 4 to 8, about the entity that blows up, which a bed or a respawn anchor hasn't got; 20, about the mob; 21, 22, 23 and 25, about the block that grows, spreads, dies or melts or what its place turns into; 24, about what forms; 33 and 52, about the mob; 35 and 40 to 42, about the entity; 36, about the block or entity broken; 37, about the block placed or changed, the entity put up or changed, or the item used where it has a part in it, which it hasn't in setting a repeater, picking berries or turning what's in an item frame; 38, 39, 43 and 44, about the block, or the entity opened; and 49, about the item. A name counts in every registry that has it, one that none has is about nothing, and a tag is what it holds after `/reload` too. Boxes with the same number are one place for what comes from outside. Returns `bad_argument` for a malformed box, a message too long to show or lists longer than they may be, and for any other cause, or one that is about no type in a box with a list of types. A message that is a text component fails as `player_send` does: with `bad_layout` for bytes that aren't NBT, `bad_argument` for one that isn't a component, and `wrong_phase` before the server can read one.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -703,7 +703,7 @@ Result: [`layout:WorldState`](types.md#worldstate). The world's state.
 
 ## world_game_rule
 
-Reads a game rule in a loaded world. Worlds share their rules, but `pvp` and `spawn_mobs` give what `world_set_pvp` and `world_set_spawning` set for this world. Returns `not_found` for a rule the server doesn't have, or one whose experiment is off, `stale_handle` for a world that isn't loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened, `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads.
+Reads a game rule in a loaded world. For `pvp`, `spawn_mobs` and `natural_health_regeneration`, it returns this world's override when set. Returns `not_found` for a rule the server doesn't have, or one whose experiment is off, `stale_handle` for a world that isn't loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened, `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -875,7 +875,7 @@ int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uin
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The destination world. |
 | `chunks` | `bytes` | One to sixteen pairs of chunk coordinates. Each pair is X then Z as little-endian `i32` values from -1875000 through 1874999. |
-| `flags` | `u32` | 0. Other bits return `bad_argument`. |
+| `flags` | `u32` | Bit 0 renews ready tickets within the server limit. Other bits return `bad_argument`. |
 
 Result: `i64`. A positive number for this request, which its `terrain_result` repeats.
 
@@ -956,5 +956,100 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Returns 0 on success.
+
+## world_feature_preview
+
+Queues a try of a feature, such as `minecraft:oak`, at a position anywhere in a world, without changing the world. It loads the nine chunks about the position, and a world tries one feature a tick. Follow it with `world_edit_read`, which gives the blocks and block entity data it would set as rows `world_edit` takes, and forget it with `world_edit_end`. Each row expects the block that was there, so queued through `world_edit` it respects other plugins' boxes, can be undone and leaves what changed since. Data packs' features and plugins' feature types work too. The same seed in an unchanged world gives the same rows. The rows aren't all `/place feature` does: entities aren't in them and are counted as failed, and block ticks and neighbor updates aren't either. An unknown feature ends stopped with -1 failed, and one that fails partway with -2, both without rows. One stopped with 0 or more failed ran out of room, so its rows aren't all of it. One that finds no room to place ends done, usually without rows. Returns `bad_argument` for an ID that isn't namespaced or a position outside the world, and `budget_exceeded` with no room left or 64 of the plugin's previews waiting in that world.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `feature` | `str` | The feature's ID, as `/place feature` takes it. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Where to try it. |
+| `seed` | `i64` | The seed of its random choices. |
+
+Result: `i64`. The preview's number, as an edit's.
+
+## world_template_list
+
+The world templates the server's owner put in `world-templates`, which `world_create` takes as `source`. Each is a line of its name, a space and when its `region` folder last changed in Unix milliseconds, the newest first. Later versions may add more to a line after another space, so read the date only up to the next one. The date is when files were last added to that folder or removed from it, so a backup updated in place keeps its old one. An owner can keep backups there for a plugin to restore from. It reads the disk each time, so don't call it every tick. Lists at most 4,096, which aren't always the newest where there are more, leaving out folders with no `region` folder in them or a name `source` doesn't take. Returns `unsupported` where the owner set no folder, `io_error` if it can't be read and `budget_exceeded` when plugins waited too long for files this tick.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `str`. The lines, empty for none.
+
+## world_regenerate
+
+Saves and unloads an empty managed Anvil world, replaces its snapshot with that save, then resets the world with the same generation settings. Poll as for `world_snapshot`. Reopen by name. Use `world_rollback` to restore the previous terrain.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.188 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | version-resilient |
+
+```c
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The plugin's dynamic Anvil world. |
+
+Returns 0 on success.
+
+## world_set_game_rule
+
+Queues a saved override for one dimension at the tick barrier. The global rule stays unchanged.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `rule` | `str` | Currently only `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` or an empty string to inherit the global rule. |
+
+Returns 0 on success.
+
+## world_set_border_effects
+
+Queues border warnings and damage together. All values must be finite and nonnegative.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `distance` | `i32` | Warning distance in blocks. |
+| `ticks` | `i32` | Warning time in ticks. |
+| `buffer` | `f64` | Safe distance outside the border in blocks. |
+| `damage` | `f64` | Damage per block beyond the buffer. |
 
 Returns 0 on success.

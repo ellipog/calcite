@@ -2,10 +2,10 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_JA: ServerDict = {
 	site: {
-		title: 'Calcite: バニラと同じように遊べてプラグインも使える Minecraft Java サーバー',
-		description: 'Windows、Linux、macOS 用の Minecraft: Java Edition サーバーです。バニラと同じように遊べて、プラグインも使えます。Linux と macOS では、サーバーがクラッシュしてもプレイヤーは切断されません。',
+		title: 'Calcite: バニラ完全互換でプラグインも使える Minecraft Java サーバー',
+		description: 'バニラ完全互換・プラグイン対応・高速なワールド生成を備えた Minecraft: Java Edition サーバーです。Linux と macOS では、サーバーがクラッシュしてもプレイヤーは切断されません。',
 		phrase: 'どうぞ、落としてみて。',
-		lead: 'Calx でゼロから書いた Minecraft: Java Edition サーバーです。',
+		lead: 'バニラ完全互換を備えた、Calx でゼロから書いた Minecraft: Java Edition サーバーです。',
 		suffix: ' · calcite Minecraft サーバー',
 		notMojang: 'Minecraft の公式製品ではありません。Mojang または Microsoft によって承認・関連付けられたものではありません。',
 		skipToPage: '本文へ移動',
@@ -95,9 +95,9 @@ export const SERVER_JA: ServerDict = {
 		srSubtitle: '、Calx で書かれた Minecraft サーバー',
 		download: 'ダウンロード',
 		benchmarks: 'ベンチマーク',
-		preRelease: '互換性の詳細',
-		whatWorksToday: '現在動作する機能',
-		differences: { text: 'レッドストーン、戦闘、モブの AI を変える相違点はありません。', link: 'ゲーム内で変わること' },
+		preRelease: 'バニラ完全互換の概要',
+		whatWorksToday: 'バニラ互換性',
+		differences: { text: 'サバイバル、ワールド生成、レッドストーン、モブの AI、コマンド、データパックをバニラと同等に再現しています。意図的な違いの中に、レッドストーン、戦闘、モブの AI を変えるものはありません。', link: 'ゲーム内で変わること' },
 		setup: 'サーバーを設定',
 		start: 'インストール手順',
 		warning: '開く前にワールドをバックアップしてください。',
@@ -150,7 +150,8 @@ export const SERVER_JA: ServerDict = {
 			},
 		},
 		parity: {
-			lead: '同じシードで各工程をバニラと比較します。工程を選ぶと、その時点の地形の断面全体を確認できます。',
+			summary: '検証基盤が Mojang のサーバーと Calcite の両方で同じシード、プローブ、{sessions} 件のゲームプレイセッションを実行し、地形、ライティング、パケット、レッドストーン、モブ、コマンドをビット単位で比較します。意図的な違いの一覧にない差異はすべてバグとして扱います。',
+			lead: '同じシードでワールド生成の各工程をバニラと比較します。工程を選ぶと、その時点の地形の断面全体を確認できます。',
 			title: 'バニラ互換性',
 			moreLink: '意図的な違い（{diffs} 件）',
 			steps: ['構造物開始', 'バイオーム', 'ノイズ', '地表', 'カーバー', '特徴物', 'ライティング'],
@@ -314,7 +315,7 @@ export const SERVER_JA: ServerDict = {
 	download: {
 		title: 'ダウンロード',
 		devBefore: 'ワールドを開く前にバックアップを取ってください。',
-		devLink: '現在動作する機能',
+		devLink: 'バニラ互換性',
 		licenseTitle: 'ライセンス',
 		licenseLead: 'Calcite は MIT License のオープンソースです。商業サーバーやホスティング会社を含め誰でも自由に運用・提供できます。各アーカイブに LICENSE と NOTICE を同梱しています。',
 		gettingStarted: 'スタートガイド',

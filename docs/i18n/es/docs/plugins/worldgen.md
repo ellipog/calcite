@@ -135,7 +135,7 @@ import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANIL
 import calcite.attrs.{generator, plugin}
 import calcite.kit.{Part}
 
-@plugin(id: "plateau", api: "1.182")
+@plugin(id: "plateau", api: "1.190")
 pub struct Plateau {
     generator: Generate
     offer: Offer

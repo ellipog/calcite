@@ -84,6 +84,8 @@ import world.pos.{BlockPos, ChunkPos}
 import world.spawn.{spawn_in}
 import world.variants.{MobFacts}
 import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
 import worldgen.biome_manager.{upscale_single_chunk}
 import worldgen.carried.{Carried}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
@@ -3484,7 +3486,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                     s.recent_full_keys.remove(key)
                 } else {
                     s.parking.remove(key)
-                    if s.bulk and s.cache_recent and not whole.spawn_due and whole.upgrade == none and not s.kept.contains(key) {
+                    if s.bulk and s.cache_recent and not whole.spawn_due and not whole.rest.has_entities() and whole.upgrade == none and not s.kept.contains(key) {
                         var any_p = false
                         for held in whole.rest.structure_index().starts {
                             if not held.pieces.value.is_empty() {
@@ -3517,7 +3519,7 @@ pub fn step_io(s: mut IoState, asks: mut Receiver<Ask>, wait_for_ask: bool) -> b
                     } else {
                         s.recent_full_keys.remove(key)
                     }
-                    if s.cache_recent and not s.bulk and not whole.spawn_due and whole.upgrade == none {
+                    if s.cache_recent and not s.bulk and not whole.spawn_due and not whole.rest.has_entities() and whole.upgrade == none {
                         let shared_light: Shared<LightData>? = match light {
                             some(l) => some(Shared(l)),
                             none => none,
@@ -6677,12 +6679,16 @@ impl Task for ChunkWorker {
                         },
                         Loaded.Lit(s) => {
                             // Its mobs are spawned as the generator's noise settings have them,
-                            // which its thread knows (D584).
-                            if let held = generate.take() {
-                                var g = held
-                                g.send(GenIn.Make(GenWork { pos: pos, io: io.copy(), read: read.copy(), made: lines.copy(), lit: some(s.copy()), ask_seq: seq }))
-                                generate = some(g)
-                                handed = true
+                            // which its thread knows (D584). A chunk already at `minecraft:spawn`
+                            // (or upgrading below zero) has no vanilla mob spawning left, so it
+                            // does not need to wake the generator thread (CAL-4163).
+                            if s.unspawned and not s.upgrading {
+                                if let held = generate.take() {
+                                    var g = held
+                                    g.send(GenIn.Make(GenWork { pos: pos, io: io.copy(), read: read.copy(), made: lines.copy(), lit: some(s.copy()), ask_seq: seq }))
+                                    generate = some(g)
+                                    handed = true
+                                }
                             }
                             back = lit_as_saved(Loaded.Lit(s), false, false)
                         },
@@ -7498,6 +7504,7 @@ fn saved_data_packed(context: ChunkContext, pos: ChunkPos, chunk: Chunk, packed_
         data.inhabited_time = inhabited
         return data
     }
+    let has_entities = packed_rest.has_entities()
     var data = match light {
         some(sl) => ChunkData.lit_for_save_packed(context.format, pos, chunk, packed_rest, chunk_upgrade, per_section(sl.value.sky_mask, sl.value.sky, count), per_section(sl.value.block_mask, sl.value.block, count)),
         none => ChunkData.generated_for_save_packed(context.format, pos, chunk, packed_rest, chunk_upgrade),
@@ -7509,6 +7516,8 @@ fn saved_data_packed(context: ChunkContext, pos: ChunkPos, chunk: Chunk, packed_
     data.inhabited_time = inhabited
     if spawn_due {
         data.status = context.format.unspawned_status()
+    } else if has_entities {
+        data.status = context.format.spawned_status()
     }
     return data
 }
@@ -7542,6 +7551,7 @@ fn saved_data(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own Chun
         data.inhabited_time = inhabited
         return data
     }
+    let has_entities = not rest.entities.is_empty()
     var data = match light {
         some(sl) => ChunkData.lit_for_save(context.format, pos, chunk, rest, per_section(sl.value.sky_mask, sl.value.sky, count), per_section(sl.value.block_mask, sl.value.block, count)),
         none => ChunkData.generated_for_save(context.format, pos, chunk, rest),
@@ -7553,6 +7563,8 @@ fn saved_data(context: ChunkContext, pos: ChunkPos, chunk: Chunk, rest: own Chun
     data.inhabited_time = inhabited
     if spawn_due {
         data.status = context.format.unspawned_status()
+    } else if has_entities {
+        data.status = context.format.spawned_status()
     }
     return data
 }
@@ -8021,6 +8033,8 @@ impl Task for GenWorker {
                 },
                 GenTask.Jobs(epoch, given) => {
                     var jobs = given
+                    // Pop in dispatch order without shifting the rest of the batch.
+                    jobs.reverse()
                     var made_batch = List<(Made, u64)>()
                     var finished_batch = List<(i32, i32, SavedChunk, u64, List<Entry>)>()
                     var ran_count: usize = 0
@@ -8040,7 +8054,7 @@ impl Task for GenWorker {
                                 r.wait(last_took)
                             }
                         }
-                        let job = jobs.remove(0)
+                        let job = jobs.pop()!
                         ran_count += 1
                         // How long it takes is only told, for `--stage-times`: nothing made
                         // depends on it.
@@ -9313,6 +9327,178 @@ fn a_refused_save_while_held_needs_a_late_write_on_unload() {
 }
 
 @test
+fn chunk_waiters_keep_request_order() {
+    let net = Net.new()!
+    let pos = ChunkPos { x: -4, z: 3 }
+    let whole = SavedChunk { chunk: Shared(Chunk.new(BlockStates.new([1], [1], 1), 0, 1, 0)), sources: none, sky: [], block: [], lighted: false, whole: true, fresh: true, rest: some(PackedRest.of(ChunkRest.empty(1))) }
+    for count in [1, 4] {
+        for (drop, spawn, read_only) in [(true, false, false), (false, false, false), (false, true, false), (false, false, true)] {
+            let io = Receiver<Ask>()
+            var done = Receiver<Done>()
+            var out = GenOut { done: done.sender(), waker: net.waker()! }
+            var s = GenState { sched: none, to_tasks: none, to_io: io.sender(), workers: 1, began: unsafe { Instant.now() }, stage_nanos: [0, 0, 0, 0, 0, 0] }
+            if read_only {
+                let structures = Structures { sets: [], registered: 0, structures: [], structure_ids: Map<String, usize>() }
+                var sched = Scheduler.new(structures, [])
+                sched.by_asking = true
+                sched.peeked(pos.x, pos.z, Saved.Full)
+                sched.want(pos.x, pos.z)
+                assert(sched.saved_full(pos.x, pos.z))
+                s.sched = some(sched)
+            }
+            s.spawn_wanted = spawn
+            var works = List<GenWork>()
+            for i in 0..count {
+                var lines = List<Entry>()
+                for _ in 0..i { lines.push(failed_load(pos)) }
+                let read = if i % 2 == 0 { ChunkRead.Stored(pending_read([u8.wrap(i)])) } else { ChunkRead.Absent }
+                works.push(GenWork { pos: pos, io: lines, read: read, made: [] })
+            }
+            s.asked.insert(pos.pack(), works)
+            if drop {
+                out.drop_chunk(mut s, pos)
+            } else {
+                out.finished(mut s, 0, pos.x, pos.z, whole.copy())
+            }
+            for i in 0..count {
+                match done.next()! {
+                    Done.Withdrawn(_, lines, _) => assert((drop or read_only) and lines.len() == usize.wrap(i)),
+                    Done.Chunk(_, lines, read, _, _) => {
+                        assert(not drop and not read_only and lines.len() == usize.wrap(i))
+                        if i % 2 == 0 {
+                            assert(read == ChunkRead.Stored(pending_read([u8.wrap(i)])))
+                        } else {
+                            assert(read == ChunkRead.Absent)
+                        }
+                    },
+                    _ => panic("unexpected reply"),
+                }
+            }
+            assert(done.next() == none and not s.asked.contains(pos.pack()))
+            if drop {
+                let last = if count == 1 { 0u8 } else { 2u8 }
+                assert(s.dropped_reads[pos.pack()] == ChunkRead.Stored(pending_read([last])))
+            }
+        }
+    }
+}
+
+@test
+fn finished_chunk_with_entities_saves_as_spawn_and_reloads_without_respawn() {
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    let no_pack: usize? = none
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, no_pack)
+    let regs = Registries { synced: [biomes], builtin: builtin_registries() }
+    let format = ChunkFormat.new(regs)!
+    let table = BlockStates.new([0, 1, 1], [0, 1, 1], 1)
+    let context = ChunkContext { format: format.copy(), table: table.copy(), min_section: 0, sections: 1, sky_light: true }
+    let pos = ChunkPos { x: 2, z: -3 }
+    let chunk = Chunk.new(table, 0, 1, format.plains)
+
+    var pig = JavaHashMap<String, Tag>()
+    pig.insert(String("id"), Tag.Str(String("minecraft:pig")))
+    pig.insert(String("Pos"), Tag.List([Tag.Double(34.5), Tag.Double(4.0), Tag.Double(-40.5)]))
+    var rest = ChunkRest.empty(1)
+    rest.entities.push(Tag.Compound(pig))
+    let packed = PackedRest.of(rest.copy())
+    assert(packed.has_entities())
+
+    // Both packed and unpacked save paths must save a finished chunk that still holds entities
+    // at minecraft:spawn when spawn_due is false (CAL-4163), so entities are written to disk.
+    let packed_data = saved_data_packed(context, pos, chunk, packed.copy(), none, none, true, 10, 0, false, false, none)
+    assert(packed_data.status == format.spawned_status(), "packed save with entities must use minecraft:spawn")
+    let unpacked_data = saved_data(context, pos, chunk, rest.copy(), none, true, 10, 0, false, none, false, none)
+    assert(unpacked_data.status == format.spawned_status(), "unpacked save with entities must use minecraft:spawn")
+
+    // Tree write (ChunkData.write) must include the entities list and status minecraft:spawn.
+    let Tag.Compound(tree) = unpacked_data.write(format)! else panic("ChunkData.write must return a compound")
+    if let st = tree.find("status") {
+        assert(st == Tag.Str(String("minecraft:spawn")))
+    } else {
+        panic("ChunkData.write missing status")
+    }
+    if let Tag.List(tree_entities) = tree.find("entities") {
+        assert(tree_entities.len() == 1)
+    } else {
+        panic("ChunkData.write must keep entities")
+    }
+
+    // Encoded save bytes must round-trip through prepare_stored_cached as Loaded.Lit with the
+    // entity preserved and unspawned == false, so lit_as_saved does not re-spawn vanilla mobs.
+    var save_cache = SaveCache.new()
+    let encoded = encode_save(context, packed_data, mut save_cache, false) else panic("encode_save failed")
+    var load_cache = LoadCache.new()
+    var lines = List<Entry>()
+    let light = LightStates.with_table(some(table.copy()))
+    let loaded = prepare_stored_cached(pos, pending_read(encoded), context, light, mut lines, mut load_cache)
+    match loaded {
+        Loaded.Lit(s) => {
+            assert(s.lit_only and not s.unspawned, "minecraft:spawn chunk must reload as lit_only with unspawned=false")
+            let kept = s.rest!.entities()
+            assert(kept.len() == 1, "reloaded chunk must keep its entity")
+            let Tag.Compound(m) = kept[0] else panic("entity must be a compound")
+            if let eid = m.find("id") {
+                assert(eid == Tag.Str(String("minecraft:pig")))
+            } else {
+                panic("reloaded entity missing id")
+            }
+            match lit_as_saved(Loaded.Lit(s), true, false) {
+                Loaded.Saved(final_s) => assert(not final_s.spawn_due, "lit_as_saved must not re-enable vanilla mob spawning"),
+                _ => panic("expected Loaded.Saved from lit_as_saved"),
+            }
+        },
+        _ => panic("expected Loaded.Lit for minecraft:spawn chunk"),
+    }
+
+    // Section-snapshot save (storage providers / rescue journal) must also keep status and entities.
+    let snap_data = saved_data_packed(context, pos, chunk, packed.copy(), none, none, true, 10, 0, false, false, none)
+    let snap_bytes = encode_save(context, snap_data, mut save_cache, true) else panic("section encode_save failed")
+    let snap_state = read_section_state(snap_bytes)!
+    let joined = pending_read(encode(join_chunk_sections(snap_state), Compression.Stored))
+    var snap_lines = List<Entry>()
+    match prepare_stored_cached(pos, joined, context, light, mut snap_lines, mut load_cache) {
+        Loaded.Lit(s) => {
+            assert(s.lit_only and not s.unspawned and s.rest!.entities().len() == 1, "section snapshot must preserve minecraft:spawn and entity")
+        },
+        _ => panic("expected Loaded.Lit from section snapshot"),
+    }
+
+    // IoState must not cache a pre-full chunk carrying entities in recent / recent_full_keys.
+    let net = Net.new()!
+    let waker = net.waker()!
+    let key = chunk_key(pos.x, pos.z)
+    for is_bulk in [false, true] {
+        let work_rx = Receiver<Work>()
+        let saves_rx = Receiver<Work>()
+        let done_rx = Receiver<Done>()
+        let gen_rx = Receiver<GenIn>()
+        var asks = Receiver<Ask>()
+        var tx = asks.sender()
+        let store = RecordStore.anvil(StoreId.of_folder(String("unused")), RecordKind.Chunk, String("unused"), false)
+        var io = IoState { storage: store, report: none, work: work_rx.sender(), saves: saves_rx.sender(), done: done_rx.sender(), gen: gen_rx.sender(), waker: waker, cache_recent: true, bulk: is_bulk, min_section: 0, sections: 1, sky_light: true, began: unsafe { Instant.now() } }
+        let with_ent = Whole { chunk: Shared(chunk.copy()), rest: packed.copy(), inhabited: 0, spawn_due: false, light_on: true }
+        tx.send(Ask.Save(pos, with_ent, none))
+        while step_io(mut io, mut asks, false) {}
+        assert(not io.recent.contains(key) and not io.recent_full_keys.contains(key), "bulk={is_bulk}: chunk with pre-full entities must not enter recent full cache")
+        let no_ent = Whole { chunk: Shared(chunk.copy()), rest: PackedRest.of(ChunkRest.empty(1)), inhabited: 0, spawn_due: false, light_on: true }
+        tx.send(Ask.Save(pos, no_ent, none))
+        while step_io(mut io, mut asks, false) {}
+        if is_bulk {
+            assert(io.recent_full_keys.contains(key), "bulk empty-entity full chunk should cache")
+        } else {
+            assert(io.recent.contains(key), "non-bulk empty-entity full chunk should cache")
+        }
+    }
+
+    // Without entities and with spawn_due == false, the chunk still saves as minecraft:full.
+    let empty_rest = ChunkRest.empty(1)
+    let full_packed = saved_data_packed(context, pos, chunk, PackedRest.of(empty_rest.copy()), none, none, true, 10, 0, false, false, none)
+    assert(format.is_full(full_packed.status))
+    let full_unpacked = saved_data(context, pos, chunk, empty_rest, none, true, 10, 0, false, none, false, none)
+    assert(format.is_full(full_unpacked.status))
+}
+
+@test
 fn finishing_leaves_the_full_save_in_charge() {
     let net = Net.new()!
     let pos = ChunkPos { x: -4, z: 3 }
@@ -9521,16 +9707,13 @@ impl GenState {
         return none
     }
 
-    // The generator must have read vanilla's archive, and the same
-    // archive must still be there when a tree needs it.
+    // Pack JSON is held in memory. Only the disk-backed vanilla archive needs
+    // checking here and on wake, independently of the stronghold searches.
     fn keep_trees(mut self) {
         if not self.tree_source_ok { return }
         let made = self.made.copy() else return
         let trees = made.value.trees() else return
-        // A stronghold search may have checked the same archive already.
-        // Leave any pending check for that search in place.
-        if not self.keep_rings { return }
-        if let path = self.check_ring_file {
+        if let path = trees.file {
             if not data_kept(path) { return }
         }
         self.trees = some(trees)
@@ -11367,8 +11550,9 @@ impl GenOut {
                 sched.finished_at(x, z)
             }
             var waiting = s.asked.remove(chunk_key(x, z)) ?? List<GenWork>()
-            while not waiting.is_empty() {
-                self.withdraw(mut s, waiting.remove(0))
+            if waiting.len() > 1 { waiting.reverse() }
+            while let w = waiting.pop() {
+                self.withdraw(mut s, w)
             }
             if spawn_tries(s, x, z) {
                 self.check_spawn(mut s, saved.chunk.value)
@@ -11417,14 +11601,15 @@ impl GenOut {
             }
             return
         }
+        // Hand reads back in request order, leaving the last one to take the saved chunk.
+        if works.len() > 1 { works.reverse() }
         if spawn_here or s.spawn_wanted or s.spawn != none {
             // One the spawn's search tried that nothing asked for is saved, as one let go is, so
             // it's on the disk, full, for a scheduler started again to find (CAL-114).
             if works.is_empty() and epoch == s.epoch {
                 save_finished(mut s, x, z, saved)
             }
-            while not works.is_empty() {
-                let w = works.remove(0)
+            while let w = works.pop() {
                 let hand = if let ChunkRead.Stored(_) = w.read {
                     if let ctx = s.context {
                         with_read_light(w.pos, saved.copy(), w.read.copy(), ctx.value)
@@ -11446,7 +11631,7 @@ impl GenOut {
             return
         }
         while works.len() > 1 {
-            let w = works.remove(0)
+            let w = works.pop()!
             let hand = if let ChunkRead.Stored(_) = w.read {
                 if let ctx = s.context {
                     with_read_light(w.pos, saved.copy(), w.read.copy(), ctx.value)
@@ -11621,8 +11806,8 @@ impl GenOut {
             return
         }
         var read: ChunkRead? = none
-        while not works.is_empty() {
-            let w = works.remove(0)
+        if works.len() > 1 { works.reverse() }
+        while let w = works.pop() {
             if let ChunkRead.Stored(_) = w.read {
                 read = some(w.read.copy())
             }
@@ -14991,7 +15176,12 @@ impl ChunkJobs {
     }
 
     /// For a test: the IO thread keeps `most` of the saves that their store didn't take (CAL-3083).
-    pub fn keep_lost_for_test(mut self, most: usize) { self.to_asks.send(Ask.KeepLost(most)) }
+    /// Drops any in-flight `Ask.Again` reply so an already-copied save cannot resurrect after
+    /// `Ask.KeepLost` trims it (CAL-4245).
+    pub fn keep_lost_for_test(mut self, most: usize) {
+        self.gone_back.clear()
+        self.to_asks.send(Ask.KeepLost(most))
+    }
 
     /// For a test: what the IO thread holds, if it's started (CAL-2891).
     pub fn io_for_test(mut self) -> IoDiag? {

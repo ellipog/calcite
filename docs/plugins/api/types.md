@@ -585,6 +585,16 @@ Why a player's game mode is about to change.
 | `forced` | 3 | The server puts everyone in the default game mode. |
 | `death` | 4 | Respawning in a hardcore world, as a spectator. |
 
+### Station
+
+A block whose result a player takes in `player_station_take`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `stonecutter` | 0 | A stonecutter. |
+| `loom` | 1 | A loom. |
+| `cartography_table` | 2 | A cartography table. |
+
 ### Adoption
 
 How a hot restart carried a player over.
@@ -1333,6 +1343,21 @@ How a block state would do at a position, as the bits of `block_check`. Test the
 | --- | --- | --- |
 | `survives` | 1 | It can stay there, as a torch can on top of stone. Something else in the way doesn't count. |
 | `suffocates` | 2 | Someone with their head in it suffocates. A shulker box has to be shut. |
+
+### ConversionCause
+
+Why a mob turns into another in `entity_convert`. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `drowning` | 0 | A zombie, husk or frostbite was under water for too long. |
+| `freezing` | 1 | A skeleton, zombie, husk or drowned was in powder snow for too long. |
+| `curing` | 2 | A zombie villager's cure is done. |
+| `infection` | 3 | A zombie killed a villager. |
+| `lightning` | 4 | Lightning struck a pig or a villager. |
+| `zombification` | 5 | A piglin, piglin brute or hoglin was outside the Nether for too long. |
+| `growth` | 6 | A tadpole grew up. |
+| `shearing` | 7 | A mooshroom was sheared. |
 
 ## Layouts
 

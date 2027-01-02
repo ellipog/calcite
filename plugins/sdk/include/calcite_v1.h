@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 182u
-#define CALCITE_V1_ABI_VERSION 0x100b6u
-#define CALCITE_V1_FN_COUNT 632u
+#define CALCITE_V1_ABI_MINOR 190u
+#define CALCITE_V1_ABI_VERSION 0x100beu
+#define CALCITE_V1_FN_COUNT 639u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -470,6 +470,9 @@ extern "C" {
 #define CALCITE_V1_GAME_MODE_CAUSE_PLUGIN 2u
 #define CALCITE_V1_GAME_MODE_CAUSE_FORCED 3u
 #define CALCITE_V1_GAME_MODE_CAUSE_DEATH 4u
+#define CALCITE_V1_STATION_STONECUTTER 0u
+#define CALCITE_V1_STATION_LOOM 1u
+#define CALCITE_V1_STATION_CARTOGRAPHY_TABLE 2u
 #define CALCITE_V1_ADOPTION_KEPT 0u
 #define CALCITE_V1_ADOPTION_RECONFIGURED 1u
 #define CALCITE_V1_ADOPTION_TRANSFERRED 2u
@@ -841,6 +844,14 @@ extern "C" {
 #define CALCITE_V1_LIVE_RAID_COUNT_WAVES 1u
 #define CALCITE_V1_BLOCK_CHECK_SURVIVES 1u
 #define CALCITE_V1_BLOCK_CHECK_SUFFOCATES 2u
+#define CALCITE_V1_CONVERSION_CAUSE_DROWNING 0u
+#define CALCITE_V1_CONVERSION_CAUSE_FREEZING 1u
+#define CALCITE_V1_CONVERSION_CAUSE_CURING 2u
+#define CALCITE_V1_CONVERSION_CAUSE_INFECTION 3u
+#define CALCITE_V1_CONVERSION_CAUSE_LIGHTNING 4u
+#define CALCITE_V1_CONVERSION_CAUSE_ZOMBIFICATION 5u
+#define CALCITE_V1_CONVERSION_CAUSE_GROWTH 6u
+#define CALCITE_V1_CONVERSION_CAUSE_SHEARING 7u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -972,6 +983,15 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_SIGN_CHANGE 127u
 #define CALCITE_V1_EVENT_PLAYER_BOOK_EDIT 128u
 #define CALCITE_V1_EVENT_PLAYER_CUSTOM_CLICK 129u
+#define CALCITE_V1_EVENT_PLAYER_TRADE 130u
+#define CALCITE_V1_EVENT_PLAYER_STATION_TAKE 131u
+#define CALCITE_V1_EVENT_ENTITY_TAME 132u
+#define CALCITE_V1_EVENT_ENTITY_BREED 133u
+#define CALCITE_V1_EVENT_ENTITY_SHEAR 134u
+#define CALCITE_V1_EVENT_ENTITY_CONVERT 135u
+#define CALCITE_V1_EVENT_BLOCK_FORM 136u
+#define CALCITE_V1_EVENT_PLAYER_INITIAL_SPAWN 137u
+#define CALCITE_V1_EVENT_PLAYER_ADMISSION 138u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -3086,6 +3106,13 @@ typedef struct CalciteHostV1 {
     int32_t (*world_set_biome_remap)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
     int32_t (*world_clear_biome_remap)(void* host, uint64_t ctx, uint64_t world);
     int32_t (*frame_next)(void* host, uint64_t ctx, uint64_t* out);
+    int32_t (*connection_loads_pack)(void* host, uint64_t ctx, uint64_t connection, uint32_t on);
+    int32_t (*world_feature_preview)(void* host, uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+    int32_t (*player_send_to)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
+    int32_t (*world_template_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_regenerate)(void* host, uint64_t ctx, uint64_t world);
+    int32_t (*world_set_game_rule)(void* host, uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+    int32_t (*world_set_border_effects)(void* host, uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
     int32_t (*worldgen_generator)(void* host, uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, uint64_t* out);
     int32_t (*worldgen_block_get)(void* host, uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
     int32_t (*worldgen_block_set)(void* host, uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
@@ -4345,41 +4372,42 @@ CALCITE_V1_IMPORT("world_changes_read") int32_t calcite_v1_world_changes_read(ui
  * fires, 12 lightning, 13 water, 14 lava, 15 lava or water turning to stone or ice, 16 pistons, 17
  * falling blocks, 18 dispensers, 20 mobs, 21 growth, by bone meal too, 22 grass, mushrooms and
  * sculk spreading, 23 leaves, coral, grass and nylium dying, 24 snow and ice forming, 25 snow and
- * ice melting, 26 farmland drying and 27 copper weathering. Four more aren't changes of a block:
- * 32 a player hurting another where either is in the box, 33 mobs spawning by themselves or from a
- * spawner, 34 a player being hurt at all, and 35 item frames, paintings, armor stands, vehicles
- * and end crystals being hurt by a projectile, a mob or an explosion. The rest are what players
- * do, which a box refuses all but its members: 36 breaking blocks, hanging entities, stands and
- * vehicles, 37 placing or altering them, 38 using doors, buttons, levers, beds and workstations,
- * 39 opening what holds items, though a lectern's book may be read, 40 using mobs and vehicles, 41
- * hurting animals, 42 hurting monsters, 43 trampling farmland, turtle eggs and ice, 44 pressure
- * plates, tripwires and big dripleaves, 45 going into the box and 46 out of it, on foot, riding,
- * through a portal or moved by another plugin, 47 dropping items, 48 picking them up, and 49 an
- * ender pearl or chorus fruit from there or to there. So is 53, arriving in the box by a command's
- * teleport, joining or respawning. Someone who would join or respawn there goes to the world's
- * spawn, even if a box refuses that too. A player's shot at a block counts as their own act, even
- * after they leave, and so does what they ride going over one of 44. A dispenser's or a mob's shot
- * and a dropped item are nobody's. Members are spared 2 and 3 as well, and no plugin's box stops
- * that plugin. The last are 50 a player hurt by a fall, 51 a player hurt by a mob, 52 monsters
- * spawning where other mobs may, 54 healing from food or in peaceful, and 55 growing hungry, these
- * for members too. Both 2 and 3 cover adding, moving, hurting and removing entities other than
- * players, and changing their data and items. An explosion a box refuses also leaves the item
- * frames, paintings, stands, vehicles and dropped items in it. A box with a list of types says all
- * it says about those only, or about all but those, and leaves the rest to boxes below it. It may
- * name 4 to 8, about the entity that blows up, which a bed or a respawn anchor hasn't got; 20,
- * about the mob; 21, 22, 23 and 25, about the block that grows, spreads, dies or melts or what its
- * place turns into; 24, about what forms; 33 and 52, about the mob; 35 and 40 to 42, about the
- * entity; 36, about the block or entity broken; 37, about the block placed or changed, the entity
- * put up or changed, or the item used where it has a part in it, which it hasn't in setting a
- * repeater, picking berries or turning what's in an item frame; 38, 39, 43 and 44, about the
- * block, or the entity opened; and 49, about the item. A name counts in every registry that has
- * it, one that none has is about nothing, and a tag is what it holds after `/reload` too. Boxes
- * with the same number are one place for what comes from outside. Returns `bad_argument` for a
- * malformed box, a message too long to show or lists longer than they may be, and for any other
- * cause, or one that is about no type in a box with a list of types. A message that is a text
- * component fails as `player_send` does: with `bad_layout` for bytes that aren't NBT,
- * `bad_argument` for one that isn't a component, and `wrong_phase` before the server can read one.
- * (ID 260)
+ * ice melting, 26 farmland drying, 27 copper weathering and 29 fire lighting a Nether portal. A
+ * refusal anywhere inside the frame stops the whole portal. The fire is the source for an outside
+ * rule. Four more aren't changes of a block: 32 a player hurting another where either is in the
+ * box, 33 mobs spawning by themselves or from a spawner, 34 a player being hurt at all, and 35
+ * item frames, paintings, armor stands, vehicles and end crystals being hurt by a projectile, a
+ * mob or an explosion. The rest are what players do, which a box refuses all but its members: 36
+ * breaking blocks, hanging entities, stands and vehicles, 37 placing or altering them, 38 using
+ * doors, buttons, levers, beds and workstations, 39 opening what holds items, though a lectern's
+ * book may be read, 40 using mobs and vehicles, 41 hurting animals, 42 hurting monsters, 43
+ * trampling farmland, turtle eggs and ice, 44 pressure plates, tripwires and big dripleaves, 45
+ * going into the box and 46 out of it, on foot, riding, through a portal or moved by another
+ * plugin, 47 dropping items, 48 picking them up, and 49 an ender pearl or chorus fruit from there
+ * or to there. So is 53, arriving in the box by a command's teleport, joining or respawning.
+ * Someone who would join or respawn there goes to the world's spawn, even if a box refuses that
+ * too. A player's shot at a block counts as their own act, even after they leave, and so does what
+ * they ride going over one of 44. A dispenser's or a mob's shot and a dropped item are nobody's.
+ * Members are spared 2 and 3 as well, and no plugin's box stops that plugin. The last are 50 a
+ * player hurt by a fall, 51 a player hurt by a mob, 52 monsters spawning where other mobs may, 54
+ * healing from food or in peaceful, and 55 growing hungry, these for members too. Both 2 and 3
+ * cover adding, moving, hurting and removing entities other than players, and changing their data
+ * and items. An explosion a box refuses also leaves the item frames, paintings, stands, vehicles
+ * and dropped items in it. A box with a list of types says all it says about those only, or about
+ * all but those, and leaves the rest to boxes below it. It may name 4 to 8, about the entity that
+ * blows up, which a bed or a respawn anchor hasn't got; 20, about the mob; 21, 22, 23 and 25,
+ * about the block that grows, spreads, dies or melts or what its place turns into; 24, about what
+ * forms; 33 and 52, about the mob; 35 and 40 to 42, about the entity; 36, about the block or
+ * entity broken; 37, about the block placed or changed, the entity put up or changed, or the item
+ * used where it has a part in it, which it hasn't in setting a repeater, picking berries or
+ * turning what's in an item frame; 38, 39, 43 and 44, about the block, or the entity opened; and
+ * 49, about the item. A name counts in every registry that has it, one that none has is about
+ * nothing, and a tag is what it holds after `/reload` too. Boxes with the same number are one
+ * place for what comes from outside. Returns `bad_argument` for a malformed box, a message too
+ * long to show or lists longer than they may be, and for any other cause, or one that is about no
+ * type in a box with a list of types. A message that is a text component fails as `player_send`
+ * does: with `bad_layout` for bytes that aren't NBT, `bad_argument` for one that isn't a
+ * component, and `wrong_phase` before the server can read one. (ID 260)
  */
 CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64_t ctx, uint64_t world, const uint8_t* boxes_ptr, size_t boxes_len);
 /* Queues an edit of any number of blocks, biomes and entities anywhere in a world. It starts with
@@ -5130,12 +5158,11 @@ CALCITE_V1_IMPORT("live_guarded") int32_t calcite_v1_live_guarded(uint64_t ctx, 
  * loads. (ID 422)
  */
 CALCITE_V1_IMPORT("world_state") int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
-/* Reads a game rule in a loaded world. Worlds share their rules, but `pvp` and `spawn_mobs` give
- * what `world_set_pvp` and `world_set_spawning` set for this world. Returns `not_found` for a rule
- * the server doesn't have, or one whose experiment is off, `stale_handle` for a world that isn't
- * loaded, `pending` for one that's still opening, `io_error` for one that couldn't be opened,
- * `bad_handle` for a handle that isn't a world's, and `wrong_phase` while the plugin loads. (ID
- * 423)
+/* Reads a game rule in a loaded world. For `pvp`, `spawn_mobs` and `natural_health_regeneration`,
+ * it returns this world's override when set. Returns `not_found` for a rule the server doesn't
+ * have, or one whose experiment is off, `stale_handle` for a world that isn't loaded, `pending`
+ * for one that's still opening, `io_error` for one that couldn't be opened, `bad_handle` for a
+ * handle that isn't a world's, and `wrong_phase` while the plugin loads. (ID 423)
  */
 CALCITE_V1_IMPORT("world_game_rule") int32_t calcite_v1_world_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, uint8_t* out_ptr, size_t out_cap);
 /* Moves a player by a distance in the world they're in, as `/tp @s ~100 ~ ~` does. Their client
@@ -6219,95 +6246,155 @@ CALCITE_V1_IMPORT("world_clear_biome_remap") int32_t calcite_v1_world_clear_biom
  * clientbound `frame` call. (ID 613)
  */
 CALCITE_V1_IMPORT("frame_next") int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
+/* Says that a translated client begins to load a resource pack, or with `on` off that it answers
+ * again. It's for every pack that Calcite doesn't offer itself, whether this plugin offers it or
+ * another one with `packet_send`. A game up to 1.12.2 stands still while it loads a pack: it reads
+ * nothing and doesn't answer keep-alives, so a slow computer would be let go for it. Once on, the
+ * client may answer nothing for `resource-pack-load-seconds` from `calcite.properties`, 120 unless
+ * the owner changed it, counted from the call. Turn it on when the client says that it takes the
+ * pack, and again when it says that it has fetched it, which is when an old game begins to load
+ * it. Turning it on again does nothing where nothing was read from the client since the last time.
+ * Turn it off as soon as the client answers again, or one that's gone after that keeps its place
+ * until the time is over. That ends the time of every pack it loads. For a pack Calcite offers to
+ * a game up to 1.12.2, it reads the client's answers itself. Returns `denied` in
+ * `PRIORITY_OBSERVE` or if this plugin didn't claim the connection with `connection_translate`,
+ * `wrong_phase` outside configuration and play and on `closed`, `accepted` and auth-provider
+ * calls, and `stale_handle` for another connection. (ID 614)
+ */
+CALCITE_V1_IMPORT("connection_loads_pack") int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);
+/* Queues a try of a feature, such as `minecraft:oak`, at a position anywhere in a world, without
+ * changing the world. It loads the nine chunks about the position, and a world tries one feature a
+ * tick. Follow it with `world_edit_read`, which gives the blocks and block entity data it would
+ * set as rows `world_edit` takes, and forget it with `world_edit_end`. Each row expects the block
+ * that was there, so queued through `world_edit` it respects other plugins' boxes, can be undone
+ * and leaves what changed since. Data packs' features and plugins' feature types work too. The
+ * same seed in an unchanged world gives the same rows. The rows aren't all `/place feature` does:
+ * entities aren't in them and are counted as failed, and block ticks and neighbor updates aren't
+ * either. An unknown feature ends stopped with -1 failed, and one that fails partway with -2, both
+ * without rows. One stopped with 0 or more failed ran out of room, so its rows aren't all of it.
+ * One that finds no room to place ends done, usually without rows. Returns `bad_argument` for an
+ * ID that isn't namespaced or a position outside the world, and `budget_exceeded` with no room
+ * left or 64 of the plugin's previews waiting in that world. (ID 615)
+ */
+CALCITE_V1_IMPORT("world_feature_preview") int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+/* Sends an online player a system message, or a line over the hotbar, by UUID, whichever world
+ * they're in. The message goes out once the call succeeds. Returns 0 without an error for someone
+ * who isn't online or is leaving, so a player who left can't fail the handler. A 1 means it's
+ * queued, not that they got it. (ID 616)
+ */
+CALCITE_V1_IMPORT("player_send_to") int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
+/* The world templates the server's owner put in `world-templates`, which `world_create` takes as
+ * `source`. Each is a line of its name, a space and when its `region` folder last changed in Unix
+ * milliseconds, the newest first. Later versions may add more to a line after another space, so
+ * read the date only up to the next one. The date is when files were last added to that folder or
+ * removed from it, so a backup updated in place keeps its old one. An owner can keep backups there
+ * for a plugin to restore from. It reads the disk each time, so don't call it every tick. Lists at
+ * most 4,096, which aren't always the newest where there are more, leaving out folders with no
+ * `region` folder in them or a name `source` doesn't take. Returns `unsupported` where the owner
+ * set no folder, `io_error` if it can't be read and `budget_exceeded` when plugins waited too long
+ * for files this tick. (ID 617)
+ */
+CALCITE_V1_IMPORT("world_template_list") int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Saves and unloads an empty managed Anvil world, replaces its snapshot with that save, then
+ * resets the world with the same generation settings. Poll as for `world_snapshot`. Reopen by
+ * name. Use `world_rollback` to restore the previous terrain. (ID 618)
+ */
+CALCITE_V1_IMPORT("world_regenerate") int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+/* Queues a saved override for one dimension at the tick barrier. The global rule stays unchanged.
+ * (ID 619)
+ */
+CALCITE_V1_IMPORT("world_set_game_rule") int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+/* Queues border warnings and damage together. All values must be finite and nonnegative. (ID 620) */
+CALCITE_V1_IMPORT("world_set_border_effects") int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
 /* Claims the selected stages for a whole generator. Vanilla is never made for them, so
  * `provider_call_vanilla` returns `unsupported` there. Wraps by other plugins run around the
  * generator's result. If the generator fails or is disabled, new chunks in the dimension wait, and
  * neither vanilla nor another plugin takes its place. Offer its settings with
- * `worldgen_config_offer`. (ID 614)
+ * `worldgen_config_offer`. (ID 621)
  */
 CALCITE_V1_IMPORT("worldgen_generator") int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, uint64_t* out);
 /* A block of the chunk being generated, with this call's own section and block writes. In
  * `features`, the eight chunks around it can be read too, as they are when the call starts. Their
  * terrain and caves are always there, but their own features may not be. After
- * `provider_call_vanilla`, reads see vanilla's result. (ID 615)
+ * `provider_call_vanilla`, reads see vanilla's result. (ID 622)
  */
 CALCITE_V1_IMPORT("worldgen_block_get") int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
 /* Sets a block in the chunk being decorated or one of the eight chunks around it, in `features`
  * only. Writes happen after this call's sections, in the order they were made. Writing a whole
- * section drops the blocks set in it before. (ID 616)
+ * section drops the blocks set in it before. (ID 623)
  */
 CALCITE_V1_IMPORT("worldgen_block_set") int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
 /* A whole section, as `worldgen_block_get` reads blocks. In `features`, the eight chunks around
- * the chunk can be read too. (ID 617)
+ * the chunk can be read too. (ID 624)
  */
 CALCITE_V1_IMPORT("worldgen_section_read_at") int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
 /* Schedules a block or fluid tick, which runs once the chunk is loaded in the world. Works in
  * `terrain`, `surface_and_carvers`, `carvers` and `features`. Only `features` reaches the eight
- * chunks around the chunk. (ID 618)
+ * chunks around the chunk. (ID 625)
  */
 CALCITE_V1_IMPORT("worldgen_schedule_tick") int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
 /* Places a placed feature, or a feature if there's no placed feature with that ID, in `features`
  * only. It happens after the call returns, in order with the blocks set, so later reads in the
  * call don't see it. Returns `not_found` if the data packs have neither. `budget_exceeded` once
- * one stage of a chunk has 256 features and templates. (ID 619)
+ * one stage of a chunk has 256 features and templates. (ID 626)
  */
 CALCITE_V1_IMPORT("worldgen_place_feature") int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
 /* Places a structure template, in `features` only, after the call returns and in order with the
  * blocks set. Blocks outside the chunk and the eight around it are left out, so place a larger
  * template from every chunk it reaches. A template that doesn't exist logs a warning.
- * `budget_exceeded` once one stage of a chunk has 256 features and templates. (ID 620)
+ * `budget_exceeded` once one stage of a chunk has 256 features and templates. (ID 627)
  */
 CALCITE_V1_IMPORT("worldgen_place_template") int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
 /* Runs parts of vanilla's own work over the result of the call. `structures` and `features` work
  * in `features`, in order with the blocks set. `carvers` works in `surface_and_carvers`, and does
  * nothing where a plugin claims the `carvers` stage. Other combinations return `wrong_phase`. A
  * part that was asked for before in the call, or that ran with `provider_call_vanilla`, returns
- * `conflict`. (ID 621)
+ * `conflict`. (ID 628)
  */
 CALCITE_V1_IMPORT("worldgen_place_vanilla") int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
 /* Asks for a structure to start in the chunk, in `structure_starts` only. Vanilla lays out its
  * pieces, at the heights `base_height` gives where a plugin claims them. A structure that already
- * starts there or can't fit is left out. (ID 622)
+ * starts there or can't fit is left out. (ID 629)
  */
 CALCITE_V1_IMPORT("worldgen_start_structure") int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
 /* The biome vanilla's generator for the dimension has at a block, anywhere in the world. Custom
- * biomes aren't included. The dimension's own data-pack settings are used. (ID 623)
+ * biomes aren't included. The dimension's own data-pack settings are used. (ID 630)
  */
 CALCITE_V1_IMPORT("worldgen_biome_at") int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
 /* The climate vanilla's generator for the dimension has at a block, anywhere in the world. (ID
- * 624)
+ * 631)
  */
 CALCITE_V1_IMPORT("worldgen_climate") int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
 /* The height of vanilla's base terrain in a column, anywhere in the world, before surface rules,
- * caves and features. (ID 625)
+ * caves and features. (ID 632)
  */
 CALCITE_V1_IMPORT("worldgen_height_at") int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
 /* The blocks of vanilla's base terrain in a column, anywhere in the world, before surface rules,
- * caves and features. (ID 626)
+ * caves and features. (ID 633)
  */
 CALCITE_V1_IMPORT("worldgen_column_read") int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
-/* The sea level of vanilla's generator for the dimension. (ID 627) */
+/* The sea level of vanilla's generator for the dimension. (ID 634) */
 CALCITE_V1_IMPORT("worldgen_sea_level") int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
 /* Keeps data of this plugin's with the chunk being generated. Later stages read it with
  * `worldgen_data_read`. Once the chunk is in the world, before its `chunk_load` event, it's the
  * chunk's saved data, which `data_read` has under the same key. Not available in
- * `structure_starts`, `biomes` and `complete`. (ID 628)
+ * `structure_starts`, `biomes` and `complete`. (ID 635)
  */
 CALCITE_V1_IMPORT("worldgen_data_write") int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
 /* Reads data an earlier stage or this call kept with a chunk. In `features`, the eight chunks
- * around the chunk can be read too. Returns `not_found` if there's none. (ID 629)
+ * around the chunk can be read too. Returns `not_found` if there's none. (ID 636)
  */
 CALCITE_V1_IMPORT("worldgen_data_read") int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
 /* Bytes that any generation worker kept with `worldgen_cache_put` for this claim and world.
  * Returns `not_found` for a key that was never kept or was dropped to make room, so always be
  * ready to work it out again. The first call to miss a key is the one to work it out: others that
- * ask for it wait until it's kept or that call ends. Spawn and lookup calls don't wait. (ID 630)
+ * ask for it wait until it's kept or that call ends. Spawn and lookup calls don't wait. (ID 637)
  */
 CALCITE_V1_IMPORT("worldgen_cache_get") int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
 /* Shares bytes with every generation worker of this claim and world until they're dropped to make
  * room or the server stops. The bytes must depend only on the key, the seed and the settings, or
  * chunks will differ between runs. If the key is already kept, the first bytes stay. Returns
- * `unsupported` where nothing can be shared. (ID 631)
+ * `unsupported` where nothing can be shared. (ID 638)
  */
 CALCITE_V1_IMPORT("worldgen_cache_put") int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
 

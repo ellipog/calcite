@@ -3,14 +3,18 @@
 module test.idle_trees
 
 import json.tree.{Json}
-import pack.data.{Data}
+import pack.data.{Data, Place}
+import pack.resources.{Pack, Resources}
 import pack.vanilla.{vanilla_jar}
 import random.taped.{TapedRandom}
+import registry.registries.{Registries}
 import rig.registries.{load_vanilla}
+import server.boot.{world_data}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, GEN_WAIT_ENTER, GenSeqDiag, INIT_WANT}
 import server.counters.{Seeds}
+import server.log.{Entry}
 import server.play.{block_states}
-import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{is_dir, make_dir_all, remove_dir_all, temp_dir, write}
 import std.net.{Event, Net}
 import std.path.{join}
 import std.time.{Instant}
@@ -56,19 +60,28 @@ fn tree_cases(worker: mut Worker, setup: GenSetup, dirt: u32, stone: u32) {
     assert(not trees.awake())
     assert(trees.wake(setup))
     let facts = setup.block_facts()!
-    var tried = 0
-    for name in ["minecraft:oak", "oak", "minecraft:fancy_oak", "minecraft:oak_bees_005", "minecraft:birch", "minecraft:spruce", "minecraft:dark_oak", "minecraft:mangrove", "minecraft:cherry", "minecraft:azalea_tree"] {
-        let job = plot(facts, dirt, name, 103, 0)
-        let fi = trees.index(job) else continue
+    for name in [
+        "oak", "minecraft:oak", "minecraft:fancy_oak", "minecraft:oak_bees_005", "minecraft:fancy_oak_bees_005",
+        "minecraft:birch", "minecraft:birch_bees_005", "minecraft:spruce", "minecraft:mega_spruce", "minecraft:mega_pine",
+        "minecraft:jungle_tree_no_vine", "minecraft:mega_jungle_tree", "minecraft:acacia", "minecraft:dark_oak",
+        "minecraft:pale_oak_bonemeal", "minecraft:mangrove", "minecraft:tall_mangrove", "minecraft:cherry", "minecraft:cherry_bees_005",
+        "minecraft:azalea_tree", "minecraft:red_poplar", "minecraft:orange_poplar", "minecraft:yellow_poplar",
+        "minecraft:crimson_fungus_planted", "minecraft:warped_fungus_planted", "minecraft:huge_red_mushroom", "minecraft:huge_brown_mushroom",
+    ] {
+        let soil = if name == "minecraft:crimson_fungus_planted" {
+            facts.default_state(facts.named_block("crimson_nylium")!)
+        } else if name == "minecraft:warped_fungus_planted" {
+            facts.default_state(facts.named_block("warped_nylium")!)
+        } else { dirt }
+        let job = plot(facts, soil, name, 103, 0)
+        let fi = trees.index(job) else panic("missing idle tree {name}")
         for seed in [1i64, 2i64, 4701i64] {
-            var trial = plot(facts, dirt, name, seed, 0)
+            var trial = plot(facts, soil, name, seed, 0)
             if seed == 4701 { trial.random.tape(String("minecraft:overworld")) }
             if seed == 2 { trial.live = none }
             same(trees.place(fi, trial.copy()), worker.place(trial))
-            tried += 1
         }
     }
-    assert(tried >= 15, "only {tried} tree placements tried")
     // Start the trunk inside solid stone. Stone beneath the trunk alone can turn to dirt.
     let bad = plot(facts, stone, "minecraft:oak", 9, -3)
     let fail_at = trees.index(bad)!
@@ -210,6 +223,84 @@ fn after_idle(net: Net, ctx: ChunkContext, setup: GenSetup, dirt: u32, held: boo
     remove_dir_all(root)!
 }
 
+fn packed(root: String, setup: GenSetup) -> GenSetup {
+    let jar = vanilla_jar("oracle/jars/server-26.4.1.jar")!
+    let vanilla = Pack.builtin("vanilla", none, 0, jar)
+    let extra = Pack.folder("file/trees", [root.copy()], none, [])
+    var logs = List<Entry>()
+    var out = setup.copy()
+    out.data = some(Shared(world_data(Resources.new([jar], [vanilla, extra], mut logs))))
+    return out
+}
+
+fn pack_cases(net: Net, ctx: ChunkContext, setup: GenSetup, dirt: u32, stone: u32, regs: Registries) {
+    let root = join(temp_dir()!, "calcite-test-tree-pack")
+    if is_dir(root.copy()) { remove_dir_all(root.copy())! }
+    let dir = join(root, "data/minecraft/worldgen/feature")
+    make_dir_all(dir.copy())!
+    write(join(dir, "unrelated.json"), String(#"{"type":"minecraft:no_op"}"#).to_bytes())!
+    let extra = packed(root, setup)
+    after_idle(net, ctx, extra, dirt, false)
+
+    // Give oak birch's recipe. The worker must use the upper pack even after going idle.
+    let data = setup.data.copy()!
+    let oak = join(dir, "oak.json")
+    let birch = data.value.read_named("data/minecraft/worldgen/feature/birch.json")!
+    write(oak.copy(), birch)!
+    let changed = packed(root, setup)
+    let facts = setup.block_facts()!
+    let job = plot(facts, dirt, "minecraft:oak", 103, 0)
+    var regular = Worker.new_shared(data, setup)!
+    let expected = regular.place(plot(facts, dirt, "minecraft:birch", 103, 0))
+    assert(expected.placed and expected.done != regular.place(job.copy()).done)
+    var jobs = jobs_in(net, join(root, "chunks"), ctx, changed)
+    var waits = jobs.observe_gen_dispatch()
+    same(expected, jobs.place(job.copy())!)
+    wait_for_idle(net, mut jobs, mut waits, false)
+    same(expected, jobs.place(job.copy())!)
+    same(expected, jobs.place(plot(facts, dirt, "minecraft:birch", 103, 0))!)
+    assert(jobs.gen_inits() == 1usize and state(jobs).workers == 0)
+    let buried = plot(facts, stone, "minecraft:oak", 103, -1)
+    assert(not jobs.place(buried.copy())!.placed)
+    // A reload changes templates and block tags, but keeps the world's feature definitions.
+    var reload = regs.copy()
+    let b = reload.find_builtin("block")!
+    let rock = reload.builtin[b].id_named("minecraft:stone")!
+    for i in 0..reload.builtin[b].tags.len() {
+        if reload.builtin[b].tags[i].name.path == "replaceable_by_trees" {
+            reload.builtin[b].tags[i].values.push(rock)
+        }
+    }
+    let bound = Shared(reload)
+    write(oak.copy(), data.value.read_named("data/minecraft/worldgen/feature/oak.json")!)!
+    jobs.templates_reloaded(packed(root, setup).data!)
+    jobs.retagged(bound, none)
+    var refreshed = Worker.new_shared(changed.data.copy()!, changed.retagged(bound, none))!
+    let now = refreshed.place(buried.copy())
+    assert(now.placed)
+    same(now, jobs.place(buried)!)
+    same(expected, jobs.place(job.copy())!)
+    assert(jobs.gen_inits() == 2usize, "reload kept the old tree cache")
+    close_jobs(net, mut jobs)
+
+    // A data source that reads the recipe on demand must see a file edited while idle.
+    let jar = vanilla_jar("oracle/jars/server-26.4.1.jar")!
+    var files = List<(String, Place)>()
+    for i in 0..jar.len() { files.push((jar.name(i), Place.Archive(0, i))) }
+    files.push((String("data/minecraft/worldgen/feature/oak.json"), Place.File(oak.copy())))
+    var live = setup.copy()
+    live.data = some(Shared(Data.new([jar], files)))
+    var disk = jobs_in(net, join(root, "disk"), ctx, live)
+    var disk_waits = disk.observe_gen_dispatch()
+    same(regular.place(job.copy()), disk.place(job.copy())!)
+    wait_for_idle(net, mut disk, mut disk_waits, false)
+    write(oak, data.value.read_named("data/minecraft/worldgen/feature/birch.json")!)!
+    same(expected, disk.place(job.copy())!)
+    assert(disk.gen_inits() == 2usize)
+    close_jobs(net, mut disk)
+    remove_dir_all(root)!
+}
+
 pub fn main() {
     let net = Net.new()!
     let regs = load_vanilla()!.registries
@@ -232,5 +323,6 @@ pub fn main() {
     tree_cases(mut worker, setup, dirt, stone)
     after_idle(net, ctx, setup, dirt, false)
     after_idle(net, ctx, setup, dirt, true)
+    pack_cases(net, ctx, setup, dirt, stone, regs)
     println("ok")
 }

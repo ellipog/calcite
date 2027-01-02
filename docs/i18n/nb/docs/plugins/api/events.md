@@ -157,6 +157,7 @@ En spiller respawner.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren respawner i. |
 | `at` | `vec3` | ja | Hvor spilleren respawner. |
+| `reason` | `str` | nei | Opprinnelig årsak (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 
@@ -2073,3 +2074,154 @@ Klienten til en spiller sendte en egendefinert klikkhandling, fra en `custom`-kl
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `action` | `str` | nei | ID-en til handlingen, for eksempel `shop:buy`. |
 | `payload` | `nbt` | nei | Det som fulgte med. Det kan være en hvilken som helst NBT-tagg, ikke bare en compound. Valgfritt. |
+
+## player_trade
+
+En spiller er i ferd med å gjøre en byttehandel med en landsbyboer eller en omreisende handelsmann. Hendelsen utløses én gang per handel, før noe er betalt, og bare hvis handelen ville gått gjennom. Skift+klikk og Ctrl+Q gjør én handel om gangen. Avbryter du en, stopper klikket, og handlene før den blir stående. Ingen felter kan endres. Handelen faller også bort hvis en handler endrer tilbudene til handelsmannen eller inventaret, markøren, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. Å drepe spilleren eller fjerne handelsmannen skjer først når hele klikket er ferdig, så avbryt også.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Landsbyboeren eller den omreisende handelsmannen. |
+| `offer` | `i32` | nei | Tilbudets plass i listen til handelsmannen, fra null. |
+| `cost` | `item` | nei | Det denne handelen tar av den første varen den krever, med eventuell rabatt. |
+| `second_cost` | `item` | nei | Det den tar av den andre varen, hvis den krever en. Valgfritt. |
+| `result` | `item` | nei | Det handelen gir. |
+| `batch` | `i32` | nei | Handelens nummer i dette klikket, fra én. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. |
+| `button` | `i32` | nei | Museknappen eller hurtigtasten. |
+
+## player_station_take
+
+En spiller er i ferd med å ta resultatet fra en steinkutter, en vevstol eller et kartbord. Hendelsen utløses én gang per uttak, før noe er brukt opp, og bare hvis uttaket ville gått gjennom. Skift+klikk, Ctrl+Q og dobbeltklikk tar ett resultat om gangen. Avbryter du et uttak, stopper klikket, og uttakene før det blir stående. Ingen felter kan endres. Uttaket faller også bort hvis en handler endrer det som er valgt i menyen, eller inventaret, markøren, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. Å drepe spilleren eller fjerne blokken skjer først når hele klikket er ferdig, så avbryt også. Menyer fra `inventory_open_virtual` utløser den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `pos` | `block_pos` | nei | Blokken i verdenen til spilleren. Utelates for en meny som ble åpnet uten en blokk. Valgfritt. |
+| `station` | [`enum:Station`](types.md#station) | nei | Hvilken blokk det er. Senere versjoner kan legge til flere. |
+| `recipe` | `str` | nei | ID-en til oppskriften, bare for en steinkutter. Valgfritt. |
+| `inputs` | `nbt` | nei | Hele stablene som ligger inne før dette uttaket, med plassnummer som nøkkel. En steinkutter har bare `0`. En vevstol har banneret i `0`, fargestoffet i `1` og et eventuelt mønster i `2`. Et kartbord har kartet i `0` og det som legges til, i `1`. Tomme plasser utelates. |
+| `result` | `item` | nei | Resultatet slik menyen viser det. Et kart som forstørres eller låses, får den nye ID-en etter hendelsen. |
+| `batch` | `i32` | nei | Uttakets nummer i dette klikket, fra én. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nei | Hva klikket gjør. |
+| `button` | `i32` | nei | Museknappen eller hurtigtasten. |
+
+## entity_tame
+
+Et vesen er i ferd med å få en spiller som eier, fordi spilleren matet det eller fordi hesten de rir på gir etter. Hendelsen utløses før noe av dette skjer, og aldri for et forsøk som mislykkes. Avbryter du, blir det et mislykket forsøk: Maten er brukt opp, og en hest som ris, kaster av spilleren. Ingen felter kan endres. Ved mating skjer ingenting, og maten blir igjen, hvis en handler fjerner eller flytter vesenet, endrer utstyret dets, eller endrer gjenstanden i hånden, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. For en hest som ris, regnes det som å avbryte hvis en handler flytter spilleren eller hesten, fjerner hesten eller endrer utstyret dens. Den utløses ikke når en rev eller ozelot begynner å stole på en spiller, for unger som er født tamme, eller for kommandoer og det plugins gjør.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som ville blitt eieren. |
+
+## entity_breed
+
+To vesener er i ferd med å få unger. Hendelsen utløses før ungen finnes og før noen av foreldrene endres, også for landsbyboere som har funnet en ledig seng, og for skilpadder, frosker og snusere, som legger egg. Avbryter du, blir det ingen unge, egg, erfaring eller fremskritt. Dyr er da ikke lenger forelsket og kan mates igjen med en gang. Landsbyboere oppfører seg som om de ikke fant noen seng, og maten de spiste, kommer ikke tilbake. Det regnes som å avbryte hvis en handler fjerner eller flytter en av foreldrene eller endrer utstyret dens. Ingen felter kan endres. Etterpå kommer `entity_spawn` med årsaken `breeding` for ungen. Avbryter du bare den, blir foreldrene som om de hadde fått ungen. Den utløses ikke for et spawn-egg brukt på et vesen, for egg som klekkes, eller når en allay eller shulker blir til to.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Forelderen som har turen sin nå. |
+| `partner` | [`handle:entity`](README.md#handles) | nei | Den andre forelderen. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som matet `entity`, ellers den som matet `partner`. Mangler hvis ingen av dem er pålogget, og for landsbyboere. Valgfritt. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nei | Entitetstypen til ungen, eller til det som kommer ut av eggene. |
+| `egg` | `bool` | nei | Om de legger egg i stedet. |
+
+## entity_shear
+
+En saks er i ferd med å ta noe av et vesen: ull, sopp, et gresskar, blomsten til en kobbergolem, blokken i en svovelkube, eller en sal, et teppe, seletøy eller ulverustning. Hendelsen utløses både for spillere og for utskytere, før noe faller og før saksen slites. Avbryter du, blir vesenet og saksen som de var, og en utskyter klikker slik den gjør når den mislykkes. Ingen felter kan endres. Det samme skjer hvis en handler fjerner eller flytter vesenet, endrer utstyret dets, eller endrer gjenstanden i hånden, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. For en soppku følger `entity_convert` før noe faller. Den utløses ikke for et bånd som klippes, for bikuber eller for det plugins gjør.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren med saksen. Valgfritt. |
+| `pos` | `block_pos` | nei | Utskyteren, i verdenen til vesenet. Valgfritt. |
+| `tool` | `item` | nei | Saksen. |
+| `equipment` | `item` | nei | Det vesenet har på seg eller holder, som ville falt av. Mangler for ull, sopp og et gresskar. Valgfritt. |
+
+## entity_convert
+
+Et vesen er i ferd med å bli til en annen art. Ingenting av det nye finnes ennå. Avbryter du, blir det som det er, og en ventetid som gikk ut, starter helt på nytt, så en zombie i vann blir det ikke spurt om igjen før etter den. En zombielandsbyboer må kureres på nytt, og et rumpetroll begynner å vokse fra starten. En landsbyboer som drepes av en zombie, dør som av et hvilket som helst annet slag, lynet skader en gris eller landsbyboer som det skader andre, og en soppku blir ikke klippet. Det regnes som å avbryte hvis en handler fjerner eller flytter vesenet eller endrer utstyret dets. Annet en handler gjør med vesenet, som skade eller en effekt, kan komme etter at det er blitt til det nye og gå tapt, så avbryt også hvis det må telle. Ingen felter kan endres. Etterpå kommer `entity_spawn` med årsaken `conversion` for det nye. Den utløses ikke for slim som deler seg, for en kobbergolem som blir en statue, for vesener i en chunk som lastes, eller for det plugins gjør.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet slik det er nå. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nei | Entitetstypen det blir til. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nei | Årsaken. Senere versjoner kan legge til flere. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som klipper en soppku. Mangler ellers. Valgfritt. |
+
+## block_form
+
+En blokk skal dannes av seg selv: brostein, obsidian, basalt eller stein der lava møter noe, sprø is eller is av vann, et lag snø, eller betong av betongpulver. Hendelsen utløses før blokken endres, og ikke for en endring et beskyttet område avviser. Avbryter du, blir blokken som den er, og serveren kan spørre igjen neste gang blokken oppdateres. Det en spiller, en mob, en kommando eller en plugin plasserer, utløser den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `state` | `u32` | nei | Kjøretids-ID-en til blokktilstanden den har nå. |
+| `result` | `u32` | ja | Kjøretids-ID-en til blokktilstanden den får. Den kan endres til en hvilken som helst blokk unntatt en væske og, når `state` er et betongpulver, et betongpulver. |
+
+## player_initial_spawn
+
+Før serveren laster inn området der spilleren skal starte. Velg verden og posisjon sammen. Serveren kontrollerer ikke fotfestet. Avbrudd kobler spilleren fra. Gjelder ikke ved varm omstart eller gjenoppstandelse.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren er ennå ikke tilkoblet. Bare for rettighetssjekk. |
+| `uuid` | `str` | nei | UUID med små bokstaver og bindestreker. |
+| `name` | `str` | nei | Profilnavn. |
+| `first_join` | `bool` | nei | Ingen lagrede data eller tidligere besøk. |
+| `world` | [`handle:world`](README.md#handles) | ja | Innlastet målverden. |
+| `at` | `vec3` | ja | Målposisjon. |
+| `reason` | `text` | ja | Melding ved avbrudd. |
+
+## player_admission
+
+Etter konfigurasjon, rett før spilleren blir med. Målet ligger fast. Avbryt for å nekte adgang.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren er ennå ikke tilkoblet. Bare for rettighetssjekk. |
+| `uuid` | `str` | nei | UUID med små bokstaver og bindestreker. |
+| `name` | `str` | nei | Profilnavn. |
+| `first_join` | `bool` | nei | Ingen lagrede data eller tidligere besøk. |
+| `world` | [`handle:world`](README.md#handles) | nei | Innlastet målverden. |
+| `at` | `vec3` | nei | Målposisjon. |
+| `reason` | `text` | ja | Melding ved avbrudd. |

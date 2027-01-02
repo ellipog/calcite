@@ -72,13 +72,14 @@ Butikken har ingen plugin for beskyttede områder (som WorldGuard), logg over bl
 
 ## Slik blir det sjekket {#how-its-checked}
 
-Calcite skal gjøre det samme som vanilla, helt ned på bitnivå, overalt der en spiller, en farm eller en datapack kan merke forskjell. Unntakene er bugs og exploits i vanilla, som Calcite retter og lister opp.
+Calcite har full vanilla-paritet, helt ned på bitnivå, overalt der en spiller, en farm eller en datapack kan merke forskjell. Unntakene er de [bevisste forskjellene](#deliberate-differences) nedenfor, som bugs og exploits i vanilla, som Calcite retter og lister opp.
 
 Orakelriggen kjører de samme inndataene gjennom serverkoden til vanilla og gjennom Calcite, og sammenligner resultatene bit for bit. Flyttall sammenlignes som rå bits, så selv det minste avvik regnes som feil. Resultatene fra vanilla tas opp én gang, og hashene av dem blir committet. Deretter blir Calcite målt mot dem ved hver endring. Riggen dekker blant annet dette:
 
 - **Verdensgenerering.** Oververdenen, Nether og Enden består testene for verdensgenerering på riggens rutenett av seeds, blokk for blokk. Med Terralith og Terratonic har hver eneste av 264 utvalgte chunker det som må være likt vanilla. Blokkene som er ulike, er de som avhenger av rekkefølgen chunkene blir dekorert i, og den ligger ikke fast i vanilla heller.
 - **Lys.** Hver blokk får samme lysnivå som i vanilla, fra 0 til 15, i alle testscenarioene.
-- **Protokollen.** Testene for innlogging og konfigurasjon er like vanilla pakke for pakke, og Mojangs egen klient kommer inn, går rundt og chatter.
+- **Simulering og spilling.** Over tusen økter med protokollboter kjører survival, redstone, væsker, mobs og AI, kamp, crafting, handel, enchanting, raids, bosser, advancements, kommandoer og datapacks på både vanilla og Calcite, og sammenligner hver pakke, hvert entitetsspor og hvert tilfeldig trekk.
+- **Protokollen.** Innlogging, konfigurasjon og spillfasen er like vanilla pakke for pakke, og Mojangs egen klient kommer inn, går rundt, chatter og reiser mellom dimensjoner.
 - **Lagring.** En verden som vanilla har laget, og som Calcite har lastet inn og lagret, kan leses inn igjen i vanilla.
 - **Lockstep.** En økt som er tatt opp på mange tråder og spilt av på én, gir de samme pakkene og linjene.
 
@@ -90,7 +91,7 @@ Datapackene til en verden, i `datapacks`-mappen dens, lastes inn slik vanilla la
 
 ## Bevisste forskjeller {#deliberate-differences}
 
-Calcite skal spilles akkurat som vanilla. Det som er annerledes med vilje, står på listen nedenfor. Det meste handler om sikkerhet, krasj, lagring, logger og systemet serveren kjører på, og ingenting på listen endrer redstone, kamp eller mob-AI. Alt annet som er annerledes, er en feil, så [si gjerne fra](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
+Calcite har full vanilla-paritet. Det som er annerledes med vilje, står på listen nedenfor. Det meste handler om sikkerhet, krasj, lagring, logger og systemet serveren kjører på, og ingenting på listen endrer redstone, kamp eller mob-AI. Alt annet som er annerledes, er en feil, så [si gjerne fra](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
 
 ### Hva som endres i spillet {#what-changes-in-the-game}
 
@@ -103,6 +104,7 @@ Disse kan endre noe i selve spillet:
 | `/locate` finner nærmeste [struktur](../../../../../rig/differences/locate-nearest.md), [biom](../../../../../rig/differences/locate-biome-nearest.md) eller [interessepunkt](../../../../../rig/differences/locate-poi-anywhere.md) uansett avstand, og i andre dimensjoner. Enderøyne og delfiner leter som i vanilla | På | Ingen innstilling |
 | Lokket på en kiste [blir ikke stående feil vei](../../../../../rig/differences/container-viewers.md) når en spiller som har den åpen, blir teleportert bort | På | Ingen innstilling |
 | En rask spiller, for eksempel med riptide, [blir ikke sendt tilbake](../../../../../rig/differences/moves-after-hitch.md) når bevegelsene kommer samlet etter et hakk, og loggen sier mindre om for raske bevegelser | På | `late-move-ticks=0` sjekker bevegelser som vanilla |
+| En spiller på 1.12.2 eller eldre som en plugin slipper inn, [har lengre tid på å svare](../../../../../rig/differences/resource-pack-load-seconds.md) mens de laster en ressurspakke, før serveren kobler dem fra | På | `resource-pack-load-seconds=0` |
 | Mye TNT som eksploderer samtidig, [kan fordeles over flere ticks](../../../../../rig/differences/tnt-max-tick-time.md) | Av | `tnt-max-tick-time=0`, som er standard |
 | I hauger av gruvevogner og båter [kan hver av dem dytte færre andre](../../../../../rig/differences/vehicle-crowd-limit.md) | Av | `vehicle-crowd-limit=0`, som er standard |
 | Mange blokker som faller samtidig, [kan vente på hverandre](../../../../../rig/differences/falling-block-limit.md) | Av | `falling-block-limit=0`, som er standard |

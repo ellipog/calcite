@@ -93,6 +93,16 @@ Pro Adresse dürfen außerdem höchstens 32 Verbindungen offen sein, bei denen n
 
 Für `127.0.0.1` und private Netze einschließlich des Tailscale-Netzes `100.64.0.0/10` gilt dieses Limit nicht, weil ein eigener Proxy oder Tunnel allen Spielern eine solche Adresse zuweisen kann. Bei aktiviertem `velocity-forwarding` entfällt das Limit für alle Adressen. Wenn ein externer Proxy oder Tunnel alle Spieler unter derselben öffentlichen Adresse erscheinen lässt, erhöhe das Limit.
 
+## Langsame Ressourcenpakete {#slow-resource-packs}
+
+Ein Spiel bis 1.12.2, das ein Plugin wie [Refract](older-versions.md#calcite) hereinlässt, steht still, während es ein Ressourcenpaket lädt, und antwortet erst, wenn es fertig ist. Auf einem langsamen Computer kann das länger dauern als die 15 bis 30 Sekunden, die Vanilla auf eine Antwort wartet. Deshalb wartet Calcite bei Spielern mit einer dieser Versionen, denen ein Paket angeboten wurde, länger.
+
+| Einstellung | Standardwert | Wirkung |
+| --- | --- | --- |
+| `resource-pack-load-seconds` | `120` | Wie viele Sekunden Minecraft 1.12.2 und älter, wenn ein Plugin sie hereinlässt, beim Laden eines Ressourcenpakets nicht antworten müssen, von 0 bis 600. Für alle anderen gilt die Zeit von Vanilla, bei `0` auch für sie |
+
+Bricht die Verbindung währenddessen ab, kann der Spieler so lange noch als online erscheinen. Ab 1.13 antworten die Spiele beim Laden, deshalb bekommen sie keine zusätzliche Zeit.
+
 ## Verspätete Bewegungen {#late-moves}
 
 Stockt der Server oder die Verbindung eines Spielers kurz, kommen mehrere seiner Bewegungen auf einmal an. Vanilla setzt dann schnelle Spieler zurück, etwa mit einem Sog-Dreizack oder Elytren. Calcite akzeptiert diese Bewegungen, wenn es nicht mehr sind, als der Spieler in der Zeit machen konnte, und keine länger ist als eine einzelne Bewegung sein darf.
@@ -266,7 +276,7 @@ Ein Plugin behält seine Fähigkeiten, wenn du WASM erzwingst. Bei `require-trus
 - `usize` und `isize` sind 32 statt 64 Bit breit.
 - `plugin-heap-mb` begrenzt den Speicher jeder einzelnen Instanz statt den eines einzelnen Aufrufs. Dieser Speicher bleibt zwischen Aufrufen erhalten und schrumpft nie. Alle Aufrufe verwenden dieselbe Instanz. Ein Gelände-Plugin kann für die Phasen der Weltgenerierung bis zu 16 weitere Instanzen haben.
 - Überschreitet ein Aufruf sein Zeitbudget, bricht Calcite ihn etwa 1 ms nach Ablauf an der aktuellen Stelle ab (unter Windows nach 16 ms). Einen nativen Aufruf bricht Calcite nur ab, wenn sein Ausführungskontingent („Fuel“) erschöpft ist und der Build diese Begrenzung unterstützt. Eine verspätete Rückkehr zählt als Fehler.
-- Nach einer Panic, einem Trap oder einem Abbruch wegen Zeitüberschreitung läuft der nächste Aufruf in einer neuen Instanz. Dabei gehen alle Daten im eigenen Speicher des Plugins verloren. Was der Server für das Plugin verwaltet, etwa Daten und Aufgaben, bleibt erhalten. Fordert ein Plugin `hold_tick` an, erhält es keine neue Instanz. Alle weiteren Aufrufe schlagen fehl, bis das Plugin neu geladen oder deaktiviert wird.
+- Nach einer Panic, einem Trap oder einem Abbruch wegen Zeitüberschreitung läuft der nächste Aufruf in einer neuen Instanz. Dabei gehen alle Daten im eigenen Speicher des Plugins verloren. Was der Server für das Plugin verwaltet, etwa Daten und Aufgaben, bleibt erhalten. Ein Plugin, das `hold_tick` anfordert, etwa ein aus Java konvertiertes, wird am Ende des Ticks von vorn gestartet und verliert, was es nicht gespeichert hatte.
 
 Bei einer Wiedergabe laufen die Plugins aus `plugins/` mit der aktuellen `calcite.properties`, unabhängig von der Konfiguration bei der Aufzeichnung. Bei einer abweichenden Einstellung für `wasm-plugins` stimmt das Ergebnis nur dann überein, wenn sich beide Builds gleich verhalten.
 

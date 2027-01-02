@@ -5,13 +5,13 @@
   </picture>
 </p>
 
-Calcite ist ein Server für Minecraft: Java Edition 26.4.1, von Grund auf in [Calx](https://calxlang.com) geschrieben. Du kannst mit dem ganz normalen Minecraft-Client beitreten. Calcite liest und schreibt dieselben Welten, Datenpakete und `server.properties` wie Vanilla, der offizielle Server von Mojang.
+Calcite ist ein Server für Minecraft: Java Edition 26.4.1 mit voller Vanilla-Parität, von Grund auf in [Calx](https://calxlang.com) geschrieben. Du kannst mit dem ganz normalen Minecraft-Client beitreten, und er spielt sich wie Mojangs eigener Server, während er dieselben Welten, Datenpakete und `server.properties` liest und schreibt.
 
 [Download](https://calcitemc.com/de/download) · [Dokumentation](https://calcitemc.com/de/docs) · [Plugin-Store](https://calcitemc.com/de/plugins) · [Statistik](https://calcitemc.com/de/github) · [Discord](https://calcitemc.com/discord)
 
 [English](../../README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Norsk](README.nb.md) · [Svenska](README.sv.md) · Deutsch · [Polski](README.pl.md) · [Русский](README.ru.md)
 
-## Was schon funktioniert
+## Funktionen
 
 - **Überlebensmodus:** Mobs, Kämpfe, Redstone, Landwirtschaft, Handel, Verzauberungen, Überfälle, der Nether, das Ende und die Bosse funktionieren wie in Vanilla.
 - **Welten:** Mit demselben Seed entsteht dasselbe Gelände wie in Vanilla. Du kannst eine Welt [von Vanilla zu Calcite und wieder zurück übertragen](https://calcitemc.com/de/docs/vanilla#moving-a-world). Sichere sie vorher.
@@ -171,9 +171,9 @@ Beginne mit der Anleitung [Dein erstes Plugin](de/docs/plugins/first-plugin.md) 
 
 ## So vergleichen wir Calcite mit Vanilla
 
-Das [Testsystem](../../rig/README.md) gibt Vanilla und Calcite dieselben Eingaben und vergleicht die Ergebnisse Bit für Bit. Es prüft Gelände, Licht, Pakete, Mobs, Redstone, Flüssigkeiten, Kämpfe, Gegenstände und Befehle. Bei jedem Pull Request laufen die Tests für die Bereiche, auf die sich die Änderungen auswirken könnten.
+Das [Testsystem](../../rig/README.md) gibt Vanilla und Calcite dieselben Eingaben und vergleicht die Ergebnisse Bit für Bit: Gelände, Licht, Pakete, Mobs, Redstone, Flüssigkeiten, Kämpfe, Gegenstände, Datenpakete und Befehle über mehr als tausend Spielsitzungen und Prüfreihen hinweg. Bei jedem Pull Request laufen die Tests für die Bereiche, auf die sich die Änderungen auswirken könnten.
 
-Überall dort, wo ein Spieler, eine Farm oder ein Datenpaket einen Unterschied bemerken könnte, soll sich Calcite wie Vanilla verhalten. Bewusste Abweichungen, etwa um einen Fehler zu beheben oder einen Exploit zu verhindern, sind [hier aufgelistet](../../rig/differences/README.md).
+Überall dort, wo ein Spieler, eine Farm oder ein Datenpaket einen Unterschied bemerken könnte, bietet Calcite volle Vanilla-Parität. Keine der bewussten Abweichungen ändert Redstone, Kampf oder Mob-KI; jede Stelle, an der Calcite absichtlich abweicht, etwa bei behobenen Fehlern und Exploits, ist [hier aufgelistet](../../rig/differences/README.md), und alles andere ist ein Fehler.
 
 ## Dokumentation
 

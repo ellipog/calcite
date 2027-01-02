@@ -93,6 +93,16 @@ Z jednego adresu mogą być też otwarte najwyżej 32 połączenia, w ramach kt�
 
 Limit nie obejmuje adresu `127.0.0.1` ani adresów sieci prywatnych, w tym zakresu `100.64.0.0/10` używanego przez Tailscale. Twoje proxy lub tunel mogą bowiem przypisywać wszystkim graczom jeden z tych adresów. Po włączeniu `velocity-forwarding` limit nie obowiązuje dla żadnego adresu. Jeśli zewnętrzne proxy lub tunel przypisuje wszystkim graczom ten sam publiczny adres IP, zwiększ limit.
 
+## Wolno wczytywane paczki zasobów {#slow-resource-packs}
+
+Gra do wersji 1.12.2 włącznie, którą wpuszcza plugin taki jak [Refract](older-versions.md#calcite), zatrzymuje się na czas wczytywania paczki zasobów i nie odpowiada, dopóki nie skończy. Na wolnym komputerze może to potrwać dłużej niż 15 do 30 sekund, przez które vanilla czeka na odpowiedź. Dlatego Calcite dłużej czeka na gracza z jedną z tych wersji, któremu zaproponowano paczkę.
+
+| Ustawienie | Domyślnie | Działanie |
+| --- | --- | --- |
+| `resource-pack-load-seconds` | `120` | Przez ile sekund Minecraft 1.12.2 i starsze, jeśli wpuszcza je wtyczka, mogą nie odpowiadać podczas wczytywania paczki zasobów, od 0 do 600. Pozostałych dotyczy czas z vanilli, a przy `0` także ich |
+
+Jeśli w tym czasie zerwie się połączenie, gracz może przez tyle sekund nadal wyglądać na obecnego. Od 1.13 gry odpowiadają podczas wczytywania, więc nie dostają dodatkowego czasu.
+
 ## Spóźnione ruchy {#late-moves}
 
 Gdy serwer lub połączenie gracza na chwilę się zatnie, kilka ruchów gracza dociera naraz. Vanilla cofa wtedy szybkich graczy, na przykład z trójzębem z torpedą lub z elytrą. Calcite przyjmuje te ruchy, jeśli nie ma ich więcej, niż gracz zdążyłby wykonać, a żaden nie jest dłuższy, niż może być pojedynczy ruch.
@@ -266,7 +276,7 @@ Wymuszenie trybu WASM nie zmienia uprawnień wtyczki. Przy `require-trusted-plug
 - Typy `usize` i `isize` mają po 32 bity zamiast 64.
 - Limit `plugin-heap-mb` dotyczy całej pamięci każdej instancji wtyczki, a nie tylko pamięci zajętej przez pojedyncze wywołanie. Przydzielona pamięć pozostaje dostępna między wywołaniami i nigdy się nie zmniejsza. Wszystkie wywołania korzystają z jednej instancji, a wtyczka generująca teren może mieć jeszcze do 16 instancji na potrzeby poszczególnych etapów generowania świata.
 - Gdy wywołanie przekroczy limit czasu, serwer przerywa je w miejscu, do którego doszło, około 1 ms po przekroczeniu limitu (16 ms w systemie Windows). Wywołanie natywne serwer przerywa dopiero po wyczerpaniu paliwa i tylko wtedy, gdy przy kompilacji włączono zliczanie jego zużycia. Jeśli wywołanie zakończy się po czasie, serwer zaliczy je jako błąd.
-- Po panice, pułapce lub przerwaniu wywołania z powodu przekroczenia limitu czasu następne wywołanie wtyczki odbywa się w nowej instancji. Wtyczka traci więc wszystko, co przechowywała we własnej pamięci. Serwer zachowuje to, czym sam zarządza w jej imieniu, np. dane i zadania. Wtyczka, która prosi o `hold_tick`, nie dostaje nowej instancji. Kolejne wywołania kończą się błędem, dopóki ponownie jej nie wczytasz lub nie wyłączysz.
+- Po panice, pułapce lub przerwaniu wywołania z powodu przekroczenia limitu czasu następne wywołanie wtyczki odbywa się w nowej instancji. Wtyczka traci więc wszystko, co przechowywała we własnej pamięci. Serwer zachowuje to, czym sam zarządza w jej imieniu, np. dane i zadania. Wtyczka, która prosi o `hold_tick`, jak te przekonwertowane z Javy, jest pod koniec ticku uruchamiana od początku i traci to, czego nie zapisała.
 
 Przy odtwarzaniu nagrania serwer uruchamia wtyczki z `plugins/` z bieżącymi ustawieniami z `calcite.properties`, niezależnie od tego, czego użyto podczas nagrywania. Jeśli zmienisz ustawienie `wasm-plugins`, wynik odtwarzania będzie zgodny z nagraniem tylko wtedy, gdy obie wersje wtyczki działają tak samo.
 

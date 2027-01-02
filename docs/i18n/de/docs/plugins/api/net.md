@@ -675,3 +675,22 @@ int32_t calcite_v1_frame_next(uint64_t ctx, uint64_t* out);
 ```
 
 Ergebnis: `u64`. Das Ziel des Pakets, gepackt wie das eines `frame`-Aufrufs, oder 0 für keins.
+
+## connection_loads_pack
+
+Sagt, dass ein Client mit Protokollübersetzung beginnt, ein Ressourcenpaket zu laden, oder mit ausgeschaltetem `on`, dass er wieder antwortet. Die Funktion ist für jedes Paket, das Calcite nicht selbst anbietet, ob dieses Plugin es anbietet oder ein anderes mit `packet_send`. Ein Spiel bis 1.12.2 steht still, solange es ein Ressourcenpaket lädt. Es liest nichts und beantwortet keine Keep-Alives, sodass ein langsamer Computer deshalb getrennt würde. Nach dem Einschalten darf der Client ab dem Aufruf so lange schweigen, wie `resource-pack-load-seconds` in `calcite.properties` angibt, standardmäßig 120 Sekunden. Schalte es ein, wenn der Client das Paket annimmt, und noch einmal, wenn er meldet, dass er es heruntergeladen hat. Erst dann beginnt ein altes Spiel, es zu laden. Erneutes Einschalten bewirkt nichts, wenn seit dem letzten Mal nichts vom Client gelesen wurde. Schalte es aus, sobald der Client wieder antwortet, sonst behält einer, der danach verschwindet, seinen Platz, bis die Zeit um ist. Das beendet die Zeit für jedes Paket, das er lädt. Bei einem Paket, das Calcite einem Spiel bis 1.12.2 anbietet, liest es die Antworten des Clients selbst. Gibt `denied` in `PRIORITY_OBSERVE` zurück oder wenn dieses Plugin die Verbindung nicht mit `connection_translate` übernommen hat, `wrong_phase` außerhalb von Konfiguration und Spiel sowie bei Aufrufen für `closed`, `accepted` und Auth-Provider und `stale_handle` für eine andere Verbindung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 614 | 1.183 | net | `raw_packets` | `raw_packets` | protokollgebunden |
+
+```c
+int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint32_t on);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Die aktuelle, von diesem Plugin übernommene Verbindung. |
+| `on` | `bool` | Ob der Client ein Paket zu laden beginnt oder wieder antwortet. |
+
+Gibt bei Erfolg 0 zurück.

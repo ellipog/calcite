@@ -1,13 +1,13 @@
 module storage.world_templates
 
-import nbt.tag.{Tag}
+import nbt.tag.{Accounter, Tag}
 import std.bytes.{hex}
 import std.fs.{Kind, copy, kind, list, make_dir, make_dir_all, open, remove_dir_all, remove_file, rename_synced, temp_dir, walk, write}
 import std.hash.{sha256}
 import std.path.{join, parent_dir}
 import storage.generators.{PinnedDimension, generators_path, load_generators, save_generators}
 import storage.pin.{pin_read}
-import storage.world.{write_compressed}
+import storage.world.{read_compressed, write_compressed}
 
 pub fn template_name(name: String) -> bool {
     if name.is_empty() or name.len() > 64 { return false }
@@ -32,15 +32,47 @@ pub fn directory(path: String) ! String {
     }
 }
 
-fn files_from(from: String, to: String, gate: mut Receiver<bool>?) ! String {
+// What's in a dimension's `data` of its forced chunks (current and pre-datafix).
+const TICKETS: str = "chunk_tickets.dat"
+const OLD_TICKETS: str = "chunks.dat"
+
+// The region file `name`, or a chunk's own file, is of: its place counted in regions. None for any
+// other file.
+fn region_of(name: String) -> (i32, i32)? {
+    let parts = name.split(".")
+    if parts.len() != 4 { return none }
+    let x = i32.parse(parts[1]) else return none
+    let z = i32.parse(parts[2]) else return none
+    if parts[0] == "r" and parts[3] == "mca" { return some((x, z)) }
+    if parts[0] == "c" and parts[3] == "mcc" { return some((x >> 5, z >> 5)) }
+    return none
+}
+
+// Copies the region files in the folder `from` that hold a block of `area`, its least and greatest
+// x and z, both in it.
+fn regions_from(from: String, to: String, area: (i32, i32, i32, i32), gate: mut Receiver<bool>?) ! String {
+    let names = match list(from.copy()) { ok(v) => v, err(e) => fail "{from}: {e}" }
+    try directory(to.copy())
+    for name in names {
+        let (x, z) = region_of(name) else continue
+        if x < area.0 >> 9 or x > area.2 >> 9 or z < area.1 >> 9 or z > area.3 >> 9 { continue }
+        let a = join(from.copy(), name.copy())
+        let ok(some(Kind.File)) = kind(a.copy()) else fail "{a} is not a regular file"
+        try copy_file(a, join(to.copy(), name), mut gate)
+    }
+}
+
+// Copies all in the folder `from`, leaving out forced-chunk files when `drop_tickets` is set.
+fn files_from(from: String, to: String, drop_tickets: bool, gate: mut Receiver<bool>?) ! String {
     let names = match list(from.copy()) { ok(v) => v, err(e) => fail "{from}: {e}" }
     try directory(to.copy())
     for name in names {
         if name == METADATA { fail "nested world in {from}" }
+        if drop_tickets and (name == TICKETS or name == OLD_TICKETS) { continue }
         let a = join(from.copy(), name.copy())
         let b = join(to.copy(), name)
         match kind(a.copy()) {
-            ok(some(Kind.Dir)) => try files_from(a, b, mut gate),
+            ok(some(Kind.Dir)) => try files_from(a, b, drop_tickets, mut gate),
             ok(some(Kind.File)) => try copy_file(a, b, mut gate),
             _ => fail "{a} is not a regular file or directory",
         }
@@ -66,7 +98,9 @@ fn clear_stage(path: String) ! String {
     }
 }
 
-pub fn stage_template(root: String, templates: String, name: String, pause: own Receiver<bool>?) -> String ! String {
+/// A copy of the template `name`, or with `area`, of only the region files that hold a block of it,
+/// beside its `data` without the forced chunks, as those outside the area would be generated.
+pub fn stage_template(root: String, templates: String, name: String, area: (i32, i32, i32, i32)?, pause: own Receiver<bool>?) -> String ! String {
     var gate = pause
     if not template_name(name) { fail String("invalid Anvil template name") }
     let source = join(templates, name)
@@ -86,7 +120,7 @@ pub fn stage_template(root: String, templates: String, name: String, pause: own 
         let to = join(stage.copy(), String(part))
         match kind(from.copy()) {
             ok(none) => try directory(to),
-            ok(some(Kind.Dir)) => try files_from(from, to, mut gate),
+            ok(some(Kind.Dir)) => if part != "data" and area != none { try regions_from(from, to, area!, mut gate) } else { try files_from(from, to, area != none, mut gate) },
             _ => fail "{from} is not a directory",
         }
     }
@@ -124,7 +158,19 @@ pub fn stage_new(folder: String) -> String ! String {
 pub fn write_settings(file: String, settings: Tag) ! String {
     let new = "{file}{NEW}"
     if let err(e) = write_compressed(settings, new) { fail "{new}: {e}" }
+    // A flat recipe can exceed the reader's budget. Check before publishing
+    // even when adopting a folder that already exists.
+    if let err(why) = check_settings(new, settings) {
+        if let err(e) = remove_file(new.copy()) { fail "{why}: {e}" }
+        fail why
+    }
     try publish(new, file)
+}
+
+pub fn check_settings(file: String, expected: Tag) ! String {
+    var limit = Accounter.new(65536, 16)
+    let given = try read_compressed(file, mut limit)
+    if not Tag.Compound(given).java_equals(expected) { fail "world settings differ from {file}" }
 }
 
 pub fn publish(stage: String, target: String) ! String {
@@ -135,6 +181,7 @@ pub fn publish(stage: String, target: String) ! String {
 pub const SNAPSHOT: u8 = 0
 pub const ROLLBACK: u8 = 1
 pub const DELETE: u8 = 2
+pub const REGENERATE: u8 = 3
 const MANAGED_MARKER: str = "calcite-world-managed"
 const METADATA: str = "calcite-world.dat"
 
@@ -257,10 +304,29 @@ fn copy_world(from: String, to: String, pause: own Receiver<bool>?) ! String {
         if name == METADATA {
             try copy_file(a, b, mut gate)
         } else {
-            try files_from(a, b, mut gate)
+            try files_from(a, b, false, mut gate)
         }
     }
     try copy_file(join(from, MANAGED_MARKER), join(to, MANAGED_MARKER), mut gate)
+}
+
+/// Stage an immutable snapshot for another dimension. The worker serializes this
+/// with snapshot replacement and deletion. The caller checks the saved recipe
+/// before publishing the stage under the new name.
+pub fn stage_snapshot(root: String, name: String, gate: own Receiver<bool>?) -> String ! String {
+    let work = join(root.copy(), ".calcite-world-ops")
+    let ok(some(Kind.Dir)) = kind(work.copy()) else fail String("no snapshots")
+    let ok(none) = kind(backup_for(root.copy(), name.copy(), "deleted")) else fail String("source was deleted")
+    let from = backup_for(root.copy(), name.copy(), "snapshot")
+    try recover(from.copy(), backup_for(root, name.copy(), "snapshot-previous"))
+    try check_managed(from.copy())
+    // A provider binding belongs to the source name. Don't silently lose it.
+    let history = try list_in(from.copy()) else fail String("missing snapshot generator history")
+    if history.len() != 1 or history[0].dimension != name or not history[0].pins.is_empty() { fail String("snapshot needs its original generator") }
+    let stage = join(work, "copy")
+    try copy_world(from, stage.copy(), gate)
+    try drop_list(stage.copy())
+    return stage
 }
 
 fn replace_world(stage: String, target: String, backup: String) ! String {
@@ -310,11 +376,21 @@ pub fn lifecycle(root: String, namespace: String, path: String, op: u8, gate: ow
         if let err(_) = clear_deleted(root, name) {}
         return
     }
-    if op == SNAPSHOT {
+    if op == SNAPSHOT or op == REGENERATE {
         try copy_world(target, stage.copy(), gate)
         // Not one that an earlier rollback left there.
         if let one = made { try save_generators(stage, [one.copy()]) } else { try drop_list(stage) }
-        try replace_world(stage, snapshot, backup_for(root, name, "snapshot-previous"))
+        try replace_world(stage.copy(), snapshot, backup_for(root.copy(), name.copy(), "snapshot-previous"))
+        if op == REGENERATE {
+            // Publish the snapshot before moving the live folder.
+            // Reuse rollback's recovery path for an interrupted replacement.
+            try directory(stage.copy())
+            var pause: Receiver<bool>? = none
+            try copy_file(join(target.copy(), METADATA), join(stage.copy(), METADATA), mut pause)
+            for part in ["region", "entities", "poi"] { try directory(join(stage.copy(), String(part))) }
+            try mark_managed(stage.copy())
+            try replace_world(stage, target, backup_for(root, name, "previous"))
+        }
     } else {
         assert(op == ROLLBACK)
         try copy_world(snapshot, stage.copy(), gate)
@@ -323,15 +399,48 @@ pub fn lifecycle(root: String, namespace: String, path: String, op: u8, gate: ow
 }
 
 @test
+fn a_recipe_too_large_to_reopen_isnt_published() {
+    let root = temp_dir()!
+    let file = join(root.copy(), "calcite-world.dat")
+    var settings = JavaHashMap<String, Tag>()
+    // The string fits in NBT but costs two bytes per character on read.
+    var flat = JavaHashMap<String, Tag>()
+    flat.insert("extra", Tag.Str("x".repeat(32768)))
+    settings.insert("flat", Tag.Compound(flat))
+    let err(_) = write_settings(file.copy(), Tag.Compound(settings)) else panic("published unreadable settings")
+    assert(kind(file.copy())! == none)
+    assert(kind("{file}{NEW}")! == none)
+    remove_dir_all(root)!
+}
+
+@test
 fn a_templates_list_of_generators_isnt_its_worlds() {
     let root = temp_dir()!
     let template = join(root.copy(), "templates/arena")
     make_dir_all(join(template.copy(), "region"))!
     save_generators(template.copy(), [PinnedDimension { dimension: String("vault:arena"), pins: [] }])!
-    let stage = stage_template(root.copy(), join(root.copy(), "templates"), "arena", none)!
+    let stage = stage_template(root.copy(), join(root.copy(), "templates"), "arena", none, none)!
     assert(kind(join(stage.copy(), "data"))! == some(Kind.Dir), "the template's data wasn't copied")
     assert(kind(generators_path(stage))! == none, "the template's list came with it")
     assert(kind(generators_path(template))! == some(Kind.File), "the template was changed")
+    remove_dir_all(root)!
+}
+
+@test
+fn an_area_comes_without_the_forced_chunks() {
+    let root = temp_dir()!
+    let template = join(root.copy(), "templates/arena")
+    make_dir_all(join(template.copy(), "region"))!
+    make_dir_all(join(template.copy(), "data/minecraft"))!
+    for name in ["region/r.0.0.mca", "region/r.1.0.mca", "data/minecraft/chunk_tickets.dat", "data/chunks.dat", "data/minecraft/raids.dat"] { write(join(template.copy(), String(name)), [1])! }
+    let areas: List<(i32, i32, i32, i32)?> = [none, some((0, 0, 15, 15))]
+    for area in areas {
+        let stage = stage_template(root.copy(), join(root.copy(), "templates"), "arena", area, none)!
+        for (name, outside) in [("region/r.0.0.mca", false), ("region/r.1.0.mca", true), ("data/minecraft/chunk_tickets.dat", true), ("data/chunks.dat", true), ("data/minecraft/raids.dat", false)] {
+            let there = kind(join(stage.copy(), String(name)))! != none
+            assert(there == (area == none or not outside), "{name} with the area {area}: {there}")
+        }
+    }
     remove_dir_all(root)!
 }
 

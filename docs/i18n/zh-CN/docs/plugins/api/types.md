@@ -585,6 +585,16 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `forced` | 3 | 服务器将所有人设为默认游戏模式。 |
 | `death` | 4 | 在极限模式世界中以旁观者身份重生。 |
 
+### Station
+
+`player_station_take` 中玩家取出产物的方块。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `stonecutter` | 0 | 切石机。 |
+| `loom` | 1 | 织布机。 |
+| `cartography_table` | 2 | 制图台。 |
+
 ### Adoption
 
 热重启如何接续玩家。
@@ -1333,6 +1343,21 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | --- | --- | --- |
 | `survives` | 1 | 它能留在那里，例如石头上的火把。该处是否被其他东西占据不算在内。 |
 | `suffocates` | 2 | 头部在其中的实体会窒息。潜影盒必须是关闭的。 |
+
+### ConversionCause
+
+`entity_convert` 中生物变成另一种生物的原因。后续版本可能增加更多。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `drowning` | 0 | 僵尸、尸壳或 `frostbite` 在水下待得太久。 |
+| `freezing` | 1 | 骷髅、僵尸、尸壳或溺尸在细雪中待得太久。 |
+| `curing` | 2 | 僵尸村民治疗完成。 |
+| `infection` | 3 | 僵尸杀死了村民。 |
+| `lightning` | 4 | 闪电击中了猪或村民。 |
+| `zombification` | 5 | 猪灵、猪灵蛮兵或疣猪兽在下界之外待得太久。 |
+| `growth` | 6 | 蝌蚪长大了。 |
+| `shearing` | 7 | 哞菇被剪了。 |
 
 ## 布局 {#layouts}
 

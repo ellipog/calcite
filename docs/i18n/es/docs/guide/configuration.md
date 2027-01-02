@@ -93,6 +93,16 @@ Además, una dirección puede tener como máximo 32 conexiones abiertas cuyos ju
 
 `127.0.0.1` y las direcciones de redes privadas, incluidas las `100.64.0.0/10` de Tailscale, no tienen límite, ya que un proxy o túnel propio puede dar una de ellas a todos los jugadores. Con `velocity-forwarding` activado, no lo tiene ninguna. Si un proxy o túnel externo da a todos los jugadores una sola dirección pública, sube el límite.
 
+## Paquetes de recursos lentos {#slow-resource-packs}
+
+Un juego de hasta la 1.12.2, al que deja entrar un plugin como [Refract](older-versions.md#calcite), se queda parado mientras carga un paquete de recursos y no responde nada hasta que termina. En un ordenador lento eso puede tardar más que los 15 a 30 segundos que vanilla espera una respuesta. Por eso Calcite espera más a los jugadores de esas versiones a los que se ha ofrecido un paquete.
+
+| Ajuste | Por defecto | Qué define |
+| --- | --- | --- |
+| `resource-pack-load-seconds` | `120` | Cuántos segundos pueden estar sin responder Minecraft 1.12.2 y anteriores, si un plugin los deja entrar, mientras cargan un paquete de recursos, de 0 a 600. Para los demás vale el tiempo de vanilla, y con `0` también para ellos |
+
+Si la conexión se corta mientras tanto, el jugador puede seguir apareciendo como conectado durante ese tiempo. Desde la 1.13, los juegos responden mientras cargan, así que no tienen tiempo extra.
+
 ## Movimientos con retraso {#late-moves}
 
 Cuando el servidor o la conexión de un jugador se atasca un momento, varios de sus movimientos llegan a la vez. Vanilla devuelve entonces a quien va rápido, por ejemplo con un tridente con Propulsión acuática o con élitros. Calcite acepta esos movimientos si no son más de los que el jugador tuvo tiempo de hacer y ninguno es más largo de lo que puede ser uno solo.
@@ -266,7 +276,7 @@ Un plugin forzado a WASM conserva sus capacidades: con `require-trusted-plugins=
 - `usize` e `isize` tienen 32 bits, no 64.
 - `plugin-heap-mb` limita la memoria de cada una de sus instancias, y no lo que ocupa una sola llamada, y esa memoria se conserva entre llamadas y nunca se reduce. Sus llamadas comparten una instancia, y un plugin de terreno tiene hasta 16 más para sus etapas de generación del mundo.
 - Una llamada que supera su presupuesto de tiempo se detiene donde esté, alrededor de 1 ms después (16 ms en Windows). Una llamada nativa solo se detiene al agotar su combustible, si se compiló con él, y una que termina tarde cuenta como fallo.
-- Tras un pánico, un trap o una llamada detenida por exceder su presupuesto, la siguiente llamada del plugin se ejecuta en una instancia nueva, así que se pierde lo que guardaba en su propia memoria. Lo que el servidor guarda por él, como sus datos y sus tareas, se conserva. Un plugin que pide `hold_tick` no recibe una instancia nueva: sus llamadas siguientes fallan hasta que se recargue o se desactive.
+- Tras un pánico, un trap o una llamada detenida por exceder su presupuesto, la siguiente llamada del plugin se ejecuta en una instancia nueva, así que se pierde lo que guardaba en su propia memoria. Lo que el servidor guarda por él, como sus datos y sus tareas, se conserva. Un plugin que pide `hold_tick`, como los convertidos de Java, se inicia de nuevo desde el principio al acabar el tick y pierde lo que no había guardado.
 
 Una repetición ejecuta los plugins de `plugins/` con el `calcite.properties` actual, sin importar lo que ejecutó la grabación. Repetir una grabación con otro `wasm-plugins` solo coincide si ambas versiones se comportan igual.
 

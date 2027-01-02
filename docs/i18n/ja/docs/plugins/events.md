@@ -260,7 +260,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"tab_complete"` | いいえ | `player`, `command`, `suggestions`* |
 | `"player_teleport"` | はい | `player`, `from`, `to`*, `to_world`*, `cause`, `relatives` |
 | `"player_change_world"` | いいえ | `player`, `from`, `to` |
-| `"player_respawn"` | いいえ | `player`, `world`*, `at`* |
+| `"player_respawn"` | いいえ | `player`, `world`*, `at`*, `reason` |
 | `"player_death"` | いいえ | `player`, `pos`, `drops`*, `xp`*, `source`?, `attacker`?, `direct`?, `killer`?, `weapon`? |
 | `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | はい | `player`?, `command`* |
@@ -401,6 +401,8 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"container_close"` | いいえ | `player`, `inventory` |
 | `"craft_item"` | はい | `player`, `recipe`, `result`*, `grid`, `width`, `batch`, `action`, `button` |
 | `"player_crafted"` | いいえ | `player`, `recipe`, `result`, `grid`, `width`, `batch`, `batches`, `action`, `button` |
+| `"player_trade"` | はい | `player`, `entity`, `offer`, `cost`, `second_cost`?, `result`, `batch`, `action`, `button` |
+| `"player_station_take"` | はい | `player`, `pos`?, `station`, `recipe`?, `inputs`, `result`, `batch`, `action`, `button` |
 | `"item_damage"` | はい | `player`, `item`, `slot`, `amount`*, `asked`, `entity`, `world`, `equipment`, `left`, `max`, `can_break` |
 | `"mob_item_damage"` | はい | `entity`, `world`, `equipment`, `item`, `amount`*, `asked`, `left`, `max` |
 | `"item_mend"` | はい | `player`, `item`, `slot`, `orb`?, `points`, `amount`*, `world`, `equipment`, `target`*, `worth`, `left`*? |
@@ -518,6 +520,8 @@ pub fn warn(ctx: RegionCtx, e: Event) ! AbiError {
 `"craft_item"` は `"inventory_click"` の後、プレイヤーがインベントリのクラフト枠または作業台から完成品を取り出せるときに発生します。プレビューや何も取れないクリックでは発生しません。Shift クリックや Ctrl+Q では 1 回分ずつ順に通知されます。`recipe` はレシピ ID です。`result` を編集すると受け取る品が変わりますが、材料や残るアイテムは変わりません。明示的に捨てる場合は続いて `"item_drop"` が発生します。途中で 1 回でもクラフトや投棄をキャンセルするか、メニューを差し替えるか、プレイヤーのインベントリに書き込むと、クリック全体が破棄されます。ハンドラー自身の書き込みは残ります。 Shift クリック中に表示されたアイテムが入らなくなると、直前に承認された結果がまだ入るかを確認します。各回の承認は別々に必要です。
 
 クラフトの成功回数を数えるには `"player_crafted"` を使います。アイテムの投棄の確認も含め、クリック全体が確定してから各回を順番に通知します。2 回目が取り消されると 1 回目も通知されません。各フィールドは読み取り専用です。`batch` は 1 から始まり、`batches` はこのクリックでの合計回数です。`result` は `"craft_item"` の変更を反映し、地図の処理や投げたアイテムの変更より前の出力です。インベントリに入ったことは保証しません。
+
+`"player_trade"` と `"player_station_take"` は `"inventory_click"` の後、プレイヤーが村人や行商人との取引を成立させる前、または石切台、機織り機、製図台の完成品を取り出す前に発生します。取り出し 1 回ごとに、何も消費しないうちに発火します。Shift クリック、Ctrl+Q、ダブルクリックで複数回になる場合、`batch` が 1 から数えます。インベントリが満杯のとき、カーソルに完成品が収まらないとき、取引が在庫切れのときは発火しません。変更できるフィールドはありません。キャンセルするとクリックはそこで止まります。それまでに取り出した分は残り、プレイヤーにはメニューが再送されます。ハンドラーが商人の取引内容、ブロックのメニューでの選択、またはプレイヤーのインベントリ、カーソル、選択中のホットバースロット、メニュー、ワールド、ゲームモード、位置を変えた場合も同じで、ハンドラーが行った変更は残ります。プレイヤーを倒す処理や、商人またはブロックを取り除く処理は、クリック全体が終わってから行われます。その場合はイベントもキャンセルしてください。投げ捨てる完成品は、続いて `"item_drop"` を通ります。どちらもクライアントの予算で動き、そのためにハンドラーが飛ばされた場合、取り出しは拒否されます。`inventory_open_virtual` のメニューではどちらも発火しません。
 
 プレイヤーが少なくとも 1 個拾えるときに `"item_pickup"` が発火します。`item` は提示されたスタック全体です。キャンセルすると地面に残り、もう一度拾えます。受け渡しの前にインベントリの変更が適用されるため、許可されても実際に拾う数が減ったりゼロになったりします。エンティティの削除を予約する場合は拾得もキャンセルしてください。
 
@@ -735,6 +739,10 @@ API 1.62 以降、これらのメニューの `"inventory_click"` では `reserv
 | `"entity_construct"` | はい | `entity`, `world`, `blocks`, `states` |
 | `"entity_spawn"` | はい | `entity`, `reason`, `parent`?, `orb_source`? |
 | `"phantom_spawn"` | はい | `player`, `world`, `pos`, `index`, `count`, `abort_group`* |
+| `"entity_tame"` | はい | `entity`, `player` |
+| `"entity_breed"` | はい | `entity`, `partner`, `player`?, `kind`, `egg` |
+| `"entity_shear"` | はい | `entity`, `player`?, `pos`?, `tool`, `equipment`? |
+| `"entity_convert"` | はい | `entity`, `kind`, `cause`, `player`? |
 | `"entity_remove"` | いいえ | `entity`, `reason` |
 | `"entity_damage"` | はい | `entity`, `source`, `attacker`?, `amount`*, `knockback`*, `context_owner`?, `context`? |
 | `"entity_death"` | いいえ | `entity`, `killer`?, `weapon`?, `drops`*, `xp`*, `source`?, `attacker`?, `direct`? |
@@ -782,6 +790,15 @@ API 1.62 以降、これらのメニューの `"inventory_click"` では `reserv
 キャンセルすると、エンティティは現れません。元になったものは戻りません。スポーンエッグ、ボート、矢は消費され、親は繁殖を終え、スポナーはいつもの時間だけ待ち、ドロップや経験値は失われます。ドロップを変えるには、`"item_drop"` と、`"block_break"` や `"entity_death"` の `drops` を使います。エンティティに変わるはずだったものは残ります。別のモブに変わる直前だったモブはそのままで、待ち時間を最初からやり直します。落下するブロック、TNT、ゴーレム、ウィザーのブロックはその場に残ります。`/summon` は失敗します。プレイヤーが壊した `unstable` の TNT はどちらにしても消え、ピグリンは持ち物をそのまま落とし、拒否された襲撃者は倒されたものとして数えられます。
 
 1.91 以降、シュルカーが分裂するとき `"entity_spawn"` に `parent` が含まれます。今後のバージョンで他の出現にも設定される可能性があるため、エンティティの種類を確認してください。新しい個体の出現理由は引き続き `breeding` です。キャンセルしても元の個体はテレポート先に残ります。元の個体の情報を読むには、そのリージョンへのアクセス権が必要です。
+
+`"entity_tame"`、`"entity_breed"`、`"entity_shear"`、`"entity_convert"`（1.184）は、モブに飼い主ができる前、子どもができる前、ハサミで何かを取られる前、別の種類に変わる前に問い合わせます。バニラの判定は済んでいますが、まだ何も行われていません。変更できるフィールドはありません。キャンセルすると次のようになります。
+
+- `"entity_tame"`: 失敗した試みになります。餌は消費され、乗られている馬はプレイヤーを振り落とします。
+- `"entity_breed"`: 子ども、卵、経験値、進捗は生じません。動物は求愛をやめ、すぐにまた餌を与えられます。村人は空いているベッドがないときと同じ動きをします。
+- `"entity_shear"`: モブとハサミはそのままです。ディスペンサーは失敗したときの音を出します。
+- `"entity_convert"`: モブはそのままです。水中のゾンビなどの終わった待ち時間は、最初からやり直しになります。ゾンビに倒された村人は死に、雷はブタや村人にダメージを与えます。
+
+ハンドラーがモブやもう一方の親を取り除く、移動させる、装備を変えると、その動作も行われません。プレイヤーが餌を与えるときや毛を刈るときは、手持ちアイテム、選択中のホットバースロット、メニュー、ワールド、ゲームモード、位置を変えた場合も同じで、餌は減りません。この 2 つはクライアントの予算で実行され、そのためにハンドラーが飛ばされると拒否されたものとして扱われます。子どもや新しいモブは、その後 `"entity_spawn"` を通ります。そちらだけをキャンセルすると、親は子どもができたときと同じ状態になります。ムーシュルームは、何かが落ちる前に `"entity_shear"`、続いて `"entity_convert"` を発火します。プラグイン自身の操作では、どれも発火しません。
 
 `"phantom_spawn"` (1.91) は不眠による群れを生成する前に、各個体について一度ずつ問い合わせます。`player` は長く眠っていないプレイヤーを指します。`pos` は群れ全体で共通です。`index` は 0 から始まり、`count` は元の群れの大きさのままです。キャンセルすると 1 体を飛ばします。さらに `abort_group` を `true` にすると、この群れの残りも飛ばします。他のプレイヤーの順番には影響しません。生成された各個体には通常どおり、理由が `natural` の `"entity_spawn"` が発生します。`spawning` プロバイダーが `minecraft:phantom` に応答すると、群れはそのプロバイダーが生成するため、`"phantom_spawn"` は発生しません。
 
@@ -896,6 +913,7 @@ API 1.164 以降、ネザーポータル、エンドポータル、エンドゲ�
 | `"structure_placed"` | いいえ | `world`, `structure`, `pos`, `min`, `max`, `piece_count` |
 | `"brew_start"` | いいえ | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
 | `"brew"` | はい | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks` |
+| `"block_form"` | はい | `world`, `pos`, `state`, `result`* |
 | `"block_physics"` | はい | `world`, `pos`, `state`, `source` |
 | `"redstone_change"` | いいえ | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | はい | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |
@@ -931,6 +949,8 @@ API 1.164 以降、ネザーポータル、エンドポータル、エンドゲ�
 
 ファイルを編集したら `/reload` を実行します。再読み込みが成功すると、醸造中の台は残り時間を維持し、完了時に現在のレシピを確認します。一時停止中の台は、材料が引き続き一致して燃料があれば、新しい醸造を開始できます。再読み込みで完成済みの瓶が書き換わることはありません。
 
+`"block_form"` は、ブロックが自然に生成される直前に、そのブロックのリージョンで tick 予算を使って実行されます。対象は、溶岩からできる丸石、黒曜石、玄武岩、石、寒さでできる脆い氷、氷、積雪、そしてコンクリートパウダーから固まるコンクリートです。`result` に別のブロック状態の ID を設定すると、生成されるものを変えられます。たとえば丸石製造機で鉱石を出せます。任意の状態を指定できますが、液体の状態と、コンクリートパウダーが固まる場合のコンクリートパウダーの状態は `bad_argument` で失敗します。キャンセルすると、蒸発音もなくブロックはそのまま残り、次にブロックが更新されるときにサーバーが再び尋ねることがあります。保護エリアの拒否が先に判定され、その場合は発火しません。プレイヤー、モブ、コマンド、プラグインが置いたブロックでは発火しないため、氷渡り、スノウゴーレム、水中に直接置いたパウダーも対象外です。サーバーがチャンクの読み込み時に仕上げるブロックでも発火しません。ピストンが押したパウダーについては設置される前に尋ねるため、`block_get` ではその位置にまだ移動中のピストンが見つかります。
+
 `"block_physics"` は、反応するブロックのリージョンで、隣接ブロックの変更ハンドラーより先に tick 予算で実行されます。`source` は通知が中継された場合も通知元の座標です。キャンセルするとこの反応だけが省かれ、通知元の変更や別個の形状更新には影響しません。
 
 `"redstone_change"` は、通常と実験的な評価器のどちらでも、レッドストーンダストの信号強度が変わる前に、そのダストのリージョンでティック予算を使って実行されます。変更後の `new_power` は 0～15 に収められ、下流のダストにも反映されます。他のレッドストーン部品ではこのイベントは発火しません。
@@ -951,6 +971,8 @@ API 1.23 では `"world_state_change"` と `"game_rule_change"` が加わりま�
 
 | イベント | キャンセル可能 | フィールド |
 | --- | --- | --- |
+| `"player_initial_spawn"` | はい | `player`, `uuid`, `name`, `first_join`, `world`*, `at`*, `reason`* |
+| `"player_admission"` | はい | `player`, `uuid`, `name`, `first_join`, `world`, `at`, `reason`* |
 | `"tick_start"` | いいえ | `tick` |
 | `"experience_orb_rules"` | いいえ | `merge_distance`*, `combine_values`*, `pickup_limit`*, `pickup_delay`* |
 | `"tick_end"` | いいえ | `tick` |
@@ -963,6 +985,8 @@ API 1.23 では `"world_state_change"` と `"game_rule_change"` が加わりま�
 | `"plugin_broadcast"` | はい | `plugin`, `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
 | `"plugin_disabled"` | いいえ | `plugin`, `reason` |
 | `"service_change"` | いいえ | `plugin`, `name`, `version`, `reason` |
+
+どちらのイベントもプレイヤーがオンラインになる前にグローバルインスタンスで実行されます。`player` は権限の確認にのみ使います。`"player_initial_spawn"` では、チャンクの読み込み前に `world` と `at` で安全な場所を指定します。サーバーは変更先の立ち入り制限を確認しますが、足場は確認しません。`"player_admission"` では行き先が確定しているので、`server_players` で空きがあるか再確認できます。いずれかをキャンセルすると `reason` を表示して切断します。
 
 これらはグローバルインスタンスで実行されます。`"tick_end"` は各リージョンでも実行されます。`GlobalCtx` のハンドラーは 1 ティックに 1 回、`RegionCtx` のハンドラーはアクティブなリージョンごとに 1 回呼び出され、`u64` のハンドラーはそのすべてを受けます。
 
@@ -986,4 +1010,4 @@ API 1.121 以降、`ctx.server_ticking_worlds()` は、サーバーがいずれ�
 
 `events` と `messaging` を持つプラグインは、対応するプラグインの通知の後に、公開順でサービスごとに 1 回 `"service_change"` を受け取ります。購読後に他のプラグインで発生した変更だけが対象です。`export` は登録、それ以外の理由は登録解除を意味します。再読み込みが完了すると、ハンドルが変わらない場合でも、旧版の公開分を `reload` で通知してから新版の公開分を `export` で通知します。入れ替えに失敗した場合は通知しません。リスナーの持ち時間が尽きると、次のティックで新しい変更を通知する前に、実行できなかった優先度だけを再試行します。サーバーの停止時に `unload` の通知が届いた時点では、サービスはすでに利用できません。
 
-現在発火するもの：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"dragon_cloud"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_construct"`、`"entity_damage"`、`"entity_death"`、`"entity_effect_tick"`、`"entity_heal"`、`"entity_land"`、`"mob_block_contact"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"experience_orb_rules"`、`"explosion"`、`"falling_block_land"`、`"fishing_hook_progress"`、`"fishing_hook_state"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"jukebox_playlist_advance"`、`"mob_block_contact"`、 `"mob_item_damage"`、`"phantom_spawn"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_bed_enter"`、`"player_bed_leave"`、`"player_block_contact"`、`"player_book_edit"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_server"`、`"player_change_world"`、`"player_chat"`、`"player_client_tick_end"`、`"player_crafted"`、`"player_custom_click"`、`"player_death"`、`"player_drop_result"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_game_mode_change"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_natural_spawning"`、`"player_profile_result"`、`"player_quit"`、`"player_respawn"`、`"player_sign_change"`、`"player_sign_command"`、`"player_slot_change"`、`"player_spin_contact"`、`"player_swing"`、`"player_teleport"`、`"player_teleport_result"`、`"player_transfer"`、`"player_use_item"`、`"plugin_broadcast"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_exit"`、`"portal_use"`、`"pre_auth"`、`"projectile_enter_liquid"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"service_change"`、`"sulfur_cube_swallow"`、`"sulfur_launch"`、`"smithing_prepare"`、`"status_ping"`、`"structure_placed"`、`"tab_complete"`、`"terrain_result"`、`"thrown_egg_hatch"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。サーバーはほかのイベントをまだ発火しません。
+現在発火するもの：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_form"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"dragon_cloud"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_breed"`、`"entity_construct"`、`"entity_convert"`、`"entity_damage"`、`"entity_death"`、`"entity_effect_tick"`、`"entity_heal"`、`"entity_land"`、`"mob_block_contact"`、`"entity_remove"`、`"entity_shear"`、`"entity_spawn"`、`"entity_tame"`、`"entity_target"`、`"experience_orb_rules"`、`"explosion"`、`"falling_block_land"`、`"fishing_hook_progress"`、`"fishing_hook_state"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"jukebox_playlist_advance"`、`"mob_block_contact"`、 `"mob_item_damage"`、`"phantom_spawn"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_bed_enter"`、`"player_bed_leave"`、`"player_block_contact"`、`"player_book_edit"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_server"`、`"player_change_world"`、`"player_chat"`、`"player_client_tick_end"`、`"player_crafted"`、`"player_custom_click"`、`"player_death"`、`"player_drop_result"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_game_mode_change"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_admission"`, `"player_initial_spawn"`, `"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_natural_spawning"`、`"player_profile_result"`、`"player_quit"`、`"player_respawn"`、`"player_sign_change"`、`"player_sign_command"`、`"player_slot_change"`、`"player_spin_contact"`、`"player_station_take"`、`"player_swing"`、`"player_teleport"`、`"player_teleport_result"`、`"player_trade"`、`"player_transfer"`、`"player_use_item"`、`"plugin_broadcast"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_exit"`、`"portal_use"`、`"pre_auth"`、`"projectile_enter_liquid"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"service_change"`、`"sulfur_cube_swallow"`、`"sulfur_launch"`、`"smithing_prepare"`、`"status_ping"`、`"structure_placed"`、`"tab_complete"`、`"terrain_result"`、`"thrown_egg_hatch"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。サーバーはほかのイベントをまだ発火しません。

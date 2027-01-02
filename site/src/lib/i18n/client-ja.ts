@@ -96,7 +96,7 @@ export const CLIENT_JA: ClientDict = {
 	tools: {
 		plan: '事前生成の所要時間', radius: '正方形の半径（ブロック）', estimate: '選択したベンチマークの実測値から推定しています。ディスク速度、地形、接続中のプレイヤーによって変わります。',
 		search: 'redstone、プロキシ、locate などを検索', tests: 'テストシナリオ', differences: '相違点', empty: '一致する項目がありません。未対応とは限りません。',
-		coverage: 'シナリオはテスト対象を示すもので、合否を示すものではありません。', more: 'もっと見る', reset: 'リセット',
+		coverage: '各シナリオは検証基盤でバニラと Calcite の両方に同じ入力を実行し、パケットと保存状態を比較します。', more: 'もっと見る', reset: 'リセット',
 		scenarioNotes: 'テストツールの注記', scenarioSteps: '手順', scenarioLoading: 'シナリオを読み込み中…',
 		scenarioError: 'シナリオを読み込めませんでした。', scenarioSource: 'GitHub のソース',
 		run: '実行',

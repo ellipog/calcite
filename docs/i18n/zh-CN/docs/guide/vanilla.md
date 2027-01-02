@@ -72,13 +72,14 @@ Bukkit、Spigot 和 Paper 的插件不能在 Calcite 上运行。表中的插件
 
 ## 验证方式 {#how-its-checked}
 
-凡是玩家、刷怪场/农场或数据包能感知之处，Calcite 的目标都是与原版服务端逐位一致。唯一的例外是原版自身的漏洞与可被利用的缺陷，Calcite 会将其修复并登记在案。
+凡是玩家、刷怪场/农场或数据包能感知之处，Calcite 都实现了与原版服务端逐位一致的完整原版一致性。唯一的例外是下文的[刻意保留的差异](#deliberate-differences)，例如原版自身的漏洞与可被利用的缺陷，Calcite 会将其修复并登记在案。
 
 对照测试框架（oracle rig）会将相同的输入分别送入原版服务端代码与 Calcite，并对结果进行逐位比对：浮点数按原始比特位比较，丝毫误差即判失败。原版结果经一次录制后将其哈希值提交入库，此后每次代码改动都会与这些基准比对。测试框架覆盖的范围包括：
 
 - **世界生成。** 主世界、下界与末地在测试种子网格上全部通过世界生成测试套件，逐方块一致。加载 Terralith 与 Terratonic 时，抽样的 264 个区块中每一个都符合原版应有结果；存在差异的方块仅源于区块装饰顺序的不确定性，这在原版自身也是不固定的。
 - **光照。** 在所有测试场景下，每个方块的光照等级（0 至 15）均与原版一致。
-- **网络协议。** 登录与配置阶段的测试套件与原版逐数据包一致，Mojang 官方客户端可正常加入、行走与聊天。
+- **模拟与玩法。** 超过一千场协议机器人会话在原版服务端与 Calcite 上同步运行生存玩法、红石、流体、生物与 AI、战斗、合成、交易、附魔、袭击、Boss、进度、命令和数据包，逐一比对每一个数据包、实体轨迹和随机数抽取。
+- **网络协议。** 登录、配置与游玩阶段均与原版逐数据包一致，Mojang 官方客户端可正常加入、行走、聊天并在维度间穿梭。
 - **存档。** 由原版创建、经 Calcite 加载并保存的世界，可重新被原版正常读取。
 - **确定性回放。** 多线程下录制的会话在单线程下回放，产出完全一致的数据包与日志行。
 
@@ -90,7 +91,7 @@ Bukkit、Spigot 和 Paper 的插件不能在 Calcite 上运行。表中的插件
 
 ## 刻意保留的差异 {#deliberate-differences}
 
-Calcite 的目标是玩起来与原版完全一样。有意保留的差异都列在下面的清单里。其中大多与安全、崩溃、存档、日志和服务端所在的系统有关，没有一项会改变红石、战斗或生物 AI。清单之外的任何差异都是缺陷，欢迎[反馈](https://github.com/ellipog/calcite/issues/new?template=parity.yml)。
+Calcite 实现了完整的原版一致性。有意保留的差异都列在下面的清单里。其中大多与安全、崩溃、存档、日志和服务端所在的系统有关，没有一项会改变红石、战斗或生物 AI。清单之外的任何差异都是缺陷，欢迎[反馈](https://github.com/ellipog/calcite/issues/new?template=parity.yml)。
 
 ### 会影响游戏内容的差异 {#what-changes-in-the-game}
 
@@ -103,6 +104,7 @@ Calcite 的目标是玩起来与原版完全一样。有意保留的差异都列
 | `/locate` 能在任意距离以及其他维度找到最近的[结构](../../../../../rig/differences/locate-nearest.md)、[生物群系](../../../../../rig/differences/locate-biome-nearest.md)或[兴趣点](../../../../../rig/differences/locate-poi-anywhere.md)。末影之眼和海豚的搜索方式与原版相同 | 开启 | 无对应设置 |
 | 打开着箱子的玩家被传送走后，箱盖[不会停在错误的状态](../../../../../rig/differences/container-viewers.md) | 开启 | 无对应设置 |
 | 高速移动的玩家（例如使用激流）在卡顿后一次性送达多个移动时，[不会被拉回](../../../../../rig/differences/moves-after-hitch.md)，日志中关于移动过快的记录也更少 | 开启 | `late-move-ticks=0` 按原版方式检查移动 |
+| 由插件放行的 1.12.2 及更早版本的玩家，在加载资源包时，被断开之前[有更长的响应时间](../../../../../rig/differences/resource-pack-load-seconds.md) | 开启 | `resource-pack-load-seconds=0` |
 | 大量 TNT 同时爆炸时，[可以分散到多个刻中处理](../../../../../rig/differences/tnt-max-tick-time.md) | 关闭 | 默认值 `tnt-max-tick-time=0` |
 | 矿车和船成堆时，[可以减少相互推挤的数量](../../../../../rig/differences/vehicle-crowd-limit.md) | 关闭 | 默认值 `vehicle-crowd-limit=0` |
 | 大量方块同时下落时，[可以依次等待](../../../../../rig/differences/falling-block-limit.md) | 关闭 | 默认值 `falling-block-limit=0` |

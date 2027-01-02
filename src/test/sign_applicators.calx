@@ -1,10 +1,16 @@
-/// A sign runs its commands before consuming the stack that waxed, dyed or lit it.
+/// A sign runs its commands before consuming the stack that waxed, dyed or lit it, and keeps
+/// reloaded item codecs when its click runs /reload.
 module test.sign_applicators
 
+import pack.repository.{Setup as PackSetup}
 import protocol.play.{ServerboundClientTickEnd, ServerboundUseItemOn}
 import protocol.state.{State}
 import std.crypto.{RsaKey}
-import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, packet, stopped}
+import std.fs.{make_dir_all, write_text}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, one_player, packet, stopped}
+import world.modes.{Difficulty, GameType}
 import world.pos.{BlockPos}
 
 fn click(rig: mut Rig, alex: usize, sequence: i32, hand: i32, commands: List<String>) {
@@ -20,8 +26,51 @@ fn click(rig: mut Rig, alex: usize, sequence: i32, hand: i32, commands: List<Str
     rig.tick()
 }
 
+// A sign click and a command block that each run /reload after a pack adds an item tag must leave
+// Network.items holding the reloaded codecs so commands can build stacks naming the new tags
+// (CAL-2922).
+fn reload_keeps_new_item_codecs(v: own Vanilla, rsa: own RsaKey) {
+    let packs = "{WORLDS}/sign-reload-codecs/datapacks"
+    let on = DataPacks { enabled: [String("vanilla")], disabled: [] }
+    var setup = v
+    setup.world.packs_setup = some(PackSetup { datapacks: packs.copy(), make: true, safe: false, init: true, features: VANILLA_FEATURES, config: on.copy() })
+    setup.world.allow = some(AllowList.nothing())
+    let (made, alex) = one_player(setup, rsa, "sign-reload-codecs", "Alex", true)
+    var rig = made
+    var data = LevelData.new_world("sign-reload-codecs", GameType.Creative, Difficulty.Normal, false, on, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), "sign-reload-codecs", "calcite")
+    rig.console("gamerule spawn_mobs false")
+
+    // Before the pack is loaded, the new item tag is unknown to item codecs.
+    let before = answer(mut rig, #"give Alex stick[repairable={items:'#test:sign_tag'}] 1"#)
+    assert(before.contains("Missing tag"), "unexpected reply before sign reload: {before}")
+
+    let tags = "{packs}/fresh/data/test/tags/item"
+    make_dir_all(tags.copy())!
+    write_text("{packs}/fresh/pack.mcmeta", #"{"pack":{"description":"fresh","min_format":129,"max_format":129}}"#)!
+    write_text("{tags}/sign_tag.json", #"{"values":["minecraft:stone"]}"#)!
+    rig.server.find_packs_at_start()
+
+    // Reload via a sign click event.
+    click(mut rig, alex, 1, 0, ["/reload"])
+    let after_sign = answer(mut rig, #"give Alex stick[repairable={items:'#test:sign_tag'}] 1"#)
+    assert(after_sign.contains("Gave 1"), "sign /reload lost new item codecs: {after_sign}")
+
+    // Add a second item tag to the enabled pack and reload via a command block tick.
+    write_text("{tags}/cmd_tag.json", #"{"values":["minecraft:dirt"]}"#)!
+    rig.console("setblock 2 -60 2 minecraft:command_block\{Command:\"reload\"\}")
+    rig.console("setblock 2 -60 1 minecraft:redstone_block")
+    rig.tick_n(3)
+    let after_cmd = answer(mut rig, #"give Alex stick[repairable={items:'#test:cmd_tag'}] 1"#)
+    assert(after_cmd.contains("Gave 1"), "command block /reload lost new item codecs: {after_cmd}")
+    stopped(mut rig)
+}
+
 pub fn main() {
-    let (made, alex) = one_player(load_vanilla_data(), RsaKey.generate(1024), "sign-applicators", "Alex", true)
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let (made, alex) = one_player(v.copy(), rsa.copy(), "sign-applicators", "Alex", true)
     var rig = made
     rig.console("gamemode survival Alex")
     rig.console("item replace entity Alex weapon.mainhand with honeycomb 2")
@@ -58,5 +107,6 @@ pub fn main() {
     let spent = answer(mut rig, "clear Alex honeycomb 0")
     assert(spent.contains(" 1 "), "missed the survival cost: {spent}")
     stopped(mut rig)
+    reload_keeps_new_item_codecs(v, rsa)
     println("ok")
 }

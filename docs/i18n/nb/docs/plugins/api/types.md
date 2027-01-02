@@ -585,6 +585,16 @@ Hvorfor spillmodusen til en spiller skal endres.
 | `forced` | 3 | Serveren setter alle i standard spillmodus. |
 | `death` | 4 | Respawn som tilskuer i en hardcore-verden. |
 
+### Station
+
+En blokk som en spiller tar resultatet fra i `player_station_take`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `stonecutter` | 0 | En steinkutter. |
+| `loom` | 1 | En vevstol. |
+| `cartography_table` | 2 | Et kartbord. |
+
 ### Adoption
 
 Hvordan en spiller ble overført ved hot restart.
@@ -1333,6 +1343,21 @@ Hvordan en blokktilstand ville klart seg på en posisjon, som bitene fra `block_
 | --- | --- | --- |
 | `survives` | 1 | Den kan bli stående der, som en fakkel oppå stein. Det teller ikke om noe annet er i veien. |
 | `suffocates` | 2 | Den som har hodet inni den, kveles. En shulkerboks må være lukket. |
+
+### ConversionCause
+
+Hvorfor et vesen blir til et annet i `entity_convert`. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `drowning` | 0 | En zombie, ørkenzombie eller `frostbite` var for lenge under vann. |
+| `freezing` | 1 | Et skjelett, en zombie, ørkenzombie eller druknet var for lenge i puddersnø. |
+| `curing` | 2 | Kuren til en zombielandsbyboer er ferdig. |
+| `infection` | 3 | En zombie drepte en landsbyboer. |
+| `lightning` | 4 | Lynet slo ned i en gris eller en landsbyboer. |
+| `zombification` | 5 | En piglin, piglinbølle eller hoglin var for lenge utenfor Nether. |
+| `growth` | 6 | Et rumpetroll vokste opp. |
+| `shearing` | 7 | En soppku ble klippet. |
 
 ## Minneoppsett {#layouts}
 

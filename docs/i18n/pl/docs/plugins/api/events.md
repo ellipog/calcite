@@ -157,6 +157,7 @@ Gracz się odradza.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `world` | [`handle:world`](README.md#handles) | tak | Świat, w którym gracz się odradza. |
 | `at` | `vec3` | tak | Miejsce odrodzenia gracza. |
+| `reason` | `str` | nie | Pierwotna przyczyna (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 
@@ -2073,3 +2074,154 @@ Klient gracza wysłał niestandardową akcję kliknięcia ze zdarzenia `custom` 
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `action` | `str` | nie | ID akcji, na przykład `shop:buy`. |
 | `payload` | `nbt` | nie | Dołączona zawartość. Może to być dowolny tag NBT, nie tylko compound. Opcjonalne. |
+
+## player_trade
+
+Gracz zaraz dokona wymiany z osadnikiem lub wędrownym handlarzem. Zdarzenie zachodzi raz na każdą wymianę, przed pobraniem zapłaty, i tylko wtedy, gdy wymiana doszłaby do skutku. Shift+kliknięcie i Ctrl+Q dokonują wymian pojedynczo. Anulowanie jednej przerywa kliknięcie, a wcześniejsze pozostają w mocy. Żadnego pola nie można zmienić. Wymiana przepada także wtedy, gdy procedura obsługi zmieni oferty handlarza albo ekwipunek, kursor, wybrany slot paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Zabicie gracza lub usunięcie handlarza następuje dopiero po zakończeniu całego kliknięcia, więc anuluj też zdarzenie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Osadnik lub wędrowny handlarz. |
+| `offer` | `i32` | nie | Miejsce oferty na liście handlarza, liczone od zera. |
+| `cost` | `item` | nie | Ile ta wymiana pobiera pierwszego wymaganego przedmiotu, po uwzględnieniu zniżki. |
+| `second_cost` | `item` | nie | Ile pobiera drugiego przedmiotu, jeśli jest wymagany. Opcjonalne. |
+| `result` | `item` | nie | Co daje wymiana. |
+| `batch` | `i32` | nie | Numer wymiany w ramach tego kliknięcia, liczony od jednego. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
+| `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
+
+## player_station_take
+
+Gracz zaraz odbierze wynik z przecinarki do kamienia, krosna lub stołu kartograficznego. Zdarzenie zachodzi raz na każdy odbiór, przed zużyciem składników, i tylko wtedy, gdy odbiór doszedłby do skutku. Shift+kliknięcie, Ctrl+Q i podwójne kliknięcie odbierają wyniki pojedynczo. Anulowanie jednego odbioru przerywa kliknięcie, a wcześniejsze pozostają w mocy. Żadnego pola nie można zmienić. Odbiór przepada także wtedy, gdy procedura obsługi zmieni wybór w menu albo ekwipunek, kursor, wybrany slot paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Zabicie gracza lub usunięcie bloku następuje dopiero po zakończeniu całego kliknięcia, więc anuluj też zdarzenie. Menu z `inventory_open_virtual` go nie wywołują.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `pos` | `block_pos` | nie | Blok w świecie gracza. Pomijany, gdy menu otwarto bez bloku. Opcjonalne. |
+| `station` | [`enum:Station`](types.md#station) | nie | Który to blok. Późniejsze wersje mogą dodać kolejne. |
+| `recipe` | `str` | nie | ID receptury, tylko dla przecinarki do kamienia. Opcjonalne. |
+| `inputs` | `nbt` | nie | Całe stosy wejściowe przed tym odbiorem. Kluczami są numery slotów. Przecinarka do kamienia ma tylko `0`. Krosno ma sztandar w `0`, barwnik w `1` i ewentualny wzór w `2`. Stół kartograficzny ma mapę w `0`, a dodawany przedmiot w `1`. Puste sloty są pomijane. |
+| `result` | `item` | nie | Wynik widoczny w menu. Powiększona lub zablokowana mapa dostaje nowe ID po zdarzeniu. |
+| `batch` | `i32` | nie | Numer odbioru w ramach tego kliknięcia, liczony od jednego. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nie | Akcja wywołana kliknięciem. |
+| `button` | `i32` | nie | Przycisk myszy lub klawisz paska szybkiego dostępu. |
+
+## entity_tame
+
+Gracz zaraz zostanie właścicielem stworzenia, bo je nakarmił albo bo dosiadany przez niego koń ulega. Zdarzenie zachodzi, zanim cokolwiek z tego się stanie, i nigdy przy nieudanej próbie. Anulowanie zmienia to w nieudaną próbę: jedzenie jest zużyte, a dosiadany koń zrzuca gracza. Żadnego pola nie można zmienić. Przy karmieniu nic się nie dzieje, a jedzenie zostaje, jeśli procedura obsługi usunie lub przeniesie stworzenie, zmieni jego wyposażenie albo zmieni trzymany przedmiot, wybrane pole paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Przy dosiadanym koniu za anulowanie uznaje się przeniesienie gracza lub konia, usunięcie konia lub zmianę jego wyposażenia. Zdarzenia nie wywołuje lis ani ocelot, który zaczyna ufać graczowi, młode urodzone jako oswojone, polecenia ani działania wtyczek.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Stworzenie. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który zostałby właścicielem. |
+
+## entity_breed
+
+Dwa stworzenia zaraz będą mieć młode. Zdarzenie zachodzi, zanim młode istnieje i zanim zmieni się którykolwiek z rodziców, także u osadników, którzy znaleźli wolne łóżko, oraz u żółwi, żab i niuchaczy, które składają jaja. Po anulowaniu nie ma młodego, jaja, doświadczenia ani postępu. Zwierzęta nie są już gotowe do rozrodu i można je od razu znów nakarmić. Osadnicy zachowują się tak, jakby nie znaleźli łóżka, a zjedzone jedzenie nie wraca. Usunięcie lub przeniesienie któregoś z rodziców albo zmiana jego wyposażenia liczy się jako anulowanie. Żadnego pola nie można zmienić. Potem dla młodego zachodzi `entity_spawn` z powodem `breeding`. Jeśli anulować tylko je, rodzice są w takim stanie, jakby mieli młode. Zdarzenia nie wywołuje jajo przyzywające użyte na stworzeniu, wykluwanie się jaj ani powielający się allay lub shulker.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Rodzic, którego tura właśnie trwa. |
+| `partner` | [`handle:entity`](README.md#handles) | nie | Drugi rodzic. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który nakarmił `entity`, a w przeciwnym razie ten, który nakarmił `partner`. Brak, gdy żaden z nich nie jest online, oraz u osadników. Opcjonalne. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nie | Typ bytu młodego albo tego, co wykluje się z jaj. |
+| `egg` | `bool` | nie | Czy zamiast tego składają jaja. |
+
+## entity_shear
+
+Nożyce zaraz zdejmą coś ze stworzenia: wełnę, grzyby, dynię, kwiat miedzianego golema, blok z kostki siarki albo siodło, dywan, uprząż lub zbroję wilka. Zdarzenie zachodzi dla gracza i dla dozownika, zanim cokolwiek wypadnie i zanim nożyce się zużyją. Po anulowaniu stworzenie i nożyce pozostają bez zmian, a dozownik klika tak jak przy niepowodzeniu. Żadnego pola nie można zmienić. To samo dzieje się, jeśli procedura obsługi usunie lub przeniesie stworzenie, zmieni jego wyposażenie albo zmieni trzymany przedmiot, wybrane pole paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Przy grzybowej krowie następnie zachodzi `entity_convert`, zanim cokolwiek wypadnie. Zdarzenia nie wywołuje przecięcie smyczy, ul ani działania wtyczek.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Stworzenie. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz z nożycami. Opcjonalne. |
+| `pos` | `block_pos` | nie | Dozownik w świecie stworzenia. Opcjonalne. |
+| `tool` | `item` | nie | Nożyce. |
+| `equipment` | `item` | nie | To, co stworzenie nosi lub trzyma i co by spadło. Brak przy wełnie, grzybach i dyni. Opcjonalne. |
+
+## entity_convert
+
+Stworzenie zaraz zmieni się w inny rodzaj. Z nowego stworzenia nic jeszcze nie istnieje. Po anulowaniu pozostaje, jakie jest, a odliczanie, które dobiegło końca, zaczyna się w całości od nowa, więc o zombie w wodzie wtyczki są pytane ponownie dopiero po nim. Osadnika zombie trzeba wyleczyć od nowa, a kijanka rośnie od początku. Osadnik zabity przez zombie umiera jak od każdego innego ciosu, piorun rani świnię lub osadnika tak jak inne stworzenia, a grzybowa krowa nie zostaje ostrzyżona. Usunięcie lub przeniesienie stworzenia albo zmiana jego wyposażenia liczy się jako anulowanie. Inne działania procedury obsługi na stworzeniu, takie jak obrażenia lub efekt, mogą nastąpić dopiero po przemianie i przepaść, więc anuluj też zdarzenie, jeśli mają się liczyć. Żadnego pola nie można zmienić. Potem dla nowego stworzenia zachodzi `entity_spawn` z powodem `conversion`. Zdarzenia nie wywołują dzielące się szlamy, miedziany golem zmieniający się w posąg, stworzenia we wczytywanym chunku ani działania wtyczek.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Stworzenie w obecnej postaci. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nie | Typ bytu, w który się zmienia. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nie | Przyczyna. Późniejsze wersje mogą dodać kolejne. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz, który strzyże grzybową krowę. W pozostałych przypadkach brak. Opcjonalne. |
+
+## block_form
+
+Blok ma powstać samoistnie: bruk, obsydian, bazalt lub kamień tam, gdzie lawa czegoś dotyka, kruchy lód lub lód z wody, warstwa śniegu albo beton ze swojego proszku. Zdarzenie występuje przed zmianą bloku i nie dotyczy zmiany, którą odrzuca chroniony obszar. Po anulowaniu blok pozostaje bez zmian, a serwer może zapytać ponownie przy następnej aktualizacji bloku. Nie wywołuje go to, co stawia gracz, mob, polecenie lub wtyczka.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok. |
+| `state` | `u32` | nie | ID obecnego stanu bloku nadane w czasie działania serwera. |
+| `result` | `u32` | tak | ID stanu, który blok otrzyma, nadane w czasie działania serwera. Można je zmienić na dowolny blok oprócz cieczy, a gdy `state` to proszek betonowy, także oprócz proszku betonowego. |
+
+## player_initial_spawn
+
+Przed wczytaniem chunków przy dołączaniu. Ustaw świat i pozycję razem, wybierając bezpieczne miejsce. Serwer nie sprawdza podłoża. Anulowanie rozłącza gracza. Zdarzenie nie dotyczy przejęcia sesji po gorącym restarcie ani odrodzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz przed dołączeniem. Tylko do sprawdzania uprawnień. |
+| `uuid` | `str` | nie | UUID zapisany małymi literami z łącznikami. |
+| `name` | `str` | nie | Nazwa profilu. |
+| `first_join` | `bool` | nie | Brak zapisanych danych gracza i wcześniejszych wizyt. |
+| `world` | [`handle:world`](README.md#handles) | tak | Wczytany świat docelowy. |
+| `at` | `vec3` | tak | Pozycja docelowa. |
+| `reason` | `text` | tak | Wiadomość przy anulowaniu. |
+
+## player_admission
+
+Po zakończeniu konfiguracji, tuż przed dołączeniem gracza. Cel jest ustalony. Anuluj, aby odmówić dostępu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz przed dołączeniem. Tylko do sprawdzania uprawnień. |
+| `uuid` | `str` | nie | UUID zapisany małymi literami z łącznikami. |
+| `name` | `str` | nie | Nazwa profilu. |
+| `first_join` | `bool` | nie | Brak zapisanych danych gracza i wcześniejszych wizyt. |
+| `world` | [`handle:world`](README.md#handles) | nie | Wczytany świat docelowy. |
+| `at` | `vec3` | nie | Pozycja docelowa. |
+| `reason` | `text` | tak | Wiadomość przy anulowaniu. |

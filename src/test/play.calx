@@ -1643,6 +1643,47 @@ fn nbt_elements(ctx: PlayCtx) {
     println("ok nbt_elements")
 }
 
+// `NbtContents.resolve` of a storage and of an entity: what the path finds, and nothing where it finds
+// nothing or there's no such storage. Each player's sent the same, and the storage is left as it was.
+fn nbt_sources(ctx: PlayCtx) {
+    // The built-in registries, so the server knows the entity types.
+    var world = World.defaults()
+    world.registries = some(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    let net = Net.new()!
+    let server = new_server_in(Link.record(net), Services.offline(), 0, 0, world, ctx.rsa.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, capture_dir: none, rate_limit: 0, login_throttle: 0, force_view: 0, ctx: ctx.copy() }
+    let (steve, alex) = two(mut rig)
+    _ = rig.first_chunks(steve)
+    _ = rig.first_chunks(alex)
+    // The world's first ticks send the players their attributes.
+    rig.tick(50)
+    rig.tick(50)
+    rig.server.command("data modify storage rig:t log set value [\{id:1,t:\{text:\"a\"\}\},\{id:2\},\{id:3,t:\{text:\"c\"\}\}]")
+    rig.server.command("summon marker 0 -50 0 \{data:\{t:\{text:\"m\"\}\}\}")
+    rig.tick(50)
+    var both = Component.literal("a")
+    both.extra.push(Component.literal(", "))
+    both.extra.push(Component.literal("c"))
+    let cases = [
+        ("nbt:\"log[].t\",storage:\"rig:t\"", both.copy()),
+        ("nbt:\"log[\{id:3\}].t\",storage:\"rig:t\"", Component.literal("c")),
+        ("nbt:\"data.t\",entity:\"@e[type=marker,limit=1]\"", Component.literal("m")),
+        ("nbt:\"none\",storage:\"rig:t\"", Component.empty()),
+        ("nbt:\"log\",storage:\"rig:none\"", Component.empty()),
+        ("nbt:\"log[].t\",storage:\"rig:t\"", both.copy()),
+    ]
+    for (from, shown) in cases {
+        rig.clients[steve].drain()
+        rig.clients[alex].drain()
+        rig.server.command("tellraw @a \{{from},interpret:true\}")
+        rig.tick(50)
+        expect_bytes(mut rig, steve, "system_chat", system(shown.copy()))
+        expect_bytes(mut rig, alex, "system_chat", system(shown.copy()))
+    }
+    println("ok nbt_sources")
+}
+
 fn literal_child(t: ClientboundCommands, parent: i32, name: str) -> i32? {
     for i in t.nodes[usize.wrap(parent)].children {
         if let NodeKind.Literal(s) = t.nodes[usize.wrap(i)].kind {
@@ -2447,6 +2488,7 @@ pub fn permission_commands(host: own PluginHost, rank_file: String? = none) {
     let sam = rig.join("Sam")
     rig.clients[sam].drain()
     permission_context(mut rig, sam)
+    resting_trees(mut rig)
     permission_message(mut rig, steve, alex, mojang, rank_file)
     permission_packets(mut rig, steve, alex)
     rig.server.command("say hook-console-original")
@@ -3729,6 +3771,30 @@ fn revoke_session(host: own PluginHost, mode: GameType?) -> PluginHost {
     return previous ?? rig.server.driver.value.take()!.host
 }
 
+fn provider_calls(rig: Rig) -> u64 {
+    let owner = usize(rig.server.driver.value!.host.bindings.permissions!)
+    return rig.server.driver.value!.host.plugins[owner].guard.calls
+}
+
+// Once each player's tree is worked out, the provider isn't asked about them again until something
+// changes or 30 seconds pass, and a tree that comes out the same isn't sent again.
+fn resting_trees(rig: mut Rig) {
+    for _ in 0..20 { rig.tick(50) }
+    for c in mut rig.clients { c.drain() }
+    let before = provider_calls(rig)
+    for _ in 0..100 { rig.tick(50) }
+    assert(provider_calls(rig) == before, "asked {provider_calls(rig) - before} times about players nothing changed for")
+    // The provider's clock alone, as clients this quiet for 30 seconds are closed.
+    if let d = mut rig.server.driver.value {
+        for _ in 0..600 { d.host.new_tick() }
+    }
+    for _ in 0..5 { rig.tick(50) }
+    assert(provider_calls(rig) > before, "a provider that answers by time is never asked again")
+    for i in 0..rig.clients.len() {
+        assert(not rig.clients[i].names().contains(" commands"), "client {i} was sent the same tree again")
+    }
+}
+
 fn permission_message(rig: mut Rig, sender: usize, listener: usize, mojang: RsaKey, rank_file: String?) {
     let key = RsaKey.generate(2048)
     let session = session_of("Steve", mojang, key, CLOCK_MS + HOUR_MS)
@@ -4940,6 +5006,7 @@ impl Task for PlayWorker {
                 44 => view_at_tick(ctx),
                 45 => command_in_the_tick(ctx),
                 46 => pregen_choices(ctx),
+                47 => nbt_sources(ctx),
                 _ => {},
             }
         }
@@ -4955,7 +5022,7 @@ pub fn main() {
     let rsa = RsaKey.generate(1024)
     let cap_rx = Receiver<CapturePacket>()
     let cap_tx = cap_rx.sender()
-    let writer = unsafe { Thread.spawn(CaptureWriter { slots: 47, rx: cap_rx }) }
+    let writer = unsafe { Thread.spawn(CaptureWriter { slots: 48, rx: cap_rx }) }
 
     let jobs = Receiver<usize>()
     var to_workers = jobs.sender()
@@ -4966,7 +5033,7 @@ pub fn main() {
     }
     jobs.close()
     // Start the heaviest scenarios first (signed_chat, filtered_chat, saving, dimensions, etc.).
-    let order: List<usize> = [11, 7, 24, 25, 1, 2, 16, 20, 23, 29, 38, 0, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 21, 22, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46]
+    let order: List<usize> = [11, 7, 24, 25, 1, 2, 16, 20, 23, 29, 38, 0, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 21, 22, 26, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47]
     for idx in order {
         to_workers.send(idx)
     }

@@ -157,6 +157,7 @@ A player is respawning.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `world` | [`handle:world`](README.md#handles) | yes | The world they respawn in. |
 | `at` | `vec3` | yes | Where they respawn. |
+| `reason` | `str` | no | How the server chose the destination before plugin edits. A usable bed, respawn anchor or forced position gives `bed`, `anchor` or `forced`. The world spawn gives `default`. Returning from the End gives `end`. Older servers omit this field. |
 
 ## player_chat
 
@@ -2073,3 +2074,154 @@ A player's client sent a custom click action, from a `custom` click event in a t
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `action` | `str` | no | The action's ID, such as `shop:buy`. |
 | `payload` | `nbt` | no | What came with it. It can be any NBT tag, not only a compound. Optional. |
+
+## player_trade
+
+A player is about to take a trade from a villager or wandering trader. It fires once per trade, before anything is paid, and only if the trade would go through. A shift-click or Ctrl+Q makes one trade at a time. Cancelling one stops the click, and the trades before it stay. No field can be changed. The trade is also dropped if a handler changes the merchant's offers or the player's inventory, cursor, selected hotbar slot, menu, world, game mode or position. Killing the player or removing the merchant waits until the whole click is done, so cancel as well.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The villager or wandering trader. |
+| `offer` | `i32` | no | The offer's place in the merchant's list, starting at zero. |
+| `cost` | `item` | no | What this trade takes of the first item it asks for, with any discount. |
+| `second_cost` | `item` | no | What it takes of the second item, if it asks for one. Optional. |
+| `result` | `item` | no | What the trade gives. |
+| `batch` | `i32` | no | The trade's number in this click, starting at one. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
+| `button` | `i32` | no | The mouse button or hotbar key. |
+
+## player_station_take
+
+A player is about to take the result of a stonecutter, loom or cartography table. It fires once per take, before any input is used up, and only if the take would go through. A shift-click, Ctrl+Q or double-click takes one result at a time. Cancelling one stops the click, and the takes before it stay. No field can be changed. The take is also dropped if a handler changes what's selected in the menu or the player's inventory, cursor, selected hotbar slot, menu, world, game mode or position. Killing the player or removing the block waits until the whole click is done, so cancel as well. Menus from `inventory_open_virtual` don't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `pos` | `block_pos` | no | The block, in the player's world. Left out for a menu opened without one. Optional. |
+| `station` | [`enum:Station`](types.md#station) | no | Which block it is. Later versions may add more. |
+| `recipe` | `str` | no | The recipe's ID, only for a stonecutter. Optional. |
+| `inputs` | `nbt` | no | The whole input stacks before this take, keyed by slot. A stonecutter has only `0`. A loom has the banner in `0`, the dye in `1` and any pattern item in `2`. A cartography table has the map in `0` and what's added to it in `1`. Empty slots are omitted. |
+| `result` | `item` | no | The result as the menu shows it. A map that is scaled or locked gets its new ID after the event. |
+| `batch` | `i32` | no | The take's number in this click, starting at one. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | no | What the click does. |
+| `button` | `i32` | no | The mouse button or hotbar key. |
+
+## entity_tame
+
+A mob is about to get a player as its owner, because they fed it or because the horse they ride gives in. It fires before anything of that happens, and never for a try that fails. Cancelling turns it into a failed try: the food is used up, and a ridden horse bucks the player off. No field can be changed. For a mob that's fed, nothing happens and the food stays if a handler removes or moves the mob, changes its equipment, or changes the player's held item, selected hotbar slot, menu, world, game mode or position. For a ridden horse, moving the player or the horse, removing the horse or changing its equipment counts as a cancel. It doesn't fire for a fox or ocelot that starts to trust a player, for young born tame, or for commands and what plugins do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who would own it. |
+
+## entity_breed
+
+Two mobs are about to have young. It fires before the young exists and before either parent changes, also for villagers that have found a free bed, and for turtles, frogs and sniffers, which lay eggs. Cancelling leaves no young, egg, experience or advancement. Animals are then out of love and can be fed again at once. Villagers act as if they'd found no bed, and the food they ate stays gone. Removing or moving either parent, or changing its equipment, counts as a cancel. No field can be changed. `entity_spawn` with the reason `breeding` follows for the young. Cancelling only that one leaves the parents as if they'd had it. It doesn't fire for a spawn egg used on a mob, for eggs that hatch, or for an allay or a shulker that makes another.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The parent whose turn it is. |
+| `partner` | [`handle:entity`](README.md#handles) | no | The other parent. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who fed `entity`, or else the one who fed `partner`. Left out if neither is online, and for villagers. Optional. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | no | The entity type of the young, or of what comes out of the eggs. |
+| `egg` | `bool` | no | Whether they lay eggs for it instead. |
+
+## entity_shear
+
+Shears are about to take something off a mob: wool, mushrooms, a pumpkin, a copper golem's flower, the block in a sulfur cube, or a saddle, carpet, harness or wolf armor. It fires for a player and for a dispenser, before anything drops and before the shears wear. Cancelling leaves the mob and the shears as they were, and a dispenser clicks as it does when it fails. No field can be changed. The same happens if a handler removes or moves the mob, changes its equipment, or changes the player's held item, selected hotbar slot, menu, world, game mode or position. For a mooshroom, `entity_convert` follows before anything drops. It doesn't fire for a leash that's cut, for a beehive, or for what plugins do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `player` | [`handle:player`](README.md#handles) | no | The player with the shears. Optional. |
+| `pos` | `block_pos` | no | The dispenser, in the mob's world. Optional. |
+| `tool` | `item` | no | The shears. |
+| `equipment` | `item` | no | What the mob wears or holds that would come off. Left out for wool, mushrooms and a pumpkin. Optional. |
+
+## entity_convert
+
+A mob is about to turn into another kind. Nothing of the new mob exists yet. Cancelling leaves it as it is, and a wait that ran out starts over in full, so a zombie in water is asked about again only after that. A zombie villager has to be cured anew, and a tadpole starts growing from the beginning. A villager killed by a zombie dies as from any other hit, lightning hurts a pig or a villager as it does others, and a mooshroom isn't sheared. Removing or moving the mob, or changing its equipment, counts as a cancel. Anything else a handler does to the mob, such as damage or an effect, may come after it has turned and be lost, so cancel as well if that has to count. No field can be changed. `entity_spawn` with the reason `conversion` follows for the new mob. It doesn't fire for slimes that split, for a copper golem that becomes a statue, for mobs in a chunk that loads, or for what plugins do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob as it is. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | no | The entity type it turns into. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | no | Why. Later versions may add more. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who shears a mooshroom. Left out for everything else. Optional. |
+
+## block_form
+
+A block is about to form by itself: cobblestone, obsidian, basalt or stone where lava meets something, brittle ice or ice from water, a layer of snow, or concrete from its powder. It fires before the block changes, and not for a change a protected area refuses. Cancelling leaves the block as it is, and the server may ask again the next time the block updates. What a player, a mob, a command or a plugin places doesn't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `state` | `u32` | no | The runtime block-state ID it has now. |
+| `result` | `u32` | yes | The runtime block-state ID it gets. It can be changed to any block but a liquid or, where `state` is a concrete powder, a concrete powder. |
+
+## player_initial_spawn
+
+The server has selected a joining player's destination and is about to load the surrounding chunks, before play starts. Change the world and position together to route the player to a known safe location. The server loads terrain there but does not search for safe footing. Cancelling disconnects the player. Does not fire for a hot restart handoff or a respawn.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The joining player, for permission checks only. They are not online yet. |
+| `uuid` | `str` | no | Their UUID in lowercase with hyphens. |
+| `name` | `str` | no | Their profile name. |
+| `first_join` | `bool` | no | Whether the server found neither saved player data nor a previous visit. |
+| `world` | [`handle:world`](README.md#handles) | yes | The loaded destination world. |
+| `at` | `vec3` | yes | The destination position. |
+| `reason` | `text` | yes | The disconnect message if cancelled. |
+
+## player_admission
+
+After the client finishes configuration, immediately before joining. The destination is fixed. Cancel to deny admission, for example if another player took the last place while this one loaded.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The joining player, for permission checks only. They are not online yet. |
+| `uuid` | `str` | no | Their UUID in lowercase with hyphens. |
+| `name` | `str` | no | Their profile name. |
+| `first_join` | `bool` | no | Whether the server found neither saved player data nor a previous visit. |
+| `world` | [`handle:world`](README.md#handles) | no | The loaded destination world. |
+| `at` | `vec3` | no | The destination position. |
+| `reason` | `text` | yes | The disconnect message if cancelled. |

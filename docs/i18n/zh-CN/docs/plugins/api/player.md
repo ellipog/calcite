@@ -1692,3 +1692,23 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 | `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
 
 结果： `bytes`. 一个未命名的 NBT 复合标签，包含字符串 `id`、字节标志 `done` 和列表 `criteria`。每项条件是一个复合标签，包含字符串 `name`；如果玩家已满足该条件，还包含长整型 `obtained`，即自 1970 年 UTC 起的毫秒数。游戏只保存整秒，因此完成情况重新加载后毫秒部分会丢失。后续版本可能增加字段。
+
+## player_send_to
+
+按 UUID 向在线玩家发送系统消息，或在快捷栏上方显示一行文字，无论该玩家在哪个世界。调用成功后消息才会发出。玩家不在线或正在离开时返回 0 而不报错，因此已离开的玩家不会使处理函数失败。返回 1 表示消息已加入队列，不代表玩家已收到。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.186 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* text_ptr, size_t text_len, uint32_t overlay);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 玩家的 UUID。 |
+| `text` | `bytes` | 采用 NBT 文本组件的消息。 |
+| `overlay` | `bool` | 是否在快捷栏上方显示，而不是发到聊天栏。 |
+
+是则返回 1，否则返回 0。

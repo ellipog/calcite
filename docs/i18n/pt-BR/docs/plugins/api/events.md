@@ -157,6 +157,7 @@ Um jogador está renascendo.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `world` | [`handle:world`](README.md#handles) | sim | O mundo em que o jogador renasce. |
 | `at` | `vec3` | sim | A posição em que o jogador renasce. |
+| `reason` | `str` | não | Motivo original (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 
@@ -2073,3 +2074,154 @@ O cliente de um jogador enviou uma ação de clique personalizada, de um evento 
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `action` | `str` | não | O ID da ação, como `shop:buy`. |
 | `payload` | `nbt` | não | O que veio com ela. Pode ser qualquer tag NBT, não só um compound. Opcional. |
+
+## player_trade
+
+Um jogador está prestes a fazer uma troca com um aldeão ou vendedor ambulante. O evento é disparado uma vez por troca, antes de qualquer pagamento, e só se a troca fosse mesmo acontecer. Shift+clique e Ctrl+Q fazem uma troca por vez. Cancelar uma interrompe o clique, e as anteriores permanecem. Nenhum campo pode ser alterado. A troca também é descartada se um manipulador mudar as ofertas do comerciante ou o inventário, o cursor, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Matar o jogador ou remover o comerciante só acontece depois do clique inteiro, então cancele também.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | O aldeão ou vendedor ambulante. |
+| `offer` | `i32` | não | A posição da oferta na lista do comerciante, a partir de zero. |
+| `cost` | `item` | não | O que esta troca cobra do primeiro item pedido, já com desconto. |
+| `second_cost` | `item` | não | O que ela cobra do segundo item, se pedir um. Opcional. |
+| `result` | `item` | não | O que a troca dá. |
+| `batch` | `i32` | não | Número da troca neste clique, começando em um. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
+| `button` | `i32` | não | O botão do mouse ou a tecla da barra de acesso rápido. |
+
+## player_station_take
+
+Um jogador está prestes a retirar o resultado de um cortador de pedras, tear ou bancada de cartografia. O evento é disparado uma vez por retirada, antes de qualquer material ser gasto, e só se a retirada fosse mesmo acontecer. Shift+clique, Ctrl+Q e o clique duplo retiram um resultado por vez. Cancelar uma retirada interrompe o clique, e as anteriores permanecem. Nenhum campo pode ser alterado. A retirada também é descartada se um manipulador mudar o que está selecionado no menu ou o inventário, o cursor, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Matar o jogador ou remover o bloco só acontece depois do clique inteiro, então cancele também. Menus de `inventory_open_virtual` não o disparam.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `pos` | `block_pos` | não | O bloco, no mundo do jogador. Omitido se o menu foi aberto sem um bloco. Opcional. |
+| `station` | [`enum:Station`](types.md#station) | não | Qual é o bloco. Versões futuras podem acrescentar outros. |
+| `recipe` | `str` | não | O ID da receita, só para um cortador de pedras. Opcional. |
+| `inputs` | `nbt` | não | As pilhas de entrada inteiras antes desta retirada, por espaço. Um cortador de pedras tem só `0`. Um tear tem o estandarte em `0`, o corante em `1` e o desenho, se houver, em `2`. Uma bancada de cartografia tem o mapa em `0` e o que é acrescentado a ele em `1`. Espaços vazios são omitidos. |
+| `result` | `item` | não | O resultado como o menu o mostra. Um mapa ampliado ou bloqueado recebe o novo ID depois do evento. |
+| `batch` | `i32` | não | Número da retirada neste clique, começando em um. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | não | A ação do clique. |
+| `button` | `i32` | não | O botão do mouse ou a tecla da barra de acesso rápido. |
+
+## entity_tame
+
+Uma criatura está prestes a ter um jogador como dono, porque ele a alimentou ou porque o cavalo que ele monta cede. O evento é disparado antes que qualquer coisa disso aconteça, e nunca por uma tentativa que falha. Cancelar transforma isso em uma tentativa falha: a comida é gasta, e o cavalo montado derruba o jogador. Nenhum campo pode ser alterado. Ao alimentar, nada acontece e a comida fica se um manipulador remover ou mover a criatura, mudar o equipamento dela, ou mudar o item na mão, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Com um cavalo montado, mover o jogador ou o cavalo, remover o cavalo ou mudar o equipamento dele conta como cancelar. Não o disparam uma raposa ou jaguatirica que passa a confiar em um jogador, filhotes que já nascem domesticados, comandos nem o que os plugins fazem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que seria o dono. |
+
+## entity_breed
+
+Duas criaturas estão prestes a ter um filhote. O evento é disparado antes de o filhote existir e de qualquer um dos pais mudar, também para aldeões que encontraram uma cama livre e para tartarugas, sapos e farejadores, que põem ovos. Ao cancelar, não há filhote, ovo, experiência nem progresso. Os animais saem do modo de acasalamento e podem ser alimentados de novo na hora. Os aldeões agem como se não tivessem encontrado uma cama, e a comida que gastaram não volta. Remover ou mover um dos pais, ou mudar o equipamento dele, conta como cancelar. Nenhum campo pode ser alterado. Depois vem `entity_spawn` com o motivo `breeding` para o filhote. Se só esse for cancelado, os pais ficam como se tivessem tido o filhote. Não o disparam um ovo gerador usado em uma criatura, ovos que chocam, nem um allay ou shulker que se duplica.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O pai ou a mãe de quem é a vez. |
+| `partner` | [`handle:entity`](README.md#handles) | não | O outro dos pais. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que alimentou `entity` ou, se não houver, o que alimentou `partner`. Ausente se nenhum dos dois estiver online, e para aldeões. Opcional. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | não | O tipo de entidade do filhote, ou do que sai dos ovos. |
+| `egg` | `bool` | não | Se em vez disso eles põem ovos. |
+
+## entity_shear
+
+Uma tesoura está prestes a tirar algo de uma criatura: lã, cogumelos, uma abóbora, a flor de um golem de cobre, o bloco de um cubo de enxofre, ou uma sela, um tapete, um arreio ou uma armadura de lobo. O evento é disparado para jogadores e para ejetores, antes de qualquer coisa cair e de a tesoura se gastar. Ao cancelar, a criatura e a tesoura ficam como estavam, e o ejetor faz o clique de quando falha. Nenhum campo pode ser alterado. O mesmo acontece se um manipulador remover ou mover a criatura, mudar o equipamento dela, ou mudar o item na mão, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Com uma coguvaca, `entity_convert` vem em seguida, antes de qualquer coisa cair. Não o disparam uma guia cortada, uma colmeia nem o que os plugins fazem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador com a tesoura. Opcional. |
+| `pos` | `block_pos` | não | O ejetor, no mundo da criatura. Opcional. |
+| `tool` | `item` | não | A tesoura. |
+| `equipment` | `item` | não | O que a criatura veste ou segura e perderia. Ausente para lã, cogumelos e uma abóbora. Opcional. |
+
+## entity_convert
+
+Uma criatura está prestes a virar outro tipo. Nada da nova existe ainda. Ao cancelar, ela fica como está, e uma espera que acabou recomeça por inteiro, então só se pergunta de novo sobre um zumbi na água depois dela. Um aldeão zumbi precisa ser curado outra vez, e um girino volta a crescer do começo. Um aldeão morto por um zumbi morre como por qualquer outro golpe, o raio fere um porco ou aldeão como fere os outros, e a coguvaca não é tosquiada. Remover ou mover a criatura, ou mudar o equipamento dela, conta como cancelar. O que mais um manipulador fizer com a criatura, como dano ou um efeito, pode vir depois da transformação e se perder, então cancele também se isso precisar valer. Nenhum campo pode ser alterado. Depois vem `entity_spawn` com o motivo `conversion` para a nova criatura. Não o disparam slimes que se dividem, um golem de cobre que vira estátua, criaturas em um chunk que é carregado nem o que os plugins fazem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura como é agora. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | não | O tipo de entidade que ela vira. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | não | O motivo. Versões futuras podem acrescentar mais. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que tosquia uma coguvaca. Ausente nos outros casos. Opcional. |
+
+## block_form
+
+Um bloco vai se formar sozinho: pedregulho, obsidiana, basalto ou pedra onde a lava encontra algo, gelo quebradiço ou gelo a partir de água, uma camada de neve, ou concreto a partir do seu pó. É disparado antes que o bloco mude, e não para uma mudança que uma área protegida recusa. Cancelar deixa o bloco como está, e o servidor pode perguntar de novo na próxima vez que o bloco for atualizado. O que um jogador, um mob, um comando ou um plugin coloca não o dispara.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `state` | `u32` | não | O ID de estado de bloco em tempo de execução que ele tem agora. |
+| `result` | `u32` | sim | O ID de estado de bloco em tempo de execução que ele recebe. Pode ser qualquer bloco, menos um líquido ou, quando `state` é um pó de concreto, um pó de concreto. |
+
+## player_initial_spawn
+
+Antes de carregar os chunks de entrada. Altere o mundo e a posição juntos para um destino seguro. O servidor não verifica o chão. Cancelar desconecta o jogador. Não ocorre na reinicialização a quente nem ao renascer.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | Jogador ainda offline, apenas para verificar permissões. |
+| `uuid` | `str` | não | UUID em minúsculas com hífens. |
+| `name` | `str` | não | Nome do perfil. |
+| `first_join` | `bool` | não | Não há dados salvos nem visitas anteriores. |
+| `world` | [`handle:world`](README.md#handles) | sim | Mundo de destino carregado. |
+| `at` | `vec3` | sim | Posição de destino. |
+| `reason` | `text` | sim | Mensagem ao cancelar. |
+
+## player_admission
+
+Após a configuração, logo antes da entrada. O destino é fixo. Cancele para negar a entrada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | Jogador ainda offline, apenas para verificar permissões. |
+| `uuid` | `str` | não | UUID em minúsculas com hífens. |
+| `name` | `str` | não | Nome do perfil. |
+| `first_join` | `bool` | não | Não há dados salvos nem visitas anteriores. |
+| `world` | [`handle:world`](README.md#handles) | não | Mundo de destino carregado. |
+| `at` | `vec3` | não | Posição de destino. |
+| `reason` | `text` | sim | Mensagem ao cancelar. |

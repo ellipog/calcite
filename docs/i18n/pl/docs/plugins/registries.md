@@ -538,6 +538,8 @@ Przedmiot z ustawionym `max_damage` i wartością `max_stack` równą 1 zaczyna 
 
 Dozownik wyrzuca przedmiot wtyczki niezależnie od tego, jak obsługuje jego `base`, chyba że w `components` przedmiotu określono `dispense_behavior`.
 
+Jeśli przedmiot wskazany w polu `bucket` nie jest zarejestrowany lub został wycofany, gracze i dozowniki nie mogą nabrać płynu ze źródła. Po przywróceniu przedmiotu gracze mogą znowu wylewać płyn z wcześniej napełnionych wiader.
+
 W trybie kreatywnym klient może zapisywać `custom_data`, tak jak w podstawowej grze. Gracz może więc utworzyć stos dowolnego przedmiotu wtyczki, dodając odpowiedni znacznik do stosu przedmiotu bazowego. Serwer przekształca stos w przedmiot wtyczki bez jej własnych komponentów, których nigdy nie wysyła klientowi. Jeśli ustawisz `creative` na fałsz (domyślnie prawda), przedmiotu nie da się utworzyć w ten sposób. Serwer ignoruje próbę umieszczenia go w slocie w trybie kreatywnym. W tym trybie nie można też przenieść ani usunąć stosu takich przedmiotów ani stosu, który zawiera taki przedmiot. Serwer ponownie wysyła klientowi zawartość slotu.
 
 Klucz `"calcite:item"` w `custom_data` jest zastrzeżony dla serwera. Funkcja `registry_register` odrzuca definicję przedmiotu, którego komponenty ustawiają ten klucz, a `item_make` odrzuca same komponenty, które go ustawiają.

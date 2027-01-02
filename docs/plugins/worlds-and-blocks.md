@@ -52,6 +52,7 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` or `WORLD_OPEN_STATE_FAILED`, as of the last tick boundary. A failure's reason is in the server log. A world that isn't ready can't be found by name. | `stale_handle` for a handle that isn't one of these or a world that's gone. |
 | `world_unload(world, save)` | Saves and unloads a world the plugin created. `save` must be true. It fails with `pending` until it's done: call it again on later ticks. | `conflict` while a player is in the world or it's still loading or saving chunks. Nobody is moved, so teleport them out and call it again. `bad_argument` when `save` is false. `denied` for another plugin's world. `io_error` when it couldn't be saved. |
 | `world_snapshot(world)` | Saves and unloads the world, then keeps a copy of it, in place of the last one. | As `world_unload`, and see below. |
+| `world_regenerate(world)` | Replaces the snapshot before regenerating the empty world with the same settings. Poll as for `world_snapshot`. | As for `world_snapshot`. A second rescue journal causes `conflict`. If the reset fails after the save, the new snapshot stays in place. |
 | `world_rollback(world)` | Unloads the world and puts the snapshot back. | The same. |
 | `world_delete(world)` | Unloads the world and deletes it and its snapshot. The template stays. | The same. |
 
@@ -60,12 +61,18 @@ Each call only queues the work, which happens off the tick. Keep the `World` han
 | Key | Holds |
 | --- | --- |
 | `dimension_type` | A dimension type's ID, such as `minecraft:overworld` or [the plugin's own](registries.md#biomes-and-dimension-types). |
-| `generator` | A noise settings ID, such as `minecraft:overworld`. |
+| `generator` | A noise settings ID such as `minecraft:overworld`, or `minecraft:flat`. |
 | `seed` | A long. |
 | `like` | From API 1.11, in place of the three above. The name of a loaded world. The new one is generated as it was, without telling the plugin the seed. |
+| `flat` | Required for `minecraft:flat`. Example `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | Optional fixed biome for noise generation, such as `minecraft:desert`. |
+| `structures` | Optional. Use `0b` to disable structures or `1b` to enable them. |
 | `storage` | Optional. `anvil`, the default, or the name of a plugin's [storage claim](STORAGE.md). |
 | `source` | Optional, with `anvil` only. The name of a template to copy when the world doesn't exist yet. |
+| `snapshot` | Requires API 1.188. Older hosts ignore this field. Copy a snapshot to a fresh Anvil world in the same namespace with matching settings and no provider pins. `snapshot:"vault:arena"` |
 | `seamless` | Optional. The byte 1 lets players go in and out without a loading screen, where both worlds have the same dimension type: their client isn't told that it's another world, and only gets other chunks and entities. It isn't saved with the world, so give it each time. A server that doesn't know it yet ignores it, and players get the loading screen. |
+
+Omit `flat`, `biome` and `structures` with `like`. Otherwise, use the same values each time you open the world.
 
 A world that's saved already opens only with the `dimension_type`, `generator`, `seed` and `storage` it was made with. Players and terrain in a created world work as in any other, and it's gone from the list after a restart until the plugin creates it again, with its saved chunks.
 
@@ -129,6 +136,8 @@ It requests `commands`, `dynamic_worlds`, `persistence` and `world_write`.
 
 To clone a template, set `world-templates` in `calcite.properties` to a directory (absolute or relative to the server universe). Put an offline Anvil world in a named subfolder and pass that name as the optional NBT string `source` to `world_create`. Names use lowercase ASCII letters, digits, `_` and `-`. Calcite stages `region`, `entities`, `poi` and `data` off-tick, then publishes the world at a tick barrier. Existing destinations are reopened, not overwritten. The template's `level.dat` and player files are not copied; the creation settings still determine the dimension and generator.
 
+To restore from a backup, an owner can keep dated copies of a dimension's folder there, such as `daily-2026-12-30`. From API 1.186, `world_template_list` gives their names and dates, and `source_area` in the settings copies only the region files around the area that's wanted, so a large backup opens quickly. Open the copy with `like` and `source`, read the area with [`copy_area`](#protect-log-and-edit-a-world), paste it into the real world as an edit that can be undone, then delete the copy with `world_delete`. A chunk the backup doesn't have is generated, so check that the area was explored by then. Copy a backup in under another name and rename it once it's whole, as a folder that's still being copied is listed too. The date is when files were last added to the `region` folder or removed from it, so a backup updated in place keeps its old date. Opening a world that already exists ignores `source` and `source_area`, so delete an old copy first or open the new one under another name.
+
 ### Snapshots, rollback and deletion
 
 `world_snapshot`, `world_rollback` and `world_delete` fail with `unsupported` for a world in a plugin's storage. The world has to be one the server made, fresh or from a template: a folder that was there before fails with `conflict`. So does an occupied or busy world, or one with another of these operations or an unload waiting.
@@ -176,7 +185,7 @@ These read any loaded world, from a region or the global instance, and need no c
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `world_state(world)` | A `WorldState`: the clock's `time`, the `day` it's in, the `day_length`, the `moon_phase`, the `difficulty` and `WORLD_FLAG_` bits for rain, thunder, PvP, mob spawning and more. | `stale_handle` for a world that isn't loaded, `pending` for one that's still opening and `io_error` for one that couldn't be opened. `bad_handle` for a handle that isn't a world's. `wrong_phase` while the plugin loads. |
-| `world_game_rule(world, rule)` | The rule's value as `/gamerule` shows it: `true`, `false` or a number. `pvp` and `spawn_mobs` are the world's own where a plugin set them. | The same, and `not_found` for a rule the server doesn't have. |
+| `world_game_rule(world, rule)` | The rule's value as `/gamerule` shows it: `true`, `false` or a number. For `pvp`, `spawn_mobs` and `natural_health_regeneration`, it returns this world's override when set. | The same, and `not_found` for a rule the server doesn't have. |
 
 Both already show what the same call changed with the calls below, except the moon, which follows a new time once it's applied. `WORLD_FLAG_TIME_RUNNING` stays set during `/tick freeze`. `calcite.worlds` answers the usual questions from them:
 
@@ -197,6 +206,8 @@ The calls that change them run in the global instance on any loaded world, need 
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | Whether players can hurt each other there. | `stale_handle`. |
+| `world_set_game_rule(world, "natural_health_regeneration", value)` | Override natural health regeneration. An empty value restores inheritance. | `not_found`, `bad_argument` |
+| `world_set_border_effects(world, distance, ticks, buffer, damage)` | Set warning distance and time, safe distance and damage per block. | `bad_argument` |
 | `world_set_spawning(world, enabled)` | Whether mobs spawn there. | `stale_handle`. |
 | `world_set_difficulty(world, difficulty)` | 0 peaceful, 1 easy, 2 normal or 3 hard. | `bad_argument` for another number. |
 | `world_set_time(world, ticks)` | Sets the world's default clock. From then on the world has a time of its own, which `/time` run in it moves too. | `bad_argument` for negative ticks. `unsupported` for a world without a clock. |
@@ -287,7 +298,7 @@ pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
 }
 ```
 
-Keep the positive request number. Tickets share the limit with `terrain_request`. For a new ticket the server checks the terrain up to 101 times. While the world is paused, successive checks can have the same tick number. Asking again uses the time left on the existing ticket. Up to 8 batches per plugin and 256 across the server can await delivery. A world still opening gives `pending`. If it failed to open, the call gives `io_error`. The ticket limit is for the whole server, so one plugin can use it up. Ask for few chunks at a time and try again after `budget_exceeded`. A chunk that is ready stays loaded until the result is delivered and normally for 20 ticks after it. If the plugin reloads first, no result comes, so ask again.
+Keep the positive request number. Tickets share the limit with `terrain_request`. For a new ticket the server checks the terrain up to 101 times. While the world is paused, successive checks can have the same tick number. By default a repeat request uses the remaining time. Pass `renew: true` to `request` or `request_area` to restart `plugin-terrain-ready-ticks` for ready chunks. Loading deadlines stay fixed. Renewal pauses above the ticket limit. Older hosts return `bad_argument` for this option. Up to 8 batches per plugin and 256 across the server can await delivery. A world still opening gives `pending`. If it failed to open, the call gives `io_error`. The ticket limit is for the whole server, so one plugin can use it up. Ask for few chunks at a time and try again after `budget_exceeded`. A chunk that is ready stays loaded until the result is delivered and normally for 20 ticks after it. If the plugin reloads first, no result comes, so ask again.
 
 Without the subscription you get `wrong_phase`. The same applies during load and shutdown and in live, provider, service and suggestion calls. A command that reports failure discards the batch even if the request returned a number.
 
@@ -704,7 +715,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## Protect, log and edit a world
 
-API 1.11 gives region protection, change logging and large edits their own calls. `calcite.world_tools` wraps them in types. Ask for `action_audit` to read changes and `world_write` for the rest. The raw calls are `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_guards_read`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
+API 1.11 gives region protection, change logging and large edits their own calls. `calcite.world_tools` wraps them in types. Ask for `action_audit` to read changes and `world_write` for the rest. The raw calls are `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_guards_read`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_feature_preview`, `world_copy`.
 
 `set_guards` replaces the boxes this plugin guards in a world. The server applies them itself, without calling the plugin, to explosions, fire, fluids, pistons, mobs, growth and the other causes in [`world_guards_set`](api/world.md#world_guards_set). Use `deny_from_outside` to stop water or a piston at the border while leaving those inside alone. Overlapping boxes use the highest priority that mentions the cause. The boxes survive a reload and a fault that disables the plugin, so set them again only when they change. They're saved with the world, so they hold from the first tick after a restart, and those of a plugin that isn't there wait for it. Should the file they're in, `data/calcite/guards.dat` in the dimension's folder, be damaged, they protect nothing until the plugin sets them again. The server's log names the world then, and the file is kept as `guards.dat_old`.
 
@@ -829,6 +840,8 @@ Each world has a log of its own, with its own numbers, and it isn't saved. A new
 `Edit` collects blocks for `queue`, which spreads them over ticks and loads the chunks it needs. Set each block once, as parts of a large edit run side by side. `read_edit` gives the progress and, at the end, the rows that undo it. `queue_rows` applies those, leaving blocks that have changed since. If an edit set some blocks twice and its undo takes more than one page, queue each page once the edit of the one before is done, or some of those blocks stay as they are. An edit doesn't survive a server stop. A block another plugin's box protects counts as a conflict. From API 1.31, `refused` counts those conflicts only with `stream: true` and stays zero otherwise. `set_line` and `fill` take as little room as one block for each row going east, `set_biome` sets biomes, and `add_entity` and `remove_entity` add and take out entities, all of which the undo brings back. A cell with several biomes gets back only the one in its lowest corner. An edit that keeps undo leaves a block in place and counts a failure in `failed` if it can't write the block entity's NBT. Only with `stream: true` does it also skip a block or entity and count a failure if the undo row and its 64-byte page header would exceed 1 MiB. What breaks beside an edit isn't in its undo, such as a torch on a wall it took or the other half of a door. Pass `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` and those stay as they are.
 
 `copy_area` copies a box of any size up to 268,435,456 blocks, near or far, with its block entity data and, if asked, its biomes and entities. Read its rows with `read_edit` once it's done, then `paste` each page moved as far as you like, or go through `rows_in` to turn or filter them first. While an edit or a copy goes on in a world, paintings and item frames there don't fall if their wall is missing, so they can be pasted before it. A plugin's copies, edits and undo rows hold at most 64 MiB in a world, and one that finds no more room stops there with `EDIT_STOPPED`. With `stream: true`, the copy stops before a row that would exceed 1 MiB with its 64-byte page header. Asking a box takes far less than a microsecond however many there are, watching adds a little to each block change, and nothing is recorded in a world no plugin watches.
+
+From API 1.186, `preview_feature` tries a feature such as `minecraft:oak` at a position without changing the world, a data pack's or a plugin's among them. Follow it with `read_edit`, whose rows are the blocks it would set, then place them with `queue_rows`, or with `paste` to move or turn them. They go through other plugins' boxes and can be undone like any edit, and the same seed gives the same rows while the world there stays as it is. `failed` counts the entities the feature would add, which the rows leave out along with block ticks and neighbor updates. A preview that ends with `EDIT_STOPPED` has -1 in `failed` where there's no such feature and -2 where it failed partway. With 0 or more, it ran out of room and its rows aren't all of it. A plugin can have 64 previews waiting in a world.
 
 For each row from `rows_in`, keep it with `edit.row(row)` or skip it. Skip `ROW_ADD_ENTITY` to leave out a copied entity. In a line of at least five blocks, `edit.row(try row.block_span(3, 2))` keeps the fourth and fifth blocks going east before any turn. Use `edit.row(try row.block_span(3, 1, some(stone)))` to replace the fourth. A single block starts at offset 0. The result keeps `expect` and drops the block entity data only if the state changes. To turn a chest and keep its items, put the data back with `data: row.data.copy()`.
 

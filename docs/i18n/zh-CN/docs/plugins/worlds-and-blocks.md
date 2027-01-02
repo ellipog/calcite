@@ -52,6 +52,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`、`WORLD_OPEN_STATE_READY` 或 `WORLD_OPEN_STATE_FAILED`，以上一个游戏刻边界时的状态为准。失败原因记录在服务器日志中。尚未就绪的世界无法按名称查找。 | 句柄不是这类句柄，或世界已不存在时返回 `stale_handle`。 |
 | `world_unload(world, save)` | 保存并卸载插件创建的世界。`save` 必须为 true。完成之前返回 `pending`：请在之后的游戏刻再次调用。 | 世界中有玩家，或仍在加载或保存区块时返回 `conflict`。不会移动任何人，因此请先将玩家传送出去，再重新调用。`save` 为 false 时返回 `bad_argument`。世界属于其他插件时返回 `denied`。无法保存时返回 `io_error`。 |
 | `world_snapshot(world)` | 保存并卸载世界，然后保留它的一份副本，取代上一份。 | 与 `world_unload` 相同，另见下文。 |
+| `world_regenerate(world)` | 先替换快照，再用相同设置重新生成无人的世界。按 `world_snapshot` 的方式轮询。 | 与 `world_snapshot` 相同。如果存在另一份救援日志，则返回 `conflict`。如果保存新快照后重置失败，新快照仍会保留。 |
 | `world_rollback(world)` | 卸载世界并恢复快照。 | 同上。 |
 | `world_delete(world)` | 卸载世界，并删除它及其快照。模板会保留。 | 同上。 |
 
@@ -60,12 +61,18 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | 键 | 内容 |
 | --- | --- |
 | `dimension_type` | 维度类型的 ID，例如 `minecraft:overworld` 或[插件自己的类型](registries.md#biomes-and-dimension-types)。 |
-| `generator` | 噪声设置的 ID，例如 `minecraft:overworld`。 |
+| `generator` | 噪声设置的 ID（例如 `minecraft:overworld`）或 `minecraft:flat`。 |
 | `seed` | 一个 long。 |
 | `like` | 自 API 1.11 起，可代替上面三项。一个已加载世界的名称。新世界会按它的方式生成，但不会把种子告诉插件。 |
+| `flat` | `minecraft:flat` 必填，例如 `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | 噪声生成时可选的固定生物群系，例如 `minecraft:desert`。 |
+| `structures` | 可选。`0b` 禁用结构生成，`1b` 启用结构生成。 |
 | `storage` | 可选。默认的 `anvil`，或某个插件的[存储声明](../../../../../docs/plugins/STORAGE.md)的名称。 |
 | `source` | 可选，仅适用于 `anvil`。世界尚不存在时要复制的模板名称。 |
+| `snapshot` | 需要 API 1.188。旧版主机会忽略此字段。 将没有绑定提供程序的快照复制到同一命名空间中设置相同的新 Anvil 世界。 `snapshot:"vault:arena"` |
 | `seamless` | 可选。设为字节 1 时，只要两个世界的维度类型相同，玩家进出就不会出现加载画面：客户端不会得知这是另一个世界，只会收到不同的区块和实体。它不会随世界保存，因此每次都要给出。尚不支持它的服务器会忽略它，玩家会看到加载画面。 |
+
+使用 `like` 时请省略 `flat`、`biome` 和 `structures`。否则，每次打开世界时请使用相同的值。
 
 已经保存过的世界只能用创建时的 `dimension_type`、`generator`、`seed` 和 `storage` 打开。所创建世界中的玩家和地形与其他世界中的一样。重启后它会从列表中消失，直到插件再次创建它，届时已保存的区块仍在。
 
@@ -129,6 +136,8 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 要克隆模板，请在 `calcite.properties` 中将 `world-templates` 设为绝对目录或相对于服务器存档目录的路径。将离线 Anvil 世界放在子目录中，并将子目录名称作为可选 NBT 字符串 `source` 传给 `world_create`。名称只能含 ASCII 小写字母、数字、`_` 和 `-`。Calcite 在 tick 线程之外复制 `region`、`entities`、`poi` 和 `data`，并在 tick 屏障发布世界。目标已存在时直接重新打开，不会覆盖。不会复制 `level.dat` 或玩家文件；维度和生成器仍由创建设置决定。
 
+要从备份恢复，所有者可以在那里存放带日期的维度文件夹副本，例如 `daily-2026-12-30`。自 API 1.186 起，`world_template_list` 会给出它们的名称和时间，设置中的 `source_area` 只复制所需区域的区域文件，因此很大的备份也能很快打开。用 `like` 和 `source` 打开副本，用 `copy_area` 读取该区域，作为可撤销的编辑粘贴到真实世界，再用 `world_delete` 删除副本。备份中没有的区块会重新生成，因此请先确认该区域当时已被探索。仍在复制中的文件夹也会被列出，所以请先用其他名称复制，完成后再改名。该时间是 `region` 文件夹中最后一次添加或移除文件的时间，因此就地更新的备份仍保留旧时间。如果世界已存在，`source` 和 `source_area` 会被忽略，因此请先删除旧副本，或用其他名称打开新副本。
+
 ### 快照、回滚和删除 {#snapshots-rollback-and-deletion}
 
 对于保存在插件存储中的世界，`world_snapshot`、`world_rollback` 和 `world_delete` 返回 `unsupported`。世界必须由服务器创建，无论是全新创建还是来自模板：之前就已存在的文件夹会返回 `conflict`。世界中有玩家或正忙，或者已有另一个此类操作或卸载在等待时，也返回 `conflict`。
@@ -176,7 +185,7 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `world_state(world)` | 一个 `WorldState`：时钟的 `time`、所处的天数 `day`、一天的长度 `day_length`、月相 `moon_phase`、难度 `difficulty`，以及表示下雨、打雷、PvP、生物生成等的 `WORLD_FLAG_` 位。 | 世界未加载时返回 `stale_handle`，仍在打开时返回 `pending`，未能打开时返回 `io_error`。句柄不是世界的句柄时返回 `bad_handle`。插件加载期间返回 `wrong_phase`。 |
-| `world_game_rule(world, rule)` | 规则的值，与 `/gamerule` 显示的一致：`true`、`false` 或数字。插件为该世界设置过 `pvp` 和 `spawn_mobs` 时，返回该世界自己的值。 | 同上，服务器没有该规则时还会返回 `not_found`。 |
+| `world_game_rule(world, rule)` | 规则的值，与 `/gamerule` 显示的一致：`true`、`false` 或数字。如果插件为该世界设置了 `pvp`、`spawn_mobs` 或 `natural_health_regeneration`，则返回该世界对应的值。 | 同上，服务器没有该规则时还会返回 `not_found`。 |
 
 两者都已反映同一次调用中通过下面的调用所做的更改，但月相要在新时间应用之后才会变化。`WORLD_FLAG_TIME_RUNNING` 在 `/tick freeze` 期间保持不变。`calcite.worlds` 用它们回答常见的问题：
 
@@ -197,6 +206,8 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | 玩家在该世界中能否互相伤害。 | `stale_handle`。 |
+| `world_set_game_rule(world, "natural_health_regeneration", value)` | 覆盖自然回血规则，空字符串恢复继承。 | `not_found`, `bad_argument` |
+| `world_set_border_effects(world, distance, ticks, buffer, damage)` | 设置警告距离、警告时间、安全距离和每格伤害。 | `bad_argument` |
 | `world_set_spawning(world, enabled)` | 生物是否在该世界中生成。 | `stale_handle`。 |
 | `world_set_difficulty(world, difficulty)` | 0 为和平，1 为简单，2 为普通，3 为困难。 | 其他数字返回 `bad_argument`。 |
 | `world_set_time(world, ticks)` | 设置该世界的默认时钟。此后该世界有自己的时间，在其中运行的 `/time` 也会改变它。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |
@@ -287,7 +298,7 @@ pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
 }
 ```
 
-保存返回的正数请求编号。区块票与 `terrain_request` 共用额度。对于新票，服务器最多检查地形 101 次。世界暂停时，连续检查可能具有相同的刻数。再次请求同一区块时，只能使用原有票的剩余时间。等待投递结果的批次每个插件最多 8 个，整个服务器最多 256 个。世界正在打开时返回 `pending`，打开失败时返回 `io_error`。区块票上限由整个服务器共用，一个插件就可能用完。每次请求少量区块，返回 `budget_exceeded` 后稍后再试。已就绪的区块会保持加载，直到结果送达，之后通常再保留 20 个游戏刻。如果插件在此之前重新加载，就不会收到结果，需要重新请求。
+保存返回的正数请求编号。区块票与 `terrain_request` 共用额度。对于新票，服务器最多检查地形 101 次。世界暂停时，连续检查可能具有相同的刻数。默认情况下，重复请求使用原有票的剩余时间。向 `request` 或 `request_area` 传入 `renew: true`，可为已就绪的区块重新计算 `plugin-terrain-ready-ticks`。加载期限不变。票数超过上限时暂停续期。旧版服务器会对此选项返回 `bad_argument`。等待投递结果的批次每个插件最多 8 个，整个服务器最多 256 个。世界正在打开时返回 `pending`，打开失败时返回 `io_error`。区块票上限由整个服务器共用，一个插件就可能用完。每次请求少量区块，返回 `budget_exceeded` 后稍后再试。已就绪的区块会保持加载，直到结果送达，之后通常再保留 20 个游戏刻。如果插件在此之前重新加载，就不会收到结果，需要重新请求。
 
 未订阅、加载或关闭期间，以及在实时调用、提供者调用、服务调用或补全建议调用中请求时，都会返回 `wrong_phase`。如果命令报告失败，即使请求已经返回编号，服务器也会丢弃整批请求。
 
@@ -704,7 +715,7 @@ pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
 
 ## 保护、记录和编辑世界 {#protect-log-and-edit-a-world}
 
-API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调用。`calcite.world_tools` 为它们提供了类型封装。读取更改需申请 `action_audit`，其余需申请 `world_write`。原始调用为 `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_guards_read`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_copy`。
+API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调用。`calcite.world_tools` 为它们提供了类型封装。读取更改需申请 `action_audit`，其余需申请 `world_write`。原始调用为 `world_changes_watch`、`world_changes_read`、`world_guards_set`、`world_guards_read`、`world_edit`、`world_edit_read`、`world_edit_end`、`world_feature_preview`、`world_copy`。
 
 `set_guards` 替换本插件在某个世界中保护的区域框。服务器会自行将它们应用于爆炸、火、流体、活塞、生物、生长以及 [`world_guards_set`](api/world.md#world_guards_set) 中的其他原因，不调用插件。使用 `deny_from_outside` 可在边界处阻止水或活塞，而不影响框内的。区域框重叠时，以涉及该原因且优先级最高的为准。重新加载或插件因错误被停用后，区域框仍然保留，因此只需在变化时重新设置。它们随世界一起保存，因此重启后从第一刻起就生效；插件不在时，其区域框会等它回来。如果保存它们的文件（维度文件夹中的 `data/calcite/guards.dat`）损坏，在插件重新设置之前，它们不起保护作用。此时服务器日志会指出是哪个世界，该文件则保留为 `guards.dat_old`。
 
@@ -829,6 +840,8 @@ fn lay_out(ctx: RegionCtx) ! AbiError {
 `Edit` 收集方块并交给 `queue`，由它分摊到多个刻中，并加载所需区块。大型编辑的各部分并行进行，因此每个方块只设置一次。`read_edit` 返回进度，并在结束后返回撤销所需的行。`queue_rows` 应用这些行，并保留之后又变动的方块。如果一次编辑对某些方块设置了两次，且其撤销超过一页，请在上一页的编辑完成后再将下一页加入队列，否则其中一些方块会保持原样。编辑不会在服务器停止后继续。受其他插件的区域框保护的方块计为冲突。从 API 1.31 起，仅在 `stream: true` 时才将这些冲突计入 `refused`，否则该值保持为零。`set_line` 和 `fill` 中每一行向东的方块只占一个方块的空间，`set_biome` 设置生物群系，`add_entity` 和 `remove_entity` 添加和移除实体；撤销时这些都会恢复。含有多种生物群系的单元只会恢复 X、Y、Z 都最小的角上的那一种。如果编辑保留撤销行，但无法写入方块实体的 NBT，就会保留该方块并计入 `failed`。仅在使用 `stream: true` 时，如果撤销行加上 64 字节的页头超过 1 MiB，编辑也会跳过该方块或实体并计为失败。编辑旁边被连带破坏的东西不包含在撤销中，例如被它移除的墙上的火把，或门的另一半。传入 `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`，它们就会保持原样。
 
 `copy_area` 可复制最多 268,435,456 个方块的框，无论远近，包括方块实体数据，并可按要求包括生物群系和实体。完成后用 `read_edit` 读取各行，再用 `paste` 将每一页移动任意距离后粘贴，或先通过 `rows_in` 旋转或筛选。世界中有编辑或复制正在进行时，其中的画和物品展示框缺少墙面也不会掉落，因此可以先于墙面粘贴。一个插件的复制、编辑和撤销行在一个世界中最多占用 64 MiB，空间用尽的会以 `EDIT_STOPPED` 停在那里。使用 `stream: true` 时，如果某一行加上 64 字节的页头超过 1 MiB，复制会在该行之前停止。无论有多少区域框，查询一次都远不到一微秒；监视会让每次方块更改多花一点时间；没有插件监视的世界不会记录任何内容。
+
+自 API 1.186 起，`preview_feature` 可在指定位置试放一个地物（例如 `minecraft:oak`）而不改变世界，数据包和插件的地物也可以。随后用 `read_edit` 读取，其中的行就是它会放置的方块，再用 `queue_rows` 放置，或用 `paste` 移动或旋转后放置。它们与其他编辑一样遵守其他插件的保护框，也可以撤销；只要该处世界未变，相同的种子就会得到相同的行。`failed` 是该地物会添加的实体数量，这些实体不在行中，方块刻和相邻方块更新也不在其中。如果预览以 `EDIT_STOPPED` 结束，`failed` 为 -1 表示没有这个地物，-2 表示它中途失败。为 0 或更大则是空间不足，行并不完整。每个插件在一个世界中最多可有 64 个预览在等待。
 
 对于 `rows_in` 返回的每一行，可以用 `edit.row(row)` 保留，也可以跳过。跳过 `ROW_ADD_ENTITY` 就不会放置所复制的实体。如果一行至少有五个方块，`edit.row(try row.block_span(3, 2))` 会在旋转前从西向东保留第四和第五个方块。用 `edit.row(try row.block_span(3, 1, some(stone)))` 替换第四个方块。单个方块的偏移量为 0。结果会保留 `expect`，只有状态改变时才会丢弃方块实体数据。要转动箱子并保留其中的物品，请用 `data: row.data.copy()` 放回数据。
 

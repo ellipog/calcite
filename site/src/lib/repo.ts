@@ -423,10 +423,10 @@ export function uptime(): Uptime {
 export function compatibilityIndex(locale: Locale) {
 	const running = getServerDict(locale).docPage.groups.running;
 	const pages = docs(locale).filter((doc) => doc.group === running);
-	const status = section(guideIndex(locale).body, '#what-works-today');
+	const status = section(guideIndex(locale).body, '#vanilla-parity');
 	const guides = parse(status).flatMap((block) => block.t === 'list' ? block.items.flatMap((item) =>
 		item.flatMap((part) => part.t === 'p' ? [{
-			title: plain(part.c).replace(/[;；]$/, ''), page: getServerDict(locale).home.whatWorksToday, path: '/docs#what-works-today',
+			title: plain(part.c).replace(/[;；]$/, ''), page: getServerDict(locale).home.whatWorksToday, path: '/docs#vanilla-parity',
 		}] : [])) : []);
 	for (const doc of pages) {
 		const blocks = parse(doc.body);

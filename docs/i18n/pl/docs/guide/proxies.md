@@ -34,6 +34,7 @@ To samo dotyczy stron internetowych wtyczek. Ustaw `plugin-web-url` na adres dos
 - Calcite przypisuje graczowi adres, UUID, nazwę i skórkę przekazane przez proxy. Ten sam adres trafia do dziennika serwera.
 - Proxy już sprawdziło konto, więc Calcite pomija ustawienie `online-mode` i nie zapisuje w dzienniku związanego z nim ostrzeżenia.
 - Calcite pomija ustawienia `login-throttle` i `pending-connections-per-address`, bo wszyscy gracze łączą się z adresu proxy.
+- Velocity rozłącza gracza, który nie odzywa się przez 30 sekund, bez względu na `resource-pack-load-seconds`. Jeśli gracze z wersją 1.12.2 i starszymi są wyrzucani podczas wczytywania paczki zasobów, zwiększ też `read-timeout` w `velocity.toml`.
 
 Gracz, który spróbuje połączyć się z serwerem bezpośrednio, z pominięciem proxy, zobaczy komunikat „Do tego serwera możesz dołączyć tylko przez jego serwer proxy Velocity”. Po angielsku brzmi on `This server only lets players in through its Velocity proxy`. Jeśli dane podpisano innym kluczem lub nie da się ich odczytać, Calcite odrzuca połączenie i zapisuje przyczynę w dzienniku.
 

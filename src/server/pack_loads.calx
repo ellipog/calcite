@@ -1,0 +1,287 @@
+/// How long a client that loads a resource pack may answer nothing (D3047).
+///
+/// A game up to 1.12.2 stands still while it loads one: it reads nothing, and answers no keep-alive.
+/// Only a plugin lets such a game in. Every other goes on answering, so none of this is kept for it.
+///
+/// Of a pack the server offers, the client's own words start its time: that it takes it, as a game
+/// with another pack then loads everything without that one, and that it has it. An older game says
+/// it has loaded a pack once it's fetched, and stands still from then on. Each word counts once for
+/// each offer, and none once the client is done with that pack, so no client holds its place by
+/// saying them again.
+///
+/// Of any other pack only the plugin that translates for the client knows, `connection_loads_pack`.
+module server.pack_loads
+
+import java.uuid.{Uuid}
+import protocol.common.{ResourcePackAction}
+import protocol.wire.{DecodeError, Reader, Writer}
+
+/// How long a keep-alive that was sent before a client's time ended may still take, as long as any.
+const ANSWER_NS: u64 = 15000000000
+
+/// The most packs a client's words count for at once. The oldest goes first.
+const MOST: usize = 16
+
+/// A pack the server offered a client.
+pub struct OfferedPack {
+    pub id: Uuid
+    /// The words the client has said of it: that it takes it, and that it has fetched it.
+    pub taken: bool = false
+    pub fetched: bool = false
+    /// Whether nothing it says of this one counts any more.
+    pub done: bool = false
+    /// Till when it may answer nothing as it loads this one, or 0.
+    pub until: u64 = 0
+}
+
+/// What the server knows of the packs one client loads. Times are the network's, in nanoseconds.
+pub struct PackLoads {
+    pub offered: List<OfferedPack> = List<OfferedPack>()
+    /// Till when the client may answer nothing as the plugin that translates for it said so, and how
+    /// much had been read from the client by then.
+    pub told: u64 = 0
+    pub told_at: u64? = none
+    // Till when a keep-alive may be answered that was sent before the time was over.
+    late: u64 = 0
+}
+
+impl PackLoads {
+    /// Till when the client may answer nothing.
+    pub fn until(self) -> u64 {
+        var last = self.told.max(self.late)
+        for p in self.offered { last = last.max(p.until) }
+        return last
+    }
+
+    /// The client is offered the pack `id`. If it still loads the one it was offered with that ID
+    /// before, it goes on with that first.
+    pub fn offer(mut self, id: Uuid) {
+        var until: u64 = 0
+        for p in self.offered {
+            if p.id == id { until = p.until }
+        }
+        self.offered.retain(|p| p.id != id)
+        if self.offered.len() >= MOST { _ = self.offered.remove(0usize) }
+        self.offered.push(OfferedPack { id: id, until: until })
+    }
+
+    /// The pack `id` is taken away, or every one. A client that's loading it goes on with that.
+    pub fn withdraw(mut self, id: Uuid?) {
+        for p in mut self.offered {
+            if id == none or id == some(p.id) { p.done = true }
+        }
+    }
+
+    /// The client says `action` of the pack `id` at `now`, and may answer nothing till `until` where it
+    /// loads it. `waits` is whether a keep-alive is yet to be answered.
+    pub fn says(mut self, id: Uuid, action: ResourcePackAction, now: u64, until: u64, waits: bool) {
+        self.offered.retain(|p| not p.done or p.until > now)
+        for p in mut self.offered {
+            if p.id != id or p.done { continue }
+            match action {
+                ResourcePackAction.Accepted => {
+                    if not p.taken { p.until = until }
+                    p.taken = true
+                },
+                ResourcePackAction.Downloaded => {
+                    if not p.fetched { p.until = until }
+                    p.fetched = true
+                },
+                ResourcePackAction.SuccessfullyLoaded => {
+                    p.until = until
+                    p.done = true
+                },
+                _ => {
+                    if waits and p.until > now { self.late = now + ANSWER_NS }
+                    p.until = 0
+                    p.done = true
+                },
+            }
+            return
+        }
+    }
+
+    /// The plugin that translates for the client says at `now` that it begins to load a pack, or with
+    /// `loads` off that it answers again. `heard` is how much was ever read from the client: a second
+    /// word with nothing read since the first doesn't count, or a client that's gone would stay.
+    pub fn translator_says(mut self, loads: bool, heard: u64, now: u64, until: u64, waits: bool) {
+        if loads {
+            if self.told_at == some(heard) { return }
+            self.told_at = some(heard)
+            self.told = until
+            return
+        }
+        // It stands still for all of them or for none.
+        if waits and self.until() > now { self.late = now + ANSWER_NS }
+        self.told = 0
+        for p in mut self.offered { p.until = 0 }
+    }
+
+    /// Whether there's nothing in it that a hot restart has to hand over.
+    pub fn is_plain(self) -> bool {
+        return self.offered.is_empty() and self.told == 0
+    }
+
+    /// What a hot restart hands over at `now`. Each time is what's left of it, as the next process has
+    /// a clock of its own.
+    pub fn handed(self, now: u64) -> PackLoads {
+        var packs = PackLoads { told: self.told - self.told.min(now) }
+        for p in self.offered {
+            let left = p.until - p.until.min(now)
+            if not p.done or left > 0 { packs.offered.push(OfferedPack { id: p.id, taken: p.taken, fetched: p.fetched, done: p.done, until: left }) }
+        }
+        return packs
+    }
+
+    /// Resume each remaining time from `now`, for `most` at the longest. The
+    /// next process has read nothing from the client yet.
+    pub fn take_up(mut self, now: u64, most: u64) {
+        for p in mut self.offered {
+            if p.until > 0 { p.until = now + p.until.min(most) }
+        }
+        if self.told > 0 {
+            self.told = now + self.told.min(most)
+            self.told_at = some(0)
+        }
+    }
+
+    pub fn write(self, w: mut Writer) {
+        w.count(self.offered.len())
+        for p in self.offered {
+            w.uuid(p.id)
+            w.bool(p.taken)
+            w.bool(p.fetched)
+            w.bool(p.done)
+            w.i64(i64.wrap(p.until))
+        }
+        w.i64(i64.wrap(self.told))
+    }
+
+    pub fn read(r: mut Reader) -> PackLoads ! DecodeError {
+        var packs = PackLoads()
+        let n = try r.count(MOST)
+        for _ in 0..n {
+            packs.offered.push(OfferedPack { id: try r.uuid(), taken: try r.bool(), fetched: try r.bool(), done: try r.bool(), until: u64.wrap(try r.i64()) })
+        }
+        packs.told = u64.wrap(try r.i64())
+        return packs
+    }
+}
+
+@test
+fn each_word_of_an_offered_pack_counts_once() {
+    let (id, other) = (Uuid.new(1, 2), Uuid.new(3, 4))
+    var packs = PackLoads()
+    // Nobody offered it.
+    packs.says(id, ResourcePackAction.Accepted, 0, 100, false)
+    assert(packs.until() == 0)
+    packs.offer(id)
+    packs.says(other, ResourcePackAction.Accepted, 0, 100, false)
+    assert(packs.until() == 0)
+    // What it says, till when it may be silent after that, and what's asked for each time.
+    for (action, asks, want) in [(ResourcePackAction.Accepted, 100u64, 100u64), (ResourcePackAction.Accepted, 200, 100), (ResourcePackAction.Downloaded, 300, 300), (ResourcePackAction.Downloaded, 400, 300), (ResourcePackAction.SuccessfullyLoaded, 500, 500), (ResourcePackAction.SuccessfullyLoaded, 600, 500), (ResourcePackAction.Accepted, 700, 500), (ResourcePackAction.Declined, 800, 500)] {
+        packs.says(id, action, 0, asks, false)
+        assert(packs.until() == want, "{action} till {asks}: {packs.until()}")
+    }
+    // Offered once more it starts over, once it's done with the first.
+    packs.offer(id)
+    assert(packs.until() == 500 and packs.offered.len() == 1)
+    packs.says(id, ResourcePackAction.Accepted, 10, 900, false)
+    assert(packs.until() == 900)
+}
+
+@test
+fn a_hot_restart_hands_over_the_words_and_what_is_left_of_each_time() {
+    let (loading, asked, over) = (Uuid.new(1, 2), Uuid.new(3, 4), Uuid.new(5, 6))
+    var packs = PackLoads()
+    assert(packs.handed(0).is_plain())
+    packs.offer(over)
+    packs.says(over, ResourcePackAction.Declined, 0, 0, false)
+    assert(packs.handed(0).is_plain())
+    packs.offer(loading)
+    packs.offer(asked)
+    packs.says(loading, ResourcePackAction.Accepted, 1000, 1100, false)
+    packs.translator_says(true, 77, 1000, 1050, false)
+    let handed = packs.handed(1040)
+    assert(not handed.is_plain())
+    var w = Writer.new()
+    handed.write(mut w)
+    var r = Reader.new(w.into_bytes())
+    let back = PackLoads.read(mut r)!
+    assert(r.left() == 0)
+    // Of the 60 and the 10 that were left, with the clock of the next process.
+    var next = back.copy()
+    next.take_up(5, 120)
+    assert(next.until() == 65 and next.told == 15 and next.offered.len() == 2)
+    // The word it has said doesn't count again, and the ones it hasn't do.
+    next.says(loading, ResourcePackAction.Accepted, 6, 126, false)
+    assert(next.until() == 65)
+    next.says(asked, ResourcePackAction.Accepted, 6, 126, false)
+    assert(next.until() == 126)
+    // Nothing was read from the client since its translator said so.
+    next.translator_says(true, 0, 7, 127, false)
+    assert(next.told == 15)
+    // At most what the setting is now.
+    for most in [20u64, 0u64] {
+        var capped = back.copy()
+        capped.take_up(5, most)
+        assert(capped.until() == 5 + most)
+        assert(capped.offered[0].until == 5 + most and capped.offered[1].until == 0)
+        assert(capped.told == 5 + most.min(10) and capped.told_at == some(0))
+    }
+}
+
+@test
+fn the_end_of_one_pack_leaves_the_time_of_another() {
+    let (servers, plugins) = (Uuid.new(1, 2), Uuid.new(3, 4))
+    var packs = PackLoads()
+    packs.offer(servers)
+    packs.offer(plugins)
+    packs.says(servers, ResourcePackAction.Accepted, 0, 100, false)
+    packs.says(plugins, ResourcePackAction.Accepted, 5, 105, false)
+    packs.translator_says(true, 7, 6, 90, false)
+    packs.says(servers, ResourcePackAction.Declined, 10, 110, false)
+    assert(packs.until() == 105)
+    packs.says(plugins, ResourcePackAction.FailedDownload, 10, 110, false)
+    assert(packs.until() == 90)
+    // Taken away while it loads, and what it says of it after that.
+    packs.offer(servers)
+    packs.says(servers, ResourcePackAction.Accepted, 20, 120, false)
+    packs.withdraw(some(servers))
+    packs.says(servers, ResourcePackAction.SuccessfullyLoaded, 30, 130, false)
+    assert(packs.until() == 120)
+    // The client answers again, so it loads none of them.
+    packs.translator_says(false, 9, 40, 0, false)
+    assert(packs.until() == 0)
+}
+
+@test
+fn a_keep_alive_still_to_be_answered_has_its_15_seconds_as_the_time_ends() {
+    let id = Uuid.new(1, 2)
+    for (waits, last) in [(true, 50 + ANSWER_NS), (false, 0u64)] {
+        var packs = PackLoads()
+        packs.offer(id)
+        packs.says(id, ResourcePackAction.Accepted, 0, 100, waits)
+        packs.says(id, ResourcePackAction.FailedReload, 50, 150, waits)
+        assert(packs.until() == last, "waits {waits}: {packs.until()}")
+        var told = PackLoads()
+        told.translator_says(true, 1, 0, 100, waits)
+        told.translator_says(false, 2, 50, 150, waits)
+        assert(told.until() == last, "told, waits {waits}: {told.until()}")
+        // Not once the time is over already.
+        var over = PackLoads()
+        over.translator_says(true, 1, 0, 40, waits)
+        over.translator_says(false, 2, 50, 150, waits)
+        assert(over.until() <= 40)
+    }
+}
+
+@test
+fn a_translator_gives_no_more_time_to_a_client_nothing_was_read_from() {
+    var packs = PackLoads()
+    // On or off, how much was read from the client, and till when it may be silent then.
+    for (loads, heard, asks, want) in [(true, 10u64, 100u64, 100u64), (true, 10, 200, 100), (false, 10, 250, 0), (true, 10, 300, 0), (true, 11, 400, 400)] {
+        packs.translator_says(loads, heard, 0, asks, false)
+        assert(packs.until() == want, "{loads} at {heard}: {packs.until()}")
+    }
+}

@@ -2,10 +2,10 @@ import type { ServerDict } from './server-en';
 
 export const SERVER_ZH: ServerDict = {
 	site: {
-		title: 'Calcite：玩法与原版一致、支持插件的 Minecraft Java 版服务端',
-		description: '适用于 Windows、Linux 和 macOS 的 Minecraft Java 版服务端。玩法与原版一致，并支持插件。在 Linux 和 macOS 上，即使服务端崩溃，玩家也不会断开连接。',
+		title: 'Calcite：完整原版一致性、支持插件的 Minecraft Java 版服务端',
+		description: '具备完整原版一致性、插件支持与高速世界生成的 Minecraft Java 版服务端。在 Linux 和 macOS 上，即使服务端崩溃，玩家也不会断开连接。',
 		phrase: '尽管让它崩溃。',
-		lead: '用 Calx 从零编写的 Minecraft Java 版服务端。',
+		lead: '具备完整原版一致性的 Minecraft Java 版服务端，用 Calx 从零编写。',
 		suffix: ' · calcite Minecraft 服务端',
 		notMojang: '非官方 Minecraft 产品。未经 Mojang 或 Microsoft 批准或与其关联。',
 		skipToPage: '跳至正文',
@@ -95,9 +95,9 @@ export const SERVER_ZH: ServerDict = {
 		srSubtitle: '，使用 Calx 编写的 Minecraft: Java 版服务端',
 		download: '下载',
 		benchmarks: '基准测试',
-		preRelease: '查看兼容性详情',
-		whatWorksToday: '目前支持的功能',
-		differences: { text: '这些差异都不会改变红石、战斗或生物 AI。', link: '会影响游戏内容的差异' },
+		preRelease: '完整原版一致性概览',
+		whatWorksToday: '原版一致性',
+		differences: { text: '完整支持原版生存、世界生成、红石、生物 AI、命令和数据包。刻意保留的差异均不会改变红石、战斗或生物 AI。', link: '会影响游戏内容的差异' },
 		setup: '配置服务器',
 		start: '安装指南',
 		warning: '打开世界前请先备份。',
@@ -150,7 +150,8 @@ export const SERVER_ZH: ServerDict = {
 			},
 		},
 		parity: {
-			lead: '我们使用相同的种子逐阶段与原版对比。选择一个阶段，查看该阶段的完整地形剖面。',
+			summary: '对照测试平台会在 Mojang 官方服务端与 Calcite 上运行相同的种子、探针和 {sessions} 场游戏会话，逐位对比地形、光照、网络数据包、红石、生物和命令。凡在刻意保留的差异清单之外出现任何不同，均视为缺陷。',
+			lead: '我们使用相同的种子逐一对比每个世界生成阶段与原版的差异。选择一个阶段，查看该阶段的完整地形剖面。',
 			title: '原版一致性',
 			moreLink: '查看刻意保留的差异（{diffs} 处）',
 			steps: ['结构起始', '生物群系', '噪声', '地表', '雕刻器', '地物', '光照'],
@@ -314,7 +315,7 @@ export const SERVER_ZH: ServerDict = {
 	download: {
 		title: '下载',
 		devBefore: '打开已有世界前请先备份。',
-		devLink: '目前支持的功能',
+		devLink: '原版一致性',
 		licenseTitle: '许可证',
 		licenseLead: 'Calcite 基于 MIT 许可证开源，任何人（包括商业服与托管服务商）都可以自由运行或提供服务。每个压缩包内均附带 LICENSE 与 NOTICE 文件。',
 		gettingStarted: '快速开始',

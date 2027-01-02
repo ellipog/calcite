@@ -157,6 +157,7 @@ En spelare återuppstår.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Världen spelaren återuppstår i. |
 | `at` | `vec3` | ja | Var spelaren återuppstår. |
+| `reason` | `str` | nej | Ursprunglig orsak (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 
@@ -2073,3 +2074,154 @@ En spelares klient skickade en anpassad klickåtgärd, från en `custom`-klickh�
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `action` | `str` | nej | Åtgärdens ID, till exempel `shop:buy`. |
 | `payload` | `nbt` | nej | Det som följde med. Det kan vara vilken NBT-tagg som helst, inte bara en compound. Valfritt. |
+
+## player_trade
+
+En spelare ska just göra en byteshandel med en bybo eller en kringresande handlare. Händelsen utlöses en gång per byte, innan något har betalats, och bara om bytet skulle gå igenom. Shift-klick och Ctrl+Q gör ett byte i taget. Om du avbryter ett stoppas klicket, och bytena före det står kvar. Inga fält kan ändras. Bytet faller också bort om en hanterare ändrar handlarens erbjudanden eller spelarens inventarium, markör, valda snabbfältsplats, meny, värld, spelläge eller position. Att döda spelaren eller ta bort handlaren sker först när hela klicket är klart, så avbryt också.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 130 | 1.182 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Bybon eller den kringresande handlaren. |
+| `offer` | `i32` | nej | Erbjudandets plats i handlarens lista, från noll. |
+| `cost` | `item` | nej | Vad bytet tar av det första föremålet det kräver, med eventuell rabatt. |
+| `second_cost` | `item` | nej | Vad det tar av det andra föremålet, om det kräver ett. Valfritt. |
+| `result` | `item` | nej | Vad bytet ger. |
+| `batch` | `i32` | nej | Bytets nummer i det här klicket, från ett. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
+| `button` | `i32` | nej | Musknappen eller tangenten för snabbfältet. |
+
+## player_station_take
+
+En spelare ska just ta resultatet från en stenskärare, en vävstol eller ett kartritningsbord. Händelsen utlöses en gång per uttag, innan något har förbrukats, och bara om uttaget skulle gå igenom. Shift-klick, Ctrl+Q och dubbelklick tar ett resultat i taget. Om du avbryter ett uttag stoppas klicket, och uttagen före det står kvar. Inga fält kan ändras. Uttaget faller också bort om en hanterare ändrar det som är valt i menyn eller spelarens inventarium, markör, valda snabbfältsplats, meny, värld, spelläge eller position. Att döda spelaren eller ta bort blocket sker först när hela klicket är klart, så avbryt också. Menyer från `inventory_open_virtual` utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 131 | 1.182 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `pos` | `block_pos` | nej | Blocket i spelarens värld. Utelämnas för en meny som öppnades utan ett block. Valfritt. |
+| `station` | [`enum:Station`](types.md#station) | nej | Vilket block det är. Senare versioner kan lägga till fler. |
+| `recipe` | `str` | nej | Receptets id, bara för en stenskärare. Valfritt. |
+| `inputs` | `nbt` | nej | Hela indatastackarna före det här uttaget, med platsen som nyckel. En stenskärare har bara `0`. En vävstol har baneret i `0`, färgämnet i `1` och ett eventuellt mönster i `2`. Ett kartritningsbord har kartan i `0` och det som läggs till i `1`. Tomma platser utelämnas. |
+| `result` | `item` | nej | Resultatet som menyn visar det. En karta som förstoras eller låses får sitt nya id efter händelsen. |
+| `batch` | `i32` | nej | Uttagets nummer i det här klicket, från ett. |
+| `action` | [`enum:ClickAction`](types.md#clickaction) | nej | Vad klicket gör. |
+| `button` | `i32` | nej | Musknappen eller tangenten för snabbfältet. |
+
+## entity_tame
+
+En varelse ska just få en spelare som ägare, för att spelaren matade den eller för att hästen de rider ger med sig. Händelsen utlöses innan något av det sker, och aldrig för ett försök som misslyckas. Om du avbryter blir det ett misslyckat försök: maten är förbrukad, och en häst som rids kastar av spelaren. Inga fält kan ändras. Vid matning händer ingenting och maten finns kvar om en hanterare tar bort eller flyttar varelsen, ändrar dess utrustning, eller ändrar spelarens föremål i handen, valda plats i snabbfältet, meny, värld, spelläge eller position. För en häst som rids räknas det som att avbryta om en hanterare flyttar spelaren eller hästen, tar bort hästen eller ändrar dess utrustning. Den utlöses inte när en räv eller ozelot börjar lita på en spelare, för ungar som föds tama, eller för kommandon och det plugins gör.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 132 | 1.184 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Varelsen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som skulle bli ägaren. |
+
+## entity_breed
+
+Två varelser ska just få ungar. Händelsen utlöses innan ungen finns och innan någon av föräldrarna ändras, även för bybor som har hittat en ledig säng och för sköldpaddor, grodor och snifflare, som lägger ägg. Om du avbryter blir det ingen unge, inget ägg, ingen erfarenhet och inget framsteg. Djur är då inte längre kära och kan matas igen direkt. Bybor beter sig som om de inte hittade någon säng, och maten de åt kommer inte tillbaka. Det räknas som att avbryta om en hanterare tar bort eller flyttar en förälder eller ändrar dess utrustning. Inga fält kan ändras. Sedan följer `entity_spawn` med orsaken `breeding` för ungen. Avbryts bara den blir föräldrarna som om de hade fått ungen. Den utlöses inte för ett spawnägg som används på en varelse, för ägg som kläcks eller när en allay eller shulker blir två.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 133 | 1.184 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Föräldern som är i tur. |
+| `partner` | [`handle:entity`](README.md#handles) | nej | Den andra föräldern. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som matade `entity`, annars den som matade `partner`. Saknas om ingen av dem är online, och för bybor. Valfritt. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nej | Entitetstypen för ungen, eller för det som kommer ur äggen. |
+| `egg` | `bool` | nej | Om de lägger ägg i stället. |
+
+## entity_shear
+
+En sax ska just ta något från en varelse: ull, svampar, en pumpa, en koppargolems blomma, blocket i en svavelkub, eller en sadel, matta, sele eller vargrustning. Händelsen utlöses för både spelare och utskjutare, innan något faller och innan saxen slits. Om du avbryter förblir varelsen och saxen som de var, och en utskjutare klickar som när den misslyckas. Inga fält kan ändras. Samma sak händer om en hanterare tar bort eller flyttar varelsen, ändrar dess utrustning, eller ändrar spelarens föremål i handen, valda plats i snabbfältet, meny, värld, spelläge eller position. För en svampko följer `entity_convert` innan något faller. Den utlöses inte för ett koppel som klipps av, för bikupor eller för det plugins gör.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 134 | 1.184 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Varelsen. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren med saxen. Valfritt. |
+| `pos` | `block_pos` | nej | Utskjutaren, i varelsens värld. Valfritt. |
+| `tool` | `item` | nej | Saxen. |
+| `equipment` | `item` | nej | Det varelsen bär eller håller som skulle falla av. Saknas för ull, svampar och en pumpa. Valfritt. |
+
+## entity_convert
+
+En varelse ska just bli en annan sort. Inget av den nya finns ännu. Om du avbryter förblir den som den är, och en väntan som gått ut börjar om helt, så om en zombie i vatten frågas det inte igen förrän efter den. En bybozombie måste botas på nytt, och ett grodyngel börjar växa från början. En bybo som dödas av en zombie dör som av vilket annat slag som helst, blixten skadar en gris eller bybo som den skadar andra, och en svampko klipps inte. Det räknas som att avbryta om en hanterare tar bort eller flyttar varelsen eller ändrar dess utrustning. Annat som en hanterare gör med varelsen, som skada eller en effekt, kan komma efter förvandlingen och gå förlorat, så avbryt också om det måste räknas. Inga fält kan ändras. Sedan följer `entity_spawn` med orsaken `conversion` för den nya. Den utlöses inte för slem som delar sig, för en koppargolem som blir en staty, för varelser i en chunk som laddas eller för det plugins gör.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 135 | 1.184 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Varelsen som den är nu. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | nej | Entitetstypen den blir. |
+| `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nej | Orsaken. Senare versioner kan lägga till fler. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som klipper en svampko. Saknas annars. Valfritt. |
+
+## block_form
+
+Ett block ska just bildas av sig självt: kullersten, obsidian, basalt eller sten där lava möter något, skör is eller is av vatten, ett lager snö, eller betong av betongpulver. Händelsen utlöses innan blocket ändras, och inte för en ändring som ett skyddat område nekar. Att avbryta lämnar blocket som det är, och servern kan fråga igen nästa gång blocket uppdateras. Det som en spelare, en mob, ett kommando eller ett plugin placerar utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `state` | `u32` | nej | Id vid körning för blocktillståndet det har nu. |
+| `result` | `u32` | ja | Id vid körning för blocktillståndet det får. Det kan ändras till vilket block som helst utom en vätska och, när `state` är ett betongpulver, ett betongpulver. |
+
+## player_initial_spawn
+
+Innan servern laddar området där spelaren ska börja. Välj värld och position tillsammans. Servern kontrollerar inte underlaget. Avbrott kopplar från spelaren. Gäller inte vid varm omstart eller återfödelse.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren är ännu inte online. Endast för behörighetskontroller. |
+| `uuid` | `str` | nej | UUID med gemener och bindestreck. |
+| `name` | `str` | nej | Profilnamn. |
+| `first_join` | `bool` | nej | Inga sparade spelardata eller tidigare besök. |
+| `world` | [`handle:world`](README.md#handles) | ja | Inläst målvärld. |
+| `at` | `vec3` | ja | Målposition. |
+| `reason` | `text` | ja | Meddelande vid avbrott. |
+
+## player_admission
+
+Efter konfigurationen, precis före anslutning. Målet är bestämt. Avbryt för att neka tillträde.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren är ännu inte online. Endast för behörighetskontroller. |
+| `uuid` | `str` | nej | UUID med gemener och bindestreck. |
+| `name` | `str` | nej | Profilnamn. |
+| `first_join` | `bool` | nej | Inga sparade spelardata eller tidigare besök. |
+| `world` | [`handle:world`](README.md#handles) | nej | Inläst målvärld. |
+| `at` | `vec3` | nej | Målposition. |
+| `reason` | `text` | ja | Meddelande vid avbrott. |

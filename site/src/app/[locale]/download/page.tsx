@@ -45,7 +45,7 @@ export default async function Download({ params }: { params: Promise<{ locale: s
 				<header className="flex flex-wrap items-end justify-between gap-5 pt-10 pb-8 lg:pt-16">
 					<h1 className="font-display text-[clamp(40px,7vw,112px)] leading-none font-extrabold tracking-display">{dl.title}</h1>
 					<p className="max-w-[46ch] text-sm leading-normal">
-						{dl.devBefore} <Link href={lp('/docs#what-works-today')} className="link">{dl.devLink}</Link>
+						{dl.devBefore} <Link href={lp('/docs#vanilla-parity')} className="link">{dl.devLink}</Link>
 					</p>
 				</header>
 				<DownloadSections lines={lines} releases={releases} defaults={DATA.calciteProperties} setupTitle={sd.home.setup} />

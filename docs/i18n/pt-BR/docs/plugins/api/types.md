@@ -585,6 +585,16 @@ Por que o modo de jogo de um jogador vai mudar.
 | `forced` | 3 | O servidor coloca todos no modo de jogo padrão. |
 | `death` | 4 | O renascimento como espectador em um mundo hardcore. |
 
+### Station
+
+Um bloco do qual o jogador retira o resultado em `player_station_take`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `stonecutter` | 0 | Um cortador de pedras. |
+| `loom` | 1 | Um tear. |
+| `cartography_table` | 2 | Uma bancada de cartografia. |
+
 ### Adoption
 
 Como o jogador foi transferido durante uma reinicialização a quente.
@@ -1333,6 +1343,21 @@ Como um estado de bloco ficaria em uma posição, nos bits de `block_check`. Tes
 | --- | --- | --- |
 | `survives` | 1 | Ele pode ficar ali, como uma tocha em cima de pedra. Haver outra coisa no lugar não conta. |
 | `suffocates` | 2 | Quem estiver com a cabeça dentro sufoca. Uma caixa de shulker precisa estar fechada. |
+
+### ConversionCause
+
+Por que uma criatura vira outra em `entity_convert`. Versões futuras podem acrescentar mais.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `drowning` | 0 | Um zumbi, zumbi-múmia ou `frostbite` ficou tempo demais debaixo d'água. |
+| `freezing` | 1 | Um esqueleto, zumbi, zumbi-múmia ou afogado ficou tempo demais na neve fofa. |
+| `curing` | 2 | A cura de um aldeão zumbi terminou. |
+| `infection` | 3 | Um zumbi matou um aldeão. |
+| `lightning` | 4 | Um raio atingiu um porco ou um aldeão. |
+| `zombification` | 5 | Um piglin, piglin bárbaro ou hoglin ficou tempo demais fora do Nether. |
+| `growth` | 6 | Um girino cresceu. |
+| `shearing` | 7 | Uma coguvaca foi tosquiada. |
 
 ## Layouts {#layouts}
 

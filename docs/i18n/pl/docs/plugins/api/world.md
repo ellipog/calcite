@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `name` | `str` | Identyfikator nowego wymiaru w przestrzeni nazw wtyczki. |
-| `settings` | `bytes` | Złożony tag NBT zawierający ciąg znaków `dimension_type`, ciąg znaków `generator` (identyfikator ustawień szumu z podstawowej wersji gry), liczbę typu long `seed`, opcjonalny ciąg znaków `storage` (domyślnie `anvil` lub nazwa podana przez wtyczkę w `storage_claim`) oraz opcjonalny ciąg znaków `source` (nazwa szablonu Anvil, używana tylko z `anvil` i tylko wtedy, gdy świat docelowy jeszcze nie istnieje). Od wersji API 1.11 można w ciągu znaków `like` podać nazwę wczytanego świata zamiast `dimension_type`, `generator` i `seed`. Nowy świat jest wtedy generowany tak samo jak wskazany świat, bez ujawniania wtyczce jego ziarna. |
+| `settings` | `bytes` | Złożony tag NBT zawierający ciąg znaków `dimension_type`, ciąg znaków `generator` (identyfikator ustawień szumu z podstawowej wersji gry lub `minecraft:flat`), liczbę typu long `seed`, opcjonalny ciąg znaków `storage` (domyślnie `anvil` lub nazwa podana przez wtyczkę w `storage_claim`) oraz opcjonalny ciąg znaków `source` (nazwa szablonu Anvil, używana tylko z `anvil` i tylko wtedy, gdy świat docelowy jeszcze nie istnieje). Od wersji API 1.11 można w ciągu znaków `like` podać nazwę wczytanego świata zamiast `dimension_type`, `generator` i `seed`. Nowy świat jest wtedy generowany tak samo jak wskazany świat, bez ujawniania wtyczce jego ziarna. Od wersji 1.186 API `source_area`, tablica liczb całkowitych z najmniejszymi x i z oraz największymi x i z w blokach, kopiuje tylko te pliki regionów szablonu, które zawierają blok z tego obszaru. Reszta zostaje wygenerowana, a chunki szablonu ładowane na stałe nie są kopiowane. Podobnie jak `source` jest ignorowane, gdy świat już istnieje. Od wersji API 1.188 opcjonalny ciąg znaków `snapshot` kopiuje migawkę do nowego świata Anvil w tej samej przestrzeni nazw o zgodnych ustawieniach i bez przypięć dostawców (na przykład `vault:arena`); starsze serwery ignorują to pole. Dla `minecraft:flat` podaj `flat` z polami `biome` i `layers`. Przy generowaniu z szumem pole `biome` ustawia stały biom. Oba warianty obsługują `structures` (`0b` lub `1b`). Pomiń te opcje przy `like` i zachowaj ich wartości przy ponownym otwarciu świata. |
 
 Wynik: [`handle:world`](README.md#handles). Świat oczekujący na otwarcie.
 
@@ -476,7 +476,7 @@ Wynik: `bytes`. Dane są zapisane w porządku little-endian. Kolejne pola to `i6
 
 ## world_guards_set
 
-Zastępuje zestaw obszarów chronionych przez tę wtyczkę w danym świecie. Na każdym wątku przetwarzającym ticki świata serwer sam egzekwuje zakazy obowiązujące w obszarze, bez wywoływania wtyczki. Ochrona działa nawet po wyłączeniu wtyczki z powodu błędu lub przekroczenia limitu zasobów. Obszary obowiązują od następnego ticka do zastąpienia ich nowymi lub zwolnienia wtyczki. Przetrwają przeładowanie i ponowne uruchomienie serwera, ponieważ są zapisywane wraz ze światem i obowiązują jeszcze przed jego pierwszym tickiem. Obszary nieobecnej wtyczki czekają na jej powrót. Spośród obszarów danej wtyczki, które mają regułę dla danej przyczyny, decyduje obszar o najwyższym priorytecie. Przy równych priorytetach wygrywa zakaz. Żadna wtyczka nie może zezwolić w swoim obszarze na coś, czego zabrania inna. Dla obszaru można podać następujące przyczyny zmian bloków. Kod 2 oznacza zmiany wprowadzane przez inną wtyczkę, 3 zmiany wywołane poleceniem, 4 TNT, 5 creepery, 6 kule ognia, 7 Withera, 8 inne eksplozje, 9 rozprzestrzenianie się ognia, 10 spalanie bloków, 11 zapłon od lawy, 12 pioruny, 13 wodę, 14 lawę, 15 przemianę lawy lub wody w kamień albo lód, 16 tłoki, 17 spadające bloki, 18 dozowniki, 20 moby, 21 wzrost, także po użyciu mączki kostnej, 22 rozprzestrzenianie się trawy, grzybów i sculku, 23 obumieranie liści, koralowców, trawy i nylium, 24 powstawanie śniegu i lodu, 25 topnienie śniegu i lodu, 26 wysychanie pola uprawnego, a 27 utlenianie się miedzi. Cztery kolejne kody dotyczą innych zdarzeń niż zmiany bloków. Kod 32 oznacza zadanie obrażeń innemu graczowi, gdy co najmniej jeden z graczy jest w obszarze, 33 pojawienie się mobów w sposób naturalny lub z generatora, 34 dowolne obrażenia gracza, a 35 uszkodzenie ramek na przedmioty, obrazów, stojaków na zbroję, pojazdów i kryształów Endu przez pocisk, moba lub eksplozję. Kolejne kody dotyczą czynności graczy, których można zabronić wszystkim poza członkami obszaru. Kod 36 oznacza niszczenie bloków, wiszących bytów, stojaków i pojazdów, 37 ich umieszczanie lub modyfikowanie, 38 korzystanie z drzwi, przycisków, dźwigni, łóżek i stanowisk pracy, 39 otwieranie pojemników na przedmioty (książkę na pulpicie nadal można czytać), 40 korzystanie z mobów i pojazdów, 41 zadawanie obrażeń zwierzętom, 42 zadawanie obrażeń potworom, 43 deptanie pól uprawnych, żółwich jaj i lodu, 44 aktywowanie płyt naciskowych, linek i dużych spadkoliści, 45 wejście do obszaru, a 46 wyjście z niego, zarówno pieszo, jak i podczas jazdy, przez portal lub w wyniku przeniesienia przez inną wtyczkę. Kod 47 oznacza upuszczanie przedmiotów, 48 ich podnoszenie, a 49 teleportację enderperłą lub owocem refrenusu z obszaru lub do niego. Do tej grupy należy też kod 53, czyli przybycie do obszaru przez teleportację poleceniem, dołączenie do gry lub odrodzenie. Gracz, który miałby tam dołączyć do gry lub się odrodzić, trafia do punktu startowego świata, nawet jeśli tam również obowiązuje zakaz. Trafienie bloku pociskiem wystrzelonym przez gracza liczy się jako działanie tego gracza, nawet gdy opuści już grę. To samo dotyczy aktywowania elementu z grupy 44 przez wierzchowca lub pojazd gracza. Pocisków wystrzelonych przez dozowniki lub moby ani upuszczonych przedmiotów nie przypisuje się żadnemu graczowi. Członków obszaru nie dotyczą też zakazy 2 i 3. Własne obszary wtyczki nigdy nie blokują jej działań. Pozostałe kody dotyczą również członków obszaru. Kod 50 oznacza obrażenia gracza od upadku, 51 obrażenia gracza zadane przez moba, 52 pojawianie się potworów tam, gdzie mogą pojawiać się inne moby, 54 odzyskiwanie zdrowia dzięki jedzeniu lub na pokojowym poziomie trudności, a 55 narastanie głodu. Zarówno 2, jak i 3 obejmują dodawanie, przenoszenie, ranienie i usuwanie bytów innych niż gracze oraz zmiany ich danych i przedmiotów. Eksplozja zablokowana w obszarze pozostawia też bez zmian znajdujące się w nim ramki na przedmioty, obrazy, stojaki, pojazdy i upuszczone przedmioty. Jeśli obszar ma listę typów, wszystkie jego reguły dotyczą tylko tych typów lub wszystkich oprócz nich, a o reszcie decydują obszary o niższym priorytecie. Taki obszar może zawierać następujące kody. Kody od 4 do 8 dotyczą bytu, który wybucha, a którego nie ma w przypadku łóżka i kotwicy odrodzenia. Kod 20 dotyczy moba. Kody 21, 22, 23 i 25 dotyczą bloku, który rośnie, rozprzestrzenia się, obumiera lub topnieje, albo tego, w co zmienia się jego miejsce, a kod 24 tego, co powstaje. Kody 33 i 52 dotyczą moba, a 35 i od 40 do 42 bytu. Kod 36 dotyczy niszczonego bloku lub bytu. Kod 37 dotyczy umieszczanego lub zmienianego bloku lub bytu albo użytego przedmiotu, jeśli ma on w tym udział, inaczej niż przy ustawianiu przekaźnika, zbieraniu jagód lub obracaniu zawartości ramki na przedmiot. Kody 38, 39, 43 i 44 dotyczą bloku lub otwieranego bytu, a kod 49 przedmiotu. Nazwa obowiązuje w każdym rejestrze, który ją zawiera. Nazwa nieobecna w żadnym rejestrze nie dotyczy niczego, a tag oznacza swoją bieżącą zawartość, również po `/reload`. Obszary o tym samym numerze stanowią jedno miejsce przy ocenie tego, co pochodzi z zewnątrz. Funkcja zwraca `bad_argument`, jeśli definicja obszaru jest nieprawidłowa, komunikat jest za długi do wyświetlenia, listy przekraczają dozwoloną długość, podano inną przyczynę lub obszar z listą typów zawiera przyczynę, która nie dotyczy żadnego typu. Komunikat będący komponentem tekstowym powoduje te same błędy co w `player_send`, czyli `bad_layout` dla bajtów, które nie są danymi NBT, `bad_argument` dla danych, które nie są komponentem, i `wrong_phase`, zanim serwer może odczytać komponent.
+Zastępuje zestaw obszarów chronionych przez tę wtyczkę w danym świecie. Na każdym wątku przetwarzającym ticki świata serwer sam egzekwuje zakazy obowiązujące w obszarze, bez wywoływania wtyczki. Ochrona działa nawet po wyłączeniu wtyczki z powodu błędu lub przekroczenia limitu zasobów. Obszary obowiązują od następnego ticka do zastąpienia ich nowymi lub zwolnienia wtyczki. Przetrwają przeładowanie i ponowne uruchomienie serwera, ponieważ są zapisywane wraz ze światem i obowiązują jeszcze przed jego pierwszym tickiem. Obszary nieobecnej wtyczki czekają na jej powrót. Spośród obszarów danej wtyczki, które mają regułę dla danej przyczyny, decyduje obszar o najwyższym priorytecie. Przy równych priorytetach wygrywa zakaz. Żadna wtyczka nie może zezwolić w swoim obszarze na coś, czego zabrania inna. Dla obszaru można podać następujące przyczyny zmian bloków. Kod 2 oznacza zmiany wprowadzane przez inną wtyczkę, 3 zmiany wywołane poleceniem, 4 TNT, 5 creepery, 6 kule ognia, 7 Withera, 8 inne eksplozje, 9 rozprzestrzenianie się ognia, 10 spalanie bloków, 11 zapłon od lawy, 12 pioruny, 13 wodę, 14 lawę, 15 przemianę lawy lub wody w kamień albo lód, 16 tłoki, 17 spadające bloki, 18 dozowniki, 20 moby, 21 wzrost, także po użyciu mączki kostnej, 22 rozprzestrzenianie się trawy, grzybów i sculku, 23 obumieranie liści, koralowców, trawy i nylium, 24 powstawanie śniegu i lodu, 25 topnienie śniegu i lodu, 26 wysychanie pola uprawnego, a 27 utlenianie się miedzi. Kod 29 oznacza zapalenie portalu do Netheru. Zakaz w jednym miejscu wewnątrz ramy blokuje cały portal. Źródłem jest ogień. Cztery kolejne kody dotyczą innych zdarzeń niż zmiany bloków. Kod 32 oznacza zadanie obrażeń innemu graczowi, gdy co najmniej jeden z graczy jest w obszarze, 33 pojawienie się mobów w sposób naturalny lub z generatora, 34 dowolne obrażenia gracza, a 35 uszkodzenie ramek na przedmioty, obrazów, stojaków na zbroję, pojazdów i kryształów Endu przez pocisk, moba lub eksplozję. Kolejne kody dotyczą czynności graczy, których można zabronić wszystkim poza członkami obszaru. Kod 36 oznacza niszczenie bloków, wiszących bytów, stojaków i pojazdów, 37 ich umieszczanie lub modyfikowanie, 38 korzystanie z drzwi, przycisków, dźwigni, łóżek i stanowisk pracy, 39 otwieranie pojemników na przedmioty (książkę na pulpicie nadal można czytać), 40 korzystanie z mobów i pojazdów, 41 zadawanie obrażeń zwierzętom, 42 zadawanie obrażeń potworom, 43 deptanie pól uprawnych, żółwich jaj i lodu, 44 aktywowanie płyt naciskowych, linek i dużych spadkoliści, 45 wejście do obszaru, a 46 wyjście z niego, zarówno pieszo, jak i podczas jazdy, przez portal lub w wyniku przeniesienia przez inną wtyczkę. Kod 47 oznacza upuszczanie przedmiotów, 48 ich podnoszenie, a 49 teleportację enderperłą lub owocem refrenusu z obszaru lub do niego. Do tej grupy należy też kod 53, czyli przybycie do obszaru przez teleportację poleceniem, dołączenie do gry lub odrodzenie. Gracz, który miałby tam dołączyć do gry lub się odrodzić, trafia do punktu startowego świata, nawet jeśli tam również obowiązuje zakaz. Trafienie bloku pociskiem wystrzelonym przez gracza liczy się jako działanie tego gracza, nawet gdy opuści już grę. To samo dotyczy aktywowania elementu z grupy 44 przez wierzchowca lub pojazd gracza. Pocisków wystrzelonych przez dozowniki lub moby ani upuszczonych przedmiotów nie przypisuje się żadnemu graczowi. Członków obszaru nie dotyczą też zakazy 2 i 3. Własne obszary wtyczki nigdy nie blokują jej działań. Pozostałe kody dotyczą również członków obszaru. Kod 50 oznacza obrażenia gracza od upadku, 51 obrażenia gracza zadane przez moba, 52 pojawianie się potworów tam, gdzie mogą pojawiać się inne moby, 54 odzyskiwanie zdrowia dzięki jedzeniu lub na pokojowym poziomie trudności, a 55 narastanie głodu. Zarówno 2, jak i 3 obejmują dodawanie, przenoszenie, ranienie i usuwanie bytów innych niż gracze oraz zmiany ich danych i przedmiotów. Eksplozja zablokowana w obszarze pozostawia też bez zmian znajdujące się w nim ramki na przedmioty, obrazy, stojaki, pojazdy i upuszczone przedmioty. Jeśli obszar ma listę typów, wszystkie jego reguły dotyczą tylko tych typów lub wszystkich oprócz nich, a o reszcie decydują obszary o niższym priorytecie. Taki obszar może zawierać następujące kody. Kody od 4 do 8 dotyczą bytu, który wybucha, a którego nie ma w przypadku łóżka i kotwicy odrodzenia. Kod 20 dotyczy moba. Kody 21, 22, 23 i 25 dotyczą bloku, który rośnie, rozprzestrzenia się, obumiera lub topnieje, albo tego, w co zmienia się jego miejsce, a kod 24 tego, co powstaje. Kody 33 i 52 dotyczą moba, a 35 i od 40 do 42 bytu. Kod 36 dotyczy niszczonego bloku lub bytu. Kod 37 dotyczy umieszczanego lub zmienianego bloku lub bytu albo użytego przedmiotu, jeśli ma on w tym udział, inaczej niż przy ustawianiu przekaźnika, zbieraniu jagód lub obracaniu zawartości ramki na przedmiot. Kody 38, 39, 43 i 44 dotyczą bloku lub otwieranego bytu, a kod 49 przedmiotu. Nazwa obowiązuje w każdym rejestrze, który ją zawiera. Nazwa nieobecna w żadnym rejestrze nie dotyczy niczego, a tag oznacza swoją bieżącą zawartość, również po `/reload`. Obszary o tym samym numerze stanowią jedno miejsce przy ocenie tego, co pochodzi z zewnątrz. Funkcja zwraca `bad_argument`, jeśli definicja obszaru jest nieprawidłowa, komunikat jest za długi do wyświetlenia, listy przekraczają dozwoloną długość, podano inną przyczynę lub obszar z listą typów zawiera przyczynę, która nie dotyczy żadnego typu. Komunikat będący komponentem tekstowym powoduje te same błędy co w `player_send`, czyli `bad_layout` dla bajtów, które nie są danymi NBT, `bad_argument` dla danych, które nie są komponentem, i `wrong_phase`, zanim serwer może odczytać komponent.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -703,7 +703,7 @@ Wynik: [`layout:WorldState`](types.md#worldstate). Stan świata.
 
 ## world_game_rule
 
-Odczytuje regułę gry we wczytanym świecie. Światy mają wspólne reguły, ale `pvp` i `spawn_mobs` zwracają wartości ustawione dla danego świata przez `world_set_pvp` i `world_set_spawning`. Funkcja zwraca `not_found`, jeśli serwer nie zna reguły lub wymagany przez nią eksperyment jest wyłączony, `stale_handle`, jeśli świat nie jest wczytany, `pending`, jeśli nadal trwa otwieranie świata, `io_error`, jeśli nie udało się go otworzyć, `bad_handle`, jeśli uchwyt nie wskazuje świata, oraz `wrong_phase` podczas ładowania wtyczki.
+Odczytuje regułę gry we wczytanym świecie. Dla `pvp`, `spawn_mobs` i `natural_health_regeneration` zwraca wartość ustawioną przez wtyczkę dla danego świata, jeśli taka istnieje. Funkcja zwraca `not_found`, jeśli serwer nie zna reguły lub wymagany przez nią eksperyment jest wyłączony, `stale_handle`, jeśli świat nie jest wczytany, `pending`, jeśli nadal trwa otwieranie świata, `io_error`, jeśli nie udało się go otworzyć, `bad_handle`, jeśli uchwyt nie wskazuje świata, oraz `wrong_phase` podczas ładowania wtyczki.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -875,7 +875,7 @@ int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uin
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Świat docelowy. |
 | `chunks` | `bytes` | Od jednej do szesnastu par współrzędnych chunków. Każda para to X, a następnie Z jako `i32` w porządku little-endian od -1875000 do 1874999 włącznie. |
-| `flags` | `u32` | 0. Inne bity dają `bad_argument`. |
+| `flags` | `u32` | Bit 0 odnawia bilety gotowych chunków w granicach limitu serwera. Pozostałe bity powodują `bad_argument`. |
 
 Wynik: `i64`. Dodatni numer tego żądania, który powtarza jego `terrain_result`.
 
@@ -956,5 +956,100 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Załadowany świat. |
+
+W razie powodzenia zwraca 0.
+
+## world_feature_preview
+
+Zleca próbę umieszczenia elementu generatora (feature), na przykład `minecraft:oak`, w dowolnym miejscu świata, bez zmieniania świata. Wczytuje dziewięć chunków wokół pozycji, a jeden świat próbuje jednego elementu na tick. Postęp sprawdzisz za pomocą `world_edit_read`, która zwraca bloki i dane encji bloków, jakie zostałyby ustawione, jako wiersze przyjmowane przez `world_edit`. Usuń podgląd za pomocą `world_edit_end`. Każdy wiersz oczekuje bloku, który tam był, więc wiersze przekazane do `world_edit` respektują obszary chronione innych wtyczek, można je cofnąć i nie ruszają tego, co się od tego czasu zmieniło. Działają też elementy z paczek danych i typy dodane przez wtyczki. To samo ziarno w niezmienionym świecie daje te same wiersze. Wiersze nie obejmują wszystkiego, co robi `/place feature`: brakuje encji, które są liczone jako nieudane, a także ticków bloków i aktualizacji sąsiadów. Nieznany element kończy się zatrzymaniem z wartością -1 w `failed`, a taki, który zawiedzie w trakcie, z wartością -2, w obu przypadkach bez wierszy. Jeśli zatrzymany podgląd ma tam 0 lub więcej, zabrakło miejsca i wiersze są niepełne. Element, dla którego nie ma miejsca, kończy się jako gotowy, zwykle bez wierszy. Funkcja zwraca `bad_argument` dla ID bez przestrzeni nazw lub pozycji poza światem oraz `budget_exceeded`, gdy nie ma już miejsca lub w tym świecie czekają już 64 podglądy wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `feature` | `str` | ID elementu w postaci przyjmowanej przez `/place feature`. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Miejsce próby. |
+| `seed` | `i64` | Ziarno losowych wyborów. |
+
+Wynik: `i64`. Numer podglądu nadawany tak samo jak numer edycji.
+
+## world_template_list
+
+Szablony światów, które właściciel serwera umieścił w `world-templates` i które `world_create` przyjmuje jako `source`. Każdy wiersz zawiera nazwę, spację i czas ostatniej zmiany folderu `region` w milisekundach uniksowych, od najnowszego. Późniejsze wersje mogą dodać w wierszu kolejne dane po następnej spacji, więc czytaj datę tylko do niej. Data mówi, kiedy ostatnio dodano lub usunięto pliki w tym folderze, więc kopia aktualizowana na miejscu zachowuje starą. Właściciel może tam trzymać kopie zapasowe, z których wtyczka przywraca dane. Funkcja za każdym razem czyta dysk, więc nie wywołuj jej w każdym ticku. Zwraca najwyżej 4096 szablonów, a gdy jest ich więcej, niekoniecznie najnowsze, i pomija foldery bez folderu `region` lub o nazwie, której `source` nie przyjmuje. Zwraca `unsupported`, jeśli właściciel nie ustawił folderu, `io_error`, jeśli nie da się go odczytać, oraz `budget_exceeded`, jeśli wtyczki zbyt długo czekały na pliki w tym ticku.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `str`. Wiersze albo pusty tekst, jeśli nie ma żadnego.
+
+## world_regenerate
+
+Zastępuje migawkę przed ponownym wygenerowaniem pustego świata z tymi samymi ustawieniami. Sprawdzaj jak w `world_snapshot`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.188 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Dynamiczny świat wtyczki w formacie Anvil. |
+
+W razie powodzenia zwraca 0.
+
+## world_set_game_rule
+
+Zapisuje regułę na koniec ticka tylko dla tego wymiaru.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `rule` | `str` | Tylko `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` lub pusty ciąg, aby dziedziczyć. |
+
+W razie powodzenia zwraca 0.
+
+## world_set_border_effects
+
+Ustawia ostrzeżenia i obrażenia razem. Wartości muszą być skończone i nieujemne.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `distance` | `i32` | Odległość ostrzeżenia w blokach. |
+| `ticks` | `i32` | Czas ostrzeżenia w tickach. |
+| `buffer` | `f64` | Bezpieczny margines poza granicą w blokach. |
+| `damage` | `f64` | Obrażenia za każdy kolejny blok. |
 
 W razie powodzenia zwraca 0.

@@ -31,7 +31,7 @@ import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU, VISIBILITY_PROFILE_ORDINA
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, CAP_PROTECT_MINING}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PORTAL_EXIT, EVENT_PORTAL_USE, EVENT_PROJECTILE_LAUNCH, EVENT_THROWN_EGG_HATCH, event_field}
+import plugin.abi_v1.{EVENT_BLOCK_FORM, EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_INITIAL_SPAWN, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PORTAL_EXIT, EVENT_PORTAL_USE, EVENT_PROJECTILE_LAUNCH, EVENT_THROWN_EGG_HATCH, event_field}
 import world.effects.{BENEFICIAL, HARMFUL, contents_color, contents_effects, effect_id as gear_effect_id, effect_names, own_effect, potion_effects}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_NET_HTTP, EVENT_PLAYER_PROFILE_RESULT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_DROP_RESULT, EVENT_PLAYER_TELEPORT_RESULT, EVENT_TERRAIN_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{EVENT_PLAYER_BOOK_EDIT, EVENT_PLAYER_SIGN_CHANGE}
@@ -96,7 +96,7 @@ import worldgen.density.{StageQueries, has_data}
 import worldgen.kept_data.{Kept, kept_tag, reads_back}
 import worldgen.shared_cache.{MAX_SHARED_KEY, MAX_SHARED_VALUE, SharedCache}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
-import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, count_rows, fits_page}
+import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, MAX_PREVIEWS, Previewing, count_rows, fits_page}
 import world.change_log.{MISSED_UNKNOWN}
 import world.guards.{GUARD_PAGE, GuardMessage, GuardSet, MAX_COMPONENT, MAX_MESSAGE, MAX_NAMES, read_guards}
 import world.chunk.{AIR_STATE, Chunk, RegionEdit, TemplateEdit}
@@ -130,7 +130,7 @@ import server.world_opens.{OpenRequest, WorldOpens}
 import storage.generators.{CONFIG_MAX}
 import storage.level.{feature_ids}
 import storage.unsynced.{Unsynced}
-import storage.world_templates.{DELETE, ROLLBACK, SNAPSHOT, template_name}
+import storage.world_templates.{DELETE, REGENERATE, ROLLBACK, SNAPSHOT, template_name}
 import std.bytes.{i32_be, i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
 import std.crypto.{random_bytes}
 import std.random.{Random}
@@ -846,6 +846,10 @@ pub interface LentWorlds {
     }
     /// How many more bytes of edits `plugin` may queue in world `dim`.
     fn edit_room(self, dim: usize, plugin: String) -> usize {
+        return 0
+    }
+    /// How many previews of `plugin` in world `dim` haven't ended.
+    fn previews(self, dim: usize, plugin: String) -> usize {
         return 0
     }
     /// The guards of `plugin` in world `dim`, as `read_guards` takes them; none where the world is
@@ -1854,6 +1858,21 @@ pub struct EntityOrder {
     pub action: EntityAction
 }
 
+impl EntityOrder {
+    /// Whether it removes or moves the entity of the handle `target`, or changes what that wears and
+    /// holds, so that what it was about to do no longer holds (CAL-4089).
+    pub fn takes_away(self, target: u64) -> bool {
+        if self.target != target { return false }
+        return match self.action {
+            EntityAction.Remove => true,
+            EntityAction.Teleport(_) => true,
+            EntityAction.MergeNbt(Tag.Compound(patch)) => patch.contains("equipment"),
+            EntityAction.RemoveNbt(name) => name == "equipment",
+            _ => false,
+        }
+    }
+}
+
 pub enum AuthDecision {
     Accept(GameProfile)
     Refuse(Component)
@@ -1955,6 +1974,8 @@ pub fn parse_login_profile(bytes: List<u8>) -> (GameProfile, bool) ! i32 {
 }
 
 pub enum WorldChange {
+    BorderEffects(i32, i32, f64, f64)
+    Regeneration(bool?)
     Size(f64, i32)
     Center(f64, f64)
     Pvp(bool)
@@ -1986,6 +2007,7 @@ impl WorldChange {
     fn project_state(self, row: mut WorldRow) {
         match self {
             WorldChange.Pvp(on) => row.set(WORLD_FLAG_PVP, on),
+            WorldChange.Regeneration(on) => row.regeneration_override = on,
             WorldChange.Spawning(on) => row.set(WORLD_FLAG_SPAWNING, on),
             WorldChange.Void(rule) => row.void_rule = rule,
             WorldChange.Difficulty(id) => row.difficulty = if row.has(WORLD_FLAG_HARDCORE) { 3u32 } else { u32.wrap(id) },
@@ -2040,6 +2062,7 @@ pub fn show_player_time(clock: mut ClockUpdate, mode: i32, ticks: i32) {
 /// A world's state as `world_state` gives it: `flags` are `WorldFlag`'s, `time` and `day_length`
 /// its default clock's, 0 where it has none, and `world` its handle, 0 for one that's gone.
 pub struct WorldRow {
+    pub regeneration_override: bool? = none
     pub clocks: Shared<ClockFrame>? = none
     pub default_clock: i32? = none
     pub own_clocks: bool = false
@@ -2191,7 +2214,7 @@ pub struct Effects {
     placed_tops: PlacedTops? = none
     pub terrain_requests: List<TerrainRequest> = []
     // Tickets are shared. An answer still needs every row in the order requested.
-    pub terrain_batches: List<(i64, List<TerrainRequest>)> = []
+    pub terrain_batches: List<(i64, List<TerrainRequest>, bool)> = []
     // Whether an ordinary request also needs each staged ticket.
     terrain_staged: Map<TerrainRequest, bool>? = none
     terrain_new: usize = 0
@@ -2557,6 +2580,16 @@ fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>
                 }
                 if not fits { fail STATUS_BAD_ARGUMENT }
             }
+            if call.event == EVENT_BLOCK_FORM {
+                // A liquid put where one forms something would form again at once, without end, and two
+                // concrete powders side by side would set each other off as often as they're swapped.
+                let Tag.Int(state) = tag else fail STATUS_BAD_ARGUMENT
+                let facts = clipboard_facts(bindings) else fail STATUS_WRONG_PHASE
+                if state < 0 or u32.wrap(state) >= facts.codec.total() or facts.is_liquid(u32.wrap(state)) { fail STATUS_BAD_ARGUMENT }
+                if let Tag.Int(from) = fields.find("state") {
+                    if facts.is_concrete_powder(facts.block(u32.wrap(from))) and facts.is_concrete_powder(facts.block(u32.wrap(state))) { fail STATUS_BAD_ARGUMENT }
+                }
+            }
             if call.event == EVENT_BREW_START {
                 // A brewing stand sends both clocks in signed shorts.
                 let Tag.Int(ticks) = tag else fail STATUS_BAD_ARGUMENT
@@ -2626,7 +2659,7 @@ fn changed_frame(call: EventCall, name: String, value: List<u8>, input: List<u8>
                 if name == "flags" and (number < 0 or number > 7) { fail STATUS_BAD_ARGUMENT }
                 if name == "amplifier" and (number < 0 or number > 255) { fail STATUS_BAD_ARGUMENT }
             }
-            if call.event == EVENT_PLAYER_RESPAWN {
+            if call.event == EVENT_PLAYER_RESPAWN or call.event == EVENT_PLAYER_INITIAL_SPAWN {
                 if name == "world" {
                     let Tag.Long(raw) = tag else fail STATUS_BAD_ARGUMENT
                     let world = AbiHandle { raw: u64.wrap(raw) }
@@ -2723,7 +2756,7 @@ fn fire_answer(cancelled: bool, payload: List<u8>) -> List<u8> {
 pub struct OnlinePlayer {
     pub sky: PersonalSky? = none
     pub mining_origin: i64 = 0
-    pub mining_views: Shared<List<ViewRow>>? = none
+    pub mining_views: Shared<Deque<ViewRow>>? = none
     pub visibility: VisibilitySnapshot? = none
     // In a recording or a replay of it with anti-xray on, what a player was shown and when follows
     // threads' timing, which no log keeps, so a plugin isn't told (D2525).
@@ -2961,6 +2994,8 @@ pub struct Bindings {
     pub edit_serial: i64 = 0
     /// The bytes of the edits the plugin's calls before this one queued since the last tick, by world.
     pub edits_waiting: List<(u64, usize)> = []
+    /// How many of those are previews, by world.
+    pub previews_waiting: List<u64> = []
     /// The worlds the plugin watches the changes of.
     pub watching: List<u64> = []
     pub secondary_break: bool = false
@@ -3179,6 +3214,7 @@ pub struct CallAside {
     travelling: (String, usize, i64, List<(u64, usize)>)?
     edit_serial: i64
     edits_waiting: List<(u64, usize)>
+    previews_waiting: List<u64>
     watching: List<u64>
     secondary_break: bool
     online: Shared<List<OnlinePlayer>>?
@@ -3239,7 +3275,7 @@ impl Bindings {
         self.fill_online()
         let held = CallAside {
             menu_owner: self.menu_owner.take(), menu_serial: self.menu_serial, mining: self.mining.take(), batch_mining: self.batch_mining.take(),
-            restoring: self.restoring.take(), resolving: self.resolving.take(), travelling: self.travelling.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), watching: self.watching.copy(),
+            restoring: self.restoring.take(), resolving: self.resolving.take(), travelling: self.travelling.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), previews_waiting: self.previews_waiting.copy(), watching: self.watching.copy(),
             secondary_break: self.secondary_break, online: self.online.take(), everyone: self.everyone.take(), profiles: self.profiles.take(), worlds: self.worlds.take(), owners: self.owners.take(),
             region: self.region, region_world: self.region_world, region_player: self.region_player, unrouted: self.unrouted, service_clock: self.service_clock,
             whole: self.whole, placed: self.placed.take(), ordered: self.ordered.take(), in_level: self.in_level, midway: self.midway, plugin: self.plugin,
@@ -3252,6 +3288,7 @@ impl Bindings {
         self.menu_serial = 0
         self.edit_serial = 0
         self.edits_waiting = []
+        self.previews_waiting = []
         self.watching = []
         self.secondary_break = false
         self.region = 0
@@ -3279,6 +3316,7 @@ impl Bindings {
         self.travelling = held.travelling
         self.edit_serial = held.edit_serial
         self.edits_waiting = held.edits_waiting
+        self.previews_waiting = held.previews_waiting
         self.watching = held.watching
         self.secondary_break = held.secondary_break
         self.online = held.online
@@ -3603,6 +3641,10 @@ pub struct CoreState {
     native: bool = false
     reload_epoch: u64 = 0
     bindings: Bindings? = none
+    // Whether `bindings` is only what `lend` swaps in for those it's lent, which no call reads. Put by in
+    // `spare` while a call has a copy, as it takes longer to make than a copy does (CAL-4187).
+    idle: bool = false
+    spare: Bindings? = none
     storage: (u64, StorageFiles)? = none
     native_deadline: NativeDeadline = NativeDeadline()
     stage_random: Random? = none
@@ -3805,6 +3847,7 @@ impl CoreState {
     pub fn end(mut self) {
         self.leave_shared()
         self.bindings = none
+        self.idle = false
         self.end_lent()
     }
 
@@ -3879,6 +3922,14 @@ impl CoreState {
     // Whether a net call may set how the connection it's for is played: in play, for the plugin
     // that claimed it, where the call isn't one that only looks on.
     fn play_setting(self, connection: AbiHandle) -> i32 {
+        let status = self.claimed_setting(connection)
+        if status != STATUS_OK { return status }
+        let b = self.bindings else return STATUS_WRONG_PHASE
+        return if b.net.state == PROTOCOL_STATE_PLAY { STATUS_OK } else { STATUS_WRONG_PHASE }
+    }
+
+    // `play_setting` in any state.
+    fn claimed_setting(self, connection: AbiHandle) -> i32 {
         let b = self.bindings else return STATUS_WRONG_PHASE
         if b.net.is_closed_frame() or b.net.is_accepted_frame() or b.net.kind == CALL_KIND_PROVIDER {
             return STATUS_WRONG_PHASE
@@ -3891,10 +3942,7 @@ impl CoreState {
             return status
         }
         let claimed = if let info = b.net_info { info.handle == b.net.connection and info.translator == some(b.plugin) } else { false }
-        if not claimed {
-            return STATUS_DENIED
-        }
-        return if b.net.state == PROTOCOL_STATE_PLAY { STATUS_OK } else { STATUS_WRONG_PHASE }
+        return if claimed { STATUS_OK } else { STATUS_DENIED }
     }
 
     fn scratch_handle(mut self) -> AbiHandle {
@@ -7071,7 +7119,7 @@ fn terrain_requests_share_mail_and_keep_single_requests_on_failure() {
         assert(again == TerrainNeed.Held)
         changes.stage_terrain(target, again, not single_first)
         changes.stage_terrain(other, TerrainNeed.New, false)
-        changes.terrain_batches.push((1, [target, other]))
+        changes.terrain_batches.push((1, [target, other], false))
         assert(changes.terrain_requests == [target, other] and changes.terrain_new == 1)
         changes.decline_terrain_batches()
         assert(changes.terrain_batches.is_empty() and changes.terrain_requests == [target])
@@ -9264,6 +9312,24 @@ impl HostV1 for CoreHost {
         return self.change_ally_rule(ctx, player, key, String())
     }
 
+    // `player_send` by UUID, from any world. Someone who isn't here is an answer and not an error, so
+    // a handler that told them as they left doesn't fail for it.
+    fn player_send_to(mut self, ctx: CtxToken, uuid: Uuid, text: List<u8>, overlay: bool) -> i32 {
+        if text.len() > MAX_PAYLOAD { return STATUS_BAD_ARGUMENT }
+        let (checked, bytes) = match checked_wire(text, self.message_codecs()) {
+            ok(c) => c,
+            err(status) => return status,
+        }
+        let online = self.directory() else return STATUS_WRONG_PHASE
+        for p in online.value {
+            if p.info.uuid_most != uuid.most or p.info.uuid_least != uuid.least { continue }
+            if p.departing { return 0 }
+            let status = self.queue_player(PlayerChange.Send(p.info.player, checked, overlay), bytes)
+            return if status == STATUS_OK { 1 } else { status }
+        }
+        return 0
+    }
+
     fn player_set_prefix(mut self, ctx: CtxToken, player: AbiHandle, prefix: String) -> i32 {
         if prefix.len() > 256 { return STATUS_BAD_ARGUMENT }
         return self.queue_player(PlayerChange.Prefix(player.raw, prefix.copy()), prefix.len(), some(player))
@@ -10737,6 +10803,33 @@ impl HostV1 for CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    fn world_feature_preview(mut self, ctx: CtxToken, world: AbiHandle, feature: String, pos: BlockPos, seed: i64, out: mut i64) -> i32 {
+        if not valid_target(feature) or feature == "*" { return STATUS_BAD_ARGUMENT }
+        let (levels, dim, id) = match self.own_world(world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        let (low, high) = levels.height(dim) else return STATUS_STALE_HANDLE
+        // The chunks beside it are read too.
+        if pos.y < low or pos.y >= high or pos.x < -29999984 or pos.x >= 29999984 or pos.z < -29999984 or pos.z >= 29999984 { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        let serial = s.value.bindings!.edit_serial
+        if serial == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        let left = edits_left(levels.edit_room(dim, id), s.value.bindings!.edits_waiting, e.value.edits, world.raw)
+        var previews = levels.previews(dim, id)
+        for at in s.value.bindings!.previews_waiting { if at == world.raw { previews += 1 } }
+        for (at, job) in e.value.edits { if at == world.raw and job.previewing != none { previews += 1 } }
+        if previews >= MAX_PREVIEWS or e.value.edits.len() >= MAX_CALL_EDITS or left == 0 or not s.value.reserve(64 + feature.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        out = serial + i64.wrap(e.value.edits.len())
+        let what = Previewing { feature: feature.copy(), at: (pos.x, pos.y, pos.z), seed: seed }
+        e.value.edits.push((world.raw, EditJob { id: out, plugin: id, flags: 0, rate: 1, rows: [], total: 1, previewing: some(what) }))
+        return leave(s, e, STATUS_OK)
+    }
+
     fn world_copy(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, kinds: u32, rate: i32, out: mut i64) -> i32 {
         if rate < 1 or rate > MAX_EDIT_RATE or kinds > 7 { return STATUS_BAD_ARGUMENT }
         let (levels, dim, id) = match self.own_world(world) {
@@ -11215,7 +11308,7 @@ impl HostV1 for CoreHost {
 
     fn terrain_request_batch(mut self, ctx: CtxToken, world: AbiHandle, chunks: List<u8>, flags: u32, out: mut i64) -> i32 {
         if ctx.in_load() { return STATUS_WRONG_PHASE }
-        if flags != 0 { return STATUS_BAD_ARGUMENT }
+        if flags > 1 { return STATUS_BAD_ARGUMENT }
         let rows = match terrain_rows(world.raw, chunks) {
             ok(rows) => rows,
             err(status) => return status,
@@ -11250,7 +11343,7 @@ impl HostV1 for CoreHost {
         let active = if let set = held { set.value.len() } else { 0usize }
         var free = limit.saturating_sub(active + e.value.terrain_new)
         // Preflight the distinct new tickets without touching staged requests.
-        // A late join to an existing ticket never extends its lifetime.
+        // Only a committed request may renew an existing ready ticket.
         var add = List<(TerrainRequest, TerrainNeed)>()
         for row in rows {
             let need = e.value.terrain_need(held, row)
@@ -11264,7 +11357,7 @@ impl HostV1 for CoreHost {
         if not s.value.reserve(32 + 16 * rows.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         for (row, need) in add { e.value.stage_terrain(row, need, false) }
         out = start + i64.wrap(e.value.terrain_batches.len())
-        e.value.terrain_batches.push((out, rows))
+        e.value.terrain_batches.push((out, rows, flags == 1))
         return leave(s, e, STATUS_OK)
     }
 
@@ -11511,7 +11604,14 @@ impl HostV1 for CoreHost {
         let ok(id) = Identifier.parse(rule) else return STATUS_NOT_FOUND
         if id.namespace != "minecraft" { return STATUS_NOT_FOUND }
         let name = id.path
-        // A world has its own of these two where a plugin set it.
+        // Clearing the override exposes the current server rule, including changes
+        // made while this dimension had a different value.
+        if name == "natural_health_regeneration" {
+            if let on = row.regeneration_override {
+                out = String(if on { "true" } else { "false" })
+                return STATUS_OK
+            }
+        }
         if name == "pvp" or name == "spawn_mobs" {
             out = String(if row.has(if name == "pvp" { WORLD_FLAG_PVP } else { WORLD_FLAG_SPAWNING }) { "true" } else { "false" })
             return STATUS_OK
@@ -11527,6 +11627,18 @@ impl HostV1 for CoreHost {
         let known = value else return STATUS_NOT_FOUND
         out = known
         return STATUS_OK
+    }
+
+    fn world_set_game_rule(mut self, ctx: CtxToken, world: AbiHandle, rule: String, value: String) -> i32 {
+        let ok(id) = Identifier.parse(rule) else return STATUS_NOT_FOUND
+        if id.namespace != "minecraft" or id.path != "natural_health_regeneration" { return STATUS_NOT_FOUND }
+        let on: bool? = match value { "" => none, "true" => some(true), "false" => some(false), _ => return STATUS_BAD_ARGUMENT }
+        return self.keep_world_change(world, WorldChange.Regeneration(on))
+    }
+
+    fn world_set_border_effects(mut self, ctx: CtxToken, world: AbiHandle, distance: i32, ticks: i32, buffer: f64, damage: f64) -> i32 {
+        if distance < 0 or ticks < 0 or not buffer.is_finite() or not damage.is_finite() or buffer < 0.0 or damage < 0.0 { return STATUS_BAD_ARGUMENT }
+        return self.keep_world_change(world, WorldChange.BorderEffects(distance, ticks, buffer, damage))
     }
 
     fn world_set_border_size(mut self, ctx: CtxToken, world: AbiHandle, diameter: f64, ticks: i32) -> i32 {
@@ -11644,12 +11756,25 @@ impl HostV1 for CoreHost {
             let fields = match generation_nbt(settings) { ok(v) => v, err(e) => return e }
             if let given = fields.find(String("like")) {
                 let Tag.Str(like) = given else return STATUS_BAD_ARGUMENT
+                if fields.contains("flat") or fields.contains("biome") or fields.contains("structures") { return STATUS_BAD_ARGUMENT }
                 if fields.contains("dimension_type") or fields.contains("generator") or fields.contains("seed") { return STATUS_BAD_ARGUMENT }
                 let worlds = self.worlds() else return STATUS_WRONG_PHASE
                 if not worlds.value.any(|entry| entry.0 != 0 and entry.1 == like) { return STATUS_NOT_FOUND }
             } else {
                 let Tag.Str(_) = fields.find(String("dimension_type")) else return STATUS_BAD_ARGUMENT
-                let Tag.Str(_) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
+                let Tag.Str(generator) = fields.find(String("generator")) else return STATUS_BAD_ARGUMENT
+                if generator == "minecraft:flat" {
+                    let Tag.Compound(flat) = fields.find(String("flat")) else return STATUS_BAD_ARGUMENT
+                    let Tag.List(_) = flat.find(String("layers")) else return STATUS_BAD_ARGUMENT
+                    if fields.contains("biome") { return STATUS_BAD_ARGUMENT }
+                } else if fields.contains("flat") { return STATUS_BAD_ARGUMENT }
+                if let fixed = fields.find(String("biome")) {
+                    let Tag.Str(_) = fixed else return STATUS_BAD_ARGUMENT
+                }
+                if let value = fields.find(String("structures")) {
+                    let Tag.Byte(on) = value else return STATUS_BAD_ARGUMENT
+                    if on != 0 and on != 1 { return STATUS_BAD_ARGUMENT }
+                }
                 let Tag.Long(_) = fields.find(String("seed")) else return STATUS_BAD_ARGUMENT
             }
             if let given = fields.find(String("seamless")) {
@@ -11665,10 +11790,22 @@ impl HostV1 for CoreHost {
                     anvil = false
                 }
             }
+            if let given = fields.find(String("snapshot")) {
+                if not anvil or fields.contains("source") or fields.contains("source_area") { return STATUS_BAD_ARGUMENT }
+                let Tag.Str(from) = given else return STATUS_BAD_ARGUMENT
+                let ok(source) = Identifier.parse(from) else return STATUS_BAD_ARGUMENT
+                if source.namespace != id.namespace { return STATUS_DENIED }
+                if from == name or source.to_string() != from { return STATUS_BAD_ARGUMENT }
+            }
             if let given = fields.find(String("source")) {
                 let Tag.Str(template) = given else return STATUS_BAD_ARGUMENT
                 if not template_name(template) { return STATUS_BAD_ARGUMENT }
                 if not anvil { return STATUS_UNSUPPORTED }
+            }
+            if let given = fields.find(String("source_area")) {
+                let Tag.IntArray(area) = given else return STATUS_BAD_ARGUMENT
+                if area.len() != 4 or not fields.contains("source") or area[0] > area[2] or area[1] > area[3] { return STATUS_BAD_ARGUMENT }
+                for at in area { if at < -30000000 or at >= 30000000 { return STATUS_BAD_ARGUMENT } }
             }
         }
         if not same_ns or id.path.is_empty() { return STATUS_BAD_ARGUMENT }
@@ -11792,6 +11929,10 @@ impl HostV1 for CoreHost {
 
     fn world_snapshot(mut self, ctx: CtxToken, world: AbiHandle) -> i32 {
         return self.world_lifecycle_call(ctx, world, SNAPSHOT)
+    }
+
+    fn world_regenerate(mut self, ctx: CtxToken, world: AbiHandle) -> i32 {
+        return self.world_lifecycle_call(ctx, world, REGENERATE)
     }
 
     fn world_rollback(mut self, ctx: CtxToken, world: AbiHandle) -> i32 {
@@ -13072,6 +13213,23 @@ impl HostV1 for CoreHost {
         return leave(s, e, status)
     }
 
+    fn connection_loads_pack(mut self, ctx: CtxToken, connection: AbiHandle, on: bool) -> i32 {
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        var status = s.value.claimed_setting(connection)
+        if status == STATUS_OK {
+            let state = if let b = s.value.bindings { b.net.state } else { PROTOCOL_STATE_LOGIN }
+            if state != PROTOCOL_STATE_PLAY and state != PROTOCOL_STATE_CONFIGURATION { status = STATUS_WRONG_PHASE }
+        }
+        if status == STATUS_OK and not s.value.reserve(0) {
+            status = STATUS_BUDGET_EXCEEDED
+        }
+        if status == STATUS_OK {
+            e.value.actions.loads_pack = some(on)
+        }
+        return leave(s, e, status)
+    }
+
     fn connection_resend_chunk(mut self, ctx: CtxToken, connection: AbiHandle, chunk_x: i32, chunk_z: i32) -> i32 {
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
@@ -13612,6 +13770,14 @@ impl HostV1 for CoreHost {
         let (at, token) = self.services() else return STATUS_UNSUPPORTED
         let (kind, whose, named) = match self.named_owner(owner, key, DATA_OWNER_ENTITY, DATA_OWNER_PLAYER) { ok(v) => v, err(e) => return e }
         var h = unsafe { services_at(at) }
+        if kind == DATA_OWNER_PLAYER and h.value.is_arriving(whose) {
+            var status = STATUS_STALE_HANDLE
+            if let subject = self.permission_subject() {
+                if subject.player == whose { status = h.value.arriving_record(token, lifetime, name, mut out) }
+            }
+            unsafe { _ = h.into_ptr() }
+            return status
+        }
         h.value.name_entity(named)
         let status = h.value.data_read(token, kind, whose, lifetime, name, mut out)
         h.value.name_entity(none)
@@ -14157,6 +14323,16 @@ impl HostV1 for CoreHost {
         return answer.status
     }
 
+    fn world_template_list(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        if self.sensing() or ctx.in_load() { return STATUS_WRONG_PHASE }
+        let (at, token) = self.services() else return STATUS_UNSUPPORTED
+        var h = unsafe { services_at(at) }
+        let answer = h.value.world_templates(token)
+        unsafe { _ = h.into_ptr() }
+        out = String.from_utf8(answer.data) ?? String()
+        return answer.status
+    }
+
     fn data_folder_make(mut self, ctx: CtxToken, path: String) -> i32 {
         _ = ctx
         return self.data_folder(FolderAsk.Make(path.copy())).status
@@ -14635,6 +14811,10 @@ impl HostBox {
 
     pub fn attach(mut self, bindings: Bindings, epoch: u64 = 0, api_minor: u32 = ABI_MINOR, built_minor: u32 = ABI_MINOR) -> u64 {
         self.state.value.leave_shared()
+        if self.state.value.idle {
+            self.state.value.spare = self.state.value.bindings.take()
+            self.state.value.idle = false
+        }
         self.state.value.bindings = some(bindings.copy())
         if let b = mut self.state.value.bindings {
             b.api_minor = api_minor
@@ -14647,7 +14827,8 @@ impl HostBox {
     /// `attach` that lends `bindings` itself instead of a copy, till `end_lent` with the same: what
     /// calls it reads nothing of it meanwhile (CAL-2676).
     pub fn lend(mut self, bindings: mut Bindings, epoch: u64) -> u64 {
-        if self.state.value.bindings == none { self.state.value.bindings = some(Bindings.empty(none)) }
+        if self.state.value.bindings == none { self.state.value.bindings = some(self.state.value.spare.take() ?? Bindings.empty(none)) }
+        self.state.value.idle = false
         if let there = mut self.state.value.bindings { swap_values(mut there, mut bindings) }
         self.state.value.reload_epoch = epoch
         return self.ctx.value.state
@@ -14657,6 +14838,13 @@ impl HostBox {
     pub fn end_lent(mut self, bindings: mut Bindings) {
         self.state.value.leave_shared()
         if let there = mut self.state.value.bindings { swap_values(mut there, mut bindings) }
+        self.state.value.idle = true
+        self.state.value.end_lent()
+    }
+
+    /// Ends the invocation `lend` began but for giving its bindings back, which `end_lent` still has to
+    /// do: its token is stale.
+    pub fn end_call(mut self) {
         self.state.value.end_lent()
     }
 

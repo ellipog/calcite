@@ -48,6 +48,24 @@ fn started_by_name(root: String) -> String {
     return path
 }
 
+fn write_program(path: String, body: String) {
+    write_text(path.copy(), body)!
+    set_mode(path, 0o755)!
+}
+
+// Writes every helper executable script before the worker threads spawn child processes, avoiding
+// Linux ETXTBSY when a concurrent fork inherits a writable fd to a script being created (CAL-4246).
+fn prepare_programs(root: String) {
+    _ = started_by_name(root.copy())
+    write_program("{root}/stays-old-program", "#!/bin/sh\ncase \"$1\" in --internal-network-reads) echo \"it can't go on: not today\"; exit 1;; esac\nexec '{root}/calcite' \"$@\"\n")
+    write_program("{root}/older-program", "#!/bin/sh\nfor a do shift; case \"$a\" in -Dcalcite.networkConsole=*) ;; *) set -- \"$@\" \"$a\";; esac; done\nexec '{root}/calcite' \"$@\"\n")
+    for what in ["update-cold", "update-crashed", "update-no-more", "update-not-started", "update-twice", "update-hasty"] {
+        write_program("{root}/{what}-program", "#!/bin/sh\nif [ \"$1\" = --internal-network-reads ]; then echo asked >> asked.txt; fi\nexec '{root}/calcite' \"$@\"\n")
+    }
+    make_link("/bin/sh", "{root}/later-sh")!
+    write_program("{root}/later-program", "#!{root}/later-sh\nif [ \"$1\" = --internal-network-reads ]; then\necho asked >> '{root}/later-asked'\ncase $(grep -c asked '{root}/later-asked') in\n1) mv '{root}/later-sh' '{root}/later-away';;\n2) echo \"it can't go on: not yet\"; exit 1;;\nesac\nfi\nexec '{root}/calcite' \"$@\"\n")
+}
+
 // The longest anything's waited for, in ms.
 const WAIT_MS: u64 = 20000
 
@@ -775,10 +793,8 @@ fn updates(root: String) {
 // The network's own process can't go over to the program an update put there, and says so and goes on as it was.
 // That's one that says why it can't, or one from before it could be asked, whose supervisors speak on the pipes
 // they're started with, though it takes this way what they're told.
-fn stays_old(root: String, what: str, script: str, says: str) {
+fn stays_old(root: String, what: str, says: str) {
     let old = "{root}/{what}-program"
-    write_text(old.copy(), "#!/bin/sh\n{script}\nexec '{root}/calcite' \"$@\"\n")!
-    set_mode(old.copy(), 0o755)!
     let g = Going.start(root, String(what), String(TWO), true, itself: some(old))
     g.until_said(String("Every server is up"))
     g.typed("update rollback")
@@ -840,10 +856,7 @@ fn updates_asleep(root: String) {
 
 // This program, noting in the folder of the network that asks it each time it's asked whether it can go on.
 fn asked_of(root: String, what: str) -> String {
-    let path = "{root}/{what}-program"
-    write_text(path.copy(), "#!/bin/sh\nif [ \"$1\" = --internal-network-reads ]; then echo asked >> asked.txt; fi\nexec '{root}/calcite' \"$@\"\n")!
-    set_mode(path.copy(), 0o755)!
-    return path
+    return "{root}/{what}-program"
 }
 
 // The entry has to stop first to run the new program, so nothing goes over till that's up. One that doesn't
@@ -983,9 +996,6 @@ fn updates_hastily(root: String) {
 // place hears of the signal that came meanwhile.
 fn goes_over_later(root: String) {
     let itself = "{root}/later-program"
-    make_link("/bin/sh", "{root}/later-sh")!
-    write_text(itself.copy(), "#!{root}/later-sh\nif [ \"$1\" = --internal-network-reads ]; then\necho asked >> '{root}/later-asked'\ncase $(grep -c asked '{root}/later-asked') in\n1) mv '{root}/later-sh' '{root}/later-away';;\n2) echo \"it can't go on: not yet\"; exit 1;;\nesac\nfi\nexec '{root}/calcite' \"$@\"\n")!
-    set_mode(itself.copy(), 0o755)!
     let g = Going.start(root, String("later"), String(TWO), true, itself: some(itself))
     g.until_said(String("Every server is up"))
     g.typed("update")
@@ -1214,8 +1224,8 @@ impl Task for Checked {
             26 => updates(self.root),
             27 => updates_asleep(self.root),
             28 => update_ends(self.root),
-            29 => stays_old(self.root, "stays-old", "case \"$1\" in --internal-network-reads) echo \"it can't go on: not today\"; exit 1;; esac", " (not today). It runs that"),
-            30 => stays_old(self.root, "older", "for a do shift; case \"$a\" in -Dcalcite.networkConsole=*) ;; *) set -- \"$@\" \"$a\";; esac; done", ". It runs that"),
+            29 => stays_old(self.root, "stays-old", " (not today). It runs that"),
+            30 => stays_old(self.root, "older", ". It runs that"),
             31 => updates_cold(self.root),
             32 => updates_crashed(self.root),
             33 => updates_no_more(self.root, "update-no-more", true),
@@ -1244,7 +1254,7 @@ pub fn main() {
     }
     rules()
     let root = temp_dir()!
-    _ = started_by_name(root.copy())
+    prepare_programs(root.copy())
     var threads = List<Thread>()
     for what in 0usize..40 { threads.push(unsafe { Thread.spawn(Checked { root: root.copy(), what: what }) }) }
     while let t = threads.pop() { t.join() }

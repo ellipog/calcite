@@ -98,7 +98,7 @@ export const CLIENT_NB: ClientDict = {
 		scenarioError: 'Klarte ikke å laste dette scenarioet.', scenarioSource: 'Kildekode på GitHub',
 		plan: 'Tid for forhåndsgenerering', radius: 'Radius for kvadratet, i blokker', estimate: 'Anslagene bygger på benchmark-tallene du har valgt. Diskhastighet, terreng og spillere som er pålogget, kan endre resultatet.',
 		search: 'Søk etter redstone, proxyer, locate …', tests: 'Testscenarioer', differences: 'Forskjeller', empty: 'Ingen treff. Det betyr ikke at funksjonen ikke støttes.',
-		coverage: 'Et testscenario viser hva vi sjekker, ikke om testen gikk gjennom.', more: 'Vis mer', reset: 'Tilbakestill',
+		coverage: 'Hvert scenario kjører de samme inndataene mot vanilla og Calcite i testriggen, og sammenligner pakker og lagret tilstand.', more: 'Vis mer', reset: 'Tilbakestill',
 		run: 'Kjør',
 		findDocs: 'Søk i dokumentasjonen', noDocs: 'Fant ingen sider eller avsnitt som passer.',
 		options: 'Innstillinger', review: 'Se over', appearance: 'Servermelding og ikon',
