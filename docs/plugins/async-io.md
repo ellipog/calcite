@@ -50,7 +50,7 @@ To cancel, keep the handle instead of discarding it and call `try kit.cancel_io(
 
 ## The calls
 
-Each call that starts work takes a callback number, such as `Loaded.callback()`, and returns an `AsyncOp` at once. The result comes back as a call to that `@io` handler at the start of a later tick, as an NBT compound: `ok`, and then `status`, `headers` and `body` for HTTP, `data` for files and socket messages, `rows` for SQL, or `error` when `ok` is false. `IoResult` reads it, with the body in `data`. The table names the `kit` function that wraps each call.
+Each call that starts work takes a callback number, such as `Loaded.callback()`, and returns an `AsyncOp` at once. The result comes back as a call to that `@io` handler at the start of a later tick, as an NBT compound: `ok`, and then `status`, `headers` and `body` for HTTP, `data` for files and socket messages, `rows` for SQL, or `error` when `ok` is false. `IoResult` reads it, with the body in `data`. Results that come in a tick with no time left for the plugin wait for the next tick and go ahead of newer ones. For sockets, up to 1,024 messages and 8 MiB of them can wait on the server. Past that they're dropped, and the log says so. The table names the `kit` function that wraps each call.
 
 Only the global instance can start `async_udp_listen`. The other calls work in both global and region callbacks. Starting one fails with `missing_capability` without its capability, and with `denied` while the plugin has 256 operations in flight. With `require-trusted-plugins=true`, `files` and `sqlite` are still granted on request, but `net_http`, `sockets` and `udp_listen` need the operator's grant in `plugins/capabilities.toml`.
 

@@ -50,7 +50,7 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 
 ## 呼び出し {#the-calls}
 
-処理を開始する各呼び出しは `Loaded.callback()` などのコールバック番号を受け取り、すぐに `AsyncOp` を返します。結果は後のティックの開始時に、その `@io` ハンドラーの呼び出しとして NBT コンパウンドで届きます：`ok` と、続いて HTTP では `status`、`headers`、`body`、ファイルとソケットのメッセージでは `data`、SQL では `rows`、`ok` が false の場合は `error` です。`IoResult` がこれを読み取り、本体は `data` に入ります。表には、各呼び出しをラップする `kit` の関数を記載しています。
+処理を開始する各呼び出しは `Loaded.callback()` などのコールバック番号を受け取り、すぐに `AsyncOp` を返します。結果は後のティックの開始時に、その `@io` ハンドラーの呼び出しとして NBT コンパウンドで届きます：`ok` と、続いて HTTP では `status`、`headers`、`body`、ファイルとソケットのメッセージでは `data`、SQL では `rows`、`ok` が false の場合は `error` です。`IoResult` がこれを読み取り、本体は `data` に入ります。プラグインの時間が残っていないティックに届いた結果は次のティックまで待ち、新しい結果より先に渡されます。ソケットについては、サーバー全体で 1,024 件、8 MiB までのメッセージが待てます。それを超えた分は破棄され、ログに記録されます。表には、各呼び出しをラップする `kit` の関数を記載しています。
 
 `async_udp_listen` を開始できるのはグローバルインスタンスだけです。他の呼び出しは、グローバルとリージョンのどちらのコールバックでも使えます。開始時に、必要な権限がなければ `missing_capability` で、プラグインの処理中の操作が 256 個ある間は `denied` で失敗します。`require-trusted-plugins=true` でも `files` と `sqlite` は要求すれば付与されますが、`net_http`、`sockets`、`udp_listen` は、サーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
 

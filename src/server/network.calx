@@ -560,7 +560,7 @@ import world.plugin_types.{plugin_types_id}
 import world.pos.{BlockPos, ChunkPos}
 import world.spawn_area.{NATURAL_RADIUS, SpawnArea}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, HeldView, ItemNote, held_changes, same_tag as same_data, slot_stack, slots_held, tag_bytes, whole_tag_bytes, with_slots}
-import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_BYTES, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, MAX_UNDO_ROW, ROW_ADD, ROW_BIOME, ROW_BLOCK, ROW_BOX, ROW_LINE, ROW_MIX, ROW_REMOVE, ROW_SET, ROW_SLOTS, ROW_TURN, SlotEdit, Turn, put_slot, row_at, slots_in}
+import world.edits.{CHUNK_ROOM, COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_BYTES, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_UNDO_ROW, ROW_ADD, ROW_BIOME, ROW_BLOCK, ROW_BOX, ROW_LINE, ROW_MIX, ROW_REMOVE, ROW_SET, ROW_SLOTS, ROW_TURN, SKIPS_PER_BLOCK, SlotEdit, Turn, put_slot, row_at, slots_in}
 import world.world_causes.{cause_bit}
 import world.mob.{MONSTER_OWN}
 import world.entity_data.{MOB_FLAGS, NO_AI_FLAG}
@@ -125491,9 +125491,8 @@ impl Network {
             // Placing one can take most of a tick and can't be split, so a world tries one a tick. The
             // others don't ask for their chunks before it's their turn.
             if let i = self.levels[d].edits.next_preview() { self.go_on_previewing(d, i) }
-            let working = self.levels[d].edits.working()
-            if working == 0 { continue }
-            let share = (MAX_EDIT_RATE / working).max(1)
+            if self.levels[d].edits.working() == 0 { continue }
+            let share = self.levels[d].edits.share()
             for i in 0..self.levels[d].edits.jobs.len() {
                 if self.levels[d].edits.jobs[i].phase >= EDIT_DONE { continue }
                 // A paused server calls no plugin, so what a stop then saved would have no undo.
@@ -125504,6 +125503,10 @@ impl Network {
                     continue
                 }
                 if self.levels[d].edits.jobs[i].previewing != none { continue }
+                if self.levels[d].edits.waits(i) {
+                    self.levels[d].edits.held_up(i, self.world.game_time)
+                    continue
+                }
                 if let area = self.levels[d].edits.jobs[i].copying { self.go_on_copying(d, i, area, share) } else { self.go_on_editing(d, i, share) }
                 self.levels[d].edits.jobs[i].close_row()
             }
@@ -125539,7 +125542,9 @@ impl Network {
         let before = self.levels[d].edits.jobs[i].done
         var left = most
         var moods = List<ChunkPos>()
-        let room = self.edit_limit(d, i)
+        let room = self.levels[d].edits.limit(i)
+        // Going past a block takes far less than setting one, so a few of those count as one.
+        var skips = 0
         var stuck = false
         var turned = Map<u32, u32>()
         while left > 0 and not stuck {
@@ -125554,7 +125559,7 @@ impl Network {
             }
             let turn = self.levels[d].edits.jobs[i].turn
             if self.levels[d].edits.jobs[i].keep and self.levels[d].edits.jobs[i].held() >= room {
-                self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
+                self.edit_full(d, i)
                 break
             }
             var r = if let ready = self.levels[d].edits.jobs[i].waiting.take() { ready } else if let t = turn { t.row(given) } else { given }
@@ -125604,7 +125609,7 @@ impl Network {
             var going = true
             while going and left > 0 {
                 if self.levels[d].edits.jobs[i].keep and self.levels[d].edits.jobs[i].held() >= room {
-                    self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
+                    self.edit_full(d, i)
                     stuck = true
                     break
                 }
@@ -125631,10 +125636,10 @@ impl Network {
                     continue
                 }
                 // The plugin asked for those a set leaves out to be left, so they're no conflicts.
-                if let states = only {
-                    if not states.value.has(old) { continue }
-                } else if r.expect != EDIT_ANY and r.expect != old {
-                    self.levels[d].edits.jobs[i].conflicts += 1
+                let missed = if let states = only { not states.value.has(old) } else { r.expect != EDIT_ANY and r.expect != old }
+                if missed {
+                    if only == none { self.levels[d].edits.jobs[i].conflicts += 1 }
+                    left += unspent(mut skips)
                     continue
                 }
                 var state = if let m = mix { m.value.pick(x, y, z) } else { r.state }
@@ -125647,7 +125652,10 @@ impl Network {
                         state = made
                     }
                 }
-                if old == state and not has_nbt { continue }
+                if old == state and not has_nbt {
+                    left += unspent(mut skips)
+                    continue
+                }
                 if self.levels[d].change_guarded(x, y, z) {
                     self.levels[d].edits.jobs[i].refuse()
                     continue
@@ -125705,6 +125713,7 @@ impl Network {
         self.levels[d].end_cause(was)
         // Reading definitions costs rate too, but does no work in the level.
         if self.levels[d].edits.jobs[i].done != before {
+            self.levels[d].edits.jobs[i].stuck = 0
             self.renavigate(d)
             self.heard_now(d)
         }
@@ -125713,10 +125722,9 @@ impl Network {
         }
     }
 
-    // How many bytes the `i`th edit in the level `d` may hold before its plugin's edits there have
-    // no more room.
-    fn edit_limit(self, d: usize, i: usize) -> usize {
-        return self.levels[d].edits.jobs[i].held() + self.levels[d].edits.room(self.levels[d].edits.jobs[i].plugin)
+    // Stops the `i`th edit in the level `d`, which has no more room, unless it waits for some.
+    fn edit_full(mut self, d: usize, i: usize) {
+        if not self.levels[d].edits.waits(i) { self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time) }
     }
 
     // Sends the biomes of the chunk at `pos` to those who have it.
@@ -126008,7 +126016,7 @@ impl Network {
             self.ask_plugin_chunks(d, missing)
             return
         }
-        let limit = self.edit_limit(d, i)
+        let limit = self.levels[d].edits.limit(i)
         let now = self.world.game_time
         self.levels[d].edits.jobs[i].done = 1
         let (rows, entities) = match self.levels[d].preview_feature(Json.Str(what.feature.copy()), x, y, z, what.seed) {
@@ -126040,7 +126048,7 @@ impl Network {
         self.levels[d].edits.jobs[i].phase = EDIT_RUNNING
         var left = self.levels[d].edits.jobs[i].rate.min(share)
         let ((x0, y0, z0), (x1, y1, z1)) = (here.min, here.max)
-        let limit = self.edit_limit(d, i)
+        let limit = self.levels[d].edits.limit(i)
         let stream = self.levels[d].edits.jobs[i].stream
         while left > 0 {
             let (cx, cz) = here.chunk
@@ -126073,6 +126081,7 @@ impl Network {
                 }
                 self.levels[d].edits.jobs[i].add_row(EditRow { x: x, y: y, z: z, state: state, data: data })
                 self.levels[d].edits.jobs[i].done += 1
+                self.levels[d].edits.jobs[i].stuck = 0
                 x += 1
                 if x > east {
                     x = west
@@ -126085,10 +126094,15 @@ impl Network {
             }
             here.next = (x, y, z)
             if self.levels[d].edits.jobs[i].held() >= limit {
+                if self.levels[d].edits.waits(i) { break }
                 self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
                 return
             }
             if y <= y1 { break }
+            if here.kinds != 0 and self.levels[d].edits.waits(i, CHUNK_ROOM) {
+                self.levels[d].edits.held_up(i, self.world.game_time)
+                break
+            }
             if here.kinds & COPY_BIOMES != 0 { self.copy_biomes(d, i, here, pos) }
             if here.kinds & COPY_ENTITIES != 0 {
                 let b = Aabb { min_x: f64(west), min_y: f64(y0), min_z: f64(north), max_x: f64(east) + 1.0, max_y: f64(y1) + 1.0, max_z: f64(south) + 1.0 }
@@ -126104,7 +126118,7 @@ impl Network {
                     }
                 }
                 for r in found {
-                    if self.levels[d].edits.jobs[i].held() >= limit or (stream and EDIT_BYTES + 4 + r.data.len() > MAX_UNDO_ROW) {
+                    if self.levels[d].edits.room(self.levels[d].edits.jobs[i].plugin) == 0 or (stream and EDIT_BYTES + 4 + r.data.len() > MAX_UNDO_ROW) {
                         self.levels[d].edits.jobs[i].finish(EDIT_STOPPED, self.world.game_time)
                         return
                     }
@@ -186145,6 +186159,13 @@ fn state_with(f: Facts, state: u32, kind: String, sets: List<(i32, Tag?)>, now: 
     return out
 }
 
+// What a block an edit left as it is gives back of its tick's blocks, with `skips` since the last
+// that gave nothing.
+fn unspent(skips: mut i32) -> i32 {
+    skips = (skips + 1) % SKIPS_PER_BLOCK
+    return if skips == 0 { 0 } else { 1 }
+}
+
 fn data_cost(bytes: usize) -> i32 {
     return i32.wrap((bytes / 8).min(1048576))
 }
@@ -190428,6 +190449,8 @@ impl Network {
             d.host.bindings.worlds = some(worlds)
             d.host.bindings.online = some(directory)
             d.host.bindings.profiles = some(profiles)
+            // The last a plugin can read of its edits and of the changes it watches, before the save.
+            if event == EVENT_SERVER_STOPPING { d.host.bindings.levels = some(LentLevels.of(self.levels)) }
             if let loan = whole { bind_whole(mut d.host, loan) }
             d.host.bindings.conn_snapshots = some(conn_snaps)
             d.host.new_tick()
@@ -190435,6 +190458,7 @@ impl Network {
             d.host.leave_tick()
             if whole != none { drawn = unbind_whole(mut d.host) }
             d.host.bindings.conn_snapshots = none
+            d.host.bindings.levels = none
             d.host.bindings.profiles = none
             d.host.bindings.online = none
             d.host.bindings.worlds = none

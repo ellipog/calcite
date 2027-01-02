@@ -39,7 +39,7 @@ import plugin.abi_v1.{EVENT_PLAYER_LEVEL_CHANGE, CALL_KIND_DIALOG, CAP_WHOLE_WOR
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, FEATURE_WEB, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_LIVE, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
 import plugin.abi_v1.{COMMAND_ANSWER_UNKNOWN}
-import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
+import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, FILE_OP_READ, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE, EVENT_PHANTOM_SPAWN}
 import plugin.abi_v1.{PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_4}
@@ -49,7 +49,7 @@ import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED, EVENT_SERVICE
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_CHAT, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_BLOCK_CONTACT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_CLIENT_TICK_END, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
 import plugin.abi_v1.{EVENT_EXPERIENCE_ORB_RULES, EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
-import plugin.async_io.{Completion, IoTape, MemoryTape}
+import plugin.async_io.{Completion, IoQueue, IoTape, MemoryTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
@@ -157,7 +157,7 @@ import std.fs.{FileLock, kind as file_kind, list, make_dir_all, read_text, remov
 import std.panic.{Panic, isolate, pop_context}
 import std.path.{file_name, join}
 import std.plugin.{Stop, memory}
-import std.thread.{Task, set_name as thread_name}
+import std.thread.{Task, set_name as thread_name, sleep}
 import std.time.{Instant, Timestamp}
 import std.toml
 import storage.generators.{CONFIGS_MAX, GeneratorPin, PACK_PART, PinPart, PinProblem, PinnedDimension, compare_pins, pin_problems}
@@ -4024,7 +4024,7 @@ fn chunk_event_handles_after_restart() {
 }
 
 // A runtime whose plugins do nothing but say what they're called for: a message's channel, or
-// 100 and a task's callback.
+// 100 and a task's callback, or 300 and a request's.
 struct MailRuntime {
     got: Sender<u64>
 }
@@ -4038,6 +4038,7 @@ impl Runtime for MailRuntime {
         if kind == CALL_KIND_MESSAGE { self.got.send(subject) }
         if kind == CALL_KIND_TASK { self.got.send(100 + subject) }
         if kind == CALL_KIND_EVENT and subject == u64(EVENT_VIRTUAL_MENU) { self.got.send(200) }
+        if kind == CALL_KIND_ASYNC { self.got.send(300 + subject) }
         return 0
     }
     fn unload(mut self, handle: u64) {}
@@ -4407,6 +4408,109 @@ fn a_task_skipped_for_time_runs_the_next_tick() {
     host.plugins[0].guard.disabled = false
     host.plugins[0].backend = Backend.None
     assert(not host.out_of_time(0, Outcome { status: none, fault: none, micros: 0 }), "a missing backend isn't out of time")
+}
+
+// Has the tick's deadline stop the next call into the first plugin.
+fn stop_next(host: mut PluginHost) { host.plugins[0].guard.force_clock(some(Clocked { ms: 10, fault: CLOCK_CUTOFF })) }
+
+@test
+fn a_message_the_tick_stopped_comes_once_more() {
+    var rx = Receiver<u64>()
+    var host = mail_host("cut-mail", rx.sender())
+    host.mail.push_last(letter(1))
+    host.new_tick()
+    stop_next(mut host)
+    host.global_services(1, 1, 0, Snapshot {})
+    assert(all_got(mut rx) == [1u64] and host.late.len() == 1 and host.plugins[0].guard.faults == 0, "{host.late.len()} wait")
+    // It goes ahead of a newer one, and runs though the tick has no time left, which the newer one waits for.
+    host.mail.push_last(letter(2))
+    host.new_tick(1)
+    host.global_services(2, 2, 0, Snapshot {})
+    let again = all_got(mut rx)
+    assert(again == [1u64], "the stopped one alone: {again}")
+    host.new_tick()
+    host.global_services(3, 3, 0, Snapshot {})
+    let next = all_got(mut rx)
+    assert(next == [2u64] and host.late.is_empty(), "then the newer one: {next}")
+}
+
+@test
+fn a_task_the_tick_stopped_runs_once_more() {
+    var rx = Receiver<u64>()
+    var host = mail_host("cut-task", rx.sender())
+    host.new_tick()
+    host.global_services(1, 1, 0, Snapshot {})
+    var once = 0u64
+    if let s = mut host.services {
+        let now = s.value.task_tick()
+        let (status, id) = s.value.scheduler.schedule(String("mail"), Follows.Global, now, 1, 0, 1, [])
+        assert(status == STATUS_OK)
+        once = id
+    }
+    host.new_tick()
+    stop_next(mut host)
+    host.global_services(2, 2, 0, Snapshot {})
+    assert(all_got(mut rx) == [101u64])
+    assert(host.services!.value.scheduler.count(String("mail")) == 1, "it can still be cancelled by its handle {once}")
+    host.new_tick(1)
+    host.global_services(3, 3, 0, Snapshot {})
+    let again = all_got(mut rx)
+    assert(again == [101u64] and host.services!.value.scheduler.count(String("mail")) == 0, "once more, though the tick has no time left: {again}")
+
+    // One that repeats just waits for its turn.
+    if let s = mut host.services {
+        let now = s.value.task_tick()
+        assert(s.value.scheduler.schedule(String("mail"), Follows.Global, now, 1, 3, 2, []).0 == STATUS_OK)
+    }
+    for tick in 4i64..8 {
+        host.new_tick()
+        if tick == 4 { stop_next(mut host) }
+        host.global_services(tick, tick, 0, Snapshot {})
+        let got = all_got(mut rx)
+        assert(got == (if tick == 4 or tick == 7 { [102u64] } else { [] }), "tick {tick}: {got}")
+    }
+
+    // One a hot restart carried.
+    host.carried_due.push(Firing { plugin: String("mail"), id: 90, follows: Follows.Global, callback: 4, captures: [], order: 90, due: 7, period: 0 })
+    for tick in 0..3 {
+        host.new_tick()
+        if tick == 0 { stop_next(mut host) }
+        host.world_services(Snapshot {})
+        let got = all_got(mut rx)
+        assert(got == (if tick < 2 { [104u64] } else { [] }), "turn {tick}: {got}")
+    }
+}
+
+@test
+fn a_result_the_tick_had_no_time_for_comes_the_next() {
+    var rx = Receiver<u64>()
+    var host = mail_host("late-io", rx.sender())
+    var tape = MemoryTape.recording()
+    host.use_set_clock()
+    // The first takes all of a budget of 10 ms.
+    assert(host.set_call_time("mail", 10000000, 0))
+    if let s = mut host.services {
+        var direct: IoQueue? = none
+        for callback in 1u32..4 { assert(s.value.io.file(mut direct, "mail", FILE_OP_READ, "none", [], callback).0 == STATUS_OK) }
+    }
+    var came = List<Completion>()
+    for _ in 0..2000 {
+        came.extend(host.cut_io(mut tape))
+        if came.len() == 3 { break }
+        unsafe { sleep(1000000) }
+    }
+    assert(came.len() == 3, "{came.len()} results")
+    host.new_tick()
+    for c in came { host.complete_io(c) }
+    assert(all_got(mut rx) == [301u64] and host.late_io.len() == 2 and host.plugins[0].guard.faults == 0, "{host.late_io.len()} wait")
+    for (tick, want) in [(1i64, 302u64), (2, 303)] {
+        host.new_tick()
+        for c in host.cut_io(mut tape) { host.complete_io(c) }
+        let got = all_got(mut rx)
+        assert(got == [want], "tick {tick}: {got}")
+    }
+    host.new_tick()
+    assert(host.cut_io(mut tape).is_empty() and host.services!.value.io.handles_of("mail").is_empty(), "each comes once")
 }
 
 @test
@@ -5113,6 +5217,9 @@ pub struct PluginHost {
     late: List<Delivery> = []
     late_bytes: usize = 0
     late_full: bool = false
+    // Results of requests that wait for the same, and how many bytes of them are sockets' messages.
+    late_io: List<Completion> = []
+    late_io_bytes: usize = 0
     // Whether half of the room for them was taken as this tick began.
     late_crowded: bool = false
     // The players whose plugin data is loaded, as of the last tick.
@@ -9741,7 +9848,7 @@ impl PluginHost {
             for (handler, count) in p.guard.due_cut(self.permission_tick) { self.notices.push(Notice.CutOff(p.manifest.id.copy(), handler.copy(), count)) }
             if let line = p.guard.due_refusals(self.permission_tick) { self.notices.push(Notice.Log(p.manifest.id.copy(), LOG_LEVEL_WARN, line)) }
         }
-        if self.late.is_empty() { self.late_full = false }
+        if self.late.is_empty() and self.late_io.is_empty() { self.late_full = false }
         self.late_crowded = self.late.len() >= MAX_BEHIND or self.late_bytes >= MAX_BEHIND_BYTES
         // They go ahead of what was sent since, so each sender's messages stay in order.
         while let d = self.late.pop() {
@@ -10588,6 +10695,7 @@ impl PluginHost {
         self.late.retain(|d| d.message.plugin != id and d.message.from_plugin != id)
         self.late_bytes = 0
         for d in self.late { self.late_bytes += d.message.payload.len() }
+        self.late_io.retain(|c| c.plugin != id)
         if let s = mut self.services {
             s.value.remove_plugin(id)
         }
@@ -11127,8 +11235,17 @@ impl PluginHost {
             self.settings.probation = false
             if let s = mut self.services { s.value.release_work() }
         }
-        if let s = mut self.services { return s.value.cut(mut tape) }
-        return []
+        // Those the last tick had no time for, before what's come in since.
+        var out = List<Completion>()
+        var waiting = List<u64>()
+        for c in self.late_io {
+            waiting.push(c.op)
+            out.push(c.copy())
+        }
+        self.late_io.clear()
+        self.late_io_bytes = 0
+        if let s = mut self.services { out.extend(s.value.cut(mut tape, waiting)) }
+        return out
     }
 
     /// Tests only: has the disk take `ns` over each data folder call from now on, `held` as if the
@@ -11165,8 +11282,23 @@ impl PluginHost {
         var input = List<u8>()
         put_u64_le(mut input, c.op)
         // Completion delivery is a one-shot handoff before the simulation tick.
-        _ = self.call(i, "async", scope, Budget.Tick, CALL_KIND_ASYNC, u64(c.callback), input, tick_limited: false)
+        let out = self.call(i, "async", scope, Budget.Tick, CALL_KIND_ASYNC, u64(c.callback), input, tick_limited: false)
         self.clear_region()
+        if self.out_of_time(i, out) { self.hold_io(c) }
+    }
+
+    // Keeps a result for the next tick. A plugin has only so many requests under way, which bounds
+    // theirs, but a socket can bring any number of messages.
+    fn hold_io(mut self, c: Completion) {
+        let streams = if let s = self.services { s.value.io.streams(c.op) } else { false }
+        if streams {
+            if self.late_io.len() >= MAX_RETAINED or c.result.len() > MAX_RETAINED_BYTES.saturating_sub(self.late_io_bytes) {
+                self.say_dropped(c.plugin)
+                return
+            }
+            self.late_io_bytes += c.result.len()
+        }
+        self.late_io.push(c.copy())
     }
 
     pub fn clear_region(mut self) {
@@ -11198,12 +11330,16 @@ impl PluginHost {
         let keeps_up = not (self.late_crowded and self.plugins[i].guard.behind)
         let puts_off = keeps_up and self.plugins[i].guard.mailed and not self.plugins[i].guard.waits and not self.plugins[i].guard.tick_below_percent(90)
         if puts_off { self.plugins[i].guard.waits = true }
-        let out = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload)
+        let out = self.call(i, "message", scope, Budget.Tick, CALL_KIND_MESSAGE, u64(d.message.channel), d.message.payload, tick_limited: not d.stopped)
         // Only what was set here, as the call itself can use up the time for holding the tick.
         if puts_off { self.plugins[i].guard.waits = false }
         if out.ran { self.plugins[i].guard.mailed = true }
         self.clear_region()
-        if self.out_of_time(i, out) { self.hold(d) }
+        if cut_off(out) {
+            var again = d
+            again.stopped = true
+            self.hold(again)
+        } else if self.out_of_time(i, out) { self.hold(d) }
     }
 
     // Whether the call was skipped before entry because this tick had no time left for it.
@@ -11223,24 +11359,28 @@ impl PluginHost {
             return
         }
         if let s = mut self.services { s.value.post.dropped += 1 }
+        self.say_dropped(d.message.plugin)
+    }
+
+    fn say_dropped(mut self, plugin: String) {
         if self.late_full { return }
         self.late_full = true
-        self.notices.push(Notice.Log(d.message.plugin.copy(), LOG_LEVEL_WARN, String("Messages are being dropped: too many wait for a tick with time left to deliver them")))
+        self.notices.push(Notice.Log(plugin.copy(), LOG_LEVEL_WARN, String("Messages are being dropped: too many wait for a tick with time left to deliver them")))
     }
 
     // Tasks stay scheduled until taken here, so a cancellation accepted since the global phase
     // still stops them.
     fn fire(mut self, task: u64, regional: bool = false) {
         let firing = if let s = mut self.services { s.value.take_for_play(task, self.awaiting_play) } else { none }
-        let f = firing else return
+        var f = firing else return
         // A stale regional list must not run a converted global one-shot,
         // even if the global tick ran out of time and put it back.
-        if not (regional and f.follows == Follows.Global) and self.fire_taken(f) { return }
+        if not (regional and f.follows == Follows.Global) and self.fire_taken(mut f) { return }
         if let s = mut self.services { s.value.scheduler.put_back(f) }
     }
 
     // False if a one-shot needs another turn.
-    fn fire_taken(mut self, f: Firing) -> bool {
+    fn fire_taken(mut self, f: mut Firing) -> bool {
         let i = self.find(f.plugin) else return true
         // A one-shot can present an approved roll. Its original due tick
         // survives put_back, so a run of late ticks cannot keep it waiting
@@ -11265,7 +11405,7 @@ impl PluginHost {
         if not bound { return f.on_leave == none }
         let scope = if f.follows == Follows.Global { SCOPE_GLOBAL } else { SCOPE_REGION }
         if scope == SCOPE_GLOBAL { self.bindings.pause_owner = some(u32.wrap(i)) }
-        let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures, tick_limited: not overdue, task_id: f.id)
+        let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures, tick_limited: not overdue and not f.stopped, task_id: f.id)
         self.bindings.pause_owner = none
         if let ticks = out.effects.value.pause_hold {
             if out.fault == none and out.status != none and out.code() >= 0 {
@@ -11274,6 +11414,10 @@ impl PluginHost {
             }
         }
         self.clear_region()
+        if cut_off(out) {
+            f.stopped = true
+            return false
+        }
         return not self.out_of_time(i, out)
     }
 
@@ -11328,8 +11472,9 @@ impl PluginHost {
         }
         held.reverse()
         self.carried_due = held
-        while let f = taken.pop() {
-            if not self.fire_taken(f) and f.period == 0 { self.carried_due.push(f) }
+        while let next = taken.pop() {
+            var f = next
+            if not self.fire_taken(mut f) and f.period == 0 { self.carried_due.push(f) }
         }
         let tasks = self.due.copy()
         self.due.clear()
@@ -11465,6 +11610,11 @@ impl PluginHost {
     fn drain_logs(mut self, p: mut Plugin) {
         drain_logs_into(mut self.notices, mut p)
     }
+}
+
+// Whether the tick's deadline stopped the call partway. Nothing it queued is kept, and it's no fault.
+fn cut_off(out: Outcome) -> bool {
+    return out.ran and out.status == none and out.fault == none and not out.outer and out.reject_reason == none
 }
 
 // The lines plugin `p` logged, as notices.
