@@ -13,13 +13,15 @@ import server.alloc_trim.{BgTrim, idle_pool}
 import server.configuration.{Configuration}
 import server.link.{Link}
 import server.network.{ALLOC_IDLE_TICKS, AllocTrimGate, LoginSettings, Network, StatusInfo}
-import server.play.{World}
+import server.play.{World, WorldState}
 import server.status.{ServerStatus}
 import std.env.{os}
 import std.fs.{read_text}
 import std.net.{Net}
 import std.pool.{workers}
 import std.thread
+import world.clocks.{Clocks}
+import world.weather.{Weather}
 
 extern "C" {
     // With `what` 0, 1 where the program is on Calx's allocator.
@@ -55,12 +57,16 @@ fn fill() {
     }
 }
 
-// Runs an empty server past its idle trims.
-fn idle() {
+fn make_server() -> Network {
     let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: false, prevent_proxy_connections: false, velocity_secret: none }
     let status = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("CAL-3149"), 20, none), motd: "CAL-3149" }
     let config = Configuration.new("calcite", [], [], Registries { synced: [], builtin: [] }, [])
-    var server = Network.new(Link.live(Net.new()!), status, settings, Language.empty(), Services.offline(), config, World.defaults())
+    return Network.new(Link.live(Net.new()!), status, settings, Language.empty(), Services.offline(), config, World.defaults())
+}
+
+// Runs an empty server past its idle trims.
+fn idle() {
+    var server = make_server()
     var now: u64 = 1000000000
     for _ in 0u32..(ALLOC_IDLE_TICKS + 110) {
         server.tick(now)
@@ -130,7 +136,37 @@ fn test_sweep_still_running() {
     }
 }
 
+// Once it's up, a server everyone has left walks its memory on the worker, also with every chunk
+// unloaded, which is how most are left: the walk took a tick over 100 ms on one people had explored.
+// So do the two after it, and the one as it pauses. None of them waits for the one before.
+fn test_no_tick_walks_the_memory() {
+    var server = make_server()
+    server.server_started()
+    var now: u64 = 1000000000
+    var ticks = 0
+    while server.swept_aside_for_test() < 3 {
+        assert(ticks < 5000, "after {ticks} ticks only {server.swept_aside_for_test()} of the 3 walks went to the worker")
+        server.tick(now)
+        now += 50000000
+        ticks += 1
+        unsafe { thread.sleep(200000) }
+    }
+    assert(server.alloc_trim_count() == 1, "the idle server trimmed {server.alloc_trim_count()} times, not once")
+
+    var pausing = make_server()
+    pausing.set_world_state(WorldState { weather: Weather(), clocks: Clocks.new([]), borders: [], pause_when_empty: 1, seeds: [] })
+    pausing.server_started()
+    for _ in 0..30 {
+        pausing.tick(now)
+        now += 50000000
+    }
+    assert(pausing.alloc_trim_count() == 1, "the pausing server trimmed {pausing.alloc_trim_count()} times, not once")
+    assert(pausing.swept_aside_for_test() == 1, "the pausing server walked its memory in a tick")
+    println("ok test_no_tick_walks_the_memory")
+}
+
 pub fn main() {
+    test_no_tick_walks_the_memory()
     test_sweep_still_running()
     if os() == "linux" and unsafe { cx_alloc_trim_test(0, 0) } == 1 {
         test_idle_trim_reaches_the_pool()

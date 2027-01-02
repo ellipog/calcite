@@ -95,7 +95,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## worldgen_add_entity
 
-Fügt dem gerade generierten Chunk eine Entität hinzu.
+Fügt dem gerade generierten Chunk eine Entität hinzu. Für eine Übernahme mit `worldgen_generator` in `structure_starts` und `biomes` nicht verfügbar.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -108,14 +108,14 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
 | `kind` | [`handle:registry_entry`](README.md#handles) | Der Entitätstyp. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Die Position innerhalb des Chunks. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Die Position innerhalb des Chunks. In `features` sind für eine Übernahme mit `worldgen_generator` auch die acht Chunks darum herum erlaubt. |
 | `nbt` | `bytes` | Zusätzliche NBT-Daten der Entität oder ein leerer Wert. |
 
 Gibt bei Erfolg 0 zurück.
 
 ## worldgen_add_block_entity
 
-Fügt dem gerade generierten Chunk eine Blockentität hinzu.
+Fügt dem gerade generierten Chunk eine Blockentität hinzu. In `initial_mobs` nicht verfügbar, für eine Übernahme mit `worldgen_generator` auch nicht in `structure_starts` und `biomes`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position innerhalb des Chunks. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position innerhalb des Chunks. In `features` sind für eine Übernahme mit `worldgen_generator` auch die acht Chunks darum herum erlaubt. |
 | `nbt` | `bytes` | Die NBT-Daten der Blockentität. |
 
 Gibt bei Erfolg 0 zurück.
@@ -187,7 +187,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## worldgen_claim
 
-Erweitert oder ersetzt ausgewählte Phasen der Chunk-Generierung einer Dimension. Spawnpunktbestimmung und Struktursuche lassen sich nur ersetzen. Eine Wrapper-Maske mit einer dieser Operationen liefert `bad_argument`. Verwende für einen vollständigen Generator über alle Dimensionen hinweg dieselbe Maske mit leerem Ziel oder `*`. Eine ältere Übernahme der Weltgenerierung umfasst nur das Gelände. `complete` erfordert `complete_worldgen`, den Ersetzungsmodus, eine benannte Dimension und die Maske 512 allein. Ansprüche auf andere Chunk-Phasen in dieser Dimension, auch mit Platzhalter, und auf Feature-Typen führen zu `conflict`. Spawnposition (128) und Struktursuche (256) lassen sich daneben jeweils mit einem eigenen Anspruch registrieren.
+Erweitert oder ersetzt ausgewählte Phasen der Chunk-Generierung einer Dimension. Spawnpunktbestimmung, Struktur- und Biomsuche sowie Grundhöhen lassen sich nur ersetzen. Eine Wrapper-Maske mit einer dieser Operationen liefert `bad_argument`. Verwende für einen vollständigen Generator über alle Dimensionen hinweg dieselbe Maske mit leerem Ziel oder `*`. Eine ältere Übernahme der Weltgenerierung umfasst nur das Gelände. `complete` erfordert `complete_worldgen`, den Ersetzungsmodus, eine benannte Dimension und die Maske 512 allein. Ansprüche auf andere Chunk-Phasen in dieser Dimension, auch mit Platzhalter, und auf Feature-Typen führen zu `conflict`. Spawnposition (128) und Struktursuche (256) lassen sich daneben jeweils mit einem eigenen Anspruch registrieren.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -202,7 +202,7 @@ int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_
 | `target` | `str` | Dimensionskennung, ein leerer Wert oder `*` für alle Dimensionen. |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | Erweitern oder ersetzen. |
 | `priority` | `i32` | Bei höherer Priorität wird ein Wrapper früher ausgeführt und eine Ersatzimplementierung bevorzugt. |
-| `stages` | `u32` | Ein Bit pro `WorldgenStage`, Bit 7 für die Spawnpunktbestimmung und Bit 8 für die Struktursuche. Bit 4 ist keine eigene Phase. Null und unbekannte Bits sind ungültig. Beansprucht dieses Plugin dieselbe Phase oder Operation für dasselbe Ziel erneut, entsteht ein Konflikt. |
+| `stages` | `u32` | Ein Bit pro `WorldgenStage`, Bit 7 für die Spawnpunktbestimmung, Bit 8 für die Struktursuche, Bit 10 für Grundhöhen und Bit 12 für die Biomsuche. Bit 4 ist keine eigene Phase. Null und unbekannte Bits sind ungültig. Beansprucht dieses Plugin dieselbe Phase oder Operation für dasselbe Ziel erneut, entsteht ein Konflikt. |
 
 Ergebnis: [`handle:provider`](README.md#handles). Die Übernahme.
 
@@ -331,3 +331,347 @@ int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 Ergebnis: `bytes`. Die Konfiguration, leer, wenn es keine gibt.
+
+## worldgen_generator
+
+Beansprucht die ausgewählten Phasen für einen vollständigen Generator. Vanilla wird in ihnen nie generiert, daher liefert `provider_call_vanilla` dort `unsupported`. Wrapper anderer Plugins laufen um das Ergebnis des Generators herum. Schlägt der Generator fehl oder wird er deaktiviert, warten neue Chunks der Dimension, und weder Vanilla noch ein anderes Plugin springt ein. Biete seine Einstellungen mit `worldgen_config_offer` an.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.190 | global, nur in der Ladephase | `providers` | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `target` | `str` | Dimensionskennung, ein leerer Wert oder `*` für alle Dimensionen. |
+| `priority` | `i32` | Unter Ersatzimplementierungen gewinnt die höhere Priorität. |
+| `stages` | `u32` | Dieselbe Maske wie bei `worldgen_claim`, mit mindestens einer Chunk-Phase. |
+
+Ergebnis: [`handle:provider`](README.md#handles). Die Übernahme.
+
+## worldgen_block_get
+
+Ein Block des gerade generierten Chunks, mit den Abschnitten und Blöcken, die dieser Aufruf selbst geschrieben hat. In `features` lassen sich auch die acht Chunks darum herum lesen, im Zustand zu Beginn des Aufrufs. Ihr Gelände und ihre Höhlen sind immer vorhanden, ihre eigenen Features vielleicht noch nicht. Nach `provider_call_vanilla` wird das Ergebnis von Vanilla gelesen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 622 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Der Block. |
+
+Ergebnis: `u32`. Die ID des Blockzustands.
+
+## worldgen_block_set
+
+Setzt einen Block im Chunk, der dekoriert wird, oder in einem der acht Chunks darum herum, nur in `features`. Die Blöcke werden nach den Abschnitten dieses Aufrufs gesetzt, in der Reihenfolge der Aufrufe. Wird ein ganzer Abschnitt geschrieben, entfallen die vorher darin gesetzten Blöcke.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Der Block. |
+| `state` | `u32` | Die ID des Blockzustands. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Wie die Änderung angewendet wird, meist `clients`. |
+
+Gibt bei Erfolg 0 zurück.
+
+## worldgen_section_read_at
+
+Ein ganzer Abschnitt, gelesen wie die Blöcke mit `worldgen_block_get`. In `features` lassen sich auch die acht Chunks um den Chunk herum lesen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `chunk_x` | `i32` | Die X-Koordinate des Chunks. |
+| `section_y` | `i32` | Der Y-Index des Abschnitts. |
+| `chunk_z` | `i32` | Die Z-Koordinate des Chunks. |
+
+Ergebnis: [`layout:ChunkSection`](types.md#chunksection). Der Abschnitt.
+
+## worldgen_schedule_tick
+
+Plant einen Block- oder Flüssigkeits-Tick, der läuft, sobald der Chunk in der Welt geladen ist. Möglich in `terrain`, `surface_and_carvers`, `carvers` und `features`. Nur `features` erreicht die acht Chunks um den Chunk herum.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Der Block. |
+| `target` | [`handle:registry_entry`](README.md#handles) | Der Block oder die Flüssigkeit des Ticks. Der Tick entfällt, wenn dort beim Ausführen etwas anderes ist. |
+| `priority` | `i32` | Die Tick-Priorität von Vanilla, von -3 (zuerst) bis 3 (zuletzt). Null für Flüssigkeiten. |
+
+Gibt bei Erfolg 0 zurück.
+
+## worldgen_place_feature
+
+Platziert ein platziertes Feature oder, wenn es keines mit dieser ID gibt, ein Feature, nur in `features`. Das geschieht nach dem Ende des Aufrufs, in der Reihenfolge mit den gesetzten Blöcken. Spätere Lesezugriffe im Aufruf sehen es also nicht. Liefert `not_found`, wenn die Datenpakete keines von beiden haben. `budget_exceeded`, sobald eine Phase eines Chunks 256 Features und Vorlagen hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `id` | `str` | Die ID des Features. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Der Ausgangspunkt, im Chunk oder in einem der acht darum herum. |
+| `seed` | `i64` | Der Seed seiner Zufallszahlen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## worldgen_place_template
+
+Platziert eine Strukturvorlage, nur in `features`, nach dem Ende des Aufrufs und in der Reihenfolge mit den gesetzten Blöcken. Blöcke außerhalb des Chunks und der acht darum herum entfallen. Platziere eine größere Vorlage daher von jedem Chunk aus, in den sie reicht. Eine fehlende Vorlage führt zu einer Warnung im Log. `budget_exceeded`, sobald eine Phase eines Chunks 256 Features und Vorlagen hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 627 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `id` | `str` | Die ID der Vorlage. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Ecke der Vorlage, bis zu 512 Blöcke vom Chunk entfernt. |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Die Spiegelung, die zuerst angewendet wird. |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Die Drehung nach der Spiegelung. |
+| `integrity` | `f32` | Der Anteil der Blöcke, der erhalten bleibt, von 0 bis 1. |
+| `seed` | `i64` | Der Seed ihrer Zufallszahlen. |
+| `entities` | `bool` | Ob die Entitäten der Vorlage hinzugefügt werden. |
+
+Gibt bei Erfolg 0 zurück.
+
+## worldgen_place_vanilla
+
+Führt Teile der Arbeit von Vanilla über dem Ergebnis des Aufrufs aus. `structures` und `features` sind in `features` möglich, in der Reihenfolge mit den gesetzten Blöcken. `carvers` ist in `surface_and_carvers` möglich und bewirkt nichts, wenn ein Plugin die Phase `carvers` beansprucht. Andere Kombinationen liefern `wrong_phase`. Ein Teil, der in diesem Aufruf schon angefordert wurde oder mit `provider_call_vanilla` lief, liefert `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 628 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `parts` | [`enum:VanillaPart`](types.md#vanillapart) | Was ausgeführt wird. |
+
+Gibt bei Erfolg 0 zurück.
+
+## worldgen_start_structure
+
+Fordert an, dass eine Struktur im Chunk beginnt, nur in `structure_starts`. Vanilla ordnet ihre Teile an, auf den Höhen von `base_height`, wenn ein Plugin diese beansprucht. Eine Struktur, die dort schon beginnt oder nicht passt, entfällt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 629 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `structure` | [`handle:registry_entry`](README.md#handles) | Die Struktur. |
+| `any_biome` | `bool` | Ob die Biomprüfung der Struktur übersprungen wird. |
+
+Gibt bei Erfolg 0 zurück.
+
+## worldgen_biome_at
+
+Das Biom, das der Vanilla-Generator der Dimension an einem Block hat, überall in der Welt. Eigene Biome sind nicht enthalten. Es gelten die Einstellungen der Dimension aus den Datenpaketen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Der Block. |
+
+Ergebnis: `u32`. Die Laufzeit-ID des Bioms, wie in `ChunkSection`.
+
+## worldgen_climate
+
+Das Klima, das der Vanilla-Generator der Dimension an einem Block hat, überall in der Welt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 631 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Der Block. |
+
+Ergebnis: [`layout:ClimatePoint`](types.md#climatepoint). Das Klima.
+
+## worldgen_height_at
+
+Die Höhe des Grundgeländes von Vanilla in einer Spalte, überall in der Welt, vor Oberflächenregeln, Höhlen und Features.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 632 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `x` | `i32` | X-Koordinate des Blocks. |
+| `z` | `i32` | Z-Koordinate des Blocks. |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | Die Höhenkarte. |
+
+Ergebnis: `i32`. Die Y-Koordinate über dem höchsten Block, der zählt.
+
+## worldgen_column_read
+
+Die Blöcke des Grundgeländes von Vanilla in einer Spalte, überall in der Welt, vor Oberflächenregeln, Höhlen und Features.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 633 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `x` | `i32` | X-Koordinate des Blocks. |
+| `z` | `i32` | Z-Koordinate des Blocks. |
+
+Ergebnis: `bytes`. Eine Blockzustands-ID pro Block als `u32` in Little-Endian-Reihenfolge, von der niedrigsten Y-Koordinate der Welt aufwärts.
+
+## worldgen_sea_level
+
+Der Meeresspiegel des Vanilla-Generators der Dimension.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 634 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
+```
+
+Ergebnis: `i32`. Die Y-Koordinate.
+
+## worldgen_data_write
+
+Bewahrt Daten dieses Plugins mit dem gerade generierten Chunk auf. Spätere Phasen lesen sie mit `worldgen_data_read`. Sobald der Chunk in der Welt ist, noch vor seinem Ereignis `chunk_load`, sind es die gespeicherten Daten des Chunks, die `data_read` unter demselben Schlüssel findet. In `structure_starts`, `biomes` und `complete` nicht verfügbar.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 635 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `key` | `str` | Der Schlüssel, wie bei `data_write`. Erneutes Schreiben ersetzt die Daten. |
+| `value` | `bytes` | Ein unbenannter NBT-Compound, bis zu 65536 Bytes und 508 Ebenen tief. |
+
+Gibt bei Erfolg 0 zurück.
+
+## worldgen_data_read
+
+Liest Daten, die eine frühere Phase oder dieser Aufruf mit einem Chunk aufbewahrt hat. In `features` lassen sich auch die acht Chunks um den Chunk herum lesen. Liefert `not_found`, wenn es keine gibt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 636 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `chunk_x` | `i32` | Die X-Koordinate des Chunks. |
+| `chunk_z` | `i32` | Die Z-Koordinate des Chunks. |
+| `key` | `str` | Der Schlüssel. |
+
+Ergebnis: `bytes`. Der NBT-Compound.
+
+## worldgen_cache_get
+
+Bytes, die ein beliebiger Arbeitsthread der Weltgenerierung mit `worldgen_cache_put` für diese Übernahme und Welt aufbewahrt hat. Liefert `not_found` für einen Schlüssel, der nie aufbewahrt oder aus Platzgründen entfernt wurde. Sei also immer bereit, den Wert neu zu berechnen. Der erste Aufruf, der einen Schlüssel nicht findet, soll ihn berechnen: Andere, die danach fragen, warten, bis er aufbewahrt ist oder dieser Aufruf endet. Aufrufe für Spawnpunkt und Suche warten nicht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 637 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `key` | `bytes` | Der Schlüssel, 1 bis 64 Bytes. |
+
+Ergebnis: `bytes`. Die Bytes.
+
+## worldgen_cache_put
+
+Teilt Bytes mit allen Arbeitsthreads der Weltgenerierung für diese Übernahme und Welt, bis sie aus Platzgründen entfernt werden oder der Server stoppt. Die Bytes dürfen nur vom Schlüssel, vom Seed und von den Einstellungen abhängen, sonst unterscheiden sich die Chunks von Lauf zu Lauf. Ist der Schlüssel schon belegt, bleiben die ersten Bytes. Liefert `unsupported`, wo nichts geteilt werden kann.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 638 | 1.190 | worldgen | keine | `worldgen` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `key` | `bytes` | Der Schlüssel, 1 bis 64 Bytes. |
+| `value` | `bytes` | Bis zu 16777216 Bytes. |
+
+Gibt bei Erfolg 0 zurück.

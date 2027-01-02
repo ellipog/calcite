@@ -3,8 +3,8 @@
 ///
 /// By default (`require-trusted-plugins=false`), a plugin gets the known capabilities it asks for
 /// in `plugin.toml` unless `deny` in `plugins/capabilities.toml` revokes them. The exceptions are
-/// `ore_settings` and `pause_hold`, which always need an explicit grant. The server logs elevated capabilities
-/// (outside `CAPS_GRANTED` and not explicitly granted) at startup.
+/// `ore_settings`, `pause_hold` and the recovery capabilities, which always need an explicit grant.
+/// The server logs elevated capabilities (outside `CAPS_GRANTED` and not explicitly granted) at startup.
 ///
 /// In strict mode (`require-trusted-plugins=true`), only capabilities the ABI marks `granted` are
 /// granted on request. The others need the operator, in `plugins/capabilities.toml`:
@@ -27,10 +27,12 @@
 /// load a prebuilt native library in strict mode and is compiled from source with `--allow-unsafe`;
 /// in strict mode it's also granted every capability it asks for except `session_op`,
 /// `action_audit`, `udp_listen`, `mine_from_origin`, `mine_as_player`, `protect_mining`,
-/// `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings` and `pause_hold`.
+/// `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`
+/// and the recovery capabilities.
 module plugin.capabilities
 
 import plugin.abi_v1.{CAPS_GRANTED, CAP_HOLD_TICK, PluginLimits}
+import plugin.abi_v1.{CAP_RECOVERY_COMPENSATE, CAP_RECOVERY_HISTORY, CAP_RECOVERY_READ, CAP_RECOVERY_WRITE}
 import std.fs.{kind, read_text}
 import std.toml
 import std.toml.{Toml}
@@ -39,13 +41,18 @@ import std.toml.{Toml}
 pub const CAPABILITIES_FILE: str = "capabilities.toml"
 
 /// Each capability's name, at its bit.
-pub const CAPABILITY_NAMES: [str; 37] = [
+pub const CAPABILITY_NAMES: [str; 41] = [
     "events", "commands", "world_write", "player_admin", "persistence", "messaging", "virtual", "files", "sqlite",
     "registries", "providers", "dynamic_worlds", "console", "net_http", "sockets", "raw_packets", "auth",
     "modded_clients", "session_op", "management_rpc", "moderation", "mine_as_player", "protect_mining", "action_audit",
     "udp_listen", "mine_from_origin", "mining_observer", "visibility_control", "whole_world", "data_folder",
     "hold_tick", "live", "web", "reserved_loot", "ore_settings", "pause_hold", "broadcast_filter",
+    "recovery_read", "recovery_history", "recovery_write", "recovery_compensate",
 ]
+
+/// These always need an owner grant, including for trusted plugins and Store installs.
+pub const RECOVERY_MASK: u64 = (1u64 << u64(CAP_RECOVERY_READ)) | (1u64 << u64(CAP_RECOVERY_HISTORY)) |
+(1u64 << u64(CAP_RECOVERY_WRITE)) | (1u64 << u64(CAP_RECOVERY_COMPENSATE))
 
 /// The default tick handler budget, in milliseconds a plugin may run each tick.
 pub const DEFAULT_TICK_BUDGET_MS: i32 = 10
@@ -304,13 +311,16 @@ impl Policy {
                 continue
             }
             let mask = 1u64 << u64(bit)
-            let explicit_only = name == "session_op" or name == "mine_as_player" or name == "protect_mining" or name == "action_audit" or name == "udp_listen" or name == "mine_from_origin" or name == "mining_observer" or name == "visibility_control" or name == "reserved_loot" or name == "ore_settings" or name == "pause_hold" or name == "broadcast_filter"
+            let always_explicit = name == "ore_settings" or name == "pause_hold" or (mask & RECOVERY_MASK) != 0
+            let explicit_only = name == "session_op" or name == "mine_as_player" or name == "protect_mining" or name == "action_audit" or name == "udp_listen" or name == "mine_from_origin" or name == "mining_observer" or name == "visibility_control" or name == "reserved_loot" or name == "ore_settings" or name == "pause_hold" or name == "broadcast_filter" or name == "recovery_read" or name == "recovery_history" or name == "recovery_write" or name == "recovery_compensate"
             let strict_allowed = if explicit_only {
-                g.grant.contains(name.copy()) and not g.deny.contains(name.copy())
+                // Even where trust authorizes ordinary world edits, an explicit refusal rules out recovery writes.
+                let blocked = (name == "recovery_write" or name == "recovery_compensate") and g.deny.contains("world_write")
+                not blocked and g.grant.contains(name.copy()) and not g.deny.contains(name.copy())
             } else {
                 (trusted or ((CAPS_GRANTED & mask) != 0) or g.grant.contains(name.copy())) and not g.deny.contains(name.copy())
             }
-            let allowed = if self.strict or name == "ore_settings" or name == "pause_hold" {
+            let allowed = if self.strict or always_explicit {
                 strict_allowed
             } else {
                 not g.deny.contains(name.copy())

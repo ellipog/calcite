@@ -69,6 +69,7 @@ Compile em `live_showcase/` com `calx build --plugin --release live_showcase.cal
 ## Demonstrações de geração de mundo e IA e combate de criaturas {#world-generation-and-mob-aicombat-showcases}
 
 - [Geração de mundo](../../../../../plugins/samples/worldgen_showcase/README.md): Substitui o terreno do mundo normal por cristas de granito com veios de diorito definidos pela semente.
+- [Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md): Gera todo o mundo normal, com montanhas erodidas, cavernas, biomas e vilas.
 - [IA e combate de criaturas](../../../../../plugins/samples/mob_ai_showcase/README.md): Faz zumbis caçarem porcos e receberem metade do dano.
 
 ## O que os rascunhos descobriram {#what-the-drafts-found}

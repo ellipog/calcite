@@ -50,7 +50,7 @@ För att avbryta, behåll handtaget i stället för att kasta det och anropa `tr
 
 ## Anropen {#the-calls}
 
-Varje anrop som startar arbete tar ett återanropsnummer, som `Loaded.callback()`, och returnerar en `AsyncOp` direkt. Resultatet kommer tillbaka som ett anrop till den `@io`-hanteraren i början av en senare tick, som ett NBT-compound: `ok`, och sedan `status`, `headers` och `body` för HTTP, `data` för filer och socketmeddelanden, `rows` för SQL, eller `error` när `ok` är false. `IoResult` läser det, med kroppen i `data`. Tabellen namnger `kit`-funktionen som omsluter varje anrop.
+Varje anrop som startar arbete tar ett återanropsnummer, som `Loaded.callback()`, och returnerar en `AsyncOp` direkt. Resultatet kommer tillbaka som ett anrop till den `@io`-hanteraren i början av en senare tick, som ett NBT-compound: `ok`, och sedan `status`, `headers` och `body` för HTTP, `data` för filer och socketmeddelanden, `rows` för SQL, eller `error` när `ok` är false. `IoResult` läser det, med kroppen i `data`. Resultat som kommer i en tick där pluginen inte har någon tid kvar väntar till nästa tick och går före nyare. För socketar kan upp till 1 024 meddelanden och 8 MiB vänta på servern. Utöver det kastas de, och loggen säger till. Tabellen namnger `kit`-funktionen som omsluter varje anrop.
 
 Bara den globala instansen kan starta `async_udp_listen`. De övriga anropen fungerar både i globala och i regionala återanrop. Att starta ett misslyckas med `missing_capability` utan dess behörighet, och med `denied` medan pluginen har 256 pågående åtgärder. Med `require-trusted-plugins=true` beviljas `files` och `sqlite` fortfarande på begäran, men `net_http`, `sockets` och `udp_listen` kräver att operatören beviljar dem i `plugins/capabilities.toml`.
 

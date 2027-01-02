@@ -69,6 +69,7 @@ Servers 让玩家在[群组服](../../docs/guide/network.md)的服务器之间�
 ## 世界生成、生物 AI 与战斗示例 {#world-generation-and-mob-aicombat-showcases}
 
 - [世界生成](../../../../../plugins/samples/worldgen_showcase/README.md)：用花岗岩山脊和由种子决定的闪长岩条带替换主世界地形。
+- [Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md)：生成整个主世界，包括受侵蚀的山脉、洞穴、生物群系和村庄。
 - [生物 AI 与战斗](../../../../../plugins/samples/mob_ai_showcase/README.md)：让僵尸猎捕猪，并将其所受伤害减半。
 
 ## 草案验证的结论 {#what-the-drafts-found}

@@ -712,10 +712,21 @@ Etapy generowania chunka, które dostawca generatora świata może zastąpić lu
 | `structure_starts` | 0 | Rozmieszcza punkty początkowe struktur. |
 | `biomes` | 1 | Wypełnia bufory biomów. |
 | `terrain` | 2 | Wypełnia bufory stanów bloków danymi o podstawowym ukształtowaniu terenu. |
-| `surface_and_carvers` | 3 | Stosuje połączone reguły kształtowania powierzchni i drąży jaskinie oraz wąwozy. Wartość 4 nie oznacza osobnego etapu. |
+| `surface_and_carvers` | 3 | Stosuje reguły powierzchni i drąży jaskinie oraz wąwozy. Gdy zgłoszono obsługę `carvers`, niczego nie drąży. Wartości 4, 7, 8 i 10 nie oznaczają etapów. |
 | `features` | 5 | Rozmieszcza elementy terenu i części struktur. |
 | `initial_mobs` | 6 | Tworzy pierwsze moby w chunku. Funkcja opakowująca może zachować lub wyłączyć domyślne tworzenie mobów i dodać własne byty. Nie może sprawdzać ani modyfikować mobów tworzonych przez podstawową wersję gry. |
 | `complete` | 9 | Tworzy niezależny chunk z powietrza, wraz z biomami i elementami terenu. Calcite oblicza mapy wysokości. Narzędzia pomijają początkowe pojawianie się mobów z gry podstawowej i porównują byty przekazane przez generator. Tylko w narzędziach generatora. |
+| `carvers` | 11 | Drąży jaskinie i wąwozy. Działa oddzielnie od `surface_and_carvers` tylko wtedy, gdy zgłoszono jego obsługę. |
+
+### VanillaPart
+
+Co etap generowania świata może zlecić podstawowej wersji gry wokół własnej pracy. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `structures` | 1 | Części struktur, które sięgają do chunka. |
+| `features` | 2 | Elementy terenu z biomów chunka. |
+| `carvers` | 4 | Jaskinie i wąwozy, tylko w `surface_and_carvers`. |
 
 ### PathType
 
@@ -1480,6 +1491,19 @@ Zbiorcze dane sekcji chunka o wymiarach 16x16x16. Bieżące identyfikatory stan�
 | `biomes` | `u32[64]` | 16384 | Bieżące identyfikatory biomów dla poszczególnych komórek 4x4x4, pod indeksami wyznaczanymi przez `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Liczba stanów innych niż powietrze. Host oblicza ją ponownie przy zapisie. |
 | `reserved` | `u32` | 16644 | Wartość zerowa. |
+
+### ClimatePoint
+
+Wartości, według których podstawowa wersja gry wybiera biom. Rozmiar 48 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | Temperatura. |
+| `humidity` | `f64` | 8 | Wilgotność. |
+| `continentalness` | `f64` | 16 | Kontynentalność, niższa na morzu i wyższa w głębi lądu. |
+| `erosion` | `f64` | 24 | Erozja, wyższa tam, gdzie teren jest bardziej płaski. |
+| `depth` | `f64` | 32 | Głębokość pod powierzchnią. |
+| `weirdness` | `f64` | 40 | Parametr weirdness, który wybiera warianty biomów. |
 
 ### StageInfo
 

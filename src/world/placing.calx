@@ -1328,6 +1328,9 @@ pub struct Placement {
     pub x_rot: f32 = 0.0f32
     pub sneaking: bool = false
     pub game_master: bool = false
+    /// Dispensers always look down first. Their facing orders the remaining
+    /// directions independently of which face they click.
+    pub dispenser: i32? = none
     /// The world's top, `getMaxY`.
     pub max_y: i32 = 319
     /// The world border's west, north, east and south edges.
@@ -1345,8 +1348,22 @@ impl Placement {
         return Placement { x: x, y: y, z: z, clicked_x: x, clicked_y: y, clicked_z: z, face: face, at_x: at_x, at_y: at_y, at_z: at_z, inside: inside }
     }
 
-    /// `getHorizontalDirection`: the player's `getDirection`, from their turn.
+    /// `DirectionalPlaceContext` hits the bottom centre of the target block.
+    pub fn dispensed(x: i32, y: i32, z: i32, face: i32, front: i32, item: i32, stack: own Tag) -> Placement {
+        var c = Placement.new(x, y, z, face, f64(x) + 0.5, f64(y), f64(z) + 0.5, false)
+        c.item = item
+        c.held = some(stack)
+        c.dispenser = some(front)
+        // getRotation uses the 2D data value, -1 for either vertical direction
+        c.y_rot = if flat(front) { f32.nearest(direction_segment(front)) * 22.5f32 } else { -90.0f32 }
+        return c
+    }
+
+    /// `getHorizontalDirection`: a vertical dispenser faces north here.
     pub fn horizontal_direction(self) -> i32 {
+        if let front = self.dispenser {
+            return if flat(front) { front } else { NORTH }
+        }
         return from_y_rot(f64(self.y_rot))
     }
 
@@ -1358,6 +1375,17 @@ impl Placement {
     }
 
     fn looking_directions_arr(self) -> [i32; 6] {
+        if let front = self.dispenser {
+            // DirectionalPlaceContext tries the floor first even when dispensing up
+            return match front {
+                UP => [DOWN, UP, NORTH, EAST, SOUTH, WEST],
+                NORTH => [DOWN, NORTH, EAST, WEST, UP, SOUTH],
+                SOUTH => [DOWN, SOUTH, EAST, WEST, UP, NORTH],
+                WEST => [DOWN, WEST, SOUTH, UP, NORTH, EAST],
+                EAST => [DOWN, EAST, SOUTH, UP, NORTH, WEST],
+                _ => [DOWN, NORTH, EAST, SOUTH, WEST, UP],
+            }
+        }
         let ordered = ordered_by_nearest_arr(self.y_rot, self.x_rot)
         if self.replace_clicked {
             return ordered
@@ -1384,6 +1412,7 @@ impl Placement {
 
     /// `getNearestLookingDirection`: the direction nearest the player's look.
     pub fn nearest_direction(self) -> i32 {
+        if self.dispenser != none { return DOWN }
         return ordered_by_nearest_arr(self.y_rot, self.x_rot)[0]
     }
 }
@@ -1708,12 +1737,48 @@ fn default_replaced(f: Facts, p: PlaceFacts, state: u32, c: Placement) -> bool {
     return f.replaceable(state) and (c.item < 0 or c.item != p.item_of(f.block(state)))
 }
 
+/// `BlockItem.updateBlockStateFromTag` applies the stack's overrides to the
+/// state that survived neighbour updates, before loading block entity data.
+pub fn state_from_stack(f: Facts, placed: u32, stack: Tag) -> u32 {
+    let Tag.Compound(props) = component_of(some(stack.copy()), "minecraft:block_state") ?? Tag.End else return placed
+    var next = placed
+    for (name, value) in props {
+        if let Tag.Str(v) = value {
+            next = f.try_name(next, name.copy(), v.copy())
+        }
+    }
+    return next
+}
+
+/// The other half a bed, door or tall plant sets in `setPlacedBy`. A stack's
+/// overrides on the first half can change which way the pair faces.
+pub fn second_half<L: BlockAccess>(f: Facts, level: L, kind: String, state: u32, x: i32, y: i32, z: i32) -> (i32, i32, i32, u32)? ! Thrown {
+    if kind == "AbstractBedBlock" {
+        let dir = try facing_of(f, state)
+        return some((x + step_x(dir), y, z + step_z(dir), try f.with_name(state, "part", String("head"))))
+    }
+    if kind == "DoorBlock" {
+        return some((x, y + 1, z, try f.with_name(state, "half", String("upper"))))
+    }
+    if kind != "DoublePlantBlock" and kind != "SmallDripleafBlock" { return none }
+    var upper = try f.with_name(f.default_state(f.block(state)), "half", String("upper"))
+    if kind == "SmallDripleafBlock" {
+        upper = try f.with_name(upper, "facing", direction_name(try facing_of(f, state)))
+    }
+    if f.has(upper, "waterlogged") {
+        let above = try level.state(f, x, y + 1, z)
+        upper = try f.with_bool(upper, "waterlogged", f.fluid_in(above, "minecraft:water"))
+    }
+    return some((x, y + 1, z, upper))
+}
+
 /// `BlockItem.getPlacementState` of the block item `item` placing the block `block` as `c` says,
 /// before its `canPlace`: its block's `getStateForPlacement`, or for a
 /// `StandingAndWallBlockItem` its wall block's or its own by where the player looks, each that
 /// can survive tried, or none. What isn't here yet is put in `missing` and places nothing.
 pub fn placement_state<L: BlockAccess + RandomSource>(e: Env, p: PlaceFacts, level: mut L, block: u32, c: Placement, missing: mut List<String>) -> u32? ! Thrown {
-    if p.item_kind_code(c.item) == ITEM_KIND_GAME_MASTER and not c.game_master {
+    // GameMasterBlockItem checks a player's permission only when there is a player.
+    if p.item_kind_code(c.item) == ITEM_KIND_GAME_MASTER and c.dispenser == none and not c.game_master {
         return none
     }
     if let w = p.wall_of(c.item) {

@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
 | `name` | `str` | El ID de la nueva dimensión en el espacio de nombres del plugin. |
-| `settings` | `bytes` | Un compuesto NBT: las cadenas `dimension_type` y `generator` (ID de ajustes de ruido de vanilla), el entero largo `seed`, la cadena opcional `storage` (`anvil` por defecto, o el nombre del `storage_claim` de un plugin) y la cadena opcional `source` (nombre de la plantilla Anvil, solo con `anvil` y si el destino no existe). Desde la API 1.11, la cadena `like` puede nombrar un mundo cargado en lugar de `dimension_type`, `generator` y `seed`. El mundo nuevo se genera entonces como aquel, sin revelar su semilla al plugin. |
+| `settings` | `bytes` | Un compuesto NBT: las cadenas `dimension_type` y `generator` (ID de ajustes de ruido de vanilla o `minecraft:flat`), el entero largo `seed`, la cadena opcional `storage` (`anvil` por defecto, o el nombre del `storage_claim` de un plugin) y la cadena opcional `source` (nombre de la plantilla Anvil, solo con `anvil` y si el destino no existe). Desde la API 1.11, la cadena `like` puede nombrar un mundo cargado en lugar de `dimension_type`, `generator` y `seed`. El mundo nuevo se genera entonces como aquel, sin revelar su semilla al plugin. Desde la API 1.186, `source_area`, un array de enteros con la x y la z menores y la x y la z mayores en bloques, copia solo los archivos de región de la plantilla que contienen algún bloque de esa zona. El resto se genera, y los chunks forzados de la plantilla no se copian. Se ignora si el mundo ya existe, igual que `source`. Desde la API 1.188, la cadena opcional `snapshot` copia una instantánea en un mundo Anvil nuevo del mismo espacio de nombres con ajustes coincidentes y sin fijaciones de proveedor (como `vault:arena`); los servidores anteriores la ignoran. Con `minecraft:flat` se requiere `flat` con `biome` y `layers`. Con ruido, `biome` fija el bioma. Ambos admiten `structures` (`0b` o `1b`). Omite estas opciones con `like` y mantenlas al volver a abrir el mundo. |
 
 Resultado: [`handle:world`](README.md#handles). El mundo pendiente.
 
@@ -476,7 +476,7 @@ Resultado: `bytes`. En little-endian: el número `i64` desde el que seguir leyen
 
 ## world_guards_set
 
-Sustituye las cajas de un mundo que protege este plugin. El servidor rechaza por sí mismo lo que una caja deniega, sin llamar al plugin y en todos los hilos que procesan el mundo, incluso si el plugin queda desactivado por un fallo o por su presupuesto. Las cajas valen desde el tick siguiente hasta que se sustituyen o el plugin se descarga. Una recarga las conserva, y también un reinicio: se guardan con el mundo y valen antes de su primer tick. Las de un plugin ausente esperan a que vuelva. Entre las cajas de un plugin decide la de mayor prioridad que diga algo de una causa, y en un empate gana el rechazo; ninguna caja permite lo que rechaza la de otro plugin. Las causas posibles son 2 lo que cambia otro plugin, 3 lo que cambia un comando, 4 dinamita, 5 creepers, 6 bolas de fuego, 7 el wither, 8 otras explosiones, 9 propagación del fuego, 10 bloques consumidos por el fuego, 11 lava que prende fuego, 12 rayos, 13 agua, 14 lava, 15 lava o agua que se vuelve piedra o hielo, 16 pistones, 17 bloques que caen, 18 dispensadores, 20 criaturas, 21 crecimiento, también con polvo de hueso, 22 hierba, setas y sculk que se extienden, 23 hojas, coral, hierba y necelio que mueren, 24 formación de nieve y hielo, 25 deshielo, 26 tierra de cultivo que se seca y 27 oxidación del cobre. Otras cuatro no son cambios de bloques: 32 un jugador que daña a otro si cualquiera de los dos está en la caja, 33 criaturas que aparecen solas o de un generador, 34 cualquier daño a un jugador y 35 marcos, cuadros, soportes para armaduras, vehículos y cristales del End dañados por un proyectil, una criatura o una explosión. Las demás son acciones de jugadores, que una caja rechaza a todos menos a sus miembros: 36 romper bloques, objetos colgados, soportes y vehículos, 37 colocarlos o modificarlos, 38 usar puertas, botones, palancas, camas y mesas de trabajo, 39 abrir lo que contiene objetos, aunque el libro de un atril se puede leer, 40 usar criaturas y vehículos, 41 dañar animales, 42 dañar monstruos, 43 pisotear tierra de cultivo, huevos de tortuga y hielo, 44 placas de presión, cuerdas trampa y foliogotas grandes, 45 entrar en la caja y 46 salir de ella, a pie, montado, por un portal o movido por otro plugin, 47 soltar objetos, 48 recogerlos y 49 una perla de ender o fruta coral desde allí o hacia allí. También 53, llegar a la caja por el teletransporte de un comando, al entrar al servidor o al reaparecer. Quien fuera a entrar o reaparecer allí va al punto de aparición del mundo, aunque una caja también lo rechace. El disparo de un jugador contra un bloque cuenta como acto suyo, aunque ya se haya ido, y también el paso de su montura o vehículo por algo de 44. El disparo de un dispensador o de una criatura y un objeto soltado no son de nadie. Los miembros también se libran de 2 y 3, y ninguna caja detiene a su propio plugin. Las últimas son 50 un jugador dañado por una caída, 51 un jugador dañado por una criatura, 52 monstruos que aparecen donde otras criaturas sí pueden, 54 curarse con la comida o en pacífico y 55 pasar hambre, estas dos también para los miembros. Tanto 2 como 3 incluyen añadir, mover, dañar y quitar entidades que no sean jugadores, y cambiar sus datos y objetos. Una explosión rechazada por una caja también respeta los marcos, cuadros, soportes, vehículos y objetos sueltos que hay en ella. En una caja con una lista de tipos, todo lo que dice se refiere solo a ellos, o a todos menos a ellos, y el resto queda para las cajas de menor prioridad. Puede nombrar de 4 a 8, que se juzgan por la entidad que explota, aunque una cama o un nexo de reaparición no la tienen; 20, por la criatura; 21, 22, 23 y 25, por el bloque que crece, se propaga, muere o se derrite, o por aquello en lo que se convierte su lugar; 24, por lo que se forma; 33 y 52, por la criatura; 35 y de 40 a 42, por la entidad; 36, por el bloque o la entidad que se rompe; 37, por el bloque colocado o modificado, por la entidad colocada o modificada, o por el objeto usado cuando interviene, lo que no ocurre al ajustar un repetidor, recoger bayas o girar lo que hay en un marco; 38, 39, 43 y 44, por el bloque o por la entidad que se abre; y 49, por el objeto. Un nombre vale en todos los registros que lo tienen, uno que no está en ninguno no trata de nada, y una etiqueta es lo que contiene en cada momento, también después de `/reload`. Las cajas con el mismo número son un solo lugar para lo que viene de fuera. Devuelve `bad_argument` para una caja mal formada, un mensaje demasiado largo para mostrarlo o listas más largas de lo permitido, y para cualquier otra causa o una que no trate de ningún tipo en una caja con una lista de tipos. Un mensaje que es un componente de texto falla igual que en `player_send`: con `bad_layout` si los bytes no son NBT, `bad_argument` si no es un componente y `wrong_phase` antes de que el servidor pueda leerlo.
+Sustituye las cajas de un mundo que protege este plugin. El servidor rechaza por sí mismo lo que una caja deniega, sin llamar al plugin y en todos los hilos que procesan el mundo, incluso si el plugin queda desactivado por un fallo o por su presupuesto. Las cajas valen desde el tick siguiente hasta que se sustituyen o el plugin se descarga. Una recarga las conserva, y también un reinicio: se guardan con el mundo y valen antes de su primer tick. Las de un plugin ausente esperan a que vuelva. Entre las cajas de un plugin decide la de mayor prioridad que diga algo de una causa, y en un empate gana el rechazo; ninguna caja permite lo que rechaza la de otro plugin. Las causas posibles son 2 lo que cambia otro plugin, 3 lo que cambia un comando, 4 dinamita, 5 creepers, 6 bolas de fuego, 7 el wither, 8 otras explosiones, 9 propagación del fuego, 10 bloques consumidos por el fuego, 11 lava que prende fuego, 12 rayos, 13 agua, 14 lava, 15 lava o agua que se vuelve piedra o hielo, 16 pistones, 17 bloques que caen, 18 dispensadores, 20 criaturas, 21 crecimiento, también con polvo de hueso, 22 hierba, setas y sculk que se extienden, 23 hojas, coral, hierba y necelio que mueren, 24 formación de nieve y hielo, 25 deshielo, 26 tierra de cultivo que se seca y 27 oxidación del cobre. El código 29 controla el encendido de un portal del Nether. Basta con prohibirlo en una celda del interior del marco para impedir que se encienda todo el portal. El origen es el fuego. Otras cuatro no son cambios de bloques: 32 un jugador que daña a otro si cualquiera de los dos está en la caja, 33 criaturas que aparecen solas o de un generador, 34 cualquier daño a un jugador y 35 marcos, cuadros, soportes para armaduras, vehículos y cristales del End dañados por un proyectil, una criatura o una explosión. Las demás son acciones de jugadores, que una caja rechaza a todos menos a sus miembros: 36 romper bloques, objetos colgados, soportes y vehículos, 37 colocarlos o modificarlos, 38 usar puertas, botones, palancas, camas y mesas de trabajo, 39 abrir lo que contiene objetos, aunque el libro de un atril se puede leer, 40 usar criaturas y vehículos, 41 dañar animales, 42 dañar monstruos, 43 pisotear tierra de cultivo, huevos de tortuga y hielo, 44 placas de presión, cuerdas trampa y foliogotas grandes, 45 entrar en la caja y 46 salir de ella, a pie, montado, por un portal o movido por otro plugin, 47 soltar objetos, 48 recogerlos y 49 una perla de ender o fruta coral desde allí o hacia allí. También 53, llegar a la caja por el teletransporte de un comando, al entrar al servidor o al reaparecer. Quien fuera a entrar o reaparecer allí va al punto de aparición del mundo, aunque una caja también lo rechace. El disparo de un jugador contra un bloque cuenta como acto suyo, aunque ya se haya ido, y también el paso de su montura o vehículo por algo de 44. El disparo de un dispensador o de una criatura y un objeto soltado no son de nadie. Los miembros también se libran de 2 y 3, y ninguna caja detiene a su propio plugin. Las últimas son 50 un jugador dañado por una caída, 51 un jugador dañado por una criatura, 52 monstruos que aparecen donde otras criaturas sí pueden, 54 curarse con la comida o en pacífico y 55 pasar hambre, estas dos también para los miembros. Tanto 2 como 3 incluyen añadir, mover, dañar y quitar entidades que no sean jugadores, y cambiar sus datos y objetos. Una explosión rechazada por una caja también respeta los marcos, cuadros, soportes, vehículos y objetos sueltos que hay en ella. En una caja con una lista de tipos, todo lo que dice se refiere solo a ellos, o a todos menos a ellos, y el resto queda para las cajas de menor prioridad. Puede nombrar de 4 a 8, que se juzgan por la entidad que explota, aunque una cama o un nexo de reaparición no la tienen; 20, por la criatura; 21, 22, 23 y 25, por el bloque que crece, se propaga, muere o se derrite, o por aquello en lo que se convierte su lugar; 24, por lo que se forma; 33 y 52, por la criatura; 35 y de 40 a 42, por la entidad; 36, por el bloque o la entidad que se rompe; 37, por el bloque colocado o modificado, por la entidad colocada o modificada, o por el objeto usado cuando interviene, lo que no ocurre al ajustar un repetidor, recoger bayas o girar lo que hay en un marco; 38, 39, 43 y 44, por el bloque o por la entidad que se abre; y 49, por el objeto. Un nombre vale en todos los registros que lo tienen, uno que no está en ninguno no trata de nada, y una etiqueta es lo que contiene en cada momento, también después de `/reload`. Las cajas con el mismo número son un solo lugar para lo que viene de fuera. Devuelve `bad_argument` para una caja mal formada, un mensaje demasiado largo para mostrarlo o listas más largas de lo permitido, y para cualquier otra causa o una que no trate de ningún tipo en una caja con una lista de tipos. Un mensaje que es un componente de texto falla igual que en `player_send`: con `bad_layout` si los bytes no son NBT, `bad_argument` si no es un componente y `wrong_phase` antes de que el servidor pueda leerlo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -495,7 +495,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## world_edit
 
-Pone en cola una edición de cualquier número de bloques, biomas y entidades en cualquier parte de un mundo. Empieza en el tick siguiente, cambia los bloques en el orden dado, como máximo `rate` por tick, carga los chunks que necesita al llegar a ellos y sigue aunque el plugin se descargue. Los bloques sustituidos no sueltan nada, contengan lo que contengan. Un bloque que no es el esperado, o que rechaza la caja de otro plugin, se deja como está y cuenta como conflicto. Su avance y las filas que la deshacen se leen con `world_edit_read`. En los cambios del servidor aparecen el plugin y `actor` como causa. Una edición en curso cuando el servidor se detiene no se termina después, y una cuyas filas para deshacer ya no caben se detiene ahí. Activa el bit 30 de `flags` para poder deshacer cualquiera de las dos hasta donde llegó. Una edición con ese bit también se detiene si se desactiva su plugin. Si se guardan filas para deshacer y no se puede escribir el NBT de una entidad de bloque, el bloque queda intacto y se cuenta un fallo. Solo con el bit 30 se omite también el bloque o la entidad y se cuenta un fallo si la fila para deshacer y la cabecera de página de 64 bytes superarían 1 MiB. Devuelve `budget_exceeded` con 64 MiB de ediciones y filas para deshacer de este plugin retenidos en el mundo, y `bad_argument` para filas mal formadas, un estado de bloque desconocido o una altura fuera del mundo.
+Pone en cola una edición de cualquier número de bloques, biomas y entidades en cualquier parte de un mundo. Empieza en el tick siguiente, cambia los bloques en el orden dado, como máximo `rate` por tick, carga los chunks que necesita al llegar a ellos y sigue aunque el plugin se descargue. Los bloques sustituidos no sueltan nada, contengan lo que contengan. Un bloque que no es el esperado, o que rechaza la caja de otro plugin, se deja como está y cuenta como conflicto. Su avance y las filas que la deshacen se leen con `world_edit_read`. En los cambios del servidor aparecen el plugin y `actor` como causa. Una edición en curso cuando el servidor se detiene no se termina después, y una cuyas filas para deshacer ya no caben se detiene ahí. Activa el bit 30 de `flags` para poder deshacer cualquiera de las dos hasta donde llegó. Una edición con ese bit también se detiene si se desactiva su plugin. Si sus filas ya no caben, espera hasta un minuto a que el plugin siga leyendo. Si se guardan filas para deshacer y no se puede escribir el NBT de una entidad de bloque, el bloque queda intacto y se cuenta un fallo. Solo con el bit 30 se omite también el bloque o la entidad y se cuenta un fallo si la fila para deshacer y la cabecera de página de 64 bytes superarían 1 MiB. Devuelve `budget_exceeded` con 64 MiB de ediciones y filas para deshacer de este plugin retenidos en el mundo, y `bad_argument` para filas mal formadas, un estado de bloque desconocido o una altura fuera del mundo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -509,7 +509,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo. |
 | `flags` | `u32` | Indicadores `BLOCK_UPDATE_*` para cada bloque, como en `block_set`. Con el bit 31 no se guardan filas para deshacer. El bit 30, desde la API 1.31, permite que `world_edit_read` las dé mientras la edición está en curso, y no puede ir con el bit 31. Un servidor anterior lo rechaza con `bad_argument`. |
-| `rate` | `i32` | El máximo de bloques que cambiar por tick, de 1 a 65.536. Las ediciones de un mundo comparten 65.536. |
+| `rate` | `i32` | El máximo de bloques que cambiar por tick, de 1 a 65.536. Las ediciones de un mundo comparten 65.536. Cada ocho bloques que quedan como estaban cuentan como uno. |
 | `actor_most` | `i64` | La mitad más significativa del UUID del jugador para quien se hace, o 0. |
 | `actor_least` | `i64` | La mitad menos significativa, o 0. |
 | `rows` | `bytes` | Los bloques, en little-endian: x, y, z `i32`, el estado `u32` que se espera allí o 0xFFFFFFFF para cualquiera, el estado `u32` que poner y luego la longitud `i32` de los datos de su entidad de bloque y esos datos como compuesto NBT. Una longitud negativa indica otro tipo de fila: -1 pone una línea de bloques, cuyo número `i32` hacia el este va a continuación; -2 pone un bioma, cuyo ID de registro es el estado, en tantas celdas de 4 por 4 por 4 hacia arriba como indica el `i32` siguiente; -3 añade una entidad, seguida de la longitud `i32` de su NBT y el propio NBT; y -4 quita una entidad y todo lo que la monta salvo jugadores, seguida de su UUID en dos `i64`. -6 pone una caja: 12 y después tres tamaños `i32`, hacia el este, hacia arriba y hacia el sur, de 268.435.456 bloques en total como máximo. Va chunk por chunk y, en cada uno, hacia el este, hacia el sur y luego hacia arriba. -7 nombra un conjunto de estados y -8 una mezcla de ellos, para las filas que van detrás en esta llamada: un número de 0 a 63 como x, 0 como y y z, la longitud `i32` del resto y después de 1 a 4.096 pares de `u32`. Los de un conjunto son el primer y el último estado de cada intervalo; su estado esperado es 0 para esos o 1 para todos menos esos, y su estado, 0. Los de una mezcla son un estado y cuánto pesa, 1 como mínimo y 2.147.483.647 en total, y su estado esperado y su estado son la mitad baja y la mitad alta de una semilla. Un bloque, una línea o una caja lleva entonces 0xC0000000 más el número de un conjunto como estado esperado, o más el de una mezcla como estado que poner, pero no con los datos de una entidad de bloque. Un bloque que un conjunto deja fuera se recorre y no es un conflicto. Una mezcla elige solo por el lugar del bloque y la semilla, igual en todas las versiones. Nombrar uno cuenta para `rate` tantos bloques como pares tiene. Desde la API 1.33, -9 pone ranuras del contenedor que hay ahí y deja las demás y el bloque, aunque una estantería tallada, un tocadiscos y un atril muestran entonces en su estado lo que contienen: 0 como estado que poner, la longitud `i32` del resto y, para cada una de entre 1 y 256 ranuras, ninguna repetida, su número `i32`, la longitud `i32` de la pila que se espera en ella o -1 para cualquiera, la longitud `i32` de la pila que poner ahí, y ambas como compuestos NBT sin ranura, tal como las da `world_changes_read`, o vacías si no hay nada. La ranura -1 es lo que la entidad de bloque guarda además de objetos, como el texto de un cartel o el disco de un tocadiscos. Cada ranura cuenta como un bloque. Una tabla de botín en la ranura -1 falla, porque el botín ocuparía el lugar de todo lo que tiene el contenedor. Una ranura que no contiene lo esperado es un conflicto, como lo son todas si ahí no hay una entidad de bloque o el botín aún no se ha generado, y una que no conservaría la pila falla. Una pila no es un objeto creado ni perdido, así que ningún evento pregunta por ella. -5 coloca las filas que van detrás, hasta el siguiente -5: 0 como longitud, y como estado esperado un `BlockMirror` y como estado un `BlockRotation`. Se reflejan, luego se giran alrededor del bloque en 0, 0, 0 y luego se desplazan según su x, y y z. Eso vale también para los estados de los bloques y para las entidades, y una entidad boca abajo sigue de pie, salvo los marcos y los cuadros. Los biomas van a la celda donde cae la esquina de la suya. Un estado esperado se compara tal como se dio, y -4 no cambia. Una fila así puede ir además de 1 MiB. Un servidor anterior rechaza con `bad_argument` una edición que tenga cualquiera de estas. |
@@ -703,7 +703,7 @@ Resultado: [`layout:WorldState`](types.md#worldstate). El estado del mundo.
 
 ## world_game_rule
 
-Lee una regla de juego en un mundo cargado. Los mundos comparten sus reglas, pero `pvp` y `spawn_mobs` dan lo que `world_set_pvp` y `world_set_spawning` hayan fijado para este mundo. Da `not_found` para una regla que el servidor no tiene, o una cuyo experimento está desactivado, `stale_handle` para un mundo que no está cargado, `pending` para uno que aún se está abriendo, `io_error` para uno que no se pudo abrir, `bad_handle` para un handle que no es de un mundo y `wrong_phase` mientras el plugin se carga.
+Lee una regla de juego en un mundo cargado. Para `pvp`, `spawn_mobs` y `natural_health_regeneration`, devuelve el valor específico del mundo si un plugin lo ha fijado. Da `not_found` para una regla que el servidor no tiene, o una cuyo experimento está desactivado, `stale_handle` para un mundo que no está cargado, `pending` para uno que aún se está abriendo, `io_error` para uno que no se pudo abrir, `bad_handle` para un handle que no es de un mundo y `wrong_phase` mientras el plugin se carga.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -875,7 +875,7 @@ int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uin
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | El mundo de destino. |
 | `chunks` | `bytes` | De uno a dieciséis pares de coordenadas de chunk. Cada par contiene X y luego Z como `i32` en orden little-endian entre -1875000 y 1874999, ambos incluidos. |
-| `flags` | `u32` | 0. Otros bits dan `bad_argument`. |
+| `flags` | `u32` | El bit 0 renueva los tickets listos dentro del límite del servidor. Los demás bits devuelven `bad_argument`. |
 
 Resultado: `i64`. Un número positivo para esta petición, que su `terrain_result` repite.
 
@@ -958,3 +958,172 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 | `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## world_feature_preview
+
+Pone en cola la prueba de una feature, como `minecraft:oak`, en cualquier posición de un mundo, sin cambiar el mundo. Carga los nueve chunks que rodean la posición, y cada mundo prueba una feature por tick. Síguela con `world_edit_read`, que da los bloques y los datos de entidades de bloque que pondría como filas que acepta `world_edit`, y olvídala con `world_edit_end`. Cada fila espera el bloque que había, así que al pasarlas por `world_edit` respetan las cajas de otros plugins, se pueden deshacer y no tocan lo que haya cambiado desde entonces. También sirven las features de los paquetes de datos y los tipos de feature de los plugins. La misma semilla en un mundo sin cambios da las mismas filas. Las filas no son todo lo que hace `/place feature`: no incluyen las entidades, que se cuentan como fallidas, ni los ticks de bloque ni las actualizaciones de vecinos. Una feature desconocida termina detenida con -1 en `failed`, y una que falla a medias, con -2, ambas sin filas. Si una detenida tiene 0 o más, se quedó sin sitio y sus filas no están completas. Una que no encuentra sitio termina como hecha, normalmente sin filas. Devuelve `bad_argument` para un ID sin espacio de nombres o una posición fuera del mundo, y `budget_exceeded` si no queda sitio o ya esperan 64 vistas previas del plugin en ese mundo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `feature` | `str` | El ID de la feature, como lo acepta `/place feature`. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Dónde probarla. |
+| `seed` | `i64` | La semilla de sus decisiones al azar. |
+
+Resultado: `i64`. El número de la vista previa, como el de una edición.
+
+## world_template_list
+
+Las plantillas de mundo que el dueño del servidor puso en `world-templates`, que `world_create` acepta como `source`. Cada una es una línea con su nombre, un espacio y cuándo cambió por última vez su carpeta `region` en milisegundos Unix, la más reciente primero. Las versiones futuras pueden añadir más datos a la línea tras otro espacio, así que lee la fecha solo hasta el siguiente. La fecha indica cuándo se añadieron o quitaron archivos de esa carpeta por última vez, así que una copia actualizada en el mismo sitio conserva la antigua. El dueño puede guardar ahí copias de seguridad para que un plugin restaure desde ellas. Lee el disco cada vez, así que no la llames en cada tick. Da como máximo 4.096, que no siempre son las más recientes si hay más, y omite las carpetas sin una carpeta `region` o con un nombre que `source` no acepta. Devuelve `unsupported` si el dueño no configuró una carpeta, `io_error` si no se puede leer y `budget_exceeded` si los plugins esperaron demasiado por archivos en este tick.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `str`. Las líneas, vacío si no hay ninguna.
+
+## world_regenerate
+
+Sustituye la instantánea antes de regenerar el mundo vacío con los mismos ajustes. Consulta como en `world_snapshot`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.188 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo Anvil dinámico del plugin. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_game_rule
+
+Guarda la regla al final del tick solo en esta dimensión.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Mundo cargado. |
+| `rule` | `str` | Solo `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` o vacío para heredar. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## world_set_border_effects
+
+Aplica avisos y daño juntos. Los valores deben ser finitos y no negativos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Mundo cargado. |
+| `distance` | `i32` | Distancia de aviso en bloques. |
+| `ticks` | `i32` | Aviso en ticks. |
+| `buffer` | `f64` | Margen seguro exterior en bloques. |
+| `damage` | `f64` | Daño por bloque adicional. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## recovery_watch
+
+Inicia o detiene el registro del historial de recuperación para este plugin.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.192 | region, global, server, live | `recovery_history` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `enabled` | `bool` | true para iniciar el seguimiento, false para detenerlo. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## recovery_query
+
+Encola una consulta de recuperación. Lee la respuesta con `recovery_result`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.192 | region, global, server, live | `recovery_read` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `request` | `bytes` | Un compuesto NBT sin nombre con `kind` y `body` de la consulta. |
+
+Resultado: `i64`. Un número de solicitud para este plugin.
+
+## recovery_apply
+
+Encola una recuperación con comprobación del estado actual. También requiere `world_write` y `action_audit`. Para compensar hace falta además `recovery_compensate`. Consulta el resultado con `recovery_result`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.192 | region, global, server, live | `recovery_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `request` | `bytes` | Un compuesto NBT sin nombre con `kind` y `body` de la operación. |
+
+Resultado: `i64`. Un número de solicitud para este plugin. Que se acepte la solicitud aún no confirma que haya cambiado algo.
+
+## recovery_result
+
+Lee un intervalo de bytes de una respuesta NBT inmutable. Devuelve `not_found` mientras la respuesta está pendiente y `stale_handle` si el número de solicitud ha caducado o pertenece a otro plugin.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.192 | region, global, server, live | `recovery_read` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `ticket` | `i64` | El número de solicitud que obtuvo este plugin de `recovery_query` o `recovery_apply`. |
+| `offset` | `i32` | El primer byte que se lee, contando desde cero. |
+| `limit` | `i32` | El número de bytes que se deben leer, de 1 a 1.048.576. |
+
+Resultado: `bytes`. Los bytes solicitados hasta el final de la respuesta. Una página más corta de lo solicitado, incluso de cero bytes, marca el final.

@@ -157,6 +157,7 @@ Gracz się odradza.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `world` | [`handle:world`](README.md#handles) | tak | Świat, w którym gracz się odradza. |
 | `at` | `vec3` | tak | Miejsce odrodzenia gracza. |
+| `reason` | `str` | nie | Pierwotna przyczyna (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 
@@ -2174,13 +2175,78 @@ Stworzenie zaraz zmieni się w inny rodzaj. Z nowego stworzenia nic jeszcze nie 
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nie | Przyczyna. Późniejsze wersje mogą dodać kolejne. |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz, który strzyże grzybową krowę. W pozostałych przypadkach brak. Opcjonalne. |
 
+## block_form
+
+Blok ma powstać samoistnie: bruk, obsydian, bazalt lub kamień tam, gdzie lawa czegoś dotyka, kruchy lód lub lód z wody, warstwa śniegu albo beton ze swojego proszku. Zdarzenie występuje przed zmianą bloku i nie dotyczy zmiany, którą odrzuca chroniony obszar. Po anulowaniu blok pozostaje bez zmian, a serwer może zapytać ponownie przy następnej aktualizacji bloku. Nie wywołuje go to, co stawia gracz, mob, polecenie lub wtyczka.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok. |
+| `state` | `u32` | nie | ID obecnego stanu bloku nadane w czasie działania serwera. |
+| `result` | `u32` | tak | ID stanu, który blok otrzyma, nadane w czasie działania serwera. Można je zmienić na dowolny blok oprócz cieczy, a gdy `state` to proszek betonowy, także oprócz proszku betonowego. |
+
+## player_initial_spawn
+
+Przed wczytaniem chunków przy dołączaniu. Ustaw świat i pozycję razem, wybierając bezpieczne miejsce. Serwer nie sprawdza podłoża. Anulowanie rozłącza gracza. Zdarzenie nie dotyczy przejęcia sesji po gorącym restarcie ani odrodzenia.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz przed dołączeniem. Tylko do sprawdzania uprawnień. |
+| `uuid` | `str` | nie | UUID zapisany małymi literami z łącznikami. |
+| `name` | `str` | nie | Nazwa profilu. |
+| `first_join` | `bool` | nie | Brak zapisanych danych gracza i wcześniejszych wizyt. |
+| `world` | [`handle:world`](README.md#handles) | tak | Wczytany świat docelowy. |
+| `at` | `vec3` | tak | Pozycja docelowa. |
+| `reason` | `text` | tak | Wiadomość przy anulowaniu. |
+
+## player_admission
+
+Po zakończeniu konfiguracji, tuż przed dołączeniem gracza. Cel jest ustalony. Anuluj, aby odmówić dostępu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz przed dołączeniem. Tylko do sprawdzania uprawnień. |
+| `uuid` | `str` | nie | UUID zapisany małymi literami z łącznikami. |
+| `name` | `str` | nie | Nazwa profilu. |
+| `first_join` | `bool` | nie | Brak zapisanych danych gracza i wcześniejszych wizyt. |
+| `world` | [`handle:world`](README.md#handles) | nie | Wczytany świat docelowy. |
+| `at` | `vec3` | nie | Pozycja docelowa. |
+| `reason` | `text` | tak | Wiadomość przy anulowaniu. |
+
+## player_advancement_criterion
+
+Przed zaliczeniem nowego kryterium poza wywołaniem na żywo. Anulowanie zachowuje dotychczasowe postępy.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `advancement` | `str` | nie | Identyfikator postępu. |
+| `criterion` | `str` | nie | Nazwa kryterium. |
+
 ## entity_leash
 
 Gracz zaraz przywiąże byt do czegoś nowego: smyczą użytą na stworzeniu lub łodzi, przywiązując to, co prowadzi, do płotu lub innego bytu, albo odbierając to z płotu. Zdarzenie zachodzi raz dla każdego bytu, zanim smycz się zużyje, pojawi się węzeł lub zejdzie smycz, którą byt już ma. Po anulowaniu ten byt pozostaje bez zmian, a użycie na tym się kończy, jeśli nie ma już czego przywiązać. Żadnego pola nie można zmienić. Nic nie zostaje przywiązane, jeśli procedura obsługi usunie lub przeniesie któryś z bytów albo to, co miałoby je trzymać, zmieni ich wyposażenie albo zmieni trzymany przedmiot, wybrane pole paska szybkiego dostępu, menu, świat, tryb gry lub pozycję gracza. Zdarzenia nie wywołują lamy wędrownego handlarza, stworzenie, które zmienia się w inne i zachowuje smycz, smycz wczytana razem z chunkiem, polecenia ani działania wtyczek.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 136 | 1.185 | region | tak | `core` |
+| 140 | 1.193 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2195,7 +2261,7 @@ Byt zaraz zejdzie ze smyczy i będzie wolny. Zdarzenie zachodzi raz dla każdego
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 137 | 1.185 | region | tak | `core` |
+| 141 | 1.193 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -2211,7 +2277,7 @@ Stworzenie zaraz założy nowy przedmiot lub weźmie go do ręki: podniesiony z 
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 138 | 1.185 | region | tak | `core` |
+| 142 | 1.193 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

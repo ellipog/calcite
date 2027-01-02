@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `name` | `str` | Den nya dimensionens id, i pluginens namnrymd. |
-| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för vanillas brusinställningar), long `seed`, valfri sträng `storage` (`anvil` som standard, eller namnet på en plugins `storage_claim`), och valfri sträng `source` (ett namn på en Anvil-mall, som bara används med `anvil` och när målet inte finns). Från API 1.11 kan strängen `like` namnge en laddad värld i stället för `dimension_type`, `generator` och `seed`. Den nya världen genereras då som den, utan att pluginen får veta fröet. |
+| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för vanillas brusinställningar eller `minecraft:flat`), long `seed`, valfri sträng `storage` (`anvil` som standard, eller namnet på en plugins `storage_claim`), och valfri sträng `source` (ett namn på en Anvil-mall, som bara används med `anvil` och när målet inte finns). Från API 1.11 kan strängen `like` namnge en laddad värld i stället för `dimension_type`, `generator` och `seed`. Den nya världen genereras då som den, utan att pluginen får veta fröet. Från API 1.186 kopierar `source_area`, en int-array med minsta x och z och största x och z i block, bara de regionfiler i mallen som har ett block i det området. Resten genereras, och mallens tvångsladdade chunkar följer inte med. Det ignoreras när världen redan finns, precis som `source`. Från API 1.188 kopierar den valfria strängen `snapshot` en ögonblicksbild till en ny Anvil-värld i samma namnrymd med matchande inställningar och utan leverantörslåsningar (till exempel `vault:arena`); äldre servrar ignorerar den. För `minecraft:flat` krävs `flat` med `biome` och `layers`. Vid brusgenerering kan `biome` ange en fast biom. Båda stöder `structures` (`0b` eller `1b`). Utelämna dessa alternativ med `like` och behåll värdena när världen öppnas igen. |
 
 Resultat: [`handle:world`](README.md#handles). Den väntande världen.
 
@@ -476,7 +476,7 @@ Resultat: `bytes`. Little-endian: `i64`-numret att läsa vidare från, `i64`-num
 
 ## world_guards_set
 
-Ersätter boxarna i en värld som denna plugin skyddar. Servern nekar själv det en box förbjuder, utan att anropa pluginen, på varje tråd som kör världen, och fortsätter om pluginen stängs av efter ett fel eller av sin budget. Boxarna gäller från nästa tick tills de ersätts eller pluginen laddas ur. En omladdning behåller dem, och det gör en omstart också: de sparas med världen och gäller före dess första tick. Boxarna för en plugin som inte är där väntar på den. Bland en plugins boxar avgör den med högst prioritet som säger något om en orsak, och ett nekande vinner vid lika; ingen box kan tillåta det en annan plugins box nekar. Orsakerna en box kan nämna är 2 det en annan plugin ändrar, 3 det ett kommando ändrar, 4 TNT, 5 creepers, 6 eldklot, 7 wither, 8 andra explosioner, 9 eld som sprider sig, 10 eld som bränner bort block, 11 lava som tänder eld, 12 blixtar, 13 vatten, 14 lava, 15 lava eller vatten som blir sten eller is, 16 kolvar, 17 fallande block, 18 utskjutare, 20 mobbar, 21 växt, även med benmjöl, 22 gräs, svamp och sculk som sprider sig, 23 löv, koraller, gräs och nylium som dör, 24 snö och is som bildas, 25 snö och is som smälter, 26 åkerjord som torkar och 27 koppar som ärgas. Fyra till är inte blockändringar: 32 en spelare som skadar en annan när någon av dem är i boxen, 33 mobbar som uppstår av sig själva eller från en mobbskapare, 34 all skada på en spelare och 35 ramar, tavlor, rustningsställ, farkoster och End-kristaller som skadas av en projektil, en mobb eller en explosion. Resten är det spelare gör, som en box nekar alla utom sina medlemmar: 36 att förstöra block, det som hänger, ställ och farkoster, 37 att placera eller ändra dem, 38 att använda dörrar, knappar, spakar, sängar och arbetsbänkar, 39 att öppna det som rymmer föremål, fast boken på en läspulpet får läsas, 40 att använda mobbar och farkoster, 41 att skada djur, 42 att skada monster, 43 att trampa sönder åkerjord, sköldpaddsägg och is, 44 tryckplattor, snubbeltrådar och stora droppblad, 45 att gå in i boxen och 46 ut ur den, till fots, ridande, genom en portal eller flyttad av en annan plugin, 47 att släppa föremål, 48 att plocka upp dem och 49 en enderpärla eller körfrukt därifrån eller dit. Detsamma gäller 53, att komma till boxen med ett kommandos teleportering, genom att ansluta eller genom att återuppstå. Den som skulle ansluta eller återuppstå där hamnar vid världens startpunkt, även om en box nekar det också. En spelares skott mot ett block räknas som spelarens egen handling, även när spelaren har lämnat, och det gäller också när det spelaren rider på går över något av 44. Skott från en utskjutare eller en mobb och släppta föremål är ingens. Medlemmar slipper också 2 och 3, och ingen box stoppar sin egen plugin. De sista är 50 en spelare som skadas av ett fall, 51 en spelare som skadas av en mobb, 52 monster som uppstår där andra mobbar får, 54 att läka av mat eller i fridfullt läge och 55 att bli hungrig, de två sista även för medlemmar. Både 2 och 3 omfattar att lägga till, flytta, skada och ta bort andra entiteter än spelare, och att ändra deras data och föremål. En explosion som en box nekar skonar också ramarna, tavlorna, ställen, farkosterna och föremålen på marken i den. Allt som en box med en lista över typer säger gäller bara dem, eller allt utom dem, och resten lämnar den till boxarna under. Den får nämna 4 till 8, om entiteten som exploderar, som sängar och återuppståndelseankare inte har; 20, om mobben; 21, 22, 23 och 25, om blocket som växer, sprider sig, dör eller smälter, eller det som dess plats blir till; 24, om det som bildas; 33 och 52, om mobben; 35 och 40 till 42, om entiteten; 36, om blocket eller entiteten som förstörs; 37, om blocket som placeras eller ändras, entiteten som sätts upp eller ändras, eller föremålet som används där det har någon del i det, vilket det inte har när man ställer en repeterare, plockar bär eller vrider det som är i en ram; 38, 39, 43 och 44, om blocket, eller entiteten som öppnas; och 49, om föremålet. Ett namn gäller i alla register som har det, ett som inget av dem har gäller inget, och en tagg står för det den innehåller, även efter `/reload`. Boxar med samma nummer är en enda plats för det som kommer utifrån. Returnerar `bad_argument` för en felformad box, ett meddelande som är för långt för att visas, listor som är längre än de får vara eller någon annan orsak, och för en orsak som inte handlar om någon typ i en box med en lista över typer. Ett meddelande som är en textkomponent misslyckas som `player_send` gör: med `bad_layout` för byte som inte är NBT, `bad_argument` för en som inte är en komponent och `wrong_phase` innan servern kan läsa en.
+Ersätter boxarna i en värld som denna plugin skyddar. Servern nekar själv det en box förbjuder, utan att anropa pluginen, på varje tråd som kör världen, och fortsätter om pluginen stängs av efter ett fel eller av sin budget. Boxarna gäller från nästa tick tills de ersätts eller pluginen laddas ur. En omladdning behåller dem, och det gör en omstart också: de sparas med världen och gäller före dess första tick. Boxarna för en plugin som inte är där väntar på den. Bland en plugins boxar avgör den med högst prioritet som säger något om en orsak, och ett nekande vinner vid lika; ingen box kan tillåta det en annan plugins box nekar. Orsakerna en box kan nämna är 2 det en annan plugin ändrar, 3 det ett kommando ändrar, 4 TNT, 5 creepers, 6 eldklot, 7 wither, 8 andra explosioner, 9 eld som sprider sig, 10 eld som bränner bort block, 11 lava som tänder eld, 12 blixtar, 13 vatten, 14 lava, 15 lava eller vatten som blir sten eller is, 16 kolvar, 17 fallande block, 18 utskjutare, 20 mobbar, 21 växt, även med benmjöl, 22 gräs, svamp och sculk som sprider sig, 23 löv, koraller, gräs och nylium som dör, 24 snö och is som bildas, 25 snö och is som smälter, 26 åkerjord som torkar och 27 koppar som ärgas. Kod 29 gäller tändning av en Netherportal. Ett förbud på en enda plats innanför ramen stoppar hela portalen. Elden är utgångspunkten. Fyra till är inte blockändringar: 32 en spelare som skadar en annan när någon av dem är i boxen, 33 mobbar som uppstår av sig själva eller från en mobbskapare, 34 all skada på en spelare och 35 ramar, tavlor, rustningsställ, farkoster och End-kristaller som skadas av en projektil, en mobb eller en explosion. Resten är det spelare gör, som en box nekar alla utom sina medlemmar: 36 att förstöra block, det som hänger, ställ och farkoster, 37 att placera eller ändra dem, 38 att använda dörrar, knappar, spakar, sängar och arbetsbänkar, 39 att öppna det som rymmer föremål, fast boken på en läspulpet får läsas, 40 att använda mobbar och farkoster, 41 att skada djur, 42 att skada monster, 43 att trampa sönder åkerjord, sköldpaddsägg och is, 44 tryckplattor, snubbeltrådar och stora droppblad, 45 att gå in i boxen och 46 ut ur den, till fots, ridande, genom en portal eller flyttad av en annan plugin, 47 att släppa föremål, 48 att plocka upp dem och 49 en enderpärla eller körfrukt därifrån eller dit. Detsamma gäller 53, att komma till boxen med ett kommandos teleportering, genom att ansluta eller genom att återuppstå. Den som skulle ansluta eller återuppstå där hamnar vid världens startpunkt, även om en box nekar det också. En spelares skott mot ett block räknas som spelarens egen handling, även när spelaren har lämnat, och det gäller också när det spelaren rider på går över något av 44. Skott från en utskjutare eller en mobb och släppta föremål är ingens. Medlemmar slipper också 2 och 3, och ingen box stoppar sin egen plugin. De sista är 50 en spelare som skadas av ett fall, 51 en spelare som skadas av en mobb, 52 monster som uppstår där andra mobbar får, 54 att läka av mat eller i fridfullt läge och 55 att bli hungrig, de två sista även för medlemmar. Både 2 och 3 omfattar att lägga till, flytta, skada och ta bort andra entiteter än spelare, och att ändra deras data och föremål. En explosion som en box nekar skonar också ramarna, tavlorna, ställen, farkosterna och föremålen på marken i den. Allt som en box med en lista över typer säger gäller bara dem, eller allt utom dem, och resten lämnar den till boxarna under. Den får nämna 4 till 8, om entiteten som exploderar, som sängar och återuppståndelseankare inte har; 20, om mobben; 21, 22, 23 och 25, om blocket som växer, sprider sig, dör eller smälter, eller det som dess plats blir till; 24, om det som bildas; 33 och 52, om mobben; 35 och 40 till 42, om entiteten; 36, om blocket eller entiteten som förstörs; 37, om blocket som placeras eller ändras, entiteten som sätts upp eller ändras, eller föremålet som används där det har någon del i det, vilket det inte har när man ställer en repeterare, plockar bär eller vrider det som är i en ram; 38, 39, 43 och 44, om blocket, eller entiteten som öppnas; och 49, om föremålet. Ett namn gäller i alla register som har det, ett som inget av dem har gäller inget, och en tagg står för det den innehåller, även efter `/reload`. Boxar med samma nummer är en enda plats för det som kommer utifrån. Returnerar `bad_argument` för en felformad box, ett meddelande som är för långt för att visas, listor som är längre än de får vara eller någon annan orsak, och för en orsak som inte handlar om någon typ i en box med en lista över typer. Ett meddelande som är en textkomponent misslyckas som `player_send` gör: med `bad_layout` för byte som inte är NBT, `bad_argument` för en som inte är en komponent och `wrong_phase` innan servern kan läsa en.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -495,7 +495,7 @@ Returnerar 0 vid framgång.
 
 ## world_edit
 
-Köar en redigering av hur många block, biom och entiteter som helst var som helst i en värld. Den börjar vid nästa tick, ändrar blocken i given ordning, högst `rate` per tick, laddar de chunkar den behöver när den når dem och fortsätter även om pluginen laddas ur. Block som ersätts släpper ingenting, vad de än innehåller. Ett block som inte är det väntade, eller som en annan plugins box nekar, lämnas som det är och räknas som en konflikt. Följ den och hämta raderna som ångrar den med `world_edit_read`. Serverns ändringar visar pluginen och `actor` som orsak. En redigering som pågår när servern stoppas slutförs inte senare, och en vars ångerrader inte får plats längre stannar där. Sätt bit 30 i `flags` för att kunna ångra båda så långt de kom. En redigering med den biten stannar också om dess plugin stängs av. En redigering som sparar ångerrader lämnar blocket kvar och räknar ett fel om den inte kan skriva blockentitetens NBT. Bara med bit 30 satt hoppar den också över ett block eller en entitet och räknar ett fel om ångerraden och sidhuvudet på 64 byte tillsammans skulle överskrida 1 MiB. Returnerar `budget_exceeded` med 64 MiB av pluginens redigeringar och ångerrader i världen, och `bad_argument` för felformade rader, ett okänt blocktillstånd eller en höjd utanför världen.
+Köar en redigering av hur många block, biom och entiteter som helst var som helst i en värld. Den börjar vid nästa tick, ändrar blocken i given ordning, högst `rate` per tick, laddar de chunkar den behöver när den når dem och fortsätter även om pluginen laddas ur. Block som ersätts släpper ingenting, vad de än innehåller. Ett block som inte är det väntade, eller som en annan plugins box nekar, lämnas som det är och räknas som en konflikt. Följ den och hämta raderna som ångrar den med `world_edit_read`. Serverns ändringar visar pluginen och `actor` som orsak. En redigering som pågår när servern stoppas slutförs inte senare, och en vars ångerrader inte får plats längre stannar där. Sätt bit 30 i `flags` för att kunna ångra båda så långt de kom. En redigering med den biten stannar också om dess plugin stängs av. Får dess rader inte plats väntar den i upp till en minut på att pluginen läser vidare. En redigering som sparar ångerrader lämnar blocket kvar och räknar ett fel om den inte kan skriva blockentitetens NBT. Bara med bit 30 satt hoppar den också över ett block eller en entitet och räknar ett fel om ångerraden och sidhuvudet på 64 byte tillsammans skulle överskrida 1 MiB. Returnerar `budget_exceeded` med 64 MiB av pluginens redigeringar och ångerrader i världen, och `bad_argument` för felformade rader, ett okänt blocktillstånd eller en höjd utanför världen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -509,7 +509,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
 | `flags` | `u32` | `BLOCK_UPDATE_*`-flaggor för varje block, som för `block_set`. Bit 31 sparar inga ångerrader. Bit 30, från API 1.31, låter `world_edit_read` ge dem medan redigeringen pågår, och kan inte användas med bit 31. En äldre server nekar den med `bad_argument`. |
-| `rate` | `i32` | Högst så många block per tick, från 1 till 65 536. En världs redigeringar delar på 65 536. |
+| `rate` | `i32` | Högst så många block per tick, från 1 till 65 536. En världs redigeringar delar på 65 536. Åtta block som lämnas som de var räknas som ett. |
 | `actor_most` | `i64` | Den mest signifikanta halvan av UUID:t för spelaren den görs åt, eller 0. |
 | `actor_least` | `i64` | Den minst signifikanta halvan, eller 0. |
 | `rows` | `bytes` | Blocken, little-endian: x, y, z `i32`, tillståndet `u32` som väntas där nu eller 0xFFFFFFFF för vilket som helst, tillståndet `u32` att sätta och sedan längden `i32` på blockentitetens data och den datan som en NBT-compound. En negativ längd är en annan sorts rad: -1 sätter en linje av block, följd av antalet `i32` österut; -2 sätter ett biom, där tillståndet är biomets register-ID, i så många celler på 4 x 4 x 4 uppåt som `i32` därefter säger; -3 lägger till en entitet, följd av längden `i32` på dess NBT och själva NBT:n; och -4 tar bort en entitet och allt som rider på den utom spelare, följd av dess UUID som två `i64`. -6 sätter en box: 12, sedan tre storlekar `i32`, österut, uppåt och söderut, på högst 268 435 456 block totalt. Den går chunk för chunk, och i var och en österut, söderut och sedan uppåt. -7 namnger en uppsättning tillstånd och -8 en blandning av dem, för raderna efter den i det här anropet: ett nummer från 0 till 63 som x, 0 som y och z, längden `i32` på resten, sedan 1 till 4 096 par av `u32`. En uppsättnings par är det första och det sista tillståndet i varje intervall, och dess väntade tillstånd är 0 för dem eller 1 för alla utom dem, och dess tillstånd 0. En blandnings par är ett tillstånd och hur mycket det väger, minst 1 och 2 147 483 647 totalt, och dess väntade tillstånd och tillstånd är den låga och den höga halvan av en seed. Ett block, en linje eller en box har då 0xC0000000 plus numret på en uppsättning som väntat tillstånd, eller plus det på en blandning som det att sätta, men inte med en blockentitets data. Ett block som en uppsättning utelämnar gås igenom och är inte en konflikt. En blandning väljer bara efter blockets plats och seeden, likadant i alla versioner. Att namnge en räknas mot `rate` som lika många block som den har par. Från API 1.33 sätter -9 platser i behållaren där och lämnar de andra och blocket, fast en mejslad bokhylla, en jukebox och en läspulpet då visar i sitt tillstånd vad de rymmer: 0 som tillståndet att sätta, längden `i32` på resten, och sedan för var och en av 1 till 256 platser, ingen av dem två gånger, dess nummer `i32`, längden `i32` på stapeln som väntas i den eller -1 för vilken som helst, längden `i32` på stapeln att lägga där, och båda som NBT-compounds utan plats, som `world_changes_read` ger dem, eller tomma för ingen. Plats -1 är det som blockentiteten har utöver föremål, som en skylts text eller en jukebox skiva. Varje plats räknas som ett block. En loot-tabell i plats -1 misslyckas, eftersom looten skulle ta platsen för allt som behållaren rymmer. En plats som inte rymmer det som väntas är en konflikt, liksom alla när det inte finns någon blockentitet där eller looten inte har slumpats fram ännu, och en som inte skulle behålla stapeln misslyckas. En stapel är inte ett föremål som skapas eller förloras, så ingen händelse frågar om den. -5 placerar raderna efter den, fram till nästa -5: 0 som längden, och som väntat tillstånd en `BlockMirror` och som tillstånd en `BlockRotation`. De speglas, vrids sedan runt blocket vid 0, 0, 0 och flyttas sedan med dess x, y och z. Det gäller även blocks tillstånd och entiteter, och en entitet upp och ner förblir upprätt, utom ramar och tavlor. Biom hamnar i cellen där deras hörn landar. Ett väntat tillstånd jämförs som det gavs, och -4 ändras inte. En sådan rad får komma utöver 1 MiB. En äldre server nekar en redigering med någon av dessa med `bad_argument`. |
@@ -703,7 +703,7 @@ Resultat: [`layout:WorldState`](types.md#worldstate). Världens tillstånd.
 
 ## world_game_rule
 
-Läser en spelregel i en inläst värld. Världarna delar regler, men `pvp` och `spawn_mobs` ger det som `world_set_pvp` och `world_set_spawning` har satt för den här världen. Ger `not_found` för en regel som servern inte har, eller en vars experiment är avstängt, `stale_handle` för en värld som inte är inläst, `pending` för en som fortfarande öppnas, `io_error` för en som inte kunde öppnas, `bad_handle` för ett handtag som inte är en världs och `wrong_phase` medan pluginen laddas.
+Läser en spelregel i en inläst värld. För `pvp`, `spawn_mobs` och `natural_health_regeneration` får du världens eget värde om en plugin har angett det. Ger `not_found` för en regel som servern inte har, eller en vars experiment är avstängt, `stale_handle` för en värld som inte är inläst, `pending` för en som fortfarande öppnas, `io_error` för en som inte kunde öppnas, `bad_handle` för ett handtag som inte är en världs och `wrong_phase` medan pluginen laddas.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -875,7 +875,7 @@ int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uin
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Målvärlden. |
 | `chunks` | `bytes` | Ett till sexton par chunkkoordinater. Varje par är X följt av Z som `i32` i little-endian-ordning från och med -1875000 till och med 1874999. |
-| `flags` | `u32` | 0. Andra bitar ger `bad_argument`. |
+| `flags` | `u32` | Bit 0 förnyar färdiga biljetter inom serverns gräns. Övriga bitar ger `bad_argument`. |
 
 Resultat: `i64`. Ett positivt nummer för denna begäran, som även står i dess `terrain_result`.
 
@@ -958,3 +958,172 @@ int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 | `world` | [`handle:world`](README.md#handles) | Den laddade världen. |
 
 Returnerar 0 vid framgång.
+
+## world_feature_preview
+
+Köar ett försök med en feature, till exempel `minecraft:oak`, var som helst i en värld, utan att ändra världen. Den laddar de nio chunkarna runt platsen, och en värld provar en feature per tick. Följ den med `world_edit_read`, som ger blocken och blockentitetsdatan den skulle sätta som rader som `world_edit` tar emot, och glöm den med `world_edit_end`. Varje rad förväntar sig blocket som fanns där. Skickade genom `world_edit` respekterar raderna därför andra pluginers boxar, kan ångras och låter det som ändrats sedan dess vara. Features från datapaket och feature-typer från pluginer fungerar också. Samma seed i en oförändrad värld ger samma rader. Raderna är inte allt som `/place feature` gör: entiteter är inte med och räknas som misslyckade, och blocktick och grannuppdateringar är inte heller med. En okänd feature slutar stoppad med -1 i `failed`, och en som misslyckas halvvägs med -2, båda utan rader. Har en stoppad 0 eller mer räckte inte platsen, och raderna är ofullständiga. En som inte hittar plats slutar som klar, oftast utan rader. Returnerar `bad_argument` för ett ID utan namnrymd eller en plats utanför världen, och `budget_exceeded` när det inte finns plats kvar eller 64 av pluginens förhandsvisningar redan väntar i den världen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.186 | region, global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_feature_preview(uint64_t ctx, uint64_t world, const uint8_t* feature_ptr, size_t feature_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `feature` | `str` | Featurens ID, som `/place feature` tar det. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Var den ska provas. |
+| `seed` | `i64` | Seeden för dess slumpmässiga val. |
+
+Resultat: `i64`. Förhandsvisningens nummer, som för en redigering.
+
+## world_template_list
+
+Världsmallarna som serverns ägare har lagt i `world-templates`, som `world_create` tar som `source`. Var och en är en rad med namnet, ett mellanslag och när mappen `region` senast ändrades i Unix-millisekunder, den nyaste först. Senare versioner kan lägga till mer på raden efter ännu ett mellanslag, så läs tidpunkten bara fram till nästa. Tidpunkten är när filer senast lades till i eller togs bort från mappen, så en säkerhetskopia som uppdateras på plats behåller den gamla. En ägare kan ha säkerhetskopior där som en plugin återställer från. Den läser disken varje gång, så anropa den inte varje tick. Listar högst 4 096, som inte alltid är de nyaste när det finns fler, och utelämnar mappar utan en `region`-mapp eller med ett namn som `source` inte tar. Returnerar `unsupported` när ägaren inte har angett någon mapp, `io_error` om den inte kan läsas och `budget_exceeded` när pluginer har väntat för länge på filer i den här ticken.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.186 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+
+```c
+int32_t calcite_v1_world_template_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Raderna, tomt om det inte finns några.
+
+## world_regenerate
+
+Ersätter ögonblicksbilden innan den tomma världen skapas på nytt med samma inställningar. Kontrollera som vid `world_snapshot`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.188 | global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+
+```c
+int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Pluginens dynamiska Anvil-värld. |
+
+Returnerar 0 vid framgång.
+
+## world_set_game_rule
+
+Sparar regeln vid tickens slut bara för denna dimension.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Inläst värld. |
+| `rule` | `str` | Endast `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` eller tomt för att ärva. |
+
+Returnerar 0 vid framgång.
+
+## world_set_border_effects
+
+Ställer in varningar och skada tillsammans. Värdena måste vara ändliga och inte negativa.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Inläst värld. |
+| `distance` | `i32` | Varningsavstånd i block. |
+| `ticks` | `i32` | Varningstid i tick. |
+| `buffer` | `f64` | Säkert avstånd utanför i block. |
+| `damage` | `f64` | Skada per ytterligare block. |
+
+Returnerar 0 vid framgång.
+
+## recovery_watch
+
+Startar eller stoppar registreringen av återställningshistorik för det här insticksprogrammet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.192 | region, global, server, live | `recovery_history` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `enabled` | `bool` | true för att börja övervaka, false för att sluta. |
+
+Returnerar 0 vid framgång.
+
+## recovery_query
+
+Köar en fråga om återställningsdata. Läs svaret med `recovery_result`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.192 | region, global, server, live | `recovery_read` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `request` | `bytes` | En namnlös NBT-sammansättning med frågans `kind` och `body`. |
+
+Resultat: `i64`. Ett begäransnummer för det här insticksprogrammet.
+
+## recovery_apply
+
+Köar en återställning med tillståndskontroll. Kräver även `world_write` och `action_audit`. För kompensation krävs dessutom `recovery_compensate`. Kontrollera resultatet med `recovery_result`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.192 | region, global, server, live | `recovery_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `request` | `bytes` | En namnlös NBT-sammansättning med åtgärdens `kind` och `body`. |
+
+Resultat: `i64`. Ett begäransnummer för det här insticksprogrammet. Att begäran har godtagits bekräftar inte i sig att något ändrats.
+
+## recovery_result
+
+Läser ett byteintervall i ett oföränderligt NBT-svar. Ger `not_found` medan svaret dröjer och `stale_handle` om begäransnumret har löpt ut eller tillhör ett annat insticksprogram.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.192 | region, global, server, live | `recovery_read` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `ticket` | `i64` | Begäransnumret som det här insticksprogrammet fick från `recovery_query` eller `recovery_apply`. |
+| `offset` | `i32` | Den första byte som ska läsas, räknat från noll. |
+| `limit` | `i32` | Antalet byte att läsa, från 1 till 1 048 576. |
+
+Resultat: `bytes`. De begärda byten fram till svarets slut. En sida som är kortare än begärt markerar slutet, även om den är på noll byte.

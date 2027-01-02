@@ -5,13 +5,13 @@
   </picture>
 </p>
 
-Calcite is a server for Minecraft: Java Edition 26.4.1, written from scratch in [Calx](https://calxlang.com). Players join it with the normal game, and it reads and writes the same worlds, data packs and `server.properties` as vanilla, Mojang's own server.
+Calcite is a server for Minecraft: Java Edition 26.4.1 with full vanilla parity, written from scratch in [Calx](https://calxlang.com). Players join it with the normal game, and it plays like Mojang's own server while reading and writing the same worlds, data packs and `server.properties`.
 
 [Download](https://calcitemc.com/download) · [Documentation](https://calcitemc.com/docs) · [Plugin store](https://calcitemc.com/plugins) · [Statistics](https://calcitemc.com/github) · [Discord](https://calcitemc.com/discord)
 
 English · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/README.ja.md) · [Español](docs/i18n/README.es.md) · [Português](docs/i18n/README.pt-BR.md) · [Norsk](docs/i18n/README.nb.md) · [Svenska](docs/i18n/README.sv.md) · [Deutsch](docs/i18n/README.de.md) · [Polski](docs/i18n/README.pl.md) · [Русский](docs/i18n/README.ru.md)
 
-## What works
+## Features
 
 - **Survival:** mobs, combat, redstone, farming, trading, enchanting, raids, the Nether, the End and the bosses, as in vanilla.
 - **Worlds:** the same terrain as vanilla from the same seed. A world can [move from vanilla to Calcite and back](docs/guide/vanilla.md#moving-a-world). Back it up first.
@@ -171,9 +171,9 @@ Start with [your first plugin](docs/plugins/first-plugin.md), or read the [sampl
 
 ## How it's checked against vanilla
 
-The [test rig](rig/README.md) gives vanilla and Calcite the same input and compares what comes out bit for bit: terrain, light, packets, mobs, redstone, fluids, combat, items and commands. Each pull request runs the parts it could affect.
+The [test rig](rig/README.md) gives vanilla and Calcite the same input and compares what comes out bit for bit: terrain, light, packets, mobs, redstone, fluids, combat, items, data packs and commands across over a thousand gameplay sessions and probe suites. Each pull request runs the parts it could affect.
 
-Calcite is meant to do what vanilla does wherever a player, a farm or a data pack could tell. Where it differs on purpose, such as for a bug or an exploit that it fixes, the difference is [on a list](rig/differences/README.md).
+Calcite has full vanilla parity wherever a player, a farm or a data pack could tell. None of the deliberate differences change redstone, combat or mob AI; every place it differs on purpose, such as fixed bugs and exploits, is [on a list](rig/differences/README.md), and anything else is a bug.
 
 ## Documentation
 

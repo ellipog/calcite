@@ -1,0 +1,287 @@
+/// A plugin can enqueue work only for itself. It sees a read-only view of its own tickets
+/// on its next top-level call. All world access happens later on the owner thread.
+module plugin.recovery_protocol
+
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
+import plugin.abi_v1.{
+    CAP_ACTION_AUDIT, CAP_RECOVERY_COMPENSATE, CAP_RECOVERY_HISTORY, CAP_RECOVERY_READ,
+    CAP_RECOVERY_WRITE, CAP_WORLD_WRITE, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT,
+    STATUS_BUDGET_EXCEEDED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE,
+}
+
+pub const READ_ACCESS: u64 = 1u64 << CAP_RECOVERY_READ
+pub const HISTORY_ACCESS: u64 = READ_ACCESS | (1u64 << CAP_RECOVERY_HISTORY) | (1u64 << CAP_ACTION_AUDIT)
+pub const WRITE_ACCESS: u64 = READ_ACCESS | (1u64 << CAP_RECOVERY_WRITE) | (1u64 << CAP_WORLD_WRITE) | (1u64 << CAP_ACTION_AUDIT)
+pub const COMPENSATE_ACCESS: u64 = WRITE_ACCESS | (1u64 << CAP_RECOVERY_COMPENSATE)
+pub const RESULT_LIMIT: usize = 8388608
+pub const PAGE_LIMIT: usize = 1048576
+const QUEUE_LIMIT: usize = 64
+const OWNER_LIMIT: usize = 8
+const CALL_LIMIT: usize = 4
+const REPLY_LIMIT: usize = 32
+const TOTAL_REPLIES: usize = 128
+
+pub fn recovery_encode(t: Tag) -> List<u8>? {
+    var data = List<u8>()
+    if let err(_) = t.write_any(mut data) { return none }
+    if data.len() > RESULT_LIMIT { return none }
+    return some(data)
+}
+
+pub fn recovery_decode(data: List<u8>, budget: i64 = 67108864) -> Tag? {
+    var at = 0usize
+    var limit = Accounter.new(budget, MAX_DEPTH - 6)
+    let top = match read_any(data, mut at, mut limit) {
+        ok(t) => t,
+        err(_) => return none,
+    }
+    if at != data.len() { return none }
+    return some(top)
+}
+
+pub fn recovery_features(grants: u64) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("status", Tag.Str("ok"))
+    fields.insert("schema", Tag.Int(1))
+    fields.insert("history", Tag.Byte(if grants & HISTORY_ACCESS == HISTORY_ACCESS { 1 } else { 0 }))
+    fields.insert("write", Tag.Byte(if grants & WRITE_ACCESS == WRITE_ACCESS { 1 } else { 0 }))
+    fields.insert("compensate", Tag.Byte(if grants & COMPENSATE_ACCESS == COMPENSATE_ACCESS { 1 } else { 0 }))
+    fields.insert("page_limit", Tag.Int(i32.wrap(PAGE_LIMIT)))
+    fields.insert("result_limit", Tag.Int(i32.wrap(RESULT_LIMIT)))
+    fields.insert("request_limit", Tag.Int(i32.wrap(PAGE_LIMIT)))
+    return Tag.Compound(fields)
+}
+
+pub struct RecoveryRequest {
+    pub required: u64
+    pub ticket: i64 = 0
+    pub write: bool = false
+    pub compensate: bool = false
+    pub join: bool = false
+    pub watch: bool? = none
+    pub kind: String = ""
+    pub target: String = ""
+    pub operation: i64 = 0
+    pub key: String = ""
+    pub bytes: Shared<List<u8>> = Shared(List<u8>())
+}
+
+impl RecoveryRequest {
+    // Keep only the original bytes while waiting. In particular, the receipt digest binds
+    // every byte of the request and never depends on the iteration order of a server map.
+    pub fn parse(data: List<u8>, write: bool) -> RecoveryRequest ! i32 {
+        if data.len() > PAGE_LIMIT { fail STATUS_BUDGET_EXCEEDED }
+        let root = recovery_decode(data, 8388608) else fail STATUS_BAD_LAYOUT
+        let Tag.Compound(fields) = root else fail STATUS_BAD_ARGUMENT
+        let Tag.Str(kind) = fields.find("kind") else fail STATUS_BAD_ARGUMENT
+        let Tag.Compound(body) = fields.find("body") else fail STATUS_BAD_ARGUMENT
+        if body.contains("operation") or body.contains("compensation") { fail STATUS_BAD_ARGUMENT }
+        var r = RecoveryRequest { kind: kind.copy(), write, required: READ_ACCESS }
+        var count = 2usize
+        var action = kind.copy()
+        if write or kind == "receipt" {
+            let Tag.Long(operation) = fields.find("operation") else fail STATUS_BAD_ARGUMENT
+            if operation <= 0 { fail STATUS_BAD_ARGUMENT }
+            r.operation = operation
+            count += 1
+            if not write {
+                let Tag.Str(old) = body.find("kind") else fail STATUS_BAD_ARGUMENT
+                if body.len() != 2 { fail STATUS_BAD_ARGUMENT }
+                action = old.copy()
+            } else {
+                r.required = WRITE_ACCESS
+                if fields.contains("compensation") {
+                    let Tag.Byte(b) = fields.find("compensation") else fail STATUS_BAD_ARGUMENT
+                    if b != 1 or action == "world" { fail STATUS_BAD_ARGUMENT }
+                    count += 1
+                    r.compensate = true
+                    r.required = COMPENSATE_ACCESS
+                }
+            }
+            if action != "player" and action != "world" and action != "held" and action != "entity" { fail STATUS_BAD_ARGUMENT }
+        } else if kind == "history" or kind == "lineage" {
+            r.required = HISTORY_ACCESS
+        } else if kind != "capabilities" and kind != "inventory" and kind != "world" and kind != "held" and kind != "entity" {
+            fail STATUS_BAD_ARGUMENT
+        }
+        if fields.len() != count { fail STATUS_BAD_ARGUMENT }
+        if body.contains("join") {
+            let Tag.Byte(mode) = body.find("join") else fail STATUS_BAD_ARGUMENT
+            if kind != "player" or not r.compensate or mode != 1 { fail STATUS_BAD_ARGUMENT }
+            r.join = true
+            r.required |= HISTORY_ACCESS
+        }
+        if action == "player" or action == "inventory" {
+            if action == "player" and data.len() > 262144 { fail STATUS_BUDGET_EXCEEDED }
+            let Tag.Str(text) = body.find("uuid") else fail STATUS_BAD_ARGUMENT
+            let id = Uuid.parse(text.copy()) else fail STATUS_BAD_ARGUMENT
+            if text != id.to_string() or (id.most == 0 and id.least == 0) { fail STATUS_BAD_ARGUMENT }
+            if action == "inventory" and body.len() != 1 { fail STATUS_BAD_ARGUMENT }
+            r.target = text.copy()
+        } else if action == "capabilities" {
+            if body.len() != 0 { fail STATUS_BAD_ARGUMENT }
+        } else if action != "history" {
+            let Tag.Str(world) = body.find("world") else fail STATUS_BAD_ARGUMENT
+            if world.is_empty() or world.len() > 256 { fail STATUS_BAD_ARGUMENT }
+            r.target = world.copy()
+        }
+        if r.operation != 0 { r.key = "{action}/{r.target}/{r.operation}" }
+        r.bytes = Shared(data.copy())
+        return r
+    }
+
+    pub fn body(self) -> Tag? {
+        let root = recovery_decode(self.bytes.value, 8388608) else return none
+        let Tag.Compound(fields) = root else return none
+        let Tag.Compound(body) = fields.find("body") else return none
+        var b = body.copy()
+        if self.write and (self.kind == "player" or self.kind == "world") {
+            b.insert("operation", Tag.Long(self.operation))
+            if self.kind == "player" {
+                _ = b.remove("uuid")
+                b.insert("compensation", Tag.Byte(if self.compensate { 1 } else { 0 }))
+            }
+        }
+        return some(Tag.Compound(b))
+    }
+}
+
+pub struct RecoveryOwner {
+    pub index: usize
+    pub epoch: u64
+    pub id: String
+}
+
+pub struct RecoveryJob {
+    pub activation: i64 = 0
+    pub owner: RecoveryOwner
+    pub request: RecoveryRequest
+}
+
+pub struct RecoveryReply {
+    pub owner: RecoveryOwner
+    pub ticket: i64
+    pub required: u64
+    pub data: Shared<List<u8>>
+    pub expires: u64
+}
+
+pub struct RecoveryWindow {
+    pub id: String
+    pub room: usize
+    pub first: i64
+    pub waiting: List<i64> = []
+    pub replies: List<RecoveryReply> = []
+}
+
+impl RecoveryWindow {
+    pub fn result(self, grants: u64, ticket: i64, offset: i32, limit: i32, out: mut List<u8>) -> i32 {
+        if offset < 0 or limit <= 0 or limit > i32.wrap(PAGE_LIMIT) or ticket <= 0 { return STATUS_BAD_ARGUMENT }
+        for row in self.replies {
+            if row.ticket != ticket { continue }
+            if grants & row.required != row.required { return STATUS_MISSING_CAPABILITY }
+            let start = usize.wrap(offset)
+            if start > row.data.value.len() { return STATUS_BAD_ARGUMENT }
+            let end = (start + usize.wrap(limit)).min(row.data.value.len())
+            for j in start..end { out.push(row.data.value[j]) }
+            return STATUS_OK
+        }
+        if self.waiting.contains(ticket) { return STATUS_NOT_FOUND }
+        return STATUS_STALE_HANDLE
+    }
+}
+
+pub struct RecoveryQueue {
+    serial: i64 = 0
+    pub pending: List<RecoveryJob> = []
+    replies: List<RecoveryReply> = []
+    now: u64 = 0
+}
+
+impl RecoveryQueue {
+    pub fn window(mut self, index: usize, epoch: u64, id: String) -> RecoveryWindow {
+        if self.serial == 0 {
+            // Do not let an old plugin's saved ticket alias the first call of a fresh host.
+            self.serial = (Uuid.random().most & 1073741823i64) << 32
+        }
+        let available = QUEUE_LIMIT.saturating_sub(self.pending.len()).min(CALL_LIMIT)
+        var w = RecoveryWindow { id: id.copy(), room: available, first: 0 }
+        for job in self.pending {
+            if job.owner.index == index and job.owner.epoch == epoch and job.owner.id == id {
+                w.waiting.push(job.request.ticket)
+            }
+        }
+        for row in self.replies {
+            if row.owner.index == index and row.owner.epoch == epoch and row.owner.id == id {
+                w.replies.push(row.copy())
+            }
+        }
+        w.room = w.room.min(OWNER_LIMIT.saturating_sub(w.waiting.len()))
+        if self.serial > i64.MAX - i64.wrap(CALL_LIMIT) {
+            w.room = 0
+        } else {
+            w.first = self.serial + 1
+            self.serial += i64.wrap(CALL_LIMIT)
+        }
+        return w
+    }
+
+    pub fn invalidate(mut self) {
+        self.pending.clear()
+        self.replies.clear()
+    }
+
+    pub fn advance(mut self) {
+        self.now = self.now.saturating_add(1)
+        let current = self.now
+        self.replies.retain(|row| row.expires > current)
+    }
+
+    // How many replies `id` has, and their bytes.
+    fn held(self, id: String) -> (usize, usize) {
+        var count = 0usize
+        var size = 0usize
+        for row in self.replies {
+            if row.owner.id != id { continue }
+            count += 1
+            size += row.data.value.len()
+        }
+        return (count, size)
+    }
+
+    fn drop_oldest(mut self, id: String) {
+        if let i = self.replies.position(|row| row.owner.id == id) { _ = self.replies.remove(i) }
+    }
+
+    pub fn reply(mut self, job: RecoveryJob, data: own List<u8>) {
+        let id = job.owner.id.copy()
+        // Make room with this plugin's own oldest results first. Eviction invalidates the ticket,
+        // never the receipt.
+        while self.held(id).0 >= REPLY_LIMIT { self.drop_oldest(id) }
+        // Then all plugins share one limit, and whoever holds the most of what's short gives way, so
+        // a busy plugin never costs a quiet one its results.
+        loop {
+            var size = data.len()
+            for row in self.replies { size += row.data.value.len() }
+            let heavy = size > 4 * RESULT_LIMIT
+            if self.replies.is_empty() or (not heavy and self.replies.len() < TOTAL_REPLIES) { break }
+            var most = 0usize
+            var victim = String()
+            for row in self.replies {
+                if row.owner.id == victim { continue }
+                let (count, bytes) = self.held(row.owner.id)
+                // What's being added counts for its own plugin.
+                let mine = row.owner.id == id
+                let share = if heavy { bytes + (if mine { data.len() } else { 0 }) } else { count + (if mine { 1 } else { 0 }) }
+                if share > most {
+                    most = share
+                    victim = row.owner.id.copy()
+                }
+            }
+            self.drop_oldest(victim)
+        }
+        self.replies.push(RecoveryReply { owner: job.owner.copy(), ticket: job.request.ticket,
+            required: job.request.required, data: Shared(data), expires: self.now.saturating_add(1200) })
+    }
+}

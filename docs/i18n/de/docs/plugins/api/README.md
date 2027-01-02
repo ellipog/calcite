@@ -7,7 +7,7 @@ description: So funktioniert die Plugin-API von Calcite. Hier findest du die Auf
 
 Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
 
-Version 1.185, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.193, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Die stabile, flache ABI zwischen Calcite und seinen Plugins. Native Plugins greifen über die an `calcite_v1_bind` übergebene Host-Tabelle darauf zu. WASM-Plugins importieren dieselben Funktionen aus dem Modul `calcite_v1`. Als Argumente dienen ausschließlich einfache C- und WASM-Werte: Ganzzahlen, Gleitkommazahlen, 64-Bit-Handles, ein Kontexttoken sowie Paare aus Zeiger und Länge für den eigenen Speicher des Plugins.
 
@@ -157,7 +157,7 @@ Ein Handle ist ein `u64`. Bits 0 bis 31 enthalten den Slotindex, Bits 32 bis 55 
 
 ## Berechtigungen {#capabilities}
 
-Ein Plugin fordert seine Berechtigungen in `plugin.toml` an. Standardmäßig erhält es alle, die der Betreiber in `plugins/capabilities.toml` nicht verweigert. Für `ore_settings` und `pause_hold` ist dort immer eine ausdrückliche Freigabe nötig. Bei `require-trusted-plugins=true` genügt für die entsprechend gekennzeichneten Berechtigungen die Anforderung. Die anderen muss der Betreiber dort freigeben oder, soweit zulässig, das Plugin in `trusted-plugins` eintragen (D15, D2514).
+Ein Plugin fordert seine Berechtigungen in `plugin.toml` an. Standardmäßig erhält es alle, die der Betreiber in `plugins/capabilities.toml` nicht verweigert. Für `ore_settings`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` und `pause_hold` ist dort immer eine ausdrückliche Freigabe nötig. Bei `require-trusted-plugins=true` genügt für die entsprechend gekennzeichneten Berechtigungen die Anforderung. Die anderen muss der Betreiber dort freigeben oder, soweit zulässig, das Plugin in `trusted-plugins` eintragen (D15, D2514).
 
 | Berechtigung | Bit | Auf Anfrage erteilt | Erlaubt |
 | --- | --- | --- | --- |
@@ -198,6 +198,10 @@ Ein Plugin fordert seine Berechtigungen in `plugin.toml` an. Standardmäßig erh
 | `ore_settings` | 34 | nein | Ändert vier Erzeinstellungen in `calcite.properties` für den nächsten Start. Der Betreiber muss dies ausdrücklich erlauben, auch bei vertrauenswürdigen Plugins mit `require-trusted-plugins=false`. |
 | `pause_hold` | 35 | nein | Lässt einen leeren Server weiterticken. Auch bei vertrauenswürdigen Plugins ist eine ausdrückliche Freigabe durch den Betreiber nötig. Ein Verbot hat Vorrang. |
 | `broadcast_filter` | 36 | nein | Systemnachrichten von `server_broadcast` lesen und filtern, einschließlich Berechtigung und Empfänger. Im strengen Modus müssen Betreiber dies auch vertrauenswürdigen Plugins ausdrücklich erlauben. |
+| `recovery_read` | 37 | nein | Momentaufnahmen und Ergebnisse der Wiederherstellung lesen. In beiden Modi muss der Betreiber dies ausdrücklich erlauben, auch für vertrauenswürdige Plugins. Eine Ablehnung hat Vorrang. |
+| `recovery_history` | 38 | nein | Übernommene Inventaränderungen und Todesfälle verfolgen. In beiden Modi muss der Betreiber dies ausdrücklich erlauben, auch für vertrauenswürdige Plugins. Eine Ablehnung hat Vorrang. |
+| `recovery_write` | 39 | nein | Eine Wiederherstellung mit Prüfung des aktuellen Zustands anfordern. In beiden Modi muss der Betreiber dies ausdrücklich erlauben, auch für vertrauenswürdige Plugins. Eine Ablehnung hat Vorrang. |
+| `recovery_compensate` | 40 | nein | Einem Plugin mit Schreibzugriff auf die Wiederherstellung erlauben, Entschädigungen zu gewähren. In beiden Modi muss der Betreiber dies ausdrücklich erlauben, auch für vertrauenswürdige Plugins. Eine Ablehnung hat Vorrang. |
 
 ### Importe nach Berechtigung {#imports-by-capability}
 
@@ -207,7 +211,7 @@ Importiert eine `plugin.wasm` eine dieser `calcite_v1`-Funktionen, muss sie die 
 | --- | --- |
 | `events` | `event_subscribe`, `event_lookup`, `event_subscribe_filtered`, `event_set_required` |
 | `commands` | `command_register` |
-| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `crafting_transfer`, `world_guards_read`, `player_merchant_preview`, `player_item_sequence`, `player_item_transaction`, `player_set_enchantment_seed`, `player_set_post_effects`, `player_change_post_effect`, `player_resend_post_effects`, `entity_swing`, `entity_hurt_animation`, `player_spin_attack`, `projectile_hit_entity`, `player_teleport_request`, `entity_nbt_remove`, `player_ally_rules`, `player_set_ally_rule`, `player_remove_ally_rule`, `entity_damage_with`, `world_set_void_damage`, `terrain_request_batch`, `entity_display_update`, `player_drop_slot`, `player_drop_stack`, `world_drop_item` |
+| `world_write` | `player_teleport`, `entity_spawn`, `entity_remove`, `entity_teleport`, `entity_set_velocity`, `entity_damage`, `entity_heal`, `entity_add_effect`, `entity_nbt_merge`, `block_set`, `blocks_write`, `block_entity_nbt_merge`, `chunk_section_write`, `inventory_set`, `team_create`, `team_remove`, `team_format`, `player_set_team`, `entity_remove_effect`, `player_heal`, `container_set_loot_table`, `player_merchant_reset`, `player_give_experience`, `player_set_food`, `world_set_border_size`, `world_set_border_center`, `world_set_pvp`, `world_set_spawning`, `world_set_difficulty`, `world_set_time`, `world_set_weather`, `terrain_request`, `world_restore`, `player_grant_sequence`, `player_grant_items`, `player_teleport_cost`, `player_equipment_effects`, `world_guards_set`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`, `player_teleport_cost_points`, `player_give_levels`, `player_set_experience`, `block_decay_leaves`, `chunk_load`, `player_move_by`, `crafting_transfer`, `world_guards_read`, `player_merchant_preview`, `player_item_sequence`, `player_item_transaction`, `player_set_enchantment_seed`, `player_set_post_effects`, `player_change_post_effect`, `player_resend_post_effects`, `entity_swing`, `entity_hurt_animation`, `player_spin_attack`, `projectile_hit_entity`, `player_teleport_request`, `entity_nbt_remove`, `player_ally_rules`, `player_set_ally_rule`, `player_remove_ally_rule`, `entity_damage_with`, `world_set_void_damage`, `terrain_request_batch`, `entity_display_update`, `player_drop_slot`, `player_drop_stack`, `world_drop_item`, `world_feature_preview`, `world_set_game_rule`, `world_set_border_effects` |
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities`, `player_reconfigure`, `player_change_server` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call`, `server_plugins`, `plugin_services`, `plugin_description` |
@@ -215,8 +219,8 @@ Importiert eine `plugin.wasm` eine dieser `calcite_v1`-Funktionen, muss sie die 
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register`, `data_pack_file`, `loot_table_add` |
-| `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit` |
-| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle` |
+| `providers` | `provider_claim`, `permission_invalidate`, `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target`, `mob_attack`, `goal_remove`, `goal_move`, `goal_add`, `path_malus_set`, `path_block_type_set`, `provider_claim_ops`, `worldgen_claim`, `brain_sensor_edit`, `brain_behavior_edit`, `worldgen_generator` |
+| `dynamic_worlds` | `world_create`, `world_unload`, `storage_claim`, `world_open_state`, `storage_file_read`, `storage_file_replace`, `storage_file_rename`, `storage_file_remove`, `storage_file_sync`, `world_snapshot`, `world_rollback`, `world_delete`, `storage_file_read_at`, `storage_file_write_at`, `storage_file_size`, `storage_current_handle`, `world_template_list`, `world_regenerate` |
 | `console` | `command_run_console` |
 | `net_http` | `async_http`, `player_profile_by_name`, `player_profile_by_uuid` |
 | `sockets` | `async_socket` |
@@ -236,6 +240,9 @@ Importiert eine `plugin.wasm` eine dieser `calcite_v1`-Funktionen, muss sie die 
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
 | `pause_hold` | `server_pause_hold` |
+| `recovery_read` | `recovery_query`, `recovery_result` |
+| `recovery_history` | `recovery_watch` |
+| `recovery_write` | `recovery_apply` |
 
 ## Exporte {#exports}
 

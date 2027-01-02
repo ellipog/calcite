@@ -581,6 +581,7 @@ struct Reached {
     entity_seq: u64
     first_entity_seq: u64
     ok: bool
+    journaled: bool
 }
 
 // A full save's files, which threads of their own write while the journal goes on (CAL-3049): the
@@ -608,7 +609,7 @@ struct Saver {
     done: Sender<Told>
     // How many of what was handed over the journal is done with, whether answered yet or not.
     taken: Sender<u64>
-    journal_durable: Sender<u64>
+    journal_durable: Sender<(u64, bool)>
     waker: Waker
     journal: Journal? = none
     aside: Aside? = none
@@ -2132,7 +2133,7 @@ impl Saver {
             self.owed.newer_level(bytes)
             if let aside = mut self.aside { aside.level = some(bytes) }
         }
-        let reached = Reached { tick: newest_tick, first_tick: if first_tick > 0 { first_tick } else { tick }, entity_seq: newest_seq, first_entity_seq: if first_entity_seq > 0 { first_entity_seq } else { entity_seq }, ok: not owes }
+        let reached = Reached { tick: newest_tick, first_tick: if first_tick > 0 { first_tick } else { tick }, entity_seq: newest_seq, first_entity_seq: if first_entity_seq > 0 { first_entity_seq } else { entity_seq }, ok: not owes, journaled: has_it }
         // In a full flush the chunks' and entities' threads needn't wait for the files too: a crash before
         // those are written has them from the journal, which keeps what's in it of both till they are.
         if self.full_flush and reached.ok { self.tell_reached(reached) }
@@ -2229,7 +2230,7 @@ impl Saver {
 
     fn tell_reached(mut self, r: Reached) {
         if r.entity_seq > 0 {
-            self.journal_durable.send(r.entity_seq)
+            self.journal_durable.send((r.entity_seq, r.journaled))
             self.tell_entity_gates(r.entity_seq)
         }
         if r.tick > 0 { self.tell_gates(r.tick) }
@@ -3513,7 +3514,7 @@ pub struct Saving {
     opened: u64 = 0
     past: (u64, i32)? = none
     without: bool = false
-    journal_durable: Receiver<u64>
+    journal_durable: Receiver<(u64, bool)>
     // What came back while the tick thread waited, not taken yet, and how many of those are what a
     // save logged; and how many saves were handed over whose lines haven't been taken.
     held: Deque<List<Entry>>
@@ -3556,7 +3557,7 @@ impl Saving {
         let done = Receiver<Told>()
         let back = done.sender()
         let taken = Receiver<u64>()
-        let journal_durable = Receiver<u64>()
+        let journal_durable = Receiver<(u64, bool)>()
         let jd_tx = journal_durable.sender()
         let folder = world.copy()
         _ = unsafe { Thread.spawn(Saver { players: players, world: world, coalesce: coalesce, asks: asks, done: back, taken: taken.sender(), journal_durable: jd_tx, waker: waker, idle_nanos: idle_nanos, flush_trim_nanos: flush_trim_nanos, trimmed: trimmed, exited: exited }) }
@@ -3566,16 +3567,21 @@ impl Saving {
     /// Highest atomic batch sequence confirmed durably written to the rescue journal since the
     /// last call, or `0` if none completed durably (CAL-1761).
     pub fn take_journal_durable(mut self) -> u64 {
-        if not self.journaling {
-            return 0
-        }
-        var seq: u64 = 0
-        while let s = self.journal_durable.next() {
-            if s > seq {
-                seq = s
-            }
-        }
+        let (seq, _) = self.take_journal_progress()
         return seq
+    }
+
+    /// A batch past a closed journal can advance the chunk gates. It cannot
+    /// prove that a restore and its receipt were written together.
+    pub fn take_journal_progress(mut self) -> (u64, bool) {
+        if not self.journaling { return (0, false) }
+        var seq: u64 = 0
+        var covered = true
+        while let (s, journaled) = self.journal_durable.next() {
+            if s > seq { seq = s }
+            if not journaled { covered = false }
+        }
+        return (seq, covered)
     }
 
     /// What the crash keeper holds to ask the saver to finish what it was handed (CAL-1044).

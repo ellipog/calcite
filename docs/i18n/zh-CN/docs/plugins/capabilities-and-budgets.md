@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-默认情况下（`require-trusted-plugins=false`），Calcite 会授予 `plugin.toml` 中声明的已知能力，但 [`ore_settings`](data-and-config.md#server-ore-settings)、`pause_hold` 和 `plugins/capabilities.toml` 的 `deny` 中列出的能力除外。即使是受信任的插件，也必须由服主显式授予 `ore_settings` 和 `pause_hold`。对这两项能力，`deny` 优先于 `grant`。如果插件自动获得了高权限能力（不在 9 项基础能力内且未由管理员显式授予），Calcite 会在启动日志中列出它们。
+默认情况下（`require-trusted-plugins=false`），Calcite 会授予 `plugin.toml` 中声明的已知能力，但 [`ore_settings`](data-and-config.md#server-ore-settings)、`pause_hold`、`recovery_read`、`recovery_history`、`recovery_write`、`recovery_compensate` 和 `plugins/capabilities.toml` 的 `deny` 中列出的能力除外。这六项能力都必须由服主显式授予，即使插件受信任也不例外。对这些能力，`deny` 优先于 `grant`。如果插件自动获得了高权限能力（不在 9 项基础能力内且未由管理员显式授予），Calcite 会在启动日志中列出它们。
 
-在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，37 项能力中有 9 项申请即授予，其余 28 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力：
+在 `calcite.properties` 中设置 `require-trusted-plugins=true` 可开启严格模式。严格模式下，41 项能力中有 9 项申请即授予，其余 32 项需要管理员在 `plugins/capabilities.toml` 中授予，`deny` 可以收回任意能力。
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,16 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`broadcast_filter`、`ore_settings`、`pause_hold`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。
+严格模式下，ID 在 `trusted-plugins` 中的插件会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`broadcast_filter`、`ore_settings`、`pause_hold`、`recovery_read`、`recovery_history`、`recovery_write`、`recovery_compensate`、`mine_as_player` 和 `protect_mining` 除外，这些能力仍需使用 `grant` 显式授予。这些授权不会为原生代码提供沙箱。哪些能力申请即授予，见[参考](../../../../../docs/plugins/api/README.md#capabilities)。设为 `require-trusted-plugins=true` 时，权限提供者对 Minecraft 命令的授予只有在插件同时拥有 `session_op` 时才有效，拒绝则始终有效。
 
-申请了未被授予的能力的插件仍会加载。控制台会列出它未获授予的能力，`has_capability` 对这些能力返回 false，每个需要它们的函数都返回 `missing_capability`。新版本会获得不同能力的[重新加载](reloading.md)会被拒绝，因此这种变更需要重启。
+申请了未被授予的能力的插件仍会加载。控制台会列出它未获授予的能力，`has_capability` 对这些能力返回 false，每个需要它们的函数都返回 `missing_capability`。新版本会获得不同能力的[重新加载](reloading.md)会被拒绝，因此这种变更需要重启。如果有效的配置撤销了恢复权限，插件会在下次重新加载时失去这些权限，即使新版本加载失败也是如此。
+
+如果只需[读取物品栏快照](inventories.md#inventory-recovery)，请在 `plugin.toml` 中申请 `recovery_read`。服主可以在 `plugins/capabilities.toml` 中为插件 `records` 授予此权限。
+
+```toml
+[plugins.records]
+grant = ["recovery_read"]
+```
 
 插件因故障被停用后，其 `reserved_loot` 规则仍然有效。如果插件缺失、加载失败或未获授权，相应的容器将失去保护。
 
@@ -66,9 +73,9 @@ grant = ["pause_hold"]
 | 带有 [live 实例](live-instance.md#limits)的插件的每次调用，上面两行的调用、世界生成、原始数据包帧、`on_load` 和 `on_unload` 除外 | 除 tick 预算外，每次调用 5 秒，或 `crash-hang-seconds` 或 `max-tick-time` 的五分之一（取较短者）。实例的 `start` 有双倍时间。 |
 | `on_load`、`on_unload`、`on_reload`，以及 `"server_started"` 和 `"server_stopping"` 处理函数 | 5 秒 |
 
-插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。消息和只运行一次的任务不会丢失：它们会[等到下一个 tick](tasks-and-messages.md#messages)。
+插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。消息、只运行一次的任务和[异步操作](async-io.md)的结果不会丢失：它们会[等到下一个 tick](tasks-and-messages.md#messages)。
 
-服务器的 tick 截止时间与插件预算是两回事。它不适用于在控制台输入或通过 RCON 发送的命令，这些命令即使在延迟的 tick 中也会执行。如果插件尚未用完预算，调用就因 tick 截止而中止，宿主会丢弃该调用尚未应用的效果。中止不计为故障，也不会禁用插件；回放会在记录的位置中止调用。日志会写明插件和处理函数，每个处理函数最多每分钟一次。需要更长时间的插件可以申请 `hold_tick`。在跟不上进度的服务器上，插件仍可使用每个 tick 最初的十分之一，即每秒 20 tick 时为 5 毫秒。可以取消事件的处理函数不受此截止时间限制，在延迟的 tick 中也会被调用；`Observe` 处理函数则受限制。插件自己的预算仍然有效：用完后，它的处理函数会被跳过，它们本可取消的事情就会发生，除非起因是玩家发来的数据包。
+服务器的 tick 截止时间与插件预算是两回事。它不适用于在控制台输入或通过 RCON 发送的命令，这些命令即使在延迟的 tick 中也会执行。如果插件尚未用完预算，调用就因 tick 截止而中止，宿主会丢弃该调用尚未应用的效果。消息或只运行一次的任务随后会在下一个 tick 中[再运行一次](tasks-and-messages.md#messages)。中止不计为故障，也不会禁用插件；回放会在记录的位置中止调用。日志会写明插件和处理函数，每个处理函数最多每分钟一次。需要更长时间的插件可以申请 `hold_tick`。在跟不上进度的服务器上，插件仍可使用每个 tick 最初的十分之一，即每秒 20 tick 时为 5 毫秒。可以取消事件的处理函数不受此截止时间限制，在延迟的 tick 中也会被调用；`Observe` 处理函数则受限制。插件自己的预算仍然有效：用完后，它的处理函数会被跳过，它们本可取消的事情就会发生，除非起因是玩家发来的数据包。
 
 管理员在 `calcite.properties` 中用 `plugin-tick-budget-ms`（1 到 1000）、`plugin-call-wait-ms`（50 到 10000）和 `plugin-worldgen-budget-ms`（1 到 60000）设置默认值，并在 `plugins/capabilities.toml` 中设置单个插件的值，其中 `tick-budget-ms` 最高为 60000，`wait-ms` 为 50 到 10000，`worldgen-budget-ms` 最高为 600000：
 

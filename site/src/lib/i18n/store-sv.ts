@@ -163,6 +163,10 @@ export const STORE_SV: StoreDict = {
 		ore_settings: 'Ändrar hur servern döljer malm från och med nästa start',
 		broadcast_filter: 'Läser och filtrerar tilläggens utskick och deras mottagare',
 		pause_hold: 'Håller servern igång utan spelare',
+		recovery_read: 'Läser ögonblicksbilder och resultat från återställningar',
+		recovery_history: 'Spårar ändringar i spelares förråd och när spelare dör',
+		recovery_write: 'Begär återställning efter kontroll',
+		recovery_compensate: 'Ger föremål eller erfarenhet som ersättning',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

@@ -157,6 +157,7 @@ Un jugador está reapareciendo.
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `world` | [`handle:world`](README.md#handles) | sí | El mundo en el que reaparece el jugador. |
 | `at` | `vec3` | sí | La posición de reaparición del jugador. |
+| `reason` | `str` | no | Motivo inicial (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 
@@ -2174,13 +2175,78 @@ Una criatura está a punto de convertirse en otra. De la nueva todavía no exist
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | no | El motivo. Versiones posteriores pueden añadir más. |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador que esquila una champivaca. No está en los demás casos. Opcional. |
 
+## block_form
+
+Un bloque va a formarse por sí solo: roca, obsidiana, basalto o piedra donde la lava toca algo, hielo quebradizo o hielo a partir de agua, una capa de nieve, u hormigón a partir de su polvo. Se dispara antes de que el bloque cambie, y no por un cambio que rechaza una zona protegida. Si se cancela, el bloque queda como está y el servidor puede volver a preguntar la próxima vez que el bloque se actualice. Lo que coloca un jugador, un mob, un comando o un plugin no lo dispara.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque. |
+| `state` | `u32` | no | El ID de estado de bloque en tiempo de ejecución que tiene ahora. |
+| `result` | `u32` | sí | El ID de estado de bloque en tiempo de ejecución que recibe. Puede ser cualquier bloque menos un líquido o, si `state` es un polvo de hormigón, un polvo de hormigón. |
+
+## player_initial_spawn
+
+Antes de cargar los chunks de entrada. Cambia el mundo y la posición juntos a un destino seguro. El servidor no comprueba el suelo. Cancelar desconecta al jugador. No se aplica al reinicio en caliente ni a la reaparición.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | Jugador aún sin conectar, solo para consultar permisos. |
+| `uuid` | `str` | no | UUID en minúsculas con guiones. |
+| `name` | `str` | no | Nombre del perfil. |
+| `first_join` | `bool` | no | No hay datos guardados ni visitas anteriores. |
+| `world` | [`handle:world`](README.md#handles) | sí | Mundo de destino cargado. |
+| `at` | `vec3` | sí | Posición de destino. |
+| `reason` | `text` | sí | Mensaje al cancelar. |
+
+## player_admission
+
+Tras configurar el cliente, justo antes de entrar. El destino es fijo. Cancela para denegar el acceso.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | Jugador aún sin conectar, solo para consultar permisos. |
+| `uuid` | `str` | no | UUID en minúsculas con guiones. |
+| `name` | `str` | no | Nombre del perfil. |
+| `first_join` | `bool` | no | No hay datos guardados ni visitas anteriores. |
+| `world` | [`handle:world`](README.md#handles) | no | Mundo de destino cargado. |
+| `at` | `vec3` | no | Posición de destino. |
+| `reason` | `text` | sí | Mensaje al cancelar. |
+
+## player_advancement_criterion
+
+Antes de conceder un criterio nuevo fuera de una llamada en vivo. Cancelar mantiene el progreso.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | Jugador. |
+| `advancement` | `str` | no | ID del avance. |
+| `criterion` | `str` | no | Nombre del criterio. |
+
 ## entity_leash
 
 Un jugador está a punto de atar una entidad a algo nuevo que la sujete: con una rienda usada en una criatura o una barca, al atar lo que lleva a una valla o a otra entidad, o al recuperarlo de una valla. Se dispara una vez por cada entidad, antes de que se gaste una rienda, aparezca un nudo o se suelte la rienda que ya tiene. Al cancelar, esa entidad queda como estaba, y el uso termina ahí si no queda ninguna que atar. No se puede cambiar ningún campo. No se ata nada si un manejador elimina o mueve a una de ellas o a quien la sujetaría, cambia su equipo, o cambia el objeto en la mano, la ranura seleccionada de la barra de acceso rápido, el menú, el mundo, el modo de juego o la posición del jugador. No lo disparan las llamas de un vendedor ambulante, una criatura que se convierte en otra y conserva su rienda, una rienda que se carga con su chunk, los comandos ni lo que hacen los plugins.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 136 | 1.185 | region | sí | `core` |
+| 140 | 1.193 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2195,7 +2261,7 @@ Una entidad está a punto de soltarse de su rienda y quedar libre. Se dispara un
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 137 | 1.185 | region | sí | `core` |
+| 141 | 1.193 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
@@ -2211,7 +2277,7 @@ Una criatura está a punto de llevar un objeto nuevo o de tomarlo en la mano: un
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 138 | 1.185 | region | sí | `core` |
+| 142 | 1.193 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

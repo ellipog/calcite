@@ -582,6 +582,10 @@ export const STORE_EN: StoreDict = {
 		ore_settings: 'Changes the server’s ore hiding settings for the next start',
 		broadcast_filter: 'Reads and filters plugin broadcasts and their recipients',
 		pause_hold: 'Keeps an empty server ticking',
+		recovery_read: 'Reads recovery snapshots and results',
+		recovery_history: 'Tracks inventory changes and player deaths',
+		recovery_write: 'Requests guarded restores',
+		recovery_compensate: 'Grants replacement items or experience',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

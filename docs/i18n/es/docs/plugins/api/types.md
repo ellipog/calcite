@@ -712,10 +712,21 @@ Las etapas de generación de chunks que un proveedor de generación del mundo pu
 | `structure_starts` | 0 | Coloca los puntos de inicio de estructuras. |
 | `biomes` | 1 | Rellena los búferes de biomas. |
 | `terrain` | 2 | Rellena los búferes de estados de bloque con el terreno base. |
-| `surface_and_carvers` | 3 | Aplica las reglas de superficie combinadas y excava cuevas y cañones. El valor 4 no representa una etapa independiente. |
+| `surface_and_carvers` | 3 | Aplica las reglas de superficie y excava cuevas y cañones. Cuando `carvers` está declarada, no excava nada. Los valores 4, 7, 8 y 10 no son etapas. |
 | `features` | 5 | Coloca elementos del terreno y piezas de estructuras. |
 | `initial_mobs` | 6 | Genera las primeras criaturas del chunk. Un envoltorio puede conservar o suprimir la aparición de criaturas de vanilla y añadir entidades, pero no puede inspeccionar ni modificar las criaturas de vanilla. |
 | `complete` | 9 | Genera un chunk independiente a partir de aire, con sus biomas y elementos del terreno. Calcite calcula los mapas de altura. Las herramientas omiten la aparición inicial de mobs de vanilla y comparan las entidades que proporciona el generador. Solo en las herramientas del generador. |
+| `carvers` | 11 | Excava cuevas y cañones. Solo se ejecuta aparte de `surface_and_carvers` cuando la etapa está declarada. |
+
+### VanillaPart
+
+Lo que una etapa de generación puede pedir a vanilla que coloque junto a su propio trabajo. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `structures` | 1 | Las piezas de las estructuras que llegan al chunk. |
+| `features` | 2 | Los elementos del terreno de los biomas del chunk. |
+| `carvers` | 4 | Cuevas y cañones, solo en `surface_and_carvers`. |
 
 ### PathType
 
@@ -1480,6 +1491,19 @@ Una sección de chunk de 16×16×16 transferida en bloque: los ID de estado de b
 | `biomes` | `u32[64]` | 16384 | ID de bioma en tiempo de ejecución para cada celda de 4×4×4, en el índice `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Cuántos estados no son aire. El host los vuelve a contar al escribir. |
 | `reserved` | `u32` | 16644 | Cero. |
+
+### ClimatePoint
+
+Los valores con los que vanilla elige los biomas. 48 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | Temperatura. |
+| `humidity` | `f64` | 8 | Humedad. |
+| `continentalness` | `f64` | 16 | Continentalidad, más baja en el mar y más alta tierra adentro. |
+| `erosion` | `f64` | 24 | Erosión, más alta donde el terreno es más llano. |
+| `depth` | `f64` | 32 | Profundidad bajo la superficie. |
+| `weirdness` | `f64` | 40 | Rareza, que elige variantes de los biomas. |
 
 ### StageInfo
 

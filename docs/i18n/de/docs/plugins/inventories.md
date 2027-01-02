@@ -54,6 +54,75 @@ Das Spielerinventar hat 41 Slots. Die Schnellzugriffsleiste belegt die Slots 0 b
 
 Diese Aufrufe funktionieren auch mit anderen Inventaren. Das Inventar aus einem `"container_open"`-Handler kannst du ändern. Die Inventare aus `"inventory_click"`, `"virtual_menu"` und `"container_close"` kannst du nur lesen (Fehler `denied` bei `inventory_set`). Auf einen [virtuellen Behälter](#virtual-containers) kannst du während des Aufrufs zugreifen, der ihn geöffnet hat. Frag die jeweilige Größe mit `inventory_size` ab. Die Momentaufnahmen für `reserved_loot` sind schreibgeschützt.
 
+## Inventar wiederherstellen {#inventory-recovery}
+
+Ab API 1.192 erfordert jeder dieser Aufrufe eine [ausdrückliche Freigabe](capabilities-and-budgets.md#capabilities) für `recovery_read`. Prüfe `available(ctx)` in `calcite.recovery`. Frage mit `Recovery.capabilities()` die Grenzen und Berechtigungen ab. Ein Ticket von `recovery_query` oder `recovery_apply` gehört diesem Plugin. Frage `recovery_result` in einem späteren Tick ab. Das SDK liest die unveränderliche Antwort in Seiten von höchstens 1 MiB. Bei `none` steht sie noch aus.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Uuid}
+import calcite.recovery.{Recovery, Reply, poll}
+
+pub fn inspect(ctx: GlobalCtx, uuid: Uuid) -> i64 ! AbiError {
+    let query = try Recovery.inventory(uuid)
+    return try query.submit(ctx)
+}
+
+pub fn result(ctx: GlobalCtx, ticket: i64) -> Reply? ! AbiError {
+    return try poll(ctx, ticket)
+}
+
+pub fn select_slot(ctx: GlobalCtx, reply: Reply, operation: i64, slot: i32) -> i64 ! AbiError {
+    let before = try reply.inventory()
+    var after = try before.contents()
+    after.selected = slot
+    let change = try Recovery.replace(before, operation, after)
+    return try change.submit(ctx)
+}
+```
+
+Rufe `inspect` mit der UUID des Spielers auf. Rufe `select_slot` erst nach Freigabe durch die Administration und einer Antwort mit `ok` auf. Bewahre die ursprüngliche Momentaufnahme zum Vergleich auf. Sie enthält 41 Plätze, 27 Plätze der Endertruhe, die Auswahl und die genauen Erfahrungswerte. Leere Plätze sind leere Verbund-Tags. Schließe vorher das Menü und leere Cursor und Handwerksfeld. Erstelle nach einem Konflikt, erneutem Verbinden, Wiedereinstieg oder Weltwechsel eine neue Aufnahme. Sie darf bis zu 4 MiB groß sein, die Spielertransaktion höchstens 256 KiB.
+
+Schreibzugriffe erfordern außerdem `recovery_write`, `world_write` und `action_audit`. Entschädigungen erfordern sowohl `compensation` als auch `recovery_compensate`. Speichere die genaue Anfrage mit einer neuen, fortlaufenden Vorgangsnummer. Das Ticket bestätigt nur die Einreihung. Geht die Antwort verloren, frage vor einem weiteren Versuch `Recovery.receipt(Target.Player(uuid), operation)` ab. Ein unbekanntes Ergebnis bleibt ungeklärt. Verwende für `Recovery.undo` eine neue Nummer und das genaue bestätigte Ergebnis. Eine Antwort `unavailable` mit `busy`, `prior_save` oder `backpressure` hat nichts geändert. Reiche dieselbe Anfrage etwas später noch einmal ein. Der Server behält jede Nummer dauerhaft, gibt aber die Einzelheiten alter Ergebnisse frei, wenn er den Platz braucht. `expired` bedeutet, dass die Anfrage abgeschlossen ist und nie wieder ausgeführt wird. Speichere also die Ergebnisse, die du brauchst.
+
+Speichere Anfragen für eine Offline-Entschädigung dauerhaft im Plugin. `Recovery.grant_on_join` benötigt den letzten bestätigten Online-Stand ohne offene Änderungen und eine lückenlose Aufzeichnung. Die Warteschlange liegt im Arbeitsspeicher. Prüfe bei `queued` oder `pending` den Beleg nach der nächsten Anmeldung des Spielers. Speichert der Server gerade, wenn der Spieler beitritt, wartet die Gutschrift auf den nächsten Beitritt.
+
+Für jeden der letzten 2048 überprüften Spieler kann ein Plugin den jeweils neuesten geeigneten Stand verwenden. Nach einer Lücke oder Verdrängung bedeutet `unavailable` mit `checkpoint`, dass du für diesen Spieler einen neuen Stand erfassen musst, während er online ist.
+
+### Inventarverlauf lesen {#reading-inventory-history}
+
+Rufe `begin_history` einmal auf. Sowohl `recovery_watch` als auch `Recovery.history()` erfordern `recovery_read`, `recovery_history` und `action_audit`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recovery.{Recovery, watch}
+
+pub fn begin_history(ctx: GlobalCtx) ! AbiError {
+    try watch(ctx, true)
+}
+
+pub fn read_history(ctx: GlobalCtx, saved_through: i64?) -> i64 ! AbiError {
+    let query = try Recovery.history(0, 64, saved_through)
+    return try query.submit(ctx)
+}
+```
+
+Speichere in einem späteren Tick für jeden beobachteten, authentifizierten Spieler einen Stand ohne ausstehende Änderungen und den zugehörigen `cursor`. Rufe `read_history(ctx, none)` auf und frage das Ticket ab, bis die Antwort vorliegt. Lies Antworten mit `ok` oder `gap` über `reply.history()`.
+
+Spiele für jeden Spieler die Einträge nach seinem Cursor ab. In `inventory_change` enthält `changes` die Werte `before` und `after` für bestätigte Änderungen einschließlich der Erfahrungspunkte. Halte mehrere Schreibvorgänge auf denselben Platz im selben Tick getrennt. Ordne bekannte Übertragungen über `transaction` einander zu.
+
+`counterparts` enthält die übrigen Plätze einer Übertragung. Wenn sich nur der Behälter ändert, bleibt die Revision des Spielers in `inventory_peer` gleich und `changes` ist leer. Suche den Eintrag `inventory_drop` mit derselben `transaction`, um die `item_uuid` des fallengelassenen Gegenstands zu erhalten. In `editors` gibt `editor` das Plugin an, das eine akzeptierte Aktion geändert hat. `actor` bezeichnet weiterhin den Spieler.
+
+- Pausiere bei `inventory_gap` oder gesetztem `row.needs_baseline` die Wiedergabe für diese UUID, bis dein Plugin einen neuen Stand gespeichert hat. Prüfe, ob `history_epoch` und `gap_id` der folgenden Einträge mit diesem Stand übereinstimmen.
+- Ist `page.missed` ungleich null oder ändert sich `page.epoch`, erfasse für alle beobachteten Spieler einen neuen Stand, auch bei einer leeren Seite. Fehlende Einträge lassen sich daraus nicht rekonstruieren.
+
+Mit null als Startwert liest du ab der letzten Bestätigung deines Plugins weiter. Erkenne doppelte Einträge anhand von `row.id`. Speichere die ganze Seite und alle erforderlichen Spielstände, bevor du beim nächsten Aufruf `some(page.through)` übergibst.
+
+Ein Todeseintrag allein belegt nicht, was noch fehlt. Nur `committed` bestätigt eine Änderung der Spielerdaten. Prüfe bei `uncertain` den ursprünglichen Beleg und warte mit einer erneuten Vergabe.
+
+Lies alle Seiten von `Recovery.lineage` für diese Welt und diesen Tod. Nach dem Respawn lässt sich der Verlust eines zerstörten Gegenstands erst nach erfolgreichem Speichern mit `save-all flush` bestätigen. Automatisches Speichern und `save-all` allein reichen dafür nicht aus. Verwende bei lückenloser Aufzeichnung `Recovery.claim` einmal pro ursprünglichem Platz mit denselben Komponenten und der genauen positiven Menge aus `eligible`. Brich bei einer Lücke oder einem Epochenwechsel ab. Plugin-Gegenstände, Behälter und Stapel, die weitere Gegenstände enthalten können, bleiben im Verlauf. Ihr Verschwinden allein berechtigt nicht zur Wiederherstellung. Der Server merkt sich pro Welt nur eine begrenzte Zahl von Toden, fordere also bald an. Ein älterer Tod meldet `gap`, und eine Zeile `forgotten` bedeutet, dass davon nichts mehr gutgeschrieben werden kann.
+
+Ordne bei sofortigen Belohnungen für den Tod eines Wesens `entity_death.event_id` und `entity_death_result.death_event` in derselben Epoche einander zu. Nur `recorded` bestätigt die gemeldeten Einfügungen, Ablehnungen und Zusammenführungen von Erfahrungskugeln. Bei fehlenden Ergebnissen oder `unknown` ist nichts bestätigt. Gib anhand dieser Zeilen niemals Gegenstände aus.
+
 ## Eigene Gegenstände {#custom-items}
 
 Registriere den Typ beim Laden mit der Berechtigung `registries`. Native Plugins und Wasm-Plugins können dasselbe SDK verwenden. Der Server speichert `smith:charm`. Ein Vanilla-Client zeigt einen Smaragd an, sofern kein Ressourcenpaket das eigene Modell bereitstellt. Sollen Spieler den Gegenstand nur vom Server erhalten können, setze `creative: false`.

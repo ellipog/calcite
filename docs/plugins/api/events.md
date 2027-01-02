@@ -157,6 +157,7 @@ A player is respawning.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `world` | [`handle:world`](README.md#handles) | yes | The world they respawn in. |
 | `at` | `vec3` | yes | Where they respawn. |
+| `reason` | `str` | no | How the server chose the destination before plugin edits. A usable bed, respawn anchor or forced position gives `bed`, `anchor` or `forced`. The world spawn gives `default`. Returning from the End gives `end`. Older servers omit this field. |
 
 ## player_chat
 
@@ -2174,13 +2175,78 @@ A mob is about to turn into another kind. Nothing of the new mob exists yet. Can
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | no | Why. Later versions may add more. |
 | `player` | [`handle:player`](README.md#handles) | no | The player who shears a mooshroom. Left out for everything else. Optional. |
 
+## block_form
+
+A block is about to form by itself: cobblestone, obsidian, basalt or stone where lava meets something, brittle ice or ice from water, a layer of snow, or concrete from its powder. It fires before the block changes, and not for a change a protected area refuses. Cancelling leaves the block as it is, and the server may ask again the next time the block updates. What a player, a mob, a command or a plugin places doesn't fire it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block. |
+| `state` | `u32` | no | The runtime block-state ID it has now. |
+| `result` | `u32` | yes | The runtime block-state ID it gets. It can be changed to any block but a liquid or, where `state` is a concrete powder, a concrete powder. |
+
+## player_initial_spawn
+
+The server has selected a joining player's destination and is about to load the surrounding chunks, before play starts. Change the world and position together to route the player to a known safe location. The server loads terrain there but does not search for safe footing. Cancelling disconnects the player. Does not fire for a hot restart handoff or a respawn.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The joining player, for permission checks only. They are not online yet. |
+| `uuid` | `str` | no | Their UUID in lowercase with hyphens. |
+| `name` | `str` | no | Their profile name. |
+| `first_join` | `bool` | no | Whether the server found neither saved player data nor a previous visit. |
+| `world` | [`handle:world`](README.md#handles) | yes | The loaded destination world. |
+| `at` | `vec3` | yes | The destination position. |
+| `reason` | `text` | yes | The disconnect message if cancelled. |
+
+## player_admission
+
+After the client finishes configuration, immediately before joining. The destination is fixed. Cancel to deny admission, for example if another player took the last place while this one loaded.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The joining player, for permission checks only. They are not online yet. |
+| `uuid` | `str` | no | Their UUID in lowercase with hyphens. |
+| `name` | `str` | no | Their profile name. |
+| `first_join` | `bool` | no | Whether the server found neither saved player data nor a previous visit. |
+| `world` | [`handle:world`](README.md#handles) | no | The loaded destination world. |
+| `at` | `vec3` | no | The destination position. |
+| `reason` | `text` | yes | The disconnect message if cancelled. |
+
+## player_advancement_criterion
+
+Before a new criterion is granted outside a live plugin call. Cancelling leaves progress unchanged and lets the player earn it later.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `advancement` | `str` | no | The advancement's registry ID. |
+| `criterion` | `str` | no | The criterion name. |
+
 ## entity_leash
 
 A player is about to tie an entity to a new holder: with a lead used on a mob or a boat, by tying what they lead to a fence or to another entity, or by taking it back from a fence. It fires once for each entity, before a lead is used up, a knot appears or the leash it already has comes off. Cancelling leaves that entity as it was, and the use ends there if none is left to tie. No field can be changed. Nothing at all is tied if a handler removes or moves one of them or the holder, changes its equipment, or changes the player's held item, selected hotbar slot, menu, world, game mode or position. It doesn't fire for a wandering trader's llamas, for a mob that turns into another and keeps its leash, for a leash that loads with its chunk, or for commands and what plugins do.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 136 | 1.185 | region | yes | `core` |
+| 140 | 1.193 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2195,7 +2261,7 @@ An entity is about to come off its leash and be free. It fires once for each ent
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 137 | 1.185 | region | yes | `core` |
+| 141 | 1.193 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -2211,7 +2277,7 @@ A mob is about to wear a new item or take it in its hand: one it picks up from t
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 138 | 1.185 | region | yes | `core` |
+| 142 | 1.193 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

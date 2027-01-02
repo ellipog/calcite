@@ -54,6 +54,75 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 这些调用也适用于其他物品栏：`"container_open"` 处理函数得到的物品栏，可以更改；`"inventory_click"`、`"virtual_menu"` 和 `"container_close"` 给出的只读物品栏（`inventory_set` 返回 `denied`）；以及[虚拟容器](#virtual-containers)，仅在打开它的调用运行期间有效。它们的大小各不相同，请用 `inventory_size` 查询。`reserved_loot` 的快照为只读。
 
+## 恢复物品栏 {#inventory-recovery}
+
+API 1.192 中的这些调用都要求服主[显式授予](capabilities-and-budgets.md#capabilities) `recovery_read`。用 `calcite.recovery` 中的 `available(ctx)` 检查是否可用，提交 `Recovery.capabilities()` 查看限制和权限。`recovery_query` 或 `recovery_apply` 返回的请求编号仅供此插件使用。在后续游戏刻调用 `recovery_result`。SDK 分页读取内容固定的回复，每页最多 1 MiB。返回 `none` 表示仍在处理。
+
+```calx
+import calcite.{AbiError, GlobalCtx, Uuid}
+import calcite.recovery.{Recovery, Reply, poll}
+
+pub fn inspect(ctx: GlobalCtx, uuid: Uuid) -> i64 ! AbiError {
+    let query = try Recovery.inventory(uuid)
+    return try query.submit(ctx)
+}
+
+pub fn result(ctx: GlobalCtx, ticket: i64) -> Reply? ! AbiError {
+    return try poll(ctx, ticket)
+}
+
+pub fn select_slot(ctx: GlobalCtx, reply: Reply, operation: i64, slot: i32) -> i64 ! AbiError {
+    let before = try reply.inventory()
+    var after = try before.contents()
+    after.selected = slot
+    let change = try Recovery.replace(before, operation, after)
+    return try change.submit(ctx)
+}
+```
+
+用玩家的 UUID 调用 `inspect`。取得管理人员授权并收到 `ok` 回复后，才能调用 `select_slot`。保留原始快照以供比对，其中包括 41 个物品栏槽位、末影箱的 27 个槽位、当前选中的槽位和精确的经验值。空槽位用空复合标签表示。先关闭菜单，清空光标和合成栏。发生冲突、重新连接、重生或切换世界后，重新获取快照。快照上限为 4 MiB，玩家事务上限为 256 KiB。
+
+写入还需要 `recovery_write`、`world_write` 和 `action_audit`。发放补偿时必须同时设置 `compensation` 并获得 `recovery_compensate` 权限。为每次新操作分配递增的编号，原样保存请求和操作编号。请求编号只表示请求已进入队列。若回复丢失，先查询 `Recovery.receipt(Target.Player(uuid), operation)`，再决定是否重试。结果未知时应保留为待核实状态。调用 `Recovery.undo` 时，使用新操作编号和原样保留的已提交结果。带有 `busy`、`prior_save` 或 `backpressure` 的 `unavailable` 回复表示没有任何更改，请稍后再次提交同一请求。服务器会永久保留每个编号，但在需要空间时会丢弃旧结果的详细内容。`expired` 表示该请求已经结束，并且绝不会再次执行，因此请保存你需要的结果。
+
+向离线玩家发放补偿时，请在插件中持久化请求。`Recovery.grant_on_join` 需要玩家上次在线时已确认且没有待处理变更的最新快照，同时要求历史记录连续无中断。队列保存在内存中。若结果为 `queued` 或 `pending`，请在玩家登录后查询回执。如果玩家加入时服务器正忙于保存，授予会等到其下次加入。
+
+每个插件可使用最近查询的 2048 名玩家各自最新的有效快照。历史记录中断或快照被移除后，如果返回 `unavailable` 且原因为 `checkpoint`，请在该玩家在线时重新获取其快照。
+
+### 读取物品栏历史 {#reading-inventory-history}
+
+调用一次 `begin_history`。`recovery_watch` 和 `Recovery.history()` 都需要 `recovery_read`、`recovery_history` 和 `action_audit` 权限。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recovery.{Recovery, watch}
+
+pub fn begin_history(ctx: GlobalCtx) ! AbiError {
+    try watch(ctx, true)
+}
+
+pub fn read_history(ctx: GlobalCtx, saved_through: i64?) -> i64 ! AbiError {
+    let query = try Recovery.history(0, 64, saved_through)
+    return try query.submit(ctx)
+}
+```
+
+在后续游戏刻，为跟踪的每名已通过身份验证的玩家保存没有待处理变更的快照及其 `cursor`。调用 `read_history(ctx, none)` 并轮询票据。用 `reply.history()` 解析 `ok` 和 `gap` 两种回复。
+
+对每名玩家，只重放其游标之后的记录。`inventory_change` 中的 `changes` 给出已提交变更的 `before` 和 `after` 值，包括经验值。同一游戏刻内对同一槽位的多次写入要分别保留。用 `transaction` 关联已知的转移记录。
+
+`counterparts` 列出转移涉及的其他槽位。如果只有容器发生变化，`inventory_peer` 保留玩家的修订号，`changes` 为空。通过 `transaction` 匹配 `inventory_drop`，即可获取掉落物的 `item_uuid`。在 `editors` 中，`editor` 标识修改了已生效操作的插件，`actor` 仍指玩家。
+
+- 遇到 `inventory_gap` 或 `row.needs_baseline` 为真时，暂停重放该 UUID 的记录，直到你的插件保存新快照。核对后续记录的 `history_epoch` 和 `gap_id` 是否与该快照一致。
+- 若 `page.missed` 不为零或 `page.epoch` 发生变化，即使页面为空，也要为所有跟踪的玩家重新采集快照。快照无法还原缺失的记录。
+
+起始值为零时，从本插件上次确认的位置继续。按 `row.id` 去重。保存整页记录和所有必需的快照后，再在下次调用时传入 `some(page.through)`。
+
+仅凭死亡记录无法确定哪些物品仍然缺失。只有 `committed` 能确认玩家数据修改成功。若结果为 `uncertain`，请查询原操作的回执，暂勿再次发放物品。
+
+读取该世界中这次死亡的所有 `Recovery.lineage` 分页。玩家重生后，只有通过 `save-all flush` 成功完成全量保存，才能确认掉落物被销毁造成的损失。自动保存或单独执行 `save-all` 都不够。若追踪从未中断，请按原槽位分别调用一次 `Recovery.claim`，保持物品组件一致，并严格使用 `eligible` 给出的正数数量。如有记录缺失或纪元变化，立即停止。 插件物品、容器和可能包含其他物品的物品堆仍会保留在历史记录中。仅凭它们消失这一点不能恢复物品。服务器在每个世界中只记住有限数量的死亡，因此请尽快申领。较早的死亡会返回 `gap`，而 `forgotten` 行表示该次死亡不再有任何物品可以补偿。
+
+对于生物死亡时立即生成的奖励，请在同一纪元内将 `entity_death.event_id` 与 `entity_death_result.death_event` 对应起来。只有 `recorded` 能确认所记录的生成、拒绝和经验球合并结果。结果缺失或为 `unknown` 时无法确认。切勿依据这些记录发放物品。
+
 ## 自定义物品 {#custom-items}
 
 加载时使用 `registries` 能力注册类型。原生插件和 Wasm 插件使用同一套 SDK。服务器保存的是 `smith:charm`。如果没有资源包提供的模型，原版客户端会显示绿宝石。仅由服务器发放的物品应设置 `creative: false`。

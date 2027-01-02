@@ -1,0 +1,776 @@
+/// Guarded world rows and the same rescue checkpoint as their chunks.
+module test.world_recovery
+
+import auth.services.{Services}
+import chat.component.{Component}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{BlockPos as PluginBlockPos}
+import plugin.recovery_protocol.{RecoveryJob, RecoveryOwner, RecoveryRequest, recovery_decode, recovery_encode}
+import plugin.restore.{RestoreItem, RestorePlan, restore_status}
+import resources.identifier.{Identifier}
+import server.link.{Link}
+import server.log.{Entry}
+import server.network.{LoginSettings, Network, StatusInfo}
+import server.recovery_store.{Store}
+import server.status.{ServerStatus}
+import server.world_recovery.{RECOVERY_BLOCK_BYTES, WorldReceipts, WorldRow, world_snapshot, world_waits}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.sqlite.{Database, Value}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.rescue.{JournalSetup, Recovery, recover}
+import test.disconnect_journal_save.{copy_journal, stop_server, wait_saves}
+import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data}
+import world.edits.{EditRow, UNDO_GUARD_BYTES, block_guard, count_rows, put_row, row_at, undo_guard}
+import world.pos.{BlockPos}
+import world.random_sequences.{RandomSequences}
+
+const OVERWORLD: str = "minecraft:overworld"
+const NETHER: str = "minecraft:the_nether"
+
+fn field(tag: Tag, key: str) -> Tag {
+    let Tag.Compound(m) = tag else panic("expected a compound")
+    let found = m.find(key) else panic("missing {key}")
+    return found.copy()
+}
+
+fn status(tag: Tag, expected: str) {
+    let Tag.Str(actual) = field(tag, "status") else panic("missing status")
+    let why = if let Tag.Compound(m) = tag { if let Tag.Str(r) = m.find("reason") { r.copy() } else { String() } } else { String() }
+    assert(actual == expected, "expected {expected}, got {actual} {why}")
+}
+
+fn target(x: i32, world: str = OVERWORLD) -> JavaHashMap<String, Tag> {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("world", Tag.Str(String(world)))
+    fields.insert("pos", Tag.IntArray([x, -60, 1]))
+    return fields
+}
+
+fn state(name: str) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("state", Tag.Str(String(name)))
+    return Tag.Compound(fields)
+}
+
+fn change(x: i32, operation: i64, batch: i64, expected: Tag, after: Tag) -> Tag {
+    var fields = target(x)
+    fields.insert("operation", Tag.Long(operation))
+    fields.insert("batch", Tag.Long(batch))
+    fields.insert("row", Tag.Int(0))
+    fields.insert("expected", expected.copy())
+    fields.insert("after", after.copy())
+    return Tag.Compound(fields)
+}
+
+fn guards_and_failures() {
+    var chest = JavaHashMap<String, Tag>()
+    chest.insert("id", Tag.Str("minecraft:chest"))
+    chest.insert("Items", Tag.List([]))
+    let empty = undo_guard(some(Tag.Compound(chest.copy())))
+    chest.insert("Items", Tag.List([state("minecraft:stone")]))
+    assert(empty != undo_guard(some(Tag.Compound(chest.copy()))), "same block, new contents")
+    assert(empty != undo_guard(none), "absence differs from an empty container")
+    assert(block_guard(empty) == some(UNDO_GUARD_BYTES))
+    assert(block_guard([]) == some(0usize))
+    assert(block_guard([10u8, 0u8]) == some(0usize))
+    var rows = List<u8>()
+    var data = empty.copy()
+    Tag.Compound(chest).write_any(mut data)!
+    put_row(mut rows, EditRow { x: 0, y: 1, z: 0, expect: 1, state: 2, data: data.copy() })
+    assert(count_rows(rows, 3, 1, 0, 16) == some(1i64))
+    let (back, end) = row_at(rows, 0)!
+    assert(back.data == data and back.expect == 1 and end == rows.len(), "guard survived paging")
+    assert(rows[15] == 64, "older servers must reject the marked state")
+    rows[15] = 0
+    assert(count_rows(rows, 3, 1, 0, 16) == none, "guard without its expectation marker")
+    var truncated = List<u8>()
+    put_row(mut truncated, EditRow { x: 0, y: 1, z: 0, expect: 1, state: 2, data: [0u8, 67u8] })
+    assert(count_rows(truncated, 3, 1, 0, 16) == none, "a truncated guard cannot weaken the expectation")
+    let item = RestoreItem { uuid: (1, 2), expect: state("minecraft:stone"), take: 1 }
+    let plan = RestorePlan { items: [item.copy(), item.copy()] }
+    var record = JavaHashMap<String, Tag>()
+    for (n, conflict, outcome) in [(0usize, true, "conflict"), (0usize, false, "applied"), (1usize, false, "partial"), (2usize, false, "failed")] {
+        restore_status(mut record, plan, n, conflict)
+        status(Tag.Compound(record.copy()), outcome)
+        assert(record["failed_count"] == Tag.Int(i32.wrap(n)))
+        assert(record["complete"] == Tag.Byte(if outcome == "applied" { 1 } else { 0 }))
+    }
+}
+
+fn interrupted_receipts() {
+    let pos = PluginBlockPos { x: 1, y: -60, z: 1 }
+    let before = world_snapshot(String(OVERWORLD), 1, 1, 1, pos, "minecraft:clay", none)
+    let after = world_snapshot(String(OVERWORLD), 1, 1, 2, pos, "minecraft:stone", none)
+    let id = WorldRow.read("example", String(OVERWORLD), change(1, 1, 9, before, after))!
+    var book = WorldReceipts()
+    book.load(none, false)
+    assert(book.room(0))
+    let first = book.record(id, "partial", "postcondition", before, some(after.copy()))
+    assert(field(first, "saved") == Tag.Byte(0))
+    assert(book.lookup("example", String(NETHER), 1, 0, none) == none)
+    assert(book.lookup("other", String(OVERWORLD), 1, 0, none) == none)
+    let failed_id = WorldRow.read("example", String(OVERWORLD), change(1, 2, 10, before, after))!
+    let failed = book.record(failed_id, "failed", "postcondition", before, some(before.copy()))
+    assert(field(failed, "saved") == Tag.Byte(0))
+    let saved = book.journal(7)!
+    assert(book.publish(6) == none)
+    assert(book.publish(7)!.java_equals(saved))
+    assert(book.publish(7) == none)
+    var interrupted = WorldReceipts()
+    interrupted.load(none, false)
+    _ = interrupted.record(id, "applied", "", before, some(after.copy()))
+    _ = interrupted.journal(1)!
+    interrupted.interrupt()
+    assert(interrupted.publish(2) == none and not interrupted.room(2))
+    status(interrupted.lookup("example", String(OVERWORLD), 1, 2, none)!, "unknown")
+    var overlapping = WorldReceipts()
+    overlapping.load(none, false)
+    _ = overlapping.record(id, "applied", "", before, some(after.copy()))
+    _ = overlapping.journal(1)!
+    _ = overlapping.record(failed_id, "failed", "postcondition", before, some(before.copy()))
+    let newest = overlapping.journal(2)!
+    assert(overlapping.publish(1) == none, "a late acknowledgement rewound the receipt")
+    assert(overlapping.publish(2)!.java_equals(newest))
+    var queued = WorldReceipts()
+    queued.load(none, false)
+    _ = queued.record(id, "applied", "", before, some(after.copy()))
+    let earlier = queued.journal(1)!
+    _ = queued.record(failed_id, "failed", "postcondition", before, some(before.copy()))
+    assert(queued.publish(1)!.java_equals(earlier), "a pending result leaked into the saved file")
+    assert(queued.journal(2)!.java_equals(newest))
+    assert(book.journal(8) == none)
+    let pending = book.lookup("example", String(OVERWORLD), 1, 6, none)!
+    assert(field(pending, "saved") == Tag.Byte(0), "not acknowledged yet")
+    let committed = book.lookup("example", String(OVERWORLD), 1, 7, none)!
+    assert(field(committed, "saved") == Tag.Byte(1))
+    status(committed, "partial")
+    var root = JavaHashMap<String, Tag>()
+    root.insert("data", saved)
+    var recovered = WorldReceipts()
+    recovered.load(some(root.copy()), false)
+    let failure = recovered.lookup("example", String(OVERWORLD), 2, 0, none)!
+    status(failure, "failed")
+    assert(field(failure, "saved") == Tag.Byte(1) and field(failure, "reason") == Tag.Str("postcondition"))
+    assert(field(failure, "before") == before and field(failure, "after") == before)
+    let again = recovered.lookup("example", String(OVERWORLD), 1, 0, none)!
+    status(again, "partial")
+    assert(field(again, "journal") == Tag.Long(7) and field(again, "saved") == Tag.Byte(1))
+    assert(again == recovered.lookup("example", String(OVERWORLD), 1, 0, none)!)
+    assert(field(again, "before") == before and field(again, "after") == after)
+    var broken = WorldReceipts()
+    broken.load(some(JavaHashMap<String, Tag>()), false)
+    assert(not broken.room(0))
+    status(broken.lookup("example", String(OVERWORLD), 1, 0, none)!, "unknown")
+    let foreign = world_snapshot(String(NETHER), 1, 1, 2, pos, "minecraft:stone", none)
+    var wrong_scope = WorldReceipts()
+    wrong_scope.load(none, false)
+    _ = wrong_scope.record(id, "applied", "", before, some(foreign))
+    root.insert("data", wrong_scope.journal(8)!)
+    var damaged = WorldReceipts()
+    damaged.load(some(root), false)
+    assert(not damaged.room(0), "a mismatched world must not be trusted")
+    status(damaged.lookup("example", String(OVERWORLD), 1, 0, none)!, "unknown")
+    var memory = WorldReceipts()
+    memory.load(none, false)
+    let volatile_row = memory.record(id, "applied", "", before, some(after), true)
+    assert(field(volatile_row, "durability") == Tag.Str("volatile"))
+    assert(memory.journal(1) == none)
+}
+
+fn open_world(v: Vanilla, dir: String) -> Rig {
+    let net = Net.new()!
+    var world = v.world.copy()
+    world.sequences = some(RandomSequences())
+    let settings = LoginSettings { online_mode: false, accepts_transfers: false, compression_threshold: -1, log_ips: true, prevent_proxy_connections: false, velocity_secret: none, rate_limit: 0, login_throttle: 0 }
+    let info = StatusInfo { enabled: true, status: ServerStatus.starting(Component.literal("A Minecraft Server"), 20, none), motd: "A Minecraft Server" }
+    var server = Network.new(Link.live(net), info, settings, v.lang.value.copy(), Services.offline(), v.configuration.copy(), world)
+    server.set_spawn(Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, none)
+    var regions = List<String>()
+    var entities = List<String>()
+    var pois = List<String>()
+    for name in ["overworld", "the_nether", "the_end"] {
+        let dim = "{dir}/world/dimensions/minecraft/{name}"
+        make_dir_all(dim.copy())!
+        regions.push("{dim}/region")
+        entities.push("{dim}/entities")
+        pois.push("{dim}/poi")
+    }
+    server.open_world(regions)
+    server.open_entities(entities)
+    server.open_pois(pois)
+    server.prepare_levels()
+    make_dir_all("{dir}/world/players/data")!
+    server.open_saving(PlayerFiles { folder: "{dir}/world/players/data" }, "{dir}/world")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamerule spawn_mobs false")
+    rig.console("forceload add 0 0")
+    for _ in 0..4000 {
+        if answer(mut rig, "execute if loaded 1 -60 1").contains("passed") { return rig }
+        rig.tick()
+        rig.wait_step()
+    }
+    panic("chunk did not load")
+}
+
+fn world_job(payload: Tag) -> RecoveryJob {
+    let Tag.Compound(data) = payload else panic("missing body")
+    var body = data.copy()
+    let Tag.Long(op) = body.remove("operation") else panic("missing operation")
+    var wire = JavaHashMap<String, Tag>()
+    wire.insert("kind", Tag.Str("world"))
+    wire.insert("operation", Tag.Long(op))
+    wire.insert("body", Tag.Compound(body))
+    let raw = recovery_encode(Tag.Compound(wire))!
+    let owner = RecoveryOwner { index: 0, epoch: 1, id: "example" }
+    return RecoveryJob { owner, request: RecoveryRequest.parse(raw, true)! }
+}
+
+// Restore SQLite independently of the rescue log in a fresh world. Its first
+// session deliberately has the same number as the original database's.
+fn restore_intents(dir: String, fresh: String, changed: Tag, wrong_result: Tag, first: Tag, last: Tag, cut: List<RecoveryJob>, paired: List<RecoveryJob>) {
+    let previous = Store.open("{dir}/world/calcite-recovery.db")!
+    let rebuilt = Store.open("{fresh}/world/calcite-recovery.db")!
+    for data in [changed.copy(), wrong_result.copy(), first.copy(), last.copy()] {
+        let job = world_job(data)
+        let r = job.request.copy()
+        let old = previous.lookup("example", r.key)!!
+        var intent = old.intent.copy()
+        if r.operation == 10 {
+            // A separate authorization of exactly the same bytes, even in the same session.
+            let Tag.Compound(info) = recovery_decode(intent) else panic("missing intent")
+            var other = info.copy()
+            other.insert("issue", Tag.Str("00000000-0000-0000-0000-000000000001"))
+            intent = recovery_encode(Tag.Compound(other))!
+        }
+        let held = rebuilt.begin("example", r.key, r.bytes.value, intent)!
+        assert(held.fresh and held.session == old.session)
+        assert((held.digest != old.digest) == (r.operation == 5))
+        assert((held.intent != old.intent) == (r.operation == 10))
+        if r.operation == 8 {
+            // A different result was already finalized for the same intent.
+            var denied = JavaHashMap<String, Tag>()
+            denied.insert("status", Tag.Str("refused"))
+            rebuilt.finish("example", r.key, r.bytes.value, recovery_encode(Tag.Compound(denied))!)!
+        }
+    }
+    // The later database knows that both edits once finished. Preserve the
+    // actual authorization, original bytes and final completion for each row.
+    for job in cut {
+        let r = job.request.copy()
+        let old = previous.lookup("example", r.key)!!
+        let held = rebuilt.begin("example", r.key, r.bytes.value, old.intent)!
+        assert(held.fresh and held.session == old.session and held.digest == old.digest)
+        let bytes = old.receipt else panic("cut row was never finalized")
+        status(recovery_decode(bytes)!, "applied")
+        rebuilt.finish("example", r.key, r.bytes.value, bytes)!
+    }
+    // The Overworld success reached the journal before SQLite completed.
+    // Keep both conflicts and the Nether success exactly as they were.
+    for (i, job) in paired.enumerate() {
+        let r = job.request.copy()
+        let old = previous.lookup("example", r.key)!!
+        let held = rebuilt.begin("example", r.key, r.bytes.value, old.intent)!
+        assert(held.fresh and held.session == old.session and held.digest == old.digest)
+        if i != 0 { rebuilt.finish("example", r.key, r.bytes.value, old.receipt!)! }
+    }
+    previous.close()!
+    rebuilt.close()!
+}
+
+fn snapshot(rig: mut Rig, x: i32) -> Tag {
+    let result = rig.server.recovery_world_read(0, "example", Tag.Compound(target(x)))
+    status(result, "ok")
+    return field(result, "snapshot")
+}
+
+fn cut_row(x: i32, op: i64, row: i32, before: Tag, after: Tag) -> RecoveryJob {
+    let Tag.Compound(fields) = change(x, op, 120, before, after) else panic("bad row")
+    var body = fields.copy()
+    body.insert("row", Tag.Int(row))
+    return world_job(Tag.Compound(body))
+}
+
+fn cut_reject(rig: mut Rig, job: RecoveryJob, why: str) {
+    let reply = rig.server.recovery_world_write(job)
+    status(reply, "refused")
+    assert(field(reply, "reason") == Tag.Str(String(why)), "wrong refusal for {job.request.operation}")
+    assert(rig.server.recovery_world_result("example", String(OVERWORLD), job.request.operation) == none)
+}
+
+fn cut_preflight(rig: mut Rig) {
+    rig.console("setblock 6 -60 1 chest")
+    rig.console("item replace block 6 -60 1 container.0 with emerald 2")
+    let chest = snapshot(mut rig, 6)
+    let Tag.Compound(data) = chest else panic("no chest")
+    let Tag.Compound(entity) = data.find("entity") else panic("no container")
+    // Keep the state, coordinates, epoch, handle and revision constant. Only
+    // the newly present entity can distinguish this stale capture.
+    var missing = data.copy()
+    _ = missing.remove("entity")
+    let stale = cut_row(6, 123, 2, Tag.Compound(missing), state("minecraft:stone"))
+    let conflict = rig.server.recovery_world_write(stale)
+    status(conflict, "conflict")
+    assert(field(conflict, "reason") == Tag.Str("changed"))
+    var bad = entity.copy()
+    bad.insert("id", Tag.Str("minecraft:furnace"))
+    var wrong = data.copy()
+    wrong.insert("entity", Tag.Compound(bad))
+    cut_reject(mut rig, cut_row(6, 124, 3, chest, Tag.Compound(wrong)), "block_entity")
+    var moved = entity.copy()
+    moved.insert("x", Tag.Int(7))
+    var foreign = data.copy()
+    foreign.insert("entity", Tag.Compound(moved))
+    cut_reject(mut rig, cut_row(6, 125, 4, chest, Tag.Compound(foreign)), "entity_position")
+    let stone = state("minecraft:stone")
+    cut_reject(mut rig, cut_row(6, 126, -1, chest, stone), "identity")
+    cut_reject(mut rig, cut_row(-30000001, 127, 5, chest, stone), "pos")
+    cut_reject(mut rig, cut_row(30000000, 128, 6, chest, stone), "pos")
+    // Exercise both the single-image cap and the larger envelope guard.
+    for (op, size) in [(129i64, RECOVERY_BLOCK_BYTES), (130i64, 2 * RECOVERY_BLOCK_BYTES + 1024)] {
+        var large = data.copy()
+        large.insert("pad", Tag.ByteArray([0i8; size]))
+        cut_reject(mut rig, cut_row(6, op, 7 + i32.wrap(op - 129), chest, Tag.Compound(large)), "oversized")
+    }
+    assert(chest.java_equals(snapshot(mut rig, 6)), "rejected rows changed the block or its items")
+}
+
+fn cut_ack(rig: mut Rig, job: RecoveryJob) {
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    rig.tick_n(3)
+    wait_saves(mut rig)
+    // A retry after acknowledgement completes this exact SQLite reservation.
+    let done = rig.server.recovery_world_write(job)
+    status(done, "applied")
+    assert(field(done, "saved") == Tag.Byte(1) and field(done, "durability") == Tag.Str("journaled"))
+}
+
+fn cut_commit(rig: mut Rig, job: RecoveryJob) {
+    let pending = rig.server.recovery_world_write(job)
+    status(pending, "applied")
+    assert(field(pending, "saved") == Tag.Byte(0))
+    cut_ack(mut rig, job)
+}
+
+// A plugin retry can reconcile a pending operation. Read SQLite directly so
+// only the earlier journal acknowledgement can have settled this row.
+fn operation_receipt(dir: String, job: RecoveryJob) -> Tag {
+    let db = Database.open_read("{dir}/world/calcite-recovery.db")!
+    let record = db.query_one("SELECT receipt FROM operations WHERE owner=? AND name=?",
+        [Value.Text(job.owner.id.copy()), Value.Text(job.request.key.copy())])!!
+    db.close()!
+    let Value.Blob(bytes) = record[0] else panic("unsettled row")
+    return recovery_decode(bytes)!
+}
+
+fn cut_capacity(rig: mut Rig, dir: String) {
+    // No journal acknowledgement between requests. Each pending reservation
+    // claims at least 4 MiB out of 128 MiB, including those from earlier cases.
+    rig.console("setblock 7 -60 1 clay")
+    let first = cut_row(7, 201, 20, snapshot(mut rig, 7), state("minecraft:stone"))
+    status(rig.server.recovery_world_write(first), "applied")
+    var blocked: RecoveryJob? = none
+    for i in 1..32 {
+        let before = snapshot(mut rig, 7)
+        let desired = if i % 2 == 0 { state("minecraft:stone") } else { state("minecraft:clay") }
+        let job = cut_row(7, 201 + i64(i), 20 + i, before, desired)
+        let reply = rig.server.recovery_world_write(job)
+        if field(reply, "status") == Tag.Str("unavailable") {
+            assert(field(reply, "reason") == Tag.Str("store"))
+            assert(before.java_equals(snapshot(mut rig, 7)), "a row ran before SQLite reserved it")
+            blocked = some(job)
+            break
+        }
+        status(reply, "applied")
+        assert(field(reply, "saved") == Tag.Byte(0))
+    }
+    let waiting = blocked else panic("pending rows exceeded the store quota")
+    // The plugin never reads these receipts. Releasing reservations must
+    // depend on the journal acknowledgement, not a retry from the plugin.
+    assert(answer(mut rig, "save-all flush").contains("Saved the game"))
+    rig.tick_n(40)
+    let result = operation_receipt(dir, first)
+    assert(field(result, "saved") == Tag.Byte(1))
+    status(rig.server.recovery_world_write(waiting), "applied")
+}
+
+fn cut_verify(rig: mut Rig, rows: List<RecoveryJob>) {
+    assert(field(snapshot(mut rig, 4), "state") == Tag.Str("minecraft:stone"))
+    assert(field(snapshot(mut rig, 5), "state") == Tag.Str("minecraft:clay"))
+    // A new activation of the same plugin may recover its own durable result.
+    var returned = rows[0].copy()
+    returned.owner.index = 1
+    returned.owner.epoch = 2
+    let applied = rig.server.recovery_world_write(returned)
+    status(applied, "applied")
+    assert(field(applied, "row") == Tag.Int(0) and field(applied, "batch") == Tag.Long(120))
+    assert(field(applied, "durability") == Tag.Str("recovered"))
+    let before = snapshot(mut rig, 5)
+    // SQLite has a real success for row one. This world predates it.
+    for _ in 0..2 {
+        let lost = rig.server.recovery_world_write(rows[1])
+        status(lost, "uncertain")
+        assert(field(lost, "reason") == Tag.Str("world_save"))
+    }
+    let alias = cut_row(5, 131, 0, before, state("minecraft:dirt"))
+    let duplicate = rig.server.recovery_world_write(alias)
+    status(duplicate, "conflict")
+    assert(field(duplicate, "reason") == Tag.Str("batch_row"))
+    // A different plugin occupying the original index cannot inherit row zero.
+    var occupant = rows[0].copy()
+    occupant.owner.id = "other"
+    assert(rig.server.recovery_world_result("other", String(OVERWORLD), 121) == none)
+    let refused = rig.server.recovery_world_write(occupant)
+    status(refused, "conflict")
+    assert(field(refused, "reason") == Tag.Str("changed"))
+    assert(field(snapshot(mut rig, 4), "state") == Tag.Str("minecraft:stone"))
+    assert(before.java_equals(snapshot(mut rig, 5)))
+    assert(rig.server.recovery_world_write(rows[0]).java_equals(applied))
+}
+
+fn dimension_load(rig: mut Rig) {
+    rig.console("execute in minecraft:the_nether run forceload add 0 0")
+    for _ in 0..4000 {
+        if answer(mut rig, "execute in minecraft:the_nether if loaded 9 160 7").contains("passed") { return }
+        rig.tick()
+        rig.wait_step()
+    }
+    panic("Nether chunk did not load")
+}
+
+fn dimension_capture(rig: mut Rig, world: str) -> Tag {
+    var fields = target(9, world)
+    fields.insert("pos", Tag.IntArray([9, 160, 7]))
+    let d = if world == OVERWORLD { 0usize } else { 1usize }
+    let read = rig.server.recovery_world_read(d, "example", Tag.Compound(fields))
+    status(read, "ok")
+    return field(read, "snapshot")
+}
+
+fn dimension_row(world: str, op: i64, row: i32, before: Tag, desired: str) -> RecoveryJob {
+    let Tag.Compound(fields) = change(9, op, 410, before, state(desired)) else panic("bad row")
+    var body = fields.copy()
+    body.insert("world", Tag.Str(String(world)))
+    body.insert("pos", Tag.IntArray([9, 160, 7]))
+    body.insert("row", Tag.Int(row))
+    return world_job(Tag.Compound(body))
+}
+
+fn dimension_result(reply: Tag, job: RecoveryJob, index: usize, how: str) {
+    if index == 1 or index == 2 {
+        status(reply, "conflict")
+        assert(field(reply, "reason") == Tag.Str("changed"))
+        return
+    }
+    status(reply, "applied")
+    assert(field(reply, "world") == Tag.Str(job.request.target.copy()))
+    assert(field(reply, "operation") == Tag.Long(job.request.operation))
+    assert(field(reply, "batch") == Tag.Long(410))
+    assert(field(reply, "row") == Tag.Int(if index == 0 { 0 } else { 1 }))
+    assert(field(reply, "saved") == Tag.Byte(if how == "pending" { 0 } else { 1 }))
+    assert(field(reply, "durability") == Tag.Str(String(how)))
+}
+
+fn dimension_acks(rig: mut Rig, rows: List<RecoveryJob>, restored: bool, dir: String) {
+    // No result queries or retries before these checks. The tick barrier
+    // must bind each acknowledged row to its own SQLite operation.
+    rig.tick_n(16)
+    for (i, job) in rows.enumerate() {
+        let how = if restored and i == 0 { "recovered" } else { "journaled" }
+        dimension_result(operation_receipt(dir, job), job, i, how)
+    }
+}
+
+fn dimension_rows(rig: mut Rig, dir: String) -> List<RecoveryJob> {
+    dimension_load(mut rig)
+    rig.console("setblock 9 160 7 clay")
+    rig.console("execute in minecraft:the_nether run setblock 9 160 7 clay")
+    let top = dimension_capture(mut rig, OVERWORLD)
+    let bottom = dimension_capture(mut rig, NETHER)
+    rig.console("execute in minecraft:the_nether run setblock 9 160 7 iron_block")
+    rig.console("execute in minecraft:the_nether run setblock 9 160 7 clay")
+    let current = dimension_capture(mut rig, NETHER)
+    assert(field(bottom, "state") == Tag.Str("minecraft:clay"))
+    assert(field(current, "state") == field(bottom, "state"))
+    assert(field(current, "revision") != field(bottom, "revision"))
+    // Each pair shares every identity field except dimension. Reverse the
+    // order of success and conflict on the second row of this batch.
+    let rows: List<RecoveryJob> = [
+        dimension_row(OVERWORLD, 411, 0, top, "minecraft:stone"),
+        dimension_row(NETHER, 411, 0, bottom, "minecraft:gold_block"),
+        dimension_row(OVERWORLD, 412, 1, top, "minecraft:gold_block"),
+        dimension_row(NETHER, 412, 1, current, "minecraft:gold_block"),
+    ]
+    for (i, job) in rows.enumerate() {
+        dimension_result(rig.server.recovery_world_write(job), job, i, "pending")
+    }
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    dimension_acks(mut rig, rows, false, dir)
+    wait_saves(mut rig)
+    return rows
+}
+
+fn dimension_restart(rig: mut Rig, rows: List<RecoveryJob>, dir: String) {
+    dimension_load(mut rig)
+    dimension_acks(mut rig, rows, true, dir)
+    assert(field(dimension_capture(mut rig, OVERWORLD), "state") == Tag.Str("minecraft:stone"))
+    let live = dimension_capture(mut rig, NETHER)
+    assert(field(live, "state") == Tag.Str("minecraft:gold_block"))
+    // Model a repeated chunk revision after restart. Every other field
+    // matches the current capture, including the dimension and handle.
+    let old = field(field(rows[1].request.body()!, "expected"), "epoch")
+    assert(field(live, "epoch") != old, "unwatched capture survived restart")
+    let Tag.Compound(fields) = live else panic("no capture")
+    var stale = fields.copy()
+    stale.insert("epoch", old)
+    let prior = dimension_row(NETHER, 413, 2, Tag.Compound(stale), "minecraft:clay")
+    let refused = rig.server.recovery_world_write(prior)
+    status(refused, "conflict")
+    assert(field(refused, "reason") == Tag.Str("changed"))
+    // Even a preflight conflict reserves that dimension's batch row.
+    let alias = dimension_row(NETHER, 414, 0, live, "minecraft:clay")
+    let duplicate = rig.server.recovery_world_write(alias)
+    status(duplicate, "conflict")
+    assert(field(duplicate, "reason") == Tag.Str("batch_row"))
+    rig.console("setblock 9 160 7 diamond_block")
+    rig.console("execute in minecraft:the_nether run setblock 9 160 7 iron_block")
+    for (i, job) in rows.enumerate() {
+        dimension_result(rig.server.recovery_world_write(job), job, i, "recovered")
+        if i == 1 or i == 2 {
+            assert(rig.server.recovery_world_result("example", job.request.target, job.request.operation) == none)
+        }
+    }
+    assert(field(dimension_capture(mut rig, OVERWORLD), "state") == Tag.Str("minecraft:diamond_block"))
+    assert(field(dimension_capture(mut rig, NETHER), "state") == Tag.Str("minecraft:iron_block"))
+}
+
+// Forcing the ordinary fallback is different from retrying the same
+// journal. The action can reach the world, but its receipt cannot certify it.
+fn past_journal(v: Vanilla, dir: String) {
+    var rig = open_world(v, dir)
+    make_dir_all("{dir}/rescue")!
+    write("{dir}/world/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: "{dir}/rescue", level: "world", max_bytes: 1 << 30, id: "passed", started_ms: 1, prefix: "journal" }, 2)
+    rig.console("setblock 1 -60 1 clay")
+    let request = world_job(change(1, 47, 47, snapshot(mut rig, 1), state("minecraft:stone")))
+    rig.server.fail_journal_syncs_for_test(1000000)
+    status(rig.server.recovery_world_write(request), "applied")
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    let pending = rig.server.recovery_world_result("example", String(OVERWORLD), 47)!
+    assert(field(pending, "saved") == Tag.Byte(0))
+    rig.server.limit_waiting_for_test(1, 1099511627776u64)
+    for _ in 0..4000 {
+        if rig.server.without_journal_for_test() { break }
+        rig.tick_n(1)
+        rig.wait_step()
+    }
+    assert(rig.server.without_journal_for_test(), "the saver never reached fallback")
+    let uncertain = rig.server.recovery_world_result("example", String(OVERWORLD), 47)!
+    status(uncertain, "uncertain")
+    rig.server.fail_journal_syncs_for_test(0)
+    stop_server(mut rig)
+    var reopened = open_world(v, dir)
+    assert(reopened.server.recovery_world_result("example", String(OVERWORLD), 47) == none, "the file alone wrongly certified a failed batch")
+    let before = snapshot(mut reopened, 1)
+    status(reopened.server.recovery_world_write(request), "uncertain")
+    assert(snapshot(mut reopened, 1) == before)
+    stop_server(mut reopened)
+}
+
+fn guarded_world(v: Vanilla, dir: String) {
+    var rig = open_world(v, dir)
+    rig.console("setblock 1 -60 1 clay")
+    let initial = snapshot(mut rig, 1)
+    assert(field(initial, "state") == Tag.Str("minecraft:clay"))
+    let stone = state("minecraft:stone")
+    status(rig.server.recovery_world_write(world_job(change(1, 1, 1, initial, stone))), "unavailable")
+    assert(snapshot(mut rig, 1) == initial, "no journal on a persistent world")
+    status(rig.server.recovery_world_read(0, "example", Tag.Compound(target(1, NETHER))), "unavailable")
+    status(rig.server.recovery_world_read(0, "example", Tag.Compound(target(1000000))), "unavailable")
+    var outside = target(1)
+    outside.insert("pos", Tag.IntArray([1, -2147483648, 1]))
+    status(rig.server.recovery_world_read(0, "example", Tag.Compound(outside)), "refused")
+    var extra = target(1)
+    extra.insert("batch", Tag.Long(1))
+    status(rig.server.recovery_world_read(0, "example", Tag.Compound(extra)), "refused")
+
+    make_dir_all("{dir}/rescue")!
+    write("{dir}/world/level.dat", [1u8, 2u8, 3u8])!
+    rig.server.open_journal(JournalSetup { folder: "{dir}/rescue", level: "world", max_bytes: 1 << 30, id: "guarded", started_ms: 1, prefix: "journal" }, 2)
+    rig.console("setblock 1 -60 1 gold_block")
+    rig.console("setblock 1 -60 1 clay")
+    status(rig.server.recovery_world_write(world_job(change(1, 2, 2, initial, stone))), "conflict")
+    rig.console("setblock 2 -60 1 chest")
+    let empty = snapshot(mut rig, 2)
+    rig.console("item replace block 2 -60 1 container.0 with diamond 2")
+    status(rig.server.recovery_world_write(world_job(change(2, 3, 3, empty, stone))), "conflict")
+    let occupied = snapshot(mut rig, 2)
+    status(rig.server.recovery_world_write(world_job(change(2, 4, 4, occupied, stone))), "refused")
+    assert(snapshot(mut rig, 2) == occupied, "no item was taken")
+    rig.console("data merge block 2 -60 1 \{CustomName:\"Audit\"\}")
+    let named = snapshot(mut rig, 2)
+    assert(not field(named, "entity").java_equals(field(occupied, "entity")))
+    let rename = rig.server.recovery_world_write(world_job(change(2, 5, 5, named, occupied)))
+    status(rename, "applied")
+    assert(field(snapshot(mut rig, 2), "entity").java_equals(field(occupied, "entity")), "the name changed, the diamond stack stayed")
+    // A failed sync must not be advertised as saved, or admit further writes.
+    rig.server.fail_journal_syncs_for_test(1000000)
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    assert(rig.server.saver_kept_for_test()!.records > 0, "the failed journal should keep the snapshot")
+    let pending = rig.server.recovery_world_result("example", String(OVERWORLD), 5)!
+    assert(field(pending, "saved") == Tag.Byte(0) and field(pending, "durability") == Tag.Str("pending"))
+    let watched = snapshot(mut rig, 1)
+    let paused = rig.server.recovery_world_write(world_job(change(1, 6, 6, watched, stone)))
+    status(paused, "unavailable")
+    assert(field(paused, "reason") == Tag.Str("journal") and snapshot(mut rig, 1) == watched)
+    rig.server.fail_journal_syncs_for_test(0)
+    assert(answer(mut rig, "save-all flush").contains("Saved the game"), "the journal did not catch up")
+    rig.console("setblock 3 -60 1 clay")
+    let wrong_result = change(3, 8, 8, snapshot(mut rig, 3), stone)
+    status(rig.server.recovery_world_write(world_job(wrong_result)), "applied")
+    let before = snapshot(mut rig, 1)
+    let first = change(1, 10, 10, before, stone)
+    let result = rig.server.recovery_world_write(world_job(first))
+    status(result, "applied")
+    assert(field(result, "saved") == Tag.Byte(0))
+    assert(field(result, "before") == before)
+    assert(field(result, "after") == snapshot(mut rig, 1))
+    assert(result == rig.server.recovery_world_write(world_job(first)))
+    status(rig.server.recovery_world_write(world_job(change(1, 10, 10, before, state("minecraft:dirt")))), "conflict")
+    status(rig.server.recovery_world_write(world_job(change(1, 11, 10, before, stone))), "conflict")
+    let inverse = change(1, 12, 12, field(result, "after"), field(result, "before"))
+    let undone = rig.server.recovery_world_write(world_job(inverse))
+    status(undone, "applied")
+    assert(field(snapshot(mut rig, 1), "state") == Tag.Str("minecraft:clay"))
+    assert(result == rig.server.recovery_world_write(world_job(first)), "duplicate receipt cannot reapply after undo")
+    let final_write = change(1, 13, 13, field(undone, "after"), stone)
+    status(rig.server.recovery_world_write(world_job(final_write)), "applied")
+    rig.tick_n(6)
+    wait_saves(mut rig)
+    rig.tick_n(3)
+    wait_saves(mut rig)
+    let settled = rig.server.recovery_world_result("example", String(OVERWORLD), 13)!
+    assert(field(settled, "saved") == Tag.Byte(1))
+    assert(rig.server.recovery_world_result("example", String(NETHER), 13) == none)
+    assert(rig.server.recovery_world_result("other", String(OVERWORLD), 13) == none)
+
+    // Copy only the rescue log into a new save. Neither the live data file nor
+    // any shutdown writes may supply the receipt or the block.
+    let fresh = "{dir}/fresh"
+    let paired = dimension_rows(mut rig, dir)
+    cut_preflight(mut rig)
+    rig.console("setblock 4 -60 1 clay")
+    rig.console("setblock 5 -60 1 clay")
+    let left = cut_row(4, 121, 0, snapshot(mut rig, 4), state("minecraft:stone"))
+    cut_commit(mut rig, left)
+    let right = cut_row(5, 122, 1, snapshot(mut rig, 5), state("minecraft:gold_block"))
+    copy_journal("{dir}/rescue", "{fresh}/rescue")
+    cut_commit(mut rig, right)
+    cut_capacity(mut rig, dir)
+    make_dir_all("{fresh}/world")!
+    write("{fresh}/world/level.dat", [1u8, 2u8, 3u8])!
+    stop_server(mut rig)
+    var lines = List<Entry>()
+    match recover("{fresh}/rescue", "{fresh}/world", "world", "2026-12-30_10-00-00", none, mut lines) {
+        Recovery.Done(_) => {},
+        _ => panic("journal did not restore its batch"),
+    }
+    let changed = change(2, 5, 5, named, stone)
+    let cut: List<RecoveryJob> = [left.copy(), right.copy()]
+    restore_intents(dir, fresh, changed, wrong_result, first, final_write, cut, paired)
+    var next = open_world(v, fresh)
+    // Wrong bytes, a contradictory completion, a different permit, and no permit.
+    for data in [changed.copy(), wrong_result.copy(), first.copy(), inverse.copy()] {
+        let job = world_job(data)
+        let op = job.request.operation
+        status(next.server.recovery_world_result("example", String(OVERWORLD), op)!, "uncertain")
+        status(next.server.recovery_world_write(job), "uncertain")
+    }
+    let receipt = next.server.recovery_world_result("example", String(OVERWORLD), 13)!
+    status(receipt, "applied")
+    assert(field(receipt, "saved") == Tag.Byte(1) and field(receipt, "durability") == Tag.Str("recovered"))
+    assert(field(receipt, "after").java_equals(field(settled, "after")))
+    assert(field(snapshot(mut next, 1), "state") == Tag.Str("minecraft:stone"))
+    assert(receipt == next.server.recovery_world_write(world_job(final_write)))
+    assert(receipt == next.server.recovery_world_result("example", String(OVERWORLD), 13)!)
+    cut_verify(mut next, cut)
+    dimension_restart(mut next, paired, fresh)
+    stop_server(mut next)
+    let checked = Store.open("{fresh}/world/calcite-recovery.db")!
+    assert(checked.lookup("example", "world/{OVERWORLD}/12")! == none, "the orphan was not adopted")
+    assert(checked.lookup("example", "world/{OVERWORLD}/5")!!.receipt == none)
+    assert(checked.lookup("example", "world/{OVERWORLD}/10")!!.receipt == none)
+    let other = checked.lookup("example", "world/{OVERWORLD}/8")!!
+    status(recovery_decode(other.receipt!)!, "refused")
+    let done = checked.lookup("example", "world/{OVERWORLD}/13")!!
+    assert(recovery_decode(done.receipt!)!.java_equals(receipt), "only the matching intent was finalized")
+    checked.close()!
+}
+
+// A server that keeps nothing finishes each request at once, so none of them holds on to its room.
+fn volatile_rows() {
+    var receipts = WorldReceipts()
+    receipts.load(none, false)
+    let store = Store.memory()!
+    for n in 1..71 {
+        let id = WorldRow { plugin: "example", world: OVERWORLD, operation: i64(n), batch: i64(n), row: 0, digest: "0".repeat(64) }
+        let key = "world/{OVERWORLD}/{n}"
+        var intent = JavaHashMap<String, Tag>()
+        intent.insert("batch", Tag.Long(i64(n)))
+        intent.insert("row", Tag.Int(0))
+        assert(store.begin("example", key, [1], recovery_encode(Tag.Compound(intent))!)!.fresh, "no room left for {n}")
+        let result = receipts.record(id, "failed", "postcondition", state("minecraft:stone"), none, true)
+        assert(field(result, "durability") == Tag.Str("volatile") and not world_waits(result))
+        store.finish("example", key, [1], recovery_encode(result)!)!
+    }
+    let kept = WorldRow { plugin: "example", world: OVERWORLD, operation: 71, batch: 71, row: 0, digest: "0".repeat(64) }
+    assert(world_waits(receipts.record(kept, "failed", "postcondition", state("minecraft:stone"), none, false)), "the journal has to confirm this one")
+    assert(not world_waits(Tag.End))
+    store.close()!
+}
+
+fn pruned_world_reply(v: Vanilla, dir: String) {
+    var rig = open_world(v, dir.copy())
+    let bad = change(1, 1, 1, state("minecraft:stone"), state("minecraft:stone"))
+    let job = world_job(bad)
+    status(rig.server.recovery_world_write(job), "conflict")
+    stop_server(mut rig)
+
+    let db = Store.open("{dir}/world/calcite-recovery.db")!
+    let big = "r".repeat(4194304).to_bytes()
+    for i in 0..32 {
+        assert(db.begin("fill", "k/{i}", [u8.wrap(i)], [])!.fresh)
+        db.finish("fill", "k/{i}", [u8.wrap(i)], big)!
+    }
+    let gone = db.lookup("example", "world/{OVERWORLD}/1")!!
+    assert(gone.pruned and gone.receipt == none)
+    db.close()!
+
+    var again = open_world(v, dir)
+    let retry = again.server.recovery_world_write(job)
+    status(retry, "expired")
+    assert(field(retry, "reason") == Tag.Str("receipt_pruned"))
+    let altered = world_job(change(2, 1, 1, state("minecraft:stone"), state("minecraft:stone")))
+    status(again.server.recovery_world_write(altered), "conflict")
+    stop_server(mut again)
+}
+
+pub fn main() {
+    guards_and_failures()
+    interrupted_receipts()
+    volatile_rows()
+    let dir = temp_dir()!
+    let data = load_vanilla_data()
+    past_journal(data, "{dir}/past")
+    guarded_world(data, dir.copy())
+    pruned_world_reply(data, "{dir}/pruned-world")
+    remove_dir_all(dir)!
+    println("ok")
+}

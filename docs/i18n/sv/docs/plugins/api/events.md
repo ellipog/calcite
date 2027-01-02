@@ -157,6 +157,7 @@ En spelare återuppstår.
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Världen spelaren återuppstår i. |
 | `at` | `vec3` | ja | Var spelaren återuppstår. |
+| `reason` | `str` | nej | Ursprunglig orsak (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 
@@ -2174,13 +2175,78 @@ En varelse ska just bli en annan sort. Inget av den nya finns ännu. Om du avbry
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nej | Orsaken. Senare versioner kan lägga till fler. |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren som klipper en svampko. Saknas annars. Valfritt. |
 
+## block_form
+
+Ett block ska just bildas av sig självt: kullersten, obsidian, basalt eller sten där lava möter något, skör is eller is av vatten, ett lager snö, eller betong av betongpulver. Händelsen utlöses innan blocket ändras, och inte för en ändring som ett skyddat område nekar. Att avbryta lämnar blocket som det är, och servern kan fråga igen nästa gång blocket uppdateras. Det som en spelare, en mob, ett kommando eller ett plugin placerar utlöser den inte.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket. |
+| `state` | `u32` | nej | Id vid körning för blocktillståndet det har nu. |
+| `result` | `u32` | ja | Id vid körning för blocktillståndet det får. Det kan ändras till vilket block som helst utom en vätska och, när `state` är ett betongpulver, ett betongpulver. |
+
+## player_initial_spawn
+
+Innan servern laddar området där spelaren ska börja. Välj värld och position tillsammans. Servern kontrollerar inte underlaget. Avbrott kopplar från spelaren. Gäller inte vid varm omstart eller återfödelse.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren är ännu inte online. Endast för behörighetskontroller. |
+| `uuid` | `str` | nej | UUID med gemener och bindestreck. |
+| `name` | `str` | nej | Profilnamn. |
+| `first_join` | `bool` | nej | Inga sparade spelardata eller tidigare besök. |
+| `world` | [`handle:world`](README.md#handles) | ja | Inläst målvärld. |
+| `at` | `vec3` | ja | Målposition. |
+| `reason` | `text` | ja | Meddelande vid avbrott. |
+
+## player_admission
+
+Efter konfigurationen, precis före anslutning. Målet är bestämt. Avbryt för att neka tillträde.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren är ännu inte online. Endast för behörighetskontroller. |
+| `uuid` | `str` | nej | UUID med gemener och bindestreck. |
+| `name` | `str` | nej | Profilnamn. |
+| `first_join` | `bool` | nej | Inga sparade spelardata eller tidigare besök. |
+| `world` | [`handle:world`](README.md#handles) | nej | Inläst målvärld. |
+| `at` | `vec3` | nej | Målposition. |
+| `reason` | `text` | ja | Meddelande vid avbrott. |
+
+## player_advancement_criterion
+
+Innan ett nytt kriterium uppfylls utanför ett direktanrop. Avbrott lämnar framstegen oförändrade.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelare. |
+| `advancement` | `str` | nej | Framstegets ID. |
+| `criterion` | `str` | nej | Kriteriets namn. |
+
 ## entity_leash
 
 En spelare ska just binda en entitet vid något nytt: med ett koppel som används på en varelse eller en båt, genom att binda det de leder vid ett staket eller en annan entitet, eller genom att ta tillbaka det från ett staket. Händelsen utlöses en gång för varje entitet, innan ett koppel förbrukas, en knut dyker upp eller kopplet den redan har lossnar. Om du avbryter förblir den entiteten som den var, och användningen slutar där om ingen finns kvar att binda. Inga fält kan ändras. Ingenting binds om en hanterare tar bort eller flyttar en av dem eller det som skulle hålla dem, ändrar deras utrustning, eller ändrar spelarens föremål i handen, valda plats i snabbfältet, meny, värld, spelläge eller position. Den utlöses inte för en kringresande handlares lamor, för en varelse som blir en annan och behåller sitt koppel, för ett koppel som laddas med sin chunk, eller för kommandon och det plugins gör.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 136 | 1.185 | region | ja | `core` |
+| 140 | 1.193 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2195,7 +2261,7 @@ En entitet ska just komma loss från kopplet och bli fri. Händelsen utlöses en
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 137 | 1.185 | region | ja | `core` |
+| 141 | 1.193 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
@@ -2211,7 +2277,7 @@ En varelse ska just ta på sig ett nytt föremål eller ta det i handen: ett som
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 138 | 1.185 | region | ja | `core` |
+| 142 | 1.193 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

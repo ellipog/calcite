@@ -41,14 +41,16 @@ const SNAPSHOT: i32 = 2
 const ROLLBACK: i32 = 3
 const DELETE: i32 = 4
 const TIME: i32 = 5
+const REGENERATE: i32 = 6
 // The seconds after which the empty server pauses.
 const PAUSE: i32 = 3
 
 const VAULT: str = #"
 import calcite.{AbiError, GlobalCtx, World}
 import calcite.attrs.{command, plugin}
-import calcite.kit.{Text, recall, remember}
+import calcite.kit.{Text, recall, remember, to_bytes}
 import calcite.world_tools.{world_like}
+import std.nbt.{parse_snbt}
 
 @plugin(id: "vault")
 pub struct Vault {
@@ -56,9 +58,11 @@ pub struct Vault {
 }
 
 fn kept(ctx: GlobalCtx, op: i32, at: i32) -> i32 ! AbiError {
-    let name = String(match at { 0 => "vault:arena", 1 => "vault:other", 2 => "vault:nest", _ => "vault:nest/side" })
+    let name = String(match at { 0 => "vault:arena", 1 => "vault:other", 2 => "vault:nest", 4 => "vault:copy", _ => "vault:nest/side" })
     if op == 0 {
-        let made = try world_like(ctx, name.copy(), String("minecraft:overworld"))
+        let made = if at == 4 {
+            try ctx.world_create(name.copy(), to_bytes(parse_snbt("\{like:'minecraft:overworld',snapshot:'vault:arena'\}")!))
+        } else { try world_like(ctx, name.copy(), String("minecraft:overworld")) }
         try remember(ctx.token, name, made.raw)
         return 0
     }
@@ -67,6 +71,10 @@ fn kept(ctx: GlobalCtx, op: i32, at: i32) -> i32 ! AbiError {
         return 0
     }
     let world = World { raw: recall(ctx.token, name) ?? 0 }
+    if op == 6 {
+        try ctx.world_regenerate(world)
+        return 0
+    }
     if op == 2 { try ctx.world_snapshot(world) } else if op == 3 { try ctx.world_rollback(world) } else if op == 4 { try ctx.world_delete(world) } else { try ctx.world_set_time(world, 6000) }
     return 0
 }
@@ -428,10 +436,26 @@ fn run(dir: String) {
     opened(mut rig, 0, "arena")
     assert(holds(mut rig, "arena", String("if block 1 100 1 barrel")))
 
-    // Rolled back, it has nothing newer than the snapshot, in the journal either.
+    // The copy sees the snapshot even after the live world has changed.
     marked(mut rig, "arena", "second")
+    opened(mut rig, 4, "copy")
+    assert(holds(mut rig, "copy", "if data block 1 100 1 \{CustomName:\"first\"\}"))
+    assert(done(mut rig, DELETE, 4) == STATUS_OK)
+
+    // Rolled back, it has nothing newer than the snapshot, in the journal either.
     stepped(mut rig, root.copy(), ROLLBACK, "second second", "first first")
     opened(mut rig, 0, "arena")
+
+    // Regeneration replaces that snapshot with the last save before the reset.
+    marked(mut rig, "arena", "before_reset")
+    assert(done(mut rig, REGENERATE, 0) == STATUS_OK)
+    opened(mut rig, 0, "arena")
+    assert(holds(mut rig, "arena", "if block 1 100 1 air"))
+    assert(holds(mut rig, "arena", "unless entity @e[tag=before_reset]"))
+    assert(done(mut rig, ROLLBACK, 0) == STATUS_OK)
+    opened(mut rig, 0, "arena")
+    assert(holds(mut rig, "arena", "if data block 1 100 1 \{CustomName:\"before_reset\"\}"))
+    assert(holds(mut rig, "arena", "if entity @e[tag=before_reset]"))
 
     // One that can't be let go of leaves the world as it was, and the journal goes on.
     marked(mut rig, "arena", "third")
@@ -443,7 +467,7 @@ fn run(dir: String) {
     // Nor does it touch a journal this server didn't write.
     opened(mut rig, 0, "arena", 9)
     for (_, file) in journal_files(rescue.copy(), String("journal")) { copy(file.copy(), "{rescue}/journal-900.bin")! }
-    for op in [ROLLBACK, DELETE] { assert(done(mut rig, op, 0) == STATUS_CONFLICT) }
+    for op in [ROLLBACK, REGENERATE, DELETE] { assert(done(mut rig, op, 0) == STATUS_CONFLICT) }
     remove_file("{rescue}/journal-900.bin")!
     assert(holds(mut rig, "arena", String("if entity @e[tag=third]")))
 

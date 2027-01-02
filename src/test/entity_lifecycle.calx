@@ -1,0 +1,399 @@
+/// The list's real insert, unload, transfer and discard paths and the server-owned inverse window.
+module test.entity_lifecycle
+
+import nbt.tag.{Tag}
+import world.boat.{Boat}
+import world.change_log.{ChangeCause}
+import world.display.{BLOCK_DISPLAY, INTERACTION, ITEM_DISPLAY, MARKER, Prop, TEXT_DISPLAY}
+import world.entities.{Entities}
+import world.entity_lifecycle.{LifeConversion, LifeLedger, life_player_clear, life_report, life_result, life_shoulder_clear}
+import world.item_entity.{INFINITE_LIFETIME, INFINITE_PICKUP_DELAY, ItemEntity}
+import world.item_lineage.{ItemLineage}
+import world.leash.{Held}
+import world.uuids.{uuid_tag}
+
+fn lifetime() {
+    var list = Entities.new()
+    let p = Prop.new(MARKER, 40, 21, 0u32)
+    let uuid = p.body.uuid
+    list.add_prop(p.copy())
+    assert(list.lifecycle.pending.is_empty() and list.recovery_incarnation(40) == 0)
+    list.lifecycle.active = true
+    let first = list.recovery_incarnation(40)
+    assert(first > 0 and list.lifecycle.pending.is_empty())
+    list.tick_again(40, 99u64)
+    assert(list.recovery_incarnation(40) == first)
+    list.unload(40)
+    assert(list.recovery_incarnation(40) == 0)
+    assert(list.lifecycle.pending.len() == 1 and list.lifecycle.pending[0].action == "unload")
+    list.add_prop(p.copy())
+    let second = list.recovery_incarnation(40)
+    assert(second > first and list.lifecycle.pending[1].incarnation == second)
+    list.set_moved_away(40)
+    list.remove(40)
+    assert(list.lifecycle.pending[2].action == "transfer_out")
+    list.remove(40)
+    assert(list.lifecycle.pending.len() == 3)
+    list.add_prop(p.copy())
+    assert(list.recovery_incarnation(40) > second)
+    assert(list.recovery_clear(uuid, some(40), 40))
+    var duplicate = p.copy()
+    duplicate.body.id = 41
+    list.add_prop(duplicate)
+    assert(list.recovery_incarnation(40) == 0 and list.recovery_incarnation(41) == 0)
+    assert(not list.recovery_clear(uuid, some(40), 40))
+    assert(not list.recovery_clear(uuid, none, 40))
+}
+
+fn inverse() {
+    for kind in [MARKER, INTERACTION, BLOCK_DISPLAY, ITEM_DISPLAY, TEXT_DISPLAY] {
+        var list = Entities.new()
+        list.lifecycle.active = true
+        var p = Prop.new(kind, 10, 100, 0u32)
+        p.body.x = 20.25
+        p.body.y = 64.0
+        p.body.z = -12.5
+        p.body.y_rot = 90.0f32
+        let uuid = p.body.uuid
+        let saved = p.saved()
+        list.add_prop(p)
+        assert(list.lifecycle.pending.len() == 1)
+        list.lifecycle.pending[0].event_id = 10
+        let spawn = list.lifecycle.pending[0].copy()
+        let world = String("minecraft:overworld")
+        let elsewhere = String("minecraft:the_end")
+        let expected = spawn.snapshot(world, 42)
+        assert(spawn.present and spawn.action == "spawn" and spawn.prop != none)
+        assert(not expected.java_equals(spawn.snapshot(world, 43)))
+        assert(not expected.java_equals(spawn.snapshot(elsewhere, 42)))
+        let Tag.Compound(record) = spawn.record(world, 42, some(7u32), ChangeCause {}) else panic("record")
+        assert(record["snapshot"].java_equals(expected))
+        let Tag.Compound(fields) = expected else panic("image")
+        assert(fields["state"].java_equals(saved))
+        var claims = LifeLedger { epoch: 42 }
+        claims.record(world, spawn.copy())
+        assert(claims.find(elsewhere, uuid, |id| id > 0) == none)
+        assert(claims.find(world, uuid, |id| id > 9) != none)
+        assert(claims.find(world, uuid, |id| id > 10) == none)
+        let live = list.recovery_image(10, true) else panic("missing")
+        assert(spawn.same_live(live))
+        var moved = list.lend_prop(10)!
+        moved.body.x += 0.25
+        list.give_back_prop(moved)
+        let changed = list.recovery_image(10, true) else panic("missing")
+        assert(not spawn.same_live(changed))
+        list.remove(10)
+        assert(list.lifecycle.pending.len() == 2 and list.recovery_clear(uuid, none, 10))
+        list.lifecycle.pending[1].event_id = 11
+        claims.record(world, list.lifecycle.pending[1].copy())
+        assert(claims.find(world, uuid, |id| id > 11) == none)
+        assert(claims.find(world, uuid, |_| false) == none)
+        let gone = claims.find(world, uuid, |id| id > 10) else panic("tombstone")
+        assert(not gone.present and gone.action == "remove" and gone.incarnation == spawn.incarnation)
+        var original = gone.prop.copy() else panic("no server copy")
+        let exact = original.saved()
+        original.body.id = 11
+        list.add_prop(original)
+        assert(list.uuid_at(11) == some(uuid) and list.saved(11).java_equals(exact))
+        assert(list.recovery_incarnation(11) > gone.incarnation)
+        assert(not list.recovery_clear(uuid, none, 10))
+        list.lifecycle.pending[2].event_id = 12
+        claims.record(world, list.lifecycle.pending[2].copy())
+        let again = claims.find(world, uuid, |id| id > 11) else panic("inverse")
+        assert(again.present and not again.snapshot(world, 42).java_equals(gone.snapshot(world, 42)))
+        list.unload(11)
+        claims.record(elsewhere, list.lifecycle.pending[3].copy())
+        assert(claims.find(world, uuid, |id| id > 0) == none and not claims.continuous(uuid))
+    }
+}
+
+fn player_identities() {
+    let uuid = (1i64, 7i64)
+    let other = (1i64, 8i64)
+    let unrelated = (1i64, 9i64)
+    var entity = JavaHashMap<String, Tag>()
+    entity.insert(String("UUID"), uuid_tag(uuid))
+    let pet = Tag.Compound(entity)
+    assert(not life_shoulder_clear(pet, uuid) and life_shoulder_clear(pet, other))
+    assert(life_shoulder_clear(Tag.Compound(JavaHashMap<String, Tag>()), uuid))
+    assert(not life_shoulder_clear(Tag.Int(3), uuid))
+    var data = JavaHashMap<String, Tag>()
+    assert(life_player_clear(data, uuid, false))
+    data.insert(String("ShoulderEntityLeft"), pet.copy())
+    assert(not life_player_clear(data, uuid, false))
+    data.clear()
+    data.insert(String("ShoulderEntityRight"), pet.copy())
+    assert(not life_player_clear(data, uuid, true))
+    assert(life_player_clear(data, other, true))
+    data.clear()
+    data.insert(String("UUID"), uuid_tag(uuid))
+    assert(not life_player_clear(data, uuid, true))
+
+    var vehicle = JavaHashMap<String, Tag>()
+    vehicle.insert(String("UUID"), uuid_tag(other))
+    vehicle.insert(String("Passengers"), Tag.List([pet.copy()]))
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("Attach"), uuid_tag((1i64, 10i64)))
+    root.insert(String("Entity"), Tag.Compound(vehicle))
+    data.clear()
+    data.insert(String("RootVehicle"), Tag.Compound(root))
+    assert(not life_player_clear(data, uuid, false))
+    assert(not life_player_clear(data, other, false))
+    assert(not life_player_clear(data, (1i64, 10i64), false))
+    assert(life_player_clear(data, unrelated, false))
+    assert(not life_player_clear(data, unrelated, true))
+    data.clear()
+    data.insert(String("ender_pearls"), Tag.List([pet.copy()]))
+    assert(not life_player_clear(data, uuid, false))
+    assert(life_player_clear(data, other, false))
+    assert(not life_player_clear(data, other, true))
+    data.insert(String("ender_pearls"), Tag.List([Tag.Int(3)]))
+    assert(not life_player_clear(data, other, false))
+    var corrupt = JavaHashMap<String, Tag>()
+    corrupt.insert(String("UUID"), Tag.Int(1))
+    assert(not life_shoulder_clear(Tag.Compound(corrupt), uuid))
+}
+
+fn responses() {
+    let Tag.Compound(hidden) = life_result("unavailable", "no_safe_inverse") else panic("hidden")
+    assert(hidden.len() == 2 and hidden.contains("status") and hidden.contains("reason"))
+    let Tag.Compound(read) = life_report("ok", "", some(Tag.Int(1)), none) else panic("read")
+    assert(read.len() == 2 and read["snapshot"].java_equals(Tag.Int(1)))
+    let Tag.Compound(written) = life_report("applied", "", some(Tag.Int(1)), some(Tag.Int(2))) else panic("write")
+    assert(written.len() == 3 and written["before"].java_equals(Tag.Int(1)) and written["after"].java_equals(Tag.Int(2)))
+}
+
+fn refuses_relationships_and_items() {
+    var list = Entities.new()
+    list.lifecycle.active = true
+    var p = Prop.new(MARKER, 10, 100, 0u32)
+    let uuid = p.body.uuid
+    p.body.passengers.push(11)
+    var rider = Prop.new(MARKER, 11, 101, 0u32)
+    rider.body.vehicle = some(10)
+    list.add_prop(p)
+    list.add_prop(rider)
+    assert(list.lifecycle.pending[0].prop == none and list.lifecycle.pending[1].prop == none)
+    assert(not list.recovery_clear(uuid, some(10), 10))
+    var display = Prop.new(ITEM_DISPLAY, 12, 102, 0u32)
+    display.item = some(Tag.Str(String("not empty")))
+    list.add_prop(display)
+    assert(list.lifecycle.pending[2].prop == none)
+    var tied = Boat.placed(13, 103, 0.0, 64.0, 0.0, 0.0f32, String("minecraft:oak_boat"))
+    _ = tied.tie(Held { id: 12, uuid: list.uuid_at(12)! })
+    list.add_boat(tied)
+    assert(list.lifecycle.pending[3].prop == none)
+    assert(not list.recovery_clear(list.uuid_at(12)!, some(12), 12))
+}
+
+fn converted() {
+    var list = Entities.new()
+    list.lifecycle.active = true
+    list.add_prop(Prop.new(MARKER, 10, 230, 0u32))
+    list.add_prop(Prop.new(INTERACTION, 20, 231, 0u32))
+    list.remove(10)
+    var inserted = list.lifecycle.pending[1].copy()
+    var discarded = list.lifecycle.pending[2].copy()
+    inserted.event_id = 50
+    discarded.event_id = 51
+    var link = LifeConversion { world: 0, from: 10, before: discarded.uuid, to: 20, after: inserted.uuid }
+    var other_order = link
+    link.observe(0, mut inserted)
+    assert(inserted.related == none and inserted.reason == "inserted")
+    link.observe(1, mut discarded)
+    assert(discarded.related == none and discarded.reason == "discarded")
+    other_order.observe(0, mut discarded)
+    assert(discarded.related == none)
+    link.observe(0, mut discarded)
+    assert(discarded.related_event == 50 and discarded.reason == "conversion" and discarded.related == some(inserted.uuid))
+    other_order.observe(0, mut inserted)
+    assert(inserted.related_event == 51 and inserted.reason == "conversion" and inserted.related == some(discarded.uuid))
+}
+
+fn overflow() {
+    var list = Entities.new()
+    list.lifecycle.active = true
+    var big = Prop.new(MARKER, 1, 101, 0u32)
+    var bytes = List<i8>()
+    for _ in 0..33000 { bytes.push(1i8) }
+    var shoulder = JavaHashMap<String, Tag>()
+    shoulder.insert(String("UUID"), uuid_tag((1i64, 8i64)))
+    shoulder.insert(String("data"), Tag.ByteArray(bytes.copy()))
+    assert(not life_shoulder_clear(Tag.Compound(shoulder), (1i64, 9i64)))
+    big.body.extras.insert(String("data"), Tag.ByteArray(bytes))
+    list.add_prop(big)
+    assert(list.lifecycle.pending.is_empty() and list.lifecycle.lost == 1)
+    for id in 2..131 { list.add_prop(Prop.new(MARKER, id, i64(id), 0u32)) }
+    assert(list.lifecycle.pending.len() == 128 and list.lifecycle.lost == 2)
+    assert(list.len() == 130)
+    var claims = LifeLedger { epoch: 42 }
+    let world = String("minecraft:overworld")
+    for edge in mut list.lifecycle.pending {
+        edge.event_id = i64(edge.id)
+        claims.record(world, edge.copy())
+    }
+    assert(claims.claims.len() == 64)
+    assert(claims.find(world, list.uuid_at(2)!, |id| id > 0) == none)
+    assert(claims.find(world, list.uuid_at(129)!, |id| id > 0) != none)
+}
+
+// A world that's been walked through for long has let go of thousands. Only those lose their proof.
+fn many_unloads() {
+    var ledger = LifeLedger { epoch: 42 }
+    let world = String("minecraft:overworld")
+    var list = Entities.new()
+    list.lifecycle.active = true
+    list.add_prop(Prop.new(MARKER, 1, 1, 0u32))
+    for n in 0..5000 {
+        var edge = list.lifecycle.pending[0].copy()
+        edge.uuid = (i64(n) * 7919, -i64(n))
+        edge.action = if n % 2 == 0 { String("unload") } else { String("transfer_out") }
+        ledger.record(world, edge)
+    }
+    assert(not ledger.incomplete)
+    for n in 0..5000 { assert(not ledger.continuous((i64(n) * 7919, -i64(n)))) }
+    var spared = 0
+    for n in 0..5000 { if ledger.continuous((i64(n) * 104729 + 1, i64(n) + 9000)) { spared += 1 } }
+    assert(spared > 4950, "only {spared} of 5000 kept their proof")
+}
+
+fn static_item(id: i32) -> ItemEntity {
+    var stack = JavaHashMap<String, Tag>()
+    stack.insert(String("id"), Tag.Str(String("minecraft:stone")))
+    stack.insert(String("count"), Tag.Int(1))
+    var loose = ItemEntity.moving(id, 900, -1.5, 63.5, 9.0, Tag.Compound(stack), 0.0, 0.0, 0.0)
+    loose.body.no_gravity = true
+    loose.body.invulnerable = true
+    loose.pickup_delay = INFINITE_PICKUP_DELAY
+    loose.age = INFINITE_LIFETIME
+    return loose
+}
+
+fn stationary_inverse() {
+    var list = Entities.new()
+    list.lifecycle.active = true
+    let first = static_item(12)
+    let uuid = first.body.uuid
+    let state = first.saved()
+    let world = String("minecraft:overworld")
+    let epoch = 9i64
+    var lineage = ItemLineage { enabled: true, epoch: epoch, world: world.copy() }
+    assert(lineage.unrelated_item(uuid, epoch) and not lineage.unrelated_item(uuid, epoch + 1))
+    lineage.dropped(44, 0, (1i64, 9i64), uuid, 12, first.stack, false, 1)
+    assert(lineage.tracks(uuid) and not lineage.unrelated_item(uuid, epoch))
+    lineage.gap()
+    assert(not lineage.unrelated_item(uuid, epoch))
+    var claims = LifeLedger { epoch: epoch }
+    assert(not first.can_try_merge())
+    list.add(first)
+    assert(list.lifecycle.pending.len() == 1)
+    var arrived = list.lifecycle.pending[0].copy()
+    arrived.event_id = 18
+    var not_command = arrived.copy()
+    claims.qualify_item(world, mut not_command, false)
+    assert(not_command.stationary == none)
+    claims.record(world, not_command)
+    assert(claims.claims.is_empty())
+    claims.qualify_item(world, mut arrived, true)
+    assert(arrived.stationary != none and arrived.prop == none)
+    claims.record(world, arrived.copy())
+    assert(list.recovery_clear(uuid, some(12), 12, true))
+    let current = list.recovery_image(12, true) else panic("no drop")
+    assert(arrived.same_live(current))
+    var changed = list.lend(12)!
+    changed.body.x += 0.125
+    list.give_back(changed)
+    let displaced = list.recovery_image(12, true) else panic("lost moving item")
+    assert(not arrived.same_live(displaced))
+    var back = list.lend(12)!
+    back.body.x -= 0.125
+    list.give_back(back)
+    list.remove(12)
+    assert(list.lifecycle.pending.len() == 2 and list.recovery_clear(uuid, none, 12, true))
+    var removed = list.lifecycle.pending[1].copy()
+    removed.event_id = 19
+    // Neither a pickup nor a plain discard gives permission to put it back.
+    var accidental = removed.copy()
+    claims.qualify_item(world, mut accidental, false)
+    assert(accidental.stationary == none)
+    var prior = claims.copy()
+    prior.record(world, accidental)
+    assert(prior.claims.is_empty())
+    removed.reason = String("recovery")
+    var orphan = removed.copy()
+    prior.qualify_item(world, mut orphan, false)
+    assert(orphan.stationary == none)
+    var stale = removed.copy()
+    stale.incarnation += 1
+    claims.qualify_item(world, mut stale, false)
+    assert(stale.stationary == none)
+    claims.qualify_item(world, mut removed, false)
+    let captured = removed.stationary.copy() else panic("no removal image")
+    var restored = captured.value.copy()
+    assert(restored.saved().java_equals(state))
+    claims.record(world, removed)
+    restored.body.id = 13
+    list.add(restored)
+    assert(list.len() == 1 and list.uuid_at(13) == some(uuid) and list.saved(13).java_equals(state))
+    assert(not list.recovery_clear(uuid, none, 12, true))
+    var added = list.lifecycle.pending[2].copy()
+    added.reason = String("recovery")
+    added.event_id = 20
+    claims.qualify_item(world, mut added, false)
+    assert(added.stationary != none and added.incarnation > arrived.incarnation)
+    claims.record(world, added)
+    let again = claims.find(world, uuid, |n| n == 20) else panic("no new identity")
+    assert(again.present and again.id == 13)
+    var hook_target = static_item(14)
+    hook_target.body.uuid = (1i64, 99i64)
+    hook_target.target = some(uuid)
+    list.add(hook_target)
+    assert(not list.recovery_clear(uuid, some(13), 13, true))
+}
+
+fn stationary_refusals() {
+    for variant in 0..16 {
+        var list = Entities.new()
+        list.lifecycle.active = true
+        var loose = static_item(12)
+        match variant {
+            0 => loose.age = 0,
+            1 => loose.pickup_delay = 0,
+            2 => loose.body.no_gravity = false,
+            3 => loose.body.invulnerable = false,
+            4 => loose.body.vx = -0.15,
+            5 => loose.thrower = some((0i64, 3i64)),
+            6 => loose.target = some((0i64, 4i64)),
+            7 => loose.body.passengers.push(21),
+            8 => loose.body.vehicle = some(22),
+            9 => loose.body.leashed_to = some(23),
+            10 => loose.set_count(2),
+            11 => loose.body.portal_cooldown = 30,
+            12 => loose.health = 3,
+            13 => loose.body.moved_away = true,
+            14 => loose.body.fire = 2,
+            _ => {
+                if let Tag.Compound(fields) = mut loose.stack {
+                    fields.insert(String("components"), Tag.Compound(JavaHashMap<String, Tag>()))
+                } else { panic("bad stack") }
+            },
+        }
+        list.add(loose)
+        assert(list.lifecycle.pending.len() == 1)
+        assert(list.lifecycle.pending[0].stationary == none, "eligible item variant {variant}")
+    }
+}
+
+pub fn main() {
+    lifetime()
+    stationary_inverse()
+    stationary_refusals()
+    inverse()
+    player_identities()
+    responses()
+    refuses_relationships_and_items()
+    converted()
+    overflow()
+    many_unloads()
+    println("ok")
+}

@@ -4,7 +4,8 @@
 /// measure of time, so a replay changes the same blocks in the same tick.
 module world.edits
 
-import nbt.tag.{DEFAULT_QUOTA}
+import nbt.tag.{DEFAULT_QUOTA, Tag}
+import std.hash.{sha256}
 import world.change_log.{ChangeCause}
 
 /// A row is a block and its block entity's data, or, by its length below 0, one of these: a line of
@@ -63,11 +64,48 @@ pub const MAX_EDIT_BYTES: usize = 67108864
 /// A streamed row has to fit on a page with its header so the plugin can give it back.
 pub const MAX_UNDO_ROW: usize = 1048576 - EDIT_HEAD_BYTES
 
+// A block with a block entity needs an expectation beyond its state. The marker cannot
+// start a compound. Keep the original row framing so a plugin can still page, reverse
+// and save these rows opaquely. The digest has a fixed size even on a full container.
+pub const UNDO_GUARD_BYTES: usize = 36
+// A server that predates these guards rejects this out-of-range expectation before
+// changing any block. Named sets and EDIT_ANY occupy the high two bits together.
+const GUARDED_EXPECT: u32 = 0x40000000
+
+pub fn undo_guard(entity: Tag?) -> List<u8> {
+    var out: List<u8> = [0u8, 67u8, 71u8, 1u8]
+    let text = if let tag = entity { tag.to_snbt() } else { String() }
+    out.extend(sha256(text.to_bytes()))
+    return out
+}
+
+/// Split the optional block guard from the actual NBT before touching the world.
+/// A damaged guard is a failed row, never an unconditional block replacement.
+pub fn block_guard(data: List<u8>) -> usize? {
+    if data.is_empty() or data[0] != 0 { return some(0usize) }
+    if data.len() < UNDO_GUARD_BYTES or data[1] != 67 or data[2] != 71 or data[3] != 1 { return none }
+    if data.len() > UNDO_GUARD_BYTES and data[UNDO_GUARD_BYTES] != 10 { return none }
+    return some(UNDO_GUARD_BYTES)
+}
+
 /// How many of those an edit takes besides its rows, so that many small ones are held to it too.
 pub const JOB_BYTES: usize = 256
 
 /// The most blocks one edit changes in a tick, and all of a world's do.
 pub const MAX_EDIT_RATE: i32 = 65536
+
+/// What a plugin's streamed edits leave free of that in a world, all but the oldest still going, so
+/// that one always has room to go on however few of the others' rows are read.
+pub const KEPT_ROOM: usize = MAX_EDIT_BYTES / 2
+
+/// The room a streamed copy wants for a chunk's biomes and entities, which it takes in one go.
+pub const CHUNK_ROOM: usize = 8388608
+
+/// How many ticks a streamed edit with no room waits for its plugin to read on before it stops.
+pub const EDIT_STUCK_TICKS: i32 = 1200
+
+/// How many blocks an edit leaves as they are count as one it changes.
+pub const SKIPS_PER_BLOCK: i32 = 8
 
 /// How many ticks an ended edit's outcome is kept for its plugin.
 pub const EDIT_KEPT_TICKS: i64 = 12000
@@ -85,7 +123,7 @@ pub struct EditRow {
     /// What it's to be now, `EDIT_ANY` for anything. Another block is left as it is.
     pub expect: u32 = EDIT_ANY
     pub state: u32
-    /// Its block entity's data as binary NBT, empty for none.
+    /// Its block entity's data as binary NBT, empty for none, after any undo guard.
     /// An added entity's data, its place within its block kept, or a removed one's UUID. A
     /// box's three sizes, the pairs of a set or a mix, or a container's `SlotEdit`s one after another.
     pub data: List<u8> = []
@@ -342,6 +380,9 @@ fn shape_at(bytes: List<u8>, at: usize) -> (i32, i32, usize, usize)? {
     let size = i32_at(bytes, at + 20)
     if size >= 0 {
         if usize.wrap(size) > left { return none }
+        let guarded = u32.wrap(i32_at(bytes, at + 12)) & EDIT_NAMED == GUARDED_EXPECT
+        if guarded != (size > 0 and bytes[head] == 0) { return none }
+        if guarded and block_guard(bytes[head..head + usize.wrap(size)]) == none { return none }
         return some((ROW_BLOCK, 1, head, head + usize.wrap(size)))
     }
     if size == ROW_REMOVE {
@@ -442,17 +483,19 @@ pub fn row_at(bytes: List<u8>, at: usize, entity_data: bool = true) -> (EditRow,
     let (kind, count, start, end) = shape_at(bytes, at) else return none
     var data = List<u8>()
     if end > start and (kind != ROW_ADD or entity_data) {
-        data.reserve(end - start)
-        for i in start..end { data.push(bytes[i]) }
+        data = bytes[start..end].copy()
     }
-    return some((EditRow { x: i32_at(bytes, at), y: i32_at(bytes, at + 4), z: i32_at(bytes, at + 8), expect: u32.wrap(i32_at(bytes, at + 12)), state: u32.wrap(i32_at(bytes, at + 16)), data: data, kind: kind, count: count }, end))
+    var expect = u32.wrap(i32_at(bytes, at + 12))
+    if kind == ROW_BLOCK and expect & EDIT_NAMED == GUARDED_EXPECT { expect &= ~GUARDED_EXPECT }
+    return some((EditRow { x: i32_at(bytes, at), y: i32_at(bytes, at + 4), z: i32_at(bytes, at + 8), expect: expect, state: u32.wrap(i32_at(bytes, at + 16)), data: data, kind: kind, count: count }, end))
 }
 
 pub fn put_row(out: mut List<u8>, r: EditRow) {
     put_i32(mut out, r.x)
     put_i32(mut out, r.y)
     put_i32(mut out, r.z)
-    put_i32(mut out, i32.wrap(r.expect))
+    let guarded = r.kind == ROW_BLOCK and not r.data.is_empty() and r.data[0] == 0
+    put_i32(mut out, i32.wrap(if guarded { r.expect | GUARDED_EXPECT } else { r.expect }))
     put_i32(mut out, i32.wrap(r.state))
     match r.kind {
         ROW_BLOCK => put_i32(mut out, i32.wrap(r.data.len())),
@@ -539,7 +582,8 @@ pub fn count_rows(bytes: List<u8>, states: u32, biomes: u32, low: i32, high: i32
                 count += 1
                 continue
             }
-            let expect = u32.wrap(i32_at(bytes, at + 12))
+            var expect = u32.wrap(i32_at(bytes, at + 12))
+            if kind == ROW_BLOCK and expect & EDIT_NAMED == GUARDED_EXPECT { expect &= ~GUARDED_EXPECT }
             let state = u32.wrap(i32_at(bytes, at + 16))
             if kind == ROW_SLOTS and state != 0 { return none }
             let known = if kind == ROW_BIOME { biomes } else { states }
@@ -568,6 +612,21 @@ pub struct Copying {
     /// The chunk it's at, and the next block there.
     pub chunk: (i32, i32)
     pub next: (i32, i32, i32)
+}
+
+/// What a stopped preview has in `failed` where there's no such feature, and where the feature failed
+/// partway, so there are no rows. One that ran out of room has the entities it counted, from 0 up.
+pub const PREVIEW_UNKNOWN: i64 = -1
+pub const PREVIEW_FAILED: i64 = -2
+
+/// How many previews a plugin may have waiting in a world.
+pub const MAX_PREVIEWS: usize = 64
+
+/// A feature tried once at a place, without changing the world.
+pub struct Previewing {
+    pub feature: String
+    pub at: (i32, i32, i32)
+    pub seed: i64
 }
 
 pub struct EditJob {
@@ -599,6 +658,8 @@ pub struct EditJob {
     named_bytes: usize = 0
     /// The area it copies, where it copies rather than changes; `undo` is then what it copied.
     pub copying: Copying? = none
+    /// The feature it tries, where it only tries one; `undo` is then what it would change.
+    pub previewing: Previewing? = none
     pub done: i64 = 0
     pub changed: i64 = 0
     pub conflicts: i64 = 0
@@ -613,6 +674,8 @@ pub struct EditJob {
     // How many rows were forgotten, and how many of those `undo` still starts with.
     forgotten: i64 = 0
     stale: usize = 0
+    /// For how many ticks it has waited for its plugin to read on.
+    pub stuck: i32 = 0
     // The last of `undo` while blocks after it could still join it as a line.
     tail: (i32, i32, i32, u32, u32, i32)? = none
 }
@@ -713,6 +776,11 @@ impl EditJob {
         return if i < self.undo_at.len() { usize(self.undo_at[i]) } else { self.undo.len() }
     }
 
+    // Whether it has rows its plugin may read as it runs and hasn't read on past.
+    fn unread(self) -> bool {
+        return self.stream and self.stale < self.undo_at.len()
+    }
+
     // Forgets the rows before the `from`th, which its plugin has.
     fn forget(mut self, from: i64) {
         let held = i64.wrap(self.undo_at.len() - self.stale)
@@ -742,10 +810,10 @@ impl EditJob {
         if ready and from >= self.forgotten {
             var taken: usize = 0
             while next < count and taken < most {
-                let i = if self.stream or self.copying != none { usize.wrap(next - self.forgotten) + self.stale } else { usize.wrap(count - 1 - next) }
+                let i = if self.stream or self.copying != none or self.previewing != none { usize.wrap(next - self.forgotten) + self.stale } else { usize.wrap(count - 1 - next) }
                 let (start, end) = (self.row_start(i), self.row_start(i + 1))
                 if taken > 0 and EDIT_HEAD_BYTES + body.len() + end - start > room { break }
-                for b in start..end { body.push(self.undo[b]) }
+                body.extend(self.undo[start..end])
                 next += 1
                 taken += 1
             }
@@ -783,6 +851,35 @@ impl Edits {
         return if held >= MAX_EDIT_BYTES { 0 } else { MAX_EDIT_BYTES - held }
     }
 
+    // Whether no streamed edit of its plugin queued before the `i`th is still going.
+    fn oldest(self, i: usize) -> bool {
+        for (k, j) in self.jobs.enumerate() {
+            if k == i { break }
+            if j.stream and not j.ended_now() and j.plugin == self.jobs[i].plugin { return false }
+        }
+        return true
+    }
+
+    /// How many bytes the `i`th may hold before it has to wait or stop.
+    pub fn limit(self, i: usize) -> usize {
+        let room = self.room(self.jobs[i].plugin)
+        return self.jobs[i].held() + (if self.jobs[i].stream and not self.oldest(i) { room.saturating_sub(KEPT_ROOM) } else { room })
+    }
+
+    /// Whether the `i`th, with no room for `need` bytes more, waits for some rather than stop: as a
+    /// streamed one does for those before it, and while its plugin has rows left to read.
+    pub fn waits(self, i: usize, need: usize = 0) -> bool {
+        if not self.jobs[i].stream or self.jobs[i].ended_now() or self.jobs[i].held() + need < self.limit(i) { return false }
+        return not self.oldest(i) or self.jobs.any(|j| j.plugin == self.jobs[i].plugin and j.unread())
+    }
+
+    /// Counts a tick the `i`th waited for its plugin to read on, and stops it after too many.
+    pub fn held_up(mut self, i: usize, now: i64) {
+        if not self.oldest(i) { return }
+        self.jobs[i].stuck += 1
+        if self.jobs[i].stuck > EDIT_STUCK_TICKS { self.jobs[i].finish(EDIT_STOPPED, now) }
+    }
+
     /// What `plugin`'s edit `id` answers a read, and whether reading on from there forgets rows.
     pub fn page(self, plugin: String, id: i64, from: i64, most: usize, room: usize) -> (List<u8>, bool)? {
         for j in self.jobs {
@@ -818,10 +915,30 @@ impl Edits {
         self.jobs.retain(|j| not j.ended_now() or now - j.ended < EDIT_KEPT_TICKS)
     }
 
-    /// How many are still changing blocks.
+    /// How many are still changing or copying blocks. A preview doesn't.
     pub fn working(self) -> i32 {
         var n = 0
-        for j in self.jobs { if not j.ended_now() { n += 1 } }
+        for j in self.jobs { if not j.ended_now() and j.previewing == none { n += 1 } }
+        return n
+    }
+
+    /// The most blocks each changes in this tick: those of a world share a tick's, but for one that
+    /// waits.
+    pub fn share(self) -> i32 {
+        var n = 0
+        for (i, j) in self.jobs.enumerate() { if not j.ended_now() and j.previewing == none and not self.waits(i) { n += 1 } }
+        return (MAX_EDIT_RATE / n.max(1)).max(1)
+    }
+
+    /// The preview whose turn it is: the first queued that hasn't ended.
+    pub fn next_preview(self) -> usize? {
+        return self.jobs.position(|j| j.previewing != none and not j.ended_now())
+    }
+
+    /// How many previews of `plugin` haven't ended.
+    pub fn previews(self, plugin: String) -> usize {
+        var n = 0usize
+        for j in self.jobs { if j.previewing != none and j.plugin == plugin and not j.ended_now() { n += 1 } }
         return n
     }
 }
@@ -1002,6 +1119,60 @@ fn a_streamed_edit_gives_its_rows_in_order_as_it_runs() {
     edits.jobs[0].stream = false
     edits.forget("ward", 1, 25)
     assert(edits.jobs[0].held() == 9 * 28, "an ordinary edit's")
+}
+
+// An edit of `plugin` that holds `bytes` in one row it gives back.
+fn holding(id: i64, plugin: str, stream: bool, bytes: usize) -> EditJob {
+    var job = EditJob { id: id, plugin: String(plugin), flags: 2, rate: 10, rows: [], total: 9, stream: stream, phase: EDIT_RUNNING }
+    var data = List<u8>()
+    data.reserve(bytes)
+    for _ in 0..bytes { data.push(0) }
+    job.replaced(EditRow { x: i32.wrap(id) * 2, y: 1, z: 1, state: 1, data: data })
+    return job
+}
+
+@test
+fn a_streamed_edit_with_no_room_waits_to_be_read() {
+    var edits = Edits()
+    edits.jobs.push(holding(1, "ward", true, MAX_EDIT_BYTES))
+    edits.jobs.push(EditJob { id: 2, plugin: "other", flags: 2, rate: 10, rows: [], total: 9 })
+    assert(edits.waits(0) and not edits.waits(1) and edits.working() == 2 and edits.share() == MAX_EDIT_RATE, "one that waits takes no share")
+    edits.held_up(0, 5)
+    assert(edits.jobs[0].stuck == 1 and edits.jobs[0].phase == EDIT_RUNNING)
+    // Its plugin reads on.
+    edits.forget("ward", 1, 1)
+    assert(not edits.waits(0) and edits.share() == MAX_EDIT_RATE / 2, "it goes on")
+    // With nothing of its plugin left to read, there's no room to wait for.
+    edits.jobs.push(holding(3, "ward", false, MAX_EDIT_BYTES))
+    assert(edits.limit(0) == edits.jobs[0].held() and not edits.waits(0) and not edits.waits(2), "an ordinary one stops, and so does one that waits for nothing")
+    // Nobody reads, so it stops in the end, and its rows are kept.
+    edits = Edits { jobs: [holding(1, "ward", true, MAX_EDIT_BYTES)] }
+    for tick in 0..EDIT_STUCK_TICKS { edits.held_up(0, i64(tick)) }
+    assert(edits.jobs[0].phase == EDIT_RUNNING)
+    edits.held_up(0, 9000)
+    assert(edits.jobs[0].phase == EDIT_STOPPED and edits.jobs[0].undo_at.len() == 1 and not edits.waits(0))
+}
+
+@test
+fn the_oldest_streamed_edit_always_has_room() {
+    // The plugin reads only the first. Those after it can't take the room it needs to go on.
+    var edits = Edits { jobs: [holding(1, "ward", true, 100), holding(2, "ward", true, KEPT_ROOM), holding(3, "smith", true, 100)] }
+    assert(not edits.waits(0) and edits.waits(1) and not edits.waits(2), "only the second waits")
+    for tick in 0..EDIT_STUCK_TICKS * 2 { edits.held_up(1, i64(tick)) }
+    assert(edits.jobs[1].phase == EDIT_RUNNING and edits.jobs[1].stuck == 0, "it waits for the first however long that takes")
+    assert(edits.limit(0) > KEPT_ROOM - 1000 and edits.limit(0) < MAX_EDIT_BYTES - KEPT_ROOM)
+    edits.jobs[0].finish(EDIT_DONE, 9)
+    assert(not edits.waits(1), "then it's the oldest")
+    // Cancelled while it waits.
+    edits.jobs[0].phase = EDIT_RUNNING
+    assert(edits.waits(1))
+    edits.end("ward", 2, 10)
+    assert(edits.jobs[1].phase == EDIT_STOPPED and not edits.waits(1))
+    // A copy wants room for the whole of a chunk's entities, and while it can't have it by reading, goes on.
+    edits = Edits { jobs: [holding(1, "ward", true, MAX_EDIT_BYTES - CHUNK_ROOM)] }
+    assert(not edits.waits(0) and edits.waits(0, CHUNK_ROOM))
+    edits.jobs[0].stream = false
+    assert(not edits.waits(0, CHUNK_ROOM), "one that gives its rows at the end can't wait for them to be read")
 }
 
 @test
@@ -1242,4 +1413,18 @@ fn rows_are_placed_by_the_turn_before_them() {
     assert((cells.x, cells.y, cells.z) == (4, 0, 4) and cells.count == 2, "cells upside down: {cells.x} {cells.y} {cells.z}")
     let gone = quarter.row(EditRow { x: 1, y: 2, z: 3, state: 0, kind: ROW_REMOVE, data: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] })
     assert((gone.x, gone.y, gone.z) == (1, 2, 3), "one that's taken out isn't turned")
+}
+
+@test
+fn previews_take_turns_and_no_share() {
+    let what = Previewing { feature: "minecraft:oak", at: (0, 0, 0), seed: 1 }
+    var all = Edits()
+    for (id, plugin, previews) in [(1i64, "ward", true), (2, "smith", false), (3, "smith", true), (4, "ward", true)] {
+        all.jobs.push(EditJob { id: id, plugin: String(plugin), flags: 0, rate: 1, rows: [], total: 1, previewing: if previews { some(what.copy()) } else { none } })
+    }
+    assert(all.working() == 1, "{all.working()} share a tick")
+    assert(all.previews("ward") == 2 and all.previews("smith") == 1)
+    assert(all.next_preview() == some(0))
+    all.jobs[0].finish(EDIT_DONE, 5)
+    assert(all.next_preview() == some(2) and all.previews("ward") == 1, "the next isn't the one queued next")
 }

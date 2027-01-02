@@ -163,6 +163,10 @@ export const STORE_NB: StoreDict = {
 		ore_settings: 'Endrer hvordan serveren skjuler malm fra neste oppstart',
 		broadcast_filter: 'Leser og filtrerer fellesmeldinger fra programtillegg og mottakerne deres',
 		pause_hold: 'Holder serveren i gang uten spillere',
+		recovery_read: 'Leser øyeblikksbilder og resultater fra gjenoppretting',
+		recovery_history: 'Følger endringer i inventar og dødsfall blant spillere',
+		recovery_write: 'Ber om gjenoppretting med forhåndskontroll',
+		recovery_compensate: 'Gir erstatningsgjenstander eller erfaring',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

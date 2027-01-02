@@ -36,6 +36,8 @@ import plugin.abi_v1.{
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, may_have_plugins, native_ext, read_bundle, read_bundle_bytes, target}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_UDP_LISTEN, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
+import plugin.abi_v1.{CAP_RECOVERY_COMPENSATE, CAP_RECOVERY_HISTORY, CAP_RECOVERY_READ, CAP_RECOVERY_WRITE}
+import plugin.abi_v1.{FN_HAS_CAPABILITY, FN_RECOVERY_APPLY, FN_RECOVERY_WATCH}
 import plugin.abi_v1.{EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, FN_EVENT_SUBSCRIBE, FN_TRY_BREAK_AS_PLAYER, PRIORITY_NORMAL, PRIORITY_OBSERVE}
 import plugin.abi_v1.{CAP_BROADCAST_FILTER, CAP_MANAGEMENT_RPC, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_ORE_SETTINGS, CAP_PAUSE_HOLD, CAP_RESERVED_LOOT, CAP_VISIBILITY_CONTROL, CAP_WEB, CAP_WHOLE_WORLD, CAP_MODERATION, CAP_PROTECT_MINING, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, PAUSE_HOLD_RELEASE, PAUSE_HOLD_UNTIL_RELEASED, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE, FN_PLAYER_SET_SUFFIX}
 import registry.components.{ItemCodecs}
@@ -64,7 +66,8 @@ import protocol.ids.{packet_names}
 import protocol.play.{ClientboundSetPlayerTeam}
 import protocol.state.{Bound, State}
 import plugin.isolation.{Budget, Clocked, FAULTS_LOGGED, Fault, FaultKind, FaultWindow, Guard, NativeTiming, Outcome, ReportQueue, write_report}
-import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, Runtime, Settings, TerrainSlot, order}
+import plugin.loader.{Entry, Notice, Ordered, PluginHost, Problem, ReloadAsked, Runtime, Settings, TerrainSlot, order}
+import plugin.recovery_protocol.{COMPENSATE_ACCESS, HISTORY_ACCESS, READ_ACCESS, RecoveryOwner, WRITE_ACCESS}
 import plugin.datapacks.{find_packs}
 import plugin.manifest.{Manifest, Version, VersionReq, id_problem}
 import plugin.native.{CALX_PLUGIN_ABI_VERSION, NativeInput, NativeLib, OpenError, peek, read_descriptor, run_call}
@@ -90,6 +93,7 @@ import std.plugin.{Heap, Stop, memory}
 import std.process.{Command, Output, current_exe, output_all}
 import std.registration
 import std.thread.{Task, sleep}
+import std.time.{Instant}
 import std.toml
 import std.zip.{Writer}
 import test.support.plugin_compiler.{has_wasm_ld, test_calx}
@@ -242,11 +246,38 @@ fn versions() {
     check(range.matches(v("1.5.0-rc")) and not range.matches(v("1.5.0-alpha")) and not range.matches(v("1.6.0-rc")), "one bound admits pre-releases, all bounds still apply")
 }
 
+fn recovery_grants() {
+    let asks: List<String> = ["recovery_read", "recovery_history", "recovery_write", "recovery_compensate"]
+    for (name, bit) in [
+        ("recovery_read", CAP_RECOVERY_READ), ("recovery_history", CAP_RECOVERY_HISTORY),
+        ("recovery_write", CAP_RECOVERY_WRITE), ("recovery_compensate", CAP_RECOVERY_COMPENSATE),
+    ] {
+        let mask = 1u64 << u64(bit)
+        check(capability_bit(String(name)) == some(bit) and CAPS_GRANTED & mask == 0, "owner grant for {name}")
+        let grant = "grant = [\"{name}\"]\n"
+        let text = "[plugins.allow]\n{grant}[plugins.block]\n{grant}deny = [\"{name}\"]\n"
+        for strict in [false, true] {
+            let policy = Policy.parse(text.copy(), ["trusted", "block"], Budgets {}, strict)!
+            for id in ["other", "trusted", "block"] {
+                let denied = policy.decide(String(id), asks.copy())
+                check(denied.granted == 0 and denied.denied == asks and denied.auto_elevated.is_empty(),
+                    "{id} needs an explicit unrevoked grant for {name} in strict mode {strict}")
+            }
+            let allowed = policy.decide("allow", asks.copy())
+            check(allowed.granted == mask and allowed.denied.len() == 3 and allowed.auto_elevated.is_empty(),
+                "granting {name} leaves the other three permissions denied in strict mode {strict}")
+            check(policy.decide("allow", ["commands"]).granted == 1u64 << u64(CAP_COMMANDS),
+                "a grant for {name} does nothing until the plugin asks for it")
+        }
+    }
+}
+
 fn capabilities() {
+    recovery_grants()
     check(capability_bit(String("events")) == some(CAP_EVENTS) and capability_bit(String("commands")) == some(CAP_COMMANDS), "the first capability bits")
     check(capability_bit(String("files")) == some(CAP_FILES) and capability_bit(String("registries")) == some(CAP_REGISTRIES), "the middle capability bits")
     check(capability_bit(String("console")) == some(CAP_CONSOLE) and capability_bit(String("net_http")) == some(CAP_NET_HTTP), "the operator's capability bits")
-    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 37, "the session and management RPC capability bits")
+    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 41, "the session and management RPC capability bits")
     check(capability_bit(String("moderation")) == some(CAP_MODERATION), "the moderation capability bit")
     let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\", \"management_rpc\"]", ["trusted"], Budgets {}, true)!
     check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
@@ -1143,7 +1174,8 @@ fn inventory_effects() {
     check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 1, bytes_at(unnamed), u64(unnamed.len())]) == STATUS_BAD_ARGUMENT, "no item")
     check(h.dispatch(FN_INVENTORY_SET, ctx, [inv, 41, bytes_at(diamonds), u64(diamonds.len())]) == STATUS_BAD_ARGUMENT, "set past the last slot")
     let changes = collect_effects(state, true).inventory
-    check(changes == [InventoryChange { player: player, slot: 0, stack: some(stack_of("minecraft:diamond", 3)) }, InventoryChange { player: player, slot: 40, stack: none }], "queued stacks: {changes.len()}")
+    let by = changes[0].actor.copy()
+    check(by.starts_with("plugin:") and changes == [InventoryChange { player: player, slot: 0, stack: some(stack_of("minecraft:diamond", 3)), actor: by.copy() }, InventoryChange { player: player, slot: 40, stack: none, actor: by }], "queued stacks: {changes.len()}")
     h.end()
     bindings.items = some(Shared(ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
     _ = h.attach(bindings)
@@ -1722,7 +1754,11 @@ fn event_fields() {
     // saved item entity at depth 513.
     let data = "{"\{a:".repeat(508)}0{"\}".repeat(508)}"
     let deep = parse_compound(#"{id:"minecraft:stone",components:{"minecraft:custom_data":"#{data}"}}"#)!
-    let unspawnable = [parse_compound(#"{}"#)!, parse_compound(#"{id:"rig:missing"}"#)!, deep]
+    let worn = parse_compound(#"{id:"minecraft:wooden_pickaxe",count:1,components:{"minecraft:max_damage":59,"minecraft:damage":58}}"#)!
+    let unbreakable = parse_compound(#"{id:"minecraft:wooden_pickaxe",count:1,components:{"minecraft:max_damage":59,"minecraft:damage":59,"minecraft:unbreakable":{}}}"#)!
+    let broken_at_max = parse_compound(#"{id:"minecraft:wooden_pickaxe",count:1,components:{"minecraft:max_damage":59,"minecraft:damage":59}}"#)!
+    let broken_over_max = parse_compound(#"{id:"minecraft:wooden_pickaxe",count:1,components:{"minecraft:max_damage":59,"minecraft:damage":60}}"#)!
+    let unspawnable = [parse_compound(#"{}"#)!, parse_compound(#"{id:"rig:missing"}"#)!, deep, broken_at_max.copy(), broken_over_max]
     for event in [EVENT_BLOCK_BREAK, EVENT_EXPLOSION, EVENT_ENTITY_DEATH, EVENT_PLAYER_DEATH] {
         bindings.event = some(EventCall { event: event, mutable: true, writable: true, cancelled: false })
         _ = h.attach(bindings)
@@ -1747,7 +1783,7 @@ fn event_fields() {
         Tag.List([valid.copy(), wrong]).write_any(mut bad)!
         check(host.event_set_field(token, field, bad) == STATUS_BAD_ARGUMENT, "every list element must fit the schema")
         var good = List<u8>()
-        Tag.List([valid]).write_any(mut good)!
+        Tag.List(if blocks { [valid] } else { [valid, worn.copy(), unbreakable.copy()] }).write_any(mut good)!
         check(host.event_set_field(token, field, good) == STATUS_OK, "matching list")
         if not blocks {
             var before = List<u8>()
@@ -1763,6 +1799,20 @@ fn event_fields() {
         }
         _ = collect_effects(state, true)
         h.end()
+        if not blocks {
+            // An unchanged drop list that already carries a broken tool stays accepted (CAL-2788).
+            _ = h.attach(bindings)
+            let same_given = message_nbt(#"{drops:[{id:"minecraft:wooden_pickaxe",count:1,components:{"minecraft:max_damage":59,"minecraft:damage":59}}],xp:3}"#)
+            let same_token = h.begin(SCOPE_REGION, false, same_given.copy())
+            var same_drops = List<u8>()
+            Tag.List([broken_at_max.copy()]).write_any(mut same_drops)!
+            check(host.event_set_field(same_token, String("drops"), same_drops) == STATUS_OK, "event {event}: unchanged broken drop stays accepted")
+            var changed_drops = List<u8>()
+            Tag.List([broken_at_max.copy(), item.copy()]).write_any(mut changed_drops)!
+            check(host.event_set_field(same_token, String("drops"), changed_drops) == STATUS_BAD_ARGUMENT, "event {event}: changed list with broken drop is rejected")
+            _ = collect_effects(state, true)
+            h.end()
+        }
     }
 }
 
@@ -2722,6 +2772,114 @@ fn policy_fail_closed(scratch: String) {
     check(wasmy_policy and src_policy, "every plugin is refused with Problem.Policy")
     check(summary_of(ns) == some((0usize, 2usize)), "summary counts both policy refusals")
     check(drain_events(mut rx).is_empty(), "no runtime calls happen when policy fails")
+}
+
+// A reload locks its cache until the process ends, so those of these tests are outside the folder that's removed.
+fn reload_recovery_plugins(host: mut PluginHost) {
+    let ReloadAsked.Readying(_) = host.ask_reload(none, false) else panic("no recovery reload")
+    let began = unsafe { Instant.now() }
+    while host.reloading() {
+        check(unsafe { Instant.now() }.secs_since(began) < 60.0, "recovery reload timed out")
+        _ = host.finish_reloads()
+        if host.reloading() { unsafe { sleep(5000000) } }
+    }
+}
+
+// The old runtime keeps its ordinary grants on refusal. The dependent recovery operations stop.
+fn recovery_prerequisites(scratch: String) {
+    let base = (1u64 << CAP_COMMANDS) | (1u64 << CAP_ACTION_AUDIT) | (1u64 << CAP_WORLD_WRITE)
+    let all = base | HISTORY_ACCESS | COMPENSATE_ACCESS
+    let cases: List<(str, str, u64)> = [
+        ("audit", "action_audit", base | READ_ACCESS),
+        ("world", "world_write", base | HISTORY_ACCESS),
+        ("reader", "recovery_read", base),
+        ("writer", "recovery_write", base | HISTORY_ACCESS),
+        ("observer", "recovery_history", base | COMPENSATE_ACCESS),
+        ("grantor", "recovery_compensate", base | HISTORY_ACCESS | WRITE_ACCESS),
+        ("unchanged", "console", all),
+    ]
+    let caps = #"["commands", "action_audit", "world_write", "recovery_read", "recovery_history", "recovery_write", "recovery_compensate"]"#
+    for strict in [false, true] {
+        let dir = join(scratch.copy(), "recovery-prerequisites-{strict}")
+        make_dir_all(dir.copy())!
+        let policy = join(dir.copy(), "capabilities.toml")
+        var settings = Settings { dir: dir.copy(), cache: temp_dir()!, require_trusted: strict }
+        var before = String()
+        var after = String()
+        for (id, denied, _) in cases {
+            settings.trusted.push(String(id))
+            let grant = "[plugins.{id}]\ngrant = {caps}\n"
+            before.push_str(grant.copy())
+            after.push_str("{grant}deny = [\"{denied}\"]\n")
+            write(join(dir.copy(), "{id}.wasm"), [0u8, 97, 115, 109])!
+            write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.192\"\ncapabilities = {caps}\n")!
+        }
+        write_text(policy.copy(), before)!
+        let rx = Receiver<String>()
+        var host = PluginHost.start(settings, [FakeRuntime { log: rx.sender() }])
+        for (id, _, _) in cases {
+            check(host.plugins[host.find(String(id))!].granted == all, "initial recovery grants for {id}")
+        }
+        write_text(policy, after)!
+        reload_recovery_plugins(mut host)
+        for (id, denied, expected) in cases {
+            let i = host.find(String(id))!
+            let who = RecoveryOwner { index: i, epoch: 0, id: String(id) }
+            check(host.plugins[i].enabled and host.plugins[i].reload_epoch == 0, "old plugin still running for {id}")
+            check(host.plugins[i].granted == expected, "withdraw {denied} in strict mode {strict}")
+            for required in [READ_ACCESS, HISTORY_ACCESS, WRITE_ACCESS, COMPENSATE_ACCESS] {
+                let valid = host.recovery_access(who, required) != none
+                check(valid == (expected & required == required), "queued operation {required} after withdrawing {denied}")
+            }
+        }
+        host.shutdown()
+    }
+}
+
+// A failed replacement leaves the old plugin running. Owner withdrawals must still reach it.
+fn recovery_withdrawal(scratch: String) {
+    let dir = join(scratch.copy(), "recovery-grants")
+    make_dir_all(dir.copy())!
+    let policy = join(dir.copy(), "capabilities.toml")
+    let original = #"["recovery_read", "recovery_history", "recovery_write"]"#
+    write_text(policy.copy(), "[plugins.watch]\ngrant = {original}\n")!
+    write(join(dir.copy(), "watch.wasm"), [0u8, 97, 115, 109])!
+    write_text(join(dir.copy(), "watch.toml"), #"
+id = "watch"
+version = "1.0.0"
+api_version = "1.192"
+capabilities = ["commands", "recovery_read", "recovery_history", "recovery_write", "recovery_compensate"]
+"#)!
+    let rx = Receiver<String>()
+    let settings = Settings { dir: dir, cache: temp_dir()!, trusted: ["watch"] }
+    var host = PluginHost.start(settings, [FakeRuntime { log: rx.sender() }])
+    let i = host.find("watch")!
+    let keep = (1u64 << CAP_COMMANDS) | (1u64 << CAP_RECOVERY_READ)
+    let revoked = (1u64 << CAP_RECOVERY_WRITE) | (1u64 << CAP_RECOVERY_HISTORY)
+    check(host.plugins[i].granted == (keep | revoked), "only requested owner grants at startup")
+    write_text(policy, #"
+[plugins.watch]
+grant = ["recovery_read", "recovery_write", "recovery_compensate"]
+deny = ["recovery_write"]
+"#)!
+    reload_recovery_plugins(mut host)
+    check(host.plugins[i].enabled and host.plugins[i].reload_epoch == 0, "foreign runtime refused replacement")
+    check(host.plugins[i].granted == keep, "withdrawals survive refusal, new grants still need a restart")
+    host.shutdown()
+
+    // A Wasm host copied before the withdrawal shares the native table's view of current grants.
+    var h = HostBox.new("watch", keep | revoked, FEATURES_ALL)
+    let wasm = h.wasm_host()
+    let before = h.begin(SCOPE_GLOBAL, false, [])
+    check(h.dispatch(FN_HAS_CAPABILITY, before, [u64(CAP_RECOVERY_WRITE)]) == 1, "writer before withdrawal")
+    h.end()
+    h.revoke_recovery(revoked | (1u64 << CAP_COMMANDS))
+    let after = h.begin(SCOPE_GLOBAL, false, [])
+    check(wasm.invocation(after)!.granted == keep, "Wasm imports see the withdrawn grants")
+    check(h.dispatch(FN_HAS_CAPABILITY, after, [u64(CAP_RECOVERY_WRITE)]) == 0, "capability lookup after withdrawal")
+    check(h.dispatch(FN_RECOVERY_WATCH, after, [1]) == STATUS_MISSING_CAPABILITY, "history permission removed")
+    check(h.dispatch(FN_RECOVERY_APPLY, after, [0, 0, 0]) == STATUS_MISSING_CAPABILITY, "write permission denied")
+    h.end()
 }
 
 fn pause_owners(scratch: String) {
@@ -4679,6 +4837,8 @@ pub fn main() {
     cache_cleanup(scratch.copy())
     source_hashes(scratch.copy())
     policy_fail_closed(scratch.copy())
+    recovery_prerequisites(scratch.copy())
+    recovery_withdrawal(scratch.copy())
     pause_owners(scratch.copy())
     loot_reservations(scratch.copy())
     summary_refusals(scratch.copy())

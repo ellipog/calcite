@@ -157,6 +157,7 @@ Ein Spieler respawnt.
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `world` | [`handle:world`](README.md#handles) | ja | Die Welt, in der der Spieler respawnt. |
 | `at` | `vec3` | ja | Die Respawn-Position des Spielers. |
+| `reason` | `str` | nein | Ursprünglicher Grund (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 
@@ -2174,13 +2175,78 @@ Eine Kreatur verwandelt sich gleich in eine andere Art. Von der neuen gibt es no
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nein | Der Grund. Spätere Versionen können weitere ergänzen. |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der eine Mooshroom schert. Fehlt in allen anderen Fällen. Optional. |
 
+## block_form
+
+Ein Block entsteht gleich von selbst: Bruchstein, Obsidian, Basalt oder Stein, wo Lava auf etwas trifft, brüchiges Eis oder Eis aus Wasser, eine Schneeschicht oder Beton aus seinem Trockenbeton. Das Ereignis tritt ein, bevor sich der Block ändert, und nicht bei einer Änderung, die ein geschützter Bereich verweigert. Bei einem Abbruch bleibt der Block, wie er ist, und der Server kann bei der nächsten Aktualisierung des Blocks erneut fragen. Was ein Spieler, ein Mob, ein Befehl oder ein Plugin platziert, löst es nicht aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block. |
+| `state` | `u32` | nein | Die Laufzeit-ID seines jetzigen Blockzustands. |
+| `result` | `u32` | ja | Die Laufzeit-ID des Blockzustands, den er bekommt. Möglich ist jeder Block außer einer Flüssigkeit und, wenn `state` ein Trockenbeton ist, einem Trockenbeton. |
+
+## player_initial_spawn
+
+Vor dem Laden der Chunks für den Beitritt. Welt und Position zusammen auf ein sicheres Ziel setzen. Der Server prüft den Boden nicht. Abbrechen trennt die Verbindung. Nicht bei einem laufenden Neustart oder Respawn.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler ist noch offline. Nur für Berechtigungsprüfungen. |
+| `uuid` | `str` | nein | UUID in Kleinbuchstaben mit Bindestrichen. |
+| `name` | `str` | nein | Profilname. |
+| `first_join` | `bool` | nein | Weder Spielerdaten noch ein früherer Besuch sind bekannt. |
+| `world` | [`handle:world`](README.md#handles) | ja | Geladene Zielwelt. |
+| `at` | `vec3` | ja | Zielposition. |
+| `reason` | `text` | ja | Nachricht beim Abbruch. |
+
+## player_admission
+
+Direkt nach der Konfiguration, vor dem Beitritt. Das Ziel steht fest. Abbrechen verweigert den Beitritt.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler ist noch offline. Nur für Berechtigungsprüfungen. |
+| `uuid` | `str` | nein | UUID in Kleinbuchstaben mit Bindestrichen. |
+| `name` | `str` | nein | Profilname. |
+| `first_join` | `bool` | nein | Weder Spielerdaten noch ein früherer Besuch sind bekannt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Geladene Zielwelt. |
+| `at` | `vec3` | nein | Zielposition. |
+| `reason` | `text` | ja | Nachricht beim Abbruch. |
+
+## player_advancement_criterion
+
+Vor dem Gewähren eines neuen Kriteriums außerhalb eines Live-Aufrufs. Abbrechen lässt den Fortschritt unverändert.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Spieler. |
+| `advancement` | `str` | nein | ID des Fortschritts. |
+| `criterion` | `str` | nein | Name des Kriteriums. |
+
 ## entity_leash
 
 Ein Spieler bindet eine Entität gleich an einen neuen Halter: mit einer Leine, die er auf eine Kreatur oder ein Boot anwendet, indem er das, was er führt, an einen Zaun oder eine andere Entität bindet, oder indem er es von einem Zaun zurücknimmt. Das Ereignis wird für jede Entität einmal ausgelöst, bevor eine Leine verbraucht wird, ein Knoten erscheint oder die bisherige Leine abgeht. Nach einem Abbruch bleibt diese Entität, wie sie war, und die Benutzung endet dort, wenn keine zum Anbinden übrig ist. Kein Feld lässt sich ändern. Es wird gar nichts angebunden, wenn ein Handler eine der Entitäten oder den Halter entfernt oder versetzt, deren Ausrüstung ändert oder den gehaltenen Gegenstand, den gewählten Platz der Schnellzugriffsleiste, das Menü, die Welt, den Spielmodus oder die Position des Spielers ändert. Das Ereignis wird nicht ausgelöst für die Lamas eines fahrenden Händlers, für eine Kreatur, die sich verwandelt und ihre Leine behält, für eine Leine, die mit ihrem Chunk geladen wird, sowie bei Befehlen und dem, was Plugins tun.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 136 | 1.185 | region | ja | `core` |
+| 140 | 1.193 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2195,7 +2261,7 @@ Eine Entität kommt gleich von der Leine und ist dann frei. Das Ereignis wird f�
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 137 | 1.185 | region | ja | `core` |
+| 141 | 1.193 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -2211,7 +2277,7 @@ Eine Kreatur trägt gleich einen neuen Gegenstand oder nimmt ihn in die Hand: ei
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 138 | 1.185 | region | ja | `core` |
+| 142 | 1.193 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |

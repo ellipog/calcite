@@ -1,6 +1,7 @@
 /// Typed calls for plugins that log, protect or edit whole areas: `watch_changes` and
 /// `read_changes` over `world_changes_*`, `set_guards` over `world_guards_set`, and `Edit` and
-/// `copy_area` over `world_edit*` and `world_copy`.
+/// `copy_area` over `world_edit*` and `world_copy`, and `preview_feature` over
+/// `world_feature_preview`.
 module world_tools
 
 import abi
@@ -41,6 +42,8 @@ pub const CAUSE_MELT: i32 = 25
 pub const CAUSE_SOIL: i32 = 26
 pub const CAUSE_WEATHERING: i32 = 27
 pub const CAUSE_REDSTONE: i32 = 28
+/// A guard denying this cause in any interior cell stops fire lighting the
+/// whole Nether portal. The fire is the source for an outside rule.
 pub const CAUSE_PORTAL: i32 = 29
 /// A dropped item lay too long. No block changes for it, and no guard may name it.
 pub const CAUSE_DESPAWN: i32 = 30
@@ -270,10 +273,9 @@ pub fn unwatch_changes<C: TickCtx>(c: C, world: World) ! AbiError {
 
 fn slice(bytes: List<u8>, at: mut usize, size: i32) -> List<u8> ! AbiError {
     if size < 0 or usize.wrap(size) > bytes.len() - at { fail AbiError { code: STATUS_BAD_LAYOUT } }
-    var out = List<u8>()
-    out.reserve(usize.wrap(size))
-    for i in at..at + usize.wrap(size) { out.push(bytes[i]) }
-    at += usize.wrap(size)
+    let end = at + usize.wrap(size)
+    let out = bytes[at..end].copy()
+    at = end
     return out
 }
 
@@ -583,6 +585,10 @@ pub const EDIT_RUNNING: i32 = 1
 pub const EDIT_DONE: i32 = 2
 pub const EDIT_STOPPED: i32 = 3
 
+/// What a stopped preview has in `failed` where there's no such feature, and where it failed partway.
+pub const PREVIEW_UNKNOWN: i64 = -1
+pub const PREVIEW_FAILED: i64 = -2
+
 /// What a row is of, `EditRow.kind`.
 pub const ROW_BLOCK: i32 = 0
 pub const ROW_LINE: i32 = -1
@@ -596,6 +602,8 @@ const ROW_TURN: i32 = -5
 const ROW_BOX: i32 = -6
 const ROW_SET: i32 = -7
 const ROW_MIX: i32 = -8
+const UNDO_GUARD_BYTES: usize = 36
+const GUARDED_EXPECT: u32 = 0x40000000
 // Added to the number of a set or a mix, it stands for it in a row.
 const NAMED: u32 = 0xC0000000
 const NO_UNDO: u32 = 0x80000000
@@ -866,14 +874,20 @@ impl Edit {
     pub fn row(mut self, r: EditRow) {
         self.open = none
         let header = if r.kind == ROW_BLOCK or r.kind == ROW_REMOVE_ENTITY { 24usize } else { 28usize }
-        self.make_room(header + r.data.len())
+        let guarded = r.kind == ROW_BLOCK and r.entity_guard != none
+        let bytes = r.data.len() + (if guarded { UNDO_GUARD_BYTES } else { 0usize })
+        self.make_room(header + bytes)
         self.has_rows = true
         for v in [r.pos.x, r.pos.y, r.pos.z] { put_i32_le(mut self.rows, v) }
-        put_u32_le(mut self.rows, r.expect)
+        put_u32_le(mut self.rows, if guarded { r.expect | GUARDED_EXPECT } else { r.expect })
         put_u32_le(mut self.rows, r.state)
-        put_i32_le(mut self.rows, if r.kind == ROW_BLOCK { i32.wrap(r.data.len()) } else { r.kind })
+        put_i32_le(mut self.rows, if r.kind == ROW_BLOCK { i32.wrap(bytes) } else { r.kind })
         if r.kind == ROW_LINE or r.kind == ROW_BIOME { put_i32_le(mut self.rows, r.count) }
         if r.kind == ROW_ADD_ENTITY or r.kind == ROW_BOX or r.kind == ROW_SLOTS { put_i32_le(mut self.rows, i32.wrap(r.data.len())) }
+        if guarded {
+            self.rows.extend([0u8, 67u8, 71u8, 1u8])
+            if let digest = r.entity_guard { for i in 0usize..32usize { self.rows.push(digest[i]) } }
+        }
         self.rows.extend(r.data)
         self.count += i64(r.count)
     }
@@ -950,6 +964,9 @@ pub struct EditRow {
     /// A block entity's or an entity's NBT, a removed entity's UUID, or a container's slots as
     /// `world_edit` takes them. Use `slots` to read individual slot changes.
     pub data: List<u8> = []
+    /// Opaque expectation for the block entity left by the edit. Keep it with the row.
+    /// Without it, an ordinary block row compares only the state.
+    pub entity_guard: [u8; 32]? = none
 }
 
 /// One change in a container row, in the form `Edit.set_slot` takes. The row's own `expect`
@@ -965,6 +982,13 @@ pub struct SlotEdit {
 }
 
 impl EditRow {
+    /// Whether applying this undo row also checks the block entity's data. A changed
+    /// container can conflict even if its block state is unchanged. `data` remains the
+    /// NBT to put back, including an empty list when the old block had none.
+    pub fn guards_block_entity(self) -> bool {
+        return self.kind == ROW_BLOCK and self.entity_guard != none
+    }
+
     /// Keeps `count` blocks of a block or line, starting at the zero-based `offset` east of its
     /// first block, before any turn. Keeps `expect` and the block entity's data. Giving a different
     /// `state` replaces the state and leaves out the old data, also for the same block turned
@@ -982,6 +1006,7 @@ impl EditRow {
             pos: pos, state: next, expect: self.expect,
             kind: if count == 1 { ROW_BLOCK } else { ROW_LINE }, count: count,
             data: if next == self.state { self.data.copy() } else { [] },
+            entity_guard: self.entity_guard,
         }
     }
 
@@ -1045,6 +1070,14 @@ pub fn rows_in(bytes: List<u8>) -> List<EditRow> ! AbiError {
                 }
             }
         }
+        if size >= 0 and try undo_guarded(bytes, at, size, r.expect) {
+            var digest: [u8; 32] = [0u8; 32]
+            for i in 0usize..32usize { digest[i] = bytes[at + 4 + i] }
+            r.entity_guard = some(digest)
+            r.expect &= ~GUARDED_EXPECT
+            at += UNDO_GUARD_BYTES
+            length -= i32.wrap(UNDO_GUARD_BYTES)
+        }
         r.data = try slice(bytes, mut at, length)
         if size == ROW_SLOTS {
             let (count, _) = try slots_in(r, false)
@@ -1053,6 +1086,19 @@ pub fn rows_in(bytes: List<u8>) -> List<EditRow> ! AbiError {
         out.push(r)
     }
     return out
+}
+
+// A block entity's NBT starts with a compound. A zero at its place is the
+// guard prefix, never an empty tag to discard when a row is truncated.
+fn undo_guarded(bytes: List<u8>, at: usize, size: i32, expect: u32) -> bool ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    if usize.wrap(size) > bytes.len() - at { fail bad }
+    let guarded = expect & NAMED == GUARDED_EXPECT
+    if guarded != (size > 0 and bytes[at] == 0) { fail bad }
+    if not guarded { return false }
+    if usize.wrap(size) < UNDO_GUARD_BYTES or bytes[at + 1] != 67 or bytes[at + 2] != 71 or bytes[at + 3] != 1 { fail bad }
+    if usize.wrap(size) > UNDO_GUARD_BYTES and bytes[at + UNDO_GUARD_BYTES] != 10 { fail bad }
+    return true
 }
 
 // Check the same layout when counting rows as when reading the slots. A plugin passing
@@ -1142,7 +1188,7 @@ pub fn last_first(rows: List<u8>) -> List<u8> ! AbiError {
     out.reserve(rows.len())
     var end = rows.len()
     while let start = starts.pop() {
-        for i in start..end { out.push(rows[i]) }
+        out.extend(rows[start..end])
         end = start
     }
     return out
@@ -1188,7 +1234,39 @@ fn row_end(rows: List<u8>, at: usize) -> usize ! AbiError {
         }
     }
     if length > i64.wrap(rows.len() - at - 24) { fail bad }
+    if size >= 0 { _ = try undo_guarded(rows, at + 24, size, u32_le(rows, at + 12)) }
     return at + 24 + usize.wrap(length)
+}
+
+@test
+fn a_guarded_undo_keeps_data_and_expectation_separate() {
+    let pos = BlockPos { x: 5, y: 3, z: 2 }
+    var digest: [u8; 32] = [0u8; 32]
+    digest[0] = 17
+    digest[31] = 99
+    var edit = Edit.new()
+    edit.row(EditRow { pos: pos, state: 2, expect: 4, entity_guard: some(digest), data: [10, 0] })
+    edit.set(pos, 4)
+    assert(u32_le(edit.rows, 12) == (4u32 | GUARDED_EXPECT))
+    let reversed = last_first(edit.rows)!
+    let rows = rows_in(reversed)!
+    assert(rows.len() == 2 and not rows[0].guards_block_entity())
+    assert(rows[1].guards_block_entity() and rows[1].entity_guard == some(digest))
+    assert(rows[1].expect == 4)
+    assert(rows[1].data == [10u8, 0u8])
+    var copy = Edit.new()
+    copy.row(rows[1].block_span(0)!)
+    copy.row(rows[0])
+    assert(copy.rows == edit.rows)
+    let changed = rows[1].block_span(0, state: some(7u32))!
+    assert(changed.guards_block_entity() and changed.data.is_empty())
+    var malformed = edit.rows.copy()
+    malformed[27] = 2
+    if let ok(_) = rows_in(malformed) { panic("accepted a bad undo guard") }
+    if let ok(_) = last_first(malformed) { panic("reversed a bad undo guard") }
+    malformed = edit.rows.copy()
+    malformed[15] = 0
+    if let ok(_) = rows_in(malformed) { panic("accepted a guard without its expectation flag") }
 }
 
 /// Queues rows as `read_edit` gave them, at most 1 MiB. With `stream`, what undoes them can be read
@@ -1209,6 +1287,40 @@ pub fn world_like(ctx: GlobalCtx, name: String, like: String) -> World ! AbiErro
     return try ctx.world_create(name.copy(), to_bytes(Tag.Compound(settings)))
 }
 
+/// A world template the server's owner keeps, a backup perhaps: its name for `source` and when files
+/// were last added to its `region` folder or removed from it, in Unix milliseconds.
+pub struct WorldTemplate {
+    pub name: String
+    pub modified: i64
+}
+
+/// The world templates in the owner's `world-templates` folder, the newest first. It reads the disk,
+/// so don't call it every tick. Fails with `unsupported` where the owner set no folder. From API
+/// 1.186 on.
+pub fn world_templates(ctx: GlobalCtx) -> List<WorldTemplate> ! AbiError {
+    var out = List<WorldTemplate>()
+    for line in (try ctx.world_template_list()).split("\n") {
+        // A later server may say more after the date.
+        let parts = line.split(" ")
+        if parts.len() < 2 { continue }
+        out.push(WorldTemplate { name: parts[0].copy(), modified: i64.parse(parts[1]) ?? 0 })
+    }
+    return out
+}
+
+/// Opens a copy of the owner's template `template` as the world `name`, in the plugin's namespace, with
+/// the generation of the loaded world `like`. Only the region files that hold a block from `min` to
+/// `max` are copied, so read just that box of it, with `copy_area`. What the template doesn't have there
+/// is generated. Wait for `world_open_state`, and remove it with `world_delete` when done: a world
+/// `name` that already exists is opened as it is. From API 1.186 on.
+pub fn open_template_area(ctx: GlobalCtx, name: String, like: String, template: String, min: BlockPos, max: BlockPos) -> World ! AbiError {
+    var settings = LinkedMap<String, Tag>()
+    settings.insert(String("like"), Tag.String(like.copy()))
+    settings.insert(String("source"), Tag.String(template.copy()))
+    settings.insert(String("source_area"), Tag.IntArray([min.x, min.z, max.x, max.z]))
+    return try ctx.world_create(name.copy(), to_bytes(Tag.Compound(settings)))
+}
+
 /// Copies the box from `min` to `max`, both in it, over as many ticks as it takes, and gives the
 /// copy's number for `read_edit`, whose `undo` is then its rows. Paste them with `paste`. With
 /// `stream` they can be read and let go of while it copies, so they needn't all fit in 64 MiB.
@@ -1217,6 +1329,19 @@ pub fn copy_area<C: TickCtx>(c: C, world: World, min: BlockPos, max: BlockPos, b
     var number = 0i64
     let box = BlockBox { min_x: min.x, min_y: min.y, min_z: min.z, max_x: max.x, max_y: max.y, max_z: max.z }
     _ = try checked(abi.world_copy(c.tick_token(), world.raw, box.encode(), (if biomes { 1u32 } else { 0u32 }) | (if entities { 2u32 } else { 0u32 }) | (if stream { 4u32 } else { 0u32 }), rate, mut number))
+    return number
+}
+
+/// Tries the feature `feature`, such as `minecraft:oak`, at `pos` without changing the world, and
+/// gives the preview's number for `read_edit`, whose `undo` is then the blocks it would set. Queue
+/// them with `queue_rows` or `paste` to place them. The same `seed` gives the same blocks while the
+/// world there stays as it is. `failed` counts the entities it would add, which the rows leave out. A
+/// preview that ended stopped has `PREVIEW_UNKNOWN` there for a feature there isn't, `PREVIEW_FAILED`
+/// for one that failed partway, and otherwise ran out of room. At most 64 wait in a world. From API
+/// 1.186 on.
+pub fn preview_feature<C: TickCtx>(c: C, world: World, feature: String, pos: BlockPos, seed: i64) -> i64 ! AbiError {
+    var number = 0i64
+    _ = try checked(abi.world_feature_preview(c.tick_token(), world.raw, feature, pos.encode(), seed, mut number))
     return number
 }
 

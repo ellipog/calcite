@@ -98,7 +98,7 @@ export const CLIENT_SV: ClientDict = {
 		scenarioError: 'Det gick inte att läsa in det här scenariot.', scenarioSource: 'Källkod på GitHub',
 		plan: 'Tid för förgenerering', radius: 'Kvadratens radie, i block', estimate: 'Uppskattningarna bygger på de benchmarksiffror du har valt. Diskhastighet, terräng och inloggade spelare kan ändra resultatet.',
 		search: 'Sök efter redstone, proxyer, locate …', tests: 'Testscenarier', differences: 'Skillnader', empty: 'Inga träffar. Det betyder inte att funktionen saknas.',
-		coverage: 'Ett testscenario visar vad vi kontrollerar, inte om testet gick igenom.', more: 'Visa mer', reset: 'Återställ',
+		coverage: 'Varje scenario kör samma indata mot vanilla och Calcite i testriggen och jämför paket och sparat tillstånd.', more: 'Visa mer', reset: 'Återställ',
 		run: 'Kör',
 		findDocs: 'Sök i dokumentationen', noDocs: 'Hittade inga sidor eller avsnitt som matchar.',
 		options: 'Inställningar', review: 'Granska', appearance: 'Servermeddelande och ikon',

@@ -1,0 +1,111 @@
+/// A pack can put `place_block` on any block item. Check the state a pulse leaves
+/// in front and the stack in the dispenser, including when placement fails.
+module test.dispenser_placement
+
+import std.crypto.{RsaKey}
+import test.support.hostile.{answer, load_vanilla_data, one_player, stopped, use_on}
+import world.pos.{BlockPos}
+
+pub fn main() {
+    let (made, _) = one_player(load_vanilla_data(), RsaKey.generate(1024), String("dispenser-placement"), String("Builder"), true)
+    var rig = made
+    rig.console("gamerule random_tick_speed 0")
+    // A player in the target space doesn't block a torch's empty collision shape.
+    rig.console("tp @a -1.5 -60 4.5")
+    rig.tick()
+    rig.accept_pending(0)
+    rig.clients[0].listening = true
+
+    // Scaffolding extends over a gap and can share a block with a mob.
+    rig.console("setblock -5 -61 5 air")
+    rig.console(#"summon cow -10.5 -60 4.5 {NoAI:1b}"#)
+    rig.console("gamerule send_command_feedback false")
+    // The repeater only faces its input after the stack's state is applied.
+    rig.console("setblock -17 -60 5 redstone_block")
+
+    // The face clicked is up over a support, south over air. The dispenser
+    // still looks south for stairs, and down for the observer.
+    let cases = [
+        (-23, "lectern", "stone", "air", "lectern[has_book=false]", 1),
+        (-20, "jukebox", "stone", "air", "jukebox[has_record=true]", 1),
+        (-17, "repeater", "stone", "air", "repeater[powered=true]", 1),
+        (-14, "chain_command_block", "stone", "air", "chain_command_block", 1),
+        (-11, "scaffolding", "stone", "air", "scaffolding[distance=0]", 1),
+        (-8, "scaffolding", "air", "air", "air", 2),
+        (-5, "scaffolding", "stone", "scaffolding[distance=0]", "scaffolding[distance=0]", 1),
+        (-2, "torch", "stone", "air", "torch", 1),
+        (1, "oak_slab", "stone", "oak_slab[type=bottom,waterlogged=true]", "oak_slab[type=double,waterlogged=false]", 1),
+        (4, "candle", "stone", "candle[candles=2,lit=true]", "candle[candles=3,lit=true]", 1),
+        (7, "candle", "stone", "candle[candles=4]", "candle[candles=4]", 2),
+        (10, "oak_stairs", "stone", "water", "oak_stairs[facing=south,waterlogged=true]", 1),
+        (13, "oak_sapling", "stone", "air", "air", 2),
+        (16, "torch", "air", "air", "wall_torch[facing=south]", 1),
+        (19, "observer", "stone", "air", "observer[facing=down]", 1),
+        (22, "oak_stairs", "stone", "water", "oak_stairs[facing=east,waterlogged=true]", 1),
+        (25, "wheat_seeds", "farmland", "air", "wheat[age=0]", 1),
+        (28, "oak_door", "stone", "air", "oak_door[facing=south,half=lower]", 1),
+        (31, "oak_log", "air", "air", "oak_log[axis=z]", 1),
+    ]
+    for (x, item, support, target, _, _) in cases {
+        rig.console("setblock {x} -60 3 dispenser[facing=south]")
+        let patch = match x {
+            -23 => #",block_entity_data={id:"minecraft:lectern",Book:{id:"minecraft:book",count:1}}"#,
+            -20 => #",block_entity_data={id:"minecraft:jukebox",RecordItem:{id:"minecraft:music_disc_13",count:1}}"#,
+            -17 => #",block_state={facing:"south"}"#,
+            22 => #",block_state={facing:"east"}"#,
+            _ => "",
+        }
+        rig.console("item replace block {x} -60 3 container.0 with {item}[dispense_behavior=[\{type:\"minecraft:place_block\"\}]{patch}] 2")
+        rig.console("setblock {x} -61 4 {support}")
+        if target != "air" {
+            rig.console("setblock {x} -60 4 {target}")
+        }
+        rig.console("setblock {x} -59 3 redstone_block")
+    }
+    rig.tick_n(8)
+
+    var errors = List<String>()
+    for (x, item, _, _, expected, count) in cases {
+        let result = answer(mut rig, "execute if block {x} -60 4 {expected}")
+        let left = answer(mut rig, "data get block {x} -60 3 Items[0].count")
+        if not result.contains("passed") or not left.ends_with(" {count}") {
+            errors.push("{item} at {x}, expected {expected} and {count} left: {result}, {left}")
+        }
+    }
+    let upper = answer(mut rig, "execute if block 28 -59 4 oak_door[half=upper]")
+    if not upper.contains("passed") {
+        errors.push("missing door top: {upper}")
+    }
+    let extension = answer(mut rig, "execute if block -5 -60 5 scaffolding[distance=1]")
+    if not extension.contains("passed") {
+        errors.push("missing scaffolding extension: {extension}")
+    }
+    // Sound packets use eighths of a block. The placement is at z=5, past
+    // the scaffold the dispenser clicked at z=4.
+    var heard = false
+    for sound in rig.clients[0].sounds {
+        if sound.x == -5 * 8 + 4 and sound.y == -60 * 8 + 4 and sound.z == 5 * 8 + 4 {
+            heard = true
+        }
+    }
+    if not heard { errors.push("no place sound at the scaffolding extension") }
+    let chain = answer(mut rig, #"execute if block -14 -60 4 chain_command_block{auto:1b,TrackOutput:0b}"#)
+    if not chain.contains("passed") {
+        errors.push("chain command block not initialized: {chain}")
+    }
+    // The same item still requires permission in a player's hand.
+    let floor = BlockPos { x: -2, y: -61, z: 6 }
+    rig.console("item replace entity Builder weapon.mainhand with chain_command_block")
+    rig.send(0, use_on(floor, 1))
+    rig.tick()
+    let denied = answer(mut rig, "execute if block -2 -60 6 air if items entity Builder weapon.mainhand chain_command_block")
+    if not denied.contains("passed") { errors.push("survival command block: {denied}") }
+    rig.console("item replace entity Builder weapon.mainhand with oak_door")
+    rig.send(0, use_on(floor, 2))
+    rig.tick()
+    let door = answer(mut rig, "execute if block -2 -59 6 oak_door[half=upper]")
+    if not door.contains("passed") { errors.push("player door top: {door}") }
+    stopped(mut rig)
+    assert(errors.is_empty(), errors.join("\n"))
+    println("ok")
+}

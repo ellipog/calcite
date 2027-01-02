@@ -52,6 +52,7 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 | `world_open_state(world)` | `WORLD_OPEN_STATE_PENDING`, `WORLD_OPEN_STATE_READY` eller `WORLD_OPEN_STATE_FAILED`, som det var vid den senaste tickgränsen. Orsaken till ett misslyckande står i serverloggen. En värld som inte är klar går inte att hitta via namn. | `stale_handle` för ett handtag som inte är ett av de här eller en värld som är borta. |
 | `world_unload(world, save)` | Sparar och laddar ur en värld som pluginen har skapat. `save` måste vara true. Det misslyckas med `pending` tills det är klart: anropa det igen i senare tickar. | `conflict` medan en spelare är i världen eller den fortfarande läser in eller sparar chunkar. Ingen flyttas, så teleportera ut dem och anropa det igen. `bad_argument` när `save` är false. `denied` för en annan plugins värld. `io_error` när den inte kunde sparas. |
 | `world_snapshot(world)` | Sparar och laddar ur världen, och behåller sedan en kopia av den i stället för den förra. | Som `world_unload`, och se nedan. |
+| `world_regenerate(world)` | Ersätter ögonblicksbilden innan den tomma världen skapas på nytt med samma inställningar. Kontrollera som vid `world_snapshot`. | Som för `world_snapshot`. En extra räddningsjournal ger `conflict`. Om återställningen misslyckas efter att den nya ögonblicksbilden har sparats finns den kvar. |
 | `world_rollback(world)` | Laddar ur världen och lägger tillbaka ögonblicksbilden. | Samma. |
 | `world_delete(world)` | Laddar ur världen och tar bort den och dess ögonblicksbild. Mallen finns kvar. | Samma. |
 
@@ -60,12 +61,18 @@ Varje anrop ställer bara arbetet i kö, och det görs utanför ticken. Behåll 
 | Nyckel | Håller |
 | --- | --- |
 | `dimension_type` | En dimensionstyps id, som `minecraft:overworld` eller [pluginets egen](registries.md#biomes-and-dimension-types). |
-| `generator` | Ett id för brusinställningar, som `minecraft:overworld`. |
+| `generator` | Ett id för brusinställningar (som `minecraft:overworld`) eller `minecraft:flat`. |
 | `seed` | En long. |
 | `like` | Från API 1.11, i stället för de tre ovan. Namnet på en laddad värld. Den nya genereras som den, utan att pluginen får veta fröet. |
+| `flat` | Krävs för `minecraft:flat`, till exempel `{biome:"minecraft:desert",layers:[{block:"minecraft:sandstone",height:4}]}` |
+| `biome` | Valfri fast biom för brusgenerering, som `minecraft:desert`. |
+| `structures` | Valfritt. `0b` stänger av strukturer och `1b` aktiverar dem. |
 | `storage` | Valfri. `anvil`, som är standard, eller namnet på en plugins [lagringsanspråk](../../../../../docs/plugins/STORAGE.md) (på engelska). |
 | `source` | Valfri, bara med `anvil`. Namnet på en mall att kopiera när världen inte finns ännu. |
+| `snapshot` | Kräver API 1.188. Äldre värdar ignorerar fältet. Kopierar en ögonblicksbild till en ny Anvil-värld i samma namnrymd med samma inställningar och utan låsta leverantörer. `snapshot:"vault:arena"` |
 | `seamless` | Valfri. Byten 1 låter spelare gå in och ut utan laddningsskärm när båda världarna har samma dimensionstyp: klienten får inte veta att det är en annan värld, utan får bara andra chunkar och entiteter. Den sparas inte med världen, så ange den varje gång. En server som inte känner till den än bortser från den, och spelarna får laddningsskärmen. |
+
+Utelämna `flat`, `biome` och `structures` med `like`. Använd annars samma värden varje gång du öppnar världen.
 
 En värld som redan är sparad öppnas bara med den `dimension_type`, `generator`, `seed` och `storage` som den skapades med. Spelare och terräng i en skapad värld fungerar som i vilken annan som helst, och efter en omstart är den borta från listan tills pluginen skapar den igen, med sina sparade chunkar.
 
@@ -129,6 +136,8 @@ Den begär `commands`, `dynamic_worlds`, `persistence` och `world_write`.
 
 För att klona en mall, sätt `world-templates` i `calcite.properties` till en katalog (absolut eller relativ till serverns universum). Lägg en offline Anvil-värld i en namngiven underkatalog och skicka det namnet som den valfria NBT-strängen `source` till `world_create`. Namn använder gemena ASCII-bokstäver, siffror, `_` och `-`. Calcite förbereder `region`, `entities`, `poi` och `data` utanför ticken, och publicerar sedan världen vid en tickbarriär. Befintliga mål öppnas igen, skrivs inte över. Mallens `level.dat` och spelarfiler kopieras inte; skapandeinställningarna avgör fortfarande dimensionen och generatorn.
 
+För att återställa från en säkerhetskopia kan ägaren ha daterade kopior av en dimensions mapp där, till exempel `daily-2026-12-30`. Från API 1.186 ger `world_template_list` deras namn och tidpunkter, och `source_area` i inställningarna kopierar bara regionfilerna runt det område som önskas, så en stor säkerhetskopia öppnas snabbt. Öppna kopian med `like` och `source`, läs området med `copy_area`, klistra in det i den riktiga världen som en redigering som kan ångras och ta bort kopian med `world_delete`. En chunk som säkerhetskopian saknar genereras, så kontrollera att området var utforskat då. Kopiera först in under ett annat namn och byt namn på mappen när den är komplett, för en mapp som fortfarande kopieras listas också. Tidpunkten är när filer senast lades till i eller togs bort från mappen `region`, så en säkerhetskopia som uppdateras på plats behåller den gamla. Finns världen redan ignoreras `source` och `source_area`, så ta bort en gammal kopia först eller öppna den nya under ett annat namn.
+
 ### Ögonblicksbilder, återställning och borttagning {#snapshots-rollback-and-deletion}
 
 `world_snapshot`, `world_rollback` och `world_delete` misslyckas med `unsupported` för en värld i en plugins lagring. Världen måste vara en som servern har skapat, ny eller från en mall: en mapp som fanns där innan misslyckas med `conflict`. Detsamma gäller en bebodd eller upptagen värld, eller en där en annan av de här åtgärderna eller en urladdning väntar.
@@ -176,7 +185,7 @@ De här läser vilken inläst värld som helst, från en region eller den global
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `world_state(world)` | En `WorldState`: klockans `time`, dagen den är på (`day`), dagens längd (`day_length`), månfasen (`moon_phase`), svårighetsgraden (`difficulty`) och `WORLD_FLAG_`-bitar för regn, åska, PvP, mobbar som dyker upp och mer. | `stale_handle` för en värld som inte är inläst, `pending` för en som fortfarande öppnas och `io_error` för en som inte kunde öppnas. `bad_handle` för ett handtag som inte är en världs. `wrong_phase` medan pluginen laddas. |
-| `world_game_rule(world, rule)` | Regelns värde så som `/gamerule` visar det: `true`, `false` eller ett tal. `pvp` och `spawn_mobs` är världens egna där en plugin har satt dem. | Detsamma, och `not_found` för en regel som servern inte har. |
+| `world_game_rule(world, rule)` | Regelns värde så som `/gamerule` visar det: `true`, `false` eller ett tal. För `pvp`, `spawn_mobs` och `natural_health_regeneration` får du världens eget värde om en plugin har angett det. | Detsamma, och `not_found` för en regel som servern inte har. |
 
 Båda visar redan det som samma anrop har ändrat med anropen nedan, utom månen, som följer en ny tid först när den har tillämpats. `WORLD_FLAG_TIME_RUNNING` förblir satt under `/tick freeze`. `calcite.worlds` svarar på de vanliga frågorna utifrån dem:
 
@@ -197,6 +206,8 @@ Anropen som ändrar dem körs i den globala instansen på vilken inläst värld 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | Om spelare kan skada varandra där. | `stale_handle`. |
+| `world_set_game_rule(world, "natural_health_regeneration", value)` | Ändra naturlig läkning. Tomt värde återställer arv. | `not_found`, `bad_argument` |
+| `world_set_border_effects(world, distance, ticks, buffer, damage)` | Ange varningsavstånd, varningstid, marginal och skada per block. | `bad_argument` |
 | `world_set_spawning(world, enabled)` | Om mobbar spawnar där. | `stale_handle`. |
 | `world_set_difficulty(world, difficulty)` | 0 fredlig, 1 lätt, 2 normal eller 3 svår. | `bad_argument` för ett annat tal. |
 | `world_set_time(world, ticks)` | Ställer världens standardklocka. Därefter har världen en egen tid, som `/time` kört i den också flyttar. | `bad_argument` för ett negativt antal tickar. `unsupported` för en värld utan klocka. |
@@ -287,7 +298,7 @@ pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
 }
 ```
 
-Spara det positiva numret på begäran. Biljetterna delar gräns med `terrain_request`. För en ny biljett kontrollerar servern terrängen upp till 101 gånger. När världen är pausad kan flera kontroller ha samma ticknummer. Begär du samma chunk igen får du den tid som återstår på biljetten. Upp till 8 grupper per plugin och 256 på hela servern kan vänta på att resultatet ska levereras. En värld som fortfarande öppnas ger `pending`. Om den inte gick att öppna ger anropet `io_error`. Biljettgränsen gäller hela servern, så en enda plugin kan förbruka den. Begär få chunkar åt gången och försök igen efter `budget_exceeded`. En klar chunk förblir inläst tills resultatet har levererats och normalt 20 tick därefter. Om pluginen laddas om innan dess kommer inget resultat. Begär då chunkarna igen.
+Spara det positiva numret på begäran. Biljetterna delar gräns med `terrain_request`. För en ny biljett kontrollerar servern terrängen upp till 101 gånger. När världen är pausad kan flera kontroller ha samma ticknummer. En ny begäran använder normalt återstående tid. Ange `renew: true` i `request` eller `request_area` för att starta om `plugin-terrain-ready-ticks` för färdiga chunkar. Tidsgränsen för inläsning ändras inte. Över biljettgränsen förnyas inga biljetter. Äldre servrar svarar med `bad_argument` för det här alternativet. Upp till 8 grupper per plugin och 256 på hela servern kan vänta på att resultatet ska levereras. En värld som fortfarande öppnas ger `pending`. Om den inte gick att öppna ger anropet `io_error`. Biljettgränsen gäller hela servern, så en enda plugin kan förbruka den. Begär få chunkar åt gången och försök igen efter `budget_exceeded`. En klar chunk förblir inläst tills resultatet har levererats och normalt 20 tick därefter. Om pluginen laddas om innan dess kommer inget resultat. Begär då chunkarna igen.
 
 Du får `wrong_phase` utan prenumeration, under inläsning och avstängning samt i liveanrop eller anrop till leverantörer, tjänster eller förslagsfunktioner. Om ett kommando rapporterar att det misslyckades kasseras hela begäran, även om du redan har fått ett nummer.
 
@@ -643,6 +654,8 @@ På båda typerna av spawners behålls den mobb som redan valts när du ändrar 
 
 API 1.5 lägger till `world_restore(world, plan)`, som ångrar en grupp relaterade ändringar, som en bruten kista, föremålen den spillde och vad spelare plockade upp av dem. Den ändrar dem bara om blocken, föremålen och platserna fortfarande håller det planen förväntar sig. Annars rapporterar den en konflikt och ändrar ingenting.
 
+Vid [återställning med tillståndskontroll](inventories.md#inventory-recovery) använder du `Recovery.world` med `Recovery.set_block`, `Recovery.held` med `Recovery.set_held` eller `Recovery.entity` med `Recovery.invert_entity`. Skicka hela ögonblicksbilden. Servern kan avvisa ett mål som inte lästs in eller en osäker omvänd åtgärd. Kontrollera `status` och `durability` på varje blockkvitto. Rader i olika världar bekräftas oberoende av varandra.
+
 Anropet kräver `world_write` och `action_audit`, som operatören måste [bevilja](events.md#events-that-need-another-capability) med `require-trusted-plugins=true`, och en `"world_restore_result"`-hanterare, den enda platsen där utfallet kommer. Gör det från ett regionanrop, som ett kommando eller en uppgift. Hanterarna för [åtgärdsposthändelserna](events.md#blocks-items-and-inventories) kan inte göra det, så spara deras poster med `data_write` och bygg planen utifrån dem senare.
 
 Planen är ett NBT-compound:
@@ -666,7 +679,7 @@ Planen körs när nästa tick startar, högst 16 per tick i den ordning de skapa
 
 - Ett block får konflikt om dess chunk inte är helt inläst (`unloaded`), om dess tillstånd eller blockentitet inte är vad planen förväntar sig (`changed`), om det har en `entity` och dess `state` inte har någon blockentitet som kan ta emot den (`no_block_entity`), eller om en annan plugins box nekar det (`guarded`).
 - Ett föremål får konflikt om inget släppt föremål med dess UUID finns i den världen (`missing`), om dess stack inte är `expect` (`changed`), eller om en annan plugins box nekar det (`guarded`). Ett föremål som slogs ihop med ett annat, gick in i en tratt eller försvann räknas som saknat.
-- En plats får konflikt om dess spelare inte är inloggad (`offline`), eller om platsen inte håller `expect` (`changed`).
+- En plats får konflikt om dess spelare inte är inloggad (`offline`), eller om platsen inte håller `expect` (`changed`). Ett dubblerat spelar-UUID ger `ambiguous`.
 
 Om något får konflikt ändrar servern ingenting. Annars tar den föremålen, sätter platserna och sätter sedan blocken i ordning, vart och ett med sin `entity`. Först när alla är satta, och där flaggorna innehåller `BLOCK_UPDATE_NEIGHBORS`, meddelas deras grannar i samma ordning, så att ett blocks försvinnande inte kan bryta ett annat som planen sätter, som en kolvs bas efter dess huvud. Formuppdateringar körs ändå när varje block sätts, så där en plan tar bort ett block och det som står på det ska det som står på det listas först. I båda fallen får var och en av pluginens `"world_restore_result"`-hanterare ett `record` en gång, en tick senare för en hanterare vars plugins budget inte hade någon tid kvar, med:
 
@@ -677,9 +690,11 @@ Om något får konflikt ändrar servern ingenting. Annars tar den föremålen, s
 | `tick`, `time` | Serverns tick och Unix-tiden i millisekunder. |
 | `world` | Dimensions-id:t. Utelämnas om världen laddades ur. |
 | `outcome` | `"applied"` eller `"conflict"`. |
-| `conflicts` | Ett compound per konflikt: `kind` (`"block"`, `"item"`, `"slot"` eller `"world"`), `index` (dess plats i planens lista), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"no_block_entity"` eller `"guarded"`) och, för `changed`, `found`: tillståndet som text, eller blockentiteten, stacken eller platsen som hittades, ett tomt compound för inget. Tom när den tillämpades. |
+| `status` | Sedan 1.192 är värdet `applied`, `partial`, `failed` eller `conflict`. Det äldre fältet `outcome` kan fortfarande visa `applied` när rader misslyckas. |
+| `entries`, `failed_count`, `complete` | Totalt antal poster och antal misslyckade poster, båda Int. `complete` är Byte 1 bara när allt lyckades. |
+| `conflicts` | Ett compound per konflikt: `kind` (`"block"`, `"item"`, `"slot"` eller `"world"`), `index` (dess plats i planens lista), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"ambiguous"`, `"no_block_entity"` eller `"guarded"`) och, för `changed`, `found`: tillståndet som text, eller blockentiteten, stacken eller platsen som hittades, ett tomt compound för inget. Tom när den tillämpades. |
 | `op` | När den tillämpades, det sessionslokala åtgärdsnumret, från samma räknare som posternas `op`. |
-| `failed` | När den tillämpades, ett compound per post som inte tog, med `kind`, `index` och `reason` `"failed"`: ett föremål vars antal inte kunde sättas, eller ett block som inte hade sitt `state` när alla var satta, som TNT som tänds när den placeras, eller vars `entity` inte laddades eller tappade en stack den angav, som en i en plats som behållaren inte har. Utelämnas när varje post tog. |
+| `failed` | När den tillämpades, ett compound per post som inte tog, med `kind`, `index` och `reason` `"failed"` eller `"not_applied"`: ett föremål vars antal inte kunde sättas, eller ett block som inte hade sitt `state` när alla var satta, som TNT som tänds när den placeras, eller vars `entity` inte laddades eller tappade en stack den angav, som en i en plats som behållaren inte har. Utelämnas när varje post tog. Om det inte går att ta bort föremål får överhoppade rader orsaken `not_applied`. |
 | `trimmed` | Byte 1 när posten skulle passera händelsegränsen på 1 MiB, så att varje konflikts `found` utelämnas. |
 
 ```calx
@@ -696,15 +711,17 @@ pub struct Undo {
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
     let Tag.Compound(record) = e.fields.find("record") else return
-    let Tag.String(outcome) = record.find("outcome") else return
+    let Tag.String(status) = record.find("status") else return
+    let Tag.Byte(complete) = record.find("complete") else return
+    let Tag.Int(failures) = record.find("failed_count") else return
     let request: i64? = e.get("request")
-    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0} {status}, complete={complete}, failed={failures}")
 }
 ```
 
 ## Skydda, logga och redigera en värld {#protect-log-and-edit-a-world}
 
-API 1.11 har egna anrop för att skydda områden, logga ändringar och göra stora redigeringar. `calcite.world_tools` ger dem typer. Begär `action_audit` för att läsa ändringar och `world_write` för resten. De råa anropen är `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_guards_read`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_copy`.
+API 1.11 har egna anrop för att skydda områden, logga ändringar och göra stora redigeringar. `calcite.world_tools` ger dem typer. Begär `action_audit` för att läsa ändringar och `world_write` för resten. De råa anropen är `world_changes_watch`, `world_changes_read`, `world_guards_set`, `world_guards_read`, `world_edit`, `world_edit_read`, `world_edit_end`, `world_feature_preview`, `world_copy`.
 
 `set_guards` ersätter boxarna som pluginen skyddar i en värld. Servern tillämpar dem själv, utan att anropa pluginen, på explosioner, eld, vätskor, kolvar, mobbar, växt och de andra orsakerna i [`world_guards_set`](api/world.md#world_guards_set). Använd `deny_from_outside` för att stoppa vatten eller en kolv vid gränsen utan att röra dem på insidan. Där boxar överlappar gäller den med högst prioritet som nämner orsaken. Boxarna överlever en omladdning och ett fel som stänger av pluginen, så sätt dem igen bara när de ändras. De sparas med världen, så de gäller från första ticken efter en omstart, och boxarna för en plugin som inte är där väntar på den. Om filen de ligger i, `data/calcite/guards.dat` i dimensionens mapp, skadas skyddar de inget förrän pluginen sätter dem igen. Då anger serverns logg världen, och filen finns kvar som `guards.dat_old`.
 
@@ -824,11 +841,13 @@ För att lägga tillbaka en sådan stapel tittar du först om platsen fortfarand
 
 Läs sidor med `read_changes` och spara varje sida innan du läser vidare från dess `next`, som låter servern glömma de tidigare. Är `missed` inte 0 läste pluginen för långsamt och så många ändringar är borta. `MISSED_UNKNOWN` är inget antal, utan står för ett nummer från en tidigare logg.
 
-Varje värld har sin egen ändringslogg med egna nummer, och den sparas inte på disk. En ny börjar när servern startar, även vid en hot restart, när världen laddas in igen och när en plugin börjar bevaka en värld som ingen bevakade. Ett `next` från en tidigare logg ger en sida från den äldsta ändringen som finns kvar, med `missed` satt till `MISSED_UNKNOWN`, även om pluginen hade läst allt. En omladdning av en plugin börjar inte en ny logg. `on_unload` kan inte läsa loggen, och `"server_stopping"` kan det bara för en plugin med `whole_world`. Om inget får gå förlorat läser du därför till slutet i `"tick_end"` och sparar med varje sida om dess `waiting` var 0. Efter en omstart visar det om pluginen låg efter. Det som ändrades efter den sista läsningen, medan spelarna lämnade servern och den stoppades, finns inte kvar för någon plugin.
+Varje värld har sin egen ändringslogg med egna nummer, och den sparas inte på disk. En ny börjar när servern startar, även vid en hot restart, när världen laddas in igen och när en plugin börjar bevaka en värld som ingen bevakade. Ett `next` från en tidigare logg ger en sida från den äldsta ändringen som finns kvar, med `missed` satt till `MISSED_UNKNOWN`, även om pluginen hade läst allt. En omladdning av en plugin börjar inte en ny logg. `"server_stopping"` kan fortfarande läsa loggen, så läs den till slutet där, och även i `"tick_end"` om inget får gå förlorat vid en krasch. `on_unload` kan det inte. Spara med varje sida om dess `waiting` var 0. Efter en omstart visar det om pluginen låg efter. Det som ändrades efter den sista läsningen, medan spelarna lämnade servern och den stoppades, finns inte kvar för någon plugin.
 
 `Edit` samlar block för `queue`, som fördelar dem över ticks och laddar de chunkar som behövs. Sätt varje block en gång, för delarna av en stor redigering går sida vid sida. `read_edit` ger förloppet och till sist raderna som ångrar den. `queue_rows` använder dem och lämnar block som ändrats sedan dess. Om en redigering satte några block två gånger och ångringen tar mer än en sida, köar du varje sida när redigeringen för den förra är klar, annars blir några av de blocken kvar som de är. En redigering överlever inte att servern stoppas. Block som skyddas av en annan plugins box räknas som konflikter. Från API 1.31 räknar `refused` dessa konflikter bara med `stream: true` och är annars noll. `set_line` och `fill` tar lika lite plats som ett block för varje rad österut, `set_biome` sätter biom, och `add_entity` och `remove_entity` lägger till och tar bort entiteter; allt detta kommer tillbaka när du ångrar. En cell med flera biom får bara tillbaka biomet i det lägsta hörnet. En redigering som sparar ångerrader lämnar blocket kvar och räknar ett fel i `failed` om den inte kan skriva blockentitetens NBT. Bara med `stream: true` hoppar den också över ett block eller en entitet och räknar ett fel om ångerraden och sidhuvudet på 64 byte tillsammans skulle överskrida 1 MiB. Det som går sönder bredvid en redigering finns inte i dess ångring, som en fackla på en vägg som den tog bort eller den andra halvan av en dörr. Skicka med `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` så blir de kvar som de är.
 
-`copy_area` kopierar en box på upp till 268 435 456 block, nära eller långt bort, med blockentiteternas data och, om du ber om det, biomen och entiteterna. Läs raderna med `read_edit` när den är klar och klistra in varje sida med `paste`, flyttad så långt du vill, eller gå via `rows_in` för att vrida eller filtrera dem först. Medan en redigering eller kopiering pågår i en värld faller inte tavlor och ramar där ned om väggen saknas, så de kan klistras in före den. En plugins kopior, redigeringar och ångerrader tar högst 64 MiB i en värld, och en som inte hittar mer plats stannar där med `EDIT_STOPPED`. Med `stream: true` stannar kopieringen före en rad som tillsammans med sidhuvudet på 64 byte skulle överskrida 1 MiB. Att fråga boxarna tar långt under en mikrosekund hur många de än är, bevakning lägger lite till varje blockändring, och inget loggas i en värld som ingen plugin bevakar.
+`copy_area` kopierar en box på upp till 268 435 456 block, nära eller långt bort, med blockentiteternas data och, om du ber om det, biomen och entiteterna. Läs raderna med `read_edit` när den är klar och klistra in varje sida med `paste`, flyttad så långt du vill, eller gå via `rows_in` för att vrida eller filtrera dem först. Medan en redigering eller kopiering pågår i en värld faller inte tavlor och ramar där ned om väggen saknas, så de kan klistras in före den. En plugins kopior, redigeringar och ångerrader tar högst 64 MiB i en värld, och en som inte hittar mer plats stannar där med `EDIT_STOPPED`, eller väntar med `stream: true` på att dess rader läses. Med `stream: true` stannar kopieringen före en rad som tillsammans med sidhuvudet på 64 byte skulle överskrida 1 MiB. Att fråga boxarna tar långt under en mikrosekund hur många de än är, bevakning lägger lite till varje blockändring, och inget loggas i en värld som ingen plugin bevakar.
+
+Från API 1.186 provar `preview_feature` en feature som `minecraft:oak` på en plats utan att ändra världen, även features från datapaket och pluginer. Följ den med `read_edit`, vars rader är blocken den skulle sätta, och placera dem med `queue_rows`, eller med `paste` för att flytta eller vrida dem. De respekterar andra pluginers boxar och kan ångras som vilken redigering som helst, och samma seed ger samma rader så länge världen där är oförändrad. `failed` räknar entiteterna som featuren skulle lägga till. De är inte med i raderna, och det är inte heller blocktick och grannuppdateringar. En förhandsvisning som slutar med `EDIT_STOPPED` har -1 i `failed` när featuren inte finns och -2 när den misslyckades halvvägs. Med 0 eller mer räckte inte platsen, och raderna är ofullständiga. En plugin kan ha 64 förhandsvisningar som väntar i en värld.
 
 Behåll en rad från `rows_in` med `edit.row(row)` eller hoppa över den. Hoppa över `ROW_ADD_ENTITY` för att utelämna en kopierad entitet. På en rad med minst fem block behåller `edit.row(try row.block_span(3, 2))` det fjärde och femte blocket, räknat österut före rotationen. Ersätt det fjärde med `edit.row(try row.block_span(3, 1, some(stone)))`. Ett enskilt block har förskjutningen 0. Resultatet behåller `expect` och tar bara bort blockentitetens data om tillståndet ändras. För att vända en kista och behålla innehållet lägger du tillbaka datan med `data: row.data.copy()`.
 
@@ -946,6 +965,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - Ångringen av en sådan redigering läses och köas som vilken annan som helst.
 
 Om du vill granska ändringarna innan du ångrar dem anropar du `row.slots()` för varje rad från `rows_in`. Varje `SlotEdit` anger platsen, stapeln som ska läggas tillbaka och det förväntade innehållet. Plats `-1` innehåller blockentitetens övriga data. En tom `stack` tömmer platsen. För `expect` tillåter `none` vilket innehåll som helst, medan `some([])` kräver en tom plats. Andra typer av rader ger en tom lista.
+
+Behåll varje ångerrad intakt, inklusive den valfria kontrollen av blockentiteten. `rows_in` skiljer kontrollen från `EditRow.data`. Skicka raden till `Edit.row` för att behålla båda delarna.
 
 `/guard_chests` börjar logga, och `/give_back` ångrar det som flyttats sedan dess. En plats som ändrades flera gånger sätts en gång, eftersom delarna av en stor redigering går sida vid sida:
 
@@ -1072,7 +1093,7 @@ Den begär `commands`, `permissions`, `persistence` och `world_write`.
 `Edit.fill_box`, från API 1.32, är en enda rad i en redigering oavsett storlek, så pluginen gör samma arbete för tio block som för tio miljoner. `states` nämner blocken som den får ersätta och `mix` dem som den sätter där, och servern väljer för varje block.
 
 - `states` tar intervall av tillstånds-ID:n. `states_of` ger ett blocks, hur det än är vridet. Med `except: true` är det alla tillstånd utom de.
-- Block som mängden utelämnar blir kvar och är inte konflikter, men de räknas mot `rate`, som är högst 65 536 block per tick för alla redigeringar i en värld. En låda på 100 gånger 100 gånger 100 block tar minst 16 tickar.
+- Block som mängden utelämnar blir kvar och är inte konflikter. Alla redigeringar i en värld ändrar tillsammans högst 65 536 block per tick, och åtta block som en redigering lämnar som de var räknas som ett av dem, även mot dess `rate`. En låda på 100 gånger 100 gånger 100 block tar minst 16 tickar om allt ändras, och 2 om inget gör det.
 - `mix` tar tillstånd med hur mycket vart och ett väger. Samma blandning och seed ger en plats samma block varje gång, så ett område kan göras i delar, eller på nytt.
 - Det som `states` och `mix` ger gäller bara i den `Edit` som de anropades på, för block, linjer och lådor som läggs till efter det. En redigering har högst 64 av varje.
 - En låda har högst 268 435 456 block i en rad, och `fill_box` delar upp en större.
@@ -1118,7 +1139,8 @@ Rader som läses när en redigering är klar går förlorade om servern stannar 
 
 - Strömmade rader kommer i den ordning som blocken ändrades. Ångra med den sista sidan först, varje sida vänd med `last_first` och köad när redigeringen före den är klar.
 - Att läsa vidare från `next` talar om för servern att du har raderna före den, som den då glömmer. Det frigör deras del av de 64 MiB, så en redigerings ångring kan vara hur stor som helst. Raderna som den köades med räknas fortfarande tills de är gjorda. En läsning från före dem som den fortfarande har ger inga rader, och `next` är då den första som den har.
-- Rader som en plugin inte har sparat går förlorade om servern stannar eller kraschar. Det gör också de från den sista ticken om dess anrop i den misslyckades, eller hoppades över eller stoppades för att [tiden tog slut](capabilities-and-budgets.md). Om ingen läser dem stannar redigeringen vid 64 MiB som alla andra, och den stannar när dess plugin stängs av.
+- Rader som en plugin inte har sparat går förlorade om servern kraschar. Det gör också de från den sista ticken om dess anrop i den misslyckades, eller hoppades över eller stoppades för att [tiden tog slut](capabilities-and-budgets.md). Före ett stopp kan `"server_stopping"` läsa och spara de sista.
+- Om pluginen ligger efter och de 64 MiB är fulla väntar redigeringen på att den läser vidare, och stannar efter 1 200 tickar utan plats. Den stannar direkt om pluginen inte har några strömmade rader kvar att läsa, och när pluginen stängs av. Medan en strömmad redigering eller kopia från en plugin pågår i en värld väntar de som den köade senare så fort de lämnar mindre än 32 MiB ledigt, så att den kan läsa dem en efter en.
 - Att läsa och spara en sida tar av din plugins tid, 10 ms per tick om inte serverns ägare ger den mer. En plugin som överskrider den fem gånger på en minut stängs av, och dess strömmade redigeringar stannar där de är. Block som skiljer sig från dem bredvid tar var sin rad, så håll en sådan redigering på en `rate` på 8192 eller mindre.
 - En strömmad redigering väntar medan servern är pausad utan någon online, eftersom ingen plugin körs då.
 - Ordningen på de två sparningarna håller med rescue-journalen, som är på som standard. Med `rescue-journal=false` kan en krasch lämna block utan deras rader.

@@ -1,0 +1,130 @@
+/// The heightmaps of a chunk that one claim's call made inside another's: between claims made with
+/// `worldgen_claim` they're what they were before there were whole generators (CAL-2663).
+module test.plugin_worldgen_nested
+
+import nbt.tag.{Tag}
+import plugin.abi_v1.{AbiHandle, ChunkSection, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, STATUS_OK, StageInfo, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
+import plugin.registries.{PluginRegistries, entry_handle}
+import plugin.worldgen.{Generation, SectionEdits}
+import world.chunk.{BlockStates, Chunk, OCEAN_FLOOR_WG, WORLD_SURFACE_WG}
+
+// What one call does: fills the sections at `fills` with stone, gives each heightmap in `heights`
+// one height all over, and adds an entity or a block entity.
+struct Layer {
+    whole: bool = false
+    fills: List<i32> = []
+    heights: List<(i32, i32)> = []
+    entity: bool = false
+    block: bool = false
+}
+
+fn named(name: str) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("name", Tag.Str(String(name)))
+    return Tag.Compound(fields)
+}
+
+fn bound(table: BlockStates, chunk: Chunk) -> Generation {
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let info = StageInfo { world: world, dimension: entry_handle(REGISTRY_DIMENSION_TYPE, 0).raw, stage: WORLDGEN_STAGE_SURFACE_AND_CARVERS, min_y: -64, height: 384 }
+    return Generation.bind(info, some(Shared([(world, String("minecraft:overworld"))])), PluginRegistries.new([0, 0, 0, 0, 0, 0, 1], table.len()), table, chunk)!
+}
+
+fn around(gen: Generation, layer: Layer, chunk: Chunk) -> Generation {
+    var next = gen.with_source(chunk.copy(), false)
+    next.whole = layer.whole
+    return next
+}
+
+// The stage's heightmaps once each of `layers` has run around those before it: for the surface and
+// the ocean floor, the chunk's own height and the one it's to be given when it's decorated.
+fn heights(layers: List<Layer>) -> String {
+    let table = BlockStates.new([1], [1], 4)
+    var chunk = Chunk.new(table, -64, 24, 0)
+    let gen = bound(table, chunk)
+    for layer in layers {
+        let call = around(gen, layer, chunk)
+        var edits = SectionEdits()
+        for y in layer.fills {
+            let filled = ChunkSection { states: [1u32; 4096], biomes: [0u32; 64] }
+            assert(call.write(mut edits, y, filled) == STATUS_OK, "the section at {y}")
+        }
+        for (kind, height) in layer.heights { edits.terrain.heights.push((kind, [height; 256])) }
+        if layer.entity { edits.terrain.entities.push(named("entity")) }
+        if layer.block { edits.terrain.block_entities.push(named("block entity")) }
+        var made = call.chunk()
+        call.commit(edits, mut made)
+        chunk = made
+    }
+    var out = String()
+    for (name, kind) in [("surface", WORLD_SURFACE_WG), ("floor", OCEAN_FLOOR_WG)] {
+        var given = String("-")
+        if let edits = chunk.terrain_edits {
+            for (k, values) in edits.value.heights {
+                if k == kind { given = "{values[0]}" }
+            }
+        }
+        if not out.is_empty() { out.push_str(", ") }
+        out.push_str("{name} {chunk.height(kind, 0, 0)} {given}")
+    }
+    return out
+}
+
+// The chunk's first call fills the section at the bottom and says the surface is at 10.
+fn inner(whole: bool = false) -> Layer {
+    return Layer { whole: whole, fills: [-4], heights: [(WORLD_SURFACE_WG, 10)] }
+}
+
+fn cases() -> List<(String, List<Layer>, String)> {
+    let floor: List<(i32, i32)> = [(OCEAN_FLOOR_WG, 20)]
+    var out = List<(String, List<Layer>, String)>()
+    out.push((String("alone"), [inner()], String("surface 10 10, floor -48 -")))
+    out.push((String("writes"), [inner(), Layer { fills: [-3] }], String("surface -32 10, floor -32 -")))
+    out.push((String("writes, entity"), [inner(), Layer { fills: [-3], entity: true }], String("surface -32 -, floor -32 -")))
+    out.push((String("writes, block entity"), [inner(), Layer { fills: [-3], block: true }], String("surface -32 -, floor -32 -")))
+    out.push((String("writes, another heightmap"), [inner(), Layer { fills: [-3], heights: floor.copy() }], String("surface -32 -, floor 20 20")))
+    out.push((String("writes, the same heightmap"), [inner(), Layer { fills: [-3], heights: [(WORLD_SURFACE_WG, 30)] }], String("surface 30 30, floor -32 -")))
+    out.push((String("nothing"), [inner(), Layer()], String("surface 10 10, floor -48 -")))
+    out.push((String("entity"), [inner(), Layer { entity: true }], String("surface 10 -, floor -48 -")))
+    out.push((String("block entity"), [inner(), Layer { block: true }], String("surface 10 -, floor -48 -")))
+    out.push((String("another heightmap"), [inner(), Layer { heights: floor.copy() }], String("surface 10 -, floor 20 20")))
+    out.push((String("the same heightmap"), [inner(), Layer { heights: [(WORLD_SURFACE_WG, 30)] }], String("surface 30 30, floor -48 -")))
+    out.push((String("writes, then nothing"), [inner(), Layer { fills: [-3] }, Layer()], String("surface -32 10, floor -32 -")))
+    out.push((String("writes, then an entity"), [inner(), Layer { fills: [-3] }, Layer { entity: true }], String("surface -32 -, floor -32 -")))
+    out.push((String("writes, then another heightmap"), [inner(), Layer { fills: [-3] }, Layer { heights: floor.copy() }], String("surface -32 -, floor 20 20")))
+    out.push((String("entity, then writes"), [inner(), Layer { entity: true }, Layer { fills: [-3] }], String("surface -32 -, floor -32 -")))
+    out.push((String("another heightmap, then writes"), [inner(), Layer { heights: floor.copy() }, Layer { fills: [-3] }], String("surface -32 -, floor -32 20")))
+    return out
+}
+
+// With a whole generator's call in it: an inner heightmap stays, whatever else the outer call adds,
+// until that gives the same one or writes a section.
+fn whole_cases() -> List<(String, List<Layer>, String)> {
+    let floor: List<(i32, i32)> = [(OCEAN_FLOOR_WG, 20)]
+    let all = inner(whole: true)
+    var out = List<(String, List<Layer>, String)>()
+    for (who, first, whole) in [("around a generator", all.copy(), false), ("a generator around", inner(), true), ("two generators", all.copy(), true)] {
+        out.push(("{who}: nothing", [first.copy(), Layer { whole: whole }], String("surface 10 10, floor -48 -")))
+        out.push(("{who}: writes", [first.copy(), Layer { whole: whole, fills: [-3] }], String("surface -32 -, floor -32 -")))
+        out.push(("{who}: writes, entity", [first.copy(), Layer { whole: whole, fills: [-3], entity: true }], String("surface -32 -, floor -32 -")))
+        out.push(("{who}: writes, another heightmap", [first.copy(), Layer { whole: whole, fills: [-3], heights: floor.copy() }], String("surface -32 -, floor 20 20")))
+        out.push(("{who}: entity", [first.copy(), Layer { whole: whole, entity: true }], String("surface 10 10, floor -48 -")))
+        out.push(("{who}: another heightmap", [first.copy(), Layer { whole: whole, heights: floor.copy() }], String("surface 10 10, floor 20 20")))
+        out.push(("{who}: the same heightmap", [first.copy(), Layer { whole: whole, heights: [(WORLD_SURFACE_WG, 30)] }], String("surface 30 30, floor -48 -")))
+    }
+    // What was inside a generator stays as its own does.
+    out.push((String("a claim around a generator around one"), [inner(), Layer { whole: true }, Layer { entity: true }], String("surface 10 10, floor -48 -")))
+    return out
+}
+
+pub fn main() {
+    var wrong = List<String>()
+    var all = cases()
+    all.extend(whole_cases())
+    for (name, layers, expected) in all {
+        let got = heights(layers)
+        if got != expected { wrong.push("{name}: {got}, not {expected}") }
+    }
+    assert(wrong.is_empty(), wrong.join("\n"))
+    println("ok")
+}

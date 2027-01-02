@@ -157,6 +157,7 @@ Um jogador está renascendo.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `world` | [`handle:world`](README.md#handles) | sim | O mundo em que o jogador renasce. |
 | `at` | `vec3` | sim | A posição em que o jogador renasce. |
+| `reason` | `str` | não | Motivo original (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 
@@ -2174,13 +2175,78 @@ Uma criatura está prestes a virar outro tipo. Nada da nova existe ainda. Ao can
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | não | O motivo. Versões futuras podem acrescentar mais. |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador que tosquia uma coguvaca. Ausente nos outros casos. Opcional. |
 
+## block_form
+
+Um bloco vai se formar sozinho: pedregulho, obsidiana, basalto ou pedra onde a lava encontra algo, gelo quebradiço ou gelo a partir de água, uma camada de neve, ou concreto a partir do seu pó. É disparado antes que o bloco mude, e não para uma mudança que uma área protegida recusa. Cancelar deixa o bloco como está, e o servidor pode perguntar de novo na próxima vez que o bloco for atualizado. O que um jogador, um mob, um comando ou um plugin coloca não o dispara.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco. |
+| `state` | `u32` | não | O ID de estado de bloco em tempo de execução que ele tem agora. |
+| `result` | `u32` | sim | O ID de estado de bloco em tempo de execução que ele recebe. Pode ser qualquer bloco, menos um líquido ou, quando `state` é um pó de concreto, um pó de concreto. |
+
+## player_initial_spawn
+
+Antes de carregar os chunks de entrada. Altere o mundo e a posição juntos para um destino seguro. O servidor não verifica o chão. Cancelar desconecta o jogador. Não ocorre na reinicialização a quente nem ao renascer.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | Jogador ainda offline, apenas para verificar permissões. |
+| `uuid` | `str` | não | UUID em minúsculas com hífens. |
+| `name` | `str` | não | Nome do perfil. |
+| `first_join` | `bool` | não | Não há dados salvos nem visitas anteriores. |
+| `world` | [`handle:world`](README.md#handles) | sim | Mundo de destino carregado. |
+| `at` | `vec3` | sim | Posição de destino. |
+| `reason` | `text` | sim | Mensagem ao cancelar. |
+
+## player_admission
+
+Após a configuração, logo antes da entrada. O destino é fixo. Cancele para negar a entrada.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | Jogador ainda offline, apenas para verificar permissões. |
+| `uuid` | `str` | não | UUID em minúsculas com hífens. |
+| `name` | `str` | não | Nome do perfil. |
+| `first_join` | `bool` | não | Não há dados salvos nem visitas anteriores. |
+| `world` | [`handle:world`](README.md#handles) | não | Mundo de destino carregado. |
+| `at` | `vec3` | não | Posição de destino. |
+| `reason` | `text` | sim | Mensagem ao cancelar. |
+
+## player_advancement_criterion
+
+Antes de conceder um novo critério fora de uma chamada ao vivo. Cancelar mantém o progresso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | Jogador. |
+| `advancement` | `str` | não | ID do progresso. |
+| `criterion` | `str` | não | Nome do critério. |
+
 ## entity_leash
 
 Um jogador está prestes a prender uma entidade a algo novo: com uma guia usada em uma criatura ou em um barco, ao prender o que conduz a uma cerca ou a outra entidade, ou ao pegá-lo de volta de uma cerca. O evento é disparado uma vez para cada entidade, antes de uma guia ser gasta, de um nó aparecer ou de a guia que ela já tem se soltar. Ao cancelar, essa entidade fica como estava, e o uso termina ali se não restar nenhuma para prender. Nenhum campo pode ser alterado. Nada é preso se um manipulador remover ou mover uma delas ou quem a seguraria, mudar o equipamento delas, ou mudar o item na mão, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Não o disparam as lhamas de um vendedor ambulante, uma criatura que vira outra e mantém a guia, uma guia que é carregada com seu chunk, comandos nem o que os plugins fazem.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 136 | 1.185 | region | sim | `core` |
+| 140 | 1.193 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -2195,7 +2261,7 @@ Uma entidade está prestes a se soltar da guia e ficar livre. O evento é dispar
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 137 | 1.185 | region | sim | `core` |
+| 141 | 1.193 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -2211,7 +2277,7 @@ Uma criatura está prestes a vestir um item novo ou a pegá-lo na mão: um que e
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 138 | 1.185 | region | sim | `core` |
+| 142 | 1.193 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

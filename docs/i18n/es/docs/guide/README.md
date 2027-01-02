@@ -5,16 +5,16 @@ description: Guías para llevar un servidor de Minecraft con Calcite. Instalaci�
 
 # Ejecutar Calcite
 
-## Qué funciona hoy {#what-works-today}
+## Paridad con vanilla {#vanilla-parity}
 
-Un cliente de Minecraft: Java Edition puede:
+Calcite ofrece paridad completa con vanilla para Minecraft: Java Edition. Un cliente puede:
 
 - encontrarlo en la lista de servidores y unirse, en modo online con cuentas de Mojang o en modo offline, directamente o a través de un proxy Velocity;
 - chatear, con chat firmado verificado igual que en vanilla;
 - explorar mundos generados igual que en vanilla, en el Overworld, el Nether y el End, con datapacks como Terralith, mientras el servidor los guarda y carga en el formato de vanilla;
 - jugar en supervivencia igual que en vanilla: romper, colocar y usar bloques y objetos, inventarios, fabricación, fundición, pociones, encantamientos y comercio; mobs con su IA, cría y aparición; redstone, fluidos y ticks de bloques; combate, efectos, botín y avances; incursiones, el Dragón del End y el Wither.
 
-El banco de pruebas compara cada una de estas cosas con el servidor oficial de vanilla, paquete por paquete; las [diferencias](../../../../../rig/differences/README.md) que Calcite mantiene a propósito están documentadas. Los comandos de vanilla funcionan, entre ellos `ban`, `whitelist` y `op`, junto con funciones de datapacks, predicados, modificadores de objetos y recetas, `/reload` y `/datapack`. Cuando se alcanza una función que Calcite todavía no tiene, se registra en la consola como "… isn't in Calcite yet". Los [plugins](installing-plugins.md) se instalan con `/plugin`.
+El banco de pruebas oráculo compara todo esto con el servidor de Mojang, paquete por paquete y bit por bit; las [diferencias deliberadas](../../../../../rig/differences/README.md) que Calcite mantiene a propósito (como errores y exploits corregidos) están documentadas, y cualquier otra diferencia es un error. Los comandos de vanilla funcionan, entre ellos `ban`, `whitelist` y `op`, junto con funciones de datapacks, predicados, modificadores de objetos y recetas, `/reload` y `/datapack`. Si un jugador llega a toparse con un caso límite aún sin implementar, Calcite lo registra en la consola como "… isn't in Calcite yet" para que pueda notificarse y corregirse. Los [plugins](installing-plugins.md) se instalan con `/plugin`.
 
 En Linux y macOS, los jugadores permanecen conectados mientras el servidor se reinicia en una compilación nueva, y también ante un fallo, perdiendo como máximo alrededor de un cuarto de segundo de partida: consulta [Reinicios, fallos y alojamiento](../hosting.md).
 

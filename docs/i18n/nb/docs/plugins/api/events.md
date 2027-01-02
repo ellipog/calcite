@@ -157,6 +157,7 @@ En spiller respawner.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren respawner i. |
 | `at` | `vec3` | ja | Hvor spilleren respawner. |
+| `reason` | `str` | nei | Opprinnelig årsak (`bed`, `anchor`, `forced`, `default`, `end`). |
 
 ## player_chat
 
@@ -2174,13 +2175,78 @@ Et vesen er i ferd med å bli til en annen art. Ingenting av det nye finnes enn�
 | `cause` | [`enum:ConversionCause`](types.md#conversioncause) | nei | Årsaken. Senere versjoner kan legge til flere. |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren som klipper en soppku. Mangler ellers. Valgfritt. |
 
+## block_form
+
+En blokk skal dannes av seg selv: brostein, obsidian, basalt eller stein der lava møter noe, sprø is eller is av vann, et lag snø, eller betong av betongpulver. Hendelsen utløses før blokken endres, og ikke for en endring et beskyttet område avviser. Avbryter du, blir blokken som den er, og serveren kan spørre igjen neste gang blokken oppdateres. Det en spiller, en mob, en kommando eller en plugin plasserer, utløser den ikke.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 136 | 1.185 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken. |
+| `state` | `u32` | nei | Kjøretids-ID-en til blokktilstanden den har nå. |
+| `result` | `u32` | ja | Kjøretids-ID-en til blokktilstanden den får. Den kan endres til en hvilken som helst blokk unntatt en væske og, når `state` er et betongpulver, et betongpulver. |
+
+## player_initial_spawn
+
+Før serveren laster inn området der spilleren skal starte. Velg verden og posisjon sammen. Serveren kontrollerer ikke fotfestet. Avbrudd kobler spilleren fra. Gjelder ikke ved varm omstart eller gjenoppstandelse.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 137 | 1.187 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren er ennå ikke tilkoblet. Bare for rettighetssjekk. |
+| `uuid` | `str` | nei | UUID med små bokstaver og bindestreker. |
+| `name` | `str` | nei | Profilnavn. |
+| `first_join` | `bool` | nei | Ingen lagrede data eller tidligere besøk. |
+| `world` | [`handle:world`](README.md#handles) | ja | Innlastet målverden. |
+| `at` | `vec3` | ja | Målposisjon. |
+| `reason` | `text` | ja | Melding ved avbrudd. |
+
+## player_admission
+
+Etter konfigurasjon, rett før spilleren blir med. Målet ligger fast. Avbryt for å nekte adgang.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 138 | 1.187 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren er ennå ikke tilkoblet. Bare for rettighetssjekk. |
+| `uuid` | `str` | nei | UUID med små bokstaver og bindestreker. |
+| `name` | `str` | nei | Profilnavn. |
+| `first_join` | `bool` | nei | Ingen lagrede data eller tidligere besøk. |
+| `world` | [`handle:world`](README.md#handles) | nei | Innlastet målverden. |
+| `at` | `vec3` | nei | Målposisjon. |
+| `reason` | `text` | ja | Melding ved avbrudd. |
+
+## player_advancement_criterion
+
+Før et nytt kriterium tildeles utenfor et direktekall. Avbrudd lar fremdriften være uendret.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 139 | 1.191 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spiller. |
+| `advancement` | `str` | nei | Fremdrifts-ID. |
+| `criterion` | `str` | nei | Navn på kriteriet. |
+
 ## entity_leash
 
 En spiller er i ferd med å binde en entitet til noe nytt: med et bånd brukt på et vesen eller en båt, ved å binde det de leier til et gjerde eller en annen entitet, eller ved å ta det tilbake fra et gjerde. Hendelsen utløses én gang for hver entitet, før et bånd brukes opp, en knute dukker opp eller båndet den alt har, løsner. Avbryter du, blir den entiteten som den var, og bruken slutter der hvis ingen er igjen å binde. Ingen felter kan endres. Ingenting bindes hvis en handler fjerner eller flytter en av dem eller det som skal holde dem, endrer utstyret deres, eller endrer gjenstanden i hånden, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. Den utløses ikke for lamaene til en omreisende handelsmann, for et vesen som blir til en annen art og beholder båndet, for et bånd som lastes med chunken sin, eller for kommandoer og det plugins gjør.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 136 | 1.185 | region | ja | `core` |
+| 140 | 1.193 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2195,7 +2261,7 @@ En entitet er i ferd med å komme av båndet og bli fri. Hendelsen utløses én 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 137 | 1.185 | region | ja | `core` |
+| 141 | 1.193 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -2211,7 +2277,7 @@ Et vesen er i ferd med å ta på seg en ny gjenstand eller ta den i hånden: en 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 138 | 1.185 | region | ja | `core` |
+| 142 | 1.193 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |

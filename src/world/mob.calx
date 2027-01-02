@@ -1023,6 +1023,9 @@ pub const TROPICAL_VARIANT: usize = 17
 /// (CAL-201).
 pub const PUFF_STATE: usize = 17
 
+/// How far `PufferfishPuffGoal` looks beyond the fish's box on each side.
+pub const PUFF_RANGE: f64 = 2.0
+
 /// A glow squid's ticks left dark, `GlowSquid.DATA_DARK_TICKS_REMAINING`, after an ageable mob's
 /// own (CAL-201).
 pub const GLOW_DARK: usize = 18
@@ -1134,8 +1137,7 @@ pub fn fish_kind(species: i32) -> bool {
     return species == COD or species == SALMON or species == TROPICAL_FISH or species == PUFFERFISH or species == TADPOLE
 }
 
-/// Whether the kind `species` is one a pufferfish doesn't puff up at nor sting,
-/// `#not_scary_for_pufferfish` (CAL-201, CAL-530).
+/// Vanilla's `#not_scary_for_pufferfish` for worlds without registries (CAL-201, CAL-530).
 pub fn pufferfish_fearless(species: i32) -> bool {
     return species == TURTLE or species == GUARDIAN or species == ELDER_GUARDIAN or fish_kind(species) or squid_kind(species) or species == DOLPHIN or species == NAUTILUS or species == ZOMBIE_NAUTILUS or species == SULFUR_CUBE
 }
@@ -2418,8 +2420,9 @@ pub struct Mob {
     eating_counter: i32 = 0
     /// How many of its pack may spawn at a place, `getMaxSpawnClusterSize`.
     pub max_cluster: i32 = 4
-    /// Whether it's a monster, `Monster`, and burns in daylight, `#burn_in_daylight` (CAL-156).
+    /// Whether it's a monster, `Monster` (CAL-156).
     pub monster: bool = false
+    /// The species' daylight default when running without registry tags.
     pub burns: bool = false
     /// A zombie's: whether it may break doors.
     pub can_break_doors: bool = false
@@ -3090,9 +3093,8 @@ pub struct Mob {
     pub passed_over: List<(i32, i64)> = List<(i32, i64)>()
     pub home: ((i32, i32, i32), i32)? = none
     pub holding: Holding? = none
-    /// Where what a player uses on a wolf or a cat is among its collar dyes, `#wolf_collar_dyes` or
-    /// `#cat_collar_dyes`, the colour its `dye` component gives, -1 for none, as its level says
-    /// before the use; -2 where it isn't among them (CAL-487).
+    /// The held item's `dye` colour for a wolf's or cat's collar or a sheep's wool.
+    /// -2 if the item's outside that mob's dye tag, -1 if it's tagged but has no colour.
     pub held_collar_dye: i32 = -2
     /// Whether what a player uses on a wolf may go in its body slot, `isEquippableInSlot(BODY)`,
     /// by its `equippable`; and whether it mends the armor the wolf wears, damaged,
@@ -9339,12 +9341,20 @@ impl Mob {
         }
     }
 
-    // Whether the living entity seen as `p` puffs a pufferfish up, `Pufferfish.TARGETING_CONDITIONS`
-    // (CAL-201): not it, alive and no spectator, `canBeSeenByAnyone`, an armor stand's seen and no
-    // marker, and `SCARY_MOB`: no creative player nor a kind of `#not_scary_for_pufferfish`.
-    fn scares_puffer(self, p: Follower) -> bool {
+    // The puff goal and stings on mobs use the same `Pufferfish.TARGETING_CONDITIONS`
+    // in different boxes. A player's contact with a puffed fish doesn't use this selector.
+    fn scares_puffer(self, lf: LivingFacts, p: Follower, area: Aabb) -> bool {
         if p.id == self.living.body.id or p.dead or p.spectator or p.creative {
             return false
+        }
+        let b = p.bounds else return false
+        if not b.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) {
+            return false
+        }
+        // A plugin mob has its own entity type even when it shares a vanilla species.
+        // Player followers don't carry a kind.
+        if let types = lf.not_scary_for_pufferfish {
+            return not types.contains(if p.mob { p.kind } else { lf.player_kind })
         }
         return not (p.mob and pufferfish_fearless(p.species))
     }
@@ -9353,22 +9363,17 @@ impl Mob {
     // has its box within 2 of its own, the players and those near it, `getEntitiesOfClass`; as it
     // starts, puffing up from its first tick, `inflateCounter`, its going down's count none; as it
     // stops, no longer puffing up.
-    fn puff_goal(mut self, call: i32, players: List<Follower>) -> bool {
+    fn puff_goal(mut self, call: i32, lf: LivingFacts, players: List<Follower>) -> bool {
         if call == GOAL_CAN_USE or call == GOAL_CONTINUE {
-            let b = self.living.body.bounding_box()
-            let near = Aabb { min_x: b.min_x - 2.0, min_y: b.min_y - 2.0, min_z: b.min_z - 2.0, max_x: b.max_x + 2.0, max_y: b.max_y + 2.0, max_z: b.max_z + 2.0 }
+            let near = self.living.body.bounding_box().inflate(PUFF_RANGE, PUFF_RANGE, PUFF_RANGE)
             for p in self.prey {
-                if let pb = p.value.bounds {
-                    if self.scares_puffer(p.value) and pb.intersects(near.min_x, near.min_y, near.min_z, near.max_x, near.max_y, near.max_z) {
-                        return true
-                    }
+                if self.scares_puffer(lf, p.value, near) {
+                    return true
                 }
             }
             for p in players {
-                if let pb = p.bounds {
-                    if self.scares_puffer(p) and pb.intersects(near.min_x, near.min_y, near.min_z, near.max_x, near.max_y, near.max_z) {
-                        return true
-                    }
+                if self.scares_puffer(lf, p, near) {
+                    return true
                 }
             }
             return false
@@ -9923,20 +9928,15 @@ impl Mob {
     // `getEntitiesOfClass(Mob.class, ...)` finds them, so no mannequin, which isn't a `Mob`
     // (CAL-1307), touched, `touch`, which its level deals, `Shown.Sting`: hurt by 1 more than
     // its puff, `mobAttack`, then poisoned and its sting heard.
-    fn puffer_stings(mut self, heard: usize) {
+    fn puffer_stings(mut self, lf: LivingFacts, heard: usize) {
         let state = self.puff_state()
         if not self.living.alive() or state <= 0 {
             return
         }
-        let b = self.living.body.bounding_box()
-        let near = Aabb { min_x: b.min_x - 0.3, min_y: b.min_y - 0.3, min_z: b.min_z - 0.3, max_x: b.max_x + 0.3, max_y: b.max_y + 0.3, max_z: b.max_z + 0.3 }
+        let near = self.living.body.bounding_box().inflate(0.3, 0.3, 0.3)
         var stung = List<i32>()
         for p in self.prey {
-            if not p.value.mob or p.value.species == MANNEQUIN or not self.scares_puffer(p.value) {
-                continue
-            }
-            let pb = p.value.bounds else continue
-            if pb.intersects(near.min_x, near.min_y, near.min_z, near.max_x, near.max_y, near.max_z) {
+            if p.value.mob and p.value.species != MANNEQUIN and self.scares_puffer(lf, p.value, near) {
                 stung.push(p.value.id)
             }
         }
@@ -11162,7 +11162,9 @@ impl Mob {
     /// landing ticks, step-sound ticks, or any non-plain state without mutating `self`. Else how far
     /// it was to move, before the ground stopped it.
     pub fn try_fast_flat_slime_tick(mut self, lf: LivingFacts, surf_y: i32, min_y: i32, sounds: mut List<EntitySound>) -> (f64, f64, f64)? {
-        if self.species != SLIME or self.no_ai() or self.leash != none {
+        // The shortcut skips the light check and its random draw. A change of tags
+        // also forces a full tick through fast_slime_ready before we use them again.
+        if self.species != SLIME or self.no_ai() or self.leash != none or self.burns_in_daylight() {
             return none
         }
         if not self.living.fast_slime_ready(lf, surf_y) {
@@ -12949,7 +12951,7 @@ impl Mob {
                     self.snow_golem_step(lf, f, m, mut blocks, items, mut sounds, mut rows, mut wake_ctx)
                 },
                 PUFFERFISH => {
-                    self.puffer_stings(sounds.len())
+                    self.puffer_stings(lf, sounds.len())
                 },
                 RAVAGER => {
                     self.ravager_step(lf, f, m, t, blocks, players, mut sounds)
@@ -12959,7 +12961,7 @@ impl Mob {
                 },
                 _ => {},
             }
-            if self.burns {
+            if self.burns_in_daylight() {
                 self.burn_undead(blocks, items, sounds.len())
             }
             if self.ageable and self.forced_age_timer > 0 {
@@ -14081,6 +14083,11 @@ impl Mob {
         let y = i32.saturate((self.living.body.y + f64(self.living.body.eyes)).floor())
         let z = i32.saturate(self.living.body.z.floor())
         return blocks.magic_light(x, y, z)
+    }
+
+    // Mob.aiStep checks the current tag. A mannequin runs LivingEntity.aiStep only.
+    fn burns_in_daylight(self) -> bool {
+        return (self.living.daylight_override ?? self.burns) and self.species != MANNEQUIN
     }
 
     // `Mob.burnUndead` (D437), `heard` the sounds before: alive where monsters burn, the light at
@@ -17919,33 +17926,20 @@ impl Mob {
             // `NearestItemSensor`: of the items its level found around it, nearest first, those
             // as near in the order found, the first it wants, nearer than 32, that it may see,
             // `hasLineOfSight`, its eyes to the item's; or none.
-            var order = List<(f64, usize)>()
+            var order = List<(f64, i32)>()
             for i in 0..self.near_items.len() {
                 let n = self.near_items[i]
                 if n.gone or not n.wanted {
                     continue
                 }
-                order.push((self.distance_sqr_to(n.x, n.y, n.z), i))
+                let d = self.distance_sqr_to(n.x, n.y, n.z)
+                if d < 1024.0 { order.push((d, i32.wrap(i))) }
             }
-            for i in 1..order.len() {
-                var j = i
-                while j > 0 {
-                    let (p, _) = order[j - 1]
-                    let (q, _) = order[j]
-                    if p <= q {
-                        break
-                    }
-                    order.swap(j - 1, j)
-                    j -= 1
-                }
-            }
+            sort_nearest(mut order)
             var found: i32? = none
             let who = self.looker()
-            for (d, i) in order {
-                if not (d < 1024.0) {
-                    continue
-                }
-                let n = self.near_items[i]
+            for (_, i) in order {
+                let n = self.near_items[usize.wrap(i)]
                 if sees(m, f, blocks, who.mover, who.x, who.eye_y, who.z, n.x, n.y + f64(n.eyes), n.z) {
                     found = some(n.id)
                     break
@@ -18943,7 +18937,7 @@ impl Mob {
                 // living entities it may see that may be, `targetFilter`; the nearest such within
                 // its range, if any, its target, looked at and walked to till it's as near as it
                 // stops. Breeding's filters are both `canBreed`.
-                if i.breed and not self.villager_can_breed() {
+                if i.breed and not self.can_breed(lf.loot) {
                     return false
                 }
                 let pick = if i.breed { PICK_BREEDABLE } else { PICK_SPECIES }
@@ -18998,7 +18992,7 @@ impl Mob {
             },
             Behavior.ShowTrades(_) => return self.shows_trades(brain),
             Behavior.TradeWithVillager(_) => return self.trades_with(mut brain, f, m, blocks),
-            Behavior.VillagerLove(_) => return self.breeding_possible(mut brain, f, m, blocks),
+            Behavior.VillagerLove(_) => return self.breeding_possible(mut brain, lf.loot, f, m, blocks),
             Behavior.LookAt(l) => {
                 // `SetEntityLookTarget`: the nearest it may see within its distance of the kind or
                 // mob category it looks at, looked at.
@@ -19539,7 +19533,7 @@ impl Mob {
                 return true
             },
             // `GoAndGiveItemsToTarget` and `StayCloseToTarget`, an allay's (CAL-207).
-            Behavior.GiveItems(_) => return self.allay_has_items(f) and self.allay_deposit(mut brain, f, blocks) != none,
+            Behavior.GiveItems(_) => return self.allay_has_items(f, lf.loot) and self.allay_deposit(mut brain, f, blocks) != none,
             Behavior.StayClose(c) => {
                 let (close, far, speed) = c
                 let t = self.allay_deposit(mut brain, f, blocks) else return false
@@ -20221,7 +20215,7 @@ impl Mob {
         if f.poi(state) != job_site_of(FARMER) {
             return
         }
-        self.ready_inventory(f)
+        self.ready_inventory(f, lf.loot)
         self.make_bread(f, sounds)
         self.compost_items(pos, lf, f, blocks, state, mut random, mut sounds)
     }
@@ -20240,7 +20234,7 @@ impl Mob {
         }
         self.remove_item_type("minecraft:wheat", make * 3)
         var slots = self.inventory.copy()
-        let left = add_to(mut slots, stack_of_count(stack_of(String("minecraft:bread")), make), f)
+        let left = add_to(mut slots, stack_of_count(stack_of(String("minecraft:bread")), make), f, none)
         self.inventory = slots
         let over = left else return
         let spilled = Spilled { x: self.living.body.x, y: self.living.body.y + 0.5, z: self.living.body.z, stack: over }
@@ -21281,13 +21275,13 @@ impl Mob {
     // `VillagerMakeLove.isBreedingPossible` (CAL-160): what it would breed with a villager, alive
     // and among its brain's visible living entities, which it may see, `targetIsValid`; and both
     // may breed, `canBreed`.
-    fn breeding_possible<B: CollisionBlocks>(mut self, brain: mut Brain, f: Facts, m: MovementStates, blocks: B) -> bool {
+    fn breeding_possible<B: CollisionBlocks>(mut self, brain: mut Brain, loot: Shared<Loot>?, f: Facts, m: MovementStates, blocks: B) -> bool {
         let id = brain.entity(MEMORY_BREED_TARGET) else return false
         let n = self.near_of(id) else return false
         if n.species != VILLAGER or not n.alive or not self.sees_near(mut brain, id, f, m, blocks) {
             return false
         }
-        return self.villager_can_breed() and n.can_breed
+        return self.can_breed(loot) and n.can_breed
     }
 
     /// Whether it may be about to do one of `choices`, `HEARS_*` bits, in its next turn.
@@ -21353,7 +21347,7 @@ impl Mob {
         }
         self.lock_gaze(mut brain, id)
         if now >= keep.child_at {
-            self.eat_and_digest(f)
+            self.eat_and_digest(f, lf.loot)
             self.told.push(Told.Digest(id))
             self.give_birth(n, lf, f, m, blocks, mut cache, min_y, sounds)
         } else if self.living.body.random.next_int_below(35) == 0 {
@@ -21409,18 +21403,18 @@ impl Mob {
     /// `Villager.eatAndDigestFood` (CAL-160): where it's hungry, its food under 12, its villager
     /// food eaten from its first slot on, one by one till it's full, `eatUntilFull`; then 12 of its
     /// food digested, `digestFood`.
-    pub fn eat_and_digest(mut self, f: Facts) {
-        self.ready_inventory(f)
+    pub fn eat_and_digest(mut self, f: Facts, loot: Shared<Loot>?) {
+        self.ready_inventory(f, loot)
         if self.food_level < 12 {
             let size = self.inventory.len()
             for i in 0..size {
                 let t = self.inventory[i].copy() else continue
                 // Its stack's own, `get(VILLAGER_FOOD)` (CAL-495).
-                let value = villager_food_of(t.copy()) ?? 0
+                let value = villager_food_of(t, loot) ?? 0
                 if value == 0 {
                     continue
                 }
-                let have = count_of(some(t.copy()))
+                let have = held_count(t)
                 var eaten = 0
                 while eaten < have and self.food_level < 12 {
                     self.food_level += value
@@ -21437,8 +21431,8 @@ impl Mob {
 
     /// Whether it may breed, `canBreed` (CAL-160): a villager's, `Villager.canBreed`; never any
     /// other mob, `AgeableMob`'s.
-    pub fn can_breed(self) -> bool {
-        return self.species == VILLAGER and self.villager_can_breed()
+    pub fn can_breed(self, loot: Shared<Loot>?) -> bool {
+        return self.food_and_breeding(loot).1
     }
 
     /// A villager's type, by its ID in `VILLAGER_TYPE`, plains for any other mob (CAL-160).
@@ -21545,7 +21539,7 @@ impl Mob {
     // a stack thrown to the other, `throwHalfStack`: of its food, where it has more than it needs,
     // `hasExcessFood`, and is a farmer or the other wants more, `wantsMoreFood`; of a farmer's
     // wheat, past half a stack; and of what it's willing to throw, `keep.trades`.
-    fn trade_with_villager_tick(mut self, brain: mut Brain, keep: Keep, now: i64, f: Facts, sounds: List<EntitySound>) {
+    fn trade_with_villager_tick(mut self, brain: mut Brain, keep: Keep, now: i64, loot: Shared<Loot>?, f: Facts, sounds: List<EntitySound>) {
         let id = brain.entity(MEMORY_INTERACTION_TARGET) else return
         let n = self.near_of(id) else return
         if self.distance_sqr_to(n.x, n.y, n.z) > 5.0 {
@@ -21553,18 +21547,18 @@ impl Mob {
         }
         self.lock_gaze(mut brain, id)
         self.gossip_with(brain, id, now, sounds.len())
-        self.ready_inventory(f)
+        self.ready_inventory(f, loot)
         let (_, profession, _) = self.living.data.villager(OWN + 1)
         let farmer = profession == FARMER
         let to = (n.x, n.y, n.z)
-        if self.food_points() >= 24 and (farmer or n.food < 12) {
-            self.throw_half_stack(f, List<String>(), true, to, sounds)
+        if self.food_points(loot) >= 24 and (farmer or n.food < 12) {
+            self.throw_half_stack(loot, f, List<String>(), true, to, sounds)
         }
         if farmer and self.inventory_count("minecraft:wheat") > 32 {
-            self.throw_half_stack(f, [String("minecraft:wheat")], false, to, sounds)
+            self.throw_half_stack(loot, f, [String("minecraft:wheat")], false, to, sounds)
         }
         if not keep.trades.is_empty() {
-            self.throw_half_stack(f, keep.trades.copy(), false, to, sounds)
+            self.throw_half_stack(loot, f, keep.trades, false, to, sounds)
         }
     }
 
@@ -21572,22 +21566,26 @@ impl Mob {
     // or, where `food`, with a `villager_food` of their own (CAL-495), with more than half the
     // most it stacks to, half of it, or with more than 24, all but 24, split off, `split`, and
     // thrown, `throwItem`.
-    fn throw_half_stack(mut self, f: Facts, kinds: List<String>, food: bool, to: (f64, f64, f64), sounds: List<EntitySound>) {
+    fn throw_half_stack(mut self, loot: Shared<Loot>?, f: Facts, kinds: List<String>, food: bool, to: (f64, f64, f64), sounds: List<EntitySound>) {
         for i in 0..self.inventory.len() {
             let t = self.inventory[i].copy() else continue
-            let wanted = if food { villager_food_of(t.copy()) != none } else { kinds.contains(held_name(some(t.copy()))) }
+            let wanted = if food { villager_food_of(t, loot) != none } else { kinds.contains(tag_item_name(t)) }
             if not wanted {
                 continue
             }
-            let have = count_of(some(t.copy()))
+            let have = held_count(t)
+            let limit = stack_limit_with(f, loot, t)
             var count = 0
-            if have > stack_limit(f, t.copy()) / 2 {
+            if have > limit / 2 {
                 count = have / 2
             } else if have > 24 {
                 count = have - 24
             } else {
                 continue
             }
+            // A stack of one can meet the threshold but split to nothing.
+            // Vanilla stops at that stack even when there's nothing to throw.
+            if count <= 0 { return }
             self.inventory[i] = some(stack_of_count(t.copy(), have - count))
             self.throw_item(stack_of_count(t, count), to, sounds)
             return
@@ -22071,7 +22069,7 @@ impl Mob {
         }
         // `JumpOnBed` never times out, `timedOut`.
         let out = if let Behavior.JumpOnBed(_) = kind { false } else { timed_out(d, now) }
-        var live = not out and self.still_on(mut brain, kind, d.keep, now, f, m, blocks)
+        var live = not out and self.still_on(mut brain, kind, d.keep, now, lf.loot, f, m, blocks)
         if live {
             if let Behavior.Dig(_) = kind {
                 // `Digging.canStillUse`'s: able to dig, `canDig`, and not in love (CAL-207).
@@ -22099,7 +22097,7 @@ impl Mob {
     }
 
     // Whether the behavior of the kind `kind` can go on, `canStillUse`.
-    fn still_on<B: CollisionBlocks>(mut self, brain: mut Brain, kind: Behavior, keep: Keep, now: i64, f: Facts, m: MovementStates, blocks: B) -> bool {
+    fn still_on<B: CollisionBlocks>(mut self, brain: mut Brain, kind: Behavior, keep: Keep, now: i64, loot: Shared<Loot>?, f: Facts, m: MovementStates, blocks: B) -> bool {
         match kind {
             // A sniffer's (CAL-207): `Scenting` and `FeelingHappy` while they last, `Sniffing` while
             // it may sniff, `Searching` while it may and is still walking to where it sniffed out,
@@ -22160,7 +22158,7 @@ impl Mob {
             Behavior.TradeWithVillager(_) => return self.trades_with(mut brain, f, m, blocks),
             Behavior.MakeLove(l) => return self.still_mating(mut brain, l, keep.child_at, now, f, m, blocks),
             // `VillagerMakeLove.canStillUse`: the baby's time not past, and breeding possible.
-            Behavior.VillagerLove(_) => return now <= keep.child_at and self.breeding_possible(mut brain, f, m, blocks),
+            Behavior.VillagerLove(_) => return now <= keep.child_at and self.breeding_possible(mut brain, loot, f, m, blocks),
             Behavior.GoToJobSite(_) => return brain.has(MEMORY_POTENTIAL_JOB_SITE),
             // `CelebrateVillagersSurvivedRaid.canStillUse`: while its raid's not stopped, still
             // among its level's (CAL-167) and not stopped in its tick as its celebration ended,
@@ -22210,7 +22208,7 @@ impl Mob {
             Behavior.Croak(_) => return keep.ticks < 60,
             // `PlayDead.canStillUse` (CAL-207): in water, its play dead ticks remembered.
             Behavior.PlayDead(_) => return self.living.body.in_water and brain.has(MEMORY_PLAY_DEAD_TICKS),
-            Behavior.GiveItems(_) => return self.allay_has_items(f) and self.allay_deposit(mut brain, f, blocks) != none,
+            Behavior.GiveItems(_) => return self.allay_has_items(f, loot) and self.allay_deposit(mut brain, f, blocks) != none,
             // `Shoot.canStillUse` and `LongJump.canStillUse` (CAL-207).
             // A warden's (CAL-207): digging till it's gone, the rest for their time.
             Behavior.Digging(_) => return not self.living.body.removed,
@@ -22279,7 +22277,7 @@ impl Mob {
             },
             Behavior.Croak(_) => keep.ticks += 1,
             Behavior.Tongue(_) => self.tongue_tick(mut brain, mut keep, mut sounds),
-            Behavior.GiveItems(g) => self.allay_give(mut brain, g, now, mut random, f, blocks, mut sounds),
+            Behavior.GiveItems(g) => self.allay_give(mut brain, g, now, mut random, f, blocks, mut sounds, lf.loot),
             Behavior.Roar(_) => {
                 // `Roar.tick` (CAL-207): its roar heard 3 loud once its delay's over, not again for
                 // 59 ticks.
@@ -22336,7 +22334,7 @@ impl Mob {
                 }
             },
             Behavior.Harvest(_) => self.harvest_tick(mut brain, mut keep, now, mut random, lf, f, blocks, mut sounds),
-            Behavior.Bonemeal(_) => self.bonemeal_tick(mut brain, mut keep, now, mut random, f, blocks, sounds),
+            Behavior.Bonemeal(_) => self.bonemeal_tick(mut brain, mut keep, now, mut random, f, blocks, sounds, lf.loot),
             Behavior.Swim(chance) => {
                 if self.living.body.random.next_float() < chance {
                     self.jump = true
@@ -22415,7 +22413,7 @@ impl Mob {
             },
             Behavior.ShowTrades(_) => self.show_trades_tick(mut brain, mut keep, items, mut sounds),
             Behavior.FollowTrader(speed) => self.follow_trader(mut brain, speed),
-            Behavior.TradeWithVillager(_) => self.trade_with_villager_tick(mut brain, keep, now, f, sounds),
+            Behavior.TradeWithVillager(_) => self.trade_with_villager_tick(mut brain, keep, now, lf.loot, f, sounds),
             Behavior.VillagerLove(_) => self.make_love_tick(mut brain, keep, now, lf, f, m, blocks, mut cache, min_y, sounds),
             Behavior.MakeLove(l) => self.mate_tick(mut brain, l, keep.child_at, now, blocks, sounds),
             Behavior.GoToJobSite(speed) => {
@@ -23474,8 +23472,8 @@ impl Mob {
     }
 
     // Whether its inventory holds anything, `hasItemToThrow` (CAL-207).
-    fn allay_has_items(mut self, f: Facts) -> bool {
-        self.ready_inventory(f)
+    fn allay_has_items(mut self, f: Facts, loot: Shared<Loot>?) -> bool {
+        self.ready_inventory(f, loot)
         for s in self.inventory {
             if s != none {
                 return true
@@ -23489,7 +23487,7 @@ impl Mob {
     // pickup's cooldown so many ticks; at a game time a multiple of 7 and a draw under 0.9 from
     // its level's random, its throw heard at a pitch drawn from them too, `THROW_SOUND_PITCHES`.
     // Then its liked player's `ALLAY_DROP_ITEM_ON_BLOCK`, `AllayDropped` (CAL-470).
-    fn allay_give<B: CollisionBlocks>(mut self, brain: mut Brain, g: (f32, i32), now: i64, random: mut TapedRandom, f: Facts, blocks: B, sounds: mut List<EntitySound>) {
+    fn allay_give<B: CollisionBlocks>(mut self, brain: mut Brain, g: (f32, i32), now: i64, random: mut TapedRandom, f: Facts, blocks: B, sounds: mut List<EntitySound>, loot: Shared<Loot>?) {
         let (_, cooldown) = g
         let t = self.allay_deposit(mut brain, f, blocks) else return
         let (tx, ty, tz) = self.tracked_place(t) ?? (self.living.body.x, self.living.body.y, self.living.body.z)
@@ -23498,7 +23496,7 @@ impl Mob {
         if not ((dx * dx + dy * dy + dz * dz).sqrt() < 3.0) {
             return
         }
-        self.ready_inventory(f)
+        self.ready_inventory(f, loot)
         var thrown: Tag? = none
         if self.inventory.len() > 0 {
             if let t0 = self.inventory[0].copy() {
@@ -23529,7 +23527,7 @@ impl Mob {
     // `Allay.wantsToPickUp` of `stack` (CAL-207): holding something, mob griefing on, room in its
     // inventory, `canAddItem`, and the same item as it holds with the same potion contents,
     // `allayConsidersItemEqual`.
-    fn allay_wants(self, f: Facts, stack: Tag) -> bool {
+    fn allay_wants(self, f: Facts, stack: Tag, loot: Shared<Loot>?) -> bool {
         let held = self.living.equipment[0].copy() else return false
         if not self.mob_griefing or tag_item_name(held) != tag_item_name(stack) {
             return false
@@ -23537,7 +23535,7 @@ impl Mob {
         if potion_contents_of(held) != potion_contents_of(stack) {
             return false
         }
-        return self.has_room_for(f, stack)
+        return self.has_room_for(f, stack, loot)
     }
 
     // `Allay.mobInteract` (CAL-207), none where it does as a mob does. Holding nothing, given what
@@ -25274,26 +25272,26 @@ impl Mob {
             return self.not_holding_loved(lf)
         }
         if item == "minecraft:gold_nugget" {
-            return self.has_room_for(f, stack)
+            return self.has_room_for(f, stack, lf.loot)
         }
         if lf.piglin_food.contains(item) {
-            return not brain.has(MEMORY_ATE_RECENTLY) and self.has_room_for(f, stack)
+            return not brain.has(MEMORY_ATE_RECENTLY) and self.has_room_for(f, stack, lf.loot)
         }
         if not lf.piglin_loved.contains(item) {
             let slot = self.slot_for(items, stack)
             return self.can_replace(lf, items, stack, self.living.equipment[slot].copy(), slot)
         }
-        return self.not_holding_loved(lf) and self.has_room_for(f, stack)
+        return self.not_holding_loved(lf) and self.has_room_for(f, stack, lf.loot)
     }
 
     // `SimpleContainer.canAddItem` of `stack` to its inventory: an empty slot, or one with the same
     // item and components not full (CAL-200). The slots are looked at where they are, as a mob asks
     // this of every item its sensor finds.
-    fn has_room_for(self, f: Facts, stack: Tag) -> bool {
+    fn has_room_for(self, f: Facts, stack: Tag, loot: Shared<Loot>?) -> bool {
         if not self.inventory_read {
-            return room_in(self.inventory_slots(f), f, stack)
+            return room_in(self.inventory_slots(f, loot), f, stack, loot)
         }
-        return room_in(self.inventory, f, stack)
+        return room_in(self.inventory, f, stack, loot)
     }
 
     // `PiglinAi.isNotHoldingLovedItemInOffHand` (CAL-200).
@@ -25334,7 +25332,7 @@ impl Mob {
                 self.live_ai[0].brain = some(brain)
             }
         } else if self.equip_if_possible(lf, items, taken.copy(), mut sounds) == none {
-            self.put_in_inventory(f, taken)
+            self.put_in_inventory(f, taken, lf.loot)
         }
         return count
     }
@@ -25367,10 +25365,10 @@ impl Mob {
     // all the same, as `throwItemsTowardRandomPos` is given a list of the empty stack, which isn't
     // an empty list: the place drawn, its off hand swung and an empty item made, gone in its first
     // tick (CAL-752).
-    fn put_in_inventory(mut self, f: Facts, stack: Tag) {
-        self.ready_inventory(f)
+    fn put_in_inventory(mut self, f: Facts, stack: Tag, loot: Shared<Loot>?) {
+        self.ready_inventory(f, loot)
         var slots = self.inventory.copy()
-        let left = add_to(mut slots, stack, f)
+        let left = add_to(mut slots, stack, f, loot)
         self.inventory = slots
         self.scatter.push(left ?? empty_stack())
     }
@@ -25433,7 +25431,7 @@ impl Mob {
                 return (List<Tag>(), bartering, none)
             }
             if self.equip_if_possible(lf, items, stack.copy(), mut sounds) == none {
-                self.put_in_inventory(f, stack)
+                self.put_in_inventory(f, stack, lf.loot)
             }
             return (List<Tag>(), false, none)
         }
@@ -25445,7 +25443,7 @@ impl Mob {
         var thrown = List<Tag>()
         let main = self.living.equipment[0].copy() ?? empty_stack()
         if lf.piglin_loved.contains(held_name(some(main.copy()))) {
-            self.put_in_inventory(f, main)
+            self.put_in_inventory(f, main, lf.loot)
         } else {
             thrown.push(main)
         }
@@ -26169,7 +26167,7 @@ impl Mob {
 
     // `Villager.hasFarmSeeds`: whether its inventory holds a seed in `#villager_plantable_seeds`.
     fn has_farm_seeds(mut self, lf: LivingFacts, f: Facts) -> bool {
-        self.ready_inventory(f)
+        self.ready_inventory(f, lf.loot)
         for s in self.inventory {
             let t = s else continue
             let item = held_name(some(t.copy()))
@@ -26187,7 +26185,7 @@ impl Mob {
     // places a block, its block's state set and updated there, which its level does; the crop's
     // planting sound played from the block's corner, as vanilla plays it; and one seed fewer.
     fn plant_at(mut self, lf: LivingFacts, f: Facts, x: i32, y: i32, z: i32, sounds: mut List<EntitySound>) {
-        self.ready_inventory(f)
+        self.ready_inventory(f, lf.loot)
         for i in 0..self.inventory.len() {
             let t = self.inventory[i].copy() else continue
             let item = held_name(some(t))
@@ -26254,13 +26252,13 @@ impl Mob {
     // and one bone meal fewer; its particles shown, level event 1505 with 15; then its next crop
     // picked, the one grown read as it is now, looked at and walked to, its next go 40 ticks on.
     // Only crops are picked, so what's no crop there now takes none. Its ticks worked counted.
-    fn bonemeal_tick<B: CollisionBlocks>(mut self, brain: mut Brain, keep: mut Keep, now: i64, random: mut TapedRandom, f: Facts, blocks: B, sounds: List<EntitySound>) {
+    fn bonemeal_tick<B: CollisionBlocks>(mut self, brain: mut Brain, keep: mut Keep, now: i64, random: mut TapedRandom, f: Facts, blocks: B, sounds: List<EntitySound>, loot: Shared<Loot>?) {
         let t = keep.last_target else return
         let (x, y, z) = t
         if now < keep.next_start or not self.near_middle(BlockPos { x: x, y: y, z: z }, 1.0) {
             return
         }
-        self.ready_inventory(f)
+        self.ready_inventory(f, loot)
         var slot: usize? = none
         for i in 0..self.inventory.len() {
             if let s = self.inventory[i] {
@@ -27071,22 +27069,23 @@ impl Mob {
         return self.best_place(lf, f, blocks, tries)
     }
 
-    // `Villager.canBreed`: its food and its inventory's food points, 12 at least, awake and grown,
-    // its age 0.
-    fn villager_can_breed(self) -> bool {
-        if self.age != 0 or self.living.sleeping != none {
-            return false
+    /// The two things other villagers see about its food, from one inventory scan. Sharing
+    /// considers only the stacks. `Villager.canBreed` also counts food already eaten.
+    pub fn food_and_breeding(self, loot: Shared<Loot>?) -> (i32, bool) {
+        if self.species != VILLAGER {
+            return (0, false)
         }
-        return self.food_level + self.food_points() >= 12
+        let points = self.food_points(loot)
+        return (points, self.age == 0 and self.living.sleeping == none and self.food_level + points >= 12)
     }
 
     /// A villager's inventory's food points, `countFoodPointsInInventory` (CAL-160): each stack of
     /// a villager food so many times its stack's `villager_food` component's `nutrition`,
     /// `villager_food_of` (CAL-495).
-    pub fn food_points(self) -> i32 {
+    pub fn food_points(self, loot: Shared<Loot>?) -> i32 {
         var points = 0
         for t in self.stacks() {
-            let nutrition = villager_food_of(t.copy()) ?? 0
+            let nutrition = villager_food_of(t, loot) ?? 0
             let Tag.Compound(c) = t else continue
             points += nutrition * int_or(c, "count", 1)
         }
@@ -27117,7 +27116,7 @@ impl Mob {
 
     // Its inventory.s slots, as many as `inventory_size` has: as read, or, where what it saved is
     // still to read, as `fromItemList` reads it, each stack added in turn, `addItem`, to empty slots.
-    fn inventory_slots(self, f: Facts) -> List<Tag?> {
+    fn inventory_slots(self, f: Facts, loot: Shared<Loot>?) -> List<Tag?> {
         if self.inventory_read {
             return self.inventory.copy()
         }
@@ -27126,7 +27125,7 @@ impl Mob {
             slots.push(none)
         }
         for t in self.stacks() {
-            _ = add_to(mut slots, t, f)
+            _ = add_to(mut slots, t, f, loot)
         }
         return slots
     }
@@ -27139,11 +27138,11 @@ impl Mob {
 
     /// A villager's inventory read from what it saved, where it's still to read, as `fromItemList`
     /// reads it.
-    pub fn ready_inventory(mut self, f: Facts) {
+    pub fn ready_inventory(mut self, f: Facts, loot: Shared<Loot>?) {
         if self.inventory_read {
             return
         }
-        self.inventory = self.inventory_slots(f)
+        self.inventory = self.inventory_slots(f, loot)
         _ = self.kept.remove("Inventory")
         self.inventory_read = true
     }
@@ -27198,18 +27197,18 @@ impl Mob {
     /// its most or 99, `limitSize`; its chest taken off where it's given nothing, put on where it's
     /// given a chest, its slots made again either way where it changed, `setChest` and
     /// `createInventory`, nothing heard, and refused for anything else.
-    pub fn put_own_slot(mut self, f: Facts, at: OwnSlot, stack: Tag?) -> bool {
+    pub fn put_own_slot(mut self, f: Facts, at: OwnSlot, stack: Tag?, loot: Shared<Loot>?) -> bool {
         match at {
             OwnSlot.Inventory(k) => {
-                self.ready_inventory(f)
+                self.ready_inventory(f, loot)
                 while self.inventory.len() < self.inventory_size() {
                     self.inventory.push(none)
                 }
-                self.inventory[k] = limited(f, stack)
+                self.inventory[k] = limited(f, stack, loot)
                 return true
             },
             OwnSlot.Chest(k) => {
-                self.chest_items[k] = limited(f, stack)
+                self.chest_items[k] = limited(f, stack, loot)
                 return true
             },
             OwnSlot.Chested => {
@@ -27238,7 +27237,7 @@ impl Mob {
     /// `canAddItem`: an empty slot, or one of the same item and components short of its most.
     pub fn villager_wants<W: Wearing>(self, lf: LivingFacts, f: Facts, items: W, stack: Tag) -> bool {
         if self.species == ALLAY {
-            return self.allay_wants(f, stack)
+            return self.allay_wants(f, stack, lf.loot)
         }
         let item = tag_item_name(stack)
         var wanted = lf.villager_picks_up.contains(item) or items.worn_component(stack, String("minecraft:villager_food")) != none
@@ -27249,16 +27248,16 @@ impl Mob {
         if not wanted {
             return false
         }
-        return self.has_room_for(f, stack)
+        return self.has_room_for(f, stack, lf.loot)
     }
 
     /// `InventoryCarrier.pickUpItem` of `stack` into a villager's inventory (CAL-160), where it has
     /// room, `addItem`: how many of it went in.
-    pub fn pick_up_into(mut self, stack: Tag, f: Facts) -> i32 {
-        self.ready_inventory(f)
+    pub fn pick_up_into(mut self, stack: Tag, f: Facts, loot: Shared<Loot>?) -> i32 {
+        self.ready_inventory(f, loot)
         let count = count_of(some(stack.copy()))
         var slots = self.inventory.copy()
-        let left = add_to(mut slots, stack, f)
+        let left = add_to(mut slots, stack, f, loot)
         self.inventory = slots
         return count - count_of(left)
     }
@@ -29718,7 +29717,7 @@ impl Mob {
                 answer = self.squid_flee_goal(mut n, call, f, blocks, players)
             },
             Goal.Puff(_) => {
-                answer = self.puff_goal(call, players)
+                answer = self.puff_goal(call, lf, players)
             },
             Goal.CubeAttack(left) => {
                 answer = self.cube_attack_goal(mut left, call, players)
@@ -43345,8 +43344,8 @@ impl Mob {
 
     /// What binding's curse kept on the zombie villager it's cured from, `held_back`, each put in
     /// its inventory's slot (CAL-280).
-    pub fn take_bound(mut self, f: Facts, held_back: List<(usize, Tag)>) {
-        self.ready_inventory(f)
+    pub fn take_bound(mut self, f: Facts, held_back: List<(usize, Tag)>, loot: Shared<Loot>?) {
+        self.ready_inventory(f, loot)
         for (i, stack) in held_back {
             if i < self.inventory.len() {
                 self.inventory[i] = some(stack.copy())
@@ -47083,9 +47082,8 @@ impl Mob {
         return true
     }
 
-    /// A sheep dyed, `DyeItem.interactLivingEntity` (CAL-179): one alive with its wool whose
-    /// colour isn't `color`, a dye's `minecraft:dye`, of that colour now, `setColor`; whether it
-    /// was.
+    /// Changes a live sheep's wool colour if it differs. `Sheep.mobInteract` checks the
+    /// held item's tag before trying its `minecraft:dye` colour.
     pub fn dyed(mut self, color: i32) -> bool {
         if self.species != SHEEP or not self.living.alive() or self.sheared() or self.color() == color {
             return false
@@ -48383,15 +48381,15 @@ impl Mob {
     /// Common saved fields for selectors and predicates. Unknown fields still need the full save.
     pub fn saved_field(self, key: String) -> (bool, Tag?) {
         return match key {
-            "IsBaby" if self.zombie_class() or self.species == ZOGLIN or self.species == PIGLIN => (true, some(flag_tag(self.baby()))),
-            "VillagerData" if self.species == VILLAGER or self.species == ZOMBIE_VILLAGER => (true, some(self.saved_villager_data())),
+            "IsBaby" => (true, if self.zombie_class() or self.species == ZOGLIN or self.species == PIGLIN { some(flag_tag(self.baby())) } else { none }),
+            "VillagerData" => (true, if self.species == VILLAGER or self.species == ZOMBIE_VILLAGER { some(self.saved_villager_data()) } else { none }),
             "Inventory" if self.species == VILLAGER => (true, some(Tag.List(self.stacks()))),
             "PersistenceRequired" => (true, some(flag_tag(self.persistence_required))),
             "CanPickUpLoot" => (true, some(flag_tag(self.picks_up_loot()))),
             "NoAI" => (true, if self.no_ai() { some(flag_tag(true)) } else { none }),
             "DeathTime" => (true, some(Tag.Short(i16.wrap(self.living.death_time)))),
-            "Age" if self.saves_age() or self.species == TADPOLE => (true, some(Tag.Int(self.age))),
-            "ForcedAge" if self.saves_age() => (true, some(Tag.Int(self.forced_age))),
+            "Age" => (true, if self.saves_age() or self.species == TADPOLE { some(Tag.Int(self.age)) } else { none }),
+            "ForcedAge" => (true, if self.saves_age() { some(Tag.Int(self.forced_age)) } else { none }),
             _ => self.living.body.saved_field(key),
         }
     }
@@ -51260,9 +51258,9 @@ pub enum OwnSlot {
 
 // `stack` as `SimpleContainer.setItem` keeps it, `limitSize`: no more than its most or 99
 // (CAL-490).
-fn limited(f: Facts, stack: Tag?) -> Tag? {
+fn limited(f: Facts, stack: Tag?, loot: Shared<Loot>?) -> Tag? {
     let s = stack else return none
-    let most = min_i32(99, stack_limit(f, s.copy()))
+    let most = min_i32(99, stack_limit_with(f, loot, s.copy()))
     if count_of(some(s.copy())) > most {
         return some(stack_of_count(s, most))
     }
@@ -51270,9 +51268,9 @@ fn limited(f: Facts, stack: Tag?) -> Tag? {
 }
 
 // `SimpleContainer.addItem` of `stack` to `slots`, as `add_limited` adds it, its item's stack
-// size as `f` has it.
-fn add_to(slots: mut List<Tag?>, stack: Tag, f: Facts) -> Tag? {
-    return add_limited(mut slots, stack.copy(), min_i32(99, stack_limit(f, stack)))
+// size as `loot` or `f` has it.
+fn add_to(slots: mut List<Tag?>, stack: Tag, f: Facts, loot: Shared<Loot>?) -> Tag? {
+    return add_limited(mut slots, stack.copy(), min_i32(99, stack_limit_with(f, loot, stack)))
 }
 
 // `SimpleContainer.addItem` of `stack` to `slots`, where a stack of its item holds `most`, the
@@ -51310,14 +51308,22 @@ fn add_limited(slots: mut List<Tag?>, stack: Tag, most: i32) -> Tag? {
 }
 
 // Whether one of `slots` is empty, or has a stack like `stack` that isn't full.
-fn room_in(slots: List<Tag?>, f: Facts, stack: Tag) -> bool {
+fn room_in(slots: List<Tag?>, f: Facts, stack: Tag, loot: Shared<Loot>?) -> bool {
     for s in slots {
         let t = s else return true
-        if same_held_components(t, stack) and held_count(t) < stack_limit(f, t) {
+        if same_held_components(t, stack) and held_count(t) < stack_limit_with(f, loot, t) {
             return true
         }
     }
     return false
+}
+
+// `ItemStack.getMaxStackSize` of `stack`, honoring plugin item defaults when `loot` is available.
+fn stack_limit_with(f: Facts, loot: Shared<Loot>?, stack: Tag) -> i32 {
+    if let l = loot {
+        return l.value.items.max_stack_size(stack)
+    }
+    return stack_limit(f, stack)
 }
 
 // `ItemStack.getMaxStackSize` of `stack`: its own `max_stack_size` where its components set it, 1
@@ -51328,6 +51334,9 @@ fn stack_limit(f: Facts, stack: Tag) -> i32 {
 
 // `ItemStack.getMaxStackSize` of `stack` as `lf` has its item's (CAL-1093), as `stack_limit`.
 fn stack_limit_in(lf: LivingFacts, stack: Tag) -> i32 {
+    if let l = lf.loot {
+        return l.value.items.max_stack_size(stack)
+    }
     return own_stack_limit(stack.copy()) ?? lf.max_stack_size(held_name(some(stack.copy())))
 }
 
@@ -51398,19 +51407,20 @@ fn villager_food(id: String) -> i32 {
 
 /// The `nutrition` of the stack `t`'s `villager_food`, `get(VILLAGER_FOOD)` (CAL-495): its patch's,
 /// where it adds one or takes its item's away, else its item's own; none where it has none.
-pub fn villager_food_of(t: Tag) -> i32? {
+pub fn villager_food_of(t: Tag, loot: Shared<Loot>?) -> i32? {
+    if let l = loot {
+        let component = l.value.items.component(t, String("minecraft:villager_food")) else return none
+        return villager_nutrition(component)
+    }
+    // Worlds without a registry have only the stack patch and the four built-in foods.
     let Tag.Compound(m) = t else return none
     if m.contains("components") {
         if let Tag.Compound(patch) = m["components"] {
             if patch.contains("!minecraft:villager_food") {
                 return none
             }
-            if patch.contains("minecraft:villager_food") {
-                let Tag.Compound(food) = patch["minecraft:villager_food"] else return none
-                if not food.contains("nutrition") {
-                    return none
-                }
-                return food["nutrition"].number_int()
+            if let component = patch.find("minecraft:villager_food") {
+                return villager_nutrition(component)
             }
         }
     }
@@ -51418,8 +51428,14 @@ pub fn villager_food_of(t: Tag) -> i32? {
         return none
     }
     let Tag.Str(id) = m["id"] else return none
-    let nutrition = villager_food(id.copy())
+    let nutrition = villager_food(id)
     return if nutrition > 0 { some(nutrition) } else { none }
+}
+
+fn villager_nutrition(component: Tag) -> i32? {
+    let Tag.Compound(food) = component else return none
+    let value = food.find("nutrition") else return none
+    return value.number_int()
 }
 
 /// How what's `width` by `height`, turned `yaw`, asleep in the bed at bx, by, bz gets up within

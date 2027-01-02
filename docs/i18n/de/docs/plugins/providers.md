@@ -422,7 +422,7 @@ Die Tabelle nennt für jeden Provider das erforderliche Feature. Mit `has_featur
 
 | Provider | Feature | Operationen | Zuständigkeit |
 | --- | --- | --- | --- |
-| `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure`, 3 `init`, 4 `shutdown` | Chunk-Generierung einer Dimension, vollständig oder schrittweise. Siehe [Weltgenerierung](worldgen.md). |
+| `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure`, 3 `init`, 4 `shutdown`, 5 `locate_biome`, 6 `base_height` | Chunk-Generierung einer Dimension, vollständig oder schrittweise. Siehe [Weltgenerierung](worldgen.md). |
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Die älteren Speicheroperationen für ganze Chunks lassen sich nicht übernehmen. Stelle den Speicher einer Welt stattdessen mit `storage_claim` bereit. Für die Speicherdateien stehen `storage_file_read_at`, `storage_file_write_at` und `storage_file_size` zur Verfügung. Bei jedem Speicheraufruf liefert `storage_current_handle` das Speicher-Handle. Siehe [Chunk-Speicher](../../../../plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | KI eines Mob-Typs mit einer Lese- und einer Änderungsphase sowie von Plugins hinzugefügte KI-Ziele. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Wegsuche und Knotenkosten für Mobs. |

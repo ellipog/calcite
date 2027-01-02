@@ -20,13 +20,13 @@ import plugin.abi_v1.{
     ABI_VERSION, AbiHandle, CAP_SESSION_OP, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
-    MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
+    MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
     STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, TaskInfo,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
 import plugin.packs.{listed, pack_address}
-import plugin.abi_v1.{Uuid as PluginUuid}
+import plugin.abi_v1.{Location, PERMISSION_DEFAULT_OP_LEVEL_4, Uuid as PluginUuid}
 import std.fs.{is_file, read_part}
 import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
 import plugin.config.{PluginConfig}
@@ -47,6 +47,7 @@ import server.saving.{Save, Saving}
 import std.bytes.{u32_le}
 import std.crypto.{random_bytes}
 import std.path.{join}
+import worldgen.kept_data.{Kept}
 
 const MAX_CHUNK_EVENT_SERIAL: u32 = (1 << 23) - 1
 
@@ -205,6 +206,31 @@ fn description_limits_are_independent_of_plugin_discovery() {
     subject.depends.push(Dependency { id: "extra", req: VersionReq.parse("*")!, soft: true })
     host.plugin_started(subject)
     assert(host.plugin_description(ctx, "shop", mut out) == STATUS_BUDGET_EXCEEDED)
+}
+
+@test
+fn ending_replies_preserves_order_and_slot_ownership() {
+    var host = ServiceHost.new(String(), String(), 0, false, Snapshot {})
+    let first = host.begin(String("example"), 1, none, false, [])
+    assert(host.end_replies(first).is_empty())
+    let next = host.begin(String("example"), 1, none, false, [])
+    assert(first.slot() == next.slot())
+    for i in 0..16 { _ = host.stage_reply(next, [u8.wrap(i)], i % 2 == 1) }
+    assert(host.end_replies(first).is_empty())
+    let replies = host.end_replies(next)
+    assert(replies.len() == 16)
+    for (i, reply) in replies.enumerate() {
+        assert(reply.0 == [u8.wrap(i)] and reply.1 == (i % 2 == 1))
+    }
+    assert(host.end_replies(next).is_empty())
+
+    let dirty = host.begin(String("example"), 1, none, false, [])
+    _ = host.stage_reply(dirty, [1u8], false)
+    _ = host.stage_broadcast(dirty, [2u8], String())
+    _ = host.stage_reply(dirty, [3u8], true)
+    assert(host.end_replies(dirty) == [([1u8], false), ([3u8], true)])
+    assert(host.broadcasts.len() == 1 and host.broadcasts[0].text == [2u8])
+    assert(host.end_replies(dirty).is_empty() and host.broadcasts.len() == 1)
 }
 
 @test
@@ -880,8 +906,19 @@ pub struct Aside {
     dialog: Tag? = none
 }
 
+/// The destination being checked during one placement event. The player has no session yet.
+pub struct ArrivingPlayer {
+    pub player: u64
+    pub id: Uuid
+    pub level: i32
+    pub mode: u32
+    pub location: Location
+    pub dimension: String
+}
+
 /// The services, behind `HostV1`.
 pub struct ServiceHost {
+    pub arriving: ArrivingPlayer? = none
     pub store: Store
     pub permissions: Permissions
     pub commands: CommandRegistry
@@ -1300,7 +1337,7 @@ impl ServiceHost {
             if p.granted & (1u64 << CAP_SESSION_OP) != 0 { return true }
         }
         // An operator of the command's level has it all the same.
-        if not self.told_in_vain.contains(plugin) and self.permissions.above(node, self.world.op_level(player)) {
+        if not self.told_in_vain.contains(plugin) and self.permissions.above(node, self.permission_level(player)) {
             self.told_in_vain.insert(plugin.copy())
             self.in_vain.push((plugin.copy(), command_of(node)))
         }
@@ -1618,6 +1655,23 @@ impl ServiceHost {
         return problems
     }
 
+    /// Makes what worldgen providers kept with the chunk at `x`, `z` of `world` their plugins' own
+    /// saved data of it, in place of any it had: what went wrong, for each that couldn't be
+    /// (CAL-2663).
+    pub fn keep_generated(mut self, world: String, x: i32, z: i32, kept: List<Kept>) -> List<String> {
+        var problems = List<String>()
+        for record in kept {
+            var nbt = List<u8>()
+            var direct: Pending? = none
+            let status = match record.value.write_any(mut nbt) {
+                ok => self.store.write(self.files, mut direct, record.plugin, Owner.Chunk(world.copy(), x, z), LIFETIME_SAVED, record.key, nbt),
+                err(_) => STATUS_BAD_LAYOUT,
+            }
+            if status < 0 { problems.push("{record.plugin} couldn't keep '{record.key}' with chunk [{x}, {z}] in {world}: status {status}") }
+        }
+        return problems
+    }
+
     /// Lets go of `owner` as it goes away, a player logging out, an entity removed or a chunk
     /// unloading: its session records and tasks are dropped, and its saved records unloaded once
     /// they're flushed.
@@ -1776,8 +1830,9 @@ impl ServiceHost {
     // Release the services before entering another guest. It gets a separate invocation
     // and can read its own config and data without aliasing the caller's borrow.
     pub fn permission_query(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> Uuid ! i32 {
-        if not player.is(HANDLE_PLAYER) { fail STATUS_BAD_HANDLE }
-        let id = self.world.player_uuid(player.raw) else fail STATUS_STALE_HANDLE
+        let id = try self.permission_subject(player)
+        // A redirect can change the world before admission in the same tick.
+        if self.is_arriving(player.raw) { return id }
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
         if not self.caches.contains(key) { self.caches.insert(key, RegionCache.new()) }
         self.caches[key].begin(u64.wrap(self.elapsed))
@@ -1788,8 +1843,9 @@ impl ServiceHost {
     }
 
     pub fn permission_vote(mut self, ctx: CtxToken, player: AbiHandle, node: String, answer: Answer) -> i32 {
+        if self.is_arriving(player.raw) { return self.permission_vote_default(player, node, PERMISSION_DEFAULT_OP_LEVEL_4, answer) }
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
-        let level = self.world.op_level(player.raw)
+        let level = self.permission_level(player.raw)
         return if self.permissions.decide(mut self.caches[key], player.raw, level, node, answer) { 1 } else { 0 }
     }
 
@@ -1816,16 +1872,46 @@ impl ServiceHost {
         let has = match answer {
             Answer.Granted => true,
             Answer.Denied => false,
-            Answer.Default => default_allows(self.permissions.default_or(node, granted_to), self.world.op_level(player.raw)),
+            Answer.Default => default_allows(self.permissions.default_or(node, granted_to), self.permission_level(player.raw)),
         }
         return if has { 1 } else { 0 }
+    }
+
+    pub fn is_arriving(self, player: u64) -> bool {
+        return if let a = self.arriving { a.player == player } else { false }
+    }
+
+    /// Only the voting provider may read its records by this handle. A refusal never
+    /// starts a session or holds a new file open until the player next connects.
+    pub fn arriving_record(mut self, ctx: CtxToken, lifetime: u32, name: String, out: mut List<u8>) -> i32 {
+        if lifetime == LIFETIME_SESSION {
+            out = []
+            return 0
+        }
+        let plugin = self.plugin_of(ctx)
+        let owner = Owner.Player(self.arriving!.id)
+        let held = self.store.knows_file(owner.file(plugin))
+        let loaded = self.reach_file(plugin, owner)
+        if loaded { out = self.store.read(self.files, plugin, owner, lifetime, name) }
+        if not held { self.store.unload(plugin, owner) }
+        return if loaded { i32.wrap(u64(out.len())) } else { STATUS_IO_ERROR }
     }
 
     /// The UUID of the player `player` names, for a permission provider to be asked about.
     pub fn permission_subject(self, player: AbiHandle) -> Uuid ! i32 {
         if not player.is(HANDLE_PLAYER) { fail STATUS_BAD_HANDLE }
+        if let a = self.arriving {
+            if a.player == player.raw { return a.id }
+        }
         let id = self.world.player_uuid(player.raw) else fail STATUS_STALE_HANDLE
         return id
+    }
+
+    fn permission_level(self, player: u64) -> i32 {
+        if let a = self.arriving {
+            if a.player == player { return a.level }
+        }
+        return self.world.op_level(player)
     }
 
     /// The operator level of the player `id`, whose handle is `online` where they're on the server.
@@ -1876,22 +1962,30 @@ impl ServiceHost {
     /// `end`, giving only its replies. Most calls leave nothing to commit, and theirs end where they are.
     pub fn end_replies(mut self, token: CtxToken) -> List<(List<u8>, bool)> {
         let idx = usize(token.slot())
+        var clean = false
         if idx < self.calls.len() and self.nested.is_empty() and self.held.is_empty() and not token.in_load() {
-            var clean = false
-            var replies = List<(List<u8>, bool)>()
+            var empty = true
             if let c = self.calls[idx] {
-                if c.token.raw == token.raw and not c.dirty {
-                    clean = true
-                    if not c.replies.is_empty() { replies = c.replies.copy() }
-                }
+                clean = c.token.raw == token.raw and not c.dirty
+                empty = c.replies.is_empty()
             }
-            if clean {
+            if clean and empty {
                 self.calls[idx] = none
                 self.free_slots.push(token.slot())
-                return replies
+                return []
             }
         }
-        return if let call = self.finish(token, true) { call.replies.copy() } else { [] }
+        return self.finish_replies(token, clean)
+    }
+
+    // Keep the whole call off the common path where there is nothing to return or commit.
+    fn finish_replies(mut self, token: CtxToken, clean: bool) -> List<(List<u8>, bool)> {
+        if clean {
+            let call = self.calls[usize(token.slot())].take()!
+            self.free_slots.push(token.slot())
+            return call.replies
+        }
+        return if let call = self.finish(token, true) { call.replies } else { [] }
     }
 
     /// Ends a failed invocation without publishing its load result or exports.
@@ -2198,6 +2292,10 @@ impl ServiceHost {
         return self.folders.run(self.plugin_of(ctx), ask)
     }
 
+    pub fn world_templates(mut self, ctx: CtxToken) -> FolderAnswer {
+        return self.folders.list_templates(self.plugin_of(ctx))
+    }
+
     // Packet callbacks can schedule work before the global phase extracts due tasks.
     pub fn start_tick(mut self, elapsed: i64, game_time: i64, now_ms: i64) {
         self.elapsed = elapsed
@@ -2236,8 +2334,8 @@ impl ServiceHost {
     }
 
     /// The tick's cut: the async completions since the last, through `tape`, the input log.
-    pub fn cut<T: IoTape>(mut self, tape: mut T) -> List<Completion> {
-        return self.io.cut(mut tape)
+    pub fn cut<T: IoTape>(mut self, tape: mut T, waiting: List<u64> = []) -> List<Completion> {
+        return self.io.cut(mut tape, waiting)
     }
 
     /// Makes `c`'s result current for `async_result` while calling the plugin with `c`.
@@ -2908,11 +3006,8 @@ impl HostV1 for ServiceHost {
     }
 
     fn permission_check(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> i32 {
-        if not player.is(HANDLE_PLAYER) {
-            return STATUS_BAD_HANDLE
-        }
-        let id = self.world.player_uuid(player.raw) else return STATUS_STALE_HANDLE
-        let level = self.world.op_level(player.raw)
+        let id = match self.permission_subject(player) { ok(id) => id, err(status) => return status }
+        let level = self.permission_level(player.raw)
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
         if not self.caches.contains(key) {
             self.caches.insert(key, RegionCache.new())

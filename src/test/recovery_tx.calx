@@ -1,0 +1,328 @@
+/// Single-owner recovery validation, independent of the plugin's native or Wasm transport.
+module test.recovery_tx
+
+import java.uuid.{Uuid}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Accounter, Tag, read_any}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.inventory_capture.{CaptureMenu, CaptureState}
+import server.recovery_tx.{recovery_baseline, recovery_digest, recovery_lookup, recovery_operation, recovery_plan, recovery_record, recovery_result, recovery_saveable, recovery_status}
+import world.entity_data.{player_data}
+import world.inventory.{EnderChest, Inventory}
+import world.player_status.{MAX_XP_LEVEL, Status, read_status, write_status}
+
+fn owner() -> Uuid {
+    return Uuid.new(1, 2)
+}
+
+fn stone(count: i32) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("id", Tag.Str("minecraft:stone"))
+    fields.insert("count", Tag.Int(count))
+    return Tag.Compound(fields)
+}
+
+fn snapshot(items: ItemCodecs, inventory: Inventory) -> Tag {
+    return with_menu(items, inventory, CaptureMenu())
+}
+
+fn with_menu(items: ItemCodecs, inventory: Inventory, menu: CaptureMenu) -> Tag {
+    var state = CaptureState()
+    let status = Status { xp_level: 5, xp_progress: 0.25f32, xp_total: 137 }
+    return state.capture(items, owner(), "minecraft:overworld", 17, 22, inventory, EnderChest.empty(),
+        0, status, menu, [])!
+}
+
+fn field(tag: Tag, name: String, value: Tag) -> Tag {
+    let Tag.Compound(fields) = tag else panic("expected compound")
+    var next = fields.copy()
+    next.insert(name.copy(), value.copy())
+    return Tag.Compound(next)
+}
+
+fn cell(tag: Tag, area: String, slot: usize, value: Tag) -> Tag {
+    let Tag.Compound(fields) = tag else panic("expected snapshot")
+    let Tag.List(rows) = fields.find(area) else panic("expected cells")
+    var next = rows.copy()
+    next[slot] = value.copy()
+    return field(tag, area, Tag.List(next))
+}
+
+fn request(mode: String, before: Tag, key: String, value: Tag, compensation: bool = false, operation: i64 = 1) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("mode", Tag.Str(mode.copy()))
+    fields.insert("operation", Tag.Long(operation))
+    fields.insert("expected", before.copy())
+    fields.insert(key.copy(), value.copy())
+    if compensation { fields.insert("compensation", Tag.Byte(1i8)) }
+    return Tag.Compound(fields)
+}
+
+fn refuses(items: ItemCodecs, req: Tag, live: Tag, why: String, compensation: bool = false, creative: bool = false) {
+    refuses_saved(items, req, live, why, compensation, none, creative)
+}
+
+fn refuses_saved(items: ItemCodecs, req: Tag, live: Tag, why: String, compensation: bool, saved: Shared<Tag>?, creative: bool = false) {
+    let err(reason) = recovery_plan(req, live, saved, owner(), "audit", compensation, creative, items) else panic("accepted {why}")
+    assert(reason == why, "expected {why}, got {reason}")
+}
+
+fn guard_every_cell(items: ItemCodecs) {
+    var inv = Inventory.empty()
+    inv.set_slot(0, 0, some(stone(8)))
+    let before = snapshot(items, inv)
+    let moved = cell(cell(before, "slots", 0, stone(5)), "ender", 26, stone(3))
+    let target = field(moved, "selected", Tag.Int(7))
+    let req = request("replace", before, "after", target)
+    let plan = recovery_plan(req, before, none, owner(), "audit", false, false, items)!
+    assert(plan.selected == 7 and plan.changes.len() == 1 and plan.changes[0].0 == 0)
+    assert(plan.changes[0].1!.java_equals(stone(5)) and plan.ender![26]!.java_equals(stone(3)))
+    assert(plan.after.java_equals(field(target, "revision", Tag.Long(2))))
+    for key in ["session", "epoch", "menu_generation", "registry_version", "revision"] {
+        let changed = field(before, String(key), Tag.Long(12345678))
+        refuses(items, req, changed, "stale")
+        refuses(items, request("replace", before, "after", changed), before, "metadata")
+    }
+    for n in 0usize..41 { refuses(items, req, cell(before, "slots", n, stone(1)), "stale") }
+    for n in 0usize..27 { refuses(items, req, cell(before, "ender", n, stone(1)), "stale") }
+    refuses(items, req, field(before, "world", Tag.Str("minecraft:the_nether")), "stale")
+    refuses(items, req, field(before, "xp_total", Tag.Int(139)), "stale")
+    refuses(items, req, field(before, "xp_progress", Tag.Float(0.2f32)), "stale")
+    refuses(items, req, field(before, "selected", Tag.Int(1)), "stale")
+    refuses(items, request("replace", before, "after", before), before, "unchanged")
+    refuses(items, request("replace", before, "after", cell(moved, "ender", 26, stone(4))), before, "unproven_quantity")
+    refuses(items, request("replace", before, "after", cell(moved, "ender", 26, stone(2))), before, "unproven_quantity")
+    refuses(items, request("replace", before, "after", field(target, "slots", Tag.List([]))), before, "slots")
+    refuses(items, request("replace", before, "after", field(target, "selected", Tag.Int(9))), before, "selected")
+    refuses(items, field(req, "extra", Tag.Int(0)), before, "field")
+    let cursor = with_menu(items, inv, CaptureMenu { cursor: some(stone(2)) })
+    refuses(items, request("replace", cursor, "after", cursor), cursor, "menu")
+    inv.set_crafting_raw(0, some(stone(3)))
+    let crafting = snapshot(items, inv)
+    refuses(items, request("replace", crafting, "after", crafting), crafting, "menu")
+}
+
+fn compensation_and_fit(items: ItemCodecs) {
+    var inv = Inventory.empty()
+    inv.set_slot(0, 0, some(stone(62)))
+    let before = snapshot(items, inv)
+    let more = request("grant", before, "items", Tag.List([stone(4)]), true)
+    refuses(items, more, before, "permission")
+    refuses(items, request("grant", before, "items", Tag.List([stone(4)])), before, "compensation", true)
+    let paid = recovery_plan(more, before, none, owner(), "audit", true, false, items)!
+    assert(paid.changes.len() == 2 and paid.compensation)
+    assert(paid.changes[0].1!.java_equals(stone(64)) and paid.changes[1].1!.java_equals(stone(2)))
+    let exact = field(field(field(before, "xp_level", Tag.Int(42)), "xp_progress", Tag.Float(0.875f32)), "xp_total", Tag.Int(7))
+    refuses(items, request("replace", before, "after", exact), before, "experience_source", true)
+    let patch = request("replace", before, "after", exact, true)
+    let restored = recovery_plan(patch, before, none, owner(), "audit", true, false, items)!
+    assert(restored.level == 42 and restored.progress == 0.875f32 and restored.total == 7)
+    for bad in [field(exact, "xp_total", Tag.Int(-1)), field(exact, "xp_level", Tag.Int(MAX_XP_LEVEL + 1)),
+        field(exact, "xp_progress", Tag.Float(1.0f32)), field(exact, "xp_progress", Tag.Double(0.75))] {
+        refuses(items, request("replace", before, "after", bad, true), before, "experience", true)
+    }
+    for bad in [stone(0), stone(65), Tag.Compound(JavaHashMap<String, Tag>()), field(stone(1), "id", Tag.Str("missing:stack"))] {
+        refuses(items, request("grant", before, "items", Tag.List([bad.copy()]), true), before, "stack", true)
+    }
+    let wrong_slot = cell(before, "slots", 38, stone(1))
+    refuses(items, request("replace", before, "after", wrong_slot, true), before, "armor", true)
+    let marked = parse_compound(#"{id:"minecraft:stone",count:1,components:{"minecraft:custom_data":{"calcite:soulbound":[I;0,1,0,9]}}}"#)!
+    let held = items.copied_stack(marked)!
+    refuses(items, request("grant", before, "items", Tag.List([held]), true), before, "binding", true)
+    for n in 0i32..36 { inv.set_slot(n, 0, some(stone(64))) }
+    let full = snapshot(items, inv)
+    let overflow = request("grant", full, "items", Tag.List([stone(1)]), true)
+    for creative in [false, true] { refuses(items, overflow, full, "overflow", true, creative: creative) }
+    inv.set_slot(9, 0, some(stone(63)))
+    let one_space = snapshot(items, inv)
+    let partial = request("grant", one_space, "items", Tag.List([stone(1), stone(1)]), true)
+    refuses(items, partial, one_space, "overflow", true, creative: true)
+    let source = field(field(Tag.Compound(JavaHashMap<String, Tag>()), "slot", Tag.Int(3)), "item", stone(1))
+    let claim = field(request("claim", before, "claims", Tag.List([source.copy()])), "death", Tag.Long(55))
+    let proposed = recovery_plan(claim, before, none, owner(), "audit", false, false, items)!
+    assert(proposed.death == 55 and proposed.claims.len() == 1 and proposed.claims[0].0 == 3)
+    refuses(items, field(claim, "claims", Tag.List([source.copy(), source.copy()])), before, "slot")
+    refuses(items, field(claim, "compensation", Tag.Byte(1i8)), before, "compensation", true)
+}
+
+fn variants_and_ownership(items: ItemCodecs) {
+    let custom = items.copied_stack(parse_compound(#"{id:"minecraft:stone",count:2,components:{"minecraft:custom_data":{private:12}}}"#)!)!
+    let changed = items.copied_stack(parse_compound(#"{id:"minecraft:stone",count:2,components:{"minecraft:custom_data":{private:12b}}}"#)!)!
+    let owned = items.copied_stack(parse_compound(#"{id:"minecraft:stone",count:1,components:{"minecraft:custom_data":{"calcite:soulbound":[I;0,1,0,2]}}}"#)!)!
+    let empty = Tag.Compound(JavaHashMap<String, Tag>())
+    var inv = Inventory.empty()
+    inv.set_slot(0, 0, some(custom.copy()))
+    inv.set_slot(3, 0, some(owned.copy()))
+    let before = snapshot(items, inv)
+    let changed_type = cell(before, "slots", 0, changed)
+    refuses(items, request("replace", before, "after", changed_type), before, "unproven_quantity")
+    let lost = cell(before, "slots", 3, empty)
+    refuses(items, request("replace", before, "after", lost, true), before, "binding", true)
+    let stored = cell(lost, "ender", 0, owned)
+    refuses(items, request("replace", before, "after", stored), before, "binding")
+    let moved = cell(lost, "slots", 40, owned)
+    let transfer = request("replace", before, "after", moved)
+    let plan = recovery_plan(transfer, before, none, owner(), "audit", false, false, items)!
+    assert(plan.changes.len() == 2 and plan.changes[0].1 == none and plan.changes[1].1!.java_equals(owned))
+    let container = items.copied_stack(parse_compound(#"{id:"minecraft:shulker_box",count:1,components:{"minecraft:container":[{slot:3,item:{id:"minecraft:stone",count:7}}]}}"#)!)!
+    let bigger = items.copied_stack(parse_compound(#"{id:"minecraft:shulker_box",count:1,components:{"minecraft:container":[{slot:3,item:{id:"minecraft:stone",count:8}}]}}"#)!)!
+    inv.set_slot(6, 0, some(container))
+    let packed = snapshot(items, inv)
+    let inflated = cell(packed, "slots", 6, bigger)
+    refuses(items, request("replace", packed, "after", inflated), packed, "unproven_quantity")
+    var storage = EnderChest.empty()
+    storage.set(26, some(bigger.copy()))
+    assert(recovery_saveable(items, inv, storage, 0))
+    storage.set(26, some(field(stone(1), "id", Tag.Str("missing:item"))))
+    assert(not recovery_saveable(items, inv, storage, 0))
+}
+
+fn locked_equipment() {
+    var enchantments = Registry.new(Identifier { namespace: "minecraft", path: "enchantment" }, true)
+    enchantments.add(Identifier { namespace: "minecraft", path: "binding_curse" }, some(0))
+    var bytes = List<u8>()
+    parse_compound(#"{effects:{"minecraft:prevent_armor_change":{}}}"#)!.write_any(mut bytes)!
+    enchantments.contents.push(bytes)
+    let items = ItemCodecs.new(Shared(Registries { synced: [enchantments], builtin: builtin_registries() }))
+    let boots = items.copied_stack(parse_compound(#"{id:"minecraft:diamond_boots",count:1,components:{"minecraft:equippable":{slot:"feet"},"minecraft:enchantments":{"minecraft:binding_curse":1}}}"#)!)!
+    assert(items.has_enchantment_effect(boots, "minecraft:prevent_armor_change"))
+    var inv = Inventory.empty()
+    inv.set_slot(100, 0, some(boots.copy()))
+    let before = snapshot(items, inv)
+    let empty = Tag.Compound(JavaHashMap<String, Tag>())
+    let moved = cell(cell(before, "slots", 36, empty), "slots", 3, boots)
+    let swap = request("replace", before, "after", moved)
+    refuses(items, swap, before, "binding")
+    refuses(items, request("replace", before, "after", moved, true), before, "binding", true)
+    let detached = recovery_plan(swap, before, none, owner(), "audit", false, true, items)!
+    assert(detached.changes.len() == 2 and detached.changes[1].1 == none)
+    let equip = request("replace", moved, "after", before)
+    assert(recovery_plan(equip, moved, none, owner(), "audit", false, false, items)!.changes.len() == 2)
+}
+
+fn saved_xp(items: ItemCodecs) {
+    var inv = Inventory.empty()
+    inv.set_slot(0, 0, some(stone(5)))
+    let old = snapshot(items, inv)
+    let changed = field(field(field(old, "xp_level", Tag.Int(625)), "xp_progress", Tag.Float(0.999f32)), "xp_total", Tag.Int(3))
+    let req = request("replace", old, "after", changed, true)
+    let plan = recovery_plan(req, old, none, owner(), "audit", true, false, items)!
+    var data = JavaHashMap<String, Tag>()
+    var player = player_data()
+    let status = Status { xp_level: plan.level, xp_progress: plan.progress, xp_total: plan.total }
+    write_status(status, player, mut data)
+    var bytes = List<u8>()
+    Tag.Compound(data).write_any(mut bytes)!
+    var at = 0usize
+    var limit = Accounter.with_quota(8388608)
+    let Tag.Compound(saved) = read_any(bytes, mut at, mut limit)! else panic("player save")
+    let result = read_status(some(saved), mut player, 20.0f32)
+    assert(result.xp_level == 625 and result.xp_progress.to_bits() == status.xp_progress.to_bits() and result.xp_total == 3)
+}
+
+fn saved_results(items: ItemCodecs) {
+    let forward = parse_compound(#"{Aa:12,BB:1b}"#)!
+    let reverse = parse_compound(#"{BB:1b,Aa:12}"#)!
+    assert(recovery_digest(forward) == recovery_digest(reverse))
+    assert(recovery_digest(forward) != recovery_digest(field(forward, "BB", Tag.Int(1))))
+    let empty = snapshot(items, Inventory.empty())
+    let first = request("grant", empty, "items", Tag.List([stone(1)]), true)
+    let plan = recovery_plan(first, empty, none, owner(), "audit", true, false, items)!
+    let digest = recovery_digest(first)!
+    assert(digest.len() == 64)
+    let result = field(recovery_result(1, "committed"), "watch_epoch", Tag.Long(33))
+    let committed = field(field(field(field(result, "before", empty), "after", plan.after), "mode", Tag.Str("grant")),
+        "compensation", Tag.Byte(1i8))
+    let (book, receipt) = recovery_record(none, owner(), "audit", digest, committed)!
+    var bytes = List<u8>()
+    book.value.write_any(mut bytes)!
+    var at = 0usize
+    var budget = Accounter.with_quota(8388608)
+    let saved = some(Shared(read_any(bytes, mut at, mut budget)!))
+    assert(at == bytes.len())
+    assert(recovery_lookup(saved, owner(), "audit", 1, digest).java_equals(receipt))
+    assert(recovery_status(recovery_lookup(saved, owner(), "audit", 1, "changed")) == "conflict")
+    assert(recovery_status(recovery_lookup(saved, owner(), "other", 1)) == "never_started")
+    assert(recovery_status(recovery_lookup(saved, Uuid.new(1, 3), "audit", 1)) == "unavailable")
+    assert(recovery_record(saved, owner(), "audit", digest, committed) == none)
+    let malformed = some(Shared(field(book.value, "marks", Tag.Long(1))))
+    assert(recovery_status(recovery_lookup(malformed, owner(), "audit", 1)) == "unavailable")
+    assert(recovery_record(malformed, owner(), "audit", digest, committed) == none)
+    for damaged in [field(receipt, "compensation", Tag.Byte(0i8)), field(receipt, "watch_epoch", Tag.Long(0)),
+        field(receipt, "after", field(plan.after, "revision", Tag.Long(8))),
+        field(receipt, "before", field(empty, "uuid", Tag.Str(Uuid.new(1, 3).to_string())))] {
+        let broken = some(Shared(field(book.value, "rows", Tag.List([damaged.copy()]))))
+        assert(recovery_status(recovery_lookup(broken, owner(), "audit", 1)) == "unavailable")
+    }
+    let undo = request("undo", plan.after, "undo", Tag.Long(1), true, 2)
+    let inverse = recovery_plan(undo, plan.after, saved, owner(), "audit", true, false, items)!
+    assert(inverse.after.java_equals(field(empty, "revision", Tag.Long(3))))
+    refuses_saved(items, undo, plan.after, "permission", false, saved)
+    let stale = field(plan.after, "revision", Tag.Long(3))
+    refuses_saved(items, field(undo, "expected", stale), stale, "stale_inverse", true, saved)
+    refuses(items, undo, plan.after, "receipt", true)
+    var ledger = saved.copy()
+    for n in 2i64..20 {
+        let rejected = recovery_result(n, "refused", "overflow")
+        let (next, row) = recovery_record(ledger, owner(), "audit", digest, rejected)!
+        ledger = some(next)
+        assert(recovery_operation(row) == n and recovery_status(row) == "refused")
+        assert(recovery_lookup(ledger, owner(), "audit", n, digest).java_equals(row))
+    }
+    assert(recovery_status(recovery_lookup(ledger, owner(), "audit", 1, digest)) == "expired")
+    assert(recovery_status(recovery_lookup(ledger, owner(), "audit", 20)) == "never_started")
+    assert(recovery_record(ledger, owner(), "audit", digest, committed) == none)
+    assert(recovery_digest(Tag.ByteArray([0i8; 262144])) == none)
+}
+
+fn offline_grant(items: ItemCodecs) {
+    var inv = Inventory.empty()
+    inv.set_slot(7, 0, some(stone(5)))
+    let before = snapshot(items, inv)
+    let status = Status { xp_level: 5, xp_progress: 0.25f32, xp_total: 137 }
+    let checkpoint = recovery_baseline(before, owner(), "minecraft:overworld", 17, 22, 0, status, 81)
+    assert(checkpoint != none)
+    assert(recovery_baseline(before, owner(), "minecraft:overworld", 17, 22, 0, Status(), 81) == none)
+    assert(recovery_baseline(before, owner(), "minecraft:the_end", 17, 22, 0, status, 81) == none)
+    let grant = request("grant", before, "items", Tag.List([stone(2)]), true)
+    let queued = field(grant, "join", Tag.Byte(1i8))
+    let fresh = field(field(before, "session", Tag.Long(18)), "epoch", Tag.Long(99))
+    let paid = recovery_plan(queued, fresh, none, owner(), "audit", true, false, items, true, checkpoint, 81)!
+    assert(paid.changes.len() == 1 and paid.changes[0].0 == 7 and paid.changes[0].1!.java_equals(stone(7)))
+    refuses(items, queued, before, "join", true)
+    for live in [before.copy(), cell(fresh, "slots", 7, stone(6)), field(fresh, "xp_total", Tag.Int(138)),
+        field(fresh, "world", Tag.Str("minecraft:the_end")), field(fresh, "registry_version", Tag.Long(23))] {
+        let err(reason) = recovery_plan(queued, live, none, owner(), "audit", true, false, items, true, checkpoint, 81) else panic("accepted stale offline grant")
+        assert(reason == "stale")
+    }
+    let invalid_checkpoints: List<String?> = [none, some(String("bad"))]
+    for anchor in invalid_checkpoints {
+        let err(reason) = recovery_plan(queued, fresh, none, owner(), "audit", true, false, items, true, anchor, 81) else panic("accepted missing offline baseline")
+        assert(reason == "stale")
+    }
+    let err(gap) = recovery_plan(queued, fresh, none, owner(), "audit", true, false, items, true, checkpoint, 82) else panic("accepted another watch epoch")
+    assert(gap == "stale")
+    let shifted = field(queued, "expected", field(before, "revision", Tag.Long(97)))
+    let err(changed) = recovery_plan(shifted, fresh, none, owner(), "audit", true, false, items, true, checkpoint, 81) else panic("accepted forged revision")
+    assert(changed == "stale")
+    for mode in ["undo", "replace", "claim"] {
+        let invalid = field(queued, "mode", Tag.Str(String(mode)))
+        let err(reason) = recovery_plan(invalid, fresh, none, owner(), "audit", true, false, items, true, checkpoint, 81) else panic("accepted offline replacement")
+        assert(reason == "join")
+    }
+}
+
+pub fn main() {
+    let items = ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    guard_every_cell(items)
+    compensation_and_fit(items)
+    variants_and_ownership(items)
+    locked_equipment()
+    saved_xp(items)
+    saved_results(items)
+    offline_grant(items)
+    println("ok")
+}
