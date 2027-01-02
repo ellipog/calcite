@@ -5920,6 +5920,8 @@ pub struct Level {
     block_events_later: List<BlockEvent> = List<BlockEvent>()
     to_run: Set<(i64, u32)> = Set<(i64, u32)>()
     toggles: List<Toggle> = List<Toggle>()
+    // Counts for a long active history only. An empty map falls back to the list.
+    toggle_counts: OpenHashMap<BlockPos, usize> = OpenHashMap<BlockPos, usize>()
     // Those of torches in paused chunks, as old as they were till the chunk's resumed.
     still_toggles: List<Toggle> = List<Toggle>()
     // The `block_entity_type` registry's IDs by name, which a chunk's packet sends its block
@@ -13279,12 +13281,15 @@ impl Level {
                 self.paused_at.insert(k, last)
                 self.still_hoppers(k)
                 let toggled = toggles_out(mut self.toggles, k)
+                if not toggled.is_empty() { self.toggle_counts.clear() }
                 self.still_toggles.extend(toggled)
             } else {
                 let still = last - self.paused_at.remove(k)!
                 self.block_ticks.postpone(k, still)
                 self.fluid_ticks.postpone(k, still)
-                for t in toggles_out(mut self.still_toggles, k) {
+                let resumed = toggles_out(mut self.still_toggles, k)
+                if not resumed.is_empty() { self.toggle_counts.clear() }
+                for t in resumed {
                     var later = t
                     later.when += still
                     var at = self.toggles.len()
@@ -36839,6 +36844,51 @@ fn replay_light_waits_and_lost_steps_keep_recording_order() {
 }
 
 @test
+fn torch_counts_follow_expiry_pauses_and_resumes() {
+    var level = Level.new(0, 0)
+    level.game_time = 0
+    for _ in 0..7 { assert(not level.torch_toggled(-1, 64, 0, true)) }
+    assert(not level.torch_toggled(17, 64, 0, true))
+    level.game_time = 1
+    for x in 32..87 { assert(not level.torch_toggled(x, 64, 0, true)) }
+    assert(level.toggle_counts.is_empty())
+    assert(level.torch_toggled(-1, 64, 0, true))
+    assert(not level.toggle_counts.is_empty())
+    assert(not level.torch_toggled(-1, 65, 0, false))
+    assert(not level.torch_toggled(-1, 64, 1, false))
+    assert(level.torch_toggled(-1, 64, 0, false))
+    assert(level.ask_pause("test", ChunkPos { x: -1, z: 0 }, true))
+    level.settle_pauses(["test"], 1)
+    assert(not level.torch_toggled(-1, 64, 0, false))
+    for x in 87..95 { assert(not level.torch_toggled(x, 64, 0, true)) }
+    assert(not level.toggle_counts.is_empty())
+    level.game_time = 11
+    level.settle_pauses([], 11)
+    assert(level.torch_toggled(-1, 64, 0, false))
+    for x in 32..65 { assert(not level.torch_toggled(x, 64, 0, true)) }
+    level.game_time = 61
+    level.forget_toggles()
+    assert(level.torch_toggled(-1, 64, 0, false))
+    assert(level.toggle_counts.get(BlockPos { x: 17, y: 64, z: 0 }) == none)
+    level.game_time = 62
+    level.forget_toggles()
+    assert(level.toggle_counts.get(BlockPos { x: 32, y: 64, z: 0 }) == some(1usize))
+    level.game_time = 63
+    for _ in 0..7 { assert(not level.torch_toggled(100, 64, 0, true)) }
+    assert(level.torch_toggled(100, 64, 0, true))
+    level.game_time = 71
+    level.forget_toggles()
+    assert(not level.torch_toggled(-1, 64, 0, false))
+    level.game_time = 72
+    level.forget_toggles()
+    assert(level.toggles.len() == 8 and level.toggle_counts.is_empty())
+    assert(level.torch_toggled(100, 64, 0, false))
+    level.game_time = 124
+    level.forget_toggles()
+    assert(level.toggles.is_empty() and level.toggle_counts.is_empty())
+}
+
+@test
 fn a_read_waiting_for_light_is_dropped_only_after_it_is_sent() {
     let pos = ChunkPos { x: -4, z: 3 }
     let k = pos.pack()
@@ -43891,6 +43941,23 @@ impl BlockLevel for Level {
         if add {
             self.toggles.push(Toggle { x: x, y: y, z: z, when: self.game_time })
         }
+        if not self.toggle_counts.is_empty() {
+            let pos = BlockPos { x, y, z }
+            var count = self.toggle_counts.get(pos) ?? 0
+            if add {
+                count += 1
+                self.toggle_counts.insert(pos, count)
+            }
+            return count >= 8
+        }
+        if self.toggles.len() >= 64 {
+            for t in self.toggles {
+                let pos = BlockPos { x: t.x, y: t.y, z: t.z }
+                let n = self.toggle_counts.get(pos) ?? 0
+                self.toggle_counts.insert(pos, n + 1)
+            }
+            return (self.toggle_counts.get(BlockPos { x, y, z }) ?? 0) >= 8
+        }
         var count = 0
         for i in 0..self.toggles.len() {
             let t = self.toggles[i]
@@ -43938,6 +44005,18 @@ impl BlockLevel for Level {
         }
         if gone == 0 {
             return
+        }
+        if not self.toggle_counts.is_empty() {
+            if self.toggles.len() - gone < 32 {
+                self.toggle_counts.clear()
+            } else {
+                for i in 0..gone {
+                    let t = self.toggles[i]
+                    let pos = BlockPos { x: t.x, y: t.y, z: t.z }
+                    let n = self.toggle_counts.get(pos)!
+                    if n == 1 { _ = self.toggle_counts.remove(pos) } else { self.toggle_counts.insert(pos, n - 1) }
+                }
+            }
         }
         var kept = List<Toggle>()
         for i in gone..self.toggles.len() {
