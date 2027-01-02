@@ -20,6 +20,7 @@ const QUEUE_LIMIT: usize = 64
 const OWNER_LIMIT: usize = 8
 const CALL_LIMIT: usize = 4
 const REPLY_LIMIT: usize = 32
+const TOTAL_REPLIES: usize = 128
 
 pub fn recovery_encode(t: Tag) -> List<u8>? {
     var data = List<u8>()
@@ -237,19 +238,48 @@ impl RecoveryQueue {
         self.replies.retain(|row| row.expires > current)
     }
 
+    // How many replies `id` has, and their bytes.
+    fn held(self, id: String) -> (usize, usize) {
+        var count = 0usize
+        var size = 0usize
+        for row in self.replies {
+            if row.owner.id != id { continue }
+            count += 1
+            size += row.data.value.len()
+        }
+        return (count, size)
+    }
+
+    fn drop_oldest(mut self, id: String) {
+        if let i = self.replies.position(|row| row.owner.id == id) { _ = self.replies.remove(i) }
+    }
+
     pub fn reply(mut self, job: RecoveryJob, data: own List<u8>) {
         let id = job.owner.id.copy()
-        var count = 1usize
-        var size = data.len()
-        // Make room with this plugin's own oldest results, never another's. Eviction invalidates
-        // the ticket, never the receipt.
-        var i = self.replies.len()
-        while i > 0 {
-            i -= 1
-            if self.replies[i].owner.id != id { continue }
-            count += 1
-            size += self.replies[i].data.value.len()
-            if count > REPLY_LIMIT or size > 4 * RESULT_LIMIT { _ = self.replies.remove(i) }
+        // Make room with this plugin's own oldest results first. Eviction invalidates the ticket,
+        // never the receipt.
+        while self.held(id).0 >= REPLY_LIMIT { self.drop_oldest(id) }
+        // Then all plugins share one limit, and whoever holds the most of what's short gives way, so
+        // a busy plugin never costs a quiet one its results.
+        loop {
+            var size = data.len()
+            for row in self.replies { size += row.data.value.len() }
+            let heavy = size > 4 * RESULT_LIMIT
+            if self.replies.is_empty() or (not heavy and self.replies.len() < TOTAL_REPLIES) { break }
+            var most = 0usize
+            var victim = String()
+            for row in self.replies {
+                if row.owner.id == victim { continue }
+                let (count, bytes) = self.held(row.owner.id)
+                // What's being added counts for its own plugin.
+                let mine = row.owner.id == id
+                let share = if heavy { bytes + (if mine { data.len() } else { 0 }) } else { count + (if mine { 1 } else { 0 }) }
+                if share > most {
+                    most = share
+                    victim = row.owner.id.copy()
+                }
+            }
+            self.drop_oldest(victim)
         }
         self.replies.push(RecoveryReply { owner: job.owner.copy(), ticket: job.request.ticket,
             required: job.request.required, data: Shared(data), expires: self.now.saturating_add(1200) })
