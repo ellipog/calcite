@@ -1,0 +1,284 @@
+/// Checks bringing over the worlds that plugins made on a Bukkit server from before 26.1 (D2979), with no
+/// server: what the copy has, that no file of the old folder changes whatever happens, what's refused and
+/// why, and that a stop on the way leaves nothing that counts as a world. `plugin_older_worlds` opens them.
+module test.older_worlds
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Accounter, Tag}
+import server.log.{Entry}
+import std.bytes.{hex}
+import std.env.{os, variable}
+import std.fs.{Kind, exists, list, make_dir_all, make_link, read, remove_dir_all, temp_dir, walk, write, write_text}
+import std.hash.{sha256}
+import std.path.{join}
+import std.process.{Command, Stdio, current_exe}
+import storage.older_worlds.{Older, OlderKind, OlderWorld, bring_in, clear_older, is_noted, look_beside, note_older, older_beside, rules_kept, stage_older}
+import storage.world.{read_compressed, write_compressed}
+
+// Set for the process that's killed as it copies: the server's folder.
+const CHILD: str = "CALCITE_OLDER_WORLDS_CHILD"
+
+const RULES: str = "\"minecraft:keep_inventory\":1b,\"minecraft:pvp\":0b,\"minecraft:random_tick_speed\":9,\"minecraft:spawn_mobs\":1b"
+
+fn level(name: str) -> Tag {
+    // Its spawn is in a dimension named like the world, as Bukkit wrote it.
+    let its = name.to_lower_root().replace(" ", "_")
+    let data = "\{Data:\{DataVersion:4671,LevelName:\"{name}\",version:19133,GameType:0,Time:40L,DayTime:61040L,LastPlayed:5L,Difficulty:3b,DifficultyLocked:0b,hardcore:0b,initialized:1b,allowCommands:0b,BukkitValues:\{\"old:mark\":\"kept\"\},Version:\{Id:4671,Name:\"1.21.11\",Series:\"main\",Snapshot:0b\},WorldGenSettings:\{bonus_chest:0b,dimensions:\{\"minecraft:overworld\":\{generator:\{biome_source:\{preset:\"minecraft:overworld\",type:\"minecraft:multi_noise\"\},settings:\"minecraft:overworld\",type:\"minecraft:noise\"\},type:\"minecraft:overworld\"\}\},generate_features:0b,seed:42L\},game_rules:\{{RULES}\},clearWeatherTime:0,rainTime:5555,raining:1b,thunderTime:7,thundering:0b,spawn:\{dimension:\"minecraft:{its}\",pitch:0.0f,pos:[I;5,100,7],yaw:90.0f\}\}\}"
+    return parse_compound(data)!
+}
+
+// A world as Bukkit had it, with its chunks in `place` of its folder.
+fn older(root: String, name: str, place: str) -> String {
+    let at = join(root, name)
+    let chunks = if place.is_empty() { at.copy() } else { join(at.copy(), place) }
+    for part in ["region", "entities", "poi", "data"] { make_dir_all(join(chunks.copy(), part))! }
+    make_dir_all(join(at.copy(), "data"))!
+    write_text(join(chunks.copy(), "region/r.0.0.mca"), "chunks of {name}")!
+    write_text(join(chunks.copy(), "entities/r.0.0.mca"), "mobs of {name}")!
+    write_compressed(parse_compound(String("\{DataVersion:4671,data:\{center_x:8.0d,center_z:9.0d,damage_per_block:0.2d,lerp_target:333.0d,lerp_time:0L,safe_zone:5.0d,size:333.0d,warning_blocks:5,warning_time:15\}\}"))!, join(chunks.copy(), "data/world_border.dat"))!
+    write_compressed(level(name), join(at.copy(), "level.dat"))!
+    write_compressed(level(name), join(at.copy(), "level.dat_old"))!
+    write(join(at.copy(), "uid.dat"), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])!
+    write_text(join(at.copy(), "session.lock"), "x")!
+    write_text(join(at.copy(), "paper-world.yml"), "of Paper's")!
+    return at
+}
+
+// Every file in `folder` with the hash of what's in it.
+fn prints(folder: String) -> String {
+    var out = String()
+    for e in walk(folder)! {
+        if let Kind.File = e.kind { out.push_str("{e.path} {hex(sha256(read(e.path.copy())!))}\n") }
+    }
+    assert(not out.is_empty(), "nothing there")
+    return out
+}
+
+fn look(server: String, name: String, asked: OlderKind) -> String {
+    return match look_beside(server, name, asked) {
+        ok(Older.Nothing) => String("nothing"),
+        ok(Older.NoLevel(_)) => String("no level"),
+        ok(Older.World(w)) => "{w.kind.dimension_type()}, fallback {w.is_fallback}, {w.bytes} bytes",
+        err(why) => "refused: {why}",
+    }
+}
+
+fn found(server: String, name: str, asked: OlderKind) -> OlderWorld {
+    let ok(Older.World(w)) = look_beside(server, String(name), asked) else panic("{name} isn't there: {look(server, String(name), asked)}")
+    return w
+}
+
+fn tag_of(file: String) -> JavaHashMap<String, Tag> {
+    var limit = Accounter.unlimited()
+    return read_compressed(file, mut limit)!
+}
+
+fn inside(m: JavaHashMap<String, Tag>, name: str) -> JavaHashMap<String, Tag> {
+    let Tag.Compound(fields) = m.find(String(name)) else panic("no {name} in {Tag.Compound(m.copy()).to_snbt()}")
+    return fields.copy()
+}
+
+fn shown(m: JavaHashMap<String, Tag>, name: str) -> String {
+    return if let v = m.find(String(name)) { v.to_snbt() } else { String("none") }
+}
+
+fn is(got: String, want: String) {
+    assert(got == want, "it's {got} and not {want}")
+}
+
+fn has(got: String, want: String) {
+    assert(got.contains(want), "it's {got}, without {want}")
+}
+
+// What's in `minecraft`'s folder of worlds.
+fn worlds(server: String) -> String {
+    let at = join(server, "dimensions/minecraft")
+    return if exists(at.copy()) { list(at)!.join(" ") } else { String() }
+}
+
+fn bring(server: String, name: str, key: str, asked: OlderKind) -> String {
+    let target = join(server.copy(), "dimensions/minecraft/{key}")
+    var lines = List<Entry>()
+    let staged = stage_older(found(server, name, asked), target.copy(), 1000, none, mut lines)!
+    for e in lines { assert(not e.message.contains("ailed"), e.message.copy()) }
+    bring_in(staged, parse_compound(String("\{seed:42L\}"))!)!
+    return target
+}
+
+fn good(root: String, server: String) {
+    let old = older(root, "Big Lobby", "")
+    let before = prints(old.copy())
+    let at = bring(server, "Big Lobby", "big_lobby", OlderKind.Overworld)
+    is(prints(old.copy()), before.copy())
+    is(worlds(server), String("big_lobby"))
+    is(list(at.copy())!.join(" "), String("calcite-world-managed calcite-world.dat data entities poi region uid.dat"))
+    is(String.from_utf8(read(join(at.copy(), "region/r.0.0.mca"))!)!, String("chunks of Big Lobby"))
+    is(String.from_utf8(read(join(at.copy(), "entities/r.0.0.mca"))!)!, String("mobs of Big Lobby"))
+    assert(read(join(at.copy(), "uid.dat"))! == read(join(old.copy(), "uid.dat"))!, "its own UUID")
+
+    let border = inside(tag_of(join(at.copy(), "data/minecraft/world_border.dat")), "data")
+    assert(shown(border, "size") == "333.0d" and shown(border, "center_x") == "8.0d", "the border")
+    let settings = inside(border, "calcite:world_settings")
+    is(shown(settings, "difficulty"), String("3"))
+    is(shown(settings, "pvp"), String("0b"))
+    is(shown(settings, "spawning"), String("1b"))
+    is(shown(inside(settings, "spawn"), "pos"), String("[I;5,100,7]"))
+    is(shown(inside(settings, "weather"), "rain_time"), String("5555"))
+    has(Tag.Compound(inside(settings, "clocks")).to_snbt(), "61040L")
+    let gen = inside(tag_of(join(at.copy(), "data/minecraft/world_gen_settings.dat")), "data")
+    is(shown(gen, "seed"), String("42L"))
+    let kept = inside(tag_of(join(at.copy(), "data/paper/persistent_data_container.dat")), "data")
+    is(shown(kept, "old:mark"), String("\"kept\""))
+    // All the rules it had, for when each world goes by its own.
+    let rules = rules_kept(at.copy())
+    is(shown(rules, "minecraft:random_tick_speed"), String("9"))
+    is(shown(rules, "minecraft:keep_inventory"), String("1b"))
+    assert(is_noted(at), "where it's from is noted")
+
+    // One that's there already isn't touched, and the older one's only told of.
+    is(older_beside(server, String("Big Lobby")) ?? "none", old.copy())
+    var lines = List<Entry>()
+    let again = stage_older(found(server, "Big Lobby", OlderKind.Overworld), join(server.copy(), "dimensions/minecraft/big_lobby"), 1000, none, mut lines)!
+    let there = prints(join(server.copy(), "dimensions/minecraft/big_lobby"))
+    if let ok = bring_in(again, Tag.Compound(JavaHashMap<String, Tag>())) { panic("it went over another") }
+    is(prints(join(server.copy(), "dimensions/minecraft/big_lobby")), there)
+    is(worlds(server), String("big_lobby"))
+}
+
+fn kinds(root: String, server: String) {
+    let caves = older(root, "caves", "DIM-1")
+    let before = prints(caves.copy())
+    has(look(server, "caves", OlderKind.Nether), "minecraft:the_nether, fallback false")
+    // Asked for as another, it's still what its folder shows.
+    has(look(server, "caves", OlderKind.Overworld), "minecraft:the_nether, fallback false")
+    let at = bring(server, "caves", "caves", OlderKind.Overworld)
+    is(String.from_utf8(read(join(at.copy(), "region/r.0.0.mca"))!)!, String("chunks of caves"))
+    let border = inside(tag_of(join(at, "data/minecraft/world_border.dat")), "data")
+    assert(shown(border, "size") == "333.0d", "the border")
+    is(prints(caves), before)
+
+    _ = older(root, "ends", "DIM1")
+    let ends = bring(server, "ends", "ends", OlderKind.End)
+    is(String.from_utf8(read(join(ends, "region/r.0.0.mca"))!)!, String("chunks of ends"))
+
+    // With two others, nobody can tell which was meant.
+    let two = older(root, "two", "DIM-1")
+    make_dir_all(join(two.copy(), "DIM1/region"))!
+    write_text(join(two.copy(), "DIM1/region/r.0.0.mca"), "the End's")!
+    has(look(server, "two", OlderKind.Overworld), "refused: {two} has the chunks of minecraft:the_nether and minecraft:the_end, and none of minecraft:overworld")
+    has(look(server, "two", OlderKind.End), "minecraft:the_end, fallback false")
+}
+
+fn broken(root: String, server: String) {
+    let half = older(root, "half", "")
+    write_text(join(half.copy(), "level.dat"), "xx")!
+    let before = prints(half.copy())
+    has(look(server, "half", OlderKind.Overworld), "minecraft:overworld, fallback true")
+    let at = bring(server, "half", "half", OlderKind.Overworld)
+    is(shown(rules_kept(at), "minecraft:random_tick_speed"), String("9"))
+    is(prints(half.copy()), before)
+
+    let gone = older(root, "gone", "")
+    write_text(join(gone.copy(), "level.dat"), "xx")!
+    write_text(join(gone.copy(), "level.dat_old"), "xx")!
+    has(look(server, "gone", OlderKind.Overworld), "refused: neither level.dat nor level.dat_old in {gone} can be read")
+
+    make_dir_all(join(root.copy(), "regions/region"))!
+    write_text(join(root.copy(), "regions/region/r.0.0.mca"), "chunks")!
+    is(look(server, "regions", OlderKind.Overworld), String("no level"))
+    make_dir_all(join(root.copy(), "plugins/Lobby"))!
+    is(look(server, "plugins", OlderKind.Overworld), String("nothing"))
+    is(look(server, "nowhere", OlderKind.Overworld), String("nothing"))
+}
+
+// A stop at any time leaves only what the next one clears away.
+fn stopped(root: String, server: String) {
+    let old = older(root, "slow", "")
+    let before = prints(old.copy())
+    let target = join(server.copy(), "dimensions/minecraft/slow")
+    let stage = join(server.copy(), "dimensions/minecraft/~calcite-older")
+    // Half of the copy.
+    make_dir_all(join(stage.copy(), "older/slow/region"))!
+    write_text(join(stage.copy(), "older/slow/region/r.7.7.mca"), "ha")!
+    var lines = List<Entry>()
+    _ = stage_older(found(server, "slow", OlderKind.Overworld), target.copy(), 1000, none, mut lines)!
+    // All of it, but not moved in.
+    assert(exists(stage.copy()) and not exists(target.copy()), "it isn't there yet")
+    is(prints(old.copy()), before.copy())
+    let at = bring(server, "slow", "slow", OlderKind.Overworld)
+    assert(not exists(stage.copy()) and not exists(join(at, "region/r.7.7.mca")), "what the stop left")
+    is(prints(old.copy()), before.copy())
+
+    // One that takes too long, with players waiting, leaves nothing.
+    let late = join(server.copy(), "dimensions/minecraft/late")
+    if let err(why) = stage_older(found(server, "slow", OlderKind.Overworld), late.copy(), 1000, some(0), mut lines) {
+        has(why, "too long while players are on")
+    } else { panic("it had no time") }
+    assert(not exists(stage) and not exists(late), "nothing's left")
+    is(prints(old), before)
+}
+
+// A process that's killed in the middle of the copy leaves a part of it, which the next start clears away.
+fn killed(root: String, server: String) {
+    let old = older(root, "many", "")
+    for i in 0..5000 { write_text(join(old.copy(), "region/r.{i}.1.mca"), "chunks {i}")! }
+    let before = prints(old.copy())
+    let stage = join(server.copy(), "dimensions/minecraft/~calcite-older")
+    let copied = join(stage.copy(), "older/many/region")
+    var child = Command.new(current_exe()).arg("older_worlds").env(CHILD, server.copy()).stdin(Stdio.Null).spawn()!
+    for _ in 0..60000 {
+        if exists(copied.copy()) and list(copied.copy())!.len() >= 20 { break }
+        assert(child.wait_timeout(1) == none, "the copy ended before it was killed")
+    }
+    child.kill()
+    _ = child.wait()
+    let part = list(copied)!.len()
+    assert(part >= 20 and part < 5000, "{part} files were copied by then")
+    assert(not exists(join(server.copy(), "dimensions/minecraft/many")), "half of it isn't a world")
+    is(prints(old.copy()), before.copy())
+
+    assert(clear_older(server.copy())! == 1, "the start clears it away")
+    assert(not exists(stage), "it's gone")
+    assert(clear_older(server.copy())! == 0, "and there's no other")
+    let at = bring(server, "many", "many", OlderKind.Overworld)
+    assert(list(join(at, "region"))!.len() == 5001, "all of it")
+    is(prints(old), before)
+}
+
+fn outside(root: String, server: String) {
+    for name in ["..", ".", "", "../lobby", "a/b", "a\\b", "C:", "world", "World", "lobby."] { is(look(server, name, OlderKind.Overworld), String("nothing")) }
+    is(look(server, "{root}/caves", OlderKind.Overworld), String("nothing"))
+    if os() == "windows" { return }
+    let linked = older(root, "linked", "")
+    make_link(join(root.copy(), "caves/DIM-1/region"), join(linked.copy(), "poi/elsewhere"))!
+    has(look(server, "linked", OlderKind.Overworld), "refused: {linked}/poi/elsewhere is a link")
+    make_link(join(root.copy(), "caves"), join(root.copy(), "way"))!
+    has(look(server, "way", OlderKind.Overworld), "is a link")
+}
+
+fn noted(server: String) {
+    let at = join(server, "dimensions/minecraft/both")
+    make_dir_all(join(at.copy(), "region"))!
+    assert(not is_noted(at.copy()), "not yet")
+    note_older(at.copy(), String("both"))!
+    assert(is_noted(at), "it's said once")
+}
+
+pub fn main() {
+    if let server = variable(CHILD) {
+        _ = bring(server, "many", "many", OlderKind.Overworld)
+        return
+    }
+    let root = temp_dir()!
+    let server = join(root.copy(), "world")
+    make_dir_all(server.copy())!
+    good(root, server)
+    kinds(root, server)
+    broken(root, server)
+    stopped(root, server)
+    killed(root, server)
+    outside(root, server)
+    noted(server)
+    remove_dir_all(root)!
+    println("ok")
+}

@@ -1,0 +1,104 @@
+/// A plugin that asks of each recipe whether a player knows it, and has them learn it if not, one by one as they join, as TeaksTweaks does (CAL-2839).
+/// It has one for every item. What it's answered follows what it did in the same call, also to one that's learned, forgotten and learned again, one
+/// that isn't there, and another player's book. The next join finds them all known. What it takes is printed, as it once held the server up for
+/// seconds: each question read the whole book.
+module test.plugin_java_recipe_books
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const BOOKS: str = #"
+field List all
+field List had
+field List learned
+enable
+  all = new ArrayList()
+  for Material m : Arrays.asList(Material.values())
+    if m.isItem()
+      all.add(new NamespacedKey(this, m.name().toLowerCase()))
+      if m.isAir()
+        all.remove(new NamespacedKey(this, m.name().toLowerCase()))
+      end
+    end
+  end
+  for NamespacedKey key : all
+    Bukkit.addRecipe(new StonecuttingRecipe(key, new ItemStack(Material.STICK), Material.valueOf(key.getKey().toUpperCase())))
+  end
+  log "recipes", all.size()
+on PlayerJoinEvent
+  Player p = e.getPlayer()
+  had = new ArrayList()
+  learned = new ArrayList()
+  for NamespacedKey key : all
+    if p.hasDiscoveredRecipe(key)
+      had.add(key)
+    end
+    if p.discoverRecipe(key)
+      learned.add(key)
+    end
+  end
+  log "join", p.getName(), "had", had.size(), "learned", learned.size(), "stone", p.hasDiscoveredRecipe(new NamespacedKey(this, "stone"))
+command turns
+  Player p = Bukkit.getPlayerExact("Ann")
+  NamespacedKey stone = new NamespacedKey(this, "stone")
+  NamespacedKey nothing = new NamespacedKey(this, "nothing")
+  log "stone", p.hasDiscoveredRecipe(stone), p.undiscoverRecipe(stone), p.hasDiscoveredRecipe(stone), p.undiscoverRecipe(stone), p.discoverRecipe(stone), p.hasDiscoveredRecipe(stone), p.discoverRecipe(stone)
+  log "nothing", p.hasDiscoveredRecipe(nothing), p.discoverRecipe(nothing), p.hasDiscoveredRecipe(nothing)
+  log "both", p.undiscoverRecipes(Arrays.asList(stone, nothing)), p.hasDiscoveredRecipe(stone), Bukkit.getPlayerExact("Bob").hasDiscoveredRecipe(stone), p.discoverRecipes(Arrays.asList(stone, nothing)), p.hasDiscoveredRecipe(stone)
+"#
+
+fn heard(s: mut Server) -> List<String> {
+    s.listen()
+    let all = s.log.filter(|l| l.starts_with("[books] ")).map(|l| l.trim_prefix("[books] "))
+    s.log.clear()
+    return all
+}
+
+// Has `name` join, says what that took, and gives what the plugin logged.
+fn joins(s: mut Server, name: str) -> (usize, List<String>) {
+    let start = unsafe { Instant.now() }
+    let at = s.join(String(name))
+    s.rig.accept_pending(at)
+    s.rig.tick_n(2)
+    println("{name}'s join took {i64.saturate((unsafe { Instant.now() }.secs_since(start) * 1000.0).floor())} ms")
+    return (at, heard(mut s))
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Books.jar")
+    write(jar.copy(), plugin_jar("Books", BOOKS))!
+    let made = convert(calx, [jar], join(plugins, "books.calcite"))
+    assert(not made.contains("aren't there"), made)
+    var s = Server.start(dir.copy())
+    let first = heard(mut s).filter(|l| l.starts_with("recipes ")).map(|l| l.copy())
+    assert(first.len() == 1, "{first}")
+    let n = i32.parse(first[0].trim_prefix("recipes ")) ?? 0
+    assert(n > 1000, "there's a recipe for {n} items")
+    let (ann, came) = joins(mut s, "Ann")
+    s.want(came == ["join Ann had 0 learned {n} stone true"], "Ann joins: {came}")
+    let (_, bob) = joins(mut s, "Bob")
+    s.want(bob == ["join Bob had 0 learned {n} stone true"], "Bob joins: {bob}")
+    s.rig.console("turns")
+    s.rig.tick_n(2)
+    let turns = heard(mut s)
+    s.want(turns == ["stone true true false false true true false", "nothing false false false", "both 1 false true 1 true"], "learned and forgotten: {turns}")
+    // The client's book has all of them, each once.
+    let told = s.sent(ann).filter(|p| p.0 == "recipe_book_add").len()
+    s.want(told > 0, "Ann's client is told of none")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

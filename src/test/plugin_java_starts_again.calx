@@ -1,0 +1,263 @@
+/// A converted bundle that a stopped call broke. One of its plugins breaks it, and the other one keeps blocks as they are, with a task, a boss bar,
+/// a permission it gave and a menu it opened. It's started again by itself (D3057), and goes on counting its faults. Once they've stopped it for
+/// good, it stays off, and it's had back with `plugin reload` (D3125). The console's `plugin reload` isn't one more fault, whether the bundle still
+/// counts them or is stopped already. What comes back is as fresh as after a restart, with nothing left of what was there: one task and one bar, no
+/// permission and no menu, and after a reload no faults.
+module test.plugin_java_starts_again
+
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
+import plugin.reload.{lock_run}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text, plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const STUCK: str = #"
+known class stuck/Loops java/lang/Object
+known stuck/Loops.swallows()V
+command swallows
+  Loops.swallows()
+"#
+
+/// It takes the error that ends a call for one of its own, so only the end for all plugins stops it, and that breaks the bundle.
+const LOOPS: str = #"
+class stuck/Loops
+method swallows ()V public static
+label from
+invokestatic java/lang/Thread.currentThread ()Ljava/lang/Thread;
+pop
+goto from
+label to
+label caught
+pop
+goto from
+catch from to caught java/lang/Throwable
+end
+endclass
+"#
+
+const KEEPER: str = #"
+field ArrayList beats
+field BossBar bar
+enable
+  beats = new ArrayList()
+  bar = getServer().createBossBar("kept", BarColor.RED, BarStyle.SOLID)
+  for Player p : Bukkit.getOnlinePlayers()
+    bar.addPlayer(p)
+  end
+  Bukkit.getScheduler().runTaskTimer(this, () -> beats.add("beat"), 1L, 5L)
+  log "enabled with", Bukkit.getOnlinePlayers().size()
+on PlayerJoinEvent
+  bar.addPlayer(e.getPlayer())
+on BlockBreakEvent
+  e.setCancelled(true)
+  log "refused"
+on EntityDamageEvent
+  e.setCancelled(true)
+on RemoteServerCommandEvent
+  log "asked", e.getCommand()
+command gives
+  Player p = Bukkit.getPlayer("Ann")
+  p.addAttachment(this, "keeper.may", true)
+  p.openInventory(Bukkit.createInventory(null, 9))
+  log "gave", p.hasPermission("keeper.may")
+command shows
+  log "may", Bukkit.getPlayer("Ann").hasPermission("keeper.may"), "beats", beats.size()
+command breaks
+  log "broke", Bukkit.getPlayer("Ann").breakBlock(Bukkit.getWorld("world").getBlockAt(5, -61, 5))
+"#
+
+/// How long a call may work here, and how long plugins may hold a tick up in all, in milliseconds.
+const CALL_MS: i32 = 300
+const END_MS: u64 = 700
+
+fn short(s: mut Server) {
+    if let d = mut s.rig.server.driver.value {
+        d.host.settings.paper_end_ns = END_MS * 1000000
+        d.host.plugins[0].guard.budgets.tick_ms = CALL_MS
+        d.host.plugins[0].guard.budgets.hold_ms = CALL_MS
+    }
+}
+
+fn faults(s: Server) -> u64 {
+    let d = s.rig.server.driver.value else panic("no plugins")
+    return d.host.plugins[0].guard.faults
+}
+
+fn runs(s: Server) -> bool {
+    let d = s.rig.server.driver.value else panic("no plugins")
+    return d.host.plugins[0].enabled
+}
+
+// Has the plugin open a menu for her, from which on `is_closed` looks.
+fn gives(s: mut Server, ann: usize) {
+    s.rig.clients[ann].play_bytes = some([])
+    s.rig.console("gives")
+    s.rig.tick_n(1)
+}
+
+// Whether the server closed a menu of hers since then.
+fn is_closed(s: Server, ann: usize) -> bool {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    return if let all = s.rig.clients[ann].play_bytes { all.any(|p| names[usize.wrap(p.0)] == "container_close") } else { false }
+}
+
+// What was logged since this was last asked.
+fn told(s: mut Server) -> List<String> {
+    s.listen()
+    let out = s.whole.copy()
+    s.whole.clear()
+    s.log.clear()
+    s.faults.clear()
+    return out
+}
+
+// Has the console load the bundle anew, and waits until it's in or refused.
+fn reload(s: mut Server, what: str) -> List<String> {
+    let before = faults(s)
+    s.rig.console("plugin reload both")
+    let after = faults(s)
+    s.want(after == before, "{what}: `plugin reload` was another fault, {before} and then {after}")
+    let start = unsafe { Instant.now() }
+    while (if let d = s.rig.server.driver.value { d.host.reloading() } else { false }) and unsafe { Instant.now() }.secs_since(start) < 60.0 { s.rig.tick_n(1) }
+    s.rig.tick_n(1)
+    return told(mut s)
+}
+
+// Has the bundle break itself until its faults stop it, each time started again by itself. How often it took.
+fn break_for_good(s: mut Server) -> i32 {
+    var times = 0
+    while runs(s) and times < 10 {
+        short(mut s)
+        s.rig.console("swallows")
+        s.rig.tick_n(2)
+        times += 1
+    }
+    return times
+}
+
+// The bundle is as it would be after a restart, whose tasks have run since `reload`. It said `how` it came back, was enabled so many `times` for
+// that, and counts as many `faulty` calls.
+fn is_fresh(s: mut Server, ann: usize, what: str, said: List<String>, how: str = "reloaded both", times: usize = 1, faulty: u64 = 0) {
+    s.want(said.count(|l| l == how) == 1 and said.count(|l| l.ends_with("enabled with 1")) == times, "{what}: it's in: {said}")
+    let (on, count) = (runs(s), faults(s))
+    s.want(on and count == faulty, "{what}: it runs, {on}, with {faulty} faults, not {count}")
+    // The bar of before was taken away, and only the new one is there.
+    let bars = s.rig.clients[ann].boss.copy()
+    s.want(bars.count(|b| b == 0) == bars.count(|b| b == 1) + 1, "{what}: one boss bar is shown, of these: {bars}")
+    let closed = is_closed(s, ann)
+    s.want(closed, "{what}: the menu is closed")
+    s.rig.console("shows")
+    s.rig.tick_n(1)
+    let first = told(mut s).filter(|l| l.contains("] may "))
+    s.rig.tick_n(20)
+    s.rig.console("shows")
+    s.rig.tick_n(1)
+    let then = told(mut s).filter(|l| l.contains("] may "))
+    s.want(first.len() == 1 and first[0].contains("may false beats "), "{what}: the command answers once, and the permission is gone: {first}")
+    if first.len() == 1 and then.len() == 1 {
+        let (was, is_now) = (i32.parse(first[0].split(" ")[4]) ?? -1, i32.parse(then[0].split(" ")[4]) ?? -1)
+        s.want(is_now - was == 4 and was < 5, "{what}: one task beats every 5 ticks: {was}, and {is_now} after 21 more")
+    } else { s.want(false, "{what}: it answers again: {then}") }
+    // It keeps blocks again.
+    s.rig.console("breaks")
+    s.rig.tick_n(1)
+    let kept = told(mut s)
+    s.want(kept.any(|l| l.ends_with("refused")) and kept.any(|l| l.ends_with("broke false")), "{what}: it refuses again: {kept}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let (jars, plugins) = (join(dir.copy(), "jars"), join(dir.copy(), "plugins"))
+    make_dir_all(jars.copy())!
+    make_dir_all(plugins.copy())!
+    let (stuck, keeper) = (join(jars.copy(), "Stuck.jar"), join(jars, "Keeper.jar"))
+    write(stuck.copy(), jar_of("{class_text("Stuck", STUCK)}{LOOPS}"))!
+    write(keeper.copy(), plugin_jar("Keeper", KEEPER))!
+    _ = convert(calx, [stuck, keeper], join(plugins, "both.calcite"))
+
+    var s = Server.start(dir.copy(), plugins: 1)
+    let ann = s.join("Ann")
+    s.rig.console("gamemode survival Ann")
+    s.rig.tick_n(65)
+    s.rig.accept_pending(ann)
+    gives(mut s, ann)
+    s.rig.console("breaks")
+    s.rig.tick_n(2)
+    let before = told(mut s)
+    s.want(before.any(|l| l.ends_with("gave true")) and before.any(|l| l.ends_with("broke false")), "as it starts: {before}")
+    let (menu, shown, closed) = (s.rig.clients[ann].container, s.rig.clients[ann].boss.copy(), is_closed(s, ann))
+    s.want(menu != 0 and not closed and shown == [0], "a menu and a bar: {menu}, {closed}, {shown}")
+    // The console's own command isn't asked about, though any other is.
+    s.want(before.any(|l| l.ends_with("asked breaks")), "other commands are asked about: {before}")
+
+    // Broken, it's back a tick later with nobody asking for it.
+    short(mut s)
+    s.rig.console("swallows")
+    let (first, runs_on) = (faults(s), runs(s))
+    s.want(first == 1 and runs_on, "one fault doesn't stop it: {first}")
+    s.rig.tick_n(2)
+    let itself = told(mut s)
+    is_fresh(mut s, ann, "by itself", itself, how: "started both again", faulty: first)
+
+    // Broken, and still counting. The reload comes after it was started again, as making a new version ready takes longer.
+    gives(mut s, ann)
+    short(mut s)
+    s.rig.console("swallows")
+    let (count, on) = (faults(s), runs(s))
+    s.want(count > first and on, "it's broken and not stopped yet: {count}")
+    _ = told(mut s)
+    let back = reload(mut s, "broken")
+    s.want(not back.any(|l| l.contains("asked plugin")), "it isn't asked about its own reload: {back}")
+    is_fresh(mut s, ann, "broken", back, times: 2)
+
+    // Stopped for good, which says what that means. It has kept Ann from harm.
+    s.rig.console("damage Ann 2")
+    gives(mut s, ann)
+    let times = break_for_good(mut s)
+    let stop = told(mut s)
+    let still = runs(s)
+    s.want(not still and times == 5, "five faults stop it, not {times}")
+    s.want(stop.count(|l| l == "started both again") == 4, "it was started again after each but the last: {stop}")
+    s.want(stop.count(|l| l == "stopped both, what it protected is open, a reload has it back") == 1, "it says what that means: {stop}")
+    // It doesn't go on for ever: nothing is to start it once more, and nothing does.
+    s.rig.tick_n(100)
+    let later = told(mut s)
+    let stays_off = not runs(s) and s.rig.server.driver.value!.host.starts_due().is_empty()
+    s.want(stays_off and later.is_empty(), "it stays off, and nothing of it runs: {later}")
+    let bars = s.rig.clients[ann].boss.copy()
+    s.want(bars.count(|b| b == 0) == bars.count(|b| b == 1), "no bar is left of it: {bars}")
+    let gone = is_closed(s, ann)
+    s.want(gone, "nor a menu")
+    let again = reload(mut s, "stopped")
+    is_fresh(mut s, ann, "stopped", again)
+
+    // One that isn't there any more stays stopped, says why, and has nothing of the attempt left.
+    _ = break_for_good(mut s)
+    let once_more = runs(s)
+    s.want(not once_more, "stopped once more")
+    _ = told(mut s)
+    s.rig.console("plugin reload nobody")
+    let unknown = s.rig.server.rcon_reply()
+    s.want(unknown.contains("No plugin nobody is running"), "one that never was: {unknown}")
+
+    // The lock on the reloads' folder is held until the server stops and no longer, or Windows won't delete `dir`.
+    let run = s.rig.server.driver.value!.host.reload_run()
+    s.want(lock_run(join(dir.copy(), "cache"), run.copy()) == none, "the server that runs holds the lock of its reloads")
+    s.stop()
+    s.faults.clear()
+    s.all_well()
+    let let_go = lock_run(join(dir.copy(), "cache"), run) else panic("the server that stopped still holds the lock of its reloads")
+    let_go.release()!
+    remove_dir_all(dir)!
+    println("ok")
+}

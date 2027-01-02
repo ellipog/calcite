@@ -25,7 +25,7 @@ Calcite är en server för Minecraft: Java Edition 26.4.1 med full vanilla-parit
 ## Begränsningar
 
 - **En enda tråd kör alla entiteters tick**, som i vanilla. Chunkar genereras, ljussätts, laddas och sparas på andra trådar, och paket kodas och komprimeras också där. Med minst tre processorer gäller det även naturlig spawning, slumpmässiga tick, regn och snö när spelarna är långt ifrån varandra. Med [`parallel-regions=false`](https://calcitemc.com/sv/docs/configuration#multithreading) körs även det på en enda tråd.
-- **Pluginer och moddar för andra servrar fungerar inte på Calcite.** Det gäller bland annat pluginer för Bukkit, Spigot och Paper, och moddar för Fabric, Forge och NeoForge.
+- **Pluginer och moddar för andra servrar fungerar inte på Calcite som de är.** Det gäller bland annat pluginer för Bukkit, Spigot och Paper, och moddar för Fabric, Forge och NeoForge. Ett [verktyg som gör om](../../tools/jar2calcite.calx) pluginer för Bukkit och Paper är på väg. Få pluginer fungerar med det än, och med `--inspect` säger det vad en plugin saknar.
 - **På Windows** måste alla spelare ansluta på nytt efter en omstart, och en server som kraschar ligger nere tills du startar den igen.
 
 ## Kör en server

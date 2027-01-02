@@ -1,0 +1,189 @@
+/// Checks what a plugin sees of the server's world folder with `world_folder_stat` and
+/// `world_folder_list` (CAL-2839): the folders of worlds that are open, closed or only on the disk, what's
+/// kept from it, that nothing there is a way out, and that a replay has the same answers from the log alone.
+module test.plugin_world_folder
+
+import plugin.abi_v1.{DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND}
+import plugin.data_folder.{Ask, DataFolders}
+import server.link.{PlayerFileTape}
+import std.env.{os}
+import std.fs.{exists, make_dir_all, make_link, remove_dir_all, rename, temp_dir, write_text}
+import std.path.{join}
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+// The names in a folder with commas between them, or why there are none.
+fn names(f: mut DataFolders, path: String) -> String {
+    let a = f.run("homes", Ask.WorldList(path.copy()))
+    return if a.status < 0 { "{a.status} {a.why}" } else { (String.from_utf8(a.data) ?? "?").replace("\u{0}", ",") }
+}
+
+fn lists(f: mut DataFolders, path: str, want: String) {
+    let got = names(mut f, String(path))
+    check(got == want, "in {path} there's {got} and not {want}")
+}
+
+// Whether there's a folder, or a file of some size.
+fn seen(f: mut DataFolders, path: str) -> String {
+    let a = f.run("homes", Ask.WorldStat(String(path)))
+    let stat = a.stat else return "{a.status} {a.why}"
+    check(stat.modified > 0, "{path} was never changed")
+    return if stat.kind == DATA_FOLDER_KIND_FOLDER { String("folder") } else { "file {stat.kind == DATA_FOLDER_KIND_FILE} {stat.size}" }
+}
+
+fn is(f: mut DataFolders, path: str, want: String) {
+    let got = seen(mut f, path)
+    check(got == want, "{path} is {got} and not {want}")
+}
+
+fn folders(plugins: String, world: String?) -> DataFolders {
+    var f = DataFolders.new(plugins, false)
+    f.open("homes", ["Homes"])
+    f.world = world.copy()
+    f.open_worlds = ["minecraft:overworld", "founder:deep/hills"]
+    return f
+}
+
+// What a plugin with `world_files` gets more, and what of it a recording and a replay have (D3000).
+fn reading(plugins: String, world: String, copies: String) {
+    var f = folders(plugins.copy(), some(world.copy()))
+    f.keep_copies_in(copies.copy())
+    let refused = f.run("homes", Ask.WorldOpen(String("level.dat")))
+    check(refused.status == STATUS_DENIED and refused.why.contains("world_files"), "without the right it's {refused.status} {refused.why}")
+    make_dir_all(join(world, "data/calcite"))!
+    write_text(join(world, "data/calcite/worldgen_secret.dat"), "secret")!
+    write_text(join(world, "data/calcite/pregen.dat"), "pregen")!
+    f.may_read_worlds("homes", true)
+    _ = f.take_notes()
+    // All of the folder, but the secret.
+    lists(mut f, "players/data", String("steve.dat"))
+    lists(mut f, "data/calcite", String("pregen.dat"))
+    lists(mut f, "data/calcite", String("pregen.dat"))
+    let notes = f.take_notes()
+    check(notes.len() == 1 and notes[0].1.contains("worldgen_secret.dat"), "the log says of the secret: {notes}")
+    let secret = f.run("homes", Ask.WorldOpen(String("data/calcite/worldgen_secret.dat")))
+    check(secret.status == STATUS_DENIED and secret.why.contains("ores"), "the secret is {secret.status} {secret.why}")
+    for (path, status) in [("none.dat", STATUS_NOT_FOUND), ("players", STATUS_IO_ERROR), ("../plugins/x", STATUS_DENIED)] {
+        let a = f.run("homes", Ask.WorldOpen(String(path)))
+        check(a.status == status and not a.why.is_empty(), "{path} opens as {a.status} {a.why}")
+    }
+    f.tape.recording = true
+    let opened = f.run("homes", Ask.WorldOpen(String("players/data/steve.dat")))
+    check(opened.status > 0, "a player's file is {opened.status} {opened.why}")
+    let file = u32.wrap(opened.status)
+    let all = f.run("homes", Ask.WorldRead(file, 0, 100, true))
+    check(all.status == 0 and all.data == "steve".to_bytes(), "it has {all.status} {all.why} {all.data}")
+    let end = f.run("homes", Ask.WorldRead(file, 5, 100, true))
+    check(end.status == 0 and end.data.is_empty(), "past its end there's {end.data}")
+    let much = f.run("homes", Ask.WorldRead(file, 0, 16777217, true))
+    check(much.status == STATUS_BAD_ARGUMENT, "over 16 MiB at a time is {much.status}")
+    check(f.run("homes", Ask.WorldClose(file)).status == 0 and f.run("homes", Ask.WorldClose(file)).status == STATUS_BAD_HANDLE, "closed once")
+    let recorded = f.tape.kept.copy()
+    f.tape.recording = false
+    // A save moves a player's file out of its place for a moment. It's there all the same, and so is the world's own.
+    for (path, folder, all_names, text) in [("players/data/steve.dat", "players/data", "steve.dat,steve.dat_old", "steve"), ("level.dat", "", "data,dimensions,level.dat,level.dat_old,players", "level")] {
+        rename(join(world, path), join(world, "{path}_old"))!
+        is(mut f, path, "file true 5")
+        lists(mut f, folder, String(all_names))
+        let between = f.run("homes", Ask.WorldOpen(String(path)))
+        check(between.status > 0, "{path} is {between.status} {between.why} as it's saved")
+        let its = f.run("homes", Ask.WorldRead(u32.wrap(between.status), 0, 100, true))
+        check(its.data == text.to_bytes(), "as it's saved {path} has {its.why} {its.data}")
+        // Back in its place before the copy is made, and out of it.
+        let soon = f.run("homes", Ask.WorldOpen(String(path)))
+        rename(join(world, "{path}_old"), join(world, path))!
+        check(f.run("homes", Ask.WorldRead(u32.wrap(soon.status), 0, 100, true)).data == text.to_bytes(), "{path} is back in its place")
+        for a in [between.status, soon.status] { _ = f.run("homes", Ask.WorldClose(u32.wrap(a))) }
+    }
+    check(recorded.len() == 6 and not recorded.any(|k| has(k.data, "steve".to_bytes())), "a recording has what's in the file")
+    f.close_all()
+
+    // A replay comes as far as the first bytes, and says so.
+    var again = DataFolders.new(String("nowhere"), true)
+    again.open("homes", ["Homes"])
+    again.may_read_worlds("homes", true)
+    again.tape = PlayerFileTape { replay: some(recorded) }
+    check(again.run("homes", Ask.WorldOpen(String("players/data/steve.dat"))).status == opened.status, "a replay opens it")
+    let read = again.run("homes", Ask.WorldRead(file, 0, 100, true))
+    let why = again.problem() ?? String()
+    check(read.status == STATUS_IO_ERROR and why.contains("5 bytes of a world's file") and why.contains("doesn't keep"), "a replay's read is {read.status}, and it says {why}")
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    let plugins = join(dir, "plugins")
+    let world = join(dir, "world")
+    make_dir_all(join(plugins, "Homes"))!
+    for path in ["players/data", "dimensions/minecraft/overworld/region", "dimensions/minecraft/the_nether/region", "dimensions/founder/shut", "dimensions/founder/~calcite-new"] { make_dir_all(join(world, path))! }
+    write_text(join(world, "level.dat"), "level")!
+    write_text(join(world, "players/data/steve.dat"), "steve")!
+    write_text(join(world, "dimensions/minecraft/overworld/region/r.0.0.mca"), "chunks!")!
+    write_text(join(world, "dimensions/founder/shut/calcite-world.dat"), "kept")!
+    let gone = "{STATUS_NOT_FOUND} the world's "
+
+    var f = folders(plugins, some(world.copy()))
+    f.tape.recording = true
+    lists(mut f, "", String("dimensions,level.dat,players"))
+    is(mut f, "", String("folder"))
+    is(mut f, "level.dat", String("file true 5"))
+    let recorded = f.tape.kept.copy()
+    lists(mut f, "dimensions", String("founder,minecraft"))
+    // An open world has all its folders, though nothing's saved in most.
+    lists(mut f, "dimensions/minecraft", String("overworld,the_nether"))
+    lists(mut f, "dimensions/minecraft/overworld", String("data,entities,poi,region"))
+    lists(mut f, "dimensions/minecraft/overworld/region", String("r.0.0.mca"))
+    is(mut f, "dimensions/minecraft/overworld/region/r.0.0.mca", String("file true 7"))
+    lists(mut f, "dimensions/minecraft/overworld/poi", String())
+    // One that's only on the disk has what's there, and one a plugin made has all of them when it's closed too.
+    lists(mut f, "dimensions/minecraft/the_nether", String("region"))
+    lists(mut f, "dimensions/founder", String("deep,shut"))
+    lists(mut f, "dimensions/founder/shut", String("data,entities,poi,region"))
+    is(mut f, "dimensions/founder/shut/data", String("folder"))
+    // One in a folder of its namespace, with nothing on the disk yet.
+    lists(mut f, "dimensions/founder/deep", String("hills"))
+    lists(mut f, "dimensions/founder/deep/hills", String("data,entities,poi,region"))
+    is(mut f, "dimensions/founder/deep/hills/region", String("folder"))
+
+    for path in ["dimensions/founder/shut/calcite-world.dat", "dimensions/founder/~calcite-new", "dimensions/minecraft/the_nether/poi", "dimensions/minecraft/the_end", "players/data", "players/data/steve.dat"] { is(mut f, path, "{gone}{path}: not found") }
+    let players = names(mut f, String("players"))
+    check(not players.contains("steve"), "of the players it said {players}")
+    for path in ["../plugins", "/etc", "dimensions/../level.dat", "a\nb"] {
+        let got = seen(mut f, path)
+        check(got.starts_with("{STATUS_DENIED} "), "{path} is {got}")
+    }
+    let of_file = names(mut f, String("level.dat"))
+    check(of_file.starts_with("{STATUS_IO_ERROR} the world's level.dat: "), "the names in a file are {of_file}")
+    if os() != "windows" {
+        make_link(plugins, join(world, "dimensions/minecraft/the_end"))!
+        let got = seen(mut f, "dimensions/minecraft/the_end")
+        check(got.starts_with("{STATUS_DENIED} "), "a link is {got}")
+    }
+
+    reading(plugins.copy(), world.copy(), join(dir, "copies"))
+
+    // A server that saves nothing has its open worlds.
+    var bare = folders(plugins, none)
+    lists(mut bare, "", String("dimensions"))
+    lists(mut bare, "dimensions", String("founder,minecraft"))
+    lists(mut bare, "dimensions/minecraft/overworld", String("data,entities,poi,region"))
+    is(mut bare, "level.dat", "{gone}level.dat: not found")
+
+    var again = DataFolders.new(join(dir, "nowhere"), true)
+    again.open("homes", ["Homes"])
+    again.tape = PlayerFileTape { replay: some(recorded) }
+    lists(mut again, "", String("dimensions,level.dat,players"))
+    is(mut again, "", String("folder"))
+    is(mut again, "level.dat", String("file true 5"))
+    check(again.problem() == none and not exists(join(dir, "nowhere")), "a replay that did the same: {again.problem()}")
+    remove_dir_all(dir)!
+    println("ok")
+}
+
+// Whether `all` has `part` in it.
+fn has(all: List<u8>, part: List<u8>) -> bool {
+    if all.len() < part.len() { return false }
+    for at in 0..=all.len() - part.len() { if all[at..at + part.len()] == part { return true } }
+    return false
+}

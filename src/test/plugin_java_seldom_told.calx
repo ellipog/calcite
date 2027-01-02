@@ -1,0 +1,336 @@
+/// Events few plugins listen to, as a converted plugin hears of them, line by line against what Paper 26.4.1 logged (CAL-2839): fire that burns TNT
+/// (round 170), leaves that decay (164), a client's answers about a resource pack (172), mending (194), the slots of a player in creative
+/// mode (133), a raid that begins (145), a piglin's barter (184) and an arrow of a bow with Flame, let and refused (167b, 205e). Beside them, what stays as
+/// it was where the plugin cancels another of them, which no round has.
+module test.plugin_java_seldom_told
+
+import java.uuid.{Uuid}
+import protocol.common.{ResourcePackAction, ServerboundResourcePack}
+import protocol.play.{ServerboundPlayerAction, ServerboundSetCreativeModeSlot}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet, use_item}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{RELEASE_USE_ITEM}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+field String off
+enable
+  off = "nothing"
+command way
+  off = String.join(" ", Arrays.asList(args))
+command gives
+  Player p = Bukkit.getPlayerExact("Ann")
+  p.giveExp(10, true)
+  Damageable worn = p.getEquipment().getItemInMainHand().getItemMeta() as Damageable
+  log "after giveExp", worn.getDamage(), p.getLevel(), p.getExp(), p.getTotalExperience()
+on BlockBurnEvent LOWEST
+  log "LOWEST burn", e.getBlock().getType(), e.getIgnitingBlock().getType(), e.isCancelled()
+on BlockBurnEvent
+  if off.equals("burn")
+    e.setCancelled(true)
+  end
+on BlockBurnEvent MONITOR
+  log "MONITOR burn", e.getBlock().getType(), e.getIgnitingBlock().getType(), e.isCancelled()
+on org/bukkit/event/block/TNTPrimeEvent LOWEST
+  log "LOWEST prime", e.getCause(), e.getPrimingEntity(), e.getPrimingBlock().getType(), e.getBlock().getType(), e.isCancelled()
+on com/destroystokyo/paper/event/block/TNTPrimeEvent LOWEST
+  log "LOWEST old prime", e.getReason(), e.getPrimerEntity(), e.getBlock().getType(), e.isCancelled()
+on LeavesDecayEvent
+  if off.equals("decay")
+    e.setCancelled(true)
+  end
+on LeavesDecayEvent MONITOR
+  log "MONITOR decay", e.getBlock().getType(), e.getBlock().getX(), e.getBlock().getY(), e.getBlock().getZ(), e.isCancelled()
+on PlayerResourcePackStatusEvent MONITOR
+  log "pack", e.getPlayer().getName(), e.getStatus(), e.getID()
+on PlayerItemMendEvent
+  if off.equals("mend")
+    e.setCancelled(true)
+  end
+on PlayerItemMendEvent MONITOR
+  Player p = e.getPlayer()
+  Damageable worn = e.getItem().getItemMeta() as Damageable
+  log "mend", e.getConsumedExperience(), e.getRepairAmount(), e.getSlot(), e.getItem().getType(), worn.getDamage(), p.getExp(), p.getLevel()
+  log "its orb", e.getExperienceOrb().getType()
+  log "its operation", e.getDurabilityToXpOperation()
+on EntityRemoveEvent MONITOR
+  if e.getEntityType().equals(EntityType.EXPERIENCE_ORB)
+    log "removed", e.getEntityType(), e.getCause()
+  end
+on InventoryCreativeEvent
+  if off.equals("creative")
+    e.setCancelled(true)
+  end
+on InventoryCreativeEvent MONITOR
+  log "creative", e.getRawSlot(), e.getSlot(), e.getClick(), e.getAction(), e.getResult(), e.isCancelled(), e.getCursor().getType(), e.getCursor().getAmount()
+on RaidTriggerEvent
+  if off.equals("raid")
+    e.setCancelled(true)
+  end
+on RaidTriggerEvent MONITOR
+  Location at = e.getRaid().getLocation()
+  log "raid", e.getRaid().getId(), at.getWorld().getName(), at.getX(), at.getY(), at.getZ(), e.getPlayer().getName(), e.isCancelled()
+on PiglinBarterEvent
+  if off.equals("barter")
+    e.setCancelled(true)
+  end
+on PiglinBarterEvent MONITOR
+  Piglin p = e.getEntity()
+  log "barter", e.getInput().getAmount(), e.getInput().getType(), e.getOutcome().size(), "in its hands", p.getEquipment().getItemInMainHand().getType(), p.getEquipment().getItemInOffHand().getType(), "and inventory", p.getInventory().isEmpty(), e.isCancelled()
+on EntityDropItemEvent MONITOR
+  if e.getEntityType().equals(EntityType.PIGLIN)
+    log "drops", e.getItemDrop().getPickupDelay(), e.isCancelled()
+  end
+on ItemSpawnEvent MONITOR
+  if e.getEntity().getItemStack().getType().equals(Material.GOLD_INGOT)
+    log "spawns gold"
+  else
+    log "spawns", e.getEntity().getPickupDelay(), e.isCancelled()
+  end
+on EntityCombustEvent
+  if off.equals("combust")
+    e.setCancelled(true)
+  end
+on EntityCombustEvent MONITOR
+  log e.getEventName(), e.getEntityType(), e.getDuration(), e.isCancelled()
+on EntityCombustByEntityEvent MONITOR
+  log "lit by", e.getCombuster().getType()
+on PlayerItemDamageEvent MONITOR
+  log "damage", e.getItem().getType(), e.getDamage()
+"#
+
+struct Scene {
+    s: Server
+    ann: usize
+    cases: i32 = 0
+}
+
+impl Scene {
+    fn console(mut self, lines: List<str>) {
+        for l in lines { self.s.rig.console(l) }
+    }
+
+    // What the plugin logged since `forget`, once a line starts with `until` or `most` ticks are over, and `more` ticks after that.
+    fn heard(mut self, until: str, most: i32, more: i32) -> List<String> {
+        var left = most
+        loop {
+            self.s.rig.tick_n(1)
+            self.s.listen()
+            left -= 1
+            if left <= 0 or self.s.log.any(|l| l.trim_prefix("[seldom] ").starts_with(until)) { break }
+        }
+        self.s.rig.tick_n(more)
+        self.s.listen()
+        return self.s.log.map(|l| l.trim_prefix("[seldom] ").copy())
+    }
+
+    fn forget(mut self) {
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    // `is` has to be `should`, line by line.
+    fn same(mut self, what: String, is: List<String>, should: List<String>) {
+        self.cases += 1
+        self.s.want(is == should, "{what}:\n  {is.join("\n  ")}\nnot\n  {should.join("\n  ")}")
+    }
+
+    fn holds(mut self, what: String, test: String, should: bool) {
+        let said = answer_fast(mut self.s.rig, "execute if {test}")
+        self.s.want(said.contains("passed") == should, "{what}: `{test}` should be {should}: {said}")
+    }
+}
+
+fn only(all: List<String>, starts: List<str>) -> List<String> {
+    return all.filter(|l| starts.any(|s| l.starts_with(s)))
+}
+
+fn burns(t: mut Scene) {
+    let lines: List<String> = ["LOWEST burn TNT FIRE false", "MONITOR burn TNT FIRE false", "LOWEST prime FIRE null FIRE TNT false", "LOWEST old prime FIRE null TNT false"]
+    for off in ["nothing", "burn"] {
+        t.console(["fill 8 -61 -20 8 -61 -19 obsidian", "setblock 8 -61 -19 netherrack", "setblock 8 -60 -20 tnt"])
+        t.s.rig.console("way {off}")
+        t.forget()
+        t.console(["setblock 8 -60 -19 fire"])
+        let said = only(t.heard("MONITOR burn", 6000, 1), ["LOWEST ", "MONITOR "])
+        if off == "nothing" {
+            t.same("fire beside TNT", said, lines)
+            t.holds("fire beside TNT", "entity @e[type=tnt]", true)
+        } else {
+            t.same("fire beside TNT, cancelled", said, ["LOWEST burn TNT FIRE false", "MONITOR burn TNT FIRE true"])
+            t.holds("fire beside TNT, cancelled", "block 8 -60 -20 tnt", true)
+        }
+        t.console(["kill @e[type=tnt]", "fill 8 -60 -20 8 -60 -19 air", "kill @e[type=item]"])
+    }
+}
+
+fn decays(t: mut Scene) {
+    for off in ["nothing", "decay"] {
+        t.console(["setblock -8 -55 -20 oak_leaves[distance=7,persistent=false]"])
+        t.s.rig.console("way {off}")
+        t.forget()
+        t.console(["gamerule random_tick_speed 300"])
+        let said = only(t.heard("MONITOR decay", 3000, 0), ["MONITOR decay"])
+        t.console(["gamerule random_tick_speed 0"])
+        t.same("leaves, {off}", said[..said.len().min(1)].copy(), [if off == "decay" { "MONITOR decay OAK_LEAVES -8 -55 -20 true" } else { "MONITOR decay OAK_LEAVES -8 -55 -20 false" }])
+        t.holds("leaves, {off}", "block -8 -55 -20 oak_leaves", off == "decay")
+        t.console(["setblock -8 -55 -20 air", "kill @e[type=item]"])
+    }
+}
+
+fn packs(t: mut Scene) {
+    t.console(["way nothing"])
+    t.forget()
+    let id = Uuid.new(0x1122334455667788i64, 0x1122334455667788i64)
+    for action in [ResourcePackAction.Accepted, ResourcePackAction.Downloaded, ResourcePackAction.SuccessfullyLoaded] {
+        t.s.rig.send(t.ann, packet(ServerboundResourcePack { pack: id, action: action }, State.Play))
+    }
+    let one = "11223344-5566-7788-1122-334455667788"
+    let said = t.heard("pack Ann SUCC", 5, 1)
+    t.same("a client's answers about a pack", said, ["pack Ann ACCEPTED {one}", "pack Ann DOWNLOADED {one}", "pack Ann SUCCESSFULLY_LOADED {one}"])
+}
+
+fn mends(t: mut Scene) {
+    let pick = "item replace entity Ann weapon.mainhand with iron_pickaxe[damage=50,enchantments=\{mending:1\}]"
+    t.console(["gamemode survival Ann", "xp set Ann 0 points", "xp set Ann 0 levels", "way nothing", pick])
+    t.forget()
+    t.console(["summon experience_orb 0.5 -60 0.5 \{Value:10s\}"])
+    let let_go = t.heard("removed", 20, 2)
+    t.same("an orb that mends", let_go, [
+        "mend 10 20 HAND IRON_PICKAXE 50 0.0 0", "its orb EXPERIENCE_ORB",
+        "threw java.lang.UnsupportedOperationException: Enchantments use effects to compute xp to durability since 1.21.",
+        "removed EXPERIENCE_ORB PICKUP",
+    ])
+    // By a plugin's own call it's mended too, though nobody is asked.
+    t.console([pick, "gives"])
+    let given = only(t.heard("after giveExp", 5, 2), ["after "])
+    t.same("giveExp(10, true)", given, ["after giveExp 30 0 0.0 0"])
+    t.console(["way mend", pick])
+    t.forget()
+    t.console(["summon experience_orb 0.5 -60 0.5 \{Value:10s\}"])
+    let kept = only(t.heard("removed", 20, 2), ["mend "])
+    t.same("an orb that would mend, cancelled", kept, ["mend 10 20 HAND IRON_PICKAXE 50 0.0 0"])
+    t.holds("an orb that would mend, cancelled", "items entity Ann weapon.mainhand iron_pickaxe[damage=50]", true)
+    let gained = answer_fast(mut t.s.rig, "xp query Ann points")
+    t.s.want(gained.contains("Ann has 3 experience points"), "the experience goes to her then: {gained}")
+    t.console(["xp set Ann 0 points", "xp set Ann 0 levels", "clear Ann"])
+}
+
+fn creative(t: mut Scene) {
+    t.console(["gamemode creative Ann", "way nothing", "clear Ann"])
+    for (off, stays) in [("nothing", "false"), ("creative", "true")] {
+        t.s.rig.console("way {off}")
+        t.forget()
+        let stacks: List<(i32, List<u8>)> = [(1, [1u8, 1u8, 0u8, 0u8]), (64, [64u8, 1u8, 0u8, 0u8])]
+        for (count, bytes) in stacks {
+            t.s.rig.send(t.ann, packet(ServerboundSetCreativeModeSlot { slot: 36i16, stack: bytes.copy() }, State.Play))
+            let said = t.heard("creative ", 3, 0)
+            t.s.log.clear()
+            t.same("{count} stone in creative mode, {off}", said, ["creative 36 0 CREATIVE PLACE_ALL {if off == "creative" { "DENY" } else { "DEFAULT" }} {stays} STONE {count}"])
+            t.holds("{count} stone in creative mode, {off}", "items entity Ann hotbar.0 stone[count={count}]", off == "nothing")
+        }
+        t.s.rig.send(t.ann, packet(ServerboundSetCreativeModeSlot { slot: 36i16, stack: [0u8] }, State.Play))
+        let said = t.heard("creative ", 3, 0)
+        t.same("an emptied slot in creative mode, {off}", said, ["creative 36 0 CREATIVE PLACE_ALL {if off == "creative" { "DENY" } else { "DEFAULT" }} {stays} AIR 0"])
+        t.console(["clear Ann"])
+    }
+}
+
+fn shoots(t: mut Scene) {
+    for off in ["nothing", "combust"] {
+        t.console(["gamemode survival Ann", "clear Ann", "kill @e[type=arrow]", "item replace entity Ann weapon.mainhand with bow[enchantments=\{flame:1\}]", "item replace entity Ann hotbar.5 with arrow 4"])
+        t.s.rig.console("way {off}")
+        t.forget()
+        t.s.rig.send(t.ann, use_item(1, -90.0f32, -20.0f32))
+        t.s.rig.tick_n(25)
+        t.s.rig.send(t.ann, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 2 }, State.Play))
+        let said = t.heard("damage BOW", 5, 0)
+        let is_off = off == "combust"
+        t.same("a bow with Flame, {off}", said, [if is_off { "EntityCombustByEntityEvent ARROW 100.0 true" } else { "EntityCombustByEntityEvent ARROW 100.0 false" }, "lit by PLAYER", "damage BOW 1"])
+        let fire = answer_fast(mut t.s.rig, "data get entity @e[type=arrow,limit=1] Fire")
+        t.s.want(fire.contains("data: ") and fire.contains("data: 0s") == is_off, "a bow with Flame, {off}, the arrow's fire: {fire}")
+    }
+    t.console(["kill @e[type=arrow]", "clear Ann"])
+}
+
+fn barters(t: mut Scene) {
+    t.console(["gamemode creative Ann", "fill 20 -60 -4 24 -57 0 glass outline", "fill 21 -60 -3 23 -57 -1 air"])
+    for off in ["nothing", "barter"] {
+        t.s.rig.console("way {off}")
+        t.console(["summon piglin 22.5 -60 -1.5 \{IsImmuneToZombification:1b,CannotHunt:1b,PersistenceRequired:1b\}", "summon item 22.5 -60 -1.5 \{Item:\{id:\"minecraft:gold_ingot\",count:1\}\}"])
+        t.forget()
+        let said = only(t.heard("barter ", 400, 1), ["barter ", "drops ", "spawns 1"])
+        let is_off = off == "barter"
+        t.s.want(said.len() == (if is_off { 1usize } else { 3usize }), "a barter, {off}: {said}")
+        if said.len() > 0 {
+            let words = said[0].split(" ")
+            let rest = "{words[0]} {words[1]} {words[2]} {words[4..].join(" ")}"
+            t.same("a barter, {off}", [rest], [if is_off { "barter 1 GOLD_INGOT in its hands AIR AIR and inventory true true" } else { "barter 1 GOLD_INGOT in its hands AIR AIR and inventory true false" }])
+        }
+        if not is_off and said.len() == 3 { t.same("what a barter gives", said[1..].copy(), ["drops 10 false", "spawns 10 false"]) }
+        t.holds("a barter, {off}", "entity @e[type=item]", not is_off)
+        t.console(["kill @e[type=piglin]", "kill @e[type=item]"])
+        t.s.rig.tick_n(25)
+    }
+}
+
+fn raids(t: mut Scene) {
+    t.console(["difficulty easy", "gamerule raids true", "setblock 3 -60 0 red_bed[part=foot,facing=east]", "setblock 4 -60 0 red_bed[part=head,facing=east]"])
+    assert(t.s.rig.server.bed_tickets(0, BlockPos { x: 4, y: -60, z: 0 }, true) == 0)
+    for off in ["raid", "nothing"] {
+        t.s.rig.console("way {off}")
+        t.console(["gamemode survival Ann", "effect clear Ann", "effect give Ann minecraft:bad_omen 120 0"])
+        // The bad omen turns into the raid omen, whose 30 seconds are cut short.
+        t.s.rig.tick_n(4)
+        t.console(["effect clear Ann minecraft:raid_omen"])
+        t.forget()
+        t.console(["effect give Ann minecraft:raid_omen 1 0"])
+        let said = only(t.heard("raid ", 60, 1), ["raid "])
+        t.same("a raid, {off}", said, [if off == "raid" { "raid -1 world 4.0 -60.0 0.0 Ann true" } else { "raid -1 world 4.0 -60.0 0.0 Ann false" }])
+        // The one that was refused had a number of the server's all the same.
+        let progress = t.s.rig.server.raid_progress(0, if off == "raid" { 2 } else { 3 })
+        t.s.want((progress >= 0.0f32) == (off == "nothing"), "a raid, {off}: how far it is, {progress}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Seldom.jar")
+    write(jar.copy(), plugin_jar("Seldom", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "seldom.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it") and not made.contains("never calls either"), made)
+    var t = Scene { s: Server.start(dir.copy()), ann: 0 }
+    t.console(["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamerule advance_weather false", "forceload add -16 -32 32 16"])
+    t.ann = t.s.join("Ann")
+    t.s.rig.accept_pending(t.ann)
+    t.console(["tp Ann 0.5 -60 0.5 -90 0", "kill @e[type=!player]"])
+    t.s.rig.tick_n(3)
+    t.s.rig.accept_pending(t.ann)
+
+    packs(mut t)
+    mends(mut t)
+    creative(mut t)
+    shoots(mut t)
+    burns(mut t)
+    decays(mut t)
+    barters(mut t)
+    raids(mut t)
+    t.s.want(t.cases == 21, "{t.cases} cases played and not 21")
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

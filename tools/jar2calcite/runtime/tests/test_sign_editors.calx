@@ -1,0 +1,142 @@
+// Signs a plugin has a player write on, there or not, and what comes back, against the stand-in host.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_states
+import jrt.classes.{EVENT_PRIORITY, FACE_OF_SIGN, FIXED_LIST, ILLEGAL_ARGUMENT_EXCEPTION, JAVA_PLUGIN, NULL_POINTER_EXCEPTION, OBJECT, UNCHECKED_SIGN_CHANGE_EVENT}
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.happenings.{Happening, Reply}
+import jrt.iterators.{elements}
+import jrt.game.{json_of}
+import jrt.object.{text_of}
+import jrt.players
+import jrt.plugins
+import jrt.positions.{block_position}
+import jrt.sign_editors
+import jrt.vm.{MESSAGE, Vm}
+import jrt.worlds.{new_block, world_ref}
+import std.nbt.{Tag}
+
+const PLUGIN_YML: str = "name: Server\nversion: 1\nmain: test.Server\n"
+const WORLD: str = "minecraft:overworld"
+const NETHER: str = "minecraft:the_nether"
+
+fn main() {
+    opened()
+    written()
+    println("sign editors: all passed")
+}
+
+fn server() -> (Vm, Ref) {
+    var vm = start()
+    vm.host.add_world(WORLD, -64, 384)
+    vm.host.add_world(NETHER, 0, 256)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let ann = players.exactly_named(mut vm, "Ann")
+    return (vm, ann)
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.copy()
+    vm.host.done.clear()
+    return all
+}
+
+fn sign_in(vm: mut Vm, id: str) -> Ref {
+    _ = vm.host.set_block(id, 5, 70, -6, "minecraft:oak_sign", false)
+    let world = world_ref(mut vm, id)
+    let block = new_block(mut vm, world, 5, 70, -6)
+    let state = block_states.get_state(mut vm, block)!
+    vm.host.done.clear()
+    return state
+}
+
+fn raised(vm: mut Vm, e: Thrown) -> (i32, String) {
+    let o = vm.caught(e)
+    let held = vm.peek_r(o, MESSAGE)
+    return (vm.class_at(o), if held == NULL { "null" } else { text_of(mut vm, held)! })
+}
+
+fn opened() {
+    let (made, ann) = server()
+    var vm = made
+    let sign = sign_in(mut vm, WORLD)
+    let front = known(mut vm, FACE_OF_SIGN, "FRONT")
+    let back = known(mut vm, FACE_OF_SIGN, "BACK")
+    sign_editors.open_front(mut vm, ann, sign)!
+    sign_editors.open_side(mut vm, ann, sign, back)!
+    let real = done(mut vm)
+    assert(real == ["open_sign Ann pos=[I;5,70,-6] front=1b", "open_sign Ann pos=[I;5,70,-6] front=0b"], "both sides of one: {real}")
+
+    let at = block_position(mut vm, 7, -20, -9)
+    sign_editors.open_virtual(mut vm, ann, at, front)!
+    let shown = done(mut vm)
+    assert(shown == ["show_sign Ann pos=[I;7,-20,-9] front=1b"], "one that isn't there: {shown}")
+
+    let far = sign_in(mut vm, NETHER)
+    if let err(e) = sign_editors.open_front(mut vm, ann, far) {
+        assert(raised(mut vm, e).0 == ILLEGAL_ARGUMENT_EXCEPTION, "another world's")
+    } else { panic("a sign of another world") }
+    if let err(e) = sign_editors.open_side(mut vm, ann, sign, NULL) {
+        assert(raised(mut vm, e).0 == NULL_POINTER_EXCEPTION, "no side")
+    } else { panic("no side") }
+    assert(done(mut vm).is_empty(), "neither's opened")
+}
+
+/// Has every listener to `class` run `run`.
+fn listen(vm: mut Vm, class: i32, run: fn(mut Vm, Ref, Ref, Ref) ! Thrown) {
+    vm.hooks.execute_event = run
+    let kind = vm.class_object(class)
+    let listener = vm.new_object(OBJECT)
+    let executor = vm.new_object(OBJECT)
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    let name = vm.new_text("Server")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+}
+
+// Notes what's told of the lines, and refuses the ones that begin with `no`.
+fn reads(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    var words: List<String> = []
+    for i in [2usize, 3] {
+        let part = vm.peek_r(event, i)
+        words.push(try text_of(mut vm, part))
+    }
+    let lines = vm.peek_r(event, 4)
+    assert(vm.is_a(lines, FIXED_LIST), "nobody changes the lines")
+    for line in try elements(mut vm, lines) { words.push((try json_of(vm, line)) ?? "nothing") }
+    let said = words.join(" | ")
+    vm.host.done.push(said.copy())
+    if said.contains("\"no\"") { try events.set_cancelled(mut vm, event, true) }
+}
+
+fn ask(vm: mut Vm, first: str, front: bool) -> Reply {
+    var lines = LinkedMap<String, Tag>()
+    lines.insert("lines", Tag.List([Tag.String(String(first)), Tag.String(""), Tag.String("three"), Tag.String("")]))
+    var all = LinkedMap<String, Tag>()
+    all.insert("player", Tag.Long(1))
+    all.insert("pos", Tag.IntArray([7, -20, -9]))
+    all.insert("front", Tag.Byte(if front { 1 } else { 0 }))
+    all.insert("lines", Tag.Compound(lines))
+    var reply = Reply()
+    sign_editors.written(mut vm, Happening { fields: all }, mut reply)
+    return reply
+}
+
+fn written() {
+    let (made, _) = server()
+    var vm = made
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    let owner = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, owner)!
+    plugins.load(mut vm, owner)
+    assert(plugins.enable(mut vm, owner), "the plugin is enabled")
+    listen(mut vm, UNCHECKED_SIGN_CHANGE_EVENT, reads)
+    vm.host.done.clear()
+    let goes_on = ask(mut vm, "one", true)
+    assert(goes_on.cancelled == none and goes_on.changes.is_empty(), "it goes on to the sign")
+    let stops = ask(mut vm, "no", false)
+    assert(stops.cancelled == some(true), "the plugin has it")
+    let heard = done(mut vm)
+    assert(heard.len() == 2 and heard[0].contains("7") and heard[0].contains("FRONT") and heard[0].contains("one") and heard[0].contains("three") and heard[1].contains("BACK"), "{heard}")
+}

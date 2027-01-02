@@ -4,7 +4,8 @@
 /// guard's SIGQUIT is due without losing anything else that comes meanwhile, sends the SIGQUIT when
 /// it would without the probe, keeps only the answer to the probe out, and never takes a server
 /// that ticks late, answering slowly or not at all, for hung. Where the guard only begins watching
-/// once the SIGQUIT's due, the SIGQUIT waits for the probe's answer.
+/// once the SIGQUIT's due, the SIGQUIT waits for the probe's answer. A server whose start waits for
+/// plugins isn't hung, however long they take, also with a stop typed (D2993).
 module test.hang_probe
 
 import server.chunk_jobs.{check_diag_read_only, check_io_diag}
@@ -12,6 +13,7 @@ import server.watchdog.{check_gen_diag_budget}
 import server.options.{split}
 import server.proxy.{Proxy}
 import server.restart.{CONSOLE_CHANNEL, HANG_DIAG_CHANNEL, Restarter}
+import server.start_pulse.{StartPulse}
 import server.stuck.{HangAnswer, part_line, said_line}
 import server.supervisor.{Watched, watch_played}
 import std.env.{os}
@@ -36,12 +38,14 @@ const LIMIT_S: i32 = 3
 // How the played server behaves once it's beaten once: it hangs, and while the probe's out, says
 // and does what a server and its players would; it ends while the probe's out; it ticks late
 // three times, each after a probe, answering late, in part, or not at all; or, with no one
-// playing, it hangs past the limit and a stop's typed, which it answers the probe of slowly.
+// playing, it hangs past the limit and a stop's typed, which it answers the probe of slowly; or it
+// starts, waits for its plugins past the limit after a stop's typed, and goes on.
 enum Play {
     Hang,
     EndInProbe,
     Late,
     IdleStop,
+    SlowPlugins,
 }
 
 // How many threads the hung server says the calls of.
@@ -136,11 +140,15 @@ impl Task for Played {
         var e = Ends { net: net, control: net.adopt(self.control)!, errors: net.adopt(self.errors)!, console: net.adopt(self.console)!, diag: net.adopt(self.diag)! }
         var seen = self.seen
         let players = match self.play {
-            Play.IdleStop => 0,
+            Play.IdleStop | Play.SlowPlugins => 0,
             _ => 1,
         }
         let beat = "beat {self.pid} {players}\n"
-        e.say(e.control, beat.copy())
+        let starts = match self.play {
+            Play.SlowPlugins => true,
+            _ => false,
+        }
+        if not starts { e.say(e.control, beat.copy()) }
         match self.play {
             Play.Hang => {
                 let id = e.probe(5000)
@@ -213,6 +221,18 @@ impl Task for Played {
                 e.say(e.diag, said_line("places", id, ["b1", "\tat calcite+0x1\n"]))
                 e.say(e.diag, "gen {id}\u{1F}minecraft:overworld\u{1F}idle\nend {id}\n")
                 e.pump(5000)
+            },
+            Play.SlowPlugins => {
+                var pulse = StartPulse.on(e.net, e.control)
+                pulse.busy(600)
+                e.say(e.console, String("stop\n"))
+                e.pump(u64.wrap(LIMIT_S) * 1000 + 800)
+                // They're done, and the rest of the start takes a moment before it says anything.
+                pulse.busy(0)
+                e.pump(700)
+                seen.send("early probes {e.diag_lines.len()}")
+                e.say(e.control, beat.copy())
+                e.pump(300)
             },
         }
         e.pump(0)
@@ -358,5 +378,11 @@ pub fn main() {
     check(idle.said.calls() == "\n\tat calcite+0x1", "the idle server's calls, which it gave no names of: {idle.said.calls()}")
     check(idle.quit_after_probe_ms >= IDLE_ANSWER_MS and idle.quit_after_probe_ms < 1300, "the SIGQUIT went {idle.quit_after_probe_ms} ms after the probe the stop brought")
     println("idle stop: probed as the stop was typed, SIGQUIT {idle.quit_after_probe_ms} ms after, with the answer in the report")
+
+    // A server whose plugins take longer to load than the guard waits, with a stop typed meanwhile, goes on to run it.
+    let (slow, slow_told, slow_took) = watch(Play.SlowPlugins)
+    check(slow_told.contains(String("early probes 0")) and slow.probes == 0 and not slow.hung, "the server that waited for its plugins was probed {slow.probes} times, and taken for hung: {slow.hung}")
+    check(slow.stop_typed and slow_took > limit_ms, "the stop typed as it waited was lost, or it didn't wait: {slow_took} ms")
+    println("slow plugins: waited for {slow_took} ms with a stop typed, never taken for hung")
     println("ok")
 }

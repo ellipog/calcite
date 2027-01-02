@@ -1,0 +1,422 @@
+module jrt.cookies
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{COOKIE_DEFAULTS, COOKIE_POLICY_IMPL, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, IN_MEMORY_COOKIE_STORE, NULL_POINTER_EXCEPTION, STORED_COOKIE}
+import jrt.data.{Data, Items}
+import jrt.iterators.{elements, gathered}
+import jrt.lists.{unmodifiable_list}
+import jrt.maps.{unmodifiable_map}
+import jrt.net.{HOST, PATH, SCHEME, field, new_uri, put_text}
+import jrt.object.{shared_box}
+import jrt.table.{Table}
+import jrt.vm.{Vm}
+import jrt.web_names.{C_AGE, C_DOMAIN, C_NAME, C_PATH, C_SECURE, C_VALUE, cookie_equals, cookie_expired, cookie_parse, domain_matches_str}
+
+// `java.net.CookieHandler`, `CookieManager`, `CookiePolicy`, and `CookieStore` with an in-memory store.
+
+// `CookieManager` slots.
+const M_STORE: usize = 0
+const M_POLICY: usize = 1
+
+// `CookiePolicyImpl` kinds.
+const POLICY_ALL: i32 = 0
+const POLICY_NONE: i32 = 1
+
+// `StoredCookie` slots.
+const S_URI: usize = 0
+const S_COOKIE: usize = 1
+
+// `CookieHandler`.
+
+//@ java/net/CookieHandler.<init>()V
+pub fn handler_init(_this: Ref) {
+}
+
+//@ java/net/CookieHandler.getDefault()Ljava/net/CookieHandler;
+pub fn get_default_handler(vm: mut Vm) -> Ref {
+    let holder = vm.single(COOKIE_DEFAULTS)
+    return vm.peek_r(holder, 0)
+}
+
+//@ java/net/CookieHandler.setDefault(Ljava/net/CookieHandler;)V
+pub fn set_default_handler(vm: mut Vm, handler: Ref) {
+    let holder = vm.single(COOKIE_DEFAULTS)
+    vm.put_r(holder, 0, handler)
+}
+
+// `CookiePolicy`.
+
+//@ java/net/CookiePolicy.ACCEPT_ALL:Ljava/net/CookiePolicy; = 0
+//@ java/net/CookiePolicy.ACCEPT_NONE:Ljava/net/CookiePolicy; = 1
+//@ java/net/CookiePolicy.ACCEPT_ORIGINAL_SERVER:Ljava/net/CookiePolicy; = 2
+pub fn policy_constant(vm: mut Vm, which: str) -> Ref {
+    let at = usize.parse(which) ?? 0
+    return shared_box(mut vm, COOKIE_POLICY_IMPL, at, 3, i64.wrap(at))
+}
+
+//@ calcite/CookiePolicyImpl.shouldAccept(Ljava/net/URI;Ljava/net/HttpCookie;)Z
+pub fn policy_accept(vm: Vm, this: Ref, uri: Ref, cookie: Ref) -> bool ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    if kind == POLICY_ALL {
+        return true
+    }
+    if kind == POLICY_NONE {
+        return false
+    }
+    if uri == NULL or cookie == NULL {
+        return false
+    }
+    let domain = (try field(vm, cookie, C_DOMAIN)) else return false
+    let host = (try field(vm, uri, HOST)) else return false
+    return domain_matches_str(domain, host)
+}
+
+// `InMemoryCookieStore`.
+
+pub fn new_store(vm: mut Vm) -> Ref {
+    let store = vm.new_object(IN_MEMORY_COOKIE_STORE)
+    let list = vm.new_list([])
+    vm.put_r(store, 0, list)
+    return store
+}
+
+fn effective_uri(vm: mut Vm, uri: Ref) -> Ref ! Thrown {
+    if uri == NULL {
+        return NULL
+    }
+    let host = (try field(vm, uri, HOST)) else return uri
+    return (try new_uri(mut vm, "http://{host.to_lower_root()}"))
+}
+
+fn host_matches(vm: Vm, stored_uri: Ref, cookie: Ref, host: String) -> bool ! Thrown {
+    if let domain = try field(vm, cookie, C_DOMAIN) {
+        if domain_matches_str(domain, host) {
+            return true
+        }
+        // Netscape-style multi-level subdomain matching when domain has a leading dot and an embedded dot (e.g. `.a.b` matching `c.d.a.b`).
+        let d = domain.to_lower_root()
+        let h = host.to_lower_root()
+        if d.starts_with(".") {
+            let rest = d[1..]
+            if let dot = rest.find(".") {
+                if dot > 0 and dot < rest.len() - 1 and (h == rest or h.ends_with(d)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if stored_uri != NULL {
+        if let stored_host = try field(vm, stored_uri, HOST) {
+            if stored_host.to_lower_root() == host.to_lower_root() {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn path_matches(uri_path: String, cookie_path: String?) -> bool {
+    let cp = cookie_path else return true
+    if cp.is_empty() or cp == "/" {
+        return true
+    }
+    let up = if uri_path.is_empty() { String("/") } else { uri_path.copy() }
+    if up == cp {
+        return true
+    }
+    if cp.ends_with("/") {
+        return up.starts_with(cp)
+    }
+    return up.starts_with(cp) and up.len() > cp.len() and up.byte_at(cp.len()) == b'/'
+}
+
+fn prune_expired(vm: mut Vm, store: Ref) -> List<Ref> ! Thrown {
+    let list = try vm.get_r(store, 0)
+    let all = try vm.items(list)
+    var kept: List<Ref> = []
+    var changed = false
+    for entry in all {
+        let cookie = vm.peek_r(entry, S_COOKIE)
+        if try cookie_expired(vm, cookie) {
+            changed = true
+        } else {
+            kept.push(entry)
+        }
+    }
+    if changed {
+        vm.set_data(list, Data.Items(Items { list: kept.copy() }))
+    }
+    return kept
+}
+
+//@ calcite/InMemoryCookieStore.add(Ljava/net/URI;Ljava/net/HttpCookie;)V
+pub fn store_add(vm: mut Vm, this: Ref, uri: Ref, cookie: Ref) ! Thrown {
+    let list = try vm.get_r(this, 0)
+    if cookie == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "cookie is null")
+    }
+    let all = try vm.items(list)
+    var kept: List<Ref> = []
+    for entry in all {
+        let held = vm.peek_r(entry, S_COOKIE)
+        if not (try cookie_equals(vm, held, cookie)) {
+            kept.push(entry)
+        }
+    }
+    if (try vm.get_l(cookie, C_AGE)) != 0 {
+        let norm = try effective_uri(mut vm, uri)
+        let entry = vm.new_object(STORED_COOKIE)
+        vm.put_r(entry, S_URI, norm)
+        vm.put_r(entry, S_COOKIE, cookie)
+        kept.push(entry)
+    }
+    vm.set_data(list, Data.Items(Items { list: kept }))
+}
+
+//@ calcite/InMemoryCookieStore.get(Ljava/net/URI;)Ljava/util/List;
+pub fn store_get(vm: mut Vm, this: Ref, uri: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if uri == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "uri is null")
+    }
+    let kept = try prune_expired(mut vm, this)
+    let host = try field(vm, uri, HOST)
+    let scheme = (try field(vm, uri, SCHEME)) ?? ""
+    let is_https = scheme.to_lower_root() == "https"
+    var found: List<Ref> = []
+    if let h = host {
+        for entry in kept {
+            let stored_uri = vm.peek_r(entry, S_URI)
+            let cookie = vm.peek_r(entry, S_COOKIE)
+            let secure = vm.peek_i(cookie, C_SECURE) != 0
+            if secure and not is_https {
+                continue
+            }
+            if try host_matches(vm, stored_uri, cookie, h) {
+                found.push(cookie)
+            }
+        }
+    }
+    let list = vm.new_list(found)
+    return try unmodifiable_list(mut vm, list)
+}
+
+//@ calcite/InMemoryCookieStore.getCookies()Ljava/util/List;
+pub fn store_get_cookies(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kept = try prune_expired(mut vm, this)
+    var found: List<Ref> = []
+    for entry in kept {
+        found.push(vm.peek_r(entry, S_COOKIE))
+    }
+    let list = vm.new_list(found)
+    return try unmodifiable_list(mut vm, list)
+}
+
+//@ calcite/InMemoryCookieStore.getURIs()Ljava/util/List;
+pub fn store_get_uris(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kept = try prune_expired(mut vm, this)
+    var uris: List<Ref> = []
+    var seen: List<String> = []
+    for entry in kept {
+        let u = vm.peek_r(entry, S_URI)
+        if u == NULL {
+            continue
+        }
+        let text = (try field(vm, u, 0)) ?? ""
+        if not seen.contains(text) {
+            seen.push(text)
+            uris.push(u)
+        }
+    }
+    let list = vm.new_list(uris)
+    return try unmodifiable_list(mut vm, list)
+}
+
+//@ calcite/InMemoryCookieStore.remove(Ljava/net/URI;Ljava/net/HttpCookie;)Z
+pub fn store_remove(vm: mut Vm, this: Ref, _uri: Ref, cookie: Ref) -> bool ! Thrown {
+    let list = try vm.get_r(this, 0)
+    if cookie == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "cookie is null")
+    }
+    let all = try vm.items(list)
+    var kept: List<Ref> = []
+    var removed = false
+    for entry in all {
+        let held = vm.peek_r(entry, S_COOKIE)
+        if try cookie_equals(vm, held, cookie) {
+            removed = true
+        } else {
+            kept.push(entry)
+        }
+    }
+    if removed {
+        vm.set_data(list, Data.Items(Items { list: kept }))
+    }
+    return removed
+}
+
+//@ calcite/InMemoryCookieStore.removeAll()Z
+pub fn store_remove_all(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let list = try vm.get_r(this, 0)
+    let had = not (try vm.items(list)).is_empty()
+    if had {
+        vm.set_data(list, Data.Items(Items { list: [] }))
+    }
+    return had
+}
+
+// `CookieManager`.
+
+//@ java/net/CookieManager.<init>()V
+pub fn manager_init(vm: mut Vm, this: Ref) ! Thrown {
+    try manager_init_with(mut vm, this, NULL, NULL)
+}
+
+//@ java/net/CookieManager.<init>(Ljava/net/CookieStore;Ljava/net/CookiePolicy;)V
+pub fn manager_init_with(vm: mut Vm, this: Ref, store: Ref, policy: Ref) ! Thrown {
+    try vm.not_null(this)
+    let actual_store = if store == NULL { new_store(mut vm) } else { store }
+    let actual_policy = if policy == NULL { policy_constant(mut vm, "2") } else { policy }
+    vm.put_r(this, M_STORE, actual_store)
+    vm.put_r(this, M_POLICY, actual_policy)
+}
+
+//@ java/net/CookieManager.setCookiePolicy(Ljava/net/CookiePolicy;)V
+pub fn manager_set_policy(vm: mut Vm, this: Ref, policy: Ref) ! Thrown {
+    try vm.not_null(this)
+    if policy != NULL {
+        vm.put_r(this, M_POLICY, policy)
+    }
+}
+
+//@ java/net/CookieManager.getCookieStore()Ljava/net/CookieStore;
+pub fn manager_get_store(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, M_STORE)
+}
+
+fn default_path(uri_path: String) -> String {
+    if uri_path.is_empty() {
+        return String("/")
+    }
+    let at = uri_path.find_last("/") else return String("/")
+    return uri_path[..at + 1].copy()
+}
+
+fn ask_policy(vm: mut Vm, policy: Ref, uri: Ref, cookie: Ref) -> bool ! Thrown {
+    if vm.is_a(policy, COOKIE_POLICY_IMPL) {
+        return try policy_accept(vm, policy, uri, cookie)
+    }
+    return (try (vm.hooks.cookie_policy_accept)(mut vm, policy, uri, cookie)) != 0
+}
+
+fn add_to_store(vm: mut Vm, store: Ref, uri: Ref, cookie: Ref) ! Thrown {
+    if vm.is_a(store, IN_MEMORY_COOKIE_STORE) {
+        try store_add(mut vm, store, uri, cookie)
+    } else {
+        try (vm.hooks.cookie_store_add)(mut vm, store, uri, cookie)
+    }
+}
+
+fn get_from_store(vm: mut Vm, store: Ref, uri: Ref) -> Ref ! Thrown {
+    if vm.is_a(store, IN_MEMORY_COOKIE_STORE) {
+        return try store_get(mut vm, store, uri)
+    }
+    return try (vm.hooks.cookie_store_get)(mut vm, store, uri)
+}
+
+//@ java/net/CookieManager.get(Ljava/net/URI;Ljava/util/Map;)Ljava/util/Map;
+pub fn manager_get(vm: mut Vm, this: Ref, uri: Ref, request_headers: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if uri == NULL or request_headers == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Argument is null")
+    }
+    let store = vm.peek_r(this, M_STORE)
+    var table = Table.new(false, -1)
+    if store == NULL {
+        let map = vm.new_with(HASH_MAP, Data.Table(table))
+        return try unmodifiable_map(mut vm, map)
+    }
+    let stored = try get_from_store(mut vm, store, uri)
+    let uri_path = (try field(vm, uri, PATH)) ?? ""
+    let scheme = (try field(vm, uri, SCHEME)) ?? ""
+    let is_https = scheme.to_lower_root() == "https"
+    var pairs: List<String> = []
+    for cookie in try elements(mut vm, stored) {
+        if try cookie_expired(vm, cookie) {
+            continue
+        }
+        if vm.peek_i(cookie, C_SECURE) != 0 and not is_https {
+            continue
+        }
+        let cp = try field(vm, cookie, C_PATH)
+        if not path_matches(uri_path, cp) {
+            continue
+        }
+        let name = (try field(vm, cookie, C_NAME)) ?? ""
+        let value = (try field(vm, cookie, C_VALUE)) ?? ""
+        pairs.push("{name}={value}")
+    }
+    if not pairs.is_empty() {
+        let header_value = vm.new_text(pairs.join("; "))
+        let raw_values = vm.new_list([header_value])
+        let values = try unmodifiable_list(mut vm, raw_values)
+        let key = vm.new_text("Cookie")
+        _ = table.insert("Cookie".java_hash(), key, values, false)
+    }
+    let map = vm.new_with(HASH_MAP, Data.Table(table))
+    return try unmodifiable_map(mut vm, map)
+}
+
+//@ java/net/CookieManager.put(Ljava/net/URI;Ljava/util/Map;)V
+pub fn manager_put(vm: mut Vm, this: Ref, uri: Ref, response_headers: Ref) ! Thrown {
+    try vm.not_null(this)
+    if uri == NULL or response_headers == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Argument is null")
+    }
+    let store = vm.peek_r(this, M_STORE)
+    let policy = vm.peek_r(this, M_POLICY)
+    if store == NULL {
+        return
+    }
+    let uri_host = try field(vm, uri, HOST)
+    let uri_path = (try field(vm, uri, PATH)) ?? ""
+    let entries = try (vm.hooks.entry_set)(mut vm, response_headers)
+    for e in try gathered(mut vm, entries) {
+        let key = try (vm.hooks.get_key)(mut vm, e)
+        if key == NULL {
+            continue
+        }
+        let lower = (try vm.text(key)).to_lower_root()
+        if lower != "set-cookie" and lower != "set-cookie2" {
+            continue
+        }
+        let values = try (vm.hooks.get_value)(mut vm, e)
+        if values == NULL {
+            continue
+        }
+        for header in try gathered(mut vm, values) {
+            if header == NULL {
+                continue
+            }
+            let parsed = match cookie_parse(mut vm, header) {
+                ok(list) => list,
+                err(_) => continue,
+            }
+            for cookie in try elements(mut vm, parsed) {
+                if vm.peek_r(cookie, C_PATH) == NULL {
+                    put_text(mut vm, cookie, C_PATH, some(default_path(uri_path)))
+                }
+                if vm.peek_r(cookie, C_DOMAIN) == NULL {
+                    if let h = uri_host {
+                        let d = if h.contains(".") { h.to_lower_root() } else { "{h.to_lower_root()}.local" }
+                        put_text(mut vm, cookie, C_DOMAIN, some(d))
+                    }
+                }
+                if policy == NULL or (try ask_policy(mut vm, policy, uri, cookie)) {
+                    try add_to_store(mut vm, store, uri, cookie)
+                }
+            }
+        }
+    }
+}

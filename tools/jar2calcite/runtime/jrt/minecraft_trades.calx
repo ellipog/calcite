@@ -1,0 +1,438 @@
+module jrt.minecraft_trades
+
+import jrt.base.{Ref, Thrown}
+import jrt.boxes.{int_value}
+import jrt.classes.{BYTE_BUF, COST_CODEC, EXACT_PREDICATE, HASHED_CODEC, HASHED_ITEM, ITEM_COST, MINECRAFT_ITEM_STACK, UNTRUSTED_STACK_CODEC}
+import jrt.menu_packets.{ITEM, COUNT, CHANGED, next_hashed, nothing}
+import jrt.minecraft_component_maps.{new_map, typed}
+import jrt.minecraft_items.{OF, around, item_bytes, item_in, item_of}
+import jrt.minecraft_packets.{Body, Reader}
+import jrt.minecraft_patches.{parts_of}
+import jrt.minecraft_registries.{COMPONENT_TYPES, ITEMS, holder_at, number_in}
+import jrt.minecraft_stacks.{init_held}
+import jrt.netty.{add_bytes, reader, rest_of, set_reader, skip}
+import jrt.optionals
+import jrt.slots.{set_stack}
+import jrt.vm.{Vm, int}
+import std.nbt.{Tag}
+
+// The other forms that packets have stacks in: what a villager wants for something, a stack with the length of
+// each component's value before it, as a client in creative mode sends one, and one with only numbers for the
+// values, as a client that clicks does. The server reads and writes the usual form, so each is made from that.
+
+// What packets have where, with nothing but bytes.
+
+/// The usual form of a stack from a cost's, where `bytes` begin with one: that, and how many of the bytes come
+/// before the components' values, which are the same in both.
+pub fn stack_from_cost(bytes: List<u8>) -> (List<u8>, usize, usize) {
+    var r = Reader { bytes: bytes.copy() }
+    let item = r.varint()
+    let count = r.varint()
+    let added = r.varint()
+    var out = Body {}
+    out.varint(count)
+    out.varint(item)
+    out.varint(added)
+    out.varint(0)
+    let head = out.so_far().len()
+    out.plain(bytes[r.at..])
+    return (out.so_far(), head, r.at)
+}
+
+/// A cost's form from the usual one. It has none of what a stack says it hasn't.
+pub fn cost_from_stack(bytes: List<u8>) -> List<u8> {
+    var r = Reader { bytes: bytes.copy() }
+    let count = r.varint()
+    var out = Body {}
+    if count == 0 {
+        return bytes.copy()
+    }
+    out.varint(r.varint())
+    out.varint(count)
+    out.varint(r.varint())
+    _ = r.varint()
+    out.plain(bytes[r.at..])
+    return out.so_far()
+}
+
+/// The usual form of a stack from the one with lengths, and how many of the bytes it took. None where they end
+/// before it does.
+pub fn without_lengths(bytes: List<u8>) -> (List<u8>, usize)? {
+    var r = Reader { bytes: bytes.copy() }
+    var out = Body {}
+    let count = r.varint()
+    out.varint(count)
+    if count > 0 {
+        out.varint(r.varint())
+        let added = r.varint()
+        let removed = r.varint()
+        out.varint(added)
+        out.varint(removed)
+        for _ in 0..added {
+            if r.is_over {
+                return none
+            }
+            out.varint(r.varint())
+            let length = r.varint()
+            if length < 0 {
+                return none
+            }
+            out.raw(r.some(usize.wrap(length)))
+        }
+        for _ in 0..removed {
+            if r.is_over {
+                return none
+            }
+            out.varint(r.varint())
+        }
+    }
+    return if r.is_over { none } else { some((out.so_far(), r.at)) }
+}
+
+/// The form with lengths, from the usual one of the stack with each of its components alone.
+pub fn with_lengths(count: i32, alone: List<List<u8>>) -> List<u8> {
+    var item = 0
+    var added = 0
+    var removed = 0
+    var values = Body {}
+    var gone = Body {}
+    for one in alone {
+        var r = Reader { bytes: one.copy() }
+        _ = r.varint()
+        item = r.varint()
+        let adds = r.varint()
+        let removes = r.varint()
+        if adds > 0 {
+            added += 1
+            values.varint(r.varint())
+            values.varint(i32.wrap(one.len() - r.at))
+            values.plain(one[r.at..])
+        }
+        if removes > 0 {
+            removed += 1
+            gone.varint(r.varint())
+        }
+    }
+    var out = Body {}
+    out.varint(count)
+    out.varint(item)
+    out.varint(added)
+    out.varint(removed)
+    out.plain(values.so_far())
+    out.plain(gone.so_far())
+    return out.so_far()
+}
+
+// All that's left in a buffer, and how far it was read.
+fn left_in(vm: mut Vm, buffer: Ref) -> (Ref, i32, List<u8>) ! Thrown {
+    let from = try vm.cast(buffer, BYTE_BUF)
+    let at = try reader(vm, from)
+    let bytes = try rest_of(mut vm, from)
+    _ = try set_reader(mut vm, from, at)
+    return (from, at, bytes.map(|b| u8.wrap(b)))
+}
+
+fn write(vm: mut Vm, buffer: Ref, bytes: List<u8>) ! Thrown {
+    let into = try vm.cast(buffer, BYTE_BUF)
+    try add_bytes(mut vm, into, bytes.map(|b| i8.wrap(b)))
+}
+
+// What a villager wants. refs: the item's holder, the components it has to have, one stack of it. prims: how
+// many.
+
+/// What a stack has to have, exactly so. refs: its components.
+//@ net/minecraft/core/component/DataComponentExactPredicate.allOf(Lnet/minecraft/core/component/DataComponentMap;)Lnet/minecraft/core/component/DataComponentExactPredicate;
+pub fn all_of(vm: mut Vm, components: Ref) -> Ref ! Thrown {
+    try vm.not_null(components)
+    let made = vm.new_object(EXACT_PREDICATE)
+    vm.put_r(made, 0, components)
+    return made
+}
+
+/// What only a patch adds has nothing beside it to take away from.
+//@ net/minecraft/core/component/PatchedDataComponentMap.fromPatch(Lnet/minecraft/core/component/DataComponentMap;Lnet/minecraft/core/component/DataComponentPatch;)Lnet/minecraft/core/component/PatchedDataComponentMap;
+pub fn patched(vm: mut Vm, base: Ref, patch: Ref) -> Ref ! Thrown {
+    try vm.not_null(base)
+    try vm.not_null(patch)
+    var parts = parts_of(vm, base)
+    for (name, value) in parts_of(vm, patch) {
+        if name.starts_with("!") {
+            _ = parts.remove(name.trim_prefix("!"))
+        } else {
+            parts.insert(name.copy(), value.copy())
+        }
+    }
+    return new_map(mut vm, parts)
+}
+
+//@ net/minecraft/world/item/trading/ItemCost.<init>(Lnet/minecraft/core/Holder;ILnet/minecraft/core/component/DataComponentExactPredicate;)V
+pub fn new_cost(vm: mut Vm, this: Ref, holder: Ref, count: i32, components: Ref) ! Thrown {
+    try vm.not_null(components)
+    let item = vm.new_object(MINECRAFT_ITEM_STACK)
+    try init_held(mut vm, item, holder, count)
+    let has = vm.peek_r(components, 0)
+    var stack = try item_in(vm, item)
+    for (name, value) in parts_of(vm, has) {
+        stack.parts.insert(name.copy(), value.copy())
+    }
+    let craft = vm.peek_r(item, OF)
+    try set_stack(mut vm, craft, stack)
+    vm.put_r(this, 0, holder)
+    vm.put_r(this, 1, components)
+    vm.put_r(this, 2, item)
+    vm.put_i(this, 0, count)
+}
+
+//@ net/minecraft/world/item/trading/ItemCost.item()Lnet/minecraft/core/Holder; = 0
+//@ net/minecraft/world/item/trading/ItemCost.components()Lnet/minecraft/core/component/DataComponentExactPredicate; = 1
+//@ net/minecraft/world/item/trading/ItemCost.itemStack()Lnet/minecraft/world/item/ItemStack; = 2
+pub fn part_of_cost(vm: Vm, which: str, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, usize.parse(which) ?? 0)
+}
+
+//@ net/minecraft/world/item/trading/ItemCost.count()I
+pub fn cost_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 0)
+}
+
+fn cost_codec(vm: mut Vm, is_optional: bool) -> Ref {
+    let made = vm.new_object(COST_CODEC)
+    vm.put_i(made, 0, int(is_optional))
+    return made
+}
+
+//@ net/minecraft/world/item/trading/ItemCost.STREAM_CODEC:Lnet/minecraft/network/codec/StreamCodec;
+pub fn plain_cost_codec(vm: mut Vm) -> Ref {
+    return cost_codec(mut vm, false)
+}
+
+/// The second thing a villager wants, which there may be none of: an `Optional`.
+//@ net/minecraft/world/item/trading/ItemCost.OPTIONAL_STREAM_CODEC:Lnet/minecraft/network/codec/StreamCodec;
+pub fn optional_cost_codec(vm: mut Vm) -> Ref {
+    return cost_codec(mut vm, true)
+}
+
+//@ calcite/CostCodec.decode(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn decode_cost(vm: mut Vm, this: Ref, buffer: Ref) -> Ref ! Thrown {
+    let is_optional = (try vm.get_i(this, 0)) != 0
+    let (from, _, all) = try left_in(mut vm, buffer)
+    if is_optional and (all.is_empty() or all[0] == 0) {
+        _ = try skip(mut vm, from, 1)
+        return optionals.empty(mut vm)
+    }
+    let flag: usize = if is_optional { 1 } else { 0 }
+    let bytes = all[flag..]
+    var r = Reader { bytes: bytes.copy() }
+    let number = r.varint()
+    let (usual, head, before) = stack_from_cost(bytes)
+    let (item, took) = try item_of(mut vm, usual)
+    _ = try skip(mut vm, from, i32.wrap(flag + before + took - head))
+    let stack = try item_in(vm, item)
+    let made = vm.new_object(ITEM_COST)
+    let holder = holder_at(mut vm, ITEMS, number)
+    let has = new_map(mut vm, stack.parts.copy())
+    let components = try all_of(mut vm, has)
+    try new_cost(mut vm, made, holder, stack.count, components)
+    return if is_optional { try optionals.of(mut vm, made) } else { made }
+}
+
+//@ calcite/CostCodec.encode(Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn encode_cost(vm: mut Vm, this: Ref, buffer: Ref, given: Ref) ! Thrown {
+    try vm.not_null(given)
+    var cost = given
+    if (try vm.get_i(this, 0)) != 0 {
+        if try optionals.is_empty(vm, given) {
+            try write(mut vm, buffer, [0])
+            return
+        }
+        cost = try optionals.get(mut vm, given)
+        try write(mut vm, buffer, [1])
+    }
+    let item = try vm.get_r(try vm.cast(cost, ITEM_COST), 2)
+    let bytes = cost_from_stack(try item_bytes(mut vm, item))
+    try write(mut vm, buffer, bytes)
+}
+
+// Stacks with lengths.
+
+//@ net/minecraft/world/item/ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC:Lnet/minecraft/network/codec/StreamCodec;
+pub fn untrusted_codec(vm: mut Vm) -> Ref {
+    return vm.single(UNTRUSTED_STACK_CODEC)
+}
+
+//@ calcite/UntrustedStackCodec.decode(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn decode_untrusted(vm: mut Vm, _this: Ref, buffer: Ref) -> Ref ! Thrown {
+    let (from, _, all) = try left_in(mut vm, buffer)
+    let (usual, took) = without_lengths(all) ?? (List<u8>(), all.len() + 1)
+    _ = try skip(mut vm, from, i32.wrap(took))
+    return (try item_of(mut vm, usual)).0
+}
+
+//@ calcite/UntrustedStackCodec.encode(Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn encode_untrusted(vm: mut Vm, _this: Ref, buffer: Ref, item: Ref) ! Thrown {
+    let bytes = try untrusted_bytes(mut vm, item)
+    try write(mut vm, buffer, bytes)
+}
+
+/// A stack with the length of each of its components' values.
+pub fn untrusted_bytes(vm: mut Vm, item: Ref) -> List<u8> ! Thrown {
+    let stack = try item_in(vm, try vm.cast(item, MINECRAFT_ITEM_STACK))
+    if stack.is_empty() {
+        return [0]
+    }
+    var alone: List<List<u8>> = []
+    var bare = stack.copy()
+    bare.parts = LinkedMap()
+    let first = around(mut vm, bare.copy())
+    alone.push(try item_bytes(mut vm, first))
+    for (name, value) in stack.parts {
+        var one = bare.copy()
+        one.parts.insert(name.copy(), value.copy())
+        let made = around(mut vm, one)
+        alone.push(try item_bytes(mut vm, made))
+    }
+    return with_lengths(stack.count, alone)
+}
+
+// What a client says it has. Its payload is that as packets have it.
+
+//@ net/minecraft/network/HashedStack.STREAM_CODEC:Lnet/minecraft/network/codec/StreamCodec;
+pub fn hashed_codec(vm: mut Vm) -> Ref {
+    return vm.single(HASHED_CODEC)
+}
+
+//@ calcite/HashedCodec.decode(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn decode_hashed(vm: mut Vm, _this: Ref, buffer: Ref) -> Ref ! Thrown {
+    let (from, _, all) = try left_in(mut vm, buffer)
+    var r = Reader { bytes: all }
+    let made = next_hashed(mut vm, mut r)
+    _ = try skip(mut vm, from, i32.wrap(r.at + int_size(r.is_over)))
+    return made
+}
+
+// One more than there is, for Java's exception where a packet ends too soon.
+fn int_size(is_over: bool) -> usize {
+    return if is_over { 1 } else { 0 }
+}
+
+//@ calcite/HashedCodec.encode(Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn encode_hashed(vm: mut Vm, _this: Ref, buffer: Ref, stack: Ref) ! Thrown {
+    let said = try vm.cast(stack, HASHED_ITEM)
+    try vm.not_null(said)
+    let bytes = bytes_said(vm, said)
+    try write(mut vm, buffer, bytes)
+}
+
+fn bytes_said(vm: Vm, said: Ref) -> List<u8> {
+    if let Bytes(raw) = vm.objects[said.page()].value[said.slot()].data {
+        return raw.map(|b| u8.wrap(b))
+    }
+    return [0]
+}
+
+/// What a client would say of a stack, with the numbers `hasher` gives for its components' values.
+//@ net/minecraft/network/HashedStack.create(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/network/HashedPatchMap$HashGenerator;)Lnet/minecraft/network/HashedStack;
+pub fn hash_stack(vm: mut Vm, item: Ref, hasher: Ref) -> Ref ! Thrown {
+    let stack = try item_in(vm, item)
+    if stack.is_empty() {
+        return nothing(mut vm)
+    }
+    var added = Body {}
+    var removed = Body {}
+    var counts = (0, 0)
+    for (name, value) in stack.parts {
+        let id = name.trim_prefix("!").copy()
+        let number = number_in(mut vm, COMPONENT_TYPES, id)
+        if name.starts_with("!") {
+            removed.varint(number)
+            counts.1 += 1
+        } else {
+            added.varint(number)
+            added.int(try hash_of(mut vm, hasher, id, value))
+            counts.0 += 1
+        }
+    }
+    var body = Body {}
+    body.byte(1)
+    body.varint(number_in(mut vm, ITEMS, stack.id))
+    body.varint(stack.count)
+    body.varint(counts.0)
+    body.plain(added.so_far())
+    body.varint(counts.1)
+    body.plain(removed.so_far())
+    var r = Reader { bytes: body.so_far() }
+    return next_hashed(mut vm, mut r)
+}
+
+fn hash_of(vm: mut Vm, hasher: Ref, id: String, value: Tag) -> i32 ! Thrown {
+    try vm.not_null(hasher)
+    let one = try typed(mut vm, id, value)
+    return try int_value(vm, try (vm.hooks.apply)(mut vm, hasher, one))
+}
+
+/// Whether what a client says it has is this stack: as many of the same item, with all of its components changed
+/// alike and no others.
+//@ net/minecraft/network/HashedStack.matches(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/network/HashedPatchMap$HashGenerator;)Z
+pub fn matches(vm: mut Vm, this: Ref, item: Ref, hasher: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let stack = try item_in(vm, item)
+    let count = vm.peek_i(this, COUNT)
+    if stack.is_empty() or count == 0 {
+        return stack.is_empty() and count == 0
+    }
+    if stack.count != count or stack.id != try vm.text(vm.peek_r(this, ITEM)) {
+        return false
+    }
+    if vm.peek_i(this, CHANGED) == 0 {
+        return stack.parts.is_empty()
+    }
+    let said = changes_in(bytes_said(vm, this))
+    if said.len() != stack.parts.len() {
+        return false
+    }
+    for (name, value) in stack.parts {
+        let id = name.trim_prefix("!").copy()
+        let number = number_in(mut vm, COMPONENT_TYPES, id)
+        let one = said.find(|c| c.0 == number) else return false
+        if name.starts_with("!") {
+            if one.1 != none {
+                return false
+            }
+        } else if one.1 != some(try hash_of(mut vm, hasher, id, value)) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The components a client says were changed, by their numbers: each with its value's number, or none where it
+/// was taken away.
+pub fn changes_in(bytes: List<u8>) -> List<(i32, i32?)> {
+    var out: List<(i32, i32?)> = []
+    var r = Reader { bytes: bytes.copy() }
+    if r.byte() == 0 {
+        return out
+    }
+    _ = r.varint()
+    _ = r.varint()
+    let added = r.varint()
+    for _ in 0..added {
+        if r.is_over {
+            return out
+        }
+        let which = r.varint()
+        var number: u32 = 0
+        for _ in 0..4 {
+            number = number << 8 | u32(r.byte())
+        }
+        out.push((which, some(i32.wrap(number))))
+    }
+    let removed = r.varint()
+    for _ in 0..removed {
+        if r.is_over {
+            return out
+        }
+        out.push((r.varint(), none))
+    }
+    return out
+}

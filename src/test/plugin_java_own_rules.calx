@@ -1,0 +1,151 @@
+/// The Overworld, the Nether and the End each with game rules and clocks of their own, while a converted plugin runs (CAL-3260). What's said and who
+/// hears it is as a running Paper 26.4.1 had it (round 213).
+module test.plugin_java_own_rules
+
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.state.{State}
+import std.fs.{exists, make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer, load_nether, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const RULES: str = #"
+command keeps
+  log "keeps", (Bukkit.getWorlds().get(0) as World).getGameRuleValue(GameRule.KEEP_INVENTORY), (Bukkit.getWorlds().get(1) as World).getGameRuleValue(GameRule.KEEP_INVENTORY), (Bukkit.getWorlds().get(2) as World).getGameRuleValue(GameRule.KEEP_INVENTORY)
+command inend
+  log "set", (Bukkit.getWorlds().get(2) as World).setGameRule(GameRule.KEEP_INVENTORY, Boolean.valueOf(true))
+command times
+  log "times", (Bukkit.getWorlds().get(0) as World).getTime(), (Bukkit.getWorlds().get(1) as World).getTime(), (Bukkit.getWorlds().get(2) as World).getTime()
+command noon
+  (Bukkit.getWorlds().get(2) as World).setTime(6000L)
+on WorldGameRuleChangeEvent
+  CommandSender who = e.getCommandSender()
+  String by = "null"
+  if Objects.nonNull(who)
+    by = who.getName()
+  end
+  log "event", e.getWorld().getName(), e.getGameRule().getName(), e.getValue(), by
+on PlayerDeathEvent
+  log "death", e.getKeepInventory()
+on PlayerRespawnEvent
+  log "back", e.getPlayer().getInventory().contains(Material.STONE)
+"#
+
+// What the plugin logs for `line`, typed in the console.
+fn logs(s: mut Server, line: str) -> List<String> {
+    s.listen()
+    s.log.clear()
+    s.rig.console(line)
+    s.rig.tick_n(2)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[rules] ")).map(|l| l.trim_prefix("[rules] ").copy())
+}
+
+fn wants(s: mut Server, line: str, said: List<str>) {
+    let got = logs(mut s, line)
+    s.want(got == said.map(|w| String(w)), "/{line}: {got}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    let jar = join(dir.copy(), "Rules.jar")
+    write(jar.copy(), plugin_jar("Rules", RULES))!
+    let report = convert(calx, [jar], join(folder, "rules.calcite"))
+    assert(not report.contains("aren't there") and not report.contains("never tells it"), report)
+
+    var s = Server.start(dir.copy(), saves: true)
+    s.keep_players(dir.copy())
+    for line in ["gamerule spawn_mobs false", "gamerule respawn_radius 0", "gamerule keep_inventory false"] { s.rig.console(line) }
+    s.rig.tick_n(1)
+    wants(mut s, "keeps", ["keeps false false false"])
+
+    // `/gamerule` goes by the world the command runs in, says which world changed, and a plugin goes by the one it names.
+    s.listen()
+    s.log.clear()
+    let changed = answer(mut s.rig, "execute in minecraft:the_nether run gamerule keep_inventory true")
+    s.rig.tick_n(2)
+    s.listen()
+    let got_change = s.log.filter(|l| l.starts_with("[rules] ")).map(|l| l.trim_prefix("[rules] ").copy())
+    s.want(changed.contains("Only minecraft:the_nether changed."), "scope note: {changed}")
+    s.want(got_change == ["event world_nether minecraft:keep_inventory true CONSOLE"], "nether change: {got_change}")
+    let there = answer(mut s.rig, "execute in minecraft:the_nether run gamerule keep_inventory")
+    let here = answer(mut s.rig, "gamerule keep_inventory")
+    s.want(there.contains("true") and here.contains("false"), "asked: {there}, {here}")
+    wants(mut s, "keeps", ["keeps false true false"])
+    wants(mut s, "inend", ["set true", "event world_the_end minecraft:keep_inventory true null"])
+    wants(mut s, "keeps", ["keeps false true true"])
+
+    // Only those in that world are told.
+    load_nether(mut s.rig)
+    let ann = s.join("Ann")
+    let bob = s.join("Bob")
+    for line in ["execute in minecraft:the_nether run fill -2 63 -2 2 63 2 stone", "execute in minecraft:the_nether run fill -2 64 -2 2 67 2 air", "execute in minecraft:the_nether run tp Ann 0.5 64 0.5"] { s.rig.console(line) }
+    for _ in 0..40 {
+        s.rig.accept_pending(ann)
+        s.rig.tick_n(1)
+    }
+    // Who comes in there is told two of the rules, whether they're other ones or not.
+    let came = s.sent(ann)
+    s.want(came.filter(|p| p.0 == "game_event" and p.1 == [11, 0, 0, 0, 0]).len() == 1 and came.any(|p| p.0 == "entity_event" and p.1[4] == 23), "what Ann hears of the Nether's rules: {came.filter(|p| p.0 == "game_event" or p.0 == "entity_event")}")
+    _ = s.sent(bob)
+    s.rig.console("execute in minecraft:the_nether run gamerule reduced_debug_info true")
+    s.rig.tick_n(2)
+    let (to_ann, to_bob) = (s.sent(ann).filter(|p| p.0 == "entity_event"), s.sent(bob).filter(|p| p.0 == "entity_event"))
+    s.want(to_ann.len() == 1 and to_bob.is_empty(), "who hears of it: {to_ann}, {to_bob}")
+    s.rig.console("gamerule immediate_respawn true")
+    s.rig.tick_n(2)
+    let (then_ann, then_bob) = (s.sent(ann).filter(|p| p.0 == "game_event"), s.sent(bob).filter(|p| p.0 == "game_event"))
+    s.want(then_ann.is_empty() and then_bob.len() == 1, "and of the other world's: {then_ann}, {then_bob}")
+
+    // The world of the death decides what's kept, and the one they come back in has no say.
+    s.rig.console("give Ann stone 5")
+    s.rig.tick_n(2)
+    let died = logs(mut s, "kill Ann")
+    s.want(died == ["death true"], "the death: {died}")
+    _ = s.sent(ann)
+    s.listen()
+    s.log.clear()
+    s.rig.send(ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    s.rig.tick_n(2)
+    s.listen()
+    let back = s.log.filter(|l| l.starts_with("[rules] ")).map(|l| l.trim_prefix("[rules] ").copy())
+    s.want(back == ["back true"], "kept on respawn: {back}")
+    let returned = s.sent(ann)
+    s.want(returned.filter(|p| p.0 == "game_event" and p.1 == [11, 63, 128, 0, 0]).len() == 1 and returned.any(|p| p.0 == "entity_event" and p.1[4] == 23), "what Ann hears back in the Overworld: {returned.filter(|p| p.0 == "game_event" or p.0 == "entity_event")}")
+
+    // Each has its own clocks, and what a command or a plugin sets in one is no other's.
+    s.rig.console("time set 1000")
+    s.rig.console("gamerule advance_time false")
+    s.rig.console("execute in minecraft:the_end run gamerule advance_time false")
+    wants(mut s, "noon", [])
+    wants(mut s, "times", ["times 1000 0 6000"])
+    s.rig.console("execute in minecraft:the_end run gamerule advance_time true")
+    s.rig.tick_n(20)
+    let later = logs(mut s, "times")
+    s.want(later.len() == 1 and later[0].starts_with("times 1000 0 60") and later[0] != "times 1000 0 6000", "only the End's goes on: {later}")
+
+    // Each saves its own, and has them again after a start.
+    s.stop()
+    s.all_well()
+    for (world, file) in [("the_nether", "game_rules"), ("the_end", "game_rules"), ("the_end", "world_clocks")] {
+        let path = join(dir.copy(), "world/dimensions/minecraft/{world}/data/minecraft/{file}.dat")
+        assert(exists(path), "{path} isn't there")
+    }
+    var next = Server.start(dir.copy(), saves: true)
+    wants(mut next, "keeps", ["keeps false true true"])
+    let kept_times = logs(mut next, "times")
+    next.want(kept_times.len() == 1 and kept_times[0].contains(" 0 60") and not kept_times[0].ends_with(" 6000"), "the End kept its clock: {kept_times}")
+    next.stop()
+    next.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

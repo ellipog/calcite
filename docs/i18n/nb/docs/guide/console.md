@@ -16,6 +16,8 @@ Konsollen i Calcite virker som i vanilla, så hostingpaneler og wrappere som les
 
 `logs/latest.log` har alltid linjene fra vanilla.
 
+`Done (...)! For help` kommer når spillere kan bli med. Med plugins er det etter at de har gjort seg klare. Tiden i linjen regnes fra `Preparing level`, så den tar med pluginene.
+
 Calcites utseende starter med kortet når serveren er klar, i stedet for linjene fra vanilla fra `Starting minecraft server version` til `Done`. Etter det består hver linje av klokkeslettet, et tegn for hva som skjedde, og teksten: `→` når en spiller kommer inn, `←` når en går eller blir avvist, `▲` for en advarsel og `×` for en feil. Linjer som ikke forteller den som drifter serveren noe nytt, som `Loading properties`, vises ikke. `NO_COLOR` slår av fargene og beholder oppsettet.
 
 ## Dashboardet {#the-dashboard}
@@ -71,6 +73,8 @@ Calcites egne kommandoer kommer etter vanillas. `gmc` og de andre kortformene, `
 | `flyspeed [<speed>]` | Flyhastigheten til en spiller som et multiplum av vanillas, opptil 1 000, for testing. Mens spilleren flyr, øker grensen for hvor langt et steg kan gå før det regnes som for raskt, så rask flyging ikke blir sendt tilbake |
 | `dimension <dimension> [<player>]` | Tar en spiller til en annen dimensjon, for testing |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Viser eller bytter språket for Calcite-kommandoer, meldinger i spillet og (fra konsollen) Calcites konsollgrensesnitt og serverlogger |
+
+En plugin laget for Paper kan ta navnet til en av disse, som `/health`, slik den ville gjort der. Loggen sier fra én gang når den starter. Calcites egen heter da `/calcite:health`. Det navnet virker alltid, så bruk det i skript.
 
 ## I chatten {#in-chat}
 

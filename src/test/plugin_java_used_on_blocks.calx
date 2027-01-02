@@ -1,0 +1,439 @@
+/// What a converted plugin hears as a player lights something by hand or changes a block with a tool, honeycomb or an eye of ender, on a live
+/// server beside one of Calcite's own (CAL-2839). On Paper two events ask for the same thing: one before it's done, and `BlockPlaceEvent` once it's
+/// been heard, with the block as it is by then. A plugin that guards a claim may listen to only one of them, as SimpleClaimSystem does to the first
+/// and GriefPrevention to the second. Each is refused by itself here, as recorded on Paper 26.4.1 (rounds 165, 167, 173, 183, 185 and 190).
+/// Calcite's own never hears of `block_place` there.
+module test.plugin_java_used_on_blocks
+
+import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+import world.digging.{RELEASE_USE_ITEM}
+import world.pos.{BlockPos}
+const USED: str = #"
+field String way
+enable
+  way = "looks"
+command does
+  way = Arrays.asList(args).get(0) as String
+on EntityChangeBlockEvent
+  log "changes", e.getEntity().getName(), e.getBlock().getType(), e.getTo()
+  if way.equals("first")
+    e.setCancelled(true)
+  end
+on BlockDropItemEvent
+  log "drops", e.getPlayer().getName(), e.getBlock().getType(), e.getBlockState().getType(), e.getItems().size()
+  if way.equals("undropped")
+    e.setCancelled(true)
+  end
+  if way.equals("cleared")
+    e.getItems().clear()
+  end
+  if way.equals("swapped")
+    (e.getItems().get(0) as Item).setItemStack(new ItemStack(Material.DIAMOND, 3))
+  end
+on BlockDropItemEvent MONITOR
+  log "leaves", e.getItems().size(), e.isCancelled()
+on ItemSpawnEvent
+  if way.equals("unspawned")
+    log "comes", e.getEntity().getItemStack().getType(), e.getEntity().getPickupDelay()
+    e.setCancelled(true)
+  end
+on PlayerItemConsumeEvent
+  log "finishes", e.getPlayer().getName(), e.getItem().getType(), e.getHand()
+  if way.equals("unfinished")
+    e.setCancelled(true)
+  end
+on PlayerBucketEmptyEvent
+  log "empties", e.getBucket(), e.getBlock().getType(), e.getItemStack().getType()
+  if way.equals("first")
+    e.setCancelled(true)
+  end
+  if way.equals("meddles")
+    e.setItemStack(new ItemStack(Material.DIAMOND, 2))
+  end
+on CauldronLevelChangeEvent
+  log "fills", e.getOldLevel(), e.getNewLevel()
+  if way.equals("second")
+    e.setCancelled(true)
+  end
+on PlayerShearBlockEvent
+  log "shears", e.getPlayer().getName(), e.getBlock().getType()
+on BlockIgniteEvent
+  log "lights", e.getPlayer().getName(), e.getBlock().getType()
+  if way.equals("first")
+    e.setCancelled(true)
+  end
+on BlockPlaceEvent
+  log "places", e.getPlayer().getName(), e.getBlock().getType(), "against", e.getBlockAgainst().getType(), "was", e.getBlockReplacedState().getType(), e.getItemInHand().getType(), e.getItemInHand().getAmount(), e.getHand(), e.canBuild()
+  if way.equals("second")
+    e.setCancelled(true)
+  end
+  if way.equals("meddles")
+    e.getPlayer().getWorld().getBlockAt(6, -60, 0).setType(Material.STONE)
+    (e.getPlayer().getInventory() as PlayerInventory).setItemInMainHand(new ItemStack(Material.STICK, 7))
+  end
+"#
+
+const NATIVE: str = ##"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "native", api: "1.193")
+pub struct NativeOne {
+    placed: Placed
+    changed: Changed
+    eaten: Eaten
+}
+
+@on("block_place")
+pub fn placed(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "places {pos[0]} {pos[1]} {pos[2]}")
+}
+
+@on("entity_change_block")
+pub fn changed(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "changes {pos[0]} {pos[1]} {pos[2]}")
+}
+
+@on("item_consumed")
+pub fn eaten(ctx: RegionCtx, _e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "eaten")
+}
+"##
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+    ben: usize = 0
+}
+
+impl Scene {
+    // Ann stands before `block` at 2 -60 0 with `held` in her hand, and `way` is what the plugin does.
+    fn begins(mut self, way: str, block: str, held: String) {
+        self.s.rig.console("does {way}")
+        for l in ["kill @e[type=!player]", "clear Ann", "fill 0 -60 -2 8 -56 4 air", "fill 0 -61 -2 8 -61 4 stone", "tp Ann 0.5 -60 0.5 -90 40", "tp Ben 0.5 -60 3.5 -90 40"] { self.s.rig.console(l) }
+        self.s.rig.console("setblock 2 -60 0 {block}")
+        self.s.rig.console("item replace entity Ann weapon.mainhand with {held}")
+        self.s.rig.tick_n(2)
+        for one in [self.ann, self.ben] { self.s.rig.accept_pending(one) }
+        self.s.rig.send(self.ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 40.0f32, flags: ON_GROUND }, State.Play))
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+        _ = self.s.sent(self.ben)
+    }
+
+    // Clicks the top of the block. Gives what the plugin logged, what Calcite's own did, and whether Ben heard it.
+    fn uses(mut self) -> (List<String>, List<String>, bool) {
+        self.s.rig.send(self.ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        // An eye in a frame is heard by its level event.
+        let is_heard = self.s.sent(self.ben).any(|p| p.0 == "sound" or p.0 == "level_event")
+        return (self.by("used"), self.by("native"), is_heard)
+    }
+
+    // Ann lets go of what she uses, as she would go on with it otherwise when the next block's there.
+    fn lets_go(mut self) {
+        self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        self.s.rig.tick_n(1)
+    }
+
+    fn by(self, name: str) -> List<String> {
+        let start = "[{name}] "
+        return self.s.log.filter(|l| l.starts_with(start)).map(|l| l.trim_prefix(start).copy())
+    }
+
+    fn is_so(mut self, what: String, asked: String) {
+        let said = answer_fast(mut self.s.rig, "execute if {asked}")
+        self.s.want(said.contains("passed"), "{what}: not so that {asked}: {said}")
+    }
+
+    // Ann sets a fire, and lights a candle, a candle on a cake and a campfire.
+    fn lights(mut self) {
+        for block in ["netherrack", "candle", "candle_cake", "campfire[lit=false]"] {
+            let name = block.split("[")[0].copy()
+            let kind = name.to_upper_root()
+            // Where it's to burn, what's there first, what comes of it, and what the second event has: the block's own for one that's lit.
+            let (y, was, lit, second) = if name == "netherrack" { (-59, String("air"), String("fire"), String("FIRE against NETHERRACK was AIR")) } else { (-60, "{name}[lit=false]", "{name}[lit=true]", "{kind} against {kind} was {kind}") }
+            for tool in ["fire_charge", "flint_and_steel"] {
+                let count = if tool == "fire_charge" { 3 } else { 1 }
+                for way in ["looks", "first", "second"] {
+                    let what = "{name} by {tool}, refused: {way}"
+                    self.begins(way, block, "{tool} {count}")
+                    let (heard, native, is_heard) = self.uses()
+                    var want: List<String> = ["lights Ann {if name == "netherrack" { String("AIR") } else { kind.copy() }}"]
+                    if way != "first" { want.push("places Ann {second} {tool.to_upper_root()} {count} HAND true") }
+                    self.s.want(heard == want, "{what}: {heard}, not {want}")
+                    self.s.want(native.is_empty(), "{what}: Calcite's own plugin heard {native}")
+                    self.is_so(what, "block 2 {y} 0 {if way == "looks" { lit.copy() } else { was.copy() }}")
+                    // Nothing's used up or worn where it stays unlit.
+                    let left = if tool == "fire_charge" { "fire_charge[count={if way == "looks" { 2 } else { 3 }}]" } else { "flint_and_steel[damage={if way == "looks" { 1 } else { 0 }}]" }
+                    self.is_so(what, "items entity Ann weapon.mainhand {left}")
+                    // The first keeps it from being heard, the second doesn't.
+                    self.s.want(is_heard == (way != "first"), "{what}: whether Ben heard it: {is_heard}")
+                }
+            }
+        }
+    }
+
+    // Ann hoes, makes a path, strips a log, scrapes copper and takes wax off it, waxes copper, and puts an eye in a portal's frame.
+    fn works(mut self) {
+        let deeds: List<(str, str, str)> = [
+            ("diamond_hoe", "grass_block", "farmland"),
+            ("diamond_hoe", "coarse_dirt", "dirt"),
+            ("diamond_hoe", "rooted_dirt", "dirt"),
+            ("diamond_shovel", "grass_block", "dirt_path"),
+            ("diamond_axe", "oak_log[axis=x]", "stripped_oak_log[axis=x]"),
+            ("diamond_axe", "oxidized_copper", "weathered_copper"),
+            ("diamond_axe", "waxed_copper_block", "copper_block"),
+            ("honeycomb", "copper_block", "waxed_copper_block"),
+            ("ender_eye", "end_portal_frame[eye=false,facing=south]", "end_portal_frame[eye=true,facing=south]"),
+        ]
+        for (tool, block, made) in deeds {
+            let count = if tool.starts_with("diamond") { 1 } else { 3 }
+            let (from, to) = (block.split("[")[0].to_upper_root(), made.split("[")[0].to_upper_root())
+            for way in ["looks", "first", "second"] {
+                let what = "{tool} on {block}, refused: {way}"
+                self.begins(way, block, "{tool} {count}")
+                let (heard, native, is_heard) = self.uses()
+                var want: List<String> = ["changes Ann {from} {to}"]
+                if way != "first" { want.push("places Ann {to} against {to} was {from} {tool.to_upper_root()} {count} HAND true") }
+                self.s.want(heard == want, "{what}: {heard}, not {want}")
+                self.s.want(native == [String("changes 2 -60 0")], "{what}: Calcite's own plugin heard {native}")
+                self.is_so(what, "block 2 -60 0 {if way == "looks" { made } else { block }}")
+                let left = if count == 1 { "{tool}[damage={if way == "looks" { 1 } else { 0 }}]" } else { "{tool}[count={if way == "looks" { 2 } else { 3 }}]" }
+                self.is_so(what, "items entity Ann weapon.mainhand {left}")
+                self.s.want(is_heard == (way != "first"), "{what}: whether Ben heard it: {is_heard}")
+                // What hangs in rooted dirt comes out of it only as it's hoed.
+                let roots = answer_fast(mut self.s.rig, "execute if entity @e[type=item]")
+                self.s.want(roots.contains("passed") == (block == "rooted_dirt" and way == "looks"), "{what}: what it dropped: {roots}")
+            }
+        }
+        // A shovel puts a campfire out, which Paper asks nobody about.
+        self.begins("first", "campfire[lit=true]", String("diamond_shovel 1"))
+        let (heard, native, _) = self.uses()
+        self.s.want(heard.is_empty() and native.is_empty(), "a campfire put out: {heard}, {native}")
+        self.is_so(String("a campfire put out"), String("block 2 -60 0 campfire[lit=false]"))
+        // What the plugin puts in her hand while it's asked stays there, and isn't worn.
+        self.begins("meddles", "oak_log", String("diamond_axe 1"))
+        _ = self.uses()
+        for asked in ["block 2 -60 0 stripped_oak_log", "items entity Ann weapon.mainhand stick[count=7]"] { self.is_so(String("a log, by a plugin that meddles"), String(asked)) }
+    }
+
+    // Ann pours a bottle of water on dirt, which makes it mud.
+    fn pours(mut self) {
+        for way in ["looks", "first", "second"] {
+            let what = "a bottle of water on dirt, refused: {way}"
+            self.begins(way, "dirt", String("potion[potion_contents=\{potion:\"minecraft:water\"\}]"))
+            let (heard, native, is_heard) = self.uses()
+            var want: List<String> = ["changes Ann DIRT MUD"]
+            if way != "first" { want.push("places Ann MUD against MUD was DIRT POTION 1 HAND true") }
+            self.s.want(heard == want and native == [String("changes 2 -60 0")], "{what}: {heard}, {native}, not {want}")
+            self.is_so(what, "block 2 -60 0 {if way == "looks" { "mud" } else { "dirt" }}")
+            self.is_so(what, "items entity Ann weapon.mainhand {if way == "looks" { "glass_bottle" } else { "potion" }}")
+            self.s.want(is_heard == (way != "first"), "{what}: whether Ben heard it: {is_heard}")
+        }
+    }
+
+    // Ann cuts the tip of a vine, of which only the second event tells. Shears on a pumpkin have one of their own.
+    fn cuts(mut self) {
+        for way in ["looks", "second"] {
+            let what = "shears on a vine, refused: {way}"
+            self.begins(way, "twisting_vines[age=0]", String("shears"))
+            let (heard, native, is_heard) = self.uses()
+            self.s.want(heard == [String("places Ann TWISTING_VINES against TWISTING_VINES was TWISTING_VINES SHEARS 1 HAND true")] and native.is_empty(), "{what}: {heard}, {native}")
+            self.is_so(what, "block 2 -60 0 twisting_vines[age={if way == "looks" { 25 } else { 0 }}]")
+            self.is_so(what, "items entity Ann weapon.mainhand shears[damage={if way == "looks" { 1 } else { 0 }}]")
+            self.s.want(is_heard, "{what}: Ben didn't hear it")
+        }
+        self.begins("looks", "pumpkin", String("shears"))
+        let (heard, _, _) = self.uses()
+        self.s.want(heard == [String("shears Ann PUMPKIN")], "shears on a pumpkin: {heard}")
+    }
+
+    // Ann empties a bucket into a cauldron. The bucket's own event comes first, and then the cauldron's.
+    fn empties(mut self) {
+        let ways: List<(str, List<String>, str, str)> = [
+            ("looks", ["empties WATER_BUCKET CAULDRON BUCKET", "fills 0 3"], "water_cauldron[level=3]", "bucket"),
+            ("first", ["empties WATER_BUCKET CAULDRON BUCKET"], "cauldron", "water_bucket"),
+            ("second", ["empties WATER_BUCKET CAULDRON BUCKET", "fills 0 3"], "cauldron", "water_bucket"),
+            ("meddles", ["empties WATER_BUCKET CAULDRON BUCKET", "fills 0 3"], "water_cauldron[level=3]", "diamond[count=2]"),
+        ]
+        for (way, want, block, left) in ways {
+            let what = "a bucket into a cauldron: {way}"
+            self.begins(way, "cauldron", String("water_bucket"))
+            let (heard, _, _) = self.uses()
+            self.s.want(heard == want, "{what}: {heard}, not {want}")
+            self.is_so(what, "block 2 -60 0 {block}")
+            self.is_so(what, "items entity Ann weapon.mainhand {left}")
+        }
+    }
+
+    // Ann brushes suspicious sand, for as long as it takes. Kept from it, the block stays as it was, and she's asked about with each stroke. Where
+    // it's only the emerald in it that's refused, the block still becomes sand and the brush wears, and the emerald is lost.
+    fn brushes(mut self) {
+        let step = String("changes Ann SUSPICIOUS_SAND SUSPICIOUS_SAND")
+        let ends: List<(str, List<String>, str)> = [
+            ("undropped", ["leaves 1 true"], ""),
+            ("cleared", ["leaves 0 false"], ""),
+            ("swapped", ["leaves 1 false"], "diamond[count=3]"),
+            ("unspawned", ["leaves 1 false", "comes EMERALD 0"], ""),
+        ]
+        for (way, rest, found) in ends {
+            let what = "what was in suspicious sand: {way}"
+            self.begins(way, "suspicious_sand\{item:\{id:\"minecraft:emerald\",count:1\}\}", String("brush"))
+            _ = self.uses()
+            self.s.rig.tick_n(115)
+            self.s.listen()
+            var want: List<String> = [step.copy(), step.copy(), step.copy(), "changes Ann SUSPICIOUS_SAND SAND", "drops Ann SUSPICIOUS_SAND SUSPICIOUS_SAND 1"]
+            want.extend(rest)
+            let heard = self.by("used")
+            self.s.want(heard == want, "{what}: {heard}, not {want}")
+            self.is_so(what, "block 2 -60 0 sand")
+            self.is_so(what, "items entity Ann weapon.mainhand brush[damage=1]")
+            let has = answer_fast(mut self.s.rig, "execute if items entity Ann container.* emerald")
+            self.s.want(not has.contains("passed"), "{what}: she has the emerald: {has}")
+            if not found.is_empty() { self.is_so(what, "items entity Ann container.* {found}") }
+            else {
+                let lies = answer_fast(mut self.s.rig, "execute if entity @e[type=item]")
+                self.s.want(not lies.contains("passed"), "{what}: something lies there: {lies}")
+            }
+            self.lets_go()
+        }
+        for way in ["looks", "first"] {
+            let what = "suspicious sand, refused: {way}"
+            self.begins(way, "suspicious_sand\{item:\{id:\"minecraft:emerald\",count:1\}\}", String("brush"))
+            _ = self.uses()
+            self.s.rig.tick_n(if way == "looks" { 115 } else { 43 })
+            self.s.listen()
+            let (heard, native) = (self.by("used"), self.by("native"))
+            let changes = heard.filter(|l| l.starts_with("changes "))
+            let is_right = if way == "looks" { heard == [step.copy(), step.copy(), step.copy(), String("changes Ann SUSPICIOUS_SAND SAND"), String("drops Ann SUSPICIOUS_SAND SUSPICIOUS_SAND 1"), String("leaves 1 false")] } else { heard.len() >= 4 and heard.all(|l| l == step) }
+            self.s.want(is_right and native.len() == changes.len(), "{what}: {heard}, {native}")
+            self.is_so(what, "block 2 -60 0 {if way == "looks" { "sand" } else { "suspicious_sand[dusted=0]" }}")
+            self.is_so(what, "items entity Ann weapon.mainhand brush[damage={if way == "looks" { 1 } else { 0 }}]")
+            // It comes out right before her, so she has it already.
+            let found = answer_fast(mut self.s.rig, "execute if items entity Ann container.* emerald")
+            self.s.want(found.contains("passed") == (way == "looks"), "{what}: what came out of it: {found}")
+            self.lets_go()
+        }
+    }
+
+    // Ann brushes for as long as one can at a time, on after the emerald is out. Paper tells of it as of something eaten, and one of Calcite's own
+    // hears nothing. Refused, she's sent what's in her hand and her health, and nothing else is another. If she stops before, it doesn't come.
+    fn finishes(mut self) {
+        for way in ["looks", "unfinished", "stops"] {
+            let what = "a brush's time is up: {way}"
+            self.begins(way, "suspicious_sand\{item:\{id:\"minecraft:emerald\",count:1\}\}", String("brush"))
+            _ = self.uses()
+            self.s.rig.tick_n(180)
+            _ = self.s.sent(self.ann)
+            if way == "stops" {
+                self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+            }
+            self.s.rig.tick_n(25)
+            self.s.listen()
+            let ends = self.by("used").filter(|l| l.starts_with("finishes "))
+            let want: List<String> = if way == "stops" { [] } else { ["finishes Ann BRUSH HAND"] }
+            let native = self.by("native").filter(|l| l == "eaten")
+            self.s.want(ends == want and native.is_empty(), "{what}: {ends}, not {want}, and {native}")
+            let sent = self.s.sent(self.ann).map(|p| p.0.copy())
+            self.s.want(sent.contains("entity_event") == (way != "stops"), "{what}: whether she's told the use is over: {sent}")
+            self.s.want(sent.contains("set_health") == (way == "unfinished"), "{what}: whether she's sent her health: {sent}")
+            self.is_so(what, "block 2 -60 0 sand")
+            self.is_so(what, "items entity Ann weapon.mainhand brush[damage=1]")
+        }
+    }
+
+    // Ann looks through a spyglass, blows a goat horn and empties a bundle, or holds an empty one, each for as long as one can. It ends as a brush's
+    // time does, and a spyglass isn't heard then where it's refused.
+    fn holds(mut self) {
+        let three = "bundle[bundle_contents=[\{id:\"stone\",count:20\},\{id:\"emerald\",count:3\},\{id:\"diamond\"\}]]"
+        for (tool, ticks, name) in [("spyglass", 1200, "SPYGLASS"), ("goat_horn", 140, "GOAT_HORN"), (three, 200, "BUNDLE"), ("bundle", 200, "BUNDLE")] {
+            for way in ["looks", "unfinished"] {
+                let what = "the time of {tool} is up: {way}"
+                self.begins(way, "air", String(tool))
+                self.s.rig.send(self.ann, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: -90.0f32, x_rot: 40.0f32 }, State.Play))
+                self.s.rig.tick_n(ticks - 10)
+                for who in [self.ann, self.ben] { _ = self.s.sent(who) }
+                self.s.listen()
+                let early = self.by("used").filter(|l| l.starts_with("finishes "))
+                self.s.rig.tick_n(15)
+                self.s.listen()
+                let ends = self.by("used").filter(|l| l.starts_with("finishes "))
+                let native = self.by("native").filter(|l| l == "eaten")
+                self.s.want(early.is_empty() and ends == ["finishes Ann {name} HAND"] and native.is_empty(), "{what}: {early}, {ends}, and {native}")
+                let sent = self.s.sent(self.ann).map(|p| p.0.copy())
+                self.s.want(sent.contains("entity_event") and sent.contains("set_health") == (way == "unfinished"), "{what}: what she's sent: {sent}")
+                let is_heard = self.s.sent(self.ben).any(|p| p.0 == "sound")
+                self.s.want(is_heard == (tool == "spyglass" and way == "looks"), "{what}: whether Ben hears it: {is_heard}")
+                self.is_so(what, "items entity Ann weapon.mainhand {if name == "BUNDLE" { "bundle[bundle_contents=[]]" } else { tool }}")
+                let lying = answer_fast(mut self.s.rig, "execute if entity @e[type=item]")
+                self.s.want(if tool == three { lying.contains("Count: 3") } else { not lying.contains("passed") }, "{what}: what lies there: {lying}")
+            }
+        }
+    }
+
+    // What the plugin does in the second event stays, and it isn't asked about the same fire again for having written another block.
+    fn meddles(mut self) {
+        self.begins("meddles", "netherrack", String("fire_charge 3"))
+        let (heard, native, _) = self.uses()
+        self.s.want(heard == [String("lights Ann AIR"), String("places Ann FIRE against NETHERRACK was AIR FIRE_CHARGE 3 HAND true")] and native.is_empty(), "a plugin that meddles: {heard}, {native}")
+        for asked in ["block 2 -59 0 fire", "block 6 -60 0 stone", "items entity Ann weapon.mainhand stick[count=7]"] { self.is_so(String("a plugin that meddles"), String(asked)) }
+    }
+
+    // A block that's set down is for everybody, as ever.
+    fn sets_down(mut self) {
+        self.begins("looks", "stone", String("oak_planks 3"))
+        let (heard, native, _) = self.uses()
+        self.s.want(heard == [String("places Ann OAK_PLANKS against STONE was AIR OAK_PLANKS 3 HAND true")] and native == [String("places 2 -59 0")], "a block that's set down: {heard}, {native}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Used.jar")
+    write(jar.copy(), plugin_jar("Used", USED))!
+    let made = convert(calx, [jar], join(plugins, "used.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    assert(build_plugin(dir.copy(), "native", String(NATIVE), "\"events\"", true, "1.193"), "building native needs calx")
+    var t = Scene { s: Server.start(dir.copy(), plugins: 2) }
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:random_tick_speed 0"] { t.s.rig.console(l) }
+    t.ann = t.s.join("Ann")
+    t.ben = t.s.join("Ben")
+    for one in [t.ann, t.ben] { t.s.rig.accept_pending(one) }
+    t.s.rig.console("gamemode survival @a")
+
+    t.sets_down()
+    t.lights()
+    t.works()
+    t.pours()
+    t.cuts()
+    t.empties()
+    t.brushes()
+    t.finishes()
+    t.holds()
+    t.meddles()
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

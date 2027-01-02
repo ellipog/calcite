@@ -1,0 +1,575 @@
+module rig.plugin_record.record
+
+// Records what a server does with the SetHome and JustTPA plugins, for the comparison of Paper with
+// Calcite (CAL-2839). It starts the server in new folders, has the bots of
+// `src/rig/plugin_bots.calx` play their scenarios on it, and keeps what they were sent, the
+// server's log, and each file the plugins left after each stop:
+//
+//     calx rig/plugin_record/record.calx --plugins DIR --work DIR --out DIR -- SERVER [ARGUMENT]...
+//
+// SERVER is any server's command, run in the server's folder with its console on standard input.
+// README.md beside this has Paper's, and how to keep it off the network.
+//
+// Everything's recorded `--runs` times. OUT gets `raw/run-N/FOLDER/BOOT/`, as it came, and
+// `clean/run-N/...`, the same with times, ports, seeds and the like replaced by a word, so two runs
+// can be compared. `differences.txt` is that comparison.
+
+import std.cli.{cli}
+import std.diff.{unified}
+import std.env.{os}
+import std.fs.{absolute, copy, copy_dir_all, exists, is_dir, is_file, list, make_dir_all, read_text, walk, write_text}
+import std.fs.{Kind}
+import std.io.{flush}
+import std.json.{Json, parse}
+import std.path
+import std.process.{Child, Command, Stdio}
+import std.regex.{Regex}
+import std.time.{Instant}
+import tools.repo.{die, exe, find_calx, platform, root, under}
+
+// How long the server has to say it's ready and to stop, and the bots to play a scenario.
+const WAIT_MS: u64 = 300000
+const PLAY_MS: u64 = 900000
+
+// How long a server nobody joins is left on, for the plugin's own check for updates to fail.
+const IDLE_MS: u64 = 8000
+
+/// One start of the server, till it's stopped.
+struct Boot {
+    name: String
+    // Files put in the server's folder first: which of `files/`, and where.
+    put: List<(String, String)> = []
+    // The scenarios the bots play, one after another. With none, nobody joins.
+    scenarios: List<String> = []
+}
+
+/// A server's folder, new in each run, and the starts it goes through.
+struct Folder {
+    name: String
+    plugins: List<String>
+    boots: List<Boot>
+}
+
+const SETHOME_CONFIG: str = "plugins/SetHome/config.yml"
+const SETHOME_HOMES: str = "plugins/SetHome/homes.yml"
+const JUSTTPA_CONFIG: str = "plugins/JustTPA/config.yml"
+
+fn folders() -> List<Folder> {
+    return [
+        Folder {
+            name: "sethome",
+            plugins: ["SetHome"],
+            boots: [
+                Boot { name: "1-first", scenarios: ["sethome"] },
+                Boot { name: "2-restart", scenarios: ["sethome-restart"] },
+            ],
+        },
+        Folder {
+            name: "sethome-wait",
+            plugins: ["SetHome"],
+            boots: [
+                Boot { name: "1-first", put: [("sethome/wait.yml", SETHOME_CONFIG), ("sethome/homes.yml", SETHOME_HOMES)], scenarios: ["sethome-wait"] },
+            ],
+        },
+        // Its own config.yml, as it writes it, and what it says of an update check that can't work.
+        Folder { name: "justtpa-offline", plugins: ["JustTPA"], boots: [Boot { name: "1-first" }, Boot { name: "2-restart" }] },
+        Folder {
+            name: "justtpa",
+            plugins: ["JustTPA"],
+            boots: [
+                Boot { name: "1-first", put: [("justtpa/quick.yml", JUSTTPA_CONFIG)], scenarios: ["justtpa"] },
+                Boot { name: "2-timeout", put: [("justtpa/timeout.yml", JUSTTPA_CONFIG)], scenarios: ["justtpa-timeout"] },
+                Boot { name: "3-wait", put: [("justtpa/wait.yml", JUSTTPA_CONFIG)], scenarios: ["justtpa-wait"] },
+            ],
+        },
+        Folder {
+            name: "both",
+            plugins: ["SetHome", "JustTPA"],
+            boots: [
+                Boot { name: "1-first", put: [("justtpa/quick.yml", JUSTTPA_CONFIG)], scenarios: ["sethome", "justtpa"] },
+                Boot { name: "2-restart", put: [("justtpa/timeout.yml", JUSTTPA_CONFIG)], scenarios: ["sethome-restart", "justtpa-timeout"] },
+                Boot { name: "3-wait", put: [("sethome/wait.yml", SETHOME_CONFIG), ("sethome/homes.yml", SETHOME_HOMES), ("justtpa/wait.yml", JUSTTPA_CONFIG)], scenarios: ["sethome-wait", "justtpa-wait"] },
+            ],
+        },
+    ]
+}
+
+/// The folder that shows what the server itself does, for when there's a Probe.jar: see README.md.
+fn probe_folder() -> Folder {
+    return Folder { name: "probe", plugins: ["Probe", "JustTPA"], boots: [Boot { name: "1-first", put: [("justtpa/text-1.yml", JUSTTPA_CONFIG)], scenarios: ["probe"] }] }
+}
+
+fn make(dir: String) {
+    if let err(e) = make_dir_all(dir) {
+        die("record: making {dir}: {e}")
+    }
+}
+
+fn put_text(file: String, text: String) {
+    make(path.parent_dir(file.copy()) ?? String("."))
+    if let err(e) = write_text(file, text) {
+        die("record: writing {file}: {e}")
+    }
+}
+
+fn put_file(from: String, to: String) {
+    make(path.parent_dir(to.copy()) ?? String("."))
+    if let err(e) = copy(from, to) {
+        die("record: copying {from} to {to}: {e}")
+    }
+}
+
+fn text_of(file: String) -> String {
+    return match read_text(file) {
+        ok(t) => t ?? die("record: {file} isn't UTF-8"),
+        err(e) => die("record: reading {file}: {e}"),
+    }
+}
+
+/// The plugin's file in `dir`: the one whose name starts with the plugin's.
+fn plugin_file(dir: String, name: String) -> String? {
+    for file in list(dir)! {
+        if file.starts_with(name) {
+            return some(file.copy())
+        }
+    }
+    return none
+}
+
+/// A new folder for a server, with what every server's given.
+fn prepare(dir: String, args: Args, folder: Folder) {
+    if exists(dir) {
+        die("record: {dir} is there already: give --work a new folder")
+    }
+    put_text(path.join(dir, "eula.txt"), String("eula=true\n"))
+    put_text(path.join(dir, "server.properties"), "online-mode=false\nwhite-list=false\nserver-ip=127.0.0.1\nserver-port={args.port}\nlevel-type=minecraft\\:flat\nlevel-seed=2839\ngenerate-structures=false\nview-distance=4\nsimulation-distance=4\ndifficulty=peaceful\nspawn-protection=0\nallow-flight=true\nmotd=plugin record\n")
+    let files = under("rig/plugin_record/files")
+    // The bots leave and join faster than Paper lets one address do. The folder nobody joins shows
+    // the configuration Paper writes by itself.
+    if folder.name != "justtpa-offline" {
+        put_file(path.join(files, "paper-global.yml"), path.join(dir, "config/paper-global.yml"))
+    }
+    put_file(path.join(files, "bstats.yml"), path.join(dir, "plugins/bStats/config.yml"))
+    for name in folder.plugins {
+        let file = plugin_file(args.plugins, name) ?? die("record: {args.plugins} has no file whose name starts with {name}")
+        put_file(path.join(args.plugins, file), path.join(dir, "plugins/{file}"))
+    }
+}
+
+struct Server {
+    child: Child
+    // The scenario and step it's in, and the lines it wrote, each with those.
+    now_in: (String, String) = (String(), String())
+    console: String = String()
+    said: String = String()
+}
+
+impl Server {
+    fn start(command: List<String>, dir: String) -> Server {
+        let c = match Command.new(command[0].copy()).args(command[1..]).dir(dir).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().ends_with_this().spawn() {
+            ok(c) => c,
+            err(e) => die("record: starting the server: {e}"),
+        }
+        var s = Server { child: c, now_in: (String(), String("starts")) }
+        s.expect("Done (")
+        return s
+    }
+
+    /// Keeps a line it wrote.
+    fn keep(mut self, line: String) {
+        self.said.push_str("{line}\n")
+        var m = LinkedMap<String, Json>()
+        m.insert("scenario", Json.Str(self.now_in.0.copy()))
+        m.insert("step", Json.Str(self.now_in.1.copy()))
+        m.insert("line", Json.Str(line.copy()))
+        self.console.push_str("{Json.Object(m)}\n")
+    }
+
+    /// Takes the lines that have come, for up to `ms`.
+    fn read(mut self, ms: u64) {
+        while let line = self.child.read_line(ms) {
+            self.keep(line)
+        }
+    }
+
+    fn expect(mut self, text: str) {
+        let start = unsafe { Instant.now() }
+        loop {
+            let spent = unsafe { Instant.now() }.nanos_since(start) / 1000000
+            if spent >= WAIT_MS or self.child.ended() {
+                self.child.kill_tree()
+                die("record: the server never said {text}:\n{self.said}")
+            }
+            let line = self.child.read_line(WAIT_MS - spent) else continue
+            self.keep(line)
+            if line.contains(text) {
+                return
+            }
+        }
+    }
+
+    fn enter(self, command: String) {
+        if let err(e) = self.child.write_text("{command}\n") {
+            self.child.kill_tree()
+            die("record: the server took no `{command}`: {e}\n{self.said}")
+        }
+    }
+
+    fn stop(mut self) {
+        self.now_in = (String(), String("stops"))
+        self.enter(String("stop"))
+        let start = unsafe { Instant.now() }
+        while not self.child.ended() {
+            self.read(100)
+            if unsafe { Instant.now() }.nanos_since(start) / 1000000 > WAIT_MS {
+                self.child.kill_tree()
+                die("record: the server didn't stop:\n{self.said}")
+            }
+        }
+        let ended = self.child.wait()
+        for line in ended.text().lines() {
+            self.keep(line)
+        }
+        if not ended.status.success() {
+            println("  the server {ended.status}")
+        }
+    }
+
+    /// Has the bots play a scenario, and does what they ask.
+    fn play(mut self, bots: String, args: Args, scenario: String, dir: String, out: String) {
+        self.now_in = (scenario.copy(), String("starts"))
+        var child = match Command.new(bots).args(["127.0.0.1", "{args.port}", scenario.copy(), "--out", path.join(out, "packets-{scenario}.jsonl")]).stdin(Stdio.Pipe).stdout(Stdio.Pipe).ends_with_this().spawn() {
+            ok(c) => c,
+            err(e) => die("record: starting the bots: {e}"),
+        }
+        let start = unsafe { Instant.now() }
+        while not child.ended() {
+            self.read(0)
+            if unsafe { Instant.now() }.nanos_since(start) / 1000000 > PLAY_MS {
+                child.kill()
+                self.child.kill_tree()
+                die("record: the bots took too long over {scenario}, in the step {self.now_in.1}")
+            }
+            let line = child.read_line(20) else continue
+            if let (what, rest) = line.split_once(": ") {
+                if what == "step" {
+                    self.now_in = (scenario.copy(), rest.copy())
+                    continue
+                } else if what == "console" {
+                    self.enter(rest)
+                } else if what == "put" {
+                    put_file(path.join(under("rig/plugin_record/files"), rest), path.join(dir, JUSTTPA_CONFIG))
+                }
+                if let err(e) = child.write_text("done\n") {
+                    die("record: answering the bots: {e}")
+                }
+            }
+        }
+        let ended = child.wait()
+        if not ended.status.success() {
+            self.child.kill_tree()
+            die("record: the bots {ended.status} in {scenario}, in the step {self.now_in.1}. The server said:\n{self.said}")
+        }
+    }
+}
+
+/// Keeps the files of a stopped server: its log, the plugins' folders, and after the first start,
+/// the configuration files the server wrote.
+fn save(dir: String, out: String, first: bool) {
+    put_file(path.join(dir, "logs/latest.log"), path.join(out, "server.log"))
+    for name in list(path.join(dir, "plugins"))! {
+        // Paper's own profiler, which has nothing to do with the plugins.
+        if name == "spark" {
+            continue
+        }
+        let from = path.join(dir, "plugins/{name}")
+        if is_dir(from) {
+            copy_dir_all(from, path.join(out, "plugins/{name}"))!
+        }
+    }
+    if first {
+        for name in ["server.properties", "bukkit.yml", "spigot.yml", "commands.yml", "help.yml", "permissions.yml", "calcite.properties"] {
+            if is_file(path.join(dir, name)) {
+                put_file(path.join(dir, name), path.join(out, "first-config/{name}"))
+            }
+        }
+        if is_dir(path.join(dir, "config")) {
+            copy_dir_all(path.join(dir, "config"), path.join(out, "first-config/config"))!
+        }
+    }
+}
+
+/// What the server says of itself that comes at another time in each run, or not at all: a slow
+/// moment of the machine's, and what Mojang's and Paper's own code can't reach without a network.
+const NOISE: [str; 5] = ["Can't keep up!", "]: Failed to connect", "]: Services are unavailable", "[PaperVersionFetcher]", "Error obtaining version information"]
+
+/// What differs from run to run, and the word that stands in for it.
+struct Cleaner {
+    rules: List<(Regex, String)>
+    // Whether the last line that began with the time was one of `NOISE`. The lines without one after
+    // it, such as a stack trace, are part of it.
+    noise: bool = false
+}
+
+impl Cleaner {
+    fn new(work: String) -> Cleaner {
+        var rules = List<(Regex, String)>()
+        for (pattern, with) in [
+            // The clock before each line of the server's.
+            ("\\[\\d\\d:\\d\\d:\\d\\d", "[TIME"),
+            // A player's port, and their entity's ID.
+            ("/127\\.0\\.0\\.1:\\d+", "/127.0.0.1:PORT"),
+            ("entity id \\d+", "entity id N"),
+            // Which thread of a pool's it was.
+            ("(Thread - |Worker-Main-|User Authenticator #)\\d+", "$1N"),
+            // How long something took.
+            ("\\b[\\d.,]+ ?ms\\b", "N ms"),
+            ("(\\(| in )[\\d.]+s\\b", "$1Ns"),
+            // An ID the network library makes up where it finds no hardware address.
+            ("using random bytes: \\S+", "using random bytes: BYTES"),
+            // The date at the start of a properties file, and the secret Minecraft makes up.
+            ("(?m)^#[A-Z][a-z][a-z] [A-Z][a-z][a-z] \\d\\d .*$", "#DATE"),
+            ("(?m)^management-server-secret=.*$", "management-server-secret=SECRET"),
+        ] {
+            rules.push((Regex.python(pattern)!, String(with)))
+        }
+        rules.push((Regex.python(work.replace(".", "\\."))!, String("WORK")))
+        return Cleaner { rules: rules }
+    }
+
+    /// Whether a line is to be left out.
+    fn drops(mut self, line: String) -> bool {
+        if line.len() > 9 and line.starts_with("[") and line[3..4] == ":" and line[6..7] == ":" {
+            self.noise = false
+            for n in NOISE {
+                self.noise = self.noise or line.contains(n)
+            }
+        }
+        return self.noise
+    }
+
+    fn replaced(mut self, given: String) -> String {
+        var t = given.copy()
+        for rule in mut self.rules {
+            t = rule.0.replace_all(t, rule.1)
+        }
+        return t
+    }
+
+    fn text(mut self, given: String) -> String {
+        self.noise = false
+        var kept = List<String>()
+        for line in given.split("\n") {
+            if not self.drops(line) {
+                kept.push(line.copy())
+            }
+        }
+        return self.replaced(kept.join("\n"))
+    }
+
+    /// The same for `console.jsonl`, whose lines of the server's are each in a JSON object.
+    fn console(mut self, given: String) -> String {
+        self.noise = false
+        var kept = String()
+        for text in given.lines() {
+            let line = (parse(text)!.get("line") ?? Json.Null).as_str() ?? String()
+            if not self.drops(line) {
+                kept.push_str("{text}\n")
+            }
+        }
+        return self.replaced(kept)
+    }
+}
+
+/// The packets without what changes from run to run: how long each took to come, and a sound's
+/// seed. Two players' connections are read in no set order, so in each step they come by player.
+fn clean_packets(text: String) -> String {
+    var out = String()
+    var step = List<(String, String)>()
+    var name = String()
+    for line in text.lines() {
+        let j = parse(line)!
+        if let Json.Object(members) = j {
+            var m = LinkedMap<String, Json>()
+            for (key, value) in members {
+                if key == "seed" {
+                    m.insert("seed", Json.Str(String("SEED")))
+                } else if key != "ms" {
+                    m.insert(key.copy(), value.copy())
+                }
+            }
+            let at = (j.get("step") ?? Json.Null).as_str() ?? String()
+            if at != name {
+                out.push_str(by_player(step))
+                step.clear()
+                name = at
+            }
+            step.push(((j.get("bot") ?? Json.Null).as_str() ?? String(), "{Json.Object(m)}\n"))
+        }
+    }
+    out.push_str(by_player(step))
+    return out
+}
+
+fn by_player(step: List<(String, String)>) -> String {
+    var out = String()
+    for player in ["", "Ann", "Bob"] {
+        for (bot, line) in step {
+            if bot == player {
+                out.push_str(line)
+            }
+        }
+    }
+    return out
+}
+
+/// Writes the cleaned copy of everything in `raw` to `clean`.
+fn clean_all(raw: String, clean: String, work: String) {
+    var cleaner = Cleaner.new(work)
+    for entry in walk(raw)! {
+        if let Kind.File = entry.kind {
+            let rel = entry.path[raw.len() + 1..]
+            let text = text_of(entry.path)
+            let base = path.file_name(entry.path.copy()) ?? String()
+            put_text(path.join(clean, rel), if base.starts_with("packets-") {
+                clean_packets(text)
+            } else if base == "console.jsonl" {
+                cleaner.console(text)
+            } else {
+                cleaner.text(text)
+            })
+        }
+    }
+}
+
+/// What differs between two runs' cleaned copies, as `diff -u` writes it.
+fn compare(a: String, b: String) -> String {
+    var names = List<String>()
+    for dir in [a.copy(), b.copy()] {
+        for entry in walk(dir)! {
+            if let Kind.File = entry.kind {
+                let rel = entry.path[dir.len() + 1..]
+                if not names.contains(rel) {
+                    names.push(rel)
+                }
+            }
+        }
+    }
+    names.sort()
+    var out = String()
+    for name in names {
+        let one = path.join(a, name)
+        let two = path.join(b, name)
+        if not is_file(one) or not is_file(two) {
+            out.push_str("only in one run: {name}\n")
+        } else {
+            out.push_str(unified(text_of(one), text_of(two), a_name: "run-1/{name}", b_name: "run-2/{name}"))
+        }
+    }
+    return out
+}
+
+/// Records what a server does with the SetHome and JustTPA plugins.
+@cli(name: "record")
+struct Args {
+    /// The folder with the plugins' files, each named for its plugin: SetHome.jar, JustTPA.jar.
+    plugins: String
+    /// A new folder for the servers.
+    work: String
+    /// A new folder for what's recorded.
+    out: String
+    /// How many times to record everything.
+    runs: u32 = 2
+    /// Records only this folder: sethome, sethome-wait, justtpa-offline, justtpa, both or probe.
+    only: List<String>
+    /// The port the server listens on.
+    port: u16 = 25839
+    /// The bots, already built.
+    bots: String?
+    /// The server's command, after `--`.
+    @positional
+    server: List<String>
+}
+
+fn whole(p: String) -> String {
+    return match absolute(p) {
+        ok(a) => a,
+        err(e) => die("record: {e}"),
+    }
+}
+
+fn build_bots() -> String {
+    let dir = under("build/plugin_record/{platform()}")
+    make(dir)
+    let program = path.join(dir, "plugin_bots{exe()}")
+    match Command.new(find_calx()).args(["build", "src/rig/plugin_bots.calx", "-o", program.copy()]).dir(root()).run() {
+        ok => {},
+        err(e) => die("record: building the bots: {e}"),
+    }
+    return program
+}
+
+pub fn main() {
+    var args = Args.parse()
+    if args.server.is_empty() {
+        die("record: give the server's command after --")
+    }
+    if os() == "windows" and args.server[0].ends_with(".bat") {
+        die("record: give the server's program itself, whose console this can type in")
+    }
+    args.plugins = whole(args.plugins)
+    args.work = whole(args.work)
+    args.out = whole(args.out)
+    let bots = if let given = args.bots { whole(given) } else { build_bots() }
+    var chosen = folders()
+    if plugin_file(args.plugins, String("Probe")) != none {
+        chosen.push(probe_folder())
+    }
+    for run in 1..args.runs + 1 {
+        for folder in chosen {
+            if not args.only.is_empty() and not args.only.contains(folder.name) {
+                continue
+            }
+            let dir = path.join(args.work, "run-{run}/{folder.name}")
+            prepare(dir, args, folder)
+            for (i, boot) in folder.boots.enumerate() {
+                let began = unsafe { Instant.now() }
+                let out = path.join(args.out, "raw/run-{run}/{folder.name}/{boot.name}")
+                make(out)
+                for (file, to) in boot.put {
+                    put_file(path.join(under("rig/plugin_record/files"), file), path.join(dir, to))
+                }
+                var server = Server.start(args.server, dir)
+                if i == 0 {
+                    // Players start on one block, and nothing else moves or makes a sound.
+                    for rule in ["respawn_radius 0", "spawn_mobs false", "advance_weather false"] {
+                        server.enter("gamerule {rule}")
+                    }
+                    server.read(1000)
+                }
+                for scenario in boot.scenarios {
+                    server.play(bots, args, scenario, dir, out)
+                }
+                if boot.scenarios.is_empty() {
+                    server.now_in = (String(), String("is left alone"))
+                    let start = unsafe { Instant.now() }
+                    while unsafe { Instant.now() }.nanos_since(start) / 1000000 < IDLE_MS {
+                        server.read(100)
+                    }
+                }
+                server.stop()
+                put_text(path.join(out, "console.jsonl"), server.console)
+                put_text(path.join(out, "stdout.log"), server.said)
+                save(dir, out, i == 0)
+                println("run {run}: {folder.name} {boot.name}: {unsafe { Instant.now() }.nanos_since(began) / 1000000000} s")
+                flush()
+            }
+        }
+        clean_all(path.join(args.out, "raw/run-{run}"), path.join(args.out, "clean/run-{run}"), args.work)
+    }
+    if args.runs >= 2 {
+        let found = compare(path.join(args.out, "clean/run-1"), path.join(args.out, "clean/run-2"))
+        put_text(path.join(args.out, "differences.txt"), found)
+        println(if found.is_empty() { "the first two runs are the same" } else { "the first two runs differ: see differences.txt" })
+    }
+}

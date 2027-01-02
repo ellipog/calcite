@@ -1,0 +1,173 @@
+/// What a client is sent of a slot that a converted plugin writes to in a call that has the server change it too, such as a tool it writes on and has
+/// the player break blocks with, byte for byte as recorded on Paper 26.4.1 (round 203). A slot the plugin sets goes out at once with what it put
+/// there, an item it changes where it lies doesn't, and what the server made of either goes out once, after the call. So no client is shown an
+/// older item after a newer one, and in the end it has what the server has.
+module test.plugin_java_told_writes
+
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, hex}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+// Each says `done` at its end, so what's sent after the call comes after that.
+const PLUGIN: str = #"
+field Inventory menu
+enable
+  menu = Bukkit.createInventory(null, 27, "Menu")
+command open
+  Bukkit.getPlayer("Ann").openInventory(menu)
+command sets
+  Player p = Bukkit.getPlayer("Ann")
+  ItemStack axe = new ItemStack(Material.DIAMOND_AXE)
+  ItemMeta meta = axe.getItemMeta()
+  meta.setLore(Arrays.asList("one"))
+  axe.setItemMeta(meta)
+  (p.getInventory() as PlayerInventory).setItem(0, axe)
+  p.breakBlock(p.getWorld().getBlockAt(2, -60, 0))
+  p.sendMessage("done")
+command twice
+  Player p = Bukkit.getPlayer("Ann")
+  ItemStack axe = new ItemStack(Material.DIAMOND_AXE)
+  ItemMeta meta = axe.getItemMeta()
+  meta.setLore(Arrays.asList("one"))
+  axe.setItemMeta(meta)
+  (p.getInventory() as PlayerInventory).setItem(0, axe)
+  p.breakBlock(p.getWorld().getBlockAt(2, -60, 0))
+  axe = (p.getInventory() as PlayerInventory).getItemInMainHand()
+  meta = axe.getItemMeta()
+  meta.setLore(Arrays.asList("two"))
+  axe.setItemMeta(meta)
+  (p.getInventory() as PlayerInventory).setItem(0, axe)
+  p.breakBlock(p.getWorld().getBlockAt(3, -60, 0))
+  p.sendMessage("done")
+command writes
+  Player p = Bukkit.getPlayer("Ann")
+  ItemStack held = (p.getInventory() as PlayerInventory).getItemInMainHand()
+  ItemMeta meta = held.getItemMeta()
+  meta.setLore(Arrays.asList("three"))
+  held.setItemMeta(meta)
+  p.breakBlock(p.getWorld().getBlockAt(2, -60, 0))
+  held = (p.getInventory() as PlayerInventory).getItemInMainHand()
+  meta = held.getItemMeta()
+  meta.setLore(Arrays.asList("four"))
+  held.setItemMeta(meta)
+  p.breakBlock(p.getWorld().getBlockAt(3, -60, 0))
+  p.sendMessage("done")
+command adds
+  Player p = Bukkit.getPlayer("Ann")
+  p.breakBlock(p.getWorld().getBlockAt(2, -60, 0))
+  (p.getInventory() as PlayerInventory).addItem(new ItemStack(Material.OAK_LOG, 1))
+  p.breakBlock(p.getWorld().getBlockAt(3, -60, 0))
+  (p.getInventory() as PlayerInventory).addItem(new ItemStack(Material.OAK_LOG, 1))
+  p.breakBlock(p.getWorld().getBlockAt(4, -60, 0))
+  (p.getInventory() as PlayerInventory).addItem(new ItemStack(Material.OAK_LOG, 1))
+  p.sendMessage("done")
+command hurts
+  Player p = Bukkit.getPlayer("Ann")
+  ItemStack axe = new ItemStack(Material.DIAMOND_AXE)
+  ItemMeta meta = axe.getItemMeta()
+  meta.setLore(Arrays.asList("five"))
+  axe.setItemMeta(meta)
+  (p.getInventory() as PlayerInventory).setItem(0, axe)
+  p.damageItemStack(EquipmentSlot.HAND, 5)
+  p.sendMessage("done")
+command else
+  Player p = Bukkit.getPlayer("Ann")
+  (p.getInventory() as PlayerInventory).setItem(9, new ItemStack(Material.DIAMOND, 1))
+  p.breakBlock(p.getWorld().getBlockAt(2, -60, 0))
+  p.sendMessage("done")
+"#
+
+// The items as the recording has them in the packets, each with a name: what's written on an axe, and how much it's worn.
+const ITEMS: [(str, str); 13] = [
+    ("one 0", "01b40801000b010a0900056578747261080000000100036f6e6508000474657874000000"),
+    ("one 1", "01b40802000b010a0900056578747261080000000100036f6e65080004746578740000000301"),
+    ("two 1", "01b40802000b010a09000565787472610800000001000374776f080004746578740000000301"),
+    ("two 2", "01b40802000b010a09000565787472610800000001000374776f080004746578740000000302"),
+    ("four 2", "01b40802000b010a090005657874726108000000010004666f7572080004746578740000000302"),
+    ("diamond", "018b080000"),
+    ("axe 1", "01b40801000301"),
+    ("log", "01af010000"),
+    ("2 logs", "02af010000"),
+    ("3 logs", "03af010000"),
+    ("axe 3", "01b40801000303"),
+    ("five 0", "01b40801000b010a0900056578747261080000000100046669766508000474657874000000"),
+    ("five 5", "01b40802000b010a09000565787472610800000001000466697665080004746578740000000305"),
+]
+
+// Each command, cases A1 to A6 of the round, with what Ann's client is sent of slots with no menu open and with the plugin's.
+const CASES: [(str, str, str); 6] = [
+    ("sets", "own 36 one 0, done, own 36 one 1", "own 36 one 0, done, menu 54 one 1"),
+    ("twice", "own 36 one 0, own 36 two 1, done, own 36 two 2", "own 36 one 0, own 36 two 1, done, menu 54 two 2"),
+    ("writes", "done, own 36 four 2", "done, menu 54 four 2"),
+    ("else", "own 9 diamond, done, own 9 diamond, own 36 axe 1", "own 9 diamond, done, menu 27 diamond, menu 54 axe 1"),
+    ("adds", "own 37 log, own 37 2 logs, own 37 3 logs, done, own 36 axe 3, own 37 3 logs", "own 37 log, own 37 2 logs, own 37 3 logs, done, menu 54 axe 3, menu 55 3 logs"),
+    ("hurts", "own 36 five 0, done, own 36 five 5", "own 36 five 0, done, menu 54 five 5"),
+]
+
+// What was sent of slots, in order.
+fn told(sent: List<(String, List<u8>)>) -> List<String> {
+    var out = List<String>()
+    for (name, body) in sent {
+        if name == "system_chat" { out.push(String("done")) }
+        if name == "container_set_content" { out.push(String("a whole menu")) }
+        if name != "container_set_slot" { continue }
+        var r = Reader.new(body.copy())
+        let menu = r.varint()!
+        _ = r.varint()!
+        let slot = r.i16()!
+        let item = hex(body[body.len() - r.left()..])
+        let known = ITEMS.find(|i| i.1 == item)
+        out.push("{if menu == 0 { "own" } else { "menu" }} {slot} {if let i = known { String(i.0) } else { item }}")
+    }
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Writes.jar")
+    write(jar.copy(), plugin_jar("Writes", PLUGIN))!
+    let report = convert(calx, [jar], join(plugins, "writes.calcite"))
+    assert(not report.contains("aren't there") and not report.contains("never tells it"), report)
+
+    var s = Server.start(dir.copy())
+    // What the blocks drop would only be picked up, and the first log is an advancement that's told in the chat.
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:block_drops false", "gamerule minecraft:show_advancement_messages false"] { s.rig.console(l) }
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    for l in ["gamemode survival Ann", "tp Ann -1.5 -60 0.5 -90 20"] { s.rig.console(l) }
+    s.rig.tick_n(3)
+    s.rig.accept_pending(ann)
+    for with_menu in [false, true] {
+        for (line, alone, opened) in CASES {
+            for l in ["clear Ann", "item replace entity Ann weapon.mainhand with diamond_axe", "fill 2 -60 0 4 -60 0 stone"] { s.rig.console(l) }
+            if with_menu { s.rig.console("open") }
+            s.rig.tick_n(20)
+            _ = s.sent(ann)
+            s.rig.console(line)
+            s.rig.tick_n(20)
+            let sent = s.sent(ann)
+            let got = told(sent).join(", ")
+            let want = if with_menu { opened } else { alone }
+            s.want(got == want, "{line}{if with_menu { " with a menu open" } else { "" }}:\n  {got}, not\n  {want}")
+            // One in which no block broke or nothing was worn has shown nothing.
+            let gone = line == "hurts" or answer_fast(mut s.rig, "execute if block 2 -60 0 air").contains("passed")
+            let worn = answer_fast(mut s.rig, "data get entity Ann SelectedItem")
+            s.want(gone and worn.contains("minecraft:damage"), "{line}: the block is gone {gone}, and the tool: {worn}")
+        }
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

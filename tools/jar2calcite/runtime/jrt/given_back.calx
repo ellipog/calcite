@@ -1,0 +1,97 @@
+module jrt.given_back
+
+import jrt.bags.{Bag, MenuInfo}
+import jrt.base.{Ref}
+import jrt.entities.{is_dead}
+import jrt.inventories.{OFF_HAND, player_inventory}
+import jrt.items.{most_of}
+import jrt.outside.{Uuid}
+import jrt.players.{player_ref, uuid_of}
+import jrt.slots.{change_in, put_in, stacks_in}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+
+// What lies on a player's cursor and in the grid of a menu goes back into their inventory as the menu closes. On Paper that's done by the time
+// `closeInventory` returns, so what the call does to the inventory after it counts for that too. The server closes the menu once the call is over, after
+// everything the call did to the inventory, and what a plugin had emptied got an item back. So it's done here, and the server finds nothing left (CAL-2839).
+
+/// How many of a player's slots take anything, after which come what they wear and the off hand.
+const STORAGE: usize = 36
+
+// The slots of the menu `info` whose items its player gets back, from the first to before the last. One over a plugin's own slots keeps what it has, and so does
+// one of a plugin's own class that says so, as an anvil that only asks for a name.
+fn those_of(info: MenuInfo) -> (usize, usize) {
+    if info.container != 0 or info.keeps { return (0, 0) }
+    return match info.menu {
+        "inventory" => (1, 5),
+        "minecraft:crafting" => (1, 10),
+        "minecraft:stonecutter" => (0, 1),
+        "minecraft:anvil" | "minecraft:enchantment" | "minecraft:grindstone" | "minecraft:cartography_table" | "minecraft:merchant" => (0, 2),
+        "minecraft:smithing" | "minecraft:loom" => (0, 3),
+        _ => (0, 0),
+    }
+}
+
+/// Gives the player `who` back what's on their cursor and in the grid of the menu they have, which closes now. What doesn't fit stays where it is, and the
+/// server throws it. So it does with all of it where they're dead (D3139).
+pub fn give_back(vm: mut Vm, who: Uuid) {
+    let player = player_ref(mut vm, who)
+    let ok(false) = is_dead(mut vm, player) else return
+    if not vm.host.is_online(who) { return }
+    let info = vm.host.bags.menu(who) else return
+    var from: List<usize> = []
+    let slots = vm.host.bags.slots(Bag.Menu(who))
+    if slots.is_empty() { return }
+    // The cursor first, as in the game.
+    if slots[slots.len() - 1] != none { from.push(slots.len() - 1) }
+    let (first, last) = those_of(info)
+    for i in first..last.min(slots.len() - 1) { if slots[i] != none { from.push(i) } }
+    if from.is_empty() { return }
+    let inventory = player_inventory(mut vm, player)
+    for i in from {
+        let stack = slots[i].copy() ?? Stack()
+        if stack.is_empty() { continue }
+        let left = put_back(mut vm, inventory, who, stack)
+        if left == stack.count { continue }
+        var rest = stack.copy()
+        rest.count = left
+        // Nothing's made of what's left in a grid now.
+        vm.host.bags.put(if i == slots.len() - 1 { Bag.Menu(who) } else { Bag.QuietMenu(who) }, i32.wrap(i), if left == 0 { none } else { some(rest) })
+    }
+}
+
+// Puts a stack in a player's inventory as the game puts one back, and gives how many didn't fit: first on top of others of its kind, in the hand, in the off
+// hand and then from the first slot on, and after that in empty slots.
+fn put_back(vm: mut Vm, inventory: Ref, who: Uuid, stack: Stack) -> i32 {
+    let most = most_of(mut vm, stack)
+    var there = stacks_in(mut vm, inventory)
+    var order: List<usize> = [usize.wrap(vm.host.bags.hand(who)), usize.wrap(OFF_HAND)]
+    for i in 0..STORAGE { order.push(i) }
+    var left = stack.count
+    for i in order {
+        if left <= 0 or i >= there.len() { continue }
+        let had = there[i].copy() else continue
+        let more = left.min(most - had.count)
+        if more <= 0 or not had.is_like(stack) { continue }
+        var now = had.copy()
+        now.count += more
+        left -= more
+        change_in(mut vm, inventory, i32.wrap(i), had, now.copy())
+        there[i] = some(now)
+    }
+    for i in 0..STORAGE {
+        if left <= 0 { break }
+        if i >= there.len() or there[i] != none { continue }
+        var now = stack.copy()
+        now.count = left.min(most)
+        left -= now.count
+        put_in(mut vm, inventory, i32.wrap(i), some(now.copy()))
+        there[i] = some(now)
+    }
+    return left
+}
+
+/// A player goes to another world, which closes their menu.
+pub fn goes_over(vm: mut Vm, player: Ref) {
+    if let ok(who) = uuid_of(vm, player) { give_back(mut vm, who) }
+}

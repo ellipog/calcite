@@ -1,0 +1,235 @@
+module tools.jar2calcite.old_calls
+
+import std.env.{args, variable}
+import std.fs.{is_dir, list, make_dir_all, read, read_text, write}
+import std.path
+import std.process.{Command, exit}
+import tools.jar2calcite.every.api.{Api, classes_in, is_of_api, read_api, uses_of}
+import tools.jar2calcite.every.old_plugin.{Old, as_plugin, tries}
+import tools.repo.{root}
+
+// Lists the calls and fields of Bukkit's, Paper's and Adventure's that plugins use by a descriptor today's API hasn't
+// got. A server can still answer them, by changing a plugin's code as it loads it.
+
+const HELP: str = #"
+Lists the calls that plugins make and today's API hasn't got.
+
+  calx run --release tools/jar2calcite/old_calls.calx -- FACTS API-JARS PLUGINS... OUT
+      FACTS is what every/facts.calx made of the Javadoc, API-JARS a folder of jars that are part of the API and are
+      read themselves, and each of PLUGINS a folder with a folder for each plugin. The jars are only read.
+      Writes OUT, a line for each call, those of most plugins first:
+      PLUGINS  WHY  HOW  OWNER  NAME  DESCRIPTOR  THE-OWNERS-IN-THE-PLUGINS  WHICH-PLUGINS
+      WHY is `class` for a class that's gone, `member` for a method or field that is, and `kind` for a class that has
+      become an interface or an interface that has become a class since.
+
+  calx run --release tools/jar2calcite/old_calls.calx -- --uses FACTS API-JARS PLUGINS... OUT
+      Writes what plugins use that is there instead, Java's too: a line for each method, field and class with a
+      constant they take, and which plugins. call_paper.calx sorts what differs by it.
+
+  calx run --release tools/jar2calcite/old_calls.calx -- --plugins LIST OUT
+      Makes plugins that try each of LIST, a line for each try in the answers.txt they write in their folders, and
+      OUT/plan.txt with a line for each of those: its number, `link` for one on nulls or `call` for one on real objects,
+      and the line of LIST. They're the same but for the API version they say they're for, by which a server changes them.
+"#
+
+struct Row {
+    plugins: SortedSet<String> = SortedSet()
+    /// The plugin's own classes it's called by.
+    ways: SortedSet<String> = SortedSet()
+}
+
+fn main() {
+    let given = args()
+    if given.len() == 3 and given[0] == "--plugins" {
+        if let err(e) = make(given[1], given[2]) {
+            eprintln("old_calls: {e}")
+            exit(1)
+        }
+        return
+    }
+    if given.len() >= 5 and given[0] == "--uses" {
+        if let err(e) = used(given[1..].copy()) {
+            eprintln("old_calls: {e}")
+            exit(1)
+        }
+        return
+    }
+    if given.len() < 4 {
+        println(HELP.trim())
+        return
+    }
+    if let err(e) = run(given) {
+        eprintln("old_calls: {e}")
+        exit(1)
+    }
+}
+
+fn run(given: List<String>) ! Error {
+    var jars: List<String> = []
+    for name in try list(given[1]) { if name.ends_with(".jar") { jars.push(path.join(given[1], name)) } }
+    let api = try read_api(given[0], jars)
+    var rows: Map<String, Row> = Map()
+    var unsure: SortedMap<String, usize> = SortedMap()
+    var plugins: usize = 0
+    var looked_at: usize = 0
+    for folder in given[2..given.len() - 1] {
+        var names = try list(folder)
+        names.sort()
+        for plugin in names {
+            // What's sealed stays so, wherever it is.
+            let place = path.join(folder, plugin)
+            if plugin.starts_with("sealed") or not is_dir(place) { continue }
+            plugins += 1
+            for file in try list(place) {
+                if file.ends_with(".jar") { looked_at += look(api, plugin, try read(path.join(place, file)), mut rows, mut unsure) }
+            }
+        }
+    }
+    var lines: List<(usize, String)> = []
+    for (key, row) in rows {
+        let ways = first_of(row.ways, 3)
+        lines.push((row.plugins.len(), "{row.plugins.len()}\t{key}\t{ways}\t{first_of(row.plugins, 1000)}"))
+    }
+    lines.sort_by(|a, b| if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) })
+    try write(given[given.len() - 1], "{lines.map(|l| l.1.copy()).join("\n")}\n".to_bytes())
+    println("{plugins} plugins ask for {looked_at} members of the API's, and {lines.len()} of all different ones aren't there")
+    for (class, n) in unsure { println("  {n} unsure for want of {class}") }
+}
+
+// Writes which plugins use what, by the class that declares it.
+fn used(given: List<String>) ! Error {
+    var jars: List<String> = []
+    for name in try list(given[1]) { if name.ends_with(".jar") { jars.push(path.join(given[1], name)) } }
+    let api = try read_api(given[0], jars)
+    var rows: SortedMap<String, SortedSet<String>> = SortedMap()
+    var plugins: usize = 0
+    for folder in given[2..given.len() - 1] {
+        for plugin in try list(folder) {
+            let place = path.join(folder, plugin)
+            if plugin.starts_with("sealed") or not is_dir(place) { continue }
+            plugins += 1
+            for file in try list(place) {
+                if not file.ends_with(".jar") { continue }
+                for key in uses_in(api, try read(path.join(place, file))) {
+                    if not rows.contains(key) { rows.insert(key.copy(), SortedSet()) }
+                    rows[key].insert(plugin.copy())
+                }
+            }
+        }
+    }
+    var lines: List<String> = []
+    for (key, who) in rows { lines.push("{key}\t{first_of(who, 1000)}") }
+    try write(given[given.len() - 1], "{lines.join("\n")}\n".to_bytes())
+    println("{plugins} plugins use {lines.len()} of what's there")
+}
+
+// What a jar uses that isn't its own: `OWNER.name(desc)` for a method, `OWNER.name DESC` for a field, and for either
+// `OWNER.name` too, which is all that's known of what a constant says. One that takes a constant has `OWNER itself`.
+fn uses_in(api: Api, bytes: own List<u8>) -> Set<String> {
+    let classes = classes_in(bytes, 0)
+    var own_ones = Api()
+    for c in classes { own_ones.add(c) }
+    var out = Set<String>()
+    for c in classes {
+        if api.classes.contains(c.name) or (is_of_api(c.name) and api.has_package(c.name)) { continue }
+        for use in uses_of(c) {
+            let Yes(owner) = api.find(own_ones, use) else continue
+            if not api.classes.contains(owner) { continue }
+            let is_field = not use.desc.starts_with("(")
+            out.insert("{owner}.{use.name}{if is_field { " " } else { "" }}{use.desc}")
+            out.insert("{owner}.{use.name}")
+            if is_field { out.insert("{owner} itself") }
+        }
+    }
+    return out
+}
+
+// Puts what one jar asks for and isn't there in `rows`, and says how much of the API's it asks for.
+fn look(api: Api, plugin: String, bytes: own List<u8>, rows: mut Map<String, Row>, unsure: mut SortedMap<String, usize>) -> usize {
+    let classes = classes_in(bytes, 0)
+    var own_ones = Api()
+    for c in classes { own_ones.add(c) }
+    var count: usize = 0
+    var seen = Set<String>()
+    for c in classes {
+        // Its own copy of what the server has is never loaded, nor what's only for that copy.
+        if api.classes.contains(c.name) or (is_of_api(c.name) and api.has_package(c.name)) { continue }
+        for use in uses_of(c) {
+            let is_apis = is_of_api(use.owner)
+            if is_apis and not api.classes.contains(use.owner) and own_ones.classes.contains(use.owner) { continue }
+            if not is_apis and not own_ones.classes.contains(use.owner) { continue }
+            let how: str = if use.how == "static" and use.on_interface { "static interface" } else { use.how }
+            let key = "{how}\t{use.owner}\t{use.name}\t{use.desc}"
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            if is_apis { count += 1 }
+            var why = "member"
+            var owner = use.owner.copy()
+            match api.find(own_ones, use) {
+                Yes(_) => {
+                    if not is_apis or use.how == "get" or use.how == "put" or use.how == "getstatic" or use.how == "putstatic" or use.how == "special" { continue }
+                    if api.classes[use.owner].is_interface == use.on_interface { continue }
+                    why = "kind"
+                },
+                NoClass => why = "class",
+                No(firsts) => {
+                    if firsts.is_empty() { continue }
+                    owner = firsts[0].copy()
+                },
+                Unsure(class) => {
+                    // What an enum and a logger have besides isn't asked for by an old name.
+                    if class.starts_with("java/") or class.starts_with("org/slf4j/") { continue }
+                    if is_apis {
+                        let had = unsure.get(class) ?? 0
+                        unsure.insert(class, had + 1)
+                    }
+                    continue
+                },
+            }
+            let id = "{why}\t{how}\t{owner}\t{use.name}\t{use.desc}"
+            if not rows.contains(id) { rows.insert(id.copy(), Row()) }
+            rows[id].plugins.insert(plugin.copy())
+            if owner != use.owner { rows[id].ways.insert(use.owner.copy()) }
+        }
+    }
+    return count
+}
+
+fn first_of(names: SortedSet<String>, most: usize) -> String {
+    var out: List<String> = []
+    for n in names { if out.len() < most { out.push(n.copy()) } }
+    return out.join(" ")
+}
+
+const PLUGIN: str = "tools/jar2calcite/every/paper_plugin.txt"
+const OBJECTS: str = "tools/jar2calcite/every/old_objects.txt"
+const JAR: str = "src/test/support/java_text_jar.calx"
+/// The plugins, and the API version each says it's for: none, and those that most plugins say.
+const VERSIONS: [(str, str); 4] = [("Old0", ""), ("Old113", "1.13"), ("Old121", "1.21"), ("Old264", "26.4")]
+
+fn text_of(file: String) -> String ! Error {
+    let text = (try read_text(file)) else fail "{file} isn't UTF-8"
+    return text
+}
+
+fn make(listed: String, out: String) ! Error {
+    var calls: List<Old> = []
+    var rows: List<String> = []
+    for line in (try text_of(listed)).lines() {
+        let p = line.split("\t")
+        if p.len() < 6 { continue }
+        rows.push(line.copy())
+        calls.push(Old { how: p[2].copy(), owner: p[3].copy(), name: p[4].copy(), desc: p[5].copy() })
+    }
+    let made = tries(calls, try text_of(path.join(root(), PLUGIN)), try text_of(path.join(root(), OBJECTS)))
+    try make_dir_all(out)
+    var plan: List<String> = []
+    for (n, one) in made.plan.enumerate() { plan.push("{n}\t{one.0}\t{rows[one.1]}") }
+    try write(path.join(out, "plan.txt"), "{plan.join("\n")}\n".to_bytes())
+    for (name, api) in VERSIONS {
+        let text = path.join(out, "{name}.txt")
+        try write(text, as_plugin(made.text, name, api).to_bytes())
+        try Command.new(variable("CALX_BIN") ?? "calx").args(["run", "--release", path.join(root(), JAR), "--", text.copy(), path.join(out, "{name}.jar")]).run()
+    }
+    println("{made.plan.len()} tries of {calls.len()} calls, in {VERSIONS.len()} plugins")
+}

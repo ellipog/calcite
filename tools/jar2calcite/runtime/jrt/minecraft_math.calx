@@ -1,0 +1,154 @@
+module jrt.minecraft_math
+
+import jrt.base.{Ref, Thrown}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, GAME_RANDOM}
+import jrt.ids.{random_init}
+import jrt.vm.{Vm}
+import std.java.math.{asin, cos, sin}
+
+// Minecraft's own sine and arctangent, which go through tables, its angles and its chance.
+
+const HALF_PI: f64 = 1.5707963267948966
+const PI: f64 = 3.141592653589793
+/// How many steps of the sine table make a radian: 65536 to a turn.
+const SINE_SCALE: f64 = 10430.378350470453
+
+// The table's entry for a step.
+fn sine_at(step: i64) -> f32 {
+    return match step & 65535 {
+        0 | 32768 => 0.0f32,
+        16384 => 1.0f32,
+        49152 => -1.0f32,
+        some_step => f32.nearest(sin(f64.nearest(some_step) / SINE_SCALE)),
+    }
+}
+
+pub fn table_sin(angle: f64) -> f32 {
+    let at = sine_at(i64.saturate(angle.abs() * SINE_SCALE + 0.5))
+    return if angle >= 0.0 { at } else { -at }
+}
+
+pub fn table_cos(angle: f64) -> f32 {
+    return sine_at(i64.saturate(angle.abs() * SINE_SCALE + 16384.0 + 0.5))
+}
+
+/// The way something looks that's turned `yaw` and tilted `pitch` degrees.
+pub fn view_of(pitch: f32, yaw: f32) -> (f64, f64, f64) {
+    let tilt = f64(pitch * 0.017453292f32)
+    let turn = f64(-yaw * 0.017453292f32)
+    let flat = table_cos(tilt)
+    return (f64(table_sin(turn) * flat), f64(-table_sin(tilt)), f64(table_cos(turn) * flat))
+}
+
+//@ net/minecraft/util/Mth.sin(D)F
+pub fn mth_sin(angle: f64) -> f32 {
+    return table_sin(angle)
+}
+
+//@ net/minecraft/util/Mth.cos(D)F
+pub fn mth_cos(angle: f64) -> f32 {
+    return table_cos(angle)
+}
+
+//@ net/minecraft/util/Mth.floor(D)I
+pub fn floor(v: f64) -> i32 {
+    return i32.saturate(v.floor())
+}
+
+//@ net/minecraft/util/Mth.floor(F)I
+pub fn floor_float(v: f32) -> i32 {
+    return i32.saturate(v.floor())
+}
+
+//@ net/minecraft/util/Mth.sqrt(F)F
+pub fn root(v: f32) -> f32 {
+    return v.sqrt()
+}
+
+//@ net/minecraft/util/Mth.square(D)D
+pub fn square(v: f64) -> f64 {
+    return v * v
+}
+
+//@ net/minecraft/util/Mth.clamp(III)I
+pub fn clamp_int(v: i32, least: i32, most: i32) -> i32 {
+    return v.max(least).min(most)
+}
+
+//@ net/minecraft/util/Mth.clamp(DDD)D
+pub fn clamp_double(v: f64, least: f64, most: f64) -> f64 {
+    return if v < least { least } else { v.min(most) }
+}
+
+/// The angle as one from -180 up to 180.
+//@ net/minecraft/util/Mth.wrapDegrees(F)F
+pub fn wrap_degrees(angle: f32) -> f32 {
+    let rest = angle % 360.0f32
+    if rest >= 180.0f32 {
+        return rest - 360.0f32
+    }
+    return if rest < -180.0f32 { rest + 360.0f32 } else { rest }
+}
+
+/// `from`, or as far on the way to it from `to` as `most` lets it.
+//@ net/minecraft/util/Mth.rotateIfNecessary(FFF)F
+pub fn rotate_if_necessary(from: f32, to: f32, most: f32) -> f32 {
+    let between = wrap_degrees(to - from)
+    return to - (if between < -most { -most } else { between.min(most) })
+}
+
+/// The arctangent of `y` over `x`: the arcsine of the nearest 256th, put right by a cubic.
+//@ net/minecraft/util/Mth.atan2(DD)D
+pub fn atan2(vm: mut Vm, y: f64, x: f64) -> f64 ! Thrown {
+    let square_length = x * x + y * y
+    if square_length.is_nan() {
+        return f64.NAN
+    }
+    let steep = y.abs() > x.abs()
+    let inverse = inverse_root(square_length)
+    let along = (if steep { y.abs() } else { x.abs() }) * inverse
+    let up = (if steep { x.abs() } else { y.abs() }) * inverse
+    // 2^44, which leaves the 256ths in the lowest bits.
+    let shifted = 17592186044416.0 + up
+    let at = i32.wrap(shifted.to_bits())
+    if at < 0 or at > 256 {
+        fail vm.raise(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, "Index {at} out of bounds for length 257")
+    }
+    let first = asin(f64(at) / 256.0)
+    let off = up * cos(first) - along * (shifted - 17592186044416.0)
+    var angle = first + (6.0 + off * off) * off * 0.16666666666666666
+    if steep {
+        angle = HALF_PI - angle
+    }
+    if x < 0.0 {
+        angle = PI - angle
+    }
+    return if y < 0.0 { -angle } else { angle }
+}
+
+// One over the square root, from a guess at its bits and one step of Newton's.
+fn inverse_root(v: f64) -> f64 {
+    let guess = f64.from_bits(u64.wrap(6910469410427058090 - (i64.wrap(v.to_bits()) >> 1)))
+    return guess * (1.5 - 0.5 * v * guess * guess)
+}
+
+// Chance, which is counted as Java's `Random` counts it.
+
+//@ net/minecraft/util/RandomSource.create()Lnet/minecraft/util/RandomSource;
+pub fn new_random(vm: mut Vm) -> Ref ! Thrown {
+    let made = vm.new_object(GAME_RANDOM)
+    try random_init(mut vm, made)
+    return made
+}
+
+/// An entity's and a world's own. There's one of them for all, which isn't the one that the server uses.
+//@ net/minecraft/world/entity/Entity.getRandom()Lnet/minecraft/util/RandomSource;
+//@ net/minecraft/world/level/Level.getRandom()Lnet/minecraft/util/RandomSource;
+pub fn random_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let one = vm.single(GAME_RANDOM)
+    if vm.peek_l(one, 0) == 0 {
+        try random_init(mut vm, one)
+    }
+    return one
+}

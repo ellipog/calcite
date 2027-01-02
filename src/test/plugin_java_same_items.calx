@@ -1,0 +1,211 @@
+/// Two items a converted plugin gets from the same slot are one to it, on a live server (CAL-2835): what it changes on
+/// one is on the other and in the slot, also in a later command, for as long as nobody puts something else there. Once
+/// somebody did, the two still follow each other and the slot keeps what it was given. For a chest, a player's
+/// inventory, their hand, their armor and a menu of the plugin's own.
+module test.plugin_java_same_items
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_menus.{Hands, PICKUP, heard}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// Each place: its name, the slot, its inventory, how a plugin asks for its item, how a command
+/// names it for `item replace` and `data get`, and what somebody else puts there. Armor takes only what's worn there.
+const PLACES: [(str, str, str, str, str, str, str); 4] = [
+    ("chest", "4", "(p.getWorld().getBlockAt(3, 100, 3).getState() as Chest).getInventory()", "v.getItem(4)", "block 3 100 3 container.4", "block 3 100 3 Items[\{Slot:4b\}]", "dirt"),
+    ("inventory", "12", "p.getInventory()", "v.getItem(12)", "entity Ann inventory.3", "entity Ann Inventory[\{Slot:12b\}]", "dirt"),
+    ("hand", "0", "p.getInventory()", "mine.getItemInMainHand()", "entity Ann weapon.mainhand", "entity Ann Inventory[\{Slot:0b\}]", "dirt"),
+    ("armor", "38", "p.getInventory()", "p.getEquipment().getChestplate()", "entity Ann armor.chest", "entity Ann equipment.chest", "iron_chestplate"),
+]
+
+/// What it does whichever place it is. `kept`, `other` and `v` are the plugin's own fields.
+const REST: str = #"
+field Inventory v
+field ItemStack kept
+field ItemStack other
+field Integer slot
+command later
+  other.setAmount(9)
+  log kept.getAmount(), v.getItem(slot.intValue())
+command after
+  kept.setAmount(44)
+  log kept.getAmount(), other.getAmount(), v.getItem(slot.intValue())
+command menu
+  Player p = sender as Player
+  v = Bukkit.createInventory(null, 9, "Mine")
+  slot = Integer.valueOf(2)
+  v.setItem(2, new ItemStack(Material.DIAMOND, 5))
+  p.openInventory(v)
+  kept = v.getItem(2)
+  other = v.getItem(2)
+  kept.setAmount(4)
+  log kept.getAmount(), other.getAmount(), v.getItem(2)
+command stones
+  Player p = sender as Player
+  v = p.getInventory()
+  v.setItem(3, new ItemStack(Material.STONE, 10))
+  kept = v.getItem(3)
+  other = v.getItem(3)
+command fewer
+  log kept.getAmount()
+  other.subtract(1)
+  log v.getItem(3)
+command back
+  Player p = sender as Player
+  v = p.getInventory()
+  kept = v.getItem(40)
+  other = v.getItem(40)
+  log v.addItem(kept)
+  log kept.getAmount(), other.getAmount(), v.getItem(5).getAmount(), v.getItem(40).getAmount()
+command twice
+  Player p = sender as Player
+  v = p.getInventory()
+  v.clear()
+  v.setItem(0, new ItemStack(Material.DIAMOND, 40))
+  kept = v.getItem(0)
+  log v.addItem(kept)
+  log kept.getAmount(), v.getItem(0).getAmount(), v.getItem(1).getAmount()
+command piles
+  Player p = sender as Player
+  v = p.getInventory()
+  v.clear()
+  v.setItem(0, new ItemStack(Material.DIAMOND, 5))
+  kept = v.getItem(0)
+  v.addItem(new ItemStack(Material.DIAMOND, 3))
+  log kept.getAmount(), v.getItem(0)
+  v.removeItem(new ItemStack(Material.DIAMOND, 1))
+  log kept.getAmount(), v.getItem(0)
+  kept.setAmount(30)
+  log kept.getAmount(), v.getItem(0)
+  ItemStack last = v.getItem(0)
+  v.setItem(1, last)
+  last.setAmount(2)
+  v.getItem(1).setAmount(3)
+"#
+
+/// The command of each place, with its name, slot, inventory and way to ask in the place of four words.
+const EACH: str = #"
+command PLACE
+  Player p = sender as Player
+  PlayerInventory mine = p.getInventory()
+  v = ITS
+  slot = Integer.valueOf(SLOT)
+  v.setItem(SLOT, new ItemStack(Material.DIAMOND, 5))
+  kept = FIRST
+  other = v.getItem(SLOT)
+  other.setAmount(4)
+  kept.addUnsafeEnchantment(Enchantment.UNBREAKING, 2)
+  log kept.getAmount(), other.getEnchantmentLevel(Enchantment.UNBREAKING), v.getItem(SLOT).equals(FIRST)
+"#
+
+fn plugin() -> String {
+    var out = String(REST)
+    out.push_str("\n")
+    for (name, slot, its, first, _, _, _) in PLACES {
+        out.push_str(EACH.replace("PLACE", name).replace("SLOT", slot).replace("ITS", its).replace("FIRST", first))
+        out.push_str("\n")
+    }
+    return out
+}
+
+const NAME: str = "same"
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Same.jar")
+    write(jar, plugin_jar("Same", plugin()))!
+    let told = convert(calx, [jar], join(plugins, "same.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    var a = Hands { at: ann }
+    for line in ["gamemode survival Ann", "fill -3 99 -3 5 99 5 stone", "tp Ann 0.5 100 0.5", "setblock 3 100 3 chest"] { s.rig.console(line) }
+    s.rig.tick_n(3)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+
+    for (name, _, _, _, to, at, with) in PLACES {
+        a.run(mut s, String(name))
+        heard(mut s, NAME, ["4 2 true"], name)
+        let first = answer_fast(mut s.rig, "data get {at}")
+        assert(first.contains("count: 4") and first.contains("unbreaking"), "{name}: {first}")
+        // Nobody was at it, so it's from there still.
+        a.run(mut s, "later")
+        s.rig.tick_n(2)
+        let second = answer_fast(mut s.rig, "data get {at}")
+        assert(second.contains("count: 9") and second.contains("unbreaking"), "{name}, later: {second}")
+        s.listen()
+        assert(s.log.len() == 1 and s.log[0].contains("9 ItemStack\{DIAMOND x 9"), "{name}, later: {s.log}")
+        s.log.clear()
+        // Somebody else puts another there.
+        s.rig.console("item replace {to} with {with}")
+        s.rig.tick_n(2)
+        a.run(mut s, "after")
+        heard(mut s, NAME, [if with == "dirt" { "44 44 ItemStack\{DIRT x 1\}" } else { "44 44 ItemStack\{IRON_CHESTPLATE x 1\}" }], name)
+        let third = answer_fast(mut s.rig, "data get {at}")
+        assert(third.contains("count: 1") and third.contains(with), "{name}, after: {third}")
+    }
+
+    // A menu of the plugin's own, whose item Ann takes out in between.
+    a.run(mut s, "menu")
+    heard(mut s, NAME, ["4 4 ItemStack\{DIAMOND x 4\}"], "a menu")
+    a.run(mut s, "later")
+    heard(mut s, NAME, ["9 ItemStack\{DIAMOND x 9\}"], "a menu, later")
+    assert(a.told.any(|t| t == "all" or t.starts_with("menu 2 9 ")), "Ann sees it: {a.told}")
+    a.click(mut s, 2, 0, PICKUP)
+    a.run(mut s, "after")
+    heard(mut s, NAME, ["44 44 null"], "a menu whose item is taken")
+    a.close(mut s)
+    s.rig.tick_n(2)
+
+    // Some of it goes in the game between two commands, and the plugin takes one more.
+    a.run(mut s, "stones")
+    s.rig.console("clear Ann stone 4")
+    s.rig.tick_n(2)
+    s.log.clear()
+    a.run(mut s, "fewer")
+    heard(mut s, NAME, ["6", "ItemStack\{STONE x 5\}"], "used in between")
+
+    // What's added to a pile is on the item from there, what's taken away puts another there.
+    a.run(mut s, "piles")
+    heard(mut s, NAME, ["8 ItemStack\{DIAMOND x 8\}", "8 ItemStack\{DIAMOND x 7\}", "30 ItemStack\{DIAMOND x 7\}"], "piles")
+    let piles = answer_fast(mut s.rig, "data get entity Ann Inventory")
+    assert(piles.contains("count: 2") and piles.contains("count: 3") and not piles.contains("count: 7"), "the server's piles: {piles}")
+
+    // One that lies in a slot itself, their other hand, given to the inventory where only some of it fits: the hand
+    // keeps what's left and no more, so there are as many as before.
+    for i in 0..9 { s.rig.console("item replace entity Ann hotbar.{i} with diamond {if i == 5 { 50 } else { 64 }}") }
+    for i in 0..27 { s.rig.console("item replace entity Ann inventory.{i} with diamond 64") }
+    s.rig.console("item replace entity Ann weapon.offhand with diamond 30")
+    s.rig.tick_n(2)
+    let before = answer_fast(mut s.rig, "clear Ann diamond 0")
+    assert(before.contains("2320"), "35 full piles, 50 and 30: {before}")
+    s.listen()
+    s.log.clear()
+    a.run(mut s, "back")
+    heard(mut s, NAME, ["\{0=ItemStack\{DIAMOND x 16\}\}", "16 16 64 16"], "one from the other hand")
+    let after = answer_fast(mut s.rig, "clear Ann diamond 0")
+    assert(after.contains("2320"), "as many as before: {after}")
+    // One given to the inventory whose storage it is in is there twice then, on Paper too.
+    a.run(mut s, "twice")
+    heard(mut s, NAME, ["\{\}", "16 64 16"], "one from the same inventory")
+    let twice = answer_fast(mut s.rig, "clear Ann diamond 0")
+    assert(twice.contains("80"), "40 and 40: {twice}")
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

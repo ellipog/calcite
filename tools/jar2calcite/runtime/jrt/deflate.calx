@@ -1,0 +1,490 @@
+module jrt.deflate
+
+import jrt.inflate.{DISTANCES, DISTANCE_BITS, LENGTHS, LENGTH_BITS, ORDER}
+import std.zlib.{crc32}
+
+// Deflate as zlib writes it at level 6, byte for byte. Java's `GZIPOutputStream` is zlib, and what Paper packs
+// with it is in configurations as text. `std.zlib` packs the same faster and as well, but into other bytes,
+// and then an item a plugin saves isn't the text it was saved as before.
+
+const WINDOW: usize = 32768
+/// How much of what's to come zlib wants to see before it goes on, and how far back a match can be.
+const AHEAD: usize = 262
+const FARTHEST: usize = 32506
+const LONGEST: usize = 258
+
+/// Level 6: how long a match has to be for a shorter look at the next place, for no look there, and to be
+/// taken at once, and how many places are looked at.
+const GOOD: usize = 8
+const LAZY: usize = 16
+const NICE: usize = 128
+const PLACES: i32 = 128
+/// A match of three from farther back than this isn't worth it.
+const TOO_FAR: usize = 4096
+
+/// How many bytes and matches a block has at most.
+const BLOCK: usize = 16383
+
+const END: usize = 256
+const NOWHERE: usize = 4294967295
+
+/// Gzip around it, with the header Java gives it.
+pub fn gzip(data: List<u8>) -> List<u8> {
+    var bits = Bits { out: [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF], held: 0, count: 0 }
+    write_blocks(data, mut bits)
+    bits.close()
+    var out = bits.out
+    for n in [crc32(data), u32.wrap(data.len())] {
+        for i in 0u32..4u32 {
+            out.push(u8.wrap(n >> (i * 8)))
+        }
+    }
+    return out
+}
+
+struct Bits {
+    out: List<u8>
+    held: u64
+    count: u32
+}
+
+impl Bits {
+    fn put(mut self, value: i32, bits: u32) {
+        self.held |= u64.wrap(value) << self.count
+        self.count += bits
+        while self.count >= 8 {
+            self.out.push(u8.wrap(self.held))
+            self.held >>= 8
+            self.count -= 8
+        }
+    }
+
+    // To the end of the byte.
+    fn close(mut self) {
+        if self.count > 0 {
+            self.out.push(u8.wrap(self.held))
+        }
+        self.held = 0
+        self.count = 0
+    }
+}
+
+// What a block says: a byte, or how long a match is and how far back it's from. That's 0 for a byte.
+struct Said {
+    what: usize
+    back: usize
+}
+
+struct Places {
+    // The last place each hash was at, and for each place the one before it.
+    last: List<usize>
+    before: List<usize>
+}
+
+impl Places {
+    // The last place whose three bytes have the hash of this one's. This one's the last from now on.
+    fn add(mut self, data: List<u8>, at: usize) -> usize {
+        let hash = ((usize(data[at]) << 10) ^ (usize(data[at + 1]) << 5) ^ usize(data[at + 2])) & 32767
+        let was = self.last[hash]
+        self.before[at] = was
+        self.last[hash] = at
+        return was
+    }
+}
+
+fn write_blocks(data: List<u8>, bits: mut Bits) {
+    var places = Places { last: [NOWHERE; 32768], before: [NOWHERE; data.len()] }
+    var said: List<Said> = []
+    // Where the block began, and where zlib's window does: a match is never from its first byte.
+    var from: usize = 0
+    var window: usize = 0
+    var at: usize = 0
+    // The match at the place before, and whether its byte is still to be said.
+    var length: usize = 2
+    var start: usize = 0
+    var is_waiting = false
+    while at < data.len() {
+        if at - window >= 2 * WINDOW - AHEAD {
+            window += WINDOW
+        }
+        let left = data.len() - at
+        let had = length
+        let had_start = start
+        length = 2
+        var found = if left >= 3 { places.add(data, at) } else { NOWHERE }
+        if found != NOWHERE and found > window and had < LAZY and at - found <= FARTHEST {
+            length = had
+            var looks = if had >= GOOD { PLACES / 4 } else { PLACES }
+            let most = left.min(LONGEST)
+            loop {
+                if length < most and data[found + length] == data[at + length] {
+                    var n: usize = 0
+                    while n < most and data[found + n] == data[at + n] {
+                        n += 1
+                    }
+                    if n > length {
+                        length = n
+                        start = found
+                        if n >= left.min(NICE) {
+                            break
+                        }
+                    }
+                }
+                found = places.before[found]
+                looks -= 1
+                if looks == 0 or found == NOWHERE or found <= window or at - found >= FARTHEST {
+                    break
+                }
+            }
+            length = length.min(left)
+            if length == 3 and at - start > TOO_FAR {
+                length = 2
+            }
+        }
+        // The byte here is said at the next place, unless that takes the match here.
+        let is_taken = had >= 3 and length <= had
+        if is_taken {
+            said.push(Said { what: had, back: at - 1 - had_start })
+            for next in at + 1..at + had - 1 {
+                if next + 3 <= data.len() {
+                    _ = places.add(data, next)
+                }
+            }
+            at += had - 1
+            length = 2
+        } else if is_waiting {
+            said.push(Said { what: usize(data[at - 1]), back: 0 })
+        }
+        if said.len() == BLOCK {
+            write_block(data, from, at, from >= window, said, false, mut bits)
+            said.clear()
+            from = at
+        }
+        is_waiting = not is_taken
+        if is_waiting {
+            at += 1
+        }
+    }
+    if is_waiting {
+        said.push(Said { what: usize(data[at - 1]), back: 0 })
+    }
+    write_block(data, from, at, from >= window, said, true, mut bits)
+}
+
+// Which of the lengths or distances one is among, by the first of each.
+fn which(first: List<i32>, n: usize) -> usize {
+    var i = first.len() - 1
+    while usize.wrap(first[i]) > n {
+        i -= 1
+    }
+    return i
+}
+
+// What comes in a set of codes: how often each is said, how many bits are after its code, and the lengths of
+// the codes.
+struct Coded {
+    often: List<i32>
+    after: List<u32>
+    lengths: List<i32>
+}
+
+impl Coded {
+    fn bits(self) -> i64 {
+        var out = 0i64
+        for (n, f) in self.often.enumerate() {
+            if f > 0 {
+                out += i64(f) * (i64(self.lengths[n]) + i64(self.after[n]))
+            }
+        }
+        return out
+    }
+}
+
+// A block as whichever takes the least room: as it is, with the codes everyone knows, or with its own.
+fn write_block(data: List<u8>, from: usize, to: usize, is_there: bool, said: List<Said>, is_last: bool, bits: mut Bits) {
+    let lengths = LENGTHS.to_list()
+    let distances = DISTANCES.to_list()
+    var often: List<i32> = [0; 286]
+    var often_back: List<i32> = [0; 30]
+    often[END] = 1
+    for s in said {
+        if s.back == 0 {
+            often[s.what] += 1
+        } else {
+            often[END + 1 + which(lengths, s.what)] += 1
+            often_back[which(distances, s.back)] += 1
+        }
+    }
+    var after: List<u32> = [0; 257]
+    after.extend(LENGTH_BITS.to_list())
+    let its = Coded { lengths: lengths_for(often, 15), often, after }
+    let its_back = Coded { lengths: lengths_for(often_back, 15), often: often_back, after: DISTANCE_BITS.to_list() }
+
+    // The lengths of a block's own codes are said in a third set of codes.
+    var runs = runs_in(its.lengths)
+    runs.extend(runs_in(its_back.lengths))
+    var often_runs: List<i32> = [0; 19]
+    for r in runs {
+        often_runs[r.what] += 1
+    }
+    var after_runs: List<u32> = [0; 16]
+    after_runs.extend([2, 3, 7])
+    var of_runs = Coded { lengths: lengths_for(often_runs, 7), often: often_runs, after: after_runs }
+    while of_runs.lengths.len() < 19 {
+        of_runs.lengths.push(0)
+    }
+    var shown: usize = 19
+    while shown > 4 and of_runs.lengths[ORDER[shown - 1]] == 0 {
+        shown -= 1
+    }
+    let own_size = (its.bits() + its_back.bits() + of_runs.bits() + i64.wrap(shown) * 3 + 14 + 10) / 8
+
+    let known = Coded { often: its.often.copy(), after: its.after.copy(), lengths: known_lengths() }
+    let known_back = Coded { often: its_back.often.copy(), after: its_back.after.copy(), lengths: [5; 30] }
+    let known_size = (known.bits() + known_back.bits() + 10) / 8
+
+    let last = if is_last { 1 } else { 0 }
+    if is_there and i64.wrap(to - from) + 4 <= own_size.min(known_size) {
+        bits.put(last, 3)
+        bits.close()
+        let count = i32.wrap(to - from)
+        bits.put(count, 16)
+        bits.put(count ^ 0xFFFF, 16)
+        bits.out.extend(data[from..to])
+        return
+    }
+    if known_size <= own_size {
+        bits.put(last | 2, 3)
+        write_said(said, codes_of(known_lengths()), known_lengths(), codes_of(known_back.lengths), known_back.lengths, mut bits)
+    } else {
+        bits.put(last | 4, 3)
+        bits.put(i32.wrap(its.lengths.len()) - 257, 5)
+        bits.put(i32.wrap(its_back.lengths.len()) - 1, 5)
+        bits.put(i32.wrap(shown) - 4, 4)
+        for n in 0..shown {
+            bits.put(of_runs.lengths[ORDER[n]], 3)
+        }
+        let codes = codes_of(of_runs.lengths)
+        for r in runs {
+            bits.put(codes[r.what], u32.wrap(of_runs.lengths[r.what]))
+            bits.put(i32.wrap(r.back), of_runs.after[r.what])
+        }
+        write_said(said, codes_of(its.lengths), its.lengths, codes_of(its_back.lengths), its_back.lengths, mut bits)
+    }
+    if is_last {
+        bits.close()
+    }
+}
+
+fn write_said(said: List<Said>, codes: List<i32>, sizes: List<i32>, codes_back: List<i32>, sizes_back: List<i32>, bits: mut Bits) {
+    let lengths = LENGTHS.to_list()
+    let distances = DISTANCES.to_list()
+    for s in said {
+        if s.back == 0 {
+            bits.put(codes[s.what], u32.wrap(sizes[s.what]))
+            continue
+        }
+        let l = which(lengths, s.what)
+        bits.put(codes[END + 1 + l], u32.wrap(sizes[END + 1 + l]))
+        bits.put(i32.wrap(s.what) - lengths[l], LENGTH_BITS[l])
+        let d = which(distances, s.back)
+        bits.put(codes_back[d], u32.wrap(sizes_back[d]))
+        bits.put(i32.wrap(s.back) - distances[d], DISTANCE_BITS[d])
+    }
+    bits.put(codes[END], u32.wrap(sizes[END]))
+}
+
+// The codes that need no saying. There are two more than anything uses.
+fn known_lengths() -> List<i32> {
+    var out: List<i32> = [8; 144]
+    out.extend([9; 112])
+    out.extend([7; 24])
+    out.extend([8; 8])
+    return out
+}
+
+// Lengths of codes as a block says them: one each, the last again 3 to 6 times (16), or 0 3 to 10 (17) or 11
+// to 138 (18) times. How many times is in `back`, from the least there can be.
+fn runs_in(lengths: List<i32>) -> List<Said> {
+    var out: List<Said> = []
+    var at: usize = 0
+    while at < lengths.len() {
+        let l = lengths[at]
+        // The first of a length is said by itself, unless it's 0.
+        if l != 0 {
+            out.push(Said { what: usize.wrap(l), back: 0 })
+            at += 1
+        }
+        let most: usize = if l == 0 { 138 } else { 6 }
+        while at < lengths.len() and lengths[at] == l {
+            var n: usize = 0
+            while n < most and at + n < lengths.len() and lengths[at + n] == l {
+                n += 1
+            }
+            at += n
+            if n < 3 {
+                for _ in 0..n {
+                    out.push(Said { what: usize.wrap(l), back: 0 })
+                }
+            } else if l != 0 {
+                out.push(Said { what: 16, back: n - 3 })
+            } else if n <= 10 {
+                out.push(Said { what: 17, back: n - 3 })
+            } else {
+                out.push(Said { what: 18, back: n - 11 })
+            }
+        }
+    }
+    return out
+}
+
+// The symbols that are left to put together, the one that's said least first.
+struct Heap {
+    items: List<usize>
+    often: List<i32>
+    depth: List<i32>
+}
+
+impl Heap {
+    fn is_less(self, a: usize, b: usize) -> bool {
+        return self.often[a] < self.often[b] or (self.often[a] == self.often[b] and self.depth[a] <= self.depth[b])
+    }
+
+    // The heap begins at 1.
+    fn sink(mut self, from: usize) {
+        var k = from
+        let v = self.items[k]
+        let last = self.items.len() - 1
+        while k * 2 <= last {
+            var j = k * 2
+            if j < last and self.is_less(self.items[j + 1], self.items[j]) {
+                j += 1
+            }
+            if self.is_less(v, self.items[j]) {
+                break
+            }
+            self.items[k] = self.items[j]
+            k = j
+        }
+        self.items[k] = v
+    }
+
+    fn take(mut self) -> usize {
+        let first = self.items[1]
+        let end = self.items.pop() ?? 0
+        if self.items.len() > 1 {
+            self.items[1] = end
+            self.sink(1)
+        }
+        return first
+    }
+}
+
+// How long a code each symbol gets up to the last that's said, by how often it is, and none longer than
+// `most`. Many sets would do as well, and this is zlib's.
+fn lengths_for(often: List<i32>, most: i32) -> List<i32> {
+    let count = often.len()
+    var heap = Heap { items: [0], often: often.copy(), depth: [0; count * 2] }
+    var end: usize = 0
+    for (n, f) in often.enumerate() {
+        if f != 0 {
+            heap.items.push(n)
+            end = n + 1
+        }
+    }
+    // There are always two.
+    while heap.items.len() < 3 {
+        let more = if end < 3 { end } else { 0 }
+        end = end.max(more + 1)
+        heap.items.push(more)
+        heap.often[more] = 1
+    }
+    var k = (heap.items.len() - 1) / 2
+    while k > 0 {
+        heap.sink(k)
+        k -= 1
+    }
+    // The two that are said least become one, until one's left.
+    var above: List<usize> = [0; count * 2]
+    var order: List<usize> = []
+    while heap.items.len() > 2 {
+        let a = heap.take()
+        let b = heap.items[1]
+        let both = heap.often.len()
+        order.push(a)
+        order.push(b)
+        above[a] = both
+        above[b] = both
+        heap.often.push(heap.often[a] + heap.often[b])
+        heap.depth[both] = heap.depth[a].max(heap.depth[b]) + 1
+        heap.items[1] = both
+        heap.sink(1)
+    }
+    var lengths: List<i32> = [0; count * 2]
+    var counts: List<i32> = [0; 16]
+    var over = 0
+    var i = order.len()
+    while i > 0 {
+        i -= 1
+        let n = order[i]
+        lengths[n] = lengths[above[n]] + 1
+        if lengths[n] > most {
+            lengths[n] = most
+            over += 1
+        }
+        if n < count {
+            counts[usize.wrap(lengths[n])] += 1
+        }
+    }
+    let longest = usize.wrap(most)
+    if over > 0 {
+        while over > 0 {
+            var l = longest - 1
+            while counts[l] == 0 {
+                l -= 1
+            }
+            counts[l] -= 1
+            counts[l + 1] += 2
+            counts[longest] -= 1
+            over -= 2
+        }
+        // The longest go to the ones that are said least.
+        var l = longest
+        for n in order {
+            if n < count {
+                while counts[l] == 0 {
+                    l -= 1
+                }
+                lengths[n] = i32.wrap(l)
+                counts[l] -= 1
+            }
+        }
+    }
+    lengths.truncate(end)
+    return lengths
+}
+
+// The code of each length, from its lowest bit, as a stream has them.
+fn codes_of(lengths: List<i32>) -> List<i32> {
+    var counts: List<i32> = [0; 16]
+    for l in lengths {
+        counts[usize.wrap(l)] += 1
+    }
+    counts[0] = 0
+    var next: List<i32> = [0]
+    for l in 1usize..16usize {
+        next.push((next[l - 1] + counts[l - 1]) << 1)
+    }
+    var out: List<i32> = []
+    for l in lengths {
+        var code = next[usize.wrap(l)]
+        next[usize.wrap(l)] += 1
+        var turned = 0
+        for _ in 0..l {
+            turned = (turned << 1) | (code & 1)
+            code >>= 1
+        }
+        out.push(turned)
+    }
+    return out
+}

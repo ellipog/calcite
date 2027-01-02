@@ -1,0 +1,591 @@
+module tools.jar2calcite.verify
+
+import tools.jar2calcite.bytecode.{AALOAD, ACONST_NULL, ALOAD, ANEWARRAY, ARRAYLENGTH, ASTORE, ATHROW, CHECKCAST, DCMPG, DCONST, DUP, DUP2, DUP2_X1, DUP_X1, DUP_X2, FCONST, GETFIELD, GETSTATIC, GOTO, I2L, I2S, IADD, IALOAD, IASTORE, ICONST, IFEQ, IFLE, IFNONNULL, IFNULL, IF_ACMPNE, IF_ICMPEQ, IINC, ILOAD, INEG, INSTANCEOF, INVOKEDYNAMIC, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL, IRETURN, ISHL, ISTORE, Ins, LCMP, LCONST, LDC, LOOKUPSWITCH, LXOR, MONITORENTER, MONITOREXIT, MULTIANEWARRAY, NEW, NEWARRAY, POP, POP2, PUTFIELD, PUTSTATIC, RETURN, SALOAD, SASTORE, SWAP, TABLESWITCH, decode, leaves}
+import tools.jar2calcite.classfile.{ACC_STATIC, ClassFile, Code, Method, signature}
+
+// Java looks over all the code of a class before the first use of it, whether that ever runs or not. Wherever the code
+// gives an object of one class to something that takes another, Java has to know that the first is below the second, and
+// so loads both. If one isn't there the whole class can't be used, and each try to throws a `NoClassDefFoundError`. A
+// plugin with a helper for each version of Minecraft leans on that, knowingly or not: the helper for another version
+// fails as it's asked for, and not at the first call of something that's gone.
+//
+// This works out which pairs of classes that is, as the Java Virtual Machine Specification has it in 4.10.1, "Verification
+// by Type Checking". Whether they're there is for whoever asks (`reflect.calx`). Only what Java does for a class with a
+// `StackMapTable` is known here, which is one for Java 6 or newer. Of an older one, and of code that Java wouldn't take
+// for another reason, nothing is said from there on.
+
+/// The first class files that say what's in the locals and on the stack where code is jumped to.
+const FIRST_WITH_FRAMES: u16 = 50
+
+// What a local or a place on the stack has. Two numbers of 64 bits are one place on the stack here and two locals.
+const TOP: i32 = 0
+const INT: i32 = 1
+const FLOAT: i32 = 2
+const DOUBLE: i32 = 3
+const LONG: i32 = 4
+const NULL: i32 = 5
+// `this` in a constructor before it called another one.
+const NOT_YET: i32 = 6
+// From here on objects whose constructor hasn't run, by where in the code they're from, and then classes.
+const MADE_AT: i32 = 16
+const CLASSES: i32 = 1048576
+
+/// An object of the first class is given to something that takes the second, both by their names in bytecode or as arrays.
+pub struct Given {
+    pub from: String
+    pub to: String
+    /// The method whose code does that, and the place in its bytes. For what it catches that's where the handler is.
+    pub method: String
+    pub at: i32
+}
+
+struct Frame {
+    locals: List<i32>
+    stack: List<i32>
+}
+
+struct Checker {
+    class: ClassFile
+    /// The classes by their numbers, less `CLASSES`.
+    names: List<String> = []
+    ids: Map<String, i32> = Map()
+    /// The pairs in the order Java comes to them, each once.
+    out: List<(i32, i32, String, i32)> = []
+    seen: Set<(i32, i32)> = Set()
+    /// The method that's looked at, and where in it.
+    method_name: String = ""
+    at: i32 = 0
+    locals: List<i32> = []
+    stack: List<i32> = []
+    /// Counts the changes of `locals`.
+    version: usize = 0
+    frames: Map<i32, Frame> = Map()
+    /// What `new` at a place of the code makes.
+    made: Map<i32, i32> = Map()
+}
+
+/// Every pair of different classes for which Java checks that the first can be given for the second before it uses `c`, but for
+/// those where it needs to load neither.
+pub fn handed_over(c: ClassFile) -> List<Given> {
+    if c.major < FIRST_WITH_FRAMES {
+        return []
+    }
+    var k = Checker { class: c.for_code() }
+    for m in c.methods {
+        // What was found up to where the code is broken still holds.
+        if let err(_) = k.method(m) { continue }
+    }
+    return k.out.map(|p| Given { from: k.names[usize.wrap(p.0 - CLASSES)].copy(), to: k.names[usize.wrap(p.1 - CLASSES)].copy(), method: p.2.copy(), at: p.3 })
+}
+
+impl Checker {
+    // The number of a class or an array by its name in a class constant.
+    fn id(mut self, name: String) -> i32 {
+        if let i = self.ids.get(name) {
+            return i
+        }
+        let i = CLASSES + i32.wrap(self.names.len())
+        self.ids.insert(name.copy(), i)
+        self.names.push(name.copy())
+        return i
+    }
+
+    // What a value of the type `desc` is.
+    fn kind(mut self, desc: String) -> i32 {
+        return match desc.byte_at(0) {
+            b'J' => LONG,
+            b'D' => DOUBLE,
+            b'F' => FLOAT,
+            b'L' => self.id(desc[1..desc.len() - 1].copy()),
+            b'[' => self.id(desc),
+            _ => INT,
+        }
+    }
+
+    fn push(mut self, v: i32) {
+        self.stack.push(v)
+    }
+
+    fn pop(mut self) -> i32 ! String {
+        let v = self.stack.pop() else fail "the stack is empty"
+        return v
+    }
+
+    fn take(mut self, n: usize) ! String {
+        for _ in 0..n {
+            _ = try self.pop()
+        }
+    }
+
+    // `from` is given for `to`. Only for two classes that aren't the same is there something to load.
+    fn check(mut self, from: i32, to: i32) {
+        if from == to or from < CLASSES or to < CLASSES {
+            return
+        }
+        let (a, b) = (self.names[usize.wrap(from - CLASSES)].copy(), self.names[usize.wrap(to - CLASSES)].copy())
+        if b == "java/lang/Object" {
+            return
+        }
+        if b.starts_with("[") {
+            // Of two arrays what's in them is checked, and that of nothing else can be right.
+            if not a.starts_with("[") { return }
+            let (in_a, in_b) = (a[1..].copy(), b[1..].copy())
+            if in_a.len() == 1 or in_b.len() == 1 { return }
+            let (x, y) = (self.kind(in_a), self.kind(in_b))
+            self.check(x, y)
+            return
+        }
+        if a.starts_with("[") {
+            return
+        }
+        let pair = (from, to)
+        if not self.seen.contains(pair) {
+            self.seen.insert(pair)
+            self.out.push((from, to, self.method_name.copy(), self.at))
+        }
+    }
+
+    fn set(mut self, at: i32, v: i32) ! String {
+        let i = usize.wrap(at)
+        let takes_two = is_wide(v)
+        if at < 0 or i + (if takes_two { 1 } else { 0 }) >= self.locals.len() {
+            fail "there's no local {at}"
+        }
+        if i > 0 and is_wide(self.locals[i - 1]) {
+            self.locals[i - 1] = TOP
+        }
+        self.locals[i] = v
+        if takes_two {
+            self.locals[i + 1] = TOP
+        }
+        self.version += 1
+    }
+
+    fn method(mut self, m: Method) ! String {
+        let code = m.code else return
+        self.method_name = m.name.copy()
+        let throwable = self.id("java/lang/Throwable")
+        for h in code.handlers {
+            if let name = h.catches {
+                self.at = h.target
+                let caught = self.id(name)
+                self.check(caught, throwable)
+            }
+        }
+        let its_name = self.class.name.copy()
+        let mine = self.id(its_name)
+        let sig = try signature(m.desc)
+        self.stack = []
+        self.made = Map()
+        var first: List<i32> = []
+        if m.flags & ACC_STATIC == 0 {
+            first.push(if m.name == "<init>" { NOT_YET } else { mine })
+        }
+        for p in sig.params {
+            first.push(self.kind(p))
+        }
+        self.locals = spread(first, code.max_locals)
+        self.version += 1
+        try self.read_frames(code, first)
+        let result = if sig.result == "V" { TOP } else { self.kind(sig.result) }
+        // Which locals each handler was last held against.
+        var held: List<usize> = code.handlers.map(|_| 0usize)
+        var goes_on = true
+        for ins in try decode(code.bytes) {
+            self.at = ins.at
+            if self.frames.contains(ins.at) {
+                if goes_on {
+                    self.arrive(ins.at)
+                }
+                let f = self.frames[ins.at].copy()
+                self.locals = f.locals
+                self.stack = f.stack
+                self.version += 1
+            } else if not goes_on {
+                fail "nothing says what's there at {ins.at}"
+            }
+            for (i, h) in code.handlers.enumerate() {
+                if ins.at < h.start or ins.at >= h.end or held[i] == self.version {
+                    continue
+                }
+                held[i] = self.version
+                let caught = if let name = h.catches { self.id(name) } else { self.id("java/lang/Throwable") }
+                let kept = self.stack.copy()
+                self.stack = [caught]
+                self.arrive(h.target)
+                self.stack = kept
+            }
+            try self.run(ins, mine, result)
+            goes_on = not leaves(ins.op)
+        }
+    }
+
+    // What's there now is held against what the code at `at` says it has.
+    fn arrive(mut self, at: i32) {
+        if not self.frames.contains(at) {
+            return
+        }
+        let f = self.frames[at].copy()
+        for (i, to) in f.locals.enumerate() {
+            if i < self.locals.len() {
+                let from = self.locals[i]
+                self.check(from, to)
+            }
+        }
+        if f.stack.len() == self.stack.len() {
+            for (i, to) in f.stack.enumerate() {
+                let from = self.stack[i]
+                self.check(from, to)
+            }
+        }
+    }
+
+    // What the code says is there where it's jumped to, which each time is what changes from the last.
+    fn read_frames(mut self, code: Code, first: List<i32>) ! String {
+        self.frames = Map()
+        if code.frames.is_empty() {
+            return
+        }
+        var r = Bytes { bytes: code.frames.copy() }
+        var locals = first.copy()
+        var at = -1
+        for _ in 0..try r.u16() {
+            let tag = try r.u8()
+            var stack: List<i32> = []
+            var by = tag
+            if tag >= 64 and tag < 128 {
+                by = tag - 64
+                stack.push(try self.read_kind(mut r))
+            } else if tag == 247 {
+                by = try r.u16()
+                stack.push(try self.read_kind(mut r))
+            } else if tag >= 248 and tag <= 250 {
+                by = try r.u16()
+                for _ in 0..251 - tag {
+                    if locals.pop() == none { fail "a frame takes away more locals than there are" }
+                }
+            } else if tag >= 251 and tag < 255 {
+                by = try r.u16()
+                for _ in 0..tag - 251 {
+                    locals.push(try self.read_kind(mut r))
+                }
+            } else if tag == 255 {
+                by = try r.u16()
+                locals.clear()
+                for _ in 0..try r.u16() {
+                    locals.push(try self.read_kind(mut r))
+                }
+                for _ in 0..try r.u16() {
+                    stack.push(try self.read_kind(mut r))
+                }
+            } else if tag >= 128 {
+                fail "an unknown frame, {tag}"
+            }
+            at += by + 1
+            self.frames.insert(at, Frame { locals: spread(locals, code.max_locals), stack: stack })
+        }
+    }
+
+    fn read_kind(mut self, r: mut Bytes) -> i32 ! String {
+        let tag = try r.u8()
+        if tag == 7 {
+            let name = try self.class.class_name(usize.wrap(try r.u16()))
+            return self.id(name)
+        }
+        if tag == 8 {
+            return MADE_AT + (try r.u16())
+        }
+        if tag > 8 {
+            fail "an unknown kind in a frame, {tag}"
+        }
+        return tag
+    }
+
+    fn run(mut self, ins: Ins, mine: i32, result: i32) ! String {
+        let op = ins.op
+        match op {
+            ACONST_NULL => self.push(NULL),
+            ICONST => self.push(INT),
+            LCONST => self.push(LONG),
+            FCONST => self.push(FLOAT),
+            DCONST => self.push(DOUBLE),
+            LDC => {
+                let v = match try self.class.constant(usize.wrap(ins.a)) {
+                    Int(_) => INT,
+                    Float(_) => FLOAT,
+                    Long(_) => LONG,
+                    Double(_) => DOUBLE,
+                    Text(_) => self.id("java/lang/String"),
+                    Class(_) => self.id("java/lang/Class"),
+                    Handle(_, _) => self.id("java/lang/invoke/MethodHandle"),
+                    MethodType(_) => self.id("java/lang/invoke/MethodType"),
+                    Dynamic(_, pair) => {
+                        let desc = (try self.class.name_and_type(pair)).1.copy()
+                        self.kind(desc)
+                    },
+                    _ => fail "a constant that can't be put on the stack",
+                }
+                self.push(v)
+            },
+            ILOAD..=ALOAD => {
+                let i = usize.wrap(ins.a)
+                if i >= self.locals.len() { fail "there's no local {ins.a}" }
+                let v = self.locals[i]
+                self.push(v)
+            },
+            IALOAD..=SALOAD => {
+                try self.take(1)
+                let array = try self.pop()
+                if op == AALOAD {
+                    let v = self.inside(array)
+                    self.push(v)
+                } else {
+                    self.push([INT, LONG, FLOAT, DOUBLE, NULL, INT, INT, INT][usize(op - IALOAD)])
+                }
+            },
+            ISTORE..=ASTORE => {
+                let v = try self.pop()
+                try self.set(ins.a, v)
+            },
+            IASTORE..=SASTORE => try self.take(3),
+            POP => try self.take(1),
+            POP2 => {
+                let v = try self.pop()
+                if not is_wide(v) { try self.take(1) }
+            },
+            DUP..=SWAP => try self.shuffle(op),
+            // The same of `int`, `long`, `float` and `double`, one after another.
+            IADD..=IINC => {
+                // Two of a kind give one, a shift takes an `int` besides, and `neg` and `iinc` leave it as it is.
+                if op < INEG or (op >= ISHL and op <= LXOR) { try self.take(1) }
+            },
+            I2L..=I2S => {
+                try self.take(1)
+                self.push([LONG, FLOAT, DOUBLE, INT, FLOAT, DOUBLE, INT, LONG, DOUBLE, INT, LONG, FLOAT, INT, INT, INT][usize(op - I2L)])
+            },
+            LCMP..=DCMPG => {
+                try self.take(2)
+                self.push(INT)
+            },
+            IFEQ..=IFLE | IFNULL | IFNONNULL => {
+                try self.take(1)
+                self.arrive(ins.a)
+            },
+            IF_ICMPEQ..=IF_ACMPNE => {
+                try self.take(2)
+                self.arrive(ins.a)
+            },
+            GOTO => self.arrive(ins.a),
+            TABLESWITCH | LOOKUPSWITCH => {
+                try self.take(1)
+                self.arrive(ins.a)
+                for (_, to) in ins.cases {
+                    self.arrive(to)
+                }
+            },
+            IRETURN..=RETURN => {
+                if op != RETURN {
+                    let v = try self.pop()
+                    self.check(v, result)
+                }
+            },
+            GETSTATIC | PUTSTATIC | GETFIELD | PUTFIELD => {
+                let m = try self.class.member(usize.wrap(ins.a))
+                let its = self.kind(m.desc)
+                if op == PUTSTATIC or op == PUTFIELD {
+                    let v = try self.pop()
+                    self.check(v, its)
+                }
+                if op == GETFIELD or op == PUTFIELD {
+                    let v = try self.pop()
+                    let owner = self.id(m.owner)
+                    self.check(v, owner)
+                }
+                if op == GETSTATIC or op == GETFIELD { self.push(its) }
+            },
+            INVOKEVIRTUAL..=INVOKEDYNAMIC => try self.call(ins, mine),
+            NEW => {
+                let name = try self.class.class_name(usize.wrap(ins.a))
+                let class = self.id(name)
+                self.made.insert(ins.at, class)
+                self.push(MADE_AT + ins.at)
+            },
+            NEWARRAY => {
+                try self.take(1)
+                if ins.a < 4 or ins.a > 11 { fail "an array of an unknown kind" }
+                let class = self.id(String(["[Z", "[C", "[F", "[D", "[B", "[S", "[I", "[J"][usize.wrap(ins.a - 4)]))
+                self.push(class)
+            },
+            ANEWARRAY => {
+                try self.take(1)
+                let of = try self.class.class_name(usize.wrap(ins.a))
+                let class = self.id(if of.starts_with("[") { "[{of}" } else { "[L{of};" })
+                self.push(class)
+            },
+            ARRAYLENGTH | INSTANCEOF => {
+                try self.take(1)
+                self.push(INT)
+            },
+            ATHROW => {
+                let v = try self.pop()
+                let throwable = self.id("java/lang/Throwable")
+                self.check(v, throwable)
+            },
+            CHECKCAST => {
+                try self.take(1)
+                let name = try self.class.class_name(usize.wrap(ins.a))
+                let class = self.id(name)
+                self.push(class)
+            },
+            MONITORENTER | MONITOREXIT => try self.take(1),
+            MULTIANEWARRAY => {
+                try self.take(usize.wrap(ins.b))
+                let name = try self.class.class_name(usize.wrap(ins.a))
+                let class = self.id(name)
+                self.push(class)
+            },
+            0 => {},
+            _ => fail "Java doesn't take this instruction in such a class",
+        }
+    }
+
+    // What's in an array.
+    fn inside(mut self, array: i32) -> i32 {
+        if array < CLASSES {
+            return NULL
+        }
+        let name = self.names[usize.wrap(array - CLASSES)].copy()
+        return if name.starts_with("[") { self.kind(name[1..].copy()) } else { NULL }
+    }
+
+    // The instructions that repeat what's on top of the stack. One of 64 bits is two there for Java and one here.
+    fn shuffle(mut self, op: u8) ! String {
+        let a = try self.pop()
+        let is_first_wide = is_wide(a)
+        if op == DUP {
+            self.stack.extend([a, a])
+            return
+        }
+        let b = if op == DUP2 and is_first_wide { TOP } else { try self.pop() }
+        let is_second_wide = is_wide(b)
+        match op {
+            SWAP => self.stack.extend([a, b]),
+            DUP_X1 => self.stack.extend([a, b, a]),
+            DUP_X2 => {
+                if is_second_wide {
+                    self.stack.extend([a, b, a])
+                } else {
+                    let c = try self.pop()
+                    self.stack.extend([a, c, b, a])
+                }
+            },
+            DUP2 => if is_first_wide { self.stack.extend([a, a]) } else { self.stack.extend([b, a, b, a]) },
+            DUP2_X1 => {
+                if is_first_wide {
+                    self.stack.extend([a, b, a])
+                } else {
+                    let c = try self.pop()
+                    self.stack.extend([b, a, c, b, a])
+                }
+            },
+            _ => {
+                if is_first_wide and is_second_wide {
+                    self.stack.extend([a, b, a])
+                    return
+                }
+                let c = try self.pop()
+                if is_first_wide {
+                    self.stack.extend([a, c, b, a])
+                } else if c == LONG or c == DOUBLE {
+                    self.stack.extend([b, a, c, b, a])
+                } else {
+                    let d = try self.pop()
+                    self.stack.extend([b, a, d, c, b, a])
+                }
+            },
+        }
+    }
+
+    fn call(mut self, ins: Ins, mine: i32) ! String {
+        let at = usize.wrap(ins.a)
+        var (owner, name) = (String(), String())
+        var desc = String()
+        if ins.op == INVOKEDYNAMIC {
+            desc = try self.class.call_site_type(at)
+        } else {
+            let m = try self.class.member(at)
+            owner = m.owner.copy()
+            name = m.name.copy()
+            desc = m.desc.copy()
+        }
+        let sig = try signature(desc)
+        var i = sig.params.len()
+        while i > 0 {
+            i -= 1
+            let v = try self.pop()
+            let takes = self.kind(sig.params[i])
+            self.check(v, takes)
+        }
+        if ins.op != INVOKESTATIC and ins.op != INVOKEDYNAMIC {
+            let v = try self.pop()
+            if name == "<init>" {
+                // It's an object from here on, wherever it was put before.
+                var now = mine
+                if v != NOT_YET {
+                    let its = self.made.get(v - MADE_AT) else fail "a constructor of what isn't new"
+                    now = its
+                }
+                self.stack = self.stack.map(|s| if s == v { now } else { s })
+                self.locals = self.locals.map(|l| if l == v { now } else { l })
+                self.version += 1
+            } else {
+                // Its own class's code calls one above it, or its own, on nothing but its own objects.
+                let takes = if ins.op == INVOKESPECIAL { mine } else { self.id(owner) }
+                self.check(v, takes)
+            }
+        }
+        if sig.result != "V" {
+            let gives = self.kind(sig.result)
+            self.push(gives)
+        }
+    }
+}
+
+fn is_wide(v: i32) -> bool {
+    return v == LONG or v == DOUBLE
+}
+
+// The locals as they are when one of 64 bits takes two, and those with nothing after them.
+fn spread(of: List<i32>, most: usize) -> List<i32> {
+    var out: List<i32> = []
+    for v in of {
+        out.push(v)
+        if is_wide(v) {
+            out.push(TOP)
+        }
+    }
+    while out.len() < most {
+        out.push(TOP)
+    }
+    return out
+}
+
+struct Bytes {
+    bytes: List<u8>
+    at: usize = 0
+}
+
+impl Bytes {
+    fn u8(mut self) -> i32 ! String {
+        if self.at >= self.bytes.len() {
+            fail "the frames end early"
+        }
+        self.at += 1
+        return i32(self.bytes[self.at - 1])
+    }
+
+    fn u16(mut self) -> i32 ! String {
+        let high = try self.u8()
+        return high * 256 + (try self.u8())
+    }
+}

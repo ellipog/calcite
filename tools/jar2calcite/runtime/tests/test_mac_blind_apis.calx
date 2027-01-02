@@ -1,0 +1,431 @@
+// Runtime coverage for the five blind-sweep API gaps: CraftPlayer.addChannel/removeChannel,
+// ImageIO cache settings, LevelResource constants + MinecraftServer.getWorldPath,
+// StreamCodec.ofMember/of/unit/map/composite/dispatch, and JavaPlugin reflective logger field handles.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLASS_ARRAY, CRAFT_PLAYER, CRAFT_SERVER, FILE, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, JAVA_PLUGIN, LOGGER, OBJECT, OBJECT_ARRAY, STRING}
+import jrt.files.{mkdirs, path_text, write_path}
+import jrt.game_connections
+import jrt.handles
+import jrt.images
+import jrt.logging.{new_logger}
+import jrt.members
+import jrt.messaging
+import jrt.minecraft_openings as openings
+import jrt.minecraft_packet_codecs as codecs
+import jrt.minecraft_server
+import jrt.object.{text_of}
+import jrt.players.{player_ref}
+import jrt.plugins
+import jrt.reflection
+import jrt.vm.{MESSAGE, PLUGIN_LOGGER, Vm}
+import jrt.worlds.{world_ref}
+
+fn main() {
+    test_craft_player_channels()
+    test_imageio_cache()
+    test_level_resource()
+    test_stream_codec()
+    test_java_plugin_logger_handles()
+    println("mac_blind_apis: all passed")
+}
+
+fn t(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+fn thrown_text(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let class = vm.class_name(vm.class_of(o)!)
+    let msg = vm.peek_r(o, MESSAGE)
+    return if msg == NULL { class } else { "{class}: {vm.text(msg)!}" }
+}
+
+fn call_blind_member(vm: mut Vm, code: i32, on: Ref, refs: List<Ref>, _prims: List<i64>) -> Ref ! Thrown {
+    return match code {
+        1 => {
+            try messaging.add_channel(mut vm, on, refs[0])
+            NULL
+        },
+        2 => {
+            try messaging.remove_channel(mut vm, on, refs[0])
+            NULL
+        },
+        3 => try plugins.get_logger(vm, on),
+        4 => {
+            try plugins.set_logger(mut vm, on, refs[0])
+            NULL
+        },
+        _ => fail vm.raise(ILLEGAL_STATE_EXCEPTION, "unexpected member {code}"),
+    }
+}
+
+fn listening_text(vm: mut Vm, target: Ref) -> String {
+    let set = messaging.listening(mut vm, target)!
+    return text_of(mut vm, set)!
+}
+
+fn test_craft_player_channels() {
+    var vm = start()
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    let ann_id = vm.host.add_player("Ann", 0.0, 64.0, 0.0)
+    vm.host.channels.insert((ann_id.most, ann_id.least), [String("bungeecord:main")])
+
+    let ann = player_ref(mut vm, ann_id)
+    let server = vm.single(CRAFT_SERVER)
+    let world = world_ref(mut vm, "minecraft:overworld")
+    let conn = game_connections.connection_of(mut vm, ann)!
+
+    // Initial channel from host.
+    let initial = listening_text(mut vm, ann)
+    assert(initial == "[BungeeCord]", "initial: {initial}")
+
+    // Direct addChannel + deduplication.
+    let mine = t(mut vm, "my:channel")
+    messaging.add_channel(mut vm, ann, mine)!
+    messaging.add_channel(mut vm, ann, mine)!
+    for target in [ann, world, server] {
+        let seen = listening_text(mut vm, target)
+        assert(seen.contains("BungeeCord") and seen.contains("my:channel"), "after add on target: {seen}")
+    }
+    let conn_set = game_connections.channels(mut vm, conn)!
+    let conn_seen = text_of(mut vm, conn_set)!
+    assert(conn_seen.contains("my:channel") and conn_seen.contains("BungeeCord"), "connection channels: {conn_seen}")
+
+    // Direct removeChannel on both added and host-provided channels.
+    messaging.remove_channel(mut vm, ann, mine)!
+    messaging.remove_channel(mut vm, ann, mine)!
+    let after_rm_mine = listening_text(mut vm, ann)
+    assert(after_rm_mine == "[BungeeCord]", "after removing my:channel: {after_rm_mine}")
+
+    let bungee = t(mut vm, "BungeeCord")
+    messaging.remove_channel(mut vm, ann, bungee)!
+    let after_rm_bungee = listening_text(mut vm, ann)
+    assert(after_rm_bungee == "[]", "after removing BungeeCord: {after_rm_bungee}")
+
+    // Re-adding BungeeCord restores it cleanly.
+    messaging.add_channel(mut vm, ann, bungee)!
+    let restored = listening_text(mut vm, ann)
+    assert(restored == "[BungeeCord]", "restored BungeeCord: {restored}")
+
+    // Validation errors match StandardMessenger.
+    let no_colon = t(mut vm, "nocolon")
+    let bad_case = t(mut vm, "Bad:Case")
+    for (bad, want_class) in [
+        (NULL, ILLEGAL_ARGUMENT_EXCEPTION),
+        (no_colon, ILLEGAL_ARGUMENT_EXCEPTION),
+        (bad_case, ILLEGAL_ARGUMENT_EXCEPTION),
+    ] {
+        let err(e) = messaging.add_channel(mut vm, ann, bad) else panic("bad channel accepted")
+        let caught = vm.caught(e)
+        assert(vm.is_a(caught, want_class), "wrong exception: {vm.class_name(vm.class_at(caught))}")
+    }
+
+    // Reflection lookup and invocation via getMethod, getDeclaredMethod, and player.getClass().
+    vm.meta.add(CRAFT_PLAYER, "c\t1\t7\tt\t-1\t\t\t\nm\t1\t1\taddChannel\t(Ljava/lang/String;)V\nm\t1\t2\tremoveChannel\t(Ljava/lang/String;)V")
+    vm.call_member = call_blind_member
+    vm.pausable_member = call_blind_member
+    let cp_class = vm.class_object(CRAFT_PLAYER)
+    let ann_class_id = vm.class_of(ann)!
+    let player_class = vm.class_object(ann_class_id)
+    assert(cp_class == player_class, "player.getClass() is CraftPlayer")
+    let string_class = vm.class_object(STRING)
+    let str_params = vm.new_array_of(CLASS_ARRAY, [string_class])
+
+    let add_name = t(mut vm, "addChannel")
+    let rm_name = t(mut vm, "removeChannel")
+    let add_declared = reflection.get_declared_method(mut vm, cp_class, add_name, str_params)!
+    let add_public = reflection.get_method(mut vm, player_class, add_name, str_params)!
+    let rm_public = reflection.get_method(mut vm, cp_class, rm_name, str_params)!
+    assert(members.member_equals(vm, add_declared, add_public)!, "declared and public addChannel match")
+
+    let ref_chan = t(mut vm, "reflected:chan")
+    let args = vm.new_array_of(OBJECT_ARRAY, [ref_chan])
+    _ = members.invoke(mut vm, add_public, ann, args)!
+    let after_ref_add = listening_text(mut vm, ann)
+    assert(after_ref_add.contains("reflected:chan"), "reflected addChannel: {after_ref_add}")
+
+    _ = members.invoke(mut vm, rm_public, ann, args)!
+    let after_ref_rm = listening_text(mut vm, ann)
+    assert(not after_ref_rm.contains("reflected:chan"), "reflected removeChannel: {after_ref_rm}")
+
+    // 128-channel cap check (1 already present: bungeecord:main).
+    for i in 0..127 {
+        let ch = vm.new_text("cap:c{i}")
+        messaging.add_channel(mut vm, ann, ch)!
+    }
+    let overflow = t(mut vm, "cap:overflow")
+    let err(too_many) = messaging.add_channel(mut vm, ann, overflow) else panic("129th channel allowed")
+    let msg = thrown_text(mut vm, too_many)
+    assert(msg == "java.lang.IllegalStateException: Cannot register channel 'cap:overflow'. Too many channels registered!", msg)
+}
+
+fn test_imageio_cache() {
+    var vm = start()
+    assert(images.get_use_cache(mut vm), "useCache defaults to true")
+    assert(images.get_cache_directory(mut vm) == NULL, "cacheDirectory defaults to null")
+
+    images.set_use_cache(mut vm, false)
+    assert(not images.get_use_cache(mut vm), "useCache toggled off")
+    images.set_use_cache(mut vm, true)
+    assert(images.get_use_cache(mut vm), "useCache toggled back on")
+
+    // Valid directory works.
+    let dir = vm.new_object(FILE)
+    let dir_name = t(mut vm, "img_cache_dir")
+    vm.put_r(dir, 0, dir_name)
+    assert(mkdirs(mut vm, dir)!, "mkdirs for cache dir")
+    images.set_cache_directory(mut vm, dir)!
+    assert(images.get_cache_directory(mut vm) == dir, "cache dir saved")
+
+    // Null resets to default.
+    images.set_cache_directory(mut vm, NULL)!
+    assert(images.get_cache_directory(mut vm) == NULL, "cache dir cleared")
+
+    // Non-directory file throws IllegalArgumentException.
+    write_path(mut vm, "not_a_dir.txt", [b'a'], false)!
+    let plain_file = vm.new_object(FILE)
+    let file_name = t(mut vm, "not_a_dir.txt")
+    vm.put_r(plain_file, 0, file_name)
+    let err(e) = images.set_cache_directory(mut vm, plain_file) else panic("regular file accepted as cache dir")
+    let msg = thrown_text(mut vm, e)
+    assert(msg == "java.lang.IllegalArgumentException: Not a directory!", msg)
+
+    // Missing path also throws IllegalArgumentException.
+    let missing = vm.new_object(FILE)
+    let missing_name = t(mut vm, "missing_cache_dir")
+    vm.put_r(missing, 0, missing_name)
+    let err(e2) = images.set_cache_directory(mut vm, missing) else panic("missing path accepted as cache dir")
+    let caught = vm.caught(e2)
+    assert(vm.is_a(caught, ILLEGAL_ARGUMENT_EXCEPTION), "missing dir threw {vm.class_name(vm.class_at(caught))}")
+}
+
+fn test_level_resource() {
+    var vm = start()
+    let expected: List<str> = [
+        "players/advancements",
+        "players/stats",
+        "players",
+        "players/data",
+        "level.dat",
+        "level.dat_old",
+        "icon.png",
+        "session.lock",
+        "generated",
+        "datapacks",
+        "resourcepacks/resources.zip",
+        ".",
+        "data",
+    ]
+    for name in expected {
+        let first = openings.resource(mut vm, name)
+        let second = openings.resource(mut vm, name)
+        assert(first == second, "LevelResource singleton for {name}")
+        let id = vm.text(openings.resource_id(vm, first)!)!
+        assert(id == name, "LevelResource id: {id} != {name}")
+        let shown_ref = openings.resource_to_string(mut vm, first)!
+        let shown = vm.text(shown_ref)!
+        assert(shown == "/{name}", "LevelResource toString: {shown}")
+    }
+
+    let server = minecraft_server.the_server(mut vm)
+    let level_name = vm.host.level_name()
+
+    let root_res = openings.resource(mut vm, ".")
+    let root_ref = openings.server_world_path(mut vm, server, root_res)!
+    let root_path = path_text(vm, root_ref)!
+    assert(root_path == "./{level_name}", "getWorldPath(ROOT): {root_path}")
+
+    let datapacks_res = openings.resource(mut vm, "datapacks")
+    let dp_ref = openings.server_world_path(mut vm, server, datapacks_res)!
+    let dp_path = path_text(vm, dp_ref)!
+    assert(dp_path == "./{level_name}/datapacks", "getWorldPath(DATAPACK_DIR): {dp_path}")
+
+    let level_dat_res = openings.resource(mut vm, "level.dat")
+    let dat_ref = openings.server_world_path(mut vm, server, level_dat_res)!
+    let dat_path = path_text(vm, dat_ref)!
+    assert(dat_path == "./{level_name}/level.dat", "getWorldPath(LEVEL_DATA_FILE): {dat_path}")
+
+    let access = openings.server_storage(mut vm, server)!
+    let pdata = openings.resource(mut vm, "players/data")
+    let pdata_ref = openings.level_path(mut vm, access, pdata)!
+    let pdata_path = path_text(vm, pdata_ref)!
+    assert(pdata_path == "./{level_name}/players/data", "getLevelPath(PLAYER_DATA_DIR): {pdata_path}")
+}
+
+fn mock_stream_encode(vm: mut Vm, encoder: Ref, buffer: Ref, value: Ref) ! Thrown {
+    if vm.class_at(encoder) != OBJECT {
+        try codecs.encode_by_half(mut vm, encoder, buffer, value)
+        return
+    }
+    let buf_text = try vm.text(buffer)
+    let val_text = try vm.text(value)
+    vm.host.done.push("enc({buf_text},{val_text})")
+}
+
+fn mock_member_encode(vm: mut Vm, _encoder: Ref, value: Ref, buffer: Ref) ! Thrown {
+    let val_text = try vm.text(value)
+    let buf_text = try vm.text(buffer)
+    vm.host.done.push("menc({val_text},{buf_text})")
+}
+
+fn mock_stream_decode(vm: mut Vm, decoder: Ref, buffer: Ref) -> Ref ! Thrown {
+    if vm.class_at(decoder) != OBJECT {
+        return try codecs.decode_by_half(mut vm, decoder, buffer)
+    }
+    let buf_text = try vm.text(buffer)
+    return vm.new_text("dec({buf_text})")
+}
+
+fn mock_apply(vm: mut Vm, f: Ref, value: Ref) -> Ref ! Thrown {
+    let tag = try vm.text(f)
+    if tag == "codec_fn" {
+        let dispatched = t(mut vm, "dispatched")
+        return codecs.unit_codec(mut vm, dispatched)
+    }
+    let s = try vm.text(value)
+    return vm.new_text("{tag}({s})")
+}
+
+fn mock_apply_two(vm: mut Vm, _f: Ref, a: Ref, b: Ref) -> Ref ! Thrown {
+    let sa = try vm.text(a)
+    let sb = try vm.text(b)
+    return vm.new_text("pair({sa},{sb})")
+}
+
+fn test_stream_codec() {
+    var vm = start()
+    vm.hooks.stream_encode = mock_stream_encode
+    vm.hooks.stream_member_encode = mock_member_encode
+    vm.hooks.stream_decode = mock_stream_decode
+    vm.hooks.apply = mock_apply
+    vm.hooks.apply_two = mock_apply_two
+
+    let enc = vm.new_object(OBJECT)
+    let dec = vm.new_object(OBJECT)
+    let buf = t(mut vm, "B")
+    let val = t(mut vm, "V")
+
+    // StreamCodec.ofMember: encodes (value, buffer), decodes (buffer).
+    let member_codec = codecs.of_member(mut vm, enc, dec)
+    codecs.encode_by_half(mut vm, member_codec, buf, val)!
+    assert(vm.host.done == ["menc(V,B)"], "ofMember encode order: {vm.host.done}")
+    vm.host.done.clear()
+    let mdec = codecs.decode_by_half(mut vm, member_codec, buf)!
+    assert(vm.text(mdec)! == "dec(B)", "ofMember decode: {vm.text(mdec)!}")
+
+    // StreamCodec.of: encodes (buffer, value).
+    let plain_codec = codecs.of_halves(mut vm, enc, dec)
+    codecs.encode_by_half(mut vm, plain_codec, buf, val)!
+    assert(vm.host.done == ["enc(B,V)"], "of encode order: {vm.host.done}")
+    vm.host.done.clear()
+
+    // StreamCodec.unit: decodes constant, encodes equal, rejects different.
+    let expected = t(mut vm, "CONST")
+    let unit = codecs.unit_codec(mut vm, expected)
+    assert(codecs.decode_by_half(mut vm, unit, buf)! == expected, "unit decode")
+    let equal_val = t(mut vm, "CONST")
+    codecs.encode_by_half(mut vm, unit, buf, equal_val)!
+    let other_val = t(mut vm, "OTHER")
+    let err(bad_unit) = codecs.encode_by_half(mut vm, unit, buf, other_val) else panic("unit encoded mismatch")
+    let unit_msg = thrown_text(mut vm, bad_unit)
+    assert(unit_msg == "java.lang.IllegalStateException: Can't encode 'OTHER', expected 'CONST'", unit_msg)
+
+    // StreamCodec.map & mapStream & cast.
+    let to_fn = t(mut vm, "to")
+    let from_fn = t(mut vm, "from")
+    let mapped = codecs.map_codec(mut vm, plain_codec, to_fn, from_fn)!
+    codecs.encode_by_half(mut vm, mapped, buf, val)!
+    assert(vm.host.done == ["enc(B,from(V))"], "map encode: {vm.host.done}")
+    vm.host.done.clear()
+    let mapped_dec = codecs.decode_by_half(mut vm, mapped, buf)!
+    assert(vm.text(mapped_dec)! == "to(dec(B))", "map decode")
+
+    let wrap_fn = t(mut vm, "wrap")
+    let stream_mapped = codecs.map_stream_codec(mut vm, plain_codec, wrap_fn)!
+    codecs.encode_by_half(mut vm, stream_mapped, buf, val)!
+    assert(vm.host.done == ["enc(wrap(B),V)"], "mapStream encode: {vm.host.done}")
+    vm.host.done.clear()
+    let sm_dec = codecs.decode_by_half(mut vm, stream_mapped, buf)!
+    assert(vm.text(sm_dec)! == "dec(wrap(B))", "mapStream decode")
+    assert(codecs.cast_codec(vm, plain_codec)! == plain_codec, "cast returns this")
+
+    // StreamCodec.composite (1-arg and 2-arg).
+    let g1 = t(mut vm, "g1")
+    let g2 = t(mut vm, "g2")
+    let ctor = t(mut vm, "ctor")
+    let pair = t(mut vm, "pair")
+    let comp1 = codecs.composite_one(mut vm, plain_codec, g1, ctor)!
+    codecs.encode_by_half(mut vm, comp1, buf, val)!
+    assert(vm.host.done == ["enc(B,g1(V))"], "composite1 encode: {vm.host.done}")
+    vm.host.done.clear()
+    let c1_dec = codecs.decode_by_half(mut vm, comp1, buf)!
+    assert(vm.text(c1_dec)! == "ctor(dec(B))", "composite1 decode")
+
+    let comp2 = codecs.composite_two(mut vm, plain_codec, g1, plain_codec, g2, pair)
+    codecs.encode_by_half(mut vm, comp2, buf, val)!
+    assert(vm.host.done == ["enc(B,g1(V))", "enc(B,g2(V))"], "composite2 encode: {vm.host.done}")
+    vm.host.done.clear()
+    let c2_dec = codecs.decode_by_half(mut vm, comp2, buf)!
+    assert(vm.text(c2_dec)! == "pair(dec(B),dec(B))", "composite2 decode")
+
+    // StreamCodec.dispatch.
+    let type_fn = t(mut vm, "type")
+    let codec_fn = t(mut vm, "codec_fn")
+    let disp = codecs.dispatch_codec(mut vm, plain_codec, type_fn, codec_fn)!
+    let dispatched = t(mut vm, "dispatched")
+    codecs.encode_by_half(mut vm, disp, buf, dispatched)!
+    assert(vm.host.done == ["enc(B,type(dispatched))"], "dispatch encode: {vm.host.done}")
+    vm.host.done.clear()
+    let d_dec = codecs.decode_by_half(mut vm, disp, buf)!
+    assert(vm.text(d_dec)! == "dispatched", "dispatch decode")
+}
+
+fn test_java_plugin_logger_handles() {
+    var vm = start()
+    // Register JavaPlugin.logger private field (getter code 3 -> -4, setter code 4) as mirror.calx emits it.
+    vm.meta.add(JAVA_PLUGIN, "c\t1\t7\tt\t-1\t\t\t\nf\t2\t-4\tlogger\tLjava/util/logging/Logger;\t\t\t4")
+    vm.call_member = call_blind_member
+    vm.pausable_member = call_blind_member
+
+    let plugin = vm.new_object(JAVA_PLUGIN)
+    let first_logger = new_logger(mut vm, "FirstPlugin")
+    vm.put_r(plugin, PLUGIN_LOGGER, first_logger)
+    let replacement = new_logger(mut vm, "CustomLogger")
+    let third = new_logger(mut vm, "VarHandleLogger")
+
+    let jp_class = vm.class_object(JAVA_PLUGIN)
+    let logger_class = vm.class_object(LOGGER)
+    let field_name = t(mut vm, "logger")
+
+    // 1. Class.getDeclaredField("logger") + getDeclaredFields() + Field.get/set.
+    let declared = reflection.get_declared_fields(mut vm, jp_class)!
+    assert(vm.array_length(declared)! == 1, "JavaPlugin.getDeclaredFields() exposes logger")
+    let f = reflection.get_declared_field(mut vm, jp_class, field_name)!
+    assert(members.field_type(mut vm, f)! == logger_class, "logger field type is java.util.logging.Logger")
+    members.set_accessible(mut vm, f, true)!
+    assert(members.field_get(mut vm, f, plugin)! == first_logger, "Field.get reads PLUGIN_LOGGER")
+
+    // 2. MethodHandles.lookup().unreflectGetter / unreflectSetter.
+    let caller_lookup = handles.lookup(mut vm)
+    let getter_mh = handles.unreflect_getter(mut vm, caller_lookup, f)!
+    let setter_mh = handles.unreflect_setter(mut vm, caller_lookup, f)!
+    let got_mh = handles.call_handle(mut vm, getter_mh, false, "(Lorg/bukkit/plugin/java/JavaPlugin;)Ljava/util/logging/Logger;", [plugin])!
+    assert(got_mh == first_logger, "unreflectGetter invoke")
+    _ = handles.call_handle(mut vm, setter_mh, false, "(Lorg/bukkit/plugin/java/JavaPlugin;Ljava/util/logging/Logger;)V", [plugin, replacement])!
+    assert(plugins.get_logger(vm, plugin)! == replacement, "unreflectSetter updates JavaPlugin.getLogger()")
+
+    // 3. MethodHandles.privateLookupIn(JavaPlugin.class, lookup) -> findGetter / findSetter / findVarHandle.
+    let priv = handles.private_lookup(mut vm, jp_class, caller_lookup)!
+    let found_getter = handles.find_getter(mut vm, priv, jp_class, field_name, logger_class)!
+    let found_setter = handles.find_setter(mut vm, priv, jp_class, field_name, logger_class)!
+    let got_priv = handles.call_handle(mut vm, found_getter, false, "(Lorg/bukkit/plugin/java/JavaPlugin;)Ljava/util/logging/Logger;", [plugin])!
+    assert(got_priv == replacement, "findGetter reads updated logger")
+    _ = handles.call_handle(mut vm, found_setter, false, "(Lorg/bukkit/plugin/java/JavaPlugin;Ljava/util/logging/Logger;)V", [plugin, first_logger])!
+    assert(plugins.get_logger(vm, plugin)! == first_logger, "findSetter restores logger")
+
+    let vh = handles.find_var_handle(mut vm, "getField", priv, jp_class, field_name, logger_class)!
+    assert(handles.call_var_handle(mut vm, vh, "get", [plugin])! == first_logger, "VarHandle.get")
+    _ = handles.call_var_handle(mut vm, vh, "set", [plugin, third])!
+    assert(plugins.get_logger(vm, plugin)! == third, "VarHandle.set updates JavaPlugin.getLogger()")
+}

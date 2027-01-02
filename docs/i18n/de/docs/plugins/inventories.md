@@ -521,6 +521,7 @@ Ein Datensatz nennt die Spielversion, die ihn gespeichert hat. In einer anderen 
 | `item_crafting_remainder(item)` | Gibt den Gegenstand zurück, der für eine verbrauchte Einheit der Zutat normalerweise im Handwerksfeld zurückbleibt. Es bleibt einer zurück, mit seinen Standardkomponenten. | `not_found`, wenn nichts zurückbleibt oder der verbleibende Gegenstand nicht verfügbar ist. `bad_handle` bei einem ungültigen Eintrag, einem stillgelegten Gegenstand oder einem anderen Register. `wrong_phase` beim Laden oder solange die Gegenstandsregister noch nicht bereit sind. |
 
 Ein Wassereimer hinterlässt einen leeren Eimer. Setze bei eigenen Gegenständen `ItemType.crafting_remainder` vor der Registrierung zum Beispiel auf `some(String("minecraft:bowl"))`. Ein Rezept kann selbst bestimmen, was zurückbleibt, etwa beim Kopieren eines Buches. Die Komponente `minecraft:use_remainder` gilt beim Benutzen eines Gegenstands.
+| `item_parse(text)` | Ein Gegenstand in der Schreibweise von Befehlen, etwa `minecraft:stick[max_stack_size=5]`, als NBT-Compound: `item`, ein Stapel mit einem Stück, und `read`, wie viele UTF-16-Einheiten des Texts er belegt. Was nach dem Gegenstand kommt, wird nicht gelesen. Für einen Text, der kein Gegenstand ist, nur `error`, der Fehler auf Englisch. | `bad_argument` für einen zu langen Text. `wrong_phase`, bevor die Welt ihre Registries hat. |
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -572,7 +573,7 @@ Dein Plugin kann ein Behältermenü ohne zugehörigen Block öffnen und die Gege
 
 | Aufruf | Wirkung | Fehler |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | Öffnet das Menü nach erfolgreichem Abschluss des Aufrufs und gibt sein Inventar zurück. Fülle es noch im selben Aufruf mit `inventory_set`. Zulässige Werte für `menu` sind `minecraft:generic_9x1` bis `minecraft:generic_9x6` (9 bis 54 Slots), `minecraft:anvil` (3) und `minecraft:hopper` (5). `title` ist eine Textkomponente. | `unsupported` bei einem anderen Menütyp. `bad_handle`, wenn das Handle kein Menü bezeichnet. `denied` in einem `"container_open"`- oder `"container_close"`-Handler. `bad_layout` oder `bad_argument` bei einem ungültigen Titel. |
+| `inventory_open_virtual(player, menu, title)` | Öffnet das Menü nach erfolgreichem Abschluss des Aufrufs und gibt sein Inventar zurück. Fülle es noch im selben Aufruf mit `inventory_set`. Zulässige Werte für `menu` sind `minecraft:generic_9x1` bis `minecraft:generic_9x6` (9 bis 54 Slots), `minecraft:anvil` (3) und `minecraft:hopper` (5). `title` ist eine Textkomponente. | `unsupported` bei einem anderen Menütyp. `bad_handle`, wenn das Handle kein Menü bezeichnet. `denied` in einem `"container_open"`-, `"container_closing"`- oder `"container_close"`-Handler. `bad_layout` oder `bad_argument` bei einem ungültigen Titel. |
 | `inventory_track_virtual(inventory, key)` | Fordert im selben Aufruf `"virtual_menu"`-Ereignisse für dieses Menü an und gibt die Nummer der Ansicht zurück. Mit der frei gewählten Zahl `key` unterscheidet dein Plugin seine Menüs. | `bad_argument` bei einem negativen Schlüssel. `conflict`, wenn die Ereignisse bereits angefordert wurden. `denied` bei einem Menü eines anderen Plugins. |
 | `inventory_set_virtual_interactive(inventory, put, take)` | Legt nach der Ereignisanmeldung im selben Aufruf fest, in welche Slots Spieler Gegenstände legen und aus welchen sie etwas nehmen dürfen. `put` und `take` enthalten je ein Bit pro Slot. Das niedrigste Bit steht für Slot 0. | `conflict` ohne Ereignisanmeldung. `unsupported` bei einem Amboss. `bad_argument` bei einem gesetzten Bit hinter dem letzten Slot. `denied` bei einem fremden oder bereits geöffneten Menü. |
 | `inventory_edit_virtual(player, view)` | Liefert eine Kopie der Slots des geöffneten Menüs zur Bearbeitung mit `inventory_set`. Nach erfolgreichem Abschluss des Aufrufs werden alle Änderungen zusammen übernommen. | `stale_handle`, wenn diese Ansicht nicht mehr geöffnet ist. `denied` bei einem Menü eines anderen Plugins. `conflict`, wenn bereits eine Änderung oder das Schließen vorgemerkt ist. |
@@ -827,7 +828,83 @@ Für andere Slots gibt es `drop_slot` und `drop_equipment`. Die Slots 9 bis 35 b
 
 Ein erfolgreicher Aufruf merkt den Wurf nur vor. Schlägt der Befehl fehl, antwortet er mit einer Fehlermeldung oder ist er unbekannt, verfällt die Anfrage. Sowohl `item_drop` als auch `entity_spawn` müssen den Wurf zulassen. Bei einer Ablehnung oder einer Änderung am Quellslot wird für den Wurf nichts entnommen. Das gilt auch, wenn sich seit dem Aufruf Position, Welt, Spielmodus oder ausgewählter Slot des Spielers geändert haben oder ein Menü geöffnet oder geschlossen wurde, selbst durch denselben Befehl. Wird der Wurf abgelehnt, sieht der Spieler, dass der Befehl fehlgeschlagen ist, und keine seiner Antworten. Die übrigen Änderungen des Befehls bleiben bestehen. Eine Änderung der vorgesehenen Anzahl wirkt sich nur darauf aus, wie viele Gegenstände in der Welt erscheinen.
 
-Abonniere `player_drop_result` in der Region mit `events` und `world_write`. Mit `DropResult.read(e)` liest du `.reason`, `.slot`, `.removed`, `.emitted` und `.entity`. Wähle für `request` eine positive Zahl, um das Ergebnis zuzuordnen. Wird das Plugin neu geladen oder endet die Sitzung des Spielers, kann das Ergebnis ausbleiben. Auch bei erschöpftem Ereignisbudget kann der Server die Meldung auslassen. Ein erneuter Versuch mit derselben Zahl kann einen zweiten Wurf auslösen.
+Abonniere `player_drop_result` in der Region mit `events` und `world_write`. Mit `DropResult.read(e)` liest du `.reason`, `.slot`, `.removed`, `.emitted` und `.entity`. Der Grund ist `Dropped`, `Denied`, `Changed` oder `Other("vanished")`, wenn ein Handler von `item_drop` `spawns` auf false gesetzt hat: Der Stapel ist aus dem Inventar verschwunden, und kein Gegenstand ist erschienen. Wähle für `request` eine positive Zahl, um das Ergebnis zuzuordnen. Wird das Plugin neu geladen oder endet die Sitzung des Spielers, kann das Ergebnis ausbleiben. Auch bei erschöpftem Ereignisbudget kann der Server die Meldung auslassen. Ein erneuter Versuch mit derselben Zahl kann einen zweiten Wurf auslösen.
+
+## Menüs über alles Mögliche {#menus-over-anything}
+
+Ein Aufruf im [Server-Scope](calling-the-host.md) kann ein Menü über alles öffnen, was Slots hat: das Inventar oder die Endertruhe eines Spielers, eine Truhe in der Welt oder Slots, die sich das Plugin ausdenkt. Es ist ein gewöhnliches Menü. Klicks bewegen also Gegenstände, Spieler, die dasselbe öffnen, teilen es sich, und ein `"container_open"`-Handler kann es verhindern. `/bin` öffnet eine Truhe, in die alle etwas legen:
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+Es fordert `commands`, `world_write` und `whole_world` an. Der Inhalt ist weg, sobald der letzte Spieler es schließt. `"container_close"` enthält die Slots, für ein Plugin, das sie behält.
+
+| Aufruf | Funktion |
+| --- | --- |
+| `menu_open`, `menu_close` | Öffnet bei der Rückkehr des Aufrufs ein Menü und schließt das eines Spielers. Ein Amboss, eine Werkbank und andere Menüs, die für sich funktionieren, brauchen nichts darunter, und das eines Händlers nimmt `offers` an. |
+| `menu_leave` | Schließt ein Menü, ohne es dem Client mitzuteilen. Er zeigt es, bis das nächste geöffnet wird. Der Mauszeiger bleibt, wo er ist. |
+| `menu_info` | Das geöffnete Menü eines Spielers. |
+| `menu_set_title`, `menu_refresh` | Ändert den Titel und sendet dem Spieler den ganzen Inhalt erneut. |
+| `menu_property`, `menu_set_property` | Eine Zahl, die es zeigt, etwa die Kosten eines Ambosses. |
+| `menu_set_offers` | Was ein vom Plugin geöffnetes Händlermenü verkauft. |
+| `inventory_find`, `inventory_read` | Das Inventar von allem, was eines hat, und alle seine Slots in einem Aufruf. Ein im selben Aufruf platzierter Container lässt sich füllen. |
+| `container_revision` | Ob sich ein Container des Plugins geändert hat, seit es zuletzt nachgesehen hat. |
+| `player_select_slot` | Lässt einen Spieler einen anderen Slot der Schnellzugriffsleiste halten. |
+| `player_cooldown`, `player_set_cooldown` | Wie lange ein Spieler einen Gegenstand nicht wieder benutzen kann. |
+| `item_upgrade` | Ein von einer älteren Spielversion gespeicherter Gegenstand, wie diese ihn speichert. |
+| `item_to_packet`, `item_from_packet` | Ein Gegenstand in der Form eines Pakets an einen Client, für Plugins, die Pakete selbst schreiben oder lesen. |
+| `tag_entries` | Was in einem Tag ist, etwa alle Stämme. |
+
+Diese Ereignisse kommen, bevor in einem Menü oder mit einem Gegenstand etwas geschieht. Ein Handler kann es verhindern oder ändern:
+
+| Ereignis | Zeitpunkt |
+| --- | --- |
+| `"menu_drag"`, `"creative_slot"`, `"trade_select"` | Ein Spieler zieht über Slots, legt im Kreativmodus einen Gegenstand in einen Slot oder wählt das Angebot eines Händlers. |
+| `"menu_result"` | Ein Raster, ein Amboss, ein Schleifstein oder ein Schmiedetisch hat etwas ergeben. |
+| `"container_closing"` | Ein Menü wird gleich geschlossen, mit dem ganzen Inhalt noch darin. Nimmt ein Handler etwas heraus, behält er es. |
+| `"inventory_close"`, `"swap_hands"` | Ein Spieler schließt sein eigenes Inventar oder tauscht, was er in den Händen hält. |
+| `"item_damage"`, `"item_break"`, `"item_mend"` | Ein Gegenstand nutzt sich ab, zerbricht oder wird durch Erfahrung repariert. |
+| `"item_move"`, `"hopper_pickup"` | Ein Trichter, ein Spender oder ein Crafter bewegt einen Gegenstand, oder ein Trichter nimmt einen vom Boden auf. |
+| `"furnace_burn"`, `"furnace_start"`, `"furnace_smelt"`, `"furnace_extract"` | Ein Ofen entzündet seinen Brennstoff, beginnt mit einem Gegenstand oder ist damit fertig, oder ein Spieler nimmt das Ergebnis. |
+| `"brew_fuel"` | Ein Braustand nimmt Lohenstaub auf. |
+| `"enchant_offers"`, `"enchant_item"` | Ein Zaubertisch zeigt seine Angebote, oder ein Spieler nimmt eines an. |
+
+## Rezepte im laufenden Betrieb {#recipes-while-the-server-runs}
+
+[Registries](registries.md) fügen Rezepte beim Laden eines Plugins hinzu. Ein Aufruf im Server-Scope kann sie auch später ändern, und das Rezeptbuch jedes Spielers folgt. Die Änderungen bleiben, bis der Server stoppt oder seine Datenpakete neu lädt.
+
+| Aufruf | Funktion |
+| --- | --- |
+| `recipe_add`, `recipe_remove` | Fügt ein Rezept in der Schreibweise eines Datenpakets hinzu oder nimmt ein beliebiges weg. |
+| `recipe_reset` | Zurück zu denen der Datenpakete. |
+| `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` | Fügt eine Mischung für Braustände hinzu, nimmt eine weg oder nimmt alle weg. Eine Mischung kann das Plugin über das Ereignis `brew_mix` zu jedem Stapel fragen. |
+| `recipe_names`, `recipe_read` | Die IDs aller Rezepte und eines davon. |
+| `recipe_match` | Was ein Raster von Gegenständen ergibt. |
+| `recipe_book_read`, `recipe_book_change` | Die Rezepte, die ein Spieler kennt. |
 
 ## Ein komplettes Kit vergeben {#giving-a-whole-kit}
 

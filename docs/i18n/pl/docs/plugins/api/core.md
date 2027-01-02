@@ -203,3 +203,77 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Wynik: [`layout:PluginLimits`](types.md#pluginlimits). Limity.
+
+## console_send
+
+Wysyła wiadomość do konsoli: wiersz w dzienniku serwera bez nazwy wtyczki na początku, tak jak pisze sam serwer. Konsola obsługująca kolory pokazuje kolory wiadomości, a plik dziennika sam tekst, z częściami do tłumaczenia w słowach serwera. Jedno wywołanie tworzy jeden wpis z takimi podziałami wierszy, jakie ma wiadomość. Wlicza się do limitu wpisów wywołania tak samo jak `log`. Odpowiedź na polecenie wysyłaj przez `command_reply`, które otrzymuje także RCON.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 748 | 1.193 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `message` | `bytes` | Wiadomość jako komponent tekstowy NBT. |
+
+W razie powodzenia zwraca 0.
+
+## part_running
+
+Informuje, która część wtyczki działa od tego miejsca w wywołaniu, dla wtyczki złożonej z kilku, np. pakietu przekonwertowanych. Jeśli wywołanie się nie powiedzie lub zostanie zatrzymane z powodu czasu, paliwa lub pamięci, dziennik i raport podają nazwę działającej części oraz tej, która zajęła najwięcej czasu wywołania, jeśli to inna. Pusta nazwa to kończy, a każde wywołanie zaczyna się bez nazwy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 750 | 1.193 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `name` | `str` | Nazwa części, najwyżej 256 bajtów. Wywołanie może podać 256 części. |
+
+W razie powodzenia zwraca 0.
+
+## guards_logins
+
+Zgłasza, że wtyczka sprawdza, kto może grać, np. prosząc graczy o hasło, albo że już tego nie robi. Gdy taka wtyczka zostanie wyłączona z powodu błędów lub na własne żądanie, dziennik i operatorzy dowiadują się, że logowania nie są sprawdzane albo która inna wtyczka nadal to robi. Nowa wersja zgłasza to ponownie podczas wczytywania.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 752 | 1.193 | global, net, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `name` | `str` | Jak nazywają ją komunikaty, w przypadku wtyczki złożonej z kilku, najwyżej 256 bajtów. Pusta wartość oznacza ID wtyczki. |
+| `on` | `bool` | Czy je sprawdza. |
+
+W razie powodzenia zwraca 0.
+
+## late_mark
+
+Pozwala wtyczce samej kończyć swoje powolne wywołania, tak jak wtyczka przekonwertowana z Javy robi to błędem, który widzi tylko to wywołanie. Gdy wywołanie zużyje swój czas, serwer dodaje `step` do 32-bitowej liczby pod adresem `at` w pamięci wtyczki i powtarza to co jakiś czas, dopóki wywołanie trwa. Kod wtyczki sprawdza tę liczbę i kończy to, co robi. Wywołanie, które trwa do chwili, gdy wtyczki nie mogą już dłużej wstrzymywać ticku, nadal jest zatrzymywane na dobre. Wywoływane raz, przy ładowaniu wtyczki. Dla wtyczki WebAssembly napisanej dla Paper z uprawnieniem `hold_tick`. `unsupported` dla każdej innej.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 776 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `at` | `u64` | Adres liczby w pamięci wtyczki. |
+| `step` | `u32` | Wartość dodawana za każdym razem. |
+
+W razie powodzenia zwraca 0.

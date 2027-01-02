@@ -1,0 +1,84 @@
+module jrt.carried
+
+import jrt.bukkit_text.{quoted}
+import jrt.classes.{ENTITY_ADD_TO_WORLD_EVENT, PLAYER_JOIN_EVENT}
+import jrt.entity_host.{client}
+import jrt.events.{is_heard}
+import jrt.happenings.{Happening, Reply}
+import jrt.login_events.{entering, logging_in, pre_login}
+import jrt.plugins.{player_join}
+import jrt.text_tags.{tag_json}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// A player a hot restart carried over. The plugins have started anew with the server, as on Paper after a
+// stop and a start, where everybody comes back by logging in. This player never left, so the plugins hear
+// of all of that at once instead, before anything else of theirs: may they log in, are they let in, and
+// they joined. Without it a plugin that reads a player's data as they log in would have none of it.
+
+/// Whether they may log in, which goes before their join. Only who listens to that can turn somebody away,
+/// and only such a plugin has the function in it that kicks, and so asks its operator for that.
+//@on hot_restart_adopt org/bukkit/event/player/AsyncPlayerPreLoginEvent org/bukkit/event/player/PlayerPreLoginEvent io/papermc/paper/event/connection/PlayerConnectionValidateLoginEvent org/bukkit/event/player/PlayerLoginEvent
+pub fn let_in(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    if let at = vm.turned_away.position(|t| t == who) {
+        _ = vm.turned_away.remove(at)
+    }
+    var reply = Reply()
+    pre_login(mut vm, e, mut reply)
+    if reply.cancelled != some(true) {
+        logging_in(mut vm, e, mut reply)
+    }
+    if reply.cancelled != some(true) {
+        entering(mut vm, e, mut reply)
+    }
+    if reply.cancelled == some(true) {
+        // They're in the world already, so refusing them is a kick, of which and of their leaving the
+        // plugins hear as little as of anybody else they didn't let in.
+        vm.turned_away.push(who)
+        var why = String("\"\"")
+        for (name, value) in reply.changes {
+            if name == "reason" {
+                why = tag_json(value) ?? why
+            }
+        }
+        vm.host.kick(who, why)
+    }
+}
+
+/// They joined.
+//@on hot_restart_adopt org/bukkit/event/player/PlayerJoinEvent com/destroystokyo/paper/event/entity/EntityAddToWorldEvent
+pub fn came_in(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    // They may have logged in in this same call, and by now that's over: their file has been read.
+    vm.host.has_arrived()
+    if vm.turned_away.contains(who) or not (is_heard(mut vm, PLAYER_JOIN_EVENT) or is_heard(mut vm, ENTITY_ADD_TO_WORLD_EVENT)) {
+        return
+    }
+    // A plugin can take the message apart as ever, but nobody else saw them join, so nobody is told.
+    let name = vm.host.name_with(u64.wrap(e.long("player") ?? 0)) ?? ""
+    let message = "\{\"color\":\"yellow\",\"translate\":\"multiplayer.player.joined\",\"with\":[{quoted(name)}]\}"
+    _ = player_join(mut vm, who, some(message))
+}
+
+/// Everybody who's here comes in again, as after a hot restart that failed the plugins have started anew in
+/// the process that goes on. `bringers` is those of the functions here that the plugin has, in their order.
+/// Every converted plugin runs the server's ticks, so what they reach is in each, and this is only in one
+/// that has any of them.
+pub fn all_back(vm: mut Vm, bringers: List<fn(mut Vm, Happening)>) {
+    for who in vm.host.online_players() {
+        let raw = vm.host.player_handle(who) else continue
+        let said = client(vm.host, who) else continue
+        var fields = LinkedMap<String, Tag>()
+        fields.insert("player", Tag.Long(i64.wrap(raw)))
+        for key in ["connection", "address", "transferred"] {
+            if let value = said.get(key) {
+                fields.insert(String(key), value.copy())
+            }
+        }
+        let e = Happening { fields: fields }
+        for f in bringers {
+            f(mut vm, e)
+        }
+    }
+}

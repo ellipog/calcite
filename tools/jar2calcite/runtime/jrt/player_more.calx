@@ -1,0 +1,148 @@
+module jrt.player_more
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{tag_uuid}
+import jrt.classes.{RESOURCE_PACK_STATUS, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entities.{WORLD, info, logs_in, uuid_of}
+import jrt.entity_host.{entities_in, look, saved}
+import jrt.enums_bukkit.{nth_constant}
+import jrt.happenings.{Happening}
+import jrt.object.{box_long}
+import jrt.outside.{Uuid}
+import jrt.players.{entity_ref, player_ref}
+import jrt.sets.{fixed_set}
+import jrt.shown.{is_time_relative, time_offset}
+import jrt.traits.{state_of}
+import jrt.vm.{Vm}
+import jrt.world_state.{full_time}
+import jrt.worlds.{all_worlds, chunk_key, id_of, new_chunk, world_ref}
+import std.nbt.{Tag}
+
+// What a plugin asks of a player now and then.
+
+/// What time it is for them: the world's with what a plugin has added, or the one it has stopped at.
+//@ org/bukkit/entity/Player.getPlayerTime()J
+pub fn player_time(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let own_one = try time_offset(mut vm, this)
+    if not (try is_time_relative(mut vm, this)) {
+        return own_one
+    }
+    // That of the world they were in, for one who has left.
+    let world = if let there = try info(mut vm, this) { world_ref(mut vm, there.place.world) } else { vm.peek_r(this, WORLD) }
+    if world == NULL { return own_one }
+    return (try full_time(mut vm, world)).wrapping_add(own_one)
+}
+
+// How far their client is with a resource pack, by the last it said. Kept only for plugins that ask.
+
+/// One more than its place among the words, so that 0 is none.
+const PACK_STATUS: usize = 12
+
+//@on resource_pack_status +getResourcePackStatus +hasResourcePack
+pub fn pack_told(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    vm.put_i(player, PACK_STATUS, (e.int("action") ?? 0) + 1)
+}
+
+/// Clients don't say it any more.
+//@ org/bukkit/entity/Player.getResourcePackHash()Ljava/lang/String;
+pub fn pack_hash(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return NULL
+}
+
+// What a client has can't be asked before there's a connection to its player.
+const TOO_EARLY: str = "Too early to call this method at this stage"
+
+//@ org/bukkit/entity/Player.getResourcePackStatus()Lorg/bukkit/event/player/PlayerResourcePackStatusEvent$Status;
+pub fn pack_status(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if try logs_in(vm, this) { fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, TOO_EARLY) }
+    let at = try vm.get_i(this, PACK_STATUS)
+    return if at > 0 { nth_constant(mut vm, RESOURCE_PACK_STATUS, at - 1) } else { NULL }
+}
+
+//@ org/bukkit/entity/Player.hasResourcePack()Z
+pub fn has_pack(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    if try logs_in(vm, this) { fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, TOO_EARLY) }
+    return (try vm.get_i(this, PACK_STATUS)) == 1
+}
+
+// What of theirs is in the air.
+
+fn thrown_by(vm: mut Vm, who: Uuid, kind: str) -> List<Uuid> ! Thrown {
+    var out: List<Uuid> = []
+    for world in all_worlds(mut vm) {
+        let id = try id_of(vm, world)
+        for one in entities_in(mut vm.host, id, none) {
+            if one.info.kind != kind {
+                continue
+            }
+            if tag_uuid(saved(vm.host, one.id, "Owner") ?? Tag.End) == some(who) {
+                out.push(one.id)
+            }
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/entity/Player.getEnderPearls()Ljava/util/Collection;
+pub fn ender_pearls(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    var refs: List<Ref> = []
+    for one in try thrown_by(mut vm, who, "minecraft:ender_pearl") {
+        refs.push(entity_ref(mut vm, one))
+    }
+    return vm.new_list(refs)
+}
+
+//@ org/bukkit/entity/HumanEntity.getFishHook()Lorg/bukkit/entity/FishHook;
+pub fn fish_hook(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    // It's in the world they're in.
+    let there = (try info(mut vm, this)) else return NULL
+    for one in entities_in(mut vm.host, there.place.world, none) {
+        if one.info.kind != "minecraft:fishing_bobber" { continue }
+        // It saves nobody.
+        let state = look(vm.host, one.id, "get_state", [("of", Tag.List([Tag.String(String("angler"))]))]) else continue
+        if tag_uuid(state.get("angler") ?? Tag.End) == some(who) {
+            return entity_ref(mut vm, one.id)
+        }
+    }
+    return NULL
+}
+
+// The chunks their client has. The server's numbers for them are Bukkit's keys.
+
+fn sent(vm: mut Vm, this: Ref) -> List<i64> ! Thrown {
+    let LongArray(all) = (try state_of(mut vm, this, "sent_chunks")) ?? Tag.End else return []
+    return all.copy()
+}
+
+//@ org/bukkit/entity/Player.getSentChunkKeys()Ljava/util/Set;
+pub fn sent_keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    for key in try sent(mut vm, this) { out.push(box_long(mut vm, key)) }
+    return try fixed_set(mut vm, out, true)
+}
+
+//@ org/bukkit/entity/Player.getSentChunks()Ljava/util/Set;
+pub fn sent_chunks(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<Ref> = []
+    if let there = try info(mut vm, this) {
+        let world = world_ref(mut vm, there.place.world)
+        for key in try sent(mut vm, this) { out.push(new_chunk(mut vm, world, i32.wrap(key), i32.wrap(key >> 32))) }
+    }
+    return try fixed_set(mut vm, out, true)
+}
+
+//@ org/bukkit/entity/Player.isChunkSent(J)Z
+pub fn is_sent(vm: mut Vm, this: Ref, key: i64) -> bool ! Thrown {
+    return (try sent(mut vm, this)).contains(key)
+}
+
+//@ org/bukkit/entity/Player.isChunkSent(Lorg/bukkit/Chunk;)Z
+pub fn is_chunk_sent(vm: mut Vm, this: Ref, chunk: Ref) -> bool ! Thrown {
+    let key = try chunk_key(vm, chunk)
+    return try is_sent(mut vm, this, key)
+}

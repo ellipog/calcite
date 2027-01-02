@@ -1,28 +1,37 @@
 /// A plugin granted `hold_tick` (CAL-2839), natively and on Wasmtime: a call many times slower than
 /// the tick budget finishes and does what it asked, and the log says how long the server waited; one
 /// that never ends is still stopped, in time for the hang restart; what it holds up between two ticks
-/// counts in the next; and a plugin beside it keeps the budget it had. In strict mode it takes a grant
+/// counts in the next; and a plugin beside it keeps the budget it had. In WebAssembly it counts no fuel,
+/// unless a log is to replay its calls (D2992). In strict mode it takes a grant
 /// or trust, and the operator is told what it means to leave it out. It may have 512 MiB of memory where
 /// another has 256, and each is told what it has.
+///
+/// One made for Paper has half of `crash-hang-seconds` for a call, and all of them end before the hang restart comes, however much of the
+/// tick was gone by then. The log says who the server waits for meanwhile. With several plugins in it, it has more memory.
 module test.plugin_hold_tick
 
 import plugin.abi_v1.{CAP_HOLD_TICK}
-import plugin.capabilities.{Budgets, DEFAULT_HEAP_MB, HOLD_HEAP_MB, Policy, WASM_STACK, capability_bit}
+import plugin.capabilities.{Budgets, DEFAULT_HEAP_MB, HOLD_HEAP_MB, MORE_HEAP_MB, MOST_HOLD_HEAP_MB, Policy, WASM_STACK, capability_bit}
 import plugin.data_folder.{TICK_WAIT_NS}
-import plugin.isolation.{Budget, FRAME_BACKSTOP_NS, Guard, HOLD_START_NS, HOLD_TICK_MS, backstop_ns, hang_limit, hold_start_ns, hold_tick_ms, tick_wait_ns}
+import plugin.isolation.{Budget, FRAME_BACKSTOP_NS, Guard, HOLD_ALL_NS, HOLD_START_NS, HOLD_TICK_MS, PAPER_CALL_MS, PAPER_END_NS, SLOW_CALL_NS, backstop_ns, hang_limit, hold_all_ns, hold_start_ns, hold_tick_ms, paper_call_ms, paper_end_ns, tick_wait_ns}
+import plugin.load_watch.{LoadWatch}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{entries, why}
+import plugin.service_host.{LiveInputs}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
 import protocol.play.{ClientboundSystemChat}
 import protocol.state.{State}
 import protocol.wire.{Reader}
+import server.dashboard.{ToConsole}
 import server.i18n.{Locale}
+import server.log.{Log}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, read_text, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
+import std.thread.{sleep}
 import std.time.{Instant}
 import test.support.hostile.{Rig, load_vanilla_data, open_server, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes, run_child}
@@ -193,12 +202,21 @@ const HOLD_MS: i32 = 1500
 // How long it may have held the tick up and still start another call: under what a line in the log takes.
 const HOLD_START: u64 = 40000000
 
-fn started(dir: String, runtime: String) -> Rig {
-    var vanilla = load_vanilla_data()
-    vanilla.world.settings.command_spam_threshold_seconds = 0
+fn settings_in(dir: String, runtime: String) -> Settings {
     var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("slow"), String("plain"), String("wrap"), String("layer")], hold_ms: HOLD_MS, hold_start_ns: HOLD_START }
     settings.wasm = if runtime == "wasm" { some(WasmConfig { allow_download: true }) } else { none }
-    var host = PluginHost.start(settings, [])
+    return settings
+}
+
+fn started(dir: String, runtime: String) -> Rig {
+    let host = PluginHost.start(settings_in(dir, runtime), [])
+    return serving(dir, runtime, host)
+}
+
+fn serving(dir: String, runtime: String, loaded: own PluginHost) -> Rig {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.command_spam_threshold_seconds = 0
+    var host = loaded
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
@@ -266,6 +284,46 @@ fn memory(dir: String) {
     println("a wasm plugin has 256 MiB, and one that may be slow 512")
 }
 
+// The fuel the last call of the plugin `id` burned.
+fn burned_by(rig: Rig, id: str) -> u64 {
+    let driver = rig.server.driver.value else panic("no plugins")
+    return driver.host.wasm_fuel(driver.host.find(id)!)
+}
+
+// Counting fuel takes much of a plugin's time, so one that may be slow counts none, and its time alone stops
+// it. Where a log is to replay its calls it does, as a call the clock stopped has to stop at the same
+// instruction again, and there a loop as tight as this one can burn all its fuel first on a fast machine. A
+// module compiled before that was known, as for a hot restart, is compiled again if it doesn't fit (D2992).
+fn fuel(dir: String) {
+    for records in [false, true] {
+        var settings = settings_in(dir, "wasm")
+        let (warm, prepared) = PluginHost.prewarm(settings)
+        assert(prepared.len() == 4, "all four are compiled ahead")
+        settings.terrain_inputs = records
+        var tape = LiveInputs()
+        var rig = serving(dir, "wasm", PluginHost.after_prewarm(settings, mut tape, warm))
+        rig.tick_n(2)
+        _ = heard(mut rig)
+        for (id, counts) in [("slow", records), ("plain", true)] {
+            let said = typed(mut rig, "{id}:quick")
+            assert(said.contains("quick at true"), "{id}: {said}")
+            let burned = burned_by(rig, id)
+            assert((burned > 0) == counts, "{id} burned {burned} with a log kept {records}")
+            rig.tick()
+        }
+        _ = typed(mut rig, "slow:forever")
+        let endless = heard(mut rig)
+        let burned = records and endless.faults.len() == 1 and endless.faults[0].contains("ran out of fuel, the instructions its {HOLD_MS} ms budget allows")
+        assert(burned or (endless.faults.len() == 1 and (endless.faults[0].starts_with("slow ran past its {HOLD_MS} ms budget") or endless.faults[0].contains(" ms on the wall clock / "))), "with a log kept {records}: {endless.faults}")
+        let before = rig.game_time()
+        rig.tick_n(5)
+        assert(rig.game_time() > before, "the server goes on")
+        stopped(mut rig)
+        if let d = mut rig.server.driver.value { d.host.shutdown() }
+    }
+    println("a wasm plugin that may be slow counts fuel only for a log")
+}
+
 // What the server answers `line` from RCON, which it runs at once.
 fn typed(rig: mut Rig, line: String) -> String {
     rig.server.rcon(line)
@@ -322,8 +380,12 @@ fn exercise(dir: String, runtime: String) {
     let between = typed(mut rig, "slow:spin {millions / 2}")
     assert(between.contains("spun true at true"), between)
     rig.tick()
+    if let d = mut rig.server.driver.value { d.host.settings.hold_all_ns = 1000000 }
     let early = typed(mut rig, "slow:quick")
-    assert(not early.contains("quick at"), "a second call before the hang guard heard: {early}")
+    assert(not early.contains("quick at"), "a second call before the hang guard heard, past what plugins may take in all: {early}")
+    if let d = mut rig.server.driver.value { d.host.settings.hold_all_ns = HOLD_ALL_NS }
+    let second = typed(mut rig, "slow:quick")
+    assert(second.contains("quick at true"), "it has its call all the same before that: {second}")
     rig.server.sweep(rig.now)
     rig.tick()
     let next = typed(mut rig, "slow:quick")
@@ -341,8 +403,10 @@ fn exercise(dir: String, runtime: String) {
     rig.server.sweep(rig.now)
     let voted = typed(mut rig, "slow:ask_two Ann layer.spin.{spin_m} layer.quick")
     assert(voted.contains("allowed true false"), "second vote must stop once hold_start_ns is reached: {voted}, {heard(mut rig).faults}")
+    if let d = mut rig.server.driver.value { d.host.settings.hold_all_ns = HOLD_START }
     let blocked_by_vote = typed(mut rig, "slow:quick")
     assert(not blocked_by_vote.contains("quick at"), "hold_tick command must wait after slow vote: {blocked_by_vote}")
+    if let d = mut rig.server.driver.value { d.host.settings.hold_all_ns = HOLD_ALL_NS }
     rig.tick()
     let vote_heard = heard(mut rig)
     assert(vote_heard.faults.is_empty(), "slow vote faulted: {vote_heard.faults}")
@@ -361,8 +425,10 @@ fn exercise(dir: String, runtime: String) {
     _ = typed(mut rig, "execute at Ann run summon minecraft:pig ~ {pig_y} ~ \{NoGravity:1b\}")
     rig.server.sweep(rig.now)
     rig.tick()
+    if let d = mut rig.server.driver.value { d.host.settings.hold_all_ns = HOLD_START }
     let blocked_by_layer = typed(mut rig, "slow:quick")
     assert(not blocked_by_layer.contains("quick at"), "hold_tick command must wait after slow mob AI layer: {blocked_by_layer}")
+    if let d = mut rig.server.driver.value { d.host.settings.hold_all_ns = HOLD_ALL_NS }
     _ = typed(mut rig, "kill @e[type=minecraft:pig]")
     rig.server.sweep(rig.now)
     rig.tick()
@@ -387,6 +453,61 @@ fn exercise(dir: String, runtime: String) {
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
     println("{runtime} waits for a slow plugin, and stops an endless one")
+}
+
+// The same plugin made for Paper, with short limits: an endless call is stopped by its own time, or by the end of what plugins have of the
+// tick where that comes first, and the log names it before.
+fn paper(dir: String) {
+    let manifest = join(dir.copy(), "plugins/slow.toml")
+    let text = (read_text(manifest.copy())!)!
+    write_text(manifest, "{text}follows = \"paper\"\n")!
+    for (own_ms, end_ms) in [(900, 60000u64), (30000, 1200)] {
+        var log = Log.console()
+        var lines = Receiver<ToConsole>()
+        log.console_to(lines.sender())
+        var settings = settings_in(dir, "wasm")
+        settings.hold_ms = 500
+        settings.paper_ms = own_ms
+        settings.paper_end_ns = end_ms * 1000000
+        settings.slow_call_ns = 300000000
+        settings.load_watch = some(Shared(LoadWatch.start(log.share(), Locale.En)))
+        var rig = serving(dir, "wasm", PluginHost.start(settings, []))
+        rig.tick_n(2)
+        _ = heard(mut rig)
+        while let _ = lines.next() {}
+        // Past the time that one made for Calcite has, without a fault.
+        var millions: i64 = 60
+        var took = 0.0
+        while took < 0.55 {
+            rig.tick()
+            let since = unsafe { Instant.now() }
+            let said = typed(mut rig, "slow:spin {millions}")
+            took = unsafe { Instant.now() }.secs_since(since)
+            if took > 0.8 and not said.contains("spun") { break }
+            assert(said.contains("spun true at true"), "after {took} s: {said}, {heard(mut rig).faults}")
+            millions = if took < 0.1 { millions * 3 } else { millions * 5 / 4 }
+        }
+        rig.tick()
+        _ = heard(mut rig)
+        while let _ = lines.next() {}
+        let start = unsafe { Instant.now() }
+        _ = typed(mut rig, "slow:forever")
+        let ended = unsafe { Instant.now() }.secs_since(start)
+        let endless = heard(mut rig).faults
+        let is_own = own_ms == 900
+        let words = if is_own { "its 900 ms budget" } else { " ms, which is all that plugins had left of the tick" }
+        assert(endless.len() == 1 and (endless[0].contains(words) or (is_own and endless[0].contains(" ms on the wall clock / 1350 ms"))), "{own_ms} ms, or the tick's {end_ms}: {endless}")
+        assert(ended >= (if is_own { 0.85 } else { 1.1 }) and ended < 15.0, "it was stopped after {ended} s")
+        unsafe { sleep(100000000) }
+        var said = List<String>()
+        while let line = lines.next() {
+            if let ToConsole.Line(shown) = line { if shown.contains("waiting for") { said.push(shown.copy()) } }
+        }
+        assert(said.len() == 1 and said[0].contains("The server is waiting for plugin slow: its command has taken "), "once: {said}")
+        stopped(mut rig)
+        if let d = mut rig.server.driver.value { d.host.shutdown() }
+    }
+    println("wasm waits longer for a plugin made for Paper, says so, and ends it before the hang restart")
 }
 
 // What the operator's settings and strict mode make of it.
@@ -414,12 +535,42 @@ fn policy() {
     let told = entries(Notice.MayStop("other", 10), Locale.En, 60)
     assert(told[0].message.contains("other may stop working") and told[0].message.contains("over 10 ms") and told[0].message.contains("grant hold_tick"), told[0].message)
 
+    // One made for Paper: a longer call, unless the operator said how long, and memory for each plugin in it. What it may wait for stays.
+    let made = usual.budgets_with("homes", bit, 5000, 1, PAPER_CALL_MS)
+    assert(made.tick_ms == PAPER_CALL_MS and made.hold_wait_ms == 5000 and made.live_ms == 5000 and made.heap_mb == HOLD_HEAP_MB and b.hold_wait_ms == 5000)
+    assert(usual.budgets_with("named", bit, 5000, 1, PAPER_CALL_MS).tick_ms == 40 and usual.budgets_with("homes", 0, 5000, 1, PAPER_CALL_MS).tick_ms == 10)
+    for (plugins, mb) in [(0usize, HOLD_HEAP_MB), (2, HOLD_HEAP_MB + MORE_HEAP_MB), (4, 1280), (7, MOST_HOLD_HEAP_MB), (90, MOST_HOLD_HEAP_MB)] {
+        assert(usual.budgets_with("homes", bit, 5000, plugins, PAPER_CALL_MS).heap_mb == mb, "{plugins} plugins in one")
+        assert(usual.budgets_with("homes", bit, 5000, plugins).heap_mb == HOLD_HEAP_MB, "one that wasn't made for Paper")
+    }
+    assert(sized.budgets_with("homes", bit, 5000, 4, PAPER_CALL_MS).heap_mb == 256, "its own heap-mb counts")
+    assert(Policy.parse("[plugins.homes]\nheap-mb = 2048", [], Budgets {})!.budgets_with("homes", bit, 5000).heap_mb == 2048)
+    assert(paper_call_ms(25) == PAPER_CALL_MS and paper_end_ns(25) == PAPER_END_NS and paper_call_ms(60) == 30000 and paper_call_ms(0) == 60000 and paper_end_ns(0) == 0)
+    for seconds in 3..=120 {
+        // The last call to start still has as long on the real clock as one of a plugin that wasn't made for Paper, and a call that has all of
+        // its time ends before the hang restart.
+        assert(paper_end_ns(seconds) >= hold_all_ns(seconds) + u64.wrap(hold_tick_ms(seconds)) * 1500000, "crash-hang-seconds = {seconds}")
+        assert(paper_end_ns(seconds) * 100 <= u64.wrap(seconds) * 1000000000 * 95 and u64.wrap(paper_call_ms(seconds)) * 1000000 < paper_end_ns(seconds))
+    }
+    var papers = Guard.new("papers", made, 5, 60, native: false)!
+    assert(not papers.ends_with_tick(Budget.Tick) and papers.slow_call_ns == SLOW_CALL_NS)
+    for (left, ns) in [(PAPER_END_NS, 18750000000u64), (8500000000, 8500000000)] {
+        papers.tick_left_ns = left
+        let from = unsafe { cx_clock_ns() }
+        let end = papers.real_end_ns(Budget.Client)
+        assert(papers.ends_with_tick(Budget.Tick) and not papers.ends_with_tick(Budget.Load) and end >= from + ns and end < from + ns + 1000000000, "{left}: {end - from}")
+    }
+
     // Below the hang restart, whatever it's set to: the time, half as long again on a busy machine,
     // and what the files of the data folder may take.
     assert(hold_tick_ms(25) == HOLD_TICK_MS and hold_tick_ms(0) == HOLD_TICK_MS and hold_tick_ms(600) == HOLD_TICK_MS and hold_tick_ms(3) == 600)
     assert(hold_start_ns(25) == HOLD_START_NS and hold_start_ns(0) == HOLD_START_NS and tick_wait_ns(25) == TICK_WAIT_NS and tick_wait_ns(0) == TICK_WAIT_NS)
+    assert(hold_all_ns(25) == HOLD_ALL_NS and hold_all_ns(0) == HOLD_ALL_NS and hold_all_ns(600) == HOLD_ALL_NS and hold_all_ns(5) == 3000000000)
     for seconds in 1..=120 {
-        let longest = u64.wrap(hold_tick_ms(seconds)) * 1500000 + hold_start_ns(seconds) + tick_wait_ns(seconds)
+        // The last call starts before the end of what they have in all, and may wait for what's left of that and
+        // the second that isn't taken off it.
+        assert(tick_wait_ns(seconds) <= hold_all_ns(seconds))
+        let longest = u64.wrap(hold_tick_ms(seconds)) * 1500000 + hold_start_ns(seconds) + hold_all_ns(seconds)
         assert(longest * 100 <= u64.wrap(seconds) * 1000000000 * 95, "crash-hang-seconds = {seconds}: plugins may hold the server up for {longest} ns")
     }
     // `max-tick-time` ends the server as well, where that's less, and is in milliseconds.
@@ -467,11 +618,31 @@ fn policy() {
     g.new_tick(1)
     other.new_tick(1)
     assert(g.call_cutoff_ns(Budget.Tick) == 0 and g.call_ms(Budget.Tick) == 5000 and other.call_ms(Budget.Tick) == 0)
-    // Once such plugins have held the tick for long enough, its next call waits for the next one.
+    // Once such plugins have held the tick for a while, its calls for what comes again wait for the next one,
+    // and the others each have all their time, whatever it spent before (D3013).
+    let all_of_them = [Budget.Tick, Budget.Client, Budget.Outbound, Budget.Packet]
     g.waits = true
-    assert(g.call_ms(Budget.Tick) == 0 and g.call_ms(Budget.Client) == 0 and g.call_ms(Budget.Load) == i64(HOLD_TICK_MS))
+    g.again = true
+    for budget in all_of_them { assert(g.call_ms(budget) == 0) }
+    assert(g.call_ms(Budget.Load) == i64(HOLD_TICK_MS))
+    g.again = false
+    for budget in all_of_them {
+        assert(g.settle("held", budget, true, 5000, some(0), none, 3000000000).fault == none)
+        assert(g.call_ms(budget) == 5000 and g.left_ns(budget) == 5000000000, "each call has its own")
+    }
+    // Past what they have in all, none starts.
+    g.over = true
+    for budget in all_of_them { assert(g.call_ms(budget) == 0) }
     g.new_tick(0)
     assert(g.call_ms(Budget.Tick) == 5000)
+    // One whose operator gave it less by name shares that among its calls, as every plugin without `hold_tick` does.
+    for budgets in [named, Budgets {}] {
+        var shares = Guard.new("shares", budgets, 5, 60, native: false)!
+        let ms = i64(budgets.tick_ms)
+        assert(shares.call_ms(Budget.Tick) == ms)
+        assert(shares.settle("shares", Budget.Tick, true, ms, some(0), none, u64.wrap(ms) * 1000000 - 2000000).fault == none)
+        assert(shares.call_ms(Budget.Tick) <= 2, "{ms} ms for all its calls together")
+    }
 }
 
 pub fn main() {
@@ -504,6 +675,8 @@ pub fn main() {
         } else {
             exercise(dir.copy(), String(runtime))
             memory(dir.copy())
+            fuel(dir.copy())
+            paper(dir.copy())
             remove_dir_all(dir)!
         }
     }

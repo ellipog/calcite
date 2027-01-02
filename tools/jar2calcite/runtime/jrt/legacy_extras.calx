@@ -1,0 +1,294 @@
+module jrt.legacy_extras
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.builder.{append}
+import jrt.chat.{COLOR_NAMES, Click, MARKS}
+import jrt.classes.{ILLEGAL_STATE_EXCEPTION, LEGACY_COMPONENT_SERIALIZER_IMPL, LEGACY_FORMAT, LEGACY_LINK_MAKER, NULL_POINTER_EXCEPTION, PLAIN_TEXT_COMPONENT_SERIALIZER_IMPL, PLAIN_TEXT_COMPONENT_SERIALIZER_IMPL_BUILDER_IMPL, STRING, TEXT_COLOR, TEXT_DECORATION, TEXT_FLATTENED}
+import jrt.component.{like, named_text_color, new_component, node_of, rgb_of, style_of, text_decoration}
+import jrt.component_replace.{replace_text, replacement_build, replacement_builder, replacement_by, replacement_pattern}
+import jrt.game.{elements, listed, set_listed}
+import jrt.legacy.{FLATTENER, LETTERS, LINKS, legacy_of, plain_serialize}
+import jrt.legacy_codes.{Written, code_at, mark_for}
+import jrt.net.{parse_uri}
+import jrt.object.{hash_of, text_of}
+import jrt.regex.{compile}
+import jrt.vm.{Vm}
+
+// What few plugins ask of Adventure's serializers for text with codes and for plain text: links found in
+// the text, a flattener and letters of the plugin's own. It follows adventure-text-serializer-legacy and
+// adventure-text-serializer-plain 5.2.0 (MIT, see licences/kyori.txt).
+
+const URLS: str = "(?:(https?)://)?([-\\w_.]+\\.\\w\{2,\})(/([A-Za-z0-9\\-._~!$&'()*+,;=:@/]|%[0-9A-Fa-f]\{2\})*)?"
+
+// Links.
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.extractUrls()Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
+pub fn extract_urls(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try extract_urls_as(mut vm, this, NULL)
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.extractUrls(Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
+pub fn extract_urls_as(vm: mut Vm, this: Ref, style: Ref) -> Ref ! Thrown {
+    let text = vm.new_text(URLS)
+    let pattern = try compile(mut vm, text)
+    return try extract_like(mut vm, this, pattern, style)
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.extractUrls(Ljava/util/regex/Pattern;)Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
+pub fn extract_pattern(vm: mut Vm, this: Ref, pattern: Ref) -> Ref ! Thrown {
+    return try extract_like(mut vm, this, pattern, NULL)
+}
+
+/// Has each match in what's read open what it says, in `style` if that isn't null.
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.extractUrls(Ljava/util/regex/Pattern;Lnet/kyori/adventure/text/format/Style;)Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
+pub fn extract_like(vm: mut Vm, this: Ref, pattern: Ref, style: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if pattern == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "pattern")
+    }
+    let maker = vm.new_object(LEGACY_LINK_MAKER)
+    vm.put_r(maker, 0, style)
+    let builder = replacement_builder(mut vm)
+    _ = try replacement_pattern(mut vm, builder, pattern)
+    _ = try replacement_by(mut vm, builder, maker)
+    let config = try replacement_build(mut vm, builder)
+    vm.put_r(this, LINKS, config)
+    vm.find_links = some(replace_text)
+    return this
+}
+
+// Whether a text starts with a scheme, `[a-z][a-z0-9+\-.]*:`.
+fn has_scheme(url: String) -> bool {
+    let colon = url.find(":") else return false
+    let scheme = url.to_bytes()[..colon].copy()
+    if scheme.is_empty() or not is_small(scheme[0]) {
+        return false
+    }
+    return scheme.all(|b| is_small(b) or (b >= b'0' and b <= b'9') or b == b'+' or b == b'-' or b == b'.')
+}
+
+fn is_small(b: u8) -> bool {
+    return b >= b'a' and b <= b'z'
+}
+
+//@ calcite/LegacyLinkMaker.apply(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn link_of(vm: mut Vm, this: Ref, found: Ref) -> Ref ! Thrown {
+    let component = try like(mut vm, found)
+    var n = try node_of(vm, component)
+    let shown = n.plain()
+    let url = if has_scheme(shown) { shown } else { "http://{shown}" }
+    if let err(_) = parse_uri(url) {
+        return component
+    }
+    let style = try vm.get_r(this, 0)
+    if style != NULL {
+        n.style = try style_of(vm, style)
+    }
+    n.style.click = some(Click { action: "open_url", value: url })
+    return new_component(mut vm, n)
+}
+
+// A flattener.
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.flattener(Lnet/kyori/adventure/text/flattener/ComponentFlattener;)Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
+pub fn set_flattener(vm: mut Vm, this: Ref, flattener: Ref) -> Ref ! Thrown {
+    try flatten_with(mut vm, this, FLATTENER, flattener)
+    return this
+}
+
+//@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer$Builder.flattener(Lnet/kyori/adventure/text/flattener/ComponentFlattener;)Lnet/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer$Builder;
+pub fn set_plain_flattener(vm: mut Vm, this: Ref, flattener: Ref) -> Ref ! Thrown {
+    try flatten_with(mut vm, this, 0, flattener)
+    return this
+}
+
+fn flatten_with(vm: mut Vm, this: Ref, at: usize, flattener: Ref) ! Thrown {
+    if flattener == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "flattener")
+    }
+    try vm.set_r(this, at, flattener)
+    vm.write_flattened = some(write_flattened)
+}
+
+/// A component's text as a serializer writes it with the plugin's own flattener.
+fn write_flattened(vm: mut Vm, serializer: Ref, flattener: Ref, component: Ref) -> Ref ! Thrown {
+    // What the flattener tells: a style, a text, and null for a style that ends.
+    let heard = vm.new_object(TEXT_FLATTENED)
+    let events = vm.new_list([])
+    vm.put_r(heard, 0, events)
+    try (vm.hooks.flatten)(mut vm, flattener, component, heard)
+    let is_legacy = vm.is_a(serializer, LEGACY_COMPONENT_SERIALIZER_IMPL)
+    var out = String()
+    if not is_legacy {
+        for one in listed(vm, events) {
+            if one != NULL and vm.is_a(one, STRING) {
+                out.push_str(try vm.text(one))
+            }
+        }
+        return vm.new_text(out)
+    }
+    let legacy = try legacy_of(vm, serializer)
+    var w = Written()
+    for one in listed(vm, events) {
+        if one == NULL {
+            if not w.pop() {
+                fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Tried to pop beyond what was pushed!")
+            }
+        } else if vm.is_a(one, STRING) {
+            if not legacy.write_text(mut w, try vm.text(one)) {
+                fail vm.raise(ILLEGAL_STATE_EXCEPTION, "No style has been pushed!")
+            }
+        } else {
+            w.push(try style_of(vm, one))
+        }
+    }
+    return vm.new_text(w.out.copy())
+}
+
+fn hear(vm: mut Vm, this: Ref, what: Ref) ! Thrown {
+    let events = try vm.get_r(this, 0)
+    var all = listed(vm, events)
+    all.push(what)
+    set_listed(mut vm, events, all)
+}
+
+//@ calcite/TextFlattened.pushStyle(Lnet/kyori/adventure/text/format/Style;)V
+pub fn push_style(vm: mut Vm, this: Ref, style: Ref) ! Thrown {
+    try vm.not_null(style)
+    try hear(mut vm, this, style)
+}
+
+//@ calcite/TextFlattened.component(Ljava/lang/String;)V
+pub fn hear_text(vm: mut Vm, this: Ref, text: Ref) ! Thrown {
+    try vm.not_null(text)
+    try hear(mut vm, this, text)
+}
+
+//@ calcite/TextFlattened.popStyle(Lnet/kyori/adventure/text/format/Style;)V
+pub fn pop_style(vm: mut Vm, this: Ref, _style: Ref) ! Thrown {
+    try hear(mut vm, this, NULL)
+}
+
+// Letters of the plugin's own.
+
+/// Each pair of the list is kept as the letter's number, what it is and its value.
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder.formats(Ljava/util/List;)Lnet/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer$Builder;
+pub fn set_formats(vm: mut Vm, this: Ref, formats: Ref) -> Ref ! Thrown {
+    try vm.not_null(formats)
+    var out: List<String> = []
+    for pair in try elements(mut vm, formats) {
+        try vm.not_null(pair)
+        let letter = try (vm.hooks.format_letter)(mut vm, pair)
+        let format = try (vm.hooks.format_of)(mut vm, pair)
+        let said = if format == NULL { String("r 0") } else if vm.is_a(format, TEXT_DECORATION) { "m {try vm.get_i(format, 0)}" } else if vm.is_a(format, TEXT_COLOR) { "c {try rgb_of(mut vm, format)}" } else { String("r 0") }
+        out.push("{letter} {said}")
+        if (try (vm.hooks.format_any_case)(mut vm, pair)) != 0 {
+            let other = other_case(letter)
+            if other != letter {
+                out.push("{other} {said}")
+            }
+        }
+    }
+    let kept = vm.new_text(out.join(","))
+    try vm.set_r(this, LETTERS, kept)
+    return this
+}
+
+// A letter in the other case, or the same one if it has none.
+fn other_case(letter: i32) -> i32 {
+    let r = rune.try_from(letter) else return letter
+    let text = "{r}"
+    let other = if text.to_lower_root() != text { text.to_lower_root() } else { text.to_upper_root() }
+    var each: List<rune> = []
+    for c in other.runes() {
+        each.push(c)
+    }
+    return if each.len() == 1 { i32.wrap(u32(each[0])) } else { letter }
+}
+
+/// What a letter of Minecraft's says, or null for one that says nothing.
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.parseChar(C)Lnet/kyori/adventure/text/serializer/legacy/LegacyFormat;
+pub fn parse_char(vm: mut Vm, letter: u16) -> Ref ! Thrown {
+    let r = rune.try_from(u32(letter)) else return NULL
+    let at = code_at(r) else return NULL
+    if at >= 21 {
+        let reset = vm.single(LEGACY_FORMAT)
+        vm.put_i(reset, 0, 1)
+        return reset
+    }
+    let made = vm.new_object(LEGACY_FORMAT)
+    if at < 16 {
+        let color = named_text_color(mut vm, String(COLOR_NAMES[at]))
+        vm.put_r(made, 0, color)
+    } else {
+        let mark = text_decoration(mut vm, MARKS[mark_for(at)].to_upper_root())
+        vm.put_r(made, 1, mark)
+    }
+    return made
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyComponentSerializer.HEX_CHAR:C
+pub fn hex_char() -> u16 {
+    return 35
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyFormat.equals(Ljava/lang/Object;)Z
+pub fn same_format(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if other == NULL or not vm.is_a(other, LEGACY_FORMAT) {
+        return false
+    }
+    return vm.peek_r(this, 0) == vm.peek_r(other, 0) and vm.peek_r(this, 1) == vm.peek_r(other, 1) and vm.peek_i(this, 0) == vm.peek_i(other, 0)
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyFormat.hashCode()I
+pub fn format_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let color = try vm.get_r(this, 0)
+    let mark = vm.peek_r(this, 1)
+    let of_color = if color == NULL { 0i32 } else { try hash_of(mut vm, color) }
+    let of_mark = if mark == NULL { 0i32 } else { try hash_of(mut vm, mark) }
+    let of_reset: i32 = if vm.peek_i(this, 0) != 0 { 1231 } else { 1237 }
+    return of_color.wrapping_mul(31).wrapping_add(of_mark).wrapping_mul(31).wrapping_add(of_reset)
+}
+
+//@ net/kyori/adventure/text/serializer/legacy/LegacyFormat.toString()Ljava/lang/String;
+pub fn format_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let color = try vm.get_r(this, 0)
+    let mark = vm.peek_r(this, 1)
+    let of_color = if color == NULL { String("null") } else { try text_of(mut vm, color) }
+    let of_mark = if mark == NULL { String("null") } else { try text_of(mut vm, mark) }
+    let is_reset = vm.peek_i(this, 0) != 0
+    return vm.new_text("LegacyFormat\{color={of_color}, decoration={of_mark}, reset={is_reset}\}")
+}
+
+// The builder for plain text.
+
+//@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.builder()Lnet/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer$Builder;
+pub fn plain_builder(vm: mut Vm) -> Ref {
+    return vm.new_object(PLAIN_TEXT_COMPONENT_SERIALIZER_IMPL_BUILDER_IMPL)
+}
+
+fn plain_copy(vm: mut Vm, this: Ref, class: i32) -> Ref ! Thrown {
+    let flattener = try vm.get_r(this, 0)
+    let made = vm.new_object(class)
+    vm.put_r(made, 0, flattener)
+    return made
+}
+
+//@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.toBuilder()Lnet/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer$Builder;
+//@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.toBuilder()Lnet/kyori/adventure/util/Buildable$Builder;
+pub fn plain_to_builder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try plain_copy(mut vm, this, PLAIN_TEXT_COMPONENT_SERIALIZER_IMPL_BUILDER_IMPL)
+}
+
+//@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer$Builder.build()Lnet/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer;
+//@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer$Builder.build()Ljava/lang/Object;
+pub fn plain_build(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try plain_copy(mut vm, this, PLAIN_TEXT_COMPONENT_SERIALIZER_IMPL)
+}
+
+//@ net/kyori/adventure/text/serializer/plain/PlainTextComponentSerializer.serialize(Ljava/lang/StringBuilder;Lnet/kyori/adventure/text/Component;)V
+pub fn plain_append(vm: mut Vm, this: Ref, to: Ref, component: Ref) ! Thrown {
+    let text = try plain_serialize(mut vm, this, component)
+    _ = try append(mut vm, to, text)
+}

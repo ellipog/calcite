@@ -820,7 +820,7 @@ Das Datenpaket eines Plugins lädt nach den Paketen der Welt und hat damit Vorra
 
 Eine Datei, die von der Konfiguration des Plugins abhängt, kann beim Laden des Plugins entstehen: `data_pack_file(path, contents)` fügt sie für diesen Start dem Datenpaket des Plugins hinzu, vor einer mitgelieferten Datei unter demselben Pfad. Baue Dateien, die die Weltgenerierung ändern, aus der Rückgabe von `worldgen_config_offer`. Das ist die Konfiguration, die die Welt behält. So passen ihre neuen Chunks auch dann zu den alten, wenn jemand die Einstellungen ändert.
 
-Die Welt behält eine Konfiguration, die für eine Dimension mit ihrem Namen angeboten wurde, etwa `minecraft:overworld`, aber keine für `*`. Das Plugin zählt dann als eines, das diese Dimension generiert: Der Server startet nicht mit der Welt, wenn das Plugin fehlt oder ein Update die ältere Version nicht in [`continues`](worldgen.md) nennt. Nur nativ laufende Plugins können Dateien hinzufügen. Enthält das eigene Paket des Plugins einen Link oder einen Ordner, wo es eine Datei hinzufügt, steht das im Log und das ganze Paket wird ausgelassen. Eine Welt, die eine solche Konfiguration behält, startet dann auch nicht.
+Die Welt behält eine Konfiguration, die für eine Dimension mit ihrem Namen angeboten wurde, etwa `minecraft:overworld`, aber keine für `*`. Das Plugin zählt dann als eines, das diese Dimension generiert: Der Server startet nicht mit der Welt, wenn das Plugin fehlt oder ein Update die ältere Version nicht in [`continues`](worldgen.md) nennt. Nur nativ laufende Plugins können auf diese Weise Dateien hinzufügen. Enthält das eigene Paket des Plugins einen Link oder einen Ordner, wo es eine Datei hinzufügt, steht das im Log und das ganze Paket wird ausgelassen. Eine Welt, die eine solche Konfiguration behält, startet dann auch nicht.
 
 Der `type` eines Rezepts kann ein vom Plugin registrierter `recipe_serializer` sein. Der Server prüft lediglich, ob die Datei ein Objekt mit bekanntem Typ enthält. Das Rezept erscheint in keinem Rezeptbuch, kann aber in Fortschritten und Rezept-Tags verwendet werden. Die [Live-Instanz](live-instance.md#data-packs) des Plugins liest die Datei selbst mit `live_resource`.
 
@@ -833,5 +833,38 @@ Solche Rezepte verwendet der Server nie in Öfen oder Steinsägen. In Werkbänke
 Der Server speichert jede Antwort und fragt nur bei einem anderen Handwerksfeld, nach `/reload` oder nach einem Neustart der Live-Instanz erneut nach. Die Antwort darf daher ausschließlich von der Eingabe abhängen. Die Aufrufe enthalten keinen Spieler. Schlägt das Plugin fehl, entsteht kein Gegenstand. `live_craft` überspringt diese Rezepte für Handwerksfelder, die der Server noch nicht abgefragt hat.
 
 Wie Blöcke und Entitäten ihren Zustand im Arbeitsspeicher halten und jeden Tick Aktionen ausführen, erfährst du unter [Live-Instanzen](live-instance.md).
+
+## Ein eigenes Datenpaket {#a-data-pack-of-its-own}
+
+Ein Plugin kann beim Laden auch ein Datenpaket erstellen, mit allem, was ein Datenpaket enthalten kann: Verzauberungen, Schadensarten, Tags, Rezepten, Beutetabellen und so weiter, in jedem Namensraum. Es ist ein zweites Paket neben dem mitgelieferten, und `data_pack_put` legt Dateien hinein. Native Plugins und WASM-Plugins können es verwenden. `data_pack_file` ergänzt dagegen das mitgelieferte Paket und funktioniert nur in nativen Plugins. Das zweite Paket wird nach den Paketen der Welt und dem `data`-Ordner des Plugins gelesen. `/datapack list` zeigt es als `plugin/<id>/made`. Es entsteht bei jedem Laden des Plugins neu und kann sich also nach dessen Einstellungen richten.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_put(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_put(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+In einem Tag bleibt, was andere Pakete haben, außer die Datei enthält `"replace": true`.
+
+| Aufruf | Funktion | Fehler |
+| --- | --- | --- |
+| `data_pack_put(path, contents)` | Legt eine Datei in das Paket oder ersetzt die für diesen Pfad angegebene. JSON muss gültiges JSON sein. Der Inhalt wird geprüft, wenn der Server seine Pakete liest. | `missing_capability` ohne `registries`. `denied` ohne `console` für Funktionen, Bauwerke, Weltgenerierung, Prüfungs-Spawner und die Tags von Funktionen, die Befehle ausführen können. `wrong_phase` nach dem Laden. `bad_argument` für einen in einem Paket unmöglichen Pfad, Text, der kein JSON ist, oder ein zu großes Paket, mit dem Grund in `last_error`. |
+| `data_pack_read(folder)` | Liefert die JSON-Dateien in einem Ordner wie `tags/item`, einschließlich der Ordner darin: ein NBT-Compound mit einer Liste für die ID jeder Datei, die sie so enthält, wie jedes Paket sie hat, das unterste zuerst. Dazu gehören die Pakete von Minecraft, die der Welt und die der vor diesem geladenen Plugins. | `missing_capability` ohne `registries`. `wrong_phase` nach dem Laden. `bad_argument` für einen in einem Paket unmöglichen Ordner. |
+
+Lässt sich das Paket beim Serverstart nicht lesen, protokolliert der Server den Grund, deaktiviert das Plugin und startet ohne es. Im laufenden Betrieb lässt sich das Plugin nur neu laden, wenn es dieselben Dateien liefert. Sonst ist ein Neustart nötig.
 
 Die vollständige Referenz findest du unter [Registries](api/registry.md).

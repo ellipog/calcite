@@ -7,11 +7,11 @@ description: plugins/ 内の 1 つのフォルダーで、ファイルの読み�
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-その場で読み書きする `plugins/` 内の 1 つのフォルダー。パスはこのフォルダーからの相対パスで、名前を `/` で区切ります。失敗した呼び出しは、ファイルや途中のフォルダーがなければ `not_found`、フォルダーの外のパスやシステムに拒否されたパスなら `denied`、呼び出し回数かバイト数の上限を超えると `budget_exceeded`、それ以外は `io_error` を返します。その後 `last_error` で理由を文章で取得できます。これらの呼び出しにかかった時間は、プラグインの予算に含まれません。
+その場で読み書きする `plugins/` 内の 1 つのフォルダー。パスはこのフォルダーからの相対パスで、名前を `/` で区切ります。`plugin.toml` の `data_folder` がリストの場合、パスはフォルダー名で始まります。失敗した呼び出しは、ファイルや途中のフォルダーがなければ `not_found`、フォルダーの外のパスやシステムに拒否されたパスなら `denied`、呼び出し回数かバイト数の上限を超えると `budget_exceeded`、それ以外は `io_error` を返します。その後 `last_error` で理由を文章で取得できます。これらの呼び出しにかかった時間は、プラグインの予算に含まれません。
 
 ## data_folder_read
 
-ファイル全体を読み取ります。16 MiB を超えるファイルは `io_error` を返します。
+ファイル全体を読み取ります。16 MiB を超えるファイルは `io_error` を返すので、`data_folder_read_part` で分けて読み取ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -155,3 +155,153 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 | `to` | `str` | 新しいパス。 |
 
 成功時は 0 を返します。
+
+## data_folder_space
+
+ファイルやフォルダーがあるディスクの容量と空き容量を返します。データフォルダー自体は、まだなくても答えが返ります。それ以外のパスに何もなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 728 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | パス。空ならデータフォルダー自体。 |
+
+結果: [`layout:DataFolderSpace`](types.md#datafolderspace). ディスクの容量。
+
+## data_folder_set_modified
+
+ファイルやフォルダーの最終更新日時を、内容を変えずに設定します。使えるパスは `data_folder_write` と同じです。何もなければ `not_found`、読み取り専用のファイルなら `denied` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 729 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | ファイルまたはフォルダー。 |
+| `modified` | `i64` | 日時。1970 年からのミリ秒数。 |
+
+成功時は 0 を返します。
+
+## world_file_open
+
+サーバーのワールドフォルダーにあるファイルを読み取り用に開き、その番号 (0 より大きい値) を返します。読み取るのは現時点のファイルのコピーで、サーバーがそのファイルへの書き込みに回した内容をすべて含みます。そのため、プラグインがどれだけ時間をかけても、その間にサーバーが何を保存しても、リージョンファイルは壊れません。複数のファイルの整合性はプラグインの役目です。`save-off`、`save-all flush`、ファイルの読み取り、`save-on` の順に行います。コピーはティックの外で作るため、この呼び出しは待ちません。同時に開けるのは 16 ファイルまでで、コピーの上限やディスクの空き容量の制限を超えると `budget_exceeded` を返します。ファイルがなければ `not_found`、ワールド自身の秘密 `worldgen_secret.dat` には `denied` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 755 | 1.193 | region, global, net, server, live | `world_files` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | ファイル。`world_folder_list` が示すとおりに指定します。 |
+
+結果: `u32`. ファイルの番号。
+
+## world_file_read
+
+開いているファイルから読み取ります。要求より少ないバイト数を返すのはファイルの末尾だけで、末尾より後では何も返しません。コピーができるまでは `pending`、作れなければ `io_error` を返します。記録に残るのは読み取ったバイト数とチェックサムだけで、内容は残りません。そのため、再生が読み取りに達すると、そこから先は同じになりません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 756 | 1.193 | region, global, net, server, live | `world_files` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `file` | `u32` | `world_file_open` が返した番号。 |
+| `from` | `u64` | ファイル内での最初のバイトの位置。 |
+| `length` | `u32` | バイト数。最大 16 MiB。 |
+| `wait` | `bool` | ティックがまだ待てる間、コピーを待つかどうか。その間サーバーは止まるため、プラグイン自身のスレッドでは待たずに呼び直してください。 |
+
+結果: `bytes`. そこにある内容。
+
+## world_file_close
+
+開いているファイルを手放します。プラグインが終了するか、新しいバージョンに引き継がれると、そのプラグインのファイルはすべて手放されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 759 | 1.193 | region, global, net, server, live | `world_files` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `file` | `u32` | `world_file_open` が返した番号。 |
+
+成功時は 0 を返します。
+
+## world_folder_stat
+
+サーバーのワールドフォルダー内のパスがファイルかフォルダーか、サイズ、最終更新日時を返します。Bukkit のプラグインのようにワールドを探すプラグインのためのものです。`dimensions/minecraft/the_nether` はネザーのフォルダーです。開いているワールドには、まだ何も保存されていなくても `region`、`entities`、`poi`、`data` フォルダーがあります。プラグインが作って閉じたワールドも同じです。`dimensions` の外では、フォルダー直下にあるものだけが分かります。ファイルの中身は返しません。何もなければ `not_found` を返します。`world_files` を持つプラグインには、フォルダー内のすべてを知らせます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 765 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | パス。空ならワールドフォルダー自体。 |
+
+結果: [`layout:DataFolderStat`](types.md#datafolderstat). そこにあるものの情報。
+
+## world_folder_list
+
+サーバーのワールドフォルダー内にあるフォルダーの名前を、バイト順で一覧にします。`world_folder_stat` と同じ規則に従います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 766 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | フォルダー。空ならワールドフォルダー自体。 |
+
+結果: `str`. ゼロバイトで区切った名前。空のフォルダーでは空。
+
+## data_folder_read_part
+
+ファイルの一部を読み取ります。`data_folder_read` では大きすぎるファイル用です。要求より少ないバイト数になるのはファイルの末尾だけで、末尾より後では何も返りません。呼び出しのたびにファイルを開き直すため、2 回の呼び出しの間に内容が変わると、両方の版の部分が混ざることがあります。一度に 16 MiB を超えると `bad_argument` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 775 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | ファイル。 |
+| `from` | `u64` | 最初のバイトのファイル内での位置。 |
+| `length` | `u64` | バイト数。最大 16 MiB。 |
+
+結果: `bytes`. そこにある内容。

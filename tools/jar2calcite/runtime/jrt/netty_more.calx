@@ -1,0 +1,571 @@
+module jrt.netty_more
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.buffers.{as_read_only, get_part, put_part, remaining, slice as part_of, wrap_part}
+import jrt.chars.{sequence}
+import jrt.charsets.{decode, encode, signed, unsigned}
+import jrt.classes.{BYTE_ARRAY, BYTE_BUFFER_ARRAY, ILLEGAL_ARGUMENT_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, READ_ONLY_BUF, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.data.{Data}
+import jrt.netty.{LOCKED, MOST, READER, READER_MARK, START, WRITER, WRITER_MARK, add_bytes, array_of, bytes_in, check_index, check_open, check_part, check_readable, check_there, described, given, grow, innermost, is_swapped, larger, make_room, memory_of, next_bytes, number, over_all_of, place_of, put_bytes, put_place, readable, retain, size_of, slice, slice_rest, swapped_around, taken, writable, zeros}
+import jrt.open_files.{channel_read_at, channel_write_at}
+import jrt.vm.{Vm}
+
+// The rest of Netty's `ByteBuf`: bytes that go from one buffer to another, to Java's and to channels, looking for
+// one, and a buffer seen another way.
+
+// What it's a view of.
+
+//@ io/netty/buffer/ByteBuf.order(Ljava/nio/ByteOrder;)Lio/netty/buffer/ByteBuf;
+pub fn ordered(vm: mut Vm, this: Ref, order: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.named(order, "endianness")
+    let little = vm.peek_i(order, 0) != 0
+    if little == is_swapped(vm, this) {
+        return this
+    }
+    let inner = try innermost(vm, this)
+    return if little { try swapped_around(mut vm, inner) } else { inner }
+}
+
+/// The buffer this one is around or a part of, or null for one that has bytes of its own.
+//@ io/netty/buffer/ByteBuf.unwrap()Lio/netty/buffer/ByteBuf;
+pub fn unwrap(vm: Vm, this: Ref) -> Ref ! Thrown {
+    let inner = try innermost(vm, this)
+    if inner != this {
+        return inner
+    }
+    let root = vm.peek_r(memory_of(vm, this), 1)
+    return if root == this { NULL } else { root }
+}
+
+//@ io/netty/buffer/ByteBuf.asReadOnly()Lio/netty/buffer/ByteBuf;
+pub fn read_only(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, 0)) != NULL and place_of(vm, this, LOCKED) != 0 {
+        return this
+    }
+    try check_there(mut vm, this)
+    let b = try over_all_of(mut vm, this, READ_ONLY_BUF)
+    put_place(mut vm, b, LOCKED, 1)
+    return if is_swapped(vm, this) { try swapped_around(mut vm, b) } else { b }
+}
+
+//@ io/netty/buffer/ByteBuf.asByteBuf()Lio/netty/buffer/ByteBuf;
+pub fn itself(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.retainedSlice()Lio/netty/buffer/ByteBuf;
+pub fn kept_slice(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = try slice_rest(mut vm, this)
+    return try retain(mut vm, b)
+}
+
+//@ io/netty/buffer/ByteBuf.retainedSlice(II)Lio/netty/buffer/ByteBuf;
+pub fn kept_slice_of(vm: mut Vm, this: Ref, at: i32, n: i32) -> Ref ! Thrown {
+    let b = try slice(mut vm, this, at, n)
+    return try retain(mut vm, b)
+}
+
+//@ io/netty/buffer/ByteBuf.isAccessible()Z
+pub fn is_there(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return vm.peek_i(memory_of(vm, this), 0) > 0
+}
+
+//@ io/netty/buffer/ByteBuf.hasMemoryAddress()Z
+pub fn has_address(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ io/netty/buffer/ByteBuf.memoryAddress()J
+pub fn address(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    try vm.not_null(this)
+    fail vm.raise_plain(UNSUPPORTED_OPERATION_EXCEPTION)
+}
+
+// Room.
+
+//@ io/netty/buffer/ByteBuf.isWritable(I)Z
+pub fn has_writable(vm: Vm, this: Ref, n: i32) -> bool ! Thrown {
+    return (try writable(vm, this)) >= n and place_of(vm, this, LOCKED) == 0
+}
+
+/// 0 where there's room already, 1 where there can't be, 2 once it has grown, and 3 where it has only grown to the
+/// most it may have, which is less.
+//@ io/netty/buffer/ByteBuf.ensureWritable(IZ)I
+pub fn try_room(vm: mut Vm, this: Ref, n: i32, force: bool) -> i32 ! Thrown {
+    try check_there(mut vm, this)
+    if n < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "minWritableBytes : {n} (expected: >= 0)")
+    }
+    if place_of(vm, this, LOCKED) != 0 {
+        return 1
+    }
+    if n <= try writable(vm, this) {
+        return 0
+    }
+    let most = place_of(vm, this, MOST)
+    let at = place_of(vm, this, WRITER)
+    if n > most - at {
+        if not force or (try size_of(vm, this)) == most {
+            return 1
+        }
+        try grow(mut vm, this, most)
+        return 3
+    }
+    try grow(mut vm, this, larger(at + n, most))
+    return 2
+}
+
+/// Moves what's left to read to the start.
+//@ io/netty/buffer/ByteBuf.discardReadBytes()Lio/netty/buffer/ByteBuf;
+pub fn discard_read(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_there(mut vm, this)
+    try check_open(mut vm, this)
+    let from = place_of(vm, this, READER)
+    if from == 0 {
+        return this
+    }
+    let n = place_of(vm, this, WRITER) - from
+    let left = try taken(mut vm, this, from, n)
+    try given(mut vm, this, 0, left)
+    put_place(mut vm, this, READER, 0)
+    put_place(mut vm, this, WRITER, n)
+    for mark in [READER_MARK, WRITER_MARK] {
+        let was = place_of(vm, this, mark)
+        put_place(mut vm, this, mark, (was - from).max(0))
+    }
+    return this
+}
+
+/// The same where that's worth it: once half of it or all that was written has been read.
+//@ io/netty/buffer/ByteBuf.discardSomeReadBytes()Lio/netty/buffer/ByteBuf;
+pub fn discard_some(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_there(mut vm, this)
+    let from = place_of(vm, this, READER)
+    if from == place_of(vm, this, WRITER) or from >= (try size_of(vm, this)) / 2 {
+        return try discard_read(mut vm, this)
+    }
+    return this
+}
+
+// From and to other buffers.
+
+fn too_many(vm: mut Vm, n: i32, whose: str, there: i32, name: str, b: Ref) -> Thrown ! Thrown {
+    let shown = try described(vm, b)
+    return vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, "length({n}) exceeds {name}.{whose}({there}) where {name} is: {shown}")
+}
+
+//@ io/netty/buffer/ByteBuf.getBytes(ILio/netty/buffer/ByteBuf;II)Lio/netty/buffer/ByteBuf;
+pub fn get_to_buffer_at(vm: mut Vm, this: Ref, at: i32, to: Ref, to_at: i32, n: i32) -> Ref ! Thrown {
+    try check_index(mut vm, this, at, n)
+    let size = try size_of(vm, to)
+    try check_part(mut vm, "dstIndex", to_at, n, size)
+    let bytes = try taken(mut vm, this, at, n)
+    try given(mut vm, to, to_at, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.getBytes(ILio/netty/buffer/ByteBuf;I)Lio/netty/buffer/ByteBuf;
+pub fn get_to_buffer_part(vm: mut Vm, this: Ref, at: i32, to: Ref, n: i32) -> Ref ! Thrown {
+    try vm.not_null(to)
+    let to_at = place_of(vm, to, WRITER)
+    _ = try get_to_buffer_at(mut vm, this, at, to, to_at, n)
+    put_place(mut vm, to, WRITER, to_at + n)
+    return this
+}
+
+/// As much as `to` has room for.
+//@ io/netty/buffer/ByteBuf.getBytes(ILio/netty/buffer/ByteBuf;)Lio/netty/buffer/ByteBuf;
+pub fn get_to_buffer(vm: mut Vm, this: Ref, at: i32, to: Ref) -> Ref ! Thrown {
+    let n = try writable(vm, to)
+    return try get_to_buffer_part(mut vm, this, at, to, n)
+}
+
+//@ io/netty/buffer/ByteBuf.readBytes(Lio/netty/buffer/ByteBuf;II)Lio/netty/buffer/ByteBuf;
+pub fn read_to_buffer_at(vm: mut Vm, this: Ref, to: Ref, to_at: i32, n: i32) -> Ref ! Thrown {
+    try check_readable(mut vm, this, n)
+    let at = place_of(vm, this, READER)
+    _ = try get_to_buffer_at(mut vm, this, at, to, to_at, n)
+    put_place(mut vm, this, READER, at + n)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.readBytes(Lio/netty/buffer/ByteBuf;I)Lio/netty/buffer/ByteBuf;
+pub fn read_to_buffer_part(vm: mut Vm, this: Ref, to: Ref, n: i32) -> Ref ! Thrown {
+    let room = try writable(vm, to)
+    if n > room {
+        fail try too_many(mut vm, n, "writableBytes", room, "dst", to)
+    }
+    let to_at = place_of(vm, to, WRITER)
+    _ = try read_to_buffer_at(mut vm, this, to, to_at, n)
+    put_place(mut vm, to, WRITER, to_at + n)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setBytes(ILio/netty/buffer/ByteBuf;I)Lio/netty/buffer/ByteBuf;
+pub fn set_from_buffer_part(vm: mut Vm, this: Ref, at: i32, from: Ref, n: i32) -> Ref ! Thrown {
+    try check_index(mut vm, this, at, n)
+    let left = try readable(vm, from)
+    if n > left {
+        fail try too_many(mut vm, n, "readableBytes", left, "src", from)
+    }
+    let bytes = try next_bytes(mut vm, from, n)
+    try given(mut vm, this, at, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setBytes(ILio/netty/buffer/ByteBuf;)Lio/netty/buffer/ByteBuf;
+pub fn set_from_buffer(vm: mut Vm, this: Ref, at: i32, from: Ref) -> Ref ! Thrown {
+    let n = try readable(vm, from)
+    return try set_from_buffer_part(mut vm, this, at, from, n)
+}
+
+// From and to arrays.
+
+//@ io/netty/buffer/ByteBuf.getBytes(I[BII)Lio/netty/buffer/ByteBuf;
+pub fn get_to_array(vm: mut Vm, this: Ref, at: i32, to: Ref, to_at: i32, n: i32) -> Ref ! Thrown {
+    try check_index(mut vm, this, at, n)
+    let size = try vm.array_length(to)
+    try check_part(mut vm, "dstIndex", to_at, n, size)
+    let bytes = try taken(mut vm, this, at, n)
+    put_bytes(mut vm, to, to_at, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setBytes(I[BII)Lio/netty/buffer/ByteBuf;
+pub fn set_from_array(vm: mut Vm, this: Ref, at: i32, from: Ref, from_at: i32, n: i32) -> Ref ! Thrown {
+    try check_index(mut vm, this, at, n)
+    let size = try vm.array_length(from)
+    try check_part(mut vm, "srcIndex", from_at, n, size)
+    let bytes = try bytes_in(vm, from, from_at, n)
+    try given(mut vm, this, at, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setZero(II)Lio/netty/buffer/ByteBuf;
+pub fn set_zeros(vm: mut Vm, this: Ref, at: i32, n: i32) -> Ref ! Thrown {
+    if n == 0 {
+        return try itself(vm, this)
+    }
+    try check_index(mut vm, this, at, n)
+    try given(mut vm, this, at, zeros(n))
+    return this
+}
+
+// From and to Java's buffers.
+
+//@ io/netty/buffer/ByteBuf.getBytes(ILjava/nio/ByteBuffer;)Lio/netty/buffer/ByteBuf;
+pub fn get_to_java(vm: mut Vm, this: Ref, at: i32, to: Ref) -> Ref ! Thrown {
+    let n = try remaining(vm, to)
+    let bytes = try taken(mut vm, this, at, n)
+    let array = vm.new_with(BYTE_ARRAY, Data.Bytes(bytes))
+    _ = try put_part(mut vm, to, array, 0, n)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.readBytes(Ljava/nio/ByteBuffer;)Lio/netty/buffer/ByteBuf;
+pub fn read_to_java(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    let n = try remaining(vm, to)
+    try check_readable(mut vm, this, n)
+    let at = place_of(vm, this, READER)
+    _ = try get_to_java(mut vm, this, at, to)
+    put_place(mut vm, this, READER, at + n)
+    return this
+}
+
+/// All that's left in one of Java's, which it goes past.
+pub fn java_bytes(vm: mut Vm, from: Ref) -> List<i8> ! Thrown {
+    let n = try remaining(vm, from)
+    let array = vm.new_with(BYTE_ARRAY, Data.Bytes(zeros(n)))
+    _ = try get_part(mut vm, from, array, 0, n)
+    return try bytes_in(vm, array, 0, n)
+}
+
+//@ io/netty/buffer/ByteBuf.setBytes(ILjava/nio/ByteBuffer;)Lio/netty/buffer/ByteBuf;
+pub fn set_from_java(vm: mut Vm, this: Ref, at: i32, from: Ref) -> Ref ! Thrown {
+    let n = try remaining(vm, from)
+    try check_index(mut vm, this, at, n)
+    let bytes = try java_bytes(mut vm, from)
+    try given(mut vm, this, at, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.writeBytes(Ljava/nio/ByteBuffer;)Lio/netty/buffer/ByteBuf;
+pub fn write_from_java(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    let n = try remaining(vm, from)
+    try make_room(mut vm, this, n)
+    let bytes = try java_bytes(mut vm, from)
+    try add_bytes(mut vm, this, bytes)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.nioBufferCount()I
+pub fn java_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 1
+}
+
+/// One of Java's over the same bytes.
+//@ io/netty/buffer/ByteBuf.nioBuffer(II)Ljava/nio/ByteBuffer;
+pub fn as_java_part(vm: mut Vm, this: Ref, at: i32, n: i32) -> Ref ! Thrown {
+    let whole = try inside_java(mut vm, this, at, n)
+    return try part_of(mut vm, whole)
+}
+
+//@ io/netty/buffer/ByteBuf.nioBuffer()Ljava/nio/ByteBuffer;
+pub fn as_java(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let n = try readable(vm, this)
+    let at = place_of(vm, this, READER)
+    return try as_java_part(mut vm, this, at, n)
+}
+
+// The same with its place in all the bytes there are.
+//@ io/netty/buffer/ByteBuf.internalNioBuffer(II)Ljava/nio/ByteBuffer;
+pub fn inside_java(vm: mut Vm, this: Ref, at: i32, n: i32) -> Ref ! Thrown {
+    try check_index(mut vm, this, at, n)
+    let array = try array_of(vm, this)
+    let from = place_of(vm, this, START) + at
+    let b = try wrap_part(mut vm, array, from, n)
+    return if place_of(vm, this, LOCKED) != 0 { try as_read_only(mut vm, b) } else { b }
+}
+
+//@ io/netty/buffer/ByteBuf.nioBuffers(II)[Ljava/nio/ByteBuffer;
+pub fn as_java_parts(vm: mut Vm, this: Ref, at: i32, n: i32) -> Ref ! Thrown {
+    let b = try as_java_part(mut vm, this, at, n)
+    return vm.new_array_of(BYTE_BUFFER_ARRAY, [b])
+}
+
+//@ io/netty/buffer/ByteBuf.nioBuffers()[Ljava/nio/ByteBuffer;
+pub fn as_java_all(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let b = try as_java(mut vm, this)
+    return vm.new_array_of(BYTE_BUFFER_ARRAY, [b])
+}
+
+// From and to streams and channels.
+
+//@ io/netty/buffer/ByteBuf.getBytes(ILjava/io/OutputStream;I)Lio/netty/buffer/ByteBuf;
+pub fn get_to_stream(vm: mut Vm, this: Ref, at: i32, to: Ref, n: i32) -> Ref ! Thrown {
+    let bytes = try taken(mut vm, this, at, n)
+    try vm.not_null(to)
+    let array = vm.new_with(BYTE_ARRAY, Data.Bytes(bytes))
+    try (vm.hooks.write_bytes)(mut vm, to, array, 0, n)
+    return this
+}
+
+//@ io/netty/buffer/ByteBuf.setBytes(ILjava/io/InputStream;I)I
+pub fn set_from_stream(vm: mut Vm, this: Ref, at: i32, from: Ref, n: i32) -> i32 ! Thrown {
+    try check_index(mut vm, this, at, n)
+    try vm.not_null(from)
+    let array = vm.new_with(BYTE_ARRAY, Data.Bytes(zeros(n)))
+    let got = try (vm.hooks.read_bytes)(mut vm, from, array, 0, n)
+    if got > 0 {
+        let bytes = try bytes_in(vm, array, 0, got)
+        try given(mut vm, this, at, bytes)
+    }
+    return got
+}
+
+//@ io/netty/buffer/ByteBuf.getBytes(ILjava/nio/channels/GatheringByteChannel;I)I
+pub fn get_to_channel(vm: mut Vm, this: Ref, at: i32, to: Ref, n: i32) -> i32 ! Thrown {
+    let bytes = try as_java_part(mut vm, this, at, n)
+    try vm.not_null(to)
+    return try (vm.hooks.channel_write)(mut vm, to, bytes)
+}
+
+//@ io/netty/buffer/ByteBuf.getBytes(ILjava/nio/channels/FileChannel;JI)I
+pub fn get_to_file(vm: mut Vm, this: Ref, at: i32, to: Ref, place: i64, n: i32) -> i32 ! Thrown {
+    let bytes = try as_java_part(mut vm, this, at, n)
+    return try channel_write_at(mut vm, to, bytes, place)
+}
+
+//@ io/netty/buffer/ByteBuf.readBytes(Ljava/nio/channels/GatheringByteChannel;I)I
+pub fn read_to_channel(vm: mut Vm, this: Ref, to: Ref, n: i32) -> i32 ! Thrown {
+    try check_readable(mut vm, this, n)
+    let at = place_of(vm, this, READER)
+    let went = try get_to_channel(mut vm, this, at, to, n)
+    put_place(mut vm, this, READER, at + went)
+    return went
+}
+
+//@ io/netty/buffer/ByteBuf.readBytes(Ljava/nio/channels/FileChannel;JI)I
+pub fn read_to_file(vm: mut Vm, this: Ref, to: Ref, place: i64, n: i32) -> i32 ! Thrown {
+    try check_readable(mut vm, this, n)
+    let at = place_of(vm, this, READER)
+    let went = try get_to_file(mut vm, this, at, to, place, n)
+    put_place(mut vm, this, READER, at + went)
+    return went
+}
+
+//@ io/netty/buffer/ByteBuf.setBytes(ILjava/nio/channels/ScatteringByteChannel;I)I
+pub fn set_from_channel(vm: mut Vm, this: Ref, at: i32, from: Ref, n: i32) -> i32 ! Thrown {
+    try check_open(mut vm, this)
+    let bytes = try as_java_part(mut vm, this, at, n)
+    try vm.not_null(from)
+    return try (vm.hooks.channel_read)(mut vm, from, bytes)
+}
+
+//@ io/netty/buffer/ByteBuf.setBytes(ILjava/nio/channels/FileChannel;JI)I
+pub fn set_from_file(vm: mut Vm, this: Ref, at: i32, from: Ref, place: i64, n: i32) -> i32 ! Thrown {
+    try check_open(mut vm, this)
+    let bytes = try as_java_part(mut vm, this, at, n)
+    return try channel_read_at(mut vm, from, bytes, place)
+}
+
+//@ io/netty/buffer/ByteBuf.writeBytes(Ljava/nio/channels/ScatteringByteChannel;I)I
+pub fn write_from_channel(vm: mut Vm, this: Ref, from: Ref, n: i32) -> i32 ! Thrown {
+    try make_room(mut vm, this, n)
+    let at = place_of(vm, this, WRITER)
+    let got = try set_from_channel(mut vm, this, at, from, n)
+    put_place(mut vm, this, WRITER, at + got.max(0))
+    return got
+}
+
+//@ io/netty/buffer/ByteBuf.writeBytes(Ljava/nio/channels/FileChannel;JI)I
+pub fn write_from_file(vm: mut Vm, this: Ref, from: Ref, place: i64, n: i32) -> i32 ! Thrown {
+    try make_room(mut vm, this, n)
+    let at = place_of(vm, this, WRITER)
+    let got = try set_from_file(mut vm, this, at, from, place, n)
+    put_place(mut vm, this, WRITER, at + got.max(0))
+    return got
+}
+
+// Texts.
+
+//@ io/netty/buffer/ByteBuf.getCharSequence(IILjava/nio/charset/Charset;)Ljava/lang/CharSequence;
+pub fn get_text(vm: mut Vm, this: Ref, at: i32, n: i32, charset: Ref) -> Ref ! Thrown {
+    let bytes = try taken(mut vm, this, at, n)
+    try vm.not_null(charset)
+    let text = try decode(vm, unsigned(bytes), charset)
+    return vm.new_text(text)
+}
+
+//@ io/netty/buffer/ByteBuf.readString(ILjava/nio/charset/Charset;)Ljava/lang/String;
+pub fn read_string(vm: mut Vm, this: Ref, n: i32, charset: Ref) -> Ref ! Thrown {
+    try check_readable(mut vm, this, n)
+    let at = place_of(vm, this, READER)
+    let text = try get_text(mut vm, this, at, n, charset)
+    put_place(mut vm, this, READER, at + n)
+    return text
+}
+
+//@ io/netty/buffer/ByteBuf.setCharSequence(ILjava/lang/CharSequence;Ljava/nio/charset/Charset;)I
+pub fn set_text(vm: mut Vm, this: Ref, at: i32, text: Ref, charset: Ref) -> i32 ! Thrown {
+    let given_text = try sequence(mut vm, text)
+    let bytes = signed(try encode(vm, given_text.text, charset))
+    try given(mut vm, this, at, bytes)
+    return i32.wrap(bytes.len())
+}
+
+// Looking for a byte.
+
+/// Where the first one is from `from` on, or the last one before it where `to` is lower. -1 for none.
+//@ io/netty/buffer/ByteBuf.indexOf(IIB)I
+pub fn index_of(vm: mut Vm, this: Ref, from: i32, to: i32, v: i8) -> i32 ! Thrown {
+    let size = try size_of(vm, this)
+    if from <= to {
+        let start = from.max(0)
+        if start >= to or size == 0 {
+            return -1
+        }
+        let bytes = try taken(mut vm, this, start, to - start)
+        for (i, b) in bytes.enumerate() {
+            if b == v {
+                return start + i32.wrap(i)
+            }
+        }
+        return -1
+    }
+    let end = from.min(size)
+    if end <= 0 {
+        return -1
+    }
+    let bytes = try taken(mut vm, this, to, (end - to).max(0))
+    for back in 1..bytes.len() + 1 {
+        if bytes[bytes.len() - back] == v {
+            return to + i32.wrap(bytes.len() - back)
+        }
+    }
+    return -1
+}
+
+//@ io/netty/buffer/ByteBuf.bytesBefore(IIB)I
+pub fn bytes_before_at(vm: mut Vm, this: Ref, at: i32, n: i32, v: i8) -> i32 ! Thrown {
+    let found = try index_of(mut vm, this, at, at + n, v)
+    return if found < 0 { -1 } else { found - at }
+}
+
+//@ io/netty/buffer/ByteBuf.bytesBefore(IB)I
+pub fn bytes_before_within(vm: mut Vm, this: Ref, n: i32, v: i8) -> i32 ! Thrown {
+    try check_readable(mut vm, this, n)
+    let at = place_of(vm, this, READER)
+    return try bytes_before_at(mut vm, this, at, n, v)
+}
+
+//@ io/netty/buffer/ByteBuf.bytesBefore(B)I
+pub fn bytes_before(vm: mut Vm, this: Ref, v: i8) -> i32 ! Thrown {
+    let n = try readable(vm, this)
+    return try bytes_before_within(mut vm, this, n, v)
+}
+
+/// Shows a plugin's own one byte after another until it has had enough: where that was, or -1.
+//@ io/netty/buffer/ByteBuf.forEachByte(IILio/netty/util/ByteProcessor;)I
+pub fn each_byte_of(vm: mut Vm, this: Ref, at: i32, n: i32, look: Ref) -> i32 ! Thrown {
+    try check_index(mut vm, this, at, n)
+    for i in at..at + n {
+        if not try goes_on(mut vm, this, i, look) {
+            return i
+        }
+    }
+    return -1
+}
+
+fn goes_on(vm: mut Vm, this: Ref, at: i32, look: Ref) -> bool ! Thrown {
+    let bytes = try taken(mut vm, this, at, 1)
+    try vm.not_null(look)
+    return (try (vm.hooks.look_at_byte)(mut vm, look, i32(bytes[0]))) != 0
+}
+
+//@ io/netty/buffer/ByteBuf.forEachByte(Lio/netty/util/ByteProcessor;)I
+pub fn each_byte(vm: mut Vm, this: Ref, look: Ref) -> i32 ! Thrown {
+    let n = try readable(vm, this)
+    let at = place_of(vm, this, READER)
+    return try each_byte_of(mut vm, this, at, n, look)
+}
+
+//@ io/netty/buffer/ByteBuf.forEachByteDesc(IILio/netty/util/ByteProcessor;)I
+pub fn each_byte_back_of(vm: mut Vm, this: Ref, at: i32, n: i32, look: Ref) -> i32 ! Thrown {
+    try check_index(mut vm, this, at, n)
+    for back in 1..n + 1 {
+        let i = at + n - back
+        if not try goes_on(mut vm, this, i, look) {
+            return i
+        }
+    }
+    return -1
+}
+
+//@ io/netty/buffer/ByteBuf.forEachByteDesc(Lio/netty/util/ByteProcessor;)I
+pub fn each_byte_back(vm: mut Vm, this: Ref, look: Ref) -> i32 ! Thrown {
+    let n = try readable(vm, this)
+    let at = place_of(vm, this, READER)
+    return try each_byte_back_of(mut vm, this, at, n, look)
+}
+
+//@ io/netty/buffer/ByteBuf.hashCode()I
+pub fn hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let n = try readable(vm, this)
+    let at = place_of(vm, this, READER)
+    let bytes = try taken(mut vm, this, at, n)
+    var h = 1i32
+    let ints = bytes.len() / 4
+    for i in 0..ints {
+        h = h.wrapping_mul(31).wrapping_add(i32.wrap(number(bytes[i * 4..i * 4 + 4], false)))
+    }
+    for b in bytes[ints * 4..] {
+        h = h.wrapping_mul(31).wrapping_add(i32(b))
+    }
+    return if h == 0 { 1 } else { h }
+}

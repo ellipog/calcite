@@ -7,10 +7,12 @@ description: Mit /plugin reload auf einem laufenden Server die Plugin-Version we
 
 Mit `/plugin reload <id>` ersetzt du ein laufendes Plugin durch die Version, die gerade in `plugins/` liegt. Die Spieler können dabei online bleiben. Mit `/plugin reload <id> --cascade` lädst du anschließend auch die abhängigen Plugins neu (siehe [Dienste](#services)). `/plugin reload all` lädt alle laufenden Plugins in der ursprünglichen Ladereihenfolge neu. Den Befehl können Serverbesitzer (Berechtigungsstufe 4) und die Konsole ausführen.
 
+Der Befehl startet auch ein Plugin wieder, das [wegen seiner Fehler deaktiviert](capabilities-and-budgets.md#faults) wurde, und zwar aus der Datei, wie sie jetzt ist. Es ist dann so frisch wie nach einem Serverneustart: Seine Fehler zählen ab null, und seine früheren Befehle, Berechtigungsknoten, Aufgaben, Bossleisten und offenen Menüs sind weg. Seine gespeicherten Datensätze bleiben. Frühere Handles auf seine Dienste liefern `stale_handle`, ein Plugin, das sie aufruft, muss sie also neu suchen. `/plugin reload` in der Konsole löst für das genannte Plugin kein `command_preprocess` aus, damit ein defektes Plugin das nicht als weiteren Fehler zählt.
+
 ## So läuft der Versionswechsel ab {#what-happens}
 
 1. Du bekommst sofort eine Antwort. Der Host bereitet die neue Version außerhalb des Ticks vor. Wie beim Serverstart sucht er die Plugin-Datei anhand der ID, prüft sie und ermittelt die Berechtigungen. Dann entpackt, erstellt oder kopiert er die native Bibliothek oder kompiliert das WASM-Modul.
-2. Am Ende eines Ticks ruft der Host für die [Live-Instanz](live-instance.md#the-life-of-an-instance) der alten Version, sofern vorhanden, `save` und `stop` auf. Danach folgen `on_unload` der alten und `on_load` der neuen Version.
+2. Am Ende eines Ticks ruft der Host für die [Live-Instanz](live-instance.md#the-life-of-an-instance) der alten Version, sofern vorhanden, `save` und `stop` auf. Danach folgen `on_unload` der alten und `on_load` der neuen Version. Bei einem Plugin mit `follows = "paper"` und `whole_world` kommt `on_unload` vor alldem, und die Welten und Spieler des Servers sind ihm dabei geliehen. Was es dort tut, geschieht, bevor die neue Version lädt.
 3. Wenn alles klappt, übernimmt die neue Version den Platz der alten in der Ladereihenfolge. Ihre Funktion `@on_reload` erhält die bisherige Versionsnummer. Die Spieler bekommen den neuen Befehlsbaum.
 4. Die Operatoren erfahren, von welcher Version auf welche der Server gewechselt hat und wie lange das gedauert hat. Schlägt der Wechsel fehl, erfahren sie den Grund.
 
@@ -61,7 +63,7 @@ In folgenden Fällen lehnt der Server das Neuladen ab. Die bisherige Version lä
 - Der Server zeichnet Eingaben auf oder gibt sie wieder. Eine Aufzeichnung kann den neuen Plugin-Code nicht enthalten.
 - Der Server fährt gerade herunter oder startet neu.
 - Der Server bereitet bereits einen anderen Versionswechsel vor.
-- Das Plugin läuft nicht, seine Datei fehlt oder zwei Dateien haben dieselbe ID.
+- Das Plugin läuft weder, noch wurde es wegen seiner Fehler deaktiviert, seine Datei fehlt oder zwei Dateien haben dieselbe ID.
 - In der laufenden oder der neuen Version steht `reloadable = false` in `plugin.toml`.
 - Das Plugin dient als aktiver lokaler Identitätsanbieter oder übersetzt gerade das Protokoll einer bestehenden Verbindung.
 - Das Plugin steht nach Abstürzen unter Quarantäne oder wurde als natives Plugin seit dem Serverstart schon 32-mal neu geladen.

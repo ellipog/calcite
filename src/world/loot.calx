@@ -54,7 +54,7 @@ import world.clocks.{Clocks}
 import registry.codecs.{environment_attributes}
 import world.flowing.{liquid_of}
 import world.movement.{MovementStates, lit_campfire}
-import world.recipes.{Brewing, Cooking, brewing_of, cooking_of}
+import world.recipes.{BrewMix, Brewing, Cooking, brewing_of, cooking_of}
 import world.slots.{range_slots}
 import world.equal.{same_component, same_value}
 import world.strict_stack.{template_created, warning_marked}
@@ -86,8 +86,13 @@ pub struct Loot {
     pub enchanting: Enchanting
     /// The cooking recipes, a furnace's and `furnace_smelt`'s (CAL-336).
     pub cooking: List<Cooking>
+    /// Whether a plugin gave one of them that takes whole stacks or matches only by a claim, which the
+    /// indices by item below can't tell (CAL-2835).
+    pub has_odd_cooking: bool = false
     /// The brewing recipes, a brewing stand's (CAL-337).
     pub brewing: List<Brewing>
+    /// The mixes plugins gave them, in the order they came (CAL-2835).
+    pub mixes: List<BrewMix> = List<BrewMix>()
     // Each registry's place among the reloadable ones, and its entries' places by name.
     places: List<usize?>
     names: List<JavaHashMap<String, usize>>
@@ -224,7 +229,9 @@ impl Loot {
             pn += 1
         }
         let cooking_indexed_len = cooking.len()
+        let has_odd_cooking = cooking.any(|c| c.by_claim or c.input.exact != none)
         var loot = Loot {
+            has_odd_cooking: has_odd_cooking,
             registries: registries,
             items: items,
             enchanting: enchanting,
@@ -308,6 +315,20 @@ impl Loot {
             asks_in(self, condition, mut asks, mut seen)
         }
         return asks
+    }
+
+    /// Whether the cooking recipe `i` takes `stack`, without a claim.
+    pub fn cooks(self, i: usize, stack: Tag) -> bool {
+        return not self.cooking[i].by_claim and self.cooking[i].input.test(some(stack.copy()))
+    }
+
+    /// The first cooking recipe of the type `kind` that takes `stack`, of the item `item_id`.
+    pub fn cooking_for_stack(self, kind: str, item_id: String, stack: Tag) -> usize? {
+        if not self.has_odd_cooking { return self.cooking_index_for(kind, item_id) }
+        for i in 0..self.cooking.len() {
+            if self.cooking[i].kind == kind and self.cooks(i, stack) { return some(i) }
+        }
+        return none
     }
 
     /// O(1) self-verifying lookup of the first cooking recipe of type `kind` matching `item_id`.
@@ -609,6 +630,8 @@ pub struct LootParams {
     pub state: u32? = none
     /// The container being filled has already cleared its table for location predicates.
     pub unpacking: (i32, i32, i32)? = none
+    /// The chest vehicle being filled, by its ID, of which plugins are told.
+    pub vehicle: i32? = none
     /// `BLOCK_ENTITY`'s components, as `collectComponents` gives them, by their whole IDs.
     pub block_entity: JavaHashMap<String, Tag>? = none
     /// `EXPLOSION_RADIUS`.
@@ -2026,9 +2049,9 @@ pub fn location_entries(loot: Loot, stack: Tag, slot: usize) -> List<LocatedEntr
 
 /// The `post_piercing_attack` effects of the enchantments on `stack` in the main hand, as
 /// `location_entries` has a location's, which `Enchantment.doPostPiercingAttack` runs after a
-/// jab (CAL-214).
-pub fn piercing_entries(loot: Loot, stack: Tag) -> List<LocatedEntry> {
-    return slot_entries(loot, stack, 0, "minecraft:post_piercing_attack")
+/// jab (CAL-214). With `at`, each does what it does at that level, whatever the stack has (CAL-2835).
+pub fn piercing_entries(loot: Loot, stack: Tag, at: i32? = none) -> List<LocatedEntry> {
+    return slot_entries(loot, stack, 0, "minecraft:post_piercing_attack", at)
 }
 
 /// The `tick` effects of the enchantments on `stack` worn in the slot `slot`, as
@@ -2201,16 +2224,17 @@ pub fn item_filtered_value<R: RandomSource, B: BlockAccess + BlockLevel>(loot: L
 
 // The effects of the component `component` of the enchantments on `stack` for the slot `slot`,
 // each enchantment's in turn (D524, D525): none, with none decoded, where none of them has any.
-fn slot_entries(loot: Loot, stack: Tag, slot: usize, component: str) -> List<LocatedEntry> {
+fn slot_entries(loot: Loot, stack: Tag, slot: usize, component: str, at: i32? = none) -> List<LocatedEntry> {
     var out = List<LocatedEntry>()
     if not loot.items.has_enchantment_effects(stack, component) {
         return out
     }
     let names = slot_names()
-    for (name, lv, definition) in loot.items.enchantments_with_effects(stack, component) {
+    for (name, its_own, definition) in loot.items.enchantments_with_effects(stack, component) {
         if not in_slot(definition, slot) {
             continue
         }
+        let lv = at ?? its_own
         var i: usize = 0
         for m in effects_of(definition, component) {
             var roll = Roll { missing: List<String>(), visited: List<String>() }
@@ -5376,7 +5400,7 @@ fn smelted(loot: Loot, roll: mut Roll, stack: own Stack, each: bool) -> Stack {
     if stack.empty() {
         return stack
     }
-    if let idx = loot.cooking_index_for("minecraft:smelting", stack.id) {
+    if let idx = loot.cooking_for_stack("minecraft:smelting", stack.id, stack.tag() ?? Tag.End) {
         var result = Stack.from(some(loot.cooking[idx].result.copy())) ?? Stack.of(String("minecraft:air"))
         if not result.empty() and strictly_valid(loot.items, result) {
             let n = (if each { stack.count } else { 1 }) * result.count

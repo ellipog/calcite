@@ -820,7 +820,7 @@ O data pack de um plugin carrega depois dos packs do mundo, então os arquivos d
 
 Um arquivo que depende da configuração do plugin pode ser criado enquanto o plugin carrega: `data_pack_file(path, contents)` o adiciona ao data pack do plugin nesta inicialização, acima de um arquivo que o plugin traga no mesmo caminho. Crie os arquivos que mudam a geração do mundo a partir do que `worldgen_config_offer` retorna. Essa é a configuração que o mundo mantém, então os chunks novos combinam com os antigos mesmo depois que alguém muda as configurações.
 
-O mundo mantém uma configuração oferecida para uma dimensão pelo nome, como `minecraft:overworld`, mas não uma oferecida para `*`. O plugin conta então como um que gera essa dimensão: o servidor não inicia com o mundo se o plugin faltar ou se uma atualização não citar a versão anterior em [`continues`](worldgen.md). Só um plugin que roda de forma nativa pode adicionar arquivos. Se o próprio pacote dele tiver um link, ou uma pasta onde o plugin adiciona um arquivo, o log avisa e o pacote inteiro é deixado de fora. Um mundo que mantém uma configuração dessas também não inicia nesse caso.
+O mundo mantém uma configuração oferecida para uma dimensão pelo nome, como `minecraft:overworld`, mas não uma oferecida para `*`. O plugin conta então como um que gera essa dimensão: o servidor não inicia com o mundo se o plugin faltar ou se uma atualização não citar a versão anterior em [`continues`](worldgen.md). Só um plugin que roda de forma nativa pode adicionar arquivos assim. Se o próprio pacote dele tiver um link, ou uma pasta onde o plugin adiciona um arquivo, o log avisa e o pacote inteiro é deixado de fora. Um mundo que mantém uma configuração dessas também não inicia nesse caso.
 
 O `type` de uma receita pode ser um `recipe_serializer` que um plugin registrou. O servidor só verifica se o arquivo é um objeto com um tipo que ele conhece. Nenhum livro de receitas mostra a receita, mas progressos e tags de receitas podem citá-la. O próprio plugin lê o arquivo com `live_resource`, na [instância live](live-instance.md#data-packs) dele.
 
@@ -833,5 +833,38 @@ O servidor nunca faz uma receita dessas em uma fornalha ou em um cortador de ped
 O servidor guarda cada resposta e só pergunta de novo para outra grade, depois de `/reload` ou quando a instância live começou de novo, então uma resposta só pode depender da entrada. As chamadas vêm sem jogador, e um plugin que falha não produz nada. `live_craft` passa por cima dessas receitas para grades sobre as quais o servidor ainda não perguntou.
 
 Blocos e entidades que guardam o estado na memória e agem a cada tick estão em [Instâncias live](live-instance.md).
+
+## Um datapack próprio {#a-data-pack-of-its-own}
+
+Um plugin também pode criar um datapack enquanto carrega, com tudo o que um datapack pode ter: encantamentos, tipos de dano, tags, receitas, tabelas de loot e o resto, em qualquer namespace. É um segundo datapack, ao lado do que o plugin traz, e `data_pack_put` coloca arquivos nele. Plugins nativos e WASM podem usá-lo. Já `data_pack_file` adiciona arquivos ao datapack que o plugin traz e só funciona em um plugin nativo. O segundo datapack é lido depois dos datapacks do mundo e da pasta `data` do plugin. `/datapack list` o mostra como `plugin/<id>/made`. Ele é criado de novo a cada vez que o plugin carrega, então pode seguir as configurações do plugin.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_put(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_put(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+Em uma tag, o que outros datapacks têm permanece, a menos que o arquivo tenha `"replace": true`.
+
+| Chamada | O que faz | Falha com |
+| --- | --- | --- |
+| `data_pack_put(path, contents)` | Coloca um arquivo no datapack, ou substitui o que o plugin deu para aquele caminho. O JSON precisa ser JSON. O conteúdo é verificado quando o servidor lê seus datapacks. | `missing_capability` sem `registries`. `denied` sem `console` para funções, estruturas, geração de mundos, geradores de desafio e tags de funções, que podem executar comandos. `wrong_phase` depois do carregamento. `bad_argument` para um caminho que um datapack não pode ter, um texto que não é JSON ou um datapack grande demais, com o motivo em `last_error`. |
+| `data_pack_read(folder)` | Dá os arquivos JSON de uma pasta como `tags/item`, com as pastas dentro dela: um composto NBT com uma lista para o ID de cada arquivo, com o arquivo como cada datapack o tem, primeiro o do mais baixo. Inclui os datapacks do Minecraft, os do mundo e os dos plugins carregados antes deste. | `missing_capability` sem `registries`. `wrong_phase` depois do carregamento. `bad_argument` para uma pasta que um datapack não pode ter. |
+
+Se o datapack não puder ser lido quando o servidor iniciar, o servidor registra o motivo, desativa o plugin e inicia sem ele. Com o servidor em execução, o plugin só pode ser recarregado se der os mesmos arquivos. Caso contrário, é preciso reiniciar.
 
 Referência (em inglês): [registry](../../../../../docs/plugins/api/registry.md).

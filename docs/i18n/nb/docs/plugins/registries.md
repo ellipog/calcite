@@ -820,7 +820,7 @@ Datapacken til en plugin lastes etter verdenens datapacks, så filene dens går 
 
 En fil som avhenger av pluginens konfigurasjon, kan lages mens pluginen lastes: `data_pack_file(path, contents)` legger den til i pluginens datapack for denne oppstarten, foran en fil pluginen har med seg på samme sti. Lag filer som endrer verdensgenereringen, ut fra det `worldgen_config_offer` returnerer. Det er konfigurasjonen verdenen beholder, så de nye chunkene passer til de gamle også etter at noen endrer innstillingene.
 
-Verdenen beholder en konfigurasjon som er tilbudt for en dimensjon med navnet, for eksempel `minecraft:overworld`, men ikke en for `*`. Pluginen regnes da som en som genererer dimensjonen: Serveren starter ikke med verdenen hvis pluginen mangler, eller hvis en oppdatering ikke nevner den eldre versjonen i [`continues`](worldgen.md). Bare en plugin som kjører native, kan legge til filer. Hvis dens egen pakke har en lenke i seg, eller en mappe der pluginen legger til en fil, står det i loggen, og hele pakken utelates. En verden som beholder en slik konfigurasjon, starter da heller ikke.
+Verdenen beholder en konfigurasjon som er tilbudt for en dimensjon med navnet, for eksempel `minecraft:overworld`, men ikke en for `*`. Pluginen regnes da som en som genererer dimensjonen: Serveren starter ikke med verdenen hvis pluginen mangler, eller hvis en oppdatering ikke nevner den eldre versjonen i [`continues`](worldgen.md). Bare en plugin som kjører native, kan legge til filer på denne måten. Hvis dens egen pakke har en lenke i seg, eller en mappe der pluginen legger til en fil, står det i loggen, og hele pakken utelates. En verden som beholder en slik konfigurasjon, starter da heller ikke.
 
 En oppskrifts `type` kan være en `recipe_serializer` som en plugin har registrert. Serveren kontrollerer bare at filen er et objekt med en type den kjenner. Ingen oppskriftsbok viser oppskriften, men advancements og oppskriftstagger kan vise til den. Pluginen leser filen selv med `live_resource` fra [live-instansen](live-instance.md#data-packs) sin.
 
@@ -833,5 +833,38 @@ Serveren lager aldri en slik oppskrift i en ovn eller steinkutter. Den lager den
 Serveren beholder hvert svar og spør bare på nytt for et annet rutenett, etter `/reload` eller når live-instansen har startet på nytt. Et svar kan derfor bare avhenge av inndataene. Kallene kommer uten spiller, og en plugin som feiler, gir ingenting. `live_craft` hopper over disse oppskriftene for rutenett serveren ikke har spurt om ennå.
 
 Blokker og entiteter som holder tilstand i minnet og gjør noe hver tick, er beskrevet i [Live-instanser](live-instance.md).
+
+## En egen datapakke {#a-data-pack-of-its-own}
+
+En plugin kan også lage en datapakke mens den lastes inn, med alt en datapakke kan ha: fortryllelser, skadetyper, tagger, oppskrifter, byttetabeller og resten, i alle navnerom. Den kommer i tillegg til pakken pluginen har med seg, og `data_pack_put` legger filer i den. Både native plugins og WASM-plugins kan bruke den. `data_pack_file` legger derimot filer i pakken pluginen har med seg, og virker bare i en native plugin. Den andre pakken leses etter verdenens pakker og pluginens `data`-mappe. `/datapack list` viser den som `plugin/<id>/made`. Den lages på nytt hver gang pluginen lastes inn, så den kan følge pluginens innstillinger.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_put(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_put(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+I en tag blir det andre pakker har, stående, med mindre filen har `"replace": true`.
+
+| Kall | Hva det gjør | Feiler med |
+| --- | --- | --- |
+| `data_pack_put(path, contents)` | Legger en fil i pakken, eller erstatter den pluginen ga for samme bane. JSON må være JSON. Innholdet kontrolleres når serveren leser pakkene sine. | `missing_capability` uten `registries`. `denied` uten `console` for funksjoner, strukturer, verdensgenerering, trial spawnere og tagger for funksjoner, som kan kjøre kommandoer. `wrong_phase` etter innlasting. `bad_argument` for en bane en pakke ikke kan ha, tekst som ikke er JSON, eller en pakke som er for stor, med grunnen i `last_error`. |
+| `data_pack_read(folder)` | Gir JSON-filene i en mappe som `tags/item`, med mappene i den: en NBT-compound med en liste for hver fils ID, av filen slik hver pakke har den, den laveste pakkens først. Den har Minecrafts pakker, verdenens og dem fra pluginene som er lastet inn før denne. | `missing_capability` uten `registries`. `wrong_phase` etter innlasting. `bad_argument` for en mappe en pakke ikke kan ha. |
+
+Hvis pakken ikke kan leses når serveren starter, logger serveren hvorfor, slår av pluginen og starter uten den. Mens serveren kjører, kan pluginen bare lastes på nytt hvis den gir de samme filene. Ellers må serveren startes på nytt.
 
 Se [registre](api/registry.md).

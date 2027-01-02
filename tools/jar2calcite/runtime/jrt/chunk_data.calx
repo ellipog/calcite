@@ -1,0 +1,372 @@
+module jrt.chunk_data
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.biomes.{biome_of, biome_text}
+import jrt.block_data.{block_table, material_state, new_data, state_facts, state_material, state_of}
+import jrt.block_table.{HAS_FLUID, NO_COLLISION}
+import jrt.chunk_host.{biome_named, biome_number}
+import jrt.classes.{BYTE_ARRAY, CHUNK_STATES, CRAFT_BIOME_GRID, CRAFT_CHUNK_DATA, ILLEGAL_ARGUMENT_EXCEPTION, INT_ARRAY, NULL_POINTER_EXCEPTION, OLD_CRAFT_CHUNK_DATA, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{constant_name}
+import jrt.vm.{Vm}
+import jrt.worlds.{get_max_height, get_min_height}
+
+// A chunk that a plugin's generator fills: its blocks by their states' numbers, and its biomes by the
+// server's numbers for them, one for each 4 blocks in every direction. What the server has made of it so
+// far is only read once the plugin looks at it.
+
+// The places of what one has: the blocks and the biomes, and what the server gave of each. Its numbers: the
+// lowest Y, how high it is, and whether the plugin changed either.
+const BLOCKS: usize = 0
+const BIOMES: usize = 1
+const GIVEN_BLOCKS: usize = 2
+const GIVEN_BIOMES: usize = 3
+const LOW: usize = 0
+const TALL: usize = 1
+const BLOCKS_CHANGED: usize = 2
+const BIOMES_CHANGED: usize = 3
+
+fn new_chunk_data(vm: mut Vm, class: i32, low: i32, tall: i32) -> Ref {
+    let o = vm.new_object(class)
+    vm.put_i(o, LOW, low)
+    vm.put_i(o, TALL, tall)
+    return o
+}
+
+/// The chunk the server gives a plugin to fill, with what's in it already.
+pub fn given_data(vm: mut Vm, low: i32, tall: i32, blocks: own List<i8>, biomes: own List<i8>) -> Ref ! Thrown {
+    let o = new_chunk_data(mut vm, CRAFT_CHUNK_DATA, low, tall)
+    try hold(mut vm, o, GIVEN_BLOCKS, blocks)
+    try hold(mut vm, o, GIVEN_BIOMES, biomes)
+    return o
+}
+
+fn hold(vm: mut Vm, data: Ref, place: usize, bytes: own List<i8>) ! Thrown {
+    if bytes.is_empty() { return }
+    let held = try vm.new_bytes(BYTE_ARRAY, 0)
+    vm.set_data(held, Data.Bytes(bytes))
+    vm.put_r(data, place, held)
+}
+
+/// An empty chunk of a world, as plugins from before 1.17.1 make theirs.
+//@ org/bukkit/Server.createChunkData(Lorg/bukkit/World;)Lorg/bukkit/generator/ChunkGenerator$ChunkData;
+//@ org/bukkit/generator/ChunkGenerator.createChunkData(Lorg/bukkit/World;)Lorg/bukkit/generator/ChunkGenerator$ChunkData;
+pub fn empty_data(vm: mut Vm, _this: Ref, world: Ref) -> Ref ! Thrown {
+    let low = try get_min_height(mut vm, world)
+    let high = try get_max_height(mut vm, world)
+    return new_chunk_data(mut vm, OLD_CRAFT_CHUNK_DATA, low, high - low)
+}
+
+/// What such a plugin sets a chunk's biomes in.
+pub fn grid_of(vm: mut Vm, data: Ref) -> Ref {
+    let o = vm.new_object(CRAFT_BIOME_GRID)
+    vm.put_r(o, 0, data)
+    return o
+}
+
+// Reads what the server gave: the values of each section, or one for all of it.
+fn unpacked(vm: Vm, given: Ref, each: usize, out: mut List<i32>) {
+    let Bytes(bytes) = vm.objects[given.page()].value[given.slot()].data else return
+    var at: usize = 0
+    while at < bytes.len() {
+        let one = bytes[at] == 1
+        at += 1
+        if at + (if one { 4 } else { each * 4 }) > bytes.len() { return }
+        if one {
+            let v = whole(bytes, at)
+            for _ in 0..each { out.push(v) }
+            at += 4
+        } else {
+            for i in 0..each { out.push(whole(bytes, at + i * 4)) }
+            at += each * 4
+        }
+    }
+}
+
+fn whole(bytes: List<i8>, at: usize) -> i32 {
+    return i32(u8.wrap(bytes[at])) | (i32(u8.wrap(bytes[at + 1])) << 8) | (i32(u8.wrap(bytes[at + 2])) << 16) | (i32(u8.wrap(bytes[at + 3])) << 24)
+}
+
+// The blocks or the biomes as an array, made of what the server gave the first time.
+fn values(vm: mut Vm, data: Ref, place: usize) -> Ref ! Thrown {
+    let had = try vm.get_r(data, place)
+    if had != NULL { return had }
+    let tall = vm.peek_i(data, TALL)
+    let (given, each) = if place == BLOCKS { (vm.peek_r(data, GIVEN_BLOCKS), 4096i32) } else { (vm.peek_r(data, GIVEN_BIOMES), 64i32) }
+    let count = tall / 16 * each
+    let all = try vm.new_ints(INT_ARRAY, if given == NULL { count } else { 0 })
+    if given != NULL {
+        var out: List<i32> = []
+        out.reserve(usize.wrap(count))
+        unpacked(vm, given, usize.wrap(each), mut out)
+        while out.len() < usize.wrap(count) { out.push(0) }
+        vm.set_data(all, Data.Ints(out))
+    }
+    vm.put_r(data, place, all)
+    return all
+}
+
+// Where a block is among the chunk's, or none for one that isn't in it.
+fn place_of(vm: Vm, data: Ref, x: i32, y: i32, z: i32) -> i32? {
+    let up = y - vm.peek_i(data, LOW)
+    if x < 0 or x > 15 or z < 0 or z > 15 or up < 0 or up >= vm.peek_i(data, TALL) { return none }
+    return some((up * 16 + z) * 16 + x)
+}
+
+fn cell_of(at: i32) -> i32 {
+    // From (y * 16 + z) * 16 + x of a block to (y * 4 + z) * 4 + x of its cell.
+    return ((at >> 10) << 4) | (((at >> 6) & 3) << 2) | ((at >> 2) & 3)
+}
+
+/// The state of a block of the chunk, counted from its lowest corner but for the Y, or none outside of it.
+pub fn data_state(vm: mut Vm, data: Ref, x: i32, y: i32, z: i32) -> i32? ! Thrown {
+    try vm.not_null(data)
+    let at = place_of(vm, data, x, y, z) else return none
+    let all = try values(mut vm, data, BLOCKS)
+    return some(try vm.load_i(all, at))
+}
+
+/// Sets one, where it's in the chunk.
+pub fn put_data_state(vm: mut Vm, data: Ref, x: i32, y: i32, z: i32, state: i32) ! Thrown {
+    try vm.not_null(data)
+    let at = place_of(vm, data, x, y, z) else return
+    let all = try values(mut vm, data, BLOCKS)
+    try vm.store_i(all, at, state)
+    vm.put_i(data, BLOCKS_CHANGED, 1)
+}
+
+/// The state a material's block begins as. Generators set thousands of the same few, so it's looked up once.
+pub fn state_for(vm: mut Vm, material: Ref) -> i32 ! Thrown {
+    if material == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"org.bukkit.Material.createBlockData()\" because \"material\" is null")
+    }
+    let one = vm.single(CHUNK_STATES)
+    if vm.peek_r(one, 0) == NULL {
+        let known = try vm.new_ints(INT_ARRAY, 8192)
+        vm.put_r(one, 0, known)
+    }
+    let known = vm.peek_r(one, 0)
+    let number = vm.peek_i(material, 0)
+    let had = if number < 8192 { try vm.load_i(known, number) } else { 0 }
+    if had > 0 { return had - 1 }
+    let state = (try material_state(mut vm, material)) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Provided material must be a block")
+    if number < 8192 { try vm.store_i(known, number, state + 1) }
+    return state
+}
+
+//@ org/bukkit/generator/ChunkGenerator$ChunkData.getMinHeight()I
+pub fn min_height(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, LOW)
+}
+
+//@ org/bukkit/generator/ChunkGenerator$ChunkData.getMaxHeight()I
+pub fn max_height(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.get_i(this, LOW)) + vm.peek_i(this, TALL)
+}
+
+//@ org/bukkit/generator/ChunkGenerator$ChunkData.setBlock(IIILorg/bukkit/Material;)V
+pub fn set_block(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, material: Ref) ! Thrown {
+    let state = try state_for(mut vm, material)
+    try put_data_state(mut vm, this, x, y, z, state)
+}
+
+//@ org/bukkit/generator/ChunkGenerator$ChunkData.setBlock(IIILorg/bukkit/block/data/BlockData;)V
+pub fn set_block_data(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, data: Ref) ! Thrown {
+    let state = try state_of(vm, data)
+    try put_data_state(mut vm, this, x, y, z, state)
+}
+
+fn fill(vm: mut Vm, this: Ref, from: (i32, i32, i32), to: (i32, i32, i32), state: i32) ! Thrown {
+    try vm.not_null(this)
+    let low = vm.peek_i(this, LOW)
+    let (x0, y0, z0) = (from.0.max(0), from.1.max(low), from.2.max(0))
+    let (x1, y1, z1) = (to.0.min(16), to.1.min(low + vm.peek_i(this, TALL)), to.2.min(16))
+    if x0 >= x1 or y0 >= y1 or z0 >= z1 { return }
+    let all = try values(mut vm, this, BLOCKS)
+    if let Ints(xs) = mut vm.objects[all.page()].value[all.slot()].data {
+        for y in y0 - low..y1 - low {
+            for z in z0..z1 {
+                let row = (y * 16 + z) * 16
+                for x in x0..x1 { xs[usize.wrap(row + x)] = state }
+            }
+        }
+    }
+    vm.put_i(this, BLOCKS_CHANGED, 1)
+}
+
+//@ org/bukkit/generator/ChunkGenerator$ChunkData.setRegion(IIIIIILorg/bukkit/Material;)V
+pub fn set_region(vm: mut Vm, this: Ref, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, material: Ref) ! Thrown {
+    let state = try state_for(mut vm, material)
+    try fill(mut vm, this, (x0, y0, z0), (x1, y1, z1), state)
+}
+
+//@ org/bukkit/generator/ChunkGenerator$ChunkData.setRegion(IIIIIILorg/bukkit/block/data/BlockData;)V
+pub fn set_region_data(vm: mut Vm, this: Ref, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, data: Ref) ! Thrown {
+    let state = try state_of(vm, data)
+    try fill(mut vm, this, (x0, y0, z0), (x1, y1, z1), state)
+}
+
+//@ org/bukkit/generator/ChunkGenerator$ChunkData.getType(III)Lorg/bukkit/Material;
+pub fn get_type(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let state = (try data_state(mut vm, this, x, y, z)) ?? 0
+    return state_material(mut vm, state)
+}
+
+//@ org/bukkit/generator/ChunkGenerator$ChunkData.getBlockData(III)Lorg/bukkit/block/data/BlockData;
+pub fn get_block_data(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let state = (try data_state(mut vm, this, x, y, z)) ?? 0
+    return new_data(mut vm, state)
+}
+
+/// The Y of a column's highest block that counts for a height map, or the one below the chunk.
+pub fn top_of(vm: mut Vm, data: Ref, x: i32, z: i32, map: String) -> i32 ! Thrown {
+    let low = try vm.get_i(data, LOW)
+    if x < 0 or x > 15 or z < 0 or z > 15 { return low - 1 }
+    let all = try values(mut vm, data, BLOCKS)
+    let facts = state_facts(mut vm)
+    let table = block_table(mut vm)
+    let Ints(xs) = vm.objects[all.page()].value[all.slot()].data else return low - 1
+    var up = vm.peek_i(data, TALL) - 1
+    while up >= 0 {
+        let state = xs[usize.wrap((up * 16 + z) * 16 + x)]
+        if state != 0 {
+            let stops = not facts.value.is(state, NO_COLLISION)
+            let counts = match map {
+                "WORLD_SURFACE" | "WORLD_SURFACE_WG" => not is_air(table.value.name_of(state)),
+                "OCEAN_FLOOR" | "OCEAN_FLOOR_WG" => stops,
+                "MOTION_BLOCKING_NO_LEAVES" => (stops or facts.value.is(state, HAS_FLUID)) and not table.value.name_of(state).ends_with("_leaves"),
+                _ => stops or facts.value.is(state, HAS_FLUID),
+            }
+            if counts { return low + up }
+        }
+        up -= 1
+    }
+    return low - 1
+}
+
+fn is_air(name: String) -> bool {
+    return name == "minecraft:air" or name == "minecraft:cave_air" or name == "minecraft:void_air"
+}
+
+//@ org/bukkit/generator/ChunkGenerator$ChunkData.getHeight(Lorg/bukkit/HeightMap;II)I
+pub fn get_height(vm: mut Vm, this: Ref, map: Ref, x: i32, z: i32) -> i32 ! Thrown {
+    let name = try constant_name(vm, map)
+    return try top_of(mut vm, this, x, z, name)
+}
+
+fn too_old(vm: mut Vm) -> Thrown {
+    return vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Unsupported, in older chunk generator api")
+}
+
+//@ org/bukkit/craftbukkit/generator/OldCraftChunkData.getHeight(Lorg/bukkit/HeightMap;II)I
+pub fn no_height(vm: mut Vm, _this: Ref, _map: Ref, _x: i32, _z: i32) -> i32 ! Thrown {
+    fail too_old(mut vm)
+}
+
+//@ org/bukkit/craftbukkit/generator/OldCraftChunkData.getBiome(III)Lorg/bukkit/block/Biome;
+pub fn no_biome(vm: mut Vm, _this: Ref, _x: i32, _y: i32, _z: i32) -> Ref ! Thrown {
+    fail too_old(mut vm)
+}
+
+// Biomes.
+
+//@ org/bukkit/generator/ChunkGenerator$ChunkData.getBiome(III)Lorg/bukkit/block/Biome;
+pub fn data_biome(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let at = place_of(vm, this, x, y, z) else return biome_of(mut vm, "minecraft:plains")
+    let all = try values(mut vm, this, BIOMES)
+    let name = biome_named(mut vm.host, try vm.load_i(all, cell_of(at)))
+    return biome_of(mut vm, name)
+}
+
+/// Sets the biome of the cell that a block of the chunk is in, by the server's number for it.
+pub fn put_data_biome(vm: mut Vm, data: Ref, x: i32, y: i32, z: i32, biome: i32) ! Thrown {
+    let at = place_of(vm, data, x, y, z) else return
+    let all = try values(mut vm, data, BIOMES)
+    try vm.store_i(all, cell_of(at), biome)
+    vm.put_i(data, BIOMES_CHANGED, 1)
+}
+
+/// The server's number for a biome.
+pub fn number_of(vm: mut Vm, biome: Ref) -> i32 ! Thrown {
+    let name = try biome_text(vm, biome)
+    let number = biome_number(mut vm.host, name) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The server has no biome {name}")
+    return number
+}
+
+//@ org/bukkit/generator/ChunkGenerator$BiomeGrid.getBiome(III)Lorg/bukkit/block/Biome;
+pub fn grid_biome(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let data = try vm.get_r(this, 0)
+    return try data_biome(mut vm, data, x, y, z)
+}
+
+//@ org/bukkit/generator/ChunkGenerator$BiomeGrid.getBiome(II)Lorg/bukkit/block/Biome;
+pub fn grid_column(vm: mut Vm, this: Ref, x: i32, z: i32) -> Ref ! Thrown {
+    return try grid_biome(mut vm, this, x, 0, z)
+}
+
+//@ org/bukkit/generator/ChunkGenerator$BiomeGrid.setBiome(IIILorg/bukkit/block/Biome;)V
+pub fn set_grid_biome(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32, biome: Ref) ! Thrown {
+    let data = try vm.get_r(this, 0)
+    let number = try number_of(mut vm, biome)
+    try put_data_biome(mut vm, data, x, y, z, number)
+}
+
+//@ org/bukkit/generator/ChunkGenerator$BiomeGrid.setBiome(IILorg/bukkit/block/Biome;)V
+pub fn set_grid_column(vm: mut Vm, this: Ref, x: i32, z: i32, biome: Ref) ! Thrown {
+    let data = try vm.get_r(this, 0)
+    let number = try number_of(mut vm, biome)
+    let low = vm.peek_i(data, LOW)
+    for i in 0..vm.peek_i(data, TALL) / 4 {
+        try put_data_biome(mut vm, data, x, low + i * 4, z, number)
+    }
+}
+
+// What the server takes.
+
+// The values of each section, or one where they're all the same.
+fn packed(vm: Vm, all: Ref, each: usize) -> List<u8> {
+    var out: List<u8> = []
+    let Ints(xs) = vm.objects[all.page()].value[all.slot()].data else return out
+    var at: usize = 0
+    while at + each <= xs.len() {
+        let first = xs[at]
+        var same = true
+        for i in at..at + each {
+            if xs[i] != first {
+                same = false
+                break
+            }
+        }
+        out.push(if same { 1 } else { 0 })
+        for i in at..at + (if same { 1 } else { each }) {
+            let v = u32.wrap(xs[i])
+            out.push(u8.wrap(v))
+            out.push(u8.wrap(v >> 8))
+            out.push(u8.wrap(v >> 16))
+            out.push(u8.wrap(v >> 24))
+        }
+        at += each
+    }
+    return out
+}
+
+/// The blocks and the biomes as `terrain_make` of the plugin interface takes them, each empty where the
+/// plugin left them as they were.
+pub fn written(vm: Vm, data: Ref) -> (List<u8>, List<u8>) {
+    let blocks = if vm.peek_i(data, BLOCKS_CHANGED) != 0 { packed(vm, vm.peek_r(data, BLOCKS), 4096) } else { [] }
+    let biomes = if vm.peek_i(data, BIOMES_CHANGED) != 0 { packed(vm, vm.peek_r(data, BIOMES), 64) } else { [] }
+    return (blocks, biomes)
+}
+
+/// Whether the plugin set any block in it, or any biome.
+pub fn is_changed(vm: Vm, data: Ref) -> bool {
+    return vm.peek_i(data, BLOCKS_CHANGED) != 0 or vm.peek_i(data, BIOMES_CHANGED) != 0
+}
+
+/// Gives `data` the blocks of another chunk, one a plugin made the old way.
+pub fn take_blocks(vm: mut Vm, data: Ref, other: Ref) ! Thrown {
+    let all = try values(mut vm, other, BLOCKS)
+    vm.put_r(data, BLOCKS, all)
+    vm.put_i(data, BLOCKS_CHANGED, 1)
+}

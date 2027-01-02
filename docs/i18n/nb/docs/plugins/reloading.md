@@ -7,10 +7,12 @@ description: Bytt til en ny versjon av en plugin mens serveren kjører, med /plu
 
 `/plugin reload <id>` erstatter den kjørende versjonen av en plugin med versjonen som nå ligger i `plugins/`, mens spillerne er pålogget. `/plugin reload <id> --cascade` laster deretter inn alle plugins som er avhengige av den, på nytt. Se [tjenester](#services). `/plugin reload all` gjør det samme for alle plugins som kjører, i innlastingsrekkefølge. Servereiere (tillatelsesnivå 4) og konsollen kan kjøre kommandoen.
 
+Kommandoen starter også en plugin som ble [slått av på grunn av feil](capabilities-and-budgets.md#faults), fra filen slik den er nå. Den er like frisk som etter en omstart: Feilene telles fra null, og kommandoene, tillatelsesnodene, oppgavene, bosslinjene og de åpne menyene fra før er borte. De lagrede postene blir værende. Tidligere håndtak til tjenestene gir `stale_handle`, så en plugin som kaller dem, må slå dem opp på nytt. Konsollens `/plugin reload` utløser ikke `command_preprocess` for pluginen den navngir, så en ødelagt plugin ikke teller det som enda en feil.
+
 ## Slik foregår det {#what-happens}
 
 1. Kommandoen svarer med én gang. Hosten klargjør den nye versjonen utenfor ticken. Den finner pluginfilen ut fra ID-en, kontrollerer den og avgjør hvilke rettigheter pluginen får, som ved oppstart. Deretter pakker hosten ut, bygger eller kopierer det native biblioteket, eller kompilerer WASM-modulen.
-2. Ved slutten av en tick får [live-instansen](live-instance.md#the-life-of-an-instance) til den gamle versjonen, hvis den har en, `save` og `stop`. Så kjører `on_unload` i den gamle versjonen, og deretter `on_load` i den nye.
+2. Ved slutten av en tick får [live-instansen](live-instance.md#the-life-of-an-instance) til den gamle versjonen, hvis den har en, `save` og `stop`. Så kjører `on_unload` i den gamle versjonen, og deretter `on_load` i den nye. For en plugin med `follows = "paper"` og `whole_world` kommer `on_unload` før alt dette, med serverens verdener og spillere utlånt til den. Det den gjør der, er gjort før den nye versjonen lastes inn.
 3. Hvis dette lykkes, overtar den nye versjonen plassen i innlastingsrekkefølgen. Funksjonen `@on_reload` kjøres med versjonen den erstattet, og spillerne får det nye kommandotreet.
 4. Operatørene får vite hvilken versjon serveren byttet fra og til og hvor lang tid byttet tok, eller hvorfor det mislyktes.
 
@@ -61,7 +63,7 @@ I følgende tilfeller avviser serveren byttet og lar den gamle versjonen fortset
 - Serveren tar opp eller spiller av inndata. Opptaket kan ikke inneholde ny kode for en plugin.
 - Serveren er i ferd med å stoppe eller starte på nytt.
 - Et annet bytte klargjøres.
-- Pluginen kjører ikke, filen mangler eller to filer har samme ID.
+- Pluginen kjører ikke og ble heller ikke slått av på grunn av feil, filen mangler eller to filer har samme ID.
 - Den kjørende eller den nye versjonen har `reloadable = false` i `plugin.toml`.
 - Pluginen er den lokale identitetsleverandøren som er i bruk, eller den oversetter en aktiv tilkobling.
 - Pluginen er satt i karantene etter krasj, eller en native plugin er lastet inn på nytt 32 ganger i denne serverkjøringen.

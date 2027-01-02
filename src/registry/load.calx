@@ -210,10 +210,11 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
         err(_) => return none,
     }
     let cats = cats_spawn_in(registries)
-    let (structure_spawns, spawns_logs) = match check_structure_types_and_spawns(registries, resources, cats, mut problems, mut read_ok) {
-        ok(pair) => pair,
+    let (structure_spawns, spawns_logs, structures_full) = match check_structure_types_and_spawns(registries, resources, cats, mut problems, mut read_ok) {
+        ok(all) => all,
         err(_) => return none,
     }
+    if let at = registries.find_world(String("worldgen/structure")) { registries.world[at].full = structures_full }
     if not problems.is_empty() {
         log_problems(problems, mut logs)
         return none
@@ -369,6 +370,26 @@ pub fn reload_with_plugins(resources: Resources, old: Registries, lang: own Lang
         return none
     }
     return some(registries)
+}
+
+/// What reads an advancement that comes while the server runs (CAL-2839), with `registries` as they are.
+pub fn advancement_reader(registries: Registries, lang: own Language?) -> Codecs {
+    var codecs = resource_codecs(registries, lang)
+    _ = advancement(mut codecs)
+    codecs.frozen = true
+    codecs.reloaded = true
+    return codecs
+}
+
+/// The advancement `value`, as its codec writes it, or none where it isn't one, or names what isn't there.
+pub fn read_loaded_advancement(reader: Codecs, registries: Registries, value: Json) -> Tag? {
+    let at = reader.find(String("advancement")) else return none
+    var refs = Refs.new()
+    var got = reader.read(at, value, registries, mut refs)
+    if got.error != none or got.thrown != none {
+        return none
+    }
+    return got.value.take()
 }
 
 struct Retagged {
@@ -556,12 +577,15 @@ fn read_trades(codecs: mut Codecs, registries: Registries, resources: Resources,
 struct StructScan {
     cause: String? = none
     spawns: List<u8>? = none
+    // All it says, as NBT, kept for plugins that ask (CAL-2835).
+    full: List<u8>? = none
     read_ok: bool = true
 }
 
 // Single parallel pass over `worldgen/structure/*.json`: validates `type` (CAL-1256) and extracts
 // `calcite:structure_spawns` (CAL-309) in one JSON parse per file, preserving exact log/problem order.
-fn check_structure_types_and_spawns(registries: Registries, resources: Resources, cats: List<String>, problems: mut List<Problem>, read_ok: mut bool) -> (Registry, List<Entry>) ! String {
+// The third is what each says, by its ID in the world registry, for that registry's `full` (CAL-2835).
+fn check_structure_types_and_spawns(registries: Registries, resources: Resources, cats: List<String>, problems: mut List<Problem>, read_ok: mut bool) -> (Registry, List<Entry>, List<List<u8>>) ! String {
     let types = registries.find_builtin(String("worldgen/structure_type"))
     let name = String("worldgen/structure")
     let id = Identifier { namespace: "minecraft", path: name.copy() }
@@ -604,6 +628,8 @@ fn check_structure_types_and_spawns(registries: Registries, resources: Resources
                 none => some("No key type in MapLike[{json_text(Json.Object(members.copy()))}]"),
             }
         }
+        var whole = List<u8>()
+        let kept: List<u8>? = if let ok = Tag.from_json(Json.Object(members.copy())).write_any(mut whole) { some(whole) } else { none }
         let entry_path = files[i].id.path[prefix_len..files[i].id.path.len() - 5]
         let is_cat = cat_set.contains("{files[i].id.namespace}:{entry_path}")
         var sp_bytes: List<u8>? = none
@@ -613,7 +639,12 @@ fn check_structure_types_and_spawns(registries: Registries, resources: Resources
                 sp_bytes = some(out)
             }
         }
-        scanned[i] = StructScan { cause: cause, spawns: sp_bytes }
+        scanned[i] = StructScan { cause: cause, spawns: sp_bytes, full: kept }
+    }
+    let world_at = registries.find_world(name)
+    var full = List<List<u8>>()
+    if let at = world_at {
+        for _ in 0..registries.world[at].entries.len() { full.push(List<u8>()) }
     }
     var r = Registry.new(Identifier { namespace: "calcite", path: "structure_spawns" }, false)
     for i in 0usize..files.len() {
@@ -622,6 +653,11 @@ fn check_structure_types_and_spawns(registries: Registries, resources: Resources
             continue
         }
         let entry = Identifier { namespace: files[i].id.namespace.copy(), path: files[i].id.path[prefix_len..files[i].id.path.len() - 5] }
+        if let at = world_at {
+            if let its = registries.world[at].id(entry) {
+                if let bytes = scanned[i].full.take() { full[usize.wrap(its)] = bytes }
+            }
+        }
         if let cause = scanned[i].cause.take() {
             let pack = resources.pack_id(files[i].pack)
             let exception = "java.lang.IllegalStateException: Failed to parse {entry.to_string()} from pack {pack}\nCaused by: java.lang.IllegalStateException: {cause}"
@@ -632,7 +668,7 @@ fn check_structure_types_and_spawns(registries: Registries, resources: Resources
             r.contents.push(bytes)
         }
     }
-    return (r, spawns_logs)
+    return (r, spawns_logs, full)
 }
 
 /// The structures in `#cats_spawn_in`, by ID, which `CatSpawner` spawns a cat in (CAL-309), as

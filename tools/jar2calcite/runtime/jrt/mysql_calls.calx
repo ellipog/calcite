@@ -1,0 +1,1006 @@
+module jrt.mysql_calls
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{JDBCTYPE, MYSQL_CALL, SQLEXCEPTION}
+import jrt.mysql.{ask, ask_all, has_plain_backslashes, is_open, prepared, set_kind, statement_text}
+import jrt.mysql_asks as asks
+import jrt.mysql_asks.{begin, changed, hold, is_usable, open_result, result_of, run}
+import jrt.mysql_more as more
+import jrt.mysql_binary.{quoted}
+import jrt.mysql_objects as objects
+import jrt.mysql_parts.{Call, Found, Keys, Routine, routine_in, split}
+import jrt.mysql_rest as rest
+import jrt.mysql_rows as rows
+import jrt.object.{box_bool, box_double, box_float, box_int, box_long}
+import jrt.sql.{sql_error, type_number}
+import jrt.vm.{Vm}
+
+// MySQL's `CallableStatement`. What a procedure gives out goes into variables of the connection, which are read
+// right after it, in the same way there and back. A function is a query of one value.
+
+// A call's own reference past a statement's: a result with one row, of what the last call gave out.
+const OUTS: usize = 3
+
+const WRONG_USE: str = "S1009"
+const IS_IN: u8 = 1
+const IS_BOTH: u8 = 2
+const IS_OUT: u8 = 4
+/// What a value is registered as that isn't registered.
+const NOT_REGISTERED: i32 = i32.MIN
+
+// Preparing one.
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.prepareCall(Ljava/lang/String;)Ljava/sql/CallableStatement;
+//~ pausable
+pub fn prepare_call(vm: mut Vm, this: Ref, sql: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    let text = try statement_text(mut vm, sql)
+    let plain = has_plain_backslashes(vm, this)
+    let found = routine_in(text, plain)
+    let routine = found ?? Routine { text: text.copy() }
+    var pieces = split(routine.text, plain)
+    var call = Call { is_function: routine.is_function }
+    if routine.is_function {
+        pieces.insert(0, String())
+        call.modes.push(IS_OUT)
+        call.names.push(String())
+    }
+    var known: List<(u8, String)> = []
+    if not routine.places.is_empty() {
+        known = try parameters_of(mut vm, this, routine)
+    }
+    for place in routine.places {
+        if place < known.len() {
+            call.modes.push(known[place].0)
+            call.names.push(known[place].1.copy())
+        } else {
+            call.modes.push(0)
+            call.names.push(String())
+        }
+    }
+    while call.modes.len() < pieces.len() - 1 {
+        call.modes.push(IS_IN)
+        call.names.push(String())
+    }
+    for _ in call.modes {
+        call.kinds.push(NOT_REGISTERED)
+    }
+    let s = prepared(mut vm, MYSQL_CALL, this, pieces)
+    if let MySql(b) = mut vm.objects[s.page()].value[s.slot()].data {
+        if let Asks(a) = mut b.value {
+            a.call = some(call)
+        }
+    }
+    return s
+}
+
+// A routine's parameters by their place, with nothing at 0. A server that doesn't let the user see them says of
+// none.
+//~ pausable
+fn parameters_of(vm: mut Vm, c: Ref, routine: Routine) -> List<(u8, String)> ! Thrown {
+    let plain = has_plain_backslashes(vm, c)
+    let place = if routine.database.is_empty() { String("DATABASE()") } else { quoted(routine.database, plain) }
+    let kind = if routine.is_function { "FUNCTION" } else { "PROCEDURE" }
+    var out: List<(u8, String)> = [(0, String())]
+    for answer in try ask(mut vm, c, "SELECT PARAMETER_MODE, PARAMETER_NAME FROM INFORMATION_SCHEMA.PARAMETERS WHERE SPECIFIC_SCHEMA = {place} AND SPECIFIC_NAME = {quoted(routine.name, plain)} AND ROUTINE_TYPE = '{kind}' AND ORDINAL_POSITION > 0 ORDER BY ORDINAL_POSITION") {
+        if let Rows(r) = answer {
+            var found = Found.new(r.copy())
+            for i in 1..found.count() + 1 {
+                _ = found.go_to(i64.wrap(i))
+                let mode = match (found.text(0) ?? String()).to_upper_root() {
+                    "OUT" => IS_OUT,
+                    "INOUT" => IS_BOTH,
+                    _ => IS_IN,
+                }
+                out.push((mode, found.text(1) ?? String()))
+            }
+        }
+    }
+    return out
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.prepareCall(Ljava/lang/String;II)Ljava/sql/CallableStatement;
+//~ pausable
+pub fn prepare_call_of(vm: mut Vm, this: Ref, sql: Ref, kind: i32, changes: i32) -> Ref ! Thrown {
+    let s = try prepare_call(mut vm, this, sql)
+    set_kind(mut vm, s, kind, changes)
+    return s
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.prepareCall(Ljava/lang/String;III)Ljava/sql/CallableStatement;
+//~ pausable
+pub fn prepare_call_held(vm: mut Vm, this: Ref, sql: Ref, kind: i32, changes: i32, _holds: i32) -> Ref ! Thrown {
+    return try prepare_call_of(mut vm, this, sql, kind, changes)
+}
+
+// Its parameters.
+
+fn wrong(vm: mut Vm, words: String) -> Thrown {
+    return sql_error(mut vm, SQLEXCEPTION, words, WRONG_USE)
+}
+
+fn call_of(vm: Vm, s: Ref) -> Call {
+    if let MySql(b) = vm.objects[s.page()].value[s.slot()].data {
+        if let Asks(a) = b.value {
+            return a.call.copy() ?? Call {}
+        }
+    }
+    return Call {}
+}
+
+/// Whether a parameter gives something out, as far as the server or the plugin says so.
+fn gives_out(call: Call, i: usize) -> bool {
+    return call.modes[i] & (IS_OUT | IS_BOTH) != 0 or call.kinds[i] != NOT_REGISTERED
+}
+
+fn place_in(vm: mut Vm, call: Call, at: i32) -> usize ! Thrown {
+    if at < 1 or usize.wrap(at) > call.modes.len() {
+        fail wrong(mut vm, "Parameter index of {at} is out of range (1, {call.modes.len()})")
+    }
+    return usize.wrap(at) - 1
+}
+
+/// The number of a parameter by its name.
+fn number_of(vm: mut Vm, this: Ref, name: Ref, is_out: bool) -> i32 ! Thrown {
+    _ = try is_usable(mut vm, this)
+    let text = if name == NULL { String() } else { try vm.text(name) }
+    if text.is_empty() {
+        fail wrong(mut vm, String("Parameter name can not be NULL or zero-length."))
+    }
+    let call = call_of(vm, this)
+    let wanted = text.trim_prefix("@").to_lower_root()
+    let i = call.names.position(|n| n.to_lower_root() == wanted) else fail wrong(mut vm, "No parameter named '{text}'")
+    if is_out and not gives_out(call, i) and call.modes[i] == IS_IN {
+        fail wrong(mut vm, "Parameter named '{text}' is not an OUT parameter")
+    }
+    return i32.wrap(i) + 1
+}
+
+fn register_as(vm: mut Vm, this: Ref, at: i32, kind: i32) ! Thrown {
+    _ = try is_usable(mut vm, this)
+    let call = call_of(vm, this)
+    let i = try place_in(mut vm, call, at)
+    if call.modes[i] == IS_IN {
+        fail wrong(mut vm, "Parameter number {at} is not an OUT parameter")
+    }
+    if let MySql(b) = mut vm.objects[this.page()].value[this.slot()].data {
+        if let Asks(a) = mut b.value {
+            if let its = mut a.call {
+                its.kinds[i] = kind
+            }
+        }
+    }
+}
+
+// The number `java.sql.Types` has for a type. One of another database's is a type of its own there.
+fn number_in(vm: mut Vm, kind: Ref) -> i32 ! Thrown {
+    try vm.not_null(kind)
+    return if vm.is_a(kind, JDBCTYPE) {
+        let boxed = try type_number(mut vm, kind)
+        vm.peek_i(boxed, 0)
+    } else {
+        1111
+    }
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.registerOutParameter(II)V
+pub fn register(vm: mut Vm, this: Ref, at: i32, kind: i32) ! Thrown {
+    try register_as(mut vm, this, at, kind)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.registerOutParameter(III)V
+pub fn register_scaled(vm: mut Vm, this: Ref, at: i32, kind: i32, _scale: i32) ! Thrown {
+    try register_as(mut vm, this, at, kind)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.registerOutParameter(IILjava/lang/String;)V
+pub fn register_named(vm: mut Vm, this: Ref, at: i32, kind: i32, _name: Ref) ! Thrown {
+    try register_as(mut vm, this, at, kind)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.registerOutParameter(ILjava/sql/SQLType;)V
+pub fn register_type(vm: mut Vm, this: Ref, at: i32, kind: Ref) ! Thrown {
+    let n = try number_in(mut vm, kind)
+    try register_as(mut vm, this, at, n)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.registerOutParameter(ILjava/sql/SQLType;I)V
+pub fn register_type_scaled(vm: mut Vm, this: Ref, at: i32, kind: Ref, _scale: i32) ! Thrown {
+    try register_type(mut vm, this, at, kind)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.registerOutParameter(ILjava/sql/SQLType;Ljava/lang/String;)V
+pub fn register_type_named(vm: mut Vm, this: Ref, at: i32, kind: Ref, _name: Ref) ! Thrown {
+    try register_type(mut vm, this, at, kind)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.registerOutParameter(Ljava/lang/String;I)V
+pub fn register_of(vm: mut Vm, this: Ref, name: Ref, kind: i32) ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    try register_as(mut vm, this, at, kind)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.registerOutParameter(Ljava/lang/String;II)V
+pub fn register_scaled_of(vm: mut Vm, this: Ref, name: Ref, kind: i32, _scale: i32) ! Thrown {
+    try register_of(mut vm, this, name, kind)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.registerOutParameter(Ljava/lang/String;ILjava/lang/String;)V
+pub fn register_named_of(vm: mut Vm, this: Ref, name: Ref, kind: i32, _its_name: Ref) ! Thrown {
+    try register_of(mut vm, this, name, kind)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.registerOutParameter(Ljava/lang/String;Ljava/sql/SQLType;)V
+pub fn register_type_of(vm: mut Vm, this: Ref, name: Ref, kind: Ref) ! Thrown {
+    let n = try number_in(mut vm, kind)
+    try register_of(mut vm, this, name, n)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.registerOutParameter(Ljava/lang/String;Ljava/sql/SQLType;I)V
+pub fn register_type_scaled_of(vm: mut Vm, this: Ref, name: Ref, kind: Ref, _scale: i32) ! Thrown {
+    try register_type_of(mut vm, this, name, kind)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.registerOutParameter(Ljava/lang/String;Ljava/sql/SQLType;Ljava/lang/String;)V
+pub fn register_type_named_of(vm: mut Vm, this: Ref, name: Ref, kind: Ref, _its_name: Ref) ! Thrown {
+    try register_type_of(mut vm, this, name, kind)
+}
+
+// Running it.
+
+// What the server is asked: the variables' values for what goes both ways, the call, and what's in them then.
+// Says too whether the first is there.
+fn texts_of(vm: mut Vm, s: Ref, call: Call) -> (List<String>, bool) ! Thrown {
+    var pieces: List<String> = []
+    var values: List<String?> = []
+    let plain = has_plain_backslashes(vm, vm.peek_r(s, 0))
+    if let MySql(b) = vm.objects[s.page()].value[s.slot()].data {
+        if let Asks(a) = b.value {
+            pieces = a.pieces.copy()
+            for value in a.values {
+                values.push(if let v = value { some(v.sql(plain)) } else { none })
+            }
+        }
+    }
+    var text = pieces[0].copy()
+    var before: List<String> = []
+    var after: List<String> = []
+    for (i, value) in values.enumerate() {
+        if i == 0 and call.is_function {
+            // What it gives is the query's own answer.
+        } else if gives_out(call, i) {
+            let variable = "@calcite_{i + 1}"
+            after.push(variable.copy())
+            if let v = value {
+                before.push("{variable} = {v}")
+            } else if call.modes[i] == IS_BOTH {
+                fail missing(mut vm, i + 1)
+            } else {
+                before.push("{variable} = NULL")
+            }
+            text.push_str(variable)
+        } else if let v = value {
+            text.push_str(v)
+        } else {
+            fail missing(mut vm, i + 1)
+        }
+        text.push_str(pieces[i + 1])
+    }
+    if call.is_function or after.is_empty() {
+        return ([text], false)
+    }
+    return (["SET {before.join(", ")}", text, "SELECT {after.join(", ")}"], true)
+}
+
+fn missing(vm: mut Vm, n: usize) -> Thrown {
+    return sql_error(mut vm, SQLEXCEPTION, "No value specified for parameter {n}", "07001")
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.execute()Z
+//~ pausable
+pub fn run_call(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let c = try is_usable(mut vm, this)
+    let call = call_of(vm, this)
+    let (all, has_variables) = try texts_of(mut vm, this, call)
+    vm.put_r(this, OUTS, NULL)
+    if not has_variables and not call.is_function {
+        return try run(mut vm, this, all[0])
+    }
+    try begin(mut vm, this)
+    let (_, given, why) = try ask_all(mut vm, c, this, all)
+    if why != NULL {
+        fail Thrown.Ex(why)
+    }
+    var answers = given
+    if let last = answers.pop() {
+        if let Rows(r) = last {
+            var found = Found.new(r)
+            _ = found.go_to(1)
+            let outs = rows.new_rows(mut vm, this, found, NULL, false)
+            vm.put_r(this, OUTS, outs)
+        }
+    }
+    if has_variables {
+        _ = answers.remove(0)
+    }
+    hold(mut vm, this, answers, Keys.Counted)
+    return open_result(mut vm, this)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.executeQuery()Ljava/sql/ResultSet;
+//~ pausable
+pub fn query_call(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try run_call(mut vm, this)
+    return try result_of(mut vm, this)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.executeLargeUpdate()J
+//~ pausable
+pub fn update_call_large(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    _ = try run_call(mut vm, this)
+    return changed(vm, this)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.executeUpdate()I
+//~ pausable
+pub fn update_call(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap(try update_call_large(mut vm, this))
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.executeBatch()[I
+//~ pausable
+pub fn run_calls(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try is_usable(mut vm, this)
+    if call_of(vm, this).kinds.any(|k| k != NOT_REGISTERED) {
+        fail wrong(mut vm, String("Can't call executeBatch() on CallableStatement with OUTPUT parameters"))
+    }
+    return try asks.run_batch(mut vm, this)
+}
+
+// What it gave out.
+
+// The row with what came out, and the column a parameter has in it.
+fn out_at(vm: mut Vm, this: Ref, at: i32) -> (Ref, i32) ! Thrown {
+    _ = try is_usable(mut vm, this)
+    let outs = vm.peek_r(this, OUTS)
+    let call = call_of(vm, this)
+    if outs == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, if call.modes.is_empty() { "No output parameters registered." } else { "No output parameters returned by procedure." }, if call.modes.is_empty() { WRONG_USE } else { "S1000" })
+    }
+    let i = try place_in(mut vm, call, at)
+    if call.kinds[i] == NOT_REGISTERED {
+        fail wrong(mut vm, "Parameter {at} is not registered as an output parameter")
+    }
+    var column = 1
+    for before in 0..i {
+        if gives_out(call, before) {
+            column += 1
+        }
+    }
+    return (outs, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.wasNull()Z
+pub fn was_null(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    _ = try is_usable(mut vm, this)
+    let outs = vm.peek_r(this, OUTS)
+    return outs != NULL and try rows.was_null(vm, outs)
+}
+
+/// A value as the class of the type it's registered as.
+//@ com/mysql/cj/jdbc/CallableStatement.getObject(I)Ljava/lang/Object;
+pub fn call_get_object(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    let plain = try rows.get_object(mut vm, r, column)
+    if plain == NULL {
+        return NULL
+    }
+    match call_of(vm, this).kinds[usize.wrap(at) - 1] {
+        -7 | 16 => {
+            let v = try rows.get_boolean(mut vm, r, column)
+            return box_bool(mut vm, v)
+        },
+        -6 | 5 | 4 => {
+            let v = try rows.get_int(mut vm, r, column)
+            return box_int(mut vm, v)
+        },
+        -5 => {
+            let v = try rows.get_long(mut vm, r, column)
+            return box_long(mut vm, v)
+        },
+        2 | 3 => return try rows.get_decimal(mut vm, r, column),
+        7 => {
+            let v = try rows.get_float(mut vm, r, column)
+            return box_float(mut vm, v)
+        },
+        6 | 8 => {
+            let v = try rows.get_double(mut vm, r, column)
+            return box_double(mut vm, v)
+        },
+        1 | 12 | -1 | -15 | -9 | -16 => return try rows.get_string(mut vm, r, column),
+        -2 | -3 | -4 => return try rows.get_bytes(mut vm, r, column),
+        91 => return try rows.get_date(mut vm, r, column),
+        92 => return try rows.get_time(mut vm, r, column),
+        93 => return try rows.get_stamp(mut vm, r, column),
+        _ => return plain,
+    }
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getObject(Ljava/lang/String;)Ljava/lang/Object;
+pub fn call_get_object_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_object(mut vm, this, at)
+}
+
+/// Types of one's own there are none of.
+//@ com/mysql/cj/jdbc/CallableStatement.getObject(ILjava/util/Map;)Ljava/lang/Object;
+pub fn call_get_mapped(vm: mut Vm, this: Ref, at: i32, _types: Ref) -> Ref ! Thrown {
+    return try call_get_object(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getObject(Ljava/lang/String;Ljava/util/Map;)Ljava/lang/Object;
+pub fn call_get_mapped_of(vm: mut Vm, this: Ref, name: Ref, _types: Ref) -> Ref ! Thrown {
+    return try call_get_object_of(mut vm, this, name)
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setObject(ILjava/lang/Object;Ljava/sql/SQLType;)V
+pub fn set_as(vm: mut Vm, this: Ref, at: i32, v: Ref, kind: Ref) ! Thrown {
+    try set_as_sized(mut vm, this, at, v, kind, -1)
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setObject(ILjava/lang/Object;Ljava/sql/SQLType;I)V
+pub fn set_as_sized(vm: mut Vm, this: Ref, at: i32, v: Ref, kind: Ref, scale: i32) ! Thrown {
+    let n = try number_in(mut vm, kind)
+    if vm.is_a(kind, JDBCTYPE) {
+        try objects.set_scaled(mut vm, this, at, v, n, scale)
+    } else {
+        try objects.set_object(mut vm, this, at, v)
+    }
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setObject(Ljava/lang/String;Ljava/lang/Object;Ljava/sql/SQLType;)V
+pub fn call_set_as(vm: mut Vm, this: Ref, name: Ref, v: Ref, kind: Ref) ! Thrown {
+    try call_set_as_sized(mut vm, this, name, v, kind, -1)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setObject(Ljava/lang/String;Ljava/lang/Object;Ljava/sql/SQLType;I)V
+pub fn call_set_as_sized(vm: mut Vm, this: Ref, name: Ref, v: Ref, kind: Ref, scale: i32) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try set_as_sized(mut vm, this, at, v, kind, scale)
+}
+
+// The rest are a prepared statement's setters by a parameter's name, and a result's getters by its number and
+// by its name.
+
+//@ com/mysql/cj/jdbc/CallableStatement.setNull(Ljava/lang/String;I)V
+pub fn call_set_null(vm: mut Vm, this: Ref, name: Ref, kind: i32) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_null(mut vm, this, at, kind)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setNull(Ljava/lang/String;ILjava/lang/String;)V
+pub fn call_set_null_named(vm: mut Vm, this: Ref, name: Ref, kind: i32, its_name: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_null_named(mut vm, this, at, kind, its_name)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setString(Ljava/lang/String;Ljava/lang/String;)V
+//@ com/mysql/cj/jdbc/CallableStatement.setNString(Ljava/lang/String;Ljava/lang/String;)V
+pub fn call_set_string(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_string(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setInt(Ljava/lang/String;I)V
+pub fn call_set_int(vm: mut Vm, this: Ref, name: Ref, v: i32) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_int(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setLong(Ljava/lang/String;J)V
+pub fn call_set_long(vm: mut Vm, this: Ref, name: Ref, v: i64) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_long(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setShort(Ljava/lang/String;S)V
+pub fn call_set_short(vm: mut Vm, this: Ref, name: Ref, v: i16) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_short(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setByte(Ljava/lang/String;B)V
+pub fn call_set_byte(vm: mut Vm, this: Ref, name: Ref, v: i8) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_byte(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setBoolean(Ljava/lang/String;Z)V
+pub fn call_set_boolean(vm: mut Vm, this: Ref, name: Ref, v: bool) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_boolean(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setDouble(Ljava/lang/String;D)V
+pub fn call_set_double(vm: mut Vm, this: Ref, name: Ref, v: f64) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_double(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setFloat(Ljava/lang/String;F)V
+pub fn call_set_float(vm: mut Vm, this: Ref, name: Ref, v: f32) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_float(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setBigDecimal(Ljava/lang/String;Ljava/math/BigDecimal;)V
+pub fn call_set_decimal(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_decimal(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setBytes(Ljava/lang/String;[B)V
+pub fn call_set_bytes(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_bytes(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setTimestamp(Ljava/lang/String;Ljava/sql/Timestamp;)V
+pub fn call_set_stamp(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_stamp(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setDate(Ljava/lang/String;Ljava/sql/Date;)V
+pub fn call_set_date(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_date(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setTime(Ljava/lang/String;Ljava/sql/Time;)V
+pub fn call_set_time(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_time(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setBinaryStream(Ljava/lang/String;Ljava/io/InputStream;)V
+//@ com/mysql/cj/jdbc/CallableStatement.setBlob(Ljava/lang/String;Ljava/io/InputStream;)V
+pub fn call_set_stream(vm: mut Vm, this: Ref, name: Ref, from: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_stream(mut vm, this, at, from)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setBinaryStream(Ljava/lang/String;Ljava/io/InputStream;I)V
+pub fn call_set_stream_sized(vm: mut Vm, this: Ref, name: Ref, from: Ref, len: i32) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_stream_sized(mut vm, this, at, from, len)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setBinaryStream(Ljava/lang/String;Ljava/io/InputStream;J)V
+//@ com/mysql/cj/jdbc/CallableStatement.setBlob(Ljava/lang/String;Ljava/io/InputStream;J)V
+pub fn call_set_stream_part(vm: mut Vm, this: Ref, name: Ref, from: Ref, len: i64) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_stream_part(mut vm, this, at, from, len)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setBlob(Ljava/lang/String;Ljava/sql/Blob;)V
+pub fn call_set_blob(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_blob(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setCharacterStream(Ljava/lang/String;Ljava/io/Reader;)V
+//@ com/mysql/cj/jdbc/CallableStatement.setClob(Ljava/lang/String;Ljava/io/Reader;)V
+pub fn call_set_reader(vm: mut Vm, this: Ref, name: Ref, from: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try asks.set_reader(mut vm, this, at, from)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setObject(Ljava/lang/String;Ljava/lang/Object;I)V
+pub fn call_set_typed(vm: mut Vm, this: Ref, name: Ref, v: Ref, kind: i32) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try objects.set_typed(mut vm, this, at, v, kind)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setObject(Ljava/lang/String;Ljava/lang/Object;II)V
+pub fn call_set_scaled(vm: mut Vm, this: Ref, name: Ref, v: Ref, kind: i32, scale: i32) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try objects.set_scaled(mut vm, this, at, v, kind, scale)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setObject(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn call_set_object(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try objects.set_object(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getTimestamp(ILjava/util/Calendar;)Ljava/sql/Timestamp;
+pub fn call_stamp_in(vm: mut Vm, this: Ref, at: i32, calendar: Ref) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try more.stamp_in(mut vm, r, column, calendar)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getTimestamp(Ljava/lang/String;Ljava/util/Calendar;)Ljava/sql/Timestamp;
+pub fn call_stamp_in_of(vm: mut Vm, this: Ref, name: Ref, calendar: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_stamp_in(mut vm, this, at, calendar)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getDate(ILjava/util/Calendar;)Ljava/sql/Date;
+pub fn call_date_in(vm: mut Vm, this: Ref, at: i32, calendar: Ref) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try more.date_in(mut vm, r, column, calendar)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getDate(Ljava/lang/String;Ljava/util/Calendar;)Ljava/sql/Date;
+pub fn call_date_in_of(vm: mut Vm, this: Ref, name: Ref, calendar: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_date_in(mut vm, this, at, calendar)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getTime(ILjava/util/Calendar;)Ljava/sql/Time;
+pub fn call_time_in(vm: mut Vm, this: Ref, at: i32, calendar: Ref) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try more.time_in(mut vm, r, column, calendar)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getTime(Ljava/lang/String;Ljava/util/Calendar;)Ljava/sql/Time;
+pub fn call_time_in_of(vm: mut Vm, this: Ref, name: Ref, calendar: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_time_in(mut vm, this, at, calendar)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setTimestamp(Ljava/lang/String;Ljava/sql/Timestamp;Ljava/util/Calendar;)V
+pub fn call_set_stamp_in(vm: mut Vm, this: Ref, name: Ref, v: Ref, calendar: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try more.set_stamp_in(mut vm, this, at, v, calendar)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setDate(Ljava/lang/String;Ljava/sql/Date;Ljava/util/Calendar;)V
+pub fn call_set_date_in(vm: mut Vm, this: Ref, name: Ref, v: Ref, calendar: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try more.set_date_in(mut vm, this, at, v, calendar)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setTime(Ljava/lang/String;Ljava/sql/Time;Ljava/util/Calendar;)V
+pub fn call_set_time_in(vm: mut Vm, this: Ref, name: Ref, v: Ref, calendar: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try more.set_time_in(mut vm, this, at, v, calendar)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getCharacterStream(I)Ljava/io/Reader;
+//@ com/mysql/cj/jdbc/CallableStatement.getNCharacterStream(I)Ljava/io/Reader;
+pub fn call_get_reader(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try more.get_reader(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getCharacterStream(Ljava/lang/String;)Ljava/io/Reader;
+//@ com/mysql/cj/jdbc/CallableStatement.getNCharacterStream(Ljava/lang/String;)Ljava/io/Reader;
+pub fn call_get_reader_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_reader(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getClob(I)Ljava/sql/Clob;
+pub fn call_get_clob(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try more.get_clob(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getClob(Ljava/lang/String;)Ljava/sql/Clob;
+pub fn call_get_clob_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_clob(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getNClob(I)Ljava/sql/NClob;
+pub fn call_get_nclob(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try more.get_nclob(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getNClob(Ljava/lang/String;)Ljava/sql/NClob;
+pub fn call_get_nclob_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_nclob(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setClob(Ljava/lang/String;Ljava/sql/Clob;)V
+//@ com/mysql/cj/jdbc/CallableStatement.setNClob(Ljava/lang/String;Ljava/sql/NClob;)V
+pub fn call_set_clob(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try more.set_clob(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setCharacterStream(Ljava/lang/String;Ljava/io/Reader;I)V
+pub fn call_set_reader_sized(vm: mut Vm, this: Ref, name: Ref, from: Ref, len: i32) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try more.set_reader_sized(mut vm, this, at, from, len)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setCharacterStream(Ljava/lang/String;Ljava/io/Reader;J)V
+//@ com/mysql/cj/jdbc/CallableStatement.setNCharacterStream(Ljava/lang/String;Ljava/io/Reader;J)V
+//@ com/mysql/cj/jdbc/CallableStatement.setClob(Ljava/lang/String;Ljava/io/Reader;J)V
+//@ com/mysql/cj/jdbc/CallableStatement.setNClob(Ljava/lang/String;Ljava/io/Reader;J)V
+pub fn call_set_reader_part(vm: mut Vm, this: Ref, name: Ref, from: Ref, len: i64) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try more.set_reader_part(mut vm, this, at, from, len)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setNCharacterStream(Ljava/lang/String;Ljava/io/Reader;)V
+//@ com/mysql/cj/jdbc/CallableStatement.setNClob(Ljava/lang/String;Ljava/io/Reader;)V
+pub fn call_set_reader_whole(vm: mut Vm, this: Ref, name: Ref, from: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try more.set_reader_whole(mut vm, this, at, from)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setAsciiStream(Ljava/lang/String;Ljava/io/InputStream;)V
+pub fn call_set_ascii(vm: mut Vm, this: Ref, name: Ref, from: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try more.set_ascii(mut vm, this, at, from)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setAsciiStream(Ljava/lang/String;Ljava/io/InputStream;I)V
+pub fn call_set_ascii_sized(vm: mut Vm, this: Ref, name: Ref, from: Ref, len: i32) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try more.set_ascii_sized(mut vm, this, at, from, len)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setAsciiStream(Ljava/lang/String;Ljava/io/InputStream;J)V
+pub fn call_set_ascii_part(vm: mut Vm, this: Ref, name: Ref, from: Ref, len: i64) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try more.set_ascii_part(mut vm, this, at, from, len)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getBigDecimal(II)Ljava/math/BigDecimal;
+pub fn call_decimal_scaled(vm: mut Vm, this: Ref, at: i32, scale: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try more.decimal_scaled(mut vm, r, column, scale)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getBigDecimal(Ljava/lang/String;I)Ljava/math/BigDecimal;
+pub fn call_decimal_scaled_of(vm: mut Vm, this: Ref, name: Ref, scale: i32) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_decimal_scaled(mut vm, this, at, scale)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getURL(I)Ljava/net/URL;
+pub fn call_get_url(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try more.get_url(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getURL(Ljava/lang/String;)Ljava/net/URL;
+pub fn call_get_url_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_url(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setURL(Ljava/lang/String;Ljava/net/URL;)V
+pub fn call_set_url(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try more.set_url(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getArray(I)Ljava/sql/Array;
+//@ com/mysql/cj/jdbc/CallableStatement.getRef(I)Ljava/sql/Ref;
+//@ com/mysql/cj/jdbc/CallableStatement.getRowId(I)Ljava/sql/RowId;
+pub fn call_no_such_value(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try more.no_such_value(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getArray(Ljava/lang/String;)Ljava/sql/Array;
+//@ com/mysql/cj/jdbc/CallableStatement.getRef(Ljava/lang/String;)Ljava/sql/Ref;
+//@ com/mysql/cj/jdbc/CallableStatement.getRowId(Ljava/lang/String;)Ljava/sql/RowId;
+pub fn call_no_such_value_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_no_such_value(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setRowId(Ljava/lang/String;Ljava/sql/RowId;)V
+pub fn call_no_such_parameter(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try more.no_such_parameter(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getSQLXML(I)Ljava/sql/SQLXML;
+pub fn call_get_xml(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rest.get_xml(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getSQLXML(Ljava/lang/String;)Ljava/sql/SQLXML;
+pub fn call_get_xml_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_xml(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.setSQLXML(Ljava/lang/String;Ljava/sql/SQLXML;)V
+pub fn call_set_xml(vm: mut Vm, this: Ref, name: Ref, v: Ref) ! Thrown {
+    let at = try number_of(mut vm, this, name, false)
+    try rest.set_xml(mut vm, this, at, v)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getString(I)Ljava/lang/String;
+//@ com/mysql/cj/jdbc/CallableStatement.getNString(I)Ljava/lang/String;
+pub fn call_get_string(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_string(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getString(Ljava/lang/String;)Ljava/lang/String;
+//@ com/mysql/cj/jdbc/CallableStatement.getNString(Ljava/lang/String;)Ljava/lang/String;
+pub fn call_get_string_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_string(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getInt(I)I
+pub fn call_get_int(vm: mut Vm, this: Ref, at: i32) -> i32 ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_int(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getInt(Ljava/lang/String;)I
+pub fn call_get_int_of(vm: mut Vm, this: Ref, name: Ref) -> i32 ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_int(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getLong(I)J
+pub fn call_get_long(vm: mut Vm, this: Ref, at: i32) -> i64 ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_long(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getLong(Ljava/lang/String;)J
+pub fn call_get_long_of(vm: mut Vm, this: Ref, name: Ref) -> i64 ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_long(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getShort(I)S
+pub fn call_get_short(vm: mut Vm, this: Ref, at: i32) -> i16 ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_short(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getShort(Ljava/lang/String;)S
+pub fn call_get_short_of(vm: mut Vm, this: Ref, name: Ref) -> i16 ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_short(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getByte(I)B
+pub fn call_get_byte(vm: mut Vm, this: Ref, at: i32) -> i8 ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_byte(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getByte(Ljava/lang/String;)B
+pub fn call_get_byte_of(vm: mut Vm, this: Ref, name: Ref) -> i8 ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_byte(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getDouble(I)D
+pub fn call_get_double(vm: mut Vm, this: Ref, at: i32) -> f64 ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_double(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getDouble(Ljava/lang/String;)D
+pub fn call_get_double_of(vm: mut Vm, this: Ref, name: Ref) -> f64 ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_double(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getFloat(I)F
+pub fn call_get_float(vm: mut Vm, this: Ref, at: i32) -> f32 ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_float(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getFloat(Ljava/lang/String;)F
+pub fn call_get_float_of(vm: mut Vm, this: Ref, name: Ref) -> f32 ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_float(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getBoolean(I)Z
+pub fn call_get_boolean(vm: mut Vm, this: Ref, at: i32) -> bool ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_boolean(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getBoolean(Ljava/lang/String;)Z
+pub fn call_get_boolean_of(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_boolean(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getBytes(I)[B
+pub fn call_get_bytes(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_bytes(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getBytes(Ljava/lang/String;)[B
+pub fn call_get_bytes_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_bytes(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getBlob(I)Ljava/sql/Blob;
+pub fn call_get_blob(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_blob(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getBlob(Ljava/lang/String;)Ljava/sql/Blob;
+pub fn call_get_blob_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_blob(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getBigDecimal(I)Ljava/math/BigDecimal;
+pub fn call_get_decimal(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_decimal(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getBigDecimal(Ljava/lang/String;)Ljava/math/BigDecimal;
+pub fn call_get_decimal_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_decimal(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getTimestamp(I)Ljava/sql/Timestamp;
+pub fn call_get_stamp(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_stamp(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getTimestamp(Ljava/lang/String;)Ljava/sql/Timestamp;
+pub fn call_get_stamp_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_stamp(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getDate(I)Ljava/sql/Date;
+pub fn call_get_date(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_date(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getDate(Ljava/lang/String;)Ljava/sql/Date;
+pub fn call_get_date_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_date(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getTime(I)Ljava/sql/Time;
+pub fn call_get_time(vm: mut Vm, this: Ref, at: i32) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_time(mut vm, r, column)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getTime(Ljava/lang/String;)Ljava/sql/Time;
+pub fn call_get_time_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_time(mut vm, this, at)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getObject(ILjava/lang/Class;)Ljava/lang/Object;
+pub fn call_get_as(vm: mut Vm, this: Ref, at: i32, class: Ref) -> Ref ! Thrown {
+    let (r, column) = try out_at(mut vm, this, at)
+    return try rows.get_as(mut vm, r, column, class)
+}
+
+//@ com/mysql/cj/jdbc/CallableStatement.getObject(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;
+pub fn call_get_as_of(vm: mut Vm, this: Ref, name: Ref, class: Ref) -> Ref ! Thrown {
+    let at = try number_of(mut vm, this, name, true)
+    return try call_get_as(mut vm, this, at, class)
+}

@@ -1,0 +1,518 @@
+module jrt.minecraft_teams
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boards.{Edit, Side}
+import jrt.chat.{COLOR_NAMES, COLOR_VALUES}
+import jrt.classes.{CLIENTBOUND_SET_PLAYER_TEAM_PACKET, HASH_SET, ILLEGAL_STATE_EXCEPTION, MINECRAFT_COLLISION_RULE, MINECRAFT_DISPLAY_SLOT, MINECRAFT_TEAM, MINECRAFT_TEAM_VISIBILITY, TEAM_ACTION, TEAM_COLOR, TEAM_MEMBERS, TEAM_MEMBER_ITERATOR}
+import jrt.component.{each}
+import jrt.enums_bukkit.{constant_at}
+import jrt.game.{component, json_of, whole_one}
+import jrt.minecraft_packets.{Body, Reader, body_in, fill}
+import jrt.minecraft_text.{adventure_text, literal, minecraft_text, text_tag}
+import jrt.object.{new_table, table_put}
+import jrt.optionals.{of_nullable}
+import jrt.packet_ids.{CLIENTBOUND_SET_PLAYER_TEAM}
+import jrt.scoreboards.{edit, refresh, side}
+import jrt.sets
+import jrt.sets.{new_hash_set}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Teams. One that a plugin makes is only the plugin's, to tell clients of in packets, such as one whose members'
+// names don't show. One that a scoreboard gives is that board's own: it's read from there each time, and what's
+// set goes there. `jrt.minecraft_boards` has the boards.
+
+/// The places of a team's name, how it's shown, what's before and after its members' names, those members,
+/// and the two rules it has, each null for the first one there is.
+const NAME: usize = 0
+const SHOWN: usize = 1
+const BEFORE: usize = 2
+const AFTER: usize = 3
+const MEMBERS: usize = 4
+const NAME_TAGS: usize = 5
+const COLLISION: usize = 6
+/// The board it's on, as Bukkit has it, or null for one that's only the plugin's.
+const BOARD: usize = 7
+const DEATH_MESSAGES: usize = 8
+
+/// The places of its options, and of its color: which of the sixteen it is, from one, or 0 for none.
+const OPTIONS: usize = 0
+const COLOR: usize = 1
+
+// Its options: whether its members can hurt each other, and whether they see each other while invisible.
+const HURT: i32 = 1
+const SEE: i32 = 2
+
+// What a packet does with a team.
+const ADD: i32 = 0
+const REMOVE: i32 = 1
+const CHANGE: i32 = 2
+const JOIN: i32 = 3
+const LEAVE: i32 = 4
+
+//@ net/minecraft/world/scores/PlayerTeam.<init>(Lnet/minecraft/world/scores/Scoreboard;Ljava/lang/String;)V
+pub fn init_team(vm: mut Vm, this: Ref, _board: Ref, name: Ref) ! Thrown {
+    vm.put_r(this, NAME, name)
+    let shown = try literal(mut vm, name)
+    vm.put_r(this, SHOWN, shown)
+    let nobody = try new_hash_set(mut vm, 16)
+    vm.put_r(this, MEMBERS, nobody)
+    vm.put_i(this, OPTIONS, HURT | SEE)
+}
+
+/// The team by this name that's on a board.
+pub fn team_on(vm: mut Vm, board: Ref, name: String) -> Ref {
+    let made = vm.new_object(MINECRAFT_TEAM)
+    let text = vm.new_text(name.copy())
+    vm.put_r(made, NAME, text)
+    vm.put_r(made, BOARD, board)
+    return made
+}
+
+// Brings a team up to date with the board it's on, and gives both. Nothing for one that's only the plugin's, as
+// one that was taken off its board is from then on, with what it had last.
+fn now(vm: mut Vm, team: Ref) -> (Ref, Side)? ! Thrown {
+    let board = try vm.get_r(team, BOARD)
+    if board == NULL {
+        return none
+    }
+    try refresh(mut vm, board)
+    let s = side(vm, board, try vm.text(vm.peek_r(team, NAME))) else {
+        vm.put_r(team, BOARD, NULL)
+        return none
+    }
+    for (part, json) in [(SHOWN, s.title.copy()), (BEFORE, s.prefix.copy()), (AFTER, s.suffix.copy())] {
+        let adventure = component(mut vm, some(json.copy()))
+        let text = minecraft_text(mut vm, adventure)
+        vm.put_r(team, part, text)
+    }
+    for (part, class, at) in [(NAME_TAGS, MINECRAFT_TEAM_VISIBILITY, s.name_tags), (DEATH_MESSAGES, MINECRAFT_TEAM_VISIBILITY, s.death_messages), (COLLISION, MINECRAFT_COLLISION_RULE, s.collision)] {
+        let rule = constant_at(mut vm, class, at)
+        vm.put_r(team, part, rule)
+    }
+    let names = new_table(mut vm, HASH_SET, false)
+    for name in s.members {
+        let called = vm.new_text(name.copy())
+        _ = try table_put(mut vm, names, called, NULL)
+    }
+    vm.put_r(team, MEMBERS, names)
+    vm.put_i(team, OPTIONS, (if s.friendly_fire { HURT } else { 0 }) | (if s.sees_invisible { SEE } else { 0 }))
+    vm.put_i(team, COLOR, s.color + 1)
+    return some((board, s))
+}
+
+/// The board a team is on, as Bukkit has it, or null.
+pub fn board_now(vm: mut Vm, team: Ref) -> Ref ! Thrown {
+    return if let (board, _) = try now(mut vm, team) { board } else { NULL }
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.getName()Ljava/lang/String;
+pub fn team_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+/// The names of its members, for a plugin to add to and take from. Those of a team on a board are the board's: who's
+/// added joins the team, and who's taken out leaves it.
+//@ net/minecraft/world/scores/PlayerTeam.getPlayers()Ljava/util/Collection;
+pub fn members(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try board_now(mut vm, this)) == NULL {
+        return vm.peek_r(this, MEMBERS)
+    }
+    let made = vm.new_object(TEAM_MEMBERS)
+    vm.put_r(made, 0, this)
+    return made
+}
+
+/// The set of a team's own, which is the only one that one on no board has.
+pub fn own_members(vm: Vm, team: Ref) -> Ref {
+    return vm.peek_r(team, MEMBERS)
+}
+
+// The team's names as they are now.
+fn names_now(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let team = try vm.get_r(this, 0)
+    _ = try now(mut vm, team)
+    return vm.peek_r(team, MEMBERS)
+}
+
+//@ calcite/TeamMembers.size()I
+pub fn count(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let names = try names_now(mut vm, this)
+    return try (vm.hooks.size)(mut vm, names)
+}
+
+//@ calcite/TeamMembers.contains(Ljava/lang/Object;)Z
+pub fn has_member(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    let names = try names_now(mut vm, this)
+    return try sets.contains(mut vm, names, name)
+}
+
+//@ calcite/TeamMembers.add(Ljava/lang/Object;)Z
+pub fn add_member(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    let is_new = not (try has_member(mut vm, this, name))
+    let team = vm.peek_r(this, 0)
+    if let (board, s) = try now(mut vm, team) {
+        if is_new {
+            let who = try vm.text(name)
+            edit(mut vm, board, Edit.Join(who, s.name))
+        }
+        return is_new
+    }
+    let names = vm.peek_r(team, MEMBERS)
+    return try sets.add(mut vm, names, name)
+}
+
+//@ calcite/TeamMembers.remove(Ljava/lang/Object;)Z
+pub fn drop_member(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    if not (try has_member(mut vm, this, name)) {
+        return false
+    }
+    let team = vm.peek_r(this, 0)
+    if let (board, _) = try now(mut vm, team) {
+        let who = try vm.text(name)
+        edit(mut vm, board, Edit.Leave(who))
+        return true
+    }
+    let names = vm.peek_r(team, MEMBERS)
+    return try sets.remove(mut vm, names, name)
+}
+
+//@ calcite/TeamMembers.clear()V
+pub fn drop_members(vm: mut Vm, this: Ref) ! Thrown {
+    let names = try names_now(mut vm, this)
+    for name in try each(mut vm, names) {
+        _ = try drop_member(mut vm, this, name)
+    }
+}
+
+//@ calcite/TeamMembers.iterator()Ljava/util/Iterator;
+pub fn each_member(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    // Those there are now, so that one can leave on the way.
+    let names = try names_now(mut vm, this)
+    let all = try each(mut vm, names)
+    let list = vm.new_list(all)
+    let left = try (vm.hooks.iterator)(mut vm, list)
+    let made = vm.new_object(TEAM_MEMBER_ITERATOR)
+    vm.put_r(made, 0, this)
+    vm.put_r(made, 1, left)
+    return made
+}
+
+//@ calcite/TeamMemberIterator.hasNext()Z
+pub fn has_next_member(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let left = try vm.get_r(this, 1)
+    return (try (vm.hooks.has_next)(mut vm, left)) != 0
+}
+
+//@ calcite/TeamMemberIterator.next()Ljava/lang/Object;
+pub fn next_member(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let left = try vm.get_r(this, 1)
+    let name = try (vm.hooks.next)(mut vm, left)
+    vm.put_r(this, 2, name)
+    return name
+}
+
+//@ calcite/TeamMemberIterator.remove()V
+pub fn drop_last_member(vm: mut Vm, this: Ref) ! Thrown {
+    let last = try vm.get_r(this, 2)
+    if last == NULL {
+        fail vm.raise_plain(ILLEGAL_STATE_EXCEPTION)
+    }
+    vm.put_r(this, 2, NULL)
+    let names = vm.peek_r(this, 0)
+    _ = try drop_member(mut vm, names, last)
+}
+
+// Its color.
+
+/// An `Optional` of the color of its members' names.
+//@ net/minecraft/world/scores/PlayerTeam.getColor()Ljava/util/Optional;
+pub fn color_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    _ = try now(mut vm, this)
+    let color = vm.peek_i(this, COLOR)
+    let one = constant_at(mut vm, TEAM_COLOR, color - 1)
+    return of_nullable(mut vm, one)
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.setColor(Ljava/util/Optional;)V
+pub fn set_color(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let one = try vm.get_r(to, 0)
+    let color = if one == NULL { 0 } else { vm.peek_i(one, 0) + 1 }
+    if let (board, had) = try now(mut vm, this) {
+        var s = had
+        s.color = color - 1
+        edit(mut vm, board, Edit.SetSide(s))
+    }
+    vm.put_i(this, COLOR, color)
+}
+
+fn color_at(vm: Vm, this: Ref) -> usize ! Thrown {
+    return usize.wrap(try vm.get_i(this, 0))
+}
+
+//@ net/minecraft/world/scores/TeamColor.getSerializedName()Ljava/lang/String;
+pub fn color_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try color_at(vm, this)
+    return vm.new_text(String(COLOR_NAMES[at]))
+}
+
+/// The color by its name in lower case, or null.
+//@ net/minecraft/world/scores/TeamColor.byName(Ljava/lang/String;)Lnet/minecraft/world/scores/TeamColor;
+pub fn color_named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        return NULL
+    }
+    let word = try vm.text(name)
+    let at = COLOR_NAMES.position(|n| n == word) else return NULL
+    return constant_at(mut vm, TEAM_COLOR, i32.wrap(at))
+}
+
+//@ net/minecraft/world/scores/TeamColor.rgb()I
+pub fn color_rgb(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return COLOR_VALUES[try color_at(vm, this)]
+}
+
+/// The sidebar that only the members of a team of this color see.
+//@ net/minecraft/world/scores/TeamColor.displaySlot()Lnet/minecraft/world/scores/DisplaySlot;
+pub fn color_slot(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try color_at(vm, this)
+    return constant_at(mut vm, MINECRAFT_DISPLAY_SLOT, i32.wrap(at) + 3)
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.getDisplayName()Lnet/minecraft/network/chat/Component; = 1
+//@ net/minecraft/world/scores/PlayerTeam.getPlayerPrefix()Lnet/minecraft/network/chat/Component; = 2
+//@ net/minecraft/world/scores/PlayerTeam.getPlayerSuffix()Lnet/minecraft/network/chat/Component; = 3
+pub fn text_of(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
+    _ = try now(mut vm, this)
+    let text = vm.peek_r(this, usize.parse(which) ?? SHOWN)
+    if text != NULL {
+        return text
+    }
+    let nothing = vm.new_text("")
+    return try literal(mut vm, nothing)
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.setDisplayName(Lnet/minecraft/network/chat/Component;)V = 1
+//@ net/minecraft/world/scores/PlayerTeam.setPlayerPrefix(Lnet/minecraft/network/chat/Component;)V = 2
+//@ net/minecraft/world/scores/PlayerTeam.setPlayerSuffix(Lnet/minecraft/network/chat/Component;)V = 3
+pub fn set_text(vm: mut Vm, which: str, this: Ref, to: Ref) ! Thrown {
+    let part = usize.parse(which) ?? SHOWN
+    if part == SHOWN {
+        try vm.not_null(to)
+    }
+    if let (board, had) = try now(mut vm, this) {
+        let words = if to == NULL { NULL } else { try adventure_text(vm, to) }
+        let json = (try json_of(vm, words)) ?? "\"\""
+        let whole = whole_one(vm, words)
+        var s = had
+        match part {
+            SHOWN => {
+                s.title = json
+                s.title_of = whole
+            },
+            BEFORE => {
+                s.prefix = json
+                s.prefix_of = whole
+            },
+            _ => {
+                s.suffix = json
+                s.suffix_of = whole
+            },
+        }
+        edit(mut vm, board, Edit.SetSide(s))
+    }
+    vm.put_r(this, part, to)
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.getNameTagVisibility()Lnet/minecraft/world/scores/Team$Visibility; = 5
+//@ net/minecraft/world/scores/PlayerTeam.getCollisionRule()Lnet/minecraft/world/scores/Team$CollisionRule; = 6
+//@ net/minecraft/world/scores/PlayerTeam.getDeathMessageVisibility()Lnet/minecraft/world/scores/Team$Visibility; = 8
+pub fn rule_of(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
+    _ = try now(mut vm, this)
+    let part = usize.parse(which) ?? NAME_TAGS
+    let rule = vm.peek_r(this, part)
+    return if rule != NULL { rule } else { constant_at(mut vm, if part == COLLISION { MINECRAFT_COLLISION_RULE } else { MINECRAFT_TEAM_VISIBILITY }, 0) }
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.setNameTagVisibility(Lnet/minecraft/world/scores/Team$Visibility;)V = 5
+//@ net/minecraft/world/scores/PlayerTeam.setCollisionRule(Lnet/minecraft/world/scores/Team$CollisionRule;)V = 6
+//@ net/minecraft/world/scores/PlayerTeam.setDeathMessageVisibility(Lnet/minecraft/world/scores/Team$Visibility;)V = 8
+pub fn set_rule(vm: mut Vm, which: str, this: Ref, to: Ref) ! Thrown {
+    let part = usize.parse(which) ?? NAME_TAGS
+    if let (board, had) = try now(mut vm, this) {
+        let at = try vm.get_i(to, 0)
+        var s = had
+        match part {
+            NAME_TAGS => { s.name_tags = at },
+            COLLISION => { s.collision = at },
+            _ => { s.death_messages = at },
+        }
+        edit(mut vm, board, Edit.SetSide(s))
+    }
+    vm.put_r(this, part, to)
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.isAllowFriendlyFire()Z = 1
+//@ net/minecraft/world/scores/PlayerTeam.canSeeFriendlyInvisibles()Z = 2
+pub fn allows(vm: mut Vm, which: str, this: Ref) -> bool ! Thrown {
+    _ = try now(mut vm, this)
+    return vm.peek_i(this, OPTIONS) & (i32.parse(which) ?? HURT) != 0
+}
+
+//@ net/minecraft/world/scores/PlayerTeam.setAllowFriendlyFire(Z)V = 1
+//@ net/minecraft/world/scores/PlayerTeam.setSeeFriendlyInvisibles(Z)V = 2
+pub fn set_allows(vm: mut Vm, which: str, this: Ref, on: bool) ! Thrown {
+    let option = i32.parse(which) ?? HURT
+    if let (board, had) = try now(mut vm, this) {
+        var s = had
+        if option == HURT {
+            s.friendly_fire = on
+        } else {
+            s.sees_invisible = on
+        }
+        edit(mut vm, board, Edit.SetSide(s))
+    }
+    let options = vm.peek_i(this, OPTIONS)
+    vm.put_i(this, OPTIONS, if on { options | option } else { options & ~option })
+}
+
+// The packets of one.
+
+fn packet(vm: mut Vm, body: own Body) -> Ref {
+    let made = vm.new_object(CLIENTBOUND_SET_PLAYER_TEAM_PACKET)
+    fill(mut vm, made, CLIENTBOUND_SET_PLAYER_TEAM, body)
+    return made
+}
+
+// Begins one that does this with a team.
+fn begin(vm: Vm, team: Ref, does: i32) -> Body ! Thrown {
+    var body = Body()
+    body.text(try vm.text(try vm.get_r(team, NAME)))
+    body.byte(does)
+    return body
+}
+
+fn add_names(vm: mut Vm, body: mut Body, names: Ref) ! Thrown {
+    let all = try each(mut vm, names)
+    body.varint(i32.wrap(all.len()))
+    for name in all {
+        body.text(try vm.text(name))
+    }
+}
+
+/// All that a client is told of a team, with its members where it's a new one.
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.createAddOrModifyPacket(Lnet/minecraft/world/scores/PlayerTeam;Z)Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket;
+pub fn add_or_change(vm: mut Vm, team: Ref, is_new: bool) -> Ref ! Thrown {
+    _ = try now(mut vm, team)
+    var body = try begin(vm, team, if is_new { ADD } else { CHANGE })
+    for part in [SHOWN, BEFORE, AFTER] {
+        let text = vm.peek_r(team, part)
+        if text == NULL {
+            body.tag(Tag.String(""))
+        } else {
+            body.tag(try text_tag(vm, text))
+        }
+    }
+    for rule in [NAME_TAGS, COLLISION] {
+        let is = vm.peek_r(team, rule)
+        body.varint(if is == NULL { 0 } else { vm.peek_i(is, 0) })
+    }
+    let color = vm.peek_i(team, COLOR)
+    body.boolean(color > 0)
+    if color > 0 {
+        body.varint(color - 1)
+    }
+    body.byte(vm.peek_i(team, OPTIONS))
+    if is_new {
+        let names = vm.peek_r(team, MEMBERS)
+        try add_names(mut vm, mut body, names)
+    }
+    return packet(mut vm, body)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.createRemovePacket(Lnet/minecraft/world/scores/PlayerTeam;)Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket;
+pub fn removed(vm: mut Vm, team: Ref) -> Ref ! Thrown {
+    let body = try begin(vm, team, REMOVE)
+    return packet(mut vm, body)
+}
+
+/// Some join a team or leave it.
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.createMultiplePlayerPacket(Lnet/minecraft/world/scores/PlayerTeam;Ljava/util/Collection;Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket$Action;)Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket;
+pub fn members_changed(vm: mut Vm, team: Ref, names: Ref, action: Ref) -> Ref ! Thrown {
+    var body = try begin(vm, team, does_with(vm, action))
+    try add_names(mut vm, mut body, names)
+    return packet(mut vm, body)
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.createPlayerPacket(Lnet/minecraft/world/scores/PlayerTeam;Ljava/lang/String;Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket$Action;)Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket;
+pub fn member_changed(vm: mut Vm, team: Ref, name: Ref, action: Ref) -> Ref ! Thrown {
+    var body = try begin(vm, team, does_with(vm, action))
+    body.varint(1)
+    body.text(try vm.text(name))
+    return packet(mut vm, body)
+}
+
+// What a packet does with some members for an action. As on Paper, anything but ADD has them leave.
+fn does_with(vm: Vm, action: Ref) -> i32 {
+    return if action != NULL and vm.peek_i(action, 0) == 0 { JOIN } else { LEAVE }
+}
+
+// What one says.
+
+fn does_in(vm: Vm, this: Ref) -> i32 ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    _ = r.text()
+    return i32(r.byte())
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.getName()Ljava/lang/String;
+pub fn name_in(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    return vm.new_text(r.text())
+}
+
+/// Whether the team comes or goes, or null for what's done to one that's there.
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.getTeamAction()Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket$Action;
+pub fn team_action(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return match try does_in(vm, this) {
+        ADD => constant_at(mut vm, TEAM_ACTION, 0),
+        REMOVE => constant_at(mut vm, TEAM_ACTION, 1),
+        _ => NULL,
+    }
+}
+
+/// Whether members come or go, or null if none do.
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.getPlayerAction()Lnet/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket$Action;
+pub fn member_action(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return match try does_in(vm, this) {
+        ADD | JOIN => constant_at(mut vm, TEAM_ACTION, 0),
+        LEAVE => constant_at(mut vm, TEAM_ACTION, 1),
+        _ => NULL,
+    }
+}
+
+//@ net/minecraft/network/protocol/game/ClientboundSetPlayerTeamPacket.getPlayers()Ljava/util/Collection;
+pub fn members_in(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var r = Reader { bytes: try body_in(vm, this) }
+    _ = r.text()
+    let does = i32(r.byte())
+    var all: List<Ref> = []
+    if does == ADD {
+        for _ in 0..3 {
+            r.skip_tag()
+        }
+        for _ in 0..2 {
+            _ = r.varint()
+        }
+        if r.byte() != 0 {
+            _ = r.varint()
+        }
+        r.skip(1)
+    }
+    if [ADD, JOIN, LEAVE].contains(does) {
+        for _ in 0..r.varint() {
+            all.push(vm.new_text(r.text()))
+        }
+    }
+    return vm.new_list(all)
+}

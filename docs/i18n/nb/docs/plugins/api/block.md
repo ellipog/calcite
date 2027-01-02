@@ -30,7 +30,7 @@ Resultat: `u32`. Blokktilstandens kjøretids-ID.
 
 ## block_set
 
-Setter blokktilstanden på en posisjon slik vanillas `setBlock` gjør med `flags`, når steget som utførte kallet, er over. Bare vellykkede kall endrer blokker. Feil eller tidsavbrudd forkaster endringene. Hvert steg utfører endringene i kallrekkefølge, så verken kallet selv eller senere håndterere i samme steg kan lese dem ennå. En annen verden eller en posisjon utenfor den kallende regionen gir `out_of_region`. Posisjoner over eller under verdenen, ugyldige tilstander og ukjente flagg gir `bad_argument`. En chunk som ikke er ferdig lastet, gir `not_found`. Mer enn 32 768 blokker i ett kall, inkludert tjenestekallene, gir `budget_exceeded`. Kall fra `mob_ai`, `combat`, `block_rules` eller en tilgangsleverandør gir `wrong_phase`. Der en annen plugins boks avviser endringen (`world_guards_set`), blir blokken stående.
+Setter blokktilstanden på en posisjon slik vanillas `setBlock` gjør med `flags`, når steget som utførte kallet, er over. Bare vellykkede kall endrer blokker. Feil eller tidsavbrudd forkaster endringene. Hvert steg utfører endringene i kallrekkefølge, så verken kallet selv eller senere håndterere i samme steg kan lese dem ennå. En annen verden eller en posisjon utenfor den kallende regionen gir `out_of_region`. Posisjoner over eller under verdenen, ugyldige tilstander og ukjente flagg gir `bad_argument`. En chunk som ikke er ferdig lastet, gir `not_found`. Mer enn 32 768 blokker i ett kall, inkludert tjenestekallene, eller 262 144 i omfanget `server`, gir `budget_exceeded`. Kall fra `mob_ai`, `combat`, `block_rules` eller en tilgangsleverandør gir `wrong_phase`. Der en annen plugins boks avviser endringen (`world_guards_set`), blir blokken stående.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -566,3 +566,104 @@ int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `state` | `u32` | Kjøretids-ID-en til blokktilstanden som prøves. |
 
 Resultat: `u32`. Bitene i `BlockCheck`.
+
+## block_look
+
+Biomet, lyset, redstone-signalene og klimaet til en blokk, og om en tilstand kunne stått der. Det er slik verdenen er mens kallet kjører, så det kallet selv gjorde med blokker er ikke med. Gir det `block_get` gir når den ikke kan lese blokken, og det gjelder over og under verdenen også.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 699 | 1.193 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i denne regionen. |
+| `state` | `u32` | Tilstanden `stands` handler om. |
+
+Resultat: [`layout:BlockLook`](types.md#blocklook). Hvordan blokken er.
+
+## block_act
+
+Gjør noe med en blokk slik spillet gjør det, når steget som gjorde kallet er ferdig, i tur og orden med blokkene kallet setter. Gir det samme som `block_set`, og `bad_argument` for noe annet enn det som står her. Uten `console` gir `data` `denied` for de samme blokkene som `block_entity_nbt_merge`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 700 | 1.193 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i denne regionen. |
+| `act` | `bytes` | Et NBT-compound der `act` sier hva. `break` knuser blokken med gjenstanden `tool`, som kan utelates, og lar væsken den holdt bli igjen: med det den slipper for verktøyet hvis `drop` er 1, partiklene og lyden hvis `effect` er det, og erfaringen hvis `experience` er det. `drops` og `contents`, som kan utelates, er lister med gjenstander som faller i stedet for det den slipper og det den inneholder, for en plugin som alt har fortalt sine egne behandlere om dem. `drop_data` og `contents_data` har det hver av dem får, slik `drop_data` i `block_break` har. Er blokken en annen når den knuses, eller inneholder den noe annet, blir alle fire oversett. `meal` bruker beinmel på siden `face`: 0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst. `tick`, `random_tick` og `fluid_tick` ticker den. `data` gir blokkentiteten alle dataene i `data` i stedet for dem den har. `event` viser nivåhendelsen `event` der, med `data` til den, eller med sangen på platen `record`. `biome` gir den biomet med registeroppføringen `biome`. `work` får den til å gjøre det den er til for, etter `what`: `ring` ringer med en klokke på siden `face`, `play` og `stop` starter og stopper platen i en platespiller, `eject` tar den ut, `bloom` får en sculk-katalysator til å spre `charge` med sculk, høyst 32000, fra stedet `at`, en int-array med x, y og z, `shriek` får en sculk-hyler til å varsle spilleren `by`, og `wobble` får en dekorert krukke til å vugge som når noe legges i, eller med `face` 1 som når ingenting gjør det. `by` er håndtaket til en enhet og kan utelates for en klokke. `lid` holder lokket på en kiste, en tønne eller en shulkerboks åpent hvis `open` er 1, som om én spiller til hadde den åpen, og slipper det hvis det er 0. `neighbor` sier fra til den om at blokken ved siden av, som var i tilstanden `state`, er endret. `place` lar den gjøre det den gjør når den settes i stedet for tilstanden `state`. `placed` lar den gjøre det den gjør når den er plassert med gjenstanden `item`, som kan utelates: sette den andre halvdelen av en seng eller en dør, eller la en forsterker se på inngangen sin. |
+
+Returnerer 0 når kallet lykkes.
+
+## block_drops
+
+Hva en blokk ville sluppet hvis den ble knust, uten å knuse den. Det som er tilfeldig, trekkes på nytt hver gang. Gir det `block_get` gir når den ikke kan lese blokken, `budget_exceeded` for mer enn det er plass til, og `bad_argument` for en tilstand som ikke finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 701 | 1.193 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i denne regionen. |
+| `state` | `u32` | Tilstanden til blokken. |
+| `how` | `bytes` | Et NBT-compound: `tool`, gjenstanden den knuses med, `entity`, håndtaket til den som knuser den, `data`, dataene til blokkentiteten, og `contents`, 1 for å få vite hva den inneholder også. Alle kan utelates, og da er dataene de som er der, hvis blokken er det. |
+
+Resultat: `bytes`. Et NBT-compound der `items` er gjenstandene. Hvis det er bedt om, er `contents` gjenstandene en beholder der ville sluppet når den knuses, i den rekkefølgen og de delene de ville falt i. Det utelates for alle andre blokker, for bytte som ikke er trukket ennå, og når det ligger en gjenstand i den som er bundet til en spiller.
+
+## block_outline
+
+Omrisset av en blokktilstand, slik en spiller som ser på den, ser det. `block_facts` har det man kan støte mot.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 707 | 1.193 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Tilstanden. |
+| `x` | `i32` | X for blokken, som flytter noen planter. |
+| `z` | `i32` | Z for blokken. |
+
+Resultat: `bytes`. Det laveste og det høyeste hjørnet av hver av boksene i blokken, seks little-endian `f64` hver.
+
+## block_update
+
+Gjør det som å sette blokken som står der med `flags` ville gjort, uten å sette den, når steget som gjorde kallet er ferdig: Naboene får vite om endringen, spillere som har chunken får blokken, og uten `known_shape` finner blokkene rundt formen sin på nytt. Rett etter at `block_set` satte blokken, er det den som får flaggene, så den settes én gang med alle sammen, men blokken den erstatter gjør ikke det den ellers gjør når den blir borte. Gir det samme som `block_set`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 734 | 1.193 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i denne regionen. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Hva som gjøres. |
+
+Returnerer 0 når kallet lykkes.

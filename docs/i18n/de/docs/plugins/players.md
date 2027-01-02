@@ -124,6 +124,9 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_enchantment_seed(player)` | Liest den Startwert für den Zaubertisch zu Beginn des Rückrufs. | `wrong_phase` ohne Momentaufnahme. `out_of_region`, `stale_handle`. |
 | `player_advancement_done(player, id)` | Gibt an, ob der Spieler einen Fortschritt wie `minecraft:story/root` abgeschlossen hat. Nur bei einem bekannten, noch offenen Fortschritt erhältst du `false`. | `bad_argument` bei ungültiger ID, `not_found` bei unbekanntem Fortschritt. `wrong_phase`, wenn keine Momentaufnahme vorliegt. `out_of_region`, `stale_handle`. |
 | `player_advancement(player, id)` | Der Stand des Spielers bei einem Fortschritt mit dem Zeitpunkt jedes Kriteriums. `AdvancementProgress.read` wertet ihn aus: siehe [Fortschritte](#advancements). | `bad_argument`, `not_found`, `budget_exceeded`, `unsupported`, `out_of_region`, `stale_handle`. |
+| `advancement_ids()`, `advancement_read(id)` | Die IDs aller Fortschritte und die Angaben zu einem davon: Name, Kriterien und Anforderungen, seine Stelle im Baum und wie er angezeigt wird. Server-Scope mit `whole_world`. In einer Region sagen `advancement_list` und `advancement_info` dasselbe: siehe [Fortschritte](#advancements). | `not_found` für einen unbekannten Fortschritt, `wrong_phase` in jedem anderen Scope. |
+| `advancement_load(id, json, keep)`, `advancement_remove(id)` | Einen Fortschritt im laufenden Betrieb hinzufügen und ihn aus dem entfernen, was die Welt behält. Er ist sofort da. Ein Aufruf kann ihn also hinzufügen, vergeben und wieder entfernen, und der Spieler sieht die Einblendung. Nach `/reload` oder einem Neustart ist er weg, außer `keep` hat ihn in der Welt behalten. Server-Scope mit `whole_world` und `world_write`. | `conflict`, wenn die ID vergeben ist, `bad_argument`, wenn es kein Fortschritt ist, `wrong_phase` in jedem anderen Scope. |
+| `player_advancement_read(player, id)`, `player_advancement_change(player, id, criterion, grant)` | Wie weit der Spieler mit einem ist und wann er jedes Kriterium erhalten hat, sowie das Vergeben oder Entziehen eines Kriteriums. Server-Scope mit `whole_world`. | `not_found` für einen unbekannten Fortschritt, `stale_handle`, `wrong_phase` in jedem anderen Scope. |
 | `player_entity(player)` | Die `Entity` des Spielers für `entity_snapshot`. Das Handle verfällt beim Respawn, beim Weltwechsel und beim Verlassen des Servers. | `unsupported`, solange die Spielerentität noch nicht existiert. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | Das Inventar des Spielers für diesen Aufruf. Siehe [Inventare](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | Der Index des ausgewählten Slots in der Schnellzugriffsleiste von `0` bis `8` (wie in `player_inventory`). | `out_of_region`, `stale_handle`. |
@@ -220,6 +223,31 @@ Ein natives Plugin kann den Stand in seiner [Live-Instanz](live-instance.md#play
 Die Berechnungen übernimmt `calcite.experience`. Mit `spendable(xp)` ermittelst du die verfügbaren Punkte eines Spielers, mit `to_reach(level)` die für ein Level insgesamt nötigen Punkte und mit `needed(level)` die Punkte bis zum nächsten Level. `from_points(points)` liefert den zu einer Punktzahl gehörenden `ExperienceStatus`. `spend(ctx, player, points)` zieht die Punkte nur bei ausreichendem Guthaben ab und meldet, ob das gelungen ist. Verwende die Funktion pro Aufruf nur einmal je Spieler, da sie vorgemerkte Änderungen noch nicht sieht. `drop_points(ctx, world, at, points)` lässt Erfahrungskugeln im entsprechenden Wert fallen.
 
 Eine Teleportation löst `"player_teleport"` aus. Das Feld `cause` nennt den Auslöser: Befehl, Enderperle, Chorusfrucht, Portal oder Plugin.
+
+## Spieler ohne Client {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` erstellt einen Spieler, den niemand spielt, für ein Plugin mit `whole_world` und `world_write`. `with` ist ein NBT-Compound: `at`, sein Ort als drei Doubles, und bei Bedarf `yaw`, `pitch`, `textures` und `signature` des Skins, `options`, ein Compound mit den Angaben der gleichnamigen Aktion, sowie `address` und `port`, die `get_client` dann als seine Herkunft nennt.
+
+Er ist ein Spieler wie jeder andere: in der Liste, in der Welt, ein Ziel für Mobs, und er zählt beim Schlafen und für `max-players`, findet aber auch auf einem vollen Server Platz. Die Chunks um ihn herum bleiben geladen. Eine Anmeldung gibt es nicht. Deshalb werden weder Sperren noch die Whitelist geprüft, und er beginnt jedes Mal neu, ohne gespeicherte Daten außer Statistiken und Fortschritten. Ein echter Spieler kann denselben Namen haben. `player_by_name` und Befehle finden dann den, der zuerst kam.
+
+Alle sehen seinen Beitritt. `"player_join"` kommt, wenn der Aufruf vorbei ist. Um solche Spieler von den anderen zu unterscheiden, sieh nach, ob die Antwort der [Abfrage](entities.md#looks) `get_client` `made` enthält.
+
+Dein Plugin gibt ihm seine Ticks, höchstens einen je Tick. Sonst steht er still, auch in der Luft:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+In diesem Tick fällt er, schwimmt und wird geschoben. Mit `forward` darin geht er. `click` lässt ihn benutzen, schlagen und graben, `options` setzt, was ein Client über sich sagen würde, etwa seine Sichtweite, und `leave` lässt ihn gehen. Der [Leitfaden zu Entitäten](entities.md#acts) nennt die Angaben für jede Aktion. Durch einen Sturz nimmt er nur Schaden, wenn dein Plugin ihn zufügt, und er löst nie `"player_move"` oder `"player_slot_change"` aus, da diese von einem Client kommen.
+
+Er geht, wenn dein Plugin ausgeschaltet oder neu geladen wird, und vor einem Hot Restart. Es können 1.000 gleichzeitig da sein.
 
 ## Spielersperren {#player-bans}
 
@@ -329,6 +357,33 @@ Fordert das Manifest `session_op` an, erhält das Plugin diese Berechtigung, sof
 Ab API 1.112 kann ein Plugin mit `world_write` für einen Spieler in seiner Region einen Waffenstillstand mit einem Team der Anzeigetafel einrichten. Mit `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` lassen etwa die Wachen einen Gast passieren. Kreaturen und Rüstungsständer des Teams gelten bei Bündnisprüfungen als Verbündete, etwa bei der Zielwahl und bei Schwungangriffen. Die meisten Mobs, die den Spieler schon verfolgen, geben auf. Sie schlagen nicht zurück, wenn der Spieler sie verletzt, und die Haustiere des Spielers sind nicht Teil des Waffenstillstands. Das Team des Spielers, PvP und die Regeln für direkten Schaden bleiben unverändert. Fehlt das Team, greift die Regel erst, wenn ein Team mit diesem Namen existiert.
 
 Verwende einen Schlüssel im Namensraum deines Plugins mit höchstens 128 Byte. Derselbe Schlüssel ersetzt die Regel. Ein Spieler kann vier Regeln gleichzeitig haben, die aller Plugins zusammengezählt. Eine fünfte ergibt `budget_exceeded`. Spätere Versionen können mehr erlauben. `player_ally_rules(player)` liefert deine Regeln als NBT-Compound im Netzwerkformat, zum Beispiel `{"camp:visit": {team: "keepers"}}`, einschließlich ausstehender Änderungen dieses Aufrufs. Spätere Versionen können Felder ergänzen. `player_remove_ally_rule(player, key)` entfernt eine Regel. Scheitert der Aufruf, werden seine Änderungen verworfen. Die Regeln verfallen, wenn der Spieler die Verbindung trennt, das Plugin gestoppt oder neu geladen wird oder der Server neu startet.
+
+## Scoreboard, Listen und Einstellungen {#the-scoreboard-the-lists-and-the-settings}
+
+Dafür muss das Manifest API 1.193 angeben. Änderungen gelten nach der Rückkehr des Aufrufs, und Lesezugriffe zeigen sie vorher nicht. Ändern kann nur die globale Instanz. `access_read` und `server_settings` funktionieren auch in einer Region.
+
+| Aufruf | Funktion | Fehler |
+| --- | --- | --- |
+| `scoreboard_read()` | Das Scoreboard der Welt als das NBT, das das Spiel speichert: `Objectives`, `PlayerScores`, `DisplaySlots` und `Teams`. Nur für ein Plugin mit `whole_world`. | `wrong_phase` für andere. |
+| `scoreboard_change(changes)` | Führt eine Liste von Änderungen der Reihe nach aus, ohne eine Meldung im Chat. Jede ist ein Compound mit einem `op` aus der Tabelle unten. Erfordert `world_write`. | `bad_layout` für alles außer einer Liste von Compounds. |
+| `access_read(list)` | Die Operatoren, die Whitelist, die gesperrten Spieler oder die gesperrten IP-Adressen, nach `AccessList`. Erfordert `moderation`. | `bad_argument` für eine andere Liste. |
+| `access_change(list, entry, add)` | Fügt einen Eintrag hinzu, auch über einen vorhandenen, oder entfernt ihn und speichert die Liste. `uuid` oder `ip` sagt, wem er gehört. Niemand wird benachrichtigt oder getrennt. Erfordert `moderation`. | `bad_argument` ohne gültige `uuid` oder `ip`. |
+| `server_settings()` | Die Einstellungen, mit denen der Server jetzt läuft, nach ihren Namen in `server.properties`. | |
+| `server_set_setting(name, value)` | Ändert eine Einstellung und schreibt sie in `server.properties`. Erfordert `console`. | `not_found` für eine, die einen Neustart braucht. `bad_argument` für einen unzulässigen Wert. |
+
+Was in einer Änderung fehlt, bleibt, wie es ist. Ein Ziel oder Team, das es noch nicht gibt, wird angelegt. Ein leeres Compound entfernt ein `format` oder den `display_name` eines Punktestands.
+
+| `op` | Felder |
+| --- | --- |
+| `objective` | `name`, `criteria` für ein neues, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, etwa `sidebar`, und `objective`, leer, um keines anzuzeigen |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format` und `locked`, 0, um einen Trigger freizugeben |
+| `reset` | `holder` und `objective`, leer für alle |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` von 0 bis 15 oder -1 für keine, `friendly_fire`, `see_friendly_invisibles` sowie `name_tags`, `death_messages` und `collision` mit den Nummern des Spiels, 0 für immer und 1 für nie |
+| `remove_team` | `name` |
+| `join` | `holder` und der `name` des Teams |
+| `leave` | `holder` |
 
 ## Titel, Nahrung und Bücher {#titles-food-and-books}
 

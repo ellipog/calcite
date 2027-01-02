@@ -1,0 +1,250 @@
+module jrt.minecraft_using
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_PLAYER, EQUIPMENT_SLOT, ITEM_TEMPLATE, MINECRAFT_CHARGED_PROJECTILES, MINECRAFT_ITEM_COOLDOWNS, MINECRAFT_STAT, MINECRAFT_STAT_TYPE, PLAYER_READY_ARROW_EVENT}
+import jrt.component.{each}
+import jrt.component_values.{new_value}
+import jrt.entities.{uuid_of}
+import jrt.enums_bukkit.{known}
+import jrt.events.{new_event}
+import jrt.inventories.{get_item as item_at, get_size}
+import jrt.item_use.{end_using, start_using, wears}
+import jrt.items.{levels_in}
+import jrt.minecraft_handles.{craft_of}
+import jrt.minecraft_items.{around, item_around, item_in, mirror}
+import jrt.minecraft_levels.{world_of_level}
+import jrt.minecraft_living.{is_creative, main_hand, off_hand}
+import jrt.minecraft_registries.{id_of}
+import jrt.minecraft_sounds.{event_key}
+import jrt.minecraft_stacks.{get_item}
+import jrt.player_acts.{count_event}
+import jrt.player_events.{tell}
+import jrt.player_items.{get_inventory, has_item_cooldown}
+import jrt.stack.{Stack}
+import jrt.statistics.{count_at, put_count}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of as world_id}
+import std.nbt.{Tag}
+
+// Players and what they hold by Minecraft's names, as plugins with weapons of their own ask for it: drawing a bow,
+// what it shoots, what wears down, and what that counts for.
+
+const BOW: str = "minecraft:bow"
+const CROSSBOW: str = "minecraft:crossbow"
+
+//@ net/minecraft/world/entity/LivingEntity.startUsingItem(Lnet/minecraft/world/InteractionHand;)V
+pub fn start(vm: mut Vm, this: Ref, hand: Ref) ! Thrown {
+    let place = try vm.get_i(hand, 0)
+    let craft = try craft_of(mut vm, this)
+    let slot = known(mut vm, EQUIPMENT_SLOT, if place == 0 { "HAND" } else { "OFF_HAND" })
+    try start_using(mut vm, craft, slot)
+}
+
+/// It's put down without doing what it does once it's used up, so a bow doesn't shoot.
+//@ net/minecraft/world/entity/LivingEntity.stopUsingItem()V
+pub fn stop(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    try end_using(mut vm, "stop", craft)
+}
+
+// What it shoots.
+
+fn is_arrow(vm: mut Vm, id: String) -> bool {
+    return vm.host.bags.is_tagged("item", "minecraft:arrows", id)
+}
+
+/// What a bow or a crossbow of theirs takes next, and an empty stack for none: what they hold comes before what they
+/// carry, the other hand first, and only from the hands does a crossbow take rockets. In creative it's an arrow where
+/// there's none. A listener can refuse each, and what the other hand holds is asked about once more with all they carry.
+//@ net/minecraft/world/entity/player/Player.getProjectile(Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/item/ItemStack;
+pub fn ammunition(vm: mut Vm, this: Ref, weapon: Ref) -> Ref ! Thrown {
+    let with = (try item_in(vm, weapon)).id.copy()
+    if with != BOW and with != CROSSBOW { return around(mut vm, Stack()) }
+    let craft = try craft_of(mut vm, this)
+    let bow = try mirror(vm, weapon)
+    for hand in [1, 0] {
+        let held = if hand == 1 { try off_hand(mut vm, this) } else { try main_hand(mut vm, this) }
+        let id = (try item_in(vm, held)).id.copy()
+        if (is_arrow(mut vm, id) or (with == CROSSBOW and id == "minecraft:firework_rocket")) and (try may_shoot(mut vm, craft, bow, held)) { return held }
+    }
+    let carried = try get_inventory(mut vm, craft)
+    for slot in 0..try get_size(vm, carried) {
+        let item = try item_at(mut vm, carried, slot)
+        if item == NULL { continue }
+        let one = item_around(mut vm, item)
+        let id = (try item_in(vm, one)).id.copy()
+        if is_arrow(mut vm, id) and (try may_shoot(mut vm, craft, bow, one)) { return one }
+    }
+    let gets_one = try is_creative(mut vm, this)
+    return around(mut vm, if gets_one { Stack { id: "minecraft:arrow", count: 1 } } else { Stack() })
+}
+
+fn may_shoot(vm: mut Vm, player: Ref, bow: Ref, arrow: Ref) -> bool ! Thrown {
+    let its = try mirror(vm, arrow)
+    let event = new_event(mut vm, PLAYER_READY_ARROW_EVENT, player)
+    vm.put_r(event, 2, bow)
+    vm.put_r(event, 3, its)
+    return not tell(mut vm, event)
+}
+
+/// How strong a shot is after so many ticks of drawing: all of it after 20.
+//@ net/minecraft/world/item/BowItem.getPowerForTime(I)F
+pub fn drawn_for(ticks: i32) -> f32 {
+    let share = f32.nearest(ticks) / 20.0f32
+    let power = (share * share + share * 2.0f32) / 3.0f32
+    return if power > 1.0f32 { 1.0f32 } else { power }
+}
+
+/// How many ticks it takes to load a crossbow: 25, and 5 fewer for each level of Quick Charge.
+//@ net/minecraft/world/item/CrossbowItem.getChargeDuration(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/LivingEntity;)I
+pub fn load_time(vm: Vm, item: Ref, _who: Ref) -> i32 ! Thrown {
+    let stack = try item_in(vm, item)
+    let levels = levels_in(stack, "enchantments")
+    let level = levels.find("minecraft:quick_charge")?.as_int() ?? 0
+    return i32.wrap((25 - 5 * level).max(0))
+}
+
+//@ net/minecraft/world/item/CrossbowItem.isCharged(Lnet/minecraft/world/item/ItemStack;)Z
+pub fn is_loaded(vm: Vm, item: Ref) -> bool ! Thrown {
+    let List(all) = (try item_in(vm, item)).part("charged_projectiles") ?? Tag.End else return false
+    return not all.is_empty()
+}
+
+/// What a crossbow is loaded with. The empty ones among them are left out.
+//@ net/minecraft/world/item/component/ChargedProjectiles.ofNonEmpty(Ljava/util/List;)Lnet/minecraft/world/item/component/ChargedProjectiles;
+pub fn loaded_with(vm: mut Vm, items: Ref) -> Ref ! Thrown {
+    var tags: List<Tag> = []
+    for one in try each(mut vm, items) {
+        let stack = try item_in(vm, if vm.is_a(one, ITEM_TEMPLATE) { try vm.get_r(one, 0) } else { one })
+        if let tag = stack.to_nbt() { tags.push(tag) }
+    }
+    return new_value(mut vm, MINECRAFT_CHARGED_PROJECTILES, Tag.List(tags))
+}
+
+// Wear.
+
+/// Wears it down by so much, as whoever holds it does, and `broken` is given the item once that has broken one. In creative
+/// nothing wears. With null for whoever holds it, it wears all the same, and nobody hears of it.
+//@ net/minecraft/world/item/ItemStack.hurtAndBreak(ILnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;Ljava/util/function/Consumer;)V
+pub fn wear(vm: mut Vm, this: Ref, amount: i32, _level: Ref, who: Ref, broken: Ref) ! Thrown {
+    if (try item_in(vm, this)).is_empty() or amount <= 0 { return }
+    let craft = if who == NULL { NULL } else { try craft_of(mut vm, who) }
+    if craft != NULL and vm.is_a(craft, CRAFT_PLAYER) and (try is_creative(mut vm, who)) { return }
+    let kind = try get_item(mut vm, this)
+    let item = try mirror(vm, this)
+    if try wears(mut vm, item, amount, craft) { try (vm.hooks.accept)(mut vm, broken, kind) }
+}
+
+// Waiting to be used again. refs: Bukkit's player.
+
+//@ net/minecraft/world/entity/player/Player.getCooldowns()Lnet/minecraft/world/item/ItemCooldowns;
+pub fn cooldowns(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let made = vm.new_object(MINECRAFT_ITEM_COOLDOWNS)
+    vm.put_r(made, 0, craft)
+    return made
+}
+
+//@ net/minecraft/world/item/ItemCooldowns.isOnCooldown(Lnet/minecraft/world/item/ItemStack;)Z
+pub fn has_to_wait(vm: mut Vm, this: Ref, item: Ref) -> bool ! Thrown {
+    let player = try vm.get_r(this, 0)
+    let its = try mirror(vm, item)
+    return try has_item_cooldown(mut vm, player, its)
+}
+
+// Statistics. refs of a kind of them: its ID as a text. And of one: its kind, and the ID of what's counted.
+
+const KIND: usize = 0
+const OF_WHAT: usize = 1
+
+/// How often each item was used.
+//@ net/minecraft/stats/Stats.ITEM_USED:Lnet/minecraft/stats/StatType;
+pub fn items_used(vm: mut Vm) -> Ref {
+    let made = vm.single(MINECRAFT_STAT_TYPE)
+    if vm.peek_r(made, KIND) == NULL {
+        let id = vm.new_text("minecraft:used")
+        vm.put_r(made, KIND, id)
+    }
+    return made
+}
+
+//@ net/minecraft/stats/StatType.get(Ljava/lang/Object;)Lnet/minecraft/stats/Stat;
+pub fn stat_of(vm: mut Vm, this: Ref, what: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(what)
+    let id = try id_of(mut vm, what)
+    let made = vm.new_object(MINECRAFT_STAT)
+    vm.put_r(made, KIND, this)
+    let text = vm.new_text(id)
+    vm.put_r(made, OF_WHAT, text)
+    return made
+}
+
+//@ net/minecraft/stats/Stat.getType()Lnet/minecraft/stats/StatType;
+pub fn stat_kind(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, KIND)
+}
+
+//@ net/minecraft/world/entity/player/Player.awardStat(Lnet/minecraft/stats/Stat;)V
+pub fn count_one(vm: mut Vm, this: Ref, stat: Ref) ! Thrown {
+    try count(mut vm, this, stat, 1)
+}
+
+/// Listeners hear of it first, and can refuse it.
+//@ net/minecraft/world/entity/player/Player.awardStat(Lnet/minecraft/stats/Stat;I)V
+pub fn count(vm: mut Vm, this: Ref, stat: Ref, by: i32) ! Thrown {
+    let kind = try vm.text(try vm.get_r(try vm.get_r(stat, KIND), KIND))
+    let what = try vm.text(vm.peek_r(stat, OF_WHAT))
+    let craft = try craft_of(mut vm, this)
+    let at = (kind.copy(), what.copy())
+    let was = try count_at(vm, craft, at)
+    let now = i32.wrap((i64(was) + i64(by)).max(0).min(i64(i32.MAX)))
+    let event = count_event(mut vm, craft, kind, what, was, now)
+    if event != NULL and tell(mut vm, event) { return }
+    try put_count(mut vm, craft, at, now)
+}
+
+// Sounds in a world.
+
+/// How far a sound carries at a loudness of 1 or less.
+const NEAR: f64 = 16.0
+
+/// The categories in Minecraft's order, as the server calls them.
+const CATEGORIES: str = "master music record weather block hostile neutral player ambient voice ui"
+
+/// Everybody near hears it but `besides`, which is the player whose own client plays it by itself.
+//@ net/minecraft/world/level/Level.playSound(Lnet/minecraft/world/entity/Entity;DDDLnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FF)V
+pub fn sound_at(vm: mut Vm, this: Ref, besides: Ref, x: f64, y: f64, z: f64, sound: Ref, source: Ref, loud: f32, high: f32) ! Thrown {
+    let world = try world_id(vm, try world_of_level(vm, this))
+    let key = try event_key(vm, sound)
+    let at = try vm.get_i(source, 0)
+    let category = CATEGORIES.split(" ")[usize.wrap(at)].copy()
+    let craft = if besides == NULL { NULL } else { try craft_of(mut vm, besides) }
+    if craft == NULL or not vm.is_a(craft, CRAFT_PLAYER) {
+        vm.host.world_sound(world, key, category, (x, y, z), loud, high)
+        return
+    }
+    let hears_not = try uuid_of(vm, craft)
+    let far = if loud > 1.0f32 { NEAR * f64(loud) } else { NEAR }
+    for who in vm.host.online_players() {
+        if who == hears_not { continue }
+        let there = vm.host.place_of(who) else continue
+        let (dx, dy, dz) = (there.x - x, there.y - y, there.z - z)
+        if there.world != world or dx * dx + dy * dy + dz * dz >= far * far { continue }
+        vm.host.play_sound(who, key.copy(), category.copy(), (x, y, z), loud, high)
+    }
+}
+
+// What a server does by itself whenever a player is somewhere else, so there's nothing left to do when a plugin that
+// put them there says so.
+
+//@ net/minecraft/server/level/ServerChunkCache.move(Lnet/minecraft/server/level/ServerPlayer;)V
+pub fn moved(vm: Vm, this: Ref, player: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(player)
+}
+
+//@ net/minecraft/server/network/ServerGamePacketListenerImpl.resetPosition()V
+pub fn moved_here(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}

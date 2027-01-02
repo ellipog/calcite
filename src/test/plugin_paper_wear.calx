@@ -1,0 +1,275 @@
+/// What `inventory_set` does for a player's inventory as one of their items wears or is repaired (D3118). While a plugin
+/// with `follows = "paper"` runs, the stack is there before that: one put in the item's own slot stays as it was given,
+/// one in another slot is there too, and the item goes on. A trident that's swapped isn't thrown, a crossbow shoots its
+/// other arrows, and a carrot on a stick only leaves a rod where it broke. Without such a plugin the call returns
+/// `conflict` and nothing changes, as `plugin_item_wear` and `plugin_mending` have it too. On native and wasm guests.
+module test.plugin_paper_wear
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundPlayerAction, ServerboundUseItem}
+import protocol.state.{State}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{read_text, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, plugin_host, run_child}
+import world.digging.{RELEASE_USE_ITEM, START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+// Does to the player's inventory what the item says that wears or is repaired, and tells what came of it.
+const BARTER: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.durability.{ItemWear, Mend}
+import calcite.items.{ItemEdit, new_item}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "barter", api: "1.193")
+pub struct Barter {
+    wearing: Wearing
+    mending: Mending
+}
+
+fn mode_of(ctx: RegionCtx, item: ItemEdit) -> String ! AbiError {
+    return if let Tag.String(m) = (try item.data_tag(ctx, "mode")) ?? Tag.End { m.copy() } else { String() }
+}
+
+fn put(ctx: RegionCtx, player: Player, slot: u32, stack: List<u8>) -> String ! AbiError {
+    return match ctx.inventory_set(try ctx.player_inventory(player), slot, stack) { ok => String("put"), err(why) => String(why.name()) }
+}
+
+@on("item_damage")
+pub fn wearing(ctx: RegionCtx, e: Event) ! AbiError {
+    let wear = try ItemWear.read(e)
+    let player = wear.player else return
+    let at = u32.wrap(wear.inventory_slot ?? 0)
+    let hoe = try (try new_item(String("minecraft:golden_hoe"))).build(ctx)
+    let mode = try mode_of(ctx, try wear.item(ctx))
+    let said = match mode {
+        "swap" => try put(ctx, player, at, hoe),
+        "take" => try put(ctx, player, at, []),
+        "beside" => try put(ctx, player, 5, hoe),
+        "same" => try put(ctx, player, at, wear.stack),
+        _ => String("left"),
+    }
+    try ctx.log(LOG_LEVEL_INFO, "wears, {said}")
+}
+
+@on("item_mend")
+pub fn mending(ctx: RegionCtx, e: Event) ! AbiError {
+    var mend = try Mend.read(e)
+    let mode = try mode_of(ctx, try mend.item(ctx))
+    if mode == "swap_sent" { try mend.send_to(ctx, 40) }
+    var said = match mode {
+        "move" | "beside" => try put(ctx, mend.player, 20, mend.stack),
+        "swap_sent" => try put(ctx, mend.player, 40, mend.stack),
+        _ => String("left"),
+    }
+    if mode == "move" { said = "{said}, {try put(ctx, mend.player, 0, [])}" }
+    try ctx.log(LOG_LEVEL_INFO, "mends, {said}")
+}
+"#
+
+// The parts it runs in: native and as WASM, each without a plugin that follows Paper and with one.
+const KEYS: [str; 4] = ["CALCITE_PAPER_WEAR_NATIVE", "CALCITE_PAPER_WEAR_NATIVE_PAPER", "CALCITE_PAPER_WEAR_WASM", "CALCITE_PAPER_WEAR_WASM_PAPER"]
+
+const QUICK: str = ",minecraft:enchantments=\{\"minecraft:efficiency\":255\}"
+const MENDS: str = ",minecraft:enchantments=\{\"minecraft:mending\":1\}"
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn expect(rig: mut Rig, want: String, what: str) {
+    let got = heard(mut rig).join("; ")
+    assert(got == want, "{what}: expected {want}, got {got}")
+}
+
+fn holds(rig: mut Rig, condition: String) -> bool { return answer(mut rig, "execute if {condition}").contains("passed") }
+
+// Whether Steve has `item` in `slot`, with `damage` where that's not negative.
+fn has(rig: mut Rig, slot: str, item: str, damage: i32 = -1) -> bool {
+    let worn = if damage < 0 { String() } else { "[minecraft:damage={damage}]" }
+    return holds(mut rig, "items entity Steve {slot} minecraft:{item}{worn}")
+}
+
+fn moded(item: str, mode: str, damage: i32, more: String = "") -> String {
+    return "minecraft:{item}[minecraft:custom_data=\{\"barter:mode\":\"{mode}\"\},minecraft:damage={damage}{more}]"
+}
+
+// Nothing but Steve, with `items` in his slots.
+fn given(rig: mut Rig, items: List<(str, String)>) {
+    rig.console("kill @e[type=!minecraft:player]")
+    rig.console("clear Steve")
+    for (slot, item) in items { rig.console("item replace entity Steve {slot} with {item}") }
+    rig.tick_n(2)
+    _ = heard(mut rig)
+}
+
+fn digs(rig: mut Rig, sequence: i32) {
+    rig.console("setblock 0 -60 2 minecraft:dirt")
+    rig.tick()
+    rig.send(0, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2u8, sequence: sequence }, State.Play))
+    rig.tick_n(2)
+    assert(holds(mut rig, String("block 0 -60 2 minecraft:air")), "the dirt's still there")
+}
+
+fn uses(rig: mut Rig, sequence: i32) {
+    rig.send(0, packet(ServerboundUseItem { hand: 0, sequence: sequence, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+}
+
+fn shovels(rig: mut Rig, follows: bool) {
+    // What's in the hand and beside it after a block, as the server does as Paper and as it doesn't.
+    for (n, mode, hand, left, beside) in [(0, "swap", "golden_hoe", 0, false), (1, "beside", "diamond_shovel", 6, true), (2, "same", "diamond_shovel", 6, false), (3, "take", "", 0, false)] {
+        given(mut rig, [("weapon.mainhand", moded("diamond_shovel", mode, 5, String(QUICK)))])
+        digs(mut rig, 10 + n)
+        expect(mut rig, String(if follows { "wears, put" } else { "wears, conflict" }), mode)
+        if not follows {
+            assert(has(mut rig, "weapon.mainhand", "diamond_shovel", 6) and not has(mut rig, "container.*", "golden_hoe"), "{mode}: the shovel didn't just wear")
+        } else if hand.is_empty() {
+            assert(not holds(mut rig, String("items entity Steve weapon.mainhand *")), "{mode}: the shovel is back")
+        } else {
+            assert(has(mut rig, "weapon.mainhand", hand, left), "{mode}: no {hand} with {left} in the hand")
+            assert(has(mut rig, "hotbar.5", "golden_hoe") == beside, "{mode}: the hoe beside it")
+        }
+    }
+}
+
+fn shots(rig: mut Rig, follows: bool) {
+    let said = if follows { "wears, put" } else { "wears, conflict" }
+    // What a trident is swapped for isn't thrown as one.
+    given(mut rig, [("weapon.mainhand", moded("trident", "swap", 7))])
+    uses(mut rig, 20)
+    rig.tick_n(14)
+    rig.send(0, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    rig.tick_n(2)
+    expect(mut rig, String(said), "a trident")
+    assert(has(mut rig, "weapon.mainhand", "golden_hoe") == follows, "a trident: the hand")
+    assert(holds(mut rig, String("entity @e[type=trident]")) != follows, "a trident: whether it flies")
+    // A crossbow that's swapped as its first arrow flies shoots the others too, and what's in its place isn't worn for them.
+    let arrow = "\{id:\"minecraft:arrow\",count:1\}"
+    given(mut rig, [("weapon.mainhand", moded("crossbow", "swap", 2, ",minecraft:enchantments=\{\"minecraft:multishot\":1\},minecraft:charged_projectiles=[{arrow},{arrow},{arrow}]"))])
+    uses(mut rig, 21)
+    rig.tick_n(2)
+    expect(mut rig, String(if follows { "wears, put" } else { "wears, conflict; wears, conflict; wears, conflict" }), "a crossbow")
+    assert(has(mut rig, "weapon.mainhand", "golden_hoe", 0) == follows, "a crossbow: the hand")
+    rig.console("scoreboard objectives add shots dummy")
+    rig.console("execute store result score Steve shots if entity @e[type=arrow]")
+    assert(holds(mut rig, String("score Steve shots matches 3")), "a crossbow: an arrow was lost")
+    // A carrot on a stick that's taken away didn't break, so there's no fishing rod. One that breaks leaves one.
+    for (n, mode, damage) in [(0, "take", 0), (1, "", 24)] {
+        given(mut rig, [])
+        rig.console("summon minecraft:pig 0.5 -60 0.5 \{Silent:1b,NoAI:1b,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}")
+        rig.console("ride Steve mount @e[type=pig,limit=1]")
+        rig.console("item replace entity Steve weapon.mainhand with {moded("carrot_on_a_stick", mode, damage)}")
+        rig.tick()
+        uses(mut rig, 22 + n)
+        rig.tick_n(2)
+        let said_of_it = heard(mut rig)
+        assert(said_of_it.len() == 1 and said_of_it[0] == (if mode.is_empty() { "wears, left" } else { said }), "a stick: {said_of_it}")
+        if mode.is_empty() {
+            assert(has(mut rig, "weapon.mainhand", "fishing_rod"), "a stick that broke left no rod")
+        } else if follows {
+            assert(not holds(mut rig, String("items entity Steve weapon.mainhand *")), "a stick that's taken away left something")
+        } else {
+            assert(has(mut rig, "weapon.mainhand", "carrot_on_a_stick", 7), "a stick: it didn't just wear")
+        }
+        rig.console("ride Steve dismount")
+        rig.console("tp Steve 0.5 -60 0.5 0 0")
+        rig.tick()
+        rig.accept_pending(0)
+    }
+}
+
+fn total(rig: mut Rig) -> i32 {
+    let got = answer(mut rig, "data get entity Steve XpTotal")
+    let at = got.find("data: ") else panic("{got}")
+    return i32.parse(got[at + 6..].trim())!
+}
+
+fn mends(rig: mut Rig, follows: bool) {
+    let sword = |mode: str| moded("diamond_sword", mode, 100, String(MENDS))
+    // Each with 20 points, which repair 40. What's in the hand, in slot 20 and in the other hand after, and the points that are Steve's.
+    for (mode, hand, carried, other, gained) in [("move", -1, 100, -1, 20), ("beside", 60, 100, -1, 0), ("swap_sent", 100, -1, 100, 20)] {
+        given(mut rig, [("weapon.mainhand", sword(mode)), ("weapon.offhand", moded("shield", "", 300))])
+        let before = total(mut rig)
+        rig.console("summon minecraft:experience_orb 0.5 -60 0.5 \{Value:20s\}")
+        rig.tick_n(6)
+        let told = if follows { "put" } else { "conflict" }
+        expect(mut rig, if mode == "move" { "mends, {told}, {told}" } else { "mends, {told}" }, mode)
+        let points = total(mut rig) - before
+        if follows {
+            for (slot, damage) in [("weapon.mainhand", hand), ("container.20", carried), ("weapon.offhand", other)] {
+                assert(has(mut rig, slot, "diamond_sword", damage.max(0)) == (damage >= 0), "{mode}: the sword in {slot}")
+            }
+            assert(points == gained, "{mode}: gained {points}")
+        } else {
+            // What it was to be repaired by goes to the sword, or to the shield it's sent to.
+            let is_sent = mode == "swap_sent"
+            assert(has(mut rig, "weapon.mainhand", "diamond_sword", if is_sent { 100 } else { 60 }) and has(mut rig, "weapon.offhand", "shield", if is_sent { 260 } else { 300 }), "{mode}: what's repaired")
+            assert(not holds(mut rig, String("items entity Steve container.20 *")) and points == 0, "{mode}: gained {points}")
+        }
+    }
+}
+
+fn exercise(dir: String, wasm: bool, follows: bool) {
+    let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), [String("barter")], wasm: wasm))
+    assert(host.follows_paper == follows, "whether the server does as Paper")
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "world-{follows}"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    _ = rig.join("Steve")
+    for one in ["spawn_mobs false", "advance_time false", "advance_weather false", "natural_health_regeneration false", "mob_drops false", "block_drops false"] { rig.console("gamerule {one}") }
+    rig.console("gamemode survival Steve")
+    rig.console("fill -8 -61 -8 15 -61 15 minecraft:stone")
+    rig.console("fill -8 -60 -8 15 -50 15 minecraft:air")
+    rig.console("tp Steve 0.5 -60 0.5 0 0")
+    rig.tick()
+    rig.accept_pending(0)
+    rig.tick_n(10)
+    shovels(mut rig, follows)
+    shots(mut rig, follows)
+    mends(mut rig, follows)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    for wasm in [false, true] {
+        for follows in [false, true] {
+            if let dir = variable(String(KEYS[usize.wrap(if wasm { 2 } else { 0 } + if follows { 1 } else { 0 })])) {
+                exercise(dir, wasm, follows)
+                return
+            }
+        }
+    }
+    for wasm in [false, true] {
+        let dir = temp_dir()!
+        assert(build_plugin(dir.copy(), "barter", String(BARTER), "\"events\", \"world_write\"", wasm, "1.193"), "building barter needs calx")
+        for follows in [false, true] {
+            if follows {
+                let manifest = join(dir.copy(), "plugins/barter.toml")
+                let plain = read_text(manifest.copy())!!
+                write_text(manifest, "{plain}follows = \"paper\"\n")!
+            }
+            run_child("plugin_paper_wear", KEYS[usize.wrap(if wasm { 2 } else { 0 } + if follows { 1 } else { 0 })], dir.copy(), keep: true)
+        }
+        remove_dir_all(dir)!
+        println("{if wasm { "wasm" } else { "native" }} swaps as items wear and are repaired")
+    }
+    println("ok")
+}

@@ -203,3 +203,22 @@ int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 Resultat: `bytes`. En namnlös NBT-sammansättning med Int-fälten `target`, `amount`, `spent` och `left` samt Byte-fältet `cancelled`. Mängden begränsas av skadan på målet. Senare hanterare kan ändra förslaget.
+
+## event_levels
+
+Säger på vilka av de sex nivåerna i `EventLevel` pluginen hör en inbyggd händelse som den prenumererar på, i stället för prioriteterna i `event_subscribe`. Det gäller från att anropet är över, även medan servern körs, och en tom mängd gör att pluginen inte anropas för händelsen. På samma nivå går hanterare i den ordning de kom. `early`, `normal` och `late` är desamma som i `Priority`, och `observe` kommer efter alla sex. Varje anrop säger vilka nivåer det gäller: målet är händelsens ID plus mängden gånger 2^40. Nivåer som följer på varandra utan att någon annan lyssnar emellan kommer i ett anrop. En `@on`-hanterare för händelsen anropas för vart och ett av dem.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 754 | 1.193 | region, global, net, server, live | `events` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `event` | `event` | Händelsens ID. En plugins egen händelse ger `bad_argument`, och en som pluginen inte prenumererar på ger `not_found`. |
+| `levels` | [`enum:EventLevel`](types.md#eventlevel) | Bitarna i `EventLevel`, 0 för ingen. Andra bitar ger `bad_argument`. |
+
+Returnerar 0 vid framgång.

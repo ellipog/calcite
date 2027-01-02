@@ -1,0 +1,203 @@
+module jrt.mob_paths
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{PAPER_PATHFINDER, PAPER_PATH_RESULT}
+import jrt.entities.{flag_tag, here, info}
+import jrt.entity_host.{look, walk}
+import jrt.game.{elements, need}
+import jrt.locations.{new_location, spot}
+import jrt.traits.{set_state, state_flag}
+import jrt.vm.{Vm}
+import jrt.worlds.{world_ref}
+import std.nbt.{Tag}
+
+// How mobs find their way. The server looks for a path from where the mob stands, and has it walk one.
+
+/// The places of a path: its points, which of them is next, and whether it gets there.
+const POINTS: usize = 0
+const NEXT: usize = 0
+const REACHES: usize = 1
+
+//@ org/bukkit/entity/Mob.getPathfinder()Lcom/destroystokyo/paper/entity/Pathfinder;
+pub fn pathfinder(vm: mut Vm, this: Ref) -> Ref {
+    let o = vm.new_object(PAPER_PATHFINDER)
+    vm.put_r(o, 0, this)
+    return o
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.getEntity()Lorg/bukkit/entity/Mob;
+pub fn entity(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+/// Has a path go on at the point `to`.
+pub fn set_next(vm: mut Vm, path: Ref, to: i32) ! Thrown {
+    try vm.not_null(path)
+    vm.put_i(path, NEXT, to)
+}
+
+/// What the server says of the path to a place, or of the one it's on where there's none given. Null is none.
+pub fn asked(vm: mut Vm, mob: Ref, to: (f64, f64, f64)?, reach: i32) -> Ref ! Thrown {
+    let e = (try info(mut vm, mob)) else return NULL
+    var fields: List<(str, Tag)> = []
+    if let (x, y, z) = to {
+        fields.push(("to", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)])))
+        fields.push(("reach", Tag.Int(reach)))
+    }
+    let who = (try here(mut vm, mob)) else return NULL
+    let said = look(vm.host, who, "get_path", fields) ?? Tag.End
+    let Tag.IntArray(nodes) = said.get("nodes") ?? Tag.End else return NULL
+    if nodes.is_empty() {
+        return NULL
+    }
+    let world = world_ref(mut vm, e.place.world.copy())
+    var places: List<Ref> = []
+    for i in 0..nodes.len() / 3 {
+        places.push(new_location(mut vm, world, (f64(nodes[i * 3]), f64(nodes[i * 3 + 1]), f64(nodes[i * 3 + 2])), 0.0f32, 0.0f32))
+    }
+    let list = vm.new_list(places)
+    let o = vm.new_object(PAPER_PATH_RESULT)
+    vm.put_r(o, POINTS, list)
+    vm.put_i(o, NEXT, i32.wrap((said.get("next") ?? Tag.End).as_int() ?? 0))
+    vm.put_i(o, REACHES, i32.wrap((said.get("reached") ?? Tag.End).as_int() ?? 0))
+    return o
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.getCurrentPath()Lcom/destroystokyo/paper/entity/Pathfinder$PathResult;
+pub fn current_path(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let mob = try vm.get_r(this, 0)
+    return try asked(mut vm, mob, none, 0)
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.hasPath()Z
+pub fn has_path(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try current_path(mut vm, this)) != NULL
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.stopPathfinding()V
+pub fn stop(vm: mut Vm, this: Ref) ! Thrown {
+    let held = try vm.get_r(this, 0)
+    let who = (try here(mut vm, held)) else return
+    _ = walk(mut vm.host, who, none, 1.0)
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.findPath(Lorg/bukkit/Location;I)Lcom/destroystokyo/paper/entity/Pathfinder$PathResult;
+pub fn find_within(vm: mut Vm, this: Ref, to: Ref, reach: i32) -> Ref ! Thrown {
+    try need(mut vm, to, "Location can not be null")
+    let at = try spot(vm, to)
+    let held = try vm.get_r(this, 0)
+    return try asked(mut vm, held, some(at), reach.max(0))
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.findPath(Lorg/bukkit/Location;)Lcom/destroystokyo/paper/entity/Pathfinder$PathResult;
+pub fn find(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try find_within(mut vm, this, to, 0)
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.findPath(Lorg/bukkit/entity/Entity;I)Lcom/destroystokyo/paper/entity/Pathfinder$PathResult;
+pub fn find_entity_within(vm: mut Vm, this: Ref, to: Ref, reach: i32) -> Ref ! Thrown {
+    try need(mut vm, to, "Target can not be null")
+    let e = (try info(mut vm, to)) else return NULL
+    let held = try vm.get_r(this, 0)
+    return try asked(mut vm, held, some((e.place.x, e.place.y, e.place.z)), reach.max(0))
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.findPath(Lorg/bukkit/entity/Entity;)Lcom/destroystokyo/paper/entity/Pathfinder$PathResult;
+//@ com/destroystokyo/paper/entity/Pathfinder.findPath(Lorg/bukkit/entity/LivingEntity;)Lcom/destroystokyo/paper/entity/Pathfinder$PathResult;
+pub fn find_entity(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try find_entity_within(mut vm, this, to, 0)
+}
+
+// Has it walk to where a path ends, which is a place it does get to.
+fn follow(vm: mut Vm, this: Ref, path: Ref, speed: f64) -> bool ! Thrown {
+    let end = try final_point(mut vm, path)
+    if end == NULL {
+        return false
+    }
+    let (x, y, z) = try spot(vm, end)
+    let held = try vm.get_r(this, 0)
+    let who = (try here(mut vm, held)) else return false
+    return walk(mut vm.host, who, some((x, y, z)), speed)
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.moveTo(Lcom/destroystokyo/paper/entity/Pathfinder$PathResult;D)Z
+pub fn move_path(vm: mut Vm, this: Ref, path: Ref, speed: f64) -> bool ! Thrown {
+    try need(mut vm, path, "PathResult can not be null")
+    return try follow(mut vm, this, path, speed)
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.moveTo(Lcom/destroystokyo/paper/entity/Pathfinder$PathResult;)Z
+pub fn move_path_usual(vm: mut Vm, this: Ref, path: Ref) -> bool ! Thrown {
+    return try move_path(mut vm, this, path, 1.0)
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.moveTo(Lorg/bukkit/Location;D)Z
+pub fn move_to(vm: mut Vm, this: Ref, to: Ref, speed: f64) -> bool ! Thrown {
+    let path = try find(mut vm, this, to)
+    return path != NULL and (try follow(mut vm, this, path, speed))
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.moveTo(Lorg/bukkit/Location;)Z
+pub fn move_to_usual(vm: mut Vm, this: Ref, to: Ref) -> bool ! Thrown {
+    return try move_to(mut vm, this, to, 1.0)
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.moveTo(Lorg/bukkit/entity/Entity;D)Z
+//@ com/destroystokyo/paper/entity/Pathfinder.moveTo(Lorg/bukkit/entity/LivingEntity;D)Z
+pub fn move_to_entity(vm: mut Vm, this: Ref, to: Ref, speed: f64) -> bool ! Thrown {
+    let path = try find_entity(mut vm, this, to)
+    return path != NULL and (try follow(mut vm, this, path, speed))
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.moveTo(Lorg/bukkit/entity/Entity;)Z
+//@ com/destroystokyo/paper/entity/Pathfinder.moveTo(Lorg/bukkit/entity/LivingEntity;)Z
+pub fn move_to_entity_usual(vm: mut Vm, this: Ref, to: Ref) -> bool ! Thrown {
+    return try move_to_entity(mut vm, this, to, 1.0)
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.canFloat()Z = floats
+//@ com/destroystokyo/paper/entity/Pathfinder.canOpenDoors()Z = opens_doors
+//@ com/destroystokyo/paper/entity/Pathfinder.canPassDoors()Z = passes_doors
+pub fn may(vm: mut Vm, what: str, this: Ref) -> bool ! Thrown {
+    let held = try vm.get_r(this, 0)
+    return try state_flag(mut vm, what, held)
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder.setCanFloat(Z)V = floats
+//@ com/destroystokyo/paper/entity/Pathfinder.setCanOpenDoors(Z)V = opens_doors
+//@ com/destroystokyo/paper/entity/Pathfinder.setCanPassDoors(Z)V = passes_doors
+pub fn set_may(vm: mut Vm, what: str, this: Ref, on: bool) ! Thrown {
+    let held = try vm.get_r(this, 0)
+    try set_state(mut vm, held, what, flag_tag(on))
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder$PathResult.getPoints()Ljava/util/List;
+pub fn points(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, POINTS)
+}
+
+/// Past the last one once it's there.
+//@ com/destroystokyo/paper/entity/Pathfinder$PathResult.getNextPointIndex()I
+pub fn next_index(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, NEXT)
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder$PathResult.getNextPoint()Lorg/bukkit/Location;
+pub fn next_point(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, NEXT)
+    let held = vm.peek_r(this, POINTS)
+    let all = try elements(mut vm, held)
+    return if at >= 0 and usize.wrap(at) < all.len() { all[usize.wrap(at)] } else { NULL }
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder$PathResult.getFinalPoint()Lorg/bukkit/Location;
+pub fn final_point(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let held = try vm.get_r(this, POINTS)
+    let all = try elements(mut vm, held)
+    return if all.is_empty() { NULL } else { all[all.len() - 1] }
+}
+
+//@ com/destroystokyo/paper/entity/Pathfinder$PathResult.canReachFinalPoint()Z
+pub fn reaches(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, REACHES)) != 0
+}

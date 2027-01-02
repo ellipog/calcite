@@ -1,0 +1,198 @@
+/// What comes into a player's sight and goes out of it, for a converted plugin on a live server (CAL-2835), as recorded
+/// on Paper 26.4.1: `PlayerTrackEntityEvent` once for each, before the client hears of it, and `PlayerUntrackEntityEvent`.
+/// A refused one isn't asked of again until the player has been away. One that goes as it's asked of is never shown, one
+/// that's moved or hurt in that tick is shown as it is after, and what rides a refused vehicle is shown without it.
+module test.plugin_java_sights
+
+import protocol.play.{ClientboundAddEntity, ClientboundSetEntityData, ClientboundSetPassengers}
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{chunks_received}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+on PlayerTrackEntityEvent
+  log "sees", e.getPlayer().getName(), e.getEntity().getType(), e.getEntity().isValid()
+  if e.getEntity().getScoreboardTags().contains("blind")
+    e.setCancelled(true)
+  end
+  if e.getEntity().getScoreboardTags().contains("going")
+    e.getEntity().remove()
+  end
+  if e.getEntity().getScoreboardTags().contains("changing")
+    e.getEntity().teleport(e.getEntity().getLocation().add(2.0, 0.0, 0.0))
+    e.getEntity().setGlowing(true)
+    (e.getEntity() as LivingEntity).setHealth(3.0)
+  end
+on PlayerUntrackEntityEvent
+  log "loses", e.getPlayer().getName(), e.getEntity().getType(), e.getEntity().isValid()
+"#
+
+/// The plugin logged exactly these lines since, in any order.
+fn heard(s: mut Server, want: List<str>, what: str) {
+    s.rig.tick_n(3)
+    s.listen()
+    let fine = s.faults.is_empty()
+    let faults: String = "{what}: faults: {s.faults}"
+    s.want(fine, faults)
+    var got = s.log.map(|l| l.trim_prefix("[sights] ").copy())
+    var wanted = want.map(|w| String(w))
+    got.sort()
+    wanted.sort()
+    s.want(got == wanted, "{what}: {got}, not {wanted}")
+    s.log.clear()
+}
+
+/// Runs the lines, and gives how many entities Ann's client was shown since.
+fn shown(s: mut Server, ann: usize, lines: List<str>) -> usize {
+    s.rig.clients[ann].seen.clear()
+    for line in lines { s.rig.console(line) }
+    s.rig.tick_n(3)
+    return s.rig.clients[ann].seen.len()
+}
+
+/// Each entity Ann's client was shown since: its ID, how far east it was, and the data that came with it.
+fn looks(s: mut Server, ann: usize) -> List<(i32, f64, List<u8>)> {
+    var out = List<(i32, f64, List<u8>)>()
+    for (name, body) in s.sent(ann) {
+        var r = Reader.new(body.copy())
+        if name == "add_entity" {
+            let p = ClientboundAddEntity.read(mut r)!
+            var rest = Reader.new(p.body.copy())
+            _ = rest.uuid()!
+            _ = rest.varint()!
+            out.push((p.entity_id, rest.f64()!, List<u8>()))
+        } else if name == "set_entity_data" {
+            let p = ClientboundSetEntityData.read(mut r)!
+            for i in 0..out.len() {
+                if out[i].0 == p.entity_id and out[i].2.is_empty() { out[i].2 = p.items.copy() }
+            }
+        }
+    }
+    return out
+}
+
+/// Whether an entity's data has these bytes somewhere.
+fn holds(data: List<u8>, want: List<u8>) -> bool {
+    for i in 0..data.len() {
+        if i + want.len() <= data.len() and data[i..i + want.len()] == want[..] { return true }
+    }
+    return false
+}
+
+/// Puts Ann there. Her client says it has the chunks it's sent, as a real one does: the server stops sending them
+/// otherwise, and what comes into one it hasn't sent isn't shown to her.
+fn goes(s: mut Server, ann: usize, x: str) {
+    s.rig.console("tp Ann {x} 100 0.5")
+    s.rig.tick()
+    s.rig.accept_pending(ann)
+    for _ in 0..30 {
+        s.rig.send(ann, chunks_received())
+        s.rig.tick()
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Sights.jar")
+    write(jar, plugin_jar("Sights", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "sights.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    s.rig.tick_n(2)
+    let ann = s.join("Ann")
+    for line in ["gamerule spawn_mobs false", "gamerule mob_drops false", "gamemode creative Ann", "fill -3 99 -3 8 99 3 stone"] { s.rig.console(line) }
+    goes(mut s, ann, "0.5")
+    s.listen()
+    s.log.clear()
+
+    let pig = shown(mut s, ann, ["summon pig 4 100 0 \{NoAI:1b,Tags:[one]\}"])
+    s.want(pig == 1, "Ann's client is shown the pig once: {pig}")
+    heard(mut s, ["sees Ann PIG true"], "a pig")
+
+    // Refused, and not asked of again, tag or no tag, until she's been away.
+    let sheep = shown(mut s, ann, ["summon sheep 5 100 0 \{NoAI:1b,Tags:[one,blind]\}"])
+    s.want(sheep == 0, "a refused one isn't shown: {sheep}")
+    heard(mut s, ["sees Ann SHEEP true"], "a refused one")
+    s.rig.console("tag @e[type=sheep] remove blind")
+    s.rig.tick_n(20)
+    heard(mut s, [], "it isn't asked of again")
+    goes(mut s, ann, "400.5")
+    heard(mut s, ["loses Ann PIG true", "loses Ann SHEEP true"], "she's far away")
+    s.rig.clients[ann].seen.clear()
+    goes(mut s, ann, "0.5")
+    let both = s.rig.clients[ann].seen.len()
+    s.want(both == 2, "both are shown as she comes back: {both}")
+    heard(mut s, ["sees Ann PIG true", "sees Ann SHEEP true"], "she's back")
+
+    // One that goes as it's asked of is never shown, and one that goes before that is never heard of.
+    let going = shown(mut s, ann, ["summon cow 4 100 1 \{NoAI:1b,Tags:[going]\}"])
+    s.want(going == 0, "one that goes as it's asked of isn't shown: {going}")
+    heard(mut s, ["sees Ann COW true"], "one that goes as it's asked of")
+    let gone = shown(mut s, ann, ["summon cow 4 100 1 \{NoAI:1b,Tags:[brief]\}", "tp @e[tag=brief] 4 -500 1", "kill @e[tag=brief]"])
+    s.listen()
+    let about = s.log.copy()
+    s.log.clear()
+    s.want(gone == about.filter(|l| l.contains("sees Ann COW")).len(), "one that's killed at once: {gone} shown, {about}")
+    s.rig.tick_n(25)
+    s.listen()
+    s.log.clear()
+
+    // What happens to one in the tick it's asked of isn't missed, whether it's before that or by the plugin asked.
+    _ = s.sent(ann)
+    _ = shown(mut s, ann, ["summon pig 4 100 2 \{NoAI:1b,Tags:[two]\}", "tp @e[tag=two] 7 100 2", "damage @e[tag=two,limit=1] 4"])
+    let late = looks(mut s, ann)
+    s.want(late.len() == 1 and late[0].1 == 7.5 and holds(late[0].2, [9u8, 3, 0x40, 0xc0, 0, 0]), "moved and hurt before it's asked of: {late}")
+    _ = shown(mut s, ann, ["summon pig 4 100 2 \{NoAI:1b,Tags:[two,changing]\}"])
+    let changed = looks(mut s, ann)
+    s.want(changed.len() == 1 and changed[0].1 == 6.5 and holds(changed[0].2, [0u8, 0, 0x40]) and holds(changed[0].2, [9u8, 3, 0x40, 0x40, 0, 0]), "moved, lit and hurt as it's asked of: {changed}")
+    s.rig.console("kill @e[tag=two]")
+    s.rig.tick_n(25)
+    heard(mut s, ["sees Ann PIG true", "sees Ann PIG true", "loses Ann PIG false", "loses Ann PIG false"], "changed as they're asked of")
+
+    // What rides a refused vehicle is shown, and the client hears nothing of the vehicle.
+    _ = s.sent(ann)
+    let rider = shown(mut s, ann, ["summon minecart 6 100 0 \{Tags:[one,blind],Passengers:[\{id:\"minecraft:pig\",NoAI:1b,Tags:[one]\}]\}"])
+    s.want(rider == 1, "only the rider is shown: {rider}")
+    var riding = List<String>()
+    for (name, body) in s.sent(ann) {
+        if name != "set_passengers" { continue }
+        var r = Reader.new(body.copy())
+        let p = ClientboundSetPassengers.read(mut r)!
+        if not p.passengers.is_empty() { riding.push("{p.vehicle} {p.passengers}") }
+    }
+    s.want(riding.is_empty(), "nothing's said of what it rides: {riding}")
+    heard(mut s, ["sees Ann MINECART true", "sees Ann PIG true"], "a rider and its vehicle")
+
+    // Killed, they're out of sight once their bodies go.
+    s.rig.console("kill @e[tag=one]")
+    s.rig.tick_n(25)
+    heard(mut s, ["loses Ann PIG false", "loses Ann PIG false", "loses Ann SHEEP false", "loses Ann MINECART false"], "all of them killed")
+
+    // Players see each other.
+    let bob = s.join("Bob")
+    s.rig.tick_n(5)
+    s.rig.console("tp Bob 2.5 100 0.5")
+    s.rig.tick()
+    s.rig.accept_pending(bob)
+    s.rig.tick_n(10)
+    s.listen()
+    let met = s.log.any(|l| l.contains("sees Ann PLAYER true")) and s.log.any(|l| l.contains("sees Bob PLAYER true"))
+    let meeting: String = "they see each other: {s.log}"
+    s.want(met, meeting)
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

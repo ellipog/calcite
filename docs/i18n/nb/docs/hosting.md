@@ -266,7 +266,7 @@ Når en cookie avvises, sier loggen hvorfor, og spilleren kommer inn som alle an
 
 Hvis en oppdatering eller tilbakeføring av serverprogrammet ble avbrutt, må du vente med å bytte programfilen manuelt til en eldre versjon. Den eldre utgaven kan mangle støtte for byttejournalen og nekte å starte. La en utgave som forstår journalen, fullføre gjenopprettingen før du nedgraderer. Behold journalen, siden programfilen og Wasmtime-biblioteket kan tilhøre ulike versjoner.
 
-Etter at `upgrade` har sikkerhetskopiert verdenen, men før den bytter ut programmet, kopierer den `plugins/` og `plugins-data/` til `backups/pre-upgrade-<from>-<timestamp>-plugins/`. Kjører noen av pluginene som WASM, er utgivelsen allerede lastet ned da, fordi de må sjekkes mot Wasmtime-biblioteket i den. Hver fil leses tilbake etter skriving og sjekkes mot SHA-256. I mappen finner du `plugin-set.txt` med størrelse og SHA-256 for hver fil. Akkurat som for verdenen tas kopien mens serveren kjører. Databasen til hver plugin, `plugins/<id>/plugin.sqlite`, kopieres hel, med alt pluginen hadde lagret til da. Andre filer som en plugin skriver til akkurat da, kan bli med bare delvis. Hvis kopieringen mislykkes, stopper oppgraderingen før noe er endret på serveren.
+Etter at `upgrade` har sikkerhetskopiert verdenen, men før den bytter ut programmet, kopierer den `plugins/` og `plugins-data/` til `backups/pre-upgrade-<from>-<timestamp>-plugins/`. Kjører noen av pluginene som WASM, er utgivelsen allerede lastet ned da, fordi de må sjekkes mot Wasmtime-biblioteket i den. Hver fil leses tilbake etter skriving og sjekkes mot SHA-256. I mappen finner du `plugin-set.txt` med størrelse og SHA-256 for hver fil. Akkurat som for verdenen tas kopien mens serveren kjører. Databasen til hver plugin, `plugins/<id>/plugin.sqlite`, og hver SQLite-database en plugin har åpen i datamappen sin, kopieres hele, med alt pluginen hadde lagret til da. Andre filer som en plugin skriver til akkurat da, kan bli med bare delvis. Hvis kopieringen mislykkes, stopper oppgraderingen før noe er endret på serveren.
 
 Du må selv gjenopprette sikkerhetskopiene etter en oppgradering. Stopp serveren og flytt først dagens mapper et annet sted. Gjenopprett verdensmappen fra `backups/pre-upgrade-<from>-<timestamp>/` og legg `plugins` og `plugins-data` fra `backups/pre-upgrade-<from>-<timestamp>-plugins/` tilbake som `plugins/` og `plugins-data/`. Bruk alltid de to kopiene fra samme oppgradering. Gjenoppretter du bare den ene, stemmer ikke plugindataene med verdenen. `upgrade` oppgir begge mappenavnene når den lagrer kopiene.
 
@@ -534,7 +534,7 @@ Noen tilkoblinger kan ikke holdes, fordi klienten er midt i noe som ikke kan sta
 
 Hvis serveren krasjer `crash-loop-limit` ganger og blir stående stoppet, får alle som står på vent, `crash-loop-message` og kobles fra. Står en spiller på vent gjennom 3 krasj uten å komme tilbake i spillet, slipper supervisoren taket i spilleren.
 
-Et heng teller også som et krasj. Hengvakten dreper en server som henger, etter `crash-hang-seconds`, 25 som standard. Klientene har ikke hørt noe fra serveren på så lang tid, og de gir opp etter 30 sekunder, så hold verdien under 28.
+Et heng teller også som et krasj. Hengvakten dreper en server som henger, etter `crash-hang-seconds`, 25 som standard. Klientene har ikke hørt noe fra serveren på så lang tid, og de gir opp etter 30 sekunder, så hold verdien under 28. Bare en treg maskin med tunge plugins konvertert fra Paper kan trenge 60, slik at en lang lagring ikke avbrytes av omstarten, men spillere kan miste forbindelsen imens.
 
 Hvis den nye prosessen i en hot restart dør etter at den har tatt over spillerne, holder supervisoren dem på samme måte, og den gamle serveren, som tar over igjen, konfigurerer dem på nytt og logger dem inn. Spillere som får protokollversjonen oversatt av en plugin, kobles fra her også.
 
@@ -632,7 +632,7 @@ Før du slår det på:
 
 - **Verdenen står stille.** Ingenting vokser eller beveger seg, akkurat som når serveren står på pause.
 - **Plugins stopper også.** De lastes ut når serveren går i dvale, og lastes inn igjen når den våkner. I mellomtiden gjør de ingenting, og serveren ser ikke etter oppdateringer. Hvis en plugin endrer det serverlisten viser, vises det siste svaret den ga mens ingen var pålogget.
-- **RCON, query, administrasjonsserveren og `agent-tools` må være av**, for ingenting ville svart dem. Er en av dem på, holder serveren seg våken og sier fra i loggen.
+- **RCON, query, administrasjonsserveren og `agent-tools` må være av**, for ingenting ville svart dem. Er en av dem på, holder serveren seg våken og sier fra i loggen. Det gjør den også når en plugin har en åpen TCP-port, til et nettkart eller til stemmer.
 - **Ingen plugin kan ha [nettsider](plugins/web-pages.md)**, for ingenting ville svart for dem. Så lenge en plugin har det, holder serveren seg våken og sier fra i loggen. `plugin-web=false` slår dem av.
 - **Supervisoren må holde tilkoblingene**: Linux eller macOS, med `crash-guard` og `crash-keep-players` på og `record-inputs` av. Ellers holder serveren seg våken og sier fra i loggen.
 - En kommando som skrives mens serveren lagrer for å gå i dvale, går tapt. Det gjør ikke `stop`.

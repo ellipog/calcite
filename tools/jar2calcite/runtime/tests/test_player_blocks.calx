@@ -1,0 +1,793 @@
+// The events of blocks a player breaks and places, brought with the fields the server gives them: what
+// plugins see of each and of the world meanwhile, and what the server's told back.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table}
+import jrt.block_states.{get_state, number_of, replaced_state, update}
+import jrt.bags.{Bag}
+import jrt.bodies.{merged, tag_at, tag_of, tag_uuid}
+import jrt.classes.{BLOCK_BREAK_EVENT, BLOCK_DROP_ITEM_EVENT, BLOCK_MULTI_PLACE_EVENT, BLOCK_PLACE_EVENT, ENTITY_REMOVE_EVENT, EVENT_PRIORITY, ITEM_SPAWN_EVENT, JAVA_PLUGIN, OBJECT}
+import jrt.containers.{get_inventory}
+import jrt.entities
+import jrt.entity_parts
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.game.{elements, set_listed}
+import jrt.happenings.{Happening, Reply}
+import jrt.inventories.{get_item, set_item, set_main_hand}
+import jrt.locations.{WORLD}
+import jrt.natural_breaks.{break_plainly}
+import jrt.object.{text_of}
+import jrt.breaking as deeds
+import jrt.player_blocks
+import jrt.player_items.{get_inventory as hers}
+import jrt.players.{player_ref}
+import jrt.plugins
+import jrt.riding.{remove_ridden}
+import jrt.slots.{new_item}
+import jrt.stack.{Stack}
+import jrt.tile_data.{field, put_field}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{id_of, new_block, position, world_ref}
+import std.nbt.{Tag, parse_snbt}
+
+const PLUGIN_YML: str = ##"
+    name: Events
+    version: '1.0'
+    main: a.Main
+    "##
+
+const HERE: str = "minecraft:overworld"
+
+fn main() {
+    broken()
+    dropped()
+    dropped_after()
+    uncovered()
+    fallen()
+    placed()
+    filled()
+    println("player blocks: all passed")
+}
+
+fn server() -> Vm {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world(HERE, -64, 384)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    vm.host.done.clear()
+    return vm
+}
+
+/// Listens to each of `classes` with `run`, which is every listener's from then on.
+fn listen(vm: mut Vm, classes: List<i32>, run: fn(mut Vm, Ref, Ref, Ref) ! Thrown) {
+    vm.hooks.execute_event = run
+    let name = vm.new_text("Events")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    for class in classes {
+        let kind = vm.class_object(class)
+        let listener = vm.new_object(OBJECT)
+        let executor = vm.new_object(OBJECT)
+        events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+    }
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.copy()
+    vm.host.done.clear()
+    return all
+}
+
+fn state(vm: mut Vm, name: str) -> i32 {
+    return block_table(mut vm).value.parse(name) ?? panic("no {name}")
+}
+
+fn put_there(vm: mut Vm, x: i32, y: i32, z: i32, name: str) {
+    let to = state(mut vm, name)
+    _ = vm.host.put_state(HERE, x, y, z, to, false)
+    vm.host.done.clear()
+}
+
+fn ask(vm: mut Vm, runs: List<fn(mut Vm, Happening, mut Reply)>, fields: List<(str, Tag)>, is_refused: bool = false) -> Reply {
+    var all = LinkedMap<String, Tag>()
+    for (name, to) in fields { all.insert(String(name), to.copy()) }
+    var reply = Reply()
+    for run in runs { run(mut vm, Happening { fields: all.copy(), is_cancelled: is_refused }, mut reply) }
+    return reply
+}
+
+fn stack(id: str, count: i32) -> Tag {
+    return Stack.new(id, count).to_nbt() ?? panic("no item")
+}
+
+/// Ann breaks the block at 3 70 -4.
+fn breaking(drops: List<Tag>) -> List<(str, Tag)> {
+    return [("player", Tag.Long(1)), ("pos", Tag.IntArray([3, 70, -4])), ("drops", Tag.List(drops.copy())), ("xp", Tag.Int(5))]
+}
+
+fn block_there(vm: Vm, event: Ref) -> String {
+    let block = vm.peek_r(event, 1)
+    let (x, y, z) = position(vm, block)!
+    return "{x} {y} {z} {vm.host.block(id_of(vm, vm.peek_r(block, WORLD))!, x, y, z) ?? "nothing"}"
+}
+
+fn name_of(vm: mut Vm, block_state: Ref) -> String {
+    let n = number_of(vm, block_state)!
+    return block_table(mut vm).value.text(n)
+}
+
+fn class_said(vm: Vm, event: Ref) -> String {
+    let parts = vm.class_name(vm.class_of(event)!).split(".")
+    return parts[parts.len() - 1].copy()
+}
+
+fn on_break(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let line = "{class_said(vm, event)} {block_there(vm, event)}"
+    vm.host.done.push(line)
+}
+
+fn on_break_changed(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    vm.put_i(event, 2, 7)
+    vm.put_i(event, 3, 0)
+}
+
+fn on_cancel(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    try events.set_cancelled(mut vm, event, true)
+}
+
+fn on_break_seen(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let line = "{class_said(vm, event)} {vm.peek_i(event, 1)}"
+    vm.host.done.push(line)
+}
+
+// The second item that comes, the sticks, is kept away.
+fn on_spawn_stick_stopped(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, ITEM_SPAWN_EVENT) and vm.host.done[vm.host.done.len() - 1].starts_with("ItemSpawnEvent") { try events.set_cancelled(mut vm, event, true) }
+    try on_break_seen(mut vm, executor, listener, event)
+}
+
+fn on_break_experience(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let line = "gives {vm.peek_i(event, 2)}"
+    vm.host.done.push(line)
+}
+
+fn on_break_bare(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, BLOCK_BREAK_EVENT) { vm.put_i(event, 3, 0) } else { vm.host.done.push("never") }
+}
+
+fn on_break_freed(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    try on_break_seen(mut vm, executor, listener, event)
+    try events.set_cancelled(mut vm, event, false)
+}
+
+/// A block that breaks is there still, and gives what the listeners leave.
+fn broken() {
+    var vm = server()
+    put_there(mut vm, 3, 70, -4, "minecraft:stone")
+    listen(mut vm, [BLOCK_BREAK_EVENT, BLOCK_DROP_ITEM_EVENT], on_break)
+    let left = ask(mut vm, [player_blocks.breaks], breaking([stack("cobblestone", 1)]))
+    assert(left.cancelled == none and left.changes.is_empty(), "a block left alone")
+    same(done(mut vm), ["BlockBreakEvent 3 70 -4 minecraft:stone"])
+    vm.hooks.execute_event = on_break_changed
+    let changed = ask(mut vm, [player_blocks.breaks, player_blocks.drops], breaking([stack("cobblestone", 1)]))
+    assert(changed.cancelled == none and changed.changes == [("xp", Tag.Int(7)), ("drops", Tag.List([]))], "no drops, and more experience: {changed.changes}")
+    vm.hooks.execute_event = on_cancel
+    assert(ask(mut vm, [player_blocks.breaks, player_blocks.drops], breaking([])).cancelled == some(true), "a block that stays")
+    // What a creative player's sword can't break is refused before anybody hears of it, and breaks where one of them lets it (round 160).
+    vm.hooks.execute_event = on_break_seen
+    let both: List<fn(mut Vm, Happening, mut Reply)> = [player_blocks.breaks, player_blocks.drops]
+    _ = done(mut vm)
+    for (frees, want) in [(false, ["BlockBreakEvent 1"].to_list()), (true, ["BlockBreakEvent 1", "BlockDropItemEvent 0"])] {
+        vm.hooks.execute_event = if frees { on_break_freed } else { on_break_seen }
+        vm.refused = true
+        vm.takes_back = false
+        let its = ask(mut vm, both, breaking([]), is_refused: true)
+        assert((its.cancelled == some(true)) == not frees and vm.takes_back == frees, "freed, {frees}: {its.cancelled}")
+        same(done(mut vm), want)
+    }
+    // A command block stays for whoever may not touch it, and drops nothing.
+    var stays = breaking([])
+    stays.push(("stays", Tag.Byte(1)))
+    vm.hooks.execute_event = on_break_seen
+    assert(ask(mut vm, both, stays).cancelled == none, "one that stays")
+    same(done(mut vm), ["BlockBreakEvent 0"])
+    // The same where a plugin has her break it itself: its listeners hear of it before the call is over, and in adventure mode nobody does (round 161).
+    let who = vm.host.players[0].id
+    let ann = player_ref(mut vm, who)
+    let world = world_ref(mut vm, HERE)
+    let stone = new_block(mut vm, world, 3, 70, -4)
+    for (kept, frees, gives, asked) in [
+        ("refused", false, false, "break_block Ann pos=[I;3,70,-4] told=1b holds=1b wears=1b"), ("refused", true, true, "break_block Ann pos=[I;3,70,-4] told=1b freed=1b holds=1b wears=1b"),
+        ("stays", false, false, "break_block Ann pos=[I;3,70,-4] told=1b holds=1b wears=1b"), ("barred", true, false, ""), ("", false, true, "break_block Ann pos=[I;3,70,-4] told=1b holds=1b wears=1b"),
+    ] {
+        vm.hooks.execute_event = if frees { on_break_freed } else { on_break_seen }
+        var keeps = LinkedMap<String, Tag>()
+        if not kept.is_empty() { keeps.insert(String(kept), Tag.Byte(1)) }
+        vm.host.bodies.answers.insert("{who.text()} get_break", Tag.Compound(keeps))
+        let broke = deeds.break_block(mut vm, ann, stone)!
+        let told = done(mut vm)
+        var heard: List<String> = []
+        if kept != "barred" { heard = ["BlockBreakEvent {int(kept == "refused")}", String(asked)] }
+        assert(broke == gives and told == heard, "broken by the plugin, {kept} {frees}: {broke} {told}")
+    }
+    // The server holds back what drops in the call, and gets what the listeners left of it, by its number.
+    var held = LinkedMap<String, Tag>()
+    held.insert("broke", Tag.Byte(1))
+    held.insert("held", Tag.Int(7))
+    held.insert("drops", Tag.List([stack("oak_log", 1), stack("stick", 2)]))
+    held.insert("wear", Tag.Int(1))
+    vm.host.bodies.answers.insert("{who.text()} does break_block", Tag.Compound(held))
+    vm.hooks.execute_event = on_break_seen
+    assert(deeds.break_block(mut vm, ann, stone)!, "broken with drops")
+    let whole = done(mut vm)
+    let wear = "wear_held Ann amount=0 held=7"
+    assert(whole.len() == 5 and whole[1].ends_with("holds=1b wears=1b") and whole[2] == wear and whole[3] == "BlockDropItemEvent 0" and whole[4].starts_with("drop_held Ann drop_data=[\{") and whole[4].ends_with(" held=7"), "left as they were: {whole}")
+    // Each item's own event comes in the call too, after the block's, and one that's stopped there doesn't fall. The break itself can have none come,
+    // and then nobody hears of any.
+    listen(mut vm, [ITEM_SPAWN_EVENT], on_spawn_stick_stopped)
+    assert(deeds.break_block(mut vm, ann, stone)!, "broken with one kept away")
+    let one = done(mut vm)
+    assert(one.len() == 7 and one[2] == wear and one[3] == "BlockDropItemEvent 0" and one[4] == "ItemSpawnEvent 0" and one[5] == "ItemSpawnEvent 1" and one[6].starts_with("drop_held Ann drops=[\{") and not one[6].contains("stick"), "one kept away: {one}")
+    vm.hooks.execute_event = on_break_bare
+    assert(deeds.break_block(mut vm, ann, stone)!, "broken with no drops")
+    let bare = done(mut vm)
+    assert(bare.len() == 2 and bare[0].ends_with("told=1b drops=[] wears=1b") and bare[1] == wear, "no drops: {bare}")
+    vm.hooks.execute_event = on_drop_stopped
+    assert(deeds.break_block(mut vm, ann, stone)!, "broken with none left")
+    let cleared = done(mut vm)
+    assert(cleared.len() == 3 and cleared[2] == "drop_held Ann drops=[] held=7", "all taken: {cleared}")
+    vm.host.bodies.answers.clear()
+    // The break event has the experience that comes, and what a listener makes of it is what does.
+    var gives = LinkedMap<String, Tag>()
+    gives.insert("xp", Tag.Int(5))
+    vm.host.bodies.answers.insert("{who.text()} get_break", Tag.Compound(gives))
+    vm.hooks.execute_event = on_break_experience
+    assert(deeds.break_block(mut vm, ann, stone)!, "broken with experience")
+    same(done(mut vm), ["gives 5", "break_block Ann pos=[I;3,70,-4] told=1b xp=5 holds=1b wears=1b"])
+    vm.hooks.execute_event = on_break_changed
+    assert(deeds.break_block(mut vm, ann, stone)!, "broken with another")
+    same(done(mut vm), ["break_block Ann pos=[I;3,70,-4] told=1b drops=[] xp=7 wears=1b"])
+    vm.host.bodies.answers.clear()
+    assert(deeds.break_block(mut vm, ann, stone)!, "one that gives none, till a listener has it give some")
+    same(done(mut vm), ["break_block Ann pos=[I;3,70,-4] told=1b drops=[] xp=7 wears=1b"])
+    // Where it broke after the call, the bundle has heard of the break and hears only of the drops then.
+    vm.hooks.execute_event = on_break_seen
+    var later = breaking([])
+    later.push(("told", Tag.Byte(1)))
+    assert(ask(mut vm, both, later).cancelled == none, "one it was told of")
+    same(done(mut vm), ["BlockDropItemEvent 0"])
+    vm.hooks.execute_event = on_cancel
+    // Nobody the server has, and no block.
+    let nobody = ask(mut vm, [player_blocks.breaks, player_blocks.drops], [("player", Tag.Long(9)), ("pos", Tag.IntArray([3, 70, -4]))])
+    assert(nobody.cancelled == none, "nobody's block")
+    assert(ask(mut vm, [player_blocks.breaks, player_blocks.drops], [("player", Tag.Long(1))]).cancelled == none, "no block")
+}
+
+fn on_drop(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if not vm.is_a(event, BLOCK_DROP_ITEM_EVENT) { return }
+    let (before, list) = (vm.peek_r(event, 2), vm.peek_r(event, 4))
+    let was = name_of(mut vm, before)
+    var items: List<String> = []
+    for item in try elements(mut vm, list) {
+        let held = try entity_parts.item_of(mut vm, "Item", item)
+        items.push(try text_of(mut vm, held))
+    }
+    let line = "{block_there(vm, event)}, before {was}: {items.join(" and ")}"
+    vm.host.done.push(line)
+}
+
+/// Takes the first item off the list, the second out of the world, makes the third gold, and plants a sapling.
+fn on_drop_changed(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if not vm.is_a(event, BLOCK_DROP_ITEM_EVENT) { return }
+    let list = vm.peek_r(event, 4)
+    let items = try elements(mut vm, list)
+    set_listed(mut vm, list, items[1..].copy())
+    try entities.remove(mut vm, items[1])
+    let gold = new_item(mut vm, Stack.new("gold_ingot", 2))
+    try entity_parts.set_item_of(mut vm, "Item", items[2], gold)
+    let sapling = state(mut vm, "minecraft:oak_sapling")
+    let ok(world) = id_of(vm, vm.peek_r(vm.peek_r(event, 1), WORLD)) else return
+    _ = vm.host.put_state(world, 3, 70, -4, sapling, true)
+}
+
+/// Takes the block away as it breaks, and says what it hears of the drops.
+fn on_break_takes(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    if not vm.is_a(event, BLOCK_BREAK_EVENT) {
+        try on_drop(mut vm, executor, listener, event)
+        return
+    }
+    let air = state(mut vm, "minecraft:air")
+    let ok(world) = id_of(vm, vm.peek_r(vm.peek_r(event, 1), WORLD)) else return
+    _ = vm.host.put_state(world, 3, 70, -4, air, true)
+    vm.host.done.clear()
+}
+
+fn on_drop_stopped(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, BLOCK_DROP_ITEM_EVENT) { try events.set_cancelled(mut vm, event, true) }
+}
+
+/// Has whoever breaks the block at 3 70 -4 break the one beside it too, and says what it hears of the drops.
+fn on_break_other(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    if not vm.is_a(event, BLOCK_BREAK_EVENT) {
+        try on_drop(mut vm, executor, listener, event)
+        return
+    }
+    if not block_there(vm, event).starts_with("3 70 -4 ") { return }
+    let (who, world) = (vm.peek_r(event, 2), vm.peek_r(vm.peek_r(event, 1), WORLD))
+    let beside = new_block(mut vm, world, 4, 70, -4)
+    _ = try deeds.break_block(mut vm, who, beside)
+    vm.host.done.clear()
+}
+
+/// Takes what whoever breaks the block has in hand.
+fn on_break_empties(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if not vm.is_a(event, BLOCK_BREAK_EVENT) { return }
+    let who = vm.peek_r(event, 2)
+    let inventory = try hers(mut vm, who)
+    try set_main_hand(mut vm, inventory, NULL)
+}
+
+/// The same, only as it hears of what drops.
+fn on_drop_empties(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if not vm.is_a(event, BLOCK_DROP_ITEM_EVENT) { return }
+    let who = vm.peek_r(event, 3)
+    let inventory = try hers(mut vm, who)
+    try set_main_hand(mut vm, inventory, NULL)
+}
+
+/// Where the server can tell of the drops once the block is gone, they aren't told of with the break, and somebody who listens asks for that. Then
+/// the world has air there, and the event the block as it was, with what it had.
+fn dropped_after() {
+    let both: List<fn(mut Vm, Happening, mut Reply)> = [player_blocks.breaks, player_blocks.drops]
+    var vm = server()
+    put_there(mut vm, 3, 70, -4, "minecraft:chest")
+    let chest = state(mut vm, "minecraft:chest")
+    listen(mut vm, [BLOCK_BREAK_EVENT, BLOCK_DROP_ITEM_EVENT], on_break)
+    var offered = breaking([stack("apple", 3), stack("chest", 1)])
+    offered.push(("drops_later", Tag.Int(1)))
+    let asks = ask(mut vm, both, offered)
+    assert(asks.cancelled == none and asks.changes == [("drops_later", Tag.Int(2))], "it asks for them: {asks.changes}")
+    same(done(mut vm), ["BlockBreakEvent 3 70 -4 minecraft:chest[facing=north,type=single,waterlogged=false]"])
+    // Nobody hears of any where a listener to the break keeps the block from dropping, whoever asked for them before.
+    for had in [1, 2] {
+        vm.hooks.execute_event = on_break_changed
+        var given = breaking([stack("apple", 3)])
+        given.push(("drops_later", Tag.Int(had)))
+        let bare = ask(mut vm, both, given)
+        assert(bare.changes == [("xp", Tag.Int(7)), ("drops", Tag.List([])), ("drops_later", Tag.Int(0))], "nobody's to hear of them: {bare.changes}")
+    }
+    _ = done(mut vm)
+
+    put_there(mut vm, 3, 70, -4, "minecraft:air")
+    vm.hooks.execute_event = on_drop
+    let data = tagged([("id", Tag.String("minecraft:chest")), ("Lock", Tag.String("hers"))])
+    var told = breaking([stack("apple", 3), stack("chest", 1)])
+    told.extend([("told", Tag.Byte(1)), ("drops_later", Tag.Int(2)), ("state", Tag.Int(chest)), ("data", data.copy())])
+    let left = ask(mut vm, both, told)
+    let said = done(mut vm)
+    assert(said.len() == 1 and said[0].contains("minecraft:air, before minecraft:chest") and said[0].contains("APPLE x 3") and said[0].contains("CHEST"), "{said}")
+    assert(left.cancelled == none and left.changes.len() == 1 and left.changes[0].0 == "drop_data", "only which items they are: {left.changes}")
+    vm.hooks.execute_event = on_drop_locked
+    _ = ask(mut vm, both, told)
+    same(done(mut vm), ["\"hers\""])
+    vm.hooks.execute_event = on_drop_stopped
+    let kept = ask(mut vm, both, told)
+    assert(kept.cancelled == none and kept.changes == [("drops_later", Tag.Int(0))], "none of them falls: {kept.changes}")
+    // Whoever hears of it after that sees it cancelled, with all that would have fallen, and leaves it so or takes it back.
+    var off = breaking([stack("apple", 3), stack("chest", 1)])
+    off.extend([("told", Tag.Byte(1)), ("drops_later", Tag.Int(0)), ("state", Tag.Int(chest)), ("data", data.copy())])
+    vm.hooks.execute_event = on_drop
+    let still = ask(mut vm, both, off)
+    assert(still.changes.is_empty() and done(mut vm).len() == 1, "it stays cancelled: {still.changes}")
+    vm.hooks.execute_event = on_drop_taken_back
+    let back = ask(mut vm, both, off)
+    assert(back.changes.len() == 2 and back.changes[0] == (String("drops_later"), Tag.Int(2)), "it's taken back: {back.changes}")
+    assert(vm.host.take_shown().is_empty(), "the block isn't shown any more")
+}
+
+fn on_drop_taken_back(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, BLOCK_DROP_ITEM_EVENT) { try events.set_cancelled(mut vm, event, false) }
+}
+
+/// Says what the lock of the block was as it broke.
+fn on_drop_locked(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if not vm.is_a(event, BLOCK_DROP_ITEM_EVENT) { return }
+    let was = vm.peek_r(event, 2)
+    let lock = (try field(vm, was, "Lock")) ?? Tag.End
+    vm.host.done.push("{lock}")
+}
+
+fn on_drop_replaced(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if not vm.is_a(event, BLOCK_DROP_ITEM_EVENT) { return }
+    let list = vm.peek_r(event, 4)
+    let items = try elements(mut vm, list)
+    let gold = new_item(mut vm, Stack.new("gold_ingot", 2))
+    try entity_parts.set_item_of(mut vm, "Item", items[0], gold)
+}
+
+fn on_drop_cleared(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if not vm.is_a(event, BLOCK_DROP_ITEM_EVENT) { return }
+    let list = vm.peek_r(event, 4)
+    set_listed(mut vm, list, [])
+}
+
+/// What a brush uncovers is told of as one drop of the sand it lies in, and the server hears what's left of it.
+fn uncovered() {
+    var vm = server()
+    put_there(mut vm, 3, 70, -4, "minecraft:suspicious_sand[dusted=3]")
+    let sand = state(mut vm, "minecraft:suspicious_sand[dusted=3]")
+    let found: List<(str, Tag)> = [("player", Tag.Long(1)), ("pos", Tag.IntArray([3, 70, -4])), ("state", Tag.Int(sand)), ("item", stack("emerald", 1))]
+    listen(mut vm, [BLOCK_DROP_ITEM_EVENT], on_drop)
+    let left = ask(mut vm, [player_blocks.uncovers], found)
+    let told = done(mut vm)
+    assert(told.len() == 1 and told[0].contains("before minecraft:suspicious_sand[dusted=3]: ") and told[0].contains("EMERALD") and not told[0].contains(" and "), "{told}")
+    // Only which item it is, as a plugin may look for it later.
+    assert(left.cancelled == none and left.changes.len() == 1 and left.changes[0].0 == "item_data" and tag_uuid(tag_at(left.changes[0].1, "UUID") ?? Tag.End) != none, "{left.changes}")
+    let again = ask(mut vm, [player_blocks.uncovers], [("player", Tag.Long(1)), ("pos", Tag.IntArray([3, 70, -4])), ("state", Tag.Int(sand)), ("item", stack("emerald", 1)), ("item_data", left.changes[0].1.copy())])
+    assert(again.changes == left.changes, "it's the same item to whoever hears of it next: {again.changes}")
+
+    vm.hooks.execute_event = on_drop_replaced
+    let gold = ask(mut vm, [player_blocks.uncovers], found)
+    assert(gold.cancelled == none and gold.changes.len() == 2 and gold.changes[0] == (String("item"), stack("gold_ingot", 2)), "{gold.changes}")
+    vm.hooks.execute_event = on_drop_cleared
+    let bare = ask(mut vm, [player_blocks.uncovers], found)
+    assert(bare.cancelled == none and bare.changes.len() == 1 and bare.changes[0].0 == "item" and Stack.from_nbt(bare.changes[0].1).is_empty(), "{bare.changes}")
+    vm.hooks.execute_event = on_drop_stopped
+    let kept = ask(mut vm, [player_blocks.uncovers], found)
+    assert(kept.cancelled == some(true) and kept.changes.is_empty(), "{kept.changes}")
+}
+
+/// What drops is told of with the block gone already, and that nothing does too.
+fn dropped() {
+    var vm = server()
+    put_there(mut vm, 3, 70, -4, "minecraft:oak_slab[waterlogged=true]")
+    listen(mut vm, [BLOCK_DROP_ITEM_EVENT], on_drop)
+    let both: List<fn(mut Vm, Happening, mut Reply)> = [player_blocks.breaks, player_blocks.drops]
+    let three: List<Tag> = [stack("oak_slab", 1), stack("stick", 3), stack("apple", 1)]
+    let left = ask(mut vm, both, breaking(three))
+    // Only which items they are, as a plugin may look for them later.
+    assert(left.cancelled == none and left.changes.len() == 1 and left.changes[0].0 == "drop_data", "drops left alone: {left.changes}")
+    let List(ids) = left.changes[0].1 else panic("no list")
+    for one in ids { assert(tag_uuid(tag_at(one, "UUID") ?? Tag.End) != none and one == tag_of("UUID", tag_at(one, "UUID") ?? Tag.End), "nothing but its UUID: {one}") }
+    assert(ids.len() == 3 and ids[0] != ids[1], "one for each: {ids}")
+    // A plugin of another file knows them by those, and what the first gave them stays.
+    var known_as = breaking(three)
+    let glows = merged(ids[1], tag_of("Glowing", Tag.Byte(1)))
+    known_as.push(("drop_data", Tag.List([ids[0].copy(), glows.copy(), ids[2].copy()])))
+    let again = ask(mut vm, both, known_as)
+    assert(again.changes == [("drop_data", Tag.List([ids[0].copy(), glows, ids[2].copy()]))], "the same items: {again.changes}")
+    vm.host.done.clear()
+    _ = ask(mut vm, both, breaking([]))
+    same(done(mut vm), ["3 70 -4 minecraft:water[level=0], before minecraft:oak_slab[type=bottom,waterlogged=true]: "])
+    // In creative too. And ice is water by then.
+    let ann = vm.host.players[0].id
+    for (mode, block, left_there) in [(1, "minecraft:stone", "minecraft:air"), (1, "minecraft:ice", "minecraft:air"), (0, "minecraft:ice", "minecraft:water[level=0]")] {
+        put_there(mut vm, 3, 69, -4, "minecraft:stone")
+        put_there(mut vm, 3, 70, -4, block)
+        vm.host.set_game_mode(ann, mode)
+        vm.host.done.clear()
+        _ = ask(mut vm, both, breaking([]))
+        let told = done(mut vm)
+        assert(told == ["3 70 -4 {left_there}, before {block}: "], "{block} in mode {mode}: {told}")
+    }
+    vm.host.set_game_mode(ann, 0)
+    put_there(mut vm, 3, 70, -4, "minecraft:stone")
+    vm.host.done.clear()
+    _ = ask(mut vm, both, breaking([stack("cobblestone", 1)]))
+    same(done(mut vm), ["3 70 -4 minecraft:air, before minecraft:stone: ItemStack\{COBBLESTONE x 1\}"])
+    assert(vm.host.unborn.is_empty() and vm.host.block(HERE, 3, 70, -4) == some("minecraft:stone"), "the world is as it was")
+
+    vm.hooks.execute_event = on_drop_changed
+    let told = ask(mut vm, both, breaking(three))
+    assert(told.changes.len() == 2 and told.changes[0] == ("drops", Tag.List([stack("gold_ingot", 2)])), "gold alone drops: {told.changes}")
+    let List(golds) = told.changes[1].1 else panic("no list")
+    assert(golds.len() == 1, "one entity: {golds}")
+    assert(vm.host.block(HERE, 3, 70, -4) == some("minecraft:stone"), "the sapling waits for the stone to go")
+    vm.host.done.clear()
+    plugins.tick(mut vm)
+    assert(vm.host.block(HERE, 3, 70, -4) == some("minecraft:oak_sapling[stage=0]"), "the sapling is there")
+    vm.hooks.execute_event = on_drop_stopped
+    let none_left = ask(mut vm, both, breaking(three))
+    assert(none_left.cancelled == none and none_left.changes == [("drops", Tag.List([]))], "nothing drops, and the block goes: {none_left.changes}")
+
+    // A block that a listener to the break takes away breaks no more, so nobody hears of drops. One that's gone from the start, where the event
+    // comes late, has dropped them.
+    listen(mut vm, [BLOCK_BREAK_EVENT], on_break_takes)
+    put_there(mut vm, 3, 70, -4, "minecraft:stone")
+    vm.host.done.clear()
+    let taken = ask(mut vm, both, breaking([stack("cobblestone", 1)]))
+    assert(taken.cancelled == none and taken.changes == [("drops", Tag.List([]))], "one that was taken away: {taken.changes}")
+    same(done(mut vm), [])
+    _ = ask(mut vm, both, breaking([stack("cobblestone", 1)]))
+    let late = done(mut vm)
+    assert(late.len() == 1 and late[0].ends_with(": ItemStack\{COBBLESTONE x 1\}"), "one that's gone by then: {late}")
+
+    // Where others broke in its event, the server says what it drops by the hand that's left, here none. Else it's what the event had, and that's
+    // what the server is told in any case.
+    listen(mut vm, [BLOCK_BREAK_EVENT], on_break_other)
+    for z in [3, 4] { put_there(mut vm, z, 70, -4, "minecraft:stone") }
+    let cobble = Tag.List([stack("cobblestone", 1)])
+    let same_hand = ask(mut vm, both, breaking([stack("cobblestone", 1)]))
+    assert(same_hand.changes.len() == 2 and same_hand.changes[0] == ("drops", cobble) and same_hand.changes[1].0 == "drop_data", "by the same hand: {same_hand.changes}")
+    same(done(mut vm), ["3 70 -4 minecraft:air, before minecraft:stone: ItemStack\{COBBLESTONE x 1\}"])
+    vm.host.bodies.answers.insert("{ann.text()} get_break", tag_of("drops", Tag.List([])))
+    let used_up = ask(mut vm, both, breaking([stack("cobblestone", 1)]))
+    assert(used_up.changes == [("drops", Tag.List([]))], "by a hand that's empty by then: {used_up.changes}")
+    same(done(mut vm), ["3 70 -4 minecraft:air, before minecraft:stone: "])
+    // So it is where a listener empties the hand itself. Where nobody touches it, the server isn't asked.
+    vm.hooks.execute_event = on_break_empties
+    let emptied = ask(mut vm, both, breaking([stack("cobblestone", 1)]))
+    assert(emptied.changes == [("drops", Tag.List([]))], "by a hand a listener emptied: {emptied.changes}")
+    vm.hooks.execute_event = on_drop
+    let untouched = ask(mut vm, both, breaking([stack("cobblestone", 1)]))
+    assert(untouched.changes.len() == 1 and untouched.changes[0].0 == "drop_data", "by a hand nobody touched: {untouched.changes}")
+    // One that empties the hand only as it hears of the drops was told of them already, so they fall. The next break is no concern of that, also for
+    // a plugin that hears only of drops.
+    vm.hooks.execute_event = on_drop_empties
+    let told_already = ask(mut vm, [player_blocks.drops], breaking([stack("cobblestone", 1)]))
+    assert(told_already.changes.len() == 2 and told_already.changes[0] == ("drops", Tag.List([stack("cobblestone", 1)])), "emptied as the drops are told: {told_already.changes}")
+    vm.hooks.execute_event = on_drop
+    let after = ask(mut vm, [player_blocks.drops], breaking([stack("cobblestone", 1)]))
+    assert(after.changes.len() == 1 and after.changes[0].0 == "drop_data", "the break after that: {after.changes}")
+}
+
+/// Says each item that falls, whether it's there and the block as it hears of it.
+fn on_fall(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let item = vm.peek_r(event, 1)
+    let held = try entity_parts.item_of(mut vm, "Item", item)
+    let there = vm.host.block(HERE, 3, 70, -4) ?? "nothing"
+    let line = "falls {try text_of(mut vm, held)} from {there.split("[")[0]}"
+    vm.host.done.push(line)
+}
+
+/// The same, and keeps the chest away, takes the apples out of the world and makes gold of the rest.
+fn on_fall_changed(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, ENTITY_REMOVE_EVENT) {
+        vm.host.done.push("removed")
+        return
+    }
+    try on_fall(mut vm, executor, listener, event)
+    let item = vm.peek_r(event, 1)
+    let held = try entity_parts.item_of(mut vm, "Item", item)
+    let said = try text_of(mut vm, held)
+    if said.contains("CHEST") {
+        try events.set_cancelled(mut vm, event, true)
+    } else if said.contains("APPLE") {
+        try remove_ridden(mut vm, item)
+        let still = try entity_parts.item_of(mut vm, "Item", item)
+        let line = "still {try text_of(mut vm, still)}"
+        vm.host.done.push(line)
+    } else {
+        let gold = new_item(mut vm, Stack.new("gold_ingot", 2))
+        try entity_parts.set_item_of(mut vm, "Item", item, gold)
+    }
+}
+
+/// The chest has something else in it once the first that it held has been heard of, by nothing the plugin did.
+fn on_fall_filled(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    try on_fall(mut vm, executor, listener, event)
+    if vm.host.done[vm.host.done.len() - 1].contains("APPLE") { vm.host.bags.fill(Bag.Block(String(HERE), 3, 70, -4), [some(Stack.new("minecraft:coal", 1))]) }
+}
+
+/// Plants a sapling where the block was, once it's gone.
+fn on_fall_planted(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    try on_fall(mut vm, executor, listener, event)
+    let sapling = state(mut vm, "minecraft:oak_sapling")
+    if vm.host.block(HERE, 3, 70, -4) == some("minecraft:air") { _ = vm.host.put_state(HERE, 3, 70, -4, sapling, true) }
+}
+
+// What the server's told of the break, and the items under `name` in it, by their IDs, or `-` where there's no such list.
+fn told_of(all: List<String>, name: str) -> String {
+    let line = all.find(|l| l.starts_with("act ") and l.contains("break")) else return "no break"
+    let ok(act) = parse_snbt(line[line.find("\{") ?? 0..]) else return "no act: {line}"
+    let List(items) = act.get(name) ?? Tag.End else return "-"
+    return items.map(|i| if let String(id) = i.get("id") ?? Tag.End { id.trim_prefix("minecraft:").copy() } else { "UUID {i.get("UUID") != none}" }).join(" ")
+}
+
+// A chest with apples and sticks at 3 70 -4 broken with `Block.breakNaturally`, and what was said meanwhile.
+fn broken_by_nobody(vm: mut Vm, block: Ref) -> List<String> {
+    put_there(mut vm, 3, 70, -4, "minecraft:chest")
+    vm.host.worlds[0].tiles.insert((3, 70, -4), tagged([("id", Tag.String("minecraft:chest")), ("Items", Tag.List([slot(0, "minecraft:apple", 3), slot(1, "minecraft:stick", 2)]))]))
+    assert(break_plainly(mut vm, block)!, "it breaks")
+    // One that was removed is only kept to be read.
+    assert(vm.host.unborn.all(|u| u.is_lost) and vm.host.bags.shown.is_empty(), "nothing's left that isn't there")
+    return done(mut vm)
+}
+
+/// A block nobody breaks, `Block.breakNaturally`: where the bundle listens, it hears of each item that falls in the call, and the server's told what
+/// its listeners left (round 191).
+fn fallen() {
+    var vm = server()
+    let world = world_ref(mut vm, HERE)
+    let block = new_block(mut vm, world, 3, 70, -4)
+    vm.host.worlds[0].parts.insert("rules block_drops", Tag.Byte(1))
+    vm.host.falls = [stack("chest", 1)]
+    vm.host.spills = some([stack("apple", 3), stack("stick", 2)])
+    // Nobody listens, so nothing is asked for before.
+    let plain = broken_by_nobody(mut vm, block)
+    assert(plain.len() == 1 and told_of(plain, "drops") == "-" and told_of(plain, "contents") == "-", "nobody listens: {plain}")
+
+    listen(mut vm, [ITEM_SPAWN_EVENT, ENTITY_REMOVE_EVENT], on_fall)
+    let said = broken_by_nobody(mut vm, block)
+    assert(said[..3] == ["falls ItemStack\{CHEST x 1\} from minecraft:chest", "falls ItemStack\{APPLE x 3\} from minecraft:air", "falls ItemStack\{STICK x 2\} from minecraft:air"], "each as it falls: {said}")
+    assert(told_of(said, "drops") == "chest" and told_of(said, "contents") == "apple stick" and told_of(said, "drop_data") == "UUID true" and told_of(said, "contents_data") == "UUID true UUID true", "left as they were: {said}")
+    assert(vm.host.told.len() == 3, "it isn't told of them again: {vm.host.told.len()}")
+
+    vm.hooks.execute_event = on_fall_changed
+    let other = broken_by_nobody(mut vm, block)
+    assert(other.contains("removed") and other.contains("still ItemStack\{APPLE x 3\}") and told_of(other, "drops") == "" and told_of(other, "contents") == "gold_ingot", "one refused, one gone and one gold: {other}")
+
+    // With the rule off the block drops nothing, and what it held falls.
+    vm.hooks.execute_event = on_fall
+    vm.host.worlds[0].parts.insert("rules block_drops", Tag.Byte(0))
+    let ruled = broken_by_nobody(mut vm, block)
+    assert(ruled.len() == 3 and ruled[0].contains("APPLE") and told_of(ruled, "drops") == "-" and told_of(ruled, "contents") == "apple stick", "with the rule off: {ruled}")
+    vm.host.worlds[0].parts.insert("rules block_drops", Tag.Byte(1))
+
+    // What it holds by the time they've heard isn't what they heard of.
+    vm.hooks.execute_event = on_fall_filled
+    let since = broken_by_nobody(mut vm, block)
+    assert(told_of(since, "drops") == "chest" and told_of(since, "contents") == "-", "another in it since: {since}")
+
+    // Loot to come, or a server that can't say what falls.
+    vm.hooks.execute_event = on_fall
+    vm.host.spills = none
+    let loot = broken_by_nobody(mut vm, block)
+    assert(loot.len() == 2 and told_of(loot, "drops") == "chest" and told_of(loot, "contents") == "-", "loot to come: {loot}")
+    vm.host.falls_unsaid = true
+    let unsaid = broken_by_nobody(mut vm, block)
+    assert(unsaid.len() == 1 and told_of(unsaid, "drops") == "-" and told_of(unsaid, "contents") == "-", "nothing said: {unsaid}")
+    vm.host.falls_unsaid = false
+    vm.host.spills = some([stack("apple", 3)])
+
+    vm.hooks.execute_event = on_fall_planted
+    _ = broken_by_nobody(mut vm, block)
+    assert(vm.host.block(HERE, 3, 70, -4) == some("minecraft:oak_sapling[stage=0]") or vm.host.block(HERE, 3, 70, -4) == some("minecraft:oak_sapling"), "what they put there stays: {vm.host.block(HERE, 3, 70, -4)}")
+}
+
+fn on_place(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let before = try replaced_state(mut vm, event)
+    let (hand, list) = (vm.peek_r(event, 4), if vm.is_a(event, BLOCK_MULTI_PLACE_EVENT) { vm.peek_r(event, 7) } else { NULL })
+    let (_, under, _) = try position(vm, vm.peek_r(event, 2))
+    var line = "{class_said(vm, event)} {block_there(vm, event)} for {name_of(mut vm, before)} against {under} {try text_of(mut vm, hand)}"
+    if list != NULL {
+        for s in try elements(mut vm, list) {
+            let at = (vm.peek_i(s, 0), vm.peek_i(s, 1), vm.peek_i(s, 2))
+            line = "{line}, {at.0} {at.1} {at.2} {vm.host.block(HERE, at.0, at.1, at.2) ?? "nothing"} for {name_of(mut vm, s)}"
+        }
+    }
+    vm.host.done.push(line)
+}
+
+fn on_place_other(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let (x, y, z) = try position(vm, vm.peek_r(event, 1))
+    let gold = state(mut vm, "minecraft:gold_block")
+    _ = vm.host.put_state(HERE, x, y, z, gold, true)
+}
+
+fn on_place_refused(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    vm.put_i(event, 2, 0)
+}
+
+/// What's placed is there already, both halves of it.
+fn placed() {
+    var vm = server()
+    listen(mut vm, [BLOCK_PLACE_EVENT], on_place)
+    put_there(mut vm, 3, 70, -4, "minecraft:short_grass")
+    put_there(mut vm, 3, 71, -4, "minecraft:water")
+    for (name, hand) in [("minecraft:stone", 0), ("minecraft:oak_door[facing=east,half=lower]", 1), ("minecraft:red_bed[facing=south,part=foot]", 0), ("minecraft:pitcher_crop[age=0,half=lower]", 0), ("minecraft:powder_snow", 0)] {
+        let to = state(mut vm, name)
+        let fields: List<(str, Tag)> = [("player", Tag.Long(1)), ("pos", Tag.IntArray([3, 70, -4])), ("state", Tag.Int(to)), ("against", Tag.IntArray([3, 69, -4])), ("hand", Tag.Int(hand))]
+        let left = ask(mut vm, [player_blocks.places], fields)
+        assert(left.cancelled == none and left.changes.is_empty(), "{name} left alone")
+    }
+    same(done(mut vm), [
+        "BlockPlaceEvent 3 70 -4 minecraft:stone for minecraft:short_grass against 69 HAND",
+        "BlockMultiPlaceEvent 3 70 -4 minecraft:oak_door[facing=east,half=lower,hinge=left,open=false,powered=false] for minecraft:short_grass against 69 OFF_HAND, 3 70 -4 minecraft:oak_door[facing=east,half=lower,hinge=left,open=false,powered=false] for minecraft:short_grass, 3 71 -4 minecraft:oak_door[facing=east,half=upper,hinge=left,open=false,powered=false] for minecraft:water[level=0]",
+        "BlockMultiPlaceEvent 3 70 -4 minecraft:red_bed[facing=south,occupied=false,part=foot] for minecraft:short_grass against 69 HAND, 3 70 -4 minecraft:red_bed[facing=south,occupied=false,part=foot] for minecraft:short_grass, 3 70 -3 minecraft:red_bed[facing=south,occupied=false,part=head] for minecraft:air",
+        "BlockPlaceEvent 3 70 -4 minecraft:pitcher_crop[age=0,half=lower] for minecraft:short_grass against 69 HAND",
+        "BlockPlaceEvent 3 70 -4 minecraft:powder_snow for minecraft:short_grass against 70 HAND",
+    ])
+    // A door that's waxed is there already.
+    put_there(mut vm, 3, 70, -4, "minecraft:copper_door[half=lower]")
+    let waxed = state(mut vm, "minecraft:waxed_copper_door[half=lower]")
+    _ = ask(mut vm, [player_blocks.places], [("player", Tag.Long(1)), ("pos", Tag.IntArray([3, 70, -4])), ("state", Tag.Int(waxed)), ("against", Tag.IntArray([3, 70, -4])), ("hand", Tag.Int(0))])
+    same(done(mut vm), ["BlockPlaceEvent 3 70 -4 minecraft:waxed_copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] for minecraft:copper_door[facing=north,half=lower,hinge=left,open=false,powered=false] against 70 HAND"])
+    put_there(mut vm, 3, 70, -4, "minecraft:short_grass")
+    vm.hooks.execute_event = on_place_other
+    let to = state(mut vm, "minecraft:stone")
+    let gold = state(mut vm, "minecraft:gold_block")
+    let fields: List<(str, Tag)> = [("player", Tag.Long(1)), ("pos", Tag.IntArray([3, 70, -4])), ("state", Tag.Int(to)), ("against", Tag.IntArray([3, 69, -4])), ("hand", Tag.Int(0))]
+    let told = ask(mut vm, [player_blocks.places], fields)
+    assert(told.cancelled == none and told.changes == [("state", Tag.Int(gold))], "gold instead: {told.changes}")
+    assert(done(mut vm).is_empty() and vm.host.block(HERE, 3, 70, -4) == some("minecraft:short_grass"), "which the server puts there")
+    vm.hooks.execute_event = on_place_refused
+    assert(ask(mut vm, [player_blocks.places], fields).cancelled == some(true), "one that may not be built")
+}
+
+fn on_place_named(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let block = vm.peek_r(event, 1)
+    let there = try get_state(mut vm, block)
+    let had = (try field(vm, there, "Lock")) ?? Tag.End
+    vm.host.done.push("had {had}")
+    try put_field(mut vm, there, "Lock", some(Tag.String("theirs")))
+    _ = try update(mut vm, there)
+    let again = try get_state(mut vm, block)
+    let has = (try field(vm, again, "Lock")) ?? Tag.End
+    vm.host.done.push("has {has}")
+}
+
+fn on_place_filled(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let block = vm.peek_r(event, 1)
+    let there = try get_state(mut vm, block)
+    let bag = try get_inventory(mut vm, there)
+    let first = try get_item(mut vm, bag, 0)
+    vm.host.done.push(if first == NULL { String("empty") } else { try text_of(mut vm, first) })
+    let coal = new_item(mut vm, Stack.new("minecraft:coal", 2))
+    try set_item(mut vm, bag, 26, coal)
+    let last = try get_item(mut vm, bag, 26)
+    vm.host.done.push(try text_of(mut vm, last))
+}
+
+fn on_place_other_chest(vm: mut Vm, executor: Ref, listener: Ref, event: Ref) ! Thrown {
+    let (x, y, z) = try position(vm, vm.peek_r(event, 1))
+    let barrel = state(mut vm, "minecraft:barrel")
+    _ = vm.host.put_state(HERE, x, y, z, barrel, true)
+    try on_place_filled(mut vm, executor, listener, event)
+}
+
+/// What a placed block's own has is what its item gives it, and what a listener changes of that the server's told.
+fn filled() {
+    var vm = server()
+    let chest = state(mut vm, "minecraft:chest")
+    let barrel = state(mut vm, "minecraft:barrel")
+    let apple = Tag.List([slot(0, "minecraft:apple", 1)])
+    let given = tagged([("id", Tag.String("minecraft:chest")), ("Lock", Tag.String("ours")), ("Items", apple.copy())])
+    let fields: List<(str, Tag)> = [("player", Tag.Long(1)), ("pos", Tag.IntArray([3, 70, -4])), ("state", Tag.Int(chest)), ("against", Tag.IntArray([3, 69, -4])), ("hand", Tag.Int(0)), ("data", given)]
+    listen(mut vm, [BLOCK_PLACE_EVENT], on_place)
+    assert(ask(mut vm, [player_blocks.places], fields).changes.is_empty(), "left alone")
+    vm.host.done.clear()
+
+    vm.hooks.execute_event = on_place_named
+    let named = tagged([("id", Tag.String("minecraft:chest")), ("Lock", Tag.String("theirs")), ("Items", apple)])
+    let a = ask(mut vm, [player_blocks.places], fields)
+    assert(a.changes == [("data", named)], "a new lock: {a.changes}")
+    same(done(mut vm), ["had \"ours\"", "has \"theirs\""])
+
+    vm.hooks.execute_event = on_place_filled
+
+    let both = tagged([("id", Tag.String("minecraft:chest")), ("Lock", Tag.String("ours")), ("Items", Tag.List([slot(0, "minecraft:apple", 1), slot(26, "minecraft:coal", 2)]))])
+    let b = ask(mut vm, [player_blocks.places], fields)
+    assert(b.changes == [("data", both)], "coal beside the apple: {b.changes}")
+    same(done(mut vm), ["ItemStack\{APPLE x 1\}", "ItemStack\{COAL x 2\}"])
+
+    // Another block has nothing of what this one would have had.
+    vm.hooks.execute_event = on_place_other_chest
+    let c = ask(mut vm, [player_blocks.places], fields)
+    assert(c.changes == [("state", Tag.Int(barrel)), ("data", tagged([("Items", Tag.List([slot(26, "minecraft:coal", 2)]))]))], "a barrel with coal: {c.changes}")
+    same(done(mut vm), ["empty", "ItemStack\{COAL x 2\}"])
+    assert(vm.host.block(HERE, 3, 70, -4) == some("minecraft:air") and vm.host.tile(HERE, 3, 70, -4) == none, "and nothing's there yet")
+}
+
+fn tagged(fields: List<(str, Tag)>) -> Tag {
+    var all: LinkedMap<String, Tag> = LinkedMap()
+    for (name, to) in fields { all.insert(String(name), to.copy()) }
+    return Tag.Compound(all)
+}
+
+fn slot(at: i8, id: str, count: i32) -> Tag {
+    return tagged([("Slot", Tag.Byte(at)), ("id", Tag.String(String(id))), ("count", Tag.Int(count))])
+}
+
+fn same(got: List<String>, want: List<str>) {
+    for i in 0..got.len().max(want.len()) {
+        let a = if i < got.len() { got[i].copy() } else { "nothing" }
+        let b = if i < want.len() { want[i] } else { "nothing" }
+        assert(a == b, "line {i} is {a} and not {b}")
+    }
+}

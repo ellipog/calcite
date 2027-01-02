@@ -1,0 +1,359 @@
+// Clicks with an ID, `ClickEvent.callback` and what Adventure can ask of a player, against the stand-in host.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLICK_CALLBACKS, EVENT_PRIORITY, INT_ARRAY, JAVA_PLUGIN, NULL_POINTER_EXCEPTION, OBJECT, PAPER_PLAYER_CONFIGURATION_CONNECTION, PLAYER_CUSTOM_CLICK_EVENT, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.click_callbacks
+import jrt.component.{style_of}
+import jrt.custom_clicks
+import jrt.data.{Data}
+import jrt.entity_host.{put_entity}
+import jrt.enums_bukkit.{constant_name, known}
+import jrt.events
+import jrt.game_connections
+import jrt.happenings.{Happening}
+import jrt.object.{table_entries, text_of}
+import jrt.optionals
+import jrt.outside.{Place, Uuid}
+import jrt.players
+import jrt.plugins
+import jrt.pointers
+import jrt.times.{new_duration}
+import jrt.vm.{MESSAGE, Vm}
+import jrt.worlds.{world_ref}
+import std.nbt.{Tag, parse_snbt}
+
+fn main() {
+    callbacks()
+    limited()
+    events_told()
+    looked_into()
+    connections()
+    asked()
+    println("custom_clicks: all passed")
+}
+
+fn server() -> (Vm, Uuid, Uuid) {
+    var vm = start()
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    let ann = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let bob = vm.host.add_player("Bob", 3.5, 64.0, -2.5)
+    // A callback is a text that says who ran it. Options are how often and for how many seconds, in an array.
+    vm.hooks.click_back = ran
+    vm.hooks.callback_uses = uses_of
+    vm.hooks.callback_lifetime = lifetime_of
+    vm.hooks.callback_options = options_builder
+    vm.hooks.accept = configured
+    vm.hooks.build_any = itself
+    vm.hooks.tag_of_text = itself
+    vm.hooks.pointer_key = itself
+    return (vm, ann, bob)
+}
+
+fn itself(vm: mut Vm, o: Ref) -> Ref ! Thrown {
+    vm.ticks += 0
+    return o
+}
+
+fn ran(vm: mut Vm, function: Ref, audience: Ref) ! Thrown {
+    let who = try vm.text(try players.get_name(mut vm, audience))
+    let what = try vm.text(function)
+    vm.host.done.push("{what} by {who}")
+    if what == "bad" {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "oh no")
+    }
+}
+
+fn options(vm: mut Vm, uses: i32, seconds: i32) -> Ref {
+    return vm.new_with(INT_ARRAY, Data.Ints([uses, seconds]))
+}
+
+fn options_builder(vm: mut Vm) -> Ref ! Thrown {
+    return options(mut vm, 1, 43200)
+}
+
+// What configures the options is the number of uses, as text.
+fn configured(vm: mut Vm, function: Ref, builder: Ref) ! Thrown {
+    let uses = try vm.text(function)
+    try vm.store_i(builder, 0, i32.parse(uses) ?? 0)
+}
+
+fn uses_of(vm: mut Vm, given: Ref) -> i32 ! Thrown {
+    vm.ticks += 0
+    return try vm.load_i(given, 0)
+}
+
+fn lifetime_of(vm: mut Vm, given: Ref) -> Ref ! Thrown {
+    let seconds = i64(try vm.load_i(given, 1))
+    return new_duration(mut vm, seconds, 0)
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.copy()
+    vm.host.done.clear()
+    return all
+}
+
+fn throws(vm: mut Vm, e: Thrown, class: i32, message: str) {
+    let o = vm.caught(e)
+    assert(vm.is_a(o, class), "{vm.class_name(vm.class_of(o)!)} instead of {vm.class_name(class)}")
+    let text = vm.text(vm.peek_r(o, MESSAGE))!
+    assert(text == message, "{text} instead of {message}")
+}
+
+fn word(vm: mut Vm, text: str) -> Ref {
+    return vm.new_text(String(text))
+}
+
+// The ID and the payload a click has.
+fn click_in(vm: Vm, event: Ref) -> (String, String) {
+    let s = style_of(vm, event)!
+    let c = s.click else panic("no click")
+    assert(c.action == "custom", "{c.action}")
+    return (c.value.copy(), c.payload.copy() ?? "nothing")
+}
+
+fn click(vm: mut Vm, who: Uuid, id: String, payload: String) -> List<String> {
+    var fields: LinkedMap<String, Tag> = LinkedMap()
+    fields.insert("player", Tag.Long(i64.wrap(vm.host.player_handle(who)!)))
+    fields.insert("id", Tag.String(id.copy()))
+    if payload != "nothing" {
+        fields.insert("payload", parse_snbt(payload)!)
+    }
+    custom_clicks.clicked(mut vm, Happening { fields: fields })
+    return done(mut vm)
+}
+
+// Who may run one, and how often.
+fn callbacks() {
+    let (given, ann, bob) = server()
+    var vm = given
+    let function = word(mut vm, "hello")
+    let once = click_callbacks.callback(mut vm, function)!
+    let (id, payload) = click_in(vm, once)
+    assert(id == "paper:click_callback" and payload.starts_with("\{id:[I;"), "{id} {payload}")
+    let same = click_callbacks.callback(mut vm, function)!
+    assert(click_in(vm, same).1 != payload, "each has an ID of its own")
+
+    // What a client makes up runs nothing, and neither does another ID with a real payload.
+    for made_up in ["\{id:[I;1,2,3,4]\}", "\{id:[I;1,2]\}", "\{id:\"hello\"\}", "\{\}", "3", "nothing"] {
+        assert(click(mut vm, bob, id, made_up).is_empty(), "{made_up}")
+    }
+    assert(click(mut vm, bob, "shop:click_callback", payload).is_empty(), "another ID")
+    // Whoever got the text may, as the one who clicked, and once.
+    assert(click(mut vm, bob, id, payload) == ["hello by Bob"], "Bob had it first")
+    assert(click(mut vm, ann, id, payload).is_empty(), "it was for once")
+
+    // As a list of numbers too, which is what JSON makes of an array.
+    let other = click_in(vm, same).1.replace("I;", "")
+    assert(click(mut vm, ann, id, other) == ["hello by Ann"], "a list")
+
+    // What it throws is logged, and costs whoever clicked their connection.
+    let throwing = word(mut vm, "bad")
+    let bad = click_callbacks.callback(mut vm, throwing)!
+    let bad_payload = click_in(vm, bad).1
+    let said = click(mut vm, ann, id, bad_payload)
+    assert(said.len() == 3 and said[0] == "bad by Ann" and said[1].contains("oh no") and said[2] == #"kick Ann {"translate":"disconnect.packetError"}"#, "{said}")
+
+    if let err(e) = click_callbacks.callback(mut vm, NULL) {
+        throws(mut vm, e, NULL_POINTER_EXCEPTION, "function")
+    } else {
+        panic("no function")
+    }
+    if let err(e) = click_callbacks.callback_with(mut vm, function, NULL) {
+        throws(mut vm, e, NULL_POINTER_EXCEPTION, "options")
+    } else {
+        panic("no options")
+    }
+}
+
+fn limited() {
+    let (given, ann, bob) = server()
+    var vm = given
+    let id = String("paper:click_callback")
+    let f = word(mut vm, "f")
+    let twice = options(mut vm, 2, 60)
+    let made = click_callbacks.callback_with(mut vm, f, twice)!
+    let payload = click_in(vm, made).1
+    // The uses are everybody's together.
+    assert(click(mut vm, ann, id, payload) == ["f by Ann"], "once")
+    assert(click(mut vm, bob, id, payload) == ["f by Bob"], "twice")
+    assert(click(mut vm, ann, id, payload).is_empty(), "three times")
+
+    let short = options(mut vm, 5, 2)
+    let brief = click_in(vm, click_callbacks.callback_with(mut vm, f, short)!).1
+    vm.host.clock += 1900
+    assert(click(mut vm, ann, id, brief) == ["f by Ann"], "in time")
+    vm.host.clock += 200
+    assert(click(mut vm, ann, id, brief).is_empty(), "too late")
+
+    let always = options(mut vm, -1, 60)
+    let any = click_in(vm, click_callbacks.callback_with(mut vm, f, always)!).1
+    for _ in 0..5 {
+        assert(click(mut vm, ann, id, any) == ["f by Ann"], "as often as one likes")
+    }
+    for uses in [0, -2] {
+        let never = options(mut vm, uses, 60)
+        let none_left = click_in(vm, click_callbacks.callback_with(mut vm, f, never)!).1
+        assert(click(mut vm, ann, id, none_left).is_empty(), "no uses: {uses}")
+    }
+
+    // Configured by the plugin's own function.
+    let configure = word(mut vm, "3")
+    let three = click_in(vm, click_callbacks.callback_built(mut vm, f, configure)!).1
+    for _ in 0..3 {
+        assert(click(mut vm, ann, id, three) == ["f by Ann"], "three")
+    }
+    assert(click(mut vm, ann, id, three).is_empty(), "a fourth")
+
+    // Those whose time is over go, and the others stay.
+    let long_lived = click_in(vm, click_callbacks.callback(mut vm, f)!).1
+    for _ in 0..400 {
+        _ = click_callbacks.callback_with(mut vm, f, short)!
+    }
+    vm.host.clock += 5000
+    for _ in 0..400 {
+        _ = click_callbacks.callback_with(mut vm, f, short)!
+    }
+    let state = vm.single(CLICK_CALLBACKS)
+    let left = table_entries(vm, vm.peek_r(state, 0))!.len()
+    assert(left < 700, "{left} are kept")
+    assert(click(mut vm, ann, id, long_lived) == ["f by Ann"], "it's still there")
+}
+
+// The event, which any click with an ID makes.
+fn told(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let key = try event_part(vm, event, 1)
+    let id = try text_of(mut vm, key)
+    let tag = try custom_clicks.event_tag(mut vm, event)
+    let payload = if tag == NULL { String("nothing") } else { try vm.text(tag) }
+    let view = try custom_clicks.event_view(mut vm, event)
+    assert((try custom_clicks.event_view(mut vm, event)) == view, "the same each time")
+    if view != NULL { assert((try custom_clicks.view_text(mut vm, view, NULL)) == NULL, "nothing by no name") }
+    let by = try game_connections.get_player(vm, try event_part(vm, event, 3))
+    let who = try vm.text(try players.get_name(mut vm, by))
+    vm.host.done.push("{who} {id} {payload}{if view == NULL { "" } else { " in a view" }}")
+}
+
+fn event_part(vm: Vm, event: Ref, i: usize) -> Ref ! Thrown {
+    return try vm.get_r(event, i)
+}
+
+fn events_told() {
+    let (given, ann, bob) = server()
+    var vm = given
+    vm.hooks.execute_event = told
+    let kind = vm.class_object(PLAYER_CUSTOM_CLICK_EVENT)
+    let listener = vm.new_object(OBJECT)
+    let executor = vm.new_object(OBJECT)
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    vm.resources.insert("plugin.yml", String("name: Clicks\nversion: '1.0'\nmain: a.Main\n").to_bytes())
+    let plugin = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, plugin)!
+    plugins.load(mut vm, plugin)
+    assert(plugins.enable(mut vm, plugin), "the plugin is enabled")
+    vm.host.done.clear()
+    events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+    let first = click(mut vm, ann, "shop:buy", "\{item:\"axe\",count:3\}")
+    assert(first == ["Ann shop:buy \{count:3,item:\"axe\"\} in a view"], "a compound: {first}")
+    assert(click(mut vm, bob, "shop:buy", "\"words\"") == ["Bob shop:buy \"words\""], "a text")
+    assert(click(mut vm, bob, "shop:buy", "nothing") == ["Bob shop:buy nothing"], "nothing")
+    // A callback's click is one too, before it runs. This isn't recorded from Paper yet.
+    let f = word(mut vm, "f")
+    let payload = click_in(vm, click_callbacks.callback(mut vm, f)!).1
+    let both = click(mut vm, ann, "paper:click_callback", payload)
+    assert(both == ["Ann paper:click_callback {payload} in a view", "f by Ann"], "{both}")
+}
+
+fn looked_into() {
+    let (given, _, _) = server()
+    var vm = given
+    let given_text = word(mut vm, "\{name:\"Ann\",on:1b,off:0b,n:2.5f,i:3\}")
+    let view = custom_clicks.response_view(mut vm, given_text)!
+    assert(vm.text(custom_clicks.view_payload(mut vm, view)!)!.contains("Ann"), "the whole")
+    var said: List<String> = []
+    for key in ["name", "on", "off", "n", "i", "nope"] {
+        let k = word(mut vm, key)
+        let text = custom_clicks.view_text(mut vm, view, k)!
+        let flag = custom_clicks.view_boolean(mut vm, view, k)!
+        let number = custom_clicks.view_float(mut vm, view, k)!
+        var line = String(key)
+        for o in [text, flag, number] {
+            line.push_str(" {text_of(mut vm, o)!}")
+        }
+        said.push(line)
+    }
+    assert(said == ["name Ann null null", "on null true 1.0", "off null false 0.0", "n null true 2.5", "i null true 3.0", "nope null null null"], "{said}")
+    let words = word(mut vm, "\"only words\"")
+    assert(custom_clicks.response_view(mut vm, words)! == NULL, "not a compound")
+}
+
+// A player's connection says what the player's own methods do.
+fn connections() {
+    let (given, ann, _) = server()
+    var vm = given
+    let player = players.player_ref(mut vm, ann)
+    let c = game_connections.connection_of(mut vm, player)!
+    assert(game_connections.get_player(vm, c)! == player, "the player")
+    assert(game_connections.connected(mut vm, c)!, "here")
+    vm.host.connections.insert(77, ("play.example.com:25566", "192.0.2.7"))
+    vm.host.bodies.clients.insert(ann.text(), parse_snbt("\{connection:77L,transferred:1b,port:4000,raw_address:\"10.0.0.1\",brand:\"vanilla\"\}")!)
+    var said: List<String> = []
+    for o in [
+        game_connections.client_address(mut vm, c)!, game_connections.own_address(mut vm, c)!, game_connections.virtual_host(mut vm, c)!,
+        game_connections.player_host(mut vm, player)!, game_connections.client_brand(mut vm, c)!,
+    ] {
+        said.push(text_of(mut vm, o)!)
+    }
+    said.push("{game_connections.is_transferred(mut vm, c)!} {game_connections.player_transferred(vm, player)!} {game_connections.protocol(vm, player)!}")
+    assert(said == ["/192.0.2.7:4000", "/10.0.0.1:4000", "play.example.com/<unresolved>:25566", "play.example.com/<unresolved>:25566", "vanilla", "true true 779"], "{said}")
+    let bye = vm.new_text("next.example.com")
+    game_connections.send_on(mut vm, c, bye, 25565)!
+    let sent = done(mut vm)
+    assert(sent.len() == 1 and sent[0].contains("transfer") and sent[0].contains("next.example.com"), "{sent}")
+    // Somebody who's still coming in has no player.
+    let early = vm.new_object(PAPER_PLAYER_CONFIGURATION_CONNECTION)
+    if let err(e) = game_connections.client_brand(mut vm, early) {
+        throws(mut vm, e, UNSUPPORTED_OPERATION_EXCEPTION, "This server has none of this for somebody who hasn't joined yet")
+    } else {
+        panic("too early")
+    }
+}
+
+// What a running Paper 26.4.1 said of a player, a cow and the console.
+fn asked() {
+    let (given, ann, _) = server()
+    var vm = given
+    let player = players.player_ref(mut vm, ann)
+    let id = put_entity(mut vm.host, "minecraft:cow", Place { world: "minecraft:overworld", x: 1.0, y: 64.0, z: 1.0 }, parse_snbt("\{\}")!)
+    let cow = players.entity_ref(mut vm, id)
+    let console = players.console(mut vm)
+    let world = world_ref(mut vm, "minecraft:overworld")
+    for (who, expected) in [
+        (world, "name=true uuid=true display_name=false locale=false permission=false other=false"),
+        (player, "name=true uuid=true display_name=true locale=true permission=true other=false"),
+        (cow, "name=false uuid=true display_name=true locale=false permission=true other=false"),
+        (console, "name=false uuid=false display_name=true locale=false permission=true other=false"),
+    ] {
+        let all = pointers.pointers(mut vm, who)!
+        var said: List<String> = []
+        for key in ["name", "uuid", "display_name", "locale", "permission", "other"] {
+            let k = vm.new_text("adventure:{key}")
+            let has = pointers.supports(mut vm, all, k)!
+            let value = pointers.get(mut vm, all, k)!
+            assert(optionals.is_present(vm, value)! == has, "{key}")
+            said.push("{key}={has}")
+        }
+        assert(said.join(" ") == expected, "{said}")
+    }
+    let of_player = pointers.pointers(mut vm, player)!
+    let name_key = word(mut vm, "adventure:name")
+    let there = pointers.get(mut vm, of_player, name_key)!
+    let name = optionals.get(mut vm, there)!
+    assert(vm.text(name)! == "Ann", "her name")
+    let permission = word(mut vm, "adventure:permission")
+    let one = pointers.get(mut vm, of_player, permission)!
+    let checker = optionals.get(mut vm, one)!
+    let fly = word(mut vm, "shop.fly")
+    let answer = pointers.may(mut vm, checker, fly)!
+    assert(constant_name(vm, answer)! == "NOT_SET", "nobody said")
+}

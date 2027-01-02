@@ -47,8 +47,10 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `has_feature` | Se o host oferece um recurso, como `FEATURE_ASYNC_IO`. | |
 | `has_capability` | Se o plugin recebeu uma capacidade, como `CAP_FILES`. | |
 | `plugin_limits` | Quanta memória o plugin pode ter e quanto da pilha uma chamada pode usar, ambos em bytes. A pilha é 0 para um plugin nativo. | |
+| `late_mark` | Faz o servidor marcar um número na memória do plugin quando uma chamada esgota o tempo dela, para que o próprio plugin possa encerrá-la. Para plugins WebAssembly feitos para o Paper com `hold_tick`. | `unsupported` para qualquer outro plugin. |
 | `last_error` | Por que a última chamada que falhou neste handler falhou, por extenso, ou uma string vazia. | |
 | `log` | Escreve uma linha no log do servidor com o ID do plugin, em um nível `LOG_LEVEL_*`. | `budget_exceeded` acima de 128 linhas ou 64 KiB em um handler. |
+| `console_send` | Escreve uma mensagem no console como ela é, com as cores e sem o ID do plugin. O arquivo de log tem o texto. Para responder a um comando, use `command_reply`. | Como `log`, e `bad_argument` se não for um componente de texto. |
 | `plugin_id` | O ID do plugin em `plugin.toml`. | |
 | `invocation_input` | Os bytes que o host passou para esta chamada. Os atributos fazem a leitura por você. | |
 | `invocation_output` | Define o resultado desta chamada, como a resposta de uma operação de provedor. Os atributos o definem por você. | |
@@ -62,12 +64,15 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `server_tick` | Ticks desde a criação do mundo, o tempo de jogo do vanilla. | `unsupported` nas threads de trabalho de worldgen. |
 | `server_now_millis` | Milissegundos desde a época Unix, lidos uma vez no início do tick e gravados, para que todas as chamadas no tick vejam o mesmo horário. Não disponível em worldgen. | |
+| `server_time_zone` | O nome do fuso horário da máquina do servidor no banco de dados tz, como `Europe/Oslo`. `UTC` quando a máquina não informa. | |
 | `server_players` | Um `PlayerInfo` para cada jogador online no início do tick, em uma ordem fixa. Não disponível em worldgen. | `wrong_phase` onde o host não tem diretório de jogadores, como durante o carregamento. |
 | `server_broadcast` | Coloca na fila uma mensagem do sistema para todos os jogadores online ou apenas para os que têm uma permissão. Por padrão, o console recebe uma cópia. Disponível nos escopos region, global e server. | `bad_argument` se os bytes não forem um componente de texto, a mensagem tiver mais de 1 MiB ou a permissão não for um nó válido. `budget_exceeded` quando a chamada esgota os bytes de efeito. `denied` durante `plugin_broadcast`, inclusive nos serviços chamados pelos manipuladores do evento. |
 | `server_protocol` | A versão de protocolo que o servidor usa. | |
 | `server_game_version` | A versão do Minecraft, como `26.4.1`. | |
 | `server_build` | Lê o canal de lançamento, as versões e os dados de compilação disponíveis. | |
 | `server_plugins` | Os plugins ativos na ordem de carregamento, um par `id version` por linha, sem metadados de compilação. Fora da geração do mundo. Exige `messaging`. | `budget_exceeded` acima de 1 MiB. |
+| `server_data_version` | O número que o jogo dá ao formato dos dados salvos, que aumenta a cada versão: 5141 para 26.4.1. | |
+| `server_data_packs` | Os pacotes de dados que o servidor encontrou e quais deles estão ativados, como NBT. Com `refresh`, procura de novo antes, o que só é possível no escopo do servidor. | `wrong_scope` com `refresh` em outro escopo, `wrong_phase` enquanto o servidor não está pronto para isso. |
 | `plugin_description` | Lê a versão declarada da API, o nome de exibição e as dependências com `messaging`. | Um ID inválido gera `bad_argument`. Um plugin ausente ou desativado gera `not_found`. |
 | `random_u64` | 64 bits do fluxo do próprio plugin nesta região, na instância global ou neste estágio de chunk. Não disponível no escopo net. | |
 | `random_bytes` | `len` bytes do mesmo fluxo. Não disponível no escopo net. | `bad_argument` acima de 65.536 bytes. |
@@ -107,13 +112,17 @@ A descrição aceita até 128 dependências e 512 comparações de versão. O te
 
 ## IDs e texto {#ids-and-text}
 
-Os registros são nomeados por constantes `REGISTRY_*`. Um handle de `id_resolve` continua válido enquanto o servidor estiver rodando. Resolva os nomes no carregamento e guarde os handles.
+Os registros são nomeados por constantes `REGISTRY_*`, ou pelo próprio nome, como `minecraft:enchantment`, nas chamadas que alcançam qualquer registro do servidor. Um handle de `id_resolve` continua válido enquanto o servidor estiver rodando. Resolva os nomes no carregamento e guarde os handles.
 
 | Chamada | Retorna | Falha com |
 | --- | --- | --- |
 | `id_resolve` | Um handle para um ID com namespace, como `minecraft:stone`, em um registro. | `not_found` |
 | `id_name` | O ID com namespace de um handle. | `bad_handle` |
 | `id_in_tag` | Se uma entrada está em uma tag, conforme os data packs a definem no momento. Um [callback de `"feature"`](worldgen.md#feature-types) consulta apenas blocos no instantâneo do registro do local de colocação. Uma tag ausente retorna `0`. | `bad_handle` para uma entrada inválida e `wrong_phase` durante o carregamento. No callback, `unsupported` para entradas que não sejam blocos. Fora dele, `unsupported` para `loot_table` e `dimension`, `bad_argument` para um ID de tag inválido e `not_found` para uma tag desconhecida. |
+| `entity_type_flags` | Se as entidades de um tipo podem ser geradas com `/summon`, são imunes ao fogo, surgem longe dos jogadores e podem estar em um mundo no pacífico. | `not_found` |
+| `registry_names` | Os IDs de qualquer registro, ou os das tags dele. | `not_found` |
+| `registry_read` | O que o arquivo de um data pack diz de uma entrada, como um encantamento, em NBT. Há as entradas dos próprios data packs e as do Minecraft. | `not_found`. `unsupported` para o que o jogo define em código, como os itens. |
+| `tag_entries` | Os IDs de uma tag de qualquer registro, conforme os data packs a definem no momento. | `not_found` |
 | `block_state_resolve` | O ID de runtime de um estado de bloco escrito como nos comandos, como `minecraft:oak_stairs[facing=east]`. As propriedades omitidas ficam com o valor padrão. | `not_found` para um bloco que não existe. `bad_argument` para um texto que não pode ser lido. `wrong_phase` durante o carregamento para um bloco personalizado cujos estados ainda não foram dados. |
 | `block_state_name` | Um estado de bloco escrito com todas as propriedades, como `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` depois do último estado. |
 | `text_parse` | Um componente de texto, em NBT, a partir de marcação como `<green>Hi <bold>{name}`. `kit.Text.parse` a envolve. | `unsupported` nas threads de trabalho de worldgen. |
@@ -177,14 +186,16 @@ Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela o
 | `chunk_entities_loaded` | Indica se o chunk está totalmente carregado e suas entidades estão prontas. Um chunk em pausa ou vazio também pode estar pronto. A consulta não carrega o chunk nem inicia uma leitura. Funciona em qualquer mundo, também nos escopos de região e global. Continua falso para um chunk cujas entidades salvas não podem ser lidas. As entidades também podem sair e ser lidas de novo enquanto o chunk continua carregado, então verifique e busque na mesma chamada. | `bad_argument` para uma coordenada de chunk fora de -134217728 a 134217727. `stale_handle` para um mundo que não está carregado. |
 | `entity_world` | O mundo em que uma entidade está. Também no escopo de região. | `stale_handle` |
 | `entity_by_uuid` | Uma entidade carregada, ou a de um jogador online, pelo UUID. Só no escopo do servidor. | `not_found` |
-| `player_has_played` | Se um jogador já esteve no servidor. Só no escopo do servidor. | |
+| `player_has_played` | Se um jogador já esteve no servidor. Também no escopo net. | |
+| `players_known` | Todos que têm dados salvos no servidor, com quando foram salvos pela última vez. Ela lê os nomes dos arquivos, então não a cada tick. Só no escopo do servidor. | |
 | `chunk_load` | Carrega um chunk antes de retornar, e o gera se ele não existir. O servidor espera por ele, sem contar nos orçamentos do plugin. 0 quando não pode esperar, como no meio do tick de uma entidade, ou depois que este tick esperou 15 segundos pelos [arquivos](data-and-config.md) e chunks dos plugins. O chunk pode estar lá em um tick posterior. Exige `world_write`. Só no escopo do servidor. | `stale_handle` para um mundo que não está carregado. `bad_argument` além da borda do mundo. `unsupported` em um plugin nativo, para um chunk que não está carregado. |
+| `chunks_load` | Carrega até 4096 chunks como `chunk_load` carrega um, e gera os novos em paralelo. Retorna quantos deles estão carregados então. | Como `chunk_load`, mas sempre `unsupported` em um plugin nativo. `budget_exceeded` para mais. |
 | `world_uuid` | O UUID próprio de um mundo, o mesmo depois de reiniciar. Vem do `uid.dat` do Bukkit na pasta do mundo, quando existe. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. `stale_handle` |
-| `player_op_level` | O nível de um operador pelo UUID, online ou não, e 0 para qualquer outro. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
+| `player_op_level` | O nível de um operador pelo UUID, online ou não, e 0 para qualquer outro. Também nos escopos de região, global e net. | `wrong_phase` durante o carregamento. |
 | `player_sound`, `world_sound` | Tocam um som com o nome usado em `/playsound`, em um controle `SOUND_CATEGORY_*`. Também no escopo de região. | `bad_argument` para um nome que não é um ID ou um controle desconhecido. |
 | `player_sound_with`, `world_sound_with` | Acrescentam `SoundOptions` ao final da chamada de som correspondente. Disponíveis em `RegionCtx`, `ServerCtx` e `LiveCtx`. | `bad_argument` se os valores das flags, do alcance ou dos campos não utilizados forem inválidos. |
-| `permission_check_default` | `permission_check`, com o padrão de quem chama para um nó que nenhum plugin registrou. Também nos escopos de região e global. | `bad_handle` para um handle que não é de jogador. `stale_handle` para um jogador que o servidor não conhece. `bad_argument` para um padrão acima de 6. `denied` dentro da própria verificação de um provedor de permissões. |
-| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` e `level-name`. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
+| `permission_check_default` | `permission_check`, com o padrão de quem chama para um nó que nenhum plugin registrou. Também nos escopos de região, global e net. | `bad_handle` para um handle que não é de jogador. `stale_handle` para um jogador que o servidor não conhece. `bad_argument` para um padrão acima de 6. `denied` dentro da própria verificação de um provedor de permissões. |
+| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` e `level-name`. Também nos escopos de região, global e net. | `wrong_phase` durante o carregamento. |
 | `network_servers` | Os servidores da [rede](../guide/network.md) de que este faz parte, incluindo ele mesmo, como uma lista NBT. `servers(ctx)` do SDK a lê. Vazia para um servidor que não está em uma rede. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
 
 ## Sons posicionais {#positional-sounds}

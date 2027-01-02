@@ -149,6 +149,7 @@ What a plugin's command call returns when it didn't fail.
 | --- | --- | --- |
 | `done` | 0 | It ran, as any other value of zero or more says. |
 | `unknown` | 1313820229 | There's no such command for whoever gave it, who gets the server's own answer for an unknown command. It's a number nobody returns by accident. |
+| `threw` | 1414025815 | An exception came out of it. Whoever gave the outermost command that runs is told it failed, with the call's output as the reason, and what still waits in its queue is dropped, as for a command of the game's that throws. |
 
 ### PermissionDefault
 
@@ -276,6 +277,8 @@ The kinds of async sockets.
 | `tcp` | 0 | A TCP connection. |
 | `udp` | 1 | A UDP socket. |
 | `websocket` | 2 | A WebSocket connection. |
+| `tls` | 3 | A TCP connection encrypted with TLS, to a server whose certificate is always checked. Certificates in PEM after a line break in the address are trusted in place of the system's. |
+| `dns` | 4 | A question to DNS rather than a socket, which one result answers. The address is `KIND NAME`, such as `SRV _minecraft._tcp.example.net`, and a name server's IP address can come after it, with a port or not. `KIND` is `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SRV` or `TXT`, or `HOST` for the addresses the system has for a name. `data` has the records, each on a line of its own, such as `0 5 25566 mc.example.net.`, or nothing where there are none. The error is `NXDOMAIN` where there's no such name. |
 
 ### ProtocolState
 
@@ -331,6 +334,7 @@ Why the host calls a plugin's `calcite_v1_on_call`. The input, if any, is read w
 | `service_undo` | 13 | An opted-in service invocation was undone. Delivered after the outermost call ends, in the invocation's scope, with the original service handle and input. |
 | `frame` | 14 | A raw protocol frame on a connection this plugin claimed with `connection_translate`, or its close or login-accepted notice. `target` packs the protocol state (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 serverbound, 1 clientbound, 2 closed, 3 accepted) and wire packet ID (`target >> 16`, or 0 on `closed` and `accepted`). The input (`packet_read` or `invocation_input`) is the packet body without its length or packet ID, empty on `closed`, or the resolved profile NBT on `accepted`. Use `packet_cancel` to drop, `packet_replace` to keep the same packet ID with a new body, `frame_replace` to change both packet ID and body, and `frame_emit` to emit extra frames in either direction (`clientbound` only on `accepted`). On `closed`, the call is read-only. If a `frame` call fails or traps, Calcite fails closed and disconnects the client. |
 | `live` | 15 | A call of the plugin's live instance. The target is a `LiveCall` and the input what that call says. |
+| `between` | 16 | The server has time between two ticks, and something came of the plugin's operations or it asked for this call with `between_ask`. Only for a plugin with `between_ticks = true` in its `plugin.toml`. The target is 0 and there's no input. What came was handed over right before, each result to its callback. `between_left` says how much longer the call may go on. |
 
 ### LiveCall
 
@@ -454,6 +458,30 @@ What `event_flags` says of the current event. A bit set.
 | `writable` | 2 | The handler can change at least one of its fields. `event_set_field` can still refuse another, such as a `block_break`'s `drops` once some have spawned. |
 | `cancelled` | 4 | It's cancelled so far, as `event_cancelled` says. |
 
+### EventLevel
+
+When a plugin hears an event among others, for `event_levels`. All six can change and cancel the outcome. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `first` | 1 | Before all others. |
+| `early` | 2 | Along with `Priority`'s `early`. |
+| `normal` | 4 | Along with `Priority`'s `normal`. |
+| `late` | 8 | Along with `Priority`'s `late`. |
+| `last` | 16 | After `late`. |
+| `monitor` | 32 | After all the others, but before `Priority`'s `observe`. |
+
+### EntityTypeFlag
+
+What `entity_type_flags` says of an entity type. More bits may come, so ignore those you don't know. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `summon` | 1 | `/summon` and `entity_spawn` can spawn it. |
+| `fire_immune` | 2 | Fire and lava don't hurt it. |
+| `far` | 4 | It spawns however far away players are. |
+| `peaceful` | 8 | It can be in a world on peaceful. |
+
 ### ParticleFlag
 
 How `particle_show` shows a particle. A bit set.
@@ -572,6 +600,8 @@ Why a player is being teleported outside respawn.
 | `portal` | 2 | Travel through a portal. |
 | `ender_pearl` | 3 | An ender pearl landing. |
 | `chorus_fruit` | 4 | Eating chorus fruit. |
+| `dismount` | 5 | Getting off what they rode, to where that leaves them. Only sent while a plugin with `follows = "paper"` runs. |
+| `exit_bed` | 6 | Getting out of a bed, to where they stand then. Only sent while a plugin with `follows = "paper"` runs. |
 
 ### GameModeCause
 
@@ -717,16 +747,6 @@ The chunk generation stages a worldgen provider can replace or wrap.
 | `initial_mobs` | 6 | Spawns the chunk's first mobs. A wrapper can keep or suppress vanilla spawning and add entities, but cannot inspect or rewrite vanilla's mobs. |
 | `complete` | 9 | Makes one independent chunk on air, including its biomes and features. Only in the fresh worlds of the generator tools with the `complete_worldgen` feature. Calcite computes heightmaps. The tools skip vanilla initial spawning and compare entities supplied by the generator. |
 | `carvers` | 11 | Carves caves and canyons. It only runs apart from `surface_and_carvers` where it's claimed. |
-
-### VanillaPart
-
-What a worldgen stage can have vanilla place around its own work. A bit set.
-
-| Value | Number | Means |
-| --- | --- | --- |
-| `structures` | 1 | The pieces of the structures that reach the chunk. |
-| `features` | 2 | The features of the chunk's biomes. |
-| `carvers` | 4 | Caves and canyons, in `surface_and_carvers` only. |
 
 ### PathType
 
@@ -1170,24 +1190,38 @@ The volume slider a client plays a sound under.
 | `voice` | 9 | Voice and speech. |
 | `ui` | 10 | The interface. |
 
-### ProjectilePhase
+### ChunkLayer
 
-What the player is about to do with the item.
-
-| Value | Number | Means |
-| --- | --- | --- |
-| `load` | 0 | Load a crossbow. |
-| `launch` | 1 | Fire a volley or launch a single projectile. |
-
-### FishingHookState
-
-What a fishing hook is doing.
+What `chunk_layer` reads of a chunk.
 
 | Value | Number | Means |
 | --- | --- | --- |
-| `flying` | 0 | The hook is flying. |
-| `hooked` | 1 | The hook is attached to an entity. |
-| `bobbing` | 2 | The hook is bobbing. |
+| `biomes` | 0 | Its biomes. |
+| `sky_light` | 1 | Its light from the sky. |
+| `block_light` | 2 | Its light from blocks. |
+| `blocks` | 3 | Its blocks. |
+
+### AccessList
+
+A list that says who may join, or what they may do.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `operators` | 0 | The operators. |
+| `whitelist` | 1 | The whitelist. |
+| `bans` | 2 | The banned players. |
+| `ip_bans` | 3 | The banned IP addresses. |
+
+### AsyncWaitEnd
+
+What ended an `async_wait`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `result` | 0 | One of the plugin's operations has a result, or a socket a message. |
+| `time_up` | 1 | Nothing came in the time asked for. |
+| `limit` | 2 | Nothing came in the time the server has for it. |
+| `nothing` | 3 | No operation of the plugin's is under way, so nothing can come. |
 
 ### LiveRaidStatus
 
@@ -1216,31 +1250,6 @@ Why a player left.
 | `replaced` | 6 | The same account logged in again, here or on another server of the network. |
 | `idle` | 7 | The player did nothing for longer than the server allows. |
 
-### FishingHookProgress
-
-A change while a fishing hook bobs in water. Later versions may add more.
-
-| Value | Number | Means |
-| --- | --- | --- |
-| `lured` | 0 | A fish starts approaching the hook. |
-| `bite` | 1 | A fish bites. The angler can reel it in. |
-| `missed` | 2 | The bite expired before the angler reeled in. |
-
-### HealSource
-
-What restores health in `entity_heal`. Later versions may add more.
-
-| Value | Number | Means |
-| --- | --- | --- |
-| `regeneration` | 0 | The Regeneration effect heals the entity. |
-| `passive` | 1 | A mob recovers health on its own. |
-| `wither_spawn` | 2 | A wither heals as it spawns. |
-| `instant_effect` | 3 | An instant effect restores health. |
-| `peaceful` | 4 | Peaceful difficulty restores a player's health. |
-| `food` | 5 | A player heals from food or saturation. |
-| `interaction` | 6 | A player feeds or repairs a mob. |
-| `wither_skull` | 7 | A wither skull kills an entity and heals its shooter. |
-
 ### LiveExplodeFlag
 
 What the `flags` of `live_explode_with_source` are made of. Later versions may add more.
@@ -1258,47 +1267,6 @@ The two special values for `ticks` in `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Ends this plugin's hold. |
 | `until_released` | 4294967295 | Holds until the plugin releases it. |
-
-### NetPayloadKind
-
-What started a network callback. Later versions can add more cases, but an input that has one of these keeps it.
-
-| Value | Number | Means |
-| --- | --- | --- |
-| `task_start` | 1 | A configuration task starts. Its input lists the channels announced by the client, separated by NUL bytes. |
-| `task_reply` | 2 | A configuration task receives a channel as a protocol string followed by its payload. |
-| `login_declined` | 3 | The client declined a login query. The input is empty. |
-| `login_reply` | 4 | The client answered a login query. Its payload may be empty. |
-| `config_payload` | 5 | A channel received a payload in configuration outside its owner's running task. |
-| `play_payload` | 6 | A channel received a payload in play. |
-
-### SoundFlag
-
-What `flags` of `SoundOptions` is made of. A bit set.
-
-| Value | Number | Means |
-| --- | --- | --- |
-| `seed` | 1 | Use `seed`, including zero. |
-| `inline` | 2 | Send the full definition, even for a sound the client knows by an ID. |
-| `range` | 4 | Use `range`. Needs `inline`. |
-
-### StatisticEdit
-
-A direct change to a player's statistic.
-
-| Value | Number | Means |
-| --- | --- | --- |
-| `set` | 1 | Replace the count with a nonnegative value. |
-| `increase` | 2 | Add a positive amount. |
-| `decrease` | 3 | Subtract a positive amount. |
-
-### LootAdd
-
-What `flags` of `loot_table_add` is made of. A bit set.
-
-| Value | Number | Means |
-| --- | --- | --- |
-| `data_packs` | 1 | Also add the pools where one of the world's data packs supplies the table. |
 
 ### LiveMobLink
 
@@ -1358,6 +1326,101 @@ Why a mob turns into another in `entity_convert`. Later versions may add more.
 | `zombification` | 5 | A piglin, piglin brute or hoglin was outside the Nether for too long. |
 | `growth` | 6 | A tadpole grew up. |
 | `shearing` | 7 | A mooshroom was sheared. |
+
+### NetPayloadKind
+
+What started a network callback. Later versions can add more cases, but an input that has one of these keeps it.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `task_start` | 1 | A configuration task starts. Its input lists the channels announced by the client, separated by NUL bytes. |
+| `task_reply` | 2 | A configuration task receives a channel as a protocol string followed by its payload. |
+| `login_declined` | 3 | The client declined a login query. The input is empty. |
+| `login_reply` | 4 | The client answered a login query. Its payload may be empty. |
+| `config_payload` | 5 | A channel received a payload in configuration outside its owner's running task. |
+| `play_payload` | 6 | A channel received a payload in play. |
+
+### SoundFlag
+
+What `flags` of `SoundOptions` is made of. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `seed` | 1 | Use `seed`, including zero. |
+| `inline` | 2 | Send the full definition, even for a sound the client knows by an ID. |
+| `range` | 4 | Use `range`. Needs `inline`. |
+
+### StatisticEdit
+
+A direct change to a player's statistic.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `set` | 1 | Replace the count with a nonnegative value. |
+| `increase` | 2 | Add a positive amount. |
+| `decrease` | 3 | Subtract a positive amount. |
+
+### LootAdd
+
+What `flags` of `loot_table_add` is made of. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `data_packs` | 1 | Also add the pools where one of the world's data packs supplies the table. |
+
+### ProjectilePhase
+
+What the player is about to do with the item.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `load` | 0 | Load a crossbow. |
+| `launch` | 1 | Fire a volley or launch a single projectile. |
+
+### FishingHookState
+
+What a fishing hook is doing.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `flying` | 0 | The hook is flying. |
+| `hooked` | 1 | The hook is attached to an entity. |
+| `bobbing` | 2 | The hook is bobbing. |
+
+### FishingHookProgress
+
+A change while a fishing hook bobs in water. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `lured` | 0 | A fish starts approaching the hook. |
+| `bite` | 1 | A fish bites. The angler can reel it in. |
+| `missed` | 2 | The bite expired before the angler reeled in. |
+
+### HealSource
+
+What restores health in `entity_heal`. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `regeneration` | 0 | The Regeneration effect heals the entity. |
+| `passive` | 1 | A mob recovers health on its own. |
+| `wither_spawn` | 2 | A wither heals as it spawns. |
+| `instant_effect` | 3 | An instant effect restores health. |
+| `peaceful` | 4 | Peaceful difficulty restores a player's health. |
+| `food` | 5 | A player heals from food or saturation. |
+| `interaction` | 6 | A player feeds or repairs a mob. |
+| `wither_skull` | 7 | A wither skull kills an entity and heals its shooter. |
+
+### VanillaPart
+
+What a worldgen stage can have vanilla place around its own work. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `structures` | 1 | The pieces of the structures that reach the chunk. |
+| `features` | 2 | The features of the chunk's biomes. |
+| `carvers` | 4 | Caves and canyons, in `surface_and_carvers` only. |
 
 ## Layouts
 
@@ -1468,19 +1531,6 @@ A 16x16x16 chunk section in bulk: runtime block-state IDs and biome indexes, as 
 | `biomes` | `u32[64]` | 16384 | Biome runtime IDs per 4x4x4 cell, at index `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | How many states aren't air. The host recounts it on write. |
 | `reserved` | `u32` | 16644 | Zero. |
-
-### ClimatePoint
-
-The values vanilla picks a biome by. 48 bytes, aligned to 8.
-
-| Field | Type | Offset | Means |
-| --- | --- | --- | --- |
-| `temperature` | `f64` | 0 | Temperature. |
-| `humidity` | `f64` | 8 | Humidity. |
-| `continentalness` | `f64` | 16 | Continentalness, lower at sea and higher inland. |
-| `erosion` | `f64` | 24 | Erosion, higher where the land is flatter. |
-| `depth` | `f64` | 32 | Depth below the surface. |
-| `weirdness` | `f64` | 40 | Weirdness, which picks biome variants. |
 
 ### StageInfo
 
@@ -2170,6 +2220,44 @@ What `data_folder_stat` found. 24 bytes, aligned to 8.
 | `kind` | `u32` | 16 | A `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
 
+### BlockLook
+
+What a block is like where it is, besides its state. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Its biome, a registry entry. |
+| `light` | `i32` | 8 | The brighter of its light from the sky and from blocks, 0 to 15, by night as by day. |
+| `sky_light` | `i32` | 12 | Its light from the sky. |
+| `block_light` | `i32` | 16 | Its light from blocks. |
+| `power` | `u32` | 20 | The redstone signal the block has toward each side, four bits each: down, up, north, south, west and east. |
+| `around` | `u32` | 24 | The signal the block next to each side has toward this one, in the same way. |
+| `direct_power` | `i32` | 28 | The strongest signal the blocks around power it with directly. |
+| `temperature` | `f32` | 32 | How warm it is there, which falls with height. |
+| `downfall` | `f32` | 36 | How wet the biome is. |
+| `stands` | `u32` | 40 | 1 if the state asked about can stay there, or else 0. |
+| `working` | `u32` | 44 | For a container with a lid, how many players have it open, and 65536 more while a plugin holds it open. For a conduit, 1 while it's active. For a bell, two numbers of 16 bits: in the lower half the ticks it has been shaking plus 1, in the upper half the ticks it has been resonating plus 1, each 0 while it isn't. 0 for any other block. |
+
+### AsyncWait
+
+What `async_wait` came to. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | The operation, for `async_result`, or 0 where nothing came. |
+| `waited_ms` | `u32` | 8 | How long the server was held up, in milliseconds, as recorded in the input log. `server_now_millis` stays what it was. |
+| `end` | `u32` | 12 | An `AsyncWaitEnd`. |
+
+### DataFolderSpace
+
+What `data_folder_space` found, each in bytes. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `total` | `u64` | 0 | How big the disk is. |
+| `free` | `u64` | 8 | How much of it is free, with what the system keeps back for itself. |
+| `usable` | `u64` | 16 | How much of it the server can fill. |
+
 ### GameEventInfo
 
 How the server notifies listeners of a game event. 8 bytes, aligned to 4.
@@ -2192,6 +2280,39 @@ A raider's membership in its world's raids. 32 bytes, aligned to 8.
 | `leader` | `u32` | 20 | 1 if it leads this wave. A patrol leader need not lead a wave. |
 | `active` | `u32` | 24 | 1 if its raid is running. It stays 1 for a while after the raid is over, and is 0 while the raid's center isn't loaded. |
 | `can_join` | `u32` | 28 | 1 if the mob allows recruitment. Its health, idle time and position still matter. |
+
+### LiveRaid
+
+A raid of a world. 64 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | How many ticks it's been going. |
+| `id` | `i32` | 8 | Its ID in its world. Zero can be one. |
+| `raid_status` | `u32` | 12 | A `LiveRaidStatus`. |
+| `x` | `i32` | 16 | Its center's x. |
+| `y` | `i32` | 20 | Its center's y. |
+| `z` | `i32` | 24 | Its center's z. |
+| `omen` | `i32` | 28 | Its raid omen level, 0 to 5. |
+| `waves` | `i32` | 32 | How many waves it has before the bonus one. |
+| `spawned` | `i32` | 36 | How many waves have come, the bonus one included. |
+| `raiders` | `i32` | 40 | How many raiders are in it. |
+| `heroes` | `i32` | 44 | How many players `live_raid_heroes` gives. |
+| `health` | `f32` | 48 | The health of its raiders that are loaded, together. |
+| `started` | `u32` | 52 | 1 once it has begun to spawn waves. |
+| `active` | `u32` | 56 | 1 while its center is loaded. |
+| `bonus` | `u32` | 60 | 1 if it has a bonus wave. |
+
+### BlockSignals
+
+The redstone signals at a block. Each field has 4 bits a side, 0 to 15: down in the lowest 4, then up, north, south, west and east. 16 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | What the block on each side gives this one. |
+| `direct` | `u32` | 4 | What the block on each side powers this one with directly, as a repeater does the block in front of it. |
+| `given` | `u32` | 8 | What this block gives the block on each side. |
+| `dust` | `u32` | 12 | The power of the redstone dust on each side, 0 for any other block. |
 
 ### BlockConditions
 
@@ -2354,35 +2475,15 @@ Change a bee's counters and flags together. Unselected fields must be zero. 24 b
 | `anger_ticks` | `i32` | 16 | Nonnegative ticks of anger. Zero ends the anger, and a bee with AI drops its target on its next tick. |
 | `fields` | `u32` | 20 | Bits 1 set ticks without nectar, 2 set hive delay, 4 set crops, 8 set sting ticks, 16 set anger, 32 set nectar, 64 nectar present, 128 set stung, 256 stung. |
 
-### LiveRaid
+### ClimatePoint
 
-A raid of a world. 64 bytes, aligned to 8.
-
-| Field | Type | Offset | Means |
-| --- | --- | --- | --- |
-| `ticks` | `i64` | 0 | How many ticks it's been going. |
-| `id` | `i32` | 8 | Its ID in its world. Zero can be one. |
-| `raid_status` | `u32` | 12 | A `LiveRaidStatus`. |
-| `x` | `i32` | 16 | Its center's x. |
-| `y` | `i32` | 20 | Its center's y. |
-| `z` | `i32` | 24 | Its center's z. |
-| `omen` | `i32` | 28 | Its raid omen level, 0 to 5. |
-| `waves` | `i32` | 32 | How many waves it has before the bonus one. |
-| `spawned` | `i32` | 36 | How many waves have come, the bonus one included. |
-| `raiders` | `i32` | 40 | How many raiders are in it. |
-| `heroes` | `i32` | 44 | How many players `live_raid_heroes` gives. |
-| `health` | `f32` | 48 | The health of its raiders that are loaded, together. |
-| `started` | `u32` | 52 | 1 once it has begun to spawn waves. |
-| `active` | `u32` | 56 | 1 while its center is loaded. |
-| `bonus` | `u32` | 60 | 1 if it has a bonus wave. |
-
-### BlockSignals
-
-The redstone signals at a block. Each field has 4 bits a side, 0 to 15: down in the lowest 4, then up, north, south, west and east. 16 bytes, aligned to 4.
+The values vanilla picks a biome by. 48 bytes, aligned to 8.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
-| `received` | `u32` | 0 | What the block on each side gives this one. |
-| `direct` | `u32` | 4 | What the block on each side powers this one with directly, as a repeater does the block in front of it. |
-| `given` | `u32` | 8 | What this block gives the block on each side. |
-| `dust` | `u32` | 12 | The power of the redstone dust on each side, 0 for any other block. |
+| `temperature` | `f64` | 0 | Temperature. |
+| `humidity` | `f64` | 8 | Humidity. |
+| `continentalness` | `f64` | 16 | Continentalness, lower at sea and higher inland. |
+| `erosion` | `f64` | 24 | Erosion, higher where the land is flatter. |
+| `depth` | `f64` | 32 | Depth below the surface. |
+| `weirdness` | `f64` | 40 | Weirdness, which picks biome variants. |

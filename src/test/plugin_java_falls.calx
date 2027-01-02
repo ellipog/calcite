@@ -1,0 +1,199 @@
+/// What a converted plugin hears of a block that breaks and of what falls from it, against what Paper 26.4.1 was recorded to do (rounds 163 and 169,
+/// CAL-2839): broken by a plugin with `Player.breakBlock`, by the player's own hand, and by `Block.breakNaturally`. A log, an ore, a chest
+/// with things in it, a sunflower and stone with an empty hand, looked on and with one thing changed.
+module test.plugin_java_falls
+
+import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const FALLS: str = #"
+field String way
+enable
+  way = "looks"
+command changes
+  way = Arrays.asList(args).get(0) as String
+command breaks
+  log "gives", Bukkit.getPlayer("Ann").breakBlock(Bukkit.getWorld("world").getBlockAt(2, -60, 0))
+command plain
+  log "gives", Bukkit.getWorld("world").getBlockAt(2, -60, 0).breakNaturally(new ItemStack(Material.DIAMOND_PICKAXE))
+command giving
+  log "gives", Bukkit.getWorld("world").getBlockAt(2, -60, 0).breakNaturally(new ItemStack(Material.DIAMOND_PICKAXE), true, true)
+on BlockBreakEvent
+  if way.equals("bares")
+    e.setDropItems(false)
+  end
+  if way.equals("seven")
+    e.setExpToDrop(7)
+  end
+on BlockBreakEvent MONITOR
+  log "break", e.getBlock().getType(), e.getExpToDrop()
+on BlockDropItemEvent
+  if way.equals("clears")
+    e.getItems().clear()
+  end
+  if way.equals("first")
+    e.getItems().remove(0)
+  end
+  if way.equals("cancels")
+    e.setCancelled(true)
+  end
+on BlockDropItemEvent MONITOR
+  log "drops", e.getBlock().getType(), e.getBlockState().getType(), e.isCancelled()
+  for Item item : e.getItems()
+    log "has", item.getItemStack().getType(), item.getItemStack().getAmount(), item.isValid()
+  end
+on ItemSpawnEvent MONITOR
+  log "falls", e.getEntity().getItemStack().getType(), e.getEntity().getItemStack().getAmount()
+on PlayerItemDamageEvent MONITOR
+  log "wears", e.getDamage()
+on PlayerItemBreakEvent MONITOR
+  log "snaps", e.getBrokenItem().getType()
+"#
+
+const CHEST: str = "chest\{Items:[\{Slot:0b,id:\"minecraft:apple\",count:3\},\{Slot:1b,id:\"minecraft:stick\",count:2\}]\}"
+
+struct Scene {
+    s: Server
+    ann: usize
+}
+
+impl Scene {
+    // Has `block` there break with `tool` in Ann's hand, by the console's `line` or by her own. Gives what the plugin logged.
+    fn after(mut self, block: str, tool: str, line: str) -> List<String> {
+        for l in ["kill @e[type=minecraft:item]", "kill @e[type=minecraft:experience_orb]", "fill 2 -60 0 2 -59 0 air"] { self.s.rig.console(l) }
+        self.s.rig.console("item replace entity Ann weapon.mainhand with {tool}")
+        self.s.rig.console("setblock 2 -60 0 {block}")
+        if block == "sunflower[half=lower]" { self.s.rig.console("setblock 2 -59 0 sunflower[half=upper]") }
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+        if line == "hand" {
+            self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 4u8, sequence: 1 }, State.Play))
+        } else { self.s.rig.console(line) }
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        for y in [-60, -59] {
+            let gone = answer_fast(mut self.s.rig, "execute if block 2 {y} 0 minecraft:air")
+            self.s.want(gone.contains("passed"), "{line}, {block}: it's still there: {gone}")
+        }
+        return self.s.log.map(|l| l.trim_prefix("[falls] ").copy())
+    }
+
+    // How many things of `kind` lie there.
+    fn count(mut self, kind: str) -> i32 {
+        let said = answer_fast(mut self.s.rig, "execute if entity @e[type=minecraft:{kind}]")
+        let at = said.find("Count: ") else return 0
+        return i32.parse(said[at + 7..].trim().trim_suffix("]")) ?? -1
+    }
+
+    // The plugin's lines are `want`, where `N` is what the break event says of the experience, and what lies there is `items` things and that
+    // much experience.
+    fn told(mut self, block: str, tool: str, line: str, way: str, want: List<String>, items: i32, gives: (i32, i32)) {
+        self.s.rig.console("changes {way}")
+        let got = self.after(block, tool, line)
+        let what = "{line}, {block}, it {way}"
+        var most = 0
+        for l in got { if l.starts_with("break ") { most = i32.parse(l[(l.find_last(" ") ?? 0) + 1..]) ?? -1 } }
+        let plain = got.map(|l| if l.starts_with("break ") and gives.1 > gives.0 { "{l[..l.find_last(" ") ?? 0]} N" } else { l.copy() })
+        self.s.want(plain == want, "{what}: {got}, not {want}")
+        let lies = self.count("item")
+        self.s.want(lies == items, "{what}: {lies} items lie there and not {items}")
+        // `getExperienceValue`'s orbs of up to 7: 7, or threes and ones.
+        var orbs = 0
+        for value in [7, 3, 1] {
+            for n in 1..4 {
+                let there = answer_fast(mut self.s.rig, "execute if entity @e[type=minecraft:experience_orb,nbt=\{Value:{value}s,Count:{n}\}]")
+                let at = there.find("Count: ") else continue
+                orbs += value * n * (i32.parse(there[at + 7..].trim().trim_suffix("]")) ?? 0)
+            }
+        }
+        let is_right = if line == "hand" or line == "breaks" { orbs == most and most >= gives.0 and most <= gives.1 } else { orbs >= gives.0 and orbs <= gives.1 }
+        self.s.want(is_right, "{what}: {orbs} experience lies there, {most} was told, and it gives {gives.0} to {gives.1}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Falls.jar")
+    write(jar.copy(), plugin_jar("Falls", FALLS))!
+    let made = convert(calx, [jar], join(plugins, "falls.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var t = Scene { s: Server.start(dir.copy()), ann: 0 }
+    t.s.rig.console("gamerule minecraft:spawn_mobs false")
+    t.ann = t.s.join("Ann")
+    t.s.rig.accept_pending(t.ann)
+    // Too far away to pick up what falls in these few ticks.
+    for l in ["gamemode survival Ann", "attribute Ann minecraft:block_break_speed base set 1024", "attribute Ann minecraft:block_interaction_range base set 6", "tp Ann -1.5 -60 0.5 -90 25"] { t.s.rig.console(l) }
+    t.s.rig.tick_n(3)
+    t.s.rig.accept_pending(t.ann)
+    t.s.rig.send(t.ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 25.0f32, flags: ON_GROUND }, State.Play))
+    t.s.rig.tick_n(2)
+
+    // The tool has worn by the time the drops are told of.
+    let none_given = (0, 0)
+    let log: List<String> = ["break OAK_LOG 0", "wears 1", "drops AIR OAK_LOG false", "has OAK_LOG 1 false", "falls OAK_LOG 1", "gives true"]
+    let ore: List<String> = ["break DIAMOND_ORE N", "wears 1", "drops AIR DIAMOND_ORE false", "has DIAMOND 1 false", "falls DIAMOND 1", "gives true"]
+    let chest: List<String> = ["break CHEST 0", "wears 1", "drops AIR CHEST false", "has APPLE 3 false", "has STICK 2 false", "has CHEST 1 false", "falls APPLE 3", "falls STICK 2", "falls CHEST 1", "gives true"]
+    let (axe, pick) = ("diamond_axe", "diamond_pickaxe")
+
+    // By a plugin, within the call.
+    t.told("oak_log", axe, "breaks", "looks", log, 1, none_given)
+    t.told("diamond_ore", pick, "breaks", "looks", ore, 1, (3, 7))
+    t.told(CHEST, pick, "breaks", "looks", chest, 3, none_given)
+    t.told("sunflower[half=lower]", pick, "breaks", "looks", ["break SUNFLOWER 0", "drops AIR SUNFLOWER false", "has SUNFLOWER 1 false", "falls SUNFLOWER 1", "gives true"], 1, none_given)
+    t.told("stone", "air", "breaks", "looks", ["break STONE 0", "drops AIR STONE false", "gives true"], 0, none_given)
+
+    // With no items left, whichever way, the experience comes all the same, and what was in the chest is gone.
+    for (block, tool, name, gives) in [("oak_log", axe, "OAK_LOG", none_given), ("diamond_ore", pick, "DIAMOND_ORE", (3, 7)), (CHEST, pick, "CHEST", none_given)] {
+        let number = if gives.1 > 0 { "N" } else { "0" }
+        t.told(block, tool, "breaks", "clears", ["break {name} {number}", "wears 1", "drops AIR {name} false", "gives true"], 0, gives)
+        t.told(block, tool, "breaks", "bares", ["break {name} {number}", "wears 1", "gives true"], 0, gives)
+    }
+    t.told("diamond_ore", pick, "breaks", "cancels", ["break DIAMOND_ORE N", "wears 1", "drops AIR DIAMOND_ORE true", "has DIAMOND 1 false", "gives true"], 0, (3, 7))
+    t.told(CHEST, pick, "breaks", "cancels", ["break CHEST 0", "wears 1", "drops AIR CHEST true", "has APPLE 3 false", "has STICK 2 false", "has CHEST 1 false", "gives true"], 0, none_given)
+    t.told(CHEST, pick, "breaks", "first", ["break CHEST 0", "wears 1", "drops AIR CHEST false", "has STICK 2 false", "has CHEST 1 false", "falls STICK 2", "falls CHEST 1", "gives true"], 2, none_given)
+    // Another experience, from a log too.
+    t.told("oak_log", axe, "breaks", "seven", ["break OAK_LOG 7", "wears 1", "drops AIR OAK_LOG false", "has OAK_LOG 1 false", "falls OAK_LOG 1", "gives true"], 1, (7, 7))
+    t.told("diamond_ore", pick, "breaks", "seven", ["break DIAMOND_ORE 7", "wears 1", "drops AIR DIAMOND_ORE false", "has DIAMOND 1 false", "falls DIAMOND 1", "gives true"], 1, (7, 7))
+
+    // By her own hand it's the same, in the same order.
+    t.told("diamond_ore", pick, "hand", "looks", ore[..5].copy(), 1, (3, 7))
+    t.told("oak_log", axe, "hand", "looks", log[..5].copy(), 1, none_given)
+    t.told(CHEST, pick, "hand", "looks", chest[..9].copy(), 3, none_given)
+    t.told("diamond_ore", pick, "hand", "cancels", ["break DIAMOND_ORE N", "wears 1", "drops AIR DIAMOND_ORE true", "has DIAMOND 1 false"], 0, (3, 7))
+    t.told(CHEST, pick, "hand", "cancels", ["break CHEST 0", "wears 1", "drops AIR CHEST true", "has APPLE 3 false", "has STICK 2 false", "has CHEST 1 false"], 0, none_given)
+    t.told(CHEST, pick, "hand", "first", ["break CHEST 0", "wears 1", "drops AIR CHEST false", "has STICK 2 false", "has CHEST 1 false", "falls STICK 2", "falls CHEST 1"], 2, none_given)
+    t.told("oak_log", axe, "hand", "clears", ["break OAK_LOG 0", "wears 1", "drops AIR OAK_LOG false"], 0, none_given)
+    t.told("oak_log", axe, "hand", "seven", ["break OAK_LOG 7", "wears 1", "drops AIR OAK_LOG false", "has OAK_LOG 1 false", "falls OAK_LOG 1"], 1, (7, 7))
+    t.told("stone", "air", "hand", "looks", ["break STONE 0", "drops AIR STONE false"], 0, none_given)
+    // With its last use the tool breaks before the drops are told of, and they're still its own (round 169).
+    t.told("diamond_ore", "diamond_pickaxe[damage=1560]", "hand", "looks", ["break DIAMOND_ORE N", "wears 1", "snaps DIAMOND_PICKAXE", "drops AIR DIAMOND_ORE false", "has DIAMOND 1 false", "falls DIAMOND 1"], 1, (3, 7))
+    t.told(CHEST, pick, "hand", "bares", ["break CHEST 0", "wears 1"], 0, none_given)
+    t.told("diamond_ore", pick, "hand", "bares", ["break DIAMOND_ORE N", "wears 1"], 0, (3, 7))
+
+    // `breakNaturally` is nobody's break: only the items are told of, the chest before what was in it, and there's no experience unless it's asked for.
+    // They're told of before the call returns.
+    t.told("oak_log", axe, "plain", "looks", ["falls OAK_LOG 1", "gives true"], 1, none_given)
+    t.told("diamond_ore", pick, "plain", "looks", ["falls DIAMOND 1", "gives true"], 1, none_given)
+    t.told(CHEST, pick, "plain", "looks", ["falls CHEST 1", "falls APPLE 3", "falls STICK 2", "gives true"], 3, none_given)
+    t.told("diamond_ore", pick, "giving", "looks", ["falls DIAMOND 1", "gives true"], 1, (3, 7))
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

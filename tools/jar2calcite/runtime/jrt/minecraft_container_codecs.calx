@@ -1,0 +1,244 @@
+module jrt.minecraft_container_codecs
+
+import jrt.base.{Ref, Thrown}
+import jrt.block_data.{block_table}
+import jrt.classes.{BLOCK_STATE_CODEC, CONTAINER_CODEC, CONTAINER_STRATEGY, PALETTED_CONTAINER}
+import jrt.codec_words.{bad_location, no_key, not_a_map, shown, unknown_in}
+import jrt.data.{Data}
+import jrt.minecraft_blocks.{state_ref}
+import jrt.minecraft_codecs.{fault, is_for_nbt}
+import jrt.minecraft_containers.{LEAST, init, kinds_in, state_of, states_of, unpacked}
+import jrt.minecraft_patches.{tree_with}
+import jrt.minecraft_sections.{BLOCKS, bits_for}
+import jrt.object.{text_of}
+import jrt.stack.{whole}
+import jrt.text_tags.{json_tag}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The codecs that save a block's state and a `PalettedContainer`, as chunks and structures have them in files.
+
+//@ net/minecraft/world/level/block/state/BlockState.CODEC:Lcom/mojang/serialization/Codec;
+pub fn state_codec(vm: mut Vm) -> Ref {
+    return vm.single(BLOCK_STATE_CODEC)
+}
+
+// A tree of Gson's or Minecraft's tags as the server's own.
+fn tag_of(vm: mut Vm, nbt: bool, input: Ref) -> Tag ! Thrown {
+    if let (read, _) = vm.nbt_and_back {
+        if nbt {
+            return try read(vm, input)
+        }
+    }
+    return json_tag(try text_of(mut vm, input))
+}
+
+fn at_key(all: LinkedMap<String, Tag>, key: str) -> Tag {
+    return if let value = all.find(key) { value.copy() } else { Tag.End }
+}
+
+// `made` with nothing left over, as what a codec gives.
+fn success(vm: mut Vm, nbt: bool, made: Ref) -> Ref ! Thrown {
+    let rest = try tree_with(mut vm, nbt, Tag.End)
+    let pair = try (vm.hooks.new_pair)(mut vm, made, rest)
+    return try (vm.hooks.data_success)(mut vm, pair)
+}
+
+// A state's data is its block's ID or a map, and where it's neither, Minecraft says why for both.
+fn neither(first: String, second: String) -> String {
+    return "Failed to parse either. First: {first}; Second: {second}"
+}
+
+fn not_a_text(nbt: bool, tag: Tag) -> String {
+    return if nbt { String("Not a string") } else { "Not a string: {shown(nbt, tag)}" }
+}
+
+// The block with this ID, or why there's none.
+fn block_in(vm: mut Vm, id: String) -> i32 ! String {
+    if let why = bad_location(id) {
+        fail why
+    }
+    let name = whole(id)
+    let block = block_table(mut vm).value.find(name) else fail unknown_in("block", name)
+    return block
+}
+
+// The state a tag has: its block's ID, or that and its properties, the block's own for those that aren't there
+// or have a value they can't have.
+fn state_in(vm: mut Vm, nbt: bool, tag: Tag) -> i32 ! String {
+    var block = 0i32
+    var properties: LinkedMap<String, Tag> = LinkedMap()
+    match tag {
+        String(text) => match block_in(mut vm, text) {
+            ok(it) => block = it,
+            err(why) => fail neither(why, not_a_map(nbt, tag)),
+        },
+        Compound(all) => {
+            let named = all.find("id")?.as_str() else fail neither(not_a_text(nbt, tag), no_key(nbt, "id", tag))
+            match block_in(mut vm, named) {
+                ok(it) => block = it,
+                err(why) => fail neither(not_a_text(nbt, tag), why),
+            }
+            if let Compound(theirs) = at_key(all, "properties") {
+                properties = theirs.copy()
+            }
+        }
+        _ => fail neither(not_a_text(nbt, tag), not_a_map(nbt, tag)),
+    }
+    let blocks = block_table(mut vm)
+    var state = blocks.value.default[usize.wrap(block)]
+    for (key, value) in properties {
+        let spot = blocks.value.spot(block, key) else continue
+        let word = value.as_str() ?? ""
+        let place = blocks.value.find_value(spot, word.copy()) else continue
+        state = blocks.value.with(state, spot, place)
+    }
+    return state
+}
+
+//@ calcite/BlockStateCodec.decode(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn decode_state(vm: mut Vm, _this: Ref, ops: Ref, input: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    let tag = try tag_of(mut vm, nbt, input)
+    match state_in(mut vm, nbt, tag) {
+        ok(state) => {
+            let made = state_ref(mut vm, state)
+            return try success(mut vm, nbt, made)
+        }
+        err(words) => return try fault(mut vm, words.copy()),
+    }
+}
+
+//@ calcite/BlockStateCodec.encode(Ljava/lang/Object;Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn encode_state(vm: mut Vm, _this: Ref, value: Ref, ops: Ref, _before: Ref) -> Ref ! Thrown {
+    let nbt = try is_for_nbt(mut vm, ops)
+    let state = try state_of(vm, value)
+    let tag = block_table(mut vm).value.tag(state)
+    let tree = try tree_with(mut vm, nbt, tag)
+    return try (vm.hooks.data_success)(mut vm, tree)
+}
+
+// A container's. refs: its states' codec, its strategy and the state of an empty one.
+
+const ELEMENT: usize = 0
+const STRATEGY: usize = 1
+const DEFAULT: usize = 2
+
+/// `element` saves one state, which a plugin can have changed with `xmap`.
+//@ net/minecraft/world/level/chunk/PalettedContainer.codecRW(Lcom/mojang/serialization/Codec;Lnet/minecraft/world/level/chunk/Strategy;Ljava/lang/Object;)Lcom/mojang/serialization/Codec;
+pub fn container_codec(vm: mut Vm, element: Ref, strategy: Ref, default: Ref) -> Ref ! Thrown {
+    try vm.not_null(element)
+    let its = try vm.cast(strategy, CONTAINER_STRATEGY)
+    try vm.not_null(its)
+    _ = try state_of(vm, default)
+    let made = vm.new_object(CONTAINER_CODEC)
+    vm.put_r(made, ELEMENT, element)
+    vm.put_r(made, STRATEGY, its)
+    vm.put_r(made, DEFAULT, default)
+    return made
+}
+
+//@ calcite/ContainerCodec.decode(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn decode_container(vm: mut Vm, this: Ref, ops: Ref, input: Ref) -> Ref ! Thrown {
+    let element = try vm.get_r(this, ELEMENT)
+    let nbt = try is_for_nbt(mut vm, ops)
+    let tag = try tag_of(mut vm, nbt, input)
+    let Compound(all) = tag else return try fault(mut vm, not_a_map(nbt, tag))
+    let List(kinds) = at_key(all, "palette") else return try fault(mut vm, no_key(nbt, "palette", tag))
+    if kinds.is_empty() or kinds.len() > BLOCKS {
+        return try fault(mut vm, "a palette of {kinds.len()}")
+    }
+    var palette: List<i32> = []
+    for kind in kinds {
+        if vm.class_at(element) == BLOCK_STATE_CODEC {
+            match state_in(mut vm, nbt, kind) {
+                ok(state) => palette.push(state),
+                err(words) => return try fault(mut vm, words.copy()),
+            }
+        } else {
+            let tree = try tree_with(mut vm, nbt, kind)
+            let result = try (vm.hooks.parse_with)(mut vm, element, ops, tree)
+            let made = try (vm.hooks.result_or_throw)(mut vm, result)
+            palette.push(try state_of(vm, made))
+        }
+    }
+    var states: List<i32> = [palette[0]]
+    if palette.len() > 1 {
+        let bits = bits_for(palette.len()).max(LEAST)
+        let each = 64 / bits
+        let longs = match at_key(all, "data") {
+            LongArray(longs) => longs.copy(),
+            List(numbers) => numbers.map(|n| n.as_int() ?? 0),
+            _ => return try fault(mut vm, "Missing values for non-zero storage"),
+        }
+        let wanted = (BLOCKS + each - 1) / each
+        if longs.len() != wanted {
+            return try fault(mut vm, "Invalid length given for storage, got: {longs.len()} but expected: {wanted}")
+        }
+        states = unpacked(longs, bits, BLOCKS)
+        for i in 0..states.len() {
+            let at = usize.wrap(states[i])
+            if at >= palette.len() {
+                return try fault(mut vm, "Missing Palette entry for index {at}.")
+            }
+            states[i] = palette[at]
+        }
+    }
+    let made = vm.new_object(PALETTED_CONTAINER)
+    let first = state_ref(mut vm, states[0])
+    let strategy = vm.peek_r(this, STRATEGY)
+    try init(mut vm, made, first, strategy)
+    if states.len() > 1 {
+        vm.set_data(made, Data.Ints(states))
+    }
+    return try success(mut vm, nbt, made)
+}
+
+//@ calcite/ContainerCodec.encode(Ljava/lang/Object;Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;
+pub fn encode_container(vm: mut Vm, this: Ref, container: Ref, ops: Ref, _before: Ref) -> Ref ! Thrown {
+    let element = try vm.get_r(this, ELEMENT)
+    let nbt = try is_for_nbt(mut vm, ops)
+    try vm.not_null(container)
+    let states = states_of(vm, try vm.cast(container, PALETTED_CONTAINER))
+    let palette = kinds_in(states)
+    var kinds: List<Tag> = []
+    var places: Map<i32, i32> = Map()
+    for state in palette {
+        places.insert(state, i32.wrap(kinds.len()))
+        if vm.class_at(element) == BLOCK_STATE_CODEC {
+            kinds.push(block_table(mut vm).value.tag(state))
+        } else {
+            let one = state_ref(mut vm, state)
+            let result = try (vm.hooks.encode_start)(mut vm, element, ops, one)
+            let tree = try (vm.hooks.result_or_throw)(mut vm, result)
+            kinds.push(try tag_of(mut vm, nbt, tree))
+        }
+    }
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    out.insert("palette", Tag.List(kinds))
+    if palette.len() > 1 {
+        out.insert("data", Tag.LongArray(packed(states, places, bits_for(palette.len()).max(LEAST))))
+    }
+    let tree = try tree_with(mut vm, nbt, Tag.Compound(out))
+    return try (vm.hooks.data_success)(mut vm, tree)
+}
+
+// The places of the states, packed into longs with none across two.
+fn packed(states: List<i32>, places: Map<i32, i32>, bits: usize) -> List<i64> {
+    var out: List<i64> = []
+    var long: u64 = 0
+    var shift: usize = 0
+    for state in states {
+        long |= u64.wrap(places.get(state) ?? 0) << u32.wrap(shift)
+        shift += bits
+        if shift + bits > 64 {
+            out.push(i64.wrap(long))
+            long = 0
+            shift = 0
+        }
+    }
+    if shift > 0 {
+        out.push(i64.wrap(long))
+    }
+    return out
+}

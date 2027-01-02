@@ -1,0 +1,236 @@
+module jrt.minecraft_network
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CONFIGURATION_LISTENER, MINECRAFT_CONNECTION, PAPER_PLAYER_GAME_CONNECTION, PLAYER_CHANNEL, SERVER_PLAYER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.component.{json_of}
+import jrt.configuring.{number_with}
+import jrt.entity_host.{act}
+import jrt.game_connections.{get_player}
+import jrt.minecraft_handles as handles
+import jrt.minecraft_handles.{IS_MADE, OF, handle_of, send}
+import jrt.minecraft_text.{as_adventure}
+import jrt.netty_channels.{channel_at, end_channel, end_saying, is_channel_of, is_configured, is_shut, new_channel, new_configured, outer, put_instead, receiver_in, write_packet}
+import jrt.netty_futures.{add_listener, settled_promise}
+import jrt.outside.{Uuid}
+import jrt.player_admin.{kick_because, kick_with}
+import jrt.players.{has_left, uuid_of}
+import jrt.vm.{Vm}
+
+// The way from a player's connection to their channel, which is Netty's: Minecraft's `Connection` is the
+// last handler in its pipeline.
+
+/// The places of a listener's connection, and of a connection's channel.
+pub const NETWORK: usize = 1
+const CHANNEL: usize = 1
+/// The place of what hears a connection's packets in the configuration, once a plugin has asked for it.
+const EARLY: usize = 2
+/// The place of where one that a plugin made says it comes from, or null.
+pub const ADDRESS: usize = 3
+/// The place of the listener in Paper's connection of somebody who's being configured.
+const BEHIND: usize = 5
+
+//@ net/minecraft/server/network/ServerCommonPacketListenerImpl.connection:Lnet/minecraft/network/Connection;
+pub fn network(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, NETWORK)
+    if had != NULL {
+        return had
+    }
+    let player = vm.peek_r(this, OF)
+    // The plugin has had it since they connected, if it looks at new connections.
+    if let ok(who) = uuid_of(vm, player) {
+        let line = vm.host.packets.line_of(who)
+        let channel = if line == 0 { NULL } else { channel_at(mut vm, line) }
+        if channel != NULL and is_channel_of(vm, channel, player) {
+            let theirs = receiver_in(vm, channel)
+            vm.put_r(this, NETWORK, theirs)
+            return theirs
+        }
+    }
+    let made = vm.new_object(MINECRAFT_CONNECTION)
+    vm.put_r(made, OF, player)
+    vm.put_r(this, NETWORK, made)
+    return made
+}
+
+/// The one of a new connection, which has nobody yet and gets its channel next.
+pub fn new_network(vm: mut Vm) -> Ref {
+    return vm.new_object(MINECRAFT_CONNECTION)
+}
+
+pub fn set_channel(vm: mut Vm, connection: Ref, channel: Ref) {
+    vm.put_r(connection, CHANNEL, channel)
+}
+
+/// Somebody plays through a connection from here on: Bukkit's player.
+pub fn belongs_to(vm: mut Vm, connection: Ref, player: Ref) {
+    vm.put_r(connection, OF, player)
+}
+
+/// The channel a connection has, or null.
+pub fn channel_in(vm: Vm, connection: Ref) -> Ref {
+    return vm.peek_r(connection, CHANNEL)
+}
+
+/// The channel of a connection, or the one that a plugin has put in its place.
+//@ net/minecraft/network/Connection.channel:Lio/netty/channel/Channel;
+pub fn its_channel(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, CHANNEL)
+    if is_plugins(vm, had) { return had }
+    let own_one = try real_channel(mut vm, this)
+    return outer(vm, own_one)
+}
+
+// Whether a channel is of a plugin's own class. A connection that a plugin made has it as it is, and nothing the
+// server does goes through it.
+fn is_plugins(vm: Vm, channel: Ref) -> bool {
+    return channel != NULL and not vm.is_a(channel, PLAYER_CHANNEL)
+}
+
+/// ProtocolLib puts one of its own there, and all that the server writes goes through it from then on.
+//@ net/minecraft/network/Connection.channel=:Lio/netty/channel/Channel;
+pub fn replace_channel(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    let had = try vm.get_r(this, CHANNEL)
+    if is_plugins(vm, had) or (had == NULL and vm.peek_r(this, OF) == NULL) {
+        vm.put_r(this, CHANNEL, to)
+        return
+    }
+    let own_one = try real_channel(mut vm, this)
+    put_instead(mut vm, own_one, to)
+}
+
+// A player who comes back has a new one. Whoever is gone gets no other than they had.
+fn real_channel(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, CHANNEL)
+    let player = vm.peek_r(this, OF)
+    if had != NULL and (player == NULL or not is_shut(vm, had) or has_left(vm, player)) {
+        return had
+    }
+    let made = new_channel(mut vm, player, this)
+    vm.put_r(this, CHANNEL, made)
+    return made
+}
+
+/// Sends a packet and tells `listener`, unless that's null, once it has gone out.
+//@ net/minecraft/server/network/ServerCommonPacketListenerImpl.send(Lnet/minecraft/network/protocol/Packet;Lio/netty/channel/ChannelFutureListener;)V
+pub fn send_and_tell(vm: mut Vm, this: Ref, packet: Ref, listener: Ref) ! Thrown {
+    try send(mut vm, this, packet)
+    if listener != NULL {
+        let connection = try network(mut vm, this)
+        let channel = try its_channel(mut vm, connection)
+        let over = settled_promise(mut vm, channel, NULL)
+        _ = try add_listener(mut vm, over, listener)
+    }
+}
+
+/// What hears a player's packets. Null for a connection that isn't past its login yet.
+//@ net/minecraft/network/Connection.getPacketListener()Lnet/minecraft/network/PacketListener;
+pub fn packet_listener(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let player = try vm.get_r(this, OF)
+    if player == NULL {
+        let channel = vm.peek_r(this, CHANNEL)
+        if channel == NULL or not is_configured(vm, channel) {
+            return NULL
+        }
+        return early_listener(mut vm, this)
+    }
+    let theirs = try handle_of(mut vm, player)
+    return try handles.connection(mut vm, theirs)
+}
+
+fn early_listener(vm: mut Vm, connection: Ref) -> Ref {
+    let had = vm.peek_r(connection, EARLY)
+    if had != NULL {
+        return had
+    }
+    let made = vm.new_object(CONFIGURATION_LISTENER)
+    vm.put_r(made, NETWORK, connection)
+    vm.put_r(connection, EARLY, made)
+    return made
+}
+
+/// Minecraft's listener behind one of Paper's connections, by which a plugin gets to its channel.
+//@ io/papermc/paper/connection/PaperCommonConnection.packetListener:Lnet/minecraft/server/network/ServerCommonPacketListenerImpl;
+pub fn listener_behind(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(this, PAPER_PLAYER_GAME_CONNECTION) {
+        let player = try get_player(vm, this)
+        let theirs = try handle_of(mut vm, player)
+        return try handles.connection(mut vm, theirs)
+    }
+    let had = vm.peek_r(this, BEHIND)
+    if had != NULL {
+        return had
+    }
+    let line = number_with(vm, this)
+    var channel = if line == 0 { NULL } else { channel_at(mut vm, line) }
+    if channel == NULL {
+        let connection = new_network(mut vm)
+        channel = new_configured(mut vm, line, connection)
+        set_channel(mut vm, connection, channel)
+    }
+    let connection = receiver_in(vm, channel)
+    let made = early_listener(mut vm, connection)
+    vm.put_r(this, BEHIND, made)
+    return made
+}
+
+/// Hangs up. The client isn't told why, only the listener's own `disconnect` does that.
+//@ net/minecraft/network/Connection.disconnect(Lnet/minecraft/network/chat/Component;)V
+pub fn hang_up(vm: mut Vm, this: Ref, _why: Ref) ! Thrown {
+    let player = try vm.get_r(this, OF)
+    if let who = try made_behind(mut vm, player) {
+        _ = act(mut vm.host, who, "leave", [])
+        return
+    }
+    let channel = try real_channel(mut vm, this)
+    end_channel(mut vm, channel)
+}
+
+/// Kicks the player with a text of Minecraft's.
+//@ net/minecraft/server/network/ServerCommonPacketListenerImpl.disconnect(Lnet/minecraft/network/chat/Component;)V
+pub fn disconnect(vm: mut Vm, this: Ref, why: Ref) ! Thrown {
+    let player = try vm.get_r(this, OF)
+    let said = try as_adventure(vm, why)
+    if vm.class_at(this) == CONFIGURATION_LISTENER {
+        try end_early(mut vm, this, said)
+        return
+    }
+    try kick_with(mut vm, player, said)
+}
+
+//@ net/minecraft/server/network/ServerCommonPacketListenerImpl.disconnect(Lnet/minecraft/network/chat/Component;Lorg/bukkit/event/player/PlayerKickEvent$Cause;)V
+pub fn disconnect_because(vm: mut Vm, this: Ref, why: Ref, cause: Ref) ! Thrown {
+    let player = try vm.get_r(this, OF)
+    let said = try as_adventure(vm, why)
+    if vm.class_at(this) == CONFIGURATION_LISTENER {
+        try end_early(mut vm, this, said)
+        return
+    }
+    try kick_because(mut vm, player, said, cause)
+}
+
+// Who that is, where it's a player that a plugin made: they've no channel to close, and just leave.
+fn made_behind(vm: mut Vm, player: Ref) -> Uuid? ! Thrown {
+    if player == NULL { return none }
+    let theirs = try handle_of(mut vm, player)
+    return if vm.is_a(theirs, SERVER_PLAYER) and vm.peek_i(theirs, IS_MADE) != 0 { some(try uuid_of(vm, player)) } else { none }
+}
+
+// Somebody who isn't in the game has no event of being kicked.
+fn end_early(vm: mut Vm, this: Ref, said: Ref) ! Thrown {
+    let channel = vm.peek_r(vm.peek_r(this, NETWORK), CHANNEL)
+    let json = try json_of(vm, said)
+    end_saying(mut vm, channel, json)
+}
+
+//@ net/minecraft/network/Connection.send(Lnet/minecraft/network/protocol/Packet;)V
+pub fn send_on(vm: mut Vm, this: Ref, packet: Ref) ! Thrown {
+    if (try vm.get_r(this, OF)) == NULL {
+        try vm.not_null(packet)
+        let channel = vm.peek_r(this, CHANNEL)
+        if channel == NULL or is_plugins(vm, channel) { fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a connection that a plugin made has nobody to send to") }
+        write_packet(mut vm, channel, packet)
+        return
+    }
+    try send(mut vm, this, packet)
+}

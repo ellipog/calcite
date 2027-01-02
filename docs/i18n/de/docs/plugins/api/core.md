@@ -203,3 +203,77 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Ergebnis: [`layout:PluginLimits`](types.md#pluginlimits). Die Grenzen.
+
+## console_send
+
+Sendet der Konsole eine Nachricht: eine Zeile im Serverlog ohne den Namen des Plugins davor, wie der Server selbst schreibt. Eine Konsole mit Farben zeigt die der Nachricht, die Logdatei nur den Text, übersetzbare Teile in den Worten des Servers. Ein Aufruf ergibt eine Zeile mit den Zeilenumbrüchen der Nachricht. Er zählt wie `log` zu dem, was ein Aufruf protokollieren darf. Antworten auf einen Befehl gehören in `command_reply`, die auch RCON erhält.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 748 | 1.193 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `message` | `bytes` | Die Nachricht als NBT-Textkomponente. |
+
+Gibt bei Erfolg 0 zurück.
+
+## part_running
+
+Sagt, welcher Teil des Plugins ab hier in diesem Aufruf läuft, für ein Plugin aus mehreren Teilen wie ein Bündel konvertierter Plugins. Schlägt der Aufruf fehl oder wird er wegen Zeit, Fuel oder Speicher gestoppt, nennen Log und Bericht den laufenden Teil und den mit dem größten Zeitanteil, falls das ein anderer ist. Ein leerer Name beendet das, und jeder Aufruf beginnt ohne einen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 750 | 1.193 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Der Name des Teils, höchstens 256 Bytes. Ein Aufruf kann 256 Teile nennen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## guards_logins
+
+Sagt, dass das Plugin prüft, wer spielen darf, etwa weil es Spieler nach einem Passwort fragt, oder dass es das nicht mehr tut. Wird ein solches Plugin deaktiviert, wegen seiner Fehler oder auf eigenen Wunsch, erfahren Log und Operatoren, dass Anmeldungen nicht geprüft werden oder welches andere Plugin es noch tut. Eine neue Version sagt es beim Laden erneut.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 752 | 1.193 | global, net, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Wie die Meldungen es nennen, bei einem Plugin aus mehreren Teilen, höchstens 256 Bytes. Leer für die Plugin-ID. |
+| `on` | `bool` | Ob es sie prüft. |
+
+Gibt bei Erfolg 0 zurück.
+
+## late_mark
+
+Lässt das Plugin seine eigenen langsamen Aufrufe beenden, wie es ein aus Java konvertiertes mit einem Fehler tut, den nur dieser Aufruf sieht. Hat ein Aufruf seine Zeit verbraucht, addiert der Server `step` zu der 32-Bit-Zahl bei `at` im Speicher des Plugins und wiederholt das von Zeit zu Zeit, solange der Aufruf dauert. Der Code des Plugins sieht sich diese Zahl an und beendet, was er tut. Ein Aufruf, der so lange dauert, bis Plugins den Tick nicht länger aufhalten dürfen, wird weiterhin endgültig gestoppt. Wird einmal beim Laden angefordert. Für ein für Paper gemachtes WebAssembly-Plugin mit `hold_tick`, `unsupported` für alle anderen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 776 | 1.193 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `at` | `u64` | Die Adresse der Zahl im Speicher des Plugins. |
+| `step` | `u32` | Was jedes Mal addiert wird. |
+
+Gibt bei Erfolg 0 zurück.

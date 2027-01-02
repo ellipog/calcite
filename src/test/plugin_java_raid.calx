@@ -1,0 +1,109 @@
+/// A raid one of whose raiders a converted plugin refuses, on a live server (CAL-2839). As recorded on Paper 26.4.1 it
+/// counts till the raid's next look at its raiders, which takes its health off the whole: the bar stays full, and each
+/// of the others takes its share off as it dies.
+module test.plugin_java_raid
+
+import protocol.play.{BossOperation, ClientboundBossEvent}
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field Object state
+on CreatureSpawnEvent
+  if String.valueOf(e.getSpawnReason()).equals("RAID")
+    log "raider", e.getEntityType()
+    if String.valueOf(state).equals("one")
+      state = "none"
+      e.setCancelled(true)
+    end
+    if String.valueOf(state).equals("all")
+      e.setCancelled(true)
+    end
+  end
+command one
+  state = "one"
+command all
+  state = "all"
+"#
+
+// How full the raid's bar was each time it changed since this was last asked.
+fn bars(s: mut Server, ann: usize) -> List<f32> {
+    var out = List<f32>()
+    for (name, body) in s.sent(ann) {
+        if name != "boss_event" { continue }
+        var r = Reader.new(body.copy())
+        match ClientboundBossEvent.read(mut r)!.operation {
+            BossOperation.Add(b) => out.push(b.progress),
+            BossOperation.Progress(p) => out.push(p),
+            _ => {},
+        }
+    }
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Peace.jar")
+    write(jar, plugin_jar("Peace", PLUGIN))!
+    _ = convert(calx, [jar], join(plugins, "peace.calcite"))
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    // A villager with a bed makes a village, and her bad omen brings a raid on it.
+    for line in ["gamemode creative Ann", "difficulty normal", "tp Ann 0.5 -60 0.5", "time set day", "setblock 4 -60 4 white_bed[part=foot,facing=east]", "setblock 5 -60 4 white_bed[part=head,facing=east]", "summon villager 3.5 -60 4.5 \{Invulnerable:1b\}", "one"] {
+        s.rig.console(line)
+    }
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(200)
+    s.rig.console("effect give Ann bad_omen 1000")
+    var waited = 0
+    while waited < 3000 and not s.log.any(|l| l.contains("raider ")) {
+        _ = s.sent(ann)
+        s.rig.tick_n(10)
+        s.listen()
+        waited += 10
+    }
+    s.rig.tick_n(45)
+    s.listen()
+    let came = s.log.filter(|l| l.contains("raider ")).len()
+    let there = answer_fast(mut s.rig, "execute if entity @e[type=#raiders]")
+    s.want(came >= 3 and there.contains("Count: {came - 1}"), "{came} asked of after {waited} ticks, and there: {there}")
+    let full = bars(mut s, ann)
+    s.want(not full.is_empty() and full[full.len() - 1] == 1.0f32, "the bar with one refused: {full}")
+    s.rig.console("kill @e[type=#raiders,limit=1]")
+    s.rig.tick_n(45)
+    let after = bars(mut s, ann)
+    let share = f32.nearest(came - 2) / f32.nearest(came - 1)
+    s.want(not after.is_empty() and (after[after.len() - 1] - share).abs() < 0.01f32, "the bar with one more dead: {after}, not {share}")
+    // With all of a wave refused the next one comes at the raid's next look, with none of the 15 seconds between them.
+    s.rig.console("all")
+    s.log.clear()
+    s.rig.console("kill @e[type=#raiders]")
+    var quiet = 0
+    while quiet < 500 and s.log.filter(|l| l.contains("raider ")).is_empty() {
+        s.rig.tick_n(5)
+        s.listen()
+        quiet += 5
+    }
+    let first = s.log.filter(|l| l.contains("raider ")).len()
+    s.rig.tick_n(45)
+    s.listen()
+    let more = s.log.filter(|l| l.contains("raider ")).len()
+    s.want(first > 0 and more > first, "waves with everybody refused: {first} asked of after {quiet} ticks, {more} soon after")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

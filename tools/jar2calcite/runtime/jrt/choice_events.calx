@@ -1,0 +1,375 @@
+module jrt.choice_events
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_states.{get_state}
+import jrt.classes.{ILLEGAL_ARGUMENT_EXCEPTION, PAPER_RECIPE_BOOK_CLICK, LECTERN_PAGE_DIRECTION, PLAYER_RECIPE_BOOK_CLICK_EVENT, PLAYER_INSERT_LECTERN_BOOK_EVENT, PLAYER_LECTERN_PAGE_CHANGE_EVENT, PLAYER_LOOM_PATTERN_SELECT_EVENT, PLAYER_MAP_FILLED_EVENT, PLAYER_PICK_BLOCK_EVENT, PLAYER_PICK_ENTITY_EVENT, PLAYER_RECIPE_BOOK_SETTINGS_CHANGE_EVENT, PLAYER_STONECUTTER_RECIPE_SELECT_EVENT, PLAYER_SWAP_WITH_EQUIPMENT_SLOT_EVENT, RECIPE_BOOK_TYPE}
+import jrt.cooldowns.{ask_cooldown, is_told}
+import jrt.enums_bukkit.{known, new_key, whole_key}
+import jrt.equipment.{slot_ref}
+import jrt.events.{SUBJECT, new_event}
+import jrt.game.{log_thrown, need, need_there}
+import jrt.happenings.{Happening, Reply}
+import jrt.items.{clone}
+import jrt.materials.{material_ref}
+import jrt.menus.{TOP, view_now}
+import jrt.player_events.{tell}
+import jrt.players.{entity_ref, player_ref}
+import jrt.recipes.{get_key}
+import jrt.entries.{entry_key}
+import jrt.registries.{pattern_type_ref}
+import jrt.vm.{Vm, int}
+import jrt.work_events.{item_in, recipe_in, say_flag, say_int, say_item}
+import jrt.worlds.{new_block, world_ref}
+import std.nbt.{Tag}
+
+// What players choose: in a loom, a stonecutter, a lectern and the recipe book, and with the middle mouse
+// button, with items that cool down, a map that's filled and what's put on by using it.
+
+const FIRST: usize = 2
+
+// The key of `text`, which has its namespace.
+fn key_of(vm: mut Vm, text: String) -> Ref {
+    let (namespace, key) = text.split_once(":") ?? (String("minecraft"), text.copy())
+    return new_key(mut vm, namespace, key)
+}
+
+// The upper part of the menu a player has open.
+fn open_top(vm: mut Vm, e: Happening) -> (Ref, Ref)? {
+    let who = e.player(vm, "player") else return none
+    let info = vm.host.bags.menu(who) else return none
+    let player = player_ref(mut vm, who)
+    let view = view_now(mut vm, player, info)
+    return some((player, vm.peek_r(view, TOP)))
+}
+
+/// Of the item itself where one was used, and else only of a group of items.
+//@on item_cooldown io/papermc/paper/event/player/PlayerItemGroupCooldownEvent io/papermc/paper/event/player/PlayerItemCooldownEvent
+pub fn cools_down(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let group = e.text("group") ?? String("minecraft:air")
+    let ticks = e.int("ticks") ?? 0
+    if is_told(mut vm, who, group, ticks) {
+        return
+    }
+    let kind = if let item = e.text("item") { material_ref(mut vm, item) } else { NULL }
+    let now = ask_cooldown(mut vm, player, group, kind, ticks) else {
+        reply.cancel()
+        return
+    }
+    if now != ticks {
+        reply.set("ticks", Tag.Int(now))
+    }
+}
+
+//@on loom_select io/papermc/paper/event/player/PlayerLoomPatternSelectEvent
+pub fn picks_pattern(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let (player, loom) = open_top(mut vm, e) else return
+    let name = e.text("pattern") ?? String()
+    let pattern = pattern_type_ref(mut vm, name)
+    let event = new_event(mut vm, PLAYER_LOOM_PATTERN_SELECT_EVENT, player)
+    vm.put_r(event, FIRST, loom)
+    vm.put_r(event, FIRST + 1, pattern)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_r(event, FIRST + 1)
+    if now == pattern or now == NULL {
+        return
+    }
+    match entry_key(vm, now) {
+        ok(key) => reply.set("pattern", Tag.String(key)),
+        err(why) => log_thrown(mut vm, "ERROR", "Could not use a plugin's pattern", why),
+    }
+}
+
+//@on stonecutter_select io/papermc/paper/event/player/PlayerStonecutterRecipeSelectEvent
+pub fn picks_cut(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let (player, stonecutter) = open_top(mut vm, e) else return
+    let recipe = recipe_in(mut vm, e)
+    let event = new_event(mut vm, PLAYER_STONECUTTER_RECIPE_SELECT_EVENT, player)
+    vm.put_r(event, FIRST, stonecutter)
+    vm.put_r(event, FIRST + 1, recipe)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_r(event, FIRST + 1)
+    say_recipe(mut vm, mut reply, recipe, now)
+}
+
+// Says which recipe a plugin put in place of `was`.
+fn say_recipe(vm: mut Vm, reply: mut Reply, was: Ref, now: Ref) {
+    if now == was or now == NULL {
+        return
+    }
+    match named(vm, now) {
+        ok(name) => reply.set("recipe", Tag.String(name)),
+        err(why) => log_thrown(mut vm, "ERROR", "Could not use a plugin's recipe", why),
+    }
+}
+
+fn named(vm: Vm, recipe: Ref) -> String ! Thrown {
+    return try whole_key(vm, try get_key(vm, recipe))
+}
+
+// `PlayerLecternPageChangeEvent`. refs: the lectern's inventory, its state, the book and which way it goes.
+// prims: the page it was at, and the one it will be at.
+
+//@on lectern_page io/papermc/paper/event/player/PlayerLecternPageChangeEvent
+pub fn turns_page(vm: mut Vm, e: Happening, reply: mut Reply) {
+    // Paper tells nobody of a page picked by its number.
+    if e.flag("jump") {
+        return
+    }
+    let (player, inventory) = open_top(mut vm, e) else return
+    let block = block_by(mut vm, e) else return
+    let lectern = state_of(mut vm, block)
+    let book = item_in(mut vm, e, "item")
+    let (from, to) = (e.int("from") ?? 0, e.int("to") ?? 0)
+    let way = known(mut vm, LECTERN_PAGE_DIRECTION, if to < from { "LEFT" } else { "RIGHT" })
+    let event = new_event(mut vm, PLAYER_LECTERN_PAGE_CHANGE_EVENT, player)
+    for (at, value) in [(FIRST, inventory), (FIRST + 1, lectern), (FIRST + 2, book), (FIRST + 3, way)] {
+        vm.put_r(event, at, value)
+    }
+    vm.put_i(event, FIRST, from)
+    vm.put_i(event, FIRST + 1, to)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    say_int(vm, e, mut reply, "to", event, FIRST + 1)
+}
+
+// The block an event of a player's names, in the world they're in.
+fn block_by(vm: mut Vm, e: Happening) -> Ref? {
+    let who = e.player(vm, "player") else return none
+    let (x, y, z) = e.block("pos") else return none
+    let here = vm.host.place_of(who) else return none
+    let world = world_ref(mut vm, here.world)
+    return some(new_block(mut vm, world, x, y, z))
+}
+
+fn state_of(vm: mut Vm, block: Ref) -> Ref {
+    match get_state(mut vm, block) {
+        ok(state) => return state,
+        err(why) => {
+            log_thrown(mut vm, "ERROR", "Could not read a lectern", why)
+            return NULL
+        },
+    }
+}
+
+//@ io/papermc/paper/event/player/PlayerLecternPageChangeEvent.<init>(Lorg/bukkit/entity/Player;Lorg/bukkit/inventory/LecternInventory;Lorg/bukkit/block/Lectern;Lorg/bukkit/inventory/ItemStack;Lio/papermc/paper/event/player/PlayerLecternPageChangeEvent$PageChangeDirection;II)V
+pub fn init_page(vm: mut Vm, this: Ref, player: Ref, inventory: Ref, lectern: Ref, book: Ref, way: Ref, from: i32, to: i32) ! Thrown {
+    try vm.set_r(this, SUBJECT, player)
+    for (at, value) in [(FIRST, inventory), (FIRST + 1, lectern), (FIRST + 2, book), (FIRST + 3, way)] {
+        vm.put_r(this, at, value)
+    }
+    vm.put_i(this, FIRST, from)
+    vm.put_i(this, FIRST + 1, to)
+}
+
+//@on lectern_insert io/papermc/paper/event/player/PlayerInsertLecternBookEvent
+pub fn inserts_book(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let block = block_by(mut vm, e) else return
+    let player = player_ref(mut vm, who)
+    let book = item_in(mut vm, e, "item")
+    let event = new_event(mut vm, PLAYER_INSERT_LECTERN_BOOK_EVENT, player)
+    vm.put_r(event, FIRST, block)
+    vm.put_r(event, FIRST + 1, book)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let now = vm.peek_r(event, FIRST + 1)
+    say_item(mut vm, e, mut reply, "item", now)
+}
+
+//@ io/papermc/paper/event/player/PlayerInsertLecternBookEvent.setBook(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_book(vm: mut Vm, this: Ref, book: Ref) ! Thrown {
+    try need(mut vm, book, "Cannot set book to null")
+    try vm.set_r(this, FIRST + 1, book)
+}
+
+//@ io/papermc/paper/event/player/PlayerMapFilledEvent.setCreatedMap(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_created_map(vm: mut Vm, this: Ref, map: Ref) ! Thrown {
+    try need_there(mut vm, map, "Cannot invoke \"org.bukkit.inventory.ItemStack.clone()\" because \"createdMap\" is null")
+    let own_one = try clone(mut vm, map)
+    try vm.set_r(this, FIRST + 1, own_one)
+}
+
+//@ io/papermc/paper/event/player/PlayerItemGroupCooldownEvent.setCooldown(I)V
+pub fn set_cooldown(vm: mut Vm, this: Ref, ticks: i32) ! Thrown {
+    if ticks < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The cooldown has to be equal to or greater than 0!")
+    }
+    try vm.set_i(this, FIRST, ticks)
+}
+
+//@ io/papermc/paper/event/player/PlayerPickItemEvent.setTargetSlot(I)V
+pub fn set_target_slot(vm: mut Vm, this: Ref, slot: i32) ! Thrown {
+    if slot < 0 or slot > 8 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Target slot must be in range 0 - 8 (inclusive)")
+    }
+    try vm.set_i(this, FIRST + 1, slot)
+}
+
+//@ io/papermc/paper/event/player/PlayerPickItemEvent.setSourceSlot(I)V
+pub fn set_source_slot(vm: mut Vm, this: Ref, slot: i32) ! Thrown {
+    // ASSUMED: 35 is the last, as where an item is looked for. 40 is refused.
+    if slot < -1 or slot > 35 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Source slot must be in range of the player's inventory slot, or -1")
+    }
+    try vm.set_i(this, FIRST + 2, slot)
+}
+
+/// Its state as it is now, each time.
+//@ io/papermc/paper/event/player/PlayerInsertLecternBookEvent.getLectern()Lorg/bukkit/block/Lectern;
+pub fn insert_lectern(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let block = try vm.get_r(this, FIRST)
+    return try get_state(mut vm, block)
+}
+
+//@on map_fill io/papermc/paper/event/player/PlayerMapFilledEvent
+pub fn fills_map(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let empty = item_in(mut vm, e, "item")
+    let made = item_in(mut vm, e, "map")
+    let event = new_event(mut vm, PLAYER_MAP_FILLED_EVENT, player)
+    vm.put_r(event, FIRST, empty)
+    vm.put_r(event, FIRST + 1, made)
+    _ = tell(mut vm, event)
+    let now = vm.peek_r(event, FIRST + 1)
+    say_item(mut vm, e, mut reply, "map", now)
+}
+
+// `PlayerPickItemEvent`. refs: the item, and the block or the entity. prims: whether what's in the block
+// comes too, the hotbar's slot it goes into, and the slot it comes from.
+
+const INTO: usize = 3
+const OUT_OF: usize = 4
+
+//@on item_pick io/papermc/paper/event/player/PlayerPickBlockEvent io/papermc/paper/event/player/PlayerPickEntityEvent io/papermc/paper/event/player/PlayerPickItemEvent
+pub fn picks_item(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let item = item_in(mut vm, e, "item")
+    let entity = if let seen = e.entity(vm, "entity") { entity_ref(mut vm, seen) } else { NULL }
+    let block = if entity != NULL { NULL } else { block_by(mut vm, e) ?? NULL }
+    if entity == NULL and block == NULL {
+        return
+    }
+    let event = if entity == NULL { new_event(mut vm, PLAYER_PICK_BLOCK_EVENT, player) } else { new_event(mut vm, PLAYER_PICK_ENTITY_EVENT, player) }
+    vm.put_r(event, FIRST, item)
+    vm.put_r(event, FIRST + 1, if entity == NULL { block } else { entity })
+    vm.put_i(event, FIRST, int(e.flag("data")))
+    vm.put_i(event, INTO, e.int("to") ?? 0)
+    vm.put_i(event, OUT_OF, e.int("from") ?? -1)
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    say_int(vm, e, mut reply, "to", event, INTO)
+    say_int(vm, e, mut reply, "from", event, OUT_OF)
+}
+
+//@ io/papermc/paper/event/player/PlayerPickBlockEvent.<init>(Lorg/bukkit/entity/Player;Lorg/bukkit/block/Block;Lorg/bukkit/inventory/ItemStack;ZII)V
+//@ io/papermc/paper/event/player/PlayerPickEntityEvent.<init>(Lorg/bukkit/entity/Player;Lorg/bukkit/entity/Entity;Lorg/bukkit/inventory/ItemStack;ZII)V
+pub fn init_pick(vm: mut Vm, this: Ref, player: Ref, picked: Ref, item: Ref, with_data: bool, into: i32, out_of: i32) ! Thrown {
+    try vm.set_r(this, SUBJECT, player)
+    vm.put_r(this, FIRST, item)
+    vm.put_r(this, FIRST + 1, picked)
+    vm.put_i(this, FIRST, int(with_data))
+    vm.put_i(this, INTO, into)
+    vm.put_i(this, OUT_OF, out_of)
+}
+
+//@on equipment_swap io/papermc/paper/event/player/PlayerSwapWithEquipmentSlotEvent
+pub fn swaps_worn(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let held = item_in(mut vm, e, "item")
+    let worn = item_in(mut vm, e, "worn")
+    let slot = slot_ref(mut vm, e.text("slot") ?? String())
+    let event = new_event(mut vm, PLAYER_SWAP_WITH_EQUIPMENT_SLOT_EVENT, player)
+    vm.put_r(event, FIRST, held)
+    vm.put_r(event, FIRST + 1, slot)
+    vm.put_r(event, FIRST + 2, worn)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+/// Paper's and Bukkit's own. A plugin of either changes what the other's sees.
+//@on recipe_place com/destroystokyo/paper/event/player/PlayerRecipeBookClickEvent org/bukkit/event/player/PlayerRecipeBookClickEvent
+pub fn clicks_recipe(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let name = e.text("recipe") else return
+    let key = key_of(mut vm, name.copy())
+    let first = new_event(mut vm, PAPER_RECIPE_BOOK_CLICK, player)
+    vm.put_r(first, FIRST, key)
+    vm.put_i(first, FIRST, int(e.flag("all")))
+    if tell(mut vm, first) {
+        reply.cancel()
+        return
+    }
+    let wanted = match whole_key(vm, vm.peek_r(first, FIRST)) {
+        ok(text) => text,
+        err(_) => name.copy(),
+    }
+    var fields = e.fields.copy()
+    fields.insert("recipe", Tag.String(wanted.copy()))
+    fields.insert("all", Tag.Byte(i8.wrap(vm.peek_i(first, FIRST))))
+    let second = Happening { fields: fields }
+    let recipe = recipe_in(mut vm, second)
+    let event = new_event(mut vm, PLAYER_RECIPE_BOOK_CLICK_EVENT, player)
+    vm.put_r(event, FIRST, recipe)
+    vm.put_r(event, FIRST + 1, recipe)
+    let all = vm.peek_i(first, FIRST)
+    vm.put_i(event, FIRST, all)
+    _ = tell(mut vm, event)
+    if wanted != name {
+        reply.set("recipe", Tag.String(wanted))
+    }
+    let now = vm.peek_r(event, FIRST + 1)
+    say_recipe(mut vm, mut reply, recipe, now)
+    say_flag(vm, e, mut reply, "all", event, FIRST)
+}
+
+//@ org/bukkit/event/player/PlayerRecipeBookClickEvent.<init>(Lorg/bukkit/entity/Player;Lorg/bukkit/inventory/Recipe;Z)V
+pub fn init_recipe_click(vm: mut Vm, this: Ref, player: Ref, recipe: Ref, all: bool) ! Thrown {
+    try vm.set_r(this, SUBJECT, player)
+    vm.put_r(this, FIRST, recipe)
+    vm.put_r(this, FIRST + 1, recipe)
+    vm.put_i(this, FIRST, int(all))
+}
+
+//@on recipe_book_settings org/bukkit/event/player/PlayerRecipeBookSettingsChangeEvent
+pub fn sets_book(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    let player = player_ref(mut vm, who)
+    let kind = known(mut vm, RECIPE_BOOK_TYPE, match e.text("book") ?? String() {
+        "furnace" => "FURNACE",
+        "blast_furnace" => "BLAST_FURNACE",
+        "smoker" => "SMOKER",
+        _ => "CRAFTING",
+    })
+    let event = new_event(mut vm, PLAYER_RECIPE_BOOK_SETTINGS_CHANGE_EVENT, player)
+    vm.put_r(event, FIRST, kind)
+    vm.put_i(event, FIRST, int(e.flag("open")))
+    vm.put_i(event, FIRST + 1, int(e.flag("filtering")))
+    _ = tell(mut vm, event)
+}
+
+//@ org/bukkit/event/player/PlayerRecipeBookSettingsChangeEvent.<init>(Lorg/bukkit/entity/Player;Lorg/bukkit/event/player/PlayerRecipeBookSettingsChangeEvent$RecipeBookType;ZZ)V
+pub fn init_settings(vm: mut Vm, this: Ref, player: Ref, kind: Ref, open: bool, filtering: bool) ! Thrown {
+    try vm.set_r(this, SUBJECT, player)
+    vm.put_r(this, FIRST, kind)
+    vm.put_i(this, FIRST, int(open))
+    vm.put_i(this, FIRST + 1, int(filtering))
+}

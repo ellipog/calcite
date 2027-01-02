@@ -1,0 +1,289 @@
+module jrt.saved_components
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{float_value}
+import jrt.classes.{BOOLEAN, COLOR, CRAFT_CUSTOM_MODEL_DATA_COMPONENT, CRAFT_EQUIPPABLE_COMPONENT, CRAFT_FOOD_COMPONENT, CRAFT_JUKEBOX_COMPONENT, CRAFT_SOUND, CRAFT_TOOL_COMPONENT, CRAFT_TOOL_RULE, CRAFT_USE_COOLDOWN_COMPONENT, EQUIPMENT_SLOT, IDENTIFIER_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, INTEGER, ITERABLE, LINKED_HASH_MAP, LIST, MATERIAL, NO_SUCH_ELEMENT_EXCEPTION, NUMBER, STRING}
+import jrt.codec_words.{no_location}
+import jrt.colors.{lacks, new_color, put_named, rgb_of, typed_in}
+import jrt.component_values.{field_of, new_value, value_tag}
+import jrt.enums_bukkit.{entity_type_of, find_constant, is_block, sound_key, value_of}
+import jrt.equipment.{slot_name, slot_ref}
+import jrt.game.{elements}
+import jrt.item_data.{fields_of}
+import jrt.object.{box_bool, box_float, box_int, new_table, text_of}
+import jrt.stack.{whole}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The components of an item's meta in a configuration: `FoodComponent` and the like. Each has its
+// fields in the order Bukkit writes them: the name there and what kind of thing it is, then a `!` for one
+// that has to be there or a `=`, and what's written where nothing's said. The rest are left out. After a
+// `~` is what a component has that's read from a file without it.
+
+/// The name each has on the server is the same with `_` for `-`, but for this one.
+const MODEL: str = "asset_id"
+
+fn fields(class: i32) -> str {
+    return match class {
+        CRAFT_FOOD_COMPONENT => "nutrition int! saturation float! can-always-eat bool=0",
+        CRAFT_TOOL_COMPONENT => "default-mining-speed float!1 damage-per-block int!1 rules rules=",
+        CRAFT_TOOL_RULE => "blocks blocks! speed float correct-for-drops bool",
+        CRAFT_CUSTOM_MODEL_DATA_COMPONENT => "floats floats= flags flags= strings strings= colors colors=",
+        CRAFT_EQUIPPABLE_COMPONENT => "slot slot! equip-sound sound~minecraft:item.armor.equip_generic model id camera-overlay id allowed-entities entities dispensable bool=1 swappable bool=1 damage-on-hurt bool=1 equip-on-interact bool=0 can-be-sheared bool=0 shearing-sound sound~minecraft:item.shears.snip",
+        CRAFT_JUKEBOX_COMPONENT => "song song!",
+        _ => "seconds float! cooldown-group id",
+    }
+}
+
+/// A field: its name in a file and on the server, its kind, whether it has to be there, what's written
+/// where nothing's said, and what one read without it has.
+struct Field {
+    name: String
+    on_server: String
+    kind: String
+    is_needed: bool
+    otherwise: String?
+    unread: String?
+}
+
+fn all_fields(class: i32) -> List<Field> {
+    var out: List<Field> = []
+    let words = fields(class).split(" ")
+    for i in 0..words.len() / 2 {
+        let name = words[i * 2].copy()
+        let said = words[i * 2 + 1].copy()
+        let mark = ["!", "=", "~"][..].find(|m| said.contains(m)) ?? " "
+        let (kind, value) = said.split_once(mark) ?? (said.copy(), String())
+        out.push(Field {
+            on_server: if name == "model" { MODEL } else { name.replace("-", "_") },
+            name: name,
+            kind: kind,
+            is_needed: mark == "!",
+            otherwise: if mark == "!" or mark == "=" { some(value.copy()) } else { none },
+            unread: if mark == "~" { some(value) } else { none },
+        })
+    }
+    return out
+}
+
+// Writing.
+
+//@ org/bukkit/inventory/meta/components/CustomModelDataComponent.serialize()Ljava/util/Map;
+//@ org/bukkit/inventory/meta/components/FoodComponent.serialize()Ljava/util/Map;
+//@ org/bukkit/inventory/meta/components/UseCooldownComponent.serialize()Ljava/util/Map;
+//@ org/bukkit/inventory/meta/components/EquippableComponent.serialize()Ljava/util/Map;
+//@ org/bukkit/inventory/meta/components/ToolComponent.serialize()Ljava/util/Map;
+//@ org/bukkit/inventory/meta/components/JukeboxPlayableComponent.serialize()Ljava/util/Map;
+//@ org/bukkit/inventory/meta/components/ToolComponent$ToolRule.serialize()Ljava/util/Map;
+pub fn serialize_component(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = try value_tag(vm, this)
+    let map = new_table(mut vm, LINKED_HASH_MAP, true)
+    for f in all_fields(vm.class_at(this)) {
+        let there = field_of(t, f.on_server)
+        if there == Tag.End and f.otherwise == none {
+            continue
+        }
+        let value = shown_as(mut vm, f, there)
+        try put_named(mut vm, map, f.name, value)
+    }
+    return map
+}
+
+fn shown_as(vm: mut Vm, f: Field, t: Tag) -> Ref {
+    let otherwise = f.otherwise.copy() ?? ""
+    return match f.kind {
+        "int" => box_int(mut vm, i32.wrap(t.as_int() ?? i64.parse(otherwise) ?? 0)),
+        "float" => box_float(mut vm, f32.nearest(t.as_float() ?? f64.parse(otherwise) ?? 0.0)),
+        "bool" => box_bool(mut vm, t.as_bool() ?? (otherwise == "1")),
+        "slot" => {
+            let slot = slot_ref(mut vm, t.as_str() ?? "head")
+            // Its first is the name of the constant.
+            vm.peek_r(slot, 0)
+        },
+        "sound" => vm.new_text(t.as_str() ?? otherwise),
+        "blocks" | "entities" => {
+            // A tag is one text, and what's in the set otherwise a list.
+            let id = t.as_str() ?? ""
+            if id.starts_with("#") {
+                return vm.new_text(id)
+            }
+            texts(mut vm, if id == "" { listed(t) } else { [id] })
+        },
+        "strings" => texts(mut vm, listed(t)),
+        "floats" | "flags" | "colors" | "rules" => {
+            var all: List<Ref> = []
+            for one in items(t) {
+                all.push(match f.kind {
+                    "floats" => box_float(mut vm, f32.nearest(one.as_float() ?? 0.0)),
+                    "flags" => box_bool(mut vm, one.as_bool() ?? false),
+                    "colors" => new_color(mut vm, i32.wrap(one.as_int() ?? 0) | i32.wrap(0xFF000000u32)),
+                    _ => new_value(mut vm, CRAFT_TOOL_RULE, one),
+                })
+            }
+            vm.new_list(all)
+        },
+        _ => vm.new_text(t.as_str() ?? ""),
+    }
+}
+
+fn items(t: Tag) -> List<Tag> {
+    return match t {
+        List(all) => all.copy(),
+        IntArray(all) => all.map(|n| Tag.Int(n)),
+        ByteArray(all) => all.map(|n| Tag.Byte(n)),
+        _ => [],
+    }
+}
+
+fn listed(t: Tag) -> List<String> {
+    return items(t).map(|one| one.as_str() ?? "")
+}
+
+fn texts(vm: mut Vm, all: List<String>) -> Ref {
+    var out: List<Ref> = []
+    for text in all {
+        out.push(vm.new_text(text.copy()))
+    }
+    return vm.new_list(out)
+}
+
+// Reading.
+
+/// The component of a map that a configuration has, by its class on Paper.
+pub fn deserialize_component(vm: mut Vm, class: str, map: Ref) -> Ref ! Thrown {
+    let kind = match class.trim_prefix("org.bukkit.craftbukkit.inventory.components.") {
+        "CraftFoodComponent" => CRAFT_FOOD_COMPONENT,
+        "CraftToolComponent" => CRAFT_TOOL_COMPONENT,
+        "CraftToolComponent$CraftToolRule" => CRAFT_TOOL_RULE,
+        "CraftCustomModelDataComponent" => CRAFT_CUSTOM_MODEL_DATA_COMPONENT,
+        "CraftEquippableComponent" => CRAFT_EQUIPPABLE_COMPONENT,
+        "CraftJukeboxComponent" => CRAFT_JUKEBOX_COMPONENT,
+        _ => CRAFT_USE_COOLDOWN_COMPONENT,
+    }
+    let given = try fields_of(mut vm, map)
+    var m: LinkedMap<String, Tag> = LinkedMap()
+    for f in all_fields(kind) {
+        let held = given.get(f.name) ?? NULL
+        if held == NULL {
+            if f.is_needed {
+                fail try lacks(mut vm, map, f.name)
+            }
+        }
+        let t = if held == NULL { Tag.End } else { try read_as(mut vm, f, held) }
+        if t != Tag.End {
+            m.insert(f.on_server.copy(), t)
+        } else if let usual = f.unread {
+            m.insert(f.on_server.copy(), Tag.String(usual.copy()))
+        }
+    }
+    return new_value(mut vm, kind, Tag.Compound(m))
+}
+
+fn read_as(vm: mut Vm, f: Field, held: Ref) -> Tag ! Thrown {
+    return match f.kind {
+        "int" => Tag.Int(vm.peek_i(try typed_in(mut vm, held, f.name, INTEGER), 0)),
+        // A whole number will do, though what Bukkit says of anything else is that it's no `Float`.
+        "float" if vm.is_a(held, NUMBER) => Tag.Float(try float_value(vm, held)),
+        "float" => {
+            let shown = try text_of(mut vm, held)
+            fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{f.name}({shown}) is not a valid class java.lang.Float")
+        },
+        "bool" => Tag.Byte(i8.wrap(vm.peek_i(try typed_in(mut vm, held, f.name, BOOLEAN), 0))),
+        "slot" => {
+            let name = try typed_in(mut vm, held, f.name, STRING)
+            let slot = try value_of(mut vm, EQUIPMENT_SLOT, name)
+            Tag.String(try slot_name(vm, slot))
+        },
+        "sound" => {
+            let id = try vm.text(try typed_in(mut vm, held, f.name, STRING))
+            // One the server hasn't is passed over.
+            let sound = find_constant(mut vm, CRAFT_SOUND, id.trim_prefix("minecraft:").replace(".", "_").to_upper_root())
+            if sound == NULL { Tag.End } else { Tag.String(try sound_key(vm, sound)) }
+        },
+        "id" => {
+            let text = try vm.text(try typed_in(mut vm, held, f.name, STRING))
+            Tag.String(try id_from(mut vm, text))
+        },
+        "song" => {
+            let text = try vm.text(try typed_in(mut vm, held, f.name, STRING))
+            let id = try id_from(mut vm, text)
+            // Each of Minecraft's songs has a sound by the same name. A data pack can add more.
+            if id.starts_with("minecraft:") {
+                let name = id.trim_prefix("minecraft:").to_upper_root()
+                if find_constant(mut vm, CRAFT_SOUND, "MUSIC_DISC_{name}") == NULL {
+                    fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "No value present")
+                }
+            }
+            Tag.String(id)
+        },
+        "blocks" | "entities" => try set_in(mut vm, f.kind == "blocks", held),
+        "rules" => {
+            var all: List<Tag> = []
+            let given = try typed_in(mut vm, held, f.name, ITERABLE)
+            for one in try elements(mut vm, given) {
+                if not vm.is_a(one, CRAFT_TOOL_RULE) {
+                    let its_class = if one == NULL { String("null") } else { "class {vm.class_name(vm.class_at(one))}" }
+                    fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Object ({its_class}) in rule list is not valid")
+                }
+                all.push(try value_tag(vm, one))
+            }
+            Tag.List(all)
+        },
+        _ => {
+            var all: List<Tag> = []
+            let given = try typed_in(mut vm, held, f.name, LIST)
+            for one in try elements(mut vm, given) {
+                // What's of another kind is passed over.
+                match f.kind {
+                    "floats" if vm.is_a(one, NUMBER) => all.push(Tag.Float(try float_value(vm, one))),
+                    "flags" if vm.is_a(one, BOOLEAN) => all.push(Tag.Byte(i8.wrap(vm.peek_i(one, 0)))),
+                    "strings" if vm.is_a(one, STRING) => all.push(Tag.String(try vm.text(one))),
+                    "colors" if vm.is_a(one, COLOR) => all.push(Tag.Int(try rgb_of(vm, one))),
+                    _ => {},
+                }
+            }
+            Tag.List(all)
+        },
+    }
+}
+
+// A set of blocks or entities: a tag, or a list of IDs where those there are none of are passed over. One ID
+// is without a list, as Minecraft writes it, so that the item equals the one that was saved.
+fn set_in(vm: mut Vm, are_blocks: bool, held: Ref) -> Tag ! Thrown {
+    if vm.is_a(held, STRING) {
+        let id = try vm.text(held)
+        if id.starts_with("#") {
+            let tag = whole(id.trim_prefix("#").copy())
+            let known = vm.host.bags.tagged(if are_blocks { "block" } else { "entity_type" }, tag)
+            return if known == none { Tag.List([]) } else { Tag.String("#{tag}") }
+        }
+    }
+    if not vm.is_a(held, LIST) {
+        let shown = try text_of(mut vm, held)
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "({shown}) is not a valid String or List")
+    }
+    var all: List<Tag> = []
+    for one in try elements(mut vm, held) {
+        let id = try text_of(mut vm, one)
+        let name = id.trim_prefix("minecraft:").copy()
+        let is_there = if are_blocks {
+            let material = find_constant(mut vm, MATERIAL, name.to_upper_root())
+            material != NULL and (try is_block(vm, material))
+        } else {
+            entity_type_of(mut vm, name) != NULL
+        }
+        if is_there {
+            all.push(Tag.String("minecraft:{name}"))
+        }
+    }
+    return if all.len() == 1 { all[0].copy() } else { Tag.List(all) }
+}
+
+/// A whole ID from a text, which Minecraft says no to where it has other than small letters.
+pub fn id_from(vm: mut Vm, id: String) -> String ! Thrown {
+    if let why = no_location(id) {
+        fail vm.raise(IDENTIFIER_EXCEPTION, why)
+    }
+    let (namespace, path) = id.split_once(":") ?? (String("minecraft"), id.copy())
+    return if namespace == "" { "minecraft:{path}" } else { "{namespace}:{path}" }
+}

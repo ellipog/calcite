@@ -78,7 +78,7 @@ W razie powodzenia zwraca 0.
 
 ## packet_send
 
-Wysyła przez wskazane połączenie pakiet utworzony przez wtyczkę.
+Wysyła przez wskazane połączenie pakiet utworzony przez wtyczkę. W zakresie server wychodzi on w kolejności z wiadomościami, tytułami i menu z tego samego wywołania, a z regionu lub instancji globalnej na początku następnego ticka.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ W razie powodzenia zwraca 0.
 
 ## packet_intercept_for
 
-Włącza lub wyłącza jedną z reguł wtyczki dotyczących przechwytywania pakietów wysyłanych do klienta. Można zmienić ustawienie dla jednego połączenia lub dla wszystkich, w tym przyszłych. Zmiana dla wszystkich połączeń usuwa też ustawienia indywidualne. Początkowo przechwytywanie jest włączone dla wszystkich połączeń. Podczas ładowania można ustawić stan początkowy wyłącznie dla wszystkich połączeń naraz. W kontekście net zmiana obejmuje pakiety wysłane po zakończeniu wywołania, a w pozostałych kontekstach obowiązuje od początku następnego ticka. Funkcja zwraca `bad_handle`, jeśli subskrypcja nie dotyczy przechwytywania przez tę wtyczkę pakietów kierowanych do klienta lub klucz nie jest uchwytem połączenia. Jeśli połączenie już nie istnieje, zwraca `stale_handle`.
+Włącza lub wyłącza jedną z reguł wtyczki dotyczących przechwytywania pakietów wysyłanych do klienta. Można zmienić ustawienie dla jednego połączenia lub dla wszystkich, w tym przyszłych. Zmiana dla wszystkich połączeń usuwa też ustawienia indywidualne. Początkowo przechwytywanie jest włączone dla wszystkich połączeń. Podczas ładowania można ustawić stan początkowy wyłącznie dla wszystkich połączeń naraz. W kontekście net zmiana obejmuje pakiety wysłane po zakończeniu wywołania, w zakresie server to, co w kolejności wywołania wysłano po niej, a w pozostałych kontekstach obowiązuje od początku następnego ticka. Funkcja zwraca `bad_handle`, jeśli subskrypcja nie dotyczy przechwytywania przez tę wtyczkę pakietów kierowanych do klienta lub klucz nie jest uchwytem połączenia. Jeśli połączenie już nie istnieje, zwraca `stale_handle`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -385,7 +385,7 @@ W razie powodzenia zwraca 0.
 
 ## connection_info
 
-Zwraca metadane połączenia `connection` w postaci bezimiennego złożonego znacznika NBT w formacie binarnym. Zawiera on pola `handle` (Long, uchwyt aktywnego połączenia), `protocol` (Int, protokół klienta), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, próg skonfigurowany na serwerze lub -1 przy wyłączonej kompresji), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adres, z którym połączył się klient), `typed_host` (String, adres wpisany przez gracza, różniący się od `host` w przypadku przekierowania przez rekord SRV, zgłaszany tylko przez klientów od wersji 26.4, a w pozostałych przypadkach równy `host`), `port` (Int), `peer_ip` (String) i `peer_port` (Int).
+Zwraca metadane połączenia `connection` w postaci bezimiennego złożonego znacznika NBT w formacie binarnym. Zawiera on pola `handle` (Long, uchwyt aktywnego połączenia), `protocol` (Int, protokół klienta), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, próg skonfigurowany na serwerze lub -1 przy wyłączonej kompresji), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adres, z którym połączył się klient), `typed_host` (String, adres wpisany przez gracza, różniący się od `host` w przypadku przekierowania przez rekord SRV, zgłaszany tylko przez klientów od wersji 26.4, a w pozostałych przypadkach równy `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int), a od wersji 1.193 także `transferred` (Byte, czy klienta przysłał tu inny serwer), `brand` (String, jak przedstawia się klient, pole nie występuje, dopóki tego nie zgłosi), `channels` (List wartości String, kanały niestandardowych danych zgłoszone przez klienta) i `options` (Compound, własne opcje klienta): `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` lub `hidden`), `chat_colors` (Byte), `skin_parts` (Int, po jednym bicie), `main_hand` (String: `left` lub `right`), `text_filtering` (Byte), `server_listing` (Byte) i `particles` (String: `all`, `decreased` lub `minimal`) oraz, dopóki wtyczka nazywa gracza inaczej, `display_name`, komponent tekstowy, i `display_end` (String), kody `§`, którymi się kończy. Gdy wtyczka je ustawi, `header` i `footer`, komponenty tekstowe, to tekst nad i pod listą gracza, a `tab_count` (Int) mówi, ile razy go ustawiono.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -692,5 +692,136 @@ int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | Bieżące połączenie przejęte przez tę wtyczkę. |
 | `on` | `bool` | Czy klient zaczyna wczytywać paczkę, czy znów odpowiada. |
+
+W razie powodzenia zwraca 0.
+
+## channel_open
+
+Otwiera w dowolnym momencie kanał niestandardowych danych w fazie gry, po zakończeniu wywołania. W odróżnieniu od kanału z `channel_register` może go mieć otwartego dowolna liczba wtyczek. Klienci, zarówno obecni w grze, jak i dołączający, dowiadują się o nim z `minecraft:register`, a to, co nim wyślą, wywołuje `client_payload`. Wyłączona lub przeładowana wtyczka zwalnia swoje kanały. Zwraca `conflict` dla kanału zarejestrowanego przez wtyczkę podczas wczytywania, `minecraft:register`, `minecraft:unregister` i kanałów Velocity.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.193 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `channel` | `str` | ID kanału. |
+
+W razie powodzenia zwraca 0.
+
+## channel_close
+
+Zwalnia kanał otwarty przez wtyczkę za pomocą `channel_open`. Klienci dowiadują się o tym, gdy żadna wtyczka nie ma go już otwartego, chyba że jakaś otworzyła go przez `channel_open_quietly` z `at_join`. Zwalnia też kanał z `channel_open_quietly`, o czym żaden klient się nie dowiaduje. Kanał, który nie jest otwarty, niczego nie zmienia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 647 | 1.193 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `channel` | `str` | ID kanału. |
+
+W razie powodzenia zwraca 0.
+
+## player_send_payload
+
+Po zakończeniu wywołania wysyła graczowi niestandardowe dane kanałem otwartym przez wtyczkę za pomocą `channel_open`. Zostają pominięte, jeśli według `connection_info` klient nie zgłosił kanału lub wtyczka nie ma go wtedy otwartego.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 648 | 1.193 | region, global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `channel` | `str` | ID kanału. |
+| `payload` | `bytes` | Dane do 1 MiB. |
+
+W razie powodzenia zwraca 0.
+
+## connection_go_on
+
+Na początku następnego ticka zwalnia połączenie, które ta wtyczka wstrzymuje od `connection_configured` lub `login_profile`. Klient przechodzi dalej, gdy nie wstrzymuje go żadna inna wtyczka, a po `login_profile` funkcja obsługi, która go wstrzymała, otrzymuje zdarzenie ponownie. Nie robi nic z połączeniem, którego ta wtyczka nie wstrzymuje.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 742 | 1.193 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Połączenie. |
+
+W razie powodzenia zwraca 0.
+
+## connection_act
+
+Wykonuje czynność na połączeniu w fazie konfiguracji lub gry, na początku następnego ticka, w kolejności wywołań. `show_dialog` przyjmuje `dialog`, czyli ID okna dialogowego serwera albo całe okno, a bez niego zamyka otwarte. `store_cookie` przyjmuje `key` i `value`, czyli tablicę do 5120 bajtów. `ask_cookie` przyjmuje `key`, a odpowiedź przychodzi jako `cookie_answer`. `show_links` przyjmuje `links`, każdy z `type` od 0 do 9 lub `name` oraz z `url`. `report_details` przyjmuje `details`, czyli do 32 tekstów według tytułów, do raportów o awariach klienta. `transfer` przyjmuje `host` i `port` i nie wywołuje `player_transfer`. `disconnect` przyjmuje `reason`, czyli komponent tekstowy, i nie wywołuje `player_kick`. `payload` przyjmuje `channel`, otwarty przez wtyczkę za pomocą `channel_open`, i `payload`, czyli tablicę bajtów, i jest pomijane, jeśli klient nie zgłosił kanału. `reset_chat` każe klientowi w fazie konfiguracji zapomnieć podpisany czat. `add_pack` przyjmuje `id` paczki zasobów, czyli UUID jako cztery liczby całkowite, jej `url` oraz opcjonalnie `hash`, `required` i `prompt`, a to, co zrobi z nią klient, przychodzi jako `resource_pack_status`. `remove_pack` przyjmuje `id`, a bez niego usuwa wszystkie paczki. `transfer` i `disconnect` wymagają też `player_admin`, a `payload` wymaga `modded_clients`. Czynność, której jednak nie da się wykonać, np. z oknem, którego serwer nie ma, jest zapisywana w dzienniku.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 743 | 1.193 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Połączenie. |
+| `act` | `str` | Co zrobić. Inne słowo zwraca `bad_argument`. |
+| `with` | `bytes` | Dane dla tej czynności, złożony tag NBT. |
+
+W razie powodzenia zwraca 0.
+
+## connection_mods
+
+Zwraca mody, które według własnej deklaracji ma klient połączenia `connection`, jako bezimienną binarną listę NBT złożonych tagów z `id` (String) i `properties` (Compound), w którym każda wartość to String pod swoim ID. Klienci od wersji 26.4 wysyłają je na początku konfiguracji. Lista jest pusta dla klienta, który żadnych nie wysłał, co nie znaczy, że ich nie ma.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 744 | 1.193 | net, region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Połączenie. |
+
+Wynik: `bytes`. Bezimienna binarna lista NBT złożonych tagów.
+
+## channel_open_quietly
+
+Otwiera kanał tak jak `channel_open`, ale informuje o nim klientów tylko tak, jak robi to Paper. Przy otwieraniu i zamykaniu nikt nie jest powiadamiany. Z `at_join` każdy klient dowiaduje się przy dołączaniu, w jednym `minecraft:register` zaraz po marce w fazie konfiguracji i jednym zaraz po zalogowaniu w fazie gry. Paper robi tak dla kanałów, których słuchają jego wtyczki. Bez tego żaden klient nie jest informowany, tak jak dla kanału, którym wtyczka tylko wysyła. Wywołanie dla kanału, który wtyczka ma już otwarty dzięki jednej z tych funkcji, zmienia sposób informowania klientów.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 760 | 1.193 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `channel` | `str` | ID kanału. |
+| `at_join` | `bool` | Czy klienci dowiadują się o nim przy dołączaniu. |
 
 W razie powodzenia zwraca 0.

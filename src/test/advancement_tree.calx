@@ -13,15 +13,17 @@
 module test.advancement_tree
 
 import json.tree.{Json, Member, write}
+import nbt.tag.{Tag}
 import pack.vanilla.{vanilla_jar, vanilla_only}
 import protocol.wire.{Reader, Writer}
 import registry.load.{load_registries}
-import registry.registries.{Registries}
+import registry.registries.{Registries, builtin_registries}
 import registry.streams.{Streams}
 import rig.nbt.{load_language}
 import server.log.{Entry}
+import std.text.utf8.{decode_lossy}
 import std.time.{ThreadClock, Timestamp}
-import world.advancements.{Advancement, Advancements, Criterion, PlayerAdvancements, Progress, SCANNED_UP_TO, TimeOffsets}
+import world.advancements.{Advancement, Advancements, Criterion, DisplayInfo, PlayerAdvancements, Progress, SCANNED_UP_TO, TimeOffsets}
 
 fn check(got: String, want: String) {
     if got != want {
@@ -32,6 +34,8 @@ fn check(got: String, want: String) {
 pub fn main() {
     loaded_listener_order()
     criterion_lookups()
+    loaded_late()
+    asked_first()
     var logs = List<Entry>()
     let resources = vanilla_only(vanilla_jar(String("oracle/jars/server-26.4.1.jar"))!)
     let lang = load_language()!
@@ -69,6 +73,32 @@ pub fn main() {
     check("{again.granted} {again.finished}", "true false")
     let listening = p.listening(String("minecraft:tick"))
     check("{listening.len()}", "0")
+
+    // One that plugins have a say in: undone, all's as before and it's listened for, and once it stands it's as if
+    // they'd had none.
+    var q = PlayerAdvancements.fresh(a)
+    _ = q.flush(a, true, Streams.new(), r)
+    let asked = q.propose(a, table, String("unlock_right_away"), 1000)
+    check("{asked.granted} {asked.finished} {q.is_done(a, table)}", "true true true")
+    q.withdraw(a, table, String("unlock_right_away"))
+    check("{q.is_done(a, table)} {q.needs_flush(a.all.len())} {q.listening(String("minecraft:tick")).len()}", "false false 1")
+    _ = q.propose(a, table, String("unlock_right_away"), 1000)
+    q.settle(a, table, String("unlock_right_away"), true)
+    _ = q.award(a, table, String("has_the_recipe"), 2000)
+    check("{q.is_done(a, table)} {q.needs_flush(a.all.len())} {q.listening(String("minecraft:tick")).len()}", "true true 0")
+    // What's awarded while plugins have their say doesn't finish it a second time, and it stays done by that once
+    // what they were asked of is taken back.
+    var within = PlayerAdvancements.fresh(a)
+    let outer = within.propose(a, table, String("unlock_right_away"), 1000)
+    let inner = within.award(a, table, String("has_the_recipe"), 1000)
+    check("{outer.finished} {inner.granted} {inner.finished}", "true true false")
+    within.withdraw(a, table, String("unlock_right_away"))
+    check("{within.is_done(a, table)}", "true")
+    // Taken back with nothing else, a later one finishes it as if there had been none.
+    var after = PlayerAdvancements.fresh(a)
+    _ = after.propose(a, table, String("unlock_right_away"), 1000)
+    after.withdraw(a, table, String("unlock_right_away"))
+    check("{after.award(a, table, String("has_the_recipe"), 2000).finished}", "true")
 
     // The first update: reset, the advancement and its root added, its progress.
     let sent = p.flush(a, true, Streams.new(), r) else panic("nothing sent")
@@ -152,7 +182,7 @@ pub fn main() {
     assert(not removed_one.bool()! and removed_one.varint()! == 0 and removed_one.varint()! == 1)
     check(removed_one.string(32767)!, a.all[other].id)
     assert(removed_one.varint()! == 0 and removed_one.bool()! and removed_one.left() == 0)
-    assert(not p.needs_flush())
+    assert(not p.needs_flush(a.all.len()))
 
     // New 26.4 advancement under adventure/kill_a_mob is loaded and laid out at depth 2.0.
     let wga = a.find(String("minecraft:adventure/what_goes_around_comes_around")) else panic("no adventure/what_goes_around_comes_around")
@@ -192,7 +222,7 @@ fn progress_changes(r: Registries) {
     assert(not rd.bool()! and rd.varint()! == 0 and rd.varint()! == 0 and rd.varint()! == 1)
     check(rd.string(32767)!, "rig:leaf")
     assert(not p.award(a, 1, "b", 4000).granted and not p.revoke(a, 1, "a"))
-    assert(not p.needs_flush())
+    assert(not p.needs_flush(a.all.len()))
     assert(p.revoke(a, 1, "b") and not p.is_done(a, 1))
     assert(p.flush(a, true, streams, r) != none)
     assert(p.award(a, 1, "a", 5000).finished and p.revoke(a, 1, "a"))
@@ -349,6 +379,127 @@ fn saved(a: Advancements, p: PlayerAdvancements, table: usize) {
     check("{loose_lines.len()} {plain(Json.Object(lenient.to_json(a, TimeOffsets.Fixed(3600))))}", "0 ('minecraft:story/root':('criteria':('crafting_table':'1970-01-01 01:00:01 +0100'),'done':true))")
     muted_and_revoke(a, table)
     read_order()
+}
+
+// Advancements plugins load while the server runs (CAL-2839), after `a`, `b` under it, done, and `c` under
+// that, for one who has them and one who hasn't started: each keeps its place, those there already are
+// sent again only where one's laid out somewhere else, and what comes with a toast is told as an addition.
+fn loaded_late() {
+    var logs = List<Entry>()
+    let r = Registries { builtin: builtin_registries(), synced: [] }
+    let was = Advancements.made([late("rig:a", "", "minecraft:tick"), late("rig:b", "rig:a", "minecraft:location"), late("rig:c", "rig:b", "minecraft:tick")], mut logs)
+    var p = PlayerAdvancements.fresh(was)
+    _ = p.award(was, 1, String("x"), 5000)
+    check(late_sent(mut p, was, r), "all [rig:a, rig:b, rig:c]")
+    check(late_sent(mut p, was, r), "none")
+
+    // A toast of its own: nothing to send till it's granted, then only that.
+    let toast = was.with([Shared(late("rig:toast", "", "minecraft:impossible"))])
+    check("{toast.find(String("rig:toast"))} {toast.find(String("rig:c"))} {toast.root(3)} {toast.moved_since(0, 3)}", "some(3) some(2) 3 false")
+    check("{p.needs_flush(3)} {p.needs_flush(4)} {p.done_now(toast, 3)} {p.criterion_done(toast, 3, String("x"))} {p.progress_now(toast, 3).criteria.len()}", "false true false some(false) 1")
+    check(late_sent(mut p, toast, r), "none")
+    check("{p.award(toast, 3, String("x"), 6000).finished}", "true")
+    check(late_sent(mut p, toast, r), "more [rig:toast]")
+    // Granted before the last was sent, by one who has yet to take it in.
+    var quick = PlayerAdvancements.fresh(was)
+    check(late_sent(mut quick, was, r), "none")
+    check("{quick.award(toast, 3, String("x"), 6000).finished}", "true")
+    check(late_sent(mut quick, toast, r), "more [rig:toast]")
+    check(plain(Json.Object(quick.to_json(toast, TimeOffsets.Fixed(0)))), "('rig:toast':('criteria':('x':'1970-01-01 00:00:06 +0000'),'done':true))")
+
+    // It listens for what one who joined after would, and what was done stays done.
+    let more = toast.with([Shared(late("rig:tick", "", "minecraft:tick"))])
+    p.catch_up(more)
+    var lines = List<Entry>()
+    let joined = PlayerAdvancements.loaded(more, some(Json.Object(p.to_json(more, TimeOffsets.Fixed(0)))), String("f.json"), mut lines)
+    for trigger in ["minecraft:tick", "minecraft:location", "minecraft:impossible"] {
+        check("{p.listening(String(trigger)).map(|l| l.0.id.to_string())}", "{joined.listening(String(trigger)).map(|l| l.0.id.to_string())}")
+    }
+    check("{p.is_done(more, 1)} {p.is_done(more, 3)} {p.is_done(more, 4)} {p.completed_now(more).value.len()}", "true true false 2")
+    check(late_sent(mut p, more, r), "none")
+
+    // A second child moves its parent, so they're sent everything they're shown anew.
+    let moved = more.with([Shared(late("rig:d", "rig:b", "minecraft:tick"))])
+    check("{moved.moved_since(1, 5)} {moved.moved_since(3, 5)} {more.moved_since(1, 5)}", "true false false")
+    p.catch_up(moved)
+    check(late_sent(mut p, moved, r), "all [rig:a, rig:b, rig:c, rig:d, rig:toast]")
+    // One who missed that, and what came after, is told too.
+    let last = moved.with([Shared(late("rig:e", "", "minecraft:tick"))])
+    check("{last.moved_since(1, 5)} {last.moved_since(1, 6)}", "true false")
+    // One whose parent isn't there waits outside the tree till it is.
+    let orphan = last.with([Shared(late("rig:g", "rig:f", "minecraft:tick"))])
+    let found = orphan.with([Shared(late("rig:f", "", "minecraft:tick"))])
+    check("{orphan.placed[7]} {found.placed[7]} {found.root(7)}", "false true 8")
+    p.catch_up(orphan)
+    check("{p.award(found, 7, String("x"), 7000).finished}", "true")
+    check(late_sent(mut p, found, r), "more [rig:f, rig:g]")
+}
+
+// Two advancements without a display under a root without one. Where plugins are asked of a criterion first
+// (CAL-2835), what's sent once it stands is the same as where nobody's asked, also with an update in between
+// and after more advancements came. One they refuse leaves nothing shown.
+fn asked_first() {
+    var logs = List<Entry>()
+    let r = Registries { builtin: builtin_registries(), synced: [] }
+    let root = Advancement { id: "rig:root" }
+    let one = Advancement { id: "rig:one", parent: some(String("rig:root")), criteria: [criterion("x")], requirements: [[String("x")]] }
+    let two = Advancement { id: "rig:two", parent: some(String("rig:root")), criteria: [criterion("x")], requirements: [[String("x")]] }
+    let a = Advancements.made([root, one, two], mut logs)
+    let more = a.with([Shared(Advancement { id: "rig:late", parent: some(String("rig:two")), criteria: [criterion("x")], requirements: [[String("x")]] })])
+    for between in [false, true] {
+        var p = PlayerAdvancements.fresh(a)
+        check(late_sent(mut p, a, r), "none")
+        check("{p.propose(a, 1, String("x"), 1000).finished}", "true")
+        check(late_sent(mut p, a, r), "none")
+        if between {
+            // The tree is looked at for something else, which the asked one doesn't change for good.
+            check("{p.award(a, 2, String("x"), 1000).finished}", "true")
+            check(late_sent(mut p, a, r), "more [rig:root, rig:two]")
+        }
+        p.settle(a, 1, String("x"), true)
+        // An added one names its parent too.
+        check(late_sent(mut p, a, r), "more [rig:one, rig:root]")
+        assert(p.revoke(a, 1, String("x")))
+        check(late_sent(mut p, a, r), if between { "more [rig:one]" } else { "more [rig:one, rig:root]" })
+        check("{p.propose(a, 1, String("x"), 1000).finished}", "true")
+        p.withdraw(a, 1, String("x"))
+        check(late_sent(mut p, a, r), "none")
+        if not between { check("{p.award(a, 2, String("x"), 1000).finished}", "true") }
+        _ = p.flush(a, true, Streams.new(), r)
+        assert(p.revoke(a, 2, String("x")))
+        check(late_sent(mut p, a, r), "more [rig:root, rig:two]")
+
+        // What was shown stays shown as more come, and `two` has one under it from then on.
+        check("{p.award(a, 1, String("x"), 1000).finished}", "true")
+        check(late_sent(mut p, a, r), "more [rig:one, rig:root]")
+        p.catch_up(more)
+        check(late_sent(mut p, more, r), "none")
+        check("{p.propose(more, 3, String("x"), 1000).finished}", "true")
+        p.settle(more, 3, String("x"), true)
+        check(late_sent(mut p, more, r), "more [rig:late, rig:root, rig:two]")
+        assert(p.revoke(more, 1, String("x")) and p.revoke(more, 3, String("x")))
+        check(late_sent(mut p, more, r), "more [rig:late, rig:one, rig:root, rig:two]")
+    }
+}
+
+fn late(id: str, parent: str, trigger: str) -> Advancement {
+    let c = Criterion { name: String("x"), trigger: String(trigger), conditions_nbt: Shared(List<u8>()) }
+    var icon = JavaHashMap<String, Tag>()
+    icon.insert(String("id"), Tag.Str(String("minecraft:stick")))
+    let looks = DisplayInfo { title: Tag.Str(String(id)), description: Tag.Str(String("")), icon: Tag.Compound(icon) }
+    return Advancement { id: String(id), parent: if parent.is_empty() { none } else { some(String(parent)) }, display: some(looks), criteria: [c], requirements: [[String("x")]] }
+}
+
+// Which advancements the next update names, and whether it's a whole new one.
+fn late_sent(p: mut PlayerAdvancements, a: Advancements, r: Registries) -> String {
+    let sent = p.flush(a, true, Streams.new(), r) else return String("none")
+    var w = Writer.new()
+    sent.write(mut w)
+    let bytes = w.into_bytes()
+    let said = decode_lossy(bytes, 0, bytes.len())
+    var ids = a.all.map(|one| one.id.copy()).filter(|id| said.contains(id))
+    ids.sort()
+    return "{if bytes[0] == 1 { "all" } else { "more" }} {ids}"
 }
 
 // The thirteenth listener doubles the table. Loading one completed advancement must

@@ -19,6 +19,8 @@ Varje start skriver då en ny indatalogg i `recordings/`, namngiven efter dagen:
 
 Med pluginer inlästa innehåller den också vad klockan bestämde om deras anrop, under ticken och när de läses in och laddas ur: vilka som fick slut på tid, vilka som hoppades över för att deras plugin hade använt upp sin tid för ticken, och när varje fel kom. En uppspelning följer dessa, inte sin egen klocka, så den stoppar, hoppar över och inaktiverar pluginer vid samma anrop på en snabbare eller långsammare dator. Pluginer kan inte laddas om under drift medan servern spelar in.
 
+En plugin med behörigheten `world_files`, till exempel en som gör säkerhetskopior, läser hela världar. Loggen har bara hur många byte varje sådan läsning gav och deras kontrollsumma. En uppspelning kan inte ge pluginen innehållet, så den säger till när den kommer till en sådan läsning och är inte längre densamma därifrån.
+
 En egen tråd skriver loggen efter varje varv i loopen, så ticken väntar aldrig på disken. Inspelningen kostar ungefär en mikrosekund för varje skickad chunk på 7 kB, för att hasha den. När den är av kostar den ingenting.
 
 Loggen innehåller det spelarna skickade och serverns privata nyckel. Behåll den för dig själv.

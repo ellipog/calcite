@@ -17,36 +17,48 @@ import java.uuid.{Uuid}
 import nbt.tag.{Accounter, CompoundScan, DEFAULT_QUOTA, Tag, read_any}
 import plugin.carry.{MAX_CHUNK_HANDLES}
 import plugin.abi_v1.{
-    ABI_VERSION, AbiHandle, CAP_SESSION_OP, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
+    ABI_VERSION, ASYNC_WAIT_END_LIMIT, ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiHandle, AsyncWait, CAP_DATA_FOLDER, CAP_SESSION_OP, CAP_WHOLE_WORLD, CtxToken, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL, DATA_OWNER_PLAYER,
     DATA_OWNER_WORLD, FEATURES_ALL, HANDLE_CHUNK, HANDLE_COMMAND, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_RPC_METHOD, HANDLE_SERVICE, HANDLE_TASK,
     HANDLE_WORLD, HostV1, Invocation, LIFETIME_SAVED, LIFETIME_SESSION, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL,
     MESSAGE_TARGET_PLAYER, PLUGIN_EVENT_BASE, SCOPE_REGION, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT,
-    STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK,
+    STATUS_DENIED, STATUS_INTERNAL, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TASK_OWNER_CHUNK,
     TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, TaskInfo,
 }
 import plugin.async_io.{AsyncIo, Completion, IoQueue, IoTape, MemoryTape, OpSeen}
 import plugin.packs.{listed, pack_address}
+import plugin.boards.{Boards}
+import plugin.keyed_bars.{KeyedBars}
+import plugin.noted.{Mark, Noted}
+import plugin.players_own.{PlayersOwn}
+import plugin.paper_worlds.{uuid_in, values_beside}
 import plugin.abi_v1.{Location, PERMISSION_DEFAULT_OP_LEVEL_4, Uuid as PluginUuid}
-import std.fs.{is_file, read_part}
-import plugin.commands.{ArgumentParsers, CommandRegistry, VanillaParsers}
+import std.fs.{is_file, list, metadata, read_part}
+import std.nbt.{Tag as KeptTag, decode_any}
+import plugin.commands.{ArgumentParsers, CommandRegistry, Registered, VanillaParsers}
 import plugin.config.{PluginConfig}
 import plugin.data_folder.{Answer as FolderAnswer, Ask as FolderAsk, DataFolders}
-import plugin.manifest.{Dependency, ID_MAX, Manifest, Version, VersionReq, id_problem}
-import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache, command_of, default_allows, valid_node}
+import plugin.load_packs.{LoadPacks}
+import plugin.manifest.{ID_MAX, Version, VersionReq, id_problem}
+import plugin.permissions.{Answer, MAX_GIVEN, PermissionProvider, Permissions, RegionCache, command_of, default_allows, valid_node}
+import plugin.manifest.{Dependency, Manifest}
 import plugin.rpc_methods.{RpcMethod, RpcMethods}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
-import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
+import plugin.storage.{DataFiles, DiskFiles, Owner, Patch, Pending, RegionalWrites, SHARED, SHARED_VALUES, SetAside, Store, MAX_RECORD, values_bytes}
 import plugin.pause_dialogs.{PauseDialogs}
 import plugin.text.{checked_wire, component_bytes, component_tag, markup as parse_markup, read_component}
 import plugin.virtual.{Draft, Step, VirtualTable, object_handle, object_id, read_spec_given, read_spec_with, read_step}
 import plugin.web.{Asked, Route, RouteTable, valid_page}
+import plugin.world_reads.{WorldWriters}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import server.link.{PlayerFileInput, PlayerFileTape}
 import server.saving.{Save, Saving}
 import std.bytes.{u32_le}
 import std.crypto.{random_bytes}
+import protocol.wire.{Reader, Writer}
+import std.net.{Waker}
 import std.path.{join}
+import std.time.{Instant}
 import worldgen.kept_data.{Kept}
 
 const MAX_CHUNK_EVENT_SERIAL: u32 = (1 << 23) - 1
@@ -326,6 +338,17 @@ pub interface World {
     /// The operator level of the player `handle` names, 0 for none.
     fn op_level(self, handle: u64) -> i32
 
+    /// The player `handle` names has another operator level from now on.
+    fn level_changed(mut self, handle: u64, level: i32) {
+        _ = (handle, level)
+    }
+
+    /// Who `handle` names, with their operator level, if they're about to leave and nobody has been told yet, or `none`.
+    fn leaver(self, handle: u64) -> (Uuid, i32)? {
+        _ = handle
+        return none
+    }
+
     /// The UUID of the entity `handle` names, or `none`.
     fn entity_uuid(self, handle: u64) -> Uuid?
 
@@ -345,13 +368,27 @@ pub interface World {
 /// What the server says of itself to plugins that ask, as Bukkit's do (CAL-2839).
 pub struct ServerFacts {
     pub online_mode: bool = false
+    /// Whether players come from a proxy that checked their names and signs for it.
+    pub is_forwarded: bool = false
     pub max_players: i32 = 0
     pub level_name: String = ""
+    /// Where the world's folder is, or none for a server that saves nothing.
+    pub folder: String? = none
+    /// What the server's own commands are called.
+    pub commands: Shared<List<String>> = Shared(List<String>())
     /// The operators and their levels, online or not.
     pub ops: List<(Uuid, i32)> = []
     pub worlds: List<OwnWorld> = []
     /// The servers of the network it's in, itself among them, or none (D2760).
     pub network: List<NetworkServer> = []
+    /// The settings as `server_settings` gives them.
+    pub settings: List<u8> = []
+    /// Each of the players' lists as `access_read` gives it, by its `AccessList`.
+    pub lists: List<Shared<List<u8>>> = []
+    /// The data packs as `server_data_packs` gives them.
+    pub packs: Shared<List<u8>> = Shared(List<u8>())
+    /// The threads that write the open worlds' region files, where a plugin may read those (D3000).
+    pub writers: List<WorldWriters> = []
 }
 
 /// A server of a network, as `network_servers` gives it (D2760).
@@ -363,6 +400,33 @@ pub struct NetworkServer {
     pub here: bool = false
 }
 
+/// A command a plugin asked to run as a player, and what the player could do when it asked: a plugin that
+/// gives them a permission for one command takes it back in the same call (D2592).
+pub struct TypedLine {
+    pub player: u64
+    pub line: String
+    pub plugin: String
+    /// What the plugin said of the player's permissions then.
+    pub given: Map<String, bool>
+    /// Whether it had put them on the operators' list in the same call.
+    pub as_operator: bool = false
+    /// Whether it's typed in the chat, which the other plugins are asked about first.
+    pub in_chat: bool = false
+}
+
+/// A command a plugin asked to run as somebody `command_run_now` names, where it had to wait (D2905).
+pub struct AskedLine {
+    pub from: JavaHashMap<String, Tag>
+    pub line: String
+}
+
+/// A command a plugin gave that waits for the barrier. They run in the order they were given, whoever runs them.
+pub enum GivenLine {
+    Console(String)
+    Player(TypedLine)
+    Other(AskedLine)
+}
+
 /// A world as `world_uuid` needs it (CAL-2839).
 pub struct OwnWorld {
     pub handle: u64
@@ -371,6 +435,25 @@ pub struct OwnWorld {
     /// world isn't on a disk.
     pub made: Uuid
     pub file: String
+    /// Where Paper would have left its own.
+    pub paper: String = ""
+}
+
+// A UUID's 16 bytes, the most significant first.
+fn bytes_of(id: Uuid) -> List<u8> {
+    var out = List<u8>()
+    for half in [id.most, id.least] {
+        for i in 0..8 { out.push(u8.wrap(u64.wrap(half) >> u64.wrap(56 - i * 8))) }
+    }
+    return out
+}
+
+// The UUID of 16 bytes, none where there aren't as many.
+fn uuid_of(bytes: List<u8>) -> Uuid? {
+    if bytes.len() != 16 { return none }
+    var b: [u8; 16] = [0; 16]
+    for i in 0usize..16 { b[i] = bytes[i] }
+    return some(Uuid.from_bytes(b))
 }
 
 /// The server's players as the services see them at the start of a tick: each player's handle,
@@ -381,6 +464,10 @@ pub struct Snapshot {
     pub players: List<(u64, Uuid, i32)> = []
     // Adopted connections still outside play are not visible to plugin calls.
     pub configuring: List<u64> = []
+    // Whoever's client has closed the connection, as `players` has the others. They aren't among those any more: tasks, messages and all
+    // else that goes by a player end or wait here already. Only what a plugin made for Paper asks of their rights and their persistent data
+    // finds them, until plugins are told that they left (CAL-2835).
+    pub leaving: List<(u64, Uuid, i32)> = []
     pub worlds: List<(u64, String)> = []
     pub region: u32 = 1
 }
@@ -414,6 +501,18 @@ impl World for Snapshot {
             }
         }
         return 0
+    }
+
+    fn level_changed(mut self, handle: u64, level: i32) {
+        for p in mut self.players { if p.0 == handle { p.2 = level } }
+        for p in mut self.leaving { if p.0 == handle { p.2 = level } }
+    }
+
+    fn leaver(self, handle: u64) -> (Uuid, i32)? {
+        for (h, u, level) in self.leaving {
+            if h == handle { return some((u, level)) }
+        }
+        return none
     }
 
     fn entity_uuid(self, handle: u64) -> Uuid? {
@@ -475,6 +574,8 @@ impl Departures {
 // How many ticks a session record or task may wait for its chunk or entity to load, where it isn't
 // here: a hot restart carried it, or it was made as its chunk was unloading.
 const ATTACH_WAIT: i64 = 600
+/// The most commands a plugin may have once it adds them after its load.
+const MAX_COMMANDS: usize = 4096
 
 fn target_of_owner(owner: Owner) -> Target? {
     return match owner {
@@ -596,6 +697,36 @@ fn listed_services(services: List<Service>) -> String {
     return rows
 }
 
+// What a plugin made for Paper asks for what they all note on things by (D3145).
+const MARKS: str = "bukkit:marks"
+// And for the scoreboards they give players by (D3146).
+const BOARDS: str = "bukkit:boards"
+// And for what they give one player alone by (D3147).
+const OWN: str = "bukkit:own"
+// And for the keyed boss bars shared with the server's `/bossbar` registry.
+const BOSS_BARS: str = "bukkit:boss_bars"
+
+// What a plugin made for Paper asks for a record by that all of them share, `SHARED_VALUES` in the store (D3142). One converted before they did asks by
+// that other name, and has its own.
+const ASKED_SHARED: str = "bukkit:shared"
+// What's in the answer while the server doesn't know yet what Paper saved with the thing, and what it's handed over as.
+const PAPERS: str = "paper"
+// What it asks for how often those changed by: a number of eight bytes, the smallest first.
+const SHARED_CHANGES: str = "bukkit:changes"
+
+// What `nbt`, a write to a shared record, hands over of what Paper saved, or none where it's changes.
+fn papers_in(nbt: List<u8>) -> LinkedMap<String, KeptTag>? {
+    var at = 0usize
+    let ok(t) = decode_any(nbt, mut at) else return none
+    let KeptTag.Compound(values) = t.get(PAPERS) else return none
+    return some(values.copy())
+}
+
+// When the plugin data file `key` was last written, 0 where nobody knows.
+fn written_at(root: String, key: String) -> i64 {
+    return if let ok(known) = metadata(join(root, key)) { known.modified.unix_ms } else { 0 }
+}
+
 // A plugin that looked a service up, with the requirements it asked, or `exact` where it asked
 // more than `MOST_ASKED` of them.
 struct Caller {
@@ -658,6 +789,10 @@ struct Plugin {
     // A config a live reload's new version wrote defaults to as it loaded, saved once the new
     // version takes over (CAL-2052).
     unsaved: bool = false
+    // How long it may hold a tick up, with `hold_tick`.
+    hold_ns: u64 = 0
+    // Whether it's called between two ticks (D2960).
+    between: bool = false
 }
 
 /// An invocation: its token, its plugin, the region it runs in (`none` for the global phase), its
@@ -683,7 +818,16 @@ pub struct Call {
     // (CAL-1760): they go out in that order.
     sent: List<u64> = []
     config: PluginConfig? = none
-    commands: List<String> = []
+    commands: List<GivenLine> = []
+    // What it said of single players' permissions before, by their handles, put back if it fails, and
+    // whether it was asked about others then.
+    given: List<(u64, Map<String, bool>)> = []
+    answered: bool? = none
+    // The defaults it gave nodes once its plugin had loaded, each with the one before, put back if it fails.
+    defaults: List<(String, u32?)> = []
+    // The commands it registered and took back once its plugin had loaded, undone if it fails.
+    added: List<u64> = []
+    removed: List<(usize, Registered)> = []
     broadcasts: List<Broadcast> = []
     // For a service's call (CAL-1760), the slot of the outermost call it ran in.
     root: u32? = none
@@ -900,6 +1044,8 @@ pub struct Aside {
     events: List<(usize, List<EventField>)> = []
     // Its management RPC methods (CAL-2090).
     rpc: List<RpcMethod> = []
+    // What it said of checking who may play.
+    guards: List<(String, String)> = []
     // The web pages it had routes for (CAL-2732).
     routes: List<Route> = []
     // The dialog it had in the pause screen (D2761).
@@ -938,12 +1084,16 @@ pub struct ServiceHost {
     pub dialogs: PauseDialogs = PauseDialogs {}
     /// Lines plugins logged: the plugin, the level and the line.
     pub logs: List<(String, u32, String)>
-    /// The permissions providers whose yes to a command didn't count, each with that command's node, and those
-    /// the log was told of (D2683).
-    pub in_vain: List<(String, String)> = []
+    /// The nodes of commands that plugins without `session_op` gave players in vain, and the plugins the log was
+    /// told of (D2927).
+    pub in_vain: List<(String, List<String>)> = []
     told_in_vain: Set<String> = Set<String>()
-    /// Commands plugins asked to run as the console, run at the barrier.
-    pub console: List<String>
+    /// The plugins that check who may play, each with its ID and what it's called, and those that don't any more,
+    /// which nobody was told of yet.
+    pub login_guards: List<(String, String)> = []
+    pub guards_gone: List<(String, String)> = []
+    /// Commands plugins asked to run, run at the barrier.
+    pub given_lines: List<GivenLine> = []
     pub broadcasts: List<Broadcast> = []
     /// Covers the whole dispatch, including services called by a handler.
     pub filtering_broadcast: bool = false
@@ -953,14 +1103,34 @@ pub struct ServiceHost {
     /// may still be on its way to the disk (CAL-2839).
     pub players_folder: String? = none
     pub visited: Set<Uuid> = Set<Uuid>()
+    /// The data packs that load, for a plugin that reads them in its `on_load` (D2980).
+    pub load_packs: LoadPacks? = none
     /// What the server says of itself, once it knows (CAL-2839).
     pub facts: Shared<ServerFacts>? = none
-    // Each world's own UUID, by its name, once a plugin asked.
+    // Each world's own UUID, by its name, once a plugin asked, and the one Paper gave it, once a plugin
+    // that follows Paper did: its 16 bytes, empty where Paper left none.
     world_uuids: Map<String, Uuid> = Map<String, Uuid>()
+    paper_uuids: Map<String, List<u8>> = Map<String, List<u8>>()
+    // The worlds whose `uid.dat` is there and isn't a UUID, with the file, till a plugin that follows Paper asks.
+    bad_uid_files: Map<String, String> = Map<String, String>()
+    /// The files with a world's UUID that can't be read, each once, with the world's name, for the loader to log.
+    pub unread_uuids: List<(String, String)> = []
     /// The folders plugins read and write at once (CAL-2839).
     pub folders: DataFolders
     files: DiskFiles
     world: dyn World
+    // The plugins made for Paper, which find whoever is leaving where they ask for rights or persistent data.
+    papers: Set<String> = Set<String>()
+    // What those note on things for each other (D3145).
+    noted: Noted = Noted()
+    // The scoreboards those give players (D3146).
+    pub boards: Boards = Boards()
+    // What they give one player alone (D3147).
+    pub players_own: PlayersOwn = PlayersOwn()
+    // The keyed boss bars shared across bundles and with `world.boss_bars`.
+    pub keyed_bars: KeyedBars = KeyedBars()
+    // The shared records for which it's known by now what Paper saved with the thing, by file and entry, and then by name (D3142).
+    papers_asked: Map<String, Set<String>> = Map<String, Set<String>>()
     // The entity the call under way names, by its handle and UUID, set around each such call.
     named: (u64, Uuid)? = none
     // The entities and chunks with session records, tasks or loaded files, so the barrier looks
@@ -998,6 +1168,8 @@ pub struct ServiceHost {
     next_service: u64
     live_services: bool = false
     service_undos: Map<u32, List<ServiceUndo>> = Map<u32, List<ServiceUndo>>()
+    // The plugins that asked for a call between two ticks since `between_news` was last asked (D2960).
+    between_asks: List<String> = []
     // Whether some plugin exports a service now, kept as exports land and leave.
     exporting: bool = false
     service_owners: Map<u64, String> = Map<u64, String>()
@@ -1237,7 +1409,10 @@ impl ServiceHost {
         let plugin = self.plugin_of(ctx)
         let h = handle_of(HANDLE_COMMAND, u64(self.next_command))
         let whole = self.has_capability(ctx, CAP_WHOLE_WORLD) == 1
-        let (status, why) = self.commands.register_with(plugin, h.raw, spec, definitions, whole)
+        // Only with the capability has the loader seen to it that no other plugin has the folder.
+        let names = if self.has_capability(ctx, CAP_DATA_FOLDER) == 1 { self.folders.folded(plugin) } else { [] }
+        let taken = if whole { self.folders.of_others(plugin) } else { [] }
+        let (status, why) = self.commands.register_with(plugin, h.raw, spec, definitions, whole, names, taken)
         if status != STATUS_OK {
             if let w = why {
                 self.logs.push((plugin, 3, w))
@@ -1246,6 +1421,18 @@ impl ServiceHost {
         }
         self.next_command += 1
         out = h
+        return STATUS_OK
+    }
+
+    /// `command_add`: `register_command` for a plugin that has loaded, which goes if the call fails.
+    pub fn add_command<T: ArgumentParsers>(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle, definitions: T) -> i32 {
+        if self.commands.count(self.plugin_of(ctx)) >= MAX_COMMANDS { return STATUS_BUDGET_EXCEEDED }
+        let status = self.register_command(ctx, spec, mut out, definitions)
+        if status != STATUS_OK { return status }
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.added.push(out.raw)
+            c.dirty = true
+        }
         return STATUS_OK
     }
 
@@ -1272,7 +1459,6 @@ impl ServiceHost {
             post: Post.new(),
             io: AsyncIo.new(plugins.copy(), replays),
             logs: [],
-            console: [],
             folders: DataFolders.new(plugins, replays),
             files: DiskFiles { root: universe.copy(), replay: replays },
             world: world,
@@ -1323,26 +1509,73 @@ impl ServiceHost {
         let (config, problem) = PluginConfig.from_input(file, text ?? String(), why)
         self.invalidate_calls(id)
         self.plugins.insert(id.copy(), Plugin { folder: folder.copy(), config: config, granted: granted })
+        self.permissions.may_give_op(id, granted & (1u64 << u64(CAP_SESSION_OP)) != 0)
         let data = file_input(self.files, Owner.Global.file(id), mut tape)
         let loaded = self.store.load(data, id, Owner.Global)
         if not self.files.replay { self.store.find_entities(self.files) }
         return problem ?? loaded
     }
 
-    /// Whether the yes of `plugin`, the permissions provider, to `node` counts for the player whose handle is
-    /// `player` (D2683). The log says once of each plugin that one didn't.
+    /// What `plugin` says of a player's permissions from now on. Gives what it said before, for a call that fails
+    /// to put back.
+    pub fn give_permissions(mut self, plugin: String, player: u64, nodes: own Map<String, bool>) -> Map<String, bool> {
+        self.note_in_vain(plugin, player, nodes)
+        return self.permissions.give(plugin, player, nodes)
+    }
+
+    /// Whether the yes of `plugin`, the permissions provider, for the node of a command counts.
     pub fn takes_yes(mut self, plugin: String, player: u64, node: String) -> bool {
-        if not self.permissions.is_kept(node) { return true }
-        if let p = self.plugins.find(plugin) {
-            if p.granted & (1u64 << CAP_SESSION_OP) != 0 { return true }
-        }
-        // An operator of the command's level has it all the same.
-        if not self.told_in_vain.contains(plugin) and self.permissions.above(node, self.permission_level(player)) {
-            self.told_in_vain.insert(plugin.copy())
-            self.in_vain.push((plugin.copy(), command_of(node)))
-        }
+        if self.permissions.may_give(plugin, node) { return true }
+        // The log names the command, also where the node is for a part of it.
+        var given = Map<String, bool>()
+        given.insert(command_of(node), true)
+        self.note_in_vain(plugin, player, given)
         return false
     }
+
+    // Has the log say once that a plugin gives players commands in vain.
+    fn note_in_vain(mut self, plugin: String, player: u64, nodes: Map<String, bool>) {
+        if self.told_in_vain.contains(plugin) { return }
+        let vain = self.permissions.in_vain(plugin, nodes, self.permission_level(player))
+        if not vain.is_empty() {
+            self.told_in_vain.insert(plugin.copy())
+            self.in_vain.push((plugin.copy(), vain))
+        }
+    }
+
+    /// Says that plugin `id` may take `ms` over a tick, with `hold_tick`.
+    pub fn may_hold(mut self, id: String, ms: i32) {
+        if let p = mut self.plugins.find(id) { p.hold_ns = u64.wrap(ms.max(0)) * 1000000 }
+        self.folders.may_hold(id)
+    }
+
+    /// Says that plugin `id` is called between two ticks (D2960).
+    pub fn call_between(mut self, id: String) {
+        if let p = mut self.plugins.find(id) { p.between = true }
+        self.io.call_between(id)
+        self.folders.call_between(id)
+    }
+
+    /// What wakes the server's loop when something came for such a plugin.
+    pub fn wake_on(mut self, waker: Waker) {
+        self.io.wake_on(waker)
+        self.folders.wake_on(waker)
+    }
+
+    /// The plugins that have something to do between two ticks since this was last asked: something came for
+    /// them, or they asked for a call.
+    pub fn between_news(mut self) -> List<String> {
+        var out = self.between_asks.copy()
+        self.between_asks.clear()
+        out.extend(self.io.between_news())
+        out.extend(self.folders.between_news())
+        return out
+    }
+
+    /// Begins a call between two ticks that may go on for `ns` from `began`, or ends it.
+    pub fn begin_between(mut self, began: Instant, ns: u64) { self.folders.span = some((began, ns)) }
+
+    pub fn end_between(mut self) { self.folders.span = none }
 
     // An old invocation must never acquire a replacement plugin's grants or publish its exports.
     fn invalidate_calls(mut self, id: String) {
@@ -1368,6 +1601,7 @@ impl ServiceHost {
     /// and streams. Its saved data stays with the host.
     pub fn remove_plugin(mut self, id: String) {
         self.plugin_stopped(id)
+        self.noted.unloaded(id)
         self.invalidate_calls(id)
         _ = self.plugins.remove(id.copy())
         _ = self.swapping.remove(id.copy())
@@ -1478,6 +1712,7 @@ impl ServiceHost {
     pub fn set_aside(mut self, id: String) -> Aside? {
         if not self.io.hold_reload() { return none }
         self.folders.hold()
+        self.folders.replace_databases(id)
         self.invalidate_calls(id)
         var aside = Aside {
             commands: self.commands.copy(),
@@ -1490,6 +1725,8 @@ impl ServiceHost {
         }
         aside.looked = self.take_lookups(id)
         aside.rpc = self.rpc.of(id)
+        aside.guards = self.login_guards.filter(|g| g.0 == id).map(|g| g.copy())
+        self.login_guards.retain(|g| g.0 != id)
         aside.routes = self.web.take(id)
         aside.dialog = self.dialogs.take(id)
         // Its events stay found by their IDs, but the new version defines them again.
@@ -1528,6 +1765,7 @@ impl ServiceHost {
         self.invalidate_calls(id)
         self.io.end_reload(id, aside.io, false)
         self.folders.forget()
+        self.folders.end_replacing(id, false)
         self.commands.restore_plugin(id.copy(), aside.commands)
         self.rpc.restore_plugin(id.copy(), aside.rpc)
         self.permissions.restore_plugin(id.copy(), aside.permissions)
@@ -1546,6 +1784,9 @@ impl ServiceHost {
             p.services = old
         }
         _ = self.take_lookups(id)
+        self.login_guards.retain(|g| g.0 != id)
+        self.login_guards.extend(aside.guards)
+        self.guards_gone.retain(|g| g.0 != id)
         for (owner, name, caller) in aside.looked {
             if let p = mut self.plugins.find(owner) {
                 for s in mut p.services {
@@ -1569,11 +1810,16 @@ impl ServiceHost {
     /// version wrote as it loaded are saved now (CAL-2052).
     pub fn let_go(mut self, id: String, aside: own Aside) {
         self.io.end_reload(id, aside.io, true)
+        // Windows moves and removes no file the old version still has open.
+        self.folders.end_replacing(id, true)
         self.release_folders()
         for queue in mut self.queues.values() {
             queue.drop_plugin(id)
         }
         self.virtuals.let_go(id.copy())
+        for g in aside.guards {
+            if not self.guards_gone.contains(g) { self.guards_gone.push(g.copy()) }
+        }
         _ = self.swapping.remove(id.copy())
         // An event the new version didn't define again stays, as the old one defined it.
         self.changed_events.retain(|c| c.0 != id)
@@ -1589,6 +1835,37 @@ impl ServiceHost {
             }
         }
         if let e = failed { self.logs.push((id.copy(), 4, e)) }
+    }
+
+    /// Plugin `token`'s says whether it, or its part `name`, checks who may play.
+    pub fn guard_logins(mut self, token: CtxToken, name: String, on: bool) -> i32 {
+        if name.len() > 256 or name.contains("\n") { return STATUS_BAD_ARGUMENT }
+        let id = self.plugin_of(token)
+        let guard = (id.copy(), if name.is_empty() { id.copy() } else { name.copy() })
+        let is_there = self.login_guards.contains(guard)
+        if on and not is_there {
+            if self.login_guards.count(|g| g.0 == id) >= 64 { return STATUS_BUDGET_EXCEEDED }
+            self.login_guards.push(guard)
+        } else if not on and is_there {
+            self.login_guards.retain(|g| g != guard)
+            self.guards_gone.push(guard)
+        }
+        return STATUS_OK
+    }
+
+    /// Takes the plugins that checked who may play and don't now, those not in `on` among them, with what those are
+    /// called that still do.
+    pub fn take_guards_gone(mut self, on: Set<String>) -> (List<String>, List<String>) {
+        var gone = List<(String, String)>()
+        for g in self.guards_gone {
+            if not self.login_guards.contains(g) { gone.push(g.copy()) }
+        }
+        self.guards_gone.clear()
+        for g in self.login_guards {
+            if not on.contains(g.0) { gone.push(g.copy()) }
+        }
+        self.login_guards.retain(|g| on.contains(g.0))
+        return (gone.map(|g| g.1.copy()), self.login_guards.map(|g| g.1.copy()))
     }
 
     // Plugin `id`'s events can't be found or fired: it's gone, or the version that defined them
@@ -1710,6 +1987,10 @@ impl ServiceHost {
             for (id, _) in self.plugins {
                 self.store.unload(id, owner)
             }
+            if not self.papers.is_empty() {
+                self.store.unload(SHARED, owner)
+                _ = self.papers_asked.remove("{owner.file(SHARED)} {owner.entry()}")
+            }
             self.attached.remove(owner)
         }
     }
@@ -1724,7 +2005,7 @@ impl ServiceHost {
 
     /// Whether anything is kept on an entity or a chunk.
     pub fn keeps_owners(self) -> bool {
-        return not self.attached.is_empty() or self.store.has_entities()
+        return not self.attached.is_empty() or self.store.has_entities() or not self.noted.is_empty()
     }
 
     /// Lets go of the entities and chunks that went since the last barrier, those `gone` has that
@@ -1733,6 +2014,10 @@ impl ServiceHost {
     /// changed dimension keeps everything, as it's here again with the same UUID. One that never
     /// came, as its world refused it, takes what was saved on it since along (CAL-2746).
     pub fn settle_owners(mut self, finder: dyn Finder, gone: Departures) {
+        if not self.noted.is_empty() {
+            // One put back with the UUID it had is the same entity.
+            for id in gone.destroyed { if not here(finder, Owner.Entity(id)) { self.noted.died("entity {id.to_string()}") } }
+        }
         if self.attached.is_empty() and (gone.destroyed.is_empty() or not self.store.has_entities()) { return }
         var leaving = Set<Owner>()
         for id in gone.destroyed {
@@ -1813,9 +2098,10 @@ impl ServiceHost {
         }
     }
 
-    /// Stops async I/O's thread, as the server stops.
+    /// Stops async I/O's thread and closes what databases are left, as the server stops.
     pub fn stop(mut self) {
         self.io.stop()
+        self.folders.close_all()
     }
 
     /// Makes `provider` the permission provider, as a plugin claims `permissions`, or none.
@@ -1849,6 +2135,13 @@ impl ServiceHost {
         return if self.permissions.decide(mut self.caches[key], player.raw, level, node, answer) { 1 } else { 0 }
     }
 
+    /// The player `player` names has another operator level, which counts from this moment: they're sent
+    /// their commands at once, and a plugin that's told of it asks whether they're an operator (CAL-2835).
+    pub fn level_changed(mut self, player: u64, level: i32) {
+        self.world.level_changed(player, level)
+        self.permissions.forget_answers(player)
+    }
+
     /// Makes `world` what the services ask about handles from now on, as the server hands over
     /// who's online at the start of each tick.
     pub fn set_world(mut self, world: own dyn World) {
@@ -1857,7 +2150,7 @@ impl ServiceHost {
 
     /// Starts the plugins' random streams again from the world's `seed`, once the server knows it.
     pub fn reseed(mut self, seed: i64) {
-        self.randoms = Randoms.new(seed)
+        self.randoms.reseed(seed)
     }
 
     /// Limits the features this host gives, as `has_feature` and `check_call` see them.
@@ -1868,11 +2161,15 @@ impl ServiceHost {
     /// `permission_check` with `granted_to` for who has a node no plugin registered, given what the
     /// permission provider said (CAL-2839). It isn't kept for the tick, as another caller's default
     /// can differ.
-    pub fn permission_vote_default(self, player: AbiHandle, node: String, granted_to: u32, answer: Answer) -> i32 {
+    pub fn permission_vote_default(self, player: AbiHandle, node: String, granted_to: u32, answer: Answer, newcomer: Uuid? = none, for_paper: bool = false) -> i32 {
+        // What plugins said of the player comes before the provider's answer (D2592).
+        if let has = self.permissions.settled(player.raw, node) { return if has { 1 } else { 0 } }
+        // One who's logging in isn't among the players yet, and is an operator already.
+        let level = if let id = newcomer { self.op_level_of(id, none) ?? 0 } else if let (_, theirs) = self.asked_about(player.raw, for_paper) { theirs } else { 0 }
         let has = match answer {
             Answer.Granted => true,
             Answer.Denied => false,
-            Answer.Default => default_allows(self.permissions.default_or(node, granted_to), self.permission_level(player.raw)),
+            Answer.Default => default_allows(self.permissions.default_or(node, granted_to), level),
         }
         return if has { 1 } else { 0 }
     }
@@ -1898,12 +2195,9 @@ impl ServiceHost {
     }
 
     /// The UUID of the player `player` names, for a permission provider to be asked about.
-    pub fn permission_subject(self, player: AbiHandle) -> Uuid ! i32 {
+    pub fn permission_subject(self, player: AbiHandle, for_paper: bool = false) -> Uuid ! i32 {
         if not player.is(HANDLE_PLAYER) { fail STATUS_BAD_HANDLE }
-        if let a = self.arriving {
-            if a.player == player.raw { return a.id }
-        }
-        let id = self.world.player_uuid(player.raw) else fail STATUS_STALE_HANDLE
+        let (id, _) = self.asked_about(player.raw, for_paper) else fail STATUS_STALE_HANDLE
         return id
     }
 
@@ -1914,9 +2208,40 @@ impl ServiceHost {
         return self.world.op_level(player)
     }
 
+    /// Has the services know that the plugin `id` is made for Paper, or that it isn't.
+    pub fn made_for_paper(mut self, id: own String, is_so: bool) {
+        if is_so { self.papers.insert(id) } else { self.papers.remove(id) }
+    }
+
+    // Who the player `handle` names is, with their operator level, for a question about rights or persistent data. Whoever is leaving is
+    // found only for a plugin made for Paper.
+    fn asked_about(self, handle: u64, for_paper: bool) -> (Uuid, i32)? {
+        if let a = self.arriving {
+            if a.player == handle { return some((a.id, a.level)) }
+        }
+        if let id = self.world.player_uuid(handle) { return some((id, self.world.op_level(handle))) }
+        return if for_paper { self.world.leaver(handle) } else { none }
+    }
+
+    // Whether the call `ctx` is of a plugin made for Paper.
+    fn asks_for_paper(self, ctx: CtxToken) -> bool {
+        return not self.papers.is_empty() and self.papers.contains(self.plugin_of(ctx))
+    }
+
+    // `owner_of` for persistent data, which a plugin made for Paper has of whoever is leaving too.
+    fn data_owner(self, ctx: CtxToken, owner: u32, key: u64) -> Owner ! i32 {
+        if owner == DATA_OWNER_PLAYER and self.world.player_uuid(key) == none and self.asks_for_paper(ctx) {
+            if let (id, _) = self.world.leaver(key) { return Owner.Player(id) }
+        }
+        return try self.owner_of(owner, key)
+    }
+
     /// The operator level of the player `id`, whose handle is `online` where they're on the server.
     pub fn op_level_of(self, id: Uuid, online: u64?) -> i32? {
-        if let raw = online { return some(self.world.op_level(raw)) }
+        if let raw = online {
+            // Whoever is leaving isn't among the players any more, and has the level the list of operators says.
+            if self.world.player_uuid(raw) != none { return some(self.world.op_level(raw)) }
+        }
         let facts = self.facts else return none
         for (op, level) in facts.value.ops {
             if op == id { return some(level) }
@@ -2219,7 +2544,7 @@ impl ServiceHost {
                 for (_, region, m) in out { self.post.send(region, m.copy()) }
             }
             if not call.commands.is_empty() {
-                self.console.extend(call.commands.copy())
+                self.given_lines.extend(call.commands.copy())
             }
             if not call.broadcasts.is_empty() {
                 self.broadcasts.extend(call.broadcasts.copy())
@@ -2237,6 +2562,11 @@ impl ServiceHost {
         }
         if not success {
             if let staged = call.staged { self.io.discard(staged) }
+            for handle in call.added { _ = self.commands.take(call.plugin, handle) }
+            while let (at, command) = call.removed.pop() { self.commands.put_back(at, command) }
+            while let (player, before) = call.given.pop() { _ = self.permissions.give(call.plugin, player, before) }
+            if let before = call.answered { _ = self.permissions.answers(call.plugin, before) }
+            while let (node, before) = call.defaults.pop() { self.permissions.put_back_default(call.plugin, node, before) }
         }
         if token.in_load() {
             if let p = mut self.plugins.find(call.plugin) {
@@ -2289,7 +2619,16 @@ impl ServiceHost {
 
     /// Does what the plugin of call `ctx` asks of its data folder (CAL-2839).
     pub fn data_folder(mut self, ctx: CtxToken, ask: FolderAsk) -> FolderAnswer {
-        return self.folders.run(self.plugin_of(ctx), ask)
+        if ask.is_of_world() {
+            if let facts = self.facts.copy() {
+                self.folders.world = facts.value.folder.copy()
+                self.folders.open_worlds = facts.value.worlds.map(|w| w.name.copy())
+                if let FolderAsk.WorldOpen(_) = ask { self.folders.writers = facts.value.writers.copy() }
+            }
+        }
+        let answer = self.folders.run(self.plugin_of(ctx), ask)
+        for (id, note) in self.folders.take_notes() { self.logs.push((id.copy(), 3, note.copy())) }
+        return answer
     }
 
     pub fn world_templates(mut self, ctx: CtxToken) -> FolderAnswer {
@@ -2333,9 +2672,10 @@ impl ServiceHost {
         return self.scheduler.due_for_play(self.task_tick(), awaiting_play)
     }
 
-    /// The tick's cut: the async completions since the last, through `tape`, the input log.
-    pub fn cut<T: IoTape>(mut self, tape: mut T, waiting: List<u64> = []) -> List<Completion> {
-        return self.io.cut(mut tape, waiting)
+    /// The tick's cut: the async completions since the last, through `tape`, the input log. With `only` it's
+    /// one between two ticks, for that plugin.
+    pub fn cut<T: IoTape>(mut self, tape: mut T, only: String? = none, waiting: List<u64> = []) -> List<Completion> {
+        return self.io.cut(mut tape, only: only, waiting: waiting)
     }
 
     /// Makes `c`'s result current for `async_result` while calling the plugin with `c`.
@@ -2439,7 +2779,349 @@ impl ServiceHost {
         return none
     }
 
+    // What plugins made for Paper note on things for each other: how often that has changed, eight bytes, the smallest first, and one that
+    // says whether there's anybody else to read it. With a number behind the name it's what has changed since there were so many, `Noted.since`. None where
+    // it's another record that's asked for.
+    fn read_marks(mut self, ctx: CtxToken, name: String, out: mut List<u8>) -> i32? {
+        if not name.starts_with(MARKS) or not self.asks_for_paper(ctx) { return none }
+        if name.len() == MARKS.len() {
+            var n = u64.wrap(self.noted.count())
+            for _ in 0..8 {
+                out.push(u8.wrap(n))
+                n >>= 8
+            }
+            out.push(if self.papers.len() > 1 { 1 } else { 0 })
+            return some(9)
+        }
+        let since = i64.parse(name[MARKS.len() + 1..]) ?? -1
+        let plugin = self.plugin_of(ctx)
+        if let err(_) = self.noted.since(plugin, since).write_any(mut out) { return some(STATUS_INTERNAL) }
+        return some(i32.wrap(u64(out.len())))
+    }
+
+    // What plugins made for Paper ask of the scoreboards players have: how many changes others made, eight bytes, the smallest first; with `/of/UUID` behind the
+    // name the `board` of that player, which isn't there for the world's own; and with `/SINCE/BOARD` what has changed on that one, `Boards.since`, and nothing for
+    // one that isn't here any more.
+    fn read_boards(self, ctx: CtxToken, name: String, out: mut List<u8>) -> i32? {
+        if not name.starts_with(BOARDS) or not self.asks_for_paper(ctx) { return none }
+        if name.len() == BOARDS.len() {
+            var n = u64.wrap(self.boards.by_others(self.plugin_of(ctx)))
+            for _ in 0..8 {
+                out.push(u8.wrap(n))
+                n >>= 8
+            }
+            return some(8)
+        }
+        let asked = name[BOARDS.len() + 1..]
+        var said: Tag? = none
+        if asked.starts_with("of/") {
+            let who = Uuid.parse(asked[3..].copy()) else return some(STATUS_BAD_ARGUMENT)
+            var m = JavaHashMap<String, Tag>()
+            if let key = self.boards.of(who) { m.insert(String("board"), Tag.Str(key)) }
+            said = some(Tag.Compound(m))
+        } else {
+            let at = asked.find("/") else return some(STATUS_BAD_ARGUMENT)
+            said = self.boards.since(asked[at + 1..].copy(), i64.parse(asked[..at]) ?? -1)
+        }
+        if let answer = said { if let err(_) = answer.write_any(mut out) { return some(STATUS_INTERNAL) } }
+        return some(i32.wrap(u64(out.len())))
+    }
+
+    // What a plugin does to one of them, at once for all: `changes` to the `board`, each as `scoreboard_change` has it, with `whole` for all there is on one that
+    // isn't here yet, and then `give`, the UUID of a player who has it from now on, or the world's own without a `board`.
+    fn write_boards(mut self, ctx: CtxToken, nbt: List<u8>) -> i32 {
+        var at = 0usize
+        var limits = Accounter.new(DEFAULT_QUOTA, 512)
+        let ok(Tag.Compound(m)) = read_any(nbt, mut at, mut limits) else return STATUS_BAD_LAYOUT
+        let plugin = self.plugin_of(ctx)
+        let key: String? = if let Tag.Str(s) = m.find("board") { some(s.copy()) } else { none }
+        if let Tag.List(changes) = m.find("changes") {
+            let board = key else return STATUS_BAD_ARGUMENT
+            if not self.boards.change(plugin, board, changes, m.contains("whole")) { return STATUS_NOT_FOUND }
+        }
+        if let given = m.find("give") {
+            let Tag.IntArray(ints) = given else return STATUS_BAD_ARGUMENT
+            if ints.len() != 4 { return STATUS_BAD_ARGUMENT }
+            if not self.boards.give(plugin, Uuid.from_ints(ints), key) { return STATUS_NOT_FOUND }
+        }
+        return STATUS_OK
+    }
+
+    // What plugins made for Paper gave a player alone, `/of/UUID` behind the name, or the border called so, `/border/NAME`, which is nothing for one nobody has.
+    fn read_own(self, ctx: CtxToken, name: String, out: mut List<u8>) -> i32? {
+        if not name.starts_with(OWN) or not self.asks_for_paper(ctx) { return none }
+        let asked = name[OWN.len()..]
+        var said: Tag? = none
+        if asked.starts_with("/of/") {
+            let who = Uuid.parse(asked[4..].copy()) else return some(STATUS_BAD_ARGUMENT)
+            said = some(self.players_own.read(who))
+        } else if asked.starts_with("/border/") { said = self.players_own.border(asked[8..].copy()) } else { return some(STATUS_BAD_ARGUMENT) }
+        if let answer = said { if let err(_) = answer.write_any(mut out) { return some(STATUS_INTERNAL) } }
+        return some(i32.wrap(u64(out.len())))
+    }
+
+    // Sets it, at once for all: `set` with what the player `who` has from now on, each an empty compound for none of it; `border` and its `state` for that border as
+    // it is from now on; and with `give` the player `who` has it, the world's where it's called `world`, or none of their own without a name.
+    fn write_own(mut self, ctx: CtxToken, nbt: List<u8>) -> i32 {
+        var at = 0usize
+        var limits = Accounter.new(DEFAULT_QUOTA, 512)
+        let ok(Tag.Compound(m)) = read_any(nbt, mut at, mut limits) else return STATUS_BAD_LAYOUT
+        if ctx.raw == 0 { return STATUS_WRONG_PHASE }
+        var who: Uuid? = none
+        if let Tag.IntArray(ints) = m.find("who") { if ints.len() == 4 { who = some(Uuid.from_ints(ints)) } }
+        let name: String? = if let Tag.Str(s) = m.find("border") { some(s.copy()) } else { none }
+        let state: Tag? = if let s = m.find("state") { some(s.copy()) } else { none }
+        if m.contains("give") {
+            let player = who else return STATUS_BAD_ARGUMENT
+            self.players_own.give_border(player, name, state)
+            return STATUS_OK
+        }
+        if let key = name {
+            let now = state else return STATUS_BAD_ARGUMENT
+            return if self.players_own.change_border(key, now) { STATUS_OK } else { STATUS_NOT_FOUND }
+        }
+        let id = who else return STATUS_BAD_ARGUMENT
+        let Tag.Compound(given) = m.find("set") else return STATUS_BAD_ARGUMENT
+        self.players_own.set(id, given)
+        return STATUS_OK
+    }
+
+    // What plugins made for Paper ask of keyed boss bars: all of them as a list, or `/one/KEY` for one by its
+    // canonical identifier (empty bytes if absent).
+    fn read_keyed_bars(self, ctx: CtxToken, name: String, out: mut List<u8>) -> i32? {
+        if not name.starts_with(BOSS_BARS) or not self.asks_for_paper(ctx) { return none }
+        var said: Tag? = none
+        if name.len() == BOSS_BARS.len() {
+            said = some(self.keyed_bars.list())
+        } else {
+            let asked = name[BOSS_BARS.len()..]
+            if not asked.starts_with("/one/") { return some(STATUS_BAD_ARGUMENT) }
+            said = self.keyed_bars.get(asked[5..].copy())
+        }
+        if let answer = said { if let err(_) = answer.write_any(mut out) { return some(STATUS_INTERNAL) } }
+        return some(i32.wrap(u64(out.len())))
+    }
+
+    // Creates, changes, or removes a shared keyed boss bar: `op` is `"create"`, `"change"`, or `"remove"`.
+    fn write_keyed_bars(mut self, _ctx: CtxToken, nbt: List<u8>) -> i32 {
+        var at = 0usize
+        var limits = Accounter.new(DEFAULT_QUOTA, 512)
+        let ok(Tag.Compound(m)) = read_any(nbt, mut at, mut limits) else return STATUS_BAD_LAYOUT
+        let Tag.Str(op) = m.find("op") else return STATUS_BAD_ARGUMENT
+        let Tag.Str(key) = m.find("key") else return STATUS_BAD_ARGUMENT
+        return match op {
+            "create" => if self.keyed_bars.create(key, m) { STATUS_OK } else { STATUS_BAD_ARGUMENT },
+            "change" => {
+                let serial = m.find("serial")?.number_long() ?? 0
+                if serial <= 0 { return STATUS_BAD_ARGUMENT }
+                match self.keyed_bars.change(key, serial, m) {
+                    none => STATUS_BAD_ARGUMENT,
+                    some(false) => STATUS_NOT_FOUND,
+                    some(true) => STATUS_OK,
+                }
+            },
+            "remove" => match self.keyed_bars.remove(key) {
+                none => STATUS_BAD_ARGUMENT,
+                some(false) => STATUS_NOT_FOUND,
+                some(true) => STATUS_OK,
+            },
+            _ => STATUS_BAD_ARGUMENT,
+        }
+    }
+
+    // A mark that a plugin sets or takes away: `owner`, the plugin's name, and its `version`, `thing` and `key`, and `value`, which isn't there where it's
+    // taken away. `bundle` is the file that plugin is in where it's another one, as any plugin may take away what another noted. It counts at once, as
+    // on Paper, whatever comes of the call. With `on` the plugin itself goes on or off.
+    fn write_mark(mut self, ctx: CtxToken, nbt: List<u8>) -> i32 {
+        var at = 0usize
+        var limits = Accounter.new(DEFAULT_QUOTA, 512)
+        let ok(Tag.Compound(m)) = read_any(nbt, mut at, mut limits) else return STATUS_BAD_LAYOUT
+        let Tag.Str(owner) = m.find("owner") else return STATUS_BAD_ARGUMENT
+        if let Tag.Byte(on) = m.find("on") {
+            self.noted.turned(self.plugin_of(ctx), owner, on != 0)
+            return STATUS_OK
+        }
+        let Tag.Str(thing) = m.find("thing") else return STATUS_BAD_ARGUMENT
+        let Tag.Str(key) = m.find("key") else return STATUS_BAD_ARGUMENT
+        let plugin = self.plugin_of(ctx)
+        let bundle = if let Tag.Str(other) = m.find("bundle") { other.copy() } else { plugin.copy() }
+        if not m.contains("value") {
+            self.noted.remove(thing, key, bundle, owner)
+            return STATUS_OK
+        }
+        let version = if let Tag.Str(v) = m.find("version") { v.copy() } else { String() }
+        let mark = Mark { bundle: bundle, owner: owner.copy(), version: version, by: plugin, value: m["value"].copy() }
+        return if self.noted.set(thing, key, mark) { STATUS_OK } else { STATUS_BUDGET_EXCEEDED }
+    }
+
+    // The name of the record that all plugins made for Paper share, where one of them asks for it, or none. How often they've changed is `bukkit:changes`.
+    fn shared_name(self, ctx: CtxToken, lifetime: u32, name: String) -> String? {
+        if lifetime != LIFETIME_SAVED or not name.starts_with(ASKED_SHARED) or not self.asks_for_paper(ctx) { return none }
+        let rest = name[ASKED_SHARED.len()..]
+        return if rest.is_empty() or rest.starts_with("/") { some("{SHARED_VALUES}{rest}") } else { none }
+    }
+
+    // Whether what Paper saved with `o` is in its shared record already, or there's nothing of it, or nobody has to ask for it.
+    fn has_papers(mut self, o: Owner, name: String) -> bool {
+        if let names = self.papers_asked.find("{o.file(SHARED)} {o.entry()}") { if names.contains(name) { return true } }
+        if not self.store.took_papers(o, name) { return false }
+        self.note_papers(o, name)
+        return true
+    }
+
+    fn note_papers(mut self, o: Owner, name: String) {
+        let key = "{o.file(SHARED)} {o.entry()}"
+        if not self.papers_asked.contains(key) { self.papers_asked.insert(key.copy(), Set<String>()) }
+        self.papers_asked[key].insert(name.copy())
+    }
+
+    // Has the shared records of `o` here, with what the plugins had of their own before they shared them (D3142). False where their file doesn't read.
+    fn reach_shared(mut self, o: Owner) -> bool {
+        self.attach(o)
+        if self.store.knows_file(o.file(SHARED)) { return true }
+        if not self.reach_file(SHARED, o) { return false }
+        var old = List<String>()
+        for id in self.papers { if self.plugins.contains(id) { old.push(id.copy()) } }
+        old.sort()
+        if let Owner.Entity(id) = o { old.retain(|p| self.store.has_of(p, id)) }
+        self.take_in(o, old)
+        // A world's are in a file of Paper's. The library hands over those of everything else.
+        if let Owner.World(name) = o { self.take_worlds(o, name) }
+        return true
+    }
+
+    /// Puts what each of the plugins `old` kept of its own on `o` into what they share, which has to be here.
+    pub fn take_in(mut self, o: Owner, old: List<String>) {
+        for p in old { _ = self.reach_file(p, o) }
+        let times = self.times_of(o, old)
+        for (key, whose) in self.store.take_in(self.files, o, old, |file: String| times.get(file) ?? 0i64) {
+            self.logs.push((whose.copy(), 3, "Two plugins kept {key} on the same thing. It has what {whose} kept there, and the other's is still in its own file."))
+        }
+    }
+
+    // When the files of those `plugins` that kept something on `o` were last written, which says whose a key is that two had. A replay goes by what it was while
+    // recording.
+    fn times_of(mut self, o: Owner, plugins: List<String>) -> Map<String, i64> {
+        var out = Map<String, i64>()
+        let some_had = plugins.filter(|p| self.store.has_old(o, p))
+        if some_had.len() < 2 { return out }
+        for p in some_had {
+            let file = o.file(p)
+            let key = "written {file}"
+            var said = List<u8>()
+            if let had = self.replayed(key) { said = had } else {
+                var n = u64.wrap(written_at(self.files.root, file))
+                for _ in 0..8 {
+                    said.push(u8.wrap(n))
+                    n >>= 8
+                }
+                if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: key, data: said.copy() }) }
+            }
+            var time = 0u64
+            for (i, b) in said.enumerate() { if i < 8 { time |= u64(b) << (8 * u32.wrap(i)) } }
+            out.insert(file, i64.wrap(time))
+        }
+        return out
+    }
+
+    fn take_worlds(mut self, o: Owner, name: String) {
+        if self.has_papers(o, SHARED_VALUES) { return }
+        let key = "worlds/{name}/persistent_data_container.dat"
+        var said = List<u8>()
+        if let had = self.replayed(key) { said = had } else {
+            if let facts = self.facts.copy() {
+                for w in facts.value.worlds {
+                    if w.name != name { continue }
+                    match values_beside(w.paper) {
+                        ok(bytes) => said = bytes,
+                        err(why) => self.logs.push((String(SHARED), 3, why)),
+                    }
+                }
+            }
+            if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: key, data: said.copy() }) }
+        }
+        var at = 0usize
+        if let ok(KeptTag.Compound(values)) = decode_any(said, mut at) { self.store.take_papers(o, SHARED_VALUES, values) }
+        self.note_papers(o, SHARED_VALUES)
+    }
+
+    // What a shared record has as this call sees it: what's kept, and over it what its region and the calls it's among have changed since.
+    fn shared_values(self, ctx: CtxToken, o: Owner, name: String) -> LinkedMap<String, KeptTag> {
+        var values = self.store.shared(o, name)
+        if let r = self.region_of(ctx) { self.pending.lay_over(r, o, name, mut values) }
+        for at in self.calls_about(ctx) {
+            if let writes = self.calls[at]!.writes { writes.lay_over(o, name, mut values) }
+        }
+        return values
+    }
+
+    // The calls whose changes this one sees, from the outermost in: that one, those within it that have returned, those still running, and itself.
+    fn calls_about(self, ctx: CtxToken) -> List<usize> {
+        let mine = usize(ctx.slot())
+        let root = self.root_of(ctx)
+        var out = List<usize>()
+        if usize(root) != mine { out.push(usize(root)) }
+        if let kept = self.nested.find(root) {
+            for t in kept { out.push(usize(t.slot())) }
+        }
+        if usize(root) != mine {
+            for at in 0..self.calls.len() {
+                let c = self.calls[at] else continue
+                if c.root == some(root) and at != mine and not out.contains(at) { out.push(at) }
+            }
+        }
+        out.push(mine)
+        return out.filter(|at| at < self.calls.len() and self.calls[at] != none)
+    }
+
+    fn change_shared(mut self, ctx: CtxToken, o: Owner, name: String, patch: own Patch) -> i32 {
+        if not self.record_available(ctx, String(SHARED), o, LIFETIME_SAVED) { return STATUS_WRONG_PHASE }
+        if not self.reach_shared(o) { return STATUS_IO_ERROR }
+        if let Owner.Entity(id) = o {
+            if not self.store.has_records(SHARED, o) { self.born.push((String(SHARED), id)) }
+        }
+        if let c = mut self.calls[usize(ctx.slot())] {
+            var writes = c.writes.take() ?? Pending.new()
+            writes.patch(o, name, patch)
+            c.writes = some(writes)
+            c.dirty = true
+        }
+        return STATUS_OK
+    }
+
+    // How often the shared records have changed as this call sees it. A plugin that holds what a thing had reads it anew once that's another number.
+    fn shared_changes(self, ctx: CtxToken) -> i64 {
+        var count = self.store.patched
+        if let r = self.region_of(ctx) { count += self.pending.patched_in(r) }
+        for at in self.calls_about(ctx) {
+            if let writes = self.calls[at]!.writes { count += writes.patched }
+        }
+        return count
+    }
+
     fn read_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, player: u64?, out: mut List<u8>) -> i32 {
+        if let status = self.read_marks(ctx, name, mut out) { return status }
+        if let status = self.read_boards(ctx, name, mut out) { return status }
+        if let status = self.read_own(ctx, name, mut out) { return status }
+        if let status = self.read_keyed_bars(ctx, name, mut out) { return status }
+        if name == SHARED_CHANGES and self.asks_for_paper(ctx) {
+            var n = u64.wrap(self.shared_changes(ctx))
+            for _ in 0..8 {
+                out.push(u8.wrap(n))
+                n >>= 8
+            }
+            return 8
+        }
+        if let kept_as = self.shared_name(ctx, lifetime, name) {
+            if not self.record_available(ctx, String(SHARED), o, lifetime) { return STATUS_WRONG_PHASE }
+            // A file that doesn't read is logged once, and reads as empty.
+            if not self.reach_shared(o) { return 0 }
+            var values = self.shared_values(ctx, o, kept_as)
+            // The plugin's library looks up what Paper saved with the thing and hands it over, once. Nothing a plugin sets is called so.
+            if not self.has_papers(o, kept_as) { values.insert(String(PAPERS), KeptTag.Byte(0)) }
+            if not values.is_empty() { out = values_bytes(values) }
+            return i32.wrap(u64(out.len()))
+        }
         let plugin = self.plugin_of(ctx)
         let ci = usize(ctx.slot())
         if not self.record_available(ctx, plugin, o, lifetime) { return STATUS_WRONG_PHASE }
@@ -2468,6 +3150,21 @@ impl ServiceHost {
     }
 
     fn write_record(mut self, ctx: CtxToken, o: Owner, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
+        if name == MARKS and self.asks_for_paper(ctx) { return self.write_mark(ctx, nbt) }
+        if name == BOARDS and self.asks_for_paper(ctx) { return self.write_boards(ctx, nbt) }
+        if name == OWN and self.asks_for_paper(ctx) { return self.write_own(ctx, nbt) }
+        if name == BOSS_BARS and self.asks_for_paper(ctx) { return self.write_keyed_bars(ctx, nbt) }
+        if let kept_as = self.shared_name(ctx, lifetime, name) {
+            if nbt.len() > MAX_RECORD { return STATUS_BAD_ARGUMENT }
+            if let papers = papers_in(nbt) {
+                if not self.reach_shared(o) { return STATUS_IO_ERROR }
+                self.store.take_papers(o, kept_as, papers)
+                self.note_papers(o, kept_as)
+                return STATUS_OK
+            }
+            let patch = Patch.read(nbt) else return STATUS_BAD_LAYOUT
+            return self.change_shared(ctx, o, kept_as, patch)
+        }
         let plugin = self.plugin_of(ctx)
         if not self.record_available(ctx, plugin, o, lifetime) { return STATUS_WRONG_PHASE }
         if lifetime == LIFETIME_SAVED and not self.reach_saved(plugin, o) { return STATUS_IO_ERROR }
@@ -2548,6 +3245,57 @@ impl ServiceHost {
         return self.store.load(self.files, plugin, owner) == none
     }
 
+    /// Gives the world `name` the UUID `id`, which its file doesn't have yet (CAL-2835).
+    pub fn give_world_uuid(mut self, name: String, id: Uuid) {
+        self.paper_uuids.insert(name.copy(), bytes_of(id))
+    }
+
+    /// Reads the world `name`'s UUID again the next time it's asked for.
+    pub fn forget_world_uuid(mut self, name: String) {
+        _ = self.world_uuids.remove(name.copy())
+        _ = self.paper_uuids.remove(name.copy())
+        _ = self.bad_uid_files.remove(name)
+    }
+
+    // What a recording says of the world file `key`, none where it's the disk to ask.
+    fn replayed(mut self, key: String) -> List<u8>? {
+        if self.player_files.replay == none { return if self.files.replay { some(List<u8>()) } else { none } }
+        let next = self.player_files.next
+        if next < self.player_files.replay!.len() and self.player_files.replay![next].key == key {
+            self.player_files.next += 1
+            return some(self.player_files.replay![next].data.copy())
+        }
+        if self.player_files.mismatch == none { self.player_files.mismatch = some("the replay read {key} out of order") }
+        return some(List<u8>())
+    }
+
+    /// The UUID of the world `handle` for a plugin that follows Paper: the one Paper gave it, which such a
+    /// plugin filed its data by there, or else its own as every other plugin gets it.
+    pub fn paper_world_uuid(mut self, handle: u64) -> Uuid? {
+        let facts = self.facts.copy() else return none
+        let at = facts.value.worlds.position(|w| w.handle == handle) else return none
+        let name = facts.value.worlds[at].name.copy()
+        if not self.paper_uuids.contains(name) {
+            let key = "worlds/{name}/metadata.dat"
+            var left = List<u8>()
+            if let said = self.replayed(key) {
+                left = said
+            } else {
+                let file = facts.value.worlds[at].paper.copy()
+                match uuid_in(file) {
+                    ok(found) => if let id = found { left = bytes_of(id) },
+                    err(_) => self.unread_uuids.push((name.copy(), file)),
+                }
+                if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: key, data: left.copy() }) }
+            }
+            self.paper_uuids.insert(name.copy(), left)
+        }
+        if let given = uuid_of(self.paper_uuids[name]) { return some(given) }
+        let own_one = self.own_world_uuid(handle)
+        if let file = self.bad_uid_files.remove(name.copy()) { self.unread_uuids.push((name, file)) }
+        return own_one
+    }
+
     /// The own UUID of the world `handle`: the one Bukkit left in `uid.dat`, or the one made for it.
     /// None for a world that isn't there. What the file says is recorded the first time a plugin asks,
     /// so a replay answers the same (CAL-2839).
@@ -2558,30 +3306,20 @@ impl ServiceHost {
         if let known = self.world_uuids.get(name) { return some(known) }
         let key = "worlds/{name}/uid.dat"
         var left = List<u8>()
-        if self.player_files.replay != none {
-            let next = self.player_files.next
-            if next < self.player_files.replay!.len() and self.player_files.replay![next].key == key {
-                left = self.player_files.replay![next].data.copy()
-                self.player_files.next += 1
-            } else if self.player_files.mismatch == none {
-                self.player_files.mismatch = some("the replay read {key} out of order")
-            }
-        } else if not self.files.replay {
+        if let said = self.replayed(key) {
+            left = said
+        } else {
             let file = facts.value.worlds[at].file.copy()
             // One with another size isn't Bukkit's.
-            if not file.is_empty() {
-                if let ok(bytes) = read_part(file, 0, 17) {
+            if is_file(file.copy()) {
+                if let ok(bytes) = read_part(file.copy(), 0, 17) {
                     if bytes.len() == 16 { left = bytes }
                 }
+                if left.is_empty() { self.bad_uid_files.insert(name.copy(), file) }
             }
             if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: key, data: left.copy() }) }
         }
-        var id = facts.value.worlds[at].made
-        if left.len() == 16 {
-            var b: [u8; 16] = [0; 16]
-            for i in 0usize..16 { b[i] = left[i] }
-            id = Uuid.from_bytes(b)
-        }
+        let id = uuid_of(left) ?? facts.value.worlds[at].made
         self.world_uuids.insert(name, id)
         return some(id)
     }
@@ -2611,6 +3349,137 @@ impl ServiceHost {
         }
         if there { self.visited.insert(id) }
         return some(there)
+    }
+
+    /// The last command this call asked to run as a player runs with the player an operator, whom the call
+    /// had just made one.
+    pub fn run_as_asked(mut self, ctx: CtxToken, from: JavaHashMap<String, Tag>, line: String) -> i32 {
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.commands.push(GivenLine.Other(AskedLine { from: from.copy(), line: line.copy() }))
+            c.dirty = true
+        }
+        return STATUS_OK
+    }
+
+    /// Whether a command that the calls under way or those before them gave still waits. One given after it does
+    /// too then (D2905).
+    pub fn lines_wait(self) -> bool {
+        if not self.given_lines.is_empty() { return true }
+        for held in self.calls {
+            if let c = held { if not c.commands.is_empty() { return true } }
+        }
+        return false
+    }
+
+    /// The plugin to ask about `node` before the check in the call `ctx` goes on, or none (D2927).
+    pub fn permission_answerer(self, ctx: CtxToken, player: AbiHandle, node: String) -> String? {
+        if self.world.player_uuid(player.raw) == none {
+            // About somebody who's leaving only a plugin made for Paper is asked, and by one alone.
+            if not self.asks_for_paper(ctx) or self.world.leaver(player.raw) == none { return none }
+            let who = self.permissions.to_ask(self.plugin_of(ctx), player.raw, node) else return none
+            return if self.papers.contains(who) { some(who) } else { none }
+        }
+        return self.permissions.to_ask(self.plugin_of(ctx), player.raw, node)
+    }
+
+    /// Keeps what `plugin` answered about it.
+    pub fn permission_answered(mut self, plugin: String, player: AbiHandle, node: String, answer: Answer) {
+        self.permissions.keep_answer(plugin, player.raw, node, answer)
+    }
+
+    /// `permission_answers`. The log says it where another plugin was asked until now.
+    pub fn answer_permissions(mut self, ctx: CtxToken, on: bool) {
+        let plugin = self.plugin_of(ctx)
+        let other = self.permissions.answerer()
+        let before = self.permissions.answers(plugin, on)
+        if let c = mut self.calls[usize(ctx.slot())] {
+            if c.answered == none { c.answered = some(before) }
+            c.dirty = true
+        }
+        if let had = other {
+            if on and had != plugin { self.logs.push((plugin.copy(), 3, "It answers for players' permissions now, in place of {had}")) }
+        }
+    }
+
+    /// `permission_nodes`: the nodes plugins registered and those their commands need, each with its
+    /// default, and a version to know them by, only the version where it's `seen`.
+    pub fn registered_nodes(self, seen: u64) -> (u64, List<(String, u32)>?) {
+        // Both only go up, so no two states have one version. It's never 0, which stands for none.
+        let version = self.commands.version() + self.permissions.node_version() + 1
+        if version == seen { return (version, none) }
+        var all = SortedMap<String, u32>()
+        for (node, _, granted_to) in self.permissions.registered() { all.insert(node.copy(), granted_to) }
+        for node in self.commands.needs() {
+            if not all.contains(node.copy()) { all.insert(node.copy(), self.permissions.default_of(node)) }
+        }
+        var out = List<(String, u32)>()
+        for (node, granted_to) in all { out.push((node.copy(), granted_to)) }
+        return (version, some(out))
+    }
+
+    /// What the plugin that makes the call says of a player's permissions, as `TypedLine.given` has it.
+    pub fn given_now(self, ctx: CtxToken, player: AbiHandle) -> Map<String, bool> {
+        return self.permissions.given_by(self.plugin_of(ctx), player.raw)
+    }
+
+    pub fn last_typed_as_operator(mut self, ctx: CtxToken) {
+        if let c = mut self.calls[usize(ctx.slot())] {
+            if let GivenLine.Player(typed) = c.commands.pop() {
+                var by_operator = typed
+                by_operator.as_operator = true
+                c.commands.push(GivenLine.Player(by_operator))
+            }
+        }
+    }
+
+    pub fn last_typed_in_chat(mut self, ctx: CtxToken) {
+        if let c = mut self.calls[usize(ctx.slot())] {
+            if let GivenLine.Player(typed) = c.commands.pop() {
+                var in_chat = typed
+                in_chat.in_chat = true
+                c.commands.push(GivenLine.Player(in_chat))
+            }
+        }
+    }
+
+    /// Everybody with saved data here, in the order of their UUIDs as text, and when it was last saved in
+    /// milliseconds since 1970, none where a replay can't tell (CAL-2835). What the disk says is recorded,
+    /// so a replay answers the same.
+    pub fn saved_players(mut self) -> List<(Uuid, i64)>? {
+        let key = "players/known"
+        var said = List<u8>()
+        if self.player_files.replay != none {
+            let next = self.player_files.next
+            if next >= self.player_files.replay!.len() or self.player_files.replay![next].key != key {
+                if self.player_files.mismatch == none { self.player_files.mismatch = some("the replay read {key} out of order") }
+                return none
+            }
+            said = self.player_files.replay![next].data.copy()
+            self.player_files.next += 1
+        } else if self.files.replay {
+            return none
+        } else {
+            var lines = List<String>()
+            if let folder = self.players_folder {
+                if let ok(names) = list(folder.copy()) {
+                    for name in names {
+                        if not name.ends_with(".dat") { continue }
+                        let id = name.trim_suffix(".dat")
+                        if Uuid.parse(id) == none { continue }
+                        if let ok(about) = metadata(join(folder.copy(), name)) { lines.push("{id} {about.modified.unix_ms}") }
+                    }
+                }
+            }
+            lines.sort()
+            said = lines.join("\n").to_bytes()
+            if self.player_files.recording { self.player_files.kept.push(PlayerFileInput { key: String(key), data: said.copy() }) }
+        }
+        var out = List<(Uuid, i64)>()
+        for line in (String.from_utf8(said) ?? String()).split("\n") {
+            let (id, at) = line.split_once(" ") else continue
+            if let who = Uuid.parse(id) { out.push((who, i64.parse(at) ?? 0)) }
+        }
+        return some(out)
     }
 
     fn session(self, player: u64?) -> (u64, Uuid)? {
@@ -2984,10 +3853,63 @@ impl HostV1 for ServiceHost {
         return self.stage_reply(ctx, checked, failure)
     }
 
+    fn command_add(mut self, ctx: CtxToken, spec: List<u8>, out: mut AbiHandle) -> i32 {
+        return self.add_command(ctx, spec, mut out, VanillaParsers {})
+    }
+
+    fn command_remove(mut self, ctx: CtxToken, command: AbiHandle) -> i32 {
+        if not command.is(HANDLE_COMMAND) { return STATUS_BAD_HANDLE }
+        let taken = self.commands.take(self.plugin_of(ctx), command.raw) else return STATUS_STALE_HANDLE
+        if let c = mut self.calls[usize(ctx.slot())] {
+            // One it registered itself in this call is only gone.
+            if let at = c.added.position(|h| h == command.raw) { _ = c.added.remove(at) } else { c.removed.push(taken) }
+            c.dirty = true
+        }
+        return STATUS_OK
+    }
+
+    fn player_run_command(mut self, ctx: CtxToken, player: AbiHandle, line: String) -> i32 {
+        if not player.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        if not valid_console_line(line) { return STATUS_BAD_ARGUMENT }
+        if self.world.player_uuid(player.raw) == none { return STATUS_STALE_HANDLE }
+        let plugin = self.plugin_of(ctx)
+        let given = self.permissions.given_by(plugin, player.raw)
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.commands.push(GivenLine.Player(TypedLine { player: player.raw, line: line.copy(), plugin: plugin, given: given }))
+            c.dirty = true
+        }
+        return STATUS_OK
+    }
+
     fn command_run_console(mut self, ctx: CtxToken, line: String) -> i32 {
         if not valid_console_line(line) { return STATUS_BAD_ARGUMENT }
         if let c = mut self.calls[usize(ctx.slot())] {
-            c.commands.push(line.copy())
+            c.commands.push(GivenLine.Console(line.copy()))
+            c.dirty = true
+        }
+        return STATUS_OK
+    }
+
+    fn player_set_permissions(mut self, ctx: CtxToken, player: AbiHandle, nodes: List<u8>) -> i32 {
+        if not player.is(HANDLE_PLAYER) { return STATUS_BAD_HANDLE }
+        if self.world.player_uuid(player.raw) == none { return STATUS_STALE_HANDLE }
+        let ok(tag) = component_tag(nodes) else return STATUS_BAD_LAYOUT
+        let Tag.Compound(all) = tag else return STATUS_BAD_LAYOUT
+        if all.len() > MAX_GIVEN { return STATUS_BAD_ARGUMENT }
+        var said = Map<String, bool>()
+        for (node, has) in all {
+            let Tag.Byte(b) = has else return STATUS_BAD_LAYOUT
+            if not valid_node(node) { return STATUS_BAD_ARGUMENT }
+            said.insert(node.copy(), b != 0)
+        }
+        for p in self.permissions.given_players() {
+            // Whoever is leaving has theirs until plugins are told of it.
+            if self.world.player_uuid(p) == none and self.world.leaver(p) == none { self.permissions.forget_player(p) }
+        }
+        let plugin = self.plugin_of(ctx)
+        let before = self.give_permissions(plugin, player.raw, said)
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.given.push((player.raw, before))
             c.dirty = true
         }
         return STATUS_OK
@@ -2995,6 +3917,18 @@ impl HostV1 for ServiceHost {
 
     fn permission_register(mut self, ctx: CtxToken, node: String, granted_to: u32) -> i32 {
         return self.permissions.register(self.plugin_of(ctx), node, granted_to)
+    }
+
+    fn permission_set_default(mut self, ctx: CtxToken, node: String, granted_to: u32) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        let before = self.permissions.own_default(plugin, node)
+        let status = self.permissions.set_default(plugin, node, granted_to)
+        if status != STATUS_OK or before == some(granted_to) { return status }
+        if let c = mut self.calls[usize(ctx.slot())] {
+            c.defaults.push((node.copy(), before))
+            c.dirty = true
+        }
+        return status
     }
 
     fn permission_register_namespace(mut self, ctx: CtxToken, prefix: String, granted_to: u32) -> i32 {
@@ -3006,8 +3940,11 @@ impl HostV1 for ServiceHost {
     }
 
     fn permission_check(mut self, ctx: CtxToken, player: AbiHandle, node: String) -> i32 {
-        let id = match self.permission_subject(player) { ok(id) => id, err(status) => return status }
-        let level = self.permission_level(player.raw)
+        if not player.is(HANDLE_PLAYER) {
+            return STATUS_BAD_HANDLE
+        }
+        let is_here = self.is_arriving(player.raw) or self.world.player_uuid(player.raw) != none
+        let (id, level) = self.asked_about(player.raw, not is_here and self.asks_for_paper(ctx)) else return STATUS_STALE_HANDLE
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
         if not self.caches.contains(key) {
             self.caches.insert(key, RegionCache.new())
@@ -3018,7 +3955,7 @@ impl HostV1 for ServiceHost {
     }
 
     fn data_read(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, out: mut List<u8>) -> i32 {
-        let o = match self.owner_of(owner, key) {
+        let o = match self.data_owner(ctx, owner, key) {
             ok(v) => v,
             err(s) => return s,
         }
@@ -3028,7 +3965,7 @@ impl HostV1 for ServiceHost {
     }
 
     fn data_write(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
-        let o = match self.owner_of(owner, key) {
+        let o = match self.data_owner(ctx, owner, key) {
             ok(v) => v,
             err(s) => return s,
         }
@@ -3050,7 +3987,7 @@ impl HostV1 for ServiceHost {
     }
 
     fn data_remove(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String) -> i32 {
-        let o = match self.owner_of(owner, key) {
+        let o = match self.data_owner(ctx, owner, key) {
             ok(v) => v,
             err(s) => return s,
         }
@@ -3421,6 +4358,25 @@ impl HostV1 for ServiceHost {
         return status
     }
 
+    fn async_hash(mut self, ctx: CtxToken, request: List<u8>, callback: u32, out: mut AbiHandle) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        var q = self.queue_for(ctx)
+        let (status, h) = self.io.hash(mut q, plugin, request, callback)
+        self.put_queue(ctx, q)
+        out = AbiHandle { raw: h }
+        return status
+    }
+
+    fn async_tcp_listen(mut self, ctx: CtxToken, address: String, callback: u32, out: mut AbiHandle) -> i32 {
+        if not self.live_services { return STATUS_DENIED }
+        let plugin = self.plugin_of(ctx)
+        var q = self.queue_for(ctx)
+        let (status, h) = self.io.listen_tcp(mut q, plugin, address, callback)
+        self.put_queue(ctx, q)
+        out = AbiHandle { raw: h }
+        return status
+    }
+
     fn async_udp_listen(mut self, ctx: CtxToken, address: String, callback: u32, out: mut AbiHandle) -> i32 {
         if not self.live_services { return STATUS_DENIED }
         let plugin = self.plugin_of(ctx)
@@ -3449,11 +4405,103 @@ impl HostV1 for ServiceHost {
         return status
     }
 
+    fn async_start_tls(mut self, ctx: CtxToken, op: AbiHandle, server: String, own_check: bool) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        let seen = self.see_op(ctx, plugin, op.raw)
+        var q = self.queue_for(ctx)
+        let status = self.io.start_tls(mut q, plugin, op.raw, server, own_check, seen)
+        self.put_queue(ctx, q)
+        return status
+    }
+
     fn async_result(mut self, ctx: CtxToken, op: AbiHandle, out: mut List<u8>) -> i32 {
         let plugin = self.plugin_of(ctx)
         let seen = self.see_op(ctx, plugin, op.raw)
         if seen.status != STATUS_OK { return seen.status }
         return self.io.result(plugin, op.raw, mut out)
+    }
+
+    // Holds the server up until something comes of one of the plugin's operations (CAL-2839). What it
+    // came to is recorded among the data folder's calls, and a replay waits for nothing.
+    fn async_wait(mut self, ctx: CtxToken, timeout_ms: u32, out: mut AsyncWait) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        let key = "{plugin} wait {timeout_ms}"
+        // What a call asks for is started once it has returned, as nothing comes of one that fails. A call
+        // that waits needs it started now, whatever becomes of the call.
+        var asked: IoQueue? = none
+        if let c = mut self.calls[usize(ctx.slot())] { asked = c.staged.take() }
+        if let q = mut asked { self.io.adopt_waiting(mut q) }
+        if let c = mut self.calls[usize(ctx.slot())] { c.staged = asked }
+        if self.folders.tape.replay != none or self.files.replay {
+            let kept = self.folders.recorded(key) else return STATUS_IO_ERROR
+            var r = Reader.new(kept)
+            let ok(took) = r.i32() else return STATUS_IO_ERROR
+            let ok(ended) = r.i32() else return STATUS_IO_ERROR
+            out = AsyncWait { waited_ms: u32.wrap(took), end: u32.wrap(ended) }
+            if out.end != ASYNC_WAIT_END_RESULT { return STATUS_OK }
+            let ok(op) = r.i64() else return STATUS_IO_ERROR
+            let ok(last) = r.bool() else return STATUS_IO_ERROR
+            out.op = u64.wrap(op)
+            self.io.take_awaited(plugin, out.op, r.rest(), last)
+            return STATUS_OK
+        }
+        var w = Writer.new()
+        if not self.io.can_await(plugin) {
+            // What's held until a new version or process has taken over isn't asked yet.
+            out = AsyncWait { end: if self.io.is_holding() { ASYNC_WAIT_END_LIMIT } else { ASYNC_WAIT_END_NOTHING } }
+            w.i32(0)
+            w.i32(i32.wrap(out.end))
+            self.folders.record(key, w.into_bytes())
+            return STATUS_OK
+        }
+        let hold = if let p = self.plugins.find(plugin) { p.hold_ns } else { 0u64 }
+        let most = self.folders.outside_left_ns(plugin, hold)
+        let wanted = u64(timeout_ms) * 1000000
+        let began = unsafe { Instant.now() }
+        let came = self.io.await_one(plugin, wanted.min(most))
+        let took = unsafe { Instant.now() }.nanos_since(began)
+        self.folders.waited_outside(plugin, took)
+        // Rounded up, so that a plugin that waits for a time to come finds that it has.
+        out = AsyncWait { waited_ms: u32.wrap((took + 999999) / 1000000) }
+        w.i32(i32.wrap(out.waited_ms))
+        if let (op, result, last) = came {
+            w.i32(i32.wrap(ASYNC_WAIT_END_RESULT))
+            w.i64(i64.wrap(op))
+            w.bool(last)
+            w.raw(result)
+            out.op = op
+            self.io.take_awaited(plugin, op, result, last)
+        } else {
+            out.end = if not self.io.can_await(plugin) { ASYNC_WAIT_END_NOTHING } else if most < wanted { ASYNC_WAIT_END_LIMIT } else { ASYNC_WAIT_END_TIME_UP }
+            w.i32(i32.wrap(out.end))
+        }
+        self.folders.record(key, w.into_bytes())
+        return STATUS_OK
+    }
+
+    fn between_ask(mut self, ctx: CtxToken) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        let is_called = if let p = self.plugins.find(plugin) { p.between } else { false }
+        if not is_called { return STATUS_UNSUPPORTED }
+        if not self.between_asks.contains(plugin) { self.between_asks.push(plugin) }
+        return STATUS_OK
+    }
+
+    // How long is left goes by the clock, so it's recorded among the data folder's calls.
+    fn between_left(mut self, ctx: CtxToken) -> i32 {
+        let plugin = self.plugin_of(ctx)
+        let key = "{plugin} between"
+        if self.folders.tape.replay != none or self.files.replay {
+            let kept = self.folders.recorded(key) else return 0
+            var r = Reader.new(kept)
+            return if let ok(us) = r.i32() { us } else { 0 }
+        }
+        let ns = if self.folders.span == none { self.folders.busy_left_ns(plugin) } else { self.folders.span_left_ns() }
+        let us = i32.wrap(ns / 1000)
+        var w = Writer.new()
+        w.i32(us)
+        self.folders.record(key, w.into_bytes())
+        return us
     }
 
     fn async_cancel(mut self, ctx: CtxToken, op: AbiHandle) -> i32 {
@@ -3543,6 +4591,7 @@ impl ServiceHost {
     pub fn revoke(mut self, plugin: String, capability: u32) {
         if capability < 64 and self.plugins.contains(plugin) {
             self.plugins[plugin].granted = self.plugins[plugin].granted & ~(1u64 << u64(capability))
+            if capability == CAP_SESSION_OP { self.permissions.may_give_op(plugin, false) }
         }
     }
 }

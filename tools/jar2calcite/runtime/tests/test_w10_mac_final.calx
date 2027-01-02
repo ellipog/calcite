@@ -1,0 +1,323 @@
+// Runtime coverage for W10-2 Mac final blind-plugin gaps:
+// 1. F005 & F006: BuiltInRegistries open reflection + REGISTRY meta-registry + COMMAND_ARGUMENT_TYPE
+// 2. 015: SavedDataType.<init>, record accessors, equals/hashCode/toString, SavedData, SavedDataStorage
+// 3. 015: PlayerList.isOp(NameAndId), getPlayer(UUID), getPlayerByName(String), getPlayerCount()
+import code.{start}
+import jrt.access
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BUILT_IN_REGISTRIES, ILLEGAL_STATE_EXCEPTION, MINECRAFT_DATA_FIX_TYPES, MINECRAFT_IDENTIFIER, MINECRAFT_REGISTRY, NAME_AND_ID, OBJECT, PAPER_LEVEL_OVERRIDES, PAPER_WORLD_PDC, PARAMETERIZED_TYPE, SAVED_DATA, SAVED_DATA_STORAGE, SAVED_DATA_TYPE, SERIALIZABLE_ARGUMENT_TYPE, WILDCARD_TYPE, WORLD_GEN_SETTINGS}
+import jrt.enums_bukkit.{constant}
+import jrt.generics
+import jrt.iterators
+import jrt.lists
+import jrt.maps.{entry_key as map_entry_key, entry_value as map_entry_value, size as table_size}
+import jrt.members
+import jrt.minecraft_argument_infos as arg_infos
+import jrt.minecraft_handles.{handle_of}
+import jrt.minecraft_ids.{id_in, identifier}
+import jrt.minecraft_levels.{level_of}
+import jrt.minecraft_lookups
+import jrt.minecraft_openings as openings
+import jrt.minecraft_registries as registries
+import jrt.minecraft_server
+import jrt.object.{hash_of}
+import jrt.optionals.{get as opt_get, is_present}
+import jrt.outside.{Uuid}
+import jrt.players.{offline_ref, player_ref}
+import jrt.reflection
+import jrt.sets
+import jrt.vm.{Vm}
+import jrt.worlds.{new_uuid, world_ref}
+
+fn main() {
+    test_builtin_registries_reflection_and_meta()
+    test_saved_data_type_and_storage()
+    test_player_list_is_op_and_lookups()
+    println("w10_mac_final: all passed")
+}
+
+fn call_w10_member(vm: mut Vm, code: i32, _on: Ref, _refs: List<Ref>, _prims: List<i64>) -> Ref ! Thrown {
+    return match code {
+        1 => registries.items(mut vm),
+        2 => registries.command_argument_types(mut vm),
+        3 => registries.meta_registry(mut vm),
+        _ => fail vm.raise(ILLEGAL_STATE_EXCEPTION, "unexpected member {code}"),
+    }
+}
+
+fn mock_iterator(vm: mut Vm, list: Ref) -> Ref ! Thrown {
+    return try lists.iterator(mut vm, list)
+}
+
+// 1. F005 & F006: BuiltInRegistries open reflection + REGISTRY meta-registry.
+fn test_builtin_registries_reflection_and_meta() {
+    var vm = start()
+    vm.call_member = call_w10_member
+    vm.hooks.iterator = mock_iterator
+
+    // Populate reflective metadata for BuiltInRegistries with exact Paper 26.4.1 generic signatures.
+    let meta = "c\t33\t7\tt\t-1\t\t\t\nf\t25\t-2\tITEM\tLnet/minecraft/core/DefaultedRegistry;\tLnet/minecraft/core/DefaultedRegistry<Lnet/minecraft/world/item/Item;>;\t\t\nf\t25\t-3\tCOMMAND_ARGUMENT_TYPE\tLnet/minecraft/core/Registry;\tLnet/minecraft/core/Registry<Lnet/minecraft/commands/arguments/SerializableArgument$Type<*>;>;\t\t\nf\t25\t-4\tREGISTRY\tLnet/minecraft/core/Registry;\tLnet/minecraft/core/Registry<+Lnet/minecraft/core/Registry<*>;>;\t\t"
+    vm.meta.add(BUILT_IN_REGISTRIES, meta)
+
+    let bir_cls = vm.class_object(BUILT_IN_REGISTRIES)
+    let reg_cls = vm.class_object(MINECRAFT_REGISTRY)
+    let fields_arr = reflection.get_declared_fields(mut vm, bir_cls)!
+    let field_count = vm.array_length(fields_arr)!
+    assert(field_count == 3, "BuiltInRegistries declared fields count")
+
+    // Scan declared fields for static Registry<+Registry<*>> matching Paper reflection helpers.
+    var found_registry_field = NULL
+    for i in 0..field_count {
+        let f = vm.load_r(fields_arr, i)!
+        let gtype = members.field_generic_type(mut vm, f)!
+        if not vm.is_a(gtype, PARAMETERIZED_TYPE) { continue }
+        let args_arr = generics.actual_type_arguments(mut vm, gtype)!
+        if vm.array_length(args_arr)! != 1 { continue }
+        let arg0 = vm.load_r(args_arr, 0)!
+        if vm.is_a(arg0, WILDCARD_TYPE) {
+            let uppers_arr = generics.upper_bounds(mut vm, arg0)!
+            if vm.array_length(uppers_arr)! == 1 {
+                let bound0 = vm.load_r(uppers_arr, 0)!
+                if vm.is_a(bound0, PARAMETERIZED_TYPE) and generics.raw_type(vm, bound0)! == reg_cls {
+                    found_registry_field = f
+                }
+            }
+        }
+    }
+    assert(found_registry_field != NULL, "generic scan must find BuiltInRegistries.REGISTRY")
+    let name_ref = members.get_name(vm, found_registry_field)!
+    let name_str = vm.text(name_ref)!
+    assert(name_str == "REGISTRY", "found field name is {name_str}")
+
+    let meta_reg = members.field_get(mut vm, found_registry_field, NULL)!
+    assert(meta_reg == registries.meta_registry(mut vm), "reflective REGISTRY returns meta_registry")
+    assert(vm.is_a(meta_reg, MINECRAFT_REGISTRY), "meta_registry implements Registry")
+
+    let items_reg = registries.items(mut vm)
+    let blocks_reg = registries.blocks(mut vm)
+    let entities_reg = registries.entity_types(mut vm)
+    let particles_reg = registries.particle_types(mut vm)
+    let args_reg = registries.command_argument_types(mut vm)
+
+    // Lookups by Identifier and ResourceKey on BuiltInRegistries.REGISTRY.
+    let item_id = identifier(mut vm, "minecraft:item")
+    let block_id = identifier(mut vm, "minecraft:block")
+    let entity_id = identifier(mut vm, "minecraft:entity_type")
+    let particle_id = identifier(mut vm, "minecraft:particle_type")
+    let arg_id = identifier(mut vm, "minecraft:command_argument_type")
+    let missing_id = identifier(mut vm, "minecraft:does_not_exist")
+
+    assert(registries.get_value(mut vm, meta_reg, item_id)! == items_reg, "REGISTRY.getValue(item)")
+    assert(registries.get_value(mut vm, meta_reg, block_id)! == blocks_reg, "REGISTRY.getValue(block)")
+    assert(registries.get_value(mut vm, meta_reg, entity_id)! == entities_reg, "REGISTRY.getValue(entity_type)")
+    assert(registries.get_value(mut vm, meta_reg, particle_id)! == particles_reg, "REGISTRY.getValue(particle_type)")
+    assert(registries.get_value(mut vm, meta_reg, arg_id)! == args_reg, "REGISTRY.getValue(command_argument_type)")
+    assert(registries.get_value(mut vm, meta_reg, missing_id)! == NULL, "REGISTRY.getValue(missing) is null")
+
+    let opt_holder = registries.get_holder(mut vm, meta_reg, item_id)!
+    assert(is_present(vm, opt_holder)!, "REGISTRY.get(item) is present")
+    let holder = opt_get(mut vm, opt_holder)!
+    assert(registries.held(vm, holder)! == items_reg, "holder.value() == BuiltInRegistries.ITEM")
+    let reg_name_ref = registries.registered_name(mut vm, holder)!
+    assert(vm.text(reg_name_ref)! == "minecraft:item", "holder registered name")
+    let ref_key = registries.reference_key(mut vm, holder)!
+    let ref_key_text = registries.key_text(mut vm, ref_key)!
+    assert(vm.text(ref_key_text)! == "ResourceKey[minecraft:root / minecraft:item]", "holder key")
+
+    let arg_rk = registries.registry_key(mut vm, String("COMMAND_ARGUMENT_TYPE"))!
+    assert(registries.get_value_or_throw(mut vm, meta_reg, arg_rk)! == args_reg, "getValueOrThrow(COMMAND_ARGUMENT_TYPE)")
+    assert(registries.contains_key_id(mut vm, meta_reg, item_id)!, "containsKey(Identifier) true")
+    assert(not registries.contains_key_id(mut vm, meta_reg, missing_id)!, "containsKey(Identifier) false")
+    assert(registries.contains_key_resource(mut vm, meta_reg, arg_rk)!, "containsKey(ResourceKey) true")
+
+    let got_key = registries.get_key(mut vm, meta_reg, items_reg)!
+    assert(id_in(vm, got_key)! == "minecraft:item", "REGISTRY.getKey(ITEM)")
+    assert(registries.get_key(mut vm, meta_reg, meta_reg)! == NULL, "REGISTRY.getKey(REGISTRY) is null")
+    let got_rk_opt = registries.get_resource_key(mut vm, meta_reg, args_reg)!
+    assert(is_present(vm, got_rk_opt)!, "getResourceKey present")
+    assert(opt_get(mut vm, got_rk_opt)! == arg_rk, "getResourceKey matches Registries.COMMAND_ARGUMENT_TYPE")
+
+    // keySet, entrySet, iterator, size, byId/getId, self key.
+    let size = registries.registry_size(mut vm, meta_reg)!
+    assert(size == 17, "meta_registry size is 17, got {size}")
+    let item_idx = registries.get_id(mut vm, meta_reg, items_reg)!
+    assert(item_idx >= 0 and registries.by_id(mut vm, meta_reg, item_idx)! == items_reg, "byId/getId roundtrip")
+
+    let keys = registries.key_set(mut vm, meta_reg)!
+    assert(table_size(mut vm, keys)! == 17, "keySet size")
+    assert(sets.contains(mut vm, keys, item_id)! and sets.contains(mut vm, keys, arg_id)!, "keySet contains item & command_argument_type")
+
+    let entries = registries.entry_set(mut vm, meta_reg)!
+    assert(table_size(mut vm, entries)! == 17, "entrySet size")
+    let entry_it = sets.iterator(mut vm, entries)!
+    var saw_item_entry = false
+    while iterators.table_has_next(vm, entry_it) {
+        let e = iterators.table_next(mut vm, entry_it)!
+        let ek = map_entry_key(vm, e)!
+        let ev = map_entry_value(vm, e)!
+        if ek == ref_key and ev == items_reg {
+            saw_item_entry = true
+        }
+    }
+    assert(saw_item_entry, "entrySet contains ResourceKey[root/item] -> ITEM")
+
+    let it = registries.iterate(mut vm, meta_reg)!
+    var count = 0
+    var saw_arg_reg = false
+    while iterators.list_has_next(mut vm, it)! {
+        let next_reg = iterators.list_next(mut vm, it)!
+        if next_reg == args_reg {
+            saw_arg_reg = true
+        }
+        count += 1
+    }
+    assert(count == 17 and saw_arg_reg, "iterator visits all 17 registries")
+    let meta_self_rk = registries.registry_own_key(mut vm, meta_reg)!
+    let meta_self_text = registries.key_text(mut vm, meta_self_rk)!
+    assert(vm.text(meta_self_text)! == "ResourceKey[minecraft:root / minecraft:root]", "meta_registry key()")
+    let root_id = registries.root_registry_name(mut vm)
+    assert(id_in(vm, root_id)! == "minecraft:root", "Registries.ROOT_REGISTRY_NAME")
+
+    // SerializableArgument$Type record.
+    let codec_obj = vm.new_object(OBJECT)
+    let stream_obj = vm.new_object(OBJECT)
+    let sat = vm.new_object(SERIALIZABLE_ARGUMENT_TYPE)
+    arg_infos.init_serializable_arg_type(mut vm, sat, codec_obj, stream_obj)!
+    assert(arg_infos.serializable_arg_type_part(vm, "0", sat)! == codec_obj, "Type.codec()")
+    assert(arg_infos.serializable_arg_type_part(vm, "1", sat)! == stream_obj, "Type.streamCodec()")
+}
+
+// 2. 015: SavedDataType.<init>, record accessors, equals/hashCode/toString, SavedData, SavedDataStorage.
+fn test_saved_data_type_and_storage() {
+    var vm = start()
+    vm.host.add_world(String("minecraft:overworld"), -64, 384)
+
+    let id1 = identifier(mut vm, "test:custom_data")
+    let id1_copy = identifier(mut vm, "test:custom_data")
+    let id2 = identifier(mut vm, "test:other_data")
+    let ctor1 = vm.new_object(OBJECT)
+    let ctor2 = vm.new_object(OBJECT)
+    let codec1 = vm.new_object(OBJECT)
+    let codec2 = vm.new_object(OBJECT)
+    let dft1 = constant(mut vm, MINECRAFT_DATA_FIX_TYPES, String("OPTIONS"))!
+    let dft2 = constant(mut vm, MINECRAFT_DATA_FIX_TYPES, String("SAVED_DATA_SCOREBOARD"))!
+
+    let t1 = vm.new_object(SAVED_DATA_TYPE)
+    openings.init_saved_data_type(mut vm, t1, id1, ctor1, codec1, dft1)!
+    assert(openings.saved_data_type_part(vm, "0", t1)! == id1, "SavedDataType.id()")
+    assert(openings.saved_data_type_part(vm, "1", t1)! == ctor1, "SavedDataType.constructor()")
+    assert(openings.saved_data_type_part(vm, "2", t1)! == codec1, "SavedDataType.codec()")
+    assert(openings.saved_data_type_part(vm, "3", t1)! == dft1, "SavedDataType.dataFixType()")
+
+    // Paper 26.4.1 SavedDataType equality & hashCode are based on `id`, toString is `SavedDataType[<id>]`.
+    let t1_same_id = vm.new_object(SAVED_DATA_TYPE)
+    openings.init_saved_data_type(mut vm, t1_same_id, id1_copy, ctor2, codec2, dft2)!
+    let t2_diff_id = vm.new_object(SAVED_DATA_TYPE)
+    openings.init_saved_data_type(mut vm, t2_diff_id, id2, ctor1, codec1, dft1)!
+
+    assert(openings.saved_data_type_equals(mut vm, t1, t1_same_id)!, "equals compares id")
+    assert(not openings.saved_data_type_equals(mut vm, t1, t2_diff_id)!, "different id not equal")
+    assert(not openings.saved_data_type_equals(mut vm, t1, NULL)!, "not equal to null")
+    assert(openings.saved_data_type_hash(mut vm, t1)! == hash_of(mut vm, id1)!, "hashCode matches id.hashCode()")
+    let t1_text = openings.saved_data_type_text(mut vm, t1)!
+    assert(vm.text(t1_text)! == "SavedDataType[test:custom_data]", "toString format")
+
+    // Existing WorldGenSettings.TYPE and PaperWorldPDC.TYPE remain working with Identifier ids and SavedDataStorage.
+    let wgs_type = openings.saved_type(mut vm, "world_gen_settings")
+    let pdc_type = openings.saved_type(mut vm, "persistent_data")
+    let wgs_id = openings.saved_data_type_part(vm, "0", wgs_type)!
+    let pdc_id = openings.saved_data_type_part(vm, "0", pdc_type)!
+    assert(vm.class_at(wgs_id) == MINECRAFT_IDENTIFIER, "WorldGenSettings.TYPE.id() is Identifier")
+    assert(id_in(vm, wgs_id)! == "minecraft:world_gen_settings", "WorldGenSettings.TYPE id")
+    assert(id_in(vm, pdc_id)! == "minecraft:persistent_data", "PaperWorldPDC.TYPE id")
+
+    let world = world_ref(mut vm, String("minecraft:overworld"))
+    let level = level_of(mut vm, world)!
+    let storage = vm.new_object(SAVED_DATA_STORAGE)
+    vm.put_r(storage, 1, level)
+    let pdc = openings.saved_in(mut vm, storage, pdc_type)!
+    assert(vm.class_at(pdc) == PAPER_WORLD_PDC and vm.is_a(pdc, SAVED_DATA), "computeIfAbsent(PaperWorldPDC.TYPE) returns PaperWorldPDC")
+
+    // SavedData dirty state & PaperLevelOverrides hardcore slot separation.
+    let wgs = vm.new_object(WORLD_GEN_SETTINGS)
+    openings.init_saved_data(vm, wgs)!
+    assert(not openings.saved_data_is_dirty(vm, wgs)!, "SavedData starts clean")
+    openings.saved_data_mark_dirty(mut vm, wgs)!
+    assert(openings.saved_data_is_dirty(vm, wgs)!, "setDirty() marks dirty")
+    openings.saved_data_set_dirty(mut vm, wgs, false)!
+    assert(not openings.saved_data_is_dirty(vm, wgs)!, "setDirty(false) clears dirty")
+    openings.put_saved(mut vm, storage, wgs_type, wgs)!
+
+    let ov = vm.new_object(PAPER_LEVEL_OVERRIDES)
+    openings.set_hardcore(mut vm, ov, true)!
+    assert(not openings.saved_data_is_dirty(vm, ov)!, "PaperLevelOverrides.setHardcore does not clobber SavedData.dirty")
+    openings.saved_data_mark_dirty(mut vm, ov)!
+    assert(openings.saved_data_is_dirty(vm, ov)! and vm.peek_i(ov, 1) == 1, "dirty and hardcore slots are independent")
+
+    // MinecraftServer.getDataStorage() returns the overworld's SavedDataStorage.
+    let server = minecraft_server.the_server(mut vm)
+    let ds = minecraft_server.server_data_storage(mut vm, server)!
+    assert(ds != NULL, "MinecraftServer.getDataStorage() non-null")
+    let pdc_saved = openings.saved_in(mut vm, ds, pdc_type)!
+    assert(vm.class_at(pdc_saved) == PAPER_WORLD_PDC, "SavedDataStorage from MinecraftServer.getDataStorage() resolves persistent_data")
+}
+
+// 3. 015: PlayerList.isOp(NameAndId), getPlayer(UUID), getPlayerByName(String), getPlayerCount().
+fn test_player_list_is_op_and_lookups() {
+    var vm = start()
+    let ann_uuid = vm.host.add_player("Ann", 0.0, 64.0, 0.0)
+    let bob_uuid = vm.host.add_player("Bob", 2.0, 64.0, 0.0)
+    let cara_uuid = Uuid { most: 0x3333444455556666, least: 0x777788889999aaaa }
+
+    let ann_craft = player_ref(mut vm, ann_uuid)
+    let bob_craft = player_ref(mut vm, bob_uuid)
+    let cara_offline = offline_ref(mut vm, cara_uuid)
+    access.set_op(mut vm, ann_craft, true)!
+    access.set_op(mut vm, cara_offline, true)!
+
+    let server = minecraft_server.the_server(mut vm)
+    let plist = minecraft_server.player_list(mut vm, server)
+
+    let ann_id_ref = new_uuid(mut vm, ann_uuid)
+    let bob_id_ref = new_uuid(mut vm, bob_uuid)
+    let cara_id_ref = new_uuid(mut vm, cara_uuid)
+
+    let ann_name = vm.new_text("Ann")
+    let bob_name = vm.new_text("Bob")
+    let cara_name = vm.new_text("Cara")
+    let ghost_name = vm.new_text("Ghost")
+
+    let ann_nid = vm.new_object(NAME_AND_ID)
+    minecraft_lookups.new_name_and_id(mut vm, ann_nid, ann_id_ref, ann_name)
+    let bob_nid = vm.new_object(NAME_AND_ID)
+    minecraft_lookups.new_name_and_id(mut vm, bob_nid, bob_id_ref, bob_name)
+    let cara_nid = vm.new_object(NAME_AND_ID)
+    minecraft_lookups.new_name_and_id(mut vm, cara_nid, cara_id_ref, cara_name)
+    let null_id_nid = vm.new_object(NAME_AND_ID)
+    minecraft_lookups.new_name_and_id(mut vm, null_id_nid, NULL, ghost_name)
+
+    assert(minecraft_server.player_list_is_op(vm, plist, ann_nid)!, "online op Ann isOp == true")
+    assert(not minecraft_server.player_list_is_op(vm, plist, bob_nid)!, "online non-op Bob isOp == false")
+    assert(minecraft_server.player_list_is_op(vm, plist, cara_nid)!, "offline op Cara isOp == true")
+    assert(not minecraft_server.player_list_is_op(vm, plist, NULL)!, "null NameAndId isOp == false")
+    assert(not minecraft_server.player_list_is_op(vm, plist, null_id_nid)!, "null UUID NameAndId isOp == false")
+
+    // Dynamic op status change is reflected immediately.
+    access.set_op(mut vm, bob_craft, true)!
+    assert(minecraft_server.player_list_is_op(vm, plist, bob_nid)!, "Bob becomes op")
+    access.set_op(mut vm, ann_craft, false)!
+    assert(not minecraft_server.player_list_is_op(vm, plist, ann_nid)!, "Ann deopped")
+
+    // PlayerList.getPlayer(UUID), getPlayerByName(String), getPlayerCount().
+    let ann_nms = handle_of(mut vm, ann_craft)!
+    assert(minecraft_server.player_list_get_player_uuid(mut vm, plist, ann_id_ref)! == ann_nms, "getPlayer(UUID) finds online Ann")
+    assert(minecraft_server.player_list_get_player_uuid(mut vm, plist, cara_id_ref)! == NULL, "getPlayer(UUID) null for offline Cara")
+    assert(minecraft_server.player_list_get_player_uuid(mut vm, plist, NULL)! == NULL, "getPlayer(null) is null")
+
+    let lower_ann = vm.new_text("ann")
+    let missing_name = vm.new_text("Cara")
+    assert(minecraft_server.player_list_get_player_by_name(mut vm, plist, lower_ann)! == ann_nms, "getPlayerByName case-insensitive")
+    assert(minecraft_server.player_list_get_player_by_name(mut vm, plist, missing_name)! == NULL, "getPlayerByName null for offline")
+    assert(minecraft_server.player_list_get_player_by_name(mut vm, plist, NULL)! == NULL, "getPlayerByName(null) is null")
+    assert(minecraft_server.player_list_count(vm, plist)! == 2, "getPlayerCount == 2")
+}

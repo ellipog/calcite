@@ -25,7 +25,7 @@ English · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/RE
 ## Limits
 
 - **One thread ticks every entity**, as in vanilla. Generating, lighting, loading and saving chunks, and encoding and compressing packets, happen on other threads. With three processors or more, so do natural spawning, random ticks, rain and snow where players are far apart. [`parallel-regions=false`](docs/guide/configuration.md#multithreading) keeps those four on one thread too.
-- **Plugins and mods for other servers don't run on Calcite.** That includes Bukkit, Spigot and Paper plugins, and Fabric, Forge and NeoForge mods.
+- **Plugins and mods for other servers don't run on Calcite as they are.** That includes Bukkit, Spigot and Paper plugins, and Fabric, Forge and NeoForge mods. A [converter](tools/jar2calcite.calx) for Bukkit and Paper plugins is being built. Few plugins work with it yet, and with `--inspect` it says what one still needs.
 - **On Windows** a restart makes every player reconnect, and a server that crashes stays down until you start it again.
 
 ## Run a server

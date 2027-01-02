@@ -1,0 +1,116 @@
+/// What a converted plugin's menus do on a live server while a player's client hasn't said yet that it's where a teleport
+/// put it (CAL-2835): that holds back only what the client does with their body, as in the game. So a menu opens as
+/// somebody joins and right after a plugin teleported them, in that order, another opens in its place, and clicks count.
+/// A lily pad goes on water then too, also where a plugin hears of it.
+module test.plugin_java_unconfirmed
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, use_item}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_menus.{Hands, PICKUP, heard}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+command go
+  Player p = sender as Player
+  p.teleport(p.getLocation().add(3.0, 0.0, 0.0))
+  Inventory far = Bukkit.createInventory(null, 9, "Far")
+  far.setItem(0, new ItemStack(Material.DIAMOND, 2))
+  p.openInventory(far)
+command shop
+  Player p = sender as Player
+  Inventory shop = Bukkit.createInventory(null, 9, "Shop")
+  shop.setItem(1, new ItemStack(Material.EMERALD, 1))
+  p.openInventory(shop)
+on PlayerJoinEvent
+  Inventory hello = Bukkit.createInventory(null, 9, "Welcome")
+  hello.setItem(2, new ItemStack(Material.STONE, 1))
+  e.getPlayer().openInventory(hello)
+on InventoryOpenEvent
+  log "opens", e.getView().getTitle()
+on InventoryClickEvent
+  log "clicks", e.getView().getTitle(), e.getSlot(), e.getCurrentItem().getType()
+  e.setCancelled(true)
+on InventoryCloseEvent
+  log "closes", e.getView().getTitle()
+on BlockPlaceEvent
+  log "places", e.getBlock().getType()
+"#
+
+/// The plugin's name in the log.
+const EARLY: str = "early"
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Early.jar")
+    write(jar, plugin_jar("Early", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "early.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    s.log.clear()
+
+    // The plugin opens it as Ann joins, before her client has said that it's where she comes in.
+    let ann = s.rig.configure("Ann")
+    s.rig.clients[ann].play_bytes = some(List<(i32, List<u8>)>())
+    s.rig.finish_join(ann)
+    var a = Hands { at: ann }
+    a.look(mut s)
+    heard(mut s, EARLY, ["opens Welcome"], "a menu as she joins")
+    assert(a.window != 0, "her client is told of it")
+    a.click(mut s, 2, 0, PICKUP)
+    heard(mut s, EARLY, ["clicks Welcome 2 STONE"], "a click in it")
+    a.close(mut s)
+    heard(mut s, EARLY, ["closes Welcome"], "she closes it")
+
+    for line in ["gamemode survival Ann", "fill -3 99 -3 12 99 3 stone", "fill -3 100 -3 12 104 3 air", "tp Ann 0.5 100 0.5 -90 0"] { s.rig.console(line) }
+    s.rig.tick()
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(3)
+
+    // A teleport and then a menu, in one command. Her client owes the teleport from here on.
+    let first = s.rig.clients[ann].teleport
+    a.run(mut s, "go")
+    heard(mut s, EARLY, ["opens Far"], "a menu right after a teleport")
+    assert(a.window != 0 and s.rig.clients[ann].pending and s.rig.clients[ann].teleport != first, "she's been teleported, hasn't said so, and has the menu")
+    let place = answer_fast(mut s.rig, "data get entity Ann Pos")
+    assert(place.contains("3.5d"), "she's where the plugin put her: {place}")
+    let far = a.window
+    a.click(mut s, 0, 0, PICKUP)
+    heard(mut s, EARLY, ["clicks Far 0 DIAMOND"], "a click before she's said so")
+    // Another in its place.
+    a.run(mut s, "shop")
+    heard(mut s, EARLY, ["closes Far", "opens Shop"], "another menu in its place")
+    assert(a.window != 0 and a.window != far, "her client is told of that one: {a.window} after {far}")
+    a.click(mut s, 1, 0, PICKUP)
+    heard(mut s, EARLY, ["clicks Shop 1 EMERALD"], "a click in that")
+    assert(s.rig.clients[ann].pending, "all of it while the teleport is owed")
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+    a.click(mut s, 1, 0, PICKUP)
+    heard(mut s, EARLY, ["clicks Shop 1 EMERALD"], "it's open still once she has said so")
+    a.close(mut s)
+    heard(mut s, EARLY, ["closes Shop"], "she closes it")
+
+    // A lily pad on water, looking down at it, with a teleport owed again.
+    for line in ["setblock 2 99 0 water", "item replace entity Ann weapon.mainhand with lily_pad 2", "tp Ann 0.5 100 0.5 -90 45"] { s.rig.console(line) }
+    s.rig.tick()
+    s.rig.send(ann, use_item(1, -90.0f32, 45.0f32))
+    s.rig.tick_n(2)
+    heard(mut s, EARLY, ["places LILY_PAD"], "a lily pad")
+    let pad = answer_fast(mut s.rig, "execute if block 2 100 0 lily_pad")
+    assert(pad.contains("passed"), "it's on the water: {pad}")
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

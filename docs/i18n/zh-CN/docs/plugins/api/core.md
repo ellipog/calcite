@@ -203,3 +203,77 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 结果： [`layout:PluginLimits`](types.md#pluginlimits). 上限。
+
+## console_send
+
+向控制台发送一条消息：写入服务器日志的一行，前面没有插件名，与服务器自己的日志相同。能显示颜色的控制台会显示消息的颜色，日志文件只有文本，可翻译的部分使用服务器的语言。每次调用写一行，并保留消息中的换行。它与 `log` 一样计入一次调用可写的日志量。对命令的回答请用 `command_reply`，这样 RCON 也会收到。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 748 | 1.193 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `message` | `bytes` | 消息，使用 NBT 文本组件。 |
+
+成功时返回 0。
+
+## part_running
+
+说明本次调用从这里起运行的是插件的哪一部分，用于由多个部分组成的插件，例如由多个转换后的插件组成的包。如果调用失败，或因时间、燃料或内存而被停止，日志和报告会写出当时运行的部分；如果占用本次调用时间最多的是另一部分，也会写出它。空名称表示结束，每次调用开始时都没有名称。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 750 | 1.193 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 该部分的名称，最多 256 字节。一次调用最多可以命名 256 个部分。 |
+
+成功时返回 0。
+
+## guards_logins
+
+说明本插件会检查谁可以进入游戏（例如要求玩家输入密码的插件），或者不再检查。声明过这一点的插件因故障或自己声明而停止时，日志和管理员会得知登录不再受检查，或者还有哪个插件仍在检查。新版本在加载时会再次声明。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 752 | 1.193 | global, net, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 由多个插件组成的插件在这些行中使用的名称，最多 256 字节。留空则使用插件的 ID。 |
+| `on` | `bool` | 是否检查。 |
+
+成功时返回 0。
+
+## late_mark
+
+让插件自行结束自己的缓慢调用，就像从 Java 转换来的插件用只有该次调用能看到的错误来结束那样。当一次调用用完时间后，服务器会把 `step` 加到插件内存中 `at` 处的 32 位数上，并在调用继续期间不时重复。插件的代码查看这个数并结束正在做的事。如果调用一直持续到插件不能再拖住该刻，它仍会被彻底终止。在插件加载时请求一次。适用于为 Paper 制作且拥有 `hold_tick` 的 WebAssembly 插件，其他插件得到 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 776 | 1.193 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `at` | `u64` | 该数在插件内存中的地址。 |
+| `step` | `u32` | 每次加上的值。 |
+
+成功时返回 0。

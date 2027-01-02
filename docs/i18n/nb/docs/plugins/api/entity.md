@@ -15,7 +15,7 @@ Entitetens posisjon, bevegelse, helse og flagg. Spillerdata er tilgjengelige ove
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region, server, live | ingen | `core` | versjonsuavhengig |
+| 40 | 1.0 | region, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -172,7 +172,7 @@ Entitetens fullstendige NBT slik `/data get entity` viser den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region, server, live | ingen | `core` | versjonsuavhengig |
+| 48 | 1.0 | region, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -342,7 +342,7 @@ Verdenen en entitet er i. Virker også for entiteten til en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.20 | region, server, live | ingen | `core` | versjonsuavhengig |
+| 280 | 1.20 | region, net, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ En innlastet entitet i en hvilken som helst verden, slått opp etter UUID. UUID-
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.20 | server | ingen | `core` | versjonsuavhengig |
+| 281 | 1.20 | net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -605,3 +605,98 @@ int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* 
 | `entity` | [`handle:entity`](README.md#handles) | Entiteten i denne regionen. |
 
 Resultat: `i32`. Forsinkelsen i tikk, med fortegn.
+
+## entity_body
+
+Det en entitet er akkurat nå og ikke lagrer, også en spiller, som et NBT-compound: `number`, ID-en i pakkene; `box`, kollisjonsboksen som seks desimaltall; `eyes`, hvor høyt øynene sitter; `pose`; `vehicle` og `passengers`, med UUID; `flags`, en liste over det som stemmer av `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` og `blocking`; `ticks`, hvor lenge den har levd; og, når den har dem, `target`, `killer`, `hand` og `using` for gjenstanden den bruker, og `last_damage`. Guiden om entiteter har alle nøklene.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 692 | 1.193 | net, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i hvilken som helst verden. |
+
+Resultat: `bytes`. NBT-compoundet.
+
+## entity_attribute
+
+Ett av attributtene til en entitet, også en spiller, som et NBT-compound: `base`, `value`, med alle endringer, og `modifiers`, hver med `id`, `amount` og `operation`. Gir `not_found` for et attributt entiteten ikke har.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 693 | 1.193 | net, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i hvilken som helst verden. |
+| `attribute` | `str` | Attributtet, for eksempel `minecraft:max_health`. |
+
+Resultat: `bytes`. NBT-compoundet.
+
+## world_entities
+
+Øyeblikksbilder av alle entiteter som er lastet inn i en verden: spillerne i den rekkefølgen de kom, så de andre etter entitets-ID.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 694 | 1.193 | net, server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+
+Resultat: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Ett øyeblikksbilde per entitet.
+
+## entity_act
+
+Gjør noe med en entitet, også en spiller, med en gang, slik at neste kall leser det som kom av det. Det kallet har satt i kø for entiteter før dette, blir gjort først. Det blir stående selv om kallet feiler etterpå, og utløser ingen hendelser hos plugins: den som kaller, vet hva den gjorde. Når en hendelse behandles, er serveren midt i et steg, så der blir det gjort når steget er ferdig, og svaret er `{later: 1b}`. Det en native plugin ber om, venter alltid slik. En handling med et navn som begynner på `get_`, ser bare etter, så den svarer i en håndterer også, men gir en native plugin `wrong_phase`. Guiden om entiteter lister opp hva som kan gjøres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 695 | 1.193 | net, server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i hvilken som helst verden. |
+| `act` | `str` | Hva som skal gjøres, for eksempel `set`, `hurt` eller `ride`. |
+| `with` | `bytes` | Det handlingen trenger, et NBT-compound. |
+
+Resultat: `bytes`. Det som kom av det, som et NBT-compound, eller ingenting.
+
+## world_act
+
+Gjør noe i en verden med en gang, slik `entity_act` gjør med en entitet: `explode` og `save`, og `get_ray`, `get_structure`, `get_biome`, `get_poi`, `get_near`, `get_burn` og `get_saved`, som bare ser. Guiden om entiteter sier hva hver av dem trenger.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 696 | 1.193 | server | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `act` | `str` | Hva som skal gjøres. |
+| `with` | `bytes` | Det handlingen trenger, et NBT-compound. |
+
+Resultat: `bytes`. Det som kom av det, som et NBT-compound, eller ingenting.

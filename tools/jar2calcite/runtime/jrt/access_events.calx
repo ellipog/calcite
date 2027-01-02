@@ -1,0 +1,134 @@
+module jrt.access_events
+
+import jrt.access.{is_whitelisted, put_listed}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bukkit.{get_offline_player_by_id}
+import jrt.classes.{CRAFT_OFFLINE_PLAYER, HASH_SET, WHITELIST_STATE_UPDATE_EVENT, WHITELIST_STATUS, WHITELIST_TOGGLE_EVENT}
+import jrt.component.{each}
+import jrt.enums_bukkit.{known}
+import jrt.events.{new_event}
+import jrt.happenings.{Happening, Reply}
+import jrt.ids.{uuid_from_text}
+import jrt.object.{new_table, table_put}
+import jrt.player_events.{tell}
+import jrt.profiles.{get_id, get_name, get_properties, new_profile, player_profile, set_properties}
+import jrt.settings.{set_switch_setting, switch_setting}
+import jrt.vm.{Vm, int}
+
+// What Paper tells of the whitelist, and of whose account a name is.
+
+/// The places of what an event is about.
+const PROFILE: usize = 1
+const PROPERTIES: usize = 3
+
+//@on whitelist_toggled com/destroystokyo/paper/event/server/WhitelistToggleEvent
+pub fn toggled(vm: mut Vm, e: Happening) {
+    let event = new_event(mut vm, WHITELIST_TOGGLE_EVENT, NULL)
+    vm.put_i(event, 2, int(e.flag("on")))
+    _ = tell(mut vm, event)
+}
+
+//@on whitelist_change io/papermc/paper/event/server/WhitelistStateUpdateEvent
+pub fn list_changes(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let said = vm.new_text(e.text("uuid") ?? "")
+    let ok(id) = uuid_from_text(mut vm, said) else return
+    let called = e.text("name") ?? ""
+    let name = if called.is_empty() { NULL } else { vm.new_text(called) }
+    let profile = new_profile(mut vm, id, name)
+    if list_event(mut vm, profile, e.flag("add")) {
+        reply.cancel()
+    }
+}
+
+// Tells the listeners, and says whether one stopped it.
+fn list_event(vm: mut Vm, profile: Ref, on: bool) -> bool {
+    let event = new_event(mut vm, WHITELIST_STATE_UPDATE_EVENT, profile)
+    let status = known(mut vm, WHITELIST_STATUS, if on { "ADDED" } else { "REMOVED" })
+    vm.put_r(event, 2, status)
+    return tell(mut vm, event)
+}
+
+// The server only tells of a change. A plugin's own call is an event on Paper even without one.
+
+//@ org/bukkit/Server.setWhitelist(Z)V
+pub fn set_whitelist(vm: mut Vm, server: Ref, on: bool) {
+    if switch_setting(vm, "white-list", server) == on {
+        let event = new_event(mut vm, WHITELIST_TOGGLE_EVENT, NULL)
+        vm.put_i(event, 2, int(on))
+        _ = tell(mut vm, event)
+    }
+    set_switch_setting(mut vm, "white-list", server, on)
+}
+
+//@ org/bukkit/OfflinePlayer.setWhitelisted(Z)V
+pub fn set_whitelisted(vm: mut Vm, this: Ref, on: bool) ! Thrown {
+    if (try is_whitelisted(vm, this)) == on {
+        let profile = try player_profile(mut vm, this)
+        _ = list_event(mut vm, profile, on)
+        return
+    }
+    try put_listed(mut vm, this, on)
+}
+
+//@ io/papermc/paper/event/server/WhitelistStateUpdateEvent.getPlayer()Lorg/bukkit/OfflinePlayer;
+pub fn listed_player(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let profile = try vm.get_r(this, PROFILE)
+    let id = try get_id(vm, profile)
+    let who = try get_offline_player_by_id(mut vm, id)
+    // Somebody the server has never seen is called what the profile says.
+    if vm.is_a(who, CRAFT_OFFLINE_PLAYER) and vm.peek_r(who, 0) == NULL {
+        let name = try get_name(vm, profile)
+        vm.put_r(who, 0, name)
+    }
+    return who
+}
+
+//@ com/destroystokyo/paper/event/profile/LookupProfileEvent.getName()Ljava/lang/String;
+pub fn looked_up_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try get_name(vm, try vm.get_r(this, PROFILE))
+}
+
+//@ com/destroystokyo/paper/event/profile/LookupProfileEvent.getId()Ljava/util/UUID;
+pub fn looked_up_id(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try get_id(vm, try vm.get_r(this, PROFILE))
+}
+
+//@ com/destroystokyo/paper/event/profile/PreFillProfileEvent.setProperties(Ljava/util/Collection;)V
+pub fn fill_with(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    let profile = try vm.get_r(this, PROFILE)
+    try set_properties(mut vm, profile, all)
+}
+
+//@ com/destroystokyo/paper/event/profile/FillProfileEvent.getProperties()Ljava/util/Set;
+pub fn filled_with(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let profile = try vm.get_r(this, PROFILE)
+    return try get_properties(mut vm, profile)
+}
+
+// The properties somebody gave a name that's looked up. The server only asks for a UUID there, so nothing reads
+// them but a plugin.
+
+//@ com/destroystokyo/paper/event/profile/PreLookupProfileEvent.getProfileProperties()Ljava/util/Set;
+pub fn given_properties(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, PROPERTIES)
+    if had != NULL {
+        return had
+    }
+    let made = new_table(mut vm, HASH_SET, false)
+    vm.put_r(this, PROPERTIES, made)
+    return made
+}
+
+//@ com/destroystokyo/paper/event/profile/PreLookupProfileEvent.setProfileProperties(Ljava/util/Set;)V
+pub fn give_properties(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try vm.set_r(this, PROPERTIES, NULL)
+    try add_properties(mut vm, this, all)
+}
+
+//@ com/destroystokyo/paper/event/profile/PreLookupProfileEvent.addProfileProperties(Ljava/util/Set;)V
+pub fn add_properties(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    let set = try given_properties(mut vm, this)
+    for one in try each(mut vm, all) {
+        _ = try table_put(mut vm, set, one, NULL)
+    }
+}

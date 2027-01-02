@@ -1,0 +1,294 @@
+/// A converted plugin keeps the item in the hand from a click on a block, `setUseItemInHand(DENY)`, or the block, `setUseInteractedBlock(DENY)`, on a
+/// live server beside one of Calcite's own (CAL-2839), as recorded on Paper 26.4.1 (rounds 218c and 221). Without the item nothing is done to the block
+/// with it, be it placing, lighting, tilling or pouring, and it's all there. What the block does goes on, with the item too: a sign is dyed and a
+/// composter filled. Without the block nothing of the click happens. Where a second listener allows the item again it's as if nobody had said anything.
+/// One of Calcite's own is promised that the block doesn't take the item either, and has that here too.
+///
+/// A bucket is poured and a boat put down by a packet of its own behind the click (round 223). For one on the same block the item's result counts,
+/// once, and not the block's: the bucket's own event can still be refused. Any other is an event of its own, cancelled from the start.
+module test.plugin_java_item_denied
+
+import protocol.play.{ServerboundContainerClose, ServerboundUseItem, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+import org/bukkit/event/Event$Result
+field String way
+enable
+  way = "lets"
+command does
+  way = Arrays.asList(args).get(0) as String
+on PlayerInteractEvent
+  if way.equals("blocks")
+    e.setUseInteractedBlock(Result.DENY)
+  end
+  if way.equals("keeps")
+    e.setUseInteractedBlock(Result.DENY)
+  end
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+  if way.equals("once")
+    e.setCancelled(true)
+    way = "lets"
+  end
+  if way.equals("denies")
+    e.setUseItemInHand(Result.DENY)
+  end
+  if way.equals("allows")
+    e.setUseItemInHand(Result.DENY)
+  end
+on PlayerInteractEvent HIGH
+  if way.equals("allows")
+    e.setUseItemInHand(Result.DEFAULT)
+  end
+on PlayerInteractEvent MONITOR
+  log "click", e.getClickedBlock().getX(), e.getAction(), e.useInteractedBlock(), e.useItemInHand(), e.isCancelled()
+on PlayerInteractEvent HIGHEST ignoring
+  log "counted"
+on PlayerBucketEmptyEvent
+  log "empties", e.getBlock().getX(), e.getBucket(), e.isCancelled()
+  if way.equals("keeps")
+    e.setCancelled(true)
+  end
+on InventoryOpenEvent
+  log "opens", e.getInventory().getType()
+"#
+
+// Keeps the item from the block where there are three of it.
+const NATIVE: str = #"
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.item_abilities.{BlockClick}
+import calcite.kit.{Event}
+import std.nbt.{Tag}
+
+@plugin(id: "native", api: "1.193")
+pub struct NativeOne {
+    clicked: Clicked
+}
+
+@on("player_interact_block")
+pub fn clicked(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(item) = e.fields.find("item") else return
+    let Tag.Int(count) = item.find("count") else return
+    if count != 3 { return }
+    var click = try BlockClick.read(e)
+    try click.set_item(ctx, false)
+}
+"#
+
+// An item in Ann's hand, what stands before her, which block she clicks on which side, and what comes of it where nobody minds.
+struct Use {
+    item: String
+    // What of it she has before and once it's used, where that's nothing an empty one.
+    had: String
+    left: String
+    before: List<String> = []
+    y: i32 = 99
+    face: i32 = 1
+    after: String
+    // Whether it's the block that does it.
+    is_blocks: bool = false
+    // Whether it's used in a packet of its own behind the click, as a bucket is.
+    in_air: bool = false
+}
+
+struct Scene {
+    s: Server
+    ann: usize
+    sequence: i32 = 0
+    cases: i32 = 0
+}
+
+impl Scene {
+    fn console(mut self, lines: List<String>) {
+        for l in lines { self.s.rig.console(l) }
+    }
+
+    // Ann with `item` in her hand before a place with nothing but `before`, and the plugin going its `way`.
+    fn sets(mut self, item: String, before: List<String>, way: str) {
+        self.console(["does lets", "kill @e[type=!player]", "clear Ann", "fill -3 100 -3 4 104 6 air strict", "fill -3 99 -3 4 99 6 grass_block strict", "item replace entity Ann weapon.mainhand with {item}"])
+        self.console(before)
+        self.s.rig.tick_n(3)
+        self.console(["does {way}"])
+        self.s.rig.tick_n(1)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    // Ann's right click on the block two before her at `y`, and where that may leave the item to be used by itself, that too.
+    fn clicks(mut self, y: i32, face: i32, in_air: bool) -> List<String> {
+        self.click(y, face)
+        if in_air { self.use_at(0.0f32, 39.0f32) }
+        return self.hears()
+    }
+
+    fn click(mut self, y: i32, face: i32) {
+        self.sequence += 1
+        self.s.rig.send(self.ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: y, z: 2 }, direction: face, cursor_x: 0.5f32, cursor_y: if face == 1 { 1.0f32 } else { 0.5f32 }, cursor_z: if face == 1 { 0.5f32 } else { 0.0f32 }, inside: false, border: false, sequence: self.sequence }, State.Play))
+    }
+
+    // The packet behind a click, which says where she looks then.
+    fn use_at(mut self, y_rot: f32, x_rot: f32) {
+        self.sequence += 1
+        self.s.rig.send(self.ann, packet(ServerboundUseItem { hand: 0, sequence: self.sequence, y_rot: y_rot, x_rot: x_rot }, State.Play))
+    }
+
+    // What the plugin logs in the next three ticks.
+    fn hears(mut self) -> List<String> {
+        self.s.rig.tick_n(3)
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.starts_with("[denies] ")).map(|l| l.trim_prefix("[denies] ").copy())
+        self.s.log.clear()
+        return all
+    }
+
+    fn holds(mut self, what: String, test: String, should: bool) {
+        let said = answer_fast(mut self.s.rig, "execute if {test}")
+        self.s.want(said.contains("passed") == should, "{what}: `{test}` should be {should}: {said}")
+    }
+
+    fn hand(mut self, what: String, item: String) {
+        let test = if item.is_empty() { String("*") } else { item.copy() }
+        self.holds(what, "items entity Ann weapon.mainhand {test}", not item.is_empty())
+    }
+}
+
+fn uses() -> List<Use> {
+    let sign = "setblock 0 100 2 oak_sign[rotation=8]\{front_text:\{messages:[\"x\",\"\",\"\",\"\"]\}\}"
+    return [
+        Use { item: "stone 2", had: "stone[count=2]", left: "stone[count=1]", after: "block 0 100 2 stone" },
+        Use { item: "flint_and_steel", had: "flint_and_steel[damage=0]", left: "flint_and_steel[damage=1]", after: "block 0 100 2 fire" },
+        Use { item: "pig_spawn_egg 2", had: "pig_spawn_egg[count=2]", left: "pig_spawn_egg[count=1]", after: "entity @e[type=pig]" },
+        Use { item: "iron_hoe", had: "iron_hoe[damage=0]", left: "iron_hoe[damage=1]", after: "block 0 99 2 farmland" },
+        Use { item: "water_bucket", had: "water_bucket", left: "bucket", after: "block 0 100 2 water", in_air: true },
+        Use { item: "oak_boat", had: "oak_boat", left: "", after: "entity @e[type=oak_boat]", in_air: true },
+        Use { item: "red_dye 2", had: "red_dye[count=2]", left: "red_dye[count=1]", before: [String(sign)], y: 100, face: 2, after: "block 0 100 2 oak_sign\{front_text:\{color:\"red\"\}\}", is_blocks: true },
+        Use { item: "pumpkin_pie 2", had: "pumpkin_pie[count=2]", left: "pumpkin_pie[count=1]", before: ["setblock 0 100 2 composter"], y: 100, face: 2, after: "block 0 100 2 composter[level=1]", is_blocks: true },
+        Use { item: "bucket", had: "bucket", left: "water_bucket", before: ["setblock 0 100 2 water_cauldron[level=3]"], y: 100, face: 2, after: "block 0 100 2 cauldron", is_blocks: true },
+        Use { item: "beef 2", had: "beef[count=2]", left: "beef[count=1]", before: ["setblock 0 100 2 campfire[lit=true]"], y: 100, face: 2, after: "block 0 100 2 campfire\{Items:[\{id:\"minecraft:beef\"\}]\}", is_blocks: true },
+        Use { item: "book 2", had: "book[count=2]", left: "book[count=1]", before: ["setblock 0 100 2 chiseled_bookshelf[facing=north]"], y: 100, face: 2, after: "block 0 100 2 chiseled_bookshelf[slot_4_occupied=true]", is_blocks: true },
+        Use { item: "flint_and_steel", had: "flint_and_steel[damage=0]", left: "flint_and_steel[damage=1]", before: ["setblock 0 100 2 tnt"], y: 100, face: 2, after: "entity @e[type=tnt]", is_blocks: true },
+    ]
+}
+
+// What the packet behind a click does where it isn't just the rest of it.
+fn behind(t: mut Scene) {
+    let water = "block 0 100 2 water"
+    // With the block denied the bucket's own event comes, and can be refused.
+    t.sets("water_bucket", [], "keeps")
+    let kept = t.clicks(99, 1, true)
+    t.cases += 1
+    t.s.want(kept.contains("click 0 RIGHT_CLICK_BLOCK DENY DEFAULT true") and kept.contains("empties 0 WATER_BUCKET false"), "the block denied and the bucket kept: {kept.join("; ")}")
+    t.holds(String("the block denied and the bucket kept"), String(water), false)
+    t.hand(String("the block denied and the bucket kept"), String("water_bucket"))
+
+    // Without a click it's an event of its own, which a plugin that ignores cancelled ones doesn't hear. Only the item's result counts.
+    for (way, results, pours) in [("lets", "DENY DEFAULT", true), ("denies", "DENY DENY", false), ("blocks", "DENY DEFAULT", true), ("refuses", "DENY DENY", false)] {
+        t.sets("water_bucket", [], way)
+        t.use_at(0.0f32, 39.0f32)
+        let said = t.hears()
+        t.cases += 1
+        let what = "a bucket with no click before it, the plugin {way}"
+        var want: List<String> = ["click 0 RIGHT_CLICK_BLOCK {results} true"]
+        if pours { want.push(String("empties 0 WATER_BUCKET false")) }
+        t.s.want(said == want, "{what}: {said.join("; ")}")
+        t.holds(what.copy(), String(water), pours)
+        t.hand(what, String(if pours { "bucket" } else { "water_bucket" }))
+    }
+
+    // A refused click counts for one packet on its own block. The next is asked about again.
+    t.sets("water_bucket", [], "once")
+    let first = t.clicks(99, 1, true)
+    t.cases += 1
+    t.s.want(first == ["click 0 RIGHT_CLICK_BLOCK DENY DENY true"], "the first behind a refused click: {first.join("; ")}")
+    t.holds(String("the first behind a refused click"), String(water), false)
+    t.use_at(0.0f32, 39.0f32)
+    let second = t.hears()
+    t.s.want(second == ["click 0 RIGHT_CLICK_BLOCK DENY DEFAULT true", "empties 0 WATER_BUCKET false"], "the second behind a refused click: {second.join("; ")}")
+    t.holds(String("the second behind a refused click"), String(water), true)
+
+    // Nor does it count for another block.
+    t.sets("water_bucket", [], "once")
+    t.click(99, 1)
+    t.use_at(-45.0f32, 29.8f32)
+    let other = t.hears()
+    t.cases += 1
+    t.s.want(other == ["click 0 RIGHT_CLICK_BLOCK DENY DENY true", "click 2 RIGHT_CLICK_BLOCK DENY DEFAULT true", "empties 2 WATER_BUCKET false"], "another block behind a refused click: {other.join("; ")}")
+    t.holds(String("another block behind a refused click"), String("block 2 100 2 water"), true)
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Denies.jar")
+    write(jar.copy(), plugin_jar("Denies", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "denies.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it") and not made.contains("never calls either"), made)
+    assert(build_plugin(dir.copy(), "native", String(NATIVE), "\"events\"", true, "1.193"), "building native needs calx")
+    var t = Scene { s: Server.start(dir.copy(), plugins: 2), ann: 0 }
+    t.console(["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamerule advance_weather false", "gamerule fire_spread_radius_around_player 0"])
+    t.ann = t.s.join("Ann")
+    t.console(["gamemode survival Ann", "fill -3 99 -3 4 99 6 grass_block", "tp Ann 0.5 100 0.5 0 39"])
+    t.s.rig.tick_n(2)
+    t.s.rig.accept_pending(t.ann)
+    t.s.rig.tick_n(2)
+
+    for u in uses() {
+        for way in ["lets", "denies", "allows", "blocks", "refuses"] {
+            let what = "{u.item} {u.before.join(", ")}, the plugin {way}"
+            t.sets(u.item.copy(), u.before.copy(), way)
+            let said = t.clicks(u.y, u.face, u.in_air)
+            t.cases += 1
+            let results = if way == "denies" { "ALLOW DENY false" } else if way == "blocks" { "DENY DEFAULT true" } else if way == "refuses" { "DENY DENY true" } else { "ALLOW DEFAULT false" }
+            let boat = u.item == "oak_boat"
+            var want: List<String> = ["click 0 RIGHT_CLICK_BLOCK {results}"]
+            // A boat asks once more before it's put down.
+            if boat and way != "denies" and way != "refuses" { want.push(want[0].copy()) }
+            t.s.want(said.filter(|l| l.starts_with("click")) == want, "{what}: {said.join("; ")}")
+            let happens = way == "lets" or way == "allows" or (way == "denies" and u.is_blocks) or (way == "blocks" and u.in_air and not boat)
+            t.holds(what.copy(), u.after.copy(), happens)
+            t.hand(what, if happens { u.left.copy() } else { u.had.copy() })
+        }
+    }
+
+    // What a block does by itself it still does, whatever she holds.
+    t.sets("stone 2", ["setblock 0 100 2 oak_door[half=lower,facing=south] strict", "setblock 0 101 2 oak_door[half=upper,facing=south] strict"], "denies")
+    _ = t.clicks(100, 2, false)
+    t.holds(String("a door with a stone in her hand"), String("block 0 100 2 oak_door[open=true]"), true)
+    t.hand(String("a door with a stone in her hand"), String("stone[count=2]"))
+    t.sets("stone 2", ["setblock 0 100 2 chest"], "denies")
+    let opened = t.clicks(100, 2, false)
+    t.s.want(opened.contains("opens CHEST"), "a chest with a stone in her hand: {opened.join("; ")}")
+    t.s.rig.send(t.ann, packet(ServerboundContainerClose { container_id: 1 }, State.Play))
+
+    // Where one of Calcite's own says it, by itself or after the other, the block doesn't take the item.
+    for way in ["lets", "denies"] {
+        t.sets("pumpkin_pie 3", ["setblock 0 100 2 composter"], way)
+        _ = t.clicks(100, 2, false)
+        t.cases += 1
+        t.holds("one of Calcite's own keeps the pie, the other {way}", String("block 0 100 2 composter[level=0]"), true)
+        t.hand("one of Calcite's own keeps the pie, the other {way}", String("pumpkin_pie[count=3]"))
+    }
+    behind(mut t)
+    t.s.want(t.cases == 69, "{t.cases} cases played and not 69")
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

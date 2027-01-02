@@ -1,0 +1,401 @@
+/// What a converted plugin tells one player's client and asks of it, on a live server (CAL-2835, D2584):
+/// the list of players, hearts, the compass, chat, completions, experience, beds and coming back, and
+/// what the server still knows of a player who left. Each command's lines are what the plugin read back,
+/// and the packets are what the client was sent.
+module test.plugin_java_client
+
+import protocol.chat.{ClientboundDisguisedChat, ClientboundPlayerChat, LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
+import protocol.play.{ClientboundSetHealth, ClientboundTabList, ServerboundPlayerInput}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer, named, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+command list
+  Player p = sender as Player
+  Player other = getServer().getPlayer("Cid")
+  p.setPlayerListName("§cBobby")
+  p.setPlayerListOrder(3)
+  log p.getPlayerListName(), p.getPlayerListOrder(), other.getPlayerListName()
+  log p.isListed(other), p.unlistPlayer(other), p.isListed(other), p.unlistPlayer(other), p.canSee(other), p.listPlayer(other), p.isListed(other)
+  p.setPlayerListName(null)
+  log p.getPlayerListName()
+command over
+  Player p = sender as Player
+  p.setPlayerListHeaderFooter("§aOver", "§x§0§1§b§0§f§b1§r online")
+command same
+  Player p = sender as Player
+  p.setPlayerListFooter("§x§0§1§b§0§f§b1§r online")
+command letter
+  Player p = sender as Player
+  p.setPlayerListFooter("§x§0§1§b§0§f§b2§r online")
+command head
+  Player p = sender as Player
+  p.setPlayerListHeader("§cOver")
+command hearts
+  Player p = sender as Player
+  log p.isHealthScaled(), p.getHealthScale()
+  p.setHealthScale(40.0)
+  log p.isHealthScaled(), p.getHealthScale(), p.getHealth()
+command asks
+  World world = getServer().getWorlds().get(0) as World
+  Cow cow = world.getEntitiesByClass(Cow.class).iterator().next() as Cow
+  log cow.getMaxHealth()
+command makes
+  World world = getServer().getWorlds().get(0) as World
+  Cow cow = world.getEntitiesByClass(Cow.class).iterator().next() as Cow
+  log cow.getAttribute(Attribute.MAX_HEALTH).getValue()
+command plain
+  Player p = sender as Player
+  p.setHealthScaled(false)
+  log p.isHealthScaled(), p.getHealthScale()
+  p.sendHealthUpdate()
+command compass
+  Player p = sender as Player
+  log p.getCompassTarget().toVector()
+  p.setCompassTarget(new Location(p.getWorld(), 5.7, 70.0, 3.2))
+  log p.getCompassTarget().toVector(), p.getCompassTarget().getWorld().getName()
+command talk
+  Player p = sender as Player
+  p.chat("good morning")
+  p.sendMessage("and after it")
+  log "said it"
+  p.chat("/calledbychat")
+command babbles
+  Player p = sender as Player
+  for String s : Collections.nCopies(30, "a")
+    p.chat(s)
+  end
+  p.chat("")
+  p.chat("  ")
+  p.chat("b".repeat(300))
+  log "still here", p.isOnline()
+command calledbychat
+  log "called by", sender.getName()
+command lost
+  Player p = sender as Player
+  p.chat("/nosuch thing")
+  p.sendMessage("and after it")
+  log "typed it"
+on UnknownCommandEvent
+  log "nobody has", e.getCommandLine()
+command words
+  Player p = sender as Player
+  p.addCustomChatCompletions(Collections.singletonList("sword"))
+  p.updateCommands()
+  p.saveData()
+command points
+  Player p = sender as Player
+  p.setExperienceLevelAndProgress(353)
+  log p.getLevel(), p.getExpToLevel(), p.calculateTotalExperiencePoints()
+  p.sendExperienceChange(0.5f, 7)
+  log p.getLevel()
+command screen
+  Player p = sender as Player
+  p.sendOpLevel(4)
+  p.showElderGuardian(true)
+  p.sendPotionEffectChange(getServer().getPlayer("Cid"), new PotionEffect(PotionEffectType.SPEED, 200, 1))
+  p.sendPotionEffectChangeRemove(getServer().getPlayer("Cid"), PotionEffectType.SPEED)
+command client
+  Player p = sender as Player
+  log p.getAddress().getHostString(), p.getAddress().equals(p.spigot().getRawAddress())
+  log p.getPreviousGameMode(), p.getIdleDuration().toMinutes(), p.getHAProxyAddress()
+  log p.getCurrentInput().isForward(), p.getCurrentInput().isBackward(), p.getCurrentInput().isSneak()
+command small
+  Player p = sender as Player
+  p.setExhaustion(1.5f)
+  p.setEnchantmentSeed(77)
+  p.setArrowsInBody(3)
+  p.setBeeStingersInBody(2)
+  p.setWardenWarningLevel(2)
+  log p.getExhaustion(), p.getEnchantmentSeed(), p.getArrowsInBody(), p.getBeeStingersInBody(), p.getWardenWarningLevel(), p.getCooldownPeriod()
+  p.resetCooldown()
+  log p.getAttackCooldown()
+command counted
+  Player p = sender as Player
+  p.setStatistic(Statistic.JUMP, 5)
+  p.incrementStatistic(Statistic.JUMP)
+  p.setStatistic(Statistic.MINE_BLOCK, Material.STONE, 4)
+  p.decrementStatistic(Statistic.MINE_BLOCK, Material.STONE, 1)
+  p.incrementStatistic(Statistic.KILL_ENTITY, EntityType.PIG, 2)
+  log p.getStatistic(Statistic.JUMP), p.getStatistic(Statistic.MINE_BLOCK, Material.STONE), p.getStatistic(Statistic.KILL_ENTITY, EntityType.PIG), p.getStatistic(Statistic.KILL_ENTITY, EntityType.COW)
+command home
+  Player p = sender as Player
+  log p.getRespawnLocation(), p.getLastDeathLocation()
+  p.setRespawnLocation(new Location(p.getWorld(), 12.5, 100.0, 1.5), true)
+  log p.getRespawnLocation().toVector(), p.getPotentialRespawnLocation().toVector()
+command sleep
+  Player p = sender as Player
+  log p.sleep(new Location(p.getWorld(), 2.5, 100.0, 0.5), true), p.isSleeping(), p.getSleepTicks(), p.isDeeplySleeping()
+  log p.getBedLocation().toVector()
+  p.wakeup(false)
+  log p.isSleeping()
+  p.wakeup(false)
+command look
+  Player p = sender as Player
+  p.setGameMode(GameMode.SPECTATOR)
+  p.setSpectatorTarget(getServer().getPlayer("Cid"))
+  log p.getSpectatorTarget().getName()
+  p.setSpectatorTarget(null)
+  log p.getSpectatorTarget()
+  p.setGameMode(GameMode.SURVIVAL)
+command gone
+  OfflinePlayer o = getServer().getOfflinePlayer("Bob")
+  log o.isOnline(), o.getLocation().toVector(), o.getLastDeathLocation().toVector(), o.getRespawnLocation().toVector()
+  log o.getStatistic(Statistic.JUMP), o.getStatistic(Statistic.MINE_BLOCK, Material.STONE), o.getStatistic(Statistic.KILL_ENTITY, EntityType.PIG)
+  o.setStatistic(Statistic.JUMP, 1)
+command cookie
+  Player p = sender as Player
+  p.storeCookie(new NamespacedKey(this, "seen"), "yes".getBytes())
+  p.transfer("example.org", 25566)
+command ban
+  getServer().getPlayer("Bob").banPlayer("enough")
+  log getServer().getOfflinePlayer("Bob").isBanned()
+on AsyncPlayerChatEvent
+  log "said", e.getPlayer().getName(), e.getMessage()
+on PlayerDeathEvent
+  e.getEntity().spigot().respawn()
+on PlayerRespawnEvent
+  log "back at", e.getRespawnLocation().getBlockX(), e.getRespawnLocation().getBlockZ()
+"#
+
+struct Scene {
+    s: Server
+    bob: usize
+    cid: usize
+}
+
+impl Scene {
+    /// What the plugin logs as the player `at` runs `line`, and by a few ticks after it.
+    fn said(mut self, at: usize, line: str) -> List<String> {
+        self.s.listen()
+        self.s.log.clear()
+        _ = self.s.sent(self.bob)
+        _ = self.s.sent(self.cid)
+        self.s.rig.send(at, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+        self.s.rig.tick_n(6)
+        self.s.listen()
+        assert(self.s.faults.is_empty(), "{line}: faults: {self.s.faults}")
+        return self.s.log.map(|l| l.trim_prefix("[client] ").copy())
+    }
+
+    fn says(mut self, at: usize, line: str, wanted: List<str>) {
+        let got = self.said(at, line)
+        self.s.want(got == wanted.map(|w| String(w)), "{line}: {got}, not {wanted}")
+    }
+
+    /// The client `at` takes where it was put, loaded.
+    fn settle(mut self, at: usize) {
+        self.s.rig.tick_n(2)
+        self.s.rig.accept_pending(at)
+        self.s.rig.send(at, named("player_loaded", Writer.new()))
+        self.s.rig.tick_n(3)
+    }
+}
+
+impl Scene {
+    /// Each of `wanted` is among what the player `at` was sent since their last command, in that order.
+    fn told(mut self, what: str, at: usize, wanted: List<str>) -> List<(String, List<u8>)> {
+        let sent = self.s.sent(at)
+        var n: usize = 0
+        for (name, _) in sent {
+            if n < wanted.len() and name == wanted[n] { n += 1 }
+        }
+        self.s.want(n == wanted.len(), "{what}: no {wanted[n.min(wanted.len() - 1)]} among {sent.map(|p| p.0.copy())}")
+        return sent
+    }
+}
+
+// The header and footer in each packet that has them.
+fn lists(sent: List<(String, List<u8>)>) -> List<String> {
+    var out = List<String>()
+    for (name, body) in sent {
+        if name != "tab_list" { continue }
+        var r = Reader.new(body.copy())
+        let p = ClientboundTabList.read(mut r)!
+        out.push("{p.header.to_json()} {p.footer.to_json()}")
+    }
+    return out
+}
+
+fn hearts(sent: List<(String, List<u8>)>) -> f32 {
+    var last = -1.0f32
+    for (name, body) in sent {
+        if name != "set_health" { continue }
+        var r = Reader.new(body.copy())
+        last = ClientboundSetHealth.read(mut r)!.health
+    }
+    return last
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Client.jar")
+    write(jar, plugin_jar("Client", PLUGIN))!
+    let report = convert(calx, [jar], join(plugins, "client.calcite"))
+    assert(not report.contains("aren't there") and not report.contains("never tells it"), report)
+
+    var s = Server.start(dir.copy())
+    s.keep_players(dir.copy())
+    let bob = s.join("Bob")
+    let cid = s.join("Cid")
+    var h = Scene { s: s, bob: bob, cid: cid }
+    for line in ["gamerule respawn_radius 0", "gamerule natural_health_regeneration false", "gamemode creative @a", "gamemode survival @a", "fill -3 99 -3 30 99 5 stone", "fill -3 100 -3 30 106 5 air",
+        "setworldspawn 0 100 0", "setblock 2 100 0 red_bed[part=foot,facing=east]", "setblock 3 100 0 red_bed[part=head,facing=east]", "tp Bob 0.5 100 0.5 0 0", "tp Cid 4.5 100 2.5 90 0"] {
+        h.s.rig.console(line)
+    }
+    for at in [bob, cid] { h.settle(at) }
+
+    h.says(bob, "list", ["§cBobby 3 Cid", "true true false false true true true", "Bob"])
+    _ = h.told("Bob's own list", bob, ["player_info_update", "player_info_update", "player_info_update", "player_info_update"])
+    _ = h.told("Cid's list", cid, ["player_info_update", "player_info_update"])
+
+    // Over and under the list, both each time, also when only one letter is new or nothing is.
+    var texts = List<String>()
+    for line in ["over", "same", "letter", "letter", "head", "same"] {
+        h.says(bob, line, [])
+        texts.extend(lists(h.s.sent(bob)))
+    }
+    let (green, red) = ("\{\"text\":\"Over\",\"color\":\"green\"\}", "\{\"text\":\"Over\",\"color\":\"red\"\}")
+    let one = "\{\"text\":\"\",\"extra\":[\{\"text\":\"1\",\"color\":\"#01B0FB\"\},\" online\"]\}"
+    let two = one.replace("\"1\"", "\"2\"")
+    let shown: List<String> = ["{green} {one}", "{green} {one}", "{green} {two}", "{green} {two}", "{red} {two}", "{red} {one}"]
+    h.s.want(texts == shown, "the texts of the list:\n{texts.join("\n")}\nand not\n{shown.join("\n")}")
+
+    h.says(bob, "hearts", ["false 20.0", "true 40.0 20.0"])
+    let scaled = h.told("forty hearts' halves", bob, ["update_attributes", "set_health"])
+    h.s.want(hearts(scaled) == 40.0f32, "a full bar of 40: {hearts(scaled)}")
+    h.says(bob, "plain", ["false 40.0"])
+    let plain = h.s.sent(bob)
+    h.s.want(hearts(plain) == 20.0f32, "their own health again: {hearts(plain)}")
+
+    // The first who asks for an attribute of a mob's has it made, and clients hear of it, but not by asking for its value.
+    h.s.rig.console("summon cow 2.5 100 3.5 \{NoAI:1b\}")
+    h.s.rig.tick_n(3)
+    h.says(bob, "asks", ["10.0"])
+    let quiet = h.s.sent(bob)
+    h.s.want(not quiet.any(|p| p.0 == "update_attributes"), "a value alone: {quiet.map(|p| p.0.copy())}")
+    h.says(bob, "makes", ["10.0"])
+    _ = h.told("the cow's health", bob, ["update_attributes"])
+    h.says(bob, "makes", ["10.0"])
+    let known = h.s.sent(bob)
+    h.s.want(not known.any(|p| p.0 == "update_attributes"), "made once: {known.map(|p| p.0.copy())}")
+    h.s.rig.console("kill @e[type=cow]")
+
+    h.says(bob, "compass", ["0.0,100.0,0.0", "5.0,70.0,3.0 world"])
+    _ = h.told("the compass", bob, ["set_default_spawn_position"])
+
+    // Whatever a plugin has him say isn't his spam: thirty at once, two blanks and 300 letters all come, and an empty one is nothing (round 161).
+    let babbled = h.said(bob, "babbles")
+    h.s.want(babbled.len() == 33 and babbled[32] == "still here true", "what's heard of thirty-three: {babbled}")
+    var lines: List<String> = []
+    for (name, body) in h.s.sent(cid) {
+        if name != "disguised_chat" { continue }
+        var r = Reader.new(body.copy())
+        lines.push(ClientboundDisguisedChat.read(mut r)!.message.to_json())
+    }
+    var all: List<String> = []
+    for _ in 0..30 { all.push("\"a\"") }
+    all.extend([String("\"  \""), "\"{"b".repeat(300)}\""])
+    h.s.want(lines == all, "what Cid gets of it: {lines}")
+
+    // The plugin's own listeners hear of it before `chat` returns, and so do the players, as a message without a sender.
+    h.says(bob, "talk", ["said Bob good morning", "said it", "called by Bob"])
+    let heard = h.s.sent(cid)
+    h.s.want(heard.any(|p| p.0 == "disguised_chat") and not heard.any(|p| p.0 == "player_chat"), "Cid hears Bob: {heard.map(|p| p.0.copy())}")
+    // To the letter as Paper 26.4.1 sends it (round 154): the plain text, the type `minecraft:chat`, which is number 0, and their name alone.
+    for (name, body) in heard {
+        if name != "disguised_chat" { continue }
+        var r = Reader.new(body.copy())
+        let line = ClientboundDisguisedChat.read(mut r)!
+        let parts = (line.message.to_json(), line.chat_type.chat_type, line.chat_type.name.to_json(), line.chat_type.target_name == none)
+        h.s.want(parts == (String("\"good morning\""), 0, String("\"Bob\""), true), "what Cid's sent: {parts}")
+    }
+    _ = h.told("what Bob says before what he's told", bob, ["disguised_chat", "system_chat"])
+    // So is his name in what he types himself (rounds 93 and 97).
+    h.s.rig.send(bob, packet(ServerboundChat { message: "hello there", time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+    h.s.rig.tick_n(3)
+    let typed = h.s.sent(cid).filter(|p| p.0 == "player_chat")
+    h.s.want(typed.len() == 1, "what Bob types: {typed.len()} lines")
+    for (_, body) in typed {
+        var r = Reader.new(body.copy())
+        let line = ClientboundPlayerChat.read(mut r)!
+        h.s.want(line.body.content == "hello there" and line.unsigned_content == none and line.chat_type.name.to_json() == "\"Bob\"", "whose line it is: {line.chat_type.name.to_json()}")
+    }
+    // So it is with a command that nobody has.
+    h.says(bob, "lost", ["nobody has nosuch thing", "typed it"])
+    let answers = h.s.told(bob)
+    h.s.want(answers.len() == 2 and answers[0].contains("command.unknown.command") and answers[1].contains("and after it"), "what Bob's told: {answers}")
+
+    h.says(bob, "words", [])
+    _ = h.told("words and commands", bob, ["custom_chat_completions", "commands"])
+
+    h.says(bob, "points", ["16 42 353", "16"])
+    _ = h.told("experience", bob, ["set_experience"])
+    h.says(bob, "screen", [])
+    _ = h.told("their screen", bob, ["entity_event", "game_event", "update_mob_effect", "remove_mob_effect"])
+
+    // A command goes before the packets of its tick.
+    h.s.rig.send(bob, packet(ServerboundPlayerInput { flags: 33u8 }, State.Play))
+    h.s.rig.tick_n(2)
+    h.says(bob, "client", ["127.0.0.1 true", "CREATIVE 0 null", "true false true"])
+    h.s.rig.send(bob, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    let small = h.said(bob, "small")
+    h.s.want(small.len() == 2 and small[0] == "1.5 77 3 2 2 5.0" and small[1].starts_with("0."), "small: {small}")
+    h.says(bob, "counted", ["6 3 2 0"])
+
+    // Killed, they come back where the plugin said, without a click.
+    h.says(bob, "home", ["null null", "12.5,100.1,1.5 12.0,100.0,1.0"])
+    h.s.log.clear()
+    h.s.rig.console("kill Bob")
+    h.settle(bob)
+    h.s.listen()
+    let back = h.s.log.copy()
+    h.s.want(back.any(|l| l.contains("back at 12 1")), "back: {back}")
+    let health = answer(mut h.s.rig, "data get entity Bob Health")
+    h.s.want(health.contains("20.0f"), "alive again: {health}")
+
+    h.s.rig.console("time set midnight")
+    h.s.rig.console("tp Bob 1.5 100 1.5 0 0")
+    h.settle(bob)
+    let sleep = h.said(bob, "sleep")
+    h.s.want(sleep.len() == 4 and sleep[0] == "true true 0 false" and sleep[1].ends_with(",100.0,0.0") and sleep[2] == "false" and sleep[3].contains("Cannot wakeup if not sleeping"), "sleep: {sleep}")
+    h.says(bob, "look", ["Cid", "null"])
+    _ = h.told("another's eyes", bob, ["set_camera", "set_camera"])
+
+    // Bob leaves, and what they saved answers for them.
+    h.s.rig.console("tp Bob 7.5 100 1.5 0 0")
+    h.settle(bob)
+    h.s.rig.net.close(h.s.rig.clients[bob].conn)
+    h.s.rig.clients[bob].closed = true
+    h.s.rig.settle()
+    h.s.rig.tick_n(3)
+    let gone = h.said(cid, "gone")
+    h.s.want(gone.len() == 3 and gone[0] == "false 7.5,100.0,1.5 0.0,100.0,0.0 12.5,100.1,1.5" and gone[1] == "6 3 2" and gone[2].contains("UnsupportedOperationException"), "gone: {gone}")
+
+    let again = h.s.join("Bob")
+    h.bob = again
+    h.settle(again)
+    h.says(again, "cookie", [])
+    _ = h.told("a cookie and a new server", again, ["store_cookie", "transfer"])
+    h.says(cid, "ban", ["true"])
+    let is_out = h.s.rig.clients[again].closed
+    h.s.want(is_out, "Bob is out")
+
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

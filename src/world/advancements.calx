@@ -239,6 +239,8 @@ pub struct Advancements {
     name_sets: Map<usize, Set<String>> = Map<usize, Set<String>>()
     // Whether any rewards a function (CAL-2571).
     function_rewards: bool = false
+    // How many there were once each was last laid out where it is, 0 for where the packs had it.
+    laid_out: List<usize> = List<usize>()
 }
 
 // Where an advancement's parent is: it names none, it names one that isn't there, or its place.
@@ -375,6 +377,29 @@ impl Advancements {
         out.trigger_order = some(to)
         out.empty_tag = some(empty_tag)
         return out
+    }
+
+    /// These with `more` after them, which plugins load while the server runs (CAL-2839). Each keeps
+    /// its place, so what holds one of the old ones by its place goes on with these. Those that are
+    /// still without their parent stay out of the tree.
+    pub fn with(self, more: List<Shared<Advancement>>) -> Advancements {
+        var all = self.all.copy()
+        for a in more {
+            all.push(a.value.copy())
+        }
+        var unlogged = List<Entry>()
+        var out = Advancements.made(all, mut unlogged)
+        for i in 0..out.all.len() {
+            let is_old = i < self.all.len()
+            let stays = is_old and self.x[i] == out.x[i] and self.y[i] == out.y[i]
+            out.laid_out.push(if not stays { out.all.len() } else if i < self.laid_out.len() { self.laid_out[i] } else { 0 })
+        }
+        return out
+    }
+
+    /// Whether the advancement `i` was laid out anew since there were only `count`.
+    pub fn moved_since(self, i: usize, count: usize) -> bool {
+        return i < self.laid_out.len() and self.laid_out[i] > count
     }
 
     /// Whether any of them rewards a function, which runs as it's granted, in a player's tick or
@@ -1398,6 +1423,9 @@ pub struct PlayerAdvancements {
     muted_mask: List<u64> = List<u64>()
     muted_counts: OpenHashMap<usize, usize> = OpenHashMap<usize, usize>()
     muted_gen: u64 = 1u64
+    /// The criteria just obtained that plugins still have a say in, each with its advancement's place. They're
+    /// listened for till that's settled.
+    asked: Set<(usize, String)> = Set<(usize, String)>()
     // How many times a criterion's been listened for again, as only that adds a listener.
     listen_gen: u64 = 0u64
 }
@@ -1449,7 +1477,7 @@ impl PlayerAdvancements {
     /// progress among what's changed and its tree to be looked at again; then, as `fresh`, each
     /// one's criteria listened for in the registry's order.
     pub fn loaded(a: Advancements, json: Json?, path: String, lines: mut List<Entry>) -> PlayerAdvancements {
-        var out = PlayerAdvancements.empty(a)
+        var found = List<(usize, Progress?)>()
         if let value = json {
             match read_data(value) {
                 ok(read_raw) => {
@@ -1470,22 +1498,33 @@ impl PlayerAdvancements {
                             lines.push(Entry.warn("Ignored advancement '{id}' in progress file {path} - it doesn't exist anymore?"))
                             continue
                         }
-                        var started = read[k].1.take() ?? Progress()
-                        if let named = a.name_sets.find(at) {
-                            started.update_with_name_set(a.req_names[at], named)
-                        } else {
-                            started.update_with_names(a.req_names[at])
-                        }
-                        let done = started.is_done(a.all[at])
-                        out.progress[at] = some(Shared(started))
-                        out.started.push(at)
-                        out.loaded_order.push(at)
-                        out.changed.insert(adv_key(a, at))
-                        out.mark_visibility(a, at, done)
+                        found.push((at, read[k].1.take()))
                     }
                 },
                 err(_) => lines.push(Entry.error("Couldn't parse player advancements in {path}")),
             }
+        }
+        return PlayerAdvancements.with_progress(a, found)
+    }
+
+    // A player's advancements with the progress `found` in those at their places, in its order.
+    fn with_progress(a: Advancements, given: own List<(usize, Progress?)>) -> PlayerAdvancements {
+        var out = PlayerAdvancements.empty(a)
+        var found = given
+        for k in 0..found.len() {
+            let at = found[k].0
+            var started = found[k].1.take() ?? Progress()
+            if let named = a.name_sets.find(at) {
+                started.update_with_name_set(a.req_names[at], named)
+            } else {
+                started.update_with_names(a.req_names[at])
+            }
+            let done = started.is_done(a.all[at])
+            out.progress[at] = some(Shared(started))
+            out.started.push(at)
+            out.loaded_order.push(at)
+            out.changed.insert(adv_key(a, at))
+            out.mark_visibility(a, at, done)
         }
         out.all_started = true
         if let dl = a.default_listeners {
@@ -1707,8 +1746,63 @@ impl PlayerAdvancements {
         return out
     }
 
+    /// Takes in the advancements at the end of `a` that came since these were made, `Advancements.with`
+    /// (CAL-2839): what's listened for is worked out again from everyone's, and each new one's tree is
+    /// looked at as the next update is sent. That's a whole new one, as a player's first is, where one
+    /// their client shows has been laid out somewhere else, as it can't move one.
+    pub fn catch_up(mut self, a: Advancements) {
+        let had = self.progress.len()
+        if had >= a.all.len() or not self.all_started {
+            return
+        }
+        var found = List<(usize, Progress?)>()
+        var is_in = Set<usize>()
+        var order = self.loaded_order.copy()
+        for i in 0..had {
+            order.push(i)
+        }
+        for i in order {
+            if is_in.contains(i) {
+                continue
+            }
+            is_in.insert(i)
+            if let b = self.progress[i] {
+                if b.value.has_progress() {
+                    found.push((i, some(b.value.copy())))
+                }
+            }
+        }
+        var next = PlayerAdvancements.with_progress(a, found)
+        next.last_tab = self.last_tab.copy()
+        next.muted_gen = self.muted_gen + 1u64
+        var has_moved = false
+        for i in 0..had {
+            if self.visible[i] and a.moved_since(i, had) {
+                has_moved = true
+            }
+        }
+        if not has_moved {
+            next.first = self.first
+            next.changed = self.changed.copy()
+            next.roots = self.roots.copy()
+            for i in 0..had {
+                next.visible[i] = self.visible[i]
+            }
+        }
+        for i in had..a.all.len() {
+            let done = next.done[i]
+            next.mark_visibility(a, i, done)
+        }
+        // What's shown came from the old one, and one of the old ones may have its first child now, so the
+        // next update looks at the marked trees whole.
+        next.leaf_vis_reset = true
+        next.dirty_leaves.clear()
+        self = next
+    }
+
     /// `getOrStartProgress` of the advancement `i`: its progress, started where it wasn't.
     pub fn start(mut self, a: Advancements, i: usize) {
+        self.catch_up(a)
         if self.progress[i] != none {
             return
         }
@@ -1720,6 +1814,7 @@ impl PlayerAdvancements {
 
     /// Whether the advancement `i` is done, its progress started if it wasn't.
     pub fn is_done(mut self, a: Advancements, i: usize) -> bool {
+        self.catch_up(a)
         if self.progress[i] == none and self.all_started {
             return false
         }
@@ -1756,13 +1851,26 @@ impl PlayerAdvancements {
         return i < self.done.len() and self.done[i]
     }
 
+    /// The progress in the advancement `i` as it is, without starting it.
+    pub fn progress_now(self, a: Advancements, i: usize) -> Progress {
+        if i < self.progress.len() {
+            if let b = self.progress[i] { return b.value.copy() }
+        }
+        var p = Progress()
+        p.update(a.all[i])
+        return p
+    }
+
     /// The advancement `i`'s criteria in its progress' order, each with when it was obtained, in
     /// milliseconds since the epoch, or `none` where it hasn't been, without starting it.
     pub fn criteria_now(self, a: Advancements, i: usize) -> List<(String, i64?)> {
         var out = List<(String, i64?)>()
-        if let b = self.progress[i] {
-            for (name, at) in b.value.criteria { out.push((name.copy(), at)) }
-            return out
+        // One that plugins loaded since theirs was made is past its end (CAL-2839).
+        if i < self.progress.len() {
+            if let b = self.progress[i] {
+                for (name, at) in b.value.criteria { out.push((name.copy(), at)) }
+                return out
+            }
         }
         // As `start` would make it, so the order is the same before and after.
         var p = Progress()
@@ -1788,11 +1896,13 @@ impl PlayerAdvancements {
     /// Whether the advancement `i`'s criterion `name` is obtained, `getCriterion`'s `isDone`,
     /// without starting it, or `none` where it has no such criterion (CAL-165).
     pub fn criterion_done(self, a: Advancements, i: usize, name: String) -> bool? {
-        if let b = self.progress[i] {
-            if let cur = b.value.criteria.find(name) {
-                return some(cur != none)
+        if i < self.progress.len() {
+            if let b = self.progress[i] {
+                if let cur = b.value.criteria.find(name) {
+                    return some(cur != none)
+                }
+                return none
             }
-            return none
         }
         if a.has_criterion(i, name) {
             return some(false)
@@ -2248,6 +2358,68 @@ impl PlayerAdvancements {
         return out
     }
 
+    /// The start of an `award` that plugins can undo: the criterion's obtained, and nothing else has come of it
+    /// till `settle`, so one a plugin refuses each time it comes, as the game's own `minecraft:tick` does every
+    /// tick, costs next to nothing (CAL-2835).
+    pub fn propose(mut self, a: Advancements, i: usize, criterion: String, now: i64) -> Awarded {
+        var out = Awarded()
+        self.start(a, i)
+        // Copied only where it changes, as `award` does.
+        let kept = self.progress[i].copy()!
+        let had = kept.value.criteria.find(criterion) else return out
+        if had != none { return out }
+        var p = kept.value.copy()
+        out.granted = p.grant(criterion, now)
+        if out.granted {
+            // What's awarded while plugins have their say has to know it's done already.
+            let done = p.is_done(a.all[i])
+            out.finished = done and not self.done[i]
+            _ = self.set_done(a, i, done)
+            self.progress[i] = some(Shared(p))
+        }
+        if out.finished { self.completed_snapshot = none }
+        if out.granted { self.asked.insert((i, criterion.copy())) }
+        return out
+    }
+
+    /// The rest of the `award` that `propose` began, once it stands. `finished` is what that said.
+    pub fn settle(mut self, a: Advancements, i: usize, criterion: String, finished: bool) {
+        self.asked.remove((i, criterion.copy()))
+        self.start(a, i)
+        let kept = self.progress[i].copy()!
+        let done = kept.value.is_done(a.all[i])
+        self.unregister(a, i, kept.value, done)
+        self.changed.insert(adv_key(a, i))
+        if finished {
+            self.completed_snapshot = none
+            self.mark_visibility(a, i, done)
+            // It has counted as done since `propose`, so nothing changed in that.
+            self.look_at_leaf(a, i)
+        }
+    }
+
+    /// The criterion that `propose` gave taken back, which leaves all as it was before that. After a reload made
+    /// their progress anew it's a `revoke`, as the new one took it for one that stands.
+    pub fn withdraw(mut self, a: Advancements, i: usize, criterion: String) {
+        let key = (i, criterion.copy())
+        if not self.asked.contains(key) {
+            _ = self.revoke(a, i, criterion)
+            return
+        }
+        self.asked.remove(key)
+        self.start(a, i)
+        var p = self.progress[i]!.value.copy()
+        _ = p.revoke(criterion)
+        _ = self.set_done(a, i, p.is_done(a.all[i]))
+        self.progress[i] = some(Shared(p))
+        self.completed_snapshot = none
+        // Something else in its tree may have had it shown meanwhile.
+        if self.visible[i] and a.display_kind[i] == UNDISPLAYED_LEAF and not self.done[i] {
+            self.look_at_leaf(a, i)
+            self.roots.insert(adv_key(a, a.root_of[i]))
+        }
+    }
+
     /// `revoke`: the criterion `criterion` of the advancement `i` no longer obtained, if it was;
     /// listened for again, and its tree's showing looked at again once it's no longer done.
     pub fn revoke(mut self, a: Advancements, i: usize, criterion: String) -> bool {
@@ -2283,24 +2455,34 @@ impl PlayerAdvancements {
 
     // `markForVisibilityUpdate`: the root of the advancement `i`'s tree, where it's in one.
     fn mark_visibility(mut self, a: Advancements, i: usize, done: bool) {
-        let was_done = self.done[i]
+        if self.set_done(a, i, done) { self.look_at_leaf(a, i) }
+        if not a.placed[i] {
+            return
+        }
+        self.roots.insert(adv_key(a, a.root_of[i]))
+    }
+
+    // Sets whether the advancement `i` is done, and counts it with its parent's done leaves if it's a
+    // leaf without a display. Whether that changed.
+    fn set_done(mut self, a: Advancements, i: usize, done: bool) -> bool {
+        if self.done[i] == done { return false }
         self.done[i] = done
-        if was_done != done and i < a.display_kind.len() and a.display_kind[i] == UNDISPLAYED_LEAF {
+        if i < a.display_kind.len() and a.display_kind[i] == UNDISPLAYED_LEAF {
             if let p = a.parents[i] {
                 if done {
                     self.leaf_done_count[p] += 1u32
                 } else if self.leaf_done_count[p] > 0u32 {
                     self.leaf_done_count[p] -= 1u32
                 }
-                if not self.leaf_vis_reset {
-                    self.dirty_leaves.push(i)
-                }
             }
         }
-        if not a.placed[i] {
-            return
-        }
-        self.roots.insert(adv_key(a, a.root_of[i]))
+        return true
+    }
+
+    // The next update looks at whether the advancement `i` is shown, if it's a leaf without a display.
+    fn look_at_leaf(mut self, a: Advancements, i: usize) {
+        if self.leaf_vis_reset or i >= a.display_kind.len() or a.display_kind[i] != UNDISPLAYED_LEAF { return }
+        if a.parents[i] != none { self.dirty_leaves.push(i) }
     }
 
     /// The player's client has started over and knows none of them: the next `flush` sends all
@@ -2316,9 +2498,10 @@ impl PlayerAdvancements {
         }
     }
 
-    /// Whether `flush` has any pending visibility or progress updates to compute and send.
-    pub fn needs_flush(self) -> bool {
-        return self.first or not self.roots.is_empty() or not self.changed.is_empty()
+    /// Whether `flush` has any pending visibility or progress updates to compute and send, with as many
+    /// as `count` advancements now.
+    pub fn needs_flush(self, count: usize) -> bool {
+        return self.first or not self.roots.is_empty() or not self.changed.is_empty() or (self.all_started and self.progress.len() < count)
     }
 
     /// `flushDirty`: where it's their first or anything's changed, each marked tree's showing
@@ -2326,6 +2509,7 @@ impl PlayerAdvancements {
     /// there's anything in it, written with `streams` against `r`, with `show`.
     pub fn flush(mut self, a: Advancements, show: bool, streams: Streams, r: Registries) -> SentAdvancements? {
         var sent: SentAdvancements? = none
+        self.catch_up(a)
         if self.first or not self.roots.is_empty() or not self.changed.is_empty() {
             var added = JavaHashSet<AdvKey>()
             var removed = JavaHashSet<AdvKey>()

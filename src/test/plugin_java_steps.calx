@@ -1,0 +1,103 @@
+/// Whose game event it is, for a converted plugin on a live server (CAL-2839): the entity is there to be read in the
+/// middle of the level's own work, its place, its health and an item's stack, and a listener that changes it or
+/// removes it has that done once the level is through.
+module test.plugin_java_steps
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String does
+enable
+  does = "nothing"
+on GenericGameEvent
+  String what = e.getEvent().getKey().getKey()
+  if Objects.nonNull(e.getEntity())
+    Entity one = e.getEntity()
+    if Cow.class.isInstance(one)
+      Cow cow = one as Cow
+      log "cow", what, cow.isDead(), cow.isValid(), cow.getHealth(), cow.getLocation().getBlockX(), cow.getCustomName()
+      if does.equals("rename")
+        cow.setCustomName("Berta")
+      end
+      if does.equals("remove")
+        cow.remove()
+      end
+      if does.equals("hurt")
+        cow.damage(1000.0)
+      end
+    end
+    if Item.class.isInstance(one)
+      log "item", what, (one as Item).getItemStack().getType(), (one as Item).getItemStack().getAmount(), one.isDead()
+    end
+  end
+command rename
+  does = "rename"
+command remove
+  does = "remove"
+command hurt
+  does = "hurt"
+command nothing
+  does = "nothing"
+"#
+
+fn told(s: mut Server, lines: List<str>, ticks: i32) -> List<String> {
+    s.log.clear()
+    for l in lines { s.rig.console(l) }
+    s.rig.tick_n(ticks)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[steps] ")).map(|l| l.trim_prefix("[steps] ").copy())
+}
+
+fn cows(s: mut Server) -> String {
+    return answer_fast(mut s.rig, String("execute if entity @e[type=minecraft:cow]"))
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Steps.jar")
+    write(jar, plugin_jar("Steps", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "steps.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var s = Server.start(dir.copy())
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    _ = s.join("Ann")
+    s.rig.tick_n(5)
+
+    let lands = "summon minecraft:cow 5.5 -57 0.5"
+    let falls = told(mut s, [lands], 30)
+    s.want(falls.any(|l| l == "cow hit_ground false true 10.0 5 null"), "a cow that lands: {falls}")
+
+    // An item in water.
+    let splashes = told(mut s, ["fill 8 -61 0 9 -61 1 minecraft:water", #"summon minecraft:item 9.0 -57 1.0 {Item:{id:"minecraft:diamond",count:3}}"#], 40)
+    s.want(splashes.any(|l| l == "item splash DIAMOND 3 false"), "an item that falls in water: {splashes}")
+
+    // What a listener does to it.
+    _ = told(mut s, ["kill @e[type=!minecraft:player]", "rename"], 3)
+    let renamed = told(mut s, [lands], 30)
+    s.want(renamed.any(|l| l == "cow hit_ground false true 10.0 5 null"), "before it's renamed: {renamed}")
+    let name = answer_fast(mut s.rig, String("data get entity @e[type=minecraft:cow,limit=1] CustomName"))
+    s.want(name.contains("Berta"), "renamed: {name}")
+    for how in ["remove", "hurt"] {
+        _ = told(mut s, ["nothing", "kill @e[type=!minecraft:player]"], 25)
+        for _ in 0..5 { s.rig.console(lands) }
+        _ = told(mut s, [how], 40)
+        let left = cows(mut s)
+        s.want(left.contains("failed"), "{how}: {left}")
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

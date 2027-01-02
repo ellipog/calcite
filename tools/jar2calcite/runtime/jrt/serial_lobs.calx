@@ -1,0 +1,486 @@
+module jrt.serial_lobs
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chars.{char_array, from_units, give, str_at, units_of}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{CHAR_ARRAY_READER, MYSQL_BLOB, MYSQL_CLOB, SERIAL_BLOB, SERIAL_CLOB, SERIAL_EXCEPTION, SQLEXCEPTION}
+import jrt.data.{Data}
+import jrt.mysql_clobs as mysql
+import jrt.mysql_rows.{blob_bytes}
+import jrt.sql.{sql_error}
+import jrt.streams_io.{new_input}
+import jrt.streams_more.{chars_reader_init}
+import jrt.vm.{Vm}
+
+// `SerialBlob` and `SerialClob`, which hold their bytes or their text themselves. Where they differ from
+// what Java's documentation says, such as in a search that goes on past what doesn't fit, they do what
+// Java does.
+
+// Both have the `Blob` or `Clob` they were made of as their reference, and how long they were at first and
+// whether they're freed as their numbers.
+const OF: usize = 0
+const FIRST: usize = 0
+const IS_FREED: usize = 1
+
+fn wrong(vm: mut Vm, words: str) -> Thrown {
+    return sql_error(mut vm, SERIAL_EXCEPTION, String(words), "")
+}
+
+fn not_freed(vm: mut Vm, this: Ref, name: str) ! Thrown {
+    if (try vm.get_i(this, IS_FREED)) != 0 {
+        fail sql_error(mut vm, SERIAL_EXCEPTION, "Error: You cannot call a method on a {name} instance once free() has been called.", "")
+    }
+}
+
+/// The bytes of a `Blob` that one of the library's classes is.
+pub fn bytes_of(vm: mut Vm, blob: Ref) -> List<u8> ! Thrown {
+    if vm.is_a(blob, SERIAL_BLOB) {
+        return try held_bytes(mut vm, blob)
+    }
+    if vm.is_a(blob, MYSQL_BLOB) {
+        return try blob_bytes(mut vm, blob)
+    }
+    try vm.not_null(blob)
+    let class = vm.class_name(vm.class_at(blob))
+    fail sql_error(mut vm, SQLEXCEPTION, "Calcite can't read a Blob of the class {class} here. A SerialBlob or one a connection made it can", "")
+}
+
+/// The text of a `Clob` that one of the library's classes is.
+pub fn units_of_clob(vm: mut Vm, clob: Ref) -> List<u16> ! Thrown {
+    if vm.is_a(clob, SERIAL_CLOB) {
+        return try held_units(mut vm, clob)
+    }
+    if vm.is_a(clob, MYSQL_CLOB) {
+        return try mysql.units(mut vm, clob)
+    }
+    try vm.not_null(clob)
+    let class = vm.class_name(vm.class_at(clob))
+    fail sql_error(mut vm, SQLEXCEPTION, "Calcite can't read a Clob of the class {class} here. A SerialClob or one a connection made it can", "")
+}
+
+// Where all of `what` is found, from a place on, as Java looks for it.
+fn place_of<T: Equal + Copy>(all: List<T>, what: List<T>, from: i64) -> i64 ! Thrown {
+    if from < 1 or from > i64.wrap(all.len()) {
+        return -1
+    }
+    if what.is_empty() {
+        fail Thrown.Bounds(0, 0)
+    }
+    var found: usize = 0
+    for at in usize.wrap(from - 1)..all.len() {
+        if all[at] == what[found] {
+            found += 1
+            if found == what.len() {
+                return i64.wrap(at + 2 - found)
+            }
+        }
+    }
+    return -1
+}
+
+// Its content with so many of `more` from an offset written over it at a place, and past its end.
+fn written_over<T: Copy>(all: List<T>, at: i64, more: List<T>, offset: i32, len: i32) -> List<T> {
+    let start = usize.wrap(at - 1)
+    var out = all[..start].copy()
+    out.extend(more[usize.wrap(offset)..usize.wrap(offset) + usize.wrap(len)].copy())
+    let end = out.len()
+    if end < all.len() {
+        out.extend(all[end..].copy())
+    }
+    return out
+}
+
+fn hash(first: i64, content: i32, len: usize) -> i32 {
+    return ((31 + content) * 31 + i32.wrap(len)) * 31 + i32.wrap(first)
+}
+
+// `SerialBlob`.
+
+fn held_bytes(vm: mut Vm, this: Ref) -> List<u8> ! Thrown {
+    try not_freed(mut vm, this, "SerialBlob")
+    return try byte_array(vm, this)
+}
+
+fn hold_bytes(vm: mut Vm, this: Ref, bytes: List<u8>) {
+    vm.set_data(this, Data.Bytes(bytes.map(|b| i8.wrap(b))))
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.<init>([B)V
+pub fn blob_init(vm: mut Vm, this: Ref, bytes: Ref) ! Thrown {
+    let all = try byte_array(vm, bytes)
+    vm.put_l(this, FIRST, i64.wrap(all.len()))
+    hold_bytes(mut vm, this, all)
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.<init>(Ljava/sql/Blob;)V
+pub fn blob_init_of(vm: mut Vm, this: Ref, blob: Ref) ! Thrown {
+    if blob == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Cannot instantiate a SerialBlob object with a null Blob object", "")
+    }
+    let all = try bytes_of(mut vm, blob)
+    vm.put_r(this, OF, blob)
+    vm.put_l(this, FIRST, i64.wrap(all.len()))
+    hold_bytes(mut vm, this, all)
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.length()J
+pub fn blob_length(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return i64.wrap((try held_bytes(mut vm, this)).len())
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.getBytes(JI)[B
+pub fn blob_part(vm: mut Vm, this: Ref, from: i64, len: i32) -> Ref ! Thrown {
+    let all = try held_bytes(mut vm, this)
+    let size = i64.wrap(all.len())
+    if from < 1 or from > size {
+        fail wrong(mut vm, "Invalid arguments: position cannot be less than 1 or greater than the length of the SerialBlob")
+    }
+    // One longer than the whole gives what there is, and only from the start on that goes well.
+    let most = i64(len).min(size)
+    if most < 0 {
+        fail Thrown.NegativeSize(len)
+    }
+    if most > size - (from - 1) {
+        fail Thrown.Bounds(i32.wrap(size), i32.wrap(size))
+    }
+    return new_byte_array(mut vm, all[usize.wrap(from - 1)..usize.wrap(from - 1 + most)].copy())
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.getBinaryStream()Ljava/io/InputStream;
+pub fn blob_stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try held_bytes(mut vm, this)
+    return new_input(mut vm, all)
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.getBinaryStream(JJ)Ljava/io/InputStream;
+pub fn blob_stream_part(vm: mut Vm, this: Ref, from: i64, len: i64) -> Ref ! Thrown {
+    let all = try held_bytes(mut vm, this)
+    let size = i64.wrap(all.len())
+    if from < 1 or from > size {
+        fail wrong(mut vm, "Invalid position in BLOB object set")
+    }
+    if len < 1 or len > size - from + 1 {
+        fail wrong(mut vm, "length is < 1 or pos + length > total number of bytes")
+    }
+    return new_input(mut vm, all[usize.wrap(from - 1)..usize.wrap(from - 1 + len)].copy())
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.position([BJ)J
+pub fn blob_position(vm: mut Vm, this: Ref, what: Ref, from: i64) -> i64 ! Thrown {
+    let all = try held_bytes(mut vm, this)
+    let wanted = try byte_array(vm, what)
+    return try place_of(all, wanted, from)
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.position(Ljava/sql/Blob;J)J
+pub fn blob_position_of(vm: mut Vm, this: Ref, what: Ref, from: i64) -> i64 ! Thrown {
+    let all = try held_bytes(mut vm, this)
+    let wanted = try bytes_of(mut vm, what)
+    return try place_of(all, wanted, from)
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.setBytes(J[B)I
+pub fn blob_write(vm: mut Vm, this: Ref, at: i64, bytes: Ref) -> i32 ! Thrown {
+    let len = try vm.array_length(bytes)
+    return try blob_write_part(mut vm, this, at, bytes, 0, len)
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.setBytes(J[BII)I
+pub fn blob_write_part(vm: mut Vm, this: Ref, at: i64, bytes: Ref, offset: i32, len: i32) -> i32 ! Thrown {
+    let all = try held_bytes(mut vm, this)
+    let more = try byte_array(vm, bytes)
+    if offset < 0 or usize.wrap(offset) > more.len() {
+        fail wrong(mut vm, "Invalid offset in byte array set")
+    }
+    if len < 0 {
+        fail wrong(mut vm, "Invalid arguments: length cannot be negative")
+    }
+    if at < 1 or at > i64.wrap(all.len()) + 1 {
+        fail wrong(mut vm, "Invalid position in BLOB object set")
+    }
+    if i64(offset) + i64(len) > i64.wrap(more.len()) {
+        fail wrong(mut vm, "Invalid OffSet. Cannot have combined offset and length that is greater that the Blob buffer")
+    }
+    hold_bytes(mut vm, this, written_over(all, at, more, offset, len))
+    return len
+}
+
+/// Only the `Blob` it's made of can give a stream to write into.
+//@ javax/sql/rowset/serial/SerialBlob.setBinaryStream(J)Ljava/io/OutputStream;
+pub fn blob_into(vm: mut Vm, this: Ref, at: i64) -> Ref ! Thrown {
+    try not_freed(mut vm, this, "SerialBlob")
+    let of = vm.peek_r(this, OF)
+    if of != NULL and vm.is_a(of, MYSQL_BLOB) {
+        return try mysql.blob_stream(mut vm, of, at)
+    }
+    fail wrong(mut vm, "Unsupported operation. SerialBlob cannot return a writable binary stream, unless instantiated with a Blob object that provides a setBinaryStream() implementation")
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.truncate(J)V
+pub fn blob_cut(vm: mut Vm, this: Ref, len: i64) ! Thrown {
+    let all = try held_bytes(mut vm, this)
+    if len > i64.wrap(all.len()) {
+        fail wrong(mut vm, "Length more than what can be truncated")
+    }
+    if len < 1 {
+        fail wrong(mut vm, "Invalid arguments: position cannot be less than 1 or greater than the length of the SerialBlob")
+    }
+    hold_bytes(mut vm, this, all[..usize.wrap(len)].copy())
+}
+
+fn free(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, IS_FREED, 1)
+    vm.put_r(this, OF, NULL)
+}
+
+/// It still knows how long it was.
+//@ javax/sql/rowset/serial/SerialBlob.free()V
+pub fn blob_free(vm: mut Vm, this: Ref) ! Thrown {
+    try free(mut vm, this)
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.equals(Ljava/lang/Object;)Z
+pub fn blob_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other {
+        return true
+    }
+    if not vm.is_a(other, SERIAL_BLOB) {
+        return false
+    }
+    let mine = try byte_array(vm, this)
+    let its = try byte_array(vm, other)
+    let is_freed = vm.peek_i(this, IS_FREED) != 0 or vm.peek_i(other, IS_FREED) != 0
+    return if is_freed { mine.len() == its.len() } else { mine == its }
+}
+
+//@ javax/sql/rowset/serial/SerialBlob.hashCode()I
+pub fn blob_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let all = try byte_array(vm, this)
+    var content = 0
+    if vm.peek_i(this, IS_FREED) == 0 {
+        content = 1
+        for b in all {
+            content = content * 31 + i32(i8.wrap(b))
+        }
+    }
+    return hash(vm.peek_l(this, FIRST), content, all.len())
+}
+
+// `SerialClob`.
+
+fn chars_in(vm: Vm, this: Ref) -> List<u16> ! Thrown {
+    try vm.not_null(this)
+    if let Chars(xs) = vm.objects[this.page()].value[this.slot()].data {
+        return xs.copy()
+    }
+    return []
+}
+
+fn held_units(vm: mut Vm, this: Ref) -> List<u16> ! Thrown {
+    try not_freed(mut vm, this, "SerialClob")
+    return try chars_in(vm, this)
+}
+
+//@ javax/sql/rowset/serial/SerialClob.<init>([C)V
+pub fn clob_init(vm: mut Vm, this: Ref, chars: Ref) ! Thrown {
+    let all = try chars_in(vm, chars)
+    vm.put_l(this, FIRST, i64.wrap(all.len()))
+    vm.set_data(this, Data.Chars(all))
+}
+
+/// Takes one that has both a reader and a stream, which another `SerialClob` hasn't.
+//@ javax/sql/rowset/serial/SerialClob.<init>(Ljava/sql/Clob;)V
+pub fn clob_init_of(vm: mut Vm, this: Ref, clob: Ref) ! Thrown {
+    if clob == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Cannot instantiate a SerialClob object with a null Clob object", "")
+    }
+    let all = try units_of_clob(mut vm, clob)
+    if vm.is_a(clob, SERIAL_CLOB) and vm.peek_r(clob, OF) == NULL {
+        fail no_ascii(mut vm)
+    }
+    vm.put_r(this, OF, clob)
+    vm.put_l(this, FIRST, i64.wrap(all.len()))
+    vm.set_data(this, Data.Chars(all))
+}
+
+fn no_ascii(vm: mut Vm) -> Thrown {
+    return wrong(mut vm, "Unsupported operation. SerialClob cannot return the CLOB value as an ascii stream, unless instantiated with a fully implemented Clob object.")
+}
+
+//@ javax/sql/rowset/serial/SerialClob.length()J
+pub fn clob_length(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    return i64.wrap((try held_units(mut vm, this)).len())
+}
+
+//@ javax/sql/rowset/serial/SerialClob.getSubString(JI)Ljava/lang/String;
+pub fn clob_substring(vm: mut Vm, this: Ref, from: i64, len: i32) -> Ref ! Thrown {
+    let all = try held_units(mut vm, this)
+    let size = i64.wrap(all.len())
+    if from < 1 or from > size {
+        fail wrong(mut vm, "Invalid position in SerialClob object set")
+    }
+    if from - 1 + i64(len) > size {
+        fail wrong(mut vm, "Invalid position and substring length")
+    }
+    if len < 0 {
+        fail sql_error(mut vm, SERIAL_EXCEPTION, "StringIndexOutOfBoundsException: Range [{from - 1}, {from - 1} + {len}) out of bounds for length {size}", "")
+    }
+    return give(mut vm, from_units(all[usize.wrap(from - 1)..usize.wrap(from - 1 + i64(len))].copy()))
+}
+
+fn new_reader(vm: mut Vm, units: own List<u16>) -> Ref ! Thrown {
+    let from = char_array(mut vm, units)
+    let r = vm.new_object(CHAR_ARRAY_READER)
+    try chars_reader_init(mut vm, r, from)
+    return r
+}
+
+//@ javax/sql/rowset/serial/SerialClob.getCharacterStream()Ljava/io/Reader;
+pub fn clob_reader(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try held_units(mut vm, this)
+    return try new_reader(mut vm, all)
+}
+
+/// Java leaves the char at the place itself out, and so ends one too far.
+//@ javax/sql/rowset/serial/SerialClob.getCharacterStream(JJ)Ljava/io/Reader;
+pub fn clob_reader_part(vm: mut Vm, this: Ref, from: i64, len: i64) -> Ref ! Thrown {
+    let all = try held_units(mut vm, this)
+    let size = i64.wrap(all.len())
+    if from < 1 or from > size {
+        fail wrong(mut vm, "Invalid position in Clob object set")
+    }
+    if len > size - (from - 1) {
+        fail wrong(mut vm, "Invalid position and substring length")
+    }
+    if len < 1 {
+        fail wrong(mut vm, "Invalid length specified")
+    }
+    let end = (from + len).min(size)
+    return try new_reader(mut vm, all[usize.wrap(from)..usize.wrap(end)].copy())
+}
+
+//@ javax/sql/rowset/serial/SerialClob.getAsciiStream()Ljava/io/InputStream;
+pub fn clob_ascii(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try not_freed(mut vm, this, "SerialClob")
+    let of = vm.peek_r(this, OF)
+    if of == NULL {
+        fail no_ascii(mut vm)
+    }
+    return if vm.is_a(of, MYSQL_CLOB) { try mysql.ascii(mut vm, of) } else { try clob_ascii(mut vm, of) }
+}
+
+//@ javax/sql/rowset/serial/SerialClob.position(Ljava/lang/String;J)J
+pub fn clob_position(vm: mut Vm, this: Ref, what: Ref, from: i64) -> i64 ! Thrown {
+    let all = try held_units(mut vm, this)
+    return try place_of(all, units_of(try str_at(vm, what)), from)
+}
+
+//@ javax/sql/rowset/serial/SerialClob.position(Ljava/sql/Clob;J)J
+pub fn clob_position_of(vm: mut Vm, this: Ref, what: Ref, from: i64) -> i64 ! Thrown {
+    let all = try held_units(mut vm, this)
+    let wanted = try units_of_clob(mut vm, what)
+    return try place_of(all, wanted, from)
+}
+
+//@ javax/sql/rowset/serial/SerialClob.setString(JLjava/lang/String;)I
+pub fn clob_write(vm: mut Vm, this: Ref, at: i64, text: Ref) -> i32 ! Thrown {
+    let len = units_of(try str_at(vm, text)).len()
+    return try clob_write_part(mut vm, this, at, text, 0, i32.wrap(len))
+}
+
+//@ javax/sql/rowset/serial/SerialClob.setString(JLjava/lang/String;II)I
+pub fn clob_write_part(vm: mut Vm, this: Ref, at: i64, text: Ref, offset: i32, len: i32) -> i32 ! Thrown {
+    let all = try held_units(mut vm, this)
+    let more = units_of(try str_at(vm, text))
+    if offset < 0 or usize.wrap(offset) > more.len() {
+        fail wrong(mut vm, "Invalid offset in String object set")
+    }
+    if len < 0 {
+        fail wrong(mut vm, "Invalid arguments: length cannot be negative")
+    }
+    if at < 1 or at > i64.wrap(all.len()) + 1 {
+        fail wrong(mut vm, "Invalid position in Clob object set")
+    }
+    if i64(offset) + i64(len) > i64.wrap(more.len()) {
+        fail wrong(mut vm, "Invalid OffSet. Cannot have combined offset and length that is greater that the Clob buffer")
+    }
+    vm.set_data(this, Data.Chars(written_over(all, at, more, offset, len)))
+    return len
+}
+
+//@ javax/sql/rowset/serial/SerialClob.setAsciiStream(J)Ljava/io/OutputStream;
+pub fn clob_into(vm: mut Vm, this: Ref, at: i64) -> Ref ! Thrown {
+    try not_freed(mut vm, this, "SerialClob")
+    let of = vm.peek_r(this, OF)
+    if of != NULL and vm.is_a(of, MYSQL_CLOB) {
+        return try mysql.stream(mut vm, of, at)
+    }
+    fail wrong(mut vm, "Unsupported operation. SerialClob cannot return a writable ascii stream\n unless instantiated with a Clob object that has a setAsciiStream() implementation")
+}
+
+//@ javax/sql/rowset/serial/SerialClob.setCharacterStream(J)Ljava/io/Writer;
+pub fn clob_writer(vm: mut Vm, this: Ref, at: i64) -> Ref ! Thrown {
+    try not_freed(mut vm, this, "SerialClob")
+    let of = vm.peek_r(this, OF)
+    if of != NULL and vm.is_a(of, MYSQL_CLOB) {
+        return try mysql.writer(mut vm, of, at)
+    }
+    fail wrong(mut vm, "Unsupported operation. SerialClob cannot return a writable character stream\n unless instantiated with a Clob object that has a setCharacterStream implementation")
+}
+
+//@ javax/sql/rowset/serial/SerialClob.truncate(J)V
+pub fn clob_cut(vm: mut Vm, this: Ref, len: i64) ! Thrown {
+    let all = try held_units(mut vm, this)
+    if len > i64.wrap(all.len()) {
+        fail wrong(mut vm, "Length more than what can be truncated")
+    }
+    if len < 0 {
+        fail wrong(mut vm, "Invalid position in SerialClob object set")
+    }
+    vm.set_data(this, Data.Chars(all[..usize.wrap(len)].copy()))
+}
+
+//@ javax/sql/rowset/serial/SerialClob.free()V
+pub fn clob_free(vm: mut Vm, this: Ref) ! Thrown {
+    try free(mut vm, this)
+}
+
+//@ javax/sql/rowset/serial/SerialClob.equals(Ljava/lang/Object;)Z
+pub fn clob_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other {
+        return true
+    }
+    if not vm.is_a(other, SERIAL_CLOB) {
+        return false
+    }
+    let mine = try chars_in(vm, this)
+    let its = try chars_in(vm, other)
+    let is_freed = vm.peek_i(this, IS_FREED) != 0 or vm.peek_i(other, IS_FREED) != 0
+    return if is_freed { mine.len() == its.len() } else { mine == its }
+}
+
+//@ javax/sql/rowset/serial/SerialClob.hashCode()I
+pub fn clob_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let all = try chars_in(vm, this)
+    var content = 0
+    if vm.peek_i(this, IS_FREED) == 0 {
+        content = 1
+        for c in all {
+            content = content * 31 + i32(c)
+        }
+    }
+    return hash(vm.peek_l(this, FIRST), content, all.len())
+}
+
+/// One that's freed can be copied too, and is as freed.
+//@ javax/sql/rowset/serial/SerialBlob.clone()Ljava/lang/Object;
+//@ javax/sql/rowset/serial/SerialClob.clone()Ljava/lang/Object;
+pub fn copied(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let class = try vm.class_of(this)
+    let made = vm.new_like(class, this)
+    let data = vm.objects[this.page()].value[this.slot()].data.copy()
+    vm.set_data(made, data)
+    vm.put_r(made, OF, NULL)
+    return made
+}

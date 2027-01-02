@@ -203,3 +203,22 @@ int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 Resultado: `bytes`. Um composto NBT sem nome com os campos Int `target`, `amount`, `spent` e `left`, e o Byte `cancelled`. O reparo é limitado ao dano do alvo. Os próximos manipuladores ainda podem alterar a proposta.
+
+## event_levels
+
+Diz em quais dos seis níveis de `EventLevel` o plugin ouve um evento embutido que ele assina, no lugar das prioridades de `event_subscribe`. Vale a partir do fim da chamada, também com o servidor em execução, e com um conjunto vazio o plugin não é chamado para o evento. Dentro de um nível, os handlers seguem a ordem em que chegaram. `early`, `normal` e `late` são os mesmos de `Priority`, e `observe` vem depois dos seis. Cada chamada diz para quais níveis é: o alvo é o ID do evento mais o conjunto vezes 2^40. Níveis seguidos sem mais ninguém ouvindo entre eles vêm em uma só chamada. Um handler `@on` do evento é chamado para cada uma delas.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 754 | 1.193 | region, global, net, server, live | `events` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `event` | `event` | O ID do evento. Um evento próprio de um plugin retorna `bad_argument`, e um que o plugin não assina, `not_found`. |
+| `levels` | [`enum:EventLevel`](types.md#eventlevel) | Os bits de `EventLevel`, 0 para nenhum. Outros bits retornam `bad_argument`. |
+
+Retorna 0 se a operação for bem-sucedida.

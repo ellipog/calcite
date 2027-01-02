@@ -1,0 +1,307 @@
+/// Shared KeyedBossBar across separate converted plugin bundles and the server `/bossbar` registry.
+/// Verifies Bukkit.createBossBar, getBossBar, getBossBars, removeBossBar, Registry.BOSS_BARS,
+/// BossBar interface dispatch, bidirectional sync with `/bossbar`, player packets, disconnect/rejoin
+/// visibility sync, stale-reference detachment, plugin disable survival, and restart persistence.
+module test.plugin_java_keyed_bars
+
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import storage.saved.{SavedFiles}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.boss_bars.{BossBars, saved_id as boss_bars_id}
+
+const BOTH: str = #"
+import org/bukkit/boss/BossBar
+field KeyedBossBar held
+field List found
+command make
+  Player p = getServer().getPlayerExact("Ann") as Player
+  held = getServer().createBossBar(NamespacedKey.fromString("test:raid"), "Phase 1", BarColor.RED, BarStyle.SOLID, BarFlag.DARKEN_SKY)
+  held.setProgress(0.25)
+  held.addPlayer(p)
+command read
+  KeyedBossBar b = getServer().getBossBar(NamespacedKey.fromString("test:raid"))
+  if Objects.isNull(b)
+    log "raid", "null"
+  else
+    log "raid", b.getTitle(), b.getColor(), b.getStyle(), b.getProgress(), b.hasFlag(BarFlag.DARKEN_SKY), b.hasFlag(BarFlag.CREATE_FOG), b.isVisible(), b.getPlayers().size()
+  end
+command readheld
+  log "held", held.getTitle(), held.getColor(), held.getStyle(), held.getProgress(), held.hasFlag(BarFlag.DARKEN_SKY), held.hasFlag(BarFlag.CREATE_FOG), held.isVisible(), held.getPlayers().size()
+command edit
+  BossBar b = getServer().getBossBar(NamespacedKey.fromString("test:raid"))
+  b.setTitle("Phase 2")
+  b.setColor(BarColor.BLUE)
+  b.setStyle(BarStyle.SEGMENTED_10)
+  b.addFlag(BarFlag.CREATE_FOG)
+  b.removeFlag(BarFlag.DARKEN_SKY)
+  b.setProgress(0.75)
+command hideit
+  BossBar b = getServer().getBossBar(NamespacedKey.fromString("test:raid"))
+  b.setVisible(false)
+command showit
+  BossBar b = getServer().getBossBar(NamespacedKey.fromString("test:raid"))
+  b.setVisible(true)
+command dropplayer
+  Player p = getServer().getPlayerExact("Ann") as Player
+  BossBar b = getServer().getBossBar(NamespacedKey.fromString("test:raid"))
+  b.removePlayer(p)
+command clearall
+  BossBar b = getServer().getBossBar(NamespacedKey.fromString("test:raid"))
+  b.removeAll()
+command addback
+  Player p = getServer().getPlayerExact("Ann") as Player
+  BossBar b = getServer().getBossBar(NamespacedKey.fromString("test:raid"))
+  b.addPlayer(p)
+command listbars
+  found = new ArrayList()
+  Iterator it = getServer().getBossBars()
+  it.forEachRemaining((Object o) -> found.add((o as KeyedBossBar).getKey().toString()))
+  Collections.sort(found)
+  log "list", found
+command regcheck
+  KeyedBossBar r = Registry.BOSS_BARS.get(NamespacedKey.fromString("test:srv")) as KeyedBossBar
+  if Objects.isNull(r)
+    log "reg", "null"
+  else
+    log "reg", r.getKey(), r.getTitle(), r.getColor(), r.isVisible()
+  end
+command readsrv
+  KeyedBossBar b = getServer().getBossBar(NamespacedKey.fromString("test:srv"))
+  if Objects.isNull(b)
+    log "srv", "null"
+  else
+    log "srv", b.getTitle(), b.getColor(), b.getProgress(), b.isVisible(), b.getPlayers().size()
+  end
+command editsrv
+  KeyedBossBar b = getServer().getBossBar(NamespacedKey.fromString("test:srv"))
+  b.setColor(BarColor.YELLOW)
+  b.setProgress(0.9)
+  b.setVisible(false)
+command drop
+  log "drop", getServer().removeBossBar(NamespacedKey.fromString("test:raid")), getServer().removeBossBar(NamespacedKey.fromString("test:raid"))
+command makestale
+  held = getServer().createBossBar(NamespacedKey.fromString("test:stale"), "First", BarColor.RED, BarStyle.SOLID)
+command replacestale
+  Player p = getServer().getPlayerExact("Ann") as Player
+  KeyedBossBar b = getServer().createBossBar(NamespacedKey.fromString("test:stale"), "Second", BarColor.PURPLE, BarStyle.SEGMENTED_6, BarFlag.PLAY_BOSS_MUSIC)
+  b.addPlayer(p)
+command touchstale
+  held.setTitle("Corrupt")
+  held.setProgress(0.8)
+command readstale
+  KeyedBossBar b = getServer().getBossBar(NamespacedKey.fromString("test:stale"))
+  if Objects.isNull(b)
+    log "stale", "null"
+  else
+    log "stale", b.getTitle(), b.getColor(), b.getStyle(), b.getProgress(), b.hasFlag(BarFlag.PLAY_BOSS_MUSIC), b.getPlayers().size()
+  end
+command stops
+  getServer().getPluginManager().disablePlugin(this)
+"#
+
+fn wants(s: mut Server, ann: usize?, commands: List<str>, want_logs: List<str>, want_replies: List<str>, expect_boss_packet: bool, why: str) {
+    if let a = ann { _ = s.sent(a) }
+    s.listen()
+    s.log.clear()
+    var replies = List<String>()
+    for c in commands {
+        s.rig.server.rcon(String(c))
+        let reply = s.rig.server.rcon_reply()
+        if not reply.is_empty() { replies.push(reply) }
+        s.rig.settle()
+    }
+    s.rig.tick_n(1)
+    s.listen()
+    let said = s.log.copy()
+    s.log.clear()
+    s.want(said == want_logs.map(|w| String(w)), "{why} logs: {said}\n  and not {want_logs}")
+    for r in want_replies {
+        s.want(replies.any(|line| line.contains(r)), "{why} replies: {replies}\n  missing {r}")
+    }
+    if expect_boss_packet {
+        if let a = ann {
+            var got_boss = false
+            for (name, _) in s.sent(a) {
+                if name.contains("boss_event") { got_boss = true }
+            }
+            s.want(got_boss, "{why}: expected boss_event packet for Ann")
+        }
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    for name in ["Puts", "Takes"] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, String(BOTH)))!
+        let report = convert(calx.copy(), [jar], join(folder.copy(), "{name}.calcite"))
+        assert(not report.contains("aren't there"), report)
+    }
+    var s = Server.start(dir.copy(), plugins: 2, saves: true)
+    let ann = s.join("Ann")
+    s.rig.tick_n(2)
+
+    // Initially no keyed boss bars.
+    wants(mut s, some(ann), ["puts:read", "takes:read", "takes:listbars"], [
+        "[puts] raid null",
+        "[takes] raid null",
+        "[takes] list []",
+    ], [], false, "before any bar is created")
+
+    // Plugin A creates a keyed bar; Plugin B sees it immediately (same tick) and Ann receives boss_event.
+    wants(mut s, some(ann), ["puts:make", "takes:read", "takes:listbars"], [
+        "[takes] raid Phase 1 RED SOLID 0.25 true false true 1",
+        "[takes] list [test:raid]",
+    ], [], true, "Puts creates keyed bar and Takes sees it")
+
+    // Server /bossbar registry sees the plugin-created bar via /bossbar list and /bossbar get players.
+    wants(mut s, some(ann), ["bossbar list", "bossbar get test:raid players"], [], [
+        "There are 1 custom bossbar(s) active: [Phase 1]",
+        "Custom bossbar [Phase 1] has 1 player(s) currently online: Ann",
+    ], false, "/bossbar list and get see plugin-created bar")
+
+    // Plugin B modifies via BossBar interface (title, color, style, flags, progress); Plugin A's held ref + /bossbar see it.
+    wants(mut s, some(ann), ["takes:edit", "puts:readheld", "bossbar list"], [
+        "[puts] held Phase 2 BLUE SEGMENTED_10 0.75 false true true 1",
+    ], [
+        "There are 1 custom bossbar(s) active: [Phase 2]",
+    ], true, "Takes modifies bar via BossBar interface and Puts held ref + /bossbar see update")
+
+    // Visibility toggle + player remove/add/removeAll synced across plugins and /bossbar.
+    wants(mut s, some(ann), ["takes:hideit", "bossbar get test:raid visible", "takes:showit", "bossbar get test:raid visible"], [], [
+        "Custom bossbar [Phase 2] is currently hidden",
+        "Custom bossbar [Phase 2] is currently visible",
+    ], true, "visibility toggles synced to /bossbar")
+
+    wants(mut s, some(ann), ["takes:dropplayer", "puts:readheld", "bossbar get test:raid players", "takes:addback", "takes:clearall", "bossbar get test:raid players", "takes:addback"], [
+        "[puts] held Phase 2 BLUE SEGMENTED_10 0.75 false true true 0",
+    ], [
+        "Custom bossbar [Phase 2] has no players currently online",
+    ], true, "removePlayer, removeAll, and addPlayer synced to /bossbar")
+
+    // Server /bossbar command mutates the bar; both plugins see the update.
+    wants(mut s, some(ann), [
+        "bossbar set test:raid color green",
+        "bossbar set test:raid value 40",
+        "bossbar set test:raid name \"Server Renamed\"",
+        "puts:readheld",
+        "takes:read",
+    ], [
+        "[puts] held Server Renamed GREEN SEGMENTED_10 0.4000000059604645 false true true 1",
+        "[takes] raid Server Renamed GREEN SEGMENTED_10 0.4000000059604645 false true true 1",
+    ], [
+        "Custom bossbar [Phase 2] has changed color",
+        "Custom bossbar [Phase 2] has changed value to 40",
+        "Custom bossbar [Server Renamed] has been renamed",
+    ], true, "/bossbar set reflected in both plugins")
+
+    // Server /bossbar add creates a bar; both plugins and Registry.BOSS_BARS discover it.
+    wants(mut s, some(ann), [
+        "bossbar add test:srv \"From Console\"",
+        "bossbar set test:srv players Ann",
+        "bossbar set test:srv value 60",
+        "puts:readsrv",
+        "takes:regcheck",
+        "takes:listbars",
+    ], [
+        "[puts] srv From Console WHITE 0.6000000238418579 true 1",
+        "[takes] reg test:srv From Console WHITE true",
+        "[takes] list [test:raid, test:srv]",
+    ], [
+        "Created custom bossbar [From Console]",
+        "Custom bossbar [From Console] now has 1 player(s): Ann",
+        "Custom bossbar [From Console] has changed value to 60",
+    ], true, "/bossbar add visible to plugins and Registry.BOSS_BARS")
+
+    // Plugin mutates server /bossbar: color, progress, and visibility update; /bossbar value remains 60 (vanilla/Paper CustomBossEvent).
+    wants(mut s, some(ann), [
+        "takes:editsrv",
+        "puts:readsrv",
+        "bossbar get test:srv value",
+        "bossbar get test:srv visible",
+        "bossbar set test:srv color yellow",
+    ], [
+        "[puts] srv From Console YELLOW 0.8999999761581421 false 1",
+    ], [
+        "Custom bossbar [From Console] has a value of 60",
+        "Custom bossbar [From Console] is currently hidden",
+        "Nothing changed. That's already the color of this bossbar",
+    ], true, "plugin mutates server /bossbar")
+
+    // Plugin A removes test:raid; both plugins and /bossbar list see removal.
+    wants(mut s, some(ann), ["puts:drop", "puts:read", "takes:read", "bossbar list"], [
+        "[puts] drop true false",
+        "[puts] raid null",
+        "[takes] raid null",
+    ], [
+        "There are 1 custom bossbar(s) active: [From Console]",
+    ], true, "removeBossBar removes from plugins and server")
+
+    // Server /bossbar remove removes test:srv; both plugins and Registry.BOSS_BARS see null.
+    wants(mut s, some(ann), ["bossbar remove test:srv", "puts:readsrv", "takes:readsrv", "takes:regcheck"], [
+        "[puts] srv null",
+        "[takes] srv null",
+        "[takes] reg null",
+    ], [
+        "Removed custom bossbar [From Console]",
+    ], false, "/bossbar remove reflected in both plugins and Registry.BOSS_BARS")
+
+    // Stale reference detachment when a key is replaced by another plugin.
+    wants(mut s, some(ann), ["puts:makestale", "takes:replacestale", "puts:touchstale", "takes:readstale"], [
+        "[takes] stale Second PURPLE SEGMENTED_6 0.0 true 1",
+    ], [], true, "stale reference does not overwrite replacement bar")
+
+    // Player disconnect removes them from getPlayers(), and rejoin restores visibility and sends boss_event.
+    s.rig.server.rcon(String("kick Ann"))
+    s.rig.settle()
+    s.rig.tick_n(2)
+    wants(mut s, none, ["takes:readstale", "bossbar get test:stale players"], [
+        "[takes] stale Second PURPLE SEGMENTED_6 0.0 true 0",
+    ], [
+        "Custom bossbar [Second] has no players currently online",
+    ], false, "disconnect clears online viewers")
+
+    let ann2 = s.join("Ann")
+    s.rig.tick_n(2)
+    let got_rejoin_add = s.rig.clients[ann2].boss.contains(0)
+    s.want(got_rejoin_add, "rejoining player receives boss_event Add for keyed bar")
+    wants(mut s, some(ann2), ["takes:readstale", "bossbar get test:stale players"], [
+        "[takes] stale Second PURPLE SEGMENTED_6 0.0 true 1",
+    ], [
+        "Custom bossbar [Second] has 1 player(s) currently online: Ann",
+    ], false, "rejoin restores online viewer")
+
+    // Disabling Puts does not remove keyed boss bars from the server registry or other plugins.
+    wants(mut s, some(ann2), ["puts:stops", "takes:readstale", "takes:listbars", "bossbar list"], [
+        "[puts] Disabling Puts v1",
+        "[takes] stale Second PURPLE SEGMENTED_6 0.0 true 1",
+        "[takes] list [test:stale]",
+    ], [
+        "There are 1 custom bossbar(s) active: [Second]",
+    ], false, "keyed bar survives plugin disable")
+
+    s.stop()
+    s.all_well()
+
+    // Cold-save persistence: custom_boss_events.dat on disk contains test:stale with its fields and player UUID.
+    var load_logs = List<Entry>()
+    let saved_root = SavedFiles.at(join(join(dir.copy(), "world"), "data")).load(boss_bars_id(), mut load_logs) ?? panic("custom_boss_events.dat missing on disk")
+    let reloaded = BossBars.load(saved_root, mut load_logs)
+    assert(load_logs.is_empty(), "unexpected bossbar load logs: {load_logs.map(|l| l.message.copy())}")
+    let persisted = reloaded.get(Identifier.parse("test:stale")!) ?? panic("test:stale missing from custom_boss_events.dat")
+    assert(persisted.color == 5 and persisted.overlay == 1 and persisted.music and persisted.visible and persisted.players.len() == 1, "persisted bar fields mismatch")
+    remove_dir_all(dir)!
+    println("ok")
+}

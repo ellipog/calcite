@@ -1,0 +1,246 @@
+/// When a converted plugin hears of what hurts a player, on a live server (CAL-2839), beside what Paper 26.4.1 logged of the same (round 218a). In
+/// a fire they're asked about burning only once they burn, twenty ticks later, and then every tick they're in it. That a hit makes them hungrier is
+/// told of before it takes their health, and that healing does right behind it. Refused, the one leaves the other as it is, but for a hit that isn't
+/// dealt, which makes nobody hungrier. Where burning is refused the fire or the lava still hurts by itself (round 224).
+module test.plugin_java_hurts_told
+
+import protocol.play.{ServerboundAttack}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String off
+enable
+  off = "nothing"
+command refuses
+  off = Arrays.asList(args).get(0) as String
+on EntityDamageEvent HIGH
+  if off.equals("damage")
+    e.setCancelled(true)
+  end
+command douses
+  Bukkit.getPlayer("Ann").setFireTicks(-20)
+on EntityCombustEvent HIGH
+  if off.equals("burning")
+    e.setCancelled(true)
+  end
+  if off.equals("short")
+    e.setDuration(2.0f)
+  end
+on EntityExhaustionEvent HIGH
+  if off.equals("hunger")
+    e.setCancelled(true)
+  end
+on EntityRegainHealthEvent HIGH
+  if off.equals("healing")
+    e.setCancelled(true)
+  end
+on EntityExhaustionEvent MONITOR
+  log "tired", e.getEntity().getName(), e.getExhaustionReason(), e.getExhaustion(), Bukkit.getPlayer("Ann").getHealth()
+on EntityRegainHealthEvent MONITOR
+  log "healed", e.getEntity().getName(), e.getRegainReason(), Bukkit.getPlayer("Ann").getHealth()
+on PlayerItemDamageEvent MONITOR
+  log "worn", e.getPlayer().getName(), e.getItem().getType(), Bukkit.getPlayer("Ann").getHealth()
+on EntityDamageEvent MONITOR
+  log "hurt", e.getEntity().getName(), e.getCause(), Bukkit.getPlayer("Ann").getHealth(), Bukkit.getPlayer("Ann").getFireTicks()
+on EntityCombustByBlockEvent MONITOR
+  log "lit", e.getEntity().getName(), e.getCombuster().getType(), e.getDuration()
+"#
+
+struct Scene {
+    s: Server
+    ann: usize
+    bob: usize = 0
+}
+
+impl Scene {
+    fn console(mut self, lines: List<String>) {
+        for l in lines { self.s.rig.console(l) }
+    }
+
+    fn forget(mut self) {
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    // What the plugin logs in the next tick.
+    fn tick(mut self) -> List<String> {
+        self.s.rig.tick_n(1)
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.starts_with("[hurts] ")).map(|l| l.trim_prefix("[hurts] ").copy())
+        self.s.log.clear()
+        return all
+    }
+
+    // Ann is whole, and the plugin refuses `off`, `nothing` for none of it.
+    fn sets(mut self, off: str) {
+        self.console(["refuses nothing", "kill @e[type=!player]", "douses", "effect give Ann instant_health 1 5"])
+        self.s.rig.tick_n(30)
+        self.console(["refuses {off}"])
+        self.s.rig.tick_n(1)
+        self.forget()
+    }
+
+    fn holds(mut self, what: String, test: String) {
+        let said = answer_fast(mut self.s.rig, "execute if {test}")
+        self.s.want(said.contains("passed"), "{what}: `{test}`: {said}")
+    }
+
+    // What it logs in the next `ticks`, each with how many ticks that is after the first.
+    fn follows(mut self, ticks: i32) -> List<String> {
+        var out = List<String>()
+        var first: i32? = none
+        for i in 0..ticks {
+            for l in self.tick() {
+                let from = first ?? i
+                first = some(from)
+                out.push("{i - from} {l}")
+            }
+        }
+        return out
+    }
+}
+
+// Bob's sword on Ann, whose number for his client is `id`.
+fn hit(t: mut Scene, id: i32) {
+    for (off, health) in [("nothing", "14.0f"), ("hunger", "14.0f"), ("damage", "20.0f")] {
+        t.sets(off)
+        t.s.rig.send(t.bob, packet(ServerboundAttack { entity_id: id }, State.Play))
+        let told = t.tick()
+        var want: List<String> = ["hurt Ann ENTITY_ATTACK 20.0 -20"]
+        if off != "damage" { for l in ["tired Ann DAMAGED 0.1 20.0", "worn Bob IRON_SWORD 14.0", "tired Bob ATTACK 0.1 14.0"] { want.push(String(l)) } }
+        t.s.want(told == want, "a hit, {off} refused:\n  {told.join("\n  ")}")
+        t.holds("a hit, {off} refused", "entity @a[name=Ann,nbt=\{Health:{health},foodExhaustionLevel:0.1f\}]")
+        t.holds("a hit, {off} refused", String("entity @a[name=Bob,nbt=\{foodExhaustionLevel:0.1f\}]"))
+    }
+}
+
+// A full stomach heals her, which makes her hungrier even where the healing is refused.
+fn healing(t: mut Scene) {
+    for off in ["nothing", "healing"] {
+        t.sets("nothing")
+        t.console(["damage Ann 6 minecraft:generic", "refuses {off}", "gamerule natural_health_regeneration true"])
+        t.forget()
+        var told = List<String>()
+        for _ in 0..15 { if told.is_empty() { told = t.tick() } }
+        t.console(["gamerule natural_health_regeneration false"])
+        t.s.want(told.len() == 2 and told[0] == "healed Ann SATIATED 14.0" and told[1].starts_with("tired Ann REGEN ") and told[1].ends_with(" 14.0") == (off == "healing"), "healed by food, {off} refused:\n  {told.join("\n  ")}")
+    }
+}
+
+fn in_fire(t: mut Scene) {
+    t.sets("nothing")
+    t.console(["setblock 0 100 0 fire"])
+    let burning = t.follows(25).filter(|l| not l.contains(" tired "))
+    t.s.want(burning == ["0 hurt Ann FIRE 20.0 -19", "10 hurt Ann FIRE 19.0 -9", "19 lit Ann FIRE 8.0", "20 hurt Ann FIRE_TICK 18.0 160", "20 lit Ann FIRE 8.0", "21 lit Ann FIRE 8.0", "22 lit Ann FIRE 8.0", "23 lit Ann FIRE 8.0", "24 lit Ann FIRE 8.0"], "in a fire:\n  {burning.join("\n  ")}")
+    t.console(["setblock 0 100 0 air"])
+    let after = t.follows(3)
+    t.s.want(after.is_empty(), "out of it again:\n  {after.join("\n  ")}")
+}
+
+// What comes of standing in a block: after how many ticks they're asked about burning, and after how many the block hurts, and how often the burning does
+// within the first 60 ticks out of it.
+struct Stood {
+    asked: List<i32> = []
+    hurt: List<i32> = []
+    burnt: i32 = 0
+}
+
+// `who`, Ann or a pig with health to spare, in `block` for `ticks`, with the plugin refusing or changing `off`.
+fn stands(t: mut Scene, block: str, who: str, off: str, ticks: i32) -> Stood {
+    t.sets(off)
+    let x = if who == "Ann" { 0 } else { 3 }
+    if who != "Ann" { t.console(["summon pig 3.5 100 0.5 \{NoAI:1b,Silent:1b,Health:200f,attributes:[\{id:\"minecraft:max_health\",base:200d\}]\}"]) }
+    // So that lava stays where it is.
+    for (dx, z) in [(-1, 0), (1, 0), (0, -1), (0, 1)] { t.console(["setblock {x + dx} 100 {z} stone"]) }
+    t.s.rig.tick_n(2)
+    t.forget()
+    t.console(["setblock {x} 100 0 {block}"])
+    var out = Stood {}
+    for l in t.follows(ticks) {
+        let (at, rest) = l.split_once(" ")!
+        let i = i32.parse(at)!
+        if rest.starts_with("lit {who} {block.to_upper_root()} ") { out.asked.push(i) }
+        if rest.starts_with("hurt {who} {block.to_upper_root()} ") { out.hurt.push(i) }
+    }
+    t.console(["setblock {x} 100 0 air"])
+    for l in t.follows(60) { if l.contains(" hurt {who} FIRE_TICK ") { out.burnt += 1 } }
+    t.console(["fill -1 100 -1 4 100 1 air"])
+    return out
+}
+
+fn counted(from: i32, to: i32) -> List<i32> {
+    var out = List<i32>()
+    for i in from..to { out.push(i) }
+    return out
+}
+
+fn refused_burning(t: mut Scene) {
+    let every = counted(0, 25)
+    let tens: List<i32> = [0, 10, 20]
+    // The block, who stands in it, what's refused, when they're asked, and the least and the most the burning hurts them in the 60 ticks after.
+    let cases: List<(str, str, str, List<i32>, i32, i32)> = [
+        ("fire", "Ann", "burning", [19, 39], 0, 0),
+        ("fire", "Pig", "nothing", every.copy(), 2, 3),
+        ("fire", "Pig", "burning", every.copy(), 0, 0),
+        ("fire", "Pig", "short", every.copy(), 1, 2),
+        ("lava", "Ann", "nothing", [0], 2, 3),
+        ("lava", "Ann", "burning", every.copy(), 0, 0),
+        ("lava", "Ann", "short", [0], 2, 3),
+        ("lava", "Pig", "nothing", [0], 2, 3),
+        ("lava", "Pig", "burning", every.copy(), 0, 0),
+        ("lava", "Pig", "short", [0], 2, 3),
+    ]
+    for (block, who, off, asked, least, most) in cases {
+        let what = "{who} in {block}, {off}"
+        let is_long = block == "fire" and who == "Ann"
+        let stood = stands(mut t, block, who, off, if is_long { 45 } else { 25 })
+        t.s.want(stood.asked == asked, "{what}: asked after {stood.asked} ticks")
+        t.s.want(stood.hurt == (if is_long { [0, 10, 20, 30, 40] } else { tens.copy() }), "{what}: hurt by the block after {stood.hurt} ticks")
+        t.s.want(stood.burnt >= least and stood.burnt <= most, "{what}: burning hurt {stood.burnt} times afterwards")
+    }
+    // Two seconds of it go on rising while she stands there.
+    let short = stands(mut t, "fire", "Ann", "short", 45)
+    t.s.want(short.asked == counted(19, 45), "Ann in fire for two seconds: asked after {short.asked} ticks")
+    t.s.want(short.burnt >= 2 and short.burnt <= 3, "Ann in fire for two seconds: burning hurt {short.burnt} times afterwards")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Hurts.jar")
+    write(jar.copy(), plugin_jar("Hurts", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "hurts.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it") and not made.contains("never calls either"), made)
+    var t = Scene { s: Server.start(dir.copy()), ann: 0 }
+    t.console(["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamerule advance_weather false", "gamerule fire_spread_radius_around_player 0", "gamerule natural_health_regeneration false"])
+    t.ann = t.s.join("Ann")
+    t.s.rig.tick_n(2)
+    t.bob = t.s.join("Bob")
+    t.console(["gamemode survival Ann", "gamemode survival Bob", "item replace entity Bob weapon.mainhand with iron_sword", "fill -3 99 -3 4 99 6 stone", "fill -3 100 -3 4 104 6 air", "tp Ann 0.5 100 0.5 0 0", "tp Bob 0.5 100 2.5 180 0"])
+    t.s.rig.tick_n(2)
+    for one in [t.ann, t.bob] { t.s.rig.accept_pending(one) }
+    // Nobody who just came is hurt at once.
+    t.s.rig.tick_n(65)
+    let seen = t.s.rig.clients[t.bob].seen.copy()
+    assert(seen.len() == 1, "Bob sees Ann alone: {seen}")
+    hit(mut t, seen[0])
+    healing(mut t)
+    in_fire(mut t)
+    refused_burning(mut t)
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

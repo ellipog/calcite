@@ -17,14 +17,18 @@ import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, answer, leave_heard, load_vanilla_data, open_server, packet, stopped, use_on}
+import test.support.hostile.{Rig, leave_heard, load_vanilla_data, open_server, packet, stopped, use_on}
+import test.support.kept_players.{keep}
+import test.support.hostile.{answer}
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes}
 import world.pos.{BlockPos}
 
 const TRAVEL: str = #"
-import calcite.{AbiError, EVENT_FLAG_WRITABLE, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_PLUGIN, TELEPORT_RELATIVE_X, TELEPORT_RELATIVE_Y, TELEPORT_RELATIVE_Z, TELEPORT_RELATIVE_YAW, TELEPORT_RELATIVE_PITCH, TELEPORT_RELATIVE_VELOCITY_X, TELEPORT_RELATIVE_VELOCITY_Y, TELEPORT_RELATIVE_VELOCITY_Z, TELEPORT_RELATIVE_ROTATE_VELOCITY, Vec3}
-import calcite.attrs.{Priority, command, entity_filter, on, plugin}
-import calcite.kit.{Event, Source, Text, to_bytes}
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_PLUGIN, TELEPORT_RELATIVE_X, TELEPORT_RELATIVE_Y, TELEPORT_RELATIVE_Z, TELEPORT_RELATIVE_YAW, TELEPORT_RELATIVE_PITCH, TELEPORT_RELATIVE_VELOCITY_X, TELEPORT_RELATIVE_VELOCITY_Y, TELEPORT_RELATIVE_VELOCITY_Z, TELEPORT_RELATIVE_ROTATE_VELOCITY, Vec3}
+import calcite.attrs.{Priority, command, on, plugin, task}
+import calcite.kit.{Event, Source, TaskOn, Text, to_bytes}
+import calcite.{EVENT_FLAG_WRITABLE}
+import calcite.attrs.{entity_filter}
 import std.nbt.{Tag}
 
 @plugin(id: "travel", api: "1.164")
@@ -34,6 +38,8 @@ pub struct Travel {
     observed: Observed
     on_death: OnDeath
     previous: Previous
+    owe: Owe
+    owed: Owed
     riders: Riders
     launch: Launch
 }
@@ -217,6 +223,24 @@ pub fn on_death(ctx: RegionCtx, e: Event) ! AbiError {
     dest.y = 129.0
     try ctx.player_teleport_cost(player, dest, 2)
     try ctx.log(LOG_LEVEL_INFO, "queued on death")
+}
+
+// Has the player whose handle it is pay for a trip in three ticks, by a task of whoever types it.
+@command("owe")
+pub fn owe(ctx: RegionCtx, src: Source, who: String) -> Text ! Text {
+    let p = src.player() else fail Text.plain("players only")
+    _ = Owed.after(ctx, TaskOn.Player(p), 3, 0, who.to_bytes())!
+    return Text.plain("owed soon")
+}
+
+@task
+pub fn owed(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let handle = String.from_utf8(captures.copy()) else return
+    let p = Player { raw: u64.parse(handle) ?? 0 }
+    var dest = try ctx.player_location(p)
+    dest.x = 7.5
+    try ctx.player_teleport_cost(p, dest, 2)
+    try ctx.log(LOG_LEVEL_INFO, "owes for a trip")
 }
 
 @command("previous")
@@ -618,6 +642,74 @@ fn relative_moves(rig: mut Rig, steve: usize) {
     }
 }
 
+// The handle the player `at` has for plugins, as the plugin says it.
+fn handle_of(rig: mut Rig, at: usize) -> String {
+    let line = said(mut rig, at, "travel:journey handle")
+    let pos = line.find("handle ") else panic("missing session handle")
+    var end = pos + 7
+    while end < line.len() and line.byte_at(end) >= 48u8 and line.byte_at(end) <= 57u8 { end += 1 }
+    return line[pos + 7..end].copy()
+}
+
+// Whether a fare fell due since this was last asked.
+fn is_due(rig: mut Rig) -> bool {
+    let d = mut rig.server.driver.value else panic("no plugin host")
+    var fell = false
+    for n in d.host.take_notices() {
+        if let Notice.Log(_, _, text) = n { if text == "owes for a trip" { fell = true } }
+    }
+    return fell
+}
+
+// Steve in his place with his levels, and Alex's plugin about to charge him. What he has by then.
+fn owes(rig: mut Rig, steve: usize, alex: usize) -> String {
+    rig.console("xp set Steve 9 levels")
+    rig.console("tp Steve 2.5 -60 2.5")
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.tick()
+    let before = said(mut rig, steve, "travel:journey balance")
+    let handle = handle_of(mut rig, steve)
+    _ = is_due(mut rig)
+    expect(mut rig, alex, "travel:owe {handle}", "owed soon")
+    return before
+}
+
+// A fare that falls due in the tick somebody's connection closes isn't taken, and they go nowhere: a plugin's call still finds
+// them, but the trip is over with the connection (CAL-2835). The server keeps its players by then, so he comes back as he left.
+fn owed_as_they_leave(rig: mut Rig, steve: usize, alex: usize) {
+    // How many ticks that takes, while he stays: he pays, and he's there.
+    let first = owes(mut rig, steve, alex)
+    var ticks = 0
+    while not is_due(mut rig) {
+        assert(ticks < 10, "the fare never falls due")
+        rig.tick()
+        ticks += 1
+    }
+    rig.tick()
+    rig.accept_pending(steve)
+    let paid = said(mut rig, steve, "travel:journey balance")
+    assert(paid != first and rig.clients[steve].at.0 == 7.5, "he pays and goes: {first}, {paid}, {rig.clients[steve].at}")
+
+    let before = owes(mut rig, steve, alex)
+    let stood = rig.clients[steve].at
+    assert(ticks > 0, "it's due only after this")
+    for _ in 1..ticks { rig.tick() }
+    assert(not is_due(mut rig), "not yet")
+    rig.net.close(rig.clients[steve].conn)
+    rig.clients[steve].closed = true
+    rig.settle()
+    rig.tick()
+    let fell = is_due(mut rig)
+    assert(fell, "it falls due in the tick the connection closes, and the call finds him")
+    rig.tick_n(2)
+    let back = rig.join("Steve")
+    rig.tick()
+    let after = said(mut rig, back, "travel:journey balance")
+    assert(after == before and after == first, "nothing is taken: {before}, {after}")
+    assert(rig.clients[back].at == stood, "he stands where he stood, {stood}: {rig.clients[back].at}")
+}
+
 // A gateway preserves rotation and rotates the movement by zero. An
 // explicit choice wins even if the server would have computed that value.
 fn gateway_motion(rig: mut Rig, steve: usize) {
@@ -703,11 +795,7 @@ fn exercise(dir: String, runtime: String) {
     rig.tick()
 
     // A reconnect must invalidate the old handle even for the same player.
-    let line = said(mut rig, steve, "travel:journey handle")
-    let pos = line.find("handle ") else panic("missing session handle")
-    var end = pos + 7
-    while end < line.len() and line.byte_at(end) >= 48u8 and line.byte_at(end) <= 57u8 { end += 1 }
-    let old = line[pos + 7..end].copy()
+    let old = handle_of(mut rig, steve)
     _ = leave_heard(mut rig, alex, steve)
     let back = rig.join("Steve")
     expect(mut rig, back, "travel:previous {old}", "old session rejected")
@@ -716,6 +804,8 @@ fn exercise(dir: String, runtime: String) {
     lids(mut rig, back, alex)
     relative_moves(mut rig, back)
     gateway_motion(mut rig, back)
+    keep(mut rig.server, dir)
+    owed_as_they_leave(mut rig, back, alex)
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
 }

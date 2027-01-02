@@ -1,0 +1,195 @@
+/// What a plugin says to what a dispenser or a dropper is about to let go, `block_dispense`, and what's
+/// left in it then, as on Paper: no item at all leaves a dispenser's stack whole with the sound of
+/// one that failed, and a dropper loses one that nobody gets; another item goes in its place; one it
+/// keeps back stays.
+module test.dispenser_answers
+
+import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries}
+import registry.registry.{Registry}
+import resources.identifier.{Identifier}
+import server.chunk_jobs.{ChunkContext, Loaded}
+import server.level.{Dropped, Level, SPAWN_RADIUS}
+import storage.chunk.{ChunkFormat}
+import world.block_rules.{BlockRuleCalls, RuleAsk, RuleCall}
+import world.chunk.{BlockStates}
+import world.flat.{FlatBlocks, FlatChunk, FlatWorld}
+import world.level_writer.{UPDATE_ALL}
+import world.plugin_asks.{WorkAsk, WorkSaid, ask_bit}
+import world.pos.{BlockPos, ChunkPos}
+import worldgen.facts.{Facts}
+import worldgen.providers.{GenContext}
+import worldgen.survive.{Env}
+
+fn check(got: bool, what: String) {
+    if not got { panic(what) }
+}
+
+fn full(name: String) -> Identifier {
+    if let c = name.find(":") {
+        return Identifier { namespace: name[..c], path: name[c + 1..] }
+    }
+    return Identifier { namespace: "minecraft", path: name.copy() }
+}
+
+fn registry(index: usize, name: str) -> Registry {
+    var r = Registry.new(full(String(name)), false)
+    for e in builtin_entries(index) {
+        r.add(full(e), none)
+    }
+    return r
+}
+
+// The block facts, from the built-in block and fluid registries (5 and 2).
+fn block_facts() -> Facts {
+    return match Facts.new(registry(5, "block"), registry(2, "fluid"), BlockStates.new([1], [1], 1)) {
+        ok(f) => f,
+        err(e) => panic("the block facts: {e}"),
+    }
+}
+
+fn named(f: Facts, name: str) -> u32 {
+    return match f.named_block(String(name)) {
+        ok(b) => f.default_state(b),
+        err(_) => panic("no block {name}"),
+    }
+}
+
+fn context() -> ChunkContext {
+    var builtin = List<Registry>()
+    let names = builtin_names()
+    for i in 0..names.len() {
+        var r = Registry.new(Identifier { namespace: "minecraft", path: names[i].copy() }, false)
+        for e in builtin_entries(i) {
+            r.add(full(e), none)
+        }
+        builtin.push(r)
+    }
+    var biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    let made = ChunkFormat.new(Registries { synced: [biomes], builtin: builtin })!
+    return ChunkContext { format: made, table: BlockStates.new([1], [1], 1), min_section: -4, sections: 24, sky_light: true }
+}
+
+fn flat_chunk() -> FlatChunk {
+    var world = FlatWorld.new(FlatBlocks { bedrock: 88, dirt: 10, grass_block: 9, biome: 0 }, BlockStates.new([1], [1], 1))
+    let made = world.take_chunk() else panic("the flat world has no chunk")
+    return made
+}
+
+// A flat level with its spawn's chunks full, a player at its middle, so its chunks tick.
+fn flat_level(f: Facts) -> Level {
+    var level = Level.new(10, 10)
+    level.ground(flat_chunk())
+    level.open(none, context(), none)
+    let spawn = ChunkPos { x: 0, z: 0 }
+    level.load_spawn(spawn)
+    let reach = SPAWN_RADIUS + 1
+    for x in -reach..reach + 1 {
+        for z in -reach..reach + 1 {
+            check(level.read_chunk(ChunkPos { x: x, z: z }, [], Loaded.Generate, []), String("a spawn chunk wasn't asked for"))
+        }
+    }
+    check(level.full_around(spawn, SPAWN_RADIUS), String("the spawn isn't full"))
+    level.add_player(spawn, 1)
+    level.pump()
+    level.set_env(Env { facts: f.copy(), ctx: GenContext { min_y: -64, depth: 384, sea: -63 }, sky_light: true, gen_depth: 384 })
+    return level
+}
+
+fn stack(id: str, count: i32) -> Tag {
+    var one = JavaHashMap<String, Tag>()
+    one.insert("id", Tag.Str(String(id)))
+    one.insert("count", Tag.Int(count))
+    return Tag.Compound(one)
+}
+
+// A plugin's answer to each `block_dispense`: `item` in the place of the one that would go, where
+// there's any, or that it stays.
+struct Answers {
+    item: Tag? = none
+    keeps: bool = false
+}
+
+impl BlockRuleCalls for Answers {
+    fn call_rule(self, ask: RuleAsk, here: u64, time: i64) -> RuleCall {
+        return RuleCall.NoCaller
+    }
+
+    fn ask_work(self, here: u64, what: WorkAsk, pos: BlockPos, fields: own JavaHashMap<String, Tag>) -> WorkSaid {
+        var said = fields
+        if let t = self.item { said.insert(String("item"), t.copy()) }
+        return WorkSaid { cancelled: self.keeps, fields: said }
+    }
+}
+
+// How many are left in the first slot of the block at x, y, z.
+fn left_at(level: Level, x: i32, y: i32, z: i32) -> i32 {
+    let Tag.Compound(m) = level.block_entity_tag(x, y, z) ?? Tag.End else return -1
+    let Tag.List(all) = m.find("Items")?.copy() ?? Tag.End else return 0
+    if all.is_empty() { return 0 }
+    let Tag.Compound(first) = all[0] else return -1
+    return first.find("count")?.number_int() ?? 1
+}
+
+// What came of ten of `item` in a `block` that looks north once it has a pulse and a plugin says
+// `answers`: how many are left, what came out, and the level's events.
+fn pulse(block: str, item: str, answers: own Answers) -> (i32, List<String>, List<i32>) {
+    let f = block_facts()
+    var level = flat_level(f)
+    let (x, y, z) = (4, -60, 4)
+    let state = match f.with_name(named(f, block), String("facing"), String("north")) {
+        ok(s) => s,
+        err(_) => panic("no facing"),
+    }
+    check(level.set_block(x, y, z, state, UPDATE_ALL), "a {block} wasn't set")
+    let Tag.Compound(of) = stack(item, 10) else panic("no stack")
+    var first = of
+    first.insert("Slot", Tag.Byte(0))
+    level.set_block_entity_key(x, y, z, "Items", Tag.List([Tag.Compound(first)]))
+    level.set_work_asks(ask_bit(WorkAsk.BlockDispense))
+    level.rule_calls = some(answers)
+    check(level.set_block(x + 1, y, z, named(f, "redstone_block"), UPDATE_ALL), String("the redstone block wasn't set"))
+    _ = level.take_events()
+    for _ in 0..6 {
+        level.game_time += 1
+        level.run_block_ticks()
+    }
+    var out = List<String>()
+    for d in level.take_dropped() {
+        match d {
+            Dropped.Spilled(_, _, _, t, _, _, _) => out.push(t.to_snbt()),
+            _ => out.push(String("something else")),
+        }
+    }
+    var kinds = List<i32>()
+    for e in level.take_events() { kinds.push(e.kind) }
+    return (left_at(level, x, y, z), out, kinds)
+}
+
+const WORKED: i32 = 1000
+const FAILED: i32 = 1001
+const SMOKE: i32 = 2000
+
+fn expect(what: str, got: (i32, List<String>, List<i32>), left: i32, out: List<str>, sound: i32) {
+    let (has, came, kinds) = got
+    check(has == left, "{what}: {has} are left and not {left}")
+    check(came.len() == out.len(), "{what}: {came.len()} came out and not {out.len()}")
+    for i in 0usize..out.len() { check(came[i].contains(out[i]), "{what}: {came[i]} came out and not {out[i]}") }
+    check(kinds.contains(sound) and kinds.contains(SMOKE) and kinds.len() == 2, "{what}: the events {kinds}")
+}
+
+pub fn main() {
+    let air = stack("minecraft:air", 0)
+    // As Paper 26.4.1 does with each.
+    expect("dirt in a dispenser", pulse("dispenser", "minecraft:dirt", Answers()), 9, ["dirt"], WORKED)
+    expect("no item for dirt", pulse("dispenser", "minecraft:dirt", Answers { item: some(air.copy()) }), 10, [], FAILED)
+    expect("no item for an arrow", pulse("dispenser", "minecraft:arrow", Answers { item: some(air.copy()) }), 10, [], FAILED)
+    expect("stone for dirt", pulse("dispenser", "minecraft:dirt", Answers { item: some(stack("minecraft:stone", 1)) }), 9, ["stone"], WORKED)
+    expect("stone for an arrow", pulse("dispenser", "minecraft:arrow", Answers { item: some(stack("minecraft:stone", 1)) }), 10, ["stone"], WORKED)
+    expect("dirt that stays", pulse("dispenser", "minecraft:dirt", Answers { keeps: true }), 10, [], FAILED)
+    expect("dirt in a dropper", pulse("dropper", "minecraft:dirt", Answers()), 9, ["dirt"], WORKED)
+    expect("no item for a dropper's dirt", pulse("dropper", "minecraft:dirt", Answers { item: some(air.copy()) }), 9, [], WORKED)
+    println("ok")
+}

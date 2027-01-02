@@ -59,9 +59,12 @@ import nbt.tag.{Accounter, Tag}
 import pack.data.{Data}
 import pack.repository.{Repository, Setup, discover, discover_for_boot, ensure_datapacks, fingerprint, is_owned_pack, pack_list, selected_found, try_vanilla_fingerprint, world_datapacks_empty}
 import pack.resources.{Resources}
-import plugin.datapacks.{prewarm_packs, use_packs}
+import plugin.datapacks.{prewarm_packs, read_by_plugins}
+import plugin.load_packs.{PackSource}
+import plugin.datapacks.{use_packs}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_STORAGE_JOBS}
 import pack.vanilla.{data_path, vanilla_data, vanilla_data_both, vanilla_data_disk}
+import std.zip.{Zip}
 import protocol.ids.{game_version}
 import registry.components.{ItemCodecs}
 import registry.load.{load_with_plugins}
@@ -75,13 +78,13 @@ import server.lifecycle.{has_foreign_entries, world_lifecycle_with}
 import plugin.bundle.{may_have_plugins}
 import plugin.capabilities.{Budgets, parse_trusted}
 import plugin.clocks.{CPU_MARK, FRESH_MARK}
-import plugin.isolation.{hang_limit, hold_start_ns, hold_tick_ms, tick_wait_ns}
+import plugin.isolation.{hang_limit, hold_all_ns, hold_reload_ms, hold_start_ns, hold_tick_ms, paper_call_ms, paper_end_ns, quiet_reload_ms, tick_wait_ns}
+import plugin.load_watch.{LoadWatch}
 import plugin.loader.{Notice, PluginHost, ReloadAsked, Settings, WarmPlugins}
 import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{PinnedSidecar, WasmConfig}
 import plugin.wasm_sidecar.{beside_server}
 import plugin.escape.{escaped_path}
-import plugin.notices.{entries, ops_chat, ops_tone}
 import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, send_once as heartbeat_send_once, suppressed_by_env as heartbeat_suppressed_by_env}
@@ -91,6 +94,7 @@ import render.generate.{read_check, read_drawing, run_check, run_drawing}
 import server.i18n.{log_local_identity_inactive, log_parallel_regions, log_parallel_regions_option, log_plugins_restore_aside, log_plugins_restore_aside_stuck, log_plugins_restore_kept, log_plugins_restore_not_done, log_plugins_restore_sessions_dropped, log_plugins_restore_stuck, log_plugins_restore_waiting, log_plugins_restore_waiting_held, log_plugins_restored, log_restart_plugin_state, log_threads, pack_done, pack_failed}
 import server.profiler_ui.{overload_entries}
 import server.threads.{here as thread_plan}
+import server.time_zone.{system_time_zone}
 import server.build_info.{BUILD_COMMIT}
 import server.profile_facts.{BuildFacts, start_settings}
 import std.build_info.{build_info}
@@ -103,9 +107,10 @@ import server.moments.{GoingBack, STORE, Step, settle_at_start}
 import server.i18n.{log_moment_before_lost, log_moment_stuck, moment_not_back}
 import server.i18n.{RestartWait, log_restart_start_failed, log_restart_starts_again, restart_waits, updater_restart_busy}
 import server.i18n.{log_anti_seed_cracker, log_generators_quarantined, log_generators_refused, log_generators_unusable, log_open_files_few, log_paper_settings, log_paper_settings_left, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
-import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
-import plugin.manifest.{id_problem}
-import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint, store_card}
+import plugin.notices.{entries}
+import server.plugin_log.{plugin_notices}
+import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending}
+import server.plugin_store.{StoreLine, reload_lines, store_card}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
 import server.i18n.{log_convert_done, log_convert_failed, log_convert_start, log_convert_there, log_storage_needs_journal, log_storage_other}
@@ -136,7 +141,7 @@ import server.eula.{EULA_LINK, read_eula}
 import server.network_host.{GOES_ON, READS_NETWORK, host_network, hosts_network, names_in, rules_in, takes_network_over, with_rules}
 import server.open_files.{FEW_FILES, raise_open_files}
 import server.options.{HELP, Options, command_of, live_region_actors, parallel_regions, parse, split}
-import server.query.{Query, QueryInfo}
+import server.query.{Query, QueryInfo, QueryState}
 import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, held_by, program_path, receive, receive_prewarmed}
 import server.start_pulse.{StartPulse}
@@ -192,12 +197,12 @@ import worldgen.secret.{SECRET_BYTES, WorldSecret}
 import storage.upgrade.{UpgradeDimension, force_upgrade_told}
 import storage.region.{Compression}
 import server.chunk_jobs.{IoReport}
+import server.rules.{Rules}
 import storage.world_gen.{WorldGenSettings, read_world_gen, world_gen_id}
+import storage.world_templates.{clear_temporary}
 import world.border.{BorderSettings, saved_id as border_id}
 import world.game_rule_map.{GameRuleMap, game_rules_id, read_rules}
 import world.clocks.{Clocks, saved_id as clocks_id}
-import world.damage.{DamageRules}
-import world.explosion.{ExplosionRules}
 import world.flat.{SURFACE_Y}
 import world.modes.{Difficulty, GameType}
 import world.plugin_types.{PluginTypes, plugin_types_id}
@@ -209,8 +214,7 @@ import world.dragon_fight.{DragonFight, saved_id as fight_id}
 import world.scoreboard.{Scoreboard, saved_id as scoreboard_id}
 import world.advancements.{Advancements}
 import world.recipes.{Recipes}
-import world.spawn.{DEFAULT_RESPAWN_RADIUS}
-import world.spawners.{SpawnRules, TraderData, trader_id}
+import world.spawners.{TraderData, trader_id}
 import world.stopwatches.{Stopwatches, stopwatches_id}
 import world.guards.{GuardSet}
 import world.raids.{RaidSeeds, Raids, raids_id}
@@ -1030,7 +1034,8 @@ impl BuildCheck {
 // logged, so they show as they did (D140). Packs with a link among them aren't kept.
 // The boot it gives has vanilla's files as they are on the disk, `files`, where this start has read and
 // checked them there, so that nothing reads them a second time (CAL-1818).
-fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut Log) -> (Boot, LoadedPacks)? {
+// Where they don't read, `why` gets the first line that says what's wrong. It stays empty for anything else.
+fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut Log, why: mut String) -> (Boot, LoadedPacks)? {
     _ = cleanup_stale_boot_parts(cache_path())
     // Neither plugin codecs, synchronized holder lookups, tags with plugins' entries nor what
     // plugins add to loot tables are part of the boot cache.
@@ -1155,7 +1160,10 @@ fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut L
         main_log(mut out, e)
     }
     let registries = loaded else {
-        out.log("ServerMain", Level.Warn, "Failed to load datapacks, can't proceed with server load. You can either fix your datapacks or reset to vanilla with --safeMode")
+        for e in made {
+            if e.level == Level.Error and why.is_empty() { why = e.message.copy() }
+        }
+        if why.is_empty() { why = "the log doesn't say" }
         return none
     }
     let chat_types = match load_chat_types(resources, registries) {
@@ -1181,6 +1189,53 @@ fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut L
     }
     resources.drop_preloaded()
     return some((boot, LoadedPacks.None))
+}
+
+// Vanilla's data, for the plugins that read the packs as they load (D2980).
+fn kept_vanilla_data(logs: mut List<Entry>) -> Zip ! String {
+    return try vanilla_data(data_path(), mut logs)
+}
+
+// `load_data`, but a data pack a plugin made as it loaded doesn't stop the server where it doesn't read (D2980):
+// that plugin is turned off, and the server starts without it. Whose it is shows as the data loads without one
+// of those packs, and where it's more than one's, none of them stays.
+fn load_all_data(setup: mut Setup, plugins: mut PluginHost, allow: mut AllowList, out: mut Log) -> (Boot, LoadedPacks)? {
+    var why = String()
+    if let got = load_data(setup, plugins, mut allow, mut out, mut why) { return some(got) }
+    if why.is_empty() { return none }
+    let makers = setup.plugins.filter(|p| p.made).map(|p| p.plugin.copy())
+    if makers.is_empty() {
+        give_up_packs(mut out)
+        return none
+    }
+    var without = makers.copy()
+    if makers.len() > 1 {
+        for id in makers {
+            var tried = setup.copy()
+            tried.plugins.retain(|p| not p.made or p.plugin != id)
+            var quiet = Log.console()
+            quiet.hold()
+            var unsaid = String()
+            let loads = load_data(tried, plugins, mut allow, mut quiet, mut unsaid) != none
+            quiet.discard()
+            if loads {
+                without = [id.copy()]
+                break
+            }
+        }
+    }
+    for id in without {
+        setup.disable_plugin(id)
+        plugins.pack_failed(id, why)
+    }
+    var again = String()
+    let got = load_data(setup, plugins, mut allow, mut out, mut again)
+    if got == none and not again.is_empty() { give_up_packs(mut out) }
+    return got
+}
+
+fn give_up_packs(out: mut Log) {
+    out.log("ServerMain", Level.Warn, "Failed to load datapacks, can't proceed with server load. You can either fix your datapacks or reset to vanilla with --safeMode")
 }
 
 // The worldgen data of a world whose packs aren't only vanilla's: each file of `worldgen/` and
@@ -1303,6 +1358,20 @@ fn join_errors(errors: List<String>) -> String {
         out.push_str(errors[i])
     }
     return out
+}
+
+// Whether a plugin runs that may have to set itself up.
+fn has_plugins(network: Network) -> bool {
+    if let d = network.driver.value {
+        let (all, off) = d.host.counts()
+        return all > off
+    }
+    return false
+}
+
+// The line that hosting panels wait for, unless the server is stopping already.
+fn say_done(network: Network, ns: u64, out: mut Log) {
+    if not network.stopping() { out.entry("Server thread", Entry.info("Done ({seconds(ns)})! For help, type \"help\"").calcite(Look.Quiet).diagnostic()) }
 }
 
 // A duration as Java's `String.format("%.3fs", seconds)` writes it.
@@ -1512,57 +1581,20 @@ fn pregen_of(folder: WorldFolder?, link: mut Link, out: mut Log) -> List<(String
 // `allow_entering_nether_using_portals`, true or false (D577), `ender_pearls_vanish_on_death`,
 // true or false (D579), and `global_sound_events`, true or false (D628). Replaying, they're what
 // the recording read.
-struct Rules {
-    respawn_radius: i32 = DEFAULT_RESPAWN_RADIUS
-    random_tick_speed: i32 = 3
-    fire_spread_radius: i32 = 128
-    max_snow: i32 = 1
-    water_source_conversion: bool = true
-    lava_source_conversion: bool = false
-    advance_time: bool = true
-    advance_weather: bool = true
-    natural_regeneration: bool = true
-    block_drops: bool = true
-    mob_griefing: bool = true
-    mob_drops: bool = true
-    entity_drops: bool = true
-    damage: DamageRules = DamageRules()
-    movement_check: bool = true
-    portal_delay: i32 = 80
-    portal_creative_delay: i32 = 0
-    nether_portals: bool = true
-    pearls_vanish: bool = true
-    global_sounds: bool = true
-    keep_inventory: bool = false
-    show_death_messages: bool = true
-    show_advancement_messages: bool = true
-    pvp: bool = true
-    locator_bar: bool = true
-    universal_anger: bool = false
-    forgive_dead_players: bool = true
-    projectiles_can_break_blocks: bool = true
-    explosions: ExplosionRules = ExplosionRules()
-    cramming: i32 = 24
-    sleeping_percentage: i32 = 100
-    max_block_modifications: i32 = 32768
-    spawn: SpawnRules = SpawnRules()
-    // Every rule, as the world saves them: those read, and each the world's features enable
-    // that's missing at its default, or all at theirs, fresh, where there's no file or its
-    // `data` isn't a map (CAL-170).
-    map: GameRuleMap = GameRuleMap()
-}
 
 // The game rules, as `Rules` has them, of a world whose feature flags are `features`, those `declared`
-// as they say whatever the world has.
-fn rules_of(paper: mut PaperSettings?, features: u32, link: mut Link, out: mut Log, declared: List<(String, i32)> = []) -> Rules {
+// as they say whatever the world has. And every rule, as the world saves them: those read, and each the
+// world's features enable that's missing at its default, or all at theirs, fresh, where there's no file
+// or its `data` isn't a map (CAL-170).
+fn rules_of(paper: mut PaperSettings?, features: u32, link: mut Link, out: mut Log, declared: List<(String, i32)> = []) -> (Rules, GameRuleMap) {
     var rules = Rules()
     let minecarts = (features & MINECART_IMPROVEMENTS) != 0
-    rules.map = GameRuleMap.fresh(minecarts)
+    var map = GameRuleMap.fresh(minecarts)
     let (file, anew) = settings_root(mut paper, game_rules_id(), mut link, mut out)
     let given = if declared.is_empty() { file } else { some(with_rules(file, declared)) }
-    let root = given else return rules
+    let root = given else return (rules, map)
     if not root.contains("data") {
-        return rules
+        return (rules, map)
     }
     match root["data"] {
         Tag.Compound(saved) => {
@@ -1702,12 +1734,12 @@ fn rules_of(paper: mut PaperSettings?, features: u32, link: mut Link, out: mut L
             if d.contains("minecraft:lava_source_conversion") {
                 rules.lava_source_conversion = d["minecraft:lava_source_conversion"].number_bool() ?? false
             }
-            rules.map = GameRuleMap.load(d.copy(), minecarts)
-            if anew or not declared.is_empty() { rules.map.dirty = true }
+            map = GameRuleMap.load(d.copy(), minecarts)
+            if anew or not declared.is_empty() { map.dirty = true }
         },
         other => main_log(mut out, parse_failed(game_rules_id(), "Not a map: {other.to_snbt()}")),
     }
-    return rules
+    return (rules, map)
 }
 
 // A game rule that's true or false and on by default, as `game_rules.dat`'s `data` has it.
@@ -1900,7 +1932,7 @@ fn world_generators(folder: WorldFolder?, link: mut Link, clearing: mut bool, la
 // level's made (D586). The weather and the clocks are new and to be saved where there's no file
 // or it can't be read, as `computeIfAbsent` makes them (D689). A world from Paper has its weather,
 // clocks, trader and scheduled functions in the Overworld's folder, `paper` (D2684).
-fn world_state_of(folder: WorldFolder?, paper: mut PaperSettings?, world: World, rules: Rules, props: ServerProperties, level_seed: i64?, first_level: mut FirstLevel?, link: mut Link, out: mut Log) -> WorldState {
+fn world_state_of(folder: WorldFolder?, paper: mut PaperSettings?, world: World, rules: own Rules, map: own GameRuleMap, props: ServerProperties, level_seed: i64?, first_level: mut FirstLevel?, link: mut Link, out: mut Log, follows_paper: bool = false, features: u32 = VANILLA_FEATURES) -> WorldState {
     var sequences = RandomSequences.fresh()
     if let root = saved_root(folder, none, sequences_id(), mut link, mut out) {
         var lines = List<Entry>()
@@ -2084,19 +2116,73 @@ fn world_state_of(folder: WorldFolder?, paper: mut PaperSettings?, world: World,
         }
         fights.push(fight)
     }
-    return WorldState { weather: weather, clocks: clocks, borders: borders, dimension_settings: dimension_settings, advance_time: rules.advance_time, advance_weather: rules.advance_weather, pause_when_empty: props.pause_when_empty_seconds, max_world_size: props.max_world_size, max_chained: props.max_chained_neighbor_updates, water_source_conversion: rules.water_source_conversion, lava_source_conversion: rules.lava_source_conversion, seeds: seeds, spawn_rules: rules.spawn, random_tick_speed: rules.random_tick_speed, fire_spread_radius: rules.fire_spread_radius, max_snow: rules.max_snow, natural_regeneration: rules.natural_regeneration, cramming: rules.cramming, sleeping_percentage: rules.sleeping_percentage, max_block_modifications: rules.max_block_modifications, trader: trader, trader_seed: trader_seed, tickets: tickets, sequences: sequences, block_drops: rules.block_drops, mob_griefing: rules.mob_griefing, mob_drops: rules.mob_drops, entity_drops: rules.entity_drops, damage_rules: rules.damage, movement_check: rules.movement_check, allow_flight: props.allow_flight, portal_delay: rules.portal_delay, portal_creative_delay: rules.portal_creative_delay, nether_portals: rules.nether_portals, pearls_vanish: rules.pearls_vanish, global_sounds: rules.global_sounds, keep_inventory: rules.keep_inventory, show_death_messages: rules.show_death_messages, show_advancement_messages: rules.show_advancement_messages, pvp: rules.pvp, locator_bar: rules.locator_bar, universal_anger: rules.universal_anger, forgive_dead_players: rules.forgive_dead_players, projectiles_can_break_blocks: rules.projectiles_can_break_blocks, explosions: rules.explosions, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: fights, game_rules: rules.map.copy(), stopwatches: stopwatches, plugin_types: plugin_types, guards: guards, raids: raids, raid_seeds: raid_seeds }
+    var dimension_rules = List<GameRuleMap?>()
+    var dimension_clocks = List<Clocks?>()
+    if follows_paper {
+        let minecarts = (features & MINECART_IMPROVEMENTS) != 0
+        var clock_names = List<Identifier>()
+        for c in clocks.clocks { clock_names.push(c.name.copy()) }
+        for (i, d) in world.dims.enumerate() {
+            var own_rules: GameRuleMap? = none
+            var own_clocks: Clocks? = none
+            if i > 0 {
+                if let root = saved_root(folder, some(d.id.copy()), game_rules_id(), mut link, mut out) {
+                    if let data = root.find("data") {
+                        if let Tag.Compound(given) = data {
+                            let (known, problem) = read_rules(given)
+                            if let why = problem { main_log(mut out, Entry.error(why)) }
+                            own_rules = some(GameRuleMap.load(known, minecarts))
+                        }
+                    }
+                }
+                if let root = saved_root(folder, some(d.id.copy()), clocks_id(), mut link, mut out) {
+                    var lines = List<Entry>()
+                    own_clocks = some(Clocks.load(clock_names.copy(), root, mut lines))
+                    for e in lines { main_log(mut out, e) }
+                }
+            }
+            dimension_rules.push(own_rules)
+            dimension_clocks.push(own_clocks)
+        }
+    }
+    return WorldState { weather: weather, clocks: clocks, borders: borders, dimension_settings: dimension_settings, rules: rules, pause_when_empty: props.pause_when_empty_seconds, max_world_size: props.max_world_size, max_chained: props.max_chained_neighbor_updates, seeds: seeds, trader: trader, trader_seed: trader_seed, tickets: tickets, sequences: sequences, allow_flight: props.allow_flight, scoreboard: scoreboard, scheduled: scheduled, boss_bars: boss_bars, fights: fights, game_rules: map, dimension_rules: dimension_rules, dimension_clocks: dimension_clocks, stopwatches: stopwatches, plugin_types: plugin_types, guards: guards, raids: raids, raid_seeds: raid_seeds }
 }
 
 fn tune_system_malloc() {
     // Cap glibc per-thread arenas (M_ARENA_MAX = -8) so short-lived and idle worker threads
     // (zlib/libcurl/libcrypto) share arenas instead of retaining ~388 KiB per thread.
+    // Also cap Wasmtime's Rayon compilation pool to 4 threads when RAYON_NUM_THREADS is unset
+    // (single-threaded at process startup), avoiding 32-thread Cranelift peak RSS blowups on large
+    // converted plugins.
     unsafe {
-        match CLibrary.open(String("libc.so.6")) {
+        if os() == "windows" {
+            if variable("RAYON_NUM_THREADS") == none {
+                if let ok(kernel) = CLibrary.open(String("kernel32.dll")) {
+                    let sym = kernel.symbol(String("SetEnvironmentVariableA"))
+                    if not sym.is_null() {
+                        let key = "RAYON_NUM_THREADS\0"
+                        let val = "4\0"
+                        _ = sym.to_fn<extern "C" fn(*const u8, *const u8) -> i32>()(key.as_ptr(), val.as_ptr())
+                    }
+                }
+            }
+            return
+        }
+        let libc_name = if os() == "macos" { "/usr/lib/libSystem.B.dylib" } else { "libc.so.6" }
+        match CLibrary.open(String(libc_name)) {
             ok(lib) => {
-                let sym = lib.symbol(String("mallopt"))
-                if not sym.is_null() {
-                    let f = sym.to_fn<extern "C" fn(i32, i32) -> i32>()
-                    _ = f(-8, 2)
+                if os() == "linux" {
+                    let sym = lib.symbol(String("mallopt"))
+                    if not sym.is_null() {
+                        let f = sym.to_fn<extern "C" fn(i32, i32) -> i32>()
+                        _ = f(-8, 2)
+                    }
+                }
+                let setenv_sym = lib.symbol(String("setenv"))
+                if not setenv_sym.is_null() {
+                    let key = "RAYON_NUM_THREADS\0"
+                    let val = "4\0"
+                    _ = setenv_sym.to_fn<extern "C" fn(*const u8, *const u8, i32) -> i32>()(key.as_ptr(), val.as_ptr(), 0)
                 }
             },
             err(_) => {},
@@ -2783,7 +2869,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 var allow = f.allow.copy()
                 var quiet = Log.console()
                 quiet.hold()
-                _ = load_data(setup, PluginHost.empty(), mut allow, mut quiet)
+                var unsaid = String()
+                _ = load_data(setup, PluginHost.empty(), mut allow, mut quiet, mut unsaid)
                 quiet.discard()
             }
         }
@@ -3075,6 +3162,14 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if not config.local_identity_provider.is_empty() and local_identity.is_empty() {
         out.write("ServerMain", Level.Warn, log_local_identity_inactive(Locale.En, config.local_identity_provider.copy()), Look.Words(log_local_identity_inactive(server_locale, config.local_identity_provider.copy())))
     }
+    let world_setup = Setup { datapacks: join(world_path, String("datapacks")), make: replaying == none, safe: safe, init: init, config: picks, features: flags }
+    var allow = AllowList.nothing()
+    if let f = folder {
+        allow = f.allow.copy()
+    } else {
+        var unlogged = List<Entry>()
+        allow = read_allow_list(join(universe.copy(), String("allowed_symlinks.txt")), mut unlogged)
+    }
     // What's to keep the world's records from now on, where the pin record doesn't say it: what
     // `--convert-storage` moves it to, or, for a world made now, `world-storage`.
     let convert_to = if folder != none and handoff_flag == none { flag(arguments, "--convert-storage") } else { none }
@@ -3122,6 +3217,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         // Plugins' data goes beside the world's folder, where the saver writes it (D36).
         plugin_config.universe = parent_dir(world_path.copy()) ?? String(".")
         plugin_config.replays = replaying != none
+        plugin_config.load_packs = some(read_by_plugins(PackSource { setup: world_setup.copy(), allow: allow.copy(), vanilla: kept_vanilla_data }))
         plugin_config.local_identity_provider = local_identity.copy()
         if folder != none or replaying != none {
             plugin_config.configure_dynamic_worlds()
@@ -3168,11 +3264,18 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
                 err(e) => out.write("ServerMain", Level.Warn, log_restart_plugin_state(Locale.En, "{e}"), Look.Words(log_restart_plugin_state(server_locale, "{e}"))),
             }
         }
-        if let warm = warmed_plugins.take() {
+        // A hot restart's program keeps what it logs till it has the server, so it says nothing of this.
+        if replaying == none and handoff_flag == none and may_have_plugins(plugin_config.dir) {
+            plugin_config.load_watch = some(Shared(LoadWatch.start(out.share(), server_locale)))
+        }
+        pulse.busy(PLUGINS_BUSY_S)
+        let loaded = if let warm = warmed_plugins.take() {
             PluginHost.after_prewarm(plugin_config, mut link, warm)
         } else {
             PluginHost.before_packs_with_inputs(plugin_config, mut link)
         }
+        pulse.busy(0)
+        loaded
     }
     var pinned_factory: StorageFactory? = none
     var deferred_worlds = Map<String, String>()
@@ -3287,18 +3390,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     for issue in pack_problems {
         out.log("ServerMain", Level.Warn, issue.copy())
     }
-    let setup = Setup { datapacks: join(world_path, String("datapacks")), make: replaying == none, safe: safe, init: init, config: picks, features: flags, plugins: plugin_packs }
+    var setup = world_setup.copy()
+    setup.plugins = plugin_packs
     // The generator's settings level.dat held as the boot read it, which a pre-warmed hot restart's
     // new process checks are the same once the old server's frozen (CAL-909).
     let booted_gen = older_gen.copy()
-    var allow = AllowList.nothing()
-    if let f = folder {
-        allow = f.allow.copy()
-    } else {
-        var unlogged = List<Entry>()
-        allow = read_allow_list(join(universe.copy(), String("allowed_symlinks.txt")), mut unlogged)
-    }
-    let (made_boot, loaded_packs) = load_data(setup, plugins, mut allow, mut out) else return
+    let (made_boot, loaded_packs) = load_all_data(mut setup, mut plugins, mut allow, mut out) else return
     var boot = made_boot
     // A world with packs of its own reads its files from those, so nothing keeps vanilla's index.
     let checked_files = boot.files.take()
@@ -3666,12 +3763,12 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // A server of a network has those its `network.toml` says over them, but where a hot restart hands
     // them on.
     let declared = if adoption == none { rules_in(flag(arguments, "--member-rules")) } else { List<(String, i32)>() }
-    let rules = rules_of(mut paper, world_features, mut link, mut out, declared)
+    let (rules, rule_map) = rules_of(mut paper, world_features, mut link, mut out, declared)
     let respawn_radius = rules.respawn_radius
     // The pregen tasks the world kept, `data/calcite/pregen.dat`, which carry on (CAL-71).
     let pregen_tasks = pregen_of(folder, mut link, mut out)
     // The weather, the clocks and the borders it saved, and its levels' randoms' seeds (CAL-105).
-    let world_state = world_state_of(folder, mut paper, world, rules, props, randoms_from, mut first_level, mut link, mut out)
+    let world_state = world_state_of(folder, mut paper, world, rules, rule_map, props, randoms_from, mut first_level, mut link, mut out, plugins.follows_paper, world_features)
     say_paper_settings(folder, paper, world, server_locale, mut out)
     pulse.beat()
 
@@ -3812,6 +3909,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if let k = keeper.take() {
         thread_name("Server thread")
         network.keep_crashes(k.runs(Running { out: out.share(), before_players: before_players.copy(), after_players: after_players.copy(), processors: unsafe { processors() }, pid: own_pid() ?? 0 }))
+        network.speaks_with(out.share())
         network.tell_keeper()
     }
     network.set_rejoin_message(config.restart_rejoin_message.copy())
@@ -3850,6 +3948,8 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         level_data = some(data)
     }
     network.set_level(level_data, level_name, String("calcite"))
+    network.set_start_settings(props.told())
+    network.set_mode_setting(props.gamemode)
     // Taped from before the levels' randoms are made, so what draws as they're made is on it.
     let rng_tape = flag(arguments, "--rng-tape")
     if rng_tape != none {
@@ -3943,8 +4043,13 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // Then what's saved is written on the saver's thread. A replay has no folder, and saves
     // nothing.
     if let f = folder {
+        // A hot restart's new process has worlds of the old one's to go on with.
+        if handoff_flag == none {
+            for why in clear_temporary(f.path.copy()) { out.log("ServerMain", Level.Warn, "A temporary world is left: {why}") }
+        }
         network.open_saving(PlayerFiles.open(f), f.path.copy())
         if let level = first_level.take() { network.save_first(level) }
+        network.name_own_worlds(new_world)
         if not config.world_templates.is_empty() {
             let path = config.world_templates.copy()
             network.set_world_templates(if is_absolute(path.copy()) { path.copy() } else { join(universe.copy(), path.copy()) })
@@ -4134,8 +4239,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         }
     }
     // Then the levels are prepared, as `loadLevel` prepares them, and only then is the server
-    // done, timed from here as `initServer` times it (CAL-556). A replay hands over what the
-    // recording had meanwhile.
+    // done, timed from here as `initServer` times it (CAL-556). With plugins it's done once they've
+    // set themselves up in `server_started`, since nobody can join before (D3112). A replay hands
+    // over what the recording had meanwhile.
     plugin_notices(mut network, mut out)
     say(mut out, Level.Info, "Preparing level \"{level_id}\"", Look.Quiet)
     let level_from = unsafe { Instant.now() }.nanos_since(start)
@@ -4144,8 +4250,9 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     } else {
         replay_preparation(mut network, start, mut out)
     }
-    let took = unsafe { Instant.now() }.nanos_since(start)
-    if not network.stopping() { out.entry("Server thread", Entry.info("Done ({seconds(took - level_from)})! For help, type \"help\"").calcite(Look.Quiet).diagnostic()) }
+    var took = unsafe { Instant.now() }.nanos_since(start)
+    let done_later = has_plugins(network)
+    if not done_later { say_done(network, took - level_from, mut out) }
     if let d = mut network.driver.value { d.host.post_listen() }
     plugin_notices(mut network, mut out)
     if let announce = props.announce_player_achievements {
@@ -4342,7 +4449,18 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     // Then everything's saved, as `initServer` ends, so what was made afresh is written from
     // the start (CAL-170).
     network.save_everything()
+    pulse.busy(PLUGINS_BUSY_S)
     network.server_started()
+    // From here on those that hear what the log says hear how the start goes on.
+    network.tell_plugins_log(mut out)
+    pulse.busy(0)
+    if done_later {
+        // What they said meanwhile comes first.
+        plugin_notices(mut network, mut out)
+        for e in network.take_logs() { out.entry("Server thread", e) }
+        took = unsafe { Instant.now() }.nanos_since(start)
+        say_done(network, took - level_from, mut out)
+    }
     // And a hot restart's players, each joined this process as a login joins them (CAL-909).
     if carried {
         network.rejoined_notes()
@@ -4400,6 +4518,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
     if props.max_tick_time > 0 {
         let watch = Receiver<Watch>()
         watching = some(watch.sender())
+        network.watched_by(watch.sender())
         _ = unsafe { Thread.spawn(Watchdog { max_ms: props.max_tick_time, start: start, watch: watch, out: out.share(), before_players: before_players, after_players: after_players, processors: processors(), server: thread_id(), notes: network.crash_notes() }) }
     }
     // The supervisor's hang guard asks, on a channel of its own, what the chunk generators are
@@ -4603,7 +4722,7 @@ fn serve_rcon(rcon: mut Rcon?, network: mut Network) {
 
 // Answers the query's datagrams, with the players on and, with `query-plugins`, the plugins, at
 // `now` nanoseconds on the loop's clock, and whether `u` was its socket (CAL-508, CAL-1733).
-fn serve_query(query: mut Query?, u: Udp, network: Network, now: u64) -> bool {
+fn serve_query(query: mut Query?, u: Udp, network: mut Network, now: u64) -> bool {
     let taken = query.take() else return false
     var q = taken
     let mine = q.owns(u)
@@ -4611,7 +4730,19 @@ fn serve_query(query: mut Query?, u: Udp, network: Network, now: u64) -> bool {
         if q.plugins_due(now / 1000000) {
             q.set_plugins(network.query_plugins())
         }
-        q.serve(now / 1000000, network.people_names())
+        let ms = now / 1000000
+        let names = network.people_names()
+        while let d = q.next() {
+            // Plugins that hear `query` can change what it's told (CAL-2839).
+            var told: QueryState? = none
+            if network.hears_query() {
+                if let is_full = q.asks(d, ms) {
+                    let says = q.state(names)
+                    told = some(network.queried(d.from, is_full, says))
+                }
+            }
+            q.reply(d, ms, names, told)
+        }
     }
     query = some(q)
     return mine
@@ -4783,6 +4914,10 @@ fn spawn_percent(ready: i32, total: i32) -> i32 {
 // How long a stopping server waits for the players it told to go.
 const DRAIN_NS: u64 = 3000000000
 
+// How long the supervisor lets the start wait for plugins once a stop is typed: as long as two bundles with the
+// most time there is (D2993).
+const PLUGINS_BUSY_S: i64 = 600
+
 // Takes what was typed since the server began to stop, which it runs no more, and says whether a
 // stop is in it.
 fn asked_to_stop(console: mut Receiver<ConsoleInput>) -> bool {
@@ -4932,6 +5067,10 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
         if (restarter.prewarming() or network.pages_busy()) and wait > 5 {
             wait = 5
         }
+        // What came for a plugin that's called between ticks is handed over first (D2960).
+        if wait > 0 and not deep_idle and network.between_waits(next.saturating_sub(before)) {
+            wait = 0
+        }
         net.poll(wait, mut events)
         // A hot restart's program says it's running once it has run a while, and takes a stop signal
         // the old server had (CAL-909).
@@ -4962,7 +5101,7 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
         var need_flush = false
         for e in events {
             if let Event.Datagram(u) = e {
-                if serve_query(mut query, u, network, now) {
+                if serve_query(mut query, u, mut network, now) {
                     continue
                 }
             }
@@ -5044,6 +5183,8 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                 network.run_rpc_jobs(mut queue)
                 rpc_jobs = some(queue)
             }
+            // One plugin's turn, if one waits and there's time for it before the tick (D2960).
+            network.between_ticks(next.saturating_sub(unsafe { Instant.now() }.nanos_since(start)))
             network.management_turn()
             // Sync live console/RCON `language` changes to the log, dashboard, and updater.
             if let new_loc = network.give_locale(mut out) {
@@ -5105,6 +5246,7 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                     }
                 }
                 while let ask = up.next_copy() { network.copy_plugin_database(ask) }
+                network.copy_plugin_databases()
                 while let ev = up.next_event() {
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
@@ -5496,7 +5638,7 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
             }
             awake_for_pages = pages
             emptied.turn(now, network.empty() and not pages and not ran_console and handed_input.is_empty())
-            if emptied.due(now) and restarter.can_restart() and waiting_empty_update == none and waiting_restart_update == none and network.may_sleep() and not updater_busy(mut updater) {
+            if emptied.due(now) and restarter.can_restart() and waiting_empty_update == none and waiting_restart_update == none and network.may_sleep() and not updater_busy(mut updater) and not network.plugin_ports_need_it() {
                 network.sleep(restarter.sleep_after)
                 deadline = now + DRAIN_NS
             }
@@ -5507,6 +5649,7 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
         if let new_loc = network.log_to_with(mut out, flush_logs_now) {
             updater_locale(mut updater, new_loc)
         }
+        network.tell_plugins_log(mut out)
         record(mut network, mut recorder)
         if timed {
             let end = unsafe { Instant.now() }.nanos_since(start)
@@ -5737,6 +5880,7 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
     }
     s.resource_assets = config.plugin_resource_pack_assets and addressed
     s.pack_url = config.plugin_resource_pack_url.copy()
+    s.follow_paper = config.follow_paper
     // An address that's refused as the server starts leaves plugins without web pages.
     match read_place(config.plugin_web_bind, config.plugin_web_url) {
         ok(place) => {
@@ -5764,7 +5908,12 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
     let limit = hang_limit(config.crash_hang_seconds, max_tick_ms)
     s.hang_seconds = limit
     s.hold_ms = hold_tick_ms(limit)
+    s.paper_ms = paper_call_ms(limit)
+    s.paper_end_ns = paper_end_ns(limit)
     s.hold_start_ns = hold_start_ns(limit)
+    s.hold_all_ns = hold_all_ns(limit)
+    s.reload_ms = hold_reload_ms(limit)
+    s.quiet_reload_ms = quiet_reload_ms(max_tick_ms)
     s.tick_wait_ns = tick_wait_ns(limit)
     s.fault_limit = config.plugin_fault_limit
     s.permission_fallback = config.plugin_permission_fallback
@@ -5775,6 +5924,7 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
         }
     }
     s.quarantined = held.copy()
+    s.time_zone = system_time_zone()
     return s
 }
 
@@ -5784,49 +5934,4 @@ fn updater_locale(updater: mut Updater?, loc: Locale) {
     if let u = mut updater {
         u.send(UpdateMsg.SetLocale(loc))
     }
-}
-
-// Logs what the plugin host has to say, and tells the operators in play, each in their own
-// language, of a plugin disabled for its faults (CAL-1563).
-pub fn plugin_notices(network: mut Network, out: mut Log, backups_dir: String? = none) {
-    network.flush_plugin_posts()
-    let (window, dir, notices) = if let d = mut network.driver.value {
-        if not d.host.has_notices() { return }
-        (d.host.settings.fault_window_seconds, d.host.settings.dir.copy(), d.host.take_notices())
-    } else { return }
-    var refused = List<String>()
-    for n in notices {
-        network.note_plugin(n, window)
-        // Some are about a file or the whole folder.
-        if let Notice.Refused(id, _) = n {
-            if id != dir and id_problem(id.copy()) == none { refused.push(id.copy()) }
-        }
-        if let Notice.Faulted(f) = n {
-            if f.disabled {
-                network.disable_plugin_pack(f.plugin)
-            }
-        }
-        for e in entries(n.copy(), out.locale(), window) {
-            out.entry(String("Server thread"), e)
-        }
-        if ops_chat(n.copy(), Locale.En, window) != none {
-            var texts = List<String>()
-            for loc in Locale.all() {
-                texts.push(ops_chat(n.copy(), loc, window) ?? String())
-            }
-            network.tell_ops(texts, ops_tone(n))
-        }
-    }
-    // Plugins are refused only as the server starts. Where the last plugin change put in the file
-    // of one, that could be why (D2520).
-    if refused.is_empty() { return }
-    let backups = backups_dir.copy() ?? String(BACKUPS)
-    if let point = rollback_point(backups.copy()) {
-        let last = changed_since(point, installed_plugins(dir).0)
-        if refused.any(|id| last.contains(id.copy())) and not restore_pending(backups) {
-            let hint = rollback_hint(out.locale())
-            say(mut out, hint.level, hint.plain, Look.Plain)
-        }
-    }
-    network.plugins_refused.extend(refused)
 }

@@ -1,0 +1,273 @@
+module jrt.synchronizers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.iterators.{unsupported}
+import jrt.jobs.{NEVER, current, pause, until}
+import jrt.object.{describe}
+import jrt.vm.{Vm, Want}
+
+// `AbstractQueuedSynchronizer`, which a library makes a lock or a latch of its own from. It has a number, and the
+// methods of the class below it that say whether a thread may have it now. A thread that may not waits, and asks
+// again once somebody gave some of it back.
+
+// Its references after the thread that has it: a list of who waits, in their order, once somebody does.
+const QUEUE: usize = 1
+// Its numbers: its state, how often it was given back, and whether anybody ever waited.
+const STATE: usize = 0
+const RELEASES: usize = 1
+const WAS_WAITED_FOR: usize = 2
+
+// How a thread asks for it.
+enum How { Alone, Shared }
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.<init>()V
+pub fn init(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.getState()I
+pub fn get_state(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, STATE)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.setState(I)V
+pub fn set_state(vm: mut Vm, this: Ref, state: i32) ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, STATE, state)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.compareAndSetState(II)Z
+pub fn compare_and_set(vm: mut Vm, this: Ref, was: i32, state: i32) -> bool ! Thrown {
+    if (try vm.get_i(this, STATE)) != was {
+        return false
+    }
+    vm.put_i(this, STATE, state)
+    return true
+}
+
+// What the class below says, unless it has it from here.
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.tryAcquire(I)Z
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.tryRelease(I)Z
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.tryReleaseShared(I)Z
+pub fn says_nothing(vm: mut Vm, _this: Ref, _n: i32) -> bool ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.tryAcquireShared(I)I
+pub fn says_nothing_shared(vm: mut Vm, _this: Ref, _n: i32) -> i32 ! Thrown {
+    fail unsupported(mut vm)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.isHeldExclusively()Z
+pub fn says_nothing_held(vm: mut Vm, _this: Ref) -> bool ! Thrown {
+    fail unsupported(mut vm)
+}
+
+// Who waits.
+
+fn queue(vm: Vm, this: Ref) -> List<Ref> {
+    let list = vm.peek_r(this, QUEUE)
+    if list != NULL {
+        if let Items(xs) = vm.objects[list.page()].value[list.slot()].data {
+            return xs.list.copy()
+        }
+    }
+    return []
+}
+
+fn come(vm: mut Vm, this: Ref, thread: Ref) {
+    if queue(vm, this).contains(thread) {
+        return
+    }
+    if vm.peek_r(this, QUEUE) == NULL {
+        let made = vm.new_list([])
+        vm.put_r(this, QUEUE, made)
+    }
+    let list = vm.peek_r(this, QUEUE)
+    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
+        xs.list.push(thread)
+    }
+    vm.put_i(this, WAS_WAITED_FOR, 1)
+}
+
+fn go(vm: mut Vm, this: Ref, thread: Ref) {
+    let list = vm.peek_r(this, QUEUE)
+    if list == NULL {
+        return
+    }
+    if let Items(xs) = mut vm.objects[list.page()].value[list.slot()].data {
+        xs.list.retain(|t| t != thread)
+    }
+}
+
+// Whether it was given back since a thread asked.
+fn was_released(vm: mut Vm, this: Ref, seen: i64) -> bool {
+    vm.touch()
+    return i64(vm.peek_i(this, RELEASES)) != seen
+}
+
+// A shared one says how many more may have it, and less than none for a no.
+//~ pausable
+fn says_yes(vm: mut Vm, this: Ref, n: i32, how: How) -> bool ! Thrown {
+    return match how {
+        Alone => (try (vm.pausable.try_acquire)(mut vm, this, n)) != 0,
+        Shared => (try (vm.pausable.try_acquire_shared)(mut vm, this, n)) >= 0,
+    }
+}
+
+// Asks, and waits and asks again until it's a yes. False if its time was up first. It's done again from the start
+// after a wait, and a thread that waits already is in the list only once.
+//~ pausable
+fn acquire_for(vm: mut Vm, this: Ref, n: i32, how: How, nanos: i64, breaks: bool) -> bool ! Thrown {
+    try vm.not_null(this)
+    let ends = until(mut vm, nanos)
+    let me = current(mut vm)
+    loop {
+        let seen = i64(vm.peek_i(this, RELEASES))
+        match says_yes(mut vm, this, n, how) {
+            ok(is_yes) => if is_yes {
+                go(mut vm, this, me)
+                return true
+            },
+            err(e) => {
+                if not e.passes() {
+                    go(mut vm, this, me)
+                }
+                fail e
+            },
+        }
+        come(mut vm, this, me)
+        match pause(mut vm, Want { what: "AbstractQueuedSynchronizer.acquire", check: was_released, on: this, n: seen, until: ends, breaks: breaks }) {
+            ok(came) => if not came {
+                go(mut vm, this, me)
+                return false
+            },
+            err(e) => {
+                if not e.passes() {
+                    go(mut vm, this, me)
+                }
+                fail e
+            },
+        }
+    }
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.acquire(I)V
+//~ pausable
+pub fn acquire(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    _ = try acquire_for(mut vm, this, n, How.Alone, NEVER, false)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.acquireInterruptibly(I)V
+//~ pausable
+pub fn acquire_or_break(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    _ = try acquire_for(mut vm, this, n, How.Alone, NEVER, true)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.tryAcquireNanos(IJ)Z
+//~ pausable
+pub fn acquire_in(vm: mut Vm, this: Ref, n: i32, nanos: i64) -> bool ! Thrown {
+    return try acquire_for(mut vm, this, n, How.Alone, nanos, true)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.acquireShared(I)V
+//~ pausable
+pub fn acquire_shared(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    _ = try acquire_for(mut vm, this, n, How.Shared, NEVER, false)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.acquireSharedInterruptibly(I)V
+//~ pausable
+pub fn acquire_shared_or_break(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    _ = try acquire_for(mut vm, this, n, How.Shared, NEVER, true)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.tryAcquireSharedNanos(IJ)Z
+//~ pausable
+pub fn acquire_shared_in(vm: mut Vm, this: Ref, n: i32, nanos: i64) -> bool ! Thrown {
+    return try acquire_for(mut vm, this, n, How.Shared, nanos, true)
+}
+
+fn gave_back(vm: mut Vm, this: Ref, is_free: bool) -> bool {
+    if is_free {
+        let releases = vm.peek_i(this, RELEASES)
+        vm.put_i(this, RELEASES, releases.wrapping_add(1))
+    }
+    return is_free
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.release(I)Z
+//~ pausable
+pub fn release(vm: mut Vm, this: Ref, n: i32) -> bool ! Thrown {
+    try vm.not_null(this)
+    let is_free = (try (vm.pausable.try_release)(mut vm, this, n)) != 0
+    return gave_back(mut vm, this, is_free)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.releaseShared(I)Z
+//~ pausable
+pub fn release_shared(vm: mut Vm, this: Ref, n: i32) -> bool ! Thrown {
+    try vm.not_null(this)
+    let is_free = (try (vm.pausable.try_release_shared)(mut vm, this, n)) != 0
+    return gave_back(mut vm, this, is_free)
+}
+
+// What a lock that's fair asks, and what somebody who watches one does.
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.hasQueuedThreads()Z
+pub fn has_waiting(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return not queue(vm, this).is_empty()
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.hasContended()Z
+pub fn was_waited_for(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, WAS_WAITED_FOR)) != 0
+}
+
+/// Whether somebody else waited before the thread that asks.
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.hasQueuedPredecessors()Z
+pub fn has_others_before(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let me = current(mut vm)
+    let all = queue(vm, this)
+    return not all.is_empty() and all[0] != me
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.getFirstQueuedThread()Ljava/lang/Thread;
+pub fn first_waiting(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = queue(vm, this)
+    return if all.is_empty() { NULL } else { all[0] }
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.isQueued(Ljava/lang/Thread;)Z
+pub fn is_waiting(vm: Vm, this: Ref, thread: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(thread)
+    return queue(vm, this).contains(thread)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.getQueueLength()I
+pub fn waiting_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.wrap(queue(vm, this).len())
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.getQueuedThreads()Ljava/util/Collection;
+pub fn all_waiting(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    // The last to come is the first in it, as in Java.
+    var all = queue(vm, this)
+    all.reverse()
+    return vm.new_list(all)
+}
+
+//@ java/util/concurrent/locks/AbstractQueuedSynchronizer.toString()Ljava/lang/String;
+pub fn shown(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let name = try vm.text(try describe(mut vm, this))
+    let non = if queue(vm, this).is_empty() { "" } else { "non" }
+    let state = vm.peek_i(this, STATE)
+    return vm.new_text("{name}[State = {state}, {non}empty queue]")
+}

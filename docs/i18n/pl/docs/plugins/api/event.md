@@ -203,3 +203,22 @@ int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 Wynik: `bytes`. Nienazwany złożony tag NBT z polami Int `target`, `amount`, `spent` i `left` oraz polem Byte `cancelled`. Wielkość naprawy ogranicza uszkodzenie celu. Kolejne procedury obsługi mogą zmienić tę propozycję.
+
+## event_levels
+
+Określa, na których z sześciu poziomów `EventLevel` wtyczka otrzymuje subskrybowane zdarzenie wbudowane, zamiast priorytetów z `event_subscribe`. Obowiązuje po zakończeniu wywołania, także podczas działania serwera, a przy pustym zbiorze wtyczka nie jest wywoływana dla zdarzenia. W obrębie poziomu funkcje obsługi działają w kolejności zgłoszenia. `early`, `normal` i `late` odpowiadają tym z `Priority`, a `observe` następuje po wszystkich sześciu. Każde wywołanie mówi, których poziomów dotyczy: jego cel to ID zdarzenia plus zbiór pomnożony przez 2^40. Kolejne poziomy, pomiędzy którymi nikt inny nie nasłuchuje, przychodzą w jednym wywołaniu. Funkcja obsługi `@on` tego zdarzenia jest wywoływana dla każdego z nich.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 754 | 1.193 | region, global, net, server, live | `events` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `event` | `event` | ID zdarzenia. Dla własnego zdarzenia wtyczki zwraca `bad_argument`, a dla niesubskrybowanego `not_found`. |
+| `levels` | [`enum:EventLevel`](types.md#eventlevel) | Bity `EventLevel`, 0 oznacza żaden. Inne bity zwracają `bad_argument`. |
+
+W razie powodzenia zwraca 0.

@@ -1,0 +1,249 @@
+/// The public static fields of Java's own classes, as a converted plugin reads them (CAL-2839). Every one of a class
+/// the library has is asked for as compiled code asks, by `getstatic`: a constant has to have the value Java's
+/// documentation gives it, an enum's to have its name, and any other to be there. `tools/jar2calcite/gen_constants.calx`
+/// made the lists from that documentation, so a class that comes to the library is held against them by itself.
+///
+/// `javac` writes a constant's value into the code that uses it. Code from other compilers and what looks for a
+/// field by its name go by the field.
+module test.plugin_java_constants
+
+import std.fs.{list, read_text, remove_dir_all, temp_dir}
+import test.support.java_probes.{build_converter, read_plugins, run_plugins}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const LIBRARY: str = "tools/jar2calcite/runtime"
+const VALUES: str = "tools/jar2calcite/runtime/constants.txt"
+const STATICS: str = "tools/jar2calcite/java_statics.txt"
+
+/// Packages the lists leave out, so the library has to have nothing of them.
+const OTHERS: [str; 7] = ["java/applet/", "java/awt/desktop/", "java/awt/dnd/", "javax/swing/", "javax/accessibility/", "javax/print/", "javax/sound/"]
+
+/// What the library leaves out, which the converter says of a plugin that asks for it: a property a picture
+/// lacks, as it has none, how a caret moves in a text on a screen, a list of the fields to save, as
+/// `ObjectStreamField` isn't there, and the permissions that went with the security manager.
+const LEFT_OUT: [str; 6] = [
+    "java/awt/Image.UndefinedProperty",
+    "java/awt/font/TextLayout.DEFAULT_CARET_POLICY",
+    "java/io/ObjectStreamClass.NO_FIELDS",
+    "java/io/ObjectStreamConstants.SERIAL_FILTER_PERMISSION",
+    "java/io/ObjectStreamConstants.SUBCLASS_IMPLEMENTATION_PERMISSION",
+    "java/io/ObjectStreamConstants.SUBSTITUTION_PERMISSION",
+]
+
+/// The fields of an enum that hold one of its constants under a second name, and which: "equal to" it, as Java's
+/// documentation says.
+const SECOND_NAMES: [(str, str); 3] = [
+    ("java/nio/file/attribute/AclEntryPermission.ADD_FILE", "WRITE_DATA"),
+    ("java/nio/file/attribute/AclEntryPermission.ADD_SUBDIRECTORY", "APPEND_DATA"),
+    ("java/nio/file/attribute/AclEntryPermission.LIST_DIRECTORY", "READ_DATA"),
+]
+
+/// How many fields one probe asks for: a method has room for so much code.
+const EACH: usize = 100
+
+const CHECKS: str = #"
+plugin fields
+wasm
+main
+method lost (Ljava/lang/Throwable;Ljava/lang/String;)V public static
+aload_1
+aload_0
+concat (Ljava/lang/String;Ljava/lang/Throwable;)Ljava/lang/String; "@ throws @
+say
+return
+end
+method there (Ljava/lang/Object;Ljava/lang/String;)V public static
+aload_0
+ifnonnull fine
+aload_1
+concat (Ljava/lang/String;)Ljava/lang/String; "@ is null
+say
+label fine
+return
+end
+method named (Ljava/lang/Enum;Ljava/lang/String;Ljava/lang/String;)V public static
+aload_0
+invokevirtual java/lang/Enum.name ()Ljava/lang/String;
+aload_1
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifne fine
+aload_2
+aload_0
+concat (Ljava/lang/String;Ljava/lang/Enum;)Ljava/lang/String; "@ is @
+say
+label fine
+return
+end
+method same (JJLjava/lang/String;)V public static
+lload_0
+lload_2
+lcmp
+ifeq fine
+aload 4
+lload_0
+lload_2
+concat (Ljava/lang/String;JJ)Ljava/lang/String; "@ is @ and not @
+say
+label fine
+return
+end
+method text (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V public static
+aload_0
+aload_1
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifne fine
+aload_2
+aload_0
+aload_1
+concat (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "@ is @ and not @
+say
+label fine
+return
+end
+endmain
+probe by_name
+ldc_w class javax/crypto/Cipher
+ldc_w text "DECRYPT_MODE
+invokevirtual java/lang/Class.getField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+aconst_null
+invokevirtual java/lang/reflect/Field.getInt (Ljava/lang/Object;)I
+show I
+ldc_w class javax/xml/transform/OutputKeys
+ldc_w text "INDENT
+invokevirtual java/lang/Class.getDeclaredField (Ljava/lang/String;)Ljava/lang/reflect/Field;
+aconst_null
+invokevirtual java/lang/reflect/Field.get (Ljava/lang/Object;)Ljava/lang/Object;
+show Ljava/lang/Object;
+want 2
+want indent
+probe all_of_them
+ldc_w class javax/crypto/Cipher
+invokevirtual java/lang/Class.getFields ()[Ljava/lang/reflect/Field;
+arraylength
+show I
+want 7
+"#
+
+fn lines_of(path: String) -> List<String> {
+    return (read_text(path)! ?? panic("{path} isn't UTF-8")).lines().filter(|l| not l.starts_with("#"))
+}
+
+/// The library's classes, with whether each is an enum.
+fn classes() -> Map<String, bool> {
+    var out = Map<String, bool>()
+    for file in list("{LIBRARY}/classes")! {
+        for line in lines_of("{LIBRARY}/classes/{file}") {
+            if line.starts_with("class ") or line.starts_with("interface ") {
+                out.insert(line.split_whitespace()[1].copy(), line.contains(" : java/lang/Enum"))
+            }
+        }
+    }
+    return out
+}
+
+/// The static fields that the library has a function of their own for, as `java/io/File.separator:Ljava/lang/String;`.
+fn functions() -> Set<String> {
+    var out = Set<String>()
+    for file in list("{LIBRARY}/jrt")! {
+        for line in lines_of("{LIBRARY}/jrt/{file}") {
+            if line.starts_with("//@ ") { out.insert(line[4..].trim().copy()) }
+        }
+    }
+    return out
+}
+
+/// A number as the list has it.
+fn real(shown: String) -> f64 {
+    return match shown {
+        "nan" => f64.from_bits(0x7FF8000000000000),
+        "inf" => 1.0 / 0.0,
+        "-inf" => -1.0 / 0.0,
+        _ => f64.parse(shown)!,
+    }
+}
+
+/// The code that asks for the field `whole` of the type `desc`, with `value` if it's a constant.
+fn asks(whole: String, desc: String, is_enum: bool, value: String?) -> String {
+    let get = "getstatic {whole} {if desc == "T" { String("Ljava/lang/String;") } else { desc.copy() }}"
+    let its_name = "ldc_w text \"{whole}"
+    let shown = value else {
+        let (class, name) = whole.split_once(".")!
+        if is_enum and desc == "L{class};" {
+            let its_own = if let (_, first) = SECOND_NAMES.find(|s| s.0 == whole) { String(first) } else { name.copy() }
+            return "{get}\nldc_w text \"{its_own}\n{its_name}\ninvokestatic probe/Main.named (Ljava/lang/Enum;Ljava/lang/String;Ljava/lang/String;)V"
+        }
+        // A number that isn't a constant to the compiler is there if it can be read.
+        if desc.len() == 1 { return "{get}\n{if desc == "J" or desc == "D" { "pop2" } else { "pop" }}" }
+        return "{get}\n{its_name}\ninvokestatic probe/Main.there (Ljava/lang/Object;Ljava/lang/String;)V"
+    }
+    if desc == "T" {
+        return "{get}\nldc_w text \"{shown}\n{its_name}\ninvokestatic probe/Main.text (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"
+    }
+    let (as_long, wanted) = match desc {
+        "J" => ("", shown.copy()),
+        "F" => ("invokestatic java/lang/Float.floatToIntBits (F)I\ni2l\n", "{i32.wrap(f32.nearest(real(shown)).to_bits())}"),
+        "D" => ("invokestatic java/lang/Double.doubleToLongBits (D)J\n", "{i64.wrap(real(shown).to_bits())}"),
+        _ => ("i2l\n", shown.copy()),
+    }
+    return "{get}\n{as_long}ldc2_w long {wanted}\n{its_name}\ninvokestatic probe/Main.same (JJLjava/lang/String;)V"
+}
+
+/// The probes: one for each class that has fields, or more for one with many.
+fn probes(known: Map<String, bool>) -> String {
+    var out = String()
+    var now = String()
+    var count: usize = 0
+    var part: usize = 0
+    var total: usize = 0
+    for file in [VALUES, STATICS] {
+        for line in lines_of(file) {
+            let (whole, rest) = line.split_once(" ")!
+            let (class, _) = whole.split_once(".")!
+            let is_enum = known.get(class) else continue
+            if LEFT_OUT.any(|l| l == whole) { continue }
+            if class != now or count == EACH {
+                if not now.is_empty() { out.push_str("ldc_w text \"done\nsay\nwant done\n") }
+                part = if class == now { part + 1 } else { 0 }
+                now = class.copy()
+                count = 0
+                out.push_str("probe {if file == VALUES { "value" } else { "object" }}_{class.replace("/", "_").replace("$", "_")}_{part}\n")
+            }
+            count += 1
+            total += 1
+            let (desc, value) = if file == VALUES {
+                let (kind, shown) = rest.split_once(" ")!
+                (kind, some(shown))
+            } else {
+                (rest, none)
+            }
+            out.push_str("label from{count}\n{asks(whole, desc, is_enum, value)}\nlabel to{count}\ngoto next{count}\nlabel bad{count}\nldc_w text \"{whole}\ninvokestatic probe/Main.lost (Ljava/lang/Throwable;Ljava/lang/String;)V\nlabel next{count}\ncatch from{count} to{count} bad{count} any\n")
+        }
+        if not now.is_empty() { out.push_str("ldc_w text \"done\nsay\nwant done\n") }
+        now = String()
+    }
+    assert(total > 1000, "only {total} fields")
+    return out
+}
+
+pub fn main() {
+    let known = classes()
+    for (class, _) in known {
+        assert(not OTHERS.any(|p| class.starts_with(p)), "the lists have nothing of {class}: take its package out of OTHERS here and in gen_constants.calx, and run that")
+    }
+    let has = functions()
+    for line in lines_of(STATICS) {
+        let (whole, desc) = line.split_once(" ")!
+        assert(not (LEFT_OUT.any(|l| l == whole) and has.contains("{whole}:{desc}")), "the library has {whole} now: take it out of LEFT_OUT")
+    }
+
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let converter = build_converter(calx, dir)
+    let report = run_plugins(calx, converter, dir, read_plugins("{CHECKS}\n{probes(known)}"), has_wasm_ld())
+    assert(report.wrong.is_empty(), "{report.wrong.len()} wrong:\n{report.wrong.join("\n")}")
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -1,0 +1,167 @@
+/// What a converted plugin hears of the fire that lights what isn't alive (CAL-2839), as Paper 26.4.1 logged it (round 205e): a boat, a minecart
+/// and the item each leaves, an armor stand, an arrow and a snowball by the fire they're in, each time it lights them, and a fireball by itself
+/// on every tick. Refused, or for another time, each is left as there. A server that doesn't do as Paper asks of none of them.
+module test.plugin_java_alight
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String way
+enable
+  way = "lets"
+command does
+  way = Arrays.asList(args).get(0) as String
+on EntityCombustByBlockEvent
+  log "by", e.getCombuster().getType(), e.getEntity().getType(), e.getDuration()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+  if way.equals("changes")
+    e.setDuration(3.0f)
+  end
+on EntityCombustEvent MONITOR
+  if e.getEventName().equals("EntityCombustEvent")
+    log "by itself", e.getEntity().getType(), e.getDuration()
+    if way.equals("refuses")
+      e.setCancelled(true)
+    end
+  end
+on VehicleDestroyEvent
+  log "breaks", e.getVehicle().getType()
+"#
+
+struct Scene {
+    s: Server
+    cases: i32 = 0
+}
+
+impl Scene {
+    // Nothing there but `before` and then what `line` summons, with the plugin going its `way`: what it says for `ticks`, lines that are the same
+    // counted together, each kind of line where it came first.
+    fn plays(mut self, before: String, line: String, way: str, ticks: i32) -> List<String> {
+        let clears: List<String> = ["kill @e[type=!player]", "fill -2 -60 4 2 -55 8 air strict", "does {way}"]
+        for l in clears { self.s.rig.console(l) }
+        self.s.rig.tick_n(25)
+        self.s.rig.console("kill @e[type=!player]")
+        self.s.rig.console(before)
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+        self.s.rig.console(line)
+        self.s.rig.tick_n(ticks)
+        self.s.listen()
+        var lines = List<String>()
+        var counts = List<i32>()
+        for l in self.s.log {
+            if not l.starts_with("[alight] ") { continue }
+            let said = l[9..].copy()
+            if let at = lines.position(|o| o == said) {
+                counts[at] += 1
+            } else {
+                lines.push(said)
+                counts.push(1)
+            }
+        }
+        var out = List<String>()
+        for i in 0..lines.len() { out.push("{counts[i]} {lines[i]}") }
+        return out
+    }
+
+    fn same(mut self, what: String, is: List<String>, should: List<String>) {
+        self.cases += 1
+        self.s.want(is == should, "{what}:\n  {is.join("\n  ")}\nnot\n  {should.join("\n  ")}")
+    }
+
+    // `plays`, which has to say what it `should`.
+    fn case(mut self, what: String, before: String, line: String, way: str, ticks: i32, should: List<String>) {
+        let is = self.plays(before, line, way, ticks)
+        self.same(what, is, should)
+    }
+
+    fn holds(mut self, what: String, test: String, should: bool) {
+        let said = answer_fast(mut self.s.rig, "execute if {test}")
+        self.s.want(said.contains("passed") == should, "{what}: `{test}` should be {should}: {said}")
+    }
+
+    // How many ticks of fire the entity of `kind` has.
+    fn fire(mut self, kind: str) -> i32 {
+        let said = answer_fast(mut self.s.rig, "data get entity @e[type={kind},limit=1] Fire")
+        let words = said.trim_end().trim_suffix("s").split(" ")
+        return i32.parse(words[words.len() - 1]) ?? -99
+    }
+}
+
+fn started(dir: String, follows: bool) -> Scene {
+    var s = Server.start(dir, follow_paper: follows)
+    for l in ["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamerule advance_weather false", "forceload add -16 -16 16 16", "fill -2 -61 4 2 -61 8 netherrack strict"] { s.rig.console(l) }
+    s.rig.tick_n(3)
+    return Scene { s: s }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Alight.jar")
+    write(jar.copy(), plugin_jar("Alight", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "alight.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it") and not made.contains("never calls either"), made)
+    var t = started(dir.copy(), true)
+    let fire = String("setblock 0 -60 6 fire")
+
+    // A boat has two in each tick but the one that breaks it, and its item burns up in three.
+    let boat = String("summon oak_boat 0.5 -60 6.5")
+    t.case("a boat", fire.copy(), boat.copy(), "lets", 20, ["4 by FIRE OAK_BOAT 8.0", "1 breaks OAK_BOAT", "3 by FIRE ITEM 8.0"])
+    t.case("a boat, refused", fire.copy(), boat.copy(), "refuses", 20, ["5 by FIRE OAK_BOAT 8.0", "1 breaks OAK_BOAT", "5 by FIRE ITEM 8.0"])
+    t.case("a boat in lava", String("setblock 0 -60 6 lava"), boat.copy(), "lets", 20, ["1 breaks OAK_BOAT"])
+    t.case("a minecart", fire.copy(), String("summon minecart 0.5 -60 6.5"), "lets", 20, ["5 by FIRE MINECART 8.0", "1 breaks MINECART", "3 by FIRE ITEM 8.0"])
+
+    // An armor stand burns down in five ticks. Refused, what hurts it would light it as well, and it's there for good.
+    let stand = String("summon armor_stand 0.5 -60 6.5")
+    t.case("an armor stand", fire.copy(), stand.copy(), "lets", 20, ["5 by FIRE ARMOR_STAND 8.0"])
+    t.holds("an armor stand", "entity @e[type=armor_stand]", false)
+    t.case("an armor stand, refused", fire.copy(), stand.copy(), "refuses", 34, ["34 by FIRE ARMOR_STAND 8.0", "34 by itself ARMOR_STAND 5.0"])
+    t.holds("an armor stand, refused", "entity @e[type=armor_stand]", true)
+
+    // An arrow that sticks in the ground there goes on having it.
+    for (way, least, most) in [("lets", 150, 160), ("refuses", -1, 0), ("changes", 50, 60)] {
+        let said = t.plays(fire.copy(), String("summon arrow 0.5 -57 6.5"), way, 34)
+        t.same("an arrow, the plugin {way} it", said, ["25 by FIRE ARROW 8.0"])
+        let left = t.fire("arrow")
+        t.s.want(left >= least and left <= most, "an arrow, the plugin {way} it: {left} ticks of fire")
+    }
+    t.case("a snowball", fire.copy(), String("summon snowball 0.5 -57 6.5"), "lets", 34, ["4 by FIRE SNOWBALL 8.0"])
+    t.case("lit TNT", fire.copy(), String("summon tnt 0.5 -60 6.5 \{fuse:200\}"), "lets", 34, List<String>())
+
+    // A fireball is alight for a second more on each tick.
+    for (kind, name) in [("small_fireball", "SMALL_FIREBALL"), ("fireball", "FIREBALL")] {
+        for (way, least) in [("lets", 19), ("refuses", 0)] {
+            let said = t.plays(String("setblock 0 -60 6 air"), "summon {kind} 0.5 -57 6.5 \{acceleration_power:0d\}", way, 20)
+            t.same("a {kind}, the plugin {way} it", said, ["20 by itself {name} 1.0"])
+            let left = t.fire(kind)
+            t.s.want(if way == "lets" { left >= least } else { left <= least }, "a {kind}, the plugin {way} it: {left} ticks of fire")
+        }
+    }
+    t.s.want(t.cases == 15, "{t.cases} cases played and not 15")
+    t.s.stop()
+    t.s.all_well()
+
+    // One that goes by the game's own way asks of the item alone.
+    var other = started(dir.copy(), false)
+    let of_boat = other.plays(fire.copy(), boat.copy(), "lets", 20).filter(|l| l.contains("OAK_BOAT") and l.contains("by "))
+    other.same("a boat on a server that doesn't do as Paper", of_boat, List<String>())
+    other.s.stop()
+    other.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

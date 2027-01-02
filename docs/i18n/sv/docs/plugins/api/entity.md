@@ -15,7 +15,7 @@ En entitets position, rörelse, hälsa och flaggor. Spelare serveras överallt. 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region, server, live | ingen | `core` | versionstålig |
+| 40 | 1.0 | region, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -172,7 +172,7 @@ En entitets fullständiga NBT, som `/data get entity` visar den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region, server, live | ingen | `core` | versionstålig |
+| 48 | 1.0 | region, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -342,7 +342,7 @@ Världen en entitet är i. Fungerar även för en spelares entitet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.20 | region, server, live | ingen | `core` | versionstålig |
+| 280 | 1.20 | region, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ En inläst entitet i valfri värld, efter dess UUID. En spelares UUID ger spelar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.20 | server | ingen | `core` | versionstålig |
+| 281 | 1.20 | net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -605,3 +605,98 @@ int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* 
 | `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
 
 Resultat: `i32`. Fördröjningen i tick, med tecken.
+
+## entity_body
+
+Vad en entitet är just nu som inte står i dess sparade data, även en spelare, som en NBT-compound: `number`, ID:t i paketen; `box`, kollisionsboxen som sex decimaltal; `eyes`, hur högt ögonen sitter; `pose`; `vehicle` och `passengers`, med UUID; `flags`, en lista över det som stämmer av `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` och `blocking`; `ticks`, hur länge den har levt; och, när den har dem, `target`, `killer`, `hand` och `using` för föremålet den använder, och `last_damage`. Guiden om entiteter har alla nycklar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 692 | 1.193 | net, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i vilken värld som helst. |
+
+Resultat: `bytes`. NBT-compounden.
+
+## entity_attribute
+
+Ett av en entitets attribut, även en spelares, som en NBT-compound: `base`, `value`, med alla ändringar, och `modifiers`, var och en med `id`, `amount` och `operation`. Ger `not_found` för ett attribut entiteten inte har.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 693 | 1.193 | net, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i vilken värld som helst. |
+| `attribute` | `str` | Attributet, till exempel `minecraft:max_health`. |
+
+Resultat: `bytes`. NBT-compounden.
+
+## world_entities
+
+Ögonblicksbilder av alla entiteter som är laddade i en värld: spelarna i den ordning de kom, sedan de andra efter entitets-ID.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 694 | 1.193 | net, server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+
+Resultat: [`layouts:EntitySnapshot`](types.md#entitysnapshot). En ögonblicksbild per entitet.
+
+## entity_act
+
+Gör något med en entitet, även en spelare, direkt, så att nästa anrop läser vad som kom av det. Det anropet har köat för entiteter före detta görs först. Det står kvar även om anropet misslyckas efteråt och utlöser inga händelser hos plugins: den som anropar vet vad den gjorde. När en händelse hanteras är servern mitt i ett steg, så där görs det när steget är klart, och svaret är `{later: 1b}`. Det en native plugin ber om väntar alltid så. En handling vars namn börjar på `get_` tittar bara, så den svarar i en hanterare också, men ger en native plugin `wrong_phase`. Guiden om entiteter listar vad som kan göras.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 695 | 1.193 | net, server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i vilken värld som helst. |
+| `act` | `str` | Vad som ska göras, till exempel `set`, `hurt` eller `ride`. |
+| `with` | `bytes` | Det handlingen behöver, en NBT-compound. |
+
+Resultat: `bytes`. Vad som kom av det, som en NBT-compound, eller ingenting.
+
+## world_act
+
+Gör något i en värld direkt, som `entity_act` gör med en entitet: `explode` och `save`, och `get_ray`, `get_structure`, `get_biome`, `get_poi`, `get_near`, `get_burn` och `get_saved`, som bara tittar. Guiden om entiteter säger vad var och en behöver.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 696 | 1.193 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `act` | `str` | Vad som ska göras. |
+| `with` | `bytes` | Det handlingen behöver, en NBT-compound. |
+
+Resultat: `bytes`. Vad som kom av det, som en NBT-compound, eller ingenting.

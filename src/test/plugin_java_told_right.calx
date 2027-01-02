@@ -1,0 +1,109 @@
+/// Events whose kind and values a converted plugin gets as recorded on Paper 26.4.1 (CAL-2839), on a live server: the
+/// harm of an ender pearl, gliding without wings, a cancelled hit that another bundle set to 0, and what's told before
+/// something explodes.
+module test.plugin_java_told_right
+
+import protocol.play.{ServerboundPlayerCommand}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const START_FALL_FLYING: i32 = 6
+
+const FIRST: str = #"
+command pearl
+  Player ann = Bukkit.getPlayer("Ann")
+  ann.launchProjectile(EnderPearl.class)
+command cow
+  Player ann = Bukkit.getPlayer("Ann")
+  Cow cow = ann.getWorld().spawn(ann.getLocation().add(30.0, 0.0, 0.0), Cow.class) as Cow
+  ann.getWorld().createExplosion(cow, ann.getLocation().add(30.0, 0.0, 0.0), 2.0f, false, true)
+on EntityDamageEvent LOWEST
+  if e.getCause().equals(DamageCause.STARVATION)
+    e.setDamage(0.0)
+    e.setCancelled(true)
+  end
+"#
+
+const SECOND: str = #"
+on EntityDamageByEntityEvent MONITOR
+  if EnderPearl.class.isInstance(e.getDamager())
+    log "pearl", e.getCause(), e.getDamage(), e.getDamageSource().getDamageType().getKey(), e.getDamageSource().getDirectEntity(), e.getDamageSource().getCausingEntity()
+  end
+on EntityDamageEvent MONITOR
+  if e.getCause().equals(DamageCause.STARVATION)
+    log "starves", e.getDamage(), e.getFinalDamage(), e.isCancelled()
+  end
+on EntityToggleGlideEvent
+  log "glide", e.isGliding(), (e.getEntity() as Player).isGliding()
+on ExplosionPrimeEvent
+  log "primes", e.getEntity().getType(), e.getRadius(), e.getFire()
+on EntityExplodeEvent
+  log "explodes", e.getEntity().getType(), e.getExplosionResult()
+on BlockExplodeEvent
+  log "a block explodes"
+"#
+
+// What the plugins log of one command and of `ticks` ticks after it, each line once.
+fn told(s: mut Server, command: str, ticks: i32, want: List<str>, what: str) {
+    s.listen()
+    s.log.clear()
+    if not command.is_empty() { s.rig.console(String(command)) }
+    s.rig.tick_n(ticks)
+    s.listen()
+    let is_quiet = s.faults.is_empty()
+    let faults: String = "{what}: faults: {s.faults}"
+    s.want(is_quiet, faults)
+    var got: List<String> = []
+    for l in s.log {
+        let line = l.trim_prefix("[first] ").trim_prefix("[second] ").copy()
+        if not got.contains(line) { got.push(line) }
+    }
+    let fine = got == want.map(|w| String(w))
+    s.want(fine, "{what}: {got}")
+}
+
+fn asks_to_glide(s: mut Server, at: usize, want: List<str>, what: str) {
+    s.rig.send(at, packet(ServerboundPlayerCommand { entity_id: 0, action: START_FALL_FLYING, data: 0 }, State.Play))
+    told(mut s, "", 1, want, what)
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    for (name, body) in [("First", FIRST), ("Second", SECOND)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, body))!
+        let converted = convert(calx, [jar], join(plugins, "{name.to_lower_root()}.calcite"))
+        assert(not converted.contains("aren't there") and not converted.contains("never tells it"), converted)
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "gamerule minecraft:spawn_mobs false"] { s.rig.console(line) }
+    s.rig.tick_n(70)
+
+    told(mut s, "pearl", 60, ["pearl PROJECTILE 5.0 minecraft:ender_pearl null null"], "a pearl's harm")
+    s.rig.tick_n(20)
+    asks_to_glide(mut s, ann, ["glide false false"], "gliding without wings")
+    told(mut s, "damage Ann 3 minecraft:starve", 1, ["starves 0.0 0.0 true"], "a cancelled hit set to 0")
+
+    told(mut s, "execute at Ann run summon minecraft:end_crystal ~30 ~ ~", 1, [], "a crystal far away")
+    told(mut s, "damage @e[type=minecraft:end_crystal,limit=1] 1", 3, ["primes END_CRYSTAL 6.0 false", "explodes END_CRYSTAL DESTROY_WITH_DECAY"], "a crystal")
+    told(mut s, "execute at Ann run summon minecraft:wither_skull ~30 ~4 ~ \{Motion:[0.0d,-1.0d,0.0d]\}", 20, ["primes WITHER_SKULL 1.0 false", "explodes WITHER_SKULL DESTROY_WITH_DECAY"], "a skull")
+    told(mut s, "execute at Ann run summon minecraft:wind_charge ~30 ~4 ~ \{Motion:[0.0d,-1.0d,0.0d]\}", 20, ["primes WIND_CHARGE 1.2 false", "explodes WIND_CHARGE TRIGGER_BLOCK"], "a wind charge")
+    told(mut s, "cow", 3, ["explodes COW DESTROY_WITH_DECAY"], "a plugin's own from a cow")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

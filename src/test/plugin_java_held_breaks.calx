@@ -1,0 +1,250 @@
+/// A creative player hits a block with something that can't break it, as a sword, or one that only game masters break, on a live
+/// server with two converted plugins in files of their own and one of Calcite's (CAL-2839). The converted ones hear of it as recorded
+/// on Paper 26.4.1 (round 160): cancelled from the start, and where one takes that back the block breaks as by an empty hand. Calcite's
+/// own hears only of what breaks.
+module test.plugin_java_held_breaks
+
+import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPunch}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const HITS: str = #"
+field boolean frees
+command free
+  frees = true
+command hold
+  frees = false
+command deed
+  World w = Bukkit.getWorld("world")
+  log "gives", Bukkit.getPlayer("Ann").breakBlock(w.getBlockAt(2, -60, 0))
+on BlockBreakEvent LOWEST
+  log "first", e.getBlock().getType(), e.isCancelled(), e.isDropItems(), e.getExpToDrop()
+on BlockBreakEvent NORMAL
+  if frees
+    e.setCancelled(false)
+  end
+on BlockBreakEvent MONITOR
+  log "last", e.isCancelled()
+on BlockDropItemEvent MONITOR
+  log "drops", e.getItems().size()
+on PlayerInteractEvent
+  log "click", e.getAction()
+on BlockDamageEvent
+  log "damage"
+"#
+
+const BESIDE: str = #"
+field boolean frees
+command let
+  frees = true
+command keep
+  frees = false
+on BlockBreakEvent HIGH
+  if frees
+    e.setCancelled(false)
+  end
+on BlockBreakEvent HIGHEST ignoring
+  log "counts"
+on BlockBreakEvent MONITOR
+  log "sees", e.isCancelled()
+"#
+
+const NATIVE: str = ##"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "native", api: "1.193")
+pub struct NativeOne {
+    broken: Broken
+}
+
+@on("block_break")
+pub fn broken(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.IntArray(pos) = e.fields["pos"] else fail AbiError { code: -1 }
+    try ctx.log(LOG_LEVEL_INFO, "broke {pos[0]} {pos[1]} {pos[2]} {e.fields.contains("stays")}")
+}
+"##
+
+// What the packets are that say what became of a block.
+const SHOWN: [str; 3] = ["block_update", "block_changed_ack", "block_entity_data"]
+const AT: BlockPos = BlockPos { x: 2, y: -60, z: 0 }
+
+struct Scene {
+    s: Server
+    ann: usize
+}
+
+impl Scene {
+    // Ann hits `block` with `item`, as a client does it: it starts to dig and swings. Gives what each of the three logged, and the packets
+    // that say what became of the block.
+    fn hits(mut self, item: str, block: str) -> (List<String>, List<String>, List<String>, List<String>) {
+        self.s.rig.console("setblock 2 -60 0 {block}")
+        self.s.rig.console("item replace entity Ann weapon.mainhand with {item}")
+        self.s.rig.console("kill @e[type=minecraft:item]")
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+        _ = self.s.sent(self.ann)
+        self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: AT, direction: 4u8, sequence: 1 }, State.Play))
+        self.s.rig.send(self.ann, packet(ServerboundPunch {}, State.Play))
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        let sent = self.s.sent(self.ann).map(|p| p.0.copy()).filter(|n| SHOWN.any(|s| n == s))
+        return (self.by("hits"), self.by("beside"), self.by("native"), sent)
+    }
+
+    // The plugin has Ann break `block` with `item` in her hand. Gives what each of the three logged.
+    fn has_break(mut self, item: str, block: str) -> (List<String>, List<String>, List<String>) {
+        self.s.rig.console("setblock 2 -60 0 {block}")
+        self.s.rig.console("item replace entity Ann weapon.mainhand with {item}")
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+        self.s.rig.console("deed")
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        return (self.by("hits"), self.by("beside"), self.by("native"))
+    }
+
+    fn by(self, name: str) -> List<String> {
+        let start = "[{name}] "
+        return self.s.log.filter(|l| l.starts_with(start)).map(|l| l.trim_prefix(start).copy())
+    }
+
+    fn there(mut self, what: String, block: String) {
+        let said = answer_fast(mut self.s.rig, "execute if block 2 -60 0 {block}")
+        self.s.want(said.contains("passed"), "{what}: {block} isn't there: {said}")
+    }
+
+    fn told(mut self, what: String, got: (List<String>, List<String>, List<String>, List<String>), hits: List<String>, beside: List<String>, native: List<String>, sent: List<String>) {
+        var heard = hits.copy()
+        heard.insert(0, "click LEFT_CLICK_BLOCK")
+        let want = (heard, beside.copy(), native.copy(), sent.copy())
+        self.s.want(got == want, "{what}: {got}, not {want}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    for (name, lines) in [("Hits", HITS), ("Beside", BESIDE)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, lines))!
+        let made = convert(calx, [jar], join(plugins, "{name.to_lower_root()}.calcite"))
+        assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    }
+    assert(build_plugin(dir.copy(), "native", String(NATIVE), "\"events\"", true, "1.193"), "building native needs calx")
+    var t = Scene { s: Server.start(dir.copy(), plugins: 3), ann: 0 }
+    t.s.rig.console("gamerule minecraft:spawn_mobs false")
+    t.ann = t.s.join("Ann")
+    t.s.rig.accept_pending(t.ann)
+    t.s.rig.console("gamemode creative Ann")
+    t.s.rig.console("tp Ann 0.5 -60 0.5 -90 40")
+    t.s.rig.tick_n(3)
+    t.s.rig.accept_pending(t.ann)
+    // The rig's client accepts a teleport without saying where it looks: down at the block, with the floor behind it.
+    t.s.rig.send(t.ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 40.0f32, flags: ON_GROUND }, State.Play))
+    t.s.rig.tick_n(2)
+    // Cancelled before anybody has a say, whatever the item and the block. The client's told that the block is there still, and Calcite's own
+    // plugin hears nothing.
+    let once: List<String> = ["block_update", "block_changed_ack"]
+    for (item, block, name) in [("diamond_sword", "stone", "STONE"), ("trident", "stone", "STONE"), ("mace", "stone", "STONE"), ("debug_stick", "stone", "STONE"), ("diamond_sword", "poppy", "POPPY"), ("diamond_sword", "chest", "CHEST")] {
+        let got = t.hits(item, block)
+        t.told("{item} at {block}", got, ["first {name} true true 0", "last true"], ["sees true"], [], once)
+        t.there("{item} at {block}", "minecraft:{block}")
+    }
+
+    // Where one takes it back, it breaks as by an empty hand. Then Calcite's own plugin hears of it, once.
+    let bare = t.hits("air", "stone")
+    t.told(String("an empty hand"), bare, ["first STONE false true 0", "last false", "drops 0"], ["counts", "sees false"], ["broke 2 -60 0 false"], once)
+    t.there(String("an empty hand"), "minecraft:air")
+    t.s.rig.console("free")
+    for item in ["diamond_sword", "debug_stick"] {
+        let got = t.hits(item, "stone")
+        t.told("{item}, let by the first", got, ["first STONE true true 0", "last false", "drops 0"], ["counts", "sees false"], ["broke 2 -60 0 false"], once)
+        t.there("{item}, let by the first", "minecraft:air")
+    }
+    // What's in a chest drops as it does by an empty hand.
+    let chest = "chest\{Items:[\{Slot:0b,id:\"minecraft:apple\",count:3\}]\}"
+    let filled = t.hits("diamond_sword", chest)
+    t.there(String("a chest that was let go"), "minecraft:air")
+    let apples = answer_fast(mut t.s.rig, "execute if entity @e[type=minecraft:item,nbt=\{Item:\{id:\"minecraft:apple\",count:3\}\}]")
+    t.s.want(apples.contains("passed") and filled.2.len() == 1, "what's in the chest: {apples}, {filled}")
+    t.s.rig.console("hold")
+    // The plugin in the other file may let it as well.
+    t.s.rig.console("let")
+    let let_there = t.hits("diamond_sword", "stone")
+    t.s.want(let_there.0.contains("last false") and let_there.1 == [String("counts"), String("sees false")] and let_there.2 == [String("broke 2 -60 0 false")], "let by the second: {let_there}")
+    t.there(String("let by the second"), "minecraft:air")
+    t.s.rig.console("keep")
+
+    // A command block, for a player who's no operator: it isn't cancelled, and stays all the same. Nothing drops, and only the converted ones
+    // hear of it. The client's told twice that it's there.
+    let twice: List<String> = ["block_update", "block_update", "block_changed_ack"]
+    let got = t.hits("air", "command_block")
+    t.told(String("a command block"), got, ["first COMMAND_BLOCK false true 0", "last false"], ["counts", "sees false"], [], twice)
+    t.there(String("a command block"), "minecraft:command_block")
+    t.s.rig.console("free")
+    let freed = t.hits("diamond_sword", "command_block")
+    t.told(String("a command block that's let"), freed, ["first COMMAND_BLOCK true true 0", "last false"], ["counts", "sees false"], [], twice)
+    t.there(String("a command block that's let"), "minecraft:command_block")
+    t.s.rig.console("hold")
+    // An operator breaks it.
+    t.s.rig.console("op Ann")
+    let broke = t.hits("air", "command_block")
+    t.s.want(broke.0.contains("last false") and broke.2 == [String("broke 2 -60 0 false")], "an operator's command block: {broke}")
+    t.there(String("an operator's command block"), "minecraft:air")
+
+    // The same where a plugin has her break it, whose own listeners hear of it within the call (round 161). The others are asked as it ends, so
+    // the call can't tell yet whether one of them lets it. What drops is told of once the block is gone, with no items, as she's in creative mode.
+    // With what she holds, the block, and whether the first lets it.
+    t.s.rig.console("deop Ann")
+    let deeds: List<(str, str, bool, List<String>, List<String>, List<String>, bool)> = [
+        ("diamond_sword", "stone", false, ["first STONE true true 0", "last true", "gives false"], ["sees true"], [], true),
+        ("diamond_sword", "stone", true, ["first STONE true true 0", "last false", "gives true", "drops 0"], ["counts", "sees false"], ["broke 2 -60 0 false"], false),
+        ("debug_stick", "oak_stairs", true, ["first OAK_STAIRS true true 0", "last false", "gives true", "drops 0"], ["counts", "sees false"], ["broke 2 -60 0 false"], false),
+        ("air", "command_block", false, ["first COMMAND_BLOCK false true 0", "last false", "gives false"], ["counts", "sees false"], [], true),
+        ("air", "stone", false, ["first STONE false true 0", "last false", "gives true", "drops 0"], ["counts", "sees false"], ["broke 2 -60 0 false"], false),
+    ]
+    for (item, block, lets, hits, beside, native, stays) in deeds {
+        t.s.rig.console(if lets { "free" } else { "hold" })
+        let done = t.has_break(item, block)
+        t.s.want(done == (hits.copy(), beside.copy(), native.copy()), "{item} at {block}, by the plugin, {lets}: {done}, not {(hits.copy(), beside.copy(), native.copy())}")
+        t.there("{item} at {block}, by the plugin, {lets}", if stays { "minecraft:{block}" } else { "minecraft:air" })
+    }
+    t.s.rig.console("hold")
+    for mode in ["adventure", "spectator"] {
+        t.s.rig.console("gamemode {mode} Ann")
+        let kept = t.has_break("air", "stone")
+        t.s.want(kept == ([String("gives false")], [], []), "in {mode} mode, by the plugin: {kept}")
+        t.there("in {mode} mode, by the plugin", "minecraft:stone")
+    }
+    t.s.rig.console("gamemode creative Ann")
+
+    // In adventure mode nobody hears of a break, but of two clicks: the start and the swing.
+    t.s.rig.console("gamemode adventure Ann")
+    for item in ["diamond_sword", "air"] {
+        let seen = t.hits(item, "stone")
+        t.told("{item} in adventure mode", seen, ["click LEFT_CLICK_BLOCK"], [], [], once)
+        t.there("{item} in adventure mode", "minecraft:stone")
+    }
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

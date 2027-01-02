@@ -15,7 +15,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 40 | 1.0 | region, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -172,7 +172,7 @@ int32_t calcite_v1_entity_add_effect(uint64_t ctx, uint64_t entity, uint64_t eff
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 48 | 1.0 | region, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -342,7 +342,7 @@ int32_t calcite_v1_entity_remove_effect(uint64_t ctx, uint64_t entity, uint64_t 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.20 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 280 | 1.20 | region, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.20 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 281 | 1.20 | net, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -605,3 +605,98 @@ int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* 
 | `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
 
 結果: `i32`. 符号付きの遅延値（ティック単位）。
+
+## entity_body
+
+エンティティの今の状態のうち、保存データにないものを NBT compound で返します。プレイヤーも対象です。`number` はパケットに入る ID、`box` は当たり判定の箱を表す 6 つの小数、`eyes` は目の高さ、`pose` は姿勢、`vehicle` と `passengers` は UUID です。`flags` は `water`、`lava`、`rain`、`snow`、`bubbles`、`gliding`、`swimming`、`sneaking`、`sprinting`、`glowing`、`invisible`、`climbing`、`blocking` のうち当てはまるものの一覧、`ticks` は生きている時間です。あるときは `target`、`killer`、使っているアイテムの `hand` と `using`、`last_damage` も入ります。すべてのキーはエンティティのガイドにあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 692 | 1.193 | net, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。どのワールドでもかまいません。 |
+
+結果: `bytes`. NBT compound。
+
+## entity_attribute
+
+エンティティの属性を 1 つ、NBT compound で返します。プレイヤーも対象です。`base`、すべての補正を加えた `value`、それぞれ `id`、`amount`、`operation` を持つ `modifiers` が入ります。エンティティにない属性には `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 693 | 1.193 | net, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。どのワールドでもかまいません。 |
+| `attribute` | `str` | 属性。`minecraft:max_health` など。 |
+
+結果: `bytes`. NBT compound。
+
+## world_entities
+
+ワールドに読み込まれているすべてのエンティティのスナップショット。プレイヤーが参加順に並び、続いてほかのエンティティがエンティティ ID 順に並びます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 694 | 1.193 | net, server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+
+結果: [`layouts:EntitySnapshot`](types.md#entitysnapshot). エンティティごとに 1 つのスナップショット。
+
+## entity_act
+
+エンティティに対する操作をその場で行い、次の呼び出しで結果を読めるようにします。プレイヤーも対象です。この呼び出しがそれまでにエンティティのために予約した変更は、先に行われます。あとで呼び出しが失敗しても取り消されず、プラグインのイベントも起こしません。何をしたかは呼び出した側が知っているためです。イベントの処理中はサーバーが手順の途中なので、その手順が終わったときに行われ、返り値は `{later: 1b}` になります。ネイティブプラグインの操作はいつもこのように待ちます。名前が `get_` で始まる操作は見るだけなので、ハンドラーの中でも結果を返しますが、ネイティブプラグインには `wrong_phase` を返します。できる操作はエンティティのガイドにあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 695 | 1.193 | net, server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。どのワールドでもかまいません。 |
+| `act` | `str` | 行う操作。`set`、`hurt`、`ride` など。 |
+| `with` | `bytes` | 操作に必要なもの。NBT compound。 |
+
+結果: `bytes`. 結果の NBT compound。ないこともあります。
+
+## world_act
+
+`entity_act` がエンティティに対して行うように、ワールドでの操作をその場で行います。`explode` と `save`、見るだけの `get_ray`、`get_structure`、`get_biome`、`get_poi`、`get_near`、`get_burn`、`get_saved` があります。それぞれに必要なものはエンティティのガイドにあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 696 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `act` | `str` | 行う操作。 |
+| `with` | `bytes` | 操作に必要なもの。NBT compound。 |
+
+結果: `bytes`. 結果の NBT compound。ないこともあります。

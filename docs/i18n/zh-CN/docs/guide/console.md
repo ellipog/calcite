@@ -16,6 +16,8 @@ Calcite 的控制台行为与原版兼容，因此依赖原版日志输出的托
 
 `logs/latest.log` 始终以原版格式记录日志。
 
+`Done (...)! For help` 会在玩家可以加入时输出。如果安装了插件，则在插件完成准备之后输出。其中的时间从 `Preparing level` 开始计算，因此包含插件的准备时间。
+
 Calcite 样式在服务端就绪时会显示启动信息卡片，取代原版从 `Starting minecraft server version` 到 `Done` 的一长串启动日志。此后的每条日志均由时间戳、事件符号与正文组成：`→` 表示玩家进入，`←` 表示玩家离开或被拒绝，`▲` 表示警告，`×` 表示错误。对运维没有新信息的日志（如 `Loading properties`）会被省略。设置环境变量 `NO_COLOR` 可关闭颜色输出同时保留排版。
 
 ## 状态栏仪表盘 {#the-dashboard}
@@ -71,6 +73,8 @@ Calcite 额外提供的专用命令如下，列在原版命令之后。`gmc` 及
 | `flyspeed [<speed>]` | 按原版飞行速度的倍数设置玩家飞行速度（最高 1,000 倍），用于测试。飞行时服务端对移动过快的判定阈值会同步放宽，避免高速飞行被拉回 |
 | `dimension <dimension> [<player>]` | 将玩家传送至指定维度，用于测试 |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | 查看或切换 Calcite 命令与游戏内提示的语言（在控制台执行时同时切换控制台界面与 Calcite 服务端日志语言） |
+
+为 Paper 制作的插件可以像在 Paper 上那样占用其中某个命令的名称，例如 `/health`。插件启动时日志会提示一次。此时 Calcite 自己的命令为 `/calcite:health`。该名称始终可用，因此请在脚本中使用它。
 
 ## 聊天栏中的显示 {#in-chat}
 

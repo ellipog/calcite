@@ -1,0 +1,141 @@
+module jrt.saved_descriptions
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{COLLECTION, HASH_MAP, MAP, NULL_POINTER_EXCEPTION, STRING, YAML_CONFIGURATION}
+import jrt.config.{init, save_to_string, set_value}
+import jrt.iterators.{elements}
+import jrt.maps.{pairs_of}
+import jrt.object.{new_table, table_put, text_of}
+import jrt.plugins.{ABOUT, API_VERSION, AUTHORS, CONTRIBUTORS, DEPENDS, LIBRARIES, LOADS_AT, MAIN, OWN_COMMANDS, PREFIX, PROVIDES, RAW_NAME, SOFT_DEPENDS, USUAL_DEFAULT, VERSION, WEBSITE}
+import jrt.streams_io.{write_text}
+import jrt.vm.{Vm}
+
+// `PluginDescriptionFile.save` writes nearly a `plugin.yml`: when it loads is `order`, its commands are `command`, and its
+// permissions and `loadbefore` aren't there at all. Paper has it in the order of a `HashMap`, lists and plain maps in
+// brackets, and an empty list only once, by a name.
+
+/// Writes a plugin's description.
+//@ org/bukkit/plugin/PluginDescriptionFile.save(Ljava/io/Writer;)V
+pub fn save(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    let authors = vm.peek_r(this, AUTHORS)
+    if authors == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.util.List.size()\" because \"this.authors\" is null")
+    }
+    let all = new_table(mut vm, HASH_MAP, false)
+    for (key, place) in [("name", RAW_NAME), ("main", MAIN), ("version", VERSION), ("order", LOADS_AT), ("default-permission", USUAL_DEFAULT), ("command", OWN_COMMANDS), ("depend", DEPENDS), ("softdepend", SOFT_DEPENDS), ("contributors", CONTRIBUTORS), ("provides", PROVIDES), ("libraries", LIBRARIES), ("website", WEBSITE), ("description", ABOUT), ("prefix", PREFIX), ("api-version", API_VERSION)] {
+        var value = vm.peek_r(this, place)
+        if value == NULL {
+            value = match key {
+                "order" => vm.new_text("POSTWORLD"),
+                "default-permission" => vm.new_text("op"),
+                "command" => new_table(mut vm, HASH_MAP, false),
+                "depend" | "softdepend" | "contributors" | "provides" | "libraries" => vm.new_list([]),
+                _ => continue,
+            }
+        }
+        try put(mut vm, all, key, value)
+    }
+    let who = try elements(mut vm, authors)
+    if who.len() == 1 {
+        try put(mut vm, all, "author", who[0])
+    } else if who.len() > 1 {
+        try put(mut vm, all, "authors", authors)
+    }
+    try vm.not_null(to)
+    var empty = 0
+    let pairs = try pairs_of(mut vm, all)
+    for (_, value) in pairs {
+        if try is_empty_list(mut vm, value) { empty += 1 }
+    }
+    var out = String()
+    var named = false
+    for (key, value) in pairs {
+        let name = try vm.text(key)
+        if try is_empty_list(mut vm, value) {
+            if empty == 1 {
+                out.push_str("{name}: []\n")
+            } else if named {
+                out.push_str("{name}: *id{vm.empty_lists_named:03}\n")
+            } else {
+                vm.empty_lists_named += 1
+                named = true
+                out.push_str("{name}: &id{vm.empty_lists_named:03} []\n")
+            }
+            continue
+        }
+        try entry(mut vm, mut out, name, value, 0)
+    }
+    let text = vm.new_text(out)
+    try write_text(mut vm, to, text)
+}
+
+fn put(vm: mut Vm, all: Ref, key: str, value: Ref) ! Thrown {
+    let name = vm.new_text(String(key))
+    _ = try table_put(mut vm, all, name, value)
+}
+
+fn is_empty_list(vm: mut Vm, value: Ref) -> bool ! Thrown {
+    return vm.is_a(value, COLLECTION) and (try elements(mut vm, value)).is_empty()
+}
+
+// A key with its value, on its line or in lines of its own further in.
+fn entry(vm: mut Vm, out: mut String, name: String, value: Ref, deep: usize) ! Thrown {
+    let space = "  ".repeat(deep)
+    if vm.is_a(value, MAP) {
+        let pairs = try pairs_of(mut vm, value)
+        if pairs.any(|p| vm.is_a(p.1, MAP) or vm.is_a(p.1, COLLECTION)) {
+            out.push_str("{space}{name}:\n")
+            for (k, v) in pairs {
+                let its = try text_of(mut vm, k)
+                try entry(mut vm, mut out, its, v, deep + 1)
+            }
+            return
+        }
+    }
+    let line = try inline(mut vm, value)
+    out.push_str("{space}{name}: {line}\n")
+}
+
+// A list or a map in brackets, or a value by itself.
+fn inline(vm: mut Vm, value: Ref) -> String ! Thrown {
+    if vm.is_a(value, COLLECTION) {
+        var all: List<String> = []
+        for one in try elements(mut vm, value) {
+            all.push(within(try inline(mut vm, one)))
+        }
+        return "[{all.join(", ")}]"
+    }
+    if vm.is_a(value, MAP) {
+        var all: List<String> = []
+        for (k, v) in try pairs_of(mut vm, value) {
+            let name = try text_of(mut vm, k)
+            all.push("{name}: {within(try inline(mut vm, v))}")
+        }
+        return "\{{all.join(", ")}\}"
+    }
+    // A decimal is a text in these files, `1.20` not being 1.2, so it has no quotes.
+    if vm.is_a(value, STRING) {
+        let word = try vm.text(value)
+        if let (whole, part) = word.split_once(".") {
+            if [whole, part].all(|half| not half.is_empty() and half.to_bytes().all(|b| b >= b'0' and b <= b'9')) {
+                return word
+            }
+        }
+    }
+    // What a configuration makes of it has the quotes YAML wants.
+    let yaml = vm.new_object(YAML_CONFIGURATION)
+    init(mut vm, yaml)
+    let key = vm.new_text("k")
+    // Read back without quotes this would be no text.
+    let given = if value == NULL { vm.new_text("null") } else { value }
+    try set_value(mut vm, yaml, key, given)
+    let text = try vm.text(try save_to_string(mut vm, yaml))
+    return text.trim_prefix("k: ").trim_suffix("\n").copy()
+}
+
+// One inside brackets, where a comma, a colon or a bracket in it needs quotes.
+fn within(text: String) -> String {
+    let is_quoted = text.starts_with("'") or text.starts_with("\"") or text.starts_with("[") or text.starts_with("\{")
+    return if is_quoted or not [",", ":", "?", "[", "]", "\{", "\}"].any(|c| text.contains(c)) { text.copy() } else { "'{text}'" }
+}

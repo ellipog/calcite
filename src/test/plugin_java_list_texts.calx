@@ -1,0 +1,97 @@
+/// What's above and below the list of players is one for all converted plugins (D3147, CAL-2839): each reads what another set, setting one of the two keeps the other,
+/// and each call sends the client both once. Each plugin had its own, so one that set a footer took another's header away. All as on Paper 26.4.1 (round 222), down to the
+/// bytes that the client gets. It stays when the plugin that set it goes off, and ends with the player's stay.
+module test.plugin_java_list_texts
+
+import std.bytes.{hex}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const ID: str = #"
+command header
+  (Bukkit.getPlayerExact("Ann") as Player).setPlayerListHeader("ID' header")
+command footer
+  (Bukkit.getPlayerExact("Ann") as Player).setPlayerListFooter("ID' footer")
+command both
+  (Bukkit.getPlayerExact("Ann") as Player).setPlayerListHeaderFooter("ID' header 2", "ID' footer 2")
+command noheader
+  (Bukkit.getPlayerExact("Ann") as Player).setPlayerListHeader(null)
+command reads
+  Player p = Bukkit.getPlayerExact("Ann") as Player
+  log "reads", p.getPlayerListHeader(), p.getPlayerListFooter(), PlainTextComponentSerializer.plainText().serializeOr(p.playerListFooter(), "none")
+command stops
+  Bukkit.getPluginManager().disablePlugin(this)
+on PlayerDeathEvent WHEN
+  Player p = e.getEntity() as Player
+  log "at death", p.getPlayerListHeader(), p.getPlayerListFooter()
+  p.setPlayerListWHAT("ID' last")
+"#
+
+// What the two log of `commands`, and the texts of the list that Ann is sent.
+fn wants(s: mut Server, ann: usize, commands: List<str>, want: List<str>, packets: List<str>, why: str) {
+    _ = s.sent(ann)
+    s.listen()
+    s.log.clear()
+    for c in commands { s.rig.console(c) }
+    s.rig.tick_n(1)
+    s.listen()
+    let said = s.log.copy()
+    s.log.clear()
+    s.want(said == want.map(|w| String(w)), "{why}: {said}\n  and not {want}")
+    let sent = s.sent(ann).filter(|m| m.0.ends_with("tab_list")).map(|m| hex(m.1))
+    s.want(sent == packets.map(|p| String(p)), "{why}, Ann is sent {sent}\n  and not {packets}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    for (name, when, what) in [("Puts", "LOWEST", "Header"), ("Takes", "NORMAL", "Footer")] {
+        let jar = join(dir.copy(), "{name}.jar")
+        let code = String(ID).replace("WHEN", when).replace("WHAT", what).replace("ID", name)
+        write(jar.copy(), plugin_jar(name, code))!
+        let report = convert(calx.copy(), [jar], join(folder.copy(), "{name}.calcite"))
+        assert(not report.contains("aren't there"), report)
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
+    let ann = s.join("Ann")
+    s.rig.tick_n(3)
+    wants(mut s, ann, ["puts:reads", "takes:reads"], ["[puts] reads null null none", "[takes] reads null null none"], [], "before anybody set one")
+    wants(mut s, ann, ["puts:header", "puts:reads", "takes:reads"], ["[puts] reads Puts' header null none", "[takes] reads Puts' header null none"], ["08000c507574732720686561646572080000"], "a header from Puts")
+    wants(mut s, ann, ["takes:footer", "puts:reads", "takes:reads"], ["[puts] reads Puts' header Takes' footer Takes' footer", "[takes] reads Puts' header Takes' footer Takes' footer"],
+        ["08000c50757473272068656164657208000d54616b65732720666f6f746572"], "a footer from Takes")
+    wants(mut s, ann, ["puts:both", "takes:both", "puts:reads"], ["[puts] reads Takes' header 2 Takes' footer 2 Takes' footer 2"],
+        ["08000e507574732720686561646572203208000e507574732720666f6f7465722032", "08000f54616b65732720686561646572203208000f54616b65732720666f6f7465722032"], "both from each")
+    wants(mut s, ann, ["takes:noheader", "puts:reads", "takes:reads"], ["[puts] reads null Takes' footer 2 Takes' footer 2", "[takes] reads null Takes' footer 2 Takes' footer 2"],
+        ["08000008000f54616b65732720666f6f7465722032"], "Takes takes the header away")
+    // The same once more is sent once more, by who set it last and by who didn't.
+    wants(mut s, ann, ["puts:header", "puts:header", "takes:footer", "puts:header"], [], [
+        "08000c50757473272068656164657208000f54616b65732720666f6f7465722032", "08000c50757473272068656164657208000f54616b65732720666f6f7465722032",
+        "08000c50757473272068656164657208000d54616b65732720666f6f746572", "08000c50757473272068656164657208000d54616b65732720666f6f746572",
+    ], "over and over")
+    // In one event the next one reads what was just set, and each call is sent.
+    wants(mut s, ann, ["kill Ann"], ["[puts] at death Puts' header Takes' footer", "[takes] at death Puts' last Takes' footer"],
+        ["08000a5075747327206c61737408000d54616b65732720666f6f746572", "08000a5075747327206c61737408000b54616b657327206c617374"], "in one event")
+    s.rig.accept_pending(ann)
+    // It stays through the death and when who set it goes off, which sends nothing.
+    wants(mut s, ann, ["puts:stops", "takes:reads"], ["[puts] Disabling Puts v1", "[takes] reads Puts' last Takes' last Takes' last"], [], "with Puts off")
+    s.rig.net.close(s.rig.clients[ann].conn)
+    s.rig.clients[ann].closed = true
+    s.rig.settle()
+    s.rig.tick_n(3)
+    let back = s.join("Ann")
+    s.rig.tick_n(3)
+    wants(mut s, back, ["takes:reads"], ["[takes] reads null null none"], [], "once Ann is back")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

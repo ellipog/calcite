@@ -2,6 +2,7 @@
 /// card and its bar are painted in (D150).
 module server.paint
 
+import chat.component.{Paint, Run}
 import std.env.{variable}
 
 /// How Calcite's style colors the console.
@@ -81,6 +82,108 @@ pub fn paint(colors: Colors, hue: Hue, bold: bool, text: String) -> String {
     }
     let weight = if bold { "1;" } else { "" }
     return "\u{1B}[{weight}{code}m{text}\u{1B}[0m"
+}
+
+// The 16 named colors in Minecraft's order, and what a terminal calls each.
+const NAMED: [i32; 16] = [0x000000, 0x0000AA, 0x00AA00, 0x00AAAA, 0xAA0000, 0xAA00AA, 0xFFAA00, 0xAAAAAA, 0x555555, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF]
+const NAMED_CODES: [i32; 16] = [0, 4, 2, 6, 1, 5, 3, 7, 8, 12, 10, 14, 9, 13, 11, 15]
+// The steps of a terminal's cube of 216 colors.
+const CUBE: [i32; 6] = [0, 95, 135, 175, 215, 255]
+
+fn apart(a: i32, b: i32) -> i32 {
+    var sum = 0
+    for shift in [16, 8, 0] {
+        let d = ((a >> shift) & 255) - ((b >> shift) & 255)
+        sum += d * d
+    }
+    return sum
+}
+
+// Which of the 16 is nearest.
+fn nearest_named(rgb: i32) -> usize {
+    var best: usize = 0
+    for i in 1..NAMED.len() {
+        if apart(rgb, NAMED[i]) < apart(rgb, NAMED[best]) { best = i }
+    }
+    return best
+}
+
+fn nearest_step(v: i32) -> usize {
+    var best: usize = 0
+    for i in 1..CUBE.len() {
+        if (CUBE[i] - v).abs() < (CUBE[best] - v).abs() { best = i }
+    }
+    return best
+}
+
+// The nearest of the 256 to a color that isn't one of the 16: in the cube, or among its 24 grays.
+fn nearest_of_256(rgb: i32) -> i32 {
+    let (r, g, b) = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
+    let (x, y, z) = (nearest_step(r), nearest_step(g), nearest_step(b))
+    let cube = (CUBE[x] << 16) | (CUBE[y] << 8) | CUBE[z]
+    let step = (((r + g + b) / 3 - 3) / 10).max(0).min(23)
+    let gray = 8 + step * 10
+    if apart(rgb, (gray << 16) | (gray << 8) | gray) < apart(rgb, cube) { return 232 + step }
+    return i32.wrap(16 + 36 * x + 6 * y + z)
+}
+
+/// `text` as a message to the console has it (D2928): one of the 16 named colors by the terminal's own
+/// number, any other as near as the terminal gets, and obfuscated text hidden, all as recorded of Paper's.
+pub fn dress(colors: Colors, text: String, how: Paint) -> String {
+    if text.is_empty() or how.is_plain() { return text.copy() }
+    var codes = List<String>()
+    if let rgb = how.rgb {
+        let named = NAMED.position(|c| c == rgb)
+        match colors {
+            Colors.Off => return text.copy(),
+            Colors.Basic => {
+                let n = NAMED_CODES[named ?? nearest_named(rgb)]
+                codes.push("{if n < 8 { 30 + n } else { 82 + n }}")
+            },
+            Colors.Palette => codes.push("38;5;{if let i = named { NAMED_CODES[i] } else { nearest_of_256(rgb) }}"),
+            Colors.Exact => codes.push("38;2;{(rgb >> 16) & 255};{(rgb >> 8) & 255};{rgb & 255}"),
+        }
+    }
+    if let Colors.Off = colors { return text.copy() }
+    for (on, code) in [(how.bold, "1"), (how.italic, "3"), (how.underlined, "4"), (how.hidden, "8"), (how.struck, "9")] {
+        if on { codes.push(String(code)) }
+    }
+    return "\u{1B}[{codes.join(";")}m{text}\u{1B}[0m"
+}
+
+/// A message in pieces, each dressed. A later line of it starts after `indent` spaces.
+pub fn dress_all(colors: Colors, runs: List<Run>, indent: usize) -> String {
+    var out = String()
+    for run in runs {
+        var rest = run.text[..]
+        while let end = rest.find("\n") {
+            out.push_str(dress(colors, rest[..end], run.paint))
+            out.push_str("\n")
+            for _ in 0..indent { out.push(' ') }
+            rest = rest[end + 1..]
+        }
+        out.push_str(dress(colors, rest, run.paint))
+    }
+    return out
+}
+
+@test
+fn a_message_to_the_console_has_its_colors() {
+    let e = "\u{1B}"
+    let yellow = Paint { rgb: some(0xFFFF55), bold: true }
+    assert(dress(Colors.Palette, "Home", yellow) == "{e}[38;5;11;1mHome{e}[0m", "256 colors")
+    assert(dress(Colors.Basic, "Home", yellow) == "{e}[93;1mHome{e}[0m" and dress(Colors.Basic, "x", Paint { rgb: some(0xFFAA00) }) == "{e}[33mx{e}[0m", "16 colors")
+    assert(dress(Colors.Exact, "Home", yellow) == "{e}[38;2;255;255;85;1mHome{e}[0m", "exact colors")
+    assert(dress(Colors.Off, "Home", yellow) == "Home" and dress(Colors.Exact, "Home", Paint()) == "Home", "no colors")
+    // The first two were recorded of Paper.
+    for (rgb, number) in [(0x12ABFF, 39), (0x55FF55, 10), (0x123456, 23), (0x808080, 244)] {
+        let shown = dress(Colors.Palette, "x", Paint { rgb: some(rgb) })
+        assert(shown == "{e}[38;5;{number}mx{e}[0m", "{rgb}: {shown}")
+    }
+    assert(dress(Colors.Palette, "k", Paint { hidden: true }) == "{e}[8mk{e}[0m", "obfuscated")
+    let runs: List<Run> = [Run { text: String("a\nb"), paint: Paint { rgb: some(0xFF5555) } }, Run { text: String("c\n"), paint: Paint() }]
+    assert(dress_all(Colors.Palette, runs, 2) == "{e}[38;5;9ma{e}[0m\n  {e}[38;5;9mb{e}[0mc\n  ", "lines: {dress_all(Colors.Palette, runs, 2)}")
+    println("ok a_message_to_the_console_has_its_colors")
 }
 
 /// `text` in bold, in the terminal's own color.

@@ -1,0 +1,152 @@
+module jrt.player_rest
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{merged, tag_of, uuid_tag}
+import jrt.classes.{CREATURE_SPAWN_EVENT_SPAWN_REASON, ILLEGAL_ARGUMENT_EXCEPTION, LIVING_ENTITY, TRI_STATE}
+import jrt.entities.{here, info, is_inside_vehicle, is_so, kind_of, set_value, uuid_of, value}
+import jrt.entity_host.{remove, saved}
+import jrt.enums_bukkit.{known, nth_constant}
+import jrt.game.{need}
+import jrt.slots.{stack_of}
+import jrt.snapshots.{unborn}
+import jrt.stack.{Stack}
+import jrt.traits.{attach_rocket, set_state, state_number}
+import jrt.vm.{Vm}
+import jrt.world_entities.{spawn_one}
+import std.nbt.{Tag}
+
+// What a plugin asks of players and seldom does: falls while they may fly, their parrots, rockets.
+
+/// The server says -1 where no plugin has said, and Bukkit's answers are `NOT_SET`, `FALSE` and `TRUE`.
+//@ org/bukkit/entity/Player.hasFlyingFallDamage()Lnet/kyori/adventure/util/TriState;
+pub fn flying_falls(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let said = try state_number(mut vm, "flying_fall_damage -1", this)
+    return nth_constant(mut vm, TRI_STATE, said.max(-1).min(1) + 1)
+}
+
+//@ org/bukkit/entity/Player.setFlyingFallDamage(Lnet/kyori/adventure/util/TriState;)V
+pub fn set_flying_falls(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try need(mut vm, to, "flyingFallDamage")
+    let said = vm.peek_i(to, 0) - 1
+    try set_state(mut vm, this, "flying_fall_damage", Tag.Int(said))
+}
+
+/// So that nobody's disconnected for having hung in the air for so long.
+//@ org/bukkit/entity/Player.resetFlyingTicks()V
+pub fn reset_flying_ticks(vm: mut Vm, this: Ref) ! Thrown {
+    try set_state(mut vm, this, "floating_ticks", Tag.Int(0))
+}
+
+// The entity on a shoulder, `ShoulderEntityLeft` or `ShoulderEntityRight`, is only what's saved of it.
+
+fn on_shoulder(vm: mut Vm, this: Ref, side: str) -> Tag? ! Thrown {
+    let there = (try value(mut vm, this, String(side))) ?? Tag.End
+    return if there.get("id") != none { some(there) } else { none }
+}
+
+/// A copy, which is in no world.
+//@ org/bukkit/entity/HumanEntity.getShoulderEntityLeft()Lorg/bukkit/entity/Entity; = ShoulderEntityLeft
+//@ org/bukkit/entity/HumanEntity.getShoulderEntityRight()Lorg/bukkit/entity/Entity; = ShoulderEntityRight
+pub fn shoulder(vm: mut Vm, side: str, this: Ref) -> Ref ! Thrown {
+    let there = (try on_shoulder(mut vm, this, side)) else return NULL
+    let e = (try info(mut vm, this)) else return NULL
+    let kind = (there.get("id") ?? Tag.End).as_str() ?? ""
+    return try unborn(mut vm, kind, e.place.world, there)
+}
+
+/// Null takes off who's there. Somebody who's put there leaves the world.
+//@ org/bukkit/entity/HumanEntity.setShoulderEntityLeft(Lorg/bukkit/entity/Entity;)V = ShoulderEntityLeft
+//@ org/bukkit/entity/HumanEntity.setShoulderEntityRight(Lorg/bukkit/entity/Entity;)V = ShoulderEntityRight
+pub fn set_shoulder(vm: mut Vm, side: str, this: Ref, to: Ref) ! Thrown {
+    if to == NULL {
+        _ = try set_value(mut vm, this, String(side), Tag.End)
+        return
+    }
+    let who = (try here(mut vm, to)) else return
+    let kind = try kind_of(mut vm, to)
+    let there = saved(vm.host, who, "") else return
+    // Whoever sat there leaves nothing behind.
+    _ = try set_value(mut vm, this, String(side), Tag.End)
+    _ = try set_value(mut vm, this, String(side), merged(there, tag_of("id", Tag.String(kind))))
+    _ = remove(mut vm.host, who)
+}
+
+/// Null where nobody's there.
+//@ org/bukkit/entity/HumanEntity.releaseLeftShoulderEntity()Lorg/bukkit/entity/Entity; = ShoulderEntityLeft
+//@ org/bukkit/entity/HumanEntity.releaseRightShoulderEntity()Lorg/bukkit/entity/Entity; = ShoulderEntityRight
+pub fn release_shoulder(vm: mut Vm, side: str, this: Ref) -> Ref ! Thrown {
+    let there = (try on_shoulder(mut vm, this, side)) else return NULL
+    let e = (try info(mut vm, this)) else return NULL
+    let kind = (there.get("id") ?? Tag.End).as_str() ?? ""
+    var place = e.place.copy()
+    // As high as Minecraft lets them go.
+    place.y += 0.699999988079071
+    let why = known(mut vm, CREATURE_SPAWN_EVENT_SPAWN_REASON, "SHOULDER_ENTITY")
+    let made = try spawn_one(mut vm, kind, place, there, why, NULL)
+    _ = try set_value(mut vm, this, String(side), Tag.End)
+    return made
+}
+
+// Rockets.
+
+/// The rocket that pushes them, or null for somebody who isn't gliding.
+//@ org/bukkit/entity/HumanEntity.fireworkBoost(Lorg/bukkit/inventory/ItemStack;)Lorg/bukkit/entity/Firework;
+//@ org/bukkit/entity/Player.boostElytra(Lorg/bukkit/inventory/ItemStack;)Lorg/bukkit/entity/Firework;
+pub fn firework_boost(vm: mut Vm, this: Ref, item: Ref) -> Ref ! Thrown {
+    try need(mut vm, item, "firework item stack cannot be null")
+    let stack = try stack_of(vm, item)
+    if stack.id != "minecraft:firework_rocket" {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Firework item stack must be of type FIREWORK_ROCKET")
+    }
+    return try boosted(mut vm, this, stack)
+}
+
+/// By the usual rocket.
+//@ org/bukkit/entity/HumanEntity.fireworkBoost()Lorg/bukkit/entity/Firework;
+pub fn firework_boost_usual(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try boosted(mut vm, this, Stack.new("minecraft:firework_rocket", 1))
+}
+
+fn boosted(vm: mut Vm, this: Ref, stack: own Stack) -> Ref ! Thrown {
+    let e = (try info(mut vm, this)) else return NULL
+    if not (try is_so(mut vm, "gliding", this)) {
+        return NULL
+    }
+    let flight = ((stack.part("fireworks") ?? Tag.End).get("flight_duration") ?? Tag.End).as_int() ?? 1
+    // As long as Minecraft has one fly.
+    let bits = vm.host.random_bits()
+    let lasts = 10 * (1 + i32.wrap(flight)) + i32.wrap(bits % 6) + i32.wrap((bits >> 32) % 7)
+    var tag = LinkedMap<String, Tag>()
+    tag.insert("FireworksItem", stack.written())
+    tag.insert("LifeTime", Tag.Int(lasts))
+    tag.insert("Owner", uuid_tag(try uuid_of(vm, this)))
+    var place = e.place.copy()
+    place.yaw = 0.0f32
+    place.pitch = 0.0f32
+    let rocket = try spawn_one(mut vm, "minecraft:firework_rocket", place, Tag.Compound(tag), NULL, NULL)
+    if rocket == NULL or (try here(mut vm, rocket)) == none {
+        return NULL
+    }
+    _ = try attach_rocket(mut vm, rocket, this)
+    return rocket
+}
+
+/// Falling, by themselves, with nothing in the way of it. How long they've waited doesn't count.
+//@ org/bukkit/entity/HumanEntity.canCriticalAttack(Lorg/bukkit/entity/Entity;)Z
+pub fn can_critical(vm: mut Vm, this: Ref, target: Ref) -> bool ! Thrown {
+    try need(mut vm, target, "entity")
+    let fell = ((try value(mut vm, this, "fall_distance")) ?? Tag.End).as_float() ?? 0.0
+    let e = (try info(mut vm, this)) else return false
+    if fell <= 0.0 or e.on_ground or not vm.is_a(target, LIVING_ENTITY) {
+        return false
+    }
+    if (try is_so(mut vm, "climbing water sprinting", this)) or (try is_inside_vehicle(mut vm, this)) {
+        return false
+    }
+    return not (try is_blind(mut vm, this))
+}
+
+fn is_blind(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let Tag.List(all) = (try value(mut vm, this, "active_effects")) ?? Tag.End else return false
+    return all.any(|e| (e.get("id") ?? Tag.End).as_str() == some("minecraft:blindness"))
+}

@@ -7,10 +7,12 @@ description: Sätta en plugins nya version på plats på en server som körs med
 
 `/plugin reload <id>` sätter den nya versionen av en plugin som körs, som dess fil i `plugins/` ser ut nu, i stället för versionen som körs, med spelare inloggade. `/plugin reload <id> --cascade` laddar om pluginerna som beror på den efter den, som [tjänster](#services) beskriver. `/plugin reload all` gör det för varje plugin som körs, i laddningsordning. Serverägare (behörighetsnivå 4) och konsolen kan köra det.
 
+Kommandot startar också en plugin igen som [inaktiverades för sina krascher](capabilities-and-budgets.md#faults), från filen som den ser ut nu. Den är då lika fräsch som efter en omstart: krascherna räknas från noll, och dess tidigare kommandon, behörighetsnoder, uppgifter, bossmätare och öppna menyer är borta. Sparade poster finns kvar. Tidigare handtag till dess tjänster ger `stale_handle`, så en plugin som anropar dem måste slå upp dem igen. Konsolens `/plugin reload` utlöser inte `command_preprocess` för pluginen den nämner, så att en trasig plugin inte räknar det som ännu en krasch.
+
 ## Vad som händer {#what-happens}
 
 1. Kommandot svarar direkt. Den nya versionen görs redo utanför ticken: värden hittar pluginens fil via dess id, kontrollerar den och avgör dess behörigheter som en start gör, och packar upp, bygger eller kopierar dess native bibliotek, eller kompilerar dess WASM-modul.
-2. I slutet av en tick får den gamla versionens [liveinstans](live-instance.md#the-life-of-an-instance), om den har en, `save` och `stop`. Sedan körs dess `on_unload`, och därefter den nya versionens `on_load`.
+2. I slutet av en tick får den gamla versionens [liveinstans](live-instance.md#the-life-of-an-instance), om den har en, `save` och `stop`. Sedan körs dess `on_unload`, och därefter den nya versionens `on_load`. För ett plugin med `follows = "paper"` och `whole_world` kommer `on_unload` före allt detta, med serverns världar och spelare utlånade till det. Det som görs där är klart innan den nya versionen laddas.
 3. Om det lyckas tar den nya versionen den gamlas plats i laddningsordningen. Dess `@on_reload`-funktion körs med versionen den ersatte, och spelare får det nya kommandoträdet.
 4. Operatörer får veta att den laddades om, från vilken version till vilken, och hur lång tid bytet tog, eller varför det inte gjorde det.
 
@@ -61,7 +63,7 @@ Servern nekar en omladdning, och den gamla versionen fortsätter att köras, dä
 - indata spelas in eller upp, eftersom en inspelning inte kan hålla en plugins nya kod;
 - servern stoppas eller startas om;
 - en annan omladdning görs redo;
-- pluginen inte körs, dess fil är borta eller två filer har dess id;
+- pluginen varken körs eller inaktiverades för sina krascher, dess fil är borta eller två filer har dess id;
 - versionen som körs eller den nya sätter `reloadable = false` i `plugin.toml`;
 - pluginen är den lokala identitetsleverantören som används, eller översätter en aktiv anslutning;
 - krascher har satt pluginen i karantän, eller en native plugin har laddats om 32 gånger under den här körningen;

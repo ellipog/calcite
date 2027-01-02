@@ -1,0 +1,207 @@
+/// What converted plugins keep on a mob, a player, a chunk, a world and a chest is one and the same for all of them, as on Paper (D3142, CAL-2839, round 220): each
+/// reads what the other set or took away in the same tick, and both read it after a restart. What Paper had saved in the world is there from the start, and so is
+/// what a plugin had of its own before they shared it. Neither comes back once it's taken away.
+module test.plugin_java_shared_data
+
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
+import plugin.abi_v1.{LIFETIME_SAVED, STATUS_OK}
+import plugin.storage.{DiskFiles, Owner, Pending, SHARED_VALUES, Store}
+import server.log.{Entry}
+import std.fs.{list, make_dir_all, remove_dir_all, temp_dir, write}
+import std.nbt.{Tag as KeptTag, encode_any}
+import std.path.{join, parent_dir}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.world.{read_compressed, write_compressed}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{ChunkPos}
+
+const COW: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
+const WHERE: ChunkPos = ChunkPos { x: 0, z: 0 }
+
+// Each thing by its name, for `h`.
+const EACH: str = #"
+  World w = Bukkit.getWorlds().get(0) as World
+  Chest c = w.getBlockAt(4, -60, 8).getState() as Chest
+  List all = new ArrayList()
+  all.add(Bukkit.getEntity(UUID.fromString("0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70")))
+  all.add(Bukkit.getPlayerExact("Ann"))
+  all.add(w.getChunkAt(0, 0))
+  all.add(w)
+  all.add(c)
+  for PersistentDataHolder h : all
+    PersistentDataContainer d = h.getPersistentDataContainer()
+"#
+
+// What the keys `mine` and `theirs` have, and that of Paper and of the build before.
+const TELLS: str = #"
+    log "has", d.get(new NamespacedKey("marks", "mark"), PersistentDataType.STRING), d.get(new NamespacedKey("reads", "mark"), PersistentDataType.STRING), d.get(new NamespacedKey("paper", "mark"), PersistentDataType.STRING), d.getKeys().size()
+"#
+
+fn code(id: String, other: str) -> String {
+    let sets = "    d.set(new NamespacedKey(\"{id}\", \"mark\"), PersistentDataType.STRING, Arrays.asList(args).get(0) as String)\n"
+    let takes = "    d.remove(new NamespacedKey(\"{other}\", \"mark\"))\n    d.remove(new NamespacedKey(\"paper\", \"mark\"))\n"
+    var out = String()
+    for (name, does) in [("tells", String(TELLS)), ("sets", sets), ("takes", takes)] {
+        out.push_str("command {id}{name}\n{EACH}\n{does}\n  end\n{if name == "tells" { "" } else { "  c.update()\n" }}")
+    }
+    let key = |whose: String, name: str| "new NamespacedKey(\"{whose}\", \"{name}\"), PersistentDataType.STRING"
+    let away = "command {id}away\n  log \"away\", Bukkit.getOfflinePlayer(\"Bob\").getPersistentDataContainer().get({key("paper", "mark")})\n"
+    let hits = "on EntityDamageEvent LOWEST\n  e.getEntity().getPersistentDataContainer().set({key(id, "hit")}, \"{id}\")\non EntityDamageEvent MONITOR\n  log \"hit\", e.getEntity().getPersistentDataContainer().get({key(String(other), "hit")})\n"
+    return "{out}{away}{hits}"
+}
+
+fn values(key: str) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String(key), Tag.Str("old"))
+    return Tag.Compound(m)
+}
+
+// Changes the record of the chunk at 0 0 in `folder`.
+fn change(folder: String, how: fn(JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag>) {
+    var lines = List<Entry>()
+    var storage = RegionStorage.new(folder.copy(), false)
+    let Tag.Compound(was) = storage.read(WHERE, mut lines)! ?? panic("nothing in {folder}") else panic("no compound in {folder}")
+    storage.write([(WHERE, some(encode_tag(Tag.Compound(how(was)), Compression.Deflate)))], 0, mut lines)!
+    storage.close()!
+}
+
+fn given(was: JavaHashMap<String, Tag>, key: str, name: str) -> JavaHashMap<String, Tag> {
+    var root = was.copy()
+    if not root.contains(key) { return root }
+    let Tag.List(all) = root[key].copy() else return root
+    root.insert(String(key), Tag.List(all.map(|one| match one {
+        Tag.Compound(fields) => {
+            var m = fields.copy()
+            m.insert(String(name), values("paper:mark"))
+            Tag.Compound(m)
+        },
+        other => other.copy(),
+    })))
+    return root
+}
+
+fn mobs(was: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    return given(was, "Entities", "BukkitValues")
+}
+
+fn blocks(was: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var root = given(was, "block_entities", "PublicBukkitValues")
+    root.insert(String("ChunkBukkitValues"), values("paper:mark"))
+    return root
+}
+
+// Puts into the world in `dir` what Paper would have saved on each, by round 220, and beside it what Marks had of its own on the cow before all shared it.
+fn from_before(dir: String) {
+    let dim = join(dir, "world/dimensions/minecraft/overworld")
+    change(join(dim.copy(), "entities"), mobs)
+    change(join(dim.copy(), "region"), blocks)
+    let at = join(dir, "world/players/data")
+    let names = list(at.copy())!.filter(|n| n.ends_with(".dat"))
+    assert(names.len() == 2, "Ann's file and Bob's: {names}")
+    for name in names {
+        var most = Accounter.unlimited()
+        var player = read_compressed(join(at.copy(), name), mut most)!
+        player.insert(String("BukkitValues"), values("paper:mark"))
+        write_compressed(Tag.Compound(player), join(at.copy(), name))!
+    }
+    var own_file = JavaHashMap<String, Tag>()
+    own_file.insert(String("data"), values("paper:mark"))
+    make_dir_all(join(dim.copy(), "data/paper"))!
+    write_compressed(Tag.Compound(own_file), join(dim.copy(), "data/paper/persistent_data_container.dat"))!
+
+    var had = LinkedMap<String, KeptTag>()
+    had.insert("marks:own", KeptTag.String("old"))
+    var bytes = List<u8>()
+    encode_any(KeptTag.Compound(had), mut bytes)
+    var store = Store.new()
+    var direct: Pending? = none
+    let files = DiskFiles { root: dir.copy() }
+    assert(store.write(files, mut direct, "marks", Owner.Entity(Uuid.parse(String(COW))!), LIFETIME_SAVED, SHARED_VALUES, bytes) == STATUS_OK, "Marks' own record")
+    for (key, data, receipt) in store.flush() {
+        let file = join(dir, key)
+        make_dir_all(parent_dir(file.copy())!)!
+        write(file, data)!
+        receipt.copy().finish(key.copy(), true)
+    }
+}
+
+// What plugin `id` says each of the five has: the cow, Ann, the chunk, the world and the chest, with how many keys.
+fn five(id: str, what: str, sizes: List<i32>) -> List<String> {
+    return sizes.map(|n| "[{id}] has {what} {n}")
+}
+
+fn started(dir: String) -> Server {
+    var s = Server.start(dir.copy(), plugins: 2, saves: true)
+    for l in ["gamerule minecraft:spawn_mobs false", "forceload add 0 0"] { s.rig.console(l) }
+    s.keep_players(dir)
+    let ann = s.join("Ann")
+    s.rig.console("tp Ann 0.5 -60 0.5")
+    s.rig.tick_n(20)
+    s.rig.accept_pending(ann)
+    return s
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    for (name, other) in [("Marks", "reads"), ("Reads", "marks")] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, code(name.to_lower_root(), other)))!
+        let report = convert(calx.copy(), [jar], join(folder.copy(), "{name}.calcite"))
+        assert(not report.contains("aren't there"), report)
+    }
+    var made = started(dir)
+    for l in ["summon cow 2.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b,UUID:{uuid_ints()}\}", "setblock 4 -60 8 chest"] { made.rig.console(l) }
+    _ = made.join("Bob")
+    made.rig.tick_n(5)
+    made.stop()
+    made.all_well()
+    from_before(dir)
+
+    var s = started(dir)
+    // Paper's are there for both, and the cow has what Marks kept on it itself.
+    for id in ["marks", "reads"] { says(mut s, ["{id}tells"], five(id, "null null old", [2, 1, 1, 1, 1]), "what was there") }
+    // Bob hasn't been back since, and has Paper's all the same.
+    says(mut s, [String("marksaway"), String("readsaway")], [String("[marks] away old"), String("[reads] away old")], "one who's away")
+    // In one tick each reads what the other did, and nothing of one's goes by what the other sets.
+    says(mut s, [String("markssets 1"), String("readssets 2"), String("markstells")], five("marks", "1 2 old", [4, 3, 3, 3, 3]), "both set theirs")
+    says(mut s, [String("readstakes"), String("markstells")], five("marks", "null 2 null", [2, 1, 1, 1, 1]), "one takes the other's and Paper's away")
+    s.rig.tick_n(3)
+    says(mut s, [String("readstells")], five("reads", "null 2 null", [2, 1, 1, 1, 1]), "ticks later")
+    says(mut s, [String("damage @e[type=cow,limit=1] 1")], [String("[marks] hit reads"), String("[reads] hit marks")], "in one event")
+    s.stop()
+    s.all_well()
+
+    // Nothing that was taken away comes back from where it came.
+    var again = started(dir)
+    for id in ["marks", "reads"] { says(mut again, ["{id}tells"], five(id, "null 2 null", [4, 1, 1, 1, 1]), "after a restart") }
+    again.stop()
+    again.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
+
+fn says(s: mut Server, commands: List<String>, want: List<String>, why: str) {
+    s.listen()
+    s.log.clear()
+    for c in commands { s.rig.console(c) }
+    s.listen()
+    let said = s.log.copy()
+    s.log.clear()
+    s.want(said == want, "{why}: {said}\n  and not {want}")
+}
+
+fn uuid_ints() -> String {
+    let id = Uuid.parse(String(COW))!
+    return "[I;{id.ints().map(|n| "{n}").join(",")}]"
+}

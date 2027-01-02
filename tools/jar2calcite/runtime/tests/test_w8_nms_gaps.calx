@@ -1,0 +1,763 @@
+// Runtime coverage for the five W8-3 blind-sweep NMS/Paper 26.4.1 gaps:
+// 1. ByteBufCodecs (stringUtf8, primitives, arrays, optional, list, collection, map, either, lengthPrefixed, idMapper)
+// 2. CraftInventoryCustom$MinecraftInventory (Container methods, Paper 26.4.1 fields, CraftInventory.getInventory)
+// 3. ServerGamePacketListenerImpl flying-counter private fields (clientIsFloating, aboveGroundTickCount, etc.)
+// 4. MC 26.4.1 Brigadier UuidArgument.INSTANCE + singleton SerializableArgument.toBrigadier()
+// 5. WorldVersion / DetectedVersion.BUILT_IN / SharedConstants / PackFormat / PackType / version.json
+import code.{start}
+import jrt.argument_values
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bitsets
+import jrt.boxes.{bool_box, bool_value, byte_box, byte_value, double_box, double_value, float_box, float_value, int_box, int_value, long_box, long_value, short_box, short_value}
+import jrt.classes.{ABSTRACT_LIST, BYTE_ARRAY, CONTEXT_FREE_BRIGADIER_WRAPPER, CRAFT_INVENTORY, CRAFT_INVENTORY_PLAYER, HASH_MAP, ILLEGAL_STATE_EXCEPTION, INSTANT, LIST, LONG_ARRAY, MINECRAFT_ANGLE_ARGUMENT, MINECRAFT_BLOCK_POS_ARGUMENT, MINECRAFT_COMPOUND_TAG_ARGUMENT, MINECRAFT_CONTAINER, MINECRAFT_DIMENSION_ARGUMENT, MINECRAFT_GAME_MODE_ARGUMENT, MINECRAFT_IDENTIFIER_ARGUMENT, MINECRAFT_INVENTORY, MINECRAFT_UUID_ARGUMENT, NON_NULL_LIST, PACK_FORMAT, PACK_TYPE, PLAYER_ITEMS, SERIALIZABLE_ARGUMENT, SERIALIZABLE_ARGUMENT_CONTEXT_FREE, SERVER_GAME_PACKET_LISTENER_IMPL, SIMPLE_CONTAINER, UUID_ARGUMENT, WORLD_VERSION, WORLD_VERSION_SIMPLE}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{constant_name, known}
+import jrt.inventories
+import jrt.legacy.{section_text}
+import jrt.lists
+import jrt.members
+import jrt.minecraft_arguments as mc_args
+import jrt.minecraft_buffer as mc_buf
+import jrt.minecraft_bytebuf_codecs as bbc
+import jrt.minecraft_fakes as mc_fakes
+import jrt.minecraft_handles
+import jrt.minecraft_inventory as mc_inv
+import jrt.minecraft_items
+import jrt.minecraft_menus as mc_menus
+import jrt.minecraft_nbt
+import jrt.minecraft_packet_codecs as codecs
+import jrt.minecraft_server as mc_server
+import jrt.minecraft_small as mc_small
+import jrt.netty
+import jrt.object.{new_table, table_get, table_put, text_of}
+import jrt.optionals
+import jrt.own_menus
+import jrt.players.{player_ref}
+import jrt.reflection
+import jrt.regex
+import jrt.slots.{new_server_item}
+import jrt.stack.{Stack}
+import jrt.times.{pair, read_pair}
+import jrt.version_files.{version_file}
+import jrt.vm.{MESSAGE, Vm}
+import std.json
+import std.nbt.{Tag}
+
+fn main() {
+    test_byte_buf_codecs()
+    test_minecraft_inventory()
+    test_flying_counters()
+    test_brigadier_uuid_instance()
+    test_world_version_and_pack_format()
+    println("w8_nms_gaps: all passed")
+}
+
+fn t(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+fn thrown_text(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let class = vm.class_name(vm.class_of(o)!)
+    let msg = vm.peek_r(o, MESSAGE)
+    return if msg == NULL { class } else { "{class}: {vm.text(msg)!}" }
+}
+
+// Hooks for ByteBufCodec combinators.
+fn hook_stream_encode(vm: mut Vm, codec: Ref, buf: Ref, value: Ref) ! Thrown {
+    try bbc.encode(mut vm, codec, buf, value)
+}
+
+fn hook_stream_decode(vm: mut Vm, codec: Ref, buf: Ref) -> Ref ! Thrown {
+    return try bbc.decode(mut vm, codec, buf)
+}
+
+fn hook_codec_op(vm: mut Vm, op: Ref, inner: Ref) -> Ref ! Thrown {
+    return try bbc.apply_op(mut vm, op, inner)
+}
+
+fn hook_apply_int(vm: mut Vm, f: Ref, n: i32) -> Ref ! Thrown {
+    let tag = try vm.text(f)
+    if tag == "list" {
+        return vm.new_list([])
+    }
+    if tag == "map" {
+        return new_table(mut vm, HASH_MAP, false)
+    }
+    return vm.new_text("id:{n}")
+}
+
+fn hook_to_int(vm: mut Vm, _f: Ref, v: Ref) -> i32 ! Thrown {
+    let s = try text_of(mut vm, v)
+    return i32.parse(s.trim_prefix("id:")) ?? -1
+}
+
+// Mock Either represented as a String "L:<text>" or "R:<text>".
+fn hook_either_left_of(vm: mut Vm, v: Ref) -> Ref ! Thrown {
+    let s = try text_of(mut vm, v)
+    return vm.new_text("L:{s}")
+}
+
+fn hook_either_right_of(vm: mut Vm, v: Ref) -> Ref ! Thrown {
+    let s = try text_of(mut vm, v)
+    return vm.new_text("R:{s}")
+}
+
+fn hook_either_left(vm: mut Vm, e: Ref) -> Ref ! Thrown {
+    let s = try vm.text(e)
+    if s.starts_with("L:") {
+        let rest = s[2..].copy()
+        let n = i32.parse(rest) ?? 0
+        let boxed = int_box(mut vm, n)
+        return try optionals.of(mut vm, boxed)
+    }
+    return optionals.empty(mut vm)
+}
+
+fn hook_either_right_opt(vm: mut Vm, e: Ref) -> Ref ! Thrown {
+    let s = try vm.text(e)
+    if s.starts_with("R:") {
+        let rest = s[2..].copy()
+        let txt = vm.new_text(rest)
+        return try optionals.of(mut vm, txt)
+    }
+    return optionals.empty(mut vm)
+}
+
+fn test_byte_buf_codecs() {
+    var vm = start()
+    vm.hooks.stream_encode = hook_stream_encode
+    vm.hooks.stream_decode = hook_stream_decode
+    vm.hooks.codec_operation = hook_codec_op
+    vm.hooks.apply_int = hook_apply_int
+    vm.hooks.to_int = hook_to_int
+    vm.hooks.either_left_of = hook_either_left_of
+    vm.hooks.either_right = hook_either_right_of
+    vm.hooks.either_left = hook_either_left
+    vm.hooks.either_right_opt = hook_either_right_opt
+
+    assert(bbc.max_initial_collection_size() == 65536, "MAX_INITIAL_COLLECTION_SIZE")
+    assert(bbc.max_public_key_header_size() == 256, "MAX_PUBLIC_KEY_HEADER_SIZE")
+
+    // 1. stringUtf8(int) + STRING_UTF8 + max-length enforcement (B001).
+    let buf = netty.buffer(mut vm)!
+    let s16 = bbc.string_utf8(mut vm, 16)
+    let hello = t(mut vm, "hello-world")
+    bbc.encode(mut vm, s16, buf, hello)!
+    let back = bbc.decode(mut vm, s16, buf)!
+    assert(vm.text(back)! == "hello-world", "stringUtf8(16) round-trip")
+
+    // Overflow on encode throws EncoderException.
+    let s4 = bbc.string_utf8(mut vm, 4)
+    let too_long = t(mut vm, "abcdef")
+    let err(enc_err) = bbc.encode(mut vm, s4, buf, too_long) else panic("expected EncoderException")
+    assert(thrown_text(mut vm, enc_err).contains("EncoderException"), "stringUtf8 encode overflow")
+
+    // Overflow on decode throws DecoderException.
+    let s_big = bbc.codec_string_utf8(mut vm)
+    let six = t(mut vm, "123456")
+    bbc.encode(mut vm, s_big, buf, six)!
+    let err(dec_err) = bbc.decode(mut vm, s4, buf) else panic("expected DecoderException")
+    assert(thrown_text(mut vm, dec_err).contains("DecoderException"), "stringUtf8 decode overflow")
+
+    // Utf8String + VarInt + VarLong direct static helpers.
+    let b2 = netty.buffer(mut vm)!
+    let utf_in = t(mut vm, "paper-26.4.1")
+    mc_buf.utf8_write(mut vm, b2, utf_in, 32)!
+    let utf_back = mc_buf.utf8_read(mut vm, b2, 32)!
+    assert(vm.text(utf_back)! == "paper-26.4.1", "Utf8String round-trip")
+    _ = mc_buf.varint_out(mut vm, b2, 123456)!
+    assert(mc_buf.varint_in(mut vm, b2)! == 123456, "VarInt round-trip")
+    _ = mc_buf.varlong_out(mut vm, b2, 9876543210123)!
+    assert(mc_buf.varlong_in(mut vm, b2)! == 9876543210123, "VarLong round-trip")
+
+    // 2. Primitives: BOOL, BYTE, SHORT, UNSIGNED_SHORT, INT, VAR_INT, OPTIONAL_VAR_INT, LONG, VAR_LONG, FLOAT, DOUBLE.
+    let pbuf = netty.buffer(mut vm)!
+    let c_bool = bbc.codec_bool(mut vm)
+    let c_byte = bbc.codec_byte(mut vm)
+    let c_short = bbc.codec_short(mut vm)
+    let c_ushort = bbc.codec_unsigned_short(mut vm)
+    let c_int = bbc.codec_int(mut vm)
+    let c_varint = bbc.codec_var_int(mut vm)
+    let c_opt_vi = bbc.codec_optional_var_int(mut vm)
+    let c_long = bbc.codec_long(mut vm)
+    let c_varlong = bbc.codec_var_long(mut vm)
+    let c_float = bbc.codec_float(mut vm)
+    let c_double = bbc.codec_double(mut vm)
+
+    let v_bool = bool_box(mut vm, true)
+    let v_byte = byte_box(mut vm, -42i8)
+    let v_short = short_box(mut vm, -1234i16)
+    let v_ushort = int_box(mut vm, 50000)
+    let v_int = int_box(mut vm, -99999)
+    let v_varint = int_box(mut vm, 300000)
+    let v_opt_empty = optionals.empty_int(mut vm)
+    let v_opt_77 = optionals.of_int(mut vm, 77)
+    let v_long = long_box(mut vm, 0x123456789ABCDEF)
+    let v_varlong = long_box(mut vm, 123456789012345)
+    let v_float = float_box(mut vm, 3.25f32)
+    let v_double = double_box(mut vm, -12.5)
+
+    bbc.encode(mut vm, c_bool, pbuf, v_bool)!
+    bbc.encode(mut vm, c_byte, pbuf, v_byte)!
+    bbc.encode(mut vm, c_short, pbuf, v_short)!
+    bbc.encode(mut vm, c_ushort, pbuf, v_ushort)!
+    bbc.encode(mut vm, c_int, pbuf, v_int)!
+    bbc.encode(mut vm, c_varint, pbuf, v_varint)!
+    bbc.encode(mut vm, c_opt_vi, pbuf, v_opt_empty)!
+    bbc.encode(mut vm, c_opt_vi, pbuf, v_opt_77)!
+    bbc.encode(mut vm, c_long, pbuf, v_long)!
+    bbc.encode(mut vm, c_varlong, pbuf, v_varlong)!
+    bbc.encode(mut vm, c_float, pbuf, v_float)!
+    bbc.encode(mut vm, c_double, pbuf, v_double)!
+
+    let d_bool = bbc.decode(mut vm, c_bool, pbuf)!
+    let d_byte = bbc.decode(mut vm, c_byte, pbuf)!
+    let d_short = bbc.decode(mut vm, c_short, pbuf)!
+    let d_ushort = bbc.decode(mut vm, c_ushort, pbuf)!
+    let d_int = bbc.decode(mut vm, c_int, pbuf)!
+    let d_varint = bbc.decode(mut vm, c_varint, pbuf)!
+    let opt0 = bbc.decode(mut vm, c_opt_vi, pbuf)!
+    let opt1 = bbc.decode(mut vm, c_opt_vi, pbuf)!
+    let d_long = bbc.decode(mut vm, c_long, pbuf)!
+    let d_varlong = bbc.decode(mut vm, c_varlong, pbuf)!
+    let d_float = bbc.decode(mut vm, c_float, pbuf)!
+    let d_double = bbc.decode(mut vm, c_double, pbuf)!
+
+    assert(bool_value(vm, d_bool)!, "BOOL")
+    assert(byte_value(vm, d_byte)! == -42i8, "BYTE")
+    assert(short_value(vm, d_short)! == -1234i16, "SHORT")
+    assert(int_value(vm, d_ushort)! == 50000, "UNSIGNED_SHORT")
+    assert(int_value(vm, d_int)! == -99999, "INT")
+    assert(int_value(vm, d_varint)! == 300000, "VAR_INT")
+    assert(not optionals.number_is_present(vm, opt0)!, "OPTIONAL_VAR_INT empty")
+    assert(optionals.get_int(mut vm, opt1)! == 77, "OPTIONAL_VAR_INT present")
+    assert(long_value(vm, d_long)! == 0x123456789ABCDEF, "LONG")
+    assert(long_value(vm, d_varlong)! == 123456789012345, "VAR_LONG")
+    assert(float_value(vm, d_float)! == 3.25f32, "FLOAT")
+    assert(double_value(vm, d_double)! == -12.5, "DOUBLE")
+
+    // ROTATION_BYTE: StreamCodec<ByteBuf, Float> using Mth.packDegrees / Mth.unpackDegrees.
+    let c_rot = bbc.codec_rotation_byte(mut vm)
+    assert(c_rot != c_byte, "ROTATION_BYTE is distinct from BYTE")
+    let rot_cases: List<(f32, i8, f32)> = [
+        (90.0f32, 64i8, 90.0f32),
+        (0.0f32, 0i8, 0.0f32),
+        (-90.0f32, -64i8, -90.0f32),
+        (180.0f32, -128i8, -180.0f32),
+        (-1.0f32, -1i8, -1.40625f32),
+    ]
+    for (deg_in, expected_byte, expected_deg) in rot_cases {
+        let rbuf = netty.buffer(mut vm)!
+        let f_in = float_box(mut vm, deg_in)
+        bbc.encode(mut vm, c_rot, rbuf, f_in)!
+        let raw_b = netty.read_byte(mut vm, rbuf)!
+        assert(raw_b == expected_byte, "ROTATION_BYTE wire byte for {deg_in}: got {raw_b}, expected {expected_byte}")
+        let rbuf2 = netty.buffer(mut vm)!
+        _ = netty.write_byte(mut vm, rbuf2, i32(raw_b))!
+        let f_out = bbc.decode(mut vm, c_rot, rbuf2)!
+        let deg_out = float_value(vm, f_out)!
+        assert(deg_out == expected_deg, "ROTATION_BYTE decode for {deg_in}: got {deg_out}, expected {expected_deg}")
+    }
+
+    // 3. BYTE_ARRAY, byteArray(limit), fixedSizeByteArray, LONG_ARRAY, BIT_SET, INSTANT, PATTERN.
+    let abuf = netty.buffer(mut vm)!
+    let ba = vm.new_with(BYTE_ARRAY, Data.Bytes([10, 20, 30]))
+    let c_ba4 = bbc.byte_array(mut vm, 4)
+    bbc.encode(mut vm, c_ba4, abuf, ba)!
+    let ba_back = bbc.decode(mut vm, c_ba4, abuf)!
+    assert(vm.array_length(ba_back)! == 3 and vm.load_b(ba_back, 1)! == 20, "byteArray(4)")
+
+    let c_fixed3 = bbc.fixed_size_byte_array(mut vm, 3)
+    bbc.encode(mut vm, c_fixed3, abuf, ba)!
+    let fixed_back = bbc.decode(mut vm, c_fixed3, abuf)!
+    assert(vm.array_length(fixed_back)! == 3 and vm.load_b(fixed_back, 2)! == 30, "fixedSizeByteArray(3)")
+
+    let la = vm.new_with(LONG_ARRAY, Data.Longs([100, -200]))
+    let c_la = bbc.codec_long_array(mut vm)
+    bbc.encode(mut vm, c_la, abuf, la)!
+    let la_back = bbc.decode(mut vm, c_la, abuf)!
+    assert(vm.array_length(la_back)! == 2 and vm.load_l(la_back, 1)! == -200, "LONG_ARRAY")
+
+    let bs = bitsets.value_of(mut vm, la)!
+    let c_bs = bbc.codec_bit_set(mut vm)
+    bbc.encode(mut vm, c_bs, abuf, bs)!
+    let bs_back = bbc.decode(mut vm, c_bs, abuf)!
+    let bs_longs = bitsets.to_longs(mut vm, bs_back)!
+    assert(vm.load_l(bs_longs, 0)! == 100, "BIT_SET")
+
+    let inst = pair(mut vm, INSTANT, 1700000000, 123456)
+    let c_inst = bbc.codec_instant(mut vm)
+    bbc.encode(mut vm, c_inst, abuf, inst)!
+    let inst_back = bbc.decode(mut vm, c_inst, abuf)!
+    let (secs, nanos) = read_pair(vm, inst_back)!
+    assert(secs == 1700000000 and nanos == 123456, "INSTANT")
+
+    let pat_src = t(mut vm, "[a-z]+")
+    let pat = regex.compile(mut vm, pat_src)!
+    let c_pat = bbc.codec_pattern(mut vm)
+    bbc.encode(mut vm, c_pat, abuf, pat)!
+    let pat_back = bbc.decode(mut vm, c_pat, abuf)!
+    let pat_str = regex.pattern_text(vm, pat_back)!
+    assert(vm.text(pat_str)! == "[a-z]+", "PATTERN")
+
+    // 4. COMPOUND_TAG + OPTIONAL_COMPOUND_TAG.
+    let cbuf = netty.buffer(mut vm)!
+    var nbt_fields: LinkedMap<String, Tag> = LinkedMap()
+    nbt_fields.insert("k", Tag.Int(99))
+    let tag = minecraft_nbt.compound_with(mut vm, nbt_fields)!
+    let c_ctag = bbc.codec_compound_tag(mut vm)
+    bbc.encode(mut vm, c_ctag, cbuf, tag)!
+    let tag_back = bbc.decode(mut vm, c_ctag, cbuf)!
+    let back_vals = minecraft_nbt.values_in(vm, tag_back)!
+    assert(back_vals["k"].as_int() == some(99), "COMPOUND_TAG")
+
+    let c_opt_ctag = bbc.codec_optional_compound_tag(mut vm)
+    let empty_opt = optionals.empty(mut vm)
+    bbc.encode(mut vm, c_opt_ctag, cbuf, empty_opt)!
+    let opt_tag_back = bbc.decode(mut vm, c_opt_ctag, cbuf)!
+    assert(not optionals.is_present(vm, opt_tag_back)!, "OPTIONAL_COMPOUND_TAG empty")
+
+    // 5. Combinators: optional, list(limit), collection, map, either, lengthPrefixed, idMapper.
+    let comb = netty.buffer(mut vm)!
+    let opt_str = bbc.optional_codec(mut vm, s16)
+    let ok_val = t(mut vm, "ok")
+    let opt_ok = optionals.of(mut vm, ok_val)!
+    bbc.encode(mut vm, opt_str, comb, empty_opt)!
+    bbc.encode(mut vm, opt_str, comb, opt_ok)!
+    let opt_d0 = bbc.decode(mut vm, opt_str, comb)!
+    assert(not optionals.is_present(vm, opt_d0)!, "optional empty")
+    let opt_d1 = bbc.decode(mut vm, opt_str, comb)!
+    let opt_d1_val = optionals.get(mut vm, opt_d1)!
+    assert(vm.text(opt_d1_val)! == "ok", "optional present")
+
+    // StreamCodec.apply(ByteBufCodecs.list(2))
+    let list_op = bbc.list_op_bounded(mut vm, 2)
+    let list_codec = codecs.apply_codec_op(mut vm, s16, list_op)!
+    let ta = t(mut vm, "a")
+    let tb = t(mut vm, "b")
+    let tc = t(mut vm, "c")
+    let two = vm.new_list([ta, tb])
+    bbc.encode(mut vm, list_codec, comb, two)!
+    let list_back = bbc.decode(mut vm, list_codec, comb)!
+    assert(text_of(mut vm, list_back)! == "[a, b]", "list(2) round-trip")
+    let three = vm.new_list([ta, tb, tc])
+    let err(list_over) = bbc.encode(mut vm, list_codec, comb, three) else panic("expected list overflow")
+    assert(thrown_text(mut vm, list_over).contains("EncoderException"), "list(2) overflow")
+
+    // ByteBufCodecs.collection
+    let f_list = t(mut vm, "list")
+    let col_codec = bbc.collection_unbounded(mut vm, f_list, s16)
+    bbc.encode(mut vm, col_codec, comb, two)!
+    let col_back = bbc.decode(mut vm, col_codec, comb)!
+    assert(text_of(mut vm, col_back)! == "[a, b]", "collection")
+
+    // ByteBufCodecs.map
+    let f_map = t(mut vm, "map")
+    let map_codec = bbc.map_unbounded(mut vm, f_map, s16, c_varint)
+    let m_in = new_table(mut vm, HASH_MAP, false)
+    let kx = t(mut vm, "x")
+    let v7 = int_box(mut vm, 7)
+    _ = table_put(mut vm, m_in, kx, v7)!
+    bbc.encode(mut vm, map_codec, comb, m_in)!
+    let m_back = bbc.decode(mut vm, map_codec, comb)!
+    let mv = table_get(mut vm, m_back, kx)!
+    assert(int_value(vm, mv)! == 7, "map")
+
+    // ByteBufCodecs.either
+    let either_c = bbc.either_codec(mut vm, c_varint, s16)
+    let el = t(mut vm, "L:42")
+    let er = t(mut vm, "R:hi")
+    bbc.encode(mut vm, either_c, comb, el)!
+    bbc.encode(mut vm, either_c, comb, er)!
+    let el_back = bbc.decode(mut vm, either_c, comb)!
+    let er_back = bbc.decode(mut vm, either_c, comb)!
+    assert(vm.text(el_back)! == "L:42", "either left")
+    assert(vm.text(er_back)! == "R:hi", "either right")
+
+    // ByteBufCodecs.lengthPrefixed(16)
+    let lp_op = bbc.length_prefixed(mut vm, 16)
+    let lp_codec = codecs.apply_codec_op(mut vm, s16, lp_op)!
+    let framed = t(mut vm, "framed")
+    bbc.encode(mut vm, lp_codec, comb, framed)!
+    let lp_back = bbc.decode(mut vm, lp_codec, comb)!
+    assert(vm.text(lp_back)! == "framed", "lengthPrefixed")
+
+    // ByteBufCodecs.idMapper
+    let f_id = t(mut vm, "id")
+    let id_c = bbc.id_mapper(mut vm, f_id, f_id)
+    let id19 = t(mut vm, "id:19")
+    bbc.encode(mut vm, id_c, comb, id19)!
+    let id_back = bbc.decode(mut vm, id_c, comb)!
+    assert(vm.text(id_back)! == "id:19", "idMapper")
+}
+
+fn call_inv_member(vm: mut Vm, code: i32, on: Ref, refs: List<Ref>, prims: List<i64>) -> Ref ! Thrown {
+    return match code {
+        1 => try mc_inv.get_title_string(mut vm, on),
+        2 => {
+            try mc_inv.set_title_string(mut vm, on, refs[0])
+            NULL
+        },
+        3 => {
+            let v = try mc_inv.get_max_stack_field(mut vm, on)
+            int_box(mut vm, v)
+        },
+        4 => {
+            try mc_inv.set_max_stack_field(mut vm, on, i32.wrap(prims[0]))
+            NULL
+        },
+        _ => fail vm.raise(ILLEGAL_STATE_EXCEPTION, "unexpected inv code {code}"),
+    }
+}
+
+fn test_minecraft_inventory() {
+    var vm = start()
+    let shop = t(mut vm, "Shop")
+    let inv = inventories.create_named(mut vm, NULL, 27, shop)!
+    let mc_container = mc_inv.craft_get_inventory(mut vm, inv)!
+    let mc_container2 = mc_inv.craft_get_inventory(mut vm, inv)!
+    assert(mc_container == mc_container2, "CraftInventoryCustom.getInventory() returns cached identity")
+    assert(vm.class_at(mc_container) == MINECRAFT_INVENTORY, "CraftInventory.getInventory() returns MinecraftInventory")
+    assert(vm.is_a(mc_container, MINECRAFT_CONTAINER), "MinecraftInventory implements net.minecraft.world.Container")
+    assert(mc_inv.container_size(mut vm, mc_container)! == 27, "container size 27")
+    assert(mc_inv.container_is_empty(mut vm, mc_container)!, "initially empty")
+    let title_str = mc_inv.get_title_string(mut vm, mc_container)!
+    assert(vm.text(title_str)! == "Shop", "title string")
+    let adv_title = mc_inv.get_adventure_title(mut vm, mc_container)!
+    let adv_str = section_text(mut vm, adv_title)!
+    assert(vm.text(adv_str)! == "Shop", "adventure$title")
+    let inv_type = mc_inv.get_type_field(vm, mc_container)!
+    assert(constant_name(vm, inv_type)! == "CHEST", "type CHEST")
+    assert(mc_inv.get_owner_field(vm, mc_container)! == NULL, "owner null")
+
+    // CraftInventoryPlayer.getInventory() returns net.minecraft.world.entity.player.Inventory (not MinecraftInventory).
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    let bob_id = vm.host.add_player("Bob", 0.0, 64.0, 0.0)
+    let bob = player_ref(mut vm, bob_id)
+    let bob_inv = inventories.player_inventory(mut vm, bob)
+    assert(vm.class_at(bob_inv) == CRAFT_INVENTORY_PLAYER, "player_inventory is CraftInventoryPlayer")
+    let nms_pinv = mc_inv.craft_get_inventory(mut vm, bob_inv)!
+    let nms_pinv2 = mc_inv.craft_get_inventory(mut vm, bob_inv)!
+    assert(nms_pinv == nms_pinv2, "CraftInventoryPlayer.getInventory() returns cached identity")
+    assert(vm.class_at(nms_pinv) == PLAYER_ITEMS, "CraftInventoryPlayer.getInventory() is net.minecraft.world.entity.player.Inventory")
+    assert(vm.class_at(nms_pinv) != MINECRAFT_INVENTORY, "CraftInventoryPlayer.getInventory() must not be MinecraftInventory")
+    assert(vm.is_a(nms_pinv, MINECRAFT_CONTAINER), "player Inventory implements net.minecraft.world.Container")
+    let bob_sp = minecraft_handles.get_handle(mut vm, bob)!
+    let sp_pinv = mc_menus.items_of(mut vm, bob_sp)!
+    assert(sp_pinv == nms_pinv, "ServerPlayer.getInventory() matches CraftInventoryPlayer.getInventory()")
+    // Player Inventory implements Container methods (getContainerSize, getItem, setItem, getContents).
+    assert(mc_inv.container_size(mut vm, nms_pinv)! == 43, "player Inventory container size 43")
+    let p_stick = new_server_item(mut vm, Stack { id: "minecraft:stick", count: 7 })
+    let nms_stick = minecraft_items.from_bukkit(mut vm, p_stick)!
+    mc_inv.container_set_item(mut vm, nms_pinv, 0, nms_stick)!
+    let got_p0 = mc_inv.container_get_item(mut vm, nms_pinv, 0)!
+    assert(minecraft_items.item_in(vm, got_p0)!.id == "minecraft:stick" and minecraft_items.item_in(vm, got_p0)!.count == 7, "player Inventory getItem/setItem")
+    let p_contents = mc_inv.get_items(mut vm, nms_pinv)!
+    assert(mc_inv.non_null_size(mut vm, p_contents)! == 43, "player Inventory getContents size 43")
+    assert(minecraft_items.item_in(vm, mc_inv.non_null_get(mut vm, p_contents, 0)!)!.id == "minecraft:stick", "player Inventory getContents sees slot 0")
+
+    // Mutate item through Container API and observe on CraftInventory.
+    let diamond = new_server_item(mut vm, Stack { id: "minecraft:diamond", count: 5 })
+    let nms_diamond = minecraft_items.from_bukkit(mut vm, diamond)!
+    mc_inv.container_set_item(mut vm, mc_container, 2, nms_diamond)!
+    assert(not mc_inv.container_is_empty(mut vm, mc_container)!, "non-empty after setItem")
+
+    // MinecraftInventory.items identity + live sync with CraftInventory.
+    let items_list = mc_inv.get_items(mut vm, mc_container)!
+    let items_list2 = mc_inv.get_items(mut vm, mc_container)!
+    assert(items_list == items_list2, "MinecraftInventory.items returns cached identity")
+    assert(vm.class_at(items_list) == NON_NULL_LIST, "items is NonNullList")
+    assert(vm.is_a(items_list, ABSTRACT_LIST) and vm.is_a(items_list, LIST), "NonNullList is AbstractList / List")
+    assert(mc_inv.non_null_size(mut vm, items_list)! == 27, "live NonNullList size")
+    let slot2_live = mc_inv.non_null_get(mut vm, items_list, 2)!
+    assert(minecraft_items.item_in(vm, slot2_live)!.id == "minecraft:diamond" and minecraft_items.item_in(vm, slot2_live)!.count == 5, "items.get sees container_set_item")
+
+    // Mutate via items.set(i, nmsStack) and observe on CraftInventory.getItem(i).
+    let emerald = new_server_item(mut vm, Stack { id: "minecraft:emerald", count: 4 })
+    let nms_emerald = minecraft_items.from_bukkit(mut vm, emerald)!
+    let prev_slot4 = mc_inv.non_null_set(mut vm, items_list, 4, nms_emerald)!
+    assert(minecraft_items.item_in(vm, prev_slot4)!.is_empty(), "items.set returns previous empty stack")
+    let bukkit_slot4 = inventories.get_item(mut vm, inv, 4)!
+    assert(bukkit_slot4 != NULL, "CraftInventory.getItem sees items.set")
+    let slot4_check = mc_inv.non_null_get(mut vm, items_list, 4)!
+    assert(minecraft_items.item_in(vm, slot4_check)!.id == "minecraft:emerald" and minecraft_items.item_in(vm, slot4_check)!.count == 4, "items.get sees emerald")
+
+    // Mutate via CraftInventory.setItem(i, bukkitStack) and observe via same items_list.get(i).
+    let gold = new_server_item(mut vm, Stack { id: "minecraft:gold_ingot", count: 7 })
+    inventories.set_item(mut vm, inv, 6, gold)!
+    let slot6_live = mc_inv.non_null_get(mut vm, items_list, 6)!
+    assert(minecraft_items.item_in(vm, slot6_live)!.id == "minecraft:gold_ingot" and minecraft_items.item_in(vm, slot6_live)!.count == 7, "items.get sees CraftInventory.setItem live")
+    let arr_items = lists.to_array(mut vm, items_list)!
+    assert(vm.array_length(arr_items)! == 27, "toArray on live NonNullList has 27 entries")
+    let arr_slot6 = vm.load_r(arr_items, 6)!
+    assert(minecraft_items.item_in(vm, arr_slot6)!.id == "minecraft:gold_ingot", "toArray sees live slot 6")
+
+    // Live NonNullList null/mutation guardrails + clear() keeps size and empties CraftInventory.
+    let err(npe_err) = mc_inv.non_null_set(mut vm, items_list, 0, NULL) else panic("expected NPE on NonNullList.set(null)")
+    assert(thrown_text(mut vm, npe_err).contains("NullPointerException"), "NonNullList.set(null) throws NPE")
+    let err(add_err) = mc_inv.non_null_add(mut vm, items_list, 0, nms_emerald) else panic("expected UOE on live NonNullList.add")
+    assert(thrown_text(mut vm, add_err).contains("UnsupportedOperationException"), "live NonNullList.add throws UOE")
+    let err(rem_err) = mc_inv.non_null_remove(mut vm, items_list, 0) else panic("expected UOE on live NonNullList.remove")
+    assert(thrown_text(mut vm, rem_err).contains("UnsupportedOperationException"), "live NonNullList.remove throws UOE")
+    mc_inv.non_null_clear(mut vm, items_list)!
+    assert(mc_inv.non_null_size(mut vm, items_list)! == 27, "live NonNullList.clear keeps size 27")
+    assert(mc_inv.container_is_empty(mut vm, mc_container)!, "live NonNullList.clear empties CraftInventory")
+    let slot6_after = mc_inv.non_null_get(mut vm, items_list, 6)!
+    assert(minecraft_items.item_in(vm, slot6_after)!.is_empty(), "slot 6 empty after clear")
+    // Re-populate slot 2 for subsequent removeItem test.
+    mc_inv.container_set_item(mut vm, mc_container, 2, nms_diamond)!
+
+    // Standalone NonNullList.withSize still works cleanly.
+    let empty_nms = minecraft_items.around(mut vm, Stack())
+    let standalone = mc_small.with_size(mut vm, 3, empty_nms)!
+    assert(mc_inv.non_null_size(mut vm, standalone)! == 3, "standalone NonNullList size")
+    _ = mc_inv.non_null_set(mut vm, standalone, 1, nms_emerald)!
+    let s1 = mc_inv.non_null_get(mut vm, standalone, 1)!
+    assert(minecraft_items.item_in(vm, s1)!.id == "minecraft:emerald", "standalone NonNullList set/get")
+
+    let taken = mc_inv.container_remove_item(mut vm, mc_container, 2, 2)!
+    assert(minecraft_items.item_in(vm, taken)!.count == 2, "removed 2")
+    let remaining = mc_inv.container_get_item(mut vm, mc_container, 2)!
+    assert(minecraft_items.item_in(vm, remaining)!.count == 3, "3 left in slot")
+
+    // Reflective getDeclaredField + setAccessible(true) + Field.get / set on MinecraftInventory.
+    vm.meta.add(MINECRAFT_INVENTORY, "c\t1\t7\tt\t-1\t\t\t\nf\t2\t-2\ttitle\tLjava/lang/String;\t\t\t2\nf\t2\t-4\tmaxStack\tI\t\t\t4")
+    vm.call_member = call_inv_member
+    vm.pausable_member = call_inv_member
+    let cls = vm.class_object(MINECRAFT_INVENTORY)
+    let title_name = t(mut vm, "title")
+    let f_title = reflection.get_declared_field(mut vm, cls, title_name)!
+    members.set_accessible(mut vm, f_title, true)!
+    let got_title = members.field_get(mut vm, f_title, mc_container)!
+    assert(vm.text(got_title)! == "Shop", "reflect get title")
+    let vault = t(mut vm, "Vault")
+    members.field_set(mut vm, f_title, mc_container, vault)!
+    let updated_title = mc_inv.get_title_string(mut vm, mc_container)!
+    assert(vm.text(updated_title)! == "Vault", "reflect set title")
+
+    let max_name = t(mut vm, "maxStack")
+    let f_max = reflection.get_declared_field(mut vm, cls, max_name)!
+    members.set_accessible(mut vm, f_max, true)!
+    members.field_set_int(mut vm, f_max, mc_container, 16)!
+    assert(inventories.get_max_stack(vm, inv)! == 16, "reflect set maxStack updates CraftInventory")
+
+    // CraftInventory.<init>(Container) preserves passed Container identity for both MinecraftInventory and SimpleContainer.
+    let copy_inv = vm.new_object(CRAFT_INVENTORY)
+    own_menus.new_inventory(mut vm, copy_inv, mc_container)!
+    assert(inventories.get_size(vm, copy_inv)! == 27 and inventories.get_max_stack(vm, copy_inv)! == 16, "CraftInventory(MinecraftInventory)")
+    assert(mc_inv.craft_get_inventory(mut vm, copy_inv)! == mc_container, "CraftInventory(MinecraftInventory).getInventory() keeps container identity")
+
+    let simple_c = vm.new_object(SIMPLE_CONTAINER)
+    own_menus.new_container(mut vm, simple_c, 9)
+    let simple_inv = vm.new_object(CRAFT_INVENTORY)
+    own_menus.new_inventory(mut vm, simple_inv, simple_c)!
+    assert(mc_inv.craft_get_inventory(mut vm, simple_inv)! == simple_c, "CraftInventory(SimpleContainer).getInventory() keeps container identity")
+
+    mc_inv.container_clear(mut vm, mc_container)!
+    assert(mc_inv.container_is_empty(mut vm, mc_container)!, "clearContent empties")
+}
+
+fn call_flying_member(vm: mut Vm, code: i32, on: Ref, _refs: List<Ref>, prims: List<i64>) -> Ref ! Thrown {
+    return match code {
+        1 => {
+            let v = try mc_fakes.client_is_floating(vm, on)
+            bool_box(mut vm, v)
+        },
+        2 => {
+            try mc_fakes.set_client_is_floating(mut vm, on, prims[0] != 0)
+            NULL
+        },
+        3 => {
+            let v = try mc_fakes.above_ground_tick_count(vm, on)
+            int_box(mut vm, v)
+        },
+        4 => {
+            try mc_fakes.set_above_ground_tick_count(mut vm, on, i32.wrap(prims[0]))
+            NULL
+        },
+        5 => {
+            let v = try mc_fakes.client_vehicle_is_floating(vm, on)
+            bool_box(mut vm, v)
+        },
+        6 => {
+            try mc_fakes.set_client_vehicle_is_floating(mut vm, on, prims[0] != 0)
+            NULL
+        },
+        7 => {
+            let v = try mc_fakes.above_ground_vehicle_tick_count(vm, on)
+            int_box(mut vm, v)
+        },
+        8 => {
+            try mc_fakes.set_above_ground_vehicle_tick_count(mut vm, on, i32.wrap(prims[0]))
+            NULL
+        },
+        _ => fail vm.raise(ILLEGAL_STATE_EXCEPTION, "unexpected flying code {code}"),
+    }
+}
+
+fn test_flying_counters() {
+    var vm = start()
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    let ann_id = vm.host.add_player("Ann", 0.0, 64.0, 0.0)
+    let ann = player_ref(mut vm, ann_id)
+    let sp = minecraft_handles.get_handle(mut vm, ann)!
+    let conn = minecraft_handles.connection(mut vm, sp)!
+
+    assert(not mc_fakes.client_is_floating(vm, conn)!, "default clientIsFloating")
+    assert(mc_fakes.above_ground_tick_count(vm, conn)! == 0, "default aboveGroundTickCount")
+    assert(not mc_fakes.client_vehicle_is_floating(vm, conn)!, "default clientVehicleIsFloating")
+    assert(mc_fakes.above_ground_vehicle_tick_count(vm, conn)! == 0, "default aboveGroundVehicleTickCount")
+
+    // Reflective getDeclaredFields() + setAccessible(true) + get/set (B069).
+    vm.meta.add(
+        SERVER_GAME_PACKET_LISTENER_IMPL,
+        "c\t1\t7\tt\t-1\t\t\t\nf\t2\t-2\tclientIsFloating\tZ\t\t\t2\nf\t2\t-4\taboveGroundTickCount\tI\t\t\t4\nf\t2\t-6\tclientVehicleIsFloating\tZ\t\t\t6\nf\t2\t-8\taboveGroundVehicleTickCount\tI\t\t\t8",
+    )
+    vm.call_member = call_flying_member
+    vm.pausable_member = call_flying_member
+
+    let cls = vm.class_object(SERVER_GAME_PACKET_LISTENER_IMPL)
+    let all = reflection.get_declared_fields(mut vm, cls)!
+    assert(vm.array_length(all)! == 4, "4 flying counter fields declared")
+
+    let n_float = t(mut vm, "clientIsFloating")
+    let n_ticks = t(mut vm, "aboveGroundTickCount")
+    let n_vfloat = t(mut vm, "clientVehicleIsFloating")
+    let n_vticks = t(mut vm, "aboveGroundVehicleTickCount")
+
+    let f_float = reflection.get_declared_field(mut vm, cls, n_float)!
+    let f_ticks = reflection.get_declared_field(mut vm, cls, n_ticks)!
+    let f_vfloat = reflection.get_declared_field(mut vm, cls, n_vfloat)!
+    let f_vticks = reflection.get_declared_field(mut vm, cls, n_vticks)!
+
+    for f in [f_float, f_ticks, f_vfloat, f_vticks] {
+        members.set_accessible(mut vm, f, true)!
+    }
+    members.field_set_boolean(mut vm, f_float, conn, true)!
+    members.field_set_int(mut vm, f_ticks, conn, 42)!
+    members.field_set_boolean(mut vm, f_vfloat, conn, true)!
+    members.field_set_int(mut vm, f_vticks, conn, 17)!
+
+    assert(members.field_get_boolean(mut vm, f_float, conn)!, "clientIsFloating read back")
+    assert(members.field_get_int(mut vm, f_ticks, conn)! == 42, "aboveGroundTickCount read back")
+    assert(members.field_get_boolean(mut vm, f_vfloat, conn)!, "clientVehicleIsFloating read back")
+    assert(members.field_get_int(mut vm, f_vticks, conn)! == 17, "aboveGroundVehicleTickCount read back")
+    assert(mc_fakes.above_ground_tick_count(vm, conn)! == 42 and mc_fakes.above_ground_vehicle_tick_count(vm, conn)! == 17, "backing slots updated")
+}
+
+fn call_uuid_member(vm: mut Vm, code: i32, _on: Ref, _refs: List<Ref>, _prims: List<i64>) -> Ref ! Thrown {
+    return match code {
+        1 => mc_args.argument_instance(mut vm, MINECRAFT_UUID_ARGUMENT),
+        _ => fail vm.raise(ILLEGAL_STATE_EXCEPTION, "unexpected uuid code {code}"),
+    }
+}
+
+fn test_brigadier_uuid_instance() {
+    var vm = start()
+    let inst1 = mc_args.argument_instance(mut vm, MINECRAFT_UUID_ARGUMENT)
+    let inst2 = mc_args.argument_instance(mut vm, MINECRAFT_UUID_ARGUMENT)
+    assert(inst1 != NULL and inst1 == inst2, "UuidArgument.INSTANCE is stable singleton")
+    assert(vm.is_a(inst1, SERIALIZABLE_ARGUMENT), "UuidArgument implements SerializableArgument")
+    assert(vm.is_a(inst1, SERIALIZABLE_ARGUMENT_CONTEXT_FREE), "UuidArgument implements ContextFree")
+
+    // toBrigadier() wraps UuidArgument.INSTANCE in ContextFreeBrigadierWrapper delegating to UUID_ARGUMENT.
+    let brig = mc_args.to_brigadier(mut vm, inst1)!
+    assert(vm.class_at(brig) == CONTEXT_FREE_BRIGADIER_WRAPPER, "UuidArgument.INSTANCE.toBrigadier() is ContextFreeBrigadierWrapper")
+    assert(mc_args.unwrap_or_throw(mut vm, brig)! == inst1, "unwrapOrThrow recovers UuidArgument.INSTANCE")
+    assert(vm.class_at(mc_args.wrapper_delegate(mut vm, brig)!) == UUID_ARGUMENT, "UuidArgument wrapper delegates to UUID_ARGUMENT")
+
+    // Direct Paper ArgumentTypes.uuid() still works identically.
+    let paper_uuid = argument_values.uuid(mut vm)
+    assert(vm.class_at(paper_uuid) == UUID_ARGUMENT, "ArgumentTypes.uuid() is UUID_ARGUMENT")
+
+    // Reflective Field lookup of UuidArgument.INSTANCE (B014).
+    vm.meta.add(MINECRAFT_UUID_ARGUMENT, "c\t1\t7\tt\t-1\t\t\t\nf\t25\t-2\tINSTANCE\tLnet/minecraft/commands/arguments/UuidArgument;")
+    vm.call_member = call_uuid_member
+    vm.pausable_member = call_uuid_member
+    let cls = vm.class_object(MINECRAFT_UUID_ARGUMENT)
+    let inst_name = t(mut vm, "INSTANCE")
+    let f_inst = reflection.get_declared_field(mut vm, cls, inst_name)!
+    let got = members.field_get(mut vm, f_inst, NULL)!
+    assert(got == inst1, "reflective UuidArgument.INSTANCE.get(null)")
+
+    // Other MC 26.4.1 singleton arguments dispatch through toBrigadier() cleanly.
+    for arg_cls in [MINECRAFT_ANGLE_ARGUMENT, MINECRAFT_IDENTIFIER_ARGUMENT, MINECRAFT_BLOCK_POS_ARGUMENT, MINECRAFT_DIMENSION_ARGUMENT, MINECRAFT_GAME_MODE_ARGUMENT, MINECRAFT_COMPOUND_TAG_ARGUMENT] {
+        let single = mc_args.argument_instance(mut vm, arg_cls)
+        assert(single != NULL and vm.class_at(single) == arg_cls, "singleton {arg_cls}")
+        let wrapped = mc_args.to_brigadier(mut vm, single)!
+        assert(wrapped != NULL, "toBrigadier {arg_cls}")
+    }
+}
+
+fn test_world_version_and_pack_format() {
+    var vm = start()
+    // SharedConstants static fields & methods.
+    mc_server.try_detect_void()
+    let v = mc_server.version(mut vm)
+    assert(vm.is_a(v, WORLD_VERSION), "ServerVersion implements WorldVersion")
+    assert(mc_server.shared_pack_constant("0") == 104, "RESOURCE_PACK_FORMAT_MAJOR")
+    assert(mc_server.shared_pack_constant("1") == 0, "RESOURCE_PACK_FORMAT_MINOR")
+    assert(mc_server.shared_pack_constant("2") == 129, "DATA_PACK_FORMAT_MAJOR")
+    assert(mc_server.shared_pack_constant("3") == 0, "DATA_PACK_FORMAT_MINOR")
+    assert(mc_server.world_version_number(vm) == vm.host.data_version(), "WORLD_VERSION")
+    assert(mc_server.protocol(vm) == vm.host.protocol(), "RELEASE_NETWORK_PROTOCOL_VERSION")
+    let series = mc_server.series_name(mut vm)
+    assert(vm.text(series)! == "main", "SERIES")
+
+    // WorldVersion interface methods.
+    let vid = mc_server.version_id(mut vm, v)!
+    let vname = mc_server.version_name(mut vm, v)!
+    assert(vm.text(vid)! == vm.host.game_version(), "WorldVersion.id()")
+    assert(vm.text(vname)! == vm.host.game_version(), "WorldVersion.name()")
+    assert(mc_server.version_protocol(vm, v)! == vm.host.protocol(), "WorldVersion.protocolVersion()")
+    assert(mc_server.version_stable(vm, v)!, "WorldVersion.stable()")
+    let built = mc_server.build_time(mut vm, v)
+    assert(vm.get_l(built, 0)! > 0, "WorldVersion.buildTime()")
+
+    // PackType + PackFormat.
+    let client_pack = known(mut vm, PACK_TYPE, "CLIENT_RESOURCES")
+    let data_pack = known(mut vm, PACK_TYPE, "SERVER_DATA")
+    let cdir = mc_server.pack_type_dir(mut vm, client_pack)!
+    let ddir = mc_server.pack_type_dir(mut vm, data_pack)!
+    assert(vm.text(cdir)! == "assets", "CLIENT_RESOURCES dir")
+    assert(vm.text(ddir)! == "data", "SERVER_DATA dir")
+
+    let res_fmt = mc_server.pack_version(mut vm, v, client_pack)!
+    let data_fmt = mc_server.pack_version(mut vm, v, data_pack)!
+    assert(vm.class_at(data_fmt) == PACK_FORMAT, "packVersion returns PackFormat")
+    assert(mc_server.pack_number(vm, "0", res_fmt)! == 104 and mc_server.pack_number(vm, "1", res_fmt)! == 0, "resource pack 104.0")
+    assert(mc_server.pack_number(vm, "0", data_fmt)! == 129 and mc_server.pack_number(vm, "1", data_fmt)! == 0, "data pack 129.0")
+    let rf_str = mc_server.pack_format_text(mut vm, res_fmt)!
+    assert(vm.text(rf_str)! == "104.0", "PackFormat.toString() resource pack minor 0")
+    let df_str = mc_server.pack_format_text(mut vm, data_fmt)!
+    assert(vm.text(df_str)! == "129.0", "PackFormat.toString() data pack minor 0")
+    let f_minor = mc_server.pack_format_of(mut vm, 129, 2)
+    let fm_str = mc_server.pack_format_text(mut vm, f_minor)!
+    assert(vm.text(fm_str)! == "129.2", "PackFormat.toString() minor 2")
+    let f_wild = mc_server.pack_format_of(mut vm, 129, i32.MAX)
+    let fw_str = mc_server.pack_format_text(mut vm, f_wild)!
+    assert(vm.text(fw_str)! == "129.*", "PackFormat.toString() wildcard minor")
+    assert(mc_server.pack_format_compare(vm, data_fmt, f_minor)! < 0, "PackFormat.compareTo")
+    assert(mc_server.last_pre_minor(vm, client_pack)! == 64 and mc_server.last_pre_minor(vm, data_pack)! == 81, "lastPreMinorVersion")
+
+    // DetectedVersion.createBuiltIn -> WorldVersion$Simple.
+    let v_id = t(mut vm, "26.4.1")
+    let v_nm = t(mut vm, "26.4.1")
+    let custom_v = mc_server.create_built_in_two(mut vm, v_id, v_nm)
+    assert(vm.class_at(custom_v) == WORLD_VERSION_SIMPLE, "createBuiltIn returns WorldVersion$Simple")
+    let custom_dp = mc_server.pack_version(mut vm, custom_v, data_pack)!
+    assert(mc_server.pack_number(vm, "0", custom_dp)! == 129, "WorldVersion$Simple data pack")
+
+    // version.json compatibility (B028).
+    let raw = version_file(vm)
+    let text = String.from_utf8(raw.copy()) ?? ""
+    let ok(doc) = json.parse(text) else panic("invalid version.json: {text}")
+    let pv = doc.get("pack_version") else panic("missing pack_version")
+    assert((pv.get("data_major") ?? json.Json.Null).as_i64() == some(129), "version.json data_major")
+    assert((pv.get("data_minor") ?? json.Json.Null).as_i64() == some(0), "version.json data_minor")
+    assert((pv.get("data") ?? json.Json.Null).as_i64() == some(129), "version.json data")
+    assert((pv.get("resource_major") ?? json.Json.Null).as_i64() == some(104), "version.json resource_major")
+    assert((pv.get("resource") ?? json.Json.Null).as_i64() == some(104), "version.json resource")
+    assert(text.contains("\"build_time\":") and text.contains("\"java_component\":"), "version.json metadata")
+}

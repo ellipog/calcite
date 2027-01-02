@@ -47,8 +47,10 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `has_feature` | Whether the host offers a feature, such as `FEATURE_ASYNC_IO`. | |
 | `has_capability` | Whether the plugin was granted a capability, such as `CAP_FILES`. | |
 | `plugin_limits` | How much memory the plugin may have and how much of the stack a call may use, both in bytes. The stack is 0 for a native plugin. | |
+| `late_mark` | Has the server mark a number in the plugin's memory once a call has used up its time, so the plugin can end the call itself. For WebAssembly plugins made for Paper with `hold_tick`. | `unsupported` for any other plugin. |
 | `last_error` | Why the last failed call in this handler failed, in words, or an empty string. | |
 | `log` | Writes a line to the server log under the plugin's ID, at a `LOG_LEVEL_*`. | `budget_exceeded` past 128 lines or 64 KiB in one handler. |
+| `console_send` | Writes a message to the console as it is, colors included, without the plugin's ID. The log file has its text. To answer a command, use `command_reply`. | As `log`, and `bad_argument` if it isn't a text component. |
 | `plugin_id` | The plugin's ID from `plugin.toml`. | |
 | `invocation_input` | The bytes the host passed to this call. The attributes read it for you. | |
 | `invocation_output` | Sets this call's result, such as a provider operation's answer. The attributes set it for you. | |
@@ -62,12 +64,15 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `server_tick` | Ticks since the world was created, vanilla's game time. | `unsupported` on worldgen workers. |
 | `server_now_millis` | Milliseconds since the Unix epoch, read once at the start of the tick and recorded, so every caller in the tick sees the same time. Not in worldgen. | |
+| `server_time_zone` | The name of the time zone the server's machine is in, as the tz database has it, such as `Europe/Oslo`. `UTC` where the machine doesn't say. | |
 | `server_players` | A `PlayerInfo` for each online player as of the start of the tick, in a fixed order. Not in worldgen. | `wrong_phase` where the host has no player directory, such as during the load. |
 | `server_broadcast` | Queues a system message for online players, optionally restricted by permission. The console gets a copy by default. Available in the region, global and server scopes. | `bad_argument` if the bytes aren't a text component, the message is over 1 MiB, or the permission isn't a valid node. `budget_exceeded` when the call runs out of effect bytes. `denied` during `plugin_broadcast`, including in services called by its handlers. |
 | `server_protocol` | The protocol version the server speaks. | |
 | `server_game_version` | The Minecraft version, such as `26.4.1`. | |
 | `server_build` | Read the server’s release channel, versions and optional stamps. | |
 | `server_plugins` | The enabled plugins in load order, one `id version` per line. The version omits build metadata. Outside worldgen. Needs `messaging`. | `budget_exceeded` over 1 MiB. |
+| `server_data_version` | The number the game gives the format of its saved data, which goes up with each version: 5141 for 26.4.1. | |
+| `server_data_packs` | The data packs the server has found and which of them are on, as NBT. With `refresh` it looks for them again first, which only the server scope can do. | `wrong_scope` for `refresh` in another scope, `wrong_phase` while the server isn't ready for it. |
 | `plugin_description` | Read the declared API version, display name and dependencies with `messaging`. | An invalid ID gives `bad_argument`. A missing or disabled plugin gives `not_found`. |
 | `random_u64` | 64 bits from the plugin's own stream in this region, the global instance or this chunk stage. Not in the net scope. | |
 | `random_bytes` | `len` bytes from the same stream. Not in the net scope. | `bad_argument` above 65,536 bytes. |
@@ -107,13 +112,17 @@ The description can include up to 128 dependencies and 512 version comparisons. 
 
 ## IDs and text
 
-Registries are named by `REGISTRY_*` constants. A handle from `id_resolve` stays valid for the server run; resolve names at load and keep the handles.
+Registries are named by `REGISTRY_*` constants, or by their own names, such as `minecraft:enchantment`, for the calls that reach every registry the server has. A handle from `id_resolve` stays valid for the server run; resolve names at load and keep the handles.
 
 | Call | Returns | Fails with |
 | --- | --- | --- |
 | `id_resolve` | A handle for a namespaced ID, such as `minecraft:stone`, in a registry. | `not_found` |
 | `id_name` | The namespaced ID of a handle. | `bad_handle` |
 | `id_in_tag` | Whether an entry is in a tag, as data packs define it now. A [`"feature"` callback](worldgen.md#feature-types) checks only blocks against the placement site’s registry snapshot. A missing tag returns `0` there. | `bad_handle` for an invalid entry and `wrong_phase` while loading. `unsupported` for non-block entries in a feature callback. Outside that callback, `unsupported` for `loot_table` and `dimension`, `bad_argument` for an invalid tag ID and `not_found` for an unknown tag. |
+| `entity_type_flags` | Whether entities of a type can be summoned, stand fire, spawn far from players and can be in a peaceful world. | `not_found` |
+| `registry_names` | The IDs in any registry, or those of its tags. | `not_found` |
+| `registry_read` | What a data pack's file says of an entry, such as an enchantment, as NBT. It has data packs' own entries and Minecraft's. | `not_found`. `unsupported` for what the game defines in code, such as items. |
+| `tag_entries` | The IDs in a tag of any registry, as data packs define it now. | `not_found` |
 | `block_state_resolve` | The runtime ID of a block state written as commands write one, such as `minecraft:oak_stairs[facing=east]`. Properties left out take their defaults. | `not_found` for a block there isn't. `bad_argument` for text that doesn't read. `wrong_phase` at load for a custom block whose states aren't given yet. |
 | `block_state_name` | A block state written out with every property, such as `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument` past the last state. |
 | `text_parse` | A text component, as NBT, from markup such as `<green>Hi <bold>{name}`. `kit.Text.parse` wraps it. | `unsupported` on worldgen workers. |
@@ -177,14 +186,16 @@ A call sees its own changes at once: players and entities where it moved them, b
 | `chunk_entities_loaded` | Whether the chunk is fully loaded and its entities are ready. A paused chunk can be ready. An empty chunk can be ready too. This check never loads the chunk or starts a read. It works in any world, also in the region and global scopes. It stays false for a chunk whose saved entities can't be read. A chunk's entities can also go and be read again while it stays loaded, so check and search in the same call. | `bad_argument` for a chunk coordinate outside -134217728 to 134217727. `stale_handle` for a world that isn't loaded. |
 | `entity_world` | The world an entity is in. Also in the region scope. | `stale_handle` |
 | `entity_by_uuid` | A loaded entity, or an online player's, by its UUID. Only in the server scope. | `not_found` |
-| `player_has_played` | Whether a player has been on the server before. Only in the server scope. | |
+| `player_has_played` | Whether a player has been on the server before. Also in the net scope. | |
+| `players_known` | Everybody with saved data on the server, with when they were last saved. It reads the names of the files, so not every tick. Only in the server scope. | |
 | `chunk_load` | Loads a chunk before it returns, making it if nothing has. The server waits for it, off the plugin's budgets. 0 where it can't wait, as in the middle of an entity's tick, or once this tick has waited 15 seconds for plugins' [files](data-and-config.md) and chunks. The chunk may be there in a later tick. Needs `world_write`. Only in the server scope. | `stale_handle` for a world that isn't loaded. `bad_argument` past the world's edge. `unsupported` in a native plugin, for a chunk that isn't loaded. |
+| `chunks_load` | Loads up to 4096 chunks as `chunk_load` loads one, and makes the new ones side by side. Returns how many of them are loaded then. | As `chunk_load`, but always `unsupported` in a native plugin. `budget_exceeded` for more. |
 | `world_uuid` | A world's own UUID, the same after a restart. Bukkit's `uid.dat` in the world's folder gives it where there is one. Also in the region and global scopes. | `wrong_phase` during the load. `stale_handle` |
-| `player_op_level` | An operator's level by UUID, online or not, and 0 for anyone else. Also in the region and global scopes. | `wrong_phase` during the load. |
+| `player_op_level` | An operator's level by UUID, online or not, and 0 for anyone else. Also in the region, global and net scopes. | `wrong_phase` during the load. |
 | `player_sound`, `world_sound` | Play a sound named as `/playsound` names it, under a `SOUND_CATEGORY_*` slider. Also in the region scope. | `bad_argument` for a name that isn't an ID or an unknown slider. |
 | `player_sound_with`, `world_sound_with` | Append `SoundOptions` to the corresponding sound call. Available in `RegionCtx`, `ServerCtx` and `LiveCtx`. | `bad_argument` for invalid flags, range or unused fields. |
-| `permission_check_default` | `permission_check`, with the caller's default for a node no plugin registered. Also in the region and global scopes. | `bad_handle` for a handle that isn't a player's. `stale_handle` for a player the server doesn't know. `bad_argument` for a default above 6. `denied` inside a permissions provider's own check. |
-| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` and `level-name`. Also in the region and global scopes. | `wrong_phase` during the load. |
+| `permission_check_default` | `permission_check`, with the caller's default for a node no plugin registered. Also in the region, global and net scopes. | `bad_handle` for a handle that isn't a player's. `stale_handle` for a player the server doesn't know. `bad_argument` for a default above 6. `denied` inside a permissions provider's own check. |
+| `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` and `level-name`. Also in the region, global and net scopes. | `wrong_phase` during the load. |
 | `network_servers` | The servers of the [network](../guide/network.md) this one is in, itself among them, as an NBT list. The SDK's `servers(ctx)` reads it. Empty for a server that isn't in one. Also in the region and global scopes. | `wrong_phase` during the load. |
 
 ## Positional sounds

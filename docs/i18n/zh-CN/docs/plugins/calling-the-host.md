@@ -47,8 +47,10 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `has_feature` | 宿主是否提供某项功能，如 `FEATURE_ASYNC_IO`。 | |
 | `has_capability` | 插件是否获授予某项能力，如 `CAP_FILES`。 | |
 | `plugin_limits` | 插件可以拥有多少内存，以及一次调用可以使用多少栈，均以字节计。原生插件的栈为 0。 | |
+| `late_mark` | 让服务器在一次调用用完时间后标记插件内存中的一个数，使插件可以自行结束该次调用。适用于为 Paper 制作且拥有 `hold_tick` 的 WebAssembly 插件。 | 其他插件得到 `unsupported`。 |
 | `last_error` | 本处理函数中上一次失败调用的原因（文字），或空字符串。 | |
 | `log` | 以某个 `LOG_LEVEL_*` 级别，在插件 ID 下向服务器日志写入一行。 | 单个处理函数中超过 128 行或 64 KiB 时返回 `budget_exceeded`。 |
+| `console_send` | 把一条消息原样写到控制台，包括颜色，前面没有插件 ID。日志文件只有其文本。回答命令请用 `command_reply`。 | 与 `log` 相同；不是文本组件时返回 `bad_argument`。 |
 | `plugin_id` | `plugin.toml` 中的插件 ID。 | |
 | `invocation_input` | 宿主传给本次调用的字节。属性会替你读取。 | |
 | `invocation_output` | 设置本次调用的结果，如提供者操作的答复。属性会替你设置。 | |
@@ -62,12 +64,15 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | --- | --- | --- |
 | `server_tick` | 自世界创建以来的游戏刻数，即原版的游戏时间。 | 在世界生成工作线程上返回 `unsupported`。 |
 | `server_now_millis` | 自 Unix 纪元以来的毫秒数，在游戏刻开始时读取一次并录制，因此同一游戏刻内的所有调用方看到相同的时间。世界生成中不可用。 | |
+| `server_time_zone` | 服务器所在机器的时区在 tz 数据库中的名称，例如 `Europe/Oslo`。机器未提供时为 `UTC`。 | |
 | `server_players` | 游戏刻开始时每名在线玩家的 `PlayerInfo`，顺序固定。世界生成中不可用。 | 在宿主没有玩家目录的地方（如加载期间）返回 `wrong_phase`。 |
 | `server_broadcast` | 将系统消息加入发送队列，接收者可以是所有在线玩家，也可以仅限拥有指定权限的玩家。默认会向控制台发送副本。可在 region、global 和 server 作用域中使用。 | 字节不是文本组件、消息超过 1 MiB，或权限不是有效节点时返回 `bad_argument`。调用用尽效果字节时返回 `budget_exceeded`。处理 `plugin_broadcast` 时返回 `denied`，包括处理函数调用的服务。 |
 | `server_protocol` | 服务器使用的协议版本。 | |
 | `server_game_version` | Minecraft 版本，如 `26.4.1`。 | |
 | `server_build` | 读取服务器的发布渠道、版本和可选的构建信息。 | |
 | `server_plugins` | 按加载顺序列出已启用的插件，每行一组 `id version`，不含构建元数据。生成世界时不可用。需要 `messaging`。 | 超过 1 MiB 时返回 `budget_exceeded`。 |
+| `server_data_version` | 游戏为其存档数据格式指定的编号，每个版本都会增大：26.4.1 为 5141。 | |
+| `server_data_packs` | 服务器找到的数据包以及其中哪些已启用，以 NBT 表示。使用 `refresh` 时会先重新查找，只有服务器作用域可以这样做。 | 在其他作用域使用 `refresh` 时返回 `wrong_scope`，服务器尚未就绪时返回 `wrong_phase`。 |
 | `plugin_description` | 使用 `messaging` 读取声明的 API 版本、显示名称和依赖项。 | ID 无效时返回 `bad_argument`，插件不存在或未启用时返回 `not_found`。 |
 | `random_u64` | 来自插件在本区域、全局实例或本区块阶段中自己的随机数流的 64 位数据。net 作用域中不可用。 | |
 | `random_bytes` | 从同一随机数流中取出 `len` 个字节。net 作用域中不可用。 | 超过 65,536 字节时返回 `bad_argument`。 |
@@ -107,13 +112,17 @@ pub fn accepts_shop(ctx: GlobalCtx, id: String) -> bool ! AbiError {
 
 ## ID 与文本 {#ids-and-text}
 
-注册表由 `REGISTRY_*` 常量指定。`id_resolve` 返回的句柄在服务器运行期间一直有效。请在加载时解析名称并保留句柄。
+注册表由 `REGISTRY_*` 常量指定；能访问服务器所有注册表的调用则使用注册表自己的名称，如 `minecraft:enchantment`。`id_resolve` 返回的句柄在服务器运行期间一直有效。请在加载时解析名称并保留句柄。
 
 | 调用 | 返回 | 失败情况 |
 | --- | --- | --- |
 | `id_resolve` | 注册表中某个命名空间 ID（如 `minecraft:stone`）的句柄。 | `not_found` |
 | `id_name` | 句柄对应的命名空间 ID。 | `bad_handle` |
 | `id_in_tag` | 某个条目是否属于某个标签（以数据包当前的定义为准）。在 [`"feature"` 回调](worldgen.md#feature-types)中，仅使用放置位置的注册表快照查询方块。标签不存在时返回 `0`。 | 条目无效时返回 `bad_handle`，加载期间返回 `wrong_phase`。回调中查询非方块条目会返回 `unsupported`。在回调之外，`loot_table` 和 `dimension` 返回 `unsupported`，标签 ID 无效时返回 `bad_argument`，标签不存在时返回 `not_found`。 |
+| `entity_type_flags` | 某个类型的实体能否用 `/summon` 生成、是否免疫火焰、能否在远离玩家处生成，以及能否存在于和平难度的世界中。 | `not_found` |
+| `registry_names` | 任意注册表中的 ID，或其标签的 ID。 | `not_found` |
+| `registry_read` | 数据包文件对某个条目（如附魔）的定义，以 NBT 表示。既有数据包自己的条目，也有 Minecraft 的条目。 | `not_found`。对游戏在代码中定义的内容（如物品）为 `unsupported`。 |
+| `tag_entries` | 任意注册表的某个标签中的 ID（以数据包当前的定义为准）。 | `not_found` |
 | `block_state_resolve` | 以命令写法表示的方块状态（如 `minecraft:oak_stairs[facing=east]`）的运行时 ID。省略的属性取默认值。 | 方块不存在时返回 `not_found`。文本无法读取时返回 `bad_argument`。加载期间，状态尚未给出的自定义方块返回 `wrong_phase`。 |
 | `block_state_name` | 写出所有属性的方块状态（如 `minecraft:chest[facing=north,type=single,waterlogged=false]`）。 | 超出最后一个状态时返回 `bad_argument`。 |
 | `text_parse` | 由标记（如 `<green>Hi <bold>{name}`）生成的文本组件，格式为 NBT。`kit.Text.parse` 对其进行了封装。 | 在世界生成工作线程上返回 `unsupported`。 |
@@ -177,14 +186,16 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `chunk_entities_loaded` | 区块是否已完全加载且实体已就绪。暂停的区块或空区块也可以就绪。此查询不会加载区块，也不会发起读取。可用于任意世界，在区域和全局作用域中也可用。如果区块保存的实体无法读取，则始终为 false。区块保持加载时，其实体也可能离开并重新读取，因此请在同一次调用中检查并搜索。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
 | `entity_world` | 实体所在的世界。在区域作用域中也可用。 | `stale_handle` |
 | `entity_by_uuid` | 按 UUID 查找已加载的实体或在线玩家的实体。仅限服务器作用域。 | `not_found` |
-| `player_has_played` | 玩家以前是否来过此服务器。仅限服务器作用域。 | |
+| `player_has_played` | 玩家以前是否来过此服务器。在 net 作用域中也可用。 | |
+| `players_known` | 在服务器上有存档数据的所有人，以及最后一次保存的时间。它会读取文件名，因此不要每个 tick 都调用。仅限服务器作用域。 | |
 | `chunk_load` | 在返回之前加载一个区块，没有就生成。服务器会等待它，且不计入插件的预算。无法等待时返回 0，例如在实体刻的中途，或本 tick 已为插件的[文件](data-and-config.md)和区块等待了 15 秒。该区块可能在之后的 tick 中加载好。需要 `world_write`。仅限服务器作用域。 | 世界未加载时返回 `stale_handle`。超出世界边缘时返回 `bad_argument`。 在原生插件中，区块未加载时返回 `unsupported`。 |
+| `chunks_load` | 像 `chunk_load` 加载一个区块那样加载最多 4096 个区块，并同时生成其中的新区块。返回此时已加载的数量。 | 与 `chunk_load` 相同，但在原生插件中始终返回 `unsupported`。超过上限时返回 `budget_exceeded`。 |
 | `world_uuid` | 世界自己的 UUID，重启后不变。世界文件夹中有 Bukkit 的 `uid.dat` 时取自该文件。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。`stale_handle` |
-| `player_op_level` | 按 UUID 查询管理员等级，无论是否在线，其他人为 0。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
+| `player_op_level` | 按 UUID 查询管理员等级，无论是否在线，其他人为 0。在区域、全局和 net 作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
 | `player_sound`、`world_sound` | 播放声音，名称写法与 `/playsound` 相同，使用某个 `SOUND_CATEGORY_*` 滑块。在区域作用域中也可用。 | 名称不是 ID 或滑块未知时返回 `bad_argument`。 |
 | `player_sound_with`、`world_sound_with` | 在对应的声音调用末尾加上 `SoundOptions`。可在 `RegionCtx`、`ServerCtx` 和 `LiveCtx` 中使用。 | 标志、范围或未使用字段的值无效时返回 `bad_argument`。 |
-| `permission_check_default` | 与 `permission_check` 相同，但对没有插件注册的节点使用调用者的默认值。在区域和全局作用域中也可用。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。默认值大于 6 时返回 `bad_argument`。在权限提供者自己的检查中调用时返回 `denied`。 |
-| `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players` 和 `level-name`。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
+| `permission_check_default` | 与 `permission_check` 相同，但对没有插件注册的节点使用调用者的默认值。在区域、全局和 net 作用域中也可用。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。默认值大于 6 时返回 `bad_argument`。在权限提供者自己的检查中调用时返回 `denied`。 |
+| `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players` 和 `level-name`。在区域、全局和 net 作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
 | `network_servers` | 此服务器所在[群组服](../guide/network.md)的各台服务器（包括其自身），以 NBT 列表给出。SDK 的 `servers(ctx)` 可读取它。不属于群组服的服务器返回空列表。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
 
 ## 指定位置的声音 {#positional-sounds}

@@ -100,7 +100,7 @@ Resultat: `str`. Versionsnamnet.
 
 ## random_u64
 
-Nästa värde från pluginens egen slumpström i den här regionen, den globala instansen eller det här chunksteget, deterministiskt seedad (D44).
+Nästa värde från pluginens egen slumpström i den här regionen, den globala instansen eller det här chunksteget, deterministiskt seedad (D44). För en plugin med `follows = "paper"` kommer det i stället från en hemlighet från systemet, som ingen kan räkna ut.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ Om servern kontrollerar spelarnas konton hos Mojang, `online-mode`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.20 | region, global, server, live | ingen | `core` | versionstålig |
+| 292 | 1.20 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_online_mode(uint64_t ctx);
@@ -164,7 +164,7 @@ Hur många spelare servern tar emot, `max-players`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.20 | region, global, server, live | ingen | `core` | versionstålig |
+| 293 | 1.20 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_max_players(uint64_t ctx);
@@ -178,7 +178,7 @@ Namnet på världens mapp, `level-name`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.20 | region, global, server, live | ingen | `core` | versionstålig |
+| 294 | 1.20 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -291,3 +291,152 @@ int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Resultat: `bytes`. En namnlös NBT-sammansättning. Strängarna `channel` och `game_version`, int-värdet `protocol`, long-värdena `api_major` och `api_minor` och de valfria strängarna `tag`, `commit`, `commit_time` och `base_time`. `channel` är `release`, `nightly`, `maintenance`, `custom` eller `dev`, och senare versioner kan lägga till fler. `tag` är en utgåvetagg som `v1.1.0`, `commit` en fullständig commit-hash och tiderna är i UTC, till exempel `2026-12-25T03:27:28Z`.
+
+## scoreboard_read
+
+Världens resultattavla som den är nu, utan det som det här anropet har bett om att ändra: NBT-samlingen som spelet sparar den som, med `Objectives`, `PlayerScores`, `DisplaySlots` och `Teams`, var och en utelämnad när den är tom.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.193 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. Resultattavlan.
+
+## scoreboard_change
+
+Ändrar världens resultattavla när anropet är över, i den givna ordningen, som `/scoreboard` och `/team` gör men utan ett ord till någon. En ändring som inte kan göras, som poäng i ett mål som inte finns, utelämnas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.193 | global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `changes` | `bytes` | En NBT-lista med samlingar som var och en har en `op`, i de former som guiden om spelare ger. |
+
+Returnerar 0 vid framgång.
+
+## access_read
+
+En av listorna som säger vem som får gå med och vad de får göra, utan det som det här anropet har bett om att ändra.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.193 | region, global, net, server, live | `moderation` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | Listan. |
+
+Resultat: `bytes`. En NBT-lista med samlingar. En operatör har `uuid`, `name`, `level` och `bypass`, en spelare på vitlistan `uuid` och `name`, en bannlysning `uuid` och `name` eller annars `ip`, `created` och `source`, och `expires` och `reason` där den har dem. Tider är i millisekunder sedan 1970.
+
+## access_change
+
+Ändrar en av de listorna när anropet är över och sparar den. Ingen får veta det, och ingen som är här kopplas från: det gör `player_kick`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.193 | global, server, live | `moderation` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | Listan. |
+| `entry` | `bytes` | En NBT-samling som `access_read` ger en. `uuid`, eller `ip`, säger vem det gäller, och resten kan utelämnas. |
+| `add` | `bool` | Om den ska läggas till, över en som finns där, eller tas bort. |
+
+Returnerar 0 vid framgång.
+
+## server_settings
+
+Inställningarna som servern kör med nu, efter namnen i `server.properties`. Ett kommando eller hanterings-API:t kan ha ändrat en sedan servern startade. Alla inställningar som vanilla känner till finns med, utom lösenord, nycklar och liknande.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.193 | region, global, net, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-samling: en byte för varje som är av eller på, en int för ett tal och en sträng för resten. `server-port` är 0 tills servern lyssnar.
+
+## server_set_setting
+
+Ändrar en inställning och det den gör när anropet är över, och skriver den till `server.properties`, som hanterings-API:t gör. `not_found` för en som inte kan ändras medan servern körs, och `bad_argument` för ett värde den inte kan ha.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 655 | 1.193 | global, server, live | `console` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Namnet i `server.properties`, till exempel `max-players` eller `white-list`. |
+| `value` | `bytes` | Värdet, som `server_settings` ger det. |
+
+Returnerar 0 vid framgång.
+
+## server_data_version
+
+Numret som spelet ger formatet på sina sparade data, som ökar med varje version: 5141 för 26.4.1.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 657 | 1.193 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
+```
+
+Resultat: `i32`. Numret.
+
+## server_data_packs
+
+Datapaketen servern har hittat och vilka av dem som är på, så som `/datapack list` har dem. En NBT-compound med två listor. `packs` har en compound för varje paket i ID:nas ordning: `id`, `title` och `description` som textkomponenter, `shown`, texten som det kommandot visar av det, `source` (`built_in`, `feature`, `world` eller `plugin`), `compatibility` (`compatible`, `too_old`, `too_new` eller `unknown`) och `features`, funktionsflaggorna det behöver. `enabled` har ID:na för dem som är på, i den ordning de laddas. Kör `datapack` med `command_run_console` för att slå på eller av ett.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 741 | 1.193 | region, global, net, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `refresh` | `bool` | Om den ska leta efter paket igen först, som `/datapack list` gör. Det går bara i server-scopet, annars blir det `wrong_scope`. Ett paket som är borta är av efteråt, och inget annat ändras förrän nästa omladdning. |
+
+Resultat: `bytes`. Paketen, en NBT-compound.
+
+## server_time_zone
+
+Namnet på tidszonen som serverns maskin är i, så som tz-databasen har det, till exempel `Europe/Oslo`. Det är för en plugin som visar ett klockslag eller väntar på ett. Hur långt före UTC zonen ligger ändras under året, så slå upp det för tidpunkten det gäller. Namnet är `UTC` när maskinen inte säger något. Det läses när servern startar och spelas in i indataloggen, så att `--replay` ger samma namn.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 764 | 1.193 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `str`. Namnet, till exempel `Europe/Oslo`.

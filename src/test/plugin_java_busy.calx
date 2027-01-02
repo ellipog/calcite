@@ -1,0 +1,639 @@
+/// Java threads that only compute, on the one thread a converted plugin has (CAL-2839). They step aside once their time
+/// in a tick is up and go on in the next, so that they don't hold it up. `busy 0` gives them no time at all: then each
+/// takes 256 steps in a turn, which are methods that can stop and passes of their loops. `-- 3` is the third tick.
+module test.plugin_java_busy
+
+import std.fs.{remove_dir_all, temp_dir}
+import test.support.java_probes.{build_converter, read_plugins, run_plugins, with_threads}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// A loop of so many passes in a method that could sleep, and so can stop, but never does.
+const COUNT: str = #"
+method count (I)I public static
+iconst_0
+istore_1
+iconst_0
+istore_2
+label again
+iload_1
+iload_0
+if_icmpge over
+iload_1
+ifge on
+sleep 1
+label on
+iload_2
+iconst_1
+iadd
+istore_2
+iinc 1 1
+goto again
+label over
+iload_2
+ireturn
+end
+"#
+
+const PLUGINS: str = #"
+plugin threads_that_compute
+ticks 9
+busy 0
+wasm
+main
+COUNT
+field lock Ljava/lang/Object; static
+method holder ()V public static
+getstatic probe/Main.lock Ljava/lang/Object;
+dup
+astore_0
+monitorenter
+tell holds it
+sipush 20000
+invokestatic probe/Main.count (I)I
+show I
+tell lets go
+aload_0
+monitorexit
+return
+end
+endmain
+# The server's own thread never steps aside.
+probe on_the_servers_thread
+sipush 3000
+invokestatic probe/Main.count (I)I
+show I
+want 3000
+# Somebody who waits on the server's thread for what a thread has gets it at once, and not in a later tick.
+probe the_server_wants_its_lock
+new java/lang/Object
+dup
+invokespecial java/lang/Object.<init> ()V
+putstatic probe/Main.lock Ljava/lang/Object;
+begin holder
+sleep 1
+tell the server wants it
+getstatic probe/Main.lock Ljava/lang/Object;
+dup
+astore_0
+monitorenter
+tell the server has it
+aload_0
+monitorexit
+want holds it
+want the server wants it
+want 20000
+want lets go
+want the server has it
+
+plugin a_thread_in_three_ticks
+ticks 9
+busy 0
+wasm
+main
+COUNT
+method alone ()V public static
+tell begins
+sipush 750
+invokestatic probe/Main.count (I)I
+show I
+return
+end
+endmain
+probe begins
+begin alone
+want -- 1
+want begins
+want -- 3
+want 750
+
+plugin three_threads_side_by_side
+ticks 9
+busy 0
+wasm
+main
+COUNT
+method first ()V public static
+sipush 375
+invokestatic probe/Main.count (I)I
+pop
+tell first
+return
+end
+method second ()V public static
+sipush 1250
+invokestatic probe/Main.count (I)I
+pop
+tell second
+return
+end
+method third ()V public static
+sipush 375
+invokestatic probe/Main.count (I)I
+pop
+tell third
+return
+end
+endmain
+probe each_goes_on_every_tick
+begin first
+begin second
+begin third
+want -- 2
+want first
+want third
+want -- 5
+want second
+
+plugin what_a_busy_thread_holds
+ticks 9
+busy 0
+wasm
+main
+method kinds ()V public static
+ldc2_w long 5000000000
+lstore_0
+ldc2_w double 0.5
+dstore_2
+ldc text "kept
+astore 4
+iconst_0
+istore 5
+label more
+iload 5
+sipush 375
+if_icmpge done
+iload 5
+ifge goes
+sleep 1
+label goes
+lload_0
+lconst_1
+ladd
+lstore_0
+dload_2
+dconst_1
+dadd
+dstore_2
+iinc 5 1
+goto more
+label done
+lload_0
+show J
+dload_2
+show D
+aload 4
+say
+return
+end
+endmain
+probe begins
+begin kinds
+want -- 2
+want 5000000375
+want 375.5
+want kept
+
+plugin one_value_while_it_computes
+ticks 9
+busy 0
+main
+COUNT
+field cache Ljava/util/concurrent/ConcurrentHashMap; static
+method load (Ljava/lang/Object;)Ljava/lang/Object; public static
+tell loads
+sipush 375
+invokestatic probe/Main.count (I)I
+invokestatic java/lang/Integer.valueOf (I)Ljava/lang/Integer;
+areturn
+end
+method gets ()V public static
+getstatic probe/Main.cache Ljava/util/concurrent/ConcurrentHashMap;
+ldc text "key
+lambda java/util/function/Function.apply () (Ljava/lang/Object;)Ljava/lang/Object; static probe/Main.load (Ljava/lang/Object;)Ljava/lang/Object; (Ljava/lang/Object;)Ljava/lang/Object;
+invokevirtual java/util/concurrent/ConcurrentHashMap.computeIfAbsent (Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;
+show Ljava/lang/Object;
+return
+end
+endmain
+probe begins
+new java/util/concurrent/ConcurrentHashMap
+dup
+invokespecial java/util/concurrent/ConcurrentHashMap.<init> ()V
+putstatic probe/Main.cache Ljava/util/concurrent/ConcurrentHashMap;
+begin gets
+begin gets
+want -- 1
+want loads
+want -- 2
+want 375
+want 375
+
+# Nothing waits in here with a monitor, so the plugin keeps no note of them, and a loop in one goes on to its end.
+plugin a_loop_with_a_monitor
+ticks 9
+busy 0
+main
+field lock Ljava/lang/Object; static
+method inside ()V public static
+sleep 10
+getstatic probe/Main.lock Ljava/lang/Object;
+dup
+astore_0
+monitorenter
+tell in
+iconst_0
+istore_1
+label more
+iload_1
+sipush 750
+if_icmpge done
+iinc 1 1
+goto more
+label done
+tell out
+aload_0
+monitorexit
+return
+end
+endmain
+probe begins
+new java/lang/Object
+dup
+invokespecial java/lang/Object.<init> ()V
+putstatic probe/Main.lock Ljava/lang/Object;
+begin inside
+begin inside
+want -- 1
+want in
+want out
+want in
+want out
+
+# As the server stops, what a thread is at is done to the end. `onDisable` comes first, and
+# one it waits for goes on at once.
+plugin a_thread_as_the_server_stops
+ticks 3
+busy 0
+stops
+wasm
+main
+COUNT
+method alone ()V public static
+sipush 5000
+invokestatic probe/Main.count (I)I
+show I
+return
+end
+method awaited ()V public static
+sipush 4000
+invokestatic probe/Main.count (I)I
+show I
+return
+end
+field thread Ljava/lang/Thread; static
+method onDisable ()V public
+tell goes off
+getstatic probe/Main.thread Ljava/lang/Thread;
+invokevirtual java/lang/Thread.join ()V
+tell is off
+return
+end
+endmain
+probe begins
+begin alone
+new java/lang/Thread
+dup
+lambda java/lang/Runnable.run () ()V static probe/Main.awaited ()V ()V
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+dup
+putstatic probe/Main.thread Ljava/lang/Thread;
+invokevirtual java/lang/Thread.start ()V
+want -- stop
+want Disabling Probe v1.0
+want goes off
+want 5000
+want 4000
+want is off
+
+# One that never ends is left there. A wait for it with a time limit is over after that, and what's to run last still does.
+plugin an_endless_thread_as_the_server_stops
+ticks 3
+busy 0
+stops
+wasm
+main
+field thread Ljava/lang/Thread; static
+method endless ()V public static
+iconst_0
+istore_0
+label again
+iload_0
+ifge on
+sleep 1
+label on
+iload_0
+iconst_1
+ixor
+istore_0
+goto again
+end
+method last ()V public static
+tell runs last
+return
+end
+method onDisable ()V public
+tell goes off
+getstatic probe/Main.thread Ljava/lang/Thread;
+ldc2_w long 100
+invokevirtual java/lang/Thread.join (J)V
+getstatic probe/Main.thread Ljava/lang/Thread;
+invokevirtual java/lang/Thread.isAlive ()Z
+show Z
+return
+end
+endmain
+probe begins
+invokestatic java/lang/Runtime.getRuntime ()Ljava/lang/Runtime;
+new java/lang/Thread
+dup
+lambda java/lang/Runnable.run () ()V static probe/Main.last ()V ()V
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+invokevirtual java/lang/Runtime.addShutdownHook (Ljava/lang/Thread;)V
+new java/lang/Thread
+dup
+lambda java/lang/Runnable.run () ()V static probe/Main.endless ()V ()V
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+dup
+putstatic probe/Main.thread Ljava/lang/Thread;
+invokevirtual java/lang/Thread.start ()V
+want -- stop
+want Disabling Probe v1.0
+want goes off
+want true
+want runs last
+
+# One that never ends doesn't keep another from beginning, which the server's thread waits for without a time limit.
+plugin a_new_thread_beside_an_endless_one
+ticks 1
+busy 0
+wasm
+main
+method endless ()V public static
+iconst_0
+istore_0
+label again
+iload_0
+ifge on
+sleep 1
+label on
+iload_0
+iconst_1
+ixor
+istore_0
+goto again
+end
+COUNT
+method awaited ()V public static
+sipush 4000
+invokestatic probe/Main.count (I)I
+show I
+return
+end
+endmain
+probe begins
+begin endless
+new java/lang/Thread
+dup
+lambda java/lang/Runnable.run () ()V static probe/Main.awaited ()V ()V
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+dup
+invokevirtual java/lang/Thread.start ()V
+invokevirtual java/lang/Thread.join ()V
+tell is done
+want 4000
+want is done
+
+# Nothing these call ever waits. A loop in a loop steps aside all the same, and so does one that calls something with
+# a loop: 750 passes are three ticks.
+plugin a_loop_in_a_loop
+ticks 9
+busy 0
+wasm
+main
+method grid ()V public static
+iconst_0
+istore_0
+iconst_0
+istore_1
+label row
+iload_1
+bipush 25
+if_icmpge done
+iconst_0
+istore_2
+label cell
+iload_2
+bipush 28
+if_icmpge next
+iinc 0 1
+iinc 2 1
+goto cell
+label next
+iinc 1 1
+goto row
+label done
+iload_0
+show I
+return
+end
+endmain
+probe begins
+begin grid
+want -- 3
+want 700
+
+plugin a_loop_that_calls_one
+ticks 9
+busy 0
+wasm
+main
+method line (I)I public static
+iconst_0
+istore_1
+label again
+iload_1
+iload_0
+if_icmpge over
+iinc 1 1
+goto again
+label over
+iload_1
+ireturn
+end
+method lines ()V public static
+iconst_0
+istore_0
+iconst_0
+istore_1
+label more
+iload_1
+sipush 750
+if_icmpge done
+iload_0
+iconst_2
+invokestatic probe/Main.line (I)I
+iadd
+istore_0
+iinc 1 1
+goto more
+label done
+iload_0
+show I
+return
+end
+endmain
+probe begins
+begin lines
+want -- 3
+want 1500
+
+# With a monitor such a loop goes on to its end too, in a block as in a method that's synchronized. Javassist has one.
+plugin a_loop_in_a_loop_with_a_monitor
+ticks 9
+busy 0
+wasm
+main
+field lock Ljava/lang/Object; static
+method grid ()V public static
+getstatic probe/Main.lock Ljava/lang/Object;
+dup
+astore_3
+monitorenter
+iconst_0
+istore_0
+iconst_0
+istore_1
+label row
+iload_1
+bipush 25
+if_icmpge done
+iconst_0
+istore_2
+label cell
+iload_2
+bipush 28
+if_icmpge next
+iinc 0 1
+iinc 2 1
+goto cell
+label next
+iinc 1 1
+goto row
+label done
+iload_0
+show I
+aload_3
+monitorexit
+return
+end
+method whole ()V public static synchronized
+iconst_0
+istore_0
+iconst_0
+istore_1
+label row
+iload_1
+bipush 25
+if_icmpge done
+iconst_0
+istore_2
+label cell
+iload_2
+bipush 28
+if_icmpge next
+iinc 0 1
+iinc 2 1
+goto cell
+label next
+iinc 1 1
+goto row
+label done
+iload_0
+show I
+return
+end
+endmain
+probe begins
+new java/lang/Object
+dup
+invokespecial java/lang/Object.<init> ()V
+putstatic probe/Main.lock Ljava/lang/Object;
+begin grid
+begin whole
+want -- 1
+want 700
+want 700
+
+# A thread stuck in such a loop. The ticks go on, and so do the others.
+plugin a_thread_stuck_in_a_loop
+ticks 4
+busy 0
+wasm
+main
+method stuck ()V public static
+label outer
+iconst_0
+istore_0
+label inner
+iload_0
+bipush 100
+if_icmpge outer
+iinc 0 1
+goto inner
+end
+method other ()V public static
+sleep 100
+tell is here
+return
+end
+endmain
+probe begins
+begin stuck
+begin other
+tell the tick goes on
+want the tick goes on
+want -- 2
+want is here
+
+# With time enough nothing changes: a thread that computes is done in the tick it began in.
+plugin a_thread_with_time
+ticks 9
+main
+COUNT
+method alone ()V public static
+sipush 750
+invokestatic probe/Main.count (I)I
+show I
+return
+end
+endmain
+probe begins
+begin alone
+want -- 1
+want 750
+"#
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let converter = build_converter(calx, dir)
+    let plugins = read_plugins(with_threads(String(PLUGINS).replace("COUNT\n", "{COUNT}\n")))
+    let report = run_plugins(calx, converter, dir, plugins, has_wasm_ld())
+    assert(report.waiting.is_empty(), report.waiting.join("\n"))
+    assert(report.wrong.is_empty(), "{report.wrong.len()} wrong:\n{report.wrong.join("\n")}")
+    remove_dir_all(dir)!
+    println("ok")
+}

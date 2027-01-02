@@ -1,0 +1,601 @@
+module jrt.zstd_frames
+
+import std.zstd
+import std.zstd.{Compressor, Decompressor, Dictionary}
+
+// Zstandard as its C library offers it to `zstd-jni`: contexts with settings, and streams that take a piece and give a
+// piece. `std.zstd` packs and unpacks. What's here is how much goes in and comes out at each call, where a frame ends,
+// and the numbers of the errors, all by the format's description (RFC 8878) and the library's manual.
+
+pub const GENERIC: i64 = 1
+pub const PREFIX_UNKNOWN: i64 = 10
+pub const VERSION_UNSUPPORTED: i64 = 12
+pub const FRAME_UNSUPPORTED: i64 = 14
+pub const WINDOW_TOO_LARGE: i64 = 16
+pub const CORRUPTED: i64 = 20
+pub const CHECKSUM_WRONG: i64 = 22
+pub const DICTIONARY_CORRUPTED: i64 = 30
+pub const DICTIONARY_WRONG: i64 = 32
+pub const DICTIONARY_FAILED: i64 = 34
+pub const PARAMETER_UNSUPPORTED: i64 = 40
+pub const OUT_OF_BOUND: i64 = 42
+pub const TABLE_LOG: i64 = 44
+pub const SYMBOL_TOO_LARGE: i64 = 46
+pub const SYMBOL_TOO_SMALL: i64 = 48
+pub const STAGE_WRONG: i64 = 60
+pub const INIT_MISSING: i64 = 62
+pub const MEMORY: i64 = 64
+pub const WORKSPACE: i64 = 66
+pub const DST_TOO_SMALL: i64 = 70
+pub const SRC_WRONG: i64 = 72
+pub const DST_NULL: i64 = 74
+const MOST_CODE: i64 = 120
+
+const MAGIC: u32 = 0xFD2FB528
+const SKIPPABLE: u32 = 0x184D2A50
+const DICTIONARY_MAGIC: u32 = 0xEC30A437
+const BLOCK: usize = 131072
+/// The largest window a stream unpacks unless it's told to take more, as a power of two.
+const WINDOW_LOG: i32 = 27
+pub const LOWEST_LEVEL: i32 = -131072
+pub const HIGHEST_LEVEL: i32 = 22
+/// The lowest that `std.zstd` tells apart. All below it pack a little faster still in the C library.
+const LOWEST_HERE: i32 = -7
+
+/// Whether what a function of the library gave is an error: the last numbers there are.
+pub fn is_error(n: i64) -> bool {
+    return n < 0 and n >= -MOST_CODE
+}
+
+/// What an error is called, by what a function gave.
+pub fn error_name(n: i64) -> str {
+    if not is_error(n) { return "No error detected" }
+    return match -n {
+        1 => "Error (generic)",
+        10 => "Unknown frame descriptor",
+        12 => "Version not supported",
+        14 => "Unsupported frame parameter",
+        16 => "Frame requires too much memory for decoding",
+        20 => "Data corruption detected",
+        22 => "Restored data doesn't match checksum",
+        24 => "Header of Literals' block doesn't respect format specification",
+        30 => "Dictionary is corrupted",
+        32 => "Dictionary mismatch",
+        34 => "Cannot create Dictionary from provided samples",
+        40 => "Unsupported parameter",
+        41 => "Unsupported combination of parameters",
+        42 => "Parameter is out of bound",
+        44 => "tableLog requires too much memory : unsupported",
+        46 => "Unsupported max Symbol Value : too large",
+        48 => "Specified maxSymbolValue is too small",
+        50 => "pledged buffer stability condition is not respected",
+        60 => "Operation not authorized at current processing stage",
+        62 => "Context should be init first",
+        64 => "Allocation error : not enough memory",
+        66 => "workSpace buffer is not large enough",
+        70 => "Destination buffer is too small",
+        72 => "Src size is incorrect",
+        74 => "Operation on NULL destination buffer",
+        80 => "Operation made no progress over multiple calls, due to output buffer being full",
+        82 => "Operation made no progress over multiple calls, due to input being empty",
+        _ => "Unspecified error code",
+    }
+}
+
+/// The number of what `std.zstd` says is wrong.
+pub fn code_of(e: zstd.Error) -> i64 {
+    return match e {
+        Format => PREFIX_UNKNOWN,
+        Unsupported => FRAME_UNSUPPORTED,
+        Window => WINDOW_TOO_LARGE,
+        Corrupt => CORRUPTED,
+        Checksum => CHECKSUM_WRONG,
+        Dictionary => DICTIONARY_WRONG,
+        Truncated => SRC_WRONG,
+        TooLong => DST_TOO_SMALL,
+        BadDictionary => DICTIONARY_CORRUPTED,
+        Training => DICTIONARY_FAILED,
+    }
+}
+
+/// The most that `n` bytes pack to.
+pub fn bound(n: i64) -> i64 {
+    return n + (n >> 8) + (if n < 131072 { (131072 - n) >> 11 } else { 0 })
+}
+
+/// What a stream's buffers had best hold: of input and output, packing and unpacking.
+pub const PACK_IN: i64 = 131072
+pub const PACK_OUT: i64 = 131591
+pub const UNPACK_IN: i64 = 131075
+pub const UNPACK_OUT: i64 = 131072
+
+fn u32_at(bytes: List<u8>, at: usize) -> u32 {
+    var n = 0u32
+    for i in 0usize..4 { n = n | u32(bytes[at + i]) << u32.wrap(i * 8) }
+    return n
+}
+
+/// A frame's header, as it's written.
+pub struct Header {
+    /// How many bytes it has, with the magic number if there's one.
+    pub size: usize
+    pub window: u64
+    /// How much is in the frame, if it says.
+    pub content: u64?
+    pub dictionary: u32
+    pub has_checksum: bool
+}
+
+/// The header at `at`, or `none` where there's less than one or no frame. `bare` is one without a magic number.
+pub fn header_at(bytes: List<u8>, at: usize, bare: bool) -> Header? {
+    let start = if bare { at } else { at + 4 }
+    if bytes.len() <= start or (not bare and u32_at(bytes, at) != MAGIC) { return none }
+    let kind = bytes[start]
+    let is_single = kind & 0x20 != 0
+    let names = [0usize, 1, 2, 4][usize(kind & 3)]
+    let sizes = if kind < 64 { if is_single { 1usize } else { 0 } } else { 1usize << usize(kind / 64) }
+    var next = start + 1
+    let size = (if is_single { 0usize } else { 1 }) + names + sizes
+    if bytes.len() < next + size { return none }
+    var window = 0u64
+    if not is_single {
+        let w = bytes[next]
+        let base = 1u64 << (10 + u64(w / 8))
+        window = base + base / 8 * u64(w & 7)
+        next += 1
+    }
+    var dictionary = 0u32
+    for i in 0..names { dictionary = dictionary | u32(bytes[next + i]) << u32.wrap(i * 8) }
+    next += names
+    var content: u64? = none
+    if sizes > 0 {
+        var n = 0u64
+        for i in 0..sizes { n = n | u64(bytes[next + i]) << u64(i * 8) }
+        if sizes == 2 { n += 256 }
+        content = some(n)
+        next += sizes
+        if is_single { window = n }
+    }
+    return some(Header { size: next - at, window: window, content: content, dictionary: dictionary, has_checksum: kind & 4 != 0 })
+}
+
+/// The ID of the dictionary that bytes are, or 0 for any other.
+pub fn dictionary_id(bytes: List<u8>) -> u32 {
+    return if bytes.len() >= 8 and u32_at(bytes, 0) == DICTIONARY_MAGIC { u32_at(bytes, 4) } else { 0 }
+}
+
+/// A frame with another header: whether it says how much is in it, which dictionary it needs and that it's one.
+fn with_header(frame: own List<u8>, sized: bool, named: bool, bare: bool) -> List<u8> {
+    if sized and named and not bare { return frame }
+    let h = header_at(frame, 0, false) else return frame
+    var out: List<u8> = []
+    if not bare { out.extend(frame[..4]) }
+    let of_name: u8 = if not named or h.dictionary == 0 { 0 } else if h.dictionary < 256 { 1 } else if h.dictionary < 65536 { 2 } else { 3 }
+    if sized {
+        // The window stays as it was, and so does the size.
+        let kind = frame[4]
+        let had = [0usize, 1, 2, 4][usize(kind & 3)]
+        let to = [0usize, 1, 2, 4][usize(of_name)]
+        let before = if kind & 0x20 != 0 { 5usize } else { 6 }
+        out.push((kind & 0xFC) | of_name)
+        out.extend(frame[5..before])
+        for i in 0..to { out.push(u8.wrap(h.dictionary >> u32.wrap(i * 8))) }
+        out.extend(frame[before + had..])
+        return out
+    }
+    // Without a size it needs a window, the smallest that takes it all.
+    var log = 0u8
+    while (1024u64 << u64(log)) < h.window { log += 1 }
+    out.push((if h.has_checksum { 4u8 } else { 0 }) | of_name)
+    out.push(log * 8)
+    for i in 0..[0usize, 1, 2, 4][usize(of_name)] { out.push(u8.wrap(h.dictionary >> u32.wrap(i * 8))) }
+    out.extend(frame[h.size..])
+    return out
+}
+
+/// A context or a stream that packs, with its settings.
+pub struct Packing {
+    pub level: i32 = 3
+    pub checksum: bool = false
+    pub sized: bool = true
+    pub named: bool = true
+    pub bare: bool = false
+    pub dictionary: Shared<Dictionary>? = none
+    /// How much the next frame will have in it, or -1 where nobody said.
+    pub pledged: i64 = -1
+    // The frame that's being made: by a compressor, or its input so far where it has a dictionary, as a compressor takes
+    // none.
+    maker: Compressor? = none
+    kept: List<u8> = []
+    has_begun: bool = false
+    // Whether a frame with a dictionary was flushed halfway. Its blocks are as they came from then on.
+    is_plain: bool = false
+    // What's made and not given yet.
+    out: List<u8> = []
+    given: usize = 0
+    pub taken_in: i64 = 0
+    pub made: i64 = 0
+}
+
+/// What a stream is to do with what it has: go on, give all there is, or end the frame.
+pub enum Until { More, Flush, End }
+
+/// How far a call to a stream came: what it used, what it gave and what it says of the rest, or the number of an error
+/// below zero.
+pub struct Step {
+    pub used: usize = 0
+    pub gave: usize = 0
+    pub left: i64 = 0
+}
+
+fn level_here(level: i32) -> i32 {
+    return if level == 0 { 3 } else { level.max(LOWEST_HERE).min(HIGHEST_LEVEL) }
+}
+
+impl Packing {
+    /// Packs all of `bytes` into a frame.
+    pub fn whole(self, bytes: List<u8>) -> List<u8> {
+        var out: List<u8> = []
+        if let d = self.dictionary {
+            d.value.compress_into(bytes, 0, bytes.len(), level_here(self.level), self.checksum, mut out)
+        } else {
+            zstd.compress_into(bytes, 0, bytes.len(), level_here(self.level), self.checksum, mut out)
+        }
+        return with_header(out, self.sized, self.named, self.bare)
+    }
+
+    /// Lets go of the frame that's being made, and keeps the settings.
+    pub fn begin_anew(mut self) {
+        self.maker = none
+        self.kept = []
+        self.has_begun = false
+        self.is_plain = false
+        self.out = []
+        self.given = 0
+        self.pledged = -1
+        self.taken_in = 0
+        self.made = 0
+    }
+
+    pub fn is_begun(self) -> bool {
+        return self.has_begun or self.given < self.out.len()
+    }
+
+    fn make(mut self, now: own List<u8>) {
+        // The first bytes of a frame are its magic number, which goes where it's to have none.
+        let from = if self.bare and self.made == 0 and now.len() >= 4 { 4usize } else { 0 }
+        self.made += i64.wrap(now.len() - from)
+        if self.given > 0 {
+            self.out = self.out[self.given..].copy()
+            self.given = 0
+        }
+        self.out.extend(now[from..])
+    }
+
+    // Whether the input is kept until the frame's end: with a dictionary, which a compressor doesn't take, and where it's
+    // known how much there'll be, which stands at the front.
+    fn keeps(self) -> bool {
+        return self.dictionary != none or (self.pledged >= 0 and self.maker == none)
+    }
+
+    fn add(mut self, bytes: List<u8>, from: usize, to: usize) {
+        self.has_begun = true
+        self.taken_in += i64.wrap(to - from)
+        if self.keeps() {
+            self.kept.extend(bytes[from..to])
+            if self.is_plain { self.give_plain(false) }
+            return
+        }
+        if self.maker == none { self.maker = some(Compressor.new(level_here(self.level), self.checksum)) }
+        var now: List<u8> = []
+        if let c = mut self.maker { c.add_into(bytes, from, to, mut now) }
+        self.make(now)
+    }
+
+    // The input of a frame with a dictionary as it is, which such a frame may have too.
+    fn give_plain(mut self, ends: bool) {
+        var now: List<u8> = []
+        if not self.is_plain {
+            self.is_plain = true
+            // A frame with the magic number, no settings, and a window of 8 MiB.
+            now.extend([0x28, 0xB5, 0x2F, 0xFD, 0, 13 * 8])
+        }
+        var at = 0usize
+        loop {
+            let n = (self.kept.len() - at).min(BLOCK)
+            let is_last = ends and at + n == self.kept.len()
+            if n == 0 and not is_last { break }
+            let head = u32.wrap(n) << 3 | (if is_last { 1u32 } else { 0 })
+            for i in 0..3 { now.push(u8.wrap(head >> u32.wrap(i * 8))) }
+            now.extend(self.kept[at..at + n])
+            at += n
+            if is_last { break }
+        }
+        self.kept.clear()
+        self.make(now)
+    }
+
+    fn flush(mut self) {
+        if self.dictionary != none {
+            if self.has_begun and not self.kept.is_empty() { self.give_plain(false) }
+            return
+        }
+        if self.pledged >= 0 {
+            // It goes out now, so how much there is can't stand in front.
+            self.pledged = -1
+            let all = self.kept.copy()
+            self.kept.clear()
+            self.taken_in -= i64.wrap(all.len())
+            if not all.is_empty() { self.add(all, 0, all.len()) }
+        }
+        var now: List<u8> = []
+        if let c = mut self.maker { c.flush_into(mut now) }
+        self.make(now)
+    }
+
+    fn end(mut self) {
+        if self.keeps() {
+            if self.is_plain {
+                self.give_plain(true)
+            } else {
+                let all = self.whole(self.kept)
+                self.kept.clear()
+                self.made += i64.wrap(all.len())
+                self.out.extend(all)
+            }
+        } else {
+            let c = self.maker.take() ?? Compressor.new(level_here(self.level), self.checksum)
+            var now: List<u8> = []
+            c.finish_into(mut now)
+            self.make(now)
+        }
+        self.has_begun = false
+        self.is_plain = false
+        self.pledged = -1
+        self.made = 0
+        self.taken_in = 0
+    }
+
+    /// Takes bytes[from..to] as far as there's room for what it makes, puts at most `room` bytes onto `out`, and says how
+    /// many are left to give.
+    pub fn step(mut self, bytes: List<u8>, from: usize, to: usize, room: usize, until: Until, out: mut List<u8>) -> Step {
+        var s = Step()
+        if until == Until.End and self.pledged < 0 and to > from and not self.is_begun() {
+            // All of it comes at once.
+            self.pledged = i64.wrap(to - from)
+        }
+        loop {
+            let n = (self.out.len() - self.given).min(room - s.gave)
+            out.extend(self.out[self.given..self.given + n])
+            self.given += n
+            s.gave += n
+            if self.given < self.out.len() { break }
+            self.out.clear()
+            self.given = 0
+            if from + s.used < to {
+                let next = (from + s.used + BLOCK).min(to)
+                self.add(bytes, from + s.used, next)
+                s.used = next - from
+                continue
+            }
+            match until {
+                More => break,
+                Flush => {
+                    self.flush()
+                    if self.out.is_empty() { break }
+                    // It's all in what's made now, and is only to be given.
+                    let rest = self.step(bytes, to, to, room - s.gave, Until.More, mut out)
+                    s.gave += rest.gave
+                    break
+                },
+                End => {
+                    let has_any = self.has_begun
+                    if not has_any and s.gave > 0 and s.used == 0 { break }
+                    if self.pledged >= 0 and self.pledged != self.taken_in {
+                        s.left = -SRC_WRONG
+                        return s
+                    }
+                    self.end()
+                    let rest = self.step(bytes, to, to, room - s.gave, Until.More, mut out)
+                    s.gave += rest.gave
+                    break
+                },
+            }
+        }
+        s.left = i64.wrap(self.out.len() - self.given)
+        return s
+    }
+}
+
+// Where one is in a frame that comes in pieces, so that what's after it isn't taken.
+struct Walk {
+    // The bytes of a header that's not all there yet.
+    head: List<u8> = []
+    // What's still to come of the part it's in.
+    left: usize = 0
+    has_header: bool = false
+    is_last: bool = false
+    has_checksum: bool = false
+    skips: bool = false
+    window: u64 = 0
+}
+
+/// A context or a stream that unpacks, with its settings.
+pub struct Unpacking {
+    pub bare: bool = false
+    pub dictionaries: List<Shared<Dictionary>> = []
+    pub several: bool = false
+    pub window_log: i32 = WINDOW_LOG
+    walk: Walk = Walk()
+    reader: Decompressor? = none
+    // A frame that needs a dictionary, as far as it's there: a decompressor takes none.
+    kept: List<u8> = []
+    needs_dictionary: bool = false
+    is_whole: bool = false
+    out: List<u8> = []
+    given: usize = 0
+}
+
+impl Unpacking {
+    fn dictionary_for(self, id: u32) -> Shared<Dictionary>? {
+        for d in self.dictionaries {
+            if id == 0 or d.value.id() == 0 or d.value.id() == id { return some(d.copy()) }
+        }
+        return if self.dictionaries.is_empty() { none } else { some(self.dictionaries[0].copy()) }
+    }
+
+    /// Unpacks all the frames in `bytes`, which may come to `limit` bytes.
+    pub fn whole(self, bytes: List<u8>, limit: u64, out: mut List<u8>) -> i64 {
+        if bytes.is_empty() { return 0 }
+        var given = bytes.copy()
+        if self.bare {
+            given = [0x28, 0xB5, 0x2F, 0xFD]
+            given.extend(bytes)
+        }
+        let id = if let h = header_at(given, 0, false) { h.dictionary } else { 0 }
+        let before = out.len()
+        if let d = self.dictionary_for(id) {
+            if let err(e) = d.value.decompress_into(given, 0, given.len(), limit, mut out) { return -code_of(e) }
+        } else if let err(e) = zstd.decompress_into(given, 0, given.len(), limit, mut out) {
+            return -code_of(e)
+        }
+        return i64.wrap(out.len() - before)
+    }
+
+    /// Lets go of the frame it's in, and keeps the settings.
+    pub fn begin_anew(mut self) {
+        self.walk = Walk()
+        self.reader = none
+        self.kept = []
+        self.needs_dictionary = false
+        self.is_whole = false
+        self.out = []
+        self.given = 0
+    }
+
+    // Goes over bytes[from..to] to the end of the frame, or of what's there. Where that is, or an error's number.
+    fn follow(mut self, bytes: List<u8>, from: usize, to: usize) -> (usize, i64) {
+        var at = from
+        while at < to and not self.is_whole {
+            if self.walk.left > 0 {
+                let n = self.walk.left.min(to - at)
+                self.walk.left -= n
+                at += n
+                if self.walk.left == 0 and (self.walk.is_last or self.walk.skips) { self.is_whole = true }
+                continue
+            }
+            self.walk.head.push(bytes[at])
+            at += 1
+            let n = self.walk.head.len()
+            if not self.walk.has_header {
+                if n == 4 and not self.bare {
+                    let magic = u32_at(self.walk.head, 0)
+                    if magic & 0xFFFFFFF0 != SKIPPABLE and magic != MAGIC { return (at, -PREFIX_UNKNOWN) }
+                }
+                if n == 8 and not self.bare and u32_at(self.walk.head, 0) & 0xFFFFFFF0 == SKIPPABLE {
+                    self.walk.skips = true
+                    self.walk.has_header = true
+                    self.walk.left = usize(u32_at(self.walk.head, 4))
+                    self.walk.head.clear()
+                    if self.walk.left == 0 { self.is_whole = true }
+                    continue
+                }
+                if let h = header_at(self.walk.head, 0, self.bare) {
+                    if h.window > 1u64 << u64.wrap(i64(self.window_log)) { return (at, -WINDOW_TOO_LARGE) }
+                    self.walk.has_header = true
+                    self.walk.has_checksum = h.has_checksum
+                    if h.dictionary != 0 and self.dictionaries.is_empty() { return (at, -DICTIONARY_WRONG) }
+                    self.needs_dictionary = not self.dictionaries.is_empty()
+                    self.walk.head.clear()
+                }
+                continue
+            }
+            if n < 3 { continue }
+            let block = u32(self.walk.head[0]) | u32(self.walk.head[1]) << 8 | u32(self.walk.head[2]) << 16
+            let size = usize(block >> 3)
+            let kind = block >> 1 & 3
+            if kind == 3 or size > BLOCK { return (at, -CORRUPTED) }
+            self.walk.head.clear()
+            self.walk.is_last = block & 1 == 1
+            self.walk.left = (if kind == 1 { 1usize } else { size }) + (if self.walk.is_last and self.walk.has_checksum { 4usize } else { 0 })
+            if self.walk.left == 0 and self.walk.is_last { self.is_whole = true }
+        }
+        return (at, 0)
+    }
+
+    // Unpacks what's new of the frame.
+    fn read(mut self, bytes: List<u8>, from: usize, to: usize, is_first: bool) -> i64 {
+        if self.walk.skips { return 0 }
+        if not self.walk.has_header or self.needs_dictionary {
+            // The header says how to go on, so it waits for that.
+            self.kept.extend(bytes[from..to])
+            if self.needs_dictionary and self.is_whole {
+                let all = self.kept.copy()
+                self.kept.clear()
+                var made: List<u8> = []
+                let code = self.whole(all, u64.MAX, mut made)
+                self.out = made
+                self.given = 0
+                return code.min(0)
+            }
+            return 0
+        }
+        if self.reader == none { self.reader = some(Decompressor.new()) }
+        var now = self.kept.copy()
+        self.kept.clear()
+        if self.bare and is_first {
+            var with_magic: List<u8> = [0x28, 0xB5, 0x2F, 0xFD]
+            with_magic.extend(now)
+            now = with_magic
+        }
+        now.extend(bytes[from..to])
+        if let r = mut self.reader {
+            if let err(e) = r.add_into(now, 0, now.len(), u64.MAX, mut self.out) { return -code_of(e) }
+        }
+        return 0
+    }
+
+    /// Takes bytes[from..to] up to the end of a frame, puts at most `room` bytes onto `out`, and says whether the frame is
+    /// over and all of it given: `left` is 0 then.
+    pub fn step(mut self, bytes: List<u8>, from: usize, to: usize, room: usize, out: mut List<u8>) -> Step {
+        var s = Step()
+        loop {
+            let n = (self.out.len() - self.given).min(room - s.gave)
+            out.extend(self.out[self.given..self.given + n])
+            self.given += n
+            s.gave += n
+            if self.given < self.out.len() { break }
+            self.out.clear()
+            self.given = 0
+            if self.is_whole {
+                if let r = self.reader.take() {
+                    // What it still has comes out in the next round.
+                    if let err(e) = r.finish_into(mut self.out) {
+                        s.left = -code_of(e)
+                        return s
+                    }
+                    if not self.out.is_empty() { continue }
+                }
+                self.begin_anew()
+                return s
+            }
+            if from + s.used == to { break }
+            let start = from + s.used
+            let had_header = self.walk.has_header
+            let (next, wrong) = self.follow(bytes, start, (start + BLOCK).min(to))
+            s.used = next - from
+            if wrong != 0 {
+                s.left = wrong
+                return s
+            }
+            let code = self.read(bytes, start, next, not had_header)
+            if code != 0 {
+                s.left = code
+                return s
+            }
+        }
+        // About how much it had best be given next: the rest of the block, with the head of the one after.
+        s.left = i64.wrap(self.walk.left.max(1) + 3)
+        return s
+    }
+}

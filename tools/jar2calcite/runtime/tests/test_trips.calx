@@ -1,0 +1,209 @@
+// What a plugin hears as a player goes through an end gateway, out of the End and back to life, as recorded on
+// Paper 26.4.1, against the stand-in host.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ENTITY_PORTAL_READY_EVENT, EVENT_PRIORITY, JAVA_PLUGIN, OBJECT, PLAYER_PORTAL_EVENT, PLAYER_RESPAWN_EVENT, PLAYER_TELEPORT_END_GATEWAY_EVENT, PLAYER_TELEPORT_EVENT}
+import jrt.doing_events
+import jrt.entities.{is_dead}
+import jrt.enums_bukkit.{constant_name, known}
+import jrt.events
+import jrt.happenings.{Happening, Reply}
+import jrt.outside.{Comeback, Place, Uuid}
+import jrt.players.{exactly_named}
+import jrt.plugins
+import jrt.vm.{Vm}
+import jrt.worlds.{location_at, place_at, world_ref}
+import std.nbt.{Tag}
+
+const PLUGIN_YML: str = "name: Server\nversion: 1\nmain: test.Server\n"
+const END: str = "minecraft:the_end"
+const WORLD: str = "minecraft:overworld"
+
+fn main() {
+    gateways()
+    portals()
+    readies()
+    respawns()
+    println("trips: all passed")
+}
+
+fn server() -> (Vm, Uuid) {
+    var vm = start()
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world(WORLD, -64, 384)
+    vm.host.add_world(END, 0, 256)
+    _ = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    let who = vm.host.players[0].id
+    return (vm, who)
+}
+
+/// Has every listener to `class` run `run`.
+fn listen(vm: mut Vm, class: i32, run: fn(mut Vm, Ref, Ref, Ref) ! Thrown) {
+    vm.hooks.execute_event = run
+    let kind = vm.class_object(class)
+    let listener = vm.new_object(OBJECT)
+    let executor = vm.new_object(OBJECT)
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    let name = vm.new_text("Server")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    let all = vm.host.done.copy()
+    vm.host.done.clear()
+    return all
+}
+
+fn at(world: str, x: f64) -> Place {
+    return Place { world: String(world), x: x, y: 64.0, z: 0.5 }
+}
+
+fn notes(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let class = vm.class_name(vm.class_at(event))
+    let cause = try constant_name(vm, vm.peek_r(event, 4))
+    let gate = if vm.is_a(event, PLAYER_TELEPORT_END_GATEWAY_EVENT) { vm.class_name(vm.class_at(vm.peek_r(event, 5))) } else { "none" }
+    vm.host.done.push("{last_name(class)} {cause} {last_name(gate)}")
+}
+
+// A class's name after its package.
+fn last_name(name: String) -> String {
+    let parts = name.split(".")
+    return parts[parts.len() - 1].copy()
+}
+
+fn gateways() {
+    let (made, who) = server()
+    var vm = made
+    _ = vm.host.set_block(END, 3, 64, 0, "minecraft:end_gateway", false)
+    listen(mut vm, PLAYER_TELEPORT_EVENT, notes)
+    _ = done(mut vm)
+    let through = plugins.player_teleport(mut vm, who, at(END, 3.5), at(END, 900.5), "END_GATEWAY", some((3, 64, 0)))
+    let plain = plugins.player_teleport(mut vm, who, at(END, 3.5), at(END, 5.5), "COMMAND")
+    assert(not through.is_cancelled and not plain.is_cancelled and through.to.x == 900.5, "both go on")
+    let all = done(mut vm)
+    assert(all == ["PlayerTeleportEndGatewayEvent END_GATEWAY CraftEndGateway", "PlayerTeleportEvent COMMAND none"], "who listens to teleports hears of a gateway: {all}")
+}
+
+fn goes(vm: mut Vm, kind: str) {
+    let reply = asks_way(mut vm, kind)
+    assert(reply.cancelled == none and reply.changes.is_empty(), "{kind} goes on")
+}
+
+fn asks_way(vm: mut Vm, kind: str) -> Reply {
+    var all = LinkedMap<String, Tag>()
+    all.insert("entity", Tag.Long(1000001))
+    all.insert("kind", Tag.String(String(kind)))
+    var reply = Reply()
+    doing_events.portals(mut vm, Happening { fields: all }, mut reply)
+    return reply
+}
+
+fn turned(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let there = vm.peek_r(event, 3)
+    let to = try place_at(mut vm, there)
+    vm.host.done.push("{to.yaw} {to.pitch}")
+}
+
+fn portals() {
+    let (made, _) = server()
+    var vm = made
+    listen(mut vm, PLAYER_PORTAL_EVENT, notes)
+    _ = done(mut vm)
+    goes(mut vm, "end")
+    goes(mut vm, "gateway")
+    vm.host.players[0].place.world = END
+    goes(mut vm, "end")
+    goes(mut vm, "gateway")
+    let all = done(mut vm)
+    assert(all == ["PlayerPortalEvent END_PORTAL none"], "only the way into the End: {all}")
+    vm.host.players[0].place = at(WORLD, 3.5)
+    vm.host.players[0].place.yaw = 33.0
+    vm.host.players[0].place.pitch = 20.0
+    vm.hooks.execute_event = turned
+    goes(mut vm, "end")
+    goes(mut vm, "nether")
+    let ways = done(mut vm)
+    assert(ways == ["90.0 0.0", "33.0 20.0"], "which way they'll look, as recorded: {ways}")
+}
+
+// Paper's own event comes first for a nether portal, and for no other. What it's changed to is what the next has.
+fn readies() {
+    let (made, _) = server()
+    var vm = made
+    vm.host.players[0].place = at(WORLD, 80.5)
+    listen(mut vm, ENTITY_PORTAL_READY_EVENT, tells_ready)
+    listen(mut vm, PLAYER_PORTAL_EVENT, tells_ready)
+    _ = done(mut vm)
+    goes(mut vm, "end")
+    goes(mut vm, "nether")
+    let all = done(mut vm)
+    assert(all.len() == 3 and all[0].starts_with("PlayerPortalEvent") and all[1].starts_with("EntityPortalReadyEvent NETHER") and all[2].starts_with("PlayerPortalEvent"), "the order: {all}")
+    vm.hooks.execute_event = leads_to_end
+    let reply = asks_way(mut vm, "nether")
+    assert(reply.cancelled == none and reply.changes.map(|c| "{c.0}").join(" ") == "to at", "the server's told of both")
+    let other = done(mut vm)
+    assert(other.len() == 1 and other[0].starts_with("{END} 80.0 64.0"), "another world, as far from the middle: {other}")
+}
+
+fn tells_ready(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let name = last_name(vm.class_name(vm.class_at(event)))
+    let more = if vm.is_a(event, ENTITY_PORTAL_READY_EVENT) { try constant_name(vm, vm.peek_r(event, 3)) } else { "" }
+    vm.host.done.push("{name} {more}")
+}
+
+fn leads_to_end(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    if vm.is_a(event, ENTITY_PORTAL_READY_EVENT) {
+        let there = world_ref(mut vm, END)
+        vm.put_r(event, 2, there)
+    } else {
+        let there = vm.peek_r(event, 3)
+        let to = try place_at(mut vm, there)
+        vm.host.done.push("{to.world} {to.x} {to.y}")
+    }
+}
+
+fn looks(vm: mut Vm, _executor: Ref, _listener: Ref, _event: Ref) ! Thrown {
+    let ann = exactly_named(mut vm, "Ann")
+    let dead = try is_dead(mut vm, ann)
+    vm.host.done.push("dead {dead}")
+}
+
+fn respawns() {
+    let (made, who) = server()
+    var vm = made
+    listen(mut vm, PLAYER_RESPAWN_EVENT, looks)
+    _ = done(mut vm)
+    _ = plugins.player_respawn(mut vm, who, at(WORLD, 0.5), Comeback { ends: true })
+    let ann = exactly_named(mut vm, "Ann")
+    assert(done(mut vm) == ["dead true"] and not is_dead(mut vm, ann)!, "dead until they're back, with full health too")
+    // Out of the End again it's the same event, and they aren't dead.
+    vm.came_back.clear()
+    vm.host.players[0].place = at(END, 3.5)
+    let reply = leaves(mut vm)
+    assert(done(mut vm) == ["dead false"] and reply.cancelled == none and vm.came_back.is_empty(), "out of the End")
+    vm.hooks.execute_event = sends_home
+    let other = leaves(mut vm)
+    let sent = done(mut vm)
+    assert(other.cancelled == some(true) and sent.len() == 1 and sent[0].contains("77.5"), "somewhere else: {sent}")
+}
+
+fn leaves(vm: mut Vm) -> Reply {
+    var all = LinkedMap<String, Tag>()
+    all.insert("entity", Tag.Long(1000001))
+    all.insert("kind", Tag.String("end"))
+    all.insert("to", Tag.Long(2000001))
+    all.insert("at", Tag.List([Tag.Double(0.5), Tag.Double(64.0), Tag.Double(0.5)]))
+    var reply = Reply()
+    doing_events.portals(mut vm, Happening { fields: all }, mut reply)
+    return reply
+}
+
+fn sends_home(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let there = location_at(mut vm, at(WORLD, 77.5))
+    vm.put_r(event, 2, there)
+}

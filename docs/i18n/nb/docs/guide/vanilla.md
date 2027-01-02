@@ -22,7 +22,9 @@ Hvis du installerte som root på Linux, eller bruker Docker, må de kopierte fil
 Fra Paper:
 
 - Plugins for Bukkit, Spigot og Paper kjører ikke på Calcite, og Calcite leser verken dataene deres eller Papers egne innstillinger. Se [hva du kan bruke i stedet](#plugins-to-use-instead-of-papers).
+- Det plugins har lagret på spillere, mobber og andre entiteter, chunker og blokker som kister og skilt, blir fortsatt lagret sammen med dem: Papers `BukkitValues`, `ChunkBukkitValues` og `PublicBukkitValues`. Plugins som er [konvertert fra Java](configuration.md#plugins-converted-from-java), leser det. Det de endrer, lagres i `plugins-data/bukkit/`, og for blokker i verdenen. Går verdenen tilbake til Paper, finner pluginene der det Paper lagret sist.
 - En verden fra Paper 26.4.1 åpnes som den er. Paper lagrer seeden, spillreglene, været, tiden, den omreisende handelsmannen og de planlagte funksjonene i mappen til hver dimensjon, og Calcite bruker Overworlds for hele verdenen. Filene til Paper forblir som de er.
+- En plugin som er [konvertert fra Java](configuration.md#plugins-converted-from-java), finner igjen det den lagret for hver verden, for eksempel hjem. Den får UUID-en til hver verden fra Papers `data/paper/metadata.dat` i dimensjonens mappe, så kopier den filen også.
 - Paper før 26.1 har Nether og Enden utenfor verdensmappen. Før Calcite åpner verdenen for første gang, kopierer du `world_nether/DIM-1` og `world_the_end/DIM1` inn i verdensmappen, som `DIM-1` og `DIM1`. Uten dem lager Calcite et nytt Nether og en ny End.
 - Hvis Calcite allerede har åpnet en slik verden, og ingen har vært i det nye Nether eller den nye Enden, stopper du serveren og kopierer mappene `region`, `entities` og `poi`, de som finnes, fra `world_nether/DIM-1` til `world/dimensions/minecraft/the_nether` og fra `world_the_end/DIM1` til `world/dimensions/minecraft/the_end`. Tvangslastede chunker og verdensgrenser blir ikke med på den måten.
 

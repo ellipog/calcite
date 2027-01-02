@@ -203,3 +203,22 @@ int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 結果: `bytes`. Int 型の `target`、`amount`、`spent`、`left` と Byte 型の `cancelled` を含む無名の NBT コンパウンド。修繕量の上限は対象の損傷量です。後続のハンドラーがこの案を変更できます。
+
+## event_levels
+
+プラグインが購読している組み込みイベントを、`event_subscribe` の優先度の代わりに、`EventLevel` の 6 つの段階のうちどれで受け取るかを指定します。呼び出しが終わった時点から有効で、サーバーの実行中にも変更できます。空の集合にすると、そのイベントではプラグインが呼び出されません。同じ段階では、登録された順に呼び出されます。`early`、`normal`、`late` は `Priority` のものと同じで、`observe` は 6 つすべての後です。各呼び出しは、どの段階のものかを示します。ターゲットは、イベントの ID に集合の 2^40 倍を足したものです。間にほかのリスナーがいない連続した段階は、1 回の呼び出しにまとめられます。そのイベントの `@on` ハンドラーは、呼び出しのたびに実行されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 754 | 1.193 | region, global, net, server, live | `events` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `event` | `event` | イベントの ID。プラグイン独自のイベントは `bad_argument`、プラグインが購読していないイベントは `not_found` を返します。 |
+| `levels` | [`enum:EventLevel`](types.md#eventlevel) | `EventLevel` のビット。なしは 0 です。それ以外のビットは `bad_argument` を返します。 |
+
+成功時は 0 を返します。

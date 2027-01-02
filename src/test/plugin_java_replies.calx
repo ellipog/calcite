@@ -1,0 +1,203 @@
+/// What a converted plugin's library answers an event with, held against the plugin interface
+/// (CAL-2835): a field the event has, that can change, of the type it's said to be, and a cancel only
+/// where there's one. The server refuses anything else and drops the rest of the answer with it, which
+/// nobody would see but the plugin's owner. And whom it asks an event for: a player has a handle of their
+/// own and another as an entity, and the server finds nobody for the wrong one.
+module test.plugin_java_replies
+
+import std.fs.{read_text, walk}
+import std.toml.{Toml, parse}
+
+const INTERFACE: str = "plugins/api/v1/calcite_v1.toml"
+const LIBRARY: str = "tools/jar2calcite/runtime/jrt"
+
+struct Field {
+    ty: String
+    mutable: bool
+    optional: bool
+}
+
+/// The events by name, with whether each can be cancelled, and their fields as `event.field`.
+fn server_events() -> (Map<String, bool>, Map<String, Field>) {
+    let doc = parse(read_text(INTERFACE)!!)!
+    var events: Map<String, bool> = Map()
+    var fields: Map<String, Field> = Map()
+    let Toml.Array(all) = doc.get("event")! else panic("no events in {INTERFACE}")
+    for e in all {
+        let name = e.get("name")!.as_str()!
+        events.insert(name.copy(), e.get("cancellable") == some(Toml.Bool(true)))
+        let Toml.Array(own_fields) = e.get("fields") ?? Toml.Array([]) else panic("{name}'s fields")
+        for f in own_fields {
+            fields.insert("{name}.{f.get("name")!.as_str()!}", Field {
+                ty: f.get("type")!.as_str()!,
+                mutable: f.get("mutable") == some(Toml.Bool(true)),
+                optional: f.get("optional") == some(Toml.Bool(true)),
+            })
+        }
+    }
+    return (events, fields)
+}
+
+/// The text from the start of `s` to the next quote.
+fn quoted(s: String) -> String {
+    return s[..s.find("\"") ?? s.len()].copy()
+}
+
+/// Whether a field takes a `Tag` of a kind.
+fn takes(f: Field, kind: String) -> bool {
+    return match kind {
+        "Byte" => f.ty == "bool",
+        "Int" => f.ty == "i32" or f.ty == "u32" or f.ty.starts_with("enum:"),
+        "Long" => f.ty == "i64" or f.ty.starts_with("handle:"),
+        "Float" => f.ty == "f32",
+        "Double" => f.ty == "f64",
+        "String" => f.ty == "str" or f.ty == "text",
+        "List" => f.ty.starts_with("list:") or f.ty == "vec3",
+        "Compound" => f.ty == "nbt" or f.ty == "item" or f.ty == "text",
+        "IntArray" => f.ty == "block_pos",
+        // Taken away.
+        "End" => f.optional,
+        _ => false,
+    }
+}
+
+/// The ways to read the entity or the player a field has the handle of, with the type each is for.
+const READS: [(str, str); 6] = [
+    ("entity_in(mut vm, e, \"", "handle:entity"), ("e.entity(vm, \"", "handle:entity"), ("e.entities(vm, \"", "list:handle:entity"),
+    ("player_in(mut vm, e, \"", "handle:player"), ("e.player(vm, \"", "handle:player"), ("e.players(vm, \"", "list:handle:player"),
+]
+
+/// The fields that a line reads a handle from, each with the type it takes it for.
+fn handles_read(line: String) -> List<(String, str)> {
+    var out: List<(String, str)> = []
+    for (way, ty) in READS {
+        for (n, part) in line.split(way).enumerate() {
+            if n > 0 { out.push((quoted(part.copy()), ty)) }
+        }
+    }
+    return out
+}
+
+/// What's wrong with the answers of one module of the library, and with whom it asks for, by line.
+fn faults(path: String, text: String, events: Map<String, bool>, fields: Map<String, Field>, seen: mut i32) -> List<String> {
+    var out: List<String> = []
+    // The events of the function a line is in, and the names a loop in it goes through.
+    var told: List<String> = []
+    var in_head = false
+    var names: List<String> = []
+    for (i, line) in text.lines().enumerate() {
+        let here = "{path}:{i + 1}"
+        if line.starts_with("//@on ") {
+            if not in_head { told = [] }
+            in_head = true
+            let name = line.split_whitespace()[1].copy()
+            // The library's own, which the server never tells of.
+            if name == "." { continue }
+            if not events.contains(name) { out.push("{here}: there's no event {name}") }
+            told.push(name)
+            continue
+        }
+        if line.starts_with("pub fn ") { in_head = false }
+        if line == "\}" { told = [] }
+        if told.is_empty() { continue }
+        if line.contains("reply.cancel()") {
+            for e in told {
+                if events.get(e) != some(true) { out.push("{here}: {e} can't be cancelled") }
+            }
+        }
+        for (field, ty) in handles_read(line) {
+            for e in told {
+                seen += 1
+                let f = fields.find("{e}.{field}") else {
+                    // One function may be for several events, some of which lack the field.
+                    if told.len() == 1 { out.push("{here}: {e} has no field {field}") }
+                    continue
+                }
+                if f.ty != ty { out.push("{here}: {e}'s {field} is a {f.ty}, and is read as a {ty}") }
+            }
+        }
+        if line.contains(" in [(\"") {
+            names = []
+            for (n, part) in line.split("(\"").enumerate() {
+                if n > 0 { names.push(quoted(part.copy())) }
+            }
+        }
+        var answered: List<String> = []
+        var kind: String? = none
+        if let at = line.find("reply.set(\"") {
+            let rest = line[at + 11..].copy()
+            answered.push(quoted(rest.copy()))
+            if let from = rest.find("Tag.") {
+                let word = rest[from + 4..].copy()
+                let stop = (word.find("(") ?? word.len()).min(word.find(")") ?? word.len())
+                kind = some(word[..stop].copy())
+            }
+        } else if let at = line.find("reply.set_json(\"") {
+            answered.push(quoted(line[at + 16..].copy()))
+            kind = some(String("String"))
+        } else if line.contains("reply.set(name") {
+            answered = names.copy()
+        }
+        for field in answered {
+            for e in told {
+                seen += 1
+                let f = fields.find("{e}.{field}") else {
+                    out.push("{here}: {e} has no field {field}")
+                    continue
+                }
+                if not f.mutable { out.push("{here}: {e}'s {field} can't change") }
+                let k = kind else continue
+                if not takes(f, k) { out.push("{here}: {e}'s {field} is of the type {f.ty}, and gets {k}") }
+            }
+        }
+    }
+    return out
+}
+
+/// That the check finds what it's for.
+fn checks_itself(events: Map<String, bool>, fields: Map<String, Field>) {
+    let bad = #"
+//@on player_join a/Join
+//@on nothing_of_the_kind a/Join
+pub fn joined(vm: mut Vm, e: Happening, reply: mut Reply) {
+    reply.cancel()
+    reply.set("message", Tag.Int(1))
+    reply.set("no_such_field", Tag.Int(1))
+}
+//@on item_move a/Move
+pub fn moved(vm: mut Vm, e: Happening, reply: mut Reply) {
+    reply.cancel()
+    reply.set("item", now.to_nbt() ?? Tag.End)
+    reply.set("pushes", Tag.Byte(1))
+}
+//@on entity_death a/Death
+pub fn died(vm: mut Vm, e: Happening) {
+    let who = entity_in(mut vm, e, "killer")
+    let mob = entity_in(mut vm, e, "entity")
+    let gone = e.player(vm, "nobody")
+}
+"#
+    var seen = 0
+    let found = faults("bad.calx", String(bad), events, fields, mut seen)
+    for want in ["no event nothing_of_the_kind", "player_join can't be cancelled", "player_join's message is of the type", "player_join has no field no_such_field", "item_move's item is of the type item, and gets End", "item_move's pushes can't change", "entity_death's killer is a handle:player, and is read as a handle:entity", "entity_death has no field nobody"] {
+        assert(found.any(|f| f.contains(want)), "\"{want}\" isn't found: {found}")
+    }
+    assert(not found.any(|f| f.contains("entity_death's entity")), "a mob is an entity: {found}")
+    assert(not found.any(|f| f.contains("item_move can't be cancelled")), "a hopper's move can be cancelled: {found}")
+}
+
+pub fn main() {
+    let (events, fields) = server_events()
+    checks_itself(events, fields)
+    var wrong: List<String> = []
+    var seen = 0
+    for f in walk(LIBRARY)! {
+        let path = f.path.copy()
+        if path.ends_with(".calx") {
+            wrong.extend(faults(path, read_text(path.copy())!!, events, fields, mut seen))
+        }
+    }
+    assert(seen > 100, "only {seen} answers found in {LIBRARY}")
+    assert(wrong.is_empty(), "the library answers with what the interface doesn't take:\n{wrong.join("\n")}")
+    println("ok")
+}

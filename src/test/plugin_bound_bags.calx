@@ -1,0 +1,274 @@
+/// Checks that a bound stack stays with its owner (D2771) where a plugin puts it with `inventory_find` and
+/// `inventory_set`, or leaves it in an event: it goes into what's the owner's, and not to another player, into a block,
+/// a crafting grid or on a mob. And that a plugin which hears of a death sees a bound stack with the curse of
+/// vanishing stay. And that a player's client hears of what's put in their off hand through what their entity wears
+/// while a menu is open. On native and wasm guests.
+module test.plugin_bound_bags
+
+import auth.profile.{GameProfile}
+import plugin.loader.{Notice}
+import protocol.play.{ClientboundOpenScreen, ClientboundSetPlayerInventory, PERFORM_RESPAWN, ServerboundClientCommand, ServerboundContainerClose, ServerboundPlayerAction}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{temp_dir}
+import std.path.{join}
+import test.support.hostile.{Rig, answer, load_vanilla_data, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, recorded_server, run_child}
+import world.digging.{SWAP_ITEM_WITH_OFFHAND}
+import world.pos.{BlockPos}
+
+const KEEPER: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx, ServerCtx, Uuid}
+import calcite.attrs.{Owner, command, on, plugin, session}
+import calcite.kit.{Event, Greedy, Text, from_bytes, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "keeper", api: "1.193")
+pub struct Keeper {
+    gift: Gift
+    wrap: Wrap
+    put: Put
+    swaps: Swaps
+    dispenses: Dispenses
+    dies: Dies
+}
+
+@session(per: Owner.Global)
+pub struct Gift {
+    pub text: String = ""
+}
+
+// What the events after it put in place of a stack.
+@command("wrap")
+pub fn wrap(ctx: GlobalCtx, stack: Greedy) -> Text ! Text {
+    let now = Gift { text: stack.text.copy() }
+    now.put(ctx)!
+    return Text.plain("wrapped.")
+}
+
+fn item(text: String) -> List<u8> {
+    if text.is_empty() { return [] }
+    let ok(tag) = parse_snbt(text) else panic("that isn't SNBT: {text}")
+    return to_bytes(tag)
+}
+
+// Puts a stack in a slot of the inventory that `kind` is of `who`: a player, `pig` or `block`.
+@command("put")
+pub fn put(ctx: ServerCtx, kind: String, who: String, slot: i32, stack: Greedy) -> Text ! Text {
+    var name = LinkedMap<String, Tag>()
+    if who == "block" {
+        let ok(world) = ctx.world_by_name("minecraft:overworld") else fail Text.plain("no world.")
+        name.insert(kind.copy(), Tag.IntArray([2, -60, 2]))
+        name.insert("world", Tag.Long(i64.wrap(world.raw)))
+    } else if who == "pig" {
+        let ok(pig) = ctx.entity_by_uuid(Uuid { most: 4294967298, least: 3 }) else fail Text.plain("no pig.")
+        name.insert(kind.copy(), Tag.Long(i64.wrap(pig.raw)))
+    } else {
+        let ok(all) = ctx.server_players() else fail Text.plain("no players.")
+        for p in all {
+            let player = Player { raw: p.player }
+            let ok(called) = ctx.player_name(player) else continue
+            if called != who { continue }
+            var raw = player.raw
+            if kind == "equipment" {
+                let ok(body) = ctx.player_entity(player) else fail Text.plain("no body.")
+                raw = body.raw
+            }
+            name.insert(kind.copy(), Tag.Long(i64.wrap(raw)))
+        }
+    }
+    let bag = match ctx.inventory_find(to_bytes(Tag.Compound(name))) { ok(b) => b, err(e) => fail Text.plain("none, {e.name()}.") }
+    if let err(e) = ctx.inventory_set(bag, u32.wrap(slot), item(stack.text)) { fail Text.plain("refused, {e.name()}.") }
+    return Text.plain("put.")
+}
+
+fn swapped(ctx: RegionCtx, what: str, field: str) ! AbiError {
+    let gift = (try Gift.of(ctx)).text.copy()
+    if gift.is_empty() { return }
+    let said = match ctx.event_set_field(String(field), item(gift)) { ok => String("ok"), err(e) => String(e.name()) }
+    try ctx.log(LOG_LEVEL_INFO, "{what} {said}")
+}
+
+@on("swap_hands")
+pub fn swaps(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = e
+    try swapped(ctx, "swap", "main")
+}
+
+@on("block_dispense")
+pub fn dispenses(ctx: RegionCtx, e: Event) ! AbiError {
+    _ = e
+    try swapped(ctx, "dispense", "item")
+}
+
+@on("player_death")
+pub fn dies(ctx: RegionCtx, e: Event) ! AbiError {
+    let who = e.player("player") else panic("no player")
+    let bag = try ctx.player_inventory(who)
+    var seen = List<String>()
+    for slot in 0u32..2 {
+        let bytes = try ctx.inventory_get(bag, slot)
+        seen.push(if bytes.is_empty() { String("nothing") } else if let ok(tag) = from_bytes(bytes) { (tag.get("id") ?? Tag.End).as_str() ?? String("no ID") } else { String("no item") })
+    }
+    try ctx.log(LOG_LEVEL_INFO, "death {seen.join(" ")}")
+}
+"#
+
+fn heard(rig: mut Rig) -> String {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out.join(", ")
+}
+
+fn marked(name: str) -> String {
+    let id = GameProfile.offline(String(name)).id
+    return "\{\"calcite:soulbound\":[I;{i32.wrap(id.most >> 32)},{i32.wrap(id.most)},{i32.wrap(id.least >> 32)},{i32.wrap(id.least)}]\}"
+}
+
+fn stack(item: str, name: str) -> String { return "\{id:\"minecraft:{item}\",count:1,components:\{\"minecraft:custom_data\":{marked(name)}\}\}" }
+
+fn has(rig: mut Rig, where: str) -> bool { return answer(mut rig, "execute if items {where} minecraft:diamond").contains("passed") }
+
+fn bags(rig: mut Rig) {
+    let refused = "refused, bad_argument."
+    for (kind, who, slot, owner, said, at, is_there) in [
+        ("ender_chest", "Steve", 0, "Steve", "put.", "entity Steve enderchest.0", true),
+        ("ender_chest", "Robin", 0, "Steve", refused, "entity Robin enderchest.0", false),
+        ("menu", "Steve", 9, "Steve", "put.", "entity Steve inventory.0", true),
+        ("menu", "Robin", 9, "Steve", refused, "entity Robin inventory.0", false),
+        // A grid uses up what's in it. The call can't tell which slots of an open menu are whose, so nothing's put there.
+        ("menu", "Steve", 1, "Steve", "put.", "entity Steve player.crafting.0", false),
+        ("equipment", "Steve", 1, "Steve", "put.", "entity Steve weapon.offhand", true),
+        ("equipment", "Robin", 1, "Steve", refused, "entity Robin weapon.offhand", false),
+        ("equipment", "pig", 0, "Steve", refused, "entity @e[type=pig,limit=1] weapon.mainhand", false),
+        ("player", "Steve", 3, "Steve", "put.", "entity Steve hotbar.3", true),
+        ("player", "Robin", 3, "Steve", refused, "entity Robin hotbar.3", false),
+        ("block", "block", 0, "Steve", refused, "block 2 -60 2 container.0", false),
+    ] {
+        let got = answer(mut rig, "keeper:put {kind} {who} {slot} {stack("diamond", owner)}")
+        rig.tick_n(2)
+        assert(got.contains(said), "{kind} of {who}: {got}")
+        assert(has(mut rig, at) == is_there, "{kind} of {who}: whether it's in {at}")
+    }
+    // One that's nobody's goes anywhere.
+    let got = answer(mut rig, "keeper:put block block 0 \{id:\"minecraft:diamond\",count:1\}")
+    rig.tick_n(2)
+    assert(got.contains("put.") and has(mut rig, "block 2 -60 2 container.0"), "an ordinary diamond in a dropper: {got}")
+}
+
+// The off hand is in no other menu, so while one is open it's sent by itself (CAL-2839).
+fn beside_a_menu(rig: mut Rig, steve: usize) {
+    rig.console("clear Steve")
+    rig.tick()
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    rig.send(steve, use_on(BlockPos { x: 2, y: -60, z: 2 }, 1))
+    rig.tick_n(2)
+    var menu = 0
+    for (id, body) in rig.clients[steve].play_bytes.copy()! {
+        if id != ClientboundOpenScreen.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        menu = r.varint()!
+    }
+    assert(menu != 0, "the dropper didn't open")
+    rig.clients[steve].play_bytes = some(List<(i32, List<u8>)>())
+    let got = answer(mut rig, "keeper:put equipment Steve 1 {stack("diamond", "Steve")}")
+    rig.tick_n(2)
+    var shown = List<(i32, i32)>()
+    for (id, body) in rig.clients[steve].play_bytes.copy()! {
+        if id != ClientboundSetPlayerInventory.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        let slot = r.varint()!
+        shown.push((slot, r.varint()!))
+    }
+    assert(got.contains("put.") and shown == [(40, 1)], "the off hand beside a menu: {got} {shown}")
+    rig.send(steve, packet(ServerboundContainerClose { container_id: menu }, State.Play))
+    rig.tick_n(2)
+}
+
+fn events(rig: mut Rig, steve: usize) {
+    for (owner, said, is_there) in [("Robin", "swap bad_argument", false), ("Steve", "swap ok", true)] {
+        rig.console("clear Steve")
+        rig.console("item replace entity Steve weapon.offhand with minecraft:stone")
+        rig.tick()
+        let wrapped = answer(mut rig, "wrap {stack("diamond", owner)}")
+        assert(wrapped.contains("wrapped."), wrapped)
+        _ = heard(mut rig)
+        rig.send(steve, packet(ServerboundPlayerAction { action: SWAP_ITEM_WITH_OFFHAND, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        rig.tick_n(2)
+        let got = heard(mut rig)
+        assert(got == said, "one bound to {owner}: {got}")
+        assert(has(mut rig, "entity Steve weapon.mainhand") == is_there, "one bound to {owner}: what's in the hand")
+    }
+    // A dropper has nobody to give it to. What it drew goes out as it is.
+    rig.console("setblock 2 -60 2 minecraft:air")
+    rig.console("setblock 2 -60 2 minecraft:dropper[facing=up]\{Items:[\{Slot:0b,id:\"minecraft:stone\",count:1\}]\}")
+    rig.tick()
+    _ = heard(mut rig)
+    rig.console("setblock 3 -60 2 minecraft:redstone_block")
+    rig.tick_n(8)
+    let got = heard(mut rig)
+    assert(got == "dispense bad_argument", "a dropper: {got}")
+    assert(answer(mut rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:stone\"\}\}]").contains("passed"), "the dropper kept its stone")
+}
+
+fn death(rig: mut Rig, steve: usize) {
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:diamond[minecraft:custom_data={marked("Steve")},minecraft:enchantments=\{\"minecraft:vanishing_curse\":1\}]")
+    rig.console("item replace entity Steve hotbar.1 with minecraft:stone")
+    rig.tick()
+    _ = heard(mut rig)
+    rig.console("kill Steve")
+    rig.tick_n(2)
+    let got = heard(mut rig)
+    assert(got == "death minecraft:diamond nothing", "a death: {got}")
+    rig.send(steve, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(3)
+    assert(has(mut rig, "entity Steve hotbar.0"), "what's bound went with the death")
+}
+
+fn exercise(dir: String, wasm: bool) {
+    var rig = recorded_server(dir.copy(), ["keeper"], load_vanilla_data(), join(dir, "world"), wasm)
+    let steve = rig.join("Steve")
+    let robin = rig.join("Robin")
+    for one in ["spawn_mobs false", "advance_time false", "send_command_feedback false"] { rig.console("gamerule {one}") }
+    for name in ["Steve", "Robin"] { rig.console("gamemode survival {name}") }
+    rig.console("setblock 2 -60 2 minecraft:dropper")
+    rig.console("summon pig 4 -60 4 \{UUID:[I;1,2,0,3],NoAI:1b,Silent:1b\}")
+    rig.console("tp Steve 0.5 -60 0.5 0 0")
+    rig.console("tp Robin -2.5 -60 0.5 0 0")
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.accept_pending(robin)
+    rig.tick_n(5)
+    bags(mut rig)
+    beside_a_menu(mut rig, steve)
+    events(mut rig, steve)
+    death(mut rig, steve)
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_BOUND_BAGS_NATIVE") {
+        exercise(dir, false)
+        return
+    }
+    if let dir = variable("CALCITE_BOUND_BAGS_WASM") {
+        exercise(dir, true)
+        return
+    }
+    for runtime in ["native", "wasm"] {
+        let dir = temp_dir()!
+        assert(build_plugin(dir.copy(), "keeper", String(KEEPER), "\"commands\", \"events\", \"persistence\", \"whole_world\", \"world_write\", \"player_admin\"", runtime == "wasm", "1.193"), "building keeper needs calx")
+        run_child("plugin_bound_bags", if runtime == "wasm" { "CALCITE_BOUND_BAGS_WASM" } else { "CALCITE_BOUND_BAGS_NATIVE" }, dir)
+        println("{runtime} bound stacks")
+    }
+    println("ok")
+}

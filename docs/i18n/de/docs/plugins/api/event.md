@@ -203,3 +203,22 @@ int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 Ergebnis: `bytes`. Ein unbenannter NBT-Verbund mit den Int-Feldern `target`, `amount`, `spent` und `left` sowie dem Byte `cancelled`. Der Schaden am Ziel begrenzt die Reparaturmenge. Spätere Handler können den Vorschlag ändern.
+
+## event_levels
+
+Legt fest, auf welchen der sechs Stufen von `EventLevel` das Plugin ein abonniertes eingebautes Ereignis erhält, anstelle der Prioritäten von `event_subscribe`. Es gilt nach dem Aufruf, auch im laufenden Betrieb. Bei einer leeren Menge wird das Plugin für das Ereignis nicht aufgerufen. Innerhalb einer Stufe laufen die Handler in der Reihenfolge ihrer Anmeldung. `early`, `normal` und `late` sind die von `Priority`, und `observe` kommt nach allen sechs. Jeder Aufruf sagt, für welche Stufen er gilt: Sein Ziel ist die ID des Ereignisses plus die Menge mal 2^40. Aufeinanderfolgende Stufen, zwischen denen niemand sonst zuhört, kommen in einem Aufruf. Ein `@on`-Handler des Ereignisses wird für jeden davon aufgerufen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 754 | 1.193 | region, global, net, server, live | `events` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `event` | `event` | Die ID des Ereignisses. Ein eigenes Ereignis eines Plugins liefert `bad_argument`, ein nicht abonniertes `not_found`. |
+| `levels` | [`enum:EventLevel`](types.md#eventlevel) | `EventLevel`-Bits, 0 für keines. Andere Bits liefern `bad_argument`. |
+
+Gibt bei Erfolg 0 zurück.

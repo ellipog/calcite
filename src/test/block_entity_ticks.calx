@@ -44,6 +44,8 @@ import world.minecart.{Minecart}
 import world.light.{LightStates, SkySources}
 import world.loot.{Loot}
 import world.level_queue.{PluginBlock, QueueEntry}
+import world.block_rules.{BlockRuleCalls, RuleAsk, RuleCall}
+import world.plugin_asks.{ItemMove, MoveSaid, WorkAsk, WorkSaid, ask_bit}
 import world.recipes.{Cooking, Ingredient}
 import world.random_ticks.{Viewer}
 import world.level_writer.{UPDATE_ALL}
@@ -1400,6 +1402,151 @@ fn mixed_furnace_progress() {
 // A pending plugin write stops the first furnace. In the other case
 // let two matching furnaces run before the spawner stops the pass.
 // Replace the book directly during each stop, before resuming.
+// A plugin that has whatever starts to cook take 9 ticks.
+struct NineTicks {}
+
+impl BlockRuleCalls for NineTicks {
+    fn call_rule(self, ask: RuleAsk, here: u64, time: i64) -> RuleCall {
+        return RuleCall.NoCaller
+    }
+
+    fn ask_work(self, here: u64, what: WorkAsk, pos: BlockPos, fields: own JavaHashMap<String, Tag>) -> WorkSaid {
+        var said = fields
+        said.insert(String("ticks"), Tag.Int(9))
+        return WorkSaid { fields: said }
+    }
+}
+
+// A plugin that keeps every item where it is.
+struct NoMoves {}
+
+impl BlockRuleCalls for NoMoves {
+    fn call_rule(self, ask: RuleAsk, here: u64, time: i64) -> RuleCall {
+        return RuleCall.NoCaller
+    }
+
+    fn item_moving(self, here: u64, move: ItemMove) -> MoveSaid {
+        return MoveSaid.Stop
+    }
+}
+
+// A plugin is asked of the stack a hopper takes also where it has no room for it, as it hears of that before the
+// hopper looks for room (CAL-2835). A move it stops has the hopper wait, which shows that it was asked.
+fn asked_without_room(eager: bool) {
+    let f = facts()
+    for asks in [false, true] {
+        var level = flat_level(f)
+        level.profile_be = eager
+        level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+        level.item_moves = asks
+        if asks { level.rule_calls = some(NoMoves {}) }
+        var stone = List<Tag>()
+        for i in 0..5 { stone.push(hopper_slot(i, "minecraft:stone", 1)) }
+        let dirt = Tag.List([hopper_slot(0, "minecraft:dirt", 2)])
+        set(mut level, 4, -60, 4, named(f, "hopper"), "hopper")
+        set(mut level, 4, -59, 4, named(f, "barrel"), "barrel")
+        level.set_block_entity_value(4, -60, 4, "Items", Tag.List(stone))
+        level.set_block_entity_value(4, -60, 4, "TransferCooldown", Tag.Int(0))
+        level.set_block_entity_value(4, -59, 4, "Items", dirt.copy())
+        run(mut level, 1)
+        let waits = field(level, 4, -60, 4, "TransferCooldown")
+        assert(waits == (if asks { 8 } else { 0 }), "asked {asks}, profile {eager}: the hopper waits {waits}")
+        let Tag.Compound(left) = level.block_entity_tag(4, -59, 4) ?? Tag.End else panic("missing barrel")
+        check(left["Items"].java_equals(dirt), "the barrel's dirt moved")
+    }
+}
+
+// A plugin that puts stone in place of what goes, and has a hopper look into the barrel at 8, -59, 9.
+struct GivesStone {}
+
+impl BlockRuleCalls for GivesStone {
+    fn call_rule(self, ask: RuleAsk, here: u64, time: i64) -> RuleCall {
+        return RuleCall.NoCaller
+    }
+
+    fn item_moving(self, here: u64, move: ItemMove) -> MoveSaid {
+        return MoveSaid.Give(hopper_slot(0, "minecraft:stone", 1))
+    }
+
+    fn ask_work(self, here: u64, what: WorkAsk, pos: BlockPos, fields: own JavaHashMap<String, Tag>) -> WorkSaid {
+        var said = fields
+        if what == WorkAsk.HopperSearch {
+            var there = JavaHashMap<String, Tag>()
+            there.insert(String("pos"), Tag.IntArray([8, -59, 9]))
+            said.insert(String("found"), Tag.Compound(there))
+        }
+        return WorkSaid { fields: said }
+    }
+}
+
+// A hopper minecart with something in every slot, under a barrel or a chest minecart it has no room for anything
+// from. A plugin that's asked where it looks, which slots it may take from or what goes is asked here too, so no pull
+// is refused at once then (CAL-2835). What it takes shows that it was asked.
+fn asked_of_full_carts(f: Facts) {
+    for what in ["nothing", "moves", "slots", "search"] {
+        for boxed in [false, true] {
+            var level = flat_level(f)
+            level.loot = some(Shared(Loot.new(Shared(Registries { synced: [], builtin: builtin_registries() }))))
+            level.rule_calls = some(GivesStone {})
+            level.item_moves = what == "moves"
+            if what == "slots" { level.set_work_asks(ask_bit(WorkAsk.HopperTransfer)) }
+            if what == "search" { level.set_work_asks(ask_bit(WorkAsk.HopperSearch)) }
+            set(mut level, 8, -59, 9, named(f, "barrel"), "the plugin's barrel")
+            level.set_block_entity_value(8, -59, 9, "Items", Tag.List([hopper_slot(0, "minecraft:stone", 2)]))
+            var es = Entities.new()
+            var cart = Minecart.placed(3, 11i64, 4.5, -60.0, 9.5, String("minecraft:hopper_minecart"))
+            for i in 0..cart.items.len() { cart.items[i] = some(hopper_slot(i32.wrap(i), "minecraft:stone", 1)) }
+            es.add_cart(cart)
+            if boxed {
+                var box = Minecart.placed(4, 12i64, 4.5, -58.9, 9.5, String("minecraft:chest_minecart"))
+                box.items[0] = some(hopper_slot(0, "minecraft:dirt", 2))
+                es.add_cart(box)
+            } else {
+                set(mut level, 4, -59, 9, named(f, "barrel"), "barrel over the cart")
+                level.set_block_entity_value(4, -59, 9, "Items", Tag.List([hopper_slot(0, "minecraft:dirt", 2)]))
+            }
+            let refused = level.cart_pull_refused(4, -59, 9, 3, es)
+            assert(refused == (what == "nothing" and not boxed), "asked of {what}, boxed {boxed}: refused in place {refused}")
+            if refused { continue }
+            let w = es.hopper_world_near_cart(3, BlockPos { x: 4, y: -59, z: 9 })
+            let (_, found, took) = level.cart_pulls(4, -59, 9, 3, w)
+            let at_once = level.entity_pulls_refused
+            assert(at_once == (if what == "nothing" { 1u64 } else { 0u64 }), "asked of {what}, boxed {boxed}: {at_once} refused at once")
+            assert(found and took == (what == "moves" or what == "search"), "asked of {what}, boxed {boxed}: found {found}, took {took}")
+        }
+    }
+}
+
+// Two furnaces that cook the same side by side start each item in the same tick, and a plugin is asked of both
+// (CAL-2835).
+fn asked_starts_side_by_side() {
+    let f = facts()
+    let regs = Shared(Registries { synced: [], builtin: builtin_registries() })
+    var level = flat_level(f)
+    level.loot = some(pause_book(regs, false))
+    level.set_work_asks(ask_bit(WorkAsk.FurnaceStart))
+    level.rule_calls = some(NineTicks {})
+    let state = with(f, named(f, "furnace"), "lit", "true")
+    for x in 1..=2 {
+        set(mut level, x, -57, 4, state, "lit furnace")
+        level.set_block_entity_value(x, -57, 4, "lit_time_remaining", Tag.Int(30))
+        level.set_block_entity_value(x, -57, 4, "lit_total_time", Tag.Int(40))
+        level.set_block_entity_value(x, -57, 4, "cooking_total_time", Tag.Int(6))
+        level.set_block_entity_value(x, -57, 4, "Items", Tag.List([furnace_slot(0, "minecraft:cobblestone", 3), furnace_slot(2, "minecraft:stone", 1)]))
+    }
+    for item in 1..=2 {
+        for tick in 1..=9 {
+            run(mut level, 1)
+            for x in 1..=2 {
+                let (spent, total) = (field(level, x, -57, 4, "cooking_time_spent"), field(level, x, -57, 4, "cooking_total_time"))
+                assert(spent == tick % 9 and (tick == 9 or total == 9), "item {item}, tick {tick}: furnace {x} is at {spent} of {total}")
+            }
+        }
+    }
+    quiet(mut level, "asked starts")
+    println("ok asked_starts_side_by_side")
+}
+
 fn blocked_furnace_pause() {
     let f = facts()
     // Keep the stacks plain by giving the test fuel a default burn time.
@@ -4984,6 +5131,7 @@ pub fn main() {
     blocked_furnaces_side_by_side()
     blocked_furnace_pause()
     mixed_furnace_progress()
+    asked_starts_side_by_side()
     blocked_furnace_wakes()
     furnace_timer_writes()
     watched_furnace(facts())
@@ -5044,9 +5192,13 @@ pub fn main() {
             edge_java_reads(facts(), true, eager, local)
         }
     }
-    for eager in [true, false] { refused_edge_reads(facts(), eager) }
+    for eager in [true, false] {
+        refused_edge_reads(facts(), eager)
+        asked_without_room(eager)
+    }
     refused_cart_reads(facts())
     refused_cart_boxes(facts())
+    asked_of_full_carts(facts())
     cooling_hearing()
     empty_receiver_turn()
     first_hopper_timers()

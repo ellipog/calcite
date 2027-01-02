@@ -1,0 +1,165 @@
+module jrt.number_words
+
+// Numbers as somebody types them, each of the smallest of Java's types that holds it, as numeric prompts on Paper
+// 26.4.1 gave them. Paper has Commons Lang read them (Apache License 2.0), whose rules these are.
+
+pub enum Typed {
+    Int(i32)
+    Long(i64)
+    Float(f32)
+    Double(f64)
+    /// The digits with their sign, and what they count by.
+    Whole(String, i32)
+    Decimal(String)
+    NoNumber
+}
+
+/// `0x1F` counts by 16 and `017` by 8. An `L`, `f` or `d` at the end asks for its type, and without one a number with
+/// a point or an exponent is a `Float` if that shows the same as a `Double`.
+pub fn typed_number(text: String) -> Typed {
+    let is_minus = text.starts_with("-")
+    let is_signed = is_minus or text.starts_with("+")
+    let body = if is_signed { text[1..].copy() } else { text.copy() }
+    let bytes = body.to_bytes()
+    if bytes.len() > 1 and bytes[0] == b'0' and not body.contains(".") {
+        if bytes[1] == b'x' or bytes[1] == b'X' {
+            let digits = body[2..].copy()
+            return if digits.is_empty() or digits.to_bytes().any(|b| value(b) > 15) { Typed.NoNumber } else { whole(is_minus, digits, 16) }
+        }
+        if value(bytes[1]) < 10 {
+            return if bytes.any(|b| value(b) > 7) { Typed.NoNumber } else { whole(is_minus, body, 8) }
+        }
+    }
+    var has_point = false
+    var has_exponent = false
+    // Whether a sign may come, right after an `e`.
+    var may_sign = false
+    var has_digit = false
+    var asked = 0u8
+    for (i, b) in bytes.enumerate() {
+        if value(b) < 10 {
+            has_digit = true
+            may_sign = false
+            continue
+        }
+        let is_last = i + 1 == bytes.len()
+        match b {
+            b'.' => {
+                if has_point or has_exponent {
+                    return Typed.NoNumber
+                }
+                has_point = true
+            },
+            b'e' | b'E' => {
+                if has_exponent or not has_digit or is_last {
+                    return Typed.NoNumber
+                }
+                has_exponent = true
+                may_sign = true
+            },
+            b'+' | b'-' => {
+                if not may_sign or is_last {
+                    return Typed.NoNumber
+                }
+                may_sign = false
+                has_digit = false
+            },
+            b'f' | b'F' | b'd' | b'D' | b'l' | b'L' => {
+                if not is_last or may_sign {
+                    return Typed.NoNumber
+                }
+                asked = b | 0x20
+            },
+            _ => return Typed.NoNumber,
+        }
+    }
+    if not has_digit or may_sign {
+        return Typed.NoNumber
+    }
+    let plain = if asked == 0 { body.copy() } else { body[..body.len() - 1].copy() }
+    if asked == b'l' {
+        if has_point or has_exponent or (is_signed and not is_minus) {
+            return Typed.NoNumber
+        }
+        return match whole(is_minus, plain, 10) {
+            Int(n) => Typed.Long(i64(n)),
+            Long(n) => Typed.Long(n),
+            Whole(digits, base) => Typed.Whole(digits.copy(), base),
+            _ => Typed.NoNumber,
+        }
+    }
+    if asked == 0 and not has_point and not has_exponent {
+        return whole(is_minus, plain, 10)
+    }
+    let said = if is_minus { "-{plain}" } else { plain.copy() }
+    let (digits, _) = parts(plain)
+    // A `0` that isn't one is too small for its type.
+    let f = f32.parse(padded(said)) ?? f32.INFINITY
+    let has_float = f.is_finite() and (f != 0.0 or digits.is_empty())
+    let d = f64.parse(padded(said)) ?? f64.INFINITY
+    let has_double = d.is_finite() and (d != 0.0 or digits.is_empty())
+    if has_float and (asked == b'f' or (asked == 0 and parts("{f}") == parts("{d}"))) {
+        return Typed.Float(f)
+    }
+    if has_double and (asked != 0 or parts("{d}") == parts(plain)) {
+        return Typed.Double(d)
+    }
+    return Typed.Decimal(said)
+}
+
+// What a digit counts, by its sign, and 99 for what isn't one.
+fn value(b: u8) -> u8 {
+    return match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 99,
+    }
+}
+
+fn whole(is_minus: bool, digits: String, base: i32) -> Typed {
+    let by = u64.wrap(base)
+    var n: u64 = 0
+    for b in digits.to_bytes() {
+        let v = u64(value(b))
+        if n > (u64.MAX - v) / by {
+            return Typed.Whole(if is_minus { "-{digits}" } else { digits.copy() }, base)
+        }
+        n = n * by + v
+    }
+    // One that counts by 16 is taken without its sign.
+    let more: u64 = if is_minus and base != 16 { 1 } else { 0 }
+    let signed = i64.wrap(if is_minus and n > 0 { u64.MAX - n + 1 } else { n })
+    if n <= 0x7FFF_FFFF + more {
+        return Typed.Int(i32.wrap(signed))
+    }
+    if n <= 0x7FFF_FFFF_FFFF_FFFF + more {
+        return Typed.Long(signed)
+    }
+    return Typed.Whole(if is_minus { "-{digits}" } else { digits.copy() }, base)
+}
+
+// With a digit on both sides of its point.
+fn padded(said: String) -> String {
+    var out = said.replace("-.", "-0.")
+    if out.starts_with(".") {
+        out = "0{out}"
+    }
+    return if out.ends_with(".") { "{out}0" } else { out.replace(".e", ".0e").replace(".E", ".0E") }
+}
+
+// The digits that count in a number without its sign, and the place of its point after them.
+fn parts(text: String) -> (String, i64) {
+    let lower = text.trim_prefix("-").to_lower_root()
+    let (number, power) = lower.split_once("e") ?? (lower.copy(), String("0"))
+    let (before, after) = number.split_once(".") ?? (number.copy(), String())
+    let all = "{before}{after}"
+    let bytes = all.to_bytes()
+    let from = bytes.position(|b| b != b'0') else return (String(), 0)
+    var to = bytes.len()
+    while bytes[to - 1] == b'0' {
+        to -= 1
+    }
+    let up = i64.parse(power.trim_prefix("+")) ?? 0
+    return (all[from..to].copy(), up - i64.wrap(after.len()) + i64.wrap(bytes.len() - to))
+}

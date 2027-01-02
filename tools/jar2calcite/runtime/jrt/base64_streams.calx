@@ -1,0 +1,258 @@
+module jrt.base64_streams
+
+import jrt.base.{Ref, Thrown}
+import jrt.base64.{KIND, MIME, decoded, encoded_on, worth}
+import jrt.buffers.{position, set_position, take_bytes, wrap}
+import jrt.charsets.{new_byte_array}
+import jrt.classes.{ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, BASE64_IN, BASE64_OUT, INDEX_OUT_OF_BOUNDS_EXCEPTION, IOEXCEPTION}
+import jrt.vm.{Vm}
+
+// `Base64` of buffers and of streams.
+
+//@ java/util/Base64$Encoder.encode(Ljava/nio/ByteBuffer;)Ljava/nio/ByteBuffer;
+pub fn encode_buffer(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    let bytes = try take_bytes(mut vm, from, i32.MAX)
+    try vm.need(bytes.len(), 2)
+    var in_this: usize = 0
+    let out = try encoded_on(vm, this, bytes, mut in_this)
+    let array = new_byte_array(mut vm, out)
+    return try wrap(mut vm, array)
+}
+
+//@ java/util/Base64$Decoder.decode(Ljava/nio/ByteBuffer;)Ljava/nio/ByteBuffer;
+pub fn decode_buffer(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    let at = try position(vm, from)
+    let bytes = try take_bytes(mut vm, from, i32.MAX)
+    match decoded(mut vm, this, bytes) {
+        ok(out) => {
+            let array = new_byte_array(mut vm, out)
+            return try wrap(mut vm, array)
+        },
+        err(e) => {
+            // It's as if nothing was read then.
+            _ = try set_position(mut vm, from, at)
+            fail e
+        },
+    }
+}
+
+// Writing. A filter's own numbers come first: whether it's closed is one.
+const INNER: usize = 0
+const CODER: usize = 1
+const OUT_CLOSED: usize = 0
+const WAITING: usize = 2
+const HOW_MANY: usize = 3
+const IN_LINE: usize = 4
+
+//@ java/util/Base64$Encoder.wrap(Ljava/io/OutputStream;)Ljava/io/OutputStream;
+pub fn wrap_output(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(to)
+    let o = vm.new_object(BASE64_OUT)
+    vm.put_r(o, INNER, to)
+    vm.put_r(o, CODER, this)
+    return o
+}
+
+// Three bytes at a time, and what's left waits for more, unless it's the end.
+fn write_on(vm: mut Vm, this: Ref, bytes: List<u8>, is_end: bool) ! Thrown {
+    let coder = try vm.get_r(this, CODER)
+    let held = vm.peek_l(this, WAITING)
+    var all: List<u8> = []
+    for k in (0..vm.peek_i(this, HOW_MANY)).rev() {
+        all.push(u8.wrap(held >> (k * 8)))
+    }
+    all.extend(bytes)
+    let whole = if is_end { all.len() } else { all.len() / 3 * 3 }
+    var rest: i64 = 0
+    for b in all[whole..] {
+        rest = (rest << 8) | i64(b)
+    }
+    vm.put_l(this, WAITING, rest)
+    vm.put_i(this, HOW_MANY, i32.wrap(all.len() - whole))
+    if whole == 0 {
+        return
+    }
+    var in_line = usize.wrap(vm.peek_i(this, IN_LINE))
+    let out = try encoded_on(vm, coder, all[..whole].copy(), mut in_line)
+    vm.put_i(this, IN_LINE, i32.wrap(in_line))
+    let n = i32.wrap(out.len())
+    let array = new_byte_array(mut vm, out)
+    let inner = vm.peek_r(this, INNER)
+    try (vm.hooks.write_bytes)(mut vm, inner, array, 0, n)
+}
+
+fn check_open(vm: mut Vm, is_closed: bool) ! Thrown {
+    if is_closed {
+        fail vm.raise(IOEXCEPTION, "Stream is closed")
+    }
+}
+
+//@ java/util/Base64$EncOutputStream.write([BII)V
+pub fn write_some(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    let is_closed = (try vm.get_l(this, OUT_CLOSED)) != 0
+    try check_open(mut vm, is_closed)
+    let n = try vm.array_length(from)
+    if off < 0 or len < 0 or len > n - off {
+        fail vm.raise_plain(ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION)
+    }
+    var bytes: List<u8> = []
+    for i in off..off + len {
+        bytes.push(u8.wrap(try vm.load_b(from, i)))
+    }
+    try write_on(mut vm, this, bytes, false)
+}
+
+//@ java/util/Base64$EncOutputStream.write(I)V
+pub fn write_one(vm: mut Vm, this: Ref, b: i32) ! Thrown {
+    let is_closed = (try vm.get_l(this, OUT_CLOSED)) != 0
+    try check_open(mut vm, is_closed)
+    try write_on(mut vm, this, [u8.wrap(b)], false)
+}
+
+//@ java/util/Base64$EncOutputStream.close()V
+pub fn close_output(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_l(this, OUT_CLOSED)) != 0 {
+        return
+    }
+    vm.put_l(this, OUT_CLOSED, 1)
+    try write_on(mut vm, this, [], true)
+    let inner = vm.peek_r(this, INNER)
+    try (vm.hooks.close)(mut vm, inner)
+}
+
+// Reading.
+const BITS: usize = 0
+const COUNT: usize = 1
+const AT_END: usize = 2
+const IN_CLOSED: usize = 3
+
+//@ java/util/Base64$Decoder.wrap(Ljava/io/InputStream;)Ljava/io/InputStream;
+pub fn wrap_input(vm: mut Vm, this: Ref, from: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(from)
+    let o = vm.new_object(BASE64_IN)
+    vm.put_r(o, INNER, from)
+    vm.put_r(o, CODER, this)
+    return o
+}
+
+fn broken(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(IOEXCEPTION, message)
+}
+
+// The next bytes: up to three, and none at the end. It reads the stream behind it no further than it has to.
+fn next_bytes(vm: mut Vm, this: Ref) -> List<u8> ! Thrown {
+    let inner = try vm.get_r(this, INNER)
+    let kind = try vm.get_i(vm.peek_r(this, CODER), KIND)
+    var held = 0
+    var count = 0
+    while vm.peek_i(this, AT_END) == 0 {
+        let c = try (vm.hooks.read_byte)(mut vm, inner)
+        if c < 0 {
+            vm.put_i(this, AT_END, 1)
+            if count == 1 {
+                fail broken(mut vm, "Base64 stream has one un-decoded dangling byte.")
+            }
+            break
+        }
+        let v = worth(u8.wrap(c), kind)
+        if v >= 0 {
+            held = (held << 6) | v
+            count += 1
+            if count == 4 {
+                return [u8.wrap(held >> 16), u8.wrap(held >> 8), u8.wrap(held)]
+            }
+            continue
+        }
+        if c == 61 {
+            vm.put_i(this, AT_END, 1)
+            // Two characters need two `=`, and three need one.
+            if count < 2 or (count == 2 and not try has_second(mut vm, inner, kind)) {
+                // Java has how many bits are missing from three bytes.
+                fail broken(mut vm, "Illegal base64 ending sequence:{24 - 6 * count}")
+            }
+            break
+        }
+        if kind != MIME {
+            fail broken(mut vm, "Illegal base64 character 0x{c:x}")
+        }
+    }
+    return match count {
+        2 => [u8.wrap(held >> 4)],
+        3 => [u8.wrap(held >> 10), u8.wrap(held >> 2)],
+        _ => [],
+    }
+}
+
+// A line of a mail can end between the two.
+fn has_second(vm: mut Vm, inner: Ref, kind: i32) -> bool ! Thrown {
+    loop {
+        let c = try (vm.hooks.read_byte)(mut vm, inner)
+        if c == 61 {
+            return true
+        }
+        if c < 0 or kind != MIME or worth(u8.wrap(c), kind) >= 0 {
+            return false
+        }
+    }
+}
+
+//@ java/util/Base64$DecInputStream.read([BII)I
+pub fn read_some(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
+    let is_closed = (try vm.get_i(this, IN_CLOSED)) != 0
+    try check_open(mut vm, is_closed)
+    let n = try vm.array_length(to)
+    if off < 0 or len < 0 or len > n - off {
+        fail vm.raise_plain(INDEX_OUT_OF_BOUNDS_EXCEPTION)
+    }
+    var done = 0
+    while done < len {
+        // What the last read had no room for comes first.
+        var waiting = vm.peek_i(this, COUNT)
+        var bits = vm.peek_i(this, BITS)
+        if waiting == 0 {
+            let bytes = try next_bytes(mut vm, this)
+            if bytes.is_empty() {
+                break
+            }
+            for b in bytes {
+                bits = (bits << 8) | i32(b)
+            }
+            waiting = i32.wrap(bytes.len())
+        }
+        while waiting > 0 and done < len {
+            waiting -= 1
+            try vm.store_b(to, off + done, bits >> (waiting * 8))
+            done += 1
+        }
+        vm.put_i(this, BITS, bits)
+        vm.put_i(this, COUNT, waiting)
+    }
+    return if done == 0 and len > 0 { -1 } else { done }
+}
+
+//@ java/util/Base64$DecInputStream.read()I
+pub fn read_one(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let one = new_byte_array(mut vm, [0])
+    let n = try read_some(mut vm, this, one, 0, 1)
+    return if n < 0 { -1 } else { (try vm.load_b(one, 0)) & 0xFF }
+}
+
+//@ java/util/Base64$DecInputStream.available()I
+pub fn available(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let is_closed = (try vm.get_i(this, IN_CLOSED)) != 0
+    try check_open(mut vm, is_closed)
+    let inner = vm.peek_r(this, INNER)
+    return try (vm.hooks.available)(mut vm, inner)
+}
+
+//@ java/util/Base64$DecInputStream.close()V
+pub fn close_input(vm: mut Vm, this: Ref) ! Thrown {
+    if (try vm.get_i(this, IN_CLOSED)) != 0 {
+        return
+    }
+    vm.put_i(this, IN_CLOSED, 1)
+    let inner = vm.peek_r(this, INNER)
+    try (vm.hooks.close)(mut vm, inner)
+}

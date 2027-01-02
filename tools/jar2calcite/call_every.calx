@@ -1,0 +1,677 @@
+module tools.jar2calcite.call_every
+
+import std.env.{args, variable}
+import std.fs.{is_file, list, make_dir_all, read_text, write}
+import std.path
+import std.process.{Command, exit}
+import tools.jar2calcite.classfile.{signature}
+import tools.jar2calcite.emit.{write as write_program}
+import tools.jar2calcite.every.bridges.{unreached}
+import tools.jar2calcite.every.javadoc.{Fact, Facts, above, as_linked, names_in, read_facts, top_level}
+import tools.jar2calcite.every.parents.{other_parents}
+import tools.jar2calcite.every.report.{report}
+import tools.jar2calcite.every.whole.{whole}
+import tools.jar2calcite.flow.{Names}
+import tools.jar2calcite.library.{Lib, LibFn, VmUse, read_library, word_parts}
+import tools.jar2calcite.loaders.{new_world}
+import tools.jar2calcite.maven.{open_store}
+import tools.jar2calcite.reflect.{build}
+import tools.repo.{root}
+
+// Calls every method of the Java library once, with good values, and says which don't work.
+//
+// Every object is an untyped `Ref`, so a function that takes one kind for another isn't an error to the
+// compiler, and only shows once something calls it. This writes a program that calls each method a `//@`
+// line names, in a process of its own, on the stand-in for a server that the library's tests use:
+//
+// - `every/run/*.calx` is that program. It makes the objects by calling what makes them, over and over,
+//   until no call gives a class it has none of.
+// - `OUT/calls` has a line for each method: what it takes, which classes have it, and what the Javadoc
+//   says of it, from `every/facts.calx`.
+// - In the copy of the library that it runs, each field an object is asked for has to be one its class has.
+//   Without that, a function that takes an `EntityType` for a `NamespacedKey` reads its neighbour's.
+// - Where the library calls the plugin, such as a `Consumer`, there are classes made for it that check
+//   what they're given.
+
+const HELP: str = #"
+Calls every method of the converter's Java library and says which don't work.
+
+  calx run --release tools/jar2calcite/call_every.calx -- OUT [--facts FILE] [--only WORD] [--all] [--bad]
+      Writes the program in the folder OUT, builds it and runs it. OUT/report.txt has what it found, the
+      worst first. FILE is what every/facts.calx made of the Javadoc: without it, what a list holds and
+      what's never null isn't checked. --only is for the methods with WORD in their name, and --all for an
+      object of each class that has the method in place of three. With --bad all that works is called again
+      with a null, and then with something of another class, in the place of each of its values.
+  --report OUT
+      Writes the report again from the last run.
+  --facts FILE --bridges
+      Runs nothing. Says which methods the Javadoc has a class give a nearer type for, where the library
+      doesn't answer a call that asks for one of the two.
+  --facts FILE --parents
+      Runs nothing. Says which of the library's classes extend or implement something else than in the Javadoc.
+  --facts FILE --whole
+      Runs nothing. Writes `whole.txt`, the classes that have every name the Javadoc gives them, and says
+      what the others lack.
+"#
+
+const RUNTIME: str = "tools/jar2calcite/runtime"
+/// The classes that have every name their Javadoc has, which the converter reads.
+const WHOLE: str = "tools/jar2calcite/whole.txt"
+const RUN: str = "tools/jar2calcite/every/run"
+/// How many calls a function of the program has. A larger one takes clang much longer.
+const AT_ONCE: usize = 250
+
+fn main() {
+    if let err(e) = run() {
+        eprintln("call_every: {e}")
+        exit(1)
+    }
+}
+
+fn run() ! Error {
+    let given = args()
+    var facts = String()
+    var out = String()
+    var rest: List<String> = []
+    var i: usize = 0
+    while i < given.len() {
+        if given[i] == "--facts" and i + 1 < given.len() {
+            facts = given[i + 1].copy()
+            i += 1
+        } else if given[i] == "--only" and i + 1 < given.len() {
+            rest.extend(["--only", given[i + 1].copy()])
+            i += 1
+        } else if given[i] == "--report" and i + 1 < given.len() {
+            println(try report(given[i + 1], try own_text("../known.txt")))
+            return
+        } else if given[i] == "--bridges" {
+            let lib = try read_library(path.join(root(), "tools/jar2calcite/runtime"))
+            for line in try unreached(lib, facts) {
+                println(line)
+            }
+            return
+        } else if given[i] == "--parents" {
+            let lib = try read_library(path.join(root(), "tools/jar2calcite/runtime"))
+            for line in try other_parents(lib, facts) {
+                println(line)
+            }
+            return
+        } else if given[i] == "--whole" {
+            let lib = try read_library(path.join(root(), "tools/jar2calcite/runtime"))
+            let (text, lacking) = try whole(lib, facts)
+            try write(path.join(root(), WHOLE), text.to_bytes())
+            for line in lacking {
+                println(line)
+            }
+            return
+        } else if given[i] == "--all" or given[i] == "--bad" {
+            rest.push(given[i].copy())
+        } else if out.is_empty() and not given[i].starts_with("-") {
+            out = given[i].copy()
+        } else {
+            eprintln(HELP.trim())
+            exit(2)
+        }
+        i += 1
+    }
+    if out.is_empty() {
+        println(HELP.trim())
+        return
+    }
+    let written = try write_all(out, facts)
+    println(written)
+    let binary = path.join(out, "every_program")
+    let calx = variable("CALX_BIN") ?? "calx"
+    try Command.new(calx).args(["build", path.join(out, "code/every.calx"), "-o", binary.copy()]).run()
+    var words: List<String> = [path.join(out, "calls"), path.join(out, "results")]
+    words.extend(rest)
+    try Command.new(binary).args(words).run()
+    println(try report(out, try own_text("../known.txt")))
+}
+
+/// A method, or a static field, and the function that answers for it.
+struct Method {
+    key: String
+    f: LibFn
+    owner: String
+    name: String
+    desc: String
+    params: List<String>
+    result: String
+    /// `static`, `on` an object, `new`, `field`, or `any` for every field of a class.
+    how: str
+}
+
+// Writes the library, the calls and the plan, and says how many there are.
+fn write_all(out: String, facts: String) -> String ! Error {
+    let folder = path.join(out, "code")
+    let library = path.join(out, "library")
+    let runtime = path.join(root(), RUNTIME)
+    let plain = try read_library(runtime)
+    for part in ["classes", "jrt"] {
+        try make_dir_all(path.join(library, part))
+        for name in try list(path.join(runtime, part)) {
+            let text = (try read_text(path.join(path.join(runtime, part), name))) else fail "{name} isn't UTF-8"
+            try put(path.join(path.join(library, part), name), if name == "vm.calx" { try checked_vm(text) } else { text })
+        }
+    }
+    try put(path.join(library, "jrt/every_pool.calx"), try own_text("every_pool.calx"))
+    let told = if facts.is_empty() { Facts() } else { try read_facts(facts) }
+    let (classes, fakes, hooks) = try stand_ins(plain, told)
+    try put(path.join(library, "classes/zz_every.txt"), classes)
+    try put(path.join(library, "jrt/every_fakes.calx"), fakes)
+
+    let lib = try read_library(library)
+    let copied = lib.copy()
+    let methods = try methods_of(copied)
+    let takers = takers_of(methods)
+    let written = try write_program(try build(lib, try new_world(open_store()), [], Names {}), [], [])
+    for (name, text) in copied.files {
+        try put(path.join(folder, name), asking(name, text, takers))
+    }
+    var numbers: Map<String, i32> = Map()
+    for (name, text) in written.files {
+        if name == "jrt/classes.calx" {
+            numbers = class_numbers(text)
+        }
+        try put(path.join(folder, name), text)
+    }
+    for name in try list(path.join(root(), RUN)) {
+        if name != "every_pool.calx" {
+            try put(path.join(folder, name), try own_text(name))
+        }
+    }
+
+    let count = (methods.len() + AT_ONCE - 1) / AT_ONCE
+    for k in 0..count {
+        try put(path.join(folder, "every_calls_{k}.calx"), calls_text(copied, numbers, methods, k))
+    }
+    var arms = String()
+    for k in 0..count {
+        arms.push_str("        {k} => return try every_calls_{k}.call(mut _vm, _n, _name, _r, _p),\n")
+    }
+    var imports = String()
+    for k in 0..count {
+        imports.push_str("import every_calls_{k}\n")
+    }
+    try put(path.join(folder, "every_calls.calx"), "// Generated by tools/jar2calcite/call_every.calx. Do not edit.\n{imports}import every_types.\{Got\}\nimport jrt.base.\{Ref, Thrown\}\nimport jrt.vm.\{Vm\}\n\n/// Calls the method with the number `_n`.\npub fn call(_vm: mut Vm, _n: i32, _name: String, _r: List<Ref>, _p: List<i64>) -> Got ! Thrown \{\n    match _n / {AT_ONCE} \{\n{arms}        _ => return Got.V,\n    \}\n\}\n")
+    var plan = plan_text(copied, methods, told)
+    for t in takers {
+        plan.push_str("R\t{t.name}\t{t.kinds.map(|k| k.join(" ")).join("\t")}\n")
+    }
+    plan.push_str(hooks)
+    try put(path.join(out, "calls"), plan)
+    return "{methods.len()} methods and fields, {told.methods.len()} names in the Javadoc"
+}
+
+/// What a function of the library's asks first.
+const MEETS: str = ##"
+    pub fn meets(self, n: usize, all: List<Ref>) {
+        var met = unsafe { Global<Met>.take() } else return
+        for (i, o) in all.enumerate() {
+            let class = if o.id == 0 { -1 } else { self.class_at(o) }
+            if class < 0 or met.classes[n][i].is_empty() or met.classes[n][i].any(|k| self.extends(class, k)) or met.told.contains(n * 64 + i) {
+                continue
+            }
+            met.told.insert(n * 64 + i)
+            eprintln("K\t{met.names[n]}\t{i}\t{self.classes[usize.wrap(class)].name}\t{met.names[met.last]}")
+        }
+        met.last = n
+        unsafe { Global.put(met) }
+    }
+"##
+
+// Writes a file unless it has that text already, so a build only does what changed.
+fn put(file: String, text: String) ! Error {
+    try make_dir_all(path.parent_dir(file) ?? ".")
+    if is_file(file) {
+        if let had = try read_text(file) {
+            if had == text {
+                return
+            }
+        }
+    }
+    try write(file, text.to_bytes())
+}
+
+fn own_text(name: String) -> String ! Error {
+    let text = (try read_text(path.join(path.join(root(), RUN), name))) else fail "{name} isn't UTF-8"
+    return text
+}
+
+/// A function of the library's that takes objects, `players.get_name`, and which classes its `//@` lines say
+/// each of them is of. An array's are left empty, and so is what can be anything.
+struct Taker {
+    name: String
+    kinds: List<List<String>>
+}
+
+fn takers_of(methods: List<Method>) -> List<Taker> {
+    var out: List<Taker> = []
+    var place: Map<String, usize> = Map()
+    for m in methods {
+        if m.how == "any" or m.how == "field" {
+            continue
+        }
+        var given: List<String> = if m.how == "static" { [] } else { [m.owner.copy()] }
+        for p in m.params {
+            if p.starts_with("L") {
+                given.push(p[1..p.len() - 1].copy())
+            } else if p.starts_with("[") {
+                given.push("java/lang/Object")
+            }
+        }
+        if given.is_empty() {
+            continue
+        }
+        let name = "{m.f.module_name}.{m.f.name}"
+        if not place.contains(name) {
+            place.insert(name.copy(), out.len())
+            out.push(Taker { name: name.copy(), kinds: given.map(|_| List<String>()) })
+        }
+        let at = place[name]
+        for (i, kind) in given.enumerate() {
+            if i < out[at].kinds.len() and not out[at].kinds[i].contains(kind) {
+                out[at].kinds[i].push(kind.copy())
+            }
+        }
+    }
+    for i in 0..out.len() {
+        for k in 0..out[i].kinds.len() {
+            if out[i].kinds[k].any(|x| x == "java/lang/Object") {
+                out[i].kinds[k] = []
+            }
+        }
+    }
+    return out
+}
+
+// A module of the library whose functions ask first whether the objects they're given are of the classes that
+// their `//@` lines say. A read of a field can't tell: another class may have as many.
+fn asking(file: String, text: String, takers: List<Taker>) -> String {
+    if not file.starts_with("jrt/") {
+        return text.copy()
+    }
+    let module_name = file["jrt/".len()..].trim_suffix(".calx").copy()
+    var out: List<String> = []
+    for line in text.lines() {
+        out.push(line.copy())
+        if not line.starts_with("pub fn ") or not line.ends_with("\{") {
+            continue
+        }
+        let open = line.find("(") else continue
+        let name = "{module_name}.{line["pub fn ".len()..open]}"
+        let n = takers.position(|t| t.name == name) else continue
+        var depth = 0
+        var close = open
+        for (i, b) in line.to_bytes().enumerate() {
+            if b == b'(' {
+                depth += 1
+            } else if b == b')' {
+                depth -= 1
+                if depth == 0 {
+                    close = i
+                    break
+                }
+            }
+        }
+        var machine = String()
+        var refs: List<String> = []
+        for one in top_level(line[open + 1..close].copy()) {
+            let (called, kind) = one.split_once(":") ?? (String(), String())
+            if kind.trim() == "Ref" {
+                refs.push(called.trim().copy())
+            } else if kind.trim() == "Vm" or kind.trim() == "mut Vm" {
+                machine = called.trim().copy()
+            }
+        }
+        if not machine.is_empty() and refs.len() == takers[n].kinds.len() {
+            out.push("    {machine}.meets({n}, [{refs.join(", ")}])")
+        }
+    }
+    return "{out.join("\n")}\n"
+}
+
+/// The machine with a check on every field, and what the stand-ins need.
+fn checked_vm(text: String) -> String ! Error {
+    var out = text.copy()
+    for (from, to) in [
+        ("import jrt.waits.\{Frame, Waits\}\n", "import jrt.waits.\{Frame, Waits\}\nimport jrt.every_pool.\{Met, Pool\}\nimport std.memory.\{Global\}\n"),
+        ("pub struct Vm \{\n", "pub struct Vm \{\n    pub pool: Pool = Pool()\n    /// What a stand-in does: it's told which method it is, itself and what it's given.\n    pub every: (fn(mut Vm, str, Ref, List<Ref>, List<i64>) -> (Ref, i64) ! Thrown)? = none\n"),
+        ("    pub fn peek_r(self, o: Ref, at: usize) -> Ref \{\n", "    fn has_field(self, o: Ref, at: usize, of_refs: bool) \{\n        let c = self.class_at(o)\n        if c < 0 \{\n            panic(\"NO FIELD: \{if of_refs \{ \"reference\" \} else \{ \"number\" \}\} \{at\} of an object that's gone\")\n        \}\n        let info = self.classes[usize.wrap(c)].copy()\n        let n = if of_refs \{ info.refs \} else \{ info.prims \}\n        if o.id != 0 and at >= n \{\n            panic(\"NO FIELD: \{if of_refs \{ \"reference\" \} else \{ \"number\" \}\} \{at\} of \{info.name\}, which has \{n\}\")\n        \}\n    \}\n\n    pub fn peek_r(self, o: Ref, at: usize) -> Ref \{\n        self.has_field(o, at, true)\n"),
+        ("    pub fn peek_l(self, o: Ref, at: usize) -> i64 \{\n", "    pub fn peek_l(self, o: Ref, at: usize) -> i64 \{\n        self.has_field(o, at, false)\n"),
+        ("    pub fn put_r(mut self, o: Ref, at: usize, v: Ref) \{\n", "    pub fn put_r(mut self, o: Ref, at: usize, v: Ref) \{\n        self.has_field(o, at, true)\n"),
+        ("    pub fn put_l(mut self, o: Ref, at: usize, v: i64) \{\n", "    pub fn put_l(mut self, o: Ref, at: usize, v: i64) \{\n        self.has_field(o, at, false)\n"),
+        ("    pub fn cast(self, o: Ref, class: i32) -> Ref ! Thrown \{\n", "    // The check on classes.\n\n    pub fn cast(self, o: Ref, class: i32) -> Ref ! Thrown \{\n"),
+    ] {
+        if not out.contains(from) {
+            fail "jrt/vm.calx has no `{from.trim()}` to put a check in"
+        }
+        out = out.replace(from, to)
+    }
+    return out.replace("    // The check on classes.\n", MEETS)
+}
+
+/// A class for each interface the library calls the plugin through, what each of its methods does, and the
+/// plan's lines on those methods.
+fn stand_ins(lib: Lib, facts: Facts) -> (String, String, String) ! Error {
+    var hooks = String()
+    var classes = String("# Generated by tools/jar2calcite/call_every.calx. Do not edit.\n")
+    var functions = String()
+    var owners: List<String> = []
+    for h in lib.hooks {
+        if not h.is_exact and lib.by_name.contains(h.owner) and not owners.contains(h.owner) {
+            owners.push(h.owner.copy())
+        }
+    }
+    // What the library takes and never calls itself is a class of its own here too.
+    for c in lib.classes {
+        if c.is_interface and c.name.starts_with("java/util/function/") and not owners.contains(c.name) {
+            owners.push(c.name.copy())
+        }
+    }
+    owners.sort()
+    var n = 0
+    for (k, owner) in owners.enumerate() {
+        let c = lib.classes[lib.by_name[owner]].copy()
+        if not c.is_interface {
+            continue
+        }
+        classes.push_str("class every/{owner} as EVERY_{k} < {owner}\n")
+        let ups = above(lib, owner)
+        var had = Set<String>()
+        for h in lib.hooks {
+            if h.is_exact or not ups.contains(h.owner) or had.contains("{h.name}{h.desc}") {
+                continue
+            }
+            had.insert("{h.name}{h.desc}")
+            let sig = try signature(h.desc)
+            let said = facts.of(lib, owner, h.name, sig.params)
+            // What the interface does by itself is tried as well, but not in place of what a plugin has to write.
+            var is_own = false
+            if let one = said {
+                is_own = facts.is_interface(h.owner) and not one.modifiers.contains("default") and not one.modifiers.contains("static")
+            }
+            if lib.find(owner, h.name, h.desc) != none and not is_own {
+                continue
+            }
+            var takes = String()
+            var refs: List<String> = []
+            var numbers: List<String> = []
+            for (i, p) in sig.params.enumerate() {
+                let kind = calx_type(p)
+                takes.push_str(", a{i}: {kind}")
+                match p.byte_at(0) {
+                    b'Z' => numbers.push("if a{i} \{ 1 \} else \{ 0 \}"),
+                    b'J' => numbers.push("a{i}"),
+                    b'F' => numbers.push("i64(a{i}.to_bits())"),
+                    b'D' => numbers.push("i64.wrap(a{i}.to_bits())"),
+                    b'B' | b'S' | b'C' | b'I' => numbers.push("i64(a{i})"),
+                    _ => refs.push("a{i}"),
+                }
+            }
+            let gives = calx_type(sig.result)
+            let shape: String = match sig.result.byte_at(0) {
+                b'V' => "_ = try answer(mut vm, NAME, this, REFS, NUMBERS)",
+                b'Z' => "return (try answer(mut vm, NAME, this, REFS, NUMBERS)).1 != 0",
+                b'J' => "return (try answer(mut vm, NAME, this, REFS, NUMBERS)).1",
+                b'F' => "return f32.from_bits(u32.wrap((try answer(mut vm, NAME, this, REFS, NUMBERS)).1))",
+                b'D' => "return f64.from_bits(u64.wrap((try answer(mut vm, NAME, this, REFS, NUMBERS)).1))",
+                b'B' | b'S' | b'C' | b'I' => "return {gives}.wrap((try answer(mut vm, NAME, this, REFS, NUMBERS)).1)",
+                _ => "return (try answer(mut vm, NAME, this, REFS, NUMBERS)).0",
+            }
+            let types: String = if let one = said { "\\t{one.types}\\t{one.result}" } else { "" }
+            hooks.push_str("H\t{owner}\t{h.owner}.{h.name}{h.desc}{types.replace("\\t", "\t")}\n")
+            let back = shape.replace("NAME", "\"{h.owner}.{h.name}{h.desc}{types}\"").replace("REFS", "[{refs.join(", ")}]").replace("NUMBERS", "[{numbers.join(", ")}]")
+            functions.push_str("\n//@ every/{owner}.{h.name}{h.desc}\npub fn stand_in_{n}(vm: mut Vm, this: Ref{takes}){if gives.is_empty() { String() } else { " -> {gives}" }} ! Thrown \{\n    {back}\n\}\n")
+            n += 1
+        }
+    }
+    return (classes, "module jrt.every_fakes\n\nimport jrt.base.\{NULL, Ref, Thrown\}\nimport jrt.vm.\{Vm\}\n\n// Generated by tools/jar2calcite/call_every.calx. Do not edit.\n\nfn answer(vm: mut Vm, which: str, this: Ref, refs: List<Ref>, numbers: List<i64>) -> (Ref, i64) ! Thrown \{\n    let f = vm.every else return (NULL, 0)\n    return try f(mut vm, which, this, refs, numbers)\n\}\n{functions}", hooks)
+}
+
+fn calx_type(desc: String) -> str {
+    return match desc.byte_at(0) {
+        b'Z' => "bool",
+        b'B' => "i8",
+        b'S' => "i16",
+        b'C' => "u16",
+        b'I' => "i32",
+        b'J' => "i64",
+        b'F' => "f32",
+        b'D' => "f64",
+        b'V' => "",
+        _ => "Ref",
+    }
+}
+
+fn class_numbers(text: String) -> Map<String, i32> {
+    var out: Map<String, i32> = Map()
+    for line in text.lines() {
+        if let (name, number) = line.trim_prefix("pub const ").copy().split_once(": i32 = ") {
+            out.insert(name, i32.parse(number) ?? -1)
+        }
+    }
+    return out
+}
+
+fn methods_of(lib: Lib) -> List<Method> ! Error {
+    var out: List<Method> = []
+    for (key, f) in lib.functions {
+        if key.starts_with("every/") {
+            continue
+        }
+        if let open = key.find("(") {
+            let dot = key[..open].find_last(".") else fail "{key} has no class"
+            let sig = try signature(key[open..].copy())
+            let name = key[dot + 1..open].copy()
+            var how: str = "static"
+            if name == "<init>" {
+                how = "new"
+            } else if f.takes == sig.params.len() + 1 {
+                how = "on"
+            }
+            out.push(Method { key: key.copy(), f: f.copy(), owner: key[..dot].copy(), name: name, desc: key[open..].copy(), params: sig.params, result: sig.result, how: how })
+        } else {
+            let colon = key.find(":") else fail "{key} isn't a field"
+            let dot = key[..colon].find_last(".") else fail "{key} has no class"
+            let sets = key[..colon].ends_with("=")
+            let desc = key[colon + 1..].copy()
+            var how: str = "field"
+            if key[dot + 1..colon] == "*" {
+                how = "any"
+            } else if sets or f.takes > 0 {
+                how = "on"
+            }
+            out.push(Method { key: key.copy(), f: f.copy(), owner: key[..dot].copy(), name: key[dot + 1..colon].copy(), desc: ":{desc}", params: if sets { [desc.copy()] } else { [] }, result: if sets { "V" } else { desc.copy() }, how: how })
+        }
+    }
+    out.sort_by(|a, b| "{a.f.module_name} {a.key}".cmp("{b.f.module_name} {b.key}"))
+    return out
+}
+
+// The module that calls the methods from `k * AT_ONCE` on.
+fn calls_text(lib: Lib, numbers: Map<String, i32>, methods: List<Method>, k: usize) -> String {
+    var arms = String()
+    var modules: List<String> = []
+    let end = ((k + 1) * AT_ONCE).min(methods.len())
+    for i in k * AT_ONCE..end {
+        let m = methods[i].copy()
+        if not modules.contains(m.f.module_name) {
+            modules.push(m.f.module_name.copy())
+        }
+        var given: List<String> = []
+        if m.f.vm == VmUse.Changes {
+            given.push("mut _vm")
+        } else if m.f.vm == VmUse.Reads {
+            given.push("_vm")
+        }
+        let (class, text) = word_parts(m.f.word)
+        if let name = class {
+            given.push("{numbers.get(lib.classes[lib.by_name[name]].constant) ?? -1}")
+        }
+        if let words = text {
+            given.push("\"{words.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{").replace("\}", "\\\}")}\"")
+        }
+        var refs = 0
+        var plain = 0
+        if m.how == "on" or m.how == "new" {
+            given.push("_r[0]")
+            refs = 1
+        }
+        if m.how == "any" {
+            given.push("_name")
+        }
+        for p in m.params {
+            let c = p.byte_at(0)
+            if c == b'L' or c == b'[' {
+                given.push("_r[{refs}]")
+                refs += 1
+                continue
+            }
+            given.push(match c {
+                b'Z' => "_p[{plain}] != 0",
+                b'J' => "_p[{plain}]",
+                b'F' => "f32.from_bits(u32.wrap(_p[{plain}]))",
+                b'D' => "f64.from_bits(u64.wrap(_p[{plain}]))",
+                _ => "{calx_type(p)}.wrap(_p[{plain}])",
+            })
+            plain += 1
+        }
+        let call = "{if m.f.fails { "try " } else { "" }}{m.f.module_name}.{m.f.name}({given.join(", ")})"
+        let result = match m.result.byte_at(0) {
+            b'V' => "\{\n                {call}\n                return Got.V\n            \}",
+            b'Z' => "return Got.I(if {call} \{ 1 \} else \{ 0 \})",
+            b'J' => "return Got.I({call})",
+            b'F' => "return Got.D(f64({call}))",
+            b'D' => "return Got.D({call})",
+            b'L' | b'[' => "return Got.R({call})",
+            _ => "return Got.I(i64({call}))",
+        }
+        arms.push_str("        {i} => {result},\n")
+    }
+    modules.sort()
+    return "// Generated by tools/jar2calcite/call_every.calx. Do not edit.\nimport every_types.\{Got\}\nimport jrt.base.\{Ref, Thrown\}\n{modules.map(|m| "import jrt.{m}\n").join("")}import jrt.vm.\{Vm\}\n\npub fn call(_vm: mut Vm, _n: i32, _name: String, _r: List<Ref>, _p: List<i64>) -> Got ! Thrown \{\n    _vm.touch()\n    match _n \{\n{arms}        _ => return Got.V,\n    \}\n\}\n"
+}
+
+// A line for each call: its number, how, the class, the name, the descriptor, what the Javadoc says can be null
+// and gives, the types it takes with what's in them, its type parameters and its class's, the classes that
+// have it, for `any` the field, and the module it's in. Then one for each class with `S`, its name, its type
+// parameters, and all it is with what's in them.
+fn plan_text(lib: Lib, methods: List<Method>, facts: Facts) -> String {
+    let holders = holders_of(lib, methods)
+    var own_lines = Set<String>()
+    for m in methods {
+        if m.how == "field" {
+            own_lines.insert("{m.owner}.{m.name}{m.desc}")
+        }
+    }
+    var out: List<String> = []
+    for (n, m) in methods.enumerate() {
+        var said = Fact { params: [], modifiers: "", null: "unsaid", result: "", types: "" }
+        if let one = facts.of(lib, m.owner, m.name, m.params) {
+            said = one.copy()
+        }
+        if m.how == "field" {
+            if let all = facts.fields.find(m.owner) {
+                if let at = all.position(|f| f.0 == m.name) {
+                    said.result = all[at].1.copy()
+                }
+            }
+        }
+        let variables = said.modifiers[said.modifiers.find("<") ?? said.modifiers.len()..].copy()
+        var of_class = String()
+        // Only a class of the plugin's makes one with a constructor that's protected.
+        var is_abstract = m.how == "new" and said.modifiers.contains("protected")
+        if let c = facts.classes.find(m.owner) {
+            of_class = c.params.copy()
+            is_abstract = is_abstract or (m.how == "new" and c.modifiers.contains("abstract"))
+        }
+        let start = "{n}\t{if is_abstract { "abstract" } else { m.how }}\t{m.owner}\t{m.name}\t{m.desc}\t{said.null}\t"
+        let end = "\t{said.types}\t{variables}\t{of_class}\t{holders[n]}\t"
+        let module_name = m.f.module_name.copy()
+        if m.how != "any" {
+            out.push("{start}{said.result}{end}\t{module_name}")
+            continue
+        }
+        var names: List<(String, String)> = if let at = lib.by_name.get(m.owner) { lib.classes[at].words.map(|w| (w.copy(), String())) } else { [] }
+        if let all = facts.fields.find(m.owner) {
+            let want = if m.result.starts_with("L") { m.result[1..m.result.len() - 1].copy() } else { as_linked(m.result) }
+            for (name, kind, is_static) in all {
+                if is_static and (kind == want or kind.starts_with("{want}<")) {
+                    if let at = names.position(|x| x.0 == name) {
+                        names[at].1 = kind.copy()
+                    } else {
+                        names.push((name.copy(), kind.copy()))
+                    }
+                }
+            }
+        }
+        for (name, kind) in names {
+            // Some have a line of their own, as an old name for another has.
+            if not own_lines.contains("{m.owner}.{name}{m.desc}") {
+                out.push("{start}{kind}{end}{name}\t{module_name}")
+            }
+        }
+        if names.is_empty() {
+            out.push("{start}{end}\t{module_name}")
+        }
+    }
+    for c in lib.classes {
+        let views = facts.views(lib, c.name).filter(|v| v.contains("<") and not v.contains("?"))
+        if not views.is_empty() {
+            let params = if let f = facts.classes.find(c.name) { names_in(f.params) } else { [] }
+            out.push("S\t{c.name}\t{params.join(",")}\t{views.join(" ; ")}")
+        }
+    }
+    return "{out.join("\n")}\n"
+}
+
+// For each method, the numbers of the classes whose objects have it, as `3,7-9`.
+fn holders_of(lib: Lib, methods: List<Method>) -> List<String> {
+    var by_owner: Map<String, List<usize>> = Map()
+    for (n, m) in methods.enumerate() {
+        if m.how == "on" {
+            if not by_owner.contains(m.owner) {
+                by_owner.insert(m.owner.copy(), [])
+            }
+            by_owner[m.owner].push(n)
+        }
+    }
+    var all: List<List<usize>> = []
+    for _ in methods {
+        all.push([])
+    }
+    for (i, c) in lib.classes.enumerate() {
+        if c.is_interface {
+            continue
+        }
+        var seen = Set<String>()
+        for up in above(lib, c.name) {
+            if let theirs = by_owner.find(up) {
+                for n in theirs {
+                    let name = "{methods[n].name}{methods[n].desc}"
+                    if not seen.contains(name) {
+                        seen.insert(name)
+                        all[n].push(i)
+                    }
+                }
+            }
+        }
+    }
+    return all.map(|xs| ranges(xs))
+}
+
+fn ranges(xs: List<usize>) -> String {
+    var out: List<String> = []
+    var i: usize = 0
+    while i < xs.len() {
+        var end = i
+        while end + 1 < xs.len() and xs[end + 1] == xs[end] + 1 {
+            end += 1
+        }
+        out.push(if end == i { "{xs[i]}" } else { "{xs[i]}-{xs[end]}" })
+        i = end + 1
+    }
+    return out.join(",")
+}

@@ -1,0 +1,325 @@
+/// Shots, casts and meals that a converted plugin refuses on a live server (CAL-2835): what's used up, what
+/// wears, what's heard and which events come, for a bow, a crossbow, a fishing rod and food. It's all as Paper
+/// 26.4.1 has it.
+module test.plugin_java_shots
+
+import protocol.play.{ClientboundSound, ServerboundPlayerAction, ServerboundUseItem}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries, builtin_names}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{RELEASE_USE_ITEM}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+field String way
+enable
+  way = "nothing"
+on EntityShootBowEvent
+  log "shoot", e.getForce(), e.getBow().getType(), e.getConsumable().getType(), e.shouldConsumeItem(), e.getProjectile().isValid()
+  if e.getBow().getType().equals(Material.CROSSBOW)
+    CrossbowMeta held = e.getBow().getItemMeta() as CrossbowMeta
+    if held.hasChargedProjectiles()
+      log "still charged"
+    end
+  end
+  if way.equals("shoot")
+    e.setCancelled(true)
+  end
+  if way.equals("keeps")
+    e.setConsumeItem(false)
+    log "consumes", e.shouldConsumeItem()
+  end
+  if way.equals("other")
+    Location at = e.getEntity().getEyeLocation()
+    e.setProjectile(e.getEntity().getWorld().spawnEntity(at, EntityType.SNOWBALL))
+  end
+on ProjectileLaunchEvent
+  log "launch", e.getEntityType(), e.getEntity().isValid()
+  if way.equals("launch")
+    e.setCancelled(true)
+  end
+on EntityRemoveEvent
+  if e.getCause().toString().equals("PLUGIN")
+    log "removed", e.getEntityType(), e.getEntity().isValid()
+  end
+on PlayerFishEvent
+  log "fish", e.getState(), e.getHook().isValid()
+  if way.equals("fish")
+    e.setCancelled(true)
+  end
+on FoodLevelChangeEvent
+  log "food", e.getFoodLevel(), e.getEntity().getFoodLevel(), e.getItem()
+  if way.equals("food")
+    e.setCancelled(true)
+  end
+command nothing
+  way = "nothing"
+command shoot
+  way = "shoot"
+command keeps
+  way = "keeps"
+command other
+  way = "other"
+command launch
+  way = "launch"
+command fish
+  way = "fish"
+command food
+  way = "food"
+command hook
+  log "hook", Bukkit.getPlayer("Ann").getFishHook()
+"#
+
+struct Scene {
+    s: Server
+    ann: usize
+    // The IDs of the sounds, by their numbers.
+    sounds: List<String>
+    next: i32 = 1
+}
+
+impl Scene {
+    /// What the plugin logged since, after `ticks`.
+    fn log(mut self, ticks: i32) -> List<String> {
+        self.s.rig.tick_n(ticks)
+        self.s.listen()
+        let all = self.s.log.map(|l| l.trim_prefix("[shots] ").copy())
+        self.s.log.clear()
+        return all
+    }
+
+    /// Has the plugin go another way, and forgets what came before.
+    fn way(mut self, name: str) {
+        self.s.rig.console(name)
+        _ = self.log(2)
+        _ = self.s.sent(self.ann)
+    }
+
+    fn use_it(mut self) {
+        self.next += 1
+        let order = ServerboundUseItem { hand: 0, sequence: self.next, y_rot: -90.0f32, x_rot: -20.0f32 }
+        self.s.rig.send(self.ann, packet(order, State.Play))
+    }
+
+    fn let_go(mut self) {
+        self.next += 1
+        self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: self.next }, State.Play))
+    }
+
+    /// Whether Ann was sent the sound `id` since.
+    fn hears(mut self, id: str) -> bool {
+        var any = false
+        for (name, body) in self.s.sent(self.ann) {
+            if name != "sound" { continue }
+            var r = Reader.new(body.copy())
+            let heard = ClientboundSound.read(mut r)!
+            let named = if heard.sound.id > 0 { self.sounds[usize.wrap(heard.sound.id - 1)].copy() } else { heard.sound.name.copy() }
+            if named.ends_with(id) { any = true }
+        }
+        return any
+    }
+
+    /// Whether a command that tests something says it's so.
+    fn is_so(mut self, test: String) -> bool {
+        return answer_fast(mut self.s.rig, "execute if {test}").contains("passed")
+    }
+
+    fn finds(mut self, test: String, should: bool, what: String) {
+        let is = self.is_so(test)
+        self.s.want(is == should, what)
+    }
+
+    fn wants_heard(mut self, id: str, should: bool, what: String) {
+        let is = self.hears(id)
+        self.s.want(is == should, what)
+    }
+
+    fn same(mut self, what: String, is: List<String>, should: List<str>) {
+        self.s.want(is == should.map(|l| String(l)), "{what}: {is}")
+    }
+}
+
+/// A bow, drawn in full each time: how many arrows are left, whether it wore, and what's told of it.
+fn bows(h: mut Scene) {
+    let shoot = "shoot 1.0 BOW ARROW true false"
+    let cases: List<(str, bool, List<str>)> = [
+        ("nothing", true, [shoot, "launch ARROW false"]),
+        ("keeps", true, [shoot, "consumes false", "launch ARROW false"]),
+        ("shoot", false, [shoot, "removed ARROW false"]),
+        ("launch", false, [shoot, "launch ARROW false"]),
+    ]
+    for (way, wears, lines) in cases {
+        for line in ["clear Ann", "kill @e[type=arrow]", "item replace entity Ann weapon.mainhand with bow", "item replace entity Ann hotbar.5 with arrow 4"] { h.s.rig.console(line) }
+        h.way(way)
+        h.use_it()
+        _ = h.log(25)
+        h.let_go()
+        let told = h.log(2)
+        h.same("a bow, {way}", told, lines)
+        h.finds("items entity Ann hotbar.5 arrow[count=3]", true, "an arrow is used up, {way}")
+        h.finds("items entity Ann weapon.mainhand bow[damage=1]", wears, "the bow wears: {wears}, {way}")
+        h.wants_heard("entity.arrow.shoot", true, "it's heard, {way}")
+    }
+    // Another in its place counts as a shot.
+    for line in ["clear Ann", "kill @e[type=arrow]", "item replace entity Ann weapon.mainhand with bow", "item replace entity Ann hotbar.5 with arrow 4"] { h.s.rig.console(line) }
+    h.way("other")
+    h.use_it()
+    _ = h.log(25)
+    h.let_go()
+    let other = h.log(1)
+    h.s.want(other.contains(shoot) and not other.any(|l| l.contains("launch ARROW")), "another: {other}")
+    h.finds("items entity Ann weapon.mainhand bow[damage=1]", true, "the bow wore for another")
+    h.finds("entity @e[type=arrow]", false, "and the arrow is gone")
+}
+
+/// A crossbow is empty after a shot that's refused, and doesn't wear.
+fn crossbows(h: mut Scene) {
+    for (ammo, kind) in [("arrow", "ARROW"), ("firework_rocket", "FIREWORK_ROCKET")] {
+        for (way, wears) in [("nothing", true), ("shoot", false)] {
+            h.s.rig.console("clear Ann")
+            h.s.rig.console("item replace entity Ann weapon.mainhand with crossbow[charged_projectiles=[\{id:\"minecraft:{ammo}\",count:1\}]]")
+            h.way(way)
+            h.use_it()
+            let told = h.log(2)
+            let shoot = "shoot 1.0 CROSSBOW {kind} true false"
+            h.s.want(told.len() > 0 and told[0] == shoot and not told.contains("still charged"), "a crossbow, {ammo}, {way}: {told}")
+            h.s.want(told.contains("launch {kind} false") == wears and told.contains("removed {kind} false") != wears, "what comes after it, {ammo}, {way}: {told}")
+            let empty = h.is_so("items entity Ann weapon.mainhand crossbow[charged_projectiles=[]]")
+            let whole = h.is_so("items entity Ann weapon.mainhand crossbow[damage=0]")
+            h.s.want(empty and whole != wears, "empty {empty}, whole {whole}, {ammo}, {way}")
+            h.wants_heard("item.crossbow.shoot", true, "it's heard, {ammo}, {way}")
+        }
+    }
+}
+
+/// A pillager's crossbow asks as a player's does, for a rocket too, and wears only for what flies.
+fn pillagers(h: mut Scene) {
+    let rockets = ",offhand:\{id:\"minecraft:firework_rocket\",count:16\}"
+    let holds = "items entity @e[type=pillager,limit=1] weapon.mainhand"
+    for (ammo, kind, other, worn) in [("firework_rocket", "FIREWORK_ROCKET", rockets, "crossbow[damage=3]"), ("arrow", "ARROW", "", "crossbow[damage=1]")] {
+        for (way, wears) in [("shoot", false), ("nothing", true)] {
+            h.way(way)
+            h.s.rig.console("effect give Ann resistance infinite 4 true")
+            h.s.rig.console("summon pillager 9.5 100 0.5 \{equipment:\{mainhand:\{id:\"minecraft:crossbow\",count:1\}{other}\},PersistenceRequired:1b\}")
+            var told = List<String>()
+            for _ in 0..300 {
+                for l in h.log(1) { told.push(l.copy()) }
+                if told.any(|l| l.contains("shoot ")) { break }
+            }
+            let shoot = "shoot 1.0 CROSSBOW {kind} true false"
+            h.s.want(told.len() > 0 and told[0] == shoot and not told.contains("still charged"), "a pillager, {ammo}, {way}: {told}")
+            h.s.want(told.contains("launch {kind} false") == wears and told.contains("removed {kind} false") != wears, "what comes after it, {ammo}, {way}: {told}")
+            let should = if wears { worn } else { "crossbow[damage=0]" }
+            let test = "{holds} {should}"
+            h.finds(test, true, "{should}, {ammo}, {way}")
+            h.s.rig.console("kill @e[type=pillager]")
+            h.s.rig.console("kill @e[type=item]")
+            _ = h.log(25)
+        }
+    }
+    h.s.rig.console("effect clear Ann")
+    h.s.rig.console("kill @e[type=!player]")
+    _ = h.log(3)
+}
+
+/// A cast that's refused isn't heard, but one whose hook is refused is. Neither wears the rod.
+fn rods(h: mut Scene) {
+    let cases: List<(str, bool, List<str>)> = [
+        ("fish", false, ["fish FISHING false"]), ("launch", true, ["fish FISHING false", "launch FISHING_BOBBER false"]), ("nothing", true, ["fish FISHING false", "launch FISHING_BOBBER false"]),
+    ]
+    for (way, heard, lines) in cases {
+        h.s.rig.console("clear Ann")
+        h.s.rig.console("item replace entity Ann weapon.mainhand with fishing_rod")
+        h.way(way)
+        h.use_it()
+        let told = h.log(2)
+        h.same("a rod, {way}", told, lines)
+        h.wants_heard("entity.fishing_bobber.throw", heard, "the cast is heard: {heard}, {way}")
+        h.finds("items entity Ann weapon.mainhand fishing_rod[damage=0]", true, "the rod is whole, {way}")
+        h.s.rig.console("hook")
+        let hook = h.log(1)
+        h.s.want(hook.contains("hook null") == (way != "nothing"), "the hook, {way}: {hook}")
+    }
+    h.s.rig.console("clear Ann")
+    _ = h.log(3)
+}
+
+/// What's told of a meal is what it would give without the limit of 20.
+fn meals(h: mut Scene) {
+    h.s.rig.console("item replace entity Ann weapon.mainhand with golden_apple 3")
+    h.way("nothing")
+    h.use_it()
+    let apple = h.log(40)
+    h.same("a golden apple", apple, ["food 24 20 ItemStack\{GOLDEN_APPLE x 3\}"])
+    h.finds("items entity Ann weapon.mainhand golden_apple[count=2]", true, "one is eaten")
+    let full = answer_fast(mut h.s.rig, "data get entity Ann foodLevel")
+    h.s.want(full.contains(": 20"), "and she has 20: {full}")
+    h.s.rig.console("effect give Ann saturation 1 0")
+    let effect = h.log(3)
+    h.s.want(effect.contains("food 21 20 null"), "the effect: {effect}")
+    // Hungry, and kept from being fed.
+    h.s.rig.console("effect clear Ann")
+    h.s.rig.console("effect give Ann hunger 6 255")
+    var hungry = false
+    for _ in 0..12 {
+        _ = h.log(10)
+        if not answer_fast(mut h.s.rig, "data get entity Ann foodLevel").contains(": 20") {
+            hungry = true
+            break
+        }
+    }
+    h.s.rig.console("effect clear Ann")
+    h.s.want(hungry, "she gets hungry")
+    let had = answer_fast(mut h.s.rig, "data get entity Ann foodLevel")
+    h.s.rig.console("item replace entity Ann weapon.mainhand with bread 2")
+    h.way("food")
+    h.use_it()
+    let bread = h.log(40)
+    let has = answer_fast(mut h.s.rig, "data get entity Ann foodLevel")
+    h.s.want(bread.any(|l| l.ends_with("ItemStack\{BREAD x 2\}")) and has == had, "bread: {bread} {had} {has}")
+    h.finds("items entity Ann weapon.mainhand bread[count=1]", true, "it's eaten all the same")
+}
+
+fn sound_names() -> List<String> {
+    let names = builtin_names()
+    for i in 0..names.len() {
+        if names[i] == "sound_event" { return builtin_entries(i) }
+    }
+    panic("no sounds")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Shots.jar")
+    write(jar, plugin_jar("Shots", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "shots.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy(), 1)
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "difficulty easy", "gamerule spawn_mobs false", "kill @e[type=!player]", "fill -3 99 -3 12 99 3 stone", "fill -3 100 -3 12 106 3 air", "tp Ann 0.5 100 0.5 -90 -20"] { s.rig.console(line) }
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(3)
+    var h = Scene { s: s, ann: ann, sounds: sound_names() }
+    bows(mut h)
+    crossbows(mut h)
+    pillagers(mut h)
+    rods(mut h)
+    meals(mut h)
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

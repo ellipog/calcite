@@ -1,0 +1,142 @@
+/// Getting out of a bed, for a converted plugin on a live server (CAL-2839): `PlayerTeleportEvent` comes with `EXIT_BED`
+/// after `PlayerBedLeaveEvent`. In the first they still sleep in the bed, and in the second they stand beside it and only
+/// the way they look changes. Refused, they stay there and look as they did. The plugin's own `wakeup` has the same two.
+/// Where they look that way already the second doesn't come.
+/// All of it as recorded on Paper. A plugin can send them elsewhere, which isn't recorded.
+module test.plugin_java_wakes
+
+import protocol.play.{ServerboundPlayerCommand}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+import org/bukkit/block/data/type/Bed
+field String does
+enable
+  does = "nothing"
+on PlayerBedLeaveEvent
+  log "leaves", e.getPlayer().getName(), e.getPlayer().isSleeping()
+on PlayerTeleportEvent
+  if e.getCause().toString().equals("EXIT_BED")
+    log "teleport", e.getCause(), Math.round(e.getFrom().distance(e.getTo())), e.getPlayer().isSleeping(), e.getPlayer().getPose(), (e.getPlayer().getWorld().getBlockAt(3, -60, 3).getBlockData() as Bed).isOccupied()
+    log "turns", e.getFrom().getYaw(), e.getTo().getYaw()
+    if does.equals("refuse")
+      e.setCancelled(true)
+    end
+    if does.equals("away")
+      e.setTo(new Location(e.getPlayer().getWorld(), 20.5, -60.0, 20.5))
+    end
+  end
+command bed
+  Player p = Bukkit.getPlayer("Ann")
+  log "sleeps", p.sleep(new Location(p.getWorld(), 3.0, -60.0, 3.0), true)
+command wake
+  Bukkit.getPlayer("Ann").wakeup(true)
+command nothing
+  does = "nothing"
+command refuse
+  does = "refuse"
+command away
+  does = "away"
+"#
+
+fn told(s: mut Server, lines: List<str>, ticks: i32) -> List<String> {
+    s.log.clear()
+    for l in lines { s.rig.console(l) }
+    s.rig.tick_n(ticks)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[wakes] ")).map(|l| l.trim_prefix("[wakes] ").copy())
+}
+
+// Whether Ann is within two blocks of a place.
+fn is_at(s: mut Server, place: str) -> bool {
+    return answer_fast(mut s.rig, "execute positioned {place} if entity @a[name=Ann,distance=..2]").contains("passed")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Wakes.jar")
+    write(jar, plugin_jar("Wakes", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "wakes.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var s = Server.start(dir.copy())
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    let ann = s.join("Ann")
+    // Her client has to be taken for loaded before what it does counts.
+    s.rig.tick_n(65)
+    _ = told(mut s, ["time set midnight", "setblock 3 -60 2 minecraft:red_bed[part=foot,facing=south]", "setblock 3 -60 3 minecraft:red_bed[part=head,facing=south]", "tp Ann 1.5 -60 2.5"], 3)
+    s.rig.accept_pending(ann)
+
+    for (how, place) in [("nothing", "3 -60 3"), ("refuse", "3 -60 3"), ("away", "20.5 -60 20.5")] {
+        if how != "nothing" { _ = told(mut s, [how], 1) }
+        let sleeps = told(mut s, ["bed"], 3)
+        s.rig.accept_pending(ann)
+        s.want(sleeps == ["sleeps true"], "{how}: in bed: {sleeps}")
+        // She gets up by herself, as with the button on her screen.
+        s.rig.send(ann, packet(ServerboundPlayerCommand { entity_id: 0, action: 0, data: 0 }, State.Play))
+        let wakes = told(mut s, [], 3)
+        s.rig.accept_pending(ann)
+        s.want(wakes.len() == 3 and wakes[..2] == ["leaves Ann true", "teleport EXIT_BED 0 false STANDING false"], "{how}: out of bed: {wakes}")
+        // Only the way she looks is up to the event.
+        if wakes.len() == 3 and how != "away" {
+            let turn = wakes[2].split(" ")
+            s.want(turn[1] != turn[2], "{how}: she turns: {wakes[2]}")
+            let looks = answer_fast(mut s.rig, String("data get entity Ann Rotation[0]"))
+            s.want(looks.contains("{turn[if how == "refuse" { 1 } else { 2 }]}f"), "{how}: she looks as {turn}: {looks}")
+        }
+        let there = is_at(mut s, place)
+        s.want(there, "{how}: she's at {place}")
+        if how == "away" { _ = told(mut s, ["tp Ann 1.5 -60 2.5"], 2) }
+    }
+
+    // Woken by the plugin itself, which hears of both as well.
+    for (how, at) in [("nothing", 2usize), ("refuse", 1usize)] {
+        _ = told(mut s, [how, "tp Ann 1.5 -60 2.5 0 0"], 2)
+        s.rig.accept_pending(ann)
+        let sleeps = told(mut s, ["bed"], 3)
+        s.rig.accept_pending(ann)
+        let wakes = told(mut s, ["wake"], 3)
+        s.rig.accept_pending(ann)
+        s.want(sleeps == ["sleeps true"] and wakes.len() == 3 and wakes[..2] == ["leaves Ann true", "teleport EXIT_BED 0 false STANDING false"], "{how}: woken by the plugin: {sleeps}, {wakes}")
+        if wakes.len() == 3 {
+            let turn = wakes[2].split(" ")
+            let looks = answer_fast(mut s.rig, String("data get entity Ann Rotation[0]"))
+            s.want(turn[1] != turn[2] and looks.contains("{turn[at]}f"), "{how}: she looks as {turn}: {looks}")
+        }
+    }
+
+    // Once she looks that way already nothing changes as she gets up, and no teleport is told of.
+    _ = told(mut s, ["nothing", "tp Ann 1.5 -60 2.5 0 0"], 2)
+    s.rig.accept_pending(ann)
+    for who in ["herself", "the plugin"] {
+        var last = List<String>()
+        for _ in 0..3 {
+            _ = told(mut s, ["bed"], 3)
+            s.rig.accept_pending(ann)
+            if who == "herself" { s.rig.send(ann, packet(ServerboundPlayerCommand { entity_id: 0, action: 0, data: 0 }, State.Play)) }
+            last = told(mut s, if who == "herself" { [] } else { ["wake"] }, 3)
+            s.rig.accept_pending(ann)
+            if last.len() == 3 {
+                let turn = last[2].split(" ")
+                s.want(turn[1] != turn[2], "{who}: a teleport that changes nothing: {last}")
+            }
+        }
+        s.want(last == ["leaves Ann true"], "{who}: out of bed, looking as before: {last}")
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

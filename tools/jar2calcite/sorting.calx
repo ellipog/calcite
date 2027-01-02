@@ -1,0 +1,662 @@
+module tools.jar2calcite.sorting
+
+import tools.jar2calcite.classfile.{ClassFile}
+import tools.jar2calcite.group.{Called, PluginJar, called, folded, load_order}
+import tools.jar2calcite.jar.{PluginInfo}
+import tools.jar2calcite.loaders.{LibraryJar}
+import tools.jar2calcite.program.{is_event}
+import tools.jar2calcite.reflect.{is_under}
+
+// Sorts a folder's plugins into bundles, for `--each`. Plugins that need each other have to be in one, since
+// apart they can't reach each other's Java objects. Everybody else gets one alone: in a bundle they'd share
+// their time and memory, and what stops one stops all.
+//
+// Two belong together if one depends on the other, or if its code names a class of the other's. That one only
+// likes the other (`softdepend`) isn't enough, as many like a dozen plugins for the order they load in. Who
+// belongs with somebody belongs with all of theirs: a shop that asks Vault for the money has to be with the
+// plugin that Vault gets it from, though neither names the other.
+//
+// Many jars have libraries in them, whole or in part, and others name classes of the same libraries without
+// having them: a logger that's only used if it's there, or an annotation, which Java doesn't miss. On Paper
+// such a class is found in whichever plugin has it, but that's nobody's plan. So a class only ties a plugin to
+// one that it says it knows, that it calls by name somewhere in its code, or whose own the class is by its
+// package. An annotation ties nobody.
+//
+// Some lean on that all the same: one written in Kotlin without Kotlin in its jar works on Paper as long as any other plugin has it, and
+// says so nowhere. So a class that the plugin's own code comes to and that it has from nowhere ties it to a plugin that has it, be that a
+// library's class or not. Only its own code counts. A library in its jar looks first whether another is there, as Netty does for log4j:
+// with such needs counted too, 23 more of 190 plugins were tied to one they do as well without, 16 of them for log4j alone (CAL-2839).
+//
+// Plugins ask each other in another way too: one that fells trees fires `BlockBreakEvent` itself for each block, for one that protects
+// land to refuse. Only those in the same bundle hear that. So one that fires an event about what others guard goes with those that may
+// refuse or change it, as far as there's room. It's a weaker tie: where a bundle gets too large, those go before one's classes do, and
+// the last to go are those that ask about blocks (CAL-2839).
+
+/// What there's to know of a plugin to sort it, without its code.
+pub struct Card {
+    /// Its jar, as it was given.
+    pub path: String
+    pub file: String
+    pub info: PluginInfo
+    /// The classes in its jar, with those in the jars it opens itself.
+    has: Set<String>
+    /// Those of them that are annotations, or that only hold some.
+    marks: Set<String>
+    /// Those it names that aren't there, and that Paper hasn't got either, in order.
+    names: List<String>
+    /// Those of them that the plugin's own code names, and not only that of a library in its jar.
+    wants: List<String> = []
+    /// Those of `wants` that its code comes to, once that was looked at.
+    lacks: List<String> = []
+    /// How many classes are its own.
+    owned: usize = 0
+    /// The texts in its code that could be a plugin's name, as Bukkit compares those.
+    texts: Set<String>
+    /// How much code there is in those, in bytes.
+    weight: usize
+    /// The events about what others guard that it may fire itself, by a quick look at all of its code, and those it may listen to, or
+    /// whether that can be any.
+    fires: Set<String> = Set()
+    hears: Set<String> = Set()
+    hears_any: bool = false
+}
+
+const ANNOTATION: u16 = 0x2000
+
+/// The most plugins that are named as what a bundle is together for.
+const MOST_SHOWN: usize = 8
+
+/// Two plugins that belong together: `from` can't do without what `to` has, or asks it with events.
+pub struct Tie {
+    pub from: usize
+    pub to: usize
+    /// The class of `to`'s that `from` names, as Java shows it, or nothing if it says that it depends on it.
+    pub class: String
+    /// The events by which `from` asks `to` itself, by their names in Java. Then they only belong together where there's room.
+    pub events: List<String> = []
+    /// How bad it is where `to` isn't asked, 0 for the worst.
+    pub danger: i32 = 0
+}
+
+/// Plugins that go into one bundle, by their numbers among the cards.
+pub struct Bunch {
+    /// The one that the most others need, which the bundle is called after.
+    pub after: usize
+    pub members: List<usize>
+    pub ties: List<Tie>
+    /// What ties one of them to a plugin in another bundle, as all of them were too large for one.
+    pub cut: List<Tie> = []
+}
+
+/// `held` is the jars that the plugin opens itself, and `is_papers` says whether Paper has a class.
+pub fn card(path: String, p: PluginJar, held: List<LibraryJar>, is_papers: Fn(String) -> bool) -> Card {
+    var has = Set<String>()
+    for c in p.jar.classes {
+        has.insert(c.name.copy())
+    }
+    for l in held {
+        for name in l.names() {
+            has.insert(name.copy())
+        }
+    }
+    var named = Set<String>()
+    var marks = Set<String>()
+    var texts = Set<String>()
+    var weight: usize = 0
+    var look = Look()
+    var wanted = Set<String>()
+    var owned: usize = 0
+    for c in p.jar.classes {
+        note(mut named, has, mut marks, mut texts, c)
+        if is_own_code(c.name, p.info) {
+            owned += 1
+            for name in c.classes_named() {
+                if not has.contains(name) { wanted.insert(name.copy()) }
+            }
+        }
+        weight += code_in(c)
+        look.over(c)
+    }
+    for l in held {
+        for c in l.classes() {
+            note(mut named, has, mut marks, mut texts, c)
+            weight += code_in(c)
+            look.over(c)
+        }
+    }
+    // A class that others are in can be there for its annotations alone, as JetBrains' `ApiStatus` is.
+    var holds = Map<String, bool>()
+    for name in has {
+        if let at = name.find_last("$") {
+            let outer = name[..at]
+            holds.insert(outer.copy(), marks.contains(name) and (holds.get(outer) ?? true))
+        }
+    }
+    for (outer, only) in holds {
+        if only {
+            marks.insert(outer.copy())
+        }
+    }
+    var names: List<String> = []
+    for name in named {
+        if not is_papers(name) {
+            names.push(name.copy())
+        }
+    }
+    names.sort()
+    // One with Paper's own file only finds the classes of those it says it joins.
+    let wants = names.filter(|n| p.info.file != "paper-plugin.yml" and wanted.contains(n))
+    return Card { path: path.copy(), file: p.file.copy(), info: p.info.copy(), has: has, marks: marks, names: names, wants: wants, owned: owned, texts: texts, weight: weight, fires: if look.calls { look.makes } else { Set() }, hears: look.hears, hears_any: look.registers }
+}
+
+/// More than any `danger`.
+pub const MOST_DANGER: i32 = 6
+
+/// Whether an event is about something that plugins guard, and how bad it is where they aren't asked, 0 for the worst: blocks, damage,
+/// teleports, spawns, interactions and commands. None for the rest, such as what somebody drops or a click in a menu.
+pub fn danger(event: String) -> i32? {
+    let name = event[(event.find_last(".") ?? 0) + 1..]
+    for (i, words) in GUARDED.enumerate() {
+        if words.split(" ").any(|w| event.contains(w)) and not SPARED.any(|w| name.contains(w)) { return some(i32.wrap(i)) }
+    }
+    return none
+}
+
+/// What's in the names of those events, for each `danger`.
+const GUARDED: [str; 6] = [
+    ".event.block. ChangeBlock Explo EntityPlace HangingBreak HangingPlace BucketEmpty BucketFill StructureGrow",
+    "Damage Combust VehicleDestroy",
+    "Teleport Portal",
+    "Spawn ProjectileLaunch",
+    "Interact Manipulate BucketEntity ShearEntity",
+    "Command",
+]
+
+/// And in those of others that are about none of it.
+const SPARED: [str; 6] = ["ItemDamage", "ItemSpawn", "Respawn", "SpawnLocation", "SpawnChange", "InventoryInteract"]
+
+// What a quick look at classes says of events: which they make and whether they fire any, and which they listen to.
+struct Look {
+    makes: Set<String> = Set()
+    calls: bool = false
+    hears: Set<String> = Set()
+    registers: bool = false
+}
+
+impl Look {
+    fn over(mut self, c: ClassFile) {
+        for one in c.consts.value {
+            let (class, member) = match one {
+                Method(of, what) => (of, what),
+                InterfaceMethod(of, what) => (of, what),
+                _ => continue,
+            }
+            let ok((name, _)) = c.name_and_type(member) else continue
+            if name == "callEvent" { self.calls = true }
+            if name == "registerEvent" { self.registers = true }
+            if name != "<init>" { continue }
+            let ok(owner) = c.class_name(class) else continue
+            if is_event(owner) and danger(owner.replace("/", ".")) != none { self.makes.insert(owner) }
+        }
+        for m in c.methods {
+            if m.annotations.any(|a| a.desc == "Lorg/bukkit/event/EventHandler;") and m.desc.starts_with("(L") and m.desc.ends_with(";)V") {
+                self.hears.insert(m.desc[2..m.desc.len() - 3].copy())
+            }
+        }
+    }
+}
+
+fn code_in(c: ClassFile) -> usize {
+    var n: usize = 0
+    for m in c.methods {
+        if let code = m.code { n += code.bytes.len() }
+    }
+    return n
+}
+
+fn note(named: mut Set<String>, has: Set<String>, marks: mut Set<String>, texts: mut Set<String>, c: ClassFile) {
+    if c.flags & ANNOTATION != 0 {
+        marks.insert(c.name.copy())
+    }
+    for text in c.short_texts() {
+        texts.insert(folded(text))
+    }
+    for all in [c.classes_named(), c.classes_in_texts()] {
+        for name in all {
+            if not has.contains(name) and not named.contains(name) {
+                named.insert(name.copy())
+            }
+        }
+    }
+}
+
+// The plugins that have each class, in order. Annotations are left out.
+fn homes_in(all: List<Card>) -> Map<String, List<usize>> {
+    var homes = Map<String, List<usize>>()
+    for (i, c) in all.enumerate() {
+        for name in c.has {
+            if c.marks.contains(name) {
+                continue
+            }
+            if let there = mut homes.find(name) {
+                there.push(i)
+            } else {
+                homes.insert(name.copy(), [i])
+            }
+        }
+    }
+    return homes
+}
+
+/// The plugins whose own code names a class that only one has that they have no other tie to. Whether that code can run is still to be
+/// looked at, and then told with `comes_to`.
+pub fn may_lack(all: List<Card>) -> List<usize> {
+    let homes = homes_in(all)
+    let holds = ties(all)
+    var out: List<usize> = []
+    for (i, c) in all.enumerate() {
+        let tied = holds.filter(|t| t.from == i).map(|t| t.to)
+        for name in c.wants {
+            let there = homes.find(name) else continue
+            if not there.any(|h| tied.contains(h)) {
+                out.push(i)
+                break
+            }
+        }
+    }
+    return out
+}
+
+/// What holds plugins together, one tie for each two that there's one between in that direction.
+pub fn ties(all: List<Card>) -> List<Tie> {
+    let who = called(all.map(|c| c.info.copy()))
+    let homes = homes_in(all)
+    var out: List<Tie> = []
+    for (i, c) in all.enumerate() {
+        var tied: List<usize> = [i]
+        for n in c.info.needs {
+            if let k = who.who(n) {
+                if not tied.contains(k) {
+                    tied.push(k)
+                    out.push(Tie { from: i, to: k, class: "" })
+                }
+            }
+        }
+        let first = near(c.info, who)
+        for name in c.names {
+            let there = homes.find(name) else continue
+            // Several can have a class, and then it's found in one it knows of before anybody else's.
+            var k: usize? = first.find(|f| there.contains(f))
+            // One with Paper's own file only finds the classes of those it says it joins.
+            if k == none and c.info.file != "paper-plugin.yml" {
+                k = there.find(|t| c.calls(all[t].info) or is_own(name, all[t].info))
+            }
+            if let one = k {
+                if not tied.contains(one) {
+                    tied.push(one)
+                    out.push(Tie { from: i, to: one, class: name.replace("/", ".") })
+                }
+            }
+        }
+        // What's still missing is lent by as few as can be, and first by those with the least code of their own, as a plugin that's there
+        // to bring a library has next to none.
+        var left = c.lacks.filter(|n| homes.contains(n))
+        loop {
+            left.retain(|n| not homes[n].any(|h| tied.contains(h)))
+            if left.is_empty() { break }
+            var lender = homes[left[0]][0]
+            var most: usize = 0
+            for k in 0..all.len() {
+                let has = left.filter(|n| homes[n].contains(k)).len()
+                if has > most or (has == most and has > 0 and all[k].owned < all[lender].owned) {
+                    lender = k
+                    most = has
+                }
+            }
+            tied.push(lender)
+            out.push(Tie { from: i, to: lender, class: (left.find(|n| homes[n].contains(lender)) ?? left[0].copy()).replace("/", ".") })
+        }
+    }
+    return out
+}
+
+impl Card {
+    /// Says which classes that are nowhere its code comes to, as a look at all of it found.
+    pub fn comes_to(mut self, nowhere: Set<String>) {
+        self.lacks = self.wants.filter(|n| nowhere.contains(n))
+    }
+
+    // Whether its code has the name of that plugin.
+    fn calls(self, other: PluginInfo) -> bool {
+        return self.texts.contains(folded(other.name)) or other.provides.any(|n| self.texts.contains(folded(n)))
+    }
+}
+
+// Whether a class is a plugin's own, and not a library's in its jar: it's in the package that the plugin's main
+// class is in, by the first three words of that, as `com.sk89q.worldedit` is WorldEdit's.
+fn is_own(name: String, info: PluginInfo) -> bool {
+    let parts = info.main.split("/")
+    if parts.len() < 2 {
+        return false
+    }
+    let most = if parts.len() - 1 < 3 { parts.len() - 1 } else { 3 }
+    return name.starts_with("{parts[..most].join("/")}/")
+}
+
+/// The packages that a library keeps its name with when it's put below a plugin's own, as `my/plugin/org/apache/http` is.
+const ROOTS: [str; 5] = ["com", "org", "net", "io", "dev"]
+
+// Whether a class is of the plugin's own code: a library that was put below its package isn't.
+fn is_own_code(name: String, info: PluginInfo) -> bool {
+    let parts = info.main.split("/")
+    let home = parts[..(parts.len() - 1).min(3)].join("/")
+    if not is_under(home, name) {
+        return false
+    }
+    if home.is_empty() { return true }
+    let below = name[home.len() + 1..].split("/")
+    return below.len() < 3 or not ROOTS.any(|r| below[0] == r)
+}
+
+// The plugins a plugin's code looks in first.
+fn near(info: PluginInfo, who: Called) -> List<usize> {
+    var named = info.joins.copy()
+    if info.file != "paper-plugin.yml" {
+        named = info.needs.copy()
+        named.extend(info.likes)
+    }
+    var out: List<usize> = []
+    for n in named {
+        if let k = who.who(n) {
+            if not out.contains(k) {
+                out.push(k)
+            }
+        }
+    }
+    return out
+}
+
+/// The plugins numbered `those` in as many bundles as can be: each is in one. `all` is in the order of their
+/// files' names.
+pub fn sorted(all: List<Card>, those: List<usize>) -> List<Bunch> {
+    let holds = ties(all).filter(|t| those.contains(t.from) and those.contains(t.to))
+    var out: List<Bunch> = []
+    var done = Set<usize>()
+    for i in those {
+        if done.contains(i) {
+            continue
+        }
+        var members: List<usize> = [i]
+        done.insert(i)
+        var at: usize = 0
+        while at < members.len() {
+            for t in holds {
+                for (one, other) in [(t.from, t.to), (t.to, t.from)] {
+                    if one == members[at] and not done.contains(other) {
+                        done.insert(other)
+                        members.push(other)
+                    }
+                }
+            }
+            at += 1
+        }
+        members.sort()
+        let theirs = holds.filter(|t| members.contains(t.from))
+        out.push(Bunch { after: most_needed(all, members, theirs), members: members, ties: theirs })
+    }
+    return out
+}
+
+/// Whether a plugin of `one` may fire an event that one of `other` may listen to, by a quick look. `above` gives an event's class and
+/// those it extends.
+pub fn may_ask(all: List<Card>, one: Bunch, other: Bunch, above: Fn(String) -> List<String>) -> bool {
+    for m in one.members {
+        for event in all[m].fires {
+            let line = above(event)
+            if other.members.any(|k| all[k].hears_any or line.any(|e| all[k].hears.contains(e))) { return true }
+        }
+    }
+    return false
+}
+
+/// The bundles with those of them in one that `asks` ties together, and the rest as they were.
+pub fn with_askers(all: List<Card>, bunches: List<Bunch>, asks: List<Tie>) -> List<Bunch> {
+    var parts = bunches.map(|b| b.members.copy())
+    for t in asks { join_up(mut parts, t) }
+    for p in mut parts { p.sort() }
+    parts.sort_by(|x, y| x[0].cmp(y[0]))
+    var out: List<Bunch> = []
+    for p in parts {
+        let members = p.copy()
+        var theirs: List<Tie> = []
+        for b in bunches { if b.members.any(|m| members.contains(m)) { theirs.extend(b.ties) } }
+        theirs.extend(asks.filter(|t| members.contains(t.from) and members.contains(t.to)))
+        out.push(Bunch { after: most_needed(all, members, theirs), members: members, ties: theirs })
+    }
+    return out
+}
+
+/// The plugins of a bundle that's too large, in several: those that depend on each other stay together, and of the
+/// others as many as there's room for. `share` is how much of the bundle there's room for in one. Nothing if all of
+/// them depend on each other.
+pub fn smaller(all: List<Card>, b: Bunch, share: f64) -> List<Bunch> {
+    var parts: List<List<usize>> = []
+    for m in b.members { parts.push([m]) }
+    for t in b.ties {
+        if t.class.is_empty() and t.events.is_empty() { join_up(mut parts, t) }
+    }
+    if parts.len() < 2 {
+        return []
+    }
+    var whole: usize = 0
+    for m in b.members { whole += all[m].weight }
+    // All of them never fit, whatever their weights say.
+    let room = f64.nearest(whole) * share.min(0.95)
+    // Those that need another's classes first, and then those that only ask each other, the worst first.
+    var weaker = b.ties.filter(|t| t.events.is_empty())
+    var asking = b.ties.filter(|t| not t.events.is_empty())
+    asking.sort_by(|x, y| x.danger.cmp(y.danger))
+    weaker.extend(asking)
+    for t in weaker {
+        var together: usize = 0
+        var both: usize = 0
+        for p in parts {
+            if p.contains(t.from) or p.contains(t.to) {
+                both += p.len()
+                for m in p { together += all[m].weight }
+            }
+        }
+        if both < b.members.len() and f64.nearest(together) <= room { join_up(mut parts, t) }
+    }
+    for p in mut parts { p.sort() }
+    parts.sort_by(|x, y| x[0].cmp(y[0]))
+    var out: List<Bunch> = []
+    for p in parts {
+        let members = p.copy()
+        let theirs = b.ties.filter(|t| members.contains(t.from) and members.contains(t.to))
+        var cut = b.cut.filter(|t| members.contains(t.from))
+        cut.extend(b.ties.filter(|t| members.contains(t.from) and not members.contains(t.to)))
+        out.push(Bunch { after: most_needed(all, members, theirs), members: members, ties: theirs, cut: cut })
+    }
+    return out
+}
+
+// Makes one of the two parts that a tie is between.
+fn join_up(parts: mut List<List<usize>>, t: Tie) {
+    let one = parts.position(|p| p.contains(t.from)) else return
+    let other = parts.position(|p| p.contains(t.to)) else return
+    if one == other {
+        return
+    }
+    let moved = parts[other].copy()
+    parts[one].extend(moved)
+    _ = parts.remove(other)
+}
+
+// One of a test's, with so much code.
+fn trial(name: str, weight: usize) -> Card {
+    let info = PluginInfo { file: "plugin.yml", name: String(name), version: "1", main: "{name}/Main", api_version: "", description: "", commands: [], needs: [], likes: [], before: [], provides: [], joins: [], is_early: false, libraries: [], extends_outside: "", differences: [], refused: "" }
+    return Card { path: "{name}.jar", file: "{name}.jar", info: info, has: Set(), marks: Set(), names: [], texts: Set(), weight: weight }
+}
+
+@test
+fn a_bundle_too_large_is_taken_apart() {
+    let all = [trial("Rights", 70), trial("Login", 100), trial("Shop", 5), trial("Till", 5)].to_list()
+    let tie = |from: usize, to: usize, class: str| Tie { from: from, to: to, class: String(class) }
+    let whole = Bunch { after: 0, members: [0, 1, 2, 3], ties: [tie(1, 0, "rights.Api"), tie(2, 0, "rights.Api"), tie(3, 2, "")] }
+    let two = smaller(all, whole, 0.7)
+    assert(two.map(|b| b.members.copy()) == [[0, 2, 3], [1]], "{two.map(|b| b.members.copy())}")
+    assert(two[0].cut.is_empty() and two[1].cut.map(|t| (t.from, t.to)) == [(1, 0)] and two[0].ties.len() == 2, "what's cut")
+    // Even where the weights say that they'd fit.
+    assert(smaller(all, whole, 1.0).len() == 2, "one of them goes")
+    // Those that depend on each other can't be apart.
+    assert(smaller(all, Bunch { after: 2, members: [2, 3], ties: [tie(3, 2, "")] }, 0.5).is_empty(), "nothing to take apart")
+}
+
+// The names in a line, for a test.
+fn set_of(names: str) -> Set<String> {
+    var out = Set<String>()
+    for n in names.split(" ") { out.insert(n.copy()) }
+    return out
+}
+
+@test
+fn a_class_that_is_missing_is_lent_by_the_leanest() {
+    var all = [trial("Crowd", 5), trial("Reader", 5), trial("Shelf", 5), trial("Tools", 5), trial("Loner", 5)].to_list()
+    let holds = |cards: List<Card>| ties(cards).map(|t| (t.from, t.to, t.class.copy()))
+    let has: [(usize, str, usize); 4] = [(0, "kit/A kit/B", 40), (2, "kit/A kit/B", 1), (3, "tool/C", 9), (4, "kit/A", 0)]
+    for (i, names, owned) in has {
+        all[i].has = set_of(names)
+        all[i].owned = owned
+    }
+    all[1].wants = ["kit/A", "kit/B", "tool/C"]
+    assert(may_lack(all) == [1] and holds(all).is_empty(), "what it only names ties it to nobody: {holds(all)}")
+    // One lends as much as it can, and the one with the least code of its own of those that lend as much.
+    all[1].comes_to(set_of("kit/A kit/B tool/C gone/D"))
+    assert(holds(all) == [(1, 2, String("kit.A")), (1, 3, String("tool.C"))], "{holds(all)}")
+    all[1].comes_to(set_of("kit/A"))
+    assert(holds(all) == [(1, 4, String("kit.A"))], "{holds(all)}")
+    // One that it depends on and that has it is enough.
+    all[1].comes_to(set_of("kit/A kit/B"))
+    all[1].info.needs = ["Crowd"]
+    assert(holds(all) == [(1, 0, String())], "{holds(all)}")
+}
+
+@test
+fn a_library_below_a_plugins_package_is_not_its_own_code() {
+    var info = trial("x", 0).info
+    info.main = "my/shop/bukkit/Main"
+    for (name, is_so) in [("my/shop/bukkit/gui/Menu", true), ("my/shop/Api", false), ("my/shop/bukkit/libs/jda/Bot", false), ("my/shop/bukkit/org/apache/http/Client", false), ("my/shop/bukkit/io/Reader", true), ("kotlin/Unit", false)] {
+        assert(is_own_code(String(name), info) == is_so, name)
+    }
+    info.main = "Main"
+    assert(is_own_code("Other", info) and not is_own_code("kotlin/Unit", info), "one without a package")
+}
+
+@test
+fn those_that_ask_each_other_go_together_where_there_is_room() {
+    let all = [trial("Claims", 70), trial("Feller", 10), trial("Greeter", 5), trial("Map", 60), trial("Tiles", 5)].to_list()
+    let asks = |from: usize, to: usize| Tie { from: from, to: to, class: String(), events: ["org.bukkit.event.block.BlockBreakEvent"] }
+    let needs = Tie { from: 4, to: 3, class: String("map.Api") }
+    let alone = |m: usize| Bunch { after: m, members: [m], ties: [] }
+    let before: List<Bunch> = [alone(0), alone(1), alone(2), Bunch { after: 3, members: [3, 4], ties: [needs.copy()] }]
+    let joined = with_askers(all, before, [asks(1, 0), asks(4, 0)])
+    assert(joined.map(|b| b.members.copy()) == [[0, 1, 3, 4], [2]], "{joined.map(|b| b.members.copy())}")
+    assert(joined[0].after == 0 and joined[0].ties.len() == 3, "it's called after the one that's asked")
+    // With nobody to ask it all stays as it is.
+    assert(with_askers(all, before, []).map(|b| b.members.copy()) == [[0], [1], [2], [3, 4]], "nobody asks")
+    // Too large for one: what needs a class stays with whom it needs, and of those that ask as many as there's room for.
+    let two = smaller(all, joined[0], 0.6)
+    assert(two.map(|b| b.members.copy()) == [[0, 1], [3, 4]], "{two.map(|b| b.members.copy())}")
+    assert(two[0].cut.is_empty() and two[1].cut.map(|t| (t.from, t.to)) == [(4, 0)], "who isn't asked")
+}
+
+@test
+fn what_others_guard_is_known_by_its_name() {
+    let of = [("org.bukkit.event.block.SignChangeEvent", 0), ("org.bukkit.event.entity.EntityExplodeEvent", 0), ("org.bukkit.event.entity.EntityDamageByEntityEvent", 1), ("org.bukkit.event.player.PlayerTeleportEvent", 2), ("com.destroystokyo.paper.event.entity.PreCreatureSpawnEvent", 3), ("org.bukkit.event.player.PlayerInteractEvent", 4), ("org.bukkit.event.player.PlayerCommandPreprocessEvent", 5)]
+    for (event, at) in of { assert(danger(String(event)) == some(at), "{event}: {danger(String(event))}") }
+    for event in ["org.bukkit.event.inventory.InventoryClickEvent", "org.bukkit.event.inventory.InventoryInteractEvent", "org.bukkit.event.player.PlayerItemDamageEvent", "org.bukkit.event.player.PlayerRespawnEvent", "org.bukkit.event.entity.ItemSpawnEvent", "org.bukkit.event.player.PlayerDropItemEvent"] {
+        assert(danger(String(event)) == none, event)
+    }
+}
+
+/// The plugins that have nothing to do with each other, by their numbers, those that belong together in one list.
+/// Here one that only likes another belongs with it too, as it can find it at its name where they're in one bundle.
+pub fn apart(all: List<Card>) -> List<List<usize>> {
+    var every: List<usize> = []
+    for i in 0..all.len() {
+        every.push(i)
+    }
+    let who = called(all.map(|c| c.info.copy()))
+    var out = sorted(all, every).map(|b| b.members.copy())
+    for i in 0..all.len() {
+        for k in near(all[i].info, who) {
+            let mine = out.position(|m| m.contains(i)) else continue
+            let theirs = out.position(|m| m.contains(k)) else continue
+            if mine != theirs {
+                let moved = out[theirs].copy()
+                out[mine].extend(moved)
+                out[mine].sort()
+                _ = out.remove(theirs)
+            }
+        }
+    }
+    return out
+}
+
+/// Whom the plugins of a big bundle need, and how many of them need each, the most needed first. `names` are the
+/// plugins' by their numbers.
+pub fn why_together(names: List<String>, holds: List<Tie>) -> String {
+    var needed: List<(usize, usize)> = []
+    for t in holds {
+        if let at = needed.position(|n| n.0 == t.to) {
+            needed[at].1 += 1
+        } else {
+            needed.push((t.to, 1))
+        }
+    }
+    // Those that as many need stay in the order of their files' names.
+    needed.sort_by(|x, y| if x.1 == y.1 { x.0.cmp(y.0) } else { y.1.cmp(x.1) })
+    let shown = if needed.len() < MOST_SHOWN { needed.len() } else { MOST_SHOWN }
+    var said: List<String> = []
+    for (who, count) in needed[..shown] {
+        said.push(if said.is_empty() { "{names[who]}: {count} plugin{if count == 1 { "" } else { "s" }}" } else { "{names[who]}: {count}" })
+    }
+    return "{said.join(", ")}{if needed.len() > shown { " and {needed.len() - shown} more" } else { "" }}"
+}
+
+@test
+fn a_big_bundle_says_why_it_is_one() {
+    let names: List<String> = ["Bank", "Homes", "Shop", "Vault", "WorldEdit"]
+    let tie = |from: usize, to: usize| Tie { from: from, to: to, class: "" }
+    assert(why_together(names, [tie(0, 3), tie(1, 4), tie(1, 3), tie(2, 3), tie(2, 0)]) == "Vault: 3 plugins, Bank: 1, WorldEdit: 1")
+    assert(why_together(names, [tie(0, 3)]) == "Vault: 1 plugin")
+}
+
+// The plugin that the most of `members` can't do without, by way of others too, and the one that loads first of
+// several. That way the bundle keeps its name when somebody else comes to use the same plugin.
+fn most_needed(all: List<Card>, members: List<usize>, holds: List<Tie>) -> usize {
+    var order = members.copy()
+    if let ok(o) = load_order(members.map(|m| all[m].info.copy())) {
+        order = o.map(|k| members[k])
+    }
+    var best = order[0]
+    var most: usize = 0
+    for m in order {
+        var needs_it: List<usize> = [m]
+        var at: usize = 0
+        while at < needs_it.len() {
+            for t in holds {
+                if t.to == needs_it[at] and not needs_it.contains(t.from) {
+                    needs_it.push(t.from)
+                }
+            }
+            at += 1
+        }
+        if needs_it.len() > most {
+            most = needs_it.len()
+            best = m
+        }
+    }
+    return best
+}

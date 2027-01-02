@@ -521,6 +521,7 @@ En post oppgir spillversjonen som lagret den, og å laste den i en annen mislykk
 | `item_crafting_remainder(item)` | Returnerer itemet som vanligvis blir igjen i arbeidsruten når én enhet av ingrediensen brukes opp. Det blir igjen ett, med standardkomponentene sine. | `not_found` hvis ingenting blir igjen eller hvis itemet som blir igjen er utilgjengelig. `bad_handle` hvis oppføringen er ugyldig, itemet er tatt ut av bruk eller oppføringen tilhører et annet register. `wrong_phase` under innlasting eller før itemregistrene er klare. |
 
 En vannbøtte etterlater en tom bøtte. For egne items kan du sette `ItemType.crafting_remainder` til for eksempel `some(String("minecraft:bowl"))` før registrering. Oppskriften kan selv bestemme hva som blir igjen, som når en bok kopieres. Komponenten `minecraft:use_remainder` gjelder når et item brukes.
+| `item_parse(text)` | Et item skrevet som i en kommando, for eksempel `minecraft:stick[max_stack_size=5]`, som en NBT-compound: `item`, en stabel med ett item, og `read`, hvor mange UTF-16-enheter av teksten det tar opp. Det som kommer etter itemet, blir ikke lest. For en tekst som ikke er et item, får du bare `error`, som sier på engelsk hva som er galt. | `bad_argument` for en tekst som er for lang. `wrong_phase` før verdenen har fått registrene sine. |
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -572,7 +573,7 @@ En plugin kan åpne et beholdervindu uten en blokk bak, for eksempel en meny med
 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | Åpner vinduet når kallet har lyktes, og returnerer inventaret. Fyll det med `inventory_set` i samme kall. `menu` er `minecraft:generic_9x1` til `minecraft:generic_9x6` (9 til 54 plasser), `minecraft:anvil` (3) eller `minecraft:hopper` (5). `title` er en tekstkomponent. | `unsupported` for en annen meny. `bad_handle` for noe som ikke er en meny. `denied` i en håndterer for `"container_open"` eller `"container_close"`. `bad_layout` eller `bad_argument` for tittelen. |
+| `inventory_open_virtual(player, menu, title)` | Åpner vinduet når kallet har lyktes, og returnerer inventaret. Fyll det med `inventory_set` i samme kall. `menu` er `minecraft:generic_9x1` til `minecraft:generic_9x6` (9 til 54 plasser), `minecraft:anvil` (3) eller `minecraft:hopper` (5). `title` er en tekstkomponent. | `unsupported` for en annen meny. `bad_handle` for noe som ikke er en meny. `denied` i en håndterer for `"container_open"`, `"container_closing"` eller `"container_close"`. `bad_layout` eller `bad_argument` for tittelen. |
 | `inventory_track_virtual(inventory, key)` | Ber i samme kall om `"virtual_menu"`-hendelser for vinduet og returnerer visningsnummeret. `key` er et tall pluginen velger for å skille menyene sine fra hverandre. | `bad_argument` for en negativ nøkkel. `conflict` når vinduet allerede spores. `denied` for vinduet til en annen plugin. |
 | `inventory_set_virtual_interactive(inventory, put, take)` | Lar i samme kall, når vinduet spores, spillere legge items i noen plasser og ta dem ut av noen. `put` og `take` har én bit for hver plass, den laveste for plass 0. | `conflict` når vinduet ikke spores. `unsupported` for en ambolt. `bad_argument` for en bit etter den siste plassen. `denied` for vinduet til en annen plugin, eller et som allerede er åpent. |
 | `inventory_edit_virtual(player, view)` | En kopi av plassene i det åpne vinduet, som du endrer med `inventory_set`. Alle endres samtidig når kallet har lyktes. | `stale_handle` når vinduet ikke er åpent lenger. `denied` for vinduet til en annen plugin. `conflict` når en redigering eller lukking allerede venter. |
@@ -827,7 +828,83 @@ Bruk `drop_slot` eller `drop_equipment` for andre plasser. Plassene 9 til 35 er 
 
 Et vellykket kall legger bare kastet i kø. Forespørselen forkastes hvis kommandoen mislykkes, gir et feilsvar eller er ukjent. Både `item_drop` og `entity_spawn` må tillate kastet. Hvis en av dem avviser det eller innholdet på den valgte plassen endres, tar kastet ingenting fra inventaret. Det samme gjelder hvis spilleren har flyttet seg, byttet verden, spillmodus eller valgt plass, eller åpnet eller lukket en meny siden kallet, også når den samme kommandoen gjorde det. Når kastet avvises, ser spilleren at kommandoen mislyktes og ingen av svarene fra den, men de andre endringene dens blir stående. Endrer du antallet som skal kastes, påvirker det bare hvor mange gjenstander som dukker opp i verden.
 
-Abonner på `player_drop_result` i regionen med `events` og `world_write`. Bruk `DropResult.read(e)` til å lese `.reason`, `.slot`, `.removed`, `.emitted` og `.entity`. Gi `request` et positivt tall slik at du kjenner igjen resultatet. Hvis pluginen lastes inn på nytt eller spillerens økt avsluttes, kan resultatet utebli. Serveren kan også hoppe over meldingen når budsjettet for hendelser er brukt opp. Et nytt forsøk med samme tall kan føre til to kast.
+Abonner på `player_drop_result` i regionen med `events` og `world_write`. Bruk `DropResult.read(e)` til å lese `.reason`, `.slot`, `.removed`, `.emitted` og `.entity`. Grunnen er `Dropped`, `Denied`, `Changed` eller `Other("vanished")` hvis en behandler av `item_drop` satte `spawns` til false: Stabelen er borte fra inventaret, og ingen gjenstand dukket opp. Gi `request` et positivt tall slik at du kjenner igjen resultatet. Hvis pluginen lastes inn på nytt eller spillerens økt avsluttes, kan resultatet utebli. Serveren kan også hoppe over meldingen når budsjettet for hendelser er brukt opp. Et nytt forsøk med samme tall kan føre til to kast.
+
+## Menyer over hva som helst {#menus-over-anything}
+
+Et kall i [servervirkeområdet](calling-the-host.md) kan åpne en meny over alt som har plasser: inventaret eller enderkisten til en spiller, en kiste i verdenen, eller plasser pluginen finner på selv. Det er en vanlig meny, så klikk flytter items, spillere som åpner den samme, deler den, og en `"container_open"`-behandler kan stoppe den. `/bin` åpner en kiste som alle legger ting i:
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+Den ber om `commands`, `world_write` og `whole_world`. Det som ligger i den, er borte når den siste spilleren lukker den. `"container_close"` har plassene, for en plugin som tar vare på dem.
+
+| Kall | Hva det gjør |
+| --- | --- |
+| `menu_open`, `menu_close` | Åpner en meny når kallet er ferdig, og lukker den spilleren har. En ambolt, et arbeidsbord og andre menyer som virker av seg selv, trenger ikke være over noe, og menyen til en handelsmann tar `offers`. |
+| `menu_leave` | Lukker en meny uten å si fra til klienten, som viser den til den neste åpnes. Musepekeren blir der den er. |
+| `menu_info` | Menyen en spiller har åpen. |
+| `menu_set_title`, `menu_refresh` | Endrer tittelen, og sender spilleren alt i menyen på nytt. |
+| `menu_property`, `menu_set_property` | Et tall den viser, for eksempel hva en ambolt koster. |
+| `menu_set_offers` | Hva menyen til en handelsmann som pluginen åpnet, selger. |
+| `inventory_find`, `inventory_read` | Inventaret til alt som har et, og alle plassene i det i ett kall. En beholder som samme kall plasserte, kan fylles. |
+| `container_revision` | Om en av pluginens beholdere er endret siden den så sist. |
+| `player_select_slot` | Får en spiller til å holde en annen plass på hurtiglinjen. |
+| `player_cooldown`, `player_set_cooldown` | Hvor lenge en spiller må vente før et item kan brukes igjen. |
+| `item_upgrade` | Et item lagret av en eldre versjon av spillet, slik denne lagrer det. |
+| `item_to_packet`, `item_from_packet` | Et item slik en pakke til en klient har det, for plugins som selv skriver eller leser pakker. |
+| `tag_entries` | Hva som er i en tagg, for eksempel alle stokker. |
+
+Disse hendelsene kommer før noe skjer i en meny eller med et item, og en behandler kan stoppe det eller endre det:
+
+| Hendelse | Når |
+| --- | --- |
+| `"menu_drag"`, `"creative_slot"`, `"trade_select"` | En spiller drar over plasser, legger et item på en plass i kreativ modus, eller velger tilbudet til en handelsmann. |
+| `"menu_result"` | Et rutenett, en ambolt, en slipestein eller et smibord har laget noe. |
+| `"container_closing"` | En meny er i ferd med å lukkes med alt fortsatt i den. En håndterer som tar ut noe, beholder det. |
+| `"inventory_close"`, `"swap_hands"` | En spiller lukker sitt eget inventar, eller bytter det de har i hendene. |
+| `"item_damage"`, `"item_break"`, `"item_mend"` | Et item slites, går i stykker eller repareres av erfaring. |
+| `"item_move"`, `"hopper_pickup"` | En trakt, en dropper eller en fabrikator flytter et item, eller en trakt tar et fra bakken. |
+| `"furnace_burn"`, `"furnace_start"`, `"furnace_smelt"`, `"furnace_extract"` | En smelteovn tenner brenselet, begynner på et item eller blir ferdig med det, eller en spiller tar det den laget. |
+| `"brew_fuel"` | Et bryggestativ tar flammepulver. |
+| `"enchant_offers"`, `"enchant_item"` | Et fortryllelsesbord viser tilbudene sine, eller en spiller tar et av dem. |
+
+## Oppskrifter mens serveren kjører {#recipes-while-the-server-runs}
+
+[Registre](registries.md) legger til oppskrifter når en plugin lastes. Et kall i servervirkeområdet kan også endre dem senere, og oppskriftsboka til hver spiller følger med. De varer til serveren stopper eller datapakkene lastes på nytt.
+
+| Kall | Hva det gjør |
+| --- | --- |
+| `recipe_add`, `recipe_remove` | Legger til en oppskrift, skrevet som i en datapakke, eller tar bort en hvilken som helst. |
+| `recipe_reset` | Tilbake til datapakkenes egne. |
+| `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` | Legger til en blanding for bryggestativer, tar bort en, eller tar bort alle. En blanding kan spørre pluginen om hver stabel, med hendelsen `brew_mix`. |
+| `recipe_names`, `recipe_read` | ID-en til alle oppskriftene, og én av dem. |
+| `recipe_match` | Hva et rutenett med items lager. |
+| `recipe_book_read`, `recipe_book_change` | Oppskriftene en spiller kan. |
 
 ## Gi et helt utstyrssett {#giving-a-whole-kit}
 

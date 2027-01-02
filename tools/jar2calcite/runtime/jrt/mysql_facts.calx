@@ -1,0 +1,260 @@
+module jrt.mysql_facts
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ROW_ID_LIFETIME, SQLEXCEPTION}
+import jrt.lang.{library_enum}
+import jrt.mysql.{ask, catalog_of, has_plain_backslashes, info_of, ways_for}
+import jrt.mysql_binary.{quoted}
+import jrt.mysql_kin.{is_maria}
+import jrt.mysql_parts.{Found, column_of, made}
+import jrt.mysql_rows.{new_rows}
+import jrt.mysql_talk.{Column, Kinds, LONG, LONG_LONG, SHORT, STRING, TINY, VAR_STRING}
+import jrt.mysql_traits.{MARIA_TYPES, MYSQL_TYPES}
+import jrt.mysql_ways.{setting}
+import jrt.sql.{sql_error}
+import jrt.vm.{Vm}
+
+// What MySQL's `DatabaseMetaData` says of the tables there are, by a query of `information_schema`. The
+// columns each answer has, their names and their order are what Java's documentation of the interface says.
+
+// What the lists' columns are that aren't text, by their names, as Paper's driver has them.
+const NUMBERS: str = " DATA_TYPE COLUMN_SIZE BUFFER_LENGTH DECIMAL_DIGITS NUM_PREC_RADIX NULLABLE SQL_DATA_TYPE SQL_DATETIME_SUB CHAR_OCTET_LENGTH ORDINAL_POSITION PRECISION LENGTH "
+const SMALL_ONES: str = " KEY_SEQ UPDATE_RULE DELETE_RULE DEFERRABILITY TYPE SCOPE PSEUDO_COLUMN SOURCE_DATA_TYPE PROCEDURE_TYPE FUNCTION_TYPE SCALE RADIX "
+const LARGE_ONES: str = " CARDINALITY PAGES "
+
+/// Asks for a list and gives it as a result. Its texts are of the kind `words`, and `small` has the columns
+/// that are a SMALLINT in this one only.
+//~ pausable
+pub fn list(vm: mut Vm, c: Ref, sql: String, words: u8, small: str) -> Ref ! Thrown {
+    for a in try ask(mut vm, c, sql) {
+        if let Rows(r) = a {
+            var found = Found.new(r.copy())
+            found.columns = found.columns.map(|column| listed(column.name, words, small))
+            return new_rows(mut vm, c, found, NULL, true)
+        }
+    }
+    fail sql_error(mut vm, SQLEXCEPTION, "The server gave no list", "S1000")
+}
+
+fn listed(name: String, words: u8, small: str) -> Column {
+    let place = " {name} "
+    let kind = if small.contains(place) or SMALL_ONES.contains(place) { SHORT } else if NUMBERS.contains(place) { LONG } else if LARGE_ONES.contains(place) { LONG_LONG } else if name == "NON_UNIQUE" { TINY } else { words }
+    var column = column_of(name, kind)
+    column.flags = 0
+    column.kinds = Kinds { bit_is_boolean: true }
+    if kind == TINY {
+        column.length = 1
+    }
+    return column
+}
+
+/// The condition that a column is like a pattern, where null and `%` mean anything.
+pub fn like(vm: Vm, c: Ref, column: str, pattern: Ref) -> String ! Thrown {
+    let text: String = if pattern == NULL { "%" } else { try vm.text(pattern) }
+    return if text == "%" { String() } else { " AND {column} LIKE {quoted(text, has_plain_backslashes(vm, c))}" }
+}
+
+/// The condition that it's in the database that's named. Null means any, unless the connection's settings
+/// say it's its own.
+pub fn within(vm: mut Vm, c: Ref, column: str, catalog: Ref) -> String ! Thrown {
+    var given = catalog
+    let info = info_of(vm, c)
+    if given == NULL and (try setting(mut vm, info, "nullDatabaseMeansCurrent")).to_lower_root() == "true" {
+        given = catalog_of(vm, c)
+    }
+    let name = if given == NULL { String() } else { try vm.text(given) }
+    return if name.is_empty() { "TRUE" } else { "{column} = {quoted(name, has_plain_backslashes(vm, c))}" }
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getTables(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)Ljava/sql/ResultSet;
+//~ pausable
+pub fn tables(vm: mut Vm, this: Ref, catalog: Ref, _schema: Ref, name: Ref, kinds: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    let place = try within(mut vm, c, "TABLE_SCHEMA", catalog)
+    let its_name = try like(vm, c, "TABLE_NAME", name)
+    var wanted = String()
+    if kinds != NULL {
+        var all: List<String> = []
+        if let Refs(xs) = vm.objects[kinds.page()].value[kinds.slot()].data {
+            for kind in xs {
+                all.push(quoted(try vm.text(kind), false))
+            }
+        }
+        if all.is_empty() {
+            all.push("NULL")
+        }
+        wanted = " HAVING TABLE_TYPE IN ({all.join(", ")})"
+    }
+    let kind = "CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN IF(TABLE_SCHEMA IN ('mysql', 'performance_schema'), 'SYSTEM TABLE', 'TABLE') WHEN TABLE_TYPE = 'TEMPORARY' THEN 'LOCAL TEMPORARY' ELSE TABLE_TYPE END"
+    return try list(mut vm, c, "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, {kind} AS TABLE_TYPE, TABLE_COMMENT AS REMARKS, NULL AS TYPE_CAT, NULL AS TYPE_SCHEM, NULL AS TYPE_NAME, NULL AS SELF_REFERENCING_COL_NAME, NULL AS REF_GENERATION FROM INFORMATION_SCHEMA.TABLES WHERE {place}{its_name}{wanted} ORDER BY TABLE_TYPE, TABLE_SCHEMA, TABLE_NAME", VAR_STRING, "")
+}
+
+/// A column's type in `java.sql.Types`, by MySQL's own names for them. `whole` has the type with all that's in its
+/// brackets.
+pub fn kind_text(vm: Vm, c: Ref, whole: str) -> String {
+    let kinds = ways_for(vm, c).kinds
+    let bit = if not kinds.tiny_is_bit { -6 } else if kinds.bit_is_boolean { 16 } else { -7 }
+    let year = if kinds.year_is_date { 91 } else { 5 }
+    return "CASE UPPER(DATA_TYPE) WHEN 'DECIMAL' THEN 3 WHEN 'TINYINT' THEN IF(LOCATE('(1)', {whole}) != 0 AND LOCATE('unsigned', {whole}) = 0, {bit}, -6) WHEN 'BIT' THEN -7 WHEN 'SMALLINT' THEN 5 WHEN 'MEDIUMINT' THEN 4 WHEN 'INT' THEN 4 WHEN 'BIGINT' THEN -5 WHEN 'FLOAT' THEN 7 WHEN 'DOUBLE' THEN 8 WHEN 'DATE' THEN 91 WHEN 'YEAR' THEN {year} WHEN 'TIME' THEN 92 WHEN 'DATETIME' THEN 93 WHEN 'TIMESTAMP' THEN 93 WHEN 'CHAR' THEN 1 WHEN 'ENUM' THEN 1 WHEN 'SET' THEN 1 WHEN 'BINARY' THEN -2 WHEN 'GEOMETRY' THEN -2 WHEN 'VARBINARY' THEN -3 WHEN 'TINYBLOB' THEN -3 WHEN 'BLOB' THEN -4 WHEN 'MEDIUMBLOB' THEN -4 WHEN 'LONGBLOB' THEN -4 WHEN 'TEXT' THEN -1 WHEN 'MEDIUMTEXT' THEN -1 WHEN 'LONGTEXT' THEN -1 WHEN 'JSON' THEN -1 ELSE 12 END"
+}
+
+// Whether it's a TINYINT that counts as a BIT, as SQL says it.
+fn is_flag(vm: Vm, c: Ref, whole: str) -> String {
+    return if ways_for(vm, c).kinds.tiny_is_bit { "(DATA_TYPE = 'tinyint' AND LOCATE('(1)', {whole}) != 0 AND LOCATE('unsigned', {whole}) = 0)" } else { "FALSE" }
+}
+
+/// The name of a column's type.
+pub fn type_name(vm: Vm, c: Ref, whole: str) -> String {
+    let flag = if ways_for(vm, c).kinds.bit_is_boolean { "BOOLEAN" } else { "BIT" }
+    return "IF({is_flag(vm, c, whole)}, '{flag}', CONCAT(UPPER(DATA_TYPE), IF(LOCATE('unsigned', {whole}) != 0, ' UNSIGNED', '')))"
+}
+
+/// `SIZE`, where a flag has one digit.
+pub fn size_text(vm: Vm, c: Ref, whole: str) -> String {
+    return "IF({is_flag(vm, c, whole)}, 1, {SIZE})"
+}
+
+// The digits after its point, which whole numbers have none of.
+const DIGITS: str = "CASE WHEN DATA_TYPE IN ('float', 'double') THEN IFNULL(NUMERIC_SCALE, 0) WHEN DATA_TYPE = 'decimal' THEN NUMERIC_SCALE ELSE NULL END"
+
+/// How long a value of a column can be.
+pub const SIZE: str = "CASE WHEN CHARACTER_MAXIMUM_LENGTH IS NOT NULL THEN LEAST(CHARACTER_MAXIMUM_LENGTH, 2147483647) WHEN DATETIME_PRECISION IS NOT NULL THEN IF(DATA_TYPE = 'time', 8, 19) + IF(DATETIME_PRECISION > 0, DATETIME_PRECISION + 1, 0) WHEN DATA_TYPE = 'date' THEN 10 WHEN DATA_TYPE = 'year' THEN 4 ELSE NUMERIC_PRECISION END"
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getColumns(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/sql/ResultSet;
+//~ pausable
+pub fn columns(vm: mut Vm, this: Ref, catalog: Ref, _schema: Ref, table: Ref, name: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    let place = try within(mut vm, c, "TABLE_SCHEMA", catalog)
+    let its_table = try like(vm, c, "TABLE_NAME", table)
+    let its_name = try like(vm, c, "COLUMN_NAME", name)
+    let kind = kind_text(vm, c, "COLUMN_TYPE")
+    let type_text = type_name(vm, c, "COLUMN_TYPE")
+    let size = size_text(vm, c, "COLUMN_TYPE")
+    return try list(mut vm, c, "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, {kind} AS DATA_TYPE, {type_text} AS TYPE_NAME, {size} AS COLUMN_SIZE, 65535 AS BUFFER_LENGTH, {DIGITS} AS DECIMAL_DIGITS, 10 AS NUM_PREC_RADIX, IF(IS_NULLABLE = 'NO', 0, 1) AS NULLABLE, COLUMN_COMMENT AS REMARKS, COLUMN_DEFAULT AS COLUMN_DEF, 0 AS SQL_DATA_TYPE, 0 AS SQL_DATETIME_SUB, LEAST(CHARACTER_OCTET_LENGTH, 2147483647) AS CHAR_OCTET_LENGTH, ORDINAL_POSITION, IS_NULLABLE, NULL AS SCOPE_CATALOG, NULL AS SCOPE_SCHEMA, NULL AS SCOPE_TABLE, NULL AS SOURCE_DATA_TYPE, IF(EXTRA LIKE '%auto_increment%', 'YES', 'NO') AS IS_AUTOINCREMENT, IF(EXTRA LIKE '%GENERATED%' AND EXTRA NOT LIKE '%DEFAULT_GENERATED%', 'YES', 'NO') AS IS_GENERATEDCOLUMN FROM INFORMATION_SCHEMA.COLUMNS WHERE {place}{its_table}{its_name} ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION", STRING, "")
+}
+
+pub fn table_named(vm: mut Vm, c: Ref, table: Ref) -> String ! Thrown {
+    if table == NULL {
+        fail sql_error(mut vm, SQLEXCEPTION, "Table not specified.", "S1009")
+    }
+    let text = try vm.text(table)
+    return quoted(text, has_plain_backslashes(vm, c))
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getPrimaryKeys(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/sql/ResultSet;
+//~ pausable
+pub fn primary_keys(vm: mut Vm, this: Ref, catalog: Ref, _schema: Ref, table: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    let place = try within(mut vm, c, "TABLE_SCHEMA", catalog)
+    let its_table = try table_named(mut vm, c, table)
+    return try list(mut vm, c, "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, SEQ_IN_INDEX AS KEY_SEQ, 'PRIMARY' AS PK_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE {place} AND TABLE_NAME = {its_table} AND INDEX_NAME = 'PRIMARY' ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, COLUMN_NAME, SEQ_IN_INDEX", STRING, "")
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getIndexInfo(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)Ljava/sql/ResultSet;
+//~ pausable
+pub fn indexes(vm: mut Vm, this: Ref, catalog: Ref, _schema: Ref, table: Ref, only_unique: bool, _is_rough: bool) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    let place = try within(mut vm, c, "TABLE_SCHEMA", catalog)
+    let its_table = try table_named(mut vm, c, table)
+    return try list(mut vm, c, "SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, NON_UNIQUE, NULL AS INDEX_QUALIFIER, INDEX_NAME, 3 AS TYPE, SEQ_IN_INDEX AS ORDINAL_POSITION, COLUMN_NAME, COLLATION AS ASC_OR_DESC, CARDINALITY, 0 AS PAGES, NULL AS FILTER_CONDITION FROM INFORMATION_SCHEMA.STATISTICS WHERE {place} AND TABLE_NAME = {its_table}{if only_unique { " AND NON_UNIQUE = 0" } else { "" }} ORDER BY NON_UNIQUE, INDEX_NAME, SEQ_IN_INDEX", STRING, " ORDINAL_POSITION ")
+}
+
+/// MySQL calls a database a catalog, and has nothing for a schema.
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getCatalogs()Ljava/sql/ResultSet;
+//~ pausable
+pub fn catalogs(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    return try list(mut vm, c, "SELECT SCHEMA_NAME AS TABLE_CAT FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY SCHEMA_NAME", VAR_STRING, "")
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getSchemas()Ljava/sql/ResultSet;
+pub fn schemas(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return new_rows(mut vm, this, made([("TABLE_SCHEM", VAR_STRING), ("TABLE_CATALOG", VAR_STRING)], []), NULL, true)
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getTableTypes()Ljava/sql/ResultSet;
+pub fn table_types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var all: List<List<String?>> = []
+    for kind in ["LOCAL TEMPORARY", "SYSTEM TABLE", "SYSTEM VIEW", "TABLE", "VIEW"] {
+        all.push([some(String(kind))])
+    }
+    return new_rows(mut vm, this, made([("TABLE_TYPE", VAR_STRING)], all), NULL, true)
+}
+
+// The words SQL:2003 keeps for itself.
+const STANDARD_WORDS: str = "ADD ALL ALLOCATE ALTER AND ANY ARE ARRAY AS ASENSITIVE ASYMMETRIC AT ATOMIC AUTHORIZATION BEGIN BETWEEN BIGINT BINARY BLOB BOOLEAN BOTH BY CALL CALLED CASCADED CASE CAST CHAR CHARACTER CHECK CLOB CLOSE COLLATE COLUMN COMMIT CONNECT CONSTRAINT CONTINUE CORRESPONDING CREATE CROSS CUBE CURRENT CURRENT_DATE CURRENT_DEFAULT_TRANSFORM_GROUP CURRENT_PATH CURRENT_ROLE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_TRANSFORM_GROUP_FOR_TYPE CURRENT_USER CURSOR CYCLE DATE DAY DEALLOCATE DEC DECIMAL DECLARE DEFAULT DELETE DEREF DESCRIBE DETERMINISTIC DISCONNECT DISTINCT DOUBLE DROP DYNAMIC EACH ELEMENT ELSE END END-EXEC ESCAPE EXCEPT EXEC EXECUTE EXISTS EXTERNAL FALSE FETCH FILTER FLOAT FOR FOREIGN FREE FROM FULL FUNCTION GET GLOBAL GRANT GROUP GROUPING HAVING HOLD HOUR IDENTITY IMMEDIATE IN INDICATOR INNER INOUT INPUT INSENSITIVE INSERT INT INTEGER INTERSECT INTERVAL INTO IS ISOLATION JOIN LANGUAGE LARGE LATERAL LEADING LEFT LIKE LOCAL LOCALTIME LOCALTIMESTAMP MATCH MEMBER MERGE METHOD MINUTE MODIFIES MODULE MONTH MULTISET NATIONAL NATURAL NCHAR NCLOB NEW NO NONE NOT NULL NUMERIC OF OLD ON ONLY OPEN OR ORDER OUT OUTER OUTPUT OVER OVERLAPS PARAMETER PARTITION PRECISION PREPARE PRIMARY PROCEDURE RANGE READS REAL RECURSIVE REF REFERENCES REFERENCING RELEASE RETURN RETURNS REVOKE RIGHT ROLLBACK ROLLUP ROW ROWS SAVEPOINT SCROLL SEARCH SECOND SELECT SENSITIVE SESSION_USER SET SIMILAR SMALLINT SOME SPECIFIC SPECIFICTYPE SQL SQLEXCEPTION SQLSTATE SQLWARNING START STATIC SUBMULTISET SYMMETRIC SYSTEM SYSTEM_USER TABLE THEN TIME TIMESTAMP TIMEZONE_HOUR TIMEZONE_MINUTE TO TRAILING TRANSLATION TREAT TRIGGER TRUE UNION UNIQUE UNKNOWN UNNEST UPDATE USER USING VALUE VALUES VARCHAR VARYING WHEN WHENEVER WHERE WINDOW WITH WITHIN WITHOUT YEAR"
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getTypeInfo()Ljava/sql/ResultSet;
+pub fn types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let text = if is_maria(vm, this) { MARIA_TYPES } else { MYSQL_TYPES }
+    let word = if is_maria(vm, this) { VAR_STRING } else { STRING }
+    var all: List<List<String?>> = []
+    for line in text.lines() {
+        if not line.is_empty() {
+            all.push(line.split("|").map(|v| some(v.copy())))
+        }
+    }
+    let its_columns: List<(str, u8)> = [
+        ("TYPE_NAME", word), ("DATA_TYPE", LONG), ("PRECISION", LONG), ("LITERAL_PREFIX", word), ("LITERAL_SUFFIX", word), ("CREATE_PARAMS", word), ("NULLABLE", SHORT), ("CASE_SENSITIVE", TINY),
+        ("SEARCHABLE", SHORT), ("UNSIGNED_ATTRIBUTE", TINY), ("FIXED_PREC_SCALE", TINY), ("AUTO_INCREMENT", TINY), ("LOCAL_TYPE_NAME", word), ("MINIMUM_SCALE", SHORT), ("MAXIMUM_SCALE", SHORT),
+        ("SQL_DATA_TYPE", LONG), ("SQL_DATETIME_SUB", LONG), ("NUM_PREC_RADIX", LONG),
+    ]
+    var found = made(its_columns, all)
+    for c in mut found.columns {
+        c.kinds = Kinds { bit_is_boolean: true, is_maria: is_maria(vm, this) }
+        if c.kind == TINY {
+            c.length = 1
+        }
+    }
+    return new_rows(mut vm, this, found, NULL, true)
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getRowIdLifetime()Ljava/sql/RowIdLifetime;
+pub fn row_ids(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return library_enum(mut vm, ROW_ID_LIFETIME, 0, "ROWID_UNSUPPORTED")
+}
+
+/// The words MySQL keeps for itself, which a server of MariaDB's has no list of.
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getSQLKeywords()Ljava/lang/String;
+//~ pausable
+pub fn keywords(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    var all: List<String> = []
+    for a in try ask(mut vm, c, "SELECT WORD FROM INFORMATION_SCHEMA.KEYWORDS WHERE RESERVED = 1 ORDER BY WORD") {
+        if let Rows(r) = a {
+            var found = Found.new(r.copy())
+            for at in 0..found.count() {
+                _ = found.go_to(i64.wrap(at) + 1)
+                // Those that are in the standard's SQL:2003 as well don't belong in here.
+                if let word = found.text(0) {
+                    if not STANDARD_WORDS.split(" ").contains(word) {
+                        all.push(word)
+                    }
+                }
+            }
+        }
+    }
+    return vm.new_text(all.join(","))
+}
+
+//@ com/mysql/cj/jdbc/DatabaseMetaData.getUserName()Ljava/lang/String;
+//~ pausable
+pub fn user_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let c = try vm.get_r(this, 0)
+    for a in try ask(mut vm, c, "SELECT USER()") {
+        if let Rows(r) = a {
+            var found = Found.new(r.copy())
+            if found.go_to(1) {
+                let user = found.text(0) ?? String()
+                // MariaDB's leaves out where they're from.
+                let name = if let at = user.find_last("@") { if is_maria(vm, this) { user[..at].copy() } else { user } } else { user }
+                return vm.new_text(name)
+            }
+        }
+    }
+    return NULL
+}

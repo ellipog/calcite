@@ -1,0 +1,328 @@
+/// What a player does to a creature or an armor stand with what's in their hand, as a converted plugin hears of it and as it's left where the
+/// plugin refuses or changes it (CAL-2839), each as Paper 26.4.1 logged it (rounds 205a, 205b, 211 and 215): shearing by hand and by a dispenser, milking,
+/// feeding, an arrow picked up and something put on an armor stand. Also the order a change of what they hold is told in, and that both of
+/// Bukkit's events for a click on an entity go by the levels of all their listeners.
+module test.plugin_java_hands_told
+
+import protocol.play.{ServerboundInteract}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String way
+enable
+  way = "lets"
+command does
+  way = Arrays.asList(args).get(0) as String
+on PlayerInteractAtEntityEvent HIGH
+  log "HIGH clicks at", e.getRightClicked().getType()
+on PlayerInteractEntityEvent LOW
+  log "LOW clicks", e.getRightClicked().getType()
+on PlayerInteractAtEntityEvent LOWEST
+  log "LOWEST clicks at", e.getRightClicked().getType()
+on PlayerShearEntityEvent
+  log "shears", e.getEntity().getType(), e.getDrops().size(), (e.getDrops().get(0) as ItemStack).getAmount()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+  if way.equals("changes")
+    e.setDrops(Arrays.asList(new ItemStack(Material.DIAMOND, 5)))
+  end
+on BlockShearEntityEvent
+  log "block shears", e.getEntity().getType(), e.getDrops().size(), (e.getDrops().get(0) as ItemStack).getAmount()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+  if way.equals("changes")
+    e.setDrops(Arrays.asList(new ItemStack(Material.DIAMOND, 5)))
+  end
+on EntityDropItemEvent
+  log "drops", e.getEntity().getType(), e.getItemDrop().getItemStack().getType(), e.getItemDrop().getItemStack().getAmount()
+on ItemSpawnEvent
+  log "falls", e.getEntity().getItemStack().getType(), e.getEntity().getItemStack().getAmount()
+on PlayerBucketFillEvent
+  log "fills", e.getPlayer().getName(), e.getBlock().getType(), e.getBlock().getX(), e.getBlock().getY(), e.getBlock().getZ(), e.getBlockClicked().getType(), e.getBlockFace(), e.getBucket(), e.getHand(), e.getItemStack().getType(), "with", e.getPlayer().getEquipment().getItemInMainHand().getAmount()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+  if way.equals("changes")
+    e.setItemStack(new ItemStack(Material.LAVA_BUCKET, 1))
+  end
+on EntityEnterLoveModeEvent
+  log "loves", e.getEntity().getType(), e.getHumanEntity().getName(), e.getTicksInLove(), "with", (e.getHumanEntity() as Player).getEquipment().getItemInMainHand().getAmount()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+  if way.equals("changes")
+    e.setTicksInLove(100)
+  end
+on PlayerPickupArrowEvent
+  log "picks up", e.getItem().getItemStack().getType(), e.getItem().getItemStack().getAmount(), e.getArrow().getType()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+  if way.equals("changes")
+    e.getItem().setItemStack(new ItemStack(Material.SPECTRAL_ARROW, 2))
+  end
+on PlayerArmorStandManipulateEvent
+  log "gives", e.getPlayerItem().getType(), e.getArmorStandItem().getType(), e.getSlot()
+  if way.equals("refuses")
+    e.setCancelled(true)
+  end
+  if way.equals("changes")
+    (e.getPlayer().getInventory() as PlayerInventory).setItemInMainHand(new ItemStack(Material.STICK, 5))
+  end
+  if way.equals("empties")
+    (e.getPlayer().getInventory() as PlayerInventory).setItemInMainHand(null)
+  end
+  if way.equals("counts0")
+    (e.getPlayer().getInventory() as PlayerInventory).getItemInMainHand().setAmount(0)
+  end
+  if way.equals("counts1")
+    (e.getPlayer().getInventory() as PlayerInventory).getItemInMainHand().setAmount(1)
+  end
+on EntityEquipmentChangedEvent
+  if way.equals("order")
+    if e.getEntity().getType().equals(EntityType.PLAYER)
+      log "gear"
+    end
+  end
+on PlayerInventorySlotChangeEvent
+  if way.equals("order")
+    log "slot", e.getSlot(), e.getOldItemStack().getType(), e.getNewItemStack().getType()
+  end
+"#
+
+struct Scene {
+    s: Server
+    ann: usize
+    cases: i32 = 0
+}
+
+impl Scene {
+    fn console(mut self, lines: List<String>) {
+        for l in lines { self.s.rig.console(l) }
+    }
+
+    // Nothing there but Ann with `held` in her hand and what `line` brings, two blocks before her, with the plugin going its `way`. Gives the
+    // number her client knows it by.
+    fn sets(mut self, held: String, line: String, way: str) -> i32 {
+        self.console(["does lets", "kill @e[type=!player]", "fill -3 100 -3 3 103 3 air strict", "clear Ann", "item replace entity Ann weapon.mainhand with {held}"])
+        self.s.rig.tick_n(25)
+        self.s.rig.clients[self.ann].seen.clear()
+        self.s.rig.console(line)
+        self.s.rig.tick_n(3)
+        let seen = self.s.rig.clients[self.ann].seen.copy()
+        self.s.want(not seen.is_empty(), "Ann is shown nothing of {line}")
+        self.console(["does {way}"])
+        self.forget()
+        return if seen.is_empty() { 0 } else { seen[seen.len() - 1] }
+    }
+
+    fn forget(mut self) {
+        self.s.rig.tick_n(1)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    // Ann clicks on `id`, and what the plugin says of it but for the click itself.
+    fn clicks(mut self, id: i32) -> List<String> {
+        self.s.rig.send(self.ann, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        self.s.rig.tick_n(3)
+        return self.heard().filter(|l| not l.contains("clicks"))
+    }
+
+    fn heard(mut self) -> List<String> {
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.starts_with("[hands] ") or l.starts_with("[Hands] ")).map(|l| l[8..].copy())
+        self.s.log.clear()
+        return all
+    }
+
+    // `is` has to be `should`, line by line.
+    fn same(mut self, what: String, is: List<String>, should: List<String>) {
+        self.cases += 1
+        self.s.want(is == should, "{what}:\n  {is.join("\n  ")}\nnot\n  {should.join("\n  ")}")
+    }
+
+    fn holds(mut self, what: String, test: String, should: bool = true) {
+        let said = answer_fast(mut self.s.rig, "execute if {test}")
+        self.s.want(said.contains("passed") == should, "{what}: `{test}` should be {should}: {said}")
+    }
+
+    fn has(mut self, what: String, item: str) {
+        self.holds("{what}, in her hand", "items entity Ann weapon.mainhand {item}")
+    }
+}
+
+// The lines of a drop of each of `n` things by itself.
+fn each(kind: str, item: str, n: i32) -> List<String> {
+    var out = List<String>()
+    for _ in 0..n { out.extend(["drops {kind} {item} 1", "falls {item} 1"]) }
+    return out
+}
+
+fn shears(t: mut Scene) {
+    let sheep = "summon sheep 0.5 100 2.5 \{NoAI:1b\}"
+    for way in ["lets", "refuses", "changes"] {
+        let what = "a sheep shorn, the plugin {way} it"
+        let id = t.sets("shears", String(sheep), way)
+        let said = t.clicks(id)
+        // One to three of wool, each by itself.
+        let n = if said.is_empty() { 0 } else { i32.parse(said[0].split(" ")[2]) ?? 0 }
+        t.s.want(n >= 1 and n <= 3, "{what}: {n} of wool")
+        var want: List<String> = ["shears SHEEP {n} 1"]
+        if way == "lets" { want.extend(each("SHEEP", "WHITE_WOOL", n)) }
+        if way == "changes" { want.extend(["drops SHEEP DIAMOND 5", "falls DIAMOND 5"]) }
+        t.same(what.copy(), said, want)
+        t.holds("{what}: shorn", "entity @e[type=sheep,nbt=\{Sheared:1b\}]", way != "refuses")
+        t.has(what.copy(), if way == "refuses" { "shears[damage=0]" } else { "shears[damage=1]" })
+        t.holds("{what}: one stack of diamonds", "entity @e[type=item,nbt=\{Item:\{id:\"minecraft:diamond\",count:5\}\}]", way == "changes")
+    }
+    let golem = t.sets("shears", String("summon snow_golem 0.5 100 2.5 \{NoAI:1b\}"), "lets")
+    let of_golem = t.clicks(golem)
+    var wanted: List<String> = ["shears SNOW_GOLEM 1 1"]
+    wanted.extend(each("SNOW_GOLEM", "CARVED_PUMPKIN", 1))
+    t.same("a snow golem shorn", of_golem, wanted)
+    let moo = t.sets("shears", String("summon mooshroom 0.5 100 2.5 \{NoAI:1b\}"), "lets")
+    let of_moo = t.clicks(moo)
+    var mushrooms: List<String> = ["shears MOOSHROOM 5 1"]
+    mushrooms.extend(each("MOOSHROOM", "RED_MUSHROOM", 5))
+    t.same("a mooshroom shorn", of_moo, mushrooms)
+    t.holds("a mooshroom shorn", "entity @e[type=cow]")
+
+    for way in ["lets", "refuses", "changes"] {
+        let what = "a sheep shorn by a dispenser, the plugin {way} it"
+        _ = t.sets("air", "summon sheep 5.5 100 5.5 \{NoAI:1b\}", way)
+        t.console(["setblock 4 100 5 dispenser[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:shears\",count:1\}]\}"])
+        t.forget()
+        t.console(["setblock 4 101 5 redstone_block"])
+        t.s.rig.tick_n(6)
+        let said = t.heard()
+        let n = if said.is_empty() { 0 } else { i32.parse(said[0].split(" ")[3]) ?? 0 }
+        t.s.want(n >= 1 and n <= 3, "{what}: {n} of wool")
+        var want: List<String> = ["block shears SHEEP {n} 1"]
+        if way == "lets" { want.extend(each("SHEEP", "WHITE_WOOL", n)) }
+        if way == "changes" { want.extend(["drops SHEEP DIAMOND 5", "falls DIAMOND 5"]) }
+        t.same(what.copy(), said, want)
+        t.holds("{what}: shorn", "entity @e[type=sheep,nbt=\{Sheared:1b\}]", way != "refuses")
+        t.holds("{what}: the shears", "items block 4 100 5 container.0 shears[damage={if way == "refuses" { 0 } else { 1 }}]")
+        t.console(["fill 4 100 5 4 101 5 air"])
+    }
+}
+
+fn milks(t: mut Scene) {
+    for way in ["lets", "refuses", "changes"] {
+        let what = "a cow milked, the plugin {way} it"
+        let cow = t.sets("bucket 2", String("summon cow 0.5 100 2.5 \{NoAI:1b\}"), way)
+        let said = t.clicks(cow)
+        t.same(what.copy(), said, ["fills Ann AIR 0 100 2 AIR SELF BUCKET HAND MILK_BUCKET with 2"])
+        t.has(what.copy(), if way == "refuses" { "bucket[count=2]" } else { "bucket[count=1]" })
+        t.holds("{what}: the milk", "items entity Ann container.* milk_bucket", way == "lets")
+        t.holds("{what}: the lava", "items entity Ann container.* lava_bucket", way == "changes")
+    }
+}
+
+fn feeds(t: mut Scene) {
+    for way in ["lets", "refuses", "changes"] {
+        let what = "a cow fed, the plugin {way} it"
+        let cow = t.sets("wheat 3", String("summon cow 0.5 100 2.5 \{NoAI:1b\}"), way)
+        let said = t.clicks(cow)
+        t.same(what.copy(), said, ["loves COW Ann 600 with 2"])
+        t.has(what.copy(), "wheat[count=2]")
+        let love = answer_fast(mut t.s.rig, "data get entity @e[type=cow,limit=1] InLove")
+        let words = love.trim_end().split(" ")
+        let left = i32.parse(words[words.len() - 1]) ?? -1
+        let fits = if way == "refuses" { left == 0 } else if way == "lets" { left > 580 and left <= 600 } else { left > 80 and left <= 100 }
+        t.s.want(fits, "{what}: in love for {love}")
+    }
+}
+
+fn picks_up(t: mut Scene) {
+    for way in ["lets", "refuses", "changes"] {
+        let what = "an arrow picked up, the plugin {way} it"
+        t.console(["kill @e[type=!player]", "clear Ann"])
+        t.s.rig.tick_n(3)
+        t.console(["does {way}"])
+        t.forget()
+        t.console(["summon arrow 0.5 100.1 0.9 \{pickup:1b,inGround:1b,shake:0b\}"])
+        t.s.rig.tick_n(20)
+        let said = t.heard()
+        t.same(what.copy(), said[..said.len().min(1)].copy(), ["picks up ARROW 1 ARROW"])
+        t.holds("{what}: the arrow still there", "entity @e[type=arrow]", way == "refuses")
+        t.holds("{what}: one arrow", "items entity Ann container.* arrow[count=1]", way == "lets")
+        t.holds("{what}: two others", "items entity Ann container.* spectral_arrow[count=2]", way == "changes")
+    }
+}
+
+fn dresses(t: mut Scene) {
+    // The stand gets one of what she clicked with, whatever the plugin puts in her hand. That stays there whole, but for one pumpkin in survival:
+    // what the stand had, which is nothing, comes in its place. Counted down in her hand itself it's what's left that goes on
+    // the stand.
+    for (mode, held, way, left) in [
+        ("survival", 1, "lets", ""), ("survival", 1, "refuses", "carved_pumpkin[count=1]"), ("survival", 1, "changes", ""), ("survival", 1, "empties", ""),
+        ("survival", 3, "lets", "carved_pumpkin[count=2]"), ("survival", 3, "changes", "stick[count=5]"), ("survival", 3, "empties", ""),
+        ("creative", 3, "lets", "carved_pumpkin[count=3]"), ("creative", 3, "changes", "stick[count=5]"), ("creative", 1, "empties", ""),
+        ("survival", 1, "counts0", ""), ("survival", 3, "counts0", ""), ("survival", 3, "counts1", ""), ("creative", 3, "counts1", "carved_pumpkin[count=3]"),
+    ] {
+        let what = "{held} pumpkins for an armor stand in {mode}, the plugin {way} it"
+        let stand = t.sets("carved_pumpkin {held}", String("summon armor_stand 0.5 100 2.5"), way)
+        t.console(["gamemode {mode} Ann"])
+        t.s.rig.tick_n(1)
+        let said = t.clicks(stand)
+        t.same(what.copy(), said, ["gives CARVED_PUMPKIN AIR HEAD"])
+        t.holds("{what}: on the stand", "items entity @e[type=armor_stand] armor.head carved_pumpkin[count=1]", way != "refuses" and way != "counts0")
+        t.holds("{what}: something in her hand", "items entity Ann weapon.mainhand *", not left.is_empty())
+        if not left.is_empty() { t.has(what, left) }
+    }
+    t.console(["gamemode survival Ann"])
+    t.s.rig.tick_n(1)
+}
+
+// What she holds is told of before her slots, and the listeners of a click by their level, whichever of the two events they're for.
+fn orders(t: mut Scene) {
+    let cow = t.sets("wheat 3", String("summon cow 0.5 100 2.5 \{NoAI:1b\}"), "order")
+    t.s.rig.send(t.ann, packet(ServerboundInteract { entity_id: cow, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    t.s.rig.tick_n(3)
+    let said = t.heard()
+    t.same("the order of a click", said, ["LOWEST clicks at COW", "LOW clicks COW", "HIGH clicks at COW", "loves COW Ann 600 with 2", "gear", "slot 0 WHEAT WHEAT"])
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Hands.jar")
+    write(jar.copy(), plugin_jar("Hands", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "hands.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it") and not made.contains("never calls either"), made)
+    var t = Scene { s: Server.start(dir.copy()), ann: 0 }
+    t.console(["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamerule advance_weather false"])
+    t.ann = t.s.join("Ann")
+    t.console(["gamemode survival Ann", "fill -3 99 -3 8 99 8 stone", "fill -3 100 -3 8 104 8 air", "tp Ann 0.5 100 0.5 0 20"])
+    t.s.rig.tick_n(2)
+    t.s.rig.accept_pending(t.ann)
+    t.s.rig.tick_n(2)
+
+    shears(mut t)
+    milks(mut t)
+    feeds(mut t)
+    picks_up(mut t)
+    dresses(mut t)
+    orders(mut t)
+    t.s.want(t.cases == 32, "{t.cases} cases played and not 32")
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

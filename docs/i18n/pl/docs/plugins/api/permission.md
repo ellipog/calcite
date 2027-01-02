@@ -72,7 +72,7 @@ Sprawdza uprawnienie gracza tak jak `permission_check`, ale dla węzła niezarej
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 299 | 1.20 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 299 | 1.20 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_permission_check_default(uint64_t ctx, uint64_t player, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
@@ -105,3 +105,77 @@ int32_t calcite_v1_permission_list(uint64_t ctx, uint32_t in_namespaces, const u
 | `limit` | `u32` | Maksymalna liczba zwracanych wierszy, od 1 do 128. Nieprawidłowy limit lub nazwa powoduje zwrócenie `bad_argument`. |
 
 Wynik: `bytes`. Dwie wartości `u32` w formacie little-endian określają łączną liczbę wpisów obu rodzajów oraz liczbę wierszy na tej stronie. Każdy wiersz zaczyna się od wartości `u16` w formacie little-endian, czyli liczby bajtów w dalszej części wiersza. Po niej następują bajt rodzaju (0 dla węzła, 1 dla przestrzeni nazw), bajt zadeklarowanej wartości `PermissionDefault` oraz dwie wartości `u16` w formacie little-endian określające długości w bajtach nazwy i identyfikatora wtyczki, która ją zarejestrowała. Następnie podane są oba ciągi znaków UTF-8 w tej kolejności. Pomijaj to, co wiersz zawiera dalej, oraz wiersze innego rodzaju, bo późniejsze wersje mogą dodać jedno i drugie. Pusta strona oznacza koniec listy.
+
+## player_set_permissions
+
+Nadaje graczowi węzły uprawnień lub je odbiera, niezależnie od jego poziomu, domyślnych wartości węzłów i dostawcy uprawnień, tak jak załączniki uprawnień w Bukkit. Podane węzły to od tej chwili wszystko, co wtyczka mówi o tym graczu: pusty złożony tag cofa wcześniejsze ustalenia. Jeśli kilka wtyczek mówi coś o jednym węźle, decyduje ta, która wywołała funkcję ostatnia. Obowiązuje, dopóki gracz nie wyjdzie lub wtyczka nie zostanie wyłączona albo przeładowana. Dotyczy to także poleceń Minecrafta, pod nazwami z Paper: `minecraft.command.op` pozwala komuś, kto nie jest operatorem, użyć `/op`, a więc uczynić operatorem samego siebie. Przy `require-trusted-plugins=true` nadawanie poleceń Minecrafta wymaga też `session_op`, a ich odbieranie nie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 649 | 1.193 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `nodes` | `bytes` | Złożony tag NBT z bajtem dla każdego węzła, najwyżej 4096: 1, jeśli gracz go ma, 0, jeśli nie. |
+
+W razie powodzenia zwraca 0.
+
+## permission_answers
+
+Sprawia, że serwer pyta wtyczkę, czy gracz ma węzeł uprawnień, o którym nic nie powiedziała przez `player_set_permissions`, albo przestaje pytać. Pytanie to wywołanie rodzaju `provider` z pustym celem: dane wejściowe to operacja 0 jako `u32`, uchwyt gracza jako `u64` i węzeł, a wyjściowe to jeden bajt: 1, jeśli gracz go ma, 0, jeśli nie, i 2 w przypadku braku zdania. Na odpowiedź czeka tylko sprawdzenie przez inną wtyczkę w zakresie globalnym lub serwera, nigdy w regionie. Odpowiedź jest pamiętana, dopóki wtyczka nie wywoła `player_set_permissions` dla tego gracza lub tej funkcji. Jeśli odpowiada kilka wtyczek, pytana jest ta, która wywołała tę funkcję ostatnia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 747 | 1.193 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `on` | `bool` | Czy ją pytać. |
+
+W razie powodzenia zwraca 0.
+
+## permission_nodes
+
+Węzły uprawnień zarejestrowane przez wtyczki i wymagane przez ich polecenia, dla wtyczki określającej, kto je ma. Złożony tag NBT: `version`, czyli long zmieniający się przy dodaniu lub usunięciu węzła, a jeśli nie jest równy `seen`, także `nodes`, czyli złożony tag z bajtem dla każdego węzła, jego `PermissionDefault`. Węzeł, którego nie zarejestrowała żadna wtyczka, ma `op_level_4`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 749 | 1.193 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `seen` | `u64` | Wersja, którą wtyczka już ma, lub 0. |
+
+Wynik: `bytes`. Węzły, złożony tag NBT.
+
+## permission_set_default
+
+Rejestruje węzeł uprawnień po wczytaniu wtyczki lub zmienia domyślną wartość zarejestrowanego przez nią. Obowiązuje od razu, także dla poleceń widocznych dla graczy, i zostaje cofnięte, jeśli wywołanie się nie powiedzie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 753 | 1.193 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `node` | `str` | Węzeł uprawnienia, np. `homes.use`. |
+| `granted_to` | [`enum:PermissionDefault`](types.md#permissiondefault) | Kto domyślnie ma to uprawnienie. |
+
+W razie powodzenia zwraca 0.

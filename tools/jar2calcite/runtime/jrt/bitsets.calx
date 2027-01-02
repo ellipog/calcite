@@ -1,0 +1,550 @@
+module jrt.bitsets
+
+import jrt.base.{Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{BIT_SET, INDEX_OUT_OF_BOUNDS_EXCEPTION, NEGATIVE_ARRAY_SIZE_EXCEPTION, OUT_OF_MEMORY_ERROR}
+import jrt.data.{Data}
+import jrt.streams.{stream_of_ints}
+import jrt.vm.{Vm}
+
+// `BitSet`: a `Data.Longs`, as many of them as Java would have, since a plugin can ask. Its one number
+// says whether it was made with a size, which a copy keeps.
+
+const STICKY: usize = 0
+/// The most it holds, past which Java would run out of memory too: 32 MB of bits.
+const MOST_WORDS: usize = 4194304
+
+fn hold(vm: mut Vm, this: Ref, words: own List<i64>, sticky: bool) {
+    vm.set_data(this, Data.Longs(words))
+    vm.put_i(this, STICKY, if sticky { 1 } else { 0 })
+}
+
+fn words_of(vm: Vm, this: Ref) -> List<i64> ! Thrown {
+    try vm.not_null(this)
+    if let Longs(words) = vm.objects[this.page()].value[this.slot()].data {
+        return words.copy()
+    }
+    return []
+}
+
+fn put_words(vm: mut Vm, this: Ref, words: own List<i64>) {
+    vm.set_data(this, Data.Longs(words))
+}
+
+fn word_at(vm: Vm, this: Ref, i: usize) -> i64 {
+    if let Longs(words) = vm.objects[this.page()].value[this.slot()].data {
+        return if i < words.len() { words[i] } else { 0 }
+    }
+    return 0
+}
+
+fn room(vm: Vm, this: Ref) -> usize {
+    if let Longs(words) = vm.objects[this.page()].value[this.slot()].data {
+        return words.len()
+    }
+    return 0
+}
+
+fn out_of_bounds(vm: mut Vm, message: String) -> Thrown {
+    return vm.raise(INDEX_OUT_OF_BOUNDS_EXCEPTION, message)
+}
+
+fn check_bit(vm: mut Vm, this: Ref, i: i32) ! Thrown {
+    try vm.not_null(this)
+    if i < 0 {
+        fail out_of_bounds(mut vm, "bitIndex < 0: {i}")
+    }
+}
+
+fn check_range(vm: mut Vm, this: Ref, from: i32, to: i32) ! Thrown {
+    try vm.not_null(this)
+    if from < 0 {
+        fail out_of_bounds(mut vm, "fromIndex < 0: {from}")
+    }
+    if to < 0 {
+        fail out_of_bounds(mut vm, "toIndex < 0: {to}")
+    }
+    if from > to {
+        fail out_of_bounds(mut vm, "fromIndex: {from} > toIndex: {to}")
+    }
+}
+
+// Makes room for the word `at`: twice as much as before, or just enough if that's more.
+fn make_room(vm: mut Vm, this: Ref, at: usize) ! Thrown {
+    if at >= MOST_WORDS {
+        fail vm.raise(OUT_OF_MEMORY_ERROR, "Java heap space")
+    }
+    let has = room(vm, this)
+    if at < has {
+        return
+    }
+    let want = if has * 2 > at + 1 { has * 2 } else { at + 1 }
+    try vm.need(want, 8)
+    var words: List<i64> = []
+    words.reserve(want)
+    if let Longs(old) = vm.objects[this.page()].value[this.slot()].data {
+        words.extend(old)
+    }
+    while words.len() < want {
+        words.push(0)
+    }
+    put_words(mut vm, this, words)
+}
+
+// How many words have a bit set, counting from the first.
+fn used(words: List<i64>) -> usize {
+    var n = words.len()
+    while n > 0 and words[n - 1] == 0 {
+        n -= 1
+    }
+    return n
+}
+
+//@ java/util/BitSet.<init>()V
+pub fn init(vm: mut Vm, this: Ref) {
+    hold(mut vm, this, [0], false)
+}
+
+//@ java/util/BitSet.<init>(I)V
+pub fn init_sized(vm: mut Vm, this: Ref, bits: i32) ! Thrown {
+    if bits < 0 {
+        fail vm.raise(NEGATIVE_ARRAY_SIZE_EXCEPTION, "nbits < 0: {bits}")
+    }
+    let n = usize.wrap((i64(bits) + 63) / 64)
+    if n > MOST_WORDS {
+        fail vm.raise(OUT_OF_MEMORY_ERROR, "Java heap space")
+    }
+    try vm.need(n, 8)
+    var words: List<i64> = []
+    words.reserve(n)
+    for _ in 0..n {
+        words.push(0)
+    }
+    hold(mut vm, this, words, true)
+}
+
+fn long_items(vm: Vm, o: Ref) -> List<i64> ! Thrown {
+    try vm.not_null(o)
+    if let Longs(xs) = vm.objects[o.page()].value[o.slot()].data {
+        return xs.copy()
+    }
+    return []
+}
+
+fn made_of(vm: mut Vm, words: own List<i64>) -> Ref {
+    let o = vm.new_object(BIT_SET)
+    hold(mut vm, o, words, false)
+    return o
+}
+
+//@ java/util/BitSet.valueOf([J)Ljava/util/BitSet;
+pub fn value_of(vm: mut Vm, longs: Ref) -> Ref ! Thrown {
+    var words = try long_items(vm, longs)
+    words.truncate(used(words))
+    return made_of(mut vm, words)
+}
+
+//@ java/util/BitSet.valueOf([B)Ljava/util/BitSet;
+pub fn value_of_bytes(vm: mut Vm, bytes: Ref) -> Ref ! Thrown {
+    var words: List<i64> = []
+    for (i, b) in (try byte_array(vm, bytes)).enumerate() {
+        if i % 8 == 0 {
+            words.push(0)
+        }
+        words[i / 8] |= i64(b) << i32.wrap(i % 8 * 8)
+    }
+    words.truncate(used(words))
+    return made_of(mut vm, words)
+}
+
+//@ java/util/BitSet.toLongArray()[J
+pub fn to_longs(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var words = try words_of(vm, this)
+    words.truncate(used(words))
+    let class = vm.class_named("[J")
+    return vm.new_with(class, Data.Longs(words))
+}
+
+//@ java/util/BitSet.toByteArray()[B
+pub fn to_bytes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let words = try words_of(vm, this)
+    var out: List<u8> = []
+    for w in words {
+        for i in 0..8 {
+            out.push(u8.wrap(w >>> (i * 8)))
+        }
+    }
+    while not out.is_empty() and out[out.len() - 1] == 0 {
+        _ = out.pop()
+    }
+    return new_byte_array(mut vm, out)
+}
+
+//@ java/util/BitSet.clone()Ljava/lang/Object;
+pub fn clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var words = try words_of(vm, this)
+    let sticky = vm.peek_i(this, STICKY) != 0
+    if not sticky {
+        // Java trims the old one as well.
+        words.truncate(used(words))
+        put_words(mut vm, this, words.copy())
+    }
+    let class = try vm.class_of(this)
+    let o = vm.new_object(class)
+    hold(mut vm, o, words, sticky)
+    return o
+}
+
+// One bit.
+
+//@ java/util/BitSet.get(I)Z
+pub fn get(vm: mut Vm, this: Ref, i: i32) -> bool ! Thrown {
+    try check_bit(mut vm, this, i)
+    return (word_at(vm, this, usize.wrap(i >> 6)) >>> (i & 63)) & 1 != 0
+}
+
+fn put(vm: mut Vm, this: Ref, i: i32, on: bool) ! Thrown {
+    let at = usize.wrap(i >> 6)
+    if on {
+        try make_room(mut vm, this, at)
+    }
+    if let Longs(words) = mut vm.objects[this.page()].value[this.slot()].data {
+        if at < words.len() {
+            let bit = 1i64 << (i & 63)
+            words[at] = if on { words[at] | bit } else { words[at] & ~bit }
+        }
+    }
+}
+
+//@ java/util/BitSet.set(I)V
+pub fn set(vm: mut Vm, this: Ref, i: i32) ! Thrown {
+    try check_bit(mut vm, this, i)
+    try put(mut vm, this, i, true)
+}
+
+//@ java/util/BitSet.set(IZ)V
+pub fn set_to(vm: mut Vm, this: Ref, i: i32, on: bool) ! Thrown {
+    try check_bit(mut vm, this, i)
+    try put(mut vm, this, i, on)
+}
+
+//@ java/util/BitSet.clear(I)V
+pub fn clear(vm: mut Vm, this: Ref, i: i32) ! Thrown {
+    try check_bit(mut vm, this, i)
+    try put(mut vm, this, i, false)
+}
+
+//@ java/util/BitSet.flip(I)V
+pub fn flip(vm: mut Vm, this: Ref, i: i32) ! Thrown {
+    let on = try get(mut vm, this, i)
+    // Java makes room for the bit even when it's cleared.
+    try make_room(mut vm, this, usize.wrap(i >> 6))
+    try put(mut vm, this, i, not on)
+}
+
+// A run of bits. `how` is what to do with a word and the bits in it that are in the run.
+
+fn change_range(vm: mut Vm, this: Ref, from: i32, to: i32, how: fn(i64, i64) -> i64) {
+    if from >= to {
+        return
+    }
+    let first = usize.wrap(from >> 6)
+    let last = usize.wrap((to - 1) >> 6)
+    if let Longs(words) = mut vm.objects[this.page()].value[this.slot()].data {
+        for w in first..last + 1 {
+            if w >= words.len() {
+                break
+            }
+            var bits: i64 = -1
+            if w == first {
+                bits &= -1i64 << (from & 63)
+            }
+            if w == last {
+                bits &= -1i64 >>> (63 - ((to - 1) & 63))
+            }
+            words[w] = how(words[w], bits)
+        }
+    }
+}
+
+fn with_bits(word: i64, bits: i64) -> i64 {
+    return word | bits
+}
+
+fn without_bits(word: i64, bits: i64) -> i64 {
+    return word & ~bits
+}
+
+fn turned_bits(word: i64, bits: i64) -> i64 {
+    return word ^ bits
+}
+
+fn room_for_range(vm: mut Vm, this: Ref, from: i32, to: i32) ! Thrown {
+    if from < to {
+        try make_room(mut vm, this, usize.wrap((to - 1) >> 6))
+    }
+}
+
+//@ java/util/BitSet.set(II)V
+pub fn set_range(vm: mut Vm, this: Ref, from: i32, to: i32) ! Thrown {
+    try check_range(mut vm, this, from, to)
+    try room_for_range(mut vm, this, from, to)
+    change_range(mut vm, this, from, to, with_bits)
+}
+
+//@ java/util/BitSet.set(IIZ)V
+pub fn set_range_to(vm: mut Vm, this: Ref, from: i32, to: i32, on: bool) ! Thrown {
+    if on {
+        try set_range(mut vm, this, from, to)
+    } else {
+        try clear_range(mut vm, this, from, to)
+    }
+}
+
+//@ java/util/BitSet.clear(II)V
+pub fn clear_range(vm: mut Vm, this: Ref, from: i32, to: i32) ! Thrown {
+    try check_range(mut vm, this, from, to)
+    change_range(mut vm, this, from, to, without_bits)
+}
+
+//@ java/util/BitSet.flip(II)V
+pub fn flip_range(vm: mut Vm, this: Ref, from: i32, to: i32) ! Thrown {
+    try check_range(mut vm, this, from, to)
+    try room_for_range(mut vm, this, from, to)
+    change_range(mut vm, this, from, to, turned_bits)
+}
+
+//@ java/util/BitSet.clear()V
+pub fn clear_all(vm: mut Vm, this: Ref) ! Thrown {
+    let words = try words_of(vm, this)
+    put_words(mut vm, this, words.map(|_| 0i64))
+}
+
+//@ java/util/BitSet.get(II)Ljava/util/BitSet;
+pub fn get_range(vm: mut Vm, this: Ref, from: i32, to: i32) -> Ref ! Thrown {
+    try check_range(mut vm, this, from, to)
+    let end = try length(vm, this)
+    let stop = if to > end { end } else { to }
+    var words: List<i64> = []
+    var i = from
+    while i < stop {
+        let at = i - from
+        if at % 64 == 0 {
+            words.push(0)
+        }
+        if try get(mut vm, this, i) {
+            words[usize.wrap(at / 64)] |= 1i64 << (at & 63)
+        }
+        i += 1
+    }
+    return made_of(mut vm, words)
+}
+
+// Looking for one.
+
+//@ java/util/BitSet.nextSetBit(I)I
+pub fn next_set(vm: mut Vm, this: Ref, from: i32) -> i32 ! Thrown {
+    try vm.not_null(this)
+    if from < 0 {
+        fail out_of_bounds(mut vm, "fromIndex < 0: {from}")
+    }
+    let n = room(vm, this)
+    var at = usize.wrap(from >> 6)
+    if at >= n {
+        return -1
+    }
+    var word = word_at(vm, this, at) & (-1i64 << (from & 63))
+    loop {
+        if word != 0 {
+            return i32.wrap(at) * 64 + word.trailing_zeros()
+        }
+        at += 1
+        if at >= n {
+            return -1
+        }
+        word = word_at(vm, this, at)
+    }
+}
+
+//@ java/util/BitSet.nextClearBit(I)I
+pub fn next_clear(vm: mut Vm, this: Ref, from: i32) -> i32 ! Thrown {
+    try vm.not_null(this)
+    if from < 0 {
+        fail out_of_bounds(mut vm, "fromIndex < 0: {from}")
+    }
+    let n = room(vm, this)
+    var at = usize.wrap(from >> 6)
+    if at >= n {
+        return from
+    }
+    var word = ~word_at(vm, this, at) & (-1i64 << (from & 63))
+    loop {
+        if word != 0 {
+            return i32.wrap(at) * 64 + word.trailing_zeros()
+        }
+        at += 1
+        if at >= n {
+            return i32.wrap(n * 64)
+        }
+        word = ~word_at(vm, this, at)
+    }
+}
+
+// The last bit at or before `from` that's set, or that isn't, or -1.
+fn previous(vm: mut Vm, this: Ref, from: i32, is_set: bool) -> i32 ! Thrown {
+    try vm.not_null(this)
+    if from < -1 {
+        fail out_of_bounds(mut vm, "fromIndex < -1: {from}")
+    }
+    var i = from
+    while i >= 0 {
+        let word = word_at(vm, this, usize.wrap(i >> 6))
+        if ((word >>> (i & 63)) & 1 != 0) == is_set {
+            return i
+        }
+        // A whole word of the other kind is one step.
+        i = if i & 63 == 63 and word == (if is_set { 0i64 } else { -1i64 }) { i - 64 } else { i - 1 }
+    }
+    return -1
+}
+
+//@ java/util/BitSet.previousSetBit(I)I
+pub fn previous_set(vm: mut Vm, this: Ref, from: i32) -> i32 ! Thrown {
+    return try previous(mut vm, this, from, true)
+}
+
+//@ java/util/BitSet.previousClearBit(I)I
+pub fn previous_clear(vm: mut Vm, this: Ref, from: i32) -> i32 ! Thrown {
+    return try previous(mut vm, this, from, false)
+}
+
+// All of them.
+
+//@ java/util/BitSet.length()I
+pub fn length(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let words = try words_of(vm, this)
+    let n = used(words)
+    return if n == 0 { 0 } else { i32.wrap(n * 64) - words[n - 1].leading_zeros() }
+}
+
+//@ java/util/BitSet.size()I
+pub fn size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return i32.wrap(room(vm, this) * 64)
+}
+
+//@ java/util/BitSet.isEmpty()Z
+pub fn is_empty(vm: Vm, this: Ref) -> bool ! Thrown {
+    return used(try words_of(vm, this)) == 0
+}
+
+//@ java/util/BitSet.cardinality()I
+pub fn cardinality(vm: Vm, this: Ref) -> i32 ! Thrown {
+    var n = 0
+    for w in try words_of(vm, this) {
+        n += w.count_ones()
+    }
+    return n
+}
+
+//@ java/util/BitSet.intersects(Ljava/util/BitSet;)Z
+pub fn intersects(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let b = try words_of(vm, other)
+    for (i, w) in (try words_of(vm, this)).enumerate() {
+        if i < b.len() and w & b[i] != 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// Changes each word by the one the other has there.
+fn combine(vm: mut Vm, this: Ref, other: Ref, how: fn(i64, i64) -> i64, grows: bool) ! Thrown {
+    try vm.not_null(this)
+    let b = try words_of(vm, other)
+    let more = used(b)
+    if grows and more > 0 {
+        try make_room(mut vm, this, more - 1)
+    }
+    if let Longs(words) = mut vm.objects[this.page()].value[this.slot()].data {
+        for i in 0..words.len() {
+            words[i] = how(words[i], if i < b.len() { b[i] } else { 0 })
+        }
+    }
+}
+
+fn both(a: i64, b: i64) -> i64 {
+    return a & b
+}
+
+//@ java/util/BitSet.and(Ljava/util/BitSet;)V
+pub fn and_with(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    try combine(mut vm, this, other, both, false)
+}
+
+//@ java/util/BitSet.or(Ljava/util/BitSet;)V
+pub fn or_with(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    try combine(mut vm, this, other, with_bits, true)
+}
+
+//@ java/util/BitSet.xor(Ljava/util/BitSet;)V
+pub fn xor_with(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    try combine(mut vm, this, other, turned_bits, true)
+}
+
+//@ java/util/BitSet.andNot(Ljava/util/BitSet;)V
+pub fn and_not(vm: mut Vm, this: Ref, other: Ref) ! Thrown {
+    try combine(mut vm, this, other, without_bits, false)
+}
+
+//@ java/util/BitSet.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    var h: i64 = 1234
+    for (i, w) in (try words_of(vm, this)).enumerate() {
+        h ^= w * i64.wrap(i + 1)
+    }
+    return i32.wrap((h >> 32) ^ h)
+}
+
+//@ java/util/BitSet.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    var a = try words_of(vm, this)
+    if not vm.is_a(other, BIT_SET) {
+        return false
+    }
+    var b = try words_of(vm, other)
+    a.truncate(used(a))
+    b.truncate(used(b))
+    return a == b
+}
+
+fn set_bits(words: List<i64>) -> List<i32> {
+    var out: List<i32> = []
+    for (i, w) in words.enumerate() {
+        var left = w
+        while left != 0 {
+            out.push(i32.wrap(i) * 64 + left.trailing_zeros())
+            left &= left - 1
+        }
+    }
+    return out
+}
+
+//@ java/util/BitSet.toString()Ljava/lang/String;
+pub fn to_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bits = set_bits(try words_of(vm, this))
+    // A number has ten digits at most, and a comma and a space.
+    try vm.need(bits.len(), 12)
+    var out = String("\{")
+    for (i, b) in bits.enumerate() {
+        out.push_str(if i == 0 { "{b}" } else { ", {b}" })
+    }
+    out.push_str("\}")
+    return try vm.join(out)
+}
+
+//@ java/util/BitSet.stream()Ljava/util/stream/IntStream;
+pub fn stream(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bits = set_bits(try words_of(vm, this))
+    return stream_of_ints(mut vm, bits)
+}

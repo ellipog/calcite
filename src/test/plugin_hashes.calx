@@ -1,0 +1,188 @@
+/// `async_hash` (CAL-2835), which hashes passwords beside the tick: what comes out is what RFC 9106, RFC 7914's
+/// PBKDF2 and libxcrypt have, a request that can't be read or costs too much is refused at once, a crowd waits its
+/// turn, one nobody wants any more isn't told of, and a replay gives the same without working one out.
+module test.plugin_hashes
+
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_OK}
+import plugin.async_io.{AsyncIo, IoQueue, MAX_IN_FLIGHT, MemoryTape}
+import plugin.hashing.{HashQueue, MOST_AT_ONCE, read_ask}
+import std.bytes.{hex}
+import std.nbt.{Tag, decode_any, encode_any}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+const WHO: str = "login"
+
+fn array(bytes: List<u8>) -> Tag {
+    return Tag.ByteArray(bytes.map(|b| i8.wrap(b)))
+}
+
+fn asks(algorithm: str, password: List<u8>, salt: List<u8>, numbers: List<(str, i32)>, more: List<(str, List<u8>)> = []) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert("algorithm", Tag.String(String(algorithm)))
+    m.insert("password", array(password))
+    m.insert("salt", array(salt))
+    for (name, n) in numbers { m.insert(String(name), Tag.Int(n)) }
+    for (name, bytes) in more { m.insert(String(name), array(bytes)) }
+    var out = List<u8>()
+    encode_any(Tag.Compound(m), mut out)
+    return out
+}
+
+fn start(io: mut AsyncIo, ask: List<u8>) -> u64 {
+    var none_q: IoQueue? = none
+    let (status, h) = io.hash(mut none_q, WHO, ask, 5)
+    assert(status == STATUS_OK, "a hash is started: {status}")
+    return h
+}
+
+fn data_of(result: List<u8>) -> String {
+    var at: usize = 0
+    let Tag.Compound(m) = decode_any(result, mut at)! else panic("not a result")
+    let Tag.ByteArray(b) = m.find("data") else panic("no bytes in {m}")
+    return hex(b.map(|x| u8.wrap(x)))
+}
+
+// Cuts until `n` have come, and gives them in the order they came.
+fn come(io: mut AsyncIo, tape: mut MemoryTape, n: usize) -> List<(u64, String)> {
+    let since = unsafe { Instant.now() }
+    var out: List<(u64, String)> = []
+    while out.len() < n {
+        assert(unsafe { Instant.now() }.secs_since(since) < 120.0, "{out.len()} of {n} came")
+        for c in io.cut(mut tape) {
+            assert(c.plugin == WHO and c.callback == 5, "whose it is")
+            out.push((c.op, data_of(c.result)))
+        }
+        unsafe { sleep(1000000) }
+    }
+    return out
+}
+
+fn known() -> List<(List<u8>, str)> {
+    let ones: List<u8> = [1; 32]
+    let twos: List<u8> = [2; 16]
+    let more: List<(str, List<u8>)> = [("secret", [3; 8]), ("data", [4; 12])]
+    let cost: List<(str, i32)> = [("memory", 32), ("rounds", 3), ("lanes", 4)]
+    return [
+        (asks("argon2d", ones, twos, cost, more), "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb"),
+        (asks("argon2i", ones, twos, cost, more), "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8"),
+        (asks("argon2id", ones, twos, cost, more), "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"),
+        // "word" and its zero with a cost of 4. A saved hash has the first 23 of these.
+        (asks("bcrypt", [119, 111, 114, 100, 0], "0123456789abcdef".to_bytes(), [("rounds", 16)]), "6931eb75d5457c5a38ec1633f9368f2ca18faaff08244f"),
+        (asks("pbkdf2_sha256", "passwd".to_bytes(), "salt".to_bytes(), [("rounds", 1), ("length", 64)]), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"),
+        (asks("pbkdf2_sha1", "password".to_bytes(), "salt".to_bytes(), [("rounds", 4096), ("length", 20)]), "4b007901b765489abead49d926f721d065a429c1"),
+    ]
+}
+
+fn gives_whats_known() {
+    var io = AsyncIo.new("plugins", false)
+    var tape = MemoryTape.recording()
+    var ops: List<u64> = []
+    for (ask, _) in known() { ops.push(start(mut io, ask)) }
+    let live = come(mut io, mut tape, ops.len())
+    for (i, (_, want)) in known().enumerate() {
+        let of_it = live.find(|c| c.0 == ops[i])!
+        let got = of_it.1.copy()
+        assert(got.starts_with(want), "hash {i}: {got}")
+    }
+    io.stop()
+    // The same from the log, with nothing worked out.
+    var again = AsyncIo.new("plugins", true)
+    var log = MemoryTape.replaying(tape.kept)
+    for (i, (ask, _)) in known().enumerate() { assert(start(mut again, ask) == ops[i], "the same operation") }
+    assert(come(mut again, mut log, ops.len()) == live, "a replay gives the same in the same order")
+    again.stop()
+}
+
+fn refuses() {
+    var io = AsyncIo.new("plugins", false)
+    let salt: List<u8> = [7; 16]
+    let word = "word".to_bytes()
+    let bad: List<List<u8>> = [
+        [1, 2, 3],
+        asks("scrypt", word, salt, [("rounds", 1)]),
+        asks("argon2id", word, salt, []),
+        asks("argon2id", word, salt, [("rounds", 0)]),
+        asks("argon2id", word, salt, [("rounds", -1)]),
+        asks("argon2id", word, [7; 7], [("rounds", 1)]),
+        asks("argon2id", word, salt, [("rounds", 1), ("memory", 7)]),
+        asks("argon2id", word, salt, [("rounds", 1), ("memory", 262145)]),
+        asks("argon2id", word, salt, [("rounds", 33), ("memory", 262144)]),
+        asks("argon2id", word, salt, [("rounds", 1), ("lanes", 17)]),
+        asks("argon2id", word, salt, [("rounds", 1), ("lanes", 0)]),
+        asks("argon2id", word, salt, [("rounds", 1), ("length", 3)]),
+        asks("bcrypt", word, [7; 15], [("rounds", 16)]),
+        asks("bcrypt", word, salt, [("rounds", 262145)]),
+        asks("pbkdf2_sha256", word, salt, [("rounds", 10000001)]),
+        asks("pbkdf2_sha256", word, salt, [("rounds", 5000001), ("length", 33)]),
+        asks("pbkdf2_sha256", word, salt, [("rounds", 1), ("length", 0)]),
+    ]
+    for (i, ask) in bad.enumerate() {
+        var none_q: IoQueue? = none
+        let (status, _) = io.hash(mut none_q, WHO, ask, 5)
+        assert(status == STATUS_BAD_ARGUMENT, "request {i} was taken: {status}")
+    }
+    assert(io.in_flight() == 0, "nothing was started")
+}
+
+// The first that came run first, no more than there's room for at once, and one with much memory waits for the others'.
+fn keeps_to_its_room() {
+    var queue = HashQueue {}
+    let salt: List<u8> = [7; 16]
+    for h in 1..9u64 { queue.add(h, read_ask(asks("argon2id", salt, salt, [("rounds", 1), ("memory", 131072)]))!) }
+    var ran: List<u64> = []
+    while let (h, _, _) = queue.next() { ran.push(h) }
+    assert(ran.len() >= 1 and ran.len() <= 2 and ran[0] == 1, "two of 128 MiB at most: {ran}")
+    queue.cancel(8)
+    queue.finished(1)
+    let (next, _, _) = queue.next()!
+    assert(next == u64(ran.len()) + 1, "the next that came: {next}")
+    var small = HashQueue {}
+    for h in 1..9u64 { small.add(h, read_ask(asks("bcrypt", salt, salt, [("rounds", 16)]))!) }
+    var n: usize = 0
+    while small.next() != none { n += 1 }
+    assert(n >= 1 and n <= MOST_AT_ONCE, "{n} at once")
+    small.stop()
+    assert(small.next() == none, "none after it has stopped")
+}
+
+fn lets_go() {
+    var io = AsyncIo.new("plugins", false)
+    var tape = MemoryTape.recording()
+    let salt: List<u8> = [7; 16]
+    let long = asks("bcrypt", salt, salt, [("rounds", 262144)])
+    let short = asks("bcrypt", salt, salt, [("rounds", 16)])
+    // Those that run take many seconds each, and end soon where nobody waits for them.
+    var ops: List<u64> = []
+    for _ in 0..8 { ops.push(start(mut io, long)) }
+    let last = start(mut io, short)
+    for h in ops {
+        var none_q: IoQueue? = none
+        assert(io.cancel(mut none_q, WHO, h) == STATUS_OK, "cancelled")
+    }
+    let since = unsafe { Instant.now() }
+    let came = come(mut io, mut tape, 1)
+    assert(came[0].0 == last, "only the one that's left came")
+    assert(unsafe { Instant.now() }.secs_since(since) < 5.0, "it didn't wait for the others")
+    var status = STATUS_OK
+    var taken: usize = 0
+    while status == STATUS_OK and taken <= MAX_IN_FLIGHT {
+        var none_q: IoQueue? = none
+        status = io.hash(mut none_q, WHO, long, 5).0
+        if status == STATUS_OK { taken += 1 }
+    }
+    // The one that came still counts until the next cut.
+    assert(status == STATUS_DENIED and taken >= MAX_IN_FLIGHT - 1 and taken <= MAX_IN_FLIGHT, "as many as a plugin may have: {taken}, {status}")
+    // The server stops without waiting for them.
+    let at = unsafe { Instant.now() }
+    io.stop()
+    assert(unsafe { Instant.now() }.secs_since(at) < 5.0, "it stops soon")
+}
+
+pub fn main() {
+    gives_whats_known()
+    refuses()
+    keeps_to_its_room()
+    lets_go()
+    println("ok")
+}

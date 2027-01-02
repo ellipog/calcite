@@ -1,0 +1,427 @@
+module jrt.curve_keys
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_integer.{equals as same_number, hash_code as number_hash, held, new_big, random_bits}
+import jrt.charsets.{byte_array, new_byte_array, signed, unsigned}
+import jrt.classes.{BAD_KEY_EXCEPTION, ECDSASIGNATURE, ECGEN_PARAMETER_SPEC, ECKEY_FACTORY, ECKEY_PAIR_GENERATOR, ECPARAMETER_SPEC, ECPOINT, ECPRIVATE_KEY_IMPL, ECPRIVATE_KEY_SPEC, ECPUBLIC_KEY_IMPL, ECPUBLIC_KEY_SPEC, INVALID_ALGORITHM_PARAMETER_EXCEPTION, INVALID_KEY_SPEC_EXCEPTION, INVALID_PARAMETER_EXCEPTION, KEY_PAIR, NULL_POINTER_EXCEPTION, PKCS8_ENCODED_KEY_SPEC, SECURE_RANDOM, SIGNATURE_EXCEPTION, X509_ENCODED_KEY_SPEC}
+import jrt.curves
+import jrt.curve_specs.{curve_of_params, params_of, point_in}
+import jrt.curves.{Curve, Point, curve_named, curve_of_size, is_key, key_bits}
+import jrt.data.{Data}
+import jrt.hashes.{HashKind, hash_named}
+import jrt.reflection.{is_assignable_from}
+import jrt.vm.{Vm}
+import std.bigint.{BigInt}
+
+// `java.security` with elliptic curves: keys, and signing with ECDSA. `security` has the same for RSA, and gives
+// these where a plugin asks for a curve.
+
+fn number_of(curve: Curve) -> i32 {
+    return match curve {
+        P256 => 256,
+        P384 => 384,
+        P521 => 521,
+    }
+}
+
+pub fn curve_of(vm: Vm, key: Ref) -> Curve {
+    return curve_of_size(vm.peek_i(key, 0)) ?? Curve.P256
+}
+
+// refs of a public key: where its point is, BigIntegers. Of a private one: its number. prims: how many bits its
+// curve has.
+
+fn new_public(vm: mut Vm, curve: Curve, at: Point) -> Ref {
+    let o = vm.new_object(ECPUBLIC_KEY_IMPL)
+    let x = new_big(mut vm, at.x)
+    let y = new_big(mut vm, at.y)
+    vm.put_r(o, 0, x)
+    vm.put_r(o, 1, y)
+    vm.put_i(o, 0, number_of(curve))
+    return o
+}
+
+fn new_private(vm: mut Vm, curve: Curve, key: BigInt) -> Ref {
+    let o = vm.new_object(ECPRIVATE_KEY_IMPL)
+    let n = new_big(mut vm, key)
+    vm.put_r(o, 0, n)
+    vm.put_i(o, 0, number_of(curve))
+    return o
+}
+
+pub fn point_of(vm: Vm, key: Ref) -> Point ! Thrown {
+    return Point { x: try held(vm, vm.peek_r(key, 0)), y: try held(vm, vm.peek_r(key, 1)) }
+}
+
+pub fn encoded(vm: Vm, key: Ref) -> List<u8> ! Thrown {
+    let curve = curve_of(vm, key)
+    if (try vm.class_of(key)) == ECPUBLIC_KEY_IMPL {
+        return curves.write_public(curve, try point_of(vm, key))
+    }
+    return curves.write_private(curve, try held(vm, vm.peek_r(key, 0)))
+}
+
+//@ sun/security/ec/ECPublicKeyImpl.getEncoded()[B
+//@ sun/security/ec/ECPrivateKeyImpl.getEncoded()[B
+pub fn get_encoded(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let bytes = try encoded(vm, this)
+    return new_byte_array(mut vm, bytes)
+}
+
+//@ sun/security/ec/ECPublicKeyImpl.getAlgorithm()Ljava/lang/String;
+//@ sun/security/ec/ECPrivateKeyImpl.getAlgorithm()Ljava/lang/String;
+pub fn algorithm(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("EC")
+}
+
+//@ sun/security/ec/ECPublicKeyImpl.getFormat()Ljava/lang/String;
+pub fn public_format(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("X.509")
+}
+
+//@ sun/security/ec/ECPrivateKeyImpl.getFormat()Ljava/lang/String;
+pub fn private_format(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("PKCS#8")
+}
+
+//@ sun/security/ec/ECPublicKeyImpl.equals(Ljava/lang/Object;)Z
+//@ sun/security/ec/ECPrivateKeyImpl.equals(Ljava/lang/Object;)Z
+pub fn equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    return vm.is_a(other, try vm.class_of(this)) and (try encoded(vm, this)) == (try encoded(vm, other))
+}
+
+//@ sun/security/ec/ECPublicKeyImpl.hashCode()I
+//@ sun/security/ec/ECPrivateKeyImpl.hashCode()I
+pub fn hash_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    var hash = 1
+    for b in try encoded(vm, this) {
+        hash = hash * 31 + i32(i8.wrap(b))
+    }
+    return hash
+}
+
+//@ java/security/interfaces/ECKey.getParams()Ljava/security/spec/ECParameterSpec;
+pub fn key_params(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let curve = curve_of(vm, this)
+    return params_of(mut vm, curve)
+}
+
+//@ java/security/interfaces/ECPrivateKey.getS()Ljava/math/BigInteger;
+pub fn secret(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/security/interfaces/ECPublicKey.getW()Ljava/security/spec/ECPoint;
+pub fn point(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let x = try vm.get_r(this, 0)
+    let y = vm.peek_r(this, 1)
+    let o = vm.new_object(ECPOINT)
+    vm.put_r(o, 0, x)
+    vm.put_r(o, 1, y)
+    return o
+}
+
+//@ java/security/spec/ECPoint.<init>(Ljava/math/BigInteger;Ljava/math/BigInteger;)V
+pub fn point_init(vm: mut Vm, this: Ref, x: Ref, y: Ref) ! Thrown {
+    if x == NULL or y == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "affine coordinate x or y is null")
+    }
+    try vm.set_r(this, 0, x)
+    vm.put_r(this, 1, y)
+}
+
+//@ java/security/spec/ECPoint.POINT_INFINITY:Ljava/security/spec/ECPoint;
+pub fn infinity(vm: mut Vm) -> Ref {
+    // The one without coordinates.
+    return vm.single(ECPOINT)
+}
+
+//@ java/security/spec/ECPoint.equals(Ljava/lang/Object;)Z
+pub fn point_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let x = try vm.get_r(this, 0)
+    if this == other { return true }
+    if not vm.is_a(other, ECPOINT) or x == NULL or vm.peek_r(other, 0) == NULL { return false }
+    return (try same_number(vm, x, vm.peek_r(other, 0))) and try same_number(vm, vm.peek_r(this, 1), vm.peek_r(other, 1))
+}
+
+//@ java/security/spec/ECPoint.hashCode()I
+pub fn point_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let x = try vm.get_r(this, 0)
+    if x == NULL { return 0 }
+    return i32.wrap(i64(try number_hash(vm, x)) * 31 + i64(try number_hash(vm, vm.peek_r(this, 1))))
+}
+
+// `ECGenParameterSpec`. refs: the curve's name.
+
+//@ java/security/spec/ECGenParameterSpec.<init>(Ljava/lang/String;)V
+pub fn spec_init(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "stdName is null")
+    }
+    try vm.set_r(this, 0, name)
+}
+
+// `KeyPairGenerator`. refs: the name it was asked for by. prims: how many bits its curve has.
+
+/// One for a curve, `name` being what the plugin asked for.
+pub fn new_generator(vm: mut Vm, name: Ref) -> Ref {
+    let o = vm.new_object(ECKEY_PAIR_GENERATOR)
+    vm.put_r(o, 0, name)
+    vm.put_i(o, 0, 384)
+    return o
+}
+
+//@ sun/security/ec/ECKeyPairGenerator.initialize(I)V
+pub fn generator_init(vm: mut Vm, this: Ref, bits: i32) ! Thrown {
+    try vm.not_null(this)
+    if curve_of_size(bits) == none {
+        fail vm.raise(INVALID_PARAMETER_EXCEPTION, "No EC parameters available for key size {bits} bits")
+    }
+    vm.put_i(this, 0, bits)
+}
+
+//@ sun/security/ec/ECKeyPairGenerator.initialize(ILjava/security/SecureRandom;)V
+pub fn generator_init_random(vm: mut Vm, this: Ref, bits: i32, _random: Ref) ! Thrown {
+    try generator_init(mut vm, this, bits)
+}
+
+//@ sun/security/ec/ECKeyPairGenerator.initialize(Ljava/security/spec/AlgorithmParameterSpec;)V
+pub fn generator_init_spec(vm: mut Vm, this: Ref, spec: Ref) ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(spec, ECPARAMETER_SPEC) {
+        let curve = (try curve_of_params(vm, spec)) else fail vm.raise(INVALID_ALGORITHM_PARAMETER_EXCEPTION, "Unsupported curve")
+        vm.put_i(this, 0, number_of(curve))
+        return
+    }
+    if not vm.is_a(spec, ECGEN_PARAMETER_SPEC) {
+        fail vm.raise(INVALID_ALGORITHM_PARAMETER_EXCEPTION, "ECParameterSpec or ECGenParameterSpec required for EC")
+    }
+    let name = try vm.text(vm.peek_r(spec, 0))
+    let curve = curve_named(name) else fail vm.raise(INVALID_ALGORITHM_PARAMETER_EXCEPTION, "Unknown curve name: {name}")
+    vm.put_i(this, 0, number_of(curve))
+}
+
+//@ sun/security/ec/ECKeyPairGenerator.initialize(Ljava/security/spec/AlgorithmParameterSpec;Ljava/security/SecureRandom;)V
+pub fn generator_init_spec_random(vm: mut Vm, this: Ref, spec: Ref, _random: Ref) ! Thrown {
+    try generator_init_spec(mut vm, this, spec)
+}
+
+// A random number that can be a key.
+fn some_key(vm: mut Vm, curve: Curve) -> BigInt ! Thrown {
+    let random = vm.new_object(SECURE_RANDOM)
+    loop {
+        let n = try random_bits(mut vm, random, key_bits(curve))
+        if is_key(curve, n) {
+            return n
+        }
+    }
+}
+
+//@ sun/security/ec/ECKeyPairGenerator.generateKeyPair()Ljava/security/KeyPair;
+//@ sun/security/ec/ECKeyPairGenerator.genKeyPair()Ljava/security/KeyPair;
+pub fn generate(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let curve = curve_of(vm, this)
+    loop {
+        let key = try some_key(mut vm, curve)
+        let at = curves.public_key(curve, key) else continue
+        let o = vm.new_object(KEY_PAIR)
+        let a = new_public(mut vm, curve, at)
+        let b = new_private(mut vm, curve, key)
+        vm.put_r(o, 0, a)
+        vm.put_r(o, 1, b)
+        return o
+    }
+}
+
+// `KeyFactory`. refs: the name it was asked for by.
+
+pub fn new_factory(vm: mut Vm, name: Ref) -> Ref {
+    let o = vm.new_object(ECKEY_FACTORY)
+    vm.put_r(o, 0, name)
+    return o
+}
+
+//@ sun/security/ec/ECKeyFactory.generatePublic(Ljava/security/spec/KeySpec;)Ljava/security/PublicKey;
+pub fn factory_public(vm: mut Vm, this: Ref, spec: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(spec, ECPUBLIC_KEY_SPEC) {
+        let params = vm.peek_r(spec, 1)
+        let curve = try curve_wanted(mut vm, params)
+        let at = try point_in(vm, vm.peek_r(spec, 0))
+        if let p = at {
+            if curves.is_point(curve, p) { return new_public(mut vm, curve, p) }
+        }
+        fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, "java.security.InvalidKeyException: The point isn't on the curve")
+    }
+    if not vm.is_a(spec, X509_ENCODED_KEY_SPEC) {
+        fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, "Only ECPublicKeySpec and X509EncodedKeySpec supported for EC public keys")
+    }
+    let der = try byte_array(vm, vm.peek_r(spec, 0))
+    let key = public_from(mut vm, der) else fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, "java.security.InvalidKeyException: Unable to decode key")
+    return key
+}
+
+// The curve of a spec, if it's one of Java's.
+fn curve_wanted(vm: mut Vm, params: Ref) -> Curve ! Thrown {
+    let curve = (try curve_of_params(vm, params)) else fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, "java.security.InvalidKeyException: Unsupported curve")
+    return curve
+}
+
+// The key in these bytes, for a factory and for a `Cipher` that takes the wrapping off one.
+pub fn public_from(vm: mut Vm, der: List<u8>) -> Ref? {
+    let (curve, at) = curves.read_public(der) else return none
+    return some(new_public(mut vm, curve, at))
+}
+
+pub fn private_from(vm: mut Vm, der: List<u8>) -> Ref? {
+    let (curve, key) = curves.read_private(der) else return none
+    return some(new_private(mut vm, curve, key))
+}
+
+//@ sun/security/ec/ECKeyFactory.generatePrivate(Ljava/security/spec/KeySpec;)Ljava/security/PrivateKey;
+pub fn factory_private(vm: mut Vm, this: Ref, spec: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(spec, ECPRIVATE_KEY_SPEC) {
+        let params = vm.peek_r(spec, 1)
+        let curve = try curve_wanted(mut vm, params)
+        let n = try held(vm, vm.peek_r(spec, 0))
+        if not is_key(curve, n) {
+            fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, "java.security.InvalidKeyException: The private key must be within the range [1, n - 1]")
+        }
+        return new_private(mut vm, curve, n)
+    }
+    if not vm.is_a(spec, PKCS8_ENCODED_KEY_SPEC) {
+        fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, "Only ECPrivateKeySpec and PKCS8EncodedKeySpec supported for EC private keys")
+    }
+    let der = try byte_array(vm, vm.peek_r(spec, 0))
+    let key = private_from(mut vm, der) else fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, "java.security.InvalidKeyException: Unable to decode key")
+    return key
+}
+
+//@ sun/security/ec/ECKeyFactory.getKeySpec(Ljava/security/Key;Ljava/lang/Class;)Ljava/security/spec/KeySpec;
+pub fn factory_spec(vm: mut Vm, this: Ref, key: Ref, kind: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(kind)
+    let is_public = vm.is_a(key, ECPUBLIC_KEY_IMPL)
+    if is_public or vm.is_a(key, ECPRIVATE_KEY_IMPL) {
+        for class in (if is_public { [ECPUBLIC_KEY_SPEC, X509_ENCODED_KEY_SPEC] } else { [PKCS8_ENCODED_KEY_SPEC, ECPRIVATE_KEY_SPEC] }) {
+            let its = vm.class_object(class)
+            if not try is_assignable_from(vm, kind, its) { continue }
+            let first = if class == ECPUBLIC_KEY_SPEC { try point(mut vm, key) } else if class == ECPRIVATE_KEY_SPEC { vm.peek_r(key, 0) } else { try get_encoded(mut vm, key) }
+            let o = vm.new_object(class)
+            vm.put_r(o, 0, first)
+            if class == ECPUBLIC_KEY_SPEC or class == ECPRIVATE_KEY_SPEC {
+                let params = try key_params(mut vm, key)
+                vm.put_r(o, 1, params)
+            }
+            return o
+        }
+    }
+    fail vm.raise(INVALID_KEY_SPEC_EXCEPTION, if is_public { "KeySpec must be ECPublicKeySpec or X509EncodedKeySpec for EC public keys" } else { "KeySpec must be ECPrivateKeySpec or PKCS8EncodedKeySpec for EC private keys" })
+}
+
+//@ sun/security/ec/ECKeyFactory.translateKey(Ljava/security/Key;)Ljava/security/Key;
+pub fn factory_translated(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(key, ECPUBLIC_KEY_IMPL) and not vm.is_a(key, ECPRIVATE_KEY_IMPL) {
+        fail vm.raise(BAD_KEY_EXCEPTION, if key == NULL { "Key must not be null" } else { "Key must be an EC key" })
+    }
+    return key
+}
+
+// `Signature`. refs: its name and its key. prims: 1 for signing, 2 for checking. Its payload is the message.
+
+// What a name such as `SHA256withECDSAinP1363Format` says: the hash, and whether the two numbers stand one after
+// the other instead of in DER.
+fn read_name(name: String) -> (HashKind, bool)? {
+    let upper = name.to_upper_root()
+    let plain = upper.ends_with("INP1363FORMAT")
+    let rest = upper.trim_suffix("INP1363FORMAT")
+    if not rest.ends_with("WITHECDSA") {
+        return none
+    }
+    let hash = hash_named(rest[..rest.len() - 9].copy()) else return none
+    return some((hash, plain))
+}
+
+/// A `Signature` for the algorithm of this name, or null if it isn't one of these.
+pub fn new_signature(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if read_name(try vm.text(name)) == none {
+        return NULL
+    }
+    let o = vm.new_with(ECDSASIGNATURE, Data.Bytes([]))
+    vm.put_r(o, 0, name)
+    return o
+}
+
+fn start(vm: mut Vm, this: Ref, key: Ref, class: i32, how: i32) ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(key, class) {
+        fail vm.raise(BAD_KEY_EXCEPTION, "No installed provider supports this key: {if key == NULL { "(null)" } else { "another kind of key" }}")
+    }
+    vm.put_r(this, 1, key)
+    vm.put_i(this, 0, how)
+    vm.set_data(this, Data.Bytes([]))
+}
+
+//@ sun/security/ec/ECDSASignature.initSign(Ljava/security/PrivateKey;)V
+pub fn init_sign(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
+    try start(mut vm, this, key, ECPRIVATE_KEY_IMPL, 1)
+}
+
+//@ sun/security/ec/ECDSASignature.initSign(Ljava/security/PrivateKey;Ljava/security/SecureRandom;)V
+pub fn init_sign_random(vm: mut Vm, this: Ref, key: Ref, _random: Ref) ! Thrown {
+    try init_sign(mut vm, this, key)
+}
+
+//@ sun/security/ec/ECDSASignature.initVerify(Ljava/security/PublicKey;)V
+pub fn init_verify(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
+    try start(mut vm, this, key, ECPUBLIC_KEY_IMPL, 2)
+}
+
+// The message so far, which is over with that.
+fn take_message(vm: mut Vm, this: Ref) -> List<u8> {
+    var out: List<u8> = []
+    if let Bytes(xs) = vm.objects[this.page()].value[this.slot()].data {
+        out = unsigned(xs)
+    }
+    vm.set_data(this, Data.Bytes(signed([])))
+    return out
+}
+
+//@ sun/security/ec/ECDSASignature.sign()[B
+pub fn sign(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, 0)) != 1 {
+        fail vm.raise(SIGNATURE_EXCEPTION, "object not initialized for signing")
+    }
+    let key = vm.peek_r(this, 1)
+    let curve = curve_of(vm, key)
+    let secret_number = try held(vm, vm.peek_r(key, 0))
+    let (hash, is_plain) = read_name(try vm.text(vm.peek_r(this, 0))) ?? (HashKind.Sha256, false)
+    let message = take_message(mut vm, this)
+    loop {
+        let once = try some_key(mut vm, curve)
+        let (r, s) = curves.sign(curve, secret_number, hash, message, once) else continue
+        return new_byte_array(mut vm, curves.write_signature(curve, r, s, is_plain))
+    }
+}
+
+//@ sun/security/ec/ECDSASignature.verify([B)Z
+pub fn verify(vm: mut Vm, this: Ref, signature: Ref) -> bool ! Thrown {
+    if (try vm.get_i(this, 0)) != 2 {
+        fail vm.raise(SIGNATURE_EXCEPTION, "object not initialized for verification")
+    }
+    let key = vm.peek_r(this, 1)
+    let curve = curve_of(vm, key)
+    let (hash, is_plain) = read_name(try vm.text(vm.peek_r(this, 0))) ?? (HashKind.Sha256, false)
+    let given = try byte_array(vm, signature)
+    let at = try point_of(vm, key)
+    let message = take_message(mut vm, this)
+    let (r, s) = curves.read_signature(curve, given, is_plain) else fail vm.raise(SIGNATURE_EXCEPTION, "Invalid encoding for signature")
+    return curves.verify(curve, at, hash, message, r, s)
+}

@@ -1,0 +1,211 @@
+/// What a converted plugin hears of TNT that's lit in five ways, by Bukkit's `TNTPrimeEvent` and by Paper's old one of the
+/// same name (CAL-2839), as a running Paper 26.4.1 had it. The old one only comes for fire, second. With that one alone
+/// refused, the TNT stays and both come again at the fire's next try. With Bukkit's refused, the TNT stays in every case, also
+/// in an explosion, and the old one doesn't come. The block is still TNT when it's asked. And what comes as a player breaks
+/// unstable TNT, which goes all the same.
+module test.plugin_java_old_tnt
+
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet, use_on}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+field String off
+field String digs
+enable
+  off = "nothing"
+  digs = "no"
+on BlockBreakEvent MONITOR
+  if digs.equals("yes")
+    log "breaks", e.getBlock().getType(), e.isDropItems(), e.getExpToDrop()
+  end
+on EntitySpawnEvent MONITOR
+  if digs.equals("yes")
+    log "comes", e.getEntityType()
+  end
+on BlockDropItemEvent MONITOR
+  if digs.equals("yes")
+    log "drops", e.getBlockState().getType(), e.getItems().size()
+  end
+command offdigs
+  digs = "yes"
+command source
+  World w = Bukkit.getWorlds().get(0) as World
+  for TNTPrimed t : w.getEntitiesByClass(TNTPrimed.class)
+    log "source", t.getSource()
+  end
+on com/destroystokyo/paper/event/block/TNTPrimeEvent NORMAL
+  e.setCancelled(off.equals("old"))
+on com/destroystokyo/paper/event/block/TNTPrimeEvent MONITOR
+  log "old", e.getReason(), e.getPrimerEntity(), e.getBlock().getType()
+on org/bukkit/event/block/TNTPrimeEvent NORMAL
+  e.setCancelled(off.equals("new"))
+on org/bukkit/event/block/TNTPrimeEvent MONITOR
+  log "new", e.getCause(), e.getPrimingEntity(), e.getPrimingBlock(), e.getBlock().getType()
+command offnothing
+  off = "nothing"
+command offold
+  off = "old"
+command offnew
+  off = "new"
+command shoot
+  World w = Bukkit.getWorlds().get(0) as World
+  Arrow a = w.spawn(new Location(w, 30.5, 102.0, 0.5), Arrow.class) as Arrow
+  a.setShooter(Bukkit.getPlayerExact("Ann"))
+  a.setFireTicks(200)
+  a.setVelocity(new Vector(0.0, -1.0, 0.0))
+"#
+
+/// How long a fire may take to burn the block beside it. It tries every 30 to 39 ticks, and one of three takes it.
+const PATIENCE: i32 = 3000
+
+fn is_there(s: mut Server, what: str) -> bool {
+    return answer_fast(mut s.rig, "execute if {what}").contains("passed")
+}
+
+// What the plugin has logged since the log was last cleared, once there are `wanted` lines or `most` ticks are over.
+fn heard(s: mut Server, wanted: usize, most: i32) -> List<String> {
+    var left = most
+    loop {
+        s.listen()
+        let lines = s.log.map(|l| l.trim_prefix("[oldtnt] ").copy())
+        if lines.len() >= wanted or left <= 0 { return lines }
+        s.rig.tick_n(5)
+        left -= 5
+    }
+}
+
+// Unstable TNT that Ann breaks: lit in survival and owned by nobody, only gone where Bukkit's event is refused or she's in
+// creative mode, and nothing drops of it in any of them. What drops is told of last, as recorded on Paper 26.4.1 (round 171).
+fn unstable(s: mut Server, ann: usize) {
+    for line in ["gamerule block_drops true", "offdigs"] { s.rig.console(line) }
+    let ways: List<(str, str, bool)> = [("survival", "nothing", true), ("survival", "new", false), ("creative", "nothing", false)]
+    var sequence = 100
+    for (mode, off, lights) in ways {
+        let ready: List<String> = [
+            "gamemode {mode} Ann", String("fill 20 98 -10 40 99 14 obsidian"), String("fill 20 100 0 40 108 14 air"), String("kill @e[type=!player]"),
+            "off{off}", String("setblock 30 100 0 tnt[unstable=true]"),
+        ]
+        for line in ready { s.rig.console(line) }
+        s.rig.tick_n(2)
+        s.listen()
+        s.log.clear()
+        s.rig.send(ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 30, y: 100, z: 0 }, direction: 1u8, sequence: sequence }, State.Play))
+        sequence += 1
+        s.rig.tick_n(3)
+        let lines = heard(mut s, 0, 0)
+        let what = "unstable TNT broken in {mode} with {off} refused"
+        let asked = mode == "survival"
+        s.want(lines.len() == 2 + (if asked { 1usize } else { 0usize }) + (if lights { 1usize } else { 0usize }), "{what}: {lines}")
+        s.want(lines.len() >= 2 and lines[0] == "breaks TNT true 0" and lines[lines.len() - 1] == "drops TNT 0", "{what}, the break and its drops: {lines}")
+        if asked and lines.len() > 2 {
+            s.want(lines[1].starts_with("new BLOCK_BREAK CraftPlayer") and lines[1].ends_with(" null TNT"), "{what}, asked of the TNT: {lines[1]}")
+        }
+        if lights and lines.len() > 3 { s.want(lines[2] == "comes TNT", "{what}, what comes: {lines[2]}") }
+        let is_gone = is_there(mut s, "block 30 100 0 air")
+        let is_lit = is_there(mut s, "entity @e[type=tnt]")
+        let has_dropped = is_there(mut s, "entity @e[type=item]")
+        s.want(is_gone and is_lit == lights and not has_dropped, "{what}: gone {is_gone}, lit {is_lit}, dropped {has_dropped}")
+        if lights {
+            s.listen()
+            s.log.clear()
+            s.rig.console("source")
+            s.rig.tick_n(1)
+            let owner = heard(mut s, 0, 0)
+            s.want(owner == [String("source null")], "{what}, whose it is: {owner}")
+        }
+        s.rig.console("kill @e[type=tnt]")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "OldTnt.jar")
+    write(jar, plugin_jar("OldTnt", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "oldtnt.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it") and not told.contains("never calls either"), told)
+    var s = Server.start(dir.copy(), 1)
+    let ann = s.join("Ann")
+    let ready: List<str> = [
+        "gamemode creative Ann", "gamerule spawn_mobs false", "gamerule block_drops false", "fill 20 98 -10 40 99 14 obsidian",
+        "fill 20 100 -10 40 108 14 air", "tp Ann 30.5 100 -2.5 0 30", "item replace entity Ann weapon.mainhand with flint_and_steel",
+    ]
+    for line in ready { s.rig.console(line) }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+
+    // How it's lit, Bukkit's cause, whoever Paper names, and whether that names the fire's block.
+    let ways: List<(str, str, str)> = [
+        ("flint", "PLAYER", "CraftPlayer"), ("arrow", "PROJECTILE", "CraftArrow"), ("redstone", "REDSTONE", "null"), ("fire", "FIRE", "null"),
+        ("explosion", "EXPLOSION", "CraftTNTPrimed"),
+    ]
+    var sequence = 1
+    for off in ["nothing", "old", "new"] {
+        for (way, cause, who) in ways {
+            let fresh: List<str> = [
+                "offnothing", "fill 20 98 -10 40 99 14 obsidian", "fill 20 100 0 40 108 14 air", "kill @e[type=tnt]", "kill @e[type=arrow]",
+                "setblock 30 100 0 tnt",
+            ]
+            for line in fresh { s.rig.console(line) }
+            s.rig.console("off{off}")
+            s.rig.tick_n(2)
+            s.listen()
+            s.log.clear()
+            match way {
+                "flint" => {
+                    s.rig.send(ann, use_on(BlockPos { x: 30, y: 100, z: 0 }, sequence))
+                    sequence += 1
+                },
+                "arrow" => s.rig.console("shoot"),
+                "redstone" => s.rig.console("setblock 30 100 1 redstone_block"),
+                "fire" => {
+                    s.rig.console("setblock 30 99 1 netherrack")
+                    s.rig.console("setblock 30 100 1 fire")
+                },
+                _ => s.rig.console("summon tnt 30.5 100 2.5 \{fuse:1\}"),
+            }
+            let is_fire = way == "fire"
+            let stays = off == "new" or (is_fire and off == "old")
+            // Fire that's kept from it asks again, so that's waited for.
+            let wanted: usize = if is_fire and off == "old" { 4 } else if is_fire { 2 } else { 1 }
+            _ = heard(mut s, wanted, if is_fire { PATIENCE } else { 40 })
+            // Any more would come right after.
+            s.rig.tick_n(2)
+            let lines = heard(mut s, 0, 0)
+            let what = "lit by {way} with {off} refused"
+            // The fire can have spread, and then more than one asks.
+            s.want(lines.len() == wanted or (is_fire and stays and lines.len() > wanted), "{what}: {lines}")
+            for (i, line) in lines.enumerate() {
+                if is_fire and off != "new" and i % 2 == 1 {
+                    s.want(line == "old FIRE null TNT", "{what}, the old one: {line}")
+                } else {
+                    s.want(line.starts_with("new {cause} {who}") and line.ends_with(" TNT"), "{what}, Bukkit's: {line}")
+                    s.want(line.contains("type=FIRE") == is_fire, "{what}, only fire is a block that lights it: {line}")
+                }
+            }
+            let is_left = is_there(mut s, "block 30 100 0 tnt")
+            let is_lit = is_there(mut s, "entity @e[type=tnt]")
+            s.want(is_left == stays and is_lit != stays, "{what}: the block is {if is_left { "there" } else { "gone" }}, and TNT is {if is_lit { "lit" } else { "not lit" }}")
+        }
+    }
+    unstable(mut s, ann)
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

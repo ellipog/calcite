@@ -7,11 +7,11 @@ description: W jednym z podfolderów plugins/ możesz wyświetlać listę plikó
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Synchroniczny odczyt i zapis w jednym folderze w `plugins/`. Ścieżki są względne wobec tego folderu, a nazwy rozdziela znak `/`. Jeśli wywołanie się nie powiedzie, funkcja zwraca `not_found`, gdy brakuje pliku lub któregoś folderu na ścieżce, `denied`, gdy ścieżka prowadzi poza folder lub system odmawia dostępu, `budget_exceeded` po przekroczeniu limitu wywołań lub bajtów oraz `io_error` w pozostałych przypadkach. Funkcja `last_error` podaje wtedy opis przyczyny. Czas spędzony w tych wywołaniach nie wlicza się do limitów wtyczki.
+Synchroniczny odczyt i zapis w jednym folderze w `plugins/`. Ścieżki są względne wobec tego folderu, a nazwy rozdziela znak `/`. Jeśli `data_folder` w `plugin.toml` jest listą, ścieżka zaczyna się od nazwy swojego folderu. Jeśli wywołanie się nie powiedzie, funkcja zwraca `not_found`, gdy brakuje pliku lub któregoś folderu na ścieżce, `denied`, gdy ścieżka prowadzi poza folder lub system odmawia dostępu, `budget_exceeded` po przekroczeniu limitu wywołań lub bajtów oraz `io_error` w pozostałych przypadkach. Funkcja `last_error` podaje wtedy opis przyczyny. Czas spędzony w tych wywołaniach nie wlicza się do limitów wtyczki.
 
 ## data_folder_read
 
-Odczytuje cały plik. Jeśli plik ma więcej niż 16 MiB, zwraca `io_error`.
+Odczytuje cały plik. Jeśli plik ma więcej niż 16 MiB, zwraca `io_error`: taki plik odczytuje w częściach `data_folder_read_part`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -155,3 +155,153 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 | `to` | `str` | Nowa ścieżka. |
 
 W razie powodzenia zwraca 0.
+
+## data_folder_space
+
+Podaje rozmiar dysku, na którym znajduje się plik lub katalog, i ilość wolnego miejsca. Dla samego katalogu danych odpowiedź jest dostępna, zanim powstanie, a każda inna ścieżka zwraca `not_found`, gdy niczego tam nie ma.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 728 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `path` | `str` | Ścieżka lub pusta wartość oznaczająca sam katalog danych. |
+
+Wynik: [`layout:DataFolderSpace`](types.md#datafolderspace). Miejsce na dysku.
+
+## data_folder_set_modified
+
+Ustawia czas ostatniej zmiany pliku lub katalogu bez zmiany zawartości. Przyjmuje te same ścieżki co `data_folder_write`. Zwraca `not_found`, gdy niczego tam nie ma, oraz `denied` dla pliku tylko do odczytu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 729 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `path` | `str` | Plik lub katalog. |
+| `modified` | `i64` | Czas w milisekundach od 1970 roku. |
+
+W razie powodzenia zwraca 0.
+
+## world_file_open
+
+Otwiera do odczytu plik w folderze świata serwera i podaje jego numer, większy od 0. Odczytywana jest kopia pliku w obecnym stanie, ze wszystkim, co serwer przekazał do zapisania w nim, więc plik regionu jest kompletny niezależnie od tego, ile czasu zajmie to wtyczce i co serwer w tym czasie zapisze. O spójność kilku plików dba wtyczka: `save-off`, `save-all flush`, pliki, a potem `save-on`. Kopia powstaje poza tickiem, więc wywołanie nigdy nie czeka. Najwyżej 16 plików naraz, a po przekroczeniu limitów kopii i wolnego miejsca na dysku zwraca `budget_exceeded`. Zwraca `not_found`, jeśli nie ma takiego pliku, oraz `denied` dla sekretu świata, `worldgen_secret.dat`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 755 | 1.193 | region, global, net, server, live | `world_files` | `data_folder` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `path` | `str` | Plik w postaci podawanej przez `world_folder_list`. |
+
+Wynik: `u32`. Numer pliku.
+
+## world_file_read
+
+Odczytuje z otwartego pliku. Zwraca mniej bajtów, niż żądano, tylko na końcu pliku, a za nim żadnych. Dopóki kopii jeszcze nie ma, zwraca `pending`, a jeśli nie można jej utworzyć, `io_error`. Nagranie zachowuje liczbę odczytanych bajtów i ich sumę kontrolną, a nie same bajty, więc odtwarzanie, które dojdzie do odczytu, przestaje być od tego miejsca zgodne.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 756 | 1.193 | region, global, net, server, live | `world_files` | `data_folder` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `file` | `u32` | Numer zwrócony przez `world_file_open`. |
+| `from` | `u64` | Miejsce pierwszego bajtu w pliku. |
+| `length` | `u32` | Liczba bajtów, najwyżej 16 MiB. |
+| `wait` | `bool` | Czy czekać na kopię, tak długo, jak tick może jeszcze czekać. Serwer w tym czasie stoi, więc własny wątek wtyczki powinien raczej zapytać ponownie. |
+
+Wynik: `bytes`. Informacje o pliku lub katalogu.
+
+## world_file_close
+
+Zwalnia otwarty plik. Wszystkie pliki wtyczki zostają zwolnione, gdy kończy ona działanie lub przejmuje je nowa wersja.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 759 | 1.193 | region, global, net, server, live | `world_files` | `data_folder` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `file` | `u32` | Numer zwrócony przez `world_file_open`. |
+
+W razie powodzenia zwraca 0.
+
+## world_folder_stat
+
+Informuje, czy ścieżka w folderze świata serwera to plik, czy folder, jaki ma rozmiar i kiedy ostatnio ją zmieniono. Służy wtyczkom szukającym światów, tak jak te dla Bukkit: `dimensions/minecraft/the_nether` to folder Netheru. Otwarty świat ma foldery `region`, `entities`, `poi` i `data`, nawet zanim coś w nich zapisano, podobnie jak zamknięty świat utworzony przez wtyczkę. Poza `dimensions` informuje tylko o tym, co leży bezpośrednio w folderze. Nie podaje zawartości plików. Zwraca `not_found`, jeśli nic tam nie ma. Wtyczka z `world_files` dowiaduje się o wszystkim, co jest w folderze.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 765 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `path` | `str` | Ścieżka lub pusta wartość dla samego folderu świata. |
+
+Wynik: [`layout:DataFolderStat`](types.md#datafolderstat). Informacje o pliku lub katalogu.
+
+## world_folder_list
+
+Wymienia nazwy w folderze wewnątrz folderu świata serwera, posortowane według bajtów, zgodnie z zasadami `world_folder_stat`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 766 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `path` | `str` | Folder lub pusta wartość dla samego folderu świata. |
+
+Wynik: `str`. Nazwy oddzielone bajtem zerowym. Dla pustego katalogu wynik jest pusty.
+
+## data_folder_read_part
+
+Odczytuje część pliku, np. takiego, który jest za duży dla `data_folder_read`. Mniej bajtów, niż zażądano, zwraca tylko na końcu pliku, a za nim żadnych. Każde wywołanie otwiera plik na nowo, więc jeśli zmieni się on między dwoma wywołaniami, części mogą pochodzić z obu wersji. `bad_argument` przy ponad 16 MiB naraz.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 775 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `path` | `str` | Plik. |
+| `from` | `u64` | Pozycja pierwszego bajtu w pliku. |
+| `length` | `u64` | Liczba bajtów, maksymalnie 16 MiB. |
+
+Wynik: `bytes`. Odczytane bajty.

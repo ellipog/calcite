@@ -22,7 +22,9 @@ Se você instalou como root no Linux, ou usa Docker, os arquivos copiados precis
 Vindo do Paper:
 
 - Plugins de Bukkit, Spigot e Paper não rodam no Calcite, que também não lê os dados deles nem as configurações próprias do Paper. Veja [o que usar no lugar](#plugins-to-use-instead-of-papers).
+- O que os plugins guardaram em jogadores, mobs e outras entidades, chunks e blocos como baús e placas continua salvo com eles: os `BukkitValues`, `ChunkBukkitValues` e `PublicBukkitValues` do Paper. Plugins [convertidos de Java](configuration.md#plugins-converted-from-java) leem isso. O que eles mudam fica em `plugins-data/bukkit/`, e no caso dos blocos, no mundo. Se o mundo voltar para o Paper, os plugins de lá encontram o que o Paper salvou por último.
 - Um mundo do Paper 26.4.1 abre como está. O Paper guarda a semente, as regras do jogo, o clima, o horário, o vendedor ambulante e as funções agendadas na pasta de cada dimensão, e o Calcite usa os do Overworld para o mundo inteiro. Os arquivos do Paper ficam como estão.
+- Um plugin [convertido de Java](configuration.md#plugins-converted-from-java) volta a encontrar o que salvou para cada mundo, como as homes. Ele recebe o UUID de cada mundo do arquivo `data/paper/metadata.dat` do Paper, na pasta da dimensão, então copie esse arquivo também.
 - O Paper anterior à 26.1 guarda o Nether e o End fora da pasta do mundo. Antes de o Calcite abrir o mundo pela primeira vez, copie `world_nether/DIM-1` e `world_the_end/DIM1` para dentro da pasta do mundo, como `DIM-1` e `DIM1`. Sem eles, o Calcite cria um Nether e um End novos.
 - Se o Calcite já abriu um mundo assim e ninguém entrou no Nether e no End novos, pare o servidor e copie as pastas `region`, `entities` e `poi`, as que existirem, de `world_nether/DIM-1` para `world/dimensions/minecraft/the_nether` e de `world_the_end/DIM1` para `world/dimensions/minecraft/the_end`. Assim, os chunks com carregamento forçado e as bordas do mundo não vêm junto.
 

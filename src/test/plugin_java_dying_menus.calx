@@ -1,0 +1,511 @@
+/// What a converted plugin hears as a player dies with a menu open, or with something on the cursor or in a crafting grid, and where that ends up,
+/// against what Paper 26.4.1 was recorded to do (rounds 199 and 201, D3139). The menu closes in the tick of the death, after the drops have appeared
+/// and before the client is told of the death, whoever listens. What was on the cursor or in the menu's grid is thrown then, and what was on the
+/// cursor or in the grid of the player's own inventory 20 ticks later, as the body goes. It's never among the drops of the death.
+///
+/// Not recorded on Paper: a player who leaves, or a server that stops, within those 20 ticks. And where a plugin refuses the drop of somebody who
+/// keeps nothing, Paper loses the item and here it falls. In all of them there has to be as much stone after it as before.
+module test.plugin_java_dying_menus
+
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPlayerLoaded, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.plugin_fixture.{build_plugin}
+import world.pos.{BlockPos}
+
+// What sets a death up. With this alone nobody listens, and the server has to do the same.
+const IDLE: str = #"
+field String way
+field Inventory menu
+enable
+  way = "looks"
+  menu = Bukkit.createInventory(null, 27, "Menu")
+command does
+  way = Arrays.asList(args).get(0) as String
+command ready
+  Player p = Bukkit.getPlayerExact("Ann")
+  p.closeInventory()
+  (p.getInventory() as PlayerInventory).clear()
+  p.setItemOnCursor(null)
+  (p.getInventory() as PlayerInventory).setItem(1, new ItemStack(Material.DIRT, 3))
+command arms
+  (Bukkit.getPlayerExact("Ann").getInventory() as PlayerInventory).setItem(0, new ItemStack(Material.IRON_SWORD))
+  (Bukkit.getPlayerExact("Ann").getInventory() as PlayerInventory).setItem(2, new ItemStack(Material.GRAVEL, 4))
+  (Bukkit.getPlayerExact("Ann").getInventory() as PlayerInventory).setHelmet(new ItemStack(Material.IRON_HELMET))
+command holds
+  (Bukkit.getPlayerExact("Ann").getInventory() as PlayerInventory).setItem(0, new ItemStack(Material.STONE, 5))
+command carries
+  Bukkit.getPlayerExact("Ann").setItemOnCursor(new ItemStack(Material.STONE, 5))
+command grid
+  Bukkit.getPlayerExact("Ann").getOpenInventory().setItem(1, new ItemStack(Material.STONE, 5))
+command menu
+  Bukkit.getPlayerExact("Ann").openInventory(menu)
+"#
+
+const HEARS: str = #"
+on InventoryCloseEvent
+  PlayerInventory has = e.getPlayer().getInventory() as PlayerInventory
+  log "close", e.getReason(), e.getInventory().getType(), "open", e.getPlayer().getOpenInventory().getType(), "cursor", e.getPlayer().getItemOnCursor(), "slots", has.getItem(0), has.getItem(1)
+  if way.equals("gives")
+    has.setItem(1, new ItemStack(Material.DIRT, 5))
+    has.setItem(5, new ItemStack(Material.STONE, 1))
+  end
+@close
+  if way.equals("kickclose")
+    (e.getPlayer() as Player).kickPlayer("out")
+  end
+on PlayerDeathEvent
+  PlayerInventory has = e.getEntity().getInventory() as PlayerInventory
+  log "death", e.getKeepInventory(), e.getDrops(), "open", e.getEntity().getOpenInventory().getType(), "cursor", e.getEntity().getItemOnCursor(), "slots", has.getItem(0), has.getItem(1)
+  if way.equals("heals")
+    e.getEntity().setHealth(10.0)
+  end
+  if way.equals("refusedeath")
+    e.setCancelled(true)
+  end
+  if way.equals("nodrops")
+    e.getDrops().clear()
+  end
+  if way.equals("closes")
+    e.getEntity().closeInventory()
+    log "closed", e.getEntity().getOpenInventory().getType(), "cursor", e.getEntity().getItemOnCursor()
+  end
+on PlayerDropItemEvent
+  PlayerInventory has = e.getPlayer().getInventory() as PlayerInventory
+  log "drop", e.getItemDrop().getItemStack(), "open", e.getPlayer().getOpenInventory().getType(), "cursor", e.getPlayer().getItemOnCursor(), "slots", has.getItem(0), has.getItem(1)
+@drop
+  if way.equals("refusedrop")
+    e.setCancelled(true)
+  end
+  if way.equals("kickdrop")
+    e.getPlayer().kickPlayer("out")
+  end
+on ItemSpawnEvent
+  log "spawn", e.getEntity().getItemStack()
+on PlayerQuitEvent
+  log "quit", e.getReason()
+"#
+
+// What a plugin does to the inventory in the event `at`, as those do that write a price or a count of kills on everything as a menu closes. All of it
+// lies on the ground by then, so none of it may fall again (D3139).
+fn rewrites(at: str) -> String {
+    var out = String()
+    var n = 0
+    for (how, moves) in REWRITES {
+        out.push_str("  if way.equals(\"{at}-{how}\")\n")
+        for move in moves.split(" ") {
+            n += 1
+            let (from, to) = move.split_once(">") ?? panic("{move}")
+            match from {
+                // A new stack put there.
+                "new" => out.push_str("    has.setItem({to.split("=")[0]}, new ItemStack(Material.{to.split("=")[1]}))\n"),
+                // The helmet, or what a slot has, with something written on it, `from` one slot `to` another, where that isn't the same.
+                _ => {
+                    let get = if from == "H" { String("has.getHelmet()") } else { "has.getItem({from})" }
+                    out.push_str("    ItemStack s{at}{n} = {get}\n    ItemMeta m{at}{n} = s{at}{n}.getItemMeta()\n    m{at}{n}.setLore(Arrays.asList(\"sold\"))\n    s{at}{n}.setItemMeta(m{at}{n})\n")
+                    if from == "H" { out.push_str("    has.setHelmet(s{at}{n})\n") } else { out.push_str("    has.setItem({to}, s{at}{n})\n") }
+                    if from != to { out.push_str("    has.setItem({from}, null)\n") }
+                },
+            }
+        }
+        if how == "split" { out.push_str("    has.setItem(2, new ItemStack(Material.GRAVEL, 2))\n    has.setItem(6, new ItemStack(Material.GRAVEL, 2))\n") }
+        out.push_str("  end\n")
+    }
+    return out
+}
+
+// Each way to do it, by its moves: `0>0` writes on what slot 0 has, `0>5` moves it as well, `H>H` is the helmet, and `new>7=EMERALD` puts one there.
+const REWRITES: [(str, str); 8] = [
+    ("lore", "0>0 1>1 2>2 H>H"),
+    ("copy", "new>0=IRON_SWORD"),
+    ("retype", "new>0=DIAMOND_SWORD"),
+    ("moved", "0>5"),
+    ("split", "1>1"),
+    ("armor", "H>H"),
+    ("adds", "new>7=EMERALD"),
+    ("all", "0>5 1>1 2>2 H>H new>7=EMERALD"),
+]
+
+// One of Calcite's own beside it.
+const OWN: str = ##"
+import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, from_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "ours", api: "1.193")
+pub struct Own {
+    heard: Heard
+}
+
+@on("container_closing")
+pub fn heard(ctx: RegionCtx, e: Event) ! AbiError {
+    let player: u64 = e.get("player") ?? 0
+    let Tag.String(reason) = e.fields["reason"] else fail AbiError { code: -1 }
+    let tag = match from_bytes(try ctx.inventory_get(try ctx.player_inventory(Player { raw: player }), 1)) { ok(t) => t, err(_) => Tag.End }
+    let is_empty = if let Tag.Compound(m) = tag { m.is_empty() } else { true }
+    try ctx.log(LOG_LEVEL_INFO, "closes {reason}, slot 1 {if is_empty { "is empty" } else { "has some" }}")
+}
+"##
+
+/// One death: which menu is open, where the five stones are, what the plugin does, what's heard in the tick of the death and in the 25 after it,
+/// how much stone and dirt lies there then, and how much of each Ann has once they're back.
+struct Death {
+    menu: str
+    stone: str
+    way: str
+    now: List<str>
+    later: List<str>
+    lies: (i32, i32)
+    keeps: (i32, i32)
+}
+
+// The events of a menu `kind` that closes with the stone on the cursor.
+const CLOSES_BARREL: str = "close DEATH BARREL open BARREL cursor STONEx5 slots null DIRTx3"
+const DROPS_BARREL: str = "drop STONEx5 open BARREL cursor - slots null DIRTx3"
+
+// With `keep_inventory` off, as recorded in steps 6 to 47, 98 and 102 of round 201.
+fn dropped() -> List<Death> {
+    return [
+        Death { menu: "none", stone: "slot", way: "looks", now: ["death false [STONEx5, DIRTx3] open CRAFTING cursor - slots STONEx5 DIRTx3", "spawn STONEx5", "spawn DIRTx3"], later: [], lies: (5, 3), keeps: (0, 0) },
+        Death { menu: "barrel", stone: "slot", way: "looks", now: ["death false [STONEx5, DIRTx3] open BARREL cursor - slots STONEx5 DIRTx3", "spawn STONEx5", "spawn DIRTx3", "close DEATH BARREL open BARREL cursor - slots STONEx5 DIRTx3"], later: [], lies: (5, 3), keeps: (0, 0) },
+        Death { menu: "barrel", stone: "cursor", way: "looks", now: ["death false [DIRTx3] open BARREL cursor STONEx5 slots null DIRTx3", "spawn DIRTx3", CLOSES_BARREL, DROPS_BARREL, "spawn STONEx5"], later: [], lies: (5, 3), keeps: (0, 0) },
+        Death { menu: "none", stone: "cursor", way: "looks", now: ["death false [DIRTx3] open CRAFTING cursor STONEx5 slots null DIRTx3", "spawn DIRTx3"], later: ["drop STONEx5 open CRAFTING cursor - slots null null", "spawn STONEx5"], lies: (5, 3), keeps: (0, 0) },
+        Death { menu: "menu", stone: "cursor", way: "looks", now: ["death false [DIRTx3] open CHEST cursor STONEx5 slots null DIRTx3", "spawn DIRTx3", "close DEATH CHEST open CHEST cursor STONEx5 slots null DIRTx3", "drop STONEx5 open CHEST cursor - slots null DIRTx3", "spawn STONEx5"], later: [], lies: (5, 3), keeps: (0, 0) },
+        Death { menu: "table", stone: "grid", way: "looks", now: ["death false [DIRTx3] open WORKBENCH cursor - slots null DIRTx3", "spawn DIRTx3", "close DEATH WORKBENCH open WORKBENCH cursor - slots null DIRTx3", "drop STONEx5 open WORKBENCH cursor - slots null DIRTx3", "spawn STONEx5"], later: [], lies: (5, 3), keeps: (0, 0) },
+        Death { menu: "none", stone: "grid", way: "looks", now: ["death false [DIRTx3] open CRAFTING cursor - slots null DIRTx3", "spawn DIRTx3"], later: ["drop STONEx5 open CRAFTING cursor - slots null null", "spawn STONEx5"], lies: (5, 3), keeps: (0, 0) },
+        // On Paper the stone is gone after this one, and nothing appears.
+        Death { menu: "barrel", stone: "cursor", way: "refusedrop", now: ["death false [DIRTx3] open BARREL cursor STONEx5 slots null DIRTx3", "spawn DIRTx3", CLOSES_BARREL, DROPS_BARREL, "spawn STONEx5"], later: [], lies: (5, 3), keeps: (0, 0) },
+        // On Paper it's thrown within the plugin's call, so before `closed`. Here a menu closes once the call is over, and until then the stone is out of its sight.
+        Death { menu: "barrel", stone: "cursor", way: "closes", now: ["death false [DIRTx3] open BARREL cursor STONEx5 slots null DIRTx3", "close PLUGIN BARREL open BARREL cursor STONEx5 slots null DIRTx3", "closed CRAFTING cursor -", DROPS_BARREL, "spawn STONEx5", "spawn DIRTx3"], later: [], lies: (5, 3), keeps: (0, 0) },
+        Death { menu: "barrel", stone: "cursor", way: "kickclose", now: ["death false [DIRTx3] open BARREL cursor STONEx5 slots null DIRTx3", "spawn DIRTx3", CLOSES_BARREL, DROPS_BARREL, "spawn STONEx5"], later: ["quit KICKED", "close UNLOADED CRAFTING open CRAFTING cursor - slots null null"], lies: (5, 3), keeps: (0, 0) },
+        Death { menu: "barrel", stone: "cursor", way: "kickdrop", now: ["death false [DIRTx3] open BARREL cursor STONEx5 slots null DIRTx3", "spawn DIRTx3", CLOSES_BARREL, DROPS_BARREL, "spawn STONEx5"], later: ["quit KICKED", "close UNLOADED CRAFTING open CRAFTING cursor - slots null null"], lies: (5, 3), keeps: (0, 0) },
+        Death { menu: "barrel", stone: "cursor", way: "nodrops", now: ["death false [DIRTx3] open BARREL cursor STONEx5 slots null DIRTx3", CLOSES_BARREL, DROPS_BARREL, "spawn STONEx5"], later: [], lies: (5, 0), keeps: (0, 0) },
+    ]
+}
+
+// With it on, as recorded in steps 52 to 93.
+fn kept() -> List<Death> {
+    return [
+        Death { menu: "none", stone: "slot", way: "looks", now: ["death true [] open CRAFTING cursor - slots STONEx5 DIRTx3"], later: [], lies: (0, 0), keeps: (5, 3) },
+        Death { menu: "barrel", stone: "slot", way: "looks", now: ["death true [] open BARREL cursor - slots STONEx5 DIRTx3", "close DEATH BARREL open BARREL cursor - slots STONEx5 DIRTx3"], later: [], lies: (0, 0), keeps: (5, 3) },
+        Death { menu: "barrel", stone: "cursor", way: "looks", now: ["death true [] open BARREL cursor STONEx5 slots null DIRTx3", CLOSES_BARREL, DROPS_BARREL, "spawn STONEx5"], later: [], lies: (5, 0), keeps: (0, 3) },
+        Death { menu: "none", stone: "cursor", way: "looks", now: ["death true [] open CRAFTING cursor STONEx5 slots null DIRTx3"], later: ["drop STONEx5 open CRAFTING cursor - slots null DIRTx3", "spawn STONEx5"], lies: (5, 0), keeps: (0, 3) },
+        Death { menu: "menu", stone: "cursor", way: "looks", now: ["death true [] open CHEST cursor STONEx5 slots null DIRTx3", "close DEATH CHEST open CHEST cursor STONEx5 slots null DIRTx3", "drop STONEx5 open CHEST cursor - slots null DIRTx3", "spawn STONEx5"], later: [], lies: (5, 0), keeps: (0, 3) },
+        Death { menu: "table", stone: "grid", way: "looks", now: ["death true [] open WORKBENCH cursor - slots null DIRTx3", "close DEATH WORKBENCH open WORKBENCH cursor - slots null DIRTx3", "drop STONEx5 open WORKBENCH cursor - slots null DIRTx3", "spawn STONEx5"], later: [], lies: (5, 0), keeps: (0, 3) },
+        Death { menu: "none", stone: "grid", way: "looks", now: ["death true [] open CRAFTING cursor - slots null DIRTx3"], later: ["drop STONEx5 open CRAFTING cursor - slots null DIRTx3", "spawn STONEx5"], lies: (5, 0), keeps: (0, 3) },
+        Death { menu: "barrel", stone: "cursor", way: "refusedrop", now: ["death true [] open BARREL cursor STONEx5 slots null DIRTx3", CLOSES_BARREL, DROPS_BARREL], later: [], lies: (0, 0), keeps: (5, 3) },
+    ]
+}
+
+struct Scene {
+    s: Server
+    ann: usize
+}
+
+impl Scene {
+    fn comes(mut self) {
+        self.ann = self.s.join("Ann")
+        self.s.rig.accept_pending(self.ann)
+        for l in ["gamemode survival Ann", "gamerule show_advancement_messages false", "tp Ann 0.5 -60 0.5 180 0"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(3)
+        self.s.rig.accept_pending(self.ann)
+    }
+
+    fn heard(mut self) -> List<String> {
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.starts_with("[dying] ") or l.starts_with("[alone] ")).map(|l| short(l.trim_prefix("[dying] ").trim_prefix("[alone] ")))
+        self.s.log.clear()
+        return all
+    }
+
+    fn uses(mut self, x: i32, z: i32) {
+        self.s.rig.send(self.ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: x, y: -60, z: z }, direction: 1, cursor_x: 0.5f32, cursor_y: 0.9f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+        self.s.rig.tick_n(2)
+    }
+
+    // Ann with three dirt in their second slot, the five stones where they're asked for, and the menu open.
+    fn begins(mut self, menu: str, stone: str, way: str) {
+        for l in ["does looks", "kill @e[type=item]", "setblock 2 -60 0 air", "setblock 2 -60 0 barrel", "setblock 2 -60 1 crafting_table", "ready"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(2)
+        if stone == "slot" { self.s.rig.console("holds") }
+        match menu {
+            "barrel" => self.uses(2, 0),
+            "table" => self.uses(2, 1),
+            "menu" => self.s.rig.console("menu"),
+            _ => {},
+        }
+        if stone == "cursor" { self.s.rig.console("carries") }
+        if stone == "grid" { self.s.rig.console("grid") }
+        self.s.rig.console("does {way}")
+        self.s.rig.tick_n(2)
+        _ = self.heard()
+        _ = self.s.sent(self.ann)
+    }
+
+    // How many of `item` are in what `where` selects, as `/execute if items` counts them, or as the items that lie there have.
+    fn lying(mut self, item: str) -> i32 {
+        var all = 0i32
+        for n in 1i32..11 { all += n * passed(answer_fast(mut self.s.rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:{item}\",count:{n}\}\}]")) }
+        return all
+    }
+
+    fn carried(mut self, item: str) -> i32 {
+        return passed(answer_fast(mut self.s.rig, "execute if items entity Ann container.* {item}")) + passed(answer_fast(mut self.s.rig, "execute if items entity Ann armor.* {item}"))
+    }
+
+    fn back(mut self) {
+        self.s.rig.send(self.ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        self.s.rig.tick_n(3)
+        self.s.rig.accept_pending(self.ann)
+        // Until their client says so nothing can hurt them.
+        self.s.rig.send(self.ann, packet(ServerboundPlayerLoaded {}, State.Play))
+        self.s.rig.console("tp Ann 0.5 -60 0.5 180 0")
+        self.s.rig.tick_n(3)
+        self.s.rig.accept_pending(self.ann)
+    }
+
+    fn plays(mut self, keeps: bool, d: Death, hears: bool = true) {
+        let what = "{if keeps { "kept" } else { "dropped" }}, {d.menu}, the stone in the {d.stone}, it {d.way}{if hears { "" } else { ", nobody listens" }}"
+        self.begins(d.menu, d.stone, d.way)
+        self.s.rig.console("kill Ann")
+        self.s.rig.tick_n(1)
+        let packets = self.s.sent(self.ann).map(|p| p.0.copy())
+        let now = self.heard()
+        let gone = d.way == "kickclose" or d.way == "kickdrop"
+        let closes = d.menu != "none"
+        // The client hears that its menu closes before it hears of the death, which would close the screen that says so.
+        if not gone { self.s.want(order_of(packets) == (if closes { "container_close player_combat_kill" } else { "player_combat_kill" }), "{what}: the client got {packets}") }
+        self.s.rig.tick_n(25)
+        let later = self.heard()
+        if hears and gone {
+            // The kick is done in the tick after the death, which is the one that's counted with it here.
+            var all = now.copy()
+            all.extend(later)
+            var want = d.now.map(|l| String(l))
+            want.extend(d.later.map(|l| String(l)))
+            self.s.want(all == want, "{what}: {all}, not {want}")
+        } else if hears {
+            self.s.want(now == d.now.map(|l| String(l)), "{what}, in the tick: {now}, not {d.now}")
+            self.s.want(later == d.later.map(|l| String(l)), "{what}, in the 25 after it: {later}, not {d.later}")
+        }
+        let lies = (self.lying("stone"), self.lying("dirt"))
+        self.s.want(lies == d.lies, "{what}: there lie {lies.0} stone and {lies.1} dirt, not {d.lies.0} and {d.lies.1}")
+        self.s.rig.console("kill @e[type=item]")
+        if gone { self.comes() }
+        self.back()
+        let has = (self.carried("stone"), self.carried("dirt"))
+        self.s.want(has == d.keeps, "{what}: Ann comes back with {has.0} stone and {has.1} dirt, not {d.keeps.0} and {d.keeps.1}")
+    }
+
+    // A refused death: the menu stays open with the stone on the cursor, and nothing's thrown.
+    fn refuses(mut self) {
+        // The game keeps who has just respawned from being hurt for a while.
+        self.s.rig.tick_n(60)
+        self.begins("barrel", "cursor", "refusedeath")
+        self.s.rig.console("damage Ann 100")
+        self.s.rig.tick_n(25)
+        let now = self.heard()
+        self.s.want(now == ["death false [DIRTx3] open BARREL cursor STONEx5 slots null DIRTx3"], "a refused death: {now}")
+        let sent = self.s.sent(self.ann).map(|p| p.0.copy())
+        self.s.want(not sent.contains("container_close"), "a refused death: {sent}")
+        let held = answer_fast(mut self.s.rig, "execute if items entity Ann player.cursor stone[count=5]")
+        self.s.want(held.contains("passed"), "a refused death: the stone on the cursor: {held}")
+    }
+
+    // A plugin puts two dirt more on top of three, and a stone in an empty slot, as the menu closes. With `keep_inventory` off Paper empties it after that, and
+    // here they fall, so there's as much as before and those three.
+    fn gives(mut self, keeps: bool) {
+        self.begins("barrel", "cursor", "gives")
+        self.s.rig.console("kill Ann")
+        self.s.rig.tick_n(25)
+        let (stone, dirt) = (self.lying("stone"), self.lying("dirt"))
+        self.s.rig.console("kill @e[type=item]")
+        self.back()
+        let has = (self.carried("stone"), self.carried("dirt"))
+        let want = if keeps { ((5, 0), (1, 5)) } else { ((6, 5), (0, 0)) }
+        self.s.want(((stone, dirt), has) == want, "keep_inventory {keeps}, a plugin gives something as the menu closes: there lie {stone} stone and {dirt} dirt, and {has.0} and {has.1} came back, not {want}")
+    }
+
+    // A plugin rewrites the inventory as the menu closes, or as what was on the cursor is thrown. Everything is there once after it, on the ground, and
+    // an emerald only where it put one there.
+    fn rewritten(mut self, keeps: bool, at: str, how: str) {
+        self.begins("barrel", "cursor", "looks")
+        for l in [String("arms"), "does {at}-{how}"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(2)
+        self.s.rig.console("kill Ann")
+        self.s.rig.tick_n(25)
+        // With the inventory kept, what the plugin made of it stays, as on Paper, and only the stone from the cursor lies there.
+        let (iron, diamond) = if keeps and how == "retype" { (0, 1) } else { (1, 0) }
+        let kinds: [(str, i32); 7] = [("iron_sword", iron), ("dirt", 3), ("gravel", 4), ("iron_helmet", 1), ("stone", 5), ("emerald", if how == "adds" or how == "all" { 1 } else { 0 }), ("diamond_sword", diamond)]
+        var there = List<i32>()
+        for (item, _) in kinds { there.push(self.lying(item)) }
+        self.s.rig.console("kill @e[type=item]")
+        self.back()
+        for i in 0..kinds.len() {
+            let (item, n) = kinds[i]
+            let has = self.carried(item)
+            let want = if keeps and item != "stone" { (0, n) } else { (n, 0) }
+            self.s.want((there[i], has) == want, "keep_inventory {keeps}, the inventory rewritten in the {at}, {how}: there lie {there[i]} {item} and {has} came back, not {want}")
+        }
+    }
+
+    // A plugin gives the player health as it hears of the death, so they live on, though all else of it happens (round 208). A menu closes, and what was on
+    // the cursor goes back into the inventory. On Paper that's emptied then where they don't keep it, and the stone is lost. Here it lies there. With no menu
+    // open it stays on the cursor.
+    fn heals(mut self, keeps: bool, menu: str) {
+        self.begins(menu, "cursor", "heals")
+        self.s.rig.console("kill Ann")
+        self.s.rig.tick_n(25)
+        let heard = self.heard()
+        self.s.want(heard.len() > 0 and heard[0].starts_with("death "), "healed: {heard}")
+        for (item, n) in [("stone", 5), ("dirt", 3)] {
+            let (lies, has) = (self.lying(item), self.carried(item))
+            let held = passed(answer_fast(mut self.s.rig, "execute if items entity Ann player.cursor {item}"))
+            let want = if menu == "none" and item == "stone" { (0, 0, n) } else if keeps { (0, n, 0) } else { (n, 0, 0) }
+            self.s.want((lies, has, held) == want, "keep_inventory {keeps}, {menu}, healed in the death: {lies} {item} lie there, {has} are carried and {held} on the cursor, not {want}")
+        }
+        self.s.rig.console("kill @e[type=item]")
+        self.back()
+    }
+
+    // Beside one of Calcite's own, which hears of the closing too: what's on the ground already isn't in the inventory it finds.
+    fn beside(mut self, keeps: bool) {
+        self.begins("barrel", "cursor", "looks")
+        self.s.rig.console("kill Ann")
+        self.s.rig.tick_n(25)
+        self.s.listen()
+        let native = self.s.log.filter(|l| l.starts_with("[ours] ")).map(|l| l.copy())
+        self.s.want(native == ["[ours] closes death, slot 1 {if keeps { "has some" } else { "is empty" }}"], "keep_inventory {keeps}, Calcite's own hears {native}")
+        let theirs = self.heard()
+        let want = (if keeps { kept() } else { dropped() }).find(|d| d.menu == "barrel" and d.stone == "cursor" and d.way == "looks") else panic("no such death")
+        self.s.want(theirs == want.now.map(|l| String(l)), "keep_inventory {keeps}, beside Calcite's own: {theirs}, not {want.now}")
+        let lies = (self.lying("stone"), self.lying("dirt"))
+        self.s.want(lies == want.lies, "keep_inventory {keeps}, beside Calcite's own: there lie {lies.0} stone and {lies.1} dirt")
+        self.s.rig.console("kill @e[type=item]")
+        self.back()
+    }
+
+    // Ann leaves five ticks after the death, before the body is gone. Paper isn't recorded there.
+    fn leaves(mut self, keeps: bool, stone: str) {
+        let what = "{if keeps { "kept" } else { "dropped" }}, the stone in the own {stone}, Ann leaves"
+        self.begins("none", stone, "looks")
+        self.s.rig.console("kill Ann")
+        self.s.rig.tick_n(5)
+        self.s.rig.console("kick Ann")
+        self.s.rig.tick_n(25)
+        let lies = self.lying("stone")
+        self.s.rig.console("kill @e[type=item]")
+        self.comes()
+        self.back()
+        let has = self.carried("stone")
+        self.s.want(lies + has == 5, "{what}: {lies} lie there and {has} came back, which isn't 5")
+    }
+}
+
+// The stacks as the recording's lines have them, shortened.
+fn short(line: String) -> String {
+    return line.replace("ItemStack\{STONE x 5\}", "STONEx5").replace("ItemStack\{DIRT x 3\}", "DIRTx3").replace("ItemStack\{AIR x 0\}", "-")
+}
+
+fn order_of(packets: List<String>) -> String {
+    return packets.filter(|p| p == "container_close" or p == "player_combat_kill").join(" ")
+}
+
+// The plugin that listens, with what it does to the inventory in either event.
+fn code_of() -> String {
+    return "{IDLE}\n{HEARS}".replace("@close\n", rewrites("close")).replace("@drop\n", rewrites("drop"))
+}
+
+// How many passed, of `/execute if`'s "Test passed. Count: 5".
+fn passed(said: String) -> i32 {
+    let parts = said.split("Count: ")
+    if parts.len() < 2 { return 0 }
+    let digits = parts[1].split("\n")[0].trim()
+    return i32.parse(digits) ?? panic(said)
+}
+
+// One that converts `code` as the plugin `name` and has Ann in a world of its own.
+fn starts(calx: String, dir: String, name: str, code: String, follow_paper: bool = true, plugins: usize = 1) -> Scene {
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    let jar = join(dir.copy(), "{name}.jar")
+    write(jar.copy(), plugin_jar(name, code))!
+    let report = convert(calx, [jar], join(folder, "{name}.calcite"))
+    assert(not report.contains("aren't there") and not report.contains("never tells it"), report)
+    var h = Scene { s: Server.start(dir, plugins: plugins, follow_paper: follow_paper, saves: true), ann: 0 }
+    for l in ["gamerule minecraft:spawn_mobs false", "forceload add 0 0"] { h.s.rig.console(l) }
+    h.comes()
+    return h
+}
+
+// The server stops five ticks after the death, before the body is gone, and starts again on the same world. Paper isn't recorded there.
+fn stops_early(calx: String, keeps: bool, stone: str) -> List<String> {
+    let dir = temp_dir()!
+    var h = starts(calx, dir.copy(), "Dying", code_of())
+    h.s.rig.console("gamerule keep_inventory {keeps}")
+    h.begins("none", stone, "looks")
+    h.s.rig.console("kill Ann")
+    h.s.rig.tick_n(5)
+    h.s.stop()
+    h.s.all_well()
+    var next = Scene { s: Server.start(dir.copy(), saves: true), ann: 0 }
+    next.comes()
+    next.back()
+    let (lies, has) = (next.lying("stone"), next.carried("stone"))
+    next.s.want(lies + has == 5, "keep_inventory {keeps}, the stone in the own {stone}, the server stops: {lies} lie there and {has} came back, which isn't 5")
+    next.s.stop()
+    let wrong = next.s.wrong.copy()
+    remove_dir_all(dir)!
+    return wrong
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    var wrong = List<String>()
+    for (name, hears, follows) in [("Dying", true, true), ("Idle", false, true), ("Alone", true, false)] {
+        let dir = temp_dir()!
+        var h = starts(calx, dir.copy(), name, if hears { code_of() } else { String(IDLE) }, follows)
+        for keeps in [false, true] {
+            h.s.rig.console("gamerule keep_inventory {keeps}")
+            if follows {
+                for d in (if keeps { kept() } else { dropped() }) { if hears or d.way == "looks" { h.plays(keeps, d, hears) } }
+            }
+            if hears and follows { h.gives(keeps) }
+            if hears and follows { for menu in ["barrel", "none"] { h.heals(keeps, menu) } }
+            if hears and follows { for at in ["close", "drop"] { for (how, _) in REWRITES { h.rewritten(keeps, at, how) } } }
+            for stone in ["cursor", "grid"] { h.leaves(keeps, stone) }
+        }
+        h.s.rig.console("gamerule keep_inventory false")
+        if hears { h.refuses() }
+        h.s.stop()
+        for w in h.s.wrong { println("{name}: {w}") }
+        wrong.extend(h.s.wrong.map(|w| "{name}: {w}"))
+        wrong.extend(h.s.faults.map(|f| "{name}, a fault: {f}"))
+        remove_dir_all(dir)!
+    }
+    for keeps in [false, true] { for stone in ["cursor", "grid"] { wrong.extend(stops_early(calx, keeps, stone)) } }
+    let dir = temp_dir()!
+    make_dir_all(join(dir.copy(), "plugins"))!
+    assert(build_plugin(dir.copy(), "ours", String(OWN), "\"events\"", true, "1.193"), "building own needs calx")
+    var two = starts(calx, dir.copy(), "Dying", code_of(), plugins: 2)
+    for keeps in [false, true] {
+        two.s.rig.console("gamerule keep_inventory {keeps}")
+        two.beside(keeps)
+    }
+    two.s.stop()
+    wrong.extend(two.s.wrong.map(|w| w.copy()))
+    wrong.extend(two.s.faults.map(|f| "a fault: {f}"))
+    remove_dir_all(dir)!
+    assert(wrong.is_empty(), "{wrong.len()} aren't as they should be:\n{wrong.join("\n")}")
+    println("ok")
+}

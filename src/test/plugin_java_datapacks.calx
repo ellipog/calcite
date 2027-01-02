@@ -1,0 +1,131 @@
+/// What a converted plugin sees of the server's data packs and does with them (CAL-2839): each pack as
+/// Paper describes it, looking for them again, and turning one on and off whose ID has quotes in it.
+module test.plugin_java_datapacks
+
+import std.env.{os}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+enable
+  log "at enable:", getServer().getDatapackManager().getEnabledPacks().size()
+command packs
+  for Datapack p : getServer().getDatapackManager().getPacks()
+    log p.getName(), p.isEnabled(), p.isRequired(), p.getCompatibility(), p.getSource(), p.getRequiredFeatures()
+  end
+command those
+  for Datapack p : getServer().getDatapackManager().getEnabledPacks()
+    log p.getName()
+  end
+command look
+  Datapack p = getServer().getDatapackManager().getPack("file/plain")
+  MiniMessage m = MiniMessage.miniMessage()
+  log m.serialize(p.getTitle())
+  log m.serialize(p.getDescription())
+  log m.serialize(p.computeDisplayName())
+  log getServer().getDatapackManager().getPack("plain")
+command start
+  for Datapack p : getServer().getDatapackManager().getPacks()
+    if p.getName().startsWith("file/a")
+      p.setEnabled(true)
+      log getServer().getDatapackManager().getPack(p.getName()).isEnabled(), getServer().getDatapackManager().getEnabledPacks().size()
+    end
+  end
+command halt
+  for Datapack p : getServer().getDatapackManager().getEnabledPacks()
+    if p.getName().startsWith("file/a")
+      p.setEnabled(false)
+      log getServer().getDatapackManager().getPack(p.getName()).isEnabled(), getServer().getDatapackManager().getEnabledPacks().size()
+    end
+  end
+command again
+  log getServer().getDatapackManager().getPack("file/late")
+  getServer().getDatapackManager().refreshPacks()
+  Datapack late = getServer().getDatapackManager().getPack("file/late")
+  log late.getName(), late.isEnabled()
+command flags
+  World world = getServer().getWorlds().get(0) as World
+  log world.getFeatureFlags(), world.isEnabled(EntityType.PIG), EntityType.PIG.requiredFeatures()
+  log FeatureFlag.TRADE_REBALANCE, FeatureFlag.ALL_FLAGS.value(NamespacedKey.fromString("vanilla"))
+on ServerResourcesReloadedEvent
+  log "read again:", e.getCause()
+"#
+
+fn pack(dir: String, name: str, meta: str) {
+    let at = join(dir, "datapacks/{name}")
+    make_dir_all(at.copy())!
+    write_text(join(at, "pack.mcmeta"), meta)!
+}
+
+const FITS: str = #"{"pack":{"description":"Nothing much","min_format":129,"max_format":129}}"#
+
+/// The plugin logged exactly these lines as the player `at` ran a command. Reading the packs again takes the
+/// server as long as it takes, so the lines are waited for.
+fn said(s: mut Server, at: usize, line: str, want: List<String>) {
+    s.listen()
+    s.log.clear()
+    _ = s.run(at, String(line))
+    s.listen()
+    let start = unsafe { Instant.now() }
+    while s.log.len() < want.len() and unsafe { Instant.now() }.secs_since(start) < 30.0 {
+        s.rig.tick_n(1)
+        s.listen()
+    }
+    let got = s.log.map(|l| l.trim_prefix("[packs] ").copy())
+    s.want(got == want, "/{line}:\n{got.join("\n")}")
+    s.log.clear()
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    // What a folder can be called that a command would read as more than one argument.
+    let odd = if os() == "windows" { "a b'c" } else { "a \"b\\c" }
+    pack(dir.copy(), odd, FITS)
+    pack(dir.copy(), "plain", #"{"pack":{"description":{"text":"Old","color":"gold"},"pack_format":4}}"#)
+    let jar = join(dir.copy(), "Packs.jar")
+    write(jar, plugin_jar("Packs", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "packs.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+
+    var s = Server.start(dir.copy(), packs: true)
+    s.logged("at enable: 1")
+    let ann = s.join("Ann")
+    s.rig.console("op Ann")
+    let vanilla = "[FeatureFlagImpl[key=minecraft:vanilla]]"
+    said(mut s, ann, "packs", [
+        "file/{odd} false false COMPATIBLE world []",
+        "file/plain false false TOO_OLD world []",
+        "minecart_improvements false false COMPATIBLE feature [FeatureFlagImpl[key=minecraft:minecart_improvements]]",
+        "redstone_experiments false false COMPATIBLE feature [FeatureFlagImpl[key=minecraft:redstone_experiments]]",
+        "trade_rebalance false false COMPATIBLE feature [FeatureFlagImpl[key=minecraft:trade_rebalance]]",
+        "vanilla true false COMPATIBLE built_in {vanilla}",
+    ])
+    // Its title is its folder's name, and what's shown of it is red, since it's off.
+    said(mut s, ann, "look", ["plain", "<gold>Old", #"<insert:'"file/plain"'><red><hover:show_text:'plain<br><gold>Old'><lang:chat.square_brackets:"<gray><lang:pack.nameAndSource:'file/plain':'<lang:pack.source.world>'>">"#, "null"])
+    said(mut s, ann, "flags", ["{vanilla} true {vanilla}", "FeatureFlagImpl[key=minecraft:trade_rebalance] FeatureFlagImpl[key=minecraft:vanilla]"])
+
+    // It's on for the rest of the call, and the server reads its packs once.
+    said(mut s, ann, "start", ["true 2", "read again: PLUGIN"])
+    said(mut s, ann, "those", ["vanilla", "file/{odd}"])
+    said(mut s, ann, "halt", ["false 1", "read again: PLUGIN"])
+    said(mut s, ann, "those", ["vanilla"])
+
+    pack(dir.copy(), "late", FITS)
+    said(mut s, ann, "again", ["null", "file/late false"])
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

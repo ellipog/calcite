@@ -1,0 +1,221 @@
+module jrt.board_views
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boards.{Board, whole_board}
+import jrt.classes.{CRAFT_PLAYER}
+import jrt.entities.{GONE}
+import jrt.game.{in_language, log_thrown, name_in, named_in, need, said_in, values_of}
+import jrt.object.{table_remove}
+import jrt.players.{OWN_BOARD, everyone, is_here, language_of_all, uuid_of}
+import jrt.scoreboards.{MAIN, SHOWN, catch_up, change_of, is_main_board, kept, new_board, now_on}
+import jrt.unfinished.{is_unfinished}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Which scoreboard a player has. One a plugin made is the server's from when somebody is given it, for all plugins made for Paper, also those in
+// other files, and it's the server that shows it (D3146). Each file has an object for every board that it gave or asked for, which catches up with
+// what the others changed before it's read, `scoreboards.refresh`, and what's changed here goes to the server as the call ends.
+
+/// How many of them there are before it's looked which ones nobody has any more.
+const MOST_KEPT: i32 = 32
+
+fn board_in(vm: Vm, board: Ref) -> Board? {
+    return if let Board(b) = vm.objects[board.page()].value[board.slot()].data { some(b.value.copy()) } else { none }
+}
+
+fn key_of(vm: Vm, board: Ref) -> String {
+    return if let Board(b) = vm.objects[board.page()].value[board.slot()].data { b.value.key.copy() } else { String() }
+}
+
+// The object of the board that the server calls `key`.
+fn board_called(vm: mut Vm, key: String) -> Ref ! Thrown {
+    let all = vm.peek_r(kept(mut vm), SHOWN)
+    let had = named_in(vm, all, key)
+    if had != NULL { return had }
+    let made = new_board(mut vm, false)
+    if let Board(b) = mut vm.objects[made.page()].value[made.slot()].data { b.value.key = key.copy() }
+    name_in(mut vm, all, key, made)
+    try catch_up(mut vm, made)
+    if not vm.shows_boards {
+        vm.shows_boards = true
+        vm.enders.push(send_all)
+    }
+    return made
+}
+
+//@ org/bukkit/entity/Player.getScoreboard()Lorg/bukkit/scoreboard/Scoreboard;
+pub fn get_scoreboard(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let who = try uuid_of(vm, this)
+    let main = vm.peek_r(kept(mut vm), MAIN)
+    if not vm.is_a(this, CRAFT_PLAYER) { return main }
+    // It's on their object, so it ends with their stay: whoever comes back has another one, and sees the world's board until a plugin gives them one
+    // again.
+    let last = vm.peek_r(this, OWN_BOARD)
+    if vm.peek_i(this, GONE) != 0 or not (try is_here(vm, this)) { return if last == NULL { main } else { last } }
+    let said = vm.host.bags.board_of(who) else return if last == NULL { main } else { last }
+    if said.is_empty() {
+        vm.put_r(this, OWN_BOARD, NULL)
+        return main
+    }
+    if last != NULL and key_of(vm, last) == said { return last }
+    let now = try board_called(mut vm, said)
+    vm.put_r(this, OWN_BOARD, now)
+    return now
+}
+
+//@ org/bukkit/entity/Player.setScoreboard(Lorg/bukkit/scoreboard/Scoreboard;)V
+pub fn set_scoreboard(vm: mut Vm, this: Ref, board: Ref) ! Thrown {
+    try need(mut vm, board, "Scoreboard cannot be null")
+    let who = try uuid_of(vm, this)
+    let had = try get_scoreboard(mut vm, this)
+    // One of a stay that's over shows nothing any more, also not to whoever is back.
+    if had == board or not vm.is_a(this, CRAFT_PLAYER) or vm.peek_i(this, GONE) != 0 {
+        return
+    }
+    if is_main_board(vm, board) {
+        vm.put_r(this, OWN_BOARD, NULL)
+        _ = vm.host.bags.give_board(who, "")
+        return
+    }
+    vm.put_r(this, OWN_BOARD, board)
+    try share(mut vm, board)
+    let key = key_of(vm, board)
+    _ = vm.host.bags.give_board(who, key)
+}
+
+// Has the server have a board with all that's on it, as it's about to be given to somebody.
+fn share(vm: mut Vm, board: Ref) ! Thrown {
+    try catch_up(mut vm, board)
+    if not key_of(vm, board).is_empty() {
+        // In the language of who sees it from now on, where a plugin has words of its own.
+        if vm.translate != none { say_all_again(mut vm, board) }
+        send(mut vm, board)
+        return
+    }
+    // Another name each time, as others may still have a copy of what had the one before.
+    vm.boards_made += 1
+    let key = "{vm.host.own_id()} {vm.host.current_tick()} {vm.boards_made}"
+    let all = vm.peek_r(kept(mut vm), SHOWN)
+    look_who_is_left(mut vm, all)
+    name_in(mut vm, all, key, board)
+    var b = board_in(vm, board) ?? Board()
+    if vm.translate != none { b = in_words(mut vm, b, board) }
+    let rows = whole_board(b).map(|e| change_of(e))
+    if not vm.host.bags.change_board(key, rows, true) { return }
+    if let Board(one) = mut vm.objects[board.page()].value[board.slot()].data {
+        one.value.key = key
+        one.value.known = i64.wrap(u64(rows.len()))
+        one.value.heard = -1
+        one.value.unsent = []
+    }
+    if not vm.shows_boards {
+        vm.shows_boards = true
+        vm.enders.push(send_all)
+    }
+}
+
+// Lets go of the boards nobody has any more once there are many. Who still holds one goes on with it alone.
+fn look_who_is_left(vm: mut Vm, all: Ref) {
+    let each = values_of(vm, all)
+    let store = kept(mut vm)
+    let most = vm.peek_i(store, 0).max(MOST_KEPT)
+    if i32.wrap(each.len()) < most { return }
+    var left = 0
+    for board in each {
+        let key = key_of(vm, board)
+        if not key.is_empty() and vm.host.bags.has_board(key) {
+            left += 1
+            continue
+        }
+        if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data { b.value.key = String() }
+        let text = vm.new_text(key)
+        if let err(why) = table_remove(mut vm, all, text) { log_thrown(mut vm, "ERROR", "Could not let go of a scoreboard", why) }
+    }
+    vm.put_i(store, 0, left * 2 + MOST_KEPT)
+}
+
+/// Sends the server what this call changed on every board somebody has, but for one a thread is still in the middle of.
+pub fn send_all(vm: mut Vm) {
+    if not vm.boards_changed {
+        return
+    }
+    vm.boards_changed = false
+    let all = vm.peek_r(kept(mut vm), SHOWN)
+    for board in values_of(vm, all) {
+        if is_unfinished(mut vm, board) {
+            vm.boards_changed = true
+            continue
+        }
+        send(mut vm, board)
+    }
+}
+
+fn send(vm: mut Vm, board: Ref) {
+    var changes: List<Tag> = []
+    if let Board(b) = vm.objects[board.page()].value[board.slot()].data {
+        if b.value.key.is_empty() or b.value.unsent.is_empty() { return }
+        changes = b.value.unsent.copy()
+    }
+    // What others changed comes first, and then this over it, as on Paper, where the later one counts.
+    if let err(why) = catch_up(mut vm, board) {
+        log_thrown(mut vm, "ERROR", "Could not read a scoreboard", why)
+        return
+    }
+    let b = board_in(vm, board) else return
+    if b.key.is_empty() { return }
+    if vm.translate != none {
+        let said = in_words(mut vm, b, board)
+        changes = changes.map(|c| now_on(said, c))
+    }
+    let sent = vm.host.bags.change_board(b.key, changes, false)
+    if let Board(one) = mut vm.objects[board.page()].value[board.slot()].data {
+        if sent {
+            one.value.known += i64.wrap(u64(changes.len()))
+            one.value.unsent = []
+        }
+    }
+    if not sent { vm.boards_changed = true }
+}
+
+// Has all its texts be sent once more.
+fn say_all_again(vm: mut Vm, board: Ref) {
+    if let Board(b) = mut vm.objects[board.page()].value[board.slot()].data {
+        let all = whole_board(b.value).map(|e| change_of(e))
+        b.value.unsent = all
+    }
+}
+
+// The board with the plugin's own translations put in, in the language of those who see it. Most boards have one viewer.
+fn in_words(vm: mut Vm, b: Board, board: Ref) -> Board {
+    var out = b.copy()
+    var here: List<Ref> = []
+    for player in everyone(mut vm) { if vm.peek_r(player, OWN_BOARD) == board { here.push(player) } }
+    let language = language_of_all(vm, here)
+    for g in mut out.goals.values() { g.title = worded(mut vm, g.title, g.title_of, language) }
+    for held in mut out.scores.values() {
+        for p in mut held.values() {
+            if let title = p.title.copy() { p.title = some(worded(mut vm, title, p.title_of, language)) }
+        }
+    }
+    for s in mut out.sides.values() {
+        s.title = worded(mut vm, s.title, s.title_of, language)
+        s.prefix = worded(mut vm, s.prefix, s.prefix_of, language)
+        s.suffix = worded(mut vm, s.suffix, s.suffix_of, language)
+    }
+    return out
+}
+
+fn put_in_words(vm: mut Vm, json: String, whole: Ref, language: String) -> String ! Thrown {
+    return if whole != NULL { (try said_in(mut vm, whole, language)) ?? json.copy() } else { try in_language(mut vm, json.copy(), language) }
+}
+
+// `whole` is the component, where the JSON hasn't all of it.
+fn worded(vm: mut Vm, json: String, whole: Ref, language: String) -> String {
+    return match put_in_words(mut vm, json, whole, language) {
+        ok(said) => said,
+        err(why) => {
+            log_thrown(mut vm, "ERROR", "Could not translate a scoreboard's text", why)
+            json.copy()
+        },
+    }
+}

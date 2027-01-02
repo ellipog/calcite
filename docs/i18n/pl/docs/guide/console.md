@@ -16,6 +16,8 @@ Styl wybierzesz za pomocą ustawienia `console-style` w pliku `calcite.propertie
 
 W pliku `logs/latest.log` wpisy zawsze mają format serwera Vanilla.
 
+Wiersz `Done (...)! For help` pojawia się, gdy gracze mogą już dołączyć. Jeśli serwer ma pluginy, następuje to dopiero po ich przygotowaniu. Podany czas liczy się od `Preparing level`, więc obejmuje też pluginy.
+
 Jeśli wybierzesz styl Calcite, po uruchomieniu serwera zobaczysz kartę z podsumowaniem. Zastępuje ona wiersze od `Starting minecraft server version` do `Done` znane z serwera Vanilla. Każdy kolejny wiersz zawiera godzinę, symbol zdarzenia i treść komunikatu. `→` oznacza dołączenie gracza, `←` jego wyjście lub odrzucenie połączenia, `▲` ostrzeżenie, a `×` błąd. Calcite pomija komunikaty, które nie wnoszą nic nowego dla administratora, takie jak `Loading properties`. Za pomocą `NO_COLOR` wyłączysz kolory, zachowując układ tekstu.
 
 ## Pasek stanu {#the-dashboard}
@@ -71,6 +73,8 @@ Po poleceniach z wersji Vanilla na liście pojawiają się polecenia Calcite. Do
 | `flyspeed [<speed>]` | Pozwala na potrzeby testów ustawić prędkość lotu gracza jako wielokrotność prędkości z wersji Vanilla. Maksymalny mnożnik to 1000. Limit odległości, jaką gracz może pokonać w jednym ruchu podczas lotu, rośnie proporcjonalnie, dzięki czemu serwer nie cofa gracza przy szybkim locie |
 | `dimension <dimension> [<player>]` | Przenosi gracza do innego wymiaru na potrzeby testów |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Pokazuje lub zmienia język poleceń Calcite i komunikatów w grze. W konsoli ustawienie obejmuje też interfejs konsoli w stylu Calcite i dzienniki serwera |
+
+Wtyczka stworzona dla Paper może przejąć nazwę jednego z tych poleceń, np. `/health`, tak jak tam. Dziennik informuje o tym raz przy uruchomieniu. Polecenie Calcite nazywa się wtedy `/calcite:health`. Ta nazwa działa zawsze, więc używaj jej w skryptach.
 
 ## Na czacie {#in-chat}
 

@@ -1,0 +1,479 @@
+/// What a plugin made for Calcite 1.0 reads in `player_death` and `entity_death` (CAL-2835): each field, and
+/// what the interface's calls say of who dies, who killed them and what's around, in a region, with
+/// `whole_world` and from a live instance. Then what comes of what it changes there. What's written here is what
+/// a server of 1.0 answers (`072e68d3b`), though the events come earlier since. `CALCITE_DEATHS_SHOW` is a folder
+/// that gets all of it.
+module test.plugin_deaths_as_before
+
+import protocol.play.{ON_GROUND, PERFORM_RESPAWN, ServerboundAttack, ServerboundClientCommand, ServerboundMovePlayerPos}
+import protocol.state.{State}
+import protocol.wire.{Writer}
+import std.env.{variable}
+import std.fs.{copy_dir_all, is_file, remove_dir_all, remove_file, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import test.support.deaths_before.{PROBE, REGION, WORLD}
+import test.support.hostile.{Rig, answer, named, packet, stopped}
+import test.support.live_probe.{lines, probe, probe_server}
+import test.support.plugin_fixture.{live_fixture}
+
+// The plugin of each, `probe` the live instance.
+const CASES: [str; 3] = ["region", "world", "probe"]
+
+/// What's the same in all three, `CTX` for the context.
+const NOTES: str = #"
+fn name_of(ctx: CTX, raw: u64) -> String {
+    return match ctx.id_name(RegistryEntry { raw: raw }) { ok(n) => n, err(e) => String(e.name()) }
+}
+
+fn player_of(ctx: CTX, raw: u64) -> String {
+    return match ctx.player_name(Player { raw: raw }) { ok(n) => n, err(e) => String(e.name()) }
+}
+
+fn world_text(ctx: CTX, w: World) -> String {
+    return match ctx.world_name(w) { ok(n) => n, err(e) => String(e.name()) }
+}
+
+fn kind_of(ctx: CTX, raw: u64) -> String {
+    return match ctx.entity_snapshot(Entity { raw: raw }) { ok(s) => name_of(ctx, s.kind), err(e) => String(e.name()) }
+}
+
+fn tell(ctx: CTX, line: String) { ctx.log(LOG_LEVEL_INFO, line)! }
+
+fn data(ctx: CTX, raw: u64) -> LinkedMap<String, Tag> ! AbiError {
+    let tag = try from_bytes(try ctx.entity_nbt_read(Entity { raw: raw }))
+    return match compound(tag) { ok(m) => m, err(_) => LinkedMap<String, Tag>() }
+}
+
+fn picked(ctx: CTX, raw: u64, keys: List<str>) -> String {
+    let m = match data(ctx, raw) { ok(m) => m, err(e) => return String(e.name()) }
+    var out = List<String>()
+    for key in keys { if let v = m.find(key) { out.push("{key} {v.to_snbt()}") } }
+    if let riders = m.find("Passengers") { if let Tag.List(all) = riders { out.push("carries {all.len()}") } }
+    if m.contains("RootVehicle") { out.push(String("rides")) }
+    return out.join(", ")
+}
+
+fn body(ctx: CTX, raw: u64) -> String {
+    let s = match ctx.entity_snapshot(Entity { raw: raw }) { ok(s) => s, err(e) => return String(e.name()) }
+    let world = match ctx.entity_world(Entity { raw: raw }) { ok(w) => world_text(ctx, w), err(e) => String(e.name()) }
+    return "{name_of(ctx, s.kind)} at {s.x} {s.y} {s.z} in {world}, health {s.health}, flags {s.flags}"
+}
+
+fn holds(ctx: CTX, p: Player) -> String ! AbiError {
+    let inv = try ctx.player_inventory(p)
+    var out = List<String>()
+    for slot in 0..try ctx.inventory_size(inv) {
+        let tag = try from_bytes(try ctx.inventory_get(inv, u32.wrap(slot)))
+        if let Tag.Compound(m) = tag { if not m.is_empty() { out.push("{slot} {tag.to_snbt()}") } }
+    }
+    return if out.is_empty() { String("nothing") } else { out.join(", ") }
+}
+
+fn state(ctx: CTX, p: Player) -> String ! AbiError {
+    let at = try ctx.player_location(p)
+    let food = try ctx.player_food(p)
+    let xp = try ctx.player_experience(p)
+    return "online {try ctx.player_online(p)}, at {at.x} {at.y} {at.z} {at.yaw} {at.pitch}, mode {try ctx.player_game_mode(p)}, slot {try ctx.player_selected_slot(p)}, food {food.food}, level {xp.level} {xp.progress} {xp.total}, may {(try ctx.player_abilities(p)).flags}"
+}
+
+fn around(ctx: CTX, raw: u64) -> String ! AbiError {
+    let s = try ctx.entity_snapshot(Entity { raw: raw })
+    let (x, y, z) = (i32.saturate(s.x.floor()), i32.saturate(s.y.floor()), i32.saturate(s.z.floor()))
+    var out = List<String>()
+    for e in try ctx.entities_in_box(try ctx.entity_world(Entity { raw: raw }), BlockBox { min_x: x - 4, min_y: y - 4, min_z: z - 4, max_x: x + 4, max_y: y + 4, max_z: z + 4 }) {
+        out.push("{name_of(ctx, e.kind)} {e.health}")
+    }
+    out.sort()
+    return out.join(", ")
+}
+
+fn stack_of(name: str, count: i32) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("id"), Tag.String(String(name)))
+    m.insert(String("count"), Tag.Int(count))
+    return Tag.Compound(m)
+}
+
+fn note(ctx: CTX, e: Event) {
+    let player: u64? = e.get("player")
+    let entity: u64? = e.get("entity")
+    let what = if player != none { "player_death" } else { "entity_death" }
+    var fields = List<String>()
+    for key in ["player", "entity", "pos", "drops", "xp", "source", "attacker", "direct", "killer", "weapon"] {
+        let tag = e.fields.find(key) else continue
+        let raw: u64 = e.get(key) ?? 0
+        let shows = match key {
+            "player" | "attacker" | "killer" => player_of(ctx, raw),
+            "entity" => kind_of(ctx, raw),
+            "source" => name_of(ctx, raw),
+            _ => tag.to_snbt(),
+        }
+        fields.push("{key} {shows}")
+    }
+    tell(ctx, "{what}: {fields.join(", ")}")
+    let ok(cancelled) = ctx.event_cancelled() else return
+    if cancelled { tell(ctx, "cancelled") }
+    if let raw = player {
+        let p = Player { raw: raw }
+        match state(ctx, p) { ok(it) => tell(ctx, "is {it}"), err(x) => tell(ctx, "is {x.name()}") }
+        match holds(ctx, p) { ok(it) => tell(ctx, "has {it}"), err(x) => tell(ctx, "has {x.name()}") }
+        let me = match ctx.player_entity(p) { ok(m) => m.raw, err(x) => { tell(ctx, "no entity: {x.name()}"); return } }
+        tell(ctx, "body {body(ctx, me)}")
+        tell(ctx, "data {picked(ctx, me, ["Health", "DeathTime", "HurtTime", "Fire", "fall_distance", "active_effects", "Inventory", "equipment", "SelectedItem", "SelectedItemSlot", "XpLevel", "XpTotal", "foodLevel", "LastDeathLocation"])}")
+        match around(ctx, me) { ok(it) => tell(ctx, "around {it}"), err(x) => tell(ctx, "around {x.name()}") }
+        beyond(ctx, me, raw)
+        changes(ctx, e, p)
+    } else if let raw = entity {
+        tell(ctx, "body {body(ctx, raw)}")
+        tell(ctx, "data {picked(ctx, raw, ["Health", "DeathTime", "HurtTime", "Fire", "fall_distance", "active_effects", "equipment", "drop_chances", "Items"])}")
+        match around(ctx, raw) { ok(it) => tell(ctx, "around {it}"), err(x) => tell(ctx, "around {x.name()}") }
+        beyond(ctx, raw, 0)
+    }
+    let killer: u64? = e.get("killer")
+    if let raw = killer {
+        match holds(ctx, Player { raw: raw }) { ok(it) => tell(ctx, "killer has {it}"), err(x) => tell(ctx, "killer has {x.name()}") }
+    }
+}
+
+// By the level they had: 9 changes what falls, 8 heals them and 7 cancels.
+fn changes(ctx: CTX, e: Event, p: Player) {
+    let ok(xp) = ctx.player_experience(p) else return
+    if xp.level < 7 { return }
+    match change(ctx, xp.level, e, p) { ok(it) => tell(ctx, "changes: {it}"), err(x) => tell(ctx, "changes: {x.name()}") }
+}
+
+fn change(ctx: CTX, level: i32, e: Event, p: Player) -> String ! AbiError {
+    if level == 8 {
+        try ctx.player_heal(p, 10.0f32)
+        return String("healed")
+    }
+    if level == 7 {
+        try ctx.event_cancel(true)
+        return String("cancelled")
+    }
+    let had: Tag = if let d = e.fields.find("drops") { d.copy() } else { Tag.List([]) }
+    var drops: List<Tag> = [stack_of("minecraft:diamond", 2)]
+    if let Tag.List(all) = had { if all.len() > 1 { drops.extend(all[1..].copy()) } }
+    try ctx.event_set_field("drops", to_bytes(Tag.List(drops)))
+    try ctx.event_set_field("xp", to_bytes(Tag.Int(3)))
+    try ctx.inventory_set(try ctx.player_inventory(p), 4, to_bytes(stack_of("minecraft:emerald", 7)))
+    return String("edited")
+}
+
+"#
+
+const HANDLERS: str = #"
+import calcite.{AbiError, BlockBox, CTX, Entity, LOG_LEVEL_INFO, Player, RegistryEntry, World}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, compound, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "NAME", api: "1.25")
+pub struct Notes {
+    on_player: OnPlayer
+    on_mob: OnMob
+}
+
+@on("player_death")
+pub fn on_player(ctx: CTX, e: Event) { note(ctx, e) }
+
+@on("entity_death")
+pub fn on_mob(ctx: CTX, e: Event) { note(ctx, e) }
+
+fn beyond(_ctx: CTX, _raw: u64, _player: u64) {}
+"#
+
+const LIVE_IMPORTS: str = "AbiError, BlockBox, EVENT_ENTITY_DEATH, EVENT_PLAYER_DEATH, Entity, PRIORITY_NORMAL, RegistryEntry"
+
+const LIVE_KIT: str = #"
+import calcite.kit.{Event, compound, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+"#
+
+const LIVING: str = #"
+struct Probe {
+    heard: i32 = 0
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.event_subscribe(EVENT_PLAYER_DEATH, PRIORITY_NORMAL)
+    _ = try ctx.event_subscribe(EVENT_ENTITY_DEATH, PRIORITY_NORMAL)
+}
+
+impl Probe {
+    fn step(self, _ctx: LiveCtx, _n: i32, _world: World, _player: Player) ! AbiError { _ = self.heard }
+
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        self.heard += 1
+        if what == 2000 { if let ok(e) = Event.read(0, input) { note(ctx, e) } }
+        return false
+    }
+}
+
+// Every stack in `bytes`, each with its length before it.
+fn stacks_in(bytes: List<u8>) -> String {
+    var out = List<String>()
+    var at: usize = 0
+    var n = 0
+    while at + 4 <= bytes.len() {
+        let size = usize(u32_le(bytes, at))
+        if size > 0 { out.push("{n} {stack_text(bytes[at + 4..at + 4 + size].copy())}") }
+        at += 4 + size
+        n += 1
+    }
+    return if out.is_empty() { String("nothing") } else { out.join(", ") }
+}
+
+fn stack_text(one: List<u8>) -> String {
+    return if one.is_empty() { String("empty") } else { "x{u32_le(one, 4)}{if one.len() > 8 { " {text(one[8..].copy())}" } else { String() }}" }
+}
+
+fn worn(ctx: LiveCtx, raw: u64) -> String ! AbiError {
+    var out = List<String>()
+    for slot in 0u32..8 { out.push(stack_text(try ctx.live_entity_stack(Entity { raw: raw }, slot))) }
+    return out.join(", ")
+}
+
+fn beyond(ctx: LiveCtx, raw: u64, player: u64) {
+    match ctx.live_entity(Entity { raw: raw }) {
+        ok(e) => tell(ctx, "live health {e.health}, flags {e.flags}, rides {if e.vehicle == 0 { String("nothing") } else { kind_of(ctx, e.vehicle) }}, box {e.min_x} {e.min_y} {e.min_z} {e.max_x} {e.max_y} {e.max_z}, fell {e.fall_distance}, eyes {e.eye_height}, air {e.air}"),
+        err(e) => tell(ctx, "live {String(e.name())}"),
+    }
+    match worn(ctx, raw) { ok(it) => tell(ctx, "live wears {it}"), err(x) => tell(ctx, "live wears {x.name()}") }
+    if player == 0 { return }
+    let p = Player { raw: player }
+    match ctx.live_player(p) {
+        ok(one) => tell(ctx, "live player mode {one.game_mode}, slot {one.selected}, flags {one.flags}, food {one.food}, level {one.levels}"),
+        err(e) => tell(ctx, "live player {String(e.name())}"),
+    }
+    match ctx.live_player_stacks(p) {
+        ok(all) => tell(ctx, "live stacks {stacks_in(all)}"),
+        err(e) => tell(ctx, "live stacks {String(e.name())}"),
+    }
+    let died = match ctx.live_player_stat_value(p, "minecraft:custom", "minecraft:deaths") { ok(n) => "{n}", err(e) => String(e.name()) }
+    tell(ctx, "live deaths {died}")
+}
+"#
+
+struct Scene {
+    rig: Rig
+    ann: usize
+    bob: usize
+    ann_id: i32 = 0
+    said: List<String> = []
+}
+
+impl Scene {
+    fn does(mut self, all: List<String>) { for line in all { self.rig.console(line) } }
+
+    /// Back to where each scene starts: Ann alive with all she carries, Bob beside her, and nobody else.
+    fn begins(mut self, name: String) {
+        if not (answer(mut self.rig, "data get entity Ann Health").contains(": 0.0f")) {
+            self.does(["gamerule keep_inventory true", "kill Ann"])
+            self.rig.tick_n(2)
+        }
+        self.does(["gamerule keep_inventory false", "kill @e[type=!player]"])
+        self.rig.tick_n(25)
+        self.rig.send(self.ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        self.rig.tick()
+        self.rig.accept_pending(self.ann)
+        self.rig.send(self.ann, named(String("player_loaded"), Writer.new()))
+        self.rig.tick()
+        self.ann_id = self.last_seen()
+        self.does(["kill @e[type=!player]", "clear Ann", "effect clear Ann", "tp Ann 8.5 -60 8.5 0 0", "tp Bob 8.5 -60 6.5 0 0",
+            "item replace entity Ann weapon.mainhand with iron_sword", "item replace entity Ann container.9 with dirt 5",
+            "item replace entity Ann container.3 with stick[enchantments=\{vanishing_curse:1\}]", "item replace entity Ann armor.head with leather_helmet",
+            "item replace entity Ann armor.chest with iron_chestplate[enchantments=\{vanishing_curse:1\}]", "item replace entity Ann weapon.offhand with apple 3",
+            "item replace entity Bob weapon.mainhand with diamond_sword", "effect give Ann speed infinite 1", "xp set Ann 0 points", "xp set Ann 5 levels"])
+        self.rig.accept_pending(self.ann)
+        self.rig.accept_pending(self.bob)
+        self.rig.tick_n(25)
+        _ = lines(mut self.rig)
+        self.said.push("== {name}")
+    }
+
+    /// Ticks until somebody's died, `most` ticks at the longest, and one more. Then what's said, and what's left.
+    fn ends(mut self, most: i32) {
+        for _ in 0..most {
+            self.rig.tick()
+            let got = lines(mut self.rig)
+            self.said.extend(got.copy())
+            if not got.is_empty() { break }
+        }
+        self.rig.tick()
+        let rest = lines(mut self.rig)
+        self.said.extend(rest)
+        self.left("lies there", "execute as @e[type=item] run data get entity @s Item")
+    }
+
+    fn left(mut self, what: str, command: str) {
+        let told = answer(mut self.rig, command).split("\n").filter(|l| not l.trim().is_empty()).map(|l| l.copy())
+        self.said.push("{what}: {told.join("; ")}")
+    }
+
+    fn strikes(mut self, id: i32) { self.rig.send(self.bob, packet(ServerboundAttack { entity_id: id }, State.Play)) }
+
+    /// The entity Bob saw last.
+    fn last_seen(self) -> i32 { return self.rig.clients[self.bob].seen[self.rig.clients[self.bob].seen.len() - 1] }
+
+    /// Summons `what` between the two, and gives its number.
+    fn summons(mut self, what: str) -> i32 {
+        self.rig.console("summon {what}")
+        self.rig.tick_n(20)
+        return self.last_seen()
+    }
+}
+
+const ZOMBIE: str = "zombie 8.5 -60 9.5 \{NoAI:1b,Silent:1b,Health:1f,DeathLootTable:'minecraft:blocks/dirt',active_effects:[\{id:'minecraft:strength',duration:-1\}],equipment:\{mainhand:\{id:'minecraft:iron_sword',count:1\},head:\{id:'minecraft:iron_helmet',count:1\},chest:\{id:'minecraft:leather_chestplate',count:1,components:\{'minecraft:enchantments':\{'minecraft:vanishing_curse':1\}\}\}\},drop_chances:\{mainhand:2f,head:2f,chest:2f\}\}"
+
+fn players(s: mut Scene) {
+    for keeps in ["false", "true"] {
+        s.begins("by a player, keep_inventory {keeps}")
+        let id = s.ann_id
+        s.does(["gamerule keep_inventory {keeps}", "damage Ann 19 out_of_world"])
+        s.rig.tick_n(20)
+        s.strikes(id)
+        s.ends(5)
+        s.begins("/kill, keep_inventory {keeps}")
+        s.does(["gamerule keep_inventory {keeps}", "item replace entity Ann weapon.offhand with totem_of_undying", "kill Ann"])
+        s.ends(5)
+    }
+    s.begins("a totem saves them")
+    s.does(["item replace entity Ann weapon.offhand with totem_of_undying", "damage Ann 100 generic"])
+    s.ends(5)
+    s.left("health", "data get entity Ann Health")
+
+    s.begins("by a mob")
+    s.does(["damage Ann 19 out_of_world", "difficulty hard", "summon zombie 8.5 -60 9.5 \{Silent:1b,equipment:\{mainhand:\{id:'minecraft:stone_sword',count:1\}\},drop_chances:\{mainhand:0f\}\}"])
+    s.ends(200)
+
+    s.begins("by a fall")
+    s.does(["tp Ann 8.5 -30 8.5 0 0"])
+    s.rig.accept_pending(s.ann)
+    s.rig.tick()
+    for y in 1..11 {
+        s.rig.send(s.ann, packet(ServerboundMovePlayerPos { x: 8.5, y: -30.0 - f64(y) * 3.0, z: 8.5, flags: if y == 10 { ON_GROUND } else { 0u8 } }, State.Play))
+        if y < 10 { s.rig.tick() }
+    }
+    s.ends(3)
+
+    s.begins("riding, knocked by a player and burnt")
+    let id = s.ann_id
+    s.does(["summon pig 8.5 -60 8.5 \{NoAI:1b,Silent:1b\}", "damage Ann 18 out_of_world"])
+    s.rig.tick_n(20)
+    s.does(["ride Ann mount @e[type=pig,limit=1]", "item replace entity Bob weapon.mainhand with air"])
+    s.rig.tick_n(20)
+    s.strikes(id)
+    s.rig.tick_n(20)
+    s.does(["damage Ann 30 lava"])
+    s.ends(3)
+
+    for (level, what) in [("9", "edited"), ("8", "healed"), ("7", "cancelled")] {
+        s.begins("{what} by the plugin")
+        s.does(["xp set Ann {level} levels", "kill Ann"])
+        s.ends(3)
+        s.left("experience", "execute as @e[type=experience_orb] run data get entity @s Value")
+        s.left("health", "data get entity Ann Health")
+        s.left("carries", "data get entity Ann Inventory")
+        s.rig.send(s.ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        s.rig.tick_n(2)
+        s.rig.accept_pending(s.ann)
+        s.left("health then", "data get entity Ann Health")
+        s.left("carries then", "data get entity Ann Inventory")
+    }
+}
+
+fn mobs(s: mut Scene) {
+    s.begins("a zombie by a player")
+    let zombie = s.summons(ZOMBIE)
+    s.strikes(zombie)
+    s.ends(5)
+    for (what, line) in [("/kill", "kill @e[type=zombie]"), ("a mob", "damage @e[type=zombie,limit=1] 50 mob_attack by @e[type=cow,limit=1]"), ("a player's command", "damage @e[type=zombie,limit=1] 50 player_attack by Bob")] {
+        s.begins("a zombie by {what}")
+        s.does(["summon cow 10.5 -60 8.5 \{NoAI:1b,Silent:1b\}"])
+        _ = s.summons(ZOMBIE)
+        s.does([String(line)])
+        s.ends(5)
+    }
+    s.begins("a zombie that burns")
+    _ = s.summons(ZOMBIE)
+    s.does(["setblock 8 -60 9 fire"])
+    s.ends(100)
+    s.does(["setblock 8 -60 9 air"])
+    s.begins("a donkey with a chest, and who rides it")
+    let donkey = s.summons("donkey 8.5 -60 9.5 \{NoAI:1b,Silent:1b,Tame:1b,Health:1f,ChestedHorse:1b,DeathLootTable:'minecraft:blocks/dirt',Items:[\{Slot:0b,id:'minecraft:gold_ingot',count:3\}]\}")
+    s.does(["summon chicken 8.5 -60 9.5 \{NoAI:1b,Silent:1b,Tags:['up']\}", "ride @e[tag=up,limit=1] mount @e[type=donkey,limit=1]"])
+    s.rig.tick_n(3)
+    s.strikes(donkey)
+    s.ends(5)
+}
+
+fn run(dir: String, case: String) {
+    let id = CASES.find(|c| case == c) ?? panic("no case {case}")
+    var rig = probe_server(dir, id)
+    let ann = rig.join("Ann")
+    let bob = rig.join("Bob")
+    var s = Scene { rig: rig, ann: ann, bob: bob }
+    s.does(["gamemode survival Ann", "gamemode creative Bob", "gamerule natural_health_regeneration false", "gamerule spawn_mobs false", "time set midnight", "gamerule advance_time false", "effect clear Bob"])
+    s.rig.accept_pending(bob)
+    s.rig.tick_n(3)
+    players(mut s)
+    mobs(mut s)
+    stopped(mut s.rig)
+    if let d = mut s.rig.server.driver.value { d.host.shutdown() }
+    if let folder = variable("CALCITE_DEATHS_SHOW") {
+        write_text(join(folder, "{case}.txt"), "{s.said.join("\n")}\n")!
+        return
+    }
+    var wrong = List<String>()
+    let should = wanted(case)
+    for n in 0..s.said.len().max(should.len()) {
+        let is = if n < s.said.len() { s.said[n].trim_end() } else { String("nothing") }
+        let was = if n < should.len() { should[n].copy() } else { String("nothing") }
+        if is != was { wrong.push("line {n}\n  on 1.0: {was}\n  now:    {is}") }
+    }
+    assert(wrong.is_empty(), "{case}:\n{wrong.join("\n")}")
+}
+
+fn wanted(case: String) -> List<String> {
+    let all = match case {
+        "region" => REGION,
+        "world" => WORLD,
+        _ => PROBE,
+    }
+    return all.trim().split("\n").map(|l| l.copy())
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_DEATHS_DIR") {
+        run(dir, variable("CALCITE_DEATHS_CASE")!)
+        return
+    }
+    let whole = |id: str, ctx: str| "{HANDLERS.replace("NAME", id)}{NOTES}".replace("CTX", ctx)
+    let living = "{probe(LIVE_IMPORTS, LIVE_KIT)}{LIVING}{NOTES.replace("CTX", "LiveCtx")}"
+    let built = live_fixture("deaths", "region", whole("region", "RegionCtx"), "\"events\", \"world_write\"", [
+        ("world", whole("world", "ServerCtx"), "\"events\", \"world_write\", \"whole_world\""), ("probe", living, "\"events\", \"live\", \"world_write\""),
+    ], native: true)
+    if let dir = built {
+        var wrong = List<String>()
+        for case in CASES {
+            let home = temp_dir()!
+            copy_dir_all(join(dir.copy(), "plugins"), join(home.copy(), "plugins"))!
+            for other in CASES {
+                if other == case { continue }
+                for ext in ["toml", "so", "dylib", "dll"] {
+                    let file = join(home.copy(), "plugins/{other}.{ext}")
+                    if is_file(file) { remove_file(file)! }
+                }
+            }
+            let done = Command.new(current_exe()).arg("plugin_deaths_as_before").env("CALCITE_DEATHS_DIR", home.copy()).env("CALCITE_DEATHS_CASE", String(case)).output()!
+            if not done.status.success() { wrong.push("{done.text()}{done.error_text()}") }
+            remove_dir_all(home)!
+        }
+        remove_dir_all(dir)!
+        assert(wrong.is_empty(), wrong.join("\n"))
+    }
+    println("ok")
+}

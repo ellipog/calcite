@@ -1,0 +1,133 @@
+/// The weather a converted plugin shows only one player, as it was recorded on Paper 26.4.1 (rounds 152, 157 and 212, CAL-2839): each time it's set the
+/// client gets an event, then the rain's level goes 0.01 a tick to where it belongs, from where it last was, whatever the world's weather does. How much it
+/// thunders in the world is told to who has rain of their own, and who has a clear sky is told that it doesn't.
+module test.plugin_java_own_weather
+
+import protocol.wire.{Reader}
+import protocol.play.{ClientboundGameEvent}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const SKIES: str = #"
+command rain
+  Bukkit.getPlayerExact("Ann").setPlayerWeather(WeatherType.DOWNFALL)
+command dry
+  Bukkit.getPlayerExact("Ann").setPlayerWeather(WeatherType.CLEAR)
+command twice
+  Bukkit.getPlayerExact("Ann").setPlayerWeather(WeatherType.CLEAR)
+  Bukkit.getPlayerExact("Ann").setPlayerWeather(WeatherType.CLEAR)
+command back
+  Bukkit.getPlayerExact("Ann").resetPlayerWeather()
+"#
+
+/// `ticks` levels after `level`, 0.01 up or down each, and no more once it's all or nothing.
+fn levels(level: f32, up: bool, ticks: i32) -> List<f32> {
+    var out = List<f32>()
+    var now = level
+    for _ in 0..ticks {
+        let next = if up { (now + 0.01f32).min(1.0f32) } else { (now - 0.01f32).max(0.0f32) }
+        if next == now { break }
+        now = next
+        out.push(now)
+    }
+    return out
+}
+
+// The weather events the player `at` was sent since this was last asked.
+fn skies(s: mut Server, at: usize) -> List<(u8, f32)> {
+    var out = List<(u8, f32)>()
+    for (name, body) in s.sent(at) {
+        if name != "game_event" { continue }
+        var r = Reader.new(body.copy())
+        let e = ClientboundGameEvent.read(mut r)!
+        if e.event == 1 or e.event == 2 or e.event == 7 or e.event == 8 { out.push((e.event, e.param)) }
+    }
+    return out
+}
+
+// `/line`, and `ticks` later Ann's client has the events `events` of value 0, then each of `rain`.
+fn plays(s: mut Server, ann: usize, line: str, ticks: i32, events: List<u8>, rain: List<f32>) {
+    _ = skies(mut s, ann)
+    s.rig.console(line)
+    s.rig.tick_n(ticks)
+    let got = skies(mut s, ann)
+    var wanted = events.map(|e| (e, 0.0f32))
+    for level in rain { wanted.push((7u8, level)) }
+    var short = String()
+    for (i, e) in got.enumerate() { if i < 4 or i + 2 > got.len() { short = "{short} {e.0}={e.1}" } }
+    s.want(got == wanted, "/{line}: {got.len()} events, not {wanted.len()}: {short}")
+}
+
+// `/line` changes the world's weather, and all Ann's client has of it is how much it thunders: `wanted`.
+fn thunders(s: mut Server, ann: usize, line: str, wanted: List<f32>) {
+    _ = skies(mut s, ann)
+    s.rig.console(line)
+    s.rig.tick_n(120)
+    let theirs = skies(mut s, ann)
+    s.want(theirs == wanted.map(|v| (8u8, v)), "/{line}: {theirs.len()} events, not {wanted.len()}, of which {theirs.filter(|e| e.0 == 8).len()} of thunder")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    let jar = join(dir.copy(), "Skies.jar")
+    write(jar.copy(), plugin_jar("Skies", SKIES))!
+    let report = convert(calx, [jar], join(folder, "Skies.calcite"))
+    assert(not report.contains("aren't there"), report)
+    var s = Server.start(dir.copy())
+    for l in ["gamerule minecraft:advance_weather false", "gamerule minecraft:spawn_mobs false", "weather clear"] { s.rig.console(l) }
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    let bob = s.join("Bob")
+    s.rig.accept_pending(bob)
+    s.rig.tick_n(5)
+
+    // A whole fade is 101 levels, as a hundredth isn't quite one in 32 bits.
+    let up = levels(0.0, true, 200)
+    s.want(up.len() == 101 and up[100] == 1.0f32, "the levels of a whole fade: {up.len()}")
+    plays(mut s, ann, "rain", 40, [2u8], levels(0.0, true, 40))
+    plays(mut s, ann, "dry", 120, [1u8], levels(up[39], false, 120))
+    plays(mut s, ann, "rain", 120, [2u8], up)
+    plays(mut s, ann, "rain", 5, [2u8], [])
+    plays(mut s, ann, "dry", 40, [1u8], levels(1.0, false, 40))
+    let down = levels(1.0, false, 40)
+    plays(mut s, ann, "rain", 120, [2u8], levels(down[39], true, 120))
+    plays(mut s, ann, "twice", 120, [1u8, 1u8], levels(1.0, false, 200))
+
+    // The world's rain is nothing to them, and all of it to Bob.
+    _ = skies(mut s, bob)
+    plays(mut s, ann, "weather rain", 120, [], [])
+    let his = skies(mut s, bob)
+    s.want(his.len() > 100 and his.contains((7u8, 1.0f32)), "Bob's rain: {his.len()} events")
+
+    // Given back they see the world's at once, and the next one of their own goes on from where theirs was.
+    _ = skies(mut s, ann)
+    s.rig.console("back")
+    s.rig.tick_n(20)
+    let back = skies(mut s, ann)
+    s.want(back.contains((7u8, 1.0f32)) and back.len() <= 3, "the world's rain again: {back.len()} events")
+    plays(mut s, ann, "rain", 120, [2u8], up)
+    let others = skies(mut s, bob)
+    s.want(others.is_empty(), "Bob was told of Ann's weather")
+
+    // In rain of their own they get the world's thunder, coming and going, and nothing else of the world's.
+    thunders(mut s, ann, "weather thunder", up)
+    thunders(mut s, ann, "weather clear", levels(1.0, false, 200))
+    // Under a clear sky of their own there's none, however much it thunders.
+    s.rig.console("dry")
+    s.rig.tick_n(120)
+    thunders(mut s, ann, "weather thunder", up.map(|_| 0.0f32))
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

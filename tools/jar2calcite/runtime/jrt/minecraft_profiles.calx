@@ -1,0 +1,356 @@
+module jrt.minecraft_profiles
+
+import jrt.authlib.{profile_of, properties_in}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLIENT_TEXTURE, DYNAMIC_PROFILE, GAME_PROFILE, MINECRAFT_IDENTIFIER, OPTIONAL, PLAYER_MODEL_TYPE, MINECRAFT_RESOLVABLE_PROFILE, SKIN_PATCH, STATIC_PROFILE, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.data.{Data}
+import jrt.ids.{new_uuid}
+import jrt.minecraft_ids.{id_in}
+import jrt.minecraft_packets.{Body, Reader}
+import jrt.optionals.{empty, of}
+import jrt.players.{offline_uuid}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Whose skin a head, a mannequin or a value of an entity's shows: `ResolvableProfile`. It has a whole profile,
+// or only a name or an ID that the server looks the rest up by, and textures that are shown instead of it.
+//
+// One is held as a packet has it, so that a plugin that takes an entity's values from one player to another
+// needs nothing of Mojang's account library or of Guava. The GameProfile is made once it's asked for.
+
+/// The place of its GameProfile, or null before it's asked for.
+const GAME: usize = 0
+
+/// What the textures shown instead of the profile's are called in saved data, in their order.
+const TEXTURES: [str; 3] = ["texture", "cape", "elytra"]
+
+/// What one is made of.
+pub struct Parts {
+    pub id: (i64, i64)? = none
+    pub name: String? = none
+    /// Each property's name, value and signature.
+    pub properties: List<(String, String, String?)> = []
+    pub textures: List<String?> = [none, none, none]
+    /// Whether the arms are thin, if it says so.
+    pub is_slim: bool? = none
+}
+
+impl Parts {
+    fn write(self) -> Body {
+        var body = Body {}
+        let is_whole = self.id != none and self.name != none
+        body.boolean(is_whole)
+        if is_whole {
+            write_id(mut body, self.id!)
+            body.text(self.name!.copy())
+        } else {
+            body.boolean(self.name != none)
+            if let name = self.name {
+                body.text(name.copy())
+            }
+            body.boolean(self.id != none)
+            if let id = self.id {
+                write_id(mut body, id)
+            }
+        }
+        body.varint(i32.wrap(self.properties.len()))
+        for (name, value, signature) in self.properties {
+            body.text(name.copy())
+            body.text(value.copy())
+            body.boolean(signature != none)
+            if let signed = signature {
+                body.text(signed.copy())
+            }
+        }
+        for texture in self.textures {
+            body.boolean(texture != none)
+            if let id = texture {
+                body.text(id.copy())
+            }
+        }
+        body.boolean(self.is_slim != none)
+        if let slim = self.is_slim {
+            body.boolean(slim)
+        }
+        return body
+    }
+}
+
+fn write_id(body: mut Body, id: (i64, i64)) {
+    let (most, least) = id
+    body.long(u64.wrap(most))
+    body.long(u64.wrap(least))
+}
+
+fn read_id(r: mut Reader) -> (i64, i64) {
+    let most = i64.wrap(r.long())
+    return (most, i64.wrap(r.long()))
+}
+
+/// Goes on past one in a packet.
+pub fn pass_profile(r: mut Reader) {
+    _ = next_parts(mut r)
+}
+
+fn read_parts(bytes: List<u8>) -> Parts {
+    var r = Reader { bytes: bytes.copy() }
+    return next_parts(mut r)
+}
+
+fn next_parts(r: mut Reader) -> Parts {
+    var out = Parts {}
+    if r.byte() != 0 {
+        out.id = some(read_id(mut r))
+        out.name = some(r.text())
+    } else {
+        if r.byte() != 0 {
+            out.name = some(r.text())
+        }
+        if r.byte() != 0 {
+            out.id = some(read_id(mut r))
+        }
+    }
+    let count = r.varint()
+    for _ in 0..count {
+        if r.is_over {
+            break
+        }
+        let name = r.text()
+        let value = r.text()
+        out.properties.push((name, value, if r.byte() != 0 { some(r.text()) } else { none }))
+    }
+    for n in 0usize..3 {
+        if r.byte() != 0 {
+            out.textures[n] = some(r.text())
+        }
+    }
+    if r.byte() != 0 {
+        out.is_slim = some(r.byte() != 0)
+    }
+    return out
+}
+
+/// What a packet has of one.
+pub fn profile_bytes(vm: Vm, this: Ref) -> List<u8> ! Thrown {
+    try vm.not_null(this)
+    _ = try vm.cast(this, MINECRAFT_RESOLVABLE_PROFILE)
+    let Bytes(b) = vm.objects[this.page()].value[this.slot()].data else return []
+    return b.map(|x| u8.wrap(x))
+}
+
+/// The one a packet has as `bytes`.
+pub fn profile_from(vm: mut Vm, bytes: List<u8>) -> Ref {
+    let made = vm.new_object(class_for(read_parts(bytes)))
+    vm.set_data(made, Data.Bytes(bytes.map(|b| i8.wrap(b))))
+    return made
+}
+
+// One of nothing but a name or an ID is looked up each time it's shown, which is another class.
+fn class_for(p: Parts) -> i32 {
+    return if p.properties.is_empty() and (p.id == none) != (p.name == none) { DYNAMIC_PROFILE } else { STATIC_PROFILE }
+}
+
+fn put(vm: mut Vm, this: Ref, parts: Parts) {
+    vm.set_data(this, Data.Bytes(parts.write().whole()))
+}
+
+/// The same as an item's component or an entity's saved data has it.
+pub fn profile_as_tag(vm: Vm, this: Ref) -> Tag ! Thrown {
+    let p = read_parts(try profile_bytes(vm, this))
+    var m = LinkedMap<String, Tag>()
+    if let (most, least) = p.id {
+        m.insert("id", Tag.IntArray([i32.wrap(most >> 32), i32.wrap(most), i32.wrap(least >> 32), i32.wrap(least)]))
+    }
+    if let name = p.name {
+        m.insert("name", Tag.String(name.copy()))
+    }
+    var all: List<Tag> = []
+    for (name, value, signature) in p.properties {
+        var one = LinkedMap<String, Tag>()
+        one.insert("name", Tag.String(name.copy()))
+        one.insert("value", Tag.String(value.copy()))
+        if let signed = signature {
+            one.insert("signature", Tag.String(signed.copy()))
+        }
+        all.push(Tag.Compound(one))
+    }
+    if not all.is_empty() {
+        m.insert("properties", Tag.List(all))
+    }
+    for (n, key) in TEXTURES.enumerate() {
+        if let id = p.textures[n] {
+            m.insert(String(key), Tag.String(id.copy()))
+        }
+    }
+    if let slim = p.is_slim {
+        m.insert("model", Tag.String(if slim { "slim" } else { "wide" }))
+    }
+    return Tag.Compound(m)
+}
+
+/// The one that a component or saved data has, where a text alone is a player's name.
+pub fn profile_from_tag(vm: mut Vm, tag: Tag) -> Ref {
+    var p = Parts {}
+    match tag {
+        String(name) => { p.name = some(name.copy()) },
+        Compound(m) => {
+            if let IntArray(id) = tag_at(m, "id") {
+                if id.len() == 4 {
+                    p.id = some((i64(id[0]) << 32 | i64(u32.wrap(id[1])), i64(id[2]) << 32 | i64(u32.wrap(id[3]))))
+                }
+            }
+            p.name = text_at(m, "name")
+            if let List(all) = tag_at(m, "properties") {
+                for one in all {
+                    if let Compound(of_one) = one {
+                        p.properties.push((text_at(of_one, "name") ?? String(), text_at(of_one, "value") ?? String(), text_at(of_one, "signature")))
+                    }
+                }
+            }
+            for (n, key) in TEXTURES.enumerate() {
+                p.textures[n] = text_at(m, key)
+            }
+            if let model = text_at(m, "model") {
+                p.is_slim = some(model == "slim")
+            }
+        },
+        _ => {},
+    }
+    return made_of(mut vm, p)
+}
+
+fn made_of(vm: mut Vm, p: Parts) -> Ref {
+    let made = vm.new_object(class_for(p))
+    put(mut vm, made, p)
+    return made
+}
+
+fn tag_at(m: LinkedMap<String, Tag>, key: str) -> Tag {
+    return if let t = m.find(key) { t.copy() } else { Tag.End }
+}
+
+fn text_at(m: LinkedMap<String, Tag>, key: str) -> String? {
+    return if let String(s) = tag_at(m, key) { some(s.copy()) } else { none }
+}
+
+// Making one of a GameProfile.
+
+fn parts_of(vm: mut Vm, profile: Ref) -> Parts ! Thrown {
+    let given = try vm.cast(profile, GAME_PROFILE)
+    let id = try vm.get_r(given, 0)
+    let properties = try properties_in(mut vm, given)
+    return Parts { id: some((vm.peek_l(id, 0), vm.peek_l(id, 1))), name: some(try vm.text(vm.peek_r(given, 1))), properties: properties }
+}
+
+//@ net/minecraft/world/item/component/ResolvableProfile.createResolved(Lcom/mojang/authlib/GameProfile;)Lnet/minecraft/world/item/component/ResolvableProfile;
+pub fn resolved(vm: mut Vm, profile: Ref) -> Ref ! Thrown {
+    try vm.not_null(profile)
+    let parts = try parts_of(mut vm, profile)
+    let made = vm.new_object(STATIC_PROFILE)
+    put(mut vm, made, parts)
+    vm.put_r(made, GAME, profile)
+    return made
+}
+
+//@ net/minecraft/world/item/component/ResolvableProfile.createUnresolved(Ljava/lang/String;)Lnet/minecraft/world/item/component/ResolvableProfile;
+pub fn by_name(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let its = try vm.text(name)
+    return made_of(mut vm, Parts { name: some(its) })
+}
+
+//@ net/minecraft/world/item/component/ResolvableProfile.createUnresolved(Ljava/util/UUID;)Lnet/minecraft/world/item/component/ResolvableProfile;
+pub fn by_id(vm: mut Vm, id: Ref) -> Ref ! Thrown {
+    let its = (try vm.get_l(id, 0), try vm.get_l(id, 1))
+    return made_of(mut vm, Parts { id: some(its) })
+}
+
+//@ net/minecraft/world/item/component/ResolvableProfile.name()Ljava/util/Optional;
+pub fn name_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let its = read_parts(try profile_bytes(vm, this)).name else return empty(mut vm)
+    let text = vm.new_text(its)
+    return try of(mut vm, text)
+}
+
+//@ net/minecraft/world/item/component/ResolvableProfile$Static.<init>(Lcom/mojang/datafixers/util/Either;Lnet/minecraft/world/entity/player/PlayerSkin$Patch;)V
+pub fn new_static(vm: mut Vm, this: Ref, either: Ref, patch: Ref) ! Thrown {
+    try vm.not_null(either)
+    try vm.not_null(patch)
+    let left = try (vm.hooks.either_left)(mut vm, either)
+    let profile = try vm.get_r(left, 0)
+    if profile == NULL {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite can only make a ResolvableProfile of a whole GameProfile, not of a part of one")
+    }
+    var parts = try parts_of(mut vm, profile)
+    for n in 0usize..3 {
+        let texture = try vm.get_r(vm.peek_r(patch, n), 0)
+        if texture != NULL {
+            parts.textures[n] = some(try id_in(vm, try vm.get_r(try vm.cast(texture, CLIENT_TEXTURE), 0)))
+        }
+    }
+    let model = try vm.get_r(vm.peek_r(patch, 3), 0)
+    if model != NULL {
+        parts.is_slim = some(vm.peek_i(try vm.cast(model, PLAYER_MODEL_TYPE), 0) == 0)
+    }
+    put(mut vm, this, parts)
+    vm.put_r(this, GAME, profile)
+}
+
+/// The profile as far as it's known, with an empty name for one it doesn't know, and for an ID the one that
+/// a server without Mojang gives the name, or zeros.
+//@ net/minecraft/world/item/component/ResolvableProfile.partialProfile()Lcom/mojang/authlib/GameProfile;
+pub fn partial_profile(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, GAME)
+    if had != NULL {
+        return had
+    }
+    let p = read_parts(try profile_bytes(vm, this))
+    var (most, least) = p.id ?? (0i64, 0i64)
+    if p.id == none and p.name != none {
+        let offline = offline_uuid(p.name!)
+        most = offline.most
+        least = offline.least
+    }
+    let id = new_uuid(mut vm, most, least)
+    let name = vm.new_text(p.name ?? String())
+    let made = try profile_of(mut vm, id, name, p.properties)
+    vm.put_r(this, GAME, made)
+    return made
+}
+
+//@ net/minecraft/world/item/component/ResolvableProfile.equals(Ljava/lang/Object;)Z
+pub fn profile_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let mine = try profile_bytes(vm, this)
+    if other == NULL or vm.class_at(other) != vm.class_at(this) {
+        return false
+    }
+    return mine == try profile_bytes(vm, other)
+}
+
+//@ net/minecraft/world/item/component/ResolvableProfile.hashCode()I
+pub fn profile_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    var all = 0
+    for b in try profile_bytes(vm, this) {
+        all = all.wrapping_mul(31).wrapping_add(i32(b))
+    }
+    return all
+}
+
+// The textures shown instead of the profile's own.
+
+//@ net/minecraft/world/entity/player/PlayerSkin$Patch.create(Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;)Lnet/minecraft/world/entity/player/PlayerSkin$Patch;
+pub fn new_patch(vm: mut Vm, body: Ref, cape: Ref, elytra: Ref, model: Ref) -> Ref ! Thrown {
+    let made = vm.new_object(SKIN_PATCH)
+    for (n, part) in [body, cape, elytra, model].enumerate() {
+        try vm.not_null(part)
+        let held = try vm.cast(part, OPTIONAL)
+        vm.put_r(made, n, held)
+    }
+    return made
+}
+
+//@ net/minecraft/core/ClientAsset$ResourceTexture.<init>(Lnet/minecraft/resources/Identifier;)V
+pub fn new_texture(vm: mut Vm, this: Ref, id: Ref) ! Thrown {
+    try vm.not_null(id)
+    let given = try vm.cast(id, MINECRAFT_IDENTIFIER)
+    vm.put_r(this, 0, given)
+}

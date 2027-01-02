@@ -1,0 +1,278 @@
+/// What the server's log says, as plugins with `server_log` hear it (`log_lines`, CAL-2839): the server's own lines, those
+/// of plugins and the commands players run, once a turn of the server's loop is over. Two that log each line they hear
+/// don't go on forever, the log keeps nothing for plugins while none hears it, one without the right can't, and a
+/// replay on 1 and 4 workers has them hear the same. Native and in WebAssembly.
+module test.plugin_log_lines
+
+import plugin.loader.{Notice}
+import server.dashboard.{ToConsole}
+import server.log.{Entry, Log, Style}
+import server.plugin_log.{plugin_notices}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, packet, stopped}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.state.{State}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, recorded_with_data, replayed_with_data, run_child, run_child_on}
+
+const NAME: str = "plugin_log_lines"
+
+/// Logs what it hears. At the command it stops or begins to hear.
+const HEARS: str = #"
+import calcite.{AbiError, EVENT_LEVEL_NORMAL, EVENT_LOG_LINES, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, ServerCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text}
+import std.nbt.{Tag}
+
+@plugin(id: "@ID@", api: "1.193")
+pub struct Hears {
+    ears: Ears
+    heard: Heard
+}
+
+@command("@ID@")
+pub fn ears(ctx: ServerCtx, _src: Source, how: String) -> Text ! Text {
+    if how == "warn" {
+        return match ctx.log(LOG_LEVEL_WARN, "@ID@ is asked") {
+            ok => Text.plain("warned"),
+            err(e) => Text.plain("refused: {e.name()}"),
+        }
+    }
+    return match ctx.event_levels(EVENT_LOG_LINES, if how == "on" { EVENT_LEVEL_NORMAL } else { 0 }) {
+        ok => Text.plain("hears: {how}"),
+        err(e) => Text.plain("refused: {e.name()}"),
+    }
+}
+
+fn text(line: LinkedMap<String, Tag>, name: str) -> String {
+    return if let String(s) = line.find(name) { s.copy() } else { String("-") }
+}
+
+@on("log_lines")
+pub fn heard(ctx: GlobalCtx, e: Event) ! AbiError {
+    let List(lines) = e.fields.find("lines") else return
+    var many = 0
+    for l in lines {
+        let Compound(line) = l else continue
+        let level = if let Int(n) = line.find("level") { n } else { -1 }
+        // One call may only log so much, so these are counted and that one's measured.
+        let words = text(line, "text")
+        if words.starts_with("line ") {
+            many += 1
+            continue
+        }
+        if words.starts_with("long ") {
+            try ctx.log(LOG_LEVEL_INFO, "hears long: {words.len()} {words.ends_with("å...")}")
+            continue
+        }
+        let timed = if let Long(at) = line.find("time") { at > 1600000000000 } else { false }
+        try ctx.log(LOG_LEVEL_INFO, "hears {level} on {text(line, "thread")}, timed {timed}, {text(line, "plugin")}/{text(line, "name")}: {words}")
+    }
+    if many > 0 { try ctx.log(LOG_LEVEL_INFO, "hears many: {many}") }
+}
+"#
+
+/// One without the right.
+const NOSY: str = #"
+import calcite.abi
+import calcite.{EVENT_LOG_LINES, LOG_LEVEL_INFO, PRIORITY_NORMAL, STATUS_MISSING_CAPABILITY}
+
+@export_c("calcite_v1_on_load")
+fn on_load(ctx: u64) -> i32 {
+    var handle: u64 = 0
+    let status = abi.event_subscribe(ctx, EVENT_LOG_LINES, PRIORITY_NORMAL, mut handle)
+    _ = abi.log(ctx, LOG_LEVEL_INFO, if status == STATUS_MISSING_CAPABILITY { "nosy hears nothing" } else { "nosy got {status}" })
+    return 0
+}
+
+@export_c("calcite_v1_on_call")
+fn on_call(_ctx: u64, _kind: u32, _target: u64, _input_len: u32) -> i32 { return 0 }
+
+@export_c("calcite_v1_on_unload")
+fn on_unload(_ctx: u64) -> i32 { return 0 }
+"#
+
+const IDS: [str; 3] = ["hears", "other", "nosy"]
+
+fn trusted() -> List<String> { return ["hears", "other", "nosy"] }
+
+/// A server whose log goes where the server's own loop has it.
+struct Logged {
+    rig: Rig
+    out: Log
+    shown: Receiver<ToConsole>
+    whole: List<String> = []
+}
+
+impl Logged {
+    /// A tick, and what the loop does after it.
+    fn turn(mut self) {
+        self.rig.tick()
+        self.end_turn()
+    }
+
+    fn end_turn(mut self) {
+        plugin_notices(mut self.rig.server, mut self.out)
+        _ = self.rig.server.log_to(mut self.out)
+        self.rig.server.tell_plugins_log(mut self.out)
+    }
+
+    /// What the log says after `turns` more turns, without the time.
+    fn said(mut self, turns: i32 = 4) -> List<String> {
+        for _ in 0..turns { self.turn() }
+        var lines = List<String>()
+        while let c = self.shown.next() {
+            if let ToConsole.Line(l) = c { lines.push(l[11..].copy()) }
+        }
+        self.whole.extend(lines)
+        return lines
+    }
+
+    fn typed(mut self, line: String) {
+        self.rig.server.rcon(line)
+        _ = self.rig.server.rcon_reply()
+    }
+}
+
+fn hears_of(lines: List<String>) -> List<String> {
+    return lines.filter(|l| l.contains("] hears ")).map(|l| l.split_once(": ")!.1)
+}
+
+fn scene(rig: own Rig) -> Logged {
+    let shown = Receiver<ToConsole>()
+    var out = Log.console()
+    out.set_style(Style.Vanilla)
+    out.console_to(shown.sender())
+    var s = Logged { rig: rig, out: out, shown: shown }
+
+    // Nobody hears yet: the log says it, and keeps none of it for later.
+    s.typed("hears off")
+    s.typed("other off")
+    _ = s.said()
+    s.typed("say before")
+    assert(hears_of(s.said()).is_empty(), "nobody hears")
+    assert(s.out.take_told().is_empty(), "nothing's kept while nobody hears")
+
+    // One line of the server's, which each of the two logs once, and nothing after that.
+    s.typed("hears on")
+    s.typed("other on")
+    _ = s.said()
+    let at = s.rig.join("Ann")
+    var lines = s.said(8)
+    var got = hears_of(lines)
+    for id in ["hears", "other"] {
+        let joined = got.filter(|l| l.starts_with("[{id}]") and l.ends_with(": Ann joined the game"))
+        assert(joined == ["[{id}] hears 2 on Server thread, timed true, -/-: System chat: Ann joined the game"], "{id}: {lines.join("\n")}")
+    }
+    assert(got.all(|l| l.split("hears ").len() == 2), "a line that came of one is told of: {lines.join("\n")}")
+
+    // Chat, and a command, which the log itself has nothing of.
+    _ = s.said()
+    s.rig.send(at, packet(ServerboundChatCommand { command: "me waves" }, State.Play))
+    lines = s.said()
+    got = hears_of(lines).filter(|l| l.starts_with("[hears]"))
+    let command = got.position(|l| l.ends_with(": Ann issued server command: /me waves"))
+    let emote = got.position(|l| l.ends_with(" * Ann waves"))
+    assert(command != none and emote != none and command! < emote!, "the command, then what it says: {lines.join("\n")}")
+    assert(not lines.any(|l| l.contains("Ann issued") and not l.contains("] hears ")), "the log has no line for a command: {lines.join("\n")}")
+
+    // A plugin's line comes to all, itself too, with whose it is.
+    s.typed("other warn")
+    lines = s.said()
+    got = hears_of(lines)
+    for id in ["hears", "other"] {
+        assert(got.contains("[{id}] hears 3 on Plugin Host, timed true, other/other: other is asked"), "{id}: {lines.join("\n")}")
+    }
+
+    // One that's done hearing.
+    s.typed("other off")
+    _ = s.said()
+    s.typed("say after")
+    got = hears_of(s.said())
+    assert(got.any(|l| l.starts_with("[hears]") and l.ends_with("[Rcon] after")) and not got.any(|l| l.starts_with("[other]")), "{got}")
+
+    // A line that's too long is cut, and many come in several calls.
+    s.out.entry(String("Server thread"), Entry.warn("long {"å".repeat(20000)}"))
+    for i in 0..600 { s.out.entry(String("Server thread"), Entry.info("line {i} {"x".repeat(600)}")) }
+    s.end_turn()
+    got = hears_of(s.said())
+    assert(got.filter(|l| l.contains("hears long")) == ["[hears] hears long: 32002 true"], "the long one: {got}")
+    var (calls, many) = (0, 0)
+    for l in got {
+        if let (_, count) = l.split_once("hears many: ") {
+            calls += 1
+            many += i32.parse(count) ?? 0
+        }
+    }
+    assert(many == 600 and calls > 1, "{many} of 600 in {calls} calls")
+    return s
+}
+
+fn is_wasm(dir: String) -> bool { return exists("{dir}/plugins/hears.wasm") }
+
+fn record(dir: String) {
+    let (made, loaded) = recorded_with_data(dir.copy(), trusted(), join(dir.copy(), "world"), is_wasm(dir))
+    assert(loaded.any(|l| l.contains("nosy hears nothing")), "{loaded}")
+    var s = scene(made)
+    write_text(join(dir.copy(), "rows"), hears_of(s.whole).join("\n"))!
+    stopped(mut s.rig)
+    _ = s.rig.server.take_logs()
+    write(join(dir, "inputs"), s.rig.server.take_log())!
+    if let d = mut s.rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), trusted(), join(dir.copy(), "world-{workers}"), is_wasm(dir))
+    let report = server.replay_all()
+    assert(report.same(), report.to_string())
+    let d = mut server.driver.value else panic("no plugins")
+    var rows = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(id, _, text) => if text.starts_with("hears ") { rows.push("[{id}] {text}") },
+            Notice.Faulted(f) => panic("a plugin fault in {f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    let want = read_text(join(dir, "rows"))!!.split("\n").map(|l| l.copy())
+    assert(rows == want, "on {workers} workers {rows.len()} lines are heard, not {want.len()}")
+    d.host.shutdown()
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_LOG_LINES_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LOG_LINES_REPLAY") {
+        replay(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_LOG_LINES_FIXTURES")
+    let publish = "CALCITE_BUILD_LOG_LINES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["plugins/hears", "plugins/other", "plugins/nosy"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), dir.copy())!
+        } else {
+            for id in IDS {
+                let (code, rights) = if id == "nosy" { (String(NOSY), "\"events\"") } else { (String(HEARS).replace("@ID@", id), "\"events\", \"commands\", \"server_log\"") }
+                assert(build_plugin(dir.copy(), id, code, rights, runtime == "wasm", "1.193", own_unsafe: id == "nosy"), "building the plugins needs calx")
+            }
+        }
+        if let root = variable(publish) {
+            copy_dir_all("{dir}/plugins", "{root}/{runtime}/plugins")!
+            remove_dir_all(dir)!
+            continue
+        }
+        run_child(NAME, "CALCITE_LOG_LINES_RECORD", dir.copy(), true)
+        for workers in [1usize, 4usize] { run_child_on(NAME, "CALCITE_LOG_LINES_REPLAY", dir.copy(), workers, true) }
+        remove_dir_all(dir)!
+        println("{runtime}: plugins hear the log, 1 and 4 worker replay")
+    }
+    println("ok")
+}

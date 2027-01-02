@@ -1,0 +1,689 @@
+module jrt.mob_goals
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{GOAL_KEY, GOAL_STORE, GOAL_TYPE, HELD_GOAL, MINECRAFT_GOAL, PAPER_GOAL, PAPER_MOB_GOALS, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.component.{each}
+import jrt.entities.{here}
+import jrt.entity_host.{act, look}
+import jrt.enums_bukkit.{nth_constant}
+import jrt.game.{elements, log_thrown}
+import jrt.object.{hash_of, same}
+import jrt.outside.{Uuid}
+import jrt.trees.{new_enum_set}
+import jrt.vanilla_goals.{bukkit_name, vanilla_key}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What mobs are after. Minecraft's own goals stay the server's, which lists them and takes them out. A
+// plugin's goal has a place among them, held by a number: the server says when it's that goal's turn, and
+// here is what runs it.
+
+/// The places of a goal of a plugin's: the mob and the goal, and its number, its priority, what of the
+/// mob it takes, and how far along it is.
+const MOB_AT: usize = 0
+const GOAL_AT: usize = 1
+const NUMBER: usize = 0
+const PRIORITY: usize = 1
+const CONTROLS: usize = 2
+const STATE: usize = 3
+
+/// Nothing to do, waiting for its turn, running, waiting to be let off, and taken out.
+const IDLE: i32 = 0
+const WANTS: i32 = 1
+const RUNS: i32 = 2
+const ENDS: i32 = 3
+const OUT: i32 = 4
+/// One of Minecraft's own that the plugin made, which the server runs.
+const MADE: i32 = 5
+/// Waits for its mob, which a plugin made, to come into a world.
+const WAITS: i32 = 6
+/// Not a goal: the mob's own go out as it comes into one. In its goal's place a predicate of Minecraft's
+/// goals, or null for all of them, and in its controls' whether they're those that choose a target.
+const CLEARS: i32 = 7
+
+/// One of a mob's goals as the server lists it: its name, where it's Minecraft's own, and its number,
+/// where a plugin added it.
+pub struct Listed {
+    pub name: String
+    pub id: i32
+    pub controls: i32
+    pub is_running: bool
+    pub priority: i32
+    /// Whether it's one of those that choose whom the mob is after.
+    pub targets: bool
+    /// Its place among the mob's own of its selector.
+    pub place: i32
+}
+
+//@ org/bukkit/Bukkit.getMobGoals()Lcom/destroystokyo/paper/entity/ai/MobGoals;
+pub fn mob_goals(vm: mut Vm) -> Ref {
+    return vm.single(PAPER_MOB_GOALS)
+}
+
+//@ org/bukkit/Server.getMobGoals()Lcom/destroystokyo/paper/entity/ai/MobGoals;
+pub fn mob_goals_on(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(PAPER_MOB_GOALS)
+}
+
+// The goals of plugins.
+
+fn held(vm: mut Vm) -> List<Ref> {
+    let store = vm.single(GOAL_STORE)
+    let all = vm.peek_r(store, 0)
+    if all == NULL {
+        return []
+    }
+    return if let ok(xs) = elements(mut vm, all) { xs } else { [] }
+}
+
+fn keep(vm: mut Vm, all: own List<Ref>) {
+    let store = vm.single(GOAL_STORE)
+    let list = vm.new_list(all)
+    vm.put_r(store, 0, list)
+}
+
+// Tells the server how it is with a goal.
+fn say(vm: mut Vm, o: Ref, wants: bool, gone: bool) ! Thrown {
+    let mob = vm.peek_r(o, MOB_AT)
+    let goal = vm.peek_r(o, GOAL_AT)
+    let who = (try here(mut vm, mob)) else return
+    if vm.host.unborn.any(|u| u.id == who) { return }
+    var with: List<(str, Tag)> = [
+        ("id", Tag.Int(vm.peek_i(o, NUMBER))),
+        ("priority", Tag.Int(vm.peek_i(o, PRIORITY))),
+        ("controls", Tag.Int(vm.peek_i(o, CONTROLS))),
+        ("wants", Tag.Byte(if wants { 1 } else { 0 })),
+        ("gone", Tag.Byte(if gone { 1 } else { 0 })),
+    ]
+    if wants and vm.is_a(goal, MINECRAFT_GOAL) and (try (vm.hooks.goal_gives_way)(mut vm, goal)) == 0 {
+        with.push(("firm", Tag.Byte(1)))
+    }
+    _ = act(mut vm.host, who, "goal", with)
+}
+
+// Has the server run one of Minecraft's own goals that the plugin made.
+fn say_made(vm: mut Vm, o: Ref, name: String, words: List<(str, Tag)>) -> bool ! Thrown {
+    let mob = vm.peek_r(o, MOB_AT)
+    let who = (try here(mut vm, mob)) else return true
+    var with: List<(str, Tag)> = [("id", Tag.Int(vm.peek_i(o, NUMBER))), ("priority", Tag.Int(vm.peek_i(o, PRIORITY))), ("name", Tag.String(name.copy()))]
+    for (word, value) in words { with.push((word, value.copy())) }
+    return act(mut vm.host, who, "goal", with) != none
+}
+
+// The bits of what goals take, in the order of `GoalType`. The last is one that takes nothing known.
+fn bits_of(vm: mut Vm, types: Ref) -> i32 ! Thrown {
+    var out = 0
+    for t in try each(mut vm, types) {
+        let at = vm.peek_i(t, 0)
+        if at < 4 {
+            out |= 1 << at
+        }
+    }
+    return out
+}
+
+//@ com/destroystokyo/paper/entity/ai/MobGoals.addGoal(Lorg/bukkit/entity/Mob;ILcom/destroystokyo/paper/entity/ai/Goal;)V
+pub fn add_goal(vm: mut Vm, _this: Ref, mob: Ref, priority: i32, goal: Ref) ! Thrown {
+    try vm.not_null(mob)
+    try vm.not_null(goal)
+    let types = try (vm.hooks.goal_types)(mut vm, goal)
+    let takes = try bits_of(mut vm, types)
+    let theirs = if let words_of = vm.made_goal { try words_of(mut vm, goal) } else { none }
+    let o = vm.new_object(HELD_GOAL)
+    vm.put_r(o, MOB_AT, mob)
+    vm.put_r(o, GOAL_AT, goal)
+    // Other plugins' goals have numbers of their own.
+    let number = i32.wrap(vm.host.random_bits() >> 33)
+    vm.put_i(o, NUMBER, number)
+    vm.put_i(o, PRIORITY, priority)
+    vm.put_i(o, CONTROLS, takes)
+    hold(mut vm, o)
+    if is_unborn(mut vm, mob) {
+        vm.put_i(o, STATE, WAITS)
+        return
+    }
+    if let (name, words) = theirs {
+        vm.put_i(o, STATE, MADE)
+        if not (try say_made(mut vm, o, name, words)) {
+            vm.put_i(o, STATE, OUT)
+            drop_out(mut vm)
+            fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "the server can't give this mob a {name} like that")
+        }
+        return
+    }
+    try say(mut vm, o, false, false)
+}
+
+// Has it among those that are held.
+fn hold(vm: mut Vm, o: Ref) {
+    var all = held(mut vm)
+    let store = vm.single(GOAL_STORE)
+    if vm.peek_r(store, 0) == NULL {
+        vm.tickers.push(run_all)
+        vm.births.push(settle)
+    }
+    all.push(o)
+    keep(mut vm, all)
+}
+
+/// Whether a plugin made it and hasn't put it into a world yet.
+fn is_unborn(vm: mut Vm, mob: Ref) -> bool {
+    let ok(found) = here(mut vm, mob) else return false
+    let who = found else return false
+    return vm.host.unborn.any(|u| u.id == who)
+}
+
+/// Takes the mob's own goals out as it comes into a world: those that `test` says, or all for null. `which`
+/// is 0 for what it does and 1 for whom it's after, which only `test` goes by.
+pub fn clear_later(vm: mut Vm, mob: Ref, test: Ref, which: i32) {
+    let o = vm.new_object(HELD_GOAL)
+    vm.put_r(o, MOB_AT, mob)
+    vm.put_r(o, GOAL_AT, test)
+    vm.put_i(o, CONTROLS, which)
+    vm.put_i(o, STATE, CLEARS)
+    hold(mut vm, o)
+}
+
+/// Leaves them all in after all.
+pub fn keep_usual(vm: mut Vm, mob: Ref) {
+    for o in held(mut vm) {
+        if vm.peek_r(o, MOB_AT) == mob and vm.peek_i(o, STATE) == CLEARS and vm.peek_r(o, GOAL_AT) == NULL {
+            vm.put_i(o, STATE, OUT)
+        }
+    }
+    drop_out(mut vm)
+}
+
+/// Has those of a mob be its object `now`'s, which stands in for `had`.
+pub fn goals_now_of(vm: mut Vm, had: Ref, now: Ref) {
+    for o in held(mut vm) {
+        if vm.peek_r(o, MOB_AT) == had {
+            vm.put_r(o, MOB_AT, now)
+        }
+    }
+}
+
+// A mob came into a world: what waited for that, in the order it was done.
+fn settle(vm: mut Vm, mob: Ref) ! Thrown {
+    let mine = held(mut vm).filter(|o| vm.peek_r(o, MOB_AT) == mob)
+    if mine.is_empty() { return }
+    let who = (try here(mut vm, mob)) else {
+        for o in mine { vm.put_i(o, STATE, OUT) }
+        drop_out(mut vm)
+        return
+    }
+    for o in mine {
+        let goal = vm.peek_r(o, GOAL_AT)
+        if vm.peek_i(o, STATE) == CLEARS {
+            vm.put_i(o, STATE, OUT)
+            if goal == NULL {
+                _ = act(mut vm.host, who, "goals_out", [])
+            } else if let clear = vm.clears_goals {
+                let which = vm.peek_i(o, CONTROLS)
+                try clear(mut vm, mob, goal, which)
+            }
+        } else if vm.peek_i(o, STATE) == WAITS {
+            let theirs = if let words_of = vm.made_goal { try words_of(mut vm, goal) } else { none }
+            if let (name, words) = theirs {
+                vm.put_i(o, STATE, MADE)
+                if not (try say_made(mut vm, o, name, words)) {
+                    vm.put_i(o, STATE, OUT)
+                    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "the server can't give this mob a {name} like that")
+                }
+            } else {
+                vm.put_i(o, STATE, IDLE)
+                try say(mut vm, o, false, false)
+            }
+        }
+    }
+    drop_out(mut vm)
+}
+
+// Each tick, every goal does what it's its turn for.
+fn run_all(vm: mut Vm) {
+    let all = held(mut vm)
+    if all.is_empty() {
+        return
+    }
+    var asked: List<(Ref, List<Listed>, bool)> = []
+    var some_gone = false
+    for o in all {
+        let mob = vm.peek_r(o, MOB_AT)
+        if vm.peek_i(o, STATE) >= WAITS and not is_unborn(mut vm, mob) {
+            // It came into its world another way than by the plugin, as one it met while it spawned.
+            if let err(e) = settle(mut vm, mob) {
+                log_thrown(mut vm, "ERROR", String("Could not give a mob its goals"), e)
+            }
+            continue
+        }
+        if vm.peek_i(o, STATE) >= MADE {
+            // The server runs it, as long as its mob is there, or it waits for that.
+            let there = if let ok(w) = here(mut vm, mob) { w != none } else { false }
+            if not there {
+                vm.put_i(o, STATE, OUT)
+                some_gone = true
+            }
+            continue
+        }
+        var at = asked.position(|a| a.0 == mob)
+        if at == none {
+            let who: Uuid? = if let ok(w) = here(mut vm, mob) { w } else { none }
+            if who == none {
+                vm.put_i(o, STATE, OUT)
+                some_gone = true
+                continue
+            }
+            let (goals, chooses) = said_of(mut vm, mob)
+            asked.push((mob, goals, chooses))
+            at = some(asked.len() - 1)
+        }
+
+        let number = vm.peek_i(o, NUMBER)
+        let turn = asked[at!].1.any(|g| g.id == number and g.is_running)
+        // One of Paper's is asked every tick. Minecraft's own classes are asked every other, and tick then
+        // too, unless they want to every tick.
+        let goal = vm.peek_r(o, GOAL_AT)
+        let whole = asked[at!].2 or not vm.is_a(goal, MINECRAFT_GOAL)
+        if let err(e) = run(mut vm, o, turn, whole) {
+            log_thrown(mut vm, "ERROR", String("Could not run a mob's goal"), e)
+        }
+    }
+    if some_gone {
+        drop_out(mut vm)
+    }
+}
+
+// Forgets those that were taken out.
+fn drop_out(vm: mut Vm) {
+    let all = held(mut vm)
+    var left: List<Ref> = []
+    for o in all {
+        if vm.peek_i(o, STATE) != OUT {
+            left.push(o)
+        }
+    }
+    keep(mut vm, left)
+}
+
+// A tick of one, whose turn it is or isn't, `whole` where goals start and stop in it.
+fn run(vm: mut Vm, o: Ref, turn: bool, whole: bool) ! Thrown {
+    let goal = vm.peek_r(o, GOAL_AT)
+    var state = vm.peek_i(o, STATE)
+    if state == ENDS and not turn {
+        vm.put_i(o, STATE, IDLE)
+        state = IDLE
+    }
+    if state == RUNS and not turn {
+        // Another goal took what it needs.
+        vm.put_i(o, STATE, IDLE)
+        try (vm.hooks.stop_goal)(mut vm, goal)
+        state = if vm.peek_i(o, STATE) == OUT { OUT } else { IDLE }
+    }
+    if not whole and not (state == WANTS and turn) {
+        if state == RUNS and (try (vm.hooks.goal_every_tick)(mut vm, goal)) != 0 {
+            try (vm.hooks.tick_goal)(mut vm, goal)
+        }
+        return
+    }
+    if state == WANTS and turn {
+        vm.put_i(o, STATE, RUNS)
+        try (vm.hooks.start_goal)(mut vm, goal)
+        if vm.peek_i(o, STATE) == RUNS {
+            try (vm.hooks.tick_goal)(mut vm, goal)
+        }
+        return
+    }
+    if state == RUNS {
+        let stays = (try (vm.hooks.goal_stays)(mut vm, goal)) != 0
+        if vm.peek_i(o, STATE) != RUNS {
+            return
+        }
+        if stays {
+            try (vm.hooks.tick_goal)(mut vm, goal)
+            return
+        }
+        vm.put_i(o, STATE, ENDS)
+        try say(mut vm, o, false, false)
+        try (vm.hooks.stop_goal)(mut vm, goal)
+        return
+    }
+    if state == IDLE or state == WANTS {
+        let wants = (try (vm.hooks.goal_starts)(mut vm, goal)) != 0
+        if vm.peek_i(o, STATE) == OUT or wants == (state == WANTS) {
+            return
+        }
+        vm.put_i(o, STATE, if wants { WANTS } else { IDLE })
+        try say(mut vm, o, wants, false)
+    }
+}
+
+// Takes out goals of plugins.
+fn take_out(vm: mut Vm, which: List<Ref>) ! Thrown {
+    for o in which {
+        let was = vm.peek_i(o, STATE)
+        let goal = vm.peek_r(o, GOAL_AT)
+        vm.put_i(o, STATE, OUT)
+        try say(mut vm, o, false, true)
+        if was == RUNS {
+            try (vm.hooks.stop_goal)(mut vm, goal)
+        }
+    }
+    drop_out(mut vm)
+}
+
+/// The mob's goals, as the server has them.
+pub fn listed(vm: mut Vm, mob: Ref) -> List<Listed> {
+    return said_of(mut vm, mob).0
+}
+
+// Its goals, and whether they start and stop in its next turn.
+fn said_of(vm: mut Vm, mob: Ref) -> (List<Listed>, bool) {
+    let ok(found) = here(mut vm, mob) else return ([], false)
+    let who = found else return ([], false)
+    let said = look(vm.host, who, "get_goals", []) ?? Tag.End
+    let chooses = ((said.get("chooses") ?? Tag.End).as_int() ?? 1) != 0
+    let Tag.List(all) = said.get("goals") ?? Tag.End else return ([], chooses)
+    var out: List<Listed> = []
+    for g in all {
+        out.push(Listed {
+            name: if let Tag.String(n) = g.get("name") ?? Tag.End { n } else { String() },
+            id: i32.wrap((g.get("id") ?? Tag.End).as_int() ?? -1),
+            controls: i32.wrap((g.get("controls") ?? Tag.End).as_int() ?? 0),
+            is_running: ((g.get("running") ?? Tag.End).as_int() ?? 0) != 0,
+            priority: i32.wrap((g.get("priority") ?? Tag.End).as_int() ?? 0),
+            targets: ((g.get("targets") ?? Tag.End).as_int() ?? 0) != 0,
+            place: i32.wrap((g.get("place") ?? Tag.End).as_int() ?? 0),
+        })
+    }
+    return (out, chooses)
+}
+
+/// A goal this plugin gave a mob: the goal, its number, its priority, what it takes and whether it runs.
+pub struct Given {
+    pub goal: Ref
+    pub id: i32
+    pub priority: i32
+    pub controls: i32
+    pub is_running: bool
+}
+
+/// Those this plugin gave `mob`, of which `there` is what `listed` says.
+pub fn given_to(vm: mut Vm, mob: Ref, there: List<Listed>) -> List<Given> {
+    var out: List<Given> = []
+    for o in held(mut vm) {
+        if vm.peek_r(o, MOB_AT) != mob or vm.peek_i(o, STATE) == OUT or vm.peek_i(o, STATE) == CLEARS { continue }
+        let number = vm.peek_i(o, NUMBER)
+        out.push(Given {
+            goal: vm.peek_r(o, GOAL_AT),
+            id: number,
+            priority: vm.peek_i(o, PRIORITY),
+            controls: vm.peek_i(o, CONTROLS),
+            is_running: if vm.peek_i(o, STATE) == MADE { there.any(|g| g.id == number and g.is_running) } else { vm.peek_i(o, STATE) == RUNS },
+        })
+    }
+    return out
+}
+
+/// Takes one of the server's own out of a mob, by its name and priority.
+pub fn take_out_own(vm: mut Vm, mob: Ref, name: String, priority: i32) ! Thrown {
+    let who = (try here(mut vm, mob)) else return
+    _ = act(mut vm.host, who, "goals_out", [("name", Tag.String(name.copy())), ("priority", Tag.Int(priority))])
+}
+
+/// A mob's goal as plugins are given it: its object, its key, what it takes, and whether it runs.
+struct Seen {
+    goal: Ref
+    key: Ref
+    controls: i32
+    is_running: bool
+    /// The server's name for one of its own, and a plugin's as it's held here.
+    name: String
+    held: Ref
+}
+
+fn seen(vm: mut Vm, mob: Ref) -> List<Seen> ! Thrown {
+    try vm.not_null(mob)
+    let mine = held(mut vm)
+    var out: List<Seen> = []
+    let there = listed(mut vm, mob)
+    for g in there {
+        if not g.name.is_empty() and not mine.any(|o| vm.peek_i(o, NUMBER) == g.id) {
+            let name = bukkit_name(vm, g.name.copy(), mob)
+            let key = vanilla_key(mut vm, name)
+            let o = vm.new_object(PAPER_GOAL)
+            vm.put_r(o, 0, key)
+            let called = vm.new_text(g.name.copy())
+            vm.put_r(o, 1, called)
+            for (at, n) in [(0usize, g.controls), (1usize, g.priority), (2usize, g.place), (3usize, if g.targets { 1 } else { 0 })] {
+                vm.put_i(o, at, n)
+            }
+            out.push(Seen { goal: o, key: key, controls: g.controls, is_running: g.is_running, name: g.name.copy(), held: NULL })
+        }
+    }
+    for o in mine {
+        if vm.peek_r(o, MOB_AT) == mob and vm.peek_i(o, STATE) != OUT and vm.peek_i(o, STATE) != CLEARS {
+            let goal = vm.peek_r(o, GOAL_AT)
+            let key = try (vm.hooks.goal_key)(mut vm, goal)
+            let number = vm.peek_i(o, NUMBER)
+            let runs = if vm.peek_i(o, STATE) == MADE { there.any(|g| g.id == number and g.is_running) } else { vm.peek_i(o, STATE) == RUNS }
+            out.push(Seen { goal: goal, key: key, controls: vm.peek_i(o, CONTROLS), is_running: runs, name: String(), held: o })
+        }
+    }
+    return out
+}
+
+// Whether a goal is of a type, where one that takes nothing is of the last.
+fn is_of(vm: Vm, controls: i32, kind: Ref) -> bool {
+    let at = vm.peek_i(kind, 0)
+    return if at < 4 { controls & 1 << at != 0 } else { controls == 0 }
+}
+
+// Takes some of a mob's goals out.
+fn remove(vm: mut Vm, mob: Ref, which: List<Seen>) ! Thrown {
+    let who = (try here(mut vm, mob)) else return
+    var mine: List<Ref> = []
+    var names = Set<String>()
+    for g in which {
+        if g.held != NULL {
+            mine.push(g.held)
+        } else if not names.contains(g.name) {
+            names.insert(g.name.copy())
+            _ = act(mut vm.host, who, "goals_out", [("name", Tag.String(g.name.copy()))])
+        }
+    }
+    try take_out(mut vm, mine)
+}
+
+//@ com/destroystokyo/paper/entity/ai/MobGoals.removeGoal(Lorg/bukkit/entity/Mob;Lcom/destroystokyo/paper/entity/ai/Goal;)V
+pub fn remove_goal(vm: mut Vm, _this: Ref, mob: Ref, goal: Ref) ! Thrown {
+    try vm.not_null(goal)
+    if vm.class_at(goal) == PAPER_GOAL {
+        // One of Minecraft's own goes alone, though others can have its key.
+        try vm.not_null(mob)
+        let who = (try here(mut vm, mob)) else return
+        let name = try vm.text(vm.peek_r(goal, 1))
+        _ = act(mut vm.host, who, "goals_out", [
+            ("name", Tag.String(name)), ("priority", Tag.Int(vm.peek_i(goal, 1))), ("place", Tag.Int(vm.peek_i(goal, 2))), ("targets", Tag.Byte(i8.wrap(vm.peek_i(goal, 3)))),
+        ])
+        return
+    }
+    var which: List<Seen> = []
+    for g in try seen(mut vm, mob) {
+        if g.goal == goal {
+            which.push(g.copy())
+        }
+    }
+    try remove(mut vm, mob, which)
+}
+
+fn with_key(vm: mut Vm, mob: Ref, key: Ref) -> List<Seen> ! Thrown {
+    try vm.not_null(key)
+    var out: List<Seen> = []
+    for g in try seen(mut vm, mob) {
+        if g.key != NULL and (try key_equals(mut vm, key, g.key)) {
+            out.push(g.copy())
+        }
+    }
+    return out
+}
+
+//@ com/destroystokyo/paper/entity/ai/MobGoals.removeGoal(Lorg/bukkit/entity/Mob;Lcom/destroystokyo/paper/entity/ai/GoalKey;)V
+pub fn remove_key(vm: mut Vm, _this: Ref, mob: Ref, key: Ref) ! Thrown {
+    let which = try with_key(mut vm, mob, key)
+    try remove(mut vm, mob, which)
+}
+
+//@ com/destroystokyo/paper/entity/ai/MobGoals.removeAllGoals(Lorg/bukkit/entity/Mob;)V
+pub fn remove_all(vm: mut Vm, _this: Ref, mob: Ref) ! Thrown {
+    let which = try seen(mut vm, mob)
+    try remove(mut vm, mob, which)
+}
+
+//@ com/destroystokyo/paper/entity/ai/MobGoals.removeAllGoals(Lorg/bukkit/entity/Mob;Lcom/destroystokyo/paper/entity/ai/GoalType;)V
+pub fn remove_all_of(vm: mut Vm, _this: Ref, mob: Ref, kind: Ref) ! Thrown {
+    let which = try chosen(mut vm, mob, kind, true, false)
+    try remove(mut vm, mob, which)
+}
+
+// A mob's goals of a type, or those that aren't, all or the running ones. Null is every type.
+fn chosen(vm: mut Vm, mob: Ref, kind: Ref, wanted: bool, running: bool) -> List<Seen> ! Thrown {
+    var out: List<Seen> = []
+    for g in try seen(mut vm, mob) {
+        let fits = kind == NULL or is_of(vm, g.controls, kind) == wanted
+        if fits and (not running or g.is_running) {
+            out.push(g.copy())
+        }
+    }
+    return out
+}
+
+fn objects(vm: mut Vm, which: List<Seen>) -> Ref {
+    var out: List<Ref> = []
+    for g in which {
+        out.push(g.goal)
+    }
+    return vm.new_list(out)
+}
+
+//@ com/destroystokyo/paper/entity/ai/MobGoals.hasGoal(Lorg/bukkit/entity/Mob;Lcom/destroystokyo/paper/entity/ai/GoalKey;)Z
+pub fn has_goal(vm: mut Vm, _this: Ref, mob: Ref, key: Ref) -> bool ! Thrown {
+    return not (try with_key(mut vm, mob, key)).is_empty()
+}
+
+//@ com/destroystokyo/paper/entity/ai/MobGoals.getGoal(Lorg/bukkit/entity/Mob;Lcom/destroystokyo/paper/entity/ai/GoalKey;)Lcom/destroystokyo/paper/entity/ai/Goal;
+pub fn get_goal(vm: mut Vm, _this: Ref, mob: Ref, key: Ref) -> Ref ! Thrown {
+    let which = try with_key(mut vm, mob, key)
+    return if which.is_empty() { NULL } else { which[0].goal }
+}
+
+//@ com/destroystokyo/paper/entity/ai/MobGoals.getGoals(Lorg/bukkit/entity/Mob;Lcom/destroystokyo/paper/entity/ai/GoalKey;)Ljava/util/Collection;
+pub fn get_goals(vm: mut Vm, _this: Ref, mob: Ref, key: Ref) -> Ref ! Thrown {
+    let which = try with_key(mut vm, mob, key)
+    return objects(mut vm, which)
+}
+
+//@ com/destroystokyo/paper/entity/ai/MobGoals.getAllGoals(Lorg/bukkit/entity/Mob;)Ljava/util/Collection; = all
+//@ com/destroystokyo/paper/entity/ai/MobGoals.getRunningGoals(Lorg/bukkit/entity/Mob;)Ljava/util/Collection; = running
+pub fn all_goals(vm: mut Vm, which: str, _this: Ref, mob: Ref) -> Ref ! Thrown {
+    let all = try chosen(mut vm, mob, NULL, true, which == "running")
+    return objects(mut vm, all)
+}
+
+//@ com/destroystokyo/paper/entity/ai/MobGoals.getAllGoals(Lorg/bukkit/entity/Mob;Lcom/destroystokyo/paper/entity/ai/GoalType;)Ljava/util/Collection; = all with
+//@ com/destroystokyo/paper/entity/ai/MobGoals.getAllGoalsWithout(Lorg/bukkit/entity/Mob;Lcom/destroystokyo/paper/entity/ai/GoalType;)Ljava/util/Collection; = all without
+//@ com/destroystokyo/paper/entity/ai/MobGoals.getRunningGoals(Lorg/bukkit/entity/Mob;Lcom/destroystokyo/paper/entity/ai/GoalType;)Ljava/util/Collection; = running with
+//@ com/destroystokyo/paper/entity/ai/MobGoals.getRunningGoalsWithout(Lorg/bukkit/entity/Mob;Lcom/destroystokyo/paper/entity/ai/GoalType;)Ljava/util/Collection; = running without
+pub fn some_goals(vm: mut Vm, which: str, _this: Ref, mob: Ref, kind: Ref) -> Ref ! Thrown {
+    try vm.not_null(kind)
+    let all = try chosen(mut vm, mob, kind, which.ends_with(" with"), which.starts_with("running"))
+    return objects(mut vm, all)
+}
+
+// One goal. What it doesn't say is as Paper's interface has it.
+
+//@ com/destroystokyo/paper/entity/ai/Goal.shouldStayActive()Z
+pub fn stays_usually(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try (vm.hooks.goal_starts)(mut vm, this)) != 0
+}
+
+//@ com/destroystokyo/paper/entity/ai/Goal.start()V
+//@ com/destroystokyo/paper/entity/ai/Goal.stop()V
+//@ com/destroystokyo/paper/entity/ai/Goal.tick()V
+pub fn nothing_to_do(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ com/destroystokyo/paper/entity/ai/PaperGoal.getKey()Lcom/destroystokyo/paper/entity/ai/GoalKey;
+pub fn vanilla_goal_key(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ com/destroystokyo/paper/entity/ai/PaperGoal.getTypes()Ljava/util/EnumSet;
+pub fn vanilla_goal_types(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let takes = try vm.get_i(this, 0)
+    var out: List<Ref> = []
+    for at in 0i32..4 {
+        if takes & 1 << at != 0 {
+            out.push(nth_constant(mut vm, GOAL_TYPE, at))
+        }
+    }
+    if out.is_empty() {
+        out.push(nth_constant(mut vm, GOAL_TYPE, 4))
+    }
+    return try new_enum_set(mut vm, GOAL_TYPE, out)
+}
+
+/// Only the server runs its own.
+//@ com/destroystokyo/paper/entity/ai/PaperGoal.shouldActivate()Z
+//@ com/destroystokyo/paper/entity/ai/PaperGoal.shouldStayActive()Z
+pub fn cannot_ask(vm: mut Vm, _this: Ref) -> bool ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Minecraft's own goals are run by the server")
+}
+
+//@ com/destroystokyo/paper/entity/ai/PaperGoal.start()V
+//@ com/destroystokyo/paper/entity/ai/PaperGoal.stop()V
+//@ com/destroystokyo/paper/entity/ai/PaperGoal.tick()V
+pub fn cannot_run(vm: mut Vm, _this: Ref) ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Minecraft's own goals are run by the server")
+}
+
+// Keys.
+
+//@ com/destroystokyo/paper/entity/ai/GoalKey.of(Ljava/lang/Class;Lorg/bukkit/NamespacedKey;)Lcom/destroystokyo/paper/entity/ai/GoalKey;
+pub fn new_goal_key(vm: mut Vm, class: Ref, name: Ref) -> Ref {
+    let o = vm.new_object(GOAL_KEY)
+    vm.put_r(o, 0, class)
+    vm.put_r(o, 1, name)
+    return o
+}
+
+//@ com/destroystokyo/paper/entity/ai/GoalKey.getEntityClass()Ljava/lang/Class;
+pub fn key_class(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ com/destroystokyo/paper/entity/ai/GoalKey.getNamespacedKey()Lorg/bukkit/NamespacedKey;
+pub fn key_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+//@ com/destroystokyo/paper/entity/ai/GoalKey.equals(Ljava/lang/Object;)Z
+pub fn key_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if not vm.is_a(other, GOAL_KEY) {
+        return false
+    }
+    let (a, b) = (try vm.get_r(this, 0), vm.peek_r(other, 0))
+    if not (try same(mut vm, a, b)) {
+        return false
+    }
+    let (c, d) = (vm.peek_r(this, 1), vm.peek_r(other, 1))
+    return try same(mut vm, c, d)
+}
+
+//@ com/destroystokyo/paper/entity/ai/GoalKey.hashCode()I
+pub fn key_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let (a, b) = (try vm.get_r(this, 0), vm.peek_r(this, 1))
+    let first = if a == NULL { 0 } else { try hash_of(mut vm, a) }
+    let second = if b == NULL { 0 } else { try hash_of(mut vm, b) }
+    return 31 * (31 + first) + second
+}

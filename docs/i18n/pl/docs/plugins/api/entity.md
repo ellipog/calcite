@@ -15,7 +15,7 @@ Pozycja, ruch, zdrowie i flagi bytu. Dane graczy są dostępne wszędzie. W wywo
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 40 | 1.0 | region, server, live | brak | `core` | odporne na zmiany wersji |
+| 40 | 1.0 | region, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_snapshot(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -172,7 +172,7 @@ Pełne dane NBT bytu w postaci wyświetlanej przez `/data get entity`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 48 | 1.0 | region, server, live | brak | `core` | odporne na zmiany wersji |
+| 48 | 1.0 | region, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_nbt_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -342,7 +342,7 @@ W razie powodzenia zwraca 0.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 280 | 1.20 | region, server, live | brak | `core` | odporne na zmiany wersji |
+| 280 | 1.20 | region, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_world(uint64_t ctx, uint64_t entity, uint64_t* out);
@@ -360,7 +360,7 @@ Wyszukuje wczytany byt w dowolnym świecie według UUID. UUID gracza online wska
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 281 | 1.20 | server | brak | `core` | odporne na zmiany wersji |
+| 281 | 1.20 | net, server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t* out);
@@ -605,3 +605,98 @@ int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* 
 | `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie. |
 
 Wynik: `i32`. Opóźnienie w taktach jako liczba ze znakiem.
+
+## entity_body
+
+Obecny stan bytu, także gracza, którego nie ma w jego zapisanych danych, jako złożony tag NBT: `number`, czyli ID w pakietach, `box`, czyli bryła ograniczająca jako sześć wartości double, `eyes`, czyli wysokość oczu, `pose`, `vehicle` i `passengers` według UUID, `flags`, czyli lista tego, co zachodzi spośród `water`, `lava`, `rain`, `snow`, `bubbles`, `gliding`, `swimming`, `sneaking`, `sprinting`, `glowing`, `invisible`, `climbing` i `blocking`, `ticks`, czyli jak długo żyje, a jeśli je ma, także `target`, `killer`, `hand` i `using` dla używanego przedmiotu oraz `last_damage`. Wszystkie klucze wymienia przewodnik po bytach.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 692 | 1.193 | net, server | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w dowolnym świecie. |
+
+Wynik: `bytes`. Złożony znacznik NBT.
+
+## entity_attribute
+
+Jeden z atrybutów bytu, także gracza, jako złożony tag NBT: `base`, `value` z wszystkimi modyfikatorami i `modifiers`, każdy z `id`, `amount` i `operation`. Zwraca `not_found` dla atrybutu, którego byt nie ma.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 693 | 1.193 | net, server | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w dowolnym świecie. |
+| `attribute` | `str` | Atrybut, np. `minecraft:max_health`. |
+
+Wynik: `bytes`. Złożony znacznik NBT.
+
+## world_entities
+
+Tworzy migawki wszystkich bytów wczytanych w świecie: najpierw graczy w kolejności dołączenia, potem pozostałych według ID bytu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 694 | 1.193 | net, server | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+
+Wynik: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Jedna migawka na byt.
+
+## entity_act
+
+Natychmiast wykonuje czynność na bycie, także na graczu, więc następne wywołanie odczyta już jej skutek. Najpierw wykonywane jest to, co wywołanie wcześniej zleciło dla bytów. Skutek pozostaje, nawet jeśli wywołanie potem się nie powiedzie, i nie wywołuje zdarzeń żadnej wtyczki, bo wywołujący wie, co zrobił. W funkcji obsługi zdarzenia serwer jest w trakcie kroku, więc czynność następuje na jego końcu, a odpowiedź to `{later: 1b}`. To, o co prosi wtyczka natywna, zawsze tak czeka. Czynność o nazwie zaczynającej się od `get_` tylko odczytuje, więc odpowiada też w funkcji obsługi, ale wtyczce natywnej zwraca `wrong_phase`. Czynności wymienia przewodnik po bytach.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 695 | 1.193 | net, server | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w dowolnym świecie. |
+| `act` | `str` | Co zrobić, np. `set`, `hurt` lub `ride`. |
+| `with` | `bytes` | Dane potrzebne tej czynności, złożony tag NBT. |
+
+Wynik: `bytes`. Wynik jako złożony tag NBT lub nic.
+
+## world_act
+
+Natychmiast wykonuje czynność w świecie, tak jak `entity_act` na bycie: `explode` i `save` oraz `get_ray`, `get_structure`, `get_biome`, `get_poi`, `get_near`, `get_burn` i `get_saved`, które tylko odczytują. Dane potrzebne każdej z nich wymienia przewodnik po bytach.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 696 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `act` | `str` | Rodzaj operacji do wykonania. |
+| `with` | `bytes` | Dane potrzebne tej czynności, złożony tag NBT. |
+
+Wynik: `bytes`. Wynik jako złożony tag NBT lub nic.

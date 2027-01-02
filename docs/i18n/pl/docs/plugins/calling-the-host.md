@@ -47,8 +47,10 @@ Funkcja `random_u64` odczytuje wartości ze strumienia, dla którego host wyznac
 | `has_feature` | Czy host oferuje daną możliwość, np. `FEATURE_ASYNC_IO`. | |
 | `has_capability` | Czy wtyczka otrzymała dane uprawnienie, np. `CAP_FILES`. | |
 | `plugin_limits` | Ile pamięci może zająć wtyczka i jaką część stosu może wykorzystać jedno wywołanie. Obie wartości są wyrażone w bajtach. Dla wtyczki natywnej wartość dotycząca stosu wynosi 0. | |
+| `late_mark` | Sprawia, że serwer oznacza liczbę w pamięci wtyczki, gdy wywołanie zużyje swój czas, aby wtyczka mogła sama je zakończyć. Dla wtyczek WebAssembly napisanych dla Paper z uprawnieniem `hold_tick`. | `unsupported` dla każdej innej wtyczki. |
 | `last_error` | Opis przyczyny ostatniego nieudanego wywołania w tej procedurze obsługi lub pusty ciąg znaków. | |
 | `log` | Zapisuje w dzienniku serwera wiersz z identyfikatorem wtyczki na poziomie określonym przez `LOG_LEVEL_*`. | `budget_exceeded` po przekroczeniu 128 wierszy lub 64 KiB w jednej procedurze obsługi. |
+| `console_send` | Zapisuje wiadomość w konsoli bez zmian, razem z kolorami i bez identyfikatora wtyczki. Plik dziennika zawiera jej tekst. Aby odpowiedzieć na polecenie, użyj `command_reply`. | Tak jak `log` oraz `bad_argument`, jeśli nie jest to komponent tekstowy. |
 | `plugin_id` | Identyfikator wtyczki z pliku `plugin.toml`. | |
 | `invocation_input` | Bajty przekazane przez hosta do tego wywołania. Kod wygenerowany przez atrybuty odczytuje je za ciebie. | |
 | `invocation_output` | Ustawia wynik wywołania, np. odpowiedź na żądanie skierowane do dostawcy. Kod wygenerowany przez atrybuty ustawia go za ciebie. | |
@@ -62,12 +64,15 @@ Funkcja `random_u64` odczytuje wartości ze strumienia, dla którego host wyznac
 | --- | --- | --- |
 | `server_tick` | Liczba ticków od utworzenia świata, czyli czas gry w podstawowej wersji Minecrafta. | `unsupported` w wątkach roboczych generujących świat. |
 | `server_now_millis` | Liczba milisekund od początku epoki Uniksa. Serwer odczytuje ją i zapisuje raz, na początku ticka, więc każde wywołanie w tym ticku zwraca ten sam czas. Funkcja niedostępna podczas generowania świata. | |
+| `server_time_zone` | Nazwa strefy czasowej komputera, na którym działa serwer, według bazy tz, np. `Europe/Oslo`. `UTC`, jeśli komputer jej nie podaje. | |
 | `server_players` | Rekord `PlayerInfo` dla każdego gracza obecnego na serwerze na początku ticka. Rekordy mają stałą kolejność. Funkcja niedostępna podczas generowania świata. | `wrong_phase`, gdy host nie ma jeszcze listy graczy, np. podczas wczytywania wtyczki. |
 | `server_broadcast` | Dodaje do kolejki wiadomość systemową do wszystkich graczy online lub tylko tych ze wskazanym uprawnieniem. Konsola domyślnie otrzymuje kopię. Dostępne w zakresach region, global i server. | `bad_argument`, jeśli bajty nie reprezentują komponentu tekstowego, wiadomość przekracza 1 MiB lub podano nieprawidłowy węzeł uprawnień. `budget_exceeded`, gdy wywołanie wyczerpie bajty efektów. `denied` podczas obsługi `plugin_broadcast`, również w wywołanych wtedy usługach. |
 | `server_protocol` | Wersja protokołu używanego przez serwer. | |
 | `server_game_version` | Wersja Minecrafta, np. `26.4.1`. | |
 | `server_build` | Odczytaj kanał wydania serwera, wersje i dostępne dane kompilacji. | |
 | `server_plugins` | Włączone wtyczki w kolejności ładowania, po jednej parze `id version` w wierszu, bez metadanych kompilacji. Poza generowaniem świata. Wymaga `messaging`. | `budget_exceeded` powyżej 1 MiB. |
+| `server_data_version` | Numer, jaki gra nadaje formatowi zapisywanych danych. Rośnie z każdą wersją: 5141 dla 26.4.1. | |
+| `server_data_packs` | Paczki danych znalezione przez serwer wraz z informacją, które są włączone, jako NBT. Z `refresh` najpierw ponownie ich szuka, co jest możliwe tylko w zakresie serwera. | `wrong_scope` dla `refresh` w innym zakresie, `wrong_phase`, dopóki serwer nie jest na to gotowy. |
 | `plugin_description` | Odczytuje zadeklarowaną wersję API, nazwę wyświetlaną i zależności za pomocą `messaging`. | Nieprawidłowy identyfikator daje `bad_argument`. Brak wtyczki lub jej wyłączenie daje `not_found`. |
 | `random_u64` | 64 bity z własnego strumienia liczb losowych wtyczki w danym regionie, w instancji globalnej lub na danym etapie generowania chunka. Funkcja niedostępna w zakresie sieciowym. | |
 | `random_bytes` | `len` bajtów z tego samego strumienia. Funkcja niedostępna w zakresie sieciowym. | `bad_argument` przy żądaniu więcej niż 65 536 bajtów. |
@@ -107,13 +112,17 @@ Opis może obejmować do 128 zależności i 512 porównań wersji. Sprawdzany te
 
 ## Identyfikatory i tekst {#ids-and-text}
 
-Rejestry wskazujesz za pomocą stałych `REGISTRY_*`. Uchwyt zwrócony przez `id_resolve` pozostaje ważny do końca pracy serwera. Pobierz więc uchwyty na podstawie nazw podczas wczytywania wtyczki i zachowaj je na później.
+Rejestry wskazujesz za pomocą stałych `REGISTRY_*`, a w wywołaniach obejmujących każdy rejestr serwera za pomocą ich własnych nazw, np. `minecraft:enchantment`. Uchwyt zwrócony przez `id_resolve` pozostaje ważny do końca pracy serwera. Pobierz więc uchwyty na podstawie nazw podczas wczytywania wtyczki i zachowaj je na później.
 
 | Wywołanie | Wynik | Możliwe błędy |
 | --- | --- | --- |
 | `id_resolve` | Uchwyt wpisu wyszukanego w rejestrze na podstawie identyfikatora z przestrzenią nazw, np. `minecraft:stone`. | `not_found` |
 | `id_name` | Identyfikator z przestrzenią nazw odpowiadający uchwytowi. | `bad_handle` |
 | `id_in_tag` | Czy wpis należy do danego tagu zgodnie z aktualnymi definicjami w paczkach danych. [Funkcja zwrotna `"feature"`](worldgen.md#feature-types) sprawdza tylko bloki, korzystając z migawki rejestru w miejscu rozmieszczenia. Jeśli tag tam nie istnieje, zwraca `0`. | `bad_handle` dla nieprawidłowego wpisu i `wrong_phase` podczas ładowania. W funkcji zwrotnej `"feature"` `unsupported` dla wpisów innych niż bloki. Poza nią `unsupported` dla `loot_table` i `dimension`, `bad_argument` dla nieprawidłowego identyfikatora tagu i `not_found` dla nieznanego tagu. |
+| `entity_type_flags` | Czy byty danego typu można przywołać, czy są odporne na ogień, pojawiają się daleko od graczy i mogą być w świecie w trybie pokojowym. | `not_found` |
+| `registry_names` | ID z dowolnego rejestru lub ID jego tagów. | `not_found` |
+| `registry_read` | Co plik paczki danych mówi o wpisie, np. zaklęciu, jako NBT. Obejmuje własne wpisy paczek danych i wpisy Minecrafta. | `not_found`. `unsupported` dla tego, co gra definiuje w kodzie, np. przedmiotów. |
+| `tag_entries` | ID z tagu dowolnego rejestru, zgodnie z bieżącymi definicjami w paczkach danych. | `not_found` |
 | `block_state_resolve` | Używany przez serwer identyfikator stanu bloku podanego w składni poleceń, np. `minecraft:oak_stairs[facing=east]`. Pominięte właściwości przyjmują wartości domyślne. | `not_found`, jeśli blok nie istnieje. `bad_argument`, jeśli nie można odczytać podanego tekstu. `wrong_phase` podczas wczytywania wtyczki, jeśli nie określono jeszcze stanów niestandardowego bloku. |
 | `block_state_name` | Stan bloku z wyszczególnieniem wszystkich właściwości, np. `minecraft:chest[facing=north,type=single,waterlogged=false]`. | `bad_argument`, jeśli identyfikator wykracza poza zakres stanów. |
 | `text_parse` | Komponent tekstowy w formacie NBT utworzony z tekstu ze znacznikami, np. `<green>Hi <bold>{name}`. Z tej funkcji korzysta `kit.Text.parse`. | `unsupported` w wątkach roboczych generujących świat. |
@@ -177,14 +186,16 @@ Już w trakcie wywołania widać wprowadzone w nim zmiany. Dotyczy to nowych poz
 | `chunk_entities_loaded` | Sprawdza, czy chunk jest w pełni wczytany i jego byty są gotowe. Wstrzymany lub pusty chunk też może być gotowy. Wywołanie nie wczytuje chunka ani nie rozpoczyna odczytu. Działa w dowolnym świecie, także w zakresie regionalnym i globalnym. Wynik pozostaje fałszywy, jeśli zapisanych bytów chunka nie da się odczytać. Byty mogą też zniknąć i zostać odczytane ponownie, gdy chunk pozostaje wczytany, więc sprawdzaj i szukaj w tym samym wywołaniu. | `bad_argument`, jeśli współrzędna chunka wykracza poza zakres od -134217728 do 134217727. `stale_handle`, jeśli świat nie jest wczytany. |
 | `entity_world` | Świat, w którym znajduje się byt. Funkcja dostępna także w zakresie regionalnym. | `stale_handle` |
 | `entity_by_uuid` | Wczytany byt lub byt gracza obecnego na serwerze, wyszukany według UUID. Funkcja dostępna tylko w zakresie serwera. | `not_found` |
-| `player_has_played` | Czy gracz był już wcześniej na serwerze. Funkcja dostępna tylko w zakresie serwera. | |
+| `player_has_played` | Czy gracz był już wcześniej na serwerze. Funkcja dostępna także w zakresie sieciowym. | |
+| `players_known` | Wszyscy, którzy mają zapisane dane na serwerze, wraz z czasem ostatniego zapisu. Funkcja odczytuje nazwy plików, więc nie używaj jej w każdym ticku. Dostępna tylko w zakresie serwera. | |
 | `chunk_load` | Wczytuje chunk przed zakończeniem wywołania i w razie potrzeby go generuje. Serwer czeka na wczytanie, a czasu oczekiwania nie wlicza do budżetów wtyczki. Funkcja zwraca 0, gdy serwer nie może czekać, np. podczas przetwarzania ticka bytu, albo gdy w tym ticku czekał już 15 sekund na [pliki](data-and-config.md) i chunki dla wtyczek. Chunk może być dostępny w późniejszym ticku. Funkcja wymaga uprawnienia `world_write` i jest dostępna tylko w zakresie serwera. | `stale_handle`, jeśli świat nie jest wczytany. `bad_argument` poza granicą świata. `unsupported` we wtyczce natywnej, jeśli chunk nie jest wczytany. |
+| `chunks_load` | Wczytuje do 4096 chunków tak, jak `chunk_load` wczytuje jeden, a nowe tworzy równolegle. Zwraca liczbę tych, które są potem wczytane. | Tak jak `chunk_load`, ale we wtyczce natywnej zawsze `unsupported`. `budget_exceeded` przy większej liczbie. |
 | `world_uuid` | UUID świata, który pozostaje taki sam po ponownym uruchomieniu serwera. Jeśli w katalogu świata istnieje plik `uid.dat` z serwera Bukkit, to z niego pochodzi UUID. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. `stale_handle` |
-| `player_op_level` | Poziom operatora o podanym UUID, nawet jeśli nie ma go teraz na serwerze. Dla pozostałych graczy zwraca 0. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
+| `player_op_level` | Poziom operatora o podanym UUID, nawet jeśli nie ma go teraz na serwerze. Dla pozostałych graczy zwraca 0. Funkcja dostępna także w zakresie regionalnym, globalnym i sieciowym. | `wrong_phase` podczas wczytywania wtyczki. |
 | `player_sound`, `world_sound` | Odtwarzają dźwięk o nazwie podanej jak w poleceniu `/playsound`. Jego głośność reguluje suwak wskazany przez `SOUND_CATEGORY_*`. Funkcje dostępne także w zakresie regionalnym. | `bad_argument`, jeśli nazwa nie jest identyfikatorem lub wskazano nieznany suwak. |
 | `player_sound_with`, `world_sound_with` | Przyjmują `SoundOptions` jako ostatni argument odpowiedniego wywołania. Dostępne w `RegionCtx`, `ServerCtx` i `LiveCtx`. | `bad_argument` przy błędnych flagach, zasięgu lub wartościach nieużywanych pól. |
-| `permission_check_default` | Działa jak `permission_check`, ale jeśli żadna wtyczka nie zarejestrowała węzła, stosuje wartość domyślną podaną przez wywołującego. Funkcja dostępna także w zakresie regionalnym i globalnym. | `bad_handle`, jeśli uchwyt nie należy do gracza. `stale_handle`, jeśli serwer nie zna gracza. `bad_argument`, jeśli wartość domyślna przekracza 6. `denied` przy wywołaniu w trakcie sprawdzania uprawnień przez samego dostawcę. |
-| `server_online_mode`, `server_max_players`, `server_level_name` | Wartości ustawień `online-mode`, `max-players` i `level-name`. Funkcje dostępne także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
+| `permission_check_default` | Działa jak `permission_check`, ale jeśli żadna wtyczka nie zarejestrowała węzła, stosuje wartość domyślną podaną przez wywołującego. Funkcja dostępna także w zakresie regionalnym, globalnym i sieciowym. | `bad_handle`, jeśli uchwyt nie należy do gracza. `stale_handle`, jeśli serwer nie zna gracza. `bad_argument`, jeśli wartość domyślna przekracza 6. `denied` przy wywołaniu w trakcie sprawdzania uprawnień przez samego dostawcę. |
+| `server_online_mode`, `server_max_players`, `server_level_name` | Wartości ustawień `online-mode`, `max-players` i `level-name`. Funkcje dostępne także w zakresie regionalnym, globalnym i sieciowym. | `wrong_phase` podczas wczytywania wtyczki. |
 | `network_servers` | Serwery [sieci](../guide/network.md), do której należy ten serwer, łącznie z nim samym, jako lista NBT. Odczytuje ją `servers(ctx)` z SDK. Pusta dla serwera spoza sieci. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
 
 ## Dźwięki pozycyjne {#positional-sounds}

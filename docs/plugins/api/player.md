@@ -424,7 +424,7 @@ Returns a local player's entity for `entity_snapshot`. Respawning, changing worl
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region, server, live | none | `core` | version-resilient |
+| 144 | 1.0 | region, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -838,7 +838,7 @@ int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Online player. |
 
-Result: `bytes`. An unnamed NBT compound with string value and optional string signature, or an empty compound for the default appearance.
+Result: `bytes`. An unnamed NBT compound with string value and optional string signature, or an empty compound for the default appearance. Where a plugin with `follows = "paper"` has changed the name the player is shown by, such plugins also get `joined`, the name they joined with, and the byte `free`, 1 if nobody else has been here with the new one.
 
 ## player_set_skin
 
@@ -855,7 +855,7 @@ int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t*
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Online player. |
-| `skin` | `bytes` | Unnamed NBT compound with Base64 value and optional Base64 signature. Use a normal textures property with Minecraft texture URLs. |
+| `skin` | `bytes` | Unnamed NBT compound with Base64 value and optional Base64 signature. Use a normal textures property with Minecraft texture URLs. A plugin with `follows = "paper"` can give a compound with only the string `name` instead, which changes the name the player is shown by. |
 
 Returns 0 on success.
 
@@ -1163,7 +1163,7 @@ Whether a player has been on this server before, online or not: they have saved 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | none | `core` | version-resilient |
+| 282 | 1.20 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ A player's operator level, online or not.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server, live | none | `core` | version-resilient |
+| 296 | 1.20 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1712,3 +1712,174 @@ int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `overlay` | `bool` | Show it over the hotbar rather than in chat. |
 
 Returns 1 for yes and 0 for no.
+
+## players_known
+
+Everybody with saved data on this server, online or not. It reads the names of the files, so it's for a list somebody asked for and not for every tick. A player who's here for the first time isn't in it until they're saved.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 656 | 1.193 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An NBT list of compounds with `uuid` and `seen`, when they were last saved in milliseconds since 1970.
+
+## player_advancement_read
+
+How far a player is with an advancement, after what this call has granted and revoked. `not_found` if there's none with this ID.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 662 | 1.193 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `id` | `str` | The advancement's ID. The namespace defaults to `minecraft`. |
+
+Result: `bytes`. An NBT compound with `done` and `criteria`, a compound of those obtained by name, each with when, in milliseconds since 1970.
+
+## player_advancement_change
+
+Grants a player one criterion of an advancement, or takes it back. The last one an advancement needs completes it, with its rewards and message. `not_found` if there's no advancement with this ID.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `id` | `str` | The advancement's ID. The namespace defaults to `minecraft`. |
+| `criterion` | `str` | The criterion's name. |
+| `grant` | `bool` | Whether to grant it. |
+
+Result: `bool`. Whether that changes anything: false for a criterion the advancement doesn't have, one they already have, or one they don't have when it's taken back.
+
+## player_select_slot
+
+Has a player hold another slot of their hotbar.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 676 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `slot` | `i32` | The slot, 0 to 8. |
+
+Returns 0 on success.
+
+## player_cooldown
+
+How long a player must wait to use a group of items again.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 677 | 1.193 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `group` | `str` | The group: an item's ID, or the one in its `use_cooldown`. |
+
+Returns the count. Ticks, 0 if they needn't.
+
+## player_set_cooldown
+
+Sets how long a player must wait to use a group of items again.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 678 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `group` | `str` | The group: an item's ID, or the one in its `use_cooldown`. |
+| `ticks` | `i32` | Ticks, or 0 to end it. |
+
+Returns 0 on success.
+
+## recipe_book_read
+
+The recipes in a player's recipe book.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 688 | 1.193 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+
+Result: `bytes`. An NBT list with the ID of each, in the order they came.
+
+## recipe_book_change
+
+Puts recipes in a player's recipe book, or takes them out of it. IDs of no recipe are skipped.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 689 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `recipes` | `bytes` | An NBT list with the recipes' IDs. |
+| `learn` | `bool` | Whether to put them in. |
+
+Result: `i32`. How many recipes that changed.
+
+## player_add
+
+Makes a player without a client: in the player list and in the world as any other, and saved as they leave. They start anew each time, with nothing that was saved but their statistics and advancements. They count towards `max-players`, though a full server has room for them. The plugin gives them their ticks, steps and clicks with `entity_act` and has them leave with it, as the players guide says. They also leave with the plugin, and before a hot restart. Everyone sees them join, and `player_join` comes once the call is over. There's no login, so no ban or allowlist is asked. Returns `conflict` where a player with the UUID is online or an entity has it, `budget_exceeded` past 1,000 of them, and `wrong_phase` in most events' handlers and to a native plugin. `last_error` has the reason.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 763 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world they come into. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Their UUID. |
+| `name` | `str` | Their name, of 1 to 16 characters. |
+| `with` | `bytes` | An NBT compound: `at`, their place as three doubles, and where they have them `yaw` and `pitch`, floats, the skin's `textures` and `signature`, as Mojang gives them, `options`, a compound of what the `options` act takes, and `address` and `port`, which `get_client` then says they come from. |
+
+Result: [`handle:player`](README.md#handles). The player.

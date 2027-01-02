@@ -1,0 +1,1807 @@
+module rig.judge.client
+
+// A bot: a player's connection, which answers what a client must answer, moves when it's told to,
+// and says what it was sent in words two servers' can be compared by.
+//
+// What it's sent is of two kinds. An event is written down as it comes: a line of chat, a title, a
+// sound. A state is what a client would show at any moment: what's in each slot, each block, each
+// entity's data, the sidebar. Of a state, only what has changed by a step's end is written down,
+// so a server that sends the same change in more packets, or twice, isn't one that differs.
+
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, Tag}
+import pack.resources.{KnownPack}
+import protocol.chat.{ClientboundDisguisedChat, ClientboundPlayerChat, LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClickPayload, ClientInformation, ClientboundCustomPayload, ClientboundResourcePackPush, ClientboundTransfer, DialogHolder, HumanoidArm, ParticleStatus, ResourcePackAction, ServerboundCustomPayload, ServerboundClientInformation, ServerboundCustomClickAction, ServerboundKeepAlive, ServerboundPong, ServerboundResourcePack}
+import protocol.configuration.{ClientboundRegistryData, ServerboundAcceptCodeOfConduct, ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION, game_version, packet_names}
+import protocol.login.{ClientboundLoginFinished, FLAG_COMPRESSION, ServerboundHello, ServerboundLoginAcknowledged}
+import protocol.play.{ADD_PLAYER, BossOperation, ClientboundBossEvent, ClientboundCommandSuggestions, ClientboundCommands, ClientboundLogin, ClientboundPlayerInfoUpdate, ClientboundPlayerPosition, ClientboundPlayerRotation, ClientboundRespawn, ClientboundSetDisplayObjective, ClientboundSetObjective, ClientboundSetPlayerTeam, ClientboundSetScore, ClientboundSetTime, ClientboundSetTitlesAnimation, ClientboundSound, ClientboundSoundEntity, ClientboundTabList, NodeKind, NumberFormat, ON_GROUND, ServerboundAcceptTeleportation, ServerboundAttack, ServerboundChunkBatchReceived, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundCommandSuggestion, ServerboundConfigurationAcknowledged, ServerboundContainerClick, ServerboundContainerClose, ServerboundInteract, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerCommand, ServerboundPlayerInput, ServerboundPlayerLoaded, ServerboundPunch, ServerboundRenameItem, ServerboundSetCarriedItem, ServerboundSignUpdate, ServerboundUseItem, ServerboundUseItemOn, StoppedSounds, UPDATE_DISPLAY_NAME, UPDATE_GAME_MODE, UPDATE_HAT, UPDATE_LISTED, UPDATE_LIST_ORDER}
+import protocol.state.{Bound, State}
+import protocol.wire.{DecodeError, Packet, Reader, Wire, Writer, write_packet}
+import resources.identifier.{Identifier}
+import rig.judge.decode.{Decoder, Line, category, component, component_tag, motion, place, plain, rounded, whole}
+import std.bytes.{hex}
+import std.json.{Json, parse}
+import std.net.{Conn, Net}
+import world.pos.{BlockPos}
+
+// A player tells the server where it is this often while it stands still, as the game does.
+const REMINDER: i32 = 20
+
+// More blocks than this changed in a step are counted rather than listed.
+const MOST_BLOCKS: usize = 300
+
+// What a client is told all the time and shows nothing of, or that says what another packet says.
+const SILENT: [str; 40] = ["add_transient_block", "award_stats", "block_changed_ack", "block_destruction", "bundle_delimiter", "chunk_batch_start", "chunks_biomes", "custom_chat_completions", "debug/block_value", "debug/chunk_value", "debug/entity_value", "debug/event", "debug_sample", "delete_chat", "forget_level_chunk", "game_rule_values", "initialize_border", "light_update", "move_minecart_along_track", "move_vehicle", "player_combat_end", "player_combat_enter", "pong_response", "projectile_power", "recipe_book_add", "recipe_book_remove", "recipe_book_settings", "place_ghost_recipe", "rotate_head", "select_advancements_tab", "set_chunk_cache_center", "set_chunk_cache_radius", "set_simulation_distance", "tag_query", "test_instance_block_status", "update_advancements", "update_recipes", "update_tags", "server_data", "level_chunk_with_light"]
+
+// The namespaces a server gives its own commands.
+const OWN_COMMANDS: [str; 5] = ["minecraft", "bukkit", "paper", "spigot", "calcite"]
+
+pub fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn silent(name: String) -> bool {
+    for n in SILENT {
+        if n == name {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a command's namespace is the server's own.
+fn own_space(space: String) -> bool {
+    for n in OWN_COMMANDS {
+        if n == space {
+            return true
+        }
+    }
+    return false
+}
+
+fn spot(x: f64, y: f64, z: f64) -> Json {
+    return Json.Str("{rounded(x, 2)} {rounded(y, 2)} {rounded(z, 2)}")
+}
+
+fn turned(b: i8) -> f64 {
+    return f64(b) * 360.0 / 256.0
+}
+
+/// A menu the server opened.
+pub struct Menu {
+    pub id: i32
+    pub kind: String
+    pub title: Json
+    /// How many slots are its own, before the player's 36, once it's been filled.
+    pub size: usize = 0
+    pub filled: bool = false
+}
+
+struct Entity {
+    label: String
+    kind: String
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    yaw: f64 = 0.0
+    pitch: f64 = 0.0
+    moved: bool = false
+}
+
+// A state's value as the step began, and one it had in between.
+struct Touch {
+    before: Json
+    passed: Json? = none
+}
+
+pub struct Bot {
+    pub name: String
+    conn: Conn
+    codec: Codec
+    state: State = State.Login
+    pub online: bool = true
+    compression: i32 = -1
+    // Whether it's in the world, and before that, the answers to teleports that wait for the first
+    // chunk and the ticks they've waited.
+    pub ready: bool = false
+    waiting: List<List<u8>> = []
+    waited: i32 = 0
+    pub dead: bool = false
+    pub asleep: bool = false
+    pub id: i32 = 0
+    pub world: String = String()
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub grounded: bool = true
+    // Where it goes in the ticks to come.
+    path: List<(f64, f64, f64, bool)> = []
+    still: i32 = 0
+    // Whether it has said where it is since its last tick: a server takes that once a tick, and
+    // ends the connection of a client that says it twice.
+    placed: bool = false
+    keys: u8 = 0
+    // The last block change asked about, which the server answers once a tick.
+    sequence: i32 = 0
+    /// Whether the server has ticked since the client last did.
+    pub acked: bool = false
+    /// What was written down since it was last asked, and the kinds of it.
+    pub notes: List<Line> = []
+    pub heard: List<String> = []
+    now: Map<String, Json> = Map<String, Json>()
+    touched: LinkedMap<String, Touch> = LinkedMap<String, Touch>()
+    entities: Map<i32, Entity> = Map<i32, Entity>()
+    counts: Map<String, i32> = Map<String, i32>()
+    players: Map<String, String> = Map<String, String>()
+    bars: Map<String, String> = Map<String, String>()
+    maps: Map<i32, List<u8>> = Map<i32, List<u8>>()
+    pub menu: Menu? = none
+    state_id: i32 = 0
+    /// The sign whose text the server asks for.
+    pub sign: BlockPos? = none
+    /// The commands the server says it may use, and what follows each.
+    pub commands: ClientboundCommands? = none
+    requests: i32 = 0
+    /// The answers to what it asked to have completed, by the request.
+    pub completions: Map<i32, List<String>> = Map<i32, List<String>>()
+}
+
+impl Bot {
+    pub fn new(name: String, conn: Conn) -> Bot {
+        return Bot { name: name.copy(), conn: conn, codec: Codec.new() }
+    }
+
+    pub fn greet(mut self, net: Net, host: String, port: u16) {
+        self.send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: host.copy(), port: port, intention: ClientIntent.Login }, State.Handshake))
+        let hello = packet(ServerboundHello { name: self.name.copy(), profile_id: Uuid.new(0, 0) }, State.Login)
+        self.send(net, hello)
+    }
+
+    pub fn send(mut self, net: Net, p: own List<u8>) {
+        if self.online {
+            match self.codec.encode(p) {
+                ok(bytes) => net.write(self.conn, bytes),
+                err(e) => self.trouble("a packet couldn't be sent: {e}"),
+            }
+        }
+    }
+
+    pub fn is_on(self, conn: Conn) -> bool {
+        return self.conn == conn
+    }
+
+    pub fn read(mut self, net: Net) {
+        _ = self.codec.read_from(net, self.conn)
+    }
+
+    pub fn close(mut self, net: Net) {
+        net.close(self.conn)
+        self.online = false
+        self.ready = false
+    }
+
+    fn trouble(mut self, what: String) {
+        var m = Line()
+        m.insert("trouble", Json.Str(what.copy()))
+        self.notes.push(m)
+    }
+
+    // Writes an event down.
+    fn event(mut self, kind: String, fields: own Line) {
+        var m = Line()
+        m.insert("packet", Json.Str(kind.copy()))
+        for (key, value) in fields {
+            m.insert(key.copy(), value.copy())
+        }
+        self.heard.push(kind.copy())
+        self.notes.push(m)
+    }
+
+    // Sets what a client would show under `key`, or takes it away with `null`.
+    fn set(mut self, key: String, value: own Json) {
+        let old = self.seen(key)
+        if old == value {
+            return
+        }
+        self.heard.push(if let (word, _) = key.split_once(" ") { word } else { key.copy() })
+        if not self.touched.contains(key) {
+            self.touched.insert(key.copy(), Touch { before: old.copy() })
+        } else if not old.is_null() {
+            if let t = mut self.touched.find(key) {
+                if t.passed == none and old != t.before {
+                    t.passed = some(old.copy())
+                }
+            }
+        }
+        if value.is_null() {
+            _ = self.now.remove(key)
+        } else {
+            self.now.insert(key.copy(), value)
+        }
+    }
+
+    // Forgets what's under every key that starts so, as a client does when its world goes.
+    fn forget(mut self, prefix: String) {
+        var gone = List<String>()
+        for (key, _) in self.now {
+            if key.starts_with(prefix) {
+                gone.push(key.copy())
+            }
+        }
+        for key in gone {
+            _ = self.now.remove(key)
+            _ = self.touched.remove(key)
+        }
+    }
+
+    pub fn seen(self, key: String) -> Json {
+        if let v = self.now.find(key) {
+            return v.copy()
+        }
+        return Json.Null
+    }
+
+    /// What's in each of the open menu's own slots that has something, in order.
+    pub fn slots(self) -> List<(i32, Json)> {
+        var out = List<(i32, Json)>()
+        if let m = self.menu {
+            for i in 0..m.size {
+                let item = self.seen("slot {i}")
+                if not item.is_null() {
+                    out.push((i32.wrap(i), item))
+                }
+            }
+        }
+        return out
+    }
+
+    /// An entity of a kind that's near, or of any kind that's no player nor an item.
+    pub fn nearest(self, kind: String) -> i32? {
+        var best: i32? = none
+        var least = 1.0e9
+        for (id, e) in self.entities {
+            let fits = if kind == "any" { e.kind != "player" and e.kind != "item" } else { e.kind == kind or e.label == kind }
+            let far = (e.x - self.x).abs() + (e.y - self.y).abs() + (e.z - self.z).abs()
+            if fits and (far < least or (far == least and id < (best ?? 0))) {
+                least = far
+                best = some(id)
+            }
+        }
+        return best
+    }
+
+    /// The kinds of the entities within reach.
+    pub fn kinds_near(self) -> List<String> {
+        var out = List<String>()
+        for (_, e) in self.entities {
+            let far = (e.x - self.x).abs().max((e.z - self.z).abs()).max((e.y - self.y).abs())
+            if far <= 4.0 and not out.contains(e.kind) {
+                out.push(e.kind.copy())
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    /// Where an entity stands.
+    pub fn stands(self, id: i32) -> (f64, f64, f64)? {
+        if let e = self.entities.find(id) {
+            return some((e.x, e.y, e.z))
+        }
+        return none
+    }
+
+    fn label(self, id: i32) -> String {
+        if id == self.id {
+            return self.name.copy()
+        }
+        if let e = self.entities.find(id) {
+            return e.label.copy()
+        }
+        return String("an unknown entity")
+    }
+
+    // What has changed since the last step's end, for the recording. Events come first.
+    pub fn finish_step(mut self) -> List<Line> {
+        var at = List<(String, Json)>()
+        for e in mut self.entities.values() {
+            if e.moved {
+                e.moved = false
+                at.push(("entity {e.label} at", Json.Str("{rounded(e.x, 2)} {rounded(e.y, 2)} {rounded(e.z, 2)} {rounded(e.yaw, 0)} {rounded(e.pitch, 0)}")))
+            }
+        }
+        at.sort_by(|a, b| a.0.cmp(b.0))
+        for (key, value) in at {
+            self.set(key.copy(), value.copy())
+        }
+        var out = List<Line>()
+        var blocks = 0usize
+        for (key, _) in self.touched {
+            if key.starts_with("block ") {
+                blocks += 1
+            }
+        }
+        var kinds = Map<String, i32>()
+        for (key, t) in self.touched {
+            let now = self.seen(key)
+            var m = Line()
+            m.insert("see", Json.Str(key.copy()))
+            if now != t.before {
+                if blocks > MOST_BLOCKS and key.starts_with("block ") {
+                    let b = now.as_str() ?? String()
+                    kinds.insert(b.copy(), (kinds.get(b) ?? 0) + 1)
+                    continue
+                }
+                m.insert("now", now)
+            } else if let p = t.passed {
+                m.insert("passed", p.copy())
+            } else {
+                continue
+            }
+            out.push(m)
+        }
+        if not kinds.is_empty() {
+            var names = List<String>()
+            for (n, _) in kinds {
+                names.push(n.copy())
+            }
+            names.sort()
+            var m = Line()
+            for n in names {
+                m.insert(n.copy(), whole(kinds.get(n) ?? 0))
+            }
+            var l = Line()
+            l.insert("see", Json.Str("many blocks"))
+            l.insert("now", Json.Object(m))
+            out.push(l)
+        }
+        self.touched.clear()
+        self.heard.clear()
+        return out
+    }
+
+    // Answers what came and writes it down.
+    pub fn handle(mut self, net: Net, d: mut Decoder) {
+        loop {
+            let body = match self.codec.next() {
+                ok(some(b)) => b,
+                ok(none) => return,
+                err(e) => {
+                    self.trouble("it was sent what isn't a packet: {e}")
+                    self.close(net)
+                    return
+                },
+            }
+            var r = Reader.new(body)
+            let id = match r.varint() {
+                ok(v) => usize.wrap(v),
+                err(_) => return,
+            }
+            let names = packet_names(self.state, Bound.Clientbound)
+            if id >= names.len() {
+                self.trouble("it was sent a packet with the unknown ID {id}")
+                continue
+            }
+            let name = names[id].copy()
+            if let err(e) = self.take(net, name, mut r, mut d) {
+                var m = Line()
+                m.insert("unread", Json.Str(e.message.copy()))
+                self.event(name, m)
+            }
+        }
+    }
+
+    fn take(mut self, net: Net, name: String, r: mut Reader, d: mut Decoder) ! DecodeError {
+        match self.state {
+            State.Login => try self.login(net, name, mut r),
+            State.Configuration => try self.configure(net, name, mut r, mut d),
+            State.Play => try self.play(net, name, mut r, mut d),
+            _ => {},
+        }
+    }
+
+    fn login(mut self, net: Net, name: String, r: mut Reader) ! DecodeError {
+        if name == "setup_compression" {
+            self.compression = try r.varint()
+        } else if name == "login_finished" {
+            let done = try ClientboundLoginFinished.read(mut r)
+            self.send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+            if (done.options & FLAG_COMPRESSION) != 0 and self.compression >= 0 {
+                self.codec.start_compression(self.compression)
+            }
+            self.state = State.Configuration
+            self.tell(net, "brand", "\u{7}vanilla")
+            let info = ClientInformation { language: "en_us", view_distance: 4, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false, allows_listing: true, particle_status: ParticleStatus.All }
+            self.send(net, packet(ServerboundClientInformation { information: info }, State.Configuration))
+        } else if name == "login_disconnect" {
+            let said = try r.string(262144)
+            var m = Line()
+            m.insert("text", match parse(said) {
+                ok(v) => v,
+                err(_) => Json.Str(said.copy()),
+            })
+            self.event("disconnect", m)
+        } else if name == "key" {
+            self.trouble("the server asks for a real account")
+        }
+    }
+
+    fn configure(mut self, net: Net, name: String, r: mut Reader, d: mut Decoder) ! DecodeError {
+        match name {
+            "select_known_packs" => self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: game_version() }] }, State.Configuration)),
+            "registry_data" => {
+                let data = try ClientboundRegistryData.read(mut r)
+                var names = List<String>()
+                for e in data.entries {
+                    names.push(e.id.to_string())
+                }
+                d.keep_registry(data.registry.to_string(), names)
+            },
+            "finish_configuration" => {
+                self.send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
+                self.state = State.Play
+            },
+            "code_of_conduct" => self.send(net, packet(ServerboundAcceptCodeOfConduct {}, State.Configuration)),
+            "keep_alive" => {
+                let challenge = try r.i64()
+                self.send(net, packet(ServerboundKeepAlive { challenge: challenge }, State.Configuration))
+            },
+            "ping" => {
+                let token = try r.i32()
+                self.send(net, packet(ServerboundPong { token: token }, State.Configuration))
+            },
+            "update_tags" | "update_enabled_features" => {},
+            _ => try self.shared(net, name, mut r, State.Configuration),
+        }
+    }
+
+    // The packets configuration and play share.
+    fn shared(mut self, net: Net, name: String, r: mut Reader, state: State) ! DecodeError {
+        var m = Line()
+        match name {
+            "disconnect" => m.insert("text", component_tag(try r.nbt(Accounter.unlimited()))),
+            "resource_pack_push" => {
+                let p = try ClientboundResourcePackPush.read(mut r)
+                m.insert("url", Json.Str(p.url.copy()))
+                m.insert("hash", Json.Str(p.hash.copy()))
+                m.insert("required", Json.Bool(p.required))
+                if let c = p.prompt {
+                    m.insert("text", component(c))
+                }
+                // As a player who takes every pack, whether there's one at the address or not.
+                self.send(net, packet(ServerboundResourcePack { pack: p.pack, action: ResourcePackAction.Accepted }, state))
+                self.send(net, packet(ServerboundResourcePack { pack: p.pack, action: ResourcePackAction.Downloaded }, state))
+                self.send(net, packet(ServerboundResourcePack { pack: p.pack, action: ResourcePackAction.SuccessfullyLoaded }, state))
+            },
+            "resource_pack_pop" => m.insert("all", Json.Bool(not (try r.bool()))),
+            "custom_payload" => {
+                let p = try ClientboundCustomPayload.read(mut r)
+                m.insert("channel", Json.Str(p.channel.to_string()))
+                m.insert("bytes", Json.Str(hex(p.payload)))
+                if p.channel.to_string() == "minecraft:register" {
+                    // It listens to whatever the server names.
+                    self.send(net, packet(ServerboundCustomPayload { channel: p.channel.copy(), payload: p.payload.copy() }, state))
+                }
+            },
+            "transfer" => {
+                let t = try ClientboundTransfer.read(mut r)
+                m.insert("to", Json.Str("{t.host}:{t.port}"))
+            },
+            "cookie_request" => {
+                m.insert("key", Json.Str(try r.string(32767)))
+            },
+            "show_dialog" => {
+                let h = try DialogHolder.read(mut r)
+                m.insert("dialog", match h.inline {
+                    some(tag) => dialog(tag),
+                    none => Json.Str("number {h.id - 1}"),
+                })
+            },
+            _ => {
+                if r.left() > 0 {
+                    m.insert("bytes", Json.Str(hex(r.rest())))
+                }
+            },
+        }
+        self.event(name, m)
+    }
+
+    fn play(mut self, net: Net, name: String, r: mut Reader, d: mut Decoder) ! DecodeError {
+        if silent(name) {
+            if name == "level_chunk_with_light" {
+                self.arrive(net)
+            } else if name == "block_changed_ack" {
+                self.acked = true
+            }
+            return
+        }
+        var m = Line()
+        match name {
+            "keep_alive" => {
+                let challenge = try r.i64()
+                self.send(net, packet(ServerboundKeepAlive { challenge: challenge }, State.Play))
+                return
+            },
+            "ping" => {
+                let token = try r.i32()
+                self.send(net, packet(ServerboundPong { token: token }, State.Play))
+                return
+            },
+            "chunk_batch_finished" => {
+                self.send(net, packet(ServerboundChunkBatchReceived { desired_chunks_per_tick: 25.0 }, State.Play))
+                self.arrive(net)
+                return
+            },
+            "start_configuration" => {
+                self.send(net, packet(ServerboundConfigurationAcknowledged {}, State.Play))
+                self.state = State.Configuration
+                self.ready = false
+            },
+            "login" => {
+                let p = try ClientboundLogin.read(mut r)
+                self.id = p.player_id
+                self.world = p.spawn.dimension.to_string()
+                self.ready = false
+                let world = self.world.copy()
+                self.set("world", Json.Str(world))
+                self.set("game mode", Json.Str("{p.spawn.game_type}".to_lower_root()))
+                return
+            },
+            "respawn" => {
+                let p = try ClientboundRespawn.read(mut r)
+                self.world = p.spawn.dimension.to_string()
+                self.leave_world()
+                m.insert("world", Json.Str(self.world.copy()))
+                m.insert("keeps", whole(i32(p.data_to_keep)))
+                let world = self.world.copy()
+                self.set("world", Json.Str(world))
+                self.set("game mode", Json.Str("{p.spawn.game_type}".to_lower_root()))
+            },
+            "system_chat" => {
+                m.insert("text", component_tag(try r.nbt(Accounter.unlimited())))
+                if try r.bool() {
+                    self.event("set_action_bar_text", m)
+                    return
+                }
+            },
+            "set_action_bar_text" | "set_title_text" | "set_subtitle_text" => m.insert("text", component_tag(try r.nbt(Accounter.unlimited()))),
+            "player_combat_kill" => {
+                _ = try r.varint()
+                m.insert("text", component_tag(try r.nbt(Accounter.unlimited())))
+                self.dead = true
+                self.path.clear()
+            },
+            "player_chat" => {
+                let p = try ClientboundPlayerChat.read(mut r)
+                m.insert("from", Json.Str(self.player(p.sender)))
+                m.insert("said", Json.Str(p.body.content.copy()))
+                if let c = p.unsigned_content {
+                    m.insert("text", component(c))
+                }
+                m.insert("type", d.entry("chat_type", p.chat_type.chat_type))
+                m.insert("name", component(p.chat_type.name))
+                if let t = p.chat_type.target_name {
+                    m.insert("to", component(t))
+                }
+            },
+            "disguised_chat" => {
+                let p = try ClientboundDisguisedChat.read(mut r)
+                m.insert("text", component(p.message))
+                m.insert("type", d.entry("chat_type", p.chat_type.chat_type))
+                m.insert("name", component(p.chat_type.name))
+                if let t = p.chat_type.target_name {
+                    m.insert("to", component(t))
+                }
+            },
+            "clear_titles" => m.insert("reset", Json.Bool(try r.bool())),
+            "set_titles_animation" => {
+                let t = try ClientboundSetTitlesAnimation.read(mut r)
+                m.insert("ticks", Json.Str("{t.fade_in} {t.stay} {t.fade_out}"))
+            },
+            "sound" => {
+                let s = try ClientboundSound.read(mut r)
+                d.sound(mut m, s.sound)
+                m.insert("category", category(s.source))
+                m.insert("at", spot(f64(s.x) / 8.0, f64(s.y) / 8.0, f64(s.z) / 8.0))
+                m.insert("volume", rounded(f64(s.volume), 3))
+                m.insert("pitch", rounded(f64(s.pitch), 3))
+            },
+            "sound_entity" => {
+                let s = try ClientboundSoundEntity.read(mut r)
+                d.sound(mut m, s.sound)
+                m.insert("category", category(s.source))
+                m.insert("from", Json.Str(self.label(s.entity)))
+                m.insert("volume", rounded(f64(s.volume), 3))
+                m.insert("pitch", rounded(f64(s.pitch), 3))
+            },
+            "stop_sound" => {
+                let s = try StoppedSounds.read(mut r)
+                m.insert("sound", if let n = s.sound { Json.Str(n.copy()) } else { Json.Null })
+                m.insert("category", if s.source < 0 { Json.Null } else { category(s.source) })
+            },
+            "level_particles" => {
+                let p = try d.particle(mut r)
+                m.insert("particle", p)
+                _ = try r.bool()
+                _ = try r.bool()
+                let x = try r.f64()
+                let y = try r.f64()
+                let z = try r.f64()
+                m.insert("at", spot(x, y, z))
+                let spread = "{rounded(f64(try r.f32()), 3)} {rounded(f64(try r.f32()), 3)} {rounded(f64(try r.f32()), 3)}"
+                let speed = "{rounded(f64(try r.f32()), 3)} {rounded(f64(try r.f32()), 3)} {rounded(f64(try r.f32()), 3)}"
+                m.insert("spread", Json.Str(spread))
+                m.insert("speed", Json.Str(speed))
+                m.insert("count", whole(try r.varint()))
+            },
+            "player_position" => {
+                let p = try ClientboundPlayerPosition.read(mut r)
+                self.moved_to(p)
+                m.insert("at", spot(self.x, self.y, self.z))
+                m.insert("turned", Json.Str("{rounded(f64(self.yaw), 1)} {rounded(f64(self.pitch), 1)}"))
+            },
+            "player_rotation" => {
+                let p = try ClientboundPlayerRotation.read(mut r)
+                self.yaw = if p.relative_y { self.yaw + p.y_rot } else { p.y_rot }
+                self.pitch = if p.relative_x { self.pitch + p.x_rot } else { p.x_rot }
+                self.say_way(net)
+                m.insert("turned", Json.Str("{rounded(f64(self.yaw), 1)} {rounded(f64(self.pitch), 1)}"))
+            },
+            "command_suggestions" => {
+                let s = try ClientboundCommandSuggestions.read(mut r)
+                var texts = List<String>()
+                var list = List<Json>()
+                for e in s.suggestions {
+                    texts.push(e.text.copy())
+                    if let tip = e.tooltip {
+                        var entry = Line()
+                        entry.insert("complete", Json.Str(e.text.copy()))
+                        entry.insert("tooltip", component(tip))
+                        list.push(Json.Object(entry))
+                    } else {
+                        list.push(Json.Str(e.text.copy()))
+                    }
+                }
+                self.completions.insert(s.request, texts)
+                m.insert("from", whole(s.start))
+                m.insert("length", whole(s.length))
+                m.insert("suggestions", Json.Array(list))
+            },
+            "commands" => {
+                self.learn_commands(d, try ClientboundCommands.read(mut r))
+                return
+            },
+            "damage_event" => {
+                let id = try r.varint()
+                let kind = try r.varint()
+                let cause = try r.varint()
+                m.insert("who", Json.Str(self.label(id)))
+                m.insert("damage", d.entry("damage_type", kind))
+                m.insert("by", if cause == 0 { Json.Null } else { Json.Str(self.label(cause - 1)) })
+            },
+            "entity_event" => {
+                let id = try r.i32()
+                let event = try r.i8()
+                m.insert("who", Json.Str(self.label(id)))
+                m.insert("event", whole(i32(event)))
+            },
+            "animate" => {
+                let id = try r.varint()
+                let action = try r.u8()
+                if id == self.id and action == 0 {
+                    self.asleep = false
+                }
+                m.insert("who", Json.Str(self.label(id)))
+                m.insert("action", whole(i32(action)))
+            },
+            "hurt_animation" => m.insert("who", Json.Str(self.label(try r.varint()))),
+            "swing_animation" => {
+                let id = try r.varint()
+                m.insert("who", Json.Str(self.label(id)))
+                m.insert("hand", whole(try r.varint()))
+            },
+            "take_item_entity" => {
+                let item = try r.varint()
+                let by = try r.varint()
+                m.insert("what", Json.Str(self.label(item)))
+                m.insert("by", Json.Str(self.label(by)))
+                m.insert("count", whole(try r.varint()))
+            },
+            "level_event" => {
+                let kind = try r.i32()
+                let p = BlockPos.unpack(try r.i64())
+                let data = try r.i32()
+                m.insert("kind", whole(kind))
+                m.insert("at", place(p))
+                m.insert("data", if kind == 2001 { d.block(data) } else { whole(data) })
+            },
+            "block_event" => {
+                let p = BlockPos.unpack(try r.i64())
+                let a = try r.u8()
+                let b = try r.u8()
+                m.insert("at", place(p))
+                m.insert("block", d.entry("block", try r.varint()))
+                m.insert("numbers", Json.Str("{a} {b}"))
+            },
+            "explode" => {
+                let x = try r.f64()
+                let y = try r.f64()
+                let z = try r.f64()
+                m.insert("at", spot(x, y, z))
+                m.insert("radius", rounded(f64(try r.f32()), 2))
+            },
+            "open_book" => m.insert("hand", whole(try r.varint())),
+            "open_sign_editor" => {
+                let p = BlockPos.unpack(try r.i64())
+                self.sign = some(p)
+                m.insert("at", place(p))
+                m.insert("side", whole(try r.varint()))
+            },
+            "cooldown" => {
+                m.insert("of", Json.Str(try r.string(32767)))
+                m.insert("ticks", whole(try r.varint()))
+            },
+            "game_event" => {
+                let event = try r.u8()
+                let param = try r.f32()
+                if event == 3 {
+                    self.set("game mode", Json.Str(match i32.saturate(f64(param)) {
+                        0 => String("survival"),
+                        1 => String("creative"),
+                        2 => String("adventure"),
+                        _ => String("spectator"),
+                    }))
+                    return
+                }
+                if event == 7 or event == 8 {
+                    // The rain and the thunder come and go a little each tick.
+                    self.set(if event == 7 { "weather rain" } else { "weather thunder" }, Json.Bool(param > 0.5))
+                    return
+                }
+                m.insert("event", whole(i32(event)))
+                m.insert("with", rounded(f64(param), 2))
+            },
+            "set_entity_motion" | "add_entity_motion" => {
+                let id = try r.varint()
+                if id != self.id {
+                    return
+                }
+                let (x, y, z) = try motion(mut r)
+                m.insert("by", spot(x, y, z))
+            },
+            "container_close" => {
+                _ = try r.varint()
+                self.menu = none
+                self.show_menu()
+            },
+            "open_screen" => {
+                let id = try r.varint()
+                let kind = try r.varint()
+                let title = component_tag(try r.nbt(Accounter.unlimited()))
+                self.show_menu()
+                let name_of = d.entry("menu", kind).as_str() ?? String()
+                m.insert("type", Json.Str(name_of.copy()))
+                m.insert("title", title.copy())
+                self.menu = some(Menu { id: id, kind: name_of, title: title })
+            },
+            "mount_screen_open" => {
+                let id = try r.varint()
+                self.show_menu()
+                m.insert("columns", whole(try r.varint()))
+                self.menu = some(Menu { id: id, kind: "mount", title: Json.Null })
+            },
+            "container_set_content" | "container_set_slot" | "container_set_data" | "set_cursor_item" | "set_player_inventory" => {
+                try self.contents(name, mut r, mut d)
+                return
+            },
+            "add_entity" | "remove_entities" | "set_entity_data" | "set_equipment" | "set_passengers" | "set_entity_link" | "update_attributes" | "update_mob_effect" | "remove_mob_effect" | "move_entity_pos" | "move_entity_pos_rot" | "move_entity_rot" | "entity_position_sync" | "teleport_entity" => {
+                try self.entity(name, mut r, mut d)
+                return
+            },
+            "set_objective" | "set_display_objective" | "set_score" | "reset_score" | "set_player_team" | "boss_event" | "tab_list" | "player_info_update" | "player_info_remove" => {
+                try self.around(name, mut r)
+                return
+            },
+            "set_health" | "set_experience" | "player_abilities" | "set_held_slot" | "block_update" | "section_blocks_update" | "block_entity_data" | "set_time" | "ticking_state" | "change_difficulty" | "set_default_spawn_position" | "map_item_data" | "set_border_size" | "set_border_lerp_size" | "set_border_center" | "set_border_warning_delay" | "set_border_warning_distance" => {
+                try self.shown(name, mut r, d)
+                return
+            },
+            _ => {
+                try self.shared(net, name, mut r, State.Play)
+                return
+            },
+        }
+        self.event(name, m)
+    }
+
+    fn player(self, id: Uuid) -> String {
+        if let name = self.players.find(id.to_string()) {
+            return name.copy()
+        }
+        return "a player who isn't listed"
+    }
+
+    fn leave_world(mut self) {
+        self.show_menu()
+        self.menu = none
+        self.entities.clear()
+        self.forget("block ")
+        self.forget("block-entity ")
+        self.forget("entity ")
+        self.forget("effect ")
+        self.path.clear()
+        self.waiting.clear()
+        self.waited = 0
+        self.ready = false
+        self.dead = false
+        self.asleep = false
+    }
+
+    // Writes down what the open menu shows, before it's gone.
+    fn show_menu(mut self) {
+        var keys = List<String>()
+        for (key, _) in self.touched {
+            if key.starts_with("slot ") or key.starts_with("menu-data ") {
+                keys.push(key.copy())
+            }
+        }
+        for key in keys {
+            let now = self.seen(key)
+            let before = if let t = self.touched.find(key) { t.before.copy() } else { Json.Null }
+            if now != before {
+                var m = Line()
+                m.insert("see", Json.Str(key.copy()))
+                m.insert("now", now)
+                self.notes.push(m)
+            }
+        }
+        self.forget("slot ")
+        self.forget("menu-data ")
+    }
+
+    // The key a slot of the menu that's open is written down under.
+    fn slot_key(self, container: i32, slot: i32) -> String {
+        if container != 0 {
+            if let m = self.menu {
+                let size = i32.wrap(m.size)
+                if slot >= size {
+                    return "inventory {slot - size + 9}"
+                }
+            }
+            return "slot {slot}"
+        }
+        return "inventory {slot}"
+    }
+
+    fn contents(mut self, name: String, r: mut Reader, d: mut Decoder) ! DecodeError {
+        match name {
+            "container_set_content" => {
+                let container = try r.varint()
+                self.state_id = try r.varint()
+                let n = try r.count(1000)
+                if container != 0 {
+                    if let m = mut self.menu {
+                        m.size = if n >= 36 { n - 36 } else { n }
+                        m.filled = true
+                    }
+                }
+                for i in 0..n {
+                    let item = try d.stack(mut r)
+                    let key = self.slot_key(container, i32.wrap(i))
+                    self.set(key, item)
+                }
+                self.set("cursor", try d.stack(mut r))
+            },
+            "container_set_slot" => {
+                let container = try r.varint()
+                self.state_id = try r.varint()
+                let slot = i32(try r.i16())
+                let item = try d.stack(mut r)
+                let key = self.slot_key(container, slot)
+                self.set(key, item)
+            },
+            "container_set_data" => {
+                _ = try r.varint()
+                let slot = try r.i16()
+                self.set("menu-data {slot}", whole(i32(try r.i16())))
+            },
+            "set_cursor_item" => self.set("cursor", try d.stack(mut r)),
+            _ => {
+                let slot = try r.varint()
+                let item = try d.stack(mut r)
+                // The inventory's own numbers, as its menu numbers them.
+                let at = if slot < 9 {
+                    slot + 36
+                } else if slot >= 36 and slot < 40 {
+                    44 - slot
+                } else if slot == 40 {
+                    45
+                } else {
+                    slot
+                }
+                self.set("inventory {at}", item)
+            },
+        }
+    }
+
+    fn entity(mut self, name: String, r: mut Reader, d: mut Decoder) ! DecodeError {
+        if name == "remove_entities" {
+            let n = try r.count(100000)
+            for _ in 0..n {
+                let id = try r.varint()
+                if let e = self.entities.remove(id) {
+                    self.set("entity {e.label} here", Json.Null)
+                    self.forget("entity {e.label} ")
+                }
+            }
+            return
+        }
+        if name == "set_entity_link" {
+            let from = try r.i32()
+            let to = try r.i32()
+            let who = self.label(from)
+            let by = self.label(to)
+            self.set("entity {who} leashed", if to == 0 { Json.Null } else { Json.Str(by) })
+            return
+        }
+        let id = try r.varint()
+        if name == "add_entity" {
+            let uuid = try r.uuid()
+            let kind = ((d.entry("entity_type", try r.varint())).as_str() ?? String()).trim_prefix("minecraft:").copy()
+            let x = try r.f64()
+            let y = try r.f64()
+            let z = try r.f64()
+            _ = try motion(mut r)
+            let pitch = turned(try r.i8())
+            let yaw = turned(try r.i8())
+            _ = try r.i8()
+            let data = try r.varint()
+            let label = if kind == "player" {
+                self.player(uuid)
+            } else {
+                let n = (self.counts.get(kind) ?? 0) + 1
+                self.counts.insert(kind.copy(), n)
+                "{kind}#{n}"
+            }
+            self.entities.insert(id, Entity { label: label.copy(), kind: kind.copy(), x: x, y: y, z: z, yaw: yaw, pitch: pitch, moved: true })
+            self.set("entity {label} here", match kind {
+                "falling_block" => d.block(data),
+                "item_frame" | "glow_item_frame" | "painting" => Json.Str("facing {data}"),
+                _ => Json.Bool(true),
+            })
+            return
+        }
+        let label = self.label(id)
+        match name {
+            "set_entity_data" => {
+                let data = try d.entity_data(mut r)
+                for (key, value) in data {
+                    if id == self.id and key.starts_with("6 pose") {
+                        self.asleep = value == Json.Int(2)
+                    }
+                    self.set("entity {label} data {key}", value.copy())
+                }
+            },
+            "set_equipment" => {
+                loop {
+                    let b = try r.u8()
+                    self.set("entity {label} wears {b & 127}", try d.stack(mut r))
+                    if b & 128 == 0 {
+                        break
+                    }
+                }
+            },
+            "set_passengers" => {
+                let n = try r.count(1000)
+                var names = List<Json>()
+                for _ in 0..n {
+                    names.push(Json.Str(self.label(try r.varint())))
+                }
+                self.set("entity {label} carries", if names.is_empty() { Json.Null } else { Json.Array(names) })
+            },
+            "update_attributes" => {
+                let n = try r.count(1000)
+                for _ in 0..n {
+                    let attribute = d.entry("attribute", try r.varint())
+                    var value = "{rounded(try r.f64(), 4)}"
+                    let k = try r.count(1000)
+                    var parts = List<String>()
+                    for _ in 0..k {
+                        let by = try r.string(32767)
+                        let amount = try r.f64()
+                        let operation = try r.varint()
+                        parts.push(" {by} {rounded(amount, 4)} {operation}")
+                    }
+                    parts.sort()
+                    for p in parts {
+                        value.push_str(p)
+                    }
+                    self.set("entity {label} attribute {attribute.as_str() ?? String()}", Json.Str(value))
+                }
+            },
+            "update_mob_effect" => {
+                let effect = d.entry("mob_effect", try r.varint())
+                let amplifier = try r.varint()
+                let ticks = try r.varint()
+                let flags = try r.i8()
+                self.set("effect {label} {effect.as_str() ?? String()}", Json.Str("level {amplifier + 1}, {ticks} ticks, flags {flags & 7}"))
+            },
+            "remove_mob_effect" => {
+                let effect = d.entry("mob_effect", try r.varint())
+                self.set("effect {label} {effect.as_str() ?? String()}", Json.Null)
+            },
+            _ => {
+                if let e = mut self.entities.find(id) {
+                    try move(mut e, name, mut r)
+                }
+            },
+        }
+    }
+
+    // What's around the world: the sidebar, teams, boss bars and the list of players.
+    fn around(mut self, name: String, r: mut Reader) ! DecodeError {
+        match name {
+            "set_objective" => {
+                let o = try ClientboundSetObjective.read(mut r)
+                if o.body.method == 1 {
+                    self.set("objective {o.name}", Json.Null)
+                    self.forget("score {o.name} ")
+                    return
+                }
+                var m = Line()
+                m.insert("title", component_tag(o.body.display_name))
+                if o.body.hearts {
+                    m.insert("hearts", Json.Bool(true))
+                }
+                number_format(mut m, o.body.format)
+                self.set("objective {o.name}", Json.Object(m))
+            },
+            "set_display_objective" => {
+                let p = try ClientboundSetDisplayObjective.read(mut r)
+                self.set("display {p.slot}", if p.objective.is_empty() { Json.Null } else { Json.Str(p.objective.copy()) })
+            },
+            "set_score" => {
+                let s = try ClientboundSetScore.read(mut r)
+                var m = Line()
+                m.insert("score", whole(s.value.value))
+                if let t = s.value.display {
+                    m.insert("text", component_tag(t))
+                }
+                number_format(mut m, s.value.format)
+                self.set("score {s.objective} {s.owner}", Json.Object(m))
+            },
+            "reset_score" => {
+                let owner = try r.string(32767)
+                if try r.bool() {
+                    let objective = try r.string(32767)
+                    self.set("score {objective} {owner}", Json.Null)
+                } else {
+                    var gone = List<String>()
+                    for (key, _) in self.now {
+                        if key.starts_with("score ") and key.ends_with(" {owner}") {
+                            gone.push(key.copy())
+                        }
+                    }
+                    for key in gone {
+                        self.set(key, Json.Null)
+                    }
+                }
+            },
+            "set_player_team" => {
+                let t = try ClientboundSetPlayerTeam.read(mut r)
+                if t.body.method == 1 {
+                    self.set("team {t.name} looks", Json.Null)
+                    self.set("team {t.name} players", Json.Null)
+                    return
+                }
+                if let p = t.body.params {
+                    var m = Line()
+                    m.insert("title", component_tag(p.display_name))
+                    m.insert("prefix", component_tag(p.prefix))
+                    m.insert("suffix", component_tag(p.suffix))
+                    m.insert("rules", Json.Str("name tags {p.name_tags}, collision {p.collision}, color {p.color ?? -1}, options {p.options}"))
+                    self.set("team {t.name} looks", Json.Object(m))
+                }
+                if t.body.method != 2 {
+                    var players = List<String>()
+                    if t.body.method != 0 {
+                        if let Json.Array(old) = self.seen("team {t.name} players") {
+                            for o in old {
+                                players.push(o.as_str() ?? String())
+                            }
+                        }
+                    }
+                    for p in t.body.players {
+                        if t.body.method == 4 {
+                            players.retain(|q| q != p)
+                        } else if not players.contains(p) {
+                            players.push(p.copy())
+                        }
+                    }
+                    players.sort()
+                    var list = List<Json>()
+                    for p in players {
+                        list.push(Json.Str(p.copy()))
+                    }
+                    self.set("team {t.name} players", if list.is_empty() { Json.Null } else { Json.Array(list) })
+                }
+            },
+            "boss_event" => {
+                let b = try ClientboundBossEvent.read(mut r)
+                let id = b.bar.to_string()
+                if not self.bars.contains(id) {
+                    self.bars.insert(id.copy(), "boss-bar #{self.bars.len() + 1}")
+                }
+                let key = if let k = self.bars.find(id) { k.copy() } else { String() }
+                match b.operation {
+                    BossOperation.Add(s) => {
+                        self.set("{key} text", component(s.name))
+                        self.set("{key} progress", rounded(f64(s.progress), 3))
+                        self.set("{key} style", Json.Str("{s.color} {s.overlay}"))
+                        self.set("{key} flags", whole(i32(s.flags)))
+                    },
+                    BossOperation.Remove => {
+                        for part in ["text", "progress", "style", "flags"] {
+                            self.set("{key} {part}", Json.Null)
+                        }
+                    },
+                    BossOperation.Progress(p) => self.set("{key} progress", rounded(f64(p), 3)),
+                    BossOperation.Name(n) => self.set("{key} text", component(n)),
+                    BossOperation.Style(color, overlay) => self.set("{key} style", Json.Str("{color} {overlay}")),
+                    BossOperation.Properties(flags) => self.set("{key} flags", whole(i32(flags))),
+                }
+            },
+            "tab_list" => {
+                let t = try ClientboundTabList.read(mut r)
+                self.set("tab-header", component(t.header))
+                self.set("tab-footer", component(t.footer))
+            },
+            "player_info_remove" => {
+                let n = try r.count(100000)
+                for _ in 0..n {
+                    let who = self.player(try r.uuid())
+                    self.forget("tab {who} ")
+                    self.set("tab {who}", Json.Null)
+                }
+            },
+            _ => {
+                let p = try ClientboundPlayerInfoUpdate.read(mut r)
+                for e in p.info.entries {
+                    let id = e.id.to_string()
+                    if p.info.actions & ADD_PLAYER != 0 {
+                        self.players.insert(id.copy(), e.name.copy())
+                        var skins = List<Json>()
+                        for q in e.properties {
+                            skins.push(Json.Str("{q.name} {q.value}"))
+                        }
+                        self.set("tab {e.name}", if skins.is_empty() { Json.Bool(true) } else { Json.Array(skins) })
+                    }
+                    let who = self.player(e.id)
+                    if p.info.actions & UPDATE_GAME_MODE != 0 {
+                        self.set("tab {who} mode", Json.Str("{e.game_type}"))
+                    }
+                    if p.info.actions & UPDATE_LISTED != 0 {
+                        self.set("tab {who} listed", Json.Bool(e.listed))
+                    }
+                    if p.info.actions & UPDATE_DISPLAY_NAME != 0 {
+                        self.set("tab {who} text", if let c = e.display_name { component(c) } else { Json.Null })
+                    }
+                    if p.info.actions & UPDATE_LIST_ORDER != 0 {
+                        self.set("tab {who} order", if e.list_order == 0 { Json.Null } else { whole(e.list_order) })
+                    }
+                    if p.info.actions & UPDATE_HAT != 0 {
+                        self.set("tab {who} hat", Json.Bool(e.show_hat))
+                    }
+                }
+            },
+        }
+    }
+
+    // The player's own numbers and the world's.
+    fn shown(mut self, name: String, r: mut Reader, d: Decoder) ! DecodeError {
+        match name {
+            "set_health" => {
+                let health = try r.f32()
+                let food = try r.varint()
+                self.dead = health <= 0.0
+                self.set("health", rounded(f64(health), 2))
+                self.set("food", whole(food))
+            },
+            "set_experience" => {
+                let progress = try r.f32()
+                let level = try r.varint()
+                let total = try r.varint()
+                self.set("experience", Json.Str("level {level}, {total} in all, {rounded(f64(progress), 3)} of the next"))
+            },
+            "player_abilities" => {
+                let flags = try r.u8()
+                let flying = try r.f32()
+                let walking = try r.f32()
+                self.set("abilities", Json.Str("{flags} {flying} {walking}"))
+            },
+            "set_held_slot" => self.set("held-slot", whole(try r.varint())),
+            "block_update" => {
+                let p = BlockPos.unpack(try r.i64())
+                self.set("block {p.x} {p.y} {p.z}", d.block(try r.varint()))
+            },
+            "section_blocks_update" => {
+                let section = try r.i64()
+                let sx = i32.wrap(section >> 42)
+                let sy = i32.wrap((section << 44) >> 44)
+                let sz = i32.wrap((section << 22) >> 42)
+                let n = try r.count(4096)
+                for _ in 0..n {
+                    let v = try r.varlong()
+                    let x = sx * 16 + i32.wrap((v >> 8) & 15)
+                    let z = sz * 16 + i32.wrap((v >> 4) & 15)
+                    let y = sy * 16 + i32.wrap(v & 15)
+                    self.set("block {x} {y} {z}", d.block(i32.wrap(v >> 12)))
+                }
+            },
+            "block_entity_data" => {
+                let p = BlockPos.unpack(try r.i64())
+                _ = try r.varint()
+                let tag = try r.nbt(Accounter.unlimited())
+                self.set("block-entity {p.x} {p.y} {p.z}", Json.Str(tag.to_snbt()))
+            },
+            "set_time" => {
+                let t = try ClientboundSetTime.read(mut r)
+                for c in t.clocks {
+                    // One that runs is only said to run, as where it is depends on when it's asked.
+                    self.set("clock {c.clock}", Json.Str(if c.rate == 0.0 { "stopped at {c.total_ticks}" } else { "running {c.rate}" }))
+                }
+            },
+            "ticking_state" => {
+                let rate = try r.f32()
+                self.set("tick-rate", Json.Str("{rate}{if try r.bool() { ", frozen" } else { "" }}"))
+            },
+            "change_difficulty" => self.set("difficulty", whole(try r.varint())),
+            "set_default_spawn_position" => {
+                let world = try r.string(32767)
+                let p = BlockPos.unpack(try r.i64())
+                self.set("spawn", Json.Str("{world} {p.x} {p.y} {p.z}"))
+            },
+            "map_item_data" => {
+                let id = try r.varint()
+                let scale = try r.i8()
+                let locked = try r.bool()
+                if try r.bool() {
+                    // Its decorations, which can't be skipped without reading them.
+                    let n = try r.count(100000)
+                    var marks = List<Json>()
+                    for _ in 0..n {
+                        let kind = d.entry("map_decoration_type", try r.varint())
+                        let x = try r.i8()
+                        let y = try r.i8()
+                        let turn = try r.i8()
+                        let called = if try r.bool() { plain(component_tag(try r.nbt(Accounter.unlimited()))) } else { String() }
+                        marks.push(Json.Str("{kind.as_str() ?? String()} {x} {y} {turn} {called}"))
+                    }
+                    self.set("map {id} marks", Json.Array(marks))
+                }
+                self.set("map {id} is", Json.Str("scale {scale}{if locked { ", locked" } else { "" }}"))
+                let width = usize(try r.u8())
+                if width > 0 {
+                    let height = usize(try r.u8())
+                    let left = usize(try r.u8())
+                    let top = usize(try r.u8())
+                    let colors = try r.byte_array(16384)
+                    if not self.maps.contains(id) {
+                        var blank = List<u8>()
+                        blank.reserve(16384)
+                        for _ in 0..16384 {
+                            blank.push(0)
+                        }
+                        self.maps.insert(id, blank)
+                    }
+                    var digest = 14695981039346656037u64
+                    if let pixels = mut self.maps.find(id) {
+                        for (i, c) in colors.enumerate() {
+                            let at = left + i % width + (top + i / width) * 128
+                            if at < 16384 and i / width < height {
+                                pixels[at] = c
+                            }
+                        }
+                        for p in pixels {
+                            digest = (digest ^ u64(p)) * 1099511628211
+                        }
+                    }
+                    self.set("map {id} picture", Json.Str("{digest}"))
+                }
+            },
+            _ => self.set("border {name.trim_prefix("set_border_")}", Json.Str(hex(r.rest()))),
+        }
+    }
+
+    // Keeps the commands it may use, and writes down a plugin's whole.
+    fn learn_commands(mut self, d: Decoder, tree: own ClientboundCommands) {
+        let root = usize.wrap(tree.root)
+        if root >= tree.nodes.len() {
+            return
+        }
+        var plugins = List<String>()
+        var words = List<(String, i32)>()
+        for c in tree.nodes[root].children {
+            let i = usize.wrap(c)
+            if i < tree.nodes.len() {
+                if let NodeKind.Literal(word) = tree.nodes[i].kind {
+                    words.push((word.copy(), c))
+                    if let (space, bare) = word.split_once(":") {
+                        if not own_space(space) {
+                            plugins.push(bare)
+                            plugins.push(word.copy())
+                        }
+                    }
+                }
+            }
+        }
+        var gone = List<String>()
+        for (key, _) in self.now {
+            if key.starts_with("command ") {
+                gone.push(key.copy())
+            }
+        }
+        var own_words = List<String>()
+        for (word, at) in words {
+            if not plugins.contains(word) {
+                own_words.push(word.copy())
+                continue
+            }
+            let key = "command {word}"
+            gone.retain(|k| k != key)
+            self.set(key, node(tree, d, at, 7))
+        }
+        own_words.sort()
+        self.set("the server's commands", Json.Str(own_words.join(" ")))
+        for key in gone {
+            self.set(key, Json.Null)
+        }
+        self.commands = some(tree)
+    }
+
+    /// The commands of one plugin it may use, by the namespace they have.
+    pub fn commands_of(self, plugin: String) -> List<String> {
+        let start = "command {plugin.to_lower_root()}:"
+        var out = List<String>()
+        for (key, _) in self.now {
+            if key.starts_with(start) {
+                out.push(key[start.len()..])
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    /// The plugins' commands it may use, without their namespaces.
+    pub fn plugin_commands(self) -> List<String> {
+        var out = List<String>()
+        for (key, _) in self.now {
+            if key.starts_with("command ") and not key.contains(":") {
+                out.push(key[8..])
+            }
+        }
+        out.sort()
+        return out
+    }
+
+    // Answers the teleport that puts it in the world, and says it's there. That waits for the first
+    // chunk, as a server may move a player who's just joined once more before it, or for ten ticks,
+    // for a server that sends no chunk before the answer.
+    fn arrive(mut self, net: Net) {
+        if self.ready or self.waiting.is_empty() {
+            return
+        }
+        self.ready = true
+        for answer in self.waiting.copy() {
+            self.send(net, answer.copy())
+        }
+        self.waiting.clear()
+        self.say_where(net)
+        self.send(net, packet(ServerboundPlayerLoaded {}, State.Play))
+        // As a proxy's client, which a server only sends a plugin's messages for one to.
+        self.tell(net, "register", "bungeecord:main")
+        self.probe(net)
+    }
+
+    // Sends a plugin message of Minecraft's own.
+    fn tell(mut self, net: Net, channel: String, text: String) {
+        let message = packet(ServerboundCustomPayload { channel: Identifier { namespace: "minecraft", path: channel.copy() }, payload: text.to_bytes() }, self.state)
+        self.send(net, message)
+    }
+
+    // Goes where the server put it, and says so.
+    fn moved_to(mut self, p: ClientboundPlayerPosition) {
+        self.x = if p.relatives & 1 != 0 { self.x + p.x } else { p.x }
+        self.y = if p.relatives & 2 != 0 { self.y + p.y } else { p.y }
+        self.z = if p.relatives & 4 != 0 { self.z + p.z } else { p.z }
+        self.yaw = if p.relatives & 8 != 0 { self.yaw + p.y_rot } else { p.y_rot }
+        self.pitch = if p.relatives & 16 != 0 { self.pitch + p.x_rot } else { p.x_rot }
+        self.still = 0
+        self.path.clear()
+        // Answered with the next tick of its own: a server may answer an answer within the same tick
+        // with the same teleport, over and over until that tick ends.
+        self.waiting.push(packet(ServerboundAcceptTeleportation { teleport_id: p.teleport_id, x: self.x, y: self.y, z: self.z, y_rot: self.yaw, x_rot: self.pitch }, State.Play))
+    }
+
+    // Says where it is and which way it looks, or only that where it has said the first.
+    fn say_where(mut self, net: Net) {
+        if self.placed {
+            self.say_way(net)
+            return
+        }
+        self.placed = true
+        let p = packet(ServerboundMovePlayerPosRot { x: self.x, y: self.y, z: self.z, y_rot: self.yaw, x_rot: self.pitch, flags: if self.grounded { ON_GROUND } else { 0 } }, State.Play)
+        self.send(net, p)
+    }
+
+    // Says which way it looks.
+    fn say_way(mut self, net: Net) {
+        let p = packet(ServerboundMovePlayerRot { y_rot: self.yaw, x_rot: self.pitch, flags: if self.grounded { ON_GROUND } else { 0 } }, State.Play)
+        self.send(net, p)
+    }
+
+    // Asks about a block far out of reach, which does nothing but have the server answer with its
+    // next tick.
+    fn probe(mut self, net: Net) {
+        self.sequence += 1
+        let far = BlockPos { x: i32.saturate(self.x.floor()), y: 300, z: i32.saturate(self.z.floor()) }
+        let p = packet(ServerboundPlayerAction { action: 1, pos: far, direction: 1, sequence: self.sequence }, State.Play)
+        self.send(net, p)
+    }
+
+    pub fn walking(self) -> bool {
+        return not self.path.is_empty()
+    }
+
+    /// A tick of the client's.
+    pub fn tick(mut self, net: Net) {
+        self.acked = false
+        if not self.online or self.state != State.Play {
+            return
+        }
+        if not self.ready {
+            if not self.waiting.is_empty() {
+                self.waited += 1
+                if self.waited >= 10 {
+                    self.arrive(net)
+                }
+            }
+            return
+        }
+        self.still += 1
+        if not self.waiting.is_empty() {
+            for answer in self.waiting.copy() {
+                self.send(net, answer.copy())
+            }
+            self.waiting.clear()
+            self.placed = true
+        }
+        if not self.path.is_empty() and not self.placed {
+            let (x, y, z, grounded) = self.path.remove(0)
+            self.x = x
+            self.y = y
+            self.z = z
+            self.grounded = grounded
+            self.still = REMINDER
+        }
+        if self.still >= REMINDER and not self.placed {
+            self.still = 0
+            let at = packet(ServerboundMovePlayerPos { x: self.x, y: self.y, z: self.z, flags: if self.grounded { ON_GROUND } else { 0 } }, State.Play)
+            self.send(net, at)
+        }
+        self.send(net, packet(ServerboundClientTickEnd {}, State.Play))
+        self.placed = false
+        self.probe(net)
+    }
+
+    // What a player can do.
+
+    pub fn command(mut self, net: Net, text: String) {
+        self.send(net, packet(ServerboundChatCommand { command: text.copy() }, State.Play))
+    }
+
+    pub fn chat(mut self, net: Net, text: String, at: i64) {
+        self.send(net, packet(ServerboundChat { message: text.copy(), time_stamp: at, salt: 0, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+    }
+
+    /// Asks what may follow `text`, and gives the request's number.
+    pub fn complete(mut self, net: Net, text: String) -> i32 {
+        self.requests += 1
+        let p = packet(ServerboundCommandSuggestion { request: self.requests, command: text.copy() }, State.Play)
+        self.send(net, p)
+        return self.requests
+    }
+
+    /// Clicks a slot of the open menu, or of the inventory with none open: `left`, `right`,
+    /// `shift`, `drop` or `outside`.
+    pub fn click(mut self, net: Net, slot: i32, how: String) {
+        let id = if let m = self.menu { m.id } else { 0 }
+        let (button, input) = match how {
+            "right" => (1i8, 0),
+            "shift" => (0i8, 1),
+            "drop" => (0i8, 4),
+            _ => (0i8, 0),
+        }
+        // It claims that nothing changed and that it holds nothing now, so the server sends all
+        // that isn't so.
+        self.set("cursor", Json.Null)
+        let p = packet(ServerboundContainerClick { container_id: id, state_id: self.state_id, slot: i16.wrap(slot), button: button, input: input, rest: [0, 0] }, State.Play)
+        self.send(net, p)
+    }
+
+    pub fn close_menu(mut self, net: Net) {
+        let id = if let m = self.menu { m.id } else { 0 }
+        self.send(net, packet(ServerboundContainerClose { container_id: id }, State.Play))
+        self.show_menu()
+        self.menu = none
+    }
+
+    pub fn rename(mut self, net: Net, text: String) {
+        self.send(net, packet(ServerboundRenameItem { name: text.copy() }, State.Play))
+    }
+
+    /// Walks this far at this many blocks a tick.
+    pub fn walk(mut self, dx: f64, dz: f64, speed: f64) {
+        let far = (dx * dx + dz * dz).sqrt()
+        let steps = i32.saturate((far / speed).ceil())
+        for i in 1..=steps {
+            let part = f64(i) / f64(steps)
+            self.path.push((self.x + dx * part, self.y, self.z + dz * part, true))
+        }
+    }
+
+    /// Jumps where it stands, a tick at a time as the game moves a player.
+    pub fn jump(mut self) {
+        let y = self.y
+        for up in [0.42, 0.7532, 1.0013, 1.1661, 1.2492, 1.1768, 1.0244, 0.7967, 0.4952, 0.1212] {
+            self.path.push((self.x, y + up, self.z, false))
+        }
+        self.path.push((self.x, y, self.z, true))
+    }
+
+    /// Falls to `ground` from where it is.
+    pub fn fall(mut self, ground: f64) {
+        var y = self.y
+        var speed = 0.0
+        while y > ground {
+            speed = (speed - 0.08) * 0.98
+            y += speed
+            if y > ground {
+                self.path.push((self.x, y, self.z, false))
+            }
+        }
+        self.path.push((self.x, ground, self.z, true))
+    }
+
+    /// Comes down on the block it's a little above, as after a respawn.
+    pub fn land(mut self) {
+        self.path.push((self.x, self.y.floor(), self.z, true))
+    }
+
+    /// Holds these keys, or lets go of them: jump 16, sneak 32 and sprint 64.
+    pub fn hold(mut self, net: Net, key: u8, on: bool) {
+        self.keys = if on { self.keys | key } else { self.keys & ~key }
+        let keys = packet(ServerboundPlayerInput { flags: self.keys }, State.Play)
+        self.send(net, keys)
+        if key == 64 {
+            let run = packet(ServerboundPlayerCommand { entity_id: self.id, action: if on { 1 } else { 2 }, data: 0 }, State.Play)
+            self.send(net, run)
+        }
+    }
+
+    pub fn turn(mut self, net: Net, yaw: f64, pitch: f64) {
+        self.yaw = f32.nearest(yaw)
+        self.pitch = f32.nearest(pitch)
+        self.say_way(net)
+    }
+
+    pub fn hand(mut self, net: Net, slot: i32) {
+        self.send(net, packet(ServerboundSetCarriedItem { slot: i16.wrap(slot) }, State.Play))
+    }
+
+    /// Something done with a block or what's held, by `ServerboundPlayerAction`'s numbers.
+    pub fn act(mut self, net: Net, action: i32, at: BlockPos, face: u8) {
+        self.sequence += 1
+        let p = packet(ServerboundPlayerAction { action: action, pos: at, direction: face, sequence: self.sequence }, State.Play)
+        self.send(net, p)
+    }
+
+    pub fn swing(mut self, net: Net) {
+        self.send(net, packet(ServerboundPunch {}, State.Play))
+    }
+
+    pub fn use_on(mut self, net: Net, at: BlockPos, face: i32) {
+        self.sequence += 1
+        let p = packet(ServerboundUseItemOn { hand: 0, pos: at, direction: face, cursor_x: 0.5, cursor_y: if face == 1 { 1.0 } else { 0.5 }, cursor_z: 0.5, inside: false, border: false, sequence: self.sequence }, State.Play)
+        self.send(net, p)
+        self.swing(net)
+    }
+
+    pub fn use_item(mut self, net: Net) {
+        self.sequence += 1
+        let p = packet(ServerboundUseItem { hand: 0, sequence: self.sequence, y_rot: self.yaw, x_rot: self.pitch }, State.Play)
+        self.send(net, p)
+    }
+
+    pub fn attack(mut self, net: Net, id: i32) {
+        self.send(net, packet(ServerboundAttack { entity_id: id }, State.Play))
+        self.swing(net)
+    }
+
+    pub fn interact(mut self, net: Net, id: i32) {
+        self.send(net, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0, 0] }, State.Play))
+    }
+
+    pub fn respawn(mut self, net: Net) {
+        self.send(net, packet(ServerboundClientCommand { action: 0 }, State.Play))
+    }
+
+    pub fn leave_bed(mut self, net: Net) {
+        let p = packet(ServerboundPlayerCommand { entity_id: self.id, action: 0, data: 0 }, State.Play)
+        self.send(net, p)
+    }
+
+    pub fn write_sign(mut self, net: Net, text: String) {
+        if let at = self.sign {
+            self.sign = none
+            self.send(net, packet(ServerboundSignUpdate { pos: at, line0: text.copy(), line1: "second line", line2: String(), line3: "5", slot: 1 }, State.Play))
+        }
+    }
+
+    /// Answers a dialog's or a text's custom action.
+    pub fn custom(mut self, net: Net, id: String, payload: own Tag?) {
+        if let ok(action) = Identifier.parse(id) {
+            self.send(net, packet(ServerboundCustomClickAction { action: action, payload: ClickPayload { tag: payload } }, State.Play))
+        }
+    }
+}
+
+fn number_format(m: mut Line, format: NumberFormat?) {
+    if let f = format {
+        m.insert("number", Json.Str(if let p = f.payload { "{f.kind} {p.to_snbt()}" } else { "{f.kind}" }))
+    }
+}
+
+// Where an entity went.
+fn move(e: mut Entity, name: String, r: mut Reader) ! DecodeError {
+    e.moved = true
+    match name {
+        "move_entity_rot" => {
+            _ = try r.bool()
+            e.yaw = turned(try r.i8())
+            e.pitch = turned(try r.i8())
+        },
+        "entity_position_sync" => {
+            let kind = try r.varint()
+            if kind == 0 {
+                e.x = try r.f64()
+                e.y = try r.f64()
+                e.z = try r.f64()
+            } else {
+                let n = try r.count(1000)
+                for _ in 0..n {
+                    e.x = try r.f64()
+                    e.y = try r.f64()
+                    e.z = try r.f64()
+                    _ = try r.varint()
+                }
+                _ = try r.bool()
+            }
+            e.yaw = f64(try r.f32())
+            e.pitch = f64(try r.f32())
+        },
+        "teleport_entity" => {
+            _ = r.position()
+            let x = try r.f64()
+            let y = try r.f64()
+            let z = try r.f64()
+            _ = try r.f64()
+            _ = try r.f64()
+            _ = try r.f64()
+            let yaw = f64(try r.f32())
+            let pitch = f64(try r.f32())
+            let relatives = try r.i32()
+            e.x = if relatives & 1 != 0 { e.x + x } else { x }
+            e.y = if relatives & 2 != 0 { e.y + y } else { y }
+            e.z = if relatives & 4 != 0 { e.z + z } else { z }
+            e.yaw = if relatives & 8 != 0 { e.yaw + yaw } else { yaw }
+            e.pitch = if relatives & 16 != 0 { e.pitch + pitch } else { pitch }
+        },
+        _ => {
+            let steps = (try r.varint()) >> 1
+            if steps == 0 {
+                try step(mut e, mut r)
+            } else {
+                _ = try r.bool()
+                for _ in 0..steps {
+                    _ = try r.varint()
+                    try step(mut e, mut r)
+                }
+            }
+            if name == "move_entity_pos_rot" {
+                e.yaw = turned(try r.i8())
+                e.pitch = turned(try r.i8())
+            }
+        },
+    }
+}
+
+fn step(e: mut Entity, r: mut Reader) ! DecodeError {
+    e.x += f64(try r.i16()) / 4096.0
+    e.y += f64(try r.i16()) / 4096.0
+    e.z += f64(try r.i16()) / 4096.0
+}
+
+// A dialog as JSON, with the texts in it left as NBT writes them.
+fn dialog(tag: Tag) -> Json {
+    return match tag {
+        Tag.Compound(c) => {
+            var m = Line()
+            for (key, value) in c {
+                m.insert(key.copy(), dialog(value))
+            }
+            Json.Object(m)
+        },
+        Tag.List(l) => {
+            var out = List<Json>()
+            for v in l {
+                out.push(dialog(v))
+            }
+            Json.Array(out)
+        },
+        Tag.Str(s) => Json.Str(s.copy()),
+        _ => Json.Str(tag.to_snbt()),
+    }
+}
+
+/// A command and what may follow it. `deep` stops a tree that leads back to itself.
+fn node(tree: ClientboundCommands, d: Decoder, at: i32, deep: i32) -> Json {
+    let i = usize.wrap(at)
+    if deep == 0 or i >= tree.nodes.len() {
+        return Json.Str("and more")
+    }
+    var m = Line()
+    let n = tree.nodes[i].copy()
+    match n.kind {
+        NodeKind.Root => {},
+        NodeKind.Literal(word) => m.insert("word", Json.Str(word.copy())),
+        NodeKind.Argument { name, parser, properties, suggestions } => {
+            m.insert("argument", Json.Str(name.copy()))
+            m.insert("type", Json.Str("{d.entry("command_argument_type", parser).as_str() ?? String()} {hex(properties)}"))
+            if let s = suggestions {
+                m.insert("suggestions", d.entry("command_suggestion_type", s.kind))
+            }
+        },
+    }
+    if n.executable {
+        m.insert("runs", Json.Bool(true))
+    }
+    if n.restricted {
+        m.insert("restricted", Json.Bool(true))
+    }
+    if let to = n.redirect {
+        m.insert("as", whole(to))
+    }
+    if not n.children.is_empty() {
+        var after = List<(String, Json)>()
+        for c in n.children {
+            let j = node(tree, d, c, deep - 1)
+            after.push(("{j}", j))
+        }
+        after.sort_by(|a, b| a.0.cmp(b.0))
+        var list = List<Json>()
+        for (_, j) in after {
+            list.push(j.copy())
+        }
+        m.insert("then", Json.Array(list))
+    }
+    return Json.Object(m)
+}

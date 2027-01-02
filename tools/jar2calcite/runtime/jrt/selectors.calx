@@ -1,0 +1,479 @@
+module jrt.selectors
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CANCELLED_KEY_EXCEPTION, CLOSED_CHANNEL_EXCEPTION, CLOSED_SELECTOR_EXCEPTION, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_BLOCKING_MODE_EXCEPTION, ILLEGAL_SELECTOR_EXCEPTION, SELECTED_KEYS, SELECTION_KEY_IMPL, SELECTOR_IMPL, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.data.{Data}
+import jrt.iterators.{elements}
+import jrt.jobs.{IS_INTERRUPTED, NEVER, current, pause, until}
+import jrt.net_channels.{KEYS, SOCKET_OF, is_pending, is_server, is_shut, provider, server_ops, socket_ops, waits}
+import jrt.server_sockets as ports
+import jrt.sets.{add as set_add, contains as set_has, remove as set_remove, unmodifiable_set}
+import jrt.sockets
+import jrt.table.{Table}
+import jrt.vm.{Vm, Want}
+
+// `java.nio.channels.Selector`: a thread waits in one until any of many channels has something to do. What the server gets
+// comes between two ticks, so it wakes in the next one.
+
+// A Selector.
+const ALL: usize = 0
+const SELECTED: usize = 1
+const WAITING: usize = 2
+const IS_CLOSED: usize = 0
+const IS_WOKEN: usize = 1
+
+// A key.
+const CHANNEL: usize = 0
+const SELECTOR: usize = 1
+const ATTACHED: usize = 2
+const INTEREST: usize = 0
+const READY: usize = 1
+const IS_CANCELLED: usize = 2
+
+const OP_READ: i32 = 1
+const OP_WRITE: i32 = 4
+const OP_CONNECT: i32 = 8
+const OP_ACCEPT: i32 = 16
+
+//@ java/nio/channels/Selector.<init>()V
+//@ java/nio/channels/SelectionKey.<init>()V
+//@ java/nio/channels/spi/AbstractSelectionKey.<init>()V
+//@ java/nio/channels/spi/SelectorProvider.<init>()V
+pub fn nothing(_this: Ref) {
+}
+
+//@ java/nio/channels/Selector.open()Ljava/nio/channels/Selector;
+pub fn open(vm: mut Vm) -> Ref {
+    let made = vm.new_object(SELECTOR_IMPL)
+    let all = vm.new_with(HASH_SET, Data.Table(Table.new(false, -1)))
+    vm.put_r(made, ALL, all)
+    let chosen = vm.new_with(SELECTED_KEYS, Data.Table(Table.new(false, -1)))
+    vm.put_r(made, SELECTED, chosen)
+    return made
+}
+
+//@ java/nio/channels/spi/SelectorProvider.openSelector()Ljava/nio/channels/spi/AbstractSelector;
+pub fn provide(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return open(mut vm)
+}
+
+//@ java/nio/channels/Selector.provider()Ljava/nio/channels/spi/SelectorProvider;
+pub fn provider_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return provider(mut vm)
+}
+
+//@ java/nio/channels/Selector.isOpen()Z
+pub fn is_open(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_CLOSED)) == 0
+}
+
+fn check_open(vm: mut Vm, this: Ref) ! Thrown {
+    if not try is_open(vm, this) {
+        fail vm.raise_plain(CLOSED_SELECTOR_EXCEPTION)
+    }
+}
+
+//@ java/nio/channels/Selector.keys()Ljava/util/Set;
+pub fn keys(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_open(mut vm, this)
+    let all = vm.peek_r(this, ALL)
+    return try unmodifiable_set(mut vm, all)
+}
+
+//@ java/nio/channels/Selector.selectedKeys()Ljava/util/Set;
+pub fn selected(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try check_open(mut vm, this)
+    return vm.peek_r(this, SELECTED)
+}
+
+//@ calcite/SelectedKeys.add(Ljava/lang/Object;)Z
+//@ calcite/SelectedKeys.addAll(Ljava/util/Collection;)Z
+pub fn no_adding(vm: mut Vm, _this: Ref, _given: Ref) -> bool ! Thrown {
+    fail vm.raise_plain(UNSUPPORTED_OPERATION_EXCEPTION)
+}
+
+//@ java/nio/channels/Selector.wakeup()Ljava/nio/channels/Selector;
+pub fn wake(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, IS_WOKEN, 1)
+    return this
+}
+
+//@ java/nio/channels/Selector.close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    if not try is_open(vm, this) {
+        return
+    }
+    vm.put_i(this, IS_CLOSED, 1)
+    let all = vm.peek_r(this, ALL)
+    for key in try elements(mut vm, all) {
+        try let_go(mut vm, this, key)
+    }
+}
+
+// Registering.
+
+//@ java/nio/channels/SelectableChannel.keyFor(Ljava/nio/channels/Selector;)Ljava/nio/channels/SelectionKey;
+pub fn key_for(vm: mut Vm, channel: Ref, selector: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(channel, KEYS)
+    for key in try elements(mut vm, all) {
+        if vm.peek_r(key, SELECTOR) == selector {
+            return key
+        }
+    }
+    return NULL
+}
+
+//@ java/nio/channels/SelectableChannel.register(Ljava/nio/channels/Selector;I)Ljava/nio/channels/SelectionKey;
+pub fn register(vm: mut Vm, channel: Ref, selector: Ref, ops: i32) -> Ref ! Thrown {
+    return try register_with(mut vm, channel, selector, ops, NULL)
+}
+
+fn check_ops(vm: mut Vm, channel: Ref, ops: i32) ! Thrown {
+    let valid = if is_server(vm, channel) { server_ops(channel) } else { socket_ops(channel) }
+    if ops & ~valid != 0 {
+        fail vm.raise_plain(ILLEGAL_ARGUMENT_EXCEPTION)
+    }
+}
+
+//@ java/nio/channels/SelectableChannel.register(Ljava/nio/channels/Selector;ILjava/lang/Object;)Ljava/nio/channels/SelectionKey;
+pub fn register_with(vm: mut Vm, channel: Ref, selector: Ref, ops: i32, attached: Ref) -> Ref ! Thrown {
+    try vm.not_null(channel)
+    if is_shut(vm, channel) {
+        fail vm.raise_plain(CLOSED_CHANNEL_EXCEPTION)
+    }
+    try check_ops(mut vm, channel, ops)
+    if waits(vm, channel) {
+        fail vm.raise_plain(ILLEGAL_BLOCKING_MODE_EXCEPTION)
+    }
+    try vm.not_null(selector)
+    if not vm.is_a(selector, SELECTOR_IMPL) {
+        fail vm.raise_plain(ILLEGAL_SELECTOR_EXCEPTION)
+    }
+    try check_open(mut vm, selector)
+    let had = try key_for(mut vm, channel, selector)
+    if had != NULL {
+        try check_valid(mut vm, had)
+        vm.put_i(had, INTEREST, ops)
+        if attached != NULL {
+            vm.put_r(had, ATTACHED, attached)
+        }
+        return had
+    }
+    let key = vm.new_object(SELECTION_KEY_IMPL)
+    vm.put_r(key, CHANNEL, channel)
+    vm.put_r(key, SELECTOR, selector)
+    vm.put_r(key, ATTACHED, attached)
+    vm.put_i(key, INTEREST, ops)
+    let its = vm.peek_r(channel, KEYS)
+    _ = try (vm.hooks.add)(mut vm, its, key)
+    let all = vm.peek_r(selector, ALL)
+    _ = try set_add(mut vm, all, key)
+    return key
+}
+
+// Takes a key out of everything.
+fn let_go(vm: mut Vm, selector: Ref, key: Ref) ! Thrown {
+    vm.put_i(key, IS_CANCELLED, 1)
+    let all = vm.peek_r(selector, ALL)
+    _ = try set_remove(mut vm, all, key)
+    let chosen = vm.peek_r(selector, SELECTED)
+    _ = try set_remove(mut vm, chosen, key)
+    let channel = vm.peek_r(key, CHANNEL)
+    let its = vm.peek_r(channel, KEYS)
+    _ = try (vm.hooks.remove)(mut vm, its, key)
+}
+
+// Selecting.
+
+fn is_live(vm: Vm, key: Ref) -> bool {
+    return vm.peek_i(key, IS_CANCELLED) == 0 and vm.peek_i(vm.peek_r(key, SELECTOR), IS_CLOSED) == 0 and not is_shut(vm, vm.peek_r(key, CHANNEL))
+}
+
+// What a channel could do now, of what its key looks for.
+fn ready(vm: mut Vm, key: Ref) -> i32 {
+    if not is_live(vm, key) {
+        return 0
+    }
+    let wants = vm.peek_i(key, INTEREST)
+    let channel = vm.peek_r(key, CHANNEL)
+    let socket = vm.peek_r(channel, SOCKET_OF)
+    if wants == 0 {
+        return 0
+    }
+    if is_server(vm, channel) {
+        return if ports.is_acceptable(mut vm, socket) { wants & OP_ACCEPT } else { 0 }
+    }
+    if is_pending(vm, channel) {
+        return if wants & OP_CONNECT != 0 and sockets.is_settled(mut vm, socket) { OP_CONNECT } else { 0 }
+    }
+    if sockets.number_of(vm, socket) == 0 {
+        return 0
+    }
+    var can: i32 = 0
+    if wants & OP_READ != 0 and sockets.is_readable(mut vm, socket) {
+        can |= OP_READ
+    }
+    if wants & OP_WRITE != 0 and sockets.is_writable(mut vm, socket) {
+        can |= OP_WRITE
+    }
+    return can
+}
+
+fn all_keys(vm: mut Vm, selector: Ref) -> List<Ref> {
+    let all = vm.peek_r(selector, ALL)
+    return match elements(mut vm, all) {
+        ok(xs) => xs,
+        err(_) => [],
+    }
+}
+
+fn stirs(vm: mut Vm, selector: Ref, _n: i64) -> bool {
+    if vm.peek_i(selector, IS_CLOSED) != 0 or vm.peek_i(selector, IS_WOKEN) != 0 {
+        return true
+    }
+    let waiting = vm.peek_r(selector, WAITING)
+    if waiting != NULL and vm.peek_i(waiting, IS_INTERRUPTED) != 0 {
+        return true
+    }
+    for key in all_keys(mut vm, selector) {
+        if ready(mut vm, key) != 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether something comes from outside that the plugin asked for, for whose sake the server's own thread stands still. Those
+// who may connect to a port don't count.
+fn asks_outside(vm: mut Vm, selector: Ref) -> bool {
+    for key in all_keys(mut vm, selector) {
+        if is_live(vm, key) and not is_server(vm, vm.peek_r(key, CHANNEL)) {
+            return true
+        }
+    }
+    return false
+}
+
+// Takes out the keys that are over.
+fn sweep(vm: mut Vm, selector: Ref) ! Thrown {
+    for key in all_keys(mut vm, selector) {
+        if not is_live(vm, key) {
+            try let_go(mut vm, selector, key)
+        }
+    }
+}
+
+// Waits for so many milliseconds, for ever with 0 and not at all below that.
+//~ pausable
+fn wait_in(vm: mut Vm, this: Ref, millis: i64) ! Thrown {
+    if not vm.goes_on() {
+        try check_open(mut vm, this)
+        try sweep(mut vm, this)
+        let me = current(mut vm)
+        vm.put_r(this, WAITING, me)
+    }
+    if millis >= 0 {
+        let ends = until(mut vm, if millis == 0 { NEVER } else { millis.saturating_mul(1000000) })
+        // On the server's own thread it's outside whatever it waits for, as only a later tick could bring somebody.
+        let outside = asks_outside(mut vm, this) or not sockets.can_wait(mut vm)
+        _ = try pause(mut vm, Want { what: "a selector's channels", check: stirs, on: this, until: ends, outside: outside, breaks: false })
+    }
+    vm.put_r(this, WAITING, NULL)
+    vm.put_i(this, IS_WOKEN, 0)
+    try check_open(mut vm, this)
+}
+
+// Marks what's ready among the selected keys: how many have something new.
+fn choose(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    var n: i32 = 0
+    let chosen = vm.peek_r(this, SELECTED)
+    for key in all_keys(mut vm, this) {
+        let can = ready(mut vm, key)
+        if can == 0 {
+            continue
+        }
+        if try set_has(mut vm, chosen, key) {
+            let had = vm.peek_i(key, READY)
+            if had | can != had {
+                n += 1
+            }
+            vm.put_i(key, READY, had | can)
+        } else {
+            vm.put_i(key, READY, can)
+            _ = try set_add(mut vm, chosen, key)
+            n += 1
+        }
+    }
+    try sweep(mut vm, this)
+    return n
+}
+
+//@ java/nio/channels/Selector.select()I
+//~ pausable
+pub fn select(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try wait_in(mut vm, this, 0)
+    return try choose(mut vm, this)
+}
+
+//@ java/nio/channels/Selector.select(J)I
+//~ pausable
+pub fn select_for(vm: mut Vm, this: Ref, millis: i64) -> i32 ! Thrown {
+    try check_millis(mut vm, millis)
+    try wait_in(mut vm, this, millis)
+    return try choose(mut vm, this)
+}
+
+fn check_millis(vm: mut Vm, millis: i64) ! Thrown {
+    if millis < 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Negative timeout")
+    }
+}
+
+//@ java/nio/channels/Selector.selectNow()I
+//~ pausable
+pub fn select_now(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try wait_in(mut vm, this, -1)
+    return try choose(mut vm, this)
+}
+
+// Runs `action` on each key that has something to do.
+fn act(vm: mut Vm, this: Ref, action: Ref) -> i32 ! Thrown {
+    var n: i32 = 0
+    for key in all_keys(mut vm, this) {
+        let can = ready(mut vm, key)
+        if can == 0 {
+            continue
+        }
+        vm.put_i(key, READY, can)
+        n += 1
+        try (vm.hooks.accept)(mut vm, action, key)
+        try check_open(mut vm, this)
+    }
+    try sweep(mut vm, this)
+    return n
+}
+
+//@ java/nio/channels/Selector.select(Ljava/util/function/Consumer;)I
+//~ pausable
+pub fn select_act(vm: mut Vm, this: Ref, action: Ref) -> i32 ! Thrown {
+    try vm.not_null(action)
+    try wait_in(mut vm, this, 0)
+    return try act(mut vm, this, action)
+}
+
+//@ java/nio/channels/Selector.select(Ljava/util/function/Consumer;J)I
+//~ pausable
+pub fn select_act_for(vm: mut Vm, this: Ref, action: Ref, millis: i64) -> i32 ! Thrown {
+    try vm.not_null(action)
+    try check_millis(mut vm, millis)
+    try wait_in(mut vm, this, millis)
+    return try act(mut vm, this, action)
+}
+
+//@ java/nio/channels/Selector.selectNow(Ljava/util/function/Consumer;)I
+//~ pausable
+pub fn select_act_now(vm: mut Vm, this: Ref, action: Ref) -> i32 ! Thrown {
+    try vm.not_null(action)
+    try wait_in(mut vm, this, -1)
+    return try act(mut vm, this, action)
+}
+
+// `SelectionKey`.
+
+//@ java/nio/channels/SelectionKey.isValid()Z
+pub fn is_valid(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return is_live(vm, this)
+}
+
+fn check_valid(vm: mut Vm, this: Ref) ! Thrown {
+    if not try is_valid(vm, this) {
+        fail vm.raise_plain(CANCELLED_KEY_EXCEPTION)
+    }
+}
+
+//@ java/nio/channels/SelectionKey.cancel()V
+pub fn cancel(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, IS_CANCELLED, 1)
+}
+
+//@ java/nio/channels/SelectionKey.channel()Ljava/nio/channels/SelectableChannel;
+pub fn channel_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CHANNEL)
+}
+
+//@ java/nio/channels/SelectionKey.selector()Ljava/nio/channels/Selector;
+pub fn selector_of(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, SELECTOR)
+}
+
+//@ java/nio/channels/SelectionKey.attachment()Ljava/lang/Object;
+pub fn attachment(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ATTACHED)
+}
+
+//@ java/nio/channels/SelectionKey.attach(Ljava/lang/Object;)Ljava/lang/Object;
+pub fn attach(vm: mut Vm, this: Ref, given: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, ATTACHED)
+    vm.put_r(this, ATTACHED, given)
+    return had
+}
+
+//@ java/nio/channels/SelectionKey.interestOps()I
+pub fn interest(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try check_valid(mut vm, this)
+    return vm.peek_i(this, INTEREST)
+}
+
+//@ java/nio/channels/SelectionKey.interestOps(I)Ljava/nio/channels/SelectionKey;
+pub fn set_interest(vm: mut Vm, this: Ref, ops: i32) -> Ref ! Thrown {
+    try check_valid(mut vm, this)
+    let channel = vm.peek_r(this, CHANNEL)
+    try check_ops(mut vm, channel, ops)
+    vm.put_i(this, INTEREST, ops)
+    return this
+}
+
+//@ java/nio/channels/SelectionKey.interestOpsOr(I)I
+pub fn add_interest(vm: mut Vm, this: Ref, ops: i32) -> i32 ! Thrown {
+    let had = try interest(mut vm, this)
+    _ = try set_interest(mut vm, this, had | ops)
+    return had
+}
+
+//@ java/nio/channels/SelectionKey.interestOpsAnd(I)I
+pub fn keep_interest(vm: mut Vm, this: Ref, ops: i32) -> i32 ! Thrown {
+    let had = try interest(mut vm, this)
+    _ = try set_interest(mut vm, this, had & ops)
+    return had
+}
+
+//@ java/nio/channels/SelectionKey.readyOps()I
+pub fn ready_ops(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    try check_valid(mut vm, this)
+    return vm.peek_i(this, READY)
+}
+
+//@ java/nio/channels/SelectionKey.isReadable()Z
+pub fn is_readable(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try ready_ops(mut vm, this)) & OP_READ != 0
+}
+
+//@ java/nio/channels/SelectionKey.isWritable()Z
+pub fn is_writable(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try ready_ops(mut vm, this)) & OP_WRITE != 0
+}
+
+//@ java/nio/channels/SelectionKey.isConnectable()Z
+pub fn is_connectable(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try ready_ops(mut vm, this)) & OP_CONNECT != 0
+}
+
+//@ java/nio/channels/SelectionKey.isAcceptable()Z
+pub fn is_acceptable(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try ready_ops(mut vm, this)) & OP_ACCEPT != 0
+}

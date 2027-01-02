@@ -1,0 +1,262 @@
+module jrt.minecraft_worldgen
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{MINECRAFT_CLIMATE_SAMPLER, STRUCTURE_START, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entries.{entry_key}
+import jrt.minecraft_births.{unborn}
+import jrt.minecraft_blocks.{NUMBER, state_ref}
+import jrt.minecraft_chunk_places.{Sides, box_in, chunk_in, inside, new_box}
+import jrt.minecraft_ids.{id_in}
+import jrt.minecraft_levels.{OF}
+import jrt.minecraft_nbt.{new_tag}
+import jrt.minecraft_places.{new_block_pos, pos_of}
+import jrt.minecraft_registries.{BIOMES, entity_type_with, holder_of, thing_in}
+import jrt.minecraft_tiles.{load, new_input}
+import jrt.stack.{compound}
+import jrt.vm.{Vm}
+import jrt.world_state.{seed as seed_of}
+import jrt.worlds.{id_of, loaded, world_ref}
+import std.nbt.{Tag}
+
+// Features and structures. What they're placed into can be a world, or a level that a plugin made around
+// one to see each block before it's set. So the server only says what would be set, from the world as it
+// is, and every block, block entity and entity then goes through the calls of the level that was given.
+
+// A block that's put down as the server had it at the end: the clients and the neighbours hear of it, and
+// shapes stay as they are.
+const FLAGS: i32 = 19
+
+/// The world itself, for a level that's around one.
+fn world_level(vm: mut Vm, level: Ref) -> Ref ! Thrown {
+    try vm.not_null(level)
+    let real = try (vm.hooks.level_inside)(mut vm, level)
+    try vm.not_null(real)
+    return real
+}
+
+/// A block in the world, with all that comes of it.
+//@ net/minecraft/world/level/Level.setBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z
+pub fn set_block(vm: mut Vm, this: Ref, at: Ref, state: Ref, flags: i32) -> bool ! Thrown {
+    let id = try id_of(vm, try vm.get_r(this, OF))
+    let number = try vm.get_i(state, NUMBER)
+    try vm.not_null(at)
+    let (x, y, z) = pos_of(vm, at)
+    try loaded(mut vm, id, x >> 4, z >> 4)
+    return vm.host.lay(id, x, y, z, number, flags)
+}
+
+//@ net/minecraft/world/level/Level.setBlockAndUpdate(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Z
+pub fn set_and_tell(vm: mut Vm, this: Ref, at: Ref, state: Ref) -> bool ! Thrown {
+    return try set_block(mut vm, this, at, state, 3)
+}
+
+// The numbers in one of the fields of a look.
+fn numbers(look: Tag, name: str) -> List<i32> {
+    return if let IntArray(all) = look.get(name) ?? Tag.End { all.copy() } else { [] }
+}
+
+fn items(look: Tag, name: str) -> List<Tag> {
+    return if let List(all) = look.get(name) ?? Tag.End { all.copy() } else { [] }
+}
+
+// An entity's data without the UUIDs the server gave it to look at: each time it's placed is another one.
+fn unnamed(tag: Tag) -> Tag {
+    var all = compound(some(tag.copy()))
+    _ = all.remove("UUID")
+    let riders = items(tag, "Passengers")
+    if not riders.is_empty() {
+        all.insert("Passengers", Tag.List(riders.map(|r| unnamed(r))))
+    }
+    return Tag.Compound(all)
+}
+
+// Puts what the server says into the level, of a structure only what's in `within`.
+fn put(vm: mut Vm, level: Ref, real: Ref, look: Tag, within: Sides?) ! Thrown {
+    let set = vm.hooks.level_set_block
+    let blocks = numbers(look, "blocks")
+    for i in 0..blocks.len() / 4 {
+        let (x, y, z) = (blocks[i * 4], blocks[i * 4 + 1], blocks[i * 4 + 2])
+        if let box = within {
+            if not inside(box, x, y, z) {
+                continue
+            }
+        }
+        let at = new_block_pos(mut vm, x, y, z)
+        let state = state_ref(mut vm, blocks[i * 4 + 3])
+        _ = try set(mut vm, level, at, state, FLAGS)
+    }
+    let block_entity = vm.hooks.level_block_entity
+    for one in items(look, "data") {
+        let place = numbers(one, "pos")
+        if place.len() < 3 {
+            continue
+        }
+        if let box = within {
+            if not inside(box, place[0], place[1], place[2]) {
+                continue
+            }
+        }
+        let at = new_block_pos(mut vm, place[0], place[1], place[2])
+        let there = try block_entity(mut vm, level, at)
+        if there != NULL {
+            let data = try new_tag(mut vm, one.get("data") ?? Tag.Compound(LinkedMap()))
+            let input = try new_input(mut vm, NULL, NULL, data)
+            try load(mut vm, there, input)
+        }
+    }
+    let add = vm.hooks.level_add_entity
+    for one in items(look, "entities") {
+        let kind = entity_type_with(mut vm, (one.get("id") ?? Tag.End).as_str() ?? "")
+        if kind == NULL {
+            continue
+        }
+        let made = try unborn(mut vm, kind, real, unnamed(one))
+        try add(mut vm, level, made)
+    }
+}
+
+/// Grows or makes one at a place of a level. False where it wouldn't.
+//@ net/minecraft/world/level/levelgen/feature/Feature.place(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z = feature
+//@ net/minecraft/world/level/levelgen/placement/PlacedFeature.place(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z = placed_feature
+pub fn place_feature(vm: mut Vm, what: str, this: Ref, level: Ref, _generator: Ref, _random: Ref, at: Ref) -> bool ! Thrown {
+    let name = try entry_key(vm, this)
+    try vm.not_null(at)
+    let (x, y, z) = pos_of(vm, at)
+    let real = try world_level(mut vm, level)
+    let world = try id_of(vm, vm.peek_r(real, OF))
+    // It can go a chunk beyond its own.
+    for cx in (x >> 4) - 1..(x >> 4) + 2 {
+        for cz in (z >> 4) - 1..(z >> 4) + 2 {
+            try loaded(mut vm, world, cx, cz)
+        }
+    }
+    let look = vm.host.placing(world, what, name, (x, y, z), (x >> 4, z >> 4)) else return false
+    try put(mut vm, level, real, look, none)
+    return ((look.get("placed") ?? Tag.End).as_int() ?? 0) != 0
+}
+
+// Structures. A start's places: its world and the structure's ID, then its chunk, whether there is one, and
+// the box about it.
+const WORLD: usize = 0
+const NAME: usize = 1
+const START_X: usize = 0
+const START_Z: usize = 1
+const IS_VALID: usize = 2
+const BOX: usize = 3
+
+/// Where a structure would be if it started in a chunk, by the world's own seed. The predicate is asked for
+/// the biome in the middle of that chunk.
+//@ net/minecraft/world/level/levelgen/structure/Structure.generate(Lnet/minecraft/core/Holder;Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/core/RegistryAccess;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/world/level/biome/BiomeSource;Lnet/minecraft/world/level/biome/Climate$Sampler;Lnet/minecraft/world/level/levelgen/RandomState;Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager;JLnet/minecraft/world/level/ChunkPos;ILnet/minecraft/world/level/LevelHeightAccessor;Ljava/util/function/Predicate;)Lnet/minecraft/world/level/levelgen/structure/StructureStart;
+pub fn generate(vm: mut Vm, this: Ref, _holder: Ref, dimension: Ref, _registries: Ref, _generator: Ref, _biomes: Ref, _sampler: Ref, _random: Ref, _templates: Ref, seed: i64, chunk: Ref, _references: i32, _height: Ref, fits: Ref) -> Ref ! Thrown {
+    let name = try entry_key(vm, this)
+    let world = try id_in(vm, try vm.get_r(dimension, 1))
+    let (cx, cz) = try chunk_in(vm, chunk)
+    let made = vm.new_object(STRUCTURE_START)
+    let craft = world_ref(mut vm, world.copy())
+    vm.put_r(made, WORLD, craft)
+    let its_name = vm.new_text(name.copy())
+    vm.put_r(made, NAME, its_name)
+    vm.put_i(made, START_X, cx)
+    vm.put_i(made, START_Z, cz)
+    if (try seed_of(mut vm, craft)) != seed {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite makes a structure from the seed its world has, not from another")
+    }
+    try loaded(mut vm, world, cx, cz)
+    let biome = if let there = vm.host.look(world, cx * 16 + 8, 64, cz * 16 + 8, 0) { there.biome.copy() } else { String("minecraft:plains") }
+    let entry = thing_in(mut vm, BIOMES, biome)
+    let holder = holder_of(mut vm, entry)
+    if (try (vm.hooks.test_one)(mut vm, fits, holder)) == 0 {
+        return made
+    }
+    // A chunk it can't get to gives only the box.
+    let beside = if cx > 0 { cx - 1000 } else { cx + 1000 }
+    let look = vm.host.placing(world, "structure", name, (cx * 16, 0, cz * 16), (beside, cz)) else return made
+    let box = numbers(look, "box")
+    if box.len() == 6 {
+        vm.put_i(made, IS_VALID, 1)
+        for (i, n) in box.enumerate() {
+            vm.put_i(made, BOX + i, n)
+        }
+    }
+    return made
+}
+
+//@ net/minecraft/world/level/levelgen/structure/StructureStart.isValid()Z
+pub fn is_valid(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, IS_VALID)) != 0
+}
+
+fn box_of(vm: Vm, start: Ref) -> Sides {
+    return (vm.peek_i(start, BOX), vm.peek_i(start, BOX + 1), vm.peek_i(start, BOX + 2), vm.peek_i(start, BOX + 3), vm.peek_i(start, BOX + 4), vm.peek_i(start, BOX + 5))
+}
+
+//@ net/minecraft/world/level/levelgen/structure/StructureStart.getBoundingBox()Lnet/minecraft/world/level/levelgen/structure/BoundingBox;
+pub fn bounding_box(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let box = box_of(vm, this)
+    return new_box(mut vm, box)
+}
+
+/// Makes what's of it in one chunk, and only in the box. The chunks one after another make all of it.
+//@ net/minecraft/world/level/levelgen/structure/StructureStart.placeInChunk(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/StructureManager;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/world/level/levelgen/structure/BoundingBox;Lnet/minecraft/world/level/ChunkPos;)V
+pub fn place_in_chunk(vm: mut Vm, this: Ref, level: Ref, _manager: Ref, _generator: Ref, _random: Ref, within: Ref, chunk: Ref) ! Thrown {
+    if (try vm.get_i(this, IS_VALID)) == 0 {
+        return
+    }
+    let box = try box_in(vm, within)
+    let (cx, cz) = try chunk_in(vm, chunk)
+    let real = try world_level(mut vm, level)
+    let world = try id_of(vm, vm.peek_r(this, WORLD))
+    let all = box_of(vm, this)
+    // It reads what's around the chunk, as far as the structure goes.
+    for x in (cx - 1).max(all.0 >> 4)..(cx + 1).min(all.3 >> 4) + 1 {
+        for z in (cz - 1).max(all.2 >> 4)..(cz + 1).min(all.5 >> 4) + 1 {
+            try loaded(mut vm, world, x, z)
+        }
+    }
+    let name = try vm.text(vm.peek_r(this, NAME))
+    let at = (vm.peek_i(this, START_X) * 16, 0, vm.peek_i(this, START_Z) * 16)
+    let look = vm.host.placing(world, "structure", name, at, (cx, cz)) else return
+    try put(mut vm, level, real, look, some(box))
+}
+
+// What a structure is asked for with. The server has all of it by itself, so these only say whose it is.
+
+fn part(vm: mut Vm, class: i32, of: Ref) -> Ref ! Thrown {
+    try vm.not_null(of)
+    return vm.new_object(class)
+}
+
+//@ net/minecraft/server/level/ServerChunkCache.randomState()Lnet/minecraft/world/level/levelgen/RandomState; = #net/minecraft/world/level/levelgen/RandomState
+//@ net/minecraft/server/level/ServerLevel.structureManager()Lnet/minecraft/world/level/StructureManager; = #net/minecraft/world/level/StructureManager
+//@ net/minecraft/server/level/ServerLevel.getStructureTemplateManager()Lnet/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager; = #net/minecraft/world/level/levelgen/structure/templatesystem/StructureTemplateManager
+pub fn part_of(vm: mut Vm, class: i32, this: Ref) -> Ref ! Thrown {
+    return try part(mut vm, class, this)
+}
+
+//@ net/minecraft/world/level/levelgen/RandomState.createClimateSampler(Lnet/minecraft/world/level/levelgen/densityfunction/SamplerContext;)Lnet/minecraft/world/level/biome/Climate$Sampler;
+pub fn climate_sampler(vm: mut Vm, this: Ref, _context: Ref) -> Ref ! Thrown {
+    return try part(mut vm, MINECRAFT_CLIMATE_SAMPLER, this)
+}
+
+//@ net/minecraft/world/level/levelgen/densityfunction/SamplerContext.builder()Lnet/minecraft/world/level/levelgen/densityfunction/SamplerContext$Builder; = #net/minecraft/world/level/levelgen/densityfunction/SamplerContext$Builder
+pub fn sampler_builder(vm: mut Vm, class: i32) -> Ref {
+    return vm.new_object(class)
+}
+
+//@ net/minecraft/world/level/levelgen/densityfunction/SamplerContext$Builder.enableCaches()Lnet/minecraft/world/level/levelgen/densityfunction/SamplerContext$Builder;
+pub fn with_caches(vm: Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+//@ net/minecraft/world/level/levelgen/densityfunction/SamplerContext$Builder.build()Lnet/minecraft/world/level/levelgen/densityfunction/SamplerContext; = #net/minecraft/world/level/levelgen/densityfunction/SamplerContext
+pub fn sampler_context(vm: mut Vm, class: i32, this: Ref) -> Ref ! Thrown {
+    return try part(mut vm, class, this)
+}
+
+//@ net/minecraft/server/level/ServerLevel.getSeed()J
+pub fn level_seed(vm: mut Vm, this: Ref) -> i64 ! Thrown {
+    let world = try vm.get_r(this, OF)
+    return try seed_of(mut vm, world)
+}

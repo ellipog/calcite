@@ -106,7 +106,7 @@ Result: `bytes`. A VarInt count of recipe types followed by their VarInt registr
 
 ## data_pack_file
 
-Adds a file to this plugin's own data pack, `plugin/<id>`, as if the plugin had shipped it. Use it for files that depend on the plugin's config. It wins over a file the plugin ships at the same path, and a second call for a path replaces the first. The files are for this start only, so add them each time the plugin loads. Only for a plugin running native, as with a bundle's `data/`. A WASM plugin gets `unsupported`. With `require-trusted-plugins=true` they're left out unless the plugin is trusted. A plugin that adds files can't be reloaded live.
+Adds a file to this plugin's own data pack, `plugin/<id>`, as if the plugin had shipped it. Use it for files that depend on the plugin's config. It wins over a file the plugin ships at the same path, and a second call for a path replaces the first. The files are for this start only, so add them each time the plugin loads. Only for a plugin running native, as with a bundle's `data/`. A WASM plugin gets `unsupported`. With `require-trusted-plugins=true` they're left out unless the plugin is trusted. A plugin that adds files can't be reloaded live. `data_pack_put` makes a second pack instead, and WASM plugins can use it too.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -145,7 +145,7 @@ Returns 0 on success.
 
 ## advancement_list
 
-Lists the advancements the server has loaded, after every data pack is applied. Read all pages in one call, as a reload can change the list. Returns `bad_argument` for a malformed `after`, `not_found` if it is no longer loaded and `unsupported` in a call that can't reach the server's data.
+Lists the advancements the server has loaded, after every data pack is applied. Read all pages in one call, as a reload can change the list. Returns `bad_argument` for a malformed `after`, `not_found` if it is no longer loaded and `unsupported` in a call that can't reach the server's data. With `whole_world`, `advancement_ids` gives them all at once in the server scope.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -178,3 +178,268 @@ int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t 
 | `id` | `str` | The advancement ID. The namespace defaults to `minecraft`. |
 
 Result: `bytes`. An unnamed NBT compound. `id`, `parent` and `root` are strings, `children` and `criteria` lists of strings, and `requirements` a list of such lists, where one criterion of each is enough. `name` is the text component chat shows. `display` is a compound with `title`, `description`, `icon`, `frame` (`task`, `goal` or `challenge`), `background` and the byte flags `show_toast`, `announce_to_chat` and `hidden`. `parent` is missing for a root or if the parent isn't loaded, `root` if an ancestor isn't loaded, `display` if the advancement is never shown and `background` if there is none. Later versions can add fields.
+
+## advancement_ids
+
+Every advancement there is, those that only give recipes too, in one list. `advancement_list` gives the same IDs page by page as text, also in a region's call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 660 | 1.193 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An NBT list with the ID of each, in the order the server has them.
+
+## advancement_read
+
+What an advancement is: how it's shown, where it's in its tree and what it takes. `not_found` if there's none with this ID.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 661 | 1.193 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `id` | `str` | Its ID. The namespace defaults to `minecraft`. |
+
+Result: `bytes`. An NBT compound: `id`, `name` as chat shows it, `criteria`, a list of their names, `requirements`, a list of lists of them, one of each being enough, `parent` if it has one, `root` and `children`, by ID. One that's shown also has `display` with `title`, `description`, `icon`, `frame` (`task`, `goal` or `challenge`), `background` if it has one, `toast`, `announce`, `hidden`, `x` and `y`.
+
+## recipe_add
+
+Adds a recipe while the server runs. It's there until `/reload`, a restart or `recipe_remove`. `conflict` if there's one with its ID, and `bad_argument` if it isn't a recipe.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 682 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The recipe's ID, in any namespace. |
+| `recipe` | `bytes` | An NBT compound with the fields a data pack's recipe has. The result is a whole item stack with any components. An ingredient can be a compound with `calcite:exact`, a list of item stacks, to take only those. A smithing recipe's result has its base's components too, unless `calcite:copies` is false. A crafting, smithing or cooking recipe with `calcite:by_claim` true matches only where a `recipes` claim names it. |
+
+Returns 0 on success.
+
+## recipe_remove
+
+Takes a recipe away until `/reload` or a restart, a data pack's too. `not_found` if there's no such recipe.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 683 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The recipe's ID. |
+
+Returns 0 on success.
+
+## recipe_reset
+
+Puts the recipes back as the data packs have them, or takes every recipe away.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 684 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `empty` | `bool` | Whether to take every recipe away. |
+
+Returns 0 on success.
+
+## recipe_names
+
+The ID of every recipe, in the order the server matches them.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 685 | 1.193 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An NBT list of strings.
+
+## recipe_read
+
+A recipe, as `recipe_add` takes one. `not_found` if there's no such recipe.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 686 | 1.193 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The recipe's ID. |
+
+Result: `bytes`. An NBT compound with the recipe's fields.
+
+## recipe_match
+
+What a crafting grid would make, without crafting it. It uses the recipes as they were when the call began. `not_found` if it makes nothing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 687 | 1.193 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `width` | `i32` | The grid's width, 1 to 3. |
+| `height` | `i32` | The grid's height, 1 to 3. |
+| `items` | `bytes` | An NBT compound with the item stacks by slot, counted from 0 row by row. Leave empty slots out. |
+
+Result: `bytes`. An NBT compound with `recipe`, its ID, `result`, the item stack it makes, and `remaining`, the stacks left in the grid by slot, such as empty buckets.
+
+## advancement_load
+
+Adds an advancement while the server runs. The rest of the call can read it and grant it, and clients are told as the tick ends, with the toast if it's granted by then. `keep` says whether the world keeps it, in its data pack `bukkit`, as Paper does. One that isn't kept is there until `/reload` or a restart. `conflict` if there's one with its ID, and `bad_argument` if it isn't an advancement or, with `keep`, if its ID can't be a file's name.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 745 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `id` | `str` | Its ID. The namespace defaults to `minecraft`. |
+| `json` | `str` | The advancement, as a data pack's file has it. |
+| `keep` | `bool` | Whether the world keeps it. |
+
+Returns 0 on success.
+
+## advancement_remove
+
+Takes an advancement out of what the world keeps for `advancement_load`. As in Paper, it stays until `/reload` or a restart, so a player can still be granted it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 746 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `id` | `str` | Its ID. The namespace defaults to `minecraft`. |
+
+Result: `bool`. Whether the world kept it.
+
+## brew_mix_add
+
+Adds a mix for brewing stands while the server runs. It uses one of the ingredient and turns each bottle it takes into the result. Mixes come before recipes, the last one added first. They aren't in the list of recipes, but `recipe_read` and `recipe_remove` take their IDs. It's there until a restart, `brew_mix_remove` or a reload of plugins. `conflict` if there's a mix or a recipe with its ID, and `bad_argument` if it isn't a mix.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 769 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The mix's ID, in any namespace. |
+| `mix` | `bytes` | An NBT compound with `input`, what goes in the bottle slots, `ingredient`, and `result`, a whole item stack with any components. The first two are an ingredient as `recipe_add` takes one, or `calcite:asks` to be asked about each stack by the `brew_mix` event. The slots let items in and not stacks, so with `calcite:asks` say which in `input_items` and `ingredient_items`, each an ingredient too. Without the second a mix never brews, unless another recipe takes the ingredient's item. |
+
+Returns 0 on success.
+
+## brew_mix_remove
+
+Takes a mix away again. `not_found` if there's no such mix.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 770 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The mix's ID. |
+
+Returns 0 on success.
+
+## brew_mix_reset
+
+Takes away every mix plugins added.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 771 | 1.193 | server | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+```
+
+Returns 0 on success.
+
+## data_pack_put
+
+Puts a file in a second data pack of the plugin's, `plugin/<id>/made`, which loads after the world's packs and the plugin's `data` folder. Native and WASM plugins can both use it, unlike `data_pack_file`, which adds to the pack the plugin ships. It can add to any registry and tag in any namespace, and change what the game has. The pack is made anew each time the plugin loads, so give every file each time. While the server runs, the plugin can only be reloaded if it gives the same files. `bad_argument` if the path or the JSON is wrong, with the reason in `last_error`. `denied` without the `console` capability for what can run commands: `function`, `structure`, `worldgen`, `trial_spawner` and the tags of functions. If the pack doesn't read as the server starts, the server turns the plugin off and starts without it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 772 | 1.193 | global, load phase only | `registries` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_data_pack_put(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `path` | `str` | The file's path in the pack, such as `data/my_plugin/enchantment/zap.json`. An overlay's folder can come before `data`, and `pack.mcmeta` is a file too. |
+| `contents` | `bytes` | What's in the file, 16 MiB at most. |
+
+Returns 0 on success.
+
+## data_pack_read
+
+Reads the JSON files in a folder of the data packs that load, before the world does: Minecraft's own pack, the world's, and those of the plugins loaded before this one. What this plugin gives isn't there yet. `bad_argument` if it isn't a folder a pack can have.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 773 | 1.193 | global, load phase only | `registries` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `folder` | `str` | The folder in each namespace, such as `tags/item` or `enchantment`. The folders in it count too. |
+
+Result: `bytes`. An NBT compound with a list for each file's ID: the file as each pack has it, as a byte array, the lowest pack's first.

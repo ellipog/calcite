@@ -193,3 +193,106 @@ int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out
 | `entry` | [`handle:registry_entry`](README.md#handles) | Blok, przedmiot lub typ bytu. |
 
 Wynik: `str`. Klucz.
+
+## registry_names
+
+ID z rejestru, także te z paczek danych i wtyczek, lub ID jego tagów zgodnie z bieżącymi definicjami z paczek danych. Zwraca `not_found`, jeśli serwer nie ma takiego rejestru. Dla receptur służy `recipe_names`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `registry` | `str` | Rejestr, np. `minecraft:enchantment` lub `minecraft:worldgen/biome`. |
+| `tags` | `bool` | Czy zamiast tego podać jego tagi, bez znaku `#`. |
+
+Wynik: `bytes`. Lista NBT ciągów znaków w kolejności z rejestru.
+
+## tag_entries
+
+Wpisy tagu zgodnie z bieżącymi definicjami z paczek danych. Zwraca `not_found`, jeśli nie ma takiego rejestru lub tagu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 681 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `registry` | `str` | Rejestr, do którego należy tag, np. `minecraft:item`. |
+| `tag` | `str` | Tag, np. `minecraft:logs`, bez znaku `#`. |
+
+Wynik: `bytes`. Lista NBT z ID każdego wpisu, w kolejności z tagu.
+
+## registry_read
+
+Wpis rejestru definiowanego przez paczki danych, np. zaklęcie, utwór muzyczny lub obraz. Pozostaje taki sam do ponownego uruchomienia serwera. Zwraca `not_found`, jeśli nie ma takiego rejestru lub wpisu, oraz `unsupported` dla wpisu, z którego serwer ma tylko ID: dotyczy to wpisów definiowanych przez grę w kodzie, np. przedmiotów, i tych nielicznych, których plik nie jest obiektem, np. funkcji gęstości będącej liczbą. Efekt statusu jest dostępny: jego `category`, `color` i `instant` oraz `attribute_modifiers` na pierwszym poziomie, w takiej postaci, jaką ma przedmiot.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 691 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `registry` | `str` | Rejestr, np. `minecraft:enchantment`. |
+| `name` | `str` | ID wpisu, np. `minecraft:sharpness`. |
+
+Wynik: `bytes`. Złożony tag NBT z polami, które ma jego plik w paczce danych.
+
+## block_table
+
+Wszystkie bloki z ich stanami i właściwościami stanów, do jednorazowego odczytania. Dzięki temu wtyczka może sama posługiwać się numerami stanów. Numer stanu to pierwszy numer jego bloku powiększony, dla każdej właściwości, o pozycję jej wartości pomnożoną przez liczbę stanów tworzonych przez kolejne właściwości.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 697 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `bytes`. Złożony tag NBT. Według bloku, w kolejności ID: `blocks` zawiera nazwy, tablice int `first` i `default` pierwszy i domyślny stan, `class` pozycję klasy Java z podstawowej wersji gry w `classes`, a `starts`, dłuższa o jeden, miejsce, od którego właściwości zaczynają się w tablicy int `of`. Ta zawiera pozycje w `properties`, liście złożonych tagów z `name` i `values`. `states` to liczba stanów.
+
+## block_facts
+
+Właściwości każdego stanu bloku, niezależne od miejsca, do jednorazowego odczytania.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 698 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `bytes`. Złożony tag NBT. Według stanu: tablice bajtów `light`, `map_color` i `sound`, czyli pozycja w `sounds`, tablica int `shape`, czyli pozycja w `shapes`, i tablica int `flags`. Według bloku: `hardness`, `resistance`, `push_reaction` (0 normalna, 1 zniszczenie, 2 blokada, 3 ignorowanie, 4 tylko pchanie), `redstone` (1 daje sygnał, 2 jest odczytywany przez komparatory, 3 jedno i drugie), `reacts` (1 reaguje na zmianę sąsiedniego bloku, 2 na postawienie, 3 na jedno i drugie) i `item`. Kształt to lista najniższych i najwyższych narożników prostopadłościanów, po sześć liczb na każdy. Flagi to: 1 stały, 2 zastępowalny, 4 bez kolizji, 8 kolizja pełnego sześcianu, 16 ciekły, 32 zapalany przez lawę, 64 przewodzi czerwony kamień, 128 losowe ticki, 256 może zasłaniać sąsiednie ściany, 512 zawiera płyn, 1024 ma byt blokowy, 2048 bez właściwego narzędzia nic z niego nie wypada, 4096 sam określa, czy dusi, a 8192, że dusi. Od bitu 14 następuje po sześć bitów dla ścian: dół, góra, północ, południe, zachód i wschód, które utrzymują coś całego, coś na środku i coś sztywnego.
+
+## entity_type_flags
+
+Co dotyczy wszystkich bytów danego typu, z podstawowej wersji gry lub z wtyczki. `not_found`, jeśli takiego typu nie ma.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 761 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `kind` | `str` | ID typu, np. `minecraft:pig`. |
+
+Wynik: `u32`. Bity `EntityTypeFlag`. Mogą dojść kolejne, więc pomijaj te, których nie znasz.

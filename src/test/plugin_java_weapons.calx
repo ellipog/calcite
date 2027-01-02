@@ -1,0 +1,116 @@
+/// A converted plugin with weapons of its own, on a live server (CAL-2839). It asks by Minecraft's own names what a
+/// bow of a player's takes next, wears it down till it breaks, counts what they used, and has them draw it. The events
+/// of it, their order and what they hold are those Paper 26.4.1 was seen with.
+module test.plugin_java_weapons
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field ServerPlayer ann
+field boolean refuses
+command given
+  Player p = Bukkit.getPlayer("Ann")
+  (p.getInventory() as PlayerInventory).setItemInMainHand(new ItemStack(Material.BOW))
+  (p.getInventory() as PlayerInventory).setItemInOffHand(new ItemStack(Material.SPECTRAL_ARROW, 3))
+  p.getInventory().setItem(9, new ItemStack(Material.ARROW, 5))
+  CraftPlayer c = p as CraftPlayer
+  ann = c.getHandle()
+  refuses = false
+  log "given", BowItem.class.isInstance(ann.getMainHandItem().getItem())
+command shot
+  log "takes", ann.getProjectile(ann.getMainHandItem()).getCount()
+command refused
+  refuses = true
+  log "takes", ann.getProjectile(ann.getMainHandItem()).getCount()
+  refuses = false
+command counted
+  ann.awardStat(Stats.ITEM_USED.get(ann.getMainHandItem().getItem()))
+  log "used", Bukkit.getPlayer("Ann").getStatistic(Statistic.USE_ITEM, Material.BOW)
+command worn
+  ann.getMainHandItem().hurtAndBreak(3, ann.level(), ann, (Object x) -> this.getLogger().info("broke"))
+  log "worn", ann.getMainHandItem().getDamageValue()
+  ann.getMainHandItem().hurtAndBreak(3, ann.level(), null, (Object x) -> this.getLogger().info("broke"))
+  log "worn", ann.getMainHandItem().getDamageValue()
+command broken
+  ann.getMainHandItem().hurtAndBreak(400, ann.level(), ann, (Object x) -> this.getLogger().info("broke"))
+  log "left", ann.getMainHandItem().isEmpty()
+command draws
+  ann.startUsingItem(InteractionHand.MAIN_HAND)
+command drawn
+  log "draws", ann.isUsingItem(), BowItem.getPowerForTime(20), ann.getCooldowns().isOnCooldown(ann.getMainHandItem())
+  ann.stopUsingItem()
+command put
+  log "draws", ann.isUsingItem()
+on PlayerReadyArrowEvent
+  log "ready", e.getBow().getType(), e.getArrow().getType(), e.getArrow().getAmount()
+  e.setCancelled(refuses)
+on PlayerStatisticIncrementEvent
+  if e.getStatistic().isSubstatistic()
+    log "counts", e.getStatistic(), e.getMaterial(), e.getPreviousValue(), e.getNewValue()
+  end
+on PlayerItemDamageEvent
+  log "wears", e.getDamage()
+on PlayerItemBreakEvent
+  log "breaks", e.getBrokenItem().getType()
+"#
+
+/// The plugin as a jar.
+pub fn made() -> List<u8> {
+    return jar_of(class_text("Weapons", PLUGIN))
+}
+
+// What the plugin logs of one command.
+fn said(s: mut Server, command: str) -> List<String> {
+    s.log.clear()
+    s.rig.console(String(command))
+    s.rig.tick_n(2)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[weapons] ")).map(|l| l.trim_prefix("[weapons] ").copy())
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Weapons.jar")
+    write(jar, made())!
+    let told = convert(calx.copy(), [jar], join(plugins.copy(), "weapons.calcite"))
+    assert(not told.contains("it calls aren't there"), told)
+
+    var s = Server.start(dir.copy())
+    _ = s.join("Ann")
+    s.rig.console("gamemode survival Ann")
+    s.rig.tick_n(5)
+    let steps: List<(str, List<str>)> = [
+        ("given", ["given true"]),
+        // The other hand comes first.
+        ("shot", ["ready BOW SPECTRAL_ARROW 3", "takes 3"]),
+        // And with all refused it's asked about twice.
+        ("refused", ["ready BOW SPECTRAL_ARROW 3", "ready BOW ARROW 5", "ready BOW SPECTRAL_ARROW 3", "takes 0"]),
+        ("counted", ["counts USE_ITEM BOW 0 1", "used 1"]),
+        ("worn", ["wears 3", "worn 3", "worn 6"]),
+        ("draws", []),
+        ("drawn", ["draws true 1.0 false"]),
+        ("put", ["draws false"]),
+        ("broken", ["wears 400", "breaks BOW", "broke", "left true"]),
+    ]
+    for (command, wants) in steps {
+        let got = said(mut s, command)
+        s.want(got.join(" | ") == wants.join(" | "), "/{command}: {got}, not {wants}")
+    }
+    s.stop()
+    s.listen()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -193,3 +193,106 @@ int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out
 | `entry` | [`handle:registry_entry`](README.md#handles) | Blokken, itemet eller entitetstypen. |
 
 Resultat: `str`. Nøkkelen.
+
+## registry_names
+
+ID-ene i et register, også dem fra datapakker og plugins, eller ID-ene til taggene slik datapakkene definerer dem nå. `not_found` hvis serveren ikke har registeret. Oppskrifter har `recipe_names`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.193 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `registry` | `str` | Registeret, for eksempel `minecraft:enchantment` eller `minecraft:worldgen/biome`. |
+| `tags` | `bool` | Om den skal gi taggene i stedet, uten `#`. |
+
+Resultat: `bytes`. En NBT-liste med strenger, i registerets rekkefølge.
+
+## tag_entries
+
+Oppføringene i en tagg, slik datapakkene definerer den nå. `not_found` hvis registeret eller taggen ikke finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 681 | 1.193 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `registry` | `str` | Registeret den er en tagg i, for eksempel `minecraft:item`. |
+| `tag` | `str` | Taggen, for eksempel `minecraft:logs`, uten `#`. |
+
+Resultat: `bytes`. En NBT-liste med ID-en til hver, i taggens rekkefølge.
+
+## registry_read
+
+En oppføring i et register som datapakker definerer, for eksempel en fortryllelse, en sang eller et maleri. Den er den samme til serveren starter på nytt. `not_found` hvis registeret eller oppføringen ikke finnes, og `unsupported` for en serveren bare har ID-en til: dem spillet definerer i kode, som gjenstander, og de få der filen ikke er et objekt, som en tetthetsfunksjon som er et tall. Effekter er med: `category`, `color` og `instant`, og `attribute_modifiers` på første nivå, slik en gjenstand har dem.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 691 | 1.193 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `registry` | `str` | Registeret, for eksempel `minecraft:enchantment`. |
+| `name` | `str` | ID-en til oppføringen, for eksempel `minecraft:sharpness`. |
+
+Resultat: `bytes`. En NBT-sammensetning med feltene filen i en datapakke har.
+
+## block_table
+
+Alle blokker med tilstandene og egenskapene deres, til å lese én gang: med dem kan en utvidelse regne med tilstandsnumre selv. Nummeret til en tilstand er blokkens første pluss, for hver egenskap, plassen til verdien ganget med hvor mange tilstander egenskapene etter den gir.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 697 | 1.193 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-samling. Per blokk, i ID-rekkefølge: `blocks` har navnene, heltallslistene `first` og `default` den første tilstanden og standardtilstanden, `class` plassen i `classes` for Java-klassen vanilla har for dem, og `starts`, som har én mer, hvor egenskapene deres begynner i heltallslisten `of`. Den har plasser i `properties`, en liste med samlinger med `name` og `values`. `states` er hvor mange tilstander det finnes.
+
+## block_facts
+
+Hvordan hver blokktilstand er, uansett hvor den står, til å lese én gang.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 698 | 1.193 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-samling. Per tilstand: bytelistene `light`, `map_color` og `sound`, en plass i `sounds`, heltallslisten `shape`, en plass i `shapes`, og heltallslisten `flags`. Per blokk: `hardness`, `resistance`, `push_reaction` (0 vanlig, 1 ødelegges, 2 blokkerer, 3 overses, 4 kan bare dyttes), `redstone` (1 gir signal, 2 leses av komparatorer, 3 begge deler), `reacts` (1 gjør noe når en blokk ved siden av endres, 2 når den settes ut, 3 begge deler) og `item`. En form er en liste med det laveste og høyeste hjørnet til hver boks, seks tall per boks. Flaggene er 1 fast, 2 kan byttes ut, 4 ingenting å kollidere med, 8 en hel kube å kollidere med, 16 væske, 32 lava setter fyr på den, 64 leder redstone, 128 tilfeldige oppdateringer, 256 kan skjule sider ved siden av seg, 512 har en væske, 1024 har en blokkentitet, 2048 slipper ingenting uten riktig verktøy, 4096 sier selv om den kveler, og 8192 at den gjør det. Fra bit 14, seks biter hver: sidene, ned, opp, nord, sør, vest og øst, som holder oppe noe helt, noe på midten, og noe stivt.
+
+## entity_type_flags
+
+Hva som gjelder for alle entiteter av en type, enten den er vanillas eller en plugins. `not_found` hvis typen ikke finnes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 761 | 1.193 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `kind` | `str` | Typens ID, for eksempel `minecraft:pig`. |
+
+Resultat: `u32`. Bitene i `EntityTypeFlag`. Det kan komme flere, så se bort fra dem du ikke kjenner.

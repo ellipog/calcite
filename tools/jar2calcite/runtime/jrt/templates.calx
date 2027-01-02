@@ -1,0 +1,1018 @@
+module jrt.templates
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, state_facts}
+import jrt.block_states.{coming_state, new_state, number_of, tile_parts}
+import jrt.block_table.{BlockTable, FULL_COLLISION, StateFacts}
+import jrt.block_vectors.{new_block_vector}
+
+import jrt.bounds.{new_box}
+import jrt.chunk_host.{chunk_field}
+import jrt.classes.{CRAFT_LIMITED_REGION, CRAFT_PALETTE, CRAFT_STRUCTURE_MANAGER, CRAFT_WORLD, HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, IOEXCEPTION, NULL_POINTER_EXCEPTION, TEMPLATE, TEMPLATES, TRANSFORMATION_STATE, ZIP_EXCEPTION}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{new_key, whole_key}
+import jrt.files.{disk_delete_file, file_path, host_path, info, make_folders, new_file, read_path, write_path}
+import jrt.game.{elements, listed, name_in, named_in, need}
+import jrt.ids.{next_int_below, seed_to_lend, state_given_back}
+import jrt.item_data.{DATA_VERSION}
+import jrt.limited_regions.{is_there, put_region_state, region_around, region_state, set_state}
+import jrt.locations.{block_spot, new_location, world_of}
+import jrt.object.{new_table, table_entries, table_put, table_remove}
+
+import jrt.outside.{Place, turned_spot}
+import jrt.persistence.{new_container, values_of}
+import jrt.slots.{stack_of}
+import jrt.snapshots.{spawn_at_for, unborn, whole}
+import jrt.stack.{Stack, child, compound, listed_tags}
+import jrt.streams_io.{drain, put_bytes}
+import jrt.vm.{Vm}
+import jrt.world_entities.{in_bounds_kept, spawn_one}
+import jrt.worlds.{bukkit_name, id_of, loaded, new_block, position, state_in}
+import std.nbt.{NbtFile, Tag}
+
+// `org.bukkit.structure.Structure`: blocks and entities a plugin takes from a world, from a file or from
+// those the game has, and puts somewhere again. The server says what turning and mirroring them comes to
+// (`template_look`), and the rest is here. What's registered is each plugin's own.
+
+// What a `CraftStructure` has: its palettes, its data container, and what's in it besides blocks. Its size
+// is its three prims. A palette has the same without the first two, and its states along X, then Z, then Y,
+// -1 where it leaves a place as it is.
+const PALETTES: usize = 0
+const CONTAINER: usize = 1
+const PARTS: usize = 2
+const PALETTE_PARTS: usize = 0
+
+/// The most blocks in a direction the server is asked about at once. A larger one goes there in pieces.
+const PIECE: i32 = 48
+
+/// The most blocks one can have in all.
+const MOST: i64 = 1 << 24
+
+/// What a plugin's own data is under in a template's file.
+const VALUES: str = "BukkitValues"
+
+/// A template by its parts: the size, the states of each palette, and `tiles` and `entities`, each a list as
+/// `template_look` wants it.
+struct Parts {
+    size: (i32, i32, i32) = (0, 0, 0)
+    palettes: List<List<i32>> = []
+    tiles: List<Tag> = []
+    entities: List<Tag> = []
+}
+
+fn ints(all: List<i32>) -> Tag {
+    return Tag.IntArray(all.copy())
+}
+
+fn made_of(fields: List<(str, Tag)>) -> Tag {
+    var m: LinkedMap<String, Tag> = LinkedMap()
+    for (name, t) in fields { m.insert(String(name), t.copy()) }
+    return Tag.Compound(m)
+}
+
+// Gives a structure all of `p` in place of what it had. Palettes a plugin got from it before stay as they were.
+fn fill_in(vm: mut Vm, this: Ref, p: own Parts) {
+    var held: LinkedMap<String, Tag> = LinkedMap()
+    held.insert("tiles", Tag.List(p.tiles.copy()))
+    held.insert("entities", Tag.List(p.entities.copy()))
+    let parts = vm.new_with(CRAFT_PALETTE, Data.Item(Shared(Stack { parts: held })))
+    var all: List<Ref> = []
+    for states in p.palettes {
+        let one = vm.new_with(CRAFT_PALETTE, Data.Ints(states.copy()))
+        vm.put_r(one, PALETTE_PARTS, parts)
+        put_size(mut vm, one, p.size)
+        all.push(one)
+    }
+    let list = vm.new_list(all)
+    vm.put_r(this, PALETTES, list)
+    vm.put_r(this, PARTS, parts)
+    put_size(mut vm, this, p.size)
+}
+
+fn put_size(vm: mut Vm, o: Ref, size: (i32, i32, i32)) {
+    vm.put_i(o, 0, size.0)
+    vm.put_i(o, 1, size.1)
+    vm.put_i(o, 2, size.2)
+}
+
+fn size_of(vm: Vm, o: Ref) -> (i32, i32, i32) ! Thrown {
+    return (try vm.get_i(o, 0), vm.peek_i(o, 1), vm.peek_i(o, 2))
+}
+
+fn new_template(vm: mut Vm, p: own Parts, values: own LinkedMap<String, Tag>) -> Ref {
+    let o = vm.new_object(TEMPLATE)
+    let container = new_container(mut vm, values)
+    vm.put_r(o, CONTAINER, container)
+    fill_in(mut vm, o, p)
+    return o
+}
+
+// One of the two lists of what's in it besides blocks.
+fn part_of(vm: Vm, o: Ref, at: usize, name: str) -> List<Tag> ! Thrown {
+    let parts = try vm.get_r(o, at)
+    if parts == NULL { return [] }
+    let held = try stack_of(vm, parts)
+    return listed_tags(held.parts.find(name)?.copy())
+}
+
+// The place of the list `tiles` each block entity's data has.
+fn tiles_of(vm: Vm, o: Ref, at: usize) -> Map<i32, LinkedMap<String, Tag>> ! Thrown {
+    var out: Map<i32, LinkedMap<String, Tag>> = Map()
+    for one in try part_of(vm, o, at, "tiles") {
+        out.insert(i32.wrap((one.get("at") ?? Tag.End).as_int() ?? -1), compound(one.get("data")))
+    }
+    return out
+}
+
+// The places that have a block, in vanilla's order: whole ones first and those with a block entity last, each
+// kind from the bottom up.
+fn in_order(facts: StateFacts, states: List<i32>, tiles: Map<i32, LinkedMap<String, Tag>>, size: (i32, i32, i32)) -> List<i32> {
+    var full: List<i32> = []
+    var other: List<i32> = []
+    var last: List<i32> = []
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            for z in 0..size.2 {
+                let i = index_of((x, y, z), size)
+                let state = states[usize.wrap(i)]
+                if state < 0 { continue }
+                if tiles.contains(i) {
+                    last.push(i)
+                } else if facts.is(state, FULL_COLLISION) {
+                    full.push(i)
+                } else {
+                    other.push(i)
+                }
+            }
+        }
+    }
+    full.extend(other)
+    full.extend(last)
+    return full
+}
+
+fn states_of(vm: Vm, palette: Ref) -> List<i32> {
+    return if let Ints(xs) = vm.objects[palette.page()].value[palette.slot()].data { xs.copy() } else { [] }
+}
+
+// Where the `i`th state of a template of this size is.
+fn spot_of(i: i32, size: (i32, i32, i32)) -> (i32, i32, i32) {
+    return (i % size.0, i / (size.0 * size.2), i / size.0 % size.2)
+}
+
+fn index_of(p: (i32, i32, i32), size: (i32, i32, i32)) -> i32 {
+    return (p.1 * size.2 + p.2) * size.0 + p.0
+}
+
+// What a structure has.
+
+//@ org/bukkit/structure/Structure.getSize()Lorg/bukkit/util/BlockVector;
+pub fn get_size(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (x, y, z) = try size_of(vm, this)
+    return try new_block_vector(mut vm, (f64(x), f64(y), f64(z)))
+}
+
+fn palettes_of(vm: Vm, this: Ref) -> List<Ref> ! Thrown {
+    let list = try vm.get_r(this, PALETTES)
+    return if list == NULL { [] } else { listed(vm, list) }
+}
+
+//@ org/bukkit/structure/Structure.getPalettes()Ljava/util/List;
+pub fn get_palettes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try palettes_of(vm, this)
+    return vm.new_list(all)
+}
+
+//@ org/bukkit/structure/Structure.getPaletteCount()I
+pub fn palette_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try palettes_of(vm, this)).len())
+}
+
+//@ org/bukkit/structure/Structure.getEntityCount()I
+pub fn entity_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try part_of(vm, this, PARTS, "entities")).len())
+}
+
+/// Its entities, each in no world yet.
+//@ org/bukkit/structure/Structure.getEntities()Ljava/util/List;
+pub fn get_entities(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try part_of(vm, this, PARTS, "entities")
+    let main = vm.host.loaded_worlds()[0].id.copy()
+    var out: List<Ref> = []
+    for one in all {
+        let data = one.get("data") ?? Tag.End
+        let kind = (data.get("id") ?? Tag.End).as_str() else continue
+        out.push(try unborn(mut vm, kind, main, data))
+    }
+    return vm.new_list(out)
+}
+
+//@ org/bukkit/craftbukkit/structure/CraftStructure.getPersistentDataContainer()Lorg/bukkit/persistence/PersistentDataContainer;
+pub fn get_container(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CONTAINER)
+}
+
+//@ org/bukkit/structure/Palette.getBlockCount()I
+pub fn block_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    var n = 0
+    for state in states_of(vm, this) {
+        if state >= 0 { n += 1 }
+    }
+    return n
+}
+
+/// Its blocks as states in no world.
+//@ org/bukkit/structure/Palette.getBlocks()Ljava/util/List;
+pub fn get_blocks(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let size = try size_of(vm, this)
+    let states = states_of(vm, this)
+    let tiles = try tiles_of(vm, this, PALETTE_PARTS)
+    let facts = state_facts(mut vm)
+    var out: List<Ref> = []
+    for i in in_order(facts.value, states, tiles, size) {
+        let has = if let t = tiles.find(i) { t.copy() } else { LinkedMap<String, Tag>() }
+        let o = new_state(mut vm, states[usize.wrap(i)], has)
+        let (x, y, z) = spot_of(i, size)
+        vm.put_i(o, 0, x)
+        vm.put_i(o, 1, y)
+        vm.put_i(o, 2, z)
+        out.push(o)
+    }
+    return vm.new_list(out)
+}
+
+// Taking one from a world.
+
+//@ org/bukkit/structure/Structure.fill(Lorg/bukkit/Location;Lorg/bukkit/Location;Z)V
+pub fn fill(vm: mut Vm, this: Ref, a: Ref, b: Ref, entities: bool) ! Thrown {
+    try need(mut vm, a, "Location corner1 cannot be null")
+    try need(mut vm, b, "Location corner2 cannot be null")
+    let world = try world_of(mut vm, a)
+    try need(mut vm, world, "World of corner1 Location cannot be null")
+    let p = try block_spot(vm, a)
+    let q = try block_spot(vm, b)
+    let from = (p.0.min(q.0), p.1.min(q.1), p.2.min(q.2))
+    let size = ((p.0 - q.0).abs(), (p.1 - q.1).abs(), (p.2 - q.2).abs())
+    try take(mut vm, this, world, from, size, entities)
+}
+
+//@ org/bukkit/structure/Structure.fill(Lorg/bukkit/Location;Lorg/bukkit/util/BlockVector;Z)V
+pub fn fill_from(vm: mut Vm, this: Ref, at: Ref, size: Ref, entities: bool) ! Thrown {
+    try need(mut vm, at, "Location origin cannot be null")
+    let world = try world_of(mut vm, at)
+    try need(mut vm, world, "World of Location cannot be null")
+    try need(mut vm, size, "BlockVector size cannot be null")
+    let from = try block_spot(vm, at)
+    let reach = try block_spot(vm, size)
+    try take(mut vm, this, world, from, reach, entities)
+}
+
+fn take(vm: mut Vm, this: Ref, world: Ref, from: (i32, i32, i32), size: (i32, i32, i32), with_entities: bool) ! Thrown {
+    try vm.not_null(this)
+    if size.0 < 1 or size.1 < 1 or size.2 < 1 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Size must be at least 1x1x1 but was {size.0}x{size.1}x{size.2}")
+    }
+    try small_enough(mut vm, size)
+    let id = try id_of(vm, world)
+    let air = block_table(mut vm).value.parse("minecraft:structure_void") ?? -2
+    var states: List<i32> = []
+    for y in 0..size.1 {
+        for z in 0..size.2 {
+            for x in 0..size.0 {
+                let state = try state_in(mut vm, world, (from.0 + x, from.1 + y, from.2 + z))
+                states.push(if state == air { -1 } else { state })
+            }
+        }
+    }
+    var tiles: List<Tag> = []
+    for cx in (from.0 >> 4)..((from.0 + size.0 - 1) >> 4) + 1 {
+        for cz in (from.2 >> 4)..((from.2 + size.2 - 1) >> 4) + 1 {
+            let IntArray(all) = chunk_field(vm.host, id, cx, cz, "contents", "block_entities") else continue
+            for i in 0..all.len() / 3 {
+                let p = (all[i * 3] - from.0, all[i * 3 + 1] - from.1, all[i * 3 + 2] - from.2)
+                if not is_within(p, size) { continue }
+                let at = index_of(p, size)
+                if states[usize.wrap(at)] < 0 { continue }
+                let t = vm.host.tile(id, all[i * 3], all[i * 3 + 1], all[i * 3 + 2]) else continue
+                tiles.push(made_of([("at", Tag.Int(at)), ("data", without_place(t))]))
+            }
+        }
+    }
+    var entities: List<Tag> = []
+    if with_entities {
+        let box = new_box(mut vm, (f64(from.0), f64(from.1), f64(from.2), f64(from.0 + size.0), f64(from.1 + size.1), f64(from.2 + size.2)))
+        let near = try in_bounds_kept(mut vm, world, box, NULL)
+        for e in try elements(mut vm, near) {
+            let data = try whole(mut vm, e)
+            if (data.get("id") ?? Tag.End).as_str() == some("minecraft:player") { continue }
+            if let one = entity_part(data, from) { entities.push(one) }
+        }
+    }
+    fill_in(mut vm, this, Parts { size: size, palettes: [states], tiles: tiles, entities: entities })
+}
+
+fn small_enough(vm: mut Vm, size: (i32, i32, i32)) ! Thrown {
+    if i64(size.0) * i64(size.1) * i64(size.2) > MOST {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "A structure of {size.0}x{size.1}x{size.2} blocks is more than Calcite takes")
+    }
+}
+
+fn is_within(p: (i32, i32, i32), size: (i32, i32, i32)) -> bool {
+    return p.0 >= 0 and p.1 >= 0 and p.2 >= 0 and p.0 < size.0 and p.1 < size.1 and p.2 < size.2
+}
+
+fn without_place(tile: Tag) -> Tag {
+    var m = compound(some(tile.copy()))
+    for name in ["x", "y", "z"] { _ = m.remove(name) }
+    return Tag.Compound(m)
+}
+
+fn numbers(t: Tag?) -> List<f64> {
+    return listed_tags(t.copy()).map(|n| n.as_float() ?? 0.0)
+}
+
+fn floor(v: f64) -> i32 {
+    return i32.saturate(v.floor())
+}
+
+// An entity as a template has it: what it saves, and where that is from the template's corner. What hangs
+// somewhere is where it hangs.
+fn entity_part(data: Tag, from: (i32, i32, i32)) -> Tag? {
+    let pos = numbers(data.get("Pos"))
+    if pos.len() != 3 { return none }
+    let at = (pos[0] - f64(from.0), pos[1] - f64(from.1), pos[2] - f64(from.2))
+    var block: List<i32> = [floor(at.0), floor(at.1), floor(at.2)]
+    if let IntArray(p) = data.get("block_pos") ?? Tag.End {
+        if p.len() == 3 { block = [p[0] - from.0, p[1] - from.1, p[2] - from.2] }
+    }
+    let spot = Tag.List([Tag.Double(at.0), Tag.Double(at.1), Tag.Double(at.2)])
+    return some(made_of([("pos", spot), ("block", ints(block)), ("data", data.copy())]))
+}
+
+// Putting one somewhere.
+
+/// How a structure is put down.
+struct Putting {
+    turn: String = "none"
+    flip: String = "none"
+    entities: bool = true
+    integrity: f32 = 1.0
+}
+
+/// What the server says a piece of it comes to.
+struct Said {
+    blocks: List<((i32, i32, i32), i32)> = []
+    tiles: Map<(i32, i32, i32), Tag> = Map()
+    entities: List<Tag> = []
+}
+
+fn constant_word(vm: mut Vm, o: Ref, asked_for: str, name_of_it: str) -> String ! Thrown {
+    if o == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"{asked_for}\" because \"{name_of_it}\" is null")
+    }
+    let name = try vm.text(try vm.get_r(o, 0))
+    return if name == "CLOCKWISE_180" { "180" } else { name.to_lower_root() }
+}
+
+//@ org/bukkit/structure/Structure.place(Lorg/bukkit/Location;ZLorg/bukkit/block/structure/StructureRotation;Lorg/bukkit/block/structure/Mirror;IFLjava/util/Random;)V
+pub fn put_down(vm: mut Vm, this: Ref, at: Ref, entities: bool, turn: Ref, flip: Ref, palette: i32, integrity: f32, random: Ref) ! Thrown {
+    let world = try world_to_place(mut vm, at)
+    let how = try putting(mut vm, entities, turn, flip, integrity, random)
+    let p = try block_spot(vm, at)
+    try put_in_world(mut vm, this, world, p, how, palette, random)
+}
+
+fn world_to_place(vm: mut Vm, at: Ref) -> Ref ! Thrown {
+    try need(mut vm, at, "Location cannot be null")
+    let world = try world_of(mut vm, at)
+    try need(mut vm, world, "Cannot place structure in null world")
+    return world
+}
+
+//@ org/bukkit/structure/Structure.place(Lorg/bukkit/RegionAccessor;Lorg/bukkit/util/BlockVector;ZLorg/bukkit/block/structure/StructureRotation;Lorg/bukkit/block/structure/Mirror;IFLjava/util/Random;)V
+pub fn put_down_in(vm: mut Vm, this: Ref, region: Ref, at: Ref, entities: bool, turn: Ref, flip: Ref, palette: i32, integrity: f32, random: Ref) ! Thrown {
+    try need(mut vm, region, "RegionAccessor cannot be null")
+    try need(mut vm, at, "BlockVector cannot be null")
+    let how = try putting(mut vm, entities, turn, flip, integrity, random)
+    let p = try block_spot(vm, at)
+    if vm.is_a(region, CRAFT_WORLD) {
+        try put_in_world(mut vm, this, region, p, how, palette, random)
+    } else {
+        try put_changed(mut vm, this, region, p, how, palette, random, [], [])
+    }
+}
+
+//@ org/bukkit/structure/Structure.place(Lorg/bukkit/Location;ZLorg/bukkit/block/structure/StructureRotation;Lorg/bukkit/block/structure/Mirror;IFLjava/util/Random;Ljava/util/Collection;Ljava/util/Collection;)V
+pub fn put_down_changed(vm: mut Vm, this: Ref, at: Ref, entities: bool, turn: Ref, flip: Ref, palette: i32, integrity: f32, random: Ref, blocks: Ref, living: Ref) ! Thrown {
+    let world = try world_to_place(mut vm, at)
+    let how = try putting(mut vm, entities, turn, flip, integrity, random)
+    let (for_blocks, for_entities) = try transformers(mut vm, blocks, living)
+    let p = try block_spot(vm, at)
+    try put_changed(mut vm, this, world, p, how, palette, random, for_blocks, for_entities)
+}
+
+//@ org/bukkit/structure/Structure.place(Lorg/bukkit/RegionAccessor;Lorg/bukkit/util/BlockVector;ZLorg/bukkit/block/structure/StructureRotation;Lorg/bukkit/block/structure/Mirror;IFLjava/util/Random;Ljava/util/Collection;Ljava/util/Collection;)V
+pub fn put_down_changed_in(vm: mut Vm, this: Ref, region: Ref, at: Ref, entities: bool, turn: Ref, flip: Ref, palette: i32, integrity: f32, random: Ref, blocks: Ref, living: Ref) ! Thrown {
+    try need(mut vm, region, "RegionAccessor cannot be null")
+    try need(mut vm, at, "BlockVector cannot be null")
+    let how = try putting(mut vm, entities, turn, flip, integrity, random)
+    let (for_blocks, for_entities) = try transformers(mut vm, blocks, living)
+    let p = try block_spot(vm, at)
+    try put_changed(mut vm, this, region, p, how, palette, random, for_blocks, for_entities)
+}
+
+fn transformers(vm: mut Vm, blocks: Ref, living: Ref) -> (List<Ref>, List<Ref>) ! Thrown {
+    try need(mut vm, blocks, "BlockTransformers cannot be null")
+    try need(mut vm, living, "EntityTransformers cannot be null")
+    let first = try elements(mut vm, blocks)
+    let second = try elements(mut vm, living)
+    return (first, second)
+}
+
+fn putting(vm: mut Vm, entities: bool, turn: Ref, flip: Ref, integrity: f32, random: Ref) -> Putting ! Thrown {
+    if not (integrity >= 0.0 and integrity <= 1.0) {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Integrity value (%S) must be between 0 and 1 inclusive [{integrity}]")
+    }
+    let way = try constant_word(mut vm, turn, "org.bukkit.block.structure.StructureRotation.name()", "structureRotation")
+    let side = try constant_word(mut vm, flip, "org.bukkit.block.structure.Mirror.name()", "mirror")
+    if random == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.util.Random.nextFloat()\" because \"this.random\" is null")
+    }
+    return Putting { turn: way, flip: side, entities: entities, integrity: integrity }
+}
+
+// The palette a plugin asks for, or one by chance for less than 0. Null where there's nothing to put down.
+fn chosen(vm: mut Vm, this: Ref, palette: i32, random: Ref) -> Ref ! Thrown {
+    let all = try palettes_of(vm, this)
+    let n = i32.wrap(all.len())
+    if palette >= n and palette > 0 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Palette index out of bounds. Got {palette} where there are only {n} palettes available.")
+    }
+    if n == 0 { return NULL }
+    let at = if palette >= 0 { palette } else { try next_int_below(mut vm, random, n) }
+    return all[usize.wrap(at)]
+}
+
+// The pieces the server is asked about, each with where it begins and its size.
+fn pieces(size: (i32, i32, i32)) -> List<((i32, i32, i32), (i32, i32, i32))> {
+    var out: List<((i32, i32, i32), (i32, i32, i32))> = []
+    for py in 0..(size.1 + PIECE - 1) / PIECE {
+        for pz in 0..(size.2 + PIECE - 1) / PIECE {
+            for px in 0..(size.0 + PIECE - 1) / PIECE {
+                let from = (px * PIECE, py * PIECE, pz * PIECE)
+                out.push((from, ((size.0 - from.0).min(PIECE), (size.1 - from.1).min(PIECE), (size.2 - from.2).min(PIECE))))
+            }
+        }
+    }
+    return out
+}
+
+// What the server would make of one piece. The chunks it's in and those next to it are loaded for it, as
+// its edges depend on what's there.
+fn asked(vm: mut Vm, world: Ref, this: Ref, palette: Ref, piece: ((i32, i32, i32), (i32, i32, i32)), at: (i32, i32, i32), how: Putting, random: Ref) -> Said ! Thrown {
+    let id = try id_of(vm, world)
+    let size = try size_of(vm, this)
+    let (from, part) = piece
+    let corner = turned_spot(from, how.turn, how.flip)
+    let start = (at.0 + corner.0, at.1 + corner.1, at.2 + corner.2)
+    let end = turned_spot((from.0 + part.0 - 1, from.1 + part.1 - 1, from.2 + part.2 - 1), how.turn, how.flip)
+    let stop = (at.0 + end.0, at.2 + end.2)
+    for cx in ((start.0.min(stop.0) - 1) >> 4)..((start.0.max(stop.0) + 1) >> 4) + 1 {
+        for cz in ((start.2.min(stop.1) - 1) >> 4)..((start.2.max(stop.1) + 1) >> 4) + 1 {
+            try loaded(mut vm, id, cx, cz)
+        }
+    }
+    let all = states_of(vm, palette)
+    var states: List<i32> = []
+    for y in 0..part.1 {
+        for z in 0..part.2 {
+            for x in 0..part.0 {
+                states.push(all[usize.wrap(index_of((from.0 + x, from.1 + y, from.2 + z), size))])
+            }
+        }
+    }
+    var tiles: List<Tag> = []
+    for one in try part_of(vm, palette, PALETTE_PARTS, "tiles") {
+        let p = spot_of(i32.wrap((one.get("at") ?? Tag.End).as_int() ?? 0), size)
+        let q = (p.0 - from.0, p.1 - from.1, p.2 - from.2)
+        if is_within(q, part) {
+            tiles.push(made_of([("at", Tag.Int(index_of(q, part))), ("data", one.get("data") ?? Tag.End)]))
+        }
+    }
+    var entities: List<Tag> = []
+    if how.entities {
+        for one in try part_of(vm, palette, PALETTE_PARTS, "entities") {
+            let IntArray(block) = one.get("block") ?? Tag.End else continue
+            // One at the very edge goes with the piece it's next to.
+            let p = (block[0].max(0).min(size.0 - 1), block[1].max(0).min(size.1 - 1), block[2].max(0).min(size.2 - 1))
+            if not is_within((p.0 - from.0, p.1 - from.1, p.2 - from.2), part) { continue }
+            let pos = numbers(one.get("pos"))
+            let spot = Tag.List([Tag.Double(pos[0] - f64(from.0)), Tag.Double(pos[1] - f64(from.1)), Tag.Double(pos[2] - f64(from.2))])
+            entities.push(made_of([("pos", spot), ("block", ints([block[0] - from.0, block[1] - from.1, block[2] - from.2])), ("data", one.get("data") ?? Tag.End)]))
+        }
+    }
+    let seed = try seed_to_lend(mut vm, random)
+    let template = made_of([
+        ("size", ints([part.0, part.1, part.2])),
+        ("states", Tag.IntArray(states)),
+        ("data", Tag.List(tiles)),
+        ("entities", Tag.List(entities)),
+        ("pos", ints([start.0, start.1, start.2])),
+        ("rotation", Tag.String(how.turn.copy())),
+        ("mirror", Tag.String(how.flip.copy())),
+        ("integrity", Tag.Float(how.integrity)),
+        ("seed", Tag.Long(seed)),
+        ("with_entities", Tag.Byte(if how.entities { 1 } else { 0 })),
+    ])
+    let said = vm.host.template_look(id, template) else fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "The structure can't be placed at {start.0}, {start.1}, {start.2}")
+    if let n = (said.get("random") ?? Tag.End).as_int() { try state_given_back(mut vm, random, n) }
+    return read_said(said)
+}
+
+fn read_said(said: Tag) -> Said {
+    var out = Said()
+    let IntArray(from) = said.get("from") ?? Tag.End else return out
+    let IntArray(size) = said.get("size") ?? Tag.End else return out
+    if let IntArray(states) = said.get("states") ?? Tag.End {
+        for (n, state) in states.enumerate() {
+            if state < 0 { continue }
+            let p = spot_of(i32.wrap(n), (size[0], size[1], size[2]))
+            out.blocks.push(((from[0] + p.0, from[1] + p.1, from[2] + p.2), state))
+        }
+    }
+    if let IntArray(beside) = said.get("beside") ?? Tag.End {
+        for i in 0..beside.len() / 4 {
+            out.blocks.push(((beside[i * 4], beside[i * 4 + 1], beside[i * 4 + 2]), beside[i * 4 + 3]))
+        }
+    }
+    for one in listed_tags(said.get("data")) {
+        let IntArray(p) = one.get("pos") ?? Tag.End else continue
+        out.tiles.insert((p[0], p[1], p[2]), one.get("data") ?? Tag.End)
+    }
+    out.entities = listed_tags(said.get("entities"))
+    return out
+}
+
+// Where an entity the server gave goes, as it says itself.
+fn place_of(id: String, data: Tag) -> Place? {
+    let pos = numbers(data.get("Pos"))
+    if pos.len() != 3 { return none }
+    let turn = numbers(data.get("Rotation"))
+    let (yaw, pitch) = if turn.len() == 2 { (turn[0], turn[1]) } else { (0.0, 0.0) }
+    return some(Place { world: id.copy(), x: pos[0], y: pos[1], z: pos[2], yaw: f32.nearest(yaw), pitch: f32.nearest(pitch) })
+}
+
+fn put_in_world(vm: mut Vm, this: Ref, world: Ref, at: (i32, i32, i32), how: Putting, palette: i32, random: Ref) ! Thrown {
+    let one = try chosen(mut vm, this, palette, random)
+    if one == NULL { return }
+    let id = try id_of(vm, world)
+    for piece in pieces(try size_of(vm, this)) {
+        let said = try asked(mut vm, world, this, one, piece, at, how, random)
+        for ((x, y, z), state) in said.blocks {
+            _ = vm.host.put_state(id, x, y, z, state, false)
+        }
+        for ((x, y, z), data) in said.tiles {
+            _ = vm.host.act(id, x, y, z, made_of([("act", Tag.String("data")), ("data", data.copy())]))
+        }
+        for data in said.entities {
+            let kind = (data.get("id") ?? Tag.End).as_str() else continue
+            let there = place_of(id, data) else continue
+            _ = try spawn_one(mut vm, kind, there, data, NULL, NULL)
+        }
+    }
+}
+
+// Puts one down where a populator may build, or with a plugin's transformers looking at all of it first.
+fn put_changed(vm: mut Vm, this: Ref, whither: Ref, at: (i32, i32, i32), how: Putting, palette: i32, random: Ref, for_blocks: List<Ref>, for_entities: List<Ref>) ! Thrown {
+    let one = try chosen(mut vm, this, palette, random)
+    if one == NULL { return }
+    let is_region = vm.is_a(whither, CRAFT_LIMITED_REGION)
+    let world = if is_region { try vm.get_r(whither, 2) } else { whither }
+    let id = try id_of(vm, world)
+    for piece in pieces(try size_of(vm, this)) {
+        let said = try asked(mut vm, world, this, one, piece, at, how, random)
+        for (p, state) in said.blocks {
+            let region = if is_region { whither } else { region_around(mut vm, world, p.0 >> 4, p.2 >> 4) }
+            if not try is_there(mut vm, region, p.0, p.1, p.2) { continue }
+            let tile = said.tiles.find(p)?.copy()
+            if for_blocks.is_empty() and tile == none {
+                try put_region_state(mut vm, region, p, state)
+                continue
+            }
+            let block = new_block(mut vm, world, p.0, p.1, p.2)
+            var now = try state_with(mut vm, block, state, tile)
+            if not for_blocks.is_empty() {
+                let had = try region_state(mut vm, region, p)
+                let seen = vm.new_object(TRANSFORMATION_STATE)
+                vm.put_r(seen, 0, now)
+                let before = try coming_state(mut vm, block, had)
+                vm.put_r(seen, 1, before)
+                for t in for_blocks {
+                    now = try (vm.hooks.transform_block)(mut vm, t, region, p.0, p.1, p.2, now, seen)
+                    try vm.not_null(now)
+                }
+            }
+            if (try tile_parts(mut vm, now)) == none {
+                let number = try number_of(vm, now)
+                try put_region_state(mut vm, region, p, number)
+            } else {
+                try set_state(mut vm, region, p.0, p.1, p.2, now)
+            }
+        }
+        for data in said.entities {
+            let kind = (data.get("id") ?? Tag.End).as_str() else continue
+            let there = place_of(id, data) else continue
+            let p = (floor(there.x), floor(there.y), floor(there.z))
+            let region = if is_region { whither } else { region_around(mut vm, world, p.0 >> 4, p.2 >> 4) }
+            if not try is_there(mut vm, region, p.0, p.1, p.2) { continue }
+            if for_entities.is_empty() {
+                _ = try spawn_one(mut vm, kind, there, data, NULL, NULL)
+                continue
+            }
+            let e = try unborn(mut vm, kind, id, data)
+            var goes = true
+            for t in for_entities {
+                goes = (try (vm.hooks.transform_entity)(mut vm, t, region, p.0, p.1, p.2, e, if goes { 1 } else { 0 })) != 0
+            }
+            if goes {
+                let spot = new_location(mut vm, world, (there.x, there.y, there.z), there.yaw, there.pitch)
+                _ = try spawn_at_for(mut vm, e, spot, NULL)
+            }
+        }
+    }
+}
+
+fn state_with(vm: mut Vm, block: Ref, state: i32, tile: Tag?) -> Ref ! Thrown {
+    let o = new_state(mut vm, state, compound(tile.copy()))
+    let at = try position(vm, block)
+    let world = vm.peek_r(block, 0)
+    vm.put_r(o, 0, world)
+    vm.put_i(o, 0, at.0)
+    vm.put_i(o, 1, at.1)
+    vm.put_i(o, 2, at.2)
+    return o
+}
+
+//@ org/bukkit/util/BlockTransformer$TransformationState.getOriginal()Lorg/bukkit/block/BlockState;
+pub fn state_as_was(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/bukkit/util/BlockTransformer$TransformationState.getWorld()Lorg/bukkit/block/BlockState;
+pub fn state_there_now(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 1)
+}
+
+// Files.
+
+// The state a template's file names, in either of the ways there have been. Unknown ones are air, as in vanilla.
+fn state_from(vm: mut Vm, tag: Tag) -> i32 {
+    let table = block_table(mut vm)
+    let given = tag.as_str() ?? (tag.get("id") ?? tag.get("Name") ?? Tag.End).as_str() ?? ""
+    let whole_name = if given.contains(":") { given } else { "minecraft:{given}" }
+    let properties = compound(tag.get("properties") ?? tag.get("Properties"))
+    let name = if table.value.find(whole_name) != none { whole_name } else { renamed(whole_name) }
+    return with_properties(table.value, name, properties)
+}
+
+fn renamed(name: String) -> String {
+    for (was, now) in [("grass", "short_grass"), ("grass_path", "dirt_path"), ("sign", "oak_sign"), ("wall_sign", "oak_wall_sign"), ("chain", "iron_chain")] {
+        if name == "minecraft:{was}" { return "minecraft:{now}" }
+    }
+    return name.copy()
+}
+
+fn with_properties(table: BlockTable, name: String, properties: LinkedMap<String, Tag>) -> i32 {
+    var state = table.parse(name) ?? 0
+    let block = table.block_of(state)
+    for (key, value) in properties {
+        let s = table.spot(block, key) else continue
+        let step = table.find_value(s, value.as_str() ?? "") else continue
+        state = table.with(state, s, step)
+    }
+    return state
+}
+
+// What a template's file says, or `none` for one that isn't a template.
+fn parts_in(vm: mut Vm, root: Tag) -> Parts? {
+    let measures = listed_tags(root.get("size")).map(|n| i32.wrap(n.as_int() ?? 0))
+    if measures.len() != 3 { return if root.get("size") == none { some(Parts()) } else { none } }
+    let size = (measures[0], measures[1], measures[2])
+    if size.0 < 0 or size.1 < 0 or size.2 < 0 or i64(size.0) * i64(size.1) * i64(size.2) > MOST { return none }
+    var empty: List<i32> = []
+    for _ in 0..size.0 * size.1 * size.2 { empty.push(-1) }
+    var given: List<Tag> = listed_tags(root.get("palettes"))
+    if given.is_empty() { given = [root.get("palette") ?? Tag.List([])] }
+    let blocks = listed_tags(root.get("blocks"))
+    var tiles: List<Tag> = []
+    var palettes: List<List<i32>> = []
+    for (n, one) in given.enumerate() {
+        var states: List<i32> = []
+        for t in listed_tags(some(one.copy())) { states.push(state_from(mut vm, t)) }
+        var all = empty.copy()
+        for b in blocks {
+            let pos = listed_tags(b.get("pos")).map(|v| i32.wrap(v.as_int() ?? -1))
+            if pos.len() != 3 or not is_within((pos[0], pos[1], pos[2]), size) { continue }
+            let at = index_of((pos[0], pos[1], pos[2]), size)
+            let k = (b.get("state") ?? Tag.End).as_int() ?? -1
+            all[usize.wrap(at)] = if k >= 0 and usize.wrap(k) < states.len() { states[usize.wrap(k)] } else { 0 }
+            if n == 0 {
+                if let data = b.get("nbt") { tiles.push(made_of([("at", Tag.Int(at)), ("data", data)])) }
+            }
+        }
+        palettes.push(all)
+    }
+    var entities: List<Tag> = []
+    for e in listed_tags(root.get("entities")) {
+        let pos = listed_tags(e.get("pos"))
+        let block = listed_tags(e.get("blockPos")).map(|v| i32.wrap(v.as_int() ?? 0))
+        let data = e.get("nbt") else continue
+        if pos.len() == 3 and block.len() == 3 {
+            entities.push(made_of([("pos", Tag.List(pos)), ("block", Tag.IntArray(block)), ("data", data)]))
+        }
+    }
+    return some(Parts { size: size, palettes: palettes, tiles: tiles, entities: entities })
+}
+
+// A template as its file has it, the way vanilla writes one.
+fn file_of(vm: mut Vm, this: Ref) -> Tag ! Thrown {
+    let size = try size_of(vm, this)
+    let table = block_table(mut vm)
+    let palettes = try palettes_of(vm, this)
+    // A place in the list for each way the palettes together have a block.
+    var known: Map<String, i32> = Map()
+    var lists: List<List<Tag>> = []
+    var all: List<List<i32>> = []
+    for p in palettes {
+        lists.push([])
+        all.push(states_of(vm, p))
+    }
+    let tiles = try tiles_of(vm, this, PARTS)
+    let facts = state_facts(mut vm)
+    var blocks: List<Tag> = []
+    if not all.is_empty() {
+        for i in in_order(facts.value, all[0], tiles, size) {
+            let states = all.map(|a| a[usize.wrap(i)])
+            let key = states.map(|s| "{s}").join(" ")
+            var at = known.get(key) ?? -1
+            if at < 0 {
+                at = i32.wrap(known.len())
+                known.insert(key, at)
+                for (n, state) in states.enumerate() { lists[n].push(saved_state(table.value, state)) }
+            }
+            let (x, y, z) = spot_of(i, size)
+            var one: LinkedMap<String, Tag> = LinkedMap()
+            one.insert("pos", Tag.List([Tag.Int(x), Tag.Int(y), Tag.Int(z)]))
+            one.insert("state", Tag.Int(at))
+            if let data = tiles.find(i) { one.insert("nbt", Tag.Compound(data.copy())) }
+            blocks.push(Tag.Compound(one))
+        }
+    }
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    if lists.len() > 1 {
+        out.insert("palettes", Tag.List(lists.map(|l| Tag.List(l.copy()))))
+    } else {
+        out.insert("palette", Tag.List(if lists.is_empty() { [] } else { lists[0].copy() }))
+    }
+    out.insert("blocks", Tag.List(blocks))
+    var entities: List<Tag> = []
+    for e in try part_of(vm, this, PARTS, "entities") {
+        let IntArray(block) = e.get("block") ?? Tag.End else continue
+        entities.push(made_of([("pos", e.get("pos") ?? Tag.End), ("blockPos", Tag.List(block.map(|n| Tag.Int(n)))), ("nbt", e.get("data") ?? Tag.End)]))
+    }
+    out.insert("entities", Tag.List(entities))
+    out.insert("size", Tag.List([Tag.Int(size.0), Tag.Int(size.1), Tag.Int(size.2)]))
+    out.insert("DataVersion", Tag.Int(DATA_VERSION))
+    let container = try vm.get_r(this, CONTAINER)
+    let values = if container == NULL { LinkedMap<String, Tag>() } else { try values_of(vm, container) }
+    if not values.is_empty() { out.insert(VALUES, Tag.Compound(values)) }
+    return Tag.Compound(out)
+}
+
+fn saved_state(table: BlockTable, state: i32) -> Tag {
+    let t = table.tag(state)
+    return if let String(name) = t { made_of([("id", Tag.String(name))]) } else { t }
+}
+
+fn template_from(vm: mut Vm, root: Tag) -> Ref ! Thrown {
+    let p = parts_in(mut vm, root) else fail vm.raise(IOEXCEPTION, "Not a structure file")
+    return new_template(mut vm, p, child(compound(some(root.copy())), VALUES))
+}
+
+fn decoded(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
+    if bytes.len() > 1 and (bytes[0] != 0x1f or bytes[1] != 0x8b) {
+        fail vm.raise(ZIP_EXCEPTION, "Not in GZIP format")
+    }
+    match NbtFile.decode(bytes) {
+        ok(file) => return try template_from(mut vm, file.root),
+        err(e) => fail vm.raise(IOEXCEPTION, "{e}"),
+    }
+}
+
+// The manager.
+
+//@ org/bukkit/Server.getStructureManager()Lorg/bukkit/structure/StructureManager;
+pub fn get_manager(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(CRAFT_STRUCTURE_MANAGER)
+}
+
+// The structures that are registered, by their whole keys.
+fn registered(vm: mut Vm) -> Ref {
+    let o = vm.single(TEMPLATES)
+    let had = vm.peek_r(o, 0)
+    if had != NULL { return had }
+    let made = new_table(mut vm, HASH_MAP, true)
+    vm.put_r(o, 0, made)
+    return made
+}
+
+fn key_in(vm: mut Vm, key: Ref) -> String ! Thrown {
+    try need(mut vm, key, "NamespacedKey structureKey cannot be null")
+    return try whole_key(vm, key)
+}
+
+//@ org/bukkit/structure/StructureManager.createStructure()Lorg/bukkit/structure/Structure;
+pub fn create(vm: mut Vm, _this: Ref) -> Ref {
+    return new_template(mut vm, Parts(), LinkedMap())
+}
+
+//@ org/bukkit/structure/StructureManager.copy(Lorg/bukkit/structure/Structure;)Lorg/bukkit/structure/Structure;
+pub fn copy(vm: mut Vm, _this: Ref, of: Ref) -> Ref ! Thrown {
+    try need(mut vm, of, "Structure cannot be null")
+    let container = try vm.get_r(of, CONTAINER)
+    let values = try values_of(vm, container)
+    let o = new_template(mut vm, Parts(), values)
+    let palettes = try palettes_of(vm, of)
+    let list = vm.new_list(palettes)
+    vm.put_r(o, PALETTES, list)
+    let parts = vm.peek_r(of, PARTS)
+    vm.put_r(o, PARTS, parts)
+    let size = try size_of(vm, of)
+    put_size(mut vm, o, size)
+    return o
+}
+
+/// The registered ones, by their keys.
+//@ org/bukkit/structure/StructureManager.getStructures()Ljava/util/Map;
+pub fn get_structures(vm: mut Vm, _this: Ref) -> Ref ! Thrown {
+    let all = registered(mut vm)
+    let out = new_table(mut vm, HASH_MAP, false)
+    for (name, one) in try table_entries(vm, all) {
+        let text = try vm.text(name)
+        let (space, path) = halves(text)
+        let key = new_key(mut vm, space, path)
+        _ = try table_put(mut vm, out, key, one)
+    }
+    return out
+}
+
+//@ org/bukkit/structure/StructureManager.getStructure(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/structure/Structure;
+pub fn get_structure(vm: mut Vm, _this: Ref, key: Ref) -> Ref ! Thrown {
+    let name = try key_in(mut vm, key)
+    let all = registered(mut vm)
+    return named_in(vm, all, name)
+}
+
+/// Gives the one that was registered under the key before.
+//@ org/bukkit/structure/StructureManager.registerStructure(Lorg/bukkit/NamespacedKey;Lorg/bukkit/structure/Structure;)Lorg/bukkit/structure/Structure;
+pub fn register(vm: mut Vm, _this: Ref, key: Ref, one: Ref) -> Ref ! Thrown {
+    let name = try key_in(mut vm, key)
+    try need(mut vm, one, "Structure cannot be null")
+    let had = try forget(mut vm, name)
+    let all = registered(mut vm)
+    name_in(mut vm, all, name, one)
+    return had
+}
+
+fn forget(vm: mut Vm, name: String) -> Ref ! Thrown {
+    let all = registered(mut vm)
+    let key = vm.new_text(name.copy())
+    return try table_remove(mut vm, all, key)
+}
+
+//@ org/bukkit/structure/StructureManager.unregisterStructure(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/structure/Structure;
+pub fn unregister(vm: mut Vm, _this: Ref, key: Ref) -> Ref ! Thrown {
+    let name = try key_in(mut vm, key)
+    return try forget(mut vm, name)
+}
+
+//@ org/bukkit/structure/StructureManager.loadStructure(Lorg/bukkit/NamespacedKey;)Lorg/bukkit/structure/Structure;
+pub fn load(vm: mut Vm, this: Ref, key: Ref) -> Ref ! Thrown {
+    return try load_as(mut vm, this, key, true)
+}
+
+/// The registered one, or one from the world's folder or the game's own files. Null where there's none.
+//@ org/bukkit/structure/StructureManager.loadStructure(Lorg/bukkit/NamespacedKey;Z)Lorg/bukkit/structure/Structure;
+pub fn load_as(vm: mut Vm, _this: Ref, key: Ref, keeps: bool) -> Ref ! Thrown {
+    let name = try key_in(mut vm, key)
+    let all = registered(mut vm)
+    let had = named_in(vm, all, name)
+    if had != NULL { return had }
+    let path = path_for(vm, name)
+    let made = if info(vm, path) != none {
+        let bytes = try read_path(mut vm, path)
+        try decoded(mut vm, bytes)
+    } else {
+        let root = vm.host.template_read(name) else return NULL
+        try template_from(mut vm, root)
+    }
+    if keeps { name_in(mut vm, all, name, made) }
+    return made
+}
+
+//@ org/bukkit/structure/StructureManager.loadStructure(Ljava/io/File;)Lorg/bukkit/structure/Structure;
+pub fn load_file(vm: mut Vm, _this: Ref, file: Ref) -> Ref ! Thrown {
+    try need(mut vm, file, "File cannot be null")
+    let path = try file_path(vm, file)
+    let bytes = try read_path(mut vm, path)
+    return try decoded(mut vm, bytes)
+}
+
+//@ org/bukkit/structure/StructureManager.loadStructure(Ljava/io/InputStream;)Lorg/bukkit/structure/Structure;
+pub fn load_stream(vm: mut Vm, _this: Ref, stream: Ref) -> Ref ! Thrown {
+    try need(mut vm, stream, "inputStream cannot be null")
+    let bytes = (try drain(mut vm, stream)).map(|b| u8.wrap(b))
+    return try decoded(mut vm, bytes)
+}
+
+// Where the world keeps the structure with this key.
+fn path_for(vm: Vm, name: String) -> String {
+    let world = bukkit_name(vm, "minecraft:overworld")
+    let (space, path) = halves(name)
+    return "{world}/generated/{space}/structure/{path}.nbt"
+}
+
+// A key's two parts.
+fn halves(key: String) -> (String, String) {
+    let at = key.find(":") else return ("minecraft", key.copy())
+    return (key[..at].copy(), key[at + 1..].copy())
+}
+
+//@ org/bukkit/structure/StructureManager.getStructureFile(Lorg/bukkit/NamespacedKey;)Ljava/io/File;
+pub fn structure_file(vm: mut Vm, _this: Ref, key: Ref) -> Ref ! Thrown {
+    let name = try key_in(mut vm, key)
+    let path = path_for(vm, name)
+    return new_file(mut vm, path)
+}
+
+// The bytes of a structure's file.
+fn encoded(vm: mut Vm, one: Ref) -> List<u8> ! Thrown {
+    let root = try file_of(mut vm, one)
+    return NbtFile.new(root).encode()
+}
+
+/// Writes the registered one.
+//@ org/bukkit/structure/StructureManager.saveStructure(Lorg/bukkit/NamespacedKey;)V
+pub fn save(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
+    let name = try key_in(mut vm, key)
+    let all = registered(mut vm)
+    let one = named_in(vm, all, name)
+    if one == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "Cannot invoke \"java.util.Optional.isEmpty()\" because \"structureTemplate\" is null")
+    }
+    try save_as(mut vm, this, key, one)
+}
+
+//@ org/bukkit/structure/StructureManager.saveStructure(Lorg/bukkit/NamespacedKey;Lorg/bukkit/structure/Structure;)V
+pub fn save_as(vm: mut Vm, _this: Ref, key: Ref, one: Ref) ! Thrown {
+    let name = try key_in(mut vm, key)
+    try need(mut vm, one, "structure cannot be null")
+    let path = path_for(vm, name)
+    let bytes = try encoded(mut vm, one)
+    _ = make_folders(mut vm, path[..path.find_last("/") ?? 0].copy())
+    try write_path(mut vm, path, bytes, false)
+}
+
+//@ org/bukkit/structure/StructureManager.saveStructure(Ljava/io/File;Lorg/bukkit/structure/Structure;)V
+pub fn save_file(vm: mut Vm, _this: Ref, file: Ref, one: Ref) ! Thrown {
+    try need(mut vm, file, "File cannot be null")
+    try need(mut vm, one, "structure cannot be null")
+    let path = try file_path(vm, file)
+    let bytes = try encoded(mut vm, one)
+    try write_path(mut vm, path, bytes, false)
+}
+
+//@ org/bukkit/structure/StructureManager.saveStructure(Ljava/io/OutputStream;Lorg/bukkit/structure/Structure;)V
+pub fn save_stream(vm: mut Vm, _this: Ref, stream: Ref, one: Ref) ! Thrown {
+    try need(mut vm, stream, "OutputStream cannot be null")
+    try need(mut vm, one, "structure cannot be null")
+    let bytes = (try encoded(mut vm, one)).map(|b| i8.wrap(b))
+    try put_bytes(mut vm, stream, bytes)
+}
+
+//@ org/bukkit/structure/StructureManager.deleteStructure(Lorg/bukkit/NamespacedKey;)V
+pub fn delete(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
+    try delete_as(mut vm, this, key, true)
+}
+
+//@ org/bukkit/structure/StructureManager.deleteStructure(Lorg/bukkit/NamespacedKey;Z)V
+pub fn delete_as(vm: mut Vm, _this: Ref, key: Ref, forgets: bool) ! Thrown {
+    let name = try key_in(mut vm, key)
+    if forgets { _ = try forget(mut vm, name) }
+    let path = path_for(vm, name)
+    if info(vm, path) != none {
+        let at = host_path(vm, path)
+        _ = disk_delete_file(mut vm, at)
+    }
+}

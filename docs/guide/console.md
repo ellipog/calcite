@@ -16,6 +16,8 @@ Calcite's console works as vanilla's does, so hosting panels and wrappers that r
 
 `logs/latest.log` always has vanilla's lines.
 
+`Done (...)! For help` comes once players can join. With plugins, that's after they've set themselves up. The time in it is counted from `Preparing level`, so it includes the plugins.
+
 Calcite's look starts with the card when the server is ready, in place of vanilla's lines from `Starting minecraft server version` to `Done`. After it, each line is the time, a mark for what happened and the words: `→` for a player coming in, `←` for one going or turned away, `▲` for a warning and `×` for an error. Lines that tell whoever runs the server nothing new, such as `Loading properties`, aren't shown. `NO_COLOR` turns its colors off and keeps the layout.
 
 ## The dashboard
@@ -71,6 +73,8 @@ Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `di
 | `flyspeed [<speed>]` | A player's flying speed as a multiple of vanilla's, up to 1,000, for testing. While they fly, how far a move may go before it's too quick grows with it, so a fast flight isn't sent back |
 | `dimension <dimension> [<player>]` | Takes a player to another dimension, for testing |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Shows or switches the language for Calcite commands, in-game messages, and (from the console) the Calcite console UI and server logs |
+
+A plugin made for Paper can take the name of one of these, such as `/health`, as it would there. The log says so once as it starts. Calcite's own is `/calcite:health` then. That name always works, so use it in scripts.
 
 ## In chat
 

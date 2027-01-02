@@ -1,0 +1,221 @@
+module jrt.parameters
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_integer.{held, new_big}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{ALGORITHM_PARAMETERS, DHPARAMETER_SPEC, ECGEN_PARAMETER_SPEC, ECPARAMETER_SPEC, GCMPARAMETER_SPEC, INVALID_ALGORITHM_PARAMETER_EXCEPTION, INVALID_PARAMETER_SPEC_EXCEPTION, IOEXCEPTION, IV_PARAMETER_SPEC, NO_SUCH_ALGORITHM_EXCEPTION, NO_SUCH_METHOD_ERROR, NULL_POINTER_EXCEPTION}
+import jrt.curve_specs.{curve_of_params, params_of}
+import jrt.curves.{curve_named, name_of, read_curve, write_name}
+import jrt.der.{Der, sequence, tagged}
+import jrt.providers.{own_provider}
+import jrt.reflection.{is_assignable_from}
+import jrt.rsa.{integer}
+import jrt.vm.{Vm}
+import std.bigint.{BigInt}
+
+// `java.security.AlgorithmParameters`: what a key or a cipher goes by, from numbers or bytes to either. refs: the name it
+// was asked for by, and what it was given, as the class of the spec that says the most of it, or null before that.
+
+const GIVEN: usize = 1
+
+/// The class of the spec it's kept as, or none for a name Java has and this hasn't.
+fn kept_as(name: String) -> i32? {
+    return match name.to_upper_root() {
+        "EC" | "1.2.840.10045.2.1" => some(ECPARAMETER_SPEC),
+        "AES" | "DES" | "DESEDE" | "TRIPLEDES" | "BLOWFISH" => some(IV_PARAMETER_SPEC),
+        "GCM" => some(GCMPARAMETER_SPEC),
+        "DH" | "DIFFIEHELLMAN" => some(DHPARAMETER_SPEC),
+        _ => none,
+    }
+}
+
+//@ java/security/AlgorithmParameters.getInstance(Ljava/lang/String;)Ljava/security/AlgorithmParameters;
+pub fn named(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null algorithm name")
+    }
+    let text = try vm.text(name)
+    if kept_as(text) == none {
+        let upper = text.to_upper_root()
+        if ["DSA", "OAEP", "RSASSA-PSS", "RC2", "CHACHA20-POLY1305", "PBE"].any(|k| upper == k) or upper.starts_with("PBE") {
+            fail vm.raise(NO_SUCH_METHOD_ERROR, "java.security.AlgorithmParameters of {text}, which the library doesn't have")
+        }
+        fail vm.raise(NO_SUCH_ALGORITHM_EXCEPTION, "{text} AlgorithmParameters not available")
+    }
+    let o = vm.new_object(ALGORITHM_PARAMETERS)
+    vm.put_r(o, 0, name)
+    return o
+}
+
+//@ java/security/AlgorithmParameters.getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/AlgorithmParameters;
+//@ java/security/AlgorithmParameters.getInstance(Ljava/lang/String;Ljava/security/Provider;)Ljava/security/AlgorithmParameters;
+pub fn named_from(vm: mut Vm, name: Ref, provider: Ref) -> Ref ! Thrown {
+    try own_provider(mut vm, provider)
+    return try named(mut vm, name)
+}
+
+/// One that has `spec`, for a cipher that says what it went by.
+pub fn new_with(vm: mut Vm, name: str, given: Ref) -> Ref {
+    let o = vm.new_object(ALGORITHM_PARAMETERS)
+    let text = vm.new_text(String(name))
+    vm.put_r(o, 0, text)
+    vm.put_r(o, GIVEN, given)
+    return o
+}
+
+/// The spec in one, for a cipher that's to go by it.
+pub fn spec_in(vm: mut Vm, params: Ref) -> Ref ! Thrown {
+    let has = try vm.get_r(params, GIVEN)
+    if has == NULL {
+        fail vm.raise(INVALID_ALGORITHM_PARAMETER_EXCEPTION, "Parameters not initialized")
+    }
+    return has
+}
+
+//@ java/security/AlgorithmParameters.getAlgorithm()Ljava/lang/String;
+pub fn algorithm(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+fn kind_of(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return kept_as(try vm.text(try vm.get_r(this, 0))) ?? IV_PARAMETER_SPEC
+}
+
+fn no_spec(vm: mut Vm, why: String) -> Thrown {
+    return vm.raise(INVALID_PARAMETER_SPEC_EXCEPTION, why)
+}
+
+//@ java/security/AlgorithmParameters.init(Ljava/security/spec/AlgorithmParameterSpec;)V
+pub fn init(vm: mut Vm, this: Ref, spec: Ref) ! Thrown {
+    let kind = try kind_of(vm, this)
+    if vm.peek_r(this, GIVEN) != NULL {
+        fail no_spec(mut vm, "already initialized")
+    }
+    if kind == ECPARAMETER_SPEC and vm.is_a(spec, ECGEN_PARAMETER_SPEC) {
+        let name = try vm.text(vm.peek_r(spec, 0))
+        let curve = curve_named(name) else fail no_spec(mut vm, "Unknown curve: {name}")
+        let its = params_of(mut vm, curve)
+        vm.put_r(this, GIVEN, its)
+        return
+    }
+    if spec == NULL or not vm.is_a(spec, kind) {
+        fail no_spec(mut vm, if spec == NULL { "paramSpec must not be null" } else { "Inappropriate parameter specification" })
+    }
+    if kind == ECPARAMETER_SPEC and (try curve_of_params(vm, spec)) == none {
+        fail no_spec(mut vm, "Not a supported curve")
+    }
+    vm.put_r(this, GIVEN, spec)
+}
+
+//@ java/security/AlgorithmParameters.getParameterSpec(Ljava/lang/Class;)Ljava/security/spec/AlgorithmParameterSpec;
+pub fn get_spec(vm: mut Vm, this: Ref, kind: Ref) -> Ref ! Thrown {
+    let its = try kind_of(vm, this)
+    let has = vm.peek_r(this, GIVEN)
+    if has == NULL {
+        fail no_spec(mut vm, "not initialized")
+    }
+    try vm.not_null(kind)
+    let class = vm.class_object(its)
+    if try is_assignable_from(vm, kind, class) { return has }
+    let named_curve = vm.class_object(ECGEN_PARAMETER_SPEC)
+    if its == ECPARAMETER_SPEC and try is_assignable_from(vm, kind, named_curve) {
+        if let curve = try curve_of_params(vm, has) {
+            let o = vm.new_object(ECGEN_PARAMETER_SPEC)
+            let text = vm.new_text(String(name_of(curve)))
+            vm.put_r(o, 0, text)
+            return o
+        }
+    }
+    fail no_spec(mut vm, "Inappropriate parameter specification")
+}
+
+fn bad_bytes(vm: mut Vm, why: str) -> Thrown {
+    return vm.raise(IOEXCEPTION, why)
+}
+
+//@ java/security/AlgorithmParameters.getEncoded()[B
+pub fn encoded(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let its = try kind_of(vm, this)
+    let has = vm.peek_r(this, GIVEN)
+    if has == NULL {
+        fail bad_bytes(mut vm, "not initialized")
+    }
+    let bytes = match its {
+        ECPARAMETER_SPEC => {
+            let curve = (try curve_of_params(vm, has)) else fail bad_bytes(mut vm, "Not a supported curve")
+            write_name(curve)
+        },
+        DHPARAMETER_SPEC => {
+            var parts = [integer(try held(vm, vm.peek_r(has, 0))), integer(try held(vm, vm.peek_r(has, 1)))].to_list()
+            if vm.peek_i(has, 0) > 0 { parts.push(integer(BigInt.from(i64(vm.peek_i(has, 0))))) }
+            sequence(parts)
+        },
+        GCMPARAMETER_SPEC => {
+            // RFC 5084: how long the tag is in bytes, where that isn't 12.
+            var parts = [tagged(4, try byte_array(vm, vm.peek_r(has, 0)))].to_list()
+            if vm.peek_i(has, 0) != 96 { parts.push(integer(BigInt.from(i64(vm.peek_i(has, 0) / 8)))) }
+            sequence(parts)
+        },
+        _ => tagged(4, try byte_array(vm, vm.peek_r(has, 0))),
+    }
+    return new_byte_array(mut vm, bytes)
+}
+
+//@ java/security/AlgorithmParameters.getEncoded(Ljava/lang/String;)[B
+pub fn encoded_as(vm: mut Vm, this: Ref, _format: Ref) -> Ref ! Thrown {
+    return try encoded(mut vm, this)
+}
+
+//@ java/security/AlgorithmParameters.init([B)V
+pub fn init_bytes(vm: mut Vm, this: Ref, bytes: Ref) ! Thrown {
+    let its = try kind_of(vm, this)
+    if vm.peek_r(this, GIVEN) != NULL {
+        fail bad_bytes(mut vm, "already initialized")
+    }
+    let der = try byte_array(vm, bytes)
+    var whole = Der { bytes: der.copy() }
+    let o = vm.new_object(its)
+    match its {
+        ECPARAMETER_SPEC => {
+            let curve = read_curve(der) else fail bad_bytes(mut vm, "Unknown named curve")
+            let params = params_of(mut vm, curve)
+            vm.put_r(this, GIVEN, params)
+            return
+        },
+        DHPARAMETER_SPEC => {
+            var inside = whole.next(0x30) else fail bad_bytes(mut vm, "DH params parsing error")
+            let p = inside.integer() else fail bad_bytes(mut vm, "DH params parsing error")
+            let g = inside.integer() else fail bad_bytes(mut vm, "DH params parsing error")
+            let l = if let n = inside.integer() { i32.try_from(n.to_i64() ?? 0) ?? 0 } else { 0 }
+            let (a, b) = (new_big(mut vm, p), new_big(mut vm, g))
+            vm.put_r(o, 0, a)
+            vm.put_r(o, 1, b)
+            vm.put_i(o, 0, l)
+        },
+        GCMPARAMETER_SPEC => {
+            var inside = whole.next(0x30) else fail bad_bytes(mut vm, "GCM parameter parsing error")
+            let iv = inside.next(4) else fail bad_bytes(mut vm, "GCM parameter parsing error")
+            let long = if let n = inside.integer() { i32.try_from(n.to_i64() ?? 0) ?? 0 } else { 12 }
+            if long < 12 or long > 16 {
+                fail bad_bytes(mut vm, "GCM parameter parsing error: unsupported tag len")
+            }
+            let kept = new_byte_array(mut vm, iv.bytes)
+            vm.put_r(o, 0, kept)
+            vm.put_i(o, 0, long * 8)
+        },
+        _ => {
+            let iv = whole.next(4) else fail bad_bytes(mut vm, "IV parsing error")
+            let kept = new_byte_array(mut vm, iv.bytes)
+            vm.put_r(o, 0, kept)
+        },
+    }
+    if not whole.is_over() {
+        fail bad_bytes(mut vm, "Parameter parsing error: extra data")
+    }
+    vm.put_r(this, GIVEN, o)
+}
+
+//@ java/security/AlgorithmParameters.init([BLjava/lang/String;)V
+pub fn init_bytes_as(vm: mut Vm, this: Ref, bytes: Ref, _format: Ref) ! Thrown {
+    try init_bytes(mut vm, this, bytes)
+}

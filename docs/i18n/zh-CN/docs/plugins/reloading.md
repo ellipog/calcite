@@ -7,10 +7,12 @@ description: 用 /plugin reload 在运行中的服务器上换上插件的新版
 
 `/plugin reload <id>` 用 `plugins/` 中该插件文件的当前版本，替换正在运行的版本，玩家无需下线。`/plugin reload <id> --cascade` 会在它之后重载依赖它的插件，见[服务](#services)。`/plugin reload all` 按加载顺序对每个正在运行的插件执行同样的操作。服主（权限等级 4）和控制台可以运行它。
 
+该命令也能用当前的文件重新启动[因故障被禁用](capabilities-and-budgets.md#faults)的插件。此时它与服务器重启后一样全新：故障次数从零计起，之前的命令、权限节点、任务、Boss 栏和打开的菜单都不复存在，已保存的记录则会保留。之前取得的服务句柄会返回 `stale_handle`，因此调用这些服务的插件需要重新查找。控制台的 `/plugin reload` 不会为所指定的插件触发 `command_preprocess`，以免已损坏的插件把它算作又一次故障。
+
 ## 过程 {#what-happens}
 
 1. 命令立即答复。新版本在游戏刻之外准备：宿主按 ID 找到插件的文件，像启动时一样检查它并决定其能力，然后解压、构建或复制它的原生库，或编译它的 WASM 模块。
-2. 在某个游戏刻结束时，旧版本的 [live 实例](live-instance.md#the-life-of-an-instance)（如果有）收到 `save` 和 `stop`。然后运行它的 `on_unload`，再运行新版本的 `on_load`。
+2. 在某个游戏刻结束时，旧版本的 [live 实例](live-instance.md#the-life-of-an-instance)（如果有）收到 `save` 和 `stop`。然后运行它的 `on_unload`，再运行新版本的 `on_load`。对于带有 `follows = "paper"` 和 `whole_world` 的插件，`on_unload` 在这一切之前运行，此时服务器的世界和玩家会借给它。它在那里所做的事会在新版本加载之前完成。
 3. 如果成功，新版本接替旧版本在加载顺序中的位置。它的 `@on_reload` 函数以被替换的版本运行，玩家收到新的命令树。
 4. 管理员会收到通知：插件已重载、从哪个版本到哪个版本、替换用了多久，或者为什么没有重载。
 
@@ -61,7 +63,7 @@ pub fn reloaded(ctx: GlobalCtx, previous: String) ! AbiError {
 - 输入正在被录制或回放，因为录制无法保存插件的新代码；
 - 服务器正在停止或重启；
 - 另一次重载正在准备；
-- 插件没有运行、它的文件不见了，或者有两个文件使用它的 ID；
+- 插件既没有运行，也不是因故障被禁用、它的文件不见了，或者有两个文件使用它的 ID；
 - 正在运行的版本或新版本在 `plugin.toml` 中设置了 `reloadable = false`；
 - 插件是正在使用的本地身份提供者，或者正在为一个活动连接转换协议；
 - 插件因崩溃被隔离，或者原生插件在本次运行中已重载 32 次；

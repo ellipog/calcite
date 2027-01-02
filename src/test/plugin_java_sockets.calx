@@ -1,0 +1,728 @@
+/// What comes to a converted plugin while its threads wait for it (CAL-2839): from a server at the other end of a
+/// `Socket`, from another thread at the other end of a pipe, the answer of `HttpClient.sendAsync` and a file in a
+/// folder it watches. `-- 3` is the third tick, and a tick is 50 ms. What the server hears of comes in the tick
+/// after it was asked for.
+module test.plugin_java_sockets
+
+import std.fs.{remove_dir_all, temp_dir}
+import test.support.java_probes.{build_converter, read_plugins, run_plugins, with_threads}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// Three connections. One reads lines that come in pieces, runs into its time limit in the middle of the stream and
+/// reads on. One reads numbers and a text. Nobody answers the third.
+const SOCKETS: str = #"
+plugin sockets
+ticks 12
+wasm
+log
+peer cache.example:6379 => +HELLO\r\n+R
+peer cache.example:6379 PING\r\n=> EADY\r
+peer cache.example:6379 QUIT\r\n=> \nbye\u{4}
+peer cache.example:6379 GET\r\n=> \u{0}\u{1}\u{0}\u{0}\u{1}\u{2}\u{0}\u{6}h\u{e9}llo
+main
+method line (Ljava/net/Socket;Ljava/lang/String;)V public static
+aload_0
+invokevirtual java/net/Socket.getOutputStream ()Ljava/io/OutputStream;
+aload_1
+bipush 13
+invokestatic java/lang/String.valueOf (C)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+bipush 10
+invokestatic java/lang/String.valueOf (C)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+invokevirtual java/lang/String.getBytes ()[B
+invokevirtual java/io/OutputStream.write ([B)V
+return
+end
+method talks ()V public static
+new java/net/Socket
+dup
+ldc text "cache.example
+sipush 6379
+invokespecial java/net/Socket.<init> (Ljava/lang/String;I)V
+astore_0
+aload_0
+invokevirtual java/net/Socket.isConnected ()Z
+show Z
+aload_0
+sipush 200
+invokevirtual java/net/Socket.setSoTimeout (I)V
+new java/io/BufferedReader
+dup
+new java/io/InputStreamReader
+dup
+aload_0
+invokevirtual java/net/Socket.getInputStream ()Ljava/io/InputStream;
+invokespecial java/io/InputStreamReader.<init> (Ljava/io/InputStream;)V
+invokespecial java/io/BufferedReader.<init> (Ljava/io/Reader;)V
+astore_1
+aload_1
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+say
+aload_0
+ldc text "PING
+invokestatic probe/Main.line (Ljava/net/Socket;Ljava/lang/String;)V
+aload_1
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+say
+label from
+aload_1
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+say
+label to
+goto after
+label late
+show Ljava/lang/Object;
+now
+label after
+aload_0
+ldc text "QUIT
+invokestatic probe/Main.line (Ljava/net/Socket;Ljava/lang/String;)V
+aload_1
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+say
+aload_1
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+show Ljava/lang/Object;
+aload_0
+invokevirtual java/net/Socket.close ()V
+aload_0
+invokevirtual java/net/Socket.getInputStream ()Ljava/io/InputStream;
+pop
+return
+catch from to late java/net/SocketTimeoutException
+end
+method reads ()V public static
+sleep 400
+new java/net/Socket
+dup
+invokespecial java/net/Socket.<init> ()V
+astore_0
+aload_0
+new java/net/InetSocketAddress
+dup
+ldc text "cache.example
+sipush 6379
+invokespecial java/net/InetSocketAddress.<init> (Ljava/lang/String;I)V
+sipush 1000
+invokevirtual java/net/Socket.connect (Ljava/net/SocketAddress;I)V
+new java/io/DataInputStream
+dup
+new java/io/BufferedInputStream
+dup
+aload_0
+invokevirtual java/net/Socket.getInputStream ()Ljava/io/InputStream;
+invokespecial java/io/BufferedInputStream.<init> (Ljava/io/InputStream;)V
+invokespecial java/io/DataInputStream.<init> (Ljava/io/InputStream;)V
+astore_1
+aload_1
+ldc2_w long 10
+invokevirtual java/io/InputStream.skip (J)J
+show J
+aload_0
+ldc text "GET
+invokestatic probe/Main.line (Ljava/net/Socket;Ljava/lang/String;)V
+aload_1
+invokevirtual java/io/DataInputStream.readShort ()S
+show I
+aload_1
+invokevirtual java/io/DataInputStream.readInt ()I
+show I
+aload_1
+invokevirtual java/io/DataInputStream.readUTF ()Ljava/lang/String;
+say
+return
+end
+method refused ()V public static
+label from
+new java/net/Socket
+dup
+ldc text "nobody.example
+iconst_1
+invokespecial java/net/Socket.<init> (Ljava/lang/String;I)V
+pop
+label to
+return
+label wrong
+show Ljava/lang/Object;
+return
+catch from to wrong java/io/IOException
+end
+endmain
+probe begins
+begin talks
+begin reads
+begin refused
+want -- 2
+want true
+want +HELLO
+want java.net.ConnectException: Connection refused
+want -- 3
+want +READY
+want -- 7
+want java.net.SocketTimeoutException: Read timed out
+want 350
+want -- 8
+want bye
+want null
+want log WARN Exception in thread "talks" java.net.SocketException: Socket is closed
+want -- 9
+want 10
+want -- 10
+want 1
+want 258
+want héllo
+"#
+
+/// The server's own thread, which holds the server up for a connection and for what comes, as on Paper. The peer
+/// never sends the rest of its second line, and that ends once the server can't stand still any longer.
+const HELD: str = #"
+plugin a_socket_on_the_main_thread
+wasm
+peer cache.example:6379 => +HELLO\r\n+R
+main
+method here ()V public static
+new java/net/Socket
+dup
+ldc text "cache.example
+sipush 6379
+invokespecial java/net/Socket.<init> (Ljava/lang/String;I)V
+astore_0
+new java/io/BufferedReader
+dup
+new java/io/InputStreamReader
+dup
+aload_0
+invokevirtual java/net/Socket.getInputStream ()Ljava/io/InputStream;
+invokespecial java/io/InputStreamReader.<init> (Ljava/io/InputStream;)V
+invokespecial java/io/BufferedReader.<init> (Ljava/io/Reader;)V
+astore_1
+aload_1
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+say
+now
+label from
+aload_1
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+say
+label to
+return
+label over
+show Ljava/lang/Object;
+now
+aload_0
+invokevirtual java/net/Socket.close ()V
+return
+catch from to over java/io/IOException
+end
+endmain
+probe waits
+invokestatic probe/Main.here ()V
+want +HELLO
+want 20
+want java.io.IOException: Calcite can't wait any longer for what a socket gets here, since the whole server stands still meanwhile. A scheduled task or another thread can
+want 5000
+"#
+
+/// Encrypted connections: over one that's open, as after a mail server's `STARTTLS`, to a host from the start, and one
+/// that connects later, where nobody answers. The first fails with what isn't an `IOException`, which a database's driver
+/// would take for a server without TLS, and go on in the clear. Its socket is closed too, so nothing more is sent on it,
+/// and it's the socket that knows whose server it is, as MariaDB's driver doesn't say.
+const TLS: str = #"
+plugin encrypted
+ticks 6
+wasm
+log
+peer mail.example:587 => 220 mail\r\n
+peer mail.example:587 STARTTLS\r\n=> 220 go on\r\n
+peer mail.example:587 EHLO\r\n=> 250 under TLS\r\n
+peer db.example:5432 => welcome\r\n
+secured
+main
+method context ()Ljavax/net/ssl/SSLSocketFactory; public static
+ldc text "TLS
+invokestatic javax/net/ssl/SSLContext.getInstance (Ljava/lang/String;)Ljavax/net/ssl/SSLContext;
+astore_0
+invokestatic javax/net/ssl/TrustManagerFactory.getDefaultAlgorithm ()Ljava/lang/String;
+invokestatic javax/net/ssl/TrustManagerFactory.getInstance (Ljava/lang/String;)Ljavax/net/ssl/TrustManagerFactory;
+astore_1
+aload_1
+aconst_null
+checkcast java/security/KeyStore
+invokevirtual javax/net/ssl/TrustManagerFactory.init (Ljava/security/KeyStore;)V
+aload_0
+aconst_null
+aload_1
+invokevirtual javax/net/ssl/TrustManagerFactory.getTrustManagers ()[Ljavax/net/ssl/TrustManager;
+aconst_null
+invokevirtual javax/net/ssl/SSLContext.init ([Ljavax/net/ssl/KeyManager;[Ljavax/net/ssl/TrustManager;Ljava/security/SecureRandom;)V
+aload_0
+invokevirtual javax/net/ssl/SSLContext.getProtocol ()Ljava/lang/String;
+say
+aload_0
+invokevirtual javax/net/ssl/SSLContext.getSocketFactory ()Ljavax/net/ssl/SSLSocketFactory;
+areturn
+end
+method over ()V public static
+new java/net/Socket
+dup
+ldc text "mail.example
+sipush 587
+invokespecial java/net/Socket.<init> (Ljava/lang/String;I)V
+astore_0
+new java/io/BufferedReader
+dup
+new java/io/InputStreamReader
+dup
+aload_0
+invokevirtual java/net/Socket.getInputStream ()Ljava/io/InputStream;
+invokespecial java/io/InputStreamReader.<init> (Ljava/io/InputStream;)V
+invokespecial java/io/BufferedReader.<init> (Ljava/io/Reader;)V
+astore_1
+aload_1
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+say
+aload_0
+invokevirtual java/net/Socket.getOutputStream ()Ljava/io/OutputStream;
+astore_2
+aload_2
+ldc text "STARTTLS%0D%0A
+invokevirtual java/lang/String.getBytes ()[B
+invokevirtual java/io/OutputStream.write ([B)V
+aload_1
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+say
+label from
+invokestatic probe/Main.context ()Ljavax/net/ssl/SSLSocketFactory;
+aload_0
+aconst_null
+sipush 587
+iconst_1
+invokevirtual javax/net/ssl/SSLSocketFactory.createSocket (Ljava/net/Socket;Ljava/lang/String;IZ)Ljava/net/Socket;
+checkcast javax/net/ssl/SSLSocket
+astore_3
+aload_3
+invokevirtual java/net/Socket.getOutputStream ()Ljava/io/OutputStream;
+ldc text "EHLO%0D%0A
+invokevirtual java/lang/String.getBytes ()[B
+invokevirtual java/io/OutputStream.write ([B)V
+new java/io/BufferedReader
+dup
+new java/io/InputStreamReader
+dup
+aload_3
+invokevirtual java/net/Socket.getInputStream ()Ljava/io/InputStream;
+invokespecial java/io/InputStreamReader.<init> (Ljava/io/InputStream;)V
+invokespecial java/io/BufferedReader.<init> (Ljava/io/Reader;)V
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+say
+aload_3
+invokevirtual javax/net/ssl/SSLSocket.getSession ()Ljavax/net/ssl/SSLSession;
+invokeinterface javax/net/ssl/SSLSession.getPeerHost ()Ljava/lang/String;
+say
+label to
+goto after
+label checked
+show Ljava/lang/Object;
+return
+label after
+aload_3
+invokevirtual java/net/Socket.close ()V
+aload_0
+invokevirtual java/net/Socket.isClosed ()Z
+show Z
+aload_2
+bipush 65
+invokevirtual java/io/OutputStream.write (I)V
+return
+catch from to checked java/io/IOException
+end
+method direct ()V public static
+sleep 200
+label from
+invokestatic javax/net/ssl/SSLSocketFactory.getDefault ()Ljavax/net/SocketFactory;
+ldc text "db.example
+sipush 5432
+invokevirtual javax/net/SocketFactory.createSocket (Ljava/lang/String;I)Ljava/net/Socket;
+checkcast javax/net/ssl/SSLSocket
+astore_0
+new java/io/BufferedReader
+dup
+new java/io/InputStreamReader
+dup
+aload_0
+invokevirtual javax/net/ssl/SSLSocket.getInputStream ()Ljava/io/InputStream;
+invokespecial java/io/InputStreamReader.<init> (Ljava/io/InputStream;)V
+invokespecial java/io/BufferedReader.<init> (Ljava/io/Reader;)V
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+say
+aload_0
+invokevirtual javax/net/ssl/SSLSocket.getSession ()Ljavax/net/ssl/SSLSession;
+invokeinterface javax/net/ssl/SSLSession.getProtocol ()Ljava/lang/String;
+say
+label to
+return
+label checked
+show Ljava/lang/Object;
+return
+catch from to checked java/io/IOException
+end
+method later ()V public static
+sleep 250
+invokestatic javax/net/ssl/SSLSocketFactory.getDefault ()Ljavax/net/SocketFactory;
+invokevirtual javax/net/SocketFactory.createSocket ()Ljava/net/Socket;
+astore_0
+aload_0
+invokevirtual java/net/Socket.isConnected ()Z
+show Z
+aload_0
+new java/net/InetSocketAddress
+dup
+ldc text "db.example
+sipush 3306
+invokespecial java/net/InetSocketAddress.<init> (Ljava/lang/String;I)V
+sipush 1000
+invokevirtual java/net/Socket.connect (Ljava/net/SocketAddress;I)V
+return
+end
+endmain
+probe begins
+begin over
+begin direct
+begin later
+want -- 2
+want 220 mail
+want -- 3
+want 220 go on
+want TLS
+want -- 5
+want false
+want welcome
+want TLSv1.3
+want 250 under TLS
+want mail.example
+want true
+want log WARN Exception in thread "over" java.net.SocketException: Socket closed
+want -- 6
+want log WARN Exception in thread "later" java.net.ConnectException: Connection refused
+"#
+
+/// Two threads with a pipe between them, and one that ends without closing its own. Then a class that extends the reading end
+/// and has its buffer in its own hands, as SSH clients do.
+const PIPES: str = #"
+plugin pipes
+ticks 6
+wasm
+log
+class probe/Roomy extends java/io/PipedInputStream
+method <init> (I)V public
+aload_0
+invokespecial java/io/PipedInputStream.<init> ()V
+aload_0
+iload_1
+newarray byte
+putfield probe/Roomy.buffer [B
+return
+end
+method places ()V public
+aload_0
+getfield probe/Roomy.in I
+aload_0
+getfield probe/Roomy.out I
+aload_0
+getfield probe/Roomy.buffer [B
+arraylength
+concat (III)Ljava/lang/String; "@ @ @
+say
+return
+end
+method wakes ()V public
+aload_0
+iconst_0
+putfield probe/Roomy.in I
+aload_0
+iconst_0
+putfield probe/Roomy.out I
+aload_0
+getfield probe/Roomy.buffer [B
+iconst_0
+iconst_0
+bastore
+aload_0
+iconst_1
+putfield probe/Roomy.in I
+aload_0
+invokevirtual probe/Roomy.read ()I
+show I
+return
+end
+method takes (I)V public
+new java/lang/String
+dup
+aload_0
+iload_1
+invokevirtual probe/Roomy.readNBytes (I)[B
+invokespecial java/lang/String.<init> ([B)V
+say
+return
+end
+endclass
+main
+field in Ljava/io/PipedInputStream; static
+field out Ljava/io/PipedOutputStream; static
+field left Ljava/io/PipedReader; static
+method put (Ljava/lang/String;)V public static
+getstatic probe/Main.out Ljava/io/PipedOutputStream;
+aload_0
+invokevirtual java/lang/String.getBytes ()[B
+invokevirtual java/io/OutputStream.write ([B)V
+return
+end
+method writes ()V public static
+ldc text "one%0D
+invokestatic probe/Main.put (Ljava/lang/String;)V
+sleep 100
+ldc text "%0Atwo
+invokestatic probe/Main.put (Ljava/lang/String;)V
+sleep 100
+ldc text "%0Athree
+invokestatic probe/Main.put (Ljava/lang/String;)V
+getstatic probe/Main.out Ljava/io/PipedOutputStream;
+invokevirtual java/io/PipedOutputStream.close ()V
+return
+end
+method leaves ()V public static
+new java/io/PipedWriter
+dup
+getstatic probe/Main.left Ljava/io/PipedReader;
+invokespecial java/io/PipedWriter.<init> (Ljava/io/PipedReader;)V
+bipush 120
+invokevirtual java/io/PipedWriter.write (I)V
+return
+end
+method listens ()V public static
+new java/io/BufferedReader
+dup
+new java/io/InputStreamReader
+dup
+getstatic probe/Main.in Ljava/io/PipedInputStream;
+invokespecial java/io/InputStreamReader.<init> (Ljava/io/InputStream;)V
+invokespecial java/io/BufferedReader.<init> (Ljava/io/Reader;)V
+astore_0
+label again
+aload_0
+invokevirtual java/io/BufferedReader.readLine ()Ljava/lang/String;
+dup
+astore_1
+ifnull over
+aload_1
+say
+goto again
+label over
+getstatic probe/Main.left Ljava/io/PipedReader;
+invokevirtual java/io/PipedReader.read ()I
+show I
+getstatic probe/Main.left Ljava/io/PipedReader;
+invokevirtual java/io/PipedReader.read ()I
+show I
+return
+end
+endmain
+probe by_hand
+new probe/Roomy
+dup
+iconst_4
+invokespecial probe/Roomy.<init> (I)V
+astore_0
+new java/io/PipedOutputStream
+dup
+aload_0
+invokespecial java/io/PipedOutputStream.<init> (Ljava/io/PipedInputStream;)V
+putstatic probe/Main.out Ljava/io/PipedOutputStream;
+aload_0
+invokevirtual probe/Roomy.places ()V
+ldc text "abc
+invokestatic probe/Main.put (Ljava/lang/String;)V
+aload_0
+invokevirtual probe/Roomy.places ()V
+aload_0
+iconst_1
+invokevirtual probe/Roomy.takes (I)V
+ldc text "de
+invokestatic probe/Main.put (Ljava/lang/String;)V
+aload_0
+invokevirtual probe/Roomy.places ()V
+aload_0
+invokevirtual probe/Roomy.available ()I
+show I
+aload_0
+iconst_4
+invokevirtual probe/Roomy.takes (I)V
+aload_0
+invokevirtual probe/Roomy.places ()V
+aload_0
+invokevirtual probe/Roomy.wakes ()V
+aload_0
+invokevirtual probe/Roomy.places ()V
+ldc text "fghijk
+invokestatic probe/Main.put (Ljava/lang/String;)V
+aload_0
+bipush 6
+invokevirtual probe/Roomy.takes (I)V
+want -1 0 4
+want 3 0 4
+want a
+want 1 1 4
+want 4
+want bcde
+want -1 1 4
+want 0
+want -1 1 4
+want fghijk
+probe begins
+new java/io/PipedReader
+dup
+invokespecial java/io/PipedReader.<init> ()V
+putstatic probe/Main.left Ljava/io/PipedReader;
+new java/io/PipedInputStream
+dup
+invokespecial java/io/PipedInputStream.<init> ()V
+putstatic probe/Main.in Ljava/io/PipedInputStream;
+new java/io/PipedOutputStream
+dup
+getstatic probe/Main.in Ljava/io/PipedInputStream;
+invokespecial java/io/PipedOutputStream.<init> (Ljava/io/PipedInputStream;)V
+putstatic probe/Main.out Ljava/io/PipedOutputStream;
+begin writes
+begin listens
+begin leaves
+want -- 1
+want one
+want -- 4
+want two
+want three
+want 120
+want log WARN Exception in thread "listens" java.io.IOException: Write end dead
+"#
+
+/// An answer that nothing waits for, asked for as the plugin is enabled.
+const ASYNC: str = #"
+plugin send_async
+ticks 4
+wasm
+web http://a.example/1 one
+main
+method got (Ljava/lang/Object;)V public static
+aload_0
+checkcast java/net/http/HttpResponse
+invokeinterface java/net/http/HttpResponse.body ()Ljava/lang/Object;
+show Ljava/lang/Object;
+return
+end
+endmain
+probe begins
+invokestatic java/net/http/HttpClient.newHttpClient ()Ljava/net/http/HttpClient;
+ldc text "http://a.example/1
+invokestatic java/net/URI.create (Ljava/lang/String;)Ljava/net/URI;
+invokestatic java/net/http/HttpRequest.newBuilder (Ljava/net/URI;)Ljava/net/http/HttpRequest$Builder;
+invokeinterface java/net/http/HttpRequest$Builder.build ()Ljava/net/http/HttpRequest;
+invokestatic java/net/http/HttpResponse$BodyHandlers.ofString ()Ljava/net/http/HttpResponse$BodyHandler;
+invokevirtual java/net/http/HttpClient.sendAsync (Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/util/concurrent/CompletableFuture;
+lambda java/util/function/Consumer.accept () (Ljava/lang/Object;)V static probe/Main.got (Ljava/lang/Object;)V (Ljava/lang/Object;)V
+invokevirtual java/util/concurrent/CompletableFuture.thenAccept (Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletableFuture;
+invokevirtual java/util/concurrent/CompletableFuture.isDone ()Z
+show Z
+want false
+want -- 2
+want one
+"#
+
+/// A thread that waits for a file, and then not for long.
+const WATCHES: str = #"
+plugin watches
+ticks 14
+wasm
+main
+field service Ljava/nio/file/WatchService; static
+method shows (Ljava/nio/file/WatchKey;)V public static
+aload_0
+invokeinterface java/nio/file/WatchKey.pollEvents ()Ljava/util/List;
+iconst_0
+invokeinterface java/util/List.get (I)Ljava/lang/Object;
+checkcast java/nio/file/WatchEvent
+astore_1
+aload_1
+invokeinterface java/nio/file/WatchEvent.kind ()Ljava/nio/file/WatchEvent$Kind;
+show Ljava/lang/Object;
+aload_1
+invokeinterface java/nio/file/WatchEvent.context ()Ljava/lang/Object;
+show Ljava/lang/Object;
+aload_0
+invokeinterface java/nio/file/WatchKey.reset ()Z
+show Z
+return
+end
+method waits ()V public static
+getstatic probe/Main.service Ljava/nio/file/WatchService;
+invokeinterface java/nio/file/WatchService.take ()Ljava/nio/file/WatchKey;
+invokestatic probe/Main.shows (Ljava/nio/file/WatchKey;)V
+getstatic probe/Main.service Ljava/nio/file/WatchService;
+ldc2_w long 100
+getstatic java/util/concurrent/TimeUnit.MILLISECONDS Ljava/util/concurrent/TimeUnit;
+invokeinterface java/nio/file/WatchService.poll (JLjava/util/concurrent/TimeUnit;)Ljava/nio/file/WatchKey;
+show Ljava/lang/Object;
+return
+end
+method writes ()V public static
+sleep 200
+new java/io/FileOutputStream
+dup
+ldc text "plugins/a.txt
+invokespecial java/io/FileOutputStream.<init> (Ljava/lang/String;)V
+invokevirtual java/io/FileOutputStream.close ()V
+return
+end
+endmain
+probe begins
+invokestatic java/nio/file/FileSystems.getDefault ()Ljava/nio/file/FileSystem;
+invokevirtual java/nio/file/FileSystem.newWatchService ()Ljava/nio/file/WatchService;
+putstatic probe/Main.service Ljava/nio/file/WatchService;
+ldc text "plugins
+iconst_0
+anewarray java/lang/String
+invokestatic java/nio/file/Paths.get (Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;
+getstatic probe/Main.service Ljava/nio/file/WatchService;
+iconst_1
+anewarray java/nio/file/WatchEvent$Kind
+dup
+iconst_0
+getstatic java/nio/file/StandardWatchEventKinds.ENTRY_CREATE Ljava/nio/file/WatchEvent$Kind;
+aastore
+invokeinterface java/nio/file/Path.register (Ljava/nio/file/WatchService;[Ljava/nio/file/WatchEvent$Kind;)Ljava/nio/file/WatchKey;
+pop
+begin waits
+begin writes
+want -- 11
+want ENTRY_CREATE
+want a.txt
+want true
+want -- 13
+want null
+"#
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let converter = build_converter(calx, dir)
+    let plugins = read_plugins(with_threads("{SOCKETS}\n{HELD}\n{TLS}\n{PIPES}\n{ASYNC}\n{WATCHES}"))
+    let report = run_plugins(calx, converter, dir, plugins, has_wasm_ld())
+    for w in report.waiting {
+        println(w)
+    }
+    assert(report.wrong.is_empty(), "{report.wrong.len()} wrong:\n{report.wrong.join("\n")}")
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -25,7 +25,7 @@ Calcite は、完全なバニラ互換性を備え、[Calx](https://calxlang.com
 ## 制限
 
 - **エンティティの tick は、バニラと同じくすべて 1 つのスレッドで処理します。** チャンクの生成、光源計算、読み込み、保存と、パケットのエンコード、圧縮は別のスレッドで行います。プロセッサーが 3 つ以上あれば、プレイヤー同士が離れている場所の自然スポーン、ランダムティック、雨と雪も別のスレッドで処理します。[`parallel-regions=false`](https://calcitemc.com/ja/docs/configuration#multithreading) にすると、これらも 1 つのスレッドで処理します。
-- **他のサーバー用のプラグインや MOD は動きません。** Bukkit、Spigot、Paper のプラグインも、Fabric、Forge、NeoForge の MOD も使えません。
+- **他のサーバー用のプラグインや MOD は、そのままでは動きません。** Bukkit、Spigot、Paper のプラグインも、Fabric、Forge、NeoForge の MOD も同じです。Bukkit と Paper のプラグイン用の[変換ツール](../../tools/jar2calcite.calx)を開発中です。まだ動くプラグインは少なく、`--inspect` を付けると、そのプラグインに何が足りないかがわかります。
 - **Windows では**、再起動すると全プレイヤーが接続し直すことになります。クラッシュしたサーバーは、手動で起動し直すまで止まったままです。
 
 ## サーバーを動かす

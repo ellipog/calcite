@@ -124,6 +124,9 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_enchantment_seed(player)` | Frøet et trolldomsbord lager denne spillerens tilbud fra, slik det var ved starten av callbacken. | `wrong_phase` hvis øyeblikksbildet mangler. `out_of_region`, `stale_handle`. |
 | `player_advancement_done(player, id)` | Om spilleren har fullført en advancement som `minecraft:story/root`. Bare en kjent, ufullført advancement gir `false`. | `bad_argument` ved ugyldig ID og `not_found` ved ukjent advancement. `wrong_phase` hvis øyeblikksbildet mangler. `out_of_region`, `stale_handle`. |
 | `player_advancement(player, id)` | Hvor langt spilleren er kommet i en advancement, med tidspunktet for hvert kriterium. `AdvancementProgress.read` tolker det: se [Advancements](#advancements). | `bad_argument`, `not_found`, `budget_exceeded`, `unsupported`, `out_of_region`, `stale_handle`. |
+| `advancement_ids()`, `advancement_read(id)` | ID-en til alle advancements, og hva én av dem er: navn, kriterier og krav, hvor den er i treet sitt og hvordan den vises. Bare i servervirkeområdet, med `whole_world`. I en region sier `advancement_list` og `advancement_info` det samme: se [Advancements](#advancements). | `not_found` ved ukjent advancement, `wrong_phase` i andre virkeområder. |
+| `advancement_load(id, json, keep)`, `advancement_remove(id)` | Å legge til en advancement mens serveren kjører, og å ta den ut av det verdenen beholder. Den er der med en gang, så et kall kan legge den til, gi den og ta den ut igjen, og spilleren ser varselet. Den forsvinner ved `/reload` eller en omstart, med mindre `keep` lot verdenen beholde den. Bare i servervirkeområdet, med `whole_world` og `world_write`. | `conflict` når ID-en er i bruk, `bad_argument` når det ikke er en advancement, `wrong_phase` i andre virkeområder. |
+| `player_advancement_read(player, id)`, `player_advancement_change(player, id, criterion, grant)` | Hvor langt spilleren har kommet med en advancement, med når hvert kriterium ble oppnådd, og å gi eller ta tilbake et kriterium. Bare i servervirkeområdet, med `whole_world`. | `not_found` ved ukjent advancement, `stale_handle`, `wrong_phase` i andre virkeområder. |
 | `player_entity(player)` | Spillerens `Entity` til bruk med `entity_snapshot`. Den blir ugyldig når spilleren respawner, bytter verden eller logger ut. | `unsupported` før spillerens entitet finnes. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | Spillerens inventar for dette kallet. Se [Inventar](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | Indeksen til spillerens valgte plass på hotbaren, fra `0` til `8` (som plassene på hotbaren i `player_inventory`). | `out_of_region`, `stale_handle`. |
@@ -220,6 +223,31 @@ En native plugin kan også endre framgangen i sin [live-instans](live-instance.m
 `calcite.experience` gjør utregningene. `spendable(xp)` gir poengene en spiller kan bruke, `to_reach(level)` poengene det tar å nå et nivå, `needed(level)` poengene fra et nivå til det neste, og `from_points(points)` den `ExperienceStatus` de utgjør. `spend(ctx, player, points)` trekker poengene bare hvis spilleren har råd, og sier om den gjorde det. Kall den én gang per spiller i hvert kall, siden den ikke ser endringer som fortsatt venter. `drop_points(ctx, world, at, points)` slipper kuler for så mye.
 
 En teleportering utløser `"player_teleport"` med en `cause`: en kommando, en enderperle, en chorusfrukt, en portal eller en plugin.
+
+## Spillere uten klient {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` lager en spiller ingen spiller som, for en plugin med `whole_world` og `world_write`. `with` er en NBT-compound: `at`, stedet som tre doubles, og der de finnes `yaw`, `pitch`, `textures` og `signature` for skinnet, `options`, en compound med det handlingen med det navnet tar, og `address` og `port`, som `get_client` så sier at spilleren kommer fra.
+
+Det er en spiller som alle andre: i listen, i verdenen, et mål for mobber, og regnes med for søvn og for `max-players`, selv om en full server har plass. Chunkene rundt spilleren forblir lastet. Det skjer ingen innlogging, så verken utestengelser eller hvitelisten sjekkes, og spilleren begynner på nytt hver gang, uten annet lagret enn statistikk og fremskritt. En ekte spiller kan ha samme navn. `player_by_name` og kommandoer finner da den som kom først.
+
+Alle ser spilleren komme inn. `"player_join"` kommer når kallet er over. For å skille dem fra de andre kan du se etter `made` i svaret fra [oppslaget](entities.md#looks) `get_client`.
+
+Pluginen din gir dem tickene deres, høyst én per tick. Ellers står de stille, også i lufta:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+De faller, svømmer og dyttes i den ticken. Med `forward` går de. `click` lar dem bruke, slå og grave, `options` setter det en klient ville sagt om seg selv, for eksempel render distance, og `leave` lar dem gå. [Guiden om entiteter](entities.md#acts) viser hva hver av dem tar. De tar ingen fallskade med mindre pluginen din gir den, og de utløser aldri `"player_move"` eller `"player_slot_change"`, siden de kommer fra en klient.
+
+De går når pluginen din slås av eller lastes på nytt, og før en hot restart. Det kan være 1000 av dem samtidig.
 
 ## Banne spillere {#player-bans}
 
@@ -329,6 +357,33 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 Fra API 1.112 kan en plugin med `world_write` gi en spiller i sin region våpenhvile med et lag på resultattavlen. For eksempel lar `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` en gjest passere vaktene. Lagets skapninger og rustningsstativer regnes som allierte når spillet sjekker dette, blant annet ved valg av mål og sveipeangrep. De fleste mobber som alt er etter spilleren, gir opp. De slår ikke tilbake hvis spilleren skader dem, og spillerens kjæledyr er ikke med i våpenhvilen. Spillerens lag, PvP og reglene for direkte skade forblir uendret. Hvis laget mangler, gjelder regelen først når et lag med det navnet finnes.
 
 Bruk en nøkkel på opptil 128 byte i navnerommet til pluginen. Samme nøkkel erstatter regelen. En spiller kan ha fire regler samtidig, medregnet dem fra andre plugins. En femte gir `budget_exceeded`. Senere versjoner kan tillate flere. `player_ally_rules(player)` gir deg reglene dine som en sammensatt NBT-tagg i nettverksformat, for eksempel `{"camp:visit": {team: "keepers"}}`, inkludert ventende endringer i kallet. Senere versjoner kan legge til felt. `player_remove_ally_rule(player, key)` fjerner én regel. Hvis kallet mislykkes, forkastes endringene. Reglene utløper når spilleren kobler fra, pluginen stoppes eller lastes på nytt, eller serveren starter på nytt.
+
+## Poengtavlen, listene og innstillingene {#the-scoreboard-the-lists-and-the-settings}
+
+Disse krever et manifest med API 1.193. Endringene gjøres når kallet er over, og lesingen har dem ikke før det. Endringene hører til den globale instansen, og `access_read` og `server_settings` virker også i en region.
+
+| Kall | Hva det gjør | Mulige feil |
+| --- | --- | --- |
+| `scoreboard_read()` | Verdenens poengtavle som den NBT-en spillet lagrer: `Objectives`, `PlayerScores`, `DisplaySlots` og `Teams`. Bare for en plugin med `whole_world`. | `wrong_phase` for andre. |
+| `scoreboard_change(changes)` | Gjør en liste med endringer i rekkefølge, uten et ord i chatten. Hver er en samling med en `op` fra tabellen under. Krever `world_write`. | `bad_layout` for alt annet enn en liste med samlinger. |
+| `access_read(list)` | Operatørene, hvitelisten, spillerutestengelsene eller IP-utestengelsene, etter `AccessList`. Krever `moderation`. | `bad_argument` for en annen liste. |
+| `access_change(list, entry, add)` | Legger til en oppføring, over en som er der, eller tar den av, og lagrer listen. `uuid`, eller `ip`, sier hvem det gjelder. Ingen får beskjed eller kobles fra. Krever `moderation`. | `bad_argument` uten en gyldig `uuid` eller `ip`. |
+| `server_settings()` | Innstillingene serveren kjører med nå, etter navnene i `server.properties`. | |
+| `server_set_setting(name, value)` | Endrer en innstilling og skriver den til `server.properties`. Krever `console`. | `not_found` for en som krever omstart. `bad_argument` for en verdi den ikke kan ha. |
+
+Det som ikke er med i en endring, blir som det er, og et mål eller et lag som ikke finnes, opprettes. En tom samling tar bort en `format` eller en poengsums `display_name`.
+
+| `op` | Felter |
+| --- | --- |
+| `objective` | `name`, `criteria` for et nytt, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, for eksempel `sidebar`, og `objective`, tom for å ikke vise noe |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format`, og `locked` 0 for å låse opp en trigger |
+| `reset` | `holder`, og `objective`, tom for alle |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` fra 0 til 15 eller -1 for ingen, `friendly_fire`, `see_friendly_invisibles`, og `name_tags`, `death_messages` og `collision` slik spillet nummererer dem, 0 for alltid og 1 for aldri |
+| `remove_team` | `name` |
+| `join` | `holder`, og lagets `name` |
+| `leave` | `holder` |
 
 ## Titler, mat og bøker {#titles-food-and-books}
 

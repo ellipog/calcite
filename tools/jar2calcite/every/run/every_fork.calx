@@ -1,0 +1,105 @@
+import std.env.{os}
+import std.text.utf8.{decode_lossy}
+
+// Runs a part of the work in a copy of this process, so nothing it does or breaks is there after it: a
+// panic ends only the copy, and so does a call that never ends or takes too much memory.
+
+extern "C" {
+    @link_name("fork") fn c_fork() -> i32
+    @link_name("waitpid") fn c_wait(pid: i32, status: *i32, options: i32) -> i32
+    @link_name("pipe") fn c_pipe(ends: *i32) -> i32
+    @link_name("read") fn c_read(from: i32, to: *u8, n: usize) -> i64
+    @link_name("write") fn c_write(to: i32, from: *const u8, n: usize) -> i64
+    @link_name("close") fn c_close(which: i32) -> i32
+    @link_name("dup2") fn c_dup(from: i32, to: i32) -> i32
+    @link_name("_exit") fn c_leave(code: i32)
+    @link_name("alarm") fn c_alarm(seconds: u32) -> u32
+    @link_name("kill") fn c_kill(pid: i32, signal: i32) -> i32
+    @link_name("setrlimit") fn c_limit(what: i32, to: *const u64) -> i32
+}
+
+/// The seconds of a processor a copy may take, those that may go by, and the bytes it may have.
+const MOST_SECONDS: u64 = 4
+const MOST_WAIT: u32 = 90
+const MOST_BYTES: u64 = 6442450944
+/// How much a copy may say.
+const MOST_SAID: usize = 8388608
+
+/// A copy that's running, or, with a `pid` of 0, this one if it's the copy.
+pub struct Copied {
+    pub pid: i32
+    pipe: i32
+}
+
+pub struct Ended {
+    pub said: String
+    /// What ended it, such as `11`, or 0 if it ended itself.
+    pub signal: i32
+    pub code: i32
+}
+
+pub fn split() -> Copied {
+    var ends: List<i32> = [0, 0]
+    unsafe {
+        assert(c_pipe(ends.as_mut_ptr()) == 0, "no pipe")
+    }
+    let pid = unsafe { c_fork() }
+    assert(pid >= 0, "no process")
+    if pid == 0 {
+        let cpu: List<u64> = [MOST_SECONDS, MOST_SECONDS + 1]
+        let memory: List<u64> = [MOST_BYTES, MOST_BYTES]
+        unsafe {
+            _ = c_close(ends[0])
+            _ = c_dup(ends[1], 1)
+            _ = c_dup(ends[1], 2)
+            _ = c_limit(0, cpu.as_ptr())
+            _ = c_limit(if os() == "macos" { 5 } else { 9 }, memory.as_ptr())
+            _ = c_alarm(MOST_WAIT)
+        }
+        return Copied { pid: 0, pipe: ends[1] }
+    }
+    unsafe {
+        _ = c_close(ends[1])
+    }
+    return Copied { pid: pid, pipe: ends[0] }
+}
+
+impl Copied {
+    /// What the copy says to the one that made it, a line.
+    pub fn say(self, line: String) {
+        let bytes = "{line.replace("\n", "\\n")}\n".to_bytes()
+        unsafe {
+            _ = c_write(self.pipe, bytes.as_ptr(), bytes.len())
+        }
+    }
+
+    /// Waits for it, and gives what it said.
+    pub fn wait(self) -> Ended {
+        var all: List<u8> = []
+        var part: List<u8> = [0; 65536]
+        loop {
+            let n = unsafe { c_read(self.pipe, part.as_mut_ptr(), part.len()) }
+            if n <= 0 { break }
+            all.extend(part[..usize.wrap(n)])
+            if all.len() > MOST_SAID {
+                unsafe {
+                    _ = c_kill(self.pid, 9)
+                }
+                break
+            }
+        }
+        var status: List<i32> = [0]
+        unsafe {
+            _ = c_close(self.pipe)
+            _ = c_wait(self.pid, status.as_mut_ptr(), 0)
+        }
+        return Ended { said: decode_lossy(all, 0, all.len()), signal: status[0] & 127, code: (status[0] >> 8) & 255 }
+    }
+}
+
+/// Ends the copy.
+pub fn leave() {
+    unsafe {
+        c_leave(0)
+    }
+}

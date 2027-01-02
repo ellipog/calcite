@@ -424,7 +424,7 @@ int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 144 | 1.0 | region, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -838,7 +838,7 @@ int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | オンラインプレイヤー。 |
 
-結果: `bytes`. 文字列 value と任意の文字列 signature を含む無名の NBT コンパウンド。既定の外見なら空のコンパウンド。
+結果: `bytes`. 文字列 value と任意の文字列 signature を含む無名の NBT コンパウンド。既定の外見なら空のコンパウンド。`follows = "paper"` のプラグインがプレイヤーの表示名を変更している場合、そうしたプラグインには、参加時の名前 `joined` と、新しい名前でほかの誰もここに参加したことがなければ 1 になるバイト `free` も渡されます。
 
 ## player_set_skin
 
@@ -855,7 +855,7 @@ int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t*
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | オンラインプレイヤー。 |
-| `skin` | `bytes` | Base64 の value と任意の Base64 の signature を含む無名の NBT コンパウンド。Minecraft のテクスチャ URL を含む通常のテクスチャプロパティを使います。 |
+| `skin` | `bytes` | Base64 の value と任意の Base64 の signature を含む無名の NBT コンパウンド。Minecraft のテクスチャ URL を含む通常のテクスチャプロパティを使います。`follows = "paper"` のプラグインは、代わりに文字列 `name` だけのコンパウンドを渡して、プレイヤーの表示名を変更できます。 |
 
 成功時は 0 を返します。
 
@@ -1163,7 +1163,7 @@ int32_t calcite_v1_player_show_experience(uint64_t ctx, uint64_t player, int32_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | なし | `core` | プロトコルバージョンに非依存 |
+| 282 | 1.20 | net, server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 296 | 1.20 | region, global, net, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1712,3 +1712,174 @@ int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `overlay` | `bool` | チャットではなくホットバーの上に表示するか。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## players_known
+
+オンラインかどうかに関係なく、このサーバーにセーブデータがある全員。ファイル名を読むため、誰かが求めた一覧のためのもので、毎 tick 呼ぶものではありません。初めて来たプレイヤーは、保存されるまで含まれません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 656 | 1.193 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. `uuid` と、最後に保存された時刻を 1970 年からのミリ秒で示す `seen` を持つ compound の NBT リスト。
+
+## player_advancement_read
+
+プレイヤーが進捗をどこまで進めたか。この呼び出しで与えた分と取り消した分も反映されます。この ID の進捗がなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 662 | 1.193 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+
+結果: `bytes`. `done` と `criteria` を持つ NBT 複合タグ。`criteria` は満たした条件の名前ごとに、満たした時刻を 1970 年からのミリ秒で持つ複合タグです。
+
+## player_advancement_change
+
+プレイヤーに進捗の条件を 1 つ与えるか、取り消します。最後に必要な条件を与えると進捗が達成され、報酬とメッセージも伴います。この ID の進捗がなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+| `criterion` | `str` | 条件の名前。 |
+| `grant` | `bool` | 与えるかどうか。 |
+
+結果: `bool`. 何かが変わるかどうか。進捗にない条件、すでに満たしている条件、取り消すときに満たしていない条件の場合は偽。
+
+## player_select_slot
+
+プレイヤーにホットバーの別のスロットを持たせます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 676 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `slot` | `i32` | 0から8までのスロット。 |
+
+成功時は 0 を返します。
+
+## player_cooldown
+
+プレイヤーがアイテムのグループをもう一度使えるまでの時間。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 677 | 1.193 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `group` | `str` | グループ: アイテムのID、または`use_cooldown`にあるもの。 |
+
+件数を返します。 ティック数。待たなくてよければ0。
+
+## player_set_cooldown
+
+プレイヤーがアイテムのグループをもう一度使えるまでの時間を設定します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 678 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `group` | `str` | グループ: アイテムのID、または`use_cooldown`にあるもの。 |
+| `ticks` | `i32` | ティック数。0なら待ち時間を終わらせます。 |
+
+成功時は 0 を返します。
+
+## recipe_book_read
+
+プレイヤーのレシピブックにあるレシピ。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 688 | 1.193 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+
+結果: `bytes`. 追加された順に並んだ、それぞれのIDのNBTリスト。
+
+## recipe_book_change
+
+プレイヤーのレシピブックにレシピを加えるか、そこから取り除きます。どのレシピのものでもないIDは飛ばされます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 689 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `recipes` | `bytes` | レシピのIDのNBTリスト。 |
+| `learn` | `bool` | 加えるかどうか。 |
+
+結果: `i32`. 変わったレシピの数。
+
+## player_add
+
+クライアントのないプレイヤーを作ります。ほかのプレイヤーと同じようにプレイヤーリストとワールドに入り、退出時に保存されます。統計と進捗以外は保存されたものを引き継がず、毎回新しく始まります。`max-players` に数えられますが、満員のサーバーにも入れます。プレイヤーガイドのとおり、プラグインは `entity_act` でティック、移動、クリックをさせ、同じ関数で退出させます。プラグインがなくなるときと、ホットリスタートの前にも退出します。参加は全員に表示され、`player_join` は呼び出しが終わってから届きます。ログインがないので、BAN や許可リストは確認されません。同じ UUID のプレイヤーがオンラインのとき、またはエンティティがその UUID を持つときは `conflict`、1,000 人を超えると `budget_exceeded`、ほとんどのイベントのハンドラー内とネイティブプラグインには `wrong_phase` を返します。理由は `last_error` にあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 763 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | プレイヤーが入るワールド。 |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | プレイヤーの UUID。 |
+| `name` | `str` | プレイヤーの名前。1 から 16 文字です。 |
+| `with` | `bytes` | NBT コンパウンド。`at` は位置を表す 3 つの double です。必要なら float の `yaw` と `pitch`、Mojang が渡すとおりのスキンの `textures` と `signature`、操作 `options` が受け取る内容のコンパウンド `options`、`get_client` が接続元として返す `address` と `port` を入れます。 |
+
+結果: [`handle:player`](README.md#handles). プレイヤー。

@@ -1,0 +1,281 @@
+/// A Java plugin with an appender on Log4j's root logger, as those have that show the console in Discord, on a live
+/// server (CAL-2839). It gets what the server itself logs, who joins, chat, warnings and what other plugins say, with the
+/// logger's name as on Paper and the commands players run, each once, and not what it logs as it gets one. The server
+/// keeps nothing for it once its appender is off, and the converter asks for the right to hear the log.
+module test.plugin_java_server_log
+
+import plugin.abi_v1.{CAP_SERVER_LOG}
+import plugin.loader.{PluginHost}
+import protocol.chat.{LastSeenUpdate, ServerboundChat, ServerboundChatCommand}
+import protocol.state.{State}
+import server.dashboard.{ToConsole}
+import server.log.{Entry, Log, Style}
+import server.plugin_log.{plugin_notices}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{packet}
+import test.support.java_class.{jar_of}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const BRIDGE: str = #"
+file plugin.yml
+name: Bridge
+version: 1
+main: bridge.Main
+api-version: '1.21'
+commands:
+  bridge:
+    description: Puts the appender on or takes it off.
+endfile
+class bridge/Echo extends org/apache/logging/log4j/core/appender/AbstractAppender
+method <init> ()V public
+aload_0
+ldc text "Bridge
+aconst_null
+aconst_null
+iconst_0
+invokespecial org/apache/logging/log4j/core/appender/AbstractAppender.<init> (Ljava/lang/String;Lorg/apache/logging/log4j/core/Filter;Lorg/apache/logging/log4j/core/Layout;Z)V
+return
+end
+method append (Lorg/apache/logging/log4j/core/LogEvent;)V public
+aload_1
+invokeinterface org/apache/logging/log4j/core/LogEvent.getMessage ()Lorg/apache/logging/log4j/message/Message;
+invokeinterface org/apache/logging/log4j/message/Message.getFormattedMessage ()Ljava/lang/String;
+astore_2
+aload_2
+ldc text "secret
+invokevirtual java/lang/String.contains (Ljava/lang/CharSequence;)Z
+ifeq fine
+new java/lang/IllegalStateException
+dup
+ldc text "no channel
+invokespecial java/lang/IllegalStateException.<init> (Ljava/lang/String;)V
+athrow
+label fine
+aload_1
+invokeinterface org/apache/logging/log4j/core/LogEvent.getLevel ()Lorg/apache/logging/log4j/Level;
+aload_1
+invokeinterface org/apache/logging/log4j/core/LogEvent.getLoggerName ()Ljava/lang/String;
+aload_1
+invokeinterface org/apache/logging/log4j/core/LogEvent.getThreadName ()Ljava/lang/String;
+aload_2
+concat (Ljava/lang/Object;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; "to Discord: @ @ on @: @
+invokestatic bridge/Main.say (Ljava/lang/String;)V
+return
+end
+endclass
+class bridge/Main extends org/bukkit/plugin/java/JavaPlugin
+field plugin Lbridge/Main; public static
+field echo Lbridge/Echo; public
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+method say (Ljava/lang/String;)V public static
+getstatic bridge/Main.plugin Lbridge/Main;
+invokevirtual bridge/Main.getLogger ()Ljava/util/logging/Logger;
+aload_0
+invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+return
+end
+method root ()Lorg/apache/logging/log4j/core/Logger; public static
+invokestatic org/apache/logging/log4j/LogManager.getRootLogger ()Lorg/apache/logging/log4j/Logger;
+checkcast org/apache/logging/log4j/core/Logger
+areturn
+end
+method onEnable ()V public
+aload_0
+putstatic bridge/Main.plugin Lbridge/Main;
+aload_0
+new bridge/Echo
+dup
+invokespecial bridge/Echo.<init> ()V
+putfield bridge/Main.echo Lbridge/Echo;
+aload_0
+getfield bridge/Main.echo Lbridge/Echo;
+invokevirtual bridge/Echo.start ()V
+return
+end
+method onCommand (Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z public
+aload 4
+arraylength
+iconst_2
+if_icmpne turn
+ldc text "to all
+invokestatic org/bukkit/Bukkit.broadcastMessage (Ljava/lang/String;)I
+pop
+invokestatic org/bukkit/Bukkit.getConsoleSender ()Lorg/bukkit/command/ConsoleCommandSender;
+ldc text "§ato the §lconsole
+invokeinterface org/bukkit/command/ConsoleCommandSender.sendMessage (Ljava/lang/String;)V
+getstatic java/lang/System.out Ljava/io/PrintStream;
+ldc text "printed
+invokevirtual java/io/PrintStream.println (Ljava/lang/String;)V
+iconst_1
+ireturn
+label turn
+aload 4
+arraylength
+ifeq off
+invokestatic bridge/Main.root ()Lorg/apache/logging/log4j/core/Logger;
+aload_0
+getfield bridge/Main.echo Lbridge/Echo;
+invokevirtual org/apache/logging/log4j/core/Logger.addAppender (Lorg/apache/logging/log4j/core/Appender;)V
+iconst_1
+ireturn
+label off
+invokestatic bridge/Main.root ()Lorg/apache/logging/log4j/core/Logger;
+aload_0
+getfield bridge/Main.echo Lbridge/Echo;
+invokevirtual org/apache/logging/log4j/core/Logger.removeAppender (Lorg/apache/logging/log4j/core/Appender;)V
+iconst_1
+ireturn
+end
+endclass
+"#
+
+/// A server whose log goes where the server's own loop has it.
+struct Logged {
+    s: Server
+    out: Log
+    shown: Receiver<ToConsole>
+}
+
+impl Logged {
+    // What the log says after `turns` more turns of the loop, without the time.
+    fn said(mut self, turns: i32 = 5) -> List<String> {
+        for _ in 0..turns {
+            self.s.rig.tick_n(1)
+            plugin_notices(mut self.s.rig.server, mut self.out)
+            _ = self.s.rig.server.log_to(mut self.out)
+            self.s.rig.server.tell_plugins_log(mut self.out)
+        }
+        var lines = List<String>()
+        while let c = self.shown.next() {
+            if let ToConsole.Line(l) = c {
+                for part in l.split("\n") { lines.push(if part.starts_with("[") { part[11..].copy() } else { part.copy() }) }
+            }
+        }
+        return lines
+    }
+
+    fn typed(mut self, line: String) -> List<String> {
+        self.s.rig.server.rcon(line)
+        _ = self.s.rig.server.rcon_reply()
+        return self.said()
+    }
+}
+
+// What came to the appender, of `lines`.
+fn sent(lines: List<String>) -> List<String> {
+    let front = "[Plugin Host/INFO]: [bridge] to Discord: "
+    return lines.filter(|l| l.starts_with(front)).map(|l| l[front.len()..].copy())
+}
+
+fn granted(host: PluginHost) -> bool {
+    return host.plugins.any(|p| p.manifest.id == "bridge" and p.granted & (1u64 << CAP_SERVER_LOG) != 0)
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Bridge.jar")
+    write(jar, jar_of(BRIDGE))!
+    let told = convert(calx, [jar], join(plugins, "bridge.calcite"))
+    assert(not told.contains("aren't there") and told.contains("server_log") and told.contains("what players say"), told)
+
+    let started = Server.start(dir.copy(), 1)
+    let shown = Receiver<ToConsole>()
+    var out = Log.console()
+    out.set_style(Style.Vanilla)
+    out.console_to(shown.sender())
+    var l = Logged { s: started, out: out, shown: shown }
+    if let d = l.s.rig.server.driver.value { assert(granted(d.host), "it has the right") }
+
+    // It knows of its appender and hasn't put it on.
+    let ann = l.s.join("Ann")
+    var lines = l.said()
+    let quiet = sent(lines).is_empty() and lines.any(|t| t.ends_with("Ann joined the game")) and not l.s.rig.server.hears_log()
+    l.s.want(quiet, "with no appender on, the server says nothing: {lines}")
+
+    _ = l.typed("bridge on")
+    var hears = l.s.rig.server.hears_log()
+    l.s.want(hears, "with one on, the server tells of its log")
+    let bob = l.s.join("Bob")
+    lines = l.said()
+    var got = sent(lines)
+    let main_class = "net.minecraft.server.MinecraftServer"
+    let play_class = "net.minecraft.server.network.ServerGamePacketListenerImpl"
+    // The text is what logs/latest.log has.
+    l.s.want(got.filter(|t| t.ends_with("Bob joined the game")) == ["INFO {main_class} on Server thread: System chat: Bob joined the game"], "who joins, once: {lines.join("\n")}")
+    l.s.want(got.any(|t| t.starts_with("INFO net.minecraft.server.players.PlayerList on ") and t.contains(": Bob[") and t.contains("logged in with entity id")), "who logs in, from the list of players: {lines.join("\n")}")
+    l.s.want(not got.any(|t| t.contains("to Discord")), "what it logs doesn't come back: {lines.join("\n")}")
+    got = sent(l.said())
+    l.s.want(got.is_empty(), "nor later: {got}")
+
+    l.s.rig.send(ann, packet(ServerboundChat { message: "hello", time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+    lines = l.said()
+    got = sent(lines)
+    l.s.want(got == ["INFO {main_class} on Async Chat Thread - #1: [Not Secure] <Ann> hello"], "chat: {lines.join("\n")}")
+
+    l.s.rig.send(bob, packet(ServerboundChatCommand { command: "me waves" }, State.Play))
+    lines = l.said()
+    got = sent(lines)
+    l.s.want(got == ["INFO {play_class} on Server thread: Bob issued server command: /me waves", "INFO {main_class} on Server thread: [Not Secure] * Bob waves"], "a command and what it says: {lines.join("\n")}")
+    l.s.rig.send(bob, packet(ServerboundChatCommand { command: "msg Ann psst" }, State.Play))
+    lines = l.said()
+    got = sent(lines)
+    l.s.want(got == ["INFO {play_class} on Server thread: Bob issued server command: /msg Ann psst"], "a private message is only a command: {lines.join("\n")}")
+
+    // What the console types: no line for the command, and an unknown one's two lines in one event.
+    l.s.rig.server.command("list")
+    lines = l.said()
+    got = sent(lines)
+    l.s.want(got == ["INFO {main_class} on Server thread: System chat: There are 2 of a max of 20 players online: Ann, Bob"], "a command of the console's: {lines.join("\n")}")
+    l.s.rig.server.command("nosuchthing here")
+    lines = l.said()
+    got = sent(lines)
+    let unknown = "INFO {main_class} on Server thread: System chat: Unknown or incomplete command. See below for error"
+    let under = lines.filter(|t| t == "nosuchthing here<--[HERE]").len()
+    l.s.want(got == [unknown] and under == 1, "one that isn't there, in one event: {lines.join("\n")}")
+
+    // What the plugin tells everybody, the console and `System.out`, each at once.
+    lines = l.typed("bridge tell all")
+    got = sent(lines)
+    let nag: String = "WARN Minecraft on Server thread: Nag author(s): '[]' of 'Bridge v1' about their usage of System.out/err.print. Please use your plugin's logger instead (JavaPlugin#getLogger)."
+    l.s.want(got == ["INFO  on Server thread: to all", "INFO  on Server thread: to the console", "INFO Bridge on Server thread: [STDOUT] printed", nag], "what the plugin says itself: {lines.join("\n")}")
+    l.s.want(lines.any(|t| t.ends_with("]: to the console")), "the log has it: {lines.join("\n")}")
+
+    l.out.entry(String("Server thread"), Entry.warn(String("Can't keep up!")))
+    l.out.entry(String("User Authenticator #1"), Entry.error(String("no session server")))
+    l.out.plugin_entry(String("Server thread"), Entry.info(String("[Other] sold out")), String("other"), String("Other"), false)
+    lines = l.said()
+    got = sent(lines)
+    l.s.want(got == ["WARN {main_class} on Server thread: Can't keep up!", "ERROR {main_class} on User Authenticator #1: no session server", "INFO Other on Server thread: sold out"], "warnings, errors and another plugin's: {lines.join("\n")}")
+
+    // An appender that throws, with `ignoreExceptions` off, has it logged, and gets the next line.
+    l.out.entry(String("Server thread"), Entry.info(String("a secret")))
+    l.out.entry(String("Server thread"), Entry.info(String("no more")))
+    lines = l.said()
+    got = sent(lines)
+    l.s.want(got == ["INFO {main_class} on Server thread: no more"] and lines.any(|t| t.contains("An appender couldn't take a line of the server's log")) and lines.any(|t| t.contains("java.lang.IllegalStateException: no channel")), "one that throws: {lines.join("\n")}")
+
+    _ = l.typed("bridge")
+    hears = l.s.rig.server.hears_log()
+    l.s.want(not hears, "with it off, the server says nothing more")
+    l.out.entry(String("Server thread"), Entry.info(String("after")))
+    got = sent(l.said())
+    let kept = l.out.take_told().len()
+    l.s.want(got.is_empty() and kept == 0, "nor keeps anything: {got}, {kept}")
+    l.s.all_well()
+    l.s.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}

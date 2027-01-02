@@ -78,7 +78,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## packet_send
 
-Sendet ein vom Plugin erstelltes Paket über eine Verbindung.
+Sendet ein vom Plugin erstelltes Paket über eine Verbindung. Im Serverbereich geht es in der Reihenfolge der Nachrichten, Titel und Menüs desselben Aufrufs hinaus, aus einer Region oder der globalen Instanz zu Beginn des nächsten Ticks.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -249,7 +249,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## packet_intercept_for
 
-Aktiviert oder deaktiviert das Abfangen ausgehender Pakete durch das Plugin für eine Verbindung oder für alle aktuellen und künftigen Verbindungen. Die globale Einstellung löscht individuelle Einstellungen. Standardmäßig ist das Abfangen für jede Verbindung aktiv. Beim Laden lässt sich der Anfangszustand nur für alle Verbindungen gemeinsam festlegen. Bei einem Netzwerkaufruf gilt die Änderung für alle danach gesendeten Pakete, sonst ab Beginn des nächsten Ticks. Die Funktion gibt `bad_handle` zurück, wenn das Abonnement nicht zum Abfangen ausgehender Pakete durch dieses Plugin gehört oder der Schlüssel kein Verbindungshandle ist, und `stale_handle` für eine nicht mehr bestehende Verbindung.
+Aktiviert oder deaktiviert das Abfangen ausgehender Pakete durch das Plugin für eine Verbindung oder für alle aktuellen und künftigen Verbindungen. Die globale Einstellung löscht individuelle Einstellungen. Standardmäßig ist das Abfangen für jede Verbindung aktiv. Beim Laden lässt sich der Anfangszustand nur für alle Verbindungen gemeinsam festlegen. Bei einem Netzwerkaufruf gilt die Änderung für alle danach gesendeten Pakete, im Serverbereich für alles, was in der Reihenfolge des Aufrufs danach gesendet wird, sonst ab Beginn des nächsten Ticks. Die Funktion gibt `bad_handle` zurück, wenn das Abonnement nicht zum Abfangen ausgehender Pakete durch dieses Plugin gehört oder der Schlüssel kein Verbindungshandle ist, und `stale_handle` für eine nicht mehr bestehende Verbindung.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -385,7 +385,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## connection_info
 
-Liefert die Metadaten für `connection` als unbenannten binären NBT-Compound mit `handle` (Long, Handle der aktiven Verbindung), `protocol` (Int, Client-Protokoll), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, auf dem Server eingestellter Schwellenwert, -1 bei deaktivierter Komprimierung), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, tatsächliches Verbindungsziel), `typed_host` (String, Eingabe des Spielers, die bei Weiterleitung über einen SRV-Eintrag von `host` abweicht. Nur Clients ab 26.4 melden die Eingabe, sonst gilt `host`), `port` (Int), `peer_ip` (String) und `peer_port` (Int).
+Liefert die Metadaten für `connection` als unbenannten binären NBT-Compound mit `handle` (Long, Handle der aktiven Verbindung), `protocol` (Int, Client-Protokoll), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, auf dem Server eingestellter Schwellenwert, -1 bei deaktivierter Komprimierung), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, tatsächliches Verbindungsziel), `typed_host` (String, Eingabe des Spielers, die bei Weiterleitung über einen SRV-Eintrag von `host` abweicht. Nur Clients ab 26.4 melden die Eingabe, sonst gilt `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) und seit 1.193 `transferred` (Byte), ob ein anderer Server den Client hierher geschickt hat, `brand` (String), wie sich der Client nennt, fehlt bis zu dieser Angabe, `channels` (List von String), die vom Client angemeldeten Kanäle für eigene Nutzdaten, und `options` (Compound), die Optionen des Clients: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` oder `hidden`), `chat_colors` (Byte), `skin_parts` (Int, je ein Bit), `main_hand` (String: `left` oder `right`), `text_filtering` (Byte), `server_listing` (Byte) und `particles` (String: `all`, `decreased` oder `minimal`) und, solange ein Plugin den Spieler anders nennt, `display_name`, eine Textkomponente, und `display_end` (String), die `§`-Codes, mit denen er endet. Sobald ein Plugin sie gesetzt hat, sind `header` und `footer`, Textkomponenten, das, was über und unter der Liste des Spielers steht, und `tab_count` (Int) sagt, wie oft das gesetzt wurde.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -692,5 +692,136 @@ int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint
 | --- | --- | --- |
 | `connection` | [`handle:connection`](README.md#handles) | Die aktuelle, von diesem Plugin übernommene Verbindung. |
 | `on` | `bool` | Ob der Client ein Paket zu laden beginnt oder wieder antwortet. |
+
+Gibt bei Erfolg 0 zurück.
+
+## channel_open
+
+Öffnet jederzeit einen Kanal für eigene Nutzdaten in der Spielphase, sobald der Aufruf vorbei ist. Anders als einen Kanal von `channel_register` können ihn beliebig viele Plugins offen haben. Clients erfahren davon über `minecraft:register`, sowohl die im Spiel als auch beitretende. Was sie darauf senden, löst `client_payload` aus. Ein deaktiviertes oder neu geladenes Plugin gibt seine Kanäle frei. `conflict` für einen beim Laden registrierten Kanal, `minecraft:register`, `minecraft:unregister` und die Kanäle von Velocity.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.193 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `channel` | `str` | Die ID des Kanals. |
+
+Gibt bei Erfolg 0 zurück.
+
+## channel_close
+
+Gibt einen Kanal frei, den das Plugin mit `channel_open` geöffnet hat. Clients erfahren davon, sobald kein Plugin ihn mehr offen hat, außer ein Plugin hält ihn mit `channel_open_quietly` und `at_join` offen. Gibt auch einen Kanal von `channel_open_quietly` frei, wovon kein Client erfährt. Bei einem nicht geöffneten Kanal ändert sich nichts.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 647 | 1.193 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `channel` | `str` | Die ID des Kanals. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_send_payload
+
+Sendet einem Spieler nach dem Aufruf eigene Nutzdaten auf einem vom Plugin mit `channel_open` geöffneten Kanal. Sie entfallen, wenn der Client den Kanal laut `connection_info` nicht angemeldet hat oder das Plugin ihn dann nicht offen hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 648 | 1.193 | region, global, server, live | `modded_clients` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `channel` | `str` | Die ID des Kanals. |
+| `payload` | `bytes` | Die Nutzdaten, höchstens 1 MiB. |
+
+Gibt bei Erfolg 0 zurück.
+
+## connection_go_on
+
+Gibt zu Beginn des nächsten Ticks eine Verbindung frei, die dieses Plugin seit `connection_configured` oder `login_profile` aufhält. Der Client macht weiter, sobald kein anderes Plugin ihn aufhält. Nach `login_profile` erhält der aufhaltende Handler das Ereignis erneut. Bei einer Verbindung, die dieses Plugin nicht aufhält, geschieht nichts.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 742 | 1.193 | region, global, net, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Die Verbindung. |
+
+Gibt bei Erfolg 0 zurück.
+
+## connection_act
+
+Tut etwas mit einer Verbindung in der Konfigurations- oder Spielphase, zu Beginn des nächsten Ticks in der Reihenfolge der Aufrufe. `show_dialog` nimmt `dialog`, die ID eines Dialogs des Servers oder einen vollständigen, und schließt ohne ihn den offenen. `store_cookie` nimmt `key` und `value`, ein Byte-Array mit höchstens 5120. `ask_cookie` nimmt `key`, und die Antwort kommt als `cookie_answer`. `show_links` nimmt `links`, jeweils mit `type` von 0 bis 9 oder `name` und mit `url`. `report_details` nimmt `details`, bis zu 32 Texte nach ihren Titeln, für die Absturzberichte des Clients. `transfer` nimmt `host` und `port` und löst kein `player_transfer` aus. `disconnect` nimmt `reason`, eine Textkomponente, und löst kein `player_kick` aus. `payload` nimmt `channel`, den das Plugin mit `channel_open` geöffnet hat, und `payload`, ein Byte-Array. Es entfällt, wenn der Client den Kanal nicht angemeldet hat. `reset_chat` lässt einen Client in der Konfigurationsphase seinen signierten Chat vergessen. `add_pack` nimmt `id` eines Ressourcenpakets, eine UUID als vier Ganzzahlen, `url` und optional `hash`, `required` und `prompt`. Was der Client damit tut, kommt als `resource_pack_status`. `remove_pack` nimmt `id` und entfernt ohne sie alle Pakete. `transfer` und `disconnect` brauchen auch `player_admin`, `payload` braucht `modded_clients`. Was sich doch nicht ausführen lässt, etwa mit einem Dialog, den der Server nicht hat, steht im Log.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 743 | 1.193 | region, global, net, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Die Verbindung. |
+| `act` | `str` | Was zu tun ist. Ein anderes Wort liefert `bad_argument`. |
+| `with` | `bytes` | Was die Aktion braucht, ein NBT-Compound. |
+
+Gibt bei Erfolg 0 zurück.
+
+## connection_mods
+
+Liefert die Mods, die der Client an `connection` nach eigener Angabe hat, als unbenannte binäre NBT-Liste von Compounds mit `id` (String) und `properties` (Compound), darin je ein String nach seiner ID. Clients ab 26.4 senden sie zu Beginn der Konfiguration. Bei einem Client, der keine gesendet hat, ist die Liste leer. Das heißt nicht, dass er keine hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 744 | 1.193 | net, region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `connection` | [`handle:connection`](README.md#handles) | Die Verbindung. |
+
+Ergebnis: `bytes`. Eine unbenannte binäre NBT-Liste von Compounds.
+
+## channel_open_quietly
+
+Öffnet einen Kanal wie `channel_open`, teilt ihn Clients aber nur so mit, wie Paper es tut. Beim Öffnen und Schließen erfährt niemand etwas. Mit `at_join` erfährt jeder Client beim Beitritt davon, in einem `minecraft:register` direkt nach der Marke in der Konfigurationsphase und einem direkt nach der Anmeldung in der Spielphase. So hält es Paper bei Kanälen, auf denen seine Plugins hören. Andernfalls erfährt es kein Client, wie bei einem Kanal, auf dem ein Plugin nur sendet. Ein Aufruf für einen Kanal, den das Plugin über eine der beiden Funktionen schon offen hat, ändert, wie Clients davon erfahren.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 760 | 1.193 | global, server, live | `modded_clients` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `channel` | `str` | Die ID des Kanals. |
+| `at_join` | `bool` | Ob Clients beim Beitritt davon erfahren. |
 
 Gibt bei Erfolg 0 zurück.

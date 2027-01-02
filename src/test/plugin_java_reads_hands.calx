@@ -1,0 +1,163 @@
+/// What a converted plugin finds in the hands and on the feet of the player behind an event that the server asks in the middle of a level's work,
+/// on a live server (CAL-2839): what's lit, freezes, grows, fills, rings, is hit or gives its loot. It has what they hold there and then, as in any
+/// other event, and what the plugin puts in their inventory is there afterwards. SimpleClaimSystem goes by the boots of whoever freezes water, so
+/// without them everybody could.
+module test.plugin_java_reads_hands
+
+import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
+
+/// The events, each with how it gives the player.
+const EVENTS: [(str, str); 14] = [
+    ("BlockIgniteEvent", "e.getPlayer()"),
+    ("EntityBlockFormEvent", "e.getEntity() as Player"),
+    ("StructureGrowEvent", "e.getPlayer()"),
+    ("BlockFertilizeEvent", "e.getPlayer()"),
+    ("PortalCreateEvent", "e.getEntity() as Player"),
+    ("CauldronLevelChangeEvent", "e.getEntity() as Player"),
+    ("TNTPrimeEvent", "e.getPrimingEntity() as Player"),
+    ("LootGenerateEvent", "e.getEntity() as Player"),
+    ("BellRingEvent", "e.getEntity() as Player"),
+    ("TargetHitEvent", "(e.getEntity() as Projectile).getShooter() as Player"),
+    ("VaultChangeStateEvent", "e.getPlayer()"),
+    ("BlockDispenseLootEvent", "e.getPlayer()"),
+    ("BlockReceiveGameEvent", "e.getEntity() as Player"),
+    ("GenericGameEvent", "e.getEntity() as Player"),
+]
+
+// The plugin, whose listener to the event at `i` puts `i + 1` sticks in a slot of its own.
+pub fn reads() -> String {
+    var out = String()
+    for (i, (event, who)) in EVENTS.enumerate() {
+        out.push_str("on {event}\n  Player p = {who}\n  PlayerInventory has = p.getInventory() as PlayerInventory\n")
+        out.push_str("  log \"{event}\", has.getItemInMainHand().getType(), has.getItemInOffHand().getType(), has.getBoots().getType()\n")
+        out.push_str("  has.setItem({9 + i}, new ItemStack(Material.STICK, {i + 1}))\n")
+    }
+    return out
+}
+
+// The side of a block that Ann stands before.
+const WEST: i32 = 4
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+}
+
+impl Scene {
+    // Ann stands before the block at 2 -60 0 with `held` in her hand.
+    fn begins(mut self, held: str, lines: List<str>) {
+        for l in ["kill @e[type=!player]", "clear Ann", "fill 0 -60 -2 8 -55 4 air", "fill 0 -61 -2 8 -61 4 stone", "tp Ann 0.5 -60 0.5 -90 40", "item replace entity Ann weapon.offhand with shield"] { self.s.rig.console(l) }
+        self.s.rig.console("item replace entity Ann armor.feet with diamond_boots")
+        self.s.rig.console("item replace entity Ann weapon.mainhand with {held}")
+        for l in lines { self.s.rig.console(l) }
+        self.s.rig.tick_n(2)
+        self.s.rig.accept_pending(self.ann)
+        self.s.rig.send(self.ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 40.0f32, flags: ON_GROUND }, State.Play))
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    fn uses(mut self, y: i32, face: i32 = 1) {
+        self.s.rig.send(self.ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: y, z: 0 }, direction: face, cursor_x: if face == WEST { 0.0f32 } else { 0.5f32 }, cursor_y: 0.4f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+        self.s.rig.tick_n(2)
+    }
+
+    // The listener to `event` has heard of it since, with `held` in Ann's hand, and the sticks it gave her are there.
+    fn found(mut self, event: str, held: str) {
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        let heard = self.s.log.filter(|l| l.starts_with("[reads] {event}")).map(|l| l.trim_prefix("[reads] ").copy())
+        let want = "{event} {held.to_upper_root()} SHIELD DIAMOND_BOOTS"
+        self.s.want(not heard.is_empty() and heard.all(|l| l == want), "{event}: {heard}, not {want}")
+        let i = i32.wrap(EVENTS.position(|e| e.0 == event) ?? 0)
+        let has = answer_fast(mut self.s.rig, "execute if items entity Ann container.{9 + i} stick[count={i + 1}]")
+        self.s.want(has.contains("passed"), "{event}: what the plugin gave her isn't there: {has}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Reads.jar")
+    write(jar.copy(), plugin_jar("Reads", reads()))!
+    let made = convert(calx, [jar], join(plugins, "reads.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var t = Scene { s: Server.start(dir.copy()) }
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:random_tick_speed 0"] { t.s.rig.console(l) }
+    t.ann = t.s.join("Ann")
+    t.s.rig.accept_pending(t.ann)
+    t.s.rig.console("gamemode survival Ann")
+
+    t.begins("flint_and_steel", ["setblock 2 -60 0 netherrack"])
+    t.uses(-60)
+    t.found("BlockIgniteEvent", "flint_and_steel")
+    t.begins("flint_and_steel", ["setblock 2 -60 0 tnt"])
+    t.uses(-60)
+    t.found("TNTPrimeEvent", "flint_and_steel")
+    t.begins("water_bucket", ["setblock 2 -60 0 cauldron"])
+    t.uses(-60)
+    t.found("CauldronLevelChangeEvent", "water_bucket")
+    t.begins("stick", ["setblock 2 -60 0 bell[facing=east]"])
+    t.uses(-60, WEST)
+    t.found("BellRingEvent", "stick")
+    t.found("GenericGameEvent", "stick")
+    t.begins("stick", ["setblock 2 -60 0 chest\{LootTable:\"minecraft:chests/simple_dungeon\"\}"])
+    t.uses(-60)
+    t.found("LootGenerateEvent", "stick")
+    // The fire is lit in a frame of obsidian, whose floor is under it.
+    t.begins("flint_and_steel", ["fill 2 -61 -1 2 -57 2 obsidian", "fill 2 -60 0 2 -58 1 air"])
+    t.uses(-61)
+    t.found("PortalCreateEvent", "flint_and_steel")
+    // Bone meal has a sapling grow only now and then.
+    t.begins("bone_meal 64", ["setblock 2 -61 0 grass_block", "setblock 2 -60 0 oak_sapling[stage=1]"])
+    for _ in 0..40 {
+        t.uses(-60)
+        if answer_fast(mut t.s.rig, "execute if block 2 -60 0 oak_log").contains("passed") { break }
+    }
+    t.found("StructureGrowEvent", "bone_meal")
+    t.found("BlockFertilizeEvent", "bone_meal")
+    t.begins("stick", ["setblock 6 -59 0 target"])
+    let said = answer_fast(mut t.s.rig, "data get entity Ann UUID")
+    t.s.rig.console("summon arrow 3.5 -58.5 0.5 \{NoGravity:1b,Motion:[1.5d,0d,0d],Owner:{said[said.find("[") ?? 0..].trim()}\}")
+    t.s.rig.tick_n(4)
+    t.found("TargetHitEvent", "stick")
+    // Somebody drops something by a sensor, and unlocks a vault.
+    t.begins("stick", ["setblock 4 -60 2 sculk_sensor", "setblock 2 -60 0 bell[facing=east]"])
+    t.uses(-60, WEST)
+    t.s.rig.tick_n(20)
+    t.found("BlockReceiveGameEvent", "stick")
+    t.begins("trial_key", ["setblock 2 -60 0 vault"])
+    t.s.rig.tick_n(40)
+    t.uses(-60)
+    t.s.rig.tick_n(60)
+    t.found("VaultChangeStateEvent", "trial_key")
+    // Its key is still there as its loot is made out.
+    t.found("BlockDispenseLootEvent", "trial_key")
+    // Water before her freezes as she walks.
+    t.begins("stick", ["setblock 7 -61 0 water", "item replace entity Ann armor.feet with diamond_boots[enchantments=\{frost_walker:2\}]"])
+    for x in [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0] {
+        t.s.rig.send(t.ann, packet(ServerboundMovePlayerPos { x: x, y: -60.0, z: 0.5, flags: ON_GROUND }, State.Play))
+        t.s.rig.send(t.ann, packet(ServerboundClientTickEnd {}, State.Play))
+        t.s.rig.tick_n(1)
+    }
+    t.found("EntityBlockFormEvent", "stick")
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

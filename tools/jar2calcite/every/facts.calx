@@ -1,0 +1,246 @@
+module tools.jar2calcite.every.facts
+
+import std.env.{args}
+import std.fs.{list, read_text, write}
+import std.path
+import std.process.{exit}
+
+// Reads the pages of a public Javadoc for what a method's descriptor doesn't say: the types inside its
+// lists and maps, which answers are never null, and which classes are abstract. One line comes out for
+// each class, method, constructor and field, its parts with tabs between them:
+//
+//     C  CLASS  MODIFIERS  TYPE-PARAMETERS  WHAT-IT-EXTENDS-AND-IMPLEMENTS
+//     M  CLASS  NAME  PARAMETERS  MODIFIERS  NULL  RESULT  TYPES
+//     F  CLASS  NAME  -  MODIFIERS  NULL  TYPE
+//
+// NULL is `never`, `may` or `unsaid`. PARAMETERS is what the page's own link has, `org.bukkit.Location,int`,
+// and TYPES has them with what's inside them and with `may ` before those that can be null, ` ; ` between them.
+
+const HELP: str = "usage: calx tools/jar2calcite/every/facts.calx PAGES OUT\nPAGES has the Javadoc's pages, each named after its path with `~` for `/`."
+
+fn main() {
+    let given = args()
+    if given.len() != 2 {
+        eprintln(HELP)
+        exit(2)
+    }
+    if let err(e) = run(given[0], given[1]) {
+        eprintln("facts: {e}")
+        exit(1)
+    }
+}
+
+fn run(pages: String, out: String) ! Error {
+    var names = try list(pages)
+    names.sort()
+    var marked = Set<String>()
+    for name in names {
+        if name.ends_with("~package-summary.html") {
+            let text = (try read_text(path.join(pages, name))) else continue
+            let at = text.find("class=\"package-signature\"") ?? text.len()
+            if text[at..at + (text[at..].find("</div>") ?? 0)].contains("@NullMarked") {
+                marked.insert(name.trim_suffix("~package-summary.html").replace("~", "/"))
+            }
+        }
+    }
+    var lines: List<String> = []
+    for name in names {
+        if name.ends_with("package-summary.html") or not name.ends_with(".html") {
+            continue
+        }
+        let text = (try read_text(path.join(pages, name))) else fail "{name} isn't UTF-8"
+        let whole = name.trim_suffix(".html").replace("~", "/")
+        let slash = whole.find_last("/") ?? 0
+        let class = "{whole[..slash]}/{whole[slash + 1..].replace(".", "$")}"
+        read_page(class, text, marked.contains(whole[..slash]), mut lines)
+    }
+    try write(out, "{lines.join("\n")}\n".to_bytes())
+    println("{out}: {lines.len()} lines from {names.len()} pages, {marked.len()} packages say what can be null")
+}
+
+fn read_page(class: String, text: String, package_marked: bool, lines: mut List<String>) {
+    var from = text.find("class=\"type-signature\"") else return
+    let head = text[from..from + (text[from..].find("</div>") ?? 0)].copy()
+    let is_marked = package_marked or head.contains("@NullMarked")
+    let label = plain(part(head, "element-name type-name-label")).0
+    let ups = plain(part(head, "extends-implements")).0
+    let all_ups = ups[..ups.find("permits ") ?? ups.len()].trim().trim_prefix("extends ").trim_prefix("implements ").replace(" implements ", ",")
+    lines.push("C\t{class}\t{plain(part(head, "modifiers")).0.trim()}\t{if let at = label.find("<") { label[at..].copy() } else { String() }}\t{top_level(all_ups).map(|t| t.trim().copy()).join(" ; ")}")
+    loop {
+        let at = text[from..].find("<section class=\"detail\" id=\"") else break
+        let start = from + at + 28
+        let end = text[start..].find("</section>") ?? (text.len() - start)
+        read_member(class, text[start..start + end].copy(), is_marked, mut lines)
+        from = start + end
+    }
+}
+
+fn read_member(class: String, text: String, is_marked: bool, lines: mut List<String>) {
+    let id = unescaped(text[..text.find("\"") ?? 0].copy())
+    let at = text.find("class=\"member-signature\"") else return
+    let signature = text[at..at + (text[at..].find("</div>") ?? 0)].copy()
+    let modifiers = plain(part(signature, "modifiers")).0.trim().copy()
+    let above = plain(part(signature, "annotations")).1
+    let (result, inside) = plain(part(signature, "return-type"))
+    let variables = plain(part(signature, "type-parameters")).0
+    var null = "unsaid"
+    if says(above, "Nullable") or outer_says(part(signature, "return-type"), "Nullable") {
+        null = "may"
+    } else if says(above, "UndefinedNullability") or says(above, "UnknownNullability") or says(inside, "UnknownNullability") {
+        null = "unsaid"
+    } else if says(above, "NotNull") or says(above, "NonNull") or (is_marked and result.trim().len() > 1) {
+        null = "never"
+    }
+    if let open = id.find("(") {
+        var types: List<String> = []
+        let all = part(signature, "parameters")
+        for one in top_level(plain_types(all).trim_prefix("(").trim_suffix(")").copy()) {
+            // The parameter's name comes after its type.
+            let words = one.trim()
+            let cut = words.find_last(" ") ?? words.len()
+            types.push(words[..cut].trim().trim_prefix("final ").copy())
+        }
+        lines.push("M\t{class}\t{id[..open]}\t{id[open + 1..].trim_suffix(")")}\t{"{modifiers} {variables}".trim()}\t{null}\t{result.trim()}\t{types.join(" ; ")}")
+    } else {
+        lines.push("F\t{class}\t{id}\t-\t{modifiers}\t{null}\t{result.trim()}")
+    }
+}
+
+fn says(all: List<String>, name: str) -> bool {
+    return all.any(|a| a == name)
+}
+
+// Whether an annotation is on the type itself, and not on one inside it.
+fn outer_says(html: String, name: str) -> bool {
+    let at = html.find("@{name}<") else return false
+    return not html[..at].contains("&lt;")
+}
+
+// What's in the `<span class="NAME">`, with the spans inside it.
+fn part(html: String, name: str) -> String {
+    let mark = "<span class=\"{name}\">"
+    let at = html.find(mark) else return ""
+    let start = at + mark.len()
+    var depth = 1
+    var i = start
+    while i < html.len() {
+        let rest = html[i..]
+        if rest.starts_with("<span") {
+            depth += 1
+        } else if rest.starts_with("</span>") {
+            depth -= 1
+            if depth == 0 {
+                return html[start..i].copy()
+            }
+        }
+        i += 1
+        while i < html.len() and html.byte_at(i) >= 128 and html.byte_at(i) < 192 {
+            i += 1
+        }
+    }
+    return html[start..].copy()
+}
+
+// The text with each class by its whole name, and the annotations that were in it.
+fn plain(html: String) -> (String, List<String>) {
+    return read_types(html, false)
+}
+
+// The same, with `may ` where an annotation says so.
+fn plain_types(html: String) -> String {
+    return read_types(html, true).0
+}
+
+fn read_types(html: String, keeps_may: bool) -> (String, List<String>) {
+    var out = String()
+    var notes: List<String> = []
+    var rest = html.copy()
+    while not rest.is_empty() {
+        let open = rest.find("<") else {
+            out.push_str(unescaped(rest))
+            break
+        }
+        out.push_str(unescaped(rest[..open].copy()))
+        rest = rest[open..].copy()
+        let close = rest.find(">") ?? (rest.len() - 1)
+        let tag = rest[..close + 1].copy()
+        rest = rest[close + 1..].copy()
+        if not tag.starts_with("<a ") {
+            continue
+        }
+        let end = rest.find("</a>") ?? rest.len()
+        let name = unescaped(plain_text(rest[..end].copy()))
+        rest = rest[(end + 4).min(rest.len())..].copy()
+        if name.starts_with("@") {
+            notes.push(name[1..].copy())
+            if keeps_may and name == "@Nullable" and not out.ends_with("may ") {
+                out.push_str("may ")
+            }
+            // What follows is a space or a line's end.
+            rest = rest.trim_start().trim_prefix("&nbsp;").copy()
+            continue
+        }
+        let title_at = tag.find("title=\"") else {
+            out.push_str(name)
+            continue
+        }
+        let title = tag[title_at + 7..tag.len() - 1]
+        let package_name = title[(title.find(" in ") ?? 0) + 4..title.find("\"") ?? title.len()].copy()
+        if title.starts_with("type parameter") {
+            out.push_str(name)
+        } else {
+            out.push_str("{package_name.replace(".", "/")}/{name.replace(".", "$")}")
+        }
+    }
+    var line = String()
+    for word in out.split_whitespace() {
+        if not line.is_empty() {
+            line.push(' ')
+        }
+        line.push_str(word)
+    }
+    return (line, notes)
+}
+
+fn plain_text(html: String) -> String {
+    var out = String()
+    var inside = false
+    for r in html.runes() {
+        if r == '<' {
+            inside = true
+        } else if r == '>' {
+            inside = false
+        } else if not inside {
+            out.push(r)
+        }
+    }
+    return out
+}
+
+fn unescaped(text: String) -> String {
+    return text.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&#8203;", "").replace("&amp;", "&").replace("\u{200B}", "").replace("\u{A0}", " ")
+}
+
+// The parts of `text` between the commas that aren't inside `<>`.
+fn top_level(text: String) -> List<String> {
+    var out: List<String> = []
+    var depth = 0
+    var one = String()
+    for r in text.runes() {
+        if r == '<' {
+            depth += 1
+        } else if r == '>' {
+            depth -= 1
+        }
+        if r == ',' and depth == 0 {
+            out.push(one.copy())
+            one.clear()
+        } else {
+            one.push(r)
+        }
+    }
+    if not one.trim().is_empty() {
+        out.push(one)
+    }
+    return out
+}

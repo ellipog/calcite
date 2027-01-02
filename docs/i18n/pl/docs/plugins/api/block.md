@@ -30,7 +30,7 @@ Wynik: `u32`. ID stanu bloku w bieżącej sesji serwera.
 
 ## block_set
 
-Ustawia stan bloku w danej pozycji tak jak funkcja `setBlock` w podstawowej wersji gry z uwzględnieniem `flags`. Zmiana następuje po zakończeniu kroku, w którym wykonano wywołanie, i tylko w razie jego powodzenia. Zwrócenie błędu, awaria lub przekroczenie limitu czasu pozostawia bloki bez zmian. Serwer stosuje zmiany w kolejności wywołań w danym kroku. Ani samo wywołanie, ani kolejne funkcje obsługi w tym kroku nie odczytają jeszcze nowych stanów. Funkcja zwraca `out_of_region` dla innego świata lub pozycji poza regionem wywołania, `bad_argument` dla pozycji powyżej lub poniżej granic świata, nieprawidłowego stanu lub nieznanej flagi, `not_found`, jeśli chunk nie jest w pełni wczytany, `budget_exceeded` po przekroczeniu 32,768 bloków w jednym wywołaniu, wliczając wywołane usługi, oraz `wrong_phase` w wywołaniu `mob_ai`, `combat`, `block_rules` lub dostawcy uprawnień. Jeśli inna wtyczka zabrania zmiany na danym obszarze (`world_guards_set`), blok pozostaje bez zmian.
+Ustawia stan bloku na podanej pozycji tak jak `setBlock` z `flags` w podstawowej wersji gry, na końcu kroku, w którym nastąpiło wywołanie, i tylko wtedy, gdy się ono powiedzie. Wywołanie, które zwróci błąd, ulegnie awarii lub przekroczy czas, niczego nie ustawia. Wywołania z jednego kroku ustawiają bloki w swojej kolejności, więc ani to wywołanie, ani kolejne funkcje obsługi w tym kroku nie odczytają jeszcze zmian. Zwraca `out_of_region` dla innego świata lub pozycji poza regionem wywołania, `bad_argument` dla pozycji nad światem lub pod nim, nieprawidłowego stanu albo nieznanej flagi, `not_found`, gdy chunk nie jest w pełni wczytany, `budget_exceeded` powyżej 32,768 bloków w jednym wywołaniu razem z jego usługami lub powyżej 262,144 w zakresie `server`, a także `wrong_phase` w wywołaniu `mob_ai`, `combat` lub `block_rules` albo wywołaniu dostawcy uprawnień. Jeśli zmianę blokuje obszar innej wtyczki (`world_guards_set`), blok pozostaje bez zmian.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -566,3 +566,104 @@ int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `state` | `u32` | ID wypróbowywanego stanu bloku nadane w czasie działania serwera. |
 
 Wynik: `u32`. Bity `BlockCheck`.
+
+## block_look
+
+Biom, światło, sygnały czerwonego kamienia i klimat bloku oraz to, czy dany stan mógłby się tam utrzymać. Odpowiada stanowi świata w trakcie wywołania, więc nie uwzględnia zmian bloków dokonanych przez to wywołanie. Zwraca to samo co `block_get`, jeśli nie można odczytać bloku, także nad światem i pod nim.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 699 | 1.193 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w tym regionie. |
+| `state` | `u32` | Stan, którego dotyczy `stands`. |
+
+Wynik: [`layout:BlockLook`](types.md#blocklook). Właściwości tego miejsca.
+
+## block_act
+
+Wykonuje na bloku czynność tak, jak robi to gra, na końcu kroku, w którym nastąpiło wywołanie, w kolejności wspólnej z blokami ustawianymi przez wywołanie. Zwraca to samo co `block_set` oraz `bad_argument` dla wszystkiego, czego tu nie wymieniono. Bez `console` akcja `data` zwraca `denied` dla tych samych bloków co `block_entity_nbt_merge`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 700 | 1.193 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w tym regionie. |
+| `act` | `bytes` | Złożony tag NBT, którego `act` określa czynność. `break` niszczy blok przedmiotem `tool`, który można pominąć, i zostawia zawarty w nim płyn: z łupami odpowiednimi dla narzędzia, jeśli `drop` ma wartość 1, z cząsteczkami i dźwiękiem, jeśli `effect` ma wartość 1, oraz z doświadczeniem, jeśli `experience` ma wartość 1. `drops` i `contents`, które można pominąć, to listy przedmiotów, które wypadają zamiast łupów i zawartości, dla wtyczki, która powiadomiła już o nich własne funkcje obsługi. `drop_data` i `contents_data` zawierają to, co dostaje każdy z nich, tak jak `drop_data` w `block_break`. Jeśli w chwili zniszczenia blok jest już inny albo zawiera coś innego, wszystkie cztery są ignorowane. `meal` używa mączki kostnej na ścianie `face`: 0 dół, 1 góra, 2 północ, 3 południe, 4 zachód, 5 wschód. `tick`, `random_tick` i `fluid_tick` wykonują odpowiedni tick. `data` nadaje bytowi blokowemu wszystkie dane z `data` zamiast obecnych. `event` pokazuje tam zdarzenie poziomu `event` z `data` albo z utworem z płyty `record`. `biome` nadaje mu biom o wpisie rejestru `biome`. `work` każe mu zrobić to, do czego służy, zależnie od `what`: `ring` uderza w dzwon od strony `face`, `play` i `stop` włączają i wyłączają płytę w szafie grającej, `eject` ją wysuwa, `bloom` każe sculkowemu katalizatorowi rozprzestrzenić `charge` sculku, najwyżej 32000, z miejsca `at`, czyli tablicy int z x, y i z, `shriek` każe wrzeszczącemu blokowi ostrzec gracza `by`, a `wobble` kołysze ozdobnym dzbanem tak, jak gdy coś do niego trafia, lub z `face` 1, jak gdy nic nie trafia. `by` to uchwyt bytu i można go pominąć dla dzwonu. `lid` trzyma otwarte wieko skrzyni, beczki lub skrzyni shulkera, jeśli `open` ma wartość 1, jakby otworzył je jeszcze jeden gracz, a przy 0 je puszcza. `neighbor` informuje blok, że zmienił się sąsiedni blok, który miał stan `state`. `place` każe mu zrobić to, co robi, gdy zastępuje stan `state`. `placed` każe mu zrobić to, co robi po postawieniu z przedmiotu `item`, który można pominąć: ustawić drugą połowę łóżka lub drzwi albo sprawdzić wejście przekaźnika. |
+
+W razie powodzenia zwraca 0.
+
+## block_drops
+
+Co wypadłoby z bloku po zniszczeniu, bez jego niszczenia. Wartości losowe są za każdym razem losowane od nowa. Zwraca to samo co `block_get`, jeśli nie można odczytać bloku, `budget_exceeded`, jeśli wynik się nie mieści, oraz `bad_argument` dla nieprawidłowego stanu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 701 | 1.193 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w tym regionie. |
+| `state` | `u32` | Stan bloku. |
+| `how` | `bytes` | Złożony tag NBT: `tool`, czyli użyty przedmiot, `entity`, czyli uchwyt tego, kto niszczy blok, `data`, czyli dane bytu blokowego, i `contents`, 1, aby poznać też zawartość. Każde z nich można pominąć. Używane są wtedy dane z tego miejsca, jeśli blok tam jest. |
+
+Wynik: `bytes`. Złożony tag NBT, którego `items` to przedmioty. Na życzenie `contents` to przedmioty, które wysypałby stojący tam pojemnik przy zniszczeniu, w kolejności i częściach, w jakich by wypadły. Pomijane dla każdego innego bloku, dla łupów jeszcze niewylosowanych i gdy w środku jest przedmiot przypisany do gracza.
+
+## block_outline
+
+Obrys stanu bloku widoczny dla patrzącego na niego gracza. Kształt kolizji podaje `block_facts`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 707 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `state` | `u32` | Stan. |
+| `x` | `i32` | Współrzędna X bloku, która przesuwa niektóre rośliny. |
+| `z` | `i32` | Współrzędna Z bloku. |
+
+Wynik: `bytes`. Najniższy i najwyższy narożnik każdego z prostopadłościanów wewnątrz bloku, po sześć `f64` w formacie little-endian.
+
+## block_update
+
+Robi to, co ustawienie z `flags` bloku, który już tam jest, ale bez jego ustawiania, na końcu kroku, w którym nastąpiło wywołanie: sąsiedzi dowiadują się o zmianie, gracze mający ten chunk otrzymują blok, a bez `known_shape` otaczające bloki na nowo przyjmują kształt. Tuż po ustawieniu tego bloku przez `block_set` to on przejmuje flagi, więc blok jest ustawiany raz z nimi wszystkimi, ale zastąpiony blok nie robi tego, co zwykle przy znikaniu. Zwraca to samo co `block_set`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 734 | 1.193 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w tym regionie. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Co zostanie zrobione. |
+
+W razie powodzenia zwraca 0.

@@ -1,0 +1,129 @@
+module jrt.book_events
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_states.{get_state}
+import jrt.classes.{BOOK_META, PLAYER_EDIT_BOOK_EVENT, PLAYER_TAKE_LECTERN_BOOK_EVENT}
+import jrt.events.{new_event}
+import jrt.game.{log_thrown, need}
+import jrt.happenings.{Happening, Reply}
+import jrt.item_meta.{meta_ref, set_item_meta}
+import jrt.player_events.{tell}
+import jrt.players.{player_ref}
+import jrt.slots.{new_server_item, stack_of}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm, int}
+import jrt.worlds.{new_block, world_ref}
+import std.nbt.{Tag}
+
+// Books: one taken from a lectern, and one a player wrote in or signed.
+
+const BEFORE: usize = 2
+const AFTER: usize = 3
+const SLOT: usize = 2
+const SIGNING: usize = 3
+const OFF_HAND: i32 = 40
+
+//@on lectern_take org/bukkit/event/player/PlayerTakeLecternBookEvent
+pub fn taken(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let (x, y, z) = e.block("pos") else return
+    let here = vm.host.place_of(who) else return
+    let world = world_ref(mut vm, here.world)
+    let block = new_block(mut vm, world, x, y, z)
+    let state = match get_state(mut vm, block) {
+        ok(s) => s,
+        err(why) => {
+            log_thrown(mut vm, "ERROR", "Could not read a lectern", why)
+            return
+        },
+    }
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_TAKE_LECTERN_BOOK_EVENT, player)
+    vm.put_r(event, 2, state)
+    let book = new_server_item(mut vm, Stack.from_nbt(e.tag("item") ?? Tag.End))
+    vm.put_r(event, 3, book)
+    if tell(mut vm, event) {
+        reply.cancel()
+    }
+}
+
+//@on book_edit org/bukkit/event/player/PlayerEditBookEvent
+pub fn edited(vm: mut Vm, e: Happening, reply: mut Reply) {
+    let who = e.player(vm, "player") else return
+    let before = Stack.from_nbt(e.tag("before") ?? Tag.End)
+    let after = Stack.from_nbt(e.tag("after") ?? Tag.End)
+    let signs = e.flag("signing")
+    let slot = e.int("slot") ?? 0
+    let player = player_ref(mut vm, who)
+    let event = new_event(mut vm, PLAYER_EDIT_BOOK_EVENT, player)
+    for (at, stack) in [(BEFORE, before.copy()), (AFTER, after.copy())] {
+        let meta = meta_ref(mut vm, stack.copy())
+        vm.put_r(event, at, meta)
+    }
+    let given = vm.peek_r(event, AFTER)
+    vm.put_i(event, SLOT, if slot == OFF_HAND { -1 } else { slot })
+    vm.put_i(event, SIGNING, int(signs))
+    if tell(mut vm, event) {
+        reply.cancel()
+        return
+    }
+    let signed = vm.peek_i(event, SIGNING) != 0
+    // Recorded on Paper 26.4.1: the new meta only counts for a book that stays what it was to be. One that isn't
+    // signed after all stays as it was, and one that is after all is a written book of the old pages.
+    if signs and not signed {
+        reply.cancel()
+        return
+    }
+    if signed and not signs {
+        var made = before.copy()
+        made.id = "minecraft:written_book"
+        reply.set("after", made.or_air())
+        return
+    }
+    let meta = vm.peek_r(event, AFTER)
+    if meta == given {
+        return
+    }
+    match with_meta(mut vm, meta, signed, after.count) {
+        ok(now) => {
+            if now != after {
+                reply.set("after", now.or_air())
+            }
+        },
+        err(why) => log_thrown(mut vm, "ERROR", "Could not use a plugin's book", why),
+    }
+}
+
+// A book with a meta, a written one if it's signed.
+fn with_meta(vm: mut Vm, meta: Ref, signed: bool, count: i32) -> Stack ! Thrown {
+    let item = new_server_item(mut vm, Stack.new(if signed { "written_book" } else { "writable_book" }, count))
+    _ = try set_item_meta(mut vm, item, meta)
+    return try stack_of(vm, item)
+}
+
+// Both are copies: only `setNewBookMeta` changes what the book will have.
+
+//@ org/bukkit/event/player/PlayerEditBookEvent.getPreviousBookMeta()Lorg/bukkit/inventory/meta/BookMeta;
+pub fn meta_before(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try copy_at(mut vm, this, BEFORE)
+}
+
+//@ org/bukkit/event/player/PlayerEditBookEvent.getNewBookMeta()Lorg/bukkit/inventory/meta/BookMeta;
+pub fn meta_after(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try copy_at(mut vm, this, AFTER)
+}
+
+fn copy_at(vm: mut Vm, this: Ref, at: usize) -> Ref ! Thrown {
+    let meta = try vm.get_r(this, at)
+    let stack = try stack_of(vm, meta)
+    return meta_ref(mut vm, stack)
+}
+
+//@ org/bukkit/event/player/PlayerEditBookEvent.setNewBookMeta(Lorg/bukkit/inventory/meta/BookMeta;)V
+pub fn set_meta_after(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try need(mut vm, to, "New book meta must not be null")
+    let meta = try vm.cast(to, BOOK_META)
+    let stack = try stack_of(vm, meta)
+    let made = if stack.is_empty() { NULL } else { meta_ref(mut vm, stack) }
+    try vm.set_r(this, AFTER, made)
+}

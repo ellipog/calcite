@@ -42,6 +42,8 @@ typedef struct Deadline {
     uint64_t began_wall, began_cpu, limit, cpu_limit, backstop, hard_limit, tick_cutoff, nested, nested_faulted;
     // On the real clock, when the call is over whatever held it up, 0 for never.
     uint64_t real_end;
+    // Whether that stays where it is, whatever the call waits for.
+    int end_stays;
     const uint64_t *clock;
     const uint64_t *service_clock;
     uint64_t *timing, last_poll;
@@ -626,6 +628,14 @@ void calcite_deadline_clock_store(uint64_t at, uint64_t ns) {
     }
 }
 
+// The call just armed ends at its `real_end` whatever it waits for.
+void calcite_deadline_end_stays(void) {
+    if (!active) return;
+    lock(active->watch);
+    active->end_stays = 1;
+    unlock(active->watch);
+}
+
 // The host just took `adjusted_ns` on the adjusted clock and `raw_ns` on the raw one, which no
 // call pays for: moves the limits they reach, and takes back an interrupt set only for that time.
 void calcite_deadline_hold_times(uint64_t adjusted_ns, uint64_t raw_ns) {
@@ -633,7 +643,7 @@ void calcite_deadline_hold_times(uint64_t adjusted_ns, uint64_t raw_ns) {
         lock(d->watch);
         if (d->hard_limit) d->hard_limit += adjusted_ns;
         if (d->tick_cutoff) d->tick_cutoff += adjusted_ns;
-        if (d->real_end) d->real_end += raw_ns;
+        if (d->real_end && !d->end_stays) d->real_end += raw_ns;
         __atomic_store_n(&d->interrupted, expired(d, cx_clock_ns()), __ATOMIC_RELAXED);
         unlock(d->watch);
     }

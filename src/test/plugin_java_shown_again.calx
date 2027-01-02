@@ -1,0 +1,178 @@
+/// What a converted plugin shows a player who has left and come back, without the server or the plugin starting again. Their object equals the
+/// one from before, as recorded on Paper 26.4.1 (round 150), so a plugin's own set or map finds them. But their client knows nothing any more:
+/// whatever the plugin sets again, it's sent again (CAL-2839).
+module test.plugin_java_shown_again
+
+import protocol.play.{ClientboundTabList}
+import protocol.wire.{Reader}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field BossBar bar
+field Scoreboard board
+field Set seen
+field Map notes
+enable
+  bar = getServer().createBossBar("bar", BarColor.RED, BarStyle.SOLID)
+  board = getServer().getScoreboardManager().getNewScoreboard()
+  Objective side = board.registerNewObjective("side", "dummy", "Side")
+  side.setDisplaySlot(DisplaySlot.SIDEBAR)
+  side.getScore("line").setScore(3)
+  seen = new HashSet()
+  notes = new HashMap()
+command known
+  Player p = Bukkit.getPlayer("Ann")
+  log "known", seen.contains(p), seen.size(), notes.get(p), notes.size()
+command note
+  Player p = Bukkit.getPlayer("Ann")
+  seen.add(p)
+  notes.put(p, "noted")
+command over
+  Player p = Bukkit.getPlayer("Ann")
+  p.setPlayerListHeaderFooter("Over", "Under")
+command header
+  Bukkit.getPlayer("Ann").setPlayerListHeader("Over")
+command footer
+  Bukkit.getPlayer("Ann").setPlayerListFooter("Under")
+command thread
+  Bukkit.getScheduler().runTaskAsynchronously(this, () -> Bukkit.getPlayer("Ann").setPlayerListHeaderFooter("Over", "Under"))
+command texts
+  Player p = Bukkit.getPlayer("Ann")
+  log "texts", p.getPlayerListHeader(), p.getPlayerListFooter()
+command listed
+  Bukkit.getPlayer("Ann").setPlayerListName("Anna")
+command bar
+  bar.addPlayer(Bukkit.getPlayer("Ann"))
+command board
+  Bukkit.getPlayer("Ann").setScoreboard(board)
+command hide
+  Bukkit.getPlayer("Ann").hidePlayer(this, Bukkit.getPlayer("Bob"))
+command title
+  Bukkit.getPlayer("Ann").sendTitle("Title", "Under it", 1, 20, 1)
+command clock
+  Bukkit.getPlayer("Ann").setPlayerTime(6000L, false)
+command cools
+  Bukkit.getPlayer("Ann").setCooldown(Material.STONE, 10000)
+command glows
+  Player p = Bukkit.getPlayer("Ann")
+  p.setHealthScale(40.0)
+command compass
+  Player p = Bukkit.getPlayer("Ann")
+  p.setCompassTarget(new Location(p.getWorld(), 5.0, 70.0, 3.0))
+"#
+
+// Each command, and the packet that Ann has to be sent for it, the first time as well as once she's back.
+const SHOWN: [(str, str); 11] = [("over", "tab_list"), ("listed", "player_info_update"), ("bar", "boss_event"), ("board", "set_objective"), ("board", "set_display_objective"), ("board", "set_score"), ("hide", "player_info_remove"),
+    ("title", "set_title_text"), ("clock", "set_time"), ("cools", "cooldown"), ("compass", "set_default_spawn_position")]
+
+// What Ann is sent for `line` from the console, by the end of a few ticks.
+fn sent_for(s: mut Server, ann: usize, line: str) -> List<(String, List<u8>)> {
+    _ = s.sent(ann)
+    s.rig.console(line)
+    s.rig.tick_n(4)
+    return s.sent(ann)
+}
+
+// The header and footer in each packet that has them.
+fn lists(sent: List<(String, List<u8>)>) -> List<String> {
+    var out = List<String>()
+    for (name, body) in sent {
+        if name != "tab_list" { continue }
+        var r = Reader.new(body.copy())
+        let p = ClientboundTabList.read(mut r)!
+        out.push("{p.header.to_json()} {p.footer.to_json()}")
+    }
+    return out
+}
+
+fn says(s: mut Server, line: str) -> List<String> {
+    s.log.clear()
+    s.rig.console(line)
+    s.rig.tick_n(2)
+    s.listen()
+    return s.log.map(|l| l.trim_prefix("[back] ").copy())
+}
+
+fn wants(s: mut Server, line: str, wanted: str, what: String) {
+    let got = says(mut s, line)
+    s.want(got == [String(wanted)], "{what}: {got}, not {wanted}")
+}
+
+// Ann joins for the `time`th time, and has all of it shown to her.
+fn comes(s: mut Server, time: i32) -> usize {
+    let ann = s.join("Ann")
+    s.rig.tick_n(3)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+    wants(mut s, "texts", "texts null null", "time {time}, over and under her list as she comes")
+    // Everything twice, as many plugins set the same over and over: only the first needs to be sent for most of it.
+    for (line, packet) in SHOWN {
+        if line == "board" and packet != "set_objective" { continue }
+        let sent = sent_for(mut s, ann, line)
+        for (other, name) in SHOWN {
+            if other == line { s.want(sent.any(|p| p.0 == name), "time {time}, {line}: no {name} among {sent.map(|p| p.0.copy())}") }
+        }
+        if line == "over" {
+            let texts = lists(sent)
+            s.want(texts == ["\"Over\" \"Under\""], "time {time}, over and under her list: {texts}")
+        }
+    }
+    wants(mut s, "texts", "texts Over Under", "time {time}, over and under her list")
+    return ann
+}
+
+fn goes(s: mut Server, ann: usize) {
+    s.rig.net.close(s.rig.clients[ann].conn)
+    s.rig.clients[ann].closed = true
+    s.rig.settle()
+    s.rig.tick_n(3)
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Back.jar")
+    write(jar, plugin_jar("Back", PLUGIN))!
+    let report = convert(calx, [jar], join(plugins, "back.calcite"))
+    assert(not report.contains("aren't there") and not report.contains("never tells it"), report)
+
+    var s = Server.start(dir.copy())
+    s.keep_players(dir.copy())
+    _ = s.join("Bob")
+    s.rig.tick_n(2)
+
+    let first = comes(mut s, 1)
+    wants(mut s, "known", "known false 0 null 0", "she isn't noted yet")
+    _ = says(mut s, "note")
+    wants(mut s, "known", "known true 1 noted 1", "she's noted")
+    goes(mut s, first)
+    let second = comes(mut s, 2)
+    // A set and a map of the plugin's find her, and have her once.
+    wants(mut s, "known", "known true 1 noted 1", "back, she's still noted")
+    _ = says(mut s, "note")
+    wants(mut s, "known", "known true 1 noted 1", "noted again")
+    goes(mut s, second)
+
+    // The header and the footer each by itself, and both from a thread, which are shown as it's done.
+    for line in ["header", "footer", "thread"] {
+        let ann = s.join("Ann")
+        s.rig.tick_n(3)
+        let sent = sent_for(mut s, ann, line)
+        s.want(not lists(sent).is_empty(), "back, {line}: no tab_list among {sent.map(|p| p.0.copy())}")
+        goes(mut s, ann)
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

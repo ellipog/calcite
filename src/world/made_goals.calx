@@ -1,0 +1,178 @@
+/// Minecraft's own goals as a plugin makes one and gives it to a single mob (CAL-2839), `new PanicGoal(...)`
+/// among `Mob.goalSelector`'s: from its class's name and what its constructor is given. The server then
+/// runs it as it runs those a mob's kind has.
+module world.made_goals
+
+import nbt.tag.{Tag}
+import world.experience_orb.{Follower}
+import world.goals.{Bow, Breed, Caravan, CatBlock, Crossbow, EatBlock, FLAG_JUMP, FLAG_LOOK, FLAG_MOVE, FLAG_TARGET, FleeSun, Flock, Flower, FollowMob, FollowOwner, FollowParent, Goal, HurtBy, LOOK_KINDS, LOOK_MOBS, LOOK_PLAYERS, LookAround, LookAtPlayer, MadeGoal, Melee, Nearest, OcelotAttack, OwnerHurt, Panic, reduced_tick_delay, Restrict, RunAround, SEEK_KINDS, SEEK_PLAYER, STROLL_BACK_TO_VILLAGE, STROLL_IN_VILLAGE, Stand, Stroll, Targeting, ToRaid, Towards}
+import world.mob.{species_named}
+
+// What it looks for: the kinds in `of`, as `minecraft:zombie`, and whether players are among them, and
+// every mob, `mobs`. None where there's no such list or nothing in it is a kind of mob.
+struct Wanted {
+    players: bool
+    mobs: bool
+    kinds: List<i32>
+}
+
+fn wanted(with: JavaHashMap<String, Tag>) -> Wanted? {
+    let list = with.find("of") else return none
+    let Tag.List(names) = list else return none
+    var out = Wanted { players: false, mobs: false, kinds: [] }
+    for n in names {
+        let Tag.Str(name) = n else return none
+        if name == "minecraft:player" {
+            out.players = true
+        } else if name == "mobs" {
+            out.mobs = true
+        } else if let s = species_named(name) {
+            out.kinds.push(s)
+        }
+    }
+    return if out.players or out.mobs or not out.kinds.is_empty() { some(out) } else { none }
+}
+
+fn number(with: JavaHashMap<String, Tag>, key: str, usual: f64) -> f64 {
+    return if let v = with.find(key) { v.number_double() ?? usual } else { usual }
+}
+
+fn small(with: JavaHashMap<String, Tag>, key: str, usual: f32) -> f32 {
+    return if let v = with.find(key) { v.number_float() ?? usual } else { usual }
+}
+
+fn whole(with: JavaHashMap<String, Tag>, key: str, usual: i32) -> i32 {
+    return if let v = with.find(key) { v.number_int() ?? usual } else { usual }
+}
+
+fn yes(with: JavaHashMap<String, Tag>, key: str, usual: bool) -> bool {
+    return whole(with, key, if usual { 1 } else { 0 }) != 0
+}
+
+/// The goal of the class `name` with what's in `with`, none for one that can't be made so.
+pub fn made_goal(name: String, with: JavaHashMap<String, Tag>) -> MadeGoal? {
+    let speed = number(with, "speed", 1.0)
+    let both = FLAG_MOVE | FLAG_LOOK
+    return match name {
+        "FloatGoal" => some(MadeGoal { flags: FLAG_JUMP, every_tick: true, goal: Goal.Float(0), floats: true }),
+        "PanicGoal" => some(MadeGoal { flags: FLAG_MOVE, every_tick: false, goal: Goal.Panic(Panic { speed: speed }) }),
+        "RandomLookAroundGoal" => some(MadeGoal { flags: both, every_tick: true, goal: Goal.LookAround(LookAround()) }),
+        "LookAtPlayerGoal" | "InteractGoal" => look_at(with, if name == "InteractGoal" { both } else { FLAG_LOOK }),
+        "RandomStrollGoal" => some(MadeGoal {
+            flags: FLAG_MOVE,
+            every_tick: false,
+            goal: Goal.Stroll(Stroll { speed: speed, interval: whole(with, "interval", 120).max(1), check_no_action: yes(with, "checks_idle", true), water_avoiding: false }),
+        }),
+        "WaterAvoidingRandomStrollGoal" => some(MadeGoal { flags: FLAG_MOVE, every_tick: false, goal: Goal.Stroll(Stroll { speed: speed, probability: small(with, "chance", 0.001f32) }) }),
+        "RandomSwimmingGoal" => some(MadeGoal {
+            flags: FLAG_MOVE,
+            every_tick: false,
+            goal: Goal.Stroll(Stroll { speed: speed, interval: whole(with, "interval", 120).max(1), water_avoiding: false, swim: true }),
+        }),
+        "MeleeAttackGoal" | "ZombieAttackGoal" => some(MadeGoal {
+            flags: both,
+            every_tick: true,
+            goal: Goal.Melee(Melee { speed: speed, follow_unseen: yes(with, "follows_unseen", false), zombie: name == "ZombieAttackGoal" }),
+        }),
+        "LeapAtTargetGoal" => some(MadeGoal { flags: FLAG_JUMP | FLAG_MOVE, every_tick: false, goal: Goal.Leap(small(with, "up", 0.4f32)) }),
+        "MoveTowardsRestrictionGoal" => some(MadeGoal { flags: FLAG_MOVE, every_tick: false, goal: Goal.Restrict(Restrict { speed: speed }) }),
+        "MoveTowardsTargetGoal" => some(MadeGoal { flags: FLAG_MOVE, every_tick: false, goal: Goal.Towards(Towards { speed: speed, within: small(with, "within", 16.0f32) }), looks_about: true }),
+        "RestrictSunGoal" => some(MadeGoal { flags: 0, every_tick: false, goal: Goal.RestrictSun(0) }),
+        "FleeSunGoal" => some(MadeGoal { flags: FLAG_MOVE, every_tick: false, goal: Goal.FleeSun(FleeSun { speed: speed }) }),
+        "HurtByTargetGoal" => some(MadeGoal {
+            flags: FLAG_TARGET,
+            every_tick: false,
+            goal: Goal.HurtBy(HurtBy { alert: yes(with, "alerts", false), targeting: Targeting { must_see: true } }),
+            looks_about: true,
+        }),
+        "NearestAttackableTargetGoal" => nearest(with),
+        _ => of_a_kind(name, with, speed),
+    }
+}
+
+fn look_at(with: JavaHashMap<String, Tag>, flags: u32) -> MadeGoal? {
+    let of = wanted(with) else return none
+    // It looks among players or among mobs, never both.
+    if of.players and (of.mobs or not of.kinds.is_empty()) { return none }
+    var goal = LookAtPlayer {
+        distance: small(with, "distance", 8.0f32),
+        probability: small(with, "chance", 0.02f32),
+        horizontal: yes(with, "level", false),
+        of: if of.players { LOOK_PLAYERS } else if of.mobs { LOOK_MOBS } else { LOOK_KINDS },
+    }
+    if not of.players and not of.mobs { goal.kinds = some(Shared(of.kinds.copy())) }
+    return some(MadeGoal { flags: flags, every_tick: false, goal: Goal.LookAtPlayer(goal), looks_about: not of.players })
+}
+
+fn nearest(with: JavaHashMap<String, Tag>) -> MadeGoal? {
+    let of = wanted(with) else return none
+    let only_players = not of.mobs and of.kinds.is_empty()
+    var goal = Nearest {
+        seek: if only_players { SEEK_PLAYER } else { SEEK_KINDS },
+        interval: reduced_tick_delay(whole(with, "interval", 10)),
+        targeting: Targeting { must_see: yes(with, "must_see", true) },
+        players_too: of.players,
+    }
+    if not of.mobs { goal.kinds = some(Shared(of.kinds.copy())) }
+    return some(MadeGoal { flags: FLAG_TARGET, every_tick: false, goal: Goal.Nearest(goal), looks_about: not only_players })
+}
+
+// Those that a kind of mob has for what only it does, such as following its owner. A plugin can only make one for a mob of
+// that kind, as its constructor takes no other.
+fn of_a_kind(name: String, with: JavaHashMap<String, Tag>, speed: f64) -> MadeGoal? {
+    let both = FLAG_MOVE | FLAG_LOOK
+    let radius = small(with, "radius", 15.0f32)
+    return match name {
+        "BreedGoal" => some(MadeGoal { flags: both, every_tick: false, goal: Goal.Breed(Breed { speed: speed }), looks_about: true }),
+        "CatSitOnBlockGoal" => some(MadeGoal { flags: FLAG_MOVE | FLAG_JUMP, every_tick: true, goal: Goal.CatBlock(CatBlock { lie: false, speed: speed, vertical: 1 }) }),
+        "DefendVillageTargetGoal" => some(MadeGoal { flags: FLAG_TARGET, every_tick: false, goal: Goal.Defend(Box<Follower?>(none)), looks_about: true }),
+        "EatBlockGoal" => some(MadeGoal { flags: both | FLAG_JUMP, every_tick: false, goal: Goal.EatBlock(EatBlock()) }),
+        "FollowFlockLeaderGoal" => some(MadeGoal { flags: 0, every_tick: false, goal: Goal.Flock(Flock { next_start: reduced_tick_delay(200) }), looks_about: true }),
+        "FollowMobGoal" => some(MadeGoal {
+            flags: both,
+            every_tick: false,
+            goal: Goal.FollowMob(FollowMob { speed: speed, stop: small(with, "stop", 3.0f32), area: small(with, "area", 7.0f32) }),
+            looks_about: true,
+        }),
+        "FollowOwnerGoal" => some(MadeGoal {
+            flags: both,
+            every_tick: false,
+            goal: Goal.FollowOwner(Box(FollowOwner { speed: speed, start: small(with, "start", 10.0f32), stop: small(with, "stop", 2.0f32) })),
+        }),
+        "FollowParentGoal" => some(MadeGoal { flags: 0, every_tick: false, goal: Goal.FollowParent(FollowParent { speed: speed }), looks_about: true }),
+        "GolemRandomStrollInVillageGoal" => some(MadeGoal {
+            flags: FLAG_MOVE,
+            every_tick: false,
+            goal: Goal.Stroll(Stroll { speed: speed, interval: 240, check_no_action: false, water_avoiding: false, village: STROLL_IN_VILLAGE }),
+        }),
+        "LandOnOwnersShoulderGoal" => some(MadeGoal { flags: 0, every_tick: false, goal: Goal.Shoulder(false) }),
+        "LlamaFollowCaravanGoal" => some(MadeGoal { flags: FLAG_MOVE, every_tick: false, goal: Goal.Caravan(Caravan { speed: speed }), looks_about: true }),
+        "MoveBackToVillageGoal" => some(MadeGoal {
+            flags: FLAG_MOVE,
+            every_tick: false,
+            goal: Goal.Stroll(Stroll { speed: speed, interval: 10, check_no_action: yes(with, "checks_idle", false), water_avoiding: false, village: STROLL_BACK_TO_VILLAGE }),
+        }),
+        "OcelotAttackGoal" => some(MadeGoal { flags: both, every_tick: true, goal: Goal.OcelotAttack(OcelotAttack()) }),
+        "OfferFlowerGoal" => some(MadeGoal { flags: both, every_tick: false, goal: Goal.Flower(Flower()), looks_about: true }),
+        "OwnerHurtByTargetGoal" | "OwnerHurtTargetGoal" => some(MadeGoal {
+            flags: FLAG_TARGET,
+            every_tick: false,
+            goal: Goal.OwnerHurt(OwnerHurt { by: name == "OwnerHurtByTargetGoal", targeting: Targeting { must_see: false } }),
+            looks_about: true,
+        }),
+        "PathfindToRaidGoal" => some(MadeGoal { flags: FLAG_MOVE, every_tick: false, goal: Goal.ToRaid(ToRaid()) }),
+        "RandomStandGoal" => some(MadeGoal { flags: 0, every_tick: true, goal: Goal.Stand(Stand { next: -400 }) }),
+        "RangedBowAttackGoal" => some(MadeGoal {
+            flags: both,
+            every_tick: true,
+            goal: Goal.Bow(Bow { speed: speed, interval: whole(with, "interval", 20), radius_sqr: radius * radius }),
+        }),
+        "RangedCrossbowAttackGoal" => some(MadeGoal { flags: both, every_tick: true, goal: Goal.Crossbow(Crossbow { speed: speed, radius_sqr: radius * radius }) }),
+        "RunAroundLikeCrazyGoal" => some(MadeGoal { flags: FLAG_MOVE, every_tick: false, goal: Goal.RunAround(RunAround { speed: speed }) }),
+        "SitWhenOrderedToGoal" => some(MadeGoal { flags: FLAG_JUMP | FLAG_MOVE, every_tick: false, goal: Goal.Sit }),
+        "SwellGoal" => some(MadeGoal { flags: FLAG_MOVE, every_tick: true, goal: Goal.Swell(-1) }),
+        "TradeWithPlayerGoal" => some(MadeGoal { flags: FLAG_JUMP | FLAG_MOVE, every_tick: false, goal: Goal.TradeWithPlayer }),
+        "WaterAvoidingRandomFlyingGoal" => some(MadeGoal { flags: FLAG_MOVE, every_tick: false, goal: Goal.Stroll(Stroll { speed: speed, flying: true }) }),
+        _ => none,
+    }
+}

@@ -1,0 +1,565 @@
+// Tests for blind-sweep missing JDK/NMS runtime APIs:
+// 1. java.net.CookieManager, CookieHandler, CookiePolicy, CookieStore, HttpCookie, HttpClient.cookieHandler (B023)
+// 2. net.minecraft.network.protocol.common.custom.CustomPacketPayload$Type, BrandPayload, DiscardedPayload (B001)
+// 3. net.minecraft.commands.arguments.ResourceArgument, ResourceOrTagArgument, and sibling classes (B014)
+// 4. net.minecraft.commands.Commands.CURRENT_EXECUTION_CONTEXT ThreadLocal field (B028)
+import code.{start}
+import jrt.argument_kinds.{KINDS}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{
+    BRAND_PAYLOAD,
+    BYTE_ARRAY,
+    COOKIE_MANAGER,
+    CUSTOM_PAYLOAD_TYPE,
+    DISCARDED_PAYLOAD,
+    HASH_MAP,
+    HTTP_COOKIE,
+    MINECRAFT_COMMANDS,
+    MINECRAFT_COMPOUND_TAG_ARGUMENT,
+    MINECRAFT_DIMENSION_ARGUMENT,
+    MINECRAFT_ENTITY_ANCHOR_ARGUMENT,
+    MINECRAFT_FUNCTION_ARGUMENT,
+    MINECRAFT_GAME_MODE_ARGUMENT,
+    MINECRAFT_HEX_COLOR_ARGUMENT,
+    MINECRAFT_OBJECTIVE_ARGUMENT,
+    MINECRAFT_OPERATION_ARGUMENT,
+    MINECRAFT_PARTICLE_ARGUMENT,
+    MINECRAFT_RESOURCE_ARGUMENT,
+    MINECRAFT_RESOURCE_OR_TAG_ARGUMENT,
+    MINECRAFT_SCOREBOARD_SLOT_ARGUMENT,
+    MINECRAFT_SCORE_HOLDER_ARGUMENT,
+    MINECRAFT_TEAM_ARGUMENT,
+    READ_RESOURCE_OR_TAG,
+    THREAD_LOCAL,
+}
+import jrt.cookies
+import jrt.data.{Data}
+import jrt.http_more
+import jrt.iterators.{elements}
+import jrt.members.{field_get, field_type, get_modifiers, get_name, set_accessible}
+import jrt.minecraft_commands
+import jrt.minecraft_ids.{id_in, parse as parse_id}
+import jrt.minecraft_more_arguments as mores
+import jrt.minecraft_registries.{holder_of, place_of_registry, registered_name, registry_key, thing_in}
+import jrt.minecraft_small
+import jrt.net.{build_client, build_request, handle_text, new_client_builder, new_request_builder_for, new_uri, response_body, send}
+import jrt.object.{new_table, table_get, table_put}
+import jrt.optionals.{get as optional_get, is_present}
+import jrt.reflection.{for_name, get_declared_field, get_declared_fields, get_fields}
+import jrt.threads.{thread_local_get, thread_local_remove, thread_local_set}
+import jrt.vm.{MESSAGE, Vm}
+import jrt.waits.{HttpAnswer, HttpHeader, HttpResult}
+import jrt.web_names
+import std.nbt.{Tag}
+
+fn main() {
+    var vm = start()
+    test_cookies(mut vm)
+    test_http_client_cookies(mut vm)
+    test_custom_payload_type(mut vm)
+    test_resource_arguments(mut vm)
+    test_commands_thread_local(mut vm)
+    println("blind_apis: all passed")
+}
+
+fn same(got: String, want: String, why: str) {
+    assert(got == want, "{why}: got `{got}`, want `{want}`")
+}
+
+fn t(vm: mut Vm, text: str) -> Ref {
+    return vm.new_text(String(text))
+}
+
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let c = vm.class_of(o)!
+    let class = vm.class_name(c)
+    let message = vm.peek_r(o, MESSAGE)
+    return if message == NULL { class } else { "{class}: {vm.text(message)!}" }
+}
+
+fn test_cookies(vm: mut Vm) {
+    // CookieHandler default getter/setter.
+    assert(cookies.get_default_handler(mut vm) == NULL, "default CookieHandler starts null")
+    let mgr = vm.new_object(COOKIE_MANAGER)
+    cookies.manager_init(mut vm, mgr)!
+    cookies.set_default_handler(mut vm, mgr)
+    assert(cookies.get_default_handler(mut vm) == mgr, "default CookieHandler set")
+    cookies.set_default_handler(mut vm, NULL)
+    assert(cookies.get_default_handler(mut vm) == NULL, "default CookieHandler cleared")
+
+    // CookiePolicy constants are singletons with accurate semantics.
+    let accept_all = cookies.policy_constant(mut vm, "0")
+    let accept_none = cookies.policy_constant(mut vm, "1")
+    let accept_orig = cookies.policy_constant(mut vm, "2")
+    assert(accept_all == cookies.policy_constant(mut vm, "0"), "ACCEPT_ALL singleton")
+    assert(accept_none == cookies.policy_constant(mut vm, "1"), "ACCEPT_NONE singleton")
+    assert(accept_orig == cookies.policy_constant(mut vm, "2"), "ACCEPT_ORIGINAL_SERVER singleton")
+
+    // HttpCookie.domainMatches parity.
+    for (dom, host, want) in [
+        (".example.com", "example.com", true),
+        (".example.com", "sub.example.com", true),
+        (".example.com", "a.b.example.com", false),
+        ("example.com", "example.com", true),
+        ("example.com", "sub.example.com", false),
+        ("example.com", "xexample.com", false),
+        (".local", "localhost", true),
+        ("localhost.local", "localhost", true),
+        (".com", "example.com", false),
+        ("com", "com", false),
+    ] {
+        let d = t(mut vm, dom)
+        let h = t(mut vm, host)
+        assert(web_names.cookie_domain_matches(vm, d, h)! == want, "domainMatches({dom}, {host})")
+    }
+    let ex_host = t(mut vm, "example.com")
+    assert(not web_names.cookie_domain_matches(vm, NULL, ex_host)!, "domainMatches null domain")
+
+    // HttpCookie equals, hashCode, clone, and extra accessors.
+    let c1 = vm.new_object(HTTP_COOKIE)
+    let n1 = t(mut vm, "SID")
+    let v1 = t(mut vm, "111")
+    web_names.cookie_init(mut vm, c1, n1, v1)!
+    let d1 = t(mut vm, "Example.COM")
+    web_names.cookie_set_domain(mut vm, c1, d1)!
+    let p1 = t(mut vm, "/api")
+    web_names.cookie_set_path(mut vm, c1, p1)!
+    web_names.cookie_set_discard(mut vm, c1, true)!
+    let cu1 = t(mut vm, "https://example.com/cookies")
+    web_names.cookie_set_comment_url(mut vm, c1, cu1)!
+    let pl1 = t(mut vm, "80,443")
+    web_names.cookie_set_portlist(mut vm, c1, pl1)!
+    assert(web_names.cookie_discard(vm, c1)!, "discard set")
+    same(vm.text(web_names.cookie_comment_url(vm, c1)!)!, "https://example.com/cookies", "commentURL")
+    same(vm.text(web_names.cookie_portlist(vm, c1)!)!, "80,443", "portlist")
+
+    let c2 = vm.new_object(HTTP_COOKIE)
+    let n2 = t(mut vm, "sid")
+    let v2 = t(mut vm, "222")
+    web_names.cookie_init(mut vm, c2, n2, v2)!
+    let d2 = t(mut vm, "example.com")
+    web_names.cookie_set_domain(mut vm, c2, d2)!
+    let p2 = t(mut vm, "/api")
+    web_names.cookie_set_path(mut vm, c2, p2)!
+    assert(web_names.cookie_equals(vm, c1, c2)!, "cookies equal ignoring name/domain case and value")
+    assert(web_names.cookie_hash(vm, c1)! == web_names.cookie_hash(vm, c2)!, "equal cookies share hashCode")
+
+    let cloned = web_names.cookie_clone(mut vm, c1)!
+    assert(cloned != c1 and web_names.cookie_equals(vm, c1, cloned)!, "cloned cookie equals original")
+    same(vm.text(web_names.cookie_value(vm, cloned)!)!, "111", "cloned cookie keeps value")
+
+    // Policy checks.
+    let u_api = new_uri(mut vm, "https://api.example.com/v1/login")!
+    let c_match = vm.new_object(HTTP_COOKIE)
+    let nm = t(mut vm, "a")
+    let vm_val = t(mut vm, "1")
+    web_names.cookie_init(mut vm, c_match, nm, vm_val)!
+    let dm = t(mut vm, ".example.com")
+    web_names.cookie_set_domain(mut vm, c_match, dm)!
+    let c_other = vm.new_object(HTTP_COOKIE)
+    let no = t(mut vm, "b")
+    let vo = t(mut vm, "2")
+    web_names.cookie_init(mut vm, c_other, no, vo)!
+    let do_dom = t(mut vm, ".evil.com")
+    web_names.cookie_set_domain(mut vm, c_other, do_dom)!
+    assert(cookies.policy_accept(vm, accept_all, u_api, c_other)!, "ACCEPT_ALL accepts cross-domain")
+    assert(not cookies.policy_accept(vm, accept_none, u_api, c_match)!, "ACCEPT_NONE rejects same-domain")
+    assert(cookies.policy_accept(vm, accept_orig, u_api, c_match)!, "ACCEPT_ORIGINAL_SERVER accepts matching domain")
+    assert(not cookies.policy_accept(vm, accept_orig, u_api, c_other)!, "ACCEPT_ORIGINAL_SERVER rejects other domain")
+
+    // CookieManager put/get with path, Secure, expiration, and cross-domain rejection.
+    let headers = new_table(mut vm, HASH_MAP, false)
+    let h_sc1 = t(mut vm, "sid=abc123; Path=/v1; Secure; Max-Age=60")
+    let h_sc2 = t(mut vm, "theme=dark")
+    let h_sc3 = t(mut vm, "bad=1; Domain=.evil.com")
+    let set_cookies = vm.new_list([h_sc1, h_sc2, h_sc3])
+    let sc_key = t(mut vm, "Set-Cookie")
+    _ = table_put(mut vm, headers, sc_key, set_cookies)!
+    cookies.manager_put(mut vm, mgr, u_api, headers)!
+
+    let store = cookies.manager_get_store(vm, mgr)!
+    let all_stored = cookies.store_get_cookies(mut vm, store)!
+    assert(elements(mut vm, all_stored)!.len() == 2, "cross-domain cookie rejected, 2 stored")
+    let uris = cookies.store_get_uris(mut vm, store)!
+    assert(elements(mut vm, uris)!.len() == 1, "one effective URI stored")
+
+    // Over HTTPS /v1/me: both sid and theme sent.
+    let empty_headers = new_table(mut vm, HASH_MAP, false)
+    let https_v1 = new_uri(mut vm, "https://api.example.com/v1/me")!
+    let got_https = cookies.manager_get(mut vm, mgr, https_v1, empty_headers)!
+    let cookie_key = t(mut vm, "Cookie")
+    let https_inner = vm.peek_r(got_https, 0)
+    let https_entry = table_get(mut vm, https_inner, cookie_key)!
+    let https_vals = elements(mut vm, https_entry)!
+    same(vm.text(https_vals[0])!, "sid=abc123; theme=dark", "https /v1/me gets both cookies")
+
+    // Over HTTP /v1/me: Secure sid omitted, theme sent.
+    let http_v1 = new_uri(mut vm, "http://api.example.com/v1/me")!
+    let got_http = cookies.manager_get(mut vm, mgr, http_v1, empty_headers)!
+    let http_inner = vm.peek_r(got_http, 0)
+    let http_entry = table_get(mut vm, http_inner, cookie_key)!
+    let http_vals = elements(mut vm, http_entry)!
+    same(vm.text(http_vals[0])!, "theme=dark", "http /v1/me omits Secure cookie")
+
+    // Over HTTPS /v2/me: neither /v1 cookie matches.
+    let https_v2 = new_uri(mut vm, "https://api.example.com/v2/me")!
+    let got_v2 = cookies.manager_get(mut vm, mgr, https_v2, empty_headers)!
+    let v2_inner = vm.peek_r(got_v2, 0)
+    assert(table_get(mut vm, v2_inner, cookie_key)! == NULL, "/v2/me does not match /v1 path")
+
+    // Advance clock past Max-Age=60 -> sid expires, theme remains.
+    vm.host.clock += 61000
+    let got_after = cookies.manager_get(mut vm, mgr, https_v1, empty_headers)!
+    let after_inner = vm.peek_r(got_after, 0)
+    let after_entry = table_get(mut vm, after_inner, cookie_key)!
+    let after_vals = elements(mut vm, after_entry)!
+    same(vm.text(after_vals[0])!, "theme=dark", "expired sid pruned")
+
+    // Localhost default domain handling (no dots -> localhost.local).
+    let local_uri = new_uri(mut vm, "http://localhost:8080/app/index")!
+    let local_headers = new_table(mut vm, HASH_MAP, false)
+    let local_sc = t(mut vm, "local=yes")
+    let local_list = vm.new_list([local_sc])
+    let local_sc_key = t(mut vm, "Set-Cookie")
+    _ = table_put(mut vm, local_headers, local_sc_key, local_list)!
+    cookies.manager_put(mut vm, mgr, local_uri, local_headers)!
+    let local_page = new_uri(mut vm, "http://localhost:8080/app/page")!
+    let got_local = cookies.manager_get(mut vm, mgr, local_page, empty_headers)!
+    let local_inner = vm.peek_r(got_local, 0)
+    let local_entry = table_get(mut vm, local_inner, cookie_key)!
+    let local_vals = elements(mut vm, local_entry)!
+    same(vm.text(local_vals[0])!, "local=yes", "localhost cookie round-trips")
+
+    // Store remove and removeAll.
+    assert(cookies.store_remove_all(mut vm, store)!, "removeAll returns true when non-empty")
+    assert(not cookies.store_remove_all(mut vm, store)!, "removeAll returns false when already empty")
+
+    // Policy switch to ACCEPT_ALL allows cross-domain cookies, but they only match their own domain.
+    cookies.manager_set_policy(mut vm, mgr, accept_all)!
+    cookies.manager_put(mut vm, mgr, u_api, headers)!
+    let all_three = cookies.store_get_cookies(mut vm, store)!
+    assert(elements(mut vm, all_three)!.len() == 3, "ACCEPT_ALL stores all 3 cookies")
+    let got_api_again = cookies.manager_get(mut vm, mgr, https_v1, empty_headers)!
+    let api_again_inner = vm.peek_r(got_api_again, 0)
+    let api_again_entry = table_get(mut vm, api_again_inner, cookie_key)!
+    let api_again_vals = elements(mut vm, api_again_entry)!
+    same(vm.text(api_again_vals[0])!, "sid=abc123; theme=dark", "evil.com cookie is not sent to api.example.com")
+    let evil_v1 = new_uri(mut vm, "https://sub.evil.com/v1/x")!
+    let got_evil = cookies.manager_get(mut vm, mgr, evil_v1, empty_headers)!
+    let evil_inner = vm.peek_r(got_evil, 0)
+    let evil_entry = table_get(mut vm, evil_inner, cookie_key)!
+    let evil_vals = elements(mut vm, evil_entry)!
+    same(vm.text(evil_vals[0])!, "bad=1", "evil.com cookie is sent to sub.evil.com")
+
+    // Null argument validation on get/put.
+    if let err(e) = cookies.manager_get(mut vm, mgr, NULL, empty_headers) {
+        assert(told(mut vm, e).starts_with("java.lang.IllegalArgumentException:"), "null URI throws IAE")
+    } else {
+        panic("expected IAE on null URI")
+    }
+    if let err(e) = cookies.manager_put(mut vm, mgr, u_api, NULL) {
+        assert(told(mut vm, e).starts_with("java.lang.IllegalArgumentException:"), "null headers throws IAE")
+    } else {
+        panic("expected IAE on null headers")
+    }
+}
+
+fn test_http_client_cookies(vm: mut Vm) {
+    let mgr = vm.new_object(COOKIE_MANAGER)
+    cookies.manager_init(mut vm, mgr)!
+
+    // HttpClient.Builder.cookieHandler stores the handler and exposes it via HttpClient.cookieHandler().
+    let builder = new_client_builder(mut vm)
+    let same_builder = http_more.builder_cookies(mut vm, builder, mgr)!
+    assert(same_builder == builder, "cookieHandler returns builder")
+    let client = build_client(mut vm, builder)!
+    let opt = http_more.client_cookies(mut vm, client)!
+    assert(is_present(vm, opt)! and optional_get(mut vm, opt)! == mgr, "client exposes configured CookieHandler")
+
+    // Default client without cookieHandler returns Optional.empty().
+    let plain_builder = new_client_builder(mut vm)
+    let plain = build_client(mut vm, plain_builder)!
+    let plain_opt = http_more.client_cookies(mut vm, plain)!
+    assert(not is_present(vm, plain_opt)!, "default client has no CookieHandler")
+
+    // End-to-end HttpClient.send: first response sets cookie, second request sends Cookie header.
+    let login_url = "https://cookies.example.com/login"
+    let me_url = "https://cookies.example.com/me"
+    vm.host.web.insert(String(login_url), HttpResult.Answered(HttpAnswer {
+        status: 200,
+        headers: [HttpHeader { name: "Set-Cookie", value: "session=tok42; Path=/" }],
+        body: String("ok").to_bytes(),
+    }))
+    vm.host.web.insert(String(me_url), HttpResult.Answered(HttpAnswer {
+        status: 200,
+        headers: [],
+        body: String("hello").to_bytes(),
+    }))
+
+    let login_uri = new_uri(mut vm, String(login_url))!
+    let rb1 = new_request_builder_for(mut vm, login_uri)!
+    let req1 = build_request(mut vm, rb1)!
+    let h1 = handle_text(mut vm)
+    let resp1 = send(mut vm, client, req1, h1)!
+    same(vm.text(response_body(vm, resp1)!)!, "ok", "first response body")
+
+    let me_uri = new_uri(mut vm, String(me_url))!
+    let rb2 = new_request_builder_for(mut vm, me_uri)!
+    let req2 = build_request(mut vm, rb2)!
+    let h2 = handle_text(mut vm)
+    let resp2 = send(mut vm, client, req2, h2)!
+    same(vm.text(response_body(vm, resp2)!)!, "hello", "second response body")
+
+    let ask2 = vm.host.asked[vm.host.asked.len() - 1].copy()
+    assert(ask2.headers.any(|h| h.name == "Cookie" and h.value == "session=tok42"), "second request carries Cookie header")
+}
+
+fn test_custom_payload_type(vm: mut Vm) {
+    let s1 = t(mut vm, "myplugin:sync")
+    let id1 = parse_id(mut vm, s1)!
+    let s2 = t(mut vm, "myplugin:sync")
+    let id2 = parse_id(mut vm, s2)!
+    let s3 = t(mut vm, "myplugin:other")
+    let id3 = parse_id(mut vm, s3)!
+
+    let t1 = vm.new_object(CUSTOM_PAYLOAD_TYPE)
+    minecraft_small.init_payload_type(mut vm, t1, id1)
+    let t2 = vm.new_object(CUSTOM_PAYLOAD_TYPE)
+    minecraft_small.init_payload_type(mut vm, t2, id2)
+    let t3 = vm.new_object(CUSTOM_PAYLOAD_TYPE)
+    minecraft_small.init_payload_type(mut vm, t3, id3)
+
+    assert(minecraft_small.payload_first(vm, t1)! == id1, "Type.id() returns Identifier")
+    let t1_text = minecraft_small.payload_type_text(mut vm, t1)!
+    same(vm.text(t1_text)!, "Type[id=myplugin:sync]", "Type.toString()")
+    assert(minecraft_small.payload_type_equals(vm, t1, t2)!, "Type.equals matches equal Identifier")
+    assert(minecraft_small.payload_type_hash(vm, t1)! == minecraft_small.payload_type_hash(vm, t2)!, "Type.hashCode matches")
+    assert(not minecraft_small.payload_type_equals(vm, t1, t3)!, "Type.equals differs for different Identifier")
+    assert(not minecraft_small.payload_type_equals(vm, t1, NULL)!, "Type.equals(null) is false")
+
+    // CustomPacketPayload.createType(String) uses default minecraft namespace.
+    let debug_name = t(mut vm, "debug/path")
+    let created = minecraft_small.create_payload_type(mut vm, debug_name)!
+    same(id_in(vm, minecraft_small.payload_first(vm, created)!)!, "minecraft:debug/path", "createType uses minecraft namespace")
+
+    // BrandPayload.<init>, TYPE, and type().
+    let brand_type = minecraft_small.brand_payload_type(mut vm)
+    let brand_type_text = minecraft_small.payload_type_text(mut vm, brand_type)!
+    same(vm.text(brand_type_text)!, "Type[id=minecraft:brand]", "BrandPayload.TYPE")
+    let brand = vm.new_object(BRAND_PAYLOAD)
+    let brand_name = t(mut vm, "Calcite")
+    minecraft_small.new_brand(mut vm, brand, brand_name)
+    same(vm.text(minecraft_small.payload_first(vm, brand)!)!, "Calcite", "BrandPayload.brand()")
+    let from_brand = minecraft_small.payload_type(mut vm, brand)!
+    assert(minecraft_small.payload_type_equals(vm, from_brand, brand_type)!, "BrandPayload.type() equals BrandPayload.TYPE")
+
+    // DiscardedPayload.type().
+    let payload = vm.new_object(DISCARDED_PAYLOAD)
+    let raw = vm.new_with(BYTE_ARRAY, Data.Bytes([1, 2, 3]))
+    minecraft_small.new_discarded(mut vm, payload, id1, raw)
+    let from_discarded = minecraft_small.payload_type(mut vm, payload)!
+    assert(minecraft_small.payload_type_equals(vm, from_discarded, t1)!, "DiscardedPayload.type() equals Type(id)")
+}
+
+fn compound(fields: own List<(str, Tag)>) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    for (k, v) in fields {
+        m.insert(String(k), v.copy())
+    }
+    return Tag.Compound(m)
+}
+
+fn says(vm: mut Vm, kind: str, typed: str, value: own Tag) {
+    vm.host.bodies.answers.insert("argument read {kind} {typed}", compound([("end", Tag.Int(i32.wrap(typed.len()))), ("value", value)]))
+}
+
+fn hook_reader_text(vm: mut Vm, r: Ref) -> Ref ! Thrown {
+    vm.host.clock += 1
+    return r
+}
+
+fn hook_reader_cursor(vm: mut Vm, _r: Ref) -> i32 ! Thrown {
+    vm.host.clock += 1
+    return 0
+}
+
+fn hook_reader_goes_to(vm: mut Vm, _r: Ref, _at: i32) ! Thrown {
+    vm.host.clock += 1
+}
+
+fn hook_context_argument(vm: mut Vm, ctx: Ref, _name: Ref, _cls: Ref) -> Ref ! Thrown {
+    vm.host.clock += 1
+    return (try vm.items(ctx))[0]
+}
+
+fn hook_either_left(vm: mut Vm, v: Ref) -> Ref ! Thrown {
+    let left = vm.new_text("left")
+    return vm.new_list([left, v])
+}
+
+fn hook_either_right(vm: mut Vm, v: Ref) -> Ref ! Thrown {
+    let right = vm.new_text("right")
+    return vm.new_list([right, v])
+}
+
+fn mock_context(vm: mut Vm, arg_type: Ref, typed: str) -> Ref {
+    let reader = t(mut vm, typed)
+    let parsed = mores.parse(mut vm, arg_type, reader, NULL)!
+    return vm.new_list([parsed])
+}
+
+fn test_resource_arguments(vm: mut Vm) {
+    // Verify Class.forName finds ResourceArgument, ResourceOrTagArgument, and sibling classes.
+    for (class_name, expected_id) in [
+        ("net.minecraft.commands.arguments.ResourceArgument", MINECRAFT_RESOURCE_ARGUMENT),
+        ("net.minecraft.commands.arguments.ResourceOrTagArgument", MINECRAFT_RESOURCE_OR_TAG_ARGUMENT),
+        ("net.minecraft.commands.arguments.ObjectiveArgument", MINECRAFT_OBJECTIVE_ARGUMENT),
+        ("net.minecraft.commands.arguments.TeamArgument", MINECRAFT_TEAM_ARGUMENT),
+        ("net.minecraft.commands.arguments.OperationArgument", MINECRAFT_OPERATION_ARGUMENT),
+        ("net.minecraft.commands.arguments.ScoreboardSlotArgument", MINECRAFT_SCOREBOARD_SLOT_ARGUMENT),
+        ("net.minecraft.commands.arguments.ParticleArgument", MINECRAFT_PARTICLE_ARGUMENT),
+        ("net.minecraft.commands.arguments.CompoundTagArgument", MINECRAFT_COMPOUND_TAG_ARGUMENT),
+        ("net.minecraft.commands.arguments.DimensionArgument", MINECRAFT_DIMENSION_ARGUMENT),
+        ("net.minecraft.commands.arguments.GameModeArgument", MINECRAFT_GAME_MODE_ARGUMENT),
+        ("net.minecraft.commands.arguments.EntityAnchorArgument", MINECRAFT_ENTITY_ANCHOR_ARGUMENT),
+        ("net.minecraft.commands.arguments.HexColorArgument", MINECRAFT_HEX_COLOR_ARGUMENT),
+        ("net.minecraft.commands.arguments.ScoreHolderArgument", MINECRAFT_SCORE_HOLDER_ARGUMENT),
+        ("net.minecraft.commands.arguments.item.FunctionArgument", MINECRAFT_FUNCTION_ARGUMENT),
+    ] {
+        let name_ref = t(mut vm, class_name)
+        let cls = for_name(mut vm, name_ref)!
+        assert(cls == vm.class_object(expected_id), "Class.forName({class_name})")
+    }
+
+    // Wire lightweight Brigadier reader/context hooks for ResourceArgument & ResourceOrTagArgument tests.
+    vm.hooks.reader_text = hook_reader_text
+    vm.hooks.reader_cursor = hook_reader_cursor
+    vm.hooks.reader_goes_to = hook_reader_goes_to
+    vm.hooks.context_argument = hook_context_argument
+    vm.hooks.either_left_of = hook_either_left
+    vm.hooks.either_right = hook_either_right
+
+    let arg_name = t(mut vm, "it")
+
+    // ResourceArgument.getEntityType and getSummonableEntityType.
+    let entity_reg = registry_key(mut vm, "ENTITY_TYPE")!
+    let entity_arg = mores.new_resource(mut vm, entity_reg)!
+    says(mut vm, "resource", "minecraft:zombie", Tag.String("minecraft:zombie"))
+    says(mut vm, "resource", "minecraft:player", Tag.String("minecraft:player"))
+    let zombie_ctx = mock_context(mut vm, entity_arg, "minecraft:zombie")
+    let zombie_ref = mores.get_known_resource(mut vm, "entity_type", zombie_ctx, arg_name)!
+    let zombie_name = registered_name(mut vm, zombie_ref)!
+    same(vm.text(zombie_name)!, "minecraft:zombie", "getEntityType")
+    let summon_ref = mores.get_summonable(mut vm, zombie_ctx, arg_name)!
+    assert(summon_ref == zombie_ref, "getSummonableEntityType accepts zombie")
+
+    let player_ctx = mock_context(mut vm, entity_arg, "minecraft:player")
+    let player_ref = mores.get_known_resource(mut vm, "entity_type", player_ctx, arg_name)!
+    let player_name = registered_name(mut vm, player_ref)!
+    same(vm.text(player_name)!, "minecraft:player", "getEntityType accepts player")
+    if let err(_) = mores.get_summonable(mut vm, player_ctx, arg_name) {
+        // Expected: player is not summonable.
+    } else {
+        panic("getSummonableEntityType must reject player")
+    }
+
+    // ResourceArgument.getMobEffect and generic getResource.
+    let effect_reg = registry_key(mut vm, "MOB_EFFECT")!
+    let effect_arg = mores.new_resource(mut vm, effect_reg)!
+    says(mut vm, "resource", "minecraft:speed", Tag.String("minecraft:speed"))
+    let speed_ctx = mock_context(mut vm, effect_arg, "minecraft:speed")
+    let speed_ref = mores.get_known_resource(mut vm, "mob_effect", speed_ctx, arg_name)!
+    let speed_name = registered_name(mut vm, speed_ref)!
+    same(vm.text(speed_name)!, "minecraft:speed", "getMobEffect")
+    let via_generic = mores.get_resource(mut vm, speed_ctx, arg_name, effect_reg)!
+    assert(via_generic == speed_ref, "getResource matches getMobEffect")
+
+    // ResourceOrTagArgument: single resource and tag.
+    assert(KINDS[40].0 == "resource_or_tag", "RESOURCE_OR_TAG kind name")
+    let ench_reg = registry_key(mut vm, "ENCHANTMENT")!
+    let attr_reg = registry_key(mut vm, "ATTRIBUTE")!
+    let rot_arg = mores.new_resource_or_tag(mut vm, ench_reg)!
+    says(mut vm, "resource_or_tag", "minecraft:sharpness", Tag.String("minecraft:sharpness"))
+    says(mut vm, "resource_or_tag", "#minecraft:curse", Tag.String("#minecraft:curse"))
+
+    let entry_ctx = mock_context(mut vm, rot_arg, "minecraft:sharpness")
+    let entry_res = mores.get_resource_or_tag(mut vm, entry_ctx, arg_name, ench_reg)!
+    assert(vm.is_a(entry_res, READ_RESOURCE_OR_TAG), "parsed entry is READ_RESOURCE_OR_TAG")
+    let entry_printable = mores.resource_or_tag_printable(mut vm, entry_res)!
+    same(vm.text(entry_printable)!, "minecraft:sharpness", "entry asPrintable")
+    let cast_ok = mores.resource_or_tag_cast(mut vm, entry_res, ench_reg)!
+    assert(is_present(vm, cast_ok)!, "cast matching registry")
+    let cast_bad = mores.resource_or_tag_cast(mut vm, entry_res, attr_reg)!
+    assert(not is_present(vm, cast_bad)!, "cast wrong registry empty")
+    let left = mores.resource_or_tag_unwrap(mut vm, entry_res)!
+    let left_items = vm.items(left)!
+    same(vm.text(left_items[0])!, "left", "entry unwraps to Either.left")
+    let sharp_holder = left_items[1]
+    assert(mores.resource_or_tag_test(mut vm, entry_res, sharp_holder)!, "entry predicate matches self")
+    let ench_place = place_of_registry(String("minecraft:enchantment"))
+    let other_entry = thing_in(mut vm, ench_place, String("minecraft:smite"))
+    let other_holder = holder_of(mut vm, other_entry)
+    assert(not mores.resource_or_tag_test(mut vm, entry_res, other_holder)!, "entry predicate rejects other")
+
+    let tag_ctx = mock_context(mut vm, rot_arg, "#minecraft:curse")
+    let tag_res = mores.get_resource_or_tag(mut vm, tag_ctx, arg_name, ench_reg)!
+    let tag_printable = mores.resource_or_tag_printable(mut vm, tag_res)!
+    same(vm.text(tag_printable)!, "#minecraft:curse", "tag asPrintable")
+    let right = mores.resource_or_tag_unwrap(mut vm, tag_res)!
+    same(vm.text(vm.items(right)![0])!, "right", "tag unwraps to Either.right")
+
+    if let err(_) = mores.get_resource_or_tag(mut vm, entry_ctx, arg_name, attr_reg) {
+        // Expected: wrong registry.
+    } else {
+        panic("getResourceOrTag must reject mismatched registry")
+    }
+}
+
+fn call_commands_member(vm: mut Vm, n: i32, _on: Ref, _refs: List<Ref>, _prims: List<i64>) -> Ref ! Thrown {
+    if n == 0 {
+        return minecraft_commands.current_execution_context(mut vm)
+    }
+    return NULL
+}
+
+fn test_commands_thread_local(vm: mut Vm) {
+    let tl1 = minecraft_commands.current_execution_context(mut vm)
+    let tl2 = minecraft_commands.current_execution_context(mut vm)
+    assert(tl1 != NULL and vm.is_a(tl1, THREAD_LOCAL), "CURRENT_EXECUTION_CONTEXT is a ThreadLocal")
+    assert(tl1 == tl2, "CURRENT_EXECUTION_CONTEXT is a stable static singleton")
+
+    let commands_cls = vm.class_object(MINECRAFT_COMMANDS)
+    let thread_local_cls = vm.class_object(THREAD_LOCAL)
+    assert(commands_cls != NULL, "Commands class object exists")
+
+    // Verify reflection lookup by scanning getDeclaredFields() for ThreadLocal.class AND by exact name,
+    // while keeping the private field out of getFields().
+    vm.meta.add(MINECRAFT_COMMANDS, "c\t1\t7\tt\t-1\t\t\t\nf\t26\t-1\tCURRENT_EXECUTION_CONTEXT\tLjava/lang/ThreadLocal;")
+    vm.call_member = call_commands_member
+    let declared = get_declared_fields(mut vm, commands_cls)!
+    let pub_fields = get_fields(mut vm, commands_cls)!
+    assert(vm.array_length(pub_fields)! == 0, "private static ThreadLocal is not in getFields()")
+    var found = NULL
+    for i in 0..vm.array_length(declared)! {
+        let f = vm.load_r(declared, i)!
+        if field_type(mut vm, f)! == thread_local_cls {
+            found = f
+        }
+    }
+    assert(found != NULL, "found ThreadLocal field via getDeclaredFields()")
+    let field_name = t(mut vm, "CURRENT_EXECUTION_CONTEXT")
+    let by_name = get_declared_field(mut vm, commands_cls, field_name)!
+    same(vm.text(get_name(vm, found)!)!, "CURRENT_EXECUTION_CONTEXT", "field name matches")
+    assert(get_modifiers(mut vm, by_name)! == 26, "modifiers are PRIVATE | STATIC | FINAL (26)")
+    set_accessible(mut vm, found, true)!
+    let reflected_tl = field_get(mut vm, found, NULL)!
+    assert(reflected_tl == tl1, "Field.get(null) returns the Commands ThreadLocal singleton")
+
+    assert(thread_local_get(mut vm, tl1)! == NULL, "ThreadLocal initially null")
+    let marker = t(mut vm, "exec-frame")
+    thread_local_set(mut vm, tl1, marker)!
+    assert(thread_local_get(mut vm, tl1)! == marker, "ThreadLocal stores value")
+    thread_local_remove(mut vm, tl1)!
+    assert(thread_local_get(mut vm, tl1)! == NULL, "ThreadLocal removed")
+}

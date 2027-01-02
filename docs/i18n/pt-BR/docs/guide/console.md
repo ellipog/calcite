@@ -16,6 +16,8 @@ O console do Calcite funciona como o do vanilla, então painéis e wrappers que 
 
 `logs/latest.log` sempre tem as linhas do vanilla.
 
+`Done (...)! For help` aparece quando os jogadores já podem entrar. Com plugins, isso acontece depois que eles terminam de se preparar. O tempo indicado é contado a partir de `Preparing level`, portanto inclui os plugins.
+
 O visual do Calcite começa com o cartão quando o servidor fica pronto, no lugar das linhas do vanilla de `Starting minecraft server version` até `Done`. Depois dele, cada linha tem a hora, um símbolo do que aconteceu e o texto: `→` para um jogador entrando, `←` para um saindo ou barrado, `▲` para um aviso e `×` para um erro. Linhas que não dizem nada de novo a quem administra o servidor, como `Loading properties`, não aparecem. `NO_COLOR` desliga as cores e mantém o layout.
 
 ## O dashboard {#the-dashboard}
@@ -71,6 +73,8 @@ Os comandos próprios do Calcite vêm depois dos do vanilla. `gmc` e os outros a
 | `flyspeed [<speed>]` | A velocidade de voo de um jogador, como múltiplo da do vanilla, até 1,000, para testes. Enquanto ele voa, a distância que um movimento pode percorrer antes de ser considerado rápido demais cresce junto, então um voo rápido não é puxado de volta |
 | `dimension <dimension> [<player>]` | Leva um jogador para outra dimensão, para testes |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Mostra ou troca o idioma dos comandos e avisos do Calcite (no console, muda também a interface do console e os logs do Calcite) |
+
+Um plugin feito para o Paper pode tomar o nome de um destes, como `/health`, assim como faria lá. O log avisa uma vez quando ele inicia. O do próprio Calcite passa a ser `/calcite:health`. Esse nome sempre funciona, então use-o em scripts.
 
 ## No chat {#in-chat}
 

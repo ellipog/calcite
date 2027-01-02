@@ -1,0 +1,789 @@
+module jrt.fonts
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array, text_of_units, units_of}
+import jrt.classes.{AFFINE_TRANSFORM, AWT_FONT, FLOAT_RECTANGLE, FONT_ARRAY, FONT_FORMAT_EXCEPTION, FONT_METRICS_IMPL, FONT_RENDER_CONTEXT, GRAPHICS_ENVIRONMENT, HINT_VALUE, ILLEGAL_ARGUMENT_EXCEPTION, LINE_METRICS_IMPL, NULL_POINTER_EXCEPTION, STRING_ARRAY}
+import jrt.data.{Data, Items}
+import jrt.drawing.{FONT, fill_ready, hint, place_of}
+import jrt.files.{file_path, read_path}
+import jrt.geometry
+import jrt.geometry.{Matrix, Path, SAME, after, matrix, set_frame}
+import jrt.streams_io.{drain}
+import jrt.vm.{Vm}
+import std.font.{Font as Face, LineMetrics}
+
+// `java.awt.Font`, how wide text is and drawing it. A font a plugin brings itself is read as it is. One by its name
+// is the machine's on Paper, and no machine's fonts are here, so it's the small one Calx has: Aileron, which is in the
+// public domain, cut down to ASCII and a few marks by Pillow. Letters go one after the other, without the pairs that
+// some fonts pull together, as Java has it unless it's asked to.
+
+// refs of a font: its name, the bytes of its file, a byte[], or null, and its own transform or null. prims: its style,
+// and how big it is, a double.
+const NAME: usize = 0
+const FILE_BYTES: usize = 1
+const TURNED: usize = 2
+const STYLE: usize = 0
+const SIZE: usize = 1
+
+const LOGICAL: [str; 5] = ["Dialog", "DialogInput", "Monospaced", "SansSerif", "Serif"]
+
+fn new_font(vm: mut Vm, name: String, bytes: Ref, style: i32, size: f64) -> Ref {
+    let made = vm.new_object(AWT_FONT)
+    let text = vm.new_text(name.copy())
+    vm.put_r(made, NAME, text)
+    vm.put_r(made, FILE_BYTES, bytes)
+    vm.put_i(made, STYLE, style)
+    vm.put_d(made, SIZE, size)
+    return made
+}
+
+fn face_of(vm: Vm, font: Ref) -> Face ! Thrown {
+    let bytes = try vm.get_r(font, FILE_BYTES)
+    if bytes != NULL {
+        if let ok(face) = Face.decode(try byte_array(vm, bytes)) {
+            return face
+        }
+    }
+    return Face.default()
+}
+
+// The fonts a plugin has registered, by which a name finds them.
+fn registered(vm: mut Vm) -> List<Ref> {
+    let holder = vm.single(GRAPHICS_ENVIRONMENT)
+    if let Items(xs) = vm.objects[holder.page()].value[holder.slot()].data {
+        return xs.list.copy()
+    }
+    return []
+}
+
+//@ java/awt/Font.<init>(Ljava/lang/String;II)V
+pub fn init(vm: mut Vm, this: Ref, name: Ref, style: i32, size: i32) ! Thrown {
+    let wanted = if name == NULL { String("Default") } else { try vm.text(name) }
+    let text = vm.new_text(wanted.copy())
+    vm.put_r(this, NAME, text)
+    vm.put_i(this, STYLE, if style & ~3 == 0 { style } else { 0 })
+    vm.put_d(this, SIZE, f64(size))
+    for one in registered(mut vm) {
+        let its = try vm.text(vm.peek_r(one, NAME))
+        if its.to_lower_root() == wanted.to_lower_root() or (try family_text(vm, one)).to_lower_root() == wanted.to_lower_root() {
+            let bytes = vm.peek_r(one, FILE_BYTES)
+            vm.put_r(this, FILE_BYTES, bytes)
+        }
+    }
+}
+
+/// `Arial-BOLD-18` and the like. What's no style or size is part of the name.
+//@ java/awt/Font.decode(Ljava/lang/String;)Ljava/awt/Font;
+pub fn decode(vm: mut Vm, text: Ref) -> Ref ! Thrown {
+    if text == NULL {
+        return new_font(mut vm, "Dialog", NULL, 0, 12.0)
+    }
+    let whole = try vm.text(text)
+    let mark = if (whole.find_last("-") ?? 0) > (whole.find_last(" ") ?? 0) { "-" } else { " " }
+    var parts = whole.split(mark)
+    var size = 12
+    var style = 0
+    if parts.len() > 1 {
+        let last = parts[parts.len() - 1].copy()
+        let number = i32.parse(last) ?? 0
+        if number > 0 or last.is_empty() {
+            size = if number > 0 { number } else { 12 }
+            _ = parts.pop()
+        }
+    }
+    if parts.len() > 1 {
+        let last = parts[parts.len() - 1].to_lower_root()
+        if let at = ["plain", "bold", "italic", "bolditalic"].position(|s| last == s) {
+            style = i32.wrap(at)
+            _ = parts.pop()
+        } else if last.is_empty() {
+            _ = parts.pop()
+        }
+    }
+    let name = parts.join(mark)
+    let made = vm.new_object(AWT_FONT)
+    let named = vm.new_text(if name.is_empty() { "Dialog" } else { name })
+    try init(mut vm, made, named, style, size)
+    return made
+}
+
+fn made_from(vm: mut Vm, bytes: List<u8>) -> Ref ! Thrown {
+    let face = match Face.decode(bytes.copy()) {
+        ok(f) => f,
+        err(why) => {
+            fail vm.raise(FONT_FORMAT_EXCEPTION, "Unsupported font: {why}")
+        },
+    }
+    let style = face.style()
+    let name = if style.is_empty() or style == "Regular" { face.family() } else { "{face.family()} {style}" }
+    let kept = new_byte_array(mut vm, bytes)
+    return new_font(mut vm, name, kept, 0, 1.0)
+}
+
+fn check_format(vm: mut Vm, format: i32) ! Thrown {
+    if format != 0 and format != 1 {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "font format not recognized")
+    }
+    if format == 1 {
+        fail vm.raise(FONT_FORMAT_EXCEPTION, "Calcite can't read a Type 1 font, only TrueType and OpenType")
+    }
+}
+
+/// A font from its file, a pixel big.
+//@ java/awt/Font.createFont(ILjava/io/InputStream;)Ljava/awt/Font;
+pub fn create_font(vm: mut Vm, format: i32, stream: Ref) -> Ref ! Thrown {
+    try check_format(mut vm, format)
+    let bytes = (try drain(mut vm, stream)).map(|b| u8.wrap(b))
+    return try made_from(mut vm, bytes)
+}
+
+//@ java/awt/Font.createFont(ILjava/io/File;)Ljava/awt/Font;
+pub fn create_font_file(vm: mut Vm, format: i32, file: Ref) -> Ref ! Thrown {
+    try check_format(mut vm, format)
+    let path = try file_path(vm, file)
+    let bytes = try read_path(mut vm, path)
+    return try made_from(mut vm, bytes)
+}
+
+//@ java/awt/Font.createFonts(Ljava/io/InputStream;)[Ljava/awt/Font;
+pub fn create_fonts(vm: mut Vm, stream: Ref) -> Ref ! Thrown {
+    let one = try create_font(mut vm, 0, stream)
+    return vm.new_array_of(FONT_ARRAY, [one])
+}
+
+fn derived(vm: mut Vm, this: Ref, style: i32, size: f64) -> Ref {
+    let made = vm.new_like(AWT_FONT, this)
+    vm.put_i(made, STYLE, if style & ~3 == 0 { style } else { 0 })
+    vm.put_d(made, SIZE, size)
+    return made
+}
+
+//@ java/awt/Font.deriveFont(F)Ljava/awt/Font;
+pub fn derive_size(vm: mut Vm, this: Ref, size: f32) -> Ref ! Thrown {
+    let style = try vm.get_i(this, STYLE)
+    return derived(mut vm, this, style, f64(size))
+}
+
+//@ java/awt/Font.deriveFont(I)Ljava/awt/Font;
+pub fn derive_style(vm: mut Vm, this: Ref, style: i32) -> Ref ! Thrown {
+    let size = try vm.get_d(this, SIZE)
+    return derived(mut vm, this, style, size)
+}
+
+//@ java/awt/Font.deriveFont(IF)Ljava/awt/Font;
+pub fn derive_both(vm: mut Vm, this: Ref, style: i32, size: f32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return derived(mut vm, this, style, f64(size))
+}
+
+//@ java/awt/Font.deriveFont(Ljava/awt/geom/AffineTransform;)Ljava/awt/Font;
+pub fn derive_turned(vm: mut Vm, this: Ref, by: Ref) -> Ref ! Thrown {
+    let size = try vm.get_d(this, SIZE)
+    if by == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "transform must not be null")
+    }
+    let a1 = vm.peek_i(this, STYLE)
+    let made = derived(mut vm, this, a1, size)
+    let kept = vm.new_like(AFFINE_TRANSFORM, by)
+    vm.put_r(made, TURNED, kept)
+    return made
+}
+
+//@ java/awt/Font.getName()Ljava/lang/String;
+pub fn get_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, NAME)
+}
+
+fn family_text(vm: Vm, this: Ref) -> String ! Thrown {
+    if (try vm.get_r(this, FILE_BYTES)) != NULL {
+        return (try face_of(vm, this)).family()
+    }
+    let name = try vm.text(vm.peek_r(this, NAME))
+    return String(LOGICAL.find(|l| l.to_lower_root() == name.to_lower_root()) ?? "Dialog")
+}
+
+//@ java/awt/Font.getFamily()Ljava/lang/String;
+pub fn get_family(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = try family_text(vm, this)
+    return vm.new_text(text)
+}
+
+//@ java/awt/Font.getFamily(Ljava/util/Locale;)Ljava/lang/String;
+pub fn get_family_in(vm: mut Vm, this: Ref, locale: Ref) -> Ref ! Thrown {
+    try vm.not_null(locale)
+    return try get_family(mut vm, this)
+}
+
+fn style_text(style: i32) -> str {
+    return match style {
+        1 => "bold",
+        2 => "italic",
+        3 => "bolditalic",
+        _ => "plain",
+    }
+}
+
+//@ java/awt/Font.getFontName()Ljava/lang/String;
+//@ java/awt/Font.getPSName()Ljava/lang/String;
+pub fn get_font_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, FILE_BYTES)) != NULL {
+        return vm.peek_r(this, NAME)
+    }
+    let text = "{try family_text(vm, this)}.{style_text(vm.peek_i(this, STYLE))}"
+    return vm.new_text(text)
+}
+
+//@ java/awt/Font.getStyle()I
+pub fn get_style(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, STYLE)
+}
+
+//@ java/awt/Font.isPlain()Z
+pub fn is_plain(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, STYLE)) == 0
+}
+
+//@ java/awt/Font.isBold()Z
+pub fn is_bold(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, STYLE)) & 1 != 0
+}
+
+//@ java/awt/Font.isItalic()Z
+pub fn is_italic(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, STYLE)) & 2 != 0
+}
+
+//@ java/awt/Font.getSize()I
+pub fn get_size(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.saturate((try vm.get_d(this, SIZE)) + 0.5)
+}
+
+//@ java/awt/Font.getSize2D()F
+pub fn get_size_exact(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return f32.nearest(try vm.get_d(this, SIZE))
+}
+
+//@ java/awt/Font.isTransformed()Z
+pub fn is_turned(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try turned_by(vm, this)) != SAME
+}
+
+fn turned_by(vm: Vm, font: Ref) -> Matrix ! Thrown {
+    let by = try vm.get_r(font, TURNED)
+    return if by == NULL { SAME } else { try matrix(vm, by) }
+}
+
+//@ java/awt/Font.getTransform()Ljava/awt/geom/AffineTransform;
+pub fn get_transform(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let m = try turned_by(vm, this)
+    return geometry.new_transform(mut vm, m)
+}
+
+//@ java/awt/Font.getNumGlyphs()I
+pub fn glyph_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try face_of(vm, this)).glyph_count())
+}
+
+//@ java/awt/Font.getMissingGlyphCode()I
+pub fn missing_glyph(vm: Vm, this: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    return 0
+}
+
+fn can_show(face: Face, c: rune) -> bool {
+    return face.has_glyph(c)
+}
+
+//@ java/awt/Font.canDisplay(C)Z
+pub fn can_display(vm: Vm, this: Ref, c: u16) -> bool ! Thrown {
+    let one = rune.try_from(u32(c)) else return false
+    return can_show(try face_of(vm, this), one)
+}
+
+//@ java/awt/Font.canDisplay(I)Z
+pub fn can_display_point(vm: mut Vm, this: Ref, c: i32) -> bool ! Thrown {
+    if c < 0 or c > 0x10ffff {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "invalid code point{c:x}")
+    }
+    let one = rune.try_from(u32.wrap(c)) else return false
+    return can_show(try face_of(vm, this), one)
+}
+
+fn first_missing(face: Face, text: String) -> i32 {
+    var at = 0
+    for c in text.runes() {
+        if not can_show(face, c) {
+            return at
+        }
+        at += if u32(c) > 0xffff { 2 } else { 1 }
+    }
+    return -1
+}
+
+//@ java/awt/Font.canDisplayUpTo(Ljava/lang/String;)I
+pub fn can_display_up_to(vm: Vm, this: Ref, text: Ref) -> i32 ! Thrown {
+    let whole = try vm.text(text)
+    return first_missing(try face_of(vm, this), whole)
+}
+
+//@ java/awt/Font.canDisplayUpTo([CII)I
+pub fn can_display_chars(vm: Vm, this: Ref, text: Ref, from: i32, to: i32) -> i32 ! Thrown {
+    let part = try chars_text(vm, text, from, to - from)
+    let at = first_missing(try face_of(vm, this), part)
+    return if at < 0 { -1 } else { from + at }
+}
+
+fn chars_text(vm: Vm, array: Ref, from: i32, count: i32) -> String ! Thrown {
+    var units: List<u16> = []
+    for i in from..from + count { units.push(u16.wrap(try vm.load_c(array, i))) }
+    return text_of_units(units)
+}
+
+//@ java/awt/Font.equals(Ljava/lang/Object;)Z
+pub fn font_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let size = try vm.get_d(this, SIZE)
+    if not vm.is_a(other, AWT_FONT) {
+        return false
+    }
+    let same_name = (try vm.text(vm.peek_r(this, NAME))) == (try vm.text(vm.peek_r(other, NAME)))
+    return same_name and size == vm.peek_d(other, SIZE) and vm.peek_i(this, STYLE) == vm.peek_i(other, STYLE) and vm.peek_r(this, FILE_BYTES) == vm.peek_r(other, FILE_BYTES) and (try turned_by(vm, this)) == (try turned_by(vm, other))
+}
+
+//@ java/awt/Font.hashCode()I
+pub fn font_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try vm.text(try vm.get_r(this, NAME))).java_hash() ^ vm.peek_i(this, STYLE) ^ (try get_size(vm, this))
+}
+
+//@ java/awt/Font.toString()Ljava/lang/String;
+pub fn describe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let text = "{vm.class_name(try vm.class_of(this))}[family={try family_text(vm, this)},name={try vm.text(vm.peek_r(this, NAME))},style={style_text(vm.peek_i(this, STYLE))},size={try get_size(vm, this)}]"
+    return vm.new_text(text)
+}
+
+// How wide and how high text is.
+
+// How far the pen goes on after each letter: whole pixels, unless it's asked for the exact ones.
+fn step_of(face: Face, c: rune, size: f64, exact: bool) -> f64 {
+    let by = if u32(c) < 32 { 0.0 } else { face.advance(c, size) }
+    return if exact { by } else { (by + 0.5).floor() }
+}
+
+fn wide_of(face: Face, text: String, size: f64, exact: bool) -> f64 {
+    var out = 0.0
+    for c in text.runes() { out += step_of(face, c, size, exact) }
+    return out
+}
+
+fn up(v: f64) -> i32 {
+    return i32.saturate((v - 0.05).ceil())
+}
+
+// `FontMetrics`. refs: its font. prims: whether it's exact.
+
+fn new_metrics(vm: mut Vm, font: Ref, exact: bool) -> Ref {
+    let made = vm.new_object(FONT_METRICS_IMPL)
+    vm.put_r(made, 0, font)
+    vm.put_i(made, 0, if exact { 1 } else { 0 })
+    return made
+}
+
+//@ java/awt/Graphics.getFont()Ljava/awt/Font;
+pub fn graphics_font(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, FONT)
+    return if had != NULL { had } else { new_font(mut vm, "Dialog", NULL, 0, 12.0) }
+}
+
+//@ java/awt/Graphics.setFont(Ljava/awt/Font;)V
+pub fn graphics_set_font(vm: mut Vm, this: Ref, font: Ref) ! Thrown {
+    try vm.not_null(this)
+    if font != NULL {
+        vm.put_r(this, FONT, font)
+    }
+}
+
+fn is_exact(vm: mut Vm, g: Ref) -> bool ! Thrown {
+    return (try hint(mut vm, g, "KEY_FRACTIONALMETRICS")) == "VALUE_FRACTIONALMETRICS_ON"
+}
+
+//@ java/awt/Graphics.getFontMetrics()Ljava/awt/FontMetrics;
+pub fn graphics_metrics(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let font = try graphics_font(mut vm, this)
+    return try graphics_metrics_of(mut vm, this, font)
+}
+
+//@ java/awt/Graphics.getFontMetrics(Ljava/awt/Font;)Ljava/awt/FontMetrics;
+pub fn graphics_metrics_of(vm: mut Vm, this: Ref, font: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(font)
+    let exact = try is_exact(mut vm, this)
+    return new_metrics(mut vm, font, exact)
+}
+
+//@ java/awt/FontMetrics.getFont()Ljava/awt/Font;
+pub fn metrics_font(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+fn lines_of(vm: Vm, font: Ref) -> LineMetrics ! Thrown {
+    return (try face_of(vm, font)).line_metrics(try vm.get_d(font, SIZE))
+}
+
+//@ java/awt/FontMetrics.getAscent()I
+//@ java/awt/FontMetrics.getMaxAscent()I
+pub fn metrics_ascent(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return up((try lines_of(vm, try vm.get_r(this, 0))).ascent)
+}
+
+//@ java/awt/FontMetrics.getDescent()I
+//@ java/awt/FontMetrics.getMaxDescent()I
+pub fn metrics_descent(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return up(-(try lines_of(vm, try vm.get_r(this, 0))).descent)
+}
+
+//@ java/awt/FontMetrics.getLeading()I
+pub fn metrics_leading(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return up((try lines_of(vm, try vm.get_r(this, 0))).line_gap)
+}
+
+//@ java/awt/FontMetrics.getHeight()I
+pub fn metrics_height(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return (try metrics_ascent(vm, this)) + (try metrics_descent(vm, this)) + (try metrics_leading(vm, this))
+}
+
+fn metrics_wide(vm: Vm, this: Ref, text: String) -> f64 ! Thrown {
+    let font = try vm.get_r(this, 0)
+    return wide_of(try face_of(vm, font), text, vm.peek_d(font, SIZE), vm.peek_i(this, 0) != 0)
+}
+
+//@ java/awt/FontMetrics.stringWidth(Ljava/lang/String;)I
+pub fn string_width(vm: mut Vm, this: Ref, text: Ref) -> i32 ! Thrown {
+    if text == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "str is null")
+    }
+    return i32.saturate((try metrics_wide(vm, this, try vm.text(text))) + 0.5)
+}
+
+//@ java/awt/FontMetrics.charWidth(C)I
+pub fn char_width(vm: Vm, this: Ref, c: u16) -> i32 ! Thrown {
+    return i32.saturate((try metrics_wide(vm, this, text_of_units([c]))) + 0.5)
+}
+
+//@ java/awt/FontMetrics.charWidth(I)I
+pub fn point_width(vm: Vm, this: Ref, c: i32) -> i32 ! Thrown {
+    let one = rune.try_from(u32.wrap(c)) else return 0
+    var text = String()
+    text.push(one)
+    return i32.saturate((try metrics_wide(vm, this, text)) + 0.5)
+}
+
+//@ java/awt/FontMetrics.charsWidth([CII)I
+pub fn chars_width(vm: Vm, this: Ref, chars: Ref, from: i32, count: i32) -> i32 ! Thrown {
+    return i32.saturate((try metrics_wide(vm, this, try chars_text(vm, chars, from, count))) + 0.5)
+}
+
+//@ java/awt/FontMetrics.getFontRenderContext()Ljava/awt/font/FontRenderContext;
+pub fn metrics_context(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let exact = try vm.get_i(this, 0)
+    let made = vm.new_object(FONT_RENDER_CONTEXT)
+    vm.put_i(made, 1, exact)
+    return made
+}
+
+//@ java/awt/FontMetrics.getStringBounds(Ljava/lang/String;Ljava/awt/Graphics;)Ljava/awt/geom/Rectangle2D;
+pub fn metrics_bounds(vm: mut Vm, this: Ref, text: Ref, _graphics: Ref) -> Ref ! Thrown {
+    let font = try vm.get_r(this, 0)
+    let whole = try vm.text(text)
+    let a1 = vm.peek_i(this, 0) != 0
+    return try bounds_of(mut vm, font, whole, a1)
+}
+
+// Around text from where the pen begins, on its baseline.
+fn bounds_of(vm: mut Vm, font: Ref, text: String, exact: bool) -> Ref ! Thrown {
+    let lines = try lines_of(vm, font)
+    let wide = wide_of(try face_of(vm, font), text, vm.peek_d(font, SIZE), exact)
+    let made = vm.new_object(FLOAT_RECTANGLE)
+    try set_frame(mut vm, made, 0.0, -lines.ascent, wide, lines.height())
+    return made
+}
+
+// `FontRenderContext`. prims: whether text is smooth, and whether it's exact.
+
+//@ java/awt/font/FontRenderContext.<init>(Ljava/awt/geom/AffineTransform;ZZ)V
+pub fn context_init(vm: mut Vm, this: Ref, _by: Ref, smooth: bool, exact: bool) {
+    vm.put_i(this, 0, if smooth { 1 } else { 0 })
+    vm.put_i(this, 1, if exact { 1 } else { 0 })
+}
+
+//@ java/awt/font/FontRenderContext.<init>(Ljava/awt/geom/AffineTransform;Ljava/lang/Object;Ljava/lang/Object;)V
+pub fn context_init_hints(vm: mut Vm, this: Ref, by: Ref, smooth: Ref, exact: Ref) ! Thrown {
+    var said: List<bool> = []
+    for one in [smooth, exact] {
+        let name = if one == NULL or vm.class_at(one) != HINT_VALUE { String() } else { try vm.text(vm.peek_r(one, 0)) }
+        said.push(name == "VALUE_TEXT_ANTIALIAS_ON" or name == "VALUE_FRACTIONALMETRICS_ON")
+    }
+    context_init(mut vm, this, by, said[0], said[1])
+}
+
+//@ java/awt/font/FontRenderContext.isAntiAliased()Z
+pub fn context_is_smooth(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 0)) != 0
+}
+
+//@ java/awt/font/FontRenderContext.usesFractionalMetrics()Z
+pub fn context_is_exact(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, 1)) != 0
+}
+
+//@ java/awt/Graphics2D.getFontRenderContext()Ljava/awt/font/FontRenderContext;
+pub fn graphics_context(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let smooth = try is_smooth(mut vm, this)
+    let exact = try is_exact(mut vm, this)
+    let made = vm.new_object(FONT_RENDER_CONTEXT)
+    context_init(mut vm, made, NULL, smooth, exact)
+    return made
+}
+
+//@ java/awt/Font.getStringBounds(Ljava/lang/String;Ljava/awt/font/FontRenderContext;)Ljava/awt/geom/Rectangle2D;
+pub fn string_bounds(vm: mut Vm, this: Ref, text: Ref, context: Ref) -> Ref ! Thrown {
+    let whole = try vm.text(text)
+    let exact = try context_is_exact(vm, context)
+    return try bounds_of(mut vm, this, whole, exact)
+}
+
+// `LineMetrics`. prims: the ascent, the descent and what's between lines, floats, and how many letters it's for.
+
+//@ java/awt/Font.getLineMetrics(Ljava/lang/String;Ljava/awt/font/FontRenderContext;)Ljava/awt/font/LineMetrics;
+pub fn line_metrics(vm: mut Vm, this: Ref, text: Ref, _context: Ref) -> Ref ! Thrown {
+    let lines = try lines_of(vm, this)
+    let count = units_of(try vm.text(text)).len()
+    let made = vm.new_object(LINE_METRICS_IMPL)
+    vm.put_f(made, 0, f32.nearest(lines.ascent))
+    vm.put_f(made, 1, f32.nearest(-lines.descent))
+    vm.put_f(made, 2, f32.nearest(lines.line_gap))
+    vm.put_i(made, 3, i32.wrap(count))
+    return made
+}
+
+//@ java/awt/FontMetrics.getLineMetrics(Ljava/lang/String;Ljava/awt/Graphics;)Ljava/awt/font/LineMetrics;
+pub fn metrics_lines(vm: mut Vm, this: Ref, text: Ref, _graphics: Ref) -> Ref ! Thrown {
+    let font = try vm.get_r(this, 0)
+    return try line_metrics(mut vm, font, text, NULL)
+}
+
+//@ java/awt/font/LineMetrics.getAscent()F
+pub fn line_ascent(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, 0)
+}
+
+//@ java/awt/font/LineMetrics.getDescent()F
+pub fn line_descent(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, 1)
+}
+
+//@ java/awt/font/LineMetrics.getLeading()F
+pub fn line_leading(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return try vm.get_f(this, 2)
+}
+
+//@ java/awt/font/LineMetrics.getHeight()F
+pub fn line_height(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return (try vm.get_f(this, 0)) + vm.peek_f(this, 1) + vm.peek_f(this, 2)
+}
+
+//@ java/awt/font/LineMetrics.getNumChars()I
+pub fn line_count(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, 3)
+}
+
+// Drawing.
+
+fn is_smooth(vm: mut Vm, g: Ref) -> bool ! Thrown {
+    let name = try hint(mut vm, g, "KEY_TEXT_ANTIALIASING")
+    return not name.is_empty() and name != "VALUE_TEXT_ANTIALIAS_OFF" and name != "VALUE_TEXT_ANTIALIAS_DEFAULT"
+}
+
+// Text's outlines, from where the pen begins, y down.
+fn outlines(face: Face, text: String, size: f64, exact: bool) -> Path {
+    var p = Path()
+    let scale = size / f64(face.units_per_em())
+    var pen = 0.0
+    for c in text.runes() {
+        if u32(c) >= 32 {
+            let o = face.outline(c)
+            var at: usize = 0
+            var began = false
+            for v in o.verbs {
+                let n: usize = match v {
+                    0 | 1 => 1,
+                    2 => 2,
+                    _ => 3,
+                }
+                var xs = [0.0; 6]
+                for i in 0..n {
+                    xs[2 * i] = pen + f64(o.points[at + 2 * i]) * scale
+                    xs[2 * i + 1] = -f64(o.points[at + 2 * i + 1]) * scale
+                }
+                at += 2 * n
+                match v {
+                    0 => {
+                        if began { p.close() }
+                        began = true
+                        p.go(xs[0], xs[1])
+                    },
+                    1 => p.line(xs[0], xs[1]),
+                    2 => p.curve(xs[0], xs[1], xs[2], xs[3]),
+                    _ => p.long_curve(xs[0], xs[1], xs[2], xs[3], xs[4], xs[5]),
+                }
+            }
+            if began { p.close() }
+        }
+        pen += step_of(face, c, size, exact)
+    }
+    return p
+}
+
+fn draw_text(vm: mut Vm, g: Ref, font: Ref, text: String, x: f64, y: f64) ! Thrown {
+    let exact = try is_exact(mut vm, g)
+    let smooth = try is_smooth(mut vm, g)
+    let p = outlines(try face_of(vm, font), text, vm.peek_d(font, SIZE), exact)
+    let at = after(place_of(vm, g), [1.0, 0.0, 0.0, 1.0, x, y])
+    let turned = try turned_by(vm, font)
+    try fill_ready(mut vm, g, p.turned(after(at, turned)), smooth)
+}
+
+//@ java/awt/Graphics2D.drawString(Ljava/lang/String;FF)V
+pub fn draw_string_at(vm: mut Vm, this: Ref, text: Ref, x: f32, y: f32) ! Thrown {
+    if text == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "String is null")
+    }
+    let font = try graphics_font(mut vm, this)
+    let whole = try vm.text(text)
+    try draw_text(mut vm, this, font, whole, f64(x), f64(y))
+}
+
+//@ java/awt/Graphics.drawString(Ljava/lang/String;II)V
+pub fn draw_string(vm: mut Vm, this: Ref, text: Ref, x: i32, y: i32) ! Thrown {
+    try draw_string_at(mut vm, this, text, f32.nearest(x), f32.nearest(y))
+}
+
+//@ java/awt/Graphics.drawChars([CIIII)V
+pub fn draw_chars(vm: mut Vm, this: Ref, chars: Ref, from: i32, count: i32, x: i32, y: i32) ! Thrown {
+    let whole = try chars_text(vm, chars, from, count)
+    let font = try graphics_font(mut vm, this)
+    try draw_text(mut vm, this, font, whole, f64(x), f64(y))
+}
+
+// `TextLayout`. refs: its text and its font. prims: whether it's exact.
+
+//@ java/awt/font/TextLayout.<init>(Ljava/lang/String;Ljava/awt/Font;Ljava/awt/font/FontRenderContext;)V
+pub fn layout_init(vm: mut Vm, this: Ref, text: Ref, font: Ref, context: Ref) ! Thrown {
+    if font == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Null font passed to TextLayout constructor.")
+    }
+    if text == NULL {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Null string passed to TextLayout constructor.")
+    }
+    if (try vm.text(text)).is_empty() {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Zero length string passed to TextLayout constructor.")
+    }
+    let exact = context != NULL and try context_is_exact(vm, context)
+    vm.put_r(this, 0, text)
+    vm.put_r(this, 1, font)
+    vm.put_i(this, 0, if exact { 1 } else { 0 })
+}
+
+//@ java/awt/font/TextLayout.getAdvance()F
+//@ java/awt/font/TextLayout.getVisibleAdvance()F
+pub fn layout_advance(vm: Vm, this: Ref) -> f32 ! Thrown {
+    let text = try vm.text(try vm.get_r(this, 0))
+    let font = vm.peek_r(this, 1)
+    return f32.nearest(wide_of(try face_of(vm, font), text, vm.peek_d(font, SIZE), vm.peek_i(this, 0) != 0))
+}
+
+//@ java/awt/font/TextLayout.getAscent()F
+pub fn layout_ascent(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return f32.nearest((try lines_of(vm, try vm.get_r(this, 1))).ascent)
+}
+
+//@ java/awt/font/TextLayout.getDescent()F
+pub fn layout_descent(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return f32.nearest(-(try lines_of(vm, try vm.get_r(this, 1))).descent)
+}
+
+//@ java/awt/font/TextLayout.getLeading()F
+pub fn layout_leading(vm: Vm, this: Ref) -> f32 ! Thrown {
+    return f32.nearest((try lines_of(vm, try vm.get_r(this, 1))).line_gap)
+}
+
+//@ java/awt/font/TextLayout.draw(Ljava/awt/Graphics2D;FF)V
+pub fn layout_draw(vm: mut Vm, this: Ref, g: Ref, x: f32, y: f32) ! Thrown {
+    let text = try vm.text(try vm.get_r(this, 0))
+    try vm.not_null(g)
+    let a1 = vm.peek_r(this, 1)
+    try draw_text(mut vm, g, a1, text, f64(x), f64(y))
+}
+
+// `GraphicsEnvironment`.
+
+//@ java/awt/GraphicsEnvironment.getLocalGraphicsEnvironment()Ljava/awt/GraphicsEnvironment;
+pub fn environment(vm: mut Vm) -> Ref {
+    return vm.single(GRAPHICS_ENVIRONMENT)
+}
+
+/// There's no screen, as on most servers.
+//@ java/awt/GraphicsEnvironment.isHeadless()Z
+pub fn is_headless() -> bool {
+    return true
+}
+
+//@ java/awt/GraphicsEnvironment.isHeadlessInstance()Z
+pub fn is_headless_one(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+/// A font from a file is known by its name from then on, unless one of that name is there.
+//@ java/awt/GraphicsEnvironment.registerFont(Ljava/awt/Font;)Z
+pub fn register(vm: mut Vm, this: Ref, font: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if font == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "font cannot be null.")
+    }
+    if vm.peek_r(font, FILE_BYTES) == NULL {
+        return false
+    }
+    let name = try vm.text(vm.peek_r(font, NAME))
+    var all = registered(mut vm)
+    for one in all {
+        if (try vm.text(vm.peek_r(one, NAME))) == name {
+            return false
+        }
+    }
+    all.push(font)
+    vm.set_data(this, Data.Items(Items { list: all }))
+    return true
+}
+
+//@ java/awt/GraphicsEnvironment.getAvailableFontFamilyNames()[Ljava/lang/String;
+pub fn family_names(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var names = LOGICAL.map(|l| String(l)).to_list()
+    for one in registered(mut vm) {
+        let family = try family_text(vm, one)
+        if not names.contains(family) { names.push(family) }
+    }
+    names.sort()
+    var out: List<Ref> = []
+    for name in names { out.push(vm.new_text(name.copy())) }
+    return vm.new_array_of(STRING_ARRAY, out)
+}
+
+//@ java/awt/GraphicsEnvironment.getAllFonts()[Ljava/awt/Font;
+pub fn all_fonts(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var out: List<Ref> = []
+    for name in LOGICAL { out.push(new_font(mut vm, String(name), NULL, 0, 1.0)) }
+    out.extend(registered(mut vm))
+    return vm.new_array_of(FONT_ARRAY, out)
+}

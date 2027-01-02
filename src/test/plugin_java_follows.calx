@@ -1,0 +1,195 @@
+/// Who follows whom, for a converted plugin on a live server (CAL-2839): a mob that follows the food in a player's hand
+/// asks each time it looks for one, a cow every other tick and a goat every twentieth, and an experience orb asks once for
+/// each player it goes to and tells once that it lost them. What a refusal does differs: a cow that follows already stops
+/// at once and asks nobody for a hundred ticks, and a goat goes on. A piglin that fights somebody doesn't let go of them. All of
+/// it as recorded on Paper. A zombie that goes for somebody asks for its way to them, and stays where it is without one.
+module test.plugin_java_follows
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String does
+enable
+  does = "nothing"
+on EntityTargetLivingEntityEvent
+  if Objects.nonNull(e.getTarget())
+    log "aims", e.getEntity().getType(), e.getReason(), e.getTarget().getName(), e.isCancelled()
+  else
+    log "drops", e.getEntity().getType(), e.getReason()
+  end
+  if Mob.class.isInstance(e.getEntity())
+    log "has", (e.getEntity() as Mob).getTarget()
+  end
+  if does.equals("refuse")
+    e.setCancelled(true)
+  end
+  if does.equals("nobody")
+    e.setTarget(null)
+  end
+on EntityPathfindEvent
+  if e.getEntity().getType().equals(EntityType.ZOMBIE)
+    log "seeks", e.getTargetEntity().getName(), e.getLoc().getX()
+    if does.equals("block")
+      e.setCancelled(true)
+    end
+  end
+command block
+  does = "block"
+command refuse
+  does = "refuse"
+command nobody
+  does = "nobody"
+command nothing
+  does = "nothing"
+"#
+
+const COW: str = "aims COW TEMPT Ann false"
+const GOAT: str = "aims GOAT TEMPT Ann false"
+const ORB: str = "aims EXPERIENCE_ORB CLOSEST_PLAYER Ann false"
+
+fn told(s: mut Server, lines: List<str>, ticks: i32) -> List<String> {
+    s.log.clear()
+    for l in lines { s.rig.console(l) }
+    s.rig.tick_n(ticks)
+    s.listen()
+    return s.log.filter(|l| l.starts_with("[follows] ")).map(|l| l.trim_prefix("[follows] ").copy())
+}
+
+fn count(all: List<String>, line: str) -> usize {
+    return all.filter(|l| l == line).len()
+}
+
+// How many of `kind` are within `far` blocks of Ann.
+fn near(s: mut Server, kind: str, far: str) -> bool {
+    return answer_fast(mut s.rig, "execute at Ann if entity @e[type=minecraft:{kind},distance=..{far}]").contains("passed")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Follows.jar")
+    write(jar, plugin_jar("Follows", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "follows.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var s = Server.start(dir.copy())
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    _ = s.join("Ann")
+    s.rig.tick_n(5)
+    s.rig.console("tp Ann 0.5 -60 0.5")
+    s.rig.accept_pending(0)
+    let clear = "kill @e[type=!minecraft:player]"
+    let cow = "summon minecraft:cow 7.5 -60 0.5"
+    let orb = "summon minecraft:experience_orb 5.5 -60 0.5 \{Value:3\}"
+
+    let without = told(mut s, [cow], 20)
+    s.want(count(without, COW) == 0, "a cow and a player without food: {without}")
+
+    // Every other tick, and it comes up to her.
+    let looks = told(mut s, ["item replace entity Ann weapon.mainhand with minecraft:wheat"], 20)
+    s.want(count(looks, COW) >= 8 and count(looks, COW) <= 11, "a cow that sees wheat for a second: {looks}")
+    _ = told(mut s, [], 60)
+    let came = near(mut s, "cow", "3.5")
+    s.want(came, "the cow came to her")
+
+    s.want(count(looks, "has null") == count(looks, COW), "she isn't its target: {looks}")
+
+    // Refused as it follows already, it stops where it is, asks once more and then nobody for a hundred ticks.
+    _ = told(mut s, [clear, "nothing"], 2)
+    _ = told(mut s, [cow], 26)
+    let mobs = s.rig.server.mob_ids_for_test(0)
+    assert(mobs.len() == 1, "one cow: {mobs}")
+    let (_, _, way) = s.rig.server.mob_costs_for_test(0, mobs[0])
+    s.want(not way.is_empty(), "the cow is on its way")
+    _ = told(mut s, ["refuse"], 0)
+    var stops = 0usize
+    for _ in 0..4 {
+        if stops == 0 { stops = count(told(mut s, [], 1), COW) }
+    }
+    let (_, _, rest) = s.rig.server.mob_costs_for_test(0, mobs[0])
+    s.want(stops == 1 and rest.is_empty(), "a cow stops in the tick it's refused in: {stops}, {rest.len()} places to go")
+    stops += count(told(mut s, [], 60), COW)
+    s.want(stops == 2, "a cow that's refused on its way: {stops}")
+    let arrives = near(mut s, "cow", "3")
+    s.want(not arrives, "a cow that's refused on its way comes all the same")
+    let later = told(mut s, [], 60)
+    s.want(count(later, COW) >= 5 and count(later, COW) <= 15, "it asks again after a hundred ticks: {count(later, COW)}")
+
+    // Wheat put away: nobody's asked, and nothing's told.
+    let away = told(mut s, ["item replace entity Ann weapon.mainhand with minecraft:air"], 1)
+    let quiet = told(mut s, [], 30)
+    s.want(away.len() <= 2 and quiet.is_empty(), "wheat put away: {away}, {quiet}")
+    _ = told(mut s, ["item replace entity Ann weapon.mainhand with minecraft:wheat"], 1)
+
+    // A goat looks every twentieth tick. Refused from the start it doesn't come, and refused on its way it goes on.
+    let goat = "summon minecraft:goat 7.5 -60 0.5"
+    _ = told(mut s, [clear, "refuse"], 2)
+    let kept = told(mut s, [goat], 100)
+    let kept_off = near(mut s, "goat", "3")
+    s.want(count(kept, GOAT) >= 4 and count(kept, GOAT) <= 6 and not kept_off, "a goat that's refused: {count(kept, GOAT)}, close {kept_off}")
+    _ = told(mut s, [clear, "nothing"], 2)
+    _ = told(mut s, [goat], 24)
+    let goes_on = told(mut s, ["refuse"], 100)
+    let goat_there = near(mut s, "goat", "3.5")
+    s.want(count(goes_on, GOAT) >= 4 and count(goes_on, GOAT) <= 6 and goat_there, "a goat that's refused on its way: {count(goes_on, GOAT)}, there {goat_there}")
+
+    // Refused, and with nobody in her place.
+    for how in ["refuse", "nobody"] {
+        _ = told(mut s, [clear, how], 2)
+        let asked = told(mut s, [cow], 60)
+        s.want(count(asked, COW) >= 25, "{how}: it's asked again each time: {count(asked, COW)}")
+        let close = near(mut s, "cow", "3.5")
+        s.want(not close, "{how}: the cow came all the same")
+    }
+
+    // An orb asks once.
+    _ = told(mut s, [clear, "nothing"], 2)
+    let goes = told(mut s, [orb], 12)
+    s.want(count(goes, ORB) == 1, "an orb near her: {goes}")
+    _ = told(mut s, [], 60)
+    let left = near(mut s, "experience_orb", "20")
+    s.want(not left, "she took the orb in")
+    _ = told(mut s, ["refuse"], 2)
+    let stays = told(mut s, [orb], 60)
+    s.want(count(stays, ORB) >= 1, "an orb that's refused: {stays}")
+    let (there, close) = (near(mut s, "experience_orb", "8"), near(mut s, "experience_orb", "3"))
+    s.want(there and not close, "a refused orb stays where it is: {there}, {close}")
+    s.want(count(stays, ORB) >= 55, "it asks every tick: {count(stays, ORB)}")
+
+    // Nobody refuses any more: it asks once and comes. And once she's far away it says so, once.
+    let comes = told(mut s, ["nothing"], 4)
+    s.want(count(comes, ORB) == 1, "an orb that may at last: {comes}")
+    let lost = told(mut s, ["tp Ann 35.5 -60 0.5"], 20)
+    s.rig.accept_pending(0)
+    s.want(count(lost, "drops EXPERIENCE_ORB FORGOT_TARGET") == 1, "an orb whose player is gone: {lost}")
+
+    // A piglin picks her once and fights her for as long as she's there: over the ten seconds that a hoglin has for whoever hit it.
+    for l in [clear, "item replace entity Ann weapon.mainhand with minecraft:air", "gamemode survival Ann", "effect give Ann minecraft:resistance infinite 4", "effect give Ann minecraft:regeneration infinite 4"] { s.rig.console(l) }
+    let fights = told(mut s, ["summon minecraft:piglin 39.5 -60 0.5 \{equipment:\{mainhand:\{id:\"minecraft:golden_sword\"\}\},PersistenceRequired:1b,IsImmuneToZombification:1b\}"], 480)
+    s.want(count(fights, "aims PIGLIN CLOSEST_PLAYER Ann false") == 1 and not fights.any(|l| l.starts_with("drops")), "a piglin that fights her: {fights}")
+
+    // A zombie's way to her is asked about, with her as whom it goes for, and refused it doesn't come.
+    let zombie = "summon minecraft:zombie 45.5 -60 0.5 \{equipment:\{head:\{id:\"minecraft:stone_button\"\}\}\}"
+    _ = told(mut s, [clear, "block"], 2)
+    let blocked = told(mut s, [zombie], 100)
+    let kept_back = near(mut s, "zombie", "8")
+    s.want(count(blocked, "seeks Ann 35.0") >= 2 and not kept_back, "a zombie without a way: {blocked}, close {kept_back}")
+    _ = told(mut s, [clear, "nothing"], 2)
+    let seeks = told(mut s, [zombie], 100)
+    let came_up = near(mut s, "zombie", "8")
+    s.want(count(seeks, "seeks Ann 35.0") >= 1 and came_up, "a zombie that may go: {seeks}, close {came_up}")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

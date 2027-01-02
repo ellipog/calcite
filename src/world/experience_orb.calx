@@ -21,9 +21,10 @@ module world.experience_orb
 import nbt.tag.{Tag}
 import random.legacy.{LegacyRandom}
 import server.log.{Entry}
-import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, int_or, short_or}
+import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, stays_invisible, int_or, short_or}
+import world.collision.{Aabb, CollisionBlocks, counted_ground}
 import world.callbacks.{BLOCK_LAND, BLOCK_STEP_ON}
-import world.collision.{Aabb, CollisionBlocks, counted_ground, counted_in}
+import world.collision.{counted_in}
 import world.currents.{InOwn}
 import world.damage.{BYPASSES_INVULNERABILITY, DamageTypes}
 import world.entity_data.{EntityData, floating_data}
@@ -69,6 +70,10 @@ pub struct Follower {
     /// `isInvulnerable`, which a spear's stab passes over, `isInvulnerableToPiercingWeapon`
     /// (CAL-1143).
     pub invulnerable: bool = false
+    /// Whether projectiles fly through them, as a plugin has them not collide (CAL-2835).
+    pub slips: bool = false
+    /// The players they're hidden from, by their entities, whose projectiles fly through them (CAL-2835).
+    pub hidden_from: List<i32> = List<i32>()
     pub pushable: Aabb? = none
     /// Its box where it's pushable, `isPushable`, whatever its team, which a boat moving collides
     /// with, `canVehicleCollide` (CAL-315).
@@ -301,6 +306,12 @@ pub struct ExperienceOrb {
     pub followed: Follower? = none
     /// Whether it's due to look for orbs to take in this tick.
     pub merge_due: bool = false
+    /// Whether plugins are asked as fire sets it alight, as its level sets it each tick (CAL-2835).
+    pub asks_burn: bool = false
+    /// Whether plugins are asked before it follows a player, as its level sets it each tick, and what they said of the
+    /// one they were last asked of (CAL-2839).
+    pub asks_target: bool = false
+    pub follow_left: (i32, i32?)? = none
     /// Its shared flags, on fire and glowing, and whether they changed since its tracker last
     /// sent its data, as an item's (D435).
     pub flags: i8 = 0i8
@@ -575,7 +586,8 @@ impl ExperienceOrb {
         }
         self.named.set_loaded(self.body.air, self.body.custom_name_tag(), self.body.extras.contains("CustomNameVisible"), self.body.extras.contains("Silent"))
         let glowing = self.body.extras.contains("Glowing")
-        let flags = if glowing { self.flags | 64i8 } else { self.flags & 63i8 }
+        let hidden = if stays_invisible(self.body.extras) { 32i8 } else { 0i8 }
+        let flags = (if glowing { self.flags | 64i8 } else { self.flags & 63i8 }) | hidden
         if flags != self.flags {
             self.flags = flags
             self.flags_changed = true
@@ -786,7 +798,7 @@ impl ExperienceOrb {
     pub fn tick_rest<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, blocks: B, players: List<Follower>, away: List<Follower>, sounds: mut List<EntitySound>) {
         let fast = self.air_fast
         self.air_fast = 0u8
-        self.follow(players, away)
+        self.follow(players, away, sounds.len())
         if fast == 3u8 and not self.body.removed and self.body.x == self.fast_x and self.body.y == self.fast_y and self.body.z == self.fast_z {
             let x = self.fast_x
             let y = self.fast_y
@@ -965,10 +977,7 @@ impl ExperienceOrb {
     /// (CAL-611); else its motion's to be sent, `markHurt`, and its health less the whole of it,
     /// cut to a whole number, and with none left it's gone.
     pub fn hurt(mut self, types: DamageTypes, kind: i32, amount: f32, creative: bool) -> bool {
-        if self.body.removed {
-            return false
-        }
-        if self.body.is_invulnerable() and not types.is(kind, BYPASSES_INVULNERABILITY) and not creative {
+        if not self.takes_hurt(types, kind, creative) {
             return false
         }
         self.body.sync_velocity = true
@@ -977,6 +986,11 @@ impl ExperienceOrb {
             self.body.removed = true
         }
         return true
+    }
+
+    /// Whether damage of the kind `kind` hurts it, a player in creative mode's where `creative`.
+    pub fn takes_hurt(self, types: DamageTypes, kind: i32, creative: bool) -> bool {
+        return not self.body.removed and (not self.body.is_invulnerable() or types.is(kind, BYPASSES_INVULNERABILITY) or creative)
     }
 
     // `applyEffectsFromBlocks` along `moves` (D435), as an item's but that nothing makes an orb
@@ -1109,9 +1123,11 @@ impl ExperienceOrb {
                 match e {
                     BlockEffect.Apply(kind) => {
                         if kind == FIRE_IGNITE {
+                            let had = self.body.fire
                             if self.body.fire_ignite(false, 0) {
                                 self.thaw()
                             }
+                            if self.asks_burn and self.body.fire > had { self.act(Acted.Burns(had), sounds.len()) }
                         } else if kind == LAVA_IGNITE {
                             self.body.ignite_for(300)
                             self.thaw()
@@ -1201,7 +1217,9 @@ impl ExperienceOrb {
     // blocks, else the nearest of `players` within 8 who isn't a spectator, if they aren't dead,
     // `getNearestPlayer`; then pulled toward the middle of their eyes' height, the harder the
     // nearer.
-    fn follow(mut self, players: List<Follower>, away: List<Follower>) {
+    // Where plugins are asked, it follows one only once they've let it, which they're asked after its tick, and what
+    // they said goes for one look (CAL-2839).
+    fn follow(mut self, players: List<Follower>, away: List<Follower>, heard: usize) {
         var keep = false
         var px = 0.0
         var py = 0.0
@@ -1263,6 +1281,7 @@ impl ExperienceOrb {
             }
         }
         if not keep {
+            let had: i32? = if has_kept { some(kept_id) } else { none }
             var best = -1.0
             var nearest: usize? = none
             for i in 0..players.len() {
@@ -1278,13 +1297,18 @@ impl ExperienceOrb {
             self.followed = none
             if let i = nearest {
                 if not players[i].spectator and not players[i].dead {
-                    self.followed = some(players[i].copy())
-                    px = players[i].x
-                    py = players[i].y
-                    pz = players[i].z
-                    peyes = players[i].eyes
-                    keep = true
+                    if self.asks_target { self.follow_asked(players, players[i].id, had, heard) } else { self.followed = some(players[i].copy()) }
+                    if let now = self.followed {
+                        px = now.x
+                        py = now.y
+                        pz = now.z
+                        peyes = now.eyes
+                        keep = true
+                    }
                 }
+            } else if self.asks_target and had != none {
+                // Plugins hear once of one who got away, as recorded on Paper (CAL-2839).
+                self.act(Acted.Follows((had, none)), heard)
             }
         }
         if not keep {
@@ -1305,6 +1329,19 @@ impl ExperienceOrb {
         self.body.vx = self.body.vx + (dx / dist) * pull
         self.body.vy = self.body.vy + (dy / dist) * pull
         self.body.vz = self.body.vz + (dz / dist) * pull
+    }
+
+    // It follows whom plugins let it of the player `id`, after `had`, or they're to be asked.
+    fn follow_asked(mut self, players: List<Follower>, id: i32, had: i32?, heard: usize) {
+        if let (asked, left) = self.follow_left.take() {
+            if asked == id and left != none {
+                for p in players {
+                    if some(p.id) == left and not p.spectator and not p.dead { self.followed = some(p.copy()) }
+                }
+                return
+            }
+        }
+        self.act(Acted.Follows((had, some(id))), heard)
     }
 
     // `distanceToSqr` from the player `p`.
@@ -1379,6 +1416,10 @@ fn sync_follower(dst: mut Follower, src: Follower) {
     dst.input_jump = src.input_jump
     dst.server_steers = src.server_steers
     dst.invulnerable = src.invulnerable
+    dst.slips = src.slips
+    if dst.hidden_from != src.hidden_from {
+        dst.hidden_from = src.hidden_from.copy()
+    }
     dst.pushable = src.pushable
     dst.collides = src.collides
     dst.riding = src.riding

@@ -1,0 +1,192 @@
+module jrt.certificate_paths
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.certificates.{der_of, issuer, name_equals, public_key, serial, subject}
+import jrt.classes.{CERTIFICATE_EXCEPTION, CERTIFICATE_PATH, CERT_PATH_VALIDATOR, CERT_PATH_VALIDATOR_EXCEPTION, CHECKED_CHAIN, INVALID_ALGORITHM_PARAMETER_EXCEPTION, NO_SUCH_ALGORITHM_EXCEPTION, NULL_POINTER_EXCEPTION, PATH_RESULT, PKIXPARAMETERS, X509_CERTIFICATE}
+import jrt.iterators.{array_items, gathered}
+import jrt.lists.{fixed_list}
+import jrt.providers.{own_provider}
+import jrt.tls_setup.{anchor_certificate, anchors_of, selector_of}
+import jrt.tls_trust.{is_the_list}
+import jrt.vm.{Vm}
+
+// `CertPathValidator` and what goes with it, as MySQL's own driver checks a server's certificate once more where its settings
+// say `VERIFY_CA`.
+//
+// Nothing here checks a path by itself. The server Calcite runs on has checked the certificate of whoever the plugin is
+// connecting to before the plugin is asked about it (`tls_trust`). So the one path that's valid is that server's, for as
+// long as the plugin is asked, and only if it's among the authorities the plugin names that the check found who signed
+// it. There's no yes to any other path, whatever it is.
+
+// refs of a result: the anchor and the key of the certificate the path is for.
+const BY: usize = 0
+const KEY: usize = 1
+
+// Past a Throwable's: the path. And the place in it, from 0, or -1.
+const WRONG_PATH: usize = 3
+const WRONG_AT: usize = 1
+
+//@ java/security/cert/CertificateFactory.generateCertPath(Ljava/util/List;)Ljava/security/cert/CertPath;
+pub fn new_path(vm: mut Vm, _this: Ref, certificates: Ref) -> Ref ! Thrown {
+    try vm.not_null(certificates)
+    let all = try gathered(mut vm, certificates)
+    for one in all {
+        if one != NULL and vm.is_a(one, X509_CERTIFICATE) { continue }
+        let what = if one == NULL { String("null") } else { vm.class_name(vm.class_at(one)) }
+        fail vm.raise(CERTIFICATE_EXCEPTION, "List is not all X509Certificates: {what}")
+    }
+    let path = vm.new_object(CERTIFICATE_PATH)
+    let list = try fixed_list(mut vm, all)
+    vm.put_r(path, 0, list)
+    return path
+}
+
+//@ java/security/cert/CertPath.getCertificates()Ljava/util/List;
+pub fn path_certificates(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/security/cert/CertPath.getType()Ljava/lang/String;
+pub fn path_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("X.509")
+}
+
+// The validator. refs: its algorithm's name.
+
+//@ java/security/cert/CertPathValidator.getInstance(Ljava/lang/String;)Ljava/security/cert/CertPathValidator;
+pub fn validator(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    if name == NULL { fail vm.raise(NULL_POINTER_EXCEPTION, "null algorithm name") }
+    let text = try vm.text(name)
+    if text.to_lower_root() != "pkix" { fail vm.raise(NO_SUCH_ALGORITHM_EXCEPTION, "{text} CertPathValidator not available") }
+    let made = vm.new_object(CERT_PATH_VALIDATOR)
+    vm.put_r(made, 0, name)
+    return made
+}
+
+//@ java/security/cert/CertPathValidator.getInstance(Ljava/lang/String;Ljava/lang/String;)Ljava/security/cert/CertPathValidator;
+//@ java/security/cert/CertPathValidator.getInstance(Ljava/lang/String;Ljava/security/Provider;)Ljava/security/cert/CertPathValidator;
+pub fn validator_by(vm: mut Vm, name: Ref, provider: Ref) -> Ref ! Thrown {
+    try own_provider(mut vm, provider)
+    return try validator(mut vm, name)
+}
+
+//@ java/security/cert/CertPathValidator.getDefaultType()Ljava/lang/String;
+pub fn usual_kind(vm: mut Vm) -> Ref {
+    return vm.new_text("PKIX")
+}
+
+//@ java/security/cert/CertPathValidator.getAlgorithm()Ljava/lang/String;
+pub fn validator_kind(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+fn invalid(vm: mut Vm, path: Ref, at: i32, why: str) -> Thrown {
+    let e = vm.new_throwable(CERT_PATH_VALIDATOR_EXCEPTION, why)
+    vm.put_r(e, WRONG_PATH, path)
+    vm.put_i(e, WRONG_AT, at)
+    return Thrown.Ex(e)
+}
+
+// Which of the plugin's anchors the server's own check found the path to lead to, or null if they aren't the ones it went by:
+// the plugin has to name everybody that check trusted, so that it can't have been by one the plugin doesn't.
+fn found_by(vm: mut Vm, anchors: List<Ref>, path: List<Ref>) -> Ref ! Thrown {
+    // Java's own manager that was asked for that server, with the plugin's own list or null for the system's.
+    let manager = vm.peek_r(vm.single(CHECKED_CHAIN), 1)
+    let roots = if manager == NULL { NULL } else { vm.peek_r(manager, 0) }
+    var named: List<(Ref, List<u8>)> = []
+    for a in anchors {
+        let certificate = try anchor_certificate(vm, a)
+        if certificate != NULL { named.push((a, try der_of(vm, certificate))) }
+    }
+    if roots == NULL {
+        for (a, der) in named { if is_the_list(der) { return a } }
+        return NULL
+    }
+    for one in try array_items(vm, roots) {
+        let der = try der_of(vm, one)
+        if not named.any(|n| n.1 == der) { return NULL }
+    }
+    // The one that signed the last of them, or is it.
+    let last = path[path.len() - 1]
+    let signer = try issuer(mut vm, last)
+    for (a, _) in named {
+        let certificate = try anchor_certificate(vm, a)
+        let its = try subject(mut vm, certificate)
+        if try name_equals(vm, its, signer) { return a }
+    }
+    return if named.is_empty() { NULL } else { named[0].0 }
+}
+
+//@ java/security/cert/CertPathValidator.validate(Ljava/security/cert/CertPath;Ljava/security/cert/CertPathParameters;)Ljava/security/cert/CertPathValidatorResult;
+pub fn validate(vm: mut Vm, this: Ref, path: Ref, parameters: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let certificates = try vm.items(try vm.get_r(path, 0))
+    if parameters == NULL or not vm.is_a(parameters, PKIXPARAMETERS) {
+        fail vm.raise(INVALID_ALGORITHM_PARAMETER_EXCEPTION, "inappropriate params, must be an instance of PKIXParameters")
+    }
+    let anchors = try anchors_of(mut vm, parameters)
+    let checked = vm.peek_r(vm.single(CHECKED_CHAIN), 0)
+    let is_checked = checked != NULL and not certificates.is_empty() and (try der_of(vm, try vm.load_r(checked, 0))) == try der_of(vm, certificates[0])
+    if not is_checked {
+        fail invalid(mut vm, path, -1, "Calcite can only check the certificate of a server the plugin is connecting to, and by the list it was connected with")
+    }
+    let anchor = try found_by(mut vm, anchors, certificates)
+    if anchor == NULL { fail invalid(mut vm, path, -1, "Path does not chain with any of the trust anchors") }
+    let selector = try selector_of(vm, parameters)
+    if selector != NULL and (try (vm.hooks.selects)(mut vm, selector, certificates[0])) == 0 {
+        fail invalid(mut vm, path, 0, "target certificate constraints check failed")
+    }
+    let key = try public_key(mut vm, certificates[0])
+    let made = vm.new_object(PATH_RESULT)
+    vm.put_r(made, BY, anchor)
+    vm.put_r(made, KEY, key)
+    return made
+}
+
+//@ java/security/cert/PKIXCertPathValidatorResult.getTrustAnchor()Ljava/security/cert/TrustAnchor;
+pub fn result_anchor(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, BY)
+}
+
+//@ java/security/cert/PKIXCertPathValidatorResult.getPublicKey()Ljava/security/PublicKey;
+pub fn result_key(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, KEY)
+}
+
+//@ java/security/cert/CertPathValidatorException.getCertPath()Ljava/security/cert/CertPath;
+pub fn exception_path(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, WRONG_PATH)
+}
+
+/// Where in the path it is, or -1 if that isn't known.
+//@ java/security/cert/CertPathValidatorException.getIndex()I
+pub fn exception_index(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return if (try vm.get_r(this, WRONG_PATH)) == NULL { -1 } else { vm.peek_i(this, WRONG_AT) }
+}
+
+// `X509CertSelector`, by the one thing about a certificate that anybody was seen to ask for. refs: its serial number, or null.
+
+//@ java/security/cert/X509CertSelector.<init>()V
+pub fn selector_init(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/security/cert/X509CertSelector.setSerialNumber(Ljava/math/BigInteger;)V
+pub fn select_serial(vm: mut Vm, this: Ref, number: Ref) ! Thrown {
+    try vm.set_r(this, 0, number)
+}
+
+//@ java/security/cert/X509CertSelector.getSerialNumber()Ljava/math/BigInteger;
+pub fn selected_serial(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ java/security/cert/X509CertSelector.match(Ljava/security/cert/Certificate;)Z
+pub fn selects(vm: mut Vm, this: Ref, certificate: Ref) -> bool ! Thrown {
+    let wanted = try vm.get_r(this, 0)
+    if certificate == NULL or not vm.is_a(certificate, X509_CERTIFICATE) { return false }
+    if wanted == NULL { return true }
+    let its = try serial(mut vm, certificate)
+    return (try (vm.hooks.equals)(mut vm, wanted, its)) != 0
+}

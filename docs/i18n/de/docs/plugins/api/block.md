@@ -30,7 +30,7 @@ Ergebnis: `u32`. Die Laufzeit-ID des Blockzustands.
 
 ## block_set
 
-Setzt den Blockzustand an einer Position wie `setBlock` mit `flags` in Vanilla. Die Änderung erfolgt am Ende des aufrufenden Schritts und nur bei Erfolg. Bei Fehlerrückgabe, Laufzeitfehler oder Zeitüberschreitung ändert sich nichts. Die Änderungen werden in der Reihenfolge der Aufrufe übernommen. Weder der Aufruf selbst noch spätere Handler desselben Schritts können sie bereits auslesen. Der Aufruf liefert `out_of_region` für eine andere Welt oder eine Position außerhalb der aufrufenden Region, `bad_argument` für eine Position oberhalb oder unterhalb der Welt, einen ungültigen Zustand oder ein unbekanntes Flag, `not_found` bei einem nicht vollständig geladenen Chunk und `budget_exceeded` bei mehr als 32,768 Blöcken pro Aufruf einschließlich seiner Dienste. `wrong_phase` gilt für Aufrufe aus `mob_ai`, `combat`, `block_rules` oder einem Berechtigungsprovider. Verbietet der Schutzbereich eines anderen Plugins die Änderung (`world_guards_set`), bleibt der Block unverändert.
+Setzt den Blockzustand an einer Position wie `setBlock` mit `flags` in Vanilla. Die Änderung erfolgt am Ende des aufrufenden Schritts und nur bei Erfolg. Bei Fehlerrückgabe, Laufzeitfehler oder Zeitüberschreitung ändert sich nichts. Die Änderungen werden in der Reihenfolge der Aufrufe übernommen. Weder der Aufruf selbst noch spätere Handler desselben Schritts können sie bereits auslesen. Der Aufruf liefert `out_of_region` für eine andere Welt oder eine Position außerhalb der aufrufenden Region, `bad_argument` für eine Position oberhalb oder unterhalb der Welt, einen ungültigen Zustand oder ein unbekanntes Flag, `not_found` bei einem nicht vollständig geladenen Chunk und `budget_exceeded` bei mehr als 32,768 Blöcken pro Aufruf einschließlich seiner Dienste oder mehr als 262,144 im Bereich `server`. `wrong_phase` gilt für Aufrufe aus `mob_ai`, `combat`, `block_rules` oder einem Berechtigungsprovider. Verbietet der Schutzbereich eines anderen Plugins die Änderung (`world_guards_set`), bleibt der Block unverändert.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -566,3 +566,104 @@ int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `state` | `u32` | Die Laufzeit-ID des Blockzustands, der ausprobiert wird. |
 
 Ergebnis: `u32`. Bits von `BlockCheck`.
+
+## block_look
+
+Biom, Licht, Redstone-Signale und Klima eines Blocks und ob ein Zustand dort Bestand hätte. Es gilt der Stand der Welt während des Aufrufs. Änderungen des Aufrufs an Blöcken sind also nicht enthalten. Liefert dasselbe wie `block_get`, wenn der Block nicht lesbar ist, auch oberhalb und unterhalb der Welt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 699 | 1.193 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position in dieser Region. |
+| `state` | `u32` | Der Zustand, für den `stands` gilt. |
+
+Ergebnis: [`layout:BlockLook`](types.md#blocklook). Seine Eigenschaften.
+
+## block_act
+
+Macht etwas mit einem Block, wie das Spiel es tut, am Ende des aufrufenden Schritts und in der Reihenfolge der vom Aufruf gesetzten Blöcke. Liefert dasselbe wie `block_set` und `bad_argument` für alles, was hier nicht steht. Ohne `console` liefert `data` `denied` für dieselben Blöcke wie `block_entity_nbt_merge`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 700 | 1.193 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position in dieser Region. |
+| `act` | `bytes` | Ein NBT-Compound, dessen `act` sagt, was geschieht. `break` zerbricht den Block mit dem Gegenstand `tool`, der entfallen kann, und lässt die enthaltene Flüssigkeit zurück: mit den Drops für das Werkzeug, wenn `drop` 1 ist, mit Partikeln und Geräusch, wenn `effect` es ist, und mit Erfahrung, wenn `experience` es ist. `drops` und `contents`, die entfallen können, sind Listen von Gegenständen, die anstelle der Drops und des Inhalts fallen, für ein Plugin, das seine eigenen Handler schon darüber informiert hat. `drop_data` und `contents_data` enthalten, was jeder davon bekommt, wie `drop_data` von `block_break`. Ist der Block beim Zerbrechen ein anderer oder enthält er etwas anderes, werden alle vier ignoriert. `meal` benutzt Knochenmehl an der Seite `face`: 0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten. `tick`, `random_tick` und `fluid_tick` geben ihm den jeweiligen Tick. `data` gibt seiner Blockentität alle Daten aus `data` anstelle der vorhandenen. `event` zeigt dort das Weltereignis `event` mit `data` oder mit dem Lied der Schallplatte `record`. `biome` gibt ihm das Biom mit dem Registereintrag `biome`. `work` lässt ihn tun, wofür er da ist, je nach `what`: `ring` läutet eine Glocke an der Seite `face`, `play` und `stop` starten und stoppen die Platte in einem Plattenspieler, `eject` wirft sie aus, `bloom` lässt einen Sculk-Katalysator `charge` Sculk, höchstens 32000, von der Stelle `at` aus verbreiten, einem Int-Array aus x, y und z, `shriek` lässt einen Sculk-Kreischer den Spieler `by` warnen, und `wobble` lässt einen verzierten Krug wackeln, als käme etwas hinein, oder mit `face` 1, als käme nichts hinein. `by` ist das Handle einer Entität und kann bei einer Glocke entfallen. `lid` hält den Deckel einer Truhe, eines Fasses oder einer Shulkerkiste bei `open` 1 offen, als hätte ein weiterer Spieler sie geöffnet, und lässt ihn bei 0 los. `neighbor` meldet ihm, dass sich der Nachbarblock mit dem früheren Zustand `state` geändert hat. `place` lässt ihn tun, was er tut, wenn er den Zustand `state` ersetzt. `placed` lässt ihn tun, was er nach dem Setzen aus dem Gegenstand `item` tut, der entfallen kann: die andere Hälfte eines Betts oder einer Tür setzen oder einen Verstärker seinen Eingang prüfen lassen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## block_drops
+
+Was ein Block beim Abbau fallen ließe, ohne ihn abzubauen. Zufälliges wird jedes Mal neu ausgelost. Liefert dasselbe wie `block_get`, wenn der Block nicht lesbar ist, `budget_exceeded`, wenn es nicht hineinpasst, und `bad_argument` für einen ungültigen Zustand.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 701 | 1.193 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position in dieser Region. |
+| `state` | `u32` | Der Zustand des Blocks. |
+| `how` | `bytes` | Ein NBT-Compound: `tool`, der dabei benutzte Gegenstand, `entity`, das Handle dessen, der abbaut, `data`, die Daten der Blockentität, und `contents`, 1, um auch den Inhalt zu erfahren. Jedes kann entfallen. Als Daten gelten dann die dort vorhandenen, wenn der Block dort steht. |
+
+Ergebnis: `bytes`. Ein NBT-Compound, dessen `items` die Gegenstände sind. Auf Wunsch sind `contents` die Gegenstände, die ein Behälter dort beim Zerbrechen verstreuen würde, in der Reihenfolge und den Teilen, in denen sie fallen. Es fehlt bei jedem anderen Block, bei noch nicht ausgewürfelter Beute und wenn ein an einen Spieler gebundener Gegenstand darin ist.
+
+## block_outline
+
+Der Umriss eines Blockzustands, wie ihn ein Spieler beim Ansehen sieht. Woran man anstößt, steht in `block_facts`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 707 | 1.193 | server | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `state` | `u32` | Der Zustand. |
+| `x` | `i32` | X des Blocks. Es verschiebt manche Pflanzen. |
+| `z` | `i32` | Die Z-Koordinate des Blocks. |
+
+Ergebnis: `bytes`. Die unterste und oberste Ecke jedes seiner Quader innerhalb des Blocks, je sechs `f64` in Little-Endian-Reihenfolge.
+
+## block_update
+
+Tut, was das Setzen des dort stehenden Blocks mit `flags` täte, ohne ihn zu setzen, am Ende des aufrufenden Schritts: Die Nachbarn erfahren von der Änderung, Spieler mit diesem Chunk erhalten den Block, und ohne `known_shape` nehmen die Blöcke ringsum ihre Form neu an. Direkt nachdem `block_set` diesen Block gesetzt hat, übernimmt dieser die Flags. Der Block wird also einmal mit allen gesetzt, der ersetzte Block tut aber nicht, was er sonst beim Verschwinden tut. Liefert dasselbe wie `block_set`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 734 | 1.193 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position in dieser Region. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Was getan wird. |
+
+Gibt bei Erfolg 0 zurück.

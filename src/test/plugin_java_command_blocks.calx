@@ -1,0 +1,143 @@
+/// Command blocks that run a converted plugin's commands, on a live server (CAL-2835, D2902): the plugin is
+/// told which block or minecart it was, what it says is the block's last output, and a name of the game's that
+/// the plugin took is the plugin's there too (D2906). `ServerCommandEvent` comes before each of them, and
+/// `UnknownCommandEvent` for one nobody has.
+module test.plugin_java_command_blocks
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+command ring
+  log "ring", sender.getName(), sender.isOp(), sender.hasPermission("bells.ring")
+  sender.sendMessage("rang")
+command where
+  BlockCommandSender from = sender as BlockCommandSender
+  log "where", from.getBlock().getX(), from.getBlock().getY(), from.getBlock().getType()
+command cart
+  CommandMinecart from = sender as CommandMinecart
+  log "cart", from.getType(), from.isValid()
+  sender.sendMessage("rolled")
+command give
+  log "the plugin's own"
+on ServerCommandEvent
+  log "asks", e.getSender().getName(), e.getCommand()
+  if e.getCommand().equals("ring never")
+    e.setCancelled(true)
+  end
+  if e.getCommand().equals("ring old")
+    e.setCommand("/where")
+  end
+on UnknownCommandEvent
+  log "unknown", e.getSender().getName(), e.getCommandLine()
+"#
+
+/// The plugin logged exactly these lines since.
+fn logged(s: mut Server, want: List<str>, what: str) {
+    s.rig.tick_n(3)
+    s.listen()
+    let fine_1 = s.faults.is_empty()
+    let said_1: String = "{what}: faults: {s.faults}"
+    s.want(fine_1, said_1)
+    let got = s.log.map(|l| l.trim_prefix("[bells] ").copy())
+    let fine_2 = got == want.map(|w| String(w))
+    let said_2: String = "{what}: {got}"
+    s.want(fine_2, said_2)
+    s.log.clear()
+}
+
+/// Puts an always active command block with this command at 2 100 0, which runs it once.
+fn runs(s: mut Server, command: str, more: str = "") {
+    _ = answer_fast(mut s.rig, "setblock 2 100 0 air")
+    _ = answer_fast(mut s.rig, "setblock 2 100 0 command_block\{Command:\"{command}\",auto:1b{more}\}")
+    s.rig.tick_n(3)
+}
+
+fn block(s: mut Server, path: str) -> String {
+    return answer_fast(mut s.rig, "data get block 2 100 0 {path}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Bells.jar")
+    write(jar, plugin_jar("Bells", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "bells.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "fill -3 99 -3 3 99 3 stone", "fill -3 100 -3 3 104 3 air", "tp Ann 0.5 100 0.5"] { s.rig.console(line) }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+
+    runs(mut s, "ring a b")
+    logged(mut s, ["asks @ ring a b", "ring @ true true"], "a command block")
+    let fine_3 = block(mut s, "LastOutput").contains("rang")
+    let said_3: String = "what it said is there: {block(mut s, "LastOutput")}"
+    s.want(fine_3, said_3)
+    let fine_4 = block(mut s, "SuccessCount").contains("1")
+    let said_4: String = "and that it worked: {block(mut s, "SuccessCount")}"
+    s.want(fine_4, said_4)
+    runs(mut s, "/where")
+    logged(mut s, ["asks @ /where", "where 2 100 COMMAND_BLOCK"], "it knows which")
+    runs(mut s, "execute as @p at @s run bells:ring")
+    logged(mut s, ["asks @ execute as @p at @s run bells:ring", "ring Ann true true"], "through execute, after its namespace")
+    runs(mut s, "give @p stone 2")
+    logged(mut s, ["asks @ give @p stone 2", "the plugin's own"], "a name of the game's that the plugin took")
+    runs(mut s, "minecraft:give @p stone 2")
+    logged(mut s, ["asks @ minecraft:give @p stone 2"], "the game's after its own")
+    let stones = answer_fast(mut s.rig, "clear Ann stone 0")
+    let fine_5 = stones.contains("Found 2 ")
+    let said_5: String = "the game gave it: {stones}"
+    s.want(fine_5, said_5)
+    runs(mut s, "bells:give")
+    logged(mut s, ["asks @ bells:give", "the plugin's own"], "the plugin's of that name")
+    runs(mut s, "ring", more: ",CustomName:\"Bell\"")
+    logged(mut s, ["asks Bell ring", "ring Bell true true"], "one with a name")
+    runs(mut s, "ring old")
+    logged(mut s, ["asks @ ring old", "where 2 100 COMMAND_BLOCK"], "one the plugin has run something else")
+    // One that's cancelled hasn't worked, says nothing and hasn't run at any time, as recorded.
+    runs(mut s, "ring never")
+    logged(mut s, ["asks @ ring never"], "one the plugin stops")
+    let never = block(mut s, "SuccessCount")
+    s.want(never.contains(" 0"), "it didn't work: {never}")
+    for path in ["LastOutput", "LastExecution"] {
+        let nothing = block(mut s, path)
+        s.want(nothing.contains("no elements"), "it has no {path}: {nothing}")
+    }
+    runs(mut s, "nothere at all")
+    logged(mut s, ["asks @ nothere at all", "unknown @ nothere at all"], "a command nobody has")
+    let missing = block(mut s, "LastOutput")
+    s.want(missing.contains("command.unknown.command"), "the block is told: {missing}")
+
+    _ = answer_fast(mut s.rig, "setblock -2 99 0 redstone_block")
+    _ = answer_fast(mut s.rig, "setblock -2 100 0 activator_rail[powered=true]")
+    _ = answer_fast(mut s.rig, "summon command_block_minecart -1.5 100.1 0.5 \{Command:\"cart\"\}")
+    s.rig.tick_n(6)
+    s.listen()
+    let fine_6 = s.log.any(|l| l.contains("cart COMMAND_BLOCK_MINECART true")) and s.log.any(|l| l.contains("asks @ cart"))
+    let said_6: String = "a minecart: {s.log}"
+    s.want(fine_6, said_6)
+    let output = answer_fast(mut s.rig, "data get entity @e[type=command_block_minecart,limit=1] LastOutput")
+    let fine_7 = output.contains("rolled")
+    let said_7: String = "what it was told: {output}"
+    s.want(fine_7, said_7)
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

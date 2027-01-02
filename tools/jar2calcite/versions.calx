@@ -1,0 +1,646 @@
+module tools.jar2calcite.versions
+
+import std.fs.{read}
+import std.zip.{Zip}
+import tools.jar2calcite.classfile.{ClassFile, names_in, read_class}
+import tools.jar2calcite.flow.{Names}
+import tools.jar2calcite.loaders.{shown_text}
+import tools.jar2calcite.program.{Program, owner_of}
+
+// Which of what's missing is only for other versions of Minecraft, so that it says nothing of how a plugin
+// does on this one. A plugin that calls Minecraft's own classes has a helper for each version it knows, and
+// takes the one for the server it's on. The rest of them can run as far as the converter can tell, and what
+// they call would drown what's really missing. Two kinds of it are told apart, and only where it's certain:
+//
+// What this version hasn't got either, so a plugin that gets to it fails on Paper in the same way. That's a
+// class of Bukkit's that isn't there any more, or what a plugin calls that's on no page of the Javadoc, a
+// member of a class of Minecraft's or CraftBukkit's whose type names a class that isn't there, any member of
+// a class of the plugin's that extends or implements such a one, what only classes of it use that Java can't use
+// at all for want of another (`verify.calx`), and what neither Minecraft's own class has nor anything above it, be
+// that Java's or a library's. The same goes for what isn't in a class of a library of the server's that Paper was
+// asked about, such as authlib's `GameProfile`.
+//
+// Paper adds some to Minecraft's classes. Most of that says so by its name or its type, and still counts as
+// missing. The little with a plain name that plugins are known to call is in the library or in `PLAINLY_ADDED`. A
+// plugin nobody has seen may call another, so the report says which of them it has only from Minecraft's jar. Of
+// 370 names that plugins call and Minecraft's own classes haven't got, Paper had 14.
+//
+// What only a helper for an older version calls, where the plugin has one for this one by the same name but
+// for the version, `v1_21_R7` beside `v26_1` or `v26_3` beside `v26_4`, and nothing but choosing one gets to the
+// older one: no class for this version extends it or calls it, and neither does one without a version, but for
+// making one of it.
+//
+// The vanilla server's jar is only looked at for whether a class has a member of a name and type, and
+// nothing of it is kept or told. Without it on the machine more counts as missing, and the report says so.
+
+/// What starts the classes of the server that a version can have or not have.
+const GAMES: [str; 2] = ["net/minecraft/", "org/bukkit/craftbukkit/"]
+/// What starts the classes that are in its own jar.
+const IN_JAR: [str; 2] = ["net/minecraft/", "com/mojang/math/"]
+/// The first two numbers of this version, and which second ones an older one has, `1.7` to `1.21`.
+const NOW: str = "26"
+const NOWS_SECOND: i64 = 4
+const OLDEST: i64 = 7
+const NEWEST: i64 = 21
+/// What a member that Paper adds to a class of Minecraft's most often has in its name, in small letters, or a type of it
+/// in its own.
+const ADDED: [str; 5] = ["$", "bukkit", "spigot", "paper", "adventure"]
+const ADDED_WITH: [str; 7] = ["org/bukkit/", "org/spigotmc/", "io/papermc/", "com/destroystokyo/", "ca/spottedleaf/", "net/kyori/", "net/md_5/"]
+/// Those with a plain name that plugins call and the library hasn't got.
+const PLAINLY_ADDED: [(str, str, str); 2] = [
+    ("net/minecraft/server/level/TicketType", "POST_TELEPORT", "Lnet/minecraft/server/level/TicketType;"),
+    ("net/minecraft/world/level/material/FluidState", "is", "(Lnet/minecraft/world/level/material/Fluid;)Z"),
+]
+const JAVAS: [str; 2] = ["java/", "javax/"]
+/// Classes of the server's own libraries, and all that's public in each on this version, as Paper says when
+/// a plugin asks it by reflection.
+const TOLD: [(str, str); 2] = [
+    ("com/mojang/authlib/GameProfile", "<init> id name properties equals hashCode toString"),
+    ("com/mojang/authlib/properties/Property", "<init> name value signature hasSignature isSignatureValid equals hashCode toString"),
+]
+/// What plugins ask classes of Bukkit's and CraftBukkit's for and Paper said it hasn't got, neither there nor in the class of an
+/// object of theirs. One that's there with another type has its own here.
+const ABSENT: [(str, str); 15] = [
+    ("io/papermc/paper/plugin/configuration/PluginMeta", "isFoliaSupported"),
+    ("org/bukkit/Material", "getKeyOrNull"),
+    ("org/bukkit/Server", "getRegionTPS"),
+    ("org/bukkit/World", "getChunkAtIfLoaded"),
+    ("org/bukkit/craftbukkit/block/data/CraftBlockData", "fromData"),
+    ("org/bukkit/craftbukkit/command/VanillaCommandWrapper", "<init>(Lnet/minecraft/commands/Commands;Lcom/mojang/brigadier/tree/CommandNode;)V"),
+    ("org/bukkit/craftbukkit/entity/CraftEntity", "blockPermInst"),
+    ("org/bukkit/craftbukkit/entity/CraftHumanEntity", "blockPermInst"),
+    ("org/bukkit/craftbukkit/inventory/CraftItemStack", "asNMSTemplate"),
+    ("org/bukkit/craftbukkit/inventory/CraftRecipe", "toMinecraft toNMS toNMSOptional"),
+    ("org/bukkit/craftbukkit/profile/CraftPlayerProfile", "<init>(Lnet/minecraft/server/players/NameAndId;)V"),
+    ("org/bukkit/entity/Entity", "getTamer"),
+    ("org/bukkit/entity/Player$Spigot", "getLocale"),
+    ("org/bukkit/entity/Villager", "getGossipDecayTime setGossipDecayTime"),
+    ("org/bukkit/plugin/PluginManager", "listeners"),
+]
+/// The recipes of CraftBukkit's, which have the names of `CraftRecipe` that are above.
+const RECIPES: str = "org/bukkit/craftbukkit/inventory/Craft"
+/// Packages of Bukkit's and of its libraries that `paper.txt` has every class of that's there.
+const LISTED: [str; 2] = ["org/bukkit/", "net/md_5/bungee/api/"]
+/// How `Program.missing` says that something is looked for by its name.
+pub const BY_NAME: str = " it looks for by name"
+
+pub fn is_games(name: String) -> bool {
+    return GAMES.any(|g| name.starts_with(g))
+}
+
+/// Writes down which of what's missing is for other versions.
+pub fn sort_out(p: mut Program, server: Names, game: mut Game?) {
+    var (gone, by_jar) = (Set<String>(), Set<String>())
+    for (what, _) in p.missing {
+        if is_gone(what, server) or on_no_page(p, what, server) or cannot_load(p, what, server) or only_in_refused(p, what) {
+            gone.insert(what.copy())
+        } else if lacked_by_game(p, what, server, mut game) {
+            gone.insert(what.copy())
+            by_jar.insert(what.copy())
+        }
+    }
+    p.gone = gone
+    p.gone_by_jar = by_jar
+    p.for_older = for_older(p)
+    p.game_absent = game == none and lacks_a_word(p)
+}
+
+// Whether something counts as missing that has to do with Minecraft's own classes, of which only its jar
+// can say more.
+fn lacks_a_word(p: Program) -> bool {
+    for (what, _) in p.missing {
+        if p.gone.contains(what) {
+            continue
+        }
+        if what.contains("net/minecraft/") {
+            return true
+        }
+        if let id = p.class_ids.get(owner_of(what)) {
+            if p.classes[usize.wrap(id)].above.any(|up| p.classes[usize.wrap(up)].name.starts_with("net/minecraft/")) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Whether only classes that Java can't use get to it.
+fn only_in_refused(p: Program, what: String) -> bool {
+    if p.refused.is_empty() {
+        return false
+    }
+    let places = p.places.find(what) else return false
+    for place in places {
+        let dot = place.find_last(".") else return false
+        let id = p.class_ids.get(place[..dot].copy()) else return false
+        if not p.is_refused(id) {
+            return false
+        }
+    }
+    return not places.is_empty()
+}
+
+// Whether what's missing is of a class of the plugin's that can't be there on this version.
+fn cannot_load(p: Program, what: String, server: Names) -> bool {
+    let id = p.class_ids.get(owner_of(what)) else return false
+    let c = p.classes[usize.wrap(id)].copy()
+    let is_own = if let Plugin(_) = c.origin { true } else { false }
+    return is_own and c.above.any(|up| is_games(p.classes[usize.wrap(up)].name) and server.lacks(p.classes[usize.wrap(up)].name))
+}
+
+// Whether what's called is on no page of the Javadoc and not in the jar Paper has a class from, for the class and all
+// above it. By reflection there's more to find.
+fn on_no_page(p: Program, what: String, server: Names) -> bool {
+    let end = what.find("(") ?? (what.find(":") ?? 0)
+    let dot = what[..end].find_last(".") else return false
+    let (owner, name) = (what[..dot].copy(), what[dot + 1..end].copy())
+    var left: List<String> = [owner.copy()]
+    var seen = Set<String>()
+    var is_known = false
+    while let class = left.pop() {
+        if class.is_empty() or seen.contains(class) or (class == "java/lang/Object" and class != owner) {
+            continue
+        }
+        seen.insert(class.copy())
+        var file: usize? = none
+        if let id = p.class_ids.get(class) {
+            if let Plugin(k) = p.classes[usize.wrap(id)].origin { file = some(k) }
+            for up in p.classes[usize.wrap(id)].above { left.push(p.classes[usize.wrap(up)].name.copy()) }
+        } else if let i = p.lib.by_name.get(class) {
+            left.push(p.lib.classes[i].super_name.copy())
+            left.extend(p.lib.classes[i].interfaces.copy())
+        }
+        if let k = file {
+            // One that's there and can't be converted, such as a native one.
+            if p.files[k].methods.any(|m| m.name == name) or p.files[k].fields.any(|f| f.name == name) { return false }
+            is_known = is_known or p.world.is_papers(p.sources[k])
+        } else {
+            let page = server.whole.find(class) else return false
+            if page.may_have(name) { return false }
+            is_known = true
+        }
+        // Nobody inherits a constructor.
+        if name == "<init>" {
+            break
+        }
+    }
+    return is_known
+}
+
+fn is_listed(class: String) -> bool {
+    return LISTED.any(|l| class.starts_with(l)) and not is_games(class)
+}
+
+// Whether Paper said that it hasn't got it, on any of the classes it's looked for on.
+fn is_absent(what: String) -> bool {
+    let (owner, name, desc) = parts_of(what) else return false
+    return owner.split(" or ").all(|one| {
+        let class = if one.starts_with(RECIPES) and one.ends_with("Recipe") { "{RECIPES}Recipe" } else { one.copy() }
+        ABSENT.any(|a| class == a.0 and a.1.split(" ").any(|word| word == name or word == "{name}{desc}"))
+    })
+}
+
+// Whether this version certainly hasn't got a member either.
+fn is_gone(what: String, server: Names) -> bool {
+    let owner = owner_of(what)
+    // A class of Bukkit's by itself, which has dots in its name, or what's called on one.
+    let first = what.split(" ")[0].trim_suffix(",").copy()
+    let class = if first.contains("/") { owner.copy() } else { first.replace(".", "/") }
+    let types = if let at = what.find("(") { what[at..].copy() } else if let (_, desc) = what.split_once(":") { desc.copy() } else { String() }
+    // It can be looked for on any of several.
+    let any_of = class.split(" or ")
+    if any_of.all(|c| is_listed(c) and server.lacks(c)) or (is_listed(class) and names_in(types).any(|n| is_listed(n) and server.lacks(n))) {
+        return true
+    }
+    if is_absent(what) {
+        return true
+    }
+    let told = TOLD.find(|t| owner == t.0)
+    if told == none and not is_games(owner) {
+        return false
+    }
+    let (_, name, desc) = parts_of(what) else return false
+    if let (_, all) = told {
+        return not all.split(" ").any(|word| name == word)
+    }
+    return names_in(desc).any(|n| is_games(n) and server.lacks(n))
+}
+
+// What's missing by its class, its name and its type, which is empty where only the name is looked for.
+fn parts_of(what: String) -> (String, String, String)? {
+    let end = what.find("(") ?? (what.find(":") ?? (what.find(",") ?? what.len()))
+    let dot = what[..end].find_last(".") else return none
+    let desc = if what.ends_with(BY_NAME) { String() } else { what[end..].trim_prefix(":").copy() }
+    return some((what[..dot].copy(), what[dot + 1..end].copy(), desc))
+}
+
+// Whether it's a member of a class of Minecraft's, or of one of the plugin's below such a class, that neither the class
+// has in Minecraft's own jar nor anything above it, and that doesn't look like one of those Paper adds.
+fn lacked_by_game(p: Program, what: String, server: Names, game: mut Game?) -> bool {
+    let (owner, name, desc) = parts_of(what) else return false
+    let small = name.to_lower_root()
+    if PLAINLY_ADDED.any(|a| owner == a.0 and name == a.1 and desc == a.2) {
+        return false
+    }
+    if ADDED.any(|a| small.contains(a)) or names_in(desc).any(|n| ADDED_WITH.any(|a| n.starts_with(a))) {
+        return false
+    }
+    if let jar = mut game {
+        // Looked for on any of these, so it's one that none of them has.
+        for one in owner.split(" or ") {
+            if not reaches_game(p, one) or jar.can_have(p, server, one, name, desc) {
+                return false
+            }
+        }
+        return true
+    }
+    return false
+}
+
+// Whether a class is one of Minecraft's, or one of the plugin's that is below one.
+fn reaches_game(p: Program, class: String) -> bool {
+    if IN_JAR.any(|j| class.starts_with(j)) {
+        return true
+    }
+    let id = p.class_ids.get(class) else return false
+    let c = p.classes[usize.wrap(id)].copy()
+    let is_own = if let Plugin(_) = c.origin { true } else { false }
+    return is_own and c.above.any(|up| p.classes[usize.wrap(up)].name.starts_with("net/minecraft/"))
+}
+
+/// Whether Minecraft's own jar has what's missing by exactly that name and type, for the table of `needs.calx`. Of
+/// something that's looked for by its name only, any of its classes with one by that name will do.
+pub fn has_exactly(p: Program, server: Names, game: mut Game?, what: String) -> bool {
+    let (owner, name, desc) = parts_of(what) else return false
+    if let jar = mut game {
+        for one in owner.split(" or ") {
+            if jar.at.contains(one) and jar.can_have(p, server, one, name, desc) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// What a class file has: its members by name, and by name and type, and what's right above it.
+struct Has {
+    members: Set<String> = Set()
+    above: List<String>
+}
+
+fn has_of(c: ClassFile) -> Has {
+    var out = Has { above: c.interfaces.copy() }
+    out.above.push(c.super_name.copy())
+    for m in c.methods {
+        out.members.insert(m.name.copy())
+        out.members.insert("{m.name}{m.desc}")
+    }
+    for f in c.fields {
+        out.members.insert(f.name.copy())
+        out.members.insert("{f.name}:{f.desc}")
+    }
+    return out
+}
+
+// The vanilla server's jar, to look up what a class of it has (D30).
+pub struct Game {
+    bundle: Zip
+    jar: Zip
+    at: Map<String, usize>
+    read: Map<String, Has> = Map()
+    // Those jars of its libraries that were looked into, by the first two words of what they're called.
+    libraries: Map<String, List<Zip>> = Map()
+    // What the converter's library has of Java's own classes, by class and name.
+    javas: Set<String> = Set()
+}
+
+pub fn open_game(file: String) -> Game? {
+    if file.is_empty() {
+        return none
+    }
+    let ok(bytes) = read(file) else return none
+    let ok(bundle) = Zip.open(bytes) else return none
+    // The server is a jar in the one that's downloaded.
+    let place = bundle.entries().position(|e| e.name.starts_with("META-INF/versions/") and e.name.ends_with(".jar")) else return none
+    let ok(inner) = bundle.read(place) else return none
+    let ok(jar) = Zip.open(inner) else return none
+    var at = Map<String, usize>()
+    for (i, e) in jar.entries().enumerate() {
+        if IN_JAR.any(|j| e.name.starts_with(j)) and e.name.ends_with(".class") {
+            at.insert(e.name.trim_suffix(".class").copy(), i)
+        }
+    }
+    return some(Game { bundle: bundle, jar: jar, at: at })
+}
+
+impl Game {
+    /// Whether a class or anything above it has the member, or may have it, as something above it isn't known. Without a
+    /// type it's any member by the name.
+    fn can_have(mut self, p: Program, server: Names, class: String, name: String, desc: String) -> bool {
+        let member = if desc.is_empty() or desc.starts_with("(") { "{name}{desc}" } else { "{name}:{desc}" }
+        var left: List<String> = [class.copy()]
+        var seen = Set<String>()
+        while let next = left.pop() {
+            if next.is_empty() or seen.contains(next) {
+                continue
+            }
+            seen.insert(next.copy())
+            if JAVAS.any(|j| next.starts_with(j)) {
+                if self.java_can_have(p, server, next, name) {
+                    return true
+                }
+                if let i = p.lib.by_name.get(next) {
+                    left.push(p.lib.classes[i].super_name.copy())
+                    left.extend(p.lib.classes[i].interfaces.copy())
+                }
+                continue
+            }
+            if not self.read.contains(next) {
+                let c = self.find(p, next) else return true
+                self.read.insert(next.copy(), has_of(c))
+            }
+            let it = self.read.find(next) else return true
+            if it.members.contains(member) {
+                return true
+            }
+            // Nobody inherits a constructor.
+            if name == "<init>" {
+                break
+            }
+            left.extend(it.above.copy())
+        }
+        return false
+    }
+
+    /// Whether one of Minecraft's own classes is an interface, or none if its jar has no such class.
+    pub fn is_interface(mut self, class: String) -> bool? {
+        if not self.at.contains(class) {
+            return none
+        }
+        let bytes = self.bytes_of(class) else return none
+        let ok(c) = read_class(bytes) else return none
+        return some(c.is_interface())
+    }
+
+    // Java's own classes are in no jar here. Of one with a page in the Javadoc it's known what it has, by name.
+    fn java_can_have(mut self, p: Program, server: Names, class: String, name: String) -> bool {
+        let page = server.whole.find(class) else return true
+        if page.may_have(name) {
+            return true
+        }
+        if self.javas.is_empty() {
+            for (key, _) in p.lib.functions {
+                if JAVAS.any(|j| key.starts_with(j)) {
+                    let end = key.find("(") ?? (key.find(":") ?? key.len())
+                    self.javas.insert(key[..end].copy())
+                }
+            }
+            for h in p.lib.hooks {
+                self.javas.insert("{h.owner}.{h.name}")
+            }
+        }
+        return self.javas.contains("{class}.{name}")
+    }
+
+    // A class of the plugin's, of Minecraft's, or of a library that comes with it.
+    fn find(mut self, p: Program, class: String) -> ClassFile? {
+        if let id = p.class_ids.get(class) {
+            if let Plugin(k) = p.classes[usize.wrap(id)].origin {
+                return some(p.files[k].copy())
+            }
+        }
+        let bytes = self.bytes_of(class) else return none
+        let ok(c) = read_class(bytes) else return none
+        return some(c)
+    }
+
+    fn bytes_of(mut self, class: String) -> List<u8>? {
+        if let at = self.at.get(class) {
+            let ok(bytes) = self.jar.read(at) else return none
+            return some(bytes)
+        }
+        // The libraries' jars are in folders by who makes them, which most start their packages with too.
+        let words = class.split("/")
+        if words.len() < 3 {
+            return none
+        }
+        let maker = "{words[0]}/{words[1]}"
+        if not self.libraries.contains(maker) {
+            var jars: List<Zip> = []
+            for (i, e) in self.bundle.entries().enumerate() {
+                if e.name.starts_with("META-INF/libraries/{maker}/") and e.name.ends_with(".jar") {
+                    let ok(inner) = self.bundle.read(i) else continue
+                    let ok(jar) = Zip.open(inner) else continue
+                    jars.push(jar)
+                }
+            }
+            self.libraries.insert(maker.copy(), jars)
+        }
+        for jar in self.libraries[maker] {
+            if let at = jar.find("{class}.class") {
+                let ok(bytes) = jar.read(at) else return none
+                return some(bytes)
+            }
+        }
+        return none
+    }
+}
+
+/// A class that's named after a version of Minecraft, or is in a package that is.
+struct Marked {
+    /// Its name up to the version, and with it.
+    stem: String
+    family: String
+    /// Its second number if the first is this version's, or -1 without one, and none for an older version.
+    second: i64?
+}
+
+impl Marked {
+    /// Whether it's for this version. One for 26.3 is too, unless there's one beside it for 26.4, whose stem `exact` has.
+    fn is_now(self, exact: Set<String>) -> bool {
+        let n = self.second else return false
+        return n < 0 or n >= NOWS_SECOND or not exact.contains(self.stem)
+    }
+}
+
+fn is_digit(b: u8) -> bool {
+    return b >= b'0' and b <= b'9'
+}
+
+// The number at a place in a name, and where it ends.
+fn number_at(name: String, from: usize) -> (i64, usize)? {
+    var end = from
+    while end < name.len() and is_digit(name.byte_at(end)) and end < from + 9 {
+        end += 1
+    }
+    if end == from {
+        return none
+    }
+    return some((i64.parse(name[from..end]) ?? 0, end))
+}
+
+// What a name has of a version: `v1_21_R7`, `1_20_6`, `26_1`, `26_R1` or `26_Common`.
+fn marked(name: String) -> Marked? {
+    for i in 0..name.len() {
+        let starts = is_digit(name.byte_at(i)) and (i == 0 or not is_digit(name.byte_at(i - 1))) and (i < 2 or name.byte_at(i - 1) != b'_' or not is_digit(name.byte_at(i - 2)))
+        if not starts {
+            continue
+        }
+        let (first, after) = number_at(name, i) else continue
+        if after >= name.len() or name.byte_at(after) != b'_' {
+            continue
+        }
+        var end = after
+        var second: i64? = none
+        if name[i..after] == NOW {
+            second = some(if let (n, _) = number_at(name, after + 1) { n } else { -1 })
+        } else {
+            let (n, over) = number_at(name, after + 1) else continue
+            if first != 1 or n < OLDEST or n > NEWEST {
+                continue
+            }
+            end = over
+        }
+        while end < name.len() and name.byte_at(end) == b'_' {
+            let at = if end + 1 < name.len() and name.byte_at(end + 1) == b'R' { end + 2 } else { end + 1 }
+            let (_, over) = number_at(name, at) else break
+            end = over
+        }
+        return some(Marked { stem: name[..i].copy(), family: name[..end].copy(), second: second })
+    }
+    return none
+}
+
+/// Which helpers get to which, by their names up to the version.
+struct Helpers {
+    /// The stems of those that have one for exactly this version.
+    exact: Set<String>
+    /// The older ones that something else than choosing one gets to.
+    used: Set<String> = Set()
+    /// The older ones that an older one gets to.
+    by_older: Map<String, List<String>> = Map()
+}
+
+impl Helpers {
+    fn meets(mut self, from: String, to: String, chooses: bool) {
+        let it = marked(to) else return
+        if it.is_now(self.exact) {
+            return
+        }
+        if let by = marked(from) {
+            if by.family == it.family {
+                return
+            }
+            if not by.is_now(self.exact) {
+                if not self.by_older.contains(by.family) {
+                    self.by_older.insert(by.family.copy(), [])
+                }
+                self.by_older[by.family].push(it.family)
+                return
+            }
+        } else if chooses {
+            return
+        }
+        self.used.insert(it.family)
+    }
+
+    // What the used ones get to is used too.
+    fn spread(mut self) {
+        var left: List<String> = []
+        for f in self.used {
+            left.push(f.copy())
+        }
+        while let next = left.pop() {
+            let those = if let all = self.by_older.find(next) { all.copy() } else { continue }
+            for f in those {
+                if not self.used.contains(f) {
+                    self.used.insert(f.copy())
+                    left.push(f.copy())
+                }
+            }
+        }
+    }
+}
+
+fn helpers_of(p: Program, exact: Set<String>) -> Helpers {
+    var out = Helpers { exact: exact.copy() }
+    let names = p.classes.map(|c| shown_text(c.name))
+    for (i, c) in p.classes.enumerate() {
+        if let Plugin(_) = c.origin {
+            if c.parent >= 0 {
+                out.meets(names[i], names[usize.wrap(c.parent)], false)
+            }
+            for up in c.interfaces {
+                out.meets(names[i], names[usize.wrap(up)], false)
+            }
+        }
+    }
+    for f in p.functions {
+        let from = shown_text(p.files[f.class].name)
+        for b in f.body.blocks {
+            for s in b.stmts {
+                match s.op {
+                    New(name) => out.meets(from, shown_text(name), true),
+                    ClassOf(name) => out.meets(from, shown_text(name), true),
+                    Call(_, m, _) => out.meets(from, shown_text(m.owner), m.name == "<init>"),
+                    GetField(m, _) => out.meets(from, shown_text(m.owner), false),
+                    PutField(m, _, _) => out.meets(from, shown_text(m.owner), false),
+                    GetStatic(m) => out.meets(from, shown_text(m.owner), false),
+                    PutStatic(m, _) => out.meets(from, shown_text(m.owner), false),
+                    MakeLambda(l, _) => out.meets(from, shown_text(l.target.owner), l.target.name == "<init>"),
+                    _ => {},
+                }
+            }
+        }
+    }
+    out.spread()
+    return out
+}
+
+// What's missing that only helpers for older versions need which the plugin has no use for here.
+fn for_older(p: Program) -> Set<String> {
+    var out = Set<String>()
+    if p.missing.is_empty() { return out }
+    // Those there's one of for this version, of all in the jars, whether something gets to it or not.
+    var (now, exact) = (Set<String>(), Set<String>())
+    for name in p.world.all_names() {
+        if let m = marked(shown_text(name)) {
+            if let n = m.second {
+                now.insert(m.stem.copy())
+                if n == NOWS_SECOND { exact.insert(m.stem) }
+            }
+        }
+    }
+    var may: List<(String, List<Marked>)> = []
+    for (what, _) in p.missing {
+        if not p.gone.contains(what) {
+            if let all = older_ones(p, what, exact) {
+                may.push((what.copy(), all))
+            }
+        }
+    }
+    if may.is_empty() {
+        return out
+    }
+    let helpers = helpers_of(p, exact)
+    for (what, all) in may {
+        if all.all(|m| now.contains(m.stem) and not helpers.used.contains(m.family)) {
+            out.insert(what.copy())
+        }
+    }
+    return out
+}
+
+// The older versions' helpers that need something, if nothing else does.
+fn older_ones(p: Program, what: String, exact: Set<String>) -> List<Marked>? {
+    var out: List<Marked> = []
+    let places = p.places.find(what) else return none
+    for place in places {
+        let m = marked(owner_of(place)) else return none
+        if m.is_now(exact) {
+            return none
+        }
+        out.push(m)
+    }
+    return if out.is_empty() { none } else { some(out) }
+}

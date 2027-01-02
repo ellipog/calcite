@@ -124,6 +124,9 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_enchantment_seed(player)` | Odczytuje ziarno stołu do zaklinania gracza z początku wywołania. | `wrong_phase` przy braku migawki. `out_of_region`, `stale_handle`. |
 | `player_advancement_done(player, id)` | Czy gracz zdobył dany postęp, np. `minecraft:story/root`. Funkcja zwraca `false` tylko dla znanego postępu, którego gracz jeszcze nie zdobył. | `bad_argument` dla nieprawidłowego identyfikatora, `not_found` dla nieznanego postępu. `wrong_phase`, jeśli migawka jest niedostępna. `out_of_region`, `stale_handle`. |
 | `player_advancement(player, id)` | Stan gracza w jednym postępie z czasem zaliczenia każdego kryterium. Interpretuje go `AdvancementProgress.read`: zobacz [Postępy](#advancements). | `bad_argument`, `not_found`, `budget_exceeded`, `unsupported`, `out_of_region`, `stale_handle`. |
+| `advancement_ids()`, `advancement_read(id)` | ID wszystkich postępów oraz dane jednego z nich: nazwa, kryteria i wymagania, miejsce w drzewie i sposób wyświetlania. Zakres serwera z `whole_world`. W regionie to samo podają `advancement_list` i `advancement_info`: zobacz [Postępy](#advancements). | `not_found` dla nieistniejącego postępu, `wrong_phase` w każdym innym zakresie. |
+| `advancement_load(id, json, keep)`, `advancement_remove(id)` | Dodawanie postępu podczas działania serwera i usuwanie go z tego, co zachowuje świat. Jest dostępny od razu, więc jedno wywołanie może go dodać, przyznać i znów usunąć, a gracz zobaczy powiadomienie. Znika po `/reload` lub ponownym uruchomieniu, chyba że `keep` zachowało go w świecie. Zakres serwera z `whole_world` i `world_write`. | `conflict`, jeśli ID jest zajęte, `bad_argument`, jeśli nie jest to postęp, `wrong_phase` w każdym innym zakresie. |
+| `player_advancement_read(player, id)`, `player_advancement_change(player, id, criterion, grant)` | Jak daleko gracz jest z postępem i kiedy spełnił każde kryterium, a także przyznanie lub odebranie kryterium. Zakres serwera z `whole_world`. | `not_found` dla nieistniejącego postępu, `stale_handle`, `wrong_phase` w każdym innym zakresie. |
 | `player_entity(player)` | Uchwyt `Entity` bytu gracza, który można przekazać do `entity_snapshot`. Traci ważność po odrodzeniu gracza, zmianie świata lub opuszczeniu serwera. | `unsupported`, jeśli byt gracza jeszcze nie istnieje. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | Ekwipunek gracza dostępny na czas tego wywołania. Zobacz [Ekwipunki](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | Indeks slotu wybranego na pasku szybkiego dostępu, od `0` do `8`. Numeracja odpowiada slotom paska w `player_inventory`. | `out_of_region`, `stale_handle`. |
@@ -220,6 +223,31 @@ Natywna wtyczka może też zmieniać stan w swojej [instancji live](live-instanc
 Do obliczania poziomów i punktów doświadczenia służy moduł `calcite.experience`. Funkcja `spendable(xp)` zwraca liczbę punktów, które gracz może wydać, `to_reach(level)` liczbę punktów potrzebnych do osiągnięcia danego poziomu, a `needed(level)` liczbę punktów potrzebnych do przejścia z danego poziomu na następny. Funkcja `from_points(points)` zwraca strukturę `ExperienceStatus` odpowiadającą podanej liczbie punktów. Funkcja `spend(ctx, player, points)` pobiera punkty tylko wtedy, gdy gracz ma ich wystarczająco dużo, i zwraca informację, czy się to udało. Używaj jej tylko raz na gracza w ramach jednego wywołania wtyczki, bo nie widzi jeszcze zmian oczekujących w kolejce. Funkcja `drop_points(ctx, world, at, points)` tworzy we wskazanym miejscu kule doświadczenia o podanej łącznej wartości.
 
 Teleportacja wywołuje zdarzenie `"player_teleport"`. Pole `cause` wskazuje jej przyczynę. Może to być polecenie, enderperła, owoc refrenusu, portal lub wtyczka.
+
+## Gracze bez klienta {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` tworzy gracza, którym nikt nie gra, dla wtyczki z `whole_world` i `world_write`. `with` to złożony tag NBT: `at`, czyli miejsce jako trzy wartości double, oraz w razie potrzeby `yaw`, `pitch`, `textures` i `signature` skórki, `options`, czyli złożony tag z danymi czynności o tej nazwie, a także `address` i `port`, które `get_client` podaje potem jako miejsce, z którego się łączy.
+
+To gracz jak każdy inny: na liście, w świecie, cel dla mobów, wliczany przy spaniu i do `max-players`, choć zmieści się także na pełnym serwerze. Chunki wokół niego pozostają wczytane. Nie ma logowania, więc nie są sprawdzane ani bany, ani biała lista, a gracz za każdym razem zaczyna od nowa, bez zapisanych danych poza statystykami i postępami. Prawdziwy gracz może mieć taką samą nazwę. `player_by_name` i polecenia znajdują wtedy tego, kto pojawił się pierwszy.
+
+Wszyscy widzą, że dołącza. `"player_join"` następuje po zakończeniu wywołania. Aby odróżnić takich graczy od innych, sprawdź, czy odpowiedź [odczytu](entities.md#looks) `get_client` zawiera `made`.
+
+Twoja wtyczka daje mu ticki, najwyżej jeden na tick serwera. Bez nich stoi w miejscu, także w powietrzu:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+W tym ticku gracz spada, pływa i jest popychany. Z `forward` idzie. `click` sprawia, że używa, uderza i kopie, `options` ustawia to, co klient powiedziałby o sobie, np. zasięg widoczności, a `leave` każe mu wyjść. [Poradnik o bytach](entities.md#acts) podaje dane każdej czynności. Upadek nie zadaje mu obrażeń, chyba że zada je twoja wtyczka, i nigdy nie wywołuje on `"player_move"` ani `"player_slot_change"`, bo te pochodzą od klienta.
+
+Wychodzi, gdy twoja wtyczka zostaje wyłączona lub przeładowana, oraz przed restartem na gorąco. Jednocześnie może ich być 1000.
 
 ## Blokowanie graczy {#player-bans}
 
@@ -329,6 +357,33 @@ Wtyczka otrzymuje uprawnienie `session_op`, jeśli poprosi o nie w manifeście, 
 Od API 1.112 wtyczka z uprawnieniem `world_write` może zapewnić graczowi w swoim regionie rozejm z drużyną z tablicy wyników. Na przykład po wywołaniu `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` strażnicy przepuszczą gościa. Moby i stojaki na zbroję z tej drużyny są uznawane za sojuszników, gdy gra to sprawdza, między innymi przy wyborze celu i atakach zamaszystych. Większość mobów, które już ścigają gracza, odpuszcza. Nie oddają, gdy gracz je zrani, a zwierzęta gracza nie są objęte rozejmem. Drużyna gracza, PvP i zasady bezpośrednich obrażeń pozostają bez zmian. Jeśli brakuje drużyny, reguła zadziała dopiero po utworzeniu drużyny o tej nazwie.
 
 Użyj klucza z przestrzeni nazw swojej wtyczki o długości do 128 bajtów. Ten sam klucz zastępuje regułę. Gracz może mieć naraz cztery reguły, licząc ze wszystkich wtyczek. Piąta zwraca `budget_exceeded`. Kolejne wersje mogą pozwolić na więcej. `player_ally_rules(player)` zwraca reguły wtyczki jako tag złożony NBT w formacie sieciowym, na przykład `{"camp:visit": {team: "keepers"}}`, z uwzględnieniem oczekujących zmian z tego wywołania. Kolejne wersje mogą dodać pola. `player_remove_ally_rule(player, key)` usuwa jedną regułę. Nieudane wywołanie odrzuca własne zmiany. Reguły wygasają po rozłączeniu gracza, zatrzymaniu lub przeładowaniu wtyczki albo ponownym uruchomieniu serwera.
+
+## Tablica wyników, listy i ustawienia {#the-scoreboard-the-lists-and-the-settings}
+
+Wymagają one manifestu z API 1.193. Zmiany następują po powrocie z wywołania, a odczyty nie pokazują ich wcześniej. Zmieniać może tylko instancja globalna, a `access_read` i `server_settings` działają też w regionie.
+
+| Wywołanie | Działanie | Błędy |
+| --- | --- | --- |
+| `scoreboard_read()` | Tablica wyników świata jako NBT zapisywane przez grę: `Objectives`, `PlayerScores`, `DisplaySlots` i `Teams`. Tylko dla wtyczki z `whole_world`. | `wrong_phase` dla innych. |
+| `scoreboard_change(changes)` | Wykonuje kolejno listę zmian, bez komunikatów na czacie. Każda to złożony tag z `op` z poniższej tabeli. Wymaga `world_write`. | `bad_layout` dla wszystkiego poza listą złożonych tagów. |
+| `access_read(list)` | Operatorzy, biała lista, zablokowani gracze lub zablokowane adresy IP, według `AccessList`. Wymaga `moderation`. | `bad_argument` dla innej listy. |
+| `access_change(list, entry, add)` | Dodaje wpis, także w miejsce istniejącego, lub go usuwa i zapisuje listę. `uuid` lub `ip` określa, kogo dotyczy. Nikt nie jest powiadamiany ani rozłączany. Wymaga `moderation`. | `bad_argument` bez poprawnego `uuid` lub `ip`. |
+| `server_settings()` | Ustawienia, z którymi serwer teraz działa, według nazw w `server.properties`. | |
+| `server_set_setting(name, value)` | Zmienia ustawienie i zapisuje je w `server.properties`. Wymaga `console`. | `not_found` dla ustawienia wymagającego ponownego uruchomienia. `bad_argument` dla niedozwolonej wartości. |
+
+To, czego nie ma w zmianie, pozostaje bez zmian, a nieistniejący cel lub drużyna zostaje utworzona. Pusty złożony tag usuwa `format` lub `display_name` wyniku.
+
+| `op` | Pola |
+| --- | --- |
+| `objective` | `name`, `criteria` dla nowego, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, np. `sidebar`, i `objective`, puste, aby nie pokazywać żadnego |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format` i `locked`, 0, aby odblokować wyzwalacz |
+| `reset` | `holder` i `objective`, puste dla wszystkich |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` od 0 do 15 lub -1 dla żadnego, `friendly_fire`, `see_friendly_invisibles` oraz `name_tags`, `death_messages` i `collision` z numerami używanymi przez grę, 0 dla zawsze i 1 dla nigdy |
+| `remove_team` | `name` |
+| `join` | `holder` i `name` drużyny |
+| `leave` | `holder` |
 
 ## Tytuły, jedzenie i książki {#titles-food-and-books}
 

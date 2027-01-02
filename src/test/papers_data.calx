@@ -1,0 +1,187 @@
+/// What plugins kept in Paper's own files of a world stays there as Calcite saves it (D3143): the values of entities, of a player, of a chunk and of a block
+/// entity, which Paper has as `BukkitValues`, `ChunkBukkitValues` and `PublicBukkitValues`. Nobody here reads them, and no plugin is on this server, but once
+/// they're gone nothing brings them back. The world is made by a server, gets the values as Paper would have put them in, and is then opened, changed and saved.
+module test.papers_data
+
+import nbt.tag.{Accounter, Tag}
+import server.link.{Link}
+import server.log.{Entry}
+import std.fs.{list, make_dir_all}
+import std.net.{Net}
+import storage.region.{Compression}
+import storage.regions.{RegionStorage, encode_tag}
+import storage.world.{read_compressed, write_compressed}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server_on, stopped}
+import test.support.kept_players.{keep}
+import world.pos.{ChunkPos}
+
+const FOLDER: str = "build/hostile/papers_data/world"
+// The file Paper keeps a world's own values in, which nothing here has to do with.
+const WORLDS_OWN: str = "build/hostile/papers_data/world/dim0/data/paper/persistent_data_container.dat"
+const WHERE: ChunkPos = ChunkPos { x: 0, z: 0 }
+
+// A plugin's values, with one of every kind Paper's can have.
+fn values() -> Tag {
+    var inner = JavaHashMap<String, Tag>()
+    inner.insert(String("early:inside"), Tag.Byte(1i8))
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("early:text"), Tag.Str("kept"))
+    m.insert(String("early:number"), Tag.Int(7))
+    m.insert(String("early:long"), Tag.Long(-9000000000i64))
+    m.insert(String("early:part"), Tag.Double(0.25))
+    m.insert(String("early:bytes"), Tag.ByteArray([1i8, -2i8]))
+    m.insert(String("early:box"), Tag.Compound(inner))
+    m.insert(String("early:list"), Tag.List([Tag.Str("a"), Tag.Str("b")]))
+    return Tag.Compound(m)
+}
+
+// Changes the record of the chunk at 0 0 in `kind`, `region` or `entities`.
+fn change(kind: str, how: fn(JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag>) {
+    var lines = List<Entry>()
+    var storage = RegionStorage.new("{FOLDER}/dim0/{kind}", false)
+    let Tag.Compound(was) = storage.read(WHERE, mut lines)! ?? panic("nothing in {kind}") else panic("no compound in {kind}")
+    let root = how(was)
+    storage.write([(WHERE, some(encode_tag(Tag.Compound(root), Compression.Deflate)))], 0, mut lines)!
+    storage.close()!
+}
+
+fn record(kind: str) -> JavaHashMap<String, Tag> {
+    var lines = List<Entry>()
+    var storage = RegionStorage.new("{FOLDER}/dim0/{kind}", false)
+    let Tag.Compound(root) = storage.read(WHERE, mut lines)! ?? panic("nothing in {kind}") else panic("no compound in {kind}")
+    storage.close()!
+    return root.copy()
+}
+
+// Gives each compound in the list `key` of `m` the values as `name`, and what rides on it too.
+fn give(m: mut JavaHashMap<String, Tag>, key: str, name: str) {
+    let Tag.List(all) = of(m, key) else return
+    var out = List<Tag>()
+    for one in all {
+        let Tag.Compound(was) = one else continue
+        var fields = was.copy()
+        fields.insert(String(name), values())
+        if fields.contains("Passengers") { give(mut fields, "Passengers", name) }
+        out.push(Tag.Compound(fields))
+    }
+    m.insert(String(key), Tag.List(out))
+}
+
+// Which of the list `key` of `m` have the values as `name`, by their kind, and which don't.
+fn have(m: JavaHashMap<String, Tag>, key: str, name: str, found: mut List<String>) {
+    let Tag.List(all) = of(m, key) else return
+    for one in all {
+        let Tag.Compound(fields) = one else continue
+        let Tag.Str(kind) = of(fields, "id") else continue
+        found.push("{kind} {if of(fields, name) == values() { "has them" } else { "lost them" }}")
+        have(fields, "Passengers", name, mut found)
+    }
+}
+
+fn player_file() -> String {
+    let at = "{FOLDER}/players/data"
+    let name = list(at)!.find(|n| n.ends_with(".dat")) ?? panic("no player's file in {at}")
+    return "{at}/{name}"
+}
+
+fn opened(v: Vanilla, wipe: bool) -> Rig {
+    let net = Net.new()!
+    var server = open_server_on(v, Link.live(net), String(FOLDER), wipe)
+    keep(mut server, "build/hostile/papers_data")
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    let ann = rig.join("Ann")
+    rig.console("tp Ann 0.5 -60 0.5")
+    rig.tick_n(10)
+    rig.accept_pending(ann)
+    return rig
+}
+
+// What has its values after `when`, and what should: all but those that are `lost`, and one more chest where it was copied.
+fn check(when: str, lost: List<str> = [], copies: usize = 0) {
+    var found = List<String>()
+    have(record("entities"), "Entities", "BukkitValues", mut found)
+    let blocks = record("region")
+    have(blocks, "block_entities", "PublicBukkitValues", mut found)
+    found.push("the chunk {if of(blocks, "ChunkBukkitValues") == values() { "has them" } else { "lost them" }}")
+    var most = Accounter.unlimited()
+    let ann = read_compressed(player_file(), mut most)!
+    let world = read_compressed(WORLDS_OWN, mut most)!
+    found.push("the world {if of(world, "data") == values() { "has them" } else { "lost them" }}")
+    found.push("Ann {if of(ann, "BukkitValues") == values() { "has them" } else { "lost them" }}")
+    found.sort()
+    let want = ["Ann", "minecraft:armor_stand", "minecraft:chest", "minecraft:cow", "minecraft:item", "minecraft:item_frame", "minecraft:minecart", "minecraft:oak_boat", "minecraft:pig", "minecraft:sign", "the chunk", "the world"]
+    println("{when}: {found.join(", ")}")
+    var all = want.map(|w| "{w} {if lost.contains(w) { "lost them" } else { "has them" }}").to_list()
+    for _ in 0..copies { all.push("minecraft:chest has them") }
+    all.sort()
+    assert(found == all, "{when}, something lost what plugins kept in Paper's files: {found}")
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    var rig = opened(v, true)
+    for l in [
+        "summon cow 2.5 -60 4.5 \{NoAI:1b,PersistenceRequired:1b\}", "summon armor_stand 4.5 -60 4.5", "setblock 6 -60 5 stone", "summon item_frame 6 -60 4 \{Facing:2b\}",
+        "summon item 8.5 -60 4.5 \{Item:\{id:\"stone\",count:1\},PickupDelay:32767s,Age:-32768s\}", "summon oak_boat 10.5 -60 4.5", "summon minecart 12.5 -60 4.5 \{Passengers:[\{id:\"pig\",NoAI:1b,PersistenceRequired:1b\}]\}",
+        "setblock 4 -60 8 chest", "setblock 10 -60 8 oak_sign",
+    ] { rig.console(l) }
+    rig.tick_n(5)
+    stopped(mut rig)
+
+    change("entities", with_entities)
+    change("region", with_blocks)
+    var most = Accounter.unlimited()
+    var ann = read_compressed(player_file(), mut most)!
+    ann.insert(String("BukkitValues"), values())
+    write_compressed(Tag.Compound(ann), player_file())!
+    var own_values = JavaHashMap<String, Tag>()
+    own_values.insert(String("data"), values())
+    make_dir_all("{FOLDER}/dim0/data/paper")!
+    write_compressed(Tag.Compound(own_values), WORLDS_OWN)!
+    check("as Paper left them")
+
+    // Everything is changed and saved.
+    var second = opened(v, false)
+    for l in [
+        "data merge entity @e[type=cow,limit=1] \{CustomName:\"Rose\"\}", "damage @e[type=cow,limit=1] 1", "tp @e[type=armor_stand] 5.5 -60 5.5", "setblock 3 -60 3 stone",
+        "item replace block 4 -60 8 container.0 with stone 3", "data merge block 10 -60 8 \{front_text:\{messages:[\"a\",\"b\",\"c\",\"d\"]\}\}", "give Ann stone",
+    ] { second.console(l) }
+    second.tick_n(5)
+    stopped(mut second)
+    check("changed and saved")
+
+    // And once more with nothing done to it but a block.
+    var third = opened(v, false)
+    third.console("setblock 3 -60 3 air")
+    third.tick_n(5)
+    stopped(mut third)
+    check("saved again")
+
+    // What an operator takes away stays away, and a block that's copied has what the other had.
+    var last = opened(v, false)
+    for l in ["clone 4 -60 8 4 -60 8 4 -60 9", "data remove entity @e[type=cow,limit=1] BukkitValues", "data remove block 4 -60 8 PublicBukkitValues"] { last.console(l) }
+    last.tick_n(5)
+    stopped(mut last)
+    check("some taken away", ["minecraft:cow", "minecraft:chest"], 1)
+    println("ok")
+}
+
+// What `m` has as `key`, an empty compound for nothing.
+fn of(m: JavaHashMap<String, Tag>, key: str) -> Tag {
+    return if m.contains(key) { m[key].copy() } else { Tag.Compound(JavaHashMap<String, Tag>()) }
+}
+
+fn with_entities(was: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var root = was.copy()
+    give(mut root, "Entities", "BukkitValues")
+    return root
+}
+
+fn with_blocks(was: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
+    var root = was.copy()
+    give(mut root, "block_entities", "PublicBukkitValues")
+    root.insert(String("ChunkBukkitValues"), values())
+    return root
+}

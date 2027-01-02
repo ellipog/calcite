@@ -149,6 +149,7 @@ Hva et kall til en plugins kommando returnerer når det ikke feilet.
 | --- | --- | --- |
 | `done` | 0 | Den kjørte, slik alle andre verdier fra null og opp også sier. |
 | `unknown` | 1313820229 | Kommandoen finnes ikke for den som ga den, og serveren svarer som for en ukjent kommando. Tallet er ett ingen returnerer ved et uhell. |
+| `threw` | 1414025815 | Det kom et unntak ut av den. Den som ga den ytterste kommandoen som kjører, får vite at den feilet, med det kallet ga ut som grunn, og det som fortsatt venter i køen, droppes, som når en av spillets egne kommandoer kaster et unntak. |
 
 ### PermissionDefault
 
@@ -276,6 +277,8 @@ Typer asynkrone sockets.
 | `tcp` | 0 | En TCP-tilkobling. |
 | `udp` | 1 | En UDP-socket. |
 | `websocket` | 2 | En WebSocket-tilkobling. |
+| `tls` | 3 | En TCP-tilkobling kryptert med TLS, til en server som alltid får sertifikatet sitt kontrollert. Sertifikater i PEM etter et linjeskift i adressen brukes i stedet for systemets. |
+| `dns` | 4 | Ikke en socket, men et spørsmål til DNS, som ett resultat svarer på. Adressen er `KIND NAME`, som `SRV _minecraft._tcp.example.net`, og IP-adressen til en navnetjener kan stå etter den, med eller uten port. `KIND` er `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SRV` eller `TXT`, eller `HOST` for adressene systemet har for et navn. `data` har oppføringene, hver på sin linje, som `0 5 25566 mc.example.net.`, eller ingenting når det ikke finnes noen. Feilen er `NXDOMAIN` når navnet ikke finnes. |
 
 ### ProtocolState
 
@@ -331,6 +334,7 @@ Hvorfor hosten kaller pluginens `calcite_v1_on_call`. Les eventuelle inndata med
 | `service_undo` | 13 | Et tjenestekall som hadde bedt om varsling, ble angret. Varselet leveres etter det ytterste kallet i tjenestekallets kontekst med opprinnelig tjenestehandle og inndata. |
 | `frame` | 14 | En rå protokollramme på en tilkobling denne pluginen har tatt over med `connection_translate`, eller et varsel om lukking eller godkjent innlogging. `target` pakker protokolltilstand (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 mot server, 1 mot klient, 2 lukket, 3 godkjent) og pakke-ID på linjen (`target >> 16`, eller 0 ved `closed` og `accepted`). Inndata (`packet_read` eller `invocation_input`) er pakkekroppen uten lengde og ID, tom ved `closed`, eller den endelige NBT-profilen ved `accepted`. Bruk `packet_cancel` for å droppe, `packet_replace` for å bytte kropp med samme ID, `frame_replace` for å bytte både ID og kropp, og `frame_emit` for å sende ekstra rammer i begge retninger (bare `clientbound` ved `accepted`). Ved `closed` er kallet skrivebeskyttet. Hvis et `frame`-kall feiler, feiler Calcite lukket og kobler fra klienten. |
 | `live` | 15 | Et kall til pluginens live-instans. Målet er en `LiveCall`, og inndataene er det som står under det kallet. |
+| `between` | 16 | Serveren har tid mellom to tick, og noe kom av pluginens operasjoner eller den ba om dette kallet med `between_ask`. Bare for en plugin med `between_ticks = true` i `plugin.toml`. Målet er 0, og det er ingen inndata. Det som kom, ble levert rett før, hvert resultat til sin callback. `between_left` sier hvor mye lenger kallet kan vare. |
 
 ### LiveCall
 
@@ -454,6 +458,30 @@ Hva `event_flags` sier om den aktive hendelsen. Et sett med bitflagg.
 | `writable` | 2 | Håndtereren kan endre minst ett av feltene. `event_set_field` kan likevel avvise et annet, for eksempel `drops` i `block_break` når noen items allerede har spawnet. |
 | `cancelled` | 4 | Den er avbrutt så langt, som `event_cancelled` sier. |
 
+### EventLevel
+
+Når en plugin hører en hendelse blant andre plugins, for `event_levels`. Alle seks kan endre og avbryte utfallet. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `first` | 1 | Først av alle. |
+| `early` | 2 | Samtidig med `early` i `Priority`. |
+| `normal` | 4 | Samtidig med `normal` i `Priority`. |
+| `late` | 8 | Samtidig med `late` i `Priority`. |
+| `last` | 16 | Etter `late`. |
+| `monitor` | 32 | Etter alle de andre, men før `observe` i `Priority`. |
+
+### EntityTypeFlag
+
+Hva `entity_type_flags` sier om en entitetstype. Det kan komme flere biter, så se bort fra dem du ikke kjenner. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `summon` | 1 | `/summon` og `entity_spawn` kan spawne den. |
+| `fire_immune` | 2 | Ild og lava skader den ikke. |
+| `far` | 4 | Den spawner uansett hvor langt unna spillerne er. |
+| `peaceful` | 8 | Den kan være i en verden på fredelig. |
+
 ### ParticleFlag
 
 Hvordan `particle_show` viser en partikkel. Et sett med bitflagg.
@@ -572,6 +600,8 @@ Hvorfor spilleren teleporteres utenom respawn.
 | `portal` | 2 | Reise gjennom en portal. |
 | `ender_pearl` | 3 | En enderperle landet. |
 | `chorus_fruit` | 4 | Spilleren spiste en chorusfrukt. |
+| `dismount` | 5 | Spilleren gikk av det de red på, dit de da havner. Sendes bare mens en plugin med `follows = "paper"` kjører. |
+| `exit_bed` | 6 | Spilleren sto opp av en seng, dit de da står. Sendes bare mens en plugin med `follows = "paper"` kjører. |
 
 ### GameModeCause
 
@@ -717,16 +747,6 @@ Trinn i chunkgenereringen som en leverandør for verdensgenerering kan erstatte 
 | `initial_mobs` | 6 | Spawner de første mobene i chunken. Et lag kan beholde eller stanse vanillas spawning og legge til entiteter, men kan verken lese eller endre mobene fra vanilla. |
 | `complete` | 9 | Lager en uavhengig chunk fra luft, med biomer og terrengdetaljer. Calcite beregner høydekart. Verktøyene hopper over den første spawningen i vanilla og sammenligner entitetene fra generatoren. Bare i generatorverktøyene. |
 | `carvers` | 11 | Graver ut huler og raviner. Kjører bare atskilt fra `surface_and_carvers` når trinnet er reservert. |
-
-### VanillaPart
-
-Det et trinn i verdensgenereringen kan få vanilla til å plassere rundt sitt eget arbeid. Et sett med bitflagg.
-
-| Virkning | Verdi | Betydning |
-| --- | --- | --- |
-| `structures` | 1 | Delene av strukturene som når inn i chunken. |
-| `features` | 2 | Features fra biomene i chunken. |
-| `carvers` | 4 | Huler og raviner, bare i `surface_and_carvers`. |
 
 ### PathType
 
@@ -1170,24 +1190,38 @@ Volumglidebryteren en klient spiller en lyd under.
 | `voice` | 9 | Stemmer og tale. |
 | `ui` | 10 | Brukergrensesnittet. |
 
-### ProjectilePhase
+### ChunkLayer
 
-Hva spilleren skal gjøre med gjenstanden.
-
-| Virkning | Verdi | Betydning |
-| --- | --- | --- |
-| `load` | 0 | Lade en armbrøst. |
-| `launch` | 1 | Skyte en salve eller sende av gårde ett prosjektil. |
-
-### FishingHookState
-
-Hva fiskekroken gjør.
+Hva `chunk_layer` leser av en chunk.
 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
-| `flying` | 0 | Kroken er i lufta. |
-| `hooked` | 1 | Kroken har festet seg i en entitet. |
-| `bobbing` | 2 | Kroken flyter i vannet. |
+| `biomes` | 0 | Biomene. |
+| `sky_light` | 1 | Lyset fra himmelen. |
+| `block_light` | 2 | Lyset fra blokker. |
+| `blocks` | 3 | Blokkene. |
+
+### AccessList
+
+En liste som sier hvem som får bli med, eller hva de får gjøre.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `operators` | 0 | Operatørene. |
+| `whitelist` | 1 | Hvitelisten. |
+| `bans` | 2 | De utestengte spillerne. |
+| `ip_bans` | 3 | De utestengte IP-adressene. |
+
+### AsyncWaitEnd
+
+Hva som avsluttet en `async_wait`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `result` | 0 | En av pluginens operasjoner har et resultat, eller en socket en melding. |
+| `time_up` | 1 | Ingenting kom i løpet av tiden det ble bedt om. |
+| `limit` | 2 | Ingenting kom i løpet av tiden serveren har til det. |
+| `nothing` | 3 | Ingen av pluginens operasjoner pågår, så ingenting kan komme. |
 
 ### LiveRaidStatus
 
@@ -1216,31 +1250,6 @@ Hvorfor en spiller forlot serveren.
 | `replaced` | 6 | Den samme kontoen logget inn igjen, her eller på en annen server i nettverket. |
 | `idle` | 7 | Spilleren var inaktiv lenger enn serveren tillater. |
 
-### FishingHookProgress
-
-En endring mens fiskekroken flyter i vannet. Senere versjoner kan legge til flere.
-
-| Virkning | Verdi | Betydning |
-| --- | --- | --- |
-| `lured` | 0 | En fisk begynner å nærme seg kroken. |
-| `bite` | 1 | En fisk biter på. Spilleren kan sveive den inn. |
-| `missed` | 2 | Fisken slapp taket før spilleren sveivet inn. |
-
-### HealSource
-
-Hva som gir helse tilbake i `entity_heal`. Senere versjoner kan legge til flere.
-
-| Virkning | Verdi | Betydning |
-| --- | --- | --- |
-| `regeneration` | 0 | Regenereringseffekten gir entiteten helse tilbake. |
-| `passive` | 1 | En mob får helse tilbake av seg selv. |
-| `wither_spawn` | 2 | En wither får helse tilbake mens den dukker opp. |
-| `instant_effect` | 3 | En øyeblikkelig effekt gir helse tilbake. |
-| `peaceful` | 4 | Spilleren får helse tilbake fordi vanskelighetsgraden er Fredelig. |
-| `food` | 5 | En spiller får helse tilbake fra mat eller metthet. |
-| `interaction` | 6 | En spiller mater eller reparerer en mob. |
-| `wither_skull` | 7 | En witherskalle dreper en entitet og gir skytteren helse tilbake. |
-
 ### LiveExplodeFlag
 
 Det `flags` i `live_explode_with_source` består av. Senere versjoner kan legge til flere.
@@ -1258,47 +1267,6 @@ De to spesielle verdiene for `ticks` i `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Trekker tilbake denne pluginens forespørsel. |
 | `until_released` | 4294967295 | Gjelder til pluginen trekker den tilbake. |
-
-### NetPayloadKind
-
-Årsaken til nettverkskallet. Senere versjoner kan legge til flere tilfeller, men inndata som allerede har et av dem, beholder det.
-
-| Virkning | Verdi | Betydning |
-| --- | --- | --- |
-| `task_start` | 1 | En konfigurasjonsoppgave starter. Inndataene viser kanalene klienten har meldt fra om, skilt med NUL-byte. |
-| `task_reply` | 2 | En konfigurasjonsoppgave mottar kanalen som en protokollstreng etterfulgt av nyttelasten. |
-| `login_declined` | 3 | Klienten avslo en forespørsel ved innlogging. Inndataene er tomme. |
-| `login_reply` | 4 | Klienten svarte på en forespørsel ved innlogging. Nyttelasten kan være tom. |
-| `config_payload` | 5 | En kanal mottok data under konfigurasjon utenfor eierens pågående oppgave. |
-| `play_payload` | 6 | En kanal mottok data under spill. |
-
-### SoundFlag
-
-Det `flags` i `SoundOptions` består av. Et sett med bitflagg.
-
-| Virkning | Verdi | Betydning |
-| --- | --- | --- |
-| `seed` | 1 | Bruk `seed`, også null. |
-| `inline` | 2 | Send hele definisjonen, også for en lyd klienten kjenner med en ID. |
-| `range` | 4 | Bruk `range`. Krever `inline`. |
-
-### StatisticEdit
-
-En direkte endring av en spillers statistikk.
-
-| Virkning | Verdi | Betydning |
-| --- | --- | --- |
-| `set` | 1 | Sett telleren til en verdi som ikke er negativ. |
-| `increase` | 2 | Legg til en positiv verdi. |
-| `decrease` | 3 | Trekk fra en positiv verdi. |
-
-### LootAdd
-
-Det `flags` i `loot_table_add` består av. Et sett med bitflagg.
-
-| Virkning | Verdi | Betydning |
-| --- | --- | --- |
-| `data_packs` | 1 | Legg til puljene også der en av verdenens datapakker leverer tabellen. |
 
 ### LiveMobLink
 
@@ -1358,6 +1326,101 @@ Hvorfor et vesen blir til et annet i `entity_convert`. Senere versjoner kan legg
 | `zombification` | 5 | En piglin, piglinbølle eller hoglin var for lenge utenfor Nether. |
 | `growth` | 6 | Et rumpetroll vokste opp. |
 | `shearing` | 7 | En soppku ble klippet. |
+
+### NetPayloadKind
+
+Årsaken til nettverkskallet. Senere versjoner kan legge til flere tilfeller, men inndata som allerede har et av dem, beholder det.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `task_start` | 1 | En konfigurasjonsoppgave starter. Inndataene viser kanalene klienten har meldt fra om, skilt med NUL-byte. |
+| `task_reply` | 2 | En konfigurasjonsoppgave mottar kanalen som en protokollstreng etterfulgt av nyttelasten. |
+| `login_declined` | 3 | Klienten avslo en forespørsel ved innlogging. Inndataene er tomme. |
+| `login_reply` | 4 | Klienten svarte på en forespørsel ved innlogging. Nyttelasten kan være tom. |
+| `config_payload` | 5 | En kanal mottok data under konfigurasjon utenfor eierens pågående oppgave. |
+| `play_payload` | 6 | En kanal mottok data under spill. |
+
+### SoundFlag
+
+Det `flags` i `SoundOptions` består av. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `seed` | 1 | Bruk `seed`, også null. |
+| `inline` | 2 | Send hele definisjonen, også for en lyd klienten kjenner med en ID. |
+| `range` | 4 | Bruk `range`. Krever `inline`. |
+
+### StatisticEdit
+
+En direkte endring av en spillers statistikk.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `set` | 1 | Sett telleren til en verdi som ikke er negativ. |
+| `increase` | 2 | Legg til en positiv verdi. |
+| `decrease` | 3 | Trekk fra en positiv verdi. |
+
+### LootAdd
+
+Det `flags` i `loot_table_add` består av. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `data_packs` | 1 | Legg til puljene også der en av verdenens datapakker leverer tabellen. |
+
+### ProjectilePhase
+
+Hva spilleren skal gjøre med gjenstanden.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `load` | 0 | Lade en armbrøst. |
+| `launch` | 1 | Skyte en salve eller sende av gårde ett prosjektil. |
+
+### FishingHookState
+
+Hva fiskekroken gjør.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `flying` | 0 | Kroken er i lufta. |
+| `hooked` | 1 | Kroken har festet seg i en entitet. |
+| `bobbing` | 2 | Kroken flyter i vannet. |
+
+### FishingHookProgress
+
+En endring mens fiskekroken flyter i vannet. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `lured` | 0 | En fisk begynner å nærme seg kroken. |
+| `bite` | 1 | En fisk biter på. Spilleren kan sveive den inn. |
+| `missed` | 2 | Fisken slapp taket før spilleren sveivet inn. |
+
+### HealSource
+
+Hva som gir helse tilbake i `entity_heal`. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `regeneration` | 0 | Regenereringseffekten gir entiteten helse tilbake. |
+| `passive` | 1 | En mob får helse tilbake av seg selv. |
+| `wither_spawn` | 2 | En wither får helse tilbake mens den dukker opp. |
+| `instant_effect` | 3 | En øyeblikkelig effekt gir helse tilbake. |
+| `peaceful` | 4 | Spilleren får helse tilbake fordi vanskelighetsgraden er Fredelig. |
+| `food` | 5 | En spiller får helse tilbake fra mat eller metthet. |
+| `interaction` | 6 | En spiller mater eller reparerer en mob. |
+| `wither_skull` | 7 | En witherskalle dreper en entitet og gir skytteren helse tilbake. |
+
+### VanillaPart
+
+Det et trinn i verdensgenereringen kan få vanilla til å plassere rundt sitt eget arbeid. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `structures` | 1 | Delene av strukturene som når inn i chunken. |
+| `features` | 2 | Features fra biomene i chunken. |
+| `carvers` | 4 | Huler og raviner, bare i `surface_and_carvers`. |
 
 ## Minneoppsett {#layouts}
 
@@ -1468,19 +1531,6 @@ En hel chunkseksjon på 16 × 16 × 16 med kjøretids-ID-er for blokktilstander 
 | `biomes` | `u32[64]` | 16384 | Kjøretids-ID-er for biomer per celle på 4 × 4 × 4, på indeks `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Antall tilstander som ikke er luft. Ved skriving teller hosten på nytt. |
 | `reserved` | `u32` | 16644 | Null. |
-
-### ClimatePoint
-
-Verdiene vanilla velger biom ut fra. 48 byte, justert til 8 byte.
-
-| Felt | Type | Forskyvning | Betydning |
-| --- | --- | --- | --- |
-| `temperature` | `f64` | 0 | Temperatur. |
-| `humidity` | `f64` | 8 | Luftfuktighet. |
-| `continentalness` | `f64` | 16 | Kontinentalitet, lavere til havs og høyere i innlandet. |
-| `erosion` | `f64` | 24 | Erosjon, høyere der landet er flatere. |
-| `depth` | `f64` | 32 | Dybde under overflaten. |
-| `weirdness` | `f64` | 40 | Weirdness, som velger varianter av biomer. |
 
 ### StageInfo
 
@@ -2170,6 +2220,44 @@ Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
 | `kind` | `u32` | 16 | En `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Null. |
 
+### BlockLook
+
+Hvordan en blokk er der den står, utenom tilstanden. 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Biomet dens, en registeroppføring. |
+| `light` | `i32` | 8 | Det sterkeste av lyset fra himmelen og fra blokker, 0 til 15, om natten som om dagen. |
+| `sky_light` | `i32` | 12 | Lyset fra himmelen. |
+| `block_light` | `i32` | 16 | Lyset fra blokker. |
+| `power` | `u32` | 20 | Redstone-signalet blokken gir mot hver side, fire bit hver: ned, opp, nord, sør, vest og øst. |
+| `around` | `u32` | 24 | Signalet blokken ved hver side gir mot denne, på samme måte. |
+| `direct_power` | `i32` | 28 | Det sterkeste signalet blokkene rundt gir den direkte. |
+| `temperature` | `f32` | 32 | Hvor varmt det er der. Det blir kaldere med høyden. |
+| `downfall` | `f32` | 36 | Hvor vått biomet er. |
+| `stands` | `u32` | 40 | 1 hvis tilstanden det ble spurt om kan stå der, ellers 0. |
+| `working` | `u32` | 44 | For en beholder med lokk, hvor mange spillere som har den åpen, og 65536 i tillegg så lenge en plugin holder den åpen. For en kanaliserer, 1 så lenge den er aktiv. For en klokke, to tall på 16 biter: i den nedre halvdelen hvor mange tikk den har ristet pluss 1, i den øvre hvor mange tikk den har gitt gjenklang pluss 1, hvert av dem 0 så lenge den ikke gjør det. 0 for alle andre blokker. |
+
+### AsyncWait
+
+Hva `async_wait` førte til. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | Operasjonen, for `async_result`, eller 0 når ingenting kom. |
+| `waited_ms` | `u32` | 8 | Hvor lenge serveren ble holdt igjen, i millisekunder, slik det er registrert i inndataloggen. `server_now_millis` forblir det den var. |
+| `end` | `u32` | 12 | En `AsyncWaitEnd`. |
+
+### DataFolderSpace
+
+Det `data_folder_space` fant, alt i byte. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `total` | `u64` | 0 | Hvor stor disken er. |
+| `free` | `u64` | 8 | Hvor mye av den som er ledig, medregnet det systemet holder av til seg selv. |
+| `usable` | `u64` | 16 | Hvor mye av den serveren kan fylle. |
+
 ### GameEventInfo
 
 Hvordan serveren varsler lyttere om en spillhendelse. 8 byte, justert til 4 byte.
@@ -2192,6 +2280,39 @@ En angripers deltakelse i raid i sin verden. 32 byte, justert til 8 byte.
 | `leader` | `u32` | 20 | 1 hvis angriperen leder denne bølgen. En patruljeleder trenger ikke lede en bølge. |
 | `active` | `u32` | 24 | 1 hvis raidet er i gang. Verdien er 1 en stund etter at raidet er over, og 0 mens sentrum av raidet ikke er lastet inn. |
 | `can_join` | `u32` | 28 | 1 hvis skapningen kan rekrutteres. Helse, tid uten aktivitet og posisjon spiller også inn. |
+
+### LiveRaid
+
+Et raid i en verden. 64 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | Hvor mange tick det har pågått. |
+| `id` | `i32` | 8 | ID-en i verdenen sin. Den kan være null. |
+| `raid_status` | `u32` | 12 | En `LiveRaidStatus`. |
+| `x` | `i32` | 16 | X for sentrum. |
+| `y` | `i32` | 20 | Y for sentrum. |
+| `z` | `i32` | 24 | Z for sentrum. |
+| `omen` | `i32` | 28 | Omen-nivået, 0 til 5. |
+| `waves` | `i32` | 32 | Hvor mange bølger det har før bonusbølgen. |
+| `spawned` | `i32` | 36 | Hvor mange bølger som har kommet, bonusbølgen medregnet. |
+| `raiders` | `i32` | 40 | Hvor mange angripere som er med. |
+| `heroes` | `i32` | 44 | Hvor mange spillere `live_raid_heroes` gir. |
+| `health` | `f32` | 48 | Helsen til de innlastede angriperne til sammen. |
+| `started` | `u32` | 52 | 1 når det har begynt å sende bølger. |
+| `active` | `u32` | 56 | 1 så lenge sentrum er lastet inn. |
+| `bonus` | `u32` | 60 | 1 hvis det har en bonusbølge. |
+
+### BlockSignals
+
+Redstone-signalene ved en blokk. Hvert felt har 4 biter per side, 0 til 15: ned i de 4 laveste, deretter opp, nord, sør, vest og øst. 16 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | Hva blokken på hver side gir denne. |
+| `direct` | `u32` | 4 | Hva blokken på hver side driver denne direkte med, slik en forsterker gjør med blokken foran seg. |
+| `given` | `u32` | 8 | Hva denne blokken gir blokken på hver side. |
+| `dust` | `u32` | 12 | Styrken til redstonepulveret på hver side, 0 for alle andre blokker. |
 
 ### BlockConditions
 
@@ -2354,35 +2475,15 @@ Endrer biens tellere og flagg samlet. Felt som ikke er valgt, må være null. 24
 | `anger_ticks` | `i32` | 16 | Tikk med sinne, minst null. Null avslutter sinnet, og en bie med KI gir opp målet ved neste tikk. |
 | `fields` | `u32` | 20 | Bitene 1 angi tikk uten nektar, 2 angi ventetid ved kuben, 4 angi antall planter, 8 angi tikk siden stikket, 16 angi sinne, 32 angi nektar, 64 har nektar, 128 angi om bien har stukket, 256 har stukket. |
 
-### LiveRaid
+### ClimatePoint
 
-Et raid i en verden. 64 byte, justert til 8 byte.
-
-| Felt | Type | Forskyvning | Betydning |
-| --- | --- | --- | --- |
-| `ticks` | `i64` | 0 | Hvor mange tick det har pågått. |
-| `id` | `i32` | 8 | ID-en i verdenen sin. Den kan være null. |
-| `raid_status` | `u32` | 12 | En `LiveRaidStatus`. |
-| `x` | `i32` | 16 | X for sentrum. |
-| `y` | `i32` | 20 | Y for sentrum. |
-| `z` | `i32` | 24 | Z for sentrum. |
-| `omen` | `i32` | 28 | Omen-nivået, 0 til 5. |
-| `waves` | `i32` | 32 | Hvor mange bølger det har før bonusbølgen. |
-| `spawned` | `i32` | 36 | Hvor mange bølger som har kommet, bonusbølgen medregnet. |
-| `raiders` | `i32` | 40 | Hvor mange angripere som er med. |
-| `heroes` | `i32` | 44 | Hvor mange spillere `live_raid_heroes` gir. |
-| `health` | `f32` | 48 | Helsen til de innlastede angriperne til sammen. |
-| `started` | `u32` | 52 | 1 når det har begynt å sende bølger. |
-| `active` | `u32` | 56 | 1 så lenge sentrum er lastet inn. |
-| `bonus` | `u32` | 60 | 1 hvis det har en bonusbølge. |
-
-### BlockSignals
-
-Redstone-signalene ved en blokk. Hvert felt har 4 biter per side, 0 til 15: ned i de 4 laveste, deretter opp, nord, sør, vest og øst. 16 byte, justert til 4 byte.
+Verdiene vanilla velger biom ut fra. 48 byte, justert til 8 byte.
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |
-| `received` | `u32` | 0 | Hva blokken på hver side gir denne. |
-| `direct` | `u32` | 4 | Hva blokken på hver side driver denne direkte med, slik en forsterker gjør med blokken foran seg. |
-| `given` | `u32` | 8 | Hva denne blokken gir blokken på hver side. |
-| `dust` | `u32` | 12 | Styrken til redstonepulveret på hver side, 0 for alle andre blokker. |
+| `temperature` | `f64` | 0 | Temperatur. |
+| `humidity` | `f64` | 8 | Luftfuktighet. |
+| `continentalness` | `f64` | 16 | Kontinentalitet, lavere til havs og høyere i innlandet. |
+| `erosion` | `f64` | 24 | Erosjon, høyere der landet er flatere. |
+| `depth` | `f64` | 32 | Dybde under overflaten. |
+| `weirdness` | `f64` | 40 | Weirdness, som velger varianter av biomer. |

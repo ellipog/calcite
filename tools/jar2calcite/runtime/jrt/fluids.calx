@@ -1,0 +1,214 @@
+module jrt.fluids
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.biomes.{fluid_constant}
+import jrt.block_data.{block_table, state_facts}
+import jrt.block_table.{FULL_COLLISION, HAS_FLUID, LIQUID}
+import jrt.classes.{PAPER_FLOWING_FLUID_DATA, PAPER_FLUID_DATA}
+import jrt.locations.{block_spot, new_vector, world_of}
+import jrt.positions.{block_x, block_y, block_z}
+import jrt.vm.{Vm}
+import jrt.worlds.{fluid_text, state_in}
+
+// What fluid a block has in it: which it is, how high it stands and which way it flows, as the game
+// works that out from the blocks around it.
+
+// Its state of a block, which says all of it.
+const STATE: usize = 0
+
+/// A fluid by the state of the block it's in: nothing, water or lava, how much of 8 parts there is, and
+/// whether it falls.
+struct Fluid {
+    kind: i32 = 0
+    amount: i32 = 0
+    falls: bool = false
+    source: bool = false
+}
+
+fn fluid_of(vm: mut Vm, state: i32) -> Fluid {
+    let facts = state_facts(mut vm)
+    let table = block_table(mut vm)
+    if facts.value.is(state, LIQUID) {
+        let text = table.value.text(state)
+        let level = i32.parse((text.split_once("[level=") ?? (String(), String("0"))).1.trim_suffix("]")) ?? 0
+        let kind = if text.starts_with("minecraft:lava") { 2 } else { 1 }
+        if level == 0 {
+            return Fluid { kind: kind, amount: 8, source: true }
+        }
+        return Fluid { kind: kind, amount: if level < 8 { 8 - level } else { 8 }, falls: level >= 8 }
+    }
+    return if facts.value.is(state, HAS_FLUID) { Fluid { kind: 1, amount: 8, source: true } } else { Fluid {} }
+}
+
+fn fluid_there(vm: mut Vm, world: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let state = try state_in(mut vm, world, (x, y, z))
+    let fluid = fluid_of(mut vm, state)
+    let o = vm.new_object(if fluid.kind == 0 { PAPER_FLUID_DATA } else { PAPER_FLOWING_FLUID_DATA })
+    vm.put_i(o, STATE, state)
+    return o
+}
+
+//@ org/bukkit/RegionAccessor.getFluidData(III)Lio/papermc/paper/block/fluid/FluidData;
+pub fn fluid_at(vm: mut Vm, this: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    return try fluid_there(mut vm, this, x, y, z)
+}
+
+//@ org/bukkit/RegionAccessor.getFluidData(Lorg/bukkit/Location;)Lio/papermc/paper/block/fluid/FluidData;
+pub fn fluid_at_place(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
+    try vm.not_null(at)
+    let (x, y, z) = try block_spot(vm, at)
+    return try fluid_there(mut vm, this, x, y, z)
+}
+
+//@ org/bukkit/RegionAccessor.getFluidData(Lio/papermc/paper/math/Position;)Lio/papermc/paper/block/fluid/FluidData;
+pub fn fluid_at_position(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
+    try vm.not_null(at)
+    let (x, y, z) = (try block_x(vm, at), try block_y(vm, at), try block_z(vm, at))
+    return try fluid_there(mut vm, this, x, y, z)
+}
+
+fn fluid_in(vm: mut Vm, this: Ref) -> Fluid ! Thrown {
+    let state = try vm.get_i(this, STATE)
+    return fluid_of(mut vm, state)
+}
+
+/// Water and lava are the same fluids whether they flow or not.
+//@ io/papermc/paper/block/fluid/PaperFluidData.getFluidType()Lorg/bukkit/Fluid;
+pub fn fluid_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let fluid = try fluid_in(mut vm, this)
+    return try fluid_constant(mut vm, String(["EMPTY", "WATER", "LAVA"][usize.wrap(fluid.kind)]))
+}
+
+//@ io/papermc/paper/block/fluid/PaperFluidData.clone()Lio/papermc/paper/block/fluid/FluidData;
+pub fn clone_fluid(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, STATE)
+    let class = vm.class_at(this)
+    let o = vm.new_object(class)
+    vm.put_i(o, STATE, state)
+    return o
+}
+
+//@ io/papermc/paper/block/fluid/PaperFluidData.getLevel()I
+pub fn fluid_level(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try fluid_in(mut vm, this)).amount
+}
+
+//@ io/papermc/paper/block/fluid/PaperFluidData.isSource()Z
+pub fn is_source(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try fluid_in(mut vm, this)).source
+}
+
+//@ io/papermc/paper/block/fluid/type/PaperFallingFluidData.isFalling()Z
+pub fn is_falling(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    return (try fluid_in(mut vm, this)).falls
+}
+
+// How high it stands by itself, of the block's height.
+fn own_height(f: Fluid) -> f32 {
+    return f32.nearest(f.amount) / 9.0
+}
+
+/// How high it stands at a place: all of the block with the same fluid above it.
+//@ io/papermc/paper/block/fluid/PaperFluidData.computeHeight(Lorg/bukkit/Location;)F
+pub fn fluid_height(vm: mut Vm, this: Ref, at: Ref) -> f32 ! Thrown {
+    let fluid = try fluid_in(mut vm, this)
+    try vm.not_null(at)
+    if fluid.kind == 0 {
+        return 0.0
+    }
+    let world = try world_of(mut vm, at)
+    let (x, y, z) = try block_spot(vm, at)
+    let above = try state_in(mut vm, world, (x, y + 1, z))
+    return if fluid_of(mut vm, above).kind == fluid.kind { 1.0 } else { own_height(fluid) }
+}
+
+// The steps to the four sides, in the game's order.
+const SIDES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+
+/// Which way it flows at a place, one long, or nothing where it stands still.
+//@ io/papermc/paper/block/fluid/PaperFluidData.computeFlowDirection(Lorg/bukkit/Location;)Lorg/bukkit/util/Vector;
+pub fn fluid_flow(vm: mut Vm, this: Ref, at: Ref) -> Ref ! Thrown {
+    let fluid = try fluid_in(mut vm, this)
+    try vm.not_null(at)
+    if fluid.kind == 0 {
+        return new_vector(mut vm, (0.0, 0.0, 0.0))
+    }
+    let world = try world_of(mut vm, at)
+    let (x, y, z) = try block_spot(vm, at)
+    let own_part = own_height(fluid)
+    var toward = (0.0, 0.0, 0.0)
+    for (dx, dz) in SIDES {
+        let state = try state_in(mut vm, world, (x + dx, y, z + dz))
+        let beside = fluid_of(mut vm, state)
+        if beside.kind != 0 and beside.kind != fluid.kind {
+            continue
+        }
+        var by = 0.0f32
+        if beside.kind != 0 {
+            by = own_part - own_height(beside)
+        } else if not blocks_flow(mut vm, state) {
+            // Over an edge, onto the same fluid lower down.
+            let under = try state_in(mut vm, world, (x + dx, y - 1, z + dz))
+            let below = fluid_of(mut vm, under)
+            if below.kind == fluid.kind {
+                by = own_part - (own_height(below) - 0.8888889f32)
+            }
+        }
+        toward = (toward.0 + f64(f32.nearest(dx) * by), 0.0, toward.2 + f64(f32.nearest(dz) * by))
+    }
+    if fluid.falls {
+        for (dx, dz) in SIDES {
+            if (try holds_it(mut vm, world, fluid, (x + dx, y, z + dz))) or (try holds_it(mut vm, world, fluid, (x + dx, y + 1, z + dz))) {
+                let flat = one_long(toward)
+                toward = (flat.0, flat.1 - 6.0, flat.2)
+                break
+            }
+        }
+    }
+    return new_vector(mut vm, one_long(toward))
+}
+
+fn blocks_flow(vm: mut Vm, state: i32) -> bool {
+    let name = block_table(mut vm).value.name_of(state).copy()
+    return state != 0 and vm.host.bags.is_tagged("block", "minecraft:blocks_fluid_flow", name)
+}
+
+// Whether a block beside falling fluid has a whole face to it. Ice doesn't count.
+fn holds_it(vm: mut Vm, world: Ref, fluid: Fluid, at: (i32, i32, i32)) -> bool ! Thrown {
+    let state = try state_in(mut vm, world, at)
+    if state == 0 or fluid_of(mut vm, state).kind == fluid.kind {
+        return false
+    }
+    let name = block_table(mut vm).value.name_of(state)
+    return name != "minecraft:ice" and name != "minecraft:frosted_ice" and state_facts(mut vm).value.is(state, FULL_COLLISION)
+}
+
+fn one_long(v: (f64, f64, f64)) -> (f64, f64, f64) {
+    let long = (v.0 * v.0 + v.1 * v.1 + v.2 * v.2).sqrt()
+    return if long < 1.0e-5 { (0.0, 0.0, 0.0) } else { (v.0 / long, v.1 / long, v.2 / long) }
+}
+
+//@ io/papermc/paper/block/fluid/PaperFluidData.toString()Ljava/lang/String;
+pub fn fluid_words(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let state = try vm.get_i(this, STATE)
+    let text = block_table(mut vm).value.text(state)
+    let fluid = fluid_text(mut vm, state, text)
+    return vm.new_text("PaperFluidData\{net.minecraft.world.level.material.{fluid}\}")
+}
+
+//@ io/papermc/paper/block/fluid/PaperFluidData.equals(Ljava/lang/Object;)Z
+pub fn same_fluid(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let state = try vm.get_i(this, STATE)
+    if other == NULL or not vm.is_a(other, PAPER_FLUID_DATA) {
+        return false
+    }
+    let theirs = vm.peek_i(other, STATE)
+    let (a, b) = (fluid_of(mut vm, state), fluid_of(mut vm, theirs))
+    return a.kind == b.kind and a.amount == b.amount and a.falls == b.falls and a.source == b.source
+}
+
+//@ io/papermc/paper/block/fluid/PaperFluidData.hashCode()I
+pub fn fluid_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let f = try fluid_in(mut vm, this)
+    return f.kind * 64 + f.amount * 4 + (if f.falls { 2 } else { 0 }) + if f.source { 1 } else { 0 }
+}

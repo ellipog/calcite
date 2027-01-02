@@ -29,14 +29,16 @@ import registry.components.{BLOCK_ITEM_DEPTH, CONTAINER_STACK_DEPTH, ItemCodecs}
 import world.anvil.{remove_component}
 import world.block_entity_ticks.{play_song, playing_song, song_changed, stop_song, update_signal_strength}
 import world.block_level.{BlockLevel, destroy_block, dragon_egg_teleport, remove_block, update_output_signal}
-import world.containers.{Opening, ensure_own_entity, opening, set_book, slot_of}
+import world.switching.{switches}
+import world.containers.{Opening, opening, set_book, slot_of}
+import world.containers.{ensure_own_entity}
 import world.drops.{DropLevel, loot_too_deep}
 import world.loot.{Loot, LootEntity, LootParams, block_int, context_int}
 import world.grindstone.{with_item}
 import world.item_binding.{bound, may_take}
 import world.furnace.{campfire_place}
 import world.digging.{AdventureKept, interact_ore, may_break_in_adventure}
-import world.block_updates.{comparator_refresh, play_note}
+import world.block_updates.{comparator_refresh, let_ring, play_note}
 import world.level_writer.{UPDATE_LIMIT}
 import world.orientation.{with_front_of}
 import world.lodestone.{with_component}
@@ -193,6 +195,11 @@ pub struct User {
     /// Them as loot reads them, where what's used asks for it: a composter's `INTERACTING_ENTITY`,
     /// `ComposterBlock.addLayer`'s (CAL-674).
     pub looted: LootEntity? = none
+    /// The layers plugins left what they put into a composter, none where they weren't asked
+    /// (CAL-2839).
+    pub composts: i32? = none
+    /// Whether a book they put on a lectern isn't marked resolved, as with a converted plugin loaded (CAL-2839).
+    pub keeps_books: bool = false
     /// The server's language, which whether a sign's side says something is read in,
     /// `hasMessage` (CAL-1152).
     pub lang: Shared<Language>? = none
@@ -460,7 +467,7 @@ pub fn use_item_on<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
             let compost = items.component(stack, String("minecraft:compostable")) else return Used.Empty
             if not allow_item { return Used.Pass }
             if fill < 7 {
-                let layers = compost_layers_at(f, mut level, compost, state, x, y, z, u.looted.copy())
+                let layers = u.composts ?? compost_layers_at(f, mut level, compost, state, x, y, z, u.looted.copy())
                 var now = state
                 if layers > 0 {
                     let filled = (fill + layers).min(7)
@@ -579,7 +586,7 @@ pub fn use_item_on<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
                 var stack = one_of(held)
                 if let Tag.Compound(content) = items.component(stack, String("minecraft:written_book_content")) {
                     let is_resolved = if let r = content.find("resolved") { (r.number_int() ?? 0) != 0 } else { false }
-                    if not is_resolved {
+                    if not u.keeps_books and not is_resolved {
                         var marked = content.copy()
                         marked.insert(String("resolved"), Tag.Byte(1i8))
                         stack = with_component(stack, "minecraft:written_book_content", Tag.Compound(marked))
@@ -858,6 +865,7 @@ pub fn use_without_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(
             if not ensure_own_entity(f, mut level, block, x, y, z) {
                 return Used.Done
             }
+            if not let_ring(mut level, x, y, z, u.face, u.source.uuid, String("minecraft:player")) { return Used.Pass }
             level.block_event(x, y, z, block, 1, u.face)
             level.play_sound(x, y, z, "block.bell.use", 2.0f32, 1.0f32)
             try post_used(f, mut level, "block_change", x, y, z, u, none)
@@ -874,6 +882,7 @@ pub fn use_without_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(
                 handed.push(Handed.Quiet)
                 return Used.Done
             }
+            if not switches(mut level, x, y, z, true) { return Used.Done }
             _ = level.set_block_limited(x, y, z, pressed, 3, UPDATE_LIMIT)
             try attached_neighbours(f, mut level, state, x, y, z)
             level.schedule_block(block, x, y, z, f.button_ticks(block), 0)
@@ -1033,26 +1042,8 @@ pub fn use_without_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(
             if not ensure_own_entity(f, mut level, block, x, y, z) {
                 return Used.Pass
             }
-            let tags = level.block_entity_tag(x, y, z) else return Used.Pass
-            let Tag.Compound(box) = tags else return Used.Done
-            let rec_view = box.find("RecordItem") else return Used.Done
-            let playing = playing_song(level, box) != none
-            let record = rec_view.copy()
-            level.remove_block_entity_value(x, y, z, "RecordItem")
-            let empty = try f.with_bool(state, "has_record", false)
-            _ = level.set_block_limited(x, y, z, empty, 2, UPDATE_LIMIT)
-            try post(f, mut level, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(empty))
-            if playing {
-                try stop_song(f, mut level, empty, x, y, z)
-            }
-            if try is_in_playlist_mode(f, level, x, y, z) {
-                level.add_dropped(f64(x) + 0.5, f64(y) + f64(2.2f32), f64(z) + 0.5, record)
-            } else {
-                let dx = (level.next_float() - 0.5f32) * 0.7f32
-                let dz = (level.next_float() - 0.5f32) * 0.7f32
-                level.add_dropped(f64(x) + 0.5 + f64(dx), f64(y) + 1.01, f64(z) + 0.5 + f64(dz), record)
-            }
-            try song_changed(f, mut level, block, x, y, z)
+            if level.block_entity_tag(x, y, z) == none { return Used.Pass }
+            try pop_out_record(f, mut level, state, x, y, z)
             return Used.Done
         },
         USE_LECTERN => {
@@ -1073,6 +1064,7 @@ pub fn use_without_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(
                 handed.push(Handed.Quiet)
                 return Used.Done
             }
+            if not switches(mut level, x, y, z, now_powered) { return Used.Done }
             _ = level.set_block_limited(x, y, z, pulled, 3, UPDATE_LIMIT)
             try attached_neighbours(f, mut level, pulled, x, y, z)
             level.play_sound(x, y, z, "block.lever.click", 0.3f32, if now_powered { 0.6f32 } else { 0.5f32 })
@@ -1139,6 +1131,9 @@ fn light_tnt<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, items: ItemCo
         return Used.Empty
     }
     if u.adventure and level.tnt_rule() and not may_break_in_adventure(u.held, f, state, none, items, mut kept) {
+        return Used.Done
+    }
+    if level.tnt_rule() and not level.let_prime(x, y, z, "player", u.uuid, none, none) {
         return Used.Done
     }
     if level.prime_tnt(x, y, z, u.uuid, false) {
@@ -1713,10 +1708,11 @@ fn use_cauldron<L: BlockAccess + BlockLevel>(f: Facts, p: PlaceFacts, items: Ite
         if items.component(stack, String("minecraft:dyed_color")) == none {
             return Used.Empty
         }
+        let lower = level.let_fill(x, y, z, try lowered(f, p, state, fill), "armor_wash") else return Used.Done
         // Removing a dye override must also mask the item's default color.
         handed.push(Handed.Changed(remove_component(stack, "minecraft:dyed_color", items)))
         handed.push(Handed.Stat(String("minecraft:custom"), String("minecraft:clean_armor")))
-        try lower_fill(f, p, mut level, state, fill, x, y, z)
+        try lower_fill(f, mut level, lower, x, y, z)
         return Used.Done
     }
     if holds(u, "minecraft:water_bucket") {
@@ -1736,11 +1732,12 @@ fn use_cauldron<L: BlockAccess + BlockLevel>(f: Facts, p: PlaceFacts, items: Ite
         if not holds(u, "minecraft:potion") or not water_potion(u.held) {
             return Used.Empty
         }
+        let water = f.block_named(String("minecraft:water_cauldron")) else return Used.Done
+        let filled = level.let_fill(x, y, z, f.default_state(water), "bottle_empty") else return Used.Done
         handed.push(Handed.Filled(item_stack(String("minecraft:glass_bottle")), true))
         handed.push(Handed.Stat(String("minecraft:custom"), String("minecraft:use_cauldron")))
         handed.push(used_stat(u.item))
-        let water = f.block_named(String("minecraft:water_cauldron")) else return Used.Done
-        _ = level.set_block_limited(x, y, z, f.default_state(water), 3, UPDATE_LIMIT)
+        _ = level.set_block_limited(x, y, z, filled, 3, UPDATE_LIMIT)
         level.play_sound(x, y, z, "item.bottle.empty", 1.0f32, 1.0f32)
         try post(f, mut level, String("minecraft:fluid_place"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, none)
         return Used.Done
@@ -1753,10 +1750,11 @@ fn use_cauldron<L: BlockAccess + BlockLevel>(f: Facts, p: PlaceFacts, items: Ite
             return try fill_bucket(f, mut level, u.item, x, y, z, "minecraft:water_bucket", "item.bucket.fill", mut handed)
         }
         if holds(u, "minecraft:glass_bottle") {
+            let lower = level.let_fill(x, y, z, try lowered(f, p, state, fill), "bottle_fill") else return Used.Done
             handed.push(Handed.Filled(water_bottle(), true))
             handed.push(Handed.Stat(String("minecraft:custom"), String("minecraft:use_cauldron")))
             handed.push(used_stat(u.item))
-            try lower_fill(f, p, mut level, state, fill, x, y, z)
+            try lower_fill(f, mut level, lower, x, y, z)
             level.play_sound(x, y, z, "item.bottle.fill", 1.0f32, 1.0f32)
             try post(f, mut level, String("minecraft:fluid_pickup"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, none)
             return Used.Done
@@ -1765,6 +1763,7 @@ fn use_cauldron<L: BlockAccess + BlockLevel>(f: Facts, p: PlaceFacts, items: Ite
             if fill == 3 or not water_potion(u.held) {
                 return Used.Empty
             }
+            let fuller = level.let_fill(x, y, z, try p.set_level_fast(f, state, fill + 1), "bottle_empty") else return Used.Done
             handed.push(Handed.Filled(item_stack(String("minecraft:glass_bottle")), true))
             handed.push(Handed.Stat(String("minecraft:custom"), String("minecraft:use_cauldron")))
             // Vanilla reads the item for `ITEM_USED` from their hand once it's emptied, which is
@@ -1772,7 +1771,7 @@ fn use_cauldron<L: BlockAccess + BlockLevel>(f: Facts, p: PlaceFacts, items: Ite
             let held_count = if let h = u.held { count_of(h) } else { 0 }
             let last = held_count <= 1 and not u.infinite
             handed.push(used_stat(if last { String("minecraft:air") } else { u.item.copy() }))
-            _ = level.set_block_limited(x, y, z, try p.set_level_fast(f, state, fill + 1), 3, UPDATE_LIMIT)
+            _ = level.set_block_limited(x, y, z, fuller, 3, UPDATE_LIMIT)
             level.play_sound(x, y, z, "item.bottle.empty", 1.0f32, 1.0f32)
             try post(f, mut level, String("minecraft:fluid_place"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, none)
             return Used.Done
@@ -1786,17 +1785,19 @@ fn use_cauldron<L: BlockAccess + BlockLevel>(f: Facts, p: PlaceFacts, items: Ite
             let stack = u.held.copy() else return Used.Empty
             // `bannerInteraction`: one banner, its last pattern washed off.
             let cleaned = without_last_pattern(stack) else return Used.Empty
+            let lower = level.let_fill(x, y, z, try lowered(f, p, state, fill), "banner_wash") else return Used.Done
             handed.push(Handed.Filled(cleaned, false))
             handed.push(Handed.Stat(String("minecraft:custom"), String("minecraft:clean_banner")))
-            try lower_fill(f, p, mut level, state, fill, x, y, z)
+            try lower_fill(f, mut level, lower, x, y, z)
             return Used.Done
         }
         if u.item.ends_with("_shulker_box") {
             let stack = u.held.copy() else return Used.Empty
             // `shulkerBoxInteraction`: one plain shulker box, `transmuteCopy`.
+            let lower = level.let_fill(x, y, z, try lowered(f, p, state, fill), "shulker_wash") else return Used.Done
             handed.push(Handed.Filled(transmuted(stack, "minecraft:shulker_box", items), false))
             handed.push(Handed.Stat(String("minecraft:custom"), String("minecraft:clean_shulker_box")))
-            try lower_fill(f, p, mut level, state, fill, x, y, z)
+            try lower_fill(f, mut level, lower, x, y, z)
             return Used.Done
         }
         return Used.Empty
@@ -1815,11 +1816,12 @@ fn use_cauldron<L: BlockAccess + BlockLevel>(f: Facts, p: PlaceFacts, items: Ite
 // `CauldronInteractions.fillBucket`: the bucket, `item`, made the one `filled`, the cauldron
 // emptied.
 fn fill_bucket<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, item: String, x: i32, y: i32, z: i32, filled: str, sound: str, handed: mut List<Handed>) -> Used ! Thrown {
+    let empty = f.block_named(String("minecraft:cauldron")) else return Used.Done
+    let now = level.let_fill(x, y, z, f.default_state(empty), "bucket_fill") else return Used.Done
     handed.push(Handed.Filled(item_stack(String(filled)), true))
     handed.push(custom_stat("use_cauldron"))
     handed.push(used_stat(item))
-    let empty = f.block_named(String("minecraft:cauldron")) else return Used.Done
-    _ = level.set_block_limited(x, y, z, f.default_state(empty), 3, UPDATE_LIMIT)
+    _ = level.set_block_limited(x, y, z, now, 3, UPDATE_LIMIT)
     level.play_sound(x, y, z, String(sound), 1.0f32, 1.0f32)
     try cauldron_event(f, mut level, "fluid_pickup", x, y, z)
     return Used.Done
@@ -1828,14 +1830,15 @@ fn fill_bucket<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, item: String
 // `CauldronInteractions.emptyBucket`: the bucket, `item`, given back empty, the cauldron the one
 // `cauldron`, at the level `fill` where it has levels.
 fn empty_bucket<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, item: String, x: i32, y: i32, z: i32, cauldron: str, fill: i32, sound: str, handed: mut List<Handed>) -> Used ! Thrown {
+    let b = f.block_named(String(cauldron)) else return Used.Done
+    var full = f.default_state(b)
+    if fill > 0 {
+        full = try f.with_int(full, "level", fill)
+    }
+    let now = level.let_fill(x, y, z, full, "bucket_empty") else return Used.Done
     handed.push(Handed.Filled(item_stack(String("minecraft:bucket")), true))
     handed.push(custom_stat("fill_cauldron"))
     handed.push(used_stat(item))
-    let b = f.block_named(String(cauldron)) else return Used.Done
-    var now = f.default_state(b)
-    if fill > 0 {
-        now = try f.with_int(now, "level", fill)
-    }
     _ = level.set_block_limited(x, y, z, now, 3, UPDATE_LIMIT)
     level.play_sound(x, y, z, String(sound), 1.0f32, 1.0f32)
     try cauldron_event(f, mut level, "fluid_place", x, y, z)
@@ -1850,17 +1853,17 @@ fn cauldron_event<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, event: st
     try post(f, mut level, "minecraft:{event}", f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, none)
 }
 
-// `LayeredCauldronBlock.lowerFillLevel`: a level lower, an empty cauldron after the last, then its
+// What `LayeredCauldronBlock.lowerFillLevel` makes of the cauldron `state` at the level `fill`: a level lower,
+// an empty one after the last.
+fn lowered(f: Facts, p: PlaceFacts, state: u32, fill: i32) -> u32 ! Thrown {
+    if fill > 1 { return try p.set_level_fast(f, state, fill - 1) }
+    let empty = f.block_named(String("minecraft:cauldron")) else return state
+    return f.default_state(empty)
+}
+
+// `LayeredCauldronBlock.lowerFillLevel`: the cauldron made `now`, `lowered`, then its
 // `BLOCK_CHANGE` there of what it's become, made by nothing (CAL-1278).
-fn lower_fill<L: BlockAccess + BlockLevel>(f: Facts, p: PlaceFacts, level: mut L, state: u32, cur_fill: i32, x: i32, y: i32, z: i32) ! Thrown {
-    let fill = cur_fill - 1
-    var now = state
-    if fill <= 0 {
-        let empty = f.block_named(String("minecraft:cauldron")) else return
-        now = f.default_state(empty)
-    } else {
-        now = try p.set_level_fast(f, state, fill)
-    }
+fn lower_fill<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, now: u32, x: i32, y: i32, z: i32) ! Thrown {
     _ = level.set_block_limited(x, y, z, now, 3, UPDATE_LIMIT)
     try post(f, mut level, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(now))
 }
@@ -1879,6 +1882,37 @@ fn extinguish<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x
 pub fn douse_places(x: i32, y: i32, z: i32, face: i32) -> List<(i32, i32, i32)> {
     let (ex, ey, ez) = (x + step_x(face), y + step_y(face), z + step_z(face))
     return [(ex, ey, ez), (x, y, z), (ex, ey, ez - 1), (ex + 1, ey, ez), (ex, ey, ez + 1), (ex - 1, ey, ez)]
+}
+
+/// What's left of the cake `state`, or of the one under a candle, once somebody has eaten of it, none for any other block (CAL-2839).
+pub fn cake_after(f: Facts, p: PlaceFacts, state: u32) -> u32? {
+    let kind = p.use_kind(f.block(state))
+    if kind != USE_CAKE and kind != USE_CANDLE_CAKE { return none }
+    var cake = state
+    if kind == USE_CANDLE_CAKE {
+        let whole = f.block_named(String("minecraft:cake")) else return none
+        cake = f.default_state(whole)
+    }
+    let bites = f.get_int(cake, "bites") ?? 0
+    if bites >= 6 { return some(f.ids.air_state) }
+    return if let ok(left) = f.with_int(cake, "bites", bites + 1) { some(left) } else { none }
+}
+
+/// The cake `state` with the candle that `u` holds on it, none where that doesn't go there (CAL-2839).
+pub fn with_candle(f: Facts, p: PlaceFacts, items: ItemCodecs, state: u32, u: User) -> u32? {
+    if p.use_kind(f.block(state)) != USE_CAKE or (f.get_int(state, "bites") ?? 0) != 0 or not tagged(items, u, "minecraft:candles") { return none }
+    let candle = p.block_of(u.item_id) else return none
+    if not f.is_a_str(candle, "CandleBlock") { return none }
+    let cake = f.block_named("{f.codec.blocks.name(candle)}_cake") else return none
+    if let h = u.held { if bound(h) { return none } }
+    return some(f.default_state(cake))
+}
+
+/// What a bottle of water leaves of the block `state`, none where it puts nothing out: no fire, and candles and campfires that aren't lit.
+pub fn put_out(f: Facts, state: u32) -> u32? {
+    if f.in_fire(state) { return some(f.ids.air_state) }
+    let is_lit = f.state_lit(state) and (f.in_tag(state, "minecraft:candles") or f.in_tag(state, "minecraft:candle_cakes") or f.in_tag(state, "minecraft:campfires"))
+    return if is_lit { some(f.with_lit_fast(state, false)) } else { none }
 }
 
 pub enum Douse {
@@ -1940,11 +1974,12 @@ pub fn explosion_triggers<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, 
         if f.is_a_str(block, "LeverBlock") {
             let now_powered = not powered
             let pulled = f.with_powered_fast(state, now_powered)
+            if not switches(mut level, x, y, z, now_powered) { return }
             _ = level.set_block_limited(x, y, z, pulled, 3, UPDATE_LIMIT)
             try attached_neighbours(f, mut level, pulled, x, y, z)
             level.play_sound(x, y, z, "block.lever.click", 0.3f32, if now_powered { 0.6f32 } else { 0.5f32 })
             try post(f, mut level, String(if now_powered { "minecraft:block_activate" } else { "minecraft:block_deactivate" }), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, none)
-        } else if not powered and f.is_a_str(block, "ButtonBlock") {
+        } else if not powered and f.is_a_str(block, "ButtonBlock") and switches(mut level, x, y, z, true) {
             _ = level.set_block_limited(x, y, z, f.with_powered_fast(state, true), 3, UPDATE_LIMIT)
             try attached_neighbours(f, mut level, state, x, y, z)
             level.schedule_block(block, x, y, z, f.button_ticks(block), 0)
@@ -1956,6 +1991,7 @@ pub fn explosion_triggers<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, 
     } else if f.state_lit(state) and f.is_a_str(block, "AbstractCandleBlock") {
         try extinguish(f, mut level, state, x, y, z, EventSource {})
     } else if f.is_a_str(block, "BellBlock") {
+        if not let_ring(mut level, x, y, z, try facing_of(f, state), none, String()) { return }
         level.block_event(x, y, z, block, 1, try facing_of(f, state))
         level.play_sound(x, y, z, "block.bell.use", 2.0f32, 1.0f32)
         try post(f, mut level, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, none)
@@ -2047,6 +2083,22 @@ fn potted(f: Facts, plant: u32) -> u32? {
     let pot = if name == "azalea" or name == "flowering_azalea" { "minecraft:potted_{name}_bush" } else { "minecraft:potted_{name}" }
     let b = f.block_named(pot) else return none
     return if f.is_a_str(b, "FlowerPotBlock") { some(b) } else { none }
+}
+
+/// What a click on the block `state` does to a flower pot: whether a plant goes in, and the plant; nothing
+/// where it isn't one or the click leaves it as it is.
+pub fn pot_change(f: Facts, p: PlaceFacts, state: u32, u: User) -> (bool, Tag)? {
+    let block = f.block(state)
+    if p.use_class(block) != "FlowerPotBlock" { return none }
+    let name = short_name(f, block)
+    let empty = name == "flower_pot"
+    if let plant = p.block_of(u.item_id) {
+        if let pot = potted(f, plant) {
+            return if empty { some((true, item_stack(pot_plant(short_name(f, pot))))) } else { none }
+        }
+    }
+    // Only an empty main hand's turn takes one out.
+    return if empty or u.hand != 0 { none } else { some((false, item_stack(pot_plant(name)))) }
 }
 
 // The item of the plant in the pot `pot`, by its block's name.
@@ -2173,6 +2225,33 @@ fn switch<L: BlockAccess + BlockLevel>(f: Facts, p: PlaceFacts, level: mut L, ki
     _ = level.set_block_limited(x, y, z, inverted, 2, UPDATE_LIMIT)
     try post(f, mut level, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, u.source, some(inverted))
     try update_signal_strength(f, mut level, inverted, x, y, z)
+}
+
+/// `JukeboxBlockEntity.popOutTheItem` of the jukebox `state`: its record taken out, `setTheItem` of
+/// nothing: the jukebox set without a record with flags 2 and its song stopped if it plays one; then the
+/// record dropped half a block over its top's middle, a little off, the level's random drawing how far
+/// each way, `offsetRandomXZ`, with its default pickup delay; and the blocks around told again,
+/// `onSongChanged`.
+pub fn pop_out_record<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
+    let Tag.Compound(box) = level.block_entity_tag(x, y, z) else return
+    let held = box.find("RecordItem") else return
+    let playing = playing_song(level, box) != none
+    let record = held.copy()
+    level.remove_block_entity_value(x, y, z, "RecordItem")
+    let empty = try f.with_bool(state, "has_record", false)
+    _ = level.set_block_limited(x, y, z, empty, 2, UPDATE_LIMIT)
+    try post(f, mut level, String("minecraft:block_change"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(empty))
+    if playing {
+        try stop_song(f, mut level, empty, x, y, z)
+    }
+    if try is_in_playlist_mode(f, level, x, y, z) {
+        level.add_dropped(f64(x) + 0.5, f64(y) + f64(2.2f32), f64(z) + 0.5, record)
+    } else {
+        let dx = (level.next_float() - 0.5f32) * 0.7f32
+        let dz = (level.next_float() - 0.5f32) * 0.7f32
+        level.add_dropped(f64(x) + 0.5 + f64(dx), f64(y) + 1.01, f64(z) + 0.5 + f64(dz), record)
+    }
+    try song_changed(f, mut level, f.block(state), x, y, z)
 }
 
 /// `BellBlock.isProperHit` of the bell `state` at the height `y`, met on the face `face` at the

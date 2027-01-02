@@ -1,0 +1,130 @@
+/// A converted plugin with the real adventure-platform-bukkit in its jar, on a live server (CAL-2839).
+/// The library finds its own way to the client by reflection, one for each kind of thing, and where it
+/// finds none nothing happens and nobody is told. So what the client gets for each has to be what it got
+/// from Paper 26.4.1 with the same jar.
+module test.plugin_java_platform
+
+import protocol.play.{ClientboundBossEvent, ClientboundClearTitles, ClientboundSetActionBarText, ClientboundSetSubtitleText, ClientboundSetTitleText, ClientboundSetTitlesAnimation, ClientboundSound, ClientboundSystemChat, ClientboundTabList}
+import protocol.wire.{Reader}
+import registry.builtin.{builtin_entries}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_platform.{THINGS, platform_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// The sounds' place among the registries.
+const SOUND_EVENTS: usize = 1
+
+/// What the client gets for each of `THINGS`, from Paper, where HERE is the place the player is. Neither a
+/// sound at an entity nor a book gets there: this version of the library finds no way for them on 26.4.1.
+/// Paper also names the bar again right after showing it, by the same name.
+const WANTED: str = #"
+chat:
+  chat {"text":"a message","color":"red"}
+bar:
+  bar {"text":"an action bar","color":"red"}
+title:
+  times 10 20 5
+  subtitle {"text":"a subtitle","color":"red"}
+  title {"text":"a title","color":"red"}
+clear:
+  clear, keeping the times
+reset:
+  clear and reset
+sound:
+  sound minecraft:block.note_block.harp of the source 7 at HERE, 0.5 loud, 1.5 high
+place:
+  sound minecraft:block.note_block.harp of the source 7 at 1.5 64.0 -2.5, 0.5 loud, 1.5 high
+own:
+book:
+boss:
+  boss bar {"text":"One","color":"red"} at 0.5, color 2, overlay 1, flags 0
+name:
+  boss bar's name {"text":"Two","color":"red"}
+progress:
+  boss bar at 0.25
+hide:
+  boss bar gone
+list:
+  list {"text":"over the list","color":"red"} and {"text":"under it","color":"red"}
+"#
+
+// The packets a plugin's text, sound or bar can come in, and nothing of the rest.
+fn shown(name: String, body: List<u8>) -> String? {
+    var r = Reader.new(body.copy())
+    match name {
+        "system_chat" => {
+            let p = ClientboundSystemChat.read(mut r)!
+            return some("chat {p.content.to_json()}{if p.overlay { " over the hotbar" } else { "" }}")
+        },
+        "set_action_bar_text" => return some("bar {ClientboundSetActionBarText.read(mut r)!.text.to_json()}"),
+        "set_title_text" => return some("title {ClientboundSetTitleText.read(mut r)!.text.to_json()}"),
+        "set_subtitle_text" => return some("subtitle {ClientboundSetSubtitleText.read(mut r)!.text.to_json()}"),
+        "set_titles_animation" => {
+            let p = ClientboundSetTitlesAnimation.read(mut r)!
+            return some("times {p.fade_in} {p.stay} {p.fade_out}")
+        },
+        "clear_titles" => return some(if ClientboundClearTitles.read(mut r)!.reset { "clear and reset" } else { "clear, keeping the times" }),
+        "sound" => {
+            let p = ClientboundSound.read(mut r)!
+            let which = if p.sound.id == 0 { p.sound.name.copy() } else { "minecraft:{builtin_entries(SOUND_EVENTS)[usize.wrap(p.sound.id - 1)]}" }
+            return some("sound {which} of the source {p.source} at {f64(p.x) / 8.0} {f64(p.y) / 8.0} {f64(p.z) / 8.0}, {p.volume} loud, {p.pitch} high")
+        },
+        "boss_event" => return some(match ClientboundBossEvent.read(mut r)!.operation {
+            Add(b) => "boss bar {b.name.to_json()} at {b.progress}, color {b.color}, overlay {b.overlay}, flags {b.flags}",
+            Remove => String("boss bar gone"),
+            Progress(at) => "boss bar at {at}",
+            Name(now) => "boss bar's name {now.to_json()}",
+            Style(color, overlay) => "boss bar's color {color} and overlay {overlay}",
+            Properties(flags) => "boss bar's flags {flags}",
+        }),
+        "tab_list" => {
+            let p = ClientboundTabList.read(mut r)!
+            return some("list {p.header.to_json()} and {p.footer.to_json()}")
+        },
+        "sound_entity" | "open_book" | "container_set_slot" | "disguised_chat" | "set_player_inventory" => return some(name.copy()),
+        _ => return none,
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Platform.jar")
+    write(jar, platform_jar())!
+    _ = convert(calx, [jar], join(plugins, "platform.calcite"))
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    s.rig.tick_n(5)
+    let (x, y, z) = s.rig.clients[ann].at
+    var got = List<String>()
+    for thing in THINGS.split(" ") {
+        got.push("{thing}:")
+        for (name, body) in s.packets_of(ann, "show {thing}") {
+            if let what = shown(name, body) { got.push("  {what}") }
+        }
+    }
+    let want = String(WANTED).trim().replace("HERE", "{x} {y} {z}").lines().map(|l| l.copy())
+    for i in 0..got.len().max(want.len()) {
+        let a = if i < got.len() { got[i].copy() } else { "nothing" }
+        let b = if i < want.len() { want[i].copy() } else { "nothing" }
+        s.want(a == b, "line {i + 1} is\n{a}\nand should be\n{b}")
+    }
+    if not s.wrong.is_empty() {
+        println(got.join("\n"))
+        println("the server's log:\n{s.log.join("\n")}")
+    }
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

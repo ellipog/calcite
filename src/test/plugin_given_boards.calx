@@ -1,0 +1,105 @@
+/// Checks the scoreboards that plugins made for Paper give players (D3146), `plugin.boards`: one order for all that change one, the rows that come of it, what a bundle
+/// that asks is told, and that a board goes once nobody has it.
+module test.plugin_given_boards
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import plugin.boards.{BoardOrder, Boards}
+
+const ANN: Uuid = Uuid { most: 1, least: 1 }
+const BOB: Uuid = Uuid { most: 2, least: 2 }
+
+// A change as `op key=value key=value`, numbers as numbers.
+fn op(text: str) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    for (i, part) in String(text).split(" ").enumerate() {
+        if i == 0 {
+            m.insert(String("op"), Tag.Str(part.copy()))
+            continue
+        }
+        let at = part.find("=") ?? panic("no = in {part}")
+        let value = part[at + 1..].copy()
+        m.insert(part[..at].copy(), if let n = i32.parse(value) { Tag.Int(n) } else { Tag.Str(value) })
+    }
+    return Tag.Compound(m)
+}
+
+fn ops(all: List<str>) -> List<Tag> {
+    return all.map(|t| op(t))
+}
+
+// What a bundle that knows of `since` changes is told of a board: `whole` or not, and the changes.
+fn told(b: Boards, key: str, since: i64) -> String {
+    let Tag.Compound(m) = b.since(String(key), since) ?? Tag.End else return "nothing"
+    var out = List<String>()
+    if m.contains("whole") { out.push("whole") }
+    let Tag.List(changes) = m["changes"] else panic("no changes")
+    for c in changes {
+        let Tag.Compound(fields) = c else continue
+        var parts = List<String>()
+        for (name, value) in fields { if name != "op" { parts.push("{name}={value.to_snbt().replace("\"", "")}") } }
+        parts.sort()
+        out.push("{fields["op"].to_snbt().replace("\"", "")} {parts.join(" ")}")
+    }
+    return out.join("; ")
+}
+
+// What the server has to do by now.
+fn orders(b: mut Boards) -> String {
+    let all = b.orders.map(|o| match o {
+        BoardOrder.Change(n, changes) => "change {n} {changes.len()}",
+        BoardOrder.Give(who, n) => "give {who.most} {if let to = n { "{to}" } else { "none" }}",
+        BoardOrder.Drop(n) => "drop {n}",
+    }).join("; ")
+    b.orders.clear()
+    return all
+}
+
+fn is(got: String, want: str, what: str) {
+    assert(got == want, "{what}: `{got}`, not `{want}`")
+}
+
+pub fn main() {
+    var b = Boards()
+    assert(not b.change("puts", "puts 1", ops(["objective name=side"]), false), "one nobody was given isn't here")
+    assert(not b.give("puts", ANN, some("puts 1")), "nor can it be given before it's here")
+    assert(b.change("puts", "puts 1", ops(["objective name=side title=Side", "display slot=sidebar objective=side", "score objective=side holder=Bob value=5", "team name=red prefix=R", "join holder=Bob name=red"]), true), "all of it")
+    assert(b.give("puts", ANN, some("puts 1")), "Ann has it")
+    is(orders(mut b), "change 1 5; give 1 1", "in their order")
+    assert(b.by_others("puts") == 0 and b.by_others("takes") == 6, "{b.by_others("takes")} by others")
+    is(told(b, "puts 1", -1), "whole; objective name=side title=Side; display objective=side slot=sidebar; score holder=Bob objective=side value=5; team name=red prefix=R; join holder=Bob name=red", "what Takes is told")
+
+    // Two change one row. The later one wins, and what it doesn't name stays.
+    assert(b.change("takes", "puts 1", ops(["score objective=side holder=Bob value=6", "objective name=theirs title=T"]), false) and b.change("puts", "puts 1", ops(["score objective=side holder=Bob value=7", "team name=red suffix=S"]), false), "both")
+    is(told(b, "puts 1", 5), "score holder=Bob objective=side value=6; objective name=theirs title=T; score holder=Bob objective=side value=7; team name=red suffix=S", "one order for all")
+    assert(b.by_others("puts") == 2, "two that Puts has to hear of")
+    is(told(b, "puts 1", -1), "whole; objective name=side title=Side; display objective=side slot=sidebar; score holder=Bob objective=side value=7; team name=red prefix=R suffix=S; join holder=Bob name=red; objective name=theirs title=T", "the rows after it")
+    // What goes along with an objective, a team and a holder.
+    _ = b.change("takes", "puts 1", ops(["score objective=theirs holder=Bob value=1", "score objective=theirs holder=Ann value=2", "reset holder=Bob", "remove_team name=red"]), false)
+    is(told(b, "puts 1", -1), "whole; objective name=side title=Side; display objective=side slot=sidebar; objective name=theirs title=T; score holder=Ann objective=theirs value=2", "Bob and the team are gone")
+    _ = b.change("takes", "puts 1", ops(["remove_objective name=side", "reset holder=Ann objective=theirs"]), false)
+    is(told(b, "puts 1", -1), "whole; objective name=theirs title=T", "and the objective with its slot")
+    _ = orders(mut b)
+
+    // Another one in its place. The first stays for Bob, and goes with him.
+    _ = b.give("puts", BOB, some("puts 1"))
+    _ = b.change("takes", "takes 1", ops(["objective name=new"]), true)
+    _ = b.give("takes", ANN, some("takes 1"))
+    assert(b.of(ANN) == some("takes 1") and b.of(BOB) == some("puts 1"), "who has which")
+    is(orders(mut b), "give 2 1; change 2 1; give 1 2", "Ann's is another")
+    _ = b.give("takes", ANN, some("takes 1"))
+    is(orders(mut b), "", "the same once more is nothing")
+    b.left(BOB)
+    is(orders(mut b), "drop 1", "nobody has the first one any more")
+    assert(b.of(BOB) == none and b.since("puts 1", -1) == none and not b.change("puts", "puts 1", ops(["objective name=x"]), false), "so it's gone")
+    _ = b.give("puts", ANN, none)
+    is(orders(mut b), "give 1 none; drop 2", "the world's own again")
+    assert(b.is_empty(), "nothing is left")
+
+    // Too far behind for each change.
+    _ = b.change("puts", "puts 2", ops(["objective name=side"]), true)
+    _ = b.give("puts", ANN, some("puts 2"))
+    for i in 0..3000 { _ = b.change("puts", "puts 2", [op("score objective=side holder=Bob"), op(if i % 2 == 0 { "team name=a" } else { "team name=b" })], false) }
+    is(told(b, "puts 2", 2), "whole; objective name=side; score holder=Bob objective=side; team name=a; team name=b", "every row in place of 6000 changes")
+    println("ok")
+}

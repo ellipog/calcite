@@ -203,3 +203,77 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Resultado: [`layout:PluginLimits`](types.md#pluginlimits). Os limites.
+
+## console_send
+
+Envia uma mensagem ao console: uma linha no log do servidor sem o nome do plugin na frente, como as do próprio servidor. Um console que mostra cores tem as da mensagem, e o arquivo de log só o texto, com as partes traduzíveis no idioma do servidor. Cada chamada escreve uma linha, com as quebras de linha que a mensagem tiver. Conta para o que uma chamada pode registrar, assim como `log`. O que responde a um comando vai com `command_reply`, que também chega ao RCON.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 748 | 1.193 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `message` | `bytes` | A mensagem como componente de texto NBT. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## part_running
+
+Diz qual parte do plugin roda daqui em diante nesta chamada, para um plugin feito de vários, como um pacote de plugins convertidos. Se a chamada falhar ou for parada por seu tempo, combustível ou memória, o log e o relatório dizem o nome da parte que rodava, e o da que mais usou o tempo da chamada, se for outra. Um nome vazio encerra isso, e cada chamada começa sem nenhum.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 750 | 1.193 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O nome da parte, com no máximo 256 bytes. Uma chamada pode nomear 256 partes. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## guards_logins
+
+Diz que o plugin verifica quem pode jogar, como um que pede uma senha aos jogadores, ou que não verifica mais. Quando um plugin que disse isso para, por suas falhas ou por dizer isso ele mesmo, o log e os operadores são avisados de que os logins não são verificados, ou de qual outro plugin ainda verifica. Uma versão nova diz isso de novo ao carregar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 752 | 1.193 | global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | Como as linhas o chamam, para um plugin formado por vários, com no máximo 256 bytes. Vazio para o ID do plugin. |
+| `on` | `bool` | Se ele os verifica. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## late_mark
+
+Permite que o plugin encerre as próprias chamadas lentas, como faz um convertido de Java com um erro que só aquela chamada vê. Quando uma chamada esgota o tempo dela, o servidor soma `step` ao número de 32 bits em `at` na memória do plugin, e repete isso de tempos em tempos enquanto a chamada continua. O código do plugin olha esse número e encerra o que está fazendo. Uma chamada que continua até os plugins não poderem mais segurar o tick ainda é interrompida de vez. Pedido uma vez, quando o plugin carrega. Para um plugin WebAssembly feito para o Paper com `hold_tick`. `unsupported` para qualquer outro.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 776 | 1.193 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `at` | `u64` | O endereço do número na memória do plugin. |
+| `step` | `u32` | O que é somado a cada vez. |
+
+Retorna 0 se a operação for bem-sucedida.

@@ -1,0 +1,97 @@
+/// What a converted plugin keeps with a player while they're dead (CAL-2839). On Paper the player is one object throughout, so what's in their persistent
+/// data and their tags can be read and set before the body goes, after it, and once they're back. A plugin that sets what it misses and asks again went
+/// round until its stack was full here.
+module test.plugin_java_dead_data
+
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPlayerLoaded}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const KEEPS: str = #"
+field Player ann
+field NamespacedKey key
+enable
+  key = new NamespacedKey(this, "mark")
+on PlayerJoinEvent
+  ann = e.getPlayer()
+command look
+  PersistentDataContainer all = ann.getPersistentDataContainer() as PersistentDataContainer
+  log ann.isDead(), "has", all.has(key, PersistentDataType.STRING), all.get(key, PersistentDataType.STRING), "tags", ann.getScoreboardTags()
+command mark
+  String word = Arrays.asList(args).get(0) as String
+  PersistentDataContainer all = ann.getPersistentDataContainer() as PersistentDataContainer
+  all.set(key, PersistentDataType.STRING, word)
+  ann.addScoreboardTag(word)
+  log "set", all.has(key, PersistentDataType.STRING), all.get(key, PersistentDataType.STRING), ann.getScoreboardTags().contains(word)
+command unmark
+  PersistentDataContainer all = ann.getPersistentDataContainer() as PersistentDataContainer
+  all.remove(key)
+  log "removed", all.has(key, PersistentDataType.STRING), all.isEmpty()
+"#
+
+fn says(s: mut Server, line: String, wanted: String, when: str) {
+    s.log.clear()
+    s.rig.console(line)
+    s.rig.tick_n(1)
+    s.listen()
+    let got = s.log.map(|l| l.trim_prefix("[keeps] ").copy())
+    s.want(got == [wanted.copy()], "{when}, /{line}: {got}, not {wanted}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    let jar = join(dir.copy(), "Keeps.jar")
+    write(jar.copy(), plugin_jar("Keeps", KEEPS))!
+    let report = convert(calx, [jar], join(folder, "Keeps.calcite"))
+    assert(not report.contains("aren't there"), report)
+    var s = Server.start(dir.copy(), saves: true)
+    s.rig.console("gamerule minecraft:spawn_mobs false")
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    s.rig.send(ann, packet(ServerboundPlayerLoaded {}, State.Play))
+    s.rig.console("gamemode survival Ann")
+    s.rig.tick_n(2)
+    says(mut s, "look", "false has false null tags \{\}", "alive")
+    says(mut s, "mark one", "set true one true", "alive")
+    s.rig.console("kill Ann")
+    s.rig.tick_n(2)
+    says(mut s, "look", "true has true one tags \{one\}", "dead")
+    says(mut s, "mark two", "set true two true", "dead")
+    // The body goes after 20 ticks.
+    s.rig.tick_n(25)
+    says(mut s, "look", "true has true two tags \{one, two\}", "the body's gone")
+    says(mut s, "unmark", "removed false true", "the body's gone")
+    says(mut s, "mark three", "set true three true", "the body's gone")
+    s.rig.send(ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    s.rig.tick_n(3)
+    s.rig.accept_pending(ann)
+    says(mut s, "look", "false has true three tags \{one, two, three\}", "back")
+    // Nothing hurts them until their client has loaded.
+    s.rig.send(ann, packet(ServerboundPlayerLoaded {}, State.Play))
+    s.rig.tick_n(2)
+    s.rig.console("kill Ann")
+    s.rig.tick_n(30)
+    says(mut s, "mark four", "set true four true", "dead again")
+    says(mut s, "look", "true has true four tags \{one, four, two, three\}", "dead again")
+    s.rig.console("kick Ann")
+    s.rig.tick_n(5)
+    _ = s.join("Ann")
+    s.rig.tick_n(3)
+    says(mut s, "look", "true has true four tags \{one, four, two, three\}", "joined again, still dead")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -1,0 +1,132 @@
+/// What the live tests of refusals and priorities between converted plugins share (CAL-2835): the deeds that set events
+/// off, and what comes of them.
+module test.support.deed_scene
+
+import protocol.chat.{LastSeenUpdate, ServerboundChat}
+import protocol.play.{ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{read, write}
+import std.zip.{Writer, Zip}
+import test.support.hostile.{answer_fast, packet, use_on}
+import test.support.java_server.{Server}
+import world.pos.{BlockPos}
+
+const START_DESTROY_BLOCK: i32 = 0
+const DROP_ITEM: i32 = 4
+
+/// A place to stand on, in creative mode, with nobody else around.
+pub fn settle(s: mut Server, ann: usize) {
+    for line in ["gamemode creative Ann", "gamerule spawn_mobs false", "kill @e[type=!player]", "fill -3 99 -3 6 99 6 stone", "fill -3 100 -3 6 104 6 air", "tp Ann 0.5 100 0.5"] { s.rig.console(line) }
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(3)
+}
+
+/// The bundle in `file` with the ID `id`, written to `out`. Plugins load in the order of their IDs, so one conversion
+/// does for each place in it.
+pub fn with_id(file: String, id: String, out: String) {
+    let z = Zip.open(read(file)!)!
+    var made = Writer.new()
+    for (i, e) in z.entries().enumerate() {
+        let bytes = z.read(i)!
+        if e.name != "plugin.toml" {
+            made.add(e.name, bytes)
+            continue
+        }
+        let text = String.from_utf8(bytes)!
+        let line = text.find("\n")!
+        assert(text.starts_with("id = "), "its first line is its ID: {text}")
+        made.add(e.name, "id = \"{id}\"{text[line..]}".to_bytes())
+    }
+    write(out, made.finish())!
+}
+
+/// A server with Ann on it, who does what the events are about. `way` is how the plugins got there, for what goes wrong.
+pub struct Scene {
+    pub s: Server
+    pub ann: usize
+    pub way: str
+    /// How many cows there have been. None is killed, as that can be refused too, and would leave items.
+    pub cows: i32 = 0
+}
+
+impl Scene {
+    pub fn is_so(mut self, check: str) -> bool {
+        return answer_fast(mut self.s.rig, "execute if {check}").contains("passed")
+    }
+
+    /// Has Ann do what `kind` is about, and says whether it happened.
+    pub fn does(mut self, kind: str) -> bool {
+        _ = self.s.sent(self.ann)
+        match kind {
+            "BlockBreakEvent" => {
+                self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: 100, z: 0 }, direction: 4u8, sequence: 1 }, State.Play))
+                self.s.rig.tick_n(3)
+                return not self.is_so("block 2 100 0 stone")
+            },
+            "PlayerInteractEvent" => {
+                self.s.rig.send(self.ann, use_on(BlockPos { x: 0, y: 100, z: 2 }, 2))
+                self.s.rig.tick_n(3)
+                return self.is_so("block 0 100 2 lever[powered=true]")
+            },
+            "PlayerDropItemEvent" => {
+                self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: DROP_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+                self.s.rig.tick_n(3)
+                return self.is_so("entity @e[type=item]")
+            },
+            "EntityDamageEvent" => {
+                let cow = self.cow()
+                self.s.rig.console("damage {cow} 3 generic")
+                self.s.rig.tick_n(3)
+                return answer_fast(mut self.s.rig, "data get entity {cow} Health").contains("7.0f")
+            },
+            "PlayerCommandPreprocessEvent" => return self.s.run(self.ann, "list").any(|l| l.contains("commands.list.players")),
+            _ => {
+                self.s.rig.send(self.ann, packet(ServerboundChat { message: "hello", time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+                self.s.rig.tick_n(3)
+                return self.s.sent(self.ann).any(|p| p.0.contains("chat"))
+            },
+        }
+    }
+
+    /// The newest cow.
+    pub fn cow(self) -> String {
+        return "@e[tag=cow{self.cows},limit=1]"
+    }
+
+    /// Runs these at the console, and forgets what comes of it.
+    pub fn quietly(mut self, lines: List<String>) {
+        for line in lines { self.s.rig.console(line) }
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    pub fn sets(mut self) {
+        self.cows += 1
+        let tag = "cow{self.cows}"
+        self.quietly([
+            "setblock 2 100 0 stone", "setblock 0 100 2 lever[face=floor,powered=false]", "kill @e[type=item]",
+            "summon cow 4 100 4 \{NoAI:1b,Silent:1b,Tags:[\"{tag}\"]\}", "clear Ann", "item replace entity Ann weapon.mainhand with minecraft:stick 5",
+        ])
+        // As hard a blow is no blow within ten ticks.
+        self.s.rig.tick_n(12)
+    }
+
+    /// What's logged of `kind` since.
+    pub fn heard(mut self, kind: str, should: List<str>) {
+        self.s.listen()
+        let said = self.s.log.filter(|l| l.contains("{kind} ")).map(|l| l[l.find(kind)!..].copy())
+        self.s.want(said == should.map(|l| String(l)), "{self.way}, {kind}: {said}")
+        self.s.log.clear()
+    }
+
+    /// What the keeper says of `kind` as Ann does it, and whether it happened.
+    pub fn tries(mut self, kind: str, about: String, happens: bool, should: List<String>) {
+        self.sets()
+        let did = self.does(kind)
+        self.s.listen()
+        let said = self.s.log.filter(|l| l.contains("{kind} ")).map(|l| l[l.find(kind)!..].copy())
+        self.s.want(did == happens, "{self.way}, {kind}, {about}: it happened, {did}")
+        self.s.want(said == should, "{self.way}, {kind}, {about}: {said}")
+    }
+}

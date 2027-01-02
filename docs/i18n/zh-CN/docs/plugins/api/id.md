@@ -193,3 +193,106 @@ int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out
 | `entry` | [`handle:registry_entry`](README.md#handles) | 方块、物品或实体类型。 |
 
 结果： `str`. 翻译键。
+
+## registry_names
+
+注册表中的 ID，包括数据包和插件添加的条目；也可以是其标签的 ID，以数据包当前的定义为准。服务器没有该注册表时返回 `not_found`。配方请使用 `recipe_names`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.193 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `registry` | `str` | 注册表，例如 `minecraft:enchantment` 或 `minecraft:worldgen/biome`。 |
+| `tags` | `bool` | 是否改为返回其标签，不带 `#`。 |
+
+结果： `bytes`. 一个 NBT 字符串列表，按注册表的顺序排列。
+
+## tag_entries
+
+标签中的条目，以数据包当前的定义为准。没有该注册表或标签时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 681 | 1.193 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `registry` | `str` | 该标签所属的注册表，例如 `minecraft:item`。 |
+| `tag` | `str` | 标签，例如 `minecraft:logs`，不带 `#`。 |
+
+结果： `bytes`. 一个 NBT 列表，按标签的顺序列出每个条目的 ID。
+
+## registry_read
+
+由数据包定义的注册表中的一个条目，例如魔咒、曲目或画。在服务器重启之前不会改变。没有该注册表或条目时返回 `not_found`；服务器只有其 ID 时返回 `unsupported`，例如游戏在代码中定义的物品，以及少数文件内容不是对象的条目，例如只是一个数字的密度函数。状态效果可以读取：其 `category`、`color` 和 `instant`，以及第一级时的 `attribute_modifiers`，格式与物品的相同。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 691 | 1.193 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `registry` | `str` | 注册表，例如 `minecraft:enchantment`。 |
+| `name` | `str` | 条目的 ID，例如 `minecraft:sharpness`。 |
+
+结果： `bytes`. 一个 NBT 复合标签，字段与数据包中该条目的文件相同。
+
+## block_table
+
+所有方块及其状态和属性，只需读取一次：有了它，插件就能自己处理状态编号。状态的编号等于方块的第一个编号，加上每个属性的取值位置乘以其后各属性所产生的状态数。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 697 | 1.193 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个 NBT 复合标签。按 ID 顺序，每个方块：`blocks` 是名称，整数数组 `first` 和 `default` 是第一个状态和默认状态，`class` 是原版中对应 Java 类在 `classes` 里的位置，多一项的 `starts` 是其属性在整数数组 `of` 中的起始位置。`of` 里是 `properties` 中的位置，`properties` 是带有 `name` 和 `values` 的复合标签列表。`states` 是状态总数。
+
+## block_facts
+
+每个方块状态的特性，与所在位置无关，只需读取一次。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 698 | 1.193 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个 NBT 复合标签。每个状态：字节数组 `light`、`map_color` 和 `sound`（在 `sounds` 中的位置），整数数组 `shape`（在 `shapes` 中的位置），以及整数数组 `flags`。每个方块：`hardness`、`resistance`、`push_reaction`（0 正常，1 被破坏，2 阻挡，3 忽略，4 只能推）、`redstone`（1 发出信号，2 可被比较器读取，3 两者皆是）、`reacts`（1 相邻方块变化时会有动作，2 放置时会有动作，3 两者皆是）和 `item`。形状是一个列表，列出每个箱子的最低角和最高角，每个箱子六个数。标志依次为：1 固体，2 可替换，4 没有碰撞，8 碰撞为完整方块，16 液体，32 会被熔岩点燃，64 传导红石，128 随机刻，256 能遮住相邻的面，512 含有流体，1024 有方块实体，2048 没有正确的工具就不掉落，4096 自行决定是否造成窒息，8192 会造成窒息。从第 14 位起每组六位：下、上、北、南、西、东各面，分别表示能支撑完整的东西、中央的东西和刚性的东西。
+
+## entity_type_flags
+
+某个类型的所有实体共有的特性，原版类型和插件类型都可以查询。没有该类型时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 761 | 1.193 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `kind` | `str` | 类型的 ID，例如 `minecraft:pig`。 |
+
+结果： `u32`. `EntityTypeFlag` 的位。以后可能增加更多位，请忽略不认识的位。

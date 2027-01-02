@@ -106,7 +106,7 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 ## data_pack_file
 
-把一个文件加入此插件自己的数据包 `plugin/<id>`，效果与插件自带该文件相同。用于取决于插件配置的文件。它优先于插件在同一路径自带的文件，对同一路径再次调用会替换前一次的内容。这些文件只在本次启动期间有效，因此每次加载插件时都要添加。与包中的 `data/` 一样，仅限以原生方式运行的插件。WASM 插件会得到 `unsupported`。当 `require-trusted-plugins=true` 时，除非插件受信任，否则这些文件会被忽略。添加了文件的插件不能在服务器运行时重新加载。
+把一个文件加入此插件自己的数据包 `plugin/<id>`，效果与插件自带该文件相同。用于取决于插件配置的文件。它优先于插件在同一路径自带的文件，对同一路径再次调用会替换前一次的内容。这些文件只在本次启动期间有效，因此每次加载插件时都要添加。与包中的 `data/` 一样，仅限以原生方式运行的插件。WASM 插件会得到 `unsupported`。当 `require-trusted-plugins=true` 时，除非插件受信任，否则这些文件会被忽略。添加了文件的插件不能在服务器运行时重新加载。`data_pack_put` 则会创建第二个数据包，WASM 插件也可以使用。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -145,7 +145,7 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 
 ## advancement_list
 
-列出服务器在应用所有数据包后加载的进度。请在一次调用中读完所有页，因为重新加载可能改变列表。`after` 格式无效时返回 `bad_argument`，它已不再加载时返回 `not_found`，在无法访问服务器数据的调用中返回 `unsupported`。
+列出服务器在应用所有数据包后加载的进度。请在一次调用中读完所有页，因为重新加载可能改变列表。`after` 格式无效时返回 `bad_argument`，它已不再加载时返回 `not_found`，在无法访问服务器数据的调用中返回 `unsupported`。拥有 `whole_world` 时，可在服务器作用域中用 `advancement_ids` 一次取得全部 ID。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -178,3 +178,268 @@ int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t 
 | `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
 
 结果： `bytes`. 一个未命名的 NBT 复合标签。`id`、`parent` 和 `root` 是字符串，`children` 和 `criteria` 是字符串列表，`requirements` 是由这类列表组成的列表，每个列表满足一项条件即可。`name` 是聊天栏显示的文本组件。`display` 是一个复合标签，包含 `title`、`description`、`icon`、`frame`（`task`、`goal` 或 `challenge`）、`background`，以及字节标志 `show_toast`、`announce_to_chat` 和 `hidden`。根进度或父进度未加载时没有 `parent`，有祖先未加载时没有 `root`，进度从不显示时没有 `display`，没有背景时没有 `background`。后续版本可能增加字段。
+
+## advancement_ids
+
+以一个列表返回现有的所有进度，包括只给予配方的进度。`advancement_list` 以文本形式逐页提供相同的 ID，在区域调用中也可使用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 660 | 1.193 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个 NBT 列表，包含每项进度的 ID，按服务器中的顺序排列。
+
+## advancement_read
+
+某项进度的内容：显示方式、在进度树中的位置以及所需条件。没有此 ID 的进度时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 661 | 1.193 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+
+结果： `bytes`. 一个 NBT 复合标签：`id`、在聊天中显示的 `name`、条件名称列表 `criteria`、由条件列表组成的列表 `requirements`（每个列表满足其一即可）、有父进度时的 `parent`、`root` 和 `children`（均为 ID）。会显示的进度还有 `display`，包含 `title`、`description`、`icon`、`frame`（`task`、`goal` 或 `challenge`）、有背景时的 `background`、`toast`、`announce`、`hidden`、`x` 和 `y`。
+
+## recipe_add
+
+在服务器运行时添加一个配方。它会一直保留，直到 `/reload`、重启或 `recipe_remove`。已有相同 ID 的配方时返回 `conflict`，不是配方时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 682 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 配方的 ID，可以在任意命名空间中。 |
+| `recipe` | `bytes` | 一个 NBT 复合标签，字段与数据包中的配方相同。结果是一个完整的物品堆，可以带任意组件。原料可以是带有 `calcite:exact`（物品堆列表）的复合标签，表示只接受这些物品堆。锻造配方的结果也会带有基底物品的组件，除非 `calcite:copies` 为 false。合成、锻造或烹饪配方若 `calcite:by_claim` 为 true，则只有在 `recipes` 的声明给出它时才相符。 |
+
+成功时返回 0。
+
+## recipe_remove
+
+移除一个配方，直到 `/reload` 或重启，数据包中的配方也可以移除。没有该配方时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 683 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 配方的 ID。 |
+
+成功时返回 0。
+
+## recipe_reset
+
+将配方恢复为数据包中的样子，或移除所有配方。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 684 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `empty` | `bool` | 是否移除所有配方。 |
+
+成功时返回 0。
+
+## recipe_names
+
+每个配方的 ID，按服务器匹配的顺序排列。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 685 | 1.193 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个 NBT 字符串列表。
+
+## recipe_read
+
+一个配方，格式与 `recipe_add` 接受的相同。没有该配方时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 686 | 1.193 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 配方的 ID。 |
+
+结果： `bytes`. 一个 NBT 复合标签，包含配方的字段。
+
+## recipe_match
+
+合成网格会做出什么，但不实际合成。使用调用开始时的配方。做不出任何东西时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 687 | 1.193 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `width` | `i32` | 网格的宽度，1 到 3。 |
+| `height` | `i32` | 网格的高度，1 到 3。 |
+| `items` | `bytes` | 一个 NBT 复合标签，按槽位列出物品堆，从 0 开始逐行计数。空槽位省略。 |
+
+结果： `bytes`. 一个 NBT 复合标签：`recipe` 是配方的 ID，`result` 是做出的物品堆，`remaining` 按槽位列出留在网格中的物品堆，例如空桶。
+
+## advancement_load
+
+在服务器运行时添加一项进度。同一次调用中就能读取并授予它，客户端在该刻结束时得知，如果届时已授予，还会弹出提示。`keep` 表示是否由世界保留，与 Paper 一样存放在数据包 `bukkit` 中。不保留的进度到 `/reload` 或重启为止。已有相同 ID 的进度时返回 `conflict`，不是进度，或使用 `keep` 而其 ID 不能作为文件名时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 745 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+| `json` | `str` | 进度，与数据包文件中的 JSON 相同。 |
+| `keep` | `bool` | 是否由世界保留。 |
+
+成功时返回 0。
+
+## advancement_remove
+
+从世界为 `advancement_load` 保留的内容中移除一项进度。与 Paper 一样，它在 `/reload` 或重启之前仍然存在，因此还能授予玩家。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 746 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+
+结果： `bool`. 世界是否保留过它。
+
+## brew_mix_add
+
+在服务器运行时为酿造台添加一种混合方式。它会消耗一个原料，并把它接受的每个瓶子变成结果。混合方式先于配方检查，最后添加的最先检查。它们不在配方列表中，但 `recipe_read` 和 `recipe_remove` 接受它们的 ID。它会一直保留到重启、`brew_mix_remove` 或插件重新加载。已有相同 ID 的混合方式或配方时返回 `conflict`，不是混合方式时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 769 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 混合方式的 ID，可使用任意命名空间。 |
+| `mix` | `bytes` | 一个 NBT 复合标签，包含放入瓶子槽位的 `input`、`ingredient`，以及可带任意组件的完整物品堆叠 `result`。前两项是 `recipe_add` 所接受的原料，或者是 `calcite:asks`，此时会通过 `brew_mix` 事件逐个询问物品堆叠。槽位按物品而不是按堆叠决定能否放入，因此使用 `calcite:asks` 时，请在 `input_items` 和 `ingredient_items` 中写明是哪些物品，两者也都是原料。缺少第二项时，除非有其他配方接受该原料的物品，否则这种混合方式永远不会酿造。 |
+
+成功时返回 0。
+
+## brew_mix_remove
+
+移除一种混合方式。不存在时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 770 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 混合方式的 ID。 |
+
+成功时返回 0。
+
+## brew_mix_reset
+
+移除插件添加的所有混合方式。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 771 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+```
+
+成功时返回 0。
+
+## data_pack_put
+
+将文件放入插件的第二个数据包 `plugin/<id>/made`。原生插件和 WASM 插件都可以使用它，而 `data_pack_file` 是把文件加入插件自带的数据包。该数据包在世界的数据包和插件的 `data` 文件夹之后加载。它可以向任意命名空间的任意注册表和标签添加内容，也可以更改游戏已有的内容。每次加载插件时都会重新创建数据包，因此每次都要提供所有文件。服务器运行期间，只有提供的文件相同时才能重新加载插件。如果路径或 JSON 有误，则返回 `bad_argument`，原因见 `last_error`。对于可以执行命令的内容（`function`、`structure`、`worldgen`、`trial_spawner` 和函数标签），没有 `console` 权限时返回 `denied`。如果服务器启动时无法读取该数据包，服务器会停用该插件，并在没有它的情况下启动。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 772 | 1.193 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_pack_put(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `path` | `str` | 文件在数据包中的路径，例如 `data/my_plugin/enchantment/zap.json`。`data` 之前可以有覆盖层文件夹，`pack.mcmeta` 也可以作为文件。 |
+| `contents` | `bytes` | 文件的内容，最大 16 MiB。 |
+
+成功时返回 0。
+
+## data_pack_read
+
+在世界加载之前，读取要加载的数据包中某个文件夹里的 JSON 文件：包括 Minecraft 自己的数据包、世界的数据包，以及在此插件之前加载的插件的数据包。此插件提供的文件尚不在其中。如果不是数据包可以拥有的文件夹，则返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 773 | 1.193 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `folder` | `str` | 每个命名空间中的文件夹，例如 `tags/item` 或 `enchantment`。其中的子文件夹也计算在内。 |
+
+结果： `bytes`. 一个 NBT 复合标签，每个文件的 ID 对应一个列表：各数据包中该文件的内容，以字节数组表示，最低的数据包在前。

@@ -1,0 +1,166 @@
+/// What a player's client is told of armor and the off hand that change while a menu is open, on a server that does as Paper: each at once, as a slot of
+/// their own window, in the bytes recorded on Paper 26.4.1 (round 202, CAL-2839). It's the same whether the console or a plugin does it, for what's put on,
+/// taken off, worn down by a hit or cleared, in a barrel and in a plugin's own menu, and it isn't sent again as the menu closes. A hotbar slot is told in
+/// the menu's window, as ever. An advancement for armor comes then too.
+///
+/// And that without `follow-paper` it waits till the menu closes, as in the game.
+module test.plugin_java_worn_beside_menus
+
+import protocol.play.{ServerboundContainerClose, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{hex, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+field Inventory menu
+enable
+  menu = Bukkit.createInventory(null, 27, "Menu")
+command menu
+  Bukkit.getPlayerExact("Ann").openInventory(menu)
+command wear
+  (Bukkit.getPlayerExact("Ann").getInventory() as PlayerInventory).setItem(EquipmentSlot.valueOf(Arrays.asList(args).get(0) as String), new ItemStack(Material.valueOf(Arrays.asList(args).get(1) as String)))
+command bare
+  (Bukkit.getPlayerExact("Ann").getInventory() as PlayerInventory).setItem(EquipmentSlot.valueOf(Arrays.asList(args).get(0) as String), null)
+"#
+
+// Each by the console's name and by Bukkit's, its slot in the own window, and the item and its bytes.
+const WORN: [(str, str, i32, str, str); 5] = [
+    ("armor.head", "HEAD", 5, "iron_helmet", "01cf080000"),
+    ("armor.chest", "CHEST", 6, "iron_chestplate", "01d0080000"),
+    ("armor.legs", "LEGS", 7, "iron_leggings", "01d1080000"),
+    ("armor.feet", "FEET", 8, "iron_boots", "01d2080000"),
+    ("weapon.offhand", "OFF_HAND", 45, "shield", "01bf0b0000"),
+]
+
+struct Scene {
+    s: Server
+    ann: usize
+}
+
+impl Scene {
+    // The slots Ann was sent since, each as the window, the slot and the stack's bytes.
+    fn slots(mut self) -> List<String> {
+        var out = List<String>()
+        for (name, body) in self.s.sent(self.ann) {
+            if name != "container_set_slot" { continue }
+            // The window's number is under 128, and the state after it is one byte or two.
+            let after = if body[1] >= 128 { 3usize } else { 2 }
+            out.push("{body[0]} slot {i32(body[after]) * 256 + i32(body[after + 1])} {hex(body[after + 2..])}")
+        }
+        return out
+    }
+
+    // What Ann is sent within two ticks of the command `line`.
+    fn does(mut self, line: String) -> List<String> {
+        _ = self.s.sent(self.ann)
+        self.s.rig.console(line)
+        self.s.rig.tick_n(2)
+        return self.slots()
+    }
+
+    fn wants(mut self, what: String, got: List<String>, want: String) {
+        self.s.want(got.join(", ") == want, "{what}: {got}, not {want}")
+    }
+
+    // Opens the barrel or the plugin's menu, or nothing, and gives its window.
+    fn opens(mut self, menu: str) -> i32 {
+        _ = self.s.sent(self.ann)
+        match menu {
+            "barrel" => self.s.rig.send(self.ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 0.9f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play)),
+            "menu" => self.s.rig.console("menu"),
+            _ => return 0,
+        }
+        self.s.rig.tick_n(2)
+        for (name, body) in self.s.sent(self.ann) { if name == "open_screen" { return i32(body[0]) } }
+        panic("{menu} doesn't open")
+    }
+
+    fn closes(mut self, window: i32) -> List<String> {
+        _ = self.s.sent(self.ann)
+        if window != 0 { self.s.rig.send(self.ann, packet(ServerboundContainerClose { container_id: window }, State.Play)) }
+        self.s.rig.tick_n(2)
+        return self.slots()
+    }
+
+    fn plays(mut self, menu: str) {
+        let window = self.opens(menu)
+        for (place, slot, n, item, bytes) in WORN {
+            let (on, off) = ("0 slot {n} {bytes}", "0 slot {n} 00")
+            let given = self.does("item replace entity Ann {place} with {item}")
+            self.wants("{menu}: the console, {place}", given, on)
+            let taken = self.does("item replace entity Ann {place} with air")
+            self.wants("{menu}: the console, {place} off", taken, off)
+            let worn = self.does("wear {slot} {item.to_upper_root()}")
+            self.wants("{menu}: a plugin, {slot}", worn, on)
+            let bare = self.does("bare {slot}")
+            self.wants("{menu}: a plugin, {slot} off", bare, off)
+        }
+        let hotbar = self.does("item replace entity Ann hotbar.3 with stone")
+        let at = match menu { "barrel" => 57, "menu" => 57, _ => 39 }
+        self.wants("{menu}: the hotbar", hotbar, "{window} slot {at} 01010000")
+        _ = self.does("item replace entity Ann armor.head with iron_helmet")
+        let hit = self.does("damage Ann 4 minecraft:player_attack by Bob")
+        self.wants("{menu}: a hit wears the helmet", hit, String("0 slot 5 01cf0801000301"))
+        _ = self.does("item replace entity Ann weapon.offhand with shield")
+        let cleared = self.does("clear Ann")
+        for want in ["0 slot 5 00", "0 slot 45 00"] { self.s.want(cleared.filter(|l| l == want).len() == 1, "{menu}: cleared, {cleared} without one {want}") }
+        let end = self.closes(window)
+        self.wants("{menu}: closed", end, String())
+        self.s.rig.console("effect give Ann instant_health")
+        self.s.rig.tick_n(12)
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Worn.jar")
+    write(jar.copy(), plugin_jar("Worn", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "worn.calcite"))
+    assert(not made.contains("aren't there"), made)
+    var wrong = List<String>()
+    for follows in [true, false] {
+        var h = Scene { s: Server.start(dir.copy(), follow_paper: follows), ann: 0 }
+        h.ann = h.s.join("Ann")
+        let bob = h.s.join("Bob")
+        for p in [h.ann, bob] { h.s.rig.accept_pending(p) }
+        for l in ["gamerule minecraft:spawn_mobs false", "gamemode survival Ann", "setblock 2 -60 0 barrel", "tp Ann 0.5 -60 0.5 180 0", "tp Bob 0.5 -60 4.5"] { h.s.rig.console(l) }
+        h.s.rig.tick_n(3)
+        for p in [h.ann, bob] { h.s.rig.accept_pending(p) }
+        h.s.rig.tick_n(60)
+        if follows {
+            // The first armor they ever had gives an advancement, though the barrel is open.
+            let window = h.opens("barrel")
+            h.s.rig.console("item replace entity Ann armor.head with iron_helmet")
+            h.s.rig.tick_n(2)
+            let names = h.s.sent(h.ann).map(|p| p.0.copy())
+            h.s.want(names.contains("update_advancements"), "the first helmet, with a barrel open: {names}")
+            _ = h.closes(window)
+            _ = h.does("clear Ann")
+            for menu in ["none", "barrel", "menu"] { h.plays(menu) }
+        } else {
+            let window = h.opens("barrel")
+            let given = h.does("item replace entity Ann armor.head with iron_helmet")
+            h.wants("without follow-paper", given, String())
+            let end = h.closes(window)
+            h.wants("without follow-paper, closed", end, String("0 slot 5 01cf080000"))
+        }
+        h.s.stop()
+        wrong.extend(h.s.wrong.map(|w| w.copy()))
+        wrong.extend(h.s.faults.map(|f| "a fault: {f}"))
+    }
+    remove_dir_all(dir)!
+    assert(wrong.is_empty(), "{wrong.len()} aren't as they should be:\n{wrong.join("\n")}")
+    println("ok")
+}

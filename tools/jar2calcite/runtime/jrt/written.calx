@@ -1,0 +1,261 @@
+module jrt.written
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.byte_buddy.{fits}
+import jrt.classes.{ABSTRACT_METHOD_ERROR, BUDDY_FIELD, BUDDY_VALUE, CLASS, ILLEGAL_STATE_EXCEPTION, INVOCATION_HANDLER_ADAPTER, METHOD, OBJECT, OBJECT_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.dynamic.{A_WRITTEN, dynamic_kind}
+import jrt.dynamic as others
+import jrt.members.{left_out, read_field, run_member, write_field}
+import jrt.meta.{FieldInfo, HAS_METHODS, Note, notes_in, types_of}
+import jrt.mirrors.{ABSTRACT, PRIVATE, STATIC, SYNTHETIC, interfaces_of, is_reference, new_member, notes_of, number_of, shown_type}
+import jrt.proxies.{fitting, place_in}
+import jrt.proxies as handlers
+import jrt.vm.{Vm}
+
+// Calls on the objects of classes that Byte Buddy made (`jrt.byte_buddy`, D2935). In a plugin that makes such
+// classes the generated code asks here first where one can be behind a call. A method that no rule is for is
+// the class's above.
+
+/// A method that no rule is for, and one that the class above has no code for either.
+const NO_RULE: i32 = -1
+const NO_CODE: i32 = -2
+
+/// Where Byte Buddy has the annotations that say what a parameter gets.
+const BINDS: str = "Lnet/bytebuddy/implementation/bind/annotation/"
+
+/// The class whose code `o` has: its own, or the one that Byte Buddy extended.
+pub fn class_behind(vm: Vm, o: Ref) -> i32 ! Thrown {
+    let class = try vm.class_of(o)
+    let behind = vm.classes[usize.wrap(class)].behind
+    return if behind >= 0 { behind } else { class }
+}
+
+/// Whether a call on `o` is for `called` to answer.
+pub fn answers(vm: mut Vm, o: Ref, owner: i32, name: str, desc: str) -> bool ! Thrown {
+    if dynamic_kind(vm, o) != A_WRITTEN {
+        return try others.answers(vm, o, name)
+    }
+    let class = vm.class_at(o)
+    return (try rule_for(mut vm, class, owner, name, desc)).0 != NO_RULE
+}
+
+// The place of the rule for a method, and the class that declares it.
+fn rule_for(vm: mut Vm, class: i32, owner: i32, name: str, desc: str) -> (i32, i32) ! Thrown {
+    let key = "{class}.{owner}.{name}{desc}"
+    let up = vm.classes[usize.wrap(class)].behind
+    let (declarer, has_code) = declared(mut vm, up, owner, name, desc)
+    if let had = vm.meta.rules.get(key) {
+        return (had, declarer)
+    }
+    let rules = if let w = vm.meta.written.find(class) { w.value.rules.copy() } else { [] }
+    var at = if has_code { NO_RULE } else { NO_CODE }
+    for (i, (matcher, _)) in rules.enumerate() {
+        if try fits(mut vm, matcher, declarer, name, desc) {
+            at = i32.wrap(i)
+            break
+        }
+    }
+    vm.meta.rules.insert(key, at)
+    return (at, declarer)
+}
+
+// Which class or interface declares a method that's called as one of `owner`'s, and whether the class `up` or
+// one above it has code for it.
+fn declared(vm: mut Vm, up: i32, owner: i32, name: str, desc: str) -> (i32, bool) {
+    var at = up
+    while at >= 0 {
+        let place = place_in(mut vm, at, name, desc)
+        if place >= 0 {
+            return (at, notes_of(mut vm, at).value.methods[usize.wrap(place)].flags & ABSTRACT == 0)
+        }
+        at = vm.classes[usize.wrap(at)].parent
+    }
+    if (name == "equals" and desc == "(Ljava/lang/Object;)Z") or (name == "hashCode" and desc == "()I") or (name == "toString" and desc == "()Ljava/lang/String;") {
+        return (OBJECT, true)
+    }
+    let is_above = vm.extends(up, owner)
+    var waiting: List<i32> = [owner]
+    var next: usize = 0
+    while next < waiting.len() {
+        let one = waiting[next]
+        let place = place_in(mut vm, one, name, desc)
+        if place >= 0 {
+            return (one, is_above and notes_of(mut vm, one).value.methods[usize.wrap(place)].flags & ABSTRACT == 0)
+        }
+        waiting.extend(interfaces_of(mut vm, one))
+        next += 1
+    }
+    // The library's own classes don't list what they have.
+    return (owner, is_above)
+}
+
+/// What calling `name` on `this` gives, for a class that has it from `owner`.
+//~ pausable
+pub fn called(vm: mut Vm, this: Ref, owner: i32, name: str, desc: str, args: List<Ref>) -> Ref ! Thrown {
+    if dynamic_kind(vm, this) != A_WRITTEN {
+        return try handlers.called(mut vm, this, owner, name, desc, args)
+    }
+    let class = vm.class_at(this)
+    let (at, declarer) = try rule_for(mut vm, class, owner, name, desc)
+    let (_, gives) = types_of(desc)
+    if at < 0 {
+        let message = "Receiver class {vm.class_name(class)} does not define or inherit an implementation of the resolved method {name}{desc} of {vm.class_name(declarer)}"
+        fail vm.raise(ABSTRACT_METHOD_ERROR, message)
+    }
+    let does = if let w = vm.meta.written.find(class) { w.value.rules[usize.wrap(at)].1 } else { NULL }
+    let kind = vm.class_at(does)
+    let what = vm.peek_r(does, 0)
+    if kind == BUDDY_VALUE {
+        if what == NULL and gives != "V" and not is_reference(gives) {
+            fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Cannot return null from {name}{desc}")
+        }
+        return try fitting(mut vm, what, gives)
+    }
+    if kind == BUDDY_FIELD {
+        let field = try vm.text(what)
+        return try through_field(mut vm, this, field, gives, args)
+    }
+    let place = place_in(mut vm, declarer, name, desc)
+    let m = new_member(mut vm, METHOD, declarer, place, name, desc)
+    if kind == INVOCATION_HANDLER_ADAPTER {
+        let given = vm.new_array_of(OBJECT_ARRAY, args.copy())
+        let v = try (vm.pausable.invoke_handler)(mut vm, what, this, m, given)
+        return try fitting(mut vm, v, gives)
+    }
+    let v = try delegated(mut vm, this, what, m, args)
+    return try fitting(mut vm, v, gives)
+}
+
+// A getter's or a setter's work.
+fn through_field(vm: mut Vm, this: Ref, name: String, gives: String, args: List<Ref>) -> Ref ! Thrown {
+    let info = field_called(mut vm, this, name) else {
+        let message = "Could not locate {name}"
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, message)
+    }
+    if args.is_empty() and gives != "V" {
+        let v = try read_field(mut vm, info, this)
+        return try fitting(mut vm, v, gives)
+    }
+    if args.len() == 1 and gives == "V" {
+        _ = try write_field(mut vm, info, this, args[0])
+        return NULL
+    }
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "A method that takes {args.len()} arguments and gives {gives} isn't one for the field {name}")
+}
+
+// The field of an object that its class or one above calls `name`.
+fn field_called(vm: mut Vm, o: Ref, name: String) -> FieldInfo? {
+    var at = vm.class_at(o)
+    while at >= 0 {
+        if let f = notes_of(mut vm, at).value.fields.find(|f| f.name == name) {
+            return some(f.copy())
+        }
+        at = vm.classes[usize.wrap(at)].parent
+    }
+    return none
+}
+
+// Runs the one method of `target` that calls go to, with what its annotations ask for.
+//~ pausable
+fn delegated(vm: mut Vm, this: Ref, target: Ref, m: Ref, args: List<Ref>) -> Ref ! Thrown {
+    let (class, at) = try chosen(mut vm, target)
+    let info = notes_of(mut vm, class).value.methods[at].copy()
+    let (takes, _) = types_of(info.desc)
+    let texts = info.param_annotations.copy()
+    let missing = takes.len() - texts.len().min(takes.len())
+    var given: List<Ref> = []
+    var free: usize = 0
+    let made = vm.class_at(this)
+    for (i, t) in takes.enumerate() {
+        let notes = notes_in(if i < missing { String() } else { texts[i - missing].copy() }).filter(|n| n.desc.starts_with(BINDS) and not n.desc.ends_with("/RuntimeType;"))
+        if notes.is_empty() {
+            // One without an annotation gets the next argument.
+            given.push(try argument(mut vm, args, free, info.name))
+            free += 1
+            continue
+        }
+        let kind = notes[0].desc[BINDS.len()..].trim_suffix(";").copy()
+        let class_of_it = vm.class_named(t.copy())
+        given.push(match kind {
+            "This" => this,
+            "AllArguments" => vm.new_array_of(class_of_it, args.copy()),
+            "Argument" => try argument(mut vm, args, usize.wrap(number_in(notes[0])), info.name),
+            "Origin" => match t {
+                "Ljava/lang/reflect/Method;" => m,
+                "Ljava/lang/Class;" => vm.class_object(made),
+                _ => try unsupported(mut vm, "{kind} for a {shown_type(t)}"),
+            },
+            "FieldValue" => {
+                let name = text_in(notes[0])
+                let field = field_called(mut vm, this, name) else {
+                    let message = "Could not locate {name}"
+                    fail vm.raise(ILLEGAL_STATE_EXCEPTION, message)
+                }
+                try read_field(mut vm, field, this)
+            },
+            _ => try unsupported(mut vm, kind),
+        })
+    }
+    let member = new_member(mut vm, METHOD, class, i32.wrap(at), info.name, info.desc)
+    let all = vm.new_array_of(OBJECT_ARRAY, given)
+    return try run_member(mut vm, member, info, if info.flags & STATIC != 0 { NULL } else { target }, all)
+}
+
+fn unsupported(vm: mut Vm, what: String) -> Ref ! Thrown {
+    fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Byte Buddy with @{what}")
+}
+
+fn argument(vm: mut Vm, args: List<Ref>, at: usize, name: String) -> Ref ! Thrown {
+    if at >= args.len() {
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "{name} asks for argument {at} of a method that takes {args.len()}")
+    }
+    return args[at]
+}
+
+fn number_in(n: Note) -> i64 {
+    for (name, v) in n.values {
+        if name == "value" {
+            if let Number(_, x) = v { return x }
+        }
+    }
+    return 0
+}
+
+fn text_in(n: Note) -> String {
+    for (name, v) in n.values {
+        if name == "value" {
+            if let Text(x) = v { return x.copy() }
+        }
+    }
+    return String()
+}
+
+// The method that calls go to, by its class and its place there: an object's own, or a class's static one.
+// Byte Buddy weighs several against each other by their parameters, which this doesn't.
+fn chosen(vm: mut Vm, target: Ref) -> (i32, usize) ! Thrown {
+    let is_static = vm.class_at(target) == CLASS
+    let first = if is_static { try number_of(vm, target) } else { vm.class_at(target) }
+    var found: List<(i32, usize)> = []
+    var seen: List<String> = []
+    var at = first
+    while at >= 0 and at != OBJECT {
+        let notes = notes_of(mut vm, at)
+        if notes.value.kept & HAS_METHODS == 0 {
+            let message = "the methods of {vm.class_name(at)}, which Byte Buddy goes to"
+            return try left_out<(i32, usize)>(mut vm, message)
+        }
+        for (i, m) in notes.value.methods.enumerate() {
+            let is_one = not m.name.starts_with("<") and m.flags & (PRIVATE | SYNTHETIC) == 0 and (m.flags & STATIC != 0) == is_static
+            if is_one and not seen.contains("{m.name}{m.desc}") and not m.annotations.contains("{BINDS}IgnoreForBinding;") {
+                seen.push("{m.name}{m.desc}")
+                found.push((at, i))
+            }
+        }
+        at = if is_static { -1 } else { vm.classes[usize.wrap(at)].parent }
+    }
+    if found.len() != 1 {
+        let message = "Byte Buddy with {vm.class_name(first)}, which has {found.len()} methods that a call could go to"
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, message)
+    }
+    return found[0]
+}

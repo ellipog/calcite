@@ -1,0 +1,277 @@
+/// Mobs tamed, bred, sheared and turned into others are asked about twice: first before any of it is done, `entity_tame`, `entity_breed`, `entity_shear`
+/// and `entity_convert` (D3059), then `entity_tamed` (still before the mob is tame, CAL-2839), `entity_birth`, `player_shear` or `dispenser_shear`
+/// and `entity_coming` (CAL-2835). Where the first is refused the second isn't asked, and refusing either leaves the same behind.
+module test.plugin_mob_pairs
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundInteract}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{temp_dir}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, live_server, run_child}
+
+const CODE: str = #"
+import calcite.{AbiError, Entity, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event, compound, from_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "pairs", api: "1.193")
+pub struct Pairs {
+    tames: Tames
+    tamed: Tamed
+    breeds: Breeds
+    births: Births
+    shears: Shears
+    shorn: Shorn
+    dispensed: Dispensed
+    converts: Converts
+    comes: Comes
+}
+
+// Says `event` and whether the mob has an owner, and refuses it where the mob's tags say `no_` and its name.
+fn say(ctx: RegionCtx, _e: Event, event: str, whose: Entity) ! AbiError {
+    let nbt = compound(try from_bytes(try ctx.entity_nbt_read(whose)))!
+    try ctx.log(LOG_LEVEL_INFO, "{event}{if nbt.contains("Owner") { " owned" } else { "" }}")
+    if let given = nbt.find("Tags") {
+        if let Tag.List(all) = given {
+            for t in all { if let Tag.String(name) = t { if name == "no_{event}" { try Event.cancel(ctx, true) } } }
+        }
+    }
+}
+
+@on("entity_tame")
+pub fn tames(ctx: RegionCtx, e: Event) ! AbiError { try say(ctx, e, "tame", e.entity("entity")!) }
+
+@on("entity_tamed")
+pub fn tamed(ctx: RegionCtx, e: Event) ! AbiError { try say(ctx, e, "tamed", e.entity("entity")!) }
+
+@on("entity_breed")
+pub fn breeds(ctx: RegionCtx, e: Event) ! AbiError { try say(ctx, e, "breed", e.entity("entity")!) }
+
+@on("entity_birth")
+pub fn births(ctx: RegionCtx, e: Event) ! AbiError { try say(ctx, e, "birth", e.entity("mother")!) }
+
+@on("entity_shear")
+pub fn shears(ctx: RegionCtx, e: Event) ! AbiError { try say(ctx, e, "shear", e.entity("entity")!) }
+
+@on("player_shear")
+pub fn shorn(ctx: RegionCtx, e: Event) ! AbiError { try say(ctx, e, "shorn", e.entity("entity")!) }
+
+@on("dispenser_shear")
+pub fn dispensed(ctx: RegionCtx, e: Event) ! AbiError { try say(ctx, e, "dispensed", e.entity("entity")!) }
+
+@on("entity_convert")
+pub fn converts(ctx: RegionCtx, e: Event) ! AbiError { try say(ctx, e, "convert", e.entity("entity")!) }
+
+@on("entity_coming")
+pub fn comes(ctx: RegionCtx, e: Event) ! AbiError {
+    if let old = e.entity("made_of") { try say(ctx, e, "turned", old) }
+}
+"#
+
+struct Scene {
+    rig: Rig
+    alex: usize
+    wrong: List<String> = List<String>()
+}
+
+impl Scene {
+    fn heard(mut self) -> List<String> {
+        var out = List<String>()
+        let d = mut self.rig.server.driver.value else return out
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => out.push(text.copy()),
+                Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                _ => {},
+            }
+        }
+        return out
+    }
+
+    fn holds(mut self, test: String) -> bool {
+        return answer(mut self.rig, "execute if {test}").contains("Test passed")
+    }
+
+    // What was heard, and whether what should come of it did.
+    fn told(mut self, name: String, got: List<String>, want: List<str>, done: bool, test: String) {
+        if got != want.map(|w| String(w)) { self.wrong.push("{name}: heard {got}, want {want}") }
+        let is_done = self.holds(test)
+        if is_done != done { self.wrong.push("{name}: done is {is_done}, want {done}") }
+        self.rig.console("kill @e[type=!player]")
+        self.rig.console("clear Alex")
+        self.rig.tick_n(22)
+        self.rig.console("kill @e[type=!player]")
+        self.rig.tick()
+        _ = self.heard()
+    }
+
+    fn summon(mut self, kind: str, at: str, nbt: String) -> i32 {
+        self.rig.clients[self.alex].seen.clear()
+        self.rig.console("summon {kind} {at} \{PersistenceRequired:1b,{nbt}\}")
+        self.rig.tick()
+        let seen = self.rig.clients[self.alex].seen.copy()
+        assert(not seen.is_empty(), "{kind} isn't shown")
+        return seen[seen.len() - 1]
+    }
+
+    // The player's hand, with `item` in it, on the mob `id`, till plugins hear of something.
+    fn used(mut self, item: str, id: i32) -> List<String> {
+        self.rig.console("item replace entity Alex container.0 with minecraft:{item}")
+        self.rig.tick()
+        _ = self.heard()
+        for _ in 0..60 {
+            self.rig.send(self.alex, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+            self.rig.tick()
+            let got = self.heard()
+            if not got.is_empty() { return got }
+        }
+        return List<String>()
+    }
+
+    fn tames(mut self, tag: str, want: List<str>) {
+        let id = self.summon("wolf", "0.5 -60 2.5", "NoAI:1b,Tags:[\"{tag}\"]")
+        self.rig.clients[self.alex].listening = true
+        self.rig.clients[self.alex].entity_events.clear()
+        let got = self.used("bone 64", id)
+        let owned = answer(mut self.rig, String("data get entity @e[type=wolf,limit=1] Owner")).contains("[I;")
+        if owned != (tag == "yes") { self.wrong.push("a wolf, {tag}: owned is {owned}, want {tag == "yes"}") }
+        let hearts = self.rig.clients[self.alex].entity_events.any(|ev| ev.0 == id and ev.1 == some(7i8))
+        let smoke = self.rig.clients[self.alex].entity_events.any(|ev| ev.0 == id and ev.1 == some(6i8))
+        self.rig.clients[self.alex].listening = false
+        if hearts != (tag == "yes") { self.wrong.push("a wolf, {tag}: hearts is {hearts}, want {tag == "yes"}") }
+        if tag != "yes" and not smoke { self.wrong.push("a wolf, {tag}: no smoke on refusal") }
+        self.told("a wolf, {tag}", got, want, tag == "yes", String("entity @e[type=wolf,nbt=\{Sitting:1b\}]"))
+    }
+
+    fn rides(mut self, tag: str, want: List<str>) {
+        self.rig.console("clear Alex")
+        let id = self.summon("horse", "0.5 -60 2.5", "Temper:100,Tags:[\"{tag}\"]")
+        self.rig.clients[self.alex].listening = true
+        self.rig.clients[self.alex].entity_events.clear()
+        self.rig.send(self.alex, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+        var got = List<String>()
+        for _ in 0..1000 {
+            self.rig.tick()
+            got.extend(self.heard())
+            if not got.is_empty() { break }
+        }
+        self.rig.tick_n(2)
+        got.extend(self.heard())
+        let owned = answer(mut self.rig, String("data get entity @e[type=horse,limit=1] Owner")).contains("[I;")
+        if owned != (tag == "yes") { self.wrong.push("a horse, {tag}: owned is {owned}, want {tag == "yes"}") }
+        let up = answer(mut self.rig, String("data get entity Alex RootVehicle.Entity.id")).contains("horse")
+        if up != (tag == "yes") { self.wrong.push("a horse, {tag}: riding is {up}, want {tag == "yes"}") }
+        let hearts = self.rig.clients[self.alex].entity_events.any(|ev| ev.0 == id and ev.1 == some(7i8))
+        let smoke = self.rig.clients[self.alex].entity_events.any(|ev| ev.0 == id and ev.1 == some(6i8))
+        self.rig.clients[self.alex].listening = false
+        if hearts != (tag == "yes") { self.wrong.push("a horse, {tag}: hearts is {hearts}, want {tag == "yes"}") }
+        if tag != "yes" and not smoke { self.wrong.push("a horse, {tag}: no smoke on refusal") }
+        self.rig.console("ride Alex dismount")
+        self.told("a horse, {tag}", got, want, tag == "yes", String("entity @e[type=horse,nbt=\{Tame:1b\}]"))
+        self.rig.console("tp Alex 0.5 -60 0.5")
+        self.rig.tick()
+        self.rig.accept_pending(self.alex)
+        self.rig.tick_n(2)
+    }
+
+    fn shears(mut self, kind: str, tag: str, want: List<str>, test: str) {
+        let id = self.summon(kind, "0.5 -60 2.5", "NoAI:1b,Tags:[\"{tag}\"]")
+        let got = self.used("shears", id)
+        self.told("a {kind}, {tag}", got, want, tag == "yes", String(test))
+    }
+
+    fn breeds(mut self, tag: str, want: List<str>) {
+        for x in ["2.5", "3.3"] { self.rig.console("summon cow {x} -60 2.5 \{InLove:600,Tags:[\"{tag}\"]\}") }
+        var got = List<String>()
+        for _ in 0..300 {
+            self.rig.tick()
+            got.extend(self.heard())
+            if not got.is_empty() { break }
+        }
+        self.rig.tick_n(5)
+        got.extend(self.heard())
+        self.told("cows, {tag}", got, want, tag == "yes", "entity @e[type=cow,tag=!{tag}]")
+    }
+
+    fn dispenses(mut self, tag: str, want: List<str>) {
+        self.rig.console("setblock 0 -60 4 dispenser[facing=south]\{Items:[\{Slot:0b,id:\"minecraft:shears\",count:1\}]\}")
+        _ = self.summon("sheep", "0.5 -60 5.5", "NoAI:1b,Tags:[\"{tag}\"]")
+        self.rig.console("setblock 0 -60 3 redstone_block")
+        self.rig.tick_n(6)
+        let got = self.heard()
+        self.rig.console("setblock 0 -60 3 air")
+        self.rig.console("setblock 0 -60 4 air")
+        self.told("a dispenser, {tag}", got, want, tag == "yes", String("entity @e[type=sheep,nbt=\{Sheared:1b\}]"))
+    }
+
+    // A pig that a bolt strikes, on several ticks. One the first event spared isn't asked about again for that bolt.
+    fn strikes(mut self, tag: str, want: List<str>) {
+        _ = self.summon("pig", "0.5 -60 5.5", "NoAI:1b,Tags:[\"{tag}\"]")
+        self.rig.console("summon lightning_bolt 0.5 -60 5.5")
+        var got = List<String>()
+        for _ in 0..20 {
+            self.rig.tick()
+            for row in self.heard() { if not got.contains(row) { got.push(row.copy()) } }
+        }
+        self.told("a pig, {tag}", got, want, tag == "yes", String("entity @e[type=zombified_piglin]"))
+    }
+}
+
+fn exercise(dir: String) {
+    var rig = live_server(dir, ["pairs"])
+    for c in ["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamerule fire_spread_radius_around_player 0", "difficulty hard", "time set 18000"] { rig.console(c) }
+    let alex = rig.join("Alex")
+    rig.console("gamemode survival Alex")
+    rig.console("effect give Alex resistance infinite 4 true")
+    rig.console("tp Alex 0.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.tick_n(3)
+    var s = Scene { rig: rig, alex: alex }
+    _ = s.heard()
+
+    s.tames("yes", ["tame", "tamed"])
+    s.tames("no_tame", ["tame"])
+    s.tames("no_tamed", ["tame", "tamed"])
+    s.rides("yes", ["tame", "tamed"])
+    s.rides("no_tame", ["tame"])
+    s.rides("no_tamed", ["tame", "tamed"])
+    s.breeds("yes", ["breed", "birth"])
+    s.breeds("no_breed", ["breed"])
+    s.breeds("no_birth", ["breed", "birth"])
+    let shorn = "entity @e[type=sheep,nbt=\{Sheared:1b\}]"
+    s.shears("sheep", "yes", ["shear", "shorn"], shorn)
+    s.shears("sheep", "no_shear", ["shear"], shorn)
+    s.shears("sheep", "no_shorn", ["shear", "shorn"], shorn)
+    let cow = "entity @e[type=cow]"
+    s.shears("mooshroom", "yes", ["shear", "convert", "shorn", "turned"], cow)
+    s.shears("mooshroom", "no_convert", ["shear", "convert"], cow)
+    s.shears("mooshroom", "no_shorn", ["shear", "convert", "shorn"], cow)
+    s.dispenses("yes", ["shear", "dispensed"])
+    s.dispenses("no_shear", ["shear"])
+    s.dispenses("no_dispensed", ["shear", "dispensed"])
+    s.strikes("yes", ["convert", "turned"])
+    s.strikes("no_convert", ["convert"])
+    s.strikes("no_turned", ["convert", "turned"])
+
+    assert(s.wrong.is_empty(), "{s.wrong.len()} wrong:\n{s.wrong.join("\n")}")
+    stopped(mut s.rig)
+    if let d = mut s.rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MOB_PAIRS_DIR") {
+        exercise(dir)
+        return
+    }
+    let dir = temp_dir()!
+    if not build_plugin(dir.copy(), "pairs", String(CODE), "\"events\", \"world_write\"", api: "1.193") {
+        println("skipping the pairs, as building a plugin needs calx")
+        println("ok")
+        return
+    }
+    run_child("plugin_mob_pairs", "CALCITE_MOB_PAIRS_DIR", dir)
+    println("ok")
+}

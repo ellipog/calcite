@@ -100,7 +100,7 @@ Ergebnis: `str`. Der Name der Version.
 
 ## random_u64
 
-Der nächste Wert aus dem eigenen Zufallszahlenstrom des Plugins für diese Region, die globale Instanz oder diese Phase der Chunk-Generierung. Der Startwert wird deterministisch festgelegt (D44).
+Der nächste Wert aus dem eigenen Zufallszahlenstrom des Plugins für diese Region, die globale Instanz oder diese Phase der Chunk-Generierung. Der Startwert wird deterministisch festgelegt (D44). Bei einem Plugin mit `follows = "paper"` stammt er stattdessen aus einem Geheimnis des Systems, das niemand vorhersagen kann.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ Ob der Server die Spielerkonten bei Mojang überprüft (`online-mode`).
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 292 | 1.20 | region, global, server, live | keine | `core` | versionsunabhängig |
+| 292 | 1.20 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_server_online_mode(uint64_t ctx);
@@ -164,7 +164,7 @@ Die maximale Spielerzahl des Servers gemäß `max-players`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 293 | 1.20 | region, global, server, live | keine | `core` | versionsunabhängig |
+| 293 | 1.20 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_server_max_players(uint64_t ctx);
@@ -178,7 +178,7 @@ Der Name des Weltordners, `level-name`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 294 | 1.20 | region, global, server, live | keine | `core` | versionsunabhängig |
+| 294 | 1.20 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -291,3 +291,152 @@ int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Ergebnis: `bytes`. Ein unbenanntes NBT-Compound. Zeichenketten `channel` und `game_version`, der Int `protocol`, Long-Werte `api_major` und `api_minor` und optionale Zeichenketten `tag`, `commit`, `commit_time` und `base_time`. `channel` ist `release`, `nightly`, `maintenance`, `custom` oder `dev`. Spätere Versionen können weitere ergänzen. `tag` ist ein Release-Tag wie `v1.1.0`, `commit` ein vollständiger Commit-Hash. Die Zeiten sind in UTC, etwa `2026-12-25T03:27:28Z`.
+
+## scoreboard_read
+
+Das jetzige Scoreboard der Welt, ohne die in diesem Aufruf verlangten Änderungen: das NBT-Compound, als das das Spiel es speichert, mit `Objectives`, `PlayerScores`, `DisplaySlots` und `Teams`, die jeweils fehlen, solange sie leer sind.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.193 | server | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `bytes`. Das Scoreboard.
+
+## scoreboard_change
+
+Ändert nach dem Aufruf das Scoreboard der Welt in der angegebenen Reihenfolge, wie `/scoreboard` und `/team`, aber ohne jemandem etwas zu melden. Eine nicht mögliche Änderung, etwa ein Punktestand für ein unbekanntes Ziel, wird ausgelassen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.193 | global, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `changes` | `bytes` | Eine NBT-Liste von Compounds mit je einem `op`, in den Formen, die in der Anleitung zu Spielern stehen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## access_read
+
+Eine der Listen, die festlegen, wer beitreten darf und was jemand darf, ohne die in diesem Aufruf verlangten Änderungen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.193 | region, global, net, server, live | `moderation` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | Die Liste. |
+
+Ergebnis: `bytes`. Eine NBT-Liste von Compounds. Ein Operator hat `uuid`, `name`, `level` und `bypass`, ein Spieler auf der Whitelist `uuid` und `name`, eine Sperre `uuid` und `name` oder stattdessen `ip`, dazu `created` und `source` sowie `expires` und `reason`, sofern vorhanden. Zeiten sind Millisekunden seit 1970.
+
+## access_change
+
+Ändert eine dieser Listen nach dem Aufruf und speichert sie. Niemand wird benachrichtigt, und niemand auf dem Server wird getrennt. Dafür gibt es `player_kick`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.193 | global, server, live | `moderation` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `list` | [`enum:AccessList`](types.md#accesslist) | Die Liste. |
+| `entry` | `bytes` | Ein NBT-Compound in der Form von `access_read`. `uuid` oder `ip` sagt, wem der Eintrag gehört. Der Rest kann entfallen. |
+| `add` | `bool` | Ob der Eintrag hinzugefügt wird, auch anstelle eines vorhandenen, oder entfernt. |
+
+Gibt bei Erfolg 0 zurück.
+
+## server_settings
+
+Die Einstellungen, mit denen der Server jetzt läuft, nach ihren Namen in `server.properties`. Ein Befehl oder die Verwaltungs-API kann seit dem Start eine geändert haben. Enthalten sind alle Einstellungen, die Vanilla kennt, außer Passwörtern, Schlüsseln und Ähnlichem.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.193 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `bytes`. Ein NBT-Compound: ein Byte für jede, die ein- oder ausgeschaltet ist, ein Int für eine Zahl und ein String für die übrigen. `server-port` ist 0, bis der Server Verbindungen annimmt.
+
+## server_set_setting
+
+Ändert nach dem Aufruf eine Einstellung und ihre Wirkung und schreibt sie in `server.properties`, wie die Verwaltungs-API. `not_found` für eine, die sich im laufenden Betrieb nicht ändern lässt, und `bad_argument` für einen unzulässigen Wert.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 655 | 1.193 | global, server, live | `console` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Ihr Name in `server.properties`, etwa `max-players` oder `white-list`. |
+| `value` | `bytes` | Der Wert, wie `server_settings` ihn liefert. |
+
+Gibt bei Erfolg 0 zurück.
+
+## server_data_version
+
+Die Zahl, die das Spiel dem Format seiner gespeicherten Daten gibt. Sie steigt mit jeder Version: 5141 für 26.4.1.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 657 | 1.193 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
+```
+
+Ergebnis: `i32`. Die Zahl.
+
+## server_data_packs
+
+Die vom Server gefundenen Datenpakete und welche davon aktiviert sind, wie bei `/datapack list`. Ein NBT-Compound mit zwei Listen. `packs` hat ein Compound für jedes Paket in der Reihenfolge der IDs: `id`, `title` und `description` als Textkomponenten, `shown`, den Text, den dieser Befehl dafür zeigt, `source` (`built_in`, `feature`, `world` oder `plugin`), `compatibility` (`compatible`, `too_old`, `too_new` oder `unknown`) und `features`, die benötigten Feature-Flags. `enabled` hat die IDs der aktivierten in der Reihenfolge, in der sie geladen werden. Um eines zu aktivieren oder zu deaktivieren, führe `datapack` mit `command_run_console` aus.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 741 | 1.193 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `refresh` | `bool` | Ob vorher neu nach Paketen gesucht wird, wie bei `/datapack list`. Das geht nur im Serverbereich, sonst kommt `wrong_scope`. Ein verschwundenes Paket ist danach deaktiviert, und sonst ändert sich bis zum nächsten Neuladen nichts. |
+
+Ergebnis: `bytes`. Die Pakete, ein NBT-Compound.
+
+## server_time_zone
+
+Der Name der Zeitzone, in der der Rechner des Servers steht, laut tz-Datenbank, etwa `Europe/Oslo`. Er ist für ein Plugin gedacht, das eine Uhrzeit zeigt oder auf eine wartet. Wie weit die Zone UTC voraus ist, ändert sich im Lauf des Jahres. Ermittle das also für den Zeitpunkt, um den es geht. Der Name ist `UTC`, wenn der Rechner keinen angibt. Er wird beim Start des Servers gelesen und im Eingabelog aufgezeichnet, sodass `--replay` denselben liefert.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 764 | 1.193 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `str`. Der Name, etwa `Europe/Oslo`.

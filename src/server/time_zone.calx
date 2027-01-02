@@ -1,0 +1,138 @@
+/// The name of the time zone of the machine the server's on, which plugins ask for
+/// (`server_time_zone`, D2951). A plugin that shows a time of day or waits for one needs the zone and not
+/// just how far ahead of UTC it is now, as that changes over the year.
+///
+/// It's looked for where Java looks: in `TZ`, and then in where `/etc/localtime` leads. Windows has none of these
+/// names, and neither has a system whose `/etc/localtime` is a copy, so there it's the zone whose clock has always
+/// shown what the system's does. What Java says to each was seen with Paper 26.4.1 on Java 25.
+module server.time_zone
+
+import std.env.{os, variable}
+import std.fs.{exists, read_link}
+import std.time.{TimeZone, Timestamp}
+
+const UTC: str = "UTC"
+/// What Java calls it where the machine says nothing of a zone, as many containers don't.
+const GMT: str = "GMT"
+const LOCAL_TIME: str = "/etc/localtime"
+
+const DAY_MS: i64 = 86400000
+
+/// How far back and ahead the system's clock is looked at, and how often: often enough that zones that change to
+/// summer time a week apart don't look the same.
+const DAYS_BACK: i64 = 1095
+const DAYS_AHEAD: i64 = 365
+const EVERY: i64 = 5
+
+/// The zones people know best, which come before others whose clocks show the same.
+const KNOWN: str = "UTC Europe/London Europe/Berlin Europe/Athens Europe/Moscow Europe/Istanbul Atlantic/Azores America/New_York America/Chicago America/Denver America/Los_Angeles America/Phoenix America/Anchorage Pacific/Honolulu America/Halifax America/St_Johns America/Sao_Paulo America/Argentina/Buenos_Aires America/Santiago America/Bogota America/Caracas America/Mexico_City America/Havana Africa/Lagos Africa/Cairo Africa/Johannesburg Africa/Nairobi Africa/Casablanca Asia/Jerusalem Asia/Beirut Asia/Dubai Asia/Tehran Asia/Kabul Asia/Karachi Asia/Kolkata Asia/Kathmandu Asia/Dhaka Asia/Yangon Asia/Bangkok Asia/Shanghai Asia/Tokyo Australia/Perth Australia/Adelaide Australia/Darwin Australia/Brisbane Australia/Sydney Australia/Lord_Howe Pacific/Guadalcanal Pacific/Auckland Pacific/Chatham Pacific/Tongatapu Pacific/Kiritimati"
+
+/// The zone the server's machine is in, or `UTC` where nothing says.
+pub fn system_time_zone() -> String {
+    let tz = variable("TZ") ?? String()
+    if let name = named_zone(tz, leads_to(LOCAL_TIME)) { return name }
+    let found = matching_zone(unsafe { Timestamp.now() }, |t| unsafe { t.local_offset() })
+    let is_unsaid = os() != "windows" and (not tz.is_empty() or not exists(LOCAL_TIME))
+    return if found == UTC and is_unsaid { GMT } else { found }
+}
+
+fn leads_to(file: String) -> String? {
+    let ok(some(link)) = read_link(file) else return none
+    return some(link.target)
+}
+
+/// The zone `TZ` names, or else the file `/etc/localtime` leads to. A `TZ` that's set to anything else, such as
+/// `CET-1CEST`, is what the system's clock goes by, so then the file doesn't count.
+fn named_zone(tz: String, link: String?) -> String? {
+    if tz.is_empty() { return if let path = link { known_name(path) } else { none } }
+    let said = tz.trim_prefix(":").copy()
+    if let name = known_name(said) { return some(name) }
+    // In Java `GMT+2` is ahead of UTC. The system's clock takes it for behind, and so do the tz database's names.
+    for (sign, turned) in [("GMT+", "-"), ("GMT-", "+")] {
+        if said.starts_with(sign) { return known_name("Etc/GMT{turned}{said.trim_prefix(sign).trim_suffix(":00").trim_prefix("0")}") }
+    }
+    return none
+}
+
+/// The name in a name or in the path of a zone's file, if there's such a zone.
+fn known_name(text: String) -> String? {
+    let whole = if let at = text.find("zoneinfo/") { text[at + "zoneinfo/".len()..].copy() } else { text.copy() }
+    // The same zones again: without leap seconds, as nearly everybody has them, and with.
+    let name = whole.trim_prefix("posix/").trim_prefix("right/").copy()
+    return if TimeZone.named(name) == none { none } else { some(name) }
+}
+
+/// The zone whose clock has shown what the system's does at most moments around `now`, given how many seconds
+/// `ahead` of UTC that one is. The best known one where several do, and UTC where none does now.
+fn matching_zone<F: Fn(Timestamp) -> i32>(now: Timestamp, ahead: F) -> String {
+    var moments: List<(Timestamp, i32)> = [(now, ahead(now))]
+    var day = -DAYS_BACK
+    while day <= DAYS_AHEAD {
+        let t = Timestamp { unix_ms: now.unix_ms + day * DAY_MS }
+        moments.push((t, ahead(t)))
+        day += EVERY
+    }
+    var best = String(UTC)
+    var most: usize = 0
+    var names = KNOWN.split(" ").map(|n| n.copy())
+    names.extend(TimeZone.names())
+    for name in names {
+        let zone = TimeZone.named(name) else continue
+        if zone.offset(now) != moments[0].1 { continue }
+        var fits: usize = 0
+        for (t, offset) in moments {
+            if zone.offset(t) == offset { fits += 1 }
+        }
+        if fits > most {
+            best = name.copy()
+            most = fits
+        }
+        if most == moments.len() { break }
+    }
+    return best
+}
+
+@test
+fn the_zone_has_the_name_the_system_gives_it() {
+    // `TZ`, where `/etc/localtime` leads if it's a link, and the zone, or `-` for none.
+    let oslo = "../usr/share/zoneinfo/Europe/Oslo"
+    let cases: [(str, str, str); 15] = [
+        ("", oslo, "Europe/Oslo"),
+        ("", "/var/db/timezone/zoneinfo/America/New_York", "America/New_York"),
+        ("", "/etc/clock", "-"),
+        ("", "", "-"),
+        ("Asia/Tokyo", oslo, "Asia/Tokyo"),
+        (":Asia/Tokyo", oslo, "Asia/Tokyo"),
+        ("posix/Asia/Tokyo", oslo, "Asia/Tokyo"),
+        (":/usr/share/zoneinfo/Asia/Tokyo", oslo, "Asia/Tokyo"),
+        ("EST5EDT", oslo, "EST5EDT"),
+        ("GMT+2", oslo, "Etc/GMT-2"),
+        ("GMT-05:00", oslo, "Etc/GMT+5"),
+        ("GMT+10", oslo, "Etc/GMT-10"),
+        // The system's clock goes by these, and not by the file.
+        ("CET-1CEST", oslo, "-"),
+        ("Mars/Olympus", oslo, "-"),
+        ("asia/tokyo", oslo, "-"),
+    ]
+    for (tz, link, want) in cases {
+        let got = named_zone(tz, if link.is_empty() { none } else { some(String(link)) }) ?? "-"
+        assert(got == want, "{tz} and {link} are {got}")
+    }
+}
+
+@test
+fn a_zone_without_a_name_is_told_by_its_clock() {
+    let now = Timestamp { unix_ms: 1782000000000 }
+    for name in ["Europe/Berlin", "America/New_York", "Asia/Kolkata", "Australia/Lord_Howe", "UTC", "Pacific/Chatham"] {
+        let zone = TimeZone.named(name)!
+        let got = matching_zone(now, |t| zone.offset(t))
+        assert(got == name, "{name} is {got}")
+    }
+    // Oslo's clock is Berlin's, and Berlin is better known.
+    let oslo = TimeZone.named("Europe/Oslo")!
+    assert(matching_zone(now, |t| oslo.offset(t)) == "Europe/Berlin")
+    // Nobody is 11 minutes ahead.
+    assert(matching_zone(now, |_| 660) == UTC)
+    // A system that didn't always have the rules it has now.
+    assert(matching_zone(now, |t| if t.unix_ms < 1700000000000 { 3600 } else { oslo.offset(t) }) == "Europe/Berlin")
+}

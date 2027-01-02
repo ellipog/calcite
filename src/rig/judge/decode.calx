@@ -1,0 +1,413 @@
+module rig.judge.decode
+
+// What a packet says, as JSON a person can read and two servers' can be compared by: registry
+// entries, block states, texts, items with all their components, particles and entities' data.
+// The registries' names and the components' codecs are Calcite's own, read from Mojang's server
+// jar, so what Paper sends is read by the same code as what Calcite sends.
+
+import chat.component.{Component}
+import chat.language.{Language}
+import nbt.tag.{Accounter, Tag}
+import pack.vanilla.{vanilla_jar, vanilla_language, vanilla_only}
+import protocol.play.{SoundHolder}
+import protocol.wire.{DecodeError, Reader}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.codec.{Codecs}
+import registry.components.{item_stack, read_item_defaults}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.streams.{Streams}
+import server.log.{Entry}
+import std.bytes.{hex}
+import std.json.{Json, parse}
+import world.item.{ItemStack}
+import world.pos.{BlockPos}
+import world.states.{StateCodec}
+
+/// A line of the recording: a packet's fields by name.
+pub type Line = LinkedMap<String, Json>
+
+pub fn text(s: str) -> Json {
+    return Json.Str(String(s))
+}
+
+pub fn whole(n: i32) -> Json {
+    return Json.Int(i64(n))
+}
+
+/// A number with at most `places` decimals, so a float's last bits don't count.
+pub fn rounded(x: f64, places: i32) -> Json {
+    var scale = 1.0
+    for _ in 0..places {
+        scale *= 10.0
+    }
+    let r = if x.abs() * scale < 1.0e15 { f64.nearest(i64.round(x * scale)) / scale } else { x }
+    return Json.Float(if r == 0.0 { 0.0 } else { r })
+}
+
+/// JSON text as a value, or as a string if it isn't JSON.
+pub fn json_of(given: String) -> Json {
+    return match parse(given) {
+        ok(v) => v,
+        err(_) => Json.Str(given.copy()),
+    }
+}
+
+pub fn place(p: BlockPos) -> Json {
+    return Json.Str("{p.x} {p.y} {p.z}")
+}
+
+/// A text component as the JSON the game writes it as.
+pub fn component(c: Component) -> Json {
+    return json_of(c.to_json())
+}
+
+/// A text component the server sent as NBT.
+pub fn component_tag(tag: Tag) -> Json {
+    return match Component.from_nbt(tag) {
+        ok(c) => component(c),
+        err(why) => Json.Str("unreadable: {why}: {tag.to_snbt()}"),
+    }
+}
+
+/// The words of a component written as JSON, without its colours: what a player reads. A
+/// translated one is its key and what goes in it.
+pub fn plain(j: Json) -> String {
+    return match j {
+        Json.Str(s) => s.copy(),
+        Json.Array(parts) => {
+            var out = String()
+            for p in parts {
+                out.push_str(plain(p))
+            }
+            out
+        },
+        Json.Object(m) => {
+            var out = String()
+            if let t = m.find("text") {
+                out.push_str(plain(t))
+            } else if let key = m.find("translate") {
+                out.push_str("<{plain(key)}")
+                if let args = m.find("with") {
+                    if let Json.Array(list) = args {
+                        for a in list {
+                            out.push_str("|{plain(a)}")
+                        }
+                    }
+                }
+                out.push_str(">")
+            } else if let key = m.find("keybind") {
+                out.push_str("<{plain(key)}>")
+            }
+            if let extra = m.find("extra") {
+                out.push_str(plain(extra))
+            }
+            out
+        },
+        Json.Null => String(),
+        _ => "{j}",
+    }
+}
+
+/// Every command a component offers to run or fill in when it's clicked.
+pub fn clicks(j: Json, found: mut List<String>) {
+    match j {
+        Json.Array(parts) => {
+            for p in parts {
+                clicks(p, mut found)
+            }
+        },
+        Json.Object(m) => {
+            for (key, value) in m {
+                if key == "click_event" {
+                    let kind = (value.get("action") ?? Json.Null).as_str() ?? String()
+                    if kind == "run_command" or kind == "suggest_command" {
+                        let c = (value.get("command") ?? value.get("value") ?? Json.Null).as_str() ?? String()
+                        if not c.is_empty() {
+                            found.push(c)
+                        }
+                    }
+                }
+                clicks(value, mut found)
+            }
+        },
+        _ => {},
+    }
+}
+
+const CATEGORIES: [str; 11] = ["master", "music", "record", "weather", "block", "hostile", "neutral", "player", "ambient", "voice", "ui"]
+
+pub fn category(id: i32) -> Json {
+    let at = usize.wrap(id)
+    return Json.Str(if at < CATEGORIES.len() { String(CATEGORIES[at]) } else { "unknown {id}" })
+}
+
+// What each serializer of an entity's data holds, by its ID in `EntityDataSerializers`' list.
+const HOLDS: [str; 43] = ["byte", "int", "long", "float", "string", "text", "optional text", "item", "bool", "rotations", "place", "optional place", "direction", "optional uuid", "block", "optional block", "particle", "particles", "villager", "optional number", "pose", "cat_variant", "cat_sound_variant", "cow_variant", "cow_sound_variant", "wolf_variant", "wolf_sound_variant", "frog_variant", "pig_variant", "pig_sound_variant", "chicken_variant", "chicken_sound_variant", "zombie_nautilus_variant", "optional global place", "painting_variant", "sniffer", "armadillo", "copper_golem", "weathering", "vector", "quaternion", "profile", "arm"]
+
+/// Reads what needs the registries.
+pub struct Decoder {
+    registries: Registries
+    codecs: Codecs
+    streams: Streams
+    states: StateCodec
+    builtin: Map<String, List<String>>
+    // The registries the server sent in configuration, by name.
+    synced: Map<String, List<String>>
+}
+
+impl Decoder {
+    /// `jar` is Mojang's server jar, as Paper keeps it in `cache/`.
+    pub fn new(jar: String) -> Decoder ! String {
+        var logs = List<Entry>()
+        let zip = try vanilla_jar(jar)
+        let lang: Language = try vanilla_language(zip, mut logs)
+        let registries = load_registries(vanilla_only(zip), some(lang.copy()), mut logs) else fail String("the registries didn't load")
+        let b = registries.find_builtin(String("block")) else fail String("there are no blocks")
+        let states = StateCodec.new(registries.builtin[b])
+        var codecs = Codecs.new()
+        codecs.states = some(states.copy())
+        codecs.lang = some(lang)
+        codecs.frozen = true
+        _ = item_stack(mut codecs)
+        codecs.item_defaults = Shared(try read_item_defaults(codecs, registries))
+        codecs.writing = false
+        codecs.nbt = true
+        var builtin = Map<String, List<String>>()
+        for (i, name) in builtin_names().enumerate() {
+            builtin.insert(name.copy(), builtin_entries(i))
+        }
+        return Decoder { registries: registries, codecs: codecs, streams: Streams.new(), states: states, builtin: builtin, synced: Map<String, List<String>>() }
+    }
+
+    pub fn keep_registry(mut self, name: String, entries: own List<String>) {
+        self.synced.insert(name.copy(), entries)
+    }
+
+    /// An entry's name by its network ID.
+    pub fn entry(self, registry: str, id: i32) -> Json {
+        let at = usize.wrap(id)
+        if let names = self.builtin.find(registry) {
+            if id >= 0 and at < names.len() {
+                return Json.Str("minecraft:{names[at]}")
+            }
+        }
+        if let names = self.synced.find("minecraft:{registry}") {
+            if id >= 0 and at < names.len() {
+                return Json.Str(names[at].copy())
+            }
+        }
+        return Json.Str("unknown {registry} {id}")
+    }
+
+    /// Whether one of the game's own registries has an entry, by its name without a namespace.
+    pub fn has(self, registry: str, name: String) -> bool {
+        if let names = self.builtin.find(registry) {
+            return names.contains(name)
+        }
+        return false
+    }
+
+    pub fn block(self, state: i32) -> Json {
+        let s = u32.wrap(state)
+        return Json.Str(if state >= 0 and s < self.states.total() { self.states.command_text(s) } else { "unknown block {state}" })
+    }
+
+    /// A stack, with what it changes of its item's components, or `null` for none.
+    pub fn stack(mut self, r: mut Reader) -> Json ! DecodeError {
+        let s = try ItemStack.read(mut r, self.streams, mut self.codecs, self.registries)
+        if s.is_empty() {
+            return Json.Null
+        }
+        var m = Line()
+        m.insert("item", Json.Str(s.item.copy()))
+        m.insert("count", whole(s.count))
+        if not s.patch.is_empty() {
+            var parts = List<(String, String)>()
+            for (name, value, _) in s.patch {
+                parts.push((name.copy(), if name.starts_with("!") { String() } else { value.to_snbt() }))
+            }
+            // A patch's order is how the server's map had it, which means nothing to a player.
+            parts.sort()
+            var c = Line()
+            for (name, value) in parts {
+                c.insert(name.copy(), Json.Str(value.copy()))
+            }
+            m.insert("components", Json.Object(c))
+        }
+        return Json.Object(m)
+    }
+
+    pub fn sound(self, m: mut Line, s: SoundHolder) {
+        if s.id == 0 {
+            m.insert("sound", Json.Str(s.name.copy()))
+            if let range = s.range {
+                m.insert("range", rounded(f64(range), 3))
+            }
+        } else {
+            m.insert("sound", self.entry("sound_event", s.id - 1))
+        }
+    }
+
+    /// A particle's type and options. It fails for a type whose options it doesn't know.
+    pub fn particle(mut self, r: mut Reader) -> Json ! DecodeError {
+        let id = try r.varint()
+        let name = self.entry("particle_type", id)
+        let bare = (name.as_str() ?? String()).trim_prefix("minecraft:").copy()
+        let options = match bare {
+            "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" => {
+                let state = try r.varint()
+                some(self.block(state))
+            },
+            "dust" => {
+                let color = try r.i32()
+                let scale = try r.f32()
+                some(Json.Str("{color} {scale}"))
+            },
+            "dust_color_transition" => {
+                let from = try r.i32()
+                let to = try r.i32()
+                let scale = try r.f32()
+                some(Json.Str("{from} {to} {scale}"))
+            },
+            "entity_effect" | "tinted_leaves" | "flash" => some(whole(try r.i32())),
+            "effect" | "instant_effect" => {
+                let color = try r.i32()
+                let power = try r.f32()
+                some(Json.Str("{color} {power}"))
+            },
+            "dragon_breath" | "sculk_charge" => some(rounded(f64(try r.f32()), 3)),
+            "shriek" => some(whole(try r.varint())),
+            "item" => some(try self.stack(mut r)),
+            "vibration" | "trail" => fail DecodeError { message: "the particle {bare}'s options" },
+            _ => none,
+        }
+        var m = Line()
+        m.insert("particle", name)
+        if let o = options {
+            m.insert("options", o)
+        }
+        return Json.Object(m)
+    }
+
+    /// An entity's data: each value by its place, as `set_entity_data` sends it.
+    pub fn entity_data(mut self, r: mut Reader) -> Line ! DecodeError {
+        var out = Line()
+        loop {
+            let id = try r.u8()
+            if id == 255 {
+                break
+            }
+            let kind = try r.varint()
+            let at = usize.wrap(kind)
+            if at >= HOLDS.len() {
+                out.insert("{id}", Json.Str("unknown kind {kind}: {hex(r.rest())}"))
+                break
+            }
+            let value = match self.held(mut r, HOLDS[at]) {
+                ok(v) => v,
+                err(e) => {
+                    out.insert("{id}", Json.Str("{HOLDS[at]}, not read: {e.message}"))
+                    break
+                },
+            }
+            out.insert("{id} {HOLDS[at]}", value)
+        }
+        return out
+    }
+
+    fn held(mut self, r: mut Reader, kind: str) -> Json ! DecodeError {
+        return match kind {
+            "byte" => Json.Int(i64(try r.i8())),
+            "int" | "optional number" | "pose" | "direction" | "sniffer" | "armadillo" | "copper_golem" | "weathering" | "arm" => whole(try r.varint()),
+            "long" => Json.Int(try r.varlong()),
+            "float" => rounded(f64(try r.f32()), 3),
+            "string" => Json.Str(try r.string(32767)),
+            "text" => component_tag(try r.nbt(Accounter.unlimited())),
+            "optional text" => if try r.bool() { component_tag(try r.nbt(Accounter.unlimited())) } else { Json.Null },
+            "item" => try self.stack(mut r),
+            "bool" => Json.Bool(try r.bool()),
+            "rotations" | "vector" => {
+                let x = try r.f32()
+                let y = try r.f32()
+                let z = try r.f32()
+                Json.Str("{x} {y} {z}")
+            },
+            "quaternion" => {
+                let x = try r.f32()
+                let y = try r.f32()
+                let z = try r.f32()
+                let w = try r.f32()
+                Json.Str("{x} {y} {z} {w}")
+            },
+            "place" => place(BlockPos.unpack(try r.i64())),
+            "optional place" => if try r.bool() { place(BlockPos.unpack(try r.i64())) } else { Json.Null },
+            "optional global place" => if try r.bool() {
+                let world = try r.string(32767)
+                let p = BlockPos.unpack(try r.i64())
+                Json.Str("{world} {p.x} {p.y} {p.z}")
+            } else {
+                Json.Null
+            },
+            "optional uuid" => if try r.bool() { Json.Str((try r.uuid()).to_string()) } else { Json.Null },
+            "block" => {
+                let state = try r.varint()
+                self.block(state)
+            },
+            "optional block" => {
+                let state = try r.varint()
+                if state == 0 { Json.Null } else { self.block(state) }
+            },
+            "particle" => try self.particle(mut r),
+            "particles" => {
+                let n = try r.count(1000)
+                var list = List<Json>()
+                for _ in 0..n {
+                    list.push(try self.particle(mut r))
+                }
+                // Those of several effects, in no order anyone sees.
+                list.sort_by(|a, b| "{a}".cmp("{b}"))
+                Json.Array(list)
+            },
+            "villager" => {
+                let t = try r.varint()
+                let p = try r.varint()
+                let l = try r.varint()
+                Json.Str("{self.entry("villager_type", t)} {self.entry("villager_profession", p)} {l}")
+            },
+            "profile" => Json.Str(hex(r.rest())),
+            "painting_variant" => {
+                let id = try r.varint()
+                if id == 0 {
+                    fail DecodeError { message: "a painting of its own" }
+                }
+                self.entry("painting_variant", id - 1)
+            },
+            _ => {
+                let id = try r.varint()
+                self.entry(kind, id)
+            },
+        }
+    }
+}
+
+/// A motion as `LpVec3` writes it, in blocks a tick.
+pub fn motion(r: mut Reader) -> (f64, f64, f64) ! DecodeError {
+    let first = try r.u8()
+    if first == 0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let second = try r.u8()
+    let high = try r.i32()
+    let buffer = (i64(u32.wrap(high)) << 16) | (i64(second) << 8) | i64(first)
+    var scale = i64(first & 3)
+    if first & 4 == 4 {
+        scale = scale | (i64(u32.wrap(try r.varint())) << 2)
+    }
+    let s = f64.nearest(scale)
+    return (axis(buffer >> 3) * s, axis(buffer >> 18) * s, axis(buffer >> 33) * s)
+}
+
+fn axis(v: i64) -> f64 {
+    return f64.nearest(v & 32767).min(32766.0) * 2.0 / 32766.0 - 1.0
+}

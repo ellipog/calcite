@@ -1,0 +1,90 @@
+/// Which way a player looks before and after a teleport, as `PlayerTeleportEvent` tells a converted plugin on a live
+/// server (CAL-2835): by `/tp` with a direction, from where they look, toward something and to an entity, by
+/// `/spreadplayers` and by a plugin. And a plugin that has them look elsewhere. It's as Paper 26.4.1 has it.
+module test.plugin_java_teleports
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String mode
+enable
+  mode = "leave"
+on PlayerCommandPreprocessEvent
+  mode = e.getMessage().substring(1)
+on PlayerTeleportEvent
+  log e.getCause(), e.getFrom().getYaw(), e.getFrom().getPitch(), "to", e.getTo().getYaw(), e.getTo().getPitch()
+  if mode.equals("turn")
+    Location to = e.getTo()
+    to.setYaw(45.0f)
+    to.setPitch(-20.0f)
+    e.setTo(to)
+  end
+command go
+  Player p = Bukkit.getPlayer("Ann")
+  p.teleport(new Location(p.getWorld(), 3.5, p.getLocation().getY(), 3.5, 120.0f, 5.0f))
+"#
+
+// How Ann looks, as the server has it.
+fn looks(s: mut Server) -> String {
+    let said = answer(mut s.rig, "data get entity Ann Rotation")
+    let words = said.split(": ")
+    return words[words.len() - 1].copy()
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Turns.jar")
+    write(jar, plugin_jar("Turns", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "turns.calcite"))
+    assert(not told.contains("aren't there"), told)
+
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    s.rig.console("op Ann")
+    s.rig.console("execute at Ann run summon minecraft:armor_stand ~2 ~ ~2 \{Tags:[\"post\"],Rotation:[30f,7f]\}")
+    s.rig.console("execute at Ann run tp Ann ~ ~ ~ 0 0")
+    for (command, logs, then) in [
+        ("tp Ann ~1 ~ ~1 180 10", "COMMAND 0.0 0.0 to -180.0 10.0", "[-180.0f, 10.0f]"),
+        ("tp @s ~ ~ ~ ~20 ~5", "COMMAND -180.0 10.0 to -160.0 15.0", "[-160.0f, 15.0f]"),
+        // They turn toward it once they're there, straight up here, so the event has how they look before that.
+        ("tp Ann ~ ~ ~ facing ~ ~9 ~", "COMMAND -160.0 15.0 to -160.0 15.0", ""),
+        ("tp Ann @e[tag=post,limit=1]", "", "[30.0f, 7.0f]"),
+        ("spreadplayers ~ ~ 0 5 false Ann", "COMMAND 30.0 7.0 to 30.0 7.0", "[30.0f, 7.0f]"),
+        ("go", "PLUGIN 30.0 7.0 to 120.0 5.0", "[120.0f, 5.0f]"),
+    ] {
+        s.listen()
+        s.log.clear()
+        s.rig.console("execute as Ann at @s run {command}")
+        s.rig.tick_n(3)
+        s.listen()
+        let now = looks(mut s)
+        let what: String = "/{command}: {s.log}, and she looks {now}"
+        let heard = s.log.len() == 1 and (if logs == "" { s.log[0].ends_with("to 30.0 7.0") } else { s.log[0] == "[turns] {logs}" })
+        s.want(heard and (then == "" or now == then), what)
+    }
+
+    // One that has her look elsewhere.
+    _ = s.run(ann, "turn")
+    s.rig.console("execute as Ann at @s run tp Ann ~1 ~ ~ 90 0")
+    s.rig.tick_n(3)
+    let changed = looks(mut s)
+    let elsewhere: String = "turned by the plugin she looks {changed}"
+    s.want(changed == "[45.0f, -20.0f]", elsewhere)
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

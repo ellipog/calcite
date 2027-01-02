@@ -1,0 +1,400 @@
+module jrt.gson_reader
+
+import jrt.charsets.{text_of_units, units_of}
+
+// JSON as Gson 2.15.0 reads it, which takes names and texts without quotes, comments and more, and what
+// it says is wrong with a text. It follows its `JsonReader` (Apache License 2.0, see
+// licences/Apache-2.0.txt) and knows nothing of the machine.
+
+/// Where Gson says more about a fault.
+pub const GUIDE: str = "\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#"
+
+/// How deep one value can be in others.
+const DEEPEST: i32 = 255
+
+/// A value, how far in the text Gson has read once it knows of what kind it is, and where it ends.
+pub struct Value {
+    pub kind: Kind
+    pub at: usize
+    pub end: usize
+}
+
+pub enum Kind {
+    Null
+    Flag(bool)
+    /// As it's written.
+    Number(String)
+    Text(String)
+    Array(List<Value>)
+    /// Each name with its value, twice if it's there twice.
+    Object(List<(String, Value)>)
+}
+
+/// What reads the words of JSON.
+pub struct Reader {
+    pub text: String
+    pub at: usize = 0
+    /// Where in the document it is, `$.a[0]`.
+    path: List<String> = ["$"]
+}
+
+pub enum Fault {
+    /// The text ends too early.
+    End
+    Bad(String)
+    /// The message has all there is to say but where it is.
+    Deep
+}
+
+const NOT_IN_WORDS: str = "/\\;#=\{\}[]:, \t\u{C}\r\n"
+
+impl Reader {
+    /// At the start of a document, past the mark some editors put before a file's text.
+    pub fn over(text: String) -> Reader {
+        return Reader { text: text.trim_prefix("\u{FEFF}").copy() }
+    }
+
+    pub fn peek(self) -> u8 {
+        return if self.at < self.text.len() { self.text.byte_at(self.at) } else { 0u8 }
+    }
+
+    fn is_done(self) -> bool {
+        return self.at >= self.text.len()
+    }
+
+    fn skip_space(mut self) {
+        while not self.is_done() and [b' ', b'\n', b'\r', b'\t'].contains(self.peek()) {
+            self.at += 1
+        }
+    }
+
+    // Past one character.
+    fn step(mut self) {
+        self.at += 1
+        while self.peek() & 0xC0 == 0x80 {
+            self.at += 1
+        }
+    }
+
+    // Goes past white space and comments, and gives what's next, or 0 at the end.
+    pub fn next(mut self) -> u8 ! Fault {
+        loop {
+            self.skip_space()
+            let b = self.peek()
+            if b == b'#' or (b == b'/' and self.text[self.at..].starts_with("//")) {
+                self.skip_line()
+            } else if b == b'/' and self.text[self.at..].starts_with("/*") {
+                let end = self.text[self.at + 2..].find("*/") else {
+                    self.at = (self.text.len() - 1).max(self.at + 2)
+                    fail Fault.Bad("Unterminated comment")
+                }
+                self.at += end + 4
+            } else {
+                return b
+            }
+        }
+    }
+
+    fn skip_line(mut self) {
+        while not self.is_done() and self.peek() != b'\n' and self.peek() != b'\r' {
+            self.at += 1
+        }
+    }
+
+    /// ` at line 1 column 5 path $.a`, as Gson says where something is.
+    pub fn place(self, path: String, at: usize) -> String {
+        let done = self.text[..if at < self.text.len() { at } else { self.text.len() }].copy()
+        let line = done.split("\n").len()
+        let start = if let n = done.find_last("\n") { n + 1 } else { 0usize }
+        return " at line {line} column {done[start..].utf16_len() + 1} path {path}"
+    }
+
+    /// What's wrong, as Gson says it.
+    pub fn message(self, fault: Fault) -> String {
+        let place = self.place(self.path.join(""), self.at)
+        return match fault {
+            End => "End of input{place}",
+            Deep => "Nesting limit {DEEPEST} reached{place}",
+            Bad(why) => "{why}{place}{GUIDE}malformed-json",
+        }
+    }
+
+    pub fn quoted(mut self, end: u8) -> String ! Fault {
+        self.at += 1
+        let from = self.at
+        while not self.is_done() and self.peek() != end and self.peek() != b'\\' {
+            self.at += 1
+        }
+        if self.is_done() {
+            fail Fault.Bad("Unterminated string")
+        }
+        if self.peek() == end {
+            self.at += 1
+            return self.text[from..self.at - 1].copy()
+        }
+        // With escapes, which can be halves of a pair, it's put together as UTF-16.
+        var units = units_of(self.text[from..self.at].copy())
+        loop {
+            if self.is_done() {
+                fail Fault.Bad("Unterminated string")
+            }
+            let b = self.peek()
+            if b == end {
+                self.at += 1
+                return text_of_units(units)
+            }
+            if b == b'\\' {
+                units.push(try self.escape())
+                continue
+            }
+            let run = self.at
+            while not self.is_done() and self.peek() != end and self.peek() != b'\\' {
+                self.at += 1
+            }
+            units.extend(units_of(self.text[run..self.at].copy()))
+        }
+    }
+
+    fn escape(mut self) -> u16 ! Fault {
+        self.at += 2
+        if self.at > self.text.len() {
+            fail Fault.Bad("Unterminated escape sequence")
+        }
+        match self.text.byte_at(self.at - 1) {
+            b'u' => {
+                if self.at + 4 > self.text.len() {
+                    fail Fault.Bad("Unterminated escape sequence")
+                }
+                var v = 0u32
+                for i in 0usize..4 {
+                    let d = self.text.byte_at(self.at + i)
+                    let n = match d {
+                        b'0'..=b'9' => d - b'0',
+                        b'a'..=b'f' => d - b'a' + 10,
+                        b'A'..=b'F' => d - b'A' + 10,
+                        _ => fail Fault.Bad("Malformed Unicode escape \\u{hex_shown(self.text, self.at)}"),
+                    }
+                    v = v * 16 + u32(n)
+                }
+                self.at += 4
+                return u16.wrap(v)
+            },
+            b't' => return 9,
+            b'b' => return 8,
+            b'n' => return 10,
+            b'r' => return 13,
+            b'f' => return 12,
+            b'\n' => return 10,
+            b'\'' => return 0x27,
+            b'"' => return 0x22,
+            b'\\' => return 0x5C,
+            b'/' => return 0x2F,
+            _ => fail Fault.Bad("Invalid escape sequence"),
+        }
+    }
+
+    // A word without quotes, which is a string unless it's a number, `true`, `false` or `null`.
+    pub fn word(mut self) -> String {
+        let from = self.at
+        while self.at < self.text.len() and not (self.peek() < 0x80 and NOT_IN_WORDS.contains("{rune(self.peek())}")) {
+            self.at += 1
+        }
+        return self.text[from..self.at].copy()
+    }
+}
+
+// The four characters after `\u`, or as many as are whole.
+fn hex_shown(text: String, from: usize) -> String {
+    var out = String()
+    for r in text[from..].runes() {
+        if out.utf16_len() >= 4 {
+            break
+        }
+        out.push(r)
+    }
+    return out
+}
+
+/// Whether `s` is a number as JSON writes one.
+pub fn is_number(s: String) -> bool {
+    let b = s.to_bytes()
+    var i: usize = 0
+    if i < b.len() and b[i] == b'-' {
+        i += 1
+    }
+    let first = i
+    while i < b.len() and b[i] >= b'0' and b[i] <= b'9' {
+        i += 1
+    }
+    if i == first or (b[first] == b'0' and i > first + 1) {
+        return false
+    }
+    if i < b.len() and b[i] == b'.' {
+        i += 1
+        let part = i
+        while i < b.len() and b[i] >= b'0' and b[i] <= b'9' {
+            i += 1
+        }
+        if i == part {
+            return false
+        }
+    }
+    if i < b.len() and (b[i] == b'e' or b[i] == b'E') {
+        i += 1
+        if i < b.len() and (b[i] == b'+' or b[i] == b'-') {
+            i += 1
+        }
+        let power = i
+        while i < b.len() and b[i] >= b'0' and b[i] <= b'9' {
+            i += 1
+        }
+        if i == power {
+            return false
+        }
+    }
+    return i == b.len()
+}
+
+// Whole values.
+
+impl Reader {
+    /// The document, or `none` if there's nothing in it. What's after it, `finish` checks.
+    pub fn document(mut self) -> Value? ! Fault {
+        _ = try self.next()
+        // What some servers put before JSON so that a browser can't run it.
+        if self.text[self.at..].starts_with(")]\}'\n") {
+            self.at += 5
+            _ = try self.next()
+        }
+        return if self.is_done() { none } else { some(try self.value(0)) }
+    }
+
+    /// Fails if there's anything after the document. Gson isn't lenient here, not even with a comment.
+    pub fn finish(mut self) ! Fault {
+        self.skip_space()
+        if not self.is_done() {
+            self.step()
+            fail Fault.Bad("Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON")
+        }
+    }
+
+    fn value(mut self, depth: i32) -> Value ! Fault {
+        let b = try self.next()
+        if self.is_done() {
+            fail Fault.End
+        }
+        let from = self.at
+        match b {
+            b'"' | b'\'' => {
+                let text = try self.quoted(b)
+                return Value { kind: Kind.Text(text), at: from + 1, end: self.at }
+            },
+            b'[' | b'\{' => {
+                self.at += 1
+                if depth >= DEEPEST {
+                    fail Fault.Deep
+                }
+                let kind = if b == b'[' { try self.array(depth) } else { try self.object(depth) }
+                return Value { kind: kind, at: from + 1, end: self.at }
+            },
+            b']' | b',' | b';' => {
+                self.at += 1
+                fail Fault.Bad("Unexpected value")
+            },
+            _ => {},
+        }
+        let word = self.word()
+        if word.is_empty() {
+            fail Fault.Bad("Expected value")
+        }
+        let kind = match word.to_lower_root() {
+            "null" => Kind.Null,
+            "true" => Kind.Flag(true),
+            "false" => Kind.Flag(false),
+            _ => if is_number(word) { Kind.Number(word.copy()) } else { Kind.Text(word.copy()) },
+        }
+        // It only goes past a number at once if that's a `long`, and past a text once it's asked for.
+        let stays = match kind {
+            Number(n) => n == "-0" or i64.parse(n) == none,
+            Text(_) => true,
+            _ => false,
+        }
+        return Value { kind: kind, at: if stays { from } else { self.at }, end: self.at }
+    }
+
+    // What comes after a value: whether there's more.
+    fn goes_on(mut self, end: u8, what: str) -> bool ! Fault {
+        let after = try self.next()
+        if self.is_done() {
+            fail Fault.End
+        }
+        self.step()
+        if after != end and after != b',' and after != b';' {
+            fail Fault.Bad("Unterminated {what}")
+        }
+        return after != end
+    }
+
+    fn array(mut self, depth: i32) -> Kind ! Fault {
+        var out: List<Value> = []
+        self.path.push("[0]")
+        loop {
+            let b = try self.next()
+            if b == b']' and out.is_empty() {
+                self.at += 1
+                break
+            }
+            // Nothing before a comma or the end is a null.
+            let is_left_out = b == b']' or b == b',' or b == b';'
+            out.push(if is_left_out { Value { kind: Kind.Null, at: self.at, end: self.at } } else { try self.value(depth + 1) })
+            self.path[self.path.len() - 1] = "[{out.len()}]"
+            if not try self.goes_on(b']', "array") {
+                break
+            }
+        }
+        _ = self.path.pop()
+        return Kind.Array(out)
+    }
+
+    fn object(mut self, depth: i32) -> Kind ! Fault {
+        var out: List<(String, Value)> = []
+        self.path.push(".")
+        loop {
+            let b = try self.next()
+            if self.is_done() {
+                fail Fault.End
+            }
+            if b == b'\}' {
+                self.at += 1
+                if out.is_empty() {
+                    break
+                }
+                fail Fault.Bad("Expected name")
+            }
+            let is_quoted = b == b'"' or b == b'\''
+            let name = if is_quoted { try self.quoted(b) } else { self.word() }
+            if name.is_empty() and not is_quoted {
+                fail Fault.Bad("Expected name")
+            }
+            self.path[self.path.len() - 1] = ".{name}"
+            let mid = try self.next()
+            if self.is_done() {
+                fail Fault.End
+            }
+            self.step()
+            if mid == b'=' {
+                if self.peek() == b'>' {
+                    self.at += 1
+                }
+            } else if mid != b':' {
+                fail Fault.Bad("Expected ':'")
+            }
+            out.push((name, try self.value(depth + 1)))
+            if not try self.goes_on(b'\}', "object") {
+                break
+            }
+        }
+        _ = self.path.pop()
+        return Kind.Object(out)
+    }
+}

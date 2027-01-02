@@ -1,0 +1,241 @@
+module jrt.minecraft_sounds
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{float_box}
+import jrt.block_looks as looks
+import jrt.classes.{CRAFT_PLAYER, CRAFT_SOUND, ENEMY, HOLDER_REFERENCE, MINECRAFT_HOLDER, MINECRAFT_LIVING_ENTITY, MINECRAFT_SOUND_EVENT}
+import jrt.entities.{info, is_so, kind_of}
+import jrt.entries.{KEY, PLACE, entry_key}
+import jrt.enums_bukkit.{find_constant, new_key, sound_key}
+import jrt.kind_facts.{ambient_sound, death_sound, hurt_sound}
+import jrt.minecraft_handles.{craft_of}
+import jrt.minecraft_ids.{id_in, identifier}
+import jrt.minecraft_packets.{Body, Reader}
+import jrt.minecraft_registries.{SOUND_EVENTS, direct, held, holder_at, number_held, thing_in}
+import jrt.mirrors.{unbox}
+import jrt.players.{get_world}
+import jrt.object.{hash_of, text_of}
+import jrt.optionals.{of_nullable}
+import jrt.vm.{Vm}
+import jrt.worlds.{id_of}
+
+// Minecraft's `SoundEvent` and what an entity sounds like. One that's in the registry has one object, as every entry
+// has. refs: its key, and how far off it's heard in its box, or null for as far as its volume says. prims: its
+// registry's number, or -1 for one that a plugin made.
+
+const RANGE: usize = 1
+
+/// The sound of a whole key: the registry's if it's there.
+pub fn sound_event(vm: mut Vm, key: String) -> Ref {
+    if vm.host.bags.has_name("sound_event", key) {
+        return thing_in(mut vm, SOUND_EVENTS, key)
+    }
+    return own_sound(mut vm, key, none)
+}
+
+// One that's in no registry, also if one with its key is.
+fn own_sound(vm: mut Vm, key: String, range: f32?) -> Ref {
+    let made = vm.new_object(MINECRAFT_SOUND_EVENT)
+    let (space, path) = key.split_once(":") ?? (String("minecraft"), key.copy())
+    let its = new_key(mut vm, space, path)
+    vm.put_r(made, KEY, its)
+    if let far = range {
+        let boxed = float_box(mut vm, far)
+        vm.put_r(made, RANGE, boxed)
+    }
+    vm.put_i(made, PLACE, -1)
+    return made
+}
+
+pub fn event_key(vm: Vm, this: Ref) -> String ! Thrown {
+    return try entry_key(vm, this)
+}
+
+// How far off it's heard, if it says.
+fn range_of(vm: Vm, this: Ref) -> f32? {
+    let boxed = vm.peek_r(this, RANGE)
+    return if boxed == NULL { none } else { some(f32.from_bits(u32.wrap(unbox(vm, boxed, b'F') ?? 0))) }
+}
+
+/// The sound of a packet in its holder: one of the registry by its number, or one written out. None for a number that
+/// no sound has.
+pub fn next_sound(vm: mut Vm, r: mut Reader) -> Ref? {
+    let number = r.varint()
+    if number != 0 {
+        let there = holder_at(mut vm, SOUND_EVENTS, number - 1)
+        return if there == NULL { none } else { some(there) }
+    }
+    let key = r.text()
+    var range: f32? = none
+    if r.byte() != 0 { range = some(r.float()) }
+    let sound = own_sound(mut vm, key, range)
+    return some(direct(mut vm, sound))
+}
+
+pub fn put_sound(vm: mut Vm, out: mut Body, holder: Ref) ! Thrown {
+    try vm.not_null(holder)
+    if vm.class_at(holder) == HOLDER_REFERENCE {
+        out.varint((try number_held(mut vm, SOUND_EVENTS, holder)) + 1)
+        return
+    }
+    let sound = try held(vm, try vm.cast(holder, MINECRAFT_HOLDER))
+    try vm.not_null(sound)
+    out.varint(0)
+    out.text(try event_key(vm, try vm.cast(sound, MINECRAFT_SOUND_EVENT)))
+    let range = range_of(vm, sound)
+    out.boolean(range != none)
+    if let far = range { out.float(far) }
+}
+
+//@ net/minecraft/sounds/SoundEvents.ARROW_SHOOT:Lnet/minecraft/sounds/SoundEvent; = entity.arrow.shoot
+//@ net/minecraft/sounds/SoundEvents.FIRE_AMBIENT:Lnet/minecraft/sounds/SoundEvent; = block.fire.ambient
+pub fn event_called(vm: mut Vm, name: str) -> Ref {
+    return sound_event(mut vm, "minecraft:{name}")
+}
+
+//@ net/minecraft/sounds/SoundEvent.createVariableRangeEvent(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/sounds/SoundEvent;
+pub fn event_of(vm: mut Vm, id: Ref) -> Ref ! Thrown {
+    let key = try id_in(vm, id)
+    return own_sound(mut vm, key, none)
+}
+
+//@ net/minecraft/sounds/SoundEvent.createFixedRangeEvent(Lnet/minecraft/resources/Identifier;F)Lnet/minecraft/sounds/SoundEvent;
+pub fn event_heard_from(vm: mut Vm, id: Ref, range: f32) -> Ref ! Thrown {
+    let key = try id_in(vm, id)
+    return own_sound(mut vm, key, some(range))
+}
+
+//@ net/minecraft/sounds/SoundEvent.fixedRange()Ljava/util/Optional;
+pub fn fixed_range(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let range = try vm.get_r(this, RANGE)
+    return of_nullable(mut vm, range)
+}
+
+/// How far off it's heard at a volume.
+//@ net/minecraft/sounds/SoundEvent.getRange(F)F
+pub fn range_at(vm: Vm, this: Ref, loud: f32) -> f32 ! Thrown {
+    try vm.not_null(this)
+    return range_of(vm, this) ?? if loud > 1.0f32 { 16.0f32 * loud } else { 16.0f32 }
+}
+
+//@ net/minecraft/sounds/SoundEvent.toString()Ljava/lang/String;
+pub fn event_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let key = try event_key(vm, this)
+    let boxed = vm.peek_r(this, RANGE)
+    let optional = of_nullable(mut vm, boxed)
+    let range = try text_of(mut vm, optional)
+    return vm.new_text("SoundEvent[location={key}, fixedRange={range}]")
+}
+
+//@ net/minecraft/sounds/SoundEvent.location()Lnet/minecraft/resources/Identifier;
+pub fn event_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let key = try event_key(vm, this)
+    return identifier(mut vm, key)
+}
+
+//@ net/minecraft/sounds/SoundEvent.equals(Ljava/lang/Object;)Z
+pub fn event_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if other == NULL or vm.class_at(other) != MINECRAFT_SOUND_EVENT { return false }
+    return (try event_key(vm, this)) == (try event_key(vm, other)) and range_of(vm, this) == range_of(vm, other)
+}
+
+//@ net/minecraft/sounds/SoundEvent.hashCode()I
+pub fn event_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let key = try event_key(vm, this)
+    let text = vm.new_text(key)
+    return try hash_of(mut vm, text)
+}
+
+//@ org/bukkit/craftbukkit/CraftSound.bukkitToMinecraft(Lorg/bukkit/Sound;)Lnet/minecraft/sounds/SoundEvent;
+pub fn event_of_sound(vm: mut Vm, sound: Ref) -> Ref ! Thrown {
+    try vm.not_null(sound)
+    let key = try sound_key(vm, sound)
+    return sound_event(mut vm, key)
+}
+
+// Bukkit's sound of a key, or null.
+fn sound_of(vm: mut Vm, key: String) -> Ref {
+    return find_constant(mut vm, CRAFT_SOUND, key.trim_prefix("minecraft:").replace(".", "_").to_upper_root())
+}
+
+//@ org/bukkit/craftbukkit/CraftSound.minecraftToBukkit(Lnet/minecraft/sounds/SoundEvent;)Lorg/bukkit/Sound;
+pub fn sound_of_event(vm: mut Vm, event: Ref) -> Ref ! Thrown {
+    let key = try event_key(vm, event)
+    return sound_of(mut vm, key)
+}
+
+// An entity's.
+
+/// Has an entity sound like that where it is, for all who are near.
+pub fn cry_at(vm: mut Vm, craft: Ref, key: String, loud: f32, high: f32) ! Thrown {
+    let there = (try info(mut vm, craft)) else return
+    if try is_so(mut vm, "Silent", craft) { return }
+    let world = try id_of(vm, try get_world(mut vm, craft))
+    let category = if vm.is_a(craft, CRAFT_PLAYER) { "player" } else if vm.is_a(craft, ENEMY) { "hostile" } else { "neutral" }
+    vm.host.world_sound(world, key, category, (there.place.x, there.place.y, there.place.z), loud, high)
+}
+
+//@ net/minecraft/world/entity/Entity.playSound(Lnet/minecraft/sounds/SoundEvent;FF)V
+pub fn play_sound(vm: mut Vm, this: Ref, sound: Ref, loud: f32, high: f32) ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let key = try event_key(vm, sound)
+    try cry_at(mut vm, craft, key, loud, high)
+}
+
+// What its kind sounds like, null for nothing.
+fn or_none(vm: mut Vm, sound: Ref) -> Ref ! Thrown {
+    return if sound == NULL { NULL } else { try event_of_sound(mut vm, sound) }
+}
+
+//@ net/minecraft/world/entity/LivingEntity.getHurtSound(Lnet/minecraft/world/damagesource/DamageSource;)Lnet/minecraft/sounds/SoundEvent;
+pub fn usual_hurt_sound(vm: mut Vm, this: Ref, _by: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let sound = try hurt_sound(mut vm, craft)
+    return try or_none(mut vm, sound)
+}
+
+//@ net/minecraft/world/entity/LivingEntity.getDeathSound()Lnet/minecraft/sounds/SoundEvent;
+pub fn usual_death_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let sound = try death_sound(mut vm, craft)
+    return try or_none(mut vm, sound)
+}
+
+//@ net/minecraft/world/entity/Mob.getAmbientSound()Lnet/minecraft/sounds/SoundEvent;
+pub fn usual_ambient_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let craft = try craft_of(mut vm, this)
+    let sound = try ambient_sound(mut vm, craft)
+    return try or_none(mut vm, sound)
+}
+
+// What a kind's own step sounds like, null for one that sounds like what it steps on.
+fn own_step(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if not vm.is_a(this, MINECRAFT_LIVING_ENTITY) { return NULL }
+    let craft = try craft_of(mut vm, this)
+    let kind = try kind_of(mut vm, craft)
+    let sound = sound_of(mut vm, "entity.{kind.trim_prefix("minecraft:")}.step")
+    return try or_none(mut vm, sound)
+}
+
+//@ net/minecraft/world/entity/monster/zombie/Zombie.getStepSound()Lnet/minecraft/sounds/SoundEvent;
+pub fn usual_step_sound(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try own_step(mut vm, this)
+}
+
+//@ net/minecraft/world/entity/Entity.playStepSound(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V
+pub fn usual_step(vm: mut Vm, this: Ref, _at: Ref, state: Ref) ! Thrown {
+    let mine = try own_step(mut vm, this)
+    if mine != NULL {
+        try play_sound(mut vm, this, mine, 0.15f32, 1.0f32)
+        return
+    }
+    let number = try vm.get_i(state, 0)
+    let group = looks.sound_group(mut vm, number)
+    let there = try looks.sound(mut vm, "1", group)
+    if there == NULL { return }
+    let key = try sound_key(vm, there)
+    let (loud, high) = (try looks.volume(mut vm, group), try looks.pitch(mut vm, group))
+    let craft = try craft_of(mut vm, this)
+    try cry_at(mut vm, craft, key, loud * 0.15f32, high)
+}

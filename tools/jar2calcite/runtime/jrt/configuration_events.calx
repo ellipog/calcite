@@ -1,0 +1,207 @@
+module jrt.configuration_events
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ASYNC_PLAYER_CONNECTION_CONFIGURE_EVENT, CONFIGURE_TURN, HELD_LOGINS, PLAYER_CODE_OF_CONDUCT_SEND_EVENT, PLAYER_CONNECTION_INITIAL_CONFIGURE_EVENT, PLAYER_LINKS_SEND_EVENT}
+import jrt.configuring.{connection_in, send_links}
+import jrt.events.{ASYNC, PRIORITY, get_handlers, in_order, is_enabled, is_heard, new_event, pass_waiting}
+import jrt.game.{listed, log_thrown, set_listed}
+import jrt.happenings.{Happening, Reply}
+import jrt.jobs.{after_nanos, new_thread, run_thread}
+import jrt.player_events.{tell}
+import jrt.outside.{Uuid}
+import jrt.rounds.{MOST_HELD, given}
+import jrt.server_links.{copy_links, own_links}
+import jrt.vm.{ALL_LEVELS, Vm}
+import std.nbt.{Tag}
+
+// What Paper tells of somebody who has logged in and is being configured. They aren't anybody's player yet, so the
+// events have their connection.
+
+//@on configuration_start io/papermc/paper/event/connection/configuration/PlayerConnectionInitialConfigureEvent org/bukkit/event/player/PlayerLinksSendEvent
+pub fn starts(vm: mut Vm, e: Happening) {
+    let who = e.player(vm, "player") else return
+    // The server also configures those again who play already, after it has read its data packs.
+    if vm.host.is_online(who) { return }
+    if is_heard(mut vm, PLAYER_CONNECTION_INITIAL_CONFIGURE_EVENT) {
+        let connection = connection_in(mut vm, e) else return
+        let event = new_event(mut vm, PLAYER_CONNECTION_INITIAL_CONFIGURE_EVENT, connection)
+        _ = tell(mut vm, event)
+    }
+    if is_heard(mut vm, PLAYER_LINKS_SEND_EVENT) {
+        let connection = connection_in(mut vm, e) else return
+        if let err(why) = send_changed(mut vm, connection, who) { log_thrown(mut vm, "ERROR", "Could not send the server's links", why) }
+    }
+}
+
+// The server has sent its own already, so a client is only sent others where a plugin made them that.
+fn send_changed(vm: mut Vm, connection: Ref, who: Uuid) ! Thrown {
+    let whole = try own_links(mut vm, NULL)
+    let links = try copy_links(mut vm, whole)
+    let event = new_event(mut vm, PLAYER_LINKS_SEND_EVENT, connection)
+    vm.put_r(event, 2, links)
+    _ = tell(mut vm, event)
+    let is_same = listed(vm, vm.peek_r(links, 0)) == listed(vm, vm.peek_r(whole, 0))
+    if is_same { return }
+    try send_links(mut vm, connection, links)
+    vm.links_early.push(who)
+}
+
+//@on code_of_conduct io/papermc/paper/event/connection/configuration/PlayerCodeOfConductSendEvent
+pub fn conduct(vm: mut Vm, e: Happening, reply: mut Reply) {
+    if not is_heard(mut vm, PLAYER_CODE_OF_CONDUCT_SEND_EVENT) {
+        return
+    }
+    let connection = connection_in(mut vm, e) else return
+    let event = new_event(mut vm, PLAYER_CODE_OF_CONDUCT_SEND_EVENT, connection)
+    let was = e.text("text")
+    let text = if let t = was { vm.new_text(t.copy()) } else { NULL }
+    vm.put_r(event, 2, text)
+    _ = tell(mut vm, event)
+    let left = vm.peek_r(event, 2)
+    let now = if left == NULL { String() } else if let ok(t) = vm.text(left) { t } else { return }
+    if now != (was ?? "") {
+        reply.set("text", Tag.String(now))
+    }
+}
+
+// Paper calls the listeners of the last one on a thread of its own, and the client goes on once they're done. One can
+// wait there, such as for the button of a dialog it showed. Then the server holds the client. An
+// AsyncPlayerPreLoginEvent's are called so too.
+
+// The places of a turn.
+const EVENT: usize = 0
+const LISTENERS: usize = 1
+const DONE: usize = 0
+const IS_OVER: usize = 1
+const HOLDS: usize = 2
+const RAW: usize = 3
+const SINCE: usize = 4
+
+//@on connection_configured io/papermc/paper/event/connection/configuration/AsyncPlayerConnectionConfigureEvent
+pub fn configured(vm: mut Vm, e: Happening, reply: mut Reply) {
+    if not is_heard(mut vm, ASYNC_PLAYER_CONNECTION_CONFIGURE_EVENT) {
+        return
+    }
+    let connection = connection_in(mut vm, e) else return
+    let raw = e.long("connection") ?? 0
+    let held = held_turn(mut vm, raw)
+    if not vm.is_first and held != NULL and not is_over(vm, held) {
+        // Where others' listeners come in between, the rest of the bundle's come in a call of their own. They have
+        // their turn once those before them are done.
+        let of = event_of(vm, held)
+        var all = listed(vm, vm.peek_r(held, LISTENERS))
+        all.extend(listeners_now(mut vm, of))
+        let listeners = vm.new_list(all)
+        vm.put_r(held, LISTENERS, listeners)
+        return
+    }
+    let event = new_event(mut vm, ASYNC_PLAYER_CONNECTION_CONFIGURE_EVENT, connection)
+    vm.put_i(event, ASYNC, 1)
+    let turn = begin_turn(mut vm, event, "Configuration Thread #0", raw)
+    if not is_over(vm, turn) { reply.set("hold", Tag.Byte(1)) }
+}
+
+// The listeners of `event` at the levels the bundle is called for now, in Bukkit's order.
+fn listeners_now(vm: mut Vm, event: Ref) -> List<Ref> {
+    let ok(list) = get_handlers(mut vm, event) else return []
+    let only = vm.only
+    return in_order(vm, list).filter(|r| only >> u32.wrap(vm.peek_i(r, PRIORITY)) & 1 != 0)
+}
+
+/// Calls the listeners of `event` on a thread of their own, as far as they get without waiting. If that's not all of
+/// them, the client whose connection is `raw` is held, and goes on once they're done. Where the server has the bundle
+/// called more than once for its event, these are those at the levels it's called for now, and they get the event of the
+/// first call.
+pub fn begin_turn(vm: mut Vm, fresh: Ref, thread_name: String, raw: i64) -> Ref {
+    let only = vm.only
+    let event = if only == ALL_LEVELS { fresh } else { given(mut vm, fresh) }
+    let turn = vm.new_object(CONFIGURE_TURN)
+    vm.put_r(turn, EVENT, event)
+    vm.put_l(turn, RAW, raw)
+    let now = vm.now_millis()
+    vm.put_l(turn, SINCE, now)
+    let all = listeners_now(mut vm, event)
+    if all.is_empty() {
+        vm.put_i(turn, IS_OVER, 1)
+        return turn
+    }
+    let listeners = vm.new_list(all)
+    vm.put_r(turn, LISTENERS, listeners)
+    let thread = new_thread(mut vm, thread_name)
+    _ = after_nanos(mut vm, turn, thread, 0, 0, false)
+    // What a listener does itself is told to all.
+    vm.only = ALL_LEVELS
+    run_thread(mut vm, thread, 1)
+    vm.only = only
+    if vm.peek_i(turn, IS_OVER) == 0 {
+        vm.put_i(turn, HOLDS, 1)
+        remember_turn(mut vm, turn)
+    }
+    return turn
+}
+
+/// The turn for the client on this connection that's held, or null.
+pub fn held_turn(vm: mut Vm, raw: i64) -> Ref {
+    let all = vm.single(HELD_LOGINS)
+    for turn in listed(vm, vm.peek_r(all, 0)) {
+        if vm.peek_l(turn, RAW) == raw { return turn }
+    }
+    return NULL
+}
+
+fn remember_turn(vm: mut Vm, turn: Ref) {
+    let all = vm.single(HELD_LOGINS)
+    // Whoever left meanwhile isn't asked about again. Their listeners finish all the same, as on Paper.
+    let until = vm.now_millis() - MOST_HELD
+    var left: List<Ref> = []
+    for t in listed(vm, vm.peek_r(all, 0)) {
+        if vm.peek_l(t, SINCE) > until and vm.peek_l(t, RAW) != vm.peek_l(turn, RAW) { left.push(t) }
+    }
+    left.push(turn)
+    let list = vm.new_list(left)
+    vm.put_r(all, 0, list)
+}
+
+pub fn forget_turn(vm: mut Vm, turn: Ref) {
+    let all = vm.single(HELD_LOGINS)
+    let list = vm.peek_r(all, 0)
+    var left = listed(vm, list)
+    left.retain(|t| t != turn)
+    set_listed(mut vm, list, left)
+}
+
+/// Whether all the listeners have had it.
+pub fn is_over(vm: Vm, turn: Ref) -> bool {
+    return vm.peek_i(turn, IS_OVER) != 0
+}
+
+pub fn event_of(vm: Vm, turn: Ref) -> Ref {
+    return vm.peek_r(turn, EVENT)
+}
+
+//@ io/papermc/paper/event/connection/configuration/AsyncPlayerConnectionConfigureEvent.<init>(Lio/papermc/paper/connection/PlayerConfigurationConnection;)V
+pub fn new_configuring(vm: mut Vm, this: Ref, connection: Ref) ! Thrown {
+    try vm.set_r(this, 1, connection)
+    vm.put_i(this, ASYNC, 1)
+}
+
+/// Calls the listeners, and has the client go on if it was held for them. How far it has got is in the turn, so it
+/// goes on from there after a wait.
+//@ calcite/ConfigureTurn.run()V
+//~ pausable
+pub fn take_turn(vm: mut Vm, this: Ref) ! Thrown {
+    let event = vm.peek_r(this, EVENT)
+    while usize.wrap(vm.peek_i(this, DONE)) < listed(vm, vm.peek_r(this, LISTENERS)).len() {
+        let r = listed(vm, vm.peek_r(this, LISTENERS))[usize.wrap(vm.peek_i(this, DONE))]
+        // One that began goes on even if its plugin was disabled meanwhile, as its thread does on Paper.
+        if vm.goes_on() or is_enabled(vm, vm.peek_r(r, 1)) {
+            try pass_waiting(mut vm, r, event)
+        }
+        let done = vm.peek_i(this, DONE) + 1
+        vm.put_i(this, DONE, done)
+    }
+    vm.put_i(this, IS_OVER, 1)
+    if vm.peek_i(this, HOLDS) != 0 {
+        vm.host.go_on(u64.wrap(vm.peek_l(this, RAW)))
+    }
+}

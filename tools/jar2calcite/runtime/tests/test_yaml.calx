@@ -1,0 +1,322 @@
+// YAML as SnakeYAML 2.2 reads and writes it: what plain text means, comments, errors, and how
+// strings are quoted and folded.
+import jrt.yaml_read.{Content, INT_TAG, MAP_TAG, Number, SEQ_TAG, STR_TAG, TAG, Tree, bool_of, float_of, int_of, millis_of, parse, resolve, text_of_file}
+import jrt.yaml_write.{Layout, date_text, string_scalar, write}
+
+fn main() {
+    plain_scalars()
+    numbers()
+    dates()
+    documents()
+    broken()
+    strings()
+    folding()
+    keys()
+    shared()
+    println("yaml: all passed")
+}
+
+fn same(got: String, want: String, what: str) {
+    assert(got == want, "{what}: got\n{got}\nand not\n{want}")
+}
+
+fn plain_scalars() {
+    for (kind, texts) in [
+        ("bool", "yes Yes YES no No NO true True TRUE false False FALSE on On ON off Off OFF"),
+        ("int", "0 -0 +1 12 1_000 010 0_7 0x1F 0X 0b101 1:30 -1:30:00 190:20:30"),
+        ("float", "1.5 1. .5 -.5 1e3 12e03 1.0E10 1.5e+3 6.8523015e+5 1_0.5 1:30.5 .inf -.inf +.Inf .nan .NaN ._"),
+        ("null", "~ null Null NULL"),
+        ("timestamp", "2020-01-02 2001-12-14t21:59:43.10-05:00 2020-1-2T3:04:05Z"),
+        ("merge", "<<"),
+        ("str", "y n Y N yEs tRUE 08 0o17 1:60 1:5: 0x 0xG 0b2 +.nan . - + e3 1e 1.5e 2020-1-2 2020-01-02T 12-34 nil = 1.2.3 127.0.0.1 1,000"),
+    ] {
+        for text in texts.split(" ") {
+            let want = if text == "0X" { "str" } else { kind }
+            let got = resolve(text)
+            assert(got == "{TAG}{want}", "`{text}` is {got} and not {want}")
+        }
+    }
+    assert(resolve("") == "{TAG}null" and resolve(" ") == "{TAG}null", "nothing is null")
+    assert(resolve("2001-12-14 21:59:43.10 -5") == "{TAG}timestamp", "a date can have spaces")
+    assert(bool_of("ON") == some(true) and bool_of("off") == some(false) and bool_of("maybe") == none, "truth values")
+}
+
+fn numbers() {
+    for (text, want) in [
+        ("0x1F", "Int(31)"),
+        ("-0x80000000", "Int(-2147483648)"),
+        ("0x000000001", "Long(1)"),
+        ("010", "Int(8)"),
+        ("1_000", "Int(1000)"),
+        ("0b101", "Int(5)"),
+        ("1:30", "Int(90)"),
+        ("-1:30:00", "Int(-5400)"),
+        ("2147483647", "Int(2147483647)"),
+        ("2147483648", "Long(2147483648)"),
+        ("-9223372036854775808", "Long(-9223372036854775808)"),
+        ("9223372036854775808", "Big(9223372036854775808)"),
+        ("0xFFFFFFFFFFFFFFFFF", "Big(295147905179352825855)"),
+        ("_", "Empty"),
+        ("12a", "Bad(For input string: \"12a\")"),
+    ] {
+        same("{int_of(text)}", want, text)
+    }
+    for (text, want) in [("1.5", "1.5"), ("-1_0.25", "-10.25"), ("1e3", "1000.0"), (".inf", "Infinity"), ("-.INF", "-Infinity"), (".NaN", "NaN"), ("1:30.5", "90.5"), ("-0.0", "-0.0")] {
+        let Double(d) = float_of(text) else panic("{text} isn't a double")
+        same("{d}", want, text)
+    }
+    assert(float_of("._") == Number.Bad("For input string: \".\""), "Java can't read `._`")
+}
+
+fn dates() {
+    for (text, want) in [
+        ("2020-01-02", "2020-01-02T00:00:00Z"),
+        ("2001-12-14t21:59:43.10-05:00", "2001-12-15T02:59:43.100Z"),
+        ("2001-12-14 21:59:43.007 -5", "2001-12-15T02:59:43.007Z"),
+        ("2024-02-29T12:00:00Z", "2024-02-29T12:00:00Z"),
+        ("2023-02-29", "2023-03-01T00:00:00Z"),
+        ("2023-13-01", "2024-01-01T00:00:00Z"),
+        ("1969-12-31", "1969-12-31T00:00:00Z"),
+    ] {
+        same(date_text(millis_of(text) ?? -1), want, text)
+    }
+}
+
+// A tree on one line: each scalar's text after its kind, and comments in angle brackets.
+fn show(t: Tree, at: usize) -> String {
+    let n = t.nodes[at].copy()
+    var out = String()
+    if let above = n.above {
+        for c in above {
+            out.push_str("<{c.text}>")
+        }
+    }
+    if n.tag != STR_TAG {
+        out.push_str(n.tag.trim_prefix(TAG))
+    }
+    match n.content {
+        Scalar(text) => out.push_str("'{text}'"),
+        Sequence(items) => out.push_str("[{items.map(|x| show(t, x)).join(", ")}]"),
+        Mapping(pairs) => out.push_str("({pairs.map(|p| "{show(t, p.0)}={show(t, p.1)}").join(", ")})"),
+    }
+    for c in n.beside {
+        out.push_str("<beside{c.text}>")
+    }
+    for c in n.below {
+        out.push_str("<below{c.text}>")
+    }
+    return out
+}
+
+fn read(text: String) -> String {
+    match parse(text, true) {
+        ok(t) => return if let r = t.root { show(t, r) } else { "nothing" },
+        err(e) => return e.shown.copy(),
+    }
+}
+
+fn documents() {
+    for (text, want) in [
+        ("a: 1\nb: two\n", "map('a'=int'1', 'b'='two')"),
+        ("a:\n- 1\n-\n- b: c\n  d: e\n", "map('a'=seq[int'1', null'', map('b'='c', 'd'='e')])"),
+        ("a: [1, 'x', \{b: c\}]\n", "map('a'=seq[int'1', 'x', map('b'='c')])"),
+        ("'a': \"b\\n\\u00e9\\ud83d\\ude00\\x41\"", "map('a'='b\né😀A')"),
+        ("a: 'it''s'\n", "map('a'='it's')"),
+        ("a: |\n  x\n   y\n\n  z\n\nb: 1", "map('a'='x\n y\n\nz\n', 'b'=int'1')"),
+        ("a: |-\n  x\n", "map('a'='x')"),
+        ("a: |+\n  x\n\n", "map('a'='x\n\n')"),
+        ("a: |2\n    x\n", "map('a'='  x\n')"),
+        ("a: >\n  one\n  two\n\n  three\n   four\n", "map('a'='one two\nthree\n four\n')"),
+        ("a: one\n  two\n\n  three\n", "map('a'='one two\nthree')"),
+        ("a: b#c\n", "map('a'='b#c')"),
+        ("? a\n: b\n", "map('a'='b')"),
+        ("a: !!str 1\nb: ! 2\n", "map('a'='1', 'b'=int'2')"),
+        ("a: http://x.y:80/z\n", "map('a'='http://x.y:80/z')"),
+        ("a: 1\r\nb: 2\r\n", "map('a'=int'1', 'b'=int'2')"),
+        ("\u{FEFF}a: 1", "map('a'=int'1')"),
+        ("%YAML 1.1\n---\na: 1\n...\n", "map('a'=int'1')"),
+        ("", "nothing"),
+        ("text", "'text'"),
+        ("# one\n\n# two\na: 1 # three\n# four\n", "map(< one><>< two>'a'=int'1'<beside three>)<below four>"),
+        ("a:\n  # one\n  b: 1\n\n  c: 2\n# two\nd: [] # three\n", "map('a'=map(< one>'b'=int'1', <\n>'c'=int'2'), < two>'d'=seq[]<beside three>)"),
+        ("a: # one\n  b: 1\n", "map('a'<beside one>=map('b'=int'1'))"),
+        ("# one\n# two\n", "comment()"),
+    ] {
+        let got = read(text)
+        // A blank line's comment is its line break, and a file of only comments keeps them above.
+        let plain = got.replace("<\n>", "<>").trim_prefix("< one>< two>").copy()
+        same(plain, want.replace("<\n>", "<>"), text)
+    }
+    // Without comments there are none anywhere.
+    let t = parse("# one\na: 1 # two\n", false)!
+    same(show(t, t.root ?? 0), "map('a'=int'1')", "no comments")
+    // An alias is the same node again.
+    let a = parse("a: &x [1]\nb: *x\n", true)!
+    let Mapping(pairs) = a.nodes[a.root ?? 0].content else panic("not a map")
+    assert(pairs[0].1 == pairs[1].1, "an alias is its node")
+    same(text_of_file([97u8, 13, 10, 98, 13, 99, 0xFF]), "a\nb\nc\u{FFFD}\n", "a file's text")
+}
+
+fn broken() {
+    for (text, want) in [
+        ("a: b: c", "mapping values are not allowed here\n in 'reader', line 1, column 5:\n    a: b: c\n        ^\n"),
+        ("a: 1\n\tb: 2", "while scanning for the next token\nfound character '\\t(TAB)' that cannot start any token. (Do not use \\t(TAB) for indentation)\n in 'reader', line 2, column 1:\n    \tb: 2\n    ^\n"),
+        ("a: 'x", "while scanning a quoted scalar\n in 'reader', line 1, column 4:\n    a: 'x\n       ^\nfound unexpected end of stream\n in 'reader', line 1, column 6:\n    a: 'x\n         ^\n"),
+        ("a: [1, 2\nb: 3", "while parsing a flow sequence\n in 'reader', line 1, column 4:\n    a: [1, 2\n       ^\nexpected ',' or ']', but got :\n in 'reader', line 2, column 2:\n    b: 3\n     ^\n"),
+        ("a: 1\n b: 2", "while parsing a block mapping\n in 'reader', line 1, column 1:\n    a: 1\n    ^\nexpected <block end>, but found '<block mapping start>'\n in 'reader', line 2, column 2:\n     b: 2\n     ^\n"),
+        ("a: 1\nb\nc: 2", "while scanning a simple key\n in 'reader', line 2, column 1:\n    b\n    ^\ncould not find expected ':'\n in 'reader', line 3, column 1:\n    c: 2\n    ^\n"),
+        ("a: *b", "found undefined alias b\n in 'reader', line 1, column 4:\n    a: *b\n       ^\n"),
+        ("a: @b", "while scanning for the next token\nfound character '@' that cannot start any token. (Do not use @ for indentation)\n in 'reader', line 1, column 4:\n    a: @b\n       ^\n"),
+        ("a: \"\\q\"", "while scanning a double-quoted scalar\n in 'reader', line 1, column 4:\n    a: \"\\q\"\n       ^\nfound unknown escape character q(113)\n in 'reader', line 1, column 6:\n    a: \"\\q\"\n         ^\n"),
+        ("a: !!java.util.UUID x", "Global tag is not allowed: tag:yaml.org,2002:java.util.UUID\n in 'reader', line 1, column 4:\n    a: !!java.util.UUID x\n       ^\n"),
+        ("a: 1\n---\nb: 2", "expected a single document in the stream\n in 'reader', line 1, column 1:\n    a: 1\n    ^\nbut found another document\n in 'reader', line 2, column 1:\n    ---\n    ^\n"),
+        ("a: \u{1B}", "unacceptable code point '\u{1B}' (0x1B) special characters are not allowed\nin \"'reader'\", position 3"),
+    ] {
+        same(read(text), want, text)
+    }
+    // Text goes on to the next line there when nothing looks for comments.
+    match parse("a: 1\n b: 2", false) {
+        ok(_) => panic("a key under a number"),
+        err(e) => same(e.message, "mapping values are not allowed here\n in 'reader', line 2, column 3:\n     b: 2\n      ^\n", "a key under a number"),
+    }
+    // Only so much of a long line is shown.
+    let long = read("a: {"x".repeat(60)}: y")
+    same(long, "mapping values are not allowed here\n in 'reader', line 1, column 64:\n     ... {"x".repeat(32)}: y\n{" ".repeat(41)}^\n", "a long line")
+    if let err(e) = parse("{"[".repeat(200)}{"]".repeat(200)}", true) {
+        same(e.message, "Nesting Depth exceeded max 100", "too deep")
+    } else {
+        panic("it went too deep")
+    }
+}
+
+// A map with these keys and values as text, written out.
+fn written(pairs: List<(String, String)>, layout: Layout) -> String {
+    var t = Tree.new()
+    var nodes: List<(usize, usize)> = []
+    for (k, v) in pairs {
+        nodes.push((add_text(mut t, k), add_text(mut t, v)))
+    }
+    let root = t.add(MAP_TAG, Content.Mapping(nodes))
+    var names = 0
+    return write(t, root, layout, mut names)
+}
+
+fn add_text(t: mut Tree, text: String) -> usize {
+    let (tag, shown, literal) = string_scalar(text)
+    let at = t.add(tag, Content.Scalar(shown))
+    t.nodes[at].literal = literal
+    return at
+}
+
+fn strings() {
+    for (text, want) in [
+        ("plain", "plain"),
+        ("Hello, world!", "Hello, world!"),
+        ("", "''"),
+        ("yes", "'yes'"),
+        ("On", "'On'"),
+        ("null", "'null'"),
+        ("~", "'~'"),
+        ("12", "'12'"),
+        ("1.5", "'1.5'"),
+        ("1e5", "'1e5'"),
+        ("1:30", "'1:30'"),
+        ("007", "'007'"),
+        ("0_", "'0_'"),
+        ("2020-01-02", "'2020-01-02'"),
+        ("<<", "'<<'"),
+        ("=", "="),
+        ("&aGreen", "'&aGreen'"),
+        ("§aGreen", "§aGreen"),
+        ("a &b", "a &b"),
+        ("[x] y", "'[x] y'"),
+        ("\{x\}", "'\{x\}'"),
+        ("x, [y] \{z\}", "x, [y] \{z\}"),
+        ("*x", "'*x'"),
+        ("!x", "'!x'"),
+        ("%x", "'%x'"),
+        ("@x", "'@x'"),
+        ("`x`", "'`x`'"),
+        ("|x", "'|x'"),
+        (">x", "'>x'"),
+        ("- x", "'- x'"),
+        ("-x", "-x"),
+        ("-", "'-'"),
+        ("? x", "'? x'"),
+        ("?x", "?x"),
+        (":x", ":x"),
+        ("a: b", "'a: b'"),
+        ("a:b", "a:b"),
+        ("a:", "'a:'"),
+        ("a #b", "'a #b'"),
+        ("a#b", "a#b"),
+        ("#a", "'#a'"),
+        ("it's", "it's"),
+        ("'it'", "'''it'''"),
+        ("\"it\"", "'\"it\"'"),
+        ("say \"it\"", "say \"it\""),
+        (" x", "' x'"),
+        ("x ", "'x '"),
+        ("---", "'---'"),
+        ("...x", "'...x'"),
+        ("back\\slash", "back\\slash"),
+        ("a\tb", "\"a\\tb\""),
+        ("a\rb\\\"", "\"a\\rb\\\\\\\"\""),
+        ("é漢😀", "é漢😀"),
+        ("\u{A0}", "\u{A0}"),
+        ("a\nb", "|-\n  a\n  b"),
+        ("a\nb\n", "|\n  a\n  b"),
+        ("a\n\nb\n\n", "|+\n  a\n\n  b\n"),
+        ("  a\nb", "|2-\n    a\n  b"),
+        ("\na", "|2-\n\n  a"),
+        ("a \nb", "\"a \\nb\""),
+        ("a\n b", "|-\n  a\n   b"),
+        ("a\nb ", "\"a\\nb \""),
+        ("a\n\tb", "\"a\\n\\tb\""),
+        ("\u{1B}[0m", "!!binary |-\n  G1swbQ=="),
+        ("\u{0}", "!!binary |-\n  AA=="),
+    ] {
+        same(written([(String("k"), String(text))], Layout()), "k: {want}\n", text)
+    }
+}
+
+// A line is broken at the first space past column 80.
+fn folding() {
+    let word = "aaaaaaaaa"
+    let eight = "{" {word}".repeat(7)}"
+    let words = "{word}{eight} {word}{eight} {word}"
+    let k = String("k")
+    same(written([(k.copy(), words.copy())], Layout()), "k: {word}{eight}\n  {word}{eight}\n  {word}\n", "plain")
+    same(written([(k.copy(), "{words}:")], Layout()), "k: '{word}{eight}\n  {word}{eight}\n  {word}:'\n", "in single quotes")
+    same(written([(k.copy(), "\t{words}")], Layout()), "k: \"\\t{word}{eight}\\\n  \\ {word}{eight}\\\n  \\ {word}\"\n", "in double quotes")
+    same(written([(k.copy(), "a".repeat(200))], Layout()), "k: {"a".repeat(200)}\n", "nowhere to break")
+    same(written([(k.copy(), "{"a".repeat(90)}  b")], Layout()), "k: {"a".repeat(90)}  b\n", "not at two spaces")
+    same(written([(k.copy(), words.copy())], Layout { width: 1000 }), "k: {words}\n", "a wider one")
+    same(written([(k.copy(), words.copy())], Layout { indent: 4 }), "k: {word}{eight}\n    {word}{eight}\n    {word}\n", "indented by 4")
+    // Columns count UTF-16 units, so these 40 characters are 80 wide.
+    let wide = "😀".repeat(40)
+    same(written([(k.copy(), "{wide} b")], Layout()), "k: {wide}\n  b\n", "wide characters")
+    same(written([(k, "{"é".repeat(77)} b c")], Layout()), "k: {"é".repeat(77)} b\n  c\n", "up to 80")
+}
+
+fn keys() {
+    let v = String("v")
+    same(written([("yes", v.copy()), ("1", v.copy()), ("a b", v.copy()), ("a: b", v.copy()), ("", v.copy())], Layout()), "'yes': v\n'1': v\na b: v\n'a: b': v\n? ''\n: v\n", "keys are quoted as values are")
+    let fits = "k".repeat(122)
+    same(written([(fits.copy(), v.copy())], Layout()), "{fits}: v\n", "a long key")
+    same(written([("{fits}k", v)], Layout()), "? {fits}k\n: v\n", "a longer key")
+}
+
+fn shared() {
+    var t = Tree.new()
+    let one = t.add(INT_TAG, Content.Scalar("1"))
+    let list = t.add(SEQ_TAG, Content.Sequence([one]))
+    let empty = t.add(SEQ_TAG, Content.Sequence([]))
+    let inner = t.add(MAP_TAG, Content.Mapping([]))
+    let outer = t.add(SEQ_TAG, Content.Sequence([list, list, empty, inner]))
+    let key = add_text(mut t, "k")
+    let root = t.add(MAP_TAG, Content.Mapping([(key, outer)]))
+    var names = 0
+    same(write(t, root, Layout(), mut names), "k:\n- &id001\n  - 1\n- *id001\n- []\n- \{\}\n", "a list that's there twice")
+    same(write(t, root, Layout(), mut names), "k:\n- &id002\n  - 1\n- *id002\n- []\n- \{\}\n", "names go on from the last file")
+}

@@ -1,0 +1,181 @@
+module jrt.minecraft_resends
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.chunk_host.{chunk_viewers}
+import jrt.chunks.{refresh}
+import jrt.classes.{CHUNK_HOLDER, CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET, HEIGHTMAP, HEIGHTMAP_TYPES}
+import jrt.component.{each}
+import jrt.enums_bukkit.{known}
+import jrt.maps.{new_hash_map, put}
+import jrt.minecraft_chunk_places.{new_chunk_pos}
+import jrt.minecraft_edits.{chunk_now, chunk_source, sections}
+import jrt.minecraft_handles.{handle_of}
+import jrt.minecraft_levels.{OF}
+import jrt.players.{player_ref}
+import jrt.vm.{Vm}
+import jrt.worlds.{AT, CHUNK_X, CHUNK_Z, get_max_height, get_min_height, id_of}
+
+// What a plugin does by hand once it has put blocks into a chunk's sections: its height maps, its light, and the
+// chunk sent again to those who see it. The server keeps the first two itself, block by block, and sends the chunk.
+
+/// The places of a chunk's packet that a plugin made: the chunk, after its data, and whether it went out.
+pub const OF_CHUNK: usize = 1
+const IS_SENT: usize = 1
+
+/// A chunk's height maps, each of which is up to date whenever it's asked for.
+//@ net/minecraft/world/level/chunk/ChunkAccess.heightmaps:Ljava/util/Map;
+pub fn height_maps(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let all = try new_hash_map(mut vm, 8)
+    for name in ["WORLD_SURFACE", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"] {
+        let kind = known(mut vm, HEIGHTMAP_TYPES, name)
+        let made = vm.new_object(HEIGHTMAP)
+        _ = try put(mut vm, all, kind, made)
+    }
+    return all
+}
+
+/// False, as nothing is new in one that has the block already.
+//@ net/minecraft/world/level/levelgen/Heightmap.update(IIILnet/minecraft/world/level/block/state/BlockState;)Z
+pub fn update_heights(vm: Vm, this: Ref, _x: i32, _y: i32, _z: i32, state: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(state)
+    return false
+}
+
+/// Paper's own, for whole chunks at once. Their light is right already, so all it does is say so of each.
+//@ net/minecraft/server/level/ThreadedLevelLightEngine.starlight$serverRelightChunks(Ljava/util/Collection;Ljava/util/function/Consumer;Ljava/util/function/IntConsumer;)I
+pub fn relight(vm: mut Vm, this: Ref, chunks: Ref, each_done: Ref, all_done: Ref) -> i32 ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(chunks)
+    let all = try each(mut vm, chunks)
+    if each_done != NULL {
+        for chunk in all {
+            try (vm.hooks.accept)(mut vm, each_done, chunk)
+        }
+    }
+    let n = i32.wrap(all.len())
+    if all_done != NULL {
+        try (vm.hooks.accept_int)(mut vm, all_done, n)
+    }
+    return n
+}
+
+// A chunk that somebody can see, `ChunkHolder`. refs: its ChunkMap. prims: its place.
+
+//@ net/minecraft/server/level/ChunkMap.getVisibleChunkIfPresent(J)Lnet/minecraft/server/level/ChunkHolder;
+pub fn holder_at(vm: mut Vm, this: Ref, place: i64) -> Ref ! Thrown {
+    let level = try vm.get_r(this, 0)
+    let (x, z) = (i32.wrap(place), i32.wrap(place >> 32))
+    let source = try chunk_source(mut vm, level)
+    if (try chunk_now(mut vm, source, x, z)) == NULL {
+        return NULL
+    }
+    let made = vm.new_object(CHUNK_HOLDER)
+    vm.put_r(made, 0, this)
+    vm.put_i(made, 0, x)
+    vm.put_i(made, 1, z)
+    return made
+}
+
+//@ net/minecraft/server/level/ChunkHolder.getPos()Lnet/minecraft/world/level/ChunkPos;
+pub fn holder_place(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let x = try vm.get_i(this, 0)
+    let z = vm.peek_i(this, 1)
+    return new_chunk_pos(mut vm, x, z)
+}
+
+/// Who knows the players that have the chunk, which is the map it's in.
+//@ net/minecraft/server/level/ChunkHolder.playerProvider:Lnet/minecraft/server/level/ChunkHolder$PlayerProvider;
+pub fn who_provides(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+/// The players that have a chunk, or only those who don't have all the chunks around it.
+//@ net/minecraft/server/level/ChunkMap.getPlayers(Lnet/minecraft/world/level/ChunkPos;Z)Ljava/util/List;
+pub fn players_with(vm: mut Vm, this: Ref, at: Ref, only_last: bool) -> Ref ! Thrown {
+    let level = try vm.get_r(this, 0)
+    let (x, z) = (try vm.get_i(at, 0), try vm.get_i(at, 1))
+    let world = try id_of(vm, vm.peek_r(level, OF))
+    var who = chunk_viewers(vm.host, world, x, z)
+    if only_last and not who.is_empty() {
+        var inside = who.copy()
+        for one in 0..9 {
+            let beside = chunk_viewers(vm.host, world, x + one % 3 - 1, z + one / 3 - 1)
+            inside = inside.filter(|id| beside.contains(id))
+        }
+        who = who.filter(|id| not inside.contains(id))
+    }
+    var all: List<Ref> = []
+    for id in who {
+        let player = player_ref(mut vm, id)
+        all.push(try handle_of(mut vm, player))
+    }
+    return vm.new_list(all)
+}
+
+/// The packet of a whole chunk. The server writes it, once it's sent.
+//@ net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.<init>(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/world/level/lighting/LevelLightEngine;Ljava/util/BitSet;Ljava/util/BitSet;)V
+pub fn new_chunk_packet(vm: mut Vm, this: Ref, chunk: Ref, light: Ref, _sky: Ref, _block: Ref) ! Thrown {
+    try vm.not_null(chunk)
+    try vm.not_null(light)
+    vm.put_r(this, OF_CHUNK, chunk)
+    vm.sends_chunk = some(send_again)
+}
+
+/// Paper's, which has more to say of what it hides from players who look for ores.
+//@ net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.<init>(Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/world/level/lighting/LevelLightEngine;Ljava/util/BitSet;Ljava/util/BitSet;Z)V
+pub fn new_chunk_packet_of_papers(vm: mut Vm, this: Ref, chunk: Ref, light: Ref, sky: Ref, block: Ref, _hides: bool) ! Thrown {
+    try new_chunk_packet(mut vm, this, chunk, light, sky, block)
+}
+
+// Has the server send the chunk of a packet that a plugin made. It does so to all who have the chunk, whom a plugin
+// sends it to one after the other, so it's once for each packet. Whether it's one of those.
+fn send_again(vm: mut Vm, packet: Ref) -> bool ! Thrown {
+    if packet == NULL or vm.class_at(packet) != CLIENTBOUND_LEVEL_CHUNK_WITH_LIGHT_PACKET or vm.peek_r(packet, OF_CHUNK) == NULL {
+        return false
+    }
+    if vm.peek_i(packet, IS_SENT) == 0 {
+        vm.put_i(packet, IS_SENT, 1)
+        let craft = vm.peek_r(vm.peek_r(packet, OF_CHUNK), OF)
+        let (world, x, z) = (vm.peek_r(craft, AT), vm.peek_i(craft, CHUNK_X), vm.peek_i(craft, CHUNK_Z))
+        _ = try refresh(mut vm, world, x, z)
+    }
+    return true
+}
+
+// How many sections a world is high, and which they are.
+
+//@ net/minecraft/server/level/ServerLevel.getMinSectionY()I
+pub fn lowest_section(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let world = try vm.get_r(this, OF)
+    return (try get_min_height(mut vm, world)) >> 4
+}
+
+//@ net/minecraft/server/level/ServerLevel.getMaxSectionY()I
+pub fn highest_section(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let world = try vm.get_r(this, OF)
+    return ((try get_max_height(mut vm, world)) - 1) >> 4
+}
+
+//@ net/minecraft/server/level/ServerLevel.getSectionsCount()I
+pub fn sections_high(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return (try highest_section(mut vm, this)) - (try lowest_section(mut vm, this)) + 1
+}
+
+//@ net/minecraft/server/level/ServerLevel.getSectionIndexFromSectionY(I)I
+pub fn index_of_section(vm: mut Vm, this: Ref, y: i32) -> i32 ! Thrown {
+    return y - (try lowest_section(mut vm, this))
+}
+
+//@ net/minecraft/world/level/chunk/LevelChunk.getSectionsCount()I
+pub fn sections_of_chunk(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let all = try sections(mut vm, this)
+    return try vm.array_length(all)
+}
+
+//@ net/minecraft/world/level/chunk/LevelChunk.getSectionIndexFromSectionY(I)I
+pub fn index_in_chunk(vm: mut Vm, this: Ref, y: i32) -> i32 ! Thrown {
+    let world = vm.peek_r(try vm.get_r(this, OF), AT)
+    return y - ((try get_min_height(mut vm, world)) >> 4)
+}

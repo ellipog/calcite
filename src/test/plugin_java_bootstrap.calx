@@ -1,0 +1,434 @@
+/// Paper's bootstrappers in converted plugins (CAL-2835): a class that `paper-plugin.yml` names, which runs before
+/// any plugin is made and can make the plugin itself. What these say and in which order, and what's logged of one
+/// that fails, is what a running Paper 26.4.1 gave for the same plugins, but for the names of the files.
+module test.plugin_java_bootstrap
+
+import std.fs.{read, remove_dir_all, temp_dir, write_text}
+import std.path.{join}
+import std.process.{Command}
+import test.support.java_class.{jar_of}
+import test.support.java_libraries.{World, said}
+import test.support.java_probes.{build_converter}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.wasm_program.{HOOKS, Runner}
+
+// What every one of them has: `Say.it(LABEL, VALUE)`, and `Say.kind`, which has the value's class.
+const SHARED: str = #"
+    class $P/Say
+    version 49
+    method it (Ljava/lang/String;Ljava/lang/Object;)V public static
+    ldc text "Asks
+    invokestatic java/util/logging/Logger.getLogger (Ljava/lang/String;)Ljava/util/logging/Logger;
+    ldc text "$N%20
+    aload_0
+    invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+    ldc text " =>%20
+    invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+    aload_1
+    invokestatic java/lang/String.valueOf (Ljava/lang/Object;)Ljava/lang/String;
+    invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+    invokevirtual java/util/logging/Logger.info (Ljava/lang/String;)V
+    return
+    end
+    method kind (Ljava/lang/String;Ljava/lang/Object;)V public static
+    aload_0
+    aload_1
+    invokevirtual java/lang/Object.getClass ()Ljava/lang/Class;
+    invokestatic $P/Say.it (Ljava/lang/String;Ljava/lang/Object;)V
+    return
+    end
+    endclass
+    "#
+
+const PLAIN_MAIN: str = #"
+    class $P/Main extends org/bukkit/plugin/java/JavaPlugin
+    version 49
+    method <init> ()V public
+    aload_0
+    invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+    ldc text "constructor
+    aload_0
+    invokestatic $P/Say.it (Ljava/lang/String;Ljava/lang/Object;)V
+    return
+    end
+    method onLoad ()V public
+    ldc text "onLoad
+    aload_0
+    invokestatic $P/Say.it (Ljava/lang/String;Ljava/lang/Object;)V
+    return
+    end
+    method onEnable ()V public
+    ldc text "onEnable
+    aload_0
+    invokestatic $P/Say.it (Ljava/lang/String;Ljava/lang/Object;)V
+    return
+    end
+    endclass
+    "#
+
+const HEAD: str = #"
+    class $P/Boot implements io/papermc/paper/plugin/bootstrap/PluginBootstrap
+    version $V
+    field first Ljava/lang/Object; public static
+    method <init> ()V public
+    aload_0
+    invokespecial java/lang/Object.<init> ()V
+    ldc text "constructor of the bootstrapper
+    aload_0
+    invokestatic $P/Say.kind (Ljava/lang/String;Ljava/lang/Object;)V
+    return
+    end
+    "#
+
+const QUIET_BOOT: str = #"
+    method bootstrap (Lio/papermc/paper/plugin/bootstrap/BootstrapContext;)V public
+    ldc text "bootstrap
+    aload_0
+    invokestatic $P/Say.kind (Ljava/lang/String;Ljava/lang/Object;)V
+    return
+    end
+    "#
+
+fn context(label: str, call: str) -> String {
+    return #"
+        ldc text "#{label}
+        aload_1
+        invokeinterface io/papermc/paper/plugin/bootstrap/#{call}
+        "#
+}
+
+const IT: str = "invokestatic $P/Say.it (Ljava/lang/String;Ljava/lang/Object;)V"
+const KIND: str = "invokestatic $P/Say.kind (Ljava/lang/String;Ljava/lang/Object;)V"
+
+fn asking_boot() -> String {
+    return #"
+        method bootstrap (Lio/papermc/paper/plugin/bootstrap/BootstrapContext;)V public
+        aload_1
+        putstatic $P/Boot.first Ljava/lang/Object;
+        ldc text "bootstrap's context
+        aload_1
+        #{KIND}
+        #{context("getConfiguration().getName()", "BootstrapContext.getConfiguration ()Lio/papermc/paper/plugin/configuration/PluginMeta;")}
+        invokeinterface io/papermc/paper/plugin/configuration/PluginMeta.getName ()Ljava/lang/String;
+        #{IT}
+        #{context("getDataDirectory()", "BootstrapContext.getDataDirectory ()Ljava/nio/file/Path;")}
+        #{IT}
+        #{context("getDataDirectory() is there", "BootstrapContext.getDataDirectory ()Ljava/nio/file/Path;")}
+        iconst_0
+        anewarray java/nio/file/LinkOption
+        invokestatic java/nio/file/Files.exists (Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z
+        invokestatic java/lang/Boolean.valueOf (Z)Ljava/lang/Boolean;
+        #{IT}
+        #{context("getPluginSource()", "BootstrapContext.getPluginSource ()Ljava/nio/file/Path;")}
+        #{IT}
+        #{context("getLogger().getName()", "BootstrapContext.getLogger ()Lnet/kyori/adventure/text/logger/slf4j/ComponentLogger;")}
+        invokeinterface net/kyori/adventure/text/logger/slf4j/ComponentLogger.getName ()Ljava/lang/String;
+        #{IT}
+        aload_1
+        invokeinterface io/papermc/paper/plugin/bootstrap/BootstrapContext.getLogger ()Lnet/kyori/adventure/text/logger/slf4j/ComponentLogger;
+        ldc text "said with the context's logger
+        invokeinterface net/kyori/adventure/text/logger/slf4j/ComponentLogger.info (Ljava/lang/String;)V
+        #{context("getLifecycleManager()", "BootstrapContext.getLifecycleManager ()Lio/papermc/paper/plugin/lifecycle/event/LifecycleEventManager;")}
+        #{KIND}
+        ldc text "Bukkit.getServer()
+        invokestatic org/bukkit/Bukkit.getServer ()Lorg/bukkit/Server;
+        #{IT}
+        getstatic java/lang/System.out Ljava/io/PrintStream;
+        ldc text "said with System.out in bootstrap
+        invokevirtual java/io/PrintStream.println (Ljava/lang/String;)V
+        label s
+        ldc text "getProvidingPlugin
+        ldc class $P/Boot
+        invokestatic org/bukkit/plugin/java/JavaPlugin.getProvidingPlugin (Ljava/lang/Class;)Lorg/bukkit/plugin/java/JavaPlugin;
+        #{IT}
+        label e
+        return
+        label h
+        astore_2
+        ldc text "getProvidingPlugin threw
+        aload_2
+        #{IT}
+        return
+        catch s e h java/lang/Throwable
+        end
+        "#
+}
+
+// `createPlugin` with `made` leaving the plugin it gives on the stack, and what's said around it.
+fn creates(made: String) -> String {
+    return #"
+        method createPlugin (Lio/papermc/paper/plugin/bootstrap/PluginProviderContext;)Lorg/bukkit/plugin/java/JavaPlugin; public
+        ldc text "createPlugin
+        aload_1
+        #{KIND}
+        ldc text "its context is bootstrap's
+        aload_1
+        getstatic $P/Boot.first Ljava/lang/Object;
+        invokestatic java/util/Objects.equals (Ljava/lang/Object;Ljava/lang/Object;)Z
+        invokestatic java/lang/Boolean.valueOf (Z)Ljava/lang/Boolean;
+        #{IT}
+        #{made}
+        astore_2
+        ldc text "createPlugin gives
+        aload_2
+        #{IT}
+        aload_2
+        areturn
+        end
+        "#
+}
+
+const SUPER: str = "aload_0\naload_1\ninvokespecial io/papermc/paper/plugin/bootstrap/PluginBootstrap.createPlugin (Lio/papermc/paper/plugin/bootstrap/PluginProviderContext;)Lorg/bukkit/plugin/java/JavaPlugin; interface"
+
+// A main class whose constructor takes a text and the context, and says what it knows by then.
+const ASKING_MAIN: str = #"
+    class $P/Main extends org/bukkit/plugin/java/JavaPlugin
+    version 49
+    method <init> (Ljava/lang/String;Lio/papermc/paper/plugin/bootstrap/PluginProviderContext;)V public
+    aload_0
+    invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+    ldc text "constructor with
+    aload_1
+    IT
+    ldc text "getName()
+    aload_0
+    invokevirtual $P/Main.getName ()Ljava/lang/String;
+    IT
+    ldc text "getLogger().getName()
+    aload_0
+    invokevirtual $P/Main.getLogger ()Ljava/util/logging/Logger;
+    invokevirtual java/util/logging/Logger.getName ()Ljava/lang/String;
+    IT
+    ldc text "getDataFolder()
+    aload_0
+    invokevirtual $P/Main.getDataFolder ()Ljava/io/File;
+    IT
+    ldc text "getServer()
+    aload_0
+    invokevirtual $P/Main.getServer ()Lorg/bukkit/Server;
+    invokestatic $P/Say.kind (Ljava/lang/String;Ljava/lang/Object;)V
+    ldc text "the context's getConfiguration() is getPluginMeta()
+    aload_0
+    invokevirtual $P/Main.getPluginMeta ()Lio/papermc/paper/plugin/configuration/PluginMeta;
+    aload_2
+    invokeinterface io/papermc/paper/plugin/bootstrap/PluginProviderContext.getConfiguration ()Lio/papermc/paper/plugin/configuration/PluginMeta;
+    invokestatic java/util/Objects.equals (Ljava/lang/Object;Ljava/lang/Object;)Z
+    invokestatic java/lang/Boolean.valueOf (Z)Ljava/lang/Boolean;
+    IT
+    return
+    end
+    method onLoad ()V public
+    ldc text "onLoad
+    aload_0
+    IT
+    return
+    end
+    method onEnable ()V public
+    ldc text "onEnable
+    aload_0
+    IT
+    ldc text "getPlugins()
+    invokestatic org/bukkit/Bukkit.getPluginManager ()Lorg/bukkit/plugin/PluginManager;
+    invokeinterface org/bukkit/plugin/PluginManager.getPlugins ()[Lorg/bukkit/plugin/Plugin;
+    invokestatic java/util/Arrays.toString ([Ljava/lang/Object;)Ljava/lang/String;
+    IT
+    return
+    end
+    endclass
+    "#
+
+const MAKE: str = "new $P/Main\ndup\nldc text \"given by the bootstrapper\naload_1\ninvokespecial $P/Main.<init> (Ljava/lang/String;Lio/papermc/paper/plugin/bootstrap/PluginProviderContext;)V"
+
+fn throws(text: str) -> String {
+    return "new java/lang/IllegalStateException\ndup\nldc text \"{text}\ninvokespecial java/lang/IllegalStateException.<init> (Ljava/lang/String;)V\nathrow"
+}
+
+fn yml(name: String, more: str) -> String {
+    return "file paper-plugin.yml\nname: {name}\nversion: '1.5'\nmain: $P.Main\napi-version: '1.21'\n{more}endfile\n"
+}
+
+const BOOTED: str = "bootstrapper: $P.Boot\n"
+
+fn boot(methods: String) -> String {
+    return "{HEAD}\n{methods}\nendclass\n"
+}
+
+const DRIVER: str = #"
+import code.{plugin_makers, start}
+import jrt.plugins
+
+fn main() {
+    var vm = start()
+    let made = plugins.make_all(mut vm, plugin_makers(), [NAMES])
+    println("{made} made")
+    plugins.load_all(mut vm)
+    plugins.enable_all(mut vm)
+    plugins.shut_down(mut vm)
+    for line in vm.host.done {
+        println(line)
+    }
+}
+"#
+
+const WORK: str = #"
+5 made
+log INFO [Asks] BootAsks constructor of the bootstrapper => class bootasks.Boot
+log INFO [Asks] BootAsks bootstrap's context => class io.papermc.paper.plugin.bootstrap.PluginBootstrapContextImpl
+log INFO [Asks] BootAsks getConfiguration().getName() => BootAsks
+log INFO [Asks] BootAsks getDataDirectory() => plugins/BootAsks
+log INFO [Asks] BootAsks getDataDirectory() is there => false
+log INFO [Asks] BootAsks getPluginSource() => plugins/BootAsks.jar
+log INFO [Asks] BootAsks getLogger().getName() => BootAsks
+log INFO [BootAsks] said with the context's logger
+log INFO [Asks] BootAsks getLifecycleManager() => class io.papermc.paper.plugin.lifecycle.event.PaperLifecycleEventManager
+log INFO [Asks] BootAsks Bukkit.getServer() => null
+log INFO said with System.out in bootstrap
+log INFO [Asks] BootAsks getProvidingPlugin threw => java.lang.IllegalStateException: Cannot get plugin for class bootasks.Boot from a static initializer
+log INFO [Asks] BootMakes constructor of the bootstrapper => class bootmakes.Boot
+log INFO [Asks] BootMakes bootstrap => class bootmakes.Boot
+log INFO [Asks] BootOther constructor of the bootstrapper => class bootother.Boot
+log INFO [Asks] BootOther bootstrap => class bootother.Boot
+log INFO [Asks] BootSuper constructor of the bootstrapper => class bootsuper.Boot
+log INFO [Asks] BootSuper bootstrap => class bootsuper.Boot
+log INFO [Asks] BootAsks constructor => BootAsks v1.5
+log INFO [Asks] BootMakes createPlugin => class io.papermc.paper.plugin.bootstrap.PluginProviderContextImpl
+log INFO [Asks] BootMakes its context is bootstrap's => false
+log INFO [Asks] BootMakes constructor with => given by the bootstrapper
+log INFO [Asks] BootMakes getName() => BootMakes
+log INFO [Asks] BootMakes getLogger().getName() => BootMakes
+log INFO [Asks] BootMakes getDataFolder() => plugins/BootMakes
+log INFO [Asks] BootMakes getServer() => class org.bukkit.craftbukkit.CraftServer
+log INFO [Asks] BootMakes the context's getConfiguration() is getPluginMeta() => true
+log INFO [Asks] BootMakes createPlugin gives => BootMakes v1.5
+log INFO [Asks] BootOther createPlugin => class io.papermc.paper.plugin.bootstrap.PluginProviderContextImpl
+log INFO [Asks] BootOther its context is bootstrap's => false
+log INFO [Asks] BootOther constructor => BootOther v1.5
+log INFO [Asks] BootOther createPlugin gives => BootOther v1.5
+log INFO [BootOther] Bootstrap of plugin BootOther provided a plugin instance of class bootother.Second which does not match the plugin declared main class
+log INFO [Asks] BootPlain constructor => BootPlain v1.5
+log INFO [Asks] BootSuper createPlugin => class io.papermc.paper.plugin.bootstrap.PluginProviderContextImpl
+log INFO [Asks] BootSuper its context is bootstrap's => false
+log INFO [Asks] BootSuper constructor => BootSuper v1.5
+log INFO [Asks] BootSuper createPlugin gives => BootSuper v1.5
+LOADS
+log INFO [Asks] BootMakes getPlugins() => [BootAsks v1.5, BootMakes v1.5, BootOther v1.5, BootPlain v1.5, BootSuper v1.5]
+"#
+
+const FAIL: str = #"
+1 made
+log INFO [Asks] FailBoot constructor of the bootstrapper => class failboot.Boot
+log ERROR Failed to run bootstrapper for plugins/FailBoot.calcite. This plugin will not be loaded.
+java.lang.IllegalStateException: thrown in bootstrap
+log INFO [Asks] FailMake constructor of the bootstrapper => class failmake.Boot
+log INFO [Asks] FailMake bootstrap => class failmake.Boot
+log INFO [Asks] FailNull constructor of the bootstrapper => class failnull.Boot
+log INFO [Asks] FailNull bootstrap => class failnull.Boot
+log INFO [Asks] FailStart constructor of the bootstrapper => class failstart.Boot
+log INFO [Asks] FailStart bootstrap => class failstart.Boot
+log INFO [Asks] Fine constructor of the bootstrapper => class fine.Boot
+log INFO [Asks] Fine bootstrap => class fine.Boot
+log INFO [Asks] Needs constructor of the bootstrapper => class needs.Boot
+log INFO [Asks] Needs bootstrap => class needs.Boot
+log ERROR [ModernPluginLoadingStrategy] Could not load plugin 'FailMake.calcite' in folder 'plugins'
+java.lang.IllegalStateException: thrown in createPlugin
+log INFO [Asks] FailNull createPlugin => class io.papermc.paper.plugin.bootstrap.PluginProviderContextImpl
+log INFO [Asks] FailNull its context is bootstrap's => false
+log INFO [Asks] FailNull createPlugin gives => null
+log ERROR [ModernPluginLoadingStrategy] Could not load plugin 'FailNull.calcite' in folder 'plugins'
+java.lang.NullPointerException: Cannot invoke "Object.getClass()" because "plugin" is null
+log ERROR [ModernPluginLoadingStrategy] Could not load plugin 'FailStart.calcite' in folder 'plugins'
+java.lang.reflect.InvocationTargetException
+Caused by: java.lang.IllegalStateException: thrown in the constructor
+log INFO [Asks] Fine constructor => Fine v1.5
+log ERROR [ModernPluginLoadingStrategy] Could not load 'plugins/Needs.calcite' in 'plugins'
+org.bukkit.plugin.UnknownDependencyException: Unknown/missing dependency plugins: [FailBoot]. Please download and install these plugins to run 'Needs'.
+LOADS
+"#
+
+fn jar(w: World, name: str, more: str, classes: String) -> String {
+    let package = String(name).to_lower_root()
+    // One of a Java that has a `getProvidingPlugin` for a class that's no plugin's yet.
+    let text = "{yml(String(name), more)}{SHARED}\n{classes}\n".replace("version $V", if name == "BootAsks" { "version 49" } else { "version 65" })
+    let whole = text.replace("\nendmethod ", "\nend\nmethod ").replace("\nendclassclass ", "\nendclass\nclass ").replace("\nIT\n", "\n{IT}\n").replace("$P", package).replace("$N", String(name))
+    return w.jar(name, jar_of(whole))
+}
+
+/// What's logged as the plugins load, are enabled and are disabled.
+fn loads(names: List<str>) -> String {
+    var out: List<String> = []
+    for n in names {
+        out.push("log INFO [{n}] Loading server plugin {n} v1.5\nlog INFO [Asks] {n} onLoad => {n} v1.5")
+    }
+    for n in names {
+        out.push("log INFO [{n}] Enabling {n} v1.5\nlog INFO [Asks] {n} onEnable => {n} v1.5")
+    }
+    for n in names.rev() {
+        out.push("log INFO [{n}] Disabling {n} v1.5")
+    }
+    return out.join("\n")
+}
+
+/// Converts the jars into one bundle, and has it print what it logs.
+fn plays(w: World, calx: String, names: List<str>, jars: List<String>, wanted: String) {
+    let out = w.at("out-{names[0]}")
+    var how = ["--calx"].to_list().map(|a| String(a))
+    how.extend(jars)
+    how.push(out.copy())
+    let done = w.run(how).output()!
+    assert(done.status.success() and said(done).contains("0 missing calls"), "{said(done)}")
+    let driver = DRIVER.replace("NAMES", names.map(|n| "\"{n}\"").join(", "))
+    write_text(join(out.copy(), "drive.calx"), driver)!
+    let ran = Command.new(calx.copy()).arg("drive.calx").dir(out.copy()).output()!
+    assert(ran.status.success(), "it doesn't run: {said(ran)}")
+    let got = ran.text().split("\n").filter(|l| not l.starts_with("\tat ")).join("\n")
+    assert(got.trim() == wanted.trim(), "it printed\n{got}\nand should print\n{wanted}")
+    if has_wasm_ld() {
+        write_text(join(out.copy(), "drive_wasm.calx"), "{driver}{HOOKS}")!
+        let built = Command.new(calx.copy()).args(["build", "--target", "wasm32", "drive_wasm.calx", "-o", "drive.wasm"]).dir(out.copy()).output()!
+        assert(built.status.success(), "it doesn't build for wasm32: {said(built)}")
+        let runner = Runner.open()
+        let again = runner.run(read(join(out.copy(), "drive.wasm"))!, ["main"])
+        assert(again[0].ok and again[0].text.trim() == ran.text().trim(), "as WebAssembly it printed\n{again[0].text}")
+        runner.close()
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let w = World { dir: dir.copy(), converter: build_converter(calx, dir) }
+    write_text(w.at("libraries.txt"), "# none\n")!
+
+    let work: List<str> = ["BootAsks", "BootMakes", "BootOther", "BootPlain", "BootSuper"]
+    let made: List<String> = [
+        // Asks its context everything, and has the plugin made as Paper makes it.
+        jar(w, "BootAsks", BOOTED, "{boot(asking_boot())}{PLAIN_MAIN}"),
+        // Makes its main class with things of its own.
+        jar(w, "BootMakes", BOOTED, "{boot("{QUIET_BOOT}{creates(MAKE)}")}{ASKING_MAIN}"),
+        // Gives a plugin of another class than the main one it names.
+        jar(w, "BootOther", BOOTED, "{boot("{QUIET_BOOT}{creates("new $P/Second\ndup\ninvokespecial $P/Second.<init> ()V")}")}{PLAIN_MAIN}{PLAIN_MAIN.replace("$P/Main", "$P/Second")}"),
+        jar(w, "BootPlain", "", String(PLAIN_MAIN)),
+        // Calls what the interface has.
+        jar(w, "BootSuper", BOOTED, "{boot("{QUIET_BOOT}{creates(SUPER)}")}{PLAIN_MAIN}"),
+    ]
+    let shows = "log INFO [Asks] BootMakes getPlugins() => [BootAsks v1.5, BootMakes v1.5, BootOther v1.5, BootPlain v1.5, BootSuper v1.5]"
+    let onto = "log INFO [Asks] BootMakes onEnable => BootMakes v1.5"
+    plays(w, calx, work, made, WORK.replace("\n{shows}", "").replace("LOADS", loads(work).replace(onto, "{onto}\n{shows}")))
+
+    let failing: List<str> = ["FailBoot", "FailMake", "FailNull", "FailStart", "Fine", "Needs"]
+    let fine = String(QUIET_BOOT)
+    let broken: List<String> = [
+        jar(w, "FailBoot", BOOTED, "{boot("method bootstrap (Lio/papermc/paper/plugin/bootstrap/BootstrapContext;)V public\n{throws("thrown in bootstrap")}\nend")}{PLAIN_MAIN}"),
+        jar(w, "FailMake", BOOTED, "{boot("{fine}method createPlugin (Lio/papermc/paper/plugin/bootstrap/PluginProviderContext;)Lorg/bukkit/plugin/java/JavaPlugin; public\n{throws("thrown in createPlugin")}\nend")}{PLAIN_MAIN}"),
+        jar(w, "FailNull", BOOTED, "{boot("{fine}{creates("aconst_null")}")}{PLAIN_MAIN}"),
+        jar(w, "FailStart", BOOTED, "{boot(fine.copy())}class $P/Main extends org/bukkit/plugin/java/JavaPlugin\nversion 49\nmethod <init> ()V public\naload_0\ninvokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V\n{throws("thrown in the constructor")}\nend\nendclass"),
+        jar(w, "Fine", BOOTED, "{boot(fine.copy())}{PLAIN_MAIN}"),
+        jar(w, "Needs", "bootstrapper: $P.Boot\ndependencies:\n  server:\n    FailBoot:\n      load: BEFORE\n      required: true\n", "{boot(fine.copy())}{PLAIN_MAIN}"),
+    ]
+    plays(w, calx, failing, broken, FAIL.replace("LOADS", loads(["Fine"])))
+    remove_dir_all(dir)!
+    println("ok")
+}

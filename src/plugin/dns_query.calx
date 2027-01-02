@@ -1,0 +1,406 @@
+/// What DNS has of a name, for a plugin that asks with `async_socket` and the kind `dns` (CAL-2839), as Java's
+/// `javax.naming` does for one: the addresses of a name, where a service of a domain is (`SRV`), its texts and more.
+///
+/// The question is `KIND NAME`, or `KIND NAME SERVER` for a name server of the plugin's own choice, an IP address with
+/// a port or not. `HOST` asks the system, which looks in its hosts file first, and the others ask the system's name
+/// servers over UDP, and over TCP where the answer is too long for that (RFC 1035, 2782). It blocks, so it runs on a
+/// thread of its own. Each record is a line of text, as `dig +short` and Java have it.
+module plugin.dns_query
+
+import std.crypto.{random_bytes}
+import std.fs.{read_text}
+import std.net.{Address, Event, Ip, Net, resolve}
+import std.c.{CLibrary}
+import std.time.{Instant}
+
+const DNS_PORT: u16 = 53
+// How long each round waits for one name server, in milliseconds: a second, then two, then four.
+const FIRST_WAIT_MS: u64 = 1000
+const ROUNDS: usize = 3
+// How often it looks whether nobody waits for the answer any more, in milliseconds.
+const LOOK_MS: u64 = 100
+// The most name servers that are asked, as the system's own resolver has it.
+const MOST_SERVERS: usize = 3
+// The most a name may be, and how many times one may be led on to another place in an answer.
+const MOST_NAME: usize = 253
+const MOST_JUMPS: usize = 64
+
+/// What to ask.
+pub struct Question {
+    /// A type of record, or `HOST` for the addresses the system has.
+    pub kind: String
+    pub name: String
+    /// The name server to ask in place of the system's.
+    pub server: Address? = none
+}
+
+fn number_of(kind: String) -> u16? {
+    return match kind {
+        "A" => some(1u16),
+        "NS" => some(2u16),
+        "CNAME" => some(5u16),
+        "PTR" => some(12u16),
+        "MX" => some(15u16),
+        "TXT" => some(16u16),
+        "AAAA" => some(28u16),
+        "SRV" => some(33u16),
+        _ => none,
+    }
+}
+
+fn is_name(name: String) -> bool {
+    let bare = name.trim_suffix(".")
+    if bare.is_empty() or bare.len() > MOST_NAME { return false }
+    return bare.split(".").all(|l| not l.is_empty() and l.len() <= 63 and l.to_bytes().all(|b| b > 32 and b < 127))
+}
+
+/// The question in `text`, or none where it isn't one.
+pub fn read_question(text: String) -> Question? {
+    let words = text.split(" ")
+    if words.len() < 2 or words.len() > 3 { return none }
+    let kind = words[0].copy()
+    if (kind != "HOST" and number_of(kind) == none) or not is_name(words[1].copy()) { return none }
+    var server: Address? = none
+    if words.len() == 3 {
+        if kind == "HOST" { return none }
+        server = read_server(words[2].copy())
+        if server == none { return none }
+    }
+    return some(Question { kind: kind, name: words[1].copy(), server: server })
+}
+
+// An IP address with a port after it or not, `[::1]:53` for IPv6.
+fn read_server(text: String) -> Address? {
+    if let ip = Ip.parse(text) { return some(Address { ip: ip, port: DNS_PORT }) }
+    let at = text.find_last(":") else return none
+    let port = u16.parse(text[at + 1..]) else return none
+    let ip = Ip.parse(text[..at].trim_prefix("[").trim_suffix("]")) else return none
+    return some(Address { ip: ip, port: port })
+}
+
+/// The records there are, or why there's no answer: `NXDOMAIN` where there's no such name. It gives up once something
+/// comes of `stops`, but for a question to the system, which can't be taken back.
+pub fn ask_dns(q: Question, stops: mut Receiver<bool>) -> List<String> ! String {
+    if q.kind == "HOST" {
+        match resolve(q.name) {
+            ok(all) => {
+                if all.is_empty() { fail String("NXDOMAIN") }
+                return all.map(|ip| ip.to_string())
+            },
+            err(_) => fail String("NXDOMAIN"),
+        }
+    }
+    let number = number_of(q.kind) else fail "no such type of record as {q.kind}"
+    var servers = List<Address>()
+    if let own_one = q.server { servers.push(own_one) } else { servers = system_servers() }
+    if servers.is_empty() { fail String("the system has no name server") }
+    let ok(net) = Net.new() else fail String("no socket could be opened")
+    match ask_all(net, q.name, number, servers, mut stops) {
+        ok(records) => {
+            net.free()
+            return records
+        },
+        err(why) => {
+            net.free()
+            fail why
+        },
+    }
+}
+
+fn ask_all(net: Net, name: String, number: u16, servers: List<Address>, stops: mut Receiver<bool>) -> List<String> ! String {
+    var why = String("no name server answered")
+    for round in 0..ROUNDS {
+        for server in servers {
+            let id = new_id()
+            let question = asking(id, name, number)
+            match exchange(net, server, id, question, FIRST_WAIT_MS << u64(round), mut stops) {
+                ok(bytes) => match read_answer(bytes, id, number) {
+                    ok(records) => return records,
+                    // Another server may do better where this one can't, but no name is no name.
+                    err(e) => {
+                        if e == "NXDOMAIN" { fail e }
+                        why = e
+                    },
+                },
+                err(e) => {
+                    if e == STOPPED { fail e }
+                    why = e
+                },
+            }
+        }
+    }
+    fail why
+}
+
+const STOPPED: str = "nobody waits for the answer"
+
+// Waits for the net a little, till `wait_ms` after `began`. False once that's over, and an error where nobody waits.
+fn turn(net: Net, began: Instant, wait_ms: u64, stops: mut Receiver<bool>, events: mut List<Event>) -> bool ! String {
+    if stops.next() != none { fail String(STOPPED) }
+    let gone = unsafe { Instant.now() }.nanos_since(began) / 1000000
+    if gone >= wait_ms { return false }
+    net.poll(i64.wrap((wait_ms - gone).min(LOOK_MS)), mut events)
+    return true
+}
+
+fn new_id() -> u16 {
+    return sixteen(random_bytes(2), 0)
+}
+
+fn sixteen(b: List<u8>, at: usize) -> u16 {
+    return u16.wrap(u32(b[at]) << 8 | u32(b[at + 1]))
+}
+
+fn put16(out: mut List<u8>, n: u16) {
+    out.push(u8.wrap(u32(n) >> 8))
+    out.push(u8.wrap(n))
+}
+
+/// The question as it's sent.
+pub fn asking(id: u16, name: String, number: u16) -> List<u8> {
+    var out = List<u8>()
+    put16(mut out, id)
+    // It may ask others for the answer.
+    put16(mut out, 0x0100)
+    for n in [1u16, 0, 0, 0] { put16(mut out, n) }
+    for label in name.trim_suffix(".").split(".") {
+        out.push(u8.wrap(label.len()))
+        out.extend(label.to_bytes())
+    }
+    out.push(0)
+    put16(mut out, number)
+    put16(mut out, 1)
+    return out
+}
+
+// What `server` answers, over UDP or, where that's cut short, over TCP.
+fn exchange(net: Net, server: Address, id: u16, question: List<u8>, wait_ms: u64, stops: mut Receiver<bool>) -> List<u8> ! String {
+    let ok(socket) = net.bind_udp(if server.ip.is_v4() { "0.0.0.0" } else { "::" }, 0) else fail String("no socket could be opened")
+    if let err(e) = socket.send_to(question, server) {
+        socket.close()
+        fail "{server.ip.to_string()} can't be asked: {e}"
+    }
+    let began = unsafe { Instant.now() }
+    var events = List<Event>()
+    var got: List<u8>? = none
+    var is_left = false
+    while got == none {
+        match turn(net, began, wait_ms, mut stops, mut events) {
+            ok(goes_on) => if not goes_on { break },
+            err(_) => {
+                is_left = true
+                break
+            },
+        }
+        while let d = socket.receive_from() {
+            // Somebody else could send one too.
+            if got == none and d.from.port == server.port and d.from.ip == server.ip and d.bytes.len() >= 12 and sixteen(d.bytes, 0) == id {
+                got = some(d.bytes.copy())
+            }
+        }
+    }
+    socket.close()
+    if is_left { fail String(STOPPED) }
+    let bytes = got else fail String("no name server answered")
+    if bytes[2] & 0x02 == 0 { return bytes }
+    return try over_tcp(net, server, question, wait_ms, mut stops)
+}
+
+fn over_tcp(net: Net, server: Address, question: List<u8>, wait_ms: u64, stops: mut Receiver<bool>) -> List<u8> ! String {
+    let ok(conn) = net.connect(server.ip.to_string(), server.port) else fail String("the name server can't be reached over TCP")
+    let began = unsafe { Instant.now() }
+    var events = List<Event>()
+    var got = List<u8>()
+    var is_over = false
+    while not is_over {
+        match turn(net, began, wait_ms, mut stops, mut events) {
+            ok(goes_on) => if not goes_on { break },
+            err(why) => {
+                net.abort(conn)
+                fail why
+            },
+        }
+        for e in events {
+            match e {
+                Event.Connected(c) => if c == conn {
+                    var framed = List<u8>()
+                    put16(mut framed, u16.wrap(question.len()))
+                    framed.extend(question)
+                    net.write(conn, framed)
+                    net.flush()
+                },
+                Event.Received(c) => if c == conn { _ = net.read(conn, mut got) },
+                Event.Closed(c) => if c == conn { is_over = true },
+                _ => {},
+            }
+        }
+        if got.len() >= 2 {
+            let size = usize(got[0]) << 8 | usize(got[1])
+            if got.len() >= size + 2 {
+                net.abort(conn)
+                return got[2..size + 2]
+            }
+        }
+    }
+    net.abort(conn)
+    fail String("the name server's long answer didn't come")
+}
+
+fn at16(b: List<u8>, at: usize) -> u16 ! String {
+    if at + 2 > b.len() { fail String("the answer is cut short") }
+    return sixteen(b, at)
+}
+
+// The name at `at`, with its dots, and where what follows it begins.
+fn name_at(b: List<u8>, from: usize) -> (String, usize) ! String {
+    var out = String()
+    var at = from
+    var after: usize? = none
+    var jumps = 0usize
+    loop {
+        if at >= b.len() { fail String("the answer is cut short") }
+        let size = usize(b[at])
+        if size == 0 {
+            if out.is_empty() { out.push_str(".") }
+            return (out, after ?? (at + 1))
+        }
+        if size & 0xc0 == 0xc0 {
+            // The rest of it is somewhere before.
+            let to = usize(try at16(b, at)) & 0x3fff
+            if after == none { after = some(at + 2) }
+            jumps += 1
+            if jumps > MOST_JUMPS or to >= b.len() { fail String("a name in the answer leads nowhere") }
+            at = to
+            continue
+        }
+        if size & 0xc0 != 0 or at + 1 + size > b.len() { fail String("a name in the answer can't be read") }
+        for i in at + 1..at + 1 + size {
+            let c = b[i]
+            if c == b'.' or c == b'\\' {
+                out.push_str("\\{char(c)}")
+            } else if c > 32 and c < 127 {
+                out.push_str("{char(c)}")
+            } else {
+                out.push_str("\\{c:03}")
+            }
+        }
+        out.push_str(".")
+        if out.len() > MOST_NAME * 4 { fail String("a name in the answer is too long") }
+        at += 1 + size
+    }
+}
+
+/// The records of the type `number` in an answer to the question `id`, each as a line of text.
+pub fn read_answer(b: List<u8>, id: u16, number: u16) -> List<String> ! String {
+    if b.len() < 12 or (try at16(b, 0)) != id or b[2] & 0x80 == 0 { fail String("that's no answer to the question") }
+    match b[3] & 0x0f {
+        0 => {},
+        3 => fail String("NXDOMAIN"),
+        2 => fail String("SERVFAIL"),
+        5 => fail String("REFUSED"),
+        code => fail "the name server answered with error {code}",
+    }
+    var at = 12usize
+    for _ in 0..try at16(b, 4) {
+        let (_, after) = try name_at(b, at)
+        at = after + 4
+    }
+    var out = List<String>()
+    for _ in 0..try at16(b, 6) {
+        let (_, after) = try name_at(b, at)
+        let kind = try at16(b, after)
+        let size = usize(try at16(b, after + 8))
+        let data = after + 10
+        if data + size > b.len() { fail String("the answer is cut short") }
+        // A name that's only another one's comes first, and what that one has after it.
+        if kind == number { out.push(try record(b, data, size, number)) }
+        at = data + size
+    }
+    return out
+}
+
+fn record(b: List<u8>, at: usize, size: usize, number: u16) -> String ! String {
+    match number {
+        1 | 28 => {
+            if size != (if number == 1 { 4usize } else { 16usize }) { fail String("an address in the answer has another size") }
+            let bytes = b[at..at + size]
+            return if number == 1 { Ip.V4([bytes[0], bytes[1], bytes[2], bytes[3]]).to_string() } else { six(bytes).to_string() }
+        },
+        15 => return "{try at16(b, at)} {(try name_at(b, at + 2)).0}",
+        33 => return "{try at16(b, at)} {try at16(b, at + 2)} {try at16(b, at + 4)} {(try name_at(b, at + 6)).0}",
+        16 => {
+            // Texts of at most 255 bytes, with a space between them, as Java has them.
+            var parts = List<String>()
+            var i = at
+            while i < at + size {
+                let n = usize(b[i])
+                if i + 1 + n > at + size { fail String("a text in the answer is cut short") }
+                let bytes = b[i + 1..i + 1 + n]
+                // Java has a byte that's no UTF-8 as a character by itself.
+                parts.push(String.from_utf8(bytes.copy()) ?? bytes.map(|c| "{char(c)}").join(""))
+                i += 1 + n
+            }
+            return parts.map(|p| if p.is_empty() or p.contains(" ") or p.contains("\"") { "\"{p.replace("\\", "\\\\").replace("\"", "\\\"")}\"" } else { p.copy() }).join(" ").replace("\n", " ")
+        },
+        _ => return (try name_at(b, at)).0,
+    }
+}
+
+fn six(bytes: List<u8>) -> Ip {
+    var b: [u8; 16] = [0; 16]
+    for i in 0usize..16 { b[i] = bytes[i] }
+    return Ip.V6(b, 0)
+}
+
+/// The system's name servers: those of `/etc/resolv.conf`, or on Windows of the network's settings.
+fn system_servers() -> List<Address> {
+    var found = List<Address>()
+    if let ok(some(text)) = read_text("/etc/resolv.conf") { found = servers_in(text) } else { found = windows_servers() }
+    return found[..found.len().min(MOST_SERVERS)]
+}
+
+/// The name servers a `resolv.conf` has.
+pub fn servers_in(text: String) -> List<Address> {
+    var out = List<Address>()
+    for line in text.split("\n") {
+        let words = line.replace("\t", " ").split(" ").filter(|w| not w.is_empty())
+        if words.len() < 2 or words[0] != "nameserver" { continue }
+        if let ip = Ip.parse(words[1].copy()) { out.push(Address { ip: ip, port: DNS_PORT }) }
+    }
+    return out
+}
+
+// `GetNetworkParams` fills in a `FIXED_INFO`: two names of 132 bytes, a pointer and then the first of a chain of
+// `IP_ADDR_STRING`, each the next one's address, its own in text of 16 bytes, and more.
+const FIXED_INFO_LIST: usize = 272
+const INFO_BYTES: usize = 16384
+
+fn windows_servers() -> List<Address> {
+    var out = List<Address>()
+    let ok(library) = unsafe { CLibrary.open(String("iphlpapi.dll")) } else return out
+    var info: List<u8> = [0; INFO_BYTES]
+    var size: List<u32> = [u32.wrap(INFO_BYTES)]
+    var status = 1u32
+    if library.has(String("GetNetworkParams")) {
+        let params = unsafe { library.symbol(String("GetNetworkParams")).to_fn<extern "C" fn(*u8, *u32) -> u32>() }
+        status = unsafe { params(info.as_mut_ptr(), size.as_mut_ptr()) }
+    }
+    unsafe { library.close() }
+    if status != 0 { return out }
+    // The chain goes on in the same block, so each is found by how far from its start it is.
+    let start = unsafe { u64(info.as_ptr().addr()) }
+    var at = FIXED_INFO_LIST
+    while out.len() < MOST_SERVERS and at + 24 <= info.len() {
+        var text = String()
+        for c in info[at + 8..at + 24] {
+            if c == 0 { break }
+            text.push_str("{char(c)}")
+        }
+        if let ip = Ip.parse(text) { out.push(Address { ip: ip, port: DNS_PORT }) }
+        var next = 0u64
+        for i in 0usize..8 { next = next | u64(info[at + i]) << u64(i * 8) }
+        if next <= start { break }
+        at = usize.wrap(next - start)
+    }
+    return out
+}

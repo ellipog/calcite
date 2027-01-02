@@ -16,6 +16,8 @@ Calcites konsol fungerar som vanillas, så hostingpaneler och wrappers som läse
 
 `logs/latest.log` har alltid vanillas rader.
 
+`Done (...)! For help` kommer när spelare kan ansluta. Med plugins är det efter att de har gjort sig klara. Tiden på raden räknas från `Preparing level`, så den tar med pluginerna.
+
 Calcites utseende börjar med kortet när servern är redo, i stället för vanillas rader från `Starting minecraft server version` till `Done`. Efter det är varje rad tiden, ett tecken för vad som hände och orden: `→` för en spelare som kommer in, `←` för en som går eller avvisas, `▲` för en varning och `×` för ett fel. Rader som inte säger den som kör servern något nytt, som `Loading properties`, visas inte. `NO_COLOR` stänger av färgerna och behåller layouten.
 
 ## Panelen {#the-dashboard}
@@ -71,6 +73,8 @@ Calcites egna kommandon kommer efter vanillas. `gmc` och liknande, `flyspeed`, `
 | `flyspeed [<speed>]` | En spelares flyghastighet som en multipel av vanillas, upp till 1 000, för tester. Medan spelaren flyger växer hur långt en förflyttning får gå innan den är för snabb, så att en snabb flygtur inte skickas tillbaka |
 | `dimension <dimension> [<player>]` | Tar en spelare till en annan dimension, för tester |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Visar eller byter språk för Calcites kommandon, meddelanden i spelet och (från konsolen) Calcites konsolgränssnitt och serverloggar |
+
+En plugin gjord för Paper kan ta namnet på en av dem, som `/health`, precis som där. Loggen säger till en gång när den startar. Calcites egen heter då `/calcite:health`. Det namnet fungerar alltid, så använd det i skript.
 
 ## I chatten {#in-chat}
 

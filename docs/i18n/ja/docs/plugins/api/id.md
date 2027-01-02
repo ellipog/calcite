@@ -193,3 +193,106 @@ int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out
 | `entry` | [`handle:registry_entry`](README.md#handles) | ブロック、アイテム、またはエンティティタイプ。 |
 
 結果: `str`. 翻訳キー。
+
+## registry_names
+
+レジストリにあるID。データパックやプラグインのものも含みます。または、データパックが今定義しているタグのID。サーバーにそのレジストリがなければ`not_found`。レシピには`recipe_names`があります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 666 | 1.193 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_registry_names(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, uint32_t tags, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `registry` | `str` | `minecraft:enchantment`や`minecraft:worldgen/biome`のようなレジストリ。 |
+| `tags` | `bool` | 代わりにタグを返すかどうか。`#`は付きません。 |
+
+結果: `bytes`. レジストリの順に並んだ文字列のNBTリスト。
+
+## tag_entries
+
+タグの項目。データパックが今定義しているとおりです。そのレジストリやタグがなければ`not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 681 | 1.193 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_tag_entries(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `registry` | `str` | `minecraft:item`のような、そのタグのレジストリ。 |
+| `tag` | `str` | `minecraft:logs`のようなタグ。`#`は付けません。 |
+
+結果: `bytes`. タグの順に並んだ、それぞれのIDのNBTリスト。
+
+## registry_read
+
+エンチャント、曲、絵画など、データパックが定義するレジストリの項目。サーバーを再起動するまで変わりません。そのレジストリや項目がなければ`not_found`。アイテムのようにゲームがコードで定義するものや、数値だけの密度関数のようにファイルがオブジェクトでないわずかなもののように、サーバーがIDしか持たないものは`unsupported`。ステータス効果は読めます。`category`、`color`、`instant`と、最初のレベルでの`attribute_modifiers`（アイテムと同じ形）です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 691 | 1.193 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_registry_read(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `registry` | `str` | `minecraft:enchantment`のようなレジストリ。 |
+| `name` | `str` | `minecraft:sharpness`のような項目のID。 |
+
+結果: `bytes`. データパックのファイルと同じフィールドを持つNBT複合タグ。
+
+## block_table
+
+すべてのブロックとその状態とプロパティ。一度だけ読めば、プラグインは状態の番号を自分で扱えます。状態の番号は、ブロックの最初の番号に、プロパティごとに、値の位置とその後のプロパティが作る状態の数の積を足したものです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 697 | 1.193 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_table(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. NBTコンパウンド。ブロックごとにID順で、`blocks`は名前、整数配列`first`と`default`は最初の状態とデフォルトの状態、`class`はバニラでのJavaクラスの`classes`内の位置、1つ多い`starts`は整数配列`of`の中でプロパティが始まる位置です。`of`には`properties`内の位置が入り、`properties`は`name`と`values`を持つコンパウンドのリストです。`states`は状態の総数です。
+
+## block_facts
+
+置かれた場所に関係なく、それぞれのブロック状態がどのようなものか。一度だけ読みます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 698 | 1.193 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_facts(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. NBTコンパウンド。状態ごとに、バイト配列`light`、`map_color`、`sound`(`sounds`内の位置)、整数配列`shape`(`shapes`内の位置)、整数配列`flags`。ブロックごとに、`hardness`、`resistance`、`push_reaction`(0 通常、1 壊れる、2 動かない、3 無視、4 押すだけ)、`redstone`(1 信号を出す、2 コンパレーターが読む、3 両方)、`reacts`(1 隣のブロックが変わると何かをする、2 置かれたときに何かをする、3 両方)、`item`。形は箱ごとの最小と最大の角のリストで、箱1つにつき数字6つです。フラグは、1 固体、2 置き換え可能、4 当たり判定なし、8 立方体全体の当たり判定、16 液体、32 溶岩で燃える、64 レッドストーンを伝える、128 ランダムティック、256 隣の面を隠せる、512 液体を含む、1024 ブロックエンティティを持つ、2048 正しい道具でないと何も落とさない、4096 窒息させるかを自分で決める、8192 窒息させる。ビット14からは6ビットずつ、下、上、北、南、西、東の面が、全体を支えるもの、中央を支えるもの、硬いものを支えるものの順です。
+
+## entity_type_flags
+
+ある種類のエンティティすべてに当てはまる性質。バニラの種類でもプラグインの種類でも調べられます。その種類がなければ `not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 761 | 1.193 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_type_flags(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `kind` | `str` | 種類の ID（`minecraft:pig` など）。 |
+
+結果: `u32`. `EntityTypeFlag` のビット。今後増えることがあるので、知らないビットは無視してください。

@@ -35,8 +35,9 @@ module plugin.isolation
 
 import plugin.abi_v1.{FRAME_DIRECTION_ACCEPTED, FRAME_DIRECTION_CLIENTBOUND, FRAME_DIRECTION_CLOSED, STATUS_BUDGET_EXCEEDED, status_name}
 import plugin.data_folder.{TICK_WAIT_NS}
-import plugin.capabilities.{Budgets}
-import plugin.host.{Effects, LogLine, NativeDeadline, arm_native_deadline, disarm_native_deadline, frame_now, reserved_only, take_effects}
+import plugin.capabilities.{Budgets, HOLD_LOAD_MS, LOAD_BUDGET_MS}
+import plugin.host.{Effects, LogLine, NativeDeadline, Parts, arm_native_deadline, disarm_native_deadline, reserved_only, take_effects, take_parts}
+import plugin.host.{frame_now}
 import plugin.thread_clock.{call_begins_ns, call_clock_ns, call_time_since, leave_out_waits, leave_out_waits_at, thread_can_run, thread_waited_ns}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.state.{Bound, State}
@@ -74,8 +75,7 @@ pub const CUT_WINDOW: u64 = 1200
 /// How many ticks of fuel a millisecond of budget is: about what `--plugin` code counts in a
 /// millisecond of loop turns and calls. Clock checks also account for time spent in the host.
 pub const FUEL_PER_MS: i64 = 1000000
-/// A load's or an unload's budget, in milliseconds.
-pub const LOAD_BUDGET_MS: i32 = 5000
+
 /// The `FrameCall.connection` of a plugin's live instance, no connection's handle.
 pub const LIVE_ROOT: u64 = u64.MAX
 /// `plugin-fault-limit`'s default: faults within the window that disable a plugin.
@@ -103,6 +103,10 @@ pub const REPORTS_DIR: str = "crash-reports"
 /// most about once a millisecond: a call takes a reading as it ends only when its time can be over
 /// or this long has passed since the last (CAL-1967).
 pub const CPU_READ_NS: u64 = 1000000
+
+/// How many cells a service clock has, each read by a function below: `clock_ns` and those from `routed_clock` to
+/// `real_wait_clock`. Whoever makes one makes all of them, as they're written by address, past the end of fewer.
+pub const CLOCK_CELLS: usize = 6
 /// The least wall time a call may take before it's over whatever its CPU time: one tick, longer
 /// than three of the 15.6 ms steps Windows's scheduler takes, so a thread that waits a few of them
 /// to run again isn't at fault (CAL-1967).
@@ -158,17 +162,25 @@ pub const FRAME_BACKSTOP_NS: u64 = CALL_WAIT_NS
 /// How long a plugin with `hold_tick` may take over a tick, in milliseconds, where the hang restart
 /// leaves room for it: as long as a load (CAL-2839).
 pub const HOLD_TICK_MS: i32 = LOAD_BUDGET_MS
-/// How long such plugins may have held a tick up, all together, before none of them starts another
-/// call in it. A call that has started isn't cut short for what others took.
+/// How long the loading calls of such plugins may take in a tick, all together, where the server runs with players on
+/// and the hang restart leaves room for it: a reload's `on_unload`, `on_load` and `on_reload` are all in one (D2993).
+pub const HOLD_RELOAD_MS: i32 = 15000
+/// How long such plugins may have held a tick up, all together, before what comes again by itself waits for the
+/// next one: `loader.comes_again`. A call that has started isn't cut short for what others took.
 pub const HOLD_START_NS: u64 = 1000000000
+/// How long plugins may have held a tick up, all together and on the real clock, before none of those with
+/// `hold_tick` starts another call in it (D3013).
+pub const HOLD_ALL_NS: u64 = 15000000000
+/// How long a call of a plugin made for Paper goes on before the log says that the server waits for it, as a load does.
+pub const SLOW_CALL_NS: u64 = 5000000000
 /// How long one has to hold a tick up for the log to say so: a whole tick.
 pub const HELD_UP_NS: u64 = 50000000
 
 /// The seconds without a tick from which the limits above fit under the hang restart as they are. Of
 /// fewer, each gets its share: a fifth for a plugin that may hold the tick up, half as long again on a
-/// busy machine; a twenty-fifth for others like it to have started before; and three fifths for
-/// waiting. That's under the whole. A live instance's `start` has two fifths, as it comes once: a
-/// tick is over the whole only if that runs out and plugins wait as long as they may in it too.
+/// busy machine; and three fifths for what all of them did before it and what any of them waits for, with
+/// a twenty-fifth more for what they did first (D3013). That's under the whole. A live instance's `start` has
+/// two fifths, as it comes once: a tick is over the whole only if that runs out after the rest of that time.
 const HANG_ROOM: i32 = 25
 
 /// How many seconds without a tick end the server, 0 for never: `crash-hang-seconds`, or
@@ -185,19 +197,42 @@ pub fn hold_tick_ms(hang_seconds: i32) -> i32 {
     return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { HOLD_TICK_MS } else { hang_seconds * (HOLD_TICK_MS / HANG_ROOM) }
 }
 
+/// What `paper_call_ms` and `paper_end_ns` come to with the usual `crash-hang-seconds`.
+pub const PAPER_CALL_MS: i32 = 12500
+pub const PAPER_END_NS: u64 = 23500000000
+
+/// How long a call of a plugin made for Paper may work with `hold_tick`, in milliseconds: half of `hang_seconds`, as on Paper nothing
+/// but the server's watchdog ends one. As long as a load where no hang restart comes.
+pub fn paper_call_ms(hang_seconds: i32) -> i32 { return if hang_seconds <= 0 { HOLD_LOAD_MS } else { hang_seconds * 500 } }
+
+/// How long plugins may hold a tick up on the real clock, all together, before the call of such a plugin that goes on then is ended,
+/// whatever it has left: shortly before the hang restart comes, with as much between them as the limits above leave. 0 for never.
+pub fn paper_end_ns(hang_seconds: i32) -> u64 { return if hang_seconds <= 0 { 0 } else { u64.wrap(hang_seconds) * 940000000 } }
+
+/// `HOLD_RELOAD_MS` on such a server: three fifths of `hang_seconds`.
+pub fn hold_reload_ms(hang_seconds: i32) -> i32 {
+    return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { HOLD_RELOAD_MS } else { hang_seconds * (HOLD_RELOAD_MS / HANG_ROOM) }
+}
+
+/// The same with nobody on, whom the hang restart doesn't watch: a minute, as at a start, or three fifths of
+/// `max-tick-time`, whose watchdog does.
+pub fn quiet_reload_ms(max_tick_ms: i64) -> i32 {
+    return if max_tick_ms <= 0 { HOLD_LOAD_MS } else { i32.wrap((max_tick_ms.min(1000000) * 3 / 5).max(1).min(i64(HOLD_LOAD_MS))) }
+}
+
 /// `HOLD_START_NS` on such a server.
 pub fn hold_start_ns(hang_seconds: i32) -> u64 {
     return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { HOLD_START_NS } else { u64.wrap(hang_seconds) * (HOLD_START_NS / u64.wrap(HANG_ROOM)) }
 }
 
+/// `HOLD_ALL_NS` on such a server: three fifths of `hang_seconds`.
+pub fn hold_all_ns(hang_seconds: i32) -> u64 {
+    return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { HOLD_ALL_NS } else { u64.wrap(hang_seconds) * (HOLD_ALL_NS / u64.wrap(HANG_ROOM)) }
+}
+
 /// `TICK_WAIT_NS` on such a server.
 pub fn tick_wait_ns(hang_seconds: i32) -> u64 {
     return if hang_seconds <= 0 or hang_seconds >= HANG_ROOM { TICK_WAIT_NS } else { u64.wrap(hang_seconds) * (TICK_WAIT_NS / u64.wrap(HANG_ROOM)) }
-}
-
-/// What `on_load` may take with `budgets`, in milliseconds.
-pub fn load_budget_ms(budgets: Budgets) -> i32 {
-    return if budgets.load_ms > 0 { budgets.load_ms.min(LOAD_BUDGET_MS) } else { LOAD_BUDGET_MS }
 }
 
 /// Which budget a call runs on.
@@ -918,6 +953,8 @@ pub struct Guard {
     pub query: bool = false
     pub id: String
     pub budgets: Budgets
+    /// How many milliseconds its next loading call may take, which the host says before each.
+    pub load_ms: i32 = LOAD_BUDGET_MS
     /// Whether too many faults disabled it.
     pub disabled: bool = false
     /// Whether time or fuel, instead of a panic or failed status, tripped the window.
@@ -991,9 +1028,21 @@ pub struct Guard {
     input_ns: u64? = none
     // What its calls on the tick budget were charged in this tick.
     tick: SharedCalls = SharedCalls()
-    /// Whether it starts no more calls in this tick, as plugins that may hold it up have held it for
-    /// long enough (CAL-2839).
+    /// Whether what comes again by itself waits for the next tick, as plugins that may hold this one up
+    /// have held it for a while (CAL-2839), and whether its next call is such a one.
     pub waits: bool = false
+    pub again: bool = false
+    /// Whether it starts no more calls in this tick: plugins have held it for as long as they may (D3013),
+    /// or the host puts this one off.
+    pub over: bool = false
+    pub put_off: bool = false
+    /// How long its next call may hold the tick up on the real clock, what it waits for included, 0 for as long as its budget lets it:
+    /// what's left before the hang restart comes, for a plugin made for Paper.
+    pub tick_left_ns: u64 = 0
+    /// Whether what such a call waits for is left out of that, as before the first tick, when nobody plays yet.
+    pub waits_apart: bool = false
+    /// After how long the log says that the server waits for it, where that's there.
+    pub slow_call_ns: u64 = SLOW_CALL_NS
     /// Whether the plugin has been handed a message this tick.
     pub mailed: bool = false
     /// Whether messages of it waited for this tick, as it had no time left for them in the last one.
@@ -1046,6 +1095,8 @@ pub struct Guard {
     call_clock: CallClock = CallClock()
     /// What the call under way is for, where it's a translator's.
     pub about: FrameAbout? = none
+    /// The parts of the plugin the last call named, for what's said if that fails (D2991).
+    pub parts: Parts? = none
 }
 
 /// The clock decided nothing of a call: it ran within its budget, or wasn't run.
@@ -1498,7 +1549,7 @@ impl CallClock {
 /// The nanoseconds the service clock at `at` holds, 0 without one. A routed service call that
 /// faults adds its whole time, the fault's capture and report included, so its callers' own time
 /// leaves that out: the fault is the service's (CAL-1760). Every other call's time is its caller's
-/// too. `data_folder.HostWork.off_budget` adds the time of data folder calls and other work of the
+/// too. `data_folder.off_budget` adds the time of data folder calls and other work of the
 /// server's here, to `routed_clock`'s cell, to `fault_cpu_clock`'s and to `real_wait_clock`'s, as that's
 /// no plugin's own (CAL-2839).
 pub fn clock_ns(at: u64) -> u64 {
@@ -1540,9 +1591,8 @@ pub fn fault_cpu_clock(at: u64) -> u64 {
     return if at == 0 { 0 } else { at + 32 }
 }
 
-/// The sixth cell of the service clock at `at`, 0 without one: the time on the real clock of
-/// what the server did for the calls, as reading a data folder or a chunk. It moves on what ends by that
-/// clock, `Guard.real_end_ns` (CAL-4046).
+/// The sixth cell of the service clock at `at`, 0 without one: what `data_folder.off_budget` kept off, on the
+/// real clock, where what the machine held the thread back for meanwhile counts too.
 pub fn real_wait_clock(at: u64) -> u64 {
     return if at == 0 { 0 } else { at + 40 }
 }
@@ -1836,6 +1886,7 @@ impl Guard {
     pub fn new_tick(mut self, cutoff_ns: u64 = 0, reserves: bool = false) {
         self.wasm_timing = none
         self.waits = false
+        self.over = false
         self.mailed = false
         self.behind = false
         self.live_spent = false
@@ -1916,6 +1967,10 @@ impl Guard {
                 self.client_open_excluded_cpu = 0
             }
             return start
+        }
+        if self.has_each() {
+            if budget == Budget.Tick { self.tick = SharedCalls() }
+            if budget == Budget.Outbound { self.outbound = SharedCalls() }
         }
         if budget == Budget.Tick { self.tick.begin(self.call_clock, start) }
         if budget == Budget.Outbound { self.outbound.begin(self.call_clock, start) }
@@ -2047,16 +2102,19 @@ impl Guard {
         return cutoff == 0 or not clock_past(cutoff.saturating_sub(margin))
     }
 
+    /// Whether its calls have spent less than `percent` of a tick's time. One whose calls each have all of
+    /// that has some left for as long as it starts any.
     pub fn tick_below_percent(self, percent: u64) -> bool {
+        if self.has_each() { return not self.over }
         return self.tick.spent_ns < u64.wrap(self.budgets.tick_ms) * 10000 * percent
     }
 
     // The wall time a call given `limit_ns` on `budget` may take: `backstop_for` with the owner's
     // wait allowance, or for the calls of a plugin that may hold the tick up, half as long again,
     // as the hang restart comes on the same clock where the machine holds nothing back (CAL-2839).
-    // It's never less than `least_wall_ns`.
+    // Its loads have a minute or more, so they do too. It's never less than `least_wall_ns`.
     fn wall_ns(self, budget: Budget, limit_ns: u64) -> u64 {
-        if self.may_hold(budget) { return (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS).max(self.least_wall_ns) }
+        if self.may_hold(budget) or (budget == Budget.Load and self.budgets.holds) { return (limit_ns / 2 * 3).max(BACKSTOP_MIN_NS).max(self.least_wall_ns) }
         let floor = if budget == Budget.Frame or budget == Budget.InboundFrame { FRAME_BACKSTOP_NS } else { 0 }
         let wait = (u64.wrap(self.budgets.wait_ms.max(0)) * 1000000).max(floor)
         return backstop_for(limit_ns, wait).max(self.least_wall_ns)
@@ -2084,9 +2142,15 @@ impl Guard {
     /// hang restart comes (CAL-3082).
     pub fn real_end_ns(self, budget: Budget) -> u64 {
         if not self.may_hold(budget) or self.forced != none or self.call_clock.is_set() { return 0 }
-        let ms = if budget == Budget.Live { self.live_ms() } else { self.budgets.tick_ms.max(self.budgets.hold_ms) }
-        return unsafe { cx_clock_ns() } + u64.wrap(ms) * 1500000
+        let most = if budget == Budget.Live { u64.wrap(self.live_ms()) * 1500000 } else { self.held_most_ns() }
+        return unsafe { cx_clock_ns() } + (if self.ends_with_tick(budget) { most.min(self.tick_left_ns) } else { most })
     }
+
+    /// How long one call of a plugin that may hold the tick up has on the real clock, whatever is left of the tick.
+    pub fn held_most_ns(self) -> u64 { return u64.wrap(self.budgets.tick_ms.max(self.budgets.hold_ms)) * 1500000 }
+
+    /// Whether a call on `budget` ends once the tick has been held up for as long as it may, however much of that it waited.
+    pub fn ends_with_tick(self, budget: Budget) -> bool { return self.tick_left_ns != 0 and budget != Budget.Live and self.may_hold(budget) }
 
     // The milliseconds the next call on `Budget.Live` may take.
     fn live_ms(self) -> i32 {
@@ -2099,13 +2163,20 @@ impl Guard {
         return self.wall_ns(Budget.Live, u64.wrap(ms) * 1000000)
     }
 
+    // Whether each of its calls has a tick's whole time, whatever it did before in the tick, as on Paper: it may
+    // hold the tick up, and its operator gave it no less by name (D3013).
+    fn has_each(self) -> bool {
+        return self.budgets.holds and self.budgets.tick_ms >= self.budgets.hold_ms
+    }
+
     /// The milliseconds a call on `budget` may take now.
     pub fn budget_ms(self, budget: Budget) -> i64 {
-        if self.waits {
-            match budget {
-                Budget.Tick | Budget.Outbound | Budget.Client | Budget.Packet => return 0,
-                _ => {},
-            }
+        match budget {
+            Budget.Tick | Budget.Outbound | Budget.Client | Budget.Packet => {
+                if self.over or self.put_off or (self.waits and self.again) { return 0 }
+                if self.has_each() { return i64(self.budgets.tick_ms) }
+            },
+            _ => {},
         }
         return match budget {
             Budget.Tick => {
@@ -2117,7 +2188,7 @@ impl Guard {
                 if left <= 0 { 0 } else { (left + 999999) / 1000000 }
             },
             Budget.Worldgen => i64(self.budgets.worldgen_ms),
-            Budget.Load => i64(load_budget_ms(self.budgets)),
+            Budget.Load => i64(self.load_ms),
             Budget.Live => if self.live_spent { 0 } else { i64(self.live_ms()) },
             Budget.Service => i64(self.budgets.tick_ms),
             Budget.Client => {
@@ -2142,7 +2213,7 @@ impl Guard {
     /// have left of theirs (CAL-1967), and on `Budget.Outbound` what its tick's calls have left
     /// (CAL-2072).
     pub fn backstop_left_ns(self, budget: Budget) -> u64 {
-        if budget != Budget.Tick and budget != Budget.Outbound { return self.wall_ns(budget, self.left_ns(budget)) }
+        if (budget != Budget.Tick and budget != Budget.Outbound) or self.has_each() { return self.wall_ns(budget, self.left_ns(budget)) }
         let all = self.wall_ns(budget, u64.wrap(self.budgets.tick_ms) * 1000000)
         let wall = if budget == Budget.Tick { self.tick.wall_ns } else { self.outbound.wall_ns }
         return if wall >= all { 0 } else { all - wall }
@@ -2172,7 +2243,7 @@ impl Guard {
 
     /// The nanoseconds a call on `budget` may take now.
     pub fn left_ns(self, budget: Budget) -> u64 {
-        if budget == Budget.Tick or budget == Budget.Outbound {
+        if (budget == Budget.Tick or budget == Budget.Outbound) and not self.has_each() {
             if self.waits { return 0 }
             let total = u64.wrap(self.budgets.tick_ms) * 1000000
             let spent = if budget == Budget.Tick { self.tick.spent_ns } else { self.outbound.spent_ns }
@@ -2330,6 +2401,7 @@ impl Guard {
             }
             let detail = if watch_events.is_empty() { 0u64 } else { unsafe { u64(watch_events.as_mut_ptr().addr()) } }
             interrupt = unsafe { calcite_deadline_arm(watch, start.wall, start.cpu, limit, self.cpu_left(budget, start, limit), backstop, hard_limit, cutoff, self.real_end_ns(budget), clock, nested, service_clock, wall, timing, detail) }
+            if self.ends_with_tick(budget) and not self.waits_apart { unsafe { calcite_deadline_end_stays() } }
             arm_native_deadline(state, NativeDeadline { interrupt: interrupt, foreign: self.foreign })
         } else if state != 0 {
             var entry = self.native_entry_stop_for_test
@@ -2510,6 +2582,7 @@ impl Guard {
         }
         self.call_clock.end()
         let kept = stop == none and (returned ?? -1) >= 0
+        self.parts = take_parts(state)
         let reserved = reserved_only(state)
         var effects: Box<Effects>? = if reserved == none { some(take_effects(state, kept)) } else { none }
         let wall = self.took(start)
@@ -2652,7 +2725,8 @@ impl Guard {
         let over = spent > limit_ns or held
         let natural = if cutoff { CLOCK_CUTOFF } else if epoch { CLOCK_EPOCH } else if stopped_at != -1 or late_fuel { CLOCK_OVER } else { match stop {
             some(Stop.OutOfFuel(_)) => CLOCK_FUEL,
-            none => if over { CLOCK_OVER } else { CLOCK_NONE },
+            // One made for Paper that came to an end by itself was only slow, or ended itself once it was late.
+            none => if over and not self.ends_with_tick(budget) { CLOCK_OVER } else { CLOCK_NONE },
             _ => CLOCK_NONE,
         } }
         // A forced verdict stands, except that a call this clock stopped can't be made to finish.
@@ -2742,6 +2816,7 @@ impl Guard {
         let limit = limit_ns / 1000000
         if spent > limit_ns or wall <= backstop {
             // One that may hold the tick up was stopped for time the machine took, if it has some left.
+            if self.tick_left_ns != 0 and spent <= limit_ns and self.tick_left_ns < limit_ns / 2 * 3 { return "ran for {passed:.6} ms, which is all that plugins had left of the tick: {used:.6} ms on the CPU" }
             if self.budgets.holds and spent <= limit_ns { return "ran past its {limit} ms budget on the wall clock: {used:.6} ms on the CPU" }
             return "ran past its {limit} ms budget: {used:.6} ms on the CPU, {passed:.6} ms on the wall clock"
         }
@@ -2884,7 +2959,8 @@ impl Guard {
             return Fault { plugin: self.id.copy(), handler: handler.copy(), kind: kind, message: message, micros: micros, report: none, count: 0, limit: self.window.limit, disabled: false, deferred: false }
         }
         self.faults += 1
-        let message = if let about = self.about { "{why}, {about.text()}" } else { why }
+        var message = if let about = self.about { "{why}, {about.text()}" } else { why }
+        if let parts = self.parts.take() { message = "{message}, {parts.text()}" }
         if kind == FaultKind.OverBudget or kind == FaultKind.OutOfFuel {
             self.budget_hits += 1
         }
@@ -3132,6 +3208,23 @@ fn calls_the_tick_stopped_are_warned_of_once_a_window() {
     // Another verdict isn't one.
     assert(g.settle(String("task"), Budget.Tick, true, 10, some(0), none, 1000).fault == none)
     assert(g.due_cut(12 + 4 * CUT_WINDOW).is_empty())
+}
+
+// One that may hold the tick up isn't stopped by the tick's deadline, so no line says it was. What its own limit
+// stops has a fault's line, and that alone (CAL-2839).
+@test
+fn one_that_may_hold_the_tick_up_is_never_said_to_be_cut_off() {
+    for holds in [false, true] {
+        var budgets = Budgets {}
+        budgets.holds = holds
+        var g = Guard.new(String("paper"), budgets, 5, 60)!
+        g.new_tick(5)
+        assert((g.call_cutoff_ns(Budget.Tick) == 0) == holds, "a plugin that holds: {holds}")
+        let out = g.settle(String("event:test"), Budget.Tick, true, 10, none, some(Stop.Stopped), 1000, none, 7, epoch: true)
+        let f = out.fault!
+        assert(f.kind == FaultKind.OverBudget and f.count == 1 and not f.held())
+        assert(g.due_cut(10).is_empty() and g.take_cut().is_empty())
+    }
 }
 
 @test
@@ -3805,6 +3898,7 @@ extern "C" fn calcite_deadline_watch_wait(watch: u64) -> i32
 extern "C" fn calcite_deadline_watch_due(watch: u64, interval: u64) -> u64
 extern "C" fn calcite_deadline_watch_poll(watch: u64, due: u64)
 extern "C" fn calcite_deadline_watch_free(watch: u64)
+extern "C" fn calcite_deadline_end_stays()
 extern "C" fn calcite_deadline_arm(watch: u64, began: u64, began_cpu: u64, limit: u64, cpu_limit: u64, backstop: u64, hard_limit: u64, tick_cutoff: u64, real_end: u64, clock: u64, nested: u64, service_clock: u64, wall: i32, timing: u64, trace: u64) -> u64
 extern "C" fn calcite_deadline_disarm(watch: u64, deadline: u64)
 extern "C" fn calcite_deadline_wall_expired(deadline: u64, wall: u64) -> i32

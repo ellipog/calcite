@@ -1,0 +1,159 @@
+module test.plugin_java_facts
+
+import protocol.play.{ON_GROUND, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
+
+// What events answer about who and what was behind them, as recorded on Paper 26.4.1 with a listener for each (rounds
+// 90 to 97): a sweep's own cause, the TNT that did it by its number and where it stands, the orb experience came from,
+// whoever opens a chest among its viewers, and a dead mob's experience before its items.
+const PLUGIN: str = #"
+on EntityDamageByEntityEvent
+  if e.getEntityType().equals(EntityType.COW)
+    log "hurt", e.getCause(), e.getDamager().getType(), e.getDamager().getEntityId()
+  end
+on EntityDeathEvent
+  if e.getEntityType().equals(EntityType.COW)
+    log "dead", e.getDamageSource().getDirectEntity().getType(), e.getDamageSource().getDirectEntity().getEntityId()
+  end
+on EntityExplodeEvent
+  log "blown", e.getEntity().getType(), e.getEntity().getEntityId(), e.getLocation().getY()
+on PlayerExpChangeEvent
+  log "earned", e.getSource().getType()
+on InventoryOpenEvent
+  log "opened", e.getViewers().size(), e.getInventory().getViewers().contains(e.getPlayer())
+on EntitySpawnEvent
+  log "came", e.getEntityType()
+on PlayerMoveEvent
+  if turns
+    turns = false
+    e.setTo(new Location(e.getPlayer().getWorld(), 1.5, -60.0, 0.5))
+  end
+field boolean turns
+command turned
+  turns = true
+command sings
+  Player p = Bukkit.getPlayer("Ann")
+  p.playSound(p, Sound.ENTITY_COW_HURT, 1.0f, 1.5f)
+  p.getWorld().playSound(p, "entity.pig.hurt", SoundCategory.NEUTRAL, 1.0f, 1.0f)
+command goes
+  World w = new WorldCreator("deep").environment(World$Environment.NETHER).createWorld()
+  log "made", w.getEnvironment()
+  Bukkit.getPlayer("Ann").teleport(new Location(w, 0.5, 200.0, 0.5))
+"#
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Facts.jar")
+    write(jar, plugin_jar("Facts", PLUGIN))!
+    _ = convert(calx, [jar], join(plugins, "facts.calcite"))
+    var s = Server.start(dir.copy(), worlds: true, saves: true)
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    s.rig.console("gamemode survival Ann")
+    s.rig.console("tp Ann 0.5 -60 0.5")
+    s.rig.accept_pending(ann)
+    s.rig.tick()
+    s.rig.send(ann, packet(ServerboundMovePlayerPosRot { x: 0.5, y: -60.0, z: 0.5, y_rot: -90.0f32, x_rot: 20.0f32, flags: ON_GROUND }, State.Play))
+    for line in ["give Ann diamond_sword", "attribute Ann explosion_knockback_resistance base set 1", "attribute Ann max_health base set 100", "setblock 0 -60 2 chest"] { s.rig.console(line) }
+
+    // Two cows by one sweep.
+    cows(mut s, 2.5, 1)
+    let first = s.rig.server.entity_turns(0).find(|p| p.0.kind == "minecraft:cow")!.0.id
+    s.rig.send(ann, packet(ServerboundAttack { entity_id: first }, State.Play))
+    s.rig.tick_n(4)
+    s.listen()
+    let hits = heard(s, ["hurt", "dead", "earned"])
+    assert(hits[..4] == ["hurt ENTITY_ATTACK PLAYER 1", "dead PLAYER 1", "hurt ENTITY_SWEEP_ATTACK PLAYER 1", "dead PLAYER 1"], "a sweep: {hits}")
+    assert(hits.any(|l| l == "earned EXPERIENCE_ORB"), "where experience comes from: {hits}")
+    orbs_come_first(s, "a sweep")
+
+    // And two by TNT.
+    cows(mut s, 11.5, 1)
+    s.rig.console("summon tnt 12.5 -60 0.5 \{fuse:1\}")
+    s.rig.tick_n(4)
+    s.listen()
+    let blast = heard(s, ["hurt", "dead", "blown"])
+    let number = blast[0].split(" ")[3].copy()
+    let one = ["hurt BLOCK_EXPLOSION TNT {number}", "dead TNT {number}"]
+    assert(blast == [one[0].copy(), one[1].copy(), one[0].copy(), one[1].copy(), "blown TNT {number} -60.0"], "TNT: {blast}")
+    assert(number != "0", "its number: {blast}")
+
+    // An orb, and a chest.
+    s.log.clear()
+    s.rig.console("summon experience_orb 0.5 -60 0.5 \{Value:5\}")
+    s.rig.tick_n(6)
+    s.rig.send(ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 1, cursor_x: 0.5f32, cursor_y: 0.875f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 1 }, State.Play))
+    s.rig.tick_n(4)
+    s.listen()
+    let rest = heard(s, ["earned", "opened"])
+    assert(rest == ["earned EXPERIENCE_ORB", "opened 1 true"], "an orb and a chest: {rest}")
+    // A walk that a plugin has end elsewhere is one teleport there.
+    s.rig.send(ann, packet(ServerboundClientTickEnd {}, State.Play))
+    s.rig.tick()
+    s.rig.console("turned")
+    _ = s.sent(ann)
+    s.rig.send(ann, packet(ServerboundMovePlayerPosRot { x: 0.7, y: -60.0, z: 0.5, y_rot: -90.0f32, x_rot: 20.0f32, flags: ON_GROUND }, State.Play))
+    s.rig.tick_n(2)
+    let puts = s.sent(ann).filter(|p| p.0 == "player_position").len()
+    let there = answer_fast(mut s.rig, "data get entity Ann Pos[0]")
+    assert(puts == 1 and there.contains("1.5d"), "a walk that ends elsewhere: {puts} times, at {there}")
+    s.rig.accept_pending(ann)
+    s.rig.tick()
+
+    // A sound that goes along with who it comes from.
+    _ = s.sent(ann)
+    s.rig.console("sings")
+    s.rig.tick_n(3)
+    let sounds = s.sent(ann).filter(|p| p.0 == "sound" or p.0 == "sound_entity").map(|p| p.0.copy())
+    assert(sounds == ["sound_entity", "sound_entity"], "sounds: {sounds}")
+
+    // A nether that a plugin made counts as the Nether.
+    s.rig.console("goes")
+    s.rig.tick_n(60)
+    s.listen()
+    assert(s.log.any(|l| l.contains("made NETHER")), "a nether: {s.log}")
+    let went = answer_fast(mut s.rig, "execute if entity @a[name=Ann,advancements=\{story/enter_the_nether=true\}]")
+    assert(went.contains("Test passed"), "We Need to Go Deeper: {went}")
+    s.all_well()
+    s.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}
+
+// What was logged that starts with one of `words`.
+fn heard(s: Server, words: List<String>) -> List<String> {
+    return s.log.map(|l| l.trim_prefix("[facts] ").copy()).filter(|l| words.any(|w| l.starts_with("{w} ")))
+}
+
+// After each death the experience comes into the world before the items.
+fn orbs_come_first(s: Server, what: String) {
+    var is_item = false
+    for l in heard(s, ["dead", "came"]) {
+        if l.starts_with("dead ") { is_item = false }
+        if l == "came ITEM" { is_item = true }
+        assert(not (is_item and l == "came EXPERIENCE_ORB"), "{what}, what a mob leaves: {s.log}")
+    }
+}
+
+// Two cows beside each other, `life` each, once those before are gone.
+fn cows(s: mut Server, x: f64, life: i32) {
+    for line in ["kill @e[type=item]", "kill @e[type=experience_orb]"] { s.rig.console(line) }
+    for z in [0.5, 1.4] { s.rig.console("summon cow {x} -60 {z} \{NoAI:1b,Health:{life}f\}") }
+    s.rig.tick_n(25)
+    s.listen()
+    s.log.clear()
+}

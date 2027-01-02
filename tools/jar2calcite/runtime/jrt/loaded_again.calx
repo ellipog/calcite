@@ -1,0 +1,178 @@
+module jrt.loaded_again
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ENTRYPOINT, INVALID_PLUGIN_EXCEPTION, LAUNCH_ENTRY_POINT_HANDLER, LINKED_HASH_MAP, PAPER_PLUGIN_INSTANCE_MANAGER, PAPER_PLUGIN_MANAGER_IMPL, PAPER_PLUGIN_PARENT_PAPER_SERVER_PLUGIN_PROVIDER, SERVER_PLUGIN_PROVIDER_STORAGE, SPIGOT_PLUGIN_PROVIDER}
+import jrt.files.{host_path, path_text}
+import jrt.game.{PLUGINS, add_to, all_plugins, jar_of, list_in, listed}
+import jrt.loaders.{forget_loader}
+import jrt.object.{new_table, table_put}
+import jrt.plugin_loaders.{load_from}
+import jrt.plugins.{PROVIDES, disable, enable, load, made_before}
+import jrt.sources.{jar_at, loader_number, plugin_count}
+import jrt.throwable.{init_both}
+import jrt.vm.{PLUGIN_DESCRIPTION, PLUGIN_NAME, Vm}
+
+// What has the plugins inside Paper. A plugin that manages others, as PlugManX does, gets to it by reflection: it takes one
+// out of the list and loads its jar again. The names of the classes, fields and methods are the ones PlugManX asks for, and
+// what comes of each is as recorded from Paper 26.4.1.
+//
+// A jar can only be loaded again where it was converted into the same bundle. Paper gives it another class loader then, so
+// its classes begin anew. Here a class is there once: its static fields get their first values back, and it's set up again
+// at its next use. What's left of the plugin from before then sees the new values, where on Paper it keeps its own.
+
+//@ io/papermc/paper/plugin/manager/PaperPluginManagerImpl.getInstance()Lio/papermc/paper/plugin/manager/PaperPluginManagerImpl;
+pub fn papers_manager(vm: mut Vm) -> Ref {
+    return vm.single(PAPER_PLUGIN_MANAGER_IMPL)
+}
+
+//@ io/papermc/paper/plugin/manager/PaperPluginManagerImpl.instanceManager:Lio/papermc/paper/plugin/manager/PaperPluginInstanceManager;
+pub fn instances(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(PAPER_PLUGIN_INSTANCE_MANAGER)
+}
+
+/// The list itself, so one that's taken out of it is gone.
+//@ io/papermc/paper/plugin/manager/PaperPluginInstanceManager.plugins:Ljava/util/List;
+pub fn plugins(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return list_in(mut vm, PLUGINS)
+}
+
+/// The same by their names in small letters, with those they stand in for. A plugin is found by the list alone, so what's
+/// changed in here doesn't matter.
+//@ io/papermc/paper/plugin/manager/PaperPluginInstanceManager.lookupNames:Ljava/util/Map;
+pub fn names(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let found = new_table(mut vm, LINKED_HASH_MAP, true)
+    for p in all_plugins(mut vm) {
+        var called: List<Ref> = [vm.peek_r(p, PLUGIN_NAME)]
+        called.extend(listed(vm, vm.peek_r(vm.peek_r(p, PLUGIN_DESCRIPTION), PROVIDES)))
+        for name in called {
+            let said = try vm.text(name)
+            let small = vm.new_text(said.replace(" ", "_").to_lower_root())
+            _ = try table_put(mut vm, found, small, p)
+        }
+    }
+    return found
+}
+
+//@ io/papermc/paper/plugin/manager/PaperPluginInstanceManager.lookupNames=:Ljava/util/Map;
+pub fn set_names(vm: Vm, this: Ref, _names: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+/// Makes the plugin of a jar and runs its `onLoad`, as at the start of the server.
+//@ io/papermc/paper/plugin/manager/PaperPluginInstanceManager.loadPlugin(Ljava/nio/file/Path;)Lorg/bukkit/plugin/Plugin;
+pub fn load_plugin(vm: mut Vm, this: Ref, path: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let given = try path_text(vm, path)
+    let at = host_path(vm, given)
+    let number = jar_at(vm, at) ?? -1
+    if number < 0 or number >= plugin_count(vm) or usize.wrap(number) >= vm.makers.len() {
+        return try load_from(mut vm, path)
+    }
+    if all_plugins(mut vm).any(|p| jar_of(vm, p) == number) {
+        fail made_before(mut vm)
+    }
+    begin_anew(mut vm, number)
+    let (make, folder) = vm.makers[usize.wrap(number)].copy()
+    vm.is_making = true
+    vm.turn_to_new(folder)
+    var thrown: Thrown? = none
+    if let err(e) = make(mut vm) { thrown = some(e) }
+    vm.turn_to_new("")
+    vm.is_making = false
+    if let e = thrown {
+        if e.passes() { fail e }
+        let why = vm.caught(e)
+        let invalid = vm.new_object(INVALID_PLUGIN_EXCEPTION)
+        let words = vm.new_text("Exception initializing main class")
+        init_both(mut vm, invalid, words, why)
+        fail Thrown.Ex(invalid)
+    }
+    for p in all_plugins(mut vm) {
+        if jar_of(vm, p) == number {
+            load(mut vm, p)
+            let storage = vm.single(SERVER_PLUGIN_PROVIDER_STORAGE)
+            let had = vm.peek_r(storage, 0)
+            if had != NULL {
+                let provider = provider_of(mut vm, p)
+                add_to(mut vm, had, provider)
+            }
+            return p
+        }
+    }
+    return NULL
+}
+
+// Has the classes of the plugin numbered `number`, and of the libraries only it has, be as before their first use.
+fn begin_anew(vm: mut Vm, number: i32) {
+    for c in 0..i32.wrap(vm.classes.len()) {
+        if not vm.classes[usize.wrap(c)].name.starts_with("[") {
+            let from = loader_number(vm, c)
+            if from == number * 2 or from == number * 2 + 1 { vm.forget_class(c) }
+        }
+    }
+    if let forget = vm.forget { forget(mut vm, number) }
+    forget_loader(mut vm, number * 2)
+    forget_loader(mut vm, number * 2 + 1)
+}
+
+//@ io/papermc/paper/plugin/manager/PaperPluginInstanceManager.enablePlugin(Lorg/bukkit/plugin/Plugin;)V
+pub fn enable_plugin(vm: mut Vm, this: Ref, plugin: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(plugin)
+    _ = enable(mut vm, plugin)
+}
+
+//@ io/papermc/paper/plugin/manager/PaperPluginInstanceManager.disablePlugin(Lorg/bukkit/plugin/Plugin;)V
+pub fn disable_plugin(vm: mut Vm, this: Ref, plugin: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(plugin)
+    disable(mut vm, plugin)
+}
+
+// What Paper read of the jars. A plugin asks its launcher for what it has for `PLUGIN`, and goes over that.
+
+//@ io/papermc/paper/plugin/entrypoint/LaunchEntryPointHandler.INSTANCE:Lio/papermc/paper/plugin/entrypoint/LaunchEntryPointHandler;
+pub fn launcher(vm: mut Vm) -> Ref {
+    return vm.single(LAUNCH_ENTRY_POINT_HANDLER)
+}
+
+//@ io/papermc/paper/plugin/entrypoint/Entrypoint.PLUGIN:Lio/papermc/paper/plugin/entrypoint/Entrypoint;
+pub fn for_plugins(vm: mut Vm) -> Ref {
+    return vm.single(ENTRYPOINT)
+}
+
+//@ io/papermc/paper/plugin/entrypoint/LaunchEntryPointHandler.get(Lio/papermc/paper/plugin/entrypoint/Entrypoint;)Lio/papermc/paper/plugin/storage/ServerPluginProviderStorage;
+pub fn storage_for(vm: mut Vm, this: Ref, _which: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let storage = vm.single(SERVER_PLUGIN_PROVIDER_STORAGE)
+    if vm.peek_r(storage, 0) == NULL {
+        var all: List<Ref> = []
+        for p in all_plugins(mut vm) { all.push(provider_of(mut vm, p)) }
+        let list = vm.new_list(all)
+        vm.put_r(storage, 0, list)
+    }
+    return storage
+}
+
+fn provider_of(vm: mut Vm, plugin: Ref) -> Ref {
+    let is_papers = vm.file_in(jar_of(vm, plugin), "paper-plugin.yml") != none
+    let made = vm.new_object(if is_papers { PAPER_PLUGIN_PARENT_PAPER_SERVER_PLUGIN_PROVIDER } else { SPIGOT_PLUGIN_PROVIDER })
+    let about = vm.peek_r(plugin, PLUGIN_DESCRIPTION)
+    vm.put_r(made, 0, about)
+    return made
+}
+
+/// The list itself, so one that's taken out of it is gone.
+//@ io/papermc/paper/plugin/storage/SimpleProviderStorage.getRegisteredProviders()Ljava/lang/Iterable;
+//@ io/papermc/paper/plugin/storage/SimpleProviderStorage.providers:Ljava/util/List;
+pub fn providers(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ io/papermc/paper/plugin/provider/PluginProvider.getMeta()Lio/papermc/paper/plugin/configuration/PluginMeta;
+pub fn provided_meta(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}

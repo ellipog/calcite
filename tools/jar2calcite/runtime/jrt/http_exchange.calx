@@ -1,0 +1,844 @@
+module jrt.http_exchange
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{HTTP_BODY_IN, HTTP_BODY_OUT, HTTP_EXCHANGE_IMPL, IOEXCEPTION, NULL_POINTER_EXCEPTION}
+import jrt.connections.{header_date}
+import jrt.data.{Data}
+import jrt.http_head.{read_chunk_size}
+import jrt.http_headers.{header, lines_of, new_headers, says, set_header}
+import jrt.jobs.{NEVER, pause, until}
+import jrt.live.{check_range, count as left_in, feed, store, take}
+import jrt.maps.{get as map_get, put as map_put}
+import jrt.sockets.{make_room}
+import jrt.vm.{Vm, Want}
+import jrt.waits.{ANSWER_FRAME}
+
+// A request to a plugin's own web server and the answer to it, `com.sun.net.httpserver.HttpExchange`, with the streams of
+// both bodies. What comes is in the payload of the connection it came on, which `jrt.http_server` fills. What goes is kept
+// until there's enough of it, somebody flushes it or the answer ends, so one that breaks off early was never begun, as in
+// Java. A read waits until there's more. A write waits while the server still has much to send to the same client, as Java's does, so one that
+// downloads slowly holds up its own handler and nobody else.
+
+// A connection.
+pub const SERVER: usize = 0
+pub const NOW: usize = 1
+pub const PEER: usize = 2
+pub const HERE: usize = 3
+/// What waits to be sent, a byte[].
+pub const OUT: usize = 4
+pub const AT: usize = 0
+pub const NUMBER: usize = 1
+pub const IS_OVER: usize = 2
+pub const SINCE: usize = 3
+pub const SEEN: usize = 4
+
+// The server's count of exchanges under way.
+pub const ACTIVE: usize = 1
+
+// An exchange.
+pub const CONNECTION: usize = 0
+pub const CONTEXT: usize = 1
+pub const METHOD: usize = 2
+pub const ADDRESS: usize = 3
+pub const PROTOCOL: usize = 4
+pub const ASKED: usize = 5
+pub const ANSWER: usize = 6
+pub const INPUT: usize = 7
+pub const OUTPUT: usize = 8
+pub const PRINCIPAL: usize = 9
+pub const BODY_IN: usize = 10
+pub const BODY_OUT: usize = 11
+pub const CHAIN: usize = 12
+pub const CODE: usize = 0
+pub const STATE: usize = 1
+
+// STATE's bits: its headers are sent, the connection closes after it, it's over, and the server throws away what's left of
+// its body.
+pub const IS_SENT: i32 = 1
+pub const CLOSES: i32 = 2
+pub const HAS_ENDED: i32 = 4
+pub const DRAINS: i32 = 8
+
+// The body that comes.
+const OF: usize = 0
+const LEFT: usize = 0
+const IN_CHUNKS: usize = 1
+const STAGE: usize = 2
+const IS_SHUT: usize = 3
+const DROPPED: usize = 4
+
+// STAGE, of a body in chunks: at a chunk's size, in the chunk, at the end of its line, at that of the last one, and over.
+const SIZE_LINE: i32 = 0
+const IN_CHUNK: i32 = 1
+const CHUNK_END: i32 = 2
+const LAST_END: i32 = 3
+const BODY_END: i32 = 4
+
+// The body that goes. KIND: its headers aren't sent, so many bytes, chunks, nothing, and whatever comes until the end.
+const KIND: usize = 1
+const NOT_YET: i32 = 0
+const FIXED: i32 = 1
+const CHUNKS: i32 = 2
+const NOTHING: i32 = 3
+const TO_THE_END: i32 = 4
+
+/// How much of a body that nobody read the server throws away before it closes the connection instead.
+const MOST_DROPPED: i64 = 65536
+/// How long a chunk is that's sent before anybody flushes it.
+const CHUNK: usize = 4096
+/// How much of the headers and the body is kept before it's sent.
+const HELD: usize = 8192
+/// What the server takes of a write at once.
+const PIECE: i32 = 1048576
+
+fn io(vm: mut Vm, why: str) -> Thrown {
+    return vm.raise(IOEXCEPTION, why)
+}
+
+pub fn has(vm: Vm, ex: Ref, bit: i32) -> bool {
+    return vm.peek_i(ex, STATE) & bit != 0
+}
+
+pub fn mark(vm: mut Vm, ex: Ref, bit: i32) {
+    let was = vm.peek_i(ex, STATE)
+    vm.put_i(ex, STATE, was | bit)
+}
+
+/// A new exchange on `connection`, with a body of so many bytes, or in chunks.
+pub fn new_exchange(vm: mut Vm, connection: Ref, method: String, address: Ref, protocol: String, headers: Ref, size: i64, in_chunks: bool) -> Ref {
+    let ex = vm.new_object(HTTP_EXCHANGE_IMPL)
+    vm.put_r(ex, CONNECTION, connection)
+    let asked = vm.new_text(method.copy())
+    vm.put_r(ex, METHOD, asked)
+    vm.put_r(ex, ADDRESS, address)
+    let spoken = vm.new_text(protocol.copy())
+    vm.put_r(ex, PROTOCOL, spoken)
+    vm.put_r(ex, ASKED, headers)
+    let answer = new_headers(mut vm)
+    vm.put_r(ex, ANSWER, answer)
+    let input = vm.new_object(HTTP_BODY_IN)
+    vm.put_r(input, OF, ex)
+    vm.put_l(input, LEFT, size)
+    vm.put_i(input, IN_CHUNKS, if in_chunks { 1 } else { 0 })
+    vm.put_i(input, STAGE, if in_chunks { SIZE_LINE } else if size > 0 { IN_CHUNK } else { BODY_END })
+    vm.put_r(ex, INPUT, input)
+    vm.put_r(ex, BODY_IN, input)
+    let output = vm.new_with(HTTP_BODY_OUT, Data.Bytes([]))
+    vm.put_r(output, OF, ex)
+    vm.put_r(ex, OUTPUT, output)
+    vm.put_r(ex, BODY_OUT, output)
+    vm.put_i(ex, CODE, -1)
+    return ex
+}
+
+// Connections.
+
+/// Takes over what the server has for a connection.
+pub fn pull(vm: mut Vm, connection: Ref) {
+    if vm.peek_i(connection, IS_OVER) != 0 {
+        return
+    }
+    let number = vm.peek_l(connection, NUMBER)
+    for news in vm.host.socket_news(number) {
+        match news {
+            Came(bytes) => {
+                let from = usize.wrap(vm.peek_l(connection, AT))
+                if from == 0 {
+                    if let Bytes(xs) = mut vm.objects[connection.page()].value[connection.slot()].data {
+                        xs.extend(bytes.map(|b| i8.wrap(b)))
+                    }
+                } else {
+                    feed(mut vm, connection, AT, bytes.map(|b| i8.wrap(b)))
+                }
+            },
+            Ended(_) => vm.put_i(connection, IS_OVER, 1),
+            _ => {},
+        }
+    }
+}
+
+/// What has come and isn't read.
+pub fn waiting_bytes(vm: Vm, connection: Ref) -> List<u8> {
+    let from = usize.wrap(vm.peek_l(connection, AT))
+    if let Bytes(xs) = vm.objects[connection.page()].value[connection.slot()].data {
+        return xs[from..].map(|b| u8.wrap(b))
+    }
+    return []
+}
+
+/// Goes past the first `n` of those.
+pub fn skip_bytes(vm: mut Vm, connection: Ref, n: usize) {
+    let from = vm.peek_l(connection, AT)
+    vm.put_l(connection, AT, from + i64.wrap(n))
+}
+
+/// Closes a connection. What was sent on it still goes.
+pub fn hang_up(vm: mut Vm, connection: Ref) {
+    if vm.peek_l(connection, NUMBER) != 0 {
+        let number = vm.peek_l(connection, NUMBER)
+        vm.host.socket_close(number)
+        vm.put_l(connection, NUMBER, 0)
+    }
+    vm.put_i(connection, IS_OVER, 1)
+}
+
+// Has the headers and the pieces of a body go on a connection as Java 25 does it, which has a place of 8,192 bytes for both.
+// A piece that doesn't fit in has what's there go first, and one that's as large as all of it goes by itself. What goes of
+// these goes at once.
+fn send(vm: mut Vm, connection: Ref, pieces: List<List<u8>>) ! Thrown {
+    pull(mut vm, connection)
+    if vm.peek_l(connection, NUMBER) == 0 or vm.peek_i(connection, IS_OVER) != 0 {
+        fail io(mut vm, "Broken pipe")
+    }
+    let out = vm.peek_r(connection, OUT)
+    var gone: List<u8> = []
+    if let Bytes(xs) = mut vm.objects[out.page()].value[out.slot()].data {
+        for piece in pieces {
+            if xs.len() + piece.len() > HELD {
+                gone.extend(xs.map(|b| u8.wrap(b)))
+                xs.clear()
+            }
+            if piece.len() >= HELD { gone.extend(piece.copy()) } else { xs.extend(piece.map(|b| i8.wrap(b))) }
+        }
+    }
+    try pass_on(mut vm, connection, gone)
+}
+
+fn pass_on(vm: mut Vm, connection: Ref, bytes: List<u8>) ! Thrown {
+    let number = vm.peek_l(connection, NUMBER)
+    if not bytes.is_empty() and (number == 0 or vm.peek_i(connection, IS_OVER) != 0 or not vm.host.socket_send(number, bytes)) {
+        fail io(mut vm, "Broken pipe")
+    }
+}
+
+// Sends what waits.
+fn let_go(vm: mut Vm, connection: Ref) ! Thrown {
+    let all = held_back(mut vm, connection)
+    try pass_on(mut vm, connection, all)
+}
+
+// Takes what waits.
+fn held_back(vm: mut Vm, connection: Ref) -> List<u8> {
+    let out = vm.peek_r(connection, OUT)
+    var all: List<u8> = []
+    if let Bytes(xs) = mut vm.objects[out.page()].value[out.slot()].data {
+        all = xs.map(|b| u8.wrap(b))
+        xs.clear()
+    }
+    return all
+}
+
+// The body that comes.
+
+// Reads the lines between chunks, as far as they're there. False once it needs more.
+fn step(vm: mut Vm, body: Ref, connection: Ref) -> bool ! Thrown {
+    let there = waiting_bytes(vm, connection)
+    let stage = vm.peek_i(body, STAGE)
+    if stage == SIZE_LINE {
+        match read_chunk_size(there) {
+            More => return false,
+            Wrong => fail io(mut vm, "invalid chunk length"),
+            Size(n, taken) => {
+                skip_bytes(mut vm, connection, taken)
+                vm.put_l(body, LEFT, n)
+                vm.put_i(body, STAGE, if n == 0 { LAST_END } else { IN_CHUNK })
+            },
+        }
+    } else {
+        // Behind a chunk, and behind the last one, where Java takes no headers either.
+        if there.len() < 2 {
+            return false
+        }
+        if there[0] != 13 or there[1] != 10 {
+            fail io(mut vm, "invalid chunk end")
+        }
+        skip_bytes(mut vm, connection, 2)
+        vm.put_i(body, STAGE, if stage == CHUNK_END { SIZE_LINE } else { BODY_END })
+    }
+    return true
+}
+
+// Goes on to where there's something to read. False if that hasn't come yet, and true at the body's end too.
+fn advance(vm: mut Vm, body: Ref, connection: Ref) -> bool ! Thrown {
+    loop {
+        let stage = vm.peek_i(body, STAGE)
+        if stage == BODY_END {
+            return true
+        }
+        if stage == IN_CHUNK {
+            return left_in(vm, connection) > 0
+        }
+        if not try step(mut vm, body, connection) {
+            return false
+        }
+    }
+}
+
+fn connection_of(vm: Vm, body: Ref) -> Ref ! Thrown {
+    return vm.peek_r(try vm.get_r(body, OF), CONNECTION)
+}
+
+fn has_more(vm: mut Vm, body: Ref, _n: i64) -> bool {
+    let ex = vm.peek_r(body, OF)
+    let connection = vm.peek_r(ex, CONNECTION)
+    pull(mut vm, connection)
+    if vm.peek_i(connection, IS_OVER) != 0 or vm.peek_i(body, IS_SHUT) != 0 {
+        return true
+    }
+    return match advance(mut vm, body, connection) {
+        ok(there) => there,
+        // The read finds it again.
+        err(_) => true,
+    }
+}
+
+// Waits for more of the body. False at its end.
+//~ pausable
+fn wait_for(vm: mut Vm, body: Ref) -> bool ! Thrown {
+    let connection = try connection_of(vm, body)
+    if vm.peek_i(body, IS_SHUT) != 0 {
+        fail io(mut vm, "Stream is closed")
+    }
+    let ends = until(mut vm, NEVER)
+    if not try pause(mut vm, Want { what: "a request's body", check: has_more, on: body, until: ends, outside: true, breaks: false }) {
+        fail io(mut vm, "Calcite can't wait any longer for a request's body here, since the whole server stands still meanwhile. Another thread can")
+    }
+    if vm.peek_i(body, IS_SHUT) != 0 {
+        fail io(mut vm, "Stream is closed")
+    }
+    if not try advance(mut vm, body, connection) {
+        fail io(mut vm, "the client closed the connection before all of its request had come")
+    }
+    return vm.peek_i(body, STAGE) != BODY_END
+}
+
+// What there is of the body, `most` bytes of it. It's in a chunk.
+fn taken_of(vm: mut Vm, body: Ref, connection: Ref, most: i32) -> List<i8> {
+    let left = vm.peek_l(body, LEFT)
+    let got = take(mut vm, connection, AT, i32.wrap(i64(most).min(left)))
+    let rest = left - i64.wrap(got.len())
+    vm.put_l(body, LEFT, rest)
+    if rest == 0 {
+        let next = if vm.peek_i(body, IN_CHUNKS) != 0 { CHUNK_END } else { BODY_END }
+        vm.put_i(body, STAGE, next)
+    }
+    return got
+}
+
+//@ sun/net/httpserver/LeftOverInputStream.read()I
+//~ pausable
+pub fn read(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    if not try wait_for(mut vm, this) {
+        return -1
+    }
+    let connection = try connection_of(vm, this)
+    return i32(u8.wrap(taken_of(mut vm, this, connection, 1)[0]))
+}
+
+//@ sun/net/httpserver/LeftOverInputStream.read([BII)I
+//~ pausable
+pub fn read_part(vm: mut Vm, this: Ref, to: Ref, off: i32, len: i32) -> i32 ! Thrown {
+    let size = try vm.array_length(to)
+    try check_range(mut vm, off, len, size)
+    if len == 0 {
+        return 0
+    }
+    if not try wait_for(mut vm, this) {
+        return -1
+    }
+    let connection = try connection_of(vm, this)
+    let got = taken_of(mut vm, this, connection, len)
+    store(mut vm, to, off, got)
+    return i32.wrap(got.len())
+}
+
+//@ sun/net/httpserver/LeftOverInputStream.available()I
+pub fn available(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let connection = try connection_of(vm, this)
+    if vm.peek_i(this, IS_SHUT) != 0 {
+        fail io(mut vm, "Stream is closed")
+    }
+    pull(mut vm, connection)
+    if not try advance(mut vm, this, connection) or vm.peek_i(this, STAGE) == BODY_END {
+        return 0
+    }
+    return i32.try_from(left_in(vm, connection).min(vm.peek_l(this, LEFT))) ?? i32.MAX
+}
+
+// Java reads the rest of the body here and throws it away. The server does that later, so nobody waits for it.
+//@ sun/net/httpserver/LeftOverInputStream.close()V
+pub fn shut_input(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, IS_SHUT, 1)
+}
+
+/// What's left of a body nobody read: more has to come, it's all gone, there's too much of it, or its chunks are wrong.
+pub enum Rest {
+    More
+    Gone
+    TooMuch
+    Broken
+}
+
+/// Throws away what has come of a body nobody read.
+pub fn drain(vm: mut Vm, ex: Ref) -> Rest {
+    let body = vm.peek_r(ex, BODY_IN)
+    let connection = vm.peek_r(ex, CONNECTION)
+    loop {
+        if vm.peek_l(body, DROPPED) > MOST_DROPPED or (vm.peek_i(body, IN_CHUNKS) == 0 and vm.peek_l(body, LEFT) > MOST_DROPPED) {
+            return Rest.TooMuch
+        }
+        let is_there = match advance(mut vm, body, connection) {
+            ok(there) => there,
+            err(e) => {
+                _ = vm.caught(e)
+                return Rest.Broken
+            },
+        }
+        if not is_there {
+            return Rest.More
+        }
+        if vm.peek_i(body, STAGE) == BODY_END {
+            return Rest.Gone
+        }
+        let dropped = vm.peek_l(body, DROPPED) + i64.wrap(taken_of(mut vm, body, connection, PIECE).len())
+        vm.put_l(body, DROPPED, dropped)
+    }
+}
+
+// The answer.
+
+/// What each code is called, as the documentation of `java.net.HttpURLConnection` has it.
+pub fn reason(code: i32) -> str {
+    return match code {
+        100 => " Continue",
+        200 => " OK",
+        201 => " Created",
+        202 => " Accepted",
+        203 => " Non-Authoritative Information",
+        204 => " No Content",
+        205 => " Reset Content",
+        206 => " Partial Content",
+        300 => " Multiple Choices",
+        301 => " Moved Permanently",
+        302 => " Temporary Redirect",
+        303 => " See Other",
+        304 => " Not Modified",
+        305 => " Use Proxy",
+        400 => " Bad Request",
+        401 => " Unauthorized",
+        402 => " Payment Required",
+        403 => " Forbidden",
+        404 => " Not Found",
+        405 => " Method Not Allowed",
+        406 => " Not Acceptable",
+        407 => " Proxy Authentication Required",
+        408 => " Request Time-Out",
+        409 => " Conflict",
+        410 => " Gone",
+        411 => " Length Required",
+        412 => " Precondition Failed",
+        413 => " Request Entity Too Large",
+        414 => " Request-URI Too Large",
+        415 => " Unsupported Media Type",
+        500 => " Internal Server Error",
+        501 => " Not Implemented",
+        502 => " Bad Gateway",
+        503 => " Service Unavailable",
+        504 => " Gateway Timeout",
+        505 => " HTTP Version Not Supported",
+        _ => " ",
+    }
+}
+
+// Text as a header has it, a byte for each char.
+fn header_bytes(text: String) -> List<u8> {
+    var out = List<u8>()
+    for r in text.runes() {
+        out.push(if u32(r) < 256 { u8.wrap(u32(r)) } else { b'?' })
+    }
+    return out
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.sendResponseHeaders(IJ)V
+pub fn send_headers(vm: mut Vm, this: Ref, code: i32, length: i64) ! Thrown {
+    try vm.not_null(this)
+    if has(vm, this, IS_SENT) {
+        fail io(mut vm, "headers already sent")
+    }
+    vm.put_i(this, CODE, code)
+    let headers = vm.peek_r(this, ANSWER)
+    let asked = vm.peek_r(this, ASKED)
+    let method = try vm.text(vm.peek_r(this, METHOD))
+    let is_old = (try vm.text(vm.peek_r(this, PROTOCOL))) == "HTTP/1.0"
+    let date = header_date(vm.host.now_millis())
+    try set_header(mut vm, headers, "Date", date)
+    // These never have a body, whatever the handler says, and nothing says how long it would be.
+    let is_bare = (code >= 100 and code < 200) or code == 204 or code == 304 or method == "HEAD"
+    var kind = NOTHING
+    if length > 0 and not is_bare {
+        kind = FIXED
+        if try header(mut vm, headers, "Content-length") == none {
+            try set_header(mut vm, headers, "Content-length", "{length}")
+        }
+    } else if length == 0 and not is_bare {
+        if is_old {
+            // It doesn't know chunks, so the end of the connection is the end of the answer.
+            mark(mut vm, this, CLOSES)
+            kind = TO_THE_END
+        } else {
+            try set_header(mut vm, headers, "Transfer-encoding", "chunked")
+            kind = CHUNKS
+        }
+    } else if not is_bare and try header(mut vm, headers, "Content-length") == none {
+        try set_header(mut vm, headers, "Content-length", "0")
+    }
+    if (try says(mut vm, headers, "Connection", "close")) or (try says(mut vm, asked, "Connection", "close")) or (is_old and not try says(mut vm, asked, "Connection", "keep-alive")) {
+        mark(mut vm, this, CLOSES)
+    }
+    // Only a client of HTTP/1.0 is told which it is.
+    if is_old and has(vm, this, CLOSES) {
+        try set_header(mut vm, headers, "Connection", "close")
+    } else if is_old {
+        try set_header(mut vm, headers, "Connection", "keep-alive")
+        try set_header(mut vm, headers, "Keep-alive", "timeout=30")
+    }
+    var text = "HTTP/1.1 {code}{reason(code)}\r\n"
+    for (name, value) in try lines_of(mut vm, headers) {
+        text.push_str("{name}: {value}\r\n")
+    }
+    text.push_str("\r\n")
+    mark(mut vm, this, IS_SENT)
+    let output = vm.peek_r(this, BODY_OUT)
+    vm.put_i(output, KIND, kind)
+    vm.put_l(output, LEFT, if kind == FIXED { length } else { 0 })
+    let connection = vm.peek_r(this, CONNECTION)
+    try send(mut vm, connection, [header_bytes(text)])
+    if kind == NOTHING {
+        // There's nothing more to say, so the exchange is over even if nobody closes it.
+        vm.put_i(output, IS_SHUT_OUT, 1)
+        end(mut vm, this)
+    }
+}
+
+const IS_SHUT_OUT: usize = 2
+
+/// Ends an exchange whose answer is sent: the connection closes, or has the next request once the rest of this one's body
+/// has gone.
+pub fn end(vm: mut Vm, ex: Ref) {
+    if has(vm, ex, HAS_ENDED) {
+        return
+    }
+    mark(mut vm, ex, HAS_ENDED | DRAINS)
+    let input = vm.peek_r(ex, BODY_IN)
+    vm.put_i(input, IS_SHUT, 1)
+    let connection = vm.peek_r(ex, CONNECTION)
+    let server = vm.peek_r(connection, SERVER)
+    let active = vm.peek_i(server, ACTIVE)
+    vm.put_i(server, ACTIVE, active - 1)
+    let now = vm.now_nanos()
+    vm.put_l(connection, SINCE, now)
+    // The server's thread has to look at it again, whatever it has seen of it.
+    vm.put_l(connection, SEEN, -1)
+    // Java reads the rest of the body before an answer goes, so nobody gets what waits here after one that's wrong.
+    if drain(mut vm, ex) == Rest.Broken {
+        _ = held_back(mut vm, connection)
+        mark(mut vm, ex, CLOSES)
+    }
+    // A client that's gone doesn't get the end of it.
+    if let err(e) = let_go(mut vm, connection) {
+        _ = vm.caught(e)
+    }
+    if has(vm, ex, CLOSES) {
+        hang_up(mut vm, connection)
+    }
+}
+
+/// Breaks an exchange off, with its connection and what hasn't been sent of the answer. One whose answer is complete stays
+/// as it is, whatever its handler does after that.
+pub fn abort(vm: mut Vm, ex: Ref) {
+    if has(vm, ex, HAS_ENDED) {
+        return
+    }
+    mark(mut vm, ex, CLOSES)
+    let output = vm.peek_r(ex, BODY_OUT)
+    vm.put_i(output, IS_SHUT_OUT, 1)
+    let connection = vm.peek_r(ex, CONNECTION)
+    _ = held_back(mut vm, connection)
+    end(mut vm, ex)
+}
+
+// The body that goes.
+
+// Checks that `n` bytes can be written.
+fn check_write(vm: mut Vm, this: Ref, n: i32) ! Thrown {
+    let kind = vm.peek_i(this, KIND)
+    if kind == NOT_YET {
+        fail io(mut vm, "response headers not sent yet")
+    }
+    if vm.peek_i(this, IS_SHUT_OUT) != 0 {
+        fail io(mut vm, "stream closed")
+    }
+    if kind == FIXED and i64(n) > vm.peek_l(this, LEFT) {
+        fail io(mut vm, "too many bytes to write to stream")
+    }
+}
+
+fn as_chunk(bytes: List<u8>) -> List<u8> {
+    var out = "{bytes.len():x}\r\n".to_bytes()
+    out.extend(bytes)
+    out.extend([13u8, 10])
+    return out
+}
+
+// Sends the chunk that's been kept so far.
+fn send_chunk(vm: mut Vm, this: Ref, connection: Ref) ! Thrown {
+    var bytes = List<u8>()
+    if let Bytes(xs) = mut vm.objects[this.page()].value[this.slot()].data {
+        bytes = xs.map(|b| u8.wrap(b))
+        xs.clear()
+    }
+    if not bytes.is_empty() { try send(mut vm, connection, [as_chunk(bytes)]) }
+}
+
+fn write_some(vm: mut Vm, this: Ref, bytes: List<u8>) ! Thrown {
+    let connection = try connection_of(vm, this)
+    if vm.peek_i(this, KIND) != CHUNKS {
+        try send(mut vm, connection, [bytes.copy()])
+        let left = vm.peek_l(this, LEFT) - i64.wrap(bytes.len())
+        vm.put_l(this, LEFT, left)
+        return
+    }
+    // Every chunk that's full goes, and the rest is kept.
+    var full: List<List<u8>> = []
+    if let Bytes(xs) = mut vm.objects[this.page()].value[this.slot()].data {
+        var from = 0usize
+        while xs.len() + bytes.len() - from >= CHUNK {
+            let to = from + CHUNK - xs.len()
+            var chunk = xs.map(|b| u8.wrap(b))
+            chunk.extend(bytes[from..to].copy())
+            full.push(as_chunk(chunk))
+            xs.clear()
+            from = to
+        }
+        xs.extend(bytes[from..].map(|b| i8.wrap(b)))
+    }
+    if not full.is_empty() { try send(mut vm, connection, full) }
+}
+
+//@ sun/net/httpserver/PlaceholderOutputStream.write(I)V
+//~ pausable
+pub fn write(vm: mut Vm, this: Ref, b: i32) ! Thrown {
+    if not vm.goes_on() {
+        try vm.not_null(this)
+        try check_write(mut vm, this, 1)
+    }
+    let connection = try connection_of(vm, this)
+    let number = vm.peek_l(connection, NUMBER)
+    try make_room(mut vm, number)
+    try write_some(mut vm, this, [u8.wrap(b)])
+}
+
+//@ sun/net/httpserver/PlaceholderOutputStream.write([B)V
+//~ pausable
+pub fn write_all(vm: mut Vm, this: Ref, from: Ref) ! Thrown {
+    let n = try vm.array_length(from)
+    try write_part(mut vm, this, from, 0, n)
+}
+
+//@ sun/net/httpserver/PlaceholderOutputStream.write([BII)V
+//~ pausable
+pub fn write_part(vm: mut Vm, this: Ref, from: Ref, off: i32, len: i32) ! Thrown {
+    var at = off
+    if let f = vm.back_to(ANSWER_FRAME) {
+        at = i32.wrap(f.prims[0])
+    } else {
+        try vm.not_null(this)
+        let size = try vm.array_length(from)
+        try check_range(mut vm, off, len, size)
+        try check_write(mut vm, this, len)
+    }
+    let connection = try connection_of(vm, this)
+    while at < off + len {
+        let number = vm.peek_l(connection, NUMBER)
+        if let err(e) = make_room(mut vm, number) {
+            fail vm.leave(e, ANSWER_FRAME, [], [i64(at)])
+        }
+        let ends = (off + len).min(at.saturating_add(PIECE))
+        var part: List<u8> = []
+        if let Bytes(xs) = vm.objects[from.page()].value[from.slot()].data {
+            part = xs[usize.wrap(at)..usize.wrap(ends)].map(|b| u8.wrap(b))
+        }
+        try write_some(mut vm, this, part)
+        at = ends
+    }
+}
+
+//@ sun/net/httpserver/PlaceholderOutputStream.flush()V
+pub fn flush(vm: mut Vm, this: Ref) ! Thrown {
+    let connection = try connection_of(vm, this)
+    if vm.peek_i(this, KIND) == NOT_YET {
+        fail io(mut vm, "response headers not sent yet")
+    }
+    if vm.peek_i(this, KIND) == CHUNKS and vm.peek_i(this, IS_SHUT_OUT) == 0 {
+        try send_chunk(mut vm, this, connection)
+    }
+    try let_go(mut vm, connection)
+}
+
+//@ sun/net/httpserver/PlaceholderOutputStream.close()V
+pub fn shut_output(vm: mut Vm, this: Ref) ! Thrown {
+    let ex = try vm.get_r(this, OF)
+    let kind = vm.peek_i(this, KIND)
+    if kind == NOT_YET {
+        fail io(mut vm, "response headers not sent yet")
+    }
+    if vm.peek_i(this, IS_SHUT_OUT) != 0 {
+        return
+    }
+    let connection = vm.peek_r(ex, CONNECTION)
+    if kind == FIXED and vm.peek_l(this, LEFT) > 0 {
+        abort(mut vm, ex)
+        fail io(mut vm, "insufficient bytes written")
+    }
+    vm.put_i(this, IS_SHUT_OUT, 1)
+    if kind == CHUNKS {
+        if let err(e) = send_chunk(mut vm, this, connection) {
+            abort(mut vm, ex)
+            fail e
+        }
+        if let err(e) = send(mut vm, connection, ["0\r\n\r\n".to_bytes()]) {
+            abort(mut vm, ex)
+            fail e
+        }
+    }
+    end(mut vm, ex)
+}
+
+// The exchange itself.
+
+//@ com/sun/net/httpserver/HttpExchange.<init>()V
+pub fn exchange_init(_this: Ref) {
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getRequestHeaders()Lcom/sun/net/httpserver/Headers;
+pub fn request_headers(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ASKED)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getResponseHeaders()Lcom/sun/net/httpserver/Headers;
+pub fn response_headers(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ANSWER)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getRequestURI()Ljava/net/URI;
+pub fn get_address(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, ADDRESS)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getRequestMethod()Ljava/lang/String;
+pub fn get_method(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, METHOD)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getProtocol()Ljava/lang/String;
+pub fn get_protocol(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PROTOCOL)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getHttpContext()Lcom/sun/net/httpserver/HttpContext;
+pub fn get_context(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, CONTEXT)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getPrincipal()Lcom/sun/net/httpserver/HttpPrincipal;
+pub fn get_principal(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, PRINCIPAL)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getResponseCode()I
+pub fn get_code(vm: Vm, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, CODE)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getRemoteAddress()Ljava/net/InetSocketAddress;
+pub fn get_remote(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return vm.peek_r(try vm.get_r(this, CONNECTION), PEER)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getLocalAddress()Ljava/net/InetSocketAddress;
+pub fn get_local(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return vm.peek_r(try vm.get_r(this, CONNECTION), HERE)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getRequestBody()Ljava/io/InputStream;
+pub fn get_input(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, INPUT)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getResponseBody()Ljava/io/OutputStream;
+pub fn get_output(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, OUTPUT)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.setStreams(Ljava/io/InputStream;Ljava/io/OutputStream;)V
+pub fn set_streams(vm: mut Vm, this: Ref, from: Ref, to: Ref) ! Thrown {
+    try vm.not_null(this)
+    if from != NULL {
+        vm.put_r(this, INPUT, from)
+    }
+    if to != NULL {
+        vm.put_r(this, OUTPUT, to)
+    }
+}
+
+// The attributes are the context's, whose documentation says that every exchange sees them.
+
+const CONTEXT_ATTRIBUTES: usize = 3
+
+fn name_check(vm: mut Vm, name: Ref) ! Thrown {
+    if name == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "null name parameter")
+    }
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.getAttribute(Ljava/lang/String;)Ljava/lang/Object;
+pub fn get_attribute(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let all = vm.peek_r(try vm.get_r(this, CONTEXT), CONTEXT_ATTRIBUTES)
+    try name_check(mut vm, name)
+    return try map_get(mut vm, all, name)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.setAttribute(Ljava/lang/String;Ljava/lang/Object;)V
+pub fn set_attribute(vm: mut Vm, this: Ref, name: Ref, value: Ref) ! Thrown {
+    let all = vm.peek_r(try vm.get_r(this, CONTEXT), CONTEXT_ATTRIBUTES)
+    try name_check(mut vm, name)
+    _ = try map_put(mut vm, all, name, value)
+}
+
+//@ sun/net/httpserver/HttpExchangeImpl.close()V
+pub fn close(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if has(vm, this, HAS_ENDED) {
+        return
+    }
+    if not has(vm, this, IS_SENT) {
+        // There's no answer to end, so all it can do is hang up.
+        abort(mut vm, this)
+        return
+    }
+    let from = vm.peek_r(this, INPUT)
+    let to = vm.peek_r(this, OUTPUT)
+    if let err(e) = close_both(mut vm, from, to) {
+        if e.passes() {
+            fail e
+        }
+        _ = vm.caught(e)
+        abort(mut vm, this)
+    }
+}
+
+fn close_both(vm: mut Vm, from: Ref, to: Ref) ! Thrown {
+    try (vm.hooks.close)(mut vm, from)
+    try (vm.hooks.close)(mut vm, to)
+}

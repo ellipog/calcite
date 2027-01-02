@@ -124,6 +124,9 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_enchantment_seed(player)` | A semente com que uma mesa de encantamentos cria as ofertas deste jogador, como estava no início da chamada. | `wrong_phase` se o retrato do jogador não estiver disponível. `out_of_region`, `stale_handle`. |
 | `player_advancement_done(player, id)` | Se o jogador concluiu um progresso como `minecraft:story/root`. Retorna `false` apenas se o progresso existir e estiver incompleto. | `bad_argument` se o ID for inválido e `not_found` se o progresso não existir. `wrong_phase` se o retrato do jogador não estiver disponível. `out_of_region`, `stale_handle`. |
 | `player_advancement(player, id)` | A situação do jogador em um progresso, com o momento de cada critério. `AdvancementProgress.read` a interpreta: veja [Progressos](#advancements). | `bad_argument`, `not_found`, `budget_exceeded`, `unsupported`, `out_of_region`, `stale_handle`. |
+| `advancement_ids()`, `advancement_read(id)` | O ID de cada progresso, e o que um deles é: nome, critérios e requisitos, onde fica na árvore e como aparece. Escopo do servidor com `whole_world`. Em uma região, `advancement_list` e `advancement_info` dizem o mesmo: consulte [Progressos](#advancements). | `not_found` se o progresso não existir, `wrong_phase` em qualquer outro escopo. |
+| `advancement_load(id, json, keep)`, `advancement_remove(id)` | Adicionar um progresso com o servidor em execução, e tirá-lo do que o mundo guarda. Ele está lá na hora, então uma chamada pode adicioná-lo, concedê-lo e tirá-lo, e o jogador vê o aviso. Ele some com `/reload` ou uma reinicialização, a menos que `keep` faça o mundo guardá-lo. Escopo do servidor com `whole_world` e `world_write`. | `conflict` se o ID já estiver em uso, `bad_argument` se não for um progresso, `wrong_phase` em qualquer outro escopo. |
+| `player_advancement_read(player, id)`, `player_advancement_change(player, id, criterion, grant)` | Até onde o jogador chegou em um progresso, com o momento em que obteve cada critério, e conceder ou retirar um critério. Escopo do servidor com `whole_world`. | `not_found` se o progresso não existir, `stale_handle`, `wrong_phase` em qualquer outro escopo. |
 | `player_entity(player)` | A `Entity` do jogador, para `entity_snapshot`. Renascer, mudar de mundo ou sair a torna obsoleta. | `unsupported` antes de a entidade do jogador existir. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | O inventário do jogador, para esta chamada. Veja [Inventários](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | O índice do slot da barra rápida selecionado pelo jogador, de `0` a `8` (igual aos slots da barra rápida em `player_inventory`). | `out_of_region`, `stale_handle`. |
@@ -220,6 +223,31 @@ Um plugin nativo também pode mudar a situação em sua [instância live](live-i
 `calcite.experience` faz as contas. `spendable(xp)` dá os pontos que um jogador pode gastar, `to_reach(level)` os necessários para chegar a um nível, `needed(level)` os de um nível até o próximo e `from_points(points)` o `ExperienceStatus` que eles formam. `spend(ctx, player, points)` cobra os pontos só se o jogador puder pagar e diz se cobrou. Chame-a uma única vez por jogador em cada chamada, pois ela não vê alterações ainda pendentes. `drop_points(ctx, world, at, points)` solta orbes nesse valor.
 
 Um teleporte dispara `"player_teleport"` com sua `cause`: um comando, uma pérola do Ender, uma fruta do coro, um portal ou um plugin.
+
+## Jogadores sem cliente {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` cria um jogador com quem ninguém joga, para um plugin com `whole_world` e `world_write`. `with` é um compound NBT: `at`, o lugar dele como três doubles, e, se houver, `yaw`, `pitch`, `textures` e `signature` da skin, `options`, um compound com o que a ação desse nome recebe, e `address` e `port`, de onde `get_client` dirá depois que ele vem.
+
+É um jogador como qualquer outro: está na lista e no mundo, os mobs vão atrás dele, e ele conta para dormir e para `max-players`, embora um servidor cheio tenha lugar para ele. Os chunks ao redor continuam carregados. Não há login, então nenhum banimento nem a lista de permissões é consultada, e ele começa do zero a cada vez, sem nada salvo além das estatísticas e dos progressos. Um jogador real pode ter o mesmo nome. Nesse caso, `player_by_name` e os comandos encontram quem chegou primeiro.
+
+Todos o veem entrar. `"player_join"` vem quando a chamada termina. Para distinguir esses jogadores dos outros, procure `made` no que a [consulta](entities.md#looks) `get_client` responde.
+
+Seu plugin dá a eles os ticks, no máximo um por tick. Sem isso, eles ficam parados, também no ar:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+Nesse tick eles caem, nadam e são empurrados. Com `forward`, andam. `click` faz com que usem, batam e cavem, `options` define o que um cliente diria de si mesmo, como a distância de visão, e `leave` faz com que saiam. O [guia de entidades](entities.md#acts) lista o que cada uma recebe. Eles não sofrem dano de queda a menos que seu plugin o cause, e nunca disparam `"player_move"` nem `"player_slot_change"`, pois esses vêm de um cliente.
+
+Eles saem quando seu plugin é desativado ou recarregado, e antes de uma reinicialização a quente. Pode haver 1000 ao mesmo tempo.
 
 ## Banimentos de jogadores {#player-bans}
 
@@ -329,6 +357,33 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 A partir da API 1.112, um plugin com `world_write` pode dar a um jogador da sua região uma trégua com um time do placar. Por exemplo, `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` permite que o visitante passe pelos guardas. As criaturas e os suportes de armadura desse time contam como aliados nas verificações do jogo, inclusive ao escolher alvos e em ataques de varredura. A maioria dos mobs que já perseguem o jogador desiste. Eles não revidam se o jogador os ferir, e os animais de estimação do jogador não participam da trégua. O time do jogador, o PvP e as regras de dano direto continuam iguais. Se o time não existir, a regra só terá efeito quando houver um time com esse nome.
 
 Use uma chave de até 128 bytes no espaço de nomes do plugin. Reutilizar a chave substitui a regra. Um jogador pode ter quatro regras ao mesmo tempo, somando as de todos os plugins. A quinta retorna `budget_exceeded`. Versões futuras podem permitir mais. `player_ally_rules(player)` retorna suas regras em um composto NBT no formato de rede, como `{"camp:visit": {team: "keepers"}}`, incluindo edições pendentes nesta chamada. Versões futuras podem acrescentar campos. `player_remove_ally_rule(player, key)` remove uma regra. Se a chamada falhar, as alterações serão descartadas. As regras expiram quando o jogador se desconecta, o plugin é desativado ou recarregado ou o servidor reinicia.
+
+## O placar, as listas e as configurações {#the-scoreboard-the-lists-and-the-settings}
+
+Elas precisam de um manifesto com a API 1.193. O que mudam é mudado quando a chamada termina, e as leituras não têm isso antes. As mudanças são para a instância global, e `access_read` e `server_settings` funcionam também em uma região.
+
+| Chamada | O que faz | Erros possíveis |
+| --- | --- | --- |
+| `scoreboard_read()` | O placar do mundo como o NBT que o jogo salva: `Objectives`, `PlayerScores`, `DisplaySlots` e `Teams`. Só para um plugin com `whole_world`. | `wrong_phase` para os outros. |
+| `scoreboard_change(changes)` | Faz uma lista de mudanças em ordem, sem dizer nada no chat. Cada uma é um composto com um `op` da tabela abaixo. Precisa de `world_write`. | `bad_layout` se não for uma lista de compostos. |
+| `access_read(list)` | Os operadores, a lista de permissões, os banimentos de jogadores ou os de IP, conforme `AccessList`. Precisa de `moderation`. | `bad_argument` para outra lista. |
+| `access_change(list, entry, add)` | Adiciona uma entrada, sobre a que houver, ou a remove, e salva a lista. `uuid`, ou `ip`, diz de quem é. Ninguém é avisado nem desconectado. Precisa de `moderation`. | `bad_argument` sem um `uuid` ou `ip` válido. |
+| `server_settings()` | As configurações com que o servidor funciona agora, pelos nomes em `server.properties`. | |
+| `server_set_setting(name, value)` | Muda uma configuração e a grava em `server.properties`. Precisa de `console`. | `not_found` para uma que exige reinício. `bad_argument` para um valor que ela não pode ter. |
+
+O que não está em uma mudança fica como está, e um objetivo ou uma equipe que não existe é criado. Um composto vazio tira um `format` ou o `display_name` de uma pontuação.
+
+| `op` | Campos |
+| --- | --- |
+| `objective` | `name`, `criteria` para um novo, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, como `sidebar`, e `objective`, vazio para não mostrar nenhum |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format`, e `locked` 0 para destravar um trigger |
+| `reset` | `holder`, e `objective`, vazio para todos |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` de 0 a 15 ou -1 para nenhuma, `friendly_fire`, `see_friendly_invisibles`, e `name_tags`, `death_messages` e `collision` como o jogo os numera, 0 para sempre e 1 para nunca |
+| `remove_team` | `name` |
+| `join` | `holder`, e o `name` da equipe |
+| `leave` | `holder` |
 
 ## Títulos, alimento e livros {#titles-food-and-books}
 

@@ -1,0 +1,283 @@
+/// The scoreboards that plugins made for Paper give players (D3146), as the server shows them: each is a scoreboard like the world's own, with the same packets, which
+/// only go to who has it. `plugin.boards` has who has which, and what those plugins change.
+module server.given_boards
+
+import chat.component.{Component}
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import protocol.play.{ClientboundResetScore, ClientboundSetDisplayObjective, ClientboundSetObjective, ClientboundSetPlayerTeam, ClientboundSetScore, NumberFormat, ObjectiveBody, ScoreValue, TeamBody, TeamParams}
+import server.plugin_state.{format_in, number_in, objective_with, team_with, text_in}
+import world.scoreboard.{Change, Objective, ScoreSent, Scoreboard, Team, format_on_wire, slot_of}
+
+/// How many ticks one waits for a player who isn't in the world yet.
+const MOST_WAITS: i32 = 200
+
+pub struct GivenBoards {
+    boards: Map<u64, Scoreboard> = Map<u64, Scoreboard>()
+    /// Who has one: their place among the connections, which connection that is, and who.
+    pub seen: List<(usize, u64, Uuid)> = List<(usize, u64, Uuid)>()
+    /// Whether the game counts something for an objective of one of them, such as health or kills.
+    pub counts: bool = false
+    /// Who's to have one once they're in the world, with its number, 0 for the world's, and for how many ticks that has been so.
+    pub waiting: List<(Uuid, u64, i32)> = List<(Uuid, u64, i32)>()
+    // What the game has counted since it was last taken, by board: the packets, and the same as plugins are told.
+    counted: List<(u64, List<BoardPacket>, List<Tag>)> = List<(u64, List<BoardPacket>, List<Tag>)>()
+}
+
+// A change of the board whose criteria the game follows by itself.
+fn is_counted(criteria: String) -> bool {
+    return criteria != "dummy" and criteria != "trigger"
+}
+
+/// One packet about a scoreboard.
+pub enum BoardPacket {
+    Objective(ClientboundSetObjective)
+    Display(ClientboundSetDisplayObjective)
+    Score(ClientboundSetScore)
+    Reset(ClientboundResetScore)
+    Team(ClientboundSetPlayerTeam)
+}
+
+// `ClientboundSetPlayerTeamPacket.Parameters` of `t` (CAL-164).
+pub fn team_params(t: Team) -> TeamParams {
+    return TeamParams { display_name: t.display_name.copy(), prefix: t.prefix.copy(), suffix: t.suffix.copy(), name_tags: t.name_tags, collision: t.collision, color: t.color, options: t.options() }
+}
+
+// A number format as it's saved, as it's sent, where there's one (CAL-164).
+pub fn wire_format(saved: Tag?) -> NumberFormat? {
+    let (kind, payload) = format_on_wire(saved) else return none
+    return some(NumberFormat { kind: kind, payload: payload })
+}
+
+fn score_packet(s: ScoreSent) -> BoardPacket {
+    return BoardPacket.Score(ClientboundSetScore { owner: s.owner.copy(), objective: s.objective.copy(), value: ScoreValue { value: s.value, display: s.display.copy(), format: wire_format(s.format.copy()) } })
+}
+
+/// The packets that tell a client of these changes.
+pub fn change_packets(changes: List<Change>) -> List<BoardPacket> {
+    return changes.map(|c| match c {
+        Change.Objective(o, method) => BoardPacket.Objective(ClientboundSetObjective { name: o.name.copy(), body: ObjectiveBody { method: method, display_name: o.display_name.copy(), hearts: o.hearts, format: wire_format(o.format.copy()) } }),
+        Change.Display(slot, name) => BoardPacket.Display(ClientboundSetDisplayObjective { slot: i32.wrap(slot), objective: name.copy() ?? String() }),
+        Change.Score(s) => BoardPacket.Score(ClientboundSetScore { owner: s.owner.copy(), objective: s.objective.copy(), value: ScoreValue { value: s.value, display: s.display.copy(), format: wire_format(s.format.copy()) } }),
+        Change.Reset(owner, objective) => BoardPacket.Reset(ClientboundResetScore { owner: owner.copy(), objective: objective.copy() }),
+    })
+}
+
+/// `updateEntireScoreboard` (CAL-164): each team, with its players, as `createAddOrModifyPacket` adds it, then each objective a display slot shows, by the slots'
+/// IDs, the first time it comes up, as `getStartTrackingPackets` starts it: the objective, each slot showing it, then each of its scores, by holder.
+pub fn board_packets(b: Scoreboard) -> List<BoardPacket> {
+    var out = List<BoardPacket>()
+    for (name, t) in b.teams {
+        var players = List<String>()
+        for p in t.players { players.push(p.copy()) }
+        out.push(BoardPacket.Team(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 0, params: some(team_params(t)), players: players } }))
+    }
+    for shown in shown_objectives(b) {
+        let o = b.objectives[shown].copy()
+        out.push(BoardPacket.Objective(ClientboundSetObjective { name: shown.copy(), body: ObjectiveBody { method: 0, display_name: o.display_name.copy(), hearts: o.hearts, format: wire_format(o.format) } }))
+        for slot in 0..b.display.len() {
+            if b.display[slot] == some(shown.copy()) { out.push(BoardPacket.Display(ClientboundSetDisplayObjective { slot: i32.wrap(slot), objective: shown.copy() })) }
+        }
+        for s in b.scores_of(shown.copy()) { out.push(score_packet(s)) }
+    }
+    return out
+}
+
+// The objectives a display slot shows, which are those a client knows of, each once by the slots' IDs.
+fn shown_objectives(b: Scoreboard) -> List<String> {
+    var out = List<String>()
+    for name in b.display {
+        if let shown = name { if not out.contains(shown) { out.push(shown.copy()) } }
+    }
+    return out
+}
+
+/// The packets that take a board away from a client: its objectives and then its teams, as Paper sends them (round 222).
+pub fn removal_packets(b: Scoreboard) -> List<BoardPacket> {
+    var out = List<BoardPacket>()
+    for shown in shown_objectives(b) {
+        out.push(BoardPacket.Objective(ClientboundSetObjective { name: shown.copy(), body: ObjectiveBody { method: 1, display_name: Tag.Str(String()) } }))
+    }
+    for (name, _) in b.teams { out.push(BoardPacket.Team(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 1 } })) }
+    return out
+}
+
+// One change of a board, as `scoreboard_change` has it, and the packets it takes.
+fn apply(b: mut Scoreboard, c: JavaHashMap<String, Tag>, out: mut List<BoardPacket>) {
+    let name = text_in(c, "name") ?? String()
+    let holder = text_in(c, "holder") ?? String()
+    let objective = text_in(c, "objective") ?? String()
+    match text_in(c, "op") ?? String() {
+        "objective" => {
+            if name.is_empty() { return }
+            if let had = b.objective(name.copy()) {
+                let now = objective_with(had.copy(), c)
+                if now.display_name != had.display_name { out.extend(change_packets(b.set_display_name(name.copy(), now.display_name.copy()))) }
+                if now.hearts != had.hearts { out.extend(change_packets(b.set_hearts(name.copy(), now.hearts))) }
+                if now.auto_update != had.auto_update { out.extend(change_packets(b.set_auto_update(name.copy(), now.auto_update))) }
+                if now.format != had.format { out.extend(change_packets(b.set_format(name.copy(), now.format.copy()))) }
+                return
+            }
+            let criteria = text_in(c, "criteria") ?? String("dummy")
+            let made = Objective { name: name.copy(), criteria: criteria.copy(), display_name: Component.literal(name.copy()).to_nbt(), hearts: criteria == "health" }
+            b.create(objective_with(made, c))
+        },
+        "remove_objective" => if b.objective(name.copy()) != none { out.extend(change_packets(b.remove(name.copy()))) },
+        "display" => {
+            let slot = slot_of(text_in(c, "slot") ?? String()) else return
+            let shows: String? = if objective.is_empty() { none } else { some(objective.copy()) }
+            if shows != none and b.objective(objective.copy()) == none { return }
+            out.extend(change_packets(b.set_display(slot, shows)))
+        },
+        "score" => {
+            if holder.is_empty() or b.objective(objective.copy()) == none { return }
+            var had_format: Tag? = none
+            if let by_holder = b.scores.find(holder) {
+                if let had = by_holder.find(objective) { had_format = had.format.copy() }
+            }
+            var fresh = b.touch(holder.copy(), objective.copy())
+            var sent = List<Change>()
+            if let n = number_in(c, "value") {
+                let (told, is_sent) = b.set_value(holder.copy(), objective.copy(), i32.wrap(n), none, fresh)
+                if is_sent { fresh = false }
+                sent.extend(told)
+            }
+            if let t = c.find(String("display_name")) {
+                let (told, is_sent) = b.set_score_display(holder.copy(), objective.copy(), format_in(t), fresh)
+                if is_sent { fresh = false }
+                sent.extend(told)
+            }
+            if let t = c.find(String("format")) {
+                let next = format_in(t)
+                if fresh or next != had_format {
+                    sent.extend(b.set_score_format(holder.copy(), objective.copy(), next))
+                    fresh = false
+                }
+            }
+            if number_in(c, "locked") == some(0) {
+                let told = b.unlock(holder.copy(), objective.copy(), fresh)
+                if not told.is_empty() { fresh = false }
+                sent.extend(told)
+            }
+            if not sent.is_empty() { out.extend(change_packets([sent[sent.len() - 1].copy()])) }
+        },
+        "reset" => out.extend(change_packets(if objective.is_empty() { b.reset_all(holder.copy()) } else { b.reset_one(holder.copy(), objective.copy()) })),
+        "team" => {
+            if name.is_empty() { return }
+            let is_new = not b.teams.contains(name)
+            if is_new { b.add_team(name.copy()) }
+            let t = team_with(b.teams[name].copy(), c)
+            b.change_team(t.copy())
+            out.push(BoardPacket.Team(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: if is_new { 0 } else { 2 }, params: some(team_params(t)) } }))
+        },
+        "remove_team" => {
+            if not b.teams.contains(name) { return }
+            b.remove_team(name.copy())
+            out.push(BoardPacket.Team(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 1 } }))
+        },
+        "join" | "leave" => {
+            let joins = text_in(c, "op") == some("join")
+            if holder.is_empty() or (joins and not b.teams.contains(name)) { return }
+            if joins and b.team_name(holder.copy()) == some(name.copy()) { return }
+            if let left = b.leave_team(holder.copy()) { out.push(BoardPacket.Team(ClientboundSetPlayerTeam { name: left, body: TeamBody { method: 4, players: [holder.copy()] } })) }
+            if joins {
+                _ = b.join_team(holder.copy(), name.copy())
+                out.push(BoardPacket.Team(ClientboundSetPlayerTeam { name: name.copy(), body: TeamBody { method: 3, players: [holder.copy()] } }))
+            }
+        },
+        _ => {},
+    }
+}
+
+impl GivenBoards {
+    pub fn is_empty(self) -> bool {
+        return self.boards.is_empty() and self.seen.is_empty() and self.waiting.is_empty()
+    }
+
+    /// Changes the board with this number, and gives the packets for who has it. One that isn't here yet is a new one.
+    pub fn change(mut self, number: u64, changes: List<Tag>) -> List<BoardPacket> {
+        if not self.boards.contains(number) { self.boards.insert(number, Scoreboard.fresh()) }
+        var out = List<BoardPacket>()
+        for t in changes {
+            let Tag.Compound(c) = t else continue
+            apply(mut self.boards[number], c, mut out)
+        }
+        self.look_what_counts()
+        return out
+    }
+
+    /// Nobody has this one any more.
+    pub fn take_out(mut self, number: u64) {
+        _ = self.boards.remove(number)
+        self.look_what_counts()
+    }
+
+    fn look_what_counts(mut self) {
+        self.counts = false
+        for (_, b) in self.boards { if b.added.any(|name| is_counted(b.objectives[name].criteria)) { self.counts = true } }
+    }
+
+    pub fn has(self, number: u64) -> bool {
+        return self.boards.contains(number)
+    }
+
+    pub fn packets(self, number: u64) -> List<BoardPacket> {
+        return if let b = self.boards.find(number) { board_packets(b) } else { [] }
+    }
+
+    pub fn removal(self, number: u64) -> List<BoardPacket> {
+        return if let b = self.boards.find(number) { removal_packets(b) } else { [] }
+    }
+
+    /// What each display slot shows on it.
+    pub fn display(self, number: u64) -> List<String?> {
+        return if let b = self.boards.find(number) { b.display.copy() } else { [] }
+    }
+
+    /// The team `who` is in on it.
+    pub fn team_name(self, number: u64, who: String) -> String? {
+        return if let b = self.boards.find(number) { b.team_name(who) } else { none }
+    }
+
+    /// Counts `count` more for the objectives of this criteria, or has them be `value`, as `Scoreboard.forAllObjectives` does for the world's. What comes of it
+    /// waits for `take_counted`.
+    pub fn count(mut self, criteria: String, holder: String, shown: Tag?, count: i32, value: i32?) {
+        if not self.counts { return }
+        var numbers = List<u64>()
+        for (number, _) in self.boards { numbers.push(number) }
+        for number in numbers {
+            let sent = match value {
+                some(v) => self.boards[number].set_for(criteria, holder, shown, v),
+                none => self.boards[number].add_for(criteria, holder, shown, count),
+            }
+            if sent.is_empty() { continue }
+            var told = List<Tag>()
+            for s in sent {
+                var m = JavaHashMap<String, Tag>()
+                m.insert(String("op"), Tag.Str("score"))
+                m.insert(String("holder"), Tag.Str(s.owner.copy()))
+                m.insert(String("objective"), Tag.Str(s.objective.copy()))
+                m.insert(String("value"), Tag.Int(s.value))
+                told.push(Tag.Compound(m))
+            }
+            self.counted.push((number, sent.map(|s| score_packet(s)), told))
+        }
+    }
+
+    pub fn take_counted(mut self) -> List<(u64, List<BoardPacket>, List<Tag>)> {
+        let all = self.counted.copy()
+        self.counted.clear()
+        return all
+    }
+
+    /// One more tick for who's waited for, and who has been for too long.
+    pub fn wait_on(mut self) -> List<Uuid> {
+        var late = List<Uuid>()
+        for w in mut self.waiting {
+            w.2 += 1
+            if w.2 > MOST_WAITS { late.push(w.0) }
+        }
+        self.waiting.retain(|w| w.2 <= MOST_WAITS)
+        return late
+    }
+}

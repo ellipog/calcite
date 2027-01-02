@@ -1,0 +1,1192 @@
+module rig.judge.stage
+
+// The server and its two players, Ann and Bob, and the steps they're put through. A step is a few
+// things done at once, and ends when what they led to has come: once nothing that's written down
+// has come for some of the server's own ticks. The server's ticks are counted by its answers to
+// the bots, one a tick, so a slow machine only makes a step longer.
+//
+// What came goes to the recording, a JSON object a line, with the step it belongs to:
+//
+//     {"step": "12 Ann types /home", "do": ["command", "Ann", "home"]}   what was done
+//     {"step": ..., "t": 3, "bot": "Ann", "packet": "system_chat", ...}   an event, `t` ticks in
+//     {"step": ..., "bot": "Ann", "see": "slot 4", "now": ...}            a state that changed
+//     {"step": ..., "log": "...", "level": "INFO"}                       a line of the console
+//     {"step": ..., "network": "looked up example.org"}                  what a plugin tried
+
+import nbt.snbt
+import rig.judge.box.{Pen, Witness, collect}
+import rig.judge.client.{Bot}
+import rig.judge.decode.{Decoder, Line, clicks, plain}
+import std.fs
+import std.json.{Json, parse}
+import std.net.{Event, Net}
+import std.process.{Child, Command, Stdio}
+import std.regex.{Regex}
+import std.time.{Instant, Timestamp}
+import world.digging.{ABORT_DESTROY_BLOCK, DROP_ALL_ITEMS, DROP_ITEM, RELEASE_USE_ITEM, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND}
+import world.pos.{BlockPos}
+
+const SECOND: u64 = 1000000000
+const TICK: u64 = 50000000
+
+// How long a player waits for the server's answer to a tick before it goes on with its own.
+const PATIENCE: u64 = 250000000
+
+// How long the server may say nothing before the time that passes is counted as ticks anyway.
+const SILENCE: u64 = 30000000000
+
+// How many ticks a step may go on past what it asked for, when something keeps coming.
+const MOST: i64 = 60
+
+// How long a step may take whatever happens.
+const STEP_LIMIT: u64 = 120000000000
+
+// The most lines written down in one step.
+const MOST_LINES: usize = 50000
+
+// The most ticks a step waits for a player who's on their way into a world.
+const LOADING: i64 = 300
+
+// How large a server's folder may get, in bytes.
+const MOST_DISK: i64 = 3221225472
+
+/// Where the two players stand between the steps, and which way they look.
+pub const HOMES: [(f64, f64, f64, f64, f64); 2] = [(8.5, -60.0, 8.5, 0.0, 0.0), (12.5, -60.0, 8.5, 0.0, 0.0)]
+
+/// What's done in a step, and how long it's waited for.
+pub struct Step {
+    pub key: String
+    /// Each a verb and what goes with it: see `Stage.perform`.
+    pub acts: List<List<String>>
+    /// The ticks without anything new that end it, and the least it lasts.
+    pub quiet: i64 = 10
+    pub least: i64 = 0
+    /// When it ended the first time, in ticks since the server's start. It doesn't end sooner on
+    /// another server, so what a plugin makes players wait for is over at the same step.
+    pub until: i64 = 0
+}
+
+impl Step {
+    pub fn to_json(self) -> Json {
+        var acts = List<Json>()
+        for a in self.acts {
+            var words = List<Json>()
+            for w in a {
+                words.push(Json.Str(w.copy()))
+            }
+            acts.push(Json.Array(words))
+        }
+        var m = Line()
+        m.insert("key", Json.Str(self.key.copy()))
+        m.insert("do", Json.Array(acts))
+        m.insert("quiet", Json.Int(self.quiet))
+        m.insert("least", Json.Int(self.least))
+        m.insert("until", Json.Int(self.until))
+        return Json.Object(m)
+    }
+
+    pub fn from_json(j: Json) -> Step {
+        var acts = List<List<String>>()
+        if let Json.Array(list) = j.get("do") ?? Json.Null {
+            for a in list {
+                var words = List<String>()
+                if let Json.Array(ws) = a {
+                    for w in ws {
+                        words.push(w.as_str() ?? String())
+                    }
+                }
+                acts.push(words)
+            }
+        }
+        return Step { key: (j.get("key") ?? Json.Null).as_str() ?? String(), acts: acts, quiet: (j.get("quiet") ?? Json.Null).as_i64() ?? 10, least: (j.get("least") ?? Json.Null).as_i64() ?? 0, until: (j.get("until") ?? Json.Null).as_i64() ?? 0 }
+    }
+}
+
+// The patterns text is looked through with.
+struct Patterns {
+    prefix: Regex
+    escape: Regex
+    promise: Regex
+}
+
+pub struct Stage {
+    net: Net
+    pen: Pen
+    program: List<String>
+    port: u16
+    /// How many seconds a server may take to start.
+    pub patience: u64 = 300
+    decoder: Decoder
+    witness: Witness
+    // What a play that follows a plan was offered to type: texts with a command in them, and what
+    // completion gave for each beginning, the last of which is `asking`. With what stands in for
+    // each word a server had made up when the plan was made.
+    said: List<String> = []
+    asked: Map<String, List<String>> = Map<String, List<String>>()
+    asking: String = String()
+    became: Map<String, String> = Map<String, String>()
+    // How many texts there had been when each such word was taken, and how many aren't kept.
+    taken: Map<String, usize> = Map<String, usize>()
+    dropped: usize = 0
+    child: Child? = none
+    pub bots: List<Bot?> = []
+    // Ann's and Bob's last tick by the server's count, and when they last had one.
+    ticked: List<i64> = [0, 0]
+    last: List<u64> = [0, 0]
+    // How often each has failed to join since they last did, and the step they try again at.
+    failed: List<i32> = [0, 0]
+    again: List<i32> = [0, 0]
+    start: Instant
+    limit: u64
+    /// The server's ticks, counted from the start.
+    pub clock: i64 = 0
+    last_tick: u64 = 0
+    began: u64 = 0
+    pub began_tick: i64 = 0
+    // When each kind of thing last came, and the ticks it came in this step.
+    heard: Map<String, i64> = Map<String, i64>()
+    often: Map<String, List<i64>> = Map<String, List<i64>>()
+    // The kinds that come all the time, which a step doesn't wait out.
+    background: List<String> = []
+    // The folder the recording goes to: what happened is in `play.jsonl`, and the files a server
+    // has written, each time they're looked at, in `files-NAME.jsonl`.
+    out: String
+    // The program that lists the files, as the box names it.
+    lister: List<String>
+    pub now_in: String = String()
+    pub steps: i32 = 0
+    /// What was written down in the step.
+    pub lines: List<Line> = []
+    // How often each of the step's particles came.
+    particles: Map<String, i32> = Map<String, i32>()
+    /// Whether a text that promises something in a few seconds makes a step longer.
+    pub scouting: bool = false
+    least: i64 = 0
+    up: bool = false
+    // The tick the server was ready at.
+    started: i64 = 0
+    // When the server said it's stopping, if it has.
+    ending: u64? = none
+    // How the last hot restart went, once the server has said it: whether the new process has the
+    // players.
+    handed: bool? = none
+    // Who did the last thing and by which way, and the tick it's surely done at.
+    way: String = String()
+    free: i64 = 0
+    patterns: Patterns
+    weighed: u64 = 0
+    /// Why it can't go on: the server ended, or time ran out.
+    pub gone: String? = none
+}
+
+// A word's runs of letters and digits, and each letter between them.
+fn pieces(text: String) -> List<String> {
+    var out = List<String>()
+    var run = String()
+    for r in text.runes() {
+        if (r >= '0' and r <= '9') or (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z') {
+            run.push(r)
+            continue
+        }
+        if not run.is_empty() {
+            out.push(run)
+            run = String()
+        }
+        out.push("{r}")
+    }
+    if not run.is_empty() {
+        out.push(run)
+    }
+    return out
+}
+
+fn has_digit(text: String) -> bool {
+    for r in text.runes() {
+        if r >= '0' and r <= '9' {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether two words may have been made up in the same way: as numbers, or as long as each other,
+// and so with each run in them, such as those of a random ID.
+fn alike(code: String, other: String) -> bool {
+    let a = pieces(code)
+    let b = pieces(other)
+    if a.len() != b.len() or (has_digit(code) and not has_digit(other)) {
+        return false
+    }
+    for i in 0..a.len() {
+        let numbers = u64.parse(a[i]) != none and u64.parse(b[i]) != none
+        if not numbers and a[i].len() != b[i].len() {
+            return false
+        }
+    }
+    return true
+}
+
+// The word a text begins with, without what ends a sentence.
+fn first_word(text: String) -> String {
+    var out = String()
+    for r in text.runes() {
+        if r == ' ' or r == ',' or r == ';' or r == '!' or r == '?' or r == '"' or r == '\'' or r == '`' or r == ')' or r == ']' {
+            break
+        }
+        out.push(r)
+    }
+    return out.trim_suffix(".").trim_suffix(":").copy()
+}
+
+fn who(name: String) -> usize {
+    return if name == "Bob" { 1 } else { 0 }
+}
+
+pub fn name_of(i: usize) -> String {
+    return if i == 1 { "Bob" } else { "Ann" }
+}
+
+fn word(act: List<String>, n: usize) -> String {
+    return if n < act.len() { act[n].copy() } else { String() }
+}
+
+fn number(s: String) -> f64 {
+    return f64.parse(s) ?? 0.0
+}
+
+fn int(s: String) -> i32 {
+    return i32.parse(s) ?? 0
+}
+
+impl Stage {
+    /// A stage for a server that `program` starts in `pen`, listening on `port`, whose files
+    /// `lister` prints. It writes to the folder `out` and gives up after `limit` seconds.
+    pub fn new(pen: own Pen, program: own List<String>, lister: own List<String>, port: u16, decoder: own Decoder, out: String, limit: u64) -> Stage ! String {
+        let net = match Net.new() {
+            ok(n) => n,
+            err(e) => fail "{e}",
+        }
+        let patterns = Patterns { prefix: Regex.new(#"^\[[^\]]*?\]? ?(?:\[[^\]]*?)?\b(INFO|WARN|ERROR|FATAL|DEBUG|TRACE)\]:? ?"#)!, escape: Regex.new(#"\x1b\[[0-9;?]*[A-Za-z]"#)!, promise: Regex.new(#"(?i)\b(\d{1,2}) ?(?:s\b|secs?\b|seconds?\b)"#)! }
+        return Stage { net: net, pen: pen, program: program, port: port, decoder: decoder, witness: try Witness.new(), bots: [none, none], start: unsafe { Instant.now() }, limit: limit * SECOND, out: out.copy(), lister: lister, patterns: patterns }
+    }
+
+    /// The nanoseconds since it was made.
+    pub fn now(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.start)
+    }
+
+    fn note(mut self, bot: String?, line: own Line) {
+        if self.lines.len() > MOST_LINES {
+            return
+        }
+        var particles = false
+        if let packet = line.find("packet") {
+            particles = packet.as_str() == some("level_particles")
+        }
+        if particles and self.often_enough(bot, line) {
+            return
+        }
+        if not self.scouting {
+            self.remember(line)
+        }
+        var m = Line()
+        m.insert("step", Json.Str(self.now_in.copy()))
+        if let name = bot {
+            m.insert("t", Json.Int(self.clock - self.began_tick))
+            m.insert("bot", Json.Str(name.copy()))
+        }
+        for (key, value) in line {
+            m.insert(key.copy(), value.copy())
+        }
+        self.lines.push(m)
+        if self.lines.len() == MOST_LINES {
+            self.trouble("more came than is written down")
+        }
+    }
+
+    // Some particles come every tick. A step has the same ones for the same player a few times.
+    fn often_enough(mut self, bot: String?, line: Line) -> bool {
+        let sign = "{bot.copy() ?? String()} {Json.Object(line.copy())}"
+        let times = (self.particles.get(sign) ?? 0) + 1
+        self.particles.insert(sign, times)
+        return times > 3
+    }
+
+    // Keeps what a line offers to type.
+    fn remember(mut self, line: Line) {
+        for key in ["text", "now", "log", "title"] {
+            if let j = line.find(key) {
+                for text in plain(j).lines() {
+                    if text.contains("/") and not text.contains("issued server command") {
+                        self.said.push(text.copy())
+                    }
+                }
+                var offered = List<String>()
+                clicks(j, mut offered)
+                for c in offered {
+                    self.said.push("/{c.trim_prefix("/")}")
+                }
+            }
+        }
+        if self.said.len() > 4000 {
+            self.said = self.said[2000..].copy()
+            self.dropped += 2000
+        }
+        if let Json.Array(list) = line.find("suggestions") {
+            var words = List<String>()
+            for s in list {
+                words.push(s.as_str() ?? ((s.get("complete") ?? Json.Null).as_str() ?? String()))
+            }
+            self.asked.insert(self.asking.copy(), words)
+        }
+    }
+
+    // A command from the plan as it's typed this time. `codes` are its words that came from the
+    // server and may have been made up as it ran, such as a number to confirm with.
+    fn current(mut self, text: String, codes: List<String>) -> String {
+        if self.scouting or codes.is_empty() {
+            return text.copy()
+        }
+        var out = List<String>()
+        for w in text.split(" ") {
+            if codes.contains(w) and not out.is_empty() {
+                let before = out.join(" ")
+                out.push(self.this_time(before.trim_prefix("/").copy(), w.copy()))
+            } else {
+                out.push(w.copy())
+            }
+        }
+        return out.join(" ")
+    }
+
+    // What stands for such a word this time: itself if the server offered it, and else the last word
+    // of the same shape it offered in the same place.
+    fn this_time(mut self, before: String, code: String) -> String {
+        if let known = self.became.find(code) {
+            return known.copy()
+        }
+        var found: String? = none
+        if let words = self.asked.find(before) {
+            for w in words {
+                if w == code {
+                    return code.copy()
+                }
+                if found == none and alike(code, w) and not self.taken.contains(w) {
+                    found = some(w.copy())
+                }
+            }
+        }
+        let start = "/{before} "
+        var i = self.said.len()
+        while i > 0 {
+            i -= 1
+            for part in self.said[i].split(start)[1..] {
+                let w = first_word(part)
+                if w == code {
+                    return code.copy()
+                }
+                // One that was taken may have been said again since.
+                if found == none and alike(code, w) and (self.taken.get(w) ?? 0) <= self.dropped + i {
+                    found = some(w)
+                }
+            }
+        }
+        if let w = found {
+            self.became.insert(code.copy(), w.copy())
+            self.taken.insert(w.copy(), self.dropped + self.said.len())
+            return w.copy()
+        }
+        return code.copy()
+    }
+
+    fn trouble(mut self, what: String) {
+        var m = Line()
+        m.insert("trouble", Json.Str(what.copy()))
+        self.note(none, m)
+    }
+
+    fn hear(mut self, kind: String) {
+        self.heard.insert(kind.copy(), self.clock)
+        if not self.often.contains(kind) {
+            self.often.insert(kind.copy(), List<i64>())
+        }
+        if let ticks = mut self.often.find(kind) {
+            if ticks.is_empty() or ticks[ticks.len() - 1] != self.clock {
+                ticks.push(self.clock)
+            }
+        }
+    }
+
+    // Reads what's come from the server, its console and the network, and lets each bot tick.
+    fn pump(mut self) {
+        var events = List<Event>()
+        self.net.poll(5, mut events)
+        for e in events {
+            for i in 0..self.bots.len() {
+                if let bot = mut self.bots[i] {
+                    match e {
+                        Event.Received(c) => {
+                            if bot.is_on(c) {
+                                bot.read(self.net)
+                            }
+                        },
+                        Event.Closed(c) => {
+                            if bot.is_on(c) {
+                                bot.read(self.net)
+                                bot.handle(self.net, mut self.decoder)
+                                bot.online = false
+                                bot.ready = false
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        let now = self.now()
+        var able = false
+        for i in 0..self.bots.len() {
+            var notes = List<Line>()
+            var kinds = List<String>()
+            if let bot = mut self.bots[i] {
+                if bot.online {
+                    bot.handle(self.net, mut self.decoder)
+                    if bot.acked {
+                        if self.ticked[i] >= self.clock {
+                            self.clock += 1
+                            self.last_tick = now
+                        }
+                        self.ticked[i] = self.clock
+                        self.last[i] = now
+                        bot.tick(self.net)
+                    } else if now - self.last[i] > (if bot.ready { PATIENCE } else { TICK }) {
+                        self.last[i] = now
+                        bot.tick(self.net)
+                    }
+                    able = able or (bot.ready and not bot.dead and not bot.asleep)
+                }
+                notes = bot.notes.copy()
+                kinds = bot.heard.copy()
+                bot.notes.clear()
+                bot.heard.clear()
+            }
+            for k in kinds {
+                self.hear(k)
+            }
+            for m in notes {
+                self.watch(m)
+                self.note(some(name_of(i)), m.copy())
+            }
+        }
+        if (not able and now - self.last_tick > TICK) or now - self.last_tick > SILENCE {
+            self.clock += 1
+            self.last_tick = now
+        }
+        self.read_console()
+        for what in self.witness.read(self.port) {
+            var m = Line()
+            m.insert("network", Json.Str(what.copy()))
+            self.hear("network")
+            self.note(none, m)
+        }
+        if self.gone == none and now > self.limit {
+            self.gone = some("it took longer than {self.limit / SECOND} seconds")
+        }
+    }
+
+    fn read_console(mut self) {
+        var said = List<String>()
+        var over: String? = none
+        if let c = self.child {
+            while said.len() < 2000 {
+                let line = c.read_line(0) else {
+                    break
+                }
+                said.push(line)
+            }
+            if c.ended() {
+                over = some(if let s = c.wait_timeout(2000) { "{s}" } else { "its output ended" })
+            }
+        }
+        for line in said {
+            let text = self.patterns.escape.replace_all(line, "")
+            var m = Line()
+            if let c = self.patterns.prefix.captures(text) {
+                let after = if let whole_match = c.groups[0] { whole_match.end } else { 0usize }
+                m.insert("log", Json.Str(text[after..]))
+                m.insert("level", Json.Str(c.get(1) ?? String()))
+                if text[after..].starts_with("Done (") {
+                    self.up = true
+                }
+            } else {
+                m.insert("log", Json.Str(text.copy()))
+                if text.contains("Done (") {
+                    self.up = true
+                }
+            }
+            if text.contains("RESTART FAILED") {
+                self.handed = some(false)
+            } else if text.contains("Took over ") {
+                self.handed = some(true)
+            }
+            if self.ending == none and self.up and (text.contains("Stopping server") or text.contains("Stopping the server")) {
+                self.ending = some(self.now())
+            }
+            self.hear("log")
+            self.note(none, m)
+        }
+        if let how = over {
+            var m = Line()
+            m.insert("ended", Json.Str(how.copy()))
+            self.note(none, m)
+            self.child = none
+            self.up = false
+            self.ending = none
+        }
+    }
+
+    // Makes a step longer when a text says that something comes in a few seconds.
+    fn watch(mut self, m: Line) {
+        if not self.scouting {
+            return
+        }
+        for key in ["text", "now"] {
+            if let t = m.find(key) {
+                for c in self.patterns.promise.captures_all(plain(t)) {
+                    let n = i64.parse(c.get(1) ?? String()) ?? 0
+                    if n > 0 and n <= 15 {
+                        self.least = self.least.max(self.clock - self.began_tick + n * 20 + 30)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Goes through a step and gives it with how long it had to last and when it was over. What it
+    /// led to is in `lines`.
+    pub fn run(mut self, step: Step) -> Step {
+        self.steps += 1
+        self.now_in = "{self.steps} {step.key}"
+        self.began = self.now()
+        self.began_tick = self.clock
+        self.least = step.least
+        self.lines.clear()
+        self.often.clear()
+        self.particles.clear()
+        for act in step.acts {
+            if self.gone != none {
+                break
+            }
+            var words = List<Json>()
+            for w in act {
+                words.push(Json.Str(w.copy()))
+            }
+            var m = Line()
+            m.insert("do", Json.Array(words))
+            m.insert("t", Json.Int(self.clock - self.began_tick))
+            self.note(none, m)
+            self.perform(act)
+        }
+        self.settle(step.quiet)
+        while self.up and self.clock - self.started < step.until and self.gone == none {
+            self.pump()
+        }
+        for i in 0..self.bots.len() {
+            var changes = List<Line>()
+            if let bot = mut self.bots[i] {
+                changes = bot.finish_step()
+            }
+            for m in changes {
+                self.note(some(name_of(i)), m.copy())
+            }
+        }
+        var text = String()
+        for m in self.lines {
+            text.push_str("{Json.Object(m.copy())}\n")
+        }
+        if let err(e) = fs.append_text("{self.out}/play.jsonl", text) {
+            self.gone = some("writing {self.out}: {e}")
+        }
+        self.weigh()
+        collect(if let c = self.child { some(c.id()) } else { none })
+        var done = step.copy()
+        done.least = self.least
+        done.until = if self.up { self.clock - self.started } else { 0 }
+        return done
+    }
+
+    // Whether a player is on their way into a world.
+    fn loading(self, i: usize) -> bool {
+        if let b = self.bots[i] {
+            return b.online and not b.ready
+        }
+        return false
+    }
+
+    // Ends the step once it's been quiet.
+    fn settle(mut self, quiet: i64) {
+        // What was done just now takes a tick to be heard of.
+        let from = self.clock
+        var loaded = from
+        loop {
+            self.pump()
+            if self.gone != none {
+                return
+            }
+            let loading = self.loading(0) or self.loading(1)
+            if loading {
+                loaded = self.clock
+            }
+            if let since = self.ending {
+                // It takes its time to stop, and belongs to this step until it has.
+                if self.now() - since < 60 * SECOND {
+                    continue
+                }
+            }
+            var noted = loaded
+            for (kind, at) in self.heard {
+                if not self.background.contains(kind) {
+                    noted = noted.max(at)
+                }
+            }
+            let spent = self.clock - self.began_tick
+            let alone = self.bots[0] == none and self.bots[1] == none
+            if self.clock - noted >= (if alone { quiet.max(20) } else { quiet }) and spent >= self.least and not loading {
+                return
+            }
+            if spent > self.least.max(from - self.began_tick) + (if loading { LOADING } else { MOST }) {
+                // Something keeps coming. What comes in every second or so does so whatever is
+                // done, and later steps don't wait for it.
+                for (kind, ticks) in self.often {
+                    let late = ticks.count(|t| t > self.clock - 30)
+                    if late >= 3 and not self.background.contains(kind) {
+                        self.background.push(kind.copy())
+                    }
+                }
+                return
+            }
+            if self.now() - self.began > STEP_LIMIT {
+                self.trouble("the step took too long, so it was left")
+                return
+            }
+        }
+    }
+
+    // Stops a server that fills the disk.
+    fn weigh(mut self) {
+        if self.now() - self.weighed < 20 * SECOND {
+            return
+        }
+        self.weighed = self.now()
+        if let ok(text) = Command.new("du").args(["-sk", self.pen.folder.copy()]).read() {
+            let size = i64.parse(if let (n, _) = text.split_once("\t") { n } else { String() }) ?? 0
+            if size * 1024 > MOST_DISK {
+                self.gone = some("its folder grew past 3 GB")
+            }
+        }
+    }
+
+    // Goes on for some of the server's ticks, in the same step.
+    fn hold(mut self, ticks: i64) {
+        let until = self.clock + ticks
+        while self.clock < until and self.gone == none {
+            self.pump()
+        }
+    }
+
+    // A server takes what a player does, what they say and type, and its console's lines each from
+    // a queue of their own, and one may overtake another. So what goes another way than the last
+    // thing did waits until that's done. A command may wait a few ticks where the server is late.
+    fn by(mut self, way: String) {
+        if way != self.way and self.clock < self.free {
+            let ticks = self.free - self.clock
+            self.hold(ticks)
+        }
+        self.way = way.copy()
+        self.free = self.clock + (if way.starts_with("does") { 2 } else { 5 })
+    }
+
+    fn console(mut self, text: String) {
+        self.by("console")
+        var problem: String? = none
+        if let c = self.child {
+            if let err(e) = c.write_text("{text}\n") {
+                problem = some("the console took nothing: {e}")
+            }
+        }
+        if let p = problem {
+            self.trouble(p)
+        }
+    }
+
+    /// The bot, if it's in the world.
+    pub fn here(self, i: usize) -> bool {
+        if let b = self.bots[i] {
+            return b.online and b.ready
+        }
+        return false
+    }
+
+    // Does one thing. `Ann` below is either player.
+    fn perform(mut self, act: List<String>) {
+        match word(act, 0) {
+            "start" => self.start_server(),
+            "stop" => self.stop_server(),
+            "hand over" => self.hand_over(),
+            "console" => {
+                let line = self.current(word(act, 1), act[act.len().min(2)..].copy())
+                self.console(line)
+            },
+            "wait" => self.hold(i64(int(word(act, 1)))),
+            "files" => self.list_files(word(act, 1)),
+            "edit" => self.edit(act),
+            "menu" => self.await_menu(who(word(act, 1))),
+            "join" => self.join(who(word(act, 1))),
+            "leave" => self.leave(who(word(act, 1))),
+            "rest" => self.rest(who(word(act, 1))),
+            _ => self.act(who(word(act, 1)), act),
+        }
+    }
+
+    // Writes down what's in the server's folder.
+    fn list_files(mut self, name: String) {
+        match self.pen.command(self.lister).read() {
+            ok(text) => {
+                if let err(e) = fs.write_text("{self.out}/files-{name}.jsonl", text) {
+                    self.gone = some("writing {self.out}: {e}")
+                }
+            },
+            err(e) => self.trouble("the files couldn't be listed: {e}"),
+        }
+    }
+
+    // Changes a line of a plugin's settings, while the server is stopped.
+    fn edit(mut self, act: List<String>) {
+        let run: List<String> = [self.lister[0].copy(), "change", "{self.lister[2]}/{word(act, 1)}", word(act, 2), word(act, 3), word(act, 4)]
+        match self.pen.command(run).read() {
+            ok(text) => {
+                if not text.trim().is_empty() {
+                    self.trouble("{word(act, 1)} {text.trim()}")
+                }
+            },
+            err(e) => self.trouble("{word(act, 1)} couldn't be changed: {e}"),
+        }
+    }
+
+    /// The plugins' settings: the YAML files each wrote as it first started, as they were at the
+    /// restart, but for those of statistics, and of texts, which have nothing to turn on.
+    pub fn settings(self) -> List<(String, String)> {
+        let first = listed_texts("{self.out}/files-first.jsonl")
+        var out = List<(String, String)>()
+        for (path, text) in listed_texts("{self.out}/files-between.jsonl") {
+            let low = path.to_lower_root()
+            let named = low.ends_with(".yml") or low.ends_with(".yaml")
+            let other = ["/bstats/", "/faststats/", "lang", "messag", "locale", "translation"].any(|w| low.contains(w))
+            if low.starts_with("plugins/") and named and not other and first.any(|f| f.0 == path) {
+                out.push((path.copy(), text.copy()))
+            }
+        }
+        return out
+    }
+
+    /// What a pattern's two groups find in the texts the plugins had written when the files were
+    /// listed as `name`, in lower case and each once.
+    pub fn found_in_files(self, name: String, pattern: mut Regex) -> List<(String, String)> {
+        var out = List<(String, String)>()
+        let text = match fs.read_text("{self.out}/files-{name}.jsonl") {
+            ok(some(t)) => t,
+            _ => return out,
+        }
+        for line in text.lines() {
+            let j = match parse(line) {
+                ok(v) => v,
+                err(_) => continue,
+            }
+            if not ((j.get("file") ?? Json.Null).as_str() ?? String()).starts_with("plugins/") {
+                continue
+            }
+            for c in pattern.captures_all((j.get("text") ?? Json.Null).as_str() ?? String()) {
+                let found = ((c.get(1) ?? String()).to_lower_root(), (c.get(2) ?? String()).to_lower_root())
+                if not out.contains(found) {
+                    out.push(found)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Whether the game has an item of this name.
+    pub fn is_item(self, name: String) -> bool {
+        return self.decoder.has("item", name)
+    }
+
+    /// Whether the game has a block of this name.
+    pub fn is_block(self, name: String) -> bool {
+        return self.decoder.has("block", name)
+    }
+
+    // Waits until a menu is open and has what's in it, or for two seconds.
+    fn await_menu(mut self, i: usize) {
+        let until = self.clock + 40
+        while self.clock < until and self.gone == none {
+            if let b = self.bots[i] {
+                if let m = b.menu {
+                    if m.filled {
+                        return
+                    }
+                }
+            }
+            self.pump()
+        }
+        self.trouble("no menu opened for {name_of(i)}")
+    }
+
+    // What a player does: its verb, the player, then what goes with it.
+    fn act(mut self, i: usize, act: List<String>) {
+        let how = match word(act, 0) {
+            "command" | "chat" => "says",
+            "complete" => "asks",
+            _ => "does",
+        }
+        self.by("{how} {i}")
+        let at = BlockPos { x: int(word(act, 2)), y: int(word(act, 3)), z: int(word(act, 4)) }
+        var missing = false
+        var hold = 0i64
+        let time = unsafe { Timestamp.now() }.unix_ms
+        var typed = String()
+        if how == "asks" or word(act, 0) == "command" {
+            typed = self.current(word(act, 2), act[act.len().min(3)..].copy())
+        }
+        if how == "asks" {
+            self.asking = typed.trim().trim_prefix("/").copy()
+        }
+        if let bot = mut self.bots[i] {
+            match word(act, 0) {
+                "command" => bot.command(self.net, typed),
+                "chat" => bot.chat(self.net, word(act, 2), time),
+                "complete" => _ = bot.complete(self.net, typed),
+                "click" => {
+                    // A menu that isn't there can't be clicked, and the inventory isn't meant.
+                    if bot.menu == none {
+                        missing = true
+                    } else {
+                        bot.click(self.net, int(word(act, 2)), word(act, 3))
+                    }
+                },
+                "pick" => bot.click(self.net, int(word(act, 2)), word(act, 3)),
+                "close" => bot.close_menu(self.net),
+                "rename" => bot.rename(self.net, word(act, 2)),
+                "walk" => bot.walk(number(word(act, 2)), number(word(act, 3)), number(word(act, 4))),
+                "jump" => bot.jump(),
+                "fall" => bot.fall(number(word(act, 2))),
+                "land" => bot.land(),
+                "keys" => bot.hold(self.net, u8.wrap(int(word(act, 2))), word(act, 3) == "on"),
+                "turn" => bot.turn(self.net, number(word(act, 2)), number(word(act, 3))),
+                "hand" => bot.hand(self.net, int(word(act, 2))),
+                "dig" => {
+                    bot.act(self.net, START_DESTROY_BLOCK, at, 1)
+                    bot.swing(self.net)
+                    hold = i64(int(word(act, 5)))
+                },
+                "hit" => {
+                    bot.act(self.net, START_DESTROY_BLOCK, at, 1)
+                    bot.swing(self.net)
+                    bot.act(self.net, ABORT_DESTROY_BLOCK, at, 1)
+                },
+                "drop" => bot.act(self.net, if word(act, 2) == "all" { DROP_ALL_ITEMS } else { DROP_ITEM }, BlockPos { x: 0, y: 0, z: 0 }, 0),
+                "swap" => bot.act(self.net, SWAP_ITEM_WITH_OFFHAND, BlockPos { x: 0, y: 0, z: 0 }, 0),
+                "release" => bot.act(self.net, RELEASE_USE_ITEM, BlockPos { x: 0, y: 0, z: 0 }, 0),
+                "use" => bot.use_item(self.net),
+                "use_on" => bot.use_on(self.net, at, int(word(act, 5))),
+                "swing" => bot.swing(self.net),
+                "attack" => {
+                    if let id = bot.nearest(word(act, 2)) {
+                        bot.attack(self.net, id)
+                    } else {
+                        missing = true
+                    }
+                },
+                "interact" => {
+                    if let id = bot.nearest(word(act, 2)) {
+                        bot.interact(self.net, id)
+                    } else {
+                        missing = true
+                    }
+                },
+                "sign" => bot.write_sign(self.net, word(act, 2)),
+                "respawn" => bot.respawn(self.net),
+                "leave_bed" => bot.leave_bed(self.net),
+                "custom" => bot.custom(self.net, word(act, 2), if word(act, 3).is_empty() {
+                    none
+                } else {
+                    match snbt.parse(word(act, 3)) {
+                        ok(t) => some(t),
+                        err(_) => none,
+                    }
+                }),
+                _ => missing = true,
+            }
+        } else {
+            missing = true
+        }
+        if missing {
+            self.trouble("{name_of(i)} couldn't: {word(act, 0)} {word(act, 2)}")
+        }
+        if ["walk", "jump", "fall", "land"].any(|w| word(act, 0) == w) {
+            while self.moving(i) and self.gone == none {
+                self.pump()
+            }
+            self.free = self.clock + 2
+        }
+        if hold > 0 {
+            self.hold(hold)
+            if let bot = mut self.bots[i] {
+                bot.act(self.net, STOP_DESTROY_BLOCK, at, 1)
+            }
+        }
+    }
+
+    fn moving(self, i: usize) -> bool {
+        if let b = self.bots[i] {
+            return b.online and b.walking()
+        }
+        return false
+    }
+
+    fn start_server(mut self) {
+        if self.child != none {
+            self.trouble("the server was still running")
+            return
+        }
+        self.bots = [none, none]
+        self.up = false
+        match self.pen.command(self.program).stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn() {
+            ok(c) => self.child = some(c),
+            err(e) => {
+                self.gone = some("the server didn't start: {e}")
+                return
+            },
+        }
+        let from = self.now()
+        while not self.up and self.gone == none {
+            self.pump()
+            if self.child == none {
+                self.gone = some("the server ended as it started")
+            } else if self.now() - from > self.patience * SECOND {
+                self.gone = some("the server didn't start within {self.patience} seconds")
+            }
+        }
+        self.started = self.clock
+    }
+
+    fn stop_server(mut self) {
+        self.console("stop")
+        let from = self.now()
+        while self.child != none and self.now() - from < 90 * SECOND {
+            self.pump()
+        }
+        if self.child != none {
+            self.trouble("the server didn't stop within 90 seconds, so it was ended")
+        }
+        self.kill()
+        self.bots = [none, none]
+        self.failed = [0, 0]
+        self.again = [0, 0]
+    }
+
+    // Calcite's hot restart: a new process takes the server over with the players on it.
+    fn hand_over(mut self) {
+        self.handed = none
+        self.console("restart")
+        let from = self.now()
+        while self.handed == none and self.child != none and self.gone == none and self.now() - from < 90 * SECOND {
+            self.pump()
+        }
+        match self.handed {
+            some(true) => {},
+            some(false) => self.trouble("the hot restart failed"),
+            none => self.trouble("the hot restart wasn't done within 90 seconds"),
+        }
+        self.started = self.clock
+    }
+
+    /// Starts a server again that ended when it shouldn't have, with both players on it, as part
+    /// of the step that's just been.
+    pub fn revive(mut self) {
+        self.trouble("the server had ended, so it was started again")
+        // The plan's time goes on from the start it knows of.
+        let from = self.started
+        self.start_server()
+        self.started = from
+        self.join(0)
+        self.join(1)
+    }
+
+    /// Ends the server, if it's running.
+    pub fn kill(mut self) {
+        if let c = mut self.child {
+            c.kill_tree()
+            _ = c.wait()
+        }
+        self.child = none
+        self.up = false
+        self.ending = none
+    }
+
+    pub fn running(self) -> bool {
+        return self.child != none
+    }
+
+    fn join(mut self, i: usize) {
+        if self.here(i) {
+            return
+        }
+        let conn = match self.net.connect("127.0.0.1", self.port) {
+            ok(c) => c,
+            err(e) => {
+                self.trouble("{name_of(i)} couldn't connect: {e}")
+                return
+            },
+        }
+        var bot = Bot.new(name_of(i), conn)
+        bot.greet(self.net, "127.0.0.1", self.port)
+        self.bots[i] = some(bot)
+        self.last[i] = self.now()
+        self.ticked[i] = self.clock
+        let from = self.now()
+        while self.gone == none and self.now() - from < 60 * SECOND {
+            self.pump()
+            if let b = self.bots[i] {
+                if b.ready or not b.online {
+                    break
+                }
+            }
+        }
+        if self.here(i) {
+            self.failed[i] = 0
+        } else {
+            self.failed[i] += 1
+            // Trying at every step would take longer than the steps.
+            self.again[i] = self.steps + (1 << self.failed[i].min(6))
+        }
+    }
+
+    fn leave(mut self, i: usize) {
+        self.by("leaves {i}")
+        if let bot = mut self.bots[i] {
+            bot.close(self.net)
+        }
+        self.bots[i] = none
+        self.failed[i] = 0
+        self.again[i] = 0
+    }
+
+    // Puts a player back the way the next step expects them: in the world, alive, awake, with no
+    // menu open, in survival, where they stand between steps.
+    fn rest(mut self, i: usize) {
+        if not self.running() {
+            return
+        }
+        let soon = self.clock + LOADING
+        while self.loading(i) and self.clock < soon and self.gone == none {
+            self.pump()
+        }
+        if not self.here(i) {
+            if self.steps < self.again[i] {
+                return
+            }
+            self.join(i)
+            if not self.here(i) {
+                return
+            }
+        }
+        let (x, y, z, yaw, pitch) = HOMES[i]
+        let name = name_of(i)
+        var waits = 0i64
+        var idle = true
+        if let bot = self.bots[i] {
+            idle = not bot.dead and not bot.asleep and bot.menu == none
+        }
+        if not idle {
+            self.by("does {i}")
+        }
+        if let bot = mut self.bots[i] {
+            if bot.dead {
+                bot.respawn(self.net)
+                waits = 100
+            }
+            if bot.asleep {
+                bot.leave_bed(self.net)
+                waits = 20
+            }
+            if bot.menu != none {
+                bot.close_menu(self.net)
+            }
+        }
+        let until = self.clock + waits
+        while self.clock < until and self.gone == none {
+            self.pump()
+            if let b = self.bots[i] {
+                if b.ready and not b.dead and not b.asleep {
+                    break
+                }
+            }
+        }
+        var away = false
+        var mode = false
+        if let b = self.bots[i] {
+            away = b.world != "minecraft:overworld" or (b.x - x).abs() + (b.y - y).abs() + (b.z - z).abs() > 0.01 or (f64(b.yaw) - yaw).abs() + (f64(b.pitch) - pitch).abs() > 0.01
+            mode = (b.seen("game mode").as_str() ?? String()) != "survival"
+        }
+        if mode {
+            self.console("gamemode survival {name}")
+        }
+        if away {
+            if let b = mut self.bots[i] {
+                b.grounded = true
+            }
+            self.console("execute in minecraft:overworld run tp {name} {x} {y} {z} {yaw} {pitch}")
+        }
+        if away or mode {
+            // Until they're there, or for two seconds where something keeps them.
+            let late = self.clock + 40
+            while self.clock < late and self.gone == none {
+                self.pump()
+                var home = false
+                if let b = self.bots[i] {
+                    home = b.ready and b.world == "minecraft:overworld" and (b.x - x).abs() + (b.y - y).abs() + (b.z - z).abs() < 0.01 and (b.seen("game mode").as_str() ?? String()) == "survival"
+                }
+                if home {
+                    // What's left is the answer to the teleport, with the next tick.
+                    self.free = self.clock + 2
+                    break
+                }
+            }
+        }
+    }
+}
+
+@test
+fn a_code_is_known_by_its_form() {
+    assert(alike("293", "41") and not alike("293", "confirm") and not alike("293", "all"))
+    assert(alike("3239a31e-835e-4ceb-9597-697ed9f26a4a", "a1f2e636-2f3a-4e99-bf17-752c19528561"))
+    assert(alike("e:world:8.50", "e:world:12.3") and alike("a8Xk", "1234") and not alike("a8Xk", "a8Xkq"))
+    assert(first_word("293 to go on") == "293" and first_word("a8Xk.") == "a8Xk" and first_word("x\"") == "x")
+}
+
+// Each text in a list of files, with its path.
+fn listed_texts(list: String) -> List<(String, String)> {
+    var out = List<(String, String)>()
+    let all = match fs.read_text(list) {
+        ok(some(t)) => t,
+        _ => return out,
+    }
+    for line in all.lines() {
+        if let ok(j) = parse(line) {
+            if let (some(Json.Str(path)), some(Json.Str(text))) = (j.get("file"), j.get("text")) {
+                out.push((path.copy(), text.copy()))
+            }
+        }
+    }
+    return out
+}

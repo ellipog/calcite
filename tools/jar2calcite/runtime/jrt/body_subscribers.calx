@@ -1,0 +1,112 @@
+module jrt.body_subscribers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.body_flow.{keep_buffer}
+import jrt.charsets.{unsigned}
+import jrt.data.{Data}
+import jrt.futures.{complete, complete_with_error, new_future}
+import jrt.iterators.{array_items}
+import jrt.net.{AS_SUBSCRIBER, made_by, new_handler, pairs}
+import jrt.vm.{Vm}
+import jrt.waits.{HttpAnswer, HttpHeader}
+
+// The library's `BodySubscriber`s as a plugin's own uses one: it hands the body on to it, counting or limiting it on the
+// way, and asks it what it made. The library itself gives them the whole body at once, in `net.calx`.
+
+// refs past what makes the body: the answer's headers, or null, what's to come of it, and what came. prims: whether it
+// failed. Its payload is what it was handed.
+const HEADERS: usize = 2
+const FUTURE: usize = 3
+const MADE: usize = 4
+const HAS_FAILED: usize = 1
+
+fn future_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, FUTURE)
+    if had != NULL { return had }
+    let made = new_future(mut vm)
+    vm.put_r(this, FUTURE, made)
+    return made
+}
+
+//@ jdk/internal/net/http/BodyHandlerImpl.getBody()Ljava/util/concurrent/CompletionStage;
+pub fn body(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try future_of(mut vm, this)
+}
+
+//@ jdk/internal/net/http/BodyHandlerImpl.onSubscribe(Ljava/util/concurrent/Flow$Subscription;)V
+pub fn begin(vm: mut Vm, this: Ref, subscription: Ref) ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(subscription)
+    vm.set_data(this, Data.Bytes([]))
+    try (vm.hooks.flow_request)(mut vm, subscription, i64.MAX)
+}
+
+//@ jdk/internal/net/http/BodyHandlerImpl.onNext(Ljava/lang/Object;)V
+pub fn next(vm: mut Vm, this: Ref, buffers: Ref) ! Thrown {
+    try vm.not_null(this)
+    let all = try (vm.hooks.to_array)(mut vm, buffers)
+    for b in try array_items(vm, all) { try keep_buffer(mut vm, this, b) }
+}
+
+//@ jdk/internal/net/http/BodyHandlerImpl.onError(Ljava/lang/Throwable;)V
+//~ pausable
+pub fn error(vm: mut Vm, this: Ref, why: Ref) ! Thrown {
+    let future = try future_of(mut vm, this)
+    _ = try complete_with_error(mut vm, future, why)
+}
+
+//@ jdk/internal/net/http/BodyHandlerImpl.onComplete()V
+//~ pausable
+pub fn over(vm: mut Vm, this: Ref) ! Thrown {
+    let future = try future_of(mut vm, this)
+    if not vm.goes_on() {
+        let headers = vm.peek_r(this, HEADERS)
+        let all = if headers == NULL { List<HttpHeader>() } else { try pairs(vm, try vm.get_r(headers, 0)) }
+        var bytes: List<u8> = []
+        if let Bytes(xs) = vm.objects[this.page()].value[this.slot()].data { bytes = unsigned(xs) }
+        match made_by(mut vm, this, HttpAnswer { status: 200, headers: all, body: bytes }) {
+            ok(value) => vm.put_r(this, MADE, value),
+            err(e) => {
+                let thrown = try vm.landed(e)
+                vm.put_r(this, MADE, thrown)
+                vm.put_i(this, HAS_FAILED, 1)
+            },
+        }
+    }
+    let made = vm.peek_r(this, MADE)
+    _ = if vm.peek_i(this, HAS_FAILED) != 0 { try complete_with_error(mut vm, future, made) } else { try complete(mut vm, future, made) }
+}
+
+/// One of the library's handlers makes a subscriber for each answer, which knows its headers.
+//@ jdk/internal/net/http/BodyHandlerImpl.apply(Ljava/net/http/HttpResponse$ResponseInfo;)Ljava/net/http/HttpResponse$BodySubscriber;
+pub fn apply(vm: mut Vm, this: Ref, info: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    let headers = try vm.get_r(info, 0)
+    let first = vm.peek_r(this, 0)
+    let o = new_handler(mut vm, kind, first)
+    let second = vm.peek_r(this, 1)
+    vm.put_r(o, 1, second)
+    vm.put_r(o, HEADERS, headers)
+    return o
+}
+
+fn from(vm: mut Vm, subscriber: Ref, finisher: Ref) -> Ref ! Thrown {
+    try vm.not_null(subscriber)
+    let o = new_handler(mut vm, AS_SUBSCRIBER, subscriber)
+    vm.put_r(o, 1, finisher)
+    return o
+}
+
+/// Has any subscriber take the body, and gives what `finisher` makes of it then.
+//@ java/net/http/HttpResponse$BodySubscribers.fromSubscriber(Ljava/util/concurrent/Flow$Subscriber;Ljava/util/function/Function;)Ljava/net/http/HttpResponse$BodySubscriber;
+//@ java/net/http/HttpResponse$BodyHandlers.fromSubscriber(Ljava/util/concurrent/Flow$Subscriber;Ljava/util/function/Function;)Ljava/net/http/HttpResponse$BodyHandler;
+pub fn from_subscriber(vm: mut Vm, subscriber: Ref, finisher: Ref) -> Ref ! Thrown {
+    try vm.not_null(finisher)
+    return try from(mut vm, subscriber, finisher)
+}
+
+//@ java/net/http/HttpResponse$BodySubscribers.fromSubscriber(Ljava/util/concurrent/Flow$Subscriber;)Ljava/net/http/HttpResponse$BodySubscriber;
+//@ java/net/http/HttpResponse$BodyHandlers.fromSubscriber(Ljava/util/concurrent/Flow$Subscriber;)Ljava/net/http/HttpResponse$BodyHandler;
+pub fn from_subscriber_alone(vm: mut Vm, subscriber: Ref) -> Ref ! Thrown {
+    return try from(mut vm, subscriber, NULL)
+}

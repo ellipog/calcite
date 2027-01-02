@@ -266,7 +266,7 @@ When a cookie is turned down, the log says why and the player joins as anyone do
 
 If a binary update or rollback was interrupted, don't replace the executable by hand with an older build. It may not understand the swap journal and can refuse to start. Let a build that understands the journal finish recovery before downgrading; don't delete the journal, since the executable and the Wasmtime library may not match.
 
-`upgrade` copies `plugins/` and `plugins-data/` into `backups/pre-upgrade-<from>-<timestamp>-plugins/` after the world backup and before it changes the program. Where plugins run as WASM, the release has been downloaded by then, to check them against its Wasmtime library. Each file is read back and checked against its SHA-256 once it's written, and `plugin-set.txt` in the folder lists every file with its SHA-256 and size. The copy is taken while the server runs, as the world backup is. Each plugin's own database, `plugins/<id>/plugin.sqlite`, is copied whole, with everything the plugin had saved by then. Any other file a plugin is writing at that moment can be caught part way. If the copy fails, the upgrade stops and nothing live has changed.
+`upgrade` copies `plugins/` and `plugins-data/` into `backups/pre-upgrade-<from>-<timestamp>-plugins/` after the world backup and before it changes the program. Where plugins run as WASM, the release has been downloaded by then, to check them against its Wasmtime library. Each file is read back and checked against its SHA-256 once it's written, and `plugin-set.txt` in the folder lists every file with its SHA-256 and size. The copy is taken while the server runs, as the world backup is. Each plugin's own database, `plugins/<id>/plugin.sqlite`, and each SQLite database a plugin has open in its data folder are copied whole, with everything the plugin had saved by then. Any other file a plugin is writing at that moment can be caught part way. If the copy fails, the upgrade stops and nothing live has changed.
 
 Nothing puts an upgrade's backups back for you. To go back, stop the server and put the world backup and the plugin backup back by hand, together, as one set: the world folder from `backups/pre-upgrade-<from>-<timestamp>/`, and `plugins` and `plugins-data` from `backups/pre-upgrade-<from>-<timestamp>-plugins/` in place of `plugins/` and `plugins-data/` (move the current ones somewhere else first). Putting back one without the other leaves plugin data that doesn't match the world. `upgrade` names both folders when it saves them.
 
@@ -534,7 +534,7 @@ Some connections can't be held, because the client is partway into something tha
 
 If the server crashes `crash-loop-limit` times and is left stopped, everyone held is told `crash-loop-message` and disconnected. A player held through 3 crashes without getting back into play is let go.
 
-A hang also counts as a crash. The hang guard kills a hung server after `crash-hang-seconds`, 25 by default. Clients have heard nothing from the server for that long, and give up after 30 seconds, so keep it below 28.
+A hang also counts as a crash. The hang guard kills a hung server after `crash-hang-seconds`, 25 by default. Clients have heard nothing from the server for that long, and give up after 30 seconds, so keep it below 28. Only a slow machine with heavy plugins converted from Paper may need 60, so that a long save isn't cut off by the restart, though players can lose the connection meanwhile.
 
 If a hot restart's new process dies after it took the players over, the supervisor holds them the same way, and the old server, which takes the server back, configures them again and logs them in. Players whose protocol version a plugin translates are disconnected here too.
 
@@ -632,7 +632,7 @@ Before you turn it on:
 
 - **The world stands still.** Nothing grows or moves, as while the server is paused.
 - **Plugins stop too.** They're unloaded as the server goes to sleep and loaded again as it wakes, so they do nothing in between, and the server doesn't look for updates. Where a plugin changes what the server list shows, the last answer it gave with nobody online is shown.
-- **RCON, the query, the management server and `agent-tools` must be off**, as nothing would answer them. With one of them on, the server stays awake and says so in the log.
+- **RCON, the query, the management server and `agent-tools` must be off**, as nothing would answer them. With one of them on, the server stays awake and says so in the log. It also stays awake while a plugin has a TCP port open, for a web map or for votes.
 - **No plugin may have [web pages](plugins/web-pages.md)**, as nothing would answer for them. While one has, the server stays awake and says so in the log. `plugin-web=false` turns them off.
 - **It needs the supervisor to hold the connections**: Linux or macOS, with `crash-guard` and `crash-keep-players` on and `record-inputs` off. Elsewhere the server stays awake and says so in the log.
 - A command typed while the server is saving to go to sleep is lost. `stop` isn't.

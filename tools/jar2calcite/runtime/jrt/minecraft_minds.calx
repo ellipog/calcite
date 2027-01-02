@@ -1,0 +1,296 @@
+module jrt.minecraft_minds
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes.{int_value}
+import jrt.classes.{CRAFT_MOB, MINECRAFT_ACTIVITY, MINECRAFT_BEHAVIOR_STATUS, MINECRAFT_BRAIN_DEED, MINECRAFT_MEMORY_TYPE, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entries.{entries}
+import jrt.enums_bukkit.{constant_at, constant_name}
+import jrt.game.{elements, name_in, named_in}
+import jrt.minecraft_levels.{level_time}
+import jrt.traits.{set_state}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Minecraft's `Brain`, and what it does, a `Behavior` each. A mob's own is the server's, which runs it in the mob's
+// turn: here it can be stopped and emptied. One that a plugin makes with `new` is the plugin's and is run here, when
+// the plugin has it tick. It remembers nothing: what a mob remembers belongs to its own.
+
+// A brain. refs: Bukkit's object of the mob whose own it is, or null for a plugin's; what it does; the activities it's
+// always at; the one it's at where nothing says another; and the one it's at.
+const DEEDS: usize = 1
+const CORE: usize = 2
+const USUAL: usize = 3
+const NOW: usize = 4
+
+// A deed: the behavior and its activity, and how early it's asked.
+const BEHAVIOR: usize = 0
+const DURING: usize = 1
+
+// A behavior. refs: what has to be remembered for it. prims: how long it takes at least and at most, whether it's
+// going on, and until when.
+const NEEDS: usize = 0
+const LEAST: usize = 0
+const MOST: usize = 1
+const RUNS: usize = 2
+const UNTIL: usize = 3
+
+/// The activities and what a mob can remember that plugins name.
+pub const ACTIVITIES: str = "CORE IDLE WORK PLAY REST MEET PANIC RAID PRE_RAID HIDE FIGHT CELEBRATE"
+pub const MEMORIES: str = "WALK_TARGET LOOK_TARGET ATTACK_TARGET PATH"
+
+// The one object of a name.
+fn thing(vm: mut Vm, class: i32, name: String) -> Ref {
+    let all = entries(mut vm, class, "")
+    let had = named_in(vm, all, name)
+    if had != NULL { return had }
+    let made = vm.new_object(class)
+    let text = vm.new_text(name.to_lower_root())
+    vm.put_r(made, 0, text)
+    name_in(mut vm, all, name, made)
+    return made
+}
+
+//@ net/minecraft/world/entity/schedule/Activity.*:Lnet/minecraft/world/entity/schedule/Activity; in ACTIVITIES
+pub fn activity(vm: mut Vm, name: String) -> Ref {
+    return thing(mut vm, MINECRAFT_ACTIVITY, name)
+}
+
+//@ net/minecraft/world/entity/ai/memory/MemoryModuleType.*:Lnet/minecraft/world/entity/ai/memory/MemoryModuleType; in MEMORIES
+pub fn memory_type(vm: mut Vm, name: String) -> Ref {
+    return thing(mut vm, MINECRAFT_MEMORY_TYPE, name)
+}
+
+//@ net/minecraft/world/entity/schedule/Activity.getName()Ljava/lang/String;
+pub fn activity_name(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+// A brain.
+
+//@ net/minecraft/world/entity/ai/Brain.<init>()V
+pub fn init_brain(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+fn is_mobs(vm: Vm, brain: Ref) -> bool ! Thrown {
+    return (try vm.get_r(brain, 0)) != NULL
+}
+
+// Whether it's a plugin's, which this asks of it.
+fn needs_own(vm: mut Vm, brain: Ref) ! Thrown {
+    if try is_mobs(vm, brain) { fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a mob's own brain is run by the server: only one made with new Brain() can be given something to do") }
+}
+
+fn list_at(vm: mut Vm, this: Ref, at: usize) -> List<Ref> ! Thrown {
+    let all = vm.peek_r(this, at)
+    return if all == NULL { [] } else { try elements(mut vm, all) }
+}
+
+// How many entries a map or a collection has, null having none.
+fn is_empty(vm: mut Vm, all: Ref) -> bool ! Thrown {
+    return all == NULL or (try (vm.hooks.size)(mut vm, all)) == 0
+}
+
+/// The pairs are of how early each is asked, the lowest first, and the behavior.
+//@ net/minecraft/world/entity/ai/Brain.addActivity(Lnet/minecraft/world/entity/schedule/Activity;Lcom/google/common/collect/ImmutableList;Ljava/util/Set;Ljava/util/Set;)V
+pub fn add_activity(vm: mut Vm, this: Ref, during: Ref, pairs: Ref, needs: Ref, forgets: Ref) ! Thrown {
+    try needs_own(mut vm, this)
+    try vm.not_null(during)
+    if not (try is_empty(mut vm, needs)) or not (try is_empty(mut vm, forgets)) {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a brain made with new Brain() remembers nothing that an activity could need")
+    }
+    var all = try list_at(mut vm, this, DEEDS)
+    for pair in try elements(mut vm, pairs) {
+        let early = try (vm.hooks.pair_first)(mut vm, pair)
+        let behavior = try (vm.hooks.pair_second)(mut vm, pair)
+        try vm.not_null(behavior)
+        let deed = vm.new_object(MINECRAFT_BRAIN_DEED)
+        vm.put_r(deed, BEHAVIOR, behavior)
+        vm.put_r(deed, DURING, during)
+        try vm.not_null(early)
+        let number = try int_value(vm, early)
+        vm.put_i(deed, 0, number)
+        all.push(deed)
+    }
+    all.sort_by(|a, b| vm.peek_i(a, 0).cmp(vm.peek_i(b, 0)))
+    let list = vm.new_list(all)
+    vm.put_r(this, DEEDS, list)
+}
+
+//@ net/minecraft/world/entity/ai/Brain.setCoreActivities(Ljava/util/Set;)V
+pub fn set_core(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try needs_own(mut vm, this)
+    try vm.not_null(all)
+    vm.put_r(this, CORE, all)
+}
+
+//@ net/minecraft/world/entity/ai/Brain.setDefaultActivity(Lnet/minecraft/world/entity/schedule/Activity;)V
+pub fn set_usual(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try needs_own(mut vm, this)
+    vm.put_r(this, USUAL, to)
+}
+
+//@ net/minecraft/world/entity/ai/Brain.useDefaultActivity()V
+pub fn use_usual(vm: mut Vm, this: Ref) ! Thrown {
+    try needs_own(mut vm, this)
+    let usual = vm.peek_r(this, USUAL)
+    vm.put_r(this, NOW, usual)
+}
+
+/// One it has something to do for, and otherwise the usual one.
+//@ net/minecraft/world/entity/ai/Brain.setActiveActivityIfPossible(Lnet/minecraft/world/entity/schedule/Activity;)V
+pub fn set_now(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try needs_own(mut vm, this)
+    let has_any = (try list_at(mut vm, this, DEEDS)).any(|d| vm.peek_r(d, DURING) == to)
+    if has_any { vm.put_r(this, NOW, to) } else { try use_usual(mut vm, this) }
+}
+
+//@ net/minecraft/world/entity/ai/Brain.isActive(Lnet/minecraft/world/entity/schedule/Activity;)Z
+pub fn is_active(vm: mut Vm, this: Ref, which: Ref) -> bool ! Thrown {
+    try needs_own(mut vm, this)
+    if vm.peek_r(this, NOW) == which { return true }
+    let core = vm.peek_r(this, CORE)
+    return core != NULL and (try (vm.hooks.contains)(mut vm, core, which)) != 0
+}
+
+/// Whether one is going on.
+fn runs(vm: mut Vm, behavior: Ref) -> bool ! Thrown {
+    let is_at = try (vm.hooks.behavior_status)(mut vm, behavior)
+    return is_at != NULL and (try constant_name(vm, is_at)) == "RUNNING"
+}
+
+/// Has it try to begin what isn't going on, and go on with or end what is. A mob's own does in the mob's turn, which
+/// the server sees to.
+//@ net/minecraft/world/entity/ai/Brain.tick(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;)V
+pub fn tick(vm: mut Vm, this: Ref, level: Ref, entity: Ref) ! Thrown {
+    if try is_mobs(vm, this) { return }
+    let time = try level_time(mut vm, level)
+    for deed in try list_at(mut vm, this, DEEDS) {
+        let (behavior, during) = (vm.peek_r(deed, BEHAVIOR), vm.peek_r(deed, DURING))
+        if (try is_active(mut vm, this, during)) and not (try runs(mut vm, behavior)) {
+            _ = try (vm.hooks.behavior_try)(mut vm, behavior, level, entity, time)
+        }
+    }
+    for deed in try list_at(mut vm, this, DEEDS) {
+        let behavior = vm.peek_r(deed, BEHAVIOR)
+        if try runs(mut vm, behavior) { try (vm.hooks.behavior_go_on)(mut vm, behavior, level, entity, time) }
+    }
+}
+
+//@ net/minecraft/world/entity/ai/Brain.stopAll(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;)V
+pub fn stop_all(vm: mut Vm, this: Ref, level: Ref, entity: Ref) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    if craft != NULL {
+        if vm.is_a(craft, CRAFT_MOB) { try set_state(mut vm, craft, String("behaving"), Tag.Byte(0)) }
+        return
+    }
+    let time = try level_time(mut vm, level)
+    for deed in try list_at(mut vm, this, DEEDS) {
+        let behavior = vm.peek_r(deed, BEHAVIOR)
+        if try runs(mut vm, behavior) { try (vm.hooks.behavior_stop)(mut vm, behavior, level, entity, time) }
+    }
+}
+
+/// Nothing it does any more. What's going on isn't stopped.
+//@ net/minecraft/world/entity/ai/Brain.removeAllBehaviors()V
+pub fn no_behaviors(vm: mut Vm, this: Ref) ! Thrown {
+    let craft = try vm.get_r(this, 0)
+    if craft == NULL {
+        vm.put_r(this, DEEDS, NULL)
+    } else if vm.is_a(craft, CRAFT_MOB) {
+        try set_state(mut vm, craft, String("behaviors"), Tag.Byte(0))
+    }
+}
+
+// What a plugin's own class of a `Behavior` adds to: it goes on for a time, which it's asked about each tick.
+
+//@ net/minecraft/world/entity/ai/behavior/Behavior.<init>(Ljava/util/Map;)V
+pub fn init_behavior(vm: mut Vm, this: Ref, needs: Ref) ! Thrown {
+    try init_within(mut vm, this, needs, 60, 60)
+}
+
+//@ net/minecraft/world/entity/ai/behavior/Behavior.<init>(Ljava/util/Map;I)V
+pub fn init_for(vm: mut Vm, this: Ref, needs: Ref, ticks: i32) ! Thrown {
+    try init_within(mut vm, this, needs, ticks, ticks)
+}
+
+//@ net/minecraft/world/entity/ai/behavior/Behavior.<init>(Ljava/util/Map;II)V
+pub fn init_within(vm: mut Vm, this: Ref, needs: Ref, least: i32, most: i32) ! Thrown {
+    try vm.not_null(needs)
+    vm.put_r(this, NEEDS, needs)
+    vm.put_i(this, LEAST, least)
+    vm.put_i(this, MOST, most)
+}
+
+//@ net/minecraft/world/entity/ai/behavior/Behavior.getStatus()Lnet/minecraft/world/entity/ai/behavior/Behavior$Status;
+pub fn status(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let at = try vm.get_i(this, RUNS)
+    return constant_at(mut vm, MINECRAFT_BEHAVIOR_STATUS, at)
+}
+
+// Whether what it needs is remembered. Only that there's a place for something can be told: a plugin's own brain
+// remembers nothing, and what a mob's own does is the server's.
+fn has_needs(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let needs = vm.peek_r(this, NEEDS)
+    let all = try (vm.hooks.values)(mut vm, needs)
+    for one in try elements(mut vm, all) {
+        if (try constant_name(vm, one)) != "REGISTERED" {
+            fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "a plugin's own behavior can't need something to be remembered, or not to be")
+        }
+    }
+    return true
+}
+
+//@ net/minecraft/world/entity/ai/behavior/Behavior.tryStart(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;J)Z
+pub fn try_start(vm: mut Vm, this: Ref, level: Ref, entity: Ref, time: i64) -> bool ! Thrown {
+    try vm.not_null(this)
+    if not (try has_needs(mut vm, this)) or (try (vm.hooks.behavior_may)(mut vm, this, level, entity)) == 0 { return false }
+    let (least, most) = (vm.peek_i(this, LEAST), vm.peek_i(this, MOST))
+    let more = if most > least { i64.wrap(vm.host.random_bits() % u64.wrap(i64(most) - i64(least) + 1)) } else { 0 }
+    vm.put_i(this, RUNS, 1)
+    vm.put_l(this, UNTIL, time + i64(least) + more)
+    try (vm.hooks.behavior_begins)(mut vm, this, level, entity, time)
+    return true
+}
+
+//@ net/minecraft/world/entity/ai/behavior/Behavior.tickOrStop(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;J)V
+pub fn go_on(vm: mut Vm, this: Ref, level: Ref, entity: Ref, time: i64) ! Thrown {
+    if (try (vm.hooks.behavior_late)(mut vm, this, time)) == 0 and (try (vm.hooks.behavior_still)(mut vm, this, level, entity, time)) != 0 {
+        try (vm.hooks.behavior_ticks)(mut vm, this, level, entity, time)
+    } else {
+        try (vm.hooks.behavior_stop)(mut vm, this, level, entity, time)
+    }
+}
+
+//@ net/minecraft/world/entity/ai/behavior/Behavior.doStop(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;J)V
+pub fn do_stop(vm: mut Vm, this: Ref, level: Ref, entity: Ref, time: i64) ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, RUNS, 0)
+    try (vm.hooks.behavior_ends)(mut vm, this, level, entity, time)
+}
+
+/// Nothing, for a class that says nothing else.
+//@ net/minecraft/world/entity/ai/behavior/Behavior.start(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;J)V
+//@ net/minecraft/world/entity/ai/behavior/Behavior.tick(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;J)V
+//@ net/minecraft/world/entity/ai/behavior/Behavior.stop(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;J)V
+pub fn nothing(vm: Vm, this: Ref, _level: Ref, _entity: Ref, _time: i64) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ net/minecraft/world/entity/ai/behavior/Behavior.checkExtraStartConditions(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;)Z
+pub fn may_start(vm: Vm, this: Ref, _level: Ref, _entity: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ net/minecraft/world/entity/ai/behavior/Behavior.canStillUse(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;J)Z
+pub fn may_go_on(vm: Vm, this: Ref, _level: Ref, _entity: Ref, _time: i64) -> bool ! Thrown {
+    try vm.not_null(this)
+    return false
+}
+
+//@ net/minecraft/world/entity/ai/behavior/Behavior.timedOut(J)Z
+pub fn is_late(vm: Vm, this: Ref, time: i64) -> bool ! Thrown {
+    try vm.not_null(this)
+    return time > vm.peek_l(this, UNTIL)
+}

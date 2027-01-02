@@ -1,0 +1,224 @@
+module jrt.nbt_order
+
+import std.nbt.{Tag}
+
+// The order Paper has a compound's keys in, which a config and an item's bytes show. It isn't the order
+// they were put in: Paper keeps them in a hash table with open addressing, as fastutil's maps are, and
+// goes through it from its end. What's in a component has been copied once more, into a table just big
+// enough. Found from what Paper 26.4.1 wrote: it holds for every compound in `test_paper_items`, and for
+// 15 of 2 to 12 keys in an item's data and its entity's.
+
+/// The slots a table has before anything's in it.
+const SLOTS: usize = 16
+
+// The fewest slots, a power of two, that `keys` fill at most three quarters of.
+fn slots_for(keys: usize) -> usize {
+    let least = (keys * 4 + 2) / 3
+    var n: usize = 2
+    while n < least {
+        n *= 2
+    }
+    return n
+}
+
+// The slot a key goes in where it's free, of a table whose last one is `last`.
+fn home(key: String, last: usize) -> usize {
+    // The golden ratio's bits spread a hash, and its upper half is folded into the lower.
+    let spread = u32.wrap(i64(key.java_hash()) * 0x9E3779B9)
+    return usize(spread ^ (spread >> 16)) & last
+}
+
+struct Slots {
+    keys: List<String?>
+    held: usize = 0
+}
+
+impl Slots {
+    fn new(n: usize) -> Slots {
+        var keys: List<String?> = []
+        for _ in 0..n {
+            keys.push(none)
+        }
+        return Slots { keys: keys }
+    }
+
+    fn put(mut self, key: String) {
+        let last = self.keys.len() - 1
+        var at = home(key, last)
+        while self.keys[at] != none {
+            at = (at + 1) & last
+        }
+        self.keys[at] = some(key.copy())
+        self.held += 1
+        // Past four fifths full it grows, and one slot is always free.
+        let most = ((self.keys.len() * 4 + 4) / 5).min(self.keys.len() - 1)
+        if self.held > most {
+            let bigger = self.copied(self.keys.len() * 2)
+            self.keys = bigger.keys.copy()
+        }
+    }
+
+    // Takes one out, and those behind it move up to where they'd be without it.
+    fn take(mut self, key: str) {
+        let last = self.keys.len() - 1
+        var gap = self.keys.position(|k| k == some(String(key))) else return
+        self.held -= 1
+        var at = gap
+        loop {
+            at = (at + 1) & last
+            let next = self.keys[at].copy() else break
+            if (at - home(next, last)) & last >= (at - gap) & last {
+                self.keys[gap] = some(next)
+                gap = at
+            }
+        }
+        self.keys[gap] = none
+    }
+
+    fn all(self) -> List<String> {
+        var out: List<String> = []
+        for i in 0..self.keys.len() {
+            if let k = self.keys[self.keys.len() - 1 - i] {
+                out.push(k.copy())
+            }
+        }
+        return out
+    }
+
+    // The same keys in a fresh table, put in from this one's start.
+    fn refilled(self) -> Slots {
+        var out = Slots.new(SLOTS)
+        for key in self.keys {
+            if let k = key {
+                out.put(k)
+            }
+        }
+        return out
+    }
+
+    // The same keys in a table of `n` slots.
+    fn copied(self, n: usize) -> Slots {
+        var out = Slots.new(n)
+        for key in self.all() {
+            out.put(key)
+        }
+        return out
+    }
+}
+
+fn table_of(m: LinkedMap<String, Tag>) -> Slots {
+    var slots = Slots.new(SLOTS)
+    for (k, _) in m {
+        slots.put(k)
+    }
+    return slots
+}
+
+fn sorted_by(m: LinkedMap<String, Tag>, keys: List<String>) -> LinkedMap<String, Tag> {
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    for k in keys {
+        if let t = m.find(k) {
+            out.insert(k.copy(), t.copy())
+        }
+    }
+    return out
+}
+
+/// Texts in the order such a table has them as a set, put in as they are now. It starts with 32 slots and
+/// grows past three quarters full.
+pub fn set_order(all: List<String>) -> List<String> {
+    var slots = Slots.new(32)
+    for one in all {
+        slots.put(one)
+        if slots.held > slots.keys.len() / 4 * 3 {
+            slots = slots.copied(slots.keys.len() * 2)
+        }
+    }
+    return slots.all()
+}
+
+/// An item's entries or its components in Paper's order, where they were put in as they are now.
+pub fn in_order(m: LinkedMap<String, Tag>) -> LinkedMap<String, Tag> {
+    return sorted_by(m, table_of(m).all())
+}
+
+/// An item's components as Paper has them once it has read them from a compound with `m` in it, which is
+/// from the table's other end.
+pub fn as_read(m: LinkedMap<String, Tag>) -> LinkedMap<String, Tag> {
+    var keys = table_of(m).all()
+    keys.reverse()
+    return sorted_by(m, keys)
+}
+
+/// The value of the component `name`, with every compound in it in Paper's order.
+pub fn part_in_order(name: String, t: Tag) -> Tag {
+    match name {
+        "block_entity_data" | "entity_data" => {
+            if let Compound(m) = t {
+                if m.contains("id") {
+                    let all = entity_table(m).copied(slots_for(m.len())).refilled().all()
+                    return Tag.Compound(map_sorted(m, all, |v| free_in_order(v, 4)))
+                }
+            }
+        },
+        "custom_data" | "bucket_entity_data" => return free_in_order(t, 2),
+        _ => {},
+    }
+    return value_in_order(t)
+}
+
+// What's kept as a plugin or an entity wrote it, with every compound in it in Paper's order. It has been copied
+// `copies` times, and goes into a fresh table from the other end as it's saved.
+fn free_in_order(t: Tag, copies: i32) -> Tag {
+    return match t {
+        Compound(m) => {
+            var slots = table_of(m)
+            for _ in 0..copies {
+                slots = slots.copied(slots_for(m.len()))
+            }
+            Tag.Compound(map_sorted(m, slots.refilled().all(), |v| free_in_order(v, copies)))
+        },
+        List(all) => Tag.List(all.map(|one| free_in_order(one, copies))),
+        other => other.copy(),
+    }
+}
+
+fn map_sorted<F: Fn(Tag) -> Tag>(m: LinkedMap<String, Tag>, keys: List<String>, f: F) -> LinkedMap<String, Tag> {
+    var out: LinkedMap<String, Tag> = LinkedMap()
+    for (k, v) in sorted_by(m, keys) {
+        out.insert(k.copy(), f(v))
+    }
+    return out
+}
+
+/// What an entity or a block entity will have, as an item has it.
+pub fn entity_tag_in_order(t: Tag) -> Tag {
+    if let Compound(m) = t {
+        if m.contains("id") {
+            return Tag.Compound(map_sorted(m, entity_table(m).all(), |v| value_in_order(v)))
+        }
+    }
+    return value_in_order(t)
+}
+
+// What an entity or a block entity will have. Its kind is kept apart from the rest, so the rest is copied
+// without it and it goes in last. Every fresh block entity that Paper gave an item came out in this order.
+fn entity_table(m: LinkedMap<String, Tag>) -> Slots {
+    let fit = slots_for(m.len())
+    var slots = table_of(m).copied(fit).copied(fit)
+    slots.take("id")
+    slots = slots.copied(slots_for(m.len() - 1))
+    slots.put("id")
+    return slots
+}
+
+/// A component's value that isn't of an entity, with every compound in it in Paper's order.
+pub fn value_in_order(t: Tag) -> Tag {
+    return match t {
+        Compound(m) => {
+            Tag.Compound(map_sorted(m, table_of(m).copied(slots_for(m.len())).all(), |v| value_in_order(v)))
+        },
+        List(all) => Tag.List(all.map(|one| value_in_order(one))),
+        other => other.copy(),
+    }
+}

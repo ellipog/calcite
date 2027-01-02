@@ -100,7 +100,7 @@ capabilities = ["files", "net_http"]
 
 Por padrão, um plugin recebe as capacidades que pede, exceto `ore_settings`, `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` e as listadas em `deny` em `plugins/capabilities.toml`. O proprietário precisa conceder essas seis capacidades explicitamente, mesmo a plugins confiáveis. Para elas, `deny` prevalece sobre `grant`.
 
-Com `require-trusted-plugins=true` em `calcite.properties`, só 9 das 41 capacidades são concedidas mediante solicitação, como `files`. As outras 32, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`.
+Com `require-trusted-plugins=true` em `calcite.properties`, só 9 das 44 capacidades são concedidas mediante solicitação, como `files`. As outras 35, como `providers`, `console` ou `net_http`, também precisam ser concedidas pelo operador em `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]
@@ -111,13 +111,13 @@ Nesse modo, um ID em `trusted-plugins` as recebe sem uma concessão, exceto as q
 
 ## Versões {#versions}
 
-A ABI está na versão 1.192. Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão maior 1 da ABI: o servidor verifica só a versão maior de `api_version`. A loja de plugins recusa um plugin WASM que chame uma função mais nova que o seu `api_version`, então informe a versão em que entrou a mais nova que você usa. Versões menores apenas adicionam funções, eventos e provedores, e a referência dá a versão em que cada um entrou. Em um servidor mais antigo, uma função mais nova retorna `unsupported`, então um plugin verifica `has_feature` ou `abi_version` antes de depender de uma. Os IDs são resolvidos pelo nome no carregamento, nunca compilados no código, então os plugins continuam funcionando entre atualizações do Minecraft.
+A ABI está na versão 1.193. Um plugin compilado para `calcite_v1` carrega em qualquer Calcite com a versão maior 1 da ABI: o servidor verifica só a versão maior de `api_version`. A loja de plugins recusa um plugin WASM que chame uma função mais nova que o seu `api_version`, então informe a versão em que entrou a mais nova que você usa. Versões menores apenas adicionam funções, eventos e provedores, e a referência dá a versão em que cada um entrou. Em um servidor mais antigo, uma função mais nova retorna `unsupported`, então um plugin verifica `has_feature` ou `abi_version` antes de depender de uma. Os IDs são resolvidos pelo nome no carregamento, nunca compilados no código, então os plugins continuam funcionando entre atualizações do Minecraft.
 
 A partir do Calcite 1.0, a API de plugins só recebe adições, então um plugin feito para a 1.0 continua funcionando em todas as versões 1.x do Calcite. Um plugin que fixa uma versão do Minecraft em `mc_version`, ou números de protocolo em `protocol`, ainda precisa de um servidor compatível.
 
 ## Status {#status}
 
-As páginas descrevem a ABI 1.192, e o host tem todas as funções e todos os eventos dela. Um plugin ainda não pode assumir [as receitas nem o que é enviado a cada jogador](../../docs/plugins/providers.md#providers): reivindicar qualquer um dos dois falha com `unsupported`.
+As páginas descrevem a ABI 1.193, e o host tem todas as funções e todos os eventos dela. Um plugin ainda não pode assumir [o que é enviado a cada jogador](../../docs/plugins/providers.md#providers): reivindicar isso falha com `unsupported`.
 
 ## Páginas {#pages}
 

@@ -203,3 +203,77 @@ int32_t calcite_v1_plugin_limits(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 ```
 
 Result: [`layout:PluginLimits`](types.md#pluginlimits). The limits.
+
+## console_send
+
+Sends the console a message: a line in the server's log without the plugin's name in front, as the server writes its own. A console that shows colors has the message's, and the log file its text alone, with translatable parts in the server's words. One call makes one line, with the line breaks the message has. It counts toward what a call may log just as `log` does. What answers a command goes with `command_reply`, which RCON is told of too.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 748 | 1.193 | region, global, net, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `message` | `bytes` | The message, as an NBT text component. |
+
+Returns 0 on success.
+
+## part_running
+
+Says which part of the plugin runs from here on in this call, for a plugin made of several, as a bundle of converted ones is. If the call fails or is stopped for its time, fuel or memory, the log and the report name the part that ran, and the one that took the most of the call's time if that's another. An empty name ends that, and each call begins with none.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 750 | 1.193 | region, global, net, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The part's name, at most 256 bytes. A call can name 256 parts. |
+
+Returns 0 on success.
+
+## guards_logins
+
+Says that the plugin checks who may play, as one does that asks players for a password, or that it doesn't any more. When a plugin that said so goes off, for its faults or by saying so itself, the log and the operators are told that logins aren't checked, or which other plugin still does. A new version says it again as it loads.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 752 | 1.193 | global, net, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | What the lines call it, for a plugin made of several, at most 256 bytes. Empty for the plugin's ID. |
+| `on` | `bool` | Whether it checks them. |
+
+Returns 0 on success.
+
+## late_mark
+
+Lets the plugin end its own slow calls, as one converted from Java does with an error only that call sees. When a call has used up its time, the server adds `step` to the 32-bit number at `at` in the plugin's memory, and does so again from time to time while the call goes on. The plugin's code looks at that number and ends what it does. A call that goes on until plugins may hold the tick up no longer is still stopped for good. Asked for once, as the plugin loads. For a WebAssembly plugin made for Paper with `hold_tick`. `unsupported` for any other.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 776 | 1.193 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `at` | `u64` | The number's address in the plugin's memory. |
+| `step` | `u32` | What's added to it each time. |
+
+Returns 0 on success.

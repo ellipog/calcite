@@ -31,7 +31,8 @@ import world.level_writer.{UPDATE_LIMIT}
 import world.loot.{item_filtered_value}
 import world.menu.{same_components, with_count}
 import world.minecart.{is_minecart_kind}
-import world.placing.{direction_segment, entity_data_type}
+import world.plugin_asks.{WorkAsk, who_tag}
+import world.placing.{direction_segment, entity_data_type, stack_item}
 import world.pos.{BlockPos}
 import world.rails.{is_rail, rail_shape}
 import worldgen.access.{BlockAccess}
@@ -121,6 +122,14 @@ fn behavior_kind_of(cfg: JavaHashMap<String, Tag>) -> u8 {
     return BH_UNKNOWN
 }
 
+// The name of the behavior `cfg`, as plugins are told of it.
+fn behavior_name_of(cfg: JavaHashMap<String, Tag>) -> String {
+    if let Tag.Str(s) = cfg.find("type") {
+        return s.copy()
+    }
+    return String()
+}
+
 fn tag_count(stack: Tag) -> i32 {
     let Tag.Compound(m) = stack else return 0
     if let Tag.Int(n) = m.find("count") {
@@ -147,8 +156,29 @@ fn slot_count(slot: Tag?) -> i32 {
 enum DispenseResult {
     Success(Tag?)
     MobTool(i32)
+    // The type of an egg's mob that plugins are to be asked of.
+    Egg(String)
     StoppingFailure
     Failure
+}
+
+// What plugins hear of a dispense, where any listens: the slot, and whether it's a dropper's. `motion`
+// is how fast what's dropped goes, once it was drawn to be asked of.
+struct Asker {
+    on: bool = false
+    dropper: bool = false
+    motion: (f64, f64, f64)? = none
+}
+
+// How often plugins can put another kind of item in the place of what's dispensed, each time it is.
+const MOST_TURNS: i32 = 8
+
+// What came of running the behaviors: the slot's as they left it, it's settled later, as a mob is
+// sheared, or a plugin put another item in the place of the one that was to go.
+enum Ran {
+    Done
+    Later
+    Other(Tag)
 }
 
 /// `dispenseFrom` of the dispenser or dropper, `dropper`, `state` at x, y, z: unpacks container
@@ -184,7 +214,14 @@ pub fn dispense_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: 
         }
     }
     let at = slot else {
-        level.level_event(DISPENSER_FAIL, x, y, z, 0)
+        var clicks = true
+        if level.asks_work(WorkAsk.BlockAct) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("what"), Tag.Str(String("dispense_fail")))
+            fields.insert(String("effect"), Tag.Byte(1i8))
+            clicks = level.ask_aside(WorkAsk.BlockAct, x, y, z, fields, false).int("effect", 1) != 0
+        }
+        if clicks { level.level_event(DISPENSER_FAIL, x, y, z, 0) }
         try post(f, mut level, String("minecraft:block_activate"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, EventSource {}, some(state))
         return
     }
@@ -193,15 +230,17 @@ pub fn dispense_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: 
     let front = facing(f, state)
     // What comes of a custom item its plugin says once the tick ends (CAL-2676).
     if not dropper and asks_plugin(level, stack) and level.ask_dispense(state, x, y, z, at) { return }
-    if dropper and has_default_dropper(level) {
+    // The quick ways don't ask plugins, so they're only for when none listens.
+    let asks = level.asks_work(WorkAsk.BlockDispense)
+    if dropper and not asks and has_default_dropper(level) {
         if try run_default_dropper(e, mut level, x, y, z, front, stack, mut slots, at) {
             try store_slots_take(f, mut level, state, x, y, z, slots)
         }
         return
     }
-    if not dropper and level.world_loot() == none {
+    if not dropper and not asks and level.world_loot() == none {
         if (level.enabled_features() & VANILLA_FEATURES == 0u32) and not is_item_enabled(some(stack.copy()), level.enabled_features()) {
-            let left = throw_one(mut level, x, y, z, front, stack)
+            let left = throw_one(mut level, x, y, z, front, stack, none)
             level.level_event(DISPENSER_SMOKE, x, y, z, front)
             level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
             slots[at] = left
@@ -213,9 +252,90 @@ pub fn dispense_from<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: 
         }
         return
     }
-    let behaviors = resolve_behaviors(level, stack, dropper)
-    if try run_behaviors(e, mut level, x, y, z, front, stack, behaviors, mut slots, at) {
-        try store_slots_take(f, mut level, state, x, y, z, slots)
+    var asker = Asker { on: asks, dropper: dropper }
+    var going = stack.copy()
+    var behaviors = resolve_behaviors(level, stack, dropper)
+    var turns = 0
+    loop {
+        let given = match try run_behaviors(e, mut level, x, y, z, front, going, behaviors, mut slots, at, mut asker) {
+            Ran.Done => break,
+            Ran.Later => return,
+            Ran.Other(item) => item,
+        }
+        let other = resolve_behaviors(level, given, dropper)
+        if other == behaviors {
+            // It does the same with it, and one of what's in the slot is used up.
+            asker.on = false
+            let left = with_count(going, tag_count(going) - 1)
+            if let Ran.Later = try run_behaviors(e, mut level, x, y, z, front, given, other, mut slots, at, mut asker) { return }
+            slots[at] = if slots[at] == some(given.copy()) { some(going.copy()) } else { left }
+            break
+        }
+        // As with CraftBukkit, what does something else is dispensed for itself: it's asked of again, and
+        // what's in the slot stays. Plugins that never agree on an item don't keep it going.
+        turns += 1
+        asker = Asker { on: turns < MOST_TURNS, dropper: dropper }
+        going = given
+        behaviors = other
+    }
+    if turns > 0 { slots[at] = some(stack.copy()) }
+    try store_slots_take(f, mut level, state, x, y, z, slots)
+}
+
+// Asks plugins of `one` about to go as the behavior `kind` has it: none where they keep it there, and
+// else what's to go. What's dropped is asked of with its motion, drawn for it.
+fn asked_of<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, one: Tag, kind: String, wearer: (i64, i64)?, slot: usize, count: i32, asker: mut Asker) -> Tag? {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("item"), one.copy())
+    fields.insert(String("slot"), Tag.Int(i32.wrap(slot)))
+    fields.insert(String("dropper"), Tag.Byte(if asker.dropper { 1i8 } else { 0i8 }))
+    fields.insert(String("count"), Tag.Int(count))
+    fields.insert(String("behavior"), Tag.Str(kind.copy()))
+    fields.insert(String("to"), Tag.IntArray([x + step_x(front), y + step_y(front), z + step_z(front)]))
+    if kind == "minecraft:drop_item" {
+        let (vx, vy, vz) = thrown_motion(mut level, front)
+        asker.motion = some((vx, vy, vz))
+        fields.insert(String("velocity"), Tag.List([Tag.Double(vx), Tag.Double(vy), Tag.Double(vz)]))
+    }
+    if let who = wearer { fields.insert(String("wearer"), who_tag(who)) }
+    let said = level.ask_work(WorkAsk.BlockDispense, x, y, z, fields)
+    if said.cancelled { return none }
+    if asker.motion != none {
+        if let Tag.List(all) = said.fields.find("velocity")?.copy() ?? Tag.End {
+            if all.len() == 3 { asker.motion = some((all[0].number_double() ?? 0.0, all[1].number_double() ?? 0.0, all[2].number_double() ?? 0.0)) }
+        }
+    }
+    return some(said.fields.find("item")?.copy() ?? one.copy())
+}
+
+// Whether a behavior of `kind` is about to do something, where the next is tried if it isn't. The
+// others are only there for an item that does it, or fail with something of their own.
+fn has_reason<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: L, x: i32, y: i32, z: i32, stack: Tag, kind: u8) -> bool ! Thrown {
+    let ahead = Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x + 1), max_y: f64(y + 1), max_z: f64(z + 1) }
+    match kind {
+        BH_CHARGE_RESPAWN_ANCHOR => return f.is_a(f.block(try level.state(f, x, y, z)), String("RespawnAnchorBlock")),
+        BH_CONVERT_TO_MUD => return water_potion(some(stack.copy())) and f.in_tag(try level.state(f, x, y, z), "minecraft:convertible_to_mud"),
+        BH_SPAWN_GOLEM => return f.is_air(try level.state(f, x, y, z)) and try can_spawn_golem(f, level, x, y, z),
+        BH_SPAWN_WITHER => return f.is_air(try level.state(f, x, y, z)) and try can_spawn_wither(f, level, x, y, z, level.min_y()),
+        BH_EQUIP => return wearer_ahead(level, x, y, z, stack) != none,
+        BH_EQUIP_CHEST => {
+            let ts = level.shearables()
+            for idx in shearables_in(ts, ahead) {
+                if ts[idx].chestable { return true }
+            }
+            return false
+        },
+        BH_EQUIP_SULFUR_CUBE => {
+            let item = item_id(stack)
+            if not level.swallowable(item) { return false }
+            let ts = level.shearables()
+            for idx in shearables_in(ts, ahead) {
+                if ts[idx].swallower and ts[idx].holds != item { return true }
+            }
+            return false
+        },
+        BH_INSERT_INTO_CONTAINER => return false,
+        _ => return true,
     }
 }
 
@@ -232,7 +352,7 @@ fn run_default_dropper<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e
     }
     let cnt = tag_count(stack)
     let one = if has_int_one(stack) { stack.copy() } else { with_count(stack, 1) ?? stack.copy() }
-    let (there, rest) = try level.put_crafted(f, x + step_x(front), y + step_y(front), z + step_z(front), opposite(front), x, y, z, one.copy())
+    let (there, rest) = try level.put_crafted(f, x + step_x(front), y + step_y(front), z + step_z(front), opposite(front), x, y, z, one.copy(), none)
     if there {
         if rest == none {
             slots[at] = with_count(stack, cnt - 1)
@@ -241,7 +361,7 @@ fn run_default_dropper<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e
         slots[at] = some(stack.copy())
         return true
     }
-    let left = throw_one_with(mut level, x, y, z, front, stack, one, cnt)
+    let left = throw_one_with(mut level, x, y, z, front, stack, one, cnt, none)
     level.level_event(DISPENSER_SMOKE, x, y, z, front)
     level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
     slots[at] = left
@@ -250,7 +370,7 @@ fn run_default_dropper<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e
 
 fn run_fallback_step<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, kind: u8, slots: mut List<Tag?>, at: usize) -> i32 ! Thrown {
     let empty_cfg = JavaHashMap<String, Tag>()
-    match try execute_one(e, mut level, x, y, z, front, stack, kind, empty_cfg, mut slots, at) {
+    match try execute_one(e, mut level, x, y, z, front, stack, kind, empty_cfg, mut slots, at, none) {
         DispenseResult.Success(remaining) => {
             play_animation(mut level, x, y, z, front, kind)
             play_success_sound(mut level, x, y, z, front, kind, empty_cfg)
@@ -259,6 +379,10 @@ fn run_fallback_step<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: 
         },
         DispenseResult.MobTool(mob_id) => {
             level.add_dispensed_tool(mob_id, PendingTool { pos: BlockPos { x: x, y: y, z: z }, front: front, slot: at, tool: stack.copy(), brush: kind == BH_BRUSH_ARMADILLO })
+            return 2
+        },
+        DispenseResult.Egg(mob_kind) => {
+            level.add_waiting_egg(mob_kind, PendingTool { pos: BlockPos { x: x, y: y, z: z }, front: front, slot: at, tool: stack.copy(), brush: false })
             return 2
         },
         DispenseResult.StoppingFailure => {
@@ -430,7 +554,8 @@ pub fn dispense_answered<L: BlockAccess + BlockLevel + DropLevel + RandomSource>
         return
     }
     let behaviors = resolve_behaviors(level, stack, false)
-    if try run_behaviors(e, mut level, x, y, z, front, stack, behaviors, mut slots, at) {
+    var asker = Asker {}
+    if let Ran.Done = try run_behaviors(e, mut level, x, y, z, front, stack, behaviors, mut slots, at, mut asker) {
         try store_slots_take(f, mut level, state, x, y, z, slots)
     }
 }
@@ -444,7 +569,8 @@ pub fn dispense_loose<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e:
     if bound(stack) { return (true, some(stack.copy())) }
     var slots: List<Tag?> = [some(stack.copy())]
     let behaviors = resolve_behaviors(level, stack, false)
-    let done = try run_behaviors(e, mut level, x, y, z, facing(f, state), stack, behaviors, mut slots, 0)
+    var asker = Asker {}
+    let done = if let Ran.Done = try run_behaviors(e, mut level, x, y, z, facing(f, state), stack, behaviors, mut slots, 0, mut asker) { true } else { false }
     return (done, slots[0].copy())
 }
 
@@ -615,28 +741,70 @@ fn fallback_behaviors(stack: Tag, dropper: bool) -> List<Tag> {
 }
 
 // `DispenseBehavior.dispense`: runs each behavior in order until one returns Success or
-// StoppingFailure; returns false when the server must finish the slot instead.
-fn run_behaviors<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, behaviors: List<Tag>, slots: mut List<Tag?>, at: usize) -> bool ! Thrown {
+// StoppingFailure. Plugins that listen are asked before the first that has something to do, and
+// again before it's only dropped.
+fn run_behaviors<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, behaviors: List<Tag>, slots: mut List<Tag?>, at: usize, asker: mut Asker) -> Ran ! Thrown {
+    let (ax, ay, az) = (x + step_x(front), y + step_y(front), z + step_z(front))
+    var asked = false
     for b in behaviors {
         let Tag.Compound(cfg) = b else continue
         let kind = behavior_kind_of(cfg)
-        let result = try execute_one(e, mut level, x, y, z, front, stack, kind, cfg, mut slots, at)
+        if asker.on and (not asked or kind == BH_DROP_ITEM) and try has_reason(e.facts, level, ax, ay, az, stack, kind) {
+            asked = true
+            let one = with_count(stack, 1) ?? stack.copy()
+            var wearer: (i64, i64)? = none
+            if kind == BH_EQUIP {
+                if let (_, _, _, who) = wearer_ahead(level, ax, ay, az, stack) { wearer = some(who) }
+            }
+            let left = asked_of(mut level, x, y, z, front, one, behavior_name_of(cfg), wearer, at, tag_count(stack), mut asker) else {
+                play_animation(mut level, x, y, z, front, kind)
+                play_failure_sound(mut level, x, y, z, kind)
+                slots[at] = some(stack.copy())
+                return Ran.Done
+            }
+            if left != one {
+                if tag_count(left) <= 0 {
+                    // As with CraftBukkit, nothing comes out. A dropper uses one up all the same, and a
+                    // dispenser has no behavior for no item, so its fails and keeps it.
+                    level.level_event(DISPENSER_SMOKE, x, y, z, front)
+                    if asker.dropper {
+                        play_success_sound(mut level, x, y, z, front, kind, cfg)
+                        slots[at] = with_count(stack, tag_count(stack) - 1)
+                    } else {
+                        level.level_event(DISPENSER_FAIL, x, y, z, 0)
+                    }
+                    return Ran.Done
+                }
+                if kind != BH_DROP_ITEM or resolve_behaviors(level, left, asker.dropper) != behaviors { return Ran.Other(left) }
+                // All that a plugin put there is dropped, for one of what's in the slot.
+                throw_all(mut level, x, y, z, front, left, asker.motion)
+                play_animation(mut level, x, y, z, front, kind)
+                play_success_sound(mut level, x, y, z, front, kind, cfg)
+                slots[at] = with_count(stack, tag_count(stack) - 1)
+                return Ran.Done
+            }
+        }
+        let result = try execute_one(e, mut level, x, y, z, front, stack, kind, cfg, mut slots, at, asker.motion)
         match result {
             DispenseResult.Success(remaining) => {
                 play_animation(mut level, x, y, z, front, kind)
                 play_success_sound(mut level, x, y, z, front, kind, cfg)
                 slots[at] = remaining
-                return true
+                return Ran.Done
             },
             DispenseResult.MobTool(id) => {
                 level.add_dispensed_tool(id, PendingTool { pos: BlockPos { x: x, y: y, z: z }, front: front, slot: at, tool: stack.copy(), brush: kind == BH_BRUSH_ARMADILLO })
-                return false
+                return Ran.Later
+            },
+            DispenseResult.Egg(mob_kind) => {
+                level.add_waiting_egg(mob_kind, PendingTool { pos: BlockPos { x: x, y: y, z: z }, front: front, slot: at, tool: stack.copy(), brush: false })
+                return Ran.Later
             },
             DispenseResult.StoppingFailure => {
                 play_animation(mut level, x, y, z, front, kind)
                 play_failure_sound(mut level, x, y, z, kind)
                 slots[at] = some(stack.copy())
-                return true
+                return Ran.Done
             },
             DispenseResult.Failure => {},
         }
@@ -644,7 +812,7 @@ fn run_behaviors<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env,
     level.level_event(DISPENSER_FAIL, x, y, z, 0)
     level.level_event(DISPENSER_SMOKE, x, y, z, front)
     slots[at] = some(stack.copy())
-    return true
+    return Ran.Done
 }
 
 fn play_animation<L: BlockLevel>(level: mut L, x: i32, y: i32, z: i32, front: i32, kind: u8) {
@@ -744,10 +912,10 @@ fn sample_float_provider<R: RandomSource>(rand: mut R, tag: Tag, fallback: f32) 
 }
 
 // Dispatches one of the 24 `minecraft:dispense_behavior_type` behaviors.
-fn execute_one<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, kind: u8, cfg: JavaHashMap<String, Tag>, slots: mut List<Tag?>, at: usize) -> DispenseResult ! Thrown {
+fn execute_one<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, kind: u8, cfg: JavaHashMap<String, Tag>, slots: mut List<Tag?>, at: usize, motion: (f64, f64, f64)?) -> DispenseResult ! Thrown {
     let Env { facts: f, .. } = e
     if kind == BH_DROP_ITEM {
-        return DispenseResult.Success(throw_one(mut level, x, y, z, front, stack))
+        return DispenseResult.Success(throw_one(mut level, x, y, z, front, stack, motion))
     }
     if kind == BH_INSERT_INTO_CONTAINER {
         // Into a plugin's container once the turn ends: what's in the slot is as it was till then.
@@ -755,7 +923,8 @@ fn execute_one<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, l
             return DispenseResult.StoppingFailure
         }
         let one = with_count(stack, 1) ?? stack.copy()
-        let (there, rest) = try level.put_crafted(f, x + step_x(front), y + step_y(front), z + step_z(front), opposite(front), x, y, z, one)
+        let pulls: (usize, Tag)? = if level.asks_of_fills() { some((at, stack.copy())) } else { none }
+        let (there, rest) = try level.put_crafted(f, x + step_x(front), y + step_y(front), z + step_z(front), opposite(front), x, y, z, one, pulls)
         if not there {
             return DispenseResult.Failure
         }
@@ -927,6 +1096,7 @@ fn execute_one<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, l
             return DispenseResult.Failure
         }
         let (tx, ty, tz) = (x + step_x(front), y + step_y(front), z + step_z(front))
+        if level.waits_for_eggs() { return DispenseResult.Egg(mob_kind) }
         level.add_egg(mob_kind, stack.copy(), tx, ty, tz, front != UP)
         try dispensed_event(f, mut level, "minecraft:entity_place", x, y, z)
         return DispenseResult.Success(with_count(stack, tag_count(stack) - 1))
@@ -1105,7 +1275,7 @@ fn exec_ignite<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(e: Env, l
         try dispensed_event(f, mut level, "minecraft:block_change", tx, ty, tz)
         return DispenseResult.Success(worn(f, mut level, stack))
     }
-    if not f.is_air(target) and f.is_a_str(f.block(target), "TntBlock") and level.prime_tnt(tx, ty, tz, none, false) {
+    if not f.is_air(target) and f.is_a_str(f.block(target), "TntBlock") and level.let_prime(tx, ty, tz, "dispenser", none, none, some((x, y, z))) and level.prime_tnt(tx, ty, tz, none, false) {
         _ = level.set_block_limited(tx, ty, tz, f.ids.air_state, 3, UPDATE_LIMIT)
         return DispenseResult.Success(worn(f, mut level, stack))
     }
@@ -1223,7 +1393,9 @@ pub fn finish_tool<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Fa
     let (x, y, z) = (pending.pos.x, pending.pos.y, pending.pos.z)
     let state = try level.state(f, x, y, z)
     var slots = items_at(level, x, y, z, 9)
-    slots[pending.slot] = try finish_loose(f, mut level, pending, true)
+    let left = try finish_loose(f, mut level, pending, true)
+    // What a plugin had in the place of the item that's there doesn't come from the slot.
+    if stack_item(slots[pending.slot].copy()) == stack_item(some(pending.tool.copy())) { slots[pending.slot] = left }
     try store_slots_take(f, mut level, state, x, y, z, slots)
 }
 
@@ -1242,6 +1414,27 @@ pub fn finish_loose<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
     let left = worn_by(f, mut level, pending.tool, if pending.brush { 16 } else { 1 })
     level.level_event(DISPENSER_SMOKE, x, y, z, front)
     level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
+    return left
+}
+
+/// Ends the dispense of the egg `pending`, whose mob came or was refused, `came`: refused it stays in its slot, and
+/// the dispenser clicks as an empty one does, as recorded on Paper 26.4.1 (CAL-2839). Gives what's left of it.
+pub fn finish_egg<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, pending: PendingTool, came: bool, is_loose: bool) -> Tag? ! Thrown {
+    let (x, y, z) = (pending.pos.x, pending.pos.y, pending.pos.z)
+    level.level_event(DISPENSER_SMOKE, x, y, z, pending.front)
+    if not came {
+        level.level_event(DISPENSER_FAIL, x, y, z, 0)
+        return some(pending.tool.copy())
+    }
+    try dispensed_event(f, mut level, "minecraft:entity_place", x, y, z)
+    level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
+    let left = with_count(pending.tool, tag_count(pending.tool) - 1)
+    if is_loose { return left }
+    let state = try level.state(f, x, y, z)
+    var slots = items_at(level, x, y, z, 9)
+    // What a plugin had in the place of the item that's there doesn't come from the slot.
+    if stack_item(slots[pending.slot].copy()) == stack_item(some(pending.tool.copy())) { slots[pending.slot] = left.copy() }
+    try store_slots_take(f, mut level, state, x, y, z, slots)
     return left
 }
 
@@ -1357,7 +1550,7 @@ fn consume_with_remainder<L: BlockAccess + BlockLevel + DropLevel + RandomSource
     }
     if rest > 0 {
         let thrown = with_count(remainder, rest) ?? remainder.copy()
-        _ = throw_one(mut level, x, y, z, front, thrown)
+        _ = throw_one(mut level, x, y, z, front, thrown, none)
         level.level_event(DISPENSER_DISPENSE, x, y, z, 0)
         level.level_event(DISPENSER_SMOKE, x, y, z, front)
     }
@@ -1425,29 +1618,39 @@ fn sloped(f: Facts, state: u32) -> bool {
     return shape >= 2 and shape <= 5
 }
 
-fn throw_one<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag) -> Tag? {
+fn throw_one<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, motion: (f64, f64, f64)?) -> Tag? {
     let cnt = tag_count(stack)
     let one = if has_int_one(stack) { stack.copy() } else { with_count(stack, 1) ?? stack.copy() }
-    return throw_one_with(mut level, x, y, z, front, stack, one, cnt)
+    return throw_one_with(mut level, x, y, z, front, stack, one, cnt, motion)
 }
 
-fn throw_one_with<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, one: own Tag, cnt: i32) -> Tag? {
+fn throw_one_with<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag, one: own Tag, cnt: i32, motion: (f64, f64, f64)?) -> Tag? {
+    throw_all(mut level, x, y, z, front, one, motion)
+    return with_count(stack, cnt - 1)
+}
+
+fn throw_all<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: own Tag, motion: (f64, f64, f64)?) {
     let sx = f64(x) + 0.5 + f64(step_x(front)) * 0.7
     let sy = f64(y) + 0.5 + f64(step_y(front)) * 0.7 - (if front == DOWN or front == UP { 0.125 } else { 0.15625 })
     let sz = f64(z) + 0.5 + f64(step_z(front)) * 0.7
+    let (vx, vy, vz) = motion ?? thrown_motion(mut level, front)
+    level.add_spilled(sx, sy, sz, stack, vx, vy, vz)
+}
+
+// How fast what's thrown out of the front goes, drawn.
+fn thrown_motion<L: RandomSource>(level: mut L, front: i32) -> (f64, f64, f64) {
     let power = level.next_double() * 0.1 + 0.2
     let spread = 0.0172275 * 6.0
     let vx = level.triangle(f64(step_x(front)) * power, spread)
     let vy = level.triangle(0.2, spread)
     let vz = level.triangle(f64(step_z(front)) * power, spread)
-    level.add_spilled(sx, sy, sz, one, vx, vy, vz)
-    return with_count(stack, cnt - 1)
+    return (vx, vy, vz)
 }
 
 /// `minecraft:drop_item` of the dropper at x, y, z facing `front` for `stack`, with its sound and
 /// smoke: what's left of it.
 pub fn drop_out<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, x: i32, y: i32, z: i32, front: i32, stack: Tag) -> Tag? {
-    let left = throw_one(mut level, x, y, z, front, stack)
+    let left = throw_one(mut level, x, y, z, front, stack, none)
     play_animation(mut level, x, y, z, front, BH_DROP_ITEM)
     play_success_sound(mut level, x, y, z, front, BH_DROP_ITEM, JavaHashMap<String, Tag>())
     return left
@@ -1536,14 +1739,22 @@ fn not_in_peaceful(kind: String) -> bool {
 }
 
 fn equip_in_front<L: BlockLevel + DropLevel>(level: mut L, x: i32, y: i32, z: i32, stack: Tag) -> DispenseResult {
-    let shared = level.world_loot() else return DispenseResult.Failure
-    let Tag.Compound(e) = shared.value.items.component(stack, String("minecraft:equippable")) ?? Tag.End else return DispenseResult.Failure
+    let (id, k, fits, _) = wearer_ahead(level, x, y, z, stack) else return DispenseResult.Failure
+    if not fits { return DispenseResult.StoppingFailure }
+    level.add_equip(id, k, with_count(stack, 1) ?? stack.copy())
+    return DispenseResult.Success(with_count(stack, tag_count(stack) - 1))
+}
+
+// The first in the block at x, y, z that would put `stack` on: its ID, its slot, and whether it fits.
+fn wearer_ahead<L: BlockLevel + DropLevel>(level: L, x: i32, y: i32, z: i32, stack: Tag) -> (i32, usize, bool, (i64, i64))? {
+    let shared = level.world_loot() else return none
+    let Tag.Compound(e) = shared.value.items.component(stack, String("minecraft:equippable")) ?? Tag.End else return none
     if let d = e.find("dispensable") {
         if not (d.number_bool() ?? true) {
-            return DispenseResult.Failure
+            return none
         }
     }
-    let Tag.Str(named) = e.find("slot") else return DispenseResult.Failure
+    let Tag.Str(named) = e.find("slot") else return none
     var slot: usize? = none
     let names = slot_names()
     for i in 0..names.len() {
@@ -1552,10 +1763,10 @@ fn equip_in_front<L: BlockLevel + DropLevel>(level: mut L, x: i32, y: i32, z: i3
             break
         }
     }
-    let k = slot else return DispenseResult.Failure
+    let k = slot else return none
     let ws = level.wearers()
     if ws.is_empty() {
-        return DispenseResult.Failure
+        return none
     }
     let block = Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x + 1), max_y: f64(y + 1), max_z: f64(z + 1) }
     for idx in wearers_in(ws, block) {
@@ -1567,14 +1778,9 @@ fn equip_in_front<L: BlockLevel + DropLevel>(level: mut L, x: i32, y: i32, z: i3
                 continue
             }
         }
-        if not shared.value.items.fits_equipment(stack, ws[idx].passenger_depth) {
-            return DispenseResult.StoppingFailure
-        }
-        let one = with_count(stack, 1) ?? stack.copy()
-        level.add_equip(ws[idx].id, k, one)
-        return DispenseResult.Success(with_count(stack, tag_count(stack) - 1))
+        return some((ws[idx].id, k, shared.value.items.fits_equipment(stack, ws[idx].passenger_depth), ws[idx].uuid))
     }
-    return DispenseResult.Failure
+    return none
 }
 
 fn item_id(stack: Tag) -> String {

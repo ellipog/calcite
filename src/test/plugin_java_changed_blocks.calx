@@ -1,0 +1,343 @@
+/// What a converted plugin hears before a player, or something they threw or shot, changes a block, and that the block stays where it cancels
+/// that, on a live server (CAL-2839). Each was a hole in a claim that SimpleClaimSystem keeps shut on Paper 26.4.1 (round 165), or is a place like
+/// those, recorded with what the events have (round 167).
+module test.plugin_java_changed_blocks
+
+import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const CHANGED: str = #"
+field String way
+enable
+  way = "looks"
+command does
+  way = Arrays.asList(args).get(0) as String
+on EntityChangeBlockEvent
+  log "changes", e.getEntityType(), e.getBlock().getType(), e.getTo()
+  if e.getEntityType().equals(EntityType.PLAYER)
+    log "by", e.getEntity().getName()
+  else
+    log "of", ((e.getEntity() as Projectile).getShooter() as Player).getName()
+  end
+  if way.equals("stops")
+    e.setCancelled(true)
+  end
+on EntityBlockFormEvent
+  log "forms", e.getEntity().getName(), e.getBlock().getType(), e.getNewState().getType(), ((e.getEntity() as Player).getInventory() as PlayerInventory).getBoots().getType()
+  if way.equals("stops")
+    e.setCancelled(true)
+  end
+on BlockIgniteEvent
+  log "lights", e.getCause(), e.getPlayer().getName(), e.getBlock().getType(), (e.getPlayer().getInventory() as PlayerInventory).getItemInMainHand().getType()
+  if way.equals("stops")
+    e.setCancelled(true)
+  end
+"#
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+    owner: String = String()
+}
+
+impl Scene {
+    // Sets the place up by `lines`, has `way` be what the plugin does, and forgets what it logged.
+    fn begins(mut self, way: str, lines: List<str>) {
+        self.s.rig.console("does {way}")
+        for l in ["kill @e[type=!player]", "clear Ann", "fill 0 -60 -2 8 -56 4 air", "fill 0 -61 -2 8 -61 4 stone", "fill 0 -62 -2 8 -62 4 stone"] { self.s.rig.console(l) }
+        for l in lines { self.s.rig.console(l) }
+        self.s.rig.tick_n(2)
+        self.s.rig.accept_pending(self.ann)
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    // What the plugin logged since, of `ticks` more.
+    fn heard(mut self, ticks: i32) -> List<String> {
+        self.s.rig.tick_n(ticks)
+        self.s.listen()
+        return self.s.log.filter(|l| l.starts_with("[changed] ")).map(|l| l.trim_prefix("[changed] ").copy())
+    }
+
+    fn walks(mut self, x: f64, y: f64, z: f64, on_ground: bool) {
+        self.s.rig.send(self.ann, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: if on_ground { ON_GROUND } else { 0u8 } }, State.Play))
+        self.s.rig.send(self.ann, packet(ServerboundClientTickEnd {}, State.Play))
+        self.s.rig.tick_n(1)
+    }
+
+    fn is_so(mut self, what: String, asked: String) {
+        let said = answer_fast(mut self.s.rig, "execute if {asked}")
+        self.s.want(said.contains("passed"), "{what}: not so that {asked}: {said}")
+    }
+
+    // Clicks the top of the block at 2 -60 0 with the right button.
+    fn uses(mut self, sequence: i32) {
+        self.s.rig.send(self.ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 40.0f32, flags: ON_GROUND }, State.Play))
+        self.s.rig.send(self.ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 1, cursor_x: 0.5f32, cursor_y: 0.4f32, cursor_z: 0.5f32, inside: false, border: false, sequence: sequence }, State.Play))
+    }
+
+    // Ann lands on a field from three blocks up.
+    fn tramples(mut self) {
+        for (way, left) in [("looks", "dirt"), ("stops", "farmland")] {
+            self.begins(way, ["setblock 2 -61 0 farmland[moisture=7]", "tp Ann 2.5 -57.0625 0.5 -90 0"])
+            for n in 1..6 { self.walks(2.5, -57.0625 - f64(n) * 0.5, 0.5, false) }
+            self.walks(2.5, -60.0625, 0.5, true)
+            let heard = self.heard(2)
+            self.s.want(heard == ["changes PLAYER FARMLAND DIRT", "by Ann"], "a field, it {way}: {heard}")
+            self.is_so("a field, it {way}", "block 2 -61 0 {left}")
+        }
+    }
+
+    // Ann walks to water in frost walkers. Who asks after her boots gets them, as a plugin does to tell whose ice it is.
+    fn freezes(mut self) {
+        for (way, left) in [("looks", "frosted_ice"), ("stops", "water")] {
+            self.begins(way, ["setblock 7 -61 0 water", "tp Ann 0.5 -60 0.5 -90 0", "item replace entity Ann armor.feet with diamond_boots[enchantments=\{frost_walker:2\}]"])
+            for x in [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0] { self.walks(x, -60.0, 0.5, true) }
+            let heard = self.heard(2)
+            // It's asked of again with each step to another block, as long as there's water.
+            self.s.want(heard.len() >= 1 and heard.all(|l| l == "forms Ann WATER FROSTED_ICE DIAMOND_BOOTS") and (way == "stops" or heard.len() == 1), "ice, it {way}: {heard}")
+            self.is_so("ice, it {way}", "block 7 -61 0 {left}")
+        }
+    }
+
+    // What Ann shoots breaks what a projectile breaks, and lights TNT if it burns.
+    fn shoots(mut self) {
+        for (shot, block, burns) in [("arrow", "tnt", "200s"), ("arrow", "chorus_flower", "0s"), ("arrow", "decorated_pot", "0s"), ("trident", "pointed_dripstone", "0s")] {
+            for way in ["looks", "stops"] {
+                let owner = self.owner.copy()
+                self.begins(way, ["setblock 6 -60 0 end_stone", "tp Ann 0.5 -60 0.5 -90 0"])
+                self.s.rig.console("setblock 6 -59 0 {block}")
+                self.s.rig.console("summon {shot} 3.5 -58.7 0.5 \{NoGravity:1b,Fire:{burns},Motion:[1.5d,0d,0d],Owner:{owner}\}")
+                let heard = self.heard(4)
+                self.s.want(heard == ["changes {shot.to_upper_root()} {block.to_upper_root()} AIR", "of Ann"], "{block} hit, it {way}: {heard}")
+                let there = answer_fast(mut self.s.rig, "execute if block 6 -59 0 {block}")
+                self.s.want(there.contains("passed") == (way == "stops"), "{block} hit, it {way}: whether it's still there: {there}")
+                let lit = answer_fast(mut self.s.rig, "execute if entity @e[type=tnt]")
+                self.s.want(lit.contains("passed") == (block == "tnt" and way == "looks"), "{block} hit, it {way}: whether it's lit: {lit}")
+            }
+        }
+        self.begins("looks", [])
+    }
+
+    // A bottle of water of Ann's lands beside what burns.
+    fn puts_out(mut self) {
+        for (block, floor, to) in [("fire", "netherrack", "AIR"), ("soul_fire", "soul_sand", "AIR"), ("candle[lit=true]", "stone", "CANDLE"), ("candle_cake[lit=true]", "stone", "CANDLE_CAKE"), ("campfire[lit=true]", "stone", "CAMPFIRE")] {
+            for (kind, way) in [("splash_potion", "looks"), ("splash_potion", "stops"), ("lingering_potion", "stops")] {
+                let owner = self.owner.copy()
+                self.begins(way, ["tp Ann 0.5 -60 0.5 -90 0"])
+                self.s.rig.console("setblock 5 -61 0 {floor}")
+                self.s.rig.console("setblock 5 -60 0 {block}")
+                self.s.rig.console("summon {kind} 5.5 -58.5 0.5 \{Motion:[0d,-0.5d,0d],Owner:{owner},Item:\{id:\"minecraft:{kind}\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:water\"\}\}\}\}")
+                let heard = self.heard(8)
+                self.s.want(heard == ["changes {kind.to_upper_root()} {block.split("[")[0].to_upper_root()} {to}", "of Ann"], "{block} by a {kind}, it {way}: {heard}")
+                let there = answer_fast(mut self.s.rig, "execute if block 5 -60 0 {block}")
+                self.s.want(there.contains("passed") == (way == "stops"), "{block} by a {kind}, it {way}: whether it still burns: {there}")
+            }
+        }
+    }
+
+    // Ann eats of a cake, and its last slice.
+    fn eats(mut self) {
+        for (way, cake, to, left) in [("looks", "cake", "CAKE", "cake[bites=1]"), ("looks", "cake[bites=6]", "AIR", "air"), ("stops", "cake", "CAKE", "cake[bites=0]")] {
+            self.begins(way, ["tp Ann 0.5 -60 0.5 -90 40", "effect give Ann hunger 1 255"])
+            self.s.rig.console("setblock 2 -60 0 {cake}")
+            // Till she's hungry.
+            self.s.rig.tick_n(30)
+            let before = answer_fast(mut self.s.rig, "data get entity Ann foodLevel")
+            _ = self.s.sent(self.ann)
+            self.uses(1)
+            let heard = self.heard(2)
+            self.s.want(heard == ["changes PLAYER CAKE {to}", "by Ann"], "{cake}, it {way}: {heard}")
+            self.is_so("{cake}, it {way}", "block 2 -60 0 {left}")
+            let after = answer_fast(mut self.s.rig, "data get entity Ann foodLevel")
+            self.s.want((before == after) == (way == "stops"), "{cake}, it {way}: {before} and then {after}")
+            // Her client has eaten by then.
+            let is_told = self.s.sent(self.ann).any(|p| p.0 == "set_health")
+            self.s.want(is_told, "{cake}, it {way}: she isn't told how hungry she is")
+        }
+    }
+
+    // An arrow of Ann's that burns lights a candle, a candle on a cake and a campfire, as if she did.
+    fn shoots_light(mut self) {
+        for block in ["candle[lit=false]", "candle_cake[lit=false]", "campfire[lit=false]"] {
+            for way in ["looks", "stops"] {
+                let owner = self.owner.copy()
+                self.begins(way, ["setblock 6 -60 0 stone", "tp Ann 0.5 -60 0.5 -90 0"])
+                self.s.rig.console("setblock 6 -59 0 {block}")
+                self.s.rig.console("summon arrow 3.5 -58.8 0.5 \{NoGravity:1b,Fire:200s,Motion:[1.5d,0d,0d],Owner:{owner}\}")
+                let heard = self.heard(4)
+                self.s.want(heard == ["lights ARROW Ann {block.split("[")[0].to_upper_root()} AIR"], "{block} shot, it {way}: {heard}")
+                let there = answer_fast(mut self.s.rig, "execute if block 6 -59 0 {block}")
+                self.s.want(there.contains("passed") == (way == "stops"), "{block} shot, it {way}: whether it's unlit: {there}")
+            }
+        }
+        self.begins("looks", [])
+    }
+
+    // Ann puts a candle on a cake. Kept from that she eats of it, which is asked of too, and then her candle would go in front of it.
+    fn tops_cake(mut self) {
+        let ways: List<(str, List<String>, str, i32)> = [("looks", ["changes PLAYER CAKE CANDLE_CAKE", "by Ann"], "candle_cake[lit=false]", 2), ("stops", ["changes PLAYER CAKE CANDLE_CAKE", "by Ann", "changes PLAYER CAKE CAKE", "by Ann"], "cake[bites=0]", 3)]
+        for (way, want, left, candles) in ways {
+            self.begins(way, ["tp Ann 0.5 -60 0.5 -90 40", "effect give Ann hunger 1 255", "setblock 2 -60 0 cake", "item replace entity Ann weapon.mainhand with candle 3"])
+            self.s.rig.tick_n(30)
+            self.uses(1)
+            let heard = self.heard(2)
+            self.s.want(heard == want, "a candle on a cake, it {way}: {heard}")
+            self.is_so("a candle on a cake, it {way}", "block 2 -60 0 {left}")
+            self.is_so("a candle on a cake, it {way}", "items entity Ann weapon.mainhand candle[count={candles}]")
+        }
+    }
+
+    // Ann puts a pie, which always fills it by one, into a composter.
+    fn composts(mut self) {
+        for (way, left, pies) in [("looks", 1, 4), ("stops", 0, 5)] {
+            self.begins(way, ["tp Ann 0.5 -60 0.5 -90 40", "setblock 2 -60 0 composter", "item replace entity Ann weapon.mainhand with pumpkin_pie 5"])
+            self.uses(1)
+            let heard = self.heard(2)
+            self.s.want(heard == ["changes PLAYER COMPOSTER COMPOSTER", "by Ann"], "a composter, it {way}: {heard}")
+            self.is_so("a composter, it {way}", "block 2 -60 0 composter[level={left}]")
+            self.is_so("a composter, it {way}", "items entity Ann weapon.mainhand pumpkin_pie[count={pies}]")
+        }
+    }
+
+    // Ann picks glow berries.
+    fn picks(mut self) {
+        for (way, left) in [("looks", "false"), ("stops", "true")] {
+            self.begins(way, ["tp Ann 0.5 -60 0.5 -90 40", "setblock 2 -59 0 stone", "setblock 2 -60 0 cave_vines[berries=true]"])
+            self.uses(1)
+            let heard = self.heard(2)
+            self.s.want(heard == ["changes PLAYER CAVE_VINES CAVE_VINES", "by Ann"], "glow berries, it {way}: {heard}")
+            self.is_so("glow berries, it {way}", "block 2 -60 0 cave_vines[berries={left}]")
+        }
+    }
+
+    // Ann steps on redstone ore, hits it and clicks it. As long as it stays dark it's asked of again with each tick she stands on it.
+    fn lights_ore(mut self) {
+        for how in ["steps", "hits", "clicks"] {
+            for (way, left) in [("looks", "true"), ("stops", "false")] {
+                let y = if how == "steps" { -61 } else { -60 }
+                self.begins(way, ["tp Ann 0.5 -60 0.5 -90 40"])
+                self.s.rig.console("setblock 2 {y} 0 redstone_ore")
+                self.s.rig.tick_n(1)
+                match how {
+                    "steps" => { for x in [1.0, 1.5, 2.1, 2.5, 2.5, 2.5] { self.walks(x, -60.0, 0.5, true) } },
+                    "hits" => self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 4u8, sequence: 1 }, State.Play)),
+                    _ => self.uses(1),
+                }
+                let heard = self.heard(2)
+                let one: List<String> = ["changes PLAYER REDSTONE_ORE REDSTONE_ORE", "by Ann"]
+                self.s.want(heard[..heard.len().min(2)] == one and heard.all(|l| one.contains(l)) and (heard.len() == 2 or (how == "steps" and way == "stops")), "ore, she {how}, it {way}: {heard}")
+                self.is_so("ore, she {how}, it {way}", "block 2 {y} 0 redstone_ore[lit={left}]")
+            }
+        }
+    }
+
+    // Ann walks into powder snow while she burns, which puts her out whether the snow may melt or not.
+    fn melts(mut self) {
+        for (way, left) in [("looks", "air"), ("stops", "powder_snow")] {
+            self.begins(way, ["tp Ann 1.5 -60 0.5 -90 40", "setblock 1 -61 0 netherrack", "setblock 1 -60 0 fire"])
+            self.s.rig.tick_n(20)
+            self.s.rig.console("setblock 1 -60 0 air")
+            self.s.rig.console("setblock 2 -60 0 powder_snow")
+            for x in [1.7, 2.0, 2.3, 2.5] { self.walks(x, -60.0, 0.5, true) }
+            let heard = self.heard(2)
+            self.s.want(heard == ["changes PLAYER POWDER_SNOW AIR", "by Ann"], "powder snow, it {way}: {heard}")
+            self.is_so("powder snow, it {way}", "block 2 -60 0 {left}")
+            let fire = answer_fast(mut self.s.rig, "data get entity Ann Fire")
+            self.s.want(fire.contains("data: -") or fire.contains("data: 0"), "powder snow, it {way}: she burns on: {fire}")
+        }
+    }
+
+    // Ann stands on a big dripleaf. It's asked of as long as it's level.
+    fn tilts(mut self) {
+        for way in ["looks", "stops"] {
+            self.begins(way, ["setblock 2 -61 0 clay", "setblock 2 -60 0 big_dripleaf", "tp Ann 2.5 -58.5 0.5 -90 40"])
+            for y in [-58.8, -59.0] { self.walks(2.5, y, 0.5, false) }
+            for _ in 0..4 { self.walks(2.5, -59.0625, 0.5, true) }
+            let heard = self.heard(1)
+            let one: List<String> = ["changes PLAYER BIG_DRIPLEAF BIG_DRIPLEAF", "by Ann"]
+            self.s.want(heard[..heard.len().min(2)] == one and heard.all(|l| one.contains(l)) and (heard.len() == 2) == (way == "looks"), "a dripleaf, it {way}: {heard}")
+            let level = answer_fast(mut self.s.rig, "execute if block 2 -60 0 big_dripleaf[tilt=none]")
+            self.s.want(level.contains("passed") == (way == "stops"), "a dripleaf, it {way}: whether it's level: {level}")
+        }
+    }
+
+    // Ann lights a candle, a candle on a cake and a campfire, and sets a fire on a block.
+    fn lights(mut self) {
+        for block in ["candle", "candle_cake", "campfire[lit=false]", "netherrack"] {
+            let name = block.split("[")[0].copy()
+            let (asked, y, lit) = if name == "netherrack" { (String("AIR"), -59, String("fire")) } else { (name.to_upper_root(), -60, "{name}[lit=true]") }
+            for tool in ["flint_and_steel", "fire_charge"] {
+                for way in ["looks", "stops"] {
+                    let what = "{name} by {tool}, it {way}"
+                    self.begins(way, ["tp Ann 0.5 -60 0.5 -90 40"])
+                    self.s.rig.console("setblock 2 -60 0 {block}")
+                    self.s.rig.console("item replace entity Ann weapon.mainhand with {tool}")
+                    self.s.rig.tick_n(2)
+                    self.uses(1)
+                    let heard = self.heard(2)
+                    self.s.want(heard == ["lights {if tool == "fire_charge" { "FIREBALL" } else { "FLINT_AND_STEEL" }} Ann {asked} {tool.to_upper_root()}"], "{what}: {heard}")
+                    let there = answer_fast(mut self.s.rig, "execute if block 2 {y} 0 {lit}")
+                    self.s.want(there.contains("passed") == (way == "looks"), "{what}: whether it's lit: {there}")
+                    self.pays(what, tool, way == "looks")
+                }
+            }
+        }
+    }
+
+    // Flint and steel is worn and a fire charge used up only where something came of it.
+    fn pays(mut self, what: String, tool: str, is_paid: bool) {
+        let holds = if tool == "fire_charge" { "fire_charge" } else { "flint_and_steel[damage=0]" }
+        let has = answer_fast(mut self.s.rig, "execute if items entity Ann weapon.mainhand {holds}")
+        self.s.want(has.contains("passed") != is_paid, "{what}: she still has {holds}: {has}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Changed.jar")
+    write(jar.copy(), plugin_jar("Changed", CHANGED))!
+    let made = convert(calx, [jar], join(plugins, "changed.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var t = Scene { s: Server.start(dir.copy()) }
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:random_tick_speed 0"] { t.s.rig.console(l) }
+    t.ann = t.s.join("Ann")
+    t.s.rig.accept_pending(t.ann)
+    for l in ["gamemode survival Ann", "effect give Ann resistance infinite 4 true"] { t.s.rig.console(l) }
+    let said = answer_fast(mut t.s.rig, "data get entity Ann UUID")
+    t.owner = said[said.find("[") ?? 0..].trim().copy()
+
+    t.tramples()
+    t.freezes()
+    t.shoots()
+    t.puts_out()
+    t.eats()
+    t.lights()
+    t.shoots_light()
+    t.tops_cake()
+    t.composts()
+    t.picks()
+    t.lights_ore()
+    t.melts()
+    t.tilts()
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -1,0 +1,232 @@
+module jrt.minecraft_saves
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table}
+import jrt.classes.{MINECRAFT_ARMORSTAND, MINECRAFT_DISPLAY, MINECRAFT_DISPLAY_BLOCKDISPLAY, MINECRAFT_DISPLAY_ITEMDISPLAY, MINECRAFT_DISPLAY_TEXTDISPLAY, MINECRAFT_INTERACTION, MINECRAFT_LIVING_ENTITY, MINECRAFT_MOB, SERVER_PLAYER, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entities.{make_so, set_value, uuid_of, value as saved_value}
+import jrt.game.{json_of}
+import jrt.items.{stack_nbt}
+import jrt.minecraft_blocks.{NUMBER}
+import jrt.minecraft_handles.{OF}
+import jrt.minecraft_packets.{Body, Reader}
+import jrt.minecraft_text.{adventure_text, text_tag}
+import jrt.minecraft_values.{BLOCK_POS, BOOLEAN, BYTE, FLOAT, INT, LONG, OPTIONAL_BLOCK_POS, OPTIONAL_LIVING, OPTIONAL_UNSIGNED_INT, ROTATION, STRING}
+import jrt.text_tags.{json_tag}
+import jrt.traits.{set_state}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// What an entity's values are saved as, by which they reach the server: a plugin that sets one of an entity
+// that's there changes the entity itself.
+
+/// Changes value `id` of an entity to `now`, from `was`, both as the packet has them, and of the kind `kind`.
+/// `value` is the first as a Java object, and `holder` Minecraft's entity.
+pub fn change(vm: mut Vm, holder: Ref, id: i32, kind: i32, was: List<u8>, now: List<u8>, value: Ref) ! Thrown {
+    let craft = vm.peek_r(holder, OF)
+    if id == 0 {
+        try change_flags(mut vm, craft, was[0], now[0])
+        return
+    }
+    if id >= FIRST_OF_A_MOB and id != 9 and SAY_ALL.contains(kind) and vm.is_a(holder, MINECRAFT_MOB) {
+        try change_as_sent(mut vm, craft, id, kind, now)
+        return
+    }
+    for (path, tag) in try saved_as(mut vm, holder, id, now, value) {
+        _ = try set_value(mut vm, craft, path.copy(), tag.copy())
+    }
+}
+
+/// The first value that not every entity has.
+const FIRST_OF_A_MOB: i32 = 8
+
+/// The kinds whose values say all of themselves, which the server takes of a mob as clients get them.
+const SAY_ALL: [i32; 11] = [BYTE, INT, LONG, FLOAT, STRING, BOOLEAN, ROTATION, BLOCK_POS, OPTIONAL_BLOCK_POS, OPTIONAL_LIVING, OPTIONAL_UNSIGNED_INT]
+
+fn change_as_sent(vm: mut Vm, craft: Ref, id: i32, kind: i32, now: List<u8>) ! Thrown {
+    let who = try uuid_of(vm, craft)
+    var all: List<Tag> = []
+    // One in no world yet keeps all that was set, and gets them together as it comes into one.
+    if let u = vm.host.unborn.find(|o| o.id == who) {
+        if let List(had) = (u.state ?? Tag.End).get("synced") ?? Tag.End {
+            for one in had {
+                if let ByteArray(b) = one {
+                    if i32(u8.wrap(b[0])) != id {
+                        all.push(one.copy())
+                    }
+                }
+            }
+        }
+    }
+    var body = Body {}
+    body.byte(id)
+    body.byte(1)
+    body.varint(kind)
+    body.plain(now)
+    all.push(Tag.ByteArray(body.so_far().map(|b| i8.wrap(b))))
+    try set_state(mut vm, craft, "synced", Tag.List(all))
+}
+
+/// The bits of an entity's flags that a plugin can set, and what each is.
+const FLAGS: [(u8, str); 6] = [(2, "sneaking"), (8, "sprinting"), (16, "swimming"), (32, "invisible"), (64, "glowing"), (128, "gliding")]
+
+fn change_flags(vm: mut Vm, craft: Ref, was: u8, now: u8) ! Thrown {
+    let who = try uuid_of(vm, craft)
+    let waits = vm.host.unborn.any(|u| u.id == who)
+    for (bit, what) in FLAGS {
+        if (now ^ was) & bit != 0 {
+            if waits {
+                try set_state(mut vm, craft, String(what), yes(now & bit != 0))
+            } else {
+                try make_so(mut vm, what, craft, now & bit != 0)
+            }
+        }
+    }
+    if (now ^ was) & 1 != 0 {
+        _ = try set_value(mut vm, craft, "HasVisualFire", yes(now & 1 != 0))
+    }
+}
+
+fn yes(on: bool) -> Tag {
+    return Tag.Byte(if on { 1 } else { 0 })
+}
+
+fn numbers(r: mut Reader, n: usize) -> Tag {
+    var all: List<Tag> = []
+    for _ in 0..n {
+        all.push(Tag.Float(r.float()))
+    }
+    return Tag.List(all)
+}
+
+fn word(all: List<str>, at: u8) -> Tag {
+    return Tag.String(if usize(at) < all.len() { String(all[usize(at)]) } else { String(all[0]) })
+}
+
+fn saved_as(vm: mut Vm, holder: Ref, id: i32, now: List<u8>, value: Ref) -> List<(String, Tag)> ! Thrown {
+    var r = Reader { bytes: now.copy() }
+    match id {
+        1 => return [("Air", Tag.Short(i16.wrap(r.varint())))],
+        2 => {
+            let text = vm.peek_r(value, 0)
+            let json: String? = if text == NULL { none } else { try json_of(vm, try adventure_text(vm, text)) }
+            return [("CustomName", if let j = json { json_tag(j) } else { Tag.End })]
+        },
+        3 => return [("CustomNameVisible", yes(r.byte() != 0))],
+        4 => return [("Silent", yes(r.byte() != 0))],
+        5 => return [("NoGravity", yes(r.byte() != 0))],
+        7 => return [("TicksFrozen", Tag.Int(r.varint()))],
+        _ => {},
+    }
+    if vm.is_a(holder, MINECRAFT_DISPLAY) {
+        if id < 23 {
+            return try of_display(mut vm, holder, id, mut r)
+        }
+        return try of_its_kind(mut vm, holder, id, mut r, value)
+    }
+    if vm.is_a(holder, MINECRAFT_INTERACTION) {
+        match id {
+            8 => return [("width", Tag.Float(r.float()))],
+            9 => return [("height", Tag.Float(r.float()))],
+            10 => return [("response", yes(r.byte() != 0))],
+            _ => {},
+        }
+    }
+    if vm.is_a(holder, MINECRAFT_ARMORSTAND) {
+        if id == 15 {
+            let bits = r.byte()
+            return [("Small", yes(bits & 1 != 0)), ("ShowArms", yes(bits & 4 != 0)), ("NoBasePlate", yes(bits & 8 != 0)), ("Marker", yes(bits & 16 != 0))]
+        }
+        if id >= 16 and id < 22 {
+            let part = ["Head", "Body", "LeftArm", "RightArm", "LeftLeg", "RightLeg"][usize.wrap(id - 16)]
+            return [("Pose.{part}", numbers(mut r, 3))]
+        }
+    }
+    if id == 9 and vm.is_a(holder, MINECRAFT_LIVING_ENTITY) and vm.class_at(holder) != SERVER_PLAYER {
+        return [("Health", Tag.Float(r.float()))]
+    }
+    fail unsettable(mut vm, id)
+}
+
+fn unsettable(vm: mut Vm, id: i32) -> Thrown {
+    return vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "value {id} of an entity's data can't be set here. It can be sent to a player in a ClientboundSetEntityDataPacket, or set by what Bukkit has for it")
+}
+
+/// How a display is moved, and how each of these is where it says nothing of it. The server takes only all
+/// four of them.
+const PARTS: [(str, [f32; 4]); 4] = [("translation", [0.0f32, 0.0, 0.0, 0.0]), ("scale", [1.0f32, 1.0, 1.0, 0.0]), ("left_rotation", [0.0f32, 0.0, 0.0, 1.0]), ("right_rotation", [0.0f32, 0.0, 0.0, 1.0])]
+
+// What every display has, from 8 to 22.
+fn of_display(vm: mut Vm, holder: Ref, id: i32, r: mut Reader) -> List<(String, Tag)> ! Thrown {
+    if id >= 11 and id < 15 {
+        let craft = vm.peek_r(holder, OF)
+        let there = (try saved_value(mut vm, craft, "transformation")) ?? Tag.End
+        var all: LinkedMap<String, Tag> = LinkedMap()
+        for (n, part) in PARTS.enumerate() {
+            let (name, usual) = part
+            let count: usize = if n < 2 { 3 } else { 4 }
+            let told = if id == 11 + i32.wrap(n) { numbers(mut r, count) } else { there.get(name) ?? Tag.List(usual[..count].map(|v| Tag.Float(v))) }
+            all.insert(String(name), told)
+        }
+        return [("transformation", Tag.Compound(all))]
+    }
+    let named: (String, Tag) = match id {
+        8 => ("start_interpolation", Tag.Int(r.varint())),
+        9 => ("interpolation_duration", Tag.Int(r.varint())),
+        10 => ("teleport_duration", Tag.Int(r.varint())),
+        15 => ("billboard", word(["fixed", "vertical", "horizontal", "center"].to_list(), r.byte())),
+        16 => ("brightness", light(r.varint())),
+        17 => ("view_range", Tag.Float(r.float())),
+        18 => ("shadow_radius", Tag.Float(r.float())),
+        19 => ("shadow_strength", Tag.Float(r.float())),
+        20 => ("width", Tag.Float(r.float())),
+        21 => ("height", Tag.Float(r.float())),
+        _ => ("glow_color_override", Tag.Int(r.varint())),
+    }
+    return [named]
+}
+
+// The light a display is seen in, whatever there is, or nothing for one that takes what there is.
+fn light(both: i32) -> Tag {
+    if both == -1 {
+        return Tag.End
+    }
+    var all: LinkedMap<String, Tag> = LinkedMap()
+    all.insert("block", Tag.Int(both >> 4 & 15))
+    all.insert("sky", Tag.Int(both >> 20 & 15))
+    return Tag.Compound(all)
+}
+
+const HELD_AS: [str; 10] = ["none", "thirdperson_lefthand", "thirdperson_righthand", "firstperson_lefthand", "firstperson_righthand", "head", "gui", "ground", "fixed", "on_shelf"]
+
+// What a display of an item, a block or a text shows, from 23 on.
+fn of_its_kind(vm: mut Vm, holder: Ref, id: i32, r: mut Reader, value: Ref) -> List<(String, Tag)> ! Thrown {
+    if vm.is_a(holder, MINECRAFT_DISPLAY_ITEMDISPLAY) {
+        match id {
+            23 => {
+                let craft = try vm.get_r(value, 0)
+                return [("item", (try stack_nbt(vm, craft)) ?? Tag.End)]
+            },
+            24 => return [("item_display", word(HELD_AS.to_list(), r.byte()))],
+            _ => {},
+        }
+    }
+    if id == 23 and vm.is_a(holder, MINECRAFT_DISPLAY_BLOCKDISPLAY) {
+        let state = try vm.get_i(value, NUMBER)
+        return [("block_state", block_table(mut vm).value.tag(state))]
+    }
+    if vm.is_a(holder, MINECRAFT_DISPLAY_TEXTDISPLAY) {
+        match id {
+            23 => return [("text", try text_tag(vm, value))],
+            24 => return [("line_width", Tag.Int(r.varint()))],
+            25 => return [("background", Tag.Int(r.varint()))],
+            26 => return [("text_opacity", Tag.Byte(i8.wrap(r.byte())))],
+            27 => {
+                let bits = r.byte()
+                let side = if bits & 8 != 0 { "left" } else if bits & 16 != 0 { "right" } else { "center" }
+                return [("shadow", yes(bits & 1 != 0)), ("see_through", yes(bits & 2 != 0)), ("default_background", yes(bits & 4 != 0)), ("alignment", Tag.String(String(side)))]
+            },
+            _ => {},
+        }
+    }
+    fail unsettable(mut vm, id)
+}

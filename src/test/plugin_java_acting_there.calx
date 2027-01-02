@@ -1,0 +1,158 @@
+/// Whoever does something is online, in their world and near it while a converted plugin hears of what comes of it, as on Paper
+/// (CAL-2839, round 205a): the wool of a sheep they shear, the cow a mooshroom turns into, what they drop or break, a spawn egg, and what
+/// they change by a command. What the plugin gives them meanwhile they have once.
+module test.plugin_java_acting_there
+
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ServerboundInteract, ServerboundPlayerAction, ServerboundUseItemOn}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+field String way
+enable
+  way = "lets"
+command does
+  way = Arrays.asList(args).get(0) as String
+on EntityDropItemEvent
+  log "drop", e.getItemDrop().getItemStack().getType(), "away", Objects.isNull(Bukkit.getPlayerExact("Ann")), "online", Bukkit.getOnlinePlayers().size(), "here", e.getEntity().getWorld().getPlayers().size(), "near", e.getEntity().getLocation().getNearbyPlayers(6.0).size()
+on ItemSpawnEvent
+  log "item", e.getEntity().getItemStack().getType(), "away", Objects.isNull(Bukkit.getPlayerExact("Ann")), "online", Bukkit.getOnlinePlayers().size(), "here", e.getEntity().getWorld().getPlayers().size(), "near", e.getLocation().getNearbyPlayers(6.0).size()
+  if way.equals("gives")
+    way = "lets"
+    Bukkit.getPlayerExact("Ann").getInventory().addItem(new ItemStack(Material.STICK, 3))
+  end
+on CreatureSpawnEvent
+  log "mob", e.getEntity().getType(), "away", Objects.isNull(Bukkit.getPlayerExact("Ann")), "online", Bukkit.getOnlinePlayers().size(), "here", e.getEntity().getWorld().getPlayers().size(), "near", e.getLocation().getNearbyPlayers(6.0).size()
+on TimeSkipEvent
+  log "time", "away", Objects.isNull(Bukkit.getPlayerExact("Ann")), "online", Bukkit.getOnlinePlayers().size(), "here", e.getWorld().getPlayers().size()
+on WorldGameRuleChangeEvent
+  log "rule", "away", Objects.isNull(Bukkit.getPlayerExact("Ann")), "online", Bukkit.getOnlinePlayers().size(), "here", e.getWorld().getPlayers().size()
+"#
+
+struct Scene {
+    s: Server
+    ann: usize
+    cases: i32 = 0
+}
+
+impl Scene {
+    fn console(mut self, lines: List<String>) {
+        for l in lines { self.s.rig.console(l) }
+    }
+
+    fn forget(mut self) {
+        self.s.rig.tick_n(1)
+        self.s.listen()
+        self.s.log.clear()
+    }
+
+    // Only the two players, Ann with `held` in her hand, and what `line` brings. Gives the number Ann's client knows it by.
+    fn sets(mut self, held: str, line: str) -> i32 {
+        self.console(["does lets", "kill @e[type=!player]", "clear Ann", "item replace entity Ann weapon.mainhand with {held}"])
+        self.s.rig.tick_n(3)
+        self.s.rig.clients[self.ann].seen.clear()
+        if not line.is_empty() { self.s.rig.console(String(line)) }
+        self.s.rig.tick_n(3)
+        let seen = self.s.rig.clients[self.ann].seen.copy()
+        self.forget()
+        return if seen.is_empty() { 0 } else { seen[seen.len() - 1] }
+    }
+
+    // Everything the plugin has heard since has Ann and Ben online, in the world and near it, and it's `should`, each followed by that.
+    fn finds(mut self, what: str, should: List<str>) {
+        self.s.rig.tick_n(3)
+        self.s.listen()
+        self.cases += 1
+        let all = self.s.log.filter(|l| l.starts_with("[acting] ")).map(|l| l[9..].copy())
+        self.s.log.clear()
+        let want = should.map(|w| if w == "time" or w == "rule" { "{w} away false online 2 here 2" } else { "{w} away false online 2 here 2 near 2" })
+        self.s.want(all == want, "{what}:\n  {all.join("\n  ")}\nnot\n  {want.join("\n  ")}")
+    }
+
+    fn holds(mut self, what: str, test: String) {
+        let said = answer_fast(mut self.s.rig, "execute if {test}")
+        self.s.want(said.contains("passed"), "{what}: `{test}`: {said}")
+    }
+
+    fn clicks(mut self, id: i32) {
+        self.s.rig.send(self.ann, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    }
+
+    fn types(mut self, line: str) {
+        self.s.rig.send(self.ann, packet(ServerboundChatCommand { command: String(line) }, State.Play))
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Acting.jar")
+    write(jar.copy(), plugin_jar("Acting", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "acting.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it") and not made.contains("never calls either"), made)
+    var t = Scene { s: Server.start(dir.copy()), ann: 0 }
+    t.console(["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamerule advance_weather false"])
+    t.ann = t.s.join("Ann")
+    let ben = t.s.join("Ben")
+    t.console(["op Ann", "gamemode survival Ann", "gamemode creative Ben", "fill -3 99 -3 8 99 8 stone", "fill -3 100 -3 8 104 8 air", "tp Ann 0.5 100 0.5 0 20", "tp Ben -1.5 100 -1.5 0 20"])
+    t.s.rig.tick_n(2)
+    t.s.rig.accept_pending(t.ann)
+    t.s.rig.accept_pending(ben)
+    t.s.rig.tick_n(2)
+
+    let golem = t.sets("shears", "summon snow_golem 0.5 100 2.5 \{NoAI:1b\}")
+    t.clicks(golem)
+    t.finds("a snow golem shorn", ["drop CARVED_PUMPKIN", "item CARVED_PUMPKIN"])
+
+    // What the plugin gives her as she's put back stays, and there's one of it.
+    let other = t.sets("shears", "summon snow_golem 0.5 100 2.5 \{NoAI:1b\}")
+    t.console(["does gives"])
+    t.forget()
+    t.clicks(other)
+    t.finds("a snow golem shorn, and Ann given sticks", ["drop CARVED_PUMPKIN", "item CARVED_PUMPKIN"])
+    t.holds("the sticks she's given", String("items entity Ann container.* stick[count=3]"))
+    t.holds("her shears", String("items entity Ann weapon.mainhand shears[damage=1]"))
+
+    let moo = t.sets("shears", "summon mooshroom 0.5 100 2.5 \{NoAI:1b\}")
+    t.clicks(moo)
+    t.finds("a mooshroom shorn", ["drop RED_MUSHROOM", "item RED_MUSHROOM", "drop RED_MUSHROOM", "item RED_MUSHROOM", "drop RED_MUSHROOM", "item RED_MUSHROOM", "drop RED_MUSHROOM", "item RED_MUSHROOM", "drop RED_MUSHROOM", "item RED_MUSHROOM", "mob COW"])
+
+    _ = t.sets("bread 2", "")
+    t.s.rig.send(t.ann, packet(ServerboundPlayerAction { action: 4, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+    t.finds("bread dropped", ["item BREAD"])
+
+    _ = t.sets("air", "setblock 1 100 2 torch")
+    t.s.rig.send(t.ann, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: 1, y: 100, z: 2 }, direction: 1u8, sequence: 1 }, State.Play))
+    t.finds("a torch broken", ["item TORCH"])
+
+    _ = t.sets("cow_spawn_egg", "")
+    t.s.rig.send(t.ann, packet(ServerboundUseItemOn { hand: 0, pos: BlockPos { x: 1, y: 99, z: 2 }, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 2 }, State.Play))
+    t.finds("a spawn egg used", ["mob COW"])
+
+    _ = t.sets("air", "")
+    t.types("summon pig 1.5 100 2.5")
+    t.finds("a pig summoned", ["mob PIG"])
+    t.types("time set 6000")
+    t.finds("the time set", ["time"])
+    t.types("gamerule keep_inventory true")
+    t.finds("a rule changed", ["rule"])
+
+    t.s.want(t.cases == 9, "{t.cases} cases played and not 9")
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

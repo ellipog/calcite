@@ -820,7 +820,7 @@ A plugin's data pack loads after the world's packs, so its files win over theirs
 
 A file that depends on the plugin's config can be made as the plugin loads: `data_pack_file(path, contents)` adds it to the plugin's data pack for this start, over a file the plugin ships at the same path. For files that change how the world generates, build them from what `worldgen_config_offer` returns. That's the config the world keeps, so its new chunks fit the old ones after someone edits the settings.
 
-The world keeps a config offered for a dimension by its name, such as `minecraft:overworld`, but not one offered for `*`. The plugin then counts as one that generates that dimension: the server doesn't start with the world if the plugin is missing or an update doesn't name the older version in [`continues`](worldgen.md). Only a plugin running native can add files. If its own pack has a link in it, or a folder where the plugin adds a file, the log says so and the whole pack is left out. A world that keeps such a config then doesn't start either.
+The world keeps a config offered for a dimension by its name, such as `minecraft:overworld`, but not one offered for `*`. The plugin then counts as one that generates that dimension: the server doesn't start with the world if the plugin is missing or an update doesn't name the older version in [`continues`](worldgen.md). Only a plugin running native can add files this way. If its own pack has a link in it, or a folder where the plugin adds a file, the log says so and the whole pack is left out. A world that keeps such a config then doesn't start either.
 
 A recipe's `type` can be a `recipe_serializer` a plugin registered. The server checks only that the file is an object with a type it knows. No recipe book shows the recipe, but advancements and recipe tags can name it. The plugin reads the file itself with `live_resource`, from its [live instance](live-instance.md#data-packs).
 
@@ -833,5 +833,38 @@ The server never makes such a recipe in a furnace or stonecutter. It makes it in
 The server keeps each answer and asks again only for another grid, after `/reload`, or once the live instance has started anew, so an answer can depend only on the input. The calls come with no player, and a plugin that fails makes nothing. `live_craft` passes over these recipes for grids the server hasn't asked about yet.
 
 Blocks and entities that keep state in memory and act every tick are in [Live instances](live-instance.md).
+
+## A data pack of its own
+
+A plugin can also make a data pack as it loads, with whatever a data pack can have: enchantments, damage types, tags, recipes, loot tables and the rest, in any namespace. It's a second pack beside the one the plugin ships, and `data_pack_put` puts files in it. Native and WASM plugins can both use it, while `data_pack_file` adds to the shipped pack and works only in a native plugin. The second pack is read after the world's packs and the plugin's `data` folder. `/datapack list` shows it as `plugin/<id>/made`. It's made anew each time the plugin loads, so it can follow the plugin's settings.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_put(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_put(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+In a tag, what other packs have stays unless the file has `"replace": true`.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `data_pack_put(path, contents)` | Puts a file in the pack, or replaces the one it gave for that path. JSON has to be JSON. What's in it is checked as the server reads its packs. | `missing_capability` without `registries`. `denied` without `console` for functions, structures, world generation, trial spawners and the tags of functions, which can run commands. `wrong_phase` after load. `bad_argument` for a path a pack can't have, text that isn't JSON or a pack that's too large, with the reason in `last_error`. |
+| `data_pack_read(folder)` | Gives the JSON files in a folder such as `tags/item`, with the folders in it: an NBT compound with a list for each file's ID, of the file as each pack has it, the lowest pack's first. It has Minecraft's packs, the world's and those of the plugins loaded before this one. | `missing_capability` without `registries`. `wrong_phase` after load. `bad_argument` for a folder a pack can't have. |
+
+If the pack can't be read as the server starts, the server logs why, turns the plugin off and starts without it. While the server runs, the plugin can only be reloaded if it gives the same files. Otherwise it takes a restart.
 
 Reference: [registry](api/registry.md).

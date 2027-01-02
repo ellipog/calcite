@@ -1,0 +1,235 @@
+module jrt.discovered_packs
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boot_data.{BootData, Found}
+import jrt.classes.{LINKED_HASH_MAP, NO_SUCH_ELEMENT_EXCEPTION, PACK_CONFIGURER, PACK_REGISTRAR}
+import jrt.datapacks.{found, own_pack}
+import jrt.file_systems.{path_of_uri}
+import jrt.files.{at_path, listed, path_text, read_file}
+import jrt.game.{component}
+import jrt.holder_refs.{json_in}
+import jrt.maps.{unmodifiable_map}
+import jrt.object.{new_table, table_get, table_put, text_of}
+import jrt.sources.{file_at}
+import jrt.vm.{PLUGIN_DESCRIPTION, Vm}
+import jrt.zip_format.{content, directory}
+import std.json.{Json}
+import std.url.{decode as percent_decode}
+
+// The data packs a bootstrapper has the server find: one in its own jar, in a folder or in a zip. What's in them goes in
+// the plugins' own pack, which the server reads with the rest, in the order they were found. `jrt.boot_events` brings
+// the event, before those of the registries and the tags, so what's in such a pack is there for them.
+
+// Of a registrar: each pack by its name, and what the handler that's running was given as a bootstrapper.
+const PACKS: usize = 0
+const OWNER: usize = 1
+
+/// The registrar with the packs the server has found itself.
+pub fn new_registrar(vm: mut Vm) -> Ref {
+    let made = vm.new_object(PACK_REGISTRAR)
+    let all = new_table(mut vm, LINKED_HASH_MAP, true)
+    vm.put_r(made, PACKS, all)
+    if let ok(there) = found(mut vm) {
+        for pack in there.0 {
+            let name = vm.peek_r(pack, 0)
+            if let err(_) = table_put(mut vm, all, name, pack) { return made }
+        }
+    }
+    return made
+}
+
+/// Whose handler is told next.
+pub fn set_owner(vm: mut Vm, registrar: Ref, context: Ref) {
+    vm.put_r(registrar, OWNER, context)
+}
+
+fn pack_called(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, PACKS)
+    return if name == NULL { NULL } else { try table_get(mut vm, all, name) }
+}
+
+//@ io/papermc/paper/datapack/DatapackRegistrar.hasPackDiscovered(Ljava/lang/String;)Z
+pub fn has_pack(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    return (try pack_called(mut vm, this, name)) != NULL
+}
+
+//@ io/papermc/paper/datapack/DatapackRegistrar.getDiscoveredPack(Ljava/lang/String;)Lio/papermc/paper/datapack/DiscoveredDatapack;
+pub fn get_pack(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let pack = try pack_called(mut vm, this, name)
+    if pack == NULL {
+        let shown = if name == NULL { String("null") } else { try vm.text(name) }
+        fail vm.raise(NO_SUCH_ELEMENT_EXCEPTION, "No pack with id {shown} was discovered")
+    }
+    return pack
+}
+
+//@ io/papermc/paper/datapack/DatapackRegistrar.getDiscoveredPacks()Ljava/util/Map;
+pub fn get_packs(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, PACKS)
+    return try unmodifiable_map(mut vm, all)
+}
+
+/// Only a pack that a plugin has the server find can go again: the server has its own already.
+//@ io/papermc/paper/datapack/DatapackRegistrar.removeDiscoveredPack(Ljava/lang/String;)Z
+pub fn remove_pack(vm: mut Vm, this: Ref, name: Ref) -> bool ! Thrown {
+    if (try pack_called(mut vm, this, name)) == NULL { return false }
+    let id = try vm.text(name)
+    var boot = vm.boot.take() ?? BootData {}
+    let before = boot.found.len()
+    boot.found.retain(|f| f.name != id)
+    let is_ours = boot.found.len() != before
+    vm.boot = some(boot)
+    if not is_ours {
+        vm.host.log("WARN", "A plugin takes the data pack {id} away, which it can't here: /datapack disable does that")
+        return false
+    }
+    let all = vm.peek_r(this, PACKS)
+    _ = try (vm.hooks.map_remove)(mut vm, all, name)
+    return true
+}
+
+//@ io/papermc/paper/datapack/DatapackRegistrar.discoverPack(Ljava/net/URI;Ljava/lang/String;)Lio/papermc/paper/datapack/DiscoveredDatapack;
+pub fn discover_uri(vm: mut Vm, this: Ref, uri: Ref, id: Ref) -> Ref ! Thrown {
+    return try discover_uri_with(mut vm, this, uri, id, NULL)
+}
+
+//@ io/papermc/paper/datapack/DatapackRegistrar.discoverPack(Ljava/net/URI;Ljava/lang/String;Ljava/util/function/Consumer;)Lio/papermc/paper/datapack/DiscoveredDatapack;
+pub fn discover_uri_with(vm: mut Vm, this: Ref, uri: Ref, id: Ref, how: Ref) -> Ref ! Thrown {
+    let meta = try owners_meta(vm, this)
+    return try discover_uri_for(mut vm, this, meta, uri, id, how)
+}
+
+//@ io/papermc/paper/datapack/DatapackRegistrar.discoverPack(Ljava/nio/file/Path;Ljava/lang/String;)Lio/papermc/paper/datapack/DiscoveredDatapack;
+pub fn discover_path(vm: mut Vm, this: Ref, path: Ref, id: Ref) -> Ref ! Thrown {
+    return try discover_path_with(mut vm, this, path, id, NULL)
+}
+
+//@ io/papermc/paper/datapack/DatapackRegistrar.discoverPack(Ljava/nio/file/Path;Ljava/lang/String;Ljava/util/function/Consumer;)Lio/papermc/paper/datapack/DiscoveredDatapack;
+pub fn discover_path_with(vm: mut Vm, this: Ref, path: Ref, id: Ref, how: Ref) -> Ref ! Thrown {
+    let meta = try owners_meta(vm, this)
+    return try discover_path_for(mut vm, this, meta, path, id, how)
+}
+
+//@ io/papermc/paper/datapack/DatapackRegistrar.discoverPack(Lio/papermc/paper/plugin/configuration/PluginMeta;Ljava/net/URI;Ljava/lang/String;Ljava/util/function/Consumer;)Lio/papermc/paper/datapack/DiscoveredDatapack;
+pub fn discover_uri_for(vm: mut Vm, this: Ref, meta: Ref, uri: Ref, id: Ref, how: Ref) -> Ref ! Thrown {
+    try vm.not_null(uri)
+    let address = percent_decode(try text_of(mut vm, uri))
+    var files: List<(String, List<u8>)> = []
+    if let (source, folder) = file_at(vm, address) {
+        files = in_jar(vm, source, folder.trim_suffix("/").copy())
+    } else {
+        let path = try path_of_uri(mut vm, uri)
+        let place = try path_text(vm, path)
+        files = try in_path(mut vm, place)
+    }
+    return try discover(mut vm, this, meta, files, address, id, how)
+}
+
+//@ io/papermc/paper/datapack/DatapackRegistrar.discoverPack(Lio/papermc/paper/plugin/configuration/PluginMeta;Ljava/nio/file/Path;Ljava/lang/String;Ljava/util/function/Consumer;)Lio/papermc/paper/datapack/DiscoveredDatapack;
+pub fn discover_path_for(vm: mut Vm, this: Ref, meta: Ref, path: Ref, id: Ref, how: Ref) -> Ref ! Thrown {
+    let place = try path_text(vm, path)
+    let files = try in_path(mut vm, place)
+    return try discover(mut vm, this, meta, files, place, id, how)
+}
+
+fn owners_meta(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(try vm.get_r(this, OWNER), PLUGIN_DESCRIPTION)
+}
+
+// What's in a folder of a plugin's jar, by the paths in that folder.
+fn in_jar(vm: Vm, source: i32, folder: String) -> List<(String, List<u8>)> {
+    let start = if source <= 0 { "{folder}/" } else { "\u{1}{source}/{folder}/" }
+    var out: List<(String, List<u8>)> = []
+    for (name, bytes) in vm.resources {
+        if name.starts_with(start) { out.push((name[start.len()..].copy(), bytes.copy())) }
+    }
+    return out
+}
+
+// What's in a folder or in a zip.
+fn in_path(vm: mut Vm, path: String) -> List<(String, List<u8>)> ! Thrown {
+    var out: List<(String, List<u8>)> = []
+    if let there = at_path(vm, path) {
+        if not there.is_folder {
+            let bytes = try read_file(mut vm, path)
+            let ok((entries, _)) = directory(bytes) else return out
+            for e in entries {
+                if e.name.ends_with("/") { continue }
+                if let ok(held) = content(bytes, e) { out.push((e.name.copy(), held)) }
+            }
+            return out
+        }
+    }
+    var folders: List<String> = [String()]
+    while let under = folders.pop() {
+        for name in try listed(mut vm, if under.is_empty() { path.copy() } else { "{path}/{under}" }) {
+            let inside = if under.is_empty() { name.copy() } else { "{under}/{name}" }
+            let is_folder = if let i = at_path(vm, "{path}/{inside}") { i.is_folder } else { false }
+            if is_folder {
+                folders.push(inside)
+            } else {
+                out.push((inside.copy(), try read_file(mut vm, "{path}/{inside}")))
+            }
+        }
+    }
+    return out
+}
+
+fn discover(vm: mut Vm, this: Ref, meta: Ref, files: List<(String, List<u8>)>, place: String, id: Ref, how: Ref) -> Ref ! Thrown {
+    let given = try vm.text(id)
+    let name = "{try vm.text(try vm.get_r(meta, 0))}/{given}"
+    let configurer = vm.new_object(PACK_CONFIGURER)
+    if how != NULL { try (vm.hooks.accept)(mut vm, how, configurer) }
+    var about: Json? = none
+    for (path, bytes) in files {
+        if path == "pack.mcmeta" {
+            let held = json_in(String.from_utf8(bytes.copy()) ?? "")
+            if let pack = held.get("pack") { about = some(pack.copy()) }
+            if held.get("overlays") != none or held.get("filter") != none {
+                vm.host.log("WARN", "The data pack {name} has overlays or a filter, which Calcite doesn't look at in a pack from a plugin")
+            }
+        }
+    }
+    if not files.any(|f| f.0 == "pack.mcmeta") {
+        let entry = place.trim_suffix("/")
+        vm.host.log("INFO", "Found non-pack entry '{entry[if let at = entry.find_last("/") { at + 1 } else { 0 }..]}', ignoring")
+        return NULL
+    }
+    let says = about else {
+        vm.host.log("WARN", "Missing metadata in pack {name}, which is to be at {place}")
+        return NULL
+    }
+    let described = component(mut vm, some("{says.get("description") ?? Json.Str("")}"))
+    let own_title = vm.peek_r(configurer, 0)
+    let title = if own_title != NULL { own_title } else { component(mut vm, some("{Json.Str(name.copy())}")) }
+    let pack = own_pack(mut vm, name, title, described)
+    var boot = vm.boot.take() ?? BootData {}
+    boot.found.retain(|f| f.name != name)
+    boot.found.push(Found { name: name.copy(), files: files.copy() })
+    vm.boot = some(boot)
+    let key = vm.new_text(name)
+    let all = vm.peek_r(this, PACKS)
+    _ = try table_put(mut vm, all, key, pack)
+    return pack
+}
+
+/// Any place is as good as another here: a pack from a plugin loads with what plugins make, after the others.
+//@ io/papermc/paper/datapack/DatapackRegistrar$Configurer.position(ZLio/papermc/paper/datapack/Datapack$Position;)Lio/papermc/paper/datapack/DatapackRegistrar$Configurer;
+pub fn set_position(vm: Vm, this: Ref, _fixed: bool, position: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(position)
+    return this
+}
+
+/// It's always on.
+//@ io/papermc/paper/datapack/DatapackRegistrar$Configurer.autoEnableOnServerStart(Z)Lio/papermc/paper/datapack/DatapackRegistrar$Configurer;
+pub fn set_auto(vm: Vm, this: Ref, _to: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return this
+}
+
+//@ io/papermc/paper/datapack/DatapackRegistrar$Configurer.title(Lnet/kyori/adventure/text/Component;)Lio/papermc/paper/datapack/DatapackRegistrar$Configurer;
+pub fn set_title(vm: mut Vm, this: Ref, title: Ref) -> Ref ! Thrown {
+    try vm.set_r(this, 0, title)
+    return this
+}

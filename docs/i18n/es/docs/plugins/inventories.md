@@ -521,6 +521,7 @@ Un registro indica la versión del juego que lo guardó, y cargarlo en otra fall
 | `item_crafting_remainder(item)` | Devuelve el objeto que suele quedar en la cuadrícula de fabricación al gastar una unidad del ingrediente. Queda uno, con sus componentes por defecto. | `not_found` si no queda ningún objeto o si no está disponible. `bad_handle` si la entrada no es válida, se ha retirado el objeto o la entrada es de otro registro. `wrong_phase` durante la carga o antes de que estén listos los registros de objetos. |
 
 Un cubo de agua deja un cubo vacío. Para un objeto personalizado, asigna a `ItemType.crafting_remainder` un valor como `some(String("minecraft:bowl"))` antes de registrarlo. Cada receta puede decidir qué dejar, como ocurre al copiar un libro. El componente `minecraft:use_remainder` se aplica al usar un objeto.
+| `item_parse(text)` | Un objeto escrito como en un comando, por ejemplo `minecraft:stick[max_stack_size=5]`, como compuesto NBT: `item`, un stack de uno, y `read`, cuántas unidades UTF-16 del texto ocupa. Lo que viene después del objeto no se lee. Para un texto que no es un objeto, solo `error`, que dice en inglés qué está mal. | `bad_argument` para un texto demasiado largo. `wrong_phase` antes de que el mundo tenga sus registros. |
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -572,7 +573,7 @@ Un plugin puede abrir una pantalla de contenedor sin ningún bloque detrás, par
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
-| `inventory_open_virtual(player, menu, title)` | Abre la pantalla cuando la llamada termina con éxito y devuelve su inventario, para llenarlo con `inventory_set` en la misma llamada. `menu` es de `minecraft:generic_9x1` a `minecraft:generic_9x6` (de 9 a 54 ranuras), `minecraft:anvil` (3) o `minecraft:hopper` (5). `title` es un componente de texto. | `unsupported` para otro menú. `bad_handle` para algo que no es un menú. `denied` en un manejador de `"container_open"` o `"container_close"`. `bad_layout` o `bad_argument` para el título. |
+| `inventory_open_virtual(player, menu, title)` | Abre la pantalla cuando la llamada termina con éxito y devuelve su inventario, para llenarlo con `inventory_set` en la misma llamada. `menu` es de `minecraft:generic_9x1` a `minecraft:generic_9x6` (de 9 a 54 ranuras), `minecraft:anvil` (3) o `minecraft:hopper` (5). `title` es un componente de texto. | `unsupported` para otro menú. `bad_handle` para algo que no es un menú. `denied` en un manejador de `"container_open"`, `"container_closing"` o `"container_close"`. `bad_layout` o `bad_argument` para el título. |
 | `inventory_track_virtual(inventory, key)` | En la misma llamada, pide eventos `"virtual_menu"` sobre esta pantalla y devuelve su número de vista. `key` es un número que elige el plugin para distinguir sus menús. | `bad_argument` para una clave negativa. `conflict` cuando la pantalla ya tiene seguimiento. `denied` para la pantalla de otro plugin. |
 | `inventory_set_virtual_interactive(inventory, put, take)` | En la misma llamada, cuando la pantalla ya tiene seguimiento, permite a los jugadores poner objetos en algunas ranuras y sacarlos de otras. `put` y `take` tienen un bit por ranura, el más bajo para la ranura 0. | `conflict` cuando no tiene seguimiento. `unsupported` para un yunque. `bad_argument` para un bit más allá de la última ranura. `denied` para la pantalla de otro plugin o una que ya está abierta. |
 | `inventory_edit_virtual(player, view)` | Una copia de las ranuras de la pantalla abierta, para cambiarlas con `inventory_set`. Cambian todas a la vez cuando la llamada termina con éxito. | `stale_handle` cuando esa pantalla ya no está abierta. `denied` para la de otro plugin. `conflict` cuando hay una edición o un cierre pendiente. |
@@ -827,7 +828,83 @@ Para otras ranuras, usa `drop_slot` o `drop_equipment`. Las ranuras de 9 a 35 co
 
 Una llamada correcta solo pone el lanzamiento en cola. Si el comando falla, devuelve una respuesta de error o no se reconoce, se descarta la solicitud. Tanto `item_drop` como `entity_spawn` deben permitir el lanzamiento. Si alguno lo rechaza o cambia la ranura de origen, no se retira nada. Tampoco si, desde la llamada, quien ejecuta el comando se movió, cambió de mundo, de modo de juego o de ranura seleccionada, o abrió o cerró un menú, aunque lo hiciera el mismo comando. Cuando se rechaza el lanzamiento, esa persona ve que el comando falló y ninguna de sus respuestas, pero los demás cambios del comando se mantienen. Editar la cantidad que se va a lanzar solo cambia cuántos objetos aparecen en el mundo.
 
-Suscríbete a `player_drop_result` en la región con `events` y `world_write`. Usa `DropResult.read(e)` para consultar `.reason`, `.slot`, `.removed`, `.emitted` y `.entity`. Elige un número positivo para `request` y úsalo para identificar el resultado. Si se recarga el plugin o se pierde la sesión del jugador, el resultado puede no llegar. El servidor también puede omitir el aviso si se agota el presupuesto de los eventos. Reintentar con el mismo número puede provocar dos lanzamientos.
+Suscríbete a `player_drop_result` en la región con `events` y `world_write`. Usa `DropResult.read(e)` para consultar `.reason`, `.slot`, `.removed`, `.emitted` y `.entity`. El motivo es `Dropped`, `Denied`, `Changed` u `Other("vanished")` si un manejador de `item_drop` puso `spawns` en false: la pila ya no está en el inventario y no apareció ningún objeto. Elige un número positivo para `request` y úsalo para identificar el resultado. Si se recarga el plugin o se pierde la sesión del jugador, el resultado puede no llegar. El servidor también puede omitir el aviso si se agota el presupuesto de los eventos. Reintentar con el mismo número puede provocar dos lanzamientos.
+
+## Menús sobre cualquier cosa {#menus-over-anything}
+
+Una llamada en el [ámbito del servidor](calling-the-host.md) puede abrir un menú sobre cualquier cosa con ranuras: el inventario o el cofre de Ender de un jugador, un cofre del mundo, o ranuras que se invente el plugin. Es un menú normal, así que los clics mueven objetos, los jugadores que abren el mismo lo comparten, y un manejador de `"container_open"` puede impedirlo. `/bin` abre un cofre en el que todos meten cosas:
+
+```calx
+import calcite.{ServerCtx}
+import calcite.attrs.{command, permission, plugin}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "bin", name: "Bin", version: "0.1.0")
+pub struct Bin {
+    use_bin: UseBin
+    bin: OpenBin
+}
+
+@permission("bin.use")
+pub struct UseBin {}
+
+// A number of the plugin's own choice. Whoever opens the same one sees the same items.
+const SHARED: i64 = 1
+
+@command("bin", requires: "bin.use")
+pub fn open_bin(ctx: ServerCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Only players can use this.")
+    var over: LinkedMap<String, Tag> = LinkedMap()
+    over.insert("container", Tag.Long(SHARED))
+    _ = try ctx.menu_open(player, "minecraft:generic_9x3", try Text.plain("Bin").component(ctx), to_bytes(Tag.Compound(over)), [])
+}
+```
+
+Solicita `commands`, `world_write` y `whole_world`. Lo que tiene desaparece cuando el último jugador lo cierra. `"container_close"` trae las ranuras, para un plugin que las guarde.
+
+| Llamada | Qué hace |
+| --- | --- |
+| `menu_open`, `menu_close` | Abre un menú cuando termina la llamada, y cierra el que tenga el jugador. Un yunque, una mesa de trabajo y otros menús que funcionan por sí mismos no necesitan estar sobre nada, y el de un comerciante recibe `offers`. |
+| `menu_leave` | Cierra un menú sin avisar al cliente, que lo muestra hasta que se abre el siguiente. El puntero del ratón se queda donde está. |
+| `menu_info` | El menú que un jugador tiene abierto. |
+| `menu_set_title`, `menu_refresh` | Cambia su título, y envía de nuevo al jugador todo lo que contiene. |
+| `menu_property`, `menu_set_property` | Un número que muestra, como el coste de un yunque. |
+| `menu_set_offers` | Lo que vende el menú de un comerciante que abrió el plugin. |
+| `inventory_find`, `inventory_read` | El inventario de cualquier cosa que tenga uno, y todas sus ranuras en una llamada. Un contenedor que la misma llamada colocó se puede llenar. |
+| `container_revision` | Si un contenedor del plugin ha cambiado desde que lo miró por última vez. |
+| `player_select_slot` | Hace que un jugador sostenga otra ranura de la barra rápida. |
+| `player_cooldown`, `player_set_cooldown` | Cuánto falta para que un jugador pueda volver a usar un objeto. |
+| `item_upgrade` | Un objeto guardado por una versión anterior del juego, tal como lo guarda esta. |
+| `item_to_packet`, `item_from_packet` | Un objeto tal como lo lleva un paquete a un cliente, para plugins que escriben o leen paquetes por su cuenta. |
+| `tag_entries` | Lo que hay en una etiqueta, como todos los troncos. |
+
+Estos eventos llegan antes de que ocurra algo en un menú o a un objeto, y un manejador puede impedirlo o cambiarlo:
+
+| Evento | Cuándo |
+| --- | --- |
+| `"menu_drag"`, `"creative_slot"`, `"trade_select"` | Un jugador arrastra sobre ranuras, pone un objeto en una ranura en modo creativo, o elige la oferta de un comerciante. |
+| `"menu_result"` | Una cuadrícula, un yunque, una piedra de afilar o una mesa de herrería ha hecho algo. |
+| `"container_closing"` | Un menú está a punto de cerrarse con todo aún dentro. Un manejador que saca algo se lo queda. |
+| `"inventory_close"`, `"swap_hands"` | Un jugador cierra su propio inventario, o intercambia lo que lleva en las manos. |
+| `"item_damage"`, `"item_break"`, `"item_mend"` | Un objeto se desgasta, se rompe o se repara con experiencia. |
+| `"item_move"`, `"hopper_pickup"` | Una tolva, un soltador o un fabricador mueve un objeto, o una tolva recoge uno del suelo. |
+| `"furnace_burn"`, `"furnace_start"`, `"furnace_smelt"`, `"furnace_extract"` | Un horno enciende su combustible, empieza con un objeto o lo termina, o un jugador saca lo que hizo. |
+| `"brew_fuel"` | Un soporte para pociones toma polvo de blaze. |
+| `"enchant_offers"`, `"enchant_item"` | Una mesa de encantamientos muestra sus ofertas, o un jugador elige una. |
+
+## Recetas mientras el servidor funciona {#recipes-while-the-server-runs}
+
+Los [registros](registries.md) añaden recetas al cargar un plugin. Una llamada en el ámbito del servidor también puede cambiarlas después, y el libro de recetas de cada jugador se actualiza. Duran hasta que el servidor se detiene o se recargan sus paquetes de datos.
+
+| Llamada | Qué hace |
+| --- | --- |
+| `recipe_add`, `recipe_remove` | Añade una receta, escrita como en un paquete de datos, o quita cualquiera. |
+| `recipe_reset` | Vuelve a las de los paquetes de datos. |
+| `brew_mix_add`, `brew_mix_remove`, `brew_mix_reset` | Añade una mezcla para los soportes para pociones, quita una o las quita todas. Una mezcla puede preguntar al plugin por cada pila, con el evento `brew_mix`. |
+| `recipe_names`, `recipe_read` | El ID de todas las recetas, y una de ellas. |
+| `recipe_match` | Lo que hace una cuadrícula de objetos. |
+| `recipe_book_read`, `recipe_book_change` | Las recetas que conoce un jugador. |
 
 ## Entregar un kit completo {#giving-a-whole-kit}
 

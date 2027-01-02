@@ -1,0 +1,139 @@
+/// A player's own hit on a cart or a boat asks a converted plugin as any other hurt does, `VehicleDamageEvent` and before it breaks
+/// `VehicleDestroyEvent`, so a plugin that guards land can keep it whole: recorded on Paper 26.4.1 with SimpleClaimSystem (round 162, CAL-2835).
+/// So do the lava and the fire it's in, where nobody is behind it (round 205e, CAL-2839).
+module test.plugin_java_vehicle_hits
+
+import protocol.play.{ServerboundAttack}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String mode
+enable
+  mode = "looks"
+command mode
+  mode = String.join(" ", Arrays.asList(args))
+command made
+  Vehicle v = Bukkit.getPlayer("Ann").getWorld().getEntitiesByClass(Vehicle.class).iterator().next() as Vehicle
+  log v.getEntityId()
+command left
+  log "left", Bukkit.getPlayer("Ann").getWorld().getEntitiesByClass(Vehicle.class).size(), Bukkit.getPlayer("Ann").getWorld().getEntitiesByClass(Item.class).size()
+on VehicleDamageEvent
+  if Objects.isNull(e.getAttacker())
+    log "hurt", e.getVehicle().getType(), "nobody", e.getDamage(), e.getDamageSource().getDamageType().getKey()
+  else
+    log "hurt", e.getVehicle().getType(), e.getAttacker().getName(), e.getDamage(), e.getDamageSource().getDamageType().getKey()
+  end
+  if mode.equals("guards")
+    e.setCancelled(true)
+  end
+on VehicleDestroyEvent
+  if Objects.isNull(e.getAttacker())
+    log "breaks", e.getVehicle().getType(), "nobody"
+  else
+    log "breaks", e.getVehicle().getType(), e.getAttacker().getName()
+  end
+  if mode.equals("spares")
+    e.setCancelled(true)
+  end
+"#
+
+fn logged(s: mut Server) -> List<String> {
+    s.listen()
+    let out = s.log.map(|l| l.trim_prefix("[hits] ").copy())
+    s.log.clear()
+    return out
+}
+
+fn says(s: mut Server, line: String) -> List<String> {
+    _ = logged(mut s)
+    s.rig.console(line)
+    return logged(mut s)
+}
+
+// Ann hits a new `kind` once, the plugin being what `mode` says. What it heard, and how many vehicles and items are left.
+fn hits(s: mut Server, ann: usize, kind: str, mode: str) -> (List<String>, String) {
+    s.rig.console("mode {mode}")
+    s.rig.console("kill @e[type=!player]")
+    s.rig.tick_n(2)
+    s.rig.console("summon minecraft:{kind} 2.5 -60 0.5")
+    // Long enough for a whole swing.
+    s.rig.tick_n(30)
+    let made = says(mut s, String("made"))
+    let id = i32.parse(made[0])!
+    s.rig.send(ann, packet(ServerboundAttack { entity_id: id }, State.Play))
+    s.rig.tick_n(2)
+    let heard = logged(mut s)
+    let left = says(mut s, String("left"))
+    return (heard, left.join(" "))
+}
+
+// A new `kind` in `block` for a while, the plugin being what `mode` says. What it heard, and how many vehicles and items are left.
+fn burns(s: mut Server, kind: str, block: str, mode: str) -> (List<String>, String) {
+    s.rig.console("mode {mode}")
+    s.rig.console("kill @e[type=!player]")
+    s.rig.console("setblock 6 -60 0 {block}")
+    s.rig.tick_n(2)
+    _ = logged(mut s)
+    s.rig.console("summon minecraft:{kind} 6.5 -60 0.5")
+    s.rig.tick_n(12)
+    let heard = logged(mut s)
+    let left = says(mut s, String("left"))
+    s.rig.console("setblock 6 -60 0 air")
+    return (heard, left.join(" "))
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Hits.jar")
+    write(jar, plugin_jar("Hits", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "hits.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    let ann = s.join("Ann")
+    s.rig.console("teleport Ann 0.5 -60 0.5 -90 20")
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    for (kind, name) in [("minecart", "MINECART"), ("chest_minecart", "CHEST_MINECART"), ("oak_boat", "OAK_BOAT")] {
+        let hurt = "hurt {name} Ann 1.0 minecraft:player_attack"
+        let breaks = "breaks {name} Ann"
+        // In survival one hit with the bare hand hurts it, and it stays.
+        s.rig.console("gamemode survival Ann")
+        let once = hits(mut s, ann, kind, "looks")
+        s.want(once.0 == [hurt.copy()] and once.1 == "left 1 0", "{kind}, one hit: {once}")
+        // In creative it's gone with one, unless a plugin says no to the hurt or to its breaking.
+        s.rig.console("gamemode creative Ann")
+        let gone = hits(mut s, ann, kind, "looks")
+        s.want(gone.0 == [hurt.copy(), breaks.copy()] and gone.1.starts_with("left 0"), "{kind}, in creative: {gone}")
+        let kept = hits(mut s, ann, kind, "guards")
+        s.want(kept.0 == [hurt.copy()] and kept.1 == "left 1 0", "{kind}, guarded: {kept}")
+        let spared = hits(mut s, ann, kind, "spares")
+        s.want(spared.0 == [hurt, breaks] and spared.1 == "left 1 0", "{kind}, not to be broken: {spared}")
+    }
+    // What it's in breaks it as well, and a plugin can keep it from that.
+    s.rig.console("fill 4 -61 -2 8 -61 2 netherrack")
+    for (kind, name, block, source) in [("oak_boat", "OAK_BOAT", "lava", "lava"), ("oak_boat", "OAK_BOAT", "fire", "in_fire"), ("minecart", "MINECART", "fire", "in_fire")] {
+        let gone = burns(mut s, kind, block, "looks")
+        let ends = gone.0.filter(|l| l.starts_with("breaks ")).map(|l| l.copy())
+        s.want(ends == ["breaks {name} nobody"] and gone.0.any(|l| l.starts_with("hurt {name} nobody ") and l.ends_with(" minecraft:{source}")), "{kind} in {block}: {gone}")
+        s.want(gone.1.starts_with("left 0"), "{kind} in {block}, afterwards: {gone.1}")
+        let kept = burns(mut s, kind, block, "guards")
+        s.want(not kept.0.is_empty() and not kept.0.any(|l| l.starts_with("breaks ")) and kept.1 == "left 1 0", "{kind} in {block}, guarded: {kept}")
+    }
+    s.stop()
+    s.all_well()
+    if let err(_) = remove_dir_all(dir) {}
+    println("ok")
+}

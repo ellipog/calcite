@@ -19,6 +19,8 @@ Each start then writes a new input log in `recordings/`, named for the day: `202
 
 With plugins loaded, it also holds what the clock decided of their calls, on the tick and as they load and unload: which ran out of time, which were skipped because their plugin had used up its time for the tick, and when each fault came. A replay goes by these, not by its own clock, so it stops, skips and disables plugins at the same calls on a faster or slower machine. Plugins can't be reloaded live while the server records.
 
+A plugin with the capability `world_files`, such as one that makes backups, reads whole worlds. The log has only how many bytes each such read gave and their checksum. A replay can't give the plugin what was in them, so it says so when it comes to one, and is no longer the same from there.
+
 A thread of its own writes the log after each turn of the loop, so the tick never waits for the disk. Recording costs about a microsecond for each 7 KB chunk sent, to hash it; with it off, it costs nothing.
 
 The log holds what players sent, and the server's private key. Keep it to yourself.

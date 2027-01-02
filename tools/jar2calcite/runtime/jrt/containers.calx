@@ -1,0 +1,394 @@
+module jrt.containers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.block_data.{block_table, state_facts}
+import jrt.block_states.{placed_in, state_at}
+import jrt.block_table.{CONDUCTOR}
+import jrt.classes.{CRAFT_BLOCK, CRAFT_INVENTORY_DOUBLE_CHEST, CRAFT_SKULL, DOUBLE_CHEST, INVENTORY_HOLDER}
+import jrt.inventories.{block_inventory, copied_inventory, default_size, tile_inventory}
+import jrt.items.{component_tag, new_tag_text, tag_component, tag_text, text_tag}
+import jrt.locations.{new_location}
+import jrt.menus.{type_for, type_for_block}
+import jrt.outside.{Uuid}
+import jrt.enums_bukkit.{constant_name}
+import jrt.slots.{BLOCK, ENDER, ENTITY, HOLDER, KIND, KIND_REF, MENU, OTHER, OWNER, PLAYER, START, stack_of}
+import jrt.stack.{child, compound}
+import jrt.tile_data.{KEPT, LIVE, STATE, WORLD, field, fields, put_field}
+import jrt.tile_items.{items_of}
+import jrt.vm.{Vm}
+import jrt.worlds.{block_location, location_at, new_block, position, state_in, state_there, world_ref}
+import std.nbt.{Tag}
+
+// The blocks that hold items, as their states give them: what's in them now and what was, whose
+// inventory it is, double chests, their locks and their names.
+
+/// The type of the inventory a state's block has.
+fn kind_of(vm: mut Vm, this: Ref) -> str ! Thrown {
+    let state = try vm.get_i(this, STATE)
+    return type_for_block(block_table(mut vm).value.name_of(state))
+}
+
+/// What's in the block now, both halves of a double chest.
+//@ io/papermc/paper/block/TileStateInventoryHolder.getInventory()Lorg/bukkit/inventory/Inventory;
+//@ org/bukkit/block/Furnace.getInventory()Lorg/bukkit/inventory/FurnaceInventory;
+//@ org/bukkit/block/BrewingStand.getInventory()Lorg/bukkit/inventory/BrewerInventory;
+//@ org/bukkit/block/Jukebox.getInventory()Lorg/bukkit/inventory/JukeboxInventory;
+//@ org/bukkit/block/ChiseledBookshelf.getInventory()Lorg/bukkit/inventory/ChiseledBookshelfInventory;
+//@ org/bukkit/block/DecoratedPot.getInventory()Lorg/bukkit/inventory/DecoratedPotInventory;
+//@ org/bukkit/block/Shelf.getInventory()Lorg/bukkit/inventory/ShelfInventory;
+pub fn get_inventory(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_r(this, WORLD)) == NULL {
+        return try get_snapshot(mut vm, this)
+    }
+    let kind = try kind_of(mut vm, this)
+    if kind == "CHEST" {
+        if let (_, _) = try halves(mut vm, this) {
+            return block_inventory(mut vm, this, kind, 54, NULL)
+        }
+    }
+    return tile_inventory(mut vm, this, kind, default_size(String(kind)), this)
+}
+
+/// What was in it when the state was made, which `update` puts back.
+//@ io/papermc/paper/block/TileStateInventoryHolder.getSnapshotInventory()Lorg/bukkit/inventory/Inventory;
+//@ org/bukkit/block/Furnace.getSnapshotInventory()Lorg/bukkit/inventory/FurnaceInventory;
+//@ org/bukkit/block/BrewingStand.getSnapshotInventory()Lorg/bukkit/inventory/BrewerInventory;
+//@ org/bukkit/block/Jukebox.getSnapshotInventory()Lorg/bukkit/inventory/JukeboxInventory;
+//@ org/bukkit/block/ChiseledBookshelf.getSnapshotInventory()Lorg/bukkit/inventory/ChiseledBookshelfInventory;
+//@ org/bukkit/block/DecoratedPot.getSnapshotInventory()Lorg/bukkit/inventory/DecoratedPotInventory;
+//@ org/bukkit/block/Shelf.getSnapshotInventory()Lorg/bukkit/inventory/ShelfInventory;
+pub fn get_snapshot(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    if (try vm.get_i(this, LIVE)) != 0 and vm.peek_r(this, WORLD) != NULL {
+        return try get_own_half(mut vm, this)
+    }
+    let kept = vm.peek_r(this, KEPT)
+    if kept != NULL {
+        return kept
+    }
+    let kind = try kind_of(mut vm, this)
+    let state = vm.peek_i(this, STATE)
+    let block = block_table(mut vm).value.name_of(state)
+    let items = items_of(try fields(vm, this), block, default_size(String(kind)))
+    let made = copied_inventory(mut vm, kind, items)
+    vm.put_r(this, KEPT, made)
+    return made
+}
+
+/// The chest's own half of a double one.
+//@ org/bukkit/block/Chest.getBlockInventory()Lorg/bukkit/inventory/Inventory;
+pub fn get_own_half(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try get_inventory(mut vm, this)
+    if vm.class_at(all) != CRAFT_INVENTORY_DOUBLE_CHEST {
+        return all
+    }
+    let at = try position(vm, this)
+    let first = match try halves(mut vm, this) {
+        some((a, _)) => a == at,
+        none => true,
+    }
+    let half = try half_of(mut vm, if first { "0" } else { "27" }, all)
+    vm.put_r(half, HOLDER, this)
+    return half
+}
+
+// Double chests.
+
+const WAYS: [(str, i32, i32); 4] = [("north", 0, -1), ("east", 1, 0), ("south", 0, 1), ("west", -1, 0)]
+
+/// Where both halves of the double chest at a block are, the one whose slots come first and the other,
+/// or `none` for a single one.
+pub fn halves(vm: mut Vm, block: Ref) -> ((i32, i32, i32), (i32, i32, i32))? ! Thrown {
+    let state = try state_there(mut vm, block)
+    let at = try position(vm, block)
+    let table = block_table(mut vm)
+    let kind = table.value.block_of(state)
+    if not table.value.class_of(kind).ends_with("ChestBlock") {
+        return none
+    }
+    let which = table.value.spot(kind, "type") else return none
+    let facing = table.value.spot(kind, "facing") else return none
+    let side = table.value.value(state, which)
+    if side == "single" {
+        return none
+    }
+    let way = table.value.value(state, facing)
+    let n = WAYS.position(|w| way == w.0) else return none
+    let (_, dx, dz) = WAYS[(n + (if side == "left" { 1usize } else { 3usize })) % 4]
+    let beside = (at.0 + dx, at.1, at.2 + dz)
+    let world = vm.peek_r(block, WORLD)
+    let other = try state_in(mut vm, world, beside)
+    let of = table.value.block_of(other)
+    let there = table.value.spot(of, "type") else return none
+    let turned = table.value.spot(of, "facing") else return none
+    let is_mate = table.value.class_of(of) == table.value.class_of(kind) and table.value.value(other, turned) == way
+    if not is_mate or table.value.value(other, there) == side or table.value.value(other, there) == "single" {
+        return none
+    }
+    return some(if side == "right" { (at, beside) } else { (beside, at) })
+}
+
+/// One half of a double chest: the first 27 of its slots, or the others.
+//@ org/bukkit/inventory/DoubleChestInventory.getLeftSide()Lorg/bukkit/inventory/Inventory; = 0
+//@ org/bukkit/inventory/DoubleChestInventory.getRightSide()Lorg/bukkit/inventory/Inventory; = 27
+pub fn half_of(vm: mut Vm, start: str, this: Ref) -> Ref ! Thrown {
+    let both = try vm.get_r(this, OWNER)
+    let block = try half_block(mut vm, both, start != "0")
+    let half = block_inventory(mut vm, block, "CHEST", 27, NULL)
+    vm.put_i(half, START, i32.parse(String(start)) ?? 0)
+    return half
+}
+
+/// Whose an inventory is: the one a plugin gave it, a player, an entity or a block.
+//@ org/bukkit/inventory/Inventory.getHolder()Lorg/bukkit/inventory/InventoryHolder;
+//@ org/bukkit/inventory/PlayerInventory.getHolder()Lorg/bukkit/entity/HumanEntity;
+//@ org/bukkit/inventory/BrewerInventory.getHolder()Lorg/bukkit/block/BrewingStand;
+//@ org/bukkit/inventory/ChiseledBookshelfInventory.getHolder()Lorg/bukkit/block/ChiseledBookshelf;
+//@ org/bukkit/inventory/DecoratedPotInventory.getHolder()Lorg/bukkit/block/DecoratedPot;
+//@ org/bukkit/inventory/DoubleChestInventory.getHolder()Lorg/bukkit/block/DoubleChest;
+//@ org/bukkit/inventory/FurnaceInventory.getHolder()Lorg/bukkit/block/Furnace;
+//@ org/bukkit/inventory/JukeboxInventory.getHolder()Lorg/bukkit/block/Jukebox;
+//@ org/bukkit/inventory/LecternInventory.getHolder()Lorg/bukkit/block/Lectern;
+//@ org/bukkit/inventory/ShelfInventory.getHolder()Lorg/bukkit/block/Shelf;
+pub fn get_holder(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try holder_as(mut vm, this, true)
+}
+
+//@ org/bukkit/inventory/Inventory.getHolder(Z)Lorg/bukkit/inventory/InventoryHolder;
+pub fn holder_as(vm: mut Vm, this: Ref, snapshot: bool) -> Ref ! Thrown {
+    let holder = try vm.get_r(this, HOLDER)
+    if holder != NULL or vm.peek_i(this, KIND) != BLOCK {
+        return holder
+    }
+    return try block_holder(mut vm, this, snapshot)
+}
+
+/// Whose an inventory of a block's is: the state of the block, both halves of a double chest, or null
+/// for a block that keeps nothing in it, as a crafting table.
+fn block_holder(vm: mut Vm, inventory: Ref, snapshot: bool) -> Ref ! Thrown {
+    let block = vm.peek_r(inventory, OWNER)
+    if block == NULL or vm.peek_r(block, WORLD) == NULL {
+        return NULL
+    }
+    if vm.class_at(inventory) == CRAFT_INVENTORY_DOUBLE_CHEST {
+        let o = vm.new_object(DOUBLE_CHEST)
+        vm.put_r(o, 0, inventory)
+        return o
+    }
+    let state = try state_at(mut vm, block, not snapshot)
+    return if vm.is_a(state, INVENTORY_HOLDER) { state } else { NULL }
+}
+
+//@ org/bukkit/block/DoubleChest.<init>(Lorg/bukkit/inventory/DoubleChestInventory;)V
+pub fn init_double(vm: mut Vm, this: Ref, inventory: Ref) ! Thrown {
+    try vm.set_r(this, 0, inventory)
+}
+
+//@ org/bukkit/block/DoubleChest.getInventory()Lorg/bukkit/inventory/Inventory;
+pub fn double_inventory(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+//@ org/bukkit/block/DoubleChest.getLeftSide()Lorg/bukkit/inventory/InventoryHolder; = 0
+//@ org/bukkit/block/DoubleChest.getRightSide()Lorg/bukkit/inventory/InventoryHolder; = 27
+pub fn double_side(vm: mut Vm, start: str, this: Ref) -> Ref ! Thrown {
+    return try double_side_as(mut vm, start, this, true)
+}
+
+//@ org/bukkit/block/DoubleChest.getLeftSide(Z)Lorg/bukkit/inventory/InventoryHolder; = 0
+//@ org/bukkit/block/DoubleChest.getRightSide(Z)Lorg/bukkit/inventory/InventoryHolder; = 27
+pub fn double_side_as(vm: mut Vm, start: str, this: Ref, snapshot: bool) -> Ref ! Thrown {
+    let all = try vm.get_r(this, 0)
+    let half = try half_of(mut vm, start, all)
+    return try holder_as(mut vm, half, snapshot)
+}
+
+/// Where an inventory is: its block, the middle of a double chest, or who carries it. An ender chest's is
+/// where its player has it open. Null for one a plugin made.
+//@ org/bukkit/inventory/Inventory.getLocation()Lorg/bukkit/Location;
+pub fn get_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let owner = try vm.get_r(this, OWNER)
+    let kind = vm.peek_i(this, KIND)
+    if vm.class_at(this) == CRAFT_INVENTORY_DOUBLE_CHEST {
+        let at = try middle(mut vm, this)
+        let world = vm.peek_r(owner, WORLD)
+        return new_location(mut vm, world, at, 0.0, 0.0)
+    }
+    if kind == BLOCK {
+        return try block_location(mut vm, owner)
+    }
+    if kind == ENDER {
+        let info = vm.host.bags.menu(Uuid { most: vm.peek_l(owner, 0), least: vm.peek_l(owner, 1) }) else return NULL
+        let (world, x, y, z) = info.block.copy() else return NULL
+        if type_for(info.menu, info.of) != "ENDER_CHEST" { return NULL }
+        let there = world_ref(mut vm, world)
+        return new_location(mut vm, there, (f64(x), f64(y), f64(z)), 0.0, 0.0)
+    }
+    var whose = owner
+    if kind == MENU {
+        let place = vm.peek_r(this, OTHER)
+        if place != NULL {
+            if vm.is_a(place, CRAFT_BLOCK) {
+                return try block_location(mut vm, place)
+            }
+            whose = place
+        } else if (try constant_name(vm, vm.peek_r(this, KIND_REF))) != "CRAFTING" {
+            return NULL
+        }
+    } else if kind != PLAYER and kind != ENTITY {
+        // A table's menu that a plugin made and nobody has open yet.
+        let place = vm.peek_r(this, OTHER)
+        return if place != NULL and vm.is_a(place, CRAFT_BLOCK) { try block_location(mut vm, place) } else { NULL }
+    }
+    let who = Uuid { most: vm.peek_l(whose, 0), least: vm.peek_l(whose, 1) }
+    let e = vm.host.entity(who) else return NULL
+    return location_at(mut vm, e.place)
+}
+
+// The middle of both halves of a double chest's inventory.
+fn middle(vm: mut Vm, all: Ref) -> (f64, f64, f64) ! Thrown {
+    let block = try vm.get_r(all, OWNER)
+    let (x, y, z) = try position(vm, block)
+    let ((ax, _, az), (bx, _, bz)) = (try halves(mut vm, block)) ?? ((x, y, z), (x, y, z))
+    return (f64(ax + bx) / 2.0, f64(y), f64(az + bz) / 2.0)
+}
+
+//@ org/bukkit/block/DoubleChest.getLocation()Lorg/bukkit/Location;
+pub fn double_location(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try vm.get_r(this, 0)
+    return try get_location(mut vm, all)
+}
+
+//@ org/bukkit/block/DoubleChest.getWorld()Lorg/bukkit/World;
+pub fn double_world(vm: Vm, this: Ref) -> Ref ! Thrown {
+    let block = try vm.get_r(try vm.get_r(this, 0), OWNER)
+    return try vm.get_r(block, WORLD)
+}
+
+//@ org/bukkit/block/DoubleChest.getX()D
+pub fn double_x(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let all = try vm.get_r(this, 0)
+    return (try middle(mut vm, all)).0
+}
+
+//@ org/bukkit/block/DoubleChest.getY()D
+pub fn double_y(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let all = try vm.get_r(this, 0)
+    return (try middle(mut vm, all)).1
+}
+
+//@ org/bukkit/block/DoubleChest.getZ()D
+pub fn double_z(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    let all = try vm.get_r(this, 0)
+    return (try middle(mut vm, all)).2
+}
+
+/// The block of the half that starts at this slot.
+fn half_block(vm: mut Vm, block: Ref, second: bool) -> Ref ! Thrown {
+    let (a, b) = (try halves(mut vm, block)) else return block
+    let (x, y, z) = if second { b } else { a }
+    let world = vm.peek_r(block, WORLD)
+    return new_block(mut vm, world, x, y, z)
+}
+
+// Whether it opens.
+
+/// Whether a block over it, or over the other half of a double one, keeps it from opening.
+//@ org/bukkit/block/Chest.isBlocked()Z
+//@ org/bukkit/block/EnderChest.isBlocked()Z
+pub fn is_blocked(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    let world = try placed_in(mut vm, this)
+    let at = try position(vm, this)
+    let (a, b) = (try halves(mut vm, this)) ?? (at, at)
+    for (x, y, z) in [a, b] {
+        let over = try state_in(mut vm, world, (x, y + 1, z))
+        if state_facts(mut vm).value.is(over, CONDUCTOR) {
+            return true
+        }
+    }
+    return false
+}
+
+/// The name an item has to have to open it, or an empty text for one that isn't locked.
+fn lock_of(vm: mut Vm, this: Ref) -> String ! Thrown {
+    let lock = compound(try field(vm, this, "lock"))
+    let parts = child(lock, "components")
+    return if let name = parts.find("minecraft:custom_name") { tag_text(mut vm, name) } else { String() }
+}
+
+//@ org/bukkit/block/Lockable.isLocked()Z
+pub fn is_locked(vm: Vm, this: Ref) -> bool ! Thrown {
+    let lock = compound(try field(vm, this, "lock"))
+    if lock.contains("items") {
+        return true
+    }
+    return ["components", "count", "predicates"].any(|n| not child(lock, n).is_empty())
+}
+
+//@ org/bukkit/block/Lockable.getLock()Ljava/lang/String;
+pub fn get_lock(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let lock = try lock_of(mut vm, this)
+    return vm.new_text(lock)
+}
+
+//@ org/bukkit/block/Lockable.setLock(Ljava/lang/String;)V
+pub fn set_lock(vm: mut Vm, this: Ref, key: Ref) ! Thrown {
+    if key == NULL {
+        try put_field(mut vm, this, "lock", none)
+        return
+    }
+    let name = try text_tag(mut vm, key)
+    var parts: LinkedMap<String, Tag> = LinkedMap()
+    parts.insert("minecraft:custom_name", name ?? Tag.String(String()))
+    var lock: LinkedMap<String, Tag> = LinkedMap()
+    lock.insert("components", Tag.Compound(parts))
+    try put_field(mut vm, this, "lock", some(Tag.Compound(lock)))
+}
+
+/// Only somebody with such an item in their hand can open it.
+//@ org/bukkit/block/Lockable.setLockItem(Lorg/bukkit/inventory/ItemStack;)V
+pub fn set_lock_item(vm: mut Vm, this: Ref, item: Ref) ! Thrown {
+    if item == NULL {
+        try put_field(mut vm, this, "lock", none)
+        return
+    }
+    let stack = try stack_of(vm, item)
+    var lock: LinkedMap<String, Tag> = LinkedMap()
+    lock.insert("items", Tag.String(stack.id.copy()))
+    lock.insert("count", Tag.Int(stack.count))
+    if not stack.parts.is_empty() {
+        lock.insert("components", Tag.Compound(stack.parts.copy()))
+    }
+    try put_field(mut vm, this, "lock", some(Tag.Compound(lock)))
+}
+
+// Their names, which are on every state that has a `Nameable` for them.
+
+fn name_field(vm: Vm, this: Ref) -> str {
+    return if vm.is_a(this, CRAFT_SKULL) { "custom_name" } else { "CustomName" }
+}
+
+//@ org/bukkit/craftbukkit/block/CraftBlockEntityState.customName()Lnet/kyori/adventure/text/Component;
+pub fn get_name(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = try field(vm, this, name_field(vm, this))
+    return tag_component(mut vm, t)
+}
+
+//@ org/bukkit/craftbukkit/block/CraftBlockEntityState.customName(Lnet/kyori/adventure/text/Component;)V
+pub fn set_name(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    let t = try component_tag(vm, name)
+    let where = name_field(vm, this)
+    try put_field(mut vm, this, where, t)
+}
+
+//@ org/bukkit/craftbukkit/block/CraftBlockEntityState.getCustomName()Ljava/lang/String;
+pub fn get_name_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let t = (try field(vm, this, name_field(vm, this))) else return NULL
+    return new_tag_text(mut vm, t)
+}
+
+//@ org/bukkit/craftbukkit/block/CraftBlockEntityState.setCustomName(Ljava/lang/String;)V
+pub fn set_name_text(vm: mut Vm, this: Ref, name: Ref) ! Thrown {
+    let t = try text_tag(mut vm, name)
+    let where = name_field(vm, this)
+    try put_field(mut vm, this, where, t)
+}

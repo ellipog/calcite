@@ -1,0 +1,163 @@
+module jrt.spark
+
+import jrt.base.{Ref, Thrown}
+import jrt.classes.{SERVERS_SPARK, SPARK_AVERAGE, SPARK_CPU_USAGE, SPARK_FIGURE, SPARK_MILLIS_A_TICK, SPARK_TICKS_A_SECOND, SPARK_TICK_TIMES}
+import jrt.data.{Data}
+import jrt.enums_bukkit.{constant_name, each_of}
+import jrt.maps.{empty_map}
+import jrt.server_more.{tick_rate}
+import jrt.tick_manager.{last_ticks}
+import jrt.times.{new_duration}
+import jrt.vm.{Vm}
+
+// The figures of the profiler that Paper comes with, spark, by its documented interface. Plugins show them or go slower
+// when the server's busy. The ticks a second and what a tick took are the server's own. What the processor does isn't
+// known here, so that's -1, as Java's documentation has it for a machine that can't say, and there's no collector of
+// Java's.
+
+const NAMES: [str; 3] = ["TPS", "CPU Process Usage", "CPU System Usage"]
+
+//@ me/lucko/spark/api/SparkProvider.get()Lme/lucko/spark/api/Spark;
+pub fn get(vm: mut Vm) -> Ref {
+    return vm.single(SERVERS_SPARK)
+}
+
+fn figure(vm: mut Vm, which: i32) -> Ref {
+    let made = vm.new_object(SPARK_FIGURE)
+    vm.put_i(made, 0, which)
+    return made
+}
+
+//@ me/lucko/spark/api/Spark.tps()Lme/lucko/spark/api/statistic/types/DoubleStatistic;
+pub fn tps(vm: mut Vm, _this: Ref) -> Ref {
+    // The library counts from when somebody first asks.
+    _ = tick_rate(mut vm, 60)
+    return figure(mut vm, 0)
+}
+
+//@ me/lucko/spark/api/Spark.cpuProcess()Lme/lucko/spark/api/statistic/types/DoubleStatistic;
+pub fn cpu_process(vm: mut Vm, _this: Ref) -> Ref {
+    return figure(mut vm, 1)
+}
+
+//@ me/lucko/spark/api/Spark.cpuSystem()Lme/lucko/spark/api/statistic/types/DoubleStatistic;
+pub fn cpu_system(vm: mut Vm, _this: Ref) -> Ref {
+    return figure(mut vm, 2)
+}
+
+//@ me/lucko/spark/api/Spark.mspt()Lme/lucko/spark/api/statistic/types/GenericStatistic;
+pub fn mspt(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(SPARK_TICK_TIMES)
+}
+
+//@ me/lucko/spark/api/Spark.gc()Ljava/util/Map;
+pub fn gc(vm: mut Vm, _this: Ref) -> Ref {
+    return empty_map(mut vm)
+}
+
+// The figures.
+
+//@ calcite/SparkFigure.name()Ljava/lang/String;
+pub fn name(vm: mut Vm, this: Ref) -> Ref {
+    let which = usize.wrap(vm.peek_i(this, 0))
+    return vm.new_text(String(NAMES[which]))
+}
+
+//@ calcite/SparkFigure.getWindows()[Ljava/lang/Enum;
+pub fn windows(vm: mut Vm, this: Ref) -> Ref {
+    let class = if vm.peek_i(this, 0) == 0 { SPARK_TICKS_A_SECOND } else { SPARK_CPU_USAGE }
+    return each_of(mut vm, class)
+}
+
+// How many seconds a window is, by its constant's name.
+fn seconds(said: String) -> i64 {
+    let (unit, count) = said.split_once("_") ?? (said.copy(), String())
+    return (i64.parse(count) ?? 0) * (if unit == "MINUTES" { 60 } else { 1 })
+}
+
+//@ calcite/SparkFigure.poll(Ljava/lang/Enum;)D
+pub fn poll(vm: mut Vm, this: Ref, window: Ref) -> f64 ! Thrown {
+    let long = seconds(try constant_name(vm, window))
+    return if vm.peek_i(this, 0) == 0 { tick_rate(mut vm, usize.wrap(long)) } else { -1.0 }
+}
+
+//@ calcite/SparkFigure.poll()[D
+pub fn poll_all(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    var out: List<f64> = []
+    let all = windows(mut vm, this)
+    for i in 0..try vm.array_length(all) {
+        let window = try vm.load_r(all, i)
+        out.push(try poll(mut vm, this, window))
+    }
+    let class = vm.class_named("[D")
+    return vm.new_with(class, Data.Doubles(out))
+}
+
+//@ calcite/SparkTickTimes.name()Ljava/lang/String;
+pub fn times_name(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.new_text("MSPT")
+}
+
+//@ calcite/SparkTickTimes.getWindows()[Ljava/lang/Enum;
+pub fn times_windows(vm: mut Vm, _this: Ref) -> Ref {
+    return each_of(mut vm, SPARK_MILLIS_A_TICK)
+}
+
+/// The server keeps the last hundred ticks, which any window is of here.
+//@ calcite/SparkTickTimes.poll(Ljava/lang/Enum;)Ljava/lang/Object;
+pub fn times_poll(vm: mut Vm, _this: Ref, window: Ref) -> Ref ! Thrown {
+    try vm.not_null(window)
+    var all = last_ticks(mut vm)
+    all.sort()
+    return vm.new_with(SPARK_AVERAGE, Data.Doubles(all.map(|ns| f64.nearest(ns) * 0.000001)))
+}
+
+//@ me/lucko/spark/api/statistic/StatisticWindow.length()Ljava/time/Duration;
+pub fn length(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let long = seconds(try constant_name(vm, this))
+    return new_duration(mut vm, long, 0)
+}
+
+// What the ticks took.
+
+fn sorted(vm: Vm, this: Ref) -> List<f64> {
+    return if let Doubles(all) = vm.objects[this.page()].value[this.slot()].data { all.copy() } else { [] }
+}
+
+fn at_share(vm: Vm, this: Ref, share: f64) -> f64 {
+    let all = sorted(vm, this)
+    if all.is_empty() { return 0.0 }
+    let place = i64.saturate((share * f64.nearest(all.len())).ceil()) - 1
+    return all[usize.wrap(place.max(0).min(i64.wrap(all.len()) - 1))]
+}
+
+//@ calcite/SparkAverage.mean()D
+pub fn mean(vm: Vm, this: Ref) -> f64 {
+    let all = sorted(vm, this)
+    return if all.is_empty() { 0.0 } else { all.sum() / f64.nearest(all.len()) }
+}
+
+//@ calcite/SparkAverage.max()D
+pub fn max(vm: Vm, this: Ref) -> f64 {
+    return at_share(vm, this, 1.0)
+}
+
+//@ calcite/SparkAverage.min()D
+pub fn min(vm: Vm, this: Ref) -> f64 {
+    return at_share(vm, this, 0.0)
+}
+
+//@ me/lucko/spark/api/statistic/misc/DoubleAverageInfo.median()D
+pub fn median(vm: Vm, this: Ref) -> f64 {
+    return at_share(vm, this, 0.5)
+}
+
+//@ me/lucko/spark/api/statistic/misc/DoubleAverageInfo.percentile95th()D
+pub fn percentile_95(vm: Vm, this: Ref) -> f64 {
+    return at_share(vm, this, 0.95)
+}
+
+//@ calcite/SparkAverage.percentile(D)D
+pub fn percentile(vm: Vm, this: Ref, share: f64) -> f64 {
+    return at_share(vm, this, share)
+}

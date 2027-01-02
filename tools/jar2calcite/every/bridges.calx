@@ -1,0 +1,286 @@
+module tools.jar2calcite.every.bridges
+
+import std.fs.{read_text}
+import tools.jar2calcite.classfile.{signature}
+import tools.jar2calcite.library.{Lib}
+
+// Methods that a class of the library has under one type alone. Java calls a method by the type the caller knows:
+// a `FurnaceInventory`'s `getHolder()` gives a `Furnace` and an `Inventory`'s an `InventoryHolder`, and both are
+// the same method. The library finds one that gives something nearer than the caller asks for by itself
+// (`Lib.of_class`), and any other needs a line of its own. Without it that caller finds nothing, or the method of
+// a class above.
+
+/// A method as the Javadoc has it, with its type as bytecode writes one.
+struct Known {
+    owner: String
+    name: String
+    desc: String
+    takes: usize
+    /// Which of its parameters are of a type its class leaves open, as `T` in `Comparable<T>`.
+    open: List<bool>
+    is_static: bool
+}
+
+struct Facts {
+    /// The types a class leaves open, with what each has to be.
+    open: Map<String, Map<String, String>> = Map()
+    methods: Map<String, List<Known>> = Map()
+}
+
+// `Ljava/lang/String;` for a type as the facts have it, and whether it's one the class leaves open. None for one
+// that only its method leaves open.
+fn erased(facts: Facts, owner: String, text: String) -> (String, bool)? {
+    var name = text.trim().trim_prefix("may ").copy()
+    while name.starts_with("@") {
+        name = name[(name.find(" ") ?? 0) + 1..].copy()
+    }
+    var depth: usize = 0
+    while name.ends_with("[]") or name.ends_with("...") {
+        name = name.trim_suffix("[]").trim_suffix("...").trim().copy()
+        depth += 1
+    }
+    if let at = name.find("<") {
+        name = name[..at].trim().copy()
+    }
+    let brackets = "[".repeat(depth)
+    let kind = match name {
+        "void" => "V",
+        "boolean" => "Z",
+        "byte" => "B",
+        "short" => "S",
+        "char" => "C",
+        "int" => "I",
+        "long" => "J",
+        "float" => "F",
+        "double" => "D",
+        _ => "",
+    }
+    if not kind.is_empty() {
+        return some(("{brackets}{kind}", false))
+    }
+    if name.contains("/") {
+        return some(("{brackets}L{name};", false))
+    }
+    // A nested class can use what the one around it leaves open.
+    var class = owner.copy()
+    loop {
+        if let all = facts.open.find(class) {
+            if let bound = all.find(name) {
+                return some(("{brackets}L{bound};", true))
+            }
+        }
+        let at = class.find_last("$") else return none
+        class = class[..at].copy()
+    }
+}
+
+// `<K extends A, V>` of `owner` as its names, each with the class it has to be. The page has no link to `owner`
+// itself, so that comes without its package.
+fn open_types(owner: String, text: String) -> Map<String, String> {
+    var out = Map<String, String>()
+    var depth: i32 = 0
+    var part = String()
+    var parts: List<String> = []
+    for c in text.trim().trim_prefix("<").trim_suffix(">").runes() {
+        depth += if c == '<' { 1 } else if c == '>' { -1 } else { 0 }
+        if c == ',' and depth == 0 {
+            parts.push(part.copy())
+            part.clear()
+        } else {
+            part.push(c)
+        }
+    }
+    parts.push(part)
+    for p in parts {
+        let (name, bound) = p.split_once(" extends ") ?? (p.copy(), String("java/lang/Object"))
+        let first = bound[..bound.find("&") ?? bound.len()]
+        let end = first.find("<") ?? first.len()
+        let class = first[..end].trim()
+        let is_itself = owner.ends_with("/{class}") or owner.ends_with("${class}")
+        out.insert(name.trim().copy(), if class.contains("/") { class.copy() } else if is_itself { owner.copy() } else { String("java/lang/Object") })
+    }
+    return out
+}
+
+fn read_facts(file: String) -> Facts ! Error {
+    let text = (try read_text(file)) ?? String()
+    var out = Facts()
+    for line in text.lines() {
+        let p = line.split("\t")
+        if p[0] == "C" and p.len() > 3 and p[3].contains("<") {
+            out.open.insert(p[1].copy(), open_types(p[1], p[3]))
+        }
+    }
+    for line in text.lines() {
+        let p = line.split("\t")
+        if p[0] != "M" or p.len() < 7 {
+            continue
+        }
+        var desc = String("(")
+        var open: List<bool> = []
+        var is_whole = true
+        if p.len() > 7 and not p[7].trim().is_empty() {
+            for x in p[7].split(" ; ") {
+                if let (kind, is_open) = erased(out, p[1], x) {
+                    desc = "{desc}{kind}"
+                    open.push(is_open)
+                } else {
+                    is_whole = false
+                }
+            }
+        }
+        let (result, _) = erased(out, p[1], p[6]) else continue
+        if not is_whole {
+            continue
+        }
+        let known = Known { owner: p[1].copy(), name: p[2].copy(), desc: "{desc}){result}", takes: open.len(), open: open, is_static: p[4].contains("static") }
+        if not out.methods.contains(p[1]) {
+            out.methods.insert(p[1].copy(), [])
+        }
+        out.methods[p[1]].push(known)
+    }
+    return out
+}
+
+// Everything above each class of the library, itself first and then its parents before its interfaces.
+fn above(lib: Lib, class: String) -> List<String> {
+    var out = [class.copy()].to_list()
+    var up = class.copy()
+    while let i = lib.by_name.get(up) {
+        up = lib.classes[i].super_name.copy()
+        if up.is_empty() {
+            break
+        }
+        out.push(up.copy())
+    }
+    var at: usize = 0
+    while at < out.len() {
+        if let i = lib.by_name.get(out[at]) {
+            for x in lib.classes[i].interfaces {
+                if not out.contains(x) {
+                    out.push(x.copy())
+                }
+            }
+        }
+        at += 1
+    }
+    return out
+}
+
+fn is_interface(lib: Lib, class: String) -> bool {
+    let i = lib.by_name.get(class) else return true
+    return lib.classes[i].is_interface
+}
+
+// The class whose function an object with these types above it runs, as `Program.resolve` finds it.
+fn runs(lib: Lib, ups: List<String>, name: String, desc: String) -> String? {
+    for up in ups {
+        if not is_interface(lib, up) and lib.of_class(up, name, desc) != none {
+            return some(up.copy())
+        }
+    }
+    let given = ups.filter(|up| is_interface(lib, up) and lib.of_class(up, name, desc) != none)
+    for up in given {
+        if not given.any(|other| other != up and above(lib, other).contains(up)) {
+            return some(up.copy())
+        }
+    }
+    return none
+}
+
+fn parameters(desc: String) -> List<String> {
+    match signature(desc) {
+        ok(s) => return s.params.copy(),
+        err(_) => return [],
+    }
+}
+
+fn result_of(desc: String) -> String {
+    return desc[(desc.find(")") ?? 0) + 1..].copy()
+}
+
+// Whether a method with the type `low` is the one with the type `up` of a class above, for javac.
+fn overrides(up: Known, low: String) -> bool {
+    let (a, b) = (parameters(up.desc), parameters(low))
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] and not (up.open[i] and b[i].len() > 1 and a[i].starts_with("L")) {
+            return false
+        }
+    }
+    let (r, s) = (result_of(up.desc), result_of(low))
+    return r == s or (r.len() > 1 and s.len() > 1)
+}
+
+// The function a class has for a method, with what its line passes it.
+fn said(lib: Lib, class: String, name: String, desc: String) -> String {
+    let f = lib.of_class(class, name, desc) else return String()
+    return "{f.module_name}.{f.name} {f.word.copy() ?? String()}"
+}
+
+/// What only some callers reach: a line for each method, with the classes it's about.
+pub fn unreached(lib: Lib, facts_file: String) -> List<String> ! Error {
+    let facts = try read_facts(facts_file)
+    // The functions of each class by their name, without the static ones.
+    var by_place: Map<String, List<String>> = Map()
+    for (key, f) in lib.functions {
+        let open = key.find("(") else continue
+        let dot = key[..open].find_last(".") else continue
+        let name = key[dot + 1..open]
+        if name == "<init>" or f.takes != parameters(key[open..]).len() + 1 {
+            continue
+        }
+        let place = "{key[..dot]}.{name}"
+        if not by_place.contains(place) {
+            by_place.insert(place.copy(), [])
+        }
+        by_place[place].push(key[open..].copy())
+    }
+    var out = SortedMap<String, List<String>>()
+    for c in lib.classes {
+        if c.is_interface {
+            continue
+        }
+        let ups = above(lib, c.name)
+        for up in ups {
+            let all = facts.methods.find(up) else continue
+            for m in all {
+                // Only a class itself calls `Object`'s own `clone`.
+                if m.is_static or (up == "java/lang/Object" and m.name == "clone") {
+                    continue
+                }
+                let found = runs(lib, ups, m.name, m.desc)
+                for low in ups {
+                    let others = by_place.find("{low}.{m.name}") else continue
+                    // What it finds is as near as this one, or nearer.
+                    if let had = found {
+                        if had == low or not above(lib, low).contains(had) {
+                            break
+                        }
+                    }
+                    let other = others.find(|d| d != m.desc and overrides(m, d)) else continue
+                    if let had = found {
+                        // The same function by its other type, which is how the library does it.
+                        if said(lib, had, m.name, m.desc) == said(lib, low, m.name, other) {
+                            break
+                        }
+                    }
+                    let gets = if let had = found { "runs {had}'s" } else { "finds nothing" }
+                    let line = "{low}.{m.name}{other}: as {up}.{m.name}{m.desc} it {gets}"
+                    if not out.contains(line) {
+                        out.insert(line.copy(), [])
+                    }
+                    out[line].push(c.name.copy())
+                    break
+                }
+            }
+        }
+    }
+    var lines: List<String> = []
+    for (line, classes) in out {
+        lines.push("{line} on {classes[0]}{if classes.len() > 1 { " and {classes.len() - 1} more" } else { String() }}")
+    }
+    return lines
+}

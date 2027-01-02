@@ -10,10 +10,14 @@ module plugin.kept_code
 
 import plugin.cache.{cache_directory}
 import std.bytes.{hex}
-import std.fs.{Kind, create_new, kind, list, metadata, read, remove_file, rename, set_mode}
+import std.fs.{File, Kind, create_new, kind, list, metadata, open_read, read, remove_file, rename, set_mode}
 import std.hash.{Algorithm, Digest, file_digest, sha256}
 import std.path.{join, parts}
 import std.uuid.{Uuid}
+
+extern "C" {
+    fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
+}
 
 /// The folder of the plugin cache with the code.
 pub const FOLDER: str = "compiled"
@@ -21,6 +25,8 @@ pub const FOLDER: str = "compiled"
 const FORMAT: str = "calcite compiled code 1"
 // The bytes of a SHA-256.
 const SUM: usize = 32
+// How much of a file is looked through at a time.
+const PIECE: usize = 4194304
 
 /// Which file a library was as it was opened, so that its bytes are looked at only where they matter.
 pub struct LibraryStamp {
@@ -64,12 +70,27 @@ impl KeptCode {
         return some(KeptCode { dir: dir.copy(), made_by: d.finish() })
     }
 
-    /// The name of the file with the code of the module `bytes`.
-    pub fn name(self, bytes: List<u8>) -> String {
+    /// The name of the file with the code of the module `bytes`, compiled `how`, for a setup with several engines.
+    pub fn name(self, bytes: List<u8>, how: str = "") -> String {
         var d = Digest.new(Algorithm.Sha256)
         d.add(self.made_by)
         d.add(sha256(bytes))
+        d.add(how.to_bytes())
         return hex(d.finish())
+    }
+
+    /// The file with the code kept as `name` at its start, or none where there's none or it isn't as it was written. A
+    /// plugin runs from there (D2994), so nothing may write to it: `keep` puts a new one in its place.
+    pub fn find(self, name: String) -> String? {
+        if let err(_) = cache_directory(self.dir.copy()) { return none }
+        let path = join(self.dir.copy(), name.copy())
+        // Never through a link.
+        let ok(some(Kind.File)) = kind(path.copy()) else return none
+        let ok(file) = open_read(path.copy()) else return none
+        let whole = is_whole(file, name)
+        // It was only read, so nothing's lost if it doesn't close.
+        if let err(_) = file.close() {}
+        return if whole { some(path) } else { none }
     }
 
     /// The code kept as `name`, or none where there's none or it isn't as it was written.
@@ -107,6 +128,48 @@ impl KeptCode {
         }
         if let err(_) = remove_file(part) {}
     }
+
+    /// Keeps the `len` bytes at `data` as `name` for the next start, streaming in pieces so a large
+    /// module isn't copied whole in memory. Gives the file's path on success.
+    pub unsafe fn keep_raw(self, name: String, data: *const u8, len: usize) -> String? {
+        if let err(_) = cache_directory(self.dir.copy()) {
+            if let err(_) = cache_directory(self.dir.copy(), true) { return none }
+            // Only the server's own account may put anything here.
+            if let err(_) = set_mode(self.dir.copy(), 0o700) { return none }
+        }
+        let part = join(self.dir.copy(), "{name}.{Uuid.random()}.part")
+        let ok(file) = create_new(part.copy(), 0o600) else return none
+        var d = Digest.new(Algorithm.Sha256)
+        d.add(name.to_bytes())
+        var whole = true
+        var at: usize = 0
+        while at < len {
+            let n = (len - at).min(PIECE)
+            var chunk = List<u8>()
+            chunk.reserve(n)
+            unsafe {
+                _ = memcpy(chunk.as_mut_ptr(), data.add(at), n)
+                chunk.set_len(n)
+            }
+            d.add(chunk)
+            if let err(_) = file.write_parts([(u64(at), chunk)], false) {
+                whole = false
+                break
+            }
+            at += n
+        }
+        if whole {
+            let sum = d.finish()
+            if let err(_) = file.write_parts([(u64(len), sum)], false) { whole = false }
+        }
+        if let err(_) = file.close() { whole = false }
+        let dest = join(self.dir.copy(), name)
+        if whole {
+            if let ok = rename(part.copy(), dest.copy()) { return some(dest) }
+        }
+        if let err(_) = remove_file(part) {}
+        return none
+    }
 }
 
 /// Removes what's in `dir` but the code `used` names.
@@ -120,6 +183,25 @@ pub fn prune_code(dir: String, used: Set<String>) {
             if let err(_) = remove_file(path) {}
         }
     }
+}
+
+// Whether `file` ends in the sum of `name` and all that's before it, which may be hundreds of MiB.
+fn is_whole(file: File, name: String) -> bool {
+    let ok(size) = file.size() else return false
+    if size <= u64(SUM) { return false }
+    let end = size - u64(SUM)
+    var d = Digest.new(Algorithm.Sha256)
+    d.add(name.to_bytes())
+    var at: u64 = 0
+    while at < end {
+        let n = usize.wrap((end - at).min(u64(PIECE)))
+        let ok(piece) = file.read_part(at, n) else return false
+        if piece.len() != n { return false }
+        d.add(piece)
+        at += u64(n)
+    }
+    let ok(said) = file.read_part(end, SUM) else return false
+    return said == d.finish()
 }
 
 fn sum_of(name: String, code: List<u8>) -> List<u8> {

@@ -149,6 +149,7 @@ O que a chamada de um comando de um plugin retorna quando não falha.
 | --- | --- | --- |
 | `done` | 0 | Foi executado, como diz qualquer outro valor de zero ou mais. |
 | `unknown` | 1313820229 | Esse comando não existe para quem o digitou, que recebe a resposta do próprio servidor a um comando desconhecido. É um número que ninguém retorna por acaso. |
+| `threw` | 1414025815 | Uma exceção saiu dele. Quem deu o comando mais externo em execução é avisado de que ele falhou, com a saída da chamada como motivo, e o que ainda espera na fila é descartado, como quando um comando do próprio jogo lança uma exceção. |
 
 ### PermissionDefault
 
@@ -276,6 +277,8 @@ Os tipos de sockets assíncronos.
 | `tcp` | 0 | Uma conexão TCP. |
 | `udp` | 1 | Um socket UDP. |
 | `websocket` | 2 | Uma conexão WebSocket. |
+| `tls` | 3 | Uma conexão TCP cifrada com TLS, a um servidor cujo certificado é sempre verificado. Certificados em PEM depois de uma quebra de linha no endereço substituem os do sistema. |
+| `dns` | 4 | Não é um socket, e sim uma pergunta ao DNS, respondida por um único resultado. O endereço é `KIND NAME`, como `SRV _minecraft._tcp.example.net`, e depois dele pode vir o endereço IP de um servidor de nomes, com ou sem porta. `KIND` é `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SRV` ou `TXT`, ou `HOST` para os endereços que o sistema tem de um nome. `data` tem os registros, cada um em sua linha, como `0 5 25566 mc.example.net.`, ou nada quando não há nenhum. O erro é `NXDOMAIN` quando o nome não existe. |
 
 ### ProtocolState
 
@@ -331,6 +334,7 @@ Por que o host chama `calcite_v1_on_call` de um plugin. Se houver entrada, ela �
 | `service_undo` | 13 | Uma chamada a um serviço que optou pela notificação foi desfeita. O aviso é entregue após a chamada externa terminar, no escopo da chamada original, com seu handle de serviço e sua entrada. |
 | `frame` | 14 | Um quadro bruto de protocolo em uma conexão reivindicada por este plugin com `connection_translate`, ou seu aviso de fechamento ou de login aceito. `target` empacota o estado do protocolo (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 servidor, 1 cliente, 2 fechada, 3 aceita) e o ID do pacote na rede (`target >> 16`, ou 0 em `closed` e `accepted`). A entrada (`packet_read` ou `invocation_input`) é o corpo do pacote sem comprimento nem ID, vazio em `closed`, ou o perfil NBT final em `accepted`. Use `packet_cancel` para descartar, `packet_replace` para manter o mesmo ID com novo corpo, `frame_replace` para trocar ID e corpo, e `frame_emit` para emitir quadros extras em qualquer direção (somente `clientbound` em `accepted`). Em `closed`, a chamada é somente leitura. Se uma chamada `frame` falhar, o Calcite falha em modo fechado e desconecta o cliente. |
 | `live` | 15 | Uma chamada da instância live do plugin. O alvo é um `LiveCall` e a entrada, o que essa chamada diz. |
+| `between` | 16 | O servidor tem tempo entre dois ticks, e chegou algo das operações do plugin ou ele pediu esta chamada com `between_ask`. Só para um plugin com `between_ticks = true` no seu `plugin.toml`. O alvo é 0 e não há entrada. O que chegou foi entregue logo antes, cada resultado ao seu callback. `between_left` diz quanto tempo a chamada ainda pode durar. |
 
 ### LiveCall
 
@@ -454,6 +458,30 @@ O que `event_flags` informa sobre o evento atual. Um conjunto de bits.
 | `writable` | 2 | O manipulador pode alterar pelo menos um dos campos. `event_set_field` ainda pode recusar outro, como `drops` de `block_break` depois que algum item já apareceu. |
 | `cancelled` | 4 | Está cancelado até o momento, como informa `event_cancelled`. |
 
+### EventLevel
+
+Quando um plugin ouve um evento entre os outros, para `event_levels`. Todos os seis podem mudar e cancelar o resultado. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `first` | 1 | Antes de todos. |
+| `early` | 2 | Junto com `early` de `Priority`. |
+| `normal` | 4 | Junto com `normal` de `Priority`. |
+| `late` | 8 | Junto com `late` de `Priority`. |
+| `last` | 16 | Depois de `late`. |
+| `monitor` | 32 | Depois de todos os outros, mas antes de `observe` de `Priority`. |
+
+### EntityTypeFlag
+
+O que `entity_type_flags` diz de um tipo de entidade. Pode haver mais bits no futuro, então ignore os que você não conhece. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `summon` | 1 | `/summon` e `entity_spawn` podem gerá-la. |
+| `fire_immune` | 2 | Fogo e lava não a ferem. |
+| `far` | 4 | Ela surge por mais longe que os jogadores estejam. |
+| `peaceful` | 8 | Ela pode estar em um mundo no pacífico. |
+
 ### ParticleFlag
 
 Como `particle_show` mostra uma partícula. Um conjunto de bits.
@@ -572,6 +600,8 @@ Por que um jogador é teletransportado fora do renascimento.
 | `portal` | 2 | Viagem por um portal. |
 | `ender_pearl` | 3 | A aterrissagem de uma pérola de ender. |
 | `chorus_fruit` | 4 | Comer uma fruta do coro. |
+| `dismount` | 5 | Descer do que montavam, para onde ficam. Só é enviado enquanto um plugin com `follows = "paper"` está em execução. |
+| `exit_bed` | 6 | Sair de uma cama, para onde ficam de pé. Só é enviado enquanto um plugin com `follows = "paper"` está em execução. |
 
 ### GameModeCause
 
@@ -717,16 +747,6 @@ As etapas da geração de chunks que um provedor de geração do mundo pode subs
 | `initial_mobs` | 6 | Gera as primeiras criaturas do chunk. Um wrapper pode manter ou suprimir o surgimento de criaturas do jogo base e adicionar entidades, mas não pode inspecionar nem modificar as criaturas do jogo base. |
 | `complete` | 9 | Gera um chunk independente a partir de ar, com biomas e elementos do terreno. O Calcite calcula os mapas de altura. As ferramentas pulam a geração inicial de mobs do vanilla e comparam as entidades fornecidas pelo gerador. Somente nas ferramentas do gerador. |
 | `carvers` | 11 | Escava cavernas e cânions. Só é executada separada de `surface_and_carvers` quando a etapa é reivindicada. |
-
-### VanillaPart
-
-O que uma etapa da geração pode pedir para o jogo base posicionar junto do próprio trabalho. Um conjunto de bits.
-
-| Valor | Número | Significado |
-| --- | --- | --- |
-| `structures` | 1 | As peças das estruturas que chegam ao chunk. |
-| `features` | 2 | Os elementos do terreno dos biomas do chunk. |
-| `carvers` | 4 | Cavernas e cânions, somente em `surface_and_carvers`. |
 
 ### PathType
 
@@ -1170,24 +1190,38 @@ O controle de volume com que o cliente toca um som.
 | `voice` | 9 | Voz e fala. |
 | `ui` | 10 | A interface. |
 
-### ProjectilePhase
+### ChunkLayer
 
-O que o jogador está prestes a fazer com o item.
-
-| Valor | Número | Significado |
-| --- | --- | --- |
-| `load` | 0 | Carregar uma besta. |
-| `launch` | 1 | Disparar uma salva ou lançar um único projétil. |
-
-### FishingHookState
-
-O estado do anzol.
+O que `chunk_layer` lê de um chunk.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `flying` | 0 | O anzol está no ar. |
-| `hooked` | 1 | O anzol fisgou uma entidade. |
-| `bobbing` | 2 | O anzol está boiando. |
+| `biomes` | 0 | Os biomas dele. |
+| `sky_light` | 1 | A luz do céu nele. |
+| `block_light` | 2 | A luz dos blocos nele. |
+| `blocks` | 3 | Os blocos dele. |
+
+### AccessList
+
+Uma lista que diz quem pode entrar ou o que pode fazer.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `operators` | 0 | Os operadores. |
+| `whitelist` | 1 | A lista de permissões. |
+| `bans` | 2 | Os jogadores banidos. |
+| `ip_bans` | 3 | Os endereços IP banidos. |
+
+### AsyncWaitEnd
+
+O que encerrou um `async_wait`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `result` | 0 | Uma das operações do plugin tem um resultado, ou um socket uma mensagem. |
+| `time_up` | 1 | Nada chegou no tempo pedido. |
+| `limit` | 2 | Nada chegou no tempo que o servidor tem para isso. |
+| `nothing` | 3 | O plugin não tem nenhuma operação em andamento, então nada pode chegar. |
 
 ### LiveRaidStatus
 
@@ -1216,31 +1250,6 @@ Por que um jogador saiu.
 | `replaced` | 6 | A mesma conta entrou de novo, aqui ou em outro servidor da rede. |
 | `idle` | 7 | O jogador ficou inativo por mais tempo do que o servidor permite. |
 
-### FishingHookProgress
-
-Uma mudança enquanto o anzol boia na água. Versões futuras podem acrescentar outros.
-
-| Valor | Número | Significado |
-| --- | --- | --- |
-| `lured` | 0 | Um peixe começa a se aproximar do anzol. |
-| `bite` | 1 | Um peixe morde a isca. O jogador pode puxá-lo. |
-| `missed` | 2 | O peixe escapou antes que o jogador recolhesse a linha. |
-
-### HealSource
-
-O que restaura a vida em `entity_heal`. Versões futuras podem acrescentar outros.
-
-| Valor | Número | Significado |
-| --- | --- | --- |
-| `regeneration` | 0 | O efeito de regeneração cura a entidade. |
-| `passive` | 1 | Uma criatura recupera vida por conta própria. |
-| `wither_spawn` | 2 | Um wither se cura ao surgir. |
-| `instant_effect` | 3 | Um efeito instantâneo restaura a vida. |
-| `peaceful` | 4 | O jogador recupera vida porque a dificuldade está no modo pacífico. |
-| `food` | 5 | Um jogador recupera vida com a alimentação ou a saturação. |
-| `interaction` | 6 | Um jogador alimenta ou conserta uma criatura. |
-| `wither_skull` | 7 | Um crânio de wither mata uma entidade e cura quem o disparou. |
-
 ### LiveExplodeFlag
 
 Do que os `flags` de `live_explode_with_source` são feitos. Versões posteriores podem adicionar outros.
@@ -1258,47 +1267,6 @@ Os dois valores especiais de `ticks` em `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Retira o pedido deste plugin. |
 | `until_released` | 4294967295 | Vale até o plugin retirar o pedido. |
-
-### NetPayloadKind
-
-Origem da chamada de rede. Versões futuras podem incluir mais casos, mas uma entrada que já tem um deles o mantém.
-
-| Valor | Número | Significado |
-| --- | --- | --- |
-| `task_start` | 1 | Uma tarefa de configuração começa. A entrada lista os canais anunciados pelo cliente, separados por bytes NUL. |
-| `task_reply` | 2 | Uma tarefa de configuração recebe o canal como uma string do protocolo seguida pelos dados. |
-| `login_declined` | 3 | O cliente recusou uma consulta de login. A entrada está vazia. |
-| `login_reply` | 4 | O cliente respondeu a uma consulta de login. A resposta pode estar vazia. |
-| `config_payload` | 5 | Um canal recebeu dados na configuração fora da tarefa em andamento do seu proprietário. |
-| `play_payload` | 6 | Um canal recebeu dados durante o jogo. |
-
-### SoundFlag
-
-Do que `flags` de `SoundOptions` é feito. Um conjunto de bits.
-
-| Valor | Número | Significado |
-| --- | --- | --- |
-| `seed` | 1 | Usa `seed`, inclusive zero. |
-| `inline` | 2 | Envia a definição completa, mesmo que o cliente conheça o som por um ID. |
-| `range` | 4 | Usa `range`. Exige `inline`. |
-
-### StatisticEdit
-
-Alteração direta de uma estatística do jogador.
-
-| Valor | Número | Significado |
-| --- | --- | --- |
-| `set` | 1 | Substitui a contagem por um valor não negativo. |
-| `increase` | 2 | Soma um valor positivo. |
-| `decrease` | 3 | Subtrai um valor positivo. |
-
-### LootAdd
-
-De que se compõe `flags` em `loot_table_add`. Um conjunto de bits.
-
-| Valor | Número | Significado |
-| --- | --- | --- |
-| `data_packs` | 1 | Adiciona os grupos também onde a tabela vem de um dos pacotes de dados do mundo. |
 
 ### LiveMobLink
 
@@ -1358,6 +1326,101 @@ Por que uma criatura vira outra em `entity_convert`. Versões futuras podem acre
 | `zombification` | 5 | Um piglin, piglin bárbaro ou hoglin ficou tempo demais fora do Nether. |
 | `growth` | 6 | Um girino cresceu. |
 | `shearing` | 7 | Uma coguvaca foi tosquiada. |
+
+### NetPayloadKind
+
+Origem da chamada de rede. Versões futuras podem incluir mais casos, mas uma entrada que já tem um deles o mantém.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `task_start` | 1 | Uma tarefa de configuração começa. A entrada lista os canais anunciados pelo cliente, separados por bytes NUL. |
+| `task_reply` | 2 | Uma tarefa de configuração recebe o canal como uma string do protocolo seguida pelos dados. |
+| `login_declined` | 3 | O cliente recusou uma consulta de login. A entrada está vazia. |
+| `login_reply` | 4 | O cliente respondeu a uma consulta de login. A resposta pode estar vazia. |
+| `config_payload` | 5 | Um canal recebeu dados na configuração fora da tarefa em andamento do seu proprietário. |
+| `play_payload` | 6 | Um canal recebeu dados durante o jogo. |
+
+### SoundFlag
+
+Do que `flags` de `SoundOptions` é feito. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `seed` | 1 | Usa `seed`, inclusive zero. |
+| `inline` | 2 | Envia a definição completa, mesmo que o cliente conheça o som por um ID. |
+| `range` | 4 | Usa `range`. Exige `inline`. |
+
+### StatisticEdit
+
+Alteração direta de uma estatística do jogador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `set` | 1 | Substitui a contagem por um valor não negativo. |
+| `increase` | 2 | Soma um valor positivo. |
+| `decrease` | 3 | Subtrai um valor positivo. |
+
+### LootAdd
+
+De que se compõe `flags` em `loot_table_add`. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `data_packs` | 1 | Adiciona os grupos também onde a tabela vem de um dos pacotes de dados do mundo. |
+
+### ProjectilePhase
+
+O que o jogador está prestes a fazer com o item.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `load` | 0 | Carregar uma besta. |
+| `launch` | 1 | Disparar uma salva ou lançar um único projétil. |
+
+### FishingHookState
+
+O estado do anzol.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `flying` | 0 | O anzol está no ar. |
+| `hooked` | 1 | O anzol fisgou uma entidade. |
+| `bobbing` | 2 | O anzol está boiando. |
+
+### FishingHookProgress
+
+Uma mudança enquanto o anzol boia na água. Versões futuras podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `lured` | 0 | Um peixe começa a se aproximar do anzol. |
+| `bite` | 1 | Um peixe morde a isca. O jogador pode puxá-lo. |
+| `missed` | 2 | O peixe escapou antes que o jogador recolhesse a linha. |
+
+### HealSource
+
+O que restaura a vida em `entity_heal`. Versões futuras podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `regeneration` | 0 | O efeito de regeneração cura a entidade. |
+| `passive` | 1 | Uma criatura recupera vida por conta própria. |
+| `wither_spawn` | 2 | Um wither se cura ao surgir. |
+| `instant_effect` | 3 | Um efeito instantâneo restaura a vida. |
+| `peaceful` | 4 | O jogador recupera vida porque a dificuldade está no modo pacífico. |
+| `food` | 5 | Um jogador recupera vida com a alimentação ou a saturação. |
+| `interaction` | 6 | Um jogador alimenta ou conserta uma criatura. |
+| `wither_skull` | 7 | Um crânio de wither mata uma entidade e cura quem o disparou. |
+
+### VanillaPart
+
+O que uma etapa da geração pode pedir para o jogo base posicionar junto do próprio trabalho. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `structures` | 1 | As peças das estruturas que chegam ao chunk. |
+| `features` | 2 | Os elementos do terreno dos biomas do chunk. |
+| `carvers` | 4 | Cavernas e cânions, somente em `surface_and_carvers`. |
 
 ## Layouts {#layouts}
 
@@ -1468,19 +1531,6 @@ Uma seção de chunk de 16×16×16 transferida em lote: os IDs de estado de bloc
 | `biomes` | `u32[64]` | 16384 | IDs de bioma em tempo de execução por célula de 4×4×4, no índice `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Quantos estados não são ar. O host reconta na gravação. |
 | `reserved` | `u32` | 16644 | Zero. |
-
-### ClimatePoint
-
-Os valores com que o jogo base escolhe os biomas. 48 bytes, com alinhamento de 8.
-
-| Campo | Tipo | Deslocamento | Significado |
-| --- | --- | --- | --- |
-| `temperature` | `f64` | 0 | Temperatura. |
-| `humidity` | `f64` | 8 | Umidade. |
-| `continentalness` | `f64` | 16 | Continentalidade, menor no mar e maior no interior. |
-| `erosion` | `f64` | 24 | Erosão, maior onde o terreno é mais plano. |
-| `depth` | `f64` | 32 | Profundidade abaixo da superfície. |
-| `weirdness` | `f64` | 40 | Estranheza, que escolhe variantes dos biomas. |
 
 ### StageInfo
 
@@ -2170,6 +2220,44 @@ O que `data_folder_stat` encontrou. 24 bytes, com alinhamento de 8.
 | `kind` | `u32` | 16 | Um `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Zero. |
 
+### BlockLook
+
+Como é um bloco onde ele está, além do estado. 48 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | O bioma dele, uma entrada de registro. |
+| `light` | `i32` | 8 | A mais forte entre a luz do céu e a dos blocos, de 0 a 15, de noite como de dia. |
+| `sky_light` | `i32` | 12 | A luz que vem do céu. |
+| `block_light` | `i32` | 16 | A luz que vem dos blocos. |
+| `power` | `u32` | 20 | O sinal de redstone que o bloco dá para cada lado, quatro bits cada: baixo, cima, norte, sul, oeste e leste. |
+| `around` | `u32` | 24 | O sinal que o bloco ao lado de cada face dá para este, do mesmo jeito. |
+| `direct_power` | `i32` | 28 | O sinal mais forte que os blocos em volta dão a ele diretamente. |
+| `temperature` | `f32` | 32 | A temperatura ali, que cai com a altura. |
+| `downfall` | `f32` | 36 | O quanto o bioma é úmido. |
+| `stands` | `u32` | 40 | 1 se o estado perguntado pode ficar ali; senão, 0. |
+| `working` | `u32` | 44 | Para um recipiente com tampa, quantos jogadores estão com ele aberto, e mais 65536 enquanto um plugin o mantém aberto. Para um canalizador, 1 enquanto está ativo. Para um sino, dois números de 16 bits: na metade baixa, há quantos ticks ele balança mais 1; na metade alta, há quantos ticks ele ressoa mais 1; cada um 0 enquanto não o faz. 0 para qualquer outro bloco. |
+
+### AsyncWait
+
+No que deu o `async_wait`. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | A operação, para `async_result`, ou 0 se nada chegou. |
+| `waited_ms` | `u32` | 8 | Por quanto tempo o servidor foi segurado, em milissegundos, como consta no log de entrada. `server_now_millis` continua sendo o que era. |
+| `end` | `u32` | 12 | Um `AsyncWaitEnd`. |
+
+### DataFolderSpace
+
+O que `data_folder_space` encontrou, tudo em bytes. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `total` | `u64` | 0 | O tamanho do disco. |
+| `free` | `u64` | 8 | Quanto dele está livre, contando o que o sistema reserva para si. |
+| `usable` | `u64` | 16 | Quanto dele o servidor pode ocupar. |
+
 ### GameEventInfo
 
 Como o servidor avisa os ouvintes de um evento do jogo. 8 bytes, com alinhamento de 4.
@@ -2192,6 +2280,39 @@ Participação de um invasor nas invasões do mundo dele. 32 bytes, com alinhame
 | `leader` | `u32` | 20 | 1 se liderar esta onda. Um líder de patrulha nem sempre lidera uma onda. |
 | `active` | `u32` | 24 | 1 se a invasão estiver em andamento. Continua 1 por um tempo depois que ela termina e é 0 enquanto o centro da invasão não está carregado. |
 | `can_join` | `u32` | 28 | 1 se a criatura permitir o recrutamento. A vida, o tempo de inatividade e a posição também contam. |
+
+### LiveRaid
+
+Uma invasão de um mundo. 64 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | Há quantos ticks ela está acontecendo. |
+| `id` | `i32` | 8 | O ID dela no mundo. Pode ser zero. |
+| `raid_status` | `u32` | 12 | Um `LiveRaidStatus`. |
+| `x` | `i32` | 16 | O x do centro. |
+| `y` | `i32` | 20 | O y do centro. |
+| `z` | `i32` | 24 | O z do centro. |
+| `omen` | `i32` | 28 | O nível de presságio, de 0 a 5. |
+| `waves` | `i32` | 32 | Quantas ondas ela tem antes da bônus. |
+| `spawned` | `i32` | 36 | Quantas ondas já vieram, incluindo a bônus. |
+| `raiders` | `i32` | 40 | Quantos invasores estão nela. |
+| `heroes` | `i32` | 44 | Quantos jogadores `live_raid_heroes` retorna. |
+| `health` | `f32` | 48 | A vida dos invasores carregados, somada. |
+| `started` | `u32` | 52 | 1 depois que ela começou a gerar ondas. |
+| `active` | `u32` | 56 | 1 enquanto o centro está carregado. |
+| `bonus` | `u32` | 60 | 1 se ela tem uma onda bônus. |
+
+### BlockSignals
+
+Os sinais de redstone em um bloco. Cada campo tem 4 bits por lado, de 0 a 15: baixo nos 4 menores, depois cima, norte, sul, oeste e leste. 16 bytes, com alinhamento de 4.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | O que o bloco de cada lado dá a este. |
+| `direct` | `u32` | 4 | A energia direta que este recebe do bloco de cada lado, como a que um repetidor dá ao bloco à frente dele. |
+| `given` | `u32` | 8 | O que este bloco dá ao bloco de cada lado. |
+| `dust` | `u32` | 12 | A força do pó de redstone de cada lado, 0 para qualquer outro bloco. |
 
 ### BlockConditions
 
@@ -2354,35 +2475,15 @@ Altera os contadores e indicadores da abelha de uma só vez. Campos não selecio
 | `anger_ticks` | `i32` | 16 | Ticks de raiva, a partir de zero. Zero encerra a raiva, e uma abelha com IA larga o alvo no tick seguinte. |
 | `fields` | `u32` | 20 | Bits 1 definir ticks sem néctar, 2 definir espera para a colmeia, 4 definir plantações, 8 definir ticks desde a picada, 16 definir raiva, 32 definir néctar, 64 tem néctar, 128 definir se já picou, 256 já picou. |
 
-### LiveRaid
+### ClimatePoint
 
-Uma invasão de um mundo. 64 bytes, com alinhamento de 8.
-
-| Campo | Tipo | Deslocamento | Significado |
-| --- | --- | --- | --- |
-| `ticks` | `i64` | 0 | Há quantos ticks ela está acontecendo. |
-| `id` | `i32` | 8 | O ID dela no mundo. Pode ser zero. |
-| `raid_status` | `u32` | 12 | Um `LiveRaidStatus`. |
-| `x` | `i32` | 16 | O x do centro. |
-| `y` | `i32` | 20 | O y do centro. |
-| `z` | `i32` | 24 | O z do centro. |
-| `omen` | `i32` | 28 | O nível de presságio, de 0 a 5. |
-| `waves` | `i32` | 32 | Quantas ondas ela tem antes da bônus. |
-| `spawned` | `i32` | 36 | Quantas ondas já vieram, incluindo a bônus. |
-| `raiders` | `i32` | 40 | Quantos invasores estão nela. |
-| `heroes` | `i32` | 44 | Quantos jogadores `live_raid_heroes` retorna. |
-| `health` | `f32` | 48 | A vida dos invasores carregados, somada. |
-| `started` | `u32` | 52 | 1 depois que ela começou a gerar ondas. |
-| `active` | `u32` | 56 | 1 enquanto o centro está carregado. |
-| `bonus` | `u32` | 60 | 1 se ela tem uma onda bônus. |
-
-### BlockSignals
-
-Os sinais de redstone em um bloco. Cada campo tem 4 bits por lado, de 0 a 15: baixo nos 4 menores, depois cima, norte, sul, oeste e leste. 16 bytes, com alinhamento de 4.
+Os valores com que o jogo base escolhe os biomas. 48 bytes, com alinhamento de 8.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |
-| `received` | `u32` | 0 | O que o bloco de cada lado dá a este. |
-| `direct` | `u32` | 4 | A energia direta que este recebe do bloco de cada lado, como a que um repetidor dá ao bloco à frente dele. |
-| `given` | `u32` | 8 | O que este bloco dá ao bloco de cada lado. |
-| `dust` | `u32` | 12 | A força do pó de redstone de cada lado, 0 para qualquer outro bloco. |
+| `temperature` | `f64` | 0 | Temperatura. |
+| `humidity` | `f64` | 8 | Umidade. |
+| `continentalness` | `f64` | 16 | Continentalidade, menor no mar e maior no interior. |
+| `erosion` | `f64` | 24 | Erosão, maior onde o terreno é mais plano. |
+| `depth` | `f64` | 32 | Profundidade abaixo da superfície. |
+| `weirdness` | `f64` | 40 | Estranheza, que escolhe variantes dos biomas. |

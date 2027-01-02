@@ -1,0 +1,378 @@
+module rig.judge.mirror
+
+// The libraries a plugin downloads as it starts, fetched beforehand, so that it has them where
+// nothing has a network.
+//
+// It takes turns. In the sandbox the plugin starts with this mirror on its loopback, which answers
+// for the Maven repositories, gives what's been fetched and writes down what isn't there (`serve`).
+// Once that server has stopped, what it asked for is fetched outside (`fetch`): only from those
+// repositories, and only what's named as Maven names a library's files. Then the plugin starts
+// again, until it asks for nothing new. So no plugin ever runs while anything is fetched, and what
+// it asks for can be read in `wanted.txt` and `fetched.txt`.
+
+import std.bytes.{hex}
+import std.fs
+import std.fs.{Kind}
+import std.hash.{sha256}
+import std.http.{Header, get}
+import std.http.server.{Response, Server}
+import std.net.{Certificate}
+import std.path.{parent_dir}
+import std.process.{Command}
+import std.xml.{Element, parse}
+
+/// The repositories it answers for, besides those given: the public ones plugins name.
+pub const REPOSITORIES: [str; 23] = ["repo1.maven.org", "repo.maven.apache.org", "maven-central.storage-download.googleapis.com", "repo.papermc.io", "libraries.minecraft.net", "maven.google.com", "dl.google.com", "oss.sonatype.org", "s01.oss.sonatype.org", "central.sonatype.com", "jitpack.io", "hub.spigotmc.org", "repo.codemc.io", "repo.codemc.org", "repo.opencollab.dev", "repo.dmulloy2.net", "repo.alessiodp.com", "repo.extendedclip.com", "repo.viaversion.com", "repo.xenondevs.xyz", "repo.triumphteam.dev", "maven.enginehub.org", "repo.inventivetalent.org"]
+
+// The most a library may weigh.
+const HEAVIEST: usize = 134217728
+
+// The password of the store of certificates, which Java wants one for. It guards nothing.
+const PASSWORD: str = "changeit"
+
+fn must(program: String, with: List<String>) ! String {
+    match Command.new(program).args(with).run() {
+        ok => {},
+        err(e) => fail "{e}",
+    }
+}
+
+fn save(path: String, text: String) ! String {
+    if let err(e) = fs.write_text(path, text) {
+        fail "{path}: {e}"
+    }
+}
+
+fn lines(path: String) -> List<String> {
+    var out = List<String>()
+    if let ok(some(text)) = fs.read_text(path) {
+        for line in text.lines() {
+            if not line.trim().is_empty() {
+                out.push(line.trim())
+            }
+        }
+    }
+    return out
+}
+
+/// Sets up a mirror's folder: a certificate for the repositories' names, the store Java finds it
+/// in, and where those names lead. `java` is the one the servers run with.
+pub fn make(dir: String, java: String, more: List<String>) ! String {
+    if let err(e) = fs.make_dir_all("{dir}/files") {
+        fail "{dir}: {e}"
+    }
+    var names = List<String>()
+    for r in REPOSITORIES {
+        names.push(String(r))
+    }
+    for m in more {
+        if not names.contains(m) {
+            names.push(m.copy())
+        }
+    }
+    if lines("{dir}/repositories.txt") == names and fs.is_file("{dir}/shown/trust.p12") {
+        return
+    }
+    if let err(e) = fs.make_dir_all("{dir}/shown") {
+        fail "{dir}: {e}"
+    }
+    if fs.is_file("{dir}/shown/trust.p12") {
+        if let err(e) = fs.remove_file("{dir}/shown/trust.p12") {
+            fail "{e}"
+        }
+    }
+    let key = "{dir}/key.pem"
+    let cert = "{dir}/cert.pem"
+    let all = names.map(|n| "DNS:{n}").join(",")
+    try must("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "3650", "-subj", "/CN=judge", "-addext", "subjectAltName={all}", "-keyout", key, "-out", cert.copy()])
+    let tool = if java.contains("/") { "{parent_dir(java) ?? "/usr/bin"}/keytool" } else { String("keytool") }
+    try must(tool, ["-importcert", "-noprompt", "-alias", "judge", "-file", cert, "-keystore", "{dir}/shown/trust.p12", "-storetype", "PKCS12", "-storepass", PASSWORD])
+    var hosts = String("127.0.0.1 localhost judge\n")
+    for n in names {
+        hosts.push_str("127.0.0.1 {n}\n")
+    }
+    try save("{dir}/shown/hosts", hosts)
+    try save("{dir}/repositories.txt", names.join("\n"))
+}
+
+/// What Java has to be told to come to a mirror whose `shown` folder is at `at`.
+pub fn settings(at: str) -> List<String> {
+    return ["-Djdk.net.hosts.file={at}/hosts", "-Djavax.net.ssl.trustStore={at}/trust.p12", "-Djavax.net.ssl.trustStorePassword={PASSWORD}"]
+}
+
+/// Whether a request's path is one Maven names a file by: the group's parts, the library, its
+/// version, and a file with the library's name, or the list of versions there are.
+pub fn is_library(target: String) -> bool {
+    if target.len() > 300 or not target.starts_with("/") {
+        return false
+    }
+    for c in target.runes() {
+        if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '/' or c == '.' or c == '_' or c == '+' or c == '~' or c == '-') {
+            return false
+        }
+    }
+    let parts = target[1..].split("/")
+    if parts.len() < 4 or parts.any(|p| p.is_empty() or p.starts_with(".")) {
+        return false
+    }
+    var name = parts[parts.len() - 1].copy()
+    for sum in [".sha1", ".md5", ".sha256", ".sha512", ".asc"] {
+        if name.ends_with(sum) {
+            name = name[..name.len() - sum.len()].copy()
+            break
+        }
+    }
+    if name == "maven-metadata.xml" {
+        return true
+    }
+    if not [".jar", ".pom", ".module"].any(|e| name.ends_with(e)) {
+        return false
+    }
+    return name.starts_with("{parts[parts.len() - 3]}-")
+}
+
+/// Answers for the repositories until the program that started it ends.
+pub fn serve(dir: String) ! String {
+    let cert = match Certificate.load("{dir}/cert.pem", "{dir}/key.pem") {
+        ok(c) => c,
+        err(e) => fail "{dir}: {e}",
+    }
+    var server = match Server.listen_https(443, cert) {
+        ok(s) => s,
+        err(e) => fail "the mirror can't listen: {e}",
+    }
+    let names = lines("{dir}/repositories.txt")
+    let absent = lines("{dir}/absent.txt")
+    var wanted = lines("{dir}/wanted.txt")
+    loop {
+        let req = server.next() else continue
+        var host = req.header("Host") ?? String()
+        if let (before, _) = host.split_once(":") {
+            host = before
+        }
+        let what = "{host}{req.target}"
+        let known = names.contains(host) and is_library(req.target)
+        if known and (req.method == "GET" or req.method == "HEAD") {
+            let file = "{dir}/files/{what}"
+            if fs.is_file(file) {
+                match fs.read(file) {
+                    ok(bytes) => {
+                        server.respond(req, Response.new(200, "application/octet-stream", bytes))
+                        continue
+                    },
+                    err(_) => {},
+                }
+            }
+        }
+        if not absent.contains(what) and not wanted.contains(what) {
+            wanted.push(what.copy())
+            // What's asked for that isn't a library is only told.
+            try add("{dir}/{if known { "wanted.txt" } else { "refused.txt" }}", what)
+        }
+        server.respond(req, Response.error(404))
+    }
+}
+
+// What a library's POM says it can't do without, as the same repository would name the files: its
+// parent's POM, and the POM and the jar of each library it needs when it runs. A version that's
+// worked out from another POM is left for the plugin's next start to ask for.
+fn needed(what: String, text: String) -> List<String> {
+    let doc = match parse(text) {
+        ok(d) => d,
+        err(_) => return [],
+    }
+    var known = Map<String, String>()
+    for part in doc.find_all("properties/*") {
+        known.insert(part.tag.copy(), part.text.trim())
+    }
+    let version = doc.find_text("version") ?? doc.find_text("parent/version") ?? String()
+    let group = doc.find_text("groupId") ?? doc.find_text("parent/groupId") ?? String()
+    known.insert("project.version", version.trim())
+    known.insert("project.groupId", group.trim())
+    known.insert("project.parent.version", (doc.find_text("parent/version") ?? String()).trim())
+    let (base, _) = what.split_once("/{group.trim().replace(".", "/")}/") else return []
+    var out = List<String>()
+    if let p = doc.find("parent") {
+        add_named(mut out, base, p, known, false)
+    }
+    for d in doc.find_all("dependencyManagement/dependencies/dependency") {
+        if (d.find_text("scope") ?? String()).trim() == "import" {
+            add_named(mut out, base, d, known, false)
+        }
+    }
+    for d in doc.find_all("dependencies/dependency") {
+        let scope = (d.find_text("scope") ?? String()).trim()
+        if scope == "test" or scope == "provided" or scope == "system" or (d.find_text("optional") ?? String()).trim() == "true" {
+            continue
+        }
+        add_named(mut out, base, d, known, true)
+    }
+    return out
+}
+
+fn add_named(out: mut List<String>, base: String, e: Element, known: Map<String, String>, jar: bool) {
+    var said = List<String>()
+    for part in ["groupId", "artifactId", "version"] {
+        var word = (e.find_text(part) ?? String()).trim()
+        if word.starts_with("$\{") and word.ends_with("\}") {
+            let key = word[2..word.len() - 1].copy()
+            word = String()
+            if let w = known.find(key) {
+                word = w.copy()
+            }
+        }
+        if word.is_empty() or word.contains("$") or word.contains("[") or word.contains("(") {
+            return
+        }
+        said.push(word)
+    }
+    let file = "{base}/{said[0].replace(".", "/")}/{said[1]}/{said[2]}/{said[1]}-{said[2]}"
+    var ends: List<String> = [".pom", ".pom.sha1"]
+    if jar {
+        ends.extend([".jar", ".jar.sha1"])
+    }
+    for end in ends {
+        out.push("{file}{end}")
+    }
+}
+
+// The most files that are fetched between two starts.
+const MOST_FILES: i32 = 600
+
+/// Fetches what was asked for and isn't there, with what those libraries need, and gives how many
+/// files came. What a repository doesn't have is written down, so it isn't asked again.
+pub fn fetch(dir: String) -> i32 ! String {
+    let names = lines("{dir}/repositories.txt")
+    let absent = lines("{dir}/absent.txt")
+    var came = 0
+    var list = lines("{dir}/wanted.txt")
+    var i = 0usize
+    while i < list.len() and came < MOST_FILES {
+        let what = list[i].copy()
+        i += 1
+        let (host, rest) = what.split_once("/") else continue
+        let file = "{dir}/files/{what}"
+        if not names.contains(host) or not is_library("/{rest}") or absent.contains(what) or fs.is_file(file) {
+            continue
+        }
+        var said = String()
+        var gone = false
+        for turn in 0..3 {
+            var asked = get("https://{what}", List<Header>(), 120000, HEAVIEST, public_only: true)
+            match asked.wait() {
+                ok(r) => {
+                    if r.status == 200 {
+                        if let err(e) = fs.make_dir_all(parent_dir(file) ?? dir.copy()) {
+                            fail "{file}: {e}"
+                        }
+                        if let err(e) = fs.write(file, r.body) {
+                            fail "{file}: {e}"
+                        }
+                        came += 1
+                        if what.ends_with(".pom") {
+                            for more in needed(what, String.from_utf8(r.body.copy()) ?? String()) {
+                                if not list.contains(more) {
+                                    list.push(more.copy())
+                                }
+                            }
+                        }
+                        try add("{dir}/fetched.txt", "{hex(sha256(r.body))} {what}")
+                        said = ""
+                        break
+                    }
+                    said = "{r.status}"
+                    // Anything but a busy or broken repository is an answer.
+                    if r.status < 500 and r.status != 429 {
+                        gone = true
+                        break
+                    }
+                },
+                err(e) => said = "{e}",
+            }
+            println("asked {turn + 1} times for {what}: {said}")
+        }
+        if gone {
+            try add("{dir}/absent.txt", what)
+        } else if not said.is_empty() {
+            println("not fetched: {what}: {said}")
+        }
+    }
+    if fs.is_file("{dir}/wanted.txt") {
+        try save("{dir}/wanted.txt", String())
+    }
+    return came
+}
+
+fn add(path: String, line: String) ! String {
+    if let err(e) = fs.append_text(path, "{line}\n") {
+        fail "{path}: {e}"
+    }
+}
+
+/// Keeps the libraries a server has in its folder: Paper's own folder for a plugin's libraries, the
+/// jars in the plugins' folders, which some change before they keep them, and wherever else a file
+/// is that the mirror gave. Gives the paths of all but the first.
+pub fn collect(dir: String, folder: String, to: String) -> List<String> ! String {
+    var ours = Map<String, bool>()
+    let files = match fs.walk("{dir}/files") {
+        ok(w) => w,
+        err(e) => fail "{dir}/files: {e}",
+    }
+    for f in files {
+        if f.kind == Kind.File and f.path.ends_with(".jar") {
+            if let ok(bytes) = fs.read(f.path) {
+                ours.insert(hex(sha256(bytes)), true)
+            }
+        }
+    }
+    var out = List<String>()
+    let there = match fs.walk(folder) {
+        ok(w) => w,
+        err(e) => fail "{folder}: {e}",
+    }
+    for f in there {
+        if f.kind != Kind.File {
+            continue
+        }
+        let path = f.path[folder.len() + 1..].copy()
+        if path.starts_with("world") or not path.contains("/") {
+            continue
+        }
+        let papers = path.starts_with("libraries/")
+        if not papers {
+            let bytes = match fs.read(f.path) {
+                ok(b) => b,
+                err(_) => continue,
+            }
+            let theirs = path.starts_with("plugins/") and not path.starts_with("plugins/.") and path.ends_with(".jar") and path.split("/").len() > 2
+            if not theirs and ours.get(hex(sha256(bytes))) == none {
+                continue
+            }
+            out.push(path.copy())
+        }
+        let at = "{to}/{path}"
+        if let err(e) = fs.make_dir_all(parent_dir(at) ?? to.copy()) {
+            fail "{at}: {e}"
+        }
+        if let err(e) = fs.copy(f.path, at) {
+            fail "{at}: {e}"
+        }
+    }
+    return out
+}
+
+@test
+fn a_librarys_pom_names_the_files_it_needs() {
+    let text = "<project><parent><groupId>com.a</groupId><artifactId>all</artifactId><version>2</version></parent><artifactId>b</artifactId><properties><asm>9.8</asm></properties><dependencies><dependency><groupId>org.asm</groupId><artifactId>asm</artifactId><version>$\{asm\}</version></dependency><dependency><groupId>org.t</groupId><artifactId>t</artifactId><version>1</version><scope>test</scope></dependency><dependency><groupId>org.u</groupId><artifactId>u</artifactId></dependency></dependencies></project>"
+    assert(needed("host/maven2/com/a/b/2/b-2.pom", text) == ["host/maven2/com/a/all/2/all-2.pom", "host/maven2/com/a/all/2/all-2.pom.sha1", "host/maven2/org/asm/asm/9.8/asm-9.8.pom", "host/maven2/org/asm/asm/9.8/asm-9.8.pom.sha1", "host/maven2/org/asm/asm/9.8/asm-9.8.jar", "host/maven2/org/asm/asm/9.8/asm-9.8.jar.sha1"])
+}
+
+@test
+fn only_what_maven_names_a_librarys_files_by_is_fetched() {
+    for good in ["/maven2/com/zaxxer/HikariCP/7.0.2/HikariCP-7.0.2.pom", "/maven2/org/jspecify/jspecify/1.0.0/jspecify-1.0.0.jar.sha1", "/repository/maven-public/net/kyori/event-api/3.0.0/event-api-3.0.0.jar", "/com/github/mqzn/Lotus/1.6.0/Lotus-1.6.0.pom", "/maven2/a/b/maven-metadata.xml", "/a/b/1.0-SNAPSHOT/b-1.0-20260101.010203-4.jar"] {
+        assert(is_library(good), good)
+    }
+    for bad in ["/", "/v2/project/score/version", "/maven2/a/b/1.0/b-1.0.jar?who=me", "/maven2/a/../b/1.0/b-1.0.jar", "/a/b/1.0/c-1.0.jar", "/a//b/1.0/b-1.0.jar", "/a/b/1.0/b-1.0.exe", "/b-1.0.jar"] {
+        assert(not is_library(bad), bad)
+    }
+}

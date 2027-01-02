@@ -1,0 +1,450 @@
+module jrt.mysql_more
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.big_decimal
+import jrt.chars.{str_at, units_of}
+import jrt.charsets.{text_of_units}
+import jrt.classes.{LOCAL_DATE, LOCAL_TIME, MYSQL_CLOB, MYSQL_NCLOB, SERIAL_CLOB, SQLEXCEPTION, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, SQLSYNTAX_ERROR_EXCEPTION, SQL_DATE, TIME, URL}
+import jrt.mysql_asks.{came_from, execute_for_keys, put, put_clock, put_null, put_stamp, put_text, set_stamp}
+import jrt.mysql_clobs.{clob_text, new_clob, new_reader}
+
+import jrt.mysql_talk.{DATE}
+import jrt.mariadb_values as maria
+import jrt.mysql.{misused}
+import jrt.mysql_cell.{is_number}
+import jrt.mysql_kin.{is_maria}
+import jrt.mysql_rows.{cell_in, column_at, connection_of, find, get_decimal, get_stamp, get_stamp_in, get_string, is_open, look, moment_in}
+import jrt.net.{address_text, url_init}
+import jrt.old_dates.{calendar_zone, default_zone, new_date, shown_at}
+import jrt.serial_lobs.{units_of_clob}
+import jrt.sql.{init_state, sql_error}
+import jrt.streams_io.{drain, new_input, read_text}
+import jrt.vm.{Vm}
+import std.text.utf8.{decode_lossy}
+
+// What few plugins ask of MySQL's driver: times in a calendar's zone, long texts as streams and `Clob`s, a
+// `URL`, and what Java has a method for and MySQL has nothing.
+
+const WRONG_USE: str = "S1009"
+// The flag of a column whose texts are compared by their bytes.
+const BINARY: u16 = 128
+
+// Times in the zone of a `Calendar`. For null a day or a time is in the default one, and a moment in the
+// connection's.
+
+fn zone_of(vm: mut Vm, calendar: Ref) -> Ref ! Thrown {
+    return if calendar == NULL { default_zone(mut vm) } else { try calendar_zone(vm, calendar) }
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getTimestamp(ILjava/util/Calendar;)Ljava/sql/Timestamp;
+pub fn stamp_in(vm: mut Vm, this: Ref, column: i32, calendar: Ref) -> Ref ! Thrown {
+    if calendar == NULL {
+        return try get_stamp(mut vm, this, column)
+    }
+    let zone = try calendar_zone(vm, calendar)
+    return try get_stamp_in(mut vm, this, column, zone)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getTimestamp(Ljava/lang/String;Ljava/util/Calendar;)Ljava/sql/Timestamp;
+pub fn stamp_in_of(vm: mut Vm, this: Ref, name: Ref, calendar: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try stamp_in(mut vm, this, column, calendar)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getDate(ILjava/util/Calendar;)Ljava/sql/Date;
+pub fn date_in(vm: mut Vm, this: Ref, column: i32, calendar: Ref) -> Ref ! Thrown {
+    let zone = try zone_of(mut vm, calendar)
+    let (at, _) = try moment_in(mut vm, this, column, LOCAL_DATE, "java.sql.Date", zone) else return NULL
+    return new_date(mut vm, SQL_DATE, at)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getDate(Ljava/lang/String;Ljava/util/Calendar;)Ljava/sql/Date;
+pub fn date_in_of(vm: mut Vm, this: Ref, name: Ref, calendar: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try date_in(mut vm, this, column, calendar)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getTime(ILjava/util/Calendar;)Ljava/sql/Time;
+pub fn time_in(vm: mut Vm, this: Ref, column: i32, calendar: Ref) -> Ref ! Thrown {
+    let zone = try zone_of(mut vm, calendar)
+    let (at, _) = try moment_in(mut vm, this, column, LOCAL_TIME, "java.sql.Time", zone) else return NULL
+    return new_date(mut vm, TIME, at)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getTime(Ljava/lang/String;Ljava/util/Calendar;)Ljava/sql/Time;
+pub fn time_in_of(vm: mut Vm, this: Ref, name: Ref, calendar: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try time_in(mut vm, this, column, calendar)
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setTimestamp(ILjava/sql/Timestamp;Ljava/util/Calendar;)V
+pub fn set_stamp_in(vm: mut Vm, this: Ref, at: i32, v: Ref, calendar: Ref) ! Thrown {
+    if v == NULL or calendar == NULL {
+        try set_stamp(mut vm, this, at, v)
+        return
+    }
+    let zone = try calendar_zone(vm, calendar)
+    try put_stamp(mut vm, this, at, v, zone)
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setDate(ILjava/sql/Date;Ljava/util/Calendar;)V
+pub fn set_date_in(vm: mut Vm, this: Ref, at: i32, v: Ref, calendar: Ref) ! Thrown {
+    if v == NULL {
+        try put_null(mut vm, this, at)
+        return
+    }
+    let zone = try zone_of(mut vm, calendar)
+    let s = try shown_at(vm, zone, vm.peek_l(v, 0))
+    try put(mut vm, this, at, DATE, "{s.year:04}-{s.month:02}-{s.day:02}")
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setTime(ILjava/sql/Time;Ljava/util/Calendar;)V
+pub fn set_time_in(vm: mut Vm, this: Ref, at: i32, v: Ref, calendar: Ref) ! Thrown {
+    if v == NULL {
+        try put_null(mut vm, this, at)
+        return
+    }
+    let zone = try zone_of(mut vm, calendar)
+    try put_clock(mut vm, this, at, v, zone)
+}
+
+// Long texts.
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getCharacterStream(I)Ljava/io/Reader;
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getNCharacterStream(I)Ljava/io/Reader;
+pub fn get_reader(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let s = try get_string(mut vm, this, column)
+    if s == NULL {
+        return NULL
+    }
+    let units = units_of(try str_at(vm, s))
+    return try new_reader(mut vm, units)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getCharacterStream(Ljava/lang/String;)Ljava/io/Reader;
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getNCharacterStream(Ljava/lang/String;)Ljava/io/Reader;
+pub fn get_reader_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_reader(mut vm, this, column)
+}
+
+/// MySQL's driver has it for a column of text alone, whatever is in it.
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getNString(I)Ljava/lang/String;
+pub fn get_national(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    _ = try look(mut vm, this, column)
+    let c = try column_at(mut vm, this, column)
+    if c.is_bytes() and not is_maria(vm, this) {
+        fail sql_error(mut vm, SQLEXCEPTION, "Can not call getNString() when field's charset isn't UTF-8", "")
+    }
+    return try get_string(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getNString(Ljava/lang/String;)Ljava/lang/String;
+pub fn get_national_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_national(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getAsciiStream(I)Ljava/io/InputStream;
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getUnicodeStream(I)Ljava/io/InputStream;
+pub fn get_ascii(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let s = try get_string(mut vm, this, column)
+    if s == NULL {
+        return NULL
+    }
+    let text = try vm.text(s)
+    return new_input(mut vm, text.to_bytes())
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getAsciiStream(Ljava/lang/String;)Ljava/io/InputStream;
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getUnicodeStream(Ljava/lang/String;)Ljava/io/InputStream;
+pub fn get_ascii_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_ascii(mut vm, this, column)
+}
+
+fn clob_in(vm: mut Vm, this: Ref, column: i32, class: i32) -> Ref ! Thrown {
+    if is_maria(vm, this) {
+        let cell = try cell_in(mut vm, this, column) else return NULL
+        try maria.has_text(mut vm, cell, "Clob")
+    }
+    let s = try get_string(mut vm, this, column)
+    return if s == NULL { NULL } else { new_clob(mut vm, this, class, s) }
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getClob(I)Ljava/sql/Clob;
+pub fn get_clob(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    return try clob_in(mut vm, this, column, MYSQL_CLOB)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getClob(Ljava/lang/String;)Ljava/sql/Clob;
+pub fn get_clob_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try clob_in(mut vm, this, column, MYSQL_CLOB)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getNClob(I)Ljava/sql/NClob;
+pub fn get_nclob(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    return try clob_in(mut vm, this, column, MYSQL_NCLOB)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getNClob(Ljava/lang/String;)Ljava/sql/NClob;
+pub fn get_nclob_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try clob_in(mut vm, this, column, MYSQL_NCLOB)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.createClob()Ljava/sql/Clob;
+pub fn make_clob(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let s = vm.new_text("")
+    return new_clob(mut vm, this, MYSQL_CLOB, s)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.createNClob()Ljava/sql/NClob;
+pub fn make_nclob(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let s = vm.new_text("")
+    return new_clob(mut vm, this, MYSQL_NCLOB, s)
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setClob(ILjava/sql/Clob;)V
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setNClob(ILjava/sql/NClob;)V
+pub fn set_clob(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    if vm.is_a(v, SERIAL_CLOB) {
+        let units = try units_of_clob(mut vm, v)
+        try put_text(mut vm, this, at, text_of_units(units))
+        came_from(mut vm, this, at, "interface java.sql.Clob")
+        return
+    }
+    let s = try clob_text(mut vm, v)
+    if s == NULL {
+        try put_null(mut vm, this, at)
+        return
+    }
+    let text = try vm.text(s)
+    try put_text(mut vm, this, at, text)
+    came_from(mut vm, this, at, "interface java.sql.Clob")
+}
+
+// The first of a reader's text, or all of it for a length below 0.
+fn set_some(vm: mut Vm, this: Ref, at: i32, from: Ref, len: i64) ! Thrown {
+    if from == NULL {
+        try put_null(mut vm, this, at)
+        return
+    }
+    let text = try read_text(mut vm, from)
+    if len < 0 or len >= i64.wrap(text.len()) {
+        try put_text(mut vm, this, at, text)
+        came_from(mut vm, this, at, "class java.io.Reader")
+        return
+    }
+    let s = vm.new_text(text)
+    let units = units_of(try str_at(vm, s))
+    let kept = units[..usize.wrap(len).min(units.len())].copy()
+    try put_text(mut vm, this, at, text_of_units(kept))
+    came_from(mut vm, this, at, "class java.io.Reader")
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setCharacterStream(ILjava/io/Reader;I)V
+pub fn set_reader_sized(vm: mut Vm, this: Ref, at: i32, from: Ref, len: i32) ! Thrown {
+    try set_some(mut vm, this, at, from, i64(len))
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setCharacterStream(ILjava/io/Reader;J)V
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setNCharacterStream(ILjava/io/Reader;J)V
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setClob(ILjava/io/Reader;J)V
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setNClob(ILjava/io/Reader;J)V
+pub fn set_reader_part(vm: mut Vm, this: Ref, at: i32, from: Ref, len: i64) ! Thrown {
+    try set_some(mut vm, this, at, from, len)
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setNCharacterStream(ILjava/io/Reader;)V
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setNClob(ILjava/io/Reader;)V
+pub fn set_reader_whole(vm: mut Vm, this: Ref, at: i32, from: Ref) ! Thrown {
+    try set_some(mut vm, this, at, from, -1)
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setAsciiStream(ILjava/io/InputStream;)V
+pub fn set_ascii(vm: mut Vm, this: Ref, at: i32, from: Ref) ! Thrown {
+    try set_ascii_part(mut vm, this, at, from, -1)
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setAsciiStream(ILjava/io/InputStream;I)V
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setUnicodeStream(ILjava/io/InputStream;I)V
+pub fn set_ascii_sized(vm: mut Vm, this: Ref, at: i32, from: Ref, len: i32) ! Thrown {
+    try set_ascii_part(mut vm, this, at, from, i64(len))
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setAsciiStream(ILjava/io/InputStream;J)V
+pub fn set_ascii_part(vm: mut Vm, this: Ref, at: i32, from: Ref, len: i64) ! Thrown {
+    if from == NULL {
+        try put_null(mut vm, this, at)
+        return
+    }
+    let bytes = (try drain(mut vm, from)).map(|b| u8.wrap(b))
+    let most = if len < 0 { bytes.len() } else { bytes.len().min(usize.wrap(len)) }
+    try put_text(mut vm, this, at, decode_lossy(bytes, 0, most))
+    came_from(mut vm, this, at, "class java.io.InputStream")
+}
+
+// The rest of a result.
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getBigDecimal(II)Ljava/math/BigDecimal;
+pub fn decimal_scaled(vm: mut Vm, this: Ref, column: i32, scale: i32) -> Ref ! Thrown {
+    let d = try get_decimal(mut vm, this, column)
+    // Rounded half up.
+    return if d == NULL { NULL } else { try big_decimal.set_scale_int(mut vm, d, scale, 4) }
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getBigDecimal(Ljava/lang/String;I)Ljava/math/BigDecimal;
+pub fn decimal_scaled_of(vm: mut Vm, this: Ref, name: Ref, scale: i32) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try decimal_scaled(mut vm, this, column, scale)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getURL(I)Ljava/net/URL;
+pub fn get_url(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    let s = try get_string(mut vm, this, column)
+    if s == NULL {
+        return NULL
+    }
+    let o = vm.new_object(URL)
+    if let err(_) = url_init(mut vm, o, s) {
+        let text = try vm.text(s)
+        if is_maria(vm, this) {
+            fail not_a_url(mut vm, this, text)
+        }
+        fail sql_error(mut vm, SQLEXCEPTION, "Malformed URL '{text}'", WRONG_USE)
+    }
+    return o
+}
+
+fn not_a_url(vm: mut Vm, this: Ref, text: String) -> Thrown {
+    let c = connection_of(vm, this)
+    return misused(mut vm, c, SQLSYNTAX_ERROR_EXCEPTION, "Could not parse '{text}' as URL", "42000")
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getURL(Ljava/lang/String;)Ljava/net/URL;
+pub fn get_url_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_url(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setURL(ILjava/net/URL;)V
+pub fn set_url(vm: mut Vm, this: Ref, at: i32, v: Ref) ! Thrown {
+    if v == NULL {
+        try put_null(mut vm, this, at)
+        return
+    }
+    let shown = try address_text(vm, v)
+    let text = try vm.text(shown)
+    try put_text(mut vm, this, at, text)
+}
+
+//@ com/mysql/cj/jdbc/StatementImpl.execute(Ljava/lang/String;[I)Z
+//@ com/mysql/cj/jdbc/StatementImpl.execute(Ljava/lang/String;[Ljava/lang/String;)Z
+//~ pausable
+pub fn execute_for_columns(vm: mut Vm, this: Ref, sql: Ref, columns: Ref) -> bool ! Thrown {
+    return try execute_for_keys(mut vm, this, sql, if columns == NULL { 2 } else { 1 })
+}
+
+// What MySQL has nothing for.
+
+/// It says no more than the class of its error does.
+pub fn not_there(vm: mut Vm) -> Thrown {
+    let e = vm.new_object(SQLFEATURE_NOT_SUPPORTED_EXCEPTION)
+    init_state(mut vm, e, NULL, NULL)
+    return Thrown.Ex(e)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getArray(I)Ljava/sql/Array;
+pub fn get_array(vm: mut Vm, this: Ref, column: i32) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    if is_maria(vm, this) {
+        // It has one for a text, which is a vector's numbers to it. That's not here.
+        let cell = try cell_in(mut vm, this, column) else return NULL
+        if cell.is_number() or cell.is_moment() {
+            fail maria.not_from(mut vm, cell, "float[]")
+        }
+    }
+    fail not_there(mut vm)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getArray(Ljava/lang/String;)Ljava/sql/Array;
+pub fn get_array_of(vm: mut Vm, this: Ref, name: Ref) -> Ref ! Thrown {
+    let column = try find(mut vm, this, name)
+    return try get_array(mut vm, this, column)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getRef(I)Ljava/sql/Ref;
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getRowId(I)Ljava/sql/RowId;
+pub fn no_such_value(vm: mut Vm, this: Ref, _column: i32) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    fail not_there(mut vm)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getRef(Ljava/lang/String;)Ljava/sql/Ref;
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getRowId(Ljava/lang/String;)Ljava/sql/RowId;
+pub fn no_such_value_of(vm: mut Vm, this: Ref, _name: Ref) -> Ref ! Thrown {
+    try is_open(mut vm, this)
+    fail not_there(mut vm)
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetImpl.getCursorName()Ljava/lang/String;
+pub fn no_cursor(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    fail sql_error(mut vm, SQLFEATURE_NOT_SUPPORTED_EXCEPTION, "Positioned Update not supported.", "S1C00")
+}
+
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setArray(ILjava/sql/Array;)V
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setRef(ILjava/sql/Ref;)V
+//@ com/mysql/cj/jdbc/ClientPreparedStatement.setRowId(ILjava/sql/RowId;)V
+pub fn no_such_parameter(vm: mut Vm, this: Ref, _at: i32, _v: Ref) ! Thrown {
+    try vm.not_null(this)
+    fail not_there(mut vm)
+}
+
+//@ com/mysql/cj/jdbc/ConnectionImpl.createArrayOf(Ljava/lang/String;[Ljava/lang/Object;)Ljava/sql/Array;
+//@ com/mysql/cj/jdbc/ConnectionImpl.createStruct(Ljava/lang/String;[Ljava/lang/Object;)Ljava/sql/Struct;
+pub fn no_such_thing(vm: mut Vm, this: Ref, _name: Ref, _values: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    fail not_there(mut vm)
+}
+
+// The rest of what a result's metadata says.
+
+/// Texts are compared by their letters, unless the column's own rules say by their bytes.
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.isCaseSensitive(I)Z
+pub fn minds_case(vm: mut Vm, this: Ref, at: i32) -> bool ! Thrown {
+    let c = try column_at(mut vm, this, at)
+    if c.type_name().starts_with("DECIMAL") {
+        return true
+    }
+    return not is_number(c.kind) and (c.is_bytes() or c.flags & BINARY != 0) and c.type_name() != "DATE" and c.type_name() != "TIME" and c.type_name() != "DATETIME" and c.type_name() != "TIMESTAMP"
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.isCurrency(I)Z
+pub fn is_money(vm: mut Vm, this: Ref, at: i32) -> bool ! Thrown {
+    _ = try column_at(mut vm, this, at)
+    return false
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.isSearchable(I)Z
+pub fn can_be_sought(vm: mut Vm, this: Ref, at: i32) -> bool ! Thrown {
+    _ = try column_at(mut vm, this, at)
+    return true
+}
+
+/// A column that's worked out has no table.
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.isReadOnly(I)Z
+pub fn only_reads(vm: mut Vm, this: Ref, at: i32) -> bool ! Thrown {
+    let c = try column_at(mut vm, this, at)
+    return c.real_name.is_empty() and c.real_table.is_empty()
+}
+
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.isWritable(I)Z
+//@ com/mysql/cj/jdbc/result/ResultSetMetaData.isDefinitelyWritable(I)Z
+pub fn can_be_written(vm: mut Vm, this: Ref, at: i32) -> bool ! Thrown {
+    return not try only_reads(mut vm, this, at)
+}

@@ -1,0 +1,173 @@
+// What a client is told for its server list, as Minecraft's classes have it: taken out of the packet and put there again, by reflection as ProtocolLib
+// does it and by the codec. Mojang's serialization library comes from its own jar, so what makes its results is this file's own here.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CLIENTBOUND_STATUS_RESPONSE_PACKET, ERROR_WORDS, SERVER_STATUS, STATUS_VERSION}
+import jrt.lists
+import jrt.members.{field_info, own_fields, read_field, write_field}
+import jrt.minecraft_codecs as codecs
+import jrt.minecraft_nbt_ops as ops
+import jrt.minecraft_packets.{Body, bytes_at, packet_from}
+import jrt.minecraft_status as status
+import jrt.object.{text_of}
+import jrt.optionals
+import jrt.packet_types as types
+import jrt.vm.{Vm}
+
+const STATUS_STATE: i32 = 1
+
+// As the server writes it, with all there can be.
+const FULL: str = "\{\"description\":\"A server\",\"players\":\{\"max\":20,\"online\":1,\"sample\":[\{\"id\":\"01234567-89ab-4def-8123-456789abcdef\",\"name\":\"Ann\"\}]\},\"version\":\{\"name\":\"26.4.1\",\"protocol\":778\},\"favicon\":\"data:image/png;base64,AQID\",\"enforcesSecureChat\":true,\"contact\":\"ann@example.com\"\}"
+const PLAIN: str = "\{\"description\":\"A server\",\"players\":\{\"max\":20,\"online\":0\},\"version\":\{\"name\":\"26.4.1\",\"protocol\":778\}\}"
+
+fn main() {
+    var failed: usize = 0
+    let parts: List<(str, fn(mut List<String>))> = [("in_a_packet", in_a_packet), ("made_by_its_fields", made_by_its_fields), ("what_cannot_be_read", what_cannot_be_read), ("as_records", as_records), ("by_the_codec", by_the_codec)]
+    for (name, part) in parts {
+        var faults: List<String> = []
+        part(mut faults)
+        for f in faults {
+            failed += 1
+            println("{name}: {f}")
+        }
+    }
+    assert(failed == 0, "{failed} things are wrong")
+    println("minecraft_status: all passed")
+}
+
+fn want(faults: mut List<String>, is: bool, what: String) {
+    if not is { faults.push(what.copy()) }
+}
+
+fn as_bytes(json: str) -> List<u8> {
+    var body = Body {}
+    body.text(json)
+    return body.whole().map(|b| u8.wrap(b))
+}
+
+fn read(vm: mut Vm, json: str) -> Ref {
+    return status.status_from(mut vm, json)!!
+}
+
+fn in_a_packet(faults: mut List<String>) {
+    var vm = start()
+    _ = types.unbound(mut vm, "0")
+    for json in [FULL, PLAIN, "\{\}"] {
+        let packet = packet_from(mut vm, false, STATUS_STATE, 0, as_bytes(json))
+        want(mut faults, vm.class_at(packet) == CLIENTBOUND_STATUS_RESPONSE_PACKET, "the packet has another class")
+        let its = own_fields(mut vm, CLIENTBOUND_STATUS_RESPONSE_PACKET)!
+        want(mut faults, its.len() == 1, "the packet has {its.len()} fields")
+        let field = field_info(mut vm, its[0])!
+        let held = read_field(mut vm, field, packet)!
+        want(mut faults, field.name == "status" and vm.class_at(held) == SERVER_STATUS, "its field is {field.name}")
+        want(mut faults, bytes_at(mut vm, packet, STATUS_STATE)! == (0, as_bytes(json)), "one that was only read is sent as another")
+        // Set again without a change, it's written from its parts.
+        want(mut faults, write_field(mut vm, field, packet, held)!, "it isn't taken back")
+        let sent = bytes_at(mut vm, packet, STATUS_STATE)!
+        want(mut faults, sent == (0, as_bytes(json)), "{json}\nis sent as\n{sent}")
+    }
+}
+
+// One made empty, whose fields are set after that. Which fields the classes have is asked of a converted plugin, by
+// `src/test/plugin_java_status_fields.calx`.
+fn made_by_its_fields(faults: mut List<String>) {
+    var vm = start()
+    let version = vm.create(STATUS_VERSION)!
+    let name = vm.new_text("Mine")
+    status.set_version_name(mut vm, version, name)!
+    status.set_version_protocol(mut vm, version, 1)!
+    let whole = read(mut vm, PLAIN)
+    let wrapped = optionals.of(mut vm, version)!
+    status.set_part_of_status(mut vm, "2", whole, wrapped)!
+    // What a plugin leaves as null is as if it weren't there.
+    status.set_part_of_status(mut vm, "1", whole, NULL)!
+    let json = status.status_json(mut vm, whole)!
+    want(mut faults, json == "\{\"description\":\"A server\",\"version\":\{\"name\":\"Mine\",\"protocol\":1\}\}", "with another version it's {json}")
+}
+
+// What can't be read is left out, and the rest stays. Those from the second line on are as recorded on Paper 26.4.1 in round 181.
+fn what_cannot_be_read(faults: mut List<String>) {
+    var vm = start()
+    let icon = "\{\"favicon\":\"data:image/png;base64,AAAA\"\}"
+    for (given, wanted) in [
+        ("\{\"favicon\":\"data:image/png;base64,\"\}", "\{\"favicon\":\"data:image/png;base64,\"\}"),
+        ("\{\"description\":\"a\"\}", "\{\"description\":\"a\"\}"),
+        ("\{\"players\":\{\"max\":1\}\}", "\{\}"),
+        ("\{\"players\":\{\"max\":1,\"online\":0\}\}", "\{\"players\":\{\"max\":1,\"online\":0\}\}"),
+        ("\{\"version\":\{\"name\":\"a\"\}\}", "\{\}"),
+        ("\{\"favicon\":\"nope\"\}", "\{\}"),
+        ("\{\"favicon\":\"data:image/png;base64,###\"\}", "\{\}"),
+        (icon, icon),
+        ("\{\"favicon\":5\}", "\{\}"),
+        ("\{\"enforcesSecureChat\":\"yes\"\}", "\{\}"),
+        ("\{\"players\":\{\"max\":1\},\"version\":\{\"name\":\"a\",\"protocol\":2\}\}", "\{\"version\":\{\"name\":\"a\",\"protocol\":2\}\}"),
+        ("\{\"version\":\{\"name\":3,\"protocol\":2\},\"favicon\":\"AQID\"\}", "\{\}"),
+        ("\{\"players\":\{\"max\":2,\"online\":1,\"sample\":[\{\"id\":\"no\",\"name\":\"a\"\}]\}\}", "\{\"players\":\{\"max\":2,\"online\":1\}\}"),
+        ("\{\"description\":7,\"enforcesSecureChat\":false\}", "\{\}"),
+    ] {
+        let whole = read(mut vm, given)
+        let json = status.status_json(mut vm, whole)!
+        want(mut faults, json == wanted, "{given} is {json}")
+    }
+    for none_such in ["[]", "7", "no JSON"] {
+        want(mut faults, status.status_from(mut vm, none_such)! == none, "{none_such} is one")
+    }
+}
+
+fn as_records(faults: mut List<String>) {
+    var vm = start()
+    let (one, same_one, other) = (read(mut vm, PLAIN), read(mut vm, PLAIN), read(mut vm, "\{\"description\":\"A server\"\}"))
+    want(mut faults, status.is_equal(mut vm, one, same_one)! and status.hash(mut vm, one)! == status.hash(mut vm, same_one)!, "two alike aren't the same")
+    want(mut faults, not status.is_equal(mut vm, one, other)! and not status.is_equal(mut vm, one, NULL)!, "another is the same")
+    let version = status.part_of_status(vm, "2", one)!
+    let players = status.part_of_status(vm, "1", one)!
+    let shown = "{text_of(mut vm, version)!} {text_of(mut vm, players)!}"
+    want(mut faults, shown == "Optional[Version[name=26.4.1, protocol=778]] Optional[Players[max=20, online=0, sample=[]]]", "as text {shown}")
+    // Players are the same by what they say, and an icon only if it's the same array.
+    let (full, copy) = (read(mut vm, FULL), read(mut vm, FULL))
+    let (there, there_too) = (status.part_of_status(vm, "1", full)!, status.part_of_status(vm, "1", copy)!)
+    want(mut faults, optionals.equals(mut vm, there, there_too)!, "the same players aren't")
+    let named = text_of(mut vm, there)!
+    want(mut faults, named == "Optional[Players[max=20, online=1, sample=[NameAndId[id=01234567-89ab-4def-8123-456789abcdef, name=Ann]]]]", "as text {named}")
+    want(mut faults, not status.is_equal(mut vm, full, copy)!, "two with an icon each are the same")
+    let its_icon = status.part_of_status(vm, "3", full)!
+    status.set_part_of_status(mut vm, "3", copy, its_icon)!
+    want(mut faults, status.is_equal(mut vm, full, copy)!, "two with one icon aren't")
+    let text = text_of(mut vm, one)!
+    want(mut faults, text.starts_with("ServerStatus[description=") and text.ends_with(", favicon=Optional.empty, enforcesSecureChat=false, contact=Optional.empty]"), "as text {text}")
+}
+
+fn as_it_is(vm: mut Vm, value: Ref) -> Ref ! Thrown {
+    let held = vm.new_list([value])
+    return try lists.get(mut vm, held, 0)
+}
+
+fn pair_of(vm: mut Vm, first: Ref, second: Ref) -> Ref ! Thrown {
+    return vm.new_list([first, second])
+}
+
+// By NBT's ops, whose trees are the library's own.
+fn by_the_codec(faults: mut List<String>) {
+    var vm = start()
+    vm.hooks.data_success = as_it_is
+    vm.hooks.data_error = as_it_is
+    vm.hooks.new_pair = pair_of
+    let nbt = ops.instance(mut vm)
+    let whole = read(mut vm, PLAIN)
+    let codec = status.status_codec(mut vm)
+    let tree = status.encode_status(mut vm, codec, whole, nbt, NULL)!
+    let pair = status.decode_status(mut vm, codec, nbt, tree)!
+    let again = lists.get(mut vm, pair, 0)!
+    let json = status.status_json(mut vm, again)!
+    want(mut faults, json == PLAIN, "written and read it's {json}")
+    // A version isn't one of players.
+    let held = status.part_of_status(vm, "2", whole)!
+    let version = optionals.get(mut vm, held)!
+    let of_version = status.version_codec(mut vm)
+    let named = status.encode_status(mut vm, of_version, version, nbt, NULL)!
+    let of_players = status.players_codec(mut vm)
+    let wrong = status.decode_status(mut vm, of_players, nbt, named)!
+    want(mut faults, vm.class_at(wrong) == ERROR_WORDS, "a version is read as players")
+    let why = vm.text(codecs.error_words(vm, wrong)!)!
+    want(mut faults, why.starts_with("No key max in MapLike["), "and it says {why}")
+}

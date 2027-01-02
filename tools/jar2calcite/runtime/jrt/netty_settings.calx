@@ -1,0 +1,331 @@
+module jrt.netty_settings
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{BOOLEAN, IDENTITY_HASH_MAP, ILLEGAL_ARGUMENT_EXCEPTION, INTEGER, LONG, NULL_POINTER_EXCEPTION, PLAYER_CHANNEL_CONFIG, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.maps.{pairs_of}
+import jrt.netty.{allocator}
+import jrt.object.{box_bool, box_int, box_long, new_table, table_put}
+import jrt.vm.{Vm}
+
+// What a player's channel is set to, as Netty's `ChannelConfig` says it. Calcite's network isn't Netty's and goes by
+// none of it: what a plugin sets is kept and given back, and changes nothing. Only that the server stops reading what a
+// player sends can't be had, and says so. What it's set to at first is as a running Paper 26.4.1 on Linux had it.
+
+// Its places. The numbers' are in `NUMBERS`, and those of what's on or off in `SWITCHES`.
+const ALLOCATOR: usize = 0
+const RECEIVES: usize = 1
+const ESTIMATOR: usize = 2
+const MARKS: usize = 3
+const LOW: usize = 3
+const HIGH: usize = 4
+const CLOSES: usize = 14
+const NOT_SENT: usize = 25
+
+/// The settings that are numbers, by their options' names: each one's place, and what it is as a channel opens. The sizes of the
+/// socket's two buffers are the system's own on Paper, and the same on every machine here.
+const NUMBERS: [(str, usize, i32); 14] = [
+    ("CONNECT_TIMEOUT_MILLIS", 0, 30000),
+    ("MAX_MESSAGES_PER_READ", 1, 16),
+    ("WRITE_SPIN_COUNT", 2, 16),
+    ("WRITE_BUFFER_LOW_WATER_MARK", LOW, 32768),
+    ("WRITE_BUFFER_HIGH_WATER_MARK", HIGH, 65536),
+    ("MAX_MESSAGES_PER_WRITE", 5, 2147483647),
+    ("SO_LINGER", 6, -1),
+    ("IP_TOS", 7, 0),
+    ("SO_SNDBUF", 8, 3939840),
+    ("SO_RCVBUF", 9, 131072),
+    ("io.netty.channel.epoll.EpollChannelOption#TCP_KEEPCNT", 10, 9),
+    ("io.netty.channel.epoll.EpollChannelOption#TCP_KEEPINTVL", 11, 75),
+    ("io.netty.channel.epoll.EpollChannelOption#TCP_KEEPIDLE", 12, 7200),
+    ("io.netty.channel.epoll.EpollChannelOption#SO_BUSY_POLL", 13, 0),
+]
+
+/// Those that are on or off.
+const SWITCHES: [(str, usize, bool); 11] = [
+    ("AUTO_CLOSE", CLOSES, true),
+    ("SO_REUSEADDR", 15, true),
+    ("TCP_NODELAY", 16, true),
+    ("SINGLE_EVENTEXECUTOR_PER_GROUP", 17, true),
+    ("SO_KEEPALIVE", 18, false),
+    ("ALLOW_HALF_CLOSURE", 19, false),
+    ("TCP_FASTOPEN_CONNECT", 20, false),
+    ("IP_BIND_ADDRESS_NO_PORT", 21, false),
+    ("IP_TRANSPARENT", 22, false),
+    ("io.netty.channel.epoll.EpollChannelOption#TCP_QUICKACK", 23, false),
+    ("io.netty.channel.epoll.EpollChannelOption#TCP_CORK", 24, false),
+]
+
+/// The others. The last two are null: the first is on Paper too, and the second is of a class of Netty's that only its
+/// network on Linux has.
+const OTHERS: [str; 8] = [
+    "AUTO_READ", "ALLOCATOR", "RECVBUF_ALLOCATOR", "MESSAGE_SIZE_ESTIMATOR", "WRITE_BUFFER_WATER_MARK", UNSENT, "TCP_MD5SIG",
+    "io.netty.channel.epoll.EpollChannelOption#EPOLL_MODE",
+]
+
+const UNSENT: str = "io.netty.channel.epoll.EpollChannelOption#TCP_NOTSENT_LOWAT"
+
+/// How large something of a size nobody knows counts as, for an estimator that a plugin asks for.
+const UNKNOWN_SIZE: i32 = 8
+
+/// A channel's settings as it opens.
+pub fn new_settings(vm: mut Vm) -> Ref {
+    let made = vm.new_object(PLAYER_CHANNEL_CONFIG)
+    for (_, at, start) in NUMBERS { vm.put_i(made, at, start) }
+    for (_, at, is_on) in SWITCHES { vm.put_i(made, at, if is_on { 1 } else { 0 }) }
+    return made
+}
+
+fn place_of(name: String) -> usize? {
+    for (one, at, _) in NUMBERS {
+        if one == name { return some(at) }
+    }
+    return none
+}
+
+fn switch_of(name: String) -> usize? {
+    for (one, at, _) in SWITCHES {
+        if one == name { return some(at) }
+    }
+    return none
+}
+
+// Netty's decoders ask this each time they made nothing of what came.
+//@ calcite/PlayerChannelConfig.isAutoRead()Z
+pub fn reads_by_itself(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ calcite/PlayerChannelConfig.setAutoRead(Z)Lio/netty/channel/ChannelConfig;
+pub fn set_reading(vm: mut Vm, this: Ref, on: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if not on {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "ChannelConfig.setAutoRead(false): the server reads what a player sends whatever a plugin says")
+    }
+    return this
+}
+
+//@ calcite/PlayerChannelConfig.isAutoClose()Z
+pub fn closes_by_itself(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, CLOSES)) != 0
+}
+
+//@ calcite/PlayerChannelConfig.setAutoClose(Z)Lio/netty/channel/ChannelConfig;
+pub fn set_closing(vm: mut Vm, this: Ref, on: bool) -> Ref ! Thrown {
+    try vm.not_null(this)
+    vm.put_i(this, CLOSES, if on { 1 } else { 0 })
+    return this
+}
+
+//@ calcite/PlayerChannelConfig.getConnectTimeoutMillis()I = CONNECT_TIMEOUT_MILLIS
+//@ calcite/PlayerChannelConfig.getMaxMessagesPerRead()I = MAX_MESSAGES_PER_READ
+//@ calcite/PlayerChannelConfig.getWriteSpinCount()I = WRITE_SPIN_COUNT
+//@ calcite/PlayerChannelConfig.getWriteBufferLowWaterMark()I = WRITE_BUFFER_LOW_WATER_MARK
+//@ calcite/PlayerChannelConfig.getWriteBufferHighWaterMark()I = WRITE_BUFFER_HIGH_WATER_MARK
+pub fn number(vm: Vm, which: str, this: Ref) -> i32 ! Thrown {
+    return try vm.get_i(this, place_of(String(which)) ?? 0)
+}
+
+//@ calcite/PlayerChannelConfig.setConnectTimeoutMillis(I)Lio/netty/channel/ChannelConfig; = CONNECT_TIMEOUT_MILLIS
+//@ calcite/PlayerChannelConfig.setMaxMessagesPerRead(I)Lio/netty/channel/ChannelConfig; = MAX_MESSAGES_PER_READ
+//@ calcite/PlayerChannelConfig.setWriteSpinCount(I)Lio/netty/channel/ChannelConfig; = WRITE_SPIN_COUNT
+//@ calcite/PlayerChannelConfig.setWriteBufferLowWaterMark(I)Lio/netty/channel/ChannelConfig; = WRITE_BUFFER_LOW_WATER_MARK
+//@ calcite/PlayerChannelConfig.setWriteBufferHighWaterMark(I)Lio/netty/channel/ChannelConfig; = WRITE_BUFFER_HIGH_WATER_MARK
+pub fn set_number(vm: mut Vm, which: str, this: Ref, to: i32) -> Ref ! Thrown {
+    return try keep_number(mut vm, String(which), this, to)
+}
+
+fn keep_number(vm: mut Vm, which: String, this: Ref, to: i32) -> Ref ! Thrown {
+    try vm.not_null(this)
+    // How little it can be, for those that can't be any number.
+    let least = match which {
+        "WRITE_SPIN_COUNT" | "MAX_MESSAGES_PER_READ" => 1,
+        "CONNECT_TIMEOUT_MILLIS" | "WRITE_BUFFER_LOW_WATER_MARK" | "WRITE_BUFFER_HIGH_WATER_MARK" => 0,
+        _ => i32.MIN,
+    }
+    if to < least {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "{which} can't be {to}, only {least} or more")
+    }
+    let at = place_of(which) ?? 0
+    let low = if at == LOW { to } else { vm.peek_i(this, LOW) }
+    let high = if at == HIGH { to } else { vm.peek_i(this, HIGH) }
+    if low > high and at == HIGH {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "writeBufferHighWaterMark cannot be less than writeBufferLowWaterMark ({low}): {high}")
+    }
+    if low > high {
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "the low water mark {low} is above the high one {high}")
+    }
+    vm.put_i(this, at, to)
+    // The two marks as one object are others from now on.
+    if at == LOW or at == HIGH { vm.put_r(this, MARKS, NULL) }
+    return this
+}
+
+//@ calcite/PlayerChannelConfig.getAllocator()Lio/netty/buffer/ByteBufAllocator;
+pub fn buffers(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, ALLOCATOR)
+    return if had != NULL { had } else { allocator(mut vm) }
+}
+
+//@ calcite/PlayerChannelConfig.getRecvByteBufAllocator()Lio/netty/channel/RecvByteBufAllocator;
+pub fn receives_with(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, RECEIVES)
+    if had != NULL { return had }
+    let made = try (vm.hooks.new_receive_allocator)(mut vm)
+    vm.put_r(this, RECEIVES, made)
+    return made
+}
+
+//@ calcite/PlayerChannelConfig.getMessageSizeEstimator()Lio/netty/channel/MessageSizeEstimator;
+pub fn estimates_with(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, ESTIMATOR)
+    if had != NULL { return had }
+    let made = try (vm.hooks.new_size_estimator)(mut vm, UNKNOWN_SIZE)
+    vm.put_r(this, ESTIMATOR, made)
+    return made
+}
+
+//@ calcite/PlayerChannelConfig.getWriteBufferWaterMark()Lio/netty/channel/WriteBufferWaterMark;
+pub fn water_marks(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let had = try vm.get_r(this, MARKS)
+    if had != NULL { return had }
+    let (low, high) = (vm.peek_i(this, LOW), vm.peek_i(this, HIGH))
+    let made = try (vm.hooks.new_water_mark)(mut vm, low, high)
+    vm.put_r(this, MARKS, made)
+    return made
+}
+
+//@ calcite/PlayerChannelConfig.setAllocator(Lio/netty/buffer/ByteBufAllocator;)Lio/netty/channel/ChannelConfig; = ALLOCATOR
+//@ calcite/PlayerChannelConfig.setRecvByteBufAllocator(Lio/netty/channel/RecvByteBufAllocator;)Lio/netty/channel/ChannelConfig; = RECVBUF_ALLOCATOR
+//@ calcite/PlayerChannelConfig.setMessageSizeEstimator(Lio/netty/channel/MessageSizeEstimator;)Lio/netty/channel/ChannelConfig; = MESSAGE_SIZE_ESTIMATOR
+pub fn set_helper(vm: mut Vm, which: str, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try keep_helper(mut vm, String(which), this, to)
+}
+
+fn keep_helper(vm: mut Vm, which: String, this: Ref, to: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(to)
+    vm.put_r(this, if which == "ALLOCATOR" { ALLOCATOR } else if which == "RECVBUF_ALLOCATOR" { RECEIVES } else { ESTIMATOR }, to)
+    return this
+}
+
+//@ calcite/PlayerChannelConfig.setWriteBufferWaterMark(Lio/netty/channel/WriteBufferWaterMark;)Lio/netty/channel/ChannelConfig;
+pub fn set_water_marks(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    try vm.not_null(to)
+    let low = try (vm.hooks.low_water_mark)(mut vm, to)
+    let high = try (vm.hooks.high_water_mark)(mut vm, to)
+    vm.put_i(this, LOW, low)
+    vm.put_i(this, HIGH, high)
+    vm.put_r(this, MARKS, to)
+    return this
+}
+
+// By an option, which has a name.
+
+fn name_of(vm: mut Vm, option: Ref) -> String ! Thrown {
+    try vm.not_null(option)
+    let name = try (vm.hooks.constant_name)(mut vm, option)
+    // The older name of the same.
+    let text = try vm.text(name)
+    return if text == "RCVBUF_ALLOCATOR" { String("RECVBUF_ALLOCATOR") } else { text }
+}
+
+// What the option called `name` is set to, or null for one that a player's channel hasn't got.
+fn value_of(vm: mut Vm, this: Ref, name: String) -> Ref ! Thrown {
+    if let at = place_of(name) {
+        let n = try vm.get_i(this, at)
+        return box_int(mut vm, n)
+    }
+    if let at = switch_of(name) {
+        let is_on = (try vm.get_i(this, at)) != 0
+        return box_bool(mut vm, is_on)
+    }
+    return match name {
+        "AUTO_READ" => box_bool(mut vm, true),
+        "ALLOCATOR" => try buffers(mut vm, this),
+        "RECVBUF_ALLOCATOR" => try receives_with(mut vm, this),
+        "MESSAGE_SIZE_ESTIMATOR" => try estimates_with(mut vm, this),
+        "WRITE_BUFFER_WATER_MARK" => try water_marks(mut vm, this),
+        UNSENT => {
+            let n = try vm.get_l(this, NOT_SENT)
+            box_long(mut vm, n)
+        },
+        _ => NULL,
+    }
+}
+
+//@ calcite/PlayerChannelConfig.getOption(Lio/netty/channel/ChannelOption;)Ljava/lang/Object;
+pub fn option_value(vm: mut Vm, this: Ref, option: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let name = try name_of(mut vm, option)
+    return try value_of(mut vm, this, name)
+}
+
+//@ calcite/PlayerChannelConfig.setOption(Lio/netty/channel/ChannelOption;Ljava/lang/Object;)Z
+pub fn set_option(vm: mut Vm, this: Ref, option: Ref, to: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    let name = try name_of(mut vm, option)
+    if to == NULL {
+        fail vm.raise(NULL_POINTER_EXCEPTION, "value")
+    }
+    if place_of(name) != none {
+        let box = try vm.cast(to, INTEGER)
+        let n = i32.wrap(vm.peek_l(box, 0))
+        _ = try keep_number(mut vm, name, this, n)
+        return true
+    }
+    if let at = switch_of(name) {
+        let box = try vm.cast(to, BOOLEAN)
+        let is_on = vm.peek_l(box, 0)
+        vm.put_i(this, at, i32.wrap(is_on))
+        return true
+    }
+    match name {
+        "AUTO_READ" => {
+            let box = try vm.cast(to, BOOLEAN)
+            let on = vm.peek_l(box, 0) != 0
+            _ = try set_reading(mut vm, this, on)
+        },
+        "ALLOCATOR" | "RECVBUF_ALLOCATOR" | "MESSAGE_SIZE_ESTIMATOR" => { _ = try keep_helper(mut vm, name, this, to) },
+        "WRITE_BUFFER_WATER_MARK" => { _ = try set_water_marks(mut vm, this, to) },
+        UNSENT => {
+            let box = try vm.cast(to, LONG)
+            let n = vm.peek_l(box, 0)
+            vm.put_l(this, NOT_SENT, n)
+        },
+        // The two that are null whatever is set.
+        _ => return OTHERS.any(|one| name == one),
+    }
+    return true
+}
+
+/// Every option there's a setting for, each with what `getOption` says of it. The map is made for whoever asks, so what's
+/// done to it changes nothing here. There's one object for each option, which is how the map tells them apart.
+//@ calcite/PlayerChannelConfig.getOptions()Ljava/util/Map;
+pub fn options(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    var names: List<str> = []
+    for (name, _, _) in NUMBERS { names.push(name) }
+    for (name, _, _) in SWITCHES { names.push(name) }
+    for name in OTHERS { names.push(name) }
+    let told = new_table(mut vm, IDENTITY_HASH_MAP, true)
+    for name in names {
+        let word = vm.new_text(String(name))
+        let option = try (vm.hooks.channel_option)(mut vm, word)
+        let value = try option_value(mut vm, this, option)
+        _ = try table_put(mut vm, told, option, value)
+    }
+    return told
+}
+
+//@ calcite/PlayerChannelConfig.setOptions(Ljava/util/Map;)Z
+pub fn set_options(vm: mut Vm, this: Ref, to: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    var are_all = true
+    for (option, value) in try pairs_of(mut vm, to) {
+        let is_set = try set_option(mut vm, this, option, value)
+        are_all = are_all and is_set
+    }
+    return are_all
+}

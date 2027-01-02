@@ -7,10 +7,12 @@ description: Poner la nueva versión de un plugin en un servidor en marcha con /
 
 `/plugin reload <id>` pone la nueva versión de un plugin en marcha, tal como está ahora su archivo en `plugins/`, en lugar de la versión que se ejecuta, con los jugadores conectados. `/plugin reload <id> --cascade` recarga después de él los plugins que dependen de él, como explica [servicios](#services). `/plugin reload all` lo hace con cada plugin en marcha, en orden de carga. Pueden ejecutarlo los dueños del servidor (nivel de permiso 4) y la consola.
 
+También inicia de nuevo un plugin que se [desactivó por sus fallos](capabilities-and-budgets.md#faults), con su archivo tal como está ahora. Queda como tras un reinicio: sus fallos se cuentan desde cero, y ya no están sus comandos, nodos de permisos, tareas, barras de jefe ni menús abiertos de antes. Sus registros guardados se conservan. Los handles que otros tenían de sus servicios dan `stale_handle`, así que un plugin que los llama tiene que buscarlos otra vez. El `/plugin reload` de la consola no dispara `command_preprocess` para el plugin que nombra, para que uno averiado no lo cuente como otro fallo.
+
 ## Qué pasa {#what-happens}
 
 1. El comando responde al momento. La nueva versión se prepara fuera del tick: el host encuentra el archivo del plugin por su ID, lo comprueba y decide sus capacidades como hace un arranque, y extrae, compila o copia su biblioteca nativa, o compila su módulo WASM.
-2. Al final de un tick, la [instancia live](live-instance.md#the-life-of-an-instance) de la versión antigua, si tiene una, recibe `save` y `stop`. Después se ejecuta su `on_unload`, y luego el `on_load` de la nueva.
+2. Al final de un tick, la [instancia live](live-instance.md#the-life-of-an-instance) de la versión antigua, si tiene una, recibe `save` y `stop`. Después se ejecuta su `on_unload`, y luego el `on_load` de la nueva. En un plugin con `follows = "paper"` y `whole_world`, `on_unload` va antes que todo eso, con los mundos y jugadores del servidor prestados. Lo que hace ahí queda hecho antes de que cargue la versión nueva.
 3. Si sale bien, la nueva versión ocupa el lugar de la antigua en el orden de carga. Su función `@on_reload` se ejecuta con la versión a la que sustituyó, y los jugadores reciben el nuevo árbol de comandos.
 4. Se avisa a los operadores de que se recargó, de qué versión a cuál y cuánto tardó el cambio, o de por qué no se recargó.
 
@@ -61,7 +63,7 @@ El servidor se niega a recargar, y la versión antigua sigue funcionando, cuando
 - se están grabando o reproduciendo las entradas, porque una grabación no puede guardar el código nuevo de un plugin;
 - el servidor se está deteniendo o reiniciando;
 - ya se está preparando otra recarga;
-- el plugin no está en marcha, su archivo ya no está, o dos archivos tienen su ID;
+- el plugin ni está en marcha ni se desactivó por sus fallos, su archivo ya no está, o dos archivos tienen su ID;
 - la versión en marcha o la nueva pone `reloadable = false` en `plugin.toml`;
 - el plugin es el proveedor de identidad local en uso, o está traduciendo una conexión activa;
 - los fallos del servidor han puesto el plugin en cuarentena, o un plugin nativo ya se ha recargado 32 veces en esta ejecución;

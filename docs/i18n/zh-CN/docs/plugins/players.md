@@ -124,6 +124,9 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_enchantment_seed(player)` | 返回附魔台为该玩家生成选项时使用的种子，为回调开始时的值。 | 无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement_done(player, id)` | 玩家是否已完成 `minecraft:story/root` 等进度。仅当进度存在但尚未完成时返回 `false`。 | ID 格式无效时返回 `bad_argument`，进度不存在时返回 `not_found`。无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement(player, id)` | 玩家在一项进度上的完成情况，以及满足每项条件的时间。由 `AdvancementProgress.read` 解析，参见[进度](#advancements)。 | `bad_argument`、`not_found`、`budget_exceeded`、`unsupported`、`out_of_region`、`stale_handle`。 |
+| `advancement_ids()`、`advancement_read(id)` | 所有进度的 ID，以及其中一项的内容：名称、条件和达成要求、在进度树中的位置以及显示方式。需在服务器作用域中使用，并拥有 `whole_world`。在区域中，`advancement_list` 和 `advancement_info` 提供相同内容，参见[进度](#advancements)。 | 进度不存在时返回 `not_found`，在其他作用域中返回 `wrong_phase`。 |
+| `advancement_load(id, json, keep)`、`advancement_remove(id)` | 在服务器运行时添加一项进度，以及把它从世界保留的内容中移除。添加后立即可用，因此一次调用就能添加、授予并移除它，玩家会看到提示。除非用 `keep` 让世界保留，否则它会在 `/reload` 或重启后消失。需在服务器作用域中使用，并拥有 `whole_world` 和 `world_write`。 | ID 已被使用时返回 `conflict`，不是进度时返回 `bad_argument`，在其他作用域中返回 `wrong_phase`。 |
+| `player_advancement_read(player, id)`、`player_advancement_change(player, id, criterion, grant)` | 玩家在某项进度上的完成情况及达成每个条件的时间，以及给予或撤销一个条件。需在服务器作用域中使用，并拥有 `whole_world`。 | 进度不存在时返回 `not_found`。`stale_handle`。在其他作用域中返回 `wrong_phase`。 |
 | `player_entity(player)` | 玩家的 `Entity`，用于 `entity_snapshot`。重生、切换世界或离开会使其失效。 | 玩家的实体存在之前返回 `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | 玩家的物品栏，在本次调用内有效。见[物品栏](inventories.md)。 | `out_of_region`、`stale_handle`。 |
 | `player_selected_slot(player)` | 玩家当前选中的快捷栏槽位索引，范围为 `0` 到 `8`（与 `player_inventory` 的快捷栏槽位一致）。 | `out_of_region`、`stale_handle`。 |
@@ -220,6 +223,31 @@ pub fn to_go(ctx: RegionCtx, player: Player) -> String ! AbiError {
 `calcite.experience` 负责换算。`spendable(xp)` 返回玩家可花费的点数，`to_reach(level)` 返回达到某等级所需的点数，`needed(level)` 返回从某等级到下一级所需的点数，`from_points(points)` 返回这些点数对应的 `ExperienceStatus`。`spend(ctx, player, points)` 仅在玩家付得起时扣除点数，并返回是否已扣除。它看不到尚未提交的更改，因此每次调用中对每位玩家只使用一次。`drop_points(ctx, world, at, points)` 会掉落等值的经验球。
 
 传送会触发 `"player_teleport"`，并带有其 `cause`：命令、末影珍珠、紫颂果、传送门或插件。
+
+## 没有客户端的玩家 {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` 创建一个无人操作的玩家，插件需要 `whole_world` 和 `world_write`。`with` 是一个 NBT compound：`at` 是以三个 double 表示的位置，还可以有 `yaw`、`pitch`、皮肤的 `textures` 和 `signature`、`options`（一个 compound，内容与同名操作所接受的相同），以及 `address` 和 `port`，之后 `get_client` 会说玩家来自那里。
+
+这样的玩家与其他玩家一样：在列表和世界中，会成为生物的目标，计入睡眠人数和 `max-players`，但服务器满员时仍能加入。其周围的区块保持加载。由于没有登录，不会检查封禁或白名单。玩家每次都从头开始，除统计信息和进度外，不读取任何已保存的内容。真实玩家可以使用相同的名字，此时 `player_by_name` 和命令会找到先来的那一位。
+
+所有人都会看到玩家加入。`"player_join"` 在调用结束后到来。要将其与其他玩家区分开，请查看[查询](entities.md#looks) `get_client` 的结果中是否有 `made`。
+
+由你的插件给出其 tick，每个 tick 至多一次，否则玩家会静止不动，在空中也是如此：
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+玩家在该 tick 中下落、游泳和被推动。带有 `forward` 时会行走。`click` 让玩家使用、攻击和挖掘，`options` 设置客户端会自行说明的内容，例如视距，`leave` 让玩家离开。[实体指南](entities.md#acts)列出了每个操作接受的内容。除非你的插件造成摔落伤害，否则玩家不会受到这种伤害，也从不触发 `"player_move"` 或 `"player_slot_change"`，因为它们来自客户端。
+
+当你的插件被关闭或重新加载时，以及热重启之前，这些玩家会离开。同时最多可以有 1,000 个。
 
 ## 玩家封禁 {#player-bans}
 
@@ -329,6 +357,33 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 从 API 1.112 起，拥有 `world_write` 的插件可让所在区域的玩家与记分板上的队伍暂时结盟。例如，`ctx.player_set_ally_rule(player, "camp:visit", "keepers")` 可以让守卫放行访客。游戏在选择目标、横扫攻击等需要判断盟友的场合，会把该队伍的生物和盔甲架视为盟友。大多数正在追击该玩家的生物会放弃追击。玩家攻击它们时，它们不会还手。玩家的宠物不享有停战。玩家的队伍、PvP 和直接伤害规则不变。若队伍不存在，规则要等到出现同名队伍后才生效。
 
 键必须位于插件的命名空间内，最长 128 字节。复用键会替换规则。每名玩家同时最多有四条规则，由所有插件共享，添加第五条会返回 `budget_exceeded`。以后的版本可能会放宽。`player_ally_rules(player)` 以网络格式的 NBT 复合标签返回本插件的规则，例如 `{"camp:visit": {team: "keepers"}}`，也包括本次调用中待提交的更改。以后的版本可能会增加字段。`player_remove_ally_rule(player, key)` 移除一条规则。调用失败时会丢弃本次更改。玩家断开连接、插件停止或重载、服务器重启时规则失效。
+
+## 记分板、名单与设置 {#the-scoreboard-the-lists-and-the-settings}
+
+这些调用需要 API 1.193 的清单。更改在调用结束后生效，在此之前读取不到。更改只能在全局实例中进行，`access_read` 和 `server_settings` 也可以在区域中使用。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `scoreboard_read()` | 以游戏保存的 NBT 返回世界的记分板：`Objectives`、`PlayerScores`、`DisplaySlots` 和 `Teams`。仅限拥有 `whole_world` 的插件。 | 其他插件返回 `wrong_phase`。 |
+| `scoreboard_change(changes)` | 按顺序执行一组更改，不在聊天中提示。每一项是带有下表中某个 `op` 的 compound。需要 `world_write`。 | 不是 compound 列表时返回 `bad_layout`。 |
+| `access_read(list)` | 按 `AccessList` 返回管理员、白名单、玩家封禁或 IP 封禁。需要 `moderation`。 | 其他名单返回 `bad_argument`。 |
+| `access_change(list, entry, add)` | 添加一项（已有则替换）或将其移除，并保存名单。`uuid` 或 `ip` 说明是谁的。不会通知或断开任何人。需要 `moderation`。 | 没有有效的 `uuid` 或 `ip` 时返回 `bad_argument`。 |
+| `server_settings()` | 服务器当前使用的设置，按 `server.properties` 中的名称。 | |
+| `server_set_setting(name, value)` | 更改一项设置并写入 `server.properties`。需要 `console`。 | 需要重启才能更改时返回 `not_found`。值不允许时返回 `bad_argument`。 |
+
+更改中没有写的内容保持不变，不存在的记分项或队伍会被创建。空 compound 会去掉 `format` 或分数的 `display_name`。
+
+| `op` | 字段 |
+| --- | --- |
+| `objective` | `name`、新建时的 `criteria`、`display_name`、`hearts`、`auto_update`、`format` |
+| `remove_objective` | `name` |
+| `display` | `slot`，例如 `sidebar`，以及 `objective`，为空则不显示 |
+| `score` | `holder`、`objective`、`value`、`display_name`、`format`，以及用 `locked` 0 解锁 trigger |
+| `reset` | `holder` 和 `objective`，为空则为全部 |
+| `team` | `name`、`display_name`、`prefix`、`suffix`、`color`（0 到 15，-1 表示无）、`friendly_fire`、`see_friendly_invisibles`，以及按游戏编号的 `name_tags`、`death_messages` 和 `collision`（0 为始终，1 为从不） |
+| `remove_team` | `name` |
+| `join` | `holder` 和队伍的 `name` |
+| `leave` | `holder` |
 
 ## 标题、饥饿值与成书 {#titles-food-and-books}
 

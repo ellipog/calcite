@@ -1,0 +1,530 @@
+// Calls every method of the converter's Java library. tools/jar2calcite/call_every.calx writes the plan,
+// builds this with the library and says how it's used.
+//
+//     every PLAN RESULTS [--only WORD] [--all] [--bad] [--pairs]
+//
+// It goes over the plan again and again. Each time it calls what it has the values for, in a copy of itself,
+// and keeps an object of each class it had none of. Once there are no new ones it's done, or with `--bad` it
+// calls all that worked once more with a null and with what's of another class in the place of each value. With
+// `--pairs` it asks for each value that a method sets, see `every_pairs.calx`.
+import code.{start}
+import every_calls.{call}
+import every_fork.{Copied, Ended, leave, split}
+import every_types.{Case, Got, read_cases, read_views, type_of}
+import every_pairs.{all_pairs}
+import every_values.{Given, Names, answer, brief, first, how_called, java, misfit, others, prepared, said, told}
+import every_world.{seed}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.every_pool.{Entry, Met}
+import jrt.object.{text_of}
+import jrt.vm.{Vm}
+import std.env.{args}
+import std.fs.{read_text, write}
+import std.memory.{Global}
+import std.time.{Instant}
+
+/// How often a call that refuses its values is made again with others.
+const TRIES: usize = 6
+const TRIES_WITH_TEXT: usize = 18
+/// How many objects of a class it keeps where each is another one, as an enum's are.
+const MOST_OF_A_KIND: usize = 12
+const MOST_ROUNDS: i32 = 6
+/// How many refusals are kept for the same call on a real server, see `call_paper.calx`.
+const REFUSALS: usize = 2
+
+/// What's wrong with these is the library: the values were good.
+const FAULTS: [str; 5] = ["java/lang/NullPointerException", "java/lang/AbstractMethodError", "java/lang/NoClassDefFoundError", "java/lang/StackOverflowError", "java/lang/OutOfMemoryError"]
+/// And with these if it takes nothing that can be of the wrong class.
+const FAULTS_OF_CLASS: [str; 2] = ["java/lang/ClassCastException", "java/lang/ArrayStoreException"]
+/// And with these if it takes no number and no array.
+const FAULTS_OF_NUMBER: [str; 4] = ["java/lang/ArrayIndexOutOfBoundsException", "java/lang/IndexOutOfBoundsException", "java/lang/StringIndexOutOfBoundsException", "java/lang/NegativeArraySizeException"]
+/// What the library says of what it hasn't got.
+const NOT_THERE: [str; 2] = ["java/lang/NoSuchMethodError", "java/lang/NoSuchFieldError"]
+
+// How bad an exception is, as `every/report.calx` has it: 3 a fault, 6 not there, 5 a refusal.
+fn kind_of_fault(c: Case, name: String, text: String) -> str {
+    if NOT_THERE.any(|f| f == name) {
+        // This program names no enum and few of the plugin's methods, so the converter had no reason to keep them.
+        return if text.contains("left out") or text.contains("nothing here calls") { "5" } else { "6" }
+    }
+    if FAULTS.any(|f| f == name) { return "3" }
+    // `BigDecimal.intValueExact` of 1.5 throws one too, with something to say of it.
+    if name == "java/lang/ArithmeticException" { return if text == "/ by zero" and not c.params.any(|p| p.len() == 1) { "3" } else { "5" } }
+    // Nobody says what's in the list, or it's two of Java's own that can't be compared.
+    if c.takes.any(|t| t.inside.is_empty() and t.name.starts_with("java/util/") and ["List", "Set", "Map", "Collection"].any(|x| t.name.ends_with(x))) { return "5" }
+    if text.contains("are in module java.base") and c.takes.any(|t| not t.name.contains("/") and t.dims == 0) { return "5" }
+    let takes_any = c.takes.any(|t| t.name == "java/lang/Object" or t.inside.any(|x| x.name == "java/lang/Object") or (t.name == "java/lang/Class" and c.takes.len() > 1))
+    if FAULTS_OF_CLASS.any(|f| f == name) { return if takes_any { "5" } else { "3" } }
+    let takes_number = c.params.any(|p| p.len() == 1 or p.starts_with("["))
+    if FAULTS_OF_NUMBER.any(|f| f == name) { return if takes_number { "5" } else { "3" } }
+    return "5"
+}
+
+struct Choice {
+    only: String = ""
+    each_class: bool = false
+    bad: bool = false
+    pairs: bool = false
+}
+
+/// How a case went so far.
+struct State {
+    /// Which of the pool's objects it has been called on, by class.
+    done_on: Set<i32>
+    called: bool = false
+    /// Whether it gave something at least once.
+    works: bool = false
+    lacks: String = ""
+    lines: List<String>
+    /// The object it worked on first, and with which of the values.
+    on: Entry? = none
+    turn: usize = 0
+}
+
+fn main() {
+    let given_words = args()
+    var choice = Choice {}
+    for i in 2..given_words.len() {
+        if given_words[i] == "--only" and i + 1 < given_words.len() { choice.only = given_words[i + 1].copy() }
+        if given_words[i] == "--all" { choice.each_class = true }
+        if given_words[i] == "--bad" { choice.bad = true }
+        if given_words[i] == "--pairs" { choice.pairs = true }
+    }
+    let began = unsafe { Instant.now() }
+    let plan = read_text(given_words[0])! else panic("the plan isn't UTF-8")
+    let cases = read_cases(plan)
+    var vm = start()
+    vm.every = some(answer)
+    for i in 0..vm.classes.len() {
+        vm.pool.classes.insert(vm.classes[i].name.copy(), i32.wrap(i))
+    }
+    vm.pool.enum_class = vm.class_named("java/lang/Enum")
+    vm.pool.views = read_views(plan)
+    vm.pool.hooks = read_hooks(plan)
+    for c in cases {
+        if c.field.is_empty() { vm.pool.numbers.insert(c.key(), c.n) }
+    }
+    seed(mut vm, cases)
+    unsafe { Global.put(what_they_take(vm, plan)) }
+    eprintln("{vm.pool.all.len()} objects to begin with, after {unsafe { Instant.now() }.secs_since(began)} s")
+    var states: List<State> = []
+    for _ in cases {
+        states.push(State { done_on: Set(), lines: [] })
+    }
+    var round = 0
+    while round < MOST_ROUNDS {
+        let had = vm.pool.all.len()
+        var calls = 0
+        for i in 0..cases.len() {
+            calls += one_case(mut vm, cases[i], mut states[i], choice)
+        }
+        round += 1
+        eprintln("round {round}: {calls} methods called, {vm.pool.all.len() - had} new objects, after {unsafe { Instant.now() }.secs_since(began)} s")
+        if vm.pool.all.len() == had { break }
+    }
+    var paired: List<String> = []
+    if choice.pairs {
+        paired = all_pairs(mut vm, cases, choice.only)
+        eprintln("what was set was read, after {unsafe { Instant.now() }.secs_since(began)} s")
+    }
+    if choice.bad {
+        // Now they're all given what they don't take.
+        _ = unsafe { Global<Met>.take() }
+        for i in 0..cases.len() {
+            with_bad(mut vm, cases[i], mut states[i])
+        }
+        eprintln("bad values, after {unsafe { Instant.now() }.secs_since(began)} s")
+    }
+    var out: List<String> = []
+    for (i, c) in cases.enumerate() {
+        let s = states[i].copy()
+        let what: str = if s.works { "works" } else if s.called { "refuses" } else { "lacks" }
+        out.push("M\t{what}\t{c.how}\t{c.key()}\t{s.lacks}\t{c.module_name}")
+        for line in s.lines { out.push("{line}") }
+    }
+    out.extend(paired)
+    for e in vm.pool.all {
+        out.push("P\t{vm.classes[usize.wrap(e.class)].name}\t{e.kind}\t{e.from}\t{e.how}")
+    }
+    write(given_words[1], "{out.join("\n")}\n".to_bytes())!
+    eprintln("done after {unsafe { Instant.now() }.secs_since(began)} s")
+}
+
+// The plan's lines on the methods of each stand-in.
+fn read_hooks(plan: String) -> Map<String, List<String>> {
+    var out: Map<String, List<String>> = Map()
+    for line in plan.lines() {
+        let p = line.split("\t")
+        if p[0] != "H" { continue }
+        if not out.contains(p[1]) { out.insert(p[1].copy(), []) }
+        out[p[1]].push(p[2..].copy().join("\t"))
+    }
+    return out
+}
+
+// The plan's lines on which classes the library's functions take.
+fn what_they_take(vm: Vm, plan: String) -> Met {
+    var met = Met { classes: [], names: [], told: Set() }
+    for line in plan.lines() {
+        let p = line.split("\t")
+        if p.len() < 3 or p[0] != "R" { continue }
+        var places: List<List<i32>> = []
+        for names in p[2..] {
+            var ids: List<i32> = []
+            for name in names.split(" ") {
+                if let id = vm.pool.classes.get(name) { ids.push(id) }
+            }
+            places.push(ids)
+        }
+        met.names.push(p[1].copy())
+        met.classes.push(places)
+    }
+    return met
+}
+
+// The objects to call a method on: some of the classes that have it, and those it hasn't been called on.
+fn objects_for(vm: Vm, c: Case, s: State, choice: Choice) -> List<Entry> {
+    var out: List<Entry> = []
+    if c.how != "on" {
+        if s.done_on.is_empty() { out.push(Entry { o: NULL, class: -1, kind: "", from: "" }) }
+        return out
+    }
+    let most: usize = if choice.each_class { 100000 } else { 3 }
+    if s.done_on.len() >= most { return out }
+    var seen = Set<i32>()
+    for e in vm.pool.all {
+        if c.has(e.class) and not s.done_on.contains(e.class) and not seen.contains(e.class) {
+            seen.insert(e.class)
+            out.push(e.copy())
+            if s.done_on.len() + out.len() >= most { break }
+        }
+    }
+    return out
+}
+
+// Calls one method on what there is for it, and says whether it did.
+fn one_case(vm: mut Vm, c: Case, s: mut State, choice: Choice) -> i32 {
+    if c.how == "abstract" or (not choice.only.is_empty() and not c.key().contains(choice.only)) {
+        return 0
+    }
+    if s.called and s.lacks.is_empty() and c.how != "on" { return 0 }
+    s.lacks = ""
+    let on = objects_for(vm, c, s, choice)
+    if on.is_empty() {
+        if not s.called { s.lacks = "an object of {c.owner}" }
+        return 0
+    }
+    // Which object and which try it goes on from, if the one before ended the copy.
+    var at: usize = 0
+    var turn: usize = 0
+    while at < on.len() {
+        let copied = split()
+        if copied.pid == 0 {
+            for i in at..on.len() {
+                tries(mut vm, copied, c, on[i], i, if i == at { turn } else { 0 })
+            }
+            leave()
+        }
+        let ended = copied.wait()
+        let (last, tried) = take(mut vm, c, mut s, on, ended, false)
+        if ended.signal == 0 and ended.code == 0 { break }
+        at = last
+        turn = tried + 1
+        if turn >= 3 {
+            at += 1
+            turn = 0
+        }
+    }
+    for e in on { s.done_on.insert(e.class) }
+    if not s.lacks.is_empty() and not s.called {
+        // It can be called once there is what it lacks.
+        s.done_on.clear()
+    }
+    return if s.called { 1 } else { 0 }
+}
+
+// In the copy: calls it on one object, until it takes what it's given.
+fn tries(vm: mut Vm, to: Copied, c: Case, on: Entry, i: usize, from: usize) {
+    let has_text = c.params.any(|p| p == "Ljava/lang/String;" or p == "Ljava/lang/Object;" or p == "Ljava/lang/CharSequence;")
+    let most = if c.params.is_empty() { 1usize } else if has_text { TRIES_WITH_TEXT } else { TRIES }
+    var k = from
+    var refused: usize = 0
+    while k < most {
+        var names = Names()
+        match prepared(mut vm, c, on, k, mut names) {
+            Lacks(name) => {
+                to.say("L\t{i}\t{k}\t{name}")
+                return
+            },
+            All(all, numbers) => {
+                let refs = all.copy()
+                to.say("T\t{i}\t{k}\t{told(vm, c, refs, numbers)}")
+                let pin = vm.pin()
+                match call(mut vm, c.n, c.field, refs, numbers) {
+                    ok(got) => {
+                        vm.unpin(pin)
+                        gave(mut vm, to, c, refs, numbers, got, i, k, names)
+                        return
+                    },
+                    err(e) => {
+                        vm.unpin(pin)
+                        if not vm.pool.lacks.is_empty() {
+                            to.say("L\t{i}\t{k}\t{vm.pool.lacks}")
+                            return
+                        }
+                        if e == Thrown.Waiting {
+                            to.say("G\t{i}\t{k}\t-1\t\twaits")
+                            return
+                        }
+                        let (class, text) = said(mut vm, e)
+                        to.say("E\t{i}\t{k}\t{class}\t{text}")
+                        refused += 1
+                        if refused <= REFUSALS { to.say("C\t{i}\t{k}\t{how_called(mut vm, c, refs, numbers)}") }
+                    },
+                }
+                for w in vm.pool.wrong { to.say("W\t{i}\t{k}\t{w}") }
+                vm.pool.wrong.clear()
+            },
+        }
+        k += 1
+    }
+}
+
+// Calls what worked with each of its values in turn as null, and then as what's of another class. None of that
+// may end the plugin, and what the Javadoc says can be null has to be taken.
+fn with_bad(vm: mut Vm, c: Case, s: mut State) {
+    let on = s.on.copy() else return
+    if c.params.all(|p| p.len() == 1) { return }
+    var from: usize = 0
+    loop {
+        let copied = split()
+        if copied.pid == 0 {
+            each_bad(mut vm, copied, c, on, s.turn, from)
+            leave()
+        }
+        let ended = copied.wait()
+        let (_, tried) = take(mut vm, c, mut s, [on.copy()], ended, true)
+        if ended.signal == 0 and ended.code == 0 { return }
+        from = tried + 1
+    }
+}
+
+// In the copy: the calls of `with_bad` from the one with the number `from`.
+fn each_bad(vm: mut Vm, to: Copied, c: Case, on: Entry, turn: usize, from: usize) {
+    let before: usize = if c.how == "on" or c.how == "new" { 1 } else { 0 }
+    var n: usize = 0
+    for is_null in [true, false] {
+        var at = before
+        for (p, d) in c.params.enumerate() {
+            if d.len() == 1 { continue }
+            var names = Names()
+            let Given.All(all, numbers) = prepared(mut vm, c, on, turn, mut names) else return
+            var instead: List<Ref> = [NULL]
+            if not is_null { instead = others(mut vm, c.takes[p], turn, names) }
+            for o in instead {
+                n += 1
+                if n - 1 < from { continue }
+                var refs = all.copy()
+                refs[at] = o
+                if c.how == "new" {
+                    let class = vm.pool.classes.get(c.owner) ?? 0
+                    refs[0] = vm.new_object(class)
+                }
+                to.say("T\t0\t{n - 1}\t{told(vm, c, refs, numbers)}")
+                let pin = vm.pin()
+                match call(mut vm, c.n, c.field, refs, numbers) {
+                    ok(_) => {},
+                    err(e) => {
+                        if e != Thrown.Waiting and vm.pool.lacks.is_empty() {
+                            let (class, text) = said(mut vm, e)
+                            let is_fault = is_null and c.may[p] and class == "java/lang/NullPointerException"
+                            if is_fault { to.say("E\t0\t{n - 1}\t{class}\t{text}") }
+                        }
+                    },
+                }
+                vm.unpin(pin)
+                vm.pool.wrong.clear()
+                vm.pool.lacks.clear()
+            }
+            at += 1
+        }
+    }
+}
+
+// In the copy: says what a call gave and what's wrong with it.
+fn gave(vm: mut Vm, to: Copied, c: Case, refs: List<Ref>, numbers: List<i64>, got: Got, i: usize, k: usize, names: Names) {
+    var o = NULL
+    var text = String()
+    match got {
+        R(x) => o = x,
+        I(n) => text = "{n}",
+        D(d) => text = "{d}",
+        V => text = "-",
+    }
+    if c.how == "new" { o = refs[0] }
+    var bad = String()
+    if let R(_) = got {
+        if o == NULL {
+            if c.null == "never" { bad = "null, and the Javadoc says it's never that" }
+        } else {
+            let plain = type_of(c.result)
+            if let why = misfit(vm, o, plain, names, 0) {
+                bad = why.copy()
+            } else if let t = c.gives {
+                if let why = misfit(vm, o, t, names, 0) { bad = why.copy() }
+            }
+        }
+        text = brief(vm, o)
+    }
+    let class = if o == NULL { -1 } else { vm.class_at(o) }
+    to.say("G\t{i}\t{k}\t{class}\t{bad}\t{text}")
+    for w in vm.pool.wrong { to.say("W\t{i}\t{k}\t{w}") }
+    vm.pool.wrong.clear()
+    to.say("C\t{i}\t{k}\t{how_called(mut vm, c, refs, numbers)}")
+    if o != NULL {
+        to.say("S\t{i}\t{k}")
+        let pin = vm.pin()
+        match text_of(mut vm, o) {
+            ok(said_so) => to.say("s\t{i}\t{k}\t{first(said_so, 120)}"),
+            err(e) => {
+                let (name, message) = said(mut vm, e)
+                to.say("N\t{i}\t{k}\t{name}\t{message}")
+            },
+        }
+        vm.unpin(pin)
+    }
+}
+
+// What the copy said, into the state, and its objects of new classes into the pool. Gives where it was.
+fn take(vm: mut Vm, c: Case, s: mut State, on: List<Entry>, ended: Ended, is_bad: bool) -> (usize, usize) {
+    var last: usize = 0
+    var tried: usize = 0
+    var in_text = false
+    var trying = String()
+    var rest: List<String> = []
+    var adopted: List<(usize, usize)> = []
+    for line in ended.said.lines() {
+        let p = line.split("\t")
+        if p.len() == 5 and p[0] == "K" {
+            s.lines.push("F\t9\tjrt.{p[1]}\t{p[3]}\t{trying}\tits object {p[2]} was that, in a call of {c.key()}, after {p[4]}")
+            continue
+        }
+        if p.len() < 3 or p[0].len() != 1 {
+            if not line.trim().is_empty() { rest.push(line.copy()) }
+            continue
+        }
+        last = usize.parse(p[1]) ?? 0
+        tried = usize.parse(p[2]) ?? 0
+        let place = if on[last].class < 0 { String() } else { vm.classes[usize.wrap(on[last].class)].name.copy() }
+        match p[0] {
+            "L" => {
+                s.lacks = p[3].copy()
+                // What a stand-in lacked shows after the call was made.
+                s.called = s.works
+            },
+            "T" => {
+                s.called = true
+                in_text = false
+                trying = p[3].copy()
+            },
+            "S" => in_text = true,
+            "s" => in_text = false,
+            "G" => {
+                s.works = true
+                if s.on == none {
+                    s.on = some(on[last].copy())
+                    s.turn = tried
+                }
+                let class = i32.parse(p[3]) ?? -1
+                if not p[4].is_empty() { s.lines.push("F\t2\t{c.key()}\t{place}\t{trying}\tgave {p[4]}") }
+                if class >= 0 and is_new(vm, c, class) { adopted.push((last, tried)) }
+            },
+            "E" => {
+                s.lines.push("F\t{if is_bad { "8" } else { kind_of_fault(c, p[3], p[4]) }}\t{c.key()}\t{place}\t{trying}\tthrew {p[3]}: {p[4]}")
+            },
+            "W" => s.lines.push("F\t2\t{c.key()}\t{place}\t{trying}\t{p[3]}"),
+            "C" => s.lines.push("C\t{place}\t{p[3]}"),
+            "N" => s.lines.push("F\t3\t{c.key()}\t{place}\t{trying}\tthen toString() of what it gave threw {p[3]}: {p[4]}"),
+            _ => rest.push(line.copy()),
+        }
+    }
+    if ended.signal != 0 or ended.code != 0 {
+        let why = first(rest.join(" | "), 700)
+        let is_long = ended.signal == 24 or ended.signal == 14
+        let place = if on[last].class < 0 { String() } else { vm.classes[usize.wrap(on[last].class)].name.copy() }
+        let kind = if is_bad { 7 } else if is_long or why.contains("out of memory") { 4 } else { 1 }
+        s.lines.push("F\t{kind}\t{c.key()}\t{place}\t{trying}\t{if in_text { "then toString() of what it gave " } else { "" }}{if is_long { String("never ended") } else { "ended the plugin ({ended.signal}/{ended.code})" }}: {why}")
+    }
+    for (i, k) in adopted { adopt(mut vm, c, on[i], k) }
+    return (last, tried)
+}
+
+fn is_new(vm: Vm, c: Case, class: i32) -> bool {
+    var count: usize = 0
+    let is_constant = c.how == "any" or c.how == "field"
+    for e in vm.pool.all {
+        if e.class == class { count += 1 }
+    }
+    return count == 0 or (is_constant and count < MOST_OF_A_KIND)
+}
+
+// Makes the call again here, where a copy has shown that it does no harm, and keeps what it gives.
+fn adopt(vm: mut Vm, c: Case, on: Entry, k: usize) {
+    var names = Names()
+    let Given.All(refs, numbers) = prepared(mut vm, c, on, k, mut names) else return
+    let pin = vm.pin()
+    let got = match call(mut vm, c.n, c.field, refs, numbers) {
+        ok(x) => x,
+        err(_) => Got.V,
+    }
+    vm.unpin(pin)
+    var how = how_called(mut vm, c, refs, numbers)
+    var o = NULL
+    if let R(x) = got { o = x }
+    if c.how == "new" { o = refs[0] }
+    vm.pool.wrong.clear()
+    if o == NULL or not is_new(vm, c, vm.class_at(o)) { return }
+    vm.keep(o)
+    var kind = String()
+    if let t = c.gives {
+        if not t.inside.is_empty() { kind = whole(vm, t.name, t.inside.map(|x| if let had = names.known.find(x.name) { had.name.copy() } else { x.name.copy() })) }
+    }
+    if c.how == "new" and not c.of_class.is_empty() and c.of_class.all(|v| names.known.contains(v.0)) {
+        kind = whole(vm, c.owner, c.of_class.map(|v| names.known[v.0].name.copy()))
+    }
+    let class = vm.class_at(o)
+    if c.how == "new" and with_some(mut vm, o) {
+        if kind.is_empty() { kind = whole(vm, c.owner, c.of_class.map(|_| String("java/lang/String"))) }
+        how = "[\"some\",{how}]"
+    }
+    vm.pool.all.push(Entry { o: o, class: class, kind: kind, from: c.key(), how: how })
+}
+
+// Puts two texts in what's new and empty, and says whether it took them.
+fn with_some(vm: mut Vm, o: Ref) -> bool {
+    let is_list = vm.is_a(o, vm.class_named("java/util/Collection"))
+    if not is_list and not vm.is_a(o, vm.class_named("java/util/Map")) { return false }
+    let key = method_of(vm, o, if is_list { "add(Ljava/lang/Object;)Z" } else { "put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" }) else return false
+    for name in ["stone", "Ann"] {
+        let t = vm.new_text(String(name))
+        var refs: List<Ref> = [o, t]
+        if not is_list { refs.push(t) }
+        if let err(_) = java(mut vm, key, refs, []) { return false }
+    }
+    return true
+}
+
+// The whole name of the method an object's class has, its own or one of those above it.
+fn method_of(vm: Vm, o: Ref, what: str) -> String? {
+    var class = vm.class_at(o)
+    while class >= 0 {
+        let key = "{vm.classes[usize.wrap(class)].name}.{what}"
+        if vm.pool.numbers.contains(key) { return some(key) }
+        class = vm.classes[usize.wrap(class)].parent
+    }
+    return none
+}
+
+fn whole(_vm: Vm, name: String, inside: List<String>) -> String {
+    return "{name}<{inside.join(",")}>"
+}

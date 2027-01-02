@@ -1,0 +1,190 @@
+// Bodies of requests and answers that go through a plugin's own `Flow`: a subscriber that limits what it takes, one that's
+// no `BodySubscriber`, and a publisher with a length of its own.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.body_flow
+import jrt.body_subscribers
+import jrt.classes.{EXCEPTION, IOEXCEPTION}
+import jrt.futures.{complete_with_error, future_get, future_is_done}
+import jrt.http_more
+import jrt.net
+import jrt.object.{text_of}
+import jrt.vm.{Hooks, MESSAGE, Vm}
+import jrt.waits.{HttpAnswer}
+import std.memory.{Global}
+
+// The plugin's object, an exception here. It has what it was subscribed with and the library's subscriber it hands on to.
+const SUBSCRIPTION: usize = 1
+const INNER: usize = 2
+
+fn library() -> Hooks {
+    let h = unsafe { Global<Hooks>.take() } else panic("the hooks are gone")
+    unsafe {
+        Global.put(h)
+    }
+    return h
+}
+
+fn main() {
+    var vm = start()
+    unsafe {
+        Global.put(vm.hooks)
+    }
+    vm.hooks.flow_begin = begins
+    vm.hooks.flow_next = takes
+    vm.hooks.flow_over = ends
+    vm.hooks.body_stage = stage
+    vm.hooks.flow_subscribe = publishes
+    vm.hooks.apply = counted
+    answers(mut vm)!
+    requests(mut vm)!
+    println("body flow: all passed")
+}
+
+fn is(got: String, want: str, why: str) {
+    assert(got == want, "{why}: `{got}`, not `{want}`")
+}
+
+fn told(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let class = vm.class_of(o)!
+    let name = vm.class_name(class)
+    let message = vm.peek_r(o, MESSAGE)
+    return if message == NULL { name } else { "{name}: {vm.text(message)!}" }
+}
+
+// What the plugin's has inside, as resourcepackmanager's has the library's to limit how much comes.
+fn inner(vm: Vm, o: Ref) -> Ref {
+    return vm.peek_r(o, INNER)
+}
+
+fn begins(vm: mut Vm, to: Ref, subscription: Ref) ! Thrown {
+    if vm.class_at(to) != EXCEPTION {
+        try (library().flow_begin)(mut vm, to, subscription)
+        return
+    }
+    vm.put_r(to, SUBSCRIPTION, subscription)
+    let within = inner(vm, to)
+    if within != NULL { try body_subscribers.begin(mut vm, within, subscription) }
+}
+
+fn takes(vm: mut Vm, to: Ref, item: Ref) ! Thrown {
+    if vm.class_at(to) != EXCEPTION {
+        try (library().flow_next)(mut vm, to, item)
+        return
+    }
+    vm.host.done.push("piece")
+    if vm.host.done.len() > 2 {
+        // Enough: nothing more is to come, and what's been asked of it fails.
+        let subscription = vm.peek_r(to, SUBSCRIPTION)
+        try body_flow.cancel(mut vm, subscription)
+        let late = vm.new_throwable(IOEXCEPTION, "too large")
+        let limited = inner(vm, to)
+        let future = try body_subscribers.body(mut vm, limited)
+        _ = try complete_with_error(mut vm, future, late)
+        return
+    }
+    let within = inner(vm, to)
+    if within != NULL { try body_subscribers.next(mut vm, within, item) }
+}
+
+fn ends(vm: mut Vm, to: Ref) ! Thrown {
+    if vm.class_at(to) != EXCEPTION {
+        try (library().flow_over)(mut vm, to)
+        return
+    }
+    vm.host.done.push("over")
+    let within = inner(vm, to)
+    if within != NULL { try body_subscribers.over(mut vm, within) }
+}
+
+fn stage(vm: mut Vm, of: Ref) -> Ref ! Thrown {
+    if vm.class_at(of) != EXCEPTION { return try (library().body_stage)(mut vm, of) }
+    let within = inner(vm, of)
+    return try body_subscribers.body(mut vm, within)
+}
+
+fn counted(vm: mut Vm, _f: Ref, of: Ref) -> Ref ! Thrown {
+    let said = "{vm.class_name(vm.class_at(of))} heard {vm.host.done.join(" ")}"
+    return vm.new_text(said)
+}
+
+// The plugin's publisher hands on to the library's.
+fn publishes(vm: mut Vm, publisher: Ref, to: Ref) ! Thrown {
+    if vm.class_at(publisher) != EXCEPTION {
+        try (library().flow_subscribe)(mut vm, publisher, to)
+        return
+    }
+    let words = vm.peek_r(publisher, MESSAGE)
+    let within = try net.publish_text(mut vm, words)
+    try body_flow.bytes_subscribe(mut vm, within, to)
+}
+
+// A subscriber of the plugin's own around one of the library's.
+fn around(vm: mut Vm, within: Ref) -> Ref {
+    let o = vm.new_object(EXCEPTION)
+    vm.put_r(o, INNER, within)
+    vm.host.done.clear()
+    return o
+}
+
+fn text(vm: mut Vm, o: Ref) -> String ! Thrown {
+    return if o == NULL { "null" } else { try text_of(mut vm, o) }
+}
+
+fn answers(vm: mut Vm) ! Thrown {
+    let plain = net.handle_text(mut vm)
+    let by = around(mut vm, plain)
+    let made = try body_flow.made_by_own(mut vm, by, "hello".to_bytes())
+    is(try text(mut vm, made), "hello", "through the plugin's")
+    is(vm.host.done.join(" "), "piece over", "what it heard")
+    // Java's pieces are 16 KiB, so a limit is noticed on the way.
+    let bytes = net.handle_bytes(mut vm)
+    let twice = around(mut vm, bytes)
+    let whole = try body_flow.made_by_own(mut vm, twice, "x".repeat(20000).to_bytes())
+    assert((try vm.array_length(whole)) == 20000 and vm.host.done.join(" ") == "piece piece over", "a body of two pieces")
+    let limits = net.handle_bytes(mut vm)
+    let limited = around(mut vm, limits)
+    if let err(e) = body_flow.made_by_own(mut vm, limited, "x".repeat(90000).to_bytes()) { is(told(mut vm, e), "java.io.IOException: too large", "one that has enough") } else { panic("one that has enough") }
+    is(vm.host.done.join(" "), "piece piece piece", "and hears no more")
+    // Any subscriber, and what a function makes of it.
+    let any = around(mut vm, NULL)
+    let finisher = vm.new_object(EXCEPTION)
+    let handler = try body_subscribers.from_subscriber(mut vm, any, finisher)
+    let answer = HttpAnswer { status: 200, headers: [], body: "abc".to_bytes() }
+    let said = try net.made_by(mut vm, handler, answer)
+    is(try text(mut vm, said), "java.lang.Exception heard piece over", "fromSubscriber")
+    vm.host.done.clear()
+    let alone = try body_subscribers.from_subscriber_alone(mut vm, any)
+    assert((try net.made_by(mut vm, alone, answer)) == NULL and vm.host.done.join(" ") == "piece over", "fromSubscriber without a function")
+    // Half a body isn't taken for a whole one: what's behind the library's own stays unmade until it's over.
+    let waits = net.handle_text(mut vm)
+    let future = try body_subscribers.body(mut vm, waits)
+    assert(not try future_is_done(vm, future), "a body that isn't there yet")
+    let wrong = vm.new_throwable(IOEXCEPTION, "gone")
+    try body_subscribers.error(mut vm, waits, wrong)
+    if let err(e) = future_get(mut vm, future) { is(told(mut vm, e), "java.util.concurrent.ExecutionException: java.io.IOException: gone", "one that broke off") } else { panic("one that broke off") }
+}
+
+fn requests(vm: mut Vm) ! Thrown {
+    let words = vm.new_text("b=1")
+    let library_own = try net.publish_text(mut vm, words)
+    assert((try body_flow.collected(mut vm, library_own)) == "b=1".to_bytes(), "the library's own")
+    let its_own = vm.new_object(EXCEPTION)
+    vm.put_r(its_own, MESSAGE, words)
+    assert((try body_flow.collected(mut vm, its_own)) == "b=1".to_bytes(), "the plugin's own")
+    let fixed = try body_flow.from_publisher_of(mut vm, its_own, 3)
+    assert((try body_flow.adapted_length(vm, fixed)) == 3 and (try body_flow.collected(mut vm, fixed)) == "b=1".to_bytes(), "one with its length")
+    let short = try body_flow.from_publisher_of(mut vm, library_own, 4)
+    if let err(e) = body_flow.collected(mut vm, short) { assert(told(mut vm, e).starts_with("java.io.IOException: "), "a length that's wrong") } else { panic("a length that's wrong") }
+    if let err(e) = body_flow.from_publisher_of(mut vm, library_own, 0) { is(told(mut vm, e), "java.lang.IllegalArgumentException: non-positive contentLength: 0", "no length") } else { panic("no length") }
+    // A request keeps the plugin's, and asks it as it's sent.
+    let builder = net.new_request_builder(mut vm)
+    let address = vm.new_text("https://pack.test/up")
+    let uri = try net.uri_create(mut vm, address)
+    _ = try net.request_uri(mut vm, builder, uri)
+    _ = try net.method_post(mut vm, builder, fixed)
+    let request = try net.build_request(mut vm, builder)
+    let kept = try http_more.request_body(mut vm, request)
+    assert(vm.peek_r(kept, 0) == fixed, "bodyPublisher")
+}

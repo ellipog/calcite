@@ -1,0 +1,120 @@
+// What waits in the library while it runs code of the plugin's that waits: `ForkJoinPool.managedBlock`, and
+// `DriverManager` with drivers whose servers take their time. A method of the plugin's calls each of them
+// several times, and goes on where it was.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{HASH_MAP, OBJECT, PACKAGE, PROPERTIES, SQLEXCEPTION, THREAD}
+import jrt.jobs.{run_due}
+import jrt.managed.{managed_block}
+import jrt.sql
+import jrt.threads.{thread_init_both, thread_run, thread_sleep, thread_start}
+import jrt.vm.{MESSAGE, Vm}
+
+fn main() {
+    var vm = start()
+    vm.classes[usize.wrap(PACKAGE)].refs = 2
+    vm.classes[usize.wrap(PACKAGE)].prims = 1
+    vm.hooks.run = job
+    vm.hooks.is_releasable = is_over
+    vm.hooks.block_managed = block
+    vm.hooks.driver_connect = connects
+    vm.pausable = vm.hooks
+    for class in [OBJECT, HASH_MAP, PROPERTIES] {
+        let d = vm.new_object(class)
+        sql.register(mut vm, d)!
+    }
+    let work = vm.new_object(PACKAGE)
+    let name = t(mut vm, "work")
+    let thread = vm.new_object(THREAD)
+    thread_init_both(mut vm, thread, work, name)!
+    thread_start(mut vm, thread)!
+    for _ in 0..30 {
+        vm.host.clock += 50
+        let now = vm.host.now_millis()
+        run_due(mut vm, now)
+        vm.host.done.push("-")
+    }
+    let told = vm.host.done.join(" ").replace(" - -", " -")
+    let want = "blocks - blocks - went on blocks - blocks - went on asks one - asks two - connected asks one - asks two - asks three - it was late asks one -"
+    assert(told.starts_with(want), told)
+    println("managed: all passed")
+}
+
+// Longer than a tick, so each of them waits for one: a thread's first sleep counts from when it was started,
+// and not from the tick that runs it.
+const NAP: i64 = 60
+
+fn t(vm: mut Vm, text: str) -> Ref {
+    return vm.new_text(String(text))
+}
+
+// The plugin's method: it blocks twice, and connects to a server that's there, to one that isn't, and again.
+fn job(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try thread_run(mut vm, o)
+        return
+    }
+    var at: i64 = 0
+    if let f = vm.back_to(1) {
+        at = f.prims[0]
+    }
+    while at < 5 {
+        if let err(e) = step(mut vm, o, at) {
+            if e == Thrown.Waiting {
+                fail vm.leave(e, 1, [], [at])
+            }
+            let thrown = try vm.landed(e)
+            let said = vm.text(vm.peek_r(thrown, MESSAGE))!
+            vm.host.done.push(said)
+        }
+        assert(not vm.goes_on(), "step {at} left a wait behind")
+        at += 1
+    }
+}
+
+fn step(vm: mut Vm, o: Ref, at: i64) ! Thrown {
+    if at < 2 {
+        try managed_block(mut vm, o)
+        vm.host.done.push("went on")
+        return
+    }
+    let url = t(mut vm, if at == 3 { "jdbc:three:here" } else { "jdbc:two:here" })
+    _ = try sql.connect(mut vm, url)
+    vm.host.done.push("connected")
+}
+
+// A `ManagedBlocker` that's over the second time it has waited.
+fn is_over(vm: mut Vm, o: Ref) -> i32 ! Thrown {
+    if vm.peek_i(o, 0) < 2 {
+        return 0
+    }
+    vm.put_i(o, 0, 0)
+    return 1
+}
+
+fn block(vm: mut Vm, o: Ref) -> i32 ! Thrown {
+    if not vm.goes_on() {
+        vm.host.done.push("blocks")
+    }
+    try thread_sleep(mut vm, NAP)
+    let times = vm.peek_i(o, 0) + 1
+    vm.put_i(o, 0, times)
+    return 0
+}
+
+// Three drivers: the first doesn't know the address, the second knows one, and the third's server is away.
+fn connects(vm: mut Vm, this: Ref, url: Ref, _info: Ref) -> Ref ! Thrown {
+    let class = vm.class_at(this)
+    let which = if class == OBJECT { "one" } else if class == HASH_MAP { "two" } else { "three" }
+    if not vm.goes_on() {
+        vm.host.done.push("asks {which}")
+    }
+    try thread_sleep(mut vm, NAP)
+    if which == "three" {
+        let e = vm.new_object(SQLEXCEPTION)
+        let why = t(mut vm, "it was late")
+        sql.init_code(mut vm, e, why, NULL, 0)
+        fail Thrown.Ex(e)
+    }
+    return if which == "two" and vm.text(url)! == "jdbc:two:here" { this } else { NULL }
+}

@@ -48,7 +48,7 @@ Wynik: `bytes`. Stos przedmiotów w formacie NBT. Dla pustego slotu wynik jest p
 
 ## inventory_set
 
-Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_drop_slot`, `player_drop_stack`, `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. Zwraca też `conflict` dla ekwipunku gracza w `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` i `player_advancement_awarded`, również w wywoływanych przez nie usługach i własnych zdarzeniach.
+Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_drop_slot`, `player_drop_stack`, `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. Zwraca też `conflict` dla ekwipunku gracza w `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` i `player_advancement_awarded`, również w wywoływanych przez nie usługach i własnych zdarzeniach. Gdy uruchomiona jest wtyczka z `follows = "paper"`, `item_damage` i `item_mend` dopuszczają to wywołanie, chyba że gracz kończy jeść lub pić. Stos trafia wtedy do slotu, zanim przedmiot się zużyje lub zostanie naprawiony, a stos umieszczony w slocie tego przedmiotu pozostaje bez zmian.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -533,3 +533,302 @@ int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, s
 | `state` | `u32` | Stan bloku kompostownika. W vanilli pusty zawsze zyskuje pierwszą warstwę. |
 
 Wynik: `f64`. Szansa. 0 oznacza też przedmiot, który kompostowniki przyjmują, nigdy nie zyskując warstwy.
+
+## item_parse
+
+Odczytuje przedmiot zapisany tak jak w poleceniu, np. `minecraft:stick[max_stack_size=5]`. To, co następuje po nim, nie jest odczytywane.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 658 | 1.193 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `text` | `str` | Tekst. |
+
+Wynik: `bytes`. Złożony tag NBT: `item`, czyli stos z jedną sztuką, i `read`, czyli liczba zajętych jednostek UTF-16 tekstu, albo `error`, czyli opis błędu po angielsku, taki jak w poleceniu.
+
+## menu_info
+
+Menu otwarte przez gracza, ze zmianami z tego wywołania. Własny ekwipunek gracza też jest menu, o numerze 0.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 667 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+
+Wynik: `bytes`. Złożony tag NBT: `number`, inny przy każdym otwarciu, `id`, czyli ID pojemnika w pakietach, 0 dla własnego, `last_id`, czyli ostatnie ID menu tego gracza, po którym następuje kolejne, od 1 do 100, `menu`, czyli ID typu menu, `inventory` dla własnego lub `mount` dla zwierzęcia, `size`, czyli liczba slotów powyżej własnych, `slots`, czyli liczba wszystkich, oraz `title`. Jeśli występują: `container`, czyli własny pojemnik wtyczki, `world` i `pos` bloku, `entity`, `of`, czyli ID typu bloku lub bytu, `name`, czyli tekst wpisany w kowadle, i `offers`, czyli oferty handlarza. `keeps` ma wartość 1, gdy zawartość po zamknięciu zostaje w menu, zamiast wrócić do gracza.
+
+## inventory_find
+
+Ekwipunek wszystkiego, co go ma. To, co się w nim umieści, zaczyna obowiązywać po powrocie z wywołania. Zwraca `not_found`, jeśli go nie ma.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 668 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `holder` | `bytes` | Złożony tag NBT z jednym z tych uchwytów: `player`, `ender_chest` gracza, `menu` gracza, które zawiera wszystkie sloty tego, co ma otwarte, a na końcu kursor, `quiet_menu`, czyli te same sloty, ale stół nic nie tworzy z tego, co się tam umieści, `entity`, `equipment` bytu, czyli 8 slotów od głównej ręki do siodła, lub `quiet_equipment`, czyli te same sloty, ale nikt nie słyszy zakładania. Albo `container`, czyli numer własnego pojemnika tej wtyczki, który ktoś ma otwarty, lub `block`, czyli jego pozycja, wraz z jego `world`. |
+
+Wynik: [`handle:inventory`](README.md#handles). Ekwipunek na czas tego wywołania.
+
+## inventory_read
+
+Wszystkie sloty ekwipunku naraz.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 669 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `inventory` | [`handle:inventory`](README.md#handles) | Ekwipunek. |
+
+Wynik: `bytes`. Lista NBT ze stosem przedmiotów dla każdego slotu i pustym złożonym tagiem dla pustego.
+
+## menu_open
+
+Po powrocie z wywołania otwiera graczowi menu, chyba że anuluje to funkcja obsługi `container_open`. Kliknięcia przenoszą w nim przedmioty tak jak w każdym innym. Gracze, którzy otworzą ten sam pojemnik, dzielą go, a znika on, gdy zamknie go ostatni z nich.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 670 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `menu` | `str` | ID typu menu lub pusta wartość, aby wynikało z bloku lub bytu. |
+| `title` | `bytes` | Tytuł jako komponent tekstowy NBT lub pusta wartość dla domyślnego. |
+| `over` | `bytes` | Co pokazuje, tak jak w `inventory_find`: `player`, `ender_chest`, `entity`, `block` lub `container`, dla nowego z dowolnym numerem wybranym przez wtyczkę. Pusta wartość oznacza samodzielne menu, np. kowadło. `station`, czyli pozycja w świecie gracza, to to samo przy tym bloku, a menu zamyka się po oddaleniu, chyba że `stay` ma wartość 1. Przy `keep` równym 1 zawartość jego własnych slotów pozostaje własnością wtyczki i gracz nie dostaje jej przy zamknięciu. `id` od 1 do 100 to ID pojemnika używane zamiast następnego. `offers`, czyli lista taka jak w `menu_set_offers`, tworzy menu handlarza z tymi ofertami. |
+| `items` | `bytes` | Początkowa zawartość nowego pojemnika lub samodzielnego menu, w postaci zwracanej przez `inventory_read`, lub pusta wartość. |
+
+Wynik: `i64`. Numer menu, który `menu_info` podaje po jego otwarciu.
+
+## menu_close
+
+Po powrocie z wywołania zamyka menu otwarte przez gracza. Jeśli żadne nie jest otwarte, zamyka jego własny ekwipunek, o ile jest na ekranie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 671 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+
+W razie powodzenia zwraca 0.
+
+## menu_set_title
+
+Zmienia tytuł menu otwartego przez gracza, które zostaje mu ponownie wysłane.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 672 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `title` | `bytes` | Tytuł w postaci komponentu tekstowego NBT. |
+
+W razie powodzenia zwraca 0.
+
+## menu_refresh
+
+Ponownie wysyła graczowi całą zawartość ekwipunku i otwartego menu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 673 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+
+W razie powodzenia zwraca 0.
+
+## menu_property
+
+Jedna z liczb, które menu pokazuje oprócz przedmiotów, np. postęp strzałki pieca.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 674 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `property` | `i32` | Jej pozycja, taka jak w protokole. Kowadło ma trzy dodatkowe: 1 to liczba przedmiotów zużywanych do naprawy, 2 to najniższy koszt uznawany za zbyt wysoki, a 3 określa, czy zaklęcia mogą przekraczać najwyższy poziom. |
+
+Wynik: `i32`. Liczba, 0, jeśli menu nie ma jej w tym miejscu.
+
+## menu_set_property
+
+Zmienia jedną z tych liczb. W menu, które ją przechowuje, np. dla kosztu w kowadle, strony na pulpicie, efektów magicznej latarni lub slotów wytwarzacza, ma ona znaczenie. W innym widzi ją tylko gracz, dopóki serwer nie wyśle własnej.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 675 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `property` | `i32` | Jej pozycja, taka jak w `menu_property`. |
+| `value` | `i32` | Liczba. |
+
+W razie powodzenia zwraca 0.
+
+## container_revision
+
+Mówi, czy zmienił się jeden z pojemników tej wtyczki, bez odczytywania go. Zwraca `not_found`, jeśli nikt nie ma go otwartego.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 679 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `container` | `i64` | Jego numer. |
+
+Wynik: `i64`. Liczba rosnąca z każdą zmianą.
+
+## item_upgrade
+
+Stos przedmiotów zapisany przez starszą wersję Minecrafta, w postaci używanej przez obecną. Zwraca `bad_argument` dla stosu, którego nie można odczytać.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 680 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | `bytes` | Stos przedmiotów jako NBT w postaci z tamtej wersji. |
+| `version` | `i32` | Wersja danych tamtej wersji, np. 3700 dla 1.20.4. |
+
+Wynik: `bytes`. Stos przedmiotów w formacie NBT.
+
+## menu_set_offers
+
+Zmienia oferty w menu handlarza otwartym przez wtyczkę z `offers`. Dla każdego innego zwraca `unsupported`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 690 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `offers` | `bytes` | Lista NBT ofert, każda w takiej postaci, w jakiej zapisuje je osadnik. |
+| `show` | `bool` | Czy gracz widzi je teraz. Zapłata jest z nimi porównywana tak czy inaczej. |
+
+W razie powodzenia zwraca 0.
+
+## item_to_packet
+
+Stos przedmiotów w takiej postaci jak w pakiecie do klienta, dla pakietu pisanego przez wtyczkę: liczba sztuk, a jeśli nie jest to 0, także numer przedmiotu i pozostałe dane. Zwraca `bad_argument` dla stosu, którego nie można odczytać.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 731 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | `bytes` | Stos przedmiotów jako NBT lub brak bajtów, jeśli go nie ma. |
+
+Wynik: `bytes`. Jego bajty w pakiecie.
+
+## item_from_packet
+
+Stos przedmiotów z danego miejsca w pakiecie wysyłanym do klienta. Zwraca `bad_argument`, jeśli go tam nie ma.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 732 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `data` | `bytes` | Bajty pakietu od stosu przedmiotów. Po nim może być coś jeszcze. |
+
+Wynik: `bytes`. Złożony tag NBT: `item`, czyli stos przedmiotów jako NBT, pomijany, jeśli go nie ma, oraz `size`, czyli liczba zajętych bajtów.
+
+## menu_leave
+
+Po powrocie z wywołania zamyka menu otwarte przez gracza, nie informując o tym klienta. Klient pokazuje je dalej, dopóki w jego miejscu nie otworzy się inne, dzięki czemu kursor myszy zostaje na miejscu, albo do `menu_close`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 733 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+
+W razie powodzenia zwraca 0.

@@ -19,6 +19,8 @@ Bei jedem Start legt der Server dann in `recordings/` ein neues Eingabeprotokoll
 
 Sind Plugins geladen, hält das Protokoll auch fest, welche Entscheidungen von der Zeitmessung abhingen. Das gilt für Aufrufe während eines Ticks ebenso wie beim Laden und Entladen. Erfasst wird, welche Aufrufe ihr Zeitlimit überschritten, welche der Server wegen eines aufgebrauchten Tickbudgets des Plugins übersprang und wann welcher Fehler auftrat. Bei der Wiedergabe gelten die aufgezeichneten Entscheidungen. So bricht der Server auch auf schnelleren oder langsameren Rechnern dieselben Aufrufe ab, überspringt dieselben Aufrufe und deaktiviert Plugins an denselben Stellen. Während der Aufzeichnung kannst du Plugins im laufenden Betrieb nicht neu laden.
 
+Ein Plugin mit der Berechtigung `world_files`, etwa eines für Sicherungen, liest ganze Welten. Das Log enthält nur, wie viele Bytes jeder solche Lesevorgang geliefert hat, und deren Prüfsumme. Eine Wiedergabe kann dem Plugin den Inhalt nicht geben. Sie meldet das deshalb, sobald sie zu einem kommt, und stimmt ab dort nicht mehr überein.
+
 Nach jedem Schleifendurchlauf schreibt ein eigener Thread das Protokoll auf die Festplatte. Der Tick muss darauf nie warten. Bei aktiver Aufzeichnung dauert die Hashberechnung für jeden gesendeten Chunk von 7 KB etwa eine Mikrosekunde. Bei ausgeschalteter Aufzeichnung entfällt dieser Aufwand.
 
 Das Protokoll enthält die von Spielern gesendeten Daten und den privaten Schlüssel des Servers. Gib es nicht weiter.

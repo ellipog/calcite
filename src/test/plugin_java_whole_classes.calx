@@ -1,0 +1,301 @@
+/// Java looks through all of a class's code before the first use of it, whether that code ever runs or not, and can't use
+/// the class if that needs another one that isn't there (CAL-2839). A plugin with a helper for each version of Minecraft
+/// leans on that: it catches the `NoClassDefFoundError` of the helper that's for another version. Here is a class for each
+/// thing Java looks at, by the Java Virtual Machine Specification (4.10.1), and one for each that it needs no other class
+/// for. None of the methods is ever called.
+///
+/// The plugins are written here, and run on the converter's stand-in for a server.
+module test.plugin_java_whole_classes
+
+import std.fs.{make_dir_all, read, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.process.{Command, Output}
+import test.support.java_class.{jar_of}
+import test.support.java_probes.{build_converter}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import test.support.wasm_program.{HOOKS, Runner}
+
+/// A plugin with a class that another's code names.
+const KEYS: str = #"
+file plugin.yml
+name: Keys
+version: 1
+main: keys.Main
+api-version: '1.21'
+endfile
+class keys/Key
+endclass
+class keys/Main extends org/bukkit/plugin/java/JavaPlugin
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+endclass
+"#
+
+const ASKS: str = #"
+file plugin.yml
+name: Asks
+version: 1
+main: asks.Main
+api-version: '1.21'
+softdepend: [Keys]
+endfile
+class asks/Base
+method <init> ()V public
+aload_0
+invokespecial java/lang/Object.<init> ()V
+return
+end
+endclass
+class asks/Face flags public interface abstract
+endclass
+class asks/Main extends org/bukkit/plugin/java/JavaPlugin
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+method onEnable ()V public
+CALLS
+return
+end
+TRIES
+endclass
+"#
+
+/// Has Java use the class NAME, as a plugin does that picks a helper by its version. `again` does so once more.
+const TRY: str = #"
+method tryNAME ()V static
+label a
+ldc text "asks.NAME
+invokestatic java/lang/Class.forName (Ljava/lang/String;)Ljava/lang/Class;
+pop
+getstatic java/lang/System.out Ljava/io/PrintStream;
+ldc text "NAME: ready
+invokevirtual java/io/PrintStream.println (Ljava/lang/String;)V
+label b
+return
+label no
+frame stack Ljava/lang/Throwable;
+astore_0
+getstatic java/lang/System.out Ljava/io/PrintStream;
+aload_0
+concat (Ljava/lang/Object;)Ljava/lang/String; "NAME: @
+invokevirtual java/io/PrintStream.println (Ljava/lang/String;)V
+return
+catch a b no java/lang/Throwable
+end
+"#
+
+/// Asks a class that was only named what it has, which has Java look through it too.
+const LOOKS: str = #"
+method looks ()V static
+label a
+ldc class asks/Listed
+invokevirtual java/lang/Class.getDeclaredMethods ()[Ljava/lang/reflect/Method;
+pop
+label b
+return
+label no
+frame stack Ljava/lang/Throwable;
+astore_0
+getstatic java/lang/System.out Ljava/io/PrintStream;
+aload_0
+concat (Ljava/lang/Object;)Ljava/lang/String; "Listed: @
+invokevirtual java/io/PrintStream.println (Ljava/lang/String;)V
+return
+catch a b no java/lang/Throwable
+end
+"#
+
+/// Its static fields are only set up if Java can use it.
+const HELPER: str = #"
+class asks/NAME extends ABOVE
+method <clinit> ()V static
+getstatic java/lang/System.out Ljava/io/PrintStream;
+ldc text "NAME begins
+invokevirtual java/io/PrintStream.println (Ljava/lang/String;)V
+return
+end
+CODE
+endclass
+"#
+
+/// Two of Minecraft's classes that 26.4.1 no longer has, one of CraftBukkit's from when its packages had a version, and one
+/// that some library may have.
+const GONE: str = "net/minecraft/world/entity/ai/goal/CatLieOnBedGoal"
+const TROUBLE: str = "net/minecraft/ResourceLocationException"
+const OLD: str = "org/bukkit/craftbukkit/v1_20_R3/CraftWorld"
+const NOBODYS: str = "nobodys/Part"
+
+struct Helper {
+    name: str
+    above: str = "java/lang/Object"
+    code: str
+    /// The class it can't be used without, or nothing.
+    lacks: str = ""
+}
+
+const HELPERS: [Helper; 23] = [
+    // It gives what isn't there for one of its own classes, for an interface and for any object.
+    Helper { name: "Returns", code: "method m ()Lasks/Base; static\nPART\nareturn\nend", lacks: "GONE" },
+    Helper { name: "Faced", code: "method m ()Lasks/Face; static\nPART\nareturn\nend" },
+    Helper { name: "Plain", code: "method m ()Ljava/lang/Object; static\nPART\nareturn\nend" },
+    Helper { name: "Itself", code: "method m ()LGONE; static\nPART\nareturn\nend" },
+    // To a method, a field, and as what a method is called on.
+    Helper { name: "Passes", code: "method m ()V static\nPART\ninvokestatic asks/Passes.take (Lasks/Base;)V\nreturn\nend\nmethod take (Lasks/Base;)V static\nreturn\nend", lacks: "GONE" },
+    Helper { name: "Second", code: "method m ()V static\nPART\nlconst_0\ninvokestatic asks/Second.take (Lasks/Base;J)V\nreturn\nend\nmethod take (Lasks/Base;J)V static\nreturn\nend", lacks: "GONE" },
+    Helper { name: "Keeps", code: "field base Lasks/Base; static\nmethod m ()V static\nPART\nputstatic asks/Keeps.base Lasks/Base;\nreturn\nend", lacks: "GONE" },
+    Helper { name: "Calls", code: "method m ()V static\nPART\ninvokevirtual asks/Base.toString ()Ljava/lang/String;\npop\nreturn\nend", lacks: "GONE" },
+    Helper { name: "Calls2", code: "method m ()V static\nPART\ninvokevirtual GONE.go ()V\nreturn\nend" },
+    // One of its own to what takes one that isn't there, and nothing to the same.
+    Helper { name: "Gives", code: "method m (Lasks/Base;)V static\naload_0\ninvokestatic asks/Gives.take (LGONE;)V\nreturn\nend\nmethod take (LGONE;)V static\nreturn\nend", lacks: "GONE" },
+    Helper { name: "Null", code: "method m ()V static\naconst_null\ninvokestatic asks/Null.take (LGONE;)V\nreturn\nend\nmethod take (LGONE;)V static\nreturn\nend" },
+    // Where two ways through the code meet, a variable has one or the other.
+    Helper { name: "Meets", code: "method m (I)V static\niload_0\nifeq other\nPART\nastore_1\ngoto both\nlabel other\nframe I\naconst_null\nastore_1\nlabel both\nframe I Lasks/Base;\nreturn\nend", lacks: "GONE" },
+    Helper { name: "Meets2", code: "method m (I)V static\niload_0\nifeq other\nPART\nastore_1\ngoto both\nlabel other\nframe I\naconst_null\nastore_1\nlabel both\nframe I Ljava/lang/Object;\nreturn\nend" },
+    // What it catches and what it throws has to be a `Throwable`.
+    Helper { name: "Catches", code: "method m ()V static\nlabel a\ninvokestatic java/lang/System.gc ()V\nlabel b\nreturn\nlabel no\nframe stack LTROUBLE;\npop\nreturn\ncatch a b no TROUBLE\nend", lacks: "TROUBLE" },
+    Helper { name: "Throws", code: "method m (LTROUBLE;)V static\naload_0\nathrow\nend", lacks: "TROUBLE" },
+    // An array of them is an array of others only if they are.
+    Helper { name: "Rows", code: "method m ()[Lasks/Base; static\niconst_1\nanewarray GONE\nareturn\nend", lacks: "GONE" },
+    // Those above it are looked through before it is.
+    Helper { name: "Below", above: "asks/Returns", code: "", lacks: "GONE" },
+    Helper { name: "Orphan", above: "GONE", code: "", lacks: "GONE" },
+    // One of CraftBukkit's by a version's name.
+    Helper { name: "Older", code: "method m (LOLD;)V static\naload_0\ninvokestatic asks/Older.take (Lasks/Base;)V\nreturn\nend\nmethod take (Lasks/Base;)V static\nreturn\nend", lacks: "OLD" },
+    // A library can bring one of these as the plugin runs, and another plugin the next, so they're left to fail where the code
+    // gets to it.
+    Helper { name: "Brought", code: "method m ()Lasks/Base; static\nnew NOBODYS\ndup\ninvokespecial NOBODYS.<init> ()V\nareturn\nend" },
+    Helper { name: "Keyed", code: "method m ()Lasks/Base; static\nnew keys/Key\ndup\ninvokespecial keys/Key.<init> ()V\nareturn\nend" },
+    // One that's only listed, and one that Java can use.
+    Helper { name: "Listed", code: "method m ()Lasks/Base; static\nPART\nareturn\nend", lacks: "GONE" },
+    Helper { name: "Whole", above: "asks/Base", code: "method m ()Lasks/Base; static\nnew asks/Whole\ndup\ninvokespecial asks/Whole.<init> ()V\nareturn\nend\nmethod <init> ()V public\naload_0\ninvokespecial asks/Base.<init> ()V\nreturn\nend" },
+]
+
+const DRIVER: str = #"
+import code.{plugin_makers, start}
+import jrt.plugins
+
+fn main() {
+    var vm = start()
+    _ = plugins.make_all(mut vm, plugin_makers(), ORDER)
+    plugins.load_all(mut vm)
+    plugins.enable_all(mut vm)
+    for line in vm.host.done {
+        if line.contains("[STDOUT] ") {
+            println(line[(line.find("[STDOUT] ") ?? 0) + 9..])
+        }
+    }
+}
+"#
+
+fn said(out: Output) -> String {
+    return "{out.text()}{out.error_text()}"
+}
+
+fn check(out: Output, what: String) -> String {
+    assert(out.status.success(), "{what}: {out.status}\n{said(out)}")
+    return out.text()
+}
+
+// The code or the class of a line above, with the names of the classes in it.
+fn named(text: str) -> String {
+    let whole = text.replace("PART", "new GONE\ndup\ninvokespecial GONE.<init> ()V")
+    return whole.replace("GONE", GONE).replace("TROUBLE", TROUBLE).replace("OLD", OLD).replace("NOBODYS", NOBODYS)
+}
+
+fn asks() -> String {
+    var (calls, tries, helpers) = (String(), String(), String())
+    for h in HELPERS {
+        if h.name != "Listed" {
+            calls.push_str("invokestatic asks/Main.try{h.name} ()V\n")
+            // The second time says the same.
+            if h.name == "Returns" { calls.push_str("invokestatic asks/Main.try{h.name} ()V\n") }
+            tries.push_str(TRY.replace("NAME", h.name).trim())
+            tries.push_str("\n")
+        }
+        let code = named(h.code)
+        helpers.push_str("\n")
+        helpers.push_str(HELPER.replace("NAME", h.name).replace("ABOVE", named(h.above)).replace("CODE\n", if code.is_empty() { String() } else { "{code}\n" }).trim())
+    }
+    calls.push_str("invokestatic asks/Main.looks ()V")
+    return "{ASKS.replace("CALLS", calls).replace("TRIES", "{tries}{LOOKS.trim()}")}{helpers}"
+}
+
+// What Java says of each.
+fn told() -> List<String> {
+    var out: List<String> = []
+    for h in HELPERS {
+        if h.name == "Listed" {
+            continue
+        }
+        if h.lacks.is_empty() {
+            out.push("{h.name} begins")
+            out.push("{h.name}: ready")
+            continue
+        }
+        for _ in 0..(if h.name == "Returns" { 2 } else { 1 }) {
+            out.push("{h.name}: java.lang.NoClassDefFoundError: {named(h.lacks)}")
+        }
+    }
+    out.push("Listed: java.lang.NoClassDefFoundError: {GONE}")
+    return out
+}
+
+/// What the plugins in `jars` say as they start, natively and as WebAssembly.
+fn starts(calx: String, converter: String, jars: List<String>, order: str, out: String) -> List<String> {
+    var words: List<String> = ["--calx"]
+    words.extend(jars.copy())
+    words.push(out.copy())
+    let shown = check(Command.new(converter.copy()).args(words).output()!, "it isn't converted")
+    assert(shown.contains("0 missing calls"), "{shown}")
+    // The one below another is told of with that one.
+    var lost = 0
+    for h in HELPERS {
+        if h.name != "Below" and not h.lacks.is_empty() { lost += 1 }
+    }
+    assert(shown.contains("{lost} of its classes can't be used") and shown.contains("asks.Catches, for want of net.minecraft.ResourceLocationException"), "of {lost} it says\n{shown}")
+    for name in ["Null", "Brought", "Keyed", "Below"] {
+        assert(not shown.contains("asks.{name}, for want"), "{name}:\n{shown}")
+    }
+    let driver = DRIVER.replace("ORDER", order)
+    write_text(join(out.copy(), "drive.calx"), driver)!
+    write_text(join(out.copy(), "drive_wasm.calx"), "{driver}{HOOKS}")!
+    let native = check(Command.new(calx.copy()).arg("drive.calx").dir(out.copy()).output()!, "it doesn't run")
+    if has_wasm_ld() {
+        _ = check(Command.new(calx.copy()).args(["build", "--target", "wasm32", "drive_wasm.calx", "-o", "drive.wasm"]).dir(out.copy()).output()!, "it doesn't build for wasm32")
+        let runner = Runner.open()
+        let ran = runner.run(read(join(out, "drive.wasm"))!, ["main"])
+        assert(ran[0].ok and ran[0].text == native, "as WebAssembly it says\n{ran[0].text}and natively\n{native}")
+        runner.close()
+    }
+    return native.trim().split("\n").map(|l| l.copy())
+}
+
+pub fn main() {
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let converter = build_converter(calx, dir)
+    let jars = join(dir.copy(), "jars")
+    make_dir_all(jars)!
+    var files: List<String> = []
+    for (name, text) in [("keys", String(KEYS)), ("asks", asks())] {
+        let file = join(jars.copy(), "{name}.jar")
+        write(file.copy(), jar_of(text))!
+        files.push(file)
+    }
+    let want = told()
+    // Whether the other plugin is there makes no difference.
+    let together = starts(calx.copy(), converter.copy(), files, "[\"Keys\", \"Asks\"]", join(dir.copy(), "all"))
+    assert(together == want, "with the other plugin it says\n{together.join("\n")}\nand not\n{want.join("\n")}")
+    let alone = starts(calx, converter, [files[1].copy()], "[\"Asks\"]", join(dir.copy(), "alone"))
+    assert(alone == want, "alone it says\n{alone.join("\n")}\nand not\n{want.join("\n")}")
+    remove_dir_all(dir)!
+    println("ok")
+}

@@ -28,13 +28,13 @@ import math.mth.{table_atan2, wrap_degrees as wrap_f32}
 import std.java.math.{atan2 as java_atan2}
 import world.analog_output.{slots_signal}
 import world.boat.{chest_read, slotted}
-import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, VEHICLE_PORTAL_DELAY, bool_or, int_or, short_or}
+import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, VEHICLE_PORTAL_DELAY, stays_invisible, bool_or, int_or, short_or}
 import world.callbacks.{BLOCK_MINECART}
 import world.collision.{Aabb, CollisionBlocks}
 import world.damage.{BYPASSES_INVULNERABILITY, DamageTypes, IS_EXPLOSION, IS_FIRE}
 import world.living.{Blast}
 import world.loot.{nonliving_snapshot}
-import world.entity_data.{BOOLEAN, AIR_SUPPLY, CART_COMMAND, CART_DISPLAY_BLOCK, CART_DISPLAY_OFFSET, CART_FUEL, CART_LAST_OUTPUT, COMPONENT, STRING, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value, minecart_data}
+import world.entity_data.{BOOLEAN, AIR_SUPPLY, CART_COMMAND, CART_DISPLAY_BLOCK, CART_DISPLAY_OFFSET, CART_FUEL, CART_LAST_OUTPUT, COMPONENT, STRING, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, INVISIBLE_FLAG, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value, minecart_data}
 import world.item_tracker.{CartStep}
 import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, Inside, LAVA_IGNITE, Movement, Rain, Told, Touched, bubble_open_above, fluid_effects, inside_check_cached, touch_block_with}
 import world.pos.{BlockPos}
@@ -178,6 +178,16 @@ pub struct CartTicked {
     pub paused: bool = false
 }
 
+/// How a minecart goes: its top speed in blocks a tick, half in water, whether it slows sooner with
+/// nobody in it, and what a tick leaves of its motion in the air and on the ground off the rails, each
+/// the game's own where there's none (CAL-2835).
+pub struct CartGoing {
+    pub most: f64? = none
+    pub slows_empty: bool = true
+    pub flying: (f64, f64, f64)? = none
+    pub derailed: (f64, f64, f64)? = none
+}
+
 /// A minecart.
 pub struct Minecart {
     /// What every entity has, `world.body`'s; and its values, `Entity`'s and its own.
@@ -206,6 +216,8 @@ pub struct Minecart {
     /// them (CAL-315).
     pub experimental: bool = false
     pub max_cart_speed: i32 = 8
+    /// How it goes where a plugin says so (CAL-2835).
+    pub going: Box<CartGoing>? = none
     /// The steps of its way since its tracker last sent them, `lerpSteps`.
     pub lerp_steps: List<CartStep> = List<CartStep>()
     /// Where it was after each move of its own this tick, for its level to take in what's about it
@@ -291,12 +303,20 @@ pub struct Minecart {
     pub ignited_cause: i32 = -1
     pub tnt_explodes: bool = true
     pub primed_now: bool = false
+    /// Whether it went in its own blast, for what plugins are told of why it's gone (CAL-2839).
+    pub blew_up: bool = false
+    /// Whether a plugin keeps the damage about to come from breaking it (CAL-2835).
+    pub spared: bool = false
     pub blasts: List<Blast> = List<Blast>()
     /// Where a fall that blew it up came among what it did, so many of its acts and of its
     /// tick's sounds before it, for its level to set its blast off there, before its `HIT_GROUND`
     /// (CAL-1208).
     pub blast_before: (usize, usize)? = none
     /// What its tick had its level do, each after so many of the tick's sounds.
+    /// Whether plugins are asked each time fire lights it, as its level says each tick: on a server that does as Paper (CAL-2839).
+    pub asks_burn: bool = false
+    /// Whether its level deals the hurts of its own tick, as plugins are asked of them first (CAL-2839).
+    pub asks_hurt: bool = false
     pub acted: List<Acted> = List<Acted>()
     pub acted_after: List<usize> = List<usize>()
     // Whether its command block's command is to run now, as it came onto a powered activator
@@ -345,6 +365,19 @@ impl Minecart {
         return c
     }
 
+    /// The damage it has taken so far, or none where damage of the kind `kind` doesn't hurt it.
+    pub fn wear(self, types: DamageTypes, kind: i32, creative: bool) -> f32? {
+        if self.body.removed or (self.body.is_invulnerable() and not types.is(kind, BYPASSES_INVULNERABILITY) and not creative) { return none }
+        return some(self.data.float(VEHICLE_DAMAGE))
+    }
+
+    /// Whether it's a TNT minecart that damage of the kind `kind` sets off, `damageSourceIgnitesTnt`:
+    /// by a projectile only one that's `fired`, burning.
+    pub fn lights(self, types: DamageTypes, kind: i32, fired: bool?) -> bool {
+        if not self.is_tnt() { return false }
+        return fired ?? (types.is(kind, IS_FIRE) or types.is(kind, IS_EXPLOSION))
+    }
+
     /// Whether it's a TNT minecart, `MinecartTNT`.
     pub fn is_tnt(self) -> bool {
         return self.kind_id == KIND_TNT
@@ -383,13 +416,22 @@ impl Minecart {
     // is on, a blast of its power and 1.5 of its speed's factor more for each of its speed to 5, a
     // draw of its random, then it's gone, `discard`, after; else gone where it's primed.
     fn explode(mut self, speed_sqr: f64) {
+        var power = 0.0f32
         if self.tnt_explodes {
             let speed = speed_sqr.sqrt().min(5.0)
-            let power = f32.nearest(f64(self.power_base) + f64(self.speed_factor) * self.body.random.next_double() * 1.5 * speed)
+            power = f32.nearest(f64(self.power_base) + f64(self.speed_factor) * self.body.random.next_double() * 1.5 * speed)
+        }
+        self.explode_with(power)
+    }
+
+    /// `explode` with a blast as strong as `power`, for a plugin (CAL-2839).
+    pub fn explode_with(mut self, power: f32) {
+        if self.tnt_explodes {
             let (x, y, z) = (self.body.x, self.body.y, self.body.z)
             let snap = nonliving_snapshot(String("minecraft:tnt_minecart"), self.body, self.saved(), none)
-            self.blasts.push(Blast { at: (x, y, z), x: x, y: y, z: z, power: power, portal: false, owner: self.ignited_by, silent: self.silent(), cart: true, rails: self.fuse > -1, name: self.body.custom_name_tag(), wet: self.body.in_water, cause_id: self.ignited_cause, loot: some(snap) })
+            self.blasts.push(Blast { at: (x, y, z), x: x, y: y, z: z, power: power, portal: false, owner: self.ignited_by, silent: self.silent(), cart: true, rails: self.fuse > -1, name: self.body.custom_name_tag(), wet: self.body.in_water, fire: self.body.blast_fire ?? false, cause_id: self.ignited_cause, loot: some(snap) })
             self.body.removed = true
+            self.blew_up = true
             if self.removed_pos == none {
                 self.removed_pos = some((self.body.x, self.body.y, self.body.z, self.body.y_rot, self.flipped))
             }
@@ -674,7 +716,10 @@ impl Minecart {
     // water, else half.
     fn max_speed(self) -> f64 {
         // `NewMinecartBehavior.getMaxSpeed`: the game rule's blocks a second, half in water.
-        let base = if self.experimental { f64(self.max_cart_speed) * (if self.body.in_water { 0.5 } else { 1.0 }) / 20.0 } else if self.body.in_water { 0.2 } else { 0.4 }
+        var base = if self.experimental { f64(self.max_cart_speed) * (if self.body.in_water { 0.5 } else { 1.0 }) / 20.0 } else if self.body.in_water { 0.2 } else { 0.4 }
+        if let own_way = self.going {
+            if let most = own_way.value.most { base = if self.body.in_water { most / 2.0 } else { most } }
+        }
         if self.is_furnace() {
             return if self.body.in_water { base * 0.75 } else { base * 0.5 }
         }
@@ -779,7 +824,19 @@ impl Minecart {
         if not self.body.removed and not self.body.passengers.is_empty() {
             return 0.997
         }
+        if let own_way = self.going { if not own_way.value.slows_empty { return 0.997 } }
         return if self.experimental { 0.975 } else { 0.96 }
+    }
+
+    // Slows it on the ground off the rails, or in the air, by what a tick leaves it.
+    fn slow_off(mut self, in_air: bool) {
+        let half = 0.5
+        let drag = f64(0.95f32)
+        var by = if in_air { (drag, drag, drag) } else { (half, half, half) }
+        if let own_way = self.going { by = (if in_air { own_way.value.flying } else { own_way.value.derailed }) ?? by }
+        self.body.vx = self.body.vx * by.0
+        self.body.vy = self.body.vy * by.1
+        self.body.vz = self.body.vz * by.2
     }
 
     /// Its tick among `blocks`, as `tickNonPassenger` and `AbstractMinecart.tick` run it, in a
@@ -953,7 +1010,7 @@ impl Minecart {
             self.body.ignite_for(300)
             _ = self.body.set_frozen(0)
             self.data.set(TICKS_FROZEN, Value.Number(0))
-            let burned = self.hurt(types, types.id("lava"), 4.0f32, false, drops, none, EventSource {}, none, sounds.len(), -1)
+            let burned = self.hurt_own(types, types.id("lava"), 4.0f32, drops, true, sounds.len())
             self.show_primed(mut sounds)
             if burned and not self.silent() {
                 let pitch = 2.0f32 + self.body.random.next_float() * 0.4f32
@@ -1084,7 +1141,7 @@ impl Minecart {
                 c.advance(i.step)
                 match touch_block_with(f, t.inside, i, mut c, false, false, self.body.on_ground, self.body.y) {
                     Touched.Cactus => {
-                        _ = self.hurt(types, types.id("cactus"), 1.0f32, false, drops, none, EventSource {}, none, sounds.len(), -1)
+                        _ = self.hurt_own(types, types.id("cactus"), 1.0f32, drops, false, sounds.len())
                         self.show_primed(mut sounds)
                     },
                     Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
@@ -1161,7 +1218,9 @@ impl Minecart {
                         _ = self.body.extras.remove("TicksFrozen")
                         self.data.set(TICKS_FROZEN, Value.Number(0))
                     } else if kind == FIRE_IGNITE {
+                        let had = self.body.fire
                         if self.body.fire_ignite(false, 0) {
+                            if self.asks_burn { self.act(Acted.Burns(had.max(0).min(158)), sounds.len()) }
                             _ = self.body.extras.remove("TicksFrozen")
                             self.data.set(TICKS_FROZEN, Value.Number(0))
                         }
@@ -1178,11 +1237,11 @@ impl Minecart {
                     }
                 },
                 BlockEffect.InFire(amount) => {
-                    _ = self.hurt(types, types.id("in_fire"), amount, false, drops, none, EventSource {}, none, sounds.len(), -1)
+                    _ = self.hurt_own(types, types.id("in_fire"), amount, drops, false, sounds.len())
                     self.show_primed(mut sounds)
                 },
                 BlockEffect.LavaHurt => {
-                    let burned = self.hurt(types, types.id("lava"), 4.0f32, false, drops, none, EventSource {}, none, sounds.len(), -1)
+                    let burned = self.hurt_own(types, types.id("lava"), 4.0f32, drops, true, sounds.len())
                     self.show_primed(mut sounds)
                     if burned and not self.silent() {
                         let pitch = 2.0f32 + self.body.random.next_float() * 0.4f32
@@ -1404,11 +1463,7 @@ impl Minecart {
         let most = self.max_speed()
         self.body.vx = clamp(self.body.vx, -most, most)
         self.body.vz = clamp(self.body.vz, -most, most)
-        if self.body.on_ground {
-            self.body.vx = self.body.vx * 0.5
-            self.body.vy = self.body.vy * 0.5
-            self.body.vz = self.body.vz * 0.5
-        }
+        if self.body.on_ground { self.slow_off(false) }
         let old_y = self.body.y
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
         // `AbstractMinecart.move` (`AbstractMinecart.java:414-431`, 26.4):
@@ -1426,12 +1481,7 @@ impl Minecart {
             self.body.check_fall_now(f, t, blocks, fall_dy)
             self.moved_acts(f, m, t, blocks, mut sounds)
         }
-        if not self.body.on_ground {
-            let drag = f64(0.95f32)
-            self.body.vx = self.body.vx * drag
-            self.body.vy = self.body.vy * drag
-            self.body.vz = self.body.vz * drag
-        }
+        if not self.body.on_ground { self.slow_off(true) }
     }
 
     // `OldMinecartBehavior.moveAlongTrack` on the rail `state` at rx, ry, rz.
@@ -1642,11 +1692,12 @@ impl Minecart {
         // `MinecartTNT.destroy`, burning 0 to 38 ticks. Dealt by a projectile, only one on fire
         // sets it off, whatever the damage, `damageSourceIgnitesTnt`; a wither skull never is,
         // `WitherSkull.isOnFire`, so its hit and its explosion break it (CAL-700, CAL-1290).
-        let lights = match fired {
-            some(burning) => burning,
-            none => types.is(kind, IS_FIRE) or types.is(kind, IS_EXPLOSION),
+        let ignites = self.lights(types, kind, fired)
+        if self.spared {
+            self.spared = false
+            self.data.set(VEHICLE_DAMAGE, Value.Float(40.0f32))
+            return true
         }
-        let ignites = self.is_tnt() and lights
         if self.is_tnt() and (ignites or (not creative and damage > 40.0f32)) {
             let speed = self.body.vx * self.body.vx + self.body.vz * self.body.vz
             if ignites or speed >= f64(0.01f32) {
@@ -1730,6 +1781,13 @@ impl Minecart {
         if not met.is_empty() {
             self.act(Acted.Met(met), heard)
         }
+    }
+
+    // A hurt of its own tick, by lava where `lava`. Whether it's hurt now: not where its level deals it.
+    fn hurt_own(mut self, types: DamageTypes, kind: i32, amount: f32, drops: bool, lava: bool, heard: usize) -> bool {
+        if not self.asks_hurt { return self.hurt(types, kind, amount, false, drops, none, EventSource {}, none, heard, -1) }
+        if not self.body.removed { self.act(Acted.Hurts((kind, amount, lava)), heard) }
+        return false
     }
 
     fn act(mut self, a: own Acted, heard: usize) {
@@ -1837,6 +1895,7 @@ impl Minecart {
         self.data.set(SILENT, Value.Bool(bool_or(tag, "Silent")))
         self.data.set(NO_GRAVITY, Value.Bool(self.body.no_gravity))
         self.data.set_flag(SHARED_FLAGS, GLOWING_FLAG, bool_or(tag, "Glowing"))
+        if stays_invisible(tag) { self.data.set_flag(SHARED_FLAGS, INVISIBLE_FLAG, true) }
         self.data.set(TICKS_FROZEN, Value.Number(int_or(tag, "TicksFrozen", 0)))
         // The block it shows as it's written, until `show_display` has it read with
         // `BlockState.CODEC` (CAL-495).
@@ -2558,19 +2617,10 @@ impl Minecart {
         let most = self.max_speed()
         self.body.vx = clamp(self.body.vx, -most, most)
         self.body.vz = clamp(self.body.vz, -most, most)
-        if self.body.on_ground {
-            self.body.vx = self.body.vx * 0.5
-            self.body.vy = self.body.vy * 0.5
-            self.body.vz = self.body.vz * 0.5
-        }
+        if self.body.on_ground { self.slow_off(false) }
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
         self.move_new(f, m, t, blocks, vx, vy, vz, false, none, mut sounds, may_board)
-        if not self.body.on_ground {
-            let drag = f64(0.95f32)
-            self.body.vx = self.body.vx * drag
-            self.body.vy = self.body.vy * drag
-            self.body.vz = self.body.vz * drag
-        }
+        if not self.body.on_ground { self.slow_off(true) }
     }
 }
 

@@ -149,6 +149,7 @@ Vad ett anrop till en plugins kommando returnerar när det inte misslyckades.
 | --- | --- | --- |
 | `done` | 0 | Det kördes, vilket varje annat värde från noll och uppåt också säger. |
 | `unknown` | 1313820229 | Kommandot finns inte för den som gav det, och servern svarar som för ett okänt kommando. Det är ett tal som ingen returnerar av misstag. |
+| `threw` | 1414025815 | Ett undantag kom ut ur det. Den som gav det yttersta kommandot som körs får veta att det misslyckades, med det anropet gav ut som orsak, och det som fortfarande väntar i kön släpps, som när ett av spelets egna kommandon kastar ett undantag. |
 
 ### PermissionDefault
 
@@ -276,6 +277,8 @@ Typerna av asynkrona socketar.
 | `tcp` | 0 | En TCP-anslutning. |
 | `udp` | 1 | En UDP-socket. |
 | `websocket` | 2 | En WebSocket-anslutning. |
+| `tls` | 3 | En TCP-anslutning krypterad med TLS, till en server vars certifikat alltid kontrolleras. Certifikat i PEM efter en radbrytning i adressen används i stället för systemets. |
+| `dns` | 4 | Ingen socket utan en fråga till DNS, som ett enda resultat svarar på. Adressen är `KIND NAME`, som `SRV _minecraft._tcp.example.net`, och IP-adressen till en namnserver kan stå efter den, med eller utan port. `KIND` är `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SRV` eller `TXT`, eller `HOST` för de adresser systemet har för ett namn. `data` har posterna, var och en på en egen rad, som `0 5 25566 mc.example.net.`, eller ingenting när det inte finns några. Felet är `NXDOMAIN` när namnet inte finns. |
 
 ### ProtocolState
 
@@ -331,6 +334,7 @@ Varför värden anropar en plugins `calcite_v1_on_call`. Eventuell indata läses
 | `service_undo` | 13 | Ett tjänsteanrop som valt att delta ångrades. Levereras efter att det yttersta anropet slutat, i anropets omfång, med det ursprungliga tjänstehandtaget och indata. |
 | `frame` | 14 | En rå protokollram på en anslutning som den här pluginen gjort anspråk på med `connection_translate`, eller dess besked om stängning eller godkänd inloggning. `target` packar protokolltillståndet (`target & 0xFF`), `FrameDirection` (`(target >> 8) & 0xFF`: 0 till servern, 1 till klienten, 2 stängd, 3 godkänd) och paket-id:t på tråden (`target >> 16`, eller 0 vid `closed` och `accepted`). Indata (`packet_read` eller `invocation_input`) är paketets kropp utan dess längd eller paket-id, tom vid `closed`, eller den färdiga NBT-profilen vid `accepted`. Använd `packet_cancel` för att släppa, `packet_replace` för att behålla samma paket-id med en ny kropp, `frame_replace` för att ändra både paket-id och kropp, och `frame_emit` för att skicka extra ramar i endera riktningen (bara `clientbound` vid `accepted`). Vid `closed` är anropet skrivskyddat. Om ett `frame`-anrop misslyckas eller får en trap stänger Calcite säkert och kopplar från klienten. |
 | `live` | 15 | Ett anrop till pluginens liveinstans. Målet är en `LiveCall` och indata är det som anropet anger. |
+| `between` | 16 | Servern har tid mellan två tick, och något kom av pluginens åtgärder eller så bad den om det här anropet med `between_ask`. Bara för en plugin med `between_ticks = true` i sin `plugin.toml`. Målet är 0 och det finns ingen indata. Det som kom lämnades över precis innan, varje resultat till sitt återanrop. `between_left` säger hur mycket längre anropet får hålla på. |
 
 ### LiveCall
 
@@ -454,6 +458,30 @@ Vad `event_flags` säger om den aktuella händelsen. En bitmängd.
 | `writable` | 2 | Hanteraren kan ändra minst ett av dess fält. `event_set_field` kan ändå neka ett annat, som en `block_break`s `drops` när en del har spawnat. |
 | `cancelled` | 4 | Den är hittills avbruten, som `event_cancelled` säger. |
 
+### EventLevel
+
+När en plugin hör en händelse bland andra pluginer, för `event_levels`. Alla sex kan ändra och avbryta utfallet. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `first` | 1 | Först av alla. |
+| `early` | 2 | Samtidigt som `early` i `Priority`. |
+| `normal` | 4 | Samtidigt som `normal` i `Priority`. |
+| `late` | 8 | Samtidigt som `late` i `Priority`. |
+| `last` | 16 | Efter `late`. |
+| `monitor` | 32 | Efter alla de andra, men före `observe` i `Priority`. |
+
+### EntityTypeFlag
+
+Vad `entity_type_flags` säger om en entitetstyp. Fler bitar kan tillkomma, så bortse från dem du inte känner till. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `summon` | 1 | `/summon` och `entity_spawn` kan spawna den. |
+| `fire_immune` | 2 | Eld och lava skadar den inte. |
+| `far` | 4 | Den spawnar oavsett hur långt borta spelarna är. |
+| `peaceful` | 8 | Den kan finnas i en värld på fredligt. |
+
 ### ParticleFlag
 
 Hur `particle_show` visar en partikel. En bitmängd.
@@ -572,6 +600,8 @@ Varför en spelare teleporteras utanför återuppståndelse.
 | `portal` | 2 | Resa genom en portal. |
 | `ender_pearl` | 3 | En enderpärla som landar. |
 | `chorus_fruit` | 4 | Äter en chorusfrukt. |
+| `dismount` | 5 | Kliver av det de red på, dit de då hamnar. Skickas bara medan ett plugin med `follows = "paper"` körs. |
+| `exit_bed` | 6 | Kliver ur en säng, dit de då står. Skickas bara medan ett plugin med `follows = "paper"` körs. |
 
 ### GameModeCause
 
@@ -717,16 +747,6 @@ Stegen i chunkgenereringen som en leverantör av världsgenerering kan ersätta 
 | `initial_mobs` | 6 | Spawnar chunkens första mobbar. En omslutning kan behålla eller undertrycka vanillas spawning och lägga till entiteter, men kan inte granska eller skriva om vanillas mobbar. |
 | `complete` | 9 | Skapar en oberoende chunk från luft med biomer och terrängdetaljer. Calcite beräknar höjdkartor. Verktygen hoppar över den första spawningen av mobbar i vanilla och jämför entiteterna som generatorn ger. Bara i generatorverktygen. |
 | `carvers` | 11 | Hugger ut grottor och raviner. Körs bara skilt från `surface_and_carvers` när det finns ett anspråk på steget. |
-
-### VanillaPart
-
-Det ett steg i världsgenereringen kan låta vanilla placera runt sitt eget arbete. En bitmängd.
-
-| Värde | Nummer | Betydelse |
-| --- | --- | --- |
-| `structures` | 1 | Delarna av de strukturer som når in i chunken. |
-| `features` | 2 | Features från biomen i chunken. |
-| `carvers` | 4 | Grottor och raviner, bara i `surface_and_carvers`. |
 
 ### PathType
 
@@ -1170,24 +1190,38 @@ Volymreglaget en klient spelar ett ljud under.
 | `voice` | 9 | Röster och tal. |
 | `ui` | 10 | Gränssnittet. |
 
-### ProjectilePhase
+### ChunkLayer
 
-Vad spelaren ska göra med föremålet.
-
-| Värde | Nummer | Betydelse |
-| --- | --- | --- |
-| `load` | 0 | Ladda ett armborst. |
-| `launch` | 1 | Avfyra en salva eller skicka i väg en enskild projektil. |
-
-### FishingHookState
-
-Vad fiskekroken gör.
+Vad `chunk_layer` läser av en chunk.
 
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
-| `flying` | 0 | Kroken är i luften. |
-| `hooked` | 1 | Kroken har fastnat i en entitet. |
-| `bobbing` | 2 | Kroken guppar i vattnet. |
+| `biomes` | 0 | Biomen. |
+| `sky_light` | 1 | Ljuset från himlen. |
+| `block_light` | 2 | Ljuset från block. |
+| `blocks` | 3 | Blocken. |
+
+### AccessList
+
+En lista som säger vem som får gå med, eller vad de får göra.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `operators` | 0 | Operatörerna. |
+| `whitelist` | 1 | Vitlistan. |
+| `bans` | 2 | De bannlysta spelarna. |
+| `ip_bans` | 3 | De bannlysta IP-adresserna. |
+
+### AsyncWaitEnd
+
+Vad som avslutade en `async_wait`.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `result` | 0 | En av pluginens åtgärder har ett resultat, eller en socket ett meddelande. |
+| `time_up` | 1 | Inget kom under tiden som begärdes. |
+| `limit` | 2 | Inget kom under tiden som servern har för det. |
+| `nothing` | 3 | Ingen av pluginens åtgärder pågår, så inget kan komma. |
 
 ### LiveRaidStatus
 
@@ -1216,31 +1250,6 @@ Varför en spelare lämnade servern.
 | `replaced` | 6 | Samma konto loggade in igen, här eller på en annan server i nätverket. |
 | `idle` | 7 | Spelaren var inaktiv längre än servern tillåter. |
 
-### FishingHookProgress
-
-En förändring medan fiskekroken flyter i vattnet. Senare versioner kan lägga till fler.
-
-| Värde | Nummer | Betydelse |
-| --- | --- | --- |
-| `lured` | 0 | En fisk börjar närma sig kroken. |
-| `bite` | 1 | En fisk nappar. Spelaren kan veva in den. |
-| `missed` | 2 | Fisken släppte taget innan spelaren vevade in den. |
-
-### HealSource
-
-Vad som återställer hälsan i `entity_heal`. Senare versioner kan lägga till fler.
-
-| Värde | Nummer | Betydelse |
-| --- | --- | --- |
-| `regeneration` | 0 | Regenereringseffekten ger entiteten hälsa tillbaka. |
-| `passive` | 1 | En mobb återfår hälsa på egen hand. |
-| `wither_spawn` | 2 | En wither återfår hälsa när den dyker upp. |
-| `instant_effect` | 3 | En omedelbar effekt återställer hälsan. |
-| `peaceful` | 4 | En spelare återfår hälsa för att svårighetsgraden är inställd på Fridfull. |
-| `food` | 5 | En spelare återfår hälsa genom mat eller mättnad. |
-| `interaction` | 6 | En spelare matar eller reparerar en mobb. |
-| `wither_skull` | 7 | En witherskalle dödar en entitet och ger skytten hälsa tillbaka. |
-
 ### LiveExplodeFlag
 
 Det som `flags` i `live_explode_with_source` består av. Senare versioner kan lägga till fler.
@@ -1258,47 +1267,6 @@ De två särskilda värdena för `ticks` i `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Återkallar den här pluginens begäran. |
 | `until_released` | 4294967295 | Gäller tills pluginen återkallar den. |
-
-### NetPayloadKind
-
-Orsaken till nätverksanropet. Senare versioner kan lägga till fler fall, men indata som redan har ett av dem behåller det.
-
-| Värde | Nummer | Betydelse |
-| --- | --- | --- |
-| `task_start` | 1 | En konfigurationsuppgift börjar. Indata listar de kanaler som klienten har anmält, åtskilda av NUL-byte. |
-| `task_reply` | 2 | En konfigurationsuppgift tar emot kanalen som en protokollsträng följd av nyttolasten. |
-| `login_declined` | 3 | Klienten avböjde en fråga vid inloggning. Indata är tomma. |
-| `login_reply` | 4 | Klienten besvarade en fråga vid inloggning. Nyttolasten kan vara tom. |
-| `config_payload` | 5 | En kanal tog emot data under konfigurationen utanför ägarens pågående uppgift. |
-| `play_payload` | 6 | En kanal tog emot data under spel. |
-
-### SoundFlag
-
-Det som `flags` i `SoundOptions` består av. En bitmängd.
-
-| Värde | Nummer | Betydelse |
-| --- | --- | --- |
-| `seed` | 1 | Använd `seed`, även noll. |
-| `inline` | 2 | Skicka hela definitionen, även för ett ljud som klienten känner till med ett ID. |
-| `range` | 4 | Använd `range`. Kräver `inline`. |
-
-### StatisticEdit
-
-En direkt ändring av en spelares statistik.
-
-| Värde | Nummer | Betydelse |
-| --- | --- | --- |
-| `set` | 1 | Ersätt räknarens värde med ett icke-negativt tal. |
-| `increase` | 2 | Lägg till ett positivt belopp. |
-| `decrease` | 3 | Dra av ett positivt belopp. |
-
-### LootAdd
-
-Vad `flags` i `loot_table_add` består av. En bitmängd.
-
-| Värde | Nummer | Betydelse |
-| --- | --- | --- |
-| `data_packs` | 1 | Lägg till poolerna även där ett av världens datapaket har tabellen. |
 
 ### LiveMobLink
 
@@ -1358,6 +1326,101 @@ Varför en varelse blir en annan i `entity_convert`. Senare versioner kan lägga
 | `zombification` | 5 | En piglin, piglinbuse eller hoglin var utanför Nether för länge. |
 | `growth` | 6 | Ett grodyngel växte upp. |
 | `shearing` | 7 | En svampko klipptes. |
+
+### NetPayloadKind
+
+Orsaken till nätverksanropet. Senare versioner kan lägga till fler fall, men indata som redan har ett av dem behåller det.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `task_start` | 1 | En konfigurationsuppgift börjar. Indata listar de kanaler som klienten har anmält, åtskilda av NUL-byte. |
+| `task_reply` | 2 | En konfigurationsuppgift tar emot kanalen som en protokollsträng följd av nyttolasten. |
+| `login_declined` | 3 | Klienten avböjde en fråga vid inloggning. Indata är tomma. |
+| `login_reply` | 4 | Klienten besvarade en fråga vid inloggning. Nyttolasten kan vara tom. |
+| `config_payload` | 5 | En kanal tog emot data under konfigurationen utanför ägarens pågående uppgift. |
+| `play_payload` | 6 | En kanal tog emot data under spel. |
+
+### SoundFlag
+
+Det som `flags` i `SoundOptions` består av. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `seed` | 1 | Använd `seed`, även noll. |
+| `inline` | 2 | Skicka hela definitionen, även för ett ljud som klienten känner till med ett ID. |
+| `range` | 4 | Använd `range`. Kräver `inline`. |
+
+### StatisticEdit
+
+En direkt ändring av en spelares statistik.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `set` | 1 | Ersätt räknarens värde med ett icke-negativt tal. |
+| `increase` | 2 | Lägg till ett positivt belopp. |
+| `decrease` | 3 | Dra av ett positivt belopp. |
+
+### LootAdd
+
+Vad `flags` i `loot_table_add` består av. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `data_packs` | 1 | Lägg till poolerna även där ett av världens datapaket har tabellen. |
+
+### ProjectilePhase
+
+Vad spelaren ska göra med föremålet.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `load` | 0 | Ladda ett armborst. |
+| `launch` | 1 | Avfyra en salva eller skicka i väg en enskild projektil. |
+
+### FishingHookState
+
+Vad fiskekroken gör.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `flying` | 0 | Kroken är i luften. |
+| `hooked` | 1 | Kroken har fastnat i en entitet. |
+| `bobbing` | 2 | Kroken guppar i vattnet. |
+
+### FishingHookProgress
+
+En förändring medan fiskekroken flyter i vattnet. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `lured` | 0 | En fisk börjar närma sig kroken. |
+| `bite` | 1 | En fisk nappar. Spelaren kan veva in den. |
+| `missed` | 2 | Fisken släppte taget innan spelaren vevade in den. |
+
+### HealSource
+
+Vad som återställer hälsan i `entity_heal`. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `regeneration` | 0 | Regenereringseffekten ger entiteten hälsa tillbaka. |
+| `passive` | 1 | En mobb återfår hälsa på egen hand. |
+| `wither_spawn` | 2 | En wither återfår hälsa när den dyker upp. |
+| `instant_effect` | 3 | En omedelbar effekt återställer hälsan. |
+| `peaceful` | 4 | En spelare återfår hälsa för att svårighetsgraden är inställd på Fridfull. |
+| `food` | 5 | En spelare återfår hälsa genom mat eller mättnad. |
+| `interaction` | 6 | En spelare matar eller reparerar en mobb. |
+| `wither_skull` | 7 | En witherskalle dödar en entitet och ger skytten hälsa tillbaka. |
+
+### VanillaPart
+
+Det ett steg i världsgenereringen kan låta vanilla placera runt sitt eget arbete. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `structures` | 1 | Delarna av de strukturer som når in i chunken. |
+| `features` | 2 | Features från biomen i chunken. |
+| `carvers` | 4 | Grottor och raviner, bara i `surface_and_carvers`. |
 
 ## Layouter {#layouts}
 
@@ -1468,19 +1531,6 @@ En chunksektion på 16x16x16 i mängd: blocktillstånds-id:n vid körning och bi
 | `biomes` | `u32[64]` | 16384 | Biomernas id:n vid körning per cell på 4x4x4, på index `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Hur många tillstånd som inte är luft. Värden räknar om det vid skrivning. |
 | `reserved` | `u32` | 16644 | Noll. |
-
-### ClimatePoint
-
-Värdena som vanilla väljer biom efter. 48 byte, justerat till 8.
-
-| Fält | Typ | Förskjutning | Betydelse |
-| --- | --- | --- | --- |
-| `temperature` | `f64` | 0 | Temperatur. |
-| `humidity` | `f64` | 8 | Luftfuktighet. |
-| `continentalness` | `f64` | 16 | Kontinentalitet, lägre till havs och högre i inlandet. |
-| `erosion` | `f64` | 24 | Erosion, högre där marken är plattare. |
-| `depth` | `f64` | 32 | Djup under ytan. |
-| `weirdness` | `f64` | 40 | Weirdness, som väljer varianter av biom. |
 
 ### StageInfo
 
@@ -2170,6 +2220,44 @@ Det `data_folder_stat` hittade. 24 byte, justerat till 8.
 | `kind` | `u32` | 16 | En `DataFolderKind`. |
 | `reserved` | `u32` | 20 | Noll. |
 
+### BlockLook
+
+Hur ett block är där det står, förutom sitt tillstånd. 48 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Dess biom, en registerpost. |
+| `light` | `i32` | 8 | Det starkaste av ljuset från himlen och från block, 0 till 15, på natten som på dagen. |
+| `sky_light` | `i32` | 12 | Ljuset från himlen. |
+| `block_light` | `i32` | 16 | Ljuset från block. |
+| `power` | `u32` | 20 | Redstonesignalen blocket ger mot varje sida, fyra bitar var: ner, upp, norr, söder, väster och öster. |
+| `around` | `u32` | 24 | Signalen blocket vid varje sida ger mot det här, på samma sätt. |
+| `direct_power` | `i32` | 28 | Den starkaste signalen som blocken runt om ger det direkt. |
+| `temperature` | `f32` | 32 | Hur varmt det är där. Det blir kallare med höjden. |
+| `downfall` | `f32` | 36 | Hur vått biomet är. |
+| `stands` | `u32` | 40 | 1 om tillståndet det frågades om kan stå där, annars 0. |
+| `working` | `u32` | 44 | För en behållare med lock, hur många spelare som har den öppen, och 65536 till medan ett plugin håller den öppen. För en flödare, 1 medan den är aktiv. För en klocka, två tal på 16 bitar: i den nedre halvan hur många tick den har skakat plus 1, i den övre hur många tick den har gett genklang plus 1, vart och ett 0 medan den inte gör det. 0 för alla andra block. |
+
+### AsyncWait
+
+Vad `async_wait` ledde till. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `op` | `u64` | 0 | Åtgärden, för `async_result`, eller 0 när inget kom. |
+| `waited_ms` | `u32` | 8 | Hur länge servern hölls upp, i millisekunder, som det spelats in i indataloggen. `server_now_millis` förblir vad den var. |
+| `end` | `u32` | 12 | En `AsyncWaitEnd`. |
+
+### DataFolderSpace
+
+Det `data_folder_space` hittade, allt i byte. 24 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `total` | `u64` | 0 | Hur stor disken är. |
+| `free` | `u64` | 8 | Hur mycket av den som är ledigt, inräknat det systemet håller undan för sig självt. |
+| `usable` | `u64` | 16 | Hur mycket av den servern kan fylla. |
+
 ### GameEventInfo
 
 Hur servern meddelar lyssnare om en spelhändelse. 8 byte, justerat till 4.
@@ -2192,6 +2280,39 @@ En angripares deltagande i räder i dess värld. 32 byte, justerat till 8.
 | `leader` | `u32` | 20 | 1 om angriparen leder den här vågen. En patrulledare behöver inte leda en våg. |
 | `active` | `u32` | 24 | 1 om räden är i gång. Värdet är 1 en stund efter att räden är över, och 0 medan rädens mitt inte är inläst. |
 | `can_join` | `u32` | 28 | 1 om varelsen får rekryteras. Hälsa, inaktiv tid och position spelar också roll. |
+
+### LiveRaid
+
+En räd i en värld. 64 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | Hur många tickar den har pågått. |
+| `id` | `i32` | 8 | Dess id i sin värld. Det kan vara noll. |
+| `raid_status` | `u32` | 12 | En `LiveRaidStatus`. |
+| `x` | `i32` | 16 | X för dess mitt. |
+| `y` | `i32` | 20 | Y för dess mitt. |
+| `z` | `i32` | 24 | Z för dess mitt. |
+| `omen` | `i32` | 28 | Dess omennivå, 0 till 5. |
+| `waves` | `i32` | 32 | Hur många vågor den har före bonusvågen. |
+| `spawned` | `i32` | 36 | Hur många vågor som har kommit, bonusvågen inräknad. |
+| `raiders` | `i32` | 40 | Hur många angripare som är med. |
+| `heroes` | `i32` | 44 | Hur många spelare `live_raid_heroes` ger. |
+| `health` | `f32` | 48 | Hälsan hos dess inlästa angripare sammanlagt. |
+| `started` | `u32` | 52 | 1 när den har börjat skicka vågor. |
+| `active` | `u32` | 56 | 1 så länge dess mitt är inläst. |
+| `bonus` | `u32` | 60 | 1 om den har en bonusvåg. |
+
+### BlockSignals
+
+Redstonesignalerna vid ett block. Varje fält har 4 bitar per sida, 0 till 15: ner i de 4 lägsta, sedan upp, norr, söder, väster och öster. 16 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | Vad blocket på varje sida ger det här. |
+| `direct` | `u32` | 4 | Vad blocket på varje sida driver det här direkt med, som en repeterare gör med blocket framför sig. |
+| `given` | `u32` | 8 | Vad det här blocket ger blocket på varje sida. |
+| `dust` | `u32` | 12 | Styrkan hos redstonedammet på varje sida, 0 för alla andra block. |
 
 ### BlockConditions
 
@@ -2354,35 +2475,15 @@ Räknare och flaggor för ett bi före nästa tick. 24 byte, justerat till 4.
 | `anger_ticks` | `i32` | 16 | Tick av ilska, minst noll. Noll avslutar ilskan, och ett bi med AI släpper sitt mål vid nästa tick. |
 | `fields` | `u32` | 20 | Bitarna 1 ange tick utan nektar, 2 ange väntetid vid kupan, 4 ange antal grödor, 8 ange tick sedan sticket, 16 ange ilska, 32 ange nektar, 64 har nektar, 128 ange om biet har stuckit, 256 har stuckit. |
 
-### LiveRaid
+### ClimatePoint
 
-En räd i en värld. 64 byte, justerat till 8.
-
-| Fält | Typ | Förskjutning | Betydelse |
-| --- | --- | --- | --- |
-| `ticks` | `i64` | 0 | Hur många tickar den har pågått. |
-| `id` | `i32` | 8 | Dess id i sin värld. Det kan vara noll. |
-| `raid_status` | `u32` | 12 | En `LiveRaidStatus`. |
-| `x` | `i32` | 16 | X för dess mitt. |
-| `y` | `i32` | 20 | Y för dess mitt. |
-| `z` | `i32` | 24 | Z för dess mitt. |
-| `omen` | `i32` | 28 | Dess omennivå, 0 till 5. |
-| `waves` | `i32` | 32 | Hur många vågor den har före bonusvågen. |
-| `spawned` | `i32` | 36 | Hur många vågor som har kommit, bonusvågen inräknad. |
-| `raiders` | `i32` | 40 | Hur många angripare som är med. |
-| `heroes` | `i32` | 44 | Hur många spelare `live_raid_heroes` ger. |
-| `health` | `f32` | 48 | Hälsan hos dess inlästa angripare sammanlagt. |
-| `started` | `u32` | 52 | 1 när den har börjat skicka vågor. |
-| `active` | `u32` | 56 | 1 så länge dess mitt är inläst. |
-| `bonus` | `u32` | 60 | 1 om den har en bonusvåg. |
-
-### BlockSignals
-
-Redstonesignalerna vid ett block. Varje fält har 4 bitar per sida, 0 till 15: ner i de 4 lägsta, sedan upp, norr, söder, väster och öster. 16 byte, justerat till 4.
+Värdena som vanilla väljer biom efter. 48 byte, justerat till 8.
 
 | Fält | Typ | Förskjutning | Betydelse |
 | --- | --- | --- | --- |
-| `received` | `u32` | 0 | Vad blocket på varje sida ger det här. |
-| `direct` | `u32` | 4 | Vad blocket på varje sida driver det här direkt med, som en repeterare gör med blocket framför sig. |
-| `given` | `u32` | 8 | Vad det här blocket ger blocket på varje sida. |
-| `dust` | `u32` | 12 | Styrkan hos redstonedammet på varje sida, 0 för alla andra block. |
+| `temperature` | `f64` | 0 | Temperatur. |
+| `humidity` | `f64` | 8 | Luftfuktighet. |
+| `continentalness` | `f64` | 16 | Kontinentalitet, lägre till havs och högre i inlandet. |
+| `erosion` | `f64` | 24 | Erosion, högre där marken är plattare. |
+| `depth` | `f64` | 32 | Djup under ytan. |
+| `weirdness` | `f64` | 40 | Weirdness, som väljer varianter av biom. |

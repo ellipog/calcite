@@ -32,16 +32,17 @@ import nbt.tag.{Tag}
 import server.log.{Entry}
 import world.callbacks.{BLOCK_PROJECTILE}
 import world.arrow.{BlockStruck, OwnerView, Target, block_reacts_to, kept_can_break}
-import world.body.{Body, BodyFacts, EntitySound, PROJECTILE_AIR_DRAG, PROJECTILE_PORTAL_DELAY, bool_or, int_or}
+import world.body.{Body, BodyFacts, EntitySound, PROJECTILE_PORTAL_DELAY, stays_invisible, bool_or, int_or}
+import world.body.{PROJECTILE_AIR_DRAG}
 import world.uuids.{uuid_of, uuid_tag}
 import world.clip.{BlockHit, clip_including_border}
 import world.collision.{Aabb, CollisionBlocks}
 import random.legacy.{LegacyRandom}
 import world.currents.{height as fluid_height}
 import world.damage.{ShotAim}
-import world.entity_data.{AIR_SUPPLY, BITING, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, HOOKED_ENTITY, NO_GRAVITY, ON_FIRE_FLAG, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, hook_data, thrown_data}
+import world.entity_data.{AIR_SUPPLY, BITING, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, INVISIBLE_FLAG, HOOKED_ENTITY, NO_GRAVITY, ON_FIRE_FLAG, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, hook_data, thrown_data}
 import world.flowing.{is_source, liquid_of}
-import world.inside.{Acted, BlockEffect, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Movement, Rain, Touched, box_clip, bubble_open_above, fluid_effects, inside_check_cached, risen, touch_block_with}
+import world.inside.{Acted, BlockEffect, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, HOOK_BITES, HOOK_ESCAPED, HOOK_LURED, LAVA_IGNITE, Gateways, Movement, Rain, Touched, box_clip, bubble_open_above, fluid_effects, inside_check_cached, risen, touch_block_with}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource, Landing}
 import world.loot.{LootEntity, nonliving_snapshot}
@@ -106,6 +107,26 @@ pub struct Doser {
     pub projectile_fire: bool? = none
     /// Complete snapshot of the dosing entity for predicates/modifiers after removal (CAL-29).
     pub loot: LootEntity? = none
+}
+
+/// Whom a thrown potion does something to, as plugins had it: its effects, each with how strongly, and
+/// its water (CAL-2835).
+pub struct Splashed {
+    pub reached: List<(i32, f64)> = List<(i32, f64)>()
+    pub hurt: List<i32> = List<i32>()
+    pub put_out: List<i32> = List<i32>()
+    pub refreshed: List<i32> = List<i32>()
+}
+
+impl Splashed {
+    /// Those its water hurts or puts out, each once.
+    pub fn wet(self) -> List<i32> {
+        var out = self.hurt.copy()
+        for id in self.put_out {
+            if not out.contains(id) { out.push(id) }
+        }
+        return out
+    }
 }
 
 /// What a thrown potion hit, which its level splashes, `onHit` (D527): its ID, its UUID and its
@@ -180,6 +201,8 @@ pub struct PearlHit {
     pub ice_ball: bool = false
     /// Complete snapshot of the thrown item for predicates/modifiers after removal (CAL-29).
     pub loot: LootEntity? = none
+    /// The block it hit and its side, where plugins are to know, a bottle o' enchanting's (CAL-2835).
+    pub block: (i32, i32, i32, i32)? = none
 }
 
 /// What a firework rocket's stuck to, as its level found it (CAL-214): where it is, its motion,
@@ -235,6 +258,21 @@ pub struct ThrownHit {
     pub z: f64
     pub player: bool
     pub target_at: (f64, f64, f64)? = none
+}
+
+/// How a fishing hook waits for fish: the ticks till one's lured, those till it bites, and the angle it
+/// comes at, each drawn from the first to the last, whether its rod's lure shortens the first, and
+/// whether rain and the sky above count (CAL-2835).
+pub struct HookWaits {
+    pub least_wait: i32 = 100
+    pub most_wait: i32 = 600
+    pub least_bite: i32 = 20
+    pub most_bite: i32 = 80
+    pub least_angle: f32 = 0.0f32
+    pub most_angle: f32 = 360.0f32
+    pub lures: bool = true
+    pub sky: bool = true
+    pub rain: bool = true
 }
 
 /// A thrown potion or ender pearl.
@@ -306,6 +344,10 @@ pub struct ThrownItem {
     pub open_water: bool = true
     pub luck: i32 = 0
     pub lure: i32 = 0
+    /// How it waits for fish where a plugin says so (CAL-2835).
+    pub waits: Box<HookWaits>? = none
+    /// Whether plugins are asked as a fish bites, as its level says each tick (CAL-2839).
+    pub asks_bite: bool = false
     pub sprays: List<Spray> = List<Spray>()
     /// The player a pearl's among the pearls of, by their serial, which a respawn's new player
     /// has anew, `registerEnderPearl`, 0 for none (D580): the one throwing it, the one it's loaded
@@ -325,6 +367,8 @@ pub struct ThrownItem {
     /// to it, as a breeze turning it back, `LlamaSpit.tick`'s `movement` (CAL-863).
     pub spit_motion: (f64, f64, f64) = (0.0, 0.0, 0.0)
     /// What blocks did that its level's to do, with how many of its tick's sounds came before.
+    /// Whether plugins are asked each time fire lights it, as its level says each tick: on a server that does as Paper (CAL-2839).
+    pub asks_burn: bool = false
     pub acted: List<Acted> = List<Acted>()
     pub acted_after: List<usize> = List<usize>()
     // What it keeps to save as it was read, `can_break`.
@@ -1005,10 +1049,11 @@ impl ThrownItem {
     // one's lured.
     fn catching<B: CollisionBlocks + Rain>(mut self, f: Facts, blocks: B, bx: i32, by: i32, bz: i32, sky: bool, synced: mut LegacyRandom, sounds: mut List<EntitySound>) {
         var speed = 1
-        if self.body.random.next_float() < 0.25f32 and blocks.rains_on(bx, by + 1, bz) {
+        let waits = if let own_waits = self.waits { own_waits.value } else { HookWaits() }
+        if self.body.random.next_float() < 0.25f32 and waits.rain and blocks.rains_on(bx, by + 1, bz) {
             speed += 1
         }
-        if self.body.random.next_float() < 0.5f32 and not sky {
+        if self.body.random.next_float() < 0.5f32 and waits.sky and not sky {
             speed -= 1
         }
         if self.nibble > 0 {
@@ -1017,6 +1062,7 @@ impl ThrownItem {
                 self.until_lured = 0
                 self.until_hooked = 0
                 self.set_biting(false, mut synced)
+                if self.asks_bite { self.act(Acted.Bites(HOOK_ESCAPED), sounds.len()) }
             }
         } else if self.until_hooked > 0 {
             self.until_hooked -= speed
@@ -1037,18 +1083,11 @@ impl ThrownItem {
                     self.spray("minecraft:fishing", fx, fy, fz, 0, f64(pz), 0.01, f64(-px), 1.0, sounds.len())
                     self.spray("minecraft:fishing", fx, fy, fz, 0, f64(-pz), 0.01, f64(px), 1.0, sounds.len())
                 }
+            } else if self.asks_bite {
+                // Plugins are asked before anything's seen or heard of it, as recorded on Paper (CAL-2839).
+                self.act(Acted.Bites(HOOK_BITES), sounds.len())
             } else {
-                let a = self.body.random.next_float()
-                let b = self.body.random.next_float()
-                if not self.silent() {
-                    sounds.push(EntitySound { sound: String("entity.fishing_bobber.splash"), x: self.body.x, y: self.body.y, z: self.body.z, volume: 0.25f32, pitch: 1.0f32 + (a - b) * 0.4f32, source: NEUTRAL_SOURCE })
-                }
-                let (hx, y, hz) = (self.body.x, self.body.y + 0.5, self.body.z)
-                let w = f64(0.25f32)
-                self.spray("minecraft:bubble", hx, y, hz, 6, w, 0.0, w, f64(0.2f32), sounds.len())
-                self.spray("minecraft:fishing", hx, y, hz, 6, w, 0.0, w, f64(0.2f32), sounds.len())
-                self.nibble = self.body.random.next_int_between(20, 40)
-                self.set_biting(true, mut synced)
+                self.bites(mut synced, mut sounds)
             }
         } else if self.until_lured > 0 {
             self.until_lured -= speed
@@ -1072,12 +1111,41 @@ impl ThrownItem {
                 }
             }
             if self.until_lured <= 0 {
-                self.fish_angle = self.body.random.next_float() * 360.0f32 + 0.0f32
-                self.until_hooked = self.body.random.next_int_between(20, 80)
+                self.fish_angle = self.body.random.next_float() * (waits.most_angle - waits.least_angle) + waits.least_angle
+                self.until_hooked = self.body.random.next_int_between(waits.least_bite, waits.most_bite)
+                if self.asks_bite { self.act(Acted.Bites(HOOK_LURED), sounds.len()) }
             }
         } else {
-            self.until_lured = self.body.random.next_int_between(100, 600) - self.lure
+            self.until_lured = self.body.random.next_int_between(waits.least_wait, waits.most_wait) - (if waits.lures { self.lure } else { 0 })
         }
+    }
+
+    // The splash as a fish bites, its bubbles and wake about the hook and its bite for 20 to 40 ticks.
+    fn bites(mut self, synced: mut LegacyRandom, sounds: mut List<EntitySound>) {
+        let a = self.body.random.next_float()
+        let b = self.body.random.next_float()
+        if not self.silent() {
+            sounds.push(EntitySound { sound: String("entity.fishing_bobber.splash"), x: self.body.x, y: self.body.y, z: self.body.z, volume: 0.25f32, pitch: 1.0f32 + (a - b) * 0.4f32, source: NEUTRAL_SOURCE })
+        }
+        let (hx, y, hz) = (self.body.x, self.body.y + 0.5, self.body.z)
+        let w = f64(0.25f32)
+        self.spray("minecraft:bubble", hx, y, hz, 6, w, 0.0, w, f64(0.2f32), sounds.len())
+        self.spray("minecraft:fishing", hx, y, hz, 6, w, 0.0, w, f64(0.2f32), sounds.len())
+        self.nibble = self.body.random.next_int_between(20, 40)
+        self.set_biting(true, mut synced)
+    }
+
+    /// `bites` once plugins let it, at the level's time `time`, which its synced random is seeded with (CAL-2839).
+    pub fn bites_at(mut self, time: i64, sounds: mut List<EntitySound>) {
+        var synced = LegacyRandom.new(self.body.uuid.1 ^ time)
+        self.bites(mut synced, mut sounds)
+    }
+
+    /// The fish that would bite goes, as a plugin has it, and the next one is waited for as after any (CAL-2839).
+    pub fn lets_go(mut self) {
+        self.nibble = 0
+        self.until_lured = 0
+        self.until_hooked = 0
     }
 
     // Its bite set, `DATA_BITING`, where it changes: biting, it's pulled down 0.24 to 0.4 by its
@@ -1227,6 +1295,7 @@ impl ThrownItem {
         self.data.set(SILENT, Value.Bool(bool_or(tag, "Silent")))
         self.data.set(NO_GRAVITY, Value.Bool(self.body.no_gravity))
         self.data.set_flag(SHARED_FLAGS, GLOWING_FLAG, bool_or(tag, "Glowing"))
+        if stays_invisible(tag) { self.data.set_flag(SHARED_FLAGS, INVISIBLE_FLAG, true) }
         self.data.set(TICKS_FROZEN, Value.Number(int_or(tag, "TicksFrozen", 0)))
         // A fishing hook reads none of `Projectile`'s, its `readAdditionalSaveData` empty, so its
         // owner's what it had, none for one made from a tag (CAL-1137).
@@ -1485,12 +1554,17 @@ impl ThrownItem {
         if not did_hit {
             return none
         }
+        return some(self.splash_at(block, entity, target_at))
+    }
+
+    /// What it does as it hits that block or entity, or none, where it is.
+    pub fn splash_at(self, block: (i32, i32, i32, i32)?, entity: i32?, target_at: (f64, f64, f64)?) -> Splash {
         var name: Tag? = none
         if self.body.extras.contains("CustomName") {
             name = some(self.body.extras["CustomName"].copy())
         }
         let snap = nonliving_snapshot(String(self.type_name()), self.body, self.saved(), none)
-        return some(Splash { id: self.body.id, uuid: self.body.uuid, name: name, item: self.item.copy(), owner: self.owner, x: self.body.x, y: self.body.y, z: self.body.z, bounds: self.body.bounding_box(), margin: self.margin(), block: block, entity: entity, target_at: target_at, silent: self.silent(), lingering: self.lingering, burning: self.body.burning(false), loot: some(snap) })
+        return Splash { id: self.body.id, uuid: self.body.uuid, name: name, item: self.item.copy(), owner: self.owner, x: self.body.x, y: self.body.y, z: self.body.z, bounds: self.body.bounding_box(), margin: self.margin(), block: block, entity: entity, target_at: target_at, silent: self.silent(), lingering: self.lingering, burning: self.body.burning(false), loot: some(snap) }
     }
 
     /// What an ender pearl hit, as `hit` finds it, `PearlHit` (D579): its 32 portal particles'
@@ -1558,7 +1632,7 @@ impl ThrownItem {
         }
         let freezes = t.can_freeze(self.type_name())
         let can_portal = not self.bobber and (not (self.rocket or self.spit) or (not self.body.removed and self.body.vehicle == none))
-        projectile_blocks_act_delayed(mut self.body, mut self.data, mut self.acted, mut self.acted_after, true, self.pearl, none, self.owner, PROJECTILE_PORTAL_DELAY, can_portal, freezes, f, t, blocks, moves, mut sounds)
+        projectile_blocks_act_delayed(mut self.body, mut self.data, mut self.acted, mut self.acted_after, true, self.pearl, none, self.owner, PROJECTILE_PORTAL_DELAY, can_portal, freezes, f, t, blocks, moves, mut sounds, asks_burn: self.asks_burn)
     }
 
     // What a block did that its level's to do, after `heard` of its tick's sounds.
@@ -1712,7 +1786,7 @@ pub fn projectile_blocks_act<B: CollisionBlocks + Rain + Gateways>(body: mut Bod
 /// `projectile_blocks_act` of what waits `portal_delay` after a portal takes it, an eye of ender's
 /// 300, as any entity's, `getDimensionChangingDelay` (CAL-1115). `can_portal` is
 /// `Entity.canUsePortal(false)`, false for `FishingHook` (CAL-1452).
-pub fn projectile_blocks_act_delayed<B: CollisionBlocks + Rain + Gateways>(body: mut Body, data: mut EntityData, acted: mut List<Acted>, acted_after: mut List<usize>, marks: bool, pearl: bool, bullet: EventSource?, owner: (i64, i64)?, portal_delay: i32, can_portal: bool, freezes: bool, f: Facts, t: BodyFacts, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>) {
+pub fn projectile_blocks_act_delayed<B: CollisionBlocks + Rain + Gateways>(body: mut Body, data: mut EntityData, acted: mut List<Acted>, acted_after: mut List<usize>, marks: bool, pearl: bool, bullet: EventSource?, owner: (i64, i64)?, portal_delay: i32, can_portal: bool, freezes: bool, f: Facts, t: BodyFacts, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>, asks_burn: bool = false) {
     if body.removed or (body.no_physics and bullet == none) {
         return
     }
@@ -1849,7 +1923,12 @@ pub fn projectile_blocks_act_delayed<B: CollisionBlocks + Rain + Gateways>(body:
             match e {
                 BlockEffect.Apply(kind) => {
                     if kind == FIRE_IGNITE {
+                        let had = body.fire
                         if body.fire_ignite(false, 0) {
+                            if asks_burn {
+                                acted.push(Acted.Burns(had.max(0).min(158)))
+                                acted_after.push(sounds.len())
+                            }
                             _ = body.set_frozen(0)
                             data.set(TICKS_FROZEN, Value.Number(0))
                         }

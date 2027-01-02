@@ -16,6 +16,8 @@ Mit `console-style` in `calcite.properties` wählst du die Ansicht.
 
 In `logs/latest.log` stehen die Zeilen immer im Vanilla-Format.
 
+`Done (...)! For help` erscheint, sobald Spieler beitreten können. Mit Plugins ist das erst der Fall, wenn sie sich eingerichtet haben. Die angegebene Zeit zählt ab `Preparing level` und schließt die Plugins ein.
+
 In der Calcite-Ansicht erscheint eine Übersicht, sobald der Server bereit ist. Sie ersetzt die Vanilla-Zeilen von `Starting minecraft server version` bis `Done`. Danach beginnt jede Zeile mit der Uhrzeit und einem Symbol. `→` steht für einen Spieler, der dem Server beitritt, `←` für einen Spieler, der ihn verlässt oder abgewiesen wird, `▲` für eine Warnung und `×` für einen Fehler. Darauf folgt die Meldung. Zeilen ohne neue Informationen für dich als Serverbetreiber, etwa `Loading properties`, blendet Calcite aus. Mit `NO_COLOR` schaltest du die Farben aus. Das Layout bleibt erhalten.
 
 ## Das Dashboard {#the-dashboard}
@@ -71,6 +73,8 @@ Nach den Vanilla-Befehlen folgen die eigenen Befehle von Calcite. Für `gmc` und
 | `flyspeed [<speed>]` | Legt für Tests die Fluggeschwindigkeit eines Spielers als Vielfaches der Vanilla-Geschwindigkeit fest, bis zum 1.000-Fachen. Die zulässige Bewegungsdistanz beim Fliegen steigt entsprechend, damit der Server den Spieler bei schnellen Flügen nicht zurücksetzt |
 | `dimension <dimension> [<player>]` | Versetzt einen Spieler zu Testzwecken in eine andere Dimension |
 | `language [auto\|en\|zh\|ja\|es\|pt\|nb\|sv\|de\|pl]` | Zeigt die Sprache der Calcite-Befehle und Spielmeldungen an oder ändert sie. In der Konsole gilt die Auswahl auch für die Calcite-Konsolenansicht und die Serverlogs |
+
+Ein für Paper gemachtes Plugin kann den Namen eines dieser Befehle übernehmen, etwa `/health`, wie es das auch dort könnte. Das Log meldet das beim Start einmal. Der Befehl von Calcite heißt dann `/calcite:health`. Dieser Name funktioniert immer. Verwende also ihn in Skripten.
 
 ## Im Chat {#in-chat}
 

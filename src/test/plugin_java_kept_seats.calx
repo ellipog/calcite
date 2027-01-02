@@ -1,0 +1,198 @@
+/// A converted plugin keeps somebody on what they ride, by `VehicleExitEvent` or by `EntityDismountEvent`, on a live server (CAL-2839), as recorded on
+/// Paper 26.4.1 (round 224). Both say that they can be cancelled, and with the first cancelled the second doesn't come. Whoever is kept isn't
+/// teleported, by nobody, and stays where they are. To another world Paper has them in both at once then, and here they stay too. Who died is asked
+/// about as they come back, and sits in it again. What's gone can't keep anybody.
+module test.plugin_java_kept_seats
+
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundPlayerLoaded}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field String keeps
+enable
+  keeps = "nobody"
+command keep
+  keeps = Arrays.asList(args).get(0) as String
+command sits
+  log "sits", Bukkit.getPlayer("Ann").isInsideVehicle(), Bukkit.getPlayer("Ann").getWorld().getName()
+command away
+  log "teleported", Bukkit.getPlayer("Ann").teleport(new Location(Bukkit.getWorld("world_nether"), 0.5, 100.0, 0.5))
+on PlayerTeleportEvent MONITOR
+  log "put", e.getPlayer().getName(), e.getCause()
+on VehicleExitEvent
+  log "exit", e.getExited().getName(), e.getVehicle().getType(), e.isCancellable()
+  if keeps.equals("exit")
+    e.setCancelled(true)
+  end
+on EntityDismountEvent
+  log "dismount", e.getEntity().getName(), e.getDismounted().getType(), e.isCancellable()
+  if keeps.equals("dismount")
+    e.setCancelled(true)
+  end
+"#
+
+// Who rides what, what's done then, what's heard before it takes them off and after, and whether they stay on where a plugin has them.
+struct Leaving {
+    name: str
+    sits: List<String>
+    does: String
+    rider: str = "Ann"
+    on: str = "MINECART"
+    before: List<String> = []
+    after: List<String> = []
+    // What comes after it though they're kept.
+    anyway: List<String> = []
+    stays: bool = true
+}
+
+struct Scene {
+    s: Server
+    ann: usize
+    cases: i32 = 0
+}
+
+impl Scene {
+    fn console(mut self, lines: List<String>) {
+        for l in lines { self.s.rig.console(l) }
+    }
+
+    fn hears(mut self, ticks: i32) -> List<String> {
+        self.s.rig.tick_n(ticks)
+        self.s.listen()
+        let all = self.s.log.filter(|l| l.starts_with("[keeps] ")).map(|l| l.trim_prefix("[keeps] ").copy())
+        self.s.log.clear()
+        return all
+    }
+
+    // Ann where she starts, with nothing around but what `sits` puts there, and the plugin keeping by `keeps`.
+    fn sets(mut self, sits: List<String>, keeps: str) {
+        self.console(["keep nobody", "ride Ann dismount", "kill @e[type=!player]", "execute in minecraft:overworld run tp Ann 0.5 100 0.5 0 0"])
+        self.s.rig.tick_n(3)
+        self.s.rig.accept_pending(self.ann)
+        self.s.rig.tick_n(2)
+        self.console(sits)
+        self.s.rig.tick_n(3)
+        self.console(["keep {keeps}"])
+        _ = self.hears(1)
+    }
+
+    fn holds(mut self, what: String, test: String, should: bool) {
+        let said = answer_fast(mut self.s.rig, "execute {test}")
+        self.s.want(said.contains("passed") == should, "{what}: `{test}` should be {should}: {said}")
+    }
+}
+
+fn ways() -> List<Leaving> {
+    let cart = "summon minecart 0.5 100 0.5"
+    let on: List<String> = [String(cart), "ride Ann mount @e[type=minecart,limit=1]"]
+    return [
+        Leaving { name: "teleported out of a cart", sits: on.copy(), does: "tp Ann 3.5 100 3.5", before: ["put Ann COMMAND"] },
+        Leaving { name: "teleported to the nether", sits: on.copy(), does: "execute in minecraft:the_nether run tp Ann 0.5 100 0.5", before: ["put Ann COMMAND"] },
+        Leaving { name: "teleported off a pig", sits: ["summon pig 0.5 100 0.5 \{NoAI:1b,Silent:1b,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}", "ride Ann mount @e[type=pig,limit=1]"], does: "tp Ann 3.5 100 3.5", on: "PIG", before: ["put Ann COMMAND"] },
+        Leaving { name: "a pig teleported out of a cart", sits: ["summon minecart 0.5 100 2.5", "summon pig 0.5 100 2.5 \{NoAI:1b,Silent:1b\}", "ride @e[type=pig,limit=1] mount @e[type=minecart,limit=1]"], does: "tp @e[type=pig,limit=1] 3.5 100 3.5", rider: "Pig" },
+        Leaving { name: "told to get off", sits: on.copy(), does: "ride Ann dismount", after: ["put Ann DISMOUNT"] },
+        Leaving { name: "the cart killed under her", sits: on.copy(), does: "kill @e[type=minecart]", after: ["put Ann DISMOUNT"], anyway: ["put Ann DISMOUNT"], stays: false },
+    ]
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Keeps.jar")
+    write(jar.copy(), plugin_jar("Keeps", PLUGIN))!
+    let made = convert(calx, [jar], join(plugins, "keeps.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it") and not made.contains("never calls either"), made)
+    var t = Scene { s: Server.start(dir.copy()), ann: 0 }
+    t.console(["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "gamerule advance_weather false", "gamerule fall_damage false", "gamerule respawn_radius 0", "setworldspawn 0 100 0"])
+    t.ann = t.s.join("Ann")
+    t.console(["fill -3 99 -3 6 99 6 stone", "fill -3 100 -3 6 104 6 air"])
+    t.s.rig.tick_n(3)
+    t.s.rig.accept_pending(t.ann)
+    t.console(["gamemode creative Ann"])
+    t.s.rig.tick_n(3)
+
+    for w in ways() {
+        for keeps in ["nobody", "exit", "dismount"] {
+            let what = "{w.name}, kept by {keeps}"
+            t.sets(w.sits.copy(), keeps)
+            t.console([w.does.copy()])
+            let said = t.hears(3)
+            t.cases += 1
+            var want = w.before.copy()
+            want.push("exit {w.rider} {w.on} true")
+            if keeps != "exit" { want.push("dismount {w.rider} {w.on} true") }
+            want.extend(if keeps == "nobody" { w.after.copy() } else { w.anyway.copy() })
+            t.s.want(said == want, "{what}: {said.join("; ")}\n  and not {want.join("; ")}")
+            let is_on = keeps != "nobody" and w.stays
+            if w.rider == "Ann" {
+                t.console(["sits"])
+                let world = if w.name.contains("nether") and keeps == "nobody" { "world_nether" } else { "world" }
+                let sits = t.hears(1)
+                t.s.want(sits == ["sits {is_on} {world}"], "{what}: {sits}")
+                if is_on { t.holds(what, String("in minecraft:overworld positioned 0.5 100 0.5 if entity @a[name=Ann,distance=..1.5]"), true) }
+            } else {
+                t.holds(what, String("as @e[type=pig] on vehicle if entity @s[type=minecart]"), is_on)
+            }
+        }
+    }
+
+    // A plugin's own teleport to another world says that it didn't happen.
+    t.sets(ways()[0].sits.copy(), "exit")
+    t.console(["away", "sits"])
+    let away = t.hears(3)
+    t.cases += 1
+    t.s.want(away == ["put Ann PLUGIN", "exit Ann MINECART true", "teleported false", "sits true world"], "its own teleport to the nether: {away.join("; ")}")
+
+    // She dies in the cart. She's asked about as she comes back, and not as she dies.
+    for keeps in ["nobody", "exit", "dismount"] {
+        t.console(["gamemode survival Ann"])
+        t.sets(ways()[0].sits.copy(), keeps)
+        t.console(["kill Ann"])
+        let dies = t.hears(10)
+        t.cases += 1
+        t.s.want(dies.is_empty(), "she dies, kept by {keeps}: {dies.join("; ")}")
+        t.s.rig.send(t.ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+        let back = t.hears(3)
+        t.s.rig.accept_pending(t.ann)
+        t.s.rig.send(t.ann, packet(ServerboundPlayerLoaded {}, State.Play))
+        t.s.rig.tick_n(1)
+        let want: List<String> = if keeps == "exit" { ["exit Ann MINECART true"] } else { ["exit Ann MINECART true", "dismount Ann MINECART true"] }
+        t.s.want(back == want, "she comes back, kept by {keeps}: {back.join("; ")}")
+        t.console(["sits"])
+        let sits = t.hears(3)
+        t.s.want(sits == ["sits {keeps != "nobody"} world"], "she's back, kept by {keeps}: {sits}")
+    }
+
+    // Where the cart is gone by then she simply comes back.
+    t.sets(ways()[0].sits.copy(), "exit")
+    t.console(["kill Ann"])
+    t.s.rig.tick_n(25)
+    t.console(["kill @e[type=minecart]"])
+    _ = t.hears(3)
+    t.s.rig.send(t.ann, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    _ = t.hears(3)
+    t.s.rig.accept_pending(t.ann)
+    t.s.rig.send(t.ann, packet(ServerboundPlayerLoaded {}, State.Play))
+    t.s.rig.tick_n(1)
+    t.console(["sits"])
+    t.cases += 1
+    let alone = t.hears(3)
+    t.s.want(alone == ["sits false world"], "back with the cart gone: {alone}")
+    t.s.want(t.cases == 23, "{t.cases} cases played and not 23")
+    t.s.stop()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

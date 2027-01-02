@@ -1,0 +1,111 @@
+/// A player's own time, weather and world border are one for all converted plugins (D3147, CAL-2839): each reads, changes and resets what another set, as on Paper 26.4.1
+/// (round 222). Each plugin had its own, so another one read none of it, and couldn't take a border away. All of it stays when the plugin that set it goes off, and ends
+/// with the player's stay.
+module test.plugin_java_one_of_each
+
+import std.env.{os}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const BOTH: str = #"
+command sets
+  Player p = Bukkit.getPlayerExact("Ann") as Player
+  p.setPlayerTime(6000L, false)
+  p.setPlayerWeather(WeatherType.DOWNFALL)
+  WorldBorder b = Bukkit.getServer().createWorldBorder()
+  b.setCenter(1.0, 2.0)
+  b.setSize(100.0)
+  p.setWorldBorder(b)
+command reads
+  Player p = Bukkit.getPlayerExact("Ann") as Player
+  log p.getPlayerTimeOffset(), p.isPlayerTimeRelative(), p.getPlayerTime(), p.getPlayerWeather()
+  if Objects.isNull(p.getWorldBorder())
+    log "no border"
+  else
+    log "border", p.getWorldBorder().getSize(), p.getWorldBorder().getCenter().getX()
+  end
+command shrinks
+  (Bukkit.getPlayerExact("Ann") as Player).getWorldBorder().setSize(40.0)
+command resets
+  Player p = Bukkit.getPlayerExact("Ann") as Player
+  p.resetPlayerTime()
+  p.resetPlayerWeather()
+  p.setWorldBorder(null)
+command gives
+  Player p = Bukkit.getPlayerExact("Ann") as Player
+  p.setPlayerListHeader("Over")
+  p.setScoreboard(Bukkit.getServer().getScoreboardManager().getNewScoreboard())
+command given
+  Player p = Bukkit.getPlayerExact("Ann") as Player
+  log "given", p.getPlayerListHeader(), p.getScoreboard().equals(Bukkit.getServer().getScoreboardManager().getMainScoreboard())
+command stops
+  Bukkit.getPluginManager().disablePlugin(this)
+"#
+
+// What the two log of `commands`, and the packets Ann is sent that are about time, weather and borders, by their names.
+fn wants(s: mut Server, ann: usize, commands: List<str>, want: List<str>, packets: List<str>, why: str) {
+    _ = s.sent(ann)
+    s.listen()
+    s.log.clear()
+    for c in commands { s.rig.console(c) }
+    s.rig.tick_n(1)
+    s.listen()
+    let said = s.log.copy()
+    s.log.clear()
+    s.want(said == want.map(|w| String(w)), "{why}: {said}\n  and not {want}")
+    var got = List<String>()
+    for (name, _) in s.sent(ann) { if (name.contains("border") or name.contains("game_event")) and not got.contains(name) { got.push(name.copy()) } }
+    for p in packets { s.want(got.any(|n| n.contains(p)), "{why}, Ann is sent {got}, and no {p}") }
+    if packets.is_empty() { s.want(not got.any(|n| n.contains("border")), "{why}, Ann is sent {got}") }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    for name in ["Puts", "Takes"] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, String(BOTH)))!
+        let report = convert(calx.copy(), [jar], join(folder.copy(), "{name}.calcite"))
+        assert(not report.contains("aren't there"), report)
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
+    let ann = s.join("Ann")
+    for l in ["gamerule minecraft:advance_time false", "time set 1000"] { s.rig.console(l) }
+    s.rig.tick_n(3)
+    wants(mut s, ann, ["puts:reads", "takes:reads"], ["[puts] 0 true 1000 null", "[puts] no border", "[takes] 0 true 1000 null", "[takes] no border"], [], "before anybody set any")
+    wants(mut s, ann, ["puts:sets", "puts:reads", "takes:reads"], ["[puts] 6000 false 6000 DOWNFALL", "[puts] border 100.0 1.0", "[takes] 6000 false 6000 DOWNFALL", "[takes] border 100.0 1.0"], ["border", "game_event"], "Puts sets all")
+    wants(mut s, ann, ["takes:shrinks", "puts:reads"], ["[puts] 6000 false 6000 DOWNFALL", "[puts] border 40.0 1.0"], ["border"], "Takes changes the border that Puts made")
+    wants(mut s, ann, ["puts:stops", "takes:reads"], ["[puts] Disabling Puts v1", "[takes] 6000 false 6000 DOWNFALL", "[takes] border 40.0 1.0"], [], "with Puts off")
+    wants(mut s, ann, ["takes:resets", "takes:reads"], ["[takes] 0 true 1000 null", "[takes] no border"], ["border", "game_event"], "Takes resets all")
+    // A hot restart is a stop and a start to the plugins, and Ann goes on without what they gave her: the time, the weather, the border, the texts of her list and
+    // the scoreboard.
+    if os() != "windows" {
+        wants(mut s, ann, ["takes:sets", "takes:gives", "takes:given"], ["[takes] given Over false"], ["border"], "before the restart")
+        s = s.restarted(dir.copy())
+        for l in ["gamerule minecraft:advance_time false", "time set 1000"] { s.rig.console(l) }
+        s.rig.tick_n(3)
+        wants(mut s, ann, ["takes:reads", "takes:given"], ["[takes] 0 true 1000 null", "[takes] no border", "[takes] given null true"], [], "after a hot restart")
+    }
+    // It ends with her stay.
+    s.rig.console("takes:sets")
+    s.rig.tick_n(1)
+    s.rig.net.close(s.rig.clients[ann].conn)
+    s.rig.clients[ann].closed = true
+    s.rig.settle()
+    let back = s.join("Ann")
+    s.rig.tick_n(3)
+    wants(mut s, back, ["takes:reads"], ["[takes] 0 true 1000 null", "[takes] no border"], [], "once Ann is back")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

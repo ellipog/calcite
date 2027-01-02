@@ -131,6 +131,8 @@ enum Node {
     Slice { start: u32, len: u32, fold: u8 }
     // The input's start, as `\A` and `^` without `MULTILINE`.
     Begin
+    // Where the last match ended, or the search began, as `\G`.
+    LastMatch
     // The input's end, as `\z`.
     End
     // `^` with `MULTILINE`: the start of a line that isn't at the input's end.
@@ -298,6 +300,18 @@ const GB_LV: u32 = 12
 const GB_LVT: u32 = 13
 const GB_PICTOGRAPHIC: u32 = 14
 
+/// A search or match that went deeper than its matcher allows, where Java's thread would throw a
+/// `StackOverflowError`.
+pub enum SearchError {
+    TooDeep
+}
+
+/// One input being searched, as Java's `Matcher` keeps it between calls: the input's UTF-16 units,
+/// and where the last match and its groups are.
+pub struct Matcher {
+    s: State
+}
+
 /// A compiled regular expression.
 pub struct Pattern {
     nodes: List<Node>
@@ -314,12 +328,21 @@ pub struct Pattern {
     // single character whose predicate isn't one of Java's `BmpCharPredicate`s, which `find`
     // starts only between code points for.
     supplementary: bool
+    // The named groups, and each one's number.
+    names: List<String>
+    name_groups: List<i32>
 }
 
 impl Pattern {
     /// The pattern `text` compiled with `flags`, as Java's `Pattern.compile(text, flags)`, or
     /// the error it throws.
     pub fn compile(text: String, flags: u32) -> Pattern ! PatternError {
+        return try Pattern.compile_with(text, flags, code_point_of)
+    }
+
+    /// `compile`, with `named` giving the code point `\N{...}` names. A program that passes its own
+    /// leaves out the table of every character's name, half a megabyte.
+    pub fn compile_with(text: String, flags: u32, named: fn(String) -> u32?) -> Pattern ! PatternError {
         var f = flags
         if (f & UNICODE_CHARACTER_CLASS) != 0 {
             f = f | UNICODE_CASE
@@ -356,13 +379,14 @@ impl Pattern {
                 locals: 0,
                 memos: 0,
                 supplementary: supplementary,
+                names: List<String>(),
+                name_groups: List<i32>(),
             },
+            code_point: named,
             temp: temp,
             plen: plen,
             cursor: 0,
             flags: f,
-            names: List<String>(),
-            name_groups: List<i32>(),
             has_backref: false,
             closures: List<u32>(),
             root: NONE,
@@ -377,6 +401,55 @@ impl Pattern {
     /// The number of capturing groups, as Java's `Matcher.groupCount`.
     pub fn group_count(self) -> i32 {
         return self.groups - 1
+    }
+
+    /// The groups that have a name, each with its number.
+    pub fn named_groups(self) -> List<(String, i32)> {
+        var out: List<(String, i32)> = []
+        for (k, name) in self.names.enumerate() {
+            out.push((name.copy(), self.name_groups[k]))
+        }
+        return out
+    }
+
+    /// The number of the group called `name`, or `none` if there isn't one.
+    pub fn group_named(self, name: String) -> i32? {
+        let k = self.names.position(|n| n == name) else return none
+        return some(self.name_groups[k])
+    }
+
+    /// A matcher for `input`, as Java's `pattern.matcher(input)`, before any search. A search that
+    /// would call itself more than `depth` deep fails.
+    pub fn matcher(self, input: own List<u16>, depth: i32) -> Matcher {
+        var s = self.state(input, false)
+        s.limit = depth
+        s.old_last = -1
+        return Matcher { s: s }
+    }
+
+    /// Whether a match starts at `from`, which is inside the input, or after it, as Java's `find`
+    /// answers. `m` is this pattern's.
+    pub fn find_from(self, m: mut Matcher, from: i32) -> bool ! SearchError {
+        m.begin(from, false)
+        let found = self.search(from, mut m.s)
+        return try m.ended(found)
+    }
+
+    /// Whether a match starts at the input's start, as Java's `lookingAt`, or is all of it if
+    /// `whole`, as `matches`. `m` is this pattern's.
+    pub fn match_start(self, m: mut Matcher, whole: bool) -> bool ! SearchError {
+        return try self.match_at(mut m, 0, whole)
+    }
+
+    /// `match_start` from `from`, which is inside the input: what's before it is there for the pattern to
+    /// look back at, and `^` isn't here.
+    pub fn match_at(self, m: mut Matcher, from: i32, whole: bool) -> bool ! SearchError {
+        m.begin(from, whole)
+        let found = self.m(self.root, from, mut m.s)
+        if found {
+            m.s.first = from
+        }
+        return try m.ended(found)
     }
 
     /// Whether the whole of `input` matches, as Java's `pattern.matcher(input).matches()`.
@@ -406,9 +479,15 @@ impl Pattern {
             units.push(u16(c))
         }
         var s = self.state(units, false)
-        var start: i32 = 0
-        while start <= s.len {
+        return self.search(0, mut s)
+    }
+
+    // Tries a match from `from` and each place after it, leaving where it starts in `s.first`.
+    fn search(self, from: i32, s: mut State) -> bool {
+        var start = from
+        while start <= s.to {
             if self.m(self.root, start, mut s) {
+                s.first = start
                 return true
             }
             let both = self.supplementary and is_high(s.unit(start)) and is_low(s.unit(start + 1))
@@ -424,12 +503,22 @@ impl Pattern {
         return State {
             text: input,
             len: len,
+            to: len,
+            low: 0,
+            high: len,
+            begins: 0,
+            ends: len,
             whole: whole,
             groups: [-1; usize.wrap(g * 2)],
             locals: [-1; usize.wrap(self.locals)],
             failed: [false; usize(self.memos) * usize.wrap(len + 1)],
             last: 0,
             behind_to: 0,
+            first: -1,
+            old_last: 0,
+            depth: 0,
+            limit: i32.MAX,
+            too_deep: false,
         }
     }
 
@@ -462,9 +551,22 @@ impl Pattern {
         }
     }
 
-    // Whether the chain from `node` matches at `pos`. Nodes that only go on loop here; those
-    // that try more than one way call this for each.
+    // `step`, unless that would go deeper than the state allows. Then everything fails, so the
+    // search ends soon, and the answer means nothing.
     fn m(self, node: u32, pos: i32, s: mut State) -> bool {
+        if s.depth >= s.limit or s.too_deep {
+            s.too_deep = true
+            return false
+        }
+        s.depth += 1
+        let matched = self.step(node, pos, mut s)
+        s.depth -= 1
+        return matched
+    }
+
+    // Whether the chain from `node` matches at `pos`. Nodes that only go on loop here; those
+    // that try more than one way call `m` for each.
+    fn step(self, node: u32, pos: i32, s: mut State) -> bool {
         var n = node
         var i = pos
         loop {
@@ -475,7 +577,7 @@ impl Pattern {
                     return true
                 },
                 Last => {
-                    if s.whole and i != s.len {
+                    if s.whole and i != s.to {
                         return false
                     }
                     s.last = i
@@ -485,21 +587,23 @@ impl Pattern {
                     return i == s.behind_to
                 },
                 Char { pred } => {
-                    if i >= s.len {
+                    if i >= s.to {
                         return false
                     }
                     let c = s.cp_at(i)
                     if not self.is(pred, c) {
                         return false
                     }
+                    // A pair whose half is outside isn't there to take.
+                    if i + width(c) > s.to { return false }
                     i += width(c)
                 },
                 CharGreedy { pred, cmin } => {
                     var j = i
                     var k: i32 = 0
-                    while j < s.len {
+                    while j < s.to {
                         let c = s.cp_at(j)
-                        if not self.is(pred, c) {
+                        if not self.is(pred, c) or j + width(c) > s.to {
                             break
                         }
                         j += width(c)
@@ -520,7 +624,7 @@ impl Pattern {
                 Slice { start: first, len: count, fold } => {
                     var x = i
                     for k in 0..count {
-                        if x >= s.len {
+                        if x >= s.to {
                             return false
                         }
                         let c = s.cp_at(x)
@@ -538,23 +642,29 @@ impl Pattern {
                         }
                         x += width(c)
                     }
+                    if x > s.to { return false }
                     i = x
                 },
                 Begin => {
-                    if i != 0 {
+                    if i != s.begins {
+                        return false
+                    }
+                },
+                LastMatch => {
+                    if i != s.old_last {
                         return false
                     }
                 },
                 End => {
-                    if i != s.len {
+                    if i != s.ends {
                         return false
                     }
                 },
                 Caret { unix } => {
-                    if i >= s.len {
+                    if i >= s.ends {
                         return false
                     }
-                    if i > 0 {
+                    if i > s.begins {
                         let p = s.unit(i - 1)
                         if unix {
                             if p != 0x0A {
@@ -572,27 +682,27 @@ impl Pattern {
                 },
                 Dollar { unix, multi } => {
                     if unix {
-                        if i < s.len {
+                        if i < s.ends {
                             if s.unit(i) != 0x0A {
                                 return false
                             }
-                            if not multi and i != s.len - 1 {
+                            if not multi and i != s.ends - 1 {
                                 return false
                             }
                         }
                     } else {
                         if not multi {
-                            if i < s.len - 2 {
+                            if i < s.ends - 2 {
                                 return false
                             }
-                            if i == s.len - 2 and (s.unit(i) != 0x0D or s.unit(i + 1) != 0x0A) {
+                            if i == s.ends - 2 and (s.unit(i) != 0x0D or s.unit(i + 1) != 0x0A) {
                                 return false
                             }
                         }
-                        if i < s.len {
+                        if i < s.ends {
                             let c = s.unit(i)
                             if c == 0x0A {
-                                if i > 0 and s.unit(i - 1) == 0x0D {
+                                if i > s.begins and s.unit(i - 1) == 0x0D {
                                     return false
                                 }
                             } else if not is_terminator(c) {
@@ -602,25 +712,25 @@ impl Pattern {
                     }
                 },
                 Bound { word, uword } => {
-                    let left = i > 0 and i <= s.len and s.bound_word(s.cp_before(i), i - 2, uword)
-                    let right = i < s.len and s.bound_word(s.cp_at(i), i - 1, uword)
+                    let left = i > s.low and i <= s.high and s.bound_word(s.cp_before(i), i - 2, uword)
+                    let right = i < s.high and s.bound_word(s.cp_at(i), i - 1, uword)
                     if word != (left != right) {
                         return false
                     }
                 },
                 Grapheme => {
-                    if i >= s.len {
+                    if i >= s.to {
                         return false
                     }
-                    i = s.next_boundary(i, s.len)
+                    i = s.next_boundary(i, s.to)
                 },
                 Nfc { pred } => {
-                    if i >= s.len {
+                    if i >= s.to {
                         return false
                     }
                     let ch0 = s.cp_at(i)
                     let w = width(ch0)
-                    var j = s.next_boundary(i, s.len)
+                    var j = s.next_boundary(i, s.to)
                     if i + w == j {
                         if not self.is(pred, ch0) {
                             return false
@@ -644,22 +754,22 @@ impl Pattern {
                     // but between a surrogate pair's halves or before the first boundary after
                     // `Matcher.last`, where the last chain to succeed stopped. An index past the
                     // input would throw in Java; it doesn't match here.
-                    if i > 0 and i < s.len {
+                    if i > s.low and i < s.high {
                         if is_high(s.unit(i - 1)) and is_low(s.unit(i)) {
                             return false
                         }
-                        if s.last >= s.len or s.next_boundary(s.last, s.len) > i {
+                        if s.last >= s.high or s.next_boundary(s.last, s.high) > i {
                             return false
                         }
                     }
                 },
                 LineEnding => {
-                    if i >= s.len {
+                    if i >= s.to {
                         return false
                     }
                     let c = s.unit(i)
                     if c == 0x0D {
-                        if i + 1 < s.len and s.unit(i + 1) == 0x0A and self.m(nx, i + 2, mut s) {
+                        if i + 1 < s.to and s.unit(i + 1) == 0x0A and self.m(nx, i + 2, mut s) {
                             return true
                         }
                     } else if not ((c >= 0x0A and c <= 0x0C) or c == 0x85 or c == 0x2028 or c == 0x2029) {
@@ -670,7 +780,7 @@ impl Pattern {
                 BackRef { group, fold } => {
                     let j0 = s.groups[usize.wrap(group * 2)]
                     let size = s.groups[usize.wrap(group * 2 + 1)] - j0
-                    if j0 < 0 or i + size > s.len {
+                    if j0 < 0 or i + size > s.to {
                         return false
                     }
                     if fold == 0 {
@@ -683,7 +793,7 @@ impl Pattern {
                         var x = i
                         var j = j0
                         for _ in 0..size {
-                            if x >= s.len or j >= s.len {
+                            if x >= s.to or j >= s.to {
                                 return false
                             }
                             let c1 = s.cp_at(x)
@@ -886,12 +996,12 @@ impl Pattern {
                     }
                 },
                 Pos { cond } => {
-                    if not self.m(cond, i, mut s) {
+                    if not self.ahead(cond, i, mut s) {
                         return false
                     }
                 },
                 Neg { cond } => {
-                    if self.m(cond, i, mut s) {
+                    if self.ahead(cond, i, mut s) {
                         return false
                     }
                 },
@@ -905,8 +1015,8 @@ impl Pattern {
                         from = i - rmax
                         j = i - rmin
                     }
-                    if from < 0 {
-                        from = 0
+                    if from < s.low {
+                        from = s.low
                     }
                     let saved = s.behind_to
                     s.behind_to = i
@@ -927,6 +1037,15 @@ impl Pattern {
             }
             n = nx
         }
+    }
+
+    // Whether `cond` matches at `pos` without anything being taken, so up to where the pattern may see.
+    fn ahead(self, cond: u32, pos: i32, s: mut State) -> bool {
+        let to = s.to
+        s.to = s.high
+        let matched = self.m(cond, pos, mut s)
+        s.to = to
+        return matched
     }
 
     // A greedy `Curly` once its minimum is met: `j` repeats of `atom` so far, ending at `pos`.
@@ -1259,18 +1378,103 @@ impl Info {
     }
 }
 
-// A match in progress: the input, whether all of it must match, the groups' bounds, the nodes'
-// locals, the positions where a memoized loop failed, where the last chain stopped, and where a
-// lookbehind started.
+// A match in progress: the input, how far of it may be taken, from where to where lookarounds and
+// word boundaries see, where anchors take it to begin and end, whether all of it must match, the groups' bounds, the nodes'
+// locals, the positions where a memoized loop failed, where the last chain stopped, where a
+// lookbehind started, where the last match starts, where the one before it ended, how deep the
+// search is and may go, and whether it went deeper.
 struct State {
     text: List<u16>
     len: i32
+    to: i32
+    low: i32
+    high: i32
+    begins: i32
+    ends: i32
     whole: bool
     groups: List<i32>
     locals: List<i32>
     failed: List<bool>
     last: i32
     behind_to: i32
+    first: i32
+    old_last: i32
+    depth: i32
+    limit: i32
+    too_deep: bool
+}
+
+impl Matcher {
+    /// How many UTF-16 units the input has.
+    pub fn len(self) -> i32 {
+        return self.s.len
+    }
+
+    /// Where a group of the last match starts and ends, or -1 and -1 if it took no part. Group 0 is
+    /// the whole match. It says nothing once a search has failed.
+    pub fn span(self, group: i32) -> (i32, i32) {
+        let g = usize.wrap(group * 2)
+        return (self.s.groups[g], self.s.groups[g + 1])
+    }
+
+    /// The input's units from `from` up to `to`.
+    pub fn slice(self, from: i32, to: i32) -> List<u16> {
+        return self.s.text[usize.wrap(from)..usize.wrap(to)]
+    }
+
+    /// Where Java's `find` goes on from, unless the last match was empty: the end of the last match,
+    /// or where a part of the pattern last matched up to in a search that failed.
+    pub fn last(self) -> i32 {
+        return self.s.last
+    }
+
+    /// Keeps what's matched within the units from `from` up to `to`, as Java's `region` does. If it's `anchored`, `^` and `$` take that for
+    /// the whole input, and otherwise they go by the input's own ends. If it's `transparent`, lookarounds and word boundaries see
+    /// what's outside. A search still has to begin at `from` or after it.
+    pub fn window(mut self, from: i32, to: i32, anchored: bool, transparent: bool) {
+        self.s.to = to
+        self.s.begins = if anchored { from } else { 0 }
+        self.s.ends = if anchored { to } else { self.s.len }
+        self.s.low = if transparent { 0 } else { from }
+        self.s.high = if transparent { self.s.len } else { to }
+    }
+
+    /// Forgets the last match, as Java's `reset`, so `\G` is where the next search begins.
+    pub fn reset(mut self) {
+        self.s.last = 0
+        self.s.old_last = -1
+    }
+
+    // Clears what the last search left. `\G` is where the last match ended, or `from` before one.
+    fn begin(mut self, from: i32, whole: bool) {
+        if self.s.old_last < 0 {
+            self.s.old_last = from
+        }
+        self.s.whole = whole
+        self.s.depth = 0
+        self.s.too_deep = false
+        for k in 0..self.s.groups.len() {
+            self.s.groups[k] = -1
+        }
+        for k in 0..self.s.locals.len() {
+            self.s.locals[k] = -1
+        }
+        for k in 0..self.s.failed.len() {
+            self.s.failed[k] = false
+        }
+    }
+
+    fn ended(mut self, found: bool) -> bool ! SearchError {
+        if self.s.too_deep {
+            fail SearchError.TooDeep
+        }
+        self.s.old_last = self.s.last
+        if found {
+            self.s.groups[0] = self.s.first
+            self.s.groups[1] = self.s.last
+        }
+        return found
+    }
 }
 
 impl State {
@@ -1320,7 +1524,7 @@ impl State {
             return false
         }
         var j = base
-        while j >= 0 {
+        while j >= self.low {
             let u = self.unit(j)
             if is_letter_or_digit(u) {
                 return true
@@ -1370,12 +1574,12 @@ impl State {
 // into them.
 struct Parser {
     pat: Pattern
+    // What `\N{...}` names.
+    code_point: fn(String) -> u32?
     temp: List<u32>
     plen: i32
     cursor: i32
     flags: u32
-    names: List<String>
-    name_groups: List<i32>
     has_backref: bool
     // Greedy loops without a maximum, which can remember where they failed.
     closures: List<u32>
@@ -1914,14 +2118,14 @@ impl Parser {
                 c = self.read()
                 if c != EQ and c != BANG {
                     let name = try self.group_name(c)
-                    if self.named(name) != none {
+                    if self.pat.group_named(name) != none {
                         fail self.error("Named capturing group <{name}> is already defined")
                     }
                     capturing = true
                     head = self.create_group(false)
                     tail = self.root
-                    self.names.push(name)
-                    self.name_groups.push(self.pat.groups - 1)
+                    self.pat.names.push(name)
+                    self.pat.name_groups.push(self.pat.groups - 1)
                     let body = try self.expr(tail)
                     self.set_next(head, body)
                 } else {
@@ -2079,15 +2283,6 @@ impl Parser {
             fail self.error("named capturing group is missing trailing '>'")
         }
         return name
-    }
-
-    fn named(self, name: String) -> i32? {
-        for k in 0usize..self.names.len() {
-            if self.names[k] == name {
-                return some(self.name_groups[k])
-            }
-        }
-        return none
     }
 
     // Whether a code point from `start` to the pattern's end is supplementary or a surrogate,
@@ -2314,7 +2509,7 @@ impl Parser {
             'A' | 'G' => {
                 if not inclass {
                     if create {
-                        self.root = self.add(Node.Begin)
+                        self.root = self.add(if c == 'A' { Node.Begin } else { Node.LastMatch })
                     }
                     return -1
                 }
@@ -2388,7 +2583,7 @@ impl Parser {
                     }
                     let first = self.read()
                     let name = try self.group_name(first)
-                    let g = self.named(name) else {
+                    let g = self.pat.group_named(name) else {
                         fail self.error("named capturing group <{name}> does not exist")
                     }
                     if create {
@@ -2720,7 +2915,7 @@ impl Parser {
             name.push(rune.try_from(self.at(x)) ?? ' ')
             x += 1
         }
-        let cp = code_point_of(name.copy()) else {
+        let cp = (self.code_point)(name) else {
             fail self.error("Unknown character name [{name}]")
         }
         return i32.wrap(cp)
@@ -3132,8 +3327,8 @@ fn hex_value(c: u32) -> u32 {
     return (c | 0x20) - 0x61 + 10
 }
 
-// Java's `Character.toUpperCase` of a code point: its simple upper case.
-fn upper(c: u32) -> u32 {
+/// Java's `Character.toUpperCase` of a code point: its simple upper case.
+pub fn upper(c: u32) -> u32 {
     if c < 128 {
         return ascii_upper(c)
     }
@@ -3146,8 +3341,8 @@ fn upper(c: u32) -> u32 {
     return one_case(c, true)
 }
 
-// Java's `Character.toLowerCase` of a code point: its simple lower case.
-fn lower(c: u32) -> u32 {
+/// Java's `Character.toLowerCase` of a code point: its simple lower case.
+pub fn lower(c: u32) -> u32 {
     if c < 128 {
         return ascii_lower(c)
     }

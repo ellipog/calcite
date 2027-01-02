@@ -1,0 +1,216 @@
+/// A Java plugin that asks DNS, on a live server (CAL-2839): through `javax.naming` as the MongoDB driver does for a
+/// `mongodb+srv` address, and through `InetAddress`. On the server's own thread the server waits for the answer, and on
+/// a thread of the plugin's own only that does. The name server is the test's, on this machine.
+module test.plugin_java_dns
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.json.{Json, parse}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.java_class.{jar_of}
+import test.support.java_server.{Server, convert}
+import test.support.name_server.{Serves}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+file plugin.yml
+name: Asks
+version: 1
+main: names.Main
+api-version: '1.21'
+commands:
+  dns:
+    description: Asks for the records of a name.
+  later:
+    description: The same on a thread of its own.
+  host:
+    description: Asks for the address of a name.
+endfile
+class names/Main extends org/bukkit/plugin/java/JavaPlugin
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+# Every value of the records of the type KIND that URL has, with `;` after each, or the exception.
+method records (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String; static public
+label from
+new javax/naming/directory/InitialDirContext
+dup
+invokespecial javax/naming/directory/InitialDirContext.<init> ()V
+aload_0
+iconst_1
+anewarray java/lang/String
+dup
+iconst_0
+aload_1
+aastore
+invokevirtual javax/naming/directory/InitialDirContext.getAttributes (Ljava/lang/String;[Ljava/lang/String;)Ljavax/naming/directory/Attributes;
+aload_1
+invokeinterface javax/naming/directory/Attributes.get (Ljava/lang/String;)Ljavax/naming/directory/Attribute;
+astore_2
+aload_2
+ifnonnull there
+ldc text "nothing
+areturn
+label there
+aload_2
+invokeinterface javax/naming/directory/Attribute.getAll ()Ljavax/naming/NamingEnumeration;
+astore_3
+ldc text "=
+astore_2
+label more
+aload_3
+invokeinterface javax/naming/NamingEnumeration.hasMore ()Z
+ifeq done
+aload_2
+aload_3
+invokeinterface javax/naming/NamingEnumeration.next ()Ljava/lang/Object;
+concat (Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/String; "@@;
+astore_2
+goto more
+label done
+aload_2
+areturn
+label to
+label refused
+invokevirtual java/lang/Object.toString ()Ljava/lang/String;
+areturn
+catch from to refused javax/naming/NamingException
+end
+method tell (Lorg/bukkit/command/CommandSender;Ljava/lang/String;)V static public
+aload_0
+aload_1
+concat (Ljava/lang/String;)Ljava/lang/String; "DNS: @
+invokeinterface org/bukkit/command/CommandSender.sendMessage (Ljava/lang/String;)V
+return
+end
+method ask (Lorg/bukkit/command/CommandSender;[Ljava/lang/String;)V static public
+aload_0
+aload_1
+iconst_0
+aaload
+aload_1
+iconst_1
+aaload
+invokestatic names/Main.records (Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+invokestatic names/Main.tell (Lorg/bukkit/command/CommandSender;Ljava/lang/String;)V
+return
+end
+method address (Ljava/lang/String;)Ljava/lang/String; static public
+label from
+aload_0
+invokestatic java/net/InetAddress.getByName (Ljava/lang/String;)Ljava/net/InetAddress;
+invokevirtual java/net/InetAddress.isLoopbackAddress ()Z
+concat (Z)Ljava/lang/String; "this machine: @
+areturn
+label to
+label refused
+invokevirtual java/lang/Object.toString ()Ljava/lang/String;
+areturn
+catch from to refused java/net/UnknownHostException
+end
+method onCommand (Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z public
+aload_3
+ldc text "host
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq others
+aload_1
+aload 4
+iconst_0
+aaload
+invokestatic names/Main.address (Ljava/lang/String;)Ljava/lang/String;
+invokestatic names/Main.tell (Lorg/bukkit/command/CommandSender;Ljava/lang/String;)V
+iconst_1
+ireturn
+label others
+aload_3
+ldc text "later
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq now
+new java/lang/Thread
+dup
+aload_1
+aload 4
+lambda java/lang/Runnable.run (Lorg/bukkit/command/CommandSender;[Ljava/lang/String;) ()V static names/Main.ask (Lorg/bukkit/command/CommandSender;[Ljava/lang/String;)V ()V
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+invokevirtual java/lang/Thread.start ()V
+iconst_1
+ireturn
+label now
+aload_1
+aload 4
+invokestatic names/Main.ask (Lorg/bukkit/command/CommandSender;[Ljava/lang/String;)V
+iconst_1
+ireturn
+end
+endclass
+"#
+
+// The words of a text component, one after another.
+fn plain(json: String) -> String {
+    let ok(tree) = parse(json) else return json.copy()
+    return words_of(tree)
+}
+
+fn words_of(j: Json) -> String {
+    if let text = j.as_str() { return text }
+    var out = j.get("text")?.as_str() ?? ""
+    if let Json.Array(all) = j.get("extra") { for one in all { out.push_str(words_of(one)) } }
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Names.jar")
+    write(jar, jar_of(PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "names.calcite"))
+    assert(not told.contains("aren't there") and told.contains("sockets"), told)
+
+    var ready = Receiver<u16>()
+    let stop = Receiver<bool>()
+    var stops = stop.sender()
+    let thread = unsafe { Thread.spawn(Serves { ready: ready.sender(), stop: stop }) }
+    let port = ready.wait() ?? 0
+    let at = "dns://127.0.0.1:{port}"
+
+    var s = Server.start(dir.copy(), 1)
+    let ann = s.join("Ann")
+    s.rig.console("op Ann")
+    s.rig.tick_n(3)
+    // Without what's between the quotes of a text's parts: the game makes a link of each host's name.
+    let wanted: List<(String, str)> = [
+        ("dns {at}/_mongodb._tcp.db.test SRV", "=0 5 27017 one.db.test.;10 0 27018 two.db.test.;"),
+        ("later {at}/_mongodb._tcp.db.test SRV", "=0 5 27017 one.db.test.;10 0 27018 two.db.test.;"),
+        ("dns {at}/db.test TXT", "authSource=admin"),
+        ("later {at}/www.test A", "=192.0.2.7;192.0.2.8;"),
+        ("dns {at}/empty.test TXT", "DNS: nothing"),
+        ("dns {at}/nobody.test SRV", "javax.naming.NameNotFoundException: DNS name not found [response code 3]"),
+        ("later {at}/broken.test A", "javax.naming.ServiceUnavailableException"),
+        ("host localhost", "this machine: true"),
+    ]
+    for (line, want) in wanted {
+        var got = s.run(ann, line)
+        let began = unsafe { Instant.now() }
+        while not got.any(|t| t.contains("DNS: ")) and unsafe { Instant.now() }.secs_since(began) < 20.0 {
+            s.rig.tick_n(1)
+            got.extend(s.told(ann))
+        }
+        let said = got.map(|t| plain(t))
+        s.want(said.any(|t| t.contains(want)), "/{line} says {said}, not {want}")
+    }
+    s.listen()
+    s.all_well()
+    s.stop()
+    stops.send(true)
+    thread.join()
+    remove_dir_all(dir)!
+    println("ok")
+}

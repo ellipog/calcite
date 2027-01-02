@@ -424,7 +424,7 @@ Returnerar en lokal spelares entitet för `entity_snapshot`. Att återuppstå, b
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 144 | 1.0 | region, server, live | ingen | `core` | versionstålig |
+| 144 | 1.0 | region, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_entity(uint64_t ctx, uint64_t player, uint64_t* out);
@@ -838,7 +838,7 @@ int32_t calcite_v1_player_skin(uint64_t ctx, uint64_t player, uint8_t* out_ptr, 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Ansluten spelare. |
 
-Resultat: `bytes`. Ett namnlöst NBT-compound med strängen `value` och valfri sträng `signature`, eller ett tomt compound för standardutseendet.
+Resultat: `bytes`. Ett namnlöst NBT-compound med strängen `value` och valfri sträng `signature`, eller ett tomt compound för standardutseendet. Har ett plugin med `follows = "paper"` ändrat namnet spelaren visas med får sådana plugins också `joined`, namnet spelaren kom in med, och byten `free`, som är 1 när ingen annan har varit här med det nya namnet.
 
 ## player_set_skin
 
@@ -855,7 +855,7 @@ int32_t calcite_v1_player_set_skin(uint64_t ctx, uint64_t player, const uint8_t*
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Ansluten spelare. |
-| `skin` | `bytes` | Namnlöst NBT-compound med Base64-`value` och valfri Base64-`signature`. Använd en vanlig texturegenskap med webbadresser till Minecraft-texturer. |
+| `skin` | `bytes` | Namnlöst NBT-compound med Base64-`value` och valfri Base64-`signature`. Använd en vanlig texturegenskap med webbadresser till Minecraft-texturer. Ett plugin med `follows = "paper"` kan i stället ge ett compound med bara strängen `name`, och ändrar då namnet spelaren visas med. |
 
 Returnerar 0 vid framgång.
 
@@ -1163,7 +1163,7 @@ Om en spelare har varit på den här servern förut, online eller inte: spelaren
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 282 | 1.20 | server | ingen | `core` | versionstålig |
+| 282 | 1.20 | net, server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_has_played(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1181,7 +1181,7 @@ En spelares operatörsnivå, online eller inte.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 296 | 1.20 | region, global, server, live | ingen | `core` | versionstålig |
+| 296 | 1.20 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_op_level(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len);
@@ -1712,3 +1712,174 @@ int32_t calcite_v1_player_send_to(uint64_t ctx, const uint8_t* uuid_ptr, size_t 
 | `overlay` | `bool` | Visa det ovanför snabbfältet i stället för i chatten. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## players_known
+
+Alla med sparade data på den här servern, inloggade eller inte. Anropet läser filernas namn, så det är för en lista som någon bett om och inte för varje tick. En spelare som är här för första gången är inte med förrän spelaren har sparats.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 656 | 1.193 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En NBT-lista med samlingar som har `uuid` och `seen`, när de senast sparades, i millisekunder sedan 1970.
+
+## player_advancement_read
+
+Hur långt en spelare har kommit med ett framsteg, efter det som detta anrop har gett och tagit tillbaka. `not_found` om inget har detta id.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 662 | 1.193 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `id` | `str` | Framstegets id. Namnrymden är som standard `minecraft`. |
+
+Resultat: `bytes`. En NBT-sammansättning med `done` och `criteria`, en sammansättning av kriterierna spelaren har, efter namn, vart och ett med när det uppnåddes, i millisekunder sedan 1970.
+
+## player_advancement_change
+
+Ger en spelare ett kriterium i ett framsteg, eller tar tillbaka det. Det sista ett framsteg behöver slutför det, med belöningar och meddelande. `not_found` om inget framsteg har detta id.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 663 | 1.193 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `id` | `str` | Framstegets id. Namnrymden är som standard `minecraft`. |
+| `criterion` | `str` | Kriteriets namn. |
+| `grant` | `bool` | Om det ska ges. |
+
+Resultat: `bool`. Om det ändrar något: falskt för ett kriterium framsteget inte har, ett spelaren redan har, eller ett spelaren inte har när det ska tas tillbaka.
+
+## player_select_slot
+
+Får en spelare att hålla en annan plats i snabbfältet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 676 | 1.193 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `slot` | `i32` | Platsen, 0 till 8. |
+
+Returnerar 0 vid framgång.
+
+## player_cooldown
+
+Hur länge en spelare måste vänta innan en grupp föremål kan användas igen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 677 | 1.193 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `group` | `str` | Gruppen: ett föremåls ID, eller den i dess `use_cooldown`. |
+
+Returnerar antalet. Tick, 0 om spelaren inte behöver vänta.
+
+## player_set_cooldown
+
+Sätter hur länge en spelare måste vänta innan en grupp föremål kan användas igen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 678 | 1.193 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `group` | `str` | Gruppen: ett föremåls ID, eller den i dess `use_cooldown`. |
+| `ticks` | `i32` | Tick, eller 0 för att avsluta väntetiden. |
+
+Returnerar 0 vid framgång.
+
+## recipe_book_read
+
+Recepten i en spelares receptbok.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 688 | 1.193 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+
+Resultat: `bytes`. En NBT-lista med ID:t för varje, i den ordning de kom.
+
+## recipe_book_change
+
+Lägger recept i en spelares receptbok, eller tar ut dem ur den. ID:n som inte hör till något recept hoppas över.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 689 | 1.193 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `recipes` | `bytes` | En NBT-lista med receptens ID:n. |
+| `learn` | `bool` | Om de ska läggas i boken. |
+
+Resultat: `i32`. Hur många recept det ändrade.
+
+## player_add
+
+Skapar en spelare utan klient: i spelarlistan och i världen som alla andra, och sparad när den lämnar. Spelaren börjar om varje gång, utan något av det som sparats förutom statistik och framsteg. Den räknas mot `max-players`, men en full server har plats för den. Pluginen ger spelaren dess tick, steg och klick med `entity_act` och låter den lämna med samma funktion, som guiden om spelare beskriver. Spelaren lämnar också med pluginen och före en snabb omstart. Alla ser spelaren ansluta, och `player_join` kommer när anropet är klart. Det finns ingen inloggning, så varken bannlysningar eller tillåtelselistan kontrolleras. Returnerar `conflict` om en spelare med samma UUID är inne eller en entitet har det, `budget_exceeded` efter 1 000 sådana spelare och `wrong_phase` i de flesta händelsers hanterare och till en inbyggd plugin. `last_error` har orsaken.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 763 | 1.193 | server | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen spelaren kommer till. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Spelarens UUID. |
+| `name` | `str` | Spelarens namn, 1 till 16 tecken. |
+| `with` | `bytes` | En NBT-compound: `at`, platsen som tre double-värden, och vid behov `yaw` och `pitch`, float-värden, samt skinnets `textures` och `signature`, så som Mojang ger dem, och `options`, en compound med det som handlingen `options` tar, och `address` och `port`, som `get_client` sedan säger att den kommer från. |
+
+Resultat: [`handle:player`](README.md#handles). Spelaren.

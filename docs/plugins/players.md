@@ -124,6 +124,9 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_enchantment_seed(player)` | Reads the player's enchanting table seed at the start of the callback. | `wrong_phase` without a snapshot. `out_of_region`, `stale_handle`. |
 | `player_advancement_done(player, id)` | Whether the player completed an advancement such as `minecraft:story/root`. Only a known, incomplete advancement returns `false`. | `bad_argument` for an invalid ID, `not_found` for an unknown advancement. `wrong_phase` if the snapshot is unavailable. `out_of_region`, `stale_handle`. |
 | `player_advancement(player, id)` | The player's progress in one advancement, with the time of each criterion. `AdvancementProgress.read` decodes it: see [Advancements](#advancements). | `bad_argument`, `not_found`, `budget_exceeded`, `unsupported`, `out_of_region`, `stale_handle`. |
+| `advancement_ids()`, `advancement_read(id)` | Every advancement's ID, and what one of them is: its name, criteria and requirements, where it's in its tree and how it's shown. Server scope with `whole_world`. In a region, `advancement_list` and `advancement_info` say the same: see [Advancements](#advancements). | `not_found` for an unknown advancement, `wrong_phase` in any other scope. |
+| `advancement_load(id, json, keep)`, `advancement_remove(id)` | Adding an advancement while the server runs, and taking it out of what the world keeps. It's there at once, so one call can add it, grant it and take it out again, and the player sees the toast. It's gone after `/reload` or a restart, unless `keep` had the world keep it. Server scope with `whole_world` and `world_write`. | `conflict` when the ID is taken, `bad_argument` when it isn't an advancement, `wrong_phase` in any other scope. |
+| `player_advancement_read(player, id)`, `player_advancement_change(player, id, criterion, grant)` | How far the player is with one, with when they got each criterion, and granting or taking back a criterion. Server scope with `whole_world`. | `not_found` for an unknown advancement, `stale_handle`, `wrong_phase` in any other scope. |
 | `player_entity(player)` | The player's `Entity`, for `entity_snapshot`. Respawning, changing worlds or leaving makes it stale. | `unsupported` before the player's entity exists. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | The player's inventory, for this call. See [Inventories](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | The player's selected hotbar slot index, `0` through `8` (matching the hotbar slots of `player_inventory`). | `out_of_region`, `stale_handle`. |
@@ -220,6 +223,31 @@ A native plugin can also change progress in its [live instance](live-instance.md
 `calcite.experience` does the sums. `spendable(xp)` gives the points a player can spend, `to_reach(level)` the points it takes to reach a level, `needed(level)` the points from a level to the next, and `from_points(points)` the `ExperienceStatus` they make. `spend(ctx, player, points)` takes the points only if the player can afford them, and says whether it did. Call it once per player in a call, as it doesn't see changes still waiting. `drop_points(ctx, world, at, points)` drops orbs worth that much.
 
 A teleport fires `"player_teleport"` with its `cause`: a command, an ender pearl, a chorus fruit, a portal or a plugin.
+
+## Players without a client
+
+`player_add(world, uuid, name, with)` makes a player nobody plays, for a plugin with `whole_world` and `world_write`. `with` is an NBT compound: `at`, their place as three doubles, and where they have them `yaw`, `pitch`, the skin's `textures` and `signature`, `options`, a compound of what the act of that name takes, and `address` and `port`, which `get_client` then says they come from.
+
+They're a player like any other: in the list, in the world, a target for mobs, counted for sleeping and for `max-players`, though a full server has room for them. The chunks around them stay loaded. There's no login, so no ban or allowlist is asked, and they start anew each time, with nothing that was saved but their statistics and advancements. A real player can have the same name. `player_by_name` and commands then find the one who came first.
+
+Everyone sees them join. `"player_join"` comes once the call is over. To tell them from the others, look for `made` in what the `get_client` [look](entities.md#looks) answers.
+
+Your plugin gives them their ticks, at most once a tick, as otherwise they stand still, also in the air:
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+They fall, swim and are pushed in that tick. With `forward` in it they walk. `click` has them use, hit and dig, `options` sets what a client would say of itself, such as its view distance, and `leave` has them go. The [entities guide](entities.md#acts) lists what each takes. They take no damage from a fall unless your plugin deals it, and they never fire `"player_move"` or `"player_slot_change"`, as those come from a client.
+
+They leave when your plugin is turned off or reloaded, and before a hot restart. There can be 1,000 at a time.
 
 ## Player bans
 
@@ -329,6 +357,33 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 From API 1.112, a plugin with `world_write` can give a player in its region a truce with a scoreboard team. For example, `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` lets a guest pass the guards. Mobs and armor stands on that team count as allies when the game checks for them, including target selection and sweep attacks. Most mobs already after the player give up. They don't hit back if the player hurts them, and the player's pets don't share the truce. The player's team, PvP and direct damage rules stay the same. A missing team matches nothing until a team with that name exists.
 
 Use a key in your plugin's namespace, up to 128 bytes. Reusing it replaces the rule. A player can have four rules at once, counting every plugin's. A fifth returns `budget_exceeded`. Later versions may allow more. `player_ally_rules(player)` returns your rules as a network NBT compound, such as `{"camp:visit": {team: "keepers"}}`, including pending edits in this call. Later versions may add fields. `player_remove_ally_rule(player, key)` removes one. A failed call discards its edits. Rules expire when the player disconnects, the plugin stops or reloads, or the server restarts.
+
+## The scoreboard, the lists and the settings
+
+These need an API 1.193 manifest. What they change is changed once the call returns, and the reads don't have it before then. The changes are for the global instance, and `access_read` and `server_settings` work in a region too.
+
+| Call | Does | Fails with |
+| --- | --- | --- |
+| `scoreboard_read()` | The world's scoreboard as the NBT the game saves: `Objectives`, `PlayerScores`, `DisplaySlots` and `Teams`. Only for a plugin with `whole_world`. | `wrong_phase` for others. |
+| `scoreboard_change(changes)` | Makes a list of changes in order, without a word in chat. Each is a compound with an `op` from the table below. Needs `world_write`. | `bad_layout` for anything but a list of compounds. |
+| `access_read(list)` | The operators, the whitelist, the player bans or the IP bans, by `AccessList`. Needs `moderation`. | `bad_argument` for another list. |
+| `access_change(list, entry, add)` | Adds an entry, over one that's there, or takes it off, and saves the list. `uuid`, or `ip`, says whose it is. Nobody's told or disconnected. Needs `moderation`. | `bad_argument` without a valid `uuid` or `ip`. |
+| `server_settings()` | The settings the server runs with now, by their names in `server.properties`. | |
+| `server_set_setting(name, value)` | Changes a setting and writes it to `server.properties`. Needs `console`. | `not_found` for one that needs a restart. `bad_argument` for a value it can't have. |
+
+What isn't in a change stays as it is, and an objective or a team that isn't there is made. An empty compound takes a `format` or a score's `display_name` away.
+
+| `op` | Fields |
+| --- | --- |
+| `objective` | `name`, `criteria` for a new one, `display_name`, `hearts`, `auto_update`, `format` |
+| `remove_objective` | `name` |
+| `display` | `slot`, such as `sidebar`, and `objective`, empty to show none |
+| `score` | `holder`, `objective`, `value`, `display_name`, `format`, and `locked` 0 to unlock a trigger |
+| `reset` | `holder`, and `objective`, empty for all of them |
+| `team` | `name`, `display_name`, `prefix`, `suffix`, `color` from 0 to 15 or -1 for none, `friendly_fire`, `see_friendly_invisibles`, and `name_tags`, `death_messages` and `collision` as the game numbers them, 0 for always and 1 for never |
+| `remove_team` | `name` |
+| `join` | `holder`, and the team's `name` |
+| `leave` | `holder` |
 
 ## Titles, food and books
 

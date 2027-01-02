@@ -1,0 +1,287 @@
+/// What a converted plugin writes in a call is there before the server does the next thing it asks for in the same call, on a live server (CAL-2839).
+/// On Paper each is done as it's called. So a tool that's written on still wears by a break, a blow or a wear in the same call, a chest that's emptied
+/// drops nothing as it's broken, and armor that's put on wears by the blow after it, though it protects only from the player's next tick on. Nothing
+/// that's written goes over what the server did meanwhile, and the other way round. It's as recorded on Paper 26.4.1 (round 194), and so is what
+/// SuperEnchants does beside ToolStats (round 164): five more breaks within one, with a count written on the tool in each.
+module test.plugin_java_writes_first
+
+import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const WRITES: str = #"
+field boolean breaks
+field boolean within
+enable
+  breaks = false
+  within = false
+command breaks
+  breaks = true
+command counts
+  Bukkit.dispatchCommand(sender, "writes")
+command writes
+  ItemStack held = (Bukkit.getPlayerExact("Ann").getInventory() as PlayerInventory).getItemInMainHand()
+  ItemMeta meta = held.getItemMeta()
+  int n = 1
+  if meta.hasLore()
+    n = Math.addExact(Integer.parseInt(meta.getLore().get(0) as String), 1)
+  end
+  meta.setLore(Arrays.asList(String.valueOf(n)))
+  held.setItemMeta(meta)
+command wears
+  Player ann = Bukkit.getPlayerExact("Ann")
+  for Object i : Arrays.asList("1 2".split(" "))
+    ItemStack held = (ann.getInventory() as PlayerInventory).getItemInMainHand()
+    ItemMeta meta = held.getItemMeta()
+    meta.setLore(Arrays.asList(i))
+    held.setItemMeta(meta)
+    ann.damageItemStack(EquipmentSlot.HAND, 5)
+  end
+command hits
+  Player ann = Bukkit.getPlayerExact("Ann")
+  ItemStack held = (ann.getInventory() as PlayerInventory).getItemInMainHand()
+  ItemMeta meta = held.getItemMeta()
+  meta.setLore(Arrays.asList("1"))
+  held.setItemMeta(meta)
+  for Entity x : ann.getWorld().getEntities()
+    if Pig.class.isInstance(x)
+      ann.attack(x)
+    end
+  end
+command mends
+  Player ann = Bukkit.getPlayerExact("Ann")
+  ItemStack held = (ann.getInventory() as PlayerInventory).getItemInMainHand()
+  ItemMeta meta = held.getItemMeta()
+  meta.setLore(Arrays.asList("1"))
+  held.setItemMeta(meta)
+  ann.giveExp(10, true)
+command empties
+  Player ann = Bukkit.getPlayerExact("Ann")
+  Block at = ann.getWorld().getBlockAt(3, -60, 0)
+  (at.getState() as Chest).getBlockInventory().clear()
+  ann.breakBlock(at)
+command fills
+  Player ann = Bukkit.getPlayerExact("Ann")
+  Block at = ann.getWorld().getBlockAt(3, -60, 0)
+  (at.getState() as Chest).getBlockInventory().setItem(0, new ItemStack(Material.APPLE, 5))
+  ann.breakBlock(at)
+command armors
+  Player ann = Bukkit.getPlayerExact("Ann")
+  (ann.getInventory() as PlayerInventory).setChestplate(new ItemStack(Material.DIAMOND_CHESTPLATE))
+  for Entity x : ann.getWorld().getEntities()
+    if Pig.class.isInstance(x)
+      ann.damage(8.0, x)
+    end
+  end
+command hurts
+  Player ann = Bukkit.getPlayerExact("Ann")
+  for Entity x : ann.getWorld().getEntities()
+    if Pig.class.isInstance(x)
+      ann.damage(8.0, x)
+    end
+  end
+command airs
+  Block at = Bukkit.getWorld("world").getBlockAt(3, -60, 0)
+  (at.getState() as Chest).getBlockInventory().setItem(0, new ItemStack(Material.APPLE, 5))
+  at.setType(Material.AIR)
+command feeds
+  Player ann = Bukkit.getPlayerExact("Ann")
+  ann.setFoodLevel(4)
+  (ann.getInventory() as PlayerInventory).setItem(5, new ItemStack(Material.BREAD, 2))
+  ann.setHealth(5.0)
+  ann.damage(2.0)
+command saves
+  Player ann = Bukkit.getPlayerExact("Ann")
+  (ann.getInventory() as PlayerInventory).setItemInOffHand(new ItemStack(Material.TOTEM_OF_UNDYING))
+  ann.damage(100.0)
+command strips
+  Player ann = Bukkit.getPlayerExact("Ann")
+  (ann.getInventory() as PlayerInventory).clear()
+  ann.setHealth(0.0)
+command resists
+  Player ann = Bukkit.getPlayerExact("Ann")
+  ann.addPotionEffect(new PotionEffect(PotionEffectType.RESISTANCE, 200, 4))
+  ann.damage(8.0)
+command halves
+  Player ann = Bukkit.getPlayerExact("Ann")
+  ann.setHealth(10.0)
+  ann.damage(4.0)
+on BlockBreakEvent
+  ItemStack held = (e.getPlayer().getInventory() as PlayerInventory).getItemInMainHand()
+  ItemMeta meta = held.getItemMeta()
+  int n = 1
+  if meta.hasLore()
+    n = Math.addExact(Integer.parseInt(meta.getLore().get(0) as String), 1)
+  end
+  if breaks
+    meta.setLore(Arrays.asList(String.valueOf(n)))
+    held.setItemMeta(meta)
+    if within
+      log "within", n
+    else
+      within = true
+      for Object x : Arrays.asList("3 4 5 6 7".split(" "))
+        e.getPlayer().breakBlock(e.getBlock().getWorld().getBlockAt(Integer.parseInt(x as String), -60, 0))
+      end
+      within = false
+      breaks = false
+    end
+  end
+"#
+
+/// Two of them, each converted by itself: the first writes a count on the tool as it hears of a break, and the second has the player break the block
+/// beside that one after it.
+const MARKS: str = #"
+on BlockBreakEvent LOWEST
+  ItemStack held = (e.getPlayer().getInventory() as PlayerInventory).getItemInMainHand()
+  ItemMeta meta = held.getItemMeta()
+  int n = 1
+  if meta.hasLore()
+    n = Math.addExact(Integer.parseInt(meta.getLore().get(0) as String), 1)
+  end
+  meta.setLore(Arrays.asList(String.valueOf(n)))
+  held.setItemMeta(meta)
+"#
+
+const BESIDE: str = #"
+field boolean within
+enable
+  within = false
+on BlockBreakEvent
+  if within
+    log "within"
+  else
+    within = true
+    e.getPlayer().breakBlock(e.getBlock().getWorld().getBlockAt(Math.addExact(e.getBlock().getX(), 1), -60, 0))
+    within = false
+  end
+"#
+
+struct Case {
+    does: str
+    held: str
+    /// What has to be so after it, each as `execute` has it.
+    wants: List<str>
+}
+
+fn cases() -> List<Case> {
+    return [
+        Case { does: "wears", held: "iron_pickaxe", wants: ["if items entity Ann weapon.mainhand iron_pickaxe[damage=10,lore=[\{text:\"\",extra:[\"2\"]\}]]"] },
+        Case { does: "hits", held: "iron_sword", wants: ["if items entity Ann weapon.mainhand iron_sword[damage=1,lore=[\{text:\"\",extra:[\"1\"]\}]]"] },
+        Case { does: "mends", held: "iron_pickaxe[damage=50,enchantments=\{mending:1\}]", wants: ["if items entity Ann weapon.mainhand iron_pickaxe[damage=30,lore=[\{text:\"\",extra:[\"1\"]\}]]", "if entity @a[name=Ann,nbt=\{XpLevel:0,XpP:0.0f\}]"] },
+        Case { does: "empties", held: "iron_axe", wants: ["unless entity @e[type=item,nbt=\{Item:\{id:\"minecraft:apple\"\}\}]", "if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:chest\"\}\}]"] },
+        Case { does: "fills", held: "iron_axe", wants: ["if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:apple\",count:5\}\}]", "if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:chest\"\}\}]"] },
+        Case { does: "airs", held: "stick", wants: ["if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:apple\",count:5\}\}]", "unless entity @e[type=item,nbt=\{Item:\{id:\"minecraft:chest\"\}\}]"] },
+        // It's easy, so 8 of a mob's are 5. The chestplate wears, and doesn't protect yet.
+        Case { does: "armors", held: "stick", wants: ["if items entity Ann armor.chest diamond_chestplate[damage=1]", "if entity @a[name=Ann,nbt=\{Health:15.0f\}]"] },
+        // Worn since the case before, it does.
+        Case { does: "hurts", held: "chestplate", wants: ["if items entity Ann armor.chest diamond_chestplate[damage=1]", "unless entity @a[name=Ann,nbt=\{Health:15.0f\}]"] },
+        Case { does: "feeds", held: "stick", wants: ["if entity @a[name=Ann,nbt=\{Health:3.0f,foodLevel:4\}]", "if items entity Ann hotbar.5 bread[count=2]"] },
+        Case { does: "saves", held: "stick", wants: ["if entity @a[name=Ann]", "unless items entity Ann weapon.offhand totem_of_undying"] },
+        Case { does: "resists", held: "stick", wants: ["if entity @a[name=Ann,nbt=\{Health:20.0f\}]"] },
+        Case { does: "halves", held: "stick", wants: ["if entity @a[name=Ann,nbt=\{Health:6.0f\}]"] },
+        Case { does: "strips", held: "diamond 7", wants: ["unless entity @e[type=item,nbt=\{Item:\{id:\"minecraft:diamond\"\}\}]"] },
+    ]
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let jar = join(dir.copy(), "Writes.jar")
+    write(jar.copy(), plugin_jar("Writes", WRITES))!
+    let made = convert(calx.copy(), [jar], join(plugins, "writes.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var s = Server.start(dir.copy())
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:natural_health_regeneration false", "forceload add 0 0"] { s.rig.console(l) }
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    for l in ["gamemode survival Ann", "attribute Ann minecraft:block_break_speed base set 1024", "attribute Ann minecraft:block_interaction_range base set 9", "tp Ann -3.5 -60 0.5 -90 20"] { s.rig.console(l) }
+    s.rig.tick_n(3)
+    s.rig.accept_pending(ann)
+    s.rig.send(ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 20.0f32, flags: ON_GROUND }, State.Play))
+    s.rig.tick_n(2)
+
+    // Six breaks, five of them within the first: a wear and a count for each.
+    for l in ["gamerule minecraft:block_drops false", "item replace entity Ann weapon.mainhand with iron_pickaxe", "fill 2 -60 0 7 -60 0 stone", "breaks"] { s.rig.console(l) }
+    s.rig.tick_n(2)
+    s.listen()
+    s.log.clear()
+    s.rig.send(ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 4u8, sequence: 1 }, State.Play))
+    s.rig.tick_n(3)
+    s.listen()
+    let counts = s.log.filter(|l| l.contains("within "))
+    s.want(counts.len() == 5 and counts[4].ends_with("within 6"), "five breaks within one: {counts}")
+    let gone = answer_fast(mut s.rig, "execute if blocks 2 -60 0 7 -60 0 2 -50 0 all")
+    s.want(gone.contains("passed"), "all six blocks are gone: {gone}")
+    let tool = answer_fast(mut s.rig, "execute if items entity Ann weapon.mainhand iron_pickaxe[damage=6,lore=[\{text:\"\",extra:[\"6\"]\}]]")
+    let shown = answer_fast(mut s.rig, "data get entity Ann SelectedItem")
+    s.want(tool.contains("passed"), "six breaks, six written on it and six of damage: {shown}")
+
+    s.rig.console("gamerule minecraft:block_drops true")
+    for c in cases() {
+        for l in [String("kill @e[type=!player]"), "clear Ann", "effect clear Ann", "setblock 3 -60 0 air", "setblock 3 -60 0 chest\{Items:[\{Slot:0b,id:\"minecraft:apple\",count:3\}]\}", "summon pig 6.5 -60 4.5 \{NoAI:1b\}", "item replace entity Ann weapon.mainhand with {if c.held == "chestplate" { "stick" } else { c.held }}", "effect give Ann saturation 1 9 true"] { s.rig.console(l) }
+        if c.held == "chestplate" {
+            for l in ["clear Ann", "item replace entity Ann armor.chest with diamond_chestplate"] { s.rig.console(l) }
+        }
+        // What a hit left of her, and that she can be hit again.
+        s.rig.console("effect give Ann instant_health 1 9 true")
+        s.rig.tick_n(25)
+        s.rig.console(c.does)
+        s.rig.tick_n(2)
+        for asked in c.wants {
+            let said = answer_fast(mut s.rig, "execute {asked}")
+            let has = answer_fast(mut s.rig, "data get entity Ann SelectedItem")
+            let health = answer_fast(mut s.rig, "data get entity Ann Health")
+            s.want(said.contains("passed"), "it {c.does}: not so that {asked}: {said}, {has}, {health}")
+        }
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    beside(calx)
+    println("ok")
+}
+
+// What the first of two bundles wrote in its handler is there before what the second has the server do in its own. Two breaks, two of damage and a
+// count of two.
+fn beside(calx: String) {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    for (name, lines) in [("Marks", MARKS), ("Beside", BESIDE)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(String(name), String(lines)))!
+        _ = convert(calx.copy(), [jar], join(plugins.copy(), "{name.to_lower_root()}.calcite"))
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:block_drops false"] { s.rig.console(l) }
+    let ann = s.join("Ann")
+    s.rig.accept_pending(ann)
+    for l in ["gamemode survival Ann", "attribute Ann minecraft:block_break_speed base set 1024", "attribute Ann minecraft:block_interaction_range base set 9", "tp Ann -3.5 -60 0.5 -90 20", "item replace entity Ann weapon.mainhand with iron_pickaxe", "fill 2 -60 0 3 -60 0 stone"] { s.rig.console(l) }
+    s.rig.tick_n(3)
+    s.rig.accept_pending(ann)
+    s.rig.send(ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 20.0f32, flags: ON_GROUND }, State.Play))
+    s.rig.tick_n(2)
+    s.rig.send(ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 4u8, sequence: 1 }, State.Play))
+    s.rig.tick_n(3)
+    let gone = answer_fast(mut s.rig, "execute if blocks 2 -60 0 3 -60 0 2 -50 0 all")
+    let tool = answer_fast(mut s.rig, "execute if items entity Ann weapon.mainhand iron_pickaxe[damage=2,lore=[\{text:\"\",extra:[\"2\"]\}]]")
+    let shown = answer_fast(mut s.rig, "data get entity Ann SelectedItem")
+    s.want(gone.contains("passed") and tool.contains("passed"), "two bundles, two breaks: {gone}, {shown}")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+}

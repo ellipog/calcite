@@ -1,0 +1,125 @@
+module jrt.input_recipes
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.menus.{TOP, type_of}
+import jrt.recipe_choices.{choice_of, test_any}
+import jrt.recipes.{recipe_ref}
+import jrt.slots.{new_server_item, stack_of, stacks_in}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// The recipes that take what's in a furnace, on a smithing table or in a stonecutter.
+
+fn kind_of(recipe: Tag) -> String {
+    return ((recipe.get("type") ?? Tag.End).as_str() ?? "").trim_prefix("minecraft:").copy()
+}
+
+// Whether a recipe's ingredient takes a stack. One it doesn't name takes only an empty slot.
+fn takes(vm: mut Vm, recipe: Tag, name: str, stack: Stack?) -> bool ! Thrown {
+    let ingredient = recipe.get(name) else return stack == none
+    let s = stack else return false
+    let choice = choice_of(mut vm, ingredient)
+    let item = new_server_item(mut vm, s.copy())
+    return try test_any(mut vm, choice, item)
+}
+
+// The recipes of the given kinds whose ingredients take the stacks, in the server's order, or the first
+// of them alone.
+fn that_take(vm: mut Vm, kinds: List<str>, names: List<str>, stacks: List<Stack?>, first: bool) -> List<Ref> ! Thrown {
+    var out: List<Ref> = []
+    for id in vm.host.bags.recipe_names() {
+        let recipe = vm.host.bags.recipe(id) else continue
+        let kind = kind_of(recipe)
+        if not kinds.any(|k| k == kind) {
+            continue
+        }
+        var fits = true
+        for (at, name) in names.enumerate() {
+            let stack = if at < stacks.len() { stacks[at].copy() } else { none }
+            if not (try takes(mut vm, recipe, name, stack)) {
+                fits = false
+                break
+            }
+        }
+        if fits {
+            out.push(try recipe_ref(mut vm, id, recipe))
+            if first {
+                break
+            }
+        }
+    }
+    return out
+}
+
+/// How many ticks the furnace that the server calls `block` takes for a stack, or `none` where it has no
+/// recipe for it.
+pub fn time_to_cook(vm: mut Vm, block: String, stack: Stack?) -> i32? ! Thrown {
+    let s = stack else return none
+    if s.is_empty() {
+        return none
+    }
+    let (kind, usual) = match block.trim_prefix("minecraft:") {
+        "blast_furnace" => ("blasting", 100),
+        "smoker" => ("smoking", 100),
+        _ => ("smelting", 200),
+    }
+    for id in vm.host.bags.recipe_names() {
+        let recipe = vm.host.bags.recipe(id) else continue
+        if kind_of(recipe) == kind and (try takes(mut vm, recipe, "ingredient", some(s.copy()))) {
+            return some(if let t = recipe.get("cookingtime") { i32.wrap(t.as_int() ?? i64(usual)) } else { usual })
+        }
+    }
+    return none
+}
+
+/// Whether this kind of furnace has a recipe for an item.
+//@ org/bukkit/inventory/FurnaceInventory.canSmelt(Lorg/bukkit/inventory/ItemStack;)Z
+pub fn can_smelt(vm: mut Vm, this: Ref, item: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if item == NULL {
+        return false
+    }
+    let s = try stack_of(vm, item)
+    if s.is_empty() {
+        return false
+    }
+    let kind = match type_of(vm, this) {
+        "BLAST_FURNACE" => "blasting",
+        "SMOKER" => "smoking",
+        _ => "smelting",
+    }
+    return not (try that_take(mut vm, [kind], ["ingredient"], [some(s)], true)).is_empty()
+}
+
+/// Null where there's none for what's on the table.
+//@ org/bukkit/inventory/SmithingInventory.getRecipe()Lorg/bukkit/inventory/Recipe;
+pub fn smithing_recipe(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let held = stacks_in(mut vm, this)
+    if held.len() < 3 or held[1] == none {
+        return NULL
+    }
+    let found = try that_take(mut vm, ["smithing_transform", "smithing_trim"], ["template", "base", "addition"], held, true)
+    return if found.is_empty() { NULL } else { found[0] }
+}
+
+fn cuts(vm: mut Vm, view: Ref) -> List<Ref> ! Thrown {
+    let top = try vm.get_r(view, TOP)
+    let held = stacks_in(mut vm, top)
+    if held.is_empty() or held[0] == none {
+        return []
+    }
+    return try that_take(mut vm, ["stonecutting"], ["ingredient"], [held[0].copy()], false)
+}
+
+//@ org/bukkit/inventory/view/StonecutterView.getRecipes()Ljava/util/List;
+pub fn cutting_recipes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let all = try cuts(mut vm, this)
+    return vm.new_list(all)
+}
+
+//@ org/bukkit/inventory/view/StonecutterView.getRecipeAmount()I
+pub fn cutting_amount(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return i32.wrap((try cuts(mut vm, this)).len())
+}

@@ -106,7 +106,7 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 
 ## data_pack_file
 
-このプラグイン自身のデータパック `plugin/<id>` に、プラグインが同梱したものと同じようにファイルを追加します。プラグインの設定によって内容が変わるファイルに使います。同じパスに同梱されたファイルより優先され、同じパスへの2回目の呼び出しは1回目を置き換えます。ファイルは今回の起動だけのものなので、プラグインを読み込むたびに追加してください。バンドルの `data/` と同じく、ネイティブで実行されるプラグインだけが使えます。WASM プラグインには `unsupported` を返します。`require-trusted-plugins=true` の場合、信頼されていないプラグインのファイルは除かれます。ファイルを追加するプラグインは、サーバーの稼働中に再読み込みできません。
+このプラグイン自身のデータパック `plugin/<id>` に、プラグインが同梱したものと同じようにファイルを追加します。プラグインの設定によって内容が変わるファイルに使います。同じパスに同梱されたファイルより優先され、同じパスへの2回目の呼び出しは1回目を置き換えます。ファイルは今回の起動だけのものなので、プラグインを読み込むたびに追加してください。バンドルの `data/` と同じく、ネイティブで実行されるプラグインだけが使えます。WASM プラグインには `unsupported` を返します。`require-trusted-plugins=true` の場合、信頼されていないプラグインのファイルは除かれます。ファイルを追加するプラグインは、サーバーの稼働中に再読み込みできません。`data_pack_put` は代わりに2つ目のパックを作り、WASM プラグインからも使えます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -145,7 +145,7 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 
 ## advancement_list
 
-すべてのデータパックを適用した後にサーバーが読み込んでいる進捗を一覧します。再読み込みで一覧が変わることがあるため、すべてのページを 1 回の呼び出しで読み取ってください。`after` の形式が正しくない場合は `bad_argument`、もう読み込まれていない場合は `not_found`、サーバーのデータに届かない呼び出しでは `unsupported` を返します。
+すべてのデータパックを適用した後にサーバーが読み込んでいる進捗を一覧します。再読み込みで一覧が変わることがあるため、すべてのページを 1 回の呼び出しで読み取ってください。`after` の形式が正しくない場合は `bad_argument`、もう読み込まれていない場合は `not_found`、サーバーのデータに届かない呼び出しでは `unsupported` を返します。`whole_world` があれば、サーバースコープの `advancement_ids` ですべてを一度に取得できます。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -178,3 +178,268 @@ int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t 
 | `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
 
 結果: `bytes`. 名前のない NBT 複合タグ。`id`、`parent`、`root` は文字列、`children` と `criteria` は文字列のリスト、`requirements` はそのようなリストのリストで、それぞれから達成基準を 1 つ満たせば十分です。`name` はチャットに表示されるテキストコンポーネントです。`display` は `title`、`description`、`icon`、`frame`（`task`、`goal`、`challenge`）、`background` と、バイトのフラグ `show_toast`、`announce_to_chat`、`hidden` を持つ複合タグです。`parent` はルートの場合と親が読み込まれていない場合、`root` は祖先が読み込まれていない場合、`display` は進捗が表示されない場合、`background` は背景がない場合に省かれます。今後のバージョンでフィールドが追加されることがあります。
+
+## advancement_ids
+
+存在するすべての進捗を 1 つのリストで返します。レシピを与えるだけのものも含みます。`advancement_list` は同じ ID をページごとのテキストで返し、リージョンの呼び出しでも使えます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 660 | 1.193 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. それぞれの ID の NBT リスト。サーバーが持つ順です。
+
+## advancement_read
+
+進捗の内容。表示のしかた、ツリーでの位置、必要な条件がわかります。この ID の進捗がなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 661 | 1.193 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+
+結果: `bytes`. NBT 複合タグ。`id`、チャットに表示される `name`、条件の名前のリスト `criteria`、条件のリストのリスト `requirements`（それぞれから 1 つ満たせば十分）、親があれば `parent`、`root` と `children`（いずれも ID）を持ちます。表示される進捗には `display` もあり、`title`、`description`、`icon`、`frame`（`task`、`goal`、`challenge`）、あれば `background`、`toast`、`announce`、`hidden`、`x`、`y` を持ちます。
+
+## recipe_add
+
+サーバーの実行中にレシピを追加します。`/reload`、再起動、または`recipe_remove`まで残ります。同じIDのものがあれば`conflict`、レシピでなければ`bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 682 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | レシピのID。どの名前空間でもかまいません。 |
+| `recipe` | `bytes` | データパックのレシピと同じフィールドを持つNBT複合タグ。結果はコンポーネントを自由に持てるアイテムスタックそのものです。材料には、アイテムスタックのリスト`calcite:exact`を持つ複合タグも使え、その場合はそれらだけを受け付けます。鍛冶レシピの結果は、`calcite:copies`がfalseでない限り、ベースのコンポーネントも引き継ぎます。クラフト、鍛冶、調理のレシピで`calcite:by_claim`がtrueのものは、`recipes`の取得がそのレシピを答えたときだけ合います。 |
+
+成功時は 0 を返します。
+
+## recipe_remove
+
+`/reload`または再起動までレシピを取り除きます。データパックのものも対象です。そのレシピがなければ`not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 683 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | レシピのID。 |
+
+成功時は 0 を返します。
+
+## recipe_reset
+
+レシピをデータパックのとおりに戻すか、すべて取り除きます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 684 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `empty` | `bool` | すべてのレシピを取り除くかどうか。 |
+
+成功時は 0 を返します。
+
+## recipe_names
+
+すべてのレシピのID。サーバーが照合する順です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 685 | 1.193 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 文字列のNBTリスト。
+
+## recipe_read
+
+レシピ。`recipe_add`が受け取る形です。そのレシピがなければ`not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 686 | 1.193 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | レシピのID。 |
+
+結果: `bytes`. レシピのフィールドを持つNBT複合タグ。
+
+## recipe_match
+
+クラフトグリッドで何ができるかを、クラフトせずに調べます。呼び出しが始まった時点のレシピを使います。何もできなければ`not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 687 | 1.193 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `width` | `i32` | グリッドの幅。1から3。 |
+| `height` | `i32` | グリッドの高さ。1から3。 |
+| `items` | `bytes` | スロットごとのアイテムスタックを持つNBT複合タグ。スロットは0から行順に数えます。空のスロットは省きます。 |
+
+結果: `bytes`. NBT複合タグ。`recipe`はレシピのID、`result`はできるアイテムスタック、`remaining`は空のバケツなど、グリッドに残るスタックをスロットごとに持ちます。
+
+## advancement_load
+
+サーバーの実行中に進捗を追加します。同じ呼び出しの中ですぐに読んだり達成させたりでき、クライアントにはティックの終わりに伝わります。それまでに達成させていれば通知も出ます。`keep` は、Paper と同じようにワールドのデータパック `bukkit` に残すかどうかです。残さないものは `/reload` か再起動までです。同じ ID のものがあれば `conflict`、進捗でない場合や、`keep` で ID がファイル名にできない場合は `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 745 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+| `json` | `str` | 進捗。データパックのファイルと同じ JSON です。 |
+| `keep` | `bool` | ワールドに残すかどうか。 |
+
+成功時は 0 を返します。
+
+## advancement_remove
+
+`advancement_load` でワールドに残した進捗を取り除きます。Paper と同じように、進捗そのものは `/reload` か再起動まであるので、まだプレイヤーに達成させられます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 746 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
+
+結果: `bool`. ワールドに残っていたかどうか。
+
+## brew_mix_add
+
+サーバーの稼働中に醸造台の調合を追加します。材料を1つ使い、受け付けた瓶をそれぞれ結果に変えます。調合はレシピより先に、最後に追加したものから順に調べられます。レシピの一覧には入りませんが、`recipe_read`と`recipe_remove`はそのIDを受け付けます。再起動、`brew_mix_remove`、プラグインの再読み込みまで残ります。同じIDの調合かレシピがあれば`conflict`、調合でなければ`bad_argument`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 769 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 調合のID。名前空間は問いません。 |
+| `mix` | `bytes` | NBTコンパウンド。瓶のスロットに入るものの`input`、`ingredient`、任意のコンポーネントを持つ完全なアイテムスタックの`result`を持ちます。最初の2つは`recipe_add`と同じ材料か、スタックごとに`brew_mix`イベントで尋ねさせる`calcite:asks`です。スロットに入れられるかはスタックではなくアイテムで決まるため、`calcite:asks`を使うときは`input_items`と`ingredient_items`でどのアイテムかを指定します。どちらも材料です。2つ目がないと、ほかのレシピがその材料のアイテムを受け付けないかぎり、調合は醸造されません。 |
+
+成功時は 0 を返します。
+
+## brew_mix_remove
+
+調合を取り除きます。その調合がなければ`not_found`。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 770 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 調合のID。 |
+
+成功時は 0 を返します。
+
+## brew_mix_reset
+
+プラグインが追加した調合をすべて取り除きます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 771 | 1.193 | server | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
+```
+
+成功時は 0 を返します。
+
+## data_pack_put
+
+プラグインの2つ目のデータパック `plugin/<id>/made` にファイルを入れます。プラグインに同梱のパックへ追加する `data_pack_file` と違い、ネイティブと WASM のどちらのプラグインでも使えます。このパックは、ワールドのパックとプラグインの `data` フォルダーの後に読み込まれます。どの名前空間のどのレジストリやタグにも追加でき、ゲームにあるものを変えることもできます。パックはプラグインのロードごとに作り直されるので、毎回すべてのファイルを渡してください。サーバーの実行中は、同じファイルを渡す場合にだけプラグインを再読み込みできます。パスまたは JSON に誤りがあると `bad_argument` を返し、理由は `last_error` で分かります。コマンドを実行できるもの（`function`、`structure`、`worldgen`、`trial_spawner`、関数のタグ）は、`console` 権限がないと `denied` を返します。サーバーの起動時にパックを読み込めない場合、サーバーはそのプラグインを無効にし、プラグインなしで起動します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 772 | 1.193 | global, ロード時のみ | `registries` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_data_pack_put(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `path` | `str` | パック内のファイルのパス。例: `data/my_plugin/enchantment/zap.json`。`data` の前にオーバーレイのフォルダーを置くこともでき、`pack.mcmeta` も使えます。 |
+| `contents` | `bytes` | ファイルの内容。最大 16 MiB です。 |
+
+成功時は 0 を返します。
+
+## data_pack_read
+
+読み込まれるデータパックのフォルダーにある JSON ファイルを、ワールドのロード前に読み取ります。対象は Minecraft 自身のパック、ワールドのパック、このプラグインより前にロードされたプラグインのパックです。このプラグインが渡したものはまだ含まれません。パックが持てるフォルダーでない場合は `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 773 | 1.193 | global, ロード時のみ | `registries` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `folder` | `str` | 各名前空間のフォルダー。例: `tags/item`、`enchantment`。その中のフォルダーも含まれます。 |
+
+結果: `bytes`. ファイルの ID ごとにリストを持つ NBT コンパウンド。各パックにあるそのファイルの内容がバイト配列で、最も下のパックから順に並びます。

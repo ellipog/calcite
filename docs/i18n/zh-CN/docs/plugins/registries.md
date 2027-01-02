@@ -820,7 +820,7 @@ pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
 
 取决于插件配置的文件可以在插件加载时生成：`data_pack_file(path, contents)` 会在本次启动期间把文件加入插件的数据包，并优先于插件在同一路径自带的文件。请根据 `worldgen_config_offer` 返回的内容生成会改变世界生成的文件。那是世界保留的配置，因此即使之后有人修改设置，新区块也能与旧区块衔接。
 
-世界会保留按名称为某个维度提供的配置，例如 `minecraft:overworld`，但不会保留为 `*` 提供的配置。此后，该插件就算作生成该维度的插件：如果缺少该插件，或者更新后的版本没有在 [`continues`](worldgen.md) 中列出旧版本，服务器就不会使用该世界启动。只有以原生方式运行的插件才能添加文件。如果插件自己的数据包中有链接，或者在插件要添加文件的位置有一个文件夹，日志会说明这一点，并忽略整个数据包。这时，保留了这种配置的世界也无法启动。
+世界会保留按名称为某个维度提供的配置，例如 `minecraft:overworld`，但不会保留为 `*` 提供的配置。此后，该插件就算作生成该维度的插件：如果缺少该插件，或者更新后的版本没有在 [`continues`](worldgen.md) 中列出旧版本，服务器就不会使用该世界启动。只有以原生方式运行的插件才能这样添加文件。如果插件自己的数据包中有链接，或者在插件要添加文件的位置有一个文件夹，日志会说明这一点，并忽略整个数据包。这时，保留了这种配置的世界也无法启动。
 
 配方的 `type` 可以是插件注册的 `recipe_serializer`。服务器只检查文件是否为一个带有已知类型的对象。配方书不会显示该配方，但进度和配方标签可以引用它。插件在自己的 [live 实例](live-instance.md#data-packs)中用 `live_resource` 自行读取该文件。
 
@@ -833,5 +833,38 @@ pub fn softer_amethyst(ctx: LiveCtx) -> Json ! AbiError {
 服务器会保留每个应答，只有在合成格不同、执行 `/reload` 之后或 live 实例重新启动之后才会再次询问，因此应答只能取决于输入。这些调用不带玩家，插件失败时什么也不产出。对于服务器尚未询问过的合成格，`live_craft` 会跳过这些配方。
 
 在内存中保存状态并每刻运行的方块和实体，见 [live 实例](live-instance.md)。
+
+## 插件自己的数据包 {#a-data-pack-of-its-own}
+
+插件还可以在加载时创建数据包，其中可以包含数据包能有的任何内容：魔咒、伤害类型、标签、配方、战利品表等，命名空间不限。这是插件自带数据包之外的第二个数据包，用 `data_pack_put` 放入文件。原生插件和 WASM 插件都可以使用。而 `data_pack_file` 是把文件加入插件自带的数据包，只能在原生插件中使用。第二个数据包在世界的数据包和插件的 `data` 文件夹之后读取。`/datapack list` 将其显示为 `plugin/<id>/made`。每次加载插件时都会重新创建，因此它可以随插件的设置而变化。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "lamps", name: "Lamps", version: "0.1.0")
+pub struct Lamps {
+    glow: Glow
+}
+
+pub struct Glow {}
+
+impl Part for Glow {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.data_pack_put(String("data/lamps/enchantment/glow.json"), #"{"description": "Glow", "supported_items": "minecraft:redstone_lamp", "weight": 5, "max_level": 1, "min_cost": {"base": 10, "per_level_above_first": 0}, "max_cost": {"base": 40, "per_level_above_first": 0}, "anvil_cost": 2, "slots": ["hand"]}"#.to_bytes())
+        try ctx.data_pack_put(String("data/minecraft/tags/enchantment/in_enchanting_table.json"), #"{"values": ["lamps:glow"]}"#.to_bytes())
+    }
+}
+```
+
+在标签中，其他数据包的内容会保留，除非文件中有 `"replace": true`。
+
+| 调用 | 作用 | 失败情况 |
+| --- | --- | --- |
+| `data_pack_put(path, contents)` | 将文件放入数据包，或替换之前为该路径提供的文件。JSON 必须是有效的 JSON。服务器读取数据包时会检查其内容。 | 没有 `registries` 时返回 `missing_capability`。函数、结构、世界生成、试炼刷怪笼和函数标签可以执行命令，没有 `console` 时返回 `denied`。加载之后返回 `wrong_phase`。数据包不能有的路径、不是 JSON 的文本或过大的数据包返回 `bad_argument`，原因见 `last_error`。 |
+| `data_pack_read(folder)` | 给出 `tags/item` 这类文件夹及其子文件夹中的 JSON 文件：一个 NBT 复合标签，每个文件的 ID 对应一个列表，依次为各数据包中的该文件，最低的数据包在前。其中包括 Minecraft 的数据包、世界的数据包，以及在此插件之前加载的插件的数据包。 | 没有 `registries` 时返回 `missing_capability`。加载之后返回 `wrong_phase`。数据包不能有的文件夹返回 `bad_argument`。 |
+
+如果服务器启动时无法读取该数据包，服务器会记录原因，停用该插件，并在没有它的情况下启动。服务器运行期间，只有提供的文件相同时才能重新加载插件，否则需要重启。
 
 参考文档（英文）：[registry](../../../../../docs/plugins/api/registry.md)。

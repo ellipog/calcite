@@ -1,0 +1,244 @@
+/// Checks the records that all plugins made for Paper share (D3142), in `plugin.storage`: changed a key at a time, so two plugins or two regions that change
+/// one in the same tick never undo each other; taken in once from what each plugin had of its own and from what Paper saved, so a key that was taken away
+/// since doesn't come back, not after the next load nor after a crash; and gone with the thing they're on.
+module test.plugin_shared_data
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{LIFETIME_SAVED, STATUS_OK}
+import plugin.manifest.{Manifest}
+import plugin.service_host.{ServiceHost, Snapshot}
+import plugin.storage.{DataFiles, Owner, Patch, Pending, RegionalWrites, SHARED, SHARED_VALUES, Store}
+import server.link.{PlayerFileTape}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.nbt.{Tag, encode_any}
+import std.path.{join, parent_dir}
+import std.thread.{sleep}
+
+const COW: str = "0b4f7c5e-2c51-4d6e-9a43-3d2a5f1e6b70"
+
+// The files on the disk, by their names.
+struct MapFiles {
+    files: Map<String, List<u8>>
+}
+
+impl DataFiles for MapFiles {
+    fn read_file(self, key: String) -> List<u8>? ! String {
+        return if let b = self.files.find(key) { some(b.copy()) } else { none }
+    }
+}
+
+fn cow() -> Owner {
+    return Owner.Entity(Uuid.parse(String(COW))!)
+}
+
+fn compound(fields: List<(str, Tag)>) -> Tag {
+    var m = LinkedMap<String, Tag>()
+    for (key, value) in fields { m.insert(String(key), value.copy()) }
+    return Tag.Compound(m)
+}
+
+fn bytes(t: Tag) -> List<u8> {
+    var out = List<u8>()
+    encode_any(t, mut out)
+    return out
+}
+
+fn patch(set: List<(str, i32)>, gone: List<str> = []) -> Patch {
+    let sets: List<(str, Tag)> = set.map(|p| (p.0, Tag.Int(p.1)))
+    return Patch.read(bytes(compound([("set", compound(sets)), ("gone", Tag.List(gone.map(|g| Tag.String(String(g)))))]))) ?? panic("no patch")
+}
+
+// The keys and values in order, `a:b=1 c:d=2`.
+fn shown(values: LinkedMap<String, Tag>) -> String {
+    var all = List<String>()
+    for (key, value) in values { all.push("{key}={value.as_int() ?? -1}") }
+    all.sort()
+    return all.join(" ")
+}
+
+fn is(got: String, want: str, what: String) {
+    assert(got == want, "{what}: `{got}`, not `{want}`")
+}
+
+// What's saved by now, over `old`, as the next start finds it.
+fn saved(store: mut Store, old: MapFiles) -> MapFiles {
+    var files = old.files.copy()
+    for (key, data, receipt) in store.flush() {
+        if data.is_empty() { _ = files.remove(key) } else { files.insert(key.copy(), data.copy()) }
+        receipt.copy().finish(key.copy(), true)
+    }
+    return MapFiles { files: files }
+}
+
+// What plugin `id` had of its own on the cow before they shared it.
+fn own_record(files: mut MapFiles, id: str, values: List<(str, i32)>, name: str = SHARED_VALUES) {
+    var store = Store.new()
+    var direct: Pending? = none
+    let sets: List<(str, Tag)> = values.map(|p| (p.0, Tag.Int(p.1)))
+    assert(store.write(files, mut direct, String(id), cow(), LIFETIME_SAVED, String(name), bytes(compound(sets))) == STATUS_OK, "{id} writes")
+    files = saved(mut store, files)
+}
+
+fn regions() {
+    var files = MapFiles { files: Map() }
+    var store = Store.new()
+    assert(store.load(files, SHARED, cow()) == none, "no file yet")
+    var waiting = RegionalWrites()
+    for (region, change) in [(1u32, patch([("a:x", 1), ("a:same", 1)])), (2u32, patch([("b:y", 2), ("a:same", 2)], ["a:x"])), (1u32, patch([("a:z", 3)], ["a:same"]))] {
+        var call = Pending.new()
+        call.patch(cow(), SHARED_VALUES, change.copy())
+        waiting.accept(region, none, call, false)
+    }
+    // Each region sees its own.
+    for (region, want) in [(1u32, "a:x=1 a:z=3"), (2u32, "a:same=2 b:y=2"), (3u32, "")] {
+        var values = store.shared(cow(), SHARED_VALUES)
+        waiting.lay_over(region, cow(), SHARED_VALUES, mut values)
+        is(shown(values), want, "region {region} before the barrier")
+    }
+    assert(waiting.patched_in(1) == 2 and waiting.patched_in(3) == 0, "how often each was changed")
+    // One's after the other's, and neither takes away what it didn't name.
+    waiting.commit(mut store, files)
+    is(shown(store.shared(cow(), SHARED_VALUES)), "a:same=2 a:z=3 b:y=2", String("after the barrier"))
+    assert(store.patched == 2, "the count after it: {store.patched}")
+    files = saved(mut store, files)
+    var next = Store.new()
+    assert(next.load(files, SHARED, cow()) == none, "the file reads")
+    is(shown(next.shared(cow(), SHARED_VALUES)), "a:same=2 a:z=3 b:y=2", String("after a restart"))
+}
+
+fn taking_in() {
+    var files = MapFiles { files: Map() }
+    own_record(mut files, "shop", [("shop:owner", 1), ("both:key", 1), ("other:late", 1)])
+    own_record(mut files, "graves", [("graves:of", 2), ("shop:owner", 2), ("both:key", 2), ("other:late", 2)])
+    own_record(mut files, "elsewhere", [("elsewhere:own", 3)], "its own record")
+    let plugins: List<String> = [String("elsewhere"), String("graves"), String("shop")]
+    let newer = |file: String| if file.contains("/shop/") { 20i64 } else { 10i64 }
+
+    var store = Store.new()
+    _ = store.load(files, SHARED, cow())
+    let twice = store.take_in(files, cow(), plugins, newer)
+    // `shop:owner` is Shop's by its name, and the other two are of neither, so the newer file's.
+    is(shown(store.shared(cow(), SHARED_VALUES)), "both:key=1 graves:of=2 other:late=1 shop:owner=1", String("put together"))
+    var said = twice.map(|t| "{t.0} {t.1}")
+    said.sort()
+    is(said.join(", "), "both:key shop, other:late shop, shop:owner shop", String("what two had"))
+    // Their own records stay.
+    let kept = files.files.len()
+    files = saved(mut store, files)
+    assert(files.files.len() == kept + 1, "the old files are still there: {files.files.len()}")
+
+    // A key that's taken away afterwards stays away, when it's loaded again and after a restart, also once it was the last.
+    for key in ["graves:of", "both:key", "other:late", "shop:owner"] {
+        changes(mut store, files, patch([], [key]))
+        files = saved(mut store, files)
+        var next = Store.new()
+        _ = next.load(files, SHARED, cow())
+        assert(next.take_in(files, cow(), plugins, newer).is_empty(), "nothing is taken in twice")
+        assert(not next.shared(cow(), SHARED_VALUES).contains(key), "{key} came back")
+    }
+    var empty = Store.new()
+    _ = empty.load(files, SHARED, cow())
+    is(shown(empty.shared(cow(), SHARED_VALUES)), "", String("all of them gone"))
+
+    // A plugin that comes later brings its own then, and takes nothing of the others' away.
+    own_record(mut files, "late", [("late:mark", 5), ("shop:new", 5)])
+    changes(mut empty, files, patch([("shop:new", 9)]))
+    var more = plugins.copy()
+    more.push(String("late"))
+    _ = empty.take_in(files, cow(), more, newer)
+    is(shown(empty.shared(cow(), SHARED_VALUES)), "late:mark=5 shop:new=9", String("what's there is never written over"))
+
+    // Killed before the shared file was saved, what was changed in it is gone with what was taken in, so all of it is taken in anew.
+    var killed = Store.new()
+    _ = killed.load(files, SHARED, cow())
+    _ = killed.take_in(files, cow(), more, newer)
+    is(shown(killed.shared(cow(), SHARED_VALUES)), "late:mark=5 shop:new=5", String("after a crash between the two saves"))
+}
+
+fn put_on_disk(files: MapFiles, dir: String, whose: str) {
+    for (key, data) in files.files {
+        if not key.contains("/{whose}/") { continue }
+        let at = join(dir.copy(), key.copy())
+        make_dir_all(parent_dir(at) ?? String())!
+        write(at, data)!
+    }
+}
+
+// A replay puts them together as it was done while recording, whatever has become of the files since.
+fn replayed() {
+    let dir = temp_dir()!
+    var files = MapFiles { files: Map() }
+    own_record(mut files, "shop", [("both:key", 1)])
+    own_record(mut files, "graves", [("both:key", 2)])
+    put_on_disk(files, dir, "shop")
+    unsafe { sleep(20000000) }
+    put_on_disk(files, dir, "graves")
+    let old: List<String> = [String("graves"), String("shop")]
+    var h = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, false, Snapshot {})
+    h.player_files = PlayerFileTape { recording: true }
+    h.take_in(cow(), old)
+    is(shown(h.store.shared(cow(), SHARED_VALUES)), "both:key=2", String("the newer file's"))
+    let kept = h.player_files.kept.copy()
+    h.stop()
+    unsafe { sleep(20000000) }
+    put_on_disk(files, dir, "shop")
+    var again = ServiceHost.new(dir.copy(), "{dir}/plugins", 7, true, Snapshot {})
+    again.player_files = PlayerFileTape { replay: some(kept) }
+    again.take_in(cow(), old)
+    is(shown(again.store.shared(cow(), SHARED_VALUES)), "both:key=2", String("and the same in a replay"))
+    assert(again.player_files.mismatch == none, "it asked for what was recorded")
+    again.stop()
+    remove_dir_all(dir)!
+}
+
+fn changes(store: mut Store, files: MapFiles, p: own Patch) {
+    var call = Pending.new()
+    call.patch(cow(), SHARED_VALUES, p)
+    store.apply(files, mut call)
+}
+
+fn papers() {
+    var files = MapFiles { files: Map() }
+    let Tag.Compound(values) = compound([("shop:owner", Tag.Int(1)), ("shop:level", Tag.Int(2))]) else return
+    var store = Store.new()
+    _ = store.load(files, SHARED, cow())
+    changes(mut store, files, patch([("shop:level", 7)]))
+    store.take_papers(cow(), SHARED_VALUES, values)
+    is(shown(store.shared(cow(), SHARED_VALUES)), "shop:level=7 shop:owner=1", String("Paper's, but never over a newer one"))
+    changes(mut store, files, patch([], ["shop:owner", "shop:level"]))
+    files = saved(mut store, files)
+    var next = Store.new()
+    _ = next.load(files, SHARED, cow())
+    next.take_papers(cow(), SHARED_VALUES, values)
+    is(shown(next.shared(cow(), SHARED_VALUES)), "", String("Paper's doesn't come back either"))
+    // It goes with the cow, and with it what it had taken in.
+    store.erase_entity(Uuid.parse(String(COW))!)
+    files = saved(mut store, files)
+    assert(files.files.is_empty(), "nothing is left of a cow that's gone")
+}
+
+// No plugin gets that folder for itself, and what one of that name left there before stays as it was.
+fn the_name() {
+    let err(why) = Manifest.parse("id = \"bukkit\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\n") else panic("a plugin called bukkit")
+    assert(why.contains("no plugin can be called `bukkit`"), why)
+    var files = MapFiles { files: Map() }
+    own_record(mut files, SHARED, [("left", 4)], "its own record")
+    var store = Store.new()
+    _ = store.load(files, SHARED, cow())
+    is(shown(store.shared(cow(), SHARED_VALUES)), "", String("a folder of that name from before"))
+    changes(mut store, files, patch([("a:x", 1)]))
+    files = saved(mut store, files)
+    var next = Store.new()
+    _ = next.load(files, SHARED, cow())
+    is(shown(next.shared(cow(), SHARED_VALUES)), "a:x=1", String("what's shared beside it"))
+    is(shown(next.shared(cow(), "its own record")), "left=4", String("what was there"))
+}
+
+pub fn main() {
+    the_name()
+    regions()
+    taking_in()
+    replayed()
+    papers()
+    println("ok")
+}

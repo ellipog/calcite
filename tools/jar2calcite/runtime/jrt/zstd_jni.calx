@@ -1,0 +1,703 @@
+module jrt.zstd_jni
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.buffers.{capacity, place_of}
+import jrt.classes.{LONG_ARRAY}
+import jrt.data.{Data}
+import jrt.vm.{Vm}
+import jrt.zstd_frames.{
+    DST_TOO_SMALL, GENERIC, HIGHEST_LEVEL, LOWEST_LEVEL, OUT_OF_BOUND, PACK_OUT, Packing, STAGE_WRONG, Step, UNPACK_IN, UNPACK_OUT, Unpacking, Until, bound, code_of, dictionary_id,
+    error_name, header_at, is_error,
+}
+import std.memory.{Global}
+import std.zstd
+import std.zstd.{Dictionary}
+
+// The native methods of `com.github.luben:zstd-jni`, which packs and unpacks Zstandard with the C library. Its classes
+// are translated like a plugin's own code, so its streams, its pools of buffers and its exceptions are as they are, and
+// what they ask of the C library comes here. `jrt.zstd_frames` has the work, by `std.zstd`.
+//
+// A few of those methods set fields of the object they're called on, or read one of a dictionary's. `rewrites.calx`
+// gives them code that does it by the field's name and asks `calcite.Zstd` for the rest.
+//
+// `compressUnsafe` and `decompressUnsafe` aren't here: they're given places in the computer's memory.
+
+// What the library keeps for a context, a stream or a dictionary, whose number Java has for its place in memory.
+enum Part {
+    Packs(Packing)
+    Unpacks(Unpacking)
+    Knows(Shared<Dictionary>, i32)
+}
+
+struct Parts {
+    last: i64 = 0
+    all: Map<i64, Part> = Map()
+}
+
+fn keep(part: own Part) -> i64 {
+    var p = unsafe { Global<Parts>.take() } ?? Parts()
+    p.last += 1
+    let number = p.last
+    p.all.insert(number, part)
+    unsafe { Global.put(p) }
+    return number
+}
+
+fn let_go(number: i64) {
+    var p = unsafe { Global<Parts>.take() } else return
+    _ = p.all.remove(number)
+    unsafe { Global.put(p) }
+}
+
+// Takes one out to work with it, and `back` puts it there again.
+fn taken(number: i64) -> Part? {
+    var p = unsafe { Global<Parts>.take() } else return none
+    let out = p.all.remove(number)
+    unsafe { Global.put(p) }
+    return out
+}
+
+fn back(number: i64, part: own Part) {
+    var p = unsafe { Global<Parts>.take() } else return
+    p.all.insert(number, part)
+    unsafe { Global.put(p) }
+}
+
+fn packing(number: i64) -> Packing? {
+    let part = taken(number) else return none
+    if let Packs(p) = part { return some(p) }
+    back(number, part)
+    return none
+}
+
+fn unpacking(number: i64) -> Unpacking? {
+    let part = taken(number) else return none
+    if let Unpacks(u) = part { return some(u) }
+    back(number, part)
+    return none
+}
+
+fn knows(number: i64) -> (Shared<Dictionary>, i32)? {
+    let part = taken(number) else return none
+    let out: (Shared<Dictionary>, i32)? = if let Knows(d, level) = part { some((d.copy(), level)) } else { none }
+    back(number, part)
+    return out
+}
+
+// Bytes. A buffer that's direct has an array here too, and Java has none of them for it.
+
+fn part_of(vm: Vm, array: Ref, from: i32, n: i32) -> List<u8> ! Thrown {
+    try vm.not_null(array)
+    if let Bytes(xs) = vm.objects[array.page()].value[array.slot()].data {
+        let start = usize.wrap(from.max(0)).min(xs.len())
+        let end = (start + usize.wrap(n.max(0))).min(xs.len())
+        return xs[start..end].map(|b| u8.wrap(b))
+    }
+    return []
+}
+
+fn put(vm: mut Vm, array: Ref, from: i32, bytes: List<u8>) {
+    if let Bytes(xs) = mut vm.objects[array.page()].value[array.slot()].data {
+        for (i, b) in bytes.enumerate() { xs[usize.wrap(from) + i] = i8.wrap(b) }
+    }
+}
+
+fn in_buffer(vm: Vm, buffer: Ref, from: i32, n: i32) -> List<u8> ! Thrown {
+    try vm.not_null(buffer)
+    let (array, at) = place_of(vm, buffer)
+    return try part_of(vm, array, at + from, n)
+}
+
+fn put_in_buffer(vm: mut Vm, buffer: Ref, from: i32, bytes: List<u8>) {
+    let (array, at) = place_of(vm, buffer)
+    put(mut vm, array, at + from, bytes)
+}
+
+// The library, which is always there.
+
+//@ com/github/luben/zstd/util/Native.load()V
+//@ com/github/luben/zstd/util/Native.assumeLoaded()V
+pub fn load() {
+}
+
+//@ com/github/luben/zstd/util/Native.load(Ljava/io/File;)V
+pub fn load_into(_folder: Ref) {
+}
+
+//@ com/github/luben/zstd/util/Native.isLoaded()Z
+pub fn is_loaded() -> bool {
+    return true
+}
+
+// Numbers.
+
+//@ com/github/luben/zstd/Zstd.isError(J)Z
+pub fn says_error(n: i64) -> bool {
+    return is_error(n)
+}
+
+//@ com/github/luben/zstd/Zstd.getErrorName(J)Ljava/lang/String;
+pub fn name_of_error(vm: mut Vm, n: i64) -> Ref {
+    return vm.new_text(String(error_name(n)))
+}
+
+//@ com/github/luben/zstd/Zstd.getErrorCode(J)J
+pub fn code_in(n: i64) -> i64 {
+    return if is_error(n) { -n } else { 0 }
+}
+
+//@ com/github/luben/zstd/Zstd.compressBound(J)J
+pub fn most_packed(n: i64) -> i64 {
+    return bound(n)
+}
+
+/// The numbers of the errors, and what the settings may be.
+//@ com/github/luben/zstd/Zstd.errNoError()J = 0
+//@ com/github/luben/zstd/Zstd.errGeneric()J = 1
+//@ com/github/luben/zstd/Zstd.errPrefixUnknown()J = 10
+//@ com/github/luben/zstd/Zstd.errVersionUnsupported()J = 12
+//@ com/github/luben/zstd/Zstd.errFrameParameterUnsupported()J = 14
+//@ com/github/luben/zstd/Zstd.errFrameParameterWindowTooLarge()J = 16
+//@ com/github/luben/zstd/Zstd.errCorruptionDetected()J = 20
+//@ com/github/luben/zstd/Zstd.errChecksumWrong()J = 22
+//@ com/github/luben/zstd/Zstd.errDictionaryCorrupted()J = 30
+//@ com/github/luben/zstd/Zstd.errDictionaryWrong()J = 32
+//@ com/github/luben/zstd/Zstd.errDictionaryCreationFailed()J = 34
+//@ com/github/luben/zstd/Zstd.errParameterUnsupported()J = 40
+//@ com/github/luben/zstd/Zstd.errParameterOutOfBound()J = 42
+//@ com/github/luben/zstd/Zstd.errTableLogTooLarge()J = 44
+//@ com/github/luben/zstd/Zstd.errMaxSymbolValueTooLarge()J = 46
+//@ com/github/luben/zstd/Zstd.errMaxSymbolValueTooSmall()J = 48
+//@ com/github/luben/zstd/Zstd.errStageWrong()J = 60
+//@ com/github/luben/zstd/Zstd.errInitMissing()J = 62
+//@ com/github/luben/zstd/Zstd.errMemoryAllocation()J = 64
+//@ com/github/luben/zstd/Zstd.errWorkSpaceTooSmall()J = 66
+//@ com/github/luben/zstd/Zstd.errDstSizeTooSmall()J = 70
+//@ com/github/luben/zstd/Zstd.errSrcSizeWrong()J = 72
+//@ com/github/luben/zstd/Zstd.errDstBufferNull()J = 74
+pub fn error_number(which: str) -> i64 {
+    return i64.parse(which) ?? 0
+}
+
+//@ com/github/luben/zstd/Zstd.magicNumber()I = -47205080
+//@ com/github/luben/zstd/Zstd.windowLogMin()I = 10
+//@ com/github/luben/zstd/Zstd.windowLogMax()I = 31
+//@ com/github/luben/zstd/Zstd.chainLogMin()I = 6
+//@ com/github/luben/zstd/Zstd.chainLogMax()I = 30
+//@ com/github/luben/zstd/Zstd.hashLogMin()I = 6
+//@ com/github/luben/zstd/Zstd.hashLogMax()I = 30
+//@ com/github/luben/zstd/Zstd.searchLogMin()I = 1
+//@ com/github/luben/zstd/Zstd.searchLogMax()I = 30
+//@ com/github/luben/zstd/Zstd.searchLengthMin()I = 3
+//@ com/github/luben/zstd/Zstd.searchLengthMax()I = 7
+//@ com/github/luben/zstd/Zstd.blockSizeMax()I = 131072
+//@ com/github/luben/zstd/Zstd.defaultCompressionLevel()I = 3
+//@ com/github/luben/zstd/Zstd.minCompressionLevel()I = -131072
+//@ com/github/luben/zstd/Zstd.maxCompressionLevel()I = 22
+pub fn setting(which: str) -> i32 {
+    return i32.parse(which) ?? 0
+}
+
+//@ com/github/luben/zstd/ZstdOutputStreamNoFinalizer.recommendedCOutSize()J
+//@ com/github/luben/zstd/ZstdDirectBufferCompressingStreamNoFinalizer.recommendedCOutSize()J
+pub fn best_packed() -> i64 {
+    return PACK_OUT
+}
+
+//@ com/github/luben/zstd/ZstdInputStreamNoFinalizer.recommendedDInSize()J
+pub fn best_given() -> i64 {
+    return UNPACK_IN
+}
+
+//@ com/github/luben/zstd/ZstdInputStreamNoFinalizer.recommendedDOutSize()J
+//@ com/github/luben/zstd/ZstdBufferDecompressingStreamNoFinalizer.recommendedDOutSizeNative()J
+//@ com/github/luben/zstd/ZstdDirectBufferDecompressingStreamNoFinalizer.recommendedDOutSizeNative()J
+pub fn best_unpacked() -> i64 {
+    return UNPACK_OUT
+}
+
+// Settings. Those that say how the C library looks for matches change nothing here.
+
+/// What there is to set of one that packs.
+enum Setting { Checksum, Sized, Named, Bare, Pledged, Nothing }
+
+// 0, or an error where the number is no context's or it's in the middle of a frame.
+fn set_packing(number: i64, what: Setting, to: i64) -> i64 {
+    var p = packing(number) else return -GENERIC
+    let is_begun = p.is_begun()
+    if not is_begun {
+        match what {
+            Checksum => p.checksum = to != 0,
+            Sized => p.sized = to != 0,
+            Named => p.named = to != 0,
+            Bare => p.bare = to != 0,
+            Pledged => p.pledged = to,
+            Nothing => {},
+        }
+    }
+    back(number, Part.Packs(p))
+    return if is_begun { -STAGE_WRONG } else { 0 }
+}
+
+fn one_if(on: bool) -> i64 {
+    return if on { 1 } else { 0 }
+}
+
+//@ com/github/luben/zstd/Zstd.setCompressionLevel(JI)I
+pub fn set_level(number: i64, level: i32) -> i32 {
+    var p = packing(number) else return i32.wrap(-GENERIC)
+    p.level = level.max(LOWEST_LEVEL).min(HIGHEST_LEVEL)
+    back(number, Part.Packs(p))
+    return 0
+}
+
+//@ com/github/luben/zstd/ZstdCompressCtx.setLevel0(JI)V
+pub fn set_level_quietly(number: i64, level: i32) {
+    _ = set_level(number, level)
+}
+
+//@ com/github/luben/zstd/Zstd.setCompressionChecksums(JZ)I
+pub fn set_checksum(number: i64, on: bool) -> i32 {
+    return i32.wrap(set_packing(number, Setting.Checksum, one_if(on)))
+}
+
+//@ com/github/luben/zstd/ZstdCompressCtx.setChecksum0(JZ)V
+pub fn set_checksum_quietly(number: i64, on: bool) {
+    _ = set_checksum(number, on)
+}
+
+//@ com/github/luben/zstd/ZstdCompressCtx.setContentSize0(JZ)V
+pub fn set_sized(number: i64, on: bool) {
+    _ = set_packing(number, Setting.Sized, one_if(on))
+}
+
+//@ com/github/luben/zstd/ZstdCompressCtx.setDictID0(JZ)V
+pub fn set_named(number: i64, on: bool) {
+    _ = set_packing(number, Setting.Named, one_if(on))
+}
+
+//@ com/github/luben/zstd/Zstd.setCompressionMagicless(JZ)I
+pub fn set_bare(number: i64, on: bool) -> i32 {
+    return i32.wrap(set_packing(number, Setting.Bare, one_if(on)))
+}
+
+//@ com/github/luben/zstd/Zstd.setCompressionLong(JI)I
+pub fn set_long(number: i64, log: i32) -> i32 {
+    return i32.wrap(if log != 0 and (log < 10 or log > 31) { -OUT_OF_BOUND } else { set_packing(number, Setting.Nothing, 0) })
+}
+
+//@ com/github/luben/zstd/Zstd.setCompressionWorkers(JI)I
+pub fn set_workers(number: i64, _workers: i32) -> i32 {
+    return i32.wrap(set_packing(number, Setting.Nothing, 0))
+}
+
+//@ com/github/luben/zstd/ZstdCompressCtx.setPledgedSrcSize0(JJ)J
+pub fn set_pledged(number: i64, n: i64) -> i64 {
+    return set_packing(number, Setting.Pledged, n)
+}
+
+//@ com/github/luben/zstd/Zstd.setDecompressionLongMax(JI)I
+pub fn set_long_most(number: i64, log: i32) -> i32 {
+    if log != 0 and (log < 10 or log > 31) { return i32.wrap(-OUT_OF_BOUND) }
+    var u = unpacking(number) else return i32.wrap(-GENERIC)
+    u.window_log = if log == 0 { 27 } else { log }
+    back(number, Part.Unpacks(u))
+    return 0
+}
+
+//@ com/github/luben/zstd/Zstd.setDecompressionMagicless(JZ)I
+pub fn set_bare_unpacking(number: i64, on: bool) -> i32 {
+    var u = unpacking(number) else return i32.wrap(-GENERIC)
+    u.bare = on
+    back(number, Part.Unpacks(u))
+    return 0
+}
+
+//@ com/github/luben/zstd/Zstd.setRefMultipleDDicts(JZ)I
+pub fn set_several(number: i64, on: bool) -> i32 {
+    var u = unpacking(number) else return i32.wrap(-GENERIC)
+    u.several = on
+    back(number, Part.Unpacks(u))
+    return 0
+}
+
+// Contexts and streams.
+
+//@ com/github/luben/zstd/ZstdCompressCtx.init()J
+//@ com/github/luben/zstd/ZstdOutputStreamNoFinalizer.createCStream()J
+//@ com/github/luben/zstd/ZstdDirectBufferCompressingStreamNoFinalizer.createCStream()J
+pub fn new_packing() -> i64 {
+    return keep(Part.Packs(Packing()))
+}
+
+//@ com/github/luben/zstd/ZstdDecompressCtx.init()J
+//@ com/github/luben/zstd/ZstdInputStreamNoFinalizer.createDStream()J
+//@ com/github/luben/zstd/ZstdBufferDecompressingStreamNoFinalizer.createDStreamNative()J
+//@ com/github/luben/zstd/ZstdDirectBufferDecompressingStreamNoFinalizer.createDStreamNative()J
+pub fn new_unpacking() -> i64 {
+    return keep(Part.Unpacks(Unpacking()))
+}
+
+//@ com/github/luben/zstd/ZstdCompressCtx.free(J)V
+//@ com/github/luben/zstd/ZstdDecompressCtx.free(J)V
+//@ calcite/Zstd.free(J)V
+pub fn free(number: i64) {
+    let_go(number)
+}
+
+//@ com/github/luben/zstd/ZstdOutputStreamNoFinalizer.freeCStream(J)I
+//@ com/github/luben/zstd/ZstdInputStreamNoFinalizer.freeDStream(J)I
+pub fn free_stream(number: i64) -> i32 {
+    let_go(number)
+    return 0
+}
+
+//@ com/github/luben/zstd/ZstdDirectBufferCompressingStreamNoFinalizer.freeCStream(J)J
+//@ com/github/luben/zstd/ZstdBufferDecompressingStreamNoFinalizer.freeDStreamNative(J)J
+//@ com/github/luben/zstd/ZstdDirectBufferDecompressingStreamNoFinalizer.freeDStreamNative(J)J
+pub fn free_long_stream(vm: mut Vm, _this: Ref, number: i64) -> i64 {
+    vm.touch()
+    let_go(number)
+    return 0
+}
+
+//@ com/github/luben/zstd/ZstdCompressCtx.reset0(J)J
+pub fn reset_packing(number: i64) -> i64 {
+    if packing(number) == none { return -GENERIC }
+    back(number, Part.Packs(Packing()))
+    return 0
+}
+
+//@ com/github/luben/zstd/ZstdDecompressCtx.reset0(J)V
+pub fn reset_unpacking(number: i64) {
+    if unpacking(number) != none { back(number, Part.Unpacks(Unpacking())) }
+}
+
+//@ com/github/luben/zstd/ZstdOutputStreamNoFinalizer.resetCStream(J)I
+pub fn begin_packing(_this: Ref, number: i64) -> i32 {
+    var p = packing(number) else return i32.wrap(-GENERIC)
+    p.begin_anew()
+    back(number, Part.Packs(p))
+    return 0
+}
+
+//@ com/github/luben/zstd/ZstdInputStreamNoFinalizer.initDStream(J)I
+pub fn begin_unpacking(_this: Ref, number: i64) -> i32 {
+    return i32.wrap(begin_unpacking_long(NULL, number))
+}
+
+//@ com/github/luben/zstd/ZstdBufferDecompressingStreamNoFinalizer.initDStreamNative(J)J
+//@ com/github/luben/zstd/ZstdDirectBufferDecompressingStreamNoFinalizer.initDStreamNative(J)J
+pub fn begin_unpacking_long(_this: Ref, number: i64) -> i64 {
+    var u = unpacking(number) else return -GENERIC
+    u.begin_anew()
+    back(number, Part.Unpacks(u))
+    return UNPACK_IN
+}
+
+//@ com/github/luben/zstd/ZstdDirectBufferCompressingStreamNoFinalizer.initCStream(JI)J
+pub fn begin_at_level(_this: Ref, number: i64, level: i32) -> i64 {
+    var p = packing(number) else return -GENERIC
+    p.begin_anew()
+    p.dictionary = none
+    p.level = level
+    back(number, Part.Packs(p))
+    return 0
+}
+
+// Dictionaries.
+
+// One of bytes, or `none` for fewer than eight, which are none to the C library either.
+fn dictionary_of(bytes: own List<u8>) -> Shared<Dictionary>? ! i64 {
+    if bytes.len() < 8 { return none }
+    match Dictionary.raw(bytes) {
+        ok(d) => return some(Shared(d)),
+        err(e) => fail code_of(e),
+    }
+}
+
+/// Makes a dictionary for contexts, and gives its number, or 0 where it can't be one.
+//@ calcite/Zstd.dictionary([BIII)J
+pub fn new_dictionary(vm: Vm, bytes: Ref, from: i32, n: i32, level: i32) -> i64 ! Thrown {
+    let given = try part_of(vm, bytes, from, n)
+    let ok(some(d)) = dictionary_of(given) else return 0
+    return keep(Part.Knows(d, level))
+}
+
+//@ calcite/Zstd.dictionary(Ljava/nio/ByteBuffer;III)J
+pub fn new_dictionary_in(vm: Vm, buffer: Ref, from: i32, n: i32, level: i32) -> i64 ! Thrown {
+    let given = try in_buffer(vm, buffer, from, n)
+    let ok(some(d)) = dictionary_of(given) else return 0
+    return keep(Part.Knows(d, level))
+}
+
+/// Has a context use a dictionary that's made, or none for the number 0.
+//@ calcite/Zstd.use(JJ)J
+pub fn use_dictionary(number: i64, dictionary: i64) -> i64 {
+    let there = knows(dictionary)
+    if let one = packing(number) {
+        var p = one
+        p.dictionary = none
+        if let (d, level) = there {
+            p.dictionary = some(d.copy())
+            p.level = level
+        }
+        back(number, Part.Packs(p))
+        return 0
+    }
+    var u = unpacking(number) else return -GENERIC
+    if not u.several { u.dictionaries = [] }
+    if let (d, _) = there { u.dictionaries.insert(0, d.copy()) }
+    back(number, Part.Unpacks(u))
+    return 0
+}
+
+fn use_bytes(number: i64, bytes: own List<u8>) -> i64 {
+    match dictionary_of(bytes) {
+        ok(d) => {
+            if let one = packing(number) {
+                var p = one
+                p.dictionary = d
+                back(number, Part.Packs(p))
+                return 0
+            }
+            var u = unpacking(number) else return -GENERIC
+            u.dictionaries = if let known = d { [known.copy()] } else { [] }
+            back(number, Part.Unpacks(u))
+            return 0
+        },
+        err(code) => return -code,
+    }
+}
+
+//@ com/github/luben/zstd/Zstd.loadDictDecompress(J[BI)I
+//@ com/github/luben/zstd/Zstd.loadDictCompress(J[BI)I
+pub fn load_dictionary(vm: Vm, number: i64, bytes: Ref, n: i32) -> i32 ! Thrown {
+    return i32.wrap(use_bytes(number, try part_of(vm, bytes, 0, n)))
+}
+
+//@ com/github/luben/zstd/ZstdCompressCtx.loadCDict0(J[B)J
+pub fn load_for_packing(vm: Vm, _this: Ref, number: i64, bytes: Ref) -> i64 ! Thrown {
+    return use_bytes(number, if bytes == NULL { [] } else { try part_of(vm, bytes, 0, i32.MAX) })
+}
+
+//@ com/github/luben/zstd/ZstdDecompressCtx.loadDDict0(J[B)J
+pub fn load_for_unpacking(vm: Vm, number: i64, bytes: Ref) -> i64 ! Thrown {
+    return use_bytes(number, if bytes == NULL { [] } else { try part_of(vm, bytes, 0, i32.MAX) })
+}
+
+//@ com/github/luben/zstd/ZstdDirectBufferCompressingStreamNoFinalizer.initCStreamWithDict(J[BII)J
+pub fn begin_with_dictionary(vm: Vm, this: Ref, number: i64, bytes: Ref, n: i32, level: i32) -> i64 ! Thrown {
+    let code = begin_at_level(this, number, level)
+    return if code != 0 { code } else { use_bytes(number, try part_of(vm, bytes, 0, n)) }
+}
+
+// Training one. The samples come as arrays, or one after another in a buffer with their sizes.
+
+fn trained(samples: List<List<u8>>, size: usize) -> List<u8> ! i64 {
+    match zstd.train_dict(samples, size) {
+        ok(d) => return d.to_bytes(),
+        err(e) => fail code_of(e),
+    }
+}
+
+//@ com/github/luben/zstd/Zstd.trainFromBuffer0([[B[BZ)J
+pub fn train(vm: mut Vm, samples: Ref, to: Ref, _legacy: bool) -> i64 ! Thrown {
+    try vm.not_null(samples)
+    var all: List<List<u8>> = []
+    for one in try vm.items(samples) { all.push(try part_of(vm, one, 0, i32.MAX)) }
+    match trained(all, usize.wrap(try vm.array_length(to))) {
+        ok(made) => {
+            put(mut vm, to, 0, made)
+            return i64.wrap(made.len())
+        },
+        err(code) => return -code,
+    }
+}
+
+//@ com/github/luben/zstd/Zstd.trainFromBufferDirect0(Ljava/nio/ByteBuffer;[ILjava/nio/ByteBuffer;Z)J
+pub fn train_in(vm: mut Vm, samples: Ref, sizes: Ref, to: Ref, _legacy: bool) -> i64 ! Thrown {
+    var all: List<List<u8>> = []
+    var at = 0
+    var each: List<i32> = []
+    try vm.not_null(sizes)
+    if let Ints(xs) = vm.objects[sizes.page()].value[sizes.slot()].data { each = xs.copy() }
+    for n in each {
+        all.push(try in_buffer(vm, samples, at, n))
+        at += n
+    }
+    let room = try capacity(vm, to)
+    match trained(all, usize.wrap(room)) {
+        ok(made) => {
+            put_in_buffer(mut vm, to, 0, made)
+            return i64.wrap(made.len())
+        },
+        err(code) => return -code,
+    }
+}
+
+// What a frame or a dictionary says of itself.
+
+fn size_in(bytes: List<u8>, bare: bool) -> i64 {
+    let h = header_at(bytes, 0, bare) else return 0
+    return i64.wrap(h.content ?? 0)
+}
+
+/// How much a frame unpacks to, or 0 where it doesn't say or isn't one.
+//@ com/github/luben/zstd/Zstd.decompressedSize0([BIIZ)J
+pub fn size_unpacked(vm: Vm, bytes: Ref, from: i32, n: i32, bare: bool) -> i64 ! Thrown {
+    return size_in(try part_of(vm, bytes, from, n.min(18)), bare)
+}
+
+//@ com/github/luben/zstd/Zstd.decompressedDirectByteBufferSize(Ljava/nio/ByteBuffer;IIZ)J
+pub fn size_unpacked_in(vm: Vm, buffer: Ref, from: i32, n: i32, bare: bool) -> i64 ! Thrown {
+    return size_in(try in_buffer(vm, buffer, from, n.min(18)), bare)
+}
+
+//@ com/github/luben/zstd/Zstd.getDictIdFromFrame([B)J
+pub fn frame_needs(vm: Vm, bytes: Ref) -> i64 ! Thrown {
+    let h = header_at(try part_of(vm, bytes, 0, 18), 0, false) else return 0
+    return i64(h.dictionary)
+}
+
+//@ com/github/luben/zstd/Zstd.getDictIdFromFrameBuffer(Ljava/nio/ByteBuffer;)J
+pub fn frame_needs_in(vm: Vm, buffer: Ref) -> i64 ! Thrown {
+    let h = header_at(try in_buffer(vm, buffer, 0, 18), 0, false) else return 0
+    return i64(h.dictionary)
+}
+
+//@ com/github/luben/zstd/Zstd.getDictIdFromDict([B)J
+pub fn dictionary_is(vm: Vm, bytes: Ref) -> i64 ! Thrown {
+    return i64(dictionary_id(try part_of(vm, bytes, 0, 8)))
+}
+
+//@ com/github/luben/zstd/Zstd.getDictIdFromDictDirect(Ljava/nio/ByteBuffer;II)J
+pub fn dictionary_is_in(vm: Vm, buffer: Ref, from: i32, n: i32) -> i64 ! Thrown {
+    return i64(dictionary_id(try in_buffer(vm, buffer, from, n.min(8))))
+}
+
+// All at once.
+
+fn done(how: str, number: i64, bytes: List<u8>, room: i32) -> List<u8> ! i64 {
+    return if how == "pack" { try packed(number, bytes, room) } else { try unpacked(number, bytes, room) }
+}
+
+fn packed(number: i64, bytes: List<u8>, room: i32) -> List<u8> ! i64 {
+    let p = packing(number) else fail GENERIC
+    let made = p.whole(bytes)
+    back(number, Part.Packs(p))
+    if made.len() > usize.wrap(room.max(0)) { fail DST_TOO_SMALL }
+    return made
+}
+
+fn unpacked(number: i64, bytes: List<u8>, room: i32) -> List<u8> ! i64 {
+    let u = unpacking(number) else fail GENERIC
+    var made: List<u8> = []
+    let code = u.whole(bytes, u64.wrap(i64(room.max(0))), mut made)
+    back(number, Part.Unpacks(u))
+    if code < 0 { fail -code }
+    return made
+}
+
+//@ com/github/luben/zstd/ZstdCompressCtx.compressByteArray0(J[BII[BII)J = pack
+//@ com/github/luben/zstd/ZstdDecompressCtx.decompressByteArray0(J[BII[BII)J = unpack
+pub fn all_in_arrays(vm: mut Vm, how: str, number: i64, to: Ref, to_at: i32, room: i32, from: Ref, from_at: i32, n: i32) -> i64 ! Thrown {
+    let given = try part_of(vm, from, from_at, n)
+    match done(how, number, given, room) {
+        ok(made) => {
+            put(mut vm, to, to_at, made)
+            return i64.wrap(made.len())
+        },
+        err(code) => return -code,
+    }
+}
+
+//@ com/github/luben/zstd/ZstdCompressCtx.compressDirectByteBuffer0(JLjava/nio/ByteBuffer;IILjava/nio/ByteBuffer;II)J = pack
+//@ com/github/luben/zstd/ZstdDecompressCtx.decompressDirectByteBuffer0(JLjava/nio/ByteBuffer;IILjava/nio/ByteBuffer;II)J = unpack
+pub fn all_in_buffers(vm: mut Vm, how: str, number: i64, to: Ref, to_at: i32, room: i32, from: Ref, from_at: i32, n: i32) -> i64 ! Thrown {
+    let given = try in_buffer(vm, from, from_at, n)
+    match done(how, number, given, room) {
+        ok(made) => {
+            put_in_buffer(mut vm, to, to_at, made)
+            return i64.wrap(made.len())
+        },
+        err(code) => return -code,
+    }
+}
+
+// Streams. `how` is 0 to go on packing, 1 to flush, 2 to end the frame and 3 to unpack.
+
+fn stepped(number: i64, how: i32, bytes: List<u8>, room: i32) -> (Step, List<u8>) {
+    let most = usize.wrap(room.max(0))
+    var out: List<u8> = []
+    var s = Step { left: -GENERIC }
+    if how == 3 {
+        if let one = unpacking(number) {
+            var u = one
+            s = u.step(bytes, 0, bytes.len(), most, mut out)
+            back(number, Part.Unpacks(u))
+        }
+    } else if let one = packing(number) {
+        var p = one
+        s = p.step(bytes, 0, bytes.len(), most, if how == 0 { Until.More } else if how == 1 { Until.Flush } else { Until.End }, mut out)
+        back(number, Part.Packs(p))
+    }
+    return (s, out)
+}
+
+fn three(vm: mut Vm, s: Step) -> Ref {
+    return vm.new_with(LONG_ARRAY, Data.Longs([s.left, i64.wrap(s.used), i64.wrap(s.gave)]))
+}
+
+/// A step of a stream over arrays: what it says of the rest, how much it used and how much it gave.
+//@ calcite/Zstd.step(JI[BII[BII)[J
+pub fn step_in_arrays(vm: mut Vm, number: i64, how: i32, to: Ref, to_at: i32, room: i32, from: Ref, from_at: i32, n: i32) -> Ref ! Thrown {
+    let given: List<u8> = if from == NULL { [] } else { try part_of(vm, from, from_at, n) }
+    let (s, out) = stepped(number, how, given, room)
+    try vm.not_null(to)
+    put(mut vm, to, to_at, out)
+    return three(mut vm, s)
+}
+
+//@ calcite/Zstd.step(JILjava/nio/ByteBuffer;IILjava/nio/ByteBuffer;II)[J
+pub fn step_in_buffers(vm: mut Vm, number: i64, how: i32, to: Ref, to_at: i32, room: i32, from: Ref, from_at: i32, n: i32) -> Ref ! Thrown {
+    let given: List<u8> = if from == NULL { [] } else { try in_buffer(vm, from, from_at, n) }
+    let (s, out) = stepped(number, how, given, room)
+    try vm.not_null(to)
+    put_in_buffer(mut vm, to, to_at, out)
+    return three(mut vm, s)
+}
+
+// Both places in one number: that in the input in its lower half, that in the output in its upper one, with the top bit
+// where it's all done. An error is its number and bit 31.
+fn both_places(s: Step, from_at: i32, to_at: i32) -> i64 {
+    if is_error(s.left) { return 0x80000000 | -s.left }
+    let places = ((i64(to_at) + i64.wrap(s.gave)) << 32) | (i64(from_at) + i64.wrap(s.used))
+    return if s.left == 0 { places | i64.MIN } else { places }
+}
+
+//@ com/github/luben/zstd/ZstdCompressCtx.compressDirectByteBufferStream0(JLjava/nio/ByteBuffer;IILjava/nio/ByteBuffer;III)J
+pub fn pack_on(vm: mut Vm, number: i64, to: Ref, to_at: i32, to_end: i32, from: Ref, from_at: i32, from_end: i32, how: i32) -> i64 ! Thrown {
+    let given = try in_buffer(vm, from, from_at, from_end - from_at)
+    let (s, out) = stepped(number, how, given, to_end - to_at)
+    put_in_buffer(mut vm, to, to_at, out)
+    return both_places(s, from_at, to_at)
+}
+
+//@ com/github/luben/zstd/ZstdDecompressCtx.decompressDirectByteBufferStream0(JLjava/nio/ByteBuffer;IILjava/nio/ByteBuffer;II)J
+pub fn unpack_on(vm: mut Vm, number: i64, to: Ref, to_at: i32, to_end: i32, from: Ref, from_at: i32, from_end: i32) -> i64 ! Thrown {
+    let given = try in_buffer(vm, from, from_at, from_end - from_at)
+    let (s, out) = stepped(number, 3, given, to_end - to_at)
+    put_in_buffer(mut vm, to, to_at, out)
+    return both_places(s, from_at, to_at)
+}
+
+/// How far the frame is that a context packs: 0 for what it was given, 1 for what it took, 2 for what it made and 3 for
+/// what it gave.
+//@ calcite/Zstd.progress(JI)J
+pub fn progress(number: i64, which: i32) -> i64 {
+    let p = packing(number) else return 0
+    let n = if which < 2 { p.taken_in } else { p.made }
+    back(number, Part.Packs(p))
+    return n
+}

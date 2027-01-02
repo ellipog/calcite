@@ -100,7 +100,7 @@ capabilities = ["files", "net_http"]
 
 デフォルトでは、`ore_settings`、`pause_hold`、`recovery_read`、`recovery_history`、`recovery_write`、`recovery_compensate` と `plugins/capabilities.toml` の `deny` に指定した権限を除き、プラグインが要求した権限が付与されます。この 6 つの権限は、信頼済みのプラグインにも所有者が明示的に付与する必要があります。`grant` より `deny` が優先されます。
 
-`calcite.properties` で `require-trusted-plugins=true` を設定すると、41 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 32 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
+`calcite.properties` で `require-trusted-plugins=true` を設定すると、44 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 35 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
 
 ```toml
 [plugins.notes]
@@ -111,13 +111,13 @@ grant = ["net_http"]
 
 ## バージョン {#versions}
 
-ABI の現在のバージョンは 1.192 です。`calcite_v1` 向けにビルドしたプラグインは、ABI メジャーバージョンが 1 のどの Calcite でも読み込めます。サーバーは `api_version` のメジャーバージョンしか確認しません。ただし、`api_version` より新しい関数を呼び出す WASM プラグインはプラグインストアで受け付けられないため、使用する最も新しい関数が追加されたバージョンを指定します。マイナーバージョンでは関数、イベント、プロバイダーが追加されるだけで、それぞれが追加されたバージョンはリファレンスに載っています。古いサーバーでは新しい関数が `unsupported` を返すため、プラグインは新しいものに依存する前に `has_feature` または `abi_version` で確認します。ID はコンパイル時に埋め込まれず、読み込み時に名前で解決されるため、Minecraft のアップデート後もプラグインは動作し続けます。
+ABI の現在のバージョンは 1.193 です。`calcite_v1` 向けにビルドしたプラグインは、ABI メジャーバージョンが 1 のどの Calcite でも読み込めます。サーバーは `api_version` のメジャーバージョンしか確認しません。ただし、`api_version` より新しい関数を呼び出す WASM プラグインはプラグインストアで受け付けられないため、使用する最も新しい関数が追加されたバージョンを指定します。マイナーバージョンでは関数、イベント、プロバイダーが追加されるだけで、それぞれが追加されたバージョンはリファレンスに載っています。古いサーバーでは新しい関数が `unsupported` を返すため、プラグインは新しいものに依存する前に `has_feature` または `abi_version` で確認します。ID はコンパイル時に埋め込まれず、読み込み時に名前で解決されるため、Minecraft のアップデート後もプラグインは動作し続けます。
 
 Calcite 1.0 以降、プラグイン API は追加されるだけなので、1.0 向けに作ったプラグインはどの Calcite 1.x でも引き続き動きます。ただし、`mc_version` で Minecraft のバージョンを、または `protocol` でプロトコル番号を固定しているプラグインには、それに合うサーバーが必要です。
 
 ## 実装状況 {#status}
 
-各ページは ABI 1.192 を説明しており、ホストはそのすべての関数とイベントに対応しています。[レシピの照合と、各プレイヤーに送る内容](../../docs/plugins/providers.md#providers)は、まだプラグインで置き換えられません。どちらを要求しても `unsupported` で失敗します。
+各ページは ABI 1.193 を説明しており、ホストはそのすべての関数とイベントに対応しています。[各プレイヤーに送る内容](../../docs/plugins/providers.md#providers)は、まだプラグインで置き換えられません。要求すると `unsupported` で失敗します。
 
 ## ページ {#pages}
 

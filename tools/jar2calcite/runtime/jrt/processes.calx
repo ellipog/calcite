@@ -1,0 +1,303 @@
+module jrt.processes
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{FILE, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, PROCESS_HANDLE_IMPL, PROCESS_INFO, PROCESS_REDIRECT, REDIRECT_TYPE}
+import jrt.data.{Data}
+import jrt.iterators.{array_items}
+import jrt.lang.{library_enum}
+import jrt.optionals.{empty}
+import jrt.streams.{stream_of_list}
+import jrt.system.{builder_start, exec, exec_words}
+import jrt.vm.{Vm}
+
+// What `ProcessBuilder`, `Runtime.exec` and `ProcessHandle` have besides `jrt.system`'s: where a program's input and
+// output would go, and the server's own process, which is the only one a plugin comes to see. No program ever runs.
+
+const IN: usize = 3
+const OUT: usize = 4
+const ERRORS: usize = 5
+
+const PIPE: i32 = 0
+const INHERIT: i32 = 1
+const READ: i32 = 2
+const WRITE: i32 = 3
+const APPEND: i32 = 4
+const TYPES: [str; 5] = ["PIPE", "INHERIT", "READ", "WRITE", "APPEND"]
+
+fn redirect(vm: mut Vm, file: Ref, kind: i32) -> Ref {
+    let o = vm.new_object(PROCESS_REDIRECT)
+    vm.put_r(o, 0, file)
+    vm.put_i(o, 0, kind)
+    return o
+}
+
+//@ java/lang/ProcessBuilder$Redirect.*:Ljava/lang/ProcessBuilder$Redirect;
+pub fn redirect_constant(vm: mut Vm, name: String) -> Ref ! Thrown {
+    // Each is one object, kept in the class's own first one.
+    let holder = vm.single(PROCESS_REDIRECT)
+    if let Nothing = vm.objects[holder.page()].value[holder.slot()].data {
+        let nowhere = vm.new_object(FILE)
+        let path = vm.new_text("/dev/null")
+        vm.put_r(nowhere, 0, path)
+        let all = [redirect(mut vm, NULL, PIPE), redirect(mut vm, NULL, INHERIT), redirect(mut vm, nowhere, WRITE)]
+        vm.set_data(holder, Data.Refs(all.to_list()))
+    }
+    let at = match name {
+        "PIPE" => 0usize,
+        "INHERIT" => 1,
+        _ => 2,
+    }
+    return (try array_items(vm, holder))[at]
+}
+
+fn redirect_to(vm: mut Vm, file: Ref, kind: i32) -> Ref ! Thrown {
+    try vm.not_null(file)
+    return redirect(mut vm, file, kind)
+}
+
+//@ java/lang/ProcessBuilder$Redirect.from(Ljava/io/File;)Ljava/lang/ProcessBuilder$Redirect;
+pub fn redirect_from(vm: mut Vm, file: Ref) -> Ref ! Thrown {
+    return try redirect_to(mut vm, file, READ)
+}
+
+//@ java/lang/ProcessBuilder$Redirect.to(Ljava/io/File;)Ljava/lang/ProcessBuilder$Redirect;
+pub fn redirect_into(vm: mut Vm, file: Ref) -> Ref ! Thrown {
+    return try redirect_to(mut vm, file, WRITE)
+}
+
+//@ java/lang/ProcessBuilder$Redirect.appendTo(Ljava/io/File;)Ljava/lang/ProcessBuilder$Redirect;
+pub fn redirect_after(vm: mut Vm, file: Ref) -> Ref ! Thrown {
+    return try redirect_to(mut vm, file, APPEND)
+}
+
+//@ java/lang/ProcessBuilder$Redirect.file()Ljava/io/File;
+pub fn redirect_file(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, 0)
+}
+
+fn type_at(vm: mut Vm, kind: i32) -> Ref {
+    return library_enum(mut vm, REDIRECT_TYPE, kind, TYPES[usize.wrap(kind)])
+}
+
+//@ java/lang/ProcessBuilder$Redirect.type()Ljava/lang/ProcessBuilder$Redirect$Type;
+pub fn redirect_type(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    return type_at(mut vm, kind)
+}
+
+//@ java/lang/ProcessBuilder$Redirect$Type.*:Ljava/lang/ProcessBuilder$Redirect$Type;
+pub fn type_constant(vm: mut Vm, name: String) -> Ref {
+    let at = TYPES.position(|t| t == name) ?? 0
+    return type_at(mut vm, i32.wrap(at))
+}
+
+//@ java/lang/ProcessBuilder$Redirect.toString()Ljava/lang/String;
+pub fn redirect_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let kind = try vm.get_i(this, 0)
+    let file = vm.peek_r(this, 0)
+    if file == NULL {
+        return vm.new_text(String(TYPES[usize.wrap(kind)]))
+    }
+    let path = try vm.text(vm.peek_r(file, 0))
+    return vm.new_text(match kind {
+        READ => "redirect to read from file \"{path}\"",
+        APPEND => "redirect to append to file \"{path}\"",
+        _ => if path == "/dev/null" { String("WRITE") } else { "redirect to write to file \"{path}\"" },
+    })
+}
+
+//@ java/lang/ProcessBuilder$Redirect.equals(Ljava/lang/Object;)Z
+pub fn redirect_equals(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    let mine = try vm.get_r(this, 0)
+    if this == other or not vm.is_a(other, PROCESS_REDIRECT) or vm.peek_i(this, 0) != vm.peek_i(other, 0) {
+        return this == other
+    }
+    let its = vm.peek_r(other, 0)
+    return mine != NULL and its != NULL and (try (vm.hooks.equals)(mut vm, mine, its)) != 0
+}
+
+//@ java/lang/ProcessBuilder$Redirect.hashCode()I
+pub fn redirect_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let file = try vm.get_r(this, 0)
+    return if file == NULL { vm.peek_i(this, 0) } else { try (vm.hooks.hash_code)(mut vm, file) }
+}
+
+// The builder's three. Input is never written to, and output never read from.
+
+fn goes(vm: mut Vm, this: Ref, at: usize) -> Ref ! Thrown {
+    let had = try vm.get_r(this, at)
+    return if had == NULL { try redirect_constant(mut vm, "PIPE") } else { had }
+}
+
+fn set_goes(vm: mut Vm, this: Ref, at: usize, to: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let kind = try vm.get_i(to, 0)
+    if (at == IN and (kind == WRITE or kind == APPEND)) or (at != IN and kind == READ) {
+        let shown = try vm.text(try redirect_text(mut vm, to))
+        fail vm.raise(ILLEGAL_ARGUMENT_EXCEPTION, "Redirect invalid for {if at == IN { "reading" } else { "writing" }}: {shown}")
+    }
+    vm.put_r(this, at, to)
+    return this
+}
+
+//@ java/lang/ProcessBuilder.redirectInput()Ljava/lang/ProcessBuilder$Redirect;
+pub fn input(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try goes(mut vm, this, IN)
+}
+
+//@ java/lang/ProcessBuilder.redirectOutput()Ljava/lang/ProcessBuilder$Redirect;
+pub fn output(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try goes(mut vm, this, OUT)
+}
+
+//@ java/lang/ProcessBuilder.redirectError()Ljava/lang/ProcessBuilder$Redirect;
+pub fn errors(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    return try goes(mut vm, this, ERRORS)
+}
+
+//@ java/lang/ProcessBuilder.redirectInput(Ljava/lang/ProcessBuilder$Redirect;)Ljava/lang/ProcessBuilder;
+pub fn set_input(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try set_goes(mut vm, this, IN, to)
+}
+
+//@ java/lang/ProcessBuilder.redirectOutput(Ljava/lang/ProcessBuilder$Redirect;)Ljava/lang/ProcessBuilder;
+pub fn set_output(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try set_goes(mut vm, this, OUT, to)
+}
+
+//@ java/lang/ProcessBuilder.redirectError(Ljava/lang/ProcessBuilder$Redirect;)Ljava/lang/ProcessBuilder;
+pub fn set_errors(vm: mut Vm, this: Ref, to: Ref) -> Ref ! Thrown {
+    return try set_goes(mut vm, this, ERRORS, to)
+}
+
+//@ java/lang/ProcessBuilder.redirectInput(Ljava/io/File;)Ljava/lang/ProcessBuilder;
+pub fn set_input_file(vm: mut Vm, this: Ref, file: Ref) -> Ref ! Thrown {
+    let to = try redirect_from(mut vm, file)
+    return try set_goes(mut vm, this, IN, to)
+}
+
+//@ java/lang/ProcessBuilder.redirectOutput(Ljava/io/File;)Ljava/lang/ProcessBuilder;
+pub fn set_output_file(vm: mut Vm, this: Ref, file: Ref) -> Ref ! Thrown {
+    let to = try redirect_into(mut vm, file)
+    return try set_goes(mut vm, this, OUT, to)
+}
+
+//@ java/lang/ProcessBuilder.redirectError(Ljava/io/File;)Ljava/lang/ProcessBuilder;
+pub fn set_errors_file(vm: mut Vm, this: Ref, file: Ref) -> Ref ! Thrown {
+    let to = try redirect_into(mut vm, file)
+    return try set_goes(mut vm, this, ERRORS, to)
+}
+
+// All three as the server's own.
+//@ java/lang/ProcessBuilder.inheritIO()Ljava/lang/ProcessBuilder;
+pub fn inherit(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let to = try redirect_constant(mut vm, "INHERIT")
+    for at in [IN, OUT, ERRORS] {
+        _ = try set_goes(mut vm, this, at, to)
+    }
+    return this
+}
+
+//@ java/lang/ProcessBuilder.startPipeline(Ljava/util/List;)Ljava/util/List;
+pub fn start_all(vm: mut Vm, builders: Ref) -> Ref ! Thrown {
+    let first = try (vm.hooks.get_at)(mut vm, builders, 0)
+    return try builder_start(mut vm, first)
+}
+
+//@ java/lang/Runtime.exec(Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Process;
+pub fn exec_with(vm: mut Vm, this: Ref, command: Ref, _environment: Ref) -> Ref ! Thrown {
+    return try exec(mut vm, this, command)
+}
+
+//@ java/lang/Runtime.exec(Ljava/lang/String;[Ljava/lang/String;Ljava/io/File;)Ljava/lang/Process;
+pub fn exec_in(vm: mut Vm, this: Ref, command: Ref, _environment: Ref, _folder: Ref) -> Ref ! Thrown {
+    return try exec(mut vm, this, command)
+}
+
+//@ java/lang/Runtime.exec([Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Process;
+pub fn exec_words_with(vm: mut Vm, this: Ref, command: Ref, _environment: Ref) -> Ref ! Thrown {
+    return try exec_words(mut vm, this, command)
+}
+
+//@ java/lang/Runtime.exec([Ljava/lang/String;[Ljava/lang/String;Ljava/io/File;)Ljava/lang/Process;
+pub fn exec_words_in(vm: mut Vm, this: Ref, command: Ref, _environment: Ref, _folder: Ref) -> Ref ! Thrown {
+    return try exec_words(mut vm, this, command)
+}
+
+/// Nothing here waits for a finalizer.
+//@ java/lang/Runtime.runFinalization()V
+pub fn run_finalization(vm: Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+}
+
+//@ java/lang/System.runFinalization()V
+pub fn run_all_finalization() {
+}
+
+/// What a class of a plugin's calls as `super.finalize()`.
+//@ java/lang/Object.finalize()V
+pub fn finalize(_this: Ref) {
+}
+
+// `ProcessHandle`.
+
+//@ java/lang/ProcessHandle.of(J)Ljava/util/Optional;
+pub fn of(vm: mut Vm, _id: i64) -> Ref {
+    return empty(mut vm)
+}
+
+//@ java/lang/ProcessHandleImpl.parent()Ljava/util/Optional;
+pub fn parent(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return empty(mut vm)
+}
+
+//@ java/lang/ProcessHandle.allProcesses()Ljava/util/stream/Stream;
+pub fn all_processes(vm: mut Vm) -> Ref ! Thrown {
+    let own_one = vm.single(PROCESS_HANDLE_IMPL)
+    return try stream_of_list(mut vm, [own_one])
+}
+
+//@ java/lang/ProcessHandleImpl.children()Ljava/util/stream/Stream;
+//@ java/lang/ProcessHandleImpl.descendants()Ljava/util/stream/Stream;
+pub fn children(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return try stream_of_list(mut vm, [])
+}
+
+//@ java/lang/ProcessHandleImpl.supportsNormalTermination()Z
+pub fn ends_normally(vm: Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    return true
+}
+
+//@ java/lang/ProcessHandleImpl.destroy()Z
+//@ java/lang/ProcessHandleImpl.destroyForcibly()Z
+pub fn destroy(vm: mut Vm, this: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    fail vm.raise(ILLEGAL_STATE_EXCEPTION, "destroy of current process not allowed")
+}
+
+//@ java/lang/ProcessHandleImpl.info()Ljava/lang/ProcessHandle$Info;
+pub fn info(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.single(PROCESS_INFO)
+}
+
+/// A plugin isn't told who runs the server, or how.
+//@ java/lang/ProcessHandleImpl$Info.command()Ljava/util/Optional;
+//@ java/lang/ProcessHandleImpl$Info.commandLine()Ljava/util/Optional;
+//@ java/lang/ProcessHandleImpl$Info.arguments()Ljava/util/Optional;
+//@ java/lang/ProcessHandleImpl$Info.startInstant()Ljava/util/Optional;
+//@ java/lang/ProcessHandleImpl$Info.totalCpuDuration()Ljava/util/Optional;
+//@ java/lang/ProcessHandleImpl$Info.user()Ljava/util/Optional;
+pub fn unknown(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return empty(mut vm)
+}
+
+//@ java/lang/ProcessHandleImpl$Info.toString()Ljava/lang/String;
+pub fn info_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    return vm.new_text("[]")
+}

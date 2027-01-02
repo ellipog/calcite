@@ -1,0 +1,134 @@
+module tools.jar2calcite.gen_zones
+
+import std.fs.{write}
+import std.time.zones
+import tools.repo.{under}
+
+// Writes `runtime/jrt/zone_data.calx`, the time zones a converted plugin has, from the tz database Calx
+// carries: `calx tools/jar2calcite/gen_zones.calx`. Run it when a new Calx brings a new database.
+//
+// The database is 289 KB as TZif. Here it's under a third of that, as text, with nothing left out. Its
+// changes are nearly all a whole number of weeks apart, an hour more or less, which takes one character.
+// `jrt.zones` reads it.
+
+const OUT: str = "tools/jar2calcite/runtime/jrt/zone_data.calx"
+/// The characters a change is written with. They need no escapes in a string, and none ends a part.
+const ALPHABET: str = "!$%&'()*+-./0123456789:<>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz~"
+/// The fewest weeks one character stands for. 28 follow, each with an hour less, none and an hour more.
+const FIRST_WEEK: i64 = 12
+const WEEK: i64 = 604800
+
+struct Zone {
+    kinds: List<String>
+    changes: String
+    rule: String
+}
+
+fn le(at: usize) -> usize {
+    return usize(u32(zones.DATA[at]) | u32(zones.DATA[at + 1]) << 8 | u32(zones.DATA[at + 2]) << 16 | u32(zones.DATA[at + 3]) << 24)
+}
+
+fn be(at: usize) -> i64 {
+    return i64(i32.wrap(u32(zones.DATA[at]) << 24 | u32(zones.DATA[at + 1]) << 16 | u32(zones.DATA[at + 2]) << 8 | u32(zones.DATA[at + 3])))
+}
+
+fn be64(at: usize) -> i64 {
+    return be(at) << 32 | (be(at + 4) & 0xFFFFFFFF)
+}
+
+fn text(at: usize, len: usize) -> String {
+    var out = String()
+    for i in at..at + len {
+        out.push(rune(zones.DATA[i]))
+    }
+    return out
+}
+
+// A number in the alphabet, the lowest digit first, `len` characters long.
+fn number(v: i64, len: i32) -> String {
+    var out = String()
+    var left = v
+    for _ in 0..len {
+        out.push_str(ALPHABET[usize.wrap(left % 84)..usize.wrap(left % 84) + 1])
+        left /= 84
+    }
+    assert(left == 0, "{v} fits in {len} characters")
+    return out
+}
+
+fn read(at: usize, len: usize) -> Zone {
+    // A version 2 file has everything twice, and the second time with 64 bits for each moment.
+    let head = 44usize
+    let skip = head + usize.wrap(be(at + 32)) * 5 + usize.wrap(be(at + 36)) * 6 + usize.wrap(be(at + 40)) + usize.wrap(be(at + 28)) * 8 + usize.wrap(be(at + 24)) + usize.wrap(be(at + 20))
+    let v2 = at + skip
+    let times = usize.wrap(be(v2 + 32))
+    let kind_count = usize.wrap(be(v2 + 36))
+    let letters = usize.wrap(be(v2 + 40))
+    let body = v2 + head
+    let which = body + times * 8
+    let kinds_at = which + times
+    let names_at = kinds_at + kind_count * 6
+    var kinds: List<String> = []
+    for k in 0..kind_count {
+        let p = kinds_at + k * 6
+        var name = String()
+        var n = names_at + usize(zones.DATA[p + 5])
+        while zones.DATA[n] != 0 {
+            name.push(rune(zones.DATA[n]))
+            n += 1
+        }
+        // Its offset in quarters of an hour, or in seconds after an `s`.
+        let offset = if be(p) % 900 == 0 { "{be(p) / 900}" } else { "s{be(p)}" }
+        kinds.push("{name}{if zones.DATA[p + 4] != 0 { "*" } else { " " }}{offset}")
+    }
+    var changes = String()
+    var before: i64 = 0
+    // The kinds a change goes to when it doesn't say: the one before the last.
+    var now = 0
+    var last = -1
+    for i in 0..times {
+        let t = be64(body + i * 8)
+        let to = i32(zones.DATA[which + i])
+        if to != last or last < 0 {
+            changes.push('=')
+            changes.push_str(number(i64(to), 1))
+        }
+        let gap = t - before
+        let weeks = (gap + 3600).floor_div(WEEK)
+        let rest = gap - weeks * WEEK
+        if weeks >= FIRST_WEEK and weeks < FIRST_WEEK + 28 and (rest == -3600 or rest == 0 or rest == 3600) {
+            changes.push_str(number((weeks - FIRST_WEEK) * 3 + rest / 3600 + 1, 1))
+        } else if gap > 0 and gap % 900 == 0 and gap / 900 < 84 * 84 * 84 and i > 0 {
+            changes.push(',')
+            changes.push_str(number(gap / 900, 3))
+        } else {
+            changes.push(';')
+            changes.push_str(number(t + 5000000000, 6))
+        }
+        before = t
+        last = now
+        now = to
+    }
+    let end = names_at + letters + usize.wrap(be(v2 + 28)) * 12 + usize.wrap(be(v2 + 24)) + usize.wrap(be(v2 + 20))
+    return Zone { kinds: kinds, changes: changes, rule: text(end + 1, at + len - end - 2) }
+}
+
+fn main() {
+    var lines = String()
+    var by_file: Map<usize, String> = Map()
+    for k in 0..zones.COUNT {
+        let entry = 4 + k * 16
+        let name = text(le(entry), le(entry + 4))
+        let file = le(entry + 8)
+        if let first = by_file.find(file) {
+            lines.push_str("{name}|{first}\n")
+            continue
+        }
+        by_file.insert(file, name.copy())
+        let z = read(file, le(entry + 12))
+        lines.push_str("{name}|{z.kinds.join(",")}|{z.changes}|{z.rule}\n")
+    }
+    let out = "module jrt.zone_data\n\n// Generated by tools/jar2calcite/gen_zones.calx from the tz database, which is in the public domain. Do not edit.\n//\n// A line for each name, in order of their bytes. It has the name of the zone it's another name for, or its kinds of\n// time, its changes and the rule after the last of them, as `jrt.zones` reads them.\n\npub const VERSION: str = \"{zones.VERSION}\"\n\npub const ZONES: str = \"{lines.replace("\n", "\\n")}\"\n"
+    write(under(OUT), out.to_bytes())!
+    println("{OUT}: {zones.COUNT} names, {lines.len()} bytes, tz {zones.VERSION}")
+}

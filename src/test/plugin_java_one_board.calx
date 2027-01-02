@@ -1,0 +1,189 @@
+/// A scoreboard that one converted plugin gives a player is the one every other plugin reads and changes, and a newly given one takes its place for all of them (D3146,
+/// CAL-2839). Each plugin had its own, so another one read the world's, and two that gave one both showed theirs. All as on Paper 26.4.1 (round 222), down to the bytes
+/// that Ann is sent. The server holds and shows it, so it goes on when the plugin that made it is off or begins anew while another one goes on changing it.
+module test.plugin_java_one_board
+
+import std.bytes.{hex}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+// What both say of Ann's board.
+const READS: str = #"
+command reads
+  Scoreboard b = (Bukkit.getPlayerExact("Ann") as Player).getScoreboard()
+  log b.equals(Bukkit.getServer().getScoreboardManager().getMainScoreboard()), b.equals(mine)
+  for Objective o : b.getObjectives()
+    log "objective", o.getName()
+  end
+  for Team t : b.getTeams()
+    log "team", t.getName(), t.getPrefix(), t.getEntries()
+  end
+command stops
+  Bukkit.getPluginManager().disablePlugin(this)
+"#
+
+const PUTS: str = #"
+field Scoreboard mine
+command board
+  mine = Bukkit.getServer().getScoreboardManager().getNewScoreboard()
+  Objective o = mine.registerNewObjective("putsside", "dummy", "Puts' side")
+  o.setDisplaySlot(DisplaySlot.SIDEBAR)
+  o.getScore("a line").setScore(3)
+  (Bukkit.getPlayerExact("Ann") as Player).setScoreboard(mine)
+command back
+  (Bukkit.getPlayerExact("Ann") as Player).setScoreboard(mine)
+command main
+  (Bukkit.getPlayerExact("Ann") as Player).setScoreboard(Bukkit.getServer().getScoreboardManager().getMainScoreboard())
+command score
+  mine.getObjective("putsside").getScore("a line").setScore(7)
+command scores
+  log "a line", mine.getObjective("putsside").getScore("a line").getScore()
+on PlayerDeathEvent LOWEST
+  mine.getObjective("putsside").getScore("deaths").setScore(1)
+"#
+
+const TAKES: str = #"
+field Scoreboard mine
+command adds
+  Scoreboard b = (Bukkit.getPlayerExact("Ann") as Player).getScoreboard()
+  Team t = b.registerNewTeam("takesteam")
+  t.setPrefix("[T] ")
+  t.addEntry("Ann")
+  Objective o = b.registerNewObjective("takeslist", "dummy", "Takes' list")
+  o.setDisplaySlot(DisplaySlot.PLAYER_LIST)
+  o.getScore("Ann").setScore(9)
+command board
+  mine = Bukkit.getServer().getScoreboardManager().getNewScoreboard()
+  Objective o = mine.registerNewObjective("takesside", "dummy", "Takes' side")
+  o.setDisplaySlot(DisplaySlot.SIDEBAR)
+  o.getScore("another line").setScore(4)
+  (Bukkit.getPlayerExact("Ann") as Player).setScoreboard(mine)
+command score
+  (Bukkit.getPlayerExact("Ann") as Player).getScoreboard().getObjective("putsside").getScore("a line").setScore(8)
+command scores
+  log "a line", (Bukkit.getPlayerExact("Ann") as Player).getScoreboard().getObjective("putsside").getScore("a line").getScore()
+on PlayerDeathEvent
+  log "deaths", e.getEntity().getScoreboard().getObjective("putsside").getScore("deaths").getScore()
+"#
+
+const TAKES_LIST: [str; 3] = ["set_objective 0974616b65736c6973740008000b54616b657327206c6973740000", "set_display_objective 000974616b65736c697374", "set_score 03416e6e0974616b65736c697374090000"]
+const PUTS_SIDE: [str; 3] = ["set_objective 0870757473736964650008000a507574732720736964650000", "set_display_objective 01087075747373696465", "set_score 0661206c696e65087075747373696465030000"]
+
+// What Ann was sent about scoreboards since this was last asked.
+fn sent(s: mut Server, ann: usize) -> List<String> {
+    var out = List<String>()
+    for (name, bytes) in s.sent(ann) {
+        if ["set_objective", "set_display_objective", "set_score", "reset_score", "set_player_team"].any(|n| name.ends_with(n)) { out.push("{name.trim_prefix("minecraft:")} {hex(bytes)}") }
+    }
+    return out
+}
+
+fn told(s: mut Server) -> List<String> {
+    s.listen()
+    let all = s.log.copy()
+    s.log.clear()
+    return all
+}
+
+// What the two log of `commands`, and what Ann is sent for it.
+fn wants(s: mut Server, ann: usize, commands: List<str>, want: List<str>, packets: List<str>, why: str) {
+    _ = sent(mut s, ann)
+    _ = told(mut s)
+    for c in commands { s.rig.console(c) }
+    s.rig.tick_n(1)
+    let said = told(mut s)
+    s.want(said == want.map(|w| String(w)), "{why}: {said}\n  and not {want}")
+    let got = sent(mut s, ann)
+    s.want(got == packets.map(|p| String(p)), "{why}, Ann is sent\n    {got.join("\n    ")}\n  and not\n    {packets.join("\n    ")}")
+}
+
+// Loads the plugin `id` anew, as it is after a fault, and waits for it.
+fn begins_anew(s: mut Server, id: str) {
+    s.rig.console("plugin reload {id}")
+    let start = unsafe { Instant.now() }
+    while (if let d = s.rig.server.driver.value { d.host.reloading() } else { false }) and unsafe { Instant.now() }.secs_since(start) < 60.0 { s.rig.tick_n(1) }
+    s.rig.tick_n(1)
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    for (name, code) in [("Puts", PUTS), ("Takes", TAKES)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, "{code}\n{READS}"))!
+        let report = convert(calx.copy(), [jar], join(folder.copy(), "{name}.calcite"))
+        assert(not report.contains("aren't there"), report)
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
+    let ann = s.join("Ann")
+    s.rig.console("gamerule minecraft:immediate_respawn true")
+    s.rig.tick_n(5)
+    wants(mut s, ann, ["puts:reads", "takes:reads"], ["[puts] true false", "[takes] true false"], [], "the world's own")
+    wants(mut s, ann, ["puts:board", "puts:reads", "takes:reads"], ["[puts] false true", "[puts] objective putsside", "[takes] false false", "[takes] objective putsside"], PUTS_SIDE.to_list(), "Puts gives Ann one")
+    var adds = List<str>()
+    adds.extend(["set_player_team 0974616b65737465616d0008000974616b65737465616d0800000800000000000300", "set_player_team 0974616b65737465616d0208000974616b65737465616d0a0900056578747261080000000100045b545d200800047465787400000008000000000003", "set_player_team 0974616b65737465616d030103416e6e"])
+    adds.extend(TAKES_LIST.to_list())
+    let all_of_it: List<str> = ["[puts] false true", "[puts] objective putsside", "[puts] objective takeslist", "[puts] team takesteam [T]  [Ann]", "[takes] false false", "[takes] objective putsside", "[takes] objective takeslist", "[takes] team takesteam [T]  [Ann]"]
+    s.listen()
+    _ = told(mut s)
+    wants(mut s, ann, ["takes:adds"], [], adds, "Takes adds to it")
+    for c in ["puts:reads", "takes:reads"] { s.rig.console(c) }
+    let both_read = told(mut s)
+    s.want(both_read == all_of_it.map(|w| String(w)), "both read all of it: {both_read}")
+    // Another one in its place: the old one's objectives go, then its teams.
+    wants(mut s, ann, ["takes:board", "puts:reads", "takes:reads"], ["[puts] false false", "[puts] objective takesside", "[takes] false true", "[takes] objective takesside"], [
+        "set_objective 0974616b65736c69737401", "set_objective 08707574737369646501", "set_player_team 0974616b65737465616d01", "set_objective 0974616b6573736964650008000b54616b65732720736964650000",
+        "set_display_objective 010974616b657373696465", "set_score 0c616e6f74686572206c696e650974616b657373696465040000",
+    ], "Takes gives Ann another")
+    var back = List<str>()
+    back.extend(["set_objective 0974616b65737369646501", "set_player_team 0974616b65737465616d0008000974616b65737465616d0a0900056578747261080000000100045b545d2008000474657874000000080000000000030103416e6e"])
+    back.extend(TAKES_LIST.to_list())
+    back.extend(PUTS_SIDE.to_list())
+    wants(mut s, ann, ["puts:back"], [], back, "Puts' comes back with all that Takes added")
+
+    // Both change one line in a tick, and the later one counts.
+    wants(mut s, ann, ["puts:score", "takes:score", "puts:scores", "takes:scores"], ["[puts] a line 8", "[takes] a line 8"], ["set_score 0661206c696e65087075747373696465070000", "set_score 0661206c696e65087075747373696465080000"], "one line, Takes last")
+    wants(mut s, ann, ["takes:score", "puts:score", "takes:scores"], ["[takes] a line 7"], ["set_score 0661206c696e65087075747373696465070000"], "and Puts last")
+    // And in one event the next one reads what was just set.
+    wants(mut s, ann, ["kill Ann"], ["[takes] deaths 1"], ["set_score 06646561746873087075747373696465010000"], "in one event")
+    s.rig.accept_pending(ann)
+
+    // It goes on when the plugin that made it is off, and when that one begins anew, and another one goes on changing it. It's shown once.
+    wants(mut s, ann, ["puts:stops", "takes:score", "takes:scores"], ["[puts] Disabling Puts v1", "[takes] a line 8"], ["set_score 0661206c696e65087075747373696465080000"], "with Puts off")
+    begins_anew(mut s, "puts")
+    wants(mut s, ann, ["puts:reads"], ["[puts] false false", "[puts] objective putsside", "[puts] objective takeslist", "[puts] team takesteam [T]  [Ann]"], [], "Puts begins anew and reads the one it made")
+    wants(mut s, ann, ["takes:board"], [], [
+        "set_objective 0974616b65736c69737401", "set_objective 08707574737369646501", "set_player_team 0974616b65737465616d01", "set_objective 0974616b6573736964650008000b54616b65732720736964650000",
+        "set_display_objective 010974616b657373696465", "set_score 0c616e6f74686572206c696e650974616b657373696465040000",
+    ], "another one in its place, still")
+    wants(mut s, ann, ["puts:main", "puts:reads", "takes:reads"], ["[puts] true false", "[takes] true false"], ["set_objective 0974616b65737369646501"], "the world's own again")
+    // The world's own isn't shown to who has another one, and is once they have it again.
+    wants(mut s, ann, ["takes:board", "scoreboard objectives add w dummy", "scoreboard objectives setdisplay list w", "puts:main"], [], [
+        "set_objective 0974616b6573736964650008000b54616b65732720736964650000", "set_display_objective 010974616b657373696465", "set_score 0c616e6f74686572206c696e650974616b657373696465040000", "set_objective 0974616b65737369646501",
+        "set_objective 017700080001770000", "set_display_objective 000177",
+    ], "the world's own while Ann has another")
+    // It ends with her stay.
+    _ = sent(mut s, ann)
+    s.rig.console("takes:board")
+    s.rig.net.close(s.rig.clients[ann].conn)
+    s.rig.clients[ann].closed = true
+    s.rig.settle()
+    s.rig.tick_n(3)
+    let again = s.join("Ann")
+    s.rig.tick_n(3)
+    wants(mut s, again, ["takes:reads"], ["[takes] true false", "[takes] objective w"], [], "once she's back")
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

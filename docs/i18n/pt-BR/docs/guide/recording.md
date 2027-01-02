@@ -19,6 +19,8 @@ Cada início do servidor passa então a escrever um novo log de entradas em `rec
 
 Com plugins carregados, ele também guarda o que o relógio decidiu das chamadas deles, no tick e enquanto carregam e descarregam: quais ficaram sem tempo, quais foram puladas porque o plugin já tinha gastado o tempo dele no tick e quando aconteceu cada falha. Um replay segue isso, não o próprio relógio, então para, pula e desativa plugins nas mesmas chamadas numa máquina mais rápida ou mais lenta. Não dá para recarregar plugins em execução enquanto o servidor grava.
 
+Um plugin com a capacidade `world_files`, como um que faz backups, lê mundos inteiros. O log guarda só quantos bytes cada uma dessas leituras deu e a soma de verificação deles. Uma reprodução não pode dar ao plugin o que eles continham, então ela avisa quando chega a uma e deixa de ser igual dali em diante.
+
 Uma thread própria escreve o log depois de cada volta do loop, então o tick nunca espera pelo disco. Gravar custa cerca de um microssegundo para cada chunk de 7 KB enviado, só para calcular o hash; com a gravação desligada, não custa nada.
 
 O log guarda o que os jogadores enviaram e a chave privada do servidor. Não compartilhe com ninguém.

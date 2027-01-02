@@ -1,0 +1,193 @@
+module jrt.minecraft_lookups
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{CRAFT_PLAYER, MINECRAFT_MENU_TYPE, NAME_AND_ID, NAME_TO_ID, SERVER_PLAYER, SERVER_SERVICES, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.entries.{find_entry}
+import jrt.futures.{completed_future, run_async_on}
+import jrt.jobs.{after_ticks, is_main_thread, room}
+import jrt.menus.{MENU_TYPE, title_component}
+import jrt.minecraft_anvils.{bukkit_view}
+import jrt.minecraft_handles.{IS_MADE, OF, PROFILE_OF}
+import jrt.minecraft_text.{minecraft_text}
+import jrt.object.{hash_of, same, text_of}
+import jrt.outside.{Uuid}
+import jrt.players.{get_name, get_unique_id, offline_ref, offline_uuid}
+import jrt.registries.{MENU_TYPES}
+import jrt.worlds.{new_uuid}
+import jrt.vm.{Vm}
+
+// What plugins and their libraries ask Minecraft's server for in passing: to do something on its own thread, a
+// player's ID by their name, and what a menu is.
+
+// Its own thread.
+
+/// Does it now on the server's thread, and in the next tick from elsewhere.
+//@ net/minecraft/server/MinecraftServer.execute(Ljava/lang/Runnable;)V
+pub fn execute(vm: mut Vm, _this: Ref, work: Ref) ! Thrown {
+    try vm.not_null(work)
+    if is_main_thread(mut vm) {
+        try (vm.hooks.run)(mut vm, work)
+        return
+    }
+    try room(mut vm)
+    _ = after_ticks(mut vm, work, NULL, 0, 0)
+}
+
+/// The same, with a future for when it's done.
+//~ pausable
+//@ net/minecraft/server/MinecraftServer.submit(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;
+pub fn submit(vm: mut Vm, this: Ref, work: Ref) -> Ref ! Thrown {
+    try vm.not_null(work)
+    if is_main_thread(mut vm) {
+        try (vm.hooks.run)(mut vm, work)
+        return completed_future(mut vm, NULL)
+    }
+    return try run_async_on(mut vm, work, this)
+}
+
+/// Does it before it returns. There's one thread here, so what's called from elsewhere can do it as the server's.
+//@ net/minecraft/server/MinecraftServer.executeBlocking(Ljava/lang/Runnable;)V
+pub fn execute_blocking(vm: mut Vm, _this: Ref, work: Ref) ! Thrown {
+    try vm.not_null(work)
+    let was_aside = vm.is_aside
+    vm.is_aside = false
+    match (vm.hooks.run)(mut vm, work) {
+        ok => { vm.is_aside = was_aside },
+        err(e) => {
+            vm.is_aside = was_aside
+            fail e
+        },
+    }
+}
+
+// Whom a name is of.
+
+//@ net/minecraft/server/MinecraftServer.services()Lnet/minecraft/server/Services;
+pub fn services(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(SERVER_SERVICES)
+}
+
+//@ net/minecraft/server/Services.nameToIdCache()Lnet/minecraft/server/players/UserNameToIdResolver;
+pub fn names_to_ids(vm: mut Vm, _this: Ref) -> Ref {
+    return vm.single(NAME_TO_ID)
+}
+
+/// A player with the name whom the server knows, or null.
+//@ net/minecraft/server/players/UserNameToIdResolver.getIfCached(Ljava/lang/String;)Lnet/minecraft/server/players/NameAndId;
+pub fn known_player(vm: mut Vm, _this: Ref, name: Ref) -> Ref ! Thrown {
+    let who = vm.host.find_player(try vm.text(name)) else return NULL
+    let made = vm.new_object(NAME_AND_ID)
+    let id = new_uuid(mut vm, who)
+    vm.put_r(made, 0, id)
+    vm.put_r(made, 1, name)
+    return made
+}
+
+//@ net/minecraft/server/players/NameAndId.<init>(Ljava/util/UUID;Ljava/lang/String;)V
+pub fn new_name_and_id(vm: mut Vm, this: Ref, id: Ref, name: Ref) {
+    vm.put_r(this, 0, id)
+    vm.put_r(this, 1, name)
+}
+
+//@ net/minecraft/server/players/NameAndId.<init>(Lcom/mojang/authlib/GameProfile;)V
+pub fn new_name_and_id_from_profile(vm: mut Vm, this: Ref, profile: Ref) ! Thrown {
+    let id = try vm.get_r(profile, 0)
+    let name = vm.peek_r(profile, 1)
+    vm.put_r(this, 0, id)
+    vm.put_r(this, 1, name)
+}
+
+//@ net/minecraft/server/players/NameAndId.createOffline(Ljava/lang/String;)Lnet/minecraft/server/players/NameAndId;
+pub fn create_offline_name_and_id(vm: mut Vm, name: Ref) -> Ref ! Thrown {
+    let raw = try vm.text(name)
+    let id = new_uuid(mut vm, offline_uuid(raw))
+    let made = vm.new_object(NAME_AND_ID)
+    vm.put_r(made, 0, id)
+    vm.put_r(made, 1, name)
+    return made
+}
+
+//@ net/minecraft/world/entity/player/Player.nameAndId()Lnet/minecraft/server/players/NameAndId;
+pub fn player_name_and_id(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    if vm.is_a(this, SERVER_PLAYER) and vm.peek_i(this, IS_MADE) != 0 {
+        let profile = vm.peek_r(this, PROFILE_OF)
+        let made = vm.new_object(NAME_AND_ID)
+        try new_name_and_id_from_profile(mut vm, made, profile)
+        return made
+    }
+    let craft = if vm.is_a(this, CRAFT_PLAYER) { this } else { vm.peek_r(this, OF) }
+    let id = try get_unique_id(mut vm, craft)
+    let name = try get_name(mut vm, craft)
+    let made = vm.new_object(NAME_AND_ID)
+    new_name_and_id(mut vm, made, id, name)
+    return made
+}
+
+//@ net/minecraft/server/players/NameAndId.id:Ljava/util/UUID; = 0
+//@ net/minecraft/server/players/NameAndId.name:Ljava/lang/String; = 1
+//@ net/minecraft/server/players/NameAndId.id()Ljava/util/UUID; = 0
+//@ net/minecraft/server/players/NameAndId.name()Ljava/lang/String; = 1
+pub fn part_of_name(vm: Vm, which: str, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, usize.parse(which) ?? 0)
+}
+
+//@ net/minecraft/server/players/NameAndId.equals(Ljava/lang/Object;)Z
+pub fn is_same_name(vm: mut Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    if this == other { return true }
+    if other == NULL or vm.class_at(other) != NAME_AND_ID { return false }
+    for part in 0usize..2 {
+        let (mine, theirs) = (vm.peek_r(this, part), vm.peek_r(other, part))
+        if not try same(mut vm, mine, theirs) { return false }
+    }
+    return true
+}
+
+//@ net/minecraft/server/players/NameAndId.hashCode()I
+pub fn hash_of_name(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    let (id, name) = (try vm.get_r(this, 0), vm.peek_r(this, 1))
+    let first = try hash_of(mut vm, id)
+    return i32.wrap(i64(first) * 31 + i64(try hash_of(mut vm, name)))
+}
+
+//@ net/minecraft/server/players/NameAndId.toString()Ljava/lang/String;
+pub fn name_as_text(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let (id, name) = (try vm.get_r(this, 0), vm.peek_r(this, 1))
+    let (its_id, its_name) = (try text_of(mut vm, id), try text_of(mut vm, name))
+    return vm.new_text("NameAndId[id={its_id}, name={its_name}]")
+}
+
+//@ net/minecraft/server/players/NameAndId.id=:Ljava/util/UUID; = 0
+//@ net/minecraft/server/players/NameAndId.name=:Ljava/lang/String; = 1
+pub fn set_part_of_name(vm: mut Vm, which: str, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, usize.parse(which) ?? 0, to)
+}
+
+//@ org/bukkit/craftbukkit/CraftServer.getOfflinePlayer(Lnet/minecraft/server/players/NameAndId;)Lorg/bukkit/OfflinePlayer;
+pub fn offline_of(vm: mut Vm, _this: Ref, who: Ref) -> Ref ! Thrown {
+    let id = try vm.get_r(who, 0)
+    try vm.not_null(id)
+    let whose = Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+    return offline_ref(mut vm, whose)
+}
+
+// Menus.
+
+//@ net/minecraft/world/inventory/AbstractContainerMenu.getTitle()Lnet/minecraft/network/chat/Component;
+pub fn title(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let view = try bukkit_view(mut vm, this)
+    let text = try title_component(mut vm, view)
+    return minecraft_text(mut vm, text)
+}
+
+/// The type of menu it is. A player's own and an animal's have none.
+//@ net/minecraft/world/inventory/AbstractContainerMenu.getType()Lnet/minecraft/world/inventory/MenuType;
+pub fn type_of_menu(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let view = try bukkit_view(mut vm, this)
+    let id = if view == NULL { NULL } else { vm.peek_r(view, MENU_TYPE) }
+    if id == NULL {
+        fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Unable to construct this menu by type")
+    }
+    let name = try vm.text(id)
+    return find_entry(mut vm, MINECRAFT_MENU_TYPE, MENU_TYPES, name)
+}

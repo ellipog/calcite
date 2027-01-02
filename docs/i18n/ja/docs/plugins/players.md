@@ -124,6 +124,9 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_enchantment_seed(player)` | エンチャントテーブルがこのプレイヤーへの候補を作るときに使うシード。コールバック開始時の値です。 | スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement_done(player, id)` | `minecraft:story/root` などの進捗をプレイヤーが達成したかどうか。存在する進捗が未達成の場合のみ `false` を返します。 | ID の形式が不正なら `bad_argument`、進捗が存在しない場合は `not_found`。スナップショットがない場合は `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement(player, id)` | 1 つの進捗についてのプレイヤーの達成状況と、各達成基準を満たした時刻。`AdvancementProgress.read` で読み取れます。[進捗](#advancements)を参照してください。 | `bad_argument`、`not_found`、`budget_exceeded`、`unsupported`、`out_of_region`、`stale_handle`。 |
+| `advancement_ids()`、`advancement_read(id)` | すべての進捗の ID と、その 1 つの内容（名前、条件と達成要件、ツリーでの位置、表示のしかた）。`whole_world` を持つサーバースコープで使えます。リージョンでは `advancement_list` と `advancement_info` で同じ内容を取得できます。[進捗](#advancements)を参照してください。 | 進捗が存在しない場合は `not_found`、ほかのスコープでは `wrong_phase`。 |
+| `advancement_load(id, json, keep)`、`advancement_remove(id)` | サーバーの実行中に進捗を追加し、ワールドに残したものを取り除きます。追加した進捗はすぐに使えるので、1 回の呼び出しで追加し、達成させ、取り除くこともでき、プレイヤーには通知が出ます。`keep` でワールドに残さない限り、`/reload` か再起動で消えます。`whole_world` と `world_write` を持つサーバースコープで使えます。 | ID が使われている場合は `conflict`、進捗でない場合は `bad_argument`、ほかのスコープでは `wrong_phase`。 |
+| `player_advancement_read(player, id)`、`player_advancement_change(player, id, criterion, grant)` | プレイヤーが進捗をどこまで進めたかと、各条件を満たした時刻。条件を与えたり取り消したりもできます。`whole_world` を持つサーバースコープで使えます。 | 進捗が存在しない場合は `not_found`。`stale_handle`。ほかのスコープでは `wrong_phase`。 |
 | `player_entity(player)` | プレイヤーの `Entity`。`entity_snapshot` に使います。リスポーン、ワールドの移動、退出で失効します。 | プレイヤーのエンティティが存在する前は `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | この呼び出しで使うプレイヤーのインベントリ。[インベントリ](inventories.md)を参照してください。 | `out_of_region`、`stale_handle`。 |
 | `player_selected_slot(player)` | プレイヤーが現在選択しているホットバーのスロット番号（`0`〜`8`、`player_inventory` のホットバーと同じ番号）。 | `out_of_region`、`stale_handle`。 |
@@ -220,6 +223,31 @@ pub fn to_go(ctx: RegionCtx, player: Player) -> String ! AbiError {
 計算には `calcite.experience` を使えます。`spendable(xp)` はプレイヤーが使えるポイント、`to_reach(level)` はそのレベルに達するまでのポイント、`needed(level)` は次のレベルまでのポイント、`from_points(points)` はそのポイントに当たる `ExperienceStatus` を返します。`spend(ctx, player, points)` は足りるときだけポイントを消費し、消費したかどうかを返します。保留中の変更は見えないため、一回の呼び出しでプレイヤーごとに一度だけ使ってください。`drop_points(ctx, world, at, points)` はその分のオーブを落とします。
 
 テレポートは `"player_teleport"` を発火し、`cause` にはその原因（コマンド、エンダーパール、コーラスフルーツ、ポータル、プラグイン）が入ります。
+
+## クライアントのないプレイヤー {#players-without-a-client}
+
+`player_add(world, uuid, name, with)` は、誰も操作しないプレイヤーを作ります。プラグインには `whole_world` と `world_write` が必要です。`with` は NBT の compound で、位置を 3 つの double で表す `at` と、必要に応じて `yaw`、`pitch`、スキンの `textures` と `signature`、同じ名前のアクションが受け取るものを入れた compound の `options`、そして接続元として `get_client` が返す `address` と `port` が入ります。
+
+ほかのプレイヤーと同じように扱われます。リストとワールドに入り、モブに狙われ、睡眠と `max-players` に数えられます。ただし満員のサーバーにも入れます。周りのチャンクは読み込まれたままです。ログインはないので BAN もホワイトリストも確認されず、統計と進捗のほかは何も保存から戻さずに毎回新しく始まります。本物のプレイヤーが同じ名前を持つこともできます。その場合、`player_by_name` とコマンドは先に来たほうを見つけます。
+
+参加は全員に見えます。`"player_join"` は呼び出しが終わってから届きます。ほかのプレイヤーと見分けるには、[参照](entities.md#looks) `get_client` の答えに `made` があるかを確認します。
+
+ティックはプラグインが与えます。1 ティックに 1 回までで、与えないと空中でも止まったままです：
+
+```calx
+@every(1)
+pub fn tick_them(ctx: ServerCtx) ! AbiError {
+    for player in try ctx.server_players() {
+        let entity = try ctx.player_entity(Player { raw: player.player })
+        let ok(Tag.Compound(client)) = from_bytes(try ctx.entity_act(entity, "get_client", [])) else continue
+        if client.contains("made") { _ = try ctx.entity_act(entity, "tick", []) }
+    }
+}
+```
+
+そのティックの中で落ち、泳ぎ、押されます。`forward` があると歩きます。`click` で使用、攻撃、採掘を行い、`options` で描画距離などクライアントが自分について伝える内容を設定し、`leave` で退出します。それぞれが受け取るものは[エンティティのガイド](entities.md#acts)にあります。落下ダメージはプラグインが与えない限り受けません。`"player_move"` と `"player_slot_change"` はクライアントから来るものなので、発火することはありません。
+
+プラグインが無効になるか再読み込みされたとき、そしてホットリスタートの前に退出します。同時に 1,000 人までです。
 
 ## プレイヤーの BAN {#player-bans}
 
@@ -329,6 +357,33 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 API 1.112 以降、`world_write` を持つプラグインは、同じリージョンにいるプレイヤーとスコアボードのチームを一時的に同盟関係にできます。たとえば `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` を呼ぶと、警備のモブが訪問者を通します。標的の選択や範囲攻撃などで味方を判定するとき、そのチームのモブと防具立ては味方として扱われます。すでにプレイヤーを追っているモブも、ほとんどが追跡をやめます。プレイヤーに攻撃されても反撃しません。プレイヤーのペットは休戦の対象になりません。プレイヤーの所属チーム、PvP、直接ダメージのルールは変わりません。チームが存在しない場合は、その名前のチームができるまで一致しません。
 
 キーは自分のプラグインの名前空間で 128 バイト以内にします。同じキーはルールを置き換えます。ルールは全プラグイン合わせてプレイヤーごとに 4 個までで、5 個目は `budget_exceeded` になります。今後のバージョンで増えることがあります。`player_ally_rules(player)` は、この呼び出しで保留中の変更を含む自分のルールを、`{"camp:visit": {team: "keepers"}}` のようなネットワーク形式の NBT コンパウンドで返します。今後のバージョンでフィールドが増えることがあります。`player_remove_ally_rule(player, key)` で 1 件削除できます。呼び出しに失敗すると変更は破棄されます。切断、プラグインの停止や再読み込み、サーバーの再起動でルールは失効します。
+
+## スコアボード、リスト、設定 {#the-scoreboard-the-lists-and-the-settings}
+
+API 1.193 のマニフェストが必要です。変更は呼び出しが終わったあとに行われ、それまで読み取り結果には現れません。変更はグローバルインスタンス用で、`access_read` と `server_settings` はリージョンでも使えます。
+
+| 呼び出し | 内容 | 失敗する場合 |
+| --- | --- | --- |
+| `scoreboard_read()` | ワールドのスコアボードを、ゲームが保存する NBT（`Objectives`、`PlayerScores`、`DisplaySlots`、`Teams`）で返します。`whole_world` を持つプラグイン専用です。 | それ以外は `wrong_phase`。 |
+| `scoreboard_change(changes)` | 変更のリストを順に行います。チャットには何も出ません。各要素は、下の表の `op` を持つ compound です。`world_write` が必要です。 | compound のリスト以外は `bad_layout`。 |
+| `access_read(list)` | `AccessList` に応じて、オペレーター、ホワイトリスト、プレイヤーの BAN、IP の BAN を返します。`moderation` が必要です。 | ほかのリストは `bad_argument`。 |
+| `access_change(list, entry, add)` | すでにあるものを置き換えてエントリーを追加するか取り除き、リストを保存します。`uuid` または `ip` が誰のものかを示します。通知も切断もしません。`moderation` が必要です。 | 有効な `uuid` または `ip` がなければ `bad_argument`。 |
+| `server_settings()` | サーバーが今使っている設定を `server.properties` の名前で返します。 | |
+| `server_set_setting(name, value)` | 設定を変更し、`server.properties` に書き込みます。`console` が必要です。 | 再起動が必要なものは `not_found`。取れない値は `bad_argument`。 |
+
+変更に含まれないものはそのまま残り、存在しない目的やチームは作られます。空の compound を渡すと、`format` やスコアの `display_name` がなくなります。
+
+| `op` | フィールド |
+| --- | --- |
+| `objective` | `name`、新しいものには `criteria`、`display_name`、`hearts`、`auto_update`、`format` |
+| `remove_objective` | `name` |
+| `display` | `sidebar` などの `slot` と `objective`。空なら何も表示しません |
+| `score` | `holder`、`objective`、`value`、`display_name`、`format`、trigger のロックを外すには `locked` を 0 |
+| `reset` | `holder` と `objective`。空ならすべて |
+| `team` | `name`、`display_name`、`prefix`、`suffix`、0 から 15 またはなしの -1 の `color`、`friendly_fire`、`see_friendly_invisibles`、ゲームと同じ番号の `name_tags`、`death_messages`、`collision`（0 は常に、1 はなし） |
+| `remove_team` | `name` |
+| `join` | `holder` とチームの `name` |
+| `leave` | `holder` |
 
 ## タイトル、満腹度、本 {#titles-food-and-books}
 

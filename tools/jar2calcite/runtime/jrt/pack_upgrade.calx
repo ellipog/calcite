@@ -1,0 +1,1178 @@
+module jrt.pack_upgrade
+
+import std.json.{Json, parse}
+
+// Upgrades pre-26.4.1 data pack JSON files bundled by Paper plugins (1.21.4 through 26.1.1)
+// to the 26.4.1 schemas that Calcite's server codecs expect. Files already in 26.4.1 format
+// pass through unchanged, and malformed JSON is left untouched so the server reports its own
+// parse error.
+
+const MAX_DEPTH: usize = 64
+
+/// Upgrades the JSON file at `path` inside a discovered data pack (`data/<ns>/<folder>/...json`),
+/// returning the original text if the folder needs no upgrade or the text is not valid JSON.
+pub fn upgrade_pack_file(path: String, text: String) -> String {
+    let parts = path.split("/")
+    if parts.len() < 4 or parts[0] != "data" { return text.copy() }
+    let folder = parts[2].copy()
+    let needs = match folder {
+        "item_modifier" | "predicate" | "loot_table" | "advancement" | "enchantment" | "recipe" | "trim_material" | "villager_trade" => true,
+        _ => false,
+    }
+    if not needs { return text.copy() }
+    let ok(parsed) = parse(text) else return text.copy()
+    let upgraded = match folder {
+        "item_modifier" => upgrade_modifier_file(parsed, 0),
+        "predicate" => upgrade_condition_file(parsed, 0),
+        "loot_table" => upgrade_loot_table(parsed, 0),
+        "advancement" => upgrade_advancement(parsed, 0),
+        "enchantment" => upgrade_enchantment(parsed, 0),
+        "recipe" => upgrade_recipe(parsed),
+        "trim_material" => upgrade_trim_material(parsed),
+        "villager_trade" => upgrade_villager_trade(parsed, 0),
+        _ => parsed,
+    }
+    return "{upgraded}"
+}
+
+/// Upgrades a single advancement JSON string (used by `UnsafeValues.loadAdvancement`).
+pub fn upgrade_advancement_json(text: String) -> String {
+    let ok(parsed) = parse(text) else return text.copy()
+    return "{upgrade_advancement(parsed, 0)}"
+}
+
+fn get_copy(m: LinkedMap<String, Json>, key: str) -> Json? {
+    return if let v = m.find(key) { some(v.copy()) } else { none }
+}
+
+fn str_field(m: LinkedMap<String, Json>, key: str) -> String? {
+    let v = m.find(key) else return none
+    return if let Json.Str(s) = v { some(s.copy()) } else { none }
+}
+
+fn whole_id(id: String) -> String {
+    return if id.contains(":") { id.copy() } else { "minecraft:{id}" }
+}
+
+fn upgrade_entity_target(v: Json) -> Json {
+    let Json.Str(s) = v else return v.copy()
+    return match s {
+        "killer" => Json.Str("attacker"),
+        "direct_killer" => Json.Str("direct_attacker"),
+        "killer_player" => Json.Str("attacking_player"),
+        _ => Json.Str(s.copy()),
+    }
+}
+
+fn is_loot_condition_type(kind: String) -> bool {
+    return match kind {
+        "minecraft:inverted" | "minecraft:any_of" | "minecraft:all_of" | "minecraft:random_chance" => true,
+        "minecraft:random_chance_with_enchanted_bonus" | "minecraft:entity_properties" | "minecraft:killed_by_player" => true,
+        "minecraft:entity_scores" | "minecraft:match_block" | "minecraft:block_state_property" | "minecraft:match_tool" => true,
+        "minecraft:table_bonus" | "minecraft:survives_explosion" | "minecraft:damage_source_properties" => true,
+        "minecraft:location_check" | "minecraft:weather_check" | "minecraft:reference" | "minecraft:time_check" => true,
+        "minecraft:value_check" | "minecraft:int_value_check" | "minecraft:float_value_check" => true,
+        "minecraft:enchantment_active_check" | "minecraft:environment_attribute_check" => true,
+        _ => false,
+    }
+}
+
+// Item modifiers (`item_modifier/` and inline modifier fields).
+
+fn make_sequence(items: own List<Json>) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert("type", Json.Str("minecraft:sequence"))
+    m.insert("functions", Json.Array(items))
+    return Json.Object(m)
+}
+
+fn upgrade_modifier_file(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    return match v {
+        Json.Array(items) => make_sequence(items.map(|x| upgrade_modifier_elem(x, depth + 1))),
+        Json.Str(s) => make_sequence([Json.Str(s.copy())]),
+        Json.Object(m) => upgrade_modifier_obj(m, true, depth + 1),
+        _ => v.copy(),
+    }
+}
+
+fn upgrade_modifier_elem(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    return match v {
+        Json.Array(items) => make_sequence(items.map(|x| upgrade_modifier_elem(x, depth + 1))),
+        Json.Object(m) => upgrade_modifier_obj(m, false, depth + 1),
+        _ => v.copy(),
+    }
+}
+
+fn upgrade_modifier_holder(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    return match v {
+        Json.Array(items) => Json.Array(items.map(|x| upgrade_modifier_elem(x, depth + 1))),
+        Json.Object(m) => upgrade_modifier_obj(m, false, depth + 1),
+        _ => v.copy(),
+    }
+}
+
+fn upgrade_modifier_list(v: Json, depth: usize) -> Json? {
+    if let Json.Array(items) = v {
+        if items.is_empty() { return none }
+        return some(Json.Array(items.map(|x| upgrade_modifier_elem(x, depth + 1))))
+    }
+    return some(upgrade_modifier_holder(v, depth + 1))
+}
+
+fn upgrade_modifier_obj(raw: LinkedMap<String, Json>, top_level: bool, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return Json.Object(raw.copy()) }
+    var m = raw.copy()
+    var kind = String()
+    if let fn_name = str_field(m, "function") {
+        kind = whole_id(fn_name)
+        var rebuilt = LinkedMap<String, Json>()
+        rebuilt.insert("type", Json.Str(fn_name.copy()))
+        for (k, v) in m {
+            if k == "function" or k == "type" { continue }
+            rebuilt.insert(k.copy(), v.copy())
+        }
+        m = rebuilt
+    } else if let ty_name = str_field(m, "type") {
+        kind = whole_id(ty_name)
+    }
+    if kind.is_empty() { return Json.Object(m) }
+
+    if m.contains("conditions") and not m.contains("condition") {
+        let conds = m.remove("conditions") ?? Json.Null
+        if let cond = upgrade_condition_list(conds, depth + 1) {
+            m.insert("condition", cond)
+        }
+    } else if let cond_val = get_copy(m, "condition") {
+        m.insert("condition", upgrade_condition_holder(cond_val, depth + 1))
+    }
+
+    match kind {
+        "minecraft:reference" => {
+            if let ref_id = str_field(m, "name") {
+                if let cond = get_copy(m, "condition") {
+                    var seq = LinkedMap<String, Json>()
+                    seq.insert("type", Json.Str("minecraft:sequence"))
+                    seq.insert("condition", cond)
+                    seq.insert("functions", Json.Array([Json.Str(ref_id)]))
+                    return Json.Object(seq)
+                }
+                if top_level { return make_sequence([Json.Str(ref_id)]) }
+                return Json.Str(ref_id)
+            }
+        },
+        "minecraft:sequence" => {
+            if let fns = get_copy(m, "functions") {
+                let upgraded = match fns {
+                    Json.Array(items) => Json.Array(items.map(|x| upgrade_modifier_elem(x, depth + 1))),
+                    Json.Object(obj) => upgrade_modifier_obj(obj, false, depth + 1),
+                    other => other,
+                }
+                m.insert("functions", upgraded)
+            }
+        },
+        "minecraft:filtered" => {
+            if let flt = get_copy(m, "item_filter") {
+                m.insert("item_filter", upgrade_item_predicate(flt, depth + 1))
+            }
+            if m.contains("modifier") and not m.contains("on_pass") {
+                let old_mod = m.remove("modifier") ?? Json.Null
+                m.insert("on_pass", upgrade_modifier_holder(old_mod, depth + 1))
+            }
+            if let pass = get_copy(m, "on_pass") {
+                m.insert("on_pass", upgrade_modifier_holder(pass, depth + 1))
+            }
+            if let fail_mod = get_copy(m, "on_fail") {
+                m.insert("on_fail", upgrade_modifier_holder(fail_mod, depth + 1))
+            }
+        },
+        "minecraft:modify_contents" => {
+            if let inner = get_copy(m, "modifier") {
+                m.insert("modifier", upgrade_modifier_holder(inner, depth + 1))
+            }
+        },
+        "minecraft:set_contents" => {
+            if let Json.Array(entries) = get_copy(m, "entries") ?? Json.Null {
+                m.insert("entries", Json.Array(entries.map(|e| upgrade_entry(e, depth + 1))))
+            }
+        },
+        "minecraft:set_loot_table" => {
+            if m.contains("name") and not m.contains("loot_table_id") {
+                let tbl = m.remove("name") ?? Json.Null
+                m.insert("loot_table_id", tbl)
+            }
+        },
+        "minecraft:set_count" => {
+            if let cnt = get_copy(m, "count") { m.insert("count", upgrade_number_provider_as(cnt, false, depth + 1)) }
+        },
+        "minecraft:set_damage" | "minecraft:enchanted_count_increase" => {
+            let field = if kind == "minecraft:set_damage" { "damage" } else { "count" }
+            if let v = get_copy(m, field) { m.insert(String(field), upgrade_number_provider_as(v, true, depth + 1)) }
+        },
+        "minecraft:limit_count" => {
+            if let lim = get_copy(m, "limit") { m.insert("limit", upgrade_number_range_as(lim, false, depth + 1)) }
+        },
+        "minecraft:enchant_with_levels" => {
+            if let lvl = get_copy(m, "levels") { m.insert("levels", upgrade_number_provider_as(lvl, false, depth + 1)) }
+        },
+        "minecraft:set_enchantments" => {
+            if let Json.Object(emap) = get_copy(m, "enchantments") ?? Json.Null {
+                var out = LinkedMap<String, Json>()
+                for (ek, ev) in emap { out.insert(ek.copy(), upgrade_number_provider_as(ev, false, depth + 1)) }
+                m.insert("enchantments", Json.Object(out))
+            }
+        },
+        "minecraft:set_stew_effect" => {
+            if let Json.Array(list) = get_copy(m, "effects") ?? Json.Null {
+                var out: List<Json> = []
+                for item in list {
+                    if let Json.Object(em) = item {
+                        var nm = em.copy()
+                        if let dur = get_copy(nm, "duration") { nm.insert("duration", upgrade_number_provider_as(dur, false, depth + 1)) }
+                        out.push(Json.Object(nm))
+                    } else {
+                        out.push(item.copy())
+                    }
+                }
+                m.insert("effects", Json.Array(out))
+            }
+        },
+        "minecraft:set_attributes" => {
+            if let Json.Array(list) = get_copy(m, "modifiers") ?? Json.Null {
+                var out: List<Json> = []
+                for item in list {
+                    if let Json.Object(am) = item {
+                        var nm = am.copy()
+                        if let amt = get_copy(nm, "amount") { nm.insert("amount", upgrade_number_provider_as(amt, true, depth + 1)) }
+                        out.push(Json.Object(nm))
+                    } else {
+                        out.push(item.copy())
+                    }
+                }
+                m.insert("modifiers", Json.Array(out))
+            }
+        },
+        "minecraft:set_random_dyes" => {
+            if let n = get_copy(m, "number_of_dyes") { m.insert("number_of_dyes", upgrade_number_provider_as(n, false, depth + 1)) }
+        },
+        "minecraft:set_ominous_bottle_amplifier" => {
+            if let amp = get_copy(m, "amplifier") { m.insert("amplifier", upgrade_number_provider_as(amp, false, depth + 1)) }
+        },
+        "minecraft:set_custom_model_data" => {
+            for field in ["floats", "colors"] {
+                let want_float = field == "floats"
+                if let Json.Object(sm) = get_copy(m, field) ?? Json.Null {
+                    var nm = sm.copy()
+                    if let Json.Array(items) = get_copy(nm, "values") ?? Json.Null {
+                        nm.insert("values", Json.Array(items.map(|x| upgrade_number_provider_as(x, want_float, depth + 1))))
+                    }
+                    m.insert(String(field), Json.Object(nm))
+                }
+            }
+        },
+        "minecraft:set_name" | "minecraft:set_lore" | "minecraft:fill_player_head" => {
+            if let ent = get_copy(m, "entity") { m.insert("entity", upgrade_entity_target(ent)) }
+            if kind == "minecraft:set_lore" and not m.contains("mode") {
+                if let Json.Bool(rep) = m.remove("replace") ?? Json.Null {
+                    m.insert("mode", Json.Str(if rep { "replace_all" } else { "append" }))
+                }
+            }
+        },
+        "minecraft:copy_name" | "minecraft:copy_components" => {
+            if let src = get_copy(m, "source") { m.insert("source", upgrade_entity_target(src)) }
+        },
+        "minecraft:copy_custom_data" => {
+            if let src = get_copy(m, "source") {
+                match src {
+                    Json.Str(s) => m.insert("source", upgrade_entity_target(Json.Str(s))),
+                    Json.Object(sm) => {
+                        var nm = sm.copy()
+                        if let tgt = get_copy(nm, "target") { nm.insert("target", upgrade_entity_target(tgt)) }
+                        m.insert("source", Json.Object(nm))
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    return Json.Object(m)
+}
+
+// Predicates / loot conditions (`predicate/` and inline condition fields).
+
+fn make_all_of(terms: own List<Json>) -> Json {
+    var m = LinkedMap<String, Json>()
+    m.insert("type", Json.Str("minecraft:all_of"))
+    m.insert("terms", Json.Array(terms))
+    return Json.Object(m)
+}
+
+fn upgrade_condition_file(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    return match v {
+        Json.Array(items) => make_all_of(items.map(|x| upgrade_condition_holder(x, depth + 1))),
+        Json.Str(s) => make_all_of([Json.Str(s.copy())]),
+        Json.Object(m) => upgrade_condition_obj(m, true, depth + 1),
+        _ => v.copy(),
+    }
+}
+
+fn upgrade_condition_holder(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    return match v {
+        Json.Array(items) => make_all_of(items.map(|x| upgrade_condition_holder(x, depth + 1))),
+        Json.Object(m) => upgrade_condition_obj(m, false, depth + 1),
+        _ => v.copy(),
+    }
+}
+
+fn upgrade_condition_list(v: Json, depth: usize) -> Json? {
+    if depth > MAX_DEPTH { return some(v.copy()) }
+    if let Json.Array(items) = v {
+        if items.is_empty() { return none }
+        if items.len() == 1 { return some(upgrade_condition_holder(items[0], depth + 1)) }
+        return some(make_all_of(items.map(|x| upgrade_condition_holder(x, depth + 1))))
+    }
+    return some(upgrade_condition_holder(v, depth + 1))
+}
+
+fn upgrade_condition_obj(raw: LinkedMap<String, Json>, top_level: bool, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return Json.Object(raw.copy()) }
+    var m = raw.copy()
+    var kind = String()
+    var is_legacy = false
+    if not m.contains("type") {
+        if let cname = str_field(m, "condition") {
+            is_legacy = true
+            kind = whole_id(cname)
+            var rebuilt = LinkedMap<String, Json>()
+            rebuilt.insert("type", Json.Str(cname.copy()))
+            for (k, v) in m {
+                if k == "condition" { continue }
+                rebuilt.insert(k.copy(), v.copy())
+            }
+            m = rebuilt
+        }
+    } else if let tname = str_field(m, "type") {
+        kind = whole_id(tname)
+    }
+    if kind.is_empty() { return Json.Object(m) }
+
+    match kind {
+        "minecraft:reference" => {
+            if let ref_id = str_field(m, "name") {
+                if top_level {
+                    return make_all_of([Json.Str(ref_id)])
+                }
+                return Json.Str(ref_id)
+            }
+        },
+        "minecraft:block_state_property" => {
+            m.insert("type", Json.Str("minecraft:match_block"))
+            if m.contains("block") and not m.contains("blocks") {
+                let blk = m.remove("block") ?? Json.Null
+                m.insert("blocks", blk)
+            }
+            if m.contains("properties") and not m.contains("state") {
+                let props = m.remove("properties") ?? Json.Null
+                m.insert("state", props)
+            }
+        },
+        "minecraft:value_check" => {
+            if m.contains("range") and not m.contains("test") {
+                let rng = m.remove("range") ?? Json.Null
+                m.insert("test", rng)
+            }
+            let val_opt = get_copy(m, "value")
+            let tst_opt = get_copy(m, "test")
+            let val_float = if let val = val_opt { needs_float_provider(val, depth + 1) } else { false }
+            let tst_float = if let tst = tst_opt { needs_float_range(tst, depth + 1) } else { false }
+            let use_float = val_float or tst_float
+            m.insert("type", Json.Str(if use_float { "minecraft:float_value_check" } else { "minecraft:int_value_check" }))
+            if let val = val_opt { m.insert("value", upgrade_number_provider_as(val, use_float, depth + 1)) }
+            if let tst = tst_opt { m.insert("test", upgrade_number_range_as(tst, use_float, depth + 1)) }
+        },
+        "minecraft:int_value_check" => {
+            if let val = get_copy(m, "value") { m.insert("value", upgrade_number_provider_as(val, false, depth + 1)) }
+            if let tst = get_copy(m, "test") { m.insert("test", upgrade_number_range_as(tst, false, depth + 1)) }
+        },
+        "minecraft:float_value_check" => {
+            if let val = get_copy(m, "value") { m.insert("value", upgrade_number_provider_as(val, true, depth + 1)) }
+            if let tst = get_copy(m, "test") { m.insert("test", upgrade_number_range_as(tst, true, depth + 1)) }
+        },
+        "minecraft:time_check" => {
+            if not m.contains("clock") {
+                m.insert("clock", Json.Str("minecraft:overworld"))
+            }
+            if let val = get_copy(m, "value") { m.insert("value", upgrade_number_range_as(val, false, depth + 1)) }
+        },
+        "minecraft:inverted" => {
+            if let term = get_copy(m, "term") {
+                m.insert("term", upgrade_condition_holder(term, depth + 1))
+            }
+        },
+        "minecraft:all_of" | "minecraft:any_of" => {
+            if let terms_val = get_copy(m, "terms") {
+                let upgraded = match terms_val {
+                    Json.Array(items) => Json.Array(items.map(|x| upgrade_condition_holder(x, depth + 1))),
+                    Json.Object(obj) => upgrade_condition_obj(obj, false, depth + 1),
+                    other => other,
+                }
+                m.insert("terms", upgraded)
+            }
+        },
+        "minecraft:entity_properties" => {
+            if let ent = get_copy(m, "entity") { m.insert("entity", upgrade_entity_target(ent)) }
+            if let pred = get_copy(m, "predicate") { m.insert("predicate", upgrade_entity_predicate(pred, depth + 1)) }
+        },
+        "minecraft:match_tool" => {
+            if let pred = get_copy(m, "predicate") { m.insert("predicate", upgrade_item_predicate(pred, depth + 1)) }
+        },
+        "minecraft:location_check" => {
+            if let pred = get_copy(m, "predicate") { m.insert("predicate", upgrade_location_predicate(pred, depth + 1)) }
+        },
+        "minecraft:damage_source_properties" => {
+            if let pred = get_copy(m, "predicate") { m.insert("predicate", upgrade_damage_source_predicate(pred, is_legacy, depth + 1)) }
+        },
+        "minecraft:random_chance" => {
+            if let ch = get_copy(m, "chance") { m.insert("chance", upgrade_number_provider_as(ch, true, depth + 1)) }
+        },
+        "minecraft:entity_scores" => {
+            if let ent = get_copy(m, "entity") { m.insert("entity", upgrade_entity_target(ent)) }
+            if let Json.Object(sm) = get_copy(m, "scores") ?? Json.Null {
+                var out = LinkedMap<String, Json>()
+                for (sk, sv) in sm { out.insert(sk.copy(), upgrade_number_range_as(sv, false, depth + 1)) }
+                m.insert("scores", Json.Object(out))
+            }
+        },
+        _ => {},
+    }
+    return Json.Object(m)
+}
+
+// Sub-predicates (entity, item, location, damage_source) and number providers.
+
+fn upgrade_entity_predicate(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    let Json.Object(raw) = v else return v.copy()
+    var out = LinkedMap<String, Json>()
+    for (k, val) in raw {
+        if k == "type" {
+            if not raw.contains("minecraft:entity_type") {
+                out.insert("minecraft:entity_type", val.copy())
+            }
+            continue
+        }
+        if k == "type_specific" or k == "minecraft:type_specific" {
+            if let Json.Object(ts) = val {
+                if let sub = str_field(ts, "type") {
+                    let sub_id = whole_id(sub)
+                    let new_key = if sub_id == "minecraft:slime" {
+                        String("minecraft:type_specific/cube_mob")
+                    } else if sub_id.starts_with("minecraft:") {
+                        "minecraft:type_specific/{sub_id[10..]}"
+                    } else {
+                        sub_id.copy()
+                    }
+                    var body = LinkedMap<String, Json>()
+                    for (tk, tv) in ts {
+                        if tk == "type" { continue }
+                        body.insert(tk.copy(), tv.copy())
+                    }
+                    out.insert(new_key.copy(), upgrade_type_specific(new_key, Json.Object(body), depth + 1))
+                    continue
+                }
+            }
+        }
+        let canon = whole_id(k)
+        let upgraded = match canon {
+            "minecraft:vehicle" | "minecraft:passenger" | "minecraft:targeted_entity" => upgrade_entity_predicate(val, depth + 1),
+            "minecraft:location" | "minecraft:stepping_on" | "minecraft:movement_affected_by" => upgrade_location_predicate(val, depth + 1),
+            "minecraft:equipment" | "minecraft:slots" => upgrade_item_map(val, depth + 1),
+            "minecraft:type_specific/player" | "minecraft:type_specific/lightning" => upgrade_type_specific(canon, val, depth + 1),
+            _ => val.copy(),
+        }
+        out.insert(k.copy(), upgraded)
+    }
+    return Json.Object(out)
+}
+
+fn upgrade_type_specific(key: String, v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    if key == "minecraft:type_specific/player" {
+        if let look = get_copy(m, "looking_at") {
+            m.insert("looking_at", upgrade_entity_predicate(look, depth + 1))
+        }
+        if let mode = str_field(m, "gamemode") {
+            m.insert("gamemode", Json.Array([Json.Str(mode)]))
+        }
+    } else if key == "minecraft:type_specific/lightning" {
+        if let struck = get_copy(m, "entity_struck") {
+            m.insert("entity_struck", upgrade_entity_predicate(struck, depth + 1))
+        }
+    }
+    return Json.Object(m)
+}
+
+fn upgrade_item_map(v: Json, depth: usize) -> Json {
+    let Json.Object(raw) = v else return v.copy()
+    var out = LinkedMap<String, Json>()
+    for (k, val) in raw {
+        out.insert(k.copy(), upgrade_item_predicate(val, depth + 1))
+    }
+    return Json.Object(out)
+}
+
+fn upgrade_item_predicate(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    if m.contains("sub_predicates") and not m.contains("predicates") {
+        let sub = m.remove("sub_predicates") ?? Json.Null
+        m.insert("predicates", sub)
+    }
+    return Json.Object(m)
+}
+
+fn upgrade_location_predicate(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    if let Json.Object(bm) = get_copy(m, "block") ?? Json.Null {
+        var nb = bm.copy()
+        if nb.contains("block") and not nb.contains("blocks") {
+            let b = nb.remove("block") ?? Json.Null
+            nb.insert("blocks", b)
+        }
+        if nb.contains("sub_predicates") and not nb.contains("predicates") {
+            let sp = nb.remove("sub_predicates") ?? Json.Null
+            nb.insert("predicates", sp)
+        }
+        m.insert("block", Json.Object(nb))
+    }
+    return Json.Object(m)
+}
+
+fn upgrade_damage_source_predicate(v: Json, legacy_tags: bool, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    if let de = get_copy(m, "direct_entity") { m.insert("direct_entity", upgrade_entity_predicate(de, depth + 1)) }
+    if let se = get_copy(m, "source_entity") { m.insert("source_entity", upgrade_entity_predicate(se, depth + 1)) }
+    if legacy_tags {
+        if let Json.Array(tags) = get_copy(m, "tags") ?? Json.Null {
+            var out: List<Json> = []
+            for t in tags {
+                if let Json.Object(tm) = t {
+                    var nt = tm.copy()
+                    if let s = str_field(nt, "id") {
+                        if not s.starts_with("#") {
+                            nt.insert("id", Json.Str("#{s}"))
+                        }
+                    }
+                    out.push(Json.Object(nt))
+                } else {
+                    out.push(t.copy())
+                }
+            }
+            m.insert("tags", Json.Array(out))
+        }
+    }
+    return Json.Object(m)
+}
+
+fn upgrade_number_provider_type(kind: String) -> String {
+    return match kind {
+        "minecraft:sum" => String("minecraft:add"),
+        "minecraft:product" => String("minecraft:mul"),
+        "minecraft:minimum" => String("minecraft:min"),
+        "minecraft:maximum" => String("minecraft:max"),
+        "minecraft:average" => String("minecraft:avg"),
+        "minecraft:difference" => String("minecraft:sub"),
+        "minecraft:quotient" => String("minecraft:div"),
+        "minecraft:remainder" => String("minecraft:mod"),
+        _ => kind.copy(),
+    }
+}
+
+fn is_float_only_provider(kind: String) -> bool {
+    return match kind {
+        "minecraft:enchantment_level" | "minecraft:environment_attribute" => true,
+        "minecraft:ceil" | "minecraft:cos" | "minecraft:floor" | "minecraft:from_int" => true,
+        "minecraft:length" | "minecraft:round" | "minecraft:sin" | "minecraft:sqrt" | "minecraft:truncate" => true,
+        _ => false,
+    }
+}
+
+fn is_int_only_provider(kind: String) -> bool {
+    return match kind {
+        "minecraft:binomial" | "minecraft:from_float" => true,
+        "minecraft:floor_mod" | "minecraft:floor_div" | "minecraft:score" => true,
+        _ => false,
+    }
+}
+
+fn is_fractional_json(v: Json) -> bool {
+    let Json.Float(f) = v else return false
+    return f != f.floor()
+}
+
+fn is_unit_scale(v: Json) -> bool {
+    return match v {
+        Json.Int(n) => n == 1,
+        Json.Float(f) => f == 1.0,
+        _ => false,
+    }
+}
+
+fn wrap_provider(wrapper_type: str, inner: own Json) -> Json {
+    var w = LinkedMap<String, Json>()
+    w.insert("type", Json.Str(String(wrapper_type)))
+    w.insert("input", inner)
+    return Json.Object(w)
+}
+
+fn needs_float_provider(v: Json, depth: usize) -> bool {
+    if depth > MAX_DEPTH { return false }
+    if is_fractional_json(v) { return true }
+    let Json.Object(m) = v else return false
+    var kind = String()
+    if let tname = str_field(m, "type") {
+        kind = upgrade_number_provider_type(whole_id(tname))
+    } else if m.contains("min") or m.contains("max") {
+        kind = String("minecraft:uniform")
+    }
+    if is_float_only_provider(kind) { return true }
+    if kind == "minecraft:score" {
+        if let sc = m.find("scale") {
+            return is_fractional_json(sc)
+        }
+        return false
+    }
+    if is_int_only_provider(kind) { return false }
+    if kind == "minecraft:constant" {
+        if let cv = m.find("value") { return is_fractional_json(cv) }
+        return false
+    }
+    for field in ["min", "max", "input", "left", "right", "base", "exponent", "on_true", "on_false", "default", "fallback"] {
+        if let sub = m.find(field) {
+            if needs_float_provider(sub, depth + 1) { return true }
+        }
+    }
+    for list_field in ["inputs", "summands", "operands"] {
+        if let inp = m.find(list_field) {
+            match inp {
+                Json.Array(items) => {
+                    for x in items {
+                        if needs_float_provider(x, depth + 1) { return true }
+                    }
+                },
+                Json.Object(_) => {
+                    if needs_float_provider(inp, depth + 1) { return true }
+                },
+                _ => {},
+            }
+        }
+    }
+    if let cases_val = m.find("cases") {
+        if let Json.Array(items) = cases_val {
+            for item in items {
+                if let Json.Object(cm) = item {
+                    if let cv = cm.find("value") {
+                        if needs_float_provider(cv, depth + 1) { return true }
+                    }
+                }
+            }
+        }
+    }
+    if let dist_val = m.find("distribution") {
+        if let Json.Array(items) = dist_val {
+            for item in items {
+                if let Json.Object(dm) = item {
+                    if let dv = dm.find("data") {
+                        if needs_float_provider(dv, depth + 1) { return true }
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn needs_float_range(v: Json, depth: usize) -> bool {
+    if depth > MAX_DEPTH { return false }
+    let Json.Object(m) = v else return needs_float_provider(v, depth + 1)
+    if m.contains("type") { return needs_float_provider(v, depth + 1) }
+    if let lo = m.find("min") {
+        if needs_float_provider(lo, depth + 1) { return true }
+    }
+    if let hi = m.find("max") {
+        if needs_float_provider(hi, depth + 1) { return true }
+    }
+    return false
+}
+
+fn upgrade_number_provider_as(v: Json, want_float: bool, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    if not m.contains("type") and (m.contains("min") or m.contains("max")) {
+        m.insert("type", Json.Str("minecraft:uniform"))
+    }
+    var kind = String()
+    if let tname = str_field(m, "type") {
+        let canon = whole_id(tname)
+        kind = upgrade_number_provider_type(canon)
+        if kind != canon {
+            m.insert("type", Json.Str(kind.copy()))
+        }
+    }
+    if not m.contains("inputs") {
+        if let sum_inputs = m.remove("summands") {
+            m.insert("inputs", sum_inputs)
+        } else if let op_inputs = m.remove("operands") {
+            m.insert("inputs", op_inputs)
+        }
+    }
+    let child_float = if want_float and is_int_only_provider(kind) {
+        false
+    } else if not want_float and not is_int_only_provider(kind) and (is_float_only_provider(kind) or needs_float_provider(v, depth)) {
+        true
+    } else {
+        want_float
+    }
+
+    match kind {
+        "minecraft:binomial" => {
+            if let n = get_copy(m, "n") { m.insert("n", upgrade_number_provider_as(n, false, depth + 1)) }
+            if let p = get_copy(m, "p") { m.insert("p", upgrade_number_provider_as(p, true, depth + 1)) }
+        },
+        "minecraft:from_int" => {
+            if let inp = get_copy(m, "input") { m.insert("input", upgrade_number_provider_as(inp, false, depth + 1)) }
+        },
+        "minecraft:from_float" => {
+            if let inp = get_copy(m, "input") { m.insert("input", upgrade_number_provider_as(inp, true, depth + 1)) }
+        },
+        "minecraft:score" => {
+            if let tgt = get_copy(m, "target") {
+                match tgt {
+                    Json.Str(s) => m.insert("target", upgrade_entity_target(Json.Str(s))),
+                    Json.Object(tm) => {
+                        var nt = tm.copy()
+                        if let sub = get_copy(nt, "target") { nt.insert("target", upgrade_entity_target(sub)) }
+                        m.insert("target", Json.Object(nt))
+                    },
+                    _ => {},
+                }
+            }
+            if let fb = get_copy(m, "fallback") { m.insert("fallback", upgrade_number_provider_as(fb, false, depth + 1)) }
+            if let sc = m.remove("scale") {
+                if not is_unit_scale(sc) {
+                    let score_obj = Json.Object(m)
+                    if want_float {
+                        var mul = LinkedMap<String, Json>()
+                        mul.insert("type", Json.Str("minecraft:mul"))
+                        mul.insert("inputs", Json.Array([wrap_provider("minecraft:from_int", score_obj), sc]))
+                        return Json.Object(mul)
+                    }
+                    if is_fractional_json(sc) {
+                        var mul = LinkedMap<String, Json>()
+                        mul.insert("type", Json.Str("minecraft:mul"))
+                        mul.insert("inputs", Json.Array([wrap_provider("minecraft:from_int", score_obj), sc]))
+                        return wrap_provider("minecraft:from_float", Json.Object(mul))
+                    }
+                    var mul = LinkedMap<String, Json>()
+                    mul.insert("type", Json.Str("minecraft:mul"))
+                    mul.insert("inputs", Json.Array([score_obj, sc]))
+                    return Json.Object(mul)
+                }
+            }
+        },
+        _ => {
+            for field in ["min", "max", "input", "left", "right", "base", "exponent", "on_true", "on_false", "default", "fallback"] {
+                if let sub = get_copy(m, field) {
+                    m.insert(String(field), upgrade_number_provider_as(sub, child_float, depth + 1))
+                }
+            }
+            if let inp = get_copy(m, "inputs") {
+                let upgraded = match inp {
+                    Json.Array(items) => Json.Array(items.map(|x| upgrade_number_provider_as(x, child_float, depth + 1))),
+                    Json.Object(_) => upgrade_number_provider_as(inp, child_float, depth + 1),
+                    other => other,
+                }
+                m.insert("inputs", upgraded)
+            }
+            if let cond = get_copy(m, "condition") {
+                m.insert("condition", upgrade_condition_holder(cond, depth + 1))
+            }
+            if let Json.Array(items) = get_copy(m, "cases") ?? Json.Null {
+                var out: List<Json> = []
+                for item in items {
+                    if let Json.Object(cm) = item {
+                        var nc = cm.copy()
+                        if let cc = get_copy(nc, "condition") { nc.insert("condition", upgrade_condition_holder(cc, depth + 1)) }
+                        if let cv = get_copy(nc, "value") { nc.insert("value", upgrade_number_provider_as(cv, child_float, depth + 1)) }
+                        out.push(Json.Object(nc))
+                    } else {
+                        out.push(item.copy())
+                    }
+                }
+                m.insert("cases", Json.Array(out))
+            }
+            if let Json.Array(items) = get_copy(m, "distribution") ?? Json.Null {
+                var out: List<Json> = []
+                for item in items {
+                    if let Json.Object(dm) = item {
+                        var nd = dm.copy()
+                        if let dv = get_copy(nd, "data") { nd.insert("data", upgrade_number_provider_as(dv, child_float, depth + 1)) }
+                        out.push(Json.Object(nd))
+                    } else {
+                        out.push(item.copy())
+                    }
+                }
+                m.insert("distribution", Json.Array(out))
+            }
+        },
+    }
+
+    let out = Json.Object(m)
+    if want_float and not child_float {
+        return wrap_provider("minecraft:from_int", out)
+    }
+    if not want_float and child_float {
+        return wrap_provider("minecraft:from_float", out)
+    }
+    return out
+}
+
+fn upgrade_number_range_as(v: Json, want_float: bool, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    let Json.Object(raw) = v else return v.copy()
+    if raw.contains("type") { return upgrade_number_provider_as(Json.Object(raw.copy()), want_float, depth + 1) }
+    var m = raw.copy()
+    if let lo = get_copy(m, "min") { m.insert("min", upgrade_number_provider_as(lo, want_float, depth + 1)) }
+    if let hi = get_copy(m, "max") { m.insert("max", upgrade_number_provider_as(hi, want_float, depth + 1)) }
+    return Json.Object(m)
+}
+
+// Loot tables (`loot_table/`).
+
+fn upgrade_loot_table(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    if m.contains("functions") and not m.contains("modifier") {
+        let fns = m.remove("functions") ?? Json.Null
+        if let mod_val = upgrade_modifier_list(fns, depth + 1) {
+            m.insert("modifier", mod_val)
+        }
+    } else if let mod_val = get_copy(m, "modifier") {
+        m.insert("modifier", upgrade_modifier_holder(mod_val, depth + 1))
+    }
+    if let Json.Array(pools) = get_copy(m, "pools") ?? Json.Null {
+        m.insert("pools", Json.Array(pools.map(|p| upgrade_pool(p, depth + 1))))
+    }
+    return Json.Object(m)
+}
+
+fn upgrade_pool(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    if m.contains("conditions") and not m.contains("condition") {
+        let conds = m.remove("conditions") ?? Json.Null
+        if let cond = upgrade_condition_list(conds, depth + 1) {
+            m.insert("condition", cond)
+        }
+    } else if let cond = get_copy(m, "condition") {
+        m.insert("condition", upgrade_condition_holder(cond, depth + 1))
+    }
+    if m.contains("functions") and not m.contains("modifier") {
+        let fns = m.remove("functions") ?? Json.Null
+        if let mod_val = upgrade_modifier_list(fns, depth + 1) {
+            m.insert("modifier", mod_val)
+        }
+    } else if let mod_val = get_copy(m, "modifier") {
+        m.insert("modifier", upgrade_modifier_holder(mod_val, depth + 1))
+    }
+    if let rolls = get_copy(m, "rolls") { m.insert("rolls", upgrade_number_provider_as(rolls, false, depth + 1)) }
+    if let bonus = get_copy(m, "bonus_rolls") { m.insert("bonus_rolls", upgrade_number_provider_as(bonus, true, depth + 1)) }
+    if let Json.Array(entries) = get_copy(m, "entries") ?? Json.Null {
+        m.insert("entries", Json.Array(entries.map(|e| upgrade_entry(e, depth + 1))))
+    }
+    return Json.Object(m)
+}
+
+fn upgrade_entry(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    if m.contains("conditions") and not m.contains("condition") {
+        let conds = m.remove("conditions") ?? Json.Null
+        if let cond = upgrade_condition_list(conds, depth + 1) {
+            m.insert("condition", cond)
+        }
+    } else if let cond = get_copy(m, "condition") {
+        m.insert("condition", upgrade_condition_holder(cond, depth + 1))
+    }
+    if m.contains("functions") and not m.contains("modifier") {
+        let fns = m.remove("functions") ?? Json.Null
+        if let mod_val = upgrade_modifier_list(fns, depth + 1) {
+            m.insert("modifier", mod_val)
+        }
+    } else if let mod_val = get_copy(m, "modifier") {
+        m.insert("modifier", upgrade_modifier_holder(mod_val, depth + 1))
+    }
+    if let Json.Array(children) = get_copy(m, "children") ?? Json.Null {
+        m.insert("children", Json.Array(children.map(|c| upgrade_entry(c, depth + 1))))
+    }
+    if let tname = str_field(m, "type") {
+        let kind = whole_id(tname)
+        if kind == "minecraft:tag" and m.contains("name") and not m.contains("items") {
+            let tag_val = m.remove("name") ?? Json.Null
+            if let Json.Str(s) = tag_val {
+                m.insert("items", Json.Str(if s.starts_with("#") { s } else { "#{s}" }))
+            } else {
+                m.insert("items", tag_val)
+            }
+        } else if kind == "minecraft:loot_table" {
+            if m.contains("name") and not m.contains("value") {
+                let tbl = m.remove("name") ?? Json.Null
+                m.insert("value", tbl)
+            }
+            if let nested = get_copy(m, "value") {
+                if let Json.Object(_) = nested {
+                    m.insert("value", upgrade_loot_table(nested, depth + 1))
+                }
+            }
+        }
+    }
+    return Json.Object(m)
+}
+
+// Advancements (`advancement/`).
+
+fn upgrade_advancement(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    if let Json.Object(criteria) = get_copy(m, "criteria") ?? Json.Null {
+        var out = LinkedMap<String, Json>()
+        for (name, cval) in criteria {
+            out.insert(name.copy(), upgrade_criterion(cval, depth + 1))
+        }
+        m.insert("criteria", Json.Object(out))
+    }
+    return Json.Object(m)
+}
+
+fn upgrade_criterion(v: Json, depth: usize) -> Json {
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    let trigger = if let s = str_field(m, "trigger") { whole_id(s) } else { String() }
+    let Json.Object(conds) = get_copy(m, "conditions") ?? Json.Null else return Json.Object(m)
+    var c = conds.copy()
+
+    // Trigger-specific field renames between 1.21.x and 26.4.1.
+    if (trigger == "minecraft:enter_block" or trigger == "minecraft:slide_down_block" or trigger == "minecraft:bee_nest_destroyed") and c.contains("block") and not c.contains("blocks") {
+        let blk = c.remove("block") ?? Json.Null
+        c.insert("blocks", blk)
+    }
+    if trigger == "minecraft:recipe_unlocked" and c.contains("recipe") and not c.contains("recipes") {
+        let rec = c.remove("recipe") ?? Json.Null
+        c.insert("recipes", rec)
+    }
+    if (trigger == "minecraft:recipe_crafted" or trigger == "minecraft:crafter_recipe_crafted") and c.contains("recipe_id") and not c.contains("recipes") {
+        let rec = c.remove("recipe_id") ?? Json.Null
+        c.insert("recipes", rec)
+    }
+    if trigger == "minecraft:player_generates_container_loot" and c.contains("loot_table") and not c.contains("loot_tables") {
+        let lt = c.remove("loot_table") ?? Json.Null
+        c.insert("loot_tables", lt)
+    }
+
+    for field in ["player", "entity", "location", "parent", "partner", "child", "zombie", "villager", "source", "projectile", "lightning", "bystander", "cause"] {
+        if let val = get_copy(c, field) {
+            let is_loc = field == "location"
+            if let upgraded = upgrade_advancement_condition(val, is_loc, depth + 1) {
+                c.insert(String(field), upgraded)
+            } else {
+                _ = c.remove(field)
+            }
+        }
+    }
+    if let Json.Array(list) = get_copy(c, "victims") ?? Json.Null {
+        var out: List<Json> = []
+        for item in list {
+            if let upgraded = upgrade_advancement_condition(item, false, depth + 1) {
+                out.push(upgraded)
+            }
+        }
+        c.insert("victims", Json.Array(out))
+    }
+    for field in ["item", "rod", "fired_from_weapon"] {
+        if let val = get_copy(c, field) { c.insert(String(field), upgrade_item_predicate(val, depth + 1)) }
+    }
+    for field in ["items", "ingredients"] {
+        if let Json.Array(list) = get_copy(c, field) ?? Json.Null {
+            c.insert(String(field), Json.Array(list.map(|x| upgrade_item_predicate(x, depth + 1))))
+        }
+    }
+    if let sp = get_copy(c, "start_position") { c.insert("start_position", upgrade_location_predicate(sp, depth + 1)) }
+    if let kb = get_copy(c, "killing_blow") { c.insert("killing_blow", upgrade_damage_source_predicate(kb, false, depth + 1)) }
+    if let Json.Object(dm) = get_copy(c, "damage") ?? Json.Null {
+        var nd = dm.copy()
+        if let se = get_copy(nd, "source_entity") { nd.insert("source_entity", upgrade_entity_predicate(se, depth + 1)) }
+        if let ty = get_copy(nd, "type") { nd.insert("type", upgrade_damage_source_predicate(ty, false, depth + 1)) }
+        c.insert("damage", Json.Object(nd))
+    }
+    m.insert("conditions", Json.Object(c))
+    return Json.Object(m)
+}
+
+fn upgrade_advancement_condition(v: Json, is_location: bool, depth: usize) -> Json? {
+    if depth > MAX_DEPTH { return some(v.copy()) }
+    match v {
+        Json.Array(_) => return upgrade_condition_list(v, depth + 1),
+        Json.Str(_) => return some(v.copy()),
+        Json.Object(obj) => {
+            if str_field(obj, "condition") != none {
+                return some(upgrade_condition_obj(obj, false, depth + 1))
+            }
+            if let s = str_field(obj, "type") {
+                if is_loot_condition_type(whole_id(s)) {
+                    return some(upgrade_condition_obj(obj, false, depth + 1))
+                }
+            }
+            if not is_location {
+                var wrapped = LinkedMap<String, Json>()
+                wrapped.insert("type", Json.Str("minecraft:entity_properties"))
+                wrapped.insert("entity", Json.Str("this"))
+                wrapped.insert("predicate", upgrade_entity_predicate(Json.Object(obj.copy()), depth + 1))
+                return some(Json.Object(wrapped))
+            }
+            return some(Json.Object(obj.copy()))
+        },
+        _ => return some(v.copy()),
+    }
+}
+
+// Enchantments (`enchantment/`).
+
+fn upgrade_enchantment(v: Json, depth: usize) -> Json {
+    if depth > MAX_DEPTH { return v.copy() }
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    if let Json.Object(emap) = get_copy(m, "effects") ?? Json.Null {
+        var out = LinkedMap<String, Json>()
+        for (ek, ev) in emap {
+            if let Json.Array(list) = ev {
+                var upgraded_list: List<Json> = []
+                for item in list {
+                    if let Json.Object(im) = item {
+                        var ni = im.copy()
+                        if let req = get_copy(ni, "requirements") {
+                            ni.insert("requirements", upgrade_condition_holder(req, depth + 1))
+                        }
+                        upgraded_list.push(Json.Object(ni))
+                    } else {
+                        upgraded_list.push(item.copy())
+                    }
+                }
+                out.insert(ek.copy(), Json.Array(upgraded_list))
+            } else {
+                out.insert(ek.copy(), ev.copy())
+            }
+        }
+        m.insert("effects", Json.Object(out))
+    }
+    return Json.Object(m)
+}
+
+// Recipes (`recipe/`).
+
+fn upgrade_ingredient(v: Json) -> Json {
+    return match v {
+        Json.Object(m) => {
+            if let s = str_field(m, "item") { return Json.Str(s) }
+            if let s = str_field(m, "tag") { return Json.Str(if s.starts_with("#") { s } else { "#{s}" }) }
+            Json.Object(m.copy())
+        },
+        Json.Array(items) => Json.Array(items.map(upgrade_ingredient)),
+        _ => v.copy(),
+    }
+}
+
+fn upgrade_recipe(v: Json) -> Json {
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    let kind = if let s = str_field(m, "type") { whole_id(s) } else { String() }
+    if let Json.Object(kmap) = get_copy(m, "key") ?? Json.Null {
+        var out = LinkedMap<String, Json>()
+        for (k, val) in kmap { out.insert(k.copy(), upgrade_ingredient(val)) }
+        m.insert("key", Json.Object(out))
+    }
+    if let Json.Array(list) = get_copy(m, "ingredients") ?? Json.Null {
+        m.insert("ingredients", Json.Array(list.map(upgrade_ingredient)))
+    }
+    for field in ["ingredient", "template", "base", "addition"] {
+        if let val = get_copy(m, field) { m.insert(String(field), upgrade_ingredient(val)) }
+    }
+    if let Json.Object(rm) = get_copy(m, "result") ?? Json.Null {
+        var nr = rm.copy()
+        if nr.contains("item") and not nr.contains("id") {
+            if let item_val = nr.remove("item") { nr.insert("id", item_val) }
+        }
+        m.insert("result", Json.Object(nr))
+    }
+    if not m.contains("cookingtime") {
+        let default_time: i64 = match kind {
+            "minecraft:smelting" => 200,
+            "minecraft:blasting" | "minecraft:smoking" => 100,
+            "minecraft:campfire_cooking" => 600,
+            _ => 0,
+        }
+        if default_time > 0 { m.insert("cookingtime", Json.Int(default_time)) }
+    }
+    return Json.Object(m)
+}
+
+// Trim materials (`trim_material/`) and villager trades (`villager_trade/`).
+
+fn upgrade_trim_material(v: Json) -> Json {
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    if m.contains("asset_name") and not m.contains("palette_id") {
+        if let name = get_copy(m, "asset_name") {
+            m.insert("palette_id", name)
+        }
+    }
+    return Json.Object(m)
+}
+
+fn upgrade_villager_trade(v: Json, depth: usize) -> Json {
+    let Json.Object(raw) = v else return v.copy()
+    var m = raw.copy()
+    for field in ["wants", "additional_wants"] {
+        if let Json.Object(cm) = get_copy(m, field) ?? Json.Null {
+            var nc = cm.copy()
+            if let cnt = get_copy(nc, "count") { nc.insert("count", upgrade_number_provider_as(cnt, false, depth + 1)) }
+            m.insert(String(field), Json.Object(nc))
+        }
+    }
+    if let uses = get_copy(m, "max_uses") { m.insert("max_uses", upgrade_number_provider_as(uses, false, depth + 1)) }
+    if let xp = get_copy(m, "xp") { m.insert("xp", upgrade_number_provider_as(xp, false, depth + 1)) }
+    if let disc = get_copy(m, "reputation_discount") { m.insert("reputation_discount", upgrade_number_provider_as(disc, true, depth + 1)) }
+    if let mod_val = get_copy(m, "given_item_modifier") {
+        m.insert("given_item_modifier", upgrade_modifier_holder(mod_val, depth + 1))
+    }
+    if let pred = get_copy(m, "merchant_predicate") {
+        m.insert("merchant_predicate", upgrade_condition_holder(pred, depth + 1))
+    }
+    return Json.Object(m)
+}

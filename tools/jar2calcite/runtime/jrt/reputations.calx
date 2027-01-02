@@ -1,0 +1,184 @@
+module jrt.reputations
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.bodies.{tag_uuid, uuid_tag}
+import jrt.classes.{HASH_MAP, LINKED_HASH_SET, NULL_POINTER_EXCEPTION, REPUTATION, REPUTATION_TYPE, UUID}
+import jrt.entities.{set_value, value}
+import jrt.enums_bukkit.{nth_constant}
+import jrt.game.{elements, need}
+import jrt.object.{new_table, table_put}
+import jrt.outside.{Uuid}
+import jrt.vm.{Vm}
+import jrt.worlds.{new_uuid}
+import std.nbt.{Tag}
+
+// What villagers think of players: how often somebody hit them, cured them and traded with them.
+
+// As Minecraft saves them, in the order of `ReputationType`.
+const TYPES: [str; 5] = ["major_negative", "minor_negative", "minor_positive", "major_positive", "trading"]
+// A `Reputation`'s number that says which of the others are set.
+const SET: usize = 5
+
+fn place_of(vm: mut Vm, kind: Ref) -> usize ! Thrown {
+    try need(mut vm, kind, "type cannot be null")
+    return usize.wrap(vm.peek_i(kind, 0))
+}
+
+//@ com/destroystokyo/paper/entity/villager/Reputation.<init>()V
+pub fn reputation_init(_vm: Vm, _this: Ref) {}
+
+//@ com/destroystokyo/paper/entity/villager/Reputation.<init>(Ljava/util/Map;)V
+pub fn reputation_from(vm: mut Vm, this: Ref, all: Ref) ! Thrown {
+    try need(mut vm, all, "reputation cannot be null")
+    let set = try (vm.hooks.entry_set)(mut vm, all)
+    for entry in try elements(mut vm, set) {
+        let key = try (vm.hooks.get_key)(mut vm, entry)
+        let boxed = try (vm.hooks.get_value)(mut vm, entry)
+        let kind = try vm.cast(key, REPUTATION_TYPE)
+        let worth = try vm.get_i(boxed, 0)
+        try set_points(mut vm, this, kind, worth)
+    }
+}
+
+/// What a type is, and 0 where it isn't set.
+//@ com/destroystokyo/paper/entity/villager/Reputation.getReputation(Lcom/destroystokyo/paper/entity/villager/ReputationType;)I
+pub fn points(vm: mut Vm, this: Ref, kind: Ref) -> i32 ! Thrown {
+    let at = try place_of(mut vm, kind)
+    return vm.peek_i(this, at)
+}
+
+//@ com/destroystokyo/paper/entity/villager/Reputation.setReputation(Lcom/destroystokyo/paper/entity/villager/ReputationType;I)V
+pub fn set_points(vm: mut Vm, this: Ref, kind: Ref, to: i32) ! Thrown {
+    let at = try place_of(mut vm, kind)
+    put_points(mut vm, this, at, to)
+}
+
+fn put_points(vm: mut Vm, this: Ref, at: usize, to: i32) {
+    let set = vm.peek_i(this, SET) | (1i32 << at)
+    vm.put_i(this, at, to)
+    vm.put_i(this, SET, set)
+}
+
+fn is_set(vm: Vm, this: Ref, at: usize) -> bool {
+    return vm.peek_i(this, SET) & (1i32 << at) != 0
+}
+
+//@ com/destroystokyo/paper/entity/villager/Reputation.hasReputationSet(Lcom/destroystokyo/paper/entity/villager/ReputationType;)Z
+pub fn has_points(vm: mut Vm, this: Ref, kind: Ref) -> bool ! Thrown {
+    let at = try place_of(mut vm, kind)
+    return is_set(vm, this, at)
+}
+
+//@ com/destroystokyo/paper/entity/villager/Reputation.getReputationsSet()Ljava/util/Set;
+pub fn types_set(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let out = new_table(mut vm, LINKED_HASH_SET, true)
+    for at in 0usize..5 {
+        if is_set(vm, this, at) {
+            let kind = nth_constant(mut vm, REPUTATION_TYPE, i32.wrap(at))
+            _ = try table_put(mut vm, out, kind, kind)
+        }
+    }
+    return out
+}
+
+// A villager's.
+
+// What one saves: whom, what type of it and how much.
+fn gossips(vm: mut Vm, this: Ref) -> List<(Uuid, usize, i32)> ! Thrown {
+    let List(all) = (try value(mut vm, this, "Gossips")) ?? Tag.End else return []
+    var out: List<(Uuid, usize, i32)> = []
+    for g in all {
+        let who = tag_uuid(g.get("Target") ?? Tag.End) else continue
+        let kind = (g.get("Type") ?? Tag.End).as_str() ?? ""
+        let at = TYPES.position(|t| kind == t) else continue
+        out.push((who, at, i32.wrap((g.get("Value") ?? Tag.End).as_int() ?? 0)))
+    }
+    return out
+}
+
+fn keep(vm: mut Vm, this: Ref, all: List<(Uuid, usize, i32)>) ! Thrown {
+    let tags = all.map(|g| {
+        var one = LinkedMap<String, Tag>()
+        one.insert("Type", Tag.String(String(TYPES[g.1])))
+        one.insert("Target", uuid_tag(g.0))
+        one.insert("Value", Tag.Int(g.2))
+        Tag.Compound(one)
+    })
+    _ = try set_value(mut vm, this, "Gossips", Tag.List(tags))
+}
+
+/// With nothing set for somebody a villager thinks nothing of, or for null.
+//@ org/bukkit/entity/Villager.getReputation(Ljava/util/UUID;)Lcom/destroystokyo/paper/entity/villager/Reputation;
+pub fn get_reputation(vm: mut Vm, this: Ref, of: Ref) -> Ref ! Thrown {
+    let made = vm.new_object(REPUTATION)
+    if of == NULL {
+        return made
+    }
+    let who = try uuid_from(mut vm, of)
+    let its = (try gossips(mut vm, this)).filter(|g| g.0 == who)
+    for (_, at, points_now) in its {
+        put_points(mut vm, made, at, points_now)
+    }
+    return made
+}
+
+fn uuid_from(vm: mut Vm, of: Ref) -> Uuid ! Thrown {
+    try need(mut vm, of, "uniqueId cannot be null")
+    let id = try vm.cast(of, UUID)
+    return Uuid { most: vm.peek_l(id, 0), least: vm.peek_l(id, 1) }
+}
+
+//@ org/bukkit/entity/Villager.getReputations()Ljava/util/Map;
+pub fn get_reputations(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    let out = new_table(mut vm, HASH_MAP, false)
+    var seen: List<Uuid> = []
+    for (who, _, _) in try gossips(mut vm, this) {
+        if seen.contains(who) {
+            continue
+        }
+        seen.push(who)
+        let id = new_uuid(mut vm, who)
+        let its = try get_reputation(mut vm, this, id)
+        _ = try table_put(mut vm, out, id, its)
+    }
+    return out
+}
+
+// What's set of a `Reputation`, for a villager to keep.
+fn of_reputation(vm: Vm, who: Uuid, r: Ref) -> List<(Uuid, usize, i32)> {
+    var out: List<(Uuid, usize, i32)> = []
+    for at in 0usize..5 {
+        if is_set(vm, r, at) and vm.peek_i(r, at) != 0 {
+            out.push((who, at, vm.peek_i(r, at)))
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/entity/Villager.setReputation(Ljava/util/UUID;Lcom/destroystokyo/paper/entity/villager/Reputation;)V
+pub fn set_reputation(vm: mut Vm, this: Ref, of: Ref, to: Ref) ! Thrown {
+    let who = try uuid_from(mut vm, of)
+    if to == NULL {
+        fail Thrown.Ex(vm.new_object(NULL_POINTER_EXCEPTION))
+    }
+    var all = (try gossips(mut vm, this)).filter(|g| g.0 != who)
+    all.extend(of_reputation(vm, who, to))
+    try keep(mut vm, this, all)
+}
+
+//@ org/bukkit/entity/Villager.setReputations(Ljava/util/Map;)V
+pub fn set_reputations(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try need(mut vm, to, "reputations cannot be null")
+    let set = try (vm.hooks.entry_set)(mut vm, to)
+    for entry in try elements(mut vm, set) {
+        let key = try (vm.hooks.get_key)(mut vm, entry)
+        let its = try (vm.hooks.get_value)(mut vm, entry)
+        let r = try vm.cast(its, REPUTATION)
+        try set_reputation(mut vm, this, key, r)
+    }
+}
+
+//@ org/bukkit/entity/Villager.clearReputations()V
+pub fn clear_reputations(vm: mut Vm, this: Ref) ! Thrown {
+    try keep(mut vm, this, [])
+}

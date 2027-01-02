@@ -1,0 +1,74 @@
+module jrt.web_answers
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.classes.{IOEXCEPTION, STRING_ARRAY, WEB_ANSWER}
+import jrt.jobs.{exchange}
+import jrt.net.{connection_failure, reason, same_name, without_fragment}
+import jrt.vm.{Vm}
+import jrt.waits.{HttpAsk, HttpHeader}
+import std.url.{Url}
+
+// How OkHttp's requests go over the server's HTTP: `rewrites.calx` has the end of OkHttp's own code ask for a
+// `calcite.WebAnswer` here in place of a connection.
+
+const TYPE: usize = 0
+const MESSAGE: usize = 1
+const HEADERS: usize = 2
+const BODY: usize = 3
+
+// The headers' names and values are in turn. The two times are in milliseconds, and 0 is for ever.
+//@ calcite/WebAnswer.to(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[BII)Lcalcite/WebAnswer;
+//~ pausable
+pub fn to(vm: mut Vm, method: Ref, address: Ref, given: Ref, body: Ref, connect: i32, read: i32) -> Ref ! Thrown {
+    var headers: List<HttpHeader> = []
+    for i in (0..try vm.array_length(given)).step_by(2) {
+        let name = try vm.text(try vm.load_r(given, i))
+        let value = try vm.text(try vm.load_r(given, i + 1))
+        if same_name(name, "Upgrade") {
+            fail vm.raise(IOEXCEPTION, "Calcite has no web sockets for plugins")
+        }
+        headers.push(HttpHeader { name: name, value: value })
+    }
+    let url = without_fragment(try vm.text(address))
+    let sent = if body == NULL { List<u8>() } else { try byte_array(vm, body) }
+    let whole = if connect == 0 or read == 0 { 0i64 } else { i64(connect) + i64(read) }
+    var host = String("")
+    if let ok(u) = Url.parse(url) {
+        host = u.host ?? String("")
+    }
+    let ask = HttpAsk { method: try vm.text(method), url: url, headers: headers, body: sent, follow: false, timeout: whole }
+    match try exchange(mut vm, ask, true) {
+        Answered(a) => {
+            let o = vm.new_object(WEB_ANSWER)
+            vm.put_i(o, 0, a.status)
+            var all: List<Ref> = []
+            for h in a.headers {
+                if same_name(h.name, "Content-Type") {
+                    let kind = vm.new_text(h.value.copy())
+                    vm.put_r(o, TYPE, kind)
+                }
+                all.push(vm.new_text(h.name.copy()))
+                all.push(vm.new_text(plain(h.value)))
+            }
+            let shown = vm.new_array_of(STRING_ARRAY, all)
+            vm.put_r(o, HEADERS, shown)
+            let words = vm.new_text(String(reason(a.status) ?? ""))
+            vm.put_r(o, MESSAGE, words)
+            let came = new_byte_array(mut vm, a.body)
+            vm.put_r(o, BODY, came)
+            return o
+        },
+        Failed(why) => fail Thrown.Ex(connection_failure(mut vm, why, host)),
+        Waiting => fail Thrown.Waiting,
+    }
+}
+
+// OkHttp refuses a header made with a value of anything but ASCII, though it takes one from a server.
+fn plain(value: String) -> String {
+    var out = String("")
+    for c in value.runes() {
+        out.push(if c == '\t' or (c >= ' ' and c <= '~') { c } else { '?' })
+    }
+    return out
+}

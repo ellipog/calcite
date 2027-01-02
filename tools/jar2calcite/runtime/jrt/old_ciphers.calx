@@ -1,0 +1,275 @@
+module jrt.old_ciphers
+
+import jrt.aes.{Mode}
+import jrt.old_tables.{DES_BOXES, PI}
+
+// DES (FIPS 46-3), Triple DES, Blowfish and RC4. Nobody should choose them any more, but tools that make a plugin
+// hard to read keep its texts in them, and old plugins what they save.
+
+/// A key, ready for use. All of these have blocks of 8 bytes.
+pub enum OldKey {
+    /// DES's 16 round keys, each as its eight parts of six bits, once or three times over.
+    Des(List<u8>)
+    /// Blowfish's P and its S-boxes.
+    Blowfish(List<u32>)
+}
+
+const PICK_ONE: [u8; 56] = [57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36, 63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4]
+const PICK_TWO: [u8; 48] = [14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2, 41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32]
+
+fn word(bytes: List<u8>, at: usize) -> u32 {
+    return u32(bytes[at]) << 24 | u32(bytes[at + 1]) << 16 | u32(bytes[at + 2]) << 8 | u32(bytes[at + 3])
+}
+
+fn put_word(out: mut List<u8>, w: u32) {
+    out.push(u8.wrap(w >> 24))
+    out.push(u8.wrap(w >> 16))
+    out.push(u8.wrap(w >> 8))
+    out.push(u8.wrap(w))
+}
+
+fn add_des(rounds: mut List<u8>, key: List<u8>) {
+    let whole = u64(word(key, 0)) << 32 | u64(word(key, 4))
+    var c: u32 = 0
+    var d: u32 = 0
+    for i in 0usize..28 {
+        c = c << 1 | u32.wrap(whole >> (64 - u32(PICK_ONE[i])) & 1)
+        d = d << 1 | u32.wrap(whole >> (64 - u32(PICK_ONE[i + 28])) & 1)
+    }
+    for round in 0..16 {
+        for _ in 0..(if round < 2 or round == 8 or round == 15 { 1 } else { 2 }) {
+            c = (c << 1 | c >> 27) & 0xFFFFFFF
+            d = (d << 1 | d >> 27) & 0xFFFFFFF
+        }
+        let both = u64(c) << 28 | u64(d)
+        for six in 0usize..8 {
+            var part: u32 = 0
+            for k in 0usize..6 {
+                part = part << 1 | u32.wrap(both >> (56 - u32(PICK_TWO[six * 6 + k])) & 1)
+            }
+            rounds.push(u8.wrap(part))
+        }
+    }
+}
+
+/// A DES key of 8 bytes, or one of Triple DES of 24. `none` for any other length.
+pub fn des_key(key: List<u8>) -> OldKey? {
+    if key.len() != 8 and key.len() != 24 {
+        return none
+    }
+    var rounds: List<u8> = []
+    for i in 0..key.len() / 8 {
+        add_des(mut rounds, key[i * 8..i * 8 + 8].copy())
+    }
+    return some(OldKey.Des(rounds))
+}
+
+// Swaps the bits of two words that `mask` picks, `by` places apart.
+fn swap(a: mut u32, b: mut u32, by: u32, mask: u32) {
+    let t = (a >> by ^ b) & mask
+    b ^= t
+    a ^= t << by
+}
+
+// One DES over a block, with 16 of the round keys from `from`, backward to decrypt.
+fn des(rounds: List<u8>, from: usize, backward: bool, left: mut u32, right: mut u32) {
+    swap(mut left, mut right, 4, 0x0F0F0F0F)
+    swap(mut left, mut right, 16, 0x0000FFFF)
+    swap(mut right, mut left, 2, 0x33333333)
+    swap(mut right, mut left, 8, 0x00FF00FF)
+    swap(mut left, mut right, 1, 0x55555555)
+    for round in 0usize..16 {
+        let k = from + (if backward { 15 - round } else { round }) * 8
+        var mixed: u32 = 0
+        // Each S-box gets four bits of the half and one more on either side.
+        let around = right >> 1 | right << 31
+        for i in 0usize..8 {
+            let shift = 26 - 4 * i32.wrap(i)
+            let six = if shift >= 0 { around >> u32.wrap(shift) } else { around << 2 | around >> 30 }
+            mixed ^= DES_BOXES[i * 64 + usize((six & 63) ^ u32(rounds[k + i]))]
+        }
+        let next = left ^ mixed
+        left = right
+        right = next
+    }
+    let last = left
+    left = right
+    right = last
+    swap(mut left, mut right, 1, 0x55555555)
+    swap(mut right, mut left, 8, 0x00FF00FF)
+    swap(mut right, mut left, 2, 0x33333333)
+    swap(mut left, mut right, 16, 0x0000FFFF)
+    swap(mut left, mut right, 4, 0x0F0F0F0F)
+}
+
+/// A Blowfish key of 4 to 56 bytes. `none` for any other length.
+pub fn blowfish_key(key: List<u8>) -> OldKey? {
+    if key.is_empty() or key.len() > 56 {
+        return none
+    }
+    var all: List<u32> = []
+    all.reserve(1042)
+    for i in 0usize..1042 {
+        all.push(PI[i])
+    }
+    var at: usize = 0
+    for i in 0usize..18 {
+        var four: u32 = 0
+        for _ in 0..4 {
+            four = four << 8 | u32(key[at])
+            at = (at + 1) % key.len()
+        }
+        all[i] ^= four
+    }
+    var left: u32 = 0
+    var right: u32 = 0
+    for i in 0usize..521 {
+        blowfish(all, false, mut left, mut right)
+        all[i * 2] = left
+        all[i * 2 + 1] = right
+    }
+    return some(OldKey.Blowfish(all))
+}
+
+fn sum(a: u32, b: u32) -> u32 {
+    return u32.wrap(u64(a) + u64(b))
+}
+
+fn blowfish(all: List<u32>, backward: bool, left: mut u32, right: mut u32) {
+    for round in 0usize..16 {
+        left ^= all[if backward { 17 - round } else { round }]
+        let a = all[18 + usize(left >> 24)]
+        let b = all[274 + usize(left >> 16 & 255)]
+        let c = all[530 + usize(left >> 8 & 255)]
+        let d = all[786 + usize(left & 255)]
+        right ^= sum(sum(a, b) ^ c, d)
+        let t = left
+        left = right
+        right = t
+    }
+    let t = left
+    left = right
+    right = t
+    right ^= all[if backward { 1 } else { 16 }]
+    left ^= all[if backward { 0 } else { 17 }]
+}
+
+fn one_block(key: OldKey, encrypting: bool, block: List<u8>) -> List<u8> {
+    var left = word(block, 0)
+    var right = word(block, 4)
+    match key {
+        Des(rounds) => {
+            if rounds.len() == 128 {
+                des(rounds, 0, not encrypting, mut left, mut right)
+            } else {
+                // Encrypt, decrypt and encrypt, each with its own key.
+                des(rounds, if encrypting { 0 } else { 256 }, not encrypting, mut left, mut right)
+                des(rounds, 128, encrypting, mut left, mut right)
+                des(rounds, if encrypting { 256 } else { 0 }, not encrypting, mut left, mut right)
+            }
+        },
+        Blowfish(all) => blowfish(all, not encrypting, mut left, mut right),
+    }
+    var out: List<u8> = []
+    out.reserve(8)
+    put_word(mut out, left)
+    put_word(mut out, right)
+    return out
+}
+
+fn mixed_with(a: List<u8>, b: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    out.reserve(a.len())
+    for (x, y) in a.zip(b) {
+        out.push(x ^ y)
+    }
+    return out
+}
+
+/// As `jrt.aes.run`, with blocks of 8 bytes.
+pub fn run(key: OldKey, mode: Mode, encrypting: bool, iv: mut List<u8>, data: List<u8>) -> List<u8> {
+    var out: List<u8> = []
+    out.reserve(data.len())
+    if mode == Mode.Cfb8 {
+        for b in data {
+            let c = b ^ one_block(key, true, iv)[0]
+            out.push(c)
+            _ = iv.remove(0)
+            iv.push(if encrypting { c } else { b })
+        }
+        return out
+    }
+    var at: usize = 0
+    while at < data.len() {
+        let block = data[at..(at + 8).min(data.len())].copy()
+        at += 8
+        match mode {
+            Ecb => out.extend(one_block(key, encrypting, block)),
+            Cbc => {
+                if encrypting {
+                    iv = one_block(key, true, mixed_with(block, iv))
+                    out.extend(iv)
+                } else {
+                    out.extend(mixed_with(one_block(key, false, block), iv))
+                    iv = block
+                }
+            },
+            Ctr => {
+                out.extend(mixed_with(block, one_block(key, true, iv)))
+                var k: usize = 8
+                while k > 0 {
+                    k -= 1
+                    iv[k] = u8.wrap(u32(iv[k]) + 1)
+                    if iv[k] != 0 {
+                        break
+                    }
+                }
+            },
+            Cfb => {
+                let c = mixed_with(block, one_block(key, true, iv))
+                out.extend(c)
+                iv = if encrypting { c } else { block }
+            },
+            _ => {
+                iv = one_block(key, true, iv)
+                out.extend(mixed_with(block, iv))
+            },
+        }
+    }
+    return out
+}
+
+/// RC4 over `data`, past the first `skip` bytes of its stream.
+pub fn rc4(key: List<u8>, skip: usize, data: List<u8>) -> List<u8> {
+    var s: List<u8> = []
+    for i in 0..256 {
+        s.push(u8.wrap(i))
+    }
+    var j: usize = 0
+    for i in 0usize..256 {
+        j = (j + usize(s[i]) + usize(key[i % key.len()])) % 256
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+    }
+    var out: List<u8> = []
+    out.reserve(data.len())
+    var a: usize = 0
+    var b: usize = 0
+    for n in 0..skip + data.len() {
+        a = (a + 1) % 256
+        b = (b + usize(s[a])) % 256
+        let t = s[a]
+        s[a] = s[b]
+        s[b] = t
+        if n >= skip {
+            out.push(data[n - skip] ^ s[(usize(s[a]) + usize(s[b])) % 256])
+        }
+    }
+    return out
+}
+
+/// A DES key as Java keeps one: each byte has an odd number of ones, by its lowest bit.
+pub fn with_parity(key: List<u8>) -> List<u8> {
+    return key.map(|b| (b & 0xFE) | u8.wrap(u32(b & 0xFE).count_ones() % 2 ^ 1))
+}

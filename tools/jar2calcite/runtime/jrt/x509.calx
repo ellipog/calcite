@@ -1,0 +1,621 @@
+module jrt.x509
+
+import jrt.charsets.{text_of_units}
+import jrt.der.{Der, Item, oid_bytes, sequence, tagged}
+import std.bigint.{BigInt}
+
+// Certificates and the names in them, by RFC 5280, RFC 2253 and RFC 1779, with nothing of the machine.
+
+/// A part of a name: `CN` and what it is, by its kind's number, with the value's bytes as they were written.
+pub struct Part {
+    pub oid: String
+    pub text: String?
+    pub der: List<u8>
+}
+
+/// A name's parts in the order they're written in, which is from the widest to the closest. Each can be several.
+pub type Name = List<List<Part>>
+
+pub struct Extension {
+    pub oid: String
+    pub is_critical: bool
+    pub value: List<u8>
+}
+
+pub struct Certificate {
+    /// What's signed of it.
+    pub inner: List<u8>
+    pub version: i32
+    pub serial: BigInt
+    pub issuer: List<u8>
+    pub subject: List<u8>
+    pub not_before: i64
+    pub not_after: i64
+    pub key: List<u8>
+    pub algorithm: String
+    pub signature: List<u8>
+    pub extensions: List<Extension>
+}
+
+/// What a certificate is of, as Java numbers them: 2 is a server's name, 7 its address.
+pub struct Other {
+    pub kind: i32
+    pub text: String?
+    pub der: List<u8>
+}
+
+fn digits(b: List<u8>, at: usize, n: usize) -> i64? {
+    var out: i64 = 0
+    for i in at..at + n {
+        if i >= b.len() or b[i] < b'0' or b[i] > b'9' {
+            return none
+        }
+        out = out * 10 + i64(b[i] - b'0')
+    }
+    return some(out)
+}
+
+// Days since 1970, by the calendar that all of these dates are in.
+fn day_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y.floor_div(400)
+    let of_era = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let of_year = (153 * shifted + 2) / 5 + day - 1
+    return era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+// `YYMMDDHHMMSSZ` with tag 23, or with four digits of a year with 24, in milliseconds since 1970.
+fn moment(item: Item) -> i64? {
+    let b = item.body.bytes.copy()
+    let wide = item.tag == 24
+    if (item.tag != 23 and not wide) or b.is_empty() or b[b.len() - 1] != b'Z' {
+        return none
+    }
+    let at: usize = if wide { 4 } else { 2 }
+    var year = digits(b, 0, at) else return none
+    if not wide {
+        year += if year < 50 { 2000 } else { 1900 }
+    }
+    let month = digits(b, at, 2) else return none
+    let day = digits(b, at + 2, 2) else return none
+    let hour = digits(b, at + 4, 2) else return none
+    let minute = digits(b, at + 6, 2) else return none
+    let second = digits(b, at + 8, 2) ?? 0
+    if month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60 {
+        return none
+    }
+    return some((day_of(year, month, day) * 86400 + hour * 3600 + minute * 60 + second) * 1000)
+}
+
+/// The certificate these bytes are, or none.
+pub fn read(der: List<u8>) -> Certificate? {
+    var all = Der { bytes: der.copy() }
+    var whole = all.next(0x30) else return none
+    let first = whole.any() else return none
+    if first.tag != 0x30 or not all.is_over() {
+        return none
+    }
+    var inner = first.body.copy()
+    var version = 1
+    if let tag = inner.next(0xA0) {
+        var held = tag.copy()
+        let n = held.integer() else return none
+        version = i32.wrap(n.to_i64() ?? 0) + 1
+    }
+    let serial = inner.integer() else return none
+    let _named_twice = inner.next(0x30) else return none
+    let issuer = inner.any() else return none
+    var times = inner.next(0x30) else return none
+    let from = times.any() else return none
+    let to = times.any() else return none
+    let not_before = moment(from) else return none
+    let not_after = moment(to) else return none
+    let subject = inner.any() else return none
+    let key = inner.any() else return none
+    if issuer.tag != 0x30 or subject.tag != 0x30 or key.tag != 0x30 {
+        return none
+    }
+    var extensions: List<Extension> = []
+    while let item = inner.any() {
+        if item.tag != 0xA3 {
+            continue
+        }
+        var held = item.body.copy()
+        var list = held.next(0x30) else return none
+        while let one = list.next(0x30) {
+            var e = one.copy()
+            let oid = e.oid() else return none
+            let critical = if let b = e.next(1) { b.bytes == [0xFF] } else { false }
+            let value = e.next(4) else return none
+            extensions.push(Extension { oid: oid, is_critical: critical, value: value.bytes })
+        }
+    }
+    var id = whole.next(0x30) else return none
+    let algorithm = id.oid() else return none
+    let signature = whole.next(3) else return none
+    if signature.bytes.is_empty() {
+        return none
+    }
+    return some(Certificate { inner: first.whole, version: version, serial: serial, issuer: issuer.whole, subject: subject.whole, not_before: not_before, not_after: not_after, key: key.whole, algorithm: algorithm, signature: signature.bytes[1..].copy(), extensions: extensions })
+}
+
+/// The number of a key's algorithm.
+pub fn key_kind(key: List<u8>) -> String {
+    var all = Der { bytes: key.copy() }
+    var info = all.next(0x30) else return ""
+    var id = info.next(0x30) else return ""
+    return id.oid() ?? ""
+}
+
+impl Certificate {
+    pub fn extension(self, oid: str) -> Der? {
+        for e in self.extensions {
+            if e.oid == oid {
+                return some(Der { bytes: e.value.copy() })
+            }
+        }
+        return none
+    }
+
+    /// How many authorities can be below this one, `i32.MAX` if nothing says so, or -1 if it isn't one.
+    pub fn path_length(self) -> i32 {
+        var held = self.extension("2.5.29.19") else return -1
+        var says = held.next(0x30) else return -1
+        let is_authority = if let b = says.next(1) { b.bytes == [0xFF] } else { false }
+        if not is_authority {
+            return -1
+        }
+        let n = says.integer() else return i32.MAX
+        return i32.wrap((n.to_i64() ?? i64(i32.MAX)).min(i64(i32.MAX)))
+    }
+
+    /// What its key may be used for, in Java's nine places, or none if it doesn't say.
+    pub fn usage(self) -> List<bool>? {
+        var held = self.extension("2.5.29.15") else return none
+        let bits = held.next(3) else return none
+        var out: List<bool> = []
+        for i in 0..9 {
+            let at = usize.wrap(1 + i / 8)
+            out.push(at < bits.bytes.len() and u32(bits.bytes[at]) & (0x80 >> u32.wrap(i % 8)) != 0)
+        }
+        return some(out)
+    }
+
+    /// What else it may be used for, by number.
+    pub fn purposes(self) -> List<String>? {
+        var held = self.extension("2.5.29.37") else return none
+        var list = held.next(0x30) else return none
+        var out: List<String> = []
+        while let oid = list.oid() {
+            out.push(oid)
+        }
+        return some(out)
+    }
+
+    /// The other names of whom it's for, or of who signed it.
+    pub fn others(self, oid: str) -> List<Other>? {
+        var held = self.extension(oid) else return none
+        var list = held.next(0x30) else return none
+        var out: List<Other> = []
+        while let item = list.any() {
+            let kind = i32(item.tag & 0x1F)
+            let body = item.body.bytes.copy()
+            let said = match kind {
+                1 | 2 | 6 => String.from_utf8(body.copy()),
+                4 => some(format(read_name(body), Style.Plain)),
+                7 => address(body),
+                8 => some(jrt_oid(body)),
+                _ => none,
+            }
+            out.push(Other { kind: kind, text: said, der: item.whole.copy() })
+        }
+        return some(out)
+    }
+}
+
+fn jrt_oid(body: List<u8>) -> String {
+    var held = Der { bytes: tagged(6, body) }
+    return held.oid() ?? String()
+}
+
+// As Java writes one of a certificate, where a long one has all eight parts.
+fn address(body: List<u8>) -> String? {
+    if body.len() == 4 {
+        return some(body.map(|b| "{b}").join("."))
+    }
+    if body.len() == 16 {
+        var parts: List<String> = []
+        for i in 0..8 {
+            let at = usize.wrap(i) * 2
+            parts.push("{(u32(body[at]) << 8) | u32(body[at + 1]):x}")
+        }
+        return some(parts.join(":"))
+    }
+    return none
+}
+
+/// What signed a certificate, as Java calls it.
+pub fn algorithm_name(oid: String) -> String {
+    return match oid {
+        "1.2.840.113549.1.1.4" => "MD5withRSA",
+        "1.2.840.113549.1.1.5" => "SHA1withRSA",
+        "1.2.840.113549.1.1.14" => "SHA224withRSA",
+        "1.2.840.113549.1.1.11" => "SHA256withRSA",
+        "1.2.840.113549.1.1.12" => "SHA384withRSA",
+        "1.2.840.113549.1.1.13" => "SHA512withRSA",
+        "1.2.840.113549.1.1.10" => "RSASSA-PSS",
+        "1.2.840.10045.4.1" => "SHA1withECDSA",
+        "1.2.840.10045.4.3.1" => "SHA224withECDSA",
+        "1.2.840.10045.4.3.2" => "SHA256withECDSA",
+        "1.2.840.10045.4.3.3" => "SHA384withECDSA",
+        "1.2.840.10045.4.3.4" => "SHA512withECDSA",
+        "1.3.101.112" => "Ed25519",
+        "1.3.101.113" => "Ed448",
+        _ => oid.copy(),
+    }
+}
+
+// Names.
+
+/// How a name is written: `Plain` by RFC 2253, `Old` by RFC 1779, `Same` as two are compared, and `Said` as Java
+/// prints one.
+pub enum Style { Plain, Old, Same, Said }
+
+// Those with a short name, and which styles have it: RFC 2253's, RFC 1779's and Java's own print.
+const KEYWORDS: [(str, str, bool, bool); 16] = [
+    ("2.5.4.3", "CN", true, true),
+    ("2.5.4.6", "C", true, true),
+    ("2.5.4.7", "L", true, true),
+    ("2.5.4.8", "ST", true, true),
+    ("2.5.4.10", "O", true, true),
+    ("2.5.4.11", "OU", true, true),
+    ("2.5.4.9", "STREET", true, true),
+    ("0.9.2342.19200300.100.1.25", "DC", true, false),
+    ("0.9.2342.19200300.100.1.1", "UID", true, false),
+    ("1.2.840.113549.1.9.1", "EMAILADDRESS", false, false),
+    ("2.5.4.5", "SERIALNUMBER", false, false),
+    ("2.5.4.4", "SURNAME", false, false),
+    ("2.5.4.42", "GIVENNAME", false, false),
+    ("2.5.4.43", "INITIALS", false, false),
+    ("2.5.4.44", "GENERATION", false, false),
+    ("2.5.4.12", "T", false, false),
+]
+
+/// The parts of a name that's written as DER.
+pub fn read_name(der: List<u8>) -> Name {
+    var out: Name = []
+    var all = Der { bytes: der.copy() }
+    var list = all.next(0x30) else return out
+    while let one = list.next(0x31) {
+        var set = one.copy()
+        var parts: List<Part> = []
+        while let pair = set.next(0x30) {
+            var held = pair.copy()
+            let oid = held.oid() else break
+            let value = held.any() else break
+            parts.push(Part { oid: oid, text: value_text(value), der: value.whole.copy() })
+        }
+        out.push(parts)
+    }
+    return out
+}
+
+// What a text of any of its kinds says, or none for what isn't text.
+fn value_text(v: Item) -> String? {
+    let b = v.body.bytes.copy()
+    return match v.tag {
+        12 | 18 | 19 | 22 | 26 => String.from_utf8(b),
+        // T.61, which is Latin-1 to everybody.
+        20 => some(text_of_units(b.map(|c| u16(c)))),
+        // UTF-16, big end first.
+        30 => {
+            var units: List<u16> = []
+            for i in 0..b.len() / 2 {
+                units.push(u16(b[i * 2]) * 256 + u16(b[i * 2 + 1]))
+            }
+            some(text_of_units(units))
+        },
+        _ => none,
+    }
+}
+
+/// A name as DER.
+pub fn write_name(name: Name) -> List<u8> {
+    var sets: List<List<u8>> = []
+    for one in name {
+        var pairs: List<List<u8>> = []
+        for p in one {
+            pairs.push(sequence([tagged(6, oid_bytes(p.oid) ?? []), p.der.copy()]))
+        }
+        // A set's values are in order of their bytes.
+        pairs.sort_by(|a, b| a.cmp(b))
+        var body: List<u8> = []
+        for p in pairs {
+            body.extend(p)
+        }
+        sets.push(tagged(0x31, body))
+    }
+    return sequence(sets)
+}
+
+fn hex(bytes: List<u8>) -> String {
+    var out: List<String> = ["#"]
+    for b in bytes {
+        out.push("{b:02x}")
+    }
+    return out.join("")
+}
+
+/// Text in a name as RFC 2253 writes it, with a backslash before what would end it.
+pub fn escape_value(value: String) -> String {
+    var out: List<String> = []
+    var at: usize = 0
+    for r in value.runes() {
+        let size = "{r}".len()
+        let at_end = at == 0 or at + size == value.len()
+        if ",+\"\\<>;".contains("{r}") or (r == '#' and at == 0) or (r == ' ' and at_end) {
+            out.push("\\")
+        }
+        out.push("{r}")
+        at += size
+    }
+    return out.join("")
+}
+
+fn quoted(value: String) -> String {
+    let special = value.to_bytes().any(|c| [b',', b'+', b'=', b'\n', b'<', b'>', b'#', b';', b'\\', b'"'].contains(c)) or value.starts_with(" ") or value.ends_with(" ") or value.contains("  ")
+    return if special { "\"{value.replace("\\", "\\\\").replace("\"", "\\\"")}\"" } else { value.copy() }
+}
+
+fn one_part(p: Part, style: Style) -> String {
+    var word: str? = none
+    for (oid, keyword, plain, old) in KEYWORDS {
+        if oid == p.oid and (style == Style.Said or (style == Style.Old and old) or (style != Style.Old and plain)) {
+            word = some(keyword)
+        }
+    }
+    let value = p.text.copy()
+    match style {
+        Plain | Same => {
+            if let k = word {
+                if let v = value {
+                    if style == Style.Same {
+                        let folded = v.split_whitespace().join(" ").to_lower_root().to_upper_root().to_lower_root()
+                        return "{String(k).to_lower_root()}={escape_value(folded)}"
+                    }
+                    return "{k}={escape_value(v)}"
+                }
+                return "{if style == Style.Same { String(k).to_lower_root() } else { String(k) }}={hex(p.der)}"
+            }
+            return "{p.oid}={hex(p.der)}"
+        },
+        Old | Said => {
+            let k = if let w = word { String(w) } else { "OID.{p.oid}" }
+            return if let v = value { "{k}={quoted(v)}" } else { "{k}={hex(p.der)}" }
+        },
+    }
+}
+
+/// A name as text, from the closest part to the widest.
+pub fn format(name: Name, style: Style) -> String {
+    var out: List<String> = []
+    for one in name {
+        var parts: List<String> = []
+        for p in one {
+            parts.push(one_part(p, style))
+        }
+        if style == Style.Same {
+            parts.sort_by(|a, b| a.cmp(b))
+        }
+        out.insert(0, parts.join(if style == Style.Said or style == Style.Old { " + " } else { "+" }))
+    }
+    return out.join(if style == Style.Said or style == Style.Old { ", " } else { "," })
+}
+
+/// A name's parts out of its text, each as what it's called and what it is, in the order they're written in. None if
+/// it isn't a name. What's called what isn't looked at.
+pub fn split_name(whole: String) -> List<List<(String, String)>>? {
+    var out: List<List<(String, String)>> = []
+    let b = whole.to_bytes()
+    if whole.trim().is_empty() {
+        return some(out)
+    }
+    var at: usize = 0
+    var set: List<(String, String)> = []
+    loop {
+        let from = at
+        while at < b.len() and b[at] != b'=' {
+            at += 1
+        }
+        if at >= b.len() {
+            return none
+        }
+        let word = (String.from_utf8(b[from..at].copy()) ?? String()).trim().copy()
+        if word.is_empty() or not word.to_bytes().all(|c| c == b'.' or c == b'-' or c == b' ' or c >= 0x80 or (c >= b'0' and c <= b'9') or (c >= b'A' and c <= b'Z') or (c >= b'a' and c <= b'z')) {
+            return none
+        }
+        at += 1
+        let start = at
+        var in_quotes = false
+        while at < b.len() and (in_quotes or (b[at] != b',' and b[at] != b';' and b[at] != b'+')) {
+            if b[at] == b'"' {
+                in_quotes = not in_quotes
+            }
+            at += if b[at] == b'\\' { 2 } else { 1 }
+        }
+        if in_quotes or at > b.len() {
+            return none
+        }
+        set.push((word, String.from_utf8(b[start..at].copy()) ?? String()))
+        if at >= b.len() {
+            out.push(set)
+            return some(out)
+        }
+        if b[at] != b'+' {
+            out.push(set)
+            set = []
+        }
+        at += 1
+    }
+}
+
+/// What a value in a name's text says, without its quotes and backslashes. None for one that isn't right.
+pub fn unescape_value(value: String) -> String? {
+    let b = value.to_bytes()
+    var from: usize = 0
+    var to = b.len()
+    while from < to and b[from] == b' ' {
+        from += 1
+    }
+    while to > from and b[to - 1] == b' ' and not (to >= 2 and b[to - 2] == b'\\') {
+        to -= 1
+    }
+    let is_quoted = to - from >= 2 and b[from] == b'"' and b[to - 1] == b'"'
+    if is_quoted {
+        from += 1
+        to -= 1
+    }
+    var out: List<u8> = []
+    var at = from
+    while at < to {
+        if b[at] == b'\\' {
+            if at + 1 >= to {
+                return none
+            }
+            if at + 2 < to + 0 and hex_digit(b[at + 1]) < 16 and hex_digit(b[at + 2]) < 16 {
+                out.push(hex_digit(b[at + 1]) * 16 + hex_digit(b[at + 2]))
+                at += 3
+                continue
+            }
+            at += 1
+        } else if b[at] == b'"' {
+            return none
+        }
+        out.push(b[at])
+        at += 1
+    }
+    return String.from_utf8(out)
+}
+
+fn hex_digit(c: u8) -> u8 {
+    if c >= b'0' and c <= b'9' {
+        return c - b'0'
+    }
+    if c >= b'a' and c <= b'f' {
+        return c - b'a' + 10
+    }
+    return if c >= b'A' and c <= b'F' { c - b'A' + 10 } else { 99 }
+}
+
+/// The bytes of a value that's written as `#` and hex digits, or none.
+pub fn hex_value(value: String) -> List<u8>? {
+    let digits_only = value.trim().trim_prefix("#").to_bytes()
+    if digits_only.is_empty() or digits_only.len() % 2 != 0 or digits_only.any(|c| hex_digit(c) > 15) {
+        return none
+    }
+    var out: List<u8> = []
+    for i in 0..digits_only.len() / 2 {
+        out.push(hex_digit(digits_only[i * 2]) * 16 + hex_digit(digits_only[i * 2 + 1]))
+    }
+    return some(out)
+}
+
+/// A name from its text, whose words are all known, or what's wrong with it.
+pub fn parse_name(whole: String) -> Name ! String {
+    let split = split_name(whole) else fail "improperly specified input name: {whole}"
+    var out: Name = []
+    for set in split {
+        var parts: List<Part> = []
+        for (word, value) in set {
+            let upper = word.to_upper_root()
+            var oid = upper.trim_prefix("OID.").copy()
+            if oid_bytes(oid) == none {
+                oid = match upper {
+                    "S" => "2.5.4.8",
+                    "E" | "EMAIL" => "1.2.840.113549.1.9.1",
+                    _ => {
+                        var found = String()
+                        for (o, keyword, _, _) in KEYWORDS {
+                            if upper == keyword {
+                                found = String(o)
+                            }
+                        }
+                        found
+                    },
+                }
+            }
+            if oid.is_empty() {
+                fail "improperly specified input name: {whole}"
+            }
+            if value.trim_start().starts_with("#") {
+                let der = hex_value(value) else fail "improperly specified input name: {whole}"
+                var held = Der { bytes: der.copy() }
+                let item = held.any() else fail "improperly specified input name: {whole}"
+                parts.push(Part { oid: oid, text: value_text(item), der: der })
+                continue
+            }
+            let said = unescape_value(value) else fail "improperly specified input name: {whole}"
+            // An address and a domain are IA5, and what's all plain letters a PrintableString.
+            let tag: u8 = if oid == "1.2.840.113549.1.9.1" or oid == "0.9.2342.19200300.100.1.25" { 22 } else if said.to_bytes().all(|c| is_plain(c)) { 19 } else { 12 }
+            parts.push(Part { oid: oid, text: some(said.copy()), der: tagged(tag, said.to_bytes()) })
+        }
+        out.insert(0, parts)
+    }
+    return out
+}
+
+fn is_plain(c: u8) -> bool {
+    return (c >= b'0' and c <= b'9') or (c >= b'A' and c <= b'Z') or (c >= b'a' and c <= b'z') or [b' ', b'\'', b'(', b')', b'+', b',', b'-', b'.', b'/', b':', b'=', b'?'].contains(c)
+}
+
+/// The certificates in a PEM file's text, each as DER, or none if one of them isn't Base64.
+pub fn blocks(pem: String) -> List<List<u8>>? {
+    var out: List<List<u8>> = []
+    // By places in the one text, since a file can have thousands of them.
+    var at: usize = 0
+    while let begins = pem[at..].find("-----BEGIN ") {
+        at += begins + 11
+        let label_ends = pem[at..].find("-----") else return none
+        let is_one = ["CERTIFICATE", "X509 CERTIFICATE", "TRUSTED CERTIFICATE"].any(|k| pem[at..at + label_ends] == k)
+        at += label_ends + 5
+        let ends = pem[at..].find("-----END ") else return none
+        if is_one {
+            let der = base64(pem[at..at + ends]) else return none
+            out.push(der)
+        }
+        at += ends + 9
+    }
+    return some(out)
+}
+
+fn base64(text: String) -> List<u8>? {
+    var out: List<u8> = []
+    var held: u32 = 0
+    var bits = 0
+    for c in text.to_bytes() {
+        var n: u32 = 0
+        if c >= b'A' and c <= b'Z' {
+            n = u32(c - b'A')
+        } else if c >= b'a' and c <= b'z' {
+            n = u32(c - b'a') + 26
+        } else if c >= b'0' and c <= b'9' {
+            n = u32(c - b'0') + 52
+        } else if c == b'+' {
+            n = 62
+        } else if c == b'/' {
+            n = 63
+        } else if c <= b' ' or c == b'=' {
+            continue
+        } else {
+            return none
+        }
+        held = (held << 6 | n) & 0xFFFFFF
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(u8.wrap(held >> u32.wrap(bits)))
+        }
+    }
+    return some(out)
+}

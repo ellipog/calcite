@@ -1,0 +1,155 @@
+module jrt.minecraft_shooting
+
+import jrt.base.{Ref, Thrown}
+import jrt.bodies.{uuid_tag}
+import jrt.classes.{CHARGING_SOUNDS, CRAFT_PLAYER, ENTITY_SHOOT_BOW_EVENT, EQUIPMENT_SLOT, UNSUPPORTED_OPERATION_EXCEPTION}
+import jrt.component.{each}
+import jrt.entities.{uuid_of}
+import jrt.enums_bukkit.{known}
+import jrt.events.{new_event}
+import jrt.item_use.{wears}
+import jrt.items.{levels_in}
+import jrt.locations.{radians, spot}
+import jrt.minecraft_handles.{craft_of}
+import jrt.minecraft_items.{around, item_in, mirror}
+import jrt.minecraft_levels.{world_of_level}
+import jrt.minecraft_living.{is_creative}
+import jrt.minecraft_registries.{holder_of}
+import jrt.minecraft_sounds.{sound_event}
+import jrt.minecraft_stacks.{shrink}
+import jrt.optionals.{of_nullable}
+import jrt.outside.{Place}
+import jrt.players.{get_eye_location}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import jrt.world_entities.{aimed, shoot_one, turn_of}
+import jrt.worlds.{id_of}
+import std.java.math.{cos, sin}
+import std.nbt.{Tag}
+
+// How a bow and a crossbow take their arrows and shoot them, by the methods Minecraft's own weapons have. They aren't
+// open, so a plugin with weapons of its own finds them by their types and calls them through reflection. All of it as
+// recorded on Paper 26.4.1 (round 198).
+
+const ARROW: str = "minecraft:arrow"
+/// What an arrow has that nobody can pick up but in creative.
+const NOT_KEPT: str = "intangible_projectile"
+/// How far below the eyes an arrow starts.
+const BELOW: f64 = 0.10000000149011612
+/// The angle between the arrows of Multishot, in degrees.
+const APART: f64 = 10.0
+
+fn level_of(stack: Stack, enchantment: str) -> i64 {
+    let levels = levels_in(stack, "enchantments")
+    return levels.find(enchantment)?.as_int() ?? 0
+}
+
+/// Takes what a weapon shoots next out of `ammo`: one, or three with Multishot, of which only the first comes from there. With
+/// Infinity a plain arrow stays, and in creative everything does.
+//@ net/minecraft/world/item/ProjectileWeaponItem.draw(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/entity/LivingEntity;)Ljava/util/List;
+pub fn draw(vm: mut Vm, weapon: Ref, ammo: Ref, who: Ref) -> Ref ! Thrown {
+    let with = try item_in(vm, weapon)
+    let shot = try item_in(vm, ammo)
+    if shot.is_empty() { return vm.new_list([]) }
+    let craft = try craft_of(mut vm, who)
+    let is_free = (vm.is_a(craft, CRAFT_PLAYER) and (try is_creative(mut vm, who))) or (shot.id == ARROW and level_of(with, "minecraft:infinity") > 0)
+    var out: List<Ref> = []
+    for n in 0..=2 * level_of(with, "minecraft:multishot") {
+        var one = shot.copy()
+        one.count = 1
+        if n > 0 or is_free { one.put(NOT_KEPT, Tag.Compound(LinkedMap())) }
+        out.push(around(mut vm, one))
+    }
+    if not is_free { try shrink(mut vm, ammo, 1) }
+    return vm.new_list(out)
+}
+
+/// Shoots each of them from the eyes of whoever holds the weapon, the way they look: the first straight ahead, and the next
+/// ones ten degrees to the one side and the other. A plugin is told of each shot and each launch before the arrow is in the
+/// world, and then the weapon wears by one. A refused shot ends it, without wear.
+//@ net/minecraft/world/item/ProjectileWeaponItem.shoot(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/ItemStack;Ljava/util/List;FFZLnet/minecraft/world/entity/LivingEntity;F)V
+pub fn shoot(vm: mut Vm, _this: Ref, level: Ref, who: Ref, hand: Ref, weapon: Ref, all: Ref, speed: f32, spread: f32, critical: bool, _target: Ref, force: f32) ! Thrown {
+    let craft = try craft_of(mut vm, who)
+    let world = try id_of(vm, try world_of_level(vm, level))
+    let is_main = (try vm.get_i(hand, 0)) == 0
+    let slot = known(mut vm, EQUIPMENT_SLOT, if is_main { "HAND" } else { "OFF_HAND" })
+    for (n, one) in (try each(mut vm, all)).enumerate() {
+        let shot = try item_in(vm, one)
+        if shot.is_empty() { continue }
+        let with = try item_in(vm, weapon)
+        if with.is_empty() { return }
+        let kind = kind_of(shot.id) else {
+            fail vm.raise(UNSUPPORTED_OPERATION_EXCEPTION, "Calcite only shoots arrows by ProjectileWeaponItem.shoot, not {shot.id}")
+        }
+        let eyes = try get_eye_location(mut vm, craft)
+        let (x, y, z) = try spot(vm, eyes)
+        let aside = f64.nearest((n + 1) / 2) * (if n % 2 == 1 { APART } else { 0.0 - APART })
+        let ahead = turned(f64(vm.peek_f(eyes, 3)), f64(vm.peek_f(eyes, 4)), aside)
+        let way = aimed(mut vm, ahead, f64(speed), f64(spread))
+        let turn = turn_of(way)
+        var m = LinkedMap<String, Tag>()
+        m.insert("Owner", uuid_tag(try uuid_of(vm, craft)))
+        m.insert("Motion", Tag.List([Tag.Double(way.0), Tag.Double(way.1), Tag.Double(way.2)]))
+        m.insert("Rotation", Tag.List([Tag.Float(turn.0), Tag.Float(turn.1)]))
+        m.insert("crit", Tag.Byte(if critical { 1 } else { 0 }))
+        m.insert("pickup", Tag.Byte(if shot.has(NOT_KEPT) { 2 } else { 1 }))
+        if let item = shot.to_nbt() { m.insert("item", item) }
+        if let its = with.to_nbt() { m.insert("weapon", its) }
+        let through = level_of(with, "minecraft:piercing")
+        if through > 0 { m.insert("PierceLevel", Tag.Byte(i8.wrap(through))) }
+        // Flame sets what flies alight for 100 seconds.
+        if level_of(with, "minecraft:flame") > 0 { m.insert("Fire", Tag.Short(2000)) }
+
+        let event = new_event(mut vm, ENTITY_SHOOT_BOW_EVENT, craft)
+        let (bow, consumed) = (try mirror(vm, weapon), try mirror(vm, one))
+        vm.put_r(event, 2, bow)
+        vm.put_r(event, 3, consumed)
+        vm.put_r(event, 5, slot)
+        vm.put_f(event, 2, force)
+        vm.put_i(event, 3, 1)
+        let place = Place { world: world.copy(), x: x, y: y - BELOW, z: z, yaw: turn.0, pitch: turn.1 }
+        if not shoot_one(mut vm, String(kind), place, Tag.Compound(m), event) { return }
+        if vm.is_a(craft, CRAFT_PLAYER) and (try is_creative(mut vm, who)) { continue }
+        _ = try wears(mut vm, bow, 1, craft)
+    }
+}
+
+// The entity an item flies as, or `none` for what these don't shoot.
+fn kind_of(item: String) -> str? {
+    return match item {
+        ARROW | "minecraft:tipped_arrow" => some("minecraft:arrow"),
+        "minecraft:spectral_arrow" => some("minecraft:spectral_arrow"),
+        _ => none,
+    }
+}
+
+// The way ahead of somebody who looks there, `aside` degrees to a side of theirs.
+fn turned(yaw: f64, pitch: f64, aside: f64) -> (f64, f64, f64) {
+    let (side, up, by) = (radians(yaw), radians(pitch), radians(aside))
+    let ahead = ((0.0 - sin(side)) * cos(up), 0.0 - sin(up), cos(side) * cos(up))
+    let across = (0.0 - cos(side), 0.0, 0.0 - sin(side))
+    return (ahead.0 * cos(by) + across.0 * sin(by), ahead.1 * cos(by), ahead.2 * cos(by) + across.2 * sin(by))
+}
+
+/// What a crossbow sounds like as it's loaded: as it starts, midway and once it's done, where it has one.
+//@ net/minecraft/world/item/CrossbowItem.getChargingSounds(Lnet/minecraft/world/item/ItemStack;)Lnet/minecraft/world/item/CrossbowItem$ChargingSounds;
+pub fn charging_sounds(vm: mut Vm, weapon: Ref) -> Ref ! Thrown {
+    let level = level_of(try item_in(vm, weapon), "minecraft:quick_charge")
+    let (start, mid) = if level <= 0 { (String("loading_start"), "loading_middle") } else { ("quick_charge_{level.min(3)}", "") }
+    let made = vm.new_object(CHARGING_SOUNDS)
+    for (n, name) in [start, String(mid), String("loading_end")].enumerate() {
+        if name.is_empty() { continue }
+        let sound = sound_event(mut vm, "minecraft:item.crossbow.{name}")
+        let holder = holder_of(mut vm, sound)
+        vm.put_r(made, n, holder)
+    }
+    return made
+}
+
+//@ net/minecraft/world/item/CrossbowItem$ChargingSounds.start()Ljava/util/Optional; = 0
+//@ net/minecraft/world/item/CrossbowItem$ChargingSounds.mid()Ljava/util/Optional; = 1
+//@ net/minecraft/world/item/CrossbowItem$ChargingSounds.end()Ljava/util/Optional; = 2
+pub fn charging_sound(vm: mut Vm, which: str, this: Ref) -> Ref ! Thrown {
+    let holder = try vm.get_r(this, usize.parse(which)!)
+    return of_nullable(mut vm, holder)
+}

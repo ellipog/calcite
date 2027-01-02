@@ -1,0 +1,169 @@
+module jrt.natural_biomes
+
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.biomes.{biome_of, biome_text}
+import jrt.classes.{CRAFT_BIOME_PARAMETER_POINT, CRAFT_WORLD_INFO, NATURAL_BIOMES}
+import jrt.data.{Data}
+import jrt.lists.{fixed_list}
+import jrt.stack.{compound, int_in, tag_in, text_in}
+import jrt.vm.{Vm}
+import jrt.outside.{Look}
+import jrt.worlds.{PROVIDER, id_of, world_named}
+import std.nbt.{Tag}
+
+// The biomes that Minecraft's own generator makes in a world, whatever a plugin makes there, and the climate
+// it finds them by.
+
+/// Where a world that isn't open yet has its name.
+const INFO_NAME: usize = 0
+/// The world a provider or a climate is of.
+const OF: usize = 0
+
+// What the server says of the world's own biomes: nothing where the world isn't open.
+fn natural(vm: mut Vm, world: Ref, question: str, at: (i32, i32, i32)) -> LinkedMap<String, Tag> ! Thrown {
+    var place = world
+    if vm.class_at(world) == CRAFT_WORLD_INFO {
+        let name = try vm.text(vm.peek_r(world, INFO_NAME))
+        place = world_named(mut vm, name)
+    }
+    if place == NULL { return LinkedMap() }
+    let id = try id_of(vm, place)
+    var how = LinkedMap<String, Tag>()
+    how.insert("natural", Tag.String(String(question)))
+    how.insert("pos", Tag.IntArray([at.0, at.1, at.2]))
+    return compound(vm.host.seek(id, "get_biome", Tag.Compound(how)))
+}
+
+//@ org/bukkit/generator/WorldInfo.vanillaBiomeProvider()Lorg/bukkit/generator/BiomeProvider;
+pub fn natural_provider(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let o = vm.new_object(NATURAL_BIOMES)
+    vm.put_r(o, OF, this)
+    return o
+}
+
+/// What a block in a chunk that isn't loaded is like, which loads nothing: the biome the world would have
+/// there, whatever a plugin set before the chunk was saved, and the light of a place with nothing above it.
+/// None where only the chunk can tell, as in a world whose biomes another plugin makes.
+pub fn far_look(vm: mut Vm, world: Ref, x: i32, y: i32, z: i32) -> Look? ! Thrown {
+    let id = try id_of(vm, world)
+    var there = far_block(mut vm, id, (x, y, z), none)
+    let provider = vm.peek_r(world, PROVIDER)
+    if provider != NULL {
+        var cell = (x, y, z)
+        if let IntArray(at) = tag_in(there, "at") ?? Tag.End {
+            if at.len() == 3 { cell = (at[0], at[1], at[2]) }
+        }
+        let point = new_point(mut vm, world, cell.0, cell.1, cell.2)
+        let made = try (vm.hooks.biome_at_point)(mut vm, provider, world, cell.0, cell.1, cell.2, point)
+        let name = try biome_text(vm, made)
+        there = far_block(mut vm, id, (x, y, z), some(name))
+    }
+    let biome = text_in(there, "found") else return none
+    return some(Look {
+        biome: biome,
+        sky_light: int_in(there, "light", 15),
+        temperature: f32.nearest((tag_in(there, "temperature") ?? Tag.End).as_float() ?? 0.8),
+        downfall: f32.nearest((tag_in(there, "downfall") ?? Tag.End).as_float() ?? 0.4),
+    })
+}
+
+// What the server says of a block without its chunk, in the biome `of` where the plugin knows it.
+fn far_block(vm: mut Vm, id: String, at: (i32, i32, i32), of: String?) -> LinkedMap<String, Tag> {
+    var how = LinkedMap<String, Tag>()
+    how.insert("natural", Tag.String("block"))
+    how.insert("pos", Tag.IntArray([at.0, at.1, at.2]))
+    if let name = of { how.insert("of", Tag.List([Tag.String(name.copy())])) }
+    return compound(vm.host.seek(id, "get_biome", Tag.Compound(how)))
+}
+
+/// Plains in a world that isn't open yet, which has no terrain to ask.
+//@ org/bukkit/craftbukkit/generator/CraftWorldInfo$1.getBiome(Lorg/bukkit/generator/WorldInfo;III)Lorg/bukkit/block/Biome;
+pub fn natural_biome(vm: mut Vm, this: Ref, _world: Ref, x: i32, y: i32, z: i32) -> Ref ! Thrown {
+    let world = try vm.get_r(this, OF)
+    let there = try natural(mut vm, world, "biome", (x, y, z))
+    return biome_of(mut vm, text_in(there, "found") ?? "minecraft:plains")
+}
+
+//@ org/bukkit/craftbukkit/generator/CraftWorldInfo$1.getBiomes(Lorg/bukkit/generator/WorldInfo;)Ljava/util/List;
+pub fn natural_biomes(vm: mut Vm, this: Ref, _world: Ref) -> Ref ! Thrown {
+    let world = try vm.get_r(this, OF)
+    let there = try natural(mut vm, world, "all", (0, 0, 0))
+    var all: List<Ref> = []
+    if let List(names) = tag_in(there, "found") ?? Tag.End {
+        for name in names { all.push(biome_of(mut vm, name.as_str() ?? "")) }
+    }
+    return try fixed_list(mut vm, all)
+}
+
+/// The climate at a place, for a plugin that says which biome is there.
+pub fn new_point(vm: mut Vm, world: Ref, x: i32, y: i32, z: i32) -> Ref {
+    let o = vm.new_object(CRAFT_BIOME_PARAMETER_POINT)
+    vm.put_r(o, OF, world)
+    vm.put_i(o, 0, x)
+    vm.put_i(o, 1, y)
+    vm.put_i(o, 2, z)
+    return o
+}
+
+// One of its six numbers, all of which are read the first time and kept.
+fn climate(vm: mut Vm, this: Ref, which: usize) -> f64 ! Thrown {
+    let world = try vm.get_r(this, OF)
+    if let Ints(held) = vm.objects[this.page()].value[this.slot()].data { return shown(held[which]) }
+    let at = (vm.peek_i(this, 0), vm.peek_i(this, 1), vm.peek_i(this, 2))
+    let there = try natural(mut vm, world, "climate", at)
+    var numbers: List<i32> = [0; 6]
+    if let IntArray(found) = tag_in(there, "climate") ?? Tag.End {
+        if found.len() == 6 { numbers = found.copy() }
+    }
+    let one = shown(numbers[which])
+    vm.set_data(this, Data.Ints(numbers))
+    return one
+}
+
+// As Minecraft makes a number of the ten-thousandths it keeps.
+fn shown(n: i32) -> f64 {
+    return f64(f32.nearest(n) / 10000.0f32)
+}
+
+//@ org/bukkit/generator/BiomeParameterPoint.getTemperature()D
+//@ org/bukkit/generator/BiomeParameterPoint.getMinTemperature()D
+//@ org/bukkit/generator/BiomeParameterPoint.getMaxTemperature()D
+pub fn temperature(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return try climate(mut vm, this, 0)
+}
+
+//@ org/bukkit/generator/BiomeParameterPoint.getHumidity()D
+//@ org/bukkit/generator/BiomeParameterPoint.getMinHumidity()D
+//@ org/bukkit/generator/BiomeParameterPoint.getMaxHumidity()D
+pub fn humidity(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return try climate(mut vm, this, 1)
+}
+
+//@ org/bukkit/generator/BiomeParameterPoint.getContinentalness()D
+//@ org/bukkit/generator/BiomeParameterPoint.getMinContinentalness()D
+//@ org/bukkit/generator/BiomeParameterPoint.getMaxContinentalness()D
+pub fn continentalness(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return try climate(mut vm, this, 2)
+}
+
+//@ org/bukkit/generator/BiomeParameterPoint.getErosion()D
+//@ org/bukkit/generator/BiomeParameterPoint.getMinErosion()D
+//@ org/bukkit/generator/BiomeParameterPoint.getMaxErosion()D
+pub fn erosion(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return try climate(mut vm, this, 3)
+}
+
+//@ org/bukkit/generator/BiomeParameterPoint.getDepth()D
+//@ org/bukkit/generator/BiomeParameterPoint.getMinDepth()D
+//@ org/bukkit/generator/BiomeParameterPoint.getMaxDepth()D
+pub fn depth(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return try climate(mut vm, this, 4)
+}
+
+//@ org/bukkit/generator/BiomeParameterPoint.getWeirdness()D
+//@ org/bukkit/generator/BiomeParameterPoint.getMinWeirdness()D
+//@ org/bukkit/generator/BiomeParameterPoint.getMaxWeirdness()D
+pub fn weirdness(vm: mut Vm, this: Ref) -> f64 ! Thrown {
+    return try climate(mut vm, this, 5)
+}

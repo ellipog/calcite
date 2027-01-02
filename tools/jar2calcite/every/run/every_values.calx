@@ -1,0 +1,845 @@
+import every_calls.{call}
+import every_types.{Case, OBJECT_NAME, Type, parse_type, type_of}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{ARRAY_LIST, COMPONENT, STRING}
+import jrt.component.{json_of}
+import jrt.data.{Data}
+import jrt.every_pool.{Entry}
+import jrt.object.{box_bool, box_double, box_float, box_int, box_long, table_entries}
+import jrt.vm.{MESSAGE, Vm}
+
+// The values a method is given, by the type it takes, and whether what it gave is of its own.
+
+/// Texts of many kinds. A call that refuses one is given the next.
+const TEXTS: [str; 18] = ["stone", "Ann", "world", "minecraft:diamond", "1", "test.key", "#ff8800", "\{\}", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "en_us", "2024-05-06T07:08:09Z", "true", "UTF-8", "<red>hi</red>", "/server/plugins/a.txt", "minecraft:zombie", "STONE", "java.lang.String"]
+const INTS: [i64; 8] = [1, 2, 0, 5, 10, 64, 100, 3]
+const LONGS: [i64; 6] = [1, 20, 1000, 0, 1700000000000, 5]
+const DOUBLES: [f64; 6] = [1.0, 0.5, 2.5, 0.0, 64.0, 10.0]
+const CHARS: [i64; 5] = [97, 49, 38, 65, 32]
+/// What `Class<T>` can be, those most plugins name first.
+const KINDS: [str; 14] = ["org/bukkit/entity/Zombie", "org/bukkit/entity/Arrow", "org/bukkit/entity/Item", "org/bukkit/entity/Player", "org/bukkit/Material", "org/bukkit/block/Chest", "org/bukkit/block/data/type/Stairs", "org/bukkit/event/player/PlayerJoinEvent", "java/lang/String", "java/lang/Integer", "org/bukkit/Location", "org/bukkit/inventory/meta/SkullMeta", "java/util/ArrayList", "java/lang/Runnable"]
+
+/// Keeps how a value was made, so `call_paper.calx` can write the same call for a real server.
+pub fn note(vm: mut Vm, o: Ref, how: own String) -> Ref {
+    vm.pool.made.insert(o.id, how)
+    return o
+}
+
+/// How an object was made, as far as it's of this call's or of the pool's.
+pub fn how_of(vm: Vm, o: Ref) -> String {
+    if o == NULL { return "null" }
+    if let how = vm.pool.made.find(o.id) { return how.copy() }
+    if let at = vm.pool.all.position(|e| e.o == o) { return "[\"pool\",{at}]" }
+    return "[\"unknown\"]"
+}
+
+pub fn quoted(text: String) -> String {
+    return "\"{text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")}\""
+}
+
+/// A call as `["do", its whole name, the constant's name, what it's called on, what it takes, its numbers, what
+/// each stand-in gives]`. It's asked once the call was made, as only then the stand-ins have given what they give.
+pub fn how_called(vm: mut Vm, c: Case, refs: List<Ref>, numbers: List<i64>) -> String {
+    let before: usize = if c.how == "on" or c.how == "new" { 1 } else { 0 }
+    let on = if c.how == "on" { how_of(vm, refs[0]) } else { String("null") }
+    let takes = refs[before..].copy().map(|o| how_of(vm, o)).join(",")
+    let start = "[\"do\",{quoted("{c.owner}.{c.name}{c.desc}")},{quoted(c.field)},{on},[{takes}],[{numbers.map(|n| "\"{n}\"").join(",")}]"
+    // What one gives can be another, and that one's another still, without end.
+    var own_ones: List<String> = []
+    var done: List<u32> = []
+    var texts: List<(String, i32)> = [(start.copy(), 0)]
+    while let (text, depth) = texts.pop() {
+        for part in text.split("[\"own\",")[1..] {
+            let id = u32.parse(part.split(",")[0]) ?? 0
+            if done.contains(id) or depth > 1 { continue }
+            done.push(id)
+            let gives = stand_in_gives(mut vm, id)
+            texts.push((gives.copy(), depth + 1))
+            own_ones.push(gives)
+        }
+    }
+    return "{start},[{own_ones.join(",")}]]"
+}
+
+// What each method of a stand-in gives: what it gave, or what it would have.
+fn stand_in_gives(vm: mut Vm, id: u32) -> String {
+    let kind = parse_type(vm.pool.kinds[id])
+    var had: Map<String, String> = Map()
+    for (who, key, how) in vm.pool.gave {
+        if who == id and not had.contains(key) { had.insert(key.copy(), how.copy()) }
+    }
+    var out: List<String> = []
+    let hooks = if let all = vm.pool.hooks.find(kind.name) { all.copy() } else { List<String>() }
+    for which in hooks {
+        let key = which.split("\t")[0].copy()
+        if not had.contains(key) {
+            let nothing: List<Ref> = [NULL; refs_in(key)]
+            let lacked = vm.pool.lacks.copy()
+            if let ok(_) = answered(mut vm, which, kind, nothing) {}
+            vm.pool.lacks = lacked
+            for (who, name, how) in vm.pool.gave {
+                if who == 0 and name == key { had.insert(key.copy(), how.copy()) }
+            }
+        }
+        out.push("[{quoted(key)},{if let how = had.find(key) { how.copy() } else { String("null") }}]")
+    }
+    return "[{id},{quoted(kind.name)},{out.join(",")}]"
+}
+
+// How many objects a method takes.
+fn refs_in(key: String) -> usize {
+    var at = (key.find("(") ?? 0) + 1
+    var count: usize = 0
+    while key.byte_at(at) != b')' {
+        let is_array = key.byte_at(at) == b'['
+        while key.byte_at(at) == b'[' { at += 1 }
+        let is_object = key.byte_at(at) == b'L'
+        if is_object {
+            while key.byte_at(at) != b';' { at += 1 }
+        }
+        if is_object or is_array { count += 1 }
+        at += 1
+    }
+    return count
+}
+
+/// What a call takes, or the type there's no value for.
+pub enum Given {
+    All(List<Ref>, List<i64>)
+    Lacks(String)
+}
+
+/// What the type parameters stand for in one call, and what each has to be.
+pub struct Names {
+    pub known: Map<String, Type> = Map()
+    pub bounds: List<(String, Type)> = []
+}
+
+/// Calls the library's method by its whole name.
+pub fn java(vm: mut Vm, key: String, refs: List<Ref>, numbers: List<i64>) -> Ref ! Thrown {
+    let n = vm.pool.numbers.get(key) else panic("the library has no {key}")
+    if let R(o) = try call(mut vm, n, "", refs, numbers) {
+        return o
+    }
+    return NULL
+}
+
+/// What `c` is called with, `on` its object if it has one.
+pub fn given(vm: mut Vm, c: Case, on: Ref, kind: String, k: usize, names: mut Names) -> Given {
+    var refs: List<Ref> = []
+    if c.how == "on" or c.how == "new" {
+        refs.push(on)
+    }
+    names.bounds = c.variables.copy()
+    names.bounds.extend(c.of_class)
+    // `Registry<Material>` says what its class's `T` is.
+    if on != NULL {
+        let class = vm.class_at(on)
+        var whole = parse_type(kind)
+        if let is = seen_as(mut vm, class, kind, c.owner) { whole = is.copy() }
+        // The library's own classes can be another's below: its `EnumSet` is a `TreeSet`.
+        if whole.inside.len() == c.of_class.len() {
+            for (i, one) in whole.inside.enumerate() { names.known.insert(c.of_class[i].0.copy(), one.copy()) }
+        }
+    }
+    var numbers: List<i64> = []
+    var made: List<Ref> = [NULL; c.params.len()]
+    // What says what a type parameter is comes first, as `Class<T>` does, and then what's only of that type.
+    for turn in 0..2 {
+        for (i, t) in c.takes.enumerate() {
+            let is_number = c.params[i].len() == 1
+            let is_whole = t.name.contains("/") or t.dims > 0
+            if is_number or (turn == 0) != is_whole {
+                continue
+            }
+            // Two of one type are two objects.
+            var before: usize = 0
+            for j in 0..i {
+                if c.params[j] == c.params[i] { before += 1 }
+            }
+            // Now and then what may be null is.
+            if k % 4 == 3 and c.may[i] { continue }
+            let v = value(mut vm, t, k + before, mut names, 0)
+            let o = v else {
+                // A type parameter the descriptor knows better.
+                if t.name.contains("/") { return Given.Lacks(t.text()) }
+                let plain = value(mut vm, type_of(c.params[i]), k + before, mut names, 0)
+                let other = plain else return Given.Lacks(t.text())
+                made[i] = other
+                continue
+            }
+            // What the Javadoc says and what the descriptor does can only differ in what's inside.
+            made[i] = o
+        }
+    }
+    var seen: usize = 0
+    for (i, d) in c.params.enumerate() {
+        if d.len() == 1 {
+            numbers.push(number(d, k + seen))
+            seen += 1
+        } else {
+            refs.push(made[i])
+        }
+    }
+    return Given.All(refs, numbers)
+}
+
+/// What a case is called with on an object of the pool, the `k`th time.
+pub fn prepared(vm: mut Vm, c: Case, on: Entry, k: usize, names: mut Names) -> Given {
+    vm.pool.round = k
+    vm.pool.lacks.clear()
+    vm.pool.made.clear()
+    vm.pool.gave.clear()
+    var this = on.o
+    if c.how == "new" {
+        let class = vm.pool.classes.get(c.owner) else return Given.Lacks(c.owner.copy())
+        this = vm.new_object(class)
+    } else if c.how == "on" {
+        let name = vm.classes[usize.wrap(on.class)].name.copy()
+        this = stream(mut vm, name) ?? this
+    }
+    return given(mut vm, c, this, on.kind, k, mut names)
+}
+
+/// The call in a few words.
+pub fn told(vm: Vm, c: Case, refs: List<Ref>, numbers: List<i64>) -> String {
+    var out: List<String> = []
+    var r: usize = if c.how == "on" or c.how == "new" { 1 } else { 0 }
+    var n: usize = 0
+    for d in c.params {
+        if d.len() > 1 {
+            out.push(brief(vm, refs[r]))
+            r += 1
+        } else {
+            out.push(match d.byte_at(0) {
+                b'D' => "{f64.from_bits(u64.wrap(numbers[n]))}",
+                b'F' => "{f32.from_bits(u32.wrap(numbers[n]))}f",
+                b'Z' => "{numbers[n] != 0}",
+                _ => "{numbers[n]}",
+            })
+            n += 1
+        }
+    }
+    return first(out.join(", "), 300)
+}
+
+/// What a method takes for `t` that isn't one, though Java lets a plugin give it: a list of numbers where one
+/// of texts belongs, as a file that somebody wrote can have.
+pub fn others(vm: mut Vm, t: Type, k: usize, names: Names) -> List<Ref> {
+    var out: List<Ref> = []
+    let plain: [str; 2] = ["java/lang/String", "java/lang/Integer"]
+    if t.dims == 0 and (t.name == OBJECT_NAME or not t.name.contains("/")) {
+        for name in plain {
+            var theirs = names.copy()
+            if let o = value(mut vm, Type { name: String(name) }, k, mut theirs, 0) { out.push(o) }
+        }
+        var theirs = names.copy()
+        if let o = from_pool(mut vm, Type { name: "org/bukkit/Location" }, 0, mut theirs) { out.push(o) }
+        return out
+    }
+    if t.dims > 0 { return out }
+    for (i, one) in t.inside.enumerate() {
+        for name in plain {
+            if one.name == name and one.dims == 0 { continue }
+            var inside = t.inside.copy()
+            inside[i] = Type { name: String(name) }
+            var theirs = names.copy()
+            if let o = value(mut vm, Type { name: t.name.copy(), inside: inside }, k, mut theirs, 0) { out.push(o) }
+        }
+    }
+    return out
+}
+
+fn number(desc: String, k: usize) -> i64 {
+    return match desc.byte_at(0) {
+        b'Z' => if k % 2 == 0 { 1 } else { 0 },
+        b'C' => CHARS[k % CHARS.len()],
+        b'J' => LONGS[k % LONGS.len()],
+        b'F' => i64(f32.nearest(DOUBLES[k % DOUBLES.len()]).to_bits()),
+        b'D' => i64.wrap(DOUBLES[k % DOUBLES.len()].to_bits()),
+        _ => INTS[k % INTS.len()],
+    }
+}
+
+/// The `k`th value of the type `t`, or none if there's nothing of it.
+pub fn value(vm: mut Vm, t: Type, k: usize, names: mut Names, depth: i32) -> Ref? {
+    if depth > 6 {
+        return none
+    }
+    if t.dims > 0 {
+        return array(mut vm, t, k, mut names, depth)
+    }
+    if not t.name.contains("/") {
+        var is = t.copy()
+        if let had = names.known.find(t.name) {
+            is = had.copy()
+        }
+        if is != t {
+            return value(mut vm, is, k, mut names, depth + 1)
+        }
+        for (name, bound) in names.bounds.copy() {
+            if name == t.name {
+                // What can be anything is a text each time, so a map's keys can be compared.
+                if bound.name == OBJECT_NAME { names.known.insert(name.copy(), Type { name: "java/lang/String" }) }
+                if bound.name == OBJECT_NAME { return value(mut vm, t, k, mut names, depth + 1) }
+                let o = value(mut vm, bound, k, mut names, depth + 1) else return none
+                names.known.insert(name.copy(), Type { name: vm.class_name(vm.class_at(o)).replace(".", "/") })
+                return some(o)
+            }
+        }
+        return none
+    }
+    match t.name {
+        "java/lang/String" | "java/lang/CharSequence" => return some(a_text(mut vm, k)),
+        OBJECT_NAME => {
+            if k % 6 == 5 { return array(mut vm, type_of("[I"), k, mut names, depth) }
+            if k % 3 == 1 {
+                let seven = box_int(mut vm, 7)
+                return some(note(mut vm, seven, "[\"int\",\"7\"]"))
+            }
+            return some(a_text(mut vm, k))
+        },
+        "java/lang/Integer" | "java/lang/Number" => {
+            let n = INTS[k % INTS.len()]
+            let o = box_int(mut vm, i32.wrap(n))
+            return some(note(mut vm, o, "[\"int\",\"{n}\"]"))
+        },
+        "java/lang/Long" => {
+            let n = LONGS[k % LONGS.len()]
+            let o = box_long(mut vm, n)
+            return some(note(mut vm, o, "[\"long\",\"{n}\"]"))
+        },
+        "java/lang/Double" => {
+            let d = DOUBLES[k % DOUBLES.len()]
+            let o = box_double(mut vm, d)
+            return some(note(mut vm, o, "[\"double\",\"{d}\"]"))
+        },
+        "java/lang/Float" => {
+            let d = DOUBLES[k % DOUBLES.len()]
+            let o = box_float(mut vm, f32.nearest(d))
+            return some(note(mut vm, o, "[\"float\",\"{d}\"]"))
+        },
+        "java/lang/Boolean" => {
+            let o = box_bool(mut vm, k % 2 == 0)
+            return some(note(mut vm, o, "[\"boolean\",\"{if k % 2 == 0 { 1 } else { 0 }}\"]"))
+        },
+        "java/lang/Class" => return kind_of(mut vm, t, k, mut names),
+        "java/util/List" | "java/util/Collection" | "java/lang/Iterable" | "java/util/ArrayList" | "java/util/SequencedCollection" => {
+            if not t.inside.is_empty() {
+                return list_of(mut vm, t.inside[0], k, mut names, depth)
+            }
+        },
+        "java/util/Set" | "java/util/SequencedSet" | "java/util/HashSet" | "java/util/LinkedHashSet" => {
+            if not t.inside.is_empty() {
+                let xs = list_of(mut vm, t.inside[0], k, mut names, depth) else return none
+                let class = vm.class_named("java/util/LinkedHashSet")
+                let made = vm.new_object(class)
+                let how = "[\"set\",{how_of(vm, xs)}]"
+                _ = note(mut vm, made, how)
+                return made_with(mut vm, made, "java/util/LinkedHashSet.<init>(Ljava/util/Collection;)V", [made, xs])
+            }
+        },
+        "java/util/Map" | "java/util/HashMap" | "java/util/LinkedHashMap" => {
+            if t.inside.len() == 2 {
+                let class = vm.class_named("java/util/LinkedHashMap")
+                let made = vm.new_object(class)
+                if made_with(mut vm, made, "java/util/LinkedHashMap.<init>()V", [made]) == none { return none }
+                var how = String("[\"map\"")
+                for i in 0usize..2 {
+                    let key = value(mut vm, t.inside[0], k + i, mut names, depth + 1) else return none
+                    let held = value(mut vm, t.inside[1], k + i, mut names, depth + 1) else return none
+                    if made_with(mut vm, made, "calcite/TableMap.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", [made, key, held]) == none { return none }
+                    how.push_str(",{how_of(vm, key)},{how_of(vm, held)}")
+                }
+                return some(note(mut vm, made, "{how}]"))
+            }
+        },
+        "java/util/Optional" => {
+            if not t.inside.is_empty() {
+                let held = value(mut vm, t.inside[0], k, mut names, depth + 1) else return none
+                let how = "[\"optional\",{how_of(vm, held)}]"
+                match java(mut vm, "java/util/Optional.of(Ljava/lang/Object;)Ljava/util/Optional;", [held], []) {
+                    ok(o) => return some(note(mut vm, o, how)),
+                    err(_) => return none,
+                }
+            }
+        },
+        "java/util/stream/Stream" => {
+            if not t.inside.is_empty() {
+                let xs = list_of(mut vm, t.inside[0], k, mut names, depth) else return none
+                let how = "[\"stream\",{how_of(vm, xs)}]"
+                match java(mut vm, "java/util/Collection.stream()Ljava/util/stream/Stream;", [xs], []) {
+                    ok(o) => return some(note(mut vm, o, how)),
+                    err(_) => return none,
+                }
+            }
+        },
+        _ => {},
+    }
+    if t.name.starts_with("java/util/function/") or t.name == "java/util/Comparator" or t.name == "java/lang/Runnable" or t.name == "java/util/concurrent/Callable" {
+        if let o = stand_in(mut vm, t, names) {
+            return some(o)
+        }
+    }
+    if let o = stream(mut vm, t.name) {
+        return some(o)
+    }
+    if let o = from_pool(mut vm, t, k, mut names) {
+        return some(o)
+    }
+    return stand_in(mut vm, t, names)
+}
+
+/// A stream that nothing has gone over yet, as a kept one works only once. `name` is the class or interface.
+pub fn stream(vm: mut Vm, name: String) -> Ref? {
+    let (kind, desc) = match name {
+        "java/util/stream/IntStream" | "java/util/stream/IntPipeline" => ("[I", "[I)Ljava/util/stream/IntStream;"),
+        "java/util/stream/LongStream" | "java/util/stream/LongPipeline" => ("[J", "[J)Ljava/util/stream/LongStream;"),
+        "java/util/stream/DoubleStream" | "java/util/stream/DoublePipeline" => ("[D", "[D)Ljava/util/stream/DoubleStream;"),
+        "java/util/stream/Stream" | "java/util/stream/ReferencePipeline" => {
+            let list = vm.pool.all.find(|e| e.from == "a list of texts") else return none
+            let how = "[\"stream\",{how_of(vm, list.o)}]"
+            return if let ok(o) = java(mut vm, "java/util/Collection.stream()Ljava/util/stream/Stream;", [list.o], []) { some(note(mut vm, o, how)) } else { none }
+        },
+        _ => return none,
+    }
+    var names = Names()
+    let from = array(mut vm, type_of(String(kind)), 0, mut names, 0) else return none
+    return if let ok(o) = java(mut vm, "java/util/Arrays.stream({desc}", [from], []) { some(note(mut vm, o, "[\"stream\",[\"numbers\",\"{kind}\"]]")) } else { none }
+}
+
+fn a_text(vm: mut Vm, k: usize) -> Ref {
+    let text = String(TEXTS[k % TEXTS.len()])
+    let o = vm.new_text(text.copy())
+    return note(mut vm, o, "[\"text\",{quoted(text)}]")
+}
+
+fn made_with(vm: mut Vm, made: Ref, key: str, refs: List<Ref>) -> Ref? {
+    match java(mut vm, key, refs, []) {
+        ok(_) => return some(made),
+        err(_) => return none,
+    }
+}
+
+fn list_of(vm: mut Vm, t: Type, k: usize, names: mut Names, depth: i32) -> Ref? {
+    var xs: List<Ref> = []
+    for i in 0usize..2 {
+        let o = value(mut vm, t, k + i, mut names, depth + 1) else return none
+        xs.push(o)
+    }
+    let how = "[\"list\",{xs.map(|x| how_of(vm, x)).join(",")}]"
+    let list = vm.new_list(xs)
+    return some(note(mut vm, list, how))
+}
+
+fn array(vm: mut Vm, t: Type, k: usize, names: mut Names, depth: i32) -> Ref? {
+    let one = Type { name: t.name.copy(), inside: t.inside.copy(), dims: t.dims - 1 }
+    let letter: str = match t.name {
+        "boolean" => "Z",
+        "byte" => "B",
+        "short" => "S",
+        "char" => "C",
+        "int" => "I",
+        "long" => "J",
+        "float" => "F",
+        "double" => "D",
+        _ => "",
+    }
+    if t.dims == 1 and not letter.is_empty() {
+        let class = vm.class_named("[{letter}")
+        let data = match letter {
+            // Longer than the first few numbers a call is given, as those can be places in it.
+            "Z" => Data.Bytes([1, 0, 1, 1, 0, 0, 1, 0]),
+            "B" => Data.Bytes([72, 105, 33, 10, 72, 105, 33, 10]),
+            "S" => Data.Shorts([1, 2, 3, 4, 5, 6, 7, 8]),
+            "C" => Data.Chars([72, 105, 33, 32, 72, 105, 33, 32]),
+            "I" => Data.Ints([1, 2, 3, 4, 5, 6, 7, 8]),
+            "J" => Data.Longs([1, 2, 3, 4, 5, 6, 7, 8]),
+            "F" => Data.Floats([1.0, 0.5, 2.0, 0.0, 1.0, 0.5, 2.0, 0.0]),
+            _ => Data.Doubles([1.0, 0.5, 2.0, 0.0, 1.0, 0.5, 2.0, 0.0]),
+        }
+        let numbers = vm.new_with(class, data)
+        return some(note(mut vm, numbers, "[\"numbers\",\"[{letter}\"]"))
+    }
+    var is = one.copy()
+    if not one.name.contains("/") {
+        if let had = names.known.find(one.name) {
+            is = had.copy()
+        } else {
+            for (name, bound) in names.bounds {
+                if name == one.name { is = bound.copy() }
+            }
+        }
+    }
+    var xs: List<Ref> = []
+    for i in 0usize..2 {
+        let o = value(mut vm, one, k + i, mut names, depth + 1) else return none
+        xs.push(o)
+    }
+    let brackets = "[".repeat(usize.wrap(t.dims))
+    let name = if letter.is_empty() { "{brackets}L{if is.name.contains("/") { is.name.copy() } else { String(OBJECT_NAME) }};" } else { "{brackets}{letter}" }
+    let how = "[\"array\",\"{name}\",{xs.map(|x| how_of(vm, x)).join(",")}]"
+    let class = vm.class_named(name)
+    let all = vm.new_array_of(class, xs)
+    return some(note(mut vm, all, how))
+}
+
+// `Class<T>`, and what `T` is from then on.
+fn kind_of(vm: mut Vm, t: Type, k: usize, names: mut Names) -> Ref? {
+    var bound = Type { name: OBJECT_NAME }
+    var variable = String()
+    if not t.inside.is_empty() {
+        bound = t.inside[0].copy()
+        if not bound.name.contains("/") {
+            variable = bound.name.copy()
+            var found = Type { name: OBJECT_NAME }
+            if let had = names.known.find(variable) {
+                found = had.copy()
+            } else {
+                for (name, up) in names.bounds {
+                    if name == variable { found = up.copy() }
+                }
+            }
+            bound = found
+        }
+    }
+    let above = vm.find_class(bound.name) else return none
+    var fits: List<i32> = []
+    for name in KINDS {
+        if let c = vm.find_class(name) {
+            if vm.extends(c, above) { fits.push(c) }
+        }
+    }
+    if fits.is_empty() {
+        for i in 0..vm.classes.len() {
+            let c = i32.wrap(i)
+            let name = vm.classes[i].name.copy()
+            if vm.extends(c, above) and not name.starts_with("every/") and not name.starts_with("calcite/") and not name.contains("craftbukkit") and not name.starts_with("[") {
+                fits.push(c)
+            }
+        }
+    }
+    if fits.is_empty() {
+        return none
+    }
+    let class = fits[k % fits.len()]
+    if not variable.is_empty() {
+        names.known.insert(variable, Type { name: vm.classes[usize.wrap(class)].name.copy() })
+    }
+    let how = "[\"class\",\"{vm.classes[usize.wrap(class)].name}\"]"
+    let o = vm.class_object(class)
+    return some(note(mut vm, o, how))
+}
+
+fn from_pool(vm: mut Vm, t: Type, k: usize, names: mut Names) -> Ref? {
+    let class = vm.find_class(t.name) else return none
+    // Those whose type nobody says, and those that are a `t` by what's in them.
+    var unsaid: List<(usize, Type)> = []
+    var close: List<(usize, Type)> = []
+    for i in 0..vm.pool.all.len() {
+        let (its_class, kind) = (vm.pool.all[i].class, vm.pool.all[i].kind.copy())
+        if not vm.extends(its_class, class) { continue }
+        if t.inside.is_empty() {
+            close.push((i, t.copy()))
+        } else if let is = seen_as(mut vm, its_class, kind, t.name) {
+            if may_be(mut vm, is, t, names) { close.push((i, is)) }
+        } else {
+            unsaid.push((i, Type { name: t.name.copy() }))
+        }
+    }
+    let from = if close.is_empty() { unsaid.copy() } else { close.copy() }
+    if from.is_empty() {
+        return none
+    }
+    let (at, is) = from[k % from.len()].copy()
+    for (i, one) in t.inside.enumerate() {
+        if not one.name.contains("/") and i < is.inside.len() and is.inside[i].name.contains("/") {
+            names.known.insert(one.name.copy(), is.inside[i].copy())
+        }
+    }
+    let o = vm.pool.all[at].o
+    return some(note(mut vm, o, "[\"pool\",{at}]"))
+}
+
+/// An object of a class, of the type `kind` if that's known, as a `target` with what's in it: a
+/// `HashMap<String,Integer>` is a `Map<String,Integer>`. None if nobody says what's in it.
+pub fn seen_as(vm: mut Vm, class: i32, kind: String, target: String) -> Type? {
+    let key = "{class} {kind} {target}"
+    if let had = vm.pool.seen.find(key) {
+        return if had.is_empty() { none } else { some(parse_type(had)) }
+    }
+    var found: Type? = none
+    for one in [kind.copy(), vm.classes[usize.wrap(class)].name.copy()] {
+        if one.is_empty() or found != none { continue }
+        let t = parse_type(one)
+        if t.name == target and not t.inside.is_empty() {
+            found = some(t)
+            continue
+        }
+        if let (params, all) = vm.pool.views.find(t.name) {
+            for up in all.split(" ; ") {
+                let u = parse_type(up)
+                if u.name == target { found = u.with(if params.is_empty() { [] } else { params.split(",") }, t.inside) }
+            }
+        }
+    }
+    vm.pool.seen.insert(key, if let t = found { t.text() } else { String() })
+    return found
+}
+
+// Whether an `is` can be a `t`, by what's in both.
+fn may_be(vm: mut Vm, is: Type, t: Type, names: Names) -> bool {
+    if is.inside.len() != t.inside.len() {
+        return false
+    }
+    for (i, one) in t.inside.enumerate() {
+        var want = one.name.copy()
+        if let had = names.known.find(want) {
+            want = had.name.copy()
+        }
+        if not want.contains("/") or want == OBJECT_NAME or want == is.inside[i].name { continue }
+        let above = vm.find_class(want) else return false
+        let below = vm.find_class(is.inside[i].name) else return false
+        if not vm.extends(below, above) { return false }
+    }
+    return true
+}
+
+// An object of the class made for the plugin's own, which knows the types it's for.
+fn stand_in(vm: mut Vm, t: Type, names: Names) -> Ref? {
+    let class = vm.find_class("every/{t.name}") else return none
+    let o = vm.new_object(class)
+    var inside: List<String> = []
+    for one in t.inside {
+        var name = one.name.copy()
+        if let had = names.known.find(one.name) {
+            name = had.name.copy()
+        }
+        if not name.contains("/") {
+            name = String(OBJECT_NAME)
+            for (each, bound) in names.bounds {
+                if each == one.name { name = bound.name.copy() }
+            }
+        }
+        inside.push("{name}{"[]".repeat(usize.wrap(one.dims))}")
+    }
+    vm.pool.kinds.insert(o.id, "{t.name}<{inside.join(",")}>")
+    return some(note(mut vm, o, "[\"own\",{o.id},{quoted(t.name)}]"))
+}
+
+/// What a stand-in for the plugin's code does. It checks that it's given what it's for, and gives a value of
+/// the type it gives.
+pub fn answer(vm: mut Vm, which: str, this: Ref, refs: List<Ref>, _numbers: List<i64>) -> (Ref, i64) ! Thrown {
+    // The method, the types it takes and the type it gives.
+    let parts = which.split("\t")
+    let key = parts[0].copy()
+    let open = key.find("(") ?? 0
+    let owner = key[..key[..open].find_last(".") ?? 0].copy()
+    let kind = if let had = vm.pool.kinds.find(this.id) { parse_type(had) } else { Type { name: owner.copy() } }
+    let out = try answered(mut vm, String(which), kind, refs)
+    // `answered` doesn't know who is asked.
+    for i in 0..vm.pool.gave.len() {
+        if vm.pool.gave[i].0 == 0 and vm.pool.gave[i].1 == key { vm.pool.gave[i].0 = this.id }
+    }
+    return out
+}
+
+fn gives_it(vm: mut Vm, key: String, o: Ref) -> (Ref, i64) {
+    let how = how_of(vm, o)
+    vm.pool.gave.push((0, key.copy(), how))
+    return (o, 0)
+}
+
+// What a stand-in of the type `kind` gives. How that's made goes to `vm.pool.gave`, as nobody's yet.
+fn answered(vm: mut Vm, which: String, kind: Type, refs: List<Ref>) -> (Ref, i64) ! Thrown {
+    let parts = which.split("\t")
+    let key = parts[0].copy()
+    let open = key.find("(") ?? 0
+    let owner = key[..key[..open].find_last(".") ?? 0].copy()
+    let is_function = owner.starts_with("java/util/function/") or owner == "java/util/Comparator"
+    let same = owner == "java/util/Comparator" or kind.name.ends_with("UnaryOperator") or kind.name.ends_with("BinaryOperator")
+    var names = Names()
+    var takes: List<Type> = []
+    var gives = Type { name: "" }
+    if parts.len() == 3 {
+        if let (params, _) = vm.pool.views.find(kind.name) {
+            for (i, p) in params.split(",").enumerate() {
+                if i < kind.inside.len() { names.known.insert(p.copy(), kind.inside[i].copy()) }
+            }
+        }
+        takes = (if parts[1].is_empty() { List<String>() } else { parts[1].split(" ; ") }).map(|t| parse_type(t)).filter(|t| t.dims > 0 or not is_plain(t.name))
+        gives = parse_type(parts[2])
+    }
+    if takes.len() == refs.len() {
+        for (i, o) in refs.enumerate() {
+            if let bad = misfit(vm, o, takes[i], names, 0) {
+                vm.pool.wrong.push("{kind.name[(kind.name.find_last("/") ?? 0) + 1..]} was given {bad}")
+            }
+        }
+    } else if is_function {
+        for (i, o) in refs.enumerate() {
+            let at = if same { 0usize } else { i }
+            if at < kind.inside.len() and o != NULL {
+                if let bad = misfit(vm, o, kind.inside[at], names, 0) {
+                    vm.pool.wrong.push("{kind.name[(kind.name.find_last("/") ?? 0) + 1..]} was given {bad}")
+                }
+            }
+        }
+    }
+    let close = key.find(")") ?? 0
+    let result = key[close + 1..].copy()
+    let c = result.byte_at(0)
+    if c != b'L' and c != b'[' {
+        return (NULL, if owner == "java/util/Comparator" { 0 } else if c == b'F' { i64((1.0f32).to_bits()) } else if c == b'D' { i64.wrap((1.0).to_bits()) } else { 1 })
+    }
+    if same and not refs.is_empty() {
+        vm.pool.gave.push((0, key, "[\"given\",{refs.len() - 1}]"))
+        return (refs[refs.len() - 1], 0)
+    }
+    if not gives.name.is_empty() {
+        let is = if let had = names.known.find(gives.name) { had.name.copy() } else { gives.name.copy() }
+        if is.contains("/") and (is != OBJECT_NAME or refs.is_empty()) {
+            let round = vm.pool.round
+            if let o = value(mut vm, gives, round, mut names, 1) { return gives_it(mut vm, key, o) }
+            vm.pool.lacks = gives.text()
+        }
+    }
+    if result == "Ljava/lang/Object;" {
+        if kind.inside.len() > refs.len() or (kind.inside.len() == 1 and refs.is_empty()) {
+            let round = vm.pool.round
+            let last = kind.inside[kind.inside.len() - 1].copy()
+            if last.name != OBJECT_NAME {
+                if let o = value(mut vm, last, round, mut names, 1) {
+                    return gives_it(mut vm, key, o)
+                }
+            }
+        }
+        if not refs.is_empty() {
+            vm.pool.gave.push((0, key, "[\"given\",0]"))
+            return (refs[0], 0)
+        }
+    }
+    let round = vm.pool.round
+    if let o = value(mut vm, type_of(result), round, mut names, 1) { return gives_it(mut vm, key, o) }
+    vm.pool.lacks = type_of(result).text()
+    return (NULL, 0)
+}
+
+fn is_plain(name: String) -> bool {
+    return not name.contains("/") and ["boolean", "byte", "short", "char", "int", "long", "float", "double"].any(|x| x == name)
+}
+
+/// What's wrong with `o` as a `t`, if anything is.
+pub fn misfit(vm: Vm, o: Ref, t: Type, names: Names, depth: i32) -> String? {
+    if o == NULL or depth > 3 {
+        return none
+    }
+    var want = t.copy()
+    if not want.name.contains("/") and want.dims == 0 {
+        if let had = names.known.find(want.name) {
+            want = had.copy()
+        } else {
+            for (name, bound) in names.bounds {
+                if name == t.name { want = bound.copy() }
+            }
+        }
+    }
+    let name = vm.classes[usize.wrap(vm.class_at(o))].name.copy()
+    if want.dims > 0 {
+        return if name.starts_with("[") { none } else { some("a {name}, not an array of {want.name}") }
+    }
+    if not want.name.contains("/") {
+        return none
+    }
+    let class = number_of(vm, want.name) else return none
+    if not vm.is_a(o, class) {
+        return some("a {name}, not a {want.name}")
+    }
+    if want.inside.is_empty() {
+        return none
+    }
+    if let Items(xs) = vm.objects[o.page()].value[o.slot()].data {
+        for x in xs.list[..xs.list.len().min(8)] {
+            if let bad = misfit(vm, x, want.inside[0], names, depth + 1) {
+                return some("a list with {bad}")
+            }
+        }
+    }
+    if let Table(_) = vm.objects[o.page()].value[o.slot()].data {
+        if let ok(all) = table_entries(vm, o) {
+            for (key, held) in all[..all.len().min(8)] {
+                if let bad = misfit(vm, key, want.inside[0], names, depth + 1) {
+                    return some("a table with the key {bad}")
+                }
+                if want.inside.len() > 1 {
+                    if let bad = misfit(vm, held, want.inside[1], names, depth + 1) {
+                        return some("a table with {bad}")
+                    }
+                }
+            }
+        }
+    }
+    return none
+}
+
+fn number_of(vm: Vm, name: String) -> i32? {
+    return vm.pool.classes.get(name)
+}
+
+/// An object in a few words, without any of its own code.
+pub fn brief(vm: Vm, o: Ref) -> String {
+    if o == NULL {
+        return "null"
+    }
+    let c = vm.class_at(o)
+    if c < 0 {
+        return "(gone)"
+    }
+    let name = vm.classes[usize.wrap(c)].name.copy()
+    let short = name[if let at = name.find_last("/") { at + 1 } else { 0 }..].copy()
+    if vm.is_a(o, COMPONENT) {
+        if let ok(json) = json_of(vm, o) { return "{short} {first(json, 80)}" }
+    }
+    match vm.objects[o.page()].value[o.slot()].data {
+        Text(s) => return if c == STRING { "\"{first(s.text, 60)}\"" } else { "{short} \"{first(s.text, 60)}\"" },
+        Items(xs) => {
+            var out: List<String> = []
+            for x in xs.list[..xs.list.len().min(3)] {
+                out.push(brief(vm, x))
+            }
+            return "{if c == ARRAY_LIST { String() } else { short }}[{out.join(", ")}{if xs.list.len() > 3 { ", ..." } else { "" }}]"
+        },
+        _ => {},
+    }
+    if vm.is_a(o, vm.pool.enum_class) {
+        if let ok(text) = vm.text(vm.peek_r(o, 0)) {
+            return "{short}.{text}"
+        }
+    }
+    if name.starts_with("java/lang/") and vm.classes[usize.wrap(c)].prims == 1 and vm.classes[usize.wrap(c)].refs == 0 {
+        return "{short} {vm.peek_l(o, 0)}"
+    }
+    return short
+}
+
+pub fn first(text: String, most: usize) -> String {
+    var out = String()
+    for r in text.runes() {
+        if out.len() >= most {
+            out.push_str("...")
+            break
+        }
+        out.push(if r < ' ' { ' ' } else { r })
+    }
+    return out
+}
+
+/// What an exception says, and its class.
+pub fn said(vm: mut Vm, e: Thrown) -> (String, String) {
+    let o = vm.caught(e)
+    let name = vm.class_name(vm.class_at(o)).replace(".", "/")
+    let message = vm.peek_r(o, MESSAGE)
+    if message == NULL { return (name, "null") }
+    if let ok(text) = vm.text(message) { return (name, first(text, 300)) }
+    return (name, "?")
+}

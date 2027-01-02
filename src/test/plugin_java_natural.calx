@@ -1,0 +1,379 @@
+/// What falls from a block a converted plugin breaks with `Block.breakNaturally` is told of before the call returns, one item after another, as
+/// Paper 26.4.1 was recorded to do (round 191, D3135): what it drops while it's there yet, then what it holds with the block gone. What the
+/// listeners leave is what lies there, never less and never twice: with items refused, changed or taken away, with a chest filled as they hear of it,
+/// both halves of a large chest, a stack that falls in parts, more than a call can hand over, an item no plugin may give, and a call that's stopped
+/// in the middle. Another bundle hears of each item once.
+module test.plugin_java_natural
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const NATURAL: str = #"
+known class stuck/Loops java/lang/Object
+known stuck/Loops.swallows()V
+field String way
+field boolean is_first
+enable
+  way = "look"
+  is_first = true
+command breaks
+  way = Arrays.asList(args).get(0) as String
+  is_first = true
+  Block b = Bukkit.getWorld("world").getBlockAt(2, -60, 0)
+  log "gives", b.breakNaturally(new ItemStack(Material.DIAMOND_PICKAXE)), "now", b.getType()
+command three
+  way = "look"
+  Block b = Bukkit.getWorld("world").getBlockAt(2, -60, 0)
+  log "gives", b.breakNaturally(new ItemStack(Material.DIAMOND_PICKAXE), true, true), "now", b.getType()
+command pair
+  way = "look"
+  log "gives", Bukkit.getWorld("world").getBlockAt(2, -60, 0).breakNaturally()
+  log "gives", Bukkit.getWorld("world").getBlockAt(3, -60, 0).breakNaturally()
+command dropper
+  way = "counts"
+  Bukkit.getWorld("world").getBlockAt(1, -60, 0).tick()
+  log "gives", Bukkit.getWorld("world").getBlockAt(2, -60, 0).breakNaturally()
+  way = "look"
+command grown
+  way = "counts"
+  Bukkit.getWorld("world").getBlockAt(2, -60, 0).applyBoneMeal(BlockFace.UP)
+  log "gives", Bukkit.getWorld("world").getBlockAt(2, -60, 0).breakNaturally()
+  way = "look"
+on ItemSpawnEvent LOWEST
+  Item i = e.getEntity()
+  log "lowest", i.getItemStack().getAmount(), i.getItemStack().getType(), i.isValid(), i.isDead(), "now", i.getWorld().getBlockAt(2, -60, 0).getType(), e.isCancelled()
+on ItemSpawnEvent
+  Item i = e.getEntity()
+  Block b = i.getWorld().getBlockAt(2, -60, 0)
+  if way.equals("cancel")
+    e.setCancelled(true)
+  end
+  if way.equals("stack")
+    i.setItemStack(new ItemStack(Material.GOLDEN_APPLE, 7))
+  end
+  if way.equals("remove")
+    i.remove()
+  end
+  if way.equals("first")
+    e.setCancelled(is_first)
+  end
+  if way.equals("fills")
+    if is_first
+      (b.getState() as Chest).getInventory().addItem(new ItemStack(Material.DIAMOND, 4))
+    end
+  end
+  if way.equals("throws")
+    Integer.parseInt("no number")
+  end
+  if way.equals("binds")
+    ItemStack s = i.getItemStack()
+    ItemMeta m = s.getItemMeta()
+    m.getPersistentDataContainer().set(new NamespacedKey("calcite", "soulbound"), PersistentDataType.STRING, "nobody")
+    s.setItemMeta(m)
+    i.setItemStack(s)
+  end
+  if way.equals("hangs")
+    if b.isEmpty()
+      Loops.swallows()
+    end
+  end
+  if way.equals("plants")
+    if b.isEmpty()
+      b.setType(Material.GOLD_BLOCK)
+    end
+  end
+  is_first = false
+on ItemSpawnEvent MONITOR
+  Item i = e.getEntity()
+  log "monitor", i.getItemStack().getAmount(), i.getItemStack().getType(), i.isValid(), i.isDead(), "now", i.getWorld().getBlockAt(2, -60, 0).getType(), e.isCancelled()
+  if way.equals("counts")
+    log "id", i.getUniqueId()
+  end
+on EntityRemoveEvent MONITOR
+  if way.equals("remove")
+    log "removed", e.getEntity().getType(), e.getCause()
+  end
+on BlockBreakEvent
+  log "never"
+on BlockDropItemEvent
+  log "never"
+"#
+
+const OTHER: str = #"
+on ItemSpawnEvent MONITOR
+  log "hears", e.getEntity().getItemStack().getAmount(), e.getEntity().getItemStack().getType()
+"#
+
+/// It takes the error that ends a call for one of its own, so only the end for all plugins stops it.
+const LOOPS: str = #"
+class stuck/Loops
+method swallows ()V public static
+label from
+invokestatic java/lang/Thread.currentThread ()Ljava/lang/Thread;
+pop
+goto from
+label to
+label caught
+pop
+goto from
+catch from to caught java/lang/Throwable
+end
+endclass
+"#
+
+const CHEST: str = "chest\{Items:[\{Slot:0b,id:\"minecraft:apple\",count:3\},\{Slot:1b,id:\"minecraft:stick\",count:2\}]\}"
+
+struct Scene {
+    s: Server
+}
+
+impl Scene {
+    // The first bundle breaks `block` with the console's `line`. Gives what it logged.
+    fn after(mut self, block: String, line: str) -> List<String> {
+        for l in ["fill 2 -60 0 3 -60 0 air strict", "kill @e[type=minecraft:item]", "kill @e[type=minecraft:experience_orb]"] { self.s.rig.console(l) }
+        self.s.rig.console("setblock 2 -60 0 {block}")
+        self.s.rig.tick_n(2)
+        return self.plays(line)
+    }
+
+    fn plays(mut self, line: str) -> List<String> {
+        self.s.listen()
+        self.s.log.clear()
+        self.s.rig.console(line)
+        self.s.rig.tick_n(1)
+        self.s.listen()
+        return self.s.log.filter(|l| l.starts_with("[natural] ")).map(|l| l.trim_prefix("[natural] ").copy())
+    }
+
+    fn heard_beside(self) -> List<String> {
+        return self.s.log.filter(|l| l.starts_with("[other] ")).map(|l| l.trim_prefix("[other] hears ").copy())
+    }
+
+    fn count(mut self, of: String) -> i32 {
+        let said = answer_fast(mut self.s.rig, "execute if entity @e[{of}]")
+        let at = said.find("Count: ") else return 0
+        return i32.parse(said[at + 7..].trim().trim_suffix("]")) ?? -1
+    }
+
+    // These stacks lie there, one of each, and nothing else.
+    fn lies(mut self, what: str, want: List<(i32, str)>) {
+        let all = self.count("type=item")
+        self.s.want(all == i32.wrap(want.len()), "{what}: {all} items lie there and not {want.len()}")
+        for (n, kind) in want {
+            let there = self.count("type=item,nbt=\{Item:\{id:\"minecraft:{kind}\",count:{n}\}\}")
+            self.s.want(there == 1, "{what}: {there} times {n} {kind}")
+        }
+    }
+
+    fn is_block(mut self, what: str, x: i32, kind: str) {
+        let said = answer_fast(mut self.s.rig, "execute if block {x} -60 0 minecraft:{kind}")
+        self.s.want(said.contains("passed"), "{what}: {kind} at {x}: {said}")
+    }
+
+    fn said(mut self, what: str, got: List<String>, want: List<String>) { self.s.want(got == want, "{what}: {got}, not {want}") }
+}
+
+// The two lines of an item that nobody touches.
+fn both(item: str, now: str, off: bool = false) -> List<String> {
+    return ["lowest {item} false false now {now} false", "monitor {item} false false now {now} {off}"]
+}
+
+fn all_of(parts: List<List<String>>) -> List<String> {
+    var out = List<String>()
+    for p in parts { for l in p { out.push(l.copy()) } }
+    return out
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    for (name, lines) in [("Natural", NATURAL), ("Other", OTHER)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), jar_of("{class_text(name, lines)}{if name == "Natural" { LOOPS } else { "" }}"))!
+        let made = convert(calx.copy(), [jar], join(plugins.copy(), "{name.to_lower_root()}.calcite"))
+        assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    }
+    write_text(join(plugins, "capabilities.toml"), "[plugins.natural]\nfault-limit = 1\n")!
+    var t = Scene { s: Server.start(dir.copy(), plugins: 2) }
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:random_tick_speed 0", "forceload add 0 0"] { t.s.rig.console(l) }
+    t.s.rig.tick_n(5)
+    let gives = "gives true now AIR"
+
+    // As recorded, line by line.
+    let ore = t.after("diamond_ore", "breaks look")
+    t.said("an ore", ore, all_of([both("1 DIAMOND", "DIAMOND_ORE"), [String(gives)]]))
+    t.lies("an ore", [(1, "diamond")])
+    let beside = t.heard_beside()
+    t.said("an ore, beside", beside, [String("1 DIAMOND")])
+
+    let off = t.after("diamond_ore", "breaks cancel")
+    t.said("an ore refused", off, all_of([both("1 DIAMOND", "DIAMOND_ORE", true), [String(gives)]]))
+    t.lies("an ore refused", [])
+    let nothing = t.heard_beside()
+    t.said("an ore refused, beside", nothing, [])
+
+    let other = t.after("diamond_ore", "breaks stack")
+    t.said("an ore's changed", other, ["lowest 1 DIAMOND false false now DIAMOND_ORE false", "monitor 7 GOLDEN_APPLE false false now DIAMOND_ORE false", String(gives)])
+    t.lies("an ore's changed", [(7, "golden_apple")])
+
+    let away = t.after("diamond_ore", "breaks remove")
+    t.said("an ore's taken away", away, ["lowest 1 DIAMOND false false now DIAMOND_ORE false", "removed ITEM PLUGIN", "monitor 1 DIAMOND false true now DIAMOND_ORE false", String(gives)])
+    t.lies("an ore's taken away", [])
+
+    let rich = t.after("diamond_ore", "three")
+    t.said("an ore with experience", rich, all_of([both("1 DIAMOND", "DIAMOND_ORE"), [String(gives)]]))
+    t.lies("an ore with experience", [(1, "diamond")])
+    let orbs = t.count("type=experience_orb")
+    t.s.want(orbs > 0, "an ore with experience: {orbs} orbs")
+
+    let chest = t.after(CHEST, "breaks look")
+    let three = all_of([both("1 CHEST", "CHEST"), both("3 APPLE", "AIR"), both("2 STICK", "AIR"), [String(gives)]])
+    t.said("a chest", chest, three)
+    t.lies("a chest", [(1, "chest"), (3, "apple"), (2, "stick")])
+    let its = t.heard_beside()
+    t.said("a chest, beside", its, ["1 CHEST", "3 APPLE", "2 STICK"])
+
+    let shut = t.after(CHEST, "breaks cancel")
+    t.said("a chest refused", shut, all_of([both("1 CHEST", "CHEST", true), both("3 APPLE", "AIR", true), both("2 STICK", "AIR", true), [String(gives)]]))
+    t.lies("a chest refused", [])
+    t.is_block("a chest refused", 2, "air")
+
+    let one = t.after(CHEST, "breaks first")
+    t.said("a chest's first refused", one, all_of([both("1 CHEST", "CHEST", true), both("3 APPLE", "AIR"), both("2 STICK", "AIR"), [String(gives)]]))
+    t.lies("a chest's first refused", [(3, "apple"), (2, "stick")])
+
+    let gold = t.after(CHEST, "breaks stack")
+    t.s.want(gold.len() == 7, "a chest's changed: {gold}")
+    let sevens = t.count("type=item,nbt=\{Item:\{id:\"minecraft:golden_apple\",count:7\}\}")
+    let all_there = t.count("type=item")
+    t.s.want(sevens == 3 and all_there == 3, "a chest's changed: {sevens} of {all_there} are 7 golden apples")
+
+    let bare = t.after(CHEST, "breaks remove")
+    t.said("a chest's taken away", bare, [
+        "lowest 1 CHEST false false now CHEST false", "removed ITEM PLUGIN", "monitor 1 CHEST false true now CHEST false",
+        "lowest 3 APPLE false false now AIR false", "removed ITEM PLUGIN", "monitor 3 APPLE false true now AIR false",
+        "lowest 2 STICK false false now AIR false", "removed ITEM PLUGIN", "monitor 2 STICK false true now AIR false", String(gives),
+    ])
+    t.lies("a chest's taken away", [])
+
+    // Not recorded from here on. What's put in the chest as its own item is told of is in it as it breaks.
+    let filled = t.after(CHEST, "breaks fills")
+    t.said("filled in between", filled, all_of([both("1 CHEST", "CHEST"), both("3 APPLE", "AIR"), both("2 STICK", "AIR"), both("4 DIAMOND", "AIR"), [String(gives)]]))
+    t.lies("filled in between", [(1, "chest"), (3, "apple"), (2, "stick"), (4, "diamond")])
+
+    // A listener that fails keeps nothing away.
+    let failed = t.after(CHEST, "breaks throws")
+    t.s.want(failed.filter(|l| l.starts_with("monitor ")).len() == 3 and failed[failed.len() - 1] == gives, "a listener fails: {failed}")
+    t.lies("a listener fails", [(1, "chest"), (3, "apple"), (2, "stick")])
+    t.s.whole.clear()
+
+    // What a listener puts where the block was stays.
+    let planted = t.after(CHEST, "breaks plants")
+    t.s.want(planted.len() == 7, "a block in its place: {planted}")
+    t.is_block("a block in its place", 2, "gold_block")
+    t.lies("a block in its place", [(1, "chest"), (3, "apple"), (2, "stick")])
+
+    // A stack falls in parts, drawn once: the very ones that were told of lie there.
+    let parts = t.after("barrel\{Items:[\{Slot:5b,id:\"minecraft:cobblestone\",count:64\}]\}", "breaks counts")
+    let ids = parts.filter(|l| l.starts_with("id ")).map(|l| l[3..].copy())
+    var stones = 0
+    for l in parts { if l.starts_with("monitor ") and l.contains(" COBBLESTONE ") { stones += i32.parse(l.split(" ")[1]) ?? 0 } }
+    t.s.want(stones == 64 and ids.len() >= 4, "in parts: {stones} stones told of, {ids.len()} items")
+    var found = 0
+    for id in ids { if answer_fast(mut t.s.rig, "execute if entity {id}").contains("passed") { found += 1 } }
+    let lying = t.count("type=item")
+    t.s.want(found == i32.wrap(ids.len()) and lying == found, "in parts: {ids.len()} told of, {found} of them there and {lying} items in all")
+
+    // Both halves of a large chest in one call.
+    for l in ["fill 2 -60 0 3 -60 0 air strict", "kill @e[type=minecraft:item]", "setblock 2 -60 0 chest[facing=north,type=left]\{Items:[\{Slot:0b,id:\"minecraft:apple\",count:3\}]\} strict", "setblock 3 -60 0 chest[facing=north,type=right]\{Items:[\{Slot:0b,id:\"minecraft:stick\",count:2\}]\} strict"] { t.s.rig.console(l) }
+    t.s.rig.tick_n(2)
+    let halves = t.plays("pair")
+    t.s.want(halves.filter(|l| l.starts_with("monitor ")).len() == 4 and halves[halves.len() - 1] == "gives true", "both halves: {halves}")
+    let (chests, items) = (t.count("type=item,nbt=\{Item:\{id:\"minecraft:chest\"\}\}"), t.count("type=item"))
+    t.s.want(chests == 2 and items == 4, "both halves: {chests} chests among {items} items")
+
+    // Loot that's yet to be rolled is told of as it falls.
+    let loot = t.after("chest\{LootTable:\"minecraft:chests/spawn_bonus_chest\"\}", "breaks look")
+    let at = loot.position(|l| l == gives) ?? 0
+    let fell = t.count("type=item")
+    t.s.want(at == 2 and loot.len() > 5 and loot[3..].all(|l| l.contains("now AIR")), "loot to come: {loot}")
+    t.s.want(fell * 2 == i32.wrap(loot.len()) - 1, "loot to come: {fell} items lie there, of {loot.len() - 1} lines")
+
+    // With the rule off it drops nothing and spills what it holds.
+    t.s.rig.console("gamerule minecraft:block_drops false")
+    let ruled = t.after(CHEST, "breaks look")
+    t.said("nothing drops", ruled, all_of([both("3 APPLE", "AIR"), both("2 STICK", "AIR"), [String(gives)]]))
+    t.lies("nothing drops", [(3, "apple"), (2, "stick")])
+    t.s.rig.console("gamerule minecraft:block_drops true")
+
+    // An item no plugin may give: then all of it falls as if nothing had been told.
+    let bound = t.after(CHEST, "breaks binds")
+    t.s.want(bound.contains(gives), "an item nobody may give: {bound}")
+    t.is_block("an item nobody may give", 2, "air")
+    let whole = t.count("type=item")
+    t.s.want(whole == 3, "an item nobody may give: {whole} items")
+
+    // The barrel is told of in the call. What it holds is more than an answer holds, so it's told of after the call, and falls once.
+    _ = t.after("barrel", "breaks cancel")
+    t.s.rig.console("setblock 2 -60 0 barrel")
+    let long = "x".repeat(45000)
+    for i in 0..26 { t.s.rig.console("item replace block 2 -60 0 container.{i} with stone[custom_data=\{a:\"{i}{long}\"\}]") }
+    t.s.rig.tick_n(1)
+    let most = t.plays("breaks look")
+    let first = most.position(|l| l == gives) ?? 99
+    t.s.want(first == 2 and most[1].contains("BARREL") and most.len() == 1 + 27 * 2, "more than fits: {first} of {most.len()} lines")
+    let heavy = t.count("type=item")
+    t.s.want(heavy == 27, "more than fits: {heavy} items")
+
+    // Something came into the chest after it was told of, here out of a dropper that was set off in the same call. Then what's really in it falls,
+    // and nothing of what was told.
+    t.s.rig.console("setblock 1 -60 0 dropper[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:diamond\",count:1\}]\}")
+    let late = t.after(CHEST, "dropper")
+    let early = late.filter(|l| l.starts_with("id ")).map(|l| l[3..].copy())
+    var doubled = 0
+    for id in early { if answer_fast(mut t.s.rig, "execute if entity {id}").contains("passed") { doubled += 1 } }
+    t.s.want(early.len() == 3 and doubled == 0, "more came in: {early.len()} told of early, {doubled} of them there: {late}")
+    t.lies("more came in", [(1, "chest"), (3, "apple"), (2, "stick"), (1, "diamond")])
+    t.s.rig.console("setblock 1 -60 0 air")
+
+    // The block is another by the time it breaks.
+    t.s.rig.console("setblock 2 -61 0 farmland")
+    let grown = t.after("wheat[age=0]", "grown")
+    let seeds = grown.filter(|l| l.starts_with("id ")).map(|l| l[3..].copy())
+    let is_there = seeds.len() == 1 and answer_fast(mut t.s.rig, "execute if entity {seeds[0]}").contains("passed")
+    let sown = t.count("type=item")
+    t.s.want(seeds.len() == 1 and not is_there and sown >= 1, "it grew: {seeds.len()} told of early, there {is_there}, {sown} items: {grown}")
+    t.s.rig.console("setblock 2 -61 0 grass_block")
+
+    // The call is stopped with the list half told: the block stands with all it held.
+    if let d = mut t.s.rig.server.driver.value {
+        d.host.settings.paper_end_ns = 700 * 1000000
+        for i in 0..d.host.plugins.len() {
+            d.host.plugins[i].guard.budgets.tick_ms = 300
+            d.host.plugins[i].guard.budgets.hold_ms = 300
+        }
+    }
+    let stuck = t.after(CHEST, "breaks hangs")
+    t.s.want(stuck.contains("monitor 1 CHEST false false now CHEST false") and not stuck.contains(gives), "stopped in between: {stuck}")
+    t.is_block("stopped in between", 2, "chest")
+    let kept = answer_fast(mut t.s.rig, "data get block 2 -60 0 Items")
+    t.s.want(kept.contains("apple") and kept.contains("stick"), "stopped in between: {kept}")
+    t.lies("stopped in between", [])
+
+    t.s.stop()
+    t.s.faults.clear()
+    t.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
