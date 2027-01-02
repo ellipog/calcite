@@ -1,14 +1,14 @@
 module jrt.messaging
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{CHANNEL_NAME_TOO_LONG_EXCEPTION, CHANNEL_NOT_REGISTERED_EXCEPTION, CRAFT_PLAYER, CRAFT_WORLD, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, LINKED_HASH_SET, MESSAGE_TOO_LARGE_EXCEPTION, OUTGOING_CHANNEL, PLAYER_REGISTER_CHANNEL_EVENT, PLAYER_UNREGISTER_CHANNEL_EVENT, PLUGIN_MESSAGE_LISTENER_REGISTRATION, RESERVED_CHANNEL_EXCEPTION, STANDARD_MESSENGER}
+import jrt.classes.{CHANNEL_NAME_TOO_LONG_EXCEPTION, CHANNEL_NOT_REGISTERED_EXCEPTION, CRAFT_PLAYER, CRAFT_WORLD, HASH_SET, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LINKED_HASH_SET, MESSAGE_TOO_LARGE_EXCEPTION, OUTGOING_CHANNEL, PLAYER_REGISTER_CHANNEL_EVENT, PLAYER_UNREGISTER_CHANNEL_EVENT, PLUGIN_MESSAGE_LISTENER_REGISTRATION, RESERVED_CHANNEL_EXCEPTION, STANDARD_MESSENGER}
 import jrt.events.{full_name, new_event}
 import jrt.game.{add_to, listed, log_thrown, need, set_listed}
 import jrt.happenings.{Happening}
 import jrt.object.{new_table, same, table_entries, table_put}
 import jrt.outside.{Uuid}
 import jrt.player_events.{tell}
-import jrt.players.{everyone, player_ref, uuid_of}
+import jrt.players.{ADDED_CHANNELS, REMOVED_CHANNELS, everyone, player_ref, uuid_of}
 import jrt.scheduler.{plugin_name}
 import jrt.throwable.{init_message}
 import jrt.vm.{Vm}
@@ -35,6 +35,7 @@ const LISTENER: usize = 2
 
 const LONGEST_CHANNEL: usize = 32767
 const LONGEST_MESSAGE: usize = 1048576
+const MOST_PLAYER_CHANNELS: usize = 128
 const CHANNEL_TOO_LONG: str = "Attempted to send a Plugin Message to a channel that was too large. The maximum length a channel may be is 32767 chars"
 const MESSAGE_TOO_LONG: str = "Attempted to send a plugin message that was too large. The maximum length a plugin message may be is 1048576 bytes"
 
@@ -546,12 +547,126 @@ fn recipients(vm: mut Vm, this: Ref) -> List<Uuid> ! Thrown {
     return out
 }
 
+fn recipient_players(vm: mut Vm, this: Ref) -> List<Ref> ! Thrown {
+    if vm.is_a(this, CRAFT_PLAYER) {
+        return [this]
+    }
+    let world: String? = if vm.is_a(this, CRAFT_WORLD) { some(try id_of(vm, this)) } else { none }
+    var out: List<Ref> = []
+    for p in everyone(mut vm) {
+        let who = try uuid_of(vm, p)
+        let is_there = if let w = world { if let at = vm.host.place_of(who) { at.world == w } else { false } } else { true }
+        if is_there {
+            out.push(p)
+        }
+    }
+    return out
+}
+
+fn channel_texts(vm: Vm, list: Ref) -> List<String> {
+    if list == NULL {
+        return []
+    }
+    var out: List<String> = []
+    for item in listed(vm, list) {
+        if let ok(t) = vm.text(item) {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+fn list_add_name(vm: mut Vm, player: Ref, slot: usize, name: String) {
+    var list = vm.peek_r(player, slot)
+    if list == NULL {
+        list = vm.new_list([])
+        vm.put_r(player, slot, list)
+    }
+    if not channel_texts(vm, list).contains(name) {
+        let held = vm.new_text(name.copy())
+        add_to(mut vm, list, held)
+    }
+}
+
+fn list_remove_name(vm: mut Vm, player: Ref, slot: usize, name: String) {
+    let list = vm.peek_r(player, slot)
+    if list == NULL {
+        return
+    }
+    var kept: List<Ref> = []
+    for item in listed(vm, list) {
+        if (if let ok(t) = vm.text(item) { t } else { String() }) != name {
+            kept.push(item)
+        }
+    }
+    set_listed(mut vm, list, kept)
+}
+
+fn player_channels(vm: Vm, player: Ref) -> List<String> ! Thrown {
+    let who = try uuid_of(vm, player)
+    let removed = channel_texts(vm, vm.peek_r(player, REMOVED_CHANNELS))
+    var out: List<String> = []
+    for name in vm.host.channels_of(who) {
+        if not removed.contains(name) and not out.contains(name) {
+            out.push(name.copy())
+        }
+    }
+    for name in channel_texts(vm, vm.peek_r(player, ADDED_CHANNELS)) {
+        if not out.contains(name) {
+            out.push(name.copy())
+        }
+    }
+    return out
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftPlayer.addChannel(Ljava/lang/String;)V
+pub fn add_channel(vm: mut Vm, this: Ref, channel: Ref) ! Thrown {
+    try vm.not_null(this)
+    let current = try player_channels(vm, this)
+    if current.len() >= MOST_PLAYER_CHANNELS {
+        let given = if channel == NULL { String("null") } else { try vm.text(channel) }
+        fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Cannot register channel '{given}'. Too many channels registered!")
+    }
+    let name = try checked(mut vm, channel)
+    if current.contains(name) {
+        return
+    }
+    list_remove_name(mut vm, this, REMOVED_CHANNELS, name)
+    let who = try uuid_of(vm, this)
+    if not vm.host.channels_of(who).contains(name) {
+        list_add_name(mut vm, this, ADDED_CHANNELS, name)
+    }
+    let event = new_event(mut vm, PLAYER_REGISTER_CHANNEL_EVENT, this)
+    let text = vm.new_text(heard_as(name))
+    vm.put_r(event, 2, text)
+    _ = tell(mut vm, event)
+}
+
+//@ org/bukkit/craftbukkit/entity/CraftPlayer.removeChannel(Ljava/lang/String;)V
+pub fn remove_channel(vm: mut Vm, this: Ref, channel: Ref) ! Thrown {
+    try vm.not_null(this)
+    let name = try checked(mut vm, channel)
+    let current = try player_channels(vm, this)
+    if not current.contains(name) {
+        return
+    }
+    list_remove_name(mut vm, this, ADDED_CHANNELS, name)
+    let who = try uuid_of(vm, this)
+    if vm.host.channels_of(who).contains(name) {
+        list_add_name(mut vm, this, REMOVED_CHANNELS, name)
+    }
+    let event = new_event(mut vm, PLAYER_UNREGISTER_CHANNEL_EVENT, this)
+    let text = vm.new_text(heard_as(name))
+    vm.put_r(event, 2, text)
+    _ = tell(mut vm, event)
+}
+
 //@ org/bukkit/plugin/messaging/PluginMessageRecipient.getListeningPluginChannels()Ljava/util/Set;
 pub fn listening(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     try vm.not_null(this)
     var names: List<Ref> = []
-    for who in try recipients(mut vm, this) {
-        for name in vm.host.channels_of(who) {
+    for p in try recipient_players(mut vm, this) {
+        for name in try player_channels(vm, p) {
             names.push(vm.new_text(heard_as(name)))
         }
     }
@@ -563,9 +678,12 @@ pub fn listening(vm: mut Vm, this: Ref) -> Ref ! Thrown {
 //@on client_channels org/bukkit/event/player/PlayerRegisterChannelEvent org/bukkit/event/player/PlayerUnregisterChannelEvent
 pub fn channels_changed(vm: mut Vm, e: Happening) {
     let who = e.player(vm, "player") else return
-    let class = if e.flag("added") { PLAYER_REGISTER_CHANNEL_EVENT } else { PLAYER_UNREGISTER_CHANNEL_EVENT }
+    let added = e.flag("added")
+    let class = if added { PLAYER_REGISTER_CHANNEL_EVENT } else { PLAYER_UNREGISTER_CHANNEL_EVENT }
     for name in e.texts("channels") {
         let player = player_ref(mut vm, who)
+        list_remove_name(mut vm, player, ADDED_CHANNELS, name)
+        list_remove_name(mut vm, player, REMOVED_CHANNELS, name)
         let event = new_event(mut vm, class, player)
         let text = vm.new_text(heard_as(name))
         vm.put_r(event, 2, text)
