@@ -1,0 +1,230 @@
+module test.waypoint_joins
+
+// Players go on walking while others join. Nobody on the locator bar can be linked to someone who joins
+// until that one's first tick, and until then each move of everyone else looked at every pair, which
+// took nearly all of the tick with 800 players on. Now only the links that are missing are looked at.
+// West, Near and Far walk about while others join beside them, alone and two at once, and stand, walk,
+// sneak, spectate and leave. Every waypoint each client is told is the same, in the same order, as with
+// every pair looked at.
+
+import std.crypto.{RsaKey}
+import protocol.configuration.{ServerboundFinishConfiguration}
+import protocol.ids.{packet_names}
+import protocol.play.{ON_GROUND, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerInput}
+import protocol.state.{Bound, State}
+import protocol.wire.{Writer}
+import test.support.hostile.{Rig, Vanilla, chunks_received, hex, load_vanilla_data, named, one_player, packet, stopped}
+
+const WEST: usize = 0
+const NEAR: usize = 1
+const FAR: usize = 2
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+struct Part {
+    label: String
+    told: List<String>
+    quick: u64
+    every: u64
+}
+
+struct Run {
+    rig: Rig
+    names: List<String>
+    parts: List<Part> = List<Part>()
+    // Those whose client hasn't accepted where they spawn yet.
+    entering: List<usize> = List<usize>()
+}
+
+impl Run {
+    fn step(mut self, c: usize, dx: f64, dz: f64) {
+        let (x, y, z) = self.rig.clients[c].at
+        self.rig.clients[c].at = (x + dx, y, z + dz)
+        self.rig.send(c, packet(ServerboundMovePlayerPos { x: x + dx, y: y, z: z + dz, flags: ON_GROUND }, State.Play))
+        self.rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+    }
+
+    fn tick(mut self) {
+        self.rig.tick()
+        for c in 0..self.rig.clients.len() {
+            if self.rig.clients[c].state == State.Play and not self.rig.clients[c].closed and not self.entering.contains(c) {
+                self.rig.accept_pending(c)
+            }
+        }
+    }
+
+    // The three take a step each and the tick goes by: inside a block, a block, a few and a chunk.
+    fn walk(mut self, steps: List<f64>) {
+        for dx in steps {
+            for c in [WEST, NEAR, FAR] {
+                self.step(c, dx, dx * 0.5)
+            }
+            self.tick()
+        }
+    }
+
+    // `name` connects and is ready to play.
+    fn ready(mut self, name: str) -> usize {
+        let at = self.rig.configure(String(name))
+        self.rig.clients[at].play_bytes = some(List<(i32, List<u8>)>())
+        return at
+    }
+
+    // Those who are ready start to play in one tick, in which West moves before them and Near and Far
+    // after, as they all do in the ticks until they've accepted where they are and loaded.
+    fn enter(mut self, who: List<usize>) {
+        self.entering = who.copy()
+        self.step(WEST, 1.0, 0.0)
+        for at in who {
+            self.rig.clients[at].state = State.Play
+            self.rig.send(at, packet(ServerboundFinishConfiguration {}, State.Configuration))
+        }
+        self.step(NEAR, 0.1, 0.0)
+        self.step(FAR, 1.0, 0.0)
+        self.tick()
+        self.walk([1.0, 0.1])
+        self.entering.clear()
+        for at in who {
+            self.rig.accept_pending(at)
+            self.rig.send(at, named(String("player_loaded"), Writer.new()))
+            self.rig.send(at, chunks_received())
+        }
+        self.walk([-1.0, -0.1])
+    }
+
+    fn leave(mut self, at: usize) {
+        let conn = self.rig.clients[at].conn
+        self.rig.net.close(conn)
+        self.rig.clients[at].closed = true
+        self.rig.settle()
+    }
+
+    // What everyone's been told since the last part.
+    fn note(mut self, label: str) {
+        var told = List<String>()
+        for c in 0..self.rig.clients.len() {
+            let sent = self.rig.clients[c].play_bytes.replace(List<(i32, List<u8>)>()) ?? List<(i32, List<u8>)>()
+            for (id, body) in sent {
+                if self.names[usize.wrap(id)] == "waypoint" {
+                    told.push("{self.rig.clients[c].name} {hex(body)}")
+                }
+            }
+        }
+        self.parts.push(Part { label: String(label), told: told, quick: self.rig.server.waypoint_fast_looks, every: self.rig.server.waypoint_full_looks })
+        self.rig.server.waypoint_fast_looks = 0
+        self.rig.server.waypoint_full_looks = 0
+    }
+}
+
+fn ran(v: Vanilla, rsa: RsaKey, quick: bool) -> List<Part> {
+    var made = one_player(v, rsa, "waypoint-joins-{quick}", String("West"), true).0
+    made.server.waypoint_fast_enabled = quick
+    // Each quick look is also compared with one at every pair.
+    made.server.check_entities(true)
+    _ = made.join(String("Near"))
+    _ = made.join(String("Far"))
+    var r = Run { rig: made, names: packet_names(State.Play, Bound.Clientbound) }
+    for command in ["gamerule random_tick_speed 0", "difficulty peaceful", "gamemode survival @a", "tp West 0.5 -60 0.5", "tp Near 10.5 -60 8.5", "tp Far 700.5 -60 0.5"] {
+        r.rig.console(String(command))
+    }
+    for _ in 0..4 {
+        r.tick()
+    }
+    r.walk([1.0, -1.0])
+    for c in [WEST, NEAR, FAR] {
+        r.rig.clients[c].play_bytes = some(List<(i32, List<u8>)>())
+    }
+    r.note("before anyone joins")
+
+    // One who stands still, whom only the others' moves link.
+    let still = r.ready("Still")
+    r.enter([still])
+    r.walk([1.0, 3.0, 8.0, -8.0, -3.0, -1.0])
+    r.note("one joins and stands")
+
+    // One who walks at once, so their own move links them to all.
+    let brisk = r.ready("Brisk")
+    r.enter([brisk])
+    for dx in [0.1, 1.0, 5.0, -5.0] {
+        r.step(brisk, dx, 0.0)
+        r.walk([dx])
+    }
+    r.note("one joins and walks")
+
+    // Two in the same tick, who have no link to each other either.
+    let (one, two) = (r.ready("One"), r.ready("Two"))
+    r.enter([one, two])
+    r.step(two, 1.0, 0.0)
+    r.walk([1.0])
+    r.step(one, 0.1, 0.0)
+    r.walk([-1.0])
+    r.note("two join at once")
+
+    // One leaves in the tick another comes.
+    let next = r.ready("Next")
+    r.leave(one)
+    r.enter([next])
+    r.step(next, 1.0, 1.0)
+    r.walk([1.0, -1.0])
+    r.note("one leaves as another joins")
+
+    // Far off, where they're told of by the way to them and by their chunk.
+    let out = r.ready("Out")
+    r.enter([out])
+    r.rig.console("tp Out 300.5 -60 -500.5")
+    r.walk([1.0, 20.0, -20.0])
+    r.step(out, 4.0, 4.0)
+    r.walk([-1.0])
+    r.note("one joins and goes far off")
+    check(r.parts.all(|p| p.every == 0 or not quick), "a move looked at every pair: {r.parts.map(|p| p.every)}")
+
+    // Beside those whose own moves do look at every pair.
+    r.rig.console("gamemode spectator Two")
+    r.rig.send(brisk, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    r.tick()
+    let last = r.ready("Last")
+    r.enter([last])
+    r.step(last, 1.0, 0.0)
+    r.step(two, 1.0, 0.0)
+    r.step(brisk, 0.2, 0.0)
+    r.walk([1.0, -1.0])
+    r.rig.console("gamemode survival Two")
+    r.rig.send(brisk, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    r.tick()
+    r.step(last, -1.0, 0.0)
+    r.walk([1.0, -1.0])
+    r.note("one joins as others sneak and spectate")
+
+    // Two stop spectating at once and stand still, so the next move of each of the others links them to
+    // both, in the order they came.
+    for mode in ["spectator", "survival"] {
+        r.rig.console("gamemode {mode} Two")
+        r.rig.console("gamemode {mode} Next")
+        r.walk([1.0, -1.0])
+    }
+    r.note("two stop spectating")
+    stopped(mut r.rig)
+    return r.parts
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    let want = ran(v, rsa, false)
+    let got = ran(v, rsa, true)
+    check(got.len() == want.len(), "{got.len()} parts, not {want.len()}")
+    for i in 0..got.len() {
+        let label = got[i].label.copy()
+        check(not want[i].told.is_empty() or i == 0, "part {i}, {label}: nobody was told anything")
+        check(got[i].told.len() == want[i].told.len(), "part {i}, {label}: {got[i].told.len()} waypoints told, not {want[i].told.len()}")
+        for j in 0..got[i].told.len() {
+            check(got[i].told[j] == want[i].told[j], "part {i}, {label}, {j}: {got[i].told[j]}, not {want[i].told[j]}")
+        }
+        check(want[i].quick == 0, "part {i}, {label}: a quick look with the quick ways off")
+    }
+    println("ok")
+}
