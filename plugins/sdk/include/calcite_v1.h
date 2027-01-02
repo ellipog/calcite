@@ -4419,12 +4419,13 @@ CALCITE_V1_IMPORT("world_guards_set") int32_t calcite_v1_world_guards_set(uint64
  * `world_edit_read`. The server's changes show the plugin and `actor` as their cause. An edit
  * still running when the server stops isn't finished later, and one whose undo rows find no more
  * room stops there. Set bit 30 of `flags` to be able to undo either as far as it got. An edit with
- * that bit also stops if its plugin is turned off. An edit that keeps undo leaves a block in place
- * and counts a failure if it can't write the block entity's NBT. Only with bit 30 does it also
- * skip a block or entity and count a failure if the undo row and its 64-byte page header would
- * exceed 1 MiB. Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in
- * the world, and `bad_argument` for malformed rows, an unknown block state or a height outside the
- * world. (ID 261)
+ * that bit also stops if its plugin is turned off. While its rows have no room, it waits up to a
+ * minute for the plugin to read on. An edit that keeps undo leaves a block in place and counts a
+ * failure if it can't write the block entity's NBT. Only with bit 30 does it also skip a block or
+ * entity and count a failure if the undo row and its 64-byte page header would exceed 1 MiB.
+ * Returns `budget_exceeded` with 64 MiB of this plugin's edits and undo rows held in the world,
+ * and `bad_argument` for malformed rows, an unknown block state or a height outside the world. (ID
+ * 261)
  */
 CALCITE_V1_IMPORT("world_edit") int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int32_t rate, int64_t actor_most, int64_t actor_least, const uint8_t* rows_ptr, size_t rows_len, int64_t* out);
 /* How far one of this plugin's edits has got and, once it has ended, the rows that undo it, the

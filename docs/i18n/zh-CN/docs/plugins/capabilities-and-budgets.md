@@ -66,9 +66,9 @@ grant = ["pause_hold"]
 | 带有 [live 实例](live-instance.md#limits)的插件的每次调用，上面两行的调用、世界生成、原始数据包帧、`on_load` 和 `on_unload` 除外 | 除 tick 预算外，每次调用 5 秒，或 `crash-hang-seconds` 或 `max-tick-time` 的五分之一（取较短者）。实例的 `start` 有双倍时间。 |
 | `on_load`、`on_unload`、`on_reload`，以及 `"server_started"` 和 `"server_stopping"` 处理函数 | 5 秒 |
 
-插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。消息和只运行一次的任务不会丢失：它们会[等到下一个 tick](tasks-and-messages.md#messages)。
+插件在某个 tick 中的调用用完 tick 预算后，它在该 tick 中之后的调用会被跳过，不算故障。消息、只运行一次的任务和[异步操作](async-io.md)的结果不会丢失：它们会[等到下一个 tick](tasks-and-messages.md#messages)。
 
-服务器的 tick 截止时间与插件预算是两回事。它不适用于在控制台输入或通过 RCON 发送的命令，这些命令即使在延迟的 tick 中也会执行。如果插件尚未用完预算，调用就因 tick 截止而中止，宿主会丢弃该调用尚未应用的效果。中止不计为故障，也不会禁用插件；回放会在记录的位置中止调用。日志会写明插件和处理函数，每个处理函数最多每分钟一次。需要更长时间的插件可以申请 `hold_tick`。在跟不上进度的服务器上，插件仍可使用每个 tick 最初的十分之一，即每秒 20 tick 时为 5 毫秒。可以取消事件的处理函数不受此截止时间限制，在延迟的 tick 中也会被调用；`Observe` 处理函数则受限制。插件自己的预算仍然有效：用完后，它的处理函数会被跳过，它们本可取消的事情就会发生，除非起因是玩家发来的数据包。
+服务器的 tick 截止时间与插件预算是两回事。它不适用于在控制台输入或通过 RCON 发送的命令，这些命令即使在延迟的 tick 中也会执行。如果插件尚未用完预算，调用就因 tick 截止而中止，宿主会丢弃该调用尚未应用的效果。消息或只运行一次的任务随后会在下一个 tick 中[再运行一次](tasks-and-messages.md#messages)。中止不计为故障，也不会禁用插件；回放会在记录的位置中止调用。日志会写明插件和处理函数，每个处理函数最多每分钟一次。需要更长时间的插件可以申请 `hold_tick`。在跟不上进度的服务器上，插件仍可使用每个 tick 最初的十分之一，即每秒 20 tick 时为 5 毫秒。可以取消事件的处理函数不受此截止时间限制，在延迟的 tick 中也会被调用；`Observe` 处理函数则受限制。插件自己的预算仍然有效：用完后，它的处理函数会被跳过，它们本可取消的事情就会发生，除非起因是玩家发来的数据包。
 
 管理员在 `calcite.properties` 中用 `plugin-tick-budget-ms`（1 到 1000）、`plugin-call-wait-ms`（50 到 10000）和 `plugin-worldgen-budget-ms`（1 到 60000）设置默认值，并在 `plugins/capabilities.toml` 中设置单个插件的值，其中 `tick-budget-ms` 最高为 60000，`wait-ms` 为 50 到 10000，`worldgen-budget-ms` 最高为 600000：
 

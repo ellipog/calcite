@@ -50,7 +50,7 @@ pub fn loaded(ctx: GlobalCtx, r: IoResult) ! AbiError {
 
 ## 调用 {#the-calls}
 
-每个发起工作的调用都接受一个回调编号（如 `Loaded.callback()`），并立即返回一个 `AsyncOp`。结果在之后某个游戏刻开始时，以调用该 `@io` 处理函数的形式返回，格式为 NBT 复合标签：`ok`，然后是 HTTP 的 `status`、`headers` 和 `body`，文件和套接字消息的 `data`，SQL 的 `rows`，或 `ok` 为 false 时的 `error`。`IoResult` 会读取它，正文放在 `data` 中。表中列出了封装每个调用的 `kit` 函数。
+每个发起工作的调用都接受一个回调编号（如 `Loaded.callback()`），并立即返回一个 `AsyncOp`。结果在之后某个游戏刻开始时，以调用该 `@io` 处理函数的形式返回，格式为 NBT 复合标签：`ok`，然后是 HTTP 的 `status`、`headers` 和 `body`，文件和套接字消息的 `data`，SQL 的 `rows`，或 `ok` 为 false 时的 `error`。`IoResult` 会读取它，正文放在 `data` 中。如果结果到达时插件在该 tick 中已没有时间，它会等到下一个 tick，并排在较新的结果之前。套接字消息在整个服务器上最多可有 1,024 条、共 8 MiB 这样等待。超出的会被丢弃，并记入日志。表中列出了封装每个调用的 `kit` 函数。
 
 只有全局实例可以启动 `async_udp_listen`。其余调用在全局回调和区域回调中都可以使用。缺少相应能力时，发起调用以 `missing_capability` 失败；插件有 256 个操作正在进行时，以 `denied` 失败。设为 `require-trusted-plugins=true` 时，`files` 和 `sqlite` 仍在申请后即授予，但 `net_http`、`sockets` 和 `udp_listen` 需要管理员在 `plugins/capabilities.toml` 中授予。
 
