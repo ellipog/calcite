@@ -4992,4 +4992,20 @@ int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world) {
     return t->world_regenerate(t->host, ctx, world);
 }
 
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 619u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_game_rule) + sizeof(t->world_set_game_rule) || t->world_set_game_rule == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_game_rule(t->host, ctx, world, rule_ptr, rule_len, value_ptr, value_len);
+}
+
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 620u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_border_effects) + sizeof(t->world_set_border_effects) || t->world_set_border_effects == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_border_effects(t->host, ctx, world, distance, ticks, buffer, damage);
+}
+
 #endif

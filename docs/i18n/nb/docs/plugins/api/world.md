@@ -703,7 +703,7 @@ Resultat: [`layout:WorldState`](types.md#worldstate). Verdenens tilstand.
 
 ## world_game_rule
 
-Leser en spillregel i en innlastet verden. Verdenene deler reglene, men `pvp` og `spawn_mobs` gir det `world_set_pvp` og `world_set_spawning` har satt for denne verdenen. Gir `not_found` for en regel serveren ikke har, eller en regel der eksperimentet er slått av, `stale_handle` for en verden som ikke er lastet inn, `pending` for en som fortsatt åpnes, `io_error` for en som ikke kunne åpnes, `bad_handle` for et handle som ikke tilhører en verden, og `wrong_phase` mens pluginen lastes.
+Leser en spillregel i en innlastet verden. For `pvp`, `spawn_mobs` og `natural_health_regeneration` får du verdien for denne verdenen hvis en plugin har satt den. Gir `not_found` for en regel serveren ikke har, eller en regel der eksperimentet er slått av, `stale_handle` for en verden som ikke er lastet inn, `pending` for en som fortsatt åpnes, `io_error` for en som ikke kunne åpnes, `bad_handle` for et handle som ikke tilhører en verden, og `wrong_phase` mens pluginen lastes.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1009,5 +1009,47 @@ int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Pluginens dynamiske Anvil-verden. |
+
+Returnerer 0 når kallet lykkes.
+
+## world_set_game_rule
+
+Lagrer regelen ved slutten av tikket bare for denne dimensjonen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Innlastet verden. |
+| `rule` | `str` | Bare `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` eller tom for å arve. |
+
+Returnerer 0 når kallet lykkes.
+
+## world_set_border_effects
+
+Setter varsler og skade sammen. Verdiene må være endelige og ikke negative.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Innlastet verden. |
+| `distance` | `i32` | Varselavstand i blokker. |
+| `ticks` | `i32` | Varseltid i tikk. |
+| `buffer` | `f64` | Trygg avstand utenfor i blokker. |
+| `damage` | `f64` | Skade per blokk utover dette. |
 
 Returnerer 0 når kallet lykkes.

@@ -185,7 +185,7 @@ Poniższe funkcje odczytują dane dowolnego wczytanego świata. Możesz je wywo�
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
 | `world_state(world)` | Zwraca strukturę `WorldState` zawierającą wskazanie zegara `time`, bieżący dzień `day`, długość dnia `day_length`, fazę Księżyca `moon_phase`, poziom trudności `difficulty` i bity `WORLD_FLAG_` informujące m.in. o deszczu, burzy, PvP i pojawianiu się mobów. | `stale_handle`, jeśli świat nie jest wczytany, `pending`, jeśli trwa jego otwieranie, i `io_error`, jeśli nie udało się go otworzyć. `bad_handle`, jeśli uchwyt nie wskazuje na świat. `wrong_phase` podczas wczytywania wtyczki. |
-| `world_game_rule(world, rule)` | Zwraca wartość reguły w postaci wyświetlanej przez `/gamerule`, czyli `true`, `false` lub liczbę. Jeśli wtyczka ustawiła `pvp` i `spawn_mobs` dla danego świata, funkcja zwraca jego własne wartości. | Jak wyżej, a także `not_found`, jeśli serwer nie zna danej reguły. |
+| `world_game_rule(world, rule)` | Zwraca wartość reguły w postaci wyświetlanej przez `/gamerule`, czyli `true`, `false` lub liczbę. Dla `pvp`, `spawn_mobs` i `natural_health_regeneration` zwraca wartość ustawioną przez wtyczkę dla danego świata, jeśli taka istnieje. | Jak wyżej, a także `not_found`, jeśli serwer nie zna danej reguły. |
 
 Obie funkcje uwzględniają zmiany wprowadzone w tym samym wywołaniu za pomocą poniższych funkcji. Wyjątkiem jest faza Księżyca, która zmienia się dopiero po zastosowaniu nowego czasu. Flaga `WORLD_FLAG_TIME_RUNNING` pozostaje ustawiona również podczas `/tick freeze`. Moduł `calcite.worlds` ułatwia sprawdzanie typowych warunków na podstawie tych danych.
 
@@ -206,6 +206,8 @@ Funkcje zmieniające ustawienia działają w instancji globalnej dla dowolnego w
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | Określa, czy gracze mogą w tym świecie zadawać sobie nawzajem obrażenia. | `stale_handle`. |
+| `world_set_game_rule(world, "natural_health_regeneration", value)` | Zmienia naturalną regenerację. Pusta wartość przywraca dziedziczenie. | `not_found`, `bad_argument` |
+| `world_set_border_effects(world, distance, ticks, buffer, damage)` | Ustawia odległość i czas ostrzeżenia, margines oraz obrażenia za blok. | `bad_argument` |
 | `world_set_spawning(world, enabled)` | Określa, czy w tym świecie pojawiają się moby. | `stale_handle`. |
 | `world_set_difficulty(world, difficulty)` | Ustawia poziom trudności. 0 oznacza pokojowy, 1 łatwy, 2 normalny, a 3 trudny. | `bad_argument` dla innej liczby. |
 | `world_set_time(world, ticks)` | Ustawia domyślny zegar świata. Od tej chwili świat ma własny czas, który można też zmieniać poleceniem `/time` wykonanym w tym świecie. | `bad_argument` dla ujemnej liczby ticków. `unsupported` dla świata bez zegara. |

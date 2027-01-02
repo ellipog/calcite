@@ -185,7 +185,7 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `world_state(world)` | 一个 `WorldState`：时钟的 `time`、所处的天数 `day`、一天的长度 `day_length`、月相 `moon_phase`、难度 `difficulty`，以及表示下雨、打雷、PvP、生物生成等的 `WORLD_FLAG_` 位。 | 世界未加载时返回 `stale_handle`，仍在打开时返回 `pending`，未能打开时返回 `io_error`。句柄不是世界的句柄时返回 `bad_handle`。插件加载期间返回 `wrong_phase`。 |
-| `world_game_rule(world, rule)` | 规则的值，与 `/gamerule` 显示的一致：`true`、`false` 或数字。插件为该世界设置过 `pvp` 和 `spawn_mobs` 时，返回该世界自己的值。 | 同上，服务器没有该规则时还会返回 `not_found`。 |
+| `world_game_rule(world, rule)` | 规则的值，与 `/gamerule` 显示的一致：`true`、`false` 或数字。如果插件为该世界设置了 `pvp`、`spawn_mobs` 或 `natural_health_regeneration`，则返回该世界对应的值。 | 同上，服务器没有该规则时还会返回 `not_found`。 |
 
 两者都已反映同一次调用中通过下面的调用所做的更改，但月相要在新时间应用之后才会变化。`WORLD_FLAG_TIME_RUNNING` 在 `/tick freeze` 期间保持不变。`calcite.worlds` 用它们回答常见的问题：
 
@@ -206,6 +206,8 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | 玩家在该世界中能否互相伤害。 | `stale_handle`。 |
+| `world_set_game_rule(world, "natural_health_regeneration", value)` | 覆盖自然回血规则，空字符串恢复继承。 | `not_found`, `bad_argument` |
+| `world_set_border_effects(world, distance, ticks, buffer, damage)` | 设置警告距离、警告时间、安全距离和每格伤害。 | `bad_argument` |
 | `world_set_spawning(world, enabled)` | 生物是否在该世界中生成。 | `stale_handle`。 |
 | `world_set_difficulty(world, difficulty)` | 0 为和平，1 为简单，2 为普通，3 为困难。 | 其他数字返回 `bad_argument`。 |
 | `world_set_time(world, ticks)` | 设置该世界的默认时钟。此后该世界有自己的时间，在其中运行的 `/time` 也会改变它。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |

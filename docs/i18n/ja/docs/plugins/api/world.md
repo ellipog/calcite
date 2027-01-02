@@ -703,7 +703,7 @@ int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, s
 
 ## world_game_rule
 
-ロード済みワールドのゲームルールを読み取ります。ルールは全ワールドで共通ですが、`pvp` と `spawn_mobs` は `world_set_pvp` と `world_set_spawning` でこのワールドに設定した値を返します。サーバーにないルールや、実験的機能が無効なルールは `not_found`、ロードされていないワールドは `stale_handle`、まだ開いている途中のワールドは `pending`、開けなかったワールドは `io_error`、ワールドのものではないハンドルは `bad_handle`、プラグインのロード中は `wrong_phase` になります。
+ロード済みワールドのゲームルールを読み取ります。`pvp`、`spawn_mobs`、`natural_health_regeneration` は、プラグインがこのワールドに設定した値があれば、その値を返します。サーバーにないルールや、実験的機能が無効なルールは `not_found`、ロードされていないワールドは `stale_handle`、まだ開いている途中のワールドは `pending`、開けなかったワールドは `io_error`、ワールドのものではないハンドルは `bad_handle`、プラグインのロード中は `wrong_phase` になります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1009,5 +1009,47 @@ int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | プラグインの動的 Anvil ワールド。 |
+
+成功時は 0 を返します。
+
+## world_set_game_rule
+
+ティック終了時にこのディメンションだけのルールを保存します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込み済みのワールド。 |
+| `rule` | `str` | `minecraft:natural_health_regeneration` のみ。 |
+| `value` | `str` | `true`、`false`、継承する場合は空文字列。 |
+
+成功時は 0 を返します。
+
+## world_set_border_effects
+
+警告とダメージを同時に設定します。値はすべて有限かつ非負にしてください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込み済みのワールド。 |
+| `distance` | `i32` | 警告距離（ブロック）。 |
+| `ticks` | `i32` | 警告時間（ティック）。 |
+| `buffer` | `f64` | 境界外の安全距離（ブロック）。 |
+| `damage` | `f64` | 安全距離を超えた分のブロックごとのダメージ。 |
 
 成功時は 0 を返します。

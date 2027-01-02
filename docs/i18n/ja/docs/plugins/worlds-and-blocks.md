@@ -185,7 +185,7 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `world_state(world)` | `WorldState`。時計の `time`、何日目かを示す `day`、1 日の長さ `day_length`、月相 `moon_phase`、難易度 `difficulty`、そして雨、雷、PvP、モブのスポーンなどの `WORLD_FLAG_` ビットです。 | 読み込まれていないワールドは `stale_handle`、まだ開いている途中のワールドは `pending`、開けなかったワールドは `io_error`。ワールドのものではないハンドルは `bad_handle`。プラグインの読み込み中は `wrong_phase`。 |
-| `world_game_rule(world, rule)` | `/gamerule` の表示と同じルールの値。`true`、`false`、または数値です。`pvp` と `spawn_mobs` は、プラグインが設定したワールドではそのワールド独自の値になります。 | 上と同じものに加え、サーバーにないルールは `not_found`。 |
+| `world_game_rule(world, rule)` | `/gamerule` の表示と同じルールの値。`true`、`false`、または数値です。`pvp`、`spawn_mobs`、`natural_health_regeneration` は、プラグインがこのワールドに設定した値があれば、その値を返します。 | 上と同じものに加え、サーバーにないルールは `not_found`。 |
 
 どちらも、同じ呼び出しの中で下の呼び出しにより変えた内容をすでに反映します。ただし月は、新しい時刻が適用されてから追従します。`WORLD_FLAG_TIME_RUNNING` は `/tick freeze` の間も立ったままです。よくある問いには `calcite.worlds` がこれらを使って答えます：
 
@@ -206,6 +206,8 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | そのワールドでプレイヤー同士がダメージを与えられるかどうか。 | `stale_handle`。 |
+| `world_set_game_rule(world, "natural_health_regeneration", value)` | 自然回復を変更します。空文字列で継承に戻ります。 | `not_found`, `bad_argument` |
+| `world_set_border_effects(world, distance, ticks, buffer, damage)` | 警告距離、警告時間、安全距離、ブロックごとのダメージを設定します。 | `bad_argument` |
 | `world_set_spawning(world, enabled)` | そのワールドでモブがスポーンするかどうか。 | `stale_handle`。 |
 | `world_set_difficulty(world, difficulty)` | 0 はピースフル、1 はイージー、2 はノーマル、3 はハード。 | ほかの数値は `bad_argument`。 |
 | `world_set_time(world, ticks)` | ワールドの既定の時計を設定します。以後そのワールドは独自の時刻を持ち、そこで実行した `/time` もその時刻を動かします。 | 負のティック数は `bad_argument`。時計のないワールドは `unsupported`。 |

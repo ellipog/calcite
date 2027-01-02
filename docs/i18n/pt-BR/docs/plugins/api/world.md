@@ -703,7 +703,7 @@ Resultado: [`layout:WorldState`](types.md#worldstate). O estado do mundo.
 
 ## world_game_rule
 
-Lê uma regra do jogo em um mundo carregado. Os mundos compartilham as regras, mas `pvp` e `spawn_mobs` dão o que `world_set_pvp` e `world_set_spawning` definiram para este mundo. Dá `not_found` para uma regra que o servidor não tem, ou uma cujo experimento está desativado, `stale_handle` para um mundo que não está carregado, `pending` para um que ainda está abrindo, `io_error` para um que não pôde ser aberto, `bad_handle` para um handle que não é de um mundo e `wrong_phase` enquanto o plugin carrega.
+Lê uma regra do jogo em um mundo carregado. Para `pvp`, `spawn_mobs` e `natural_health_regeneration`, retorna o valor específico do mundo se um plugin o tiver definido. Dá `not_found` para uma regra que o servidor não tem, ou uma cujo experimento está desativado, `stale_handle` para um mundo que não está carregado, `pending` para um que ainda está abrindo, `io_error` para um que não pôde ser aberto, `bad_handle` para um handle que não é de um mundo e `wrong_phase` enquanto o plugin carrega.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1009,5 +1009,47 @@ int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | O mundo Anvil dinâmico do plugin. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_set_game_rule
+
+Salva a regra ao final do tick apenas nesta dimensão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Mundo carregado. |
+| `rule` | `str` | Apenas `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` ou vazio para herdar. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_set_border_effects
+
+Define avisos e dano juntos. Todos os valores devem ser finitos e não negativos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Mundo carregado. |
+| `distance` | `i32` | Distância de aviso em blocos. |
+| `ticks` | `i32` | Tempo de aviso em ticks. |
+| `buffer` | `f64` | Margem segura externa em blocos. |
+| `damage` | `f64` | Dano por bloco adicional. |
 
 Retorna 0 se a operação for bem-sucedida.

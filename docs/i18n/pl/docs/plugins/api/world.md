@@ -703,7 +703,7 @@ Wynik: [`layout:WorldState`](types.md#worldstate). Stan świata.
 
 ## world_game_rule
 
-Odczytuje regułę gry we wczytanym świecie. Światy mają wspólne reguły, ale `pvp` i `spawn_mobs` zwracają wartości ustawione dla danego świata przez `world_set_pvp` i `world_set_spawning`. Funkcja zwraca `not_found`, jeśli serwer nie zna reguły lub wymagany przez nią eksperyment jest wyłączony, `stale_handle`, jeśli świat nie jest wczytany, `pending`, jeśli nadal trwa otwieranie świata, `io_error`, jeśli nie udało się go otworzyć, `bad_handle`, jeśli uchwyt nie wskazuje świata, oraz `wrong_phase` podczas ładowania wtyczki.
+Odczytuje regułę gry we wczytanym świecie. Dla `pvp`, `spawn_mobs` i `natural_health_regeneration` zwraca wartość ustawioną przez wtyczkę dla danego świata, jeśli taka istnieje. Funkcja zwraca `not_found`, jeśli serwer nie zna reguły lub wymagany przez nią eksperyment jest wyłączony, `stale_handle`, jeśli świat nie jest wczytany, `pending`, jeśli nadal trwa otwieranie świata, `io_error`, jeśli nie udało się go otworzyć, `bad_handle`, jeśli uchwyt nie wskazuje świata, oraz `wrong_phase` podczas ładowania wtyczki.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1009,5 +1009,47 @@ int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Dynamiczny świat wtyczki w formacie Anvil. |
+
+W razie powodzenia zwraca 0.
+
+## world_set_game_rule
+
+Zapisuje regułę na koniec ticka tylko dla tego wymiaru.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `rule` | `str` | Tylko `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` lub pusty ciąg, aby dziedziczyć. |
+
+W razie powodzenia zwraca 0.
+
+## world_set_border_effects
+
+Ustawia ostrzeżenia i obrażenia razem. Wartości muszą być skończone i nieujemne.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `distance` | `i32` | Odległość ostrzeżenia w blokach. |
+| `ticks` | `i32` | Czas ostrzeżenia w tickach. |
+| `buffer` | `f64` | Bezpieczny margines poza granicą w blokach. |
+| `damage` | `f64` | Obrażenia za każdy kolejny blok. |
 
 W razie powodzenia zwraca 0.

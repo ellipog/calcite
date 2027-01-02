@@ -703,7 +703,7 @@ int32_t calcite_v1_world_state(uint64_t ctx, uint64_t world, uint8_t* out_ptr, s
 
 ## world_game_rule
 
-读取已加载世界中的一条游戏规则。各世界共用规则，但 `pvp` 和 `spawn_mobs` 返回 `world_set_pvp` 和 `world_set_spawning` 为该世界设置的值。服务器没有该规则，或其实验性内容未启用时，返回 `not_found`；世界未加载时返回 `stale_handle`，世界仍在打开时返回 `pending`，世界未能打开时返回 `io_error`，句柄不是世界的句柄时返回 `bad_handle`，插件加载期间返回 `wrong_phase`。
+读取已加载世界中的一条游戏规则。如果插件为该世界设置了 `pvp`、`spawn_mobs` 或 `natural_health_regeneration`，则返回该世界对应的值。服务器没有该规则，或其实验性内容未启用时，返回 `not_found`；世界未加载时返回 `stale_handle`，世界仍在打开时返回 `pending`，世界未能打开时返回 `io_error`，句柄不是世界的句柄时返回 `bad_handle`，插件加载期间返回 `wrong_phase`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1009,5 +1009,47 @@ int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | 插件的动态 Anvil 世界。 |
+
+成功时返回 0。
+
+## world_set_game_rule
+
+在刻结束时保存仅适用于此维度的规则。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `rule` | `str` | 目前仅支持 `minecraft:natural_health_regeneration`。 |
+| `value` | `str` | `true`、`false` 或空字符串表示继承。 |
+
+成功时返回 0。
+
+## world_set_border_effects
+
+一起设置边界警告和伤害。所有值必须为有限非负数。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `distance` | `i32` | 警告距离（格）。 |
+| `ticks` | `i32` | 警告时间（刻）。 |
+| `buffer` | `f64` | 边界外的安全距离（格）。 |
+| `damage` | `f64` | 超出安全距离后每格的伤害。 |
 
 成功时返回 0。

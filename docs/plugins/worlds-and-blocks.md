@@ -185,7 +185,7 @@ These read any loaded world, from a region or the global instance, and need no c
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `world_state(world)` | A `WorldState`: the clock's `time`, the `day` it's in, the `day_length`, the `moon_phase`, the `difficulty` and `WORLD_FLAG_` bits for rain, thunder, PvP, mob spawning and more. | `stale_handle` for a world that isn't loaded, `pending` for one that's still opening and `io_error` for one that couldn't be opened. `bad_handle` for a handle that isn't a world's. `wrong_phase` while the plugin loads. |
-| `world_game_rule(world, rule)` | The rule's value as `/gamerule` shows it: `true`, `false` or a number. `pvp` and `spawn_mobs` are the world's own where a plugin set them. | The same, and `not_found` for a rule the server doesn't have. |
+| `world_game_rule(world, rule)` | The rule's value as `/gamerule` shows it: `true`, `false` or a number. For `pvp`, `spawn_mobs` and `natural_health_regeneration`, it returns this world's override when set. | The same, and `not_found` for a rule the server doesn't have. |
 
 Both already show what the same call changed with the calls below, except the moon, which follows a new time once it's applied. `WORLD_FLAG_TIME_RUNNING` stays set during `/tick freeze`. `calcite.worlds` answers the usual questions from them:
 
@@ -206,6 +206,8 @@ The calls that change them run in the global instance on any loaded world, need 
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | Whether players can hurt each other there. | `stale_handle`. |
+| `world_set_game_rule(world, "natural_health_regeneration", value)` | Override natural health regeneration. An empty value restores inheritance. | `not_found`, `bad_argument` |
+| `world_set_border_effects(world, distance, ticks, buffer, damage)` | Set warning distance and time, safe distance and damage per block. | `bad_argument` |
 | `world_set_spawning(world, enabled)` | Whether mobs spawn there. | `stale_handle`. |
 | `world_set_difficulty(world, difficulty)` | 0 peaceful, 1 easy, 2 normal or 3 hard. | `bad_argument` for another number. |
 | `world_set_time(world, ticks)` | Sets the world's default clock. From then on the world has a time of its own, which `/time` run in it moves too. | `bad_argument` for negative ticks. `unsupported` for a world without a clock. |
