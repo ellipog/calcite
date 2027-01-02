@@ -10,6 +10,7 @@ import jrt.lang.{library_enum}
 import jrt.chars.{give, str_at}
 import jrt.content_types.{type_named}
 import jrt.files.{disk_list_folder, files_write, host_path, info, place_of, read_path, resolve_text}
+import jrt.iterators.{gathered}
 import jrt.lists.{fixed_list}
 import jrt.optionals.{empty, of as optional_of}
 import jrt.streams.{stream_of_list}
@@ -1374,6 +1375,7 @@ const A_URI: usize = 3
 // What `HttpRequest` and `HttpClient` give back as they were given it. A version is its place in the enum and one, or 0.
 pub const K_SINCE: usize = 1
 pub const K_VERSION: usize = 2
+pub const K_COOKIES: usize = 2
 pub const R_SINCE: usize = 4
 pub const R_VERSION: usize = 1
 
@@ -1448,7 +1450,7 @@ pub fn build_client(vm: mut Vm, this: Ref) -> Ref ! Thrown {
         let v = vm.peek_l(this, at)
         vm.put_l(c, at, v)
     }
-    for at in [0usize, K_SINCE] {
+    for at in [0usize, K_SINCE, K_COOKIES] {
         let v = vm.peek_r(this, at)
         vm.put_r(c, at, v)
     }
@@ -1858,6 +1860,27 @@ pub fn made_by(vm: mut Vm, by: Ref, a: HttpAnswer) -> Ref ! Thrown {
     }
 }
 
+fn headers_as_map(vm: mut Vm, all: List<HttpHeader>) -> Ref {
+    var names: List<String> = []
+    var table = Table.new(false, -1)
+    for h in all {
+        if names.any(|n| same_name(n, h.name)) {
+            continue
+        }
+        names.push(h.name.copy())
+        var values: List<Ref> = []
+        for other in all {
+            if same_name(other.name, h.name) {
+                values.push(vm.new_text(other.value.copy()))
+            }
+        }
+        let list = vm.new_list(values)
+        let key = vm.new_text(h.name.copy())
+        _ = table.insert(h.name.java_hash(), key, list, false)
+    }
+    return vm.new_with(HASH_MAP, Data.Table(table))
+}
+
 //@ java/net/http/HttpClient.send(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;
 //~ pausable
 pub fn send(vm: mut Vm, this: Ref, request: Ref, handler: Ref) -> Ref ! Thrown {
@@ -1867,6 +1890,30 @@ pub fn send(vm: mut Vm, this: Ref, request: Ref, handler: Ref) -> Ref ! Thrown {
     let url = without_fragment((try field(vm, uri, TEXT)) ?? "")
     let method = (try field(vm, request, R_METHOD)) ?? "GET"
     var headers = try pairs(vm, vm.peek_r(request, R_HEADERS))
+    let cookie_handler = vm.peek_r(this, K_COOKIES)
+    if cookie_handler != NULL and not vm.goes_on() {
+        let req_map = headers_as_map(mut vm, headers)
+        let extra = try (vm.hooks.cookie_handler_get)(mut vm, cookie_handler, uri, req_map)
+        if extra != NULL {
+            let entries = try (vm.hooks.entry_set)(mut vm, extra)
+            for e in try gathered(mut vm, entries) {
+                let key = try (vm.hooks.get_key)(mut vm, e)
+                if key == NULL {
+                    continue
+                }
+                let name = try vm.text(key)
+                let vals = try (vm.hooks.get_value)(mut vm, e)
+                if vals == NULL {
+                    continue
+                }
+                for v in try gathered(mut vm, vals) {
+                    if v != NULL {
+                        headers.push(HttpHeader { name: name.copy(), value: try vm.text(v) })
+                    }
+                }
+            }
+        }
+    }
     if last_value(headers, "User-Agent") == none {
         headers.push(header("User-Agent", "Java-http-client/{JAVA_VERSION}"))
     }
@@ -1876,6 +1923,10 @@ pub fn send(vm: mut Vm, this: Ref, request: Ref, handler: Ref) -> Ref ! Thrown {
     let ask = HttpAsk { method: method, url: url, headers: headers, body: body, follow: vm.peek_i(this, K_FOLLOW) != 0, timeout: vm.peek_l(request, R_TIMEOUT) }
     match try exchange(mut vm, ask, true) {
         Answered(a) => {
+            if cookie_handler != NULL {
+                let resp_map = headers_as_map(mut vm, a.headers)
+                try (vm.hooks.cookie_handler_put)(mut vm, cookie_handler, uri, resp_map)
+            }
             let r = vm.new_object(HTTP_RESPONSE_IMPL)
             vm.put_i(r, 0, a.status)
             vm.put_r(r, A_REQUEST, request)

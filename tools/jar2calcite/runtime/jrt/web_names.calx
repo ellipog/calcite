@@ -736,18 +736,22 @@ pub fn request_password(_host: Ref, _address: Ref, _port: i32, _protocol: Ref, _
     return NULL
 }
 
-// `HttpCookie`. refs: its name, its value, its path, its domain and its comment. prims: how long it lasts in seconds
-// or -1, whether it's only for HTTPS, whether it's hidden from scripts, its version, and when it was made.
-const C_NAME: usize = 0
-const C_VALUE: usize = 1
-const C_PATH: usize = 2
-const C_DOMAIN: usize = 3
-const C_COMMENT: usize = 4
-const C_AGE: usize = 0
-const C_SECURE: usize = 1
-const C_HIDDEN: usize = 2
-const C_VERSION: usize = 3
-const C_MADE: usize = 4
+// `HttpCookie`. refs: its name, its value, its path, its domain, its comment, its comment URL and its portlist.
+// prims: how long it lasts in seconds or -1, whether it's only for HTTPS, whether it's hidden from scripts,
+// its version, when it was made, and whether it's discarded.
+pub const C_NAME: usize = 0
+pub const C_VALUE: usize = 1
+pub const C_PATH: usize = 2
+pub const C_DOMAIN: usize = 3
+pub const C_COMMENT: usize = 4
+pub const C_COMMENT_URL: usize = 5
+pub const C_PORTLIST: usize = 6
+pub const C_AGE: usize = 0
+pub const C_SECURE: usize = 1
+pub const C_HIDDEN: usize = 2
+pub const C_VERSION: usize = 3
+pub const C_MADE: usize = 4
+pub const C_DISCARD: usize = 5
 
 fn is_cookie_name(name: String) -> bool {
     return not name.is_empty() and not name.starts_with("$") and name.to_bytes().all(|b| b > 32 and b < 127 and not ",;=".contains("{rune(b)}"))
@@ -791,11 +795,21 @@ pub fn cookie_parse(vm: mut Vm, header: Ref) -> Ref ! Thrown {
         let held = unquoted(given.trim().copy())
         match key.trim().to_lower_root() {
             "path" => put_text(mut vm, o, C_PATH, some(held)),
-            "domain" => put_text(mut vm, o, C_DOMAIN, some(held)),
+            "domain" => put_text(mut vm, o, C_DOMAIN, some(held.to_lower_root())),
             "comment" => put_text(mut vm, o, C_COMMENT, some(held)),
+            "commenturl" => put_text(mut vm, o, C_COMMENT_URL, some(held)),
+            "port" => put_text(mut vm, o, C_PORTLIST, some(held)),
             "max-age" => vm.put_l(o, C_AGE, i64.parse(held) ?? -1),
             "secure" => vm.put_i(o, C_SECURE, 1),
             "httponly" => vm.put_i(o, C_HIDDEN, 1),
+            "discard" => vm.put_i(o, C_DISCARD, 1),
+            "version" => {
+                if let ver = i32.parse(held) {
+                    if ver == 0 or ver == 1 {
+                        vm.put_i(o, C_VERSION, ver)
+                    }
+                }
+            },
             _ => {},
         }
     }
@@ -856,6 +870,36 @@ pub fn cookie_set_comment(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
     try vm.set_r(this, C_COMMENT, to)
 }
 
+//@ java/net/HttpCookie.getCommentURL()Ljava/lang/String;
+pub fn cookie_comment_url(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, C_COMMENT_URL)
+}
+
+//@ java/net/HttpCookie.setCommentURL(Ljava/lang/String;)V
+pub fn cookie_set_comment_url(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, C_COMMENT_URL, to)
+}
+
+//@ java/net/HttpCookie.getPortlist()Ljava/lang/String;
+pub fn cookie_portlist(vm: Vm, this: Ref) -> Ref ! Thrown {
+    return try vm.get_r(this, C_PORTLIST)
+}
+
+//@ java/net/HttpCookie.setPortlist(Ljava/lang/String;)V
+pub fn cookie_set_portlist(vm: mut Vm, this: Ref, to: Ref) ! Thrown {
+    try vm.set_r(this, C_PORTLIST, to)
+}
+
+//@ java/net/HttpCookie.getDiscard()Z
+pub fn cookie_discard(vm: Vm, this: Ref) -> bool ! Thrown {
+    return (try vm.get_i(this, C_DISCARD)) != 0
+}
+
+//@ java/net/HttpCookie.setDiscard(Z)V
+pub fn cookie_set_discard(vm: mut Vm, this: Ref, to: bool) ! Thrown {
+    try vm.set_i(this, C_DISCARD, if to { 1 } else { 0 })
+}
+
 //@ java/net/HttpCookie.getMaxAge()J
 pub fn cookie_age(vm: Vm, this: Ref) -> i64 ! Thrown {
     return try vm.get_l(this, C_AGE)
@@ -903,6 +947,101 @@ pub fn cookie_set_version(vm: mut Vm, this: Ref, to: i32) ! Thrown {
 pub fn cookie_expired(vm: Vm, this: Ref) -> bool ! Thrown {
     let age = try vm.get_l(this, C_AGE)
     return age == 0 or (age > 0 and vm.now_millis() - vm.peek_l(this, C_MADE) > age * 1000)
+}
+
+/// Whether `domain` matches `host` per RFC 2965 / OpenJDK `HttpCookie.domainMatches`.
+pub fn domain_matches_str(domain: String, host: String) -> bool {
+    let d = domain.to_lower_root()
+    let h = host.to_lower_root()
+    let is_local = d == ".local"
+    var dot = d.find(".")
+    if dot == some(0usize) {
+        dot = if let next = d[1..].find(".") { some(next + 1) } else { none }
+    }
+    if not is_local {
+        let pos = dot else return false
+        if pos == d.len() - 1 {
+            return false
+        }
+    }
+    if h.find(".") == none and (is_local or d == "{h}.local") {
+        return true
+    }
+    let d_len = d.len()
+    let h_len = h.len()
+    if h_len == d_len {
+        return h == d
+    }
+    if h_len > d_len {
+        let diff = h_len - d_len
+        let prefix = h[..diff]
+        let suffix = h[diff..]
+        return d.starts_with(".") and prefix.find(".") == none and suffix == d
+    }
+    if h_len + 1 == d_len {
+        return d.starts_with(".") and h == d[1..]
+    }
+    return false
+}
+
+//@ java/net/HttpCookie.domainMatches(Ljava/lang/String;Ljava/lang/String;)Z
+pub fn cookie_domain_matches(vm: Vm, domain: Ref, host: Ref) -> bool ! Thrown {
+    if domain == NULL or host == NULL {
+        return false
+    }
+    return domain_matches_str(try vm.text(domain), try vm.text(host))
+}
+
+fn opt_lower_eq(a: String?, b: String?) -> bool {
+    let x = a else return b == none
+    let y = b else return false
+    return x.to_lower_root() == y.to_lower_root()
+}
+
+/// Two cookies are equal when name (case-insensitive), domain (case-insensitive), and path (exact) match.
+//@ java/net/HttpCookie.equals(Ljava/lang/Object;)Z
+pub fn cookie_equals(vm: Vm, this: Ref, other: Ref) -> bool ! Thrown {
+    try vm.not_null(this)
+    if this == other {
+        return true
+    }
+    if other == NULL or not vm.is_a(other, HTTP_COOKIE) {
+        return false
+    }
+    let name_a = try field(vm, this, C_NAME)
+    let name_b = try field(vm, other, C_NAME)
+    if not opt_lower_eq(name_a, name_b) {
+        return false
+    }
+    let dom_a = try field(vm, this, C_DOMAIN)
+    let dom_b = try field(vm, other, C_DOMAIN)
+    if not opt_lower_eq(dom_a, dom_b) {
+        return false
+    }
+    return (try field(vm, this, C_PATH)) == (try field(vm, other, C_PATH))
+}
+
+//@ java/net/HttpCookie.hashCode()I
+pub fn cookie_hash(vm: Vm, this: Ref) -> i32 ! Thrown {
+    let h1 = if let n = try field(vm, this, C_NAME) { n.to_lower_root().java_hash() } else { 0 }
+    let h2 = if let d = try field(vm, this, C_DOMAIN) { d.to_lower_root().java_hash() } else { 0 }
+    let h3 = if let p = try field(vm, this, C_PATH) { p.java_hash() } else { 0 }
+    return h1.wrapping_add(h2).wrapping_add(h3)
+}
+
+//@ java/net/HttpCookie.clone()Ljava/lang/Object;
+pub fn cookie_clone(vm: mut Vm, this: Ref) -> Ref ! Thrown {
+    try vm.not_null(this)
+    let copy = vm.new_object(HTTP_COOKIE)
+    for at in 0usize..7 {
+        let r = vm.peek_r(this, at)
+        vm.put_r(copy, at, r)
+    }
+    for at in 0usize..6 {
+        let v = vm.peek_l(this, at)
+        vm.put_l(copy, at, v)
+    }
+    return copy
 }
 
 //@ java/net/HttpCookie.toString()Ljava/lang/String;
