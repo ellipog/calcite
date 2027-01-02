@@ -2232,7 +2232,7 @@ Vor dem Gewähren eines neuen Kriteriums außerhalb eines Live-Aufrufs. Abbreche
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 139 | 1.190 | region | ja | `core` |
+| 139 | 1.191 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |

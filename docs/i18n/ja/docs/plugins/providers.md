@@ -422,7 +422,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 | プロバイダー | 機能 | 操作 | 対象範囲 |
 | --- | --- | --- | --- |
-| `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure`、3 `init`、4 `shutdown` | ディメンションのチャンク生成（全体またはステージ単位）。[ワールド生成](worldgen.md)を参照してください。 |
+| `"worldgen"` | `worldgen` | 0 `stage`、1 `spawn_position`、2 `locate_structure`、3 `init`、4 `shutdown`、5 `locate_biome`、6 `base_height` | ディメンションのチャンク生成（全体またはステージ単位）。[ワールド生成](worldgen.md)を参照してください。 |
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | チャンク全体を扱う古いストレージ操作。取得はできません。プラグインがワールドのストレージを提供するには、代わりに `storage_claim` を使います。そのストア内のファイルには `storage_file_read_at`、`storage_file_write_at`、`storage_file_size` を使えます。`storage_current_handle` は、どのストレージ呼び出しでもストアハンドルを返します。[チャンクストレージ](../../../../../docs/plugins/STORAGE.md)を参照してください。 |
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | モブの種類ごとの AI。読み取り専用のフェーズと、変更を行うフェーズに分かれます。プラグインが追加するゴールも含みます。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | モブの経路探索とノードのコスト。 |

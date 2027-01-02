@@ -79,7 +79,7 @@ import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
-import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
+import std.bytes.{i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
 import std.net.{Net}
 import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
@@ -110,10 +110,11 @@ import plugin.reload.{Held, MADE_FOLDER, MOST_NATIVE_RELOADS, copy_library, forg
 import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_FEATURE_TYPES, FEATURE_STORAGE_JOBS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_INIT, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SHUTDOWN, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
-import plugin.abi_v1.{WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
+import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_BASE_HEIGHT, PROVIDER_WORLDGEN_OP_LOCATE_BIOME, WORLDGEN_STAGE_CARVERS, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_INITIAL_MOBS, WORLDGEN_STAGE_SURFACE_AND_CARVERS}
 import worldgen.custom_features.{FeatureHook, FeatureProvider, Placing}
 import worldgen.density.{DensitySource}
 import worldgen.generator.{StartOutput, StartsResult, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
+import worldgen.kept_data.{Kept as KeptRecord}
 import worldgen.worker_cache
 import plugin.native_v1.{table as native_table}
 import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
@@ -125,9 +126,9 @@ import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmModule, WasmPlugin, WasmRuntime, WasmStores}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_STAGE, SCOPE_WORLDGEN, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_STALE_HANDLE, StageInfo, WORLDGEN_STAGE_BIOMES, WORLDGEN_STAGE_STRUCTURE_STARTS, WORLDGEN_STAGE_TERRAIN}
-import plugin.abi_v1.{FEATURE_COMPLETE_WORLDGEN, WORLDGEN_STAGE_COMPLETE}
+import plugin.abi_v1.{FEATURE_COMPLETE_WORLDGEN, STATUS_UNSUPPORTED, WORLDGEN_STAGE_COMPLETE}
 import plugin.worldgen.{SectionEdits, CompleteChunk, Generation}
-import plugin.worldgen_selection.{Claim, Claimant, Kept, Selection, StageClaim, WORLDGEN_CHUNK_STAGES, WORLDGEN_COMPLETE, WORLDGEN_INIT, WORLDGEN_LOCATE, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
+import plugin.worldgen_selection.{Claim, Claimant, Kept, Selection, StageClaim, WORLDGEN_BASE_HEIGHT, WORLDGEN_CHUNK_STAGES, WORLDGEN_COMPLETE, WORLDGEN_INIT, WORLDGEN_LAST, WORLDGEN_LOCATE, WORLDGEN_LOCATE_BIOME, WORLDGEN_MAKERS, WORLDGEN_SHUTDOWN, WORLDGEN_TARGETS}
 import plugin.block_info.{BlockBook}
 import plugin.block_rules.{RULE_OPS, RULE_RUNS, power_answer, rule_handler}
 import plugin.fluid_rules.{FLUID_OP_MASK, fluid_handler}
@@ -161,7 +162,9 @@ import std.time.{Instant, Timestamp}
 import std.toml
 import storage.generators.{CONFIGS_MAX, GeneratorPin, PACK_PART, PinPart, PinProblem, PinnedDimension, compare_pins, pin_problems}
 import storage.pin.{Pin, pin_first, pin_read}
-import world.chunk.{BlockStates, Chunk}
+import world.chunk.{BlockStates, Chunk, RegionEdit}
+import worldgen.provider_starts.{encode_starts}
+import worldgen.shared_cache.{CacheThreads, SharedCache}
 
 // How much of other plugins' time in one tick lets another of their block entities be read, on a server
 // without a watchdog.
@@ -663,6 +666,8 @@ pub struct Plugin {
     pool: TerrainPool? = none
     // A WASM provider's stores on the chunk workers, made with its first terrain plan.
     wasm_stores: WasmStores? = none
+    // What its generation workers share, from the first plan of one (CAL-2663).
+    shared: Shared<SharedCache>? = none
     // Where its `mob_ai` `sense` calls run ahead on the workers, kept from tick to tick
     // (CAL-1801).
     ahead: List<AheadLane> = []
@@ -1134,10 +1139,15 @@ struct TerrainChain {
     biomes: List<TerrainChoice>
     terrain: List<TerrainChoice>
     surface: List<TerrainChoice>
+    carvers: List<TerrainChoice>
     features: List<TerrainChoice>
     initial_mobs: List<TerrainChoice>
+    // The one plugin that answers base heights, if any (CAL-2663).
+    heights: List<TerrainChoice>
     accounts: List<TerrainChoice>
     scratch: TerrainScratch
+    // A bit for each stage a whole generator owns here (CAL-2663).
+    owned: u32 = 0
 }
 
 struct StageChain {
@@ -1146,6 +1156,8 @@ struct StageChain {
     index: usize
     vanilla: List<u8>
     base: Chunk? = none
+    // Whether a whole generator owns the stage, which has no vanilla to continue to (CAL-2663).
+    owned: bool = false
 }
 
 struct StageFrame {
@@ -1189,20 +1201,25 @@ struct StagePlan {
     base: Chunk? = none
     registries: TerrainRegistries?
     density: DensitySource?
+    owned: bool = false
 }
 
 impl WorldgenContinuation for StageChain {
-    fn call(self, input: List<u8>, vanilla: bool, out: mut List<u8>, chunk: mut Chunk?) -> i32 {
+    fn call(self, input: List<u8>, vanilla: bool, out: mut List<u8>, chunk: mut Chunk?, made: mut bool) -> i32 {
         _ = input
         if not vanilla {
             if let answer = self.run() {
                 self.remember_continuation(answer.vanilla, answer.output.bytes)
                 if answer.status < 0 { return answer.status }
                 out = answer.output.bytes.copy()
-                if self.base != none { chunk = some(answer.chunk.copy()) }
+                // One that starts structures gives no chunk, only what it asked for (CAL-2663).
+                chunk = some(answer.chunk.copy())
+                made = answer.vanilla
                 return STATUS_OK
             }
         }
+        if self.owned { return STATUS_UNSUPPORTED }
+        made = true
         chunk = self.base.copy()
         out = self.vanilla.copy()
         self.remember_continuation(true, self.vanilla)
@@ -1249,7 +1266,8 @@ impl StageChain {
             let fuel = unsafe { cx_fuel_left() }
             if fuel >= 0 { unsafe { cx_fuel_set(-1) } }
             match worker.lifecycle(PROVIDER_WORLDGEN_OP_INIT, none, store, init_id) {
-                ok((out, logs)) => {
+                ok((got, logs)) => {
+                    let out = got
                     if out.fault == none and out.code() >= 0 { worker.cache = some(Shared(out.output.copy())) }
                     init = some((out, logs, worker.guard.take_report()))
                 },
@@ -1261,7 +1279,10 @@ impl StageChain {
         let (status, out, logs): (i32, Outcome?, List<LogLine>) = if not ready {
             (STATUS_SERVICE_FAILED, none, List<LogLine>())
         } else { match worker.run_ready(x, z, states, mut chunk, serial, mut store, self.init_clock) {
-            ok((outcome, lines)) => (if outcome.fault != none { STATUS_SERVICE_FAILED } else { outcome.code() }, some(outcome), lines),
+            ok((got, lines)) => {
+                let outcome = got
+                (if outcome.fault != none { STATUS_SERVICE_FAILED } else { outcome.code() }, some(outcome), lines)
+            },
             err(code) => (code, none, List<LogLine>()),
         } }
         var returned = unsafe { cell.as_ptr().cast<*StageFrame>().read().to_box() }
@@ -1279,6 +1300,19 @@ impl StageChain {
         unsafe { _ = returned.into_ptr() }
         return some(StageAnswer { status: status, output: StartOutput { id: id, bytes: bytes }, chunk: chunk, vanilla: vanilla })
     }
+}
+
+// The structures a call for starts asked for, once each.
+fn starts_asked(chunk: Chunk) -> List<(String, bool)> {
+    var out = List<(String, bool)>()
+    if let edits = chunk.terrain_edits {
+        for op in edits.value.ops {
+            if let RegionEdit.Start(id, anywhere) = op {
+                if not out.any(|known| known.0 == id) { out.push((id.copy(), anywhere)) }
+            }
+        }
+    }
+    return out
 }
 
 impl StagePlan {
@@ -1352,7 +1386,7 @@ impl StagePlan {
         let addr = unsafe { u64(frame.into_ptr().addr()) }
         var clock: [u64; 6] = [0; 6]
         let init_clock = unsafe { u64(clock.as_mut_ptr().addr()) }
-        let chain = StageChain { at: addr, init_clock: init_clock, index: 0, vanilla: self.vanilla.copy(), base: self.base.copy() }
+        let chain = StageChain { at: addr, init_clock: init_clock, index: 0, vanilla: self.vanilla.copy(), base: self.base.copy(), owned: self.owned }
         let answer = chain.run()
         let cell: [u64; 1] = [addr]
         var finished = unsafe { cell.as_ptr().cast<*StageFrame>().read().to_box() }
@@ -1371,7 +1405,7 @@ impl StagePlan {
                 call.worker = some(worker)
             }
             if let store = call.store.take() {
-                if let StageRunner.Wasm(stores) = slot.value.runner { stores.give(store) }
+                if let StageRunner.Wasm(stores) = slot.value.runner { stores.give(store, spare: slot.value.whole) }
             }
             if let report = call.outcome.take() {
                 let (out, logs) = report
@@ -1454,7 +1488,7 @@ impl TerrainProvider for TerrainChain {
     }
 
     fn worker_cache(self) -> bool {
-        for group in [self.choices.copy(), self.starts.copy(), self.biomes.copy(), self.terrain.copy(), self.surface.copy(), self.features.copy(), self.initial_mobs.copy()] {
+        for group in [self.choices.copy(), self.starts.copy(), self.biomes.copy(), self.terrain.copy(), self.surface.copy(), self.carvers.copy(), self.features.copy(), self.initial_mobs.copy(), self.heights.copy()] {
             if group.any(|c| c.slot.value.ops & WORLDGEN_INIT != 0) { return true }
         }
         return false
@@ -1488,11 +1522,13 @@ impl TerrainProvider for TerrainChain {
     }
 
     fn frozen(self) -> bool {
-        for group in [self.starts.copy(), self.biomes.copy(), self.terrain.copy(), self.surface.copy(), self.features.copy(), self.initial_mobs.copy()] {
+        for group in [self.starts.copy(), self.biomes.copy(), self.terrain.copy(), self.surface.copy(), self.carvers.copy(), self.features.copy(), self.initial_mobs.copy(), self.heights.copy()] {
             if group.any(|c| c.pool.account.disabled()) { return true }
         }
         return not self.choices.is_empty() and self.choices[0].pool.account.disabled()
     }
+
+    fn owns_stage(self, stage: u32) -> bool { return (self.owned >> stage) & 1 != 0 }
 
     fn claims_starts(self) -> bool {
         return not self.starts.is_empty()
@@ -1500,9 +1536,45 @@ impl TerrainProvider for TerrainChain {
 
     fn replace_starts(self, x: i32, z: i32, states: BlockStates, chunk: Chunk, vanilla: List<u8>, registries: TerrainRegistries?, density: DensitySource?) -> StartsResult {
         if self.starts.is_empty() { return StartsResult.Vanilla }
-        let chain = StagePlan { choices: self.starts.copy(), x: x, z: z, states: states.copy(), chunk: chunk.copy(), vanilla: vanilla.copy(), registries: registries.copy(), density: density.copy() }
+        let owned = self.owns_stage(WORLDGEN_STAGE_STRUCTURE_STARTS)
+        let chain = StagePlan { choices: self.starts.copy(), x: x, z: z, states: states.copy(), chunk: chunk.copy(), vanilla: vanilla.copy(), registries: registries.copy(), density: density.copy(), owned: owned }
         let answer = chain.run() else return StartsResult.Unavailable
-        return if answer.output.bytes == vanilla { StartsResult.Vanilla } else { StartsResult.Replaced(answer.output) }
+        var output = answer.output.copy()
+        output.asked = starts_asked(answer.chunk)
+        // A generator that gives no list has no starts but those it asked for.
+        if output.bytes.is_empty() and (owned or not output.asked.is_empty()) {
+            if let ok(empty) = encode_starts([]) { output.bytes = empty }
+        }
+        return if output.bytes == vanilla and output.asked.is_empty() { StartsResult.Vanilla } else { StartsResult.Replaced(output) }
+    }
+
+    fn heights_by(self) -> String? {
+        if self.heights.is_empty() { return none }
+        return some(self.heights[0].slot.value.id.copy())
+    }
+
+    fn base_height(self, x: i32, z: i32, kind: i32) -> i32? {
+        if self.heights.is_empty() { return none }
+        let choice = self.heights[0].copy()
+        if choice.pool.account.disabled() { return none }
+        var permits = choice.pool.permits.value.share()
+        var back = permits.sender()
+        let active = permits.wait()!
+        if not active or choice.pool.account.disabled() {
+            back.send(active)
+            return none
+        }
+        // As `invoke` gives the permit back.
+        return match isolate(|| choice.slot.value.run_height(choice, x, z, kind)) {
+            ok(found) => {
+                back.send(true)
+                found
+            },
+            err(p) => {
+                back.send(true)
+                panic(p.message)
+            },
+        }
     }
 
     fn claims_biomes(self) -> bool {
@@ -1517,7 +1589,7 @@ impl TerrainProvider for TerrainChain {
         vanilla = true
         let choices = self.chunk_stage(stage)
         if choices.is_empty() { return TerrainResult.Vanilla }
-        let chain = StagePlan { choices: choices, x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy() }
+        let chain = StagePlan { choices: choices, x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy(), owned: self.owns_stage(stage) }
         let answer = chain.run() else return TerrainResult.Unavailable
         let next = answer.chunk.copy()
         if answer.vanilla and next.same_as(chunk) and next.terrain_edits == none { return TerrainResult.Vanilla }
@@ -1528,7 +1600,7 @@ impl TerrainProvider for TerrainChain {
 
     fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
         if self.biomes.is_empty() { return TerrainResult.Vanilla }
-        let chain = StagePlan { choices: self.biomes.copy(), x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy() }
+        let chain = StagePlan { choices: self.biomes.copy(), x: x, z: z, states: states.copy(), chunk: source.copy(), vanilla: [], base: some(chunk.copy()), registries: registries.copy(), density: density.copy(), owned: self.owns_stage(WORLDGEN_STAGE_BIOMES) }
         let answer = chain.run() else return TerrainResult.Unavailable
         chunk = answer.chunk.copy()
         return TerrainResult.Replaced(answer.output.id.copy())
@@ -1583,6 +1655,7 @@ impl TerrainChain {
         return match stage {
             WORLDGEN_STAGE_TERRAIN => self.terrain.copy(),
             WORLDGEN_STAGE_SURFACE_AND_CARVERS => self.surface.copy(),
+            WORLDGEN_STAGE_CARVERS => self.carvers.copy(),
             WORLDGEN_STAGE_FEATURES => self.features.copy(),
             WORLDGEN_STAGE_INITIAL_MOBS => self.initial_mobs.copy(),
             _ => [],
@@ -1965,7 +2038,19 @@ impl Plugin {
         return some(plan)
     }
 
+    fn shared_cache(mut self, threads: Shared<CacheThreads>) -> Shared<SharedCache>? {
+        if self.shared == none { self.shared = some(Shared(SharedCache.new(threads.copy()))) }
+        return self.shared.copy()
+    }
+
+    /// How many keys its running calls work out for its shared cache, and how many calls wait.
+    pub fn shared_calls_for_test(self) -> (usize, usize) {
+        return if let cache = self.shared { cache.value.calls_for_test() } else { (0, 0) }
+    }
+
     fn stop_terrain(mut self) {
+        // A running call still has it, but waits no longer and finds nothing kept.
+        if let cache = self.shared.take() { cache.value.close() }
         if let pool = self.pool { pool.account.close() }
         for lease in mut self.terrain_stops { lease.stop.send(true) }
         self.terrain_stops.clear()
@@ -2009,9 +2094,15 @@ pub struct TerrainSlot {
     plugin: u32
     info: StageInfo
     seed: i64
+    // What the plugin's workers share (CAL-2663).
+    shared: Shared<SharedCache>? = none
+    // Whether the claim is a whole generator's (CAL-2663).
+    whole: bool = false
 }
 
 pub struct TerrainWorker {
+    // Whether its claim is a whole generator's (CAL-2663).
+    whole: bool = false
     cache: Shared<List<u8>>? = none
     owner: TerrainOwner? = none
     claim: AbiHandle
@@ -2122,6 +2213,31 @@ impl TerrainSlot {
         return some(if placed { Placing.Placed } else { Placing.Nothing })
     }
 
+    // What it answers as the base height of the column at `x`, `z`, or none where it can't
+    // (CAL-2663).
+    fn run_height(self, choice: TerrainChoice, x: i32, z: i32, kind: i32) -> i32? {
+        let given = Guard.new(self.id.copy(), self.budgets, self.limit, self.seconds, native: self.native())
+        let guard = given else {
+            choice.pool.account.heap_unavailable()
+            return none
+        }
+        var worker = self.worker(guard, none, none)
+        worker.guard.stages = some(self.account.copy())
+        if self.terrain_inputs { worker.guard.input_time(0) }
+        if let ok(true) = choice.cached(mut worker) {} else { return none }
+        let ok((got, logs)) = worker.height(x, z, kind) else return none
+        var out = got
+        if out.fault == none and out.code() >= 0 and out.output.len() != 4 {
+            out.fault = some(worker.guard.bad_answer(String("worldgen.base_height"), "gave {out.output.len()} bytes, not 4"))
+        }
+        self.account.publish(out, StageReport { world: self.info.world, x: x >> 4, z: z >> 4, logs: logs, fault: out.fault.copy() }, heap: worker.guard.heap_peak())
+        if out.fault != none or out.code() < 0 { return none }
+        // One outside the world is its nearest end.
+        let y = i32_le(out.output, 0)
+        if y < self.info.min_y { return some(self.info.min_y) }
+        return some(if y > self.info.min_y + self.info.height { self.info.min_y + self.info.height } else { y })
+    }
+
     fn worker(self, given: own Guard, registries: TerrainRegistries?, density: DensitySource?) -> TerrainWorker {
         var guard = given
         guard.reports = self.reports.copy()
@@ -2149,7 +2265,10 @@ impl TerrainSlot {
         bindings.worlds = self.worlds.copy()
         bindings.worldgen_config = self.config.copy()
         bindings.plugin = self.plugin
-        return TerrainWorker { account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, density: density.copy(), runner: self.runner.copy(), guard: guard, host: host, table: words }
+        bindings.worldgen_shared = self.shared.copy()
+        bindings.worldgen_world = self.info.world
+        bindings.worldgen_waits = true
+        return TerrainWorker { whole: self.whole, account: self.account.copy(), claim: self.claim, info: self.info, seed: self.seed, bindings: bindings, density: density.copy(), runner: self.runner.copy(), guard: guard, host: host, table: words }
     }
 }
 
@@ -2176,6 +2295,9 @@ impl TerrainWorker {
         var bindings = Bindings.empty(none)
         bindings.terrain_lifecycle = true
         bindings.worldgen_config = self.bindings.worldgen_config.copy()
+        bindings.worldgen_shared = self.bindings.worldgen_shared.copy()
+        bindings.worldgen_world = self.bindings.worldgen_world
+        bindings.worldgen_waits = true
         let state = self.host.attach(bindings)
         let len = u32.wrap(input.len())
         let token = self.host.begin_worker(SCOPE_WORLDGEN, input, serial).raw
@@ -2195,6 +2317,42 @@ impl TerrainWorker {
             self.run_native(handler, state, token, len)
         }
         if init and out.fault == none and out.code() >= 0 { out.output = self.host.output() }
+        self.host.end()
+        return (out, self.host.take_logs())
+    }
+
+    fn height(mut self, x: i32, z: i32, kind: i32) -> (Outcome, List<LogLine>) ! i32 {
+        var bindings = self.bindings.copy()
+        bindings.worldgen_raw_seed = some(self.seed)
+        var input = List<u8>()
+        put_u32_le(mut input, PROVIDER_WORLDGEN_OP_BASE_HEIGHT)
+        put_u64_le(mut input, self.info.world)
+        for v in [x, z, kind] { put_u32_le(mut input, u32.wrap(v)) }
+        if let cache = self.cache { input.extend(cache.value) }
+        let state = self.host.attach(bindings)
+        let len = u32.wrap(input.len())
+        let token = self.host.begin_worker(SCOPE_WORLDGEN, input, self.account.next_invocation()).raw
+        var out = if let stores = self.stores() {
+            match stores.take() {
+                ok(some(inst)) => {
+                    var ready = inst
+                    let called = wasm_worker_call(mut self.guard, self.host.wasm_host(), mut ready, state, token, self.claim.raw, len, String("worldgen.base_height"))
+                    stores.give(ready, spare: self.whole)
+                    called
+                },
+                ok(none) => {
+                    self.host.end()
+                    fail STORE_UNAVAILABLE
+                },
+                err(e) => {
+                    self.host.end()
+                    return (unmade_store(mut self.guard, e), [])
+                },
+            }
+        } else {
+            self.run_native("worldgen.base_height", state, token, len)
+        }
+        if out.fault == none and out.code() >= 0 { out.output = self.host.output() }
         self.host.end()
         return (out, self.host.take_logs())
     }
@@ -2261,7 +2419,7 @@ impl TerrainWorker {
                 ok(some(inst)) => {
                     var ready = inst
                     let called = wasm_worker_call_with_clock(mut self.guard, self.host.wasm_host(), mut ready, state, token, self.claim.raw, len, String(handler), clock)
-                    stores.give(ready)
+                    stores.give(ready, spare: self.whole)
                     called
                 },
                 ok(none) => {
@@ -2297,6 +2455,7 @@ impl TerrainWorker {
         var bindings = self.bindings.copy()
         var generation = try Generation.bind(info, bindings.worlds, bindings.custom.value, states, chunk)
         generation.density = self.density.copy()
+        generation.whole = self.whole
         generation.seed_stage(self.seed, self.guard.id)
         bindings.generation = some(Shared(generation))
         bindings.worldgen_raw_seed = some(self.seed)
@@ -2316,7 +2475,7 @@ impl TerrainWorker {
                 ok(some(inst)) => {
                     var ready = inst
                     let called = wasm_worker_call_with_clock(mut self.guard, api, mut ready, state, token, target, len, String("worldgen.stage"), clock)
-                    stores.give(ready)
+                    stores.give(ready, spare: self.whole)
                     called
                 },
                 ok(none) => {
@@ -2333,10 +2492,11 @@ impl TerrainWorker {
         }
         if out.fault == none and out.code() >= 0 and (info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS or info.stage == WORLDGEN_STAGE_COMPLETE) {
             out.output = self.host.output()
-        } else if out.fault == none and out.code() >= 0 {
+        }
+        if out.fault == none and out.code() >= 0 and info.stage != WORLDGEN_STAGE_COMPLETE {
             let gen = self.host.continued_generation()!
             chunk = gen.value.chunk()
-            gen.value.commit(out.effects.value.sections, mut chunk)
+            if info.stage == WORLDGEN_STAGE_STRUCTURE_STARTS { gen.value.commit_starts(out.effects.value.sections, mut chunk) } else { gen.value.commit(out.effects.value.sections, mut chunk) }
         }
         self.host.end()
         let logs = self.host.take_logs()
@@ -2352,13 +2512,38 @@ fn permission_input(player: u64, node: String) -> List<u8> {
     return input
 }
 
+// The time now, the thread's CPU time, and what plugins have waited for so far with none of it:
+// their files, and chunks being read or made.
+fn held_stamp_of(clock: CallClock, folder_clock: u64) -> (u64, u64, u64) {
+    return (clock.begins_ns(), clock.cpu_now(), clock_ns(folder_clock).saturating_sub(clock_ns(fault_cpu_clock(folder_clock))))
+}
+
+// How long a call that began at `start` took, and how much of that it held the server's thread
+// up: its CPU time and what it waited for. Time the thread had no processor on a busy machine
+// isn't the plugin's doing (CAL-1967). On a set clock both are the call's own time, `ns`.
+fn held_since_of(clock: CallClock, folder_clock: u64, start: (u64, u64, u64), ns: u64) -> (u64, u64) {
+    if folder_clock == 0 { return (ns, ns) }
+    let wall = clock.took(start.0)
+    let (_, cpu, waited) = held_stamp_of(clock, folder_clock)
+    return (wall, (cpu.saturating_sub(start.1) + waited.saturating_sub(start.2)).min(wall))
+}
+
 struct ProviderFrame {
     plugins: PluginSlots
     bindings: Bindings
     worlds: List<(u64, String)>
     faults: List<Fault> = []
-    // The service frame, if any, shares availability and log bookkeeping.
+    // The service frame, if any, shares availability, held_tick and log bookkeeping.
     lender: u64 = 0
+    // Where the thread's stack was as the enclosing call started (CAL-2956).
+    stack_at: u64 = 0
+    call_clock: CallClock
+    held_ns: u64 = 0
+    hold_start_ns: u64 = 0
+    // (owner, handler, wall, ns, excluded_by_clock): `excluded_by_clock` is true for layers whose
+    // time `Router.run_lent` writes into `service_clock`, so `folder_clock == 0` does not subtract
+    // them from `out.nanos` twice (CAL-2956).
+    held: List<(usize, String, u64, u64, bool)> = []
     owner: usize
 }
 
@@ -2370,6 +2555,8 @@ impl PermissionProvider for Voter {
     fn answer(mut self, player: u64, uuid: Uuid, node: String) -> Answer {
         let cell: [u64; 1] = [self.at]
         var frame = unsafe { cell.as_ptr().cast<*ProviderFrame>().read().to_box() }
+        var here: u64 = 0
+        let deep = frame.value.stack_at != 0 and frame.value.stack_at.saturating_sub(unsafe { u64(addr_of(mut here).addr()) }) > NESTED_STACK
         let lender: [u64; 1] = [frame.value.lender]
         if lender[0] != 0 {
             var services = unsafe { lender.as_ptr().cast<*ServiceFrame>().read().to_box() }
@@ -2378,8 +2565,16 @@ impl PermissionProvider for Voter {
                 unsafe { _ = frame.into_ptr() }
                 return Answer.Default
             }
+            if deep {
+                unsafe { _ = services.into_ptr() }
+                unsafe { _ = frame.into_ptr() }
+                return Answer.Denied
+            }
             services.value.mark_called(frame.value.owner)
             unsafe { _ = services.into_ptr() }
+        } else if deep {
+            unsafe { _ = frame.into_ptr() }
+            return Answer.Denied
         }
         var p = unsafe { frame.value.plugins.at(frame.value.owner) }
         let vote = frame.value.vote(mut p.value, player, uuid, node)
@@ -2390,11 +2585,34 @@ impl PermissionProvider for Voter {
 }
 
 impl ProviderFrame {
+    fn held_now(self) -> u64 {
+        if self.lender == 0 { return self.held_ns }
+        let lender: [u64; 1] = [self.lender]
+        let services = unsafe { lender.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        let ns = services.value.held_ns
+        unsafe { _ = services.into_ptr() }
+        return ns
+    }
+
+    fn record_held(mut self, owner: usize, handler: own String, wall: u64, ns: u64) {
+        if self.lender == 0 {
+            self.held_ns += wall
+            self.held.push((owner, handler, wall, ns, false))
+            return
+        }
+        let lender: [u64; 1] = [self.lender]
+        var services = unsafe { lender.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        services.value.held_ns += wall
+        services.value.held.push((owner, handler, wall, ns, false))
+        unsafe { _ = services.into_ptr() }
+    }
+
     fn vote(mut self, p: mut Plugin, player: u64, uuid: Uuid, node: String) -> Answer {
         // Whether it has time left to be asked, and what the clock decides of the call, are
         // recorded, and a replay forces them (CAL-1737). A provider that can't answer has said
         // nothing, which isn't no opinion: the default could let in a player it denies.
-        if p.guard.disabled or not gate(self.bindings.clocks, p.guard.tick_below_percent(90)) { return Answer.Denied }
+        let waiting = p.guard.waits or (p.guard.budgets.holds and self.held_now() >= self.hold_start_ns)
+        if p.guard.disabled or not gate(self.bindings.clocks, not waiting and p.guard.tick_below_percent(90)) { return Answer.Denied }
         var b = self.bindings.copy()
         b.unrouted = true
         var subject = PermissionSubject { player: player, mode: 0, uuid: PluginUuid { most: u64.wrap(uuid.most), least: u64.wrap(uuid.least) }, location: Location {}, dimension: String() }
@@ -2436,8 +2654,16 @@ impl ProviderFrame {
         var runtimes = List<dyn Runtime>()
         let taped = call_begin(b.clocks, mut p.guard)
         let cutoff = if joining { p.guard.swap_tick_cutoff(0) } else { 0u64 }
+        let since = if p.guard.budgets.holds { some(held_stamp_of(self.call_clock, b.folder_clock)) } else { none }
         let out = invoke(mut p, mut runtimes, b, "permissions.check", SLOT_PERMISSIONS, Entry.Call, SCOPE_REGION, false, Budget.Tick, CALL_KIND_PROVIDER, claim.raw, input)
         if joining { _ = p.guard.swap_tick_cutoff(cutoff) }
+        if let start = since {
+            if out.ran {
+                let (wall, held) = held_since_of(self.call_clock, b.folder_clock, start, out.nanos)
+                let owner = self.owner
+                self.record_held(owner, String("permissions.check"), wall, held)
+            }
+        }
         call_end(b.clocks, taped, p.guard)
         var resumed = unsafe { services_at(b.services) }
         let success = out.fault == none and out.status != none and out.code() >= 0
@@ -2553,6 +2779,10 @@ struct ServiceFrame {
     // The plugins whose calls this invocation is made in the middle of, `PluginHost.living_all`
     // (CAL-2676).
     within: List<usize> = []
+    // Time held by `hold_tick` votes and layers in this tick so far, and those recorded here (CAL-2956).
+    held_ns: u64 = 0
+    hold_start_ns: u64 = 0
+    held: List<(usize, String, u64, u64, bool)> = []
 }
 
 impl ServiceFrame {
@@ -3086,7 +3316,8 @@ impl Router {
         }
         let reserve_fuel = SERVICE_RESERVE_MS * FUEL_PER_MS
         var lent = unsafe { frame.value.plugins.at(k) }
-        let budget_ns = lent.value.guard.left_ns(lending.budget)
+        let held_waits = layer and lent.value.guard.budgets.holds and frame.value.held_ns >= frame.value.hold_start_ns
+        let budget_ns = if held_waits { 0u64 } else { lent.value.guard.left_ns(lending.budget) }
         let room_ns = if begun_at >= deadline or deadline - begun_at <= reserve_ns { 0u64 } else { deadline - begun_at - reserve_ns }
         let cap_ns = if budget_ns < room_ns { budget_ns } else { room_ns }
         let own_fuel = i64.wrap(cap_ns / 1000) * (FUEL_PER_MS / 1000)
@@ -3172,6 +3403,8 @@ impl Router {
         b.menu_serial = 0
         if layer { b.mob = lending.mob.copy() }
         if layer { frame.value.act_failed = false }
+        let holds = layer and lent.value.guard.budgets.holds
+        let held_before = frame.value.held.len()
         // Release the frame before the call runs: its own calls take it again.
         unsafe { _ = frame.into_ptr() }
         let clock = b.service_clock
@@ -3183,6 +3416,10 @@ impl Router {
         var exhausted = false
         var fault: Fault? = none
         var ran: Outcome? = none
+        var held_start: (u64, u64, u64)? = none
+        var layer_ran = false
+        var layer_nanos: u64 = 0
+        var clock_excluded = false
         var journal: List<u8>? = if lending.act_service { some([]) } else { none }
         if let token = begun {
             b.plugin = u32.wrap(k)
@@ -3231,11 +3468,14 @@ impl Router {
                 }
                 lent.value.guard.query = true
             }
+            if holds { held_start = some(held_stamp_of(timer, b.folder_clock)) }
             let out = if ready {
                 invoke_backend(mut lent.value, mut runtimes, b, lending.handler, Entry.Call, scope, false, lending.budget, lending.kind, lending.subject, given, layer, replay_cap: replay_cap)
             } else {
                 Outcome { status: none, fault: none, micros: 0 }
             }
+            layer_ran = out.ran
+            layer_nanos = out.nanos
             if caller_fuel >= 0 { unsafe { cx_fuel_set(caller_fuel) } }
             let ran_ns = timer.took(called.wall)
             let nested_ns = clock_ns(b.nest)
@@ -3349,11 +3589,35 @@ impl Router {
             }
             resumed.value.end_service(token, mark, kept, if lending.undo and out.ran { some(lending.subject) } else { none })
             unsafe { _ = resumed.into_ptr() }
+            clock_excluded = layer or failed != none
             fault = failed
             if kept { ran = some(out) }
         }
         unsafe { _ = lent.into_ptr() }
         var back = unsafe { cell.as_ptr().cast<*ServiceFrame>().read().to_box() }
+        var own_held: (u64, u64)? = none
+        if let start = held_start {
+            if layer_ran {
+                let (wall, held) = held_since_of(timer, b.folder_clock, start, layer_nanos)
+                var inner_wall: u64 = 0
+                var inner_ns: u64 = 0
+                for idx in held_before..back.value.held.len() {
+                    if b.folder_clock == 0 and back.value.held[idx].4 { continue }
+                    inner_wall += back.value.held[idx].2
+                    inner_ns += back.value.held[idx].3
+                }
+                own_held = some((wall.saturating_sub(inner_wall), held.saturating_sub(inner_ns)))
+            }
+        }
+        if clock_excluded {
+            for idx in held_before..back.value.held.len() {
+                back.value.held[idx].4 = true
+            }
+        }
+        if let (own_wall, self_ns) = own_held {
+            back.value.held_ns += own_wall
+            back.value.held.push((k, lending.handler.copy(), own_wall, self_ns, true))
+        }
         back.value.depth -= 1
         back.value.deadline_ns = deadline
         back.value.room_ns = room
@@ -4628,6 +4892,8 @@ pub struct PluginHost {
     pub permission_conflict: Notice? = none
     pub worldgen_conflicts: List<Notice> = []
     generation_policy: Selection = Selection()
+    // What keeps the plugins' shared caches from waiting for each other, from the first one (CAL-2663).
+    generator_threads: Shared<CacheThreads>? = none
     stage_claims: List<(usize, String, StageClaim)> = []
     // The claims of the plugins disabled since, for a dimension opened after.
     lost_claims: List<Claimant> = []
@@ -5780,8 +6046,8 @@ impl PluginHost {
     fn makers(self, key: String) -> List<GeneratorPin> {
         var out = List<GeneratorPin>()
         let enabled = self.worldgen_enabled()
-        for stage in 0u32..WORLDGEN_LOCATE {
-            if WORLDGEN_CHUNK_STAGES & (1u32 << stage) == 0 { continue }
+        for stage in 0u32..=WORLDGEN_LAST {
+            if WORLDGEN_MAKERS & (1u32 << stage) == 0 { continue }
             var policy = Selection()
             var chain = List<usize>()
             if self.has_explicit_stage(stage) {
@@ -5973,7 +6239,7 @@ impl PluginHost {
             resolved.clear()
             let pins = self.generation_policy.pinned()
             var matched = Set<String>()
-            for stage in 0u32..=WORLDGEN_LOCATE {
+            for stage in 0u32..=WORLDGEN_LAST {
                 if WORLDGEN_TARGETS & (1u32 << stage) == 0 { continue }
                 if not self.has_explicit_stage(stage) {
                     if stage == WORLDGEN_STAGE_TERRAIN {
@@ -6720,7 +6986,7 @@ impl PluginHost {
     }
 
     pub fn worldgen_provider(self, info: StageInfo) -> AbiHandle? {
-        if info.stage > WORLDGEN_LOCATE or (WORLDGEN_TARGETS >> info.stage) & 1 == 0 { return none }
+        if info.stage >= 32 or (WORLDGEN_TARGETS >> info.stage) & 1 == 0 { return none }
         if not self.has_explicit_stage(info.stage) {
             if info.stage != WORLDGEN_STAGE_TERRAIN { return none }
             let claim = self.generation_policy.provider(info.world, self.dimensions) else return none
@@ -6740,19 +7006,33 @@ impl PluginHost {
 
     pub fn worldgen_position(mut self, world: u64, stage: u32, seed: i64, args: List<u8>) -> Outcome? {
         if self.settings.replays { return none }
-        let op = if stage == WORLDGEN_LOCATE { PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE } else { PROVIDER_WORLDGEN_OP_SPAWN_POSITION }
-        let claim = self.worldgen_provider(StageInfo { world: world, stage: stage }) else return none
+        let op = if stage == WORLDGEN_LOCATE { PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE } else if stage == WORLDGEN_LOCATE_BIOME { PROVIDER_WORLDGEN_OP_LOCATE_BIOME } else { PROVIDER_WORLDGEN_OP_SPAWN_POSITION }
+        let claim = self.worldgen_provider(StageInfo { world: world, stage: stage }) else {
+            // Vanilla's structures and biomes aren't there where a generator that was disabled made
+            // the world, so none is found (CAL-2663).
+            if not self.lookup_owned(world, stage) { return none }
+            return some(Outcome { status: some(STATUS_OK), fault: none, micros: 0 })
+        }
         let i = usize(claim.index())
         if not self.calls_run(i) { return none }
         var input = List<u8>()
         put_u32_le(mut input, op)
         input.extend(args)
-        let handler = if stage == WORLDGEN_LOCATE { String("worldgen.locate_structure") } else { String("worldgen.spawn_position") }
+        let handler = if stage == WORLDGEN_LOCATE { String("worldgen.locate_structure") } else if stage == WORLDGEN_LOCATE_BIOME { String("worldgen.locate_biome") } else { String("worldgen.spawn_position") }
         self.bindings.worldgen_raw_seed = some(seed)
         self.bindings.worldgen_config = self.config_in(i, world)
+        self.bindings.worldgen_shared = self.plugins[i].shared_cache(self.cache_threads())
+        self.bindings.worldgen_world = world
         let out = self.call(i, handler, SCOPE_WORLDGEN, Budget.Worldgen, CALL_KIND_PROVIDER, claim.raw, input, slot: SLOT_WORLDGEN)
         self.bindings.worldgen_raw_seed = none
         self.bindings.worldgen_config = none
+        self.bindings.worldgen_shared = none
+        self.bindings.worldgen_world = 0
+        // Where a generator owns the lookup, vanilla's would find what its world hasn't got, so one
+        // that failed finds nothing (CAL-2663).
+        if (out.fault != none or out.code() < 0) and self.lookup_owned(world, stage) {
+            return some(Outcome { status: some(STATUS_OK), fault: none, micros: out.micros })
+        }
         return some(out)
     }
 
@@ -6767,7 +7047,7 @@ impl PluginHost {
             if complete.len() != 1 { return some(TerrainHook.new(StoppedTerrain {})) }
             self.makes_chunks(world, complete)
             if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
-            return some(TerrainHook.new(TerrainChain { choices: complete.copy(), starts: [], biomes: [], terrain: [], surface: [], features: [], initial_mobs: [], accounts: complete, scratch: self.terrain_scratch!.copy() }))
+            return some(TerrainHook.new(TerrainChain { choices: complete.copy(), starts: [], biomes: [], terrain: [], surface: [], carvers: [], features: [], initial_mobs: [], heights: [], accounts: complete, scratch: self.terrain_scratch!.copy() }))
         }
         let explicit = self.has_explicit_stage(WORLDGEN_STAGE_TERRAIN)
         let choices: List<TerrainChoice> = if explicit { [] } else { self.terrain_choices(world, worlds, type_id, seed, min_y, height) }
@@ -6775,11 +7055,13 @@ impl PluginHost {
         let starts = self.stage_choices(WORLDGEN_STAGE_STRUCTURE_STARTS, world, worlds, type_id, seed, min_y, height)
         let biomes = self.stage_choices(WORLDGEN_STAGE_BIOMES, world, worlds, type_id, seed, min_y, height)
         let surface = self.stage_choices(WORLDGEN_STAGE_SURFACE_AND_CARVERS, world, worlds, type_id, seed, min_y, height)
+        let carvers = self.stage_choices(WORLDGEN_STAGE_CARVERS, world, worlds, type_id, seed, min_y, height)
         let features = self.stage_choices(WORLDGEN_STAGE_FEATURES, world, worlds, type_id, seed, min_y, height)
         let initial_mobs = self.stage_choices(WORLDGEN_STAGE_INITIAL_MOBS, world, worlds, type_id, seed, min_y, height)
+        let heights = self.stage_choices(WORLDGEN_BASE_HEIGHT, world, worlds, type_id, seed, min_y, height)
         var accounts = List<TerrainChoice>()
         var found = Set<u32>()
-        for group in [choices.copy(), starts.copy(), biomes.copy(), terrain.copy(), surface.copy(), features.copy(), initial_mobs.copy()] {
+        for group in [choices.copy(), starts.copy(), biomes.copy(), terrain.copy(), surface.copy(), carvers.copy(), features.copy(), initial_mobs.copy(), heights.copy()] {
             for choice in group {
                 let id = choice.slot.value.plugin
                 if found.contains(id) { continue }
@@ -6787,13 +7069,76 @@ impl PluginHost {
                 accounts.push(choice.copy())
             }
         }
+        let owned = self.owned_stages(world)
+        // Nothing takes the place of a whole generator that can't be called (CAL-2663).
+        for (stage, called) in [(WORLDGEN_STAGE_STRUCTURE_STARTS, not starts.is_empty()), (WORLDGEN_STAGE_BIOMES, not biomes.is_empty()), (WORLDGEN_STAGE_TERRAIN, not terrain.is_empty()), (WORLDGEN_STAGE_SURFACE_AND_CARVERS, not surface.is_empty()), (WORLDGEN_STAGE_CARVERS, not carvers.is_empty()), (WORLDGEN_STAGE_FEATURES, not features.is_empty()), (WORLDGEN_STAGE_INITIAL_MOBS, not initial_mobs.is_empty()), (WORLDGEN_BASE_HEIGHT, not heights.is_empty())] {
+            if (owned >> stage) & 1 != 0 and not called { return some(TerrainHook.new(StoppedTerrain {})) }
+        }
         if accounts.is_empty() { return none }
         var makers = List<TerrainChoice>()
         if not choices.is_empty() { makers.push(choices[0].copy()) }
-        for group in [starts.copy(), biomes.copy(), terrain.copy(), surface.copy(), features.copy(), initial_mobs.copy()] { makers.extend(group) }
+        for group in [starts.copy(), biomes.copy(), terrain.copy(), surface.copy(), carvers.copy(), features.copy(), initial_mobs.copy(), heights.copy()] { makers.extend(group) }
         self.makes_chunks(world, makers)
         if self.terrain_scratch == none { self.terrain_scratch = some(TerrainScratch.new()) }
-        return some(TerrainHook.new(TerrainChain { choices: choices, starts: starts, biomes: biomes, terrain: terrain, surface: surface, features: features, initial_mobs: initial_mobs, accounts: accounts, scratch: self.terrain_scratch!.copy() }))
+        return some(TerrainHook.new(TerrainChain { choices: choices, starts: starts, biomes: biomes, terrain: terrain, surface: surface, carvers: carvers, features: features, initial_mobs: initial_mobs, heights: heights, accounts: accounts, scratch: self.terrain_scratch!.copy(), owned: owned }))
+    }
+
+    // Whether a whole generator owns `stage` of the dimension `key`, a disabled one among them, as
+    // nothing else makes chunks in its place (CAL-2663).
+    fn stage_owned(self, key: String, stage: u32) -> bool {
+        var claims = self.stage_claims.copy()
+        claims.extend(self.lost_stages.copy())
+        var able = self.worldgen_enabled()
+        for (i, _, _) in self.lost_stages { able.insert(i) }
+        let policy = self.generation_policy.for_stage(stage, claims)
+        let claim = policy.op_replacement(key, 0, able) else return false
+        return policy.claim_owns(claim)
+    }
+
+    // Whether a whole generator owns the lookup `stage` in the world with the handle `world`.
+    fn lookup_owned(self, world: u64, stage: u32) -> bool {
+        if stage != WORLDGEN_LOCATE and stage != WORLDGEN_LOCATE_BIOME { return false }
+        for (handle, key) in self.dimensions {
+            if handle == world and not key.is_empty() { return self.stage_owned(key, stage) }
+        }
+        return false
+    }
+
+    /// A bit for each stage that shapes new chunks which a whole generator owns in the dimension
+    /// (CAL-2663).
+    pub fn owned_stages(self, world: usize) -> u32 {
+        if world >= self.dimensions.len() or self.dimensions[world].1.is_empty() { return 0 }
+        if self.stage_claims.is_empty() and self.lost_stages.is_empty() { return 0 }
+        var owned = 0u32
+        for stage in 0u32..=WORLDGEN_LAST {
+            if WORLDGEN_MAKERS & (1u32 << stage) != 0 and self.stage_owned(self.dimensions[world].1, stage) { owned |= 1u32 << stage }
+        }
+        return owned
+    }
+
+    /// Whether a plugin's worldgen provider was selected to make part of the dimension's chunks, one
+    /// that's disabled by now included, as the chunks it made part of may still come.
+    pub fn generates(self, world: usize) -> bool {
+        if world >= self.dimensions.len() { return false }
+        for p in self.plugins {
+            if not p.makes_chunks.is_empty() and p.makes_chunks.contains(self.dimensions[world].1) { return true }
+        }
+        return false
+    }
+
+    /// Whether `keep_records` has anywhere to keep them.
+    pub fn takes_records(self) -> bool { return self.services != none }
+
+    /// What providers kept with a chunk, made their plugins' own data (CAL-2663).
+    pub fn keep_records(mut self, world: String, x: i32, z: i32, kept: List<KeptRecord>) -> List<String> {
+        if let s = mut self.services { return s.value.keep_generated(world, x, z, kept) }
+        return []
+    }
+
+    /// Whether any plugin claims the dimension's carvers as a stage of their own (CAL-2663).
+    pub fn carvers_claimed(self, world: usize) -> bool {
+        if not self.has_explicit_stage(WORLDGEN_STAGE_CARVERS) or world >= self.dimensions.len() or self.dimensions[world].1.is_empty() { return false }
+        return not self.generation_policy.for_stage(WORLDGEN_STAGE_CARVERS, self.stage_claims).op_chain(self.dimensions[world].1, 0, self.worldgen_enabled()).is_empty()
     }
 
     /// What places the feature types plugins add in the dimension, none where they add none
@@ -6859,8 +7204,10 @@ impl PluginHost {
         choices.extend(self.stage_choices(WORLDGEN_STAGE_STRUCTURE_STARTS, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_BIOMES, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_SURFACE_AND_CARVERS, world, worlds, type_id, seed, min_y, height))
+        choices.extend(self.stage_choices(WORLDGEN_STAGE_CARVERS, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_FEATURES, world, worlds, type_id, seed, min_y, height))
         choices.extend(self.stage_choices(WORLDGEN_STAGE_INITIAL_MOBS, world, worlds, type_id, seed, min_y, height))
+        choices.extend(self.stage_choices(WORLDGEN_BASE_HEIGHT, world, worlds, type_id, seed, min_y, height))
         if choices.is_empty() { return none }
         for i in from..choices.len() { makers.push(choices[i].copy()) }
         self.makes_chunks(world, makers)
@@ -6924,8 +7271,8 @@ impl PluginHost {
         var stages = self.stage_claims.copy()
         stages.extend(self.lost_stages.copy())
         stages.sort_by(|a, b| a.0.cmp(b.0))
-        for stage in 0u32..WORLDGEN_LOCATE {
-            if WORLDGEN_CHUNK_STAGES & (1u32 << stage) == 0 { continue }
+        for stage in 0u32..=WORLDGEN_LAST {
+            if WORLDGEN_MAKERS & (1u32 << stage) == 0 { continue }
             var makers = List<usize>()
             if stages.any(|entry| entry.2.stages & (1u32 << stage) != 0) {
                 for (i, _) in policy.for_stage(stage, stages).op_chain(key.copy(), 0, all) { makers.push(i) }
@@ -6986,6 +7333,13 @@ impl PluginHost {
         return choices
     }
 
+    fn cache_threads(mut self) -> Shared<CacheThreads> {
+        if let made = self.generator_threads { return made.copy() }
+        let made = Shared(CacheThreads.new())
+        self.generator_threads = some(made.copy())
+        return made
+    }
+
     fn terrain_choice(mut self, i: usize, claim: AbiHandle, info: StageInfo, seed: i64) -> TerrainChoice? {
         let ops = self.generation_policy.for_stage(info.stage, self.stage_claims).claim_ops(claim)
         var b = Bindings.empty(none)
@@ -6999,6 +7353,8 @@ impl PluginHost {
         b.worldgen_config = self.config_in(i, info.world)
         var slot = self.plugins[i].terrain_plan(self.settings, b, info, seed, claim) else return none
         slot.ops = ops
+        slot.shared = self.plugins[i].shared_cache(self.cache_threads())
+        slot.whole = self.generation_policy.for_stage(info.stage, self.stage_claims).claim_owns(claim)
         if self.plugins[i].pool == none {
             if self.settings.terrain_inputs { self.plugins[i].guard.input_time(0) }
             let pool = TerrainPool { permits: Shared(Receiver<bool>()), account: slot.account.copy() }
@@ -7157,7 +7513,7 @@ impl PluginHost {
     /// Reserve once per worker, not per job. Only locally checked, metered SDK
     /// builds can opt in. An older shim must never fall through to the live table.
     pub fn terrain_slot(mut self, info: StageInfo, seed: i64) -> TerrainSlot? {
-        if self.unload_prepared or info.stage > WORLDGEN_STAGE_INITIAL_MOBS or (WORLDGEN_CHUNK_STAGES >> info.stage) & 1 == 0 { return none }
+        if self.unload_prepared or info.stage >= 32 or (WORLDGEN_CHUNK_STAGES >> info.stage) & 1 == 0 { return none }
         let claim = self.worldgen_provider(info) else return none
         let i = usize(claim.index())
         var b = Bindings.empty(none)
@@ -7176,13 +7532,18 @@ impl PluginHost {
     pub fn worldgen_stage(mut self, provider: AbiHandle?, info: StageInfo, table: BlockStates, chunk: mut Chunk) -> i32 {
         let claim = provider else return 0
         if not claim.is(HANDLE_PROVIDER) { return STATUS_BAD_HANDLE }
-        if info.stage > WORLDGEN_STAGE_INITIAL_MOBS or (WORLDGEN_CHUNK_STAGES >> info.stage) & 1 == 0 { return STATUS_STALE_HANDLE }
+        if info.stage >= 32 or (WORLDGEN_CHUNK_STAGES >> info.stage) & 1 == 0 { return STATUS_STALE_HANDLE }
         let i = usize(claim.index())
         let live = self.worldgen_provider(info) else return STATUS_STALE_HANDLE
         if claim.raw != live.raw { return STATUS_STALE_HANDLE }
         let worlds = some(Shared(self.dimensions.copy()))
+        let whole = self.generation_policy.for_stage(info.stage, self.stage_claims).claim_owns(claim)
         let gen = match Generation.bind(info, worlds, self.bindings.custom.value, table, chunk) {
-            ok(g) => Shared(g),
+            ok(g) => {
+                var bound = g
+                bound.whole = whole
+                Shared(bound)
+            },
             err(status) => return status,
         }
         var input = List<u8>()
@@ -7458,7 +7819,8 @@ impl PluginHost {
             self.living_lent = false
         }
         if scope == SCOPE_LIVE { self.living = some(i) }
-        var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input)
+        var nested_held = List<(usize, String, u64, u64, bool)>()
+        var out = self.invoke_call(i, handler, if slot == SLOT_BY_KIND { slot_of(kind, subject) } else { slot }, scope, budget, kind, subject, input, mut nested_held)
         if scope == SCOPE_LIVE { self.bindings.service_clock = previous_clock }
         self.calling = false
         if scope == SCOPE_LIVE { self.living = none }
@@ -7473,9 +7835,18 @@ impl PluginHost {
         self.bindings.restoring = none
         self.bindings.resolving = none
         self.bindings.travelling = none
+        var nested_wall: u64 = 0
+        var nested_ns: u64 = 0
+        for (owner, what, wall, ns, excluded) in nested_held {
+            if self.bindings.folder_clock != 0 or not excluded {
+                nested_wall += wall
+                nested_ns += ns
+            }
+            self.note_held(owner, what, wall, ns)
+        }
         if let start = since {
             let (wall, held) = self.held_since(start, out.nanos)
-            self.note_held(i, handler, wall, held)
+            self.note_held(i, handler, wall.saturating_sub(nested_wall), held.saturating_sub(nested_ns))
         }
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or kind == CALL_KIND_LIVE or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
@@ -8383,7 +8754,7 @@ impl PluginHost {
         return taken
     }
 
-    fn invoke_call(mut self, i: usize, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>) -> Outcome {
+    fn invoke_call(mut self, i: usize, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, nested_held: mut List<(usize, String, u64, u64, bool)>) -> Outcome {
         // A management RPC method's negative status is its error answer, as a service's failure
         // is, not a fault, so clients sending bad requests can't get its plugin disabled (CAL-2090).
         let faults = kind != CALL_KIND_RPC
@@ -8397,7 +8768,7 @@ impl PluginHost {
             if let Backend.Foreign(_, _) = self.plugins[usize(winner!)].backend { voting = false }
         }
         if not self.bindings.unrouted and (self.routes_services(i, scope) or self.layered()) {
-            return self.invoke_routed(i, if voting { winner } else { none }, handler, slot, scope, budget, kind, subject, input, faults)
+            return self.invoke_routed(i, if voting { winner } else { none }, handler, slot, scope, budget, kind, subject, input, faults, mut nested_held)
         }
         if not voting {
             if scope == SCOPE_LIVE and not self.bindings.lent and self.plugins[i].keeps_live(scope, kind) {
@@ -8433,10 +8804,13 @@ impl PluginHost {
             bindings.online = bindings.net_players.copy()
             bindings.everyone = none
         }
-        var frame = ProviderFrame { plugins: PluginSlots.of(mut self.plugins), owner: owner, bindings: bindings, worlds: self.dimensions.copy() }
-        self.bindings.voter = some(Voter { at: unsafe { u64(addr_of(mut frame).addr()) } })
+        var frame = ProviderFrame { plugins: PluginSlots.of(mut self.plugins), owner: owner, bindings: bindings, worlds: self.dimensions.copy(), call_clock: self.call_clock, held_ns: self.held_ns, hold_start_ns: self.settings.hold_start_ns }
+        let frame_at = unsafe { u64(addr_of(mut frame).addr()) }
+        frame.stack_at = frame_at
+        self.bindings.voter = some(Voter { at: frame_at })
         let out = invoke(mut self.plugins[i], mut self.runtimes, self.bindings, handler, slot, Entry.Call, scope, false, budget, kind, subject, input, faults)
         self.bindings.voter = none
+        nested_held.extend(frame.held)
         drain_logs_into(mut self.notices, mut self.plugins[owner])
         for f in frame.faults {
             if not f.deferred { self.notices.push(Notice.Faulted(f.copy())) }
@@ -9050,8 +9424,9 @@ impl PluginHost {
     /// Leave half the tick for on-demand checks and other handlers when polling client trees.
     pub fn permission_budget(self, polling: bool) -> bool {
         let owner = self.bindings.permissions else return false
+        let i = usize(owner)
         // Recorded, and a replay forces it (CAL-1737).
-        return gate(self.bindings.clocks, self.plugins[usize(owner)].guard.tick_below_percent(if polling { 50 } else { 90 }))
+        return gate(self.bindings.clocks, not self.plugins[i].guard.waits and self.plugins[i].guard.tick_below_percent(if polling { 50 } else { 90 }))
     }
 
     pub fn registered_commands(self) -> CommandRegistry? {
@@ -9386,18 +9761,14 @@ impl PluginHost {
     // The time now, the thread's CPU time, and what plugins have waited for so far with none of it:
     // their files, and chunks being read or made.
     fn held_stamp(self) -> (u64, u64, u64) {
-        let waits = self.bindings.folder_clock
-        return (self.call_clock.begins_ns(), self.call_clock.cpu_now(), clock_ns(waits).saturating_sub(clock_ns(fault_cpu_clock(waits))))
+        return held_stamp_of(self.call_clock, self.bindings.folder_clock)
     }
 
     // How long a call that began at `start` took, and how much of that it held the server's thread
     // up: its CPU time and what it waited for. Time the thread had no processor on a busy machine
     // isn't the plugin's doing (CAL-1967). On a set clock both are the call's own time, `ns`.
     fn held_since(self, start: (u64, u64, u64), ns: u64) -> (u64, u64) {
-        if self.bindings.folder_clock == 0 { return (ns, ns) }
-        let wall = self.call_clock.took(start.0)
-        let (_, cpu, waited) = self.held_stamp()
-        return (wall, (cpu.saturating_sub(start.1) + waited.saturating_sub(start.2)).min(wall))
+        return held_since_of(self.call_clock, self.bindings.folder_clock, start, ns)
     }
 
     // Notes that a call of `handler` in plugin `i`, which may hold the tick up, took `wall`, its
@@ -10121,7 +10492,7 @@ impl PluginHost {
     // Runs plugin `i`'s call with the other plugins lent to a service frame (CAL-1760), the
     // permission provider `voter` among them, voting from there. Its services' faults are
     // settled once the call has ended with the services.
-    fn invoke_routed(mut self, i: usize, voter: u32?, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool) -> Outcome {
+    fn invoke_routed(mut self, i: usize, voter: u32?, handler: String, slot: usize, scope: u32, budget: Budget, kind: u32, subject: u64, input: List<u8>, statuses_fault: bool, nested_held: mut List<(usize, String, u64, u64, bool)>) -> Outcome {
         let plugins = PluginSlots.of(mut self.plugins)
         // The time of service calls that faulted, kept out of each caller's own, then that of every
         // service call, kept out of a calling service's own, then a WebAssembly caller's fuel left
@@ -10132,7 +10503,7 @@ impl PluginHost {
         let left = self.plugins[i].guard.left_ns(budget)
         var active = [0usize; 1 + usize(MAX_SERVICE_DEPTH)]
         active[0] = i
-        var frame = ServiceFrame { plugins: plugins, active: active, bindings_at: unsafe { u64(addr_of(mut self.bindings).addr()) }, service_clock: self.bindings.service_clock, call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: self.plugins[i].guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy(), within: if self.aside.is_empty() { [] } else { self.living_all() } }
+        var frame = ServiceFrame { plugins: plugins, active: active, bindings_at: unsafe { u64(addr_of(mut self.bindings).addr()) }, service_clock: self.bindings.service_clock, call_clock: self.call_clock, began: self.call_clock.stamp(), deadline_ns: left, room_ns: self.plugins[i].guard.backstop_left_ns(budget), tape: self.routes_at, subs: self.plugin_subs.copy(), within: if self.aside.is_empty() { [] } else { self.living_all() }, held_ns: self.held_ns, hold_start_ns: self.settings.hold_start_ns }
         let lent_at = unsafe { u64(addr_of(mut frame).addr()) }
         frame.stack_at = lent_at
         if scope == SCOPE_LIVE { self.living_frame = lent_at }
@@ -10143,7 +10514,7 @@ impl PluginHost {
                 bindings.online = bindings.net_players.copy()
                 bindings.everyone = none
             }
-            let votes = ProviderFrame { plugins: plugins, bindings: bindings, worlds: self.dimensions.copy(), lender: lent_at, owner: usize(owner) }
+            let votes = ProviderFrame { plugins: plugins, bindings: bindings, worlds: self.dimensions.copy(), lender: lent_at, stack_at: lent_at, call_clock: self.call_clock, held_ns: self.held_ns, hold_start_ns: self.settings.hold_start_ns, owner: usize(owner) }
             provider = some(unsafe {
                 let ptr = Box(votes).into_ptr()
                 self.bindings.voter = some(Voter { at: u64(ptr.addr()) })
@@ -10162,6 +10533,7 @@ impl PluginHost {
         self.bindings.router = none
         self.bindings.voter = none
         self.bindings.service_clock = 0
+        nested_held.extend(frame.held)
         frame.called.sort()
         for called in frame.called {
             drain_logs_into(mut self.notices, mut self.plugins[called])
@@ -13141,4 +13513,70 @@ fn only_later_reloads_can_replace_dependency_requirements() {
     host.services = none
     assert(host.swapped_later(batch, "mail", 1) != none)
     assert(host.swapped_later(batch, "mail", 2) == none)
+}
+
+@test
+fn permission_vote_checks_nested_stack() {
+    let rx = Receiver<u64>()
+    var host = mail_host("vote-stack", rx.sender())
+    let uuid = Uuid { most: 0, least: 1 }
+    var here: u64 = 0
+    let deep_stack = unsafe { u64(addr_of(mut here).addr()) } + NESTED_STACK + 4096
+    var standalone = ProviderFrame {
+        plugins: PluginSlots.of(mut host.plugins),
+        bindings: host.bindings.copy(),
+        worlds: [],
+        stack_at: deep_stack,
+        call_clock: host.call_clock,
+        owner: 0,
+    }
+    var voter = Voter { at: unsafe { u64(addr_of(mut standalone).addr()) } }
+    assert(voter.answer(1, uuid, String("demo.node")) == Answer.Denied, "standalone vote fails closed past NESTED_STACK")
+
+    var active = [0usize; 1 + usize(MAX_SERVICE_DEPTH)]
+    active[0] = 1
+    var services = ServiceFrame {
+        plugins: PluginSlots.of(mut host.plugins),
+        active: active,
+        bindings_at: unsafe { u64(addr_of(mut host.bindings).addr()) },
+        service_clock: 0,
+        call_clock: host.call_clock,
+        began: host.call_clock.stamp(),
+        deadline_ns: 10000000,
+        room_ns: 10000000,
+        subs: host.plugin_subs.copy(),
+    }
+    var routed = ProviderFrame {
+        plugins: PluginSlots.of(mut host.plugins),
+        bindings: host.bindings.copy(),
+        worlds: [],
+        lender: unsafe { u64(addr_of(mut services).addr()) },
+        stack_at: deep_stack,
+        call_clock: host.call_clock,
+        owner: 0,
+    }
+    var routed_voter = Voter { at: unsafe { u64(addr_of(mut routed).addr()) } }
+    assert(routed_voter.answer(1, uuid, String("demo.node")) == Answer.Denied, "routed vote fails closed past NESTED_STACK")
+    assert(services.called.is_empty(), "refused vote must not mark provider as called")
+
+    services.active[0] = 0
+    assert(routed_voter.answer(1, uuid, String("demo.node")) == Answer.Default, "re-entrant provider stays Answer.Default even when stack is deep")
+    assert(services.called.is_empty())
+}
+
+@test
+fn hold_tick_waits_stops_left_ns_and_permission_budget() {
+    let rx = Receiver<u64>()
+    var host = mail_host("vote-waits", rx.sender())
+    host.bindings.permissions = some(0)
+    assert(host.plugins[0].guard.left_ns(Budget.Tick) > 0)
+    assert(host.permission_budget(false) and host.permission_budget(true))
+    host.plugins[0].guard.waits = true
+    assert(host.plugins[0].guard.left_ns(Budget.Tick) == 0, "waits must zero left_ns on Budget.Tick")
+    assert(host.plugins[0].guard.left_ns(Budget.Outbound) == 0, "waits must zero left_ns on Budget.Outbound")
+    assert(host.plugins[0].guard.left_ns(Budget.Service) > 0, "waits must leave Budget.Service alone")
+    assert(not host.permission_budget(false) and not host.permission_budget(true), "waits must stop permission_budget")
+    host.plugins[0].guard.waits = false
+    assert(host.plugins[0].guard.left_ns(Budget.Tick) > 0)
+    assert(host.permission_budget(false) and host.permission_budget(true))
 }

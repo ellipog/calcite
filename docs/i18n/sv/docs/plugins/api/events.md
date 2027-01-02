@@ -2232,7 +2232,7 @@ Innan ett nytt kriterium uppfylls utanför ett direktanrop. Avbrott lämnar fram
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
-| 139 | 1.190 | region | ja | `core` |
+| 139 | 1.191 | region | ja | `core` |
 
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |

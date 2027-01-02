@@ -2232,7 +2232,7 @@ Przed zaliczeniem nowego kryterium poza wywołaniem na żywo. Anulowanie zachowu
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 139 | 1.190 | region | tak | `core` |
+| 139 | 1.191 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |

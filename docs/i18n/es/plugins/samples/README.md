@@ -69,6 +69,7 @@ Compila desde `live_showcase/` con `calx build --plugin --release live_showcase.
 ## Demostraciones de generación de mundo e IA y combate de criaturas {#world-generation-and-mob-aicombat-showcases}
 
 - [Generación de mundo](../../../../../plugins/samples/worldgen_showcase/README.md): Sustituye el terreno de la superficie por crestas de granito con vetas de diorita determinadas por la semilla.
+- [Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md): Genera toda la superficie, con montañas erosionadas, cuevas, biomas y aldeas.
 - [IA y combate de criaturas](../../../../../plugins/samples/mob_ai_showcase/README.md): Hace que los zombis cacen cerdos y reciban la mitad del daño.
 
 ## Lo que definieron los borradores {#what-the-drafts-found}

@@ -42,12 +42,29 @@ pub struct Spins {
     quick: Quick
     fill: Fill
     limits: Limits
+    ask: Ask
+    ask_two: AskTwo
 }
 
 fn turn(times: i64) -> i64 {
     var n: i64 = 1
     for i in 0i64..times { n = (n * 6364136223846793005 + i) ^ (n >> 7) }
     return n | 1
+}
+
+@command("ask")
+pub fn ask(ctx: GlobalCtx, player_name: String, node: String) -> Text ! Text {
+    let player = try ctx.player_by_name(player_name)
+    let allowed = try ctx.permission_check(player, node)
+    return Text.plain("allowed {allowed}")
+}
+
+@command("ask_two")
+pub fn ask_two(ctx: GlobalCtx, player_name: String, first: String, second: String) -> Text ! Text {
+    let player = try ctx.player_by_name(player_name)
+    let a = try ctx.permission_check(player, first)
+    let b = try ctx.permission_check(player, second)
+    return Text.plain("allowed {a} {b}")
 }
 
 @command("spin")
@@ -89,6 +106,88 @@ pub fn fill(ctx: GlobalCtx, mib: i32) -> Text ! Text {
 }
 "#
 
+// Wraps pig AI at priority 5 and hands immediately to the next layer.
+const WRAP_LAYER: str = #"
+import calcite.abi
+import calcite.{PROVIDER_MOB_AI, PROVIDER_MODE_WRAP, STATUS_OK}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var claim = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:pig"), PROVIDER_MODE_WRAP, 5, mut claim)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, _kind: u32, target: u64, _len: u32) -> i32 {
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 { return -1 }
+    var out = List<u8>()
+    let status = abi.provider_call_next(ctx, target, input, mut out)
+    if status < 0 { return status }
+    if abi.invocation_output(ctx, out) != STATUS_OK { return -2 }
+    return 0
+}
+"#
+
+// Claims permission votes and the inner pig AI layer, both with `hold_tick` (CAL-2956).
+const HELD_PROVIDER: str = #"
+import calcite.abi
+import calcite.{CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, PERMISSION_DEFAULT_NOBODY, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MODE_REPLACE, PROVIDER_PERMISSIONS, STATUS_OK}
+import std.bytes.{u32_le}
+import std.registration
+
+const VOTES: u32 = 1
+
+fn turn(times: i64) -> i64 {
+    var n: i64 = 1
+    for i in 0i64..times { n = (n * 6364136223846793005 + i) ^ (n >> 7) }
+    return n | 1
+}
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    var votes = 0u64
+    if abi.provider_claim(ctx, PROVIDER_PERMISSIONS, String(), PROVIDER_MODE_REPLACE, 0, mut votes) != STATUS_OK { return -1 }
+    if not registration.set(VOTES, i64.wrap(votes)) { return -2 }
+    if abi.permission_register_namespace(ctx, String("layer"), PERMISSION_DEFAULT_NOBODY) != STATUS_OK { return -3 }
+    var mob = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:pig"), PROVIDER_MODE_REPLACE, 0, mut mob)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
+    if kind != CALL_KIND_PROVIDER { return -10 }
+    var input = List<u8>()
+    if abi.invocation_input(ctx, mut input) < 0 or input.len() != usize(len) { return -11 }
+    let votes = registration.get(VOTES) ?? 0
+    if votes != 0 and target == u64.wrap(votes) {
+        if input.len() < 12 { return -12 }
+        let node = String.from_utf8(input[12..]) ?? String()
+        if node == "layer.quick" { return abi.invocation_output(ctx, [1u8]) }
+        if node.starts_with("layer.spin.") {
+            let m = i64.parse(node[11..]) ?? 0
+            let n = turn(m * 1000000)
+            return abi.invocation_output(ctx, [if n != 0 { 1u8 } else { 0u8 }])
+        }
+        return abi.invocation_output(ctx, [0u8])
+    }
+    if input.len() < 4 + ENTITY_SNAPSHOT_SIZE { return -13 }
+    let op = u32_le(input, 0)
+    if op == PROVIDER_MOB_AI_OP_ACT {
+        let me = EntitySnapshot.read(input, 4)
+        if me.y > 100.05 {
+            let m = i64.saturate((me.y - 100.0) * 100.0 + 0.5)
+            _ = turn(m * 1000000)
+        }
+    }
+    var out = List<u8>()
+    let status = abi.provider_call_vanilla(ctx, target, input, mut out)
+    if status < 0 { return status }
+    if abi.invocation_output(ctx, out) != STATUS_OK { return -14 }
+    return 0
+}
+"#
+
 // How long the slow plugin may take in this test, so its endless call ends soon.
 const HOLD_MS: i32 = 1500
 // How long it may have held the tick up and still start another call: under what a line in the log takes.
@@ -97,13 +196,13 @@ const HOLD_START: u64 = 40000000
 fn started(dir: String, runtime: String) -> Rig {
     var vanilla = load_vanilla_data()
     vanilla.world.settings.command_spam_threshold_seconds = 0
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("slow"), String("plain")], hold_ms: HOLD_MS, hold_start_ns: HOLD_START }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("slow"), String("plain"), String("wrap"), String("layer")], hold_ms: HOLD_MS, hold_start_ns: HOLD_START }
     settings.wasm = if runtime == "wasm" { some(WasmConfig { allow_download: true }) } else { none }
     var host = PluginHost.start(settings, [])
     for n in host.take_notices() {
         if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
     }
-    assert(host.plugins.len() == 2 and host.plugins[0].runtime == runtime)
+    assert(host.plugins.len() == 4 and host.plugins[0].runtime == runtime)
     host.bind_registries(vanilla.registries.copy())
     let net = Net.new()!
     var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
@@ -232,6 +331,48 @@ fn exercise(dir: String, runtime: String) {
     let waited = heard(mut rig)
     assert(waited.faults.is_empty(), "waiting for a turn is no fault: {waited.faults}")
 
+    // A permission provider vote counts toward the tick's shared hold_tick time under its own
+    // plugin without double-counting into its caller, and stops later votes and hold_tick calls
+    // in the same tick (CAL-2956). Advance past `slow`'s 200-tick HeldTick cooldown first so the
+    // check that `slow` does not report `layer`'s vote time is not masked by cooldown.
+    rig.tick_n(200)
+    _ = heard(mut rig)
+    let spin_m = millions
+    rig.server.sweep(rig.now)
+    let voted = typed(mut rig, "slow:ask_two Ann layer.spin.{spin_m} layer.quick")
+    assert(voted.contains("allowed true false"), "second vote must stop once hold_start_ns is reached: {voted}, {heard(mut rig).faults}")
+    let blocked_by_vote = typed(mut rig, "slow:quick")
+    assert(not blocked_by_vote.contains("quick at"), "hold_tick command must wait after slow vote: {blocked_by_vote}")
+    rig.tick()
+    let vote_heard = heard(mut rig)
+    assert(vote_heard.faults.is_empty(), "slow vote faulted: {vote_heard.faults}")
+    assert(vote_heard.held.any(|h| h.0 == "layer" and h.1 == 1 and h.2 >= 50 and h.3 == "permissions.check"), "vote held_tick notice: {vote_heard.held}")
+    assert(not vote_heard.held.any(|h| h.0 == "slow"), "caller must not double-count vote time: {vote_heard.held}")
+    rig.server.sweep(rig.now)
+    rig.tick()
+    let next_vote = typed(mut rig, "plain:ask Ann layer.quick")
+    assert(next_vote.contains("allowed true"), "vote runs again on the next tick: {next_vote}")
+
+    // A mob AI layer counts toward the tick's shared hold_tick time under its own plugin, without
+    // double-counting into its outer wrapper, and stops later hold_tick calls in that tick (CAL-2956).
+    rig.tick_n(200)
+    _ = heard(mut rig)
+    let pig_y = 100.0 + f64.nearest(spin_m) / 100.0
+    _ = typed(mut rig, "execute at Ann run summon minecraft:pig ~ {pig_y} ~ \{NoGravity:1b\}")
+    rig.server.sweep(rig.now)
+    rig.tick()
+    let blocked_by_layer = typed(mut rig, "slow:quick")
+    assert(not blocked_by_layer.contains("quick at"), "hold_tick command must wait after slow mob AI layer: {blocked_by_layer}")
+    _ = typed(mut rig, "kill @e[type=minecraft:pig]")
+    rig.server.sweep(rig.now)
+    rig.tick()
+    let layer_heard = heard(mut rig)
+    assert(layer_heard.faults.is_empty(), "slow mob AI layer faulted: {layer_heard.faults}")
+    assert(layer_heard.held.any(|h| h.0 == "layer" and h.1 == 1 and h.2 >= 50 and h.3 == "mob_ai.act"), "mob AI layer held_tick notice: {layer_heard.held}")
+    assert(not layer_heard.held.any(|h| h.0 == "wrap"), "outer wrapper must not double-count inner layer: {layer_heard.held}")
+    let after_layer = typed(mut rig, "slow:quick")
+    assert(after_layer.contains("quick at true"), "next tick resumes after mob AI layer: {after_layer}")
+
     // One that never ends is stopped, and the server goes on.
     let start = unsafe { Instant.now() }
     _ = run(mut rig, ann, "slow:forever")
@@ -341,7 +482,7 @@ pub fn main() {
     policy()
     let prebuilt = variable("CALCITE_HOLD_TICK_FIXTURES")
     let publish = "CALCITE_BUILD_HOLD_TICK_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["slow", "plain"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["slow", "plain", "wrap", "layer"]) {
         let dir = temp_dir()!
         let plugins = join(dir.copy(), "plugins")
         if let root = prebuilt {
@@ -350,6 +491,8 @@ pub fn main() {
             let wasm = runtime == "wasm"
             assert(build_plugin(dir.copy(), "slow", SPINS.replace("NAME", "slow"), "\"commands\", \"hold_tick\"", wasm, "1.20"), "building slow needs calx")
             assert(build_plugin(dir.copy(), "plain", SPINS.replace("NAME", "plain"), "\"commands\"", wasm, "1.20"), "building plain needs calx")
+            assert(build_plugin(dir.copy(), "wrap", WRAP_LAYER, "\"providers\", \"hold_tick\"", wasm, "1.20"), "building wrap needs calx")
+            assert(build_plugin(dir.copy(), "layer", HELD_PROVIDER, "\"providers\", \"hold_tick\"", wasm, "1.20"), "building layer needs calx")
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

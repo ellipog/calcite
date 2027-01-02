@@ -712,10 +712,21 @@ Stegen i chunkgenereringen som en leverantör av världsgenerering kan ersätta 
 | `structure_starts` | 0 | Placerar strukturstarter. |
 | `biomes` | 1 | Fyller biombuffertarna. |
 | `terrain` | 2 | Fyller buffertarna för blocktillstånd med grundterrängen. |
-| `surface_and_carvers` | 3 | Tillämpar de sammanslagna ytreglerna och huggar ut grottor och raviner. Värde 4 är inte ett separat steg. |
+| `surface_and_carvers` | 3 | Tillämpar ytreglerna och hugger ut grottor och raviner. När det finns ett anspråk på `carvers` hugger det inte ut något. Värdena 4, 7, 8 och 10 är inte steg. |
 | `features` | 5 | Placerar features och strukturdelar. |
 | `initial_mobs` | 6 | Spawnar chunkens första mobbar. En omslutning kan behålla eller undertrycka vanillas spawning och lägga till entiteter, men kan inte granska eller skriva om vanillas mobbar. |
 | `complete` | 9 | Skapar en oberoende chunk från luft med biomer och terrängdetaljer. Calcite beräknar höjdkartor. Verktygen hoppar över den första spawningen av mobbar i vanilla och jämför entiteterna som generatorn ger. Bara i generatorverktygen. |
+| `carvers` | 11 | Hugger ut grottor och raviner. Körs bara skilt från `surface_and_carvers` när det finns ett anspråk på steget. |
+
+### VanillaPart
+
+Det ett steg i världsgenereringen kan låta vanilla placera runt sitt eget arbete. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `structures` | 1 | Delarna av de strukturer som når in i chunken. |
+| `features` | 2 | Features från biomen i chunken. |
+| `carvers` | 4 | Grottor och raviner, bara i `surface_and_carvers`. |
 
 ### PathType
 
@@ -1457,6 +1468,19 @@ En chunksektion på 16x16x16 i mängd: blocktillstånds-id:n vid körning och bi
 | `biomes` | `u32[64]` | 16384 | Biomernas id:n vid körning per cell på 4x4x4, på index `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Hur många tillstånd som inte är luft. Värden räknar om det vid skrivning. |
 | `reserved` | `u32` | 16644 | Noll. |
+
+### ClimatePoint
+
+Värdena som vanilla väljer biom efter. 48 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | Temperatur. |
+| `humidity` | `f64` | 8 | Luftfuktighet. |
+| `continentalness` | `f64` | 16 | Kontinentalitet, lägre till havs och högre i inlandet. |
+| `erosion` | `f64` | 24 | Erosion, högre där marken är plattare. |
+| `depth` | `f64` | 32 | Djup under ytan. |
+| `weirdness` | `f64` | 40 | Weirdness, som väljer varianter av biom. |
 
 ### StageInfo
 

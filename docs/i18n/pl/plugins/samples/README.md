@@ -69,6 +69,7 @@ W katalogu `live_showcase/` skompiluj wtyczkę poleceniem `calx build --plugin -
 ## Przykłady generowania świata, sztucznej inteligencji mobów i walki {#world-generation-and-mob-aicombat-showcases}
 
 - [Generowanie świata](../../../../../plugins/samples/worldgen_showcase/README.md) pokazuje, jak zastąpić teren świata podstawowego granitowymi grzbietami z żyłami diorytu, których przebieg zależy od ziarna świata.
+- [Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) pokazuje, jak wygenerować cały świat podstawowy z zerodowanymi górami, jaskiniami, biomami i wioskami.
 - [Sztuczna inteligencja mobów i walka](../../../../../plugins/samples/mob_ai_showcase/README.md) pokazuje, jak sprawić, by zombie polowały na świnie i otrzymywały o połowę mniej obrażeń.
 
 ## Wnioski z pierwszych projektów {#what-the-drafts-found}

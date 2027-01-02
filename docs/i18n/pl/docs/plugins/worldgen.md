@@ -1,6 +1,6 @@
 ---
 title: Generowanie świata
-description: Jak za pomocą dostawcy worldgen generować teren w wybranym wymiarze, przetwarzając po jednej sekcji chunka.
+description: Jak generować wymiar za pomocą wtyczki, od samego terenu po kompletny generator.
 ---
 
 # Generowanie świata
@@ -34,7 +34,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 Zasady rejestracji opisano w rozdziale [Dostawcy](providers.md). Wtyczka potrzebuje uprawnienia `providers`. Jako cel podaj identyfikator wymiaru, np. `minecraft:overworld`, lub `*` dla wszystkich wymiarów. Ustaw też `replace: true`, chyba że rejestrujesz warstwę pośrednią dla wybranych etapów. W każdym wymiarze wygrywa dostawca o najwyższym priorytecie. Operator może na stałe wskazać dostawcę w pliku `plugins/overrides.toml`. Jeśli pominiesz `stages:`, rejestracja obejmie tylko etap `terrain`, który ustawia stany bloków. Nie można wtedy użyć warstwy pośredniej.
 
-Maska bitowa `stages:` określa, które etapy obejmuje rejestracja. Użyj `1 << stage` dla każdego etapu [`WorldgenStage`](api/types.md#worldgenstage), 128 dla wyznaczania punktu odrodzenia i 256 dla wyszukiwania struktur. Maska `stages: 36` obejmuje etapy `terrain` i `features`. Aby dodać warstwę pośrednią do etapów generowania chunka, pomiń `replace: true`. Gdy podasz `stages:`, atrybut `@override` rejestruje dostawcę za pomocą `worldgen_claim` zamiast `provider_claim`. Funkcja `worldgen_claim` zwraca `bad_argument`, jeśli maska jest pusta, zawiera nieznany bit lub cel nie jest ani `*`, ani identyfikatorem z przestrzenią nazw. Jeśli wtyczka zarejestrowała już któryś z tych etapów dla tego samego celu, funkcja zwraca `conflict`, a po wczytaniu wtyczki zwraca `wrong_phase`.
+Maska bitowa `stages:` określa, które etapy obejmuje rejestracja. Użyj `1 << stage` dla każdego etapu [`WorldgenStage`](api/types.md#worldgenstage), 128 dla wyznaczania punktu odrodzenia, 256 dla wyszukiwania struktur, 4096 dla wyszukiwania biomów i 1024 dla wysokości bazowych. Maska `stages: 36` obejmuje etapy `terrain` i `features`. Aby dodać warstwę pośrednią do etapów generowania chunka, pomiń `replace: true`. Gdy podasz `stages:`, atrybut `@override` rejestruje dostawcę za pomocą `worldgen_claim` zamiast `provider_claim`. Funkcja `worldgen_claim` zwraca `bad_argument`, jeśli maska jest pusta, zawiera nieznany bit lub cel nie jest ani `*`, ani identyfikatorem z przestrzenią nazw. Jeśli wtyczka zarejestrowała już któryś z tych etapów dla tego samego celu, funkcja zwraca `conflict`, a po wczytaniu wtyczki zwraca `wrong_phase`.
 
 **`complete` (1.132)**. Tylko `--render-generator` i `--check-generator` z jedną wtyczką udostępniają ten etap. Na serwerze jest niedostępny. Tworzy niezależny chunk z powietrza, wraz z biomami i elementami terenu. Calcite oblicza mapy wysokości. Narzędzia pomijają początkowe pojawianie się mobów z gry podstawowej i porównują byty przekazane przez generator. `complete` wymaga `complete_worldgen`, trybu zastępowania, konkretnego wymiaru i maski 512 bez innych bitów. Zgłoszenia innych etapów chunka dla tego wymiaru, w tym z `*`, oraz typów elementów terenu powodują `conflict`. Miejsce odradzania (128) i wyszukiwanie struktur (256) można zgłosić obok, każde osobnym zgłoszeniem.
 
@@ -52,11 +52,11 @@ Jeśli generowanie świata przez wtyczki jest niedostępne, `provider_claim` zwr
 
 Warstwa pośrednia na etapie `initial_mobs` może zezwolić na domyślne pojawianie się mobów lub je zablokować, a także dodawać byty za pomocą `worldgen_add_entity`. Nie może odczytywać ani zmieniać mobów wygenerowanych przez samą grę. Gra nadal generuje moby po obliczeniu oświetlenia. Byty dodane przez dostawcę otrzymują identyfikatory i ziarna na zwykłych zasadach. Podczas odtwarzania serwer odczytuje z nagrania decyzję o generowaniu mobów i dane bytów.
 
-W masce etapów reguły kształtowania powierzchni i drążenie terenu tworzą jeden etap `surface_and_carvers`. Gra wykonuje te czynności na przemian, więc nie da się ich zarejestrować osobno. Jeśli warstwa pośrednia tylko przekazuje wywołanie domyślnemu generatorowi, wynikowy chunk musi być identyczny z tym, który wygenerowałaby sama gra.
+W masce etapów reguły kształtowania powierzchni i drążenie terenu tworzą jeden etap `surface_and_carvers`, dopóki żadna wtyczka nie zarejestruje etapu `carvers`. Wtedy `surface_and_carvers` stosuje tylko reguły powierzchni, a `carvers` działa po nim. Jeśli warstwa pośrednia tylko przekazuje wywołanie domyślnemu generatorowi, wynikowy chunk musi być identyczny z tym, który wygenerowałaby sama gra.
 
 Światy superpłaskie i debugowania też przechodzą przez te etapy. Warstwa pośrednia etapu `terrain` dostaje tam płaskie warstwy, a w świecie debugowania powietrze, natomiast `surface_and_carvers` samej gry niczego nie zmienia.
 
-Wyznaczanie punktu odrodzenia i wyszukiwanie struktur można na razie tylko zastąpić. Jeśli maska warstwy pośredniej obejmuje którąkolwiek z tych operacji, rejestracja kończy się błędem `bad_argument`.
+Wyznaczanie punktu odrodzenia, wyszukiwanie struktur i biomów oraz wysokości bazowe można tylko zastąpić. Jeśli maska warstwy pośredniej obejmuje którąkolwiek z tych operacji, rejestracja kończy się błędem `bad_argument`.
 
 Jeśli zastępujesz etap `structure_starts`, zwróć przez `invocation_output` listę NBT z danymi początkowymi struktur w formacie zapisu świata. Jeśli choć jeden wpis jest nieprawidłowy, serwer odrzuca cały wynik i wyświetla ostrzeżenie. Używa domyślnego generatora tylko na wyraźne żądanie. Podczas odtwarzania serwer korzysta z nagranego wyniku bez wywoływania dostawcy. Przy ponownym wczytaniu świata odczytuje zapisane dane początkowe bez zmian.
 
@@ -126,6 +126,88 @@ Zmiany nie przechodzą między oknami, więc to, co wystaje poza krawędź okna,
 
 Z poradnika [Mapy światów i generatorów](../guide/maps.md) dowiesz się, jak bez uruchamiania serwera narysować mapę wygenerowanego terenu i sprawdzić, czy generator za każdym razem tworzy takie same chunki.
 
+## Kompletny generator {#a-whole-generator}
+
+Atrybut `@generator` czyni wtyczkę generatorem wymiaru. W podanych etapach sama gra niczego nie generuje. Jeśli etap się nie powiedzie, chunk nie powstaje, a gra nie generuje go w zastępstwie. Rejestracja odbywa się przez `worldgen_generator` podczas wczytywania wtyczki.
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}
+import calcite.attrs.{generator, plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "plateau", api: "1.190")
+pub struct Plateau {
+    generator: Generate
+    offer: Offer
+}
+
+const STONE: u32 = 1
+
+// The height of the land, for new worlds to keep.
+pub struct Offer {}
+
+impl Part for Offer {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.worldgen_config_offer("minecraft:overworld", [80])
+    }
+}
+
+// Structure starts, terrain, surface and carvers, features, and the spawn position: 1 + 4 + 8 + 32 + 128.
+@generator(target: "minecraft:overworld", stages: 173)
+pub fn generate(ctx: WorldgenCtx, op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let top = i32((try ctx.worldgen_config())[0])
+    if op != PROVIDER_WORLDGEN_OP_STAGE { return BlockPos { x: 0, y: top, z: 0 }.encode() }
+    let info = try ctx.worldgen_stage()
+    if info.stage == WORLDGEN_STAGE_TERRAIN {
+        for y in info.min_y / 16..top / 16 {
+            var section = try ctx.worldgen_section_read(y)
+            for i in 0usize..4096 { section.states[i] = STONE }
+            try ctx.worldgen_section_write(y, section)
+        }
+    }
+    if info.stage == WORLDGEN_STAGE_FEATURES { try ctx.worldgen_place_vanilla(VANILLA_PART_FEATURES) }
+    return []
+}
+```
+
+`Offer` podaje wysokość nowym światom, a każdy świat [zachowuje swoją](#when-it-runs).
+
+`stages` to suma `1 << stage` dla każdego etapu oraz tych operacji:
+
+| Bit | Wartość | Co obejmuje |
+| --- | --- | --- |
+| 0 | 1 | `structure_starts` |
+| 1 | 2 | `biomes` |
+| 2 | 4 | `terrain` |
+| 3 | 8 | `surface_and_carvers` |
+| 5 | 32 | `features` |
+| 6 | 64 | `initial_mobs` |
+| 7 | 128 | Punkt odrodzenia |
+| 8 | 256 | `/locate structure` |
+| 10 | 1024 | Wysokości bazowe |
+| 11 | 2048 | `carvers` |
+| 12 | 4096 | `/locate biome` |
+
+Etapy, których nie ma w masce, wykonuje sama gra. Wywołanie `/locate`, które się nie powiedzie, niczego nie znajduje.
+
+Gra dopasowuje rozmieszczane struktury do terenu. Jeśli teren nie pochodzi z samej gry, zarejestruj wysokości bazowe. W przeciwnym razie wioski znajdą się na wysokości, którą miałby teren z gry. `/place structure` oraz `/locate structure` bez rejestracji nadal używają wysokości z gry.
+
+### Obliczenia obejmujące wiele chunków {#work-that-covers-many-chunks}
+
+Chunki powstają w dowolnej kolejności w kilku wątkach roboczych. Wszystko, co jest większe od chunka, np. rzeki lub zerodowane góry, musi wyjść tak samo niezależnie od tego, który chunk zapyta pierwszy. Oblicz to dla stałego obszaru na podstawie ziarna i położenia obszaru, a potem udostępnij przez `worldgen_cache_put`. Pamięć podręczna służy tylko szybkości i mieści 256 MiB na wtyczkę. Wartość może w każdej chwili zniknąć, więc ten sam klucz musi zawsze dawać te same bajty. Pierwsze wywołanie, które nie znajdzie klucza, oblicza wartość. Inne, które o nią proszą, czekają w `worldgen_cache_get`, aż zostanie zapisana albo tamto wywołanie się zakończy. Nie proś więc o klucz, którego wartości nie zapiszesz.
+
+Etap ma 500 ms, a chunk, który wypełnia pamięć podręczną, może potrzebować więcej. Zwiększ `worldgen-budget-ms` dla wtyczki w pliku [`plugins/capabilities.toml`](capabilities-and-budgets.md): domyślnie pięć wywołań, które w ciągu minuty przekroczą czas, wyłącza wtyczkę, a świat z wyłączonym generatorem nie tworzy nowych chunków. Wersja WASM dostaje też tylko 2 miliony instrukcji na każdą milisekundę budżetu, a ciężki kod może je zużyć kilka razy szybciej.
+
+Etap `features` może też czytać i zapisywać osiem chunków wokół własnego. Teren i jaskinie są tam zawsze gotowe, ale elementy terenu mogą jeszcze nie być. W pozostałych etapach użyj pamięci podręcznej albo oblicz część sąsiada ponownie.
+
+Moduł [`calcite.noise`](https://github.com/ellipog/calcite/blob/main/plugins/sdk/noise.calx) zawiera szum Perlina, simplex i komórkowy, oktawy z graniami i wypukłościami, zniekształcanie, krzywe sklejane, ziarna i skróty oraz `Grid`, czyli kwadrat wysokości, który można udostępnić przez pamięć podręczną. Wyniki są takie same na każdej platformie i w WASM.
+
+### Dane przechowywane z chunkiem {#data-kept-with-a-chunk}
+
+`keep_with_chunk(ctx, record)` zachowuje rekord `@save(per: Owner.Chunk)` podczas generowania jego chunka, począwszy od etapu `terrain`, a `kept_with_chunk<T>(ctx, chunk_x, chunk_z)` odczytuje go w późniejszym etapie. Gdy chunk znajdzie się w świecie, staje się to zapisany rekord chunka, a `T.of(ctx, chunk)` odczytuje go od zdarzenia `chunk_load`. Obie funkcje są w `calcite.kit`.
+
+[Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) (po angielsku) to kompletny generator świata podstawowego, który korzysta z tego wszystkiego.
+
 ## Pamięć podręczna wątku roboczego {#worker-cache}
 
 Aby włączyć `init` (3), podczas wczytywania wtyczki wywołaj `provider_claim_ops(claim, 9)`. Aby włączyć zarówno `init`, jak i `shutdown` (4), użyj maski `25`. Ta opcja dotyczy wyłącznie etapów generowania chunka. Wyznaczanie punktu odrodzenia i wyszukiwanie struktur działają bez zmian. Funkcja `init` otrzymuje oryginalne ziarno, minimalną współrzędną Y, wysokość i identyfikator świata. Zwróć do 64 KiB danych przez `invocation_output`. Na każdym etapie generowania chunka możesz odczytać te bajty z `invocation_input` tuż za identyfikatorem operacji. W każdym wątku roboczym host zachowuje osobną kopię tych bajtów dla danej rejestracji. Bajty są dostępne tylko do odczytu.
@@ -175,9 +257,24 @@ Te funkcje są dostępne tylko w `WorldgenCtx`. Wywołane przez ABI z innego zak
 | `worldgen_section_read(section_y)` | Struktura `ChunkSection` zawierająca 4096 identyfikatorów stanów bloków indeksowanych według wzoru `(y * 16 + z) * 16 + x`, 64 identyfikatory biomów i liczbę bloków innych niż powietrze. Indeks sekcji `section_y` to współrzędna Y bloku podzielona przez 16. | `bad_argument`, jeśli sekcja leży poza światem. |
 | `worldgen_section_write(section_y, section)` | Nic. Host ponownie oblicza `non_air`. | `bad_argument`, jeśli sekcja leży poza światem lub identyfikator stanu albo biomu jest nieznany. `bad_layout`, jeśli `states` lub `biomes` ma niewłaściwą długość albo `reserved` jest różne od 0. `wrong_phase` w `initial_mobs`. |
 | `worldgen_heightmap_write(heightmap, heights)` | Nic. | Dla każdej z 256 kolumn podaj wysokość pierwszego wolnego miejsca. Zapisz te wysokości jako wartości `i32` w porządku little-endian, w kolejności `z * 16 + x`. Dozwolony zakres wynosi od `min_y` do `min_y + height` włącznie. `bad_argument`, jeśli mapa wysokości nie istnieje lub wysokość wykracza poza ten zakres. `bad_layout`, jeśli `heights` nie ma 1024 bajtów. `wrong_phase` w `initial_mobs`, `complete`. |
-| `worldgen_add_entity(kind, at, nbt)` | Nic. | Pozycja musi leżeć w obrębie chunka. Dodatkowe dane NBT mogą być puste lub zawierać jeden nienazwany tag złożony bez pasażerów. Host ustawia typ i pozycję bytu. `bad_argument`, jeśli współrzędna nie jest skończona lub przekracza granice świata, niepuste dane NBT nie są jednym tagiem złożonym albo dane NBT zawierają `Passengers`; `out_of_region` poza chunkem albo nad światem lub pod nim; `bad_handle`, jeśli uchwyt nie jest typem bytu; `bad_layout` przy nieprawidłowych danych NBT. |
-| `worldgen_add_block_entity(pos, nbt)` | Nic. | Podaj jeden nienazwany tag złożony ze znanym identyfikatorem `id` bytu blokowego. Host używa podanej pozycji i zachowuje wynik tylko wtedy, gdy po wygenerowaniu terenu w tym miejscu znajduje się pasujący blok. `bad_layout` przy nieprawidłowych danych NBT; `bad_argument`, jeśli dane NBT nie są jednym tagiem złożonym albo `id` brakuje, nie jest identyfikatorem lub nie wskazuje żadnego bytu blokowego; `out_of_region` poza chunkem albo nad światem lub pod nim; `wrong_phase` w `initial_mobs`. |
+| `worldgen_add_entity(kind, at, nbt)` | Nic. | Pozycja musi leżeć w obrębie chunka. Dodatkowe dane NBT mogą być puste lub zawierać jeden nienazwany tag złożony bez pasażerów. Host ustawia typ i pozycję bytu. `bad_argument`, jeśli współrzędna nie jest skończona lub przekracza granice świata, niepuste dane NBT nie są jednym tagiem złożonym albo dane NBT zawierają `Passengers`; `out_of_region` poza chunkem albo nad światem lub pod nim; `bad_handle`, jeśli uchwyt nie jest typem bytu; `bad_layout` przy nieprawidłowych danych NBT. W `features` zgłoszenie `worldgen_generator` może też użyć ośmiu sąsiednich chunków. W `structure_starts` i `biomes` dostaje `wrong_phase`. |
+| `worldgen_add_block_entity(pos, nbt)` | Nic. | Podaj jeden nienazwany tag złożony ze znanym identyfikatorem `id` bytu blokowego. Host używa podanej pozycji i zachowuje wynik tylko wtedy, gdy po wygenerowaniu terenu w tym miejscu znajduje się pasujący blok. `bad_layout` przy nieprawidłowych danych NBT; `bad_argument`, jeśli dane NBT nie są jednym tagiem złożonym albo `id` brakuje, nie jest identyfikatorem lub nie wskazuje żadnego bytu blokowego; `out_of_region` poza chunkem albo nad światem lub pod nim; `wrong_phase` w `initial_mobs`. W `features` zgłoszenie `worldgen_generator` może też użyć ośmiu sąsiednich chunków. W `structure_starts` i `biomes` dostaje `wrong_phase`. |
 | `worldgen_density(function, x, y, z)` | Gęstość w miejscu wskazanego bloku. | W trakcie etapu odszukaj funkcję w rejestrze `REGISTRY_DENSITY_FUNCTION` za pomocą `id_resolve`. Do obliczenia wartości serwer używa ziarna i paczek danych generowanego wymiaru. Nie pobiera przy tym liczb z generatora liczb losowych danego etapu. `bad_handle`, jeśli uchwyt nie jest wpisem rejestru funkcji gęstości. `wrong_phase`, jeśli etap nie ma źródła gęstości. `bad_argument`, jeśli obliczenie się nie powiedzie. |
+| `worldgen_cache_get(key)`, `worldgen_cache_put(key, value)` | Bajty wspólne dla wątków roboczych tej rejestracji w tym świecie. Klucz ma do 64 bajtów, a wartość do 16 MiB. | `not_found`, jeśli klucza nie ma. Wywołania punktu odrodzenia i wyszukiwania nie czekają. |
+| `worldgen_block_get(pos)`, `worldgen_section_read_at(chunk_x, section_y, chunk_z)` | Stan bloku lub sekcja. | `out_of_region` poza chunkiem, a w etapie `features` poza ośmioma wokół niego. |
+| `worldgen_block_set(pos, state, flags)` | Niczego nie zwraca. | Działa tylko w etapie `features`. |
+| `worldgen_schedule_tick(pos, target, priority)` | Niczego nie zwraca. Blok lub płyn otrzyma tick, gdy chunk zostanie wczytany. | |
+| `worldgen_place_vanilla(parts)` | Niczego nie zwraca. Gra umieszcza elementy terenu biomów, części struktur lub swoje drążenie na wyniku etapu. | `conflict` dla części, która już się wykonała. `wrong_phase` dla drążenia poza `surface_and_carvers` i dla pozostałych poza `features`. |
+| `worldgen_place_feature(id, pos, seed)` | Niczego nie zwraca. | Działa tylko w etapie `features`. `not_found`, jeśli nie ma takiego elementu. `budget_exceeded`, gdy jeden etap chunka ma już 256 elementów terenu i szablonów. |
+| `worldgen_place_template(id, pos, mirror, rotation, integrity, seed, entities)` | Niczego nie zwraca. | Działa tylko w etapie `features`. Brak szablonu powoduje ostrzeżenie w logu. `budget_exceeded`, gdy jeden etap chunka ma już 256 elementów terenu i szablonów. |
+| `worldgen_start_structure(structure, any_biome)` | Niczego nie zwraca. Gra rozplanowuje strukturę. | Działa tylko w etapie `structure_starts`. |
+| `worldgen_data_write(key, value)`, `worldgen_data_read(chunk_x, chunk_z, key)` | Dane wtyczki przechowywane z chunkiem, do 64 KiB każda. | `not_found`, gdy ich nie ma. `bad_layout` powyżej 508 poziomów NBT i `wrong_phase` w `structure_starts`, `biomes` i `complete`. |
+
+Te wywołania odpowiadają za generator samej gry w tym wymiarze, w dowolnym miejscu świata, niezależnie od tego, co wygenerowała tam wtyczka: `worldgen_height_at`, `worldgen_column_read`, `worldgen_biome_at`, `worldgen_climate` i `worldgen_sea_level`.
+
+To, co wywołanie umieszcza w etapie `features`, trafia do świata po jego zakończeniu, w kolejności żądań, więc to samo wywołanie nie może tego odczytać. Zapis całej sekcji usuwa bloki ustawione w niej wcześniej.
+
+Wszystkie wtyczki dzielą 256 elementów terenu i szablonów jednego etapu chunka. Jeśli wrap umieści część z nich przed `provider_call_next`, a wtyczki w środku umieszczą więcej, niż zostało, to wywołanie zwraca `budget_exceeded`, a ich wynik przepada. Najpierw je wywołaj, a potem umieszczaj.
 
 Aby odczytać lub zapisać wszystkie sekcje na danym etapie, użyj `worldgen_sections_read()` i `worldgen_sections_write(bytes)`. Bufor zawiera dokładnie `height / 16` kolejnych rekordów `ChunkSection` w porządku little-endian, począwszy od najniższej sekcji. Do konwersji użyj `ChunkSection.decode_all` i `ChunkSection.encode_all`. Odczyt uwzględnia oczekujące zapisy. Odrzucenie zapisu zbiorczego pozostawia wszystkie oczekujące sekcje bez zmian. `bad_layout`, jeśli `bytes` nie zawiera `height / 16` rekordów lub rekord ma `reserved` różne od 0; `bad_argument`, jeśli identyfikator stanu lub biomu jest nieznany; `wrong_phase` w `initial_mobs`.
 

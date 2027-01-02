@@ -2232,7 +2232,7 @@ Before a new criterion is granted outside a live plugin call. Cancelling leaves 
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 139 | 1.190 | region | yes | `core` |
+| 139 | 1.191 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |

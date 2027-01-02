@@ -1,6 +1,6 @@
 ---
 title: Geração de mundo
-description: Como gerar o terreno de uma dimensão com um provedor de worldgen, uma seção de chunk por vez.
+description: Como gerar uma dimensão com um plugin, de apenas o terreno até um gerador completo.
 ---
 
 # Geração de mundo
@@ -34,7 +34,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 A reivindicação funciona como em [Provedores](providers.md): exige a capacidade `providers` e um alvo que seja um ID de dimensão, como `minecraft:overworld`, ou `*` para todas as dimensões. Também exige `replace: true`, a menos que seja um wrapper de estágios. A maior prioridade vence em uma dimensão, e o operador pode fixar uma em `plugins/overrides.toml`. Sem `stages:`, a reivindicação cobre só o estágio `terrain`, que preenche os estados de bloco, e não pode ser um wrapper.
 
-`stages:` escolhe o que a reivindicação cobre, como uma máscara: `1 << stage` para cada [`WorldgenStage`](../../../../../docs/plugins/api/types.md#worldgenstage), 128 para o ponto de nascimento e 256 para a busca de estruturas. `stages: 36` cobre `terrain` e `features`. Omita `replace: true` para usar um wrapper nos estágios de chunk. Com `stages:`, `@override` se registra com `worldgen_claim` em vez de `provider_claim`. `worldgen_claim` falha com `bad_argument` para uma máscara vazia, um bit desconhecido ou um alvo que não é `*` nem um ID com namespace, com `conflict` quando o plugin já reivindica um dos estágios para o alvo, e com `wrong_phase` depois do carregamento.
+`stages:` escolhe o que a reivindicação cobre, como uma máscara: `1 << stage` para cada [`WorldgenStage`](api/types.md#worldgenstage), 128 para o ponto de nascimento, 256 para a busca de estruturas, 4096 para a de biomas e 1024 para as alturas base. `stages: 36` cobre `terrain` e `features`. Omita `replace: true` para usar um wrapper nos estágios de chunk. Com `stages:`, `@override` se registra com `worldgen_claim` em vez de `provider_claim`. `worldgen_claim` falha com `bad_argument` para uma máscara vazia, um bit desconhecido ou um alvo que não é `*` nem um ID com namespace, com `conflict` quando o plugin já reivindica um dos estágios para o alvo, e com `wrong_phase` depois do carregamento.
 
 **`complete` (1.132)**. Apenas `--render-generator` e `--check-generator` com um único plugin oferecem esta etapa. Ela não está disponível no servidor. Gera um chunk independente a partir de ar, com biomas e elementos do terreno. O Calcite calcula os mapas de altura. As ferramentas pulam a geração inicial de mobs do vanilla e comparam as entidades fornecidas pelo gerador. `complete` exige `complete_worldgen`, o modo de substituição, uma dimensão específica e a máscara 512 sem outros bits. Reivindicações de outras etapas de chunk para a dimensão, inclusive com curingas, e de tipos de característica retornam `conflict`. A posição de spawn (128) e a busca de estruturas (256) podem ser reivindicadas ao lado, cada uma por conta própria.
 
@@ -52,11 +52,11 @@ Sem o recurso, `provider_claim` falha com `unsupported` e o plugin não carrega.
 
 Um wrapper de `initial_mobs` pode manter ou suprimir a geração de mobs do vanilla e adicionar entidades com `worldgen_add_entity`, mas não pode inspecionar nem alterar os mobs do vanilla. O vanilla ainda gera seus mobs depois da iluminação. As entidades do provedor usam os IDs e as seeds normais. A reprodução usa a decisão e as entidades gravadas.
 
-Na máscara de estágios, as regras de superfície e a escavação formam um único estágio, `surface_and_carvers`. O vanilla intercala as duas operações, então elas não podem ser reivindicadas separadamente. Um wrapper que apenas delega ao vanilla deve gerar um chunk idêntico ao do vanilla.
+Na máscara de estágios, as regras de superfície e a escavação formam um único estágio, `surface_and_carvers`, a menos que um plugin reivindique `carvers`. Nesse caso, `surface_and_carvers` aplica apenas as regras de superfície e `carvers` roda depois. Um wrapper que apenas delega ao vanilla deve gerar um chunk idêntico ao do vanilla.
 
 Mundos superplanos e de depuração também executam esses estágios. Neles, um wrapper de `terrain` recebe as camadas planas, ou ar em um mundo de depuração, e o `surface_and_carvers` do vanilla não muda nada.
 
-Por enquanto, a escolha do ponto de nascimento e a busca de estruturas só aceitam substituições. Uma máscara de wrapper que inclua qualquer uma dessas operações retorna `bad_argument`.
+O ponto de nascimento, a busca de estruturas e de biomas e as alturas base só aceitam substituições. Uma máscara de wrapper que inclua qualquer uma dessas operações retorna `bad_argument`.
 
 Para `structure_starts`, uma substituição retorna por `invocation_output` uma lista NBT de inícios de estruturas no formato de salvamento. Um início inválido descarta todo o resultado e gera um aviso. O vanilla só é usado se for solicitado explicitamente. A reprodução usa o resultado gravado sem chamar o provedor, e os inícios são recarregados sem alterações do mundo salvo.
 
@@ -126,6 +126,88 @@ As janelas não compartilham alterações, então o que cruza a borda de uma jan
 
 [Mapas de mundos e geradores](../guide/maps.md) mostra como desenhar sem um servidor o que um gerador cria e como conferir se ele cria os mesmos chunks todas as vezes.
 
+## Um gerador completo {#a-whole-generator}
+
+`@generator` faz do plugin o gerador de uma dimensão. O vanilla não faz nada nos estágios que ele indica. Se um estágio falha, o chunk não é gerado, e o vanilla não assume o lugar dele. Ele se registra com `worldgen_generator` enquanto o plugin carrega.
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}
+import calcite.attrs.{generator, plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "plateau", api: "1.190")
+pub struct Plateau {
+    generator: Generate
+    offer: Offer
+}
+
+const STONE: u32 = 1
+
+// The height of the land, for new worlds to keep.
+pub struct Offer {}
+
+impl Part for Offer {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.worldgen_config_offer("minecraft:overworld", [80])
+    }
+}
+
+// Structure starts, terrain, surface and carvers, features, and the spawn position: 1 + 4 + 8 + 32 + 128.
+@generator(target: "minecraft:overworld", stages: 173)
+pub fn generate(ctx: WorldgenCtx, op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let top = i32((try ctx.worldgen_config())[0])
+    if op != PROVIDER_WORLDGEN_OP_STAGE { return BlockPos { x: 0, y: top, z: 0 }.encode() }
+    let info = try ctx.worldgen_stage()
+    if info.stage == WORLDGEN_STAGE_TERRAIN {
+        for y in info.min_y / 16..top / 16 {
+            var section = try ctx.worldgen_section_read(y)
+            for i in 0usize..4096 { section.states[i] = STONE }
+            try ctx.worldgen_section_write(y, section)
+        }
+    }
+    if info.stage == WORLDGEN_STAGE_FEATURES { try ctx.worldgen_place_vanilla(VANILLA_PART_FEATURES) }
+    return []
+}
+```
+
+`Offer` dá a altura aos mundos novos, e cada mundo [mantém a sua](#when-it-runs).
+
+`stages` é a soma de `1 << stage` para cada estágio e destas operações:
+
+| Bit | Valor | O que abrange |
+| --- | --- | --- |
+| 0 | 1 | `structure_starts` |
+| 1 | 2 | `biomes` |
+| 2 | 4 | `terrain` |
+| 3 | 8 | `surface_and_carvers` |
+| 5 | 32 | `features` |
+| 6 | 64 | `initial_mobs` |
+| 7 | 128 | O ponto de nascimento |
+| 8 | 256 | `/locate structure` |
+| 10 | 1024 | As alturas base |
+| 11 | 2048 | `carvers` |
+| 12 | 4096 | `/locate biome` |
+
+O vanilla faz os estágios que ficam fora da máscara. Uma chamada de `/locate` que falha não encontra nada.
+
+O vanilla ajusta ao chão as estruturas que distribui. Reivindique as alturas base quando o terreno não for o do vanilla; caso contrário, as vilas ficam na altura que o terreno do vanilla teria. `/place structure`, e `/locate structure` sem uma reivindicação, continuam usando as alturas do vanilla.
+
+### Trabalho que abrange muitos chunks {#work-that-covers-many-chunks}
+
+Os chunks são gerados em qualquer ordem e em várias threads. Tudo que for maior que um chunk, como rios ou montanhas erodidas, precisa sair igual, seja qual for o chunk que peça primeiro. Calcule para uma área fixa a partir da seed e da posição da área e compartilhe com `worldgen_cache_put`. O cache serve só para ganhar velocidade e guarda 256 MiB por plugin: um valor pode sumir a qualquer momento, então chaves iguais devem dar sempre bytes iguais. A primeira chamada que não encontra uma chave calcula o valor, e as outras que a pedem esperam em `worldgen_cache_get` até que ele seja guardado ou essa chamada termine. Não peça uma chave cujo valor você não vai guardar.
+
+Um estágio tem 500 ms, e o chunk que preenche o cache pode precisar de mais. Aumente `worldgen-budget-ms` para o plugin em [`plugins/capabilities.toml`](capabilities-and-budgets.md): por padrão, cinco chamadas que esgotem o tempo em um minuto desativam o plugin, e um mundo com o gerador desativado não cria chunks novos. Uma compilação WASM também tem só 2 milhões de instruções para cada milissegundo do orçamento, que código pesado pode esgotar várias vezes antes.
+
+`features` também pode ler e alterar os oito chunks ao redor do seu. O terreno e as cavernas ali estão sempre prontos, mas talvez não os próprios elementos deles. Nos outros estágios, use o cache ou calcule de novo a parte do vizinho.
+
+O módulo [`calcite.noise`](https://github.com/ellipog/calcite/blob/main/plugins/sdk/noise.calx) tem ruído Perlin, simplex e celular, oitavas com cristas e colinas arredondadas, distorção, splines, seeds e hashes, e `Grid`, um quadrado de alturas que pode ser compartilhado pelo cache. Os resultados são iguais em todas as plataformas e no WASM.
+
+### Dados guardados com um chunk {#data-kept-with-a-chunk}
+
+`keep_with_chunk(ctx, record)` guarda um registro `@save(per: Owner.Chunk)` enquanto o chunk é gerado, a partir de `terrain`, e `kept_with_chunk<T>(ctx, chunk_x, chunk_z)` o lê em um estágio posterior. Quando o chunk está no mundo, ele é o registro salvo do chunk, e `T.of(ctx, chunk)` o lê a partir do evento `chunk_load`. As duas funções estão em `calcite.kit`.
+
+[Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) (em inglês) é um gerador de todo o mundo normal que usa tudo isso.
+
 ## Cache do worker {#worker-cache}
 
 Ative `init` (3) com `provider_claim_ops(claim, 9)` no carregamento, ou `init` e `shutdown` (4) com a máscara `25`. Isso vale apenas para reivindicações de chunks; nada muda para o ponto de nascimento e a busca de estruturas. `init` recebe a semente bruta, Y mínimo, altura e ID do mundo. Retorne até 64 KiB com `invocation_output`. As etapas leem esses bytes após o ID da operação em `invocation_input`. O host mantém o cache imutável por reivindicação e cópia do worker.
@@ -175,9 +257,24 @@ Só um `WorldgenCtx` as tem. Chamadas pela ABI a partir de outro escopo, falham 
 | `worldgen_section_read(section_y)` | Uma `ChunkSection`: 4096 IDs de estado de bloco no índice `(y * 16 + z) * 16 + x`, 64 IDs de bioma e a contagem de blocos que não são ar. `section_y` é o índice da seção, o Y do bloco dividido por 16. | `bad_argument` para uma seção fora do mundo. |
 | `worldgen_section_write(section_y, section)` | Nada. O host recalcula `non_air`. | `bad_argument` para uma seção fora do mundo ou um ID de estado ou de bioma desconhecido. `bad_layout` se `states` ou `biomes` tiver o tamanho errado ou `reserved` não for 0. `wrong_phase` em `initial_mobs`. |
 | `worldgen_heightmap_write(heightmap, heights)` | Nada. | 256 alturas `i32` little-endian do primeiro bloco livre, na ordem `z * 16 + x`, de `min_y` a `min_y + height`, inclusive. `bad_argument` para um mapa de altura que não existe ou uma altura fora desse intervalo. `bad_layout` se `heights` não tiver 1024 bytes. `wrong_phase` em `initial_mobs`, `complete`. |
-| `worldgen_add_entity(kind, at, nbt)` | Nada. | A posição deve ficar dentro do chunk. O NBT adicional é vazio ou um composto sem nome e sem passageiros. O host define o tipo e a posição. `bad_argument` se uma coordenada não for finita ou passar dos limites do mundo, o NBT não vazio não for um único composto ou o NBT tiver `Passengers`; `out_of_region` fora do chunk, ou acima ou abaixo do mundo; `bad_handle` para um handle que não é um tipo de entidade; `bad_layout` para NBT malformado. |
-| `worldgen_add_block_entity(pos, nbt)` | Nada. | Um composto sem nome com um `id` conhecido de entidade de bloco. O host usa a posição indicada e só mantém o resultado se o terreno final contiver ali um bloco compatível. `bad_layout` para NBT malformado; `bad_argument` se o NBT não for um único composto ou se `id` faltar, não for um identificador ou não nomear nenhuma entidade de bloco; `out_of_region` fora do chunk, ou acima ou abaixo do mundo; `wrong_phase` em `initial_mobs`. |
+| `worldgen_add_entity(kind, at, nbt)` | Nada. | A posição deve ficar dentro do chunk. O NBT adicional é vazio ou um composto sem nome e sem passageiros. O host define o tipo e a posição. `bad_argument` se uma coordenada não for finita ou passar dos limites do mundo, o NBT não vazio não for um único composto ou o NBT tiver `Passengers`; `out_of_region` fora do chunk, ou acima ou abaixo do mundo; `bad_handle` para um handle que não é um tipo de entidade; `bad_layout` para NBT malformado. Em `features`, uma reivindicação de `worldgen_generator` também pode usar os oito chunks ao redor. Em `structure_starts` e `biomes`, ela recebe `wrong_phase`. |
+| `worldgen_add_block_entity(pos, nbt)` | Nada. | Um composto sem nome com um `id` conhecido de entidade de bloco. O host usa a posição indicada e só mantém o resultado se o terreno final contiver ali um bloco compatível. `bad_layout` para NBT malformado; `bad_argument` se o NBT não for um único composto ou se `id` faltar, não for um identificador ou não nomear nenhuma entidade de bloco; `out_of_region` fora do chunk, ou acima ou abaixo do mundo; `wrong_phase` em `initial_mobs`. Em `features`, uma reivindicação de `worldgen_generator` também pode usar os oito chunks ao redor. Em `structure_starts` e `biomes`, ela recebe `wrong_phase`. |
 | `worldgen_density(function, x, y, z)` | A densidade em um bloco. | Resolva a função em `REGISTRY_DENSITY_FUNCTION` com `id_resolve` durante a etapa. A amostragem usa a semente e os datapacks da dimensão em geração, sem consumir números aleatórios da etapa. `bad_handle` para um handle que não é uma entrada do registro de funções de densidade. `wrong_phase` quando a etapa não tem fonte de densidade. `bad_argument` se a amostragem falhar. |
+| `worldgen_cache_get(key)`, `worldgen_cache_put(key, value)` | Bytes compartilhados pelas threads da reivindicação neste mundo. Uma chave tem até 64 bytes e um valor até 16 MiB. | `not_found` para uma chave que não existe. As chamadas de ponto de surgimento e de busca não esperam. |
+| `worldgen_block_get(pos)`, `worldgen_section_read_at(chunk_x, section_y, chunk_z)` | O estado de um bloco, ou uma seção. | `out_of_region` fora do chunk ou, em `features`, fora dos oito ao redor dele. |
+| `worldgen_block_set(pos, state, flags)` | Nada. | Só funciona em `features`. |
+| `worldgen_schedule_tick(pos, target, priority)` | Nada. O bloco ou fluido recebe o tick quando o chunk está carregado. | |
+| `worldgen_place_vanilla(parts)` | Nada. O vanilla coloca os elementos dos biomas, as peças das estruturas ou a sua escavação sobre o resultado do estágio. | `conflict` para uma parte que já rodou. `wrong_phase` para a escavação fora de `surface_and_carvers` e para o restante fora de `features`. |
+| `worldgen_place_feature(id, pos, seed)` | Nada. | Só funciona em `features`. `not_found` se não existir. `budget_exceeded` quando uma etapa de um chunk já tem 256 elementos do terreno e modelos. |
+| `worldgen_place_template(id, pos, mirror, rotation, integrity, seed, entities)` | Nada. | Só funciona em `features`. Um modelo que falta gera um aviso no log. `budget_exceeded` quando uma etapa de um chunk já tem 256 elementos do terreno e modelos. |
+| `worldgen_start_structure(structure, any_biome)` | Nada. O vanilla distribui a estrutura. | Só funciona em `structure_starts`. |
+| `worldgen_data_write(key, value)`, `worldgen_data_read(chunk_x, chunk_z, key)` | Os dados do plugin guardados com um chunk, até 64 KiB cada. | `not_found` quando não há nenhum. `bad_layout` com mais de 508 níveis de NBT e `wrong_phase` em `structure_starts`, `biomes` e `complete`. |
+
+Estas respondem pelo gerador do próprio vanilla na dimensão, em qualquer lugar do mundo, seja o que for que um plugin tenha gerado ali: `worldgen_height_at`, `worldgen_column_read`, `worldgen_biome_at`, `worldgen_climate` e `worldgen_sea_level`.
+
+O que uma chamada coloca em `features` é aplicado depois que ela termina, na ordem em que foi pedido, então a mesma chamada não consegue ler de volta. Gravar uma seção inteira descarta os blocos colocados nela antes.
+
+Todos os plugins dividem os 256 elementos do terreno e modelos de uma etapa de um chunk. Se um wrap colocar alguns antes de `provider_call_next` e os plugins de dentro colocarem mais do que resta, essa chamada retorna `budget_exceeded` e o resultado deles se perde. Faça a chamada primeiro e coloque depois.
 
 `worldgen_sections_read()` e `worldgen_sections_write(bytes)` transferem o estágio inteiro. O buffer contém exatamente `height / 16` registros `ChunkSection` consecutivos em ordem little-endian, de baixo para cima. Use `ChunkSection.decode_all` e `ChunkSection.encode_all` para convertê-lo. A leitura inclui as escritas pendentes; uma escrita em lote rejeitada não substitui nenhuma seção pendente. `bad_layout` se `bytes` não forem `height / 16` registros ou um registro tiver `reserved` diferente de 0; `bad_argument` para um ID de estado ou de bioma desconhecido; `wrong_phase` em `initial_mobs`.
 

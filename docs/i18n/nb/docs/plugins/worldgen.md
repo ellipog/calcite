@@ -1,6 +1,6 @@
 ---
 title: Verdensgenerering
-description: Generer terrenget i en dimensjon med en leverandør for verdensgenerering, én chunkseksjon om gangen.
+description: Generer en dimensjon med en plugin, fra bare terrenget til en hel generator.
 ---
 
 # Verdensgenerering
@@ -34,7 +34,7 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 Registreringen fungerer som beskrevet i [Leverandører](providers.md). Du trenger rettigheten `providers` og en dimensjons-ID som `minecraft:overworld` som mål, eller `*` for alle dimensjoner. Du trenger også `replace: true`, med mindre registreringen legger et lag rundt trinnene. Høyeste prioritet vinner for en dimensjon. Operatøren kan låse valget i `plugins/overrides.toml`. Uten `stages:` dekker registreringen bare trinnet `terrain`, som fyller inn blokktilstandene, og den kan ikke være et lag.
 
-Med `stages:` velger du hva registreringen dekker. Verdien er en maske med `1 << stage` for hvert [`WorldgenStage`](api/types.md#worldgenstage), 128 for spawnposisjonen og 256 for strukturoppslag. `stages: 36` dekker `terrain` og `features`. Utelat `replace: true` for å legge et lag rundt chunktrinnene. Med `stages:` registrerer `@override` med `worldgen_claim` i stedet for `provider_claim`. `worldgen_claim` gir `bad_argument` for en tom maske, en ukjent bit eller et mål som verken er `*` eller en ID med navnerom, `conflict` når pluginen allerede har registrert ett av trinnene for målet, og `wrong_phase` etter innlasting.
+Med `stages:` velger du hva registreringen dekker. Verdien er en maske med `1 << stage` for hvert [`WorldgenStage`](api/types.md#worldgenstage), 128 for spawnposisjonen, 256 for strukturoppslag, 4096 for biomoppslag og 1024 for grunnhøyder. `stages: 36` dekker `terrain` og `features`. Utelat `replace: true` for å legge et lag rundt chunktrinnene. Med `stages:` registrerer `@override` med `worldgen_claim` i stedet for `provider_claim`. `worldgen_claim` gir `bad_argument` for en tom maske, en ukjent bit eller et mål som verken er `*` eller en ID med navnerom, `conflict` når pluginen allerede har registrert ett av trinnene for målet, og `wrong_phase` etter innlasting.
 
 **`complete` (1.132)**. Bare `--render-generator` og `--check-generator` med én plugin tilbyr dette steget. Det er ikke tilgjengelig på serveren. Lager en uavhengig chunk fra luft, med biomer og terrengdetaljer. Calcite beregner høydekart. Verktøyene hopper over den første spawningen i vanilla og sammenligner entitetene fra generatoren. `complete` krever `complete_worldgen`, erstatningsmodus, en bestemt dimensjon og masken 512 uten andre biter. Krav på andre chunktrinn i dimensjonen, også med jokertegn, og på terrengdetaljtyper gir `conflict`. Spawnpunktet (128) og strukturoppslag (256) kan registreres ved siden av, hvert med sitt eget krav.
 
@@ -52,11 +52,11 @@ Hvis funksjonen mangler, gir `provider_claim` feilen `unsupported` og pluginen l
 
 Et lag rundt `initial_mobs` kan beholde eller undertrykke spawning i vanilla og legge til entiteter med `worldgen_add_entity`, men kan ikke undersøke eller endre mobs fra vanilla. Spawning i vanilla skjer fortsatt etter lysberegningen. Entiteter fra leverandøren får vanlige entitets-ID-er og seed-verdier. Ved avspilling brukes avgjørelsen om spawning og entitetene fra opptaket.
 
-I trinnmasken utgjør overflateregler og carvers ett trinn, `surface_and_carvers`. Vanilla fletter dem sammen, så de kan ikke registreres separat. Et lag som bare videresender til vanilla, må la chunken være som i vanilla.
+I trinnmasken utgjør overflateregler og carvers ett trinn, `surface_and_carvers`, så lenge ingen plugin registrerer `carvers`. Ellers bruker `surface_and_carvers` bare overflatereglene, og `carvers` kjører etterpå. Et lag som bare videresender til vanilla, må la chunken være som i vanilla.
 
 Superflate verdener og feilsøkingsverdener kjører også disse trinnene. Der får et lag rundt `terrain` de flate lagene, eller luft i en feilsøkingsverden, og vanillas `surface_and_carvers` endrer ingenting.
 
-Foreløpig kan du bare erstatte operasjonene for spawnposisjon og strukturoppslag. En maske som legger et lag rundt en av dem, gir `bad_argument`.
+Spawnposisjon, oppslag av strukturer og biomer og grunnhøyder kan bare erstattes. En maske som legger et lag rundt en av dem, gir `bad_argument`.
 
 For `structure_starts` returnerer en erstatning en NBT-liste med strukturstarter i lagringsformat via `invocation_output`. Er én start ugyldig, avvises hele resultatet med en advarsel. Vanilla brukes bare på uttrykkelig forespørsel. Avspilling bruker resultatet fra opptaket uten å kalle leverandøren. Når verdenen lastes inn igjen, leses startene uendret.
 
@@ -126,6 +126,88 @@ Vinduene deler ingen endringer, så det som krysser kanten av et vindu, kan bli 
 
 [Kart over verdener og generatorer](../guide/maps.md) viser hvordan du tegner det en generator lager uten en server, og hvordan du sjekker at den lager de samme chunkene hver gang.
 
+## En hel generator {#a-whole-generator}
+
+`@generator` gjør pluginen til generatoren for en dimensjon. Vanilla lager ingenting i trinnene den nevner. Hvis et trinn mislykkes, blir chunken ikke generert, og vanilla tar ikke over. Registreringen skjer med `worldgen_generator` mens pluginen lastes.
+
+```calx
+import calcite.{AbiError, BlockPos, GlobalCtx, PROVIDER_WORLDGEN_OP_STAGE, VANILLA_PART_FEATURES, WORLDGEN_STAGE_FEATURES, WORLDGEN_STAGE_TERRAIN, WorldgenCtx}
+import calcite.attrs.{generator, plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "plateau", api: "1.190")
+pub struct Plateau {
+    generator: Generate
+    offer: Offer
+}
+
+const STONE: u32 = 1
+
+// The height of the land, for new worlds to keep.
+pub struct Offer {}
+
+impl Part for Offer {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.worldgen_config_offer("minecraft:overworld", [80])
+    }
+}
+
+// Structure starts, terrain, surface and carvers, features, and the spawn position: 1 + 4 + 8 + 32 + 128.
+@generator(target: "minecraft:overworld", stages: 173)
+pub fn generate(ctx: WorldgenCtx, op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let top = i32((try ctx.worldgen_config())[0])
+    if op != PROVIDER_WORLDGEN_OP_STAGE { return BlockPos { x: 0, y: top, z: 0 }.encode() }
+    let info = try ctx.worldgen_stage()
+    if info.stage == WORLDGEN_STAGE_TERRAIN {
+        for y in info.min_y / 16..top / 16 {
+            var section = try ctx.worldgen_section_read(y)
+            for i in 0usize..4096 { section.states[i] = STONE }
+            try ctx.worldgen_section_write(y, section)
+        }
+    }
+    if info.stage == WORLDGEN_STAGE_FEATURES { try ctx.worldgen_place_vanilla(VANILLA_PART_FEATURES) }
+    return []
+}
+```
+
+`Offer` gir høyden til nye verdener, og hver verden [beholder sin egen](#when-it-runs).
+
+`stages` er summen av `1 << stage` for hvert trinn og disse operasjonene:
+
+| Bit | Verdi | Hva den dekker |
+| --- | --- | --- |
+| 0 | 1 | `structure_starts` |
+| 1 | 2 | `biomes` |
+| 2 | 4 | `terrain` |
+| 3 | 8 | `surface_and_carvers` |
+| 5 | 32 | `features` |
+| 6 | 64 | `initial_mobs` |
+| 7 | 128 | Spawnposisjonen |
+| 8 | 256 | `/locate structure` |
+| 10 | 1024 | Grunnhøyder |
+| 11 | 2048 | `carvers` |
+| 12 | 4096 | `/locate biome` |
+
+Vanilla lager trinnene som ikke er med i masken. Et `/locate`-kall som mislykkes, finner ingenting.
+
+Vanilla tilpasser strukturene den legger ut til bakken. Registrer grunnhøyder når terrenget ikke er fra vanilla, ellers havner landsbyer på høyden vanillas eget terreng ville hatt. `/place structure`, og `/locate structure` uten registrering, bruker fortsatt høydene fra vanilla.
+
+### Arbeid som dekker mange chunker {#work-that-covers-many-chunks}
+
+Chunker genereres i vilkårlig rekkefølge på flere arbeidstråder. Alt som er større enn en chunk, for eksempel elver eller eroderte fjell, må bli likt uansett hvilken chunk som spør først. Regn det ut for et fast område fra seedet og områdets posisjon, og del det med `worldgen_cache_put`. Bufferen er bare der for farten, og rommer 256 MiB per plugin. En verdi kan forsvinne når som helst, så like nøkler må alltid gi like byte. Det første kallet som ikke finner en nøkkel, regner ut verdien, og andre som spør om den, venter i `worldgen_cache_get` til den er lagret eller det kallet er ferdig. Ikke spør om en nøkkel hvis du ikke skal lagre verdien.
+
+Et trinn får 500 ms, og chunken som fyller bufferen, kan trenge mer. Øk `worldgen-budget-ms` for pluginen i [`plugins/capabilities.toml`](capabilities-and-budgets.md). Fem kall som bruker opp tiden i løpet av ett minutt, slår av pluginen som standard, og en verden der generatoren er slått av, lager ingen nye chunker. Et WASM-bygg får dessuten bare 2 millioner instruksjoner per millisekund av budsjettet, og tung kode kan bruke dem opp flere ganger så fort.
+
+`features` kan også lese og endre de åtte chunkene rundt sin egen. Terrenget og hulene der er alltid ferdige, men kanskje ikke deres egne features. I de andre trinnene bruker du bufferen eller regner ut naboens del på nytt.
+
+Modulen [`calcite.noise`](https://github.com/ellipog/calcite/blob/main/plugins/sdk/noise.calx) har Perlin-, simplex- og cellestøy, oktaver med rygger og avrundede åser, forvrengning, splines, seeds og hasher, og `Grid`, et kvadrat med høyder som kan deles gjennom bufferen. Resultatene er like på alle plattformer og i WASM.
+
+### Data lagret med en chunk {#data-kept-with-a-chunk}
+
+`keep_with_chunk(ctx, record)` tar vare på en `@save(per: Owner.Chunk)`-post mens chunken genereres, fra og med `terrain`, og `kept_with_chunk<T>(ctx, chunk_x, chunk_z)` leser den i et senere trinn. Når chunken er i verdenen, er den chunkens lagrede post, og `T.of(ctx, chunk)` leser den fra og med hendelsen `chunk_load`. Begge funksjonene ligger i `calcite.kit`.
+
+[Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) (på engelsk) er en generator for hele Oververdenen som bruker alt dette.
+
 ## Arbeiderbuffer {#worker-cache}
 
 Velg `init` (3) med `provider_claim_ops(claim, 9)` ved lasting, eller `init` og `shutdown` (4) med maske `25`. Dette gjelder bare chunkgenerering, ikke spawnposisjon eller strukturoppslag. `init` får rå seed, minste Y, høyde og verdens-ID. Returner opptil 64 KiB med `invocation_output`. Chunktrinn leser dataene etter operasjons-ID-en i `invocation_input`. Hosten holder dataene uforanderlige for registreringen i hver arbeiderkopi.
@@ -175,9 +257,24 @@ Bare `WorldgenCtx` har disse kallene. Kaller du dem via ABI-et fra et annet virk
 | `worldgen_section_read(section_y)` | En `ChunkSection` med 4 096 blokktilstands-ID-er på indeks `(y * 16 + z) * 16 + x`, 64 biom-ID-er og antall blokker som ikke er luft. `section_y` er seksjonsindeksen, altså blokkens Y-koordinat delt på 16. | `bad_argument` for en seksjon utenfor verdenen. |
 | `worldgen_section_write(section_y, section)` | Ingenting. Hosten teller `non_air` på nytt. | `bad_argument` for en seksjon utenfor verdenen eller en ukjent tilstands- eller biom-ID. `bad_layout` hvis `states` eller `biomes` har feil lengde eller `reserved` ikke er 0. `wrong_phase` i `initial_mobs`. |
 | `worldgen_heightmap_write(heightmap, heights)` | Ingenting. | 256 `i32`-verdier i little-endian for første ledige høyde i rekkefølgen `z * 16 + x`, fra og med `min_y` til og med `min_y + height`. `bad_argument` for et høydekart som ikke finnes, eller en høyde utenfor dette området. `bad_layout` hvis `heights` ikke er 1024 byte. `wrong_phase` i `initial_mobs`, `complete`. |
-| `worldgen_add_entity(kind, at, nbt)` | Ingenting. | Posisjonen må være i chunken. Ekstra NBT må være tom eller én navnløs compound uten passasjerer. Hosten setter type og posisjon. `bad_argument` hvis en koordinat ikke er endelig eller er utenfor verdenens grenser, NBT-en som ikke er tom ikke er én compound, eller NBT-en har `Passengers`; `out_of_region` utenfor chunken, eller over eller under verdenen; `bad_handle` for et handle som ikke er en entitetstype; `bad_layout` ved ugyldig NBT. |
-| `worldgen_add_block_entity(pos, nbt)` | Ingenting. | Én navnløs compound med en kjent `id` for blokkentiteten. Hosten bruker den oppgitte posisjonen og beholder bare resultatet hvis det ferdige terrenget har en passende blokk der. `bad_layout` ved ugyldig NBT; `bad_argument` hvis NBT-en ikke er én compound, eller `id` mangler, ikke er en identifikator eller ikke navngir noen blokkentitet; `out_of_region` utenfor chunken, eller over eller under verdenen; `wrong_phase` i `initial_mobs`. |
+| `worldgen_add_entity(kind, at, nbt)` | Ingenting. | Posisjonen må være i chunken. Ekstra NBT må være tom eller én navnløs compound uten passasjerer. Hosten setter type og posisjon. `bad_argument` hvis en koordinat ikke er endelig eller er utenfor verdenens grenser, NBT-en som ikke er tom ikke er én compound, eller NBT-en har `Passengers`; `out_of_region` utenfor chunken, eller over eller under verdenen; `bad_handle` for et handle som ikke er en entitetstype; `bad_layout` ved ugyldig NBT. I `features` kan en registrering med `worldgen_generator` også bruke de åtte chunkene rundt. I `structure_starts` og `biomes` får den `wrong_phase`. |
+| `worldgen_add_block_entity(pos, nbt)` | Ingenting. | Én navnløs compound med en kjent `id` for blokkentiteten. Hosten bruker den oppgitte posisjonen og beholder bare resultatet hvis det ferdige terrenget har en passende blokk der. `bad_layout` ved ugyldig NBT; `bad_argument` hvis NBT-en ikke er én compound, eller `id` mangler, ikke er en identifikator eller ikke navngir noen blokkentitet; `out_of_region` utenfor chunken, eller over eller under verdenen; `wrong_phase` i `initial_mobs`. I `features` kan en registrering med `worldgen_generator` også bruke de åtte chunkene rundt. I `structure_starts` og `biomes` får den `wrong_phase`. |
 | `worldgen_density(function, x, y, z)` | Tettheten ved en blokk. | Slå opp funksjonen i `REGISTRY_DENSITY_FUNCTION` med `id_resolve` under trinnet. Beregningen bruker dimensjonens seed og datapacks uten å bruke av trinnets tilfeldige tall. `bad_handle` for et handle som ikke er en oppføring i tetthetsfunksjonsregisteret. `wrong_phase` når trinnet ikke har noen tetthetskilde. `bad_argument` hvis beregningen mislykkes. |
+| `worldgen_cache_get(key)`, `worldgen_cache_put(key, value)` | Byte som deles av registreringens arbeidstråder i denne verdenen. En nøkkel er på opptil 64 byte og en verdi på opptil 16 MiB. | `not_found` for en nøkkel som ikke finnes. Kall for startpunkt og søk venter ikke. |
+| `worldgen_block_get(pos)`, `worldgen_section_read_at(chunk_x, section_y, chunk_z)` | Tilstanden til en blokk, eller en seksjon. | `out_of_region` utenfor chunken, eller i `features` utenfor de åtte rundt den. |
+| `worldgen_block_set(pos, state, flags)` | Ingenting. | Virker bare i `features`. |
+| `worldgen_schedule_tick(pos, target, priority)` | Ingenting. Blokken eller væsken ticker når chunken er lastet. | |
+| `worldgen_place_vanilla(parts)` | Ingenting. Vanilla plasserer biomenes features, delene av strukturene eller carverne sine over resultatet av trinnet. | `conflict` for en del som allerede har kjørt. `wrong_phase` for carvers utenfor `surface_and_carvers`, og for de andre utenfor `features`. |
+| `worldgen_place_feature(id, pos, seed)` | Ingenting. | Virker bare i `features`. `not_found` hvis featuren ikke finnes. `budget_exceeded` når ett trinn av en chunk har 256 features og maler. |
+| `worldgen_place_template(id, pos, mirror, rotation, integrity, seed, entities)` | Ingenting. | Virker bare i `features`. En mal som mangler, gir en advarsel i loggen. `budget_exceeded` når ett trinn av en chunk har 256 features og maler. |
+| `worldgen_start_structure(structure, any_biome)` | Ingenting. Vanilla legger ut strukturen. | Virker bare i `structure_starts`. |
+| `worldgen_data_write(key, value)`, `worldgen_data_read(chunk_x, chunk_z, key)` | Pluginens data lagret med en chunk, opptil 64 KiB hver. | `not_found` når det ikke finnes noen. `bad_layout` ved mer enn 508 nivåer NBT, og `wrong_phase` i `structure_starts`, `biomes` og `complete`. |
+
+Disse svarer for vanillas egen generator i dimensjonen, hvor som helst i verdenen, uansett hva en plugin har generert der: `worldgen_height_at`, `worldgen_column_read`, `worldgen_biome_at`, `worldgen_climate` og `worldgen_sea_level`.
+
+Det et kall i `features` plasserer, kommer på plass etter at kallet er ferdig, i rekkefølgen det ble bedt om, så samme kall kan ikke lese det tilbake. Å skrive en hel seksjon forkaster blokker som er satt i den tidligere.
+
+Alle plugins deler de 256 featurene og malene i ett trinn av en chunk. Hvis en wrap plasserer noen før `provider_call_next`, og pluginene innenfor plasserer flere enn det er igjen, returnerer kallet `budget_exceeded`, og resultatet deres går tapt. Gjør kallet først, og plasser etterpå.
 
 Les eller skriv hele trinnet med `worldgen_sections_read()` og `worldgen_sections_write(bytes)`. Bufferen inneholder nøyaktig `height / 16` sammenhengende `ChunkSection`-poster i little-endian med den nederste først. Bruk `ChunkSection.decode_all` og `ChunkSection.encode_all` for å konvertere den. Lesinger får med ventende endringer. En avvist masseskriving erstatter ingen ventende seksjoner. `bad_layout` hvis `bytes` ikke er `height / 16` poster eller en post har `reserved` som ikke er 0; `bad_argument` for en ukjent tilstands- eller biom-ID; `wrong_phase` i `initial_mobs`.
 

@@ -2232,7 +2232,7 @@ Antes de conceder un criterio nuevo fuera de una llamada en vivo. Cancelar manti
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
-| 139 | 1.190 | region | sí | `core` |
+| 139 | 1.191 | region | sí | `core` |
 
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |

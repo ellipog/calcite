@@ -712,10 +712,21 @@ As etapas da geração de chunks que um provedor de geração do mundo pode subs
 | `structure_starts` | 0 | Posiciona pontos de início de estruturas. |
 | `biomes` | 1 | Preenche os buffers de biomas. |
 | `terrain` | 2 | Preenche os buffers de estados de bloco com o terreno base. |
-| `surface_and_carvers` | 3 | Aplica as regras de superfície combinadas e escava cavernas e cânions. O valor 4 não representa uma etapa separada. |
+| `surface_and_carvers` | 3 | Aplica as regras de superfície e escava cavernas e cânions. Quando `carvers` é reivindicada, não escava nada. Os valores 4, 7, 8 e 10 não são etapas. |
 | `features` | 5 | Posiciona elementos do terreno e peças de estruturas. |
 | `initial_mobs` | 6 | Gera as primeiras criaturas do chunk. Um wrapper pode manter ou suprimir o surgimento de criaturas do jogo base e adicionar entidades, mas não pode inspecionar nem modificar as criaturas do jogo base. |
 | `complete` | 9 | Gera um chunk independente a partir de ar, com biomas e elementos do terreno. O Calcite calcula os mapas de altura. As ferramentas pulam a geração inicial de mobs do vanilla e comparam as entidades fornecidas pelo gerador. Somente nas ferramentas do gerador. |
+| `carvers` | 11 | Escava cavernas e cânions. Só é executada separada de `surface_and_carvers` quando a etapa é reivindicada. |
+
+### VanillaPart
+
+O que uma etapa da geração pode pedir para o jogo base posicionar junto do próprio trabalho. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `structures` | 1 | As peças das estruturas que chegam ao chunk. |
+| `features` | 2 | Os elementos do terreno dos biomas do chunk. |
+| `carvers` | 4 | Cavernas e cânions, somente em `surface_and_carvers`. |
 
 ### PathType
 
@@ -1457,6 +1468,19 @@ Uma seção de chunk de 16×16×16 transferida em lote: os IDs de estado de bloc
 | `biomes` | `u32[64]` | 16384 | IDs de bioma em tempo de execução por célula de 4×4×4, no índice `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Quantos estados não são ar. O host reconta na gravação. |
 | `reserved` | `u32` | 16644 | Zero. |
+
+### ClimatePoint
+
+Os valores com que o jogo base escolhe os biomas. 48 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | Temperatura. |
+| `humidity` | `f64` | 8 | Umidade. |
+| `continentalness` | `f64` | 16 | Continentalidade, menor no mar e maior no interior. |
+| `erosion` | `f64` | 24 | Erosão, maior onde o terreno é mais plano. |
+| `depth` | `f64` | 32 | Profundidade abaixo da superfície. |
+| `weirdness` | `f64` | 40 | Estranheza, que escolhe variantes dos biomas. |
 
 ### StageInfo
 

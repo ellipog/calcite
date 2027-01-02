@@ -1,0 +1,148 @@
+/// Checks that writing a foreign-dimension UUID onto a shulker bullet's `Target` or a loyalty
+/// trident's `Owner` mid-tick (for example from a command block minecart's `data merge entity`)
+/// resolves that entity in the same tick instead of dropping the bullet's target or delaying the
+/// trident's return by a tick (CAL-2923).
+module test.cal_2923
+
+import std.crypto.{RsaKey}
+import std.pool.{set_workers, workers}
+import test.support.hostile.{Rig, Vanilla, answer, load_nether, load_vanilla_data, one_player, stopped}
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+fn y_of(rig: mut Rig, tag: String) -> f64 {
+    let said = answer(mut rig, "data get entity @e[tag={tag},limit=1] Pos[1]")
+    let at = said.find(": ") else panic("no Pos[1] for {tag}: {said}")
+    return f64.parse(said[at + 2..said.len() - 1])!
+}
+
+fn uuid_int_array(rig: mut Rig, dim: String, tag: String) -> String {
+    let said = answer(mut rig, "execute in {dim} run data get entity @e[tag={tag},limit=1] UUID")
+    let at = said.find("[I;") else panic("no UUID for {tag}: {said}")
+    let end = said.find("]") else panic("no closing bracket for {tag}: {said}")
+    return said[at..end + 1]
+}
+
+fn check_case(v: Vanilla, rsa: RsaKey, split: bool) {
+    let mode = if split { String("split") } else { String("whole") }
+    let (made, _) = one_player(v, rsa, "cal-2923-{mode}", String("West"), true)
+    var rig = made
+    if split {
+        rig.server.enable_live_actors()
+        let east = rig.join(String("East"))
+        rig.console("tp East 6000.5 -60 0.5")
+        rig.accept_pending(east)
+        rig.tick_n(10)
+        let (regions, _) = rig.server.lockstep_region_counts()
+        check(regions == 2, "{mode}: expected 2 Overworld regions before Nether load, got {regions}")
+    }
+    load_nether(mut rig)
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule mob_griefing false")
+    // Reference pig directly above `bullet_before` so homing only has `+Y` as an option
+    // (deterministic regardless of entity RNG seeds).
+    rig.console("execute in minecraft:the_nether run summon pig 0.5 80 4.5 \{NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Tags:[\"pig_before\"]\}")
+    // In `whole` mode, `pig_mid` already exists in the Nether before the tick (not indexed by
+    // `turn_dependencies` until a command names it). In `split` mode, `cart_summon` spawns
+    // `pig_mid` in the Nether mid-tick so `observe_shooters` cannot pre-index it at `begin_items`.
+    let mid_uuid = if split {
+        String("[I; 2923, 1, 2, 3]")
+    } else {
+        rig.console("execute in minecraft:the_nether run summon pig 0.5 80 8.5 \{NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Tags:[\"pig_mid\"]\}")
+        rig.tick()
+        uuid_int_array(mut rig, String("minecraft:the_nether"), String("pig_mid"))
+    }
+    if split {
+        rig.tick()
+    }
+    let before_uuid = uuid_int_array(mut rig, String("minecraft:the_nether"), String("pig_before"))
+
+    // Command block minecarts that tick BEFORE the projectiles below (earlier `entered` order).
+    if split {
+        rig.console("summon command_block_minecart 3.5 -60 0.5 \{Command:\"execute in minecraft:the_nether run summon pig 0.5 80 8.5 \{NoAI:1b,NoGravity:1b,PersistenceRequired:1b,UUID:{mid_uuid},Tags:[\\\"pig_mid\\\"]\}\",TrackOutput:0b,Tags:[\"cart_summon\"]\}")
+    }
+    rig.console("summon command_block_minecart 4.5 -60 0.5 \{Command:\"data merge entity @e[tag=bullet_mid,limit=1] \{Target:{mid_uuid}\}\",TrackOutput:0b,Tags:[\"cart_bullet\"]\}")
+    rig.console("summon command_block_minecart 5.5 -60 0.5 \{Command:\"data merge entity @e[tag=trident_mid,limit=1] \{Owner:{mid_uuid}\}\",TrackOutput:0b,Tags:[\"cart_trident\"]\}")
+    rig.tick_n(5)
+
+    // Shulker bullets (`Steps:1` triggers `choose` on tick 1): `bullet_before` already names
+    // `pig_before`; `bullet_mid` gets `pig_mid` from `cart_bullet` during the tick.
+    rig.console("summon shulker_bullet 0.5 -45 4.5 \{Tags:[\"bullet_before\"],Steps:1,Target:{before_uuid}\}")
+    rig.console("summon shulker_bullet 0.5 -45 8.5 \{Tags:[\"bullet_mid\"],Steps:1\}")
+
+    // Loyalty tridents stuck in a block (`inGround:1b, DealtDamage:1b`): `trident_before` already
+    // names `pig_before`; `trident_mid` gets `pig_mid` from `cart_trident` during the tick.
+    let trident_item = #"item:{id:"minecraft:trident",count:1,components:{"minecraft:enchantments":{"minecraft:loyalty":3}}}"#
+    rig.console("summon trident 2.5 -45 4.5 \{Tags:[\"trident_before\"],inGround:1b,DealtDamage:1b,NoGravity:1b,Owner:{before_uuid},{trident_item}\}")
+    rig.console("summon trident 2.5 -45 8.5 \{Tags:[\"trident_mid\"],inGround:1b,DealtDamage:1b,NoGravity:1b,{trident_item}\}")
+
+    // Activate the command block minecarts on the very next tick via powered activator rails.
+    if split {
+        rig.console("setblock 3 -61 0 minecraft:redstone_block")
+        rig.console("setblock 3 -60 0 minecraft:activator_rail[powered=true]")
+    }
+    rig.console("setblock 4 -61 0 minecraft:redstone_block")
+    rig.console("setblock 5 -61 0 minecraft:redstone_block")
+    rig.console("setblock 4 -60 0 minecraft:activator_rail[powered=true]")
+    rig.console("setblock 5 -60 0 minecraft:activator_rail[powered=true]")
+
+    // One tick: carts run, then both bullets and both tridents tick.
+    rig.tick()
+
+    // Stop carts from firing again so we only observe what happened on that tick and after.
+    if split {
+        rig.console("setblock 3 -60 0 minecraft:air")
+        rig.console("setblock 3 -61 0 minecraft:stone")
+        let summon_ran = answer(mut rig, "data get entity @e[tag=cart_summon,limit=1] SuccessCount")
+        check(summon_ran.contains(": 1"), "{mode}: cart_summon did not run: {summon_ran}")
+    }
+    rig.console("setblock 4 -60 0 minecraft:air")
+    rig.console("setblock 5 -60 0 minecraft:air")
+    rig.console("setblock 4 -61 0 minecraft:stone")
+    rig.console("setblock 5 -61 0 minecraft:stone")
+
+    let bullet_ran = answer(mut rig, "data get entity @e[tag=cart_bullet,limit=1] SuccessCount")
+    let trident_ran = answer(mut rig, "data get entity @e[tag=cart_trident,limit=1] SuccessCount")
+    check(bullet_ran.contains(": 1"), "{mode}: cart_bullet did not run: {bullet_ran}")
+    check(trident_ran.contains(": 1"), "{mode}: cart_trident did not run: {trident_ran}")
+
+    // 1. Shulker bullet must keep its `Target` (not drop it) and match `bullet_before`'s height.
+    let mid_target = answer(mut rig, "data get entity @e[tag=bullet_mid,limit=1] Target")
+    check(mid_target.contains(mid_uuid), "{mode}: bullet_mid lost Target after mid-tick merge: {mid_target}")
+    let by_before = y_of(mut rig, String("bullet_before"))
+    let by_mid = y_of(mut rig, String("bullet_mid"))
+    check((by_mid - by_before).abs() < 0.001, "{mode}: bullet_mid y ({by_mid}) diverged from bullet_before ({by_before})")
+
+    // 2. Loyalty trident must begin returning on that same tick, matching `trident_before`'s height.
+    let ty_before = y_of(mut rig, String("trident_before"))
+    let ty_mid = y_of(mut rig, String("trident_mid"))
+    check(ty_before > -44.0, "{mode}: trident_before did not start returning: {ty_before}")
+    check((ty_mid - ty_before).abs() < 0.001, "{mode}: trident_mid y ({ty_mid}) lagged behind trident_before ({ty_before})")
+
+    // Advance 2 more ticks: `bullet_mid` keeps `Target` and moves strictly upward alongside
+    // `bullet_before` (a bullet that dropped its target falls under gravity to y < -45.2).
+    rig.tick_n(2)
+    let mid_target_later = answer(mut rig, "data get entity @e[tag=bullet_mid,limit=1] Target")
+    check(mid_target_later.contains(mid_uuid), "{mode}: bullet_mid lost Target later: {mid_target_later}")
+    let by_mid_later = y_of(mut rig, String("bullet_mid"))
+    let by_before_later = y_of(mut rig, String("bullet_before"))
+    check((by_mid_later - by_before_later).abs() < 0.001 and by_mid_later > -45.0, "{mode}: bullet_mid did not home upward after merge: mid={by_mid_later}, before={by_before_later}")
+
+    stopped(mut rig)
+    println("cal_2923 {mode} ok")
+}
+
+pub fn main() {
+    let original = unsafe { workers() }
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    check_case(v, rsa, false)
+    set_workers(4)
+    check_case(v, rsa, true)
+    set_workers(original)
+    println("ok")
+}

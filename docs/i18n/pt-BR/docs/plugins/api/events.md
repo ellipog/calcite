@@ -2232,7 +2232,7 @@ Antes de conceder um novo critério fora de uma chamada ao vivo. Cancelar manté
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 139 | 1.190 | region | sim | `core` |
+| 139 | 1.191 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |

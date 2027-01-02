@@ -2232,7 +2232,7 @@ Før et nytt kriterium tildeles utenfor et direktekall. Avbrudd lar fremdriften 
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 139 | 1.190 | region | ja | `core` |
+| 139 | 1.191 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |

@@ -712,10 +712,21 @@ Phasen der Chunk-Generierung, die ein Provider für die Weltgenerierung ersetzen
 | `structure_starts` | 0 | Platziert die Startpunkte von Strukturen. |
 | `biomes` | 1 | Füllt die Biom-Puffer. |
 | `terrain` | 2 | Füllt die Puffer für Blockzustände mit dem Grundgelände. |
-| `surface_and_carvers` | 3 | Wendet die zusammengefassten Oberflächenregeln an und formt Höhlen und Schluchten. Der Wert 4 bezeichnet keine eigene Phase. |
+| `surface_and_carvers` | 3 | Wendet die Oberflächenregeln an und formt Höhlen und Schluchten. Wird `carvers` beansprucht, formt diese Phase keine. Die Werte 4, 7, 8 und 10 sind keine Phasen. |
 | `features` | 5 | Platziert Features und Teile von Bauwerken. |
 | `initial_mobs` | 6 | Erzeugt die ersten Mobs des Chunks. Ein Wrapper kann das Spawnen durch Vanilla zulassen oder unterdrücken und Entitäten hinzufügen. Die von Vanilla erzeugten Mobs kann er weder untersuchen noch ändern. |
 | `complete` | 9 | Erzeugt einen unabhängigen Chunk mit Biomen und Oberflächenmerkmalen aus Luft. Calcite berechnet die Höhenkarten. Die Werkzeuge überspringen das anfängliche Spawnen von Vanilla und vergleichen die vom Generator gelieferten Entitäten. Nur in den Generatorwerkzeugen. |
+| `carvers` | 11 | Formt Höhlen und Schluchten. Läuft nur dann getrennt von `surface_and_carvers`, wenn diese Phase beansprucht wird. |
+
+### VanillaPart
+
+Was Vanilla in einer Phase der Weltgenerierung rund um deren eigene Arbeit platzieren kann. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `structures` | 1 | Die Teile der Strukturen, die in den Chunk reichen. |
+| `features` | 2 | Die Features der Biome des Chunks. |
+| `carvers` | 4 | Höhlen und Schluchten, nur in `surface_and_carvers`. |
 
 ### PathType
 
@@ -1457,6 +1468,19 @@ Ein Chunk-Abschnitt von 16x16x16 Blöcken. Die Laufzeit-IDs der Blockzustände u
 | `biomes` | `u32[64]` | 16384 | Laufzeit-IDs der Biome pro 4x4x4-Zelle am Index `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Anzahl der Blockzustände, die keine Luft sind. Der Host zählt sie beim Schreiben neu. |
 | `reserved` | `u32` | 16644 | Null. |
+
+### ClimatePoint
+
+Die Werte, nach denen Vanilla ein Biom auswählt. 48 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | Temperatur. |
+| `humidity` | `f64` | 8 | Luftfeuchtigkeit. |
+| `continentalness` | `f64` | 16 | Kontinentalität, niedriger auf See und höher im Landesinneren. |
+| `erosion` | `f64` | 24 | Erosion, höher, wo das Land flacher ist. |
+| `depth` | `f64` | 32 | Tiefe unter der Oberfläche. |
+| `weirdness` | `f64` | 40 | Weirdness, die Biomvarianten auswählt. |
 
 ### StageInfo
 
