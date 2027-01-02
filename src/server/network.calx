@@ -163,7 +163,7 @@ import plugin.live_stack.{crafted_slot, live_accounter, put_sized_stack, put_sta
 import plugin.live_storage.{read_storage_variant, read_storage_views}
 import plugin.abi_v1.{Aabb as AbiAabb, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_ENTITIES_PLAYERS, LIVE_PLACE_TELEPORT, LIVE_REMOVE_DISCARD, LIVE_REMOVE_KILL, LIVE_RAID_STATUS_NONE, LIVE_RAID_STATUS_ONGOING, LIVE_SLOT_ITEM, LiveEntity, LivePlayer, LiveRaider}
 import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_EXHAUSTION, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING, LIVE_FIELD_STEP_HEIGHT}
-import world.entities.{Bearing, CustomLeft, CustomTold, DispenserFronts, LiveSeen, LiveSounds, LiveTouch, Watched, live_force_field}
+import world.entities.{Bearing, CustomLeft, CustomTold, DispenserFronts, DispenserSearch, LiveSeen, LiveSounds, LiveTouch, Watched, live_force_field}
 import world.synced_slots.{synced_slots}
 import plugin.abi_v1.{LIVE_CALL_MAP_MARK_CHECK, LiveMap, REGISTRY_MAP_DECORATION_TYPE}
 import plugin.abi_v1.{LIVE_CALL_CONTAINER_FITS, LIVE_CALL_CRAFT, LIVE_CALL_ENTITY_TICK, LIVE_CALL_ITEM_COME, LIVE_WATCH_COME, LIVE_WATCH_ITEMS, LIVE_WATCH_TICK}
@@ -28255,11 +28255,8 @@ impl Network {
                 let ahead0 = self.levels[d].finders_ahead()
                 // Where all of them are, worked out once: those that have ticked since only add to it.
                 let drop_pos = self.levels[d].dropper_positions()
-                let front = DispenserFronts.of(self.levels[d].dispenser_positions())
-                if ahead0.dispensers {
-                    self.find_for_dispensers(d, front)
-                }
-                // Dispenser targets need the copper golem's shearable item tag before we lend the codecs.
+                // What's in front of each is looked for as its tick comes, below.
+                var search = DispenserSearch { blind: if ahead0.dispensers { self.levels[d].blind_dropper() } else { none } }
                 self.levels[d].items = self.items.take()
                 if (ahead0.touchers or ahead0.arrows) and d < self.entities.len() {
                     var bt_touchers: List<(Aabb, bool)>? = none
@@ -28302,6 +28299,18 @@ impl Network {
                 var navigation = self.begin_block_navigation(d)
                 var drops_checked: usize = self.levels[d].dropped_len()
                 loop {
+                    if let at = self.levels[d].dispenser_next(search.blind) {
+                        if not search.has(at) {
+                            _ = self.end_block_navigation(d, navigation)
+                            // A copper golem's antenna is asked of the item tags.
+                            self.items = self.levels[d].items.take()
+                            let places = self.levels[d].dispensers_next(search.batch, search.blind)
+                            let front = search.take(places)
+                            self.find_for_dispensers(d, front)
+                            self.levels[d].items = self.items.take()
+                            navigation = self.begin_block_navigation(d)
+                        }
+                    }
                     let can_defer_batch = not lends and self.levels[d].carts_unpacked.is_empty() and not self.levels[d].has_finders_ahead()
                     let (ran, stop) = self.levels[d].step_block_ticks_batch(can_defer_batch)
                     if ran and stop == none and not self.levels[d].has_events() and not self.levels[d].queue.waiting() {
@@ -28343,13 +28352,13 @@ impl Network {
                             },
                         }
                         drops_checked = self.levels[d].dropped_len()
-                        self.lend_to_blocks(d, lends, drop_pos, reach, front, crafting)
+                        self.lend_to_blocks(d, lends, drop_pos, reach, mut search, crafting)
                     } else if self.levels[d].has_drops() {
                         self.block_loans_back(d, lends)
                         self.make_drops(d)
                         drops_checked = self.levels[d].dropped_len()
                         self.send_level_events(d)
-                        self.lend_to_blocks(d, lends, drop_pos, reach, front, crafting)
+                        self.lend_to_blocks(d, lends, drop_pos, reach, mut search, crafting)
                     } else if self.levels[d].has_events() {
                         self.send_level_events(d)
                     }
@@ -28362,7 +28371,7 @@ impl Network {
                         self.refresh_fire_players(d)
                         self.make_drops(d)
                         self.send_level_events(d)
-                        self.lend_to_blocks(d, lends, drop_pos, reach, front, crafting)
+                        self.lend_to_blocks(d, lends, drop_pos, reach, mut search, crafting)
                     } else {
                         self.drain_queue(d)
                     }
@@ -29428,8 +29437,9 @@ impl Network {
     }
 
     // Lends the level `d` for its next block ticks what `block_loans_back` took, as it is now.
-    fn lend_to_blocks(mut self, d: usize, hoppers: bool, near: List<BlockPos>, reach: Aabb?, front: DispenserFronts, crafting: bool) {
-        self.refind(d, front)
+    fn lend_to_blocks(mut self, d: usize, hoppers: bool, near: List<BlockPos>, reach: Aabb?, search: mut DispenserSearch, crafting: bool) {
+        search.stopped()
+        self.refind(d)
         self.relend_world()
         if hoppers {
             let es = self.take_entities(d)
@@ -37218,8 +37228,9 @@ impl Network {
     }
 
     // Has the level `d` look among its entities for what `dispenser_reach` finds beside those of
-    // `front`, which has every dispenser still to tick.
+    // `front`, the next dispensers to tick.
     fn find_for_dispensers(mut self, d: usize, front: DispenserFronts) {
+        self.levels[d].dispenser_looks += u64(front.count())
         let (blockers, wearers, shearables) = self.dispenser_reach(d, front)
         self.levels[d].place.blockers = blockers
         self.levels[d].place.wearers = wearers
@@ -37236,17 +37247,14 @@ impl Network {
     // What the block ticks still to run in the level `d` look for among its entities, found again
     // after a stop made what those before them let go or a command changed them, as vanilla's
     // `getEntitiesOfClass` finds them as they are now: a dispenser's, so a stand wears the next
-    // one's armor and a mob an egg spawned is sheared or saddled (CAL-1397); and a pressure
-    // plate's or a tripwire's, a wooden button's and a detector rail's. Those are scheduled 10 or
-    // more ticks ahead, a dispenser 4 and a command block 1, so in one tick they run before
-    // either; only a shrieker's answer, 90 ahead, comes before them with what it summons
-    // (CAL-1399).
-    fn refind(mut self, d: usize, front: DispenserFronts) {
+    // one's armor and a mob an egg spawned is sheared or saddled (CAL-1397), once its tick is the
+    // next, `DispenserSearch`; and a pressure plate's or a tripwire's, a wooden button's and a
+    // detector rail's. Those are scheduled 10 or more ticks ahead, a dispenser 4 and a command block
+    // 1, so in one tick they run before either; only a shrieker's answer, 90 ahead, comes before them
+    // with what it summons (CAL-1399).
+    fn refind(mut self, d: usize) {
         self.refresh_entity_place(d)
         let ahead = self.levels[d].finders_ahead()
-        if ahead.dispensers {
-            self.find_for_dispensers(d, front)
-        }
         if not (ahead.touchers or ahead.arrows) or d >= self.entities.len() {
             return
         }
@@ -37356,8 +37364,8 @@ impl Network {
     // What a dispenser's tick finds of the level `d`'s entities (CAL-378): the boxes of what
     // blocks building, which a dispensed shulker box looks for (CAL-652); those it may put
     // equipment on, the level's players among them; and those its shears, brush, chest, flint
-    // and steel or block may act on. Made as the level's block ticks start, and again after each
-    // stop that made what a block tick let go where a dispenser's still to tick, as vanilla's
+    // and steel or block may act on. Made as the first dispenser's tick is the next, and again at the
+    // next one after each stop that made what a block tick let go, as vanilla's
     // `getEntitiesOfClass` finds what was added since (CAL-1397). Only what's beside the dispensers
     // of `front`, as each looks no farther than the block in front of it.
     fn dispenser_reach(self, d: usize, front: DispenserFronts) -> (List<Aabb>, List<Wearer>, List<Shearable>) {
@@ -39282,6 +39290,11 @@ impl Network {
 
     pub fn mob_turn_cost(self, d: usize) -> (usize, usize) {
         return (self.levels[d].terrain_builds, self.entities[d]!.value!.list.dependency_rows)
+    }
+
+    /// How many dispensers the level `d` has looked in front of, each counted each time.
+    pub fn dispenser_looks(self, d: usize) -> u64 {
+        return self.levels[d].dispenser_looks
     }
 
     /// Cumulative `(place_refreshes, hopper_world_rebuilds)` counters for level `d`.
