@@ -1,0 +1,287 @@
+/// Removing a mob inside `ProjectileHitEvent` from a converted Paper plugin suppresses all damage,
+/// client `damage_event` packets, death events, and loot drops across projectile types, while keeping
+/// normal (non-removed) projectile hits intact and draining deferred `hit_orders` on `Projectile.hitEntity`
+/// in every dimension (CAL-2839).
+module test.plugin_java_projectile_remove
+
+import protocol.play.{ServerboundPlayerLoaded}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const HARMING: str = "Item:\{id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:strong_harming\"\}\}\},"
+const WATER: str = "Item:\{id:\"minecraft:splash_potion\",count:1,components:\{\"minecraft:potion_contents\":\{potion:\"minecraft:water\"\}\}\},"
+
+const CATCH: str = #"
+field String mode
+field LivingEntity target
+field Projectile shot
+enable
+  mode = "look"
+command mode
+  mode = Arrays.asList(args).get(0) as String
+command cow
+  World w = Bukkit.getWorlds().get(Integer.parseInt(Arrays.asList(args).get(0) as String)) as World
+  Cow cow = w.spawn(new Location(w, 10.5, -60.0, 0.5), Cow.class) as Cow
+  cow.setAI(false)
+  target = cow
+  log "id", cow.getEntityId()
+command blaze
+  World w = Bukkit.getWorlds().get(0) as World
+  Blaze b = w.spawn(new Location(w, 10.5, -60.0, 0.5), Blaze.class) as Blaze
+  b.setAI(false)
+  target = b
+  log "id", b.getEntityId()
+command hitapi
+  World w = Bukkit.getWorlds().get(Integer.parseInt(Arrays.asList(args).get(0) as String)) as World
+  Arrow made = w.spawnArrow(new Location(w, 7.5, -59.3, 0.5), new Vector(1.0, 0.0, 0.0), 1.5f, 0.0f) as Arrow
+  made.setDamage(30.0)
+  shot = made
+  made.hitEntity(target)
+command hitball
+  World w = Bukkit.getWorlds().get(Integer.parseInt(Arrays.asList(args).get(0) as String)) as World
+  Snowball made = w.spawn(new Location(w, 7.5, -59.3, 0.5), Snowball.class) as Snowball
+  shot = made
+  made.hitEntity(target)
+command checkapi
+  log "api", target.isDead(), shot.isValid()
+on ProjectileHitEvent
+  if Objects.nonNull(e.getHitEntity())
+    Entity hit = e.getHitEntity()
+    log "hit", e.getEntity().getType(), hit.getType()
+    if mode.equals("remove")
+      hit.remove()
+    end
+    if mode.equals("catch_egg")
+      Location at = hit.getLocation()
+      hit.remove()
+      at.getWorld().dropItem(at, new ItemStack(Material.COW_SPAWN_EGG, 1))
+    end
+    if mode.equals("remove_both")
+      hit.remove()
+      e.getEntity().remove()
+    end
+    if mode.equals("cancel_remove_both")
+      e.setCancelled(true)
+      hit.remove()
+      e.getEntity().remove()
+    end
+  end
+on EntityDamageByEntityEvent
+  log "damage", e.getEntity().getType(), e.getDamager().getType()
+on EntityDeathEvent
+  log "death", e.getEntity().getType()
+on PotionSplashEvent
+  log "splash", e.getAffectedEntities().size()
+"#
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+    bob: usize = 0
+}
+
+impl Scene {
+    fn clear_heard(mut self) {
+        for at in [self.ann, self.bob] {
+            self.s.rig.clients[at].heard.clear()
+            self.s.rig.clients[at].entity_events.clear()
+            self.s.rig.clients[at].listening = true
+        }
+    }
+
+    fn stop_heard(mut self) {
+        for at in [self.ann, self.bob] {
+            self.s.rig.clients[at].listening = false
+        }
+    }
+
+    fn damage_events(self, at: usize) -> usize {
+        return self.s.rig.clients[at].heard.filter(|name| name == "damage_event").len()
+    }
+
+    fn saw_removed(self, at: usize, id: i32) -> bool {
+        return self.s.rig.clients[at].entity_events.any(|ev| ev.0 == id and ev.1 == none)
+    }
+
+    fn take_log(mut self) -> List<String> {
+        self.s.listen()
+        let got = self.s.log.map(|l| l[(l.find("] ") ?? 0) + 2..].copy())
+        self.s.log.clear()
+        return got
+    }
+
+    fn setup_mob(mut self, cmd: String, mode: str) -> i32 {
+        self.s.rig.console("mode look")
+        self.s.rig.console("kill @e[type=!player]")
+        self.s.rig.console("execute in minecraft:the_nether run kill @e[type=!player]")
+        self.s.rig.tick_n(3)
+        self.s.rig.console("kill @e[type=item]")
+        self.s.rig.tick()
+        _ = self.take_log()
+        self.s.rig.console(cmd)
+        self.s.rig.console("mode {mode}")
+        self.s.rig.tick_n(2)
+        let lines = self.take_log()
+        for l in lines {
+            if l.starts_with("id ") { return i32.parse(l[3..])! }
+        }
+        panic("expected mob id from {cmd}: {lines}")
+    }
+
+    fn check_shot(mut self, label: str, mob_cmd: str, mode: str, summon_cmd: String, want_logs: List<str>, want_damage_pkt: bool, want_removed_pkt: bool, want_loot: bool) {
+        let id = self.setup_mob(String(mob_cmd), mode)
+        self.clear_heard()
+        self.s.rig.console(summon_cmd)
+        self.s.rig.tick_n(12)
+        self.stop_heard()
+        let got = self.take_log()
+        self.s.want(got == want_logs.map(|w| String(w)), "{label}: logs {got}, want {want_logs}")
+        for (who, at) in [("Ann", self.ann), ("Bob", self.bob)] {
+            let dmg = self.damage_events(at)
+            if want_damage_pkt {
+                self.s.want(dmg > 0, "{label}: {who} expected damage_event packet, got {dmg}")
+            } else {
+                self.s.want(dmg == 0, "{label}: {who} expected 0 damage_event packets, got {dmg}")
+            }
+            if want_removed_pkt {
+                let removed = self.saw_removed(at, id)
+                self.s.want(removed, "{label}: {who} expected remove_entities for {id}")
+            }
+        }
+        let items = answer_fast(mut self.s.rig, "execute if entity @e[type=item]")
+        self.s.want(items.contains("passed") == want_loot, "{label}: loot presence {items}, want {want_loot}")
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let folder = join(dir.copy(), "plugins")
+    make_dir_all(folder.copy())!
+    let jar = join(dir.copy(), "Catch.jar")
+    write(jar.copy(), plugin_jar("Catch", CATCH))!
+    let report = convert(calx, [jar], join(folder, "Catch.calcite"))
+    assert(not report.contains("aren't there"), report)
+
+    var h = Scene { s: Server.start(dir.copy(), plugins: 1, saves: true) }
+    for l in [
+        "gamerule minecraft:spawn_mobs false",
+        "gamerule minecraft:natural_health_regeneration false",
+        "forceload add 0 0 20 0",
+        "execute in minecraft:the_nether run forceload add 0 0 20 0",
+        "execute in minecraft:the_nether run fill 0 -61 -2 20 -61 2 stone",
+        "execute in minecraft:the_nether run fill 0 -60 -2 20 -55 2 air",
+    ] { h.s.rig.console(l) }
+    for name in ["Ann", "Bob"] {
+        let at = h.s.join(name)
+        h.s.rig.accept_pending(at)
+        h.s.rig.send(at, packet(ServerboundPlayerLoaded {}, State.Play))
+        if name == "Ann" { h.ann = at } else { h.bob = at }
+    }
+    for l in ["gamemode survival @a", "tp Ann 10.5 -60 6.5", "tp Bob 10.5 -60 -5.5"] { h.s.rig.console(l) }
+    h.s.rig.tick_n(40)
+    h.s.rig.accept_pending(h.ann)
+    h.s.rig.accept_pending(h.bob)
+    h.s.rig.tick_n(10)
+
+    let egg = String("summon egg 7.5 -59.3 0.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+    let arrow = String("summon arrow 7.5 -59.3 0.5 \{damage:30.0d,NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+    let snowball = String("summon snowball 7.5 -59.3 0.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+    let trident = String("summon trident 7.5 -59.3 0.5 \{damage:30.0d,NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+    let pearl = String("summon ender_pearl 7.5 -59.3 0.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+    let harming = "summon splash_potion 7.5 -59.3 0.5 \{{HARMING}NoGravity:1b,Motion:[1.5d,0d,0d]\}"
+    let water = "summon splash_potion 7.5 -59.3 0.5 \{{WATER}NoGravity:1b,Motion:[1.5d,0d,0d]\}"
+    let small_fb = String("summon small_fireball 7.5 -59.3 0.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+    let large_fb = String("summon fireball 7.5 -59.3 0.5 \{ExplosionPower:1b,NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+    let wind = String("summon wind_charge 7.5 -59.3 0.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+    let bullet = String("summon shulker_bullet 7.5 -59.3 0.5 \{NoGravity:1b,Motion:[1.5d,0d,0d]\}")
+
+    // Control cases: normal hits emit damage_event to both observing clients.
+    h.check_shot("egg control", "cow 0", "look", egg.copy(), ["hit EGG COW", "damage COW EGG"], true, false, false)
+    h.check_shot("deadly arrow control", "cow 0", "look", arrow.copy(), ["hit ARROW COW", "damage COW ARROW", "death COW"], true, false, true)
+    h.check_shot("snowball control", "cow 0", "look", snowball.copy(), ["hit SNOWBALL COW", "damage COW SNOWBALL"], true, false, false)
+
+    // MobsToEggs pattern: egg hits cow, plugin removes cow and drops a spawn egg.
+    // Zero damage_event to both clients, zero EntityDamageByEntityEvent, spawn egg present (no beef/leather).
+    h.check_shot("egg catch_egg", "cow 0", "catch_egg", egg.copy(), ["hit EGG COW"], false, true, true)
+    let spawn_egg = answer_fast(mut h.s.rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:cow_spawn_egg\"\}\}]")
+    h.s.want(spawn_egg.contains("passed"), "egg catch_egg: expected cow_spawn_egg drop: {spawn_egg}")
+    let beef = answer_fast(mut h.s.rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:beef\"\}\}]")
+    h.s.want(not beef.contains("passed"), "egg catch_egg: unexpected beef drop: {beef}")
+
+    // Removal across projectile kinds: zero damage_event to both clients, zero damage/death events, zero loot.
+    h.check_shot("deadly arrow remove", "cow 0", "remove", arrow.copy(), ["hit ARROW COW"], false, true, false)
+    h.check_shot("snowball remove", "cow 0", "remove", snowball.copy(), ["hit SNOWBALL COW"], false, true, false)
+    h.check_shot("trident remove", "cow 0", "remove", trident.copy(), ["hit TRIDENT COW"], false, true, false)
+    h.check_shot("ender pearl remove", "cow 0", "remove", pearl.copy(), ["hit ENDER_PEARL COW"], false, true, false)
+    h.check_shot("harming potion remove", "cow 0", "remove", harming, ["hit SPLASH_POTION COW", "splash 0", "splash 0"], false, true, false)
+    h.check_shot("water potion remove blaze", "blaze", "remove", water, ["hit SPLASH_POTION BLAZE", "splash 0", "splash 0"], false, true, false)
+    h.check_shot("small fireball remove", "cow 0", "remove", small_fb, ["hit SMALL_FIREBALL COW"], false, true, false)
+    h.check_shot("large fireball remove", "cow 0", "remove", large_fb, ["hit FIREBALL COW"], false, true, true)
+    let fb_beef = answer_fast(mut h.s.rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:beef\"\}\}]")
+    h.s.want(not fb_beef.contains("passed"), "large fireball remove: unexpected beef drop: {fb_beef}")
+    let fb_leather = answer_fast(mut h.s.rig, "execute if entity @e[type=item,nbt=\{Item:\{id:\"minecraft:leather\"\}\}]")
+    h.s.want(not fb_leather.contains("passed"), "large fireball remove: unexpected leather drop: {fb_leather}")
+    h.check_shot("wind charge remove", "cow 0", "remove", wind, ["hit WIND_CHARGE COW"], false, true, false)
+    h.check_shot("shulker bullet remove", "cow 0", "remove", bullet, ["hit SHULKER_BULLET COW"], false, true, false)
+
+    // Projectile.hitEntity(cow) (plugin_hits) in Overworld and Nether when ProjectileHitEvent removes both
+    // the target and the projectile: target is unhurt with 0 damage_event, and the projectile's deferred
+    // removal in hit_orders drains immediately in the same dimension (not leaked to Overworld).
+    for (dim_name, dim_idx) in [("overworld", 0), ("nether", 1)] {
+        let id = h.setup_mob("cow {dim_idx}", "remove_both")
+        if dim_idx == 1 {
+            // Keep an Overworld mob ticking so stranded Nether hit_orders would be swallowed by Overworld.
+            h.s.rig.console("summon pig 2.5 -60 2.5 \{NoAI:1b\}")
+            h.s.rig.tick()
+            _ = h.take_log()
+        }
+        h.clear_heard()
+        h.s.rig.console("hitapi {dim_idx}")
+        h.s.rig.tick_n(2)
+        h.stop_heard()
+        let got = h.take_log()
+        h.s.want(got == ["hit ARROW COW"], "hitapi {dim_name}: logs {got}")
+        if dim_idx == 0 {
+            for (who, at) in [("Ann", h.ann), ("Bob", h.bob)] {
+                let dmg = h.damage_events(at)
+                let removed = h.saw_removed(at, id)
+                h.s.want(dmg == 0, "hitapi {dim_name}: {who} expected 0 damage_event packets, got {dmg}")
+                h.s.want(removed, "hitapi {dim_name}: {who} expected remove_entities for {id}")
+            }
+        }
+        h.s.rig.console("checkapi")
+        h.s.rig.tick()
+        let api = h.take_log()
+        h.s.want(api == ["api true false"], "hitapi {dim_name}: expected target dead and arrow removed immediately, got {api}")
+        let dim_id = if dim_idx == 0 { "minecraft:overworld" } else { "minecraft:the_nether" }
+        let arrow_left = answer_fast(mut h.s.rig, "execute in {dim_id} if entity @e[type=arrow]")
+        h.s.want(not arrow_left.contains("passed"), "hitapi {dim_name}: arrow must not remain in world: {arrow_left}")
+    }
+
+    // Cancelled thrown hitEntity in Nether also flushes hit_orders in the Nether (projectile removed).
+    _ = h.setup_mob(String("cow 1"), "cancel_remove_both")
+    h.s.rig.console("summon pig 2.5 -60 2.5 \{NoAI:1b\}")
+    h.s.rig.tick()
+    _ = h.take_log()
+    h.s.rig.console("hitball 1")
+    h.s.rig.tick_n(2)
+    let ball_log = h.take_log()
+    h.s.want(ball_log == ["hit SNOWBALL COW"], "hitball nether: logs {ball_log}")
+    let ball_left = answer_fast(mut h.s.rig, "execute in minecraft:the_nether if entity @e[type=snowball]")
+    h.s.want(not ball_left.contains("passed"), "hitball nether: snowball must not remain in world: {ball_left}")
+
+    h.s.stop()
+    h.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
