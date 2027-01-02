@@ -298,6 +298,11 @@ pub struct Waypoints {
     /// everyone to them all the same (`remake`), or to them, as they may look for others in the tick
     /// their range comes back, before it ends. Nothing else tells such a link of a move of theirs.
     loose: List<i32> = List<i32>()
+    /// The tracked sources someone who receives may have no link to, in the order of `sources`, as where
+    /// they were tracked on their first tick. Only links made since leave one here who has them all.
+    unlinked: List<i32> = List<i32>()
+    /// Whether that still holds. A change of who's tracked ends it, and so does a link that goes.
+    unlinked_noted: bool = false
     non_block_links: usize = 0
     far: FarWays = FarWays()
 }
@@ -583,6 +588,7 @@ impl Waypoints {
             self.receivers.push(p)
             self.receivers_set.insert(p)
         }
+        self.unlinked_noted = false
         self.note_beacons(bs)
         let bidx = beacon_index(bs)
         for s in self.sources.copy() {
@@ -608,6 +614,7 @@ impl Waypoints {
             self.sources.push(source)
             self.sources_set.insert(source)
         }
+        self.unlinked_noted = false
         for r in self.receivers.copy() {
             self.create_indexed(r, source, bs, bidx, bar, mut out)
         }
@@ -621,6 +628,7 @@ impl Waypoints {
             self.sources.push(source)
             self.sources_set.insert(source)
             self.odd_noted = false
+            self.unlinked_noted = false
         }
         self.mark_other(source)
     }
@@ -750,6 +758,7 @@ impl Waypoints {
             remove_in_place(mut self.others, source)
         }
         self.odd_noted = false
+        self.unlinked_noted = false
         self.far.forget_source(source)
         if not self.receivers_set.contains(source) {
             self.far.leave(source)
@@ -1120,12 +1129,13 @@ impl Waypoints {
         return self.has_every_source(id)
     }
 
-    /// Incremental `update_moved` for a default-range player `id` when every pair is already
-    /// linked: handles mixed `BLOCK`, `CHUNK`, and `AZIMUTH` links (including transitions and
-    /// multi-block steps) without constructing a full `Beacon` list, batching identical `BLOCK`
-    /// and `CHUNK` payloads into shared `ToldBatch` entries. Returns `false` if prerequisites
+    /// Incremental `update_moved` for a default-range player `id`: handles mixed `BLOCK`, `CHUNK`,
+    /// and `AZIMUTH` links (including transitions and multi-block steps) without constructing a
+    /// full `Beacon` list, batching identical `BLOCK` and `CHUNK` payloads into shared
+    /// `ToldBatch` entries. Returns `false` if prerequisites
     /// aren't met and the caller should fall back to `beacons` + `update_moved`. The links to and from
-    /// the odd ones are looked at one by one, in their places among the rest.
+    /// the odd ones are looked at one by one, in their places among the rest. Then those that are missing
+    /// are made, as after someone joined.
     pub fn update_moved_fast<P: PeerLookup>(mut self, id: i32, me: PeerView, uuid: (i64, i64), style: String, color: i32?, transmit: f64, receive: f64, spectator: bool, has_passengers: bool, dim: usize, peers: P, out: mut List<ToldBatch>) -> bool {
         if not self.takes(id) or spectator or has_passengers or not (transmit >= 1000000.0) or not (receive >= 1000000.0) {
             return false
@@ -1143,9 +1153,6 @@ impl Waypoints {
         if not tells and not sees {
             return true
         }
-        if not self.linked_to_the_rest(id, true) or not self.linked_to_the_rest(id, false) {
-            return false
-        }
         let (bx, by, bz) = block_of_view(me)
         let (cx, cz) = (bx >> 4, bz >> 4)
         self.far.place(id, place_of(me))
@@ -1155,7 +1162,8 @@ impl Waypoints {
         // contiguous runs with the same shared payload are merged into one `ToldBatch`.
         if tells {
             let one_by_one = self.any_odd_to()
-            let mine = if one_by_one { some(Beacon { id: id, uuid: uuid, x: me.x, y: me.y, z: me.z, center_x: me.center_x, center_z: me.center_z, view: me.view, spectator: false, first_tick: false, transmit: transmit, receive: receive, style: style.copy(), color: color }) } else { none }
+            let unlinked = not self.linked_to_the_rest(id, true)
+            let mine = if one_by_one or unlinked { some(Beacon { id: id, uuid: uuid, x: me.x, y: me.y, z: me.z, center_x: me.center_x, center_z: me.center_z, view: me.view, spectator: false, first_tick: false, transmit: transmit, receive: receive, style: style.copy(), color: color }) } else { none }
             var blocks = self.src_block_count(id) > 0 and self.source_block.get(id) != some((bx, by, bz))
             let skip_chunks = self.src_chunk_count(id) == 0 or self.source_chunk.get(id) == some((cx, cz))
             var cached_block_body: List<u8>? = none
@@ -1288,10 +1296,10 @@ impl Waypoints {
                 }
             }
             self.scratch_slots = some(slots)
-            // Then each odd one without a link, linked as they are now.
+            // Then each odd one without a link, and anyone else without one, linked as they are now.
             if let src = mine {
                 for r in self.receivers.copy() {
-                    if r != id and self.odd_to(r) and not self.link_idx.contains(link_key(r, id)) {
+                    if r != id and (unlinked or self.odd_to(r)) and not self.link_idx.contains(link_key(r, id)) {
                         if let rcv = peers.beacon(dim, r) {
                             self.look_at_one(r, id, src, rcv, mut out)
                         }
@@ -1309,8 +1317,8 @@ impl Waypoints {
     }
 
     /// Incremental `update_player` (receiver-side seek on chunk crossing or view change) for a
-    /// default-range player `id` when all incoming links exist: inspects only `id`'s non-block
-    /// incoming links in exact insertion order without constructing a `Beacon` list.
+    /// default-range player `id`: inspects only `id`'s non-block incoming links in exact insertion
+    /// order without constructing a `Beacon` list, then links each source there's no link to yet.
     pub fn update_player_fast<P: PeerLookup>(mut self, id: i32, me: PeerView, receive: f64, spectator: bool, has_passengers: bool, dim: usize, peers: P, out: mut List<ToldBatch>) -> bool {
         if not self.takes(id) or spectator or has_passengers or not (receive >= 1000000.0) {
             return false
@@ -1324,9 +1332,6 @@ impl Waypoints {
         let exp_srcs = self.sources.len() - (if self.sources_set.contains(id) { 1usize } else { 0usize })
         if exp_srcs == 0 and not self.by_receiver.contains(id) {
             return true
-        }
-        if not self.linked_to_the_rest(id, false) {
-            return false
         }
         self.far.place(id, place_of(me))
         self.update_receiver_fast(id, me, receive, dim, peers, mut out)
@@ -1514,23 +1519,42 @@ impl Waypoints {
     // The links of one who receives, `receiver` at `rcv`, looked at: those by a chunk or a way that may
     // have changed, and each to an odd one, but a spectator they've none to, who stays hidden.
     fn update_receiver_fast<P: PeerLookup>(mut self, receiver: i32, rcv: PeerView, receive: f64, dim: usize, peers: P, out: mut List<ToldBatch>) {
+        let me = Beacon { id: receiver, uuid: (0i64, 0i64), x: rcv.x, y: rcv.y, z: rcv.z, center_x: rcv.center_x, center_z: rcv.center_z, view: rcv.view, spectator: false, first_tick: false, transmit: 0.0, receive: receive, style: String(""), color: none }
         var mine: Beacon? = none
         for o in self.odd_sources {
             if (o.tracked and not o.hidden) or self.link_idx.contains(link_key(receiver, o.id)) {
-                mine = some(Beacon { id: receiver, uuid: (0i64, 0i64), x: rcv.x, y: rcv.y, z: rcv.z, center_x: rcv.center_x, center_z: rcv.center_z, view: rcv.view, spectator: false, first_tick: false, transmit: 0.0, receive: receive, style: String(""), color: none })
+                mine = some(me.copy())
                 break
             }
         }
         self.update_receiver_non_block_fast(receiver, rcv, mine, dim, peers, mut out)
-        if let me = mine {
-            for s in self.sources.copy() {
-                if s != receiver and self.odd_from(s) and not self.link_idx.contains(link_key(receiver, s)) {
+        // Then each source they've no link to, linked as it is now. The odd ones are among them.
+        if mine != none or not self.linked_to_the_rest(receiver, false) {
+            for s in self.sources_unlinked() {
+                if s != receiver and not self.link_idx.contains(link_key(receiver, s)) {
                     if let src = peers.beacon(dim, s) {
                         self.look_at_one(receiver, s, src, me, mut out)
                     }
                 }
             }
         }
+    }
+
+    // The tracked sources that someone may have no link to, in order.
+    fn sources_unlinked(mut self) -> List<i32> {
+        if not self.unlinked_noted {
+            self.unlinked.clear()
+            for s in self.sources {
+                let want = self.receivers.len() - (if self.receivers_set.contains(s) { 1usize } else { 0usize })
+                let have = if let v = self.by_source.find(s) { v.len() } else { 0usize }
+                // A loose link stands for nobody who's tracked, so the count doesn't tell.
+                if have < want or not self.loose.is_empty() {
+                    self.unlinked.push(s)
+                }
+            }
+            self.unlinked_noted = true
+        }
+        return self.unlinked.copy()
     }
 
     fn update_receiver_non_block_fast<P: PeerLookup>(mut self, receiver: i32, rcv: PeerView, mine: Beacon?, dim: usize, peers: P, out: mut List<ToldBatch>) {
@@ -1900,6 +1924,7 @@ impl Waypoints {
         self.far.clear()
         self.loose.clear()
         self.odd_noted = false
+        self.unlinked_noted = false
     }
 
     /// `removePlayer`: the player `p` is told each waypoint they had is gone, their own's no
@@ -1955,6 +1980,7 @@ impl Waypoints {
             self.receivers_set.remove(p)
             remove_in_place(mut self.receivers, p)
         }
+        self.unlinked_noted = false
         self.far.leave(p)
     }
 
@@ -2015,6 +2041,7 @@ impl Waypoints {
     }
 
     fn drop_link(mut self, receiver: i32, source: i32, at: usize) {
+        self.unlinked_noted = false
         if self.loose.contains(source) or self.loose.contains(receiver) {
             self.odd_noted = false
         }
@@ -2179,6 +2206,7 @@ impl Waypoints {
         for (id, tracked) in [(source, self.sources_set.contains(source)), (receiver, self.receivers_set.contains(receiver))] {
             if not tracked {
                 self.odd_noted = false
+                self.unlinked_noted = false
                 if not self.loose.contains(id) {
                     self.loose.push(id)
                 }
