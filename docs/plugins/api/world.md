@@ -1053,3 +1053,77 @@ int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_
 | `damage` | `f64` | Damage per block beyond the buffer. |
 
 Returns 0 on success.
+
+## recovery_watch
+
+Start or stop recording recovery history for this plugin.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.192 | region, global, server, live | `recovery_history` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `enabled` | `bool` | True to watch, false to stop. |
+
+Returns 0 on success.
+
+## recovery_query
+
+Queue a recovery query. Use `recovery_result` to read the reply.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.192 | region, global, server, live | `recovery_read` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `request` | `bytes` | An unnamed NBT compound with the query's `kind` and `body`. |
+
+Result: `i64`. A ticket for this plugin.
+
+## recovery_apply
+
+Queue a guarded recovery. Also needs `world_write` and `action_audit`. Compensation additionally needs `recovery_compensate`. Check `recovery_result` for the outcome.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.192 | region, global, server, live | `recovery_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `request` | `bytes` | An unnamed NBT compound with the operation's `kind` and `body`. |
+
+Result: `i64`. A ticket for this plugin. Acceptance alone does not confirm a change.
+
+## recovery_result
+
+Read a byte range of an immutable NBT reply. Gives `not_found` while pending and `stale_handle` for an expired ticket or one belonging to another plugin.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.192 | region, global, server, live | `recovery_read` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `ticket` | `i64` | This plugin's ticket from `recovery_query` or `recovery_apply`. |
+| `offset` | `i32` | The first byte to read, from zero. |
+| `limit` | `i32` | The number of bytes to read, 1 to 1,048,576. |
+
+Result: `bytes`. The requested bytes up to the end of the reply. A short page, including zero bytes, marks the end.

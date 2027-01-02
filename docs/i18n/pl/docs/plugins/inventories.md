@@ -54,6 +54,75 @@ Ekwipunek gracza ma 41 slotów. Sloty od 0 do 8 tworzą pasek szybkiego dostępu
 
 Te funkcje działają też na innych ekwipunkach. Ekwipunek przekazany podczas obsługi `"container_open"` możesz zmieniać. Ekwipunki ze zdarzeń `"inventory_click"`, `"virtual_menu"` i `"container_close"` są tylko do odczytu (błąd `denied` przy próbie użycia `inventory_set`). Z [wirtualnego pojemnika](#virtual-containers) możesz korzystać do końca wywołania, w którym został otwarty. Każdy z tych ekwipunków może mieć inny rozmiar, więc sprawdź go za pomocą `inventory_size`. Migawki `reserved_loot` służą tylko do odczytu.
 
+## Przywracanie ekwipunku {#inventory-recovery}
+
+Każde z tych wywołań w API 1.192 wymaga [jawnego nadania](capabilities-and-budgets.md#capabilities) uprawnienia `recovery_read`. Sprawdź `available(ctx)` w module `calcite.recovery`. Wyślij `Recovery.capabilities()`, aby poznać limity i uprawnienia. Numer żądania z `recovery_query` lub `recovery_apply` należy do tej wtyczki. Odczytaj `recovery_result` w późniejszym ticku. SDK odczytuje niezmienną odpowiedź stronami po maksymalnie 1 MiB. `none` oznacza, że odpowiedź nie jest jeszcze gotowa.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Uuid}
+import calcite.recovery.{Recovery, Reply, poll}
+
+pub fn inspect(ctx: GlobalCtx, uuid: Uuid) -> i64 ! AbiError {
+    let query = try Recovery.inventory(uuid)
+    return try query.submit(ctx)
+}
+
+pub fn result(ctx: GlobalCtx, ticket: i64) -> Reply? ! AbiError {
+    return try poll(ctx, ticket)
+}
+
+pub fn select_slot(ctx: GlobalCtx, reply: Reply, operation: i64, slot: i32) -> i64 ! AbiError {
+    let before = try reply.inventory()
+    var after = try before.contents()
+    after.selected = slot
+    let change = try Recovery.replace(before, operation, after)
+    return try change.submit(ctx)
+}
+```
+
+Wywołaj `inspect` z UUID gracza. Wywołaj `select_slot` dopiero po uzyskaniu zgody administracji i odpowiedzi `ok`. Zachowaj pierwotną migawkę do porównania. Zawiera ona 41 miejsc, 27 miejsc w skrzyni Endu, wybrane miejsce i dokładne wartości doświadczenia. Puste miejsca to puste znaczniki złożone. Najpierw zamknij menu i opróżnij kursor oraz siatkę wytwarzania. Po konflikcie, ponownym połączeniu, odrodzeniu lub zmianie świata pobierz nową migawkę. Migawka może zajmować do 4 MiB, a transakcja gracza do 256 KiB.
+
+Zapis wymaga też `recovery_write`, `world_write` i `action_audit`. Rekompensata wymaga zarówno `compensation`, jak i `recovery_compensate`. Zachowaj dokładną treść żądania z nowym, rosnącym numerem operacji. Numer żądania potwierdza tylko dodanie do kolejki. Jeśli odpowiedź zaginie, sprawdź `Recovery.receipt(Target.Player(uuid), operation)` przed kolejną próbą. Nieznany wynik pozostaje nierozstrzygnięty. Do `Recovery.undo` przekaż nowy numer i dokładny zatwierdzony wynik. Odpowiedź `unavailable` z `busy`, `prior_save` lub `backpressure` oznacza, że nic się nie zmieniło, więc za chwilę wyślij to samo żądanie ponownie.
+
+W przypadku rekompensaty dla gracza offline zapisz żądanie w trwałej pamięci wtyczki. `Recovery.grant_on_join` wymaga ostatniego potwierdzonego stanu gracza online bez oczekujących zmian i ciągłego rejestrowania historii. Kolejka jest przechowywana w pamięci operacyjnej. Przy `queued` lub `pending` sprawdź potwierdzenie po zalogowaniu się gracza. Jeśli serwer jest zajęty zapisem, gdy gracz dołącza, przyznanie czeka na jego następne dołączenie.
+
+Wtyczka może użyć najnowszej prawidłowej migawki każdego z ostatnich 2048 sprawdzonych graczy. Po przerwie w historii lub usunięciu migawki wynik `unavailable` z powodem `checkpoint` oznacza, że trzeba pobrać nową migawkę tego samego gracza, gdy jest online.
+
+### Odczytywanie historii ekwipunku {#reading-inventory-history}
+
+Wywołaj `begin_history` raz. Zarówno `recovery_watch`, jak i `Recovery.history()` wymagają uprawnień `recovery_read`, `recovery_history` i `action_audit`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recovery.{Recovery, watch}
+
+pub fn begin_history(ctx: GlobalCtx) ! AbiError {
+    try watch(ctx, true)
+}
+
+pub fn read_history(ctx: GlobalCtx, saved_through: i64?) -> i64 ! AbiError {
+    let query = try Recovery.history(0, 64, saved_through)
+    return try query.submit(ctx)
+}
+```
+
+W późniejszym ticku zapisz dla każdego obserwowanego, uwierzytelnionego gracza migawkę bez oczekujących zmian i jej `cursor`. Wywołaj `read_history(ctx, none)` i sprawdzaj wynik po numerze żądania. Odpowiedzi `ok` i `gap` odczytaj przez `reply.history()`.
+
+Dla każdego gracza odtwórz wpisy po jego kursorze. W `inventory_change` pole `changes` zawiera wartości `before` i `after` zatwierdzonych zmian, w tym zmian doświadczenia. Zachowaj osobno zapisy do tego samego miejsca w jednym ticku. Powiąż znane transfery za pomocą `transaction`.
+
+`counterparts` wymienia pozostałe pola biorące udział w przeniesieniu. Jeśli zmienił się tylko pojemnik, `inventory_peer` zachowuje numer rewizji gracza, a lista `changes` jest pusta. Znajdź wpis `inventory_drop` o tej samej wartości `transaction`, aby odczytać `item_uuid` wyrzuconego przedmiotu. W `editors` pole `editor` wskazuje wtyczkę, która zmieniła zatwierdzoną czynność. `actor` nadal wskazuje gracza.
+
+- Jeśli napotkasz `inventory_gap` lub `row.needs_baseline` ma wartość prawda, wstrzymaj odtwarzanie dla tego UUID, aż twoja wtyczka zapisze nową migawkę. Sprawdź zgodność pól `history_epoch` i `gap_id` kolejnych wpisów z migawką.
+- Jeśli `page.missed` jest różne od zera lub zmieni się `page.epoch`, pobierz nowe migawki wszystkich obserwowanych graczy, nawet jeśli strona jest pusta. Migawki nie pozwalają odtworzyć brakujących wpisów.
+
+Początkowe zero wznawia odczyt od ostatniego potwierdzenia wtyczki. Usuń duplikaty na podstawie `row.id`. Zapisz całą stronę i wymagane migawki, zanim przekażesz `some(page.through)` w następnym wywołaniu.
+
+Sam wpis o śmierci nie dowodzi, czego nadal brakuje. Tylko `committed` potwierdza zmianę danych gracza. Przy `uncertain` sprawdź potwierdzenie pierwotnej operacji i wstrzymaj ponowne wydanie przedmiotów.
+
+Odczytaj wszystkie strony `Recovery.lineage` dla tego świata i tej śmierci. Po odrodzeniu gracza utratę zniszczonego przedmiotu można potwierdzić dopiero po udanym pełnym zapisie poleceniem `save-all flush`. Zapis automatyczny i samo `save-all` nie wystarczą. Jeśli śledzenie było ciągłe, wywołaj `Recovery.claim` raz dla każdego pierwotnego slotu, podając te same komponenty i dokładną dodatnią liczbę z pola `eligible`. Przerwij, jeśli wystąpi luka lub zmieni się epoka. Przedmioty z wtyczek, pojemniki i stosy mogące zawierać inne przedmioty pozostają w historii. Samo ich zniknięcie nie uprawnia do przywrócenia. Serwer pamięta ograniczoną liczbę śmierci w każdym świecie, więc zgłaszaj roszczenia szybko. Starsza śmierć zwraca `gap`, a wiersz `forgotten` oznacza, że nic więcej z niej nie można już zwrócić.
+
+W przypadku nagród pojawiających się zaraz po śmierci moba powiąż `entity_death.event_id` z `entity_death_result.death_event` w tej samej epoce. Tylko `recorded` potwierdza opisane dodania, odmowy i połączenia kul doświadczenia. Brak wyniku lub `unknown` niczego nie potwierdza. Nigdy nie przyznawaj przedmiotów na podstawie tych wierszy.
+
 ## Własne przedmioty {#custom-items}
 
 Zarejestruj typ przedmiotu podczas ładowania wtyczki, korzystając z uprawnienia `registries`. Wtyczki natywne i wtyczki Wasm mogą korzystać z tego samego SDK. W poniższym przykładzie serwer zapisuje przedmiot pod identyfikatorem `smith:charm`. W kliencie bez modyfikacji gracz widzi szmaragd, chyba że paczka zasobów zawiera własny model przedmiotu. Jeśli gracze mają otrzymywać przedmiot wyłącznie od serwera, ustaw `creative: false`.

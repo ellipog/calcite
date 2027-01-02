@@ -1,0 +1,299 @@
+/// Owner snapshots use the same canonical stack tags in player storage, history and recovery.
+module test.inventory_capture
+
+import java.uuid.{Uuid}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{FLIGHT, HIDDEN, PICKED, Tag, calcite_mark}
+import plugin.abi_v1.{AbiHandle, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, STATUS_OK}
+import plugin.registries.{PluginRegistries}
+import protocol.ids.{DATA_VERSION}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import server.inventory_capture.{CaptureMenu, CaptureState, valid_capture_stack}
+import world.blocks.{STATE_COUNT}
+import world.inventory.{EnderChest, Inventory}
+import world.player_status.{Status}
+
+fn stone(count: i32) -> Tag {
+    var item = JavaHashMap<String, Tag>()
+    item.insert(String("id"), Tag.Str(String("minecraft:stone")))
+    item.insert(String("count"), Tag.Int(count))
+    return Tag.Compound(item)
+}
+
+fn image(state: mut CaptureState, items: ItemCodecs, inv: Inventory, ender: EnderChest,
+    selected: i32, status: Status, menu: CaptureMenu,
+    pending: List<Tag> = [], registry: i64 = 11) -> JavaHashMap<String, Tag> {
+    let snapshot = state.capture(items, Uuid.new(1, 2), "minecraft:overworld", 7, registry,
+        inv, ender, selected, status, menu, pending) else panic("missing capture")
+    let Tag.Compound(fields) = snapshot else panic("invalid image")
+    return fields
+}
+
+fn exact_slots(items: ItemCodecs) {
+    var state = CaptureState()
+    var inv = Inventory.empty()
+    var ender = EnderChest.empty()
+    let first = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    assert(first["schema"] == Tag.Int(1) and first["data_version"] == Tag.Int(DATA_VERSION))
+    assert(first["uuid"] == Tag.Str(String("00000000-0000-0001-0000-000000000002")))
+    assert(first["world"] == Tag.Str(String("minecraft:overworld")))
+    assert(first["session"] == Tag.Long(7) and first["registry_version"] == Tag.Long(11))
+    assert(first["revision"] == Tag.Long(1) and first["settled"] == Tag.Byte(1i8))
+    let empty = Tag.Compound(JavaHashMap<String, Tag>())
+    for area in ["slots", "ender", "crafting"] {
+        let Tag.List(cells) = first.find(String(area)) else panic("missing cells")
+        assert(cells.len() == (if area == "slots" { 41usize } else if area == "ender" { 27usize } else { 4usize }))
+        for cell in cells { assert(cell.java_equals(empty)) }
+    }
+    assert(first["cursor"].java_equals(empty) and first["inactive_cursor"].java_equals(empty))
+    for i in 0i32..36 { inv.set_slot(i, 3, some(stone(i + 1))) }
+    for i in 0i32..4 { inv.set_slot(100 + i, 3, some(stone(37 + i))) }
+    inv.set_slot(99, 3, some(stone(41)))
+    for n in 0usize..27 { ender.set(n, some(stone(i32.wrap(n) + 1))) }
+    let full = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    assert(full["revision"] == Tag.Long(2) and full["selected"] == Tag.Int(3))
+    assert(full["epoch"] == first["epoch"])
+    for area in ["slots", "ender"] {
+        let Tag.List(cells) = full.find(String(area)) else panic("missing cells")
+        for n in 0..cells.len() { assert(cells[n].java_equals(stone(i32.wrap(n) + 1))) }
+    }
+    let same = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    assert(same["revision"] == Tag.Long(2))
+    assert(state.checkpoint(inv, ender) != none)
+    inv.set_slot(0, 3, none)
+    inv.set_slot(0, 3, some(stone(1)))
+    assert(state.checkpoint(inv, ender) == none)
+    let restored = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    assert(restored["revision"] == Tag.Long(3))
+    ender.set(26, none)
+    ender.set(26, some(stone(27)))
+    assert(state.checkpoint(inv, ender) == none)
+    let rewritten = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    assert(rewritten["revision"] == Tag.Long(4))
+    let renewed = image(mut state, items, inv, ender, 3, Status(), CaptureMenu(), registry: 12)
+    assert(renewed["revision"] == Tag.Long(1) and renewed["epoch"] != first["epoch"])
+    assert(first["revision"] == Tag.Long(1))
+}
+
+fn other_equipment(items: ItemCodecs) {
+    var inv = Inventory.empty()
+    var state = CaptureState()
+    let owner = Uuid.new(1, 2)
+    let ender = EnderChest.empty()
+    inv.set_slot(3, 3, some(stone(8)))
+    let menu = CaptureMenu { borrowed: some((3, some(stone(2)))) }
+    let taken = image(mut state, items, inv, ender, 3, Status(), menu)
+    let Tag.List(cells) = taken.find("slots") else panic("no slots")
+    assert(cells[3].java_equals(stone(2)))
+    assert(inv.slot(3, 3) == some(stone(8)))
+    assert(state.capture(items, owner, "minecraft:overworld", 7, 11, inv, ender, 4, Status(), menu, []) == none)
+    _ = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    let revision = state.revision
+    for k in [0usize, 6usize, 7usize] {
+        inv.set_worn(k, some(stone(1)))
+        assert(state.checkpoint(inv, ender) == none)
+        assert(state.capture(items, owner, "minecraft:overworld", 7, 11, inv, ender, 3, Status(), CaptureMenu(), []) == none)
+        assert(state.revision == revision)
+        inv.set_worn(k, none)
+    }
+}
+
+fn transactions(items: ItemCodecs) {
+    var inv = Inventory.empty()
+    let ender = EnderChest.empty()
+    var state = CaptureState()
+    _ = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    let picked = image(mut state, items, inv, ender, 8, Status(), CaptureMenu())
+    assert(picked["revision"] == Tag.Long(2) and picked["selected"] == Tag.Int(8))
+    let xp = Status { xp_level: 13, xp_progress: 0.375f32, xp_total: 1 }
+    let changed = image(mut state, items, inv, ender, 8, xp, CaptureMenu())
+    assert(changed["revision"] == Tag.Long(3) and changed["xp_level"] == Tag.Int(13))
+    assert(changed["xp_progress"] == Tag.Float(0.375f32) and changed["xp_total"] == Tag.Int(1))
+    inv.set_menu_slot(0, some(stone(64)))
+    let preview = image(mut state, items, inv, ender, 8, xp, CaptureMenu())
+    assert(preview["revision"] == Tag.Long(3))
+    state.menu_changed()
+    assert(state.checkpoint(inv, ender) == none)
+    inv.set_crafting_raw(3, some(stone(3)))
+    let menu = CaptureMenu { name: "minecraft:crafting", settled: false, cursor: some(stone(1)),
+        inactive_cursor: some(stone(2)), deposits: [none, some(stone(4))] }
+    let busy = image(mut state, items, inv, ender, 8, xp, menu, [stone(5)])
+    assert(busy["settled"] == Tag.Byte(0i8) and busy["menu_generation"] == Tag.Long(2))
+    assert(busy["revision"] == Tag.Long(4))
+    assert(busy["cursor"].java_equals(stone(1)) and busy["inactive_cursor"].java_equals(stone(2)))
+    let Tag.List(grid) = busy["crafting"] else panic("no grid")
+    let Tag.List(top) = busy["deposits"] else panic("no inputs")
+    let Tag.List(returns) = busy["pending_returns"] else panic("no pending")
+    assert(grid.len() == 4 and grid[3].java_equals(stone(3)))
+    assert(top.len() == 2 and top[0].java_equals(Tag.Compound(JavaHashMap<String, Tag>())) and top[1].java_equals(stone(4)))
+    assert(returns.len() == 1 and returns[0].java_equals(stone(5)))
+    let owner = Uuid.new(1, 2)
+    assert(state.capture(items, owner, "minecraft:overworld", 7, 11, inv, ender, 9, xp, menu, []) == none)
+    inv.set_slot(9, 8, some(stone(65)))
+    assert(state.capture(items, owner, "minecraft:overworld", 7, 11, inv, ender, 8, xp, menu, []) == none)
+    assert(state.revision == 4)
+}
+
+fn transient_cells(items: ItemCodecs) {
+    var inv = Inventory.empty()
+    let ender = EnderChest.empty()
+    var state = CaptureState()
+    var baseline = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    baseline["selected"] = Tag.Int(0)
+    assert(baseline["selected"] == Tag.Int(0))
+    let cached = state.checkpoint(inv, ender) else panic("missing checkpoint")
+    let Tag.Compound(original) = cached.value else panic("invalid checkpoint")
+    assert(original["selected"] == Tag.Int(3))
+    let carrying = image(mut state, items, inv, ender, 3, Status(), CaptureMenu { cursor: some(stone(1)) })
+    assert(carrying["settled"] == Tag.Byte(0i8) and carrying["revision"] == Tag.Long(2))
+    let pending = image(mut state, items, inv, ender, 3, Status(), CaptureMenu(), [stone(2)])
+    assert(pending["settled"] == Tag.Byte(0i8) and pending["revision"] == Tag.Long(3))
+    inv.set_crafting_raw(0, some(stone(3)))
+    let grid = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    assert(grid["settled"] == Tag.Byte(0i8) and grid["revision"] == Tag.Long(4))
+    inv.set_crafting_raw(0, none)
+    let restored = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    assert(restored["settled"] == Tag.Byte(1i8) and restored["revision"] == Tag.Long(5))
+    let owner = Uuid.new(1, 2)
+    let bad = CaptureMenu { cursor: some(stone(99)) }
+    assert(state.capture(items, owner, "minecraft:overworld", 7, 11, inv, ender, 3, Status(), bad, []) == none)
+    let unchanged = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    assert(unchanged["revision"] == Tag.Long(5))
+    // Selection and XP can change and revert before the next snapshot with history disabled.
+    inv.hand_epoch += 2
+    assert(state.checkpoint(inv, ender) == none)
+    let reselected = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    assert(reselected["revision"] == Tag.Long(6))
+    state.observe_xp(Status())
+    assert(state.checkpoint(inv, ender) != none)
+    state.observe_xp(Status { xp_total: 1 })
+    state.observe_xp(Status())
+    assert(state.checkpoint(inv, ender) == none)
+    let reclaimed = image(mut state, items, inv, ender, 3, Status(), CaptureMenu())
+    assert(reclaimed["revision"] == Tag.Long(7) and state.checkpoint(inv, ender) != none)
+}
+
+fn codecs(items: ItemCodecs) {
+    assert(valid_capture_stack(items, stone(64)))
+    for raw in [
+        #"{id:"minecraft:stone",count:1,components:{"minecraft:custom_data":{key:[I;1,-2,3],note:"kept"}}}"#,
+        #"{id:"minecraft:stone",count:1,components:{"minecraft:custom_data":{"calcite:soulbound":[I;1,-2,3,4]}}}"#,
+        #"{id:"minecraft:bundle",count:1,components:{"minecraft:bundle_contents":[{id:"minecraft:stone",count:3}]}}"#,
+        #"{id:"minecraft:diamond_sword",count:1,components:{"minecraft:damage":2}}"#,
+        #"{id:"minecraft:shulker_box",count:1,components:{"minecraft:container":[{slot:3,item:{id:"minecraft:stone",count:7}}]}}"#,
+    ] {
+        let canonical = items.copied_stack(parse_compound(String(raw))!) else panic("fixture did not decode")
+        assert(valid_capture_stack(items, canonical), "canonical component did not survive")
+    }
+    for raw in [
+        #"{}"#,
+        #"{id:"minecraft:air",count:1}"#,
+        #"{id:"missing:unknown",count:1}"#,
+        #"{id:"minecraft:stone",count:0}"#,
+        #"{id:"minecraft:stone",count:65}"#,
+        #"{id:"minecraft:stone",count:1b}"#,
+        #"{id:"minecraft:stone",count:1,discarded:1}"#,
+        #"{id:"minecraft:stone",count:1,components:{"missing:unknown":1}}"#,
+        #"{id:"minecraft:stone",count:1,components:{"minecraft:custom_data":{"calcite:item":"fake"}}}"#,
+        #"{id:"minecraft:stone",count:1,components:{"minecraft:custom_data":{"calcite:soulbound":[I;1]}}}"#,
+        #"{id:"minecraft:bundle",count:1,components:{"minecraft:bundle_contents":[{id:"minecraft:stone",components:{"minecraft:custom_data":{"calcite:item":"fake"}}}]}}"#,
+        #"{id:"minecraft:shulker_box",count:1,components:{"minecraft:container":[{slot:1,item:{id:"minecraft:stone",count:65}}]}}"#,
+    ] {
+        assert(not valid_capture_stack(items, parse_compound(String(raw))!), "accepted invalid stack")
+    }
+    for key in [HIDDEN, FLIGHT, PICKED] {
+        var item = stone(1)
+        if let Tag.Compound(fields) = mut item { fields.insert(String(key), calcite_mark(Tag.Int(4))) }
+        assert(not valid_capture_stack(items, item))
+    }
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("note"), Tag.Str("x".repeat(65536)))
+    var patch = JavaHashMap<String, Tag>()
+    patch.insert(String("minecraft:custom_data"), Tag.Compound(data))
+    var oversized = stone(1)
+    if let Tag.Compound(fields) = mut oversized { fields.insert(String("components"), Tag.Compound(patch)) }
+    assert(not valid_capture_stack(items, oversized))
+}
+
+// Use the plugin registry's actual codecs and reload rules. Only the host-facing
+// item and component IDs belong in the snapshot, including inside container items.
+fn capture_entry(table: mut PluginRegistries, kind: u32, name: str, definition: str) -> AbiHandle {
+    var bytes = List<u8>()
+    parse_compound(String(definition))!.write_any(mut bytes)!
+    let (status, handle) = table.register(7, "auditpack", kind, String(name), bytes)
+    assert(status == STATUS_OK, "registering {name}: {table.last_error}")
+    return handle
+}
+
+fn check_nested_image(saved: JavaHashMap<String, Tag>, box: Tag, bundle: Tag) {
+    let Tag.List(bag) = saved.find("slots") else panic("missing player inventory")
+    let Tag.List(chest) = saved.find("ender") else panic("missing ender chest")
+    assert(bag[6].java_equals(box) and chest[25].java_equals(bundle))
+}
+
+fn registered_nested() {
+    let vanilla = Registries { synced: [], builtin: builtin_registries() }
+    var table = PluginRegistries.of(vanilla, STATE_COUNT)
+    let item = capture_entry(mut table, REGISTRY_ITEM, "token", #"{base:'minecraft:emerald',max_stack:16}"#)
+    // This reader knows the same item ID but cannot interpret its component.
+    var incomplete = table.copy()
+    incomplete.freeze()
+    let partial = ItemCodecs.new(incomplete.with_items(Shared(vanilla.copy()))!)
+    let definition = #"{codec:varint,synced:0b}"#
+    let charge = capture_entry(mut table, REGISTRY_DATA_COMPONENT_TYPE, "charge", definition)
+    table.freeze()
+    let installed = table.with_items(Shared(vanilla.copy()))!
+    let original = ItemCodecs.new(installed.copy())
+    let token = parse_compound(#"{id:'auditpack:token',count:3,components:{'auditpack:charge':541}}"#)!
+    let box = parse_compound(#"{id:'minecraft:shulker_box',count:1,components:{'minecraft:container':[{slot:8,item:{id:'auditpack:token',count:3,components:{'auditpack:charge':541}}}]}}"#)!
+    let bundle = parse_compound(#"{id:'minecraft:bundle',count:1,components:{'minecraft:bundle_contents':[{id:'auditpack:token',count:3,components:{'auditpack:charge':541}}]}}"#)!
+    assert(partial.copied_stack(parse_compound(#"{id:'auditpack:token',count:3}"#)!) != none)
+    assert(not original.wire_only(String("auditpack:charge")))
+    for stack in [box.copy(), bundle.copy()] {
+        assert(valid_capture_stack(original, stack) and not valid_capture_stack(partial, stack))
+        let shown = original.shown_stack(stack.copy()) else panic("missing client representation")
+        assert(shown.to_snbt().contains("calcite:item") and not valid_capture_stack(original, shown))
+    }
+    var state = CaptureState()
+    var inv = Inventory.empty()
+    var ender = EnderChest.empty()
+    _ = image(mut state, original, inv, ender, 0, Status(), CaptureMenu(), registry: 31)
+    inv.set_slot(6, 0, some(box.copy()))
+    ender.set(25, some(bundle.copy()))
+    let before = image(mut state, original, inv, ender, 0, Status(), CaptureMenu(), registry: 31)
+    check_nested_image(before, box, bundle)
+    assert(state.capture(partial, Uuid.new(1, 2), "minecraft:overworld", 7, 32,
+        inv, ender, 0, Status(), CaptureMenu(), []) == none)
+    {
+        let retained = state.last else panic("discarded the last good capture")
+        assert(retained.value.java_equals(Tag.Compound(before.copy())) and state.revision == 2)
+    }
+
+    // Keep both handles but replace the stack limit. The three existing tokens
+    // still fit. A new codec must neither inherit the old default nor strip charge.
+    var next = table.copy()
+    next.check_reload(append: true)
+    assert(capture_entry(mut next, REGISTRY_DATA_COMPONENT_TYPE, "charge", definition) == charge)
+    assert(capture_entry(mut next, REGISTRY_ITEM, "token", #"{base:'minecraft:emerald',reloadable:1b,max_stack:8}"#) == item)
+    assert(next.reload_matches(7) and next.finish_reload())
+    let reloaded = ItemCodecs.new(next.append_items(installed, table)!)
+    assert(original.max_stack_size(token.copy()) == 16 and reloaded.max_stack_size(token.copy()) == 8)
+    let after = image(mut state, reloaded, inv, ender, 0, Status(), CaptureMenu(), registry: 33)
+    assert(after["epoch"] != before["epoch"] and after["registry_version"] == Tag.Long(33))
+    assert(after["revision"] == Tag.Long(1) and before["registry_version"] == Tag.Long(31))
+    check_nested_image(after, box, bundle)
+    check_nested_image(before, box, bundle)
+    assert(reloaded.saved_stack(box)!.java_equals(box) and reloaded.copied_stack(bundle)!.java_equals(bundle))
+}
+
+pub fn main() {
+    let items = ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    exact_slots(items)
+    other_equipment(items)
+    transactions(items)
+    transient_cells(items)
+    codecs(items)
+    registered_nested()
+    println("ok")
+}

@@ -54,6 +54,75 @@ O inventário de um jogador tem 41 slots: de 0 a 8 a hotbar, de 9 a 35 o restant
 
 Essas chamadas também funcionam em outros inventários: o que um handler de `"container_open"` recebe, que pode ser alterado, os somente leitura que `"inventory_click"`, `"virtual_menu"` e `"container_close"` dão (`denied` para `inventory_set`), e um [contêiner virtual](#virtual-containers) enquanto roda a chamada que o abriu. Cada um tem o próprio tamanho, então consulte `inventory_size`. Os instantâneos de `reserved_loot` são somente leitura.
 
+## Recuperação de inventários {#inventory-recovery}
+
+A API 1.192 exige a [concessão explícita](capabilities-and-budgets.md#capabilities) de `recovery_read` em todas essas chamadas. Verifique `available(ctx)` em `calcite.recovery`. Envie `Recovery.capabilities()` para consultar os limites e as permissões. O número de solicitação de `recovery_query` ou `recovery_apply` pertence a este plugin. Consulte `recovery_result` em um tick posterior. O SDK lê a resposta imutável em páginas de até 1 MiB. Se retornar `none`, a resposta ainda está pendente.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Uuid}
+import calcite.recovery.{Recovery, Reply, poll}
+
+pub fn inspect(ctx: GlobalCtx, uuid: Uuid) -> i64 ! AbiError {
+    let query = try Recovery.inventory(uuid)
+    return try query.submit(ctx)
+}
+
+pub fn result(ctx: GlobalCtx, ticket: i64) -> Reply? ! AbiError {
+    return try poll(ctx, ticket)
+}
+
+pub fn select_slot(ctx: GlobalCtx, reply: Reply, operation: i64, slot: i32) -> i64 ! AbiError {
+    let before = try reply.inventory()
+    var after = try before.contents()
+    after.selected = slot
+    let change = try Recovery.replace(before, operation, after)
+    return try change.submit(ctx)
+}
+```
+
+Use `inspect` com o UUID do jogador. Chame `select_slot` só depois da autorização da equipe e de uma resposta `ok`. Guarde o instantâneo original para comparação. Ele inclui 41 espaços, os 27 do baú do End, a seleção e os valores exatos de experiência. Espaços vazios são representados por compostos vazios. Primeiro feche o menu e esvazie o cursor e a grade de criação. Obtenha outro instantâneo após um conflito, reconexão, renascimento ou mudança de mundo. Um instantâneo pode ter até 4 MiB e uma transação de jogador, até 256 KiB.
+
+Gravações também exigem `recovery_write`, `world_write` e `action_audit`. Uma compensação exige tanto `compensation` quanto `recovery_compensate`. Salve a solicitação exata com um número de operação novo e crescente. O número da solicitação só confirma a entrada na fila. Se a resposta se perder, consulte `Recovery.receipt(Target.Player(uuid), operation)` antes de tentar de novo. Um resultado desconhecido continua sem solução. Use `Recovery.undo` com um número novo e o resultado exato que foi confirmado. Uma resposta `unavailable` com `busy`, `prior_save` ou `backpressure` não mudou nada, então envie a mesma solicitação de novo um pouco depois.
+
+Para compensar um jogador desconectado, grave a solicitação no armazenamento persistente do plugin. `Recovery.grant_on_join` exige a última captura online confirmada sem alterações pendentes e o registro contínuo do histórico. A fila fica na memória. Em caso de `queued` ou `pending`, consulte o recibo depois que o jogador entrar. Se o servidor estiver ocupado salvando quando ele entrar, a entrega espera a próxima entrada dele.
+
+Cada plugin pode usar a captura válida mais recente de cada um dos últimos 2048 jogadores consultados. Após uma lacuna no histórico ou o descarte da captura, `unavailable` com `checkpoint` indica que é preciso obter uma nova captura desse jogador enquanto ele estiver conectado.
+
+### Ler o histórico do inventário {#reading-inventory-history}
+
+Chame `begin_history` uma vez. Tanto `recovery_watch` quanto `Recovery.history()` exigem `recovery_read`, `recovery_history` e `action_audit`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recovery.{Recovery, watch}
+
+pub fn begin_history(ctx: GlobalCtx) ! AbiError {
+    try watch(ctx, true)
+}
+
+pub fn read_history(ctx: GlobalCtx, saved_through: i64?) -> i64 ! AbiError {
+    let query = try Recovery.history(0, 64, saved_through)
+    return try query.submit(ctx)
+}
+```
+
+Em um tick posterior, salve uma captura sem alterações pendentes e o respectivo `cursor` para cada jogador autenticado que você acompanha. Chame `read_history(ctx, none)` e consulte o ticket até obter uma resposta. Use `reply.history()` para ler as respostas `ok` e `gap`.
+
+Para cada jogador, reproduza as linhas posteriores ao cursor dele. Em `inventory_change`, `changes` mostra os valores `before` e `after` das alterações confirmadas, inclusive de experiência. Mantenha separadas as gravações no mesmo slot durante um tick. Relacione as transferências conhecidas por `transaction`.
+
+`counterparts` lista os demais espaços da transferência. Se só o recipiente mudou, `inventory_peer` mantém a revisão do jogador e `changes` fica vazio. Procure o mesmo `transaction` em `inventory_drop` para obter o `item_uuid` do item solto. Em `editors`, `editor` identifica o plugin que alterou uma ação aceita. `actor` continua identificando o jogador.
+
+- Ao encontrar `inventory_gap` ou se `row.needs_baseline` for verdadeiro, pause a reprodução para esse UUID até que seu plugin salve uma nova captura. Confira se `history_epoch` e `gap_id` das linhas seguintes coincidem com os da captura.
+- Se `page.missed` for diferente de zero ou `page.epoch` mudar, faça novas capturas de todos os jogadores acompanhados, mesmo que a página esteja vazia. As capturas não permitem reconstruir as linhas perdidas.
+
+O zero inicial retoma a leitura a partir da última confirmação do plugin. Elimine duplicatas por `row.id`. Salve a página inteira e as capturas necessárias antes de passar `some(page.through)` na próxima chamada.
+
+O registro de uma morte por si só não comprova o que continua faltando. Apenas `committed` confirma a alteração dos dados do jogador. Em caso de `uncertain`, consulte o recibo original e não repita a entrega.
+
+Leia todas as páginas de `Recovery.lineage` para este mundo e esta morte. Depois que o jogador renasce, a perda de um item destruído só pode ser confirmada se o salvamento completo com `save-all flush` for bem-sucedido. O salvamento automático e o comando `save-all` sozinho não bastam. Se o rastreamento foi contínuo, use `Recovery.claim` uma vez por espaço original, com os mesmos componentes e a quantidade positiva exata de `eligible`. Pare se houver uma lacuna ou mudança de época. Os itens de plugins, os recipientes e as pilhas que podem conter outros itens permanecem no histórico. O simples desaparecimento deles não permite recuperá-los. O servidor lembra um número limitado de mortes em cada mundo, portanto reivindique logo. Uma morte mais antiga retorna `gap`, e uma linha `forgotten` significa que nada mais dela pode ser creditado.
+
+Para as recompensas imediatas pela morte de uma criatura, associe `entity_death.event_id` a `entity_death_result.death_event` na mesma época. Apenas `recorded` confirma as inserções, recusas e fusões de orbes de experiência informadas. Resultados ausentes ou com o valor `unknown` não confirmam nada. Nunca conceda itens com base nessas linhas.
+
 ## Itens personalizados {#custom-items}
 
 Registre o tipo durante o carregamento, com a capacidade `registries`. Plugins nativos e Wasm usam o mesmo SDK. O servidor salva `smith:charm`. Sem o modelo do pacote de recursos, o cliente vanilla vê uma esmeralda. Use `creative: false` se apenas o servidor deve distribuir o item.

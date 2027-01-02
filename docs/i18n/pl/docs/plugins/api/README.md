@@ -7,7 +7,7 @@ description: Zasady działania API wtyczek Calcite, w tym konwencja wywołań, w
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Wersja 1.191 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Wersja 1.192 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne korzystają z niego przez tablicę funkcji hosta przekazaną do `calcite_v1_bind`. Wtyczki WASM importują te same funkcje z modułu `calcite_v1`. Argumentami są wyłącznie proste wartości języka C i WASM: liczby całkowite i zmiennoprzecinkowe, 64-bitowe uchwyty, token kontekstu oraz pary złożone ze wskaźnika do pamięci własnej wtyczki i długości danych.
 
@@ -157,7 +157,7 @@ Uchwyt to liczba typu `u64`. Bity od 0 do 31 zawierają indeks slotu, bity od 32
 
 ## Uprawnienia wtyczek {#capabilities}
 
-Wtyczka żąda uprawnień w `plugin.toml`. Domyślnie otrzymuje te, których operator nie odmówił w `plugins/capabilities.toml`, z wyjątkiem `ore_settings` i `pause_hold`, które zawsze wymagają jawnej zgody w tym pliku. Przy `require-trusted-plugins=true` dla uprawnień nadawanych na żądanie nie trzeba nic więcej. Pozostałe należy nadać w tym pliku lub, jeśli dane uprawnienie na to pozwala, dodać wtyczkę do `trusted-plugins` (D15, D2514).
+Wtyczka żąda uprawnień w `plugin.toml`. Domyślnie otrzymuje te, których operator nie odmówił w `plugins/capabilities.toml`, z wyjątkiem `ore_settings`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` i `pause_hold`, które zawsze wymagają jawnej zgody w tym pliku. Przy `require-trusted-plugins=true` dla uprawnień nadawanych na żądanie nie trzeba nic więcej. Pozostałe należy nadać w tym pliku lub, jeśli dane uprawnienie na to pozwala, dodać wtyczkę do `trusted-plugins` (D15, D2514).
 
 | Uprawnienie | Bit | Przyznawane na żądanie | Na co pozwala |
 | --- | --- | --- | --- |
@@ -198,6 +198,10 @@ Wtyczka żąda uprawnień w `plugin.toml`. Domyślnie otrzymuje te, których ope
 | `ore_settings` | 34 | nie | Zmienia cztery ustawienia rud w `calcite.properties` na następne uruchomienie. Właściciel musi wyraźnie nadać to uprawnienie nawet zaufanym wtyczkom przy `require-trusted-plugins=false`. |
 | `pause_hold` | 35 | nie | Pozwala pustemu serwerowi przetwarzać kolejne ticki. Właściciel musi jawnie nadać to uprawnienie nawet zaufanej wtyczce. Odmowa ma pierwszeństwo. |
 | `broadcast_filter` | 36 | nie | Odczytuje i filtruje wiadomości systemowe wysyłane przez `server_broadcast`, w tym uprawnienie i listę odbiorców. W trybie ścisłym nawet zaufane wtyczki wymagają jawnej zgody. |
+| `recovery_read` | 37 | nie | Wtyczka może odczytywać migawki i wyniki przywracania. W obu trybach właściciel musi wyraźnie nadać to uprawnienie nawet zaufanym wtyczkom. Odmowa ma pierwszeństwo. |
+| `recovery_history` | 38 | nie | Wtyczka może śledzić zatwierdzone zmiany ekwipunku i zgony. W obu trybach właściciel musi wyraźnie nadać to uprawnienie nawet zaufanym wtyczkom. Odmowa ma pierwszeństwo. |
+| `recovery_write` | 39 | nie | Wtyczka może zlecać przywracanie po sprawdzeniu bieżącego stanu. W obu trybach właściciel musi wyraźnie nadać to uprawnienie nawet zaufanym wtyczkom. Odmowa ma pierwszeństwo. |
+| `recovery_compensate` | 40 | nie | Wtyczka z prawem zapisu przy przywracaniu może przyznawać rekompensaty. W obu trybach właściciel musi wyraźnie nadać to uprawnienie nawet zaufanym wtyczkom. Odmowa ma pierwszeństwo. |
 
 ### Importy według uprawnień {#imports-by-capability}
 
@@ -236,6 +240,9 @@ Jeśli plik `plugin.wasm` importuje jedną z tych funkcji `calcite_v1`, wtyczka 
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
 | `pause_hold` | `server_pause_hold` |
+| `recovery_read` | `recovery_query`, `recovery_result` |
+| `recovery_history` | `recovery_watch` |
+| `recovery_write` | `recovery_apply` |
 
 ## Eksporty {#exports}
 

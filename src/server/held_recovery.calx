@@ -1,0 +1,162 @@
+/// One independent CHANGE_HELD slot. The caller checks grants and owns operation replay.
+module server.held_recovery
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import registry.components.{ItemCodecs}
+import server.inventory_capture.{valid_capture_stack}
+import world.boat.{is_boat_kind}
+import world.change_log.{same_tag, whole_tag_bytes}
+import world.item_binding.{bound}
+import world.maps.{map_of}
+import world.menu.{count_of}
+
+pub struct HeldRequest {
+    pub world: String
+    pub uuid: Uuid
+    pub kind: String
+    pub slot: usize
+    pub expected: Tag? = none
+    pub after: Tag? = none
+    pub rotation: i32 = 0
+}
+
+pub struct HeldState {
+    pub epoch: i64
+    pub handle: u64
+    pub registry: i64
+    pub incarnation: i64
+    pub revision: i64
+    pub at: (f64, f64, f64)
+    pub viewers: List<i64>
+    pub stack: Tag?
+    pub rotation: i32
+}
+
+fn frame(kind: String) -> bool {
+    return kind == "minecraft:item_frame" or kind == "minecraft:glow_item_frame"
+}
+
+fn size(kind: String) -> i32 {
+    if frame(kind) { return 1 }
+    if kind == "minecraft:armor_stand" { return 6 }
+    if kind == "minecraft:hopper_minecart" { return 5 }
+    if kind == "minecraft:chest_minecart" { return 27 }
+    if is_boat_kind(kind) and (kind.ends_with("_chest_boat") or kind.ends_with("_chest_raft")) { return 27 }
+    return 0
+}
+
+pub fn held_request(body: Tag, write: bool) -> HeldRequest ! String {
+    let Tag.Compound(m) = body else fail "request"
+    let Tag.Str(world) = m.find("world") else fail "world"
+    let Tag.Str(text) = m.find("uuid") else fail "uuid"
+    let uuid = Uuid.parse(text.copy()) else fail "uuid"
+    if text != uuid.to_string() or (uuid.most == 0 and uuid.least == 0) { fail "uuid" }
+    let Tag.Str(kind) = m.find("type") else fail "type"
+    let Tag.Int(slot) = m.find("slot") else fail "slot"
+    if slot < 0 or slot >= size(kind) { fail "slot" }
+    var request = HeldRequest { world: world.copy(), uuid, kind: kind.copy(), slot: usize.wrap(slot) }
+    if not write {
+        if m.len() != 4 { fail "fields" }
+        return request
+    }
+    let Tag.Compound(guard) = m.find("expected") else fail "expected"
+    let Tag.Compound(next) = m.find("after") else fail "after"
+    request.expected = some(Tag.Compound(guard.copy()))
+    if not next.is_empty() {
+        let Tag.Str(_) = next.find("id") else fail "stack"
+        request.after = some(Tag.Compound(next.copy()))
+    }
+    if frame(kind) {
+        let Tag.Int(turn) = m.find("rotation") else fail "rotation"
+        if turn < 0 or turn > 7 or (next.is_empty() and turn != 0) { fail "rotation" }
+        if request.after != none and count_of(request.after) != 1 { fail "frame_count" }
+        request.rotation = turn
+        if m.len() != 7 { fail "fields" }
+    } else if m.len() != 6 { fail "fields" }
+    return request
+}
+
+pub fn held_failure(status: str, reason: String) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert("status", Tag.Str(String(status)))
+    m.insert("reason", Tag.Str(reason.copy()))
+    return Tag.Compound(m)
+}
+
+fn explicit(stack: Tag?) -> Tag {
+    return stack.copy() ?? Tag.Compound(JavaHashMap<String, Tag>())
+}
+
+impl HeldRequest {
+    pub fn frame_slot(self) -> bool { return frame(self.kind) }
+
+    fn target(self) -> JavaHashMap<String, Tag> {
+        var m = JavaHashMap<String, Tag>()
+        m.insert("world", Tag.Str(self.world.copy()))
+        m.insert("uuid", Tag.Str(self.uuid.to_string()))
+        m.insert("type", Tag.Str(self.kind.copy()))
+        m.insert("slot", Tag.Int(i32.wrap(self.slot)))
+        return m
+    }
+
+    pub fn snapshot(self, state: HeldState) -> Tag {
+        var m = self.target()
+        m.insert("epoch", Tag.Long(state.epoch))
+        m.insert("handle", Tag.Long(i64.wrap(state.handle)))
+        m.insert("registry", Tag.Long(state.registry))
+        m.insert("incarnation", Tag.Long(state.incarnation))
+        m.insert("revision", Tag.Long(state.revision))
+        m.insert("x", Tag.Double(state.at.0))
+        m.insert("y", Tag.Double(state.at.1))
+        m.insert("z", Tag.Double(state.at.2))
+        m.insert("viewers", Tag.LongArray(state.viewers.copy()))
+        m.insert("stack", explicit(state.stack))
+        if self.frame_slot() { m.insert("rotation", Tag.Int(state.rotation)) }
+        return Tag.Compound(m)
+    }
+
+    // Keep the original data. A check must round-trip both ends including pending levels and nested owners.
+    pub fn valid_stack(self, stack: Tag?, items: ItemCodecs) -> bool {
+        let given = stack else return true
+        if not valid_capture_stack(items, given) or bound(given) { return false }
+        return not self.frame_slot() or count_of(stack) == 1
+    }
+
+    // Build and size the entire receipt before the first write. A recorded inverse needs its own operation.
+    pub fn receipt(self, state: HeldState, compensate: bool) -> Tag {
+        let before = self.snapshot(state)
+        var result = JavaHashMap<String, Tag>()
+        if let guard = self.expected {
+            if not guard.java_equals(before) { return held_failure("conflict", "expected") }
+            let changed = not same_tag(state.stack, self.after)
+            if not changed and self.rotation == state.rotation { return held_failure("refused", "unchanged") }
+            if changed and self.after != none and not compensate { return held_failure("refused", "compensation") }
+            if changed and self.frame_slot() and (map_of(state.stack) != none or map_of(self.after) != none) {
+                return held_failure("refused", "map_decoration")
+            }
+            if state.revision == i64.MAX { return held_failure("unavailable", "revision") }
+            var next = state.copy()
+            next.stack = self.after.copy()
+            next.rotation = self.rotation
+            next.revision += 1
+            let after = self.snapshot(next)
+            var reverse = self.target()
+            reverse.insert("expected", after.copy())
+            reverse.insert("after", explicit(state.stack))
+            if self.frame_slot() { reverse.insert("rotation", Tag.Int(state.rotation)) }
+            result.insert("status", Tag.Str(String("applied")))
+            result.insert("before", before)
+            result.insert("after", after)
+            result.insert("inverse", Tag.Compound(reverse))
+        } else {
+            result.insert("status", Tag.Str(String("ok")))
+            result.insert("snapshot", before)
+        }
+        let response = Tag.Compound(result)
+        if not response.fits_network(262144, 60) { return held_failure("refused", "size") }
+        let raw = whole_tag_bytes(some(response.copy()))
+        if raw.is_empty() or raw.len() > 262144 { return held_failure("refused", "size") }
+        return response
+    }
+}

@@ -1,0 +1,987 @@
+/// Lost items are counted per source, even when one entity holds several sources
+/// or an untracked contribution. Run independently of a plugin or network listener.
+module test.item_lineage
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import rig.registries.{load_vanilla}
+import server.inventory_history.{history_cell}
+import test.cal_2849.{flat_level, state}
+import world.change_log.{CHANGE_ITEM_TAKEN, ChangeCause, ChangeLog, ItemNote}
+import world.chunk.{BlockStates}
+import world.collision.{Aabb}
+import world.container_loot.{items_of}
+import world.containers.{items_at}
+import world.entities.{Entities, StackSizes}
+import world.hopper.{Hoppers, hopper_tick}
+import world.hopper_reach.{HopperTake, HopperWorld, ReachedItem}
+import world.item_entity.{ItemEntity}
+import world.item_lineage.{DropAction, DropGain, DropMove, ItemLineage, drop_gains, player_gains}
+import world.level_writer.{UPDATE_KNOWN_SHAPE}
+import world.loot.{Loot}
+import world.pos.{BlockPos}
+import worldgen.facts.{Facts}
+import world.world_causes.{CAUSE_HOPPER, CAUSE_MOB, CAUSE_PLAYER, CAUSE_PLUGIN}
+
+struct Sizes {
+    most: i32
+}
+
+impl StackSizes for Sizes {
+    fn stack_most(self, stack: Tag) -> i32 {
+        _ = stack
+        return self.most
+    }
+}
+
+fn owner() -> (i64, i64) { return (10i64, 20i64) }
+
+fn diamonds(n: i32) -> Tag {
+    var data = JavaHashMap<String, Tag>()
+    data.insert(String("id"), Tag.Str(String("minecraft:diamond")))
+    data.insert(String("count"), Tag.Int(n))
+    return Tag.Compound(data)
+}
+
+fn ledger() -> ChangeLog {
+    var log = ChangeLog()
+    log.lineage = ItemLineage { enabled: true, epoch: 77, world: String("minecraft:overworld") }
+    return log
+}
+
+fn fields(tag: Tag) -> JavaHashMap<String, Tag> {
+    let Tag.Compound(data) = tag else panic("expected a compound")
+    return data.copy()
+}
+
+fn rows(tag: Tag) -> List<Tag> {
+    let data = fields(tag)
+    let Tag.List(values) = data["rows"] else panic("missing rows")
+    return values.copy()
+}
+
+fn number(data: JavaHashMap<String, Tag>, name: str) -> i32 {
+    let Tag.Int(n) = data.find(name) else panic("missing quantity")
+    return n
+}
+
+fn check_balance(tag: Tag) {
+    let data = fields(tag)
+    let total = number(data, "ground") + number(data, "transferred") + number(data, "unknown") + number(data, "destroyed")
+    assert(total == number(data, "original"), "the row lost or made a unit")
+    assert(number(data, "eligible") + number(data, "claimed") <= number(data, "destroyed"))
+}
+
+fn add(es: mut Entities, log: mut ChangeLog, id: i32, n: i32, death: i64, slot: i32, spill: bool = false) -> (i64, i64) {
+    let item = ItemEntity.moving(id, i64(id), 1.0, 65.0, 2.0, diamonds(n), 0.0, 0.0, 0.0)
+    let uuid = item.body.uuid
+    es.add(item)
+    if death > 0 { log.lineage.dropped(death, slot, owner(), uuid, id, diamonds(n), spill, 1) }
+    return uuid
+}
+
+fn drain(es: mut Entities, log: mut ChangeLog) {
+    for note in es.take_item_notes() { log.record_item(note, 2) }
+}
+
+fn expire(es: mut Entities, id: i32, damage: bool = false) {
+    var item = es.lend(id) else panic("no live item")
+    if damage { item.health = 0 } else { item.age = 6000 }
+    item.body.removed = true
+    es.give_back(item)
+    es.remove(id)
+}
+
+fn sync(log: mut ChangeLog, death: i64) {
+    log.lineage.settle(death, true, 3)
+    log.lineage.saving()
+    log.lineage.saved(4)
+}
+
+// The entity merge and hopper batch here are the production implementations.
+fn merged_and_split() {
+    var log = ledger()
+    var es = Entities.new()
+    es.keep_notes(false, false, false, tracing: true)
+    _ = add(mut es, mut log, 1, 12, 1, 0)
+    _ = add(mut es, mut log, 2, 4, 1, 40)
+    es.merge_item(2, Sizes { most: 64 })
+    assert(es.item(1).count() == 16 and not es.contains(2))
+    expire(mut es, 1)
+    drain(mut es, mut log)
+    assert(not log.on and log.next() == 0, "a private trace leaked into ordinary changes")
+    assert(log.lineage.proof(1, 0) == 0)
+    sync(mut log, 1)
+    assert(log.lineage.contains_death(1) and not log.lineage.contains_death(2))
+    assert(log.lineage.proof(1, 0) == 12 and log.lineage.proof(1, 40) == 4)
+    let bad: List<(i32, Tag)> = [(0, diamonds(12)), (40, diamonds(5))]
+    assert(not log.lineage.claim_all(1, owner(), bad))
+    assert(not log.lineage.claim_all(1, owner(), [(0, diamonds(12)), (0, diamonds(12))]))
+    assert(not log.lineage.claim(1, 0, (99, 99), diamonds(12)))
+    var changed = fields(diamonds(12))
+    changed.insert(String("components"), Tag.Compound(JavaHashMap<String, Tag>()))
+    assert(not log.lineage.claim(1, 0, owner(), Tag.Compound(changed)))
+    assert(log.lineage.claim_all(1, owner(), [(0, diamonds(12)), (40, diamonds(4))]))
+    assert(not log.lineage.claim(1, 40, owner(), diamonds(4)))
+    let page = log.lineage.page(1, 0, 2)
+    assert(fields(page)["more"] == Tag.Byte(1i8) and number(fields(page), "next") == 2)
+    let next = log.lineage.page(1, 2, 128)
+    assert(fields(next)["more"] == Tag.Byte(0i8))
+    assert(fields(rows(next)[0])["action"] == Tag.Str(String("merge")))
+    var emitted = 0
+    while let row = log.lineage.next_record(5) {
+        check_balance(row)
+        emitted += 1
+    }
+    assert(emitted == number(fields(next), "next") and log.lineage.next_record(6) == none)
+    assert(fields(log.lineage.page(1, -1, 1))["status"] == Tag.Str(String("invalid")))
+    assert(fields(log.lineage.page(1, 0, 129))["status"] == Tag.Str(String("invalid")))
+}
+
+fn hopper_chain() {
+    var log = ledger()
+    var es = Entities.new()
+    es.keep_notes(false, false, false, tracing: true)
+    _ = add(mut es, mut log, 1, 10, 9, 8)
+    var hoppers = HopperWorld()
+    var item = ReachedItem { id: 1, bounds: Aabb { min_x: 0.0, min_y: 64.0, min_z: 0.0, max_x: 1.0, max_y: 65.0, max_z: 1.0 }, stack: some(diamonds(4)), changed: true, order: (0, 0i64, 0usize) }
+    item.took.push(HopperTake { at: (1, 64, 2), left: some(diamonds(7)), gains: some([DropGain { area: String("container"), slot: 4, amount: 3 }]) })
+    item.took.push(HopperTake { at: (2, 64, 2), left: some(diamonds(4)), gains: some([DropGain { area: String("container"), slot: 1, amount: 3 }]) })
+    hoppers.items.push(item)
+    assert(es.hopper_world_back(hoppers).is_empty() and es.item(1).count() == 4)
+    expire(mut es, 1, damage: true)
+    drain(mut es, mut log)
+    sync(mut log, 9)
+    assert(log.lineage.proof(9, 8) == 4)
+    let made = rows(log.lineage.page(9, 0, 128))
+    assert(made.len() == 5 and number(fields(made[1]), "x") == 1 and number(fields(made[2]), "x") == 2)
+    assert(number(fields(made[2]), "transferred") == 6)
+    assert(not log.lineage.claim(9, 8, owner(), diamonds(10)))
+    assert(log.lineage.claim(9, 8, owner(), diamonds(4)))
+    for row in made { check_balance(row) }
+}
+
+// Both block-entity ticks and entityInside must report the same committed slots.
+// Watching ordinary changes alone must not copy recipient inventories.
+fn hopper_receipts() {
+    let loaded = load_vanilla()!
+    let r = loaded.registries.copy()
+    let blocks = r.find_builtin("block")!
+    let fluids = r.find_builtin("fluid")!
+    let f = Facts.new(r.builtin[blocks].copy(), r.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+    var level = flat_level(f, r, 17)
+    level.shared_items = some(loaded.items.copy())
+    level.items = some(loaded.items.value.copy())
+    level.loot = some(Shared(Loot.new(Shared(r.copy()))))
+    let hopper = state(f, "hopper")
+    var hoppers = Hoppers()
+    var x = 0
+    for inside in [true, false] {
+        for mode in 0..3 {
+            x += 2
+            assert(level.set_block(x, -60, 2, hopper, UPDATE_KNOWN_SHAPE))
+            level.set_block_entity_key(x, -60, 2, "Items", items_of([some(diamonds(62))]))
+            var es = Entities.new()
+            let trace = mode == 2
+            es.keep_notes(mode == 1, false, false, tracing: trace)
+            let item = ItemEntity.moving(101, 1, f64(x) + 0.5, -59.25, 2.5, diamonds(6), 0.0, 0.0, 0.0)
+            let uuid = item.body.uuid
+            es.add(item)
+            var log = ledger()
+            if trace { log.lineage.dropped(81, 4, owner(), uuid, 101, diamonds(6), false, 1) }
+            let back = if inside {
+                let nearby = es.hopper_world_near([BlockPos { x: x, y: -60, z: 2 }])
+                level.hopper_inside(x, -60, 2, 101, nearby) ?? panic("the item missed the hopper")
+            } else {
+                level.hopper_world = some(es.hopper_world())
+                hopper_tick(f, mut level, hopper, x, -60, 2, mut hoppers)!
+                level.hopper_world.take() ?? panic("missing hopper snapshot")
+            }
+            let slots = items_at(level, x, -60, 2, 5)
+            assert(slots[0] == some(diamonds(64)) and slots[1] == some(diamonds(4)))
+            assert(back.items.len() == 1 and back.items[0].stack == none)
+            if mode == 0 { assert(back.items[0].took.is_empty()) }
+            if mode == 1 { assert(back.items[0].took.len() == 1 and back.items[0].took[0].gains == none) }
+            let gone = es.hopper_world_back(back)
+            assert(gone.len() == 1 and gone[0] == 101)
+            if trace {
+                drain(mut es, mut log)
+                sync(mut log, 81)
+                let row = fields(rows(log.lineage.page(81, 1, 1))[0])
+                assert(number(row, "transferred") == 6 and number(row, "x") == x)
+                let Tag.List(cells) = row["gains"] else panic("missing block hopper receipt")
+                assert(cells.len() == 2)
+                assert(number(fields(cells[0]), "slot") == 0 and number(fields(cells[0]), "amount") == 2)
+                assert(number(fields(cells[1]), "slot") == 1 and number(fields(cells[1]), "amount") == 4)
+                assert(log.lineage.proof(81, 4) == 0)
+            }
+        }
+    }
+}
+
+// Actual item intake, authoritative item notes and two push commits.
+// Replacing an identical stack cannot transfer the first stack's identity.
+fn hopper_to_chest() {
+    let loaded = load_vanilla()!
+    let r = loaded.registries.copy()
+    let blocks = r.find_builtin("block")!
+    let fluids = r.find_builtin("fluid")!
+    let f = Facts.new(r.builtin[blocks].copy(), r.builtin[fluids].copy(), BlockStates.new([1], [1], 1))!
+    var level = flat_level(f, r, 29)
+    level.shared_items = some(loaded.items.copy())
+    level.items = some(loaded.items.value.copy())
+    level.loot = some(Shared(Loot.new(Shared(r.copy()))))
+    let hopper = state(f, "hopper")
+    let chest = state(f, "chest")
+    for mode in 0..8 {
+        let x = mode * 2
+        level.changes = ledger()
+        level.game_time = 2
+        var hoppers = Hoppers()
+        assert(level.set_block(x, -61, 2, chest, UPDATE_KNOWN_SHAPE))
+        assert(level.set_block(x, -60, 2, hopper, UPDATE_KNOWN_SHAPE))
+        let prefilled = mode == 1 or mode == 5
+        if prefilled {
+            var slots: List<Tag?> = [some(diamonds(3))]
+            if mode == 5 { slots.push(some(diamonds(4))) }
+            level.set_block_entity_key(x, -61, 2, "Items", items_of(slots))
+        }
+        var es = Entities.new()
+        es.keep_notes(false, false, false, tracing: true)
+        let item = ItemEntity.moving(101, 1, f64(x) + 0.5, -59.25, 2.5, diamonds(2), 0.0, 0.0, 0.0)
+        let uuid = item.body.uuid
+        es.add(item)
+        if mode != 7 { level.changes.lineage.dropped(82, 5, owner(), uuid, 101, diamonds(2), false, 1) }
+        let back = if mode == 1 {
+            let nearby = es.hopper_world_near([BlockPos { x: x, y: -60, z: 2 }])
+            level.hopper_inside(x, -60, 2, 101, nearby) ?? panic("missed the hopper")
+        } else {
+            level.hopper_world = some(es.hopper_world())
+            hopper_tick(f, mut level, hopper, x, -60, 2, mut hoppers)!
+            level.hopper_world.take() ?? panic("missing hopper reach")
+        }
+        assert(es.hopper_world_back(back) == [101])
+        assert(items_at(level, x, -60, 2, 5)[0] == some(diamonds(2)))
+        // A write after the deposit but before its queued note invalidates it.
+        if mode == 4 { level.set_block_entity_key(x, -60, 2, "Items", items_of([some(diamonds(2))])) }
+        if mode != 3 { drain(mut es, mut level.changes) }
+        if mode == 2 {
+            level.set_block_entity_key(x, -60, 2, "Items", items_of([]))
+            level.set_block_entity_key(x, -60, 2, "Items", items_of([some(diamonds(2))]))
+        }
+        if mode == 6 {
+            assert(level.set_block(x, -60, 2, f.ids.air_state, UPDATE_KNOWN_SHAPE))
+            assert(level.set_block(x, -60, 2, hopper, UPDATE_KNOWN_SHAPE))
+            level.set_block_entity_key(x, -60, 2, "Items", items_of([some(diamonds(2))]))
+        }
+        for turn in 1..=16 {
+            level.game_time += 1
+            hopper_tick(f, mut level, hopper, x, -60, 2, mut hoppers)!
+            if turn == 8 {
+                assert(items_at(level, x, -60, 2, 5)[0] == some(diamonds(1)))
+                assert(items_at(level, x, -61, 2, 27)[0] == some(diamonds(if prefilled { 4 } else { 1 })))
+                // Observing the ground debit too late cannot legitimize a push.
+                if mode == 3 { drain(mut es, mut level.changes) }
+            }
+        }
+        assert(items_at(level, x, -60, 2, 5)[0] == none)
+        let dest = items_at(level, x, -61, 2, 27)
+        assert(dest[0] == some(diamonds(if prefilled { 5 } else { 2 })))
+        if mode == 5 { assert(dest[1] == some(diamonds(4))) }
+        assert(not level.changes.lineage.watched_hoppers())
+        assert(not level.changes.on and level.changes.next() == 0)
+        if mode == 7 {
+            assert(not level.changes.lineage.contains_death(82))
+            continue
+        }
+        level.changes.lineage.settle(82, true, 19)
+        level.changes.lineage.saving()
+        level.changes.lineage.saved(20)
+        let trail = rows(level.changes.lineage.page(82, 0, 128))
+        assert(fields(trail[1])["action"] == Tag.Str(String("hopper")))
+        assert(number(fields(trail[1]), "transferred") == 2)
+        let expected = if mode <= 1 { 4usize } else { 2usize }
+        assert(trail.len() == expected)
+        for row in trail { check_balance(row) }
+        for i in 2usize..trail.len() {
+            let sent = fields(trail[i])
+            assert(sent["action"] == Tag.Str(String("hopper_push")) and sent["item"] == fields(trail[1])["item"])
+            assert(sent["tick"] == Tag.Long(if i == 2 { 10i64 } else { 18i64 }))
+            assert(number(sent, "x") == x and number(sent, "y") == -60 and number(sent, "z") == 2)
+            assert(number(sent, "to_x") == x and number(sent, "to_y") == -61 and number(sent, "to_z") == 2)
+            assert(sent["holder_kind"] == Tag.Str(String("minecraft:chest")) and not sent.contains("holder"))
+            assert(number(sent, "from_slot") == 0 and number(sent, "into_slot") == 0)
+            assert(sent["after_transfer"] == Tag.Byte(1i8) and not sent.contains("inventory_event") and not sent.contains("transaction"))
+            assert(number(sent, "amount") == 1 and number(sent, "transferred") == 2 and number(sent, "eligible") == 0)
+        }
+        assert(level.changes.lineage.proof(82, 5) == 0 and not level.changes.lineage.claim(82, 5, owner(), diamonds(1)))
+    }
+}
+
+fn split_mixed() {
+    for moved in 1..9 {
+        var log = ledger()
+        let a = (1i64, 2i64)
+        let b = (3i64, 4i64)
+        log.lineage.dropped(11, 1, owner(), a, 1, diamonds(5), false, 1)
+        log.lineage.dropped(12, 2, owner(), b, 2, diamonds(3), false, 1)
+        log.lineage.observe(DropMove { action: DropAction.Join, entity: 2, target: 1, before: 3, held: 5 }, b, a, diamonds(3), 2, 0, none, (1, 2, 3))
+        let actor = (20i64, 40i64)
+        log.record_item(ItemNote { what: CHANGE_ITEM_TAKEN, at: (1, 2, 3), item: a, stack: diamonds(moved),
+            cause: ChangeCause { kind: CAUSE_PLAYER, actor: some(actor) }, movement: DropMove { action: DropAction.Take, entity: 1, before: 8 } }, 3)
+        if moved < 8 {
+            log.lineage.observe(DropMove { action: DropAction.Despawn, entity: 1, before: 8 - moved }, a, b, diamonds(8 - moved), 4, 0, none, (0, 0, 0))
+        }
+        log.lineage.settle(11, true, 4)
+        sync(mut log, 12)
+        assert(log.lineage.proof(11, 1) == 0 and log.lineage.proof(12, 2) == 0)
+        for death in [11i64, 12i64] {
+            let made = rows(log.lineage.page(death, 0, 128))
+            for row in made { check_balance(row) }
+            let last = fields(made[made.len() - 1])
+            assert(number(last, "ground") == 0)
+            if moved < 8 { assert(number(last, "unknown") > 0) } else { assert(number(last, "transferred") == number(last, "original")) }
+        }
+    }
+}
+
+// Exercise both merge searches, including a section large enough for the worker
+// path, with a component limit greater than the per-transfer cap.
+struct WideSizes {
+    most: i32
+}
+
+impl StackSizes for WideSizes {
+    fn stack_most(self, stack: Tag) -> i32 {
+        _ = stack
+        return self.most
+    }
+
+    fn matching_stack_limit(self, stack: Tag) -> i32? {
+        _ = stack
+        return some(self.most)
+    }
+}
+
+fn wide_stack(n: i32) -> Tag {
+    var data = fields(diamonds(n))
+    var values = JavaHashMap<String, Tag>()
+    values.insert(String("minecraft:max_stack_size"), Tag.Int(99))
+    data.insert(String("components"), Tag.Compound(values))
+    return Tag.Compound(data)
+}
+
+fn wide_pair(have: i32, offered: i32, trace: bool, mixed: bool, extra: i32) {
+    var log = ledger()
+    log.watch(true)
+    log.items = true
+    var es = Entities.new()
+    es.keep_notes(true, false, false, tracing: trace)
+    let chunks = if extra == 0 { 2usize } else { 1usize }
+    let x = if extra == 0 { 15.9 } else { 1.0 }
+    let big = ItemEntity.moving(1, 1, x, 65.0, 2.0, wide_stack(have), 0.0, 0.0, 0.0)
+    let small = ItemEntity.moving(2, 2, x + 0.2, 65.0, 2.0, wide_stack(offered), 0.0, 0.0, 0.0)
+    let a = big.body.uuid
+    let b = small.body.uuid
+    es.add(big)
+    es.add(small)
+    for i in 0..extra {
+        es.add(ItemEntity.moving(i + 3, i64(i + 3), 9.0, 65.0, 2.0, wide_stack(99), 0.0, 0.0, 0.0))
+    }
+    if trace { log.lineage.dropped(82, 4, owner(), a, 1, wide_stack(have), false, 1) }
+    es.begin_tick()
+    es.journaling = true
+    let start = log.next()
+    es.merge_item(2, WideSizes { most: 99 })
+    let notes = es.take_item_notes()
+    assert(es.item(1).count() == 64 and es.item(2).count() == have + offered - 64)
+    let moved = es.take_journal_moved()
+    if have < 64 {
+        assert(notes.len() == 1 and moved.len() == chunks)
+        assert(notes[0].item == b and notes[0].other == a and not notes[0].movement.internal)
+        assert(notes[0].movement.entity == 2 and notes[0].movement.target == 1)
+        assert(notes[0].movement.before == offered and notes[0].movement.held == have)
+        assert(notes[0].stack == wide_stack(64 - have))
+    } else if have > 64 and trace {
+        assert(notes.len() == 1 and moved.len() == chunks)
+        assert(notes[0].item == a and notes[0].other == b and notes[0].movement.internal)
+        assert(notes[0].movement.entity == 1 and notes[0].movement.target == 2)
+        assert(notes[0].movement.before == have and notes[0].movement.held == offered)
+        assert(notes[0].stack == wide_stack(have - 64))
+    } else {
+        assert(notes.is_empty() and moved.is_empty())
+    }
+    es.end_tick()
+    for note in notes { log.record_item(note, 2) }
+    assert(log.next() == start + (if have < 64 { 1i64 } else { 0i64 }))
+    if not trace { return }
+    if mixed {
+        // One tracked and one untracked unit now share item 2. The single
+        // hopper pickup cannot identify which remains.
+        assert(have == 65 and offered == 1)
+        var hoppers = HopperWorld()
+        var item = ReachedItem { id: 2, bounds: Aabb { min_x: 0.0, min_y: 64.0, min_z: 0.0, max_x: 2.0, max_y: 66.0, max_z: 3.0 }, stack: some(wide_stack(1)), changed: true, order: (0, 0i64, 0usize) }
+        item.took.push(HopperTake { at: (1, 64, 2), left: some(wide_stack(1)), gains: some([DropGain { area: String("container"), slot: 2, amount: 1 }]) })
+        hoppers.items.push(item)
+        assert(es.hopper_world_back(hoppers).is_empty() and es.item(2).count() == 1)
+    }
+    expire(mut es, 1)
+    expire(mut es, 2)
+    drain(mut es, mut log)
+    sync(mut log, 82)
+    let made = rows(log.lineage.page(82, 0, 128))
+    for row in made { check_balance(row) }
+    if mixed {
+        assert(number(fields(made[made.len() - 1]), "unknown") == 1)
+        assert(log.lineage.proof(82, 4) == 0 and not log.lineage.claim(82, 4, owner(), wide_stack(64)))
+    } else {
+        assert(log.lineage.proof(82, 4) == have)
+        assert(log.lineage.claim(82, 4, owner(), wide_stack(have)))
+        assert(not log.lineage.claim(82, 4, owner(), wide_stack(have)))
+    }
+}
+
+// A synthetic limit outside the accepted component range must never create a proof.
+fn invalid_limit() {
+    var log = ledger()
+    var es = Entities.new()
+    es.keep_notes(false, false, false, tracing: true)
+    let a = add(mut es, mut log, 1, 98, 83, 0)
+    let b = add(mut es, mut log, 2, 2, 83, 1)
+    es.merge_item(2, WideSizes { most: 100 })
+    assert(es.item(1).count() == 64 and es.item(2).count() == 36)
+    drain(mut es, mut log)
+    assert(not log.lineage.tracks(a) and not log.lineage.tracks(b))
+    expire(mut es, 1)
+    expire(mut es, 2)
+    drain(mut es, mut log)
+    sync(mut log, 83)
+    assert(log.lineage.proof(83, 0) == 0 and log.lineage.proof(83, 1) == 0)
+}
+
+fn capped_merges() {
+    invalid_limit()
+    wide_pair(65, 1, false, false, 0)
+    wide_pair(65, 1, true, false, 0)
+    wide_pair(64, 1, true, false, 30)
+    wide_pair(62, 4, true, false, 2046)
+    wide_pair(65, 1, true, true, 2046)
+}
+
+fn partial_merge() {
+    var log = ledger()
+    var es = Entities.new()
+    es.keep_notes(false, false, false, tracing: true)
+    _ = add(mut es, mut log, 1, 62, 0, 0)
+    _ = add(mut es, mut log, 2, 4, 14, 5)
+    es.merge_item(2, Sizes { most: 99 })
+    assert(es.item(1).count() == 64 and es.item(2).count() == 2)
+    expire(mut es, 1)
+    expire(mut es, 2)
+    drain(mut es, mut log)
+    sync(mut log, 14)
+    assert(log.lineage.proof(14, 5) == 4, "an unrelated stack was credited")
+}
+
+fn mob_and_cart_slots() {
+    let uuid = (1i64, 2i64)
+    let actor = (3i64, 4i64)
+    // A fox accepts one, spitting out the rest. An unknown re-drop must not
+    // make either the held item or its siblings available for a claim.
+    var log = ledger()
+    log.lineage.dropped(15, 8, owner(), uuid, 3, diamonds(6), false, 1)
+    var before = List<Tag?>()
+    before.push(none)
+    var after = List<Tag?>()
+    after.push(some(diamonds(1)))
+    let gains = drop_gains(diamonds(6), "equipment", before, after)
+    let step = DropMove { entity: 3, before: 6, action: DropAction.Take, gains: some(gains) }
+    log.lineage.observe(step, uuid, (0, 0), diamonds(6), 2, CAUSE_MOB, some(actor), (1, 2, 3))
+    sync(mut log, 15)
+    let made = rows(log.lineage.page(15, 0, 128))
+    let held = fields(made[made.len() - 1])
+    assert(number(held, "transferred") == 1 and number(held, "unknown") == 5)
+    assert(log.lineage.proof(15, 8) == 0)
+    for row in made { check_balance(row) }
+    // A single hopper minecart operation can fill a stack and open a second one.
+    var cart = ledger()
+    cart.lineage.dropped(16, 7, owner(), uuid, 3, diamonds(6), false, 1)
+    before[0] = some(diamonds(62))
+    before.push(none)
+    after[0] = some(diamonds(64))
+    after.push(some(diamonds(4)))
+    let slots = drop_gains(diamonds(6), "container", before, after)
+    let moved = DropMove { entity: 3, before: 6, action: DropAction.Take, gains: some(slots) }
+    cart.lineage.observe(moved, uuid, (0, 0), diamonds(6), 2, CAUSE_HOPPER, some(actor), (1, 2, 3))
+    let row = fields(rows(cart.lineage.page(16, 1, 1))[0])
+    let Tag.List(cells) = row["gains"] else panic("no cart receipt")
+    assert(number(row, "transferred") == 6 and cells.len() == 2)
+    assert(number(fields(cells[0]), "amount") == 2 and number(fields(cells[1]), "amount") == 4)
+}
+
+fn pickup_receipt() {
+    var before = List<Tag?>()
+    for _ in 0..37 { before.push(none) }
+    before[0] = some(diamonds(61))
+    var after = before.copy()
+    after[0] = some(diamonds(64))
+    after[27] = some(diamonds(2))
+    after[35] = some(diamonds(3))
+    after[36] = some(diamonds(6))
+    var other = fields(diamonds(6))
+    other.insert(String("components"), Tag.Compound(JavaHashMap<String, Tag>()))
+    after[1] = some(Tag.Compound(other))
+    let slots = player_gains(diamonds(14), before, after)
+    assert(slots.len() == 4 and slots[0].amount == 3 and slots[0].slot == 9)
+    assert(slots[1].slot == 0 and slots[2].slot == 8 and slots[3].slot == 40)
+    var log = ledger()
+    let uuid = (5i64, 6i64)
+    log.lineage.dropped(17, 6, owner(), uuid, 3, diamonds(14), false, 1)
+    let missed = DropMove { action: DropAction.Take, entity: 3, before: 14, gains: some(player_gains(diamonds(14), before, before)) }
+    log.lineage.observe(missed, uuid, (0, 0), diamonds(14), 2, CAUSE_PLAYER, some((99i64, 98i64)), (1, 2, 3))
+    let row = fields(rows(log.lineage.page(17, 1, 1))[0])
+    assert(number(row, "unknown") == 14 and number(row, "transferred") == 0)
+    sync(mut log, 17)
+    assert(log.lineage.proof(17, 6) == 0)
+}
+
+fn handoffs() {
+    for cause in [CAUSE_PLAYER, CAUSE_MOB] {
+        let uuid = (5i64, 6i64)
+        var log = ledger()
+        log.lineage.dropped(7, 3, owner(), uuid, 2, diamonds(9), false, 1)
+        log.record_item(ItemNote { what: CHANGE_ITEM_TAKEN, at: (1, 2, 3), item: uuid, stack: diamonds(4),
+            cause: ChangeCause { kind: cause, actor: some((99i64, 98i64)) }, movement: DropMove { action: DropAction.Take, entity: 2, before: 9 } }, 2)
+        log.lineage.observe(DropMove { action: DropAction.Despawn, entity: 2, before: 5 }, uuid, (0, 0), diamonds(5), 3, 0, none, (1, 2, 3))
+        sync(mut log, 7)
+        assert(log.lineage.proof(7, 3) == 5)
+        let gain = fields(rows(log.lineage.page(7, 1, 1))[0])
+        assert(gain.contains("actor") and number(gain, "transferred") == 4)
+        assert(not log.lineage.claim(7, 3, owner(), diamonds(9)))
+        assert(log.lineage.claim(7, 3, owner(), diamonds(5)))
+    }
+}
+
+fn movement(event: i64, reason: String, changes: List<Tag>, peers: List<Tag> = []) -> JavaHashMap<String, Tag> {
+    var row = JavaHashMap<String, Tag>()
+    row.insert(String("uuid"), Tag.Str(Uuid.new(99, 98).to_string()))
+    row.insert(String("world"), Tag.Str(String("minecraft:overworld")))
+    row.insert(String("session"), Tag.Long(19))
+    row.insert(String("event_id"), Tag.Long(event))
+    row.insert(String("transaction"), Tag.Str("action:{event}"))
+    row.insert(String("reason"), Tag.Str(reason.copy()))
+    row.insert(String("menu"), Tag.Str(String("minecraft:generic_9x3")))
+    row.insert(String("counterpart"), Tag.Str(Uuid.new(5, 6).to_string()))
+    row.insert(String("changes"), Tag.List(changes.copy()))
+    row.insert(String("counterparts"), Tag.List(peers.copy()))
+    return row
+}
+
+// A swapped stack moves whole even if both cells hold the same variant.
+// A later use or an edited click ends the trace without opening a death claim.
+fn swapped_handoffs() {
+    for mode in 0..5 {
+        var log = ledger()
+        let uuid = (5i64, 6i64)
+        let player = Uuid.new(99, 98).to_string()
+        let empty = Tag.Compound(JavaHashMap<String, Tag>())
+        let slot = if mode == 1 { 40 } else { 7 }
+        let other = if slot == 7 { 40 } else { 7 }
+        let size = if mode == 1 { 8 } else { 5 }
+        let initial = diamonds(size)
+        let unrelated = diamonds(13 - size)
+        log.lineage.dropped(30, 4, owner(), uuid, 2, initial, false, 1)
+        log.lineage.observe(DropMove { action: DropAction.Take, entity: 2, before: size,
+            gains: some([DropGain { area: String("slots"), slot: slot, amount: size }]) },
+            uuid, (0, 0), initial, 2, CAUSE_PLAYER, some((99i64, 98i64)), (1, 2, 3))
+        var cells = List<Tag>()
+        history_cell(mut cells, player, "slots", slot, empty, initial)
+        log.lineage.inventory(movement(100, "pickup", cells))
+        cells.clear()
+        var peers = List<Tag>()
+        if mode == 2 {
+            history_cell(mut cells, player, "slots", slot, initial, unrelated)
+            history_cell(mut peers, "block:0:64:0:minecraft:chest", "container", 11, unrelated, initial)
+            log.lineage.inventory(movement(101, "swap", cells, peers))
+        } else {
+            let left = if mode == 4 { diamonds(6) } else { initial.copy() }
+            history_cell(mut cells, player, "slots", 7, diamonds(5), diamonds(8))
+            history_cell(mut cells, player, "slots", 40, diamonds(8), if mode == 1 { unrelated.copy() } else { left.copy() })
+            let action = if mode == 3 { String("click") } else { String("swap_hands") }
+            var row = movement(101, action, cells)
+            if mode == 3 { row.insert(String("editors"), Tag.List([Tag.Compound(JavaHashMap<String, Tag>())])) }
+            log.lineage.inventory(row)
+        }
+        cells.clear()
+        history_cell(mut cells, player, "slots", other, initial, empty)
+        log.lineage.inventory(movement(102, "consume", cells))
+        sync(mut log, 30)
+        let trail = rows(log.lineage.page(30, 0, 128))
+        let edge = fields(trail[3])
+        if mode < 3 {
+            assert(edge["action"] == Tag.Str(String("moved")) and number(edge, "amount") == size)
+            assert(number(edge, "from_slot") == slot and number(edge, "into_slot") == (if mode == 2 { 11 } else { other }))
+            if mode == 2 {
+                assert(trail.len() == 4 and edge["area"] == Tag.Str(String("container")))
+            } else {
+                assert(trail.len() == 5 and fields(trail[4])["action"] == Tag.Str(String("unlinked")))
+                assert(number(fields(trail[4]), "amount") == size and number(fields(trail[4]), "from_slot") == other)
+            }
+        } else {
+            assert(trail.len() == 4 and edge["action"] == Tag.Str(String("unlinked")))
+        }
+        for part in trail { check_balance(part) }
+        assert(log.lineage.proof(30, 4) == 0 and not log.lineage.claim(30, 4, owner(), initial))
+    }
+}
+
+fn trail_apples(n: i32) -> Tag {
+    var apple = fields(diamonds(n))
+    apple.insert(String("id"), Tag.Str(String("minecraft:apple")))
+    return Tag.Compound(apple)
+}
+
+fn finished_food() {
+    let uuid = (5i64, 6i64)
+    let player = Uuid.new(99, 98).to_string()
+    let empty = Tag.Compound(JavaHashMap<String, Tag>())
+    for mode in 0..11 {
+        var log = ledger()
+        let food = trail_apples(2)
+        log.lineage.dropped(38, 4, owner(), uuid, 2, food, false, 1)
+        let gains: List<DropGain> = [DropGain { area: String("slots"), slot: 7, amount: 2 }]
+        log.lineage.observe(DropMove { action: DropAction.Take, entity: 2, before: 2,
+            gains: if mode == 10 { none } else { some(gains) } },
+            uuid, (0, 0), food, 2, CAUSE_PLAYER, some((99i64, 98i64)), (1, 2, 3))
+        var cells = List<Tag>()
+        let mixed = mode == 7
+        history_cell(mut cells, player, "slots", 7, if mixed { trail_apples(1) } else { empty.copy() },
+            if mixed { trail_apples(3) } else { food.copy() })
+        var pickup = movement(100, "pickup", cells)
+        pickup.insert(String("actor"), Tag.Str(player.copy()))
+        log.lineage.inventory(pickup, if mode == 8 { none } else { some((7, 0u64, 11u64)) })
+        cells.clear()
+        let left = if mode == 5 { empty.copy() } else if mixed { food.copy() } else { trail_apples(1) }
+        history_cell(mut cells, player, "slots", 7, if mixed { trail_apples(3) } else { food.copy() }, left)
+        var use_row = movement(101, if mode == 4 { String("plugin") } else { String("consume") }, cells)
+        use_row.insert(String("actor"), Tag.Str(if mode == 3 { String("other") } else { player.copy() }))
+        if mode == 6 { use_row.insert(String("editors"), Tag.List([empty.copy()])) }
+        if mode == 9 { use_row.insert(String("session"), Tag.Long(20)) }
+        let was = if mode == 2 { 12u64 } else { 11u64 }
+        log.lineage.inventory(use_row, if mode == 1 { none } else { some((7, was, 15u64)) })
+        cells.clear()
+        history_cell(mut cells, player, "slots", 7, trail_apples(1), empty)
+        var last = movement(102, "consume", cells)
+        last.insert(String("actor"), Tag.Str(player.copy()))
+        log.lineage.inventory(last, some((7, 15u64, 16u64)))
+        log.lineage.inventory(last, some((7, 15u64, 16u64)))
+        sync(mut log, 38)
+        let trail = rows(log.lineage.page(38, 0, 128))
+        var eaten = 0
+        for entry in trail {
+            check_balance(entry)
+            let row = fields(entry)
+            if row["action"] != Tag.Str(String("consumed")) { continue }
+            assert(number(row, "amount") == 1 and number(row, "from_slot") == 7)
+            assert(row["actor"] == Tag.Str(player.copy()) and row["after_transfer"] == Tag.Byte(1i8))
+            assert(number(row, "transferred") == 2 and number(row, "destroyed") == 0)
+            eaten += 1
+        }
+        assert(eaten == (if mode == 0 { 2 } else { 0 }))
+        assert(log.lineage.proof(38, 4) == 0 and not log.lineage.claim(38, 4, owner(), food))
+    }
+}
+
+fn player_to_container() {
+    var log = ledger()
+    let uuid = (5i64, 6i64)
+    let player = Uuid.new(99, 98).to_string()
+    let empty = Tag.Compound(JavaHashMap<String, Tag>())
+    log.lineage.dropped(21, 4, owner(), uuid, 2, diamonds(8), false, 1)
+    log.record_item(ItemNote { what: CHANGE_ITEM_TAKEN, at: (1, 2, 3), item: uuid, stack: diamonds(8),
+        cause: ChangeCause { kind: CAUSE_PLAYER, actor: some((99i64, 98i64)) }, movement: DropMove { action: DropAction.Take, entity: 2, before: 8 } }, 2)
+    var cells = List<Tag>()
+    history_cell(mut cells, player, "slots", 8, empty, diamonds(8))
+    log.lineage.inventory(movement(100, "pickup", cells))
+    cells.clear()
+    var peers = List<Tag>()
+    history_cell(mut cells, player, "slots", 8, diamonds(8), diamonds(5))
+    history_cell(mut peers, "block:0:64:0:minecraft:chest", "container", 15, empty, diamonds(3))
+    log.lineage.inventory(movement(101, "quick_move", cells, peers))
+    cells.clear()
+    history_cell(mut cells, player, "slots", 8, diamonds(5), empty)
+    history_cell(mut cells, player, "cursor", 0, empty, diamonds(5))
+    log.lineage.inventory(movement(102, "click", cells))
+    cells.clear()
+    history_cell(mut cells, player, "cursor", 0, diamonds(5), empty)
+    history_cell(mut cells, player, "ender", 11, empty, diamonds(5))
+    log.lineage.inventory(movement(103, "click", cells))
+    cells.clear()
+    // Even exact conservation is insufficient to attribute a plugin's unlinked rewrite.
+    history_cell(mut cells, player, "ender", 11, diamonds(5), empty)
+    history_cell(mut cells, player, "slots", 8, empty, diamonds(5))
+    log.lineage.inventory(movement(104, "plugin", cells))
+    log.lineage.inventory(movement(105, "click", cells))
+    sync(mut log, 21)
+    let made = rows(log.lineage.page(21, 0, 128))
+    assert(made.len() == 7)
+    assert(fields(made[2])["action"] == Tag.Str(String("received")) and number(fields(made[2]), "into_slot") == 8)
+    assert(number(fields(made[3]), "into_slot") == 15 and number(fields(made[3]), "amount") == 3)
+    assert(fields(made[3])["inventory_event"] == Tag.Long(101) and fields(made[3])["area"] == Tag.Str(String("container")))
+    assert(fields(made[4])["area"] == Tag.Str(String("cursor")) and number(fields(made[4]), "amount") == 5)
+    assert(fields(made[5])["area"] == Tag.Str(String("ender")) and number(fields(made[5]), "into_slot") == 11)
+    assert(fields(made[6])["action"] == Tag.Str(String("unlinked")))
+    assert(log.lineage.proof(21, 4) == 0)
+    for row in made { check_balance(row) }
+}
+
+// A player throws a pickup back into the original ground stack. Even when
+// both groups now despawn together, only the never-transferred five can return.
+fn redrop_rejoin() {
+    for mode in 0..4 {
+        var log = ledger()
+        let original = (5i64, 6i64)
+        let thrown = (7i64, 8i64)
+        let player = Uuid.new(99, 98).to_string()
+        let empty = Tag.Compound(JavaHashMap<String, Tag>())
+        log.lineage.dropped(24, 5, owner(), original, 2, diamonds(8), false, 1)
+        log.lineage.observe(DropMove { entity: 2, before: 8, action: DropAction.Take }, original,
+            (0, 0), diamonds(3), 2, CAUSE_PLAYER, some((99i64, 98i64)), (1, 2, 3))
+        var cells = List<Tag>()
+        history_cell(mut cells, player, "slots", 7, empty, diamonds(3))
+        log.lineage.inventory(movement(100, "pickup", cells))
+        cells.clear()
+        history_cell(mut cells, player, "slots", 7, diamonds(3), empty)
+        log.lineage.inventory(movement(101, "drop", cells))
+        var receipt = movement(102, "hand", [])
+        receipt.insert(String("actor"), Tag.Str(player.copy()))
+        receipt.insert(String("status"), Tag.Str(String("dropped")))
+        receipt.insert(String("item_uuid"), Tag.Str(Uuid.new(7, 8).to_string()))
+        receipt.insert(String("slot"), Tag.Int(if mode == 1 { 4 } else { 7 }))
+        receipt.insert(String("stack"), diamonds(if mode == 2 { 2 } else { 3 }))
+        if mode != 3 { receipt.insert(String("transaction"), Tag.Str(String("action:101"))) }
+        log.lineage.redrop(receipt, thrown, 4)
+        log.lineage.redrop(receipt, thrown, 4)
+        assert(log.lineage.tracks(thrown) == (mode == 0))
+        log.lineage.observe(DropMove { action: DropAction.Join, entity: 4, target: 2, before: 3, held: 5 },
+            thrown, original, diamonds(3), 4, 0, none, (0, 0, 0))
+        log.lineage.observe(DropMove { action: DropAction.Despawn, entity: 2, before: 8 },
+            original, (0, 0), diamonds(8), 5, 0, none, (0, 0, 0))
+        sync(mut log, 24)
+        let made = rows(log.lineage.page(24, 0, 128))
+        var again = 0
+        var expired = 0
+        for row in made {
+            check_balance(row)
+            let data = fields(row)
+            if data["action"] == Tag.Str(String("redrop")) { again += number(data, "amount") }
+            if data["action"] == Tag.Str(String("despawn")) and data.contains("after_transfer") { expired += number(data, "amount") }
+        }
+        assert(again == (if mode == 0 { 3 } else { 0 }) and expired == again)
+        assert(log.lineage.proof(24, 5) == 5)
+        assert(not log.lineage.claim(24, 5, owner(), diamonds(8)))
+        assert(log.lineage.claim(24, 5, owner(), diamonds(5)))
+        assert(not log.lineage.claim(24, 5, owner(), diamonds(5)))
+    }
+}
+
+fn uncertainty() {
+    for mode in 0..8 {
+        var es = Entities.new()
+        var log = ledger()
+        es.keep_notes(false, false, false, tracing: true)
+        let uuid = add(mut es, mut log, 4, 5, 2, 3, spill: mode == 1)
+        if mode == 0 {
+            es.unload(4)
+        } else if mode == 1 {
+            expire(mut es, 4, damage: true)
+        } else if mode == 2 {
+            let e = es.item(4)
+            es.unlinked_item(e)
+            expire(mut es, 4)
+        } else if mode == 3 {
+            es.remove(4)
+        } else if mode == 4 {
+            log.lineage.observe(DropMove { action: DropAction.Despawn, entity: 99, before: 5 }, uuid, (0, 0), diamonds(5), 3, 0, none, (0, 0, 0))
+        } else if mode == 5 {
+            log.lineage.observe(DropMove { action: DropAction.Destroy, entity: 4, before: 5 }, uuid, (0, 0), diamonds(5), 3, CAUSE_PLUGIN, none, (0, 0, 0))
+        } else if mode == 6 {
+            log.lineage.observe(DropMove { action: DropAction.Portal, entity: 4 }, uuid, (0, 0), diamonds(5), 3, 0, none, (0, 0, 0))
+        } else {
+            log.lineage.observe(DropMove { action: DropAction.Despawn, entity: 4, before: 4 }, uuid, (0, 0), diamonds(4), 3, 0, none, (0, 0, 0))
+        }
+        drain(mut es, mut log)
+        sync(mut log, 2)
+        assert(log.lineage.proof(2, 3) == 0)
+        let made = rows(log.lineage.page(2, 0, 128))
+        let last = fields(made[made.len() - 1])
+        assert(number(last, "unknown") == 5 and number(last, "destroyed") == 0)
+        for row in made { check_balance(row) }
+    }
+}
+
+// The loss of the outer item cannot authorize the contents of an opaque
+// holder. Exercise both destruction and expiry across a successful flush.
+fn storage_loss() {
+    let uuid = (15i64, 21i64)
+    for mode in 0..11 {
+        var payload = fields(diamonds(1))
+        if mode == 1 {
+            payload.insert(String("id"), Tag.Str(String("sample:portable_storage")))
+        }
+        if mode >= 2 and mode <= 7 {
+            let keys = ["minecraft:container_loot", "minecraft:block_entity_data", "minecraft:container",
+                "minecraft:bundle_contents", "minecraft:charged_projectiles", "minecraft:use_remainder"]
+            var parts = JavaHashMap<String, Tag>()
+            parts.insert(String(keys[usize.wrap(mode - 2)]), Tag.Compound(JavaHashMap<String, Tag>()))
+            payload.insert(String("components"), Tag.Compound(parts))
+        }
+        if mode == 10 {
+            var stamp = JavaHashMap<String, Tag>()
+            stamp.insert(String("stamp"), Tag.Int(71))
+            var values = JavaHashMap<String, Tag>()
+            values.insert(String("minecraft:custom_data"), Tag.Compound(stamp))
+            payload.insert(String("components"), Tag.Compound(values))
+        }
+        let held = if mode == 9 { wide_stack(1) } else { Tag.Compound(payload) }
+        let direct = mode == 0 or mode == 9 or mode == 10
+        for removed in 0..2 {
+            var log = ledger()
+            log.lineage.dropped(7, 3, owner(), uuid, 2, held, mode == 8, 1)
+            let action = if removed == 0 { DropAction.Despawn } else { DropAction.Destroy }
+            log.lineage.observe(DropMove { action: action, entity: 2, before: 1 }, uuid, (0, 0), held, 2, 0, none, (0, 0, 0))
+            sync(mut log, 7)
+            sync(mut log, 7)
+            let history = rows(log.lineage.page(7, 0, 128))
+            assert(history.len() >= 2)
+            for entry in history { check_balance(entry) }
+            let count = if direct { 1 } else { 0 }
+            assert(number(fields(history[history.len() - 1]), "eligible") == count)
+            assert(log.lineage.proof(7, 3) == count)
+            assert(log.lineage.claim(7, 3, owner(), held) == direct)
+            assert(not log.lineage.claim(7, 3, owner(), held))
+        }
+    }
+}
+
+fn save_fence() {
+    var log = ledger()
+    let uuid = (5i64, 6i64)
+    log.lineage.dropped(7, 3, owner(), uuid, 2, diamonds(9), false, 1)
+    log.lineage.saving()
+    log.lineage.observe(DropMove { action: DropAction.Destroy, entity: 2, before: 9 }, uuid, (0, 0), diamonds(9), 2, 0, none, (0, 0, 0))
+    log.lineage.saved(3)
+    assert(log.lineage.proof(7, 3) == 0, "late removal was counted by an earlier save")
+    log.lineage.saving()
+    log.lineage.saved(4)
+    assert(log.lineage.proof(7, 3) == 0, "unsettled death")
+    log.lineage.settle(7, true, 5)
+    log.lineage.saving()
+    assert(log.lineage.proof(7, 3) == 0, "no acknowledgement")
+    log.lineage.saved(6)
+    assert(log.lineage.proof(7, 3) == 9)
+    log.lineage.settle(7, false, 7)
+    sync(mut log, 7)
+    assert(log.lineage.proof(7, 3) == 0, "late callback reauthorized a gap")
+    log.lineage.made(uuid)
+    assert(log.lineage.take_gap() != none and log.lineage.take_gap() == none)
+    assert(fields(log.lineage.page(7, 0, 1))["status"] == Tag.Str(String("gap")))
+    assert(ledger().lineage.proof(7, 3) == 0, "restart reused a live proof")
+    var off = ChangeLog()
+    off.lineage.dropped(8, 0, owner(), uuid, 2, diamonds(2), false, 1)
+    assert(not off.lineage.contains_death(8) and off.lineage.next_record(1) == none)
+}
+
+// Everything a player held drops, and the history takes the rows if it `reads`.
+fn full_death(log: mut ChangeLog, death: i64, reads: bool = true) {
+    for slot in 0..41 { log.lineage.dropped(death, slot, owner(), (death, i64(slot) + 1), i32.wrap(death) * 41 + slot, diamonds(9), false, death) }
+    if reads { while log.lineage.next_record(death) != none {} }
+}
+
+fn end_drops(log: mut ChangeLog, death: i64, action: DropAction, cause: i32, actor: (i64, i64)?) {
+    for slot in 0..41 {
+        let id = i32.wrap(death) * 41 + slot
+        log.lineage.observe(DropMove { action: action, entity: id, before: 9 }, (death, i64(slot) + 1), (0, 0), diamonds(9), death, cause, actor, (0, 0, 0))
+    }
+    log.lineage.settle(death, true, death)
+    log.lineage.saving()
+    log.lineage.saved(death)
+    while log.lineage.next_record(death) != none {}
+}
+
+fn page_status(log: ChangeLog, death: i64) -> Tag { return fields(log.lineage.page(death, 0, 1))["status"].copy() }
+
+// A long evening of deaths. Those that are over make room for the next, and one that's still waiting
+// for its items keeps its proof.
+fn many_deaths() {
+    var log = ledger()
+    let fine = Tag.Str(String("ok"))
+    let gap = Tag.Str(String("gap"))
+    full_death(mut log, 1)
+    end_drops(mut log, 1, DropAction.Despawn, 0, none)
+    assert(log.lineage.proof(1, 40) == 9)
+    for death in 2i64..402 {
+        full_death(mut log, death)
+        if death % 2 == 0 { end_drops(mut log, death, DropAction.Take, CAUSE_PLAYER, some(owner())) }
+        else { end_drops(mut log, death, DropAction.Unload, 0, none) }
+        assert(page_status(log, death) == fine)
+    }
+    assert(log.lineage.take_gap() == none and log.lineage.take_gap() == none, "400 deaths reset the world")
+    assert(page_status(log, 2) == gap and page_status(log, 401) == fine)
+    assert(log.lineage.page(9999, 0, 1) != log.lineage.page(2, 0, 1) and page_status(log, 9999) == Tag.Str(String("unknown")))
+    // A forgotten death gives nothing, and neither an old number nor an old identity starts it again.
+    assert(log.lineage.proof(2, 0) == 0 and not log.lineage.claim(2, 0, owner(), diamonds(9)))
+    log.lineage.made((2, 1))
+    log.lineage.dropped(2, 0, owner(), (2, 77), 5, diamonds(9), false, 500)
+    assert(not log.lineage.contains_death(2) and not log.lineage.tracks((2, 77)) and log.lineage.take_gap() == none)
+    assert(log.lineage.claim(1, 40, owner(), diamonds(9)) and not log.lineage.claim(1, 40, owner(), diamonds(9)))
+
+    // All of them may still be given back. The oldest go, each alone, and the history says so.
+    var waiting = ledger()
+    var parted = 0
+    for death in 1i64..101 {
+        for slot in 0..41 { waiting.lineage.dropped(death, slot, owner(), (death, i64(slot) + 1), i32.wrap(death) * 41 + slot, diamonds(9), false, death) }
+        while let row = waiting.lineage.next_record(death) {
+            if fields(row)["action"] == Tag.Str(String("forgotten")) {
+                parted += 1
+                assert(number(fields(row), "eligible") == 0)
+            }
+        }
+        end_drops(mut waiting, death, DropAction.Despawn, 0, none)
+    }
+    assert(waiting.lineage.take_gap() == none and parted > 0 and parted % 41 == 0)
+    assert(waiting.lineage.proof(1, 0) == 0 and page_status(waiting, 1) == gap)
+    for death in 70i64..101 { assert(waiting.lineage.claim(death, 0, owner(), diamonds(9))) }
+
+    // More at once than the history takes in. Those that don't fit go without, and no one else does.
+    var crowd = ledger()
+    for death in 1i64..101 { full_death(mut crowd, death, false) }
+    assert(crowd.lineage.take_gap() == none)
+    assert(page_status(crowd, 1) == fine and page_status(crowd, 50) == gap and page_status(crowd, 100) == gap)
+    end_drops(mut crowd, 1, DropAction.Despawn, 0, none)
+    end_drops(mut crowd, 50, DropAction.Despawn, 0, none)
+    assert(crowd.lineage.proof(1, 0) == 9 and crowd.lineage.proof(50, 0) == 0)
+}
+
+pub fn main() {
+    merged_and_split()
+    hopper_chain()
+    hopper_receipts()
+    hopper_to_chest()
+    split_mixed()
+    partial_merge()
+    capped_merges()
+    handoffs()
+    pickup_receipt()
+    mob_and_cart_slots()
+    player_to_container()
+    swapped_handoffs()
+    finished_food()
+    redrop_rejoin()
+    uncertainty()
+    storage_loss()
+    save_fence()
+    many_deaths()
+    println("death drop lineage and conservation passed")
+    println("ok")
+}

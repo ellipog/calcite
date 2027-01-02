@@ -1053,3 +1053,77 @@ int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_
 | `damage` | `f64` | Skada per ytterligare block. |
 
 Returnerar 0 vid framgång.
+
+## recovery_watch
+
+Startar eller stoppar registreringen av återställningshistorik för det här insticksprogrammet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.192 | region, global, server, live | `recovery_history` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `enabled` | `bool` | true för att börja övervaka, false för att sluta. |
+
+Returnerar 0 vid framgång.
+
+## recovery_query
+
+Köar en fråga om återställningsdata. Läs svaret med `recovery_result`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.192 | region, global, server, live | `recovery_read` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `request` | `bytes` | En namnlös NBT-sammansättning med frågans `kind` och `body`. |
+
+Resultat: `i64`. Ett begäransnummer för det här insticksprogrammet.
+
+## recovery_apply
+
+Köar en återställning med tillståndskontroll. Kräver även `world_write` och `action_audit`. För kompensation krävs dessutom `recovery_compensate`. Kontrollera resultatet med `recovery_result`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.192 | region, global, server, live | `recovery_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `request` | `bytes` | En namnlös NBT-sammansättning med åtgärdens `kind` och `body`. |
+
+Resultat: `i64`. Ett begäransnummer för det här insticksprogrammet. Att begäran har godtagits bekräftar inte i sig att något ändrats.
+
+## recovery_result
+
+Läser ett byteintervall i ett oföränderligt NBT-svar. Ger `not_found` medan svaret dröjer och `stale_handle` om begäransnumret har löpt ut eller tillhör ett annat insticksprogram.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.192 | region, global, server, live | `recovery_read` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `ticket` | `i64` | Begäransnumret som det här insticksprogrammet fick från `recovery_query` eller `recovery_apply`. |
+| `offset` | `i32` | Den första byte som ska läsas, räknat från noll. |
+| `limit` | `i32` | Antalet byte att läsa, från 1 till 1 048 576. |
+
+Resultat: `bytes`. De begärda byten fram till svarets slut. En sida som är kortare än begärt markerar slutet, även om den är på noll byte.

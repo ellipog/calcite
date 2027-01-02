@@ -1,0 +1,276 @@
+/// Entity change receipts need both the original SQLite intent and the recorded
+/// entity chunk. Exercise the two interruption points with a real saver thread.
+module test.entity_receipts
+
+import java.uuid.{Uuid}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import plugin.recovery_protocol.{recovery_encode}
+import server.entity_receipts.{EntityReceipts, entity_receipts_id, volatile_effect}
+import server.held_recovery.{HeldRequest, HeldState}
+import server.log.{Entry}
+import server.recovery_store.{Store}
+import server.recovery_tx.{recovery_status}
+import server.saving.{Save, Saving}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import storage.players.{PlayerFiles}
+import storage.regions.{RegionStorage}
+import storage.rescue.{JournalSetup, Recovery, recover}
+import storage.saved.{SavedFiles}
+import test.disconnect_journal_save.{copy_journal}
+import world.boat.{Boat}
+import world.display.{MARKER, Prop}
+import world.entities.{DeferredEntityItem, Entities}
+import world.entity_lifecycle.{LifeLedger, life_report}
+import world.pos.{ChunkPos}
+
+const WORLD: str = "minecraft:overworld"
+const FOLDER: str = "dimensions/minecraft/overworld/entities"
+const REMOVE: str = "entity/minecraft:overworld/9"
+const HELD: str = "held/minecraft:overworld/9"
+
+fn field(tag: Tag, name: str) -> Tag {
+    let Tag.Compound(fields) = tag else panic("missing result")
+    let value = fields.find(name) else panic("missing {name}")
+    return value.copy()
+}
+
+fn durability(tag: Tag, how: str, saved: i8) {
+    assert(recovery_status(tag) == "applied")
+    assert(field(tag, "saved") == Tag.Byte(saved) and field(tag, "durability") == Tag.Str(String(how)))
+    assert(field(tag, "operation") == Tag.Long(9))
+}
+
+fn loaded(data: Tag) -> EntityReceipts {
+    var root = JavaHashMap<String, Tag>()
+    root.insert("data", data.copy())
+    var book = EntityReceipts()
+    book.load(some(root), false)
+    return book
+}
+
+fn removal() {
+    var list = Entities.new()
+    list.lifecycle.active = true
+    var marker = Prop.new(MARKER, 40, 21, 0u32)
+    marker.body.x = 20.25
+    marker.body.y = 64.0
+    marker.body.z = -12.5
+    let pos = ChunkPos.containing(marker.body.x, marker.body.z)
+    let world = String(WORLD)
+    let folder = String(FOLDER)
+    let key = String(REMOVE)
+    let tag = marker.saved()
+    list.add_prop(marker)
+    list.remove(40)
+    list.lifecycle.pending[0].event_id = 1
+    list.lifecycle.pending[1].event_id = 2
+    list.lifecycle.pending[1].reason = String("recovery")
+    let before = list.lifecycle.pending[0].snapshot(world, 7)
+    let after = list.lifecycle.pending[1].snapshot(world, 7)
+    var ledger = LifeLedger { epoch: 7 }
+    ledger.record(world, list.lifecycle.pending[1].copy())
+    let value = life_report("applied", "", some(before), some(after))
+    durability(volatile_effect(value, 9), "volatile", 0)
+    let db = Store.memory()!
+    let permit = db.begin("audit", key, [1u8], [])!
+    var book = EntityReceipts()
+    assert(not book.room())
+    book.load(none, false)
+    let pending = book.record("audit", key, 9, permit, value, folder)
+    durability(pending, "pending", 0)
+    db.finish("audit", key, [1u8], recovery_encode(pending)!)!
+    let old = db.lookup("audit", key)!!
+    assert(not old.fresh and db.begin("audit", key, [2u8], [])!.conflict)
+    assert(book.chunks(folder) == [pos.pack()] and book.chunks("other").is_empty())
+    let empty = Save.Entities(folder.copy(), pos, none)
+    for mode in 0..7 {
+        var missing = EntityReceipts()
+        missing.load(none, false)
+        _ = missing.record("audit", key, 9, permit, value, folder)
+        match mode {
+            0 => {},
+            1 => missing.emitted(10, folder, pos.pack(), Save.Entities("other", pos, none), list, ledger),
+            2 => missing.emitted(10, folder, pos.pack(), Save.Entities(folder.copy(), ChunkPos { x: 0, z: 0 }, none), list, ledger),
+            3 => missing.emitted(10, folder, pos.pack(), Save.EntitiesSnap(folder.copy(), pos, Box([DeferredEntityItem.Ready(tag.copy())])), list, ledger),
+            4 => missing.emitted(10, folder, pos.pack(), empty, list, LifeLedger { epoch: 7 }),
+            5 => missing.emitted(9, folder, pos.pack(), empty, list, ledger),
+            _ => missing.interrupt(),
+        }
+        assert(missing.journal(10) == none and not missing.waiting())
+        assert(recovery_status(missing.previous("audit", key, 9, old, some(pending.copy()))) == "uncertain")
+    }
+    book.emitted(10, folder, pos.pack(), empty, list, ledger)
+    let in_journal = book.journal(10)!
+    assert(book.acknowledge(9) == none and not book.room())
+    durability(book.previous("audit", key, 9, old, some(pending.copy())), "pending", 0)
+    book.interrupt()
+    assert(book.acknowledge(11) == none and book.room())
+    assert(recovery_status(book.previous("audit", key, 9, old, some(pending.copy()))) == "uncertain")
+
+    // If the saver retains only the newest snapshot during a failed batch,
+    // the old stamp must disappear with the old chunk, even on a late ack.
+    var superseded = EntityReceipts()
+    superseded.load(none, false)
+    _ = superseded.record("audit", key, 9, permit, value, folder)
+    superseded.emitted(10, folder, pos.pack(), empty, list, ledger)
+    assert(superseded.journal(10) != none)
+    let retired = loaded(superseded.journal(11)!)
+    assert(superseded.acknowledge(11) == none)
+    assert(recovery_status(retired.previous("audit", key, 9, old, some(pending.copy()))) == "uncertain")
+
+    let recovered = loaded(in_journal)
+    durability(recovered.previous("audit", key, 9, old, some(pending.copy())), "recovered", 1)
+    assert(not recovered.contains("other", key) and not recovered.contains("audit", String(HELD)))
+    assert(recovery_status(recovered.previous("other", key, 9, old, some(pending.copy()))) == "uncertain")
+    assert(recovery_status(recovered.previous("audit", key, 9, old, none)) == "uncertain")
+    for mode in 0..3 {
+        var wrong = old.copy()
+        if mode == 0 { wrong.session += 1 }
+        if mode == 1 { wrong.digest = String("a").repeat(64) }
+        if mode == 2 { wrong.fresh = true }
+        assert(recovery_status(recovered.previous("audit", key, 9, wrong, some(pending.copy()))) == "uncertain")
+    }
+    let Tag.List(rows) = field(in_journal, "rows") else panic("rows")
+    let Tag.Compound(row) = rows[0] else panic("stamp")
+    var changed = row.copy()
+    changed.insert("checksum", Tag.Str(String("b").repeat(64)))
+    var damaged = JavaHashMap<String, Tag>()
+    damaged.insert("schema", Tag.Int(1))
+    damaged.insert("rows", Tag.List([Tag.Compound(changed)]))
+    assert(loaded(Tag.Compound(damaged.copy())).blocked)
+    damaged.insert("rows", Tag.List([rows[0].copy(), rows[0].copy()]))
+    assert(loaded(Tag.Compound(damaged)).blocked)
+    var unreadable = EntityReceipts()
+    unreadable.load(none, true)
+    assert(not unreadable.room())
+    var full = EntityReceipts()
+    full.load(none, false)
+    for n in 1..9 {
+        let another = "entity/{world}/{n}"
+        let ticket = db.begin("audit", another, [1u8], [])!
+        assert(full.room())
+        assert(recovery_status(full.record("audit", another, i64(n), ticket, value, folder)) == "applied")
+    }
+    assert(not full.room() and full.chunks(folder).len() == 1)
+    assert(recovery_status(full.record("audit", key, 9, permit, value, folder)) == "uncertain")
+    full.interrupt()
+    assert(full.room() and not full.waiting())
+    db.close()!
+}
+
+fn held(dir: String) {
+    let world = "{dir}/world"
+    let folder = String(FOLDER)
+    let key = String(HELD)
+    make_dir_all("{world}/players/data")!
+    make_dir_all("{dir}/rescue")!
+    write("{world}/level.dat", [1u8, 2u8, 3u8])!
+    let db = Store.open("{dir}/operations.db")!
+    let permit = db.begin("audit", key, [7u8], [])!
+    var list = Entities.new()
+    list.lifecycle.active = true
+    list.keep_notes(false, false, false)
+    let kind = String("minecraft:oak_chest_boat")
+    var boat = Boat.placed(1, 2, 0.5, 64.0, 0.5, 0.0f32, kind.copy())
+    let uuid = Uuid.new(boat.body.uuid.0, boat.body.uuid.1)
+    let pos = ChunkPos.containing(boat.body.x, boat.body.z)
+    boat.items[3] = some(parse_compound(#"{id:'minecraft:stone',count:2}"#)!)
+    list.add_boat(boat)
+    list.settle_held()
+    let old_tag = list.saved(1)
+    let (item, rotation, revision) = list.recovery_slot(1, 3)!
+    var request = HeldRequest { world: String(WORLD), uuid, kind, slot: 3 }
+    let state = HeldState { epoch: 7, handle: 1, registry: 2, incarnation: list.recovery_incarnation(1), revision,
+        at: list.live_place(1)!, viewers: [], stack: item, rotation }
+    request.expected = some(request.snapshot(state))
+    let value = request.receipt(state, false)
+    var live = list.lend_boat(1)!
+    live.items[3] = none
+    list.give_back_boat(live)
+    list.settle_held()
+    let ledger = LifeLedger { epoch: 7 }
+    let snapshot = Save.EntitiesSnap(folder.copy(), pos, Box([list.journal_deferred_item(1)!]))
+    let old = db.lookup("audit", key)!!
+    assert(old.receipt == none)
+    for mode in 0..3 {
+        var invalid = EntityReceipts()
+        invalid.load(none, false)
+        _ = invalid.record("audit", key, 9, permit, value, folder)
+        let stale = match mode {
+            0 => Save.Entities(folder.copy(), pos, none),
+            1 => Save.EntitiesSnap(folder.copy(), pos, Box([DeferredEntityItem.Ready(old_tag.copy())])),
+            _ => Save.EntitiesSnap(folder.copy(), pos, Box([DeferredEntityItem.Ready(list.saved(1)), DeferredEntityItem.Ready(list.saved(1))])),
+        }
+        invalid.emitted(3, folder, pos.pack(), stale, list, ledger)
+        assert(invalid.journal(3) == none)
+    }
+    var book = EntityReceipts()
+    book.load(none, false)
+    durability(book.record("audit", key, 9, permit, value, folder), "pending", 0)
+    book.emitted(3, folder, pos.pack(), snapshot, list, ledger)
+    let proof = book.journal(3)!
+    // Only the journal goes to the new world. Never finish the SQLite receipt
+    // before the simulated stop, and never rely on a shutdown or a live file.
+    let net = Net.new()!
+    var saver = Saving.start(PlayerFiles { folder: "{world}/players/data" }, world.copy(), net.waker()!, false)
+    saver.open_journal(JournalSetup { folder: "{dir}/rescue", level: "world", max_bytes: 1 << 30, id: "entity", started_ms: 1, prefix: "journal" })
+    saver.wait()
+    saver.fail_journal_syncs(1000000)
+    saver.snapshot(3, [snapshot, Save.Data(entity_receipts_id(), proof)], [], 3, some(4u64))
+    saver.wait()
+    assert(saver.take_journal_durable() == 0)
+    var refused = List<Entry>()
+    assert(SavedFiles.at("{world}/data").load(entity_receipts_id(), mut refused) == none and refused.is_empty())
+    durability(book.previous("audit", key, 9, old, none), "pending", 0)
+    saver.fail_journal_syncs(0)
+    assert(saver.catch_up())
+    let ack = saver.take_journal_durable()
+    assert(ack == 3)
+    copy_journal("{dir}/rescue", "{dir}/copy")
+    let file = book.acknowledge(ack)!
+    durability(book.previous("audit", key, 9, old, none), "journaled", 1)
+    saver.save(Save.Data(entity_receipts_id(), file))
+    saver.wait()
+    saver.clean()
+    saver.wait()
+    _ = saver.take_done()
+    db.close()!
+    let fresh = "{dir}/fresh"
+    make_dir_all(fresh.copy())!
+    write("{fresh}/level.dat", [1u8, 2u8, 3u8])!
+    var lines = List<Entry>()
+    match recover("{dir}/copy", fresh.copy(), "world", "2026-12-30_10-00-00", none, mut lines) {
+        Recovery.Done(_) => {},
+        _ => panic("no entity checkpoint"),
+    }
+    var regions = RegionStorage.new("{fresh}/{folder}", false)
+    let Tag.Compound(chunk) = regions.read(pos, mut lines)!! else panic("missing entity chunk")
+    let Tag.List(entities) = chunk.find("Entities") else panic("missing entities")
+    assert(entities.len() == 1 and entities[0].java_equals(list.saved(1)))
+    regions.close()!
+    let reopened = Store.open("{dir}/operations.db")!
+    let original = reopened.lookup("audit", key)!!
+    assert(original.session < reopened.session and original.receipt == none)
+    for path in [fresh.copy(), world.copy()] {
+        let root = SavedFiles.at("{path}/data").load(entity_receipts_id(), mut lines)
+        var restored = EntityReceipts()
+        restored.load(root, false)
+        let reply = restored.previous("audit", key, 9, original, none)
+        durability(reply, "recovered", 1)
+        assert(field(reply, "after").java_equals(field(value, "after")))
+        reopened.finalize_known("audit", key, original.digest, recovery_encode(reply)!)!
+    }
+    let replay = reopened.begin("audit", key, [7u8], [])!
+    assert(not replay.fresh and replay.receipt != none)
+    reopened.close()!
+}
+
+pub fn main() {
+    removal()
+    let dir = temp_dir()!
+    held(dir.copy())
+    remove_dir_all(dir)!
+    println("ok")
+}

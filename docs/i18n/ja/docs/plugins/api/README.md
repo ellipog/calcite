@@ -7,7 +7,7 @@ description: Calcite のプラグイン API の仕組み。呼び出し規約、
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.191。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.192。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -157,7 +157,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 
 ## 権限 {#capabilities}
 
-プラグインは `plugin.toml` で権限を要求します。既定では運営者が `plugins/capabilities.toml` で拒否していない権限が付与されますが、`ore_settings` と `pause_hold` は常にこのファイルで明示的に許可する必要があります。`require-trusted-plugins=true` の場合、要求時に付与される権限には他の操作は不要です。その他はこのファイルで明示的に許可するか、対象の権限が対応していれば `trusted-plugins` に登録します（D15、D2514）。
+プラグインは `plugin.toml` で権限を要求します。既定では運営者が `plugins/capabilities.toml` で拒否していない権限が付与されますが、`ore_settings`、`recovery_read`、`recovery_history`、`recovery_write`、`recovery_compensate` と `pause_hold` は常にこのファイルで明示的に許可する必要があります。`require-trusted-plugins=true` の場合、要求時に付与される権限には他の操作は不要です。その他はこのファイルで明示的に許可するか、対象の権限が対応していれば `trusted-plugins` に登録します（D15、D2514）。
 
 | 権限 | ビット | 要求で付与 | 許可する操作 |
 | --- | --- | --- | --- |
@@ -198,6 +198,10 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `ore_settings` | 34 | いいえ | 次回起動時に使う `calcite.properties` の鉱石設定を 4 項目変更します。`require-trusted-plugins=false` でも、信頼済みのプラグインでも、所有者の明示的な許可が必要です。 |
 | `pause_hold` | 35 | いいえ | 無人のサーバーでティックを継続します。信頼されたプラグインでも所有者の明示的な許可が必要です。拒否が優先されます。 |
 | `broadcast_filter` | 36 | いいえ | `server_broadcast` が送るシステムメッセージとその権限や宛先を読み取り、配信を制御します。厳格モードでは信頼済みのプラグインでも明示的な許可が必要です。 |
+| `recovery_read` | 37 | いいえ | 復旧用のスナップショットと復旧結果を読み取れます。どちらのモードでも、信頼済みのプラグインを含め、所有者の明示的な許可が必要です。拒否設定が優先されます。 |
+| `recovery_history` | 38 | いいえ | 確定したインベントリの変更と死亡を監視できます。どちらのモードでも、信頼済みのプラグインを含め、所有者の明示的な許可が必要です。拒否設定が優先されます。 |
+| `recovery_write` | 39 | いいえ | 現在の状態を確認してから復旧するよう要求できます。どちらのモードでも、信頼済みのプラグインを含め、所有者の明示的な許可が必要です。拒否設定が優先されます。 |
+| `recovery_compensate` | 40 | いいえ | 復旧の書き込み権限を持つプラグインが補償を行えるようにします。どちらのモードでも、信頼済みのプラグインを含め、所有者の明示的な許可が必要です。拒否設定が優先されます。 |
 
 ### 権限別インポート {#imports-by-capability}
 
@@ -236,6 +240,9 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
 | `pause_hold` | `server_pause_hold` |
+| `recovery_read` | `recovery_query`, `recovery_result` |
+| `recovery_history` | `recovery_watch` |
+| `recovery_write` | `recovery_apply` |
 
 ## エクスポート {#exports}
 

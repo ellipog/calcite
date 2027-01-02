@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Standardmäßig (`require-trusted-plugins=false`) erteilt Calcite die bekannten Berechtigungen aus `plugin.toml` mit Ausnahme von [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` und den Einträgen unter `deny` in `plugins/capabilities.toml`. Der Serverbetreiber muss `ore_settings` und `pause_hold` auch vertrauenswürdigen Plugins ausdrücklich erteilen. Für beide Berechtigungen hat `deny` Vorrang vor `grant`. Erteilt Calcite beim Start automatisch Berechtigungen, die über die neun Basisberechtigungen hinausgehen und die du noch nicht selbst erteilt hast, führt es sie im Protokoll auf.
+Standardmäßig (`require-trusted-plugins=false`) erteilt Calcite die bekannten Berechtigungen aus `plugin.toml` mit Ausnahme von [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` und den Einträgen unter `deny` in `plugins/capabilities.toml`. Alle sechs Berechtigungen muss der Betreiber auch vertrauenswürdigen Plugins ausdrücklich erteilen. Dabei hat `deny` Vorrang vor `grant`. Erteilt Calcite beim Start automatisch Berechtigungen, die über die neun Basisberechtigungen hinausgehen und die du noch nicht selbst erteilt hast, führt es sie im Protokoll auf.
 
-Mit `require-trusted-plugins=true` in `calcite.properties` aktivierst du den strengen Modus. Dann erhält ein Plugin 9 der 37 Berechtigungen auf Anfrage. Die übrigen 28 musst du in `plugins/capabilities.toml` selbst erteilen. Mit `deny` entziehst du eine Berechtigung.
+Mit `require-trusted-plugins=true` in `calcite.properties` aktivierst du den strengen Modus. Dann erhält ein Plugin 9 der 41 Berechtigungen auf Anfrage. Die übrigen 32 musst du in `plugins/capabilities.toml` selbst erteilen. Mit `deny` entziehst du eine Berechtigung.
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,16 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-Steht die ID eines Plugins in `trusted-plugins`, erhält es auch im strengen Modus alle angeforderten Berechtigungen mit elf Ausnahmen. `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `mine_as_player` und `protect_mining` musst du immer noch ausdrücklich erteilen. Das Berechtigungssystem bietet keine Sandbox für nativen Code. In der [Referenz](api/README.md#capabilities) siehst du, welche Berechtigungen Plugins auf Anfrage erhalten. Bei `require-trusted-plugins=true` kann ein Berechtigungsanbieter einen Minecraft-Befehl nur erlauben, wenn das Plugin selbst `session_op` hat. Verbietet er den Befehl, gilt das immer.
+Steht die ID eines Plugins in `trusted-plugins`, erhält es auch im strengen Modus alle angeforderten Berechtigungen mit sechzehn Ausnahmen. `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate`, `mine_as_player` und `protect_mining` musst du immer noch ausdrücklich erteilen. Das Berechtigungssystem bietet keine Sandbox für nativen Code. In der [Referenz](api/README.md#capabilities) siehst du, welche Berechtigungen Plugins auf Anfrage erhalten. Bei `require-trusted-plugins=true` kann ein Berechtigungsanbieter einen Minecraft-Befehl nur erlauben, wenn das Plugin selbst `session_op` hat. Verbietet er den Befehl, gilt das immer.
 
-Auch wenn einem Plugin eine angeforderte Berechtigung fehlt, lädt der Server es. In der Konsole siehst du, welche Berechtigungen fehlen. Für sie liefert `has_capability` den Wert false. Jede Funktion, die eine solche Berechtigung braucht, gibt `missing_capability` zurück. Würde die neue Version andere Berechtigungen erhalten, lehnt der Server das [Neuladen](reloading.md) ab. Dann musst du ihn neu starten.
+Auch wenn einem Plugin eine angeforderte Berechtigung fehlt, lädt der Server es. In der Konsole siehst du, welche Berechtigungen fehlen. Für sie liefert `has_capability` den Wert false. Jede Funktion, die eine solche Berechtigung braucht, gibt `missing_capability` zurück. Würde die neue Version andere Berechtigungen erhalten, lehnt der Server das [Neuladen](reloading.md) ab. Dann musst du ihn neu starten. Entzieht eine gültige Konfiguration Berechtigungen zur Wiederherstellung, verliert das Plugin sie beim nächsten Neuladen, auch wenn das Laden der neuen Version scheitert.
+
+Fordere in `plugin.toml` nur `recovery_read` an, wenn dein Plugin [Inventaraufnahmen lesen](inventories.md#inventory-recovery) soll. Dem Plugin `records` kann der Betreiber diese Berechtigung in `plugins/capabilities.toml` erteilen.
+
+```toml
+[plugins.records]
+grant = ["recovery_read"]
+```
 
 Deaktiviert ein Fehler ein Plugin, gelten dessen `reserved_loot`-Regeln weiter. Fehlt das Plugin oder die Freigabe oder scheitert das Laden, bleiben die Behälter ungeschützt.
 

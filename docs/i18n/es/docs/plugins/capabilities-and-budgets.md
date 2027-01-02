@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Por defecto (`require-trusted-plugins=false`), Calcite concede las capacidades conocidas de `plugin.toml` salvo [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` y las que figuran en `deny` de `plugins/capabilities.toml`. El propietario debe conceder `ore_settings` y `pause_hold` de forma explícita incluso a los plugins de confianza. Para ambas capacidades, `deny` prevalece sobre `grant`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
+Por defecto (`require-trusted-plugins=false`), Calcite concede las capacidades conocidas de `plugin.toml` salvo [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` y las que figuran en `deny` de `plugins/capabilities.toml`. El propietario debe conceder estas seis capacidades explícitamente incluso a los plugins de confianza. En estas capacidades, `deny` prevalece sobre `grant`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
 
-Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 37 capacidades se conceden solo con pedirlas, y las otras 28 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
+Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 41 capacidades se conceden solo con pedirlas, y las otras 32 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad.
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,16 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre.
+En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre.
 
-Un plugin que pide una capacidad que no se le concede se carga igualmente. La consola nombra lo que no se le concedió, `has_capability` devuelve false para ello, y cada función que lo necesita devuelve `missing_capability`. Se rechaza una [recarga](reloading.md) cuya nueva versión recibiría otras capacidades, así que el cambio requiere reiniciar.
+Un plugin que pide una capacidad que no se le concede se carga igualmente. La consola nombra lo que no se le concedió, `has_capability` devuelve false para ello, y cada función que lo necesita devuelve `missing_capability`. Se rechaza una [recarga](reloading.md) cuya nueva versión recibiría otras capacidades, así que el cambio requiere reiniciar. Si una configuración válida revoca permisos de recuperación, el plugin los pierde en su próxima recarga aunque falle la carga de la nueva versión.
+
+Para [leer instantáneas del inventario](inventories.md#inventory-recovery), solicita `recovery_read` en `plugin.toml`. El propietario puede conceder este permiso al plugin `records` en `plugins/capabilities.toml`.
+
+```toml
+[plugins.records]
+grant = ["recovery_read"]
+```
 
 Si un fallo desactiva un plugin, sus reglas de `reserved_loot` siguen vigentes. Si el plugin no está instalado, no se carga o carece de permiso, sus contenedores quedan sin protección.
 

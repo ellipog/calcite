@@ -1053,3 +1053,77 @@ int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_
 | `damage` | `f64` | Skade per blokk utover dette. |
 
 Returnerer 0 når kallet lykkes.
+
+## recovery_watch
+
+Starter eller stanser registreringen av historikk for gjenoppretting for denne pluginen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.192 | region, global, server, live | `recovery_history` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `enabled` | `bool` | true for å starte overvåkingen, false for å stoppe den. |
+
+Returnerer 0 når kallet lykkes.
+
+## recovery_query
+
+Legger en forespørsel om gjenopprettingsdata i kø. Les svaret med `recovery_result`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.192 | region, global, server, live | `recovery_read` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `request` | `bytes` | En navnløs NBT-sammensetning med `kind` og `body` for forespørselen. |
+
+Resultat: `i64`. Et forespørselsnummer for denne pluginen.
+
+## recovery_apply
+
+Legger en gjenoppretting med tilstandskontroll i kø. Krever også `world_write` og `action_audit`. Kompensasjon krever i tillegg `recovery_compensate`. Sjekk utfallet med `recovery_result`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.192 | region, global, server, live | `recovery_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `request` | `bytes` | En navnløs NBT-sammensetning med `kind` og `body` for operasjonen. |
+
+Resultat: `i64`. Et forespørselsnummer for denne pluginen. At forespørselen er godtatt, bekrefter ikke i seg selv at noe er endret.
+
+## recovery_result
+
+Leser et byteområde fra et uforanderlig NBT-svar. Gir `not_found` mens svaret er under behandling og `stale_handle` hvis forespørselsnummeret er utløpt eller tilhører en annen plugin.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.192 | region, global, server, live | `recovery_read` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `ticket` | `i64` | Forespørselsnummeret denne pluginen fikk fra `recovery_query` eller `recovery_apply`. |
+| `offset` | `i32` | Den første byten som skal leses, regnet fra null. |
+| `limit` | `i32` | Antall byte som skal leses, fra 1 til 1 048 576. |
+
+Resultat: `bytes`. De forespurte bytene fram til slutten av svaret. En kortere side enn forespurt markerer slutten, også når den er på null byte.

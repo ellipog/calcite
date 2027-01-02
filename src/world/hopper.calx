@@ -31,6 +31,7 @@ import world.block_entity_ticks.{play_song, stop_song}
 import world.block_level.{BlockLevel, ask_holder, update_output_signal}
 import world.block_use.{COMPOSTER_FILL, compost_layers_at, item_stack}
 import world.callbacks.{BLOCK_HOLDS, HolderUse}
+import world.change_log.{same_slots}
 import world.brewing.{is_reagent}
 import world.container_loot.{items_of, vehicle_loot}
 import world.containers.{chest_parts, items_at, set_book}
@@ -38,7 +39,9 @@ import world.digging.{wants_mark}
 import world.drops.{DropLevel, loot_too_deep}
 import world.furnace.{input_set}
 import world.game_events.{post_at_block}
+import world.hopper_reach.{HopperTake}
 import world.item_binding.{bound}
+import world.item_lineage.{DropGain, drop_gains}
 import world.level_writer.{UPDATE_LIMIT}
 import world.loot.{Loot, LootParams}
 import world.collision.{Aabb}
@@ -658,9 +661,13 @@ fn suck_items<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
             break
         }
         let stack = w.items[k].stack.copy() else continue
-        let left = try add_stack(f, mut level, false, p, mut me, stack, NO_SIDE, loot, hoppers)
+        let before = if w.tracing_drops { some(me.slots.copy()) } else { none }
+        let left = try add_stack(f, mut level, false, p, mut me, stack, NO_SIDE, loot, hoppers, ground_item: w.items[k].traced_uuid)
         let done = left == none
-        if w.noting and w.items[k].stack != left { w.items[k].took.push(((p.x, p.y, p.z), left.copy())) }
+        if w.noting and w.items[k].stack != left {
+            let receipt = hopper_take(level, me, before, w.items[k].stack, left)
+            w.items[k].took.push(receipt)
+        }
         w.items[k].stack = left
         w.items[k].changed = true
         if done {
@@ -682,16 +689,35 @@ fn take_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, l
         level.put_hopper_world(w)
         return false
     }
+    let tracing = w.tracing_drops
+    let ground_item = w.items[k].traced_uuid
     level.put_hopper_world(w)
     if bound(stack) { return false }
+    let before = if tracing { some(me.slots.copy()) } else { none }
     let from = me.parts[0]
-    let left = try add_stack(f, mut level, false, from, mut me, stack, NO_SIDE, shared.value, hoppers)
+    let left = try add_stack(f, mut level, false, from, mut me, stack, NO_SIDE, shared.value, hoppers, ground_item: ground_item)
     var after = level.take_hopper_world() else return false
-    if after.noting and after.items[k].stack != left { after.items[k].took.push(((from.x, from.y, from.z), left.copy())) }
+    if after.noting and after.items[k].stack != left {
+        let receipt = hopper_take(level, me, before, after.items[k].stack, left)
+        after.items[k].took.push(receipt)
+    }
     after.items[k].stack = left.copy()
     after.items[k].changed = true
     level.put_hopper_world(after)
     return left == none
+}
+
+// Notifications during add_stack can change the hopper again. Only attest to
+// individual slot increases if the published contents still match the write.
+fn hopper_take<L: BlockLevel>(level: L, me: Store, before: List<Tag?>?, original: Tag?, left: Tag?) -> HopperTake {
+    let p = me.parts[0]
+    var take = HopperTake { at: (p.x, p.y, p.z), left: left.copy() }
+    let was = before else return take
+    take.gains = some(List<DropGain>())
+    let stack = original else return take
+    let now = level.container_items(p.x, p.y, p.z, 5)
+    if same_slots(me.slots, now) { take.gains = some(drop_gains(stack, "container", was, now)) }
+    return take
 }
 
 // `getEntityContainer` at the block x, y, z (CAL-277): of the container entities alive whose boxes
@@ -803,15 +829,15 @@ fn add_item<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, le
 // time some goes in a hopper that was empty and isn't waiting longer than 8 ticks, that hopper
 // waits 8, or 7 where `from` is a hopper, `from_hopper`, that ticked no later; then `into`'s
 // `setChanged`. What's left of `stack`, none where it all went in.
-fn add_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, stack: own Tag, side: i32, loot: Loot, hoppers: Hoppers, ejecting: List<Tag?> = []) -> Tag? ! Thrown {
+fn add_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, stack: own Tag, side: i32, loot: Loot, hoppers: Hoppers, ejecting: List<Tag?> = [], ground_item: (i64, i64)? = none) -> Tag? ! Thrown {
     var left: Tag? = some(stack)
-    try move_stack(f, mut level, from_hopper, from, mut into, mut left, side, loot, hoppers, ejecting)
+    try move_stack(f, mut level, from_hopper, from, mut into, mut left, side, loot, hoppers, ejecting, ground_item)
     return left
 }
 
 // Keep the remainder with the caller. A later slot (or a comparator notified
 // after a save) can still reject pending loot after part of the stack went in.
-fn move_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, left: mut Tag?, side: i32, loot: Loot, hoppers: Hoppers, ejecting: List<Tag?> = []) ! Thrown {
+fn move_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, from_hopper: bool, from: Part, into: mut Store, left: mut Tag?, side: i32, loot: Loot, hoppers: Hoppers, ejecting: List<Tag?> = [], ground_item: (i64, i64)? = none) ! Thrown {
     if let stack = left {
         if not fits_store(into, stack, loot) {
             return
@@ -870,6 +896,14 @@ fn move_stack<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, 
             level.keep_block_entity_value(from.x, from.y, from.z, "Items", items_of(ejecting))
         }
         try save(f, mut level, into)
+        // Capture the actual write before any notification can replace it.
+        if let item = ground_item {
+            if placing and was_empty and slot == 0 and into.kind == HOPPER and over == none {
+                if let placed = into.slots[slot] {
+                    level.stored_hopper_drop(BlockPos { x: from.x, y: from.y, z: from.z }, item, placed)
+                }
+            }
+        }
         if placing {
             try set_item_changed(f, mut level, mut into, slot, none, left.take())
             left = over

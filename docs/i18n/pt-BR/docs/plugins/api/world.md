@@ -1053,3 +1053,77 @@ int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_
 | `damage` | `f64` | Dano por bloco adicional. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## recovery_watch
+
+Inicia ou interrompe o registro do histórico de recuperação deste plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.192 | region, global, server, live | `recovery_history` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `enabled` | `bool` | true para começar a acompanhar, false para parar. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## recovery_query
+
+Coloca uma consulta de recuperação na fila. Leia a resposta com `recovery_result`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.192 | region, global, server, live | `recovery_read` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `request` | `bytes` | Um composto NBT sem nome com `kind` e `body` da consulta. |
+
+Resultado: `i64`. Um número de solicitação para este plugin.
+
+## recovery_apply
+
+Coloca na fila uma recuperação com verificação do estado atual. Também exige `world_write` e `action_audit`. Para conceder uma compensação, é preciso ter também `recovery_compensate`. Confira o resultado com `recovery_result`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.192 | region, global, server, live | `recovery_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `request` | `bytes` | Um composto NBT sem nome com `kind` e `body` da operação. |
+
+Resultado: `i64`. Um número de solicitação para este plugin. A aceitação da solicitação por si só não confirma que algo mudou.
+
+## recovery_result
+
+Lê um intervalo de bytes de uma resposta NBT imutável. Retorna `not_found` enquanto a resposta estiver pendente e `stale_handle` se o número da solicitação tiver expirado ou pertencer a outro plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.192 | region, global, server, live | `recovery_read` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `ticket` | `i64` | O número de solicitação que este plugin recebeu de `recovery_query` ou `recovery_apply`. |
+| `offset` | `i32` | O primeiro byte a ler, contando a partir de zero. |
+| `limit` | `i32` | O número de bytes a ler, de 1 a 1.048.576. |
+
+Resultado: `bytes`. Os bytes solicitados até o fim da resposta. Uma página mais curta que o solicitado, mesmo com zero bytes, indica o fim.

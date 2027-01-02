@@ -49,6 +49,10 @@ export const CAPABILITIES = {
 	ore_settings: 'owner',
 	broadcast_filter: 'owner',
 	pause_hold: 'owner',
+	recovery_read: 'owner',
+	recovery_history: 'owner',
+	recovery_write: 'owner',
+	recovery_compensate: 'owner',
 } as const;
 export type Capability = keyof typeof CAPABILITIES;
 

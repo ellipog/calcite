@@ -654,6 +654,8 @@ Nos dois tipos de gerador, mudar `potentials` mantém a criatura já escolhida. 
 
 A API 1.5 adiciona `world_restore(world, plan)`, que desfaz um grupo de mudanças relacionadas, como um baú quebrado, os itens que ele derrubou e o que os jogadores pegaram deles. Ela só muda essas coisas se os blocos, os itens e os slots ainda tiverem o que o plano espera. Caso contrário, informa um conflito e não muda nada.
 
+Para [recuperar com verificação do estado](inventories.md#inventory-recovery), combine `Recovery.world` com `Recovery.set_block`, `Recovery.held` com `Recovery.set_held` ou `Recovery.entity` com `Recovery.invert_entity`. Passe o instantâneo completo. O servidor pode recusar um alvo não carregado ou uma operação inversa insegura. Verifique `status` e `durability` no recibo de cada bloco. Linhas em mundos diferentes são confirmadas de forma independente.
+
 A chamada exige `world_write` e `action_audit`, que precisa de um [`grant`](events.md#events-that-need-another-capability) do operador com `require-trusted-plugins=true`, e um handler de `"world_restore_result"`, o único lugar onde o resultado chega. Faça a chamada a partir de uma chamada de região, como um comando ou uma tarefa. Os handlers dos [eventos de registro de ações](events.md#blocks-items-and-inventories) não podem fazê-la, então guarde os registros deles com `data_write` e monte o plano a partir deles depois.
 
 O plano é um composto NBT:
@@ -677,7 +679,7 @@ O plano roda quando o próximo tick começa, no máximo 16 por tick na ordem em 
 
 - Um bloco entra em conflito se o chunk dele não está totalmente carregado (`unloaded`), se o estado ou a entidade de bloco dele não são o que o plano espera (`changed`), se ele tem um `entity` e o `state` dele não tem uma entidade de bloco que o receba (`no_block_entity`), ou se a caixa de outro plugin o recusa (`guarded`).
 - Um item entra em conflito se não há nenhum item derrubado com o UUID dele naquele mundo (`missing`), se a pilha dele não é `expect` (`changed`), ou se a caixa de outro plugin o recusa (`guarded`). Um item que se juntou a outro, entrou em um funil ou sumiu está faltando.
-- Um slot entra em conflito se o jogador dele não está online (`offline`), ou se o slot não tem `expect` (`changed`).
+- Um slot entra em conflito se o jogador dele não está online (`offline`), ou se o slot não tem `expect` (`changed`). Um UUID de jogador duplicado resulta em `ambiguous`.
 
 Se algo entra em conflito, o servidor não muda nada. Caso contrário, ele recolhe os itens, define os slots e depois define os blocos em ordem, cada um com o `entity` dele. Só quando todos estão definidos, e se os `flags` têm `BLOCK_UPDATE_NEIGHBORS`, os vizinhos deles são avisados, na mesma ordem, para que a saída de um bloco não quebre outro que o plano define, como a base de um pistão depois da cabeça. As atualizações de forma ainda acontecem quando cada bloco é definido, então um plano que remove um bloco e o que está apoiado nele deve listar primeiro o que está apoiado. Nos dois casos, cada handler de `"world_restore_result"` do plugin recebe um `record` uma vez, um tick depois o handler para o qual o orçamento do plugin não tinha mais tempo, com:
 
@@ -688,9 +690,11 @@ Se algo entra em conflito, o servidor não muda nada. Caso contrário, ele recol
 | `tick`, `time` | O tick do servidor e o horário Unix em milissegundos. |
 | `world` | O ID da dimensão. Omitido se o mundo foi descarregado. |
 | `outcome` | `"applied"` ou `"conflict"`. |
-| `conflicts` | Um composto por conflito: `kind` (`"block"`, `"item"`, `"slot"` ou `"world"`), `index` (a posição dele na lista do plano), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"no_block_entity"` ou `"guarded"`) e, para `changed`, `found`: o estado como texto, ou a entidade de bloco, a pilha ou o slot encontrados, um composto vazio se não havia nada. Vazio quando aplicado. |
+| `status` | Desde a versão 1.192, `applied`, `partial`, `failed` ou `conflict`. O campo antigo `outcome` ainda pode indicar `applied` quando alguma linha falha. |
+| `entries`, `failed_count`, `complete` | Total de entradas e número de entradas sem sucesso, ambos do tipo Int. `complete` vale Byte 1 apenas quando tudo dá certo. |
+| `conflicts` | Um composto por conflito: `kind` (`"block"`, `"item"`, `"slot"` ou `"world"`), `index` (a posição dele na lista do plano), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"ambiguous"`, `"no_block_entity"` ou `"guarded"`) e, para `changed`, `found`: o estado como texto, ou a entidade de bloco, a pilha ou o slot encontrados, um composto vazio se não havia nada. Vazio quando aplicado. |
 | `op` | Quando aplicado, o número de ação local da sessão, do mesmo contador que o `op` dos registros. |
-| `failed` | Quando aplicado, um composto por entrada que não teve efeito, com `kind`, `index` e `reason` `"failed"`: um item cuja quantidade não pôde ser definida, ou um bloco que não era o `state` dele depois que todos foram definidos, como uma TNT acesa ao ser colocada, ou cujo `entity` não carregou ou perdeu uma pilha que dava, como uma num slot que o contêiner não tem. Ausente quando todas as entradas tiveram efeito. |
+| `failed` | Quando aplicado, um composto por entrada que não teve efeito, com `kind`, `index` e `reason` `"failed"` ou `"not_applied"`: um item cuja quantidade não pôde ser definida, ou um bloco que não era o `state` dele depois que todos foram definidos, como uma TNT acesa ao ser colocada, ou cujo `entity` não carregou ou perdeu uma pilha que dava, como uma num slot que o contêiner não tem. Ausente quando todas as entradas tiveram efeito. Quando a retirada de itens falha, as linhas ignoradas recebem o motivo `not_applied`. |
 | `trimmed` | Byte 1 quando o registro passaria do limite de 1 MiB dos eventos, então o `found` de cada conflito fica de fora. |
 
 ```calx
@@ -707,9 +711,11 @@ pub struct Undo {
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
     let Tag.Compound(record) = e.fields.find("record") else return
-    let Tag.String(outcome) = record.find("outcome") else return
+    let Tag.String(status) = record.find("status") else return
+    let Tag.Byte(complete) = record.find("complete") else return
+    let Tag.Int(failures) = record.find("failed_count") else return
     let request: i64? = e.get("request")
-    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0} {status}, complete={complete}, failed={failures}")
 }
 ```
 
@@ -959,6 +965,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - O que desfaz uma edição dessas é lido e posto na fila como qualquer outro.
 
 Para conferir as alterações antes de desfazê-las, chame `row.slots()` em cada linha de `rows_in`. Cada `SlotEdit` indica o slot, a pilha a restaurar e o conteúdo esperado. O slot `-1` contém os demais dados da entidade de bloco. Se `stack` estiver vazio, o slot será esvaziado. Em `expect`, `none` aceita qualquer conteúdo e `some([])` exige que o slot esteja vazio. Linhas de outros tipos retornam uma lista vazia.
+
+Guarde cada linha de desfazer inteira, incluindo a verificação opcional da entidade de bloco. `rows_in` separa a verificação de `EditRow.data`. Passe a linha para `Edit.row` para manter as duas partes.
 
 `/guard_chests` começa a registrar, e `/give_back` desfaz o que foi movido desde então. Um slot que mudou várias vezes é definido uma só vez, pois as partes de uma edição grande andam lado a lado:
 

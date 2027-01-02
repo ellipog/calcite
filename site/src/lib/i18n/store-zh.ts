@@ -163,6 +163,10 @@ export const STORE_ZH: StoreDict = {
 		ore_settings: '更改下次启动时生效的服务器矿石隐藏设置',
 		broadcast_filter: '读取并过滤插件广播及其接收者',
 		pause_hold: '在没有玩家时保持服务器运行',
+		recovery_read: '读取恢复快照和恢复结果',
+		recovery_history: '跟踪物品栏变化和玩家死亡记录',
+		recovery_write: '请求经核验的恢复操作',
+		recovery_compensate: '发放补偿物品或经验',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

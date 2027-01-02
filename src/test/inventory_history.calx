@@ -1,0 +1,266 @@
+/// Replay the accepted state, including the middle of an A -> B -> A sequence.
+module test.inventory_history
+
+import java.uuid.{Uuid}
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import server.inventory_capture.{CaptureMenu, CaptureState}
+import server.inventory_history.{InventoryHistory, history_cell, history_delta, history_peer, invalidate_history_capture}
+import world.inventory.{EnderChest, Inventory}
+import world.menu.{Clicker, Effect, Menu, PICKUP, Slots}
+import world.player_status.{Status}
+
+fn snapshot(state: mut CaptureState, items: ItemCodecs, inv: Inventory, ender: EnderChest) -> Tag {
+    return state.capture(items, Uuid.new(1, 2), "minecraft:overworld", 7, 11, inv, ender, 0,
+        Status(), CaptureMenu(), []) ?? panic("inventory unavailable")
+}
+
+fn changes(first: Tag, second: Tag, revision: i64, peers: List<Tag> = []) -> List<Tag> {
+    let Tag.Compound(record) = history_delta(first, second, peers) else panic("missing owner revision")
+    assert(record["before_revision"] == Tag.Long(revision - 1))
+    assert(record["revision"] == Tag.Long(revision))
+    assert(record["counterparts"].java_equals(Tag.List(peers.copy())))
+    let Tag.List(rows) = record["changes"] else panic("missing changes")
+    return rows.copy()
+}
+
+fn expect(row: Tag, area: String, slot: i32, before: Tag, after: Tag) {
+    let Tag.Compound(data) = row else panic("invalid slot row")
+    assert(data["holder"] == Tag.Str(String("00000000-0000-0001-0000-000000000002")))
+    assert(data["area"] == Tag.Str(area.copy()) and data["slot"] == Tag.Int(slot))
+    assert(data["before"].java_equals(before) and data["after"].java_equals(after))
+}
+
+fn writes(items: ItemCodecs) {
+    var owner = CaptureState()
+    var inv = Inventory.empty()
+    var ender = EnderChest.empty()
+    let empty = Tag.Compound(JavaHashMap<String, Tag>())
+    let stack = parse_compound(#"{id:"minecraft:stone",count:2}"#)!
+    let one = parse_compound(#"{id:"minecraft:stone",count:1}"#)!
+    let first = snapshot(mut owner, items, inv, ender)
+    assert(history_delta(first, first) == some(Tag.End))
+    var chest = List<Tag>()
+    history_cell(mut chest, "block:0:0:0:chest", "container", 17, stack, one)
+    let Tag.Compound(transfer) = history_delta(first, first, chest)! else panic("discarded chest throw")
+    assert(transfer["before_revision"] == transfer["revision"])
+    assert(transfer["changes"] == Tag.List([]) and transfer["counterparts"] == Tag.List(chest.copy()))
+    var conflicting = first.copy()
+    if let Tag.Compound(m) = mut conflicting { m["selected"] = Tag.Int(8) }
+    assert(history_delta(first, conflicting, chest) == none)
+    // A refused menu simulation is never adopted. The plugin's own write is.
+    var discarded = inv.copy()
+    discarded.set_slot(0, 0, some(one.copy()))
+    assert(history_delta(first, snapshot(mut owner, items, inv, ender)) == some(Tag.End))
+    inv.set_slot(0, 0, some(stack.copy()))
+    let second = snapshot(mut owner, items, inv, ender)
+    inv.set_slot(0, 0, none)
+    let third = snapshot(mut owner, items, inv, ender)
+    let add = changes(first, second, 2)
+    let remove = changes(second, third, 3)
+    assert(add.len() == 1 and remove.len() == 1)
+    expect(add[0], "slots", 0, empty, stack)
+    expect(remove[0], "slots", 0, stack, empty)
+    assert(history_delta(first, third) == none)
+    assert(history_delta(third, second) == none)
+
+    inv.set_slot(100, 0, some(one.copy()))
+    inv.set_slot(99, 0, some(stack.copy()))
+    ender.set(26, some(stack.copy()))
+    let fourth = snapshot(mut owner, items, inv, ender)
+    let gain = changes(third, fourth, 4)
+    assert(gain.len() == 3)
+    expect(gain[0], "slots", 36, empty, one)
+    expect(gain[1], "slots", 40, empty, stack)
+    expect(gain[2], "ender", 26, empty, stack)
+    let rev = ender.revision
+    ender.set_all([])
+    assert(ender.revision > rev)
+    let fifth = snapshot(mut owner, items, inv, ender)
+    expect(changes(fourth, fifth, 5)[0], "ender", 26, stack, empty)
+
+    let data = parse_compound(#"{id:"minecraft:shulker_box",count:1,components:{"minecraft:container":[{slot:3,item:{id:"minecraft:stone",count:7}}]}}"#)!
+    let nested = items.copied_stack(data) else panic("bad nested stack")
+    inv.set_slot(12, 0, some(nested.copy()))
+    let sixth = snapshot(mut owner, items, inv, ender)
+    expect(changes(fifth, sixth, 6)[0], "slots", 12, empty, nested)
+}
+
+fn menus(items: ItemCodecs) {
+    var owner = CaptureState()
+    var inv = Inventory.empty()
+    let ender = EnderChest.empty()
+    let empty = Tag.Compound(JavaHashMap<String, Tag>())
+    let stack = parse_compound(#"{id:"minecraft:diamond",count:2}"#)!
+    assert(history_peer(items, none) and history_peer(items, some(stack.copy())))
+    assert(not history_peer(items, some(Tag.Int(5))))
+    let first = snapshot(mut owner, items, inv, ender)
+    inv.set_menu_slot(1, some(stack.copy()))
+    owner.menu_changed()
+    let top = CaptureMenu { name: "crafting", settled: false, cursor: some(stack.copy()),
+        deposits: [none, some(stack.copy())] }
+    let second = owner.capture(items, Uuid.new(1, 2), "minecraft:overworld", 7, 11, inv, ender, 0,
+        Status(), top, [stack.copy()]) ?? panic("menu unavailable")
+    let rows = changes(first, second, 2)
+    assert(rows.len() == 4)
+    expect(rows[0], "crafting", 0, empty, stack)
+    expect(rows[1], "deposits", 1, empty, stack)
+    expect(rows[2], "pending_returns", 0, empty, stack)
+    expect(rows[3], "cursor", 0, empty, stack)
+    owner.menu_changed()
+    let third = snapshot(mut owner, items, inv, ender)
+    let returned = changes(second, third, 3)
+    assert(returned.len() == 3)
+    expect(returned[0], "deposits", 1, stack, empty)
+    expect(returned[1], "pending_returns", 0, stack, empty)
+    expect(returned[2], "cursor", 0, stack, empty)
+    var peers = List<Tag>()
+    history_cell(mut peers, "block:1:2:3:9", "container", 4, stack, empty)
+    history_cell(mut peers, "block:1:2:3:9", "container", 5, empty, empty)
+    assert(peers.len() == 1)
+    inv.set_slot(3, 0, some(stack.copy()))
+    let fourth = snapshot(mut owner, items, inv, ender)
+    expect(changes(third, fourth, 4, peers)[0], "slots", 3, empty, stack)
+}
+
+fn continuity(items: ItemCodecs) {
+    var owner = CaptureState()
+    let inv = Inventory.empty()
+    let ender = EnderChest.empty()
+    let first = snapshot(mut owner, items, inv, ender)
+    let xp = Status { xp_level: 7, xp_progress: 0.625f32, xp_total: 4 }
+    var unseen = owner.copy()
+    unseen.observe_xp(xp)
+    unseen.observe_xp(Status())
+    assert(unseen.xp_pending)
+    let restored = snapshot(mut unseen, items, inv, ender)
+    assert(not unseen.xp_pending and changes(first, restored, 2).is_empty())
+    let second = owner.capture(items, Uuid.new(1, 2), "minecraft:overworld", 7, 11, inv, ender, 8,
+        xp, CaptureMenu(), []) ?? panic("experience unavailable")
+    let rows = changes(first, second, 2)
+    assert(rows.len() == 2)
+    expect(rows[0], "selected", 0, Tag.Int(0), Tag.Int(8))
+    expect(rows[1], "xp", 0, parse_compound(#"{level:0,progress:0f,total:0}"#)!,
+        parse_compound(#"{level:7,progress:0.625f,total:4}"#)!)
+    for key in ["schema", "data_version", "registry_version", "session", "epoch", "world", "uuid", "revision", "slots", "xp_total"] {
+        var missing = second.copy()
+        if let Tag.Compound(fields) = mut missing { _ = fields.remove(String(key)) }
+        assert(history_delta(first, missing) == none)
+    }
+    var stale = second.copy()
+    if let Tag.Compound(fields) = mut stale { fields["session"] = Tag.Long(99) }
+    assert(history_delta(first, stale) == none)
+    var rewritten = first.copy()
+    if let Tag.Compound(fields) = mut rewritten { fields["menu_generation"] = Tag.Long(31) }
+    assert(history_delta(first, rewritten) == none)
+    var partial = second.copy()
+    if let Tag.Compound(fields) = mut partial { fields["slots"] = Tag.List([]) }
+    assert(history_delta(first, partial) == none)
+}
+
+fn owner_gaps(items: ItemCodecs) {
+    let alex_id = Uuid.new(1, 2)
+    let steve_id = Uuid.new(3, 4)
+    let inv = Inventory.empty()
+    let ender = EnderChest.empty()
+    var alex = InventoryHistory()
+    var steve = InventoryHistory()
+    var state = CaptureState()
+    var other = CaptureState()
+    let before = snapshot(mut state, items, inv, ender)
+    let stale = state.copy()
+    let their = other.capture(items, steve_id, "minecraft:overworld", 8, 11, inv, ender, 0,
+        Status(), CaptureMenu(), []) else panic("second player unavailable")
+    assert(alex.start(51, 0) and steve.start(52, 0))
+    assert(alex.accept(alex_id, 7, state, before, 50))
+    assert(steve.accept(steve_id, 8, other, their, 50))
+
+    // A failed capture leaves the old cached comparison intact until the
+    // history owner invalidates it. No intermediate state may release it.
+    var invalid = inv.copy()
+    invalid.set_slot(0, 0, some(parse_compound(#"{id:"minecraft:stone",count:0}"#)!))
+    assert(state.capture(items, alex_id, "minecraft:overworld", 7, 11, invalid, ender, 0,
+        Status(), CaptureMenu(), []) == none)
+    alex.interrupt(55)
+    invalidate_history_capture(mut state)
+    assert(state.last == none and state.epoch == 0 and state.revision == 0)
+    assert(alex.stalled and alex.last == none and alex.epoch == stale.epoch and alex.revision == stale.revision)
+    assert(not alex.start(50, 0) and not alex.start(50, 55))
+    assert(not alex.accept(alex_id, 7, stale, before, 50))
+    assert(not alex.accept(alex_id, 7, other, their, 50))
+    assert(steve.accept(steve_id, 8, other, their, 50))
+    assert(steve.history_epoch == 52 and steve.gap_id == 0 and alex.stalled)
+    var gap = JavaHashMap<String, Tag>()
+    alex.stamp(mut gap, alex_id)
+    assert(gap["uuid"] == Tag.Str(alex_id.to_string()))
+    assert(gap["gap_id"] == Tag.Long(55) and gap["history_epoch"] == Tag.Long(55))
+
+    // A successful internal observation, even on a fresh connection, is
+    // insufficient until a watcher gets the matching settled public image.
+    var rejoined = InventoryHistory()
+    assert(not rejoined.start(50, 55) and rejoined.stalled)
+    let open = CaptureMenu { name: "chest", settled: false }
+    let waiting = state.capture(items, alex_id, "minecraft:overworld", 7, 11, inv, ender, 0,
+        Status(), open, []) else panic("open inventory unavailable")
+    assert(not alex.accept(alex_id, 7, state, waiting, 50))
+    let fresh = snapshot(mut state, items, inv, ender)
+    assert(alex.stalled and state.epoch != stale.epoch and history_delta(before, fresh) == none)
+    assert(not alex.accept(alex_id, 8, state, fresh, 50))
+    assert(not alex.accept(steve_id, 7, state, fresh, 50))
+    assert(not alex.accept(alex_id, 7, state, waiting, 50))
+    assert(alex.accept(alex_id, 7, state, fresh, 50))
+    assert(not alex.stalled and alex.epoch == state.epoch and alex.revision == state.revision)
+    assert(rejoined.stalled)
+    var next = CaptureState()
+    let joined = next.capture(items, alex_id, "minecraft:overworld", 9, 11, inv, ender, 0,
+        Status(), CaptureMenu(), []) else panic("new session unavailable")
+    assert(not rejoined.accept(alex_id, 9, state, fresh, 50))
+    assert(rejoined.accept(alex_id, 9, next, joined, 50))
+    assert(rejoined.history_epoch == 55 and rejoined.gap_id == 55)
+
+    // A second reader of the same healthy image preserves the shared
+    // history coordinates. Subsequent records still identify the gap.
+    alex.inventory = 91
+    assert(alex.accept(alex_id, 7, state, fresh, 50))
+    assert(alex.inventory == 91 and alex.history_epoch == 55 and alex.gap_id == 55)
+    var resumed = JavaHashMap<String, Tag>()
+    alex.stamp(mut resumed, alex_id)
+    assert(resumed["history_epoch"] == gap["history_epoch"] and resumed["gap_id"] == gap["gap_id"])
+    alex.interrupt(63)
+    assert(not alex.start(70, 0) and alex.stalled and alex.gap_id == 63)
+}
+
+// A syntactically valid callback reply can still be rejected by the menu.
+fn stacked_pair_history(items: ItemCodecs) {
+    let one = parse_compound(#"{id:"minecraft:stone",count:1}"#)!
+    let two = parse_compound(#"{id:"minecraft:stone",count:2}"#)!
+    let over = parse_compound(#"{id:"minecraft:stone",count:65}"#)!
+    var view = Slots { inv: Inventory.empty() }
+    view.inv.set_menu_slot(36, some(two.copy()))
+    var menu = Menu()
+    var fx = List<Effect>()
+    view.stacked = some((some(one.copy()), some(one.copy())))
+    assert(menu.click(mut view, items, Clicker {}, 36, 0, PICKUP, mut fx))
+    assert(view.stacked_applied and view.inv.menu_slot(36) == some(one.copy()) and menu.carried == some(one.copy()))
+    view.stacked = some((some(one.copy()), some(one.copy())))
+    assert(menu.click(mut view, items, Clicker {}, 36, 0, PICKUP, mut fx))
+    assert(not view.stacked_applied)
+    view.stacked = some((some(one.copy()), none))
+    assert(menu.click(mut view, items, Clicker {}, 36, 0, PICKUP, mut fx))
+    assert(view.stacked_applied and menu.carried == none)
+    view.stacked = some((some(over), some(two.copy())))
+    assert(menu.click(mut view, items, Clicker {}, 36, 0, PICKUP, mut fx))
+    assert(not view.stacked_applied and view.inv.menu_slot(36) == some(one) and menu.carried == none)
+}
+
+pub fn main() {
+    let items = ItemCodecs.new(Shared(Registries { synced: [], builtin: builtin_registries() }))
+    writes(items)
+    menus(items)
+    continuity(items)
+    owner_gaps(items)
+    stacked_pair_history(items)
+    println("ok")
+}

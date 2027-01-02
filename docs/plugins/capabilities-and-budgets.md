@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-By default (`require-trusted-plugins=false`), Calcite grants the known capabilities in `plugin.toml` except [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` and those listed under `deny` in `plugins/capabilities.toml`. The owner must explicitly grant `ore_settings` and `pause_hold` even to a trusted plugin. For both capabilities `deny` wins over `grant`. When a plugin is automatically granted elevated capabilities (outside the 9 basic ones and not already granted by the operator), Calcite logs them at startup.
+By default (`require-trusted-plugins=false`), Calcite grants the known capabilities in `plugin.toml` except [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` and those listed under `deny` in `plugins/capabilities.toml`. All six require an explicit owner grant, even for trusted plugins. For these capabilities `deny` takes precedence over `grant`. When a plugin is automatically granted elevated capabilities (outside the 9 basic ones and not already granted by the operator), Calcite logs them at startup.
 
-Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 37 capabilities are granted on request, and the other 28 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
+Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 41 capabilities are granted on request, and the other 32 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability.
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,16 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does.
+In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does.
 
-A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart.
+A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart. When a valid policy withdraws recovery permissions, the plugin loses them on its next reload, even if loading the replacement fails.
+
+For [read-only inventory snapshots](inventories.md#inventory-recovery), request `recovery_read` in `plugin.toml`. The owner can grant it to the plugin named `records` in `plugins/capabilities.toml`.
+
+```toml
+[plugins.records]
+grant = ["recovery_read"]
+```
 
 If a fault disables a plugin, its `reserved_loot` rules stay in force. A plugin that is missing, fails to load or lacks the grant leaves its containers unprotected.
 

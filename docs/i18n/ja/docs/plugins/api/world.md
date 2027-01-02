@@ -1053,3 +1053,77 @@ int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_
 | `damage` | `f64` | 安全距離を超えた分のブロックごとのダメージ。 |
 
 成功時は 0 を返します。
+
+## recovery_watch
+
+このプラグイン用の復旧履歴の記録を開始または停止します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.192 | region, global, server, live | `recovery_history` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `enabled` | `bool` | 監視を開始するには true、停止するには false を指定します。 |
+
+成功時は 0 を返します。
+
+## recovery_query
+
+復旧に関する問い合わせをキューに追加します。応答は `recovery_result` で読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.192 | region, global, server, live | `recovery_read` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `request` | `bytes` | 問い合わせの `kind` と `body` を含む無名の NBT 複合タグ。 |
+
+結果: `i64`. このプラグイン用のチケット。
+
+## recovery_apply
+
+現在の状態を確認してから実行する復旧要求をキューに追加します。`world_write` と `action_audit` も必要です。補償にはさらに `recovery_compensate` が必要です。結果は `recovery_result` で確認してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.192 | region, global, server, live | `recovery_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `request` | `bytes` | 操作の `kind` と `body` を含む無名の NBT 複合タグ。 |
+
+結果: `i64`. このプラグイン用のチケット。要求が受理されただけでは、変更が確定したとは限りません。
+
+## recovery_result
+
+内容が変わらない NBT 応答から指定したバイト範囲を読み取ります。応答がまだなければ `not_found`、チケットが期限切れか別のプラグインのものなら `stale_handle` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.192 | region, global, server, live | `recovery_read` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `ticket` | `i64` | このプラグインが `recovery_query` または `recovery_apply` から受け取ったチケット。 |
+| `offset` | `i32` | 読み取りを開始するバイトの位置。先頭は 0 です。 |
+| `limit` | `i32` | 読み取るバイト数。1 から 1,048,576 まで。 |
+
+結果: `bytes`. 要求したバイト列を応答の末尾まで返します。0 バイトの場合も含め、ページが要求した長さより短ければ末尾です。

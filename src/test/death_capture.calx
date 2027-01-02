@@ -1,0 +1,263 @@
+/// Confirmed deaths carry immutable slots and a later, separately linked
+/// settlement. A plugin replacement is never a receipt for the original.
+module test.death_capture
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import server.death_capture.{MobRewards, death_drop, DeathCapture, DeathKey, bounded_death, death_equipment, death_uuid}
+
+fn key(id: i64) -> DeathKey {
+    return DeathKey { death: id, epoch: 3, owner: (1i64, 2i64), world: "minecraft:overworld" }
+}
+
+fn item(n: i32) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("id", Tag.Str("minecraft:stone"))
+    fields.insert("count", Tag.Int(n))
+    return Tag.Compound(fields)
+}
+
+fn empty() -> Tag {
+    return Tag.Compound(JavaHashMap<String, Tag>())
+}
+
+fn image() -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    var slots = List<Tag>()
+    for _ in 0usize..41 { slots.push(empty()) }
+    slots[1] = item(13)
+    slots[5] = item(13)
+    slots[36] = item(1)
+    slots[39] = item(2)
+    slots[40] = item(3)
+    fields.insert("slots", Tag.List(slots))
+    fields.insert("uuid", death_uuid((1i64, 2i64)))
+    fields.insert("world", Tag.Str("minecraft:overworld"))
+    fields.insert("session", Tag.Long(11))
+    fields.insert("epoch", Tag.Long(20))
+    fields.insert("registry_version", Tag.Long(3))
+    fields.insert("menu_generation", Tag.Long(8))
+    fields.insert("selected", Tag.Int(5))
+    fields.insert("xp_level", Tag.Int(22))
+    fields.insert("xp_total", Tag.Int(7))
+    fields.insert("xp_progress", Tag.Float(0.375f32))
+    fields.insert("cursor", item(6))
+    fields.insert("crafting", Tag.List([empty(), item(4), empty(), empty()]))
+    fields.insert("deposits", Tag.List([empty(), item(8)]))
+    fields.insert("pending_returns", Tag.List([item(9)]))
+    return Tag.Compound(fields)
+}
+
+fn start(id: i64, keeps: bool = false) -> DeathCapture {
+    let audit = DeathCapture.begin(key(id), image(), 8, keeps, 4, 1000) else panic("missing pre-loss capture")
+    return audit
+}
+
+fn source(row: JavaHashMap<String, Tag>, area: String, slot: i32, want: String) {
+    let Tag.List(cells) = row[area] else panic("missing outcomes")
+    var found = 0
+    for cell in cells {
+        let Tag.Compound(fields) = cell else panic("bad outcome")
+        if fields["slot"] != Tag.Int(slot) { continue }
+        assert(fields["outcome"] == Tag.Str(want.copy()))
+        found += 1
+    }
+    assert(found == 1)
+}
+
+fn loss_and_respawn() {
+    var audit = start(91)
+    audit.note(36, item(1), "bound")
+    audit.note(39, item(2), "vanished")
+    audit.taken(1, item(13))
+    audit.taken(5, item(13))
+    audit.taken(40, item(3))
+    assert(audit.inserted(0, item(13), "dropped", some((4i64, 7i64))) == 1)
+    assert(audit.inserted(1, item(13), "refused", none) == 5)
+    assert(audit.inserted(2, item(3), "dropped", some((4i64, 8i64))) == 40)
+    let spawned = parse_compound(String(#"{amount:7,outcome:"spawned"}"#))!
+    let merged = parse_compound(String(#"{amount:3,outcome:"merged"}"#))!
+    let refused = parse_compound(String(#"{amount:2,outcome:"refused"}"#))!
+    audit.rewards([spawned, merged, refused], 13)
+    let (record, unconfirmed) = audit.confirm(empty())
+    var pending = unconfirmed
+    let Tag.Compound(row) = record else panic("bad record")
+    assert(row["phase"] == Tag.Str("confirmed") and row["death"] == Tag.Long(91))
+    assert(row["before"].java_equals(image()) and row["after"].java_equals(empty()))
+    assert(row["xp_reward"] == Tag.Int(13) and row["xp_emitted"] == Tag.Long(10))
+    assert(row["xp_merged"] == Tag.Long(3) and row["xp_refused"] == Tag.Long(2))
+    assert(row["xp_unknown"] == Tag.Long(1))
+    source(row, "losses", 1, "dropped")
+    source(row, "losses", 5, "refused")
+    source(row, "losses", 36, "bound")
+    source(row, "losses", 39, "vanished")
+    source(row, "losses", 40, "dropped")
+    source(row, "late", 41, "pending")
+    let Tag.List(drops) = row["drops"] else panic("missing drops")
+    let Tag.Compound(first) = drops[0] else panic("missing first drop")
+    let Tag.Compound(second) = drops[1] else panic("missing second drop")
+    assert(first["slot"] == Tag.Int(1) and first["uuid"] == death_uuid((4i64, 7i64)))
+    assert(first["count"] == Tag.Int(13) and first["stack"].java_equals(item(13)))
+    assert(not second.contains("uuid"))
+    assert(pending.returned(41, 8, item(6), "dropped", some((8i64, 1i64))))
+    assert(pending.returned(43, 8, item(4), "returned", none))
+    assert(not pending.returned(47, 9, item(8), "dropped", some((8i64, 2i64))))
+    assert(not pending.complete(false))
+    let Tag.Compound(done) = pending.finish(image(), empty(), false, 5, 1050) else panic("missing settlement")
+    assert(done["phase"] == Tag.Str("settled") and done["death"] == row["death"])
+    assert(done["xp_outcome"] == Tag.Str("reset"))
+    source(done, "late", 41, "dropped")
+    source(done, "late", 43, "returned")
+    source(done, "late", 47, "unknown")
+    source(done, "late", -3, "pending_return")
+}
+
+fn uncertain() {
+    var audit = start(92)
+    audit.taken(1, item(13))
+    audit.taken(5, item(13))
+    audit.replace()
+    assert(audit.inserted(0, item(13), "dropped", some((4i64, 9i64))) == -1)
+    let (record, _) = audit.confirm(empty())
+    let Tag.Compound(row) = record else panic("missing record")
+    source(row, "losses", 1, "unknown")
+    source(row, "losses", 5, "unknown")
+    source(row, "drops", -1, "dropped")
+    assert(row["rewritten"] == Tag.Byte(1i8))
+    var changed = start(93)
+    changed.taken(40, item(2))
+    changed.taken(41, item(6))
+    assert(changed.inserted(0, item(2), "dropped", some((4i64, 10i64))) == -1)
+    assert(changed.inserted(1, item(6), "dropped", some((4i64, 11i64))) == -1)
+    let (other, _) = changed.confirm(empty())
+    let Tag.Compound(bad) = other else panic("missing unmatched record")
+    assert(bad["unmatched"] == Tag.Byte(1i8))
+    source(bad, "losses", 40, "unknown")
+    var invalid = start(98)
+    invalid.taken(1, item(13))
+    invalid.taken(1, item(13))
+    assert(invalid.inserted(0, item(13), "dropped", none) == -1)
+    assert(invalid.inserted(1, item(13), "dropped", some((4i64, 11i64))) == -1)
+    let (_, ineligible) = invalid.confirm(empty())
+    assert(not ineligible.eligible)
+}
+
+fn keeps_and_identity() {
+    assert(death_equipment(1) == 40 and death_equipment(2) == 36 and death_equipment(5) == 39)
+    assert(death_equipment(0) == -1 and death_equipment(6) == -1)
+    assert(DeathCapture.begin(key(0), image(), 8, true, 4, 1000) == none)
+    var stale = key(2)
+    stale.owner = (1i64, 3i64)
+    assert(DeathCapture.begin(stale, image(), 8, true, 4, 1000) == none)
+    assert(DeathCapture.begin(key(3), empty(), 8, true, 4, 1000) == none)
+    let keep = start(94, true)
+    let (record, pending) = keep.confirm(image())
+    let Tag.Compound(row) = record else panic("missing keep record")
+    source(row, "losses", 40, "kept")
+    assert(pending.eligible and not pending.complete(false))
+    let Tag.Compound(done) = pending.finish(image(), image(), true, 5, 1050) else panic("missing keep settlement")
+    assert(done["xp_outcome"] == Tag.Str("retained"))
+    let Tag.Compound(gap) = key(95).gap("disconnect_before_respawn", 4, 1000) else panic("missing gap")
+    assert(gap["death"] != row["death"] and gap["tick"] == row["tick"])
+    assert(gap["phase"] == Tag.Str("gap") and not gap.contains("before"))
+}
+
+fn replay_budget_and_credit() {
+    let Tag.Compound(body) = image() else panic("missing image")
+    var before = body
+    before.insert("cursor", empty())
+    before.insert("crafting", Tag.List([empty(), empty(), empty(), empty()]))
+    before.insert("deposits", Tag.List([]))
+    before.insert("pending_returns", Tag.List([]))
+    var slots = List<Tag>()
+    for _ in 0usize..41 { slots.push(empty()) }
+    var after = before.copy()
+    after.insert("slots", Tag.List(slots.copy()))
+    slots[7] = item(5)
+    before.insert("slots", Tag.List(slots))
+    var audit = DeathCapture.begin(key(96), Tag.Compound(before.copy()), 8, false, 6, 1100) else panic("missing loss")
+    audit.taken(7, item(5))
+    assert(audit.inserted(0, item(5), "dropped", some((4i64, 13i64))) == 7)
+    let (record, pending) = audit.confirm(Tag.Compound(after.copy()))
+    assert(pending.complete(false) and not pending.complete(true))
+    var bytes = List<u8>()
+    record.write_any(mut bytes)!
+    assert(bounded_death(record.copy(), bytes.len() - 1) == none)
+    let exact = bounded_death(record.copy(), bytes.len()) else panic("valid death rejected")
+    assert(exact.java_equals(record))
+    var duplicate = DeathCapture.begin(key(97), Tag.Compound(before.copy()), 8, false, 6, 1100) else panic("missing death")
+    duplicate.taken(7, item(5))
+    assert(duplicate.inserted(0, item(5), "dropped", some((4i64, 14i64))) == 7)
+    let (_, retained) = duplicate.confirm(Tag.Compound(before))
+    assert(not retained.complete(false))
+}
+
+fn exact_components() {
+    let Tag.Compound(raw) = image() else panic("missing image")
+    var body = raw
+    let bag = parse_compound(String(#"{id:"minecraft:bundle",components:{"minecraft:bundle_contents":[{id:"minecraft:emerald",count:4}]}}"#))!
+    let changed = parse_compound(String(#"{id:"minecraft:bundle",components:{"minecraft:bundle_contents":[{id:"minecraft:emerald",count:3}]}}"#))!
+    var slots = List<Tag>()
+    for _ in 0usize..41 { slots.push(empty()) }
+    slots[3] = bag.copy()
+    body.insert("slots", Tag.List(slots))
+    let before = Tag.Compound(body)
+    var audit = DeathCapture.begin(key(99), before.copy(), 8, false, 6, 1100) else panic("missing bundle")
+    audit.taken(3, bag)
+    assert(audit.inserted(0, changed, "dropped", some((6i64, 7i64))) == -1)
+    let (record, pending) = audit.confirm(empty())
+    let Tag.Compound(row) = record else panic("missing death")
+    assert(row["before"].java_equals(before))
+    source(row, "losses", 3, "unknown")
+    assert(not pending.eligible)
+}
+
+fn checked_rewards(batch: MobRewards, receipts: List<Tag>, complete: bool) {
+    let Tag.Compound(row) = batch.receipt(receipts) else panic("mob receipt")
+    assert(row["death_event"].java_equals(Tag.Long(97)))
+    assert(row["epoch"].java_equals(Tag.Long(3)))
+    assert(row.contains("rewards") == complete)
+    let want = if complete { String("recorded") } else { String("unknown") }
+    assert(row["status"].java_equals(Tag.Str(want)))
+}
+
+// A synthetic receipt is evidence of validation only. Never infer drops
+// from an equal stack elsewhere, or XP ownership from a merged orb.
+fn mob_rewards() {
+    assert(MobRewards.begin(0, 3, 0, 1, 1, 0) == none)
+    assert(MobRewards.begin(97, 0, 0, 1, 1, 0) == none)
+    assert(MobRewards.begin(97, 3, 3, 0, 2, 0) == none)
+    assert(MobRewards.begin(97, 3, 0, 2, 1, 0) == none)
+    assert(MobRewards.begin(97, 3, 0, 513, 513, 0) == none)
+    assert(MobRewards.begin(97, 3, 0, 512, 512, 0) != none)
+    assert(MobRewards.begin(97, 3, 0, 1, 1, 1) == none)
+    let batch = MobRewards.begin(97, 3, 1, 1, 3, 3) else panic("window")
+    assert(not batch.owns(0) and batch.owns(1) and batch.owns(2) and not batch.owns(3))
+    let lost = death_drop("loot", -1, item(2), "refused", none)
+    let unknown = death_drop("loot", -1, item(2), "unknown", none)
+    let no_id = death_drop("loot", -1, item(2), "dropped", none)
+    let merged = parse_compound(#"{outcome:"merged",amount:3}"#)!
+    let refused = parse_compound(#"{outcome:"refused",amount:3}"#)!
+    let wrong = parse_compound(#"{outcome:"merged",amount:2}"#)!
+    let extra = parse_compound(#"{outcome:"merged",amount:3,uuid:"unexpected"}"#)!
+    checked_rewards(batch, [lost.copy(), merged.copy()], true)
+    checked_rewards(batch, [lost.copy(), refused], true)
+    checked_rewards(batch, [lost.copy()], false)
+    checked_rewards(batch, [merged.copy(), lost.copy()], false)
+    checked_rewards(batch, [lost.copy(), wrong], false)
+    checked_rewards(batch, [lost, extra], false)
+    checked_rewards(batch, [unknown, merged.copy()], false)
+    checked_rewards(batch, [no_id, merged.copy()], false)
+    let xp = MobRewards.begin(97, 3, 4, 0, 5, 3) else panic("xp only")
+    checked_rewards(xp, [merged], true)
+}
+
+pub fn main() {
+    mob_rewards()
+    loss_and_respawn()
+    uncertain()
+    keeps_and_identity()
+    replay_budget_and_credit()
+    exact_components()
+    println("ok")
+}

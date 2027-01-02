@@ -1,0 +1,445 @@
+/// Isolated request parsing and barrier contracts. Dispatch through both runtimes is tested
+/// separately against a real server.
+module test.recovery_queue
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{
+    STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_MISSING_CAPABILITY,
+    STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE,
+}
+import plugin.recovery_protocol.{
+    COMPENSATE_ACCESS, HISTORY_ACCESS, PAGE_LIMIT, READ_ACCESS, WRITE_ACCESS,
+    RecoveryJob, RecoveryOwner, RecoveryQueue, RecoveryRequest, recovery_decode, recovery_encode, recovery_features,
+}
+import server.link.{Link}
+import server.recovery.{RecoverySaves, RecoveryState}
+import std.net.{Net}
+
+fn data(text: String) -> List<u8> {
+    return recovery_encode(parse_compound(text)!)!
+}
+
+fn bad(text: String, writing: bool = false) {
+    let err(code) = RecoveryRequest.parse(data(text), writing) else panic("accepted bad request")
+    assert(code == STATUS_BAD_ARGUMENT)
+}
+
+fn envelope() {
+    let auth = recovery_features(WRITE_ACCESS)
+    let Tag.Compound(grants) = auth else panic("features")
+    assert(grants["write"] == Tag.Byte(1))
+    assert(grants["compensate"] == Tag.Byte(0))
+    assert(grants["history"] == Tag.Byte(0))
+    let q = RecoveryRequest.parse(data(#"{kind:capabilities,body:{}}"#), false)!
+    assert(q.required == READ_ACCESS)
+    let history = RecoveryRequest.parse(data(#"{kind:history,body:{limit:2}}"#), false)!
+    assert(history.required == HISTORY_ACCESS)
+    let x = RecoveryRequest.parse(data(#"{kind:world,operation:12L,body:{world:'minecraft:the_end'}}"#), true)!
+    assert(x.key == "world/minecraft:the_end/12")
+    let receipt = RecoveryRequest.parse(data(#"{kind:receipt,operation:12L,body:{kind:world,world:'minecraft:the_end'}}"#), false)!
+    assert(x.key == receipt.key and x.required == WRITE_ACCESS and receipt.required == READ_ACCESS)
+    let account = RecoveryRequest.parse(data(#"{kind:player,operation:44L,compensation:1b,body:{uuid:'00000000-0000-0001-0000-000000000002',mode:grant,join:1b}}"#), true)!
+    assert(account.required == (COMPENSATE_ACCESS | HISTORY_ACCESS) and account.write and account.join)
+    let Tag.Compound(adjusted) = account.body()! else panic("body")
+    assert(not adjusted.contains("uuid"))
+    assert(adjusted["operation"] == Tag.Long(44))
+    assert(adjusted["compensation"] == Tag.Byte(1))
+    bad(#"{kind:inventory,body:{uuid:'00000000-0000-0000-0000-000000000000'}}"#)
+    bad(#"{kind:inventory,body:{uuid:bad}}"#)
+    bad(#"{kind:history,operation:1L,body:{}}"#)
+    bad(#"{kind:player,body:{}}"#)
+    bad(#"{kind:inventory,operation:1L,body:{uuid:bad}}"#, true)
+    bad(#"{kind:entity,operation:12L,body:{world:w,operation:13L}}"#, true)
+    bad(#"{kind:world,operation:12L,compensation:1b,body:{world:w}}"#, true)
+    bad(#"{kind:entity,operation:0L,body:{world:w}}"#, true)
+    bad(#"{kind:held,operation:2,body:{world:w}}"#, true)
+    bad(#"{kind:receipt,operation:12L,body:{kind:player,world:w}}"#)
+    bad(#"{kind:unknown,body:{}}"#)
+    var trailing = data(#"{kind:history,body:{}}"#)
+    trailing.push(0)
+    let err(extra) = RecoveryRequest.parse(trailing, false) else panic("trailing data")
+    assert(extra == STATUS_BAD_LAYOUT)
+    var large = List<u8>()
+    for _ in 0..(PAGE_LIMIT + 1) { large.push(0) }
+    let err(quota) = RecoveryRequest.parse(large, false) else panic("oversized request")
+    assert(quota == STATUS_BUDGET_EXCEEDED)
+}
+
+fn access() {
+    var q = RecoveryQueue()
+    let who = RecoveryOwner { index: 0, epoch: 1, id: "first" }
+    let ticket = q.window(0, 1, "first").first
+    let req = RecoveryRequest { ticket, required: HISTORY_ACCESS }
+    let job = RecoveryJob { owner: who, request: req }
+    q.pending.push(job.copy())
+    var page = List<u8>()
+    assert(q.window(0, 1, "first").result(HISTORY_ACCESS, ticket, 0, 2, mut page) == STATUS_NOT_FOUND)
+    assert(q.window(1, 1, "second").result(HISTORY_ACCESS, ticket, 0, 2, mut page) == STATUS_STALE_HANDLE)
+    q.pending.clear()
+    q.reply(job, [10, 20, 30])
+    assert(q.window(0, 2, "first").result(HISTORY_ACCESS, ticket, 0, 2, mut page) == STATUS_STALE_HANDLE)
+    assert(q.window(0, 1, "second").result(HISTORY_ACCESS, ticket, 0, 2, mut page) == STATUS_STALE_HANDLE)
+    let frame = q.window(0, 1, "first")
+    assert(frame.result(READ_ACCESS, ticket, 0, 3, mut page) == STATUS_MISSING_CAPABILITY)
+    assert(frame.result(HISTORY_ACCESS, ticket, -1, 3, mut page) == STATUS_BAD_ARGUMENT)
+    assert(frame.result(HISTORY_ACCESS, ticket, 0, 0, mut page) == STATUS_BAD_ARGUMENT)
+    assert(frame.result(HISTORY_ACCESS, ticket, 0, 1048577, mut page) == STATUS_BAD_ARGUMENT)
+    assert(frame.result(HISTORY_ACCESS, ticket, 4, 1, mut page) == STATUS_BAD_ARGUMENT)
+    assert(page.is_empty())
+    assert(frame.result(HISTORY_ACCESS, ticket, 0, 2, mut page) == STATUS_OK and page == [10, 20])
+    page.clear()
+    assert(frame.result(HISTORY_ACCESS, ticket, 2, 2, mut page) == STATUS_OK and page == [30])
+    page.clear()
+    assert(frame.result(HISTORY_ACCESS, ticket, 3, 2, mut page) == STATUS_OK and page.is_empty())
+    for _ in 0..1200 { q.advance() }
+    assert(q.window(0, 1, "first").result(HISTORY_ACCESS, ticket, 0, 2, mut page) == STATUS_STALE_HANDLE)
+    q.reply(job, [1])
+    q.invalidate()
+    let current = q.window(0, 1, "first")
+    assert(current.first > ticket and current.replies.is_empty())
+}
+
+fn owners() {
+    var state = RecoveryState()
+    assert(state.ready(none))
+    let a = RecoveryOwner { index: 0, epoch: 1, id: "a" }
+    let b = RecoveryOwner { index: 1, epoch: 1, id: "b" }
+    state.subscribe(a, true)!
+    let event = state.next_id()
+    assert(state.since["a"] < event)
+    state.append("inventory_change", parse_compound(#"{slot:1}"#)!)
+    state.flush()
+    state.subscribe(b, true)!
+    assert(state.since["b"] >= event)
+    let root = parse_compound(#"{}"#)!
+    let Tag.Compound(first) = state.page("a", root)! else panic("history page")
+    let Tag.List(arows) = first.find("rows") else panic("history rows")
+    assert(arows.len() == 1)
+    let Tag.Compound(second) = state.page("b", root)! else panic("second page")
+    let Tag.List(brows) = second.find("rows") else panic("second rows")
+    assert(brows.is_empty())
+    assert(match state.page("a", parse_compound(#"{ack:9999L}"#)!) { ok(_) => false, err(_) => true })
+    assert(match state.page("b", parse_compound(#"{limit:0}"#)!) { ok(_) => false, err(_) => true })
+    let j = RecoveryJob { owner: a.copy(), request: RecoveryRequest.parse(data(#"{kind:held,operation:92L,body:{world:sample}}"#), true)! }
+    assert(state.begin(j)!.fresh)
+    assert(not state.begin(j)!.fresh)
+    assert(state.lookup(j)!!.receipt == none)
+    let final = parse_compound(#"{status:applied}"#)!
+    assert(state.finish(j, final))
+    let saved = state.lookup(j)!!
+    assert(recovery_decode(saved.receipt!)! == final)
+    state.append("gap", root)
+    state.flush()
+    assert(state.interrupted)
+    state.restart_epoch()
+    assert(state.epoch > event and state.waiting.contains("b"))
+    state.subscribe(b, false)!
+    assert(not state.watching("b") and not state.waiting.contains("b"))
+    state.close()
+    assert(state.store == none and not state.failed)
+}
+
+// The desktop test also runs on systems that cannot pass sockets.
+fn sealed_handoff() {
+    var idle = RecoveryState()
+    assert(idle.ready(none) and not idle.carrying_profiles())
+    idle.seal()
+    assert(not idle.carrying_profiles())
+    var state = RecoveryState()
+    assert(state.ready(none))
+    let reader = RecoveryOwner { index: 0, epoch: 1, id: "one" }
+    state.subscribe(reader, true)!
+    let r = RecoveryRequest.parse(data(#"{kind:player,operation:44L,compensation:1b,body:{uuid:'00000000-0000-0001-0000-000000000002',mode:grant,join:1b}}"#), true)!
+    let pending = RecoveryJob { owner: reader.copy(), request: r, activation: state.since["one"] }
+    state.joins.push(pending.copy())
+    assert(state.carrying_profiles() and state.same_watch(pending))
+    state.seal()
+    state.seal()
+    assert(state.carrying_profiles() and state.resume.len() == 1 and state.resume[0].id == "one")
+    assert(state.owners.is_empty() and state.store == none and state.joins.is_empty())
+    assert(not state.same_watch(pending) and not state.ready(none))
+    state.failed = true
+    assert(not state.carrying_profiles())
+    state.failed = false
+    assert(state.carrying_profiles())
+    state.close()
+    state.close()
+    assert(not state.carrying_profiles() and state.resume.is_empty())
+}
+
+fn watchers() {
+    var state = RecoveryState()
+    assert(state.ready(none))
+    let a = RecoveryOwner { index: 0, epoch: 1, id: "one" }
+    let b = RecoveryOwner { index: 1, epoch: 1, id: "two" }
+    state.subscribe(a, true)!
+    state.subscribe(b, true)!
+    let uuid = String("00000000-0000-0001-0000-000000000002")
+    let r = RecoveryRequest.parse(data(#"{kind:player,operation:44L,compensation:1b,body:{uuid:'00000000-0000-0001-0000-000000000002',mode:grant,join:1b}}"#), true)!
+    let j = RecoveryJob { owner: a.copy(), request: r.copy(), activation: state.since["one"] }
+    assert(state.same_watch(j))
+    state.joins.push(j.copy())
+    state.subscribe(a, false)!
+    assert(state.joins.is_empty() and not state.same_watch(j))
+    state.subscribe(a, true)!
+    assert(not state.same_watch(j))
+    var other = j.copy()
+    other.activation = state.since["one"]
+    assert(state.same_watch(other))
+    state.joins.push(other.copy())
+    state.append("inventory_gap", parse_compound(#"{uuid:'00000000-0000-0001-0000-000000000002',gap_id:6L}"#)!)
+    assert(state.joins.is_empty() and not state.same_watch(other))
+    state.flush()
+    let root = parse_compound(#"{}"#)!
+    // Only the returning reader must acknowledge the time it was away.
+    let Tag.Compound(stopped) = state.page("one", root)! else panic("no return page")
+    assert(stopped["status"] == Tag.Str("gap") and stopped["missed"] == Tag.Long(i64.MAX))
+    assert(stopped["through"] == Tag.Long(0))
+    let Tag.List(absent) = stopped.find("rows") else panic("no return rows")
+    assert(absent.is_empty())
+    let Tag.Compound(resumed) = state.page("one", parse_compound(#"{ack:0L}"#)!)! else panic("no resumption")
+    assert(resumed["status"] == Tag.Str("gap") and resumed["missed"] == Tag.Long(0))
+    let Tag.List(after) = resumed.find("rows") else panic("no first rows")
+    assert(after.len() == 1)
+    let Tag.Compound(page) = state.page("two", root)! else panic("gap page")
+    assert(page["status"] == Tag.Str("gap") and page["missed"] == Tag.Long(0))
+    assert(state.inventory_gap(uuid) == 6)
+    state.accept_inventory("one", "another")
+    assert(state.inventory_gap(uuid) == 6 and not state.same_watch(other))
+    state.accept_inventory("one", uuid)
+    assert(state.inventory_gap(uuid) == 0 and state.same_watch(other))
+    assert(not state.needs_inventory("one", uuid) and state.needs_inventory("two", uuid))
+    state.append("inventory_peer", parse_compound(#"{uuid:'00000000-0000-0001-0000-000000000002'}"#)!)
+    state.flush()
+    for id in ["one", "two"] {
+        let Tag.Compound(stream) = state.page(String(id), root)! else panic("reader")
+        let Tag.List(records) = stream.find("rows") else panic("missing records")
+        assert(records.len() == 2)
+        let Tag.Compound(first) = records[0] else panic("missing interruption")
+        assert(first["kind"] == Tag.Str("inventory_gap") and first["needs_baseline"] == Tag.Byte(1))
+        let Tag.Compound(peer) = records[1] else panic("missing peer")
+        assert(peer["kind"] == Tag.Str("inventory_peer"))
+        assert(peer.contains("needs_baseline") == (id == "two"))
+    }
+    state.accept_inventory("two", uuid)
+    assert(not state.needs_inventory("two", uuid))
+    state.joins.push(other.copy())
+    state.restart_epoch()
+    assert(state.joins.is_empty() and not state.same_watch(other))
+    state.close()
+}
+
+fn delayed() {
+    var state = RecoveryState()
+    assert(state.ready(none))
+    let who = RecoveryOwner { index: 1, epoch: 1, id: "first" }
+    let uuid = String("00000000-0000-0001-0000-000000000002")
+    let request = RecoveryRequest.parse(data(#"{kind:player,operation:53L,body:{uuid:'00000000-0000-0001-0000-000000000002'}}"#), true)!
+    let j = RecoveryJob { owner: who, request }
+    let expected = String("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert(match state.begin(j) { ok(_) => false, err(_) => true })
+    let intent = recovery_encode(Tag.Str(expected.copy()))!
+    assert(state.begin(j, intent)!.fresh)
+    assert(state.finish(j, parse_compound(#"{status:uncertain,operation:53L}"#)!))
+    assert(state.lookup(j)!!.receipt == none)
+    let stale = parse_compound(#"{status:committed,operation:53L,plugin:first,uuid:'00000000-0000-0001-0000-000000000002',digest:'1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'}"#)!
+    assert(not state.reconcile_player("first", uuid, stale))
+    assert(state.lookup(j)!!.receipt == none)
+    let saved = parse_compound(#"{status:committed,operation:53L,plugin:first,uuid:'00000000-0000-0001-0000-000000000002',digest:'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'}"#)!
+    assert(not state.reconcile_player("other", uuid, saved))
+    assert(state.reconcile_player("first", uuid, saved))
+    assert(state.reconcile_player("first", uuid, saved))
+    assert(not state.begin(j, intent)!.fresh)
+    assert(recovery_decode(state.lookup(j)!!.receipt!)! == saved)
+    state.close()
+}
+
+fn full_row(state: mut RecoveryState, part: u8) -> i64 {
+    let db = mut state.store else panic("missing store")
+    return db.append([part; 1048576])!
+}
+
+fn retention_fence() {
+    var state = RecoveryState()
+    assert(state.ready(none))
+    let a = RecoveryOwner { index: 0, epoch: 1, id: "one" }
+    let b = RecoveryOwner { index: 1, epoch: 1, id: "two" }
+    state.subscribe(a, true)!
+    state.subscribe(b, true)!
+    let r = RecoveryRequest.parse(data(#"{kind:player,operation:44L,compensation:1b,body:{uuid:'00000000-0000-0001-0000-000000000002',mode:grant,join:1b}}"#), true)!
+    let slow = RecoveryJob { owner: a, request: r.copy(), activation: state.since["one"] }
+    let fast = RecoveryJob { owner: b, request: r, activation: state.since["two"] }
+    let alex = slow.request.target.copy()
+    let steve = String("00000000-0000-0001-0000-000000000003")
+    let image = some(String("settled"))
+    assert(not state.observed_join("one", alex, image))
+    state.remember_join("one", alex, image)
+    state.remember_join("two", alex, image)
+    assert(state.observed_join("one", alex, image) and state.observed_join("two", alex, image))
+    state.joins.push(slow.copy())
+    state.joins.push(fast.copy())
+    assert(state.same_watch(slow) and state.same_watch(fast))
+    // Each page is 1 MiB, so the 33rd advances the 32 MiB window.
+    let first = full_row(mut state, 1)
+    assert(state.baseline("two")! == first)
+    for _ in 0..32 {
+        _ = full_row(mut state, 2)
+        state.flush()
+    }
+    assert(not state.same_watch(slow) and state.same_watch(fast))
+    if let db = mut state.store {
+        let gap = db.read("one", 0, 1)!
+        assert(gap.missed != 0 and gap.through == first)
+        db.ack("one", gap.through)!
+    } else { panic("missing store") }
+    assert(not state.same_watch(slow))
+    _ = state.baseline("one")!
+    assert(not state.same_watch(slow) and state.same_watch(fast))
+    assert(state.joins.len() == 1 and state.joins[0].owner.id == "two")
+    var renewed = slow.copy()
+    renewed.activation = state.since["one"]
+    assert(renewed.activation > fast.activation and state.same_watch(renewed))
+    state.remember_join("one", steve, image)
+    assert(not state.observed_join("one", alex, image))
+    assert(state.observed_join("one", steve, image) and state.observed_join("two", alex, image))
+    state.remember_join("one", alex, some(String("newer")))
+    assert(not state.observed_join("one", alex, image))
+    assert(state.observed_join("one", alex, some(String("newer"))))
+    state.remember_join("one", alex, none)
+    assert(not state.observed_join("one", alex, some(String("newer"))))
+    state.subscribe(slow.owner, false)!
+    state.subscribe(slow.owner, true)!
+    assert(not state.observed_join("one", steve, image))
+    assert(state.observed_join("two", alex, image))
+    state.restart_epoch()
+    assert(not state.observed_join("two", alex, image))
+    state.close()
+}
+
+fn recent_captures() {
+    var state = RecoveryState()
+    assert(state.ready(none))
+    let a = RecoveryOwner { index: 0, epoch: 1, id: "one" }
+    let b = RecoveryOwner { index: 1, epoch: 1, id: "two" }
+    state.subscribe(a, true)!
+    state.subscribe(b, true)!
+    let image = some(String("seen"))
+    state.remember_join("two", "1", image)
+    for i in 0..2048 { state.remember_join("one", "{i}", image) }
+    state.remember_join("one", "0", image)
+    state.remember_join("one", "2048", image)
+    assert(state.observed_join("one", "0", image) and state.observed_join("one", "2048", image))
+    assert(not state.observed_join("one", "1", image) and state.observed_join("two", "1", image))
+    state.append("inventory_gap", parse_compound(#"{uuid:'0',gap_id:123L}"#)!)
+    assert(not state.observed_join("one", "0", image))
+    assert(state.observed_join("two", "1", image))
+    state.close()
+    assert(not state.observed_join("two", "1", image))
+}
+
+// One plugin that asks for a lot loses its own oldest results, and no other's.
+fn separate_replies() {
+    var q = RecoveryQueue()
+    let a = RecoveryOwner { index: 0, epoch: 1, id: "a" }
+    let b = RecoveryOwner { index: 1, epoch: 1, id: "b" }
+    var page = List<u8>()
+    for n in 1..4 { q.reply(RecoveryJob { owner: a.copy(), request: RecoveryRequest { ticket: i64(n), required: READ_ACCESS } }, [1]) }
+    for n in 1..201 { q.reply(RecoveryJob { owner: b.copy(), request: RecoveryRequest { ticket: 100 + i64(n), required: READ_ACCESS } }, [2]) }
+    let first = q.window(0, 1, "a")
+    let second = q.window(1, 1, "b")
+    assert(first.replies.len() == 3 and second.replies.len() == 32)
+    for n in 1..4 { assert(first.result(READ_ACCESS, i64(n), 0, 1, mut page) == STATUS_OK) }
+    assert(second.replies[0].ticket == 269 and second.result(READ_ACCESS, 268, 0, 1, mut page) == STATUS_STALE_HANDLE)
+}
+
+fn answered(q: mut RecoveryQueue, index: usize, ticket: i64, bytes: usize) {
+    var body = List<u8>()
+    for _ in 0..bytes { body.push(7) }
+    let owner = RecoveryOwner { index, epoch: 1, id: "p{index}" }
+    q.reply(RecoveryJob { owner, request: RecoveryRequest { ticket, required: READ_ACCESS } }, body)
+}
+
+fn kept_replies(q: mut RecoveryQueue, index: usize) -> usize { return q.window(index, 1, "p{index}").replies.len() }
+
+// Many plugins together stay within one limit too, and the busiest gives way, by number or by size.
+fn shared_replies() {
+    var q = RecoveryQueue()
+    answered(mut q, 0, 1, 1)
+    for n in 1..33 { for index in 1usize..9 { answered(mut q, index, i64(n), 1) } }
+    var all = 0usize
+    for index in 0usize..9 { all += kept_replies(mut q, index) }
+    assert(all == 128, "{all} replies are kept")
+    assert(kept_replies(mut q, 0) == 1)
+    for index in 1usize..9 { assert(kept_replies(mut q, index) >= 15) }
+
+    var big = RecoveryQueue()
+    answered(mut big, 0, 1, 1000)
+    for n in 1..4 { answered(mut big, 1, i64(n), 8388608) }
+    // The big one's first goes, then there's room again and nothing else does.
+    answered(mut big, 2, 1, 8388608)
+    assert(kept_replies(mut big, 0) == 1 and kept_replies(mut big, 1) == 2 and kept_replies(mut big, 2) == 1)
+    assert(big.window(1, 1, "p1").replies[0].ticket == 2)
+    answered(mut big, 2, 2, 10)
+    assert(kept_replies(mut big, 1) == 2 and kept_replies(mut big, 2) == 2)
+}
+
+// An answer is for every save before its question, and a disk that's slow or refuses never holds the tick.
+fn player_saves() {
+    var saves = RecoverySaves()
+    assert(not saves.wants())
+    let first = saves.note()
+    assert(saves.wants() and not saves.settled(first))
+    let slow = Receiver<bool>()
+    var said = slow.sender()
+    saves.ask(slow)
+    let second = saves.note()
+    saves.tick()
+    assert(not saves.settled(first) and not saves.wants())
+    said.send(true)
+    saves.tick()
+    assert(saves.settled(first) and not saves.settled(second) and saves.wants())
+    let refused = Receiver<bool>()
+    var refusal = refused.sender()
+    saves.ask(refused)
+    refusal.send(false)
+    saves.tick()
+    assert(not saves.settled(second) and not saves.wants(), "it's asked again only later")
+    for _ in 0..20 { saves.tick() }
+    assert(saves.wants())
+    let last = Receiver<bool>()
+    var good = last.sender()
+    saves.ask(last)
+    good.send(true)
+    saves.tick()
+    assert(saves.settled(second) and not saves.wants())
+}
+
+// A replay has no disk, so what a recorded server with one was told has to come from its log.
+fn recorded() {
+    for disk in [false, true] {
+        let net = Net.new()!
+        var live = Link.live(net)
+        assert(live.recovers(disk))
+        var taped = Link.record(Net.new()!)
+        assert(taped.recovers(disk) == not disk)
+        var replay = Link.replay(taped.take_log())!
+        assert(replay.recovers(false) == not disk)
+    }
+}
+
+pub fn main() {
+    recorded()
+    separate_replies()
+    shared_replies()
+    player_saves()
+    recent_captures()
+    sealed_handoff()
+    watchers()
+    retention_fence()
+    delayed()
+    envelope()
+    access()
+    owners()
+    println("ok")
+}

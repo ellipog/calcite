@@ -1053,3 +1053,77 @@ int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_
 | `damage` | `f64` | Schaden pro Block danach. |
 
 Gibt bei Erfolg 0 zurück.
+
+## recovery_watch
+
+Startet oder beendet die Aufzeichnung des Wiederherstellungsverlaufs für dieses Plugin.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.192 | region, global, server, live | `recovery_history` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `enabled` | `bool` | true zum Starten, false zum Beenden. |
+
+Gibt bei Erfolg 0 zurück.
+
+## recovery_query
+
+Reiht eine Abfrage zur Wiederherstellung ein. Lies die Antwort mit `recovery_result`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.192 | region, global, server, live | `recovery_read` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `request` | `bytes` | Ein namenloser NBT-Verbund mit `kind` und `body` der Abfrage. |
+
+Ergebnis: `i64`. Ein Ticket für dieses Plugin.
+
+## recovery_apply
+
+Reiht eine Wiederherstellung mit Zustandsprüfung ein. Erfordert auch `world_write` und `action_audit`. Für Entschädigungen ist zusätzlich `recovery_compensate` nötig. Prüfe das Ergebnis mit `recovery_result`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.192 | region, global, server, live | `recovery_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `request` | `bytes` | Ein namenloser NBT-Verbund mit `kind` und `body` des Vorgangs. |
+
+Ergebnis: `i64`. Ein Ticket für dieses Plugin. Die Annahme der Anfrage allein bestätigt noch keine Änderung.
+
+## recovery_result
+
+Liest einen Bytebereich einer unveränderlichen NBT-Antwort. Gibt `not_found` zurück, solange die Antwort aussteht, und `stale_handle`, wenn das Ticket abgelaufen ist oder einem anderen Plugin gehört.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.192 | region, global, server, live | `recovery_read` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `ticket` | `i64` | Das Ticket, das dieses Plugin von `recovery_query` oder `recovery_apply` erhalten hat. |
+| `offset` | `i32` | Das erste zu lesende Byte, ab null gezählt. |
+| `limit` | `i32` | Die Anzahl der zu lesenden Bytes, 1 bis 1.048.576. |
+
+Ergebnis: `bytes`. Die angeforderten Bytes bis zum Ende der Antwort. Eine kürzere Seite, auch eine mit null Byte, markiert das Ende.

@@ -168,6 +168,10 @@ export const STORE_ES: StoreDict = {
 		ore_settings: 'Cambia cómo se ocultan los minerales en el servidor a partir del próximo inicio',
 		broadcast_filter: 'Lee y filtra los anuncios de plugins y sus destinatarios',
 		pause_hold: 'Mantiene los ticks del servidor cuando no hay jugadores',
+		recovery_read: 'Lee instantáneas y resultados de recuperación',
+		recovery_history: 'Registra cambios de inventario y muertes de jugadores',
+		recovery_write: 'Solicita restauraciones con comprobaciones previas',
+		recovery_compensate: 'Concede objetos o experiencia de compensación',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

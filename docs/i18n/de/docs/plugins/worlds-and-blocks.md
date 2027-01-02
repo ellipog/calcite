@@ -654,6 +654,8 @@ Bei beiden Spawner-Arten bleibt die bereits ausgewählte Kreatur erhalten, wenn 
 
 Seit API 1.5 kannst du mit `world_restore(world, plan)` zusammengehörige Änderungen rückgängig machen. So kannst du etwa eine zerstörte Truhe mitsamt den herausgefallenen und den bereits von Spielern aufgesammelten Gegenständen wiederherstellen. Der Server führt den Plan nur aus, wenn Blöcke, Gegenstände und Inventarplätze noch den erwarteten Zustand haben. Andernfalls meldet er einen Konflikt und ändert nichts.
 
+Für eine [Wiederherstellung mit Zustandsprüfung](inventories.md#inventory-recovery) kombiniere `Recovery.world` mit `Recovery.set_block`, `Recovery.held` mit `Recovery.set_held` oder `Recovery.entity` mit `Recovery.invert_entity`. Übergib die vollständige Momentaufnahme. Der Server kann ungeladene Ziele oder eine unsichere Umkehrung ablehnen. Prüfe bei jedem Blockbeleg `status` und `durability`. Zeilen in verschiedenen Welten werden unabhängig voneinander übernommen.
+
 Du brauchst `world_write` und `action_audit`. Für Letzteres brauchst du eine [Freigabe](events.md#events-that-need-another-capability) des Serverbetreibers, wenn `require-trusted-plugins=true` gilt. Registriere außerdem einen Handler für `"world_restore_result"`, denn nur dort erhältst du das Ergebnis. Starte die Wiederherstellung aus einem Regionsaufruf, etwa einem Befehl oder einer Aufgabe. Aus den Handlern der [Ereignisse zur Aktionsprotokollierung](events.md#blocks-items-and-inventories) ist das nicht möglich. Speichere ihre Datensätze mit `data_write` und erstelle daraus später den Plan.
 
 Der Plan ist ein NBT-Compound mit folgenden Schlüsseln.
@@ -677,7 +679,7 @@ Der Server arbeitet die Pläne ab Beginn des nächsten Ticks in der Reihenfolge 
 
 - Bei einem Block entsteht ein Konflikt, wenn sein Chunk nicht vollständig geladen ist (`unloaded`), sein Zustand oder seine Blockentität von der Erwartung abweicht (`changed`), für die angegebene `entity` im Zielzustand `state` keine Blockentität vorgesehen ist (`no_block_entity`) oder ein Schutzbereich eines anderen Plugins die Änderung verbietet (`guarded`).
 - Bei einem Gegenstand entsteht ein Konflikt, wenn in dieser Welt kein fallengelassener Gegenstand mit seiner UUID existiert (`missing`), sein Stapel von `expect` abweicht (`changed`) oder ein Schutzbereich eines anderen Plugins die Änderung verbietet (`guarded`). Als fehlend gilt auch ein Gegenstand, der mit einem anderen Stapel verschmolzen ist, in einem Trichter gelandet ist oder nicht mehr in der Welt liegt, weil seine Zeit abgelaufen ist.
-- Bei einem Inventarplatz entsteht ein Konflikt, wenn der Spieler nicht online ist (`offline`) oder der Inhalt von `expect` abweicht (`changed`).
+- Bei einem Inventarplatz entsteht ein Konflikt, wenn der Spieler nicht online ist (`offline`) oder der Inhalt von `expect` abweicht (`changed`). Eine doppelte Spieler-UUID ergibt `ambiguous`.
 
 Schon bei einem einzigen Konflikt ändert der Server nichts. Andernfalls entnimmt er die Gegenstände, aktualisiert die Inventarplätze und setzt dann die Blöcke der Reihe nach, jeweils mit ihrer `entity`. Erst wenn alle Blöcke gesetzt sind, benachrichtigt er in derselben Reihenfolge die Nachbarblöcke, sofern `BLOCK_UPDATE_NEIGHBORS` gesetzt ist. So zerstört das Entfernen eines Blocks keinen anderen Block des Plans, etwa die Kolbenbasis nach dem Entfernen des Kolbenkopfs. Die Blockform wird weiterhin bei jedem Setzen aktualisiert. Entfernst du einen Block samt dem, was darauf steht, führe deshalb den oberen Block zuerst auf. In beiden Fällen erhält jeder Handler des Plugins für `"world_restore_result"` genau einmal einen `record`. Reicht das Budget des Plugins für einen Handler nicht mehr aus, erhält dieser das Ergebnis einen Tick später.
 
@@ -688,9 +690,11 @@ Schon bei einem einzigen Konflikt ändert der Server nichts. Andernfalls entnimm
 | `tick`, `time` | Der Server-Tick und die Unix-Zeit in Millisekunden. |
 | `world` | Die Dimensions-ID. Entfällt, wenn die Welt entladen wurde. |
 | `outcome` | `"applied"` oder `"conflict"`. |
-| `conflicts` | Ein Compound pro Konflikt mit `kind` (`"block"`, `"item"`, `"slot"` oder `"world"`), `index` (Position in der Liste des Plans) und `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"no_block_entity"` oder `"guarded"`). Bei `changed` enthält `found` den vorgefundenen Zustand als Text oder die vorgefundene Blockentität, den Stapel oder den Inventarplatz. Wurde nichts gefunden, ist das Compound leer. Bei ausgeführtem Plan ist die Konfliktliste leer. |
+| `status` | Seit 1.192 `applied`, `partial`, `failed` oder `conflict`. Das ältere Feld `outcome` kann auch bei fehlgeschlagenen Zeilen `applied` enthalten. |
+| `entries`, `failed_count`, `complete` | Anzahl aller Einträge und der erfolglosen Einträge, jeweils Int. `complete` ist nur bei vollständigem Erfolg Byte 1. |
+| `conflicts` | Ein Compound pro Konflikt mit `kind` (`"block"`, `"item"`, `"slot"` oder `"world"`), `index` (Position in der Liste des Plans) und `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"ambiguous"`, `"no_block_entity"` oder `"guarded"`). Bei `changed` enthält `found` den vorgefundenen Zustand als Text oder die vorgefundene Blockentität, den Stapel oder den Inventarplatz. Wurde nichts gefunden, ist das Compound leer. Bei ausgeführtem Plan ist die Konfliktliste leer. |
 | `op` | Bei ausgeführtem Plan die sitzungsinterne Aktionsnummer aus demselben Zähler wie `op` in den Protokolleinträgen. |
-| `failed` | Bei ausgeführtem Plan ein Compound pro fehlgeschlagenem Eintrag mit `kind`, `index` und `reason` mit dem Wert `"failed"`. Das betrifft Gegenstände, deren Anzahl sich nicht setzen ließ, sowie Blöcke, die nach Abschluss aller Änderungen nicht den Zustand `state` hatten, etwa sofort gezündetes TNT. Auch wenn sich die `entity` nicht laden ließ oder ein übergebener Stapel verloren ging, etwa weil der Behälter den angegebenen Platz nicht hat, erscheint hier ein Eintrag. Das Feld entfällt, wenn alle Einträge erfolgreich waren. |
+| `failed` | Bei ausgeführtem Plan ein Compound pro fehlgeschlagenem Eintrag mit `kind`, `index` und `reason` mit dem Wert `"failed"` oder `"not_applied"`. Das betrifft Gegenstände, deren Anzahl sich nicht setzen ließ, sowie Blöcke, die nach Abschluss aller Änderungen nicht den Zustand `state` hatten, etwa sofort gezündetes TNT. Auch wenn sich die `entity` nicht laden ließ oder ein übergebener Stapel verloren ging, etwa weil der Behälter den angegebenen Platz nicht hat, erscheint hier ein Eintrag. Das Feld entfällt, wenn alle Einträge erfolgreich waren. Scheitert das Abziehen von Gegenständen, erhalten übersprungene Zeilen den Grund `not_applied`. |
 | `trimmed` | Byte mit dem Wert 1, wenn der Datensatz die Ereignisgrenze von 1 MiB überschreiten würde. In diesem Fall entfällt `found` bei allen Konflikten. |
 
 ```calx
@@ -707,9 +711,11 @@ pub struct Undo {
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
     let Tag.Compound(record) = e.fields.find("record") else return
-    let Tag.String(outcome) = record.find("outcome") else return
+    let Tag.String(status) = record.find("status") else return
+    let Tag.Byte(complete) = record.find("complete") else return
+    let Tag.Int(failures) = record.find("failed_count") else return
     let request: i64? = e.get("request")
-    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0} {status}, complete={complete}, failed={failures}")
 }
 ```
 
@@ -959,6 +965,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - Die Rückgängig-Zeilen einer solchen Bearbeitung liest du und merkst sie vor wie alle anderen.
 
 Um die Änderungen vor dem Rückgängigmachen zu prüfen, ruf für jede Zeile aus `rows_in` die Methode `row.slots()` auf. Jeder `SlotEdit` enthält den Slot, den wiederherzustellenden Stapel und den erwarteten Inhalt. Slot `-1` enthält die übrigen Daten der Blockentität. Ein leerer `stack` leert den Slot. Bei `expect` lässt `none` jeden Inhalt zu, während `some([])` einen leeren Slot voraussetzt. Zeilen anderer Art liefern eine leere Liste.
+
+Bewahre jede einzeln gelieferte Rückgängig-Zeile einschließlich der optionalen Prüfung der Blockentität auf. `rows_in` trennt die Prüfung von `EditRow.data`. Übergib die Zeile an `Edit.row`, um beides zu erhalten.
 
 `/guard_chests` startet die Protokollierung und `/give_back` macht rückgängig, was seither bewegt wurde. Ein mehrfach geänderter Slot wird nur einmal gesetzt, da Teile einer großen Bearbeitung parallel laufen:
 

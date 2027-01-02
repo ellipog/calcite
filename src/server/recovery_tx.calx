@@ -1,0 +1,527 @@
+/// Guarded edits of one authenticated player's committed inventory, ender chest and experience.
+/// The network owner checks availability and the durable ledger before applying this plan.
+module server.recovery_tx
+
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
+import plugin.host.{PLAYER_SLOTS}
+import registry.components.{ItemCodecs}
+import server.inventory_capture.{valid_capture_stack}
+import std.bytes.{hex}
+import std.hash.{sha256}
+import world.inventory.{ENDER_SLOTS, EnderChest, Inventory}
+import world.item_binding.{allowed, bound}
+import world.menu.{Clicker, add_item}
+import world.player_status.{MAX_XP_LEVEL, Status}
+
+const MAX_ROWS: usize = 16
+const MAX_PLUGINS: usize = 128
+const MAX_BOOK: usize = 1048576
+const MAX_RECEIPT: usize = 655360
+
+pub fn recovery_result(operation: i64, status: String, reason: String = "") -> Tag {
+    var result = JavaHashMap<String, Tag>()
+    result.insert("operation", Tag.Long(operation))
+    result.insert("status", Tag.Str(status.copy()))
+    if not reason.is_empty() { result.insert("reason", Tag.Str(reason.copy())) }
+    return Tag.Compound(result)
+}
+
+pub fn recovery_status(result: Tag) -> String {
+    let Tag.Compound(fields) = result else return ""
+    let Tag.Str(status) = fields.find("status") else return ""
+    return status.copy()
+}
+
+pub fn recovery_operation(request: Tag) -> i64 {
+    let Tag.Compound(fields) = request else return 0
+    let Tag.Long(n) = fields.find("operation") else return 0
+    return n
+}
+
+// A plugin and a player save can serialize the same compound in different key orders.
+// Rebuild maps in one insertion order while retaining every numeric type and list position.
+fn ordered_payload(value: Tag) -> Tag {
+    match value {
+        Tag.Compound(fields) => {
+            var names = List<String>()
+            for (name, _) in fields { names.push(name.copy()) }
+            names.sort()
+            var ordered = JavaHashMap<String, Tag>()
+            for name in names { ordered.insert(name.copy(), ordered_payload(fields[name])) }
+            return Tag.Compound(ordered)
+        },
+        Tag.List(values) => {
+            var ordered = List<Tag>()
+            for entry in values { ordered.push(ordered_payload(entry)) }
+            return Tag.List(ordered)
+        },
+        _ => return value.copy(),
+    }
+}
+
+// Hash the complete typed payload, including the operation mode, expected state and compensation flag.
+pub fn recovery_digest(request: Tag) -> String? {
+    if not request.fits_network(262144, MAX_DEPTH) { return none }
+    var encoded = List<u8>()
+    if let err(_) = ordered_payload(request).write_any(mut encoded) { return none }
+    if encoded.is_empty() or encoded.len() > 262144 { return none }
+    return some(hex(sha256(encoded)))
+}
+
+struct ReceiptBook {
+    marks: JavaHashMap<String, Tag> = JavaHashMap<String, Tag>()
+    rows: List<Tag> = []
+}
+
+// A receipt is also authority to propose an inverse. Check the owner and the forward
+// revision step before returning a backup, even on a lookup that requests no changes.
+fn valid_backup(row: JavaHashMap<String, Tag>, uuid: String) -> bool {
+    let Tag.Str(mode) = row.find("mode") else return false
+    let Tag.Byte(paid) = row.find("compensation") else return false
+    if mode != "replace" and mode != "grant" and mode != "claim" and mode != "undo" { return false }
+    if paid != 0 and paid != 1 { return false }
+    if (mode == "grant" and paid != 1) or (mode == "claim" and paid != 0) { return false }
+    if paid == 1 or mode == "claim" {
+        let Tag.Long(epoch) = row.find("watch_epoch") else return false
+        if epoch <= 0 { return false }
+    }
+    let Tag.Compound(before) = row.find("before") else return false
+    let Tag.Compound(after) = row.find("after") else return false
+    let Tag.Str(owner) = before.find("uuid") else return false
+    let Tag.Long(start) = before.find("revision") else return false
+    let Tag.Long(finish) = after.find("revision") else return false
+    if owner != uuid or start <= 0 or start == i64.MAX or finish != start + 1 { return false }
+    for key in ["schema", "data_version", "registry_version", "uuid", "world", "session", "epoch", "menu_generation"] {
+        let value = before.find(String(key)) else return false
+        let other = after.find(String(key)) else return false
+        if not value.java_equals(other) { return false }
+    }
+    return true
+}
+
+// Losing even one plugin's high-water mark could authorize the same payment twice.
+// Leave an unrecognized or malformed book untouched.
+fn open_book(saved: Shared<Tag>?, owner: Uuid) -> ReceiptBook? {
+    let old = saved else return some(ReceiptBook {})
+    if not old.value.fits_network(MAX_BOOK, MAX_DEPTH - 1) { return none }
+    let Tag.Compound(book) = old.value else return none
+    let Tag.Int(version) = book.find("schema") else return none
+    let Tag.Str(uuid) = book.find("uuid") else return none
+    let Tag.Compound(marks) = book.find("marks") else return none
+    let Tag.List(rows) = book.find("rows") else return none
+    if version != 1 or book.len() != 4 or uuid != owner.to_string() or marks.len() > MAX_PLUGINS or
+        rows.is_empty() or rows.len() > MAX_ROWS { return none }
+    for (key, entry) in marks {
+        let Tag.Long(n) = entry else return none
+        if key.is_empty() or n <= 0 { return none }
+    }
+    var newest = Map<String, i64>()
+    for entry in rows {
+        let Tag.Compound(row) = entry else return none
+        let Tag.Str(id) = row.find("plugin") else return none
+        let Tag.Str(who) = row.find("uuid") else return none
+        let Tag.Str(digest) = row.find("digest") else return none
+        let Tag.Long(n) = row.find("operation") else return none
+        let Tag.Long(last) = marks.find(id) else return none
+        let Tag.Str(status) = row.find("status") else return none
+        if who != uuid or digest.len() != 64 or n <= (newest.get(id) ?? 0i64) or n > last { return none }
+        if status == "committed" {
+            if not valid_backup(row, uuid) { return none }
+        } else if status != "refused" and status != "conflict" { return none }
+        newest.insert(id.copy(), n)
+    }
+    for (id, n) in newest {
+        let Tag.Long(last) = marks.find(id) else return none
+        if n != last { return none }
+    }
+    return some(ReceiptBook { marks: marks.copy(), rows: rows.copy() })
+}
+
+pub fn recovery_lookup(saved: Shared<Tag>?, owner: Uuid, plugin: String, operation: i64, digest: String = "") -> Tag {
+    if operation <= 0 or plugin.is_empty() { return recovery_result(operation, "refused", "operation") }
+    let book = open_book(saved, owner) else return recovery_result(operation, "unavailable", "damaged_receipts")
+    if let Tag.Long(last) = book.marks.find(plugin) {
+        if operation <= last {
+            for row in book.rows {
+                let Tag.Compound(fields) = row else continue
+                let Tag.Str(key) = fields.find("plugin") else continue
+                if key != plugin or recovery_operation(row) != operation { continue }
+                if let Tag.Str(value) = fields.find("digest") {
+                    if digest.is_empty() or value == digest { return row.copy() }
+                }
+                return recovery_result(operation, "conflict", "operation_reused")
+            }
+            return recovery_result(operation, "expired", "operation_retired")
+        }
+    } else if book.marks.len() >= MAX_PLUGINS {
+        return recovery_result(operation, "unavailable", "plugin_limit")
+    }
+    return recovery_result(operation, "never_started")
+}
+
+// Return the new book together with the exact receipt it contains. Both must be representable
+// without truncation one level below the player's root tag before the inventory may change.
+pub fn recovery_record(saved: Shared<Tag>?, owner: Uuid, plugin: String, digest: String, outcome: Tag) -> (Shared<Tag>, Tag)? {
+    var book = open_book(saved, owner) else return none
+    let operation = recovery_operation(outcome)
+    if operation <= 0 or digest.len() != 64 or plugin.is_empty() { return none }
+    if let Tag.Long(last) = book.marks.find(plugin) {
+        if operation <= last { return none }
+    } else if book.marks.len() >= MAX_PLUGINS { return none }
+    let Tag.Compound(fields) = outcome else return none
+    var entry = fields.copy()
+    entry.insert("plugin", Tag.Str(plugin.copy()))
+    entry.insert("uuid", Tag.Str(owner.to_string()))
+    entry.insert("digest", Tag.Str(digest.copy()))
+    let receipt = Tag.Compound(entry)
+    var bytes = List<u8>()
+    if let err(_) = receipt.write_any(mut bytes) { return none }
+    if bytes.len() > MAX_RECEIPT { return none }
+    book.marks.insert(plugin.copy(), Tag.Long(operation))
+    book.rows.push(receipt.copy())
+    while book.rows.len() > MAX_ROWS { _ = book.rows.remove(0) }
+    while not book.rows.is_empty() {
+        var fields_out = JavaHashMap<String, Tag>()
+        fields_out.insert("schema", Tag.Int(1))
+        fields_out.insert("uuid", Tag.Str(owner.to_string()))
+        fields_out.insert("marks", Tag.Compound(book.marks.copy()))
+        fields_out.insert("rows", Tag.List(book.rows.copy()))
+        let candidate = Tag.Compound(fields_out)
+        bytes.clear()
+        if let err(_) = candidate.write_any(mut bytes) { return none }
+        if bytes.len() <= MAX_BOOK {
+            var at = 0usize
+            var budget = Accounter.new(8388608, MAX_DEPTH - 1)
+            let ok(check) = read_any(bytes, mut at, mut budget) else return none
+            if at != bytes.len() or not check.java_equals(candidate) { return none }
+            let shared = Shared(candidate)
+            if open_book(some(shared.copy()), owner) == none { return none }
+            return some((shared, receipt))
+        }
+        _ = book.rows.remove(0)
+    }
+    return none
+}
+
+pub struct RecoveryPlan {
+    pub mode: String
+    pub compensation: bool
+    pub changes: List<(usize, Tag?)> = []
+    pub ender: List<Tag?>? = none
+    pub selected: i32
+    pub level: i32
+    pub progress: f32
+    pub total: i32
+    pub death: i64 = 0
+    pub claims: List<(i32, Tag)> = []
+    pub after: Tag
+}
+
+// The personal and ender slot codecs wrap stacks differently from a standalone plugin item.
+// Reject even a partial saved read before publishing a receipt or reserving a death source.
+pub fn recovery_saveable(items: ItemCodecs, inventory: Inventory, ender: EnderChest, selected: i32) -> bool {
+    var fields = JavaHashMap<String, Tag>()
+    inventory.write(mut fields, selected)
+    ender.write(mut fields)
+    let loaded = Inventory.read(fields, items)
+    let storage = EnderChest.read(fields, items)
+    var restored = JavaHashMap<String, Tag>()
+    loaded.write(mut restored, selected)
+    storage.write(mut restored)
+    return Tag.Compound(fields).java_equals(Tag.Compound(restored))
+}
+
+fn settled(fields: JavaHashMap<String, Tag>) -> bool {
+    let Tag.Byte(okay) = fields.find("settled") else return false
+    let Tag.Str(menu) = fields.find("menu") else return false
+    if okay != 1 or menu != "inventory" { return false }
+    for key in ["cursor", "inactive_cursor"] {
+        let Tag.Compound(hand) = fields.find(String(key)) else return false
+        if not hand.is_empty() { return false }
+    }
+    for key in ["deposits", "pending_returns"] {
+        let Tag.List(stacks) = fields.find(String(key)) else return false
+        if not stacks.is_empty() { return false }
+    }
+    let Tag.List(inputs) = fields.find("crafting") else return false
+    if inputs.len() != 4 { return false }
+    for stack in inputs {
+        let Tag.Compound(cell) = stack else return false
+        if not cell.is_empty() { return false }
+    }
+    return true
+}
+
+// The slot and menu revisions must already have matched CaptureState.checkpoint.
+// Bind the last settled snapshot to its observation epoch and to the player being saved.
+pub fn recovery_baseline(snapshot: Tag, owner: Uuid, world: String, session: i64, registry: i64,
+    selected: i32, status: Status, watch: i64) -> String? {
+    let Tag.Compound(fields) = snapshot else return none
+    if watch <= 0 or not settled(fields) { return none }
+    let Tag.Str(uuid) = fields.find("uuid") else return none
+    let Tag.Str(saved_world) = fields.find("world") else return none
+    let Tag.Long(saved_session) = fields.find("session") else return none
+    let Tag.Long(saved_registry) = fields.find("registry_version") else return none
+    let Tag.Int(saved_selected) = fields.find("selected") else return none
+    let Tag.Int(level) = fields.find("xp_level") else return none
+    let Tag.Int(total) = fields.find("xp_total") else return none
+    let Tag.Float(progress) = fields.find("xp_progress") else return none
+    if uuid != owner.to_string() or saved_world != world or saved_session != session or
+        saved_registry != registry or saved_selected != selected or level != status.xp_level or
+        total != status.xp_total or progress.to_bits() != status.xp_progress.to_bits() { return none }
+    let digest = recovery_digest(snapshot) else return none
+    return some("{watch}:{digest}")
+}
+
+// Only an explicit compensation grant may cross a login. Compare all saved state, including
+// the world, registry, equipment and every empty slot. Rebind only the four session stamps,
+// and only to the exact prior image the server confirmed alongside that player's save.
+fn prior_login(expected: Tag, actual: Tag, checkpoint: String?, watch: i64) -> bool {
+    let fingerprint = checkpoint else return false
+    let Tag.Compound(old) = expected else return false
+    let Tag.Compound(now) = actual else return false
+    let Tag.Long(previous) = old.find("session") else return false
+    let Tag.Long(current) = now.find("session") else return false
+    if watch <= 0 or current <= 0 or previous == current { return false }
+    var prior = now.copy()
+    for key in ["session", "epoch", "menu_generation", "revision"] {
+        let Tag.Long(n) = old.find(String(key)) else return false
+        if n <= 0 { return false }
+        prior[String(key)] = Tag.Long(n)
+    }
+    let reconstructed = Tag.Compound(prior)
+    if not expected.java_equals(reconstructed) { return false }
+    let digest = recovery_digest(reconstructed) else return false
+    return fingerprint == "{watch}:{digest}"
+}
+
+// Only the top-level count changes when stacks split or merge. Compare typed component
+// trees, including private data and every count in a nested container.
+fn tally(quantities: mut List<(Tag, i32)>, stack: Tag, sign: i32) ! String {
+    let Tag.Compound(parts) = stack else fail "stack"
+    if parts.is_empty() { return }
+    let Tag.Int(n) = parts.find("count") else fail "stack"
+    if n <= 0 or n > 99 { fail "stack" }
+    var kind = parts.copy()
+    _ = kind.remove("count")
+    let variant = Tag.Compound(kind)
+    for i in 0..quantities.len() {
+        if quantities[i].0.java_equals(variant) {
+            quantities[i].1 += sign * n
+            return
+        }
+    }
+    quantities.push((variant, sign * n))
+}
+
+fn valid_armor(items: ItemCodecs, slot: usize, stack: Tag) -> bool {
+    let Tag.Compound(parts) = stack else return false
+    let Tag.Int(n) = parts.find("count") else return false
+    let Tag.Compound(equip) = items.component(stack, String("minecraft:equippable")) else return false
+    let Tag.Str(name) = equip.find("slot") else return false
+    let expected = ["feet", "legs", "chest", "head"]
+    if n != 1 or name != expected[slot - 36] { return false }
+    let entities = equip.find("allowed_entities") else return true
+    return items.wearer_allowed(entities, String("minecraft:player"))
+}
+
+fn check_payload(fields: JavaHashMap<String, Tag>, mode: String, privileged: bool, joining: bool) -> bool ! String {
+    if mode != "replace" and mode != "grant" and mode != "undo" and mode != "claim" { fail "mode" }
+    if joining {
+        let Tag.Byte(ready) = fields.find("join") else fail "join"
+        if ready != 1 or mode != "grant" { fail "join" }
+    } else if fields.contains("join") { fail "join" }
+    for (key, _) in fields {
+        if key == "mode" or key == "operation" or key == "expected" or key == "compensation" or key == "join" { continue }
+        if (mode == "replace" and key == "after") or (mode == "grant" and key == "items") or
+            (mode == "claim" and (key == "claims" or key == "death")) or (mode == "undo" and key == "undo") { continue }
+        fail "field"
+    }
+    var compensation = false
+    if let flag = fields.find("compensation") {
+        let Tag.Byte(n) = flag else fail "compensation"
+        if n != 0 and n != 1 { fail "compensation" }
+        compensation = n == 1
+    }
+    if compensation and not privileged { fail "permission" }
+    if (mode == "grant" and not compensation) or (mode == "claim" and compensation) { fail "compensation" }
+    return compensation
+}
+
+fn rewards(fields: JavaHashMap<String, Tag>, mode: String, items: ItemCodecs, owner: Uuid) -> (i64, List<(i32, Tag)>) ! String {
+    let claim = mode == "claim"
+    let key = if claim { "claims" } else { "items" }
+    let Tag.List(rows) = fields.find(key) else fail "items"
+    if rows.is_empty() or rows.len() > 36 { fail "items" }
+    var death = 0i64
+    if claim {
+        let Tag.Long(source) = fields.find("death") else fail "death"
+        if source <= 0 { fail "death" }
+        death = source
+    }
+    var seen = Set<i32>()
+    var out = List<(i32, Tag)>()
+    for row in rows {
+        var slot = -1
+        var held = row.copy()
+        if claim {
+            let Tag.Compound(source) = row else fail "claim"
+            let Tag.Int(n) = source.find("slot") else fail "slot"
+            let stack = source.find("item") else fail "item"
+            if n < 0 or n >= i32.wrap(PLAYER_SLOTS) or source.len() != 2 or seen.contains(n) { fail "slot" }
+            seen.insert(n)
+            slot = n
+            held = stack.copy()
+        }
+        if not valid_capture_stack(items, held) { fail "stack" }
+        if not allowed(held, owner) or bound(held) { fail "binding" }
+        out.push((slot, held))
+    }
+    return (death, out)
+}
+
+// A grant never spills, auto-equips or relies on creative overflow. Use exactly the same
+// finite bag and merge order as a player item transaction, then verify the net quantity.
+fn fit_rewards(before: List<Tag>, selected: i32, items: ItemCodecs, additions: List<(i32, Tag)>) -> List<Tag> ! String {
+    var bag = Inventory.empty()
+    for i in 0usize..36 {
+        let Tag.Compound(fields) = before[i] else fail "snapshot"
+        if not fields.is_empty() { bag.set_item_raw(i, some(before[i].copy())) }
+    }
+    let who = Clicker { selected: selected, infinite: false }
+    for (_, stack) in additions {
+        if add_item(mut bag, stack, items, who) != none { fail "overflow" }
+    }
+    var slots = before.copy()
+    for i in 0usize..36 {
+        slots[i] = bag.items[i].copy() ?? Tag.Compound(JavaHashMap<String, Tag>())
+    }
+    return slots
+}
+
+// Undo may use only this plugin's own committed backup, and only against the exact result.
+// A death claim also changed its source ledger, so an inventory-only inverse is forbidden.
+fn inverse(saved: Shared<Tag>?, owner: Uuid, plugin: String, fields: JavaHashMap<String, Tag>, actual: Tag, compensation: bool) -> Tag ! String {
+    let Tag.Long(operation) = fields.find("undo") else fail "undo"
+    let prior = recovery_lookup(saved, owner, plugin, operation)
+    if recovery_status(prior) != "committed" { fail "receipt" }
+    let Tag.Compound(row) = prior else fail "receipt"
+    let Tag.Str(mode) = row.find("mode") else fail "receipt"
+    let Tag.Byte(flag) = row.find("compensation") else fail "receipt"
+    if mode != "replace" and mode != "grant" { fail "inverse_source" }
+    if flag != (if compensation { 1i8 } else { 0i8 }) { fail "compensation" }
+    let after = row.find("after") else fail "receipt"
+    if not actual.java_equals(after) { fail "stale_inverse" }
+    let before = row.find("before") else fail "receipt"
+    return before.copy()
+}
+
+// Inputs have a fixed number of cells. This precludes duplicate destinations and checks
+// unchanged and empty cells as well as the fields the operator actually wants to edit.
+pub fn recovery_plan(request: Tag, actual: Tag, saved: Shared<Tag>?, owner: Uuid, plugin: String,
+    privileged: bool, creative: bool, items: ItemCodecs, joining: bool = false, checkpoint: String? = none,
+    watch: i64 = 0) -> RecoveryPlan ! String {
+    let Tag.Compound(fields) = request else fail "request"
+    let Tag.Str(mode) = fields.find("mode") else fail "mode"
+    if recovery_operation(request) <= 0 { fail "operation" }
+    let compensation = try check_payload(fields, mode, privileged, joining)
+    let expected = fields.find("expected") else fail "expected"
+    if joining {
+        if not prior_login(expected, actual, checkpoint, watch) { fail "stale" }
+    } else if not expected.java_equals(actual) { fail "stale" }
+    let Tag.Compound(current) = actual else fail "snapshot"
+    let Tag.Str(uuid) = current.find("uuid") else fail "snapshot"
+    let Tag.Long(revision) = current.find("revision") else fail "snapshot"
+    let Tag.List(original) = current.find("slots") else fail "snapshot"
+    let Tag.List(chest) = current.find("ender") else fail "snapshot"
+    let Tag.Int(selected) = current.find("selected") else fail "snapshot"
+    if uuid != owner.to_string() or revision <= 0 or revision == i64.MAX or selected < 0 or selected >= 9 or
+        original.len() != usize(PLAYER_SLOTS) or chest.len() != ENDER_SLOTS { fail "snapshot" }
+    if not settled(current) { fail "menu" }
+    var proposed = current.copy()
+    var death = 0i64
+    var additions = List<(i32, Tag)>()
+    if mode == "grant" or mode == "claim" {
+        let (source, rewards_in) = try rewards(fields, mode, items, owner)
+        death = source
+        additions = rewards_in
+        proposed["slots"] = Tag.List(try fit_rewards(original, selected, items, additions))
+    } else {
+        var target = Tag.End
+        if mode == "undo" {
+            target = try inverse(saved, owner, plugin, fields, actual, compensation)
+        } else {
+            let after = fields.find("after") else fail "after"
+            target = after.copy()
+        }
+        let Tag.Compound(next) = target else fail "after"
+        for key in ["slots", "ender", "selected", "xp_level", "xp_progress", "xp_total"] {
+            let value = next.find(String(key)) else fail "after"
+            proposed[String(key)] = value.copy()
+        }
+        if mode == "undo" { proposed["revision"] = Tag.Long(revision - 1) }
+        if not Tag.Compound(proposed.copy()).java_equals(target) { fail "metadata" }
+        proposed["revision"] = Tag.Long(revision)
+    }
+    let Tag.Int(chosen) = proposed.find("selected") else fail "selected"
+    let Tag.Int(level) = proposed.find("xp_level") else fail "experience"
+    let Tag.Float(progress) = proposed.find("xp_progress") else fail "experience"
+    let Tag.Int(total) = proposed.find("xp_total") else fail "experience"
+    if chosen < 0 or chosen >= 9 { fail "selected" }
+    if level < 0 or level > MAX_XP_LEVEL or total < 0 or not progress.is_finite() or
+        progress < 0.0f32 or progress >= 1.0f32 { fail "experience" }
+    if not compensation {
+        for key in ["xp_level", "xp_progress", "xp_total"] {
+            if not current[String(key)].java_equals(proposed[String(key)]) { fail "experience_source" }
+        }
+    }
+    if actual.java_equals(Tag.Compound(proposed.copy())) { fail "unchanged" }
+    var changes = List<(usize, Tag?)>()
+    var ender: List<Tag?>? = none
+    var quantities = List<(Tag, i32)>()
+    for (_, stack) in additions { try tally(mut quantities, stack, 1) }
+    for key in ["slots", "ender"] {
+        let Tag.List(old) = current.find(String(key)) else fail "snapshot"
+        let Tag.List(next) = proposed.find(String(key)) else fail "slots"
+        if next.len() != old.len() { fail "slots" }
+        let storage = key == "ender"
+        var held = List<Tag?>()
+        var changed = false
+        for i in 0..next.len() {
+            let Tag.Compound(cell) = next[i] else fail "stack"
+            let stack: Tag? = if cell.is_empty() { none } else { some(next[i].copy()) }
+            if storage { held.push(stack.copy()) }
+            if not allowed(old[i], owner) or not allowed(next[i], owner) { fail "binding" }
+            if old[i].java_equals(next[i]) { continue }
+            if storage and (bound(old[i]) or bound(next[i])) { fail "binding" }
+            if let item = stack {
+                if not valid_capture_stack(items, item) { fail "stack" }
+            }
+            if not storage and i >= 36 and i <= 39 {
+                if not creative and items.has_enchantment_effect(old[i], String("minecraft:prevent_armor_change")) {
+                    fail "binding"
+                }
+                if let item = stack {
+                    if not valid_armor(items, i, item) { fail "armor" }
+                }
+            }
+            try tally(mut quantities, old[i], 1)
+            try tally(mut quantities, next[i], -1)
+            if not storage { changes.push((i, stack)) }
+            changed = true
+        }
+        if storage and changed { ender = some(held) }
+    }
+    for (variant, quantity) in quantities {
+        if quantity == 0 { continue }
+        if bound(variant) { fail "binding" }
+        if not compensation or mode == "grant" { fail "unproven_quantity" }
+    }
+    proposed["revision"] = Tag.Long(revision + 1)
+    return RecoveryPlan {
+        mode: mode.copy(), compensation: compensation, selected: chosen, level: level, progress: progress, total: total,
+        changes: changes, ender: ender, death: death, claims: if death > 0 { additions } else { [] },
+        after: Tag.Compound(proposed),
+    }
+}

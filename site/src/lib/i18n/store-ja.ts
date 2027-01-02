@@ -163,6 +163,10 @@ export const STORE_JA: StoreDict = {
 		ore_settings: '次回の起動時から適用されるサーバーの鉱石の非表示設定を変更する',
 		broadcast_filter: 'プラグインの一斉送信と宛先を読み取り、配信を制御します',
 		pause_hold: 'プレイヤーがいなくてもサーバーのティックを継続します',
+		recovery_read: '復元用のスナップショットと結果を読み取ります',
+		recovery_history: 'インベントリの変更とプレイヤーの死亡を記録します',
+		recovery_write: '条件を確認して復元をリクエストします',
+		recovery_compensate: '補償としてアイテムや経験値を付与します',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

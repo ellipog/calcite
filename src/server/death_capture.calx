@@ -1,0 +1,396 @@
+/// Receipts for a confirmed death. A slot is assigned by the removal itself,
+/// never by matching equal stacks after a plugin has rewritten the drops.
+module server.death_capture
+
+import java.uuid.{Uuid}
+import nbt.tag.{MAX_DEPTH, Tag}
+
+// Keep complete images and receipts together. A partial list of drops can
+// silently overstate a loss, even when the original snapshot was valid.
+pub fn bounded_death(value: own Tag, limit: usize) -> Tag? {
+    if not value.fits_network(limit, MAX_DEPTH) { return none }
+    return some(value)
+}
+
+pub fn death_equipment(slot: usize) -> i32 {
+    if slot == 1 { return 40 }
+    if slot >= 2 and slot <= 5 { return 34 + i32.wrap(slot) }
+    return -1
+}
+
+pub fn death_uuid(u: (i64, i64)) -> Tag {
+    return Tag.Str(Uuid.new(u.0, u.1).to_string())
+}
+
+// The server emits one item per final stack, then one entry per orb.
+// The owner keeps this window on the stack. A nested drain cannot use it.
+// The matching plan carries the stacks. Receipt i describes its stack i.
+pub struct MobRewards {
+    pub event: i64
+    pub epoch: i64
+    first: usize
+    xp_at: usize
+    end: usize
+    xp: i32
+}
+
+impl MobRewards {
+    pub fn begin(event: i64, epoch: i64, first: usize, items: usize, end: usize, xp: i32) -> MobRewards? {
+        if event <= 0 or epoch <= 0 or first >= end or end - first > 512 or items > end - first or xp < 0 {
+            return none
+        }
+        if (end - first == items) != (xp == 0) { return none }
+        return some(MobRewards { event: event, epoch: epoch, first: first, xp_at: first + items, end: end, xp: xp })
+    }
+
+    pub fn owns(self, pos: usize) -> bool {
+        return self.first <= pos and pos < self.end
+    }
+
+    // Never shift a result onto another stack if one receipt is missing.
+    // A merged award has no new identity. It gives no pickup or replay rights.
+    fn observed(self, rows: List<Tag>) -> List<Tag>? {
+        if rows.len() != self.end - self.first { return none }
+        var total = 0i64
+        var compact = List<Tag>()
+        for i in 0..rows.len() {
+            let Tag.Compound(row) = rows[i] else return none
+            let Tag.Str(state) = row.find("outcome") else return none
+            var result = JavaHashMap<String, Tag>()
+            result.insert("outcome", Tag.Str(state.copy()))
+            if self.first + i < self.xp_at {
+                let Tag.Int(count) = row.find("count") else return none
+                if count <= 0 or (state != "dropped" and state != "refused") { return none }
+                result.insert("count", Tag.Int(count))
+            } else {
+                let Tag.Int(value) = row.find("amount") else return none
+                if value <= 0 or (state != "spawned" and state != "refused" and state != "merged") { return none }
+                total += i64(value)
+                result.insert("amount", Tag.Int(value))
+            }
+            if state == "dropped" or state == "spawned" {
+                let Tag.Str(uuid) = row.find("uuid") else return none
+                result.insert("uuid", Tag.Str(uuid.copy()))
+            } else if row.contains("uuid") { return none }
+            compact.push(Tag.Compound(result))
+        }
+        if total != i64(self.xp) { return none }
+        return some(compact)
+    }
+
+    pub fn receipt(self, rows: List<Tag>) -> Tag {
+        var body = JavaHashMap<String, Tag>()
+        body.insert("death_event", Tag.Long(self.event))
+        body.insert("epoch", Tag.Long(self.epoch))
+        if let seen = self.observed(rows) {
+            body.insert("status", Tag.Str("recorded"))
+            body.insert("items", Tag.Int(i32.wrap(self.xp_at - self.first)))
+            body.insert("rewards", Tag.List(seen))
+        } else {
+            body.insert("status", Tag.Str("unknown"))
+        }
+        return Tag.Compound(body)
+    }
+}
+
+pub struct DeathKey {
+    pub death: i64
+    pub epoch: i64
+    pub owner: (i64, i64)
+    pub world: String
+}
+
+impl DeathKey {
+    pub fn fields(self, phase: String, tick: i64, time: i64) -> JavaHashMap<String, Tag> {
+        var out = JavaHashMap<String, Tag>()
+        out.insert("schema", Tag.Int(1))
+        out.insert("death", Tag.Long(self.death))
+        out.insert("epoch", Tag.Long(self.epoch))
+        out.insert("uuid", death_uuid(self.owner))
+        out.insert("world", Tag.Str(self.world.copy()))
+        out.insert("phase", Tag.Str(phase.copy()))
+        out.insert("tick", Tag.Long(tick))
+        out.insert("time", Tag.Long(time))
+        return out
+    }
+
+    pub fn gap(self, why: String, tick: i64, time: i64) -> Tag {
+        var row = self.fields("gap", tick, time)
+        row.insert("reason", Tag.Str(why.copy()))
+        return Tag.Compound(row)
+    }
+}
+
+fn amount(stack: Tag) -> i32 {
+    let Tag.Compound(m) = stack else return 0
+    if not m.contains("id") { return 0 }
+    if not m.contains("count") { return 1 }
+    let Tag.Int(n) = m["count"] else return 0
+    return n
+}
+
+pub fn death_drop(origin: String, slot: i32, stack: Tag, state: String, uuid: (i64, i64)?) -> Tag {
+    var row = JavaHashMap<String, Tag>()
+    row.insert("origin", Tag.Str(origin.copy()))
+    row.insert("slot", Tag.Int(slot))
+    row.insert("stack", stack.copy())
+    row.insert("count", Tag.Int(amount(stack)))
+    row.insert("outcome", Tag.Str(state.copy()))
+    if let who = uuid { row.insert("uuid", death_uuid(who)) }
+    return Tag.Compound(row)
+}
+
+// 41 is the active cursor, 42..45 the personal grid, 46 + n an owned
+// deposit by menu index. -2 is a separate inactive cursor. Pending returns
+// have no removal site in drop_all and are never a confirmed ground loss.
+struct DeferredCell {
+    slot: i32
+    stack: Tag
+    outcome: String = "pending"
+}
+
+pub struct DeathPending {
+    pub key: DeathKey
+    pub menu: u64
+    pub kept: bool
+    pub eligible: bool = false
+    pub drops: List<Tag> = []
+    pub consumption: Tag? = none
+    cells: List<DeferredCell> = []
+}
+
+impl DeathPending {
+    fn remember(mut self, slot: i32, stack: Tag) {
+        if amount(stack) > 0 {
+            self.cells.push(DeferredCell { slot: slot, stack: stack.copy() })
+        }
+    }
+
+    fn open(mut self, before: JavaHashMap<String, Tag>) {
+        if let cursor = before.find("cursor") { self.remember(41, cursor) }
+        if let spare = before.find("inactive_cursor") { self.remember(-2, spare) }
+        if let Tag.List(grid) = before.find("crafting") {
+            for i in 0..grid.len() { self.remember(42 + i32.wrap(i), grid[i]) }
+        }
+        if let Tag.List(top) = before.find("deposits") {
+            for i in 0..top.len() { self.remember(46 + i32.wrap(i), top[i]) }
+        }
+        if let Tag.List(returns) = before.find("pending_returns") {
+            for i in 0..returns.len() { self.remember(-3 - i32.wrap(i), returns[i]) }
+        }
+    }
+
+    // A menu that was closed and re-opened may contain identical stacks.
+    pub fn returned(mut self, slot: i32, menu: u64, stack: Tag, state: String, uuid: (i64, i64)?) -> bool {
+        var known = false
+        if self.menu == menu {
+            for i in 0..self.cells.len() {
+                if self.cells[i].slot != slot { continue }
+                if self.cells[i].outcome == "pending" and self.cells[i].stack.java_equals(stack) {
+                    self.cells[i].outcome = state.copy()
+                    known = true
+                } else {
+                    self.cells[i].outcome = "unknown"
+                }
+                break
+            }
+        }
+        if not known { self.eligible = false }
+        self.drops.push(death_drop("menu", if known { slot } else { -1 }, stack, state, uuid))
+        return known
+    }
+
+    fn outcomes(self, final_phase: bool) -> List<Tag> {
+        var rows = List<Tag>()
+        for c in self.cells {
+            var row = JavaHashMap<String, Tag>()
+            row.insert("slot", Tag.Int(c.slot))
+            row.insert("count", Tag.Int(amount(c.stack)))
+            let outcome = if c.slot < -2 { String("pending_return") } else if final_phase and c.outcome == "pending" {
+                String("unknown")
+            } else {
+                c.outcome.copy()
+            }
+            row.insert("outcome", Tag.Str(outcome))
+            rows.push(Tag.Compound(row))
+        }
+        return rows
+    }
+
+    pub fn complete(self, keeps: bool) -> bool {
+        if not self.eligible or self.kept != keeps or self.consumption != none { return false }
+        for c in self.cells {
+            if c.outcome == "pending" or c.outcome == "unknown" { return false }
+        }
+        return true
+    }
+
+    pub fn finish(own self, before: own Tag, after: own Tag, keeps: bool, tick: i64, time: i64) -> Tag {
+        var row = self.key.fields("settled", tick, time)
+        row.insert("late", Tag.List(self.outcomes(true)))
+        row.insert("xp_outcome", Tag.Str(if keeps { String("retained") } else { String("reset") }))
+        row.insert("rule_changed", Tag.Byte(if self.kept != keeps { 1i8 } else { 0i8 }))
+        if let consumed = self.consumption { row.insert("consumption", consumed.copy()) }
+        row.insert("before_reset", before)
+        row.insert("after", after)
+        row.insert("drops", Tag.List(self.drops))
+        return Tag.Compound(row)
+    }
+}
+
+pub struct DeathCapture {
+    pub pending: DeathPending
+    pub fields: JavaHashMap<String, Tag>
+    pub before: Tag
+    pub rewritten: bool = false
+    pub drops: List<Tag> = []
+    order: List<i32> = []
+    fates: List<String> = []
+}
+
+impl DeathCapture {
+    pub fn begin(key: own DeathKey, before: own Tag, menu: u64, kept: bool, tick: i64, time: i64) -> DeathCapture? {
+        if key.death <= 0 or key.epoch <= 0 { return none }
+        let Tag.Compound(body) = before else return none
+        let Tag.List(slots) = body.find("slots") else return none
+        if slots.len() != 41 { return none }
+        let Tag.Str(uuid) = body.find("uuid") else return none
+        if uuid != Uuid.new(key.owner.0, key.owner.1).to_string() { return none }
+        let Tag.Str(world) = body.find("world") else return none
+        if world != key.world { return none }
+        var fates = List<String>()
+        for stack in slots {
+            fates.push(if amount(stack) == 0 { String("empty") } else if kept { String("kept") } else { String("unknown") })
+        }
+        let fields = key.fields("confirmed", tick, time)
+        var pending = DeathPending { key: key, menu: menu, kept: kept }
+        pending.open(body)
+        return some(DeathCapture { pending: pending, fields: fields, before: Tag.Compound(body.copy()), fates: fates })
+    }
+
+    fn matches(self, slot: i32, stack: Tag) -> bool {
+        if slot < 0 or slot >= 41 or amount(stack) <= 0 { return false }
+        let Tag.Compound(body) = self.before else return false
+        let Tag.List(slots) = body.find("slots") else return false
+        return slots[usize.wrap(slot)].java_equals(stack)
+    }
+
+    pub fn note(mut self, slot: i32, stack: Tag, outcome: String) {
+        if self.matches(slot, stack) {
+            self.fates[usize.wrap(slot)] = outcome.copy()
+        } else {
+            self.fields.insert("unmatched", Tag.Byte(1i8))
+        }
+    }
+
+    pub fn taken(mut self, slot: i32, stack: Tag) {
+        if self.matches(slot, stack) and not self.order.contains(slot) and self.fates[usize.wrap(slot)] == "unknown" {
+            self.order.push(slot)
+        } else {
+            self.order.push(-1)
+            self.fields.insert("unmatched", Tag.Byte(1i8))
+        }
+    }
+
+    // When drops are replaced the protocol supplies a new list without any
+    // source references. Identical content is insufficient to infer lineage.
+    pub fn replace(mut self) {
+        self.rewritten = true
+        self.order.clear()
+        self.fields.insert("rewritten", Tag.Byte(1i8))
+    }
+
+    pub fn inserted(mut self, index: usize, stack: Tag, outcome: String, uuid: (i64, i64)?) -> i32 {
+        var slot = -1
+        let valid = (outcome == "dropped") == (uuid != none)
+        if valid and not self.rewritten and index < self.order.len() {
+            let source = self.order[index]
+            if self.matches(source, stack) {
+                slot = source
+                self.order[index] = -1
+                self.fates[usize.wrap(source)] = outcome.copy()
+            }
+        }
+        if slot < 0 and not self.rewritten { self.fields.insert("unmatched", Tag.Byte(1i8)) }
+        let origin = if self.rewritten { String("plugin") } else { String("inventory") }
+        let state = if valid { outcome.copy() } else { String("unknown") }
+        self.drops.push(death_drop(origin, slot, stack, state, if valid { uuid } else { none }))
+        return slot
+    }
+
+    pub fn rewards(mut self, receipts: own List<Tag>, reward: i32) {
+        var emitted = 0i64
+        var refused = 0i64
+        var merged = 0i64
+        for i in 0..receipts.len() {
+            let Tag.Compound(row) = receipts[i] else continue
+            let Tag.Int(value) = row.find("amount") else continue
+            let Tag.Str(state) = row.find("outcome") else continue
+            if state == "merged" { merged += i64(value) }
+            if state == "spawned" { emitted += i64(value) }
+            if state == "refused" { refused += i64(value) }
+        }
+        self.fields.insert("xp_reward", Tag.Int(reward))
+        self.fields.insert("xp_emitted", Tag.Long(emitted + merged))
+        self.fields.insert("xp_merged", Tag.Long(merged))
+        self.fields.insert("xp_refused", Tag.Long(refused))
+        self.fields.insert("xp_unknown", Tag.Long(i64(reward) - emitted - merged - refused))
+        self.fields.insert("orbs", Tag.List(receipts))
+    }
+
+    fn consistent(self, after: Tag) -> bool {
+        if self.rewritten or self.fields.contains("unmatched") or self.fields.contains("in_flight_consumption") { return false }
+        if let Tag.Long(unknown) = self.fields.find("xp_unknown") {
+            if unknown != 0 { return false }
+        }
+        let Tag.Compound(old) = self.before else return false
+        let Tag.Compound(now) = after else return false
+        for key in ["uuid", "world", "session", "epoch", "registry_version", "menu_generation"] {
+            let prior = old.find(key) else return false
+            let fresh = now.find(key) else return false
+            if not prior.java_equals(fresh) { return false }
+        }
+        let Tag.List(slots) = now.find("slots") else return false
+        if slots.len() != self.fates.len() { return false }
+        for i in 0..slots.len() {
+            let fate = self.fates[i].copy()
+            if fate == "unknown" { return false }
+            if fate == "kept" or fate == "bound" {
+                if not self.matches(i32.wrap(i), slots[i]) { return false }
+            } else if amount(slots[i]) != 0 {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn outcomes(self) -> List<Tag> {
+        var rows = List<Tag>()
+        let Tag.Compound(body) = self.before else return rows
+        let Tag.List(slots) = body.find("slots") else return rows
+        for i in 0..self.fates.len() {
+            if self.fates[i] == "empty" { continue }
+            var row = JavaHashMap<String, Tag>()
+            row.insert("slot", Tag.Int(i32.wrap(i)))
+            row.insert("count", Tag.Int(amount(slots[i])))
+            row.insert("outcome", Tag.Str(self.fates[i].copy()))
+            rows.push(Tag.Compound(row))
+        }
+        return rows
+    }
+
+    pub fn confirm(own self, after: own Tag) -> (Tag, DeathPending) {
+        let eligible = self.consistent(after)
+        let rows = self.outcomes()
+        var pending = self.pending
+        pending.eligible = eligible
+        var fields = self.fields
+        fields.insert("consistent", Tag.Byte(if eligible { 1i8 } else { 0i8 }))
+        fields.insert("before", self.before)
+        fields.insert("after", after)
+        fields.insert("losses", Tag.List(rows))
+        fields.insert("late", Tag.List(pending.outcomes(false)))
+        fields.insert("drops", Tag.List(self.drops))
+        return (Tag.Compound(fields), pending)
+    }
+}

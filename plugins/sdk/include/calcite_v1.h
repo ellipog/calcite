@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 191u
-#define CALCITE_V1_ABI_VERSION 0x100bfu
-#define CALCITE_V1_FN_COUNT 639u
+#define CALCITE_V1_ABI_MINOR 192u
+#define CALCITE_V1_ABI_VERSION 0x100c0u
+#define CALCITE_V1_FN_COUNT 643u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -170,6 +170,10 @@ extern "C" {
 #define CALCITE_V1_CAP_ORE_SETTINGS 34u
 #define CALCITE_V1_CAP_PAUSE_HOLD 35u
 #define CALCITE_V1_CAP_BROADCAST_FILTER 36u
+#define CALCITE_V1_CAP_RECOVERY_READ 37u
+#define CALCITE_V1_CAP_RECOVERY_HISTORY 38u
+#define CALCITE_V1_CAP_RECOVERY_WRITE 39u
+#define CALCITE_V1_CAP_RECOVERY_COMPENSATE 40u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -3132,6 +3136,10 @@ typedef struct CalciteHostV1 {
     int32_t (*worldgen_data_read)(void* host, uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*worldgen_cache_get)(void* host, uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*worldgen_cache_put)(void* host, uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+    int32_t (*recovery_watch)(void* host, uint64_t ctx, uint32_t enabled);
+    int32_t (*recovery_query)(void* host, uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+    int32_t (*recovery_apply)(void* host, uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+    int32_t (*recovery_result)(void* host, uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -6399,6 +6407,18 @@ CALCITE_V1_IMPORT("worldgen_cache_get") int32_t calcite_v1_worldgen_cache_get(ui
  * `unsupported` where nothing can be shared. (ID 638)
  */
 CALCITE_V1_IMPORT("worldgen_cache_put") int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+/* Start or stop recording recovery history for this plugin. (ID 639) */
+CALCITE_V1_IMPORT("recovery_watch") int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+/* Queue a recovery query. Use `recovery_result` to read the reply. (ID 640) */
+CALCITE_V1_IMPORT("recovery_query") int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+/* Queue a guarded recovery. Also needs `world_write` and `action_audit`. Compensation additionally
+ * needs `recovery_compensate`. Check `recovery_result` for the outcome. (ID 641)
+ */
+CALCITE_V1_IMPORT("recovery_apply") int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+/* Read a byte range of an immutable NBT reply. Gives `not_found` while pending and `stale_handle`
+ * for an expired ticket or one belonging to another plugin. (ID 642)
+ */
+CALCITE_V1_IMPORT("recovery_result") int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

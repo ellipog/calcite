@@ -95,6 +95,8 @@ import plugin.worldgen.{Generation, SectionEdits, vanilla_asked}
 import worldgen.density.{StageQueries, has_data}
 import worldgen.kept_data.{Kept, kept_tag, reads_back}
 import worldgen.shared_cache.{MAX_SHARED_KEY, MAX_SHARED_VALUE, SharedCache}
+import plugin.capabilities.{RECOVERY_MASK}
+import plugin.recovery_protocol.{HISTORY_ACCESS, READ_ACCESS, RecoveryRequest, RecoveryWindow}
 import plugin.restore.{RestoreRequest, creates_items, read_plan}
 import world.edits.{Copying, EditJob, JOB_BYTES, MAX_COPY, MAX_EDIT_RATE, MAX_PREVIEWS, Previewing, count_rows, fits_page}
 import world.change_log.{MISSED_UNKNOWN}
@@ -1306,6 +1308,8 @@ pub struct PlayerItems {
 
 /// A stack a plugin put in an inventory slot, applied after its call returns.
 pub struct InventoryChange {
+    pub actor: String = ""
+    pub transaction: String = ""
     pub player: u64
     pub slot: u32
     pub stack: Tag?
@@ -1825,6 +1829,7 @@ pub struct SpawnOrder {
     pub id: i32
     pub seed: i64
     pub parts: List<(i32, i64)>
+    pub checked_world_drop: bool = false
 }
 
 pub enum EntityAction {
@@ -2223,6 +2228,7 @@ pub struct Effects {
     /// The teleports the call wants an answer to: the player, where to, and the number it was given.
     pub trips: List<(u64, Location, i64)> = []
     /// The restores the call queued, in call order (CAL-2537).
+    pub recovery: List<RecoveryRequest> = []
     pub restores: List<RestoreRequest> = []
     pub profile_queries: List<ProfileQuery> = []
     /// What the call set of the worlds its plugin watches and guards, and how far it has read.
@@ -2986,6 +2992,7 @@ pub struct Bindings {
     pub batch_mining: (String, usize, i64)? = none
     // How many more restores the plugin owning this top-level call may queue, none where it may
     // queue none (CAL-2537).
+    pub recovery: RecoveryWindow? = none
     pub restoring: (String, usize)? = none
     pub resolving: (String, usize)? = none
     // The owner, room and first number for teleports with an answer, and how many wait by player.
@@ -3209,6 +3216,7 @@ pub struct CallAside {
     menu_serial: i64
     mining: (String, usize)?
     batch_mining: (String, usize, i64)?
+    recovery: RecoveryWindow?
     restoring: (String, usize)?
     resolving: (String, usize)?
     travelling: (String, usize, i64, List<(u64, usize)>)?
@@ -3275,6 +3283,7 @@ impl Bindings {
         self.fill_online()
         let held = CallAside {
             menu_owner: self.menu_owner.take(), menu_serial: self.menu_serial, mining: self.mining.take(), batch_mining: self.batch_mining.take(),
+            recovery: self.recovery.take(),
             restoring: self.restoring.take(), resolving: self.resolving.take(), travelling: self.travelling.take(), edit_serial: self.edit_serial, edits_waiting: self.edits_waiting.copy(), previews_waiting: self.previews_waiting.copy(), watching: self.watching.copy(),
             secondary_break: self.secondary_break, online: self.online.take(), everyone: self.everyone.take(), profiles: self.profiles.take(), worlds: self.worlds.take(), owners: self.owners.take(),
             region: self.region, region_world: self.region_world, region_player: self.region_player, unrouted: self.unrouted, service_clock: self.service_clock,
@@ -3311,6 +3320,7 @@ impl Bindings {
         self.menu_serial = held.menu_serial
         self.mining = held.mining
         self.batch_mining = held.batch_mining
+        self.recovery = held.recovery
         self.restoring = held.restoring
         self.resolving = held.resolving
         self.travelling = held.travelling
@@ -3633,6 +3643,8 @@ impl Bindings {
 
 /// The live invocation and its host-owned buffers.
 pub struct CoreState {
+    // Permissions withdrawn since this instance's host table was bound.
+    revoked_recovery: u64 = 0
     last_mine_request: i64 = 0
     mine_batches: Map<i64, MineBatch> = Map<i64, MineBatch>()
     last_restore_request: i64 = 0
@@ -7742,6 +7754,100 @@ fn ordered_targets(orders: List<EntityOrder>, out: mut List<u64>) {
     }
 }
 
+impl CoreHost {
+    fn enqueue_recovery(self, ctx: CtxToken, request: own RecoveryRequest, out: mut i64) -> i32 {
+        let call = self.invocation(ctx) else return STATUS_STALE_CONTEXT
+        if call.granted & request.required != request.required { return STATUS_MISSING_CAPABILITY }
+        var s = unsafe { state_at(self.state) }
+        var room = 0usize
+        var first = 0i64
+        if let b = s.value.bindings {
+            if let frame = b.recovery {
+                if not b.lent and not b.serving and frame.id == s.value.id {
+                    room = frame.room
+                    first = frame.first
+                }
+            }
+        }
+        if first == 0 {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        if e.value.recovery.len() >= room or not s.value.reserve(request.bytes.value.len() + 128) {
+            return leave(s, e, STATUS_BUDGET_EXCEEDED)
+        }
+        var r = request
+        r.ticket = first + i64.wrap(e.value.recovery.len())
+        out = r.ticket
+        if let b = mut s.value.bindings {
+            if let frame = mut b.recovery { frame.waiting.push(out) }
+        }
+        e.value.recovery.push(r)
+        return leave(s, e, STATUS_OK)
+    }
+}
+
+impl SpawnOrder {
+    // Use the same first draw as staged entity snapshots. Only the actual
+    // inserted body can confirm this expectation.
+    pub fn expected_drop_uuid(self) -> (i64, i64)? {
+        if not self.checked_world_drop or self.kind != "minecraft:item" { return none }
+        let id = spawn_uuid(self)
+        return some((id.most, id.least))
+    }
+}
+
+impl CoreHost {
+    fn stage_ordered_spawn(self, checked_world_drop: bool, world: AbiHandle, kind: AbiHandle, at: Vec3, nbt: List<u8>, out: mut AbiHandle) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_WRONG_PHASE }
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        var given: (String, Tag?)? = none
+        if let b = s.value.bindings {
+            match spawn_checked(b, world, kind, at, nbt) {
+                ok(v) => given = some(v),
+                err(e) => status = e,
+            }
+        }
+        let (name, tag) = given else {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        if not s.value.reserve(name.len() + nbt.len()) { return exhausted(s) }
+        let dragon = name == "minecraft:ender_dragon"
+        var drawn: (i32, i64, List<(i32, i64)>, EntityDraws)? = none
+        if let current = mut s.value.bindings {
+            if let draws = mut current.draws {
+                let id = draws.ids.take()
+                let seed = draws.seeds.take(id, draws.now)
+                var parts = List<(i32, i64)>()
+                if dragon {
+                    for _ in 0..8 {
+                        let part = draws.ids.take()
+                        parts.push((part, draws.seeds.take(part, draws.now)))
+                    }
+                }
+                drawn = some((id, seed, parts, draws))
+            }
+        }
+        let (id, seed, parts, left) = drawn else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        var e = s.value.changes()
+        let whole = s.value.bindings!.whole
+        let owners = s.value.bindings!.owners.copy()!
+        let region = if whole { region_at(s.value.bindings!.worlds, some(owners.copy()), world.raw, at.x, at.z) } else { s.value.bindings!.region }
+        e.value.entity_orders.push(EntityOrder { world: world.raw, region: region, owners: owners, target: mob_handle(id), plugin: s.value.id.copy(), whole: whole,
+            action: EntityAction.Spawn(SpawnOrder { checked_world_drop: checked_world_drop, world: world.raw, kind: name, x: at.x, y: at.y, z: at.z, nbt: tag, id: id, seed: seed, parts: parts }) })
+        e.value.draws = some(left)
+        out = AbiHandle { raw: mob_handle(id) }
+        return leave(s, e, STATUS_OK)
+    }
+}
+
 impl HostV1 for CoreHost {
     fn server_worlds(mut self, ctx: CtxToken, out: mut List<WorldInfo>) -> i32 {
         let worlds = self.worlds() else return STATUS_WRONG_PHASE
@@ -8288,7 +8394,7 @@ impl HostV1 for CoreHost {
             if not can_receive(s.value.bindings!, player, saved) { return leave(s, e, STATUS_BAD_ARGUMENT) }
         }
         if not s.value.reserve(cost) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
-        e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack })
+        e.value.inventory.push(InventoryChange { player: player, slot: slot, stack: stack, actor: "plugin:{s.value.id}" })
         return leave(s, e, STATUS_OK)
     }
 
@@ -10252,7 +10358,7 @@ impl HostV1 for CoreHost {
         var kind = AbiHandle { raw: 0 }
         let status = self.id_resolve(ctx, REGISTRY_ENTITY_TYPE, "minecraft:item", mut kind)
         if status != STATUS_OK { return status }
-        return self.entity_spawn(ctx, world, kind, at, tag, mut out)
+        return self.stage_ordered_spawn(true, world, kind, at, tag, mut out)
     }
 
     // A spawn as `/summon`'s (CAL-1592): checked here, its ID and then its seed drawn now from
@@ -10261,51 +10367,7 @@ impl HostV1 for CoreHost {
     // after the call. A `mob_ai` call, which runs inside its world's tick, lends nothing, so it
     // may not spawn.
     fn entity_spawn(mut self, ctx: CtxToken, world: AbiHandle, kind: AbiHandle, at: Vec3, nbt: List<u8>, out: mut AbiHandle) -> i32 {
-        let (mob, _) = self.mob_phase()
-        if mob { return STATUS_WRONG_PHASE }
-        var s = unsafe { state_at(self.state) }
-        var status = STATUS_WRONG_PHASE
-        var given: (String, Tag?)? = none
-        if let b = s.value.bindings {
-            match spawn_checked(b, world, kind, at, nbt) {
-                ok(v) => given = some(v),
-                err(e) => status = e,
-            }
-        }
-        let (name, tag) = given else {
-            unsafe { _ = s.into_ptr() }
-            return status
-        }
-        if not s.value.reserve(name.len() + nbt.len()) { return exhausted(s) }
-        let dragon = name == "minecraft:ender_dragon"
-        var drawn: (i32, i64, List<(i32, i64)>, EntityDraws)? = none
-        if let current = mut s.value.bindings {
-            if let draws = mut current.draws {
-                let id = draws.ids.take()
-                let seed = draws.seeds.take(id, draws.now)
-                var parts = List<(i32, i64)>()
-                if dragon {
-                    for _ in 0..8 {
-                        let part = draws.ids.take()
-                        parts.push((part, draws.seeds.take(part, draws.now)))
-                    }
-                }
-                drawn = some((id, seed, parts, draws))
-            }
-        }
-        let (id, seed, parts, left) = drawn else {
-            unsafe { _ = s.into_ptr() }
-            return STATUS_WRONG_PHASE
-        }
-        var e = s.value.changes()
-        let whole = s.value.bindings!.whole
-        let owners = s.value.bindings!.owners.copy()!
-        let region = if whole { region_at(s.value.bindings!.worlds, some(owners.copy()), world.raw, at.x, at.z) } else { s.value.bindings!.region }
-        e.value.entity_orders.push(EntityOrder { world: world.raw, region: region, owners: owners, target: mob_handle(id), plugin: s.value.id.copy(), whole: whole,
-            action: EntityAction.Spawn(SpawnOrder { world: world.raw, kind: name, x: at.x, y: at.y, z: at.z, nbt: tag, id: id, seed: seed, parts: parts }) })
-        e.value.draws = some(left)
-        out = AbiHandle { raw: mob_handle(id) }
-        return leave(s, e, STATUS_OK)
+        return self.stage_ordered_spawn(false, world, kind, at, nbt, mut out)
     }
 
     fn projectile_hit_entity(mut self, ctx: CtxToken, projectile: AbiHandle, target: AbiHandle, use_point: bool, at: Vec3) -> i32 {
@@ -10648,6 +10710,43 @@ impl HostV1 for CoreHost {
     // checked here, kept until the call returns and queued then if it succeeded. Its blocks must
     // be ones the call could set. The network compares the plan with the world as the next tick
     // starts and tells only this plugin how it went.
+    fn recovery_watch(mut self, ctx: CtxToken, enabled: bool) -> i32 {
+        var unused = 0i64
+        return self.enqueue_recovery(ctx, RecoveryRequest { required: HISTORY_ACCESS, watch: some(enabled) }, mut unused)
+    }
+
+    fn recovery_query(mut self, ctx: CtxToken, request: List<u8>, out: mut i64) -> i32 {
+        let job = match RecoveryRequest.parse(request, false) {
+            ok(r) => r,
+            err(code) => return code,
+        }
+        return self.enqueue_recovery(ctx, job, mut out)
+    }
+
+    fn recovery_apply(mut self, ctx: CtxToken, request: List<u8>, out: mut i64) -> i32 {
+        let job = match RecoveryRequest.parse(request, true) {
+            ok(r) => r,
+            err(code) => return code,
+        }
+        return self.enqueue_recovery(ctx, job, mut out)
+    }
+
+    fn recovery_result(mut self, ctx: CtxToken, ticket: i64, offset: i32, limit: i32, out: mut List<u8>) -> i32 {
+        let call = self.invocation(ctx) else return STATUS_STALE_CONTEXT
+        if call.granted & READ_ACCESS != READ_ACCESS { return STATUS_MISSING_CAPABILITY }
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        if let b = s.value.bindings {
+            if let frame = b.recovery {
+                if not b.lent and not b.serving and frame.id == s.value.id {
+                    status = frame.result(call.granted, ticket, offset, limit, mut out)
+                }
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
     fn world_restore(mut self, ctx: CtxToken, world: AbiHandle, plan: List<u8>, out: mut i64) -> i32 {
         if self.has_capability(ctx, CAP_ACTION_AUDIT) == 0 { return STATUS_MISSING_CAPABILITY }
         if plan.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
@@ -12816,6 +12915,7 @@ impl HostV1 for CoreHost {
         }
         if already_queued { return leave(s, e, STATUS_CONFLICT) }
         e.value.actions.frame_ops.push(FrameOp.CraftingTransfer(CraftingTransfer {
+            actor: "plugin:{s.value.id}",
             moves: moves.copy(), use_max: use_max, reply: reply.copy(), reply_prefix: reply_prefix.copy(),
         }))
         return leave(s, e, STATUS_OK)
@@ -14365,6 +14465,7 @@ impl HostV1 for CoreHost {
     fn invocation(self, ctx: CtxToken) -> Invocation? {
         let s = unsafe { state_at(self.state) }
         let live = s.value.live
+        let granted = self.granted & ~s.value.revoked_recovery
         let query = if let b = s.value.bindings { b.query_service } else { false }
         let act_service = if let b = s.value.bindings { b.act_service } else { false }
         var preflight = false
@@ -14381,7 +14482,7 @@ impl HostV1 for CoreHost {
         if live == 0 or ctx.raw != live {
             return none
         }
-        return some(Invocation { token: ctx, granted: self.granted, features: self.features, query: query, act_service: act_service, break_check: preflight, audit: audit })
+        return some(Invocation { token: ctx, granted: granted, features: self.features, query: query, act_service: act_service, break_check: preflight, audit: audit })
     }
 
     fn keep_result(mut self, ctx: CtxToken, data: List<u8>) {
@@ -14422,8 +14523,8 @@ impl HostV1 for CoreHost {
     }
 
     fn has_capability(mut self, ctx: CtxToken, capability: u32) -> i32 {
-        _ = ctx
-        return if capability < 64 and ((self.granted >> u64(capability)) & 1) != 0 { 1 } else { 0 }
+        let now = self.invocation(ctx) else return STATUS_STALE_CONTEXT
+        return if capability < 64 and ((now.granted >> u64(capability)) & 1) != 0 { 1 } else { 0 }
     }
 
     fn plugin_limits(mut self, ctx: CtxToken, out: mut PluginLimits) -> i32 {
@@ -14753,6 +14854,10 @@ pub struct HostBox {
 }
 
 impl HostBox {
+    pub fn revoke_recovery(mut self, revoked: u64) {
+        self.state.value.revoked_recovery |= revoked & RECOVERY_MASK
+    }
+
     pub fn update_batch(mut self, ticket: i64, update: own MineUpdate) -> bool {
         match update {
             MineUpdate.Start(origin, count) => {

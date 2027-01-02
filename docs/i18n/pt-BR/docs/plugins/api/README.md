@@ -7,7 +7,7 @@ description: Como funciona a API de plugins do Calcite, com a convenção de cha
 
 Gerado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. Não edite manualmente.
 
-Versão 1.191, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versão 1.192, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). O projeto está em [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 A ABI estável e plana entre o Calcite e seus plugins. Plugins nativos usam a tabela do host recebida em `calcite_v1_bind`; plugins WASM importam as mesmas funções do módulo `calcite_v1`. Os argumentos são valores simples de C e WASM: inteiros, valores de ponto flutuante, identificadores de 64 bits, um token de contexto e pares de ponteiro e comprimento na memória do próprio plugin.
 
@@ -157,7 +157,7 @@ Um identificador é um `u64`: o índice do slot nos bits 0 a 31, sua geração n
 
 ## Capacidades {#capabilities}
 
-O plugin pede capacidades em `plugin.toml`. Por padrão recebe as que o administrador não negar em `plugins/capabilities.toml`, exceto `ore_settings` e `pause_hold`, que sempre exigem uma concessão explícita nesse arquivo. Com `require-trusted-plugins=true`, as concedidas a pedido não exigem mais nada. Para as demais, conceda a capacidade nesse arquivo ou, se a capacidade permitir, inclua o plugin em `trusted-plugins` (D15, D2514).
+O plugin pede capacidades em `plugin.toml`. Por padrão recebe as que o administrador não negar em `plugins/capabilities.toml`, exceto `ore_settings`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` e `pause_hold`, que sempre exigem uma concessão explícita nesse arquivo. Com `require-trusted-plugins=true`, as concedidas a pedido não exigem mais nada. Para as demais, conceda a capacidade nesse arquivo ou, se a capacidade permitir, inclua o plugin em `trusted-plugins` (D15, D2514).
 
 | Capacidade | Bit | Concedida mediante solicitação | Permite |
 | --- | --- | --- | --- |
@@ -198,6 +198,10 @@ O plugin pede capacidades em `plugin.toml`. Por padrão recebe as que o administ
 | `ore_settings` | 34 | não | Altera quatro configurações de minérios em `calcite.properties` para a próxima inicialização. O proprietário deve autorizar isso explicitamente, mesmo para plugins confiáveis com `require-trusted-plugins=false`. |
 | `pause_hold` | 35 | não | Permite que o servidor continue processando ticks sem jogadores. O proprietário precisa conceder a capacidade explicitamente até para plugins confiáveis. A negação tem prioridade. |
 | `broadcast_filter` | 36 | não | Lê e filtra as mensagens do sistema enviadas por `server_broadcast`, incluindo a permissão e os destinatários. O modo estrito exige uma concessão explícita até para plugins confiáveis. |
+| `recovery_read` | 37 | não | Ler instantâneos e resultados de recuperação. Nos dois modos, o proprietário precisa conceder essa permissão explicitamente, mesmo a plugins confiáveis. Uma recusa tem prioridade. |
+| `recovery_history` | 38 | não | Acompanhar alterações confirmadas no inventário e mortes. Nos dois modos, o proprietário precisa conceder essa permissão explicitamente, mesmo a plugins confiáveis. Uma recusa tem prioridade. |
+| `recovery_write` | 39 | não | Solicitar uma recuperação com verificação do estado atual. Nos dois modos, o proprietário precisa conceder essa permissão explicitamente, mesmo a plugins confiáveis. Uma recusa tem prioridade. |
+| `recovery_compensate` | 40 | não | Permitir que um plugin com acesso de escrita à recuperação conceda compensações. Nos dois modos, o proprietário precisa conceder essa permissão explicitamente, mesmo a plugins confiáveis. Uma recusa tem prioridade. |
 
 ### Importações por capacidade {#imports-by-capability}
 
@@ -236,6 +240,9 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
 | `pause_hold` | `server_pause_hold` |
+| `recovery_read` | `recovery_query`, `recovery_result` |
+| `recovery_history` | `recovery_watch` |
+| `recovery_write` | `recovery_apply` |
 
 ## Exportações {#exports}
 
