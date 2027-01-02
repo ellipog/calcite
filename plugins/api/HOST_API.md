@@ -98,9 +98,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-By default a plugin gets the capabilities it requests except `ore_settings` and those listed under `deny` in `plugins/capabilities.toml`. The owner must explicitly grant `ore_settings` even to a trusted plugin. For this capability `deny` wins over `grant`.
+By default a plugin gets the capabilities it requests except `ore_settings`, `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` and those listed under `deny` in `plugins/capabilities.toml`. All six require an explicit owner grant, even for trusted plugins. For these capabilities `deny` takes precedence over `grant`.
 
-With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 37 capabilities are granted on request, such as `files`. The other 28, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
+With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 41 capabilities are granted on request, such as `files`. The other 32, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`.
 
 ```toml
 [plugins.notes]
@@ -111,13 +111,13 @@ In that mode an ID in `trusted-plugins` gets them without a grant, except the on
 
 ## Versions
 
-The ABI is at version 1.191. A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1: the server checks only the major version of `api_version`. The plugin store turns down a WASM plugin that calls a function newer than its `api_version`, so give the version its newest function came in. Minor versions only add functions, events and providers, and the reference gives the version each came in. On an older server a newer function returns `unsupported`, so a plugin checks `has_feature` or `abi_version` before relying on one. IDs are resolved by name at load, never compiled in, so plugins keep working across Minecraft updates.
+The ABI is at version 1.192. A plugin built for `calcite_v1` loads on any Calcite with ABI major version 1: the server checks only the major version of `api_version`. The plugin store turns down a WASM plugin that calls a function newer than its `api_version`, so give the version its newest function came in. Minor versions only add functions, events and providers, and the reference gives the version each came in. On an older server a newer function returns `unsupported`, so a plugin checks `has_feature` or `abi_version` before relying on one. IDs are resolved by name at load, never compiled in, so plugins keep working across Minecraft updates.
 
 From Calcite 1.0 on, the plugin API only gets additions, so a plugin made for 1.0 goes on working in every Calcite 1.x. A plugin that pins a Minecraft version in `mc_version`, or protocol numbers in `protocol`, still needs a server with those.
 
 ## Status
 
-The pages describe ABI 1.191, and the host has every function and event in it. A plugin can't take over [recipe matching or what each player is sent](../../docs/plugins/providers.md#providers) yet: claiming either one fails with `unsupported`.
+The pages describe ABI 1.192, and the host has every function and event in it. A plugin can't take over [recipe matching or what each player is sent](../../docs/plugins/providers.md#providers) yet: claiming either one fails with `unsupported`.
 
 ## Pages
 

@@ -1,0 +1,346 @@
+/// Changes to membership of the entity list, kept apart from the placement and kill logs.
+module world.entity_lifecycle
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import world.body.{Body}
+import world.change_log.{ChangeCause, HeldView}
+import world.display.{Prop}
+import world.item_entity.{INFINITE_LIFETIME, INFINITE_PICKUP_DELAY, ItemEntity}
+import world.uuids.{uuid_of}
+
+// Keep the turn's uncommitted images and the inverse window bounded independently.
+const MAX_PENDING: usize = 128
+const MAX_INVERSES: usize = 64
+const MAX_IMAGE: usize = 32768
+
+fn player_tag(uuid: (i64, i64)) -> Tag {
+    return Tag.Str(Uuid.new(uuid.0, uuid.1).to_string())
+}
+
+// A shoulder or a saved vehicle can later put an identity back into the live
+// list. Only walk bounded entity trees and treat unreadable identities as busy.
+fn tree_clear(tag: Tag, uuid: (i64, i64)) -> bool {
+    let Tag.Compound(row) = tag else return false
+    let id = uuid_of(row, "UUID") else return false
+    if id == uuid { return false }
+    if let children = row.find("Passengers") {
+        let Tag.List(riders) = children else return false
+        for rider in riders {
+            if not tree_clear(rider, uuid) { return false }
+        }
+    }
+    return true
+}
+
+pub fn life_shoulder_clear(tag: Tag, uuid: (i64, i64)) -> bool {
+    let Tag.Compound(row) = tag else return false
+    return row.is_empty() or (tag.fits_network(MAX_IMAGE, 64) and tree_clear(tag, uuid))
+}
+
+pub fn life_player_clear(data: JavaHashMap<String, Tag>, uuid: (i64, i64), preparing: bool) -> bool {
+    if data.contains("UUID") {
+        let id = uuid_of(data, "UUID") else return false
+        if id == uuid { return false }
+    }
+    if let left = data.find("ShoulderEntityLeft") {
+        if not life_shoulder_clear(left, uuid) { return false }
+    }
+    if let right = data.find("ShoulderEntityRight") {
+        if not life_shoulder_clear(right, uuid) { return false }
+    }
+    if let saved = data.find("RootVehicle") {
+        if preparing or not saved.fits_network(MAX_IMAGE, 64) { return false }
+        let Tag.Compound(root) = saved else return false
+        let attach = uuid_of(root, "Attach") else return false
+        let vehicle = root.find("Entity") else return false
+        if attach == uuid or not tree_clear(vehicle, uuid) { return false }
+    }
+    if let saved = data.find("ender_pearls") {
+        if preparing or not saved.fits_network(MAX_IMAGE, 64) { return false }
+        let Tag.List(pearls) = saved else return false
+        for pearl in pearls {
+            if not tree_clear(pearl, uuid) { return false }
+        }
+    }
+    return true
+}
+
+/// The image before dismount or destruction, or just after the new row was installed.
+/// Keep only a detached prop or inert item for a guarded inverse. Never read a
+/// replacement from the caller's NBT.
+pub struct LifeEdge {
+    pub uuid: (i64, i64)
+    pub id: i32
+    pub incarnation: i64
+    pub at: (f64, f64, f64)
+    pub present: bool
+    pub image: Tag
+    pub action: String
+    pub reason: String
+    pub prop: Prop? = none
+    pub stationary: Box<ItemEntity>? = none
+    item_approved: bool = false
+    pub actor: (i64, i64)? = none
+    pub related: (i64, i64)? = none
+    pub related_event: i64 = 0
+    pub handle: u64 = 0
+    pub registry: i64 = 0
+    pub event_id: i64 = 0
+}
+
+fn inert_item_body(b: Body) -> bool {
+    if not b.no_gravity or not b.invulnerable or b.vehicle != none or not b.passengers.is_empty() or
+        not b.riding_with.is_empty() or b.leashed_to != none or b.paired_riders != none or b.portal_process != none or
+        b.portal_cooldown != 0 or b.boarding_cooldown != 0 or b.deflected_by != -1 or b.removed or b.killed or
+        b.moved_away or not b.posted.is_empty() or not b.extras.is_empty() or b.in_water or b.lava != 0.0 or
+        b.fire != 0 or b.fall != 0.0 or b.vx != 0.0 or b.vy != 0.0 or b.vz != 0.0 or
+        not b.x.is_finite() or not b.y.is_finite() or not b.z.is_finite() or
+        not b.x_rot.is_finite() or not b.y_rot.is_finite() { return false }
+    return true
+}
+
+impl LifeEdge {
+    pub fn of(b: Body, name: own String, incarnation: i64, state: own Tag, present: bool, owner: (i64, i64)?, held: HeldView?) -> LifeEdge {
+        var image = JavaHashMap<String, Tag>()
+        image.insert(String("uuid"), player_tag(b.uuid))
+        image.insert(String("type"), Tag.Str(name))
+        image.insert(String("id"), Tag.Int(b.id))
+        image.insert(String("incarnation"), Tag.Long(incarnation))
+        image.insert(String("present"), Tag.Byte(if present { 1 } else { 0 }))
+        image.insert(String("position"), Tag.List([Tag.Double(b.x), Tag.Double(b.y), Tag.Double(b.z)]))
+        image.insert(String("rotation"), Tag.List([Tag.Float(b.y_rot), Tag.Float(b.x_rot)]))
+        image.insert(String("passengers"), Tag.IntArray(b.passengers.copy()))
+        if let v = b.vehicle { image.insert(String("vehicle"), Tag.Int(v)) }
+        if let id = b.leashed_to { image.insert(String("leash"), Tag.Int(id)) }
+        if let uuid = owner { image.insert(String("owner"), player_tag(uuid)) }
+        if let prior = held {
+            // Breaking a holder can already have emptied it. Do not pass the old slots off
+            // as its last state or infer that any of the drops can be granted again.
+            var slots = List<Tag>()
+            for (slot, stack) in prior.slots.enumerate() {
+                let item = stack else continue
+                var one = JavaHashMap<String, Tag>()
+                one.insert(String("slot"), Tag.Int(i32.wrap(slot)))
+                one.insert(String("stack"), item.copy())
+                slots.push(Tag.Compound(one))
+            }
+            image.insert(String("held_before"), Tag.List(slots))
+            image.insert(String("turn_before"), Tag.Int(prior.turn))
+            if let (table, seed) = prior.loot {
+                image.insert(String("table_before"), Tag.Str(table.copy()))
+                image.insert(String("seed_before"), Tag.Long(seed))
+            }
+        }
+        image.insert(String("state"), state)
+        return LifeEdge { uuid: b.uuid, id: b.id, incarnation: incarnation, at: (b.x, b.y, b.z),
+            present: present, image: Tag.Compound(image), action: if present { String("spawn") } else { String("remove") },
+            reason: if present { String("inserted") } else { String("discarded") } }
+    }
+
+    pub fn snapshot(self, world: String, epoch: i64) -> Tag {
+        let Tag.Compound(saved) = self.image else return Tag.End
+        var whole = saved.copy()
+        whole.insert(String("world"), Tag.Str(world.copy()))
+        whole.insert(String("epoch"), Tag.Long(epoch))
+        whole.insert(String("handle"), Tag.Long(i64.wrap(self.handle)))
+        whole.insert(String("registry"), Tag.Long(self.registry))
+        whole.insert(String("event_id"), Tag.Long(self.event_id))
+        return Tag.Compound(whole)
+    }
+
+    // One unowned, unmodified item that cannot age, merge or be picked up
+    // by a player. A hopper can still take it. Only our own synchronous
+    // removal can ever issue its inverse, never a disappearance or pickup.
+    pub fn consider_item(mut self, item: ItemEntity) {
+        if item.age != INFINITE_LIFETIME or item.pickup_delay != INFINITE_PICKUP_DELAY or
+            item.can_try_merge() or item.health != 5 or item.unburnt or item.thrower != none or item.target != none or
+            not item.acted.is_empty() or not item.acted_after.is_empty() { return }
+        let Tag.Compound(stack) = item.stack else return
+        let Tag.Str(key) = stack.find("id") else return
+        if not key.starts_with("minecraft:") or key == "minecraft:air" or key.len() <= 10 { return }
+        if stack.len() != 1 {
+            if stack.len() != 2 { return }
+            let Tag.Int(count) = stack.find("count") else return
+            if count != 1 { return }
+        }
+        if not inert_item_body(item.body) { return }
+        self.stationary = some(Box(item.copy()))
+    }
+
+    pub fn same_live(self, now: LifeEdge) -> bool {
+        return self.present and now.present and
+            ((self.prop != none and now.prop != none) or (self.item_approved and self.stationary != none and now.stationary != none)) and
+            self.incarnation > 0 and self.incarnation == now.incarnation and
+            self.uuid == now.uuid and self.id == now.id and self.image.java_equals(now.image)
+    }
+
+    pub fn record(self, world: String, epoch: i64, why: u32?, cause: ChangeCause) -> Tag {
+        var row = JavaHashMap<String, Tag>()
+        row.insert(String("snapshot"), self.snapshot(world, epoch))
+        row.insert(String("event_id"), Tag.Long(self.event_id))
+        row.insert(String("action"), Tag.Str(self.action.copy()))
+        row.insert(String("cause"), Tag.Str(self.reason.copy()))
+        row.insert(String("source"), Tag.Int(cause.kind))
+        if let uuid = self.actor ?? cause.actor { row.insert(String("actor"), player_tag(uuid)) }
+        if let uuid = self.related { row.insert(String("related"), player_tag(uuid)) }
+        if self.related_event != 0 { row.insert(String("related_event"), Tag.Long(self.related_event)) }
+        if not cause.plugin.is_empty() { row.insert(String("plugin"), Tag.Str(cause.plugin.copy())) }
+        if self.action == "spawn" {
+            if let code = why { row.insert(String("spawn_reason"), Tag.Int(i32.wrap(code))) }
+        }
+        // A missing association is not proof of zero drops or XP.
+        row.insert(String("effects"), Tag.Str(if self.prop != none or self.item_approved { String("none") } else { String("unknown") }))
+        return Tag.Compound(row)
+    }
+}
+
+/// One level's changes, released by the owner only when it returns the entity list.
+pub struct LifeCapture {
+    pub active: bool = false
+    pub pending: List<LifeEdge> = List<LifeEdge>()
+    pub lost: i64 = 0
+    pub despawns: Set<i32> = Set<i32>()
+}
+
+impl LifeCapture {
+    pub fn room(mut self) -> bool {
+        if self.pending.len() < MAX_PENDING { return true }
+        self.lost += 1
+        return false
+    }
+
+    pub fn push(mut self, edge: own LifeEdge) {
+        if self.pending.len() >= MAX_PENDING or not edge.image.fits_network(MAX_IMAGE, 64) {
+            self.lost += 1
+            return
+        }
+        self.pending.push(edge)
+    }
+}
+
+/// The authority is the most recent committed edge, not a caller-supplied absence.
+pub struct LifeClaim {
+    pub world: String
+    pub edge: LifeEdge
+}
+
+/// A successful preflight alone says nothing about whether either row committed.
+pub struct LifeConversion {
+    pub world: usize
+    pub from: i32
+    pub before: (i64, i64)
+    pub to: i32
+    pub after: (i64, i64)
+    removed: i64 = 0
+    added: i64 = 0
+}
+
+impl LifeConversion {
+    /// Whichever edge commits second links to the first. Never relabel a single
+    /// discard, a transfer or an insertion which did not replace its source.
+    pub fn observe(mut self, world: usize, edge: mut LifeEdge) {
+        if world != self.world { return }
+        if edge.action == "spawn" and edge.id == self.to and edge.uuid == self.after and self.added == 0 {
+            self.added = edge.event_id
+            if self.removed == 0 { return }
+            edge.related_event = self.removed
+            edge.related = some(self.before)
+        } else if edge.action == "remove" and edge.id == self.from and edge.uuid == self.before and self.removed == 0 {
+            self.removed = edge.event_id
+            if self.added == 0 { return }
+            edge.related_event = self.added
+            edge.related = some(self.after)
+        } else { return }
+        edge.reason = String("conversion")
+    }
+}
+
+pub struct LifeLedger {
+    pub epoch: i64 = 0
+    pub claims: List<LifeClaim> = List<LifeClaim>()
+    // An unloaded identity can still be held outside the live row set. If the set
+    // fills, stop certifying absence for this epoch instead of dropping evidence.
+    uncertain: Set<(i64, i64)> = Set<(i64, i64)>()
+    pub incomplete: bool = false
+}
+
+fn continues_item(old: LifeEdge, edge: LifeEdge) -> bool {
+    if old.item_approved and old.stationary != none and old.present != edge.present and
+        old.handle == edge.handle and old.registry == edge.registry and old.event_id < edge.event_id and
+        ((old.present and edge.action == "remove" and old.id == edge.id and old.incarnation == edge.incarnation) or
+            (not old.present and edge.action == "spawn" and old.reason == "recovery" and
+                old.id != edge.id and old.incarnation < edge.incarnation)) {
+        let Tag.Compound(first) = old.image else return false
+        let Tag.Compound(last) = edge.image else return false
+        return first["state"].java_equals(last["state"])
+    }
+    return false
+}
+
+impl LifeLedger {
+    // Only a command can start this chain. An ordinary disappearance always
+    // cancels it, even if the item happened to have all the right flags.
+    pub fn qualify_item(self, world: String, edge: mut LifeEdge, command: bool) {
+        edge.item_approved = false
+        if edge.stationary == none { return }
+        if self.continuous(edge.uuid) and edge.incarnation > 0 and edge.event_id > 0 {
+            if command and edge.present and edge.action == "spawn" and edge.reason == "inserted" {
+                edge.item_approved = true
+                return
+            }
+            if edge.reason == "recovery" {
+                for prior in self.claims {
+                    if prior.world != world or prior.edge.uuid != edge.uuid { continue }
+                    if continues_item(prior.edge, edge) {
+                        edge.item_approved = true
+                        return
+                    }
+                    break
+                }
+            }
+        }
+        edge.stationary = none
+    }
+
+    pub fn record(mut self, world: String, edge: own LifeEdge) {
+        // Arrival in *any* world, including a load or a transfer, voids an older inverse.
+        if let i = self.claims.position(|v| v.edge.uuid == edge.uuid) { _ = self.claims.remove(i) }
+        if edge.action == "unload" or edge.action == "transfer_out" {
+            if self.uncertain.len() < 1024 { self.uncertain.insert(edge.uuid) }
+            else { self.incomplete = true }
+        }
+        if (edge.prop == none and (not edge.item_approved or edge.stationary == none)) or edge.incarnation <= 0 or (edge.action != "spawn" and edge.action != "remove") { return }
+        if self.claims.len() == MAX_INVERSES { _ = self.claims.remove(0) }
+        self.claims.push(LifeClaim { world: world.copy(), edge: edge })
+    }
+
+    pub fn continuous(self, uuid: (i64, i64)) -> bool {
+        return not self.incomplete and not self.uncertain.contains(uuid)
+    }
+
+    pub fn find<F: Fn(i64) -> bool>(self, world: String, uuid: (i64, i64), visible: F) -> LifeEdge? {
+        for claim in self.claims {
+            if claim.world == world and claim.edge.uuid == uuid and claim.edge.event_id > 0 and visible(claim.edge.event_id) {
+                return some(claim.edge.copy())
+            }
+        }
+        return none
+    }
+}
+
+pub fn life_result(status: str, reason: str) -> Tag {
+    return life_report(status, reason, none, none)
+}
+
+pub fn life_report(status: str, reason: str, before: Tag?, after: Tag?) -> Tag {
+    var result = JavaHashMap<String, Tag>()
+    result.insert(String("status"), Tag.Str(String(status)))
+    if reason != "" { result.insert(String("reason"), Tag.Str(String(reason))) }
+    if let state = before {
+        if after == none { result.insert(String("snapshot"), state.copy()) }
+        else { result.insert(String("before"), state.copy()) }
+    }
+    if let state = after { result.insert(String("after"), state.copy()) }
+    return Tag.Compound(result)
+}

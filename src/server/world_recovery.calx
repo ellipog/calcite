@@ -1,0 +1,418 @@
+/// Guarded, one-block recovery. The batch and row identify the plugin's logical edit,
+/// while the journal sequence identifies the rescue point that actually includes it.
+module server.world_recovery
+
+import command.block_state.{parse_for_block}
+import command.reader.{Reader}
+import nbt.tag.{MAX_DEPTH, Tag}
+import plugin.abi_v1.{BlockPos}
+import plugin.restore.{RestoreBlock, RestorePlan, fills_itself, stacks_in}
+import registry.components.{ItemCodecs}
+import resources.identifier.{Identifier}
+import std.bytes.{hex}
+import std.hash.{sha256}
+import world.states.{StateCodec}
+import worldgen.block_entities.{components_loaded, front_across, loaded_reporting}
+import worldgen.facts.{Facts}
+
+// Leave room for the actual before and after, the plugin's identity and the journal envelope.
+pub const RECOVERY_BLOCK_BYTES: usize = 65536
+const RECEIPT_BYTES: usize = 2 * RECOVERY_BLOCK_BYTES + 4096
+const MAX_ROWS: usize = 4096
+const MAX_BYTES: usize = 4194304
+
+pub fn recovery_size(value: Tag) -> usize {
+    // The record is nested inside a row, list, saved-data envelope and result.
+    if not value.fits_depth(MAX_DEPTH - 10) { return MAX_BYTES + 1 }
+    var bytes = List<u8>()
+    if let err(_) = value.write_any(mut bytes) { return MAX_BYTES + 1 }
+    return bytes.len()
+}
+
+pub fn world_receipts_id() -> Identifier {
+    return Identifier { namespace: "calcite", path: "world_recovery" }
+}
+
+pub fn world_answer(status: str, reason: String) -> Tag {
+    var out = JavaHashMap<String, Tag>()
+    out.insert("status", Tag.Str(String(status)))
+    if not reason.is_empty() { out.insert("reason", Tag.Str(reason.copy())) }
+    return Tag.Compound(out)
+}
+
+pub fn world_position(fields: JavaHashMap<String, Tag>) -> BlockPos? {
+    let Tag.IntArray(p) = fields.find("pos") else return none
+    if p.len() != 3 or p[0] < -30000000 or p[0] >= 30000000 or p[2] < -30000000 or p[2] >= 30000000 { return none }
+    return some(BlockPos { x: p[0], y: p[1], z: p[2] })
+}
+
+pub fn world_snapshot(world: String, handle: u64, epoch: i64, revision: u64, pos: BlockPos, state: String, entity: Tag?) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("world", Tag.Str(world.copy()))
+    fields.insert("handle", Tag.Long(i64.wrap(handle)))
+    fields.insert("epoch", Tag.Long(epoch))
+    fields.insert("revision", Tag.Long(i64.wrap(revision)))
+    fields.insert("pos", Tag.IntArray([pos.x, pos.y, pos.z]))
+    fields.insert("state", Tag.Str(state.copy()))
+    if let found = entity { fields.insert("entity", found.copy()) }
+    return Tag.Compound(fields)
+}
+
+// The transfer coordinator owns changes to occupied holders. Metadata may change only
+// if each item, including its slot and complete components, remains where it was.
+fn unchanged_items(block: RestoreBlock) -> bool {
+    var occupied = false
+    for entry in [block.expect_entity.copy(), block.entity.copy()] {
+        let tag = entry else continue
+        if fills_itself(tag) { return false }
+        let ok(stacks) = stacks_in(tag, true) else return false
+        occupied = occupied or not stacks.is_empty()
+    }
+    if not occupied { return true }
+    if block.expect != block.state { return false }
+    let Tag.Compound(before) = block.expect_entity else return false
+    let Tag.Compound(after) = block.entity else return false
+    for key in ["Items", "Book", "RecordItem", "item", "server_data"] {
+        if let old = before.find(key) {
+            let given = after.find(key) else return false
+            if not old.java_equals(given) { return false }
+        } else if after.contains(key) { return false }
+    }
+    return true
+}
+
+/// An inverse must be able to round-trip the data it restores. A missing required field,
+/// unknown type, bad component or a dropped field is a refusal before the first write.
+pub fn world_block_valid(f: Facts, state: u32, entity: Tag?, items: Shared<ItemCodecs>?) -> bool {
+    let kind = f.state_entity_kind(state) else return entity == none and not f.has_block_entity(state)
+    if kind == "minecraft:piston" { return false }
+    let Tag.Compound(data) = entity else return false
+    let Tag.Str(id) = data.find("id") else return false
+    if id != kind { return false }
+    var problems = List<String>()
+    let ok(loaded) = loaded_reporting(kind, data, items.copy(), front_across(f.codec, state), mut problems) else return false
+    let (components, problem) = components_loaded(data, items)
+    if not problems.is_empty() or problem != none { return false }
+    var result = loaded
+    result.insert("components", Tag.Compound(components))
+    for key in ["id", "x", "y", "z", "keepPacked"] {
+        if let v = data.find(key) { result.insert(String(key), v.copy()) }
+    }
+    return Tag.Compound(result).java_equals(Tag.Compound(data.copy()))
+}
+
+/// Use the same state grammar as world_restore. Do not accept incomplete data as a
+/// replacement for the snapshot, even where the state still has the same numeric ID.
+pub fn world_plan(fields: JavaHashMap<String, Tag>, current: Tag, pos: BlockPos, state: u32, codec: StateCodec, items: Shared<ItemCodecs>?) -> RestorePlan ! String {
+    let Tag.Compound(before) = current else fail "snapshot"
+    let Tag.Compound(after) = fields.find("after") else fail "after"
+    for (key, value) in after {
+        if key == "state" or key == "entity" { continue }
+        if key == "revision" or key == "epoch" or key == "handle" {
+            let Tag.Long(_) = value else fail "after_field"
+            continue
+        }
+        if key != "world" and key != "pos" { fail "after_field" }
+        if not before[key].java_equals(value) { fail "target" }
+    }
+    let Tag.Str(text) = after.find("state") else fail "state"
+    var reader = Reader.new(text.copy())
+    if not reader.can_read() or reader.peek() == '#' { fail "state" }
+    let ok(parsed) = parse_for_block(mut reader, codec, false) else fail "state"
+    if reader.can_read() { fail "state" }
+    var block = RestoreBlock { pos: pos, expect: state, state: parsed.state, expect_entity: none, entity: none }
+    if let entity = before.find("entity") {
+        block.expect_entity = some(entity.copy())
+    }
+    if let entity = after.find("entity") {
+        let Tag.Compound(data) = entity else fail "entity"
+        let Tag.Int(x) = data.find("x") else fail "entity_position"
+        let Tag.Int(y) = data.find("y") else fail "entity_position"
+        let Tag.Int(z) = data.find("z") else fail "entity_position"
+        if x != pos.x or y != pos.y or z != pos.z { fail "entity_position" }
+        block.entity = some(entity.copy())
+    }
+    if not unchanged_items(block) { fail "occupied_or_loot" }
+    if block.expect == block.state {
+        if let entity = block.entity {
+            if let original = block.expect_entity {
+                if original.java_equals(entity) { fail "unchanged" }
+            }
+        } else if block.expect_entity == none { fail "unchanged" }
+    }
+    var held = List<Tag>()
+    if let given = block.entity {
+        let ok(stacks) = stacks_in(given, true) else fail "items"
+        for stack in stacks {
+            let codecs = items else fail "items"
+            let normalized = codecs.value.copied_stack(stack) else fail "items"
+            held.push(normalized)
+        }
+    }
+    block.had = held.copy()
+    block.holds = held
+    return RestorePlan { blocks: [block] }
+}
+
+pub struct WorldRow {
+    pub plugin: String
+    pub world: String
+    pub operation: i64
+    pub batch: i64
+    pub row: i32
+    pub digest: String
+}
+
+impl WorldRow {
+    pub fn read(plugin: String, world: String, request: Tag) -> WorldRow? {
+        let Tag.Compound(fields) = request else return none
+        let Tag.Long(operation) = fields.find("operation") else return none
+        let Tag.Long(batch) = fields.find("batch") else return none
+        let Tag.Int(row) = fields.find("row") else return none
+        if operation <= 0 or batch <= 0 or row < 0 { return none }
+        return some(WorldRow { plugin: plugin.copy(), world: world.copy(), operation: operation, batch: batch, row: row, digest: hex(sha256(request.to_snbt().to_bytes())) })
+    }
+}
+
+struct Receipt {
+    id: WorldRow
+    value: Tag
+    // Zero until the first snapshot after this edit.
+    sequence: u64 = 0
+    // A receipt loaded from disk has already crossed the save boundary.
+    loaded: bool = false
+    volatile_only: bool = false
+    bytes: usize
+}
+
+// Reject a damaged receipt before any of its rows are made available. The previous
+// boot's epoch and handle need not match the live ones, but both images must agree.
+fn saved_image(image: Tag, world: String) -> bool {
+    let Tag.Compound(fields) = image else return false
+    let Tag.Str(name) = fields.find("world") else return false
+    let Tag.Str(state) = fields.find("state") else return false
+    let Tag.Long(_) = fields.find("handle") else return false
+    let Tag.Long(_) = fields.find("epoch") else return false
+    let Tag.Long(revision) = fields.find("revision") else return false
+    if name != world or state.is_empty() or revision == 0 { return false }
+    let pos = world_position(fields) else return false
+    if let found = fields.find("entity") {
+        let Tag.Compound(data) = found else return false
+        let Tag.Int(x) = data.find("x") else return false
+        let Tag.Int(y) = data.find("y") else return false
+        let Tag.Int(z) = data.find("z") else return false
+        if (x, y, z) != (pos.x, pos.y, pos.z) { return false }
+    }
+    return true
+}
+
+fn saved_images(value: JavaHashMap<String, Tag>, world: String) -> bool {
+    let Tag.Str(status) = value.find("status") else return false
+    if status != "partial" and status != "failed" and status != "applied" { return false }
+    let before = value.find("before") else {
+        let Tag.Str(reason) = value.find("reason") else return false
+        return status == "partial" and reason == "oversized_result" and not value.contains("after")
+    }
+    if not saved_image(before, world) { return false }
+    let after = value.find("after") else {
+        let Tag.Str(reason) = value.find("reason") else return false
+        return status == "partial" and reason == "unloaded_after"
+    }
+    if not saved_image(after, world) { return false }
+    let Tag.Compound(a) = before else return false
+    let Tag.Compound(b) = after else return false
+    return a["pos"] == b["pos"] and a["epoch"] == b["epoch"] and a["handle"] == b["handle"]
+}
+
+impl Receipt {
+    fn result(self, durable: u64) -> Tag {
+        let Tag.Compound(fields) = self.value else return world_answer("unknown", "receipt")
+        var out = fields.copy()
+        let saved = self.loaded or (self.sequence > 0 and self.sequence <= durable)
+        out.insert("saved", Tag.Byte(if saved { 1 } else { 0 }))
+        let how = if self.volatile_only { "volatile" } else if self.loaded { "recovered" } else if saved { "journaled" } else { "pending" }
+        out.insert("durability", Tag.Str(String(how)))
+        if self.sequence != 0 { out.insert("journal", Tag.Long(i64.wrap(self.sequence))) }
+        return Tag.Compound(out)
+    }
+
+    fn pack(self) -> Tag {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert("plugin", Tag.Str(self.id.plugin.copy()))
+        fields.insert("digest", Tag.Str(self.id.digest.copy()))
+        fields.insert("journal", Tag.Long(i64.wrap(self.sequence)))
+        fields.insert("receipt", self.value.copy())
+        return Tag.Compound(fields)
+    }
+
+    fn unpack(tag: Tag) -> Receipt? {
+        let Tag.Compound(fields) = tag else return none
+        let Tag.Str(plugin) = fields.find("plugin") else return none
+        let Tag.Str(digest) = fields.find("digest") else return none
+        let Tag.Long(sequence) = fields.find("journal") else return none
+        let Tag.Compound(value) = fields.find("receipt") else return none
+        let Tag.Str(world) = value.find("world") else return none
+        let Tag.Long(operation) = value.find("operation") else return none
+        let Tag.Long(batch) = value.find("batch") else return none
+        let Tag.Int(row) = value.find("row") else return none
+        if not saved_images(value, world) { return none }
+        if plugin.is_empty() or world.is_empty() or digest.len() != 64 or sequence <= 0 or operation <= 0 or batch <= 0 or row < 0 { return none }
+        let id = WorldRow { plugin: plugin.copy(), world: world.copy(), operation: operation, batch: batch, row: row, digest: digest.copy() }
+        return some(Receipt { id: id, value: Tag.Compound(value.copy()), sequence: u64.wrap(sequence), loaded: true, bytes: recovery_size(tag) })
+    }
+}
+
+/// Bounded bridge between the durable request history and the world's own rescue log.
+/// Pending rows cannot be evicted. A missing or malformed record never authorizes a retry.
+pub struct WorldReceipts {
+    pub ready: bool = false
+    pub blocked: bool = false
+    pending: bool = false
+    pub flight: u64 = 0
+    rows: List<Receipt> = []
+    checked: usize = 0
+    bytes: usize = 0
+}
+
+impl WorldReceipts {
+    pub fn load(mut self, root: JavaHashMap<String, Tag>?, failed: bool) {
+        if self.ready { return }
+        self.ready = true
+        self.blocked = true
+        if failed { return }
+        let file = root else {
+            self.blocked = false
+            return
+        }
+        let Tag.Compound(data) = file.find("data") else return
+        let Tag.Int(schema) = data.find("schema") else return
+        if schema != 1 { return }
+        let Tag.List(rows) = data.find("rows") else return
+        if rows.len() > MAX_ROWS { return }
+        var operations = Set<String>()
+        var positions = Set<String>()
+        for entry in rows {
+            let saved = Receipt.unpack(entry) else return
+            let key = "{saved.id.plugin} {saved.id.world}"
+            let op = "{key} {saved.id.operation}"
+            let pos = "{key} {saved.id.batch} {saved.id.row}"
+            if operations.contains(op) or positions.contains(pos) or saved.bytes > RECEIPT_BYTES { return }
+            operations.insert(op)
+            positions.insert(pos)
+            self.bytes += saved.bytes
+            if self.bytes > MAX_BYTES { return }
+            self.rows.push(saved)
+        }
+        self.blocked = false
+    }
+
+    pub fn lookup(self, plugin: String, world: String, operation: i64, durable: u64, check: WorldRow?) -> Tag? {
+        if not self.ready or self.blocked { return some(world_answer("unknown", "receipt_store")) }
+        for held in self.rows {
+            if held.id.plugin != plugin or held.id.world != world { continue }
+            if let id = check {
+                if held.id.operation != operation and held.id.batch == id.batch and held.id.row == id.row {
+                    return some(world_answer("conflict", "batch_row"))
+                }
+                if held.id.operation == operation and held.id.digest != id.digest {
+                    return some(world_answer("conflict", "operation"))
+                }
+            }
+            if held.id.operation == operation { return some(held.result(durable)) }
+        }
+        return none
+    }
+
+    // Try each newly saved row once. In the absence of a matching permit
+    // a later query can still reconcile the row, but it may never run it.
+    pub fn acknowledged(mut self, durable: u64) -> (WorldRow, Tag)? {
+        if not self.ready or self.blocked or self.checked >= self.rows.len() { return none }
+        let next = self.checked
+        if self.rows[next].volatile_only {
+            self.checked += 1
+            return none
+        }
+        if not self.rows[next].loaded and (self.rows[next].sequence == 0 or self.rows[next].sequence > durable) { return none }
+        self.checked += 1
+        return some((self.rows[next].id.copy(), self.rows[next].result(durable)))
+    }
+
+    pub fn room(mut self, durable: u64) -> bool {
+        if not self.ready or self.blocked { return false }
+        while self.rows.len() >= MAX_ROWS or self.bytes + RECEIPT_BYTES > MAX_BYTES {
+            if not self.rows[0].loaded and not self.rows[0].volatile_only and (self.rows[0].sequence == 0 or self.rows[0].sequence > durable) { return false }
+            if self.checked > 0 { self.checked -= 1 }
+            let first = self.rows.remove(0)
+            self.bytes -= first.bytes
+        }
+        return true
+    }
+
+    pub fn record(mut self, id: WorldRow, status: String, reason: String, before: Tag, after: Tag?, volatile_only: bool = false) -> Tag {
+        var value = JavaHashMap<String, Tag>()
+        value.insert("operation", Tag.Long(id.operation))
+        value.insert("batch", Tag.Long(id.batch))
+        value.insert("row", Tag.Int(id.row))
+        value.insert("world", Tag.Str(id.world.copy()))
+        value.insert("status", Tag.Str(status.copy()))
+        if not reason.is_empty() { value.insert("reason", Tag.Str(reason.copy())) }
+        value.insert("before", before.copy())
+        if let actual = after { value.insert("after", actual.copy()) }
+        var held = Receipt { id: id.copy(), value: Tag.Compound(value), bytes: 0, volatile_only: volatile_only }
+        held.bytes = recovery_size(held.pack())
+        if held.bytes > RECEIPT_BYTES {
+            var short = JavaHashMap<String, Tag>()
+            short.insert("operation", Tag.Long(id.operation))
+            short.insert("batch", Tag.Long(id.batch))
+            short.insert("row", Tag.Int(id.row))
+            short.insert("world", Tag.Str(id.world.copy()))
+            short.insert("status", Tag.Str(String("partial")))
+            short.insert("reason", Tag.Str(String("oversized_result")))
+            held.value = Tag.Compound(short)
+            held.bytes = recovery_size(held.pack())
+        }
+        if not volatile_only { self.pending = true }
+        self.bytes += held.bytes
+        let result = held.result(0)
+        self.rows.push(held)
+        return result
+    }
+
+    /// Called exactly at the boundary where all staged chunks are handed to the saver.
+    pub fn journal(mut self, sequence: u64) -> Tag? {
+        if not self.pending or self.blocked or sequence == 0 { return none }
+        for held in mut self.rows {
+            if not held.volatile_only and held.sequence == 0 { held.sequence = sequence }
+        }
+        self.pending = false
+        self.flight = sequence
+        return some(self.image())
+    }
+
+    // An interrupted snapshot may have been the last chance to save a block.
+    // Its permit stays reserved. Never carry it into a different rescue log.
+    pub fn interrupt(mut self) {
+        if self.flight != 0 or self.pending { self.blocked = true }
+        self.flight = 0
+        self.pending = false
+    }
+
+    // Send the data file only for the latest completed snapshot. An older
+    // acknowledgement must not replace a newer receipt on disk.
+    pub fn publish(mut self, sequence: u64) -> Tag? {
+        if self.blocked or self.flight == 0 or sequence < self.flight { return none }
+        self.flight = 0
+        return some(self.image())
+    }
+
+    fn image(self) -> Tag {
+        var rows = List<Tag>()
+        for held in self.rows {
+            if not held.volatile_only and held.sequence != 0 { rows.push(held.pack()) }
+        }
+        var data = JavaHashMap<String, Tag>()
+        data.insert("schema", Tag.Int(1))
+        data.insert("rows", Tag.List(rows))
+        return Tag.Compound(data)
+    }
+}

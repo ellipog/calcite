@@ -602,6 +602,8 @@ const ROW_TURN: i32 = -5
 const ROW_BOX: i32 = -6
 const ROW_SET: i32 = -7
 const ROW_MIX: i32 = -8
+const UNDO_GUARD_BYTES: usize = 36
+const GUARDED_EXPECT: u32 = 0x40000000
 // Added to the number of a set or a mix, it stands for it in a row.
 const NAMED: u32 = 0xC0000000
 const NO_UNDO: u32 = 0x80000000
@@ -872,14 +874,20 @@ impl Edit {
     pub fn row(mut self, r: EditRow) {
         self.open = none
         let header = if r.kind == ROW_BLOCK or r.kind == ROW_REMOVE_ENTITY { 24usize } else { 28usize }
-        self.make_room(header + r.data.len())
+        let guarded = r.kind == ROW_BLOCK and r.entity_guard != none
+        let bytes = r.data.len() + (if guarded { UNDO_GUARD_BYTES } else { 0usize })
+        self.make_room(header + bytes)
         self.has_rows = true
         for v in [r.pos.x, r.pos.y, r.pos.z] { put_i32_le(mut self.rows, v) }
-        put_u32_le(mut self.rows, r.expect)
+        put_u32_le(mut self.rows, if guarded { r.expect | GUARDED_EXPECT } else { r.expect })
         put_u32_le(mut self.rows, r.state)
-        put_i32_le(mut self.rows, if r.kind == ROW_BLOCK { i32.wrap(r.data.len()) } else { r.kind })
+        put_i32_le(mut self.rows, if r.kind == ROW_BLOCK { i32.wrap(bytes) } else { r.kind })
         if r.kind == ROW_LINE or r.kind == ROW_BIOME { put_i32_le(mut self.rows, r.count) }
         if r.kind == ROW_ADD_ENTITY or r.kind == ROW_BOX or r.kind == ROW_SLOTS { put_i32_le(mut self.rows, i32.wrap(r.data.len())) }
+        if guarded {
+            self.rows.extend([0u8, 67u8, 71u8, 1u8])
+            if let digest = r.entity_guard { for i in 0usize..32usize { self.rows.push(digest[i]) } }
+        }
         self.rows.extend(r.data)
         self.count += i64(r.count)
     }
@@ -956,6 +964,9 @@ pub struct EditRow {
     /// A block entity's or an entity's NBT, a removed entity's UUID, or a container's slots as
     /// `world_edit` takes them. Use `slots` to read individual slot changes.
     pub data: List<u8> = []
+    /// Opaque expectation for the block entity left by the edit. Keep it with the row.
+    /// Without it, an ordinary block row compares only the state.
+    pub entity_guard: [u8; 32]? = none
 }
 
 /// One change in a container row, in the form `Edit.set_slot` takes. The row's own `expect`
@@ -971,6 +982,13 @@ pub struct SlotEdit {
 }
 
 impl EditRow {
+    /// Whether applying this undo row also checks the block entity's data. A changed
+    /// container can conflict even if its block state is unchanged. `data` remains the
+    /// NBT to put back, including an empty list when the old block had none.
+    pub fn guards_block_entity(self) -> bool {
+        return self.kind == ROW_BLOCK and self.entity_guard != none
+    }
+
     /// Keeps `count` blocks of a block or line, starting at the zero-based `offset` east of its
     /// first block, before any turn. Keeps `expect` and the block entity's data. Giving a different
     /// `state` replaces the state and leaves out the old data, also for the same block turned
@@ -988,6 +1006,7 @@ impl EditRow {
             pos: pos, state: next, expect: self.expect,
             kind: if count == 1 { ROW_BLOCK } else { ROW_LINE }, count: count,
             data: if next == self.state { self.data.copy() } else { [] },
+            entity_guard: self.entity_guard,
         }
     }
 
@@ -1051,6 +1070,14 @@ pub fn rows_in(bytes: List<u8>) -> List<EditRow> ! AbiError {
                 }
             }
         }
+        if size >= 0 and try undo_guarded(bytes, at, size, r.expect) {
+            var digest: [u8; 32] = [0u8; 32]
+            for i in 0usize..32usize { digest[i] = bytes[at + 4 + i] }
+            r.entity_guard = some(digest)
+            r.expect &= ~GUARDED_EXPECT
+            at += UNDO_GUARD_BYTES
+            length -= i32.wrap(UNDO_GUARD_BYTES)
+        }
         r.data = try slice(bytes, mut at, length)
         if size == ROW_SLOTS {
             let (count, _) = try slots_in(r, false)
@@ -1059,6 +1086,19 @@ pub fn rows_in(bytes: List<u8>) -> List<EditRow> ! AbiError {
         out.push(r)
     }
     return out
+}
+
+// A block entity's NBT starts with a compound. A zero at its place is the
+// guard prefix, never an empty tag to discard when a row is truncated.
+fn undo_guarded(bytes: List<u8>, at: usize, size: i32, expect: u32) -> bool ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    if usize.wrap(size) > bytes.len() - at { fail bad }
+    let guarded = expect & NAMED == GUARDED_EXPECT
+    if guarded != (size > 0 and bytes[at] == 0) { fail bad }
+    if not guarded { return false }
+    if usize.wrap(size) < UNDO_GUARD_BYTES or bytes[at + 1] != 67 or bytes[at + 2] != 71 or bytes[at + 3] != 1 { fail bad }
+    if usize.wrap(size) > UNDO_GUARD_BYTES and bytes[at + UNDO_GUARD_BYTES] != 10 { fail bad }
+    return true
 }
 
 // Check the same layout when counting rows as when reading the slots. A plugin passing
@@ -1194,7 +1234,39 @@ fn row_end(rows: List<u8>, at: usize) -> usize ! AbiError {
         }
     }
     if length > i64.wrap(rows.len() - at - 24) { fail bad }
+    if size >= 0 { _ = try undo_guarded(rows, at + 24, size, u32_le(rows, at + 12)) }
     return at + 24 + usize.wrap(length)
+}
+
+@test
+fn a_guarded_undo_keeps_data_and_expectation_separate() {
+    let pos = BlockPos { x: 5, y: 3, z: 2 }
+    var digest: [u8; 32] = [0u8; 32]
+    digest[0] = 17
+    digest[31] = 99
+    var edit = Edit.new()
+    edit.row(EditRow { pos: pos, state: 2, expect: 4, entity_guard: some(digest), data: [10, 0] })
+    edit.set(pos, 4)
+    assert(u32_le(edit.rows, 12) == (4u32 | GUARDED_EXPECT))
+    let reversed = last_first(edit.rows)!
+    let rows = rows_in(reversed)!
+    assert(rows.len() == 2 and not rows[0].guards_block_entity())
+    assert(rows[1].guards_block_entity() and rows[1].entity_guard == some(digest))
+    assert(rows[1].expect == 4)
+    assert(rows[1].data == [10u8, 0u8])
+    var copy = Edit.new()
+    copy.row(rows[1].block_span(0)!)
+    copy.row(rows[0])
+    assert(copy.rows == edit.rows)
+    let changed = rows[1].block_span(0, state: some(7u32))!
+    assert(changed.guards_block_entity() and changed.data.is_empty())
+    var malformed = edit.rows.copy()
+    malformed[27] = 2
+    if let ok(_) = rows_in(malformed) { panic("accepted a bad undo guard") }
+    if let ok(_) = last_first(malformed) { panic("reversed a bad undo guard") }
+    malformed = edit.rows.copy()
+    malformed[15] = 0
+    if let ok(_) = rows_in(malformed) { panic("accepted a guard without its expectation flag") }
 }
 
 /// Queues rows as `read_edit` gave them, at most 1 MiB. With `stream`, what undoes them can be read

@@ -7,7 +7,7 @@ description: Slik virker plugin-API-et i Calcite, med kallkonvensjon, versjoner,
 
 Generert av tools/gen_plugin_abi.calx fra plugins/api/v1/calcite_v1.toml. Ikke rediger filen for hånd.
 
-Versjon 1.191 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
+Versjon 1.192 fra [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Se [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) for designet (D2274).
 
 Dette er det stabile, flate ABI-et mellom Calcite og pluginene. Native plugins (som kjører direkte på maskinen) bruker hosttabellen de får gjennom `calcite_v1_bind`. WASM-plugins importerer de samme funksjonene fra modulen `calcite_v1`. Argumentene er enkle C- og WASM-verdier som heltall, flyttall, 64-biters handles, et konteksttoken og par av pekere og lengder som viser til pluginens eget minne.
 
@@ -157,7 +157,7 @@ Et handle er en `u64` med plassindeksen i bit 0–31, generasjonen til plassen i
 
 ## Rettigheter {#capabilities}
 
-Et programtillegg ber om rettigheter i `plugin.toml`. Som standard får det alle som operatøren ikke har avslått i `plugins/capabilities.toml`, unntatt `ore_settings` og `pause_hold` som alltid krever uttrykkelig tillatelse der. Med `require-trusted-plugins=true` holder det å be om rettighetene som gis på forespørsel. De andre må operatøren gi der eller, hvis rettigheten tillater det, føre opp tillegget i `trusted-plugins` (D15, D2514).
+Et programtillegg ber om rettigheter i `plugin.toml`. Som standard får det alle som operatøren ikke har avslått i `plugins/capabilities.toml`, unntatt `ore_settings`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` og `pause_hold` som alltid krever uttrykkelig tillatelse der. Med `require-trusted-plugins=true` holder det å be om rettighetene som gis på forespørsel. De andre må operatøren gi der eller, hvis rettigheten tillater det, føre opp tillegget i `trusted-plugins` (D15, D2514).
 
 | Rettighet | Bit | Innvilges på forespørsel | Gir tilgang til |
 | --- | --- | --- | --- |
@@ -198,6 +198,10 @@ Et programtillegg ber om rettigheter i `plugin.toml`. Som standard får det alle
 | `ore_settings` | 34 | nei | Endre fire malminnstillinger i `calcite.properties` for neste oppstart. Eieren må alltid gi uttrykkelig tillatelse, selv for klarerte tillegg med `require-trusted-plugins=false`. |
 | `pause_hold` | 35 | nei | Lar en tom server fortsette å tikke. Eieren må gi uttrykkelig tillatelse selv for betrodde plugins. Et avslag går foran. |
 | `broadcast_filter` | 36 | nei | Les og filtrer systemmeldinger sendt med `server_broadcast`, inkludert rettigheten og mottakerne. I streng modus må også betrodde programtillegg få uttrykkelig tillatelse. |
+| `recovery_read` | 37 | nei | Les øyeblikksbilder og resultater fra gjenoppretting. I begge moduser må eieren gi uttrykkelig tillatelse, også til klarerte plugins. Et avslag har forrang. |
+| `recovery_history` | 38 | nei | Følg bekreftede endringer i inventaret og dødsfall. I begge moduser må eieren gi uttrykkelig tillatelse, også til klarerte plugins. Et avslag har forrang. |
+| `recovery_write` | 39 | nei | Be om gjenoppretting med kontroll av gjeldende tilstand. I begge moduser må eieren gi uttrykkelig tillatelse, også til klarerte plugins. Et avslag har forrang. |
+| `recovery_compensate` | 40 | nei | La en plugin med skrivetilgang til gjenoppretting gi kompensasjon. I begge moduser må eieren gi uttrykkelig tillatelse, også til klarerte plugins. Et avslag har forrang. |
 
 ### Importer etter rettighet {#imports-by-capability}
 
@@ -236,6 +240,9 @@ Hvis `plugin.wasm` importerer en av disse `calcite_v1`-funksjonene, må pluginen
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
 | `pause_hold` | `server_pause_hold` |
+| `recovery_read` | `recovery_query`, `recovery_result` |
+| `recovery_history` | `recovery_watch` |
+| `recovery_write` | `recovery_apply` |
 
 ## Eksporter {#exports}
 

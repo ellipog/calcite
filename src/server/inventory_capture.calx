@@ -1,0 +1,273 @@
+/// Committed player storage, independent of event proposals and plugin read-your-writes views.
+module server.inventory_capture
+
+import java.uuid.{Uuid}
+import nbt.tag.{Accounter, MAX_DEPTH, Tag, is_hidden, read_any}
+import plugin.host.{PLAYER_SLOTS, player_slot_id}
+import protocol.ids.{DATA_VERSION}
+import registry.components.{ItemCodecs, PLAYER_STACK_DEPTH}
+import registry.item_views.{CUSTOM_DATA, has_marker}
+import world.inventory.{ENDER_SLOTS, MENU_SLOTS, EnderChest, Inventory}
+import world.player_status.{MAX_XP_LEVEL, Status}
+import world.strict_stack.{strict_error}
+
+pub const CAPTURE_BYTES: usize = 4194304
+
+// The connection keeps its session through respawn. A fresh player or registry gets a new epoch.
+pub fn capture_nonce() -> i64 {
+    return Uuid.random().most & i64.MAX
+}
+
+// Some internal marks change behaviour but vanish on write, including a rocket's flight duration.
+fn representable(tag: Tag) -> bool {
+    match tag {
+        Tag.End => return false,
+        Tag.Compound(tags) => {
+            for (key, value) in tags {
+                if is_hidden(key, value) or not representable(value) { return false }
+            }
+        },
+        Tag.List(list) => {
+            for value in list {
+                if not representable(value) { return false }
+            }
+        },
+        Tag.Float(n) => return n.is_finite(),
+        Tag.Double(n) => return n.is_finite(),
+        _ => {},
+    }
+    return true
+}
+
+// A container's contents are templates. The registry checks their shape, but the count,
+// owner and persistent component checks must also apply to what those templates hold.
+fn valid_contents(items: ItemCodecs, stack: Tag) -> bool {
+    let Tag.Compound(fields) = stack else return false
+    if strict_error(items, stack) != none { return false }
+    if let data = items.component(stack.copy(), String(CUSTOM_DATA)) {
+        if has_marker(data) { return false }
+        let Tag.Compound(tags) = data else return false
+        if let owner = tags.find("calcite:soulbound") {
+            let Tag.IntArray(words) = owner else return false
+            if words.len() != 4 { return false }
+        }
+    }
+    let patch = fields.find("components") else return true
+    let Tag.Compound(parts) = patch else return false
+    for (key, value) in parts {
+        if items.wire_only(key) { return false }
+        if key == "minecraft:use_remainder" and not valid_contents(items, value) { return false }
+        if key != "minecraft:container" and key != "minecraft:bundle_contents" and
+            key != "minecraft:charged_projectiles" { continue }
+        let Tag.List(entries) = value else return false
+        for entry in entries {
+            if key == "minecraft:container" {
+                let Tag.Compound(row) = entry else return false
+                let item = row.find("item") else return false
+                if not valid_contents(items, item) { return false }
+            } else if not valid_contents(items, entry) { return false }
+        }
+    }
+    return true
+}
+
+// Check both the plugin copy codec and the save representation. A successful partial read,
+// normalization dropping a field, or a client-only replacement is not a recoverable stack.
+fn checked_stack(items: ItemCodecs, stack: Tag, left: mut usize) -> bool {
+    if not stack.fits_network(left, MAX_DEPTH - PLAYER_STACK_DEPTH) or not representable(stack) { return false }
+    let Tag.Compound(fields) = stack else return false
+    let Tag.Int(count) = fields.find("count") else return false
+    if count < 1 or count > 99 { return false }
+    let copied = items.copied_stack(stack) else return false
+    if not copied.java_equals(stack) or not valid_contents(items, stack) { return false }
+    let stored = items.saved_stack(stack) else return false
+    if not stored.java_equals(stack) { return false }
+    var bytes = List<u8>()
+    if let err(_) = stack.write_any(mut bytes) { return false }
+    if bytes.len() > left { return false }
+    var at = 0usize
+    var limit = Accounter.new(16777216, MAX_DEPTH - PLAYER_STACK_DEPTH)
+    let ok(decoded) = read_any(bytes, mut at, mut limit) else return false
+    if at != bytes.len() or not decoded.java_equals(stack) { return false }
+    left -= bytes.len()
+    return true
+}
+
+/// A nonempty, canonical player stack. Empty cells use an empty compound and never reach here.
+pub fn valid_capture_stack(items: ItemCodecs, stack: Tag) -> bool {
+    var left = CAPTURE_BYTES
+    return checked_stack(items, stack, mut left)
+}
+
+fn cell(items: ItemCodecs, stack: own Tag?, left: mut usize) -> Tag? {
+    let saved = stack else return some(Tag.Compound(JavaHashMap<String, Tag>()))
+    if not checked_stack(items, saved, mut left) { return none }
+    return some(saved)
+}
+
+/// Only the menu's player-owned input cells, indexed by native slot. Outputs are always empty.
+pub struct CaptureMenu {
+    pub name: String = "inventory"
+    pub settled: bool = true
+    pub cursor: Tag? = none
+    pub inactive_cursor: Tag? = none
+    pub deposits: List<Tag?> = []
+    // A live action can hold an external food stack temporarily in the selected slot.
+    pub borrowed: (i32, Tag?)? = none
+}
+
+/// One immutable comparison image per observed player. Copies of Player share this image.
+pub struct CaptureState {
+    pub revision: i64 = 0
+    pub epoch: i64 = 0
+    pub menu_generation: i64 = 1
+    registry: i64 = 0
+    slots_revision: u64 = 0
+    ender_revision: u64 = 0
+    hand_epoch: u64 = 0
+    pub xp_pending: bool = false
+    pub last: Shared<Tag>? = none
+}
+
+// A preview in slot zero can change without a single input changing. Exclude its stamp.
+fn owned_revision(inv: Inventory) -> u64 {
+    if inv.slot_rev(0) != inv.revision { return inv.revision }
+    var revision = 1u64
+    for i in 1usize..MENU_SLOTS { revision = revision.max(inv.slot_rev(i)) }
+    return revision
+}
+
+// A separate saved main hand, body and saddle have no cell in this schema.
+fn has_extra_equipment(inv: Inventory) -> bool {
+    for i in 0..inv.equipment.len() {
+        if (i == 0 or i > 5) and inv.equipment[i] != none { return true }
+    }
+    return false
+}
+
+impl CaptureState {
+    // Unlike slots and hotbar changes, XP has no native revision. Keep the first divergence
+    // visible even if a second command restores all three values before another read.
+    pub fn observe_xp(mut self, status: Status) {
+        if self.xp_pending { return }
+        let diverged = {
+            let previous = self.last else return
+            let Tag.Compound(fields) = previous.value else return
+            fields["xp_level"] != Tag.Int(status.xp_level) or
+                fields["xp_total"] != Tag.Int(status.xp_total) or
+                fields["xp_progress"] != Tag.Float(status.xp_progress)
+        }
+        self.xp_pending = diverged
+    }
+
+    /// Fast rejection before comparing the complete saved state, including selection and XP.
+    pub fn checkpoint(self, inv: Inventory, ender: EnderChest) -> Shared<Tag>? {
+        if has_extra_equipment(inv) or self.xp_pending or self.hand_epoch != inv.hand_epoch or
+            self.slots_revision != owned_revision(inv) or self.ender_revision != ender.revision { return none }
+        let previous = self.last else return none
+        let Tag.Compound(fields) = previous.value else return none
+        let Tag.Long(generation) = fields.find("menu_generation") else return none
+        return if generation == self.menu_generation { self.last.copy() } else { none }
+    }
+
+    pub fn menu_changed(mut self) {
+        if self.menu_generation == i64.MAX {
+            self = CaptureState()
+        } else {
+            self.menu_generation += 1
+        }
+    }
+
+    /// Snapshot one owner turn. Advance once per distinct observation, including mutations that
+    /// changed and restored a slot in between. A failed conversion leaves the previous image intact.
+    pub fn capture(mut self, items: ItemCodecs, uuid: Uuid, world: own String, session: i64, registry: i64,
+        inv: Inventory, ender: EnderChest, selected: i32, status: Status, menu: CaptureMenu, pending: List<Tag>) -> Tag? {
+        if uuid == Uuid.new(0, 0) or world.is_empty() or session <= 0 or registry <= 0 { return none }
+        if selected < 0 or selected >= 9 or ender.items.len() > ENDER_SLOTS { return none }
+        if status.xp_level < 0 or status.xp_level > MAX_XP_LEVEL or status.xp_total < 0 or not status.xp_progress.is_finite() or
+            status.xp_progress < 0.0f32 or status.xp_progress >= 1.0f32 { return none }
+        if menu.deposits.len() > 10 or has_extra_equipment(inv) { return none }
+        var left = CAPTURE_BYTES
+        var slots = List<Tag>()
+        for n in 0..PLAYER_SLOTS {
+            var stack = inv.slot(player_slot_id(n), selected)
+            if let (index, hand) = menu.borrowed {
+                if selected != index { return none }
+                if player_slot_id(n) == index { stack = hand.copy() }
+            }
+            let saved = cell(items, stack, mut left) else return none
+            slots.push(saved)
+        }
+        var chest = List<Tag>()
+        for n in 0usize..ENDER_SLOTS {
+            let stack = if n < ender.items.len() { ender.items[n].copy() } else { none }
+            let saved = cell(items, stack, mut left) else return none
+            chest.push(saved)
+        }
+        var settled = menu.settled and menu.cursor == none and menu.inactive_cursor == none and
+            menu.deposits.is_empty() and pending.is_empty()
+        var crafting = List<Tag>()
+        for n in 1usize..5 {
+            let input = inv.menu_slot(n)
+            if input != none { settled = false }
+            let saved = cell(items, input, mut left) else return none
+            crafting.push(saved)
+        }
+        var deposits = List<Tag>()
+        for stack in menu.deposits {
+            let saved = cell(items, stack.copy(), mut left) else return none
+            deposits.push(saved)
+        }
+        var returns = List<Tag>()
+        for stack in pending {
+            if not checked_stack(items, stack, mut left) { return none }
+            returns.push(stack.copy())
+        }
+        let cursor = cell(items, menu.cursor.copy(), mut left) else return none
+        let inactive = cell(items, menu.inactive_cursor.copy(), mut left) else return none
+        let renewed = self.epoch == 0 or self.registry != registry or self.revision == i64.MAX
+        let epoch = if renewed { capture_nonce() } else { self.epoch }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("schema"), Tag.Int(1))
+        fields.insert(String("data_version"), Tag.Int(DATA_VERSION))
+        fields.insert(String("registry_version"), Tag.Long(registry))
+        fields.insert(String("uuid"), Tag.Str(uuid.to_string()))
+        fields.insert(String("world"), Tag.Str(world))
+        fields.insert(String("session"), Tag.Long(session))
+        fields.insert(String("epoch"), Tag.Long(epoch))
+        fields.insert(String("revision"), Tag.Long(self.revision))
+        fields.insert(String("menu_generation"), Tag.Long(self.menu_generation))
+        fields.insert(String("menu"), Tag.Str(menu.name.copy()))
+        fields.insert(String("settled"), Tag.Byte(if settled { 1i8 } else { 0i8 }))
+        fields.insert(String("slots"), Tag.List(slots))
+        fields.insert(String("ender"), Tag.List(chest))
+        fields.insert(String("selected"), Tag.Int(selected))
+        fields.insert(String("xp_level"), Tag.Int(status.xp_level))
+        fields.insert(String("xp_progress"), Tag.Float(status.xp_progress))
+        fields.insert(String("xp_total"), Tag.Int(status.xp_total))
+        fields.insert(String("cursor"), cursor)
+        fields.insert(String("inactive_cursor"), inactive)
+        fields.insert(String("crafting"), Tag.List(crafting))
+        fields.insert(String("deposits"), Tag.List(deposits))
+        fields.insert(String("pending_returns"), Tag.List(returns))
+        var now = Tag.Compound(fields)
+        if not now.fits_network(CAPTURE_BYTES, MAX_DEPTH) { return none }
+        let stamp = owned_revision(inv)
+        if not renewed and not self.xp_pending and self.hand_epoch == inv.hand_epoch and
+            self.slots_revision == stamp and self.ender_revision == ender.revision {
+            if let before = self.last {
+                if before.value.java_equals(now) { return some(now) }
+            }
+        }
+        self.epoch = epoch
+        self.registry = registry
+        self.revision = if renewed { 1 } else { self.revision + 1 }
+        self.slots_revision = stamp
+        self.ender_revision = ender.revision
+        self.hand_epoch = inv.hand_epoch
+        self.xp_pending = false
+        if let Tag.Compound(values) = mut now { values["revision"] = Tag.Long(self.revision) }
+        self.last = some(Shared(now.copy()))
+        return some(now)
+    }
+}

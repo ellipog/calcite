@@ -229,6 +229,10 @@ export const STORE_PL: StoreDict = {
 		ore_settings: 'Zmienia sposób ukrywania rud na serwerze od następnego uruchomienia',
 		broadcast_filter: 'Odczytuje i filtruje ogłoszenia wtyczek i ich odbiorców',
 		pause_hold: 'Utrzymuje działanie serwera bez graczy',
+		recovery_read: 'Odczytuje migawki i wyniki przywracania',
+		recovery_history: 'Śledzi zmiany ekwipunku i śmierci graczy',
+		recovery_write: 'Wnioskuje o przywrócenie po sprawdzeniu warunków',
+		recovery_compensate: 'Przyznaje przedmioty lub doświadczenie w ramach rekompensaty',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

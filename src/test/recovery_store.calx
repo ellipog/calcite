@@ -1,0 +1,584 @@
+/// Exercises the public journal API on disposable databases, including real SQLite lock errors.
+module test.recovery_store
+
+import nbt.snbt.{parse_compound}
+import server.recovery_store.{MAX_BASELINES, MAX_INTENT, MAX_RECORD, MAX_ROWS, MISSED_UNKNOWN, PAGE_BYTES, Store}
+import std.env.{variable}
+import std.fs.{remove_dir_all, temp_dir}
+import std.process.{Command, current_exe}
+import std.sqlite.{Database}
+
+fn readers(path: String) {
+    var store = Store.open(path.copy())!
+    assert(match Store.open(path.copy()) { ok(_) => false, err(_) => true })
+    assert(match store.append([1]) { ok(_) => false, err(_) => true })
+    assert(store.watch("a")! == 0)
+    let first = store.append([1])!
+    assert(store.read("a", 0, 5)!.rows.is_empty())
+    store.flush()!
+    assert(store.watch("b")! == first)
+    let second = store.append([2])!
+    let third = store.append([3])!
+    store.flush()!
+    assert(match store.read("a", 0, 0) { ok(_) => false, err(_) => true })
+    assert(match store.read("a", 0, MAX_ROWS + 1) { ok(_) => false, err(_) => true })
+    assert(match store.read("a", second, 5) { ok(_) => false, err(_) => true })
+    assert(match store.ack("b", third) { ok => false, err(_) => true })
+    assert(match store.read("other", 0, 5) { ok(_) => false, err(_) => true })
+    let a = store.read("a", 0, 2)!
+    assert(a.ack == 0 and a.through == second and a.tail == third and a.missed == 0)
+    assert(a.rows.len() == 2 and a.rows[0].data == [1] and a.rows[1].id == second)
+    assert(store.read("a", 0, 2)!.through == second)
+    let following = store.read("a", second, 2)!
+    assert(following.rows.len() == 1 and following.rows[0].id == third)
+    store.ack("a", second)!
+    store.ack("a", second)!
+    assert(match store.ack("a", first) { ok => false, err(_) => true })
+    assert(match store.read("a", first, 2) { ok(_) => false, err(_) => true })
+    let b = store.read("b", 0, 2)!
+    assert(b.ack == first and b.rows[0].id == second)
+    store.unwatch("b")!
+    assert(match store.read("b", 0, 1) { ok(_) => false, err(_) => true })
+    assert(match store.ack("b", third) { ok => false, err(_) => true })
+    let hidden = store.append([4])!
+    assert(store.watch("b")! == first)
+    let resumed = store.read("b", 0, 10)!
+    assert(resumed.rows.is_empty() and resumed.missed == MISSED_UNKNOWN and resumed.through == hidden)
+    assert(store.read("b", hidden, 10)!.missed == MISSED_UNKNOWN)
+    store.ack("b", hidden)!
+    assert(store.read("b", 0, 10)!.rows.is_empty())
+    let old = store.session
+    store.close()!
+
+    var again = Store.open(path)!
+    assert(again.session == old + 1 and again.watch("a")! == second)
+    let kept = again.read("a", 0, 5)!
+    assert(kept.rows.len() == 2 and kept.rows[0].session == old and kept.rows[1].id == hidden)
+    again.ack("a", hidden)!
+    let later = again.append([5])!
+    again.flush()!
+    let boundary = again.read("a", 0, 5)!
+    assert(boundary.rows.is_empty() and boundary.missed == MISSED_UNKNOWN and boundary.through < later)
+    assert(again.read("a", boundary.through, 5)!.missed == MISSED_UNKNOWN)
+    again.ack("a", boundary.through)!
+    let next = again.read("a", 0, 5)!
+    assert(next.rows.len() == 1 and next.rows[0].id == later and next.rows[0].session == again.session)
+    assert(again.watch("b")! == hidden)
+    let resumed_b = again.read("b", 0, 5)!
+    assert(resumed_b.missed == MISSED_UNKNOWN and resumed_b.through == later)
+    again.ack("b", resumed_b.through)!
+    assert(again.read("b", 0, 5)!.rows.is_empty())
+    let shared = again.append([6])!
+    again.flush()!
+    let shared_b = again.read("b", 0, 5)!
+    let shared_a = again.read("a", later, 5)!
+    assert(shared_b.rows.len() == 1 and shared_b.rows[0].id == shared)
+    assert(shared_a.rows.len() == 1 and shared_a.rows[0].id == shared)
+    again.close()!
+}
+
+fn expect_row(store: mut Store, owner: String, id: i64, value: u8) {
+    let p = store.read(owner.copy(), 0, 1)!
+    assert(p.missed == 0 and p.rows.len() == 1 and p.rows[0].data == [value])
+    assert(p.through == id and p.rows[0].id == id)
+    store.ack(owner, id)!
+}
+
+fn expect_gap(store: mut Store, owner: String, through: i64) {
+    let p = store.read(owner.copy(), 0, 10)!
+    assert(p.missed == MISSED_UNKNOWN and p.rows.is_empty() and p.through == through)
+    let retry = store.read(owner.copy(), through, 1)!
+    assert(retry.missed == MISSED_UNKNOWN and retry.rows.is_empty() and retry.through == through)
+    store.ack(owner, through)!
+}
+
+// Leave a reservation and an unflushed row, just as in abandoned(). The next
+// opener must keep both the saved rows and the pending gaps for each reader.
+fn delayed(path: String, rejoin: bool) -> (i64, i64) {
+    var store = Store.open(path)!
+    _ = store.watch("b")!
+    let alone = store.append([2])!
+    if rejoin { _ = store.watch("a")! }
+    let last = store.append([3])!
+    store.flush()!
+    _ = store.append([99])!
+    return (alone, last)
+}
+
+// FileLock stays held until release or process exit. Dropping an open Store
+// in this process cannot simulate a writer disappearing with unflushed rows.
+fn interrupted(path: String, phase: str) -> (i64, i64) {
+    let child = Command.new(current_exe()).arg("recovery_store").env("CALCITE_TEST_REPLAY_FILE", path.copy()).env("CALCITE_TEST_REPLAY_MODE", String(phase)).output()!
+    assert(child.status.success(), "{child.text()}{child.error_text()}")
+    let text = child.text()
+    let words = text.split_whitespace()
+    assert(words.len() >= 2, text)
+    return (i64.parse(words[0])!, i64.parse(words[1])!)
+}
+
+fn returning_readers(path: String) {
+    var initial = Store.open(path.copy())!
+    _ = initial.watch("a")!
+    _ = initial.watch("b")!
+    let first = initial.append([1])!
+    initial.close()!
+    let (only_b, both) = interrupted(path, "rejoin")
+    let (absent, still_absent) = interrupted(path, "absent")
+    var store = Store.open(path.copy())!
+    assert(store.watch("b")! == 0)
+    let early = store.append([4])!
+    assert(store.watch("a")! == 0)
+    let start = store.baseline("a")!
+    assert(start == early)
+    let shared = store.append([5])!
+    store.flush()!
+
+    // A sees the rows from its two prior activations. Starting from a
+    // snapshot cannot bypass either of the outstanding gaps.
+    expect_row(mut store, "a", first, 1)
+    let gap = store.read("a", start, 1)!
+    assert(gap.missed == MISSED_UNKNOWN and gap.through == only_b)
+    assert(match store.ack("a", start) { ok => false, err(_) => true })
+    expect_gap(mut store, "a", only_b)
+    expect_row(mut store, "a", both, 3)
+    expect_gap(mut store, "a", early)
+    expect_row(mut store, "a", shared, 5)
+    assert(store.read("a", 0, 1)!.rows.is_empty())
+
+    // B was present from the first row of each session.
+    expect_row(mut store, "b", first, 1)
+    expect_gap(mut store, "b", only_b - 1)
+    expect_row(mut store, "b", only_b, 2)
+    expect_row(mut store, "b", both, 3)
+    expect_gap(mut store, "b", absent - 1)
+    expect_row(mut store, "b", absent, 2)
+    expect_row(mut store, "b", still_absent, 3)
+    expect_gap(mut store, "b", early - 1)
+    expect_row(mut store, "b", early, 4)
+    expect_row(mut store, "b", shared, 5)
+    assert(store.read("b", 0, 1)!.rows.is_empty())
+
+    store.unwatch("a")!
+    let paused = store.append([6])!
+    store.close()!
+    var again = Store.open(path)!
+    assert(again.watch("b")! == shared)
+    let hidden = again.append([7])!
+    assert(again.watch("a")! == shared)
+    let visible = again.append([8])!
+    again.flush()!
+    expect_gap(mut again, "a", hidden)
+    expect_row(mut again, "a", visible, 8)
+    expect_row(mut again, "b", paused, 6)
+    expect_gap(mut again, "b", hidden - 1)
+    expect_row(mut again, "b", hidden, 7)
+    expect_row(mut again, "b", visible, 8)
+    again.close()!
+}
+
+fn retained_interruptions(path: String) {
+    var prior = Store.open(path.copy())!
+    _ = prior.watch("fast")!
+    _ = prior.watch("slow")!
+    let old = prior.append([1])!
+    prior.close()!
+    // Reopen a journal in the format used before per-reader restart gaps.
+    let legacy = Database.open(path.copy())!
+    legacy.execute_script("DROP INDEX world_batch; ALTER TABLE operations DROP COLUMN batch_row; DROP TRIGGER replayed; DROP TABLE watch_gaps; PRAGMA user_version=1;")!
+    legacy.close()!
+    var middle = Store.open(path.copy())!
+    assert(middle.watch("fast")! == 0)
+    expect_row(mut middle, "fast", old, 1)
+    let marker = middle.tail
+    let hidden = middle.append([2])!
+    assert(middle.watch("slow")! == 0)
+    let shared = middle.append([3])!
+    middle.close()!
+    // Simulate retention removing the prefix through the restart marker,
+    // leaving the hidden row at the front of the retained history.
+    let fixture = Database.open(path.copy())!
+    fixture.execute_script("DELETE FROM history WHERE id<={marker};")!
+    fixture.close()!
+    var next = Store.open(path)!
+    assert(next.watch("slow")! == 0)
+    expect_gap(mut next, "slow", hidden)
+    expect_row(mut next, "slow", shared, 3)
+    // An explicit pause before reactivation replaces the pending restart gap.
+    next.unwatch("fast")!
+    let paused = next.append([4])!
+    assert(next.watch("fast")! == old)
+    expect_gap(mut next, "fast", paused)
+    assert(next.read("fast", 0, 1)!.rows.is_empty())
+    next.close()!
+}
+
+fn limits(path: String) {
+    var store = Store.open(path)!
+    _ = store.watch("reader")!
+    let large = store.append("x".repeat(PAGE_BYTES + 1).to_bytes())!
+    let small = store.append([1])!
+    assert(match store.append("x".repeat(MAX_RECORD + 1).to_bytes()) { ok(_) => false, err(_) => true })
+    let gap = store.gap()!
+    assert(gap == small + 1)
+    let later = store.append([2])!
+    store.flush()!
+    let first = store.read("reader", 0, 100)!
+    assert(first.through == large and first.rows.len() == 1 and first.rows[0].data.len() == PAGE_BYTES + 1)
+    store.ack("reader", large)!
+    assert(store.read("reader", 0, 100)!.through == small)
+    store.ack("reader", small)!
+    let lost = store.read("reader", 0, 100)!
+    assert(lost.missed == MISSED_UNKNOWN and lost.through == gap and lost.rows.is_empty())
+    store.ack("reader", gap)!
+    assert(store.read("reader", 0, 100)!.through == later)
+    store.ack("reader", later)!
+
+    for _ in 0..512 { _ = store.append([7])! }
+    assert(match store.append([8]) { ok(_) => false, err(_) => true })
+    assert(match store.append([9]) { ok(_) => false, err(_) => true })
+    store.flush()!
+    for _ in 0..2 {
+        let part = store.read("reader", 0, MAX_ROWS)!
+        assert(part.rows.len() == MAX_ROWS and part.missed == 0)
+        store.ack("reader", part.through)!
+    }
+    let overflow = store.read("reader", 0, 10)!
+    assert(overflow.missed == MISSED_UNKNOWN and overflow.through == later + 513 and overflow.through == overflow.tail)
+    store.ack("reader", overflow.through)!
+    store.unwatch("reader")!
+    _ = store.watch("reader")!
+    assert(match store.ack("reader", overflow.through) { ok => false, err(_) => true })
+    assert(store.read("reader", 0, 10)!.missed == MISSED_UNKNOWN)
+    store.ack("reader", overflow.through)!
+    assert(store.read("reader", 0, 10)!.missed == 0)
+    store.close()!
+}
+
+// No flush and no explicit close. The new opener must not reuse the ID the caller already saw.
+fn abandoned(path: String) -> i64 {
+    var store = Store.open(path)!
+    _ = store.watch("a")!
+    let op = store.begin("a", "player/target/1", [10, 20], [30])!
+    assert(op.fresh and not op.conflict and op.receipt == none)
+    return store.append([1])!
+}
+
+fn operations(path: String) {
+    let (lost, zero) = interrupted(path, "operation")
+    assert(zero == 0)
+    var store = Store.open(path.copy())!
+    _ = store.watch("a")!
+    let gap = store.read("a", 0, 1)!
+    assert(gap.through > lost and gap.missed == MISSED_UNKNOWN)
+    let key = String("player/target/1")
+    assert(store.lookup("b", key)! == none)
+    let pending = store.begin("a", key, [10, 20], [31])!
+    assert(not pending.fresh and not pending.conflict and pending.receipt == none and pending.intent == [30])
+    assert(pending.session < store.session)
+    assert(match store.finalize_known("b", key, pending.digest, [4]) { ok => false, err(_) => true })
+    assert(match store.finalize_known("a", key, "0".repeat(64), [4]) { ok => false, err(_) => true })
+    assert(match store.finalize_known("a", key, pending.digest, []) { ok => false, err(_) => true })
+    assert(store.lookup("a", key)!!.receipt == none)
+    let conflict = store.begin("a", key, [20, 10], [30])!
+    assert(conflict.conflict and not conflict.fresh)
+    assert(match store.finish("a", key, [20, 10], [4]) { ok => false, err(_) => true })
+    assert(match store.finish("b", key, [10, 20], [4]) { ok => false, err(_) => true })
+    assert(store.begin("b", key, [20, 10], [])!.fresh)
+    store.finish("b", key, [20, 10], [5])!
+    store.finalize_known("a", key, pending.digest, [4])!
+    store.finalize_known("a", key, pending.digest, [4])!
+    assert(match store.finalize_known("a", key, pending.digest, [7]) { ok => false, err(_) => true })
+    assert(match store.finalize_known("a", key, "0".repeat(64), [4]) { ok => false, err(_) => true })
+    // One that changed nothing leaves its name free, but only for its own request and while it has no receipt.
+    assert(store.begin("a", "busy", [7], [1])!.fresh and not store.begin("a", "busy", [7], [1])!.fresh)
+    assert(match store.withdraw("a", "busy", [8]) { ok => false, err(_) => true })
+    store.withdraw("a", "busy", [7])!
+    assert(store.lookup("a", "busy")! == none and store.begin("a", "busy", [7], [1])!.fresh)
+    store.finish("a", "busy", [7], [4])!
+    assert(match store.withdraw("a", "busy", [7]) { ok => false, err(_) => true })
+    store.finish("a", key, [10, 20], [4])!
+    assert(match store.finish("a", key, [10, 20], [6]) { ok => false, err(_) => true })
+    assert(match store.begin("a", "x".repeat(513), [1], []) { ok(_) => false, err(_) => true })
+    assert(match store.begin("a", "oversize", "x".repeat(PAGE_BYTES + 1).to_bytes(), []) { ok(_) => false, err(_) => true })
+    assert(match store.begin("a", "oversize", [1], "x".repeat(MAX_INTENT + 1).to_bytes()) { ok(_) => false, err(_) => true })
+    assert(store.lookup("a", "oversize")! == none)
+    store.close()!
+
+    let again = Store.open(path)!
+    let replay = again.begin("a", key, [10, 20], [])!
+    assert(not replay.fresh and not replay.conflict and replay.receipt == some([4u8]))
+    assert(again.lookup("b", key)!!.receipt == some([5u8]))
+    assert(again.begin("a", key, [10, 21], [])!.conflict)
+    again.close()!
+}
+
+fn failed_writes(path: String) {
+    var store = Store.open(path.copy())!
+    _ = store.watch("a")!
+    let first = store.append([1])!
+    store.flush()!
+    _ = store.read("a", 0, 5)!
+    assert(store.begin("a", "pending", [1], [])!.fresh)
+    let lock = Database.open(path.copy())!
+    lock.execute_script("BEGIN IMMEDIATE;")!
+    assert(match store.ack("a", first) { ok => false, err(_) => true })
+    assert(store.read("a", 0, 5)!.ack == 0)
+    assert(match store.begin("a", "refused", [2], []) { ok(_) => false, err(_) => true })
+    assert(match store.finish("a", "pending", [1], [7]) { ok => false, err(_) => true })
+    let dropped = store.append([2])!
+    assert(match store.baseline("a") { ok(_) => false, err(_) => true })
+    assert(match store.flush() { ok => false, err(_) => true })
+    assert(match store.read("a", 0, 5) { ok(_) => false, err(_) => true })
+    assert(match store.lookup("a", "missing") { ok(_) => false, err(_) => true })
+    lock.rollback()!
+    lock.close()!
+    assert(match store.close() { ok => false, err(_) => true })
+    var recovered = Store.open(path)!
+    assert(recovered.watch("a")! == 0)
+    assert(recovered.read("a", 0, 5)!.through == first)
+    recovered.ack("a", first)!
+    let gap = recovered.read("a", 0, 5)!
+    assert(gap.missed == MISSED_UNKNOWN and gap.through > dropped)
+    assert(recovered.lookup("a", "refused")! == none)
+    let pending = recovered.lookup("a", "pending")!!
+    assert(not pending.fresh and pending.receipt == none)
+    recovered.close()!
+}
+
+fn failed_reads(path: String) {
+    var store = Store.open(path.copy())!
+    _ = store.watch("a")!
+    _ = store.append([1])!
+    store.flush()!
+    _ = store.begin("a", "existing", [1], [2])!
+    let fixture = Database.open(path)!
+    fixture.execute_script("ALTER TABLE history RENAME TO unavailable_history; ALTER TABLE operations RENAME TO unavailable_operations;")!
+    fixture.close()!
+    assert(match store.read("a", 0, 1) { ok(_) => false, err(_) => true })
+    assert(match store.lookup("a", "existing") { ok(_) => false, err(_) => true })
+    assert(match store.begin("a", "existing", [1], [2]) { ok(_) => false, err(_) => true })
+    store.close()!
+}
+
+fn world_rows(path: String) {
+    let info = parse_compound(#"{batch:7L,row:2}"#)!
+    var data = List<u8>()
+    info.write_any(mut data)!
+    let name = String("world/example:first/under/1")
+    let other = String("world/example:first/under/2")
+    let first = Store.open(path.copy())!
+    assert(first.begin("a", name, [1], data)!.fresh)
+    first.finish("a", name, [1], [3])!
+    first.close()!
+    // Simulate a journal written before batch coordinates had an index.
+    let legacy = Database.open(path.copy())!
+    legacy.execute_script("DROP INDEX world_batch; ALTER TABLE operations DROP COLUMN batch_row; PRAGMA user_version=2;")!
+    legacy.close()!
+    let reopened = Store.open(path.copy())!
+    assert(reopened.begin("a", name, [1], data)!.receipt == some([3u8]))
+    assert(match reopened.begin("a", other, [2], data) { err(e) => e == "batch_row", ok(_) => false })
+    assert(reopened.lookup("a", other)! == none)
+    assert(reopened.begin("b", name, [1], data)!.fresh)
+    assert(reopened.begin("a", "world/example:second/1", [1], data)!.fresh)
+    assert(match reopened.begin("a", "world/example:third/1", [1], [9]) { err(_) => true, ok(_) => false })
+    reopened.close()!
+}
+
+fn capacity(path: String) {
+    let store = Store.open(path)!
+    // Each outstanding request reserves its full possible receipt, even with no intent body.
+    for i in 0..32 { assert(store.begin("a", "{i}", [1], [])!.fresh) }
+    assert(match store.begin("a", "full", [1], []) { ok(_) => false, err(_) => true })
+    assert(store.lookup("a", "full")! == none)
+    assert(not store.begin("a", "0", [1], [])!.fresh)
+    let first = store.lookup("a", "0")!!
+    let second = store.lookup("a", "1")!!
+    store.finalize_known("a", "0", first.digest, [1])!
+    store.finalize_known("a", "1", second.digest, [2])!
+    assert(store.begin("a", "full", [1], [])!.fresh)
+    assert(store.lookup("a", "0")!!.receipt == some([1u8]))
+    store.close()!
+}
+
+fn baselines() {
+    var store = Store.memory()!
+    assert(match store.baseline("a") { ok(_) => false, err(_) => true })
+    assert(match store.needs_baseline("a") { ok(_) => false, err(_) => true })
+    _ = store.watch("a")!
+    _ = store.watch("b")!
+    assert(store.needs_baseline("a")!)
+    let first = store.append([1])!
+    let before = store.append([2])!
+    let snapshot = store.baseline("a")!
+    assert(snapshot == before and not store.needs_baseline("a")! and store.needs_baseline("b")!)
+    assert(store.baseline("a")! == snapshot)
+    assert(match store.ack("a", snapshot) { ok => false, err(_) => true })
+    assert(match store.read("a", first, 10) { ok(_) => false, err(_) => true })
+    assert(match store.read("b", snapshot, 10) { ok(_) => false, err(_) => true })
+    let next = store.append([3])!
+    let last = store.append([4])!
+    store.flush()!
+    assert(match store.read("a", next, 10) { ok(_) => false, err(_) => true })
+    let suffix = store.read("a", snapshot, 1)!
+    assert(suffix.ack == 0 and suffix.through == next and suffix.rows.len() == 1 and suffix.rows[0].id == next)
+    assert(store.read("a", snapshot, 1)!.through == next)
+    assert(match store.read("a", first, 10) { ok(_) => false, err(_) => true })
+    assert(match store.ack("a", first) { ok => false, err(_) => true })
+    assert(match store.ack("a", last) { ok => false, err(_) => true })
+    assert(store.read("a", next, 1)!.through == last)
+    let prefix = store.read("a", 0, 1)!
+    assert(prefix.rows.len() == 1 and prefix.rows[0].id == first)
+    store.ack("a", last)!
+    assert(match store.read("a", snapshot, 10) { ok(_) => false, err(_) => true })
+    let all = store.read("b", 0, 10)!
+    assert(all.ack == 0 and all.rows.len() == 4 and all.rows[0].id == first)
+    let before_gap = store.append([5])!
+    let gap = store.gap()!
+    let after_gap = store.append([6])!
+    assert(store.needs_baseline("a")!)
+    assert(store.baseline("a")! == after_gap)
+    assert(not store.needs_baseline("a")!)
+    let lost = store.read("a", after_gap, 10)!
+    assert(lost.missed == MISSED_UNKNOWN and lost.rows.is_empty() and lost.through == gap)
+    assert(store.read("a", after_gap, 10)!.through == gap)
+    assert(match store.ack("a", after_gap) { ok => false, err(_) => true })
+    assert(match store.read("a", before_gap, 10) { ok(_) => false, err(_) => true })
+    assert(store.read("a", 0, 10)!.through == before_gap)
+    store.ack("a", before_gap)!
+    assert(store.read("a", 0, 10)!.through == gap)
+    store.ack("a", gap)!
+    let empty = store.read("a", after_gap, 10)!
+    assert(empty.missed == 0 and empty.rows.is_empty() and empty.through == after_gap)
+    store.ack("a", after_gap)!
+    let late = store.gap()!
+    store.flush()!
+    assert(store.read("a", 0, 10)!.through == late)
+    store.ack("a", late)!
+    assert(store.needs_baseline("a")!)
+    _ = store.baseline("a")!
+    store.unwatch("a")!
+    _ = store.watch("a")!
+    assert(store.needs_baseline("a")!)
+    store.close()!
+}
+
+fn baseline_limit() {
+    var store = Store.memory()!
+    _ = store.watch("a")!
+    assert(MAX_BASELINES == 32)
+    for _ in 0usize..MAX_BASELINES {
+        let id = store.append([1])!
+        assert(store.baseline("a")! == id)
+        assert(store.baseline("a")! == id)
+    }
+    assert(store.read("a", 1, 1)!.through == 2)
+    let last = store.append([2])!
+    assert(store.baseline("a")! == last)
+    assert(match store.read("a", 1, 1) { ok(_) => false, err(_) => true })
+    assert(store.read("a", 2, 1)!.through == 3)
+    assert(store.read("a", last, 1)!.rows.is_empty())
+    store.close()!
+}
+
+fn retained() {
+    var store = Store.memory()!
+    _ = store.watch("slow")!
+    _ = store.watch("current")!
+    _ = store.append([1])!
+    let stale = store.baseline("slow")!
+    let second = store.append([2])!
+    store.flush()!
+    assert(store.read("current", 0, 2)!.through == second)
+    store.ack("current", second)!
+    // The minimum charge of 1 KiB allows exactly 32,768 tiny rows. Evict the two above.
+    for _ in 0..64 {
+        for _ in 0..512 { _ = store.append([3])! }
+        store.flush()!
+    }
+    assert(store.needs_baseline("slow")!)
+    assert(not store.continuous("slow"))
+    assert(store.continuous("current"))
+    assert(not store.continuous("absent"))
+    let gap = store.read("slow", stale, 1)!
+    assert(gap.rows.is_empty() and gap.missed == MISSED_UNKNOWN and gap.through == second)
+    let latest = store.baseline("slow")!
+    assert(store.continuous("slow"))
+    assert(store.read("slow", latest, 1)!.missed == MISSED_UNKNOWN)
+    store.ack("slow", second)!
+    assert(match store.read("slow", stale, 1) { ok(_) => false, err(_) => true })
+    assert(not store.needs_baseline("slow")!)
+    let current = store.read("current", 0, 1)!
+    assert(current.missed == 0 and current.rows[0].id == second + 1)
+    assert(store.read("slow", 0, 1)!.through == second + 1)
+    assert(store.read("slow", latest, 1)!.rows.is_empty())
+    store.close()!
+}
+
+fn ephemeral() {
+    var store = Store.memory()!
+    assert(store.session > 0 and store.watch("a")! == 0)
+    let first = store.append([9])!
+    let missed = store.gap()!
+    let last = store.append([8])!
+    assert(store.read("a", 0, 10)!.rows.is_empty())
+    store.flush()!
+    let page = store.read("a", 0, 10)!
+    assert(page.rows.len() == 1 and page.through == first and page.tail == last)
+    store.ack("a", first)!
+    let gap = store.read("a", 0, 10)!
+    assert(gap.missed == MISSED_UNKNOWN and gap.through == missed and gap.rows.is_empty())
+    store.ack("a", missed)!
+    assert(store.read("a", 0, 10)!.through == last)
+    assert(store.begin("a", "operation", [1], [2])!.fresh)
+    store.finish("a", "operation", [1], [3])!
+    assert(store.begin("a", "operation", [1], [2])!.receipt == some([3u8]))
+    assert(store.begin("a", "operation", [4], [2])!.conflict)
+    var separate = Store.memory()!
+    assert(separate.watch("a")! == 0 and separate.lookup("a", "operation")! == none)
+    assert(separate.read("a", 0, 10)!.rows.is_empty())
+    separate.close()!
+    store.close()!
+    let empty = Store.memory()!
+    assert(empty.tail == 0 and empty.lookup("a", "operation")! == none)
+    empty.close()!
+}
+
+pub fn main() {
+    if let phase = variable("CALCITE_TEST_REPLAY_MODE") {
+        let file = variable("CALCITE_TEST_REPLAY_FILE")!
+        if phase == "operation" {
+            let row = abandoned(file)
+            println("{row} 0")
+        } else {
+            assert(phase == "rejoin" or phase == "absent")
+            let (first, second) = delayed(file, phase == "rejoin")
+            println("{first} {second}")
+        }
+        return
+    }
+    ephemeral()
+    baselines()
+    baseline_limit()
+    retained()
+    let dir = temp_dir()!
+    readers("{dir}/readers.sqlite")
+    returning_readers("{dir}/returns.sqlite")
+    retained_interruptions("{dir}/trimmed.sqlite")
+    limits("{dir}/limits.sqlite")
+    operations("{dir}/operations.sqlite")
+    failed_writes("{dir}/failed.sqlite")
+    failed_reads("{dir}/failed-reads.sqlite")
+    world_rows("{dir}/batch.sqlite")
+    capacity("{dir}/capacity.sqlite")
+    let other = Database.open("{dir}/other.sqlite")!
+    other.execute_script("CREATE TABLE existing(x INTEGER); INSERT INTO existing VALUES(42); PRAGMA user_version = 1;")!
+    let mode = other.query("PRAGMA journal_mode")!
+    other.close()!
+    assert(match Store.open("{dir}/other.sqlite") { ok(_) => false, err(_) => true })
+    let kept = Database.open("{dir}/other.sqlite")!
+    assert(kept.query("PRAGMA journal_mode")! == mode)
+    assert(kept.query_one("SELECT x FROM existing")!![0].as_int() == some(42i64))
+    kept.close()!
+    remove_dir_all(dir)!
+    println("ok")
+}

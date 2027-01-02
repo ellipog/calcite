@@ -654,6 +654,8 @@ For both kinds of spawner, changing `potentials` leaves the mob already chosen i
 
 API 1.5 adds `world_restore(world, plan)`, which undoes a group of related changes, such as a broken chest, the items it spilled and what players picked up of them. It changes them only if the blocks, items and slots still hold what the plan expects. Otherwise it reports a conflict and changes nothing.
 
+For [guarded recovery](inventories.md#inventory-recovery), pair `Recovery.world` with `Recovery.set_block`, `Recovery.held` with `Recovery.set_held` or `Recovery.entity` with `Recovery.invert_entity`. Pass the full snapshot. The server can refuse unloaded targets or an unsafe inverse. Check `status` and `durability` on each block receipt. Rows in different worlds commit independently.
+
 The call needs `world_write` and `action_audit`, which needs an operator's [grant](events.md#events-that-need-another-capability) with `require-trusted-plugins=true`, and a `"world_restore_result"` handler, the only place the outcome arrives. Make it from a region call, such as a command or a task. The handlers of the [action record events](events.md#blocks-items-and-inventories) can't make it, so store their records with `data_write` and build the plan from them later.
 
 The plan is an NBT compound:
@@ -677,7 +679,7 @@ The plan runs as the next tick starts, at most 16 a tick in the order they were 
 
 - A block conflicts if its chunk isn't fully loaded (`unloaded`), if its state or block entity isn't what the plan expects (`changed`), if it has an `entity` and its `state` has no block entity to take it (`no_block_entity`), or if another plugin's box refuses it (`guarded`).
 - An item conflicts if no dropped item with its UUID is in that world (`missing`), if its stack isn't `expect` (`changed`), or if another plugin's box refuses it (`guarded`). An item that merged into another, went into a hopper or despawned is missing.
-- A slot conflicts if its player isn't online (`offline`), or if the slot doesn't hold `expect` (`changed`).
+- A slot conflicts if its player isn't online (`offline`), or if the slot doesn't hold `expect` (`changed`). A duplicate player UUID gives `ambiguous`.
 
 If anything conflicts, the server changes nothing. Otherwise it takes the items, sets the slots, then sets the blocks in order, each with its `entity`. Only once all are set, and where the flags have `BLOCK_UPDATE_NEIGHBORS`, are their neighbours told, in the same order, so one block's going can't break another the plan sets, such as a piston's base after its head. Shape updates still run as each block is set, so where a plan removes a block and what stands on it, list what stands on it first. In both cases each of the plugin's `"world_restore_result"` handlers gets a `record` once, a tick later for a handler the plugin's budget had no time left for, with:
 
@@ -688,9 +690,11 @@ If anything conflicts, the server changes nothing. Otherwise it takes the items,
 | `tick`, `time` | The server tick and the Unix time in milliseconds. |
 | `world` | The dimension ID. Left out if the world was unloaded. |
 | `outcome` | `"applied"` or `"conflict"`. |
-| `conflicts` | One compound per conflict: `kind` (`"block"`, `"item"`, `"slot"` or `"world"`), `index` (its place in the plan's list), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"no_block_entity"` or `"guarded"`) and, for `changed`, `found`: the state as text, or the block entity, stack or slot found, an empty compound for none. Empty when applied. |
+| `status` | Since 1.192, `applied`, `partial`, `failed` or `conflict`. The older `outcome` can still say `applied` when rows fail. |
+| `entries`, `failed_count`, `complete` | Total entries and unsuccessful entries, both Int. `complete` is Byte 1 only after full success. |
+| `conflicts` | One compound per conflict: `kind` (`"block"`, `"item"`, `"slot"` or `"world"`), `index` (its place in the plan's list), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"ambiguous"`, `"no_block_entity"` or `"guarded"`) and, for `changed`, `found`: the state as text, or the block entity, stack or slot found, an empty compound for none. Empty when applied. |
 | `op` | When applied, the session-local action number, from the same counter as the records' `op`. |
-| `failed` | When applied, one compound per entry that didn't take, with `kind`, `index` and `reason` `"failed"`: an item whose count couldn't be set, or a block that wasn't its `state` once all were set, such as TNT lit as it's placed, or whose `entity` didn't load or lost a stack it gave, such as one in a slot the container doesn't have. Left out when every entry took. |
+| `failed` | When applied, one compound per entry that didn't take, with `kind`, `index` and `reason` `"failed"` or `"not_applied"`: an item whose count couldn't be set, or a block that wasn't its `state` once all were set, such as TNT lit as it's placed, or whose `entity` didn't load or lost a stack it gave, such as one in a slot the container doesn't have. Left out when every entry took. After a failed item debit, skipped rows have reason `not_applied`. |
 | `trimmed` | Byte 1 when the record would pass the 1 MiB event limit, so each conflict's `found` is left out. |
 
 ```calx
@@ -707,9 +711,11 @@ pub struct Undo {
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
     let Tag.Compound(record) = e.fields.find("record") else return
-    let Tag.String(outcome) = record.find("outcome") else return
+    let Tag.String(status) = record.find("status") else return
+    let Tag.Byte(complete) = record.find("complete") else return
+    let Tag.Int(failures) = record.find("failed_count") else return
     let request: i64? = e.get("request")
-    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0} {status}, complete={complete}, failed={failures}")
 }
 ```
 
@@ -959,6 +965,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - The undo of such an edit is read and queued like any other.
 
 To inspect an undo before queuing it, call `row.slots()` on each row from `rows_in`. Each `SlotEdit` gives the slot, the stack to restore and the expected contents. Slot `-1` holds the block entity's other data. An empty `stack` clears the slot. For `expect`, `none` accepts anything and `some([])` requires an empty slot. Rows of other kinds return an empty list.
+
+Keep each streamed undo row intact, including its optional block entity guard. `rows_in` separates the guard from `EditRow.data`. Pass the row to `Edit.row` to keep both.
 
 `/guard_chests` starts to log, and `/give_back` undoes what was moved since. A slot that changed several times is set once, as parts of a large edit run side by side:
 

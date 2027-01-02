@@ -654,6 +654,8 @@ W obu rodzajach przywoływaczy zmiana `potentials` nie wpływa na już wylosowan
 
 Od wersji 1.5 API funkcja `world_restore(world, plan)` pozwala cofnąć grupę powiązanych zmian. Możesz na przykład przywrócić zniszczoną skrzynię i zebrać przedmioty, które z niej wypadły, również te podniesione już przez graczy. Serwer wykona plan tylko wtedy, gdy stan bloków, przedmiotów i slotów nadal odpowiada temu, czego oczekuje plan. W przeciwnym razie zgłosi konflikt i niczego nie zmieni.
 
+Aby [przywrócić dane po sprawdzeniu stanu](inventories.md#inventory-recovery), połącz `Recovery.world` z `Recovery.set_block`, `Recovery.held` z `Recovery.set_held` lub `Recovery.entity` z `Recovery.invert_entity`. Przekaż całą migawkę. Serwer może odrzucić operację, jeśli cel nie został wczytany lub odwrócenie zmiany nie jest bezpieczne. Sprawdź `status` i `durability` w każdym potwierdzeniu zmiany bloku. Wiersze z różnych światów są zatwierdzane niezależnie.
+
 Funkcja wymaga uprawnień `world_write` i `action_audit`. To drugie wymaga [zgody operatora](events.md#events-that-need-another-capability) przy ustawieniu `require-trusted-plugins=true`. Zarejestruj też funkcję obsługi zdarzenia `"world_restore_result"`, bo tylko w ten sposób otrzymasz wynik. Cofanie zmian rozpocznij w wywołaniu regionalnym, np. w poleceniu lub zadaniu. Nie możesz tego zrobić podczas obsługi [zdarzeń rejestrujących działania](events.md#blocks-items-and-inventories). Zapisz ich rekordy za pomocą `data_write` i na ich podstawie przygotuj plan później.
 
 Plan to tag złożony NBT o następujących kluczach.
@@ -677,7 +679,7 @@ Serwer przystępuje do wykonania planu na początku następnego ticka. Przetwarz
 
 - Dla bloku konflikt występuje, gdy jego chunk nie jest w pełni wczytany (`unloaded`), stan bloku lub byt blokowy odbiega od oczekiwań (`changed`), plan zawiera `entity`, ale docelowy `state` nie przewiduje bytu blokowego (`no_block_entity`), lub obszar chroniony przez inną wtyczkę nie pozwala na zmianę (`guarded`).
 - Dla przedmiotu konflikt występuje, gdy w tym świecie nie ma leżącego przedmiotu o podanym UUID (`missing`), stos różni się od `expect` (`changed`) lub obszar chroniony przez inną wtyczkę nie pozwala na zmianę (`guarded`). Za brakujący uznaje się też przedmiot, który połączył się z innym stosem, trafił do leja lub zniknął po upływie czasu.
-- Dla slotu konflikt występuje, gdy gracza nie ma na serwerze (`offline`) lub zawartość slotu różni się od `expect` (`changed`).
+- Dla slotu konflikt występuje, gdy gracza nie ma na serwerze (`offline`) lub zawartość slotu różni się od `expect` (`changed`). Powtórzony UUID gracza daje `ambiguous`.
 
 Jeśli wystąpi choć jeden konflikt, serwer niczego nie zmieni. W przeciwnym razie odbierze przedmioty, ustawi zawartość slotów, a następnie ustawi po kolei bloki, każdy wraz z jego `entity`. Dopiero po ustawieniu wszystkich bloków serwer powiadomi w tej samej kolejności sąsiadów tych bloków, dla których ustawiono flagę `BLOCK_UPDATE_NEIGHBORS`. Dzięki temu usunięcie jednego bloku nie zniszczy innego bloku z planu, np. podstawy tłoka po usunięciu jego głowicy. Aktualizacje kształtu nadal zachodzą przy ustawianiu każdego bloku. Jeśli plan usuwa blok i to, co na nim stoi, najpierw wymień to, co stoi na bloku. Zarówno przy powodzeniu, jak i w razie konfliktu każda funkcja wtyczki obsługująca `"world_restore_result"` otrzyma wynik dokładnie raz. Pole `record` zawiera poniższe dane. Jeśli w budżecie wtyczki zabraknie czasu na daną funkcję, otrzyma ona wynik o tick później.
 
@@ -688,9 +690,11 @@ Jeśli wystąpi choć jeden konflikt, serwer niczego nie zmieni. W przeciwnym ra
 | `tick`, `time` | Tick serwera i czas uniksowy w milisekundach. |
 | `world` | Identyfikator wymiaru. Pole jest pomijane, jeśli świat został zamknięty. |
 | `outcome` | `"applied"` lub `"conflict"`. |
-| `conflicts` | Jeden tag złożony na konflikt. Zawiera `kind` (`"block"`, `"item"`, `"slot"` lub `"world"`), `index` (pozycję wpisu na liście w planie) i `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"no_block_entity"` lub `"guarded"`). Dla `changed` pole `found` zawiera zastany stan w postaci tekstu albo znaleziony byt blokowy, stos lub slot. Jeśli niczego nie znaleziono, jest to pusty tag złożony. Po zastosowaniu planu lista konfliktów jest pusta. |
+| `status` | Od wersji 1.192 wartość `applied`, `partial`, `failed` lub `conflict`. Starsze pole `outcome` może mieć wartość `applied` nawet wtedy, gdy część wierszy nie została zastosowana. |
+| `entries`, `failed_count`, `complete` | Łączna liczba wpisów i liczba wpisów, których nie zastosowano, obie typu Int. `complete` ma wartość Byte 1 tylko po pełnym sukcesie. |
+| `conflicts` | Jeden tag złożony na konflikt. Zawiera `kind` (`"block"`, `"item"`, `"slot"` lub `"world"`), `index` (pozycję wpisu na liście w planie) i `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"ambiguous"`, `"no_block_entity"` lub `"guarded"`). Dla `changed` pole `found` zawiera zastany stan w postaci tekstu albo znaleziony byt blokowy, stos lub slot. Jeśli niczego nie znaleziono, jest to pusty tag złożony. Po zastosowaniu planu lista konfliktów jest pusta. |
 | `op` | Po zastosowaniu planu zawiera numer działania w bieżącej sesji z tego samego licznika co `op` w rekordach działań. |
-| `failed` | Po zastosowaniu planu zawiera po jednym tagu złożonym na każdy wpis, którego nie udało się zrealizować. Tag zawiera pola `kind` i `index` oraz pole `reason` o wartości `"failed"`. Może chodzić o przedmiot, dla którego nie udało się ustawić liczby sztuk, lub o blok, który po ustawieniu wszystkich bloków nie miał stanu `state`, np. TNT odpalone w chwili postawienia. Trafia tu też blok, jeśli nie udało się wczytać jego bytu blokowego z pola `entity` lub byt utracił przekazany stos, np. przypisany do nieistniejącego slotu pojemnika. Jeśli wszystkie wpisy udało się zrealizować, pole jest pomijane. |
+| `failed` | Po zastosowaniu planu zawiera po jednym tagu złożonym na każdy wpis, którego nie udało się zrealizować. Tag zawiera pola `kind` i `index` oraz pole `reason` o wartości `"failed"` lub `"not_applied"`. Może chodzić o przedmiot, dla którego nie udało się ustawić liczby sztuk, lub o blok, który po ustawieniu wszystkich bloków nie miał stanu `state`, np. TNT odpalone w chwili postawienia. Trafia tu też blok, jeśli nie udało się wczytać jego bytu blokowego z pola `entity` lub byt utracił przekazany stos, np. przypisany do nieistniejącego slotu pojemnika. Jeśli wszystkie wpisy udało się zrealizować, pole jest pomijane. Jeśli nie uda się odebrać przedmiotów, pominięte wiersze mają przyczynę `not_applied`. |
 | `trimmed` | Bajt o wartości 1, gdy rekord przekroczyłby limit 1 MiB na zdarzenie. Serwer pomija wtedy pole `found` w każdym konflikcie. |
 
 ```calx
@@ -707,9 +711,11 @@ pub struct Undo {
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
     let Tag.Compound(record) = e.fields.find("record") else return
-    let Tag.String(outcome) = record.find("outcome") else return
+    let Tag.String(status) = record.find("status") else return
+    let Tag.Byte(complete) = record.find("complete") else return
+    let Tag.Int(failures) = record.find("failed_count") else return
     let request: i64? = e.get("request")
-    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0} {status}, complete={complete}, failed={failures}")
 }
 ```
 
@@ -959,6 +965,8 @@ Metoda `Edit.set_slot`, dostępna od wersji 1.33 API, ustawia jeden slot pojemni
 - Wiersze potrzebne do cofnięcia takiej edycji odczytujesz i dodajesz do kolejki tak jak przy każdej innej.
 
 Aby sprawdzić zmiany przed ich cofnięciem, wywołaj `row.slots()` dla każdego wiersza z `rows_in`. Każdy `SlotEdit` podaje numer slotu, stos do przywrócenia i oczekiwaną zawartość. Slot `-1` zawiera pozostałe dane encji bloku. Pusty `stack` opróżnia slot. W polu `expect` wartość `none` dopuszcza dowolną zawartość, a `some([])` wymaga pustego slotu. Wiersze innych typów zwracają pustą listę.
+
+Zachowaj każdy wiersz cofania w całości, łącznie z opcjonalnym warunkiem dotyczącym bytu blokowego. `rows_in` oddziela ten warunek od `EditRow.data`. Przekaż wiersz do `Edit.row`, aby zachować obie części.
 
 Polecenie `/guard_chests` włącza rejestrowanie, a `/give_back` cofa późniejsze przeniesienia. Slot, który zmienił się kilka razy, jest ustawiany tylko raz, ponieważ części dużej edycji działają równolegle.
 

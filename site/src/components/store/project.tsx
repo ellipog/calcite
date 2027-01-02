@@ -260,6 +260,7 @@ function Trust({ project, entry }: { project: Project; entry: Entry }) {
 }
 
 function Capabilities({ entry }: { entry: Entry }) {
+	const always = ['ore_settings', 'pause_hold', 'recovery_read', 'recovery_history', 'recovery_write', 'recovery_compensate'];
 	const { d } = useStore();
 	const listed = listedCapabilities(entry);
 	if (!listed.length) return null;
@@ -269,7 +270,7 @@ function Capabilities({ entry }: { entry: Entry }) {
 			<h2>{d.page.capabilities}</h2>{' '}
 			<ul className="capabilities">
 				{listed.map((c) => {
-					const note = c === 'ore_settings' || c === 'pause_hold' ? d.page.alwaysGrant : notes[CAPABILITIES[c]];
+					const note = always.includes(c) ? d.page.alwaysGrant : notes[CAPABILITIES[c]];
 					return (
 						<li key={c}>
 							{d.capabilities[c] ?? <code>{c}</code>}

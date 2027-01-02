@@ -1,0 +1,321 @@
+/// Guard comparisons and changes to the actual entities behind CHANGE_HELD.
+module test.held_recovery
+
+import nbt.snbt.{parse_compound}
+import nbt.tag.{Tag}
+import plugin.equipment.{EquipmentChange}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import server.held_recovery.{HeldState, held_request}
+import world.boat.{Boat, boat_kinds}
+import world.chunk.{BlockStates}
+import world.entities.{Entities, EquipmentEffects}
+import world.hanging.{FRAME, GLOW_FRAME, Hanging}
+import world.living.{ArmorStand, LivingFacts}
+import world.minecart.{Minecart}
+import worldgen.facts.{Facts}
+
+fn stack(count: i32 = 1) -> Tag {
+    var item = JavaHashMap<String, Tag>()
+    item.insert("id", Tag.Str(String("minecraft:stone")))
+    item.insert("count", Tag.Int(count))
+    return Tag.Compound(item)
+}
+
+fn field(data: Tag, name: str) -> Tag {
+    let Tag.Compound(m) = data else panic("missing compound")
+    let tag = m.find(name) else panic("missing {name}")
+    return tag.copy()
+}
+
+fn status(reply: Tag, wanted: str) {
+    assert(field(reply, "status") == Tag.Str(String(wanted)), "expected {wanted}")
+}
+
+fn body(kind: String, slot: i32) -> JavaHashMap<String, Tag> {
+    var m = JavaHashMap<String, Tag>()
+    m.insert("world", Tag.Str(String("minecraft:overworld")))
+    m.insert("uuid", Tag.Str(String("00000000-0000-0001-0000-000000000002")))
+    m.insert("type", Tag.Str(kind.copy()))
+    m.insert("slot", Tag.Int(slot))
+    return m
+}
+
+fn state() -> HeldState {
+    return HeldState { epoch: 1, handle: 2, registry: 3, incarnation: 4, revision: 5,
+        at: (3.5, 64.0, 2.5), viewers: [6i64, 8i64], stack: some(stack(2)), rotation: 0 }
+}
+
+fn compare_exchange() {
+    var m = body("minecraft:chest_minecart", 26)
+    let read = held_request(Tag.Compound(m.copy()), false)!
+    let live = state()
+    let reply = read.receipt(live, false)
+    status(reply, "ok")
+    let before = field(reply, "snapshot")
+    m.insert("expected", before.copy())
+    m.insert("after", Tag.Compound(JavaHashMap<String, Tag>()))
+    let clear = held_request(Tag.Compound(m.copy()), true)!
+    let result = clear.receipt(live, false)
+    status(result, "applied")
+    assert(field(result, "before").java_equals(before))
+    let inverse = held_request(field(result, "inverse"), true)!
+    var empty = live.copy()
+    empty.stack = none
+    empty.revision += 1
+    assert(field(result, "after").java_equals(read.snapshot(empty)))
+    status(inverse.receipt(live, true), "conflict")
+    status(inverse.receipt(empty, false), "refused")
+    let undo = inverse.receipt(empty, true)
+    status(undo, "applied")
+    assert(field(field(undo, "after"), "stack").java_equals(stack(2)))
+    for mismatch in 0..10 {
+        var now = live.copy()
+        match mismatch {
+            0 => now.epoch += 1,
+            1 => now.handle += 1,
+            2 => now.registry += 1,
+            3 => now.incarnation += 1,
+            4 => now.revision += 1,
+            5 => now.at = (3.51, 64.0, 2.5),
+            6 => now.viewers[1] += 1,
+            7 => now.stack = none,
+            8 => now.stack = some(stack(1)),
+            _ => now.stack = some(parse_compound(#"{id:'minecraft:stone',count:2,components:{'minecraft:custom_data':{v:1}}}"#)!),
+        }
+        status(clear.receipt(now, true), "conflict")
+    }
+    for key in ["world", "uuid", "type"] {
+        var other = clear.copy()
+        if key == "world" { other.world = String("minecraft:the_nether") }
+        if key == "uuid" { other.uuid.least += 1 }
+        if key == "type" { other.kind = String("minecraft:oak_chest_boat") }
+        status(other.receipt(live, true), "conflict")
+    }
+    m.insert("slot", Tag.Int(25))
+    status(held_request(Tag.Compound(m.copy()), true)!.receipt(live, true), "conflict")
+    m.insert("transfer", Tag.Int(3))
+    let err(_) = held_request(Tag.Compound(m), true) else panic("linked action accepted as one slot")
+}
+
+fn screens_and_turns() {
+    for kind in ["minecraft:item_frame", "minecraft:glow_item_frame"] {
+        var m = body(String(kind), 0)
+        let query = held_request(Tag.Compound(m.copy()), false)!
+        var now = state()
+        now.stack = some(stack())
+        now.rotation = 2
+        now.viewers = []
+        m.insert("expected", query.snapshot(now))
+        m.insert("after", stack())
+        let err(_) = held_request(Tag.Compound(m.copy()), true) else panic("missing turn")
+        for bad in [-1, 8] {
+            m.insert("rotation", Tag.Int(bad))
+            let err(_) = held_request(Tag.Compound(m.copy()), true) else panic("bad turn")
+        }
+        m.insert("rotation", Tag.Int(7))
+        let turn = held_request(Tag.Compound(m.copy()), true)!
+        let result = turn.receipt(now, false)
+        status(result, "applied")
+        assert(field(field(result, "after"), "rotation") == Tag.Int(7))
+        assert(field(field(result, "inverse"), "rotation") == Tag.Int(2))
+        now.rotation += 1
+        status(turn.receipt(now, true), "conflict")
+        m.insert("after", stack(2))
+        let err(_) = held_request(Tag.Compound(m.copy()), true) else panic("frame truncated stack")
+        m.insert("after", Tag.Compound(JavaHashMap<String, Tag>()))
+        let err(_) = held_request(Tag.Compound(m.copy()), true) else panic("turned empty frame")
+    }
+    for (kind, slot) in [("minecraft:hopper_minecart", 5), ("minecraft:chest_minecart", 27),
+        ("minecraft:chest_boat", 1), ("minecraft:armor_stand", 6), ("minecraft:oak_boat", 0),
+        ("minecraft:ender_chest", 0), ("minecraft:glow_item_frame", -1), ("mod:chest_minecart", 0)] {
+        let err(_) = held_request(Tag.Compound(body(String(kind), slot)), false) else panic("accepted bad holder")
+    }
+}
+
+// Recreate every part of a retired slot, even the runtime ID and the revision.
+fn emptied_boat(es: mut Entities) -> (HeldState, HeldState) {
+    var boat = Boat.placed(1, 2, 0.5, 64.0, 0.5, 0.0f32, String("minecraft:oak_chest_boat"))
+    boat.body.uuid = (1i64, 2i64)
+    boat.items[0] = some(stack(4))
+    es.add_boat(boat)
+    es.settle_held()
+    assert(es.uuid_at(1) == some((1i64, 2i64)))
+    let (old, _, revision) = es.recovery_slot(1, 0)!
+    let before = HeldState { epoch: 1, handle: 2, registry: 3, incarnation: es.recovery_incarnation(1),
+        revision, at: es.live_place(1)!, viewers: [], stack: old, rotation: 0 }
+    var lent = es.lend_boat(1)!
+    lent.items[0] = none
+    es.give_back_boat(lent)
+    es.settle_held()
+    let (now, _, next) = es.recovery_slot(1, 0)!
+    assert(now == none and next == 1)
+    var after = before.copy()
+    after.stack = now
+    after.revision = next
+    return (before, after)
+}
+
+fn reused_boat() {
+    var es = Entities.new()
+    es.lifecycle.active = true
+    es.keep_notes(false, false, false)
+    let (old, cleared) = emptied_boat(mut es)
+    var m = body("minecraft:oak_chest_boat", 0)
+    let read = held_request(Tag.Compound(m.copy()), false)!
+    m.insert("expected", read.snapshot(old))
+    m.insert("after", Tag.Compound(JavaHashMap<String, Tag>()))
+    let result = held_request(Tag.Compound(m), true)!.receipt(old, false)
+    status(result, "applied")
+    let inverse = held_request(field(result, "inverse"), true)!
+    status(inverse.receipt(cleared, true), "applied")
+    es.remove(1)
+    let (_, other) = emptied_boat(mut es)
+    assert(other.incarnation > cleared.incarnation)
+    var matched = other.copy()
+    matched.incarnation = cleared.incarnation
+    assert(read.snapshot(matched).java_equals(read.snapshot(cleared)))
+    status(inverse.receipt(other, true), "conflict")
+    assert(es.recovery_slot(1, 0)!.0 == none)
+}
+
+fn vehicles() {
+    for kind in boat_kinds() {
+        if not kind.ends_with("_chest_boat") and not kind.ends_with("_chest_raft") { continue }
+        var es = Entities.new()
+        es.lifecycle.active = true
+        es.keep_notes(false, false, false)
+        var boat = Boat.placed(1, 2, 0.5, 64.0, 0.5, 0.0f32, String(kind))
+        boat.items[26] = some(stack(4))
+        es.add_boat(boat)
+        es.settle_held()
+        let birth = es.recovery_incarnation(1)
+        assert(birth > 0)
+        let (item, turn, revision) = es.recovery_slot(1, 26)!
+        assert(item!.java_equals(stack(4)) and turn == 0 and revision == 0)
+        for replace in [false, true] {
+            var moving = es.lend_boat(1)!
+            moving.items[26] = if replace { some(stack(4)) } else { none }
+            es.give_back_boat(moving)
+            es.settle_held()
+        }
+        let (again, _, changed) = es.recovery_slot(1, 26)!
+        assert(again!.java_equals(stack(4)) and changed == 2 and es.recovery_slot(1, 25)!.2 == 0)
+        assert(es.take_item_notes().is_empty())
+        var closed = es.lend_boat(1)!
+        closed.loot_table = some(String("minecraft:chests/simple_dungeon"))
+        es.give_back_boat(closed)
+        es.settle_held()
+        let err(why) = es.recovery_slot(1, 0) else panic("generated boat loot")
+        assert(why == "loot")
+        var spilled = es.lend_boat(1)!
+        assert(spilled.loot_table != none)
+        spilled.loot_table = none
+        spilled.spilled = true
+        es.give_back_boat(spilled)
+        es.settle_held()
+        let err(_) = es.recovery_slot(1, 0) else panic("reached spilled boat")
+        es.remove(1)
+        let err(_) = es.recovery_slot(1, 0) else panic("reached unloaded boat")
+        es.add_boat(Boat.placed(1, 2, 0.5, 64.0, 0.5, 0.0f32, String(kind)))
+        es.settle_held()
+        let replacement = es.recovery_incarnation(1)
+        assert(replacement > birth, "{kind}: replacement {replacement} after {birth}")
+        let (empty_slot, angle, reset) = es.recovery_slot(1, 26)!
+        assert(empty_slot == none and angle == 0 and reset == 0, "{kind}: replacement revision {reset}")
+    }
+    for kind in ["minecraft:chest_minecart", "minecraft:hopper_minecart"] {
+        var es = Entities.new()
+        es.lifecycle.active = true
+        es.keep_notes(false, true, true)
+        let last = if kind == "minecraft:chest_minecart" { 26usize } else { 4usize }
+        es.add_cart(Minecart.placed(1, 1, 0.5, 64.0, 0.5, String(kind)))
+        es.settle_held()
+        _ = es.take_item_notes()
+        assert(es.recovery_slot(1, last)!.0 == none)
+        let err(_) = es.recovery_slot(1, last + 1) else panic("past minecart slots")
+        var cart = es.lend_cart(1)!
+        cart.items[last] = some(stack())
+        es.give_back_cart(cart)
+        es.settle_held()
+        assert(es.recovery_slot(1, last)!.2 == 1)
+        let notes = es.take_item_notes()
+        assert(notes.len() == 1 and notes[0].held!.slot == i32.wrap(last))
+        var unopened = es.lend_cart(1)!
+        unopened.loot_table_shared = some(Shared(String("minecraft:chests/simple_dungeon")))
+        es.give_back_cart(unopened)
+        es.settle_held()
+        let err(why) = es.recovery_slot(1, last) else panic("ignored pending cart loot")
+        assert(why == "loot")
+    }
+}
+
+fn displays() {
+    for kind in [FRAME, GLOW_FRAME] {
+        var es = Entities.new()
+        es.lifecycle.active = true
+        es.keep_notes(false, false, true)
+        var frame = Hanging.frame(1, 1, kind, (0, 64, 0), 3)
+        frame.set_item(some(stack()), [])
+        es.add_hanging(frame)
+        es.settle_held()
+        var display = es.lend_hanging(1)!
+        display.set_rotation(6)
+        es.give_back_hanging(display)
+        es.settle_held()
+        let (item, turn, revision) = es.recovery_slot(1, 0)!
+        assert(item!.java_equals(stack()) and turn == 6 and revision == 1)
+        assert(es.frame_output((0, 64, 0), 3) == some(7))
+        var fixed = es.lend_hanging(1)!
+        fixed.fixed = true
+        es.give_back_hanging(fixed)
+        es.settle_held()
+        let err(why) = es.recovery_slot(1, 0) else panic("reached fixed frame")
+        assert(why == "fixed")
+    }
+}
+
+fn stands(registries: Registries, items: ItemCodecs) {
+    let bi = registries.find_builtin(String("block"))!
+    let fi = registries.find_builtin(String("fluid"))!
+    let f = Facts.new(registries.builtin[bi].copy(), registries.builtin[fi].copy(), BlockStates.new([1], [1], 1))!
+    var es = Entities.new()
+    es.lifecycle.active = true
+    es.keep_notes(false, false, true)
+    es.add_stand(ArmorStand.new(LivingFacts.new(f), 0u32, 1, 1, 0.5, 64.0, 0.5))
+    es.settle_held()
+    let err(_) = es.recovery_slot(1, 0) else panic("stand without arms")
+    let err(_) = es.recovery_slot(1, 6) else panic("stand body slot")
+    assert(es.recovery_slot(1, 5)!.0 == none)
+    var effects = EquipmentEffects {}
+    let change = EquipmentChange { slot: 5, before: none, after: some(stack()) }
+    assert(es.apply_equipment(1, items, false, [change.copy()], mut effects)!)
+    let err(_) = es.apply_equipment(1, items, false, [change], mut effects) else panic("stale equipment guard")
+    es.settle_held()
+    assert(es.recovery_slot(1, 5)!.2 == 1 and es.recovery_slot(1, 4)!.2 == 0)
+    for bits in [4, 12, 20] {
+        var stand = es.lend_stand(1)!
+        stand.disabled_slots = 1 << bits
+        es.give_back_stand(stand)
+        es.settle_held()
+        let err(why) = es.recovery_slot(1, 5) else panic("ignored stand slot lock")
+        assert(why == "locked")
+    }
+}
+
+pub fn main() {
+    compare_exchange()
+    screens_and_turns()
+    vehicles()
+    reused_boat()
+    displays()
+    let registries = Registries { synced: [], builtin: builtin_registries() }
+    let items = ItemCodecs.new(Shared(registries.copy()))
+    let target = held_request(Tag.Compound(body("minecraft:hopper_minecart", 4)), false)!
+    assert(target.valid_stack(some(stack(64)), items))
+    assert(not target.valid_stack(some(stack(65)), items))
+    let bound = parse_compound(#"{id:'minecraft:stone',count:1,components:{'minecraft:custom_data':{'calcite:soulbound':[I;1,2,3,4]}}}"#)!
+    assert(not target.valid_stack(some(bound), items))
+    stands(registries, items)
+    println("ok")
+}

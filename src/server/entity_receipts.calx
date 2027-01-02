@@ -1,0 +1,404 @@
+/// Evidence for a guarded change to an entity. The SQLite intent owns the operation.
+/// A missing stamp never permits a retry, even after the bounded save window expires.
+module server.entity_receipts
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import plugin.recovery_protocol.{recovery_decode, recovery_encode}
+import resources.identifier.{Identifier}
+import server.recovery_store.{Operation}
+import server.recovery_tx.{recovery_result, recovery_status}
+import server.saving.{Save}
+import std.bytes.{hex}
+import std.hash.{sha256}
+import world.entities.{DeferredEntityItem, Entities}
+import world.entity_lifecycle.{LifeLedger, life_shoulder_clear}
+import world.pos.{ChunkPos}
+import world.uuids.{uuid_of}
+
+const MAX_ROWS: usize = 256
+const MAX_BYTES: usize = 4194304
+const MAX_EFFECT: usize = 262144 + 2048
+const MAX_PENDING: usize = 8
+
+pub fn entity_receipts_id() -> Identifier {
+    return Identifier { namespace: "calcite", path: "entity_recovery" }
+}
+
+pub fn entity_operation(key: String) -> bool {
+    return key.starts_with("held/") or key.starts_with("entity/")
+}
+
+fn result(value: Tag, operation: i64, how: str, sequence: u64) -> Tag {
+    let Tag.Compound(data) = value else return recovery_result(operation, "uncertain", "receipt")
+    var out = data.copy()
+    out.insert("operation", Tag.Long(operation))
+    out.insert("saved", Tag.Byte(if sequence > 0 { 1 } else { 0 }))
+    out.insert("durability", Tag.Str(String(how)))
+    if sequence > 0 { out.insert("journal", Tag.Long(i64.wrap(sequence))) }
+    return Tag.Compound(out)
+}
+
+pub fn volatile_effect(value: Tag, operation: i64) -> Tag {
+    return result(value, operation, "volatile", 0)
+}
+
+struct Effect {
+    owner: String
+    key: String
+    operation: i64
+    session: i64
+    digest: String
+    value: Tag
+}
+
+// Never use the caller's coordinates to choose a save. Both endpoints come from
+// the server, including the position and the current incarnation of the owner.
+struct Target {
+    world: String
+    uuid: (i64, i64)
+    chunk: i64
+    incarnation: i64
+}
+
+fn position(image: JavaHashMap<String, Tag>, held: bool) -> i64? {
+    if held {
+        let Tag.Double(x) = image.find("x") else return none
+        let Tag.Double(z) = image.find("z") else return none
+        if not x.is_finite() or not z.is_finite() { return none }
+        return some(ChunkPos.containing(x, z).pack())
+    }
+    let Tag.List(at) = image.find("position") else return none
+    if at.len() != 3 { return none }
+    let Tag.Double(x) = at[0] else return none
+    let Tag.Double(z) = at[2] else return none
+    if not x.is_finite() or not z.is_finite() { return none }
+    return some(ChunkPos.containing(x, z).pack())
+}
+
+impl Effect {
+    fn target(self) -> Target? {
+        if self.owner.is_empty() or self.owner.len() > 256 or self.session <= 0 or self.operation <= 0 or
+            self.digest.len() != 64 or recovery_status(self.value) != "applied" { return none }
+        let Tag.Compound(data) = self.value else return none
+        let Tag.Compound(first) = data.find("before") else return none
+        let Tag.Compound(last) = data.find("after") else return none
+        let Tag.Str(world) = last.find("world") else return none
+        let Tag.Str(id) = last.find("uuid") else return none
+        let uuid = Uuid.parse(id.copy()) else return none
+        if uuid.to_string() != id or (uuid.most == 0 and uuid.least == 0) { return none }
+        let Tag.Long(birth) = last.find("incarnation") else return none
+        let Tag.Long(_) = last.find("epoch") else return none
+        let Tag.Long(_) = last.find("handle") else return none
+        let Tag.Long(_) = last.find("registry") else return none
+        let Tag.Str(_) = last.find("type") else return none
+        if birth <= 0 or world.is_empty() or world.len() > 256 { return none }
+        for name in ["world", "uuid", "type", "incarnation", "epoch", "handle", "registry"] {
+            let was = first.find(name) else return none
+            if not was.java_equals(last[name]) { return none }
+        }
+        let held = self.key == "held/{world}/{self.operation}"
+        if held {
+            let Tag.Int(slot) = last.find("slot") else return none
+            let Tag.Int(old_slot) = first.find("slot") else return none
+            let Tag.Long(revision) = last.find("revision") else return none
+            let Tag.Long(was) = first.find("revision") else return none
+            let Tag.Compound(_) = last.find("stack") else return none
+            if slot < 0 or slot != old_slot or was < 0 or was == i64.MAX or revision != was + 1 { return none }
+        } else {
+            if self.key != "entity/{world}/{self.operation}" { return none }
+            let Tag.Byte(was) = first.find("present") else return none
+            let Tag.Byte(now) = last.find("present") else return none
+            let Tag.Long(edge) = last.find("event_id") else return none
+            if was != 1 or now != 0 or edge <= 0 { return none }
+        }
+        let chunk = position(last, held) else return none
+        if position(first, held) != some(chunk) { return none }
+        return some(Target { world: world.copy(), uuid: (uuid.most, uuid.least), chunk, incarnation: birth })
+    }
+
+    // A finalized SQLite response may still say pending. Only the durability
+    // annotations can differ from the result written with the entity chunk.
+    fn agrees(self, old: Operation, prior: Tag?) -> bool {
+        if old.conflict or old.session != self.session or old.digest != self.digest { return false }
+        let value = prior else return old.receipt == none
+        let Tag.Compound(fields) = value else return false
+        let Tag.Long(op) = fields.find("operation") else return false
+        if op != self.operation { return false }
+        var data = fields.copy()
+        for name in ["operation", "saved", "durability", "journal"] { _ = data.remove(name) }
+        return self.value.java_equals(Tag.Compound(data))
+    }
+}
+
+struct Pending {
+    effect: Effect
+    target: Target
+    folder: String
+    seen: u64 = 0
+}
+
+impl Pending {
+    // Require the actual owner tag to be in the emitted root list. A vehicle
+    // saved in player data or a passenger is not evidence from this chunk.
+    fn held_owner(self, list: Entities, after: JavaHashMap<String, Tag>) -> Tag? {
+        let id = list.id_with_uuid(self.target.uuid) else return none
+        if list.recovery_incarnation(id) != self.target.incarnation or list.has_passengers(id) or
+            not list.saved_by_itself(id) or list.unsaved(id) { return none }
+        let Tag.Str(kind) = after.find("type") else return none
+        let Tag.Int(slot) = after.find("slot") else return none
+        let Tag.Long(revision) = after.find("revision") else return none
+        let stack = after.find("stack") else return none
+        let at = list.live_place(id) else return none
+        if list.type_named(id) != kind or not at.0.is_finite() or not at.2.is_finite() or
+            ChunkPos.containing(at.0, at.2).pack() != self.target.chunk { return none }
+        let ok((item, turn, current)) = list.recovery_slot(id, usize.wrap(slot)) else return none
+        let rotation = if let Tag.Int(n) = after.find("rotation") { n } else { 0 }
+        if current != revision or turn != rotation or not stack.java_equals(item ?? Tag.Compound(JavaHashMap<String, Tag>())) { return none }
+        return some(list.saved(id))
+    }
+
+    fn emitted(self, save: Save, list: Entities, ledger: LifeLedger) -> bool {
+        let Tag.Compound(data) = self.effect.value else return false
+        let Tag.Compound(after) = data.find("after") else return false
+        let Tag.Long(epoch) = after.find("epoch") else return false
+        if epoch != ledger.epoch { return false }
+        var wanted: Tag? = none
+        if self.effect.key.starts_with("held/") {
+            let owner = self.held_owner(list, after) else return false
+            wanted = some(owner)
+        } else {
+            let Tag.Long(event) = after.find("event_id") else return false
+            let edge = ledger.find(self.target.world, self.target.uuid, |e| e == event) else return false
+            if edge.present or edge.reason != "recovery" or list.id_with_uuid(self.target.uuid) != none or
+                not data["after"].java_equals(edge.snapshot(self.target.world, epoch)) { return false }
+        }
+        if let Save.Entities(folder, pos, empty) = save {
+            return folder == self.folder and pos.pack() == self.target.chunk and empty == none and wanted == none
+        }
+        let Save.EntitiesSnap(folder, pos, items) = save else return false
+        if folder != self.folder or pos.pack() != self.target.chunk { return false }
+        var found = false
+        for item in items.value {
+            // Mobs, projectiles and TNT without passengers are deferred. Only a
+            // ready root can be a prop, a supported holder or a saved passenger.
+            let DeferredEntityItem.Ready(tag) = item else continue
+            let Tag.Compound(fields) = tag else return false
+            if uuid_of(fields, "UUID") == some(self.target.uuid) {
+                let owner = wanted else return false
+                if found or not owner.java_equals(tag) { return false }
+                found = true
+            } else if not life_shoulder_clear(tag, self.target.uuid) { return false }
+        }
+        return found == (wanted != none)
+    }
+}
+
+// Keep one immutable encoding while a stamp is in the file window. The checksum
+// covers the owner, intent and actual result together, independent of NBT map order.
+struct Stamp {
+    owner: String
+    key: String
+    raw: List<u8>
+    checksum: String
+    recovered: bool = false
+}
+
+impl Stamp {
+    fn make(row: Pending) -> Stamp? {
+        var data = JavaHashMap<String, Tag>()
+        data.insert("owner", Tag.Str(row.effect.owner.copy()))
+        data.insert("key", Tag.Str(row.effect.key.copy()))
+        data.insert("operation", Tag.Long(row.effect.operation))
+        data.insert("session", Tag.Long(row.effect.session))
+        data.insert("digest", Tag.Str(row.effect.digest.copy()))
+        data.insert("receipt", row.effect.value.copy())
+        data.insert("chunk", Tag.Long(row.target.chunk))
+        data.insert("journal", Tag.Long(i64.wrap(row.seen)))
+        let raw = recovery_encode(Tag.Compound(data)) else return none
+        if raw.len() > MAX_EFFECT { return none }
+        let checksum = hex(sha256(raw))
+        return some(Stamp { owner: row.effect.owner.copy(), key: row.effect.key.copy(), raw, checksum })
+    }
+
+    fn pack(self) -> Tag {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert("bytes", Tag.ByteArray(self.raw.map(|b| i8.wrap(b))))
+        fields.insert("checksum", Tag.Str(self.checksum.copy()))
+        return Tag.Compound(fields)
+    }
+
+    fn read(raw: List<u8>) -> (Effect, u64)? {
+        let Tag.Compound(fields) = recovery_decode(raw) else return none
+        let Tag.Str(owner) = fields.find("owner") else return none
+        let Tag.Str(key) = fields.find("key") else return none
+        let Tag.Long(op) = fields.find("operation") else return none
+        let Tag.Long(session) = fields.find("session") else return none
+        let Tag.Str(digest) = fields.find("digest") else return none
+        let Tag.Long(chunk) = fields.find("chunk") else return none
+        let Tag.Long(sequence) = fields.find("journal") else return none
+        let value = fields.find("receipt") else return none
+        let effect = Effect { owner: owner.copy(), key: key.copy(), operation: op, session, digest: digest.copy(), value: value.copy() }
+        let target = effect.target() else return none
+        if sequence <= 0 or target.chunk != chunk { return none }
+        return some((effect, u64.wrap(sequence)))
+    }
+}
+
+pub struct EntityReceipts {
+    pub ready: bool = false
+    pub blocked: bool = false
+    pub flight: u64 = 0
+    pending: List<Pending> = []
+    staged: List<Stamp> = []
+    saved: List<Stamp> = []
+    bytes: usize = 0
+}
+
+impl EntityReceipts {
+    pub fn load(mut self, root: JavaHashMap<String, Tag>?, failed: bool) {
+        if self.ready { return }
+        self.ready = true
+        self.blocked = true
+        if failed { return }
+        let file = root else {
+            self.blocked = false
+            return
+        }
+        let Tag.Compound(data) = file.find("data") else return
+        let Tag.Int(schema) = data.find("schema") else return
+        let Tag.List(rows) = data.find("rows") else return
+        if schema != 1 or rows.len() > MAX_ROWS { return }
+        for row in rows {
+            let Tag.Compound(fields) = row else return
+            let Tag.ByteArray(bytes) = fields.find("bytes") else return
+            let Tag.Str(checksum) = fields.find("checksum") else return
+            if bytes.len() > MAX_EFFECT or self.bytes + bytes.len() > MAX_BYTES { return }
+            let raw = bytes.map(|b| u8.wrap(b))
+            if hex(sha256(raw)) != checksum { return }
+            let (effect, _) = Stamp.read(raw) else return
+            if self.contains(effect.owner, effect.key) { return }
+            self.bytes += raw.len()
+            self.saved.push(Stamp { owner: effect.owner.copy(), key: effect.key.copy(), raw, checksum: checksum.copy(), recovered: true })
+        }
+        self.blocked = false
+    }
+
+    pub fn contains(self, owner: String, key: String) -> bool {
+        return self.saved.position(|s| s.owner == owner and s.key == key) != none or
+            self.staged.position(|s| s.owner == owner and s.key == key) != none or
+            self.pending.position(|p| p.effect.owner == owner and p.effect.key == key) != none
+    }
+
+    pub fn room(self) -> bool {
+        return self.ready and not self.blocked and self.flight == 0 and self.pending.len() < MAX_PENDING
+    }
+
+    pub fn record(mut self, owner: String, key: String, operation: i64, permit: Operation, value: Tag, folder: String) -> Tag {
+        if not self.room() or not permit.fresh or permit.conflict or self.contains(owner, key) {
+            return recovery_result(operation, "uncertain", "entity_save")
+        }
+        if not value.fits_network(262144, 64) { return recovery_result(operation, "uncertain", "receipt_size") }
+        let effect = Effect { owner: owner.copy(), key: key.copy(), operation, session: permit.session, digest: permit.digest.copy(), value: value.copy() }
+        let target = effect.target() else return recovery_result(operation, "uncertain", "entity_save")
+        self.pending.push(Pending { effect, target, folder: folder.copy() })
+        return result(value, operation, "pending", 0)
+    }
+
+    // No SQLite intent means no authorization to return a saved outcome. A missing,
+    // malformed or evicted participant is equally unable to prove a successful write.
+    pub fn previous(self, owner: String, key: String, operation: i64, old: Operation, prior: Tag?) -> Tag {
+        let unknown = recovery_result(operation, "uncertain", "entity_save")
+        if not self.ready or self.blocked or old.conflict or old.fresh { return unknown }
+        for p in self.pending {
+            if p.effect.owner != owner or p.effect.key != key { continue }
+            if not p.effect.agrees(old, prior) or p.effect.operation != operation { return unknown }
+            return result(p.effect.value, operation, "pending", 0)
+        }
+        for stamp in self.staged {
+            if stamp.owner != owner or stamp.key != key { continue }
+            let (row, _) = Stamp.read(stamp.raw) else return unknown
+            if not row.agrees(old, prior) or row.operation != operation { return unknown }
+            return result(row.value, operation, "pending", 0)
+        }
+        for stamp in self.saved {
+            if stamp.owner != owner or stamp.key != key { continue }
+            let (row, seq) = Stamp.read(stamp.raw) else return unknown
+            if not row.agrees(old, prior) or row.operation != operation { return unknown }
+            return result(row.value, operation, if stamp.recovered { "recovered" } else { "journaled" }, seq)
+        }
+        return unknown
+    }
+
+    pub fn waiting(self) -> bool { return not self.pending.is_empty() }
+
+    pub fn chunks(self, folder: String) -> List<i64> {
+        var keys = List<i64>()
+        for row in self.pending {
+            if row.folder == folder and not keys.contains(row.target.chunk) { keys.push(row.target.chunk) }
+        }
+        return keys
+    }
+
+    /// Called only on the fresh loaded-chunk path, never for a retained unload snapshot.
+    pub fn emitted(mut self, sequence: u64, folder: String, chunk: i64, save: Save, list: Entities, ledger: LifeLedger) {
+        for row in mut self.pending {
+            if row.folder == folder and row.target.chunk == chunk and row.emitted(save, list, ledger) {
+                row.seen = sequence
+            }
+        }
+    }
+
+    fn data(self) -> Tag {
+        var rows = List<Tag>()
+        for stamp in self.saved { rows.push(stamp.pack()) }
+        for stamp in self.staged { rows.push(stamp.pack()) }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert("schema", Tag.Int(1))
+        fields.insert("rows", Tag.List(rows))
+        return Tag.Compound(fields)
+    }
+
+    // One attempt at the next complete snapshot. Do not let an old request match
+    // a later return to the same position or to the same item. At most one batch
+    // waits for acknowledgement, so a file write cannot overwrite a newer stamp.
+    pub fn journal(mut self, sequence: u64) -> Tag? {
+        // The saver can coalesce a failed batch with the next snapshot by
+        // keeping only the newest record for each key. Retire the unacknowledged
+        // stamp too, so a newer entity image cannot certify the older effect.
+        if self.flight != 0 {
+            if sequence <= self.flight { return none }
+            self.interrupt()
+            return some(self.data())
+        }
+        if self.pending.is_empty() { return none }
+        self.pending.reverse()
+        while let row = self.pending.pop() {
+            if sequence == 0 or row.seen != sequence { continue }
+            let stamp = Stamp.make(row) else continue
+            while self.saved.len() + self.staged.len() >= MAX_ROWS or self.bytes + stamp.raw.len() > MAX_BYTES {
+                let oldest = self.saved.remove(0)
+                self.bytes -= oldest.raw.len()
+            }
+            self.bytes += stamp.raw.len()
+            self.staged.push(stamp)
+        }
+        if self.staged.is_empty() { return none }
+        self.flight = sequence
+        return some(self.data())
+    }
+
+    pub fn acknowledge(mut self, durable: u64) -> Tag? {
+        if self.flight == 0 or durable < self.flight { return none }
+        self.flight = 0
+        self.staged.reverse()
+        while let stamp = self.staged.pop() { self.saved.push(stamp) }
+        return some(self.data())
+    }
+
+    pub fn interrupt(mut self) {
+        self.pending.clear()
+        while let stamp = self.staged.pop() { self.bytes -= stamp.raw.len() }
+        self.flight = 0
+    }
+}

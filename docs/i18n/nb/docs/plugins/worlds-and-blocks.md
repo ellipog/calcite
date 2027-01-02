@@ -654,6 +654,8 @@ På begge typer spawnere beholder du mobben som allerede er valgt, når du endre
 
 API 1.5 legger til `world_restore(world, plan)`, som angrer en gruppe endringer som hører sammen, for eksempel en ødelagt kiste, itemene den mistet og det spillerne plukket opp av dem. Kallet endrer dem bare hvis blokkene, itemene og plassene fortsatt har det planen forventer. Ellers rapporterer det en konflikt og endrer ingenting.
 
+Ved [gjenoppretting med tilstandskontroll](inventories.md#inventory-recovery) bruker du `Recovery.world` med `Recovery.set_block`, `Recovery.held` med `Recovery.set_held` eller `Recovery.entity` med `Recovery.invert_entity`. Send hele øyeblikksbildet. Serveren kan avvise et mål som ikke er lastet inn, eller en utrygg reversering. Sjekk `status` og `durability` på hver blokkvittering. Rader i ulike verdener bekreftes hver for seg.
+
 Kallet krever `world_write`, `action_audit` og en `"world_restore_result"`-handler, det eneste stedet utfallet kommer. Med `require-trusted-plugins=true` må operatøren [gi `action_audit`](events.md#events-that-need-another-capability). Gjør kallet fra et regionkall, for eksempel en kommando eller en oppgave. Handlerne for [hendelsene med handlingsoppføringer](events.md#blocks-items-and-inventories) kan ikke gjøre det, så lagre oppføringene deres med `data_write` og bygg planen fra dem senere.
 
 Planen er en NBT-sammensetning:
@@ -677,7 +679,7 @@ Planen kjører når neste tick starter, høyst 16 per tick i rekkefølgen de ble
 
 - En blokk er i konflikt hvis chunken ikke er helt innlastet (`unloaded`), hvis tilstanden eller blokkentiteten ikke er det planen forventer (`changed`), hvis den har en `entity` og `state` ikke har noen blokkentitet som kan ta den (`no_block_entity`), eller hvis en annen plugins boks avviser den (`guarded`).
 - Et item er i konflikt hvis det ikke ligger noe item med den UUID-en på bakken i den verdenen (`missing`), hvis stabelen ikke er `expect` (`changed`), eller hvis en annen plugins boks avviser det (`guarded`). Et item som er slått sammen med et annet, har gått inn i en trakt eller har forsvunnet, mangler.
-- En plass er i konflikt hvis spilleren ikke er pålogget (`offline`), eller hvis plassen ikke har `expect` (`changed`).
+- En plass er i konflikt hvis spilleren ikke er pålogget (`offline`), eller hvis plassen ikke har `expect` (`changed`). En duplisert spiller-UUID gir `ambiguous`.
 
 Hvis noe er i konflikt, endrer serveren ingenting. Ellers tar den tilbake itemene, setter plassene og setter så blokkene i rekkefølge, hver med sin `entity`. Først når alle er satt, og bare når `flags` har `BLOCK_UPDATE_NEIGHBORS`, får naboene deres beskjed, i samme rekkefølge, så en blokk som forsvinner ikke kan ødelegge en annen planen setter, som foten til et stempel etter hodet. Formoppdateringer kjører fortsatt idet hver blokk settes, så en plan som fjerner en blokk og det som står på den, bør liste det som står på den først. I begge tilfeller får hver av pluginens `"world_restore_result"`-håndterere en `record` én gang, en tick senere for en håndterer pluginens budsjett ikke hadde tid igjen til, med:
 
@@ -688,9 +690,11 @@ Hvis noe er i konflikt, endrer serveren ingenting. Ellers tar den tilbake itemen
 | `tick`, `time` | Server-ticken og Unix-tiden i millisekunder. |
 | `world` | Dimensjons-ID-en. Utelatt hvis verdenen ble lastet ut. |
 | `outcome` | `"applied"` eller `"conflict"`. |
-| `conflicts` | Én sammensetning per konflikt: `kind` (`"block"`, `"item"`, `"slot"` eller `"world"`), `index` (plassen i planens liste), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"no_block_entity"` eller `"guarded"`) og, for `changed`, `found`: tilstanden som tekst, eller blokkentiteten, stabelen eller plassen som ble funnet, en tom sammensetning for ingen. Tom når planen ble brukt. |
+| `status` | Fra 1.192 er verdien `applied`, `partial`, `failed` eller `conflict`. Det eldre feltet `outcome` kan fortsatt vise `applied` selv om rader feiler. |
+| `entries`, `failed_count`, `complete` | Antall oppføringer totalt og antall mislykkede oppføringer, begge Int. `complete` er Byte 1 bare når alt lyktes. |
+| `conflicts` | Én sammensetning per konflikt: `kind` (`"block"`, `"item"`, `"slot"` eller `"world"`), `index` (plassen i planens liste), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"ambiguous"`, `"no_block_entity"` eller `"guarded"`) og, for `changed`, `found`: tilstanden som tekst, eller blokkentiteten, stabelen eller plassen som ble funnet, en tom sammensetning for ingen. Tom når planen ble brukt. |
 | `op` | Når planen ble brukt: handlingsnummeret for økten, fra samme teller som `op` i oppføringene. |
-| `failed` | Når planen ble brukt: én sammensetning per oppføring som ikke tok, med `kind`, `index` og `reason` `"failed"`, altså et item der antallet ikke kunne settes, eller en blokk som ikke var sin `state` da alle var satt, som TNT som tennes idet den plasseres, eller der `entity` ikke ble lastet eller mistet en stabel den ga, som en i en plass beholderen ikke har. Utelatt når alle oppføringene tok. |
+| `failed` | Når planen ble brukt: én sammensetning per oppføring som ikke tok, med `kind`, `index` og `reason` `"failed"` eller `"not_applied"`, altså et item der antallet ikke kunne settes, eller en blokk som ikke var sin `state` da alle var satt, som TNT som tennes idet den plasseres, eller der `entity` ikke ble lastet eller mistet en stabel den ga, som en i en plass beholderen ikke har. Utelatt når alle oppføringene tok. Når uttak av gjenstander feiler, får overhoppede rader årsaken `not_applied`. |
 | `trimmed` | Byte 1 når oppføringen ville gått over grensen på 1 MiB for hendelser, så `found` utelates for hver konflikt. |
 
 ```calx
@@ -707,9 +711,11 @@ pub struct Undo {
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
     let Tag.Compound(record) = e.fields.find("record") else return
-    let Tag.String(outcome) = record.find("outcome") else return
+    let Tag.String(status) = record.find("status") else return
+    let Tag.Byte(complete) = record.find("complete") else return
+    let Tag.Int(failures) = record.find("failed_count") else return
     let request: i64? = e.get("request")
-    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0} {status}, complete={complete}, failed={failures}")
 }
 ```
 
@@ -959,6 +965,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - Angringen av en slik redigering leses og legges i kø som alle andre.
 
 Vil du se hva som blir angret før du legger det i kø, kaller du `row.slots()` for hver rad fra `rows_in`. Hver `SlotEdit` viser plassen, stabelen som skal legges tilbake og det forventede innholdet. Plass `-1` inneholder de øvrige dataene for blokkentiteten. En tom `stack` tømmer plassen. For `expect` godtar `none` alt innhold, mens `some([])` krever at plassen er tom. Andre typer rader gir en tom liste.
+
+Behold hver angrerad uendret, inkludert den valgfrie kontrollen av blokkentiteten. `rows_in` skiller kontrollen fra `EditRow.data`. Send raden til `Edit.row` for å beholde begge.
 
 `/guard_chests` begynner å loggføre, og `/give_back` angrer det som er flyttet siden. En plass som ble endret flere ganger, settes én gang, siden delene av en stor redigering går side om side:
 

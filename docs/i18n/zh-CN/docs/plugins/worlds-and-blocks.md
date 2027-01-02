@@ -654,6 +654,8 @@ pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! Ab
 
 API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改，例如被破坏的箱子、它散落的物品以及玩家从中捡起的物品。只有当方块、物品和槽位仍然是计划所预期的内容时，它才会更改它们。否则它会报告冲突，什么都不更改。
 
+要[核对状态后恢复](inventories.md#inventory-recovery)，请配对使用 `Recovery.world` 和 `Recovery.set_block`、`Recovery.held` 和 `Recovery.set_held`，或 `Recovery.entity` 和 `Recovery.invert_entity`。请传入完整快照。如果目标尚未加载或无法安全执行逆操作，服务端可以拒绝请求。检查每个方块回执中的 `status` 和 `durability`。不同世界的记录独立提交。
+
 该调用需要 `world_write` 和 `action_audit`（设为 `require-trusted-plugins=true` 时，后者需要管理员[授予](events.md#events-that-need-another-capability)），还需要一个 `"world_restore_result"` 处理函数，结果只会送到那里。请从区域调用中发起它，例如命令或任务。[操作记录事件](events.md#blocks-items-and-inventories)的处理函数无法发起它，因此请用 `data_write` 保存它们的记录，之后再据此构建计划。
 
 计划是一个 NBT 复合标签：
@@ -677,7 +679,7 @@ API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改�
 
 - 方块所在区块未完全加载（`unloaded`），其状态或方块实体不是计划所预期的（`changed`），它带有 `entity` 但其 `state` 没有可接收数据的方块实体（`no_block_entity`），或者被其他插件的区域框拒绝（`guarded`）时，该方块冲突。
 - 该世界中没有该 UUID 的掉落物（`missing`），其物品堆不是 `expect`（`changed`），或者被其他插件的区域框拒绝（`guarded`）时，该物品冲突。已合并到其他物品中、进入漏斗或已消失的物品视为缺失。
-- 玩家不在线（`offline`），或槽位中不是 `expect`（`changed`）时，该槽位冲突。
+- 玩家不在线（`offline`），或槽位中不是 `expect`（`changed`）时，该槽位冲突。玩家 UUID 重复时返回 `ambiguous`。
 
 如果有冲突，服务器什么都不更改。否则它会收回物品、设置槽位，然后按顺序设置方块，每个方块都带上其 `entity`。所有方块都设置完毕后，若 `flags` 含 `BLOCK_UPDATE_NEIGHBORS`，才按同样的顺序通知它们的相邻方块，因此一个方块的消失不会破坏计划要设置的另一个方块，例如活塞头之后的活塞底座。形状更新仍在每个方块设置时进行，因此计划同时移除一个方块和立在它上面的东西时，应先列出上面的东西。无论哪种情况，插件的每个 `"world_restore_result"` 处理函数都会收到一次 `record`（插件的预算已没有剩余时间的处理函数晚一个游戏刻收到），包含：
 
@@ -688,9 +690,11 @@ API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改�
 | `tick`、`time` | 服务器游戏刻和以毫秒为单位的 Unix 时间。 |
 | `world` | 维度 ID。世界已卸载时省略。 |
 | `outcome` | `"applied"` 或 `"conflict"`。 |
-| `conflicts` | 每个冲突一个复合标签：`kind`（`"block"`、`"item"`、`"slot"` 或 `"world"`）、`index`（它在计划列表中的位置）、`reason`（`"unloaded"`、`"changed"`、`"missing"`、`"offline"`、`"no_block_entity"` 或 `"guarded"`），对于 `changed` 还有 `found`：以文本表示的状态，或找到的方块实体、物品堆或槽位，没有时为空复合标签。成功应用时为空。 |
+| `status` | 从 1.192 起，取值为 `applied`、`partial`、`failed` 或 `conflict`。即使有些行执行失败，旧字段 `outcome` 仍可能为 `applied`。 |
+| `entries`, `failed_count`, `complete` | 条目总数和未成功的条目数，均为 Int。仅在全部成功时，`complete` 才为 Byte 1。 |
+| `conflicts` | 每个冲突一个复合标签：`kind`（`"block"`、`"item"`、`"slot"` 或 `"world"`）、`index`（它在计划列表中的位置）、`reason`（`"unloaded"`、`"changed"`、`"missing"`、`"offline"`、`"ambiguous"`、`"no_block_entity"` 或 `"guarded"`），对于 `changed` 还有 `found`：以文本表示的状态，或找到的方块实体、物品堆或槽位，没有时为空复合标签。成功应用时为空。 |
 | `op` | 成功应用时为会话内的操作编号，与记录的 `op` 来自同一个计数器。 |
-| `failed` | 成功应用时，每个未生效的条目一个复合标签，包含 `kind`、`index` 和值为 `"failed"` 的 `reason`：无法设置数量的物品，或所有方块设置完毕时不是其 `state` 的方块（例如放置时就被点燃的 TNT），或 `entity` 未能载入、或丢失了它给出的物品堆（例如放在容器没有的槽位中）的方块。所有条目都生效时省略。 |
+| `failed` | 成功应用时，每个未生效的条目一个复合标签，包含 `kind`、`index` 和值为 `"failed"` 或 `"not_applied"` 的 `reason`：无法设置数量的物品，或所有方块设置完毕时不是其 `state` 的方块（例如放置时就被点燃的 TNT），或 `entity` 未能载入、或丢失了它给出的物品堆（例如放在容器没有的槽位中）的方块。所有条目都生效时省略。如果扣除物品失败，跳过的行会标明原因 `not_applied`。 |
 | `trimmed` | 记录会超过 1 MiB 的事件上限时为 Byte 1，此时每个冲突的 `found` 都被省略。 |
 
 ```calx
@@ -707,9 +711,11 @@ pub struct Undo {
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
     let Tag.Compound(record) = e.fields.find("record") else return
-    let Tag.String(outcome) = record.find("outcome") else return
+    let Tag.String(status) = record.find("status") else return
+    let Tag.Byte(complete) = record.find("complete") else return
+    let Tag.Int(failures) = record.find("failed_count") else return
     let request: i64? = e.get("request")
-    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0} {status}, complete={complete}, failed={failures}")
 }
 ```
 
@@ -959,6 +965,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - 这种编辑的撤销与其他编辑一样读取和加入队列。
 
 要在撤销操作入队前查看具体改动，请对 `rows_in` 返回的每一行调用 `row.slots()`。每个 `SlotEdit` 都给出槽位、要恢复的物品堆和预期的当前内容。槽位 `-1` 保存方块实体的其他数据。`stack` 为空时会清空槽位。`expect` 为 `none` 时接受任何内容，为 `some([])` 时要求槽位为空。其他类型的行返回空列表。
+
+逐页读取撤销数据时，应完整保留每一行，包括可选的方块实体校验信息。`rows_in` 会把校验信息与 `EditRow.data` 分开。将整行传给 `Edit.row` 即可保留两者。
 
 `/guard_chests` 开始记录，`/give_back` 撤销此后被移动的内容。大型编辑的各部分并行进行，因此多次变化的槽位只设置一次：
 

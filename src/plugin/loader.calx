@@ -43,7 +43,7 @@ import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CA
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE, EVENT_PHANTOM_SPAWN}
 import plugin.abi_v1.{PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_4}
-import plugin.abi_v1.{EVENT_BLOCK_FORM, EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
+import plugin.abi_v1.{EVENT_PLAYER_EXPERIENCE_GAIN, EVENT_BLOCK_FORM, EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
 import plugin.abi_v1.{CAP_PAUSE_HOLD, PAUSE_HOLD_RELEASE, PAUSE_HOLD_UNTIL_RELEASED, CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED, EVENT_SERVICE_CHANGE}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
@@ -83,10 +83,12 @@ import std.bytes.{i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
 import std.net.{Net}
 import std.hash.{sha256}
 import plugin.cache.{cache_directory, remove_cache_tree}
-import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, WASM_STACK, capability_names}
+import plugin.capabilities.{Budgets, CAPABILITIES_FILE, Policy, RECOVERY_MASK, WASM_STACK, capability_names}
+import plugin.recovery_protocol.{COMPENSATE_ACCESS, HISTORY_ACCESS, WRITE_ACCESS}
 import plugin.abi_v1.{Location, Uuid as PluginUuid, Vec3}
 import plugin.host.{Bindings, ENCHANTMENT_STACKS_MINOR, EventCall, EventEntity, GOAL_EDIT_MOVE, GOAL_EDIT_REMOVE, GoalEditReg, HostBox, INVENTORY_SERIAL_MASK, InventoryChange, LOG_BYTES, LOG_LINES, LentFrames, LogLine, NetCall, PlayerChange, PlayerItems, event_quota, frame_event, log_lines, ordered_players, swap_values, take_effects}
 import plugin.host.{BanChange, CallAside, DEFAULT_TERRAIN_TICKETS, LentRegionEntities, LentWorlds, MineRequest, MineUpdate, ProfileQuery, WorldChange, WorldRow}
+import plugin.recovery_protocol.{READ_ACCESS, RecoveryJob, RecoveryOwner, RecoveryQueue}
 import plugin.restore.{RestorePlan, RestoreRequest}
 import plugin.host.{Fare, InventoryGrant, MAX_CALL_EDITS, SPARED_SHIFT}
 import world.edits.{EditJob, JOB_BYTES}
@@ -3911,6 +3913,7 @@ pub struct EventOutcome {
     pub item_plan: (usize, Box<InventoryGrant>)? = none
     // A successful use transaction has already changed the used slot.
     pub item_spent: bool = false
+    pub inventory_editor: String = ""
     pub cancelled: bool = false
     pub fields: JavaHashMap<String, Tag>? = none
     // The fields a handler set or left out, in the order first changed.
@@ -5129,6 +5132,7 @@ pub struct PluginHost {
     // tick runs, and the results of those run that a plugin's budget left no time to tell it, with
     // the priorities whose handlers didn't have it, none for all (CAL-2537). Those the network has
     // taken to run or tell, and not yet finished, still count as waiting.
+    pub recovery: RecoveryQueue = RecoveryQueue()
     restores: Deque<(usize, u64, RestoreRequest)> = Deque<(usize, u64, RestoreRequest)>()
     pub ready_restores: List<(usize, u64, RestoreRequest)> = []
     pub restore_results: List<(usize, u64, List<u8>, u32?)> = []
@@ -7886,6 +7890,13 @@ impl PluginHost {
         // A restore needs its result event to say how it went (CAL-2537). With 256 waiting, those
         // this tick runs and results not yet told among them, a call has no room, and fails with
         // `budget_exceeded`.
+        if self.plugins[i].granted & READ_ACCESS != 0 and
+            (fired_in == SCOPE_REGION or fired_in == SCOPE_GLOBAL or whole) and
+            kind != CALL_KIND_PROVIDER and slot != SLOT_SUGGEST and
+            not (kind == CALL_KIND_EVENT and u32.wrap(subject) == EVENT_SERVER_STOPPING) and
+            not self.unload_prepared and not self.bindings.lent and not self.bindings.serving {
+            self.bindings.recovery = some(self.recovery.window(i, self.plugins[i].reload_epoch, id.copy()))
+        }
         let restorer = (1u64 << CAP_ACTION_AUDIT) | (1u64 << CAP_WORLD_WRITE)
         if (fired_in == SCOPE_REGION or whole) and self.plugins[i].granted & restorer == restorer and kind != CALL_KIND_PROVIDER and
             self.subscribed_to(i, EVENT_WORLD_RESTORE_RESULT) {
@@ -7965,6 +7976,7 @@ impl PluginHost {
         self.bindings.menu_serial = 0
         self.bindings.mining = none
         self.bindings.batch_mining = none
+        self.bindings.recovery = none
         self.bindings.restoring = none
         self.bindings.resolving = none
         self.bindings.travelling = none
@@ -8034,6 +8046,14 @@ impl PluginHost {
                 for query in out.effects.value.profile_queries {
                     self.profile_queries.push((i, self.plugins[i].reload_epoch, query.copy()))
                     self.profile_owners.push(i)
+                }
+            }
+            if not out.effects.value.recovery.is_empty() and
+                not (kind == CALL_KIND_COMMAND and out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN)) and
+                out.effects.value.replies.position(|r| r.1) == none {
+                let who = RecoveryOwner { index: i, epoch: self.plugins[i].reload_epoch, id: id.copy() }
+                for request in out.effects.value.recovery {
+                    self.recovery.pending.push(RecoveryJob { owner: who.copy(), request: request.copy() })
                 }
             }
             for request in out.effects.value.restores {
@@ -8517,6 +8537,15 @@ impl PluginHost {
 
     pub fn trip_owner_live(self, owner: usize, epoch: u64) -> bool {
         return self.can_receive_world_result(owner, epoch) and self.subscribed_to(owner, EVENT_PLAYER_TELEPORT_RESULT)
+    }
+
+    // The instance that queued the request still owns it, and still has all its grants.
+    pub fn recovery_access(self, who: RecoveryOwner, required: u64) -> u64? {
+        let i = who.index
+        if i >= self.plugins.len() or self.plugins[i].reload_epoch != who.epoch or
+            self.plugins[i].manifest.id != who.id or not self.calls_run(i) or
+            self.plugins[i].guard.disabled or self.plugins[i].granted & required != required { return none }
+        return some(self.plugins[i].granted)
     }
 
     pub fn can_receive_world_result(self, owner: usize, epoch: u64) -> bool {
@@ -9379,6 +9408,19 @@ impl PluginHost {
                     contents = some(Shared(shown))
                 }
                 if out.effects.value.event_input.is_empty() { continue }
+                if event == EVENT_CRAFT_ITEM and out.effects.value.touched.contains("result") and current != out.effects.value.event_input {
+                    let before = compound_of(current, event)
+                    let after = compound_of(out.effects.value.event_input, event)
+                    let same = if let value = after.find("result") {
+                        if let was = before.find("result") { value.java_equals(was) } else { false }
+                    } else { false }
+                    if not same {
+                        // Preserve only the last effective writer of this batch.
+                        let allowed = editable and not observe and notice == none and out.fault == none and
+                            out.status != none and out.code() >= 0 and after.contains("result")
+                        outcome.inventory_editor = if allowed { self.plugins[plugin].manifest.id.copy() } else { String() }
+                    }
+                }
                 current = out.effects.value.event_input.copy()
                 // Explicitly leaving handled false does not claim the click.
                 if event == EVENT_PLAYER_USE_ITEM and not item_claimed and out.effects.value.touched.contains("handled") {
@@ -9401,6 +9443,11 @@ impl PluginHost {
                 }
                 for name in out.effects.value.touched {
                     if not outcome.touched.contains(name) { outcome.touched.push(name.copy()) }
+                    if (name == "after_use" and event == EVENT_PLAYER_USE_ITEM) or
+                        (name == "amount" and (event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_ITEM_DAMAGE)) or
+                        (event == EVENT_ITEM_MEND and (name == "amount" or name == "target")) {
+                        outcome.inventory_editor = self.plugins[plugin].manifest.id.copy()
+                    }
                     if name == "suggestions" and event == EVENT_TAB_COMPLETE {
                         outcome.suggestion_plugin = some(self.plugins[plugin].manifest.id.copy())
                     }
@@ -12414,6 +12461,8 @@ struct Reloads {
 // it, short of mapping its library, or its problem.
 struct Readied {
     id: String
+    // A valid owner policy can withdraw recovery access even if the replacement fails.
+    withdraw_recovery: u64 = 0
     manifest: Manifest? = none
     artifact: Artifact? = none
     assets: Assets? = none
@@ -12498,14 +12547,23 @@ fn ready_versions(s: Settings, ids: List<String>, run: String, serial: u32, comp
         let asked = calx_text.copy()
         // A panic ends only this plugin's reload. What it held then stays held: a module it
         // compiled until the server stops, a library it copied until the next start.
-        match isolate(|| ready_one(s, id.copy(), found, policy, run, compiler, asked, n)) {
+        // Reference the complete owner policy, independent of what a replacement declares.
+        // A missing prerequisite withdraws each recovery permission that depends on it.
+        let allowed = policy.decide(id.copy(), capability_names(HISTORY_ACCESS | COMPENSATE_ACCESS)).granted
+        var keep = 0u64
+        for required in [READ_ACCESS, HISTORY_ACCESS, WRITE_ACCESS, COMPENSATE_ACCESS] {
+            if allowed & required == required { keep |= required }
+        }
+        var next = match isolate(|| ready_one(s, id.copy(), found, policy, run, compiler, asked, n)) {
             ok(made) => {
                 let (r, text) = made
                 calx_text = text
-                out.push(r)
+                r
             },
-            err(p) => out.push(Readied { id: id.copy(), problem: some(Problem.LoadFailed(p.message.copy())) }),
+            err(p) => Readied { id: id.copy(), problem: some(Problem.LoadFailed(p.message.copy())) },
         }
+        next.withdraw_recovery = RECOVERY_MASK & ~keep
+        out.push(next)
     }
     return out
 }
@@ -12705,6 +12763,20 @@ impl PluginHost {
         let readied = queue.next() else {
             self.reloads.ready = some(queue)
             return none
+        }
+        // Apply withdrawals once at the barrier, before any old plugin can run again.
+        // New grants and all other capabilities still follow the usual reload checks.
+        for r in readied {
+            let i = self.find(r.id.copy()) else continue
+            let revoked = self.plugins[i].granted & r.withdraw_recovery
+            if revoked == 0 { continue }
+            self.plugins[i].granted &= ~revoked
+            match mut self.plugins[i].backend {
+                Backend.Native(lib) => lib.revoke_recovery(revoked),
+                Backend.Wasm(_, host) => host.revoke_recovery(revoked),
+                _ => {},
+            }
+            for lane in mut self.plugins[i].ahead { lane.host.revoke_recovery(revoked) }
         }
         return some(readied)
     }

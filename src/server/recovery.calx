@@ -1,0 +1,409 @@
+/// Tick-owned, opt-in history for trusted plugins. Watchers never share an acknowledgement.
+/// A detached or disabled instance loses its pending, uncommitted requests.
+module server.recovery
+
+import nbt.tag.{Tag}
+import plugin.recovery_protocol.{RecoveryJob, RecoveryOwner, recovery_decode, recovery_encode}
+import server.recovery_store.{Operation, Page, Store}
+import storage.world.{join as join_path}
+
+struct InventoryGap {
+    id: i64
+    missing: Set<String> = Set<String>()
+    settled: bool = false
+}
+
+pub struct RecoveryState {
+    inventory_gaps: Map<String, InventoryGap> = Map<String, InventoryGap>()
+    pub store: Store? = none
+    pub owners: List<RecoveryOwner> = []
+    pub joins: List<RecoveryJob> = []
+    pub sealed: bool = false
+    pub resume: List<RecoveryOwner> = []
+    pub since: Map<String, i64> = Map<String, i64>()
+    pub waiting: Set<String> = Set<String>()
+    captures: Map<String, LinkedMap<String, String>> = Map<String, LinkedMap<String, String>>()
+    pub epoch: i64 = 0
+    pub failed: bool = false
+    pub interrupted: bool = false
+    sequence: i64 = 0
+}
+
+impl RecoveryState {
+    fn open_store(root: String?) -> Store ! String {
+        if let path = root { return try Store.open(join_path(path, "calcite-recovery.db")) }
+        return try Store.memory()
+    }
+
+    pub fn ready(mut self, root: String?) -> bool {
+        if self.failed or self.sealed { return false }
+        if self.store != none { return true }
+        match RecoveryState.open_store(root) {
+            ok(s) => {
+                if s.session <= 0 or s.session > 2147483647 {
+                    if let err(_) = s.close() {}
+                    self.failed = true
+                    return false
+                }
+                self.sequence = s.session << 32
+                self.store = some(s)
+                return true
+            },
+            err(_) => {
+                self.failed = true
+                return false
+            },
+        }
+    }
+
+    pub fn next_id(mut self) -> i64 {
+        // The store reserves the high bits durably before the first record in this process.
+        if self.failed or self.sequence == 0 or self.sequence & 4294967295i64 == 4294967295i64 {
+            self.failed = true
+            return 0
+        }
+        self.sequence += 1
+        return self.sequence
+    }
+
+    pub fn watching(self, plugin: String) -> bool {
+        return self.owners.position(|who| who.id == plugin) != none
+    }
+
+    // A shared stream resumes after a settled capture. Every reader still needs to take
+    // its own baseline for that player before using subsequent changes for replay.
+    pub fn inventory_gap(self, uuid: String) -> i64 {
+        let gap = self.inventory_gaps.find(uuid) else return 0
+        return if gap.settled { 0 } else { gap.id }
+    }
+
+    pub fn needs_inventory(self, plugin: String, uuid: String) -> bool {
+        let gap = self.inventory_gaps.find(uuid) else return false
+        return not gap.settled or gap.missing.contains(plugin)
+    }
+
+    fn pause_inventory(mut self, record: Tag) -> bool {
+        let Tag.Compound(fields) = record else return false
+        let Tag.Str(uuid) = fields.find("uuid") else return false
+        let Tag.Long(id) = fields.find("gap_id") else return false
+        if id <= 0 or (self.inventory_gaps.len() >= 2048 and not self.inventory_gaps.contains(uuid.copy())) { return false }
+        var gap = InventoryGap { id }
+        for who in self.owners { gap.missing.insert(who.id.copy()) }
+        self.joins.retain(|job| job.request.target != uuid)
+        for who in self.owners {
+            if let snapshots = mut self.captures.find(who.id.copy()) { _ = snapshots.remove(uuid.copy()) }
+        }
+        self.inventory_gaps.insert(uuid.copy(), gap)
+        return true
+    }
+
+    pub fn accept_inventory(mut self, plugin: String, uuid: String) {
+        if not self.watching(plugin) { return }
+        var finished = false
+        if let gap = mut self.inventory_gaps.find(uuid.copy()) {
+            gap.settled = true
+            gap.missing.remove(plugin.copy())
+            finished = gap.missing.is_empty()
+        }
+        if finished { _ = self.inventory_gaps.remove(uuid) }
+    }
+
+    // The save checkpoint is shared. A second watcher can keep it alive across a
+    // reader's gap. Remember only the last eligible image that each reader saw.
+    pub fn remember_join(mut self, plugin: String, uuid: String, digest: String?) {
+        if not self.watching(plugin) { return }
+        if not self.captures.contains(plugin.copy()) {
+            if digest == none { return }
+            self.captures.insert(plugin.copy(), LinkedMap<String, String>())
+        }
+        let snapshots = mut self.captures.find(plugin) else return
+        _ = snapshots.remove(uuid.copy())
+        let latest = digest else return
+        if snapshots.len() >= 2048 {
+            var oldest: String? = none
+            for (key, _) in snapshots {
+                oldest = some(key.copy())
+                break
+            }
+            if let key = oldest { _ = snapshots.remove(key) } else { return }
+        }
+        snapshots.insert(uuid.copy(), latest.copy())
+    }
+
+    pub fn observed_join(self, plugin: String, uuid: String, digest: String?) -> bool {
+        let expected = digest else return false
+        let snapshots = self.captures.find(plugin) else return false
+        let observed = snapshots.find(uuid) else return false
+        return observed == expected
+    }
+
+    pub fn continuous(self, owner: String) -> bool {
+        if self.interrupted or self.sealed or self.failed or self.waiting.contains(owner.copy()) { return false }
+        let db = self.store else return false
+        return db.continuous(owner)
+    }
+
+    pub fn same_watch(self, job: RecoveryJob) -> bool {
+        let who = job.owner.copy()
+        if not self.continuous(who.id.copy()) or
+            self.needs_inventory(who.id.copy(), job.request.target.copy()) { return false }
+        if job.activation <= 0 or self.since.get(who.id.copy()) != some(job.activation) { return false }
+        return self.owners.position(|a| a.index == who.index and a.epoch == who.epoch and a.id == who.id) != none
+    }
+
+    pub fn subscribe(mut self, owner: RecoveryOwner, enabled: bool) ! String {
+        let index = self.owners.position(|who| who.id == owner.id)
+        if enabled {
+            if index != none { return }
+            if self.owners.is_empty() {
+                self.epoch = self.next_id()
+                if self.epoch == 0 { fail String("recovery epoch unavailable") }
+                self.interrupted = false
+            }
+            let started = self.next_id()
+            if started == 0 { fail String("recovery activation unavailable") }
+            let db = mut self.store else fail String("missing recovery store")
+            _ = try db.watch(owner.id.copy())
+            self.since.insert(owner.id.copy(), started)
+            self.owners.push(owner.copy())
+        } else if let i = index {
+            _ = self.owners.remove(i)
+            _ = self.since.remove(owner.id.copy())
+            _ = self.captures.remove(owner.id.copy())
+            self.joins.retain(|job| job.owner.id != owner.id)
+            if self.owners.is_empty() {
+                self.inventory_gaps.clear()
+            } else {
+                var players = List<String>()
+                for (uuid, _) in self.inventory_gaps { players.push(uuid.copy()) }
+                for uuid in players {
+                    var done = false
+                    if let gap = mut self.inventory_gaps.find(uuid.copy()) {
+                        gap.missing.remove(owner.id.copy())
+                        done = gap.settled and gap.missing.is_empty()
+                    }
+                    if done { _ = self.inventory_gaps.remove(uuid.copy()) }
+                }
+            }
+            self.waiting.remove(owner.id.copy())
+            let db = mut self.store else fail String("missing recovery store")
+            try db.unwatch(owner.id.copy())
+        }
+    }
+
+    pub fn append(mut self, kind: String, record: Tag) {
+        if self.failed or self.owners.is_empty() { return }
+        let lost = kind == "inventory_gap" and not self.pause_inventory(record)
+        let db = mut self.store else return
+        var row = JavaHashMap<String, Tag>()
+        row.insert("kind", Tag.Str(kind.copy()))
+        row.insert("record", record.copy())
+        let encoded = recovery_encode(Tag.Compound(row))
+        if lost or kind == "gap" or encoded == none {
+            self.interrupted = true
+            if let err(_) = db.gap() { self.failed = true }
+        }
+        if let bytes = encoded {
+            if let err(_) = db.append(bytes) { self.interrupted = true }
+        }
+    }
+
+    pub fn flush(mut self) {
+        if self.failed { return }
+        if let db = mut self.store {
+            if let err(_) = db.flush() { self.failed = true }
+        }
+    }
+
+    // The restart closes the journal before writing the handoff. Only the list
+    // of readers that were active at that point survives the close.
+    pub fn seal(mut self) {
+        if self.sealed { return }
+        let readers = self.owners.copy()
+        self.close()
+        self.resume = readers
+        self.sealed = true
+    }
+
+    pub fn carrying_profiles(self) -> bool {
+        if self.failed { return false }
+        if self.sealed { return not self.resume.is_empty() }
+        return not self.owners.is_empty()
+    }
+
+    pub fn close(mut self) {
+        if let db = self.store.take() {
+            if let err(_) = db.close() { self.failed = true }
+        }
+        self.owners.clear()
+        self.inventory_gaps.clear()
+        self.joins.clear()
+        self.since.clear()
+        self.captures.clear()
+        self.waiting.clear()
+        self.resume.clear()
+    }
+
+    pub fn restart_epoch(mut self) {
+        self.captures.clear()
+        self.inventory_gaps.clear()
+        self.joins.clear()
+        self.epoch = self.next_id()
+        self.interrupted = false
+        for who in self.owners {
+            self.since.insert(who.id.copy(), self.epoch)
+            self.waiting.insert(who.id.copy())
+        }
+    }
+
+    fn capture_cursor(mut self, plugin: String) -> (i64, bool) ! String {
+        let db = mut self.store else fail String("store")
+        // The pending batch itself can evict a row the reader still needs.
+        try db.flush()
+        let missed = not db.continuous(plugin.copy())
+        let at = try db.baseline(plugin.copy())
+        return (at, missed)
+    }
+
+    pub fn baseline(mut self, plugin: String) -> i64 ! String {
+        let (at, missed) = try self.capture_cursor(plugin.copy())
+        if missed {
+            let start = self.next_id()
+            if start == 0 { fail String("recovery activation unavailable") }
+            self.since.insert(plugin.copy(), start)
+            _ = self.captures.remove(plugin.copy())
+            self.joins.retain(|job| job.owner.id != plugin)
+        }
+        return at
+    }
+
+    fn history_rows(mut self, plugin: String, after: i64, limit: usize, ack: i64?) -> Page ! String {
+        let db = mut self.store else fail String("store")
+        if let n = ack { try db.ack(plugin.copy(), n) }
+        return try db.read(plugin, after, limit)
+    }
+
+    pub fn page(mut self, plugin: String, input: Tag) -> Tag ! String {
+        let Tag.Compound(body) = input else fail String("history")
+        var after = 0i64
+        var many = 64i32
+        var n = 0usize
+        if body.contains("from") {
+            let Tag.Long(value) = body.find("from") else fail String("from")
+            if value < 0 { fail String("from") }
+            after = value
+            n += 1
+        }
+        if body.contains("limit") {
+            let Tag.Int(value) = body.find("limit") else fail String("limit")
+            if value < 1 or value > 128 { fail String("limit") }
+            many = value
+            n += 1
+        }
+        if body.contains("ack") { n += 1 }
+        if body.len() != n { fail String("fields") }
+        var through: i64? = none
+        if body.contains("ack") {
+            let Tag.Long(ack) = body.find("ack") else fail String("ack")
+            if ack < 0 or (after > 0 and after < ack) { fail String("ack") }
+            through = some(ack)
+        }
+        let page = try self.history_rows(plugin.copy(), after, usize.wrap(many), through)
+        var interrupted = page.missed != 0
+        var result = JavaHashMap<String, Tag>()
+        var rows = List<Tag>()
+        for row in page.rows {
+            let decoded = recovery_decode(row.data) else fail String("row")
+            let Tag.Compound(contents) = decoded else fail String("row")
+            let Tag.Str(kind) = contents.find("kind") else fail String("kind")
+            let Tag.Compound(payload) = contents.find("record") else fail String("record")
+            var fields = contents.copy()
+            if kind.starts_with("inventory_") {
+                if let Tag.Str(uuid) = payload.find("uuid") {
+                    if kind == "inventory_gap" or self.needs_inventory(plugin.copy(), uuid.copy()) {
+                        fields.insert("needs_baseline", Tag.Byte(1))
+                        interrupted = true
+                    }
+                }
+            }
+            fields.insert("id", Tag.Long(row.id))
+            fields.insert("session", Tag.Long(row.session))
+            rows.push(Tag.Compound(fields))
+        }
+        result.insert("status", Tag.Str(if interrupted { String("gap") } else { String("ok") }))
+        result.insert("rows", Tag.List(rows))
+        result.insert("ack", Tag.Long(page.ack))
+        result.insert("through", Tag.Long(page.through))
+        result.insert("tail", Tag.Long(page.tail))
+        result.insert("missed", Tag.Long(page.missed))
+        result.insert("epoch", Tag.Long(self.epoch))
+        return Tag.Compound(result)
+    }
+
+    pub fn begin(self, job: RecoveryJob, intent: List<u8> = []) -> Operation ! String {
+        let db = self.store else fail String("store")
+        let req = job.request.copy()
+        if req.kind == "player" and intent.is_empty() { fail String("missing player guard") }
+        return try db.begin(job.owner.id.copy(), req.key.copy(), req.bytes.value, intent)
+    }
+
+    pub fn lookup(self, job: RecoveryJob) -> Operation? ! String {
+        let db = self.store else fail String("store")
+        return try db.lookup(job.owner.id.copy(), job.request.key.copy())
+    }
+
+    // A stored request and the participant's saved reply can be restored from different
+    // points in time. A reused operation number alone never establishes the outcome.
+    pub fn reconcile_player(self, owner: String, uuid: String, result: Tag) -> bool {
+        let Tag.Compound(fields) = result else return false
+        let Tag.Long(op) = fields.find("operation") else return false
+        let Tag.Str(digest) = fields.find("digest") else return false
+        let Tag.Str(status) = fields.find("status") else return false
+        let Tag.Str(plugin) = fields.find("plugin") else return false
+        let Tag.Str(player) = fields.find("uuid") else return false
+        if op <= 0 or digest.len() != 64 or plugin != owner or player != uuid or
+            (status != "committed" and status != "conflict" and status != "refused") { return false }
+        let db = self.store else return false
+        let key = "player/{uuid}/{op}"
+        let ok(existing) = db.lookup(owner, key) else return false
+        let old = existing else return false
+        let Tag.Str(expected) = recovery_decode(old.intent) else return false
+        if expected != digest { return false }
+        if let prior = old.receipt {
+            let value = recovery_decode(prior) else return false
+            return value.java_equals(result)
+        }
+        let data = recovery_encode(result) else return false
+        if let err(_) = db.finalize_known(owner, key, old.digest.copy(), data) { return false }
+        return true
+    }
+
+    pub fn finish(self, job: RecoveryJob, result: Tag) -> bool {
+        // A delayed player save can still complete. Leave that intent pending until a
+        // matching participant receipt is durably readable, even across a restart.
+        if job.request.kind == "player" {
+            let Tag.Compound(fields) = result else return false
+            let Tag.Str(status) = fields.find("status") else return false
+            if status == "uncertain" { return true }
+        }
+        let data = recovery_encode(result) else return false
+        let db = self.store else return false
+        let req = job.request.copy()
+        // These are decided before anything is changed. Keeping their receipt would use up the
+        // operation's number, though the plugin only has to ask again a little later.
+        if only_busy(result) {
+            if let err(_) = db.withdraw(job.owner.id.copy(), req.key.copy(), req.bytes.value) { return false }
+            return true
+        }
+        if let err(_) = db.finish(job.owner.id.copy(), req.key.copy(), req.bytes.value, data) { return false }
+        return true
+    }
+}
+
+/// Whether nothing was changed only because the server was busy, so the same request may be made again.
+pub fn only_busy(result: Tag) -> bool {
+    let Tag.Compound(fields) = result else return false
+    let Tag.Str(status) = fields.find("status") else return false
+    let Tag.Str(reason) = fields.find("reason") else return false
+    return status == "unavailable" and (reason == "busy" or reason == "prior_save" or reason == "backpressure")
+}

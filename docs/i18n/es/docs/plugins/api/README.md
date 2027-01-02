@@ -7,7 +7,7 @@ description: Cómo funciona la API de plugins de Calcite, con la convención de 
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Versión 1.191, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versión 1.192, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la tabla del host que reciben en `calcite_v1_bind`; los de WASM importan las mismas funciones del módulo `calcite_v1`. Los argumentos son valores simples de C y WASM: enteros, flotantes, identificadores de 64 bits, un token de contexto y pares de puntero y longitud en la memoria del propio plugin.
 
@@ -157,7 +157,7 @@ Un identificador es un `u64`: el índice del slot en los bits 0 a 31, su generac
 
 ## Capacidades {#capabilities}
 
-El plugin solicita capacidades en `plugin.toml`. Por defecto recibe las que el administrador no deniegue en `plugins/capabilities.toml`, salvo `ore_settings` y `pause_hold`, que siempre requieren una concesión explícita allí. Con `require-trusted-plugins=true`, las que se conceden al solicitarlas no requieren nada más. Para las demás, concédelas allí o, si la capacidad lo permite, incluye el plugin en `trusted-plugins` (D15, D2514).
+El plugin solicita capacidades en `plugin.toml`. Por defecto recibe las que el administrador no deniegue en `plugins/capabilities.toml`, salvo `ore_settings`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` y `pause_hold`, que siempre requieren una concesión explícita allí. Con `require-trusted-plugins=true`, las que se conceden al solicitarlas no requieren nada más. Para las demás, concédelas allí o, si la capacidad lo permite, incluye el plugin en `trusted-plugins` (D15, D2514).
 
 | Capacidad | Bit | Concedida al solicitarla | Permite |
 | --- | --- | --- | --- |
@@ -198,6 +198,10 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto recibe las que el a
 | `ore_settings` | 34 | no | Cambia cuatro ajustes de minerales en `calcite.properties` para el próximo inicio. El propietario debe conceder este permiso explícitamente, incluso para plugins de confianza con `require-trusted-plugins=false`. |
 | `pause_hold` | 35 | no | Permite que el servidor siga procesando ticks sin jugadores. El propietario debe conceder esta capacidad de forma explícita incluso a los plugins de confianza. La denegación tiene prioridad. |
 | `broadcast_filter` | 36 | no | Lee y filtra los mensajes del sistema enviados con `server_broadcast`, incluidos el permiso y los destinatarios. En modo estricto se requiere una autorización explícita incluso para los plugins de confianza. |
+| `recovery_read` | 37 | no | Leer instantáneas y resultados de recuperación. En ambos modos, el propietario debe conceder este permiso explícitamente incluso a los plugins de confianza. Una denegación tiene prioridad. |
+| `recovery_history` | 38 | no | Observar cambios de inventario confirmados y muertes. En ambos modos, el propietario debe conceder este permiso explícitamente incluso a los plugins de confianza. Una denegación tiene prioridad. |
+| `recovery_write` | 39 | no | Solicitar una recuperación con comprobación del estado actual. En ambos modos, el propietario debe conceder este permiso explícitamente incluso a los plugins de confianza. Una denegación tiene prioridad. |
+| `recovery_compensate` | 40 | no | Permitir que un plugin con permiso de escritura para la recuperación otorgue compensaciones. En ambos modos, el propietario debe conceder este permiso explícitamente incluso a los plugins de confianza. Una denegación tiene prioridad. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 
@@ -236,6 +240,9 @@ Un `plugin.wasm` que importe alguna de estas funciones de `calcite_v1` debe soli
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
 | `pause_hold` | `server_pause_hold` |
+| `recovery_read` | `recovery_query`, `recovery_result` |
+| `recovery_history` | `recovery_watch` |
+| `recovery_write` | `recovery_apply` |
 
 ## Exportaciones {#exports}
 

@@ -52,6 +52,7 @@ import world.damage.{VoidRule}
 import world.biome_palette.{BiomeContainer}
 import world.environment.{Reading as EnvReading, find as find_attribute}
 import registry.codecs.{environment_attributes}
+import world.item_lineage.{HopperShare}
 import world.hopper_reach.{CartSlots, HopperWorld, Shearable, Wearer}
 import json.tree.{Json, Member}
 import nbt.snbt.{parse_compound}
@@ -20400,12 +20401,12 @@ impl Level {
         }
     }
 
-    fn note_pos_mutated(mut self, p: i64, heat_only: bool = false) {
+    fn note_pos_mutated(mut self, p: i64, heat_only: bool = false, timer_only: bool = false) {
         // Tag edits, block replacement and chunk unload all pass through here.
         if not self.spawner_ranges.is_empty() {
             _ = self.spawner_ranges.remove(p)
         }
-        self.note_inventory_mutated_keep_cooldown(p, heat_only)
+        self.note_inventory_mutated_keep_cooldown(p, heat_only, timer_only)
         if not self.hopper_cool_until.is_empty() {
             self.flush_hopper_cooldown(p)
         }
@@ -20498,7 +20499,8 @@ impl Level {
 
     // Like `note_pos_mutated`, but preserves any virtual hopper cooldown on `p` (used when an
     // inventory mutation on a non-empty hopper does not change its `TransferCooldown`).
-    fn note_inventory_mutated_keep_cooldown(mut self, p: i64, heat_only: bool = false) {
+    fn note_inventory_mutated_keep_cooldown(mut self, p: i64, heat_only: bool = false, timer_only: bool = false) {
+        if not timer_only and self.changes.lineage.enabled { self.changes.lineage.forget_hopper(p) }
         if self.changes.data { self.note_data(p) }
         if not self.packets.is_empty() {
             self.mark_packet_be_dirty(BlockPos.unpack(p).chunk().pack())
@@ -23169,6 +23171,8 @@ impl Level {
         }
         if runs and not self.changes.data and self.columns.hopper_batch == none and self.batch_ticked == none and self.can_batch_hoppers() {
             if let pass = self.hopper_pass(f) {
+                // A shared transfer clock has no per-pair receipts.
+                self.changes.lineage.forget_hoppers()
                 self.columns.hopper_batch = some(pass)
                 self.mark_terrain_global()
             }
@@ -23508,6 +23512,7 @@ impl Level {
     }
 
     fn remove_binding(mut self, p: i64) {
+        self.changes.lineage.forget_hopper(p)
         self.flush_hoppers()
         let old = self.bindings.remove(p) else return
         _ = self.resting.remove(p)
@@ -26264,8 +26269,8 @@ impl Level {
 
     // The chunk at `k`'s map of its block entities made its own for the one at `pos` to change, as
     // `getBlockEntity` finds that one, promoting the one waiting there (CAL-913).
-    fn own_block_entity(mut self, k: i64, pos: BlockPos, heat_only: bool = false) {
-        self.note_pos_mutated(pos.pack(), heat_only)
+    fn own_block_entity(mut self, k: i64, pos: BlockPos, heat_only: bool = false, timer_only: bool = false) {
+        self.note_pos_mutated(pos.pack(), heat_only, timer_only)
         self.promote_waiting(k, pos, true)
         self.flush_vibration_at(pos.pack())
         self.columns.invalidate_block_entity_at(k, pos)
@@ -42895,6 +42900,7 @@ impl Level {
             return false
         }
         // Commit the transfer.
+        let trail = self.begin_hopper_trail(pos, into)
         let from_p = pos.pack()
         let into_p = into.pack()
         if let h = mut self.hoppers {
@@ -43012,6 +43018,7 @@ impl Level {
             self.mark_terrain_be_at(chunk_k, pos)
             self.mark_terrain_be_at(into_k, into)
         }
+        self.finish_hopper_trail(pos, into, trail)
         // The sender came first in the save queue in older recordings.
         if old { self.touched_blocks_only(chunk_k) }
         if not same_chunk { self.touched_blocks_only(into_k) }
@@ -43400,6 +43407,56 @@ impl Level {
         if not ordered_slot_indices(offered, 5) { return false }
         if not self.chest_matches(f, into, state, |tag: Tag| refuses_all(tag, offered, loot, 27)) { return false }
         return not offered.any(|stack| wants_mark(some(stack.copy())))
+    }
+
+    // Read only the two live inventories of an already observed push.
+    // Require a single canonical slot. Never open loot or load a chunk here.
+    fn hopper_trail_count(self, at: BlockPos, link: HopperShare) -> i32? {
+        let chunk = self.columns.block_entities.find(at.chunk().pack()) else return none
+        let Tag.Compound(fields) = chunk.find(at) else return none
+        if fields.contains("LootTable") { return none }
+        if not fields.contains("Items") { return some(0) }
+        let Tag.List(items) = fields.find("Items") else return none
+        if items.is_empty() { return some(0) }
+        if items.len() != 1 { return none }
+        let Tag.Compound(cell) = items[0] else return none
+        if cell.len() != 3 { return none }
+        let Tag.Byte(slot) = cell.find("Slot") else return none
+        let Tag.Int(count) = cell.find("count") else return none
+        let Tag.Str(id) = cell.find("id") else return none
+        if slot != 0 or count < 1 or count > 99 or not self.changes.lineage.hopper_matches(link, id) { return none }
+        return some(count)
+    }
+
+    // Detach before either write invalidates its position. There are no
+    // callbacks between these paired writes and finish_hopper_trail.
+    fn begin_hopper_trail(mut self, from: BlockPos, into: BlockPos) -> (HopperShare, i32)? {
+        if not self.changes.lineage.watched_hoppers() { return none }
+        let link = self.changes.lineage.take_hopper_link(from.pack()) else return none
+        if from == into or self.columns.hopper_batch != none or self.batch_ticked != none { return none }
+        let binding = self.bindings.get(from.pack()) else return none
+        if binding.id != link.ticker or binding.ticker != HOPPER_TICKER { return none }
+        if self.block_entity_made_at(from.x, from.y, from.z) != link.made { return none }
+        if self.hopper_trail_count(from, link) != some(link.units) { return none }
+        let count = self.hopper_trail_count(into, link) else return none
+        return some((link, count))
+    }
+
+    fn finish_hopper_trail(mut self, from: BlockPos, into: BlockPos, receipt: (HopperShare, i32)?) {
+        let (link, had) = receipt else return
+        if self.ticker_id(from.pack()) != link.ticker { return }
+        if self.block_entity_made_at(from.x, from.y, from.z) != link.made { return }
+        if self.hopper_trail_count(from, link) != some(link.units - 1) or self.hopper_trail_count(into, link) != some(had + 1) { return }
+        let name = {
+            let dest = self.columns.block_entities.find(into.chunk().pack()) else return
+            let Tag.Compound(data) = dest.find(into) else return
+            let Tag.Str(kind) = data.find("id") else return
+            if kind != "minecraft:chest" and kind != "minecraft:trapped_chest" and kind != "minecraft:barrel" and
+                kind != "minecraft:hopper" and kind != "minecraft:dispenser" and kind != "minecraft:dropper" { return }
+            kind.copy()
+        }
+        let tick = self.game_time
+        self.changes.lineage.hopper_sent(link, from, into, name, tick)
     }
 
     fn inspect_hopper_transfer(self, f: Facts, from: BlockPos, into: BlockPos, state: u32, into_ticked: bool) -> (i32, i32, String, i32)? {
@@ -45386,7 +45443,7 @@ impl BlockLevel for Level {
         let k = ChunkPos { x: x >> 4, z: z >> 4 }.pack()
         let pos = BlockPos { x: x, y: y, z: z }
         self.mark_terrain_be_at(k, pos)
-        self.own_block_entity(k, pos)
+        self.own_block_entity(k, pos, timer_only: key == "TransferCooldown")
         // Replacing a cooldown must not copy the container's entire inventory.
         if let Tag.Compound(tags) = mut self.columns.block_entities[k].find(pos) {
             tags.insert(String(key), value)
@@ -45937,6 +45994,16 @@ impl BlockLevel for Level {
         self.dropped_heard.push(self.events.len())
     }
 
+    fn stored_hopper_drop(mut self, pos: BlockPos, item: (i64, i64), stack: Tag) {
+        if not self.changes.lineage.tracks(item) or self.columns.hopper_batch != none { return }
+        let p = pos.pack()
+        let binding = self.bindings.get(p) else return
+        if binding.ticker == HOPPER_TICKER {
+            let made = self.block_entity_made_at(pos.x, pos.y, pos.z)
+            self.changes.lineage.stored_drop(p, binding.id, made, item, stack)
+        }
+    }
+
     fn take_hopper_world(mut self) -> HopperWorld? {
         if not self.changes.held { return self.hopper_world.take() }
         var w = self.hopper_world.take() else return none
@@ -46210,6 +46277,7 @@ impl BlockLevel for Level {
             }
             return none
         }
+        let trail = self.begin_hopper_trail(from, into)
         if plan.0 == 0 {
             if plan.1 == 0 {
                 self.move_first_item(from, into, plan.3)
@@ -46217,6 +46285,7 @@ impl BlockLevel for Level {
                 self.set_first_count(from, plan.1)
                 self.insert_first_item(into, plan.2, plan.3)
             }
+            self.finish_hopper_trail(from, into, trail)
             // setItem of a plain container precedes the two notifications
             // from tryMoveInItem and ejectItems. A hopper has only those two.
             if not self.replay_old_saves and not f.block_entity_kind_is(f.block(state), "minecraft:hopper") {
@@ -46226,6 +46295,7 @@ impl BlockLevel for Level {
         }
         self.set_first_count(from, plan.1)
         self.set_first_count(into, plan.3)
+        self.finish_hopper_trail(from, into, trail)
         return some(true)
     }
 

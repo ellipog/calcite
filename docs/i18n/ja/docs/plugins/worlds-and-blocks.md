@@ -654,6 +654,8 @@ pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! Ab
 
 API 1.5 で `world_restore(world, plan)` が加わりました。壊されたチェスト、そこからこぼれたアイテム、プレイヤーがその中から拾ったものなど、関連する一連の変更を元に戻します。ブロック、アイテム、スロットがプランの想定どおりのときだけ変更します。そうでなければ競合を報告し、何も変更しません。
 
+[状態を照合して復旧する](inventories.md#inventory-recovery)には、`Recovery.world` と `Recovery.set_block`、`Recovery.held` と `Recovery.set_held`、または `Recovery.entity` と `Recovery.invert_entity` を組み合わせます。スナップショット全体を渡します。対象が未読み込みの場合や安全に元に戻せない場合は、サーバーが拒否することがあります。ブロックごとの処理記録で `status` と `durability` を確認してください。異なるワールドの行は個別に確定します。
+
 この呼び出しには、`world_write` と `action_audit`、そして結果が届く唯一の場所である `"world_restore_result"` ハンドラーが必要です。`require-trusted-plugins=true` では、`action_audit` にサーバー管理者による[付与](events.md#events-that-need-another-capability)が必要です。コマンドやタスクなど、リージョンの呼び出しから行ってください。[操作記録のイベント](events.md#blocks-items-and-inventories)のハンドラーからは呼べないので、その記録を `data_write` で保存し、あとでそこからプランを組み立ててください。
 
 プランは NBT コンパウンドです。
@@ -677,7 +679,7 @@ API 1.5 で `world_restore(world, plan)` が加わりました。壊されたチ
 
 - チャンクが完全に読み込まれていない（`unloaded`）、ステートやブロックエンティティがプランの想定と違う（`changed`）、`entity` を持つのにその `state` にデータを受け取るブロックエンティティがない（`no_block_entity`）、またはほかのプラグインの範囲が拒否する（`guarded`）ブロックは競合します。
 - その UUID のドロップアイテムがそのワールドにない（`missing`）、スタックが `expect` でない（`changed`）、またはほかのプラグインの範囲が拒否する（`guarded`）アイテムは競合します。ほかのアイテムと結合した、ホッパーに入った、デスポーンしたアイテムは見つからない扱いです。
-- プレイヤーがオンラインでない（`offline`）、またはスロットに `expect` がない（`changed`）スロットは競合します。
+- プレイヤーがオンラインでない（`offline`）、またはスロットに `expect` がない（`changed`）スロットは競合します。プレイヤーの UUID が重複している場合は `ambiguous` です。
 
 競合があれば、サーバーは何も変更しません。競合がなければ、アイテムを回収し、スロットを設定し、それからブロックを順に、それぞれの `entity` とともに設定します。`flags` に `BLOCK_UPDATE_NEIGHBORS` があれば、すべてを設定し終えてから、同じ順で各ブロックの隣に知らせます。そのため、ヘッドの後のピストン本体のように、あるブロックがなくなってもプランが設定する別のブロックは壊れません。形状の更新は各ブロックを設定するたびに行われるので、ブロックとその上に立つものを両方取り除くプランでは、上のものを先に並べてください。どちらの場合も、プラグインの各 `"world_restore_result"` ハンドラーは次の内容の `record` を 1 回受け取ります（プラグインの予算に時間が残っていなかったハンドラーは 1 ティック後）。
 
@@ -688,9 +690,11 @@ API 1.5 で `world_restore(world, plan)` が加わりました。壊されたチ
 | `tick`, `time` | サーバーのティックと、ミリ秒単位の Unix 時刻。 |
 | `world` | ディメンション ID。ワールドが読み込まれていなければ省略されます。 |
 | `outcome` | `"applied"` または `"conflict"`。 |
-| `conflicts` | 競合ごとに 1 つのコンパウンド。`kind`（`"block"`、`"item"`、`"slot"`、`"world"`）、`index`（プランのリスト内での位置）、`reason`（`"unloaded"`、`"changed"`、`"missing"`、`"offline"`、`"no_block_entity"`、`"guarded"`）を持ち、`changed` のときは `found` も持ちます。`found` はテキストのステート、または見つかったブロックエンティティ、スタック、スロットで、何もなければ空のコンパウンドです。適用されたときは空です。 |
+| `status` | 1.192 以降では `applied`、`partial`、`failed`、`conflict` のいずれか。従来の `outcome` は、失敗した行があっても `applied` になることがあります。 |
+| `entries`, `failed_count`, `complete` | 全項目数と成功しなかった項目数。どちらも Int です。すべて成功した場合に限り `complete` が Byte 1 になります。 |
+| `conflicts` | 競合ごとに 1 つのコンパウンド。`kind`（`"block"`、`"item"`、`"slot"`、`"world"`）、`index`（プランのリスト内での位置）、`reason`（`"unloaded"`、`"changed"`、`"missing"`、`"offline"`、`"ambiguous"`、`"no_block_entity"`、`"guarded"`）を持ち、`changed` のときは `found` も持ちます。`found` はテキストのステート、または見つかったブロックエンティティ、スタック、スロットで、何もなければ空のコンパウンドです。適用されたときは空です。 |
 | `op` | 適用されたとき、記録の `op` と同じカウンターから取ったセッション内の操作番号。 |
-| `failed` | 適用されたとき、反映されなかった項目ごとに 1 つのコンパウンド。`kind`、`index`、値が `"failed"` の `reason` を持ちます。個数を設定できなかったアイテムや、すべてを設定し終えたときに `state` になっていなかったブロック（置いたときに着火した TNT など）、`entity` を読み込めなかった、または指定したスタックを失った（コンテナにないスロットに置いた場合など）ブロックです。すべての項目が反映されたときは省略されます。 |
+| `failed` | 適用されたとき、反映されなかった項目ごとに 1 つのコンパウンド。`kind`、`index`、値が `"failed"` または `"not_applied"` の `reason` を持ちます。個数を設定できなかったアイテムや、すべてを設定し終えたときに `state` になっていなかったブロック（置いたときに着火した TNT など）、`entity` を読み込めなかった、または指定したスタックを失った（コンテナにないスロットに置いた場合など）ブロックです。すべての項目が反映されたときは省略されます。アイテムの回収に失敗して処理を飛ばした行の理由は `not_applied` です。 |
 | `trimmed` | 記録が 1 MiB のイベント上限を超えるときは Byte 1 で、各競合の `found` は省略されます。 |
 
 ```calx
@@ -707,9 +711,11 @@ pub struct Undo {
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
     let Tag.Compound(record) = e.fields.find("record") else return
-    let Tag.String(outcome) = record.find("outcome") else return
+    let Tag.String(status) = record.find("status") else return
+    let Tag.Byte(complete) = record.find("complete") else return
+    let Tag.Int(failures) = record.find("failed_count") else return
     let request: i64? = e.get("request")
-    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0} {status}, complete={complete}, failed={failures}")
 }
 ```
 
@@ -959,6 +965,8 @@ API 1.33 以降の `Edit.set_slot` は、近くても遠くても、コンテナ
 - このような編集の取り消し用の行も、ほかと同じように読み取り、キューに入れます。
 
 取り消しをキューに入れる前に内容を確認するには、`rows_in` が返す各行で `row.slots()` を呼び出します。各 `SlotEdit` にはスロット番号、元に戻すスタック、現在入っているはずの内容が含まれます。スロット `-1` にはブロックエンティティのその他のデータが入ります。`stack` が空ならスロットを空にします。`expect` が `none` なら現在の内容を問わず、`some([])` なら空のスロットだけが対象です。ほかの種類の行では空のリストが返ります。
+
+分割して届く取り消し用の行は、任意のブロックエンティティの照合情報も含めてそのまま保存します。`rows_in` は照合情報を `EditRow.data` と分けます。両方を保持するには行を `Edit.row` に渡してください。
 
 `/guard_chests` は記録を始め、`/give_back` はその後に動かされたものを元に戻します。大きな編集の各部分は並行して進むので、何度も変わったスロットは 1 回だけ設定します：
 

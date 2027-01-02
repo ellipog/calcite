@@ -1,0 +1,194 @@
+/// Changes between two committed owner snapshots. Menus can try a click on a
+/// copy and then abandon it. Only the owner calls this after accepting a copy.
+module server.inventory_history
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import registry.components.{ItemCodecs}
+import server.inventory_capture.{CaptureState, valid_capture_stack}
+
+/// The snapshot is shared across temporary loans of a connection. Checking
+/// these scalars on an idle tick does not walk any inventory or stack.
+pub struct InventoryHistory {
+    pub last: Shared<Tag>? = none
+    pub stalled: bool = false
+    // The watch and gap IDs share one monotonic sequence. A local failure
+    // rotates only this player's stream, never another player's cursor.
+    pub history_epoch: i64 = 0
+    pub gap_id: i64 = 0
+    blocked_epoch: i64 = 0
+    pub inventory: u64 = 0
+    pub hand_epoch: u64 = 0
+    pub ender: u64 = 0
+    pub menu: i64 = 0
+    pub registry: i64 = 0
+    pub epoch: i64 = 0
+    pub revision: i64 = 0
+    pub pending: usize = 0
+    pub selected: i32 = 0
+    pub level: i32 = 0
+    pub progress: u32 = 0
+    pub total: i32 = 0
+    pub dim: usize = 0
+}
+
+impl InventoryHistory {
+    /// Drop the comparison image immediately. Keep its coordinates for the
+    /// gap record and keep the stop across respawns and watch toggles.
+    pub fn interrupt(mut self, gap: i64) {
+        if gap > self.gap_id { self.blocked_epoch = self.epoch }
+        self.stalled = true
+        self.last = none
+        self.gap_id = self.gap_id.max(gap)
+        self.history_epoch = self.history_epoch.max(self.gap_id)
+    }
+
+    /// Joining or enabling observation can start a new stream. Neither is
+    /// proof that a watcher received this player's missing baseline.
+    pub fn start(mut self, watch: i64, unresolved: i64) -> bool {
+        if unresolved > 0 { self.interrupt(unresolved) }
+        if self.stalled or watch <= 0 { return false }
+        self.history_epoch = self.history_epoch.max(watch)
+        return true
+    }
+
+    /// Only the successful public snapshot path may release a gap. Repeating
+    /// a healthy snapshot for a second reader must preserve the first one.
+    pub fn accept(mut self, owner: Uuid, session: i64, state: CaptureState, image: Tag, watch: i64) -> bool {
+        if watch <= 0 or session <= 0 or state.epoch <= 0 or state.epoch == self.blocked_epoch or
+            state.revision <= 0 or state.xp_pending { return false }
+        let saved = state.last else return false
+        let Tag.Compound(fields) = image else return false
+        let Tag.Str(uuid) = fields.find("uuid") else return false
+        let Tag.Long(active) = fields.find("session") else return false
+        let Tag.Long(epoch) = fields.find("epoch") else return false
+        let Tag.Long(revision) = fields.find("revision") else return false
+        let Tag.Long(generation) = fields.find("menu_generation") else return false
+        let Tag.Byte(settled) = fields.find("settled") else return false
+        if uuid != owner.to_string() or active != session or epoch != state.epoch or revision != state.revision or
+            generation != state.menu_generation or settled != 1 or not saved.value.java_equals(image) { return false }
+        if not self.stalled {
+            if let previous = self.last {
+                return self.history_epoch >= watch and previous.value.java_equals(image)
+            }
+        }
+        self.history_epoch = watch.max(self.history_epoch).max(self.gap_id)
+        self.blocked_epoch = 0
+        self.stalled = false
+        self.last = state.last.copy()
+        self.epoch = state.epoch
+        self.revision = state.revision
+        return true
+    }
+
+    pub fn stamp(self, row: mut JavaHashMap<String, Tag>, owner: Uuid) {
+        row.insert("uuid", Tag.Str(owner.to_string()))
+        row.insert("history_epoch", Tag.Long(self.history_epoch))
+        row.insert("gap_id", Tag.Long(self.gap_id))
+    }
+}
+
+/// Require a new capture epoch even when all missing changes cancelled
+/// each other out. Keep the current menu generation intact.
+pub fn invalidate_history_capture(state: mut CaptureState) {
+    state.last = none
+    state.epoch = 0
+    state.revision = 0
+}
+
+fn empty() -> Tag {
+    return Tag.Compound(JavaHashMap<String, Tag>())
+}
+
+/// A changed external cell must meet the same serialization rules as a
+/// personal one. Never silently publish an unsupported stack as empty.
+pub fn history_peer(items: ItemCodecs, stack: Tag?) -> bool {
+    let item = stack else return true
+    return valid_capture_stack(items, item)
+}
+
+// A move has a debit and a credit in the same record. Never guess which
+// of several identical stacks paid for a credit, or infer item lineage.
+pub fn history_cell(rows: mut List<Tag>, holder: String, area: String, slot: i32, before: Tag, after: Tag) {
+    if before.java_equals(after) { return }
+    var row = JavaHashMap<String, Tag>()
+    row.insert(String("holder"), Tag.Str(holder.copy()))
+    row.insert(String("area"), Tag.Str(area.copy()))
+    row.insert(String("slot"), Tag.Int(slot))
+    row.insert(String("before"), before.copy())
+    row.insert(String("after"), after.copy())
+    rows.push(Tag.Compound(row))
+}
+
+fn experience(snapshot: JavaHashMap<String, Tag>) -> Tag? {
+    let Tag.Int(level) = snapshot.find("xp_level") else return none
+    let Tag.Float(progress) = snapshot.find("xp_progress") else return none
+    let Tag.Int(total) = snapshot.find("xp_total") else return none
+    var xp = JavaHashMap<String, Tag>()
+    xp.insert(String("level"), Tag.Int(level))
+    xp.insert(String("progress"), Tag.Float(progress))
+    xp.insert(String("total"), Tag.Int(total))
+    return some(Tag.Compound(xp))
+}
+
+/// None means observations cannot be joined. End is a no-op. An empty
+/// compound is the explicit empty stack, including a removed menu slot.
+pub fn history_delta(before: Tag, after: Tag, peers: List<Tag> = []) -> Tag? {
+    let Tag.Compound(old) = before else return none
+    let Tag.Compound(now) = after else return none
+    let Tag.Str(uuid) = now.find("uuid") else return none
+    let Tag.Long(previous) = old.find("revision") else return none
+    let Tag.Long(revision) = now.find("revision") else return none
+    if previous <= 0 or revision < previous or revision - previous > 1 { return none }
+    if previous == revision {
+        if not before.java_equals(after) { return none }
+        // Throwing from a chest can leave every personal slot unchanged.
+        if peers.is_empty() { return some(Tag.End) }
+    }
+    var entry = JavaHashMap<String, Tag>()
+    for key in ["schema", "data_version", "registry_version", "uuid", "epoch", "session", "world"] {
+        let a = old.find(key) else return none
+        let b = now.find(key) else return none
+        if not a.java_equals(b) { return none }
+        entry.insert(String(key), b.copy())
+    }
+    var rows = List<Tag>()
+    for area in ["slots", "ender", "crafting", "deposits", "pending_returns"] {
+        let Tag.List(left) = old.find(area) else return none
+        let Tag.List(right) = now.find(area) else return none
+        let size = match area {
+            "slots" => 41usize,
+            "ender" => 27usize,
+            "crafting" => 4usize,
+            _ => 0usize,
+        }
+        if size != 0 and (left.len() != size or right.len() != size) { return none }
+        for i in 0..left.len().max(right.len()) {
+            if i < left.len() and i < right.len() and left[i].java_equals(right[i]) { continue }
+            let a = if i < left.len() { left[i].copy() } else { empty() }
+            let b = if i < right.len() { right[i].copy() } else { empty() }
+            let Tag.Compound(_) = a else return none
+            let Tag.Compound(_) = b else return none
+            history_cell(mut rows, uuid, String(area), i32.wrap(i), a, b)
+        }
+    }
+    for area in ["cursor", "inactive_cursor", "selected"] {
+        let a = old.find(area) else return none
+        let b = now.find(area) else return none
+        history_cell(mut rows, uuid, String(area), 0, a, b)
+    }
+    let a = experience(old) else return none
+    let b = experience(now) else return none
+    history_cell(mut rows, uuid, "xp", 0, a, b)
+    for key in ["menu", "menu_generation", "settled"] {
+        let first = old.find(key) else return none
+        let last = now.find(key) else return none
+        entry.insert("before_{key}", first.copy())
+        entry.insert(String(key), last.copy())
+    }
+    entry.insert(String("before_revision"), Tag.Long(previous))
+    entry.insert(String("revision"), Tag.Long(revision))
+    entry.insert(String("changes"), Tag.List(rows))
+    entry.insert(String("counterparts"), Tag.List(peers.copy()))
+    return some(Tag.Compound(entry))
+}

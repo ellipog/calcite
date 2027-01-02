@@ -1053,3 +1053,77 @@ int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_
 | `damage` | `f64` | 超出安全距离后每格的伤害。 |
 
 成功时返回 0。
+
+## recovery_watch
+
+开始或停止为此插件记录恢复历史。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.192 | region, global, server, live | `recovery_history` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `enabled` | `bool` | 设为 true 开始监视，设为 false 停止。 |
+
+成功时返回 0。
+
+## recovery_query
+
+将恢复查询加入队列。使用 `recovery_result` 读取回复。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.192 | region, global, server, live | `recovery_read` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `request` | `bytes` | 包含查询的 `kind` 和 `body` 的未命名 NBT 复合标签。 |
+
+结果： `i64`. 此插件专用的请求编号。
+
+## recovery_apply
+
+将需要核对当前状态的恢复请求加入队列。还需要 `world_write` 和 `action_audit`。发放补偿另需 `recovery_compensate`。使用 `recovery_result` 查看结果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.192 | region, global, server, live | `recovery_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `request` | `bytes` | 包含操作的 `kind` 和 `body` 的未命名 NBT 复合标签。 |
+
+结果： `i64`. 此插件专用的请求编号。仅凭请求已受理还不能确认是否发生了更改。
+
+## recovery_result
+
+按字节范围读取内容固定的 NBT 回复。回复尚未就绪时返回 `not_found`。请求编号已过期或属于其他插件时返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.192 | region, global, server, live | `recovery_read` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `ticket` | `i64` | 此插件从 `recovery_query` 或 `recovery_apply` 获得的请求编号。 |
+| `offset` | `i32` | 要读取的第一个字节的位置，从零开始计数。 |
+| `limit` | `i32` | 要读取的字节数，范围为 1 到 1,048,576。 |
+
+结果： `bytes`. 返回请求的字节，最多读到回复末尾。如果返回的页短于请求的长度，表示已到末尾，零字节的页也算在内。

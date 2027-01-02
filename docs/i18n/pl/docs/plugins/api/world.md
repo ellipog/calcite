@@ -1053,3 +1053,77 @@ int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_
 | `damage` | `f64` | Obrażenia za każdy kolejny blok. |
 
 W razie powodzenia zwraca 0.
+
+## recovery_watch
+
+Rozpoczyna lub zatrzymuje zapisywanie historii przywracania dla tej wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.192 | region, global, server, live | `recovery_history` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `enabled` | `bool` | true rozpoczyna śledzenie, false je zatrzymuje. |
+
+W razie powodzenia zwraca 0.
+
+## recovery_query
+
+Dodaje do kolejki zapytanie o dane przywracania. Odczytaj odpowiedź za pomocą `recovery_result`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.192 | region, global, server, live | `recovery_read` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `request` | `bytes` | Bezimienny znacznik złożony NBT z polami `kind` i `body` zapytania. |
+
+Wynik: `i64`. Numer żądania dla tej wtyczki.
+
+## recovery_apply
+
+Dodaje do kolejki przywracanie z kontrolą bieżącego stanu. Wymaga też `world_write` i `action_audit`. Przyznanie rekompensaty wymaga dodatkowo `recovery_compensate`. Sprawdź wynik za pomocą `recovery_result`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.192 | region, global, server, live | `recovery_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `request` | `bytes` | Bezimienny znacznik złożony NBT z polami `kind` i `body` operacji. |
+
+Wynik: `i64`. Numer żądania dla tej wtyczki. Samo przyjęcie żądania nie potwierdza wprowadzenia zmian.
+
+## recovery_result
+
+Odczytuje zakres bajtów z niezmiennej odpowiedzi NBT. Zwraca `not_found`, gdy odpowiedź nie jest jeszcze gotowa, a `stale_handle`, gdy numer żądania wygasł lub należy do innej wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.192 | region, global, server, live | `recovery_read` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `ticket` | `i64` | Numer żądania, który ta wtyczka otrzymała z `recovery_query` lub `recovery_apply`. |
+| `offset` | `i32` | Pierwszy bajt do odczytania, licząc od zera. |
+| `limit` | `i32` | Liczba bajtów do odczytania, od 1 do 1 048 576. |
+
+Wynik: `bytes`. Żądane bajty do końca odpowiedzi. Strona krótsza od żądanej, także pusta, oznacza koniec.

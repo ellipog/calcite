@@ -54,6 +54,75 @@ A player's inventory has 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39
 
 These calls work on other inventories too: the one a `"container_open"` handler gets, which can be changed, the read-only ones `"inventory_click"`, `"virtual_menu"` and `"container_close"` give (`denied` for `inventory_set`), and a [virtual container](#virtual-containers) while the call that opened it runs. Those have their own sizes, so ask `inventory_size`. The snapshots for `reserved_loot` are read-only.
 
+## Inventory recovery
+
+API 1.192 requires an [explicit grant](capabilities-and-budgets.md#capabilities) of `recovery_read` for every call. Check `available(ctx)` in `calcite.recovery`. Submit `Recovery.capabilities()` to check the limits and permissions. A `recovery_query` or `recovery_apply` ticket belongs to this plugin. Poll `recovery_result` on a later tick. The SDK reads the immutable reply in pages of up to 1 MiB. `none` means pending.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Uuid}
+import calcite.recovery.{Recovery, Reply, poll}
+
+pub fn inspect(ctx: GlobalCtx, uuid: Uuid) -> i64 ! AbiError {
+    let query = try Recovery.inventory(uuid)
+    return try query.submit(ctx)
+}
+
+pub fn result(ctx: GlobalCtx, ticket: i64) -> Reply? ! AbiError {
+    return try poll(ctx, ticket)
+}
+
+pub fn select_slot(ctx: GlobalCtx, reply: Reply, operation: i64, slot: i32) -> i64 ! AbiError {
+    let before = try reply.inventory()
+    var after = try before.contents()
+    after.selected = slot
+    let change = try Recovery.replace(before, operation, after)
+    return try change.submit(ctx)
+}
+```
+
+Use `inspect` with the player's UUID. Call `select_slot` only after staff authorization and an `ok` reply. Keep the original snapshot for comparison. It includes 41 slots, 27 ender chest slots, selection and exact XP. Empty slots are empty compounds. Close the menu and clear the cursor and crafting grid first. Take a fresh snapshot after a conflict, reconnect, respawn or world change. A capture can reach 4 MiB. A player transaction must fit 256 KiB.
+
+Writes also require `recovery_write`, `world_write` and `action_audit`. Compensation requires both `compensation` and `recovery_compensate`. Save the exact request with a new, increasing operation number. A ticket only confirms queuing. After a lost reply, query `Recovery.receipt(Target.Player(uuid), operation)` before retrying. Treat an unknown outcome as unresolved. Use `Recovery.undo` with a fresh number and the exact committed result. An `unavailable` reply with `busy`, `prior_save` or `backpressure` changed nothing, so submit the same request again a little later.
+
+For offline compensation, persist the request in your plugin. `Recovery.grant_on_join` uses the last confirmed, settled online snapshot and requires uninterrupted watching. The queue is held in memory. For `queued` or `pending`, check the receipt after the player signs in. If the server is busy saving as they join, the grant waits for their next join.
+
+Each plugin can use its latest eligible snapshot for each of the last 2048 players it checked. After a gap or eviction, `unavailable` with `checkpoint` means you need a fresh online snapshot of that player.
+
+### Reading inventory history
+
+Call `begin_history` once. Both `recovery_watch` and `Recovery.history()` require `recovery_read`, `recovery_history` and `action_audit`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recovery.{Recovery, watch}
+
+pub fn begin_history(ctx: GlobalCtx) ! AbiError {
+    try watch(ctx, true)
+}
+
+pub fn read_history(ctx: GlobalCtx, saved_through: i64?) -> i64 ! AbiError {
+    let query = try Recovery.history(0, 64, saved_through)
+    return try query.submit(ctx)
+}
+```
+
+On a later tick, save a settled snapshot and its `cursor` for each authenticated player you track. Call `read_history(ctx, none)` and poll the ticket. Decode `ok` and `gap` with `reply.history()`.
+
+Replay each player’s rows after their cursor. In `inventory_change`, `changes` gives the committed `before` and `after` values, including XP. Keep separate writes to the same slot in one tick. Use `transaction` to link known transfers.
+
+`counterparts` lists the other slots in a transfer. If only the container changed, `inventory_peer` keeps the player’s revision and `changes` is empty. Match `inventory_drop` by `transaction` to find the dropped item’s `item_uuid`. In `editors`, `editor` identifies a plugin that changed an accepted action. `actor` still identifies the player.
+
+- For `inventory_gap` or `row.needs_baseline`, pause that UUID until your plugin saves a fresh snapshot. Match subsequent rows against its `history_epoch` and `gap_id`.
+- If `page.missed` is nonzero or `page.epoch` changes, take fresh snapshots for all tracked players, even on an empty page. Snapshots cannot reconstruct missing rows.
+
+Zero resumes at this plugin’s last acknowledgement. Deduplicate by `row.id`. Save the entire page and any required snapshots before passing `some(page.through)` on the next call.
+
+A death record alone cannot prove what is still missing. Only `committed` confirms a player edit. For `uncertain`, check the original receipt and withhold any repeat grant.
+
+Read every page of `Recovery.lineage` for this world and death. After respawn, a destroyed drop can become eligible only after a successful full save with `save-all flush`. An autosave or plain `save-all` does not confirm the loss. With uninterrupted tracking, use `Recovery.claim` once per original slot with the same components and the exact positive `eligible` count. Stop on a gap or a change of epoch. Plugin items, containers and stacks that may hold other items remain in the history. Their disappearance alone gives no recovery credit.
+
+For immediate mob rewards, match `entity_death.event_id` to `entity_death_result.death_event` in the same epoch. Only `recorded` confirms the reported insertions, refusals and XP merges. Missing or `unknown` results prove nothing. Never grant items based on these rows.
+
 ## Custom items
 
 Register the type during load, with the `registries` capability. Both native and Wasm plugins can use the same SDK. The server saves `smith:charm`. A vanilla client sees an emerald unless a resource pack supplies the custom model. Set `creative: false` for an item players should only receive from the server.

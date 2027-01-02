@@ -54,6 +54,75 @@ Inventaret har 41 plasser. 0 til 8 er hotbaren, 9 til 35 er resten av hovedinven
 
 Disse kallene virker også på andre inventarer. Inventaret en håndterer for `"container_open"` får, kan endres. De fra `"inventory_click"`, `"virtual_menu"` og `"container_close"` er skrivebeskyttet, så `inventory_set` gir `denied`. En [virtuell beholder](#virtual-containers) kan brukes så lenge kallet som åpnet den, kjører. Alle disse har egne størrelser, så sjekk med `inventory_size`. Øyeblikksbildene for `reserved_loot` er skrivebeskyttet.
 
+## Gjenoppretting av inventar {#inventory-recovery}
+
+API 1.192 krever [uttrykkelig tillatelse](capabilities-and-budgets.md#capabilities) til `recovery_read` for alle disse kallene. Sjekk `available(ctx)` i `calcite.recovery`. Send `Recovery.capabilities()` for å lese grenser og rettigheter. Forespørselsnummeret fra `recovery_query` eller `recovery_apply` tilhører denne pluginen. Hent svaret med `recovery_result` i en senere tick. SDK-et leser det uforanderlige svaret i sider på opptil 1 MiB. `none` betyr at svaret ikke er klart ennå.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Uuid}
+import calcite.recovery.{Recovery, Reply, poll}
+
+pub fn inspect(ctx: GlobalCtx, uuid: Uuid) -> i64 ! AbiError {
+    let query = try Recovery.inventory(uuid)
+    return try query.submit(ctx)
+}
+
+pub fn result(ctx: GlobalCtx, ticket: i64) -> Reply? ! AbiError {
+    return try poll(ctx, ticket)
+}
+
+pub fn select_slot(ctx: GlobalCtx, reply: Reply, operation: i64, slot: i32) -> i64 ! AbiError {
+    let before = try reply.inventory()
+    var after = try before.contents()
+    after.selected = slot
+    let change = try Recovery.replace(before, operation, after)
+    return try change.submit(ctx)
+}
+```
+
+Bruk `inspect` med spillerens UUID. Kall `select_slot` først når en administrator har godkjent det og svaret er `ok`. Ta vare på det opprinnelige øyeblikksbildet for sammenligning. Det inneholder 41 plasser, de 27 plassene i enderkisten, valgt plass og nøyaktige erfaringsverdier. Tomme plasser er tomme sammensetninger. Lukk menyen først og tøm markøren og håndverksrutenettet. Hent et nytt bilde etter konflikt, ny tilkobling, gjenoppståelse eller verdensbytte. Et bilde kan være på opptil 4 MiB. En spillertransaksjon må få plass i 256 KiB.
+
+Skriving krever også `recovery_write`, `world_write` og `action_audit`. Kompensasjon krever både `compensation` og `recovery_compensate`. Lagre forespørselen uendret med et nytt, stigende operasjonsnummer. Forespørselsnummeret bekrefter bare at forespørselen er lagt i kø. Hvis svaret går tapt, sjekk `Recovery.receipt(Target.Player(uuid), operation)` før et nytt forsøk. Et ukjent utfall er fortsatt uavklart. Bruk `Recovery.undo` med et nytt nummer og det nøyaktige bekreftede resultatet. Et `unavailable`-svar med `busy`, `prior_save` eller `backpressure` har ikke endret noe, så send den samme forespørselen på nytt litt senere.
+
+Lagre forespørselen varig i programtillegget når du skal kompensere en frakoblet spiller. `Recovery.grant_on_join` krever det siste bekreftede øyeblikksbildet fra da spilleren var pålogget, uten ventende endringer, og sammenhengende registrering. Køen ligger i minnet. Ved `queued` eller `pending` må du sjekke kvitteringen etter innlogging. Hvis serveren er opptatt med å lagre når spilleren kobler til, venter tildelingen til neste gang.
+
+Hvert programtillegg kan bruke det siste gyldige øyeblikksbildet for hver av de 2048 spillerne det sist sjekket. Etter et hull i loggen eller når bildet er fjernet, betyr `unavailable` med `checkpoint` at du må hente et nytt bilde mens den aktuelle spilleren er på nett.
+
+### Lese inventarhistorikken {#reading-inventory-history}
+
+Kall `begin_history` én gang. Både `recovery_watch` og `Recovery.history()` krever `recovery_read`, `recovery_history` og `action_audit`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recovery.{Recovery, watch}
+
+pub fn begin_history(ctx: GlobalCtx) ! AbiError {
+    try watch(ctx, true)
+}
+
+pub fn read_history(ctx: GlobalCtx, saved_through: i64?) -> i64 ! AbiError {
+    let query = try Recovery.history(0, 64, saved_through)
+    return try query.submit(ctx)
+}
+```
+
+I en senere tick lagrer du et øyeblikksbilde uten ventende endringer og tilhørende `cursor` for hver autentiserte spiller du følger. Kall `read_history(ctx, none)` og bruk forespørselsnummeret til å sjekke om svaret er klart. Les svarene `ok` og `gap` med `reply.history()`.
+
+Spill av radene etter markøren til hver enkelt spiller. I `inventory_change` viser `changes` verdiene `before` og `after` for bekreftede endringer, inkludert erfaringspoeng. Hold flere skrivinger til samme plass i én tick atskilt. Bruk `transaction` til å knytte sammen kjente overføringer.
+
+`counterparts` viser de andre plassene i overføringen. Når bare beholderen er endret, beholder `inventory_peer` spillerens revisjonsnummer og `changes` er tom. Finn `inventory_drop` med samme `transaction` for å lese `item_uuid` for den slupne gjenstanden. I `editors` viser `editor` hvilken plugin som endret en godkjent handling. `actor` viser fortsatt spilleren.
+
+- Ved `inventory_gap` eller hvis `row.needs_baseline` er sann, stopper du avspillingen for denne UUID-en til pluginen din har lagret et nytt øyeblikksbilde. Kontroller at `history_epoch` og `gap_id` i de neste radene stemmer med bildet.
+- Hvis `page.missed` er ulik null eller `page.epoch` endres, må du ta nye øyeblikksbilder av alle spillerne du følger, selv om siden er tom. Øyeblikksbilder kan ikke gjenskape manglende rader.
+
+Med null som startverdi fortsetter du der pluginen sist bekreftet mottak. Fjern duplikater ved hjelp av `row.id`. Lagre hele siden og alle nødvendige øyeblikksbilder før du sender `some(page.through)` i neste kall.
+
+En registrert død alene viser ikke hva som fortsatt mangler. Bare `committed` bekrefter at spillerdataene ble endret. Ved `uncertain` bør du sjekke den opprinnelige kvitteringen og vente med å dele ut mer.
+
+Les alle sidene i `Recovery.lineage` for denne verdenen og dette dødsfallet. Etter gjenoppstandelsen kan tapet av en ødelagt gjenstand først bekreftes når en full lagring med `save-all flush` har lyktes. Automatisk lagring og `save-all` alene er ikke nok. Ved sammenhengende sporing bruker du `Recovery.claim` én gang per opprinnelig plass med de samme komponentene og nøyaktig det positive antallet i `eligible`. Stopp ved hull i historikken eller skifte av epoke. Gjenstander fra programtillegg, beholdere og stabler som kan inneholde andre gjenstander, blir stående i historikken. At de forsvinner, er ikke nok til å gjenopprette dem.
+
+For belønninger som kommer straks en skapning dør, kobler du `entity_death.event_id` til `entity_death_result.death_event` i samme epoke. Bare `recorded` bekrefter hvilke belønninger som ble lagt til eller avvist, og hvilke erfaringskuler som ble slått sammen. Manglende resultater og `unknown` bekrefter ingenting. Gi aldri ut gjenstander på grunnlag av disse radene.
+
 ## Egendefinerte items {#custom-items}
 
 Registrer typen ved innlasting, med rettigheten `registries`. Både native og Wasm bruker samme SDK. Serveren lagrer `smith:charm`. En vanilla-klient ser en smaragd med mindre en resource pack har den egne modellen. Bruk `creative: false` når bare serveren skal dele ut itemet.

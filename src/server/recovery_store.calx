@@ -1,0 +1,718 @@
+/// Server-owned recovery journal. Only the tick owner uses the connection. History waits for a
+/// tick's flush. An operation's intent and outcome each commit before the caller gets a reply.
+module server.recovery_store
+
+import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
+import std.bytes.{hex}
+import std.env.{os}
+import std.fs.{FileLock, Kind, kind, make_dir_all, set_mode, try_lock}
+import std.hash.{sha256}
+import std.path.{parent_dir}
+import std.sqlite.{Database, Limit, Statement, Value}
+
+pub const MAX_ROWS: usize = 256
+pub const PAGE_BYTES: usize = 1048576
+pub const MAX_RECORD: usize = 4194304
+pub const MAX_INTENT: usize = 16384
+pub const MISSED_UNKNOWN: i64 = i64.MAX
+pub const MAX_BASELINES: usize = 32
+
+const BATCH_BYTES: usize = 8388608
+const BATCH_ROWS: usize = 512
+// Reserve the possible gap after a full batch too. No number issued before a crash is reused.
+const RESERVE: i64 = 513
+// Charge at least 1 KiB per record so tiny entries can't keep an unbounded number of rows.
+const HISTORY_BYTES: i64 = 33554432
+
+pub struct Record {
+    pub id: i64
+    pub session: i64
+    pub data: List<u8>
+}
+
+pub struct Page {
+    pub rows: List<Record> = []
+    pub ack: i64
+    pub through: i64
+    pub tail: i64
+    pub missed: i64 = 0
+}
+
+/// Only `fresh` authorizes execution. A prior intent without a receipt needs reconciliation
+/// with the affected saves, even if the original server went away before answering.
+pub struct Operation {
+    pub fresh: bool = false
+    pub conflict: bool = false
+    pub session: i64
+    pub intent: List<u8>
+    pub receipt: List<u8>? = none
+    pub digest: String
+}
+
+// Offered snapshot positions are distinct from pages the reader has actually received.
+struct Baseline {
+    at: i64
+    through: i64 = -1
+}
+
+struct Cursor {
+    started: i64
+    ack: i64
+    offered: i64
+    // The first allowed ID after this owner's interruption, or zero.
+    resume: i64
+    gap: i64 = -1
+    lost: i64 = -1
+    snapshots: List<Baseline> = []
+}
+
+impl Cursor {
+    // Only the exact snapshot can start a new range. Its interior is eligible after delivery.
+    fn range_at(self, id: i64, start: bool) -> usize? {
+        for i in 0usize..self.snapshots.len() {
+            let b = self.snapshots[i]
+            if (start and id == b.at) or (id >= b.at and id <= b.through) { return some(i) }
+        }
+        return none
+    }
+}
+
+pub struct Store {
+    db: Database
+    lock: FileLock?
+    pub session: i64
+    /// Highest assigned ID, including staged rows. A page only advertises durable rows.
+    pub tail: i64
+    saved: i64
+    weight: i64
+    last_gap: i64 = -1
+    trimmed: i64 = -1
+    active: Map<String, Cursor> = Map<String, Cursor>()
+    pending: List<Record> = []
+    pending_bytes: usize = 0
+    failed: bool = false
+}
+
+// Keep the operation keys even after completion. Reserve room for a maximum-size result for
+// every pending intent. If either quota fills, the insert fails before anything can execute.
+const SCHEMA: str = #"
+    BEGIN IMMEDIATE;
+    CREATE TABLE state (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        session INTEGER NOT NULL CHECK(session>=0),
+        reserved INTEGER NOT NULL CHECK(reserved>=0),
+        weight INTEGER NOT NULL CHECK(weight>=0),
+        operations INTEGER NOT NULL CHECK(operations BETWEEN 0 AND 16384),
+        claimed INTEGER NOT NULL CHECK(claimed BETWEEN 0 AND 134217728)
+    );
+    INSERT INTO state VALUES(1,0,0,0,0,0);
+    CREATE TABLE history (
+        id INTEGER PRIMARY KEY CHECK(id>0),
+        session INTEGER NOT NULL CHECK(session>0),
+        position INTEGER NOT NULL UNIQUE CHECK(position>=0),
+        data BLOB CHECK(data IS NULL OR length(data) BETWEEN 1 AND 4194304)
+    );
+    CREATE INDEX history_gaps ON history(id) WHERE data IS NULL;
+    CREATE TABLE watchers (
+        owner TEXT PRIMARY KEY NOT NULL,
+        ack INTEGER NOT NULL CHECK(ack>=0),
+        resume INTEGER NOT NULL CHECK(resume>=-1)
+    );
+    CREATE TABLE operations (
+        owner TEXT NOT NULL,
+        name TEXT NOT NULL,
+        digest TEXT NOT NULL CHECK(length(digest)=64),
+        session INTEGER NOT NULL CHECK(session>0),
+        intent BLOB NOT NULL CHECK(length(intent)<=16384),
+        receipt BLOB CHECK(receipt IS NULL OR length(receipt) BETWEEN 1 AND 4194304),
+        PRIMARY KEY(owner,name)
+    );
+    CREATE TRIGGER reserve_result AFTER INSERT ON operations BEGIN
+        UPDATE state SET operations=operations+1, claimed=claimed+4194304+length(NEW.intent);
+    END;
+    CREATE TRIGGER size_result AFTER UPDATE OF receipt ON operations WHEN OLD.receipt IS NULL BEGIN
+        UPDATE state SET claimed=claimed-4194304+length(NEW.receipt);
+    END;
+    PRAGMA application_id = 1129466417;
+    PRAGMA user_version = 1;
+    COMMIT;
+    "#
+
+// A restart marker already ends the previous server's stream. Each returning watcher
+// extends that gap up to its own first observed row. A zero end survives further restarts.
+const RESTARTS: str = #"
+    BEGIN IMMEDIATE;
+    CREATE TABLE watch_gaps (
+        owner TEXT NOT NULL,
+        marker INTEGER NOT NULL CHECK(marker>0),
+        through INTEGER NOT NULL CHECK(through=0 OR through>=marker),
+        PRIMARY KEY(owner,marker)
+    ) WITHOUT ROWID;
+    CREATE UNIQUE INDEX absent ON watch_gaps(owner) WHERE through=0;
+    CREATE INDEX gap_expiry ON watch_gaps(through) WHERE through>0;
+    CREATE TRIGGER immediate_return AFTER UPDATE OF through ON watch_gaps WHEN NEW.through=NEW.marker BEGIN
+        DELETE FROM watch_gaps WHERE owner=NEW.owner AND marker=NEW.marker;
+    END;
+    CREATE TRIGGER replayed AFTER UPDATE ON watchers BEGIN
+        DELETE FROM watch_gaps WHERE owner=NEW.owner AND (NEW.resume=-1 OR through BETWEEN 1 AND NEW.ack);
+    END;
+    PRAGMA user_version = 2;
+    COMMIT;
+    "#
+
+fn one(db: Database, sql: String, params: List<Value> = []) -> List<Value>? ! String {
+    return match db.query_one(sql, params) {
+        ok(row) => row,
+        err(_) => fail String("could not read recovery database"),
+    }
+}
+
+fn write_row(db: Database, sql: String, params: List<Value>) ! String {
+    match db.execute(sql, params) {
+        ok(n) => if n != 1 { fail String("recovery row was not written") },
+        err(_) => fail String("could not write recovery database"),
+    }
+}
+
+fn number(v: Value) -> i64 ! String {
+    let n = v.as_int() else fail String("invalid recovery database value")
+    return n
+}
+
+// A batch row names one operation for the entire life of the store, even
+// when the world's bounded receipt window has moved on. Recognize the
+// original, server-written intent when upgrading a prior journal.
+fn row_key(key: String, intent: List<u8>) -> String ! String {
+    if not key.starts_with("world/") { return String() }
+    let path = key.split("/")
+    if path.len() < 3 or intent.len() > MAX_INTENT { fail String("invalid world key") }
+    let suffix = path[path.len() - 1].copy()
+    let operation = i64.parse(suffix) else fail String("invalid world operation")
+    if operation <= 0 { fail String("invalid world operation") }
+    var at = 0usize
+    var size = Accounter.new(1048576, MAX_DEPTH - 6)
+    let ok(Tag.Compound(info)) = read_any(intent, mut at, mut size) else fail String("invalid world intent")
+    let Tag.Long(batch) = info.find("batch") else fail String("missing world batch")
+    let Tag.Int(row) = info.find("row") else fail String("missing world row")
+    if batch <= 0 or row < 0 or at != intent.len() { fail String("invalid world row") }
+    let prefix = key[..key.len() - suffix.len()].copy()
+    return "{prefix}{batch}/{row}"
+}
+
+fn index_rows(db: Database) ! String {
+    let ddl = #"
+        BEGIN IMMEDIATE;
+        ALTER TABLE operations ADD COLUMN batch_row TEXT;
+        CREATE UNIQUE INDEX world_batch ON operations(owner,batch_row) WHERE batch_row IS NOT NULL;
+        "#
+    if let err(_) = db.execute_script(String(ddl)) { fail String("could not index recovery rows") }
+    var id = 0i64
+    while let record = try one(db, "SELECT rowid,name,intent FROM operations WHERE rowid>? AND name GLOB 'world/*' ORDER BY rowid LIMIT 1", [Value.Int(id)]) {
+        id = try number(record[0])
+        let Value.Text(key) = record[1] else fail String("invalid world key")
+        let Value.Blob(data) = record[2] else fail String("invalid world intent")
+        let label = try row_key(key, data)
+        try write_row(db, "UPDATE operations SET batch_row=? WHERE rowid=?", [Value.Text(label), Value.Int(id)])
+    }
+    if let err(_) = db.execute_script("PRAGMA user_version=3; COMMIT;") { fail String("could not publish row index") }
+}
+
+fn prepare(db: Database, path: String?) -> (i64, i64, i64) ! String {
+    if let err(_) = db.set_busy_timeout(0) { fail String("could not limit recovery lock wait") }
+    if let err(_) = db.set_limit(Limit.Length, 5242880) { fail String("could not limit recovery row size") }
+    let version = try one(db, "PRAGMA user_version") else fail String("missing recovery format")
+    let application = try one(db, "PRAGMA application_id") else fail String("missing recovery file type")
+    let format = try number(version[0])
+    let marker = try number(application[0])
+    if format == 0 {
+        if marker != 0 or try one(db, "SELECT 1 FROM sqlite_master LIMIT 1") != none {
+            fail String("unrecognized recovery database")
+        }
+    } else if marker != 1129466417 or (format != 1 and format != 2 and format != 3) {
+        fail String("unsupported recovery format")
+    }
+    if let file = path {
+        if os() != "windows" {
+            if let err(_) = set_mode(file.copy(), 0o600) { fail String("cannot protect recovery database") }
+        }
+        let mode = try one(db, "PRAGMA journal_mode = WAL") else fail String("missing recovery journal mode")
+        if mode != [Value.Text(String("wal"))] { fail String("recovery requires a write-ahead log") }
+    } else {
+        if let err(_) = db.execute_script("PRAGMA temp_store = MEMORY;") { fail String("cannot configure temporary storage") }
+        let mode = try one(db, "PRAGMA journal_mode") else fail String("missing recovery journal mode")
+        if mode != [Value.Text(String("memory"))] { fail String("expected an in-memory recovery journal") }
+    }
+    if let err(_) = db.execute_script("PRAGMA synchronous = FULL; PRAGMA trusted_schema = OFF;") {
+        fail String("could not configure recovery durability")
+    }
+    if format == 0 {
+        if let err(_) = db.execute_script(String(SCHEMA)) { fail String("could not initialize recovery tables") }
+    }
+    if format < 2 {
+        if let err(_) = db.execute_script(String(RESTARTS)) { fail String("could not initialize replay boundaries") }
+    }
+    if format < 3 { try index_rows(db) }
+    let head = try one(db, "SELECT session,reserved,weight FROM state WHERE singleton=1") else fail String("missing recovery state")
+    let session = try number(head[0])
+    let reserved = try number(head[1])
+    let weight = try number(head[2])
+    if session < 0 or session == i64.MAX or reserved < 0 or reserved >= i64.MAX - RESERVE or weight < 0 {
+        fail String("invalid recovery sequence")
+    }
+    return (session + 1, reserved, weight)
+}
+
+fn check_owner(owner: String) ! String {
+    if owner.is_empty() or owner.len() > 256 or owner.contains("\u{0}") { fail String("invalid recovery owner") }
+}
+
+fn release(db: own Database, lock: own FileLock?) ! String {
+    var pending = lock
+    if db.in_transaction() {
+        if let err(_) = db.rollback() {}
+    }
+    if let err(_) = db.close() {
+        if let held = pending.take() {
+            if let err(_) = held.release() {}
+        }
+        fail String("could not close recovery database")
+    }
+    if let held = pending.take() {
+        if let err(_) = held.release() { fail String("could not release recovery lock") }
+    }
+}
+
+impl Store {
+    /// A server-private path, chosen by the host. The lock also excludes another server process.
+    pub fn open(path: String) -> Store ! String {
+        let folder = parent_dir(path.copy()) else fail String("missing recovery folder")
+        if let err(_) = make_dir_all(folder.copy()) { fail String("cannot create recovery folder") }
+        let ok(some(Kind.Dir)) = kind(folder) else fail String("invalid recovery folder")
+        for name in [path.copy(), "{path}-journal", "{path}-wal", "{path}-shm", "{path}.lock"] {
+            match kind(name.copy()) {
+                ok(none) | ok(some(Kind.File)) => {},
+                _ => fail String("invalid recovery file"),
+            }
+        }
+        let ok(some(lock)) = try_lock("{path}.lock", []) else fail String("recovery database is busy")
+        let db = match Database.open(path.copy(), no_follow: os() != "windows") {
+            ok(c) => c,
+            err(_) => {
+                if let err(_) = lock.release() {}
+                fail String("cannot open recovery database")
+            },
+        }
+        return try Store.start(db, some(lock), some(path.copy()))
+    }
+
+    /// For servers without any player or world files. All receipts and records expire at close.
+    /// A failed persistent open must never fall back to this separate, empty journal.
+    pub fn memory() -> Store ! String {
+        let db = match Database.open(":memory:") {
+            ok(c) => c,
+            err(_) => fail String("cannot open in-memory recovery database"),
+        }
+        return try Store.start(db, none, none)
+    }
+
+    fn start(db: own Database, lock: own FileLock?, path: String?) -> Store ! String {
+        let (session, reserved, weight) = match prepare(db, path) {
+            ok(state) => state,
+            err(e) => {
+                if let err(_) = release(db, lock) {}
+                fail e
+            },
+        }
+        var out = Store { db: db, lock: lock, session: session, tail: reserved, saved: reserved, weight: weight }
+        if session > 1 { _ = out.stage([]) }
+        // Establish this session and its first reservation before returning even the first ID.
+        if let err(e) = out.publish(session > 1) {
+            if let err(_) = release(out.db, out.lock) {}
+            fail e
+        }
+        return out
+    }
+
+    pub fn close(own self) ! String {
+        var store = self
+        if let err(e) = store.seal() {
+            if let err(_) = release(store.db, store.lock) {}
+            fail e
+        }
+        try release(store.db, store.lock)
+    }
+
+    fn seal(mut self) ! String {
+        try self.flush()
+        // A clean close gives back just the numbers that were never handed out.
+        try write_row(self.db, "UPDATE state SET reserved=? WHERE singleton=1", [Value.Int(self.saved)])
+    }
+
+    fn usable(self) ! String {
+        if self.failed or self.db.in_transaction() { fail String("recovery database needs reopening") }
+    }
+
+    /// Returns this plugin's durable cursor. A new reader cannot go back before it opted in.
+    pub fn watch(mut self, owner: String) -> i64 ! String {
+        try self.usable()
+        try check_owner(owner)
+        if let current = self.active.find(owner.copy()) { return current.ack }
+        try self.flush()
+        var ack = self.saved
+        var resume = 0i64
+        if let old = try one(self.db, "SELECT ack,resume FROM watchers WHERE owner=?", [Value.Text(owner.copy())]) {
+            ack = try number(old[0])
+            resume = try number(old[1])
+            if ack < 0 or ack > self.saved or resume < -1 or resume > self.saved + 1 {
+                fail String("invalid history cursor")
+            }
+            if resume == -1 {
+                resume = self.saved + 1
+                try write_row(self.db, "UPDATE watchers SET resume=? WHERE owner=?", [Value.Int(resume), Value.Text(owner.copy())])
+            } else {
+                try write_row(self.db, "UPDATE watch_gaps SET through=? WHERE owner=? AND through=0",
+                    [Value.Int(self.saved), Value.Text(owner.copy())])
+            }
+        } else {
+            try write_row(self.db, "INSERT INTO watchers SELECT ?,?,0 WHERE (SELECT count(*) FROM watchers)<1024",
+                [Value.Text(owner.copy()), Value.Int(ack)])
+        }
+        self.active.insert(owner.copy(), Cursor { started: self.saved, ack: ack, offered: ack, resume: resume })
+        return ack
+    }
+
+    /// Stop access immediately. Reactivating skips over the interruption, even when other
+    /// plugins kept the global history running throughout.
+    pub fn unwatch(mut self, owner: String) ! String {
+        _ = self.active.remove(owner.copy())
+        try self.usable()
+        try check_owner(owner)
+        if let err(_) = self.db.execute("UPDATE watchers SET resume=-1 WHERE owner=?", [Value.Text(owner.copy())]) {
+            self.failed = true
+            fail String("could not suspend recovery history")
+        }
+    }
+
+    fn stage(mut self, data: own List<u8>) -> i64 {
+        self.pending_bytes += data.len()
+        self.tail += 1
+        if data.is_empty() { self.last_gap = self.tail }
+        self.pending.push(Record { id: self.tail, session: self.session, data: data })
+        return self.tail
+    }
+
+    /// Record an interval of unknown coverage. Adjacent misses need only one boundary.
+    pub fn gap(mut self) -> i64 ! String {
+        try self.usable()
+        if self.active.is_empty() { fail String("no recovery history watcher") }
+        if not self.pending.is_empty() and self.pending[self.pending.len() - 1].data.is_empty() { return self.tail }
+        return self.stage([])
+    }
+
+    /// Enqueue an immutable host-encoded NBT record without doing any disk work.
+    pub fn append(mut self, data: own List<u8>) -> i64 ! String {
+        try self.usable()
+        if self.active.is_empty() { fail String("no recovery history watcher") }
+        if data.is_empty() or data.len() > MAX_RECORD or self.pending.len() >= BATCH_ROWS or self.pending_bytes + data.len() > BATCH_BYTES {
+            _ = try self.gap()
+            fail String("history record did not fit")
+        }
+        return self.stage(data)
+    }
+
+    fn save_batch(self) -> (i64, i64) ! String {
+        var weight = self.weight
+        if self.tail > i64.MAX - RESERVE or weight > i64.MAX - HISTORY_BYTES { fail String("history sequence exhausted") }
+        for row in self.pending {
+            let cell = if row.data.is_empty() { Value.Null } else { Value.Blob(row.data.copy()) }
+            try write_row(self.db, "INSERT INTO history VALUES(?,?,?,?)",
+                [Value.Int(row.id), Value.Int(row.session), Value.Int(weight), cell])
+            weight += i64.wrap(row.data.len().max(1024usize))
+        }
+        let ok(removed) = self.db.execute("DELETE FROM history WHERE position<?", [Value.Int(weight - HISTORY_BYTES)]) else fail String("could not trim recovery history")
+        var floor = self.trimmed
+        if removed > 0 {
+            // Read the boundary in the transaction that moved it. Only readers
+            // who still need a removed row lose their current proof.
+            let first = try one(self.db, "SELECT id FROM history ORDER BY id LIMIT 1", []) else fail String("missing retained history")
+            floor = (try number(first[0])) - 1
+        }
+        try write_row(self.db, "UPDATE state SET session=?,reserved=?,weight=? WHERE singleton=1",
+            [Value.Int(self.session), Value.Int(self.tail + RESERVE), Value.Int(weight)])
+        return (weight, floor)
+    }
+
+    fn publish(mut self, restart: bool = false) ! String {
+        if let err(_) = self.db.begin() { fail String("could not start history transaction") }
+        let (weight, floor) = try self.save_batch()
+        if restart {
+            // The marker, session and every suspension commit together. A reader that has
+            // been away for several sessions keeps its first interruption. Explicit pauses
+            // already skip to reactivation via watchers.resume.
+            if let err(_) = self.db.execute("DELETE FROM watch_gaps WHERE through>0 AND through<(SELECT min(id) FROM history)", []) {
+                fail String("could not trim replay boundaries")
+            }
+            let sql = String("INSERT INTO watch_gaps SELECT owner,?,0 FROM watchers w WHERE resume>=0 AND NOT EXISTS (SELECT 1 FROM watch_gaps g WHERE g.owner=w.owner AND g.through=0)")
+            if let err(_) = self.db.execute(sql, [Value.Int(self.tail)]) { fail String("could not suspend history readers") }
+        }
+        if let err(_) = self.db.commit() { fail String("could not commit history transaction") }
+        self.weight = weight
+        self.trimmed = floor
+        self.saved = self.tail
+        self.pending = []
+        self.pending_bytes = 0
+    }
+
+    /// One bounded commit at the tick boundary. An ambiguous commit retires this connection.
+    /// On reopen, a restart gap follows whatever was durable, including a possibly lost batch.
+    pub fn flush(mut self) ! String {
+        try self.usable()
+        if self.pending.is_empty() { return }
+        if let err(e) = self.publish() {
+            self.failed = true
+            if self.db.in_transaction() {
+                if let err(_) = self.db.rollback() {}
+            }
+            fail e
+        }
+    }
+
+    // Retention removes a prefix. Restart reservations leave a hole ending in an explicit
+    // marker. A snapshot must never advance a reader silently over either kind of boundary.
+    fn first_gap(self, after: i64, through: i64) -> i64? ! String {
+        if after >= through { return none }
+        let first = try one(self.db, "SELECT id,data IS NULL FROM history WHERE id>? ORDER BY id LIMIT 1",
+            [Value.Int(after)]) else fail String("missing recovery history")
+        let id = try number(first[0])
+        if id > after + 1 {
+            let marker = try number(first[1])
+            return some(if marker == 1 { id } else { id - 1 })
+        }
+        if self.last_gap <= after { return none }
+        let row = try one(self.db, "SELECT id FROM history WHERE data IS NULL AND id>? AND id<=? ORDER BY id LIMIT 1",
+            [Value.Int(after), Value.Int(through)]) else return none
+        return some(try number(row[0]))
+    }
+
+    fn cursor(self, owner: String) -> Cursor ! String {
+        let current = self.active.find(owner.copy()) else fail String("history is not active")
+        return current.copy()
+    }
+
+    // A fresh watch can see events after activation, never the old backlog.
+    // A receipt or an ack cannot repair a gap. Only a settled snapshot can.
+    pub fn continuous(self, owner: String) -> bool {
+        if self.failed { return false }
+        let c = self.active.find(owner.copy()) else return false
+        let latest = if c.snapshots.is_empty() { c.started } else { c.snapshots[c.snapshots.len() - 1].at }
+        return self.last_gap <= latest and c.lost <= latest and self.trimmed <= latest.max(c.ack)
+    }
+
+    /// Whether this watch has no baseline yet or lost coverage since its latest one. Checking
+    /// doesn't clear the condition. The host resets lineage only after a successful capture.
+    pub fn needs_baseline(mut self, owner: String) -> bool ! String {
+        let cursor = try self.cursor(owner)
+        try self.flush()
+        if cursor.snapshots.is_empty() { return true }
+        let latest = cursor.snapshots[cursor.snapshots.len() - 1].at
+        if self.last_gap > latest or cursor.lost > latest { return true }
+        return try self.first_gap(latest.max(cursor.ack), self.saved) != none
+    }
+
+    /// Offer the current committed tail for this plugin's snapshot, without acknowledging or
+    /// offering any preceding page. Keep the latest 32 distinct positions until the watch ends.
+    pub fn baseline(mut self, owner: String) -> i64 ! String {
+        let cursor = try self.cursor(owner)
+        try self.flush()
+        let n = cursor.snapshots.len()
+        if n > 0 and cursor.snapshots[n - 1].at == self.saved { return self.saved }
+        if n == MAX_BASELINES { _ = self.active[owner].snapshots.remove(0) }
+        self.active[owner].snapshots.push(Baseline { at: self.saved })
+        return self.saved
+    }
+
+    /// Zero resumes at this reader's last durable acknowledgement. Until acknowledged, a gap is
+    /// a page of its own. A reader can never request data earlier than its initial activation.
+    pub fn read(mut self, owner: String, after: i64, limit: usize) -> Page ! String {
+        try self.usable()
+        let cursor = try self.cursor(owner)
+        let start = if after == 0 { cursor.ack } else { after }
+        let range = cursor.range_at(start, true)
+        if start < cursor.ack or (start > cursor.offered and range == none and start != cursor.gap) or limit == 0 or limit > MAX_ROWS {
+            fail String("invalid history page")
+        }
+        var page = Page { ack: cursor.ack, through: start, tail: self.saved }
+        if cursor.resume > 0 or (cursor.gap >= 0 and start >= cursor.gap) {
+            page.through = if cursor.resume > 0 { cursor.resume - 1 } else { cursor.gap }
+            page.missed = MISSED_UNKNOWN
+        } else if start > cursor.offered {
+            if let missing = try self.first_gap(cursor.ack, start) {
+                page.through = missing
+                page.missed = MISSED_UNKNOWN
+            }
+        }
+        if page.missed == 0 and start < self.saved {
+            let stmt = match self.db.prepare("SELECT id,session,coalesce(length(data),-1),data FROM history WHERE id>? ORDER BY id LIMIT ?") {
+                ok(statement) => statement,
+                err(_) => fail String("cannot prepare history page"),
+            }
+            if let err(e) = fill(stmt, mut page, limit) {
+                stmt.finish()
+                fail e
+            }
+            stmt.finish()
+        }
+        if page.missed != 0 {
+            // The restart marker itself may have aged out. The retention gap can end
+            // inside the interval, in which case its remaining rows are still private.
+            if let row = try one(self.db, "SELECT through FROM watch_gaps WHERE owner=? AND marker<=? ORDER BY marker DESC LIMIT 1",
+                [Value.Text(owner.copy()), Value.Int(page.through)]) {
+                let end = try number(row[0])
+                if end <= 0 or end > self.saved { fail String("invalid replay boundary") }
+                page.through = page.through.max(end)
+            }
+            self.active[owner].gap = page.through
+            self.active[owner].lost = cursor.lost.max(page.through)
+        } else if start <= cursor.offered {
+            self.active[owner].offered = cursor.offered.max(page.through)
+        } else if let i = range {
+            self.active[owner].snapshots[i].through = cursor.snapshots[i].through.max(page.through)
+        }
+        return page
+    }
+
+    /// A plugin may acknowledge only what it has been offered. A failed acknowledgement leaves
+    /// the in-memory cursor unchanged, so the same page can be requested again.
+    pub fn ack(mut self, owner: String, through: i64) ! String {
+        try self.usable()
+        let cursor = try self.cursor(owner)
+        if through < cursor.ack or (cursor.gap >= 0 and through > cursor.gap) {
+            fail String("invalid history acknowledgement")
+        }
+        if through != cursor.gap and (cursor.resume > 0 or (through > cursor.offered and cursor.range_at(through, false) == none)) {
+            fail String("unoffered history acknowledgement")
+        }
+        if through == cursor.ack and cursor.resume == 0 { return }
+        try write_row(self.db, "UPDATE watchers SET ack=?,resume=0 WHERE owner=? AND ack=?",
+            [Value.Int(through), Value.Text(owner.copy()), Value.Int(cursor.ack)])
+        self.active[owner].ack = through
+        self.active[owner].offered = cursor.offered.max(through)
+        self.active[owner].resume = 0
+        if cursor.gap == through { self.active[owner].gap = -1 }
+    }
+
+    /// Missing, pending and finished are distinct. A database error is never an absent request.
+    pub fn lookup(self, owner: String, key: String) -> Operation? ! String {
+        try self.usable()
+        try check_owner(owner)
+        if key.is_empty() or key.len() > 512 or key.contains("\u{0}") { fail String("invalid recovery key") }
+        let row = try one(self.db, "SELECT session,digest,intent,receipt FROM operations WHERE owner=? AND name=?",
+            [Value.Text(owner.copy()), Value.Text(key.copy())]) else return none
+        let session = try number(row[0])
+        let digest = row[1].as_text() else fail String("invalid recovery digest")
+        let Value.Blob(intent) = row[2] else fail String("invalid recovery intent")
+        if session <= 0 or session > self.session or digest.len() != 64 or intent.len() > MAX_INTENT {
+            fail String("invalid recovery operation")
+        }
+        var out = Operation { session: session, digest: digest, intent: intent.copy() }
+        match row[3] {
+            Value.Null => {},
+            Value.Blob(b) => {
+                if b.is_empty() or b.len() > MAX_RECORD { fail String("invalid recovery receipt size") }
+                out.receipt = some(b.copy())
+            },
+            _ => fail String("invalid recovery receipt"),
+        }
+        return some(out)
+    }
+
+    /// The digest covers the original request bytes, including the target and every guard.
+    /// A second call returns the original intent or outcome, never a new execution permit.
+    pub fn begin(self, owner: String, key: String, request: List<u8>, intent: List<u8>) -> Operation ! String {
+        if request.is_empty() or request.len() > PAGE_BYTES or intent.len() > MAX_INTENT {
+            fail String("invalid recovery request size")
+        }
+        let digest = hex(sha256(request))
+        if let old = try self.lookup(owner, key) {
+            if old.digest != digest {
+                return Operation { conflict: true, session: old.session, digest: old.digest.copy(), intent: [] }
+            }
+            return old
+        }
+        let label = try row_key(key, intent)
+        if not label.is_empty() {
+            if try one(self.db, "SELECT name FROM operations WHERE owner=? AND batch_row=?",
+                [Value.Text(owner.copy()), Value.Text(label.copy())]) != none { fail String("batch_row") }
+        }
+        try write_row(self.db, "INSERT INTO operations(owner,name,digest,session,intent,batch_row) VALUES(?,?,?,?,coalesce(?,X''),nullif(?,''))",
+            [Value.Text(owner.copy()), Value.Text(key.copy()), Value.Text(digest.copy()),
+                Value.Int(self.session), Value.Blob(intent.copy()), Value.Text(label)])
+        return Operation { fresh: true, session: self.session, digest: digest, intent: intent.copy() }
+    }
+
+    /// A finalized receipt is immutable. Only the identical completion can be acknowledged twice.
+    pub fn finish(self, owner: String, key: String, request: List<u8>, receipt: List<u8>) ! String {
+        if request.is_empty() or request.len() > PAGE_BYTES { fail String("invalid recovery request size") }
+        try self.finalize_known(owner, key, hex(sha256(request)), receipt)
+    }
+
+    /// Takes back an intent of this session that changed nothing, so the same request may be made again.
+    pub fn withdraw(self, owner: String, key: String, request: List<u8>) ! String {
+        try write_row(self.db, "DELETE FROM operations WHERE owner=? AND name=? AND digest=? AND session=? AND receipt IS NULL",
+            [Value.Text(owner.copy()), Value.Text(key.copy()), Value.Text(hex(sha256(request))), Value.Int(self.session)])
+    }
+
+    /// For a trusted host that has verified the saved participant's outcome against the original
+    /// intent. This records that evidence without granting another execution permit.
+    pub fn finalize_known(self, owner: String, key: String, digest: String, receipt: List<u8>) ! String {
+        if digest.len() != 64 or receipt.is_empty() or receipt.len() > MAX_RECORD {
+            fail String("invalid recovery receipt size")
+        }
+        let old = try self.lookup(owner, key) else fail String("missing recovery intent")
+        if old.digest != digest { fail String("recovery request conflict") }
+        if let prior = old.receipt {
+            if prior != receipt { fail String("recovery receipt conflict") }
+            return
+        }
+        try write_row(self.db, "UPDATE operations SET receipt=? WHERE owner=? AND name=? AND digest=? AND receipt IS NULL",
+            [Value.Blob(receipt.copy()), Value.Text(owner.copy()), Value.Text(key.copy()), Value.Text(old.digest.copy())])
+    }
+}
+
+// Step through rows rather than asking SQLite to materialize up to 256 four-megabyte blobs.
+fn fill(stmt: Statement, page: mut Page, limit: usize) ! String {
+    if let err(_) = stmt.bind_all([Value.Int(page.through), Value.Int(i64.wrap(limit))]) {
+        fail String("cannot bind history page")
+    }
+    var bytes = 0usize
+    loop {
+        match stmt.step() {
+            err(_) => fail String("cannot read recovery history"),
+            ok(false) => {
+                if page.rows.is_empty() { fail String("missing recovery history") }
+                return
+            },
+            ok(true) => {},
+        }
+        let id = try number(stmt.value(0))
+        let session = try number(stmt.value(1))
+        let size = try number(stmt.value(2))
+        if id <= page.through or id > page.tail or session <= 0 or size < -1 or size == 0 or size > i64.wrap(MAX_RECORD) {
+            fail String("invalid recovery history row")
+        }
+        if id != page.through + 1 or size == -1 {
+            if page.rows.is_empty() {
+                page.through = if size == -1 { id } else { id - 1 }
+                page.missed = MISSED_UNKNOWN
+            }
+            return
+        }
+        if bytes > 0 and bytes + usize.wrap(size) > PAGE_BYTES { return }
+        let Value.Blob(data) = stmt.value(3) else fail String("invalid history data")
+        if data.len() != usize.wrap(size) { fail String("invalid history length") }
+        bytes += data.len()
+        page.rows.push(Record { id: id, session: session, data: data })
+        page.through = id
+        if bytes >= PAGE_BYTES { return }
+    }
+}

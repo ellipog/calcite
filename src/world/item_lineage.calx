@@ -1,0 +1,1034 @@
+/// Per-world quantity accounting for confirmed death drops. A ground stack can contain
+/// contributions from several deaths and units that never belonged to a recorded death.
+/// An observed handoff ends eligibility. There is no search for similar stacks elsewhere.
+module world.item_lineage
+
+import java.uuid.{Uuid}
+import nbt.tag.{Tag}
+import world.pos.{BlockPos}
+import world.world_causes.{CAUSE_HOPPER, CAUSE_MOB, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_COMMAND}
+
+const MAX_SOURCES: usize = 2048
+const MAX_EDGES: usize = 8192
+const MAX_STACK_BYTES: usize = 8388608
+const MAX_PAGE: i32 = 128
+
+/// ItemNote also goes to ordinary world watchers. This side information stays on the server.
+pub enum DropAction {
+    Unknown,
+    Join,
+    Take,
+    Despawn,
+    Destroy,
+    Portal,
+    Unload,
+    Change,
+}
+
+pub struct DropGain {
+    pub area: String
+    pub slot: i32
+    pub amount: i32
+}
+
+/// A fox drops all but one, and a piglin may eat what it picked up. Count only what
+/// reached the recipient's actual slots. An unobserved transformation is not a loss.
+pub fn drop_gains(stack: Tag, area: str, before: List<Tag?>, after: List<Tag?>) -> List<DropGain> {
+    var out = List<DropGain>()
+    if before.len() != after.len() or before.len() > 64 { return out }
+    let expected = variant(stack)
+    for slot in 0..before.len() {
+        let now = after[slot] else continue
+        let have = count_matching(now, expected)
+        if have == 0 { continue }
+        let old = if let held = before[slot] { count_matching(held, expected) } else { 0 }
+        if have > old { out.push(DropGain { area: String(area), slot: i32.wrap(slot), amount: have - old }) }
+    }
+    return out
+}
+
+/// The pickup path snapshots menu slots 9 through 45. Publish the same
+/// indices as the owner's inventory history, including the offhand at 40.
+pub fn player_gains(stack: Tag, before: List<Tag?>, after: List<Tag?>) -> List<DropGain> {
+    if before.len() != 37 { return List<DropGain>() }
+    var gains = drop_gains(stack, "slots", before, after)
+    for n in 0..gains.len() {
+        let k = gains[n].slot
+        gains[n].slot = if k < 27 { k + 9 } else if k < 36 { k - 27 } else { 40 }
+    }
+    return gains
+}
+
+pub struct DropMove {
+    pub gains: List<DropGain>? = none
+    pub action: DropAction = DropAction.Unknown
+    pub entity: i32 = 0
+    pub before: i32 = 0
+    pub target: i32 = 0
+    pub held: i32 = 0
+    pub internal: bool = false
+}
+
+struct Source {
+    death: i64
+    slot: i32
+    owner: (i64, i64)
+    item: (i64, i64)
+    variant: Tag
+    original: i32
+    ground: i32
+    can_spill: bool
+    settled: bool = false
+    blocked: bool = false
+    transferred: i32 = 0
+    unknown: i32 = 0
+    destroyed: i32 = 0
+    saving: i32 = 0
+    durable: i32 = 0
+    claimed: i32 = 0
+}
+
+impl Source {
+    fn eligible(self) -> i32 {
+        if not self.settled or self.blocked or self.ground != 0 or self.unknown != 0 or self.claimed != 0 { return 0 }
+        if self.durable != self.destroyed or self.original != self.destroyed + self.transferred { return 0 }
+        return self.durable
+    }
+}
+
+// The difference between count and the sum of the parts is unrelated to the recorded drops.
+struct Ground {
+    entity: i32
+    count: i32
+    // Source, quantity and whether this contribution was already transferred.
+    // Keep both groups distinct even if they came from the same death and slot.
+    parts: List<(usize, i32, bool)> = List<(usize, i32, bool)>()
+}
+
+impl Ground {
+    fn add(mut self, index: usize, amount: i32, transferred: bool) {
+        if amount <= 0 { return }
+        for k in 0..self.parts.len() {
+            if self.parts[k].0 == index and self.parts[k].2 == transferred {
+                self.parts[k] = (index, self.parts[k].1 + amount, transferred)
+                return
+            }
+        }
+        self.parts.push((index, amount, transferred))
+    }
+}
+
+// A handoff is observational only. It can follow a committed click but can never
+// return a player's property (or something it turns into) to the recoverable pool.
+struct Handoff {
+    index: usize
+    item: (i64, i64)
+    actor: (i64, i64)
+    units: i32
+    count: i32
+    area: String = ""
+    slot: i32 = -1
+    session: i64 = 0
+    debit: i64 = 0
+    pending: String = ""
+    // Only a direct measured pickup or its own next committed use can issue this stamp.
+    first_slot: i32 = -1
+    use_stamp: u64 = 0
+}
+
+// A whole ground stack written into a previously empty hopper. The write
+// precedes the item note. Only the matching note can confirm this observation.
+pub struct HopperShare {
+    index: usize
+    item: (i64, i64)
+    pub units: i32
+    pub ticker: u64
+    pub made: i64?
+    confirmed: bool = false
+}
+
+struct Destination {
+    holder: String
+    area: String
+    slot: i32
+    count: i32
+    increase: i32
+}
+
+struct Hop {
+    destination: BlockPos? = none
+    event: i64
+    transaction: String
+    from_area: String
+    from_slot: i32
+    holder: String = ""
+    area: String = ""
+    slot: i32 = -1
+}
+
+fn count_matching(stack: Tag, expected: Tag) -> i32 {
+    let count = quantity(stack)
+    return if count > 0 and variant(stack).java_equals(expected) { count } else { 0 }
+}
+
+fn tracked_area(area: String) -> bool {
+    return area == "slots" or area == "cursor" or area == "ender"
+}
+
+fn plain_click(reason: String, menu: String) -> bool {
+    if reason == "swap_hands" { return true }
+    if reason != "quick_move" and reason != "click" and reason != "swap" and reason != "drag" and reason != "collect" { return false }
+    return menu == "inventory" or menu.starts_with("minecraft:generic_") or menu == "minecraft:hopper" or menu == "minecraft:shulker_box"
+}
+
+struct Edge {
+    hop: Hop? = none
+    after_transfer: bool = false
+    gains: List<DropGain> = List<DropGain>()
+    source: usize
+    action: String
+    item: (i64, i64)
+    amount: i32
+    tick: i64
+    cause: i32 = 0
+    actor: (i64, i64)? = none
+    to: (i64, i64)? = none
+    at: (i32, i32, i32)? = none
+    ground: i32 = 0
+    transferred: i32 = 0
+    unknown: i32 = 0
+    destroyed: i32 = 0
+    eligible: i32 = 0
+    claimed: i32 = 0
+}
+
+fn identity(id: (i64, i64)) -> Tag {
+    return Tag.Str(Uuid.new(id.0, id.1).to_string())
+}
+
+fn quantity(stack: Tag) -> i32 {
+    let Tag.Compound(fields) = stack else return 0
+    let Tag.Str(name) = fields.find("id") else return 0
+    if name.is_empty() or name == "minecraft:air" { return 0 }
+    let value = fields.find("count") else return 1
+    let Tag.Int(n) = value else return 0
+    return if n > 0 and n <= 99 { n } else { 0 }
+}
+
+// Removing the ground entity proves nothing about contents held by a plugin.
+// Keep the row for inspection, but grant no automatic replacement for a
+// container or an opaque item, even if it despawned without spilling.
+fn independent_drop(stack: Tag) -> bool {
+    let Tag.Compound(data) = stack else return false
+    let Tag.Str(name) = data.find("id") else return false
+    if not name.starts_with("minecraft:") { return false }
+    let values = data.find("components") else return true
+    let Tag.Compound(parts) = values else return false
+    return not parts.contains("minecraft:container_loot") and not parts.contains("minecraft:block_entity_data") and
+        not parts.contains("minecraft:container") and not parts.contains("minecraft:bundle_contents") and
+        not parts.contains("minecraft:charged_projectiles") and not parts.contains("minecraft:use_remainder")
+}
+
+// Ignore only quantity. Components, marks and any other data must all match.
+fn variant(stack: Tag) -> Tag {
+    let Tag.Compound(fields) = stack else return Tag.End
+    var data = fields.copy()
+    _ = data.remove("count")
+    return Tag.Compound(data)
+}
+
+/// In-memory eligibility is never reconstructed from a replay. A crash, loss of a watcher,
+/// overflow or world replacement can leave history to inspect but cannot grant another claim.
+pub struct ItemLineage {
+    pub enabled: bool = false
+    pub read_only: bool = false
+    hopper_links: Map<i64, HopperShare> = Map<i64, HopperShare>()
+    hands: Map<String, List<Handoff>> = Map<String, List<Handoff>>()
+    pub epoch: i64 = 0
+    pub world: String = ""
+    sources: List<Source> = List<Source>()
+    index: Map<(i64, i32), usize> = Map<(i64, i32), usize>()
+    ground: Map<(i64, i64), Ground> = Map<(i64, i64), Ground>()
+    seen: Set<(i64, i64)> = Set<(i64, i64)>()
+    rows: List<Edge> = List<Edge>()
+    published: usize = 0
+    bytes: usize = 0
+    clock: i64 = 0
+    interrupted: bool = false
+    gap_pending: bool = false
+}
+
+impl ItemLineage {
+    pub fn gap(mut self) {
+        self = ItemLineage { enabled: self.enabled, read_only: true, epoch: self.epoch, world: self.world.copy(), clock: self.clock, interrupted: true, gap_pending: true }
+    }
+
+    pub fn take_gap(mut self) -> Tag? {
+        if not self.gap_pending { return none }
+        self.gap_pending = false
+        var data = self.header()
+        data.insert(String("reason"), Tag.Str(String("item_lineage")))
+        data.insert(String("tick"), Tag.Long(self.clock))
+        return some(Tag.Compound(data))
+    }
+
+    fn header(self) -> JavaHashMap<String, Tag> {
+        var data = JavaHashMap<String, Tag>()
+        data.insert(String("world"), Tag.Str(self.world.copy()))
+        data.insert(String("epoch"), Tag.Long(self.epoch))
+        return data
+    }
+
+    fn emit(mut self, event: own Edge) {
+        var e = event
+        let i = e.source
+        e.ground = self.sources[i].ground
+        e.transferred = self.sources[i].transferred
+        e.unknown = self.sources[i].unknown
+        e.destroyed = self.sources[i].destroyed
+        e.eligible = if self.read_only { 0 } else { self.sources[i].eligible() }
+        e.claimed = self.sources[i].claimed
+        self.rows.push(e)
+    }
+
+    fn record(self, e: Edge) -> Tag {
+        let i = e.source
+        var data = self.header()
+        data.insert(String("death"), Tag.Long(self.sources[i].death))
+        data.insert(String("slot"), Tag.Int(self.sources[i].slot))
+        data.insert(String("owner"), identity(self.sources[i].owner))
+        data.insert(String("item"), identity(e.item))
+        data.insert(String("action"), Tag.Str(e.action.copy()))
+        data.insert(String("amount"), Tag.Int(e.amount))
+        data.insert(String("original"), Tag.Int(self.sources[i].original))
+        data.insert(String("ground"), Tag.Int(e.ground))
+        data.insert(String("transferred"), Tag.Int(e.transferred))
+        data.insert(String("unknown"), Tag.Int(e.unknown))
+        data.insert(String("destroyed"), Tag.Int(e.destroyed))
+        data.insert(String("eligible"), Tag.Int(e.eligible))
+        data.insert(String("claimed"), Tag.Int(e.claimed))
+        data.insert(String("tick"), Tag.Long(e.tick))
+        data.insert(String("cause"), Tag.Int(e.cause))
+        if e.after_transfer { data.insert(String("after_transfer"), Tag.Byte(1i8)) }
+        if not e.gains.is_empty() {
+            var slots = List<Tag>()
+            for gain in e.gains {
+                var cell = JavaHashMap<String, Tag>()
+                cell.insert(String("area"), Tag.Str(gain.area.copy()))
+                cell.insert(String("slot"), Tag.Int(gain.slot))
+                cell.insert(String("amount"), Tag.Int(gain.amount))
+                slots.push(Tag.Compound(cell))
+            }
+            data.insert(String("gains"), Tag.List(slots))
+        }
+        if let hop = e.hop {
+            if let target = hop.destination {
+                data.insert(String("to_x"), Tag.Int(target.x))
+                data.insert(String("to_y"), Tag.Int(target.y))
+                data.insert(String("to_z"), Tag.Int(target.z))
+                data.insert(String("holder_kind"), Tag.Str(hop.holder.copy()))
+            } else {
+                data.insert(String("inventory_event"), Tag.Long(hop.event))
+                data.insert(String("transaction"), Tag.Str(hop.transaction.copy()))
+            }
+            data.insert(String("from_area"), Tag.Str(hop.from_area.copy()))
+            data.insert(String("from_slot"), Tag.Int(hop.from_slot))
+            if hop.slot >= 0 {
+                if hop.destination == none { data.insert(String("holder"), Tag.Str(hop.holder.copy())) }
+                data.insert(String("area"), Tag.Str(hop.area.copy()))
+                data.insert(String("into_slot"), Tag.Int(hop.slot))
+            }
+        }
+        if let actor = e.actor { data.insert(String("actor"), identity(actor)) }
+        if let to = e.to { data.insert(String("to"), identity(to)) }
+        if let (x, y, z) = e.at {
+            data.insert(String("x"), Tag.Int(x))
+            data.insert(String("y"), Tag.Int(y))
+            data.insert(String("z"), Tag.Int(z))
+        }
+        return Tag.Compound(data)
+    }
+
+    pub fn next_record(mut self, tick: i64) -> Tag? {
+        self.clock = tick
+        if self.published >= self.rows.len() { return none }
+        let n = self.published
+        self.published += 1
+        return some(self.record(self.rows[n]))
+    }
+
+    pub fn page(self, death: i64, from: i32, limit: i32) -> Tag {
+        var data = self.header()
+        data.insert(String("death"), Tag.Long(death))
+        var rows = List<Tag>()
+        var cursor = 0
+        var more = false
+        var status = String("ok")
+        if not self.enabled {
+            status = String("unavailable")
+        } else if death <= 0 or from < 0 or limit < 1 or limit > MAX_PAGE {
+            status = String("invalid")
+        } else {
+            for e in self.rows {
+                if self.sources[e.source].death != death { continue }
+                if cursor >= from {
+                    if rows.len() >= usize.wrap(limit) {
+                        more = true
+                        break
+                    }
+                    rows.push(self.record(e))
+                }
+                cursor += 1
+            }
+            if cursor == 0 {
+                status = if self.interrupted { String("gap") } else { String("unknown") }
+            } else if cursor < from {
+                status = String("invalid")
+            } else if self.read_only {
+                status = String("gap")
+            }
+        }
+        data.insert(String("status"), Tag.Str(status))
+        data.insert(String("next"), Tag.Int(cursor))
+        data.insert(String("more"), Tag.Byte(if more { 1i8 } else { 0i8 }))
+        data.insert(String("rows"), Tag.List(rows))
+        return Tag.Compound(data)
+    }
+
+    // A prior link matters even after a pickup or a loss emptied the ground row.
+    pub fn unrelated_item(self, uuid: (i64, i64), epoch: i64) -> bool {
+        return self.enabled and self.epoch == epoch and not self.interrupted and not self.read_only and
+            not self.seen.contains(uuid) and not self.ground.contains(uuid)
+    }
+
+    pub fn tracks(self, uuid: (i64, i64)) -> bool {
+        return self.enabled and self.ground.contains(uuid)
+    }
+
+    pub fn made(mut self, uuid: (i64, i64)) {
+        if self.enabled and self.seen.contains(uuid) { self.gap() }
+    }
+
+    /// Only called after insertion and an exact match back to the pre-loss slot.
+    pub fn dropped(mut self, death: i64, slot: i32, owner: (i64, i64), uuid: (i64, i64), entity: i32, stack: Tag, can_spill: bool, tick: i64) {
+        if not self.enabled { return }
+        self.clock = tick
+        let n = quantity(stack)
+        if death <= 0 or slot < 0 or slot > 40 or n <= 0 or entity <= 0 or uuid == (0i64, 0i64) or owner == (0i64, 0i64) or
+            self.index.contains((death, slot)) or self.seen.contains(uuid) {
+            self.gap()
+            return
+        }
+        var encoded = List<u8>()
+        if let err(_) = stack.write_any(mut encoded) {
+            self.gap()
+            return
+        }
+        if self.sources.len() >= MAX_SOURCES or self.rows.len() >= MAX_EDGES or self.bytes + encoded.len() > MAX_STACK_BYTES {
+            self.gap()
+            return
+        }
+        self.bytes += encoded.len()
+        let index = self.sources.len()
+        self.sources.push(Source { death: death, slot: slot, owner: owner, item: uuid, original: n, ground: n, variant: variant(stack),
+            can_spill: can_spill, blocked: can_spill or not independent_drop(stack) })
+        self.index.insert((death, slot), index)
+        self.seen.insert(uuid)
+        self.ground.insert(uuid, Ground { entity: entity, count: n, parts: [(index, n, false)] })
+        self.emit(Edge { source: index, action: String("drop"), amount: n, item: uuid, tick: tick })
+    }
+
+    fn matches(self, group: Ground, id: i32, n: i32, stack: Tag) -> bool {
+        if group.entity != id or group.count != n { return false }
+        var left = n
+        let value = variant(stack)
+        for (index, amount, _) in group.parts {
+            if amount <= 0 or amount > left or not self.sources[index].variant.java_equals(value) { return false }
+            left -= amount
+        }
+        return true
+    }
+
+    fn lose(mut self, uuid: (i64, i64), action: str, tick: i64, cause: i32, at: (i32, i32, i32)) {
+        let group = self.ground.remove(uuid) else return
+        if self.rows.len() + group.parts.len() > MAX_EDGES {
+            self.gap()
+            return
+        }
+        for (index, amount, transferred) in group.parts {
+            if not transferred {
+                self.sources[index].ground -= amount
+                self.sources[index].unknown += amount
+            }
+            self.emit(Edge { source: index, action: String(action), amount: amount, item: uuid, tick: tick, cause: cause,
+                at: some(at), after_transfer: transferred })
+        }
+    }
+
+    /// Both sides of a merge use their actual quantities before the write. The already present
+    /// part of an untracked target never becomes a contribution from a death.
+    pub fn observe(mut self, step: DropMove, uuid: (i64, i64), other: (i64, i64), stack: Tag, tick: i64, cause: i32, actor: (i64, i64)?, at: (i32, i32, i32)) {
+        let joining = step.action == DropAction.Join
+        if not self.tracks(uuid) and not (joining and self.tracks(other)) { return }
+        self.clock = tick
+        if step.action == DropAction.Unload {
+            self.lose(uuid, "unload", tick, cause, at)
+            return
+        }
+        if step.action == DropAction.Portal {
+            self.lose(uuid, "portal", tick, cause, at)
+            return
+        }
+        if step.action == DropAction.Change {
+            self.lose(uuid, "changed", tick, cause, at)
+            return
+        }
+        let moved = quantity(stack)
+        let before = step.before
+        if moved == 0 or moved > before or before > 99 or (not joining and step.action != DropAction.Take and before != moved) {
+            self.lose(uuid, "unknown", tick, cause, at)
+            if joining { self.lose(other, "unknown", tick, cause, at) }
+            return
+        }
+        if joining and (other == uuid or step.held <= 0 or step.held > 99 - moved or step.target == step.entity) {
+            self.lose(uuid, "unknown", tick, cause, at)
+            self.lose(other, "unknown", tick, cause, at)
+            return
+        }
+        if (self.tracks(uuid) and not self.matches(self.ground[uuid], step.entity, before, stack)) or
+            (joining and self.tracks(other) and not self.matches(self.ground[other], step.target, step.held, stack)) {
+            self.lose(uuid, "changed", tick, cause, at)
+            if joining { self.lose(other, "changed", tick, cause, at) }
+            return
+        }
+        let source = self.ground.remove(uuid) ?? Ground { entity: step.entity, count: before }
+        if self.rows.len() + source.parts.len() * 3 > MAX_EDGES {
+            self.gap()
+            return
+        }
+        let left = before - moved
+        var rest = Ground { entity: step.entity, count: left }
+        var target = Ground { entity: step.target, count: step.held }
+        if joining {
+            if let existing = self.ground.remove(other) { target = existing }
+            target.count += moved
+        }
+        for (index, units, transferred) in source.parts {
+            // There is no order within a mixed stack. Only the amounts forced to each side
+            // by its capacity can be attributed. The remainder stays visible as ambiguous.
+            let sent = (units - left).max(0)
+            let kept = (units - moved).max(0)
+            let uncertain = units - sent - kept
+            rest.add(index, kept, transferred)
+            var edge = Edge { source: index, item: uuid, after_transfer: transferred, action: String("unknown"), amount: sent, tick: tick, cause: cause, actor: actor, at: some(at) }
+            if joining { edge.to = some(other) }
+            if uncertain > 0 {
+                if not transferred {
+                    self.sources[index].ground -= uncertain
+                    self.sources[index].unknown += uncertain
+                }
+                var split = edge.copy()
+                split.action = String("ambiguous")
+                split.amount = uncertain
+                self.emit(split)
+            }
+            if sent <= 0 { continue }
+            if joining {
+                edge.action = String("merge")
+                target.add(index, sent, transferred)
+            } else {
+                if not transferred { self.sources[index].ground -= sent }
+                if step.action == DropAction.Take and ((cause == CAUSE_PLAYER and actor != none) or cause == CAUSE_HOPPER or (cause == CAUSE_MOB and actor != none)) {
+                    edge.action = if cause == CAUSE_PLAYER { String("pickup") } else if cause == CAUSE_HOPPER { String("hopper") } else { String("mob") }
+                    var received = sent
+                    if let gains = step.gains {
+                        var measured = 0
+                        for gain in gains {
+                            measured += gain.amount
+                            let certain = (sent - (moved - gain.amount)).max(0)
+                            if certain > 0 { edge.gains.push(DropGain { area: gain.area.copy(), slot: gain.slot, amount: certain }) }
+                        }
+                        received = if measured > moved { 0 } else { (sent - (moved - measured)).max(0) }
+                    }
+                    if not transferred { self.sources[index].transferred += received }
+                    if received < sent {
+                        if not transferred { self.sources[index].unknown += sent - received }
+                        self.emit(Edge { source: index, after_transfer: transferred, action: String("unknown"), item: uuid, amount: sent - received,
+                            tick: tick, cause: cause, actor: actor, at: some(at) })
+                        if received == 0 { continue }
+                        edge.amount = received
+                    }
+                    if cause == CAUSE_HOPPER and actor == none and not transferred and received == before and sent == moved and left == 0 {
+                        self.confirm_hopper(at, uuid, index, received, edge.gains)
+                    }
+                    if cause == CAUSE_PLAYER and received == sent {
+                        if let who = actor {
+                            var first_slot = -1
+                            if not transferred and sent == moved and edge.gains.len() == 1 and
+                                edge.gains[0].area == "slots" and edge.gains[0].amount == sent {
+                                first_slot = edge.gains[0].slot
+                            }
+                            self.keep_hand(Handoff { index: index, item: uuid, actor: who, units: sent, count: moved, first_slot: first_slot })
+                        }
+                    }
+                } else if (step.action == DropAction.Despawn or (step.action == DropAction.Destroy and not self.sources[index].can_spill)) and cause != CAUSE_PLUGIN and cause != CAUSE_COMMAND {
+                    edge.action = if step.action == DropAction.Despawn { String("despawn") } else { String("destroyed") }
+                    if not transferred { self.sources[index].destroyed += sent }
+                } else if not transferred {
+                    self.sources[index].unknown += sent
+                }
+            }
+            self.emit(edge)
+        }
+        if not rest.parts.is_empty() { self.ground.insert(uuid, rest) }
+        if joining and not target.parts.is_empty() {
+            self.seen.insert(other)
+            self.ground.insert(other, target)
+        }
+    }
+
+    pub fn watched_hoppers(self) -> bool { return not self.hopper_links.is_empty() }
+
+    pub fn forget_hopper(mut self, p: i64) {
+        if not self.hopper_links.is_empty() { _ = self.hopper_links.remove(p) }
+    }
+
+    pub fn forget_hoppers(mut self) { self.hopper_links.clear() }
+
+    // No slot search. The actual container write identified the entity. Its
+    // count must all belong to one known source, even before the take arrives.
+    pub fn stored_drop(mut self, p: i64, ticker: u64, made: i64?, item: (i64, i64), stack: Tag) {
+        if not self.enabled or self.read_only or ticker == 0 or self.hopper_links.len() >= MAX_SOURCES { return }
+        if not self.ground.contains(item) or self.ground[item].parts.len() != 1 { return }
+        let (i, n, transferred) = self.ground[item].parts[0]
+        if transferred or n <= 0 or n != self.ground[item].count or n != count_matching(stack, self.sources[i].variant) { return }
+        if let Tag.Compound(data) = self.sources[i].variant {
+            if data.len() != 1 or not data.contains("id") { return }
+        } else { return }
+        self.hopper_links.insert(p, HopperShare { index: i, item: item, ticker: ticker, made: made, units: n })
+    }
+
+    fn confirm_hopper(mut self, at: (i32, i32, i32), item: (i64, i64), index: usize, n: i32, gains: List<DropGain>) {
+        if self.hopper_links.is_empty() or gains.len() != 1 { return }
+        if gains[0].area != "container" or gains[0].slot != 0 or gains[0].amount != n { return }
+        let p = BlockPos { x: at.0, y: at.1, z: at.2 }.pack()
+        if not self.hopper_links.contains(p) { return }
+        if self.hopper_links[p].item == item and self.hopper_links[p].index == index and self.hopper_links[p].units == n {
+            self.hopper_links[p].confirmed = true
+        }
+    }
+
+    pub fn take_hopper_link(mut self, p: i64) -> HopperShare? {
+        let link = self.hopper_links.remove(p) else return none
+        if not self.enabled or self.read_only or not link.confirmed { return none }
+        return some(link)
+    }
+
+    pub fn hopper_matches(self, link: HopperShare, id: String) -> bool {
+        if link.index >= self.sources.len() or not link.confirmed { return false }
+        let Tag.Compound(data) = self.sources[link.index].variant else return false
+        let Tag.Str(name) = data.find("id") else return false
+        return name == id
+    }
+
+    // Only an observation. A subsequent transfer must never re-debit the
+    // ground item or entitle anyone to recover what reached the hopper.
+    pub fn hopper_sent(mut self, link: HopperShare, from: BlockPos, into: BlockPos, kind: String, tick: i64) {
+        if not self.enabled or self.read_only or link.index >= self.sources.len() or not link.confirmed or link.units < 1 { return }
+        if self.rows.len() >= MAX_EDGES {
+            self.gap()
+            return
+        }
+        let hop = Hop { event: 0, transaction: String(), from_area: String("container"), from_slot: 0,
+            destination: some(into), holder: kind.copy(), area: String("container"), slot: 0 }
+        self.emit(Edge { source: link.index, action: String("hopper_push"), amount: 1, after_transfer: true,
+            item: link.item, tick: tick, cause: CAUSE_HOPPER, at: some((from.x, from.y, from.z)), hop: some(hop) })
+        if link.units > 1 {
+            var rest = link
+            rest.units -= 1
+            self.hopper_links.insert(from.pack(), rest)
+        }
+    }
+
+    fn keep_hand(mut self, held: own Handoff) {
+        let who = Uuid.new(held.actor.0, held.actor.1).to_string()
+        if not self.hands.contains(who) { self.hands.insert(who.copy(), List<Handoff>()) }
+        self.hands[who].push(held)
+    }
+
+    fn unlinked(mut self, held: Handoff, event: i64, transaction: String) {
+        let hop = Hop { event: event, transaction: transaction.copy(), from_area: held.area.copy(), from_slot: held.slot }
+        let tick = self.clock
+        self.emit(Edge { source: held.index, action: String("unlinked"), item: held.item, amount: held.units, tick: tick, actor: some(held.actor), hop: some(hop) })
+    }
+
+    pub fn forget_holder(mut self, uuid: String) {
+        let previous = self.hands.remove(uuid) else return
+        if self.rows.len() + previous.len() > MAX_EDGES {
+            self.gap()
+            return
+        }
+        for held in previous { self.unlinked(held, 0, String()) }
+    }
+
+    /// This is called after an actual player commit. Require a fresh session, one debit and
+    /// balanced credits of that exact variant. Crafting, trades, plugin rewrites and gaps
+    /// terminate the chain. A shared container is an observed destination, not a new claim.
+    pub fn inventory(mut self, row: JavaHashMap<String, Tag>, hand_mark: (i32, u64, u64)? = none) {
+        if self.hands.is_empty() { return }
+        let Tag.Str(uuid) = row.find("uuid") else return
+        if not self.hands.contains(uuid) { return }
+        let Tag.Str(world) = row.find("world") else {
+            self.forget_holder(uuid)
+            return
+        }
+        let Tag.Long(session) = row.find("session") else {
+            self.forget_holder(uuid)
+            return
+        }
+        let Tag.Long(event) = row.find("event_id") else {
+            self.forget_holder(uuid)
+            return
+        }
+        let Tag.Str(transaction) = row.find("transaction") else {
+            self.forget_holder(uuid)
+            return
+        }
+        let Tag.Str(reason) = row.find("reason") else {
+            self.forget_holder(uuid)
+            return
+        }
+        let Tag.Str(counterpart) = row.find("counterpart") else {
+            self.forget_holder(uuid)
+            return
+        }
+        let Tag.Str(menu) = row.find("menu") else {
+            self.forget_holder(uuid)
+            return
+        }
+        let Tag.List(writes) = row.find("changes") else {
+            self.forget_holder(uuid)
+            return
+        }
+        let Tag.List(peers) = row.find("counterparts") else {
+            self.forget_holder(uuid)
+            return
+        }
+        if world != self.world or session == 0 or writes.len() + peers.len() > 128 or transaction.len() > 256 {
+            self.forget_holder(uuid)
+            return
+        }
+        if let Tag.Long(tick) = row.find("tick") { self.clock = tick }
+        let previous = self.hands.remove(uuid) else return
+        var changes = writes.copy()
+        changes.extend(peers.copy())
+        if previous.len() > 128 {
+            self.hands.insert(uuid.copy(), previous)
+            self.forget_holder(uuid)
+            return
+        }
+        var verified: (i32, u64, u64)? = none
+        if hand_mark != none and self.enabled and not self.read_only and not self.interrupted and
+            writes.len() == 1 and peers.is_empty() and event > 0 and session > 0 and not transaction.is_empty() {
+            if let Tag.Str(actor) = row.find("actor") {
+                if actor == uuid { verified = hand_mark }
+            }
+        }
+        for held in previous {
+            if self.rows.len() + changes.len() + 1 > MAX_EDGES {
+                self.gap()
+                return
+            }
+            // A plugin can replace a stack and leave balanced changes.
+            if row.contains("editors") or not self.follow(held, uuid, session, event, transaction, reason, counterpart, menu, changes, verified) {
+                self.unlinked(held, event, transaction)
+            }
+        }
+    }
+
+    fn follow(mut self, held: Handoff, uuid: String, session: i64, event: i64, transaction: String,
+        reason: String, counterpart: String, menu: String, changes: List<Tag>, mark: (i32, u64, u64)?) -> bool {
+        if held.debit != 0 { return false }
+        let pickup = held.slot < 0
+        if pickup {
+            if reason != "pickup" or counterpart != Uuid.new(held.item.0, held.item.1).to_string() { return false }
+        } else if session != held.session { return false }
+        var found = pickup
+        var remaining = 0
+        var debits = 0
+        var credits = 0
+        var places = List<Destination>()
+        var origin = changes.len()
+        for n in 0..changes.len() {
+            let Tag.Compound(cell) = changes[n] else return false
+            let Tag.Str(holder) = cell.find("holder") else return false
+            let Tag.Str(area) = cell.find("area") else return false
+            let Tag.Int(slot) = cell.find("slot") else return false
+            let before = cell.find("before") else return false
+            let after = cell.find("after") else return false
+            if holder.len() > 256 or holder.starts_with("menu:") or area.len() > 32 or slot < 0 { return false }
+            let old = count_matching(before, self.sources[held.index].variant)
+            let now = count_matching(after, self.sources[held.index].variant)
+            if old > 0 or now > 0 {
+                if holder == uuid and not tracked_area(area) { return false }
+                if holder != uuid and area != "container" { return false }
+            }
+            if holder == uuid and area == held.area and slot == held.slot {
+                if found or old != held.count { return false }
+                found = true
+                origin = n
+                remaining = now
+            }
+            if old > now { debits += old - now }
+            if now > old {
+                credits += now - old
+                places.push(Destination { holder: holder.copy(), area: area.copy(), slot: slot, count: now, increase: now - old })
+            }
+        }
+        if not found {
+            self.keep_hand(held.copy())
+            return true
+        }
+        if not pickup {
+            if reason == "consume" {
+                // This stamp is private to the host, never inferred from a history label.
+                let (slot, was, now) = mark else return false
+                if slot != held.slot or held.area != "slots" or (slot >= 9 and slot != 40) or
+                    was == 0 or was != held.use_stamp or now <= was or held.units != held.count or
+                    debits != 1 or credits != 0 or remaining != held.count - 1 { return false }
+                if remaining == 0 {
+                    let Tag.Compound(cell) = changes[origin] else return false
+                    let Tag.Compound(empty) = cell.find("after") else return false
+                    if not empty.is_empty() { return false }
+                } else {
+                    var rest = held.copy()
+                    rest.count = remaining
+                    rest.units = remaining
+                    rest.use_stamp = now
+                    self.keep_hand(rest)
+                }
+                let hop = Hop { event: event, transaction: transaction.copy(), from_area: held.area.copy(), from_slot: held.slot }
+                let tick = self.clock
+                self.emit(Edge { source: held.index, action: String("consumed"), item: held.item, amount: 1, tick: tick,
+                    after_transfer: true, cause: CAUSE_PLAYER, actor: some(held.actor), hop: some(hop) })
+                return true
+            }
+            if reason == "drop" {
+                if held.area != "slots" or held.slot > 8 or credits != 0 or event <= 0 or transaction != "action:{event}" or
+                    remaining >= held.count or debits != held.count - remaining { return false }
+                let kept = (held.units - debits).max(0)
+                let sent = (held.units - remaining).max(0)
+                if kept > 0 {
+                    var rest = held.copy()
+                    rest.count = remaining
+                    rest.units = kept
+                    self.keep_hand(rest)
+                }
+                if sent > 0 {
+                    var pending = held.copy()
+                    pending.debit = event
+                    pending.pending = transaction.copy()
+                    pending.units = sent
+                    pending.count = debits
+                    self.keep_hand(pending)
+                }
+                if kept + sent < held.units {
+                    var uncertain = held.copy()
+                    uncertain.units -= kept + sent
+                    self.unlinked(uncertain, event, transaction)
+                }
+                return true
+            }
+            if not plain_click(reason, menu) and reason != "pickup" { return false }
+            if reason == "swap" or reason == "swap_hands" {
+                // Two equal variants with different counts exchange whole stacks.
+                // Net gains alone would assign part of each to the wrong owner.
+                if changes.len() != 2 or origin >= 2 { return false }
+                let Tag.Compound(a) = changes[origin] else return false
+                let Tag.Compound(b) = changes[1usize - origin] else return false
+                if not a["before"].java_equals(b["after"]) or not a["after"].java_equals(b["before"]) { return false }
+                let Tag.Str(holder) = b.find("holder") else return false
+                let Tag.Str(area) = b.find("area") else return false
+                let Tag.Int(slot) = b.find("slot") else return false
+                let key_a = held.area == "slots" and (held.slot < 9 or held.slot == 40)
+                let key_b = holder == uuid and area == "slots" and (slot < 9 or slot == 40)
+                if not key_a and not key_b { return false }
+                if reason == "swap_hands" and (not key_a or not key_b or (held.slot != 40 and slot != 40)) { return false }
+                remaining = 0
+                credits = held.count
+                debits = held.count
+                places.clear()
+                places.push(Destination { holder: holder.copy(), area: area.copy(), slot: slot, count: held.count, increase: held.count })
+            }
+            if remaining > held.count {
+                var present = held.copy()
+                present.count = remaining
+                self.keep_hand(present)
+                return true
+            }
+            if reason == "pickup" or remaining >= held.count or debits != held.count - remaining { return false }
+        } else if debits != 0 { return false }
+        if credits != held.count - remaining { return false }
+        let kept = (held.units - credits).max(0)
+        if kept > 0 {
+            var rest = held.copy()
+            rest.units = kept
+            rest.count = remaining
+            self.keep_hand(rest)
+        }
+        var lost = held.units - kept
+        for place in places {
+            let units = (held.units - (held.count - place.increase)).max(0)
+            if units == 0 { continue }
+            lost -= units
+            let hop = Hop { event: event, transaction: transaction.copy(), from_area: held.area.copy(), from_slot: held.slot,
+                holder: place.holder.copy(), area: place.area.copy(), slot: place.slot }
+            let action = if pickup { String("received") } else { String("moved") }
+            let tick = self.clock
+            self.emit(Edge { source: held.index, action: action, item: held.item, amount: units, tick: tick,
+                cause: CAUSE_PLAYER, actor: some(held.actor), hop: some(hop) })
+            if place.holder == uuid and tracked_area(place.area) {
+                var stamp = 0u64
+                if let (slot, was, now) = mark {
+                    if pickup and was == 0 and place.area == "slots" and slot == held.first_slot and slot == place.slot and
+                        units == place.count and units == held.count and units == place.increase { stamp = now }
+                }
+                self.keep_hand(Handoff { index: held.index, item: held.item, actor: held.actor, units: units,
+                    count: place.count, area: place.area.copy(), slot: place.slot, session: session, use_stamp: stamp })
+            }
+        }
+        if lost > 0 {
+            var missing = held.copy()
+            missing.units = lost
+            self.unlinked(missing, event, transaction)
+        }
+        return true
+    }
+
+    /// The inventory debit alone does not prove insertion. Pair the next receipt
+    /// by actor, transaction, source slot, exact stack and the new ground UUID.
+    pub fn redrop(mut self, row: JavaHashMap<String, Tag>, item: (i64, i64), id: i32) {
+        if self.hands.is_empty() or id <= 0 or item == (0i64, 0i64) or self.seen.contains(item) { return }
+        let Tag.Str(uuid) = row.find("uuid") else return
+        if not self.hands.contains(uuid) { return }
+        let Tag.Str(world) = row.find("world") else return
+        let Tag.Str(actor) = row.find("actor") else return
+        let Tag.Str(transaction) = row.find("transaction") else return
+        let Tag.Str(status) = row.find("status") else return
+        let Tag.Str(reason) = row.find("reason") else return
+        let Tag.Int(slot) = row.find("slot") else return
+        let Tag.Long(event) = row.find("event_id") else return
+        let Tag.Str(spawned) = row.find("item_uuid") else return
+        let stack = row.find("stack") else return
+        if world != self.world or actor != uuid or status != "dropped" or reason != "hand" or
+            spawned != Uuid.new(item.0, item.1).to_string() { return }
+        let previous = self.hands.remove(uuid) else return
+        if self.rows.len() + previous.len() > MAX_EDGES {
+            self.gap()
+            return
+        }
+        if let Tag.Long(tick) = row.find("tick") { self.clock = tick }
+        var group = Ground { entity: id, count: quantity(stack) }
+        var left = group.count
+        for held in previous {
+            if held.debit == 0 {
+                self.keep_hand(held.copy())
+                continue
+            }
+            if event <= held.debit or held.pending != transaction or slot != held.slot or held.units > left or
+                held.count != count_matching(stack, self.sources[held.index].variant) {
+                self.unlinked(held, held.debit, held.pending)
+                continue
+            }
+            let hop = Hop { event: event, transaction: transaction.copy(), from_area: held.area.copy(), from_slot: held.slot }
+            group.add(held.index, held.units, true)
+            left -= held.units
+            let tick = self.clock
+            self.emit(Edge { source: held.index, action: String("redrop"), amount: held.units, item: held.item, after_transfer: true,
+                actor: some(held.actor), cause: CAUSE_PLAYER, tick: tick, to: some(item), hop: some(hop) })
+        }
+        if not group.parts.is_empty() {
+            self.seen.insert(item)
+            self.ground.insert(item, group)
+        }
+    }
+
+    pub fn contains_death(self, death: i64) -> bool {
+        if self.enabled and not self.sources.is_empty() {
+            for slot in 0..41 { if self.index.contains((death, slot)) { return true } }
+        }
+        return false
+    }
+
+    /// A successful respawn must settle any late returns before a removal can be saved
+    /// as eligible. A gap for that death cannot be undone by a later success callback.
+    pub fn settle(mut self, death: i64, success: bool, tick: i64) {
+        if not self.enabled or self.sources.is_empty() { return }
+        self.clock = tick
+        for slot in 0..41 {
+            let i = self.index.get((death, slot)) else continue
+            if not success { self.sources[i].blocked = true }
+            self.sources[i].settled = success and not self.sources[i].blocked
+        }
+    }
+
+    /// The save must include the removal, not merely finish after it. A non-flush save,
+    /// a failed sync or a replay of a successful save never crosses this fence.
+    pub fn saving(mut self) {
+        for i in 0..self.sources.len() {
+            if self.sources[i].settled { self.sources[i].saving = self.sources[i].destroyed }
+        }
+    }
+
+    pub fn saved(mut self, tick: i64) {
+        self.clock = tick
+        for i in 0..self.sources.len() {
+            let added = self.sources[i].saving - self.sources[i].durable
+            if added <= 0 { continue }
+            if self.rows.len() >= MAX_EDGES {
+                self.gap()
+                return
+            }
+            self.sources[i].durable += added
+            let item = self.sources[i].item
+            self.emit(Edge { source: i, action: String("durable"), item: item, amount: added, tick: tick })
+        }
+    }
+
+    pub fn proof(self, death: i64, slot: i32) -> i32 {
+        if not self.enabled or self.read_only { return 0 }
+        let i = self.index.get((death, slot)) else return 0
+        return self.sources[i].eligible()
+    }
+
+    pub fn can_claim(self, death: i64, slot: i32, owner: (i64, i64), stack: Tag) -> bool {
+        let amount = self.proof(death, slot)
+        if amount == 0 or amount != quantity(stack) { return false }
+        let i = self.index[(death, slot)]
+        return self.sources[i].owner == owner and self.sources[i].variant.java_equals(variant(stack))
+    }
+
+    /// The owner calls this at commit with no callback between the guards and the debit.
+    /// A failed player save does not turn a burned proof back into an available one.
+    pub fn claim_all(mut self, death: i64, owner: (i64, i64), entries: List<(i32, Tag)>) -> bool {
+        if entries.is_empty() or entries.len() > 41 or self.rows.len() + entries.len() > MAX_EDGES { return false }
+        var distinct = Set<i32>()
+        for (slot, stack) in entries {
+            if distinct.contains(slot) or not self.can_claim(death, slot, owner, stack) { return false }
+            distinct.insert(slot)
+        }
+        for (slot, stack) in entries {
+            let i = self.index[(death, slot)]
+            let amount = quantity(stack)
+            self.sources[i].claimed = amount
+            let item = self.sources[i].item
+            let tick = self.clock
+            self.emit(Edge { source: i, action: String("claimed"), item: item, amount: amount, tick: tick })
+        }
+        return true
+    }
+
+    pub fn claim(mut self, death: i64, slot: i32, owner: (i64, i64), stack: Tag) -> bool {
+        return self.claim_all(death, owner, [(slot, stack.copy())])
+    }
+}
