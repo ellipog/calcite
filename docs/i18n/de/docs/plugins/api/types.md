@@ -1359,6 +1359,29 @@ Warum sich eine Kreatur in `entity_convert` in eine andere verwandelt. Spätere 
 | `growth` | 6 | Eine Kaulquappe ist ausgewachsen. |
 | `shearing` | 7 | Eine Mooshroom wurde geschoren. |
 
+### UnleashCause
+
+Warum eine Entität in `entity_unleash` von der Leine kommt. Spätere Versionen können weitere Werte ergänzen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `player` | 0 | Der Spieler, der die Leine hält, hat sie losgelassen. |
+| `shears` | 1 | Ein Spieler oder ein Werfer hat sie mit einer Schere durchgeschnitten. |
+| `distance` | 2 | Sie ist zu weit von ihrem Halter entfernt. |
+| `holder_gone` | 3 | Ihr Halter ist gestorben, hat den Server verlassen, ist jetzt Zuschauer oder wurde entfernt. |
+| `firework` | 4 | Der Spieler, der sie hält, hat beim Gleiten eine Feuerwerksrakete benutzt. |
+| `boarding` | 5 | Sie ist in ein Boot oder eine Lore gestiegen. |
+
+### EquipSource
+
+Wie eine Kreatur in `entity_equip` an das kommt, was sie anlegt. Spätere Versionen können weitere Werte ergänzen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `picked_up` | 0 | Sie hebt es vom Boden auf. |
+| `player` | 1 | Ein Spieler gibt ihr den Gegenstand oder legt ihn ihr an, von Hand oder in ihrem Menü. |
+| `dispenser` | 2 | Ein Werfer legt ihn ihr an. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.

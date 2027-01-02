@@ -111,13 +111,13 @@ In diesem Modus erhalten Plugins, deren ID in `trusted-plugins` steht, diese Ber
 
 ## Versionen {#versions}
 
-Die aktuelle ABI-Version ist 1.192. Ein für `calcite_v1` kompiliertes Plugin lässt sich mit jeder Calcite-Version laden, die ABI-Hauptversion 1 verwendet. Der Server prüft nur die Hauptversion von `api_version`. Der Plugin-Store lehnt ein WASM-Plugin jedoch ab, wenn es Funktionen aufruft, die neuer sind als die angegebene `api_version`. Gib daher die Version an, in der die neueste von dir verwendete Funktion hinzugekommen ist. Nebenversionen ergänzen lediglich Funktionen, Ereignisse und Provider. In der Referenz steht jeweils, ab welcher Version sie verfügbar sind. Auf älteren Servern geben neuere Funktionen `unsupported` zurück. Prüfe daher mit `has_feature` oder `abi_version`, ob du dich auf eine Funktion verlassen kannst. IDs werden beim Laden anhand des Namens aufgelöst und nie fest einkompiliert. So funktionieren Plugins auch nach Minecraft-Updates weiter.
+Die aktuelle ABI-Version ist 1.193. Ein für `calcite_v1` kompiliertes Plugin lässt sich mit jeder Calcite-Version laden, die ABI-Hauptversion 1 verwendet. Der Server prüft nur die Hauptversion von `api_version`. Der Plugin-Store lehnt ein WASM-Plugin jedoch ab, wenn es Funktionen aufruft, die neuer sind als die angegebene `api_version`. Gib daher die Version an, in der die neueste von dir verwendete Funktion hinzugekommen ist. Nebenversionen ergänzen lediglich Funktionen, Ereignisse und Provider. In der Referenz steht jeweils, ab welcher Version sie verfügbar sind. Auf älteren Servern geben neuere Funktionen `unsupported` zurück. Prüfe daher mit `has_feature` oder `abi_version`, ob du dich auf eine Funktion verlassen kannst. IDs werden beim Laden anhand des Namens aufgelöst und nie fest einkompiliert. So funktionieren Plugins auch nach Minecraft-Updates weiter.
 
 Ab Calcite 1.0 wird die Plugin-API nur noch ergänzt. Ein für 1.0 erstelltes Plugin funktioniert daher in jedem Calcite 1.x weiter. Legt ein Plugin mit `mc_version` eine Minecraft-Version oder mit `protocol` Protokollnummern fest, braucht es weiterhin einen passenden Server.
 
 ## Status {#status}
 
-Diese Seiten beschreiben die ABI 1.192. Der Host bietet alle ihre Funktionen und Ereignisse. [Rezepte und das, was jeder Spieler gesendet bekommt](../../docs/plugins/providers.md#providers), kann ein Plugin noch nicht übernehmen. Ein Anspruch auf eines davon schlägt mit `unsupported` fehl.
+Diese Seiten beschreiben die ABI 1.193. Der Host bietet alle ihre Funktionen und Ereignisse. [Rezepte und das, was jeder Spieler gesendet bekommt](../../docs/plugins/providers.md#providers), kann ein Plugin noch nicht übernehmen. Ein Anspruch auf eines davon schlägt mit `unsupported` fehl.
 
 ## Anleitungen {#pages}
 

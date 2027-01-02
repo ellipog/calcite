@@ -2239,3 +2239,52 @@ Innan ett nytt kriterium uppfylls utanför ett direktanrop. Avbrott lämnar fram
 | `player` | [`handle:player`](README.md#handles) | nej | Spelare. |
 | `advancement` | `str` | nej | Framstegets ID. |
 | `criterion` | `str` | nej | Kriteriets namn. |
+
+## entity_leash
+
+En spelare ska just binda en entitet vid något nytt: med ett koppel som används på en varelse eller en båt, genom att binda det de leder vid ett staket eller en annan entitet, eller genom att ta tillbaka det från ett staket. Händelsen utlöses en gång för varje entitet, innan ett koppel förbrukas, en knut dyker upp eller kopplet den redan har lossnar. Om du avbryter förblir den entiteten som den var, och användningen slutar där om ingen finns kvar att binda. Inga fält kan ändras. Ingenting binds om en hanterare tar bort eller flyttar en av dem eller det som skulle hålla dem, ändrar deras utrustning, eller ändrar spelarens föremål i handen, valda plats i snabbfältet, meny, värld, spelläge eller position. Den utlöses inte för en kringresande handlares lamor, för en varelse som blir en annan och behåller sitt koppel, för ett koppel som laddas med sin chunk, eller för kommandon och det plugins gör.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 140 | 1.193 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Varelsen eller båten som binds. |
+| `holder` | [`handle:entity`](README.md#handles) | nej | Det som skulle hålla den: en spelare, en varelse, en båt eller knuten på ett staket. Saknas om staketet inte har någon knut ännu. Valfritt. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som gör det. |
+| `pos` | `block_pos` | nej | Staketet, i entitetens värld. Saknas om den inte binds vid ett staket. Valfritt. |
+
+## entity_unleash
+
+En entitet ska just komma loss från kopplet och bli fri. Händelsen utlöses en gång för varje entitet, innan ett koppel faller och innan en sax slits. Om du avbryter sitter kopplet kvar, utom med orsaken `holder_gone`, där inget finns kvar som kan hålla den och det inte gör något att avbryta. Med `distance` dras den sedan tillbaka, och händelsen utlöses inte igen förrän entiteten har varit inom räckhåll. Med `boarding` utlöses den i varelsens nästa tick, när den redan åker med, och om du avbryter åker den med i kopplet. Om alla koppel sitter kvar slits inte saxen och en utskjutare klickar som när den misslyckas, men en fyrverkeriraket används som vanligt. Inga fält kan ändras. När det är en spelare eller en utskjutare som gör det lossnar ingenting om en hanterare tar bort eller flyttar en av entiteterna, ändrar dess utrustning, eller ändrar spelarens föremål i handen, valda plats i snabbfältet, meny, värld, spelläge eller position. Den utlöses inte för en entitet som binds vid något nytt, för det är `entity_leash`, för en som dör, tas bort, hamnar i en hink eller bikupa, byter värld eller blir en annan, eller för kommandon och det plugins gör.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 141 | 1.193 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Varelsen eller båten i kopplet. |
+| `holder` | [`handle:entity`](README.md#handles) | nej | Det som håller den: en spelare, en varelse, en båt eller knuten på ett staket. Saknas med orsaken `holder_gone`. Valfritt. |
+| `cause` | [`enum:UnleashCause`](types.md#unleashcause) | nej | Orsaken. Senare versioner kan lägga till fler. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som gör det. Saknas om ingen spelare gör det. Valfritt. |
+| `pos` | `block_pos` | nej | Utskjutaren som klipper av det, i entitetens värld. Valfritt. |
+
+## entity_equip
+
+En varelse ska just ta på sig ett nytt föremål eller ta det i handen: ett som den plockar upp från marken, ett som en spelare ger den eller ett från en utskjutare. Händelsen utlöses innan något byter ägare. Samma föremål med annat slitage är också ett nytt. Om du avbryter förblir varelsen som den var. Ett föremål på marken ligger kvar, och varelsen låter det vara i 30 sekunder. En spelare behåller föremålet, och en utskjutare klickar som när den misslyckas. Inga fält kan ändras. Samma sak händer om en hanterare tar bort eller flyttar varelsen, ändrar dess utrustning, tar bort föremålet på marken, eller ändrar spelarens föremål i handen, inventarie, valda plats i snabbfältet, meny, värld, spelläge eller position. Den utlöses inte för det en varelse dyker upp eller laddas med, för nytt antal av samma föremål, för det som tas av, eller för det en varelse själv tillverkar, flyttar eller förbrukar. Den utlöses inte heller för det som hamnar i en bybos eller allays inventarie, för spelare, rustningsställ och skyltdockor, eller för kommandon och det plugins gör. Ett block som en spelare ger en svavelkub utlöser `sulfur_cube_swallow` i stället.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 142 | 1.193 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Varelsen. |
+| `slot` | `str` | nej | Utrustningsplatsen, till exempel mainhand eller chest. |
+| `old` | `item` | nej | Det som finns på platsen nu. Saknas om den är tom. Valfritt. |
+| `item` | `item` | nej | Det som hamnar på platsen. |
+| `source` | [`enum:EquipSource`](types.md#equipsource) | nej | Hur varelsen får det. Senare versioner kan lägga till fler. |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som ger det. Saknas om ingen spelare gör det. Valfritt. |
+| `pos` | `block_pos` | nej | Utskjutaren, i varelsens värld. Valfritt. |

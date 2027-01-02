@@ -102,7 +102,8 @@ import world.item_tracker.{Sent, Tracker as ItemTracker}
 import world.living.{BODY_SLOT, ArmorStand, Beat, Blast, DragonStrike, Fanged, Fell, LivingFacts, NEAR_AXOLOTL_HOSTILE, NEAR_AXOLOTL_PREY, NEAR_FOLLOWABLE_FRIENDLY, NEAR_FROG_FOOD, NEAR_NAUTILUS_HOSTILE, Shown, Spilled, Spread, Stab, StabDue, any_worn_enchanted, same_worn, stabbed_lately_in}
 import world.hopper.{container_block}
 import world.menu.{Mount, count_of, held_count, same_held_components, same_stack, with_count}
-import world.living.{CombatAsks, Living, RiderTold, WORKER_COMBAT_OPS, Warding, aim_of, climbable_read}
+import world.living.{HEARS_EQUIP, MobAsk}
+import world.living.{CombatAsks, HEARS_UNLEASH, Living, RiderTold, WORKER_COMBAT_OPS, Warding, aim_of, climbable_read}
 import world.raids.{RaidView, raid_at}
 import world.gossip.{Gossips}
 import world.mob.{ALLAY, COW, SHEEP, FrozenMobSink, MobOrder, OMINOUS_LAYERS, OWN, SLIME, box_follower, horse_coat, TRADER_LLAMA, WANDERING_TRADER, illager_kind, squid_kind, SHULKER, ENDERMAN, ENDERMITE, GOAT, FROG, charge_speed_modifier, ILLUSIONER, MANNEQUIN, RAVAGER, TADPOLE, WARDEN, CREAKING, COPPER_GOLEM, BREEZE, CAMEL, camel_kind, SNIFFER, STRIDER, HAPPY_GHAST, GHAST, nautilus_kind, happy_ghast_seat, llama_kind, is_ominous_banner, MULE, ARMADILLO, MONSTER_OWN, WITHER_BOSS, SULFUR_CUBE, enemy_kind, raider_kind, raiders_tagged, iron_golem_gift_acceptor, schooling_kind, PUFFERFISH, DOLPHIN, ELDER_GUARDIAN, COD, SALMON, TROPICAL_FISH, SQUID, GLOW_SQUID, parrot_mimic_of, CAT, POLAR_BEAR, FOX, PANDA, PARROT, RABBIT, TURTLE, BAT, WOLF, VILLAGER, CREEPER, IRON_GOLEM, held_name, tag_item_name, cube_kind, CHICKEN, DROWNED, HOGLIN, PIGLIN, EVOKER, DONKEY, ENDER_DRAGON, HORSE, Mob, MobLight, PIG, PILLAGER, SPIDER, Steering, VEX, ZOMBIE, ZOGLIN, ZOMBIE_HORSE, ZOMBIFIED_PIGLIN, type_name, unpack_tropical, tropical_pattern_name, Passer, Sought}
@@ -3737,6 +3738,9 @@ pub struct Entities {
     // The mob that last let its leash go boarding and where what that showed begins in `shown`,
     // which a boat's or a minecart's `boarded` puts its `ENTITY_MOUNT` before (CAL-1136).
     lead_dropped_at: (i32, usize)? = none
+    // Whether what boards goes on by itself and plugins hear of leashes, so that it keeps its leash
+    // till its next tick asks them (CAL-4199).
+    boards_asked: bool = false
     // The entity whose tick goes on, by its ID, and what it rides where it ticks as a passenger,
     // `rideTick`; and the passengers to tick after it, each with what it rode as its vehicle's tick
     // began, first first, as `tickNonPassenger` and `tickPassenger` go through them, depth first
@@ -8251,11 +8255,17 @@ impl Entities {
 
     /// The ID of what holds the mob's or boat's leash `id`, where it's here and leashed (CAL-378).
     pub fn leash_holder_of(self, id: i32) -> i32? {
+        let h = self.leash_held_of(id) else return none
+        return some(h.id)
+    }
+
+    /// What holds the leash of the mob or boat `id`, where it's here and leashed.
+    pub fn leash_held_of(self, id: i32) -> Held? {
         if not self.at.contains(id) {
             return none
         }
         let e = self.stores[self.source(self.at[id])].rows[self.offset[self.at[id]]] else return none
-        let held = match e.value! {
+        return match e.value! {
             Entity.Mob(__mb37) => {
                 let m = __mb37.value else panic("empty mob")
                 m.leash_holder()
@@ -8263,8 +8273,15 @@ impl Entities {
             Entity.Boat(b) => b.leash_holder(),
             _ => none,
         }
-        let h = held else return none
-        return some(h.id)
+    }
+
+    /// What plugins answered of the boat `id`'s leash letting go: whether it does (CAL-4199).
+    pub fn boat_leash_answered(mut self, id: i32, goes: bool) {
+        let i = self.at.get(id) else return
+        let taken_bx = self.take_live_row(i) else return
+        var taken = unbox_entity(taken_bx)
+        if let Entity.Boat(b) = mut taken { b.leash_answered(goes) }
+        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(taken))
     }
 
     /// The entity `id`'s sound source, `getSoundSource`, and its block place's middle, where it's
@@ -16102,6 +16119,11 @@ impl Entities {
         }
         let lent = self.lend_mob(rider) else return
         var it = lent
+        if self.boards_asked {
+            it.leash_boards()
+            self.give_back_mob(it)
+            return
+        }
         let had = it.living.shown.len()
         it.unleash(true, 0)
         self.lead_dropped_at = some((rider, self.shown.len()))
@@ -16113,6 +16135,16 @@ impl Entities {
         it.living.shown.truncate(had)
         it.living.shown_after.truncate(had)
         self.give_back_mob(it)
+    }
+
+    // `start_riding` of `rider`, which the boat or minecart `vehicle` takes in as it pushes what's
+    // about it. Where plugins hear of leashes, its own stays on for them to be asked about in its next
+    // tick (CAL-4199). What it takes in is its own region's, as that's all it finds, so none of it waits.
+    fn taken_aboard(mut self, rider: i32, vehicle: i32) -> bool {
+        self.boards_asked = self.mob_choices & HEARS_UNLEASH != 0
+        let rides = self.start_riding(rider, vehicle, false)
+        self.boards_asked = false
+        return rides
     }
 
     // The shulker `id` attached to the floor, its box made again, `setAttachFace(DOWN)`; anything
@@ -24257,6 +24289,14 @@ impl Entities {
             Entity.Boat(b) => {
                 var on = b
                 on.holding = if on.tether != none { self.holding_of(on.tether, players) } else { none }
+                if self.mob_choices & HEARS_UNLEASH == 0 {
+                    on.leash_unheard()
+                } else {
+                    if let asked = on.letting_go() {
+                        self.boat_waits(at, on, Shown.LetsGo(asked), sounds.len())
+                        return
+                    }
+                }
                 self.boat_on(at, on, f, m, t, lf, blocks, players, mut sounds)
             },
             other => self.stores[self.home[at]].rows[self.offset[at]] = some(box_entity(other)),
@@ -25295,20 +25335,35 @@ impl Entities {
         // mob's is; asked once (CAL-676). What it did so far kept first, its tick stopping there
         // till its level's made the knot, `boat_on` (CAL-680).
         if let at = b.tick_start(f, t, lf.damage, blocks, min_y, fast_lava, self.entity_drops, mut sounds) {
-            let id = b.body.id
-            self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
-            b.acted.clear()
-            b.acted_after.clear()
-            self.shown.push(Shown.Knotted(at))
-            self.shown_by.push(id)
-            self.shown_after.push(sounds.len())
-            self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
-            self.hopper_gen += 1
-            self.heard = sounds.len()
-            self.paused_boat = some(i)
+            self.boat_waits(i, b, Shown.Knotted(at), sounds.len())
             return
         }
+        if self.mob_choices & HEARS_UNLEASH == 0 {
+            b.leash_unheard()
+        } else {
+            if let asked = b.letting_go() {
+                self.boat_waits(i, b, Shown.LetsGo(asked), sounds.len())
+                return
+            }
+        }
         self.boat_on(i, b, f, m, t, lf, blocks, players, mut sounds)
+    }
+
+    // The boat `boat` at `i` kept as its tick has it after `heard` sounds, its tick waiting there for
+    // its level to do `what`, for the next `tick_next` to go on with, `resume_boat`.
+    fn boat_waits(mut self, i: usize, boat: own Boat, what: own Shown, heard: usize) {
+        var b = boat
+        let id = b.body.id
+        self.keep_acted(id, b.body.bounding_box(), b.acted, b.acted_after)
+        b.acted.clear()
+        b.acted_after.clear()
+        self.shown.push(what)
+        self.shown_by.push(id)
+        self.shown_after.push(heard)
+        self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(Entity.Boat(b)))
+        self.hopper_gen += 1
+        self.heard = heard
+        self.paused_boat = some(i)
     }
 
     // The player steering the boat `b`, its first rider where that's a player,
@@ -26432,7 +26487,7 @@ impl Entities {
                 let golem = self.is_mob(other) and self.mob_species(other) == IRON_GOLEM
                 let empty = self.read_at(id, |b| b.passengers.is_empty()) ?? false
                 if not golem and empty and self.vehicle_of(other) == none {
-                    if self.start_riding(other, id, false) {
+                    if self.taken_aboard(other, id) {
                         self.boarded(other, id)
                     }
                 } else {
@@ -26850,7 +26905,7 @@ impl Entities {
                 none => false,
             }
             if not golem and empty and self.vehicle_of(other) == none {
-                if self.start_riding(other, id, false) {
+                if self.taken_aboard(other, id) {
                     self.boarded(other, id)
                     return true
                 }
@@ -27262,7 +27317,7 @@ impl Entities {
             // warden's or a wither's refusal, and the boat's `canAddPassenger` keep it off, and
             // one kept off isn't pushed (CAL-1395).
             if not steered and seat_left and fits {
-                if self.start_riding(other, id, false) {
+                if self.taken_aboard(other, id) {
                     self.boarded(other, id)
                 }
                 continue
@@ -31215,7 +31270,7 @@ impl Entities {
             self.golem_anger(id, players)
         }
         if entered {
-            self.loot(id, lf, f, items, mut sounds)
+            self.loot(id, lf, f, items, blocks, mut sounds)
             if species == PIGLIN {
                 self.throw_scattered_of(id, lf, f, blocks, min_y, sounds)
             }
@@ -31826,6 +31881,7 @@ impl Entities {
             a.mob_drops = self.mob_drops
             a.entity_drops = self.entity_drops
             if a.leash != none {
+                if self.mob_choices & HEARS_UNLEASH == 0 { a.leash_unheard() }
                 a.holding = self.holding_of(a.leash, players)
             }
             a.universal_anger = self.universal_anger
@@ -32072,6 +32128,7 @@ impl Entities {
         a.mob_drops = self.mob_drops
         a.entity_drops = self.entity_drops
         if a.leash != none {
+            if self.mob_choices & HEARS_UNLEASH == 0 { a.leash_unheard() }
             a.holding = self.holding_of(a.leash.copy(), players)
         }
         a.universal_anger = self.universal_anger
@@ -32402,7 +32459,7 @@ impl Entities {
         if a.banner_take >= 0 {
             let item = a.banner_take
             a.banner_take = -1
-            bred_now = self.take_banner(mut a, item, lf, items, mut sounds) or bred_now
+            bred_now = self.take_banner(mut a, item, lf, f, items, blocks, mut sounds) or bred_now
         }
         if not a.attacked() and not a.goals_stopped() {
             return self.tick_mob_rest_in(mut a, entered, bred_now, false, lf, f, m, t, mut blocks, items, min_y, fast_lava, players, mut sounds, leave_bed)
@@ -32768,7 +32825,7 @@ impl Entities {
         if stopped and a.banner_take >= 0 {
             let item = a.banner_take
             a.banner_take = -1
-            bred_now = self.take_banner(mut a, item, lf, items, mut sounds) or bred_now
+            bred_now = self.take_banner(mut a, item, lf, f, items, blocks, mut sounds) or bred_now
         }
         if self.stores[0].worker {
             return MobPause.AfterRest((entered, bred_now, stopped))
@@ -33273,11 +33330,22 @@ impl Entities {
     // The banner the raider `mob`'s `ObtainRaidLeaderBannerGoal` reached this tick, `item`, picked
     // up, `pickUpItem`, whether it may pick up loot or not (CAL-396): as `raider_pick_up` has it,
     // `onItemPickup` first, taken, `take`, and gone where none's left.
-    fn take_banner<W: Wearing>(mut self, mob: mut Mob, item: i32, lf: LivingFacts, items: W, sounds: mut List<EntitySound>) -> bool {
+    fn take_banner<B: NavLevel, W: Wearing>(mut self, mob: mut Mob, item: i32, lf: LivingFacts, f: Facts, items: W, blocks: B, sounds: mut List<EntitySound>) -> bool {
         var e = self.lend(item) else return false
         if e.body.removed or e.is_empty() or bound(e.stack) {
             self.give_back(e)
             return false
+        }
+        if self.mob_choices & HEARS_EQUIP != 0 {
+            let stack = e.stack.copy()
+            self.give_back(e)
+            if mob.passes_over(item) { return false }
+            if not gear_let(mob, item, stack, lf, f, items, blocks) {
+                mob.pass_over(item)
+                return false
+            }
+            let again = self.lend(item) else return false
+            e = again
         }
         // Worn as its wave's leader, the stack itself, which leaves the item's whole (CAL-1381).
         let before_equipment = if self.tracing_drops { mob.living.equipment.copy() } else { List<Tag?>() }
@@ -33453,7 +33521,7 @@ impl Entities {
     // the item's stack shrinks by as much where it is, which isn't sent, the item gone where none's
     // left. Taking up what a player threw tells them of it, `onItemPickup`, `thrown_picked`
     // (CAL-229).
-    fn loot<W: Wearing>(mut self, id: i32, lf: LivingFacts, f: Facts, items: W, sounds: mut List<EntitySound>) {
+    fn loot<B: NavLevel, W: Wearing>(mut self, id: i32, lf: LivingFacts, f: Facts, items: W, blocks: B, sounds: mut List<EntitySound>) {
         let idx = self.at.get(id) else return
         var can_loot = false
         var has_shown = false
@@ -33501,6 +33569,17 @@ impl Entities {
                 if not wants {
                     self.give_back(e)
                     continue
+                }
+                if self.mob_choices & HEARS_EQUIP != 0 and not carries {
+                    let stack = e.stack.copy()
+                    self.give_back(e)
+                    if mob.passes_over(item) { continue }
+                    if not gear_let(mob, item, stack, lf, f, items, blocks) {
+                        mob.pass_over(item)
+                        continue
+                    }
+                    let again = self.lend(item) else continue
+                    e = again
                 }
                 // A villager's into its inventory, `InventoryCarrier.pickUpItem` (CAL-160); another's
                 // equipped.
@@ -40470,6 +40549,30 @@ pub fn worn_index(slot: i32) -> usize? {
         return some(usize.wrap(slot - 99))
     }
     return none
+}
+
+// Whether plugins let `mob` put on or take in its hand what it would of `stack`, the item `item`'s,
+// worked out on a copy of it (CAL-4199). What it would eat or keep in its inventory isn't asked about.
+fn gear_let<B: NavLevel, W: Wearing>(mob: Mob, item: i32, stack: Tag, lf: LivingFacts, f: Facts, items: W, blocks: B) -> bool {
+    var tried = mob.copy()
+    var heard = List<EntitySound>()
+    if mob.species == SULFUR_CUBE {
+        _ = tried.sulfur_pick_up(lf, stack.copy(), mut heard)
+    } else if mob.species == FOX {
+        tried.fox_pick_up(items, item, stack.copy(), mut heard)
+    } else if mob.species == PANDA {
+        _ = tried.panda_pick_up(lf, items, stack.copy(), mut heard)
+    } else if mob.species == DOLPHIN {
+        _ = tried.dolphin_pick_up(items, stack.copy(), mut heard)
+    } else if raider_kind(mob.species) {
+        _ = tried.raider_pick_up(stack.copy(), lf, items, mut heard)
+    } else if mob.species == PIGLIN {
+        _ = tried.piglin_pick_up(item, lf, f, items, stack.copy(), mut heard)
+    } else {
+        _ = tried.equip_if_possible(lf, items, stack.copy(), mut heard)
+    }
+    let (slot, old, now) = tried.gear_since(mob) else return true
+    return blocks.lets_mob(HEARS_EQUIP, mob.address(), MobAsk.Equip((slot, old, now, item)))
 }
 
 // `getEquipmentSlotForItem` of the mob `m` for `stack` (CAL-165): its equippable's slot where it

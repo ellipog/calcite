@@ -1359,6 +1359,29 @@ Por que uma criatura vira outra em `entity_convert`. Versões futuras podem acre
 | `growth` | 6 | Um girino cresceu. |
 | `shearing` | 7 | Uma coguvaca foi tosquiada. |
 
+### UnleashCause
+
+Por que uma entidade se solta da guia em `entity_unleash`. Versões posteriores podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `player` | 0 | O jogador que segura a guia a soltou. |
+| `shears` | 1 | Um jogador ou um ejetor a cortou com uma tesoura. |
+| `distance` | 2 | Ela está longe demais de quem a segura. |
+| `holder_gone` | 3 | Quem a segurava morreu, saiu do servidor, virou espectador ou foi removido. |
+| `firework` | 4 | O jogador que a segura usou um foguete enquanto planava. |
+| `boarding` | 5 | Ela entrou em um barco ou em um carrinho. |
+
+### EquipSource
+
+Como uma criatura consegue o que veste em `entity_equip`. Versões posteriores podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `picked_up` | 0 | Ela o pega do chão. |
+| `player` | 1 | Um jogador dá o item a ela ou o coloca nela, com a mão ou no menu da criatura. |
+| `dispenser` | 2 | Um ejetor o coloca nela. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

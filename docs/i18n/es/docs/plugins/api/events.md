@@ -2239,3 +2239,52 @@ Antes de conceder un criterio nuevo fuera de una llamada en vivo. Cancelar manti
 | `player` | [`handle:player`](README.md#handles) | no | Jugador. |
 | `advancement` | `str` | no | ID del avance. |
 | `criterion` | `str` | no | Nombre del criterio. |
+
+## entity_leash
+
+Un jugador está a punto de atar una entidad a algo nuevo que la sujete: con una rienda usada en una criatura o una barca, al atar lo que lleva a una valla o a otra entidad, o al recuperarlo de una valla. Se dispara una vez por cada entidad, antes de que se gaste una rienda, aparezca un nudo o se suelte la rienda que ya tiene. Al cancelar, esa entidad queda como estaba, y el uso termina ahí si no queda ninguna que atar. No se puede cambiar ningún campo. No se ata nada si un manejador elimina o mueve a una de ellas o a quien la sujetaría, cambia su equipo, o cambia el objeto en la mano, la ranura seleccionada de la barra de acceso rápido, el menú, el mundo, el modo de juego o la posición del jugador. No lo disparan las llamas de un vendedor ambulante, una criatura que se convierte en otra y conserva su rienda, una rienda que se carga con su chunk, los comandos ni lo que hacen los plugins.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 140 | 1.193 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura o la barca que se ata. |
+| `holder` | [`handle:entity`](README.md#handles) | no | Lo que la sujetaría: un jugador, una criatura, una barca o el nudo de una valla. No está si la valla aún no tiene nudo. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que lo hace. |
+| `pos` | `block_pos` | no | La valla, en el mundo de la entidad. No está si no se ata a una. Opcional. |
+
+## entity_unleash
+
+Una entidad está a punto de soltarse de su rienda y quedar libre. Se dispara una vez por cada entidad, antes de que caiga una rienda y de que se gasten las tijeras. Al cancelar sigue atada, salvo con la causa `holder_gone`, en la que no queda nada que la sujete y cancelar no hace nada. Con `distance`, después se tira de ella de vuelta, y solo se dispara otra vez cuando la entidad ha vuelto a estar al alcance. Con `boarding` se dispara en el siguiente tick de la criatura, cuando ya va montada, y al cancelar viaja con la rienda puesta. Si se conservan todas las riendas, las tijeras no se gastan y el dispensador suena como cuando falla, pero un cohete se usa como siempre. No se puede cambiar ningún campo. Cuando lo hace un jugador o un dispensador, no se suelta nada si un manejador elimina o mueve a una de las entidades, cambia su equipo, o cambia el objeto en la mano, la ranura seleccionada de la barra de acceso rápido, el menú, el mundo, el modo de juego o la posición del jugador. No lo disparan una entidad que pasa a estar sujeta por otra cosa, que es `entity_leash`, una que muere, es eliminada, entra en un cubo o una colmena, cambia de mundo o se convierte en otra, los comandos ni lo que hacen los plugins.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 141 | 1.193 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura o la barca atada. |
+| `holder` | [`handle:entity`](README.md#handles) | no | Lo que la sujeta: un jugador, una criatura, una barca o el nudo de una valla. No está con la causa `holder_gone`. Opcional. |
+| `cause` | [`enum:UnleashCause`](types.md#unleashcause) | no | El motivo. Las versiones posteriores pueden añadir más. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que lo hace. No está si no lo hace un jugador. Opcional. |
+| `pos` | `block_pos` | no | El dispensador que la corta, en el mundo de la entidad. Opcional. |
+
+## entity_equip
+
+Una criatura está a punto de llevar un objeto nuevo o de tomarlo en la mano: uno que recoge del suelo, uno que le da un jugador o uno de un dispensador. Se dispara antes de que nada cambie de manos. El mismo objeto con otro desgaste también es uno nuevo. Al cancelar, la criatura queda como estaba. Un objeto en el suelo sigue ahí, y la criatura lo ignora durante 30 segundos. Un jugador conserva el objeto, y un dispensador suena como cuando falla. No se puede cambiar ningún campo. Ocurre lo mismo si un manejador elimina o mueve a la criatura, cambia su equipo, elimina el objeto del suelo, o cambia el objeto en la mano, el inventario, la ranura seleccionada de la barra de acceso rápido, el menú, el mundo, el modo de juego o la posición del jugador. No lo disparan lo que una criatura lleva al aparecer o al cargarse, una cantidad nueva del mismo objeto, lo que se quita, ni lo que una criatura fabrica, mueve o gasta por su cuenta. Tampoco lo que entra en el inventario de un aldeano o un allay, los jugadores, los soportes para armaduras y los maniquíes, los comandos ni lo que hacen los plugins. Un bloque que un jugador da a un cubo de azufre dispara `sulfur_cube_swallow` en su lugar.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 142 | 1.193 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La criatura. |
+| `slot` | `str` | no | La ranura de equipo, como mainhand o chest. |
+| `old` | `item` | no | Lo que hay ahora en la ranura. No está si está vacía. Opcional. |
+| `item` | `item` | no | Lo que va a la ranura. |
+| `source` | [`enum:EquipSource`](types.md#equipsource) | no | Cómo lo consigue la criatura. Las versiones posteriores pueden añadir más. |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que se lo da. No está si no lo hace un jugador. Opcional. |
+| `pos` | `block_pos` | no | El dispensador, en el mundo de la criatura. Opcional. |

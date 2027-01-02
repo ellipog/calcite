@@ -1359,6 +1359,29 @@ Why a mob turns into another in `entity_convert`. Later versions may add more.
 | `growth` | 6 | A tadpole grew up. |
 | `shearing` | 7 | A mooshroom was sheared. |
 
+### UnleashCause
+
+Why an entity comes off its leash in `entity_unleash`. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `player` | 0 | The player who holds the leash let it go. |
+| `shears` | 1 | A player or a dispenser cut it with shears. |
+| `distance` | 2 | It's too far from its holder. |
+| `holder_gone` | 3 | Its holder died, left the server, became a spectator or was removed. |
+| `firework` | 4 | The player who holds it used a firework rocket while gliding. |
+| `boarding` | 5 | It got into a boat or a minecart. |
+
+### EquipSource
+
+How a mob gets what it puts on in `entity_equip`. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `picked_up` | 0 | It picks it up from the ground. |
+| `player` | 1 | A player gives it the item or puts it on, by hand or in the mob's menu. |
+| `dispenser` | 2 | A dispenser puts it on. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.

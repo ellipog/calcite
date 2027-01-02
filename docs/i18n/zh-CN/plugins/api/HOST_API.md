@@ -111,13 +111,13 @@ grant = ["net_http"]
 
 ## 版本 {#versions}
 
-ABI 的当前版本为 1.192。为 `calcite_v1` 构建的插件可以在 ABI 主版本为 1 的任何 Calcite 上加载：服务器只检查 `api_version` 的主版本。如果 WASM 插件调用的函数比其 `api_version` 更新，插件商店会拒绝该插件，因此请填写所用最新函数开始提供的版本。次版本只会新增函数、事件和提供者，参考文档会注明各项从哪个版本开始提供。在较旧的服务器上，较新的函数返回 `unsupported`，因此插件在依赖这类函数之前，应先用 `has_feature` 或 `abi_version` 检查。ID 在加载时按名称解析，从不编译进插件，因此插件在 Minecraft 更新后仍能正常工作。
+ABI 的当前版本为 1.193。为 `calcite_v1` 构建的插件可以在 ABI 主版本为 1 的任何 Calcite 上加载：服务器只检查 `api_version` 的主版本。如果 WASM 插件调用的函数比其 `api_version` 更新，插件商店会拒绝该插件，因此请填写所用最新函数开始提供的版本。次版本只会新增函数、事件和提供者，参考文档会注明各项从哪个版本开始提供。在较旧的服务器上，较新的函数返回 `unsupported`，因此插件在依赖这类函数之前，应先用 `has_feature` 或 `abi_version` 检查。ID 在加载时按名称解析，从不编译进插件，因此插件在 Minecraft 更新后仍能正常工作。
 
 从 Calcite 1.0 起，插件 API 只会新增内容，因此为 1.0 编写的插件在所有 Calcite 1.x 中都能继续使用。如果插件用 `mc_version` 指定了 Minecraft 版本，或用 `protocol` 指定了协议号，则仍需要与之相符的服务器。
 
 ## 状态 {#status}
 
-这些页面描述的是 ABI 1.192，宿主已实现其中的所有函数和事件。插件目前还不能接管[配方匹配，也不能接管发送给每个玩家的内容](../../docs/plugins/providers.md#providers)：申请其中任何一项都会返回 `unsupported`。
+这些页面描述的是 ABI 1.193，宿主已实现其中的所有函数和事件。插件目前还不能接管[配方匹配，也不能接管发送给每个玩家的内容](../../docs/plugins/providers.md#providers)：申请其中任何一项都会返回 `unsupported`。
 
 ## 页面 {#pages}
 

@@ -1359,6 +1359,29 @@ Dlaczego stworzenie zmienia się w inne w `entity_convert`. Późniejsze wersje 
 | `growth` | 6 | Kijanka dorosła. |
 | `shearing` | 7 | Ostrzyżono grzybową krowę. |
 
+### UnleashCause
+
+Dlaczego byt schodzi ze smyczy w `entity_unleash`. Późniejsze wersje mogą dodać kolejne wartości.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `player` | 0 | Gracz trzymający smycz ją puścił. |
+| `shears` | 1 | Gracz lub dozownik przeciął ją nożycami. |
+| `distance` | 2 | Jest za daleko od tego, co go trzyma. |
+| `holder_gone` | 3 | To, co go trzymało, umarło, opuściło serwer, przeszło w tryb widza lub zostało usunięte. |
+| `firework` | 4 | Gracz, który go trzyma, użył fajerwerku podczas szybowania. |
+| `boarding` | 5 | Wsiadł do łodzi lub wagonika. |
+
+### EquipSource
+
+Skąd stworzenie ma to, co zakłada w `entity_equip`. Późniejsze wersje mogą dodać kolejne wartości.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `picked_up` | 0 | Podnosi to z ziemi. |
+| `player` | 1 | Gracz daje mu przedmiot lub mu go zakłada, ręcznie albo w menu stworzenia. |
+| `dispenser` | 2 | Zakłada mu go dozownik. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.

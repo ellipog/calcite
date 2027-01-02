@@ -1,0 +1,559 @@
+/// Mobs about to wear something or take it in their hand: plugins hear of it before anything changes
+/// hands and may refuse it, and no item is lost or doubled whatever their handlers do meanwhile.
+module test.plugin_mob_equips
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundInteract}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, click_slot, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
+import world.mob.{OMINOUS_LAYERS, ominous_banner}
+
+const CODE: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, Entity, LOG_LEVEL_INFO, Location, RegionCtx, RegistryEntry, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.items.{new_item}
+import calcite.kit.{Event, compound, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "equips", api: "1.193")
+pub struct Equips {
+    wears: Wears
+}
+
+fn item(tag: Tag) -> String {
+    let m = compound(tag)!
+    let count = if let Tag.Int(n) = m["count"] { n } else { 1 }
+    let Tag.String(id) = m["id"] else return String("?")
+    return "{id.replace("minecraft:", "")} x{count}"
+}
+
+@on("entity_equip")
+pub fn wears(ctx: RegionCtx, e: Event) ! AbiError {
+    let entity = e.entity("entity")!
+    let here = try ctx.entity_snapshot(entity)
+    let kind = (try ctx.id_name(RegistryEntry { raw: here.kind })).replace("minecraft:", "")
+    let nbt = compound(try from_bytes(try ctx.entity_nbt_read(entity)))!
+    var tags = List<String>()
+    if let given = nbt.find("Tags") {
+        if let Tag.List(all) = given {
+            for t in all { if let Tag.String(name) = t { tags.push(name.copy()) } }
+        }
+    }
+    let Tag.String(slot) = e.fields["slot"] else return
+    var text = "{kind} {slot} {item(e.fields["item"])} source {e.get<u32>("source")!}"
+    if let old = e.fields.find("old") { text = "{text} for {item(old)}" }
+    if let p = e.get<BlockPos>("pos") { text = "{text} at {p.x} {p.y} {p.z}" }
+    if let player = e.player("player") { text = "{text} by {try ctx.player_name(player)}" }
+    try ctx.log(LOG_LEVEL_INFO, text)
+    for name in ["entity", "slot", "item", "source"] {
+        let err(fixed) = ctx.event_set_field(String(name), to_bytes(e.fields[name])) else panic("changed {name}")
+        assert(fixed.code == STATUS_DENIED)
+    }
+    if tags.contains("no") { try Event.cancel(ctx, true) }
+    if tags.contains("gone") { try ctx.entity_remove(entity) }
+    let world = try ctx.entity_world(entity)
+    if tags.contains("moved") { try ctx.entity_teleport(entity, Location { world: world.raw, x: here.x, y: here.y + 2.0, z: here.z }) }
+    if tags.contains("item") {
+        let (x, y, z) = (i32.saturate(here.x.floor()), i32.saturate(here.y.floor()), i32.saturate(here.z.floor()))
+        for other in try ctx.entities_in_box(world, BlockBox { min_x: x - 2, min_y: y - 2, min_z: z - 2, max_x: x + 2, max_y: y + 2, max_z: z + 2 }) {
+            if try ctx.id_name(RegistryEntry { raw: other.kind }) == "minecraft:item" { try ctx.entity_remove(Entity { raw: other.entity }) }
+        }
+    }
+    if let player = e.player("player") {
+        if tags.contains("hand") { try ctx.inventory_set(try ctx.player_inventory(player), 0, try (try new_item("minecraft:dirt")).build(ctx)) }
+        if tags.contains("walk") {
+            var to = try ctx.player_location(player)
+            to.x += 0.25
+            try ctx.player_teleport(player, to)
+        }
+    }
+}
+"#
+
+const DISPENSER: str = "0 -60 4"
+
+struct Scene {
+    rig: Rig
+    alex: usize
+    uuid: String
+    // Whether the plugin is there, and whether only what it doesn't refuse is played, to compare with a
+    // server without it.
+    listens: bool
+    traces: bool
+    // Whether another region's mobs have their turns apart from those here.
+    split: bool = false
+    trace: List<String> = List<String>()
+    wrong: List<String> = List<String>()
+}
+
+impl Scene {
+    fn heard(mut self) -> List<String> {
+        var out = List<String>()
+        let d = mut self.rig.server.driver.value else return out
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => out.push(text.copy()),
+                Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                _ => {},
+            }
+        }
+        return out
+    }
+
+    fn expect(mut self, right: bool, what: own String) {
+        if not right { self.wrong.push(what) }
+    }
+
+    fn said(mut self, name: String, want: List<String>) {
+        let got = self.heard()
+        if self.listens { self.expect(got == want, "{name}: heard {got}, want {want}") }
+    }
+
+    fn counted(mut self, test: String) -> i32 {
+        let said = answer(mut self.rig, "execute if {test}")
+        let parts = said.split("Count: ")
+        if parts.len() == 2 { return i32.parse(parts[1].trim())! }
+        assert(said.contains("Test failed") or said.contains("No entity was found"), "{test}: {said}")
+        return 0
+    }
+
+    // How many of `item` the mob has in `slot`, the player has and lie about.
+    fn has(mut self, name: String, slot: str, item: str, worn: i32, held: i32, dropped: i32) {
+        let on = self.counted("items entity @e[tag=one] {slot} {item}")
+        let theirs = self.counted("items entity Alex container.* {item}") + self.counted("items entity Alex player.cursor {item}")
+        let lie = self.counted("items entity @e[type=item] contents {item}")
+        self.expect((on, theirs, lie) == (worn, held, dropped), "{name}: {on} {item} worn, {theirs} held and {lie} dropped, want {worn}, {held} and {dropped}")
+    }
+
+    fn stands(mut self, name: String, want: bool) {
+        let there = self.counted(String("entity @e[tag=one]")) > 0
+        self.expect(there == want, "{name}: there {there}")
+    }
+
+    fn click(mut self, menu: i32, slot: i16, button: i8, mode: i32) {
+        let state = self.rig.clients[self.alex].state_id
+        self.rig.send(self.alex, click_slot(menu, state, slot, button, mode))
+        self.rig.tick()
+    }
+
+    fn corrected(mut self, name: String) {
+        let sent = self.rig.clients[self.alex].heard.copy()
+        self.expect(sent.contains("container_set_content"), "{name}: the client isn't corrected, {sent}")
+    }
+
+    fn hold(mut self, item: str, count: i32 = 1) {
+        self.rig.console("item replace entity Alex container.0 with minecraft:{item} {count}")
+        self.rig.tick()
+        _ = self.heard()
+    }
+
+    fn summon(mut self, kind: str, at: str, tag: str, more: String) -> i32 {
+        self.rig.clients[self.alex].seen.clear()
+        self.rig.console("summon {kind} {at} \{PersistenceRequired:1b,Tags:[\"one\",\"{tag}\"],attributes:[\{id:\"movement_speed\",base:0\},\{id:\"follow_range\",base:0\}]{more.replace("ALEX", self.uuid)}\}")
+        self.rig.tick()
+        let seen = self.rig.clients[self.alex].seen.copy()
+        assert(not seen.is_empty(), "{kind} isn't shown")
+        self.said("{kind} summoned", [])
+        self.rig.clients[self.alex].heard.clear()
+        return seen[seen.len() - 1]
+    }
+
+    fn interact(mut self, id: i32, sneaking: bool = false) {
+        self.rig.send(self.alex, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, if sneaking { 1u8 } else { 0u8 }] }, State.Play))
+        self.rig.tick()
+    }
+
+    fn clean(mut self) {
+        self.rig.console("kill @e[type=!player]")
+        self.rig.console("clear Alex")
+        self.rig.console("setblock 0 -60 3 air")
+        self.rig.console("setblock {DISPENSER} air")
+        self.rig.console("fill 1 -60 5 3 -58 7 air")
+        self.rig.console("tp Alex 0.5 -60 0.5")
+        self.rig.accept_pending(self.alex)
+        // What died is in the level until its last tick.
+        self.rig.tick_n(22)
+        self.rig.console("kill @e[type=!player]")
+        if self.split { self.rig.console("summon sheep 2002 -60 4") }
+        self.rig.tick()
+        _ = self.heard()
+        self.rig.clients[self.alex].heard.clear()
+    }
+
+    fn traced(mut self, name: String) {
+        if self.traces {
+            let sent = self.rig.clients[self.alex].heard.join(" ")
+            self.trace.push("{name} packets {sent}")
+            for of in ["@e[tag=one,limit=1]", "@e[type=item,limit=1,sort=nearest]", "Alex"] {
+                self.trace.push("{name} {answer(mut self.rig, "data get entity {of}")}")
+            }
+            self.trace.push("{name} {answer(mut self.rig, String("execute if entity @e"))}")
+            self.trace.push("{name} {answer(mut self.rig, String("random value 0..1000000"))}")
+        }
+    }
+
+    // Those of `all` that are played.
+    fn tags(self, all: List<str>) -> List<str> {
+        return if self.traces { ["yes"] } else { all.copy() }
+    }
+
+    // A mob picks `item` up from the ground into `slot`, which plugins know as `named`: `takes` of the
+    // `count`, whether the rest stays or not.
+    fn picked(mut self, kind: str, tag: str, more: str, item: str, count: i32, slot: str, named: str, takes: i32, old: str = "") {
+        let name = "{kind} picks up {item}, {tag}"
+        if kind == "dolphin" {
+            self.rig.console("fill 1 -60 5 3 -58 7 glass")
+            self.rig.console("fill 2 -60 6 2 -59 6 water")
+        }
+        _ = self.summon(kind, "2.5 -60 6.5", tag, ",CanPickUpLoot:1b{more}")
+        self.rig.console("summon item 2.5 -60 6.5 \{Item:\{id:\"minecraft:{item}\",count:{count}\},Motion:[0.0,0.0,0.0]\}")
+        self.rig.tick_n(45)
+        let given = if kind == "panda" or kind == "dolphin" { count } else { 1 }
+        var want = "{kind} {named} {item} x{given} source 0"
+        if not old.is_empty() { want = "{want} for {old} x1" }
+        let done = tag == "yes"
+        if done and kind == "dolphin" {
+            // It throws what it picked up and picks it up again.
+            let got = self.heard()
+            if self.listens { self.expect(not got.is_empty() and got.all(|g| g == want), "{name}: heard {got}, want {want}") }
+            let all = self.counted("items entity @e[tag=one] {slot} {item}") + self.counted("items entity @e[type=item] contents {item}")
+            self.expect(all == count, "{name}: {all} of {item}, want {count}")
+        } else {
+            self.said(name.copy(), [want.copy()])
+            let left = if tag == "item" { 0 } else if done { count - takes } else { count }
+            self.has(name.copy(), slot, item, if done { takes } else { 0 }, 0, left)
+        }
+        self.stands(name.copy(), tag != "gone")
+        if not old.is_empty() { self.has(name.copy(), slot, old, if done or tag == "gone" { 0 } else { 1 }, 0, if done { 1 } else { 0 }) }
+        if done { self.traced(name.copy()) }
+        if tag == "no" and kind == "zombie" {
+            // Left alone for 30 seconds, then asked about again.
+            self.rig.tick_n(540)
+            self.said("{name}, a while later", [])
+            self.rig.tick_n(60)
+            self.said("{name}, after 30 seconds", [want])
+        }
+        self.clean()
+    }
+
+    // The player uses `item` on a mob, which gets one of it in `slot`.
+    fn given(mut self, kind: str, tag: str, more: str, item: str, slot: str, named: str) {
+        let name = "{kind} given {item}, {tag}"
+        let n = if item == "stone" or item == "gold_ingot" { 2 } else { 1 }
+        self.hold(item, n)
+        let id = self.summon(kind, "0.5 -60 2.5", tag, more)
+        self.interact(id)
+        self.said(name.copy(), ["{kind} {named} {item} x1 source 1 by Alex"])
+        let done = tag == "yes"
+        self.has(name.copy(), slot, item, if done { 1 } else { 0 }, if done { n - 1 } else if tag == "hand" { 0 } else { n }, 0)
+        self.stands(name.copy(), tag != "gone")
+        if done { self.traced(name) } else { self.corrected(name) }
+        self.clean()
+    }
+
+    // Gear put on a horse in its menu: with a shift click, by hand with the cursor, or by a hotbar key.
+    fn in_menu(mut self, way: str, tag: str) {
+        let name = "horse menu, {way}, {tag}"
+        self.hold("diamond_horse_armor")
+        let id = self.summon("horse", "0.5 -60 2.5", tag, ",Tame:1b,Owner:ALEX")
+        self.interact(id, true)
+        self.said("{name}, opened", [])
+        let menu = self.rig.clients[self.alex].container
+        self.rig.clients[self.alex].heard.clear()
+        if way == "shift" {
+            self.click(menu, 29i16, 0i8, 1)
+        } else if way == "key" {
+            self.click(menu, 1i16, 0i8, 2)
+        } else {
+            self.click(menu, 29i16, 0i8, 0)
+            self.said("{name}, carried", [])
+            self.click(menu, 1i16, 0i8, 0)
+        }
+        self.said(name.copy(), [String("horse body diamond_horse_armor x1 source 1 by Alex")])
+        let done = tag == "yes"
+        if tag == "gone" {
+            // The menu closes, and what was carried goes back.
+            self.has(name.copy(), "armor.body", "diamond_horse_armor", 0, 1, 0)
+        } else {
+            self.has(name.copy(), "armor.body", "diamond_horse_armor", if done { 1 } else { 0 }, if done or (tag == "hand" and way != "cursor") { 0 } else { 1 }, 0)
+        }
+        if done { self.traced(name.copy()) } else if tag == "no" { self.corrected(name.copy()) }
+        if done {
+            // Taking it off isn't asked about.
+            self.click(menu, 1i16, 0i8, 1)
+            self.said("{name}, taken off", [])
+            self.has("{name}, taken off", "armor.body", "diamond_horse_armor", 0, 1, 0)
+        }
+        self.clean()
+    }
+
+    // A carpet dragged onto a llama in its menu. A refused drag is over, so the next click counts.
+    fn dragged(mut self, tag: str) {
+        let name = "llama menu, a drag, {tag}"
+        self.hold("white_carpet", 2)
+        let id = self.summon("llama", "0.5 -60 2.5", tag, ",Tame:1b,Owner:ALEX")
+        self.interact(id, true)
+        let menu = self.rig.clients[self.alex].container
+        self.click(menu, 29i16, 0i8, 0)
+        self.rig.clients[self.alex].heard.clear()
+        self.click(menu, -999i16, 0i8, 5)
+        self.click(menu, 1i16, 1i8, 5)
+        self.said("{name}, on its way", [])
+        self.click(menu, -999i16, 2i8, 5)
+        self.said(name.copy(), [String("llama body white_carpet x1 source 1 by Alex")])
+        let done = tag == "yes"
+        let (worn, held) = if done { (1, 1) } else { (0, 2) }
+        self.has(name.copy(), "armor.body", "white_carpet", worn, held, 0)
+        if not done { self.corrected(name.copy()) }
+        self.click(menu, 30i16, 0i8, 0)
+        let carried = self.counted(String("items entity Alex player.cursor white_carpet"))
+        self.expect(carried == 0, "{name}: {carried} still carried after the next click")
+        self.has("{name}, put down", "armor.body", "white_carpet", worn, held, 0)
+        if done { self.traced(name) }
+        self.clean()
+    }
+
+    // A raider whose wave has no leader takes an ominous banner. Refused, it leaves it alone as any mob
+    // does.
+    fn led(mut self, tag: str) {
+        let name = "raider takes a banner, {tag}"
+        // A raid goes on only about a village.
+        self.rig.console("setblock 8 -60 1 white_bed[facing=north,part=foot]")
+        self.rig.console("setblock 8 -60 0 white_bed[facing=north,part=head]")
+        self.rig.console("summon villager 9.5 -60 0.5 \{Tags:[\"lives\"]\}")
+        for _ in 0..300 {
+            self.rig.tick()
+            if answer(mut self.rig, String("data get entity @e[tag=lives,limit=1] Brain.memories")).contains("minecraft:home") { break }
+        }
+        self.rig.console("data merge entity @e[tag=lives,limit=1] \{NoAI:1b\}")
+        let id = self.summon("pillager", "2.5 -60 6.5", tag, "")
+        // It sees the banner but never gets to where its path to it ends. What mobs pick up otherwise
+        // would be asked about first.
+        self.rig.console("attribute @e[tag=one,limit=1] follow_range base set 16")
+        self.rig.console("gamerule mob_griefing false")
+        // In the air it finds no path, and leaves the banner be for 600 ticks.
+        self.rig.tick_n(5)
+        _ = self.rig.server.stage_raid(0, [id], 24.0f32, some((8, -60, 0)))
+        let banner = ominous_banner(OMINOUS_LAYERS).to_snbt()
+
+        self.rig.console("summon item 3.4 -60 7.4 \{Item:{banner},Motion:[0.0,0.0,0.0]\}")
+        self.rig.tick_n(45)
+        let want = String("pillager head white_banner x1 source 0")
+        self.said(name.copy(), [want.copy()])
+        let done = tag == "yes"
+        self.has(name.copy(), "armor.head", "white_banner", if done { 1 } else { 0 }, 0, if done { 0 } else { 1 })
+        if not done {
+            self.rig.tick_n(540)
+            self.said("{name}, a while later", [])
+            self.rig.tick_n(60)
+            self.said("{name}, after 30 seconds", [want])
+        }
+        self.rig.console("gamerule mob_griefing true")
+        self.rig.console("gamerule raids false")
+        self.rig.console("setblock 8 -60 1 air")
+        self.rig.console("setblock 8 -60 0 air")
+        self.clean()
+        self.rig.console("gamerule raids true")
+    }
+
+    // Where each region's mobs have their turns apart, some of them on workers, they still ask.
+    fn apart(mut self) {
+        for tag in ["yes", "no", "item"] {
+            self.picked("zombie", tag, "", "iron_sword", 1, "weapon.mainhand", "mainhand", 1)
+            self.picked("panda", tag, "", "bamboo", 3, "weapon.mainhand", "mainhand", 3)
+            self.picked("piglin", tag, ",IsImmuneToZombification:1b", "gold_ingot", 2, "weapon.offhand", "offhand", 1)
+        }
+        for tag in ["yes", "no", "gone"] {
+            self.dispensed("zombie", tag, ",CanPickUpLoot:1b", "iron_helmet", "armor.head", "head")
+            self.dispensed("sulfur_cube", tag, "", "stone", "armor.body", "body")
+        }
+        for tag in ["yes", "no"] { self.led(tag) }
+    }
+
+    // A dispenser puts one of two on a mob in front of it.
+    fn dispensed(mut self, kind: str, tag: str, more: str, item: str, slot: str, named: str) {
+        let name = "{kind} dispensed {item}, {tag}"
+        self.rig.console("setblock {DISPENSER} dispenser[facing=south]\{Items:[\{Slot:0b,id:\"minecraft:{item}\",count:2\}]\}")
+        _ = self.summon(kind, "0.5 -60 5.5", tag, more)
+        self.rig.console("setblock 0 -60 3 redstone_block")
+        self.rig.tick_n(6)
+        self.said(name.copy(), ["{kind} {named} {item} x1 source 2 at {DISPENSER}"])
+        let done = tag == "yes"
+        self.has(name.copy(), slot, item, if done { 1 } else { 0 }, 0, 0)
+        let left = self.counted("items block {DISPENSER} container.0 {item}")
+        self.expect(left == (if done { 1 } else { 2 }), "{name}: {left} left in the dispenser")
+        if done { self.traced(name) }
+        self.clean()
+    }
+
+    // What isn't asked about.
+    fn silent(mut self) {
+        self.rig.console("setblock {DISPENSER} dispenser[facing=south]\{Items:[\{Slot:0b,id:\"minecraft:iron_helmet\",count:1\}]\}")
+        self.hold("iron_sword")
+        let stand = self.summon("armor_stand", "0.5 -60 5.5", "no", ",ShowArms:1b")
+        self.rig.console("setblock 0 -60 3 redstone_block")
+        self.rig.tick_n(6)
+        self.said(String("a dispenser on an armor stand"), [])
+        self.has(String("a dispenser on an armor stand"), "armor.head", "iron_helmet", 1, 0, 0)
+        self.rig.console("tp Alex 0.5 -60 7.5")
+        self.rig.tick()
+        self.rig.accept_pending(self.alex)
+        self.interact(stand)
+        self.said(String("an armor stand's use"), [])
+        self.clean()
+
+        _ = self.summon("villager", "2.5 -60 6.5", "no", ",CanPickUpLoot:1b")
+        self.rig.console("summon item 2.5 -60 6.5 \{Item:\{id:\"minecraft:wheat\",count:3\}\}")
+        self.rig.tick_n(45)
+        self.said(String("a villager's wheat"), [])
+        let left = self.counted(String("entity @e[type=item]"))
+        self.expect(left == 0, String("a villager left the wheat"))
+        self.clean()
+
+        _ = self.summon("zombie", "2.5 -60 6.5", "no", ",equipment:\{mainhand:\{id:\"minecraft:iron_sword\",count:1\}\}")
+        self.rig.console("item replace entity @e[tag=one] armor.head with minecraft:iron_helmet")
+        self.rig.tick_n(3)
+        self.said(String("a command's helmet"), [])
+        self.clean()
+
+        self.hold("dirt", 2)
+        let cube = self.summon("sulfur_cube", "0.5 -60 2.5", "yes", "")
+        self.interact(cube)
+        self.said(String("a block given to a sulfur cube"), [])
+        self.clean()
+    }
+
+    fn all(mut self) {
+        for tag in self.tags(["yes", "no", "gone", "moved", "item"]) {
+            self.picked("zombie", tag, "", "iron_sword", 1, "weapon.mainhand", "mainhand", 1)
+            self.picked("zombie", tag, "", "iron_chestplate", 1, "armor.chest", "chest", 1)
+        }
+        for tag in self.tags(["yes", "no", "gone", "item"]) {
+            self.picked("zombie", tag, ",equipment:\{mainhand:\{id:\"minecraft:wooden_sword\",count:1\}\},drop_chances:\{mainhand:2.0f\}", "diamond_sword", 1, "weapon.mainhand", "mainhand", 1, "wooden_sword")
+            self.picked("fox", tag, "", "apple", 1, "weapon.mainhand", "mainhand", 1)
+            self.picked("panda", tag, "", "bamboo", 3, "weapon.mainhand", "mainhand", 3)
+            self.picked("dolphin", tag, "", "cod", 2, "weapon.mainhand", "mainhand", 2)
+            self.picked("piglin", tag, ",IsImmuneToZombification:1b", "gold_ingot", 2, "weapon.offhand", "offhand", 1)
+            self.picked("sulfur_cube", tag, "", "stone", 2, "armor.body", "body", 1)
+        }
+        for tag in self.tags(["yes", "no", "gone", "moved", "hand", "walk"]) {
+            self.given("pig", tag, "", "saddle", "saddle", "saddle")
+            self.given("horse", tag, ",Tame:1b,Owner:ALEX", "iron_horse_armor", "armor.body", "body")
+            self.given("happy_ghast", tag, ",NoAI:1b", "white_harness", "armor.body", "body")
+            self.given("wolf", tag, ",Owner:ALEX", "wolf_armor", "armor.body", "body")
+            self.given("allay", tag, ",NoAI:1b", "stone", "weapon.mainhand", "mainhand")
+        }
+        for tag in self.tags(["yes", "no", "gone", "hand"]) {
+            self.given("piglin", tag, ",IsImmuneToZombification:1b", "gold_ingot", "weapon.offhand", "offhand")
+            for way in ["shift", "cursor", "key"] { self.in_menu(way, tag) }
+        }
+        for tag in self.tags(["yes", "no"]) { self.dragged(tag) }
+        for tag in self.tags(["yes", "no", "gone", "moved"]) {
+            self.dispensed("zombie", tag, ",CanPickUpLoot:1b", "iron_helmet", "armor.head", "head")
+            self.dispensed("pig", tag, "", "saddle", "saddle", "saddle")
+            self.dispensed("sulfur_cube", tag, "", "stone", "armor.body", "body")
+        }
+        self.silent()
+    }
+}
+
+fn prepared(start: own Rig, listens: bool, traces: bool) -> Scene {
+    var rig = start
+    if traces {
+        // The same draws on both servers.
+        rig.server.reseed_levels(0, 4199)
+        rig.server.seed_entities(4199)
+    }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "gamerule mob_griefing true", "time set 18000"] { rig.console(String(c)) }
+    let alex = rig.join("Alex")
+    rig.console("gamemode survival Alex")
+    rig.console("effect give Alex resistance infinite 4 true")
+    rig.clients[alex].listening = true
+    var s = Scene { rig: rig, alex: alex, uuid: String(), listens: listens, traces: traces }
+    let said = answer(mut s.rig, String("data get entity Alex UUID"))
+    let at = said.find("[I;") ?? panic("no UUID in {said}")
+    s.uuid = said[at..].trim().copy()
+    s.clean()
+    return s
+}
+
+pub fn main() {
+    for (key, traces) in [("CALCITE_MOB_EQUIPS_RECORD", false), ("CALCITE_MOB_EQUIPS_TRACE", true)] {
+        if let dir = variable(key) {
+            set_workers(case_workers())
+            // `dir` has the plugin in it or none.
+            let listens = not list(join(dir.copy(), "plugins"))!.is_empty()
+            let (start, _) = recorded_with_data(dir.copy(), ["equips"], join(dir.copy(), if traces { "world-traced" } else { "world" }), exists("{dir}/plugins/equips.wasm"))
+            var s = prepared(start, listens, traces)
+            s.all()
+            assert(s.wrong.is_empty(), "{s.wrong.len()} wrong:\n{s.wrong.join("\n")}")
+            stopped(mut s.rig)
+            if traces {
+                write_text(join(dir, "trace"), s.trace.join("\n"))!
+                return
+            }
+            _ = s.rig.server.take_logs()
+            write(join(dir, "inputs"), s.rig.server.take_log())!
+            return
+        }
+    }
+    if let dir = variable("CALCITE_MOB_EQUIPS_SPLIT") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["equips"], join(dir.copy(), "world-split"), exists("{dir}/plugins/equips.wasm"))
+        var s = prepared(start, true, false)
+        for tag in ["yes", "no"] { s.led(tag) }
+        s.rig.server.split_entities_for_test()
+        let bob = s.rig.join("Bob")
+        s.rig.console("tp Bob 2000 -60 0")
+        s.rig.accept_pending(bob)
+        s.rig.tick_n(3)
+        s.split = true
+        s.clean()
+        s.apart()
+        assert(s.wrong.is_empty(), "{s.wrong.len()} wrong:\n{s.wrong.join("\n")}")
+        stopped(mut s.rig)
+        return
+    }
+    if let dir = variable("CALCITE_MOB_EQUIPS_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["equips"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/equips.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_MOB_EQUIPS_FIXTURES")
+    let publish = "CALCITE_BUILD_MOB_EQUIPS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["equips"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "equips", String(CODE), "\"events\", \"world_write\", \"player_admin\"", runtime == "wasm", "1.193"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_mob_equips", "CALCITE_MOB_EQUIPS_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_mob_equips", "CALCITE_MOB_EQUIPS_REPLAY", dir.copy(), workers, true)
+            run_child_on("plugin_mob_equips", "CALCITE_MOB_EQUIPS_SPLIT", dir.copy(), workers, true)
+        }
+        let bare = temp_dir()!
+        make_dir_all("{bare}/plugins")!
+        for workers in [1usize, 4usize] {
+            for at in [dir.copy(), bare.copy()] { run_child_on("plugin_mob_equips", "CALCITE_MOB_EQUIPS_TRACE", at, workers, true) }
+            let with = read_text("{dir}/trace")!!.split("\n")
+            let without = read_text("{bare}/trace")!!.split("\n")
+            assert(with.len() == without.len() and with.len() > 50, "{with.len()} and {without.len()} lines")
+            for i in 0..with.len() { assert(with[i] == without[i], "{runtime}, {workers} workers, with the plugin: {with[i]}\nwithout: {without[i]}") }
+        }
+        remove_dir_all(bare)!
+        remove_dir_all(dir)!
+        println("{runtime} mob equipment and 1 and 4 worker replay")
+    }
+    println("ok")
+}

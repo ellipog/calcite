@@ -2239,3 +2239,52 @@ Before a new criterion is granted outside a live plugin call. Cancelling leaves 
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `advancement` | `str` | no | The advancement's registry ID. |
 | `criterion` | `str` | no | The criterion name. |
+
+## entity_leash
+
+A player is about to tie an entity to a new holder: with a lead used on a mob or a boat, by tying what they lead to a fence or to another entity, or by taking it back from a fence. It fires once for each entity, before a lead is used up, a knot appears or the leash it already has comes off. Cancelling leaves that entity as it was, and the use ends there if none is left to tie. No field can be changed. Nothing at all is tied if a handler removes or moves one of them or the holder, changes its equipment, or changes the player's held item, selected hotbar slot, menu, world, game mode or position. It doesn't fire for a wandering trader's llamas, for a mob that turns into another and keeps its leash, for a leash that loads with its chunk, or for commands and what plugins do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 140 | 1.193 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob or boat that gets tied. |
+| `holder` | [`handle:entity`](README.md#handles) | no | What would hold it: a player, a mob, a boat or the knot on a fence. Left out if the fence has no knot yet. Optional. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who does it. |
+| `pos` | `block_pos` | no | The fence, in the entity's world. Left out if it isn't tied to one. Optional. |
+
+## entity_unleash
+
+An entity is about to come off its leash and be free. It fires once for each entity, before a lead drops and before shears wear. Cancelling keeps it on the leash, except with the cause `holder_gone`, where nothing is left to hold it and cancelling does nothing. With `distance` it's then pulled back, and it fires again only after the entity has been back within reach. With `boarding` it fires in the mob's next tick, when it already rides, and cancelling lets it ride on the leash. If every leash is kept, shears don't wear and a dispenser clicks as it does when it fails, but a firework rocket is used as usual. No field can be changed. For a player's use or a dispenser's, nothing comes off if a handler removes or moves one of the entities, changes its equipment, or changes the player's held item, selected hotbar slot, menu, world, game mode or position. It doesn't fire for an entity that gets a new holder, which is `entity_leash`, for one that dies, is removed, goes into a bucket or a hive, changes world or turns into another, or for commands and what plugins do.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 141 | 1.193 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob or boat on the leash. |
+| `holder` | [`handle:entity`](README.md#handles) | no | What holds it: a player, a mob, a boat or the knot on a fence. Left out with the cause `holder_gone`. Optional. |
+| `cause` | [`enum:UnleashCause`](types.md#unleashcause) | no | Why. Later versions may add more. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who does it. Left out if no player does. Optional. |
+| `pos` | `block_pos` | no | The dispenser that cuts it, in the entity's world. Optional. |
+
+## entity_equip
+
+A mob is about to wear a new item or take it in its hand: one it picks up from the ground, one a player gives it, or one from a dispenser. It fires before anything changes hands. The same item with other wear is a new one too. Cancelling leaves the mob as it was. An item on the ground stays there, and the mob leaves it alone for 30 seconds. A player keeps the item, and a dispenser clicks as it does when it fails. No field can be changed. The same happens if a handler removes or moves the mob, changes its equipment, removes the item on the ground, or changes the player's held item, inventory, selected hotbar slot, menu, world, game mode or position. It doesn't fire for what a mob spawns or loads with, for a new count of the same item, for what is taken off, or for what a mob makes, moves or uses up by itself. Nor does it fire for what goes into a villager's or an allay's inventory, for players, armor stands and mannequins, or for commands and what plugins do. A block that a player gives a sulfur cube fires `sulfur_cube_swallow` instead.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 142 | 1.193 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `slot` | `str` | no | The equipment slot, such as mainhand or chest. |
+| `old` | `item` | no | What is in the slot now. Left out if it's empty. Optional. |
+| `item` | `item` | no | What goes in the slot. |
+| `source` | [`enum:EquipSource`](types.md#equipsource) | no | How the mob gets it. Later versions may add more. |
+| `player` | [`handle:player`](README.md#handles) | no | The player who gives it. Left out if no player does. Optional. |
+| `pos` | `block_pos` | no | The dispenser, in the mob's world. Optional. |

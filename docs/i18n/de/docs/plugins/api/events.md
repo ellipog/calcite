@@ -2239,3 +2239,52 @@ Vor dem Gewähren eines neuen Kriteriums außerhalb eines Live-Aufrufs. Abbreche
 | `player` | [`handle:player`](README.md#handles) | nein | Spieler. |
 | `advancement` | `str` | nein | ID des Fortschritts. |
 | `criterion` | `str` | nein | Name des Kriteriums. |
+
+## entity_leash
+
+Ein Spieler bindet eine Entität gleich an einen neuen Halter: mit einer Leine, die er auf eine Kreatur oder ein Boot anwendet, indem er das, was er führt, an einen Zaun oder eine andere Entität bindet, oder indem er es von einem Zaun zurücknimmt. Das Ereignis wird für jede Entität einmal ausgelöst, bevor eine Leine verbraucht wird, ein Knoten erscheint oder die bisherige Leine abgeht. Nach einem Abbruch bleibt diese Entität, wie sie war, und die Benutzung endet dort, wenn keine zum Anbinden übrig ist. Kein Feld lässt sich ändern. Es wird gar nichts angebunden, wenn ein Handler eine der Entitäten oder den Halter entfernt oder versetzt, deren Ausrüstung ändert oder den gehaltenen Gegenstand, den gewählten Platz der Schnellzugriffsleiste, das Menü, die Welt, den Spielmodus oder die Position des Spielers ändert. Das Ereignis wird nicht ausgelöst für die Lamas eines fahrenden Händlers, für eine Kreatur, die sich verwandelt und ihre Leine behält, für eine Leine, die mit ihrem Chunk geladen wird, sowie bei Befehlen und dem, was Plugins tun.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 140 | 1.193 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kreatur oder das Boot, das angebunden wird. |
+| `holder` | [`handle:entity`](README.md#handles) | nein | Was sie halten würde: ein Spieler, eine Kreatur, ein Boot oder der Knoten an einem Zaun. Fehlt, wenn der Zaun noch keinen Knoten hat. Optional. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der es tut. |
+| `pos` | `block_pos` | nein | Der Zaun in der Welt der Entität. Fehlt, wenn sie nicht an einen gebunden wird. Optional. |
+
+## entity_unleash
+
+Eine Entität kommt gleich von der Leine und ist dann frei. Das Ereignis wird für jede Entität einmal ausgelöst, bevor eine Leine fällt und bevor sich eine Schere abnutzt. Nach einem Abbruch bleibt sie an der Leine. Nur beim Grund `holder_gone` hat ein Abbruch keine Wirkung, weil nichts mehr da ist, das sie halten könnte. Bei `distance` wird sie dann zurückgezogen, und das Ereignis wird erst wieder ausgelöst, nachdem sie in Reichweite war. Bei `boarding` wird es im nächsten Tick der Kreatur ausgelöst, wenn sie schon mitfährt, und nach einem Abbruch fährt sie an der Leine mit. Bleiben alle Leinen dran, nutzt sich die Schere nicht ab und ein Werfer klickt wie bei einem Fehlschlag, eine Feuerwerksrakete wird aber wie üblich benutzt. Kein Feld lässt sich ändern. Bei der Benutzung durch einen Spieler oder Werfer kommt nichts von der Leine, wenn ein Handler eine der Entitäten entfernt oder versetzt, deren Ausrüstung ändert oder den gehaltenen Gegenstand, den gewählten Platz der Schnellzugriffsleiste, das Menü, die Welt, den Spielmodus oder die Position des Spielers ändert. Das Ereignis wird nicht ausgelöst für eine Entität, die einen neuen Halter bekommt, denn das ist `entity_leash`, für eine, die stirbt, entfernt wird, in einen Eimer oder Bienenstock kommt, die Welt wechselt oder sich verwandelt, sowie bei Befehlen und dem, was Plugins tun.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 141 | 1.193 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kreatur oder das Boot an der Leine. |
+| `holder` | [`handle:entity`](README.md#handles) | nein | Was sie hält: ein Spieler, eine Kreatur, ein Boot oder der Knoten an einem Zaun. Fehlt beim Grund `holder_gone`. Optional. |
+| `cause` | [`enum:UnleashCause`](types.md#unleashcause) | nein | Der Grund. Spätere Versionen können weitere Werte ergänzen. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der es tut. Fehlt, wenn es kein Spieler ist. Optional. |
+| `pos` | `block_pos` | nein | Der Werfer, der sie durchschneidet, in der Welt der Entität. Optional. |
+
+## entity_equip
+
+Eine Kreatur trägt gleich einen neuen Gegenstand oder nimmt ihn in die Hand: einen, den sie vom Boden aufhebt, einen, den ihr ein Spieler gibt, oder einen aus einem Werfer. Das Ereignis wird ausgelöst, bevor etwas den Besitzer wechselt. Auch derselbe Gegenstand mit anderer Abnutzung ist ein neuer. Nach einem Abbruch bleibt die Kreatur, wie sie war. Ein Gegenstand am Boden bleibt liegen, und die Kreatur beachtet ihn 30 Sekunden lang nicht. Ein Spieler behält den Gegenstand, und ein Werfer klickt wie bei einem Fehlschlag. Kein Feld lässt sich ändern. Dasselbe geschieht, wenn ein Handler die Kreatur entfernt oder versetzt, ihre Ausrüstung ändert, den Gegenstand am Boden entfernt oder den gehaltenen Gegenstand, das Inventar, den gewählten Platz der Schnellzugriffsleiste, das Menü, die Welt, den Spielmodus oder die Position des Spielers ändert. Das Ereignis wird nicht ausgelöst für das, womit eine Kreatur erscheint oder geladen wird, für eine neue Anzahl desselben Gegenstands, für das, was abgelegt wird, und für das, was eine Kreatur selbst herstellt, umräumt oder verbraucht. Es wird auch nicht ausgelöst für das, was ins Inventar eines Dorfbewohners oder Hilfsgeists kommt, für Spieler, Rüstungsständer und Mannequins sowie bei Befehlen und dem, was Plugins tun. Ein Block, den ein Spieler einem Schwefelwürfel gibt, löst stattdessen `sulfur_cube_swallow` aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 142 | 1.193 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Kreatur. |
+| `slot` | `str` | nein | Der Ausrüstungsplatz, etwa mainhand oder chest. |
+| `old` | `item` | nein | Was jetzt auf dem Platz ist. Fehlt, wenn er leer ist. Optional. |
+| `item` | `item` | nein | Was auf den Platz kommt. |
+| `source` | [`enum:EquipSource`](types.md#equipsource) | nein | Wie die Kreatur daran kommt. Spätere Versionen können weitere Werte ergänzen. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der ihn gibt. Fehlt, wenn es kein Spieler ist. Optional. |
+| `pos` | `block_pos` | nein | Der Werfer in der Welt der Kreatur. Optional. |

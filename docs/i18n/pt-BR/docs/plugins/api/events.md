@@ -2239,3 +2239,52 @@ Antes de conceder um novo critério fora de uma chamada ao vivo. Cancelar manté
 | `player` | [`handle:player`](README.md#handles) | não | Jogador. |
 | `advancement` | `str` | não | ID do progresso. |
 | `criterion` | `str` | não | Nome do critério. |
+
+## entity_leash
+
+Um jogador está prestes a prender uma entidade a algo novo: com uma guia usada em uma criatura ou em um barco, ao prender o que conduz a uma cerca ou a outra entidade, ou ao pegá-lo de volta de uma cerca. O evento é disparado uma vez para cada entidade, antes de uma guia ser gasta, de um nó aparecer ou de a guia que ela já tem se soltar. Ao cancelar, essa entidade fica como estava, e o uso termina ali se não restar nenhuma para prender. Nenhum campo pode ser alterado. Nada é preso se um manipulador remover ou mover uma delas ou quem a seguraria, mudar o equipamento delas, ou mudar o item na mão, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Não o disparam as lhamas de um vendedor ambulante, uma criatura que vira outra e mantém a guia, uma guia que é carregada com seu chunk, comandos nem o que os plugins fazem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 140 | 1.193 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura ou o barco que é preso. |
+| `holder` | [`handle:entity`](README.md#handles) | não | O que a seguraria: um jogador, uma criatura, um barco ou o nó em uma cerca. Ausente se a cerca ainda não tiver nó. Opcional. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que faz isso. |
+| `pos` | `block_pos` | não | A cerca, no mundo da entidade. Ausente se ela não for presa a uma. Opcional. |
+
+## entity_unleash
+
+Uma entidade está prestes a se soltar da guia e ficar livre. O evento é disparado uma vez para cada entidade, antes de uma guia cair e de a tesoura se gastar. Ao cancelar, ela continua na guia, exceto com a causa `holder_gone`, em que não resta nada para segurá-la e cancelar não faz nada. Com `distance`, ela é então puxada de volta, e o evento só é disparado outra vez depois de a entidade ter voltado ao alcance. Com `boarding`, ele é disparado no tick seguinte da criatura, quando ela já está a bordo, e ao cancelar ela viaja com a guia. Se todas as guias forem mantidas, a tesoura não se gasta e o ejetor faz o clique de quando falha, mas um foguete é usado normalmente. Nenhum campo pode ser alterado. Quando é um jogador ou um ejetor que faz isso, nada se solta se um manipulador remover ou mover uma das entidades, mudar o equipamento dela, ou mudar o item na mão, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Não o disparam uma entidade que passa a ser segurada por outra coisa, que é `entity_leash`, uma que morre, é removida, entra em um balde ou em uma colmeia, muda de mundo ou vira outra, comandos nem o que os plugins fazem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 141 | 1.193 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura ou o barco na guia. |
+| `holder` | [`handle:entity`](README.md#handles) | não | O que a segura: um jogador, uma criatura, um barco ou o nó em uma cerca. Ausente com a causa `holder_gone`. Opcional. |
+| `cause` | [`enum:UnleashCause`](types.md#unleashcause) | não | O motivo. Versões posteriores podem acrescentar outros. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que faz isso. Ausente se não for um jogador. Opcional. |
+| `pos` | `block_pos` | não | O ejetor que a corta, no mundo da entidade. Opcional. |
+
+## entity_equip
+
+Uma criatura está prestes a vestir um item novo ou a pegá-lo na mão: um que ela pega do chão, um que um jogador dá ou um de um ejetor. O evento é disparado antes que qualquer coisa mude de mãos. O mesmo item com outro desgaste também é novo. Ao cancelar, a criatura fica como estava. Um item no chão continua lá, e a criatura o ignora por 30 segundos. Um jogador fica com o item, e um ejetor faz o clique de quando falha. Nenhum campo pode ser alterado. O mesmo acontece se um manipulador remover ou mover a criatura, mudar o equipamento dela, remover o item do chão, ou mudar o item na mão, o inventário, o espaço selecionado da barra de acesso rápido, o menu, o mundo, o modo de jogo ou a posição do jogador. Não o disparam o que uma criatura já tem ao surgir ou ser carregada, uma nova quantidade do mesmo item, o que é tirado, nem o que uma criatura faz, move ou gasta por conta própria. Também não o disparam o que vai para o inventário de um aldeão ou de um allay, jogadores, suportes de armadura e manequins, comandos nem o que os plugins fazem. Um bloco que um jogador dá a um cubo de enxofre dispara `sulfur_cube_swallow` em vez disso.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 142 | 1.193 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A criatura. |
+| `slot` | `str` | não | O espaço de equipamento, como mainhand ou chest. |
+| `old` | `item` | não | O que está no espaço agora. Ausente se estiver vazio. Opcional. |
+| `item` | `item` | não | O que vai para o espaço. |
+| `source` | [`enum:EquipSource`](types.md#equipsource) | não | Como a criatura o consegue. Versões posteriores podem acrescentar outros. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que o dá. Ausente se não for um jogador. Opcional. |
+| `pos` | `block_pos` | não | O ejetor, no mundo da criatura. Opcional. |

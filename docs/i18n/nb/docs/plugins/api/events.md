@@ -2239,3 +2239,52 @@ Før et nytt kriterium tildeles utenfor et direktekall. Avbrudd lar fremdriften 
 | `player` | [`handle:player`](README.md#handles) | nei | Spiller. |
 | `advancement` | `str` | nei | Fremdrifts-ID. |
 | `criterion` | `str` | nei | Navn på kriteriet. |
+
+## entity_leash
+
+En spiller er i ferd med å binde en entitet til noe nytt: med et bånd brukt på et vesen eller en båt, ved å binde det de leier til et gjerde eller en annen entitet, eller ved å ta det tilbake fra et gjerde. Hendelsen utløses én gang for hver entitet, før et bånd brukes opp, en knute dukker opp eller båndet den alt har, løsner. Avbryter du, blir den entiteten som den var, og bruken slutter der hvis ingen er igjen å binde. Ingen felter kan endres. Ingenting bindes hvis en handler fjerner eller flytter en av dem eller det som skal holde dem, endrer utstyret deres, eller endrer gjenstanden i hånden, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. Den utløses ikke for lamaene til en omreisende handelsmann, for et vesen som blir til en annen art og beholder båndet, for et bånd som lastes med chunken sin, eller for kommandoer og det plugins gjør.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 140 | 1.193 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet eller båten som bindes. |
+| `holder` | [`handle:entity`](README.md#handles) | nei | Det som ville holdt den: en spiller, et vesen, en båt eller knuten på et gjerde. Mangler hvis gjerdet ikke har noen knute ennå. Valgfritt. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som gjør det. |
+| `pos` | `block_pos` | nei | Gjerdet, i verdenen til entiteten. Mangler hvis den ikke bindes til et gjerde. Valgfritt. |
+
+## entity_unleash
+
+En entitet er i ferd med å komme av båndet og bli fri. Hendelsen utløses én gang for hver entitet, før et bånd faller og før en saks slites. Avbryter du, blir den på båndet, unntatt med årsaken `holder_gone`, der ingenting er igjen til å holde den og det å avbryte ikke gjør noe. Med `distance` trekkes den så tilbake, og hendelsen utløses ikke igjen før entiteten har vært innen rekkevidde. Med `boarding` utløses den i det neste ticket til vesenet, når det alt sitter på, og avbryter du, sitter det på med båndet på. Beholdes alle båndene, slites ikke saksen, og en utskyter klikker slik den gjør når den mislykkes, men en fyrverkerirakett brukes som vanlig. Ingen felter kan endres. Når det er en spiller eller en utskyter som gjør det, løsner ingenting hvis en handler fjerner eller flytter en av entitetene, endrer utstyret dens, eller endrer gjenstanden i hånden, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. Den utløses ikke for en entitet som bindes til noe nytt, for det er `entity_leash`, for en som dør, fjernes, havner i en bøtte eller en bikube, bytter verden eller blir til en annen art, eller for kommandoer og det plugins gjør.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 141 | 1.193 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet eller båten på båndet. |
+| `holder` | [`handle:entity`](README.md#handles) | nei | Det som holder den: en spiller, et vesen, en båt eller knuten på et gjerde. Mangler med årsaken `holder_gone`. Valgfritt. |
+| `cause` | [`enum:UnleashCause`](types.md#unleashcause) | nei | Årsaken. Senere versjoner kan legge til flere. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som gjør det. Mangler hvis ingen spiller gjør det. Valgfritt. |
+| `pos` | `block_pos` | nei | Utskyteren som klipper det, i verdenen til entiteten. Valgfritt. |
+
+## entity_equip
+
+Et vesen er i ferd med å ta på seg en ny gjenstand eller ta den i hånden: en det plukker opp fra bakken, en det får av en spiller, eller en fra en utskyter. Hendelsen utløses før noe bytter hender. Den samme gjenstanden med annen slitasje er også en ny. Avbryter du, blir vesenet som det var. En gjenstand på bakken blir liggende, og vesenet lar den være i 30 sekunder. En spiller beholder gjenstanden, og en utskyter klikker slik den gjør når den mislykkes. Ingen felter kan endres. Det samme skjer hvis en handler fjerner eller flytter vesenet, endrer utstyret dets, fjerner gjenstanden på bakken, eller endrer gjenstanden i hånden, inventaret, den valgte hurtigplassen, menyen, verdenen, spillmodusen eller posisjonen til spilleren. Den utløses ikke for det et vesen dukker opp eller lastes med, for nytt antall av samme gjenstand, for det som tas av, eller for det et vesen lager, flytter eller bruker opp selv. Den utløses heller ikke for det som havner i inventaret til en landsbyboer eller allay, for spillere, rustningsstativer og utstillingsdukker, eller for kommandoer og det plugins gjør. En blokk som en spiller gir en svovelkube, utløser `sulfur_cube_swallow` i stedet.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 142 | 1.193 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Vesenet. |
+| `slot` | `str` | nei | Utstyrsplassen, for eksempel mainhand eller chest. |
+| `old` | `item` | nei | Det som er på plassen nå. Mangler hvis den er tom. Valgfritt. |
+| `item` | `item` | nei | Det som havner på plassen. |
+| `source` | [`enum:EquipSource`](types.md#equipsource) | nei | Hvordan vesenet får det. Senere versjoner kan legge til flere. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som gir det. Mangler hvis ingen spiller gjør det. Valgfritt. |
+| `pos` | `block_pos` | nei | Utskyteren, i verdenen til vesenet. Valgfritt. |

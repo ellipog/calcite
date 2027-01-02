@@ -1,0 +1,863 @@
+/// Mobs and boats about to be tied to a leash or come off it: plugins hear of each before any of it is
+/// done and may refuse it, and no lead is lost or doubled whatever their handlers do meanwhile.
+module test.plugin_mob_leashes
+
+import plugin.isolation.{CallClock}
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundClientTickEnd, ServerboundInteract, ServerboundMovePlayerPos, ServerboundPlayerCommand, ServerboundUseItem}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+
+import test.support.hostile.{Rig, answer, packet, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
+import world.pos.{BlockPos}
+
+const CODE: str = #"
+import calcite.{AbiError, BlockPos, Entity, LOG_LEVEL_INFO, Location, Player, RegionCtx, RegistryEntry, STATUS_DENIED}
+import calcite.attrs.{on, plugin}
+import calcite.items.{new_item}
+import calcite.kit.{Event, compound, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "leashes", api: "1.193")
+pub struct Leashes {
+    ties: Ties
+    frees: Frees
+}
+
+fn kind(ctx: RegionCtx, entity: Entity) -> String ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: (try ctx.entity_snapshot(entity)).kind })).replace("minecraft:", "")
+}
+
+// Does what the entity's tags ask for, which are read from its NBT as the event comes.
+fn act(ctx: RegionCtx, e: Event, event: str, said: own String) ! AbiError {
+    let entity = e.entity("entity")!
+    let nbt = compound(try from_bytes(try ctx.entity_nbt_read(entity)))!
+    var tags = List<String>()
+    if let given = nbt.find("Tags") {
+        if let Tag.List(all) = given {
+            for t in all { if let Tag.String(name) = t { tags.push(name.copy()) } }
+        }
+    }
+    var text = said
+    if let p = e.get<BlockPos>("pos") { text = "{text} at {p.x} {p.y} {p.z}" }
+    if let player = e.player("player") { text = "{text} by {try ctx.player_name(player)}" }
+    try ctx.log(LOG_LEVEL_INFO, text)
+    let err(fixed) = ctx.event_set_field("entity", to_bytes(e.fields["entity"])) else panic("changed the entity")
+    assert(fixed.code == STATUS_DENIED)
+    if tags.contains("fault") { panic("as asked") }
+    if tags.contains("no") or tags.contains("no_{event}") { try Event.cancel(ctx, true) }
+    if tags.contains("gone") { try ctx.entity_remove(entity) }
+    if tags.contains("moved") {
+        let at = try ctx.entity_snapshot(entity)
+        try ctx.entity_teleport(entity, Location { world: (try ctx.entity_world(entity)).raw, x: at.x, y: at.y + 2.0, z: at.z })
+    }
+    if tags.contains("holder") { if let holder = e.entity("holder") { try ctx.entity_remove(holder) } }
+    if tags.contains("all_walk") {
+        for p in try ctx.server_players() {
+            var to = try ctx.player_location(Player { raw: p.player })
+            to.x += 0.25
+            try ctx.player_teleport(Player { raw: p.player }, to)
+        }
+    }
+    if let player = e.player("player") {
+        if tags.contains("hand") {
+            try ctx.inventory_set(try ctx.player_inventory(player), 0, try (try new_item("minecraft:dirt")).build(ctx))
+        }
+        if tags.contains("walk") {
+            var to = try ctx.player_location(player)
+            to.x += 0.25
+            try ctx.player_teleport(player, to)
+        }
+    }
+}
+
+@on("entity_leash")
+pub fn ties(ctx: RegionCtx, e: Event) ! AbiError {
+    let to = if let h = e.entity("holder") { try kind(ctx, h) } else { String("a fence") }
+    try act(ctx, e, "leash", "leash {try kind(ctx, e.entity("entity")!)} to {to}")
+}
+
+@on("entity_unleash")
+pub fn frees(ctx: RegionCtx, e: Event) ! AbiError {
+    let from = if let h = e.entity("holder") { " from {try kind(ctx, h)}" } else { "" }
+    try act(ctx, e, "unleash", "unleash {try kind(ctx, e.entity("entity")!)}{from} cause {e.get<u32>("cause")!}")
+}
+"#
+
+// The fence mobs are tied to, and a dispenser south of which they stand.
+const FENCE: str = "2 -60 2"
+const DISPENSER: str = "0 -60 4"
+// The UUID of a mob that holds others.
+const HOLDER: str = "[I;9,9,9,9]"
+
+struct Scene {
+    rig: Rig
+    alex: usize
+    uuid: String
+    // Whether the plugin is there, and whether only what it doesn't refuse is played, to compare with a
+    // server without it.
+    listens: bool
+    traces: bool
+    // A player far off, whose region's mobs have their turns apart from those here.
+    bob: usize? = none
+    // What the plugin's calls are timed by once it's set.
+    clock: Box<[u64; 2]>? = none
+    sequence: i32 = 0
+    trace: List<String> = List<String>()
+    wrong: List<String> = List<String>()
+}
+
+impl Scene {
+    fn heard(mut self) -> List<String> {
+        var out = List<String>()
+        let d = mut self.rig.server.driver.value else return out
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Log(_, _, text) => out.push(text.copy()),
+                Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                _ => {},
+            }
+        }
+        return out
+    }
+
+    fn expect(mut self, right: bool, what: own String) {
+        if not right { self.wrong.push(what) }
+    }
+
+    fn said(mut self, name: String, want: List<String>) {
+        let got = self.heard()
+        if self.listens { self.expect(got == want, "{name}: heard {got}, want {want}") }
+    }
+
+    fn counted(mut self, test: String) -> i32 {
+        let said = answer(mut self.rig, "execute if {test}")
+        let parts = said.split("Count: ")
+        if parts.len() == 2 { return i32.parse(parts[1].trim())! }
+        assert(said.contains("Test failed") or said.contains("No entity was found"), "{test}: {said}")
+        return 0
+    }
+
+    fn held(mut self, item: str) -> i32 {
+        return self.counted("items entity Alex container.* {item}")
+    }
+
+    fn dropped(mut self) -> i32 {
+        return self.counted(String("items entity @e[type=item] contents lead"))
+    }
+
+    // Whether the entity tagged `who` is on a leash, by what it saves.
+    fn leashed(mut self, who: str) -> bool {
+        return answer(mut self.rig, "data get entity @e[tag={who},limit=1] leash").contains("entity data")
+    }
+
+    fn stands(mut self, name: String, who: str, want: bool) {
+        let there = self.counted("entity @e[tag={who}]") > 0
+        self.expect(there == want, "{name}: {who} there {there}")
+    }
+
+    fn led_still(mut self, name: String, who: str, want: bool) {
+        let on = self.leashed(who)
+        self.expect(on == want, "{name}: {who} leashed {on}")
+    }
+
+    fn lying(mut self, name: String, want: i32) {
+        let lie = self.dropped()
+        self.expect(lie == want, "{name}: {lie} leads dropped, want {want}")
+    }
+
+    fn worn(mut self, name: String, item: str, want: i32) {
+        let got = self.held(item)
+        self.expect(got == want, "{name}: {got} of {item} held, want {want}")
+    }
+
+    // That the entity tagged `who` is on a leash where `want`, and how many leads the player has and lie
+    // about.
+    fn leads(mut self, name: String, who: str, want: bool, held: i32, dropped: i32) {
+        let on = self.leashed(who)
+        self.expect(on == want, "{name}: {who} leashed {on}")
+        let (got, lie) = (self.held("lead"), self.dropped())
+        if got == held and lie == dropped { return }
+        let inventory = answer(mut self.rig, String("data get entity Alex Inventory"))
+        self.wrong.push("{name}: {got} leads held and {lie} dropped, want {held} and {dropped}: {inventory}")
+    }
+
+    fn corrected(mut self, name: String) {
+        let sent = self.rig.clients[self.alex].heard.copy()
+        self.expect(sent.contains("container_set_content") and sent.contains("set_entity_link"), "{name}: the client isn't corrected, {sent}")
+    }
+
+    fn hold(mut self, item: str, count: i32 = 1) {
+        self.rig.console("item replace entity Alex container.0 with minecraft:{item} {count}")
+        self.rig.tick()
+        _ = self.heard()
+    }
+
+    // An entity tagged `who` and `tag`, led by the player where `more` says `LED`, and its ID.
+    fn summon(mut self, kind: str, at: str, who: str, tag: str, more: String = "") -> i32 {
+        self.rig.clients[self.alex].seen.clear()
+        let rest = more.replace("LED", "leash:\{UUID:{self.uuid}\}")
+        self.rig.console("summon {kind} {at} \{PersistenceRequired:1b,Tags:[\"{who}\",\"{tag}\"]{rest}\}")
+        self.rig.tick()
+        let seen = self.rig.clients[self.alex].seen.copy()
+        assert(not seen.is_empty(), "{kind} isn't shown")
+        return seen[seen.len() - 1]
+    }
+
+    // A tick for leashes that were summoned to find their holders, and nothing heard of it.
+    fn tied(mut self, name: String) {
+        self.rig.tick_n(3)
+        self.said("{name}, tied", [])
+        self.rig.clients[self.alex].heard.clear()
+    }
+
+    fn interact(mut self, id: i32, sneaking: bool = false) {
+        self.rig.send(self.alex, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, if sneaking { 1u8 } else { 0u8 }] }, State.Play))
+        self.rig.tick()
+    }
+
+    fn use_fence(mut self) {
+        self.sequence += 1
+        self.rig.send(self.alex, use_on(BlockPos { x: 2, y: -60, z: 2 }, self.sequence))
+        self.rig.tick()
+    }
+
+    // Everything but the player gone, and them back where they were with nothing.
+    fn clean(mut self) {
+        self.rig.console("kill @e[type=!player]")
+        self.rig.console("clear Alex")
+        self.rig.console("setblock {FENCE} air")
+        self.rig.console("setblock 0 -60 3 air")
+        self.rig.console("setblock {DISPENSER} air")
+        self.rig.console("tp Alex 0.5 -60 0.5")
+        self.rig.accept_pending(self.alex)
+        // What died is in the level until its last tick.
+        self.rig.tick_n(22)
+        self.rig.console("kill @e[type=!player]")
+        self.rig.console("clear Alex")
+        if self.bob != none { self.rig.console("summon sheep 2002 -60 4") }
+        self.rig.tick()
+        _ = self.heard()
+        self.rig.clients[self.alex].heard.clear()
+    }
+
+    // What's left of a scene without anything for the plugin to refuse, and what the player was sent.
+    fn traced(mut self, name: String) {
+        if self.traces {
+            let sent = self.rig.clients[self.alex].heard.join(" ")
+            self.trace.push("{name} packets {sent}")
+            for of in ["@e[type=!player,limit=1,sort=nearest]", "@e[type=!player,limit=1,sort=furthest]", "@e[type=item,limit=1,sort=furthest]", "Alex"] {
+                self.trace.push("{name} {answer(mut self.rig, "data get entity {of}")}")
+            }
+            self.trace.push("{name} {answer(mut self.rig, String("execute if entity @e"))}")
+            self.trace.push("{name} {answer(mut self.rig, String("random value 0..1000000"))}")
+        }
+    }
+
+    // Those of `all` that are played.
+    fn tags(self, all: List<str>) -> List<str> {
+        return if self.traces { ["yes"] } else { all.copy() }
+    }
+
+    // A lead used on a mob or a boat.
+    fn led(mut self, kind: str, tag: str) {
+        let name = "{kind} led, {tag}"
+        self.hold("lead", 2)
+        let id = self.summon(kind, "0.5 -60 2.5", "one", tag, ",NoAI:1b")
+        self.rig.clients[self.alex].heard.clear()
+        self.interact(id)
+        self.said(name.copy(), ["leash {kind} to player by Alex"])
+        let done = tag == "yes"
+        if not done { self.corrected(name.copy()) }
+        self.leads(name.copy(), "one", done, if tag == "hand" { 0 } else if done { 1 } else { 2 }, 0)
+        self.stands(name.copy(), "one", tag != "gone")
+        if done { self.traced(name) }
+        self.clean()
+    }
+
+    // A lead used on what's tied to a fence moves it over, which only the new holder is asked about.
+    fn taken(mut self, tag: str) {
+        let name = "cow taken off a fence with a lead, {tag}"
+        self.rig.console("setblock {FENCE} oak_fence")
+        self.hold("lead", 2)
+        _ = self.summon("cow", "0.5 -60 2.5", "one", tag, ",NoAI:1b,leash:[I;2,-60,2]")
+        // The knot is shown after it.
+        let id = self.rig.clients[self.alex].seen[0]
+        self.tied(name.copy())
+        self.interact(id)
+        self.said(name.copy(), ["leash cow to player by Alex"])
+        let done = tag == "yes"
+        self.leads(name.copy(), "one", true, if done { 1 } else { 2 }, if done { 1 } else { 0 })
+        let knots = self.counted(String("entity @e[type=leash_knot]"))
+        self.expect(knots == (if done { 0 } else { 1 }), "{name}: {knots} knots")
+        if done { self.traced(name) }
+        self.clean()
+    }
+
+    // What the player leads let go by hand.
+    fn let_go(mut self, kind: str, tag: str) {
+        let name = "{kind} let go, {tag}"
+        let id = self.summon(kind, "0.5 -60 2.5", "one", tag, ",NoAI:1b,LED")
+        self.tied(name.copy())
+        self.interact(id)
+        self.said(name.copy(), ["unleash {kind} from player cause 0 by Alex"])
+        let done = tag == "yes"
+        if not done { self.corrected(name.copy()) }
+        if tag == "gone" {
+            self.stands(name.copy(), "one", false)
+            self.lying(name.copy(), 0)
+        } else {
+            self.leads(name.copy(), "one", not done, 0, if done { 1 } else { 0 })
+        }
+        if done { self.traced(name) }
+        self.clean()
+    }
+
+    // Shears on a pig the player leads that a boat is tied to: each of the two leashes is asked about.
+    fn cut(mut self, pig: str, boat: str) {
+        let name = "pig and boat cut, {pig} and {boat}"
+        self.hold("shears")
+        let id = self.summon("pig", "0.5 -60 2.5", "one", pig, ",NoAI:1b,UUID:{HOLDER},LED")
+        _ = self.summon("oak_boat", "2.5 -60 3.5", "two", boat, ",leash:\{UUID:{HOLDER}\}")
+        self.tied(name.copy())
+        self.interact(id)
+        var want: List<String> = ["unleash pig from player cause 1 by Alex"]
+        if pig != "gone" and pig != "hand" { want.push(String("unleash oak_boat from pig cause 1 by Alex")) }
+        // Without the pig the boat is let go all the same.
+        if pig == "gone" or boat == "holder" { want.push(String("unleash oak_boat cause 3")) }
+        self.said(name.copy(), want)
+        // A handler that takes one of them away ends all of it.
+        let over = pig == "gone" or pig == "hand" or boat == "gone" or boat == "holder"
+        let (one, two) = (pig == "yes" and not over, boat == "yes" and not over)
+        self.led_still(name.copy(), "one", (not one and pig != "gone" and boat != "holder"))
+        if pig != "gone" and boat != "holder" { self.led_still(name.copy(), "two", (not two and boat != "gone")) }
+        let worn = self.held("shears[damage=1]")
+        self.expect(worn == (if one or two { 1 } else { 0 }), "{name}: {worn} worn shears")
+        if not over {
+            let lie = self.dropped()
+            self.expect(lie == (if one { 1 } else { 0 }) + (if two { 1 } else { 0 }), "{name}: {lie} leads dropped")
+        }
+        if pig == "yes" and boat == "yes" { self.traced(name) } else { self.corrected(name) }
+        self.clean()
+    }
+
+    // Two cows the player leads tied to a pig or boat they sneak on.
+    fn tied_to(mut self, to: str, first: str, other: str) {
+        let name = "cows tied to {to}, {first} and {other}"
+        _ = self.summon("cow", "2.5 -60 2.5", "one", first, ",NoAI:1b,LED")
+        _ = self.summon("cow", "3.5 -60 2.5", "two", other, ",NoAI:1b,LED")
+        let id = self.summon(to, "0.5 -60 2.5", "post", "yes", ",NoAI:1b,UUID:{HOLDER}")
+        self.tied(name.copy())
+        self.interact(id, true)
+        let want = "leash cow to {to} by Alex"
+        self.said(name.copy(), if first == "gone" { [want.copy()] } else { [want.copy(), want.copy()] })
+        let over = first == "gone" or other == "gone"
+        for (who, tag) in [("one", first), ("two", other)] {
+            if tag == "gone" { continue }
+            let to_post = answer(mut self.rig, "data get entity @e[tag={who},limit=1] leash").contains("9, 9, 9, 9")
+            self.expect(to_post == (tag == "yes" and not over), "{name}: {who} tied {to_post}")
+        }
+        self.lying(name.copy(), 0)
+        if first == "yes" and other == "yes" { self.traced(name) } else { self.corrected(name) }
+        self.clean()
+    }
+
+    // Two cows the player leads tied to a fence, with a lead in their hand or nothing.
+    fn fenced(mut self, first: str, other: str, lead: bool) {
+        let name = "cows tied to a fence, {first} and {other}, lead {lead}"
+        self.rig.console("setblock {FENCE} oak_fence")
+        if lead { self.hold("lead") }
+        _ = self.summon("cow", "2.5 -60 3.5", "one", first, ",NoAI:1b,LED")
+        _ = self.summon("cow", "3.5 -60 3.5", "two", other, ",NoAI:1b,LED")
+        self.tied(name.copy())
+        self.use_fence()
+        let want = "leash cow to a fence at {FENCE} by Alex"
+        self.said(name.copy(), if first == "gone" { [want.copy()] } else { [want.copy(), want.copy()] })
+        let over = first == "gone" or other == "gone"
+        var tied = 0
+        for (who, tag) in [("one", first), ("two", other)] {
+            if tag == "gone" { continue }
+            let on = answer(mut self.rig, "data get entity @e[tag={who},limit=1] leash").contains("[I; 2, -60, 2]")
+            self.expect(on == (tag == "yes" and not over), "{name}: {who} tied {on}")
+            if on { tied += 1 }
+        }
+        let knots = self.counted(String("entity @e[type=leash_knot]"))
+        self.expect(knots == (if tied > 0 { 1 } else { 0 }), "{name}: {knots} knots")
+        self.worn(name.copy(), "lead", (if lead { 1 } else { 0 }))
+        self.lying(name.copy(), 0)
+        if first == "yes" and other == "yes" { self.traced(name) }
+        self.clean()
+    }
+
+    // A knot's use: what's tied to it taken, what the player leads tied to it too, or it cut with shears.
+    fn knotted(mut self, tag: str) {
+        for way in ["taken", "joined", "cut"] {
+            let name = "knot {way}, {tag}"
+            self.rig.console("setblock {FENCE} oak_fence")
+            if way == "cut" { self.hold("shears") }
+            self.rig.clients[self.alex].seen.clear()
+            self.rig.console("summon cow 2.5 -60 3.5 \{NoAI:1b,Tags:[\"one\",\"{if way == "joined" { "yes" } else { tag }}\"],leash:[I;2,-60,2]\}")
+            self.rig.tick_n(3)
+            let knot = self.rig.clients[self.alex].seen[self.rig.clients[self.alex].seen.len() - 1]
+            if way == "joined" { _ = self.summon("pig", "3.5 -60 3.5", "two", tag, ",NoAI:1b,LED") }
+            self.tied(name.copy())
+            self.interact(knot)
+            self.said(name.copy(), [match way {
+                "taken" => String("leash cow to player by Alex"),
+                "joined" => "leash pig to leash_knot at {FENCE} by Alex",
+                _ => String("unleash cow from leash_knot cause 1 by Alex"),
+            }])
+            let done = tag == "yes"
+            let who = if way == "joined" { "two" } else { "one" }
+            let on = answer(mut self.rig, "data get entity @e[tag={who},limit=1] leash").contains("[I; 2, -60, 2]")
+            if tag != "gone" { self.expect(on == (done == (way == "joined")), "{name}: tied to the fence {on}") }
+            let knots = self.counted(String("entity @e[type=leash_knot]"))
+            if tag == "yes" or tag == "no" { self.expect(knots == (if done and way != "joined" { 0 } else { 1 }), "{name}: {knots} knots") }
+            self.lying(name.copy(), (if done and way == "cut" { 1 } else { 0 }))
+            if way == "cut" { self.worn(name.copy(), "shears[damage=1]", (if done { 1 } else { 0 })) }
+            if done { self.traced(name) } else { self.corrected(name) }
+            self.clean()
+        }
+    }
+
+    // Shears on something that only holds a leash.
+    fn cart_cut(mut self, tag: str) {
+        let name = "cow cut off a minecart, {tag}"
+        self.hold("shears")
+        let id = self.summon("tnt_minecart", "0.5 -60 2.5", "post", "yes", ",UUID:{HOLDER}")
+        _ = self.summon("cow", "2.5 -60 3.5", "one", tag, ",NoAI:1b,leash:\{UUID:{HOLDER}\}")
+        self.tied(name.copy())
+        self.interact(id)
+        self.said(name.copy(), [String("unleash cow from tnt_minecart cause 1 by Alex")])
+        let done = tag == "yes"
+        self.leads(name.copy(), "one", not done, 0, if done { 1 } else { 0 })
+        self.worn(name.copy(), "shears[damage=1]", (if done { 1 } else { 0 }))
+        if done { self.traced(name) } else { self.corrected(name) }
+        self.clean()
+    }
+
+    // A rocket used while gliding lets go of what the player leads, and flies either way.
+    fn boosted(mut self, tag: str) {
+        let name = "cow let go by a rocket, {tag}"
+        self.rig.console("item replace entity Alex armor.chest with minecraft:elytra")
+        self.hold("firework_rocket", 2)
+        self.rig.console("tp Alex 0.5 -54 0.5")
+        self.rig.tick()
+        self.rig.accept_pending(self.alex)
+        _ = self.summon("cow", "0.5 -60 2.5", "one", tag, ",NoAI:1b,LED")
+        self.tied(name.copy())
+        self.rig.send(self.alex, packet(ServerboundMovePlayerPos { x: 0.5, y: -54.2, z: 0.5, flags: 0u8 }, State.Play))
+        self.rig.send(self.alex, packet(ServerboundPlayerCommand { entity_id: 0, action: 6, data: 0 }, State.Play))
+        self.rig.send(self.alex, packet(ServerboundUseItem { hand: 0, sequence: 1, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+        self.rig.send(self.alex, packet(ServerboundClientTickEnd {}, State.Play))
+        self.rig.tick()
+        self.said(name.copy(), [String("unleash cow from player cause 4 by Alex")])
+        let done = tag == "yes"
+        if tag != "gone" { self.leads(name.copy(), "one", not done, 0, if done { 1 } else { 0 }) }
+        let flies = self.counted(String("entity @e[type=firework_rocket]"))
+        let left = self.held("firework_rocket")
+        let used = if done or tag == "no" { 1 } else { 0 }
+        self.expect(flies == used and left == 2 - used, "{name}: {flies} rockets fly, {left} left")
+        if done { self.traced(name) }
+        self.clean()
+    }
+
+    // A dispenser's shears on what the player leads, or on the player who leads it.
+    fn dispensed(mut self, kind: str, tag: str, player: bool) {
+        let name = "{kind} cut by a dispenser, {tag}, at the player {player}"
+        self.rig.console("setblock {DISPENSER} dispenser[facing=south]\{Items:[\{Slot:0b,id:\"minecraft:shears\",count:1\}]\}")
+        _ = self.summon(kind, if player { "3.5 -60 6.5" } else { "0.5 -60 5.5" }, "one", tag, ",NoAI:1b,LED")
+        if player {
+            self.rig.console("tp Alex 0.5 -60 5.5")
+            self.rig.tick()
+            self.rig.accept_pending(self.alex)
+        }
+        self.tied(name.copy())
+        self.rig.console("setblock 0 -60 3 redstone_block")
+        self.rig.tick_n(6)
+        self.said(name.copy(), ["unleash {kind} from player cause 1 at {DISPENSER}"])
+        let done = tag == "yes"
+        if tag != "gone" { self.leads(name.copy(), "one", not done, 0, if done { 1 } else { 0 }) }
+        let worn = self.counted("items block {DISPENSER} container.0 shears[damage=1]")
+        let whole = self.counted("items block {DISPENSER} container.0 shears")
+        self.expect(whole == 1 and worn == (if done { 1 } else { 0 }), "{name}: {whole} shears, {worn} worn")
+        if done { self.traced(name) }
+        self.clean()
+    }
+
+    // What's tied to a fence or led by the player taken too far away: asked once, and again only once it
+    // has been back.
+    fn strained(mut self, kind: str, tag: str, by_player: bool) {
+        let name = "{kind} too far off, {tag}, led {by_player}"
+        self.rig.console("setblock {FENCE} oak_fence")
+        let leash = if by_player { ",LED" } else { ",leash:[I;2,-60,2]" }
+        _ = self.summon(kind, "4.5 -60 2.5", "one", tag, String(leash))
+        self.tied(name.copy())
+        self.rig.console("tp @e[tag=one] 20.5 -60 2.5")
+        self.rig.tick_n(30)
+        let want = "unleash {kind} from {if by_player { "player" } else { "leash_knot" }} cause 2"
+        self.said(name.copy(), [want.copy()])
+        let done = tag == "yes"
+        if tag == "gone" {
+            self.stands(name.copy(), "one", false)
+        } else {
+            self.leads(name.copy(), "one", not done, 0, if done { 1 } else { 0 })
+            let near = self.counted(String("entity @e[tag=one,x=0,y=-64,z=-20,dx=19,dy=40,dz=40]")) > 0
+            if tag == "no" { self.expect(near, "{name}: it isn't pulled back") }
+        }
+        if done { self.traced(name.copy()) }
+        if tag == "no" {
+            self.rig.console("tp @e[tag=one] 4.5 -60 2.5")
+            self.rig.tick_n(3)
+            self.said("{name}, back", [])
+            self.rig.console("tp @e[tag=one] 20.5 -60 2.5")
+            self.rig.tick_n(5)
+            self.said("{name}, again", [want])
+        }
+        self.clean()
+    }
+
+    // What holds the leash killed: it comes off whatever the plugin says.
+    fn orphaned(mut self, kind: str, tag: str) {
+        let name = "{kind} whose holder died, {tag}"
+        _ = self.summon("pig", "0.5 -60 4.5", "post", "yes", ",NoAI:1b,UUID:{HOLDER}")
+        _ = self.summon(kind, "2.5 -60 4.5", "one", tag, ",NoAI:1b,leash:\{UUID:{HOLDER}\}")
+        self.tied(name.copy())
+        self.rig.console("kill @e[tag=post]")
+        self.rig.tick_n(3)
+        self.said(name.copy(), ["unleash {kind} cause 3"])
+        self.leads(name.copy(), "one", false, 0, 1)
+        if tag == "yes" { self.traced(name) }
+        self.clean()
+    }
+
+    // A boat takes in what's tied to a fence next to it: one made there, or `from_afar`, from the
+    // other region, in whose turn it does.
+    fn boarded(mut self, tag: str, from_afar: bool = false) {
+        let name = "cow boarding a boat, {tag}, from afar {from_afar}"
+        self.rig.console("setblock {FENCE} oak_fence")
+        _ = self.summon("cow", "4.5 -60 2.5", "one", tag, ",leash:[I;2,-60,2]")
+        // The cow, as the knot is shown after it.
+        let cow = self.rig.clients[self.alex].seen[0]
+        self.tied(name.copy())
+        if from_afar {
+            let bob = self.bob!
+            self.rig.clients[bob].seen.clear()
+            self.rig.console("summon oak_boat 2004.5 -60 2.5 \{Tags:[\"post\"]\}")
+            self.rig.tick_n(3)
+            let boat = self.rig.clients[bob].seen[0]
+            self.rig.console("tp @e[tag=post] 4.5 -60 2.5")
+            let apart = self.rig.server.entity_region(0, boat) != self.rig.server.entity_region(0, cow)
+            self.expect(apart, "{name}: one region has both")
+        } else {
+            self.rig.console("summon oak_boat 4.5 -60 2.5 \{Tags:[\"post\"]\}")
+        }
+        self.rig.tick_n(20)
+        self.said(name.copy(), [String("unleash cow from leash_knot cause 5")])
+        let done = tag == "yes"
+        if tag == "gone" {
+            self.stands(name.copy(), "one", false)
+        } else {
+            self.leads(name.copy(), "one", not done, 0, if done { 1 } else { 0 })
+            let rides = answer(mut self.rig, String("data get entity @e[tag=post,limit=1] Passengers")).contains("minecraft:cow")
+            self.expect(rides == (tag != "moved"), "{name}: rides {rides}")
+        }
+        self.clean()
+    }
+
+    // Another player's leash cut, and what they lead as they leave.
+    fn other_player(mut self, tag: str) {
+        let name = "another player's cow, {tag}"
+        let bea = self.rig.join("Bea")
+        self.rig.console("tp Bea 0.5 -60 2.5")
+        self.rig.tick()
+        self.rig.accept_pending(bea)
+        let uuid = self.uuid_of("Bea")
+        _ = self.summon("cow", "2.5 -60 3.5", "one", tag, ",NoAI:1b,leash:\{UUID:{uuid}\}")
+        self.hold("shears")
+        self.tied(name.copy())
+        let her = self.rig.clients[bea].id
+        self.interact(her)
+        self.said(name.copy(), [String("unleash cow from player cause 1 by Alex")])
+        let done = tag == "yes"
+        self.leads(name.copy(), "one", not done, 0, if done { 1 } else { 0 })
+        let conn = self.rig.clients[bea].conn
+        self.rig.net.close(conn)
+        self.rig.clients[bea].closed = true
+        self.rig.settle()
+        self.rig.tick_n(3)
+        self.said("{name}, left", if done { [] } else { [String("unleash cow cause 3")] })
+        self.leads("{name}, left", "one", false, 0, 1)
+        self.clean()
+    }
+
+    fn uuid_of(mut self, who: str) -> String {
+        let said = answer(mut self.rig, "data get entity {who} UUID")
+        let at = said.find("[I;") ?? panic("no UUID in {said}")
+        return said[at..].trim().copy()
+    }
+
+    // A refused use leaves even a mob that any use keeps from despawning as it was.
+    fn kept(mut self, tag: str) {
+        let name = "zombie horse led, {tag}"
+        self.hold("lead")
+        self.rig.clients[self.alex].seen.clear()
+        self.rig.console("summon zombie_horse 0.5 -60 2.5 \{NoAI:1b,Tags:[\"one\",\"{tag}\"]\}")
+        self.rig.tick()
+        let id = self.rig.clients[self.alex].seen[0]
+        self.interact(id)
+        self.said(name.copy(), [String("leash zombie_horse to player by Alex")])
+        self.led_still(name.copy(), "one", tag == "yes")
+        let stays = answer(mut self.rig, String("data get entity @e[tag=one,limit=1] PersistenceRequired"))
+        self.expect(stays.contains(if tag == "yes" { "1b" } else { "0b" }), "{name}: {stays}")
+        if tag == "yes" { self.traced(name) }
+        self.clean()
+    }
+
+    // The plugin kept them past the snap, then was turned off for its faults: they're let go.
+    fn unheard(mut self) {
+        self.rig.console("setblock {FENCE} oak_fence")
+        // Their leashes pull them against it, still too far off.
+        self.rig.console("fill 18 -60 -6 18 -55 12 stone")
+        for (kind, z) in [("cow", 2), ("oak_boat", 5)] {
+            self.rig.console("summon {kind} 4.5 -60 {z}.5 \{PersistenceRequired:1b,Tags:[\"{kind}\",\"far\",\"no_unleash\"],leash:[I;2,-60,2]\}")
+        }
+        self.rig.tick_n(4)
+        self.rig.console("tp @e[tag=cow] 20.5 -60 2.5")
+        self.rig.console("tp @e[tag=oak_boat] 20.5 -60 5.5")
+        self.rig.tick_n(3)
+        self.led_still(String("kept too far off"), "cow", true)
+        self.led_still(String("kept too far off"), "oak_boat", true)
+        _ = self.heard()
+        var faults = 0
+        while self.runs() and faults < 20 {
+            faults += 1
+            self.hold("lead")
+            let id = self.summon("pig", "0.5 -60 2.5", "one", "fault", ",NoAI:1b")
+            self.interact(id)
+            self.rig.console("kill @e[type=pig]")
+        }
+        let runs = self.runs()
+        self.expect(not runs, "the plugin is still on after {faults} faults")
+        let far = self.counted(String("entity @e[tag=far,x=18,y=-64,z=-20,dx=20,dy=40,dz=40]"))
+        self.expect(far == 2, "{far} are still too far off")
+        self.rig.tick_n(3)
+        self.led_still(String("too far off with no plugin"), "cow", false)
+        self.led_still(String("too far off with no plugin"), "oak_boat", false)
+    }
+
+    // Whether the plugin is on, whatever its faults.
+    fn runs(mut self) -> bool {
+        let d = mut self.rig.server.driver.value else return false
+        _ = d.host.take_notices()
+        return d.host.plugins[0].enabled
+    }
+
+    // Where each region's mobs have their turns apart, some of them on workers, leashes that come off by
+    // themselves are still asked about.
+    fn split(mut self) {
+        for tag in ["yes", "no", "gone"] {
+            for kind in ["cow", "oak_boat"] {
+                self.strained(kind, tag, false)
+                self.strained(kind, tag, true)
+                self.dispensed(kind, tag, false)
+            }
+            self.boarded(tag)
+            self.boarded(tag, from_afar: true)
+        }
+        for tag in ["yes", "no"] {
+            self.orphaned("cow", tag)
+            self.orphaned("oak_boat", tag)
+        }
+        self.unheard()
+    }
+
+    // Each call takes 60 ms of a set clock, more than a client's quarter of 200: the player's next use in
+    // that tick finds no one to ask, so it's refused, and a later one is asked about again.
+    fn spent(mut self) {
+        if not self.listens { return }
+        let want = String("leash cow to player by Alex")
+        self.timed(200, 60000000)
+        self.hold("lead", 2)
+        let a = self.summon("cow", "0.5 -60 2.5", "one", "yes", ",NoAI:1b")
+        let b = self.summon("cow", "2.5 -60 2.5", "two", "yes", ",NoAI:1b")
+        self.rig.clients[self.alex].heard.clear()
+        for id in [a, b] { self.rig.send(self.alex, packet(ServerboundInteract { entity_id: id, hand: 0, rest: [0u8, 0u8] }, State.Play)) }
+        self.rig.tick()
+        self.said(String("two slow uses"), [want.copy()])
+        self.corrected(String("two slow uses"))
+        self.leads(String("two slow uses"), "one", true, 1, 0)
+        self.leads(String("two slow uses"), "two", false, 1, 0)
+        self.rig.tick_n(20)
+        self.interact(b)
+        self.said(String("a use later on"), [want])
+        self.leads(String("a use later on"), "two", true, 0, 0)
+        self.timed(200, 0)
+        self.clean()
+    }
+
+    // Has the plugin's calls take `ns` each of a set clock, out of `ms` in a tick.
+    fn timed(mut self, ms: i32, ns: u64) {
+        let d = mut self.rig.server.driver.value else return
+        if self.clock == none {
+            unsafe {
+                let cells = Box([1000000000u64, 1000000000u64]).into_ptr()
+                d.host.plugins[0].guard.use_call_clock(CallClock.set_at(u64(cells.addr())))
+                self.clock = some(cells.to_box())
+            }
+        }
+        d.host.plugins[0].guard.budgets.tick_ms = ms
+        d.host.plugins[0].guard.set_call_time(ns, 0)
+    }
+
+    fn all(mut self) {
+        for tag in self.tags(["yes", "no", "gone", "moved", "hand", "walk"]) {
+            self.led("cow", tag)
+            self.led("oak_boat", tag)
+            self.let_go("cow", tag)
+            self.let_go("oak_boat", tag)
+        }
+        for tag in self.tags(["yes", "no"]) {
+            self.taken(tag)
+            self.kept(tag)
+        }
+        // A handler that sends off the player who leads what a dispenser cuts.
+        if not self.traces {
+            self.dispensed("cow", "all_walk", false)
+            self.dispensed("cow", "all_walk", true)
+        }
+        let pairs: List<(str, str)> = if self.traces { [("yes", "yes")] } else { [("yes", "yes"), ("yes", "no"), ("no", "yes"), ("no", "no"), ("gone", "yes"), ("yes", "gone")] }
+        for (one, other) in pairs {
+            self.cut(one, other)
+            self.tied_to("pig", one, other)
+            self.tied_to("oak_boat", one, other)
+            self.fenced(one, other, false)
+            self.fenced(one, other, true)
+        }
+        if not self.traces {
+            self.cut("hand", "yes")
+            self.cut("yes", "holder")
+        }
+        for tag in self.tags(["yes", "no", "gone"]) {
+            self.knotted(tag)
+            self.boosted(tag)
+            self.dispensed("cow", tag, false)
+            self.dispensed("oak_boat", tag, false)
+            self.dispensed("cow", tag, true)
+        }
+        for tag in self.tags(["yes", "no"]) {
+            self.cart_cut(tag)
+            self.orphaned("cow", tag)
+            self.orphaned("oak_boat", tag)
+        }
+        for tag in self.tags(["yes", "no", "gone"]) {
+            for by_player in [false, true] {
+                self.strained("cow", tag, by_player)
+                self.strained("oak_boat", tag, by_player)
+            }
+        }
+        // It's asked about a tick later than it happens without a plugin.
+        if not self.traces {
+            for tag in ["yes", "no", "gone"] { self.boarded(tag) }
+            for tag in ["yes", "no"] { self.other_player(tag) }
+            self.spent()
+        }
+    }
+}
+
+fn prepared(start: own Rig, listens: bool, traces: bool) -> Scene {
+    var rig = start
+    if traces {
+        // The same draws on both servers.
+        rig.server.reseed_levels(0, 4199)
+        rig.server.seed_entities(4199)
+    }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "gamerule random_tick_speed 0", "time set 18000"] { rig.console(String(c)) }
+    let alex = rig.join("Alex")
+    rig.console("gamemode survival Alex")
+    rig.console("effect give Alex resistance infinite 4 true")
+    rig.clients[alex].listening = true
+    var s = Scene { rig: rig, alex: alex, uuid: String(), listens: listens, traces: traces }
+    s.uuid = s.uuid_of("Alex")
+    s.clean()
+    return s
+}
+
+pub fn main() {
+    for (key, traces) in [("CALCITE_MOB_LEASHES_RECORD", false), ("CALCITE_MOB_LEASHES_TRACE", true)] {
+        if let dir = variable(key) {
+            set_workers(case_workers())
+            // `dir` has the plugin in it or none.
+            let listens = not list(join(dir.copy(), "plugins"))!.is_empty()
+            let (start, _) = recorded_with_data(dir.copy(), ["leashes"], join(dir.copy(), if traces { "world-traced" } else { "world" }), exists("{dir}/plugins/leashes.wasm"))
+            var s = prepared(start, listens, traces)
+            s.all()
+            assert(s.wrong.is_empty(), "{s.wrong.len()} wrong:\n{s.wrong.join("\n")}")
+            stopped(mut s.rig)
+            if traces {
+                write_text(join(dir, "trace"), s.trace.join("\n"))!
+                return
+            }
+            _ = s.rig.server.take_logs()
+            write(join(dir, "inputs"), s.rig.server.take_log())!
+            return
+        }
+    }
+    if let dir = variable("CALCITE_MOB_LEASHES_SPLIT") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["leashes"], join(dir.copy(), "world-split"), exists("{dir}/plugins/leashes.wasm"))
+        var s = prepared(start, true, false)
+        s.rig.server.split_entities_for_test()
+        let bob = s.rig.join("Bob")
+        s.rig.console("tp Bob 2000 -60 0")
+        s.rig.accept_pending(bob)
+        s.rig.tick_n(3)
+        s.bob = some(bob)
+        s.clean()
+        s.split()
+        assert(s.wrong.is_empty(), "{s.wrong.len()} wrong:\n{s.wrong.join("\n")}")
+        stopped(mut s.rig)
+        return
+    }
+    if let dir = variable("CALCITE_MOB_LEASHES_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["leashes"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/leashes.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_MOB_LEASHES_FIXTURES")
+    let publish = "CALCITE_BUILD_MOB_LEASHES_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["leashes"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "leashes", String(CODE), "\"events\", \"world_write\", \"player_admin\"", runtime == "wasm", "1.193"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_mob_leashes", "CALCITE_MOB_LEASHES_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_mob_leashes", "CALCITE_MOB_LEASHES_REPLAY", dir.copy(), workers, true)
+            run_child_on("plugin_mob_leashes", "CALCITE_MOB_LEASHES_SPLIT", dir.copy(), workers, true)
+        }
+        let bare = temp_dir()!
+        make_dir_all("{bare}/plugins")!
+        for workers in [1usize, 4usize] {
+            for at in [dir.copy(), bare.copy()] { run_child_on("plugin_mob_leashes", "CALCITE_MOB_LEASHES_TRACE", at, workers, true) }
+            let with = read_text("{dir}/trace")!!.split("\n")
+            let without = read_text("{bare}/trace")!!.split("\n")
+            assert(with.len() == without.len() and with.len() > 100, "{with.len()} and {without.len()} lines")
+            for i in 0..with.len() { assert(with[i] == without[i], "{runtime}, {workers} workers, with the plugin: {with[i]}\nwithout: {without[i]}") }
+        }
+        remove_dir_all(bare)!
+        remove_dir_all(dir)!
+        println("{runtime} mob leashes and 1 and 4 worker replay")
+    }
+    println("ok")
+}

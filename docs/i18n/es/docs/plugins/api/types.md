@@ -1359,6 +1359,29 @@ Por qué una criatura se convierte en otra en `entity_convert`. Versiones poster
 | `growth` | 6 | Un renacuajo creció. |
 | `shearing` | 7 | Una champivaca fue esquilada. |
 
+### UnleashCause
+
+Por qué una entidad se suelta de su rienda en `entity_unleash`. Las versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `player` | 0 | El jugador que sujeta la rienda la soltó. |
+| `shears` | 1 | Un jugador o un dispensador la cortó con unas tijeras. |
+| `distance` | 2 | Está demasiado lejos de quien la sujeta. |
+| `holder_gone` | 3 | Quien la sujetaba murió, salió del servidor, pasó a ser espectador o fue eliminado. |
+| `firework` | 4 | El jugador que la sujeta usó un cohete mientras planeaba. |
+| `boarding` | 5 | Se subió a una barca o a una vagoneta. |
+
+### EquipSource
+
+Cómo consigue una criatura lo que se pone en `entity_equip`. Las versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `picked_up` | 0 | Lo recoge del suelo. |
+| `player` | 1 | Un jugador le da el objeto o se lo pone, a mano o en el menú de la criatura. |
+| `dispenser` | 2 | Se lo pone un dispensador. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

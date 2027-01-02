@@ -1359,6 +1359,29 @@ Hvorfor et vesen blir til et annet i `entity_convert`. Senere versjoner kan legg
 | `growth` | 6 | Et rumpetroll vokste opp. |
 | `shearing` | 7 | En soppku ble klippet. |
 
+### UnleashCause
+
+Hvorfor en entitet kommer av båndet i `entity_unleash`. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `player` | 0 | Spilleren som holder båndet, slapp det. |
+| `shears` | 1 | En spiller eller en utskyter klippet det med en saks. |
+| `distance` | 2 | Den er for langt unna det som holder den. |
+| `holder_gone` | 3 | Det som holdt den, døde, forlot serveren, ble tilskuer eller ble fjernet. |
+| `firework` | 4 | Spilleren som holder den, brukte en fyrverkerirakett i glideflukt. |
+| `boarding` | 5 | Den gikk om bord i en båt eller en gruvevogn. |
+
+### EquipSource
+
+Hvordan et vesen får det som det tar på seg i `entity_equip`. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `picked_up` | 0 | Det plukker det opp fra bakken. |
+| `player` | 1 | En spiller gir det gjenstanden eller tar den på det, for hånd eller i menyen til vesenet. |
+| `dispenser` | 2 | En utskyter tar den på det. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.
