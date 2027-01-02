@@ -26,6 +26,7 @@ import std.net.{Net}
 import std.pool.{set_workers}
 import std.thread.{sleep}
 import std.time.{Instant}
+import std.sqlite.{Database}
 import std.process.{Command, current_exe}
 import storage.level.{DataPacks, VANILLA_FEATURES}
 import storage.level.{Spawn}
@@ -2719,6 +2720,15 @@ fn expect(rig: mut Rig, what: str, op: i64, want: String) {
 
 // A save may take longer than a call's wait budget. Look up its receipt;
 // never retry the edit on the strength of a timeout.
+// Ticks go by much faster here than on a server. Each retry is a reply too, and a plugin keeps only so
+// many, so this waits for what the saver has rather than asking all the time.
+fn disk_time(rig: Rig) {
+    for _ in 0..200 {
+        unsafe { sleep(5000000) }
+        if rig.server.saves_away() == 0 { return }
+    }
+}
+
 fn check(rig: mut Rig, what: str, op: i64 = 0, want: String = "ok") {
     expect(mut rig, what, op, "queued")
     var heard = List<String>()
@@ -2727,6 +2737,7 @@ fn check(rig: mut Rig, what: str, op: i64 = 0, want: String = "ok") {
         let got = probe(mut rig, "poll")
         heard.push(got.copy())
         if got.contains("check [waiting]") { continue }
+        if got.contains("check [cartpending]") or (got.contains("check [uncertain]") and want != "uncertain") { disk_time(rig) }
         if what == "cartbook" and got.contains("check [cartpending]") {
             expect(mut rig, "cartbook", op, "queued")
             continue
@@ -2750,6 +2761,7 @@ fn check(rig: mut Rig, what: str, op: i64 = 0, want: String = "ok") {
         // Nothing was changed for these, so the same request may be made again.
         if got.contains("check [unavailable] [") { unsafe { sleep(5000000) } }
         if want != "unavailable" and ["backpressure", "prior_save"].any(|why| got.contains("check [unavailable] [{why}]")) {
+            disk_time(rig)
             expect(mut rig, what, op, "queued")
             continue
         }
@@ -3364,6 +3376,7 @@ fn at_console(rig: mut Rig, what: str, op: i64, status: str) {
         let line = answer(mut rig, "recovercheck:desk poll 0")
         if line.contains("desk [waiting]") { continue }
         if line.contains("desk [uncertain]") and op > 0 {
+            disk_time(rig)
             let query = answer(mut rig, "recovercheck:desk receipt {op}")
             assert(query.contains("desk [queued]"), query)
             continue
@@ -4465,7 +4478,7 @@ fn exercise(dir: String, runtime: String, phase: String) {
     let replay = phase == "replay"
     let offline = phase == "offline"
     let loss = phase == "loss" or phase == "reopen"
-    let split = phase == "book" or phase == "db"
+    let split = phase == "book" or phase == "db" or phase == "expiry"
     let saves = phase == "live" or phase == "restart" or loss or split
     let root = if split { "{dir}/{phase}" } else if loss { "{dir}/recover" } else if saves { "{dir}/save" } else { "{dir}/{phase}" }
     if phase == "foodtrail" or phase == "swaptrail" { assert(not exists(root.copy()), "pickup needs a fresh directory") }
@@ -4481,6 +4494,10 @@ fn exercise(dir: String, runtime: String, phase: String) {
             for ext in ["-wal", "-shm", "-journal"] {
                 if exists("{db}{ext}") { rename("{db}{ext}", "{db}{ext}.later")! }
             }
+        } else if phase == "expiry" {
+            let db = Database.open("{root}/world/calcite-recovery.db")!
+            db.execute_script("UPDATE operations SET receipt=NULL,pruned=1 WHERE receipt IS NOT NULL")!
+            db.close()!
         } else {
             rename("{root}/world/players/data", "{root}/newer-data")!
             copy_dir_all("{dir}/earlier-data", "{root}/world/players/data")!
@@ -4685,6 +4702,21 @@ fn exercise(dir: String, runtime: String, phase: String) {
             _ = login(mut rig, "Alex")
             check(mut rig, "receipt", 6, "committed")
             assert(answer(mut rig, "execute if items entity Alex hotbar.* carrot") == "Test passed. Count: 2")
+        } else if phase == "expiry" {
+            // The player's own receipt still answers for the one the store let go of.
+            check(mut rig, "receipt", 6, "committed")
+            check(mut rig, "receipt", 8, "conflict")
+            check(mut rig, "entityreceipt", 17, "expired] [receipt_pruned")
+            check(mut rig, "receipt", 999, "never_started")
+            check(mut rig, "inventory")
+            check(mut rig, "grant", 6, "conflict")
+            assert(answer(mut rig, "execute if items entity Alex hotbar.* bread") == "Test passed. Count: 2")
+            _ = leave_heard(mut rig, steve, alex)
+            // Nobody can look at their save until they are back.
+            check(mut rig, "receipt", 6, "expired] [receipt_pruned")
+            _ = login(mut rig, "Alex")
+            check(mut rig, "receipt", 6, "committed")
+            assert(answer(mut rig, "execute if items entity Alex hotbar.* bread") == "Test passed. Count: 2")
         } else if phase == "db" {
             // The request committed historically, but the restored player has no payment.
             check(mut rig, "receipt", 6, "uncertain")
@@ -4808,7 +4840,7 @@ pub fn main() {
             }
         }
         if published(dir.copy(), publish, runtime) { continue }
-        for (phase, workers) in [("movewatch", 4), ("departures", 4), ("denied", 1), ("editors", 1), ("granttrail", 1), ("loadgap", 1), ("offline", 1), ("live", 1), ("book", 1), ("db", 4), ("backupgap", 1), ("restart", 4), ("holders", 4), ("personal", 4), ("spillcase", 4), ("heldview", 4), ("heldsplit", 4), ("heldunload", 4), ("foodtrail", 1), ("swaptrail", 4), ("callbacktest", 4), ("loss", 1), ("nestedbox", 1), ("reopen", 4), ("chestdeath", 4), ("boundfate", 4), ("fates", 4), ("memory", 1), ("memorywatch", 1), ("record", 1), ("replay", 4), ("dragtrail", 4), ("playhistory", 4), ("merchanttrail", 4), ("plugindrops", 4)] {
+        for (phase, workers) in [("movewatch", 4), ("departures", 4), ("denied", 1), ("editors", 1), ("granttrail", 1), ("loadgap", 1), ("offline", 1), ("live", 1), ("book", 1), ("db", 4), ("expiry", 4), ("backupgap", 1), ("restart", 4), ("holders", 4), ("personal", 4), ("spillcase", 4), ("heldview", 4), ("heldsplit", 4), ("heldunload", 4), ("foodtrail", 1), ("swaptrail", 4), ("callbacktest", 4), ("loss", 1), ("nestedbox", 1), ("reopen", 4), ("chestdeath", 4), ("boundfate", 4), ("fates", 4), ("memory", 1), ("memorywatch", 1), ("record", 1), ("replay", 4), ("dragtrail", 4), ("playhistory", 4), ("merchanttrail", 4), ("plugindrops", 4)] {
             let child = Command.new(current_exe()).arg("plugin_recovery").env("CALCITE_RECOVERY_DIR", dir.copy()).env("CALCITE_RECOVERY_RUNTIME", String(runtime)).env("CALCITE_RECOVERY_PHASE", String(phase)).env("CALCITE_CASE_WORKERS", "{workers}").output()!
             assert(child.status.success(), "{runtime} {phase} on {workers} workers: {child.text()}{child.error_text()}")
             println("{runtime} {phase} on {workers} workers")
