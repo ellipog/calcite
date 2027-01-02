@@ -369,12 +369,12 @@ fn operation_receipt(dir: String, job: RecoveryJob) -> Tag {
 
 fn cut_capacity(rig: mut Rig, dir: String) {
     // No journal acknowledgement between requests. Each pending reservation
-    // claims at least 4 MiB out of 136 MiB, including those from earlier cases.
+    // claims at least 4 MiB out of 128 MiB, including those from earlier cases.
     rig.console("setblock 7 -60 1 clay")
     let first = cut_row(7, 201, 20, snapshot(mut rig, 7), state("minecraft:stone"))
     status(rig.server.recovery_world_write(first), "applied")
     var blocked: RecoveryJob? = none
-    for i in 1..35 {
+    for i in 1..32 {
         let before = snapshot(mut rig, 7)
         let desired = if i % 2 == 0 { state("minecraft:stone") } else { state("minecraft:clay") }
         let job = cut_row(7, 201 + i64(i), 20 + i, before, desired)
@@ -702,14 +702,6 @@ fn guarded_world(v: Vanilla, dir: String) {
     assert(receipt == next.server.recovery_world_result("example", String(OVERWORLD), 13)!)
     cut_verify(mut next, cut)
     dimension_restart(mut next, paired, fresh)
-    // Once the store lets go of a receipt, the one saved with the world still answers. Without that
-    // one it's only known that the request is over, and it's never carried out again.
-    let store = Database.open("{fresh}/world/calcite-recovery.db")!
-    store.execute_script("UPDATE operations SET expired=1 WHERE name IN ('world/{OVERWORLD}/13','world/{OVERWORLD}/8')")!
-    assert(receipt == next.server.recovery_world_write(world_job(final_write)))
-    assert(receipt == next.server.recovery_world_result("example", String(OVERWORLD), 13)!)
-    store.execute_script("UPDATE operations SET expired=0")!
-    store.close()!
     stop_server(mut next)
     let checked = Store.open("{fresh}/world/calcite-recovery.db")!
     assert(checked.lookup("example", "world/{OVERWORLD}/12")! == none, "the orphan was not adopted")
@@ -744,6 +736,32 @@ fn volatile_rows() {
     store.close()!
 }
 
+fn pruned_world_reply(v: Vanilla, dir: String) {
+    var rig = open_world(v, dir.copy())
+    let bad = change(1, 1, 1, state("minecraft:stone"), state("minecraft:stone"))
+    let job = world_job(bad)
+    status(rig.server.recovery_world_write(job), "conflict")
+    stop_server(mut rig)
+
+    let db = Store.open("{dir}/world/calcite-recovery.db")!
+    let big = "r".repeat(4194304).to_bytes()
+    for i in 0..32 {
+        assert(db.begin("fill", "k/{i}", [u8.wrap(i)], [])!.fresh)
+        db.finish("fill", "k/{i}", [u8.wrap(i)], big)!
+    }
+    let gone = db.lookup("example", "world/{OVERWORLD}/1")!!
+    assert(gone.pruned and gone.receipt == none)
+    db.close()!
+
+    var again = open_world(v, dir)
+    let retry = again.server.recovery_world_write(job)
+    status(retry, "expired")
+    assert(field(retry, "reason") == Tag.Str("receipt_pruned"))
+    let altered = world_job(change(2, 1, 1, state("minecraft:stone"), state("minecraft:stone")))
+    status(again.server.recovery_world_write(altered), "conflict")
+    stop_server(mut again)
+}
+
 pub fn main() {
     guards_and_failures()
     interrupted_receipts()
@@ -752,6 +770,7 @@ pub fn main() {
     let data = load_vanilla_data()
     past_journal(data, "{dir}/past")
     guarded_world(data, dir.copy())
+    pruned_world_reply(data, "{dir}/pruned-world")
     remove_dir_all(dir)!
     println("ok")
 }

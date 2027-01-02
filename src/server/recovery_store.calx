@@ -23,10 +23,9 @@ const BATCH_ROWS: usize = 512
 const RESERVE: i64 = 513
 // Charge at least 1 KiB per record so tiny entries can't keep an unbounded number of rows.
 const HISTORY_BYTES: i64 = 33554432
-// As in the table. Receipts start to go while there's still room for a few requests at once.
-const CLAIMED_BYTES: i64 = 142606336
-const SPARE_BYTES: i64 = 33554432
-const EXPIRE_ROWS: i64 = 256
+const MAX_OPERATIONS: i64 = 16384
+const MAX_CLAIMED: i64 = 134217728
+const PRUNE_BATCH: i64 = 64
 
 pub struct Record {
     pub id: i64
@@ -47,11 +46,10 @@ pub struct Page {
 pub struct Operation {
     pub fresh: bool = false
     pub conflict: bool = false
+    pub pruned: bool = false
     pub session: i64
     pub intent: List<u8>
     pub receipt: List<u8>? = none
-    /// It finished, and its receipt was let go of to make room. What it was is still known.
-    pub expired: bool = false
     pub digest: String
 }
 
@@ -100,7 +98,7 @@ pub struct Store {
 }
 
 // Keep the operation keys even after completion. Reserve room for a maximum-size result for
-// every pending intent. If the quota fills, the insert fails before anything can execute.
+// every pending intent. If either quota fills, the insert fails before anything can execute.
 const SCHEMA: str = #"
     BEGIN IMMEDIATE;
     CREATE TABLE state (
@@ -180,40 +178,26 @@ const WITHDRAWN: str = #"
     COMMIT;
     "#
 
-// What's kept of every operation counts, so there's no separate limit to their number, and the
-// receipts of the oldest finished ones can go. The total has room for the 16,384 an earlier format
-// could hold at most.
-const EXPIRY: str = #"
+// Old finished receipt payloads can be pruned to free quota while keeping the operation key,
+// request digest, intent and batch_row permanently so operation numbers are never reused.
+const PRUNING: str = #"
     BEGIN IMMEDIATE;
-    ALTER TABLE operations ADD COLUMN expired INTEGER NOT NULL DEFAULT 0;
-    CREATE INDEX finished ON operations(session) WHERE receipt IS NOT NULL AND expired=0;
-    DROP TRIGGER reserve_result;
-    DROP TRIGGER size_result;
-    DROP TRIGGER release_result;
-    CREATE TABLE totals (
-        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-        session INTEGER NOT NULL CHECK(session>=0),
-        reserved INTEGER NOT NULL CHECK(reserved>=0),
-        weight INTEGER NOT NULL CHECK(weight>=0),
-        operations INTEGER NOT NULL CHECK(operations>=0),
-        claimed INTEGER NOT NULL CHECK(claimed BETWEEN 0 AND 142606336),
-        finished INTEGER NOT NULL CHECK(finished>=0)
-    );
-    INSERT INTO totals SELECT singleton,session,reserved,weight,operations,claimed+512*operations,
-        (SELECT coalesce(sum(length(receipt)),0) FROM operations) FROM state;
-    DROP TABLE state;
-    ALTER TABLE totals RENAME TO state;
-    CREATE TRIGGER reserve_result AFTER INSERT ON operations BEGIN
-        UPDATE state SET operations=operations+1, claimed=claimed+4194816+length(NEW.intent);
+    ALTER TABLE operations ADD COLUMN pruned INTEGER NOT NULL DEFAULT 0 CHECK(pruned IN (0, 1));
+    CREATE INDEX finished_receipts ON operations(session) WHERE receipt IS NOT NULL AND pruned=0;
+    DROP TRIGGER IF EXISTS size_result;
+    DROP TRIGGER IF EXISTS release_result;
+    DROP TRIGGER IF EXISTS prune_result;
+    CREATE TRIGGER size_result AFTER UPDATE OF receipt ON operations WHEN OLD.receipt IS NULL AND OLD.pruned=0 AND NEW.pruned=0 BEGIN
+        UPDATE state SET claimed=claimed-4194304+length(NEW.receipt);
     END;
-    CREATE TRIGGER size_result AFTER UPDATE OF receipt ON operations BEGIN
-        UPDATE state SET claimed=claimed-coalesce(length(OLD.receipt),4194304)+length(NEW.receipt),
-            finished=finished-(OLD.expired=0)*coalesce(length(OLD.receipt),0)+(NEW.expired=0)*length(NEW.receipt);
+    CREATE TRIGGER prune_result AFTER UPDATE OF pruned ON operations WHEN OLD.pruned=0 AND NEW.pruned=1 AND OLD.receipt IS NOT NULL AND NEW.receipt IS NULL BEGIN
+        UPDATE state SET operations=operations-1, claimed=claimed-length(OLD.intent)-length(OLD.receipt);
     END;
-    CREATE TRIGGER release_result AFTER DELETE ON operations BEGIN
-        UPDATE state SET operations=operations-1, claimed=claimed-512-length(OLD.intent)-coalesce(length(OLD.receipt),4194304),
-            finished=finished-(OLD.expired=0)*coalesce(length(OLD.receipt),0);
+    CREATE TRIGGER release_result AFTER DELETE ON operations WHEN OLD.pruned=0 BEGIN
+        UPDATE state SET operations=operations-1, claimed=claimed-length(OLD.intent)-coalesce(length(OLD.receipt),4194304);
     END;
+    UPDATE state SET operations=(SELECT count(*) FROM operations WHERE pruned=0),
+        claimed=(SELECT coalesce(sum(length(intent)+coalesce(length(receipt),4194304)),0) FROM operations WHERE pruned=0);
     PRAGMA user_version = 5;
     COMMIT;
     "#
@@ -314,7 +298,7 @@ fn prepare(db: Database, path: String?) -> (i64, i64, i64) ! String {
         if let err(_) = db.execute_script(String(WITHDRAWN)) { fail String("could not recount recovery operations") }
     }
     if format < 5 {
-        if let err(_) = db.execute_script(String(EXPIRY)) { fail String("could not index finished operations") }
+        if let err(_) = db.execute_script(String(PRUNING)) { fail String("could not enable recovery receipt pruning") }
     }
     let head = try one(db, "SELECT session,reserved,weight FROM state WHERE singleton=1") else fail String("missing recovery state")
     let session = try number(head[0])
@@ -670,24 +654,107 @@ impl Store {
         try self.usable()
         try check_owner(owner)
         if key.is_empty() or key.len() > 512 or key.contains("\u{0}") { fail String("invalid recovery key") }
-        let row = try one(self.db, "SELECT session,digest,intent,receipt,expired FROM operations WHERE owner=? AND name=?",
+        let row = try one(self.db, "SELECT session,digest,intent,receipt,pruned FROM operations WHERE owner=? AND name=?",
             [Value.Text(owner.copy()), Value.Text(key.copy())]) else return none
         let session = try number(row[0])
         let digest = row[1].as_text() else fail String("invalid recovery digest")
         let Value.Blob(intent) = row[2] else fail String("invalid recovery intent")
-        if session <= 0 or session > self.session or digest.len() != 64 or intent.len() > MAX_INTENT {
+        let pruned = try number(row[4])
+        if session <= 0 or session > self.session or digest.len() != 64 or intent.len() > MAX_INTENT or (pruned != 0 and pruned != 1) {
             fail String("invalid recovery operation")
         }
-        var out = Operation { session: session, digest: digest, intent: intent.copy() }
+        var out = Operation { session: session, digest: digest, intent: intent.copy(), pruned: pruned == 1 }
         match row[3] {
             Value.Null => {},
             Value.Blob(b) => {
-                if b.is_empty() or b.len() > MAX_RECORD { fail String("invalid recovery receipt size") }
-                if (try number(row[4])) == 1 { out.expired = true } else { out.receipt = some(b.copy()) }
+                if out.pruned or b.is_empty() or b.len() > MAX_RECORD { fail String("invalid recovery receipt size") }
+                out.receipt = some(b.copy())
             },
             _ => fail String("invalid recovery receipt"),
         }
         return some(out)
+    }
+
+    fn quota(self) -> (i64, i64) ! String {
+        let row = try one(self.db, "SELECT operations,claimed FROM state WHERE singleton=1") else fail String("missing recovery state")
+        return (try number(row[0]), try number(row[1]))
+    }
+
+    fn oldest_finished(self) -> List<(i64, i64)> ! String {
+        let stmt = match self.db.prepare("SELECT rowid,length(intent)+length(receipt) FROM operations WHERE receipt IS NOT NULL AND pruned=0 ORDER BY session,rowid LIMIT ?") {
+            ok(statement) => statement,
+            err(_) => fail String("cannot prepare recovery receipt prune"),
+        }
+        if let err(_) = stmt.bind_all([Value.Int(PRUNE_BATCH)]) {
+            stmt.finish()
+            fail String("cannot bind recovery receipt prune")
+        }
+        var rows = List<(i64, i64)>()
+        loop {
+            match stmt.step() {
+                err(_) => {
+                    stmt.finish()
+                    fail String("cannot read recovery receipts to prune")
+                },
+                ok(false) => break,
+                ok(true) => {
+                    let id = match number(stmt.value(0)) {
+                        ok(v) => v,
+                        err(e) => {
+                            stmt.finish()
+                            fail e
+                        },
+                    }
+                    let bytes = match number(stmt.value(1)) {
+                        ok(v) => v,
+                        err(e) => {
+                            stmt.finish()
+                            fail e
+                        },
+                    }
+                    rows.push((id, bytes))
+                },
+            }
+        }
+        stmt.finish()
+        return rows
+    }
+
+    fn insert_operation(self, owner: String, key: String, digest: String, intent: List<u8>, label: String) ! String {
+        let reserve = i64.wrap(MAX_RECORD + intent.len())
+        let (ops, claimed) = try self.quota()
+        if ops < MAX_OPERATIONS and claimed + reserve <= MAX_CLAIMED {
+            try write_row(self.db, "INSERT INTO operations(owner,name,digest,session,intent,batch_row) VALUES(?,?,?,?,coalesce(?,X''),nullif(?,''))",
+                [Value.Text(owner.copy()), Value.Text(key.copy()), Value.Text(digest.copy()),
+                    Value.Int(self.session), Value.Blob(intent.copy()), Value.Text(label.copy())])
+            return
+        }
+        if let err(_) = self.db.execute(String("BEGIN IMMEDIATE")) { fail String("could not start recovery operation transaction") }
+        if let err(e) = self.prune_and_insert(owner, key, digest, intent, label, reserve) {
+            if self.db.in_transaction() {
+                if let err(_) = self.db.rollback() {}
+            }
+            fail e
+        }
+    }
+
+    fn prune_and_insert(self, owner: String, key: String, digest: String, intent: List<u8>, label: String, reserve: i64) ! String {
+        var (ops, claimed) = try self.quota()
+        while ops >= MAX_OPERATIONS or claimed + reserve > MAX_CLAIMED {
+            let candidates = try self.oldest_finished()
+            if candidates.is_empty() { fail String("could not write recovery database") }
+            for (rowid, bytes) in candidates {
+                try write_row(self.db, "UPDATE operations SET receipt=NULL,pruned=1 WHERE rowid=? AND pruned=0 AND receipt IS NOT NULL",
+                    [Value.Int(rowid)])
+                ops -= 1
+                claimed -= bytes
+                if ops < MAX_OPERATIONS and claimed + reserve <= MAX_CLAIMED { break }
+            }
+        }
+        try write_row(self.db, "INSERT INTO operations(owner,name,digest,session,intent,batch_row) VALUES(?,?,?,?,coalesce(?,X''),nullif(?,''))",
+            [Value.Text(owner.copy()), Value.Text(key.copy()), Value.Text(digest.copy()),
+                Value.Int(self.session), Value.Blob(intent.copy()), Value.Text(label.copy())])
+        if let err(_) = self.db.commit() { fail String("could not commit recovery operation") }
     }
 
     /// The digest covers the original request bytes, including the target and every guard.
@@ -708,29 +775,8 @@ impl Store {
             if try one(self.db, "SELECT name FROM operations WHERE owner=? AND batch_row=?",
                 [Value.Text(owner.copy()), Value.Text(label.copy())]) != none { fail String("batch_row") }
         }
-        try self.expire(i64.wrap(intent.len()))
-        try write_row(self.db, "INSERT INTO operations(owner,name,digest,session,intent,batch_row) VALUES(?,?,?,?,coalesce(?,X''),nullif(?,''))",
-            [Value.Text(owner.copy()), Value.Text(key.copy()), Value.Text(digest.copy()),
-                Value.Int(self.session), Value.Blob(intent.copy()), Value.Text(label)])
+        try self.insert_operation(owner, key, digest, intent, label)
         return Operation { fresh: true, session: self.session, digest: digest, intent: intent.copy() }
-    }
-
-    // Lets go of the oldest finished receipts once a new intent of `bytes` leaves little room. Their
-    // names, digests and intents stay, so none of them can ever be carried out again. Where it's the
-    // unfinished ones that take the room, a few small receipts wouldn't help, and stay.
-    fn expire(self, bytes: i64) ! String {
-        loop {
-            let held = try one(self.db, "SELECT claimed,finished FROM state WHERE singleton=1") else fail String("missing recovery state")
-            let wanted = (try number(held[0])) + i64.wrap(MAX_RECORD) + 512 + bytes
-            let finished = try number(held[1])
-            let short = wanted - CLAIMED_BYTES
-            let soon = wanted > CLAIMED_BYTES - SPARE_BYTES and finished > SPARE_BYTES
-            if not soon and (short <= 0 or finished < short) { return }
-            let sql = String("UPDATE operations SET receipt=X'00',expired=1 WHERE rowid IN (SELECT rowid FROM operations WHERE receipt IS NOT NULL AND expired=0 ORDER BY session,rowid LIMIT ?)")
-            let ok(gone) = self.db.execute(sql, [Value.Int(EXPIRE_ROWS)]) else fail String("could not expire recovery receipts")
-            // One round is enough as a rule.
-            if gone == 0 or short <= 0 { return }
-        }
     }
 
     /// A finalized receipt is immutable. Only the identical completion can be acknowledged twice.
@@ -741,7 +787,7 @@ impl Store {
 
     /// Takes back an intent of this session that changed nothing, so the same request may be made again.
     pub fn withdraw(self, owner: String, key: String, request: List<u8>) ! String {
-        try write_row(self.db, "DELETE FROM operations WHERE owner=? AND name=? AND digest=? AND session=? AND receipt IS NULL",
+        try write_row(self.db, "DELETE FROM operations WHERE owner=? AND name=? AND digest=? AND session=? AND receipt IS NULL AND pruned=0",
             [Value.Text(owner.copy()), Value.Text(key.copy()), Value.Text(hex(sha256(request))), Value.Int(self.session)])
     }
 
@@ -753,12 +799,12 @@ impl Store {
         }
         let old = try self.lookup(owner, key) else fail String("missing recovery intent")
         if old.digest != digest { fail String("recovery request conflict") }
-        if old.expired { return }
+        if old.pruned { fail String("recovery receipt pruned") }
         if let prior = old.receipt {
             if prior != receipt { fail String("recovery receipt conflict") }
             return
         }
-        try write_row(self.db, "UPDATE operations SET receipt=? WHERE owner=? AND name=? AND digest=? AND receipt IS NULL",
+        try write_row(self.db, "UPDATE operations SET receipt=? WHERE owner=? AND name=? AND digest=? AND receipt IS NULL AND pruned=0",
             [Value.Blob(receipt.copy()), Value.Text(owner.copy()), Value.Text(key.copy()), Value.Text(old.digest.copy())])
     }
 }
