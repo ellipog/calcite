@@ -18,13 +18,59 @@ import world.pos.{BlockPos}
 import world.uuids.{uuid_tag}
 
 const WATCHER: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_ARGUMENT}
 import calcite.attrs.{on, plugin}
-import calcite.kit.{Event}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
 
 @plugin(id: "watcher", api: "1.15")
 pub struct Watcher {
     died: Died
+    mob_died: MobDied
+}
+
+fn broken_pick() -> Tag {
+    var parts = LinkedMap<String, Tag>()
+    parts.insert("minecraft:damage", Tag.Int(59))
+    var pick = LinkedMap<String, Tag>()
+    pick.insert("id", Tag.String("minecraft:wooden_pickaxe"))
+    pick.insert("count", Tag.Int(1))
+    pick.insert("components", Tag.Compound(parts))
+    return Tag.Compound(pick)
+}
+
+fn has_broken_pick(drops: Tag) -> bool {
+    let Tag.List(items) = drops else return false
+    for entry in items {
+        let Tag.Compound(item) = entry else continue
+        if not item.contains("id") or not item.contains("components") { continue }
+        let Tag.String(id) = item["id"] else continue
+        let Tag.Compound(parts) = item["components"] else continue
+        if id == "minecraft:wooden_pickaxe" and parts.contains("minecraft:damage") {
+            let Tag.Int(dmg) = parts["minecraft:damage"] else continue
+            if dmg == 59 { return true }
+        }
+    }
+    return false
+}
+
+fn check_death_drops(ctx: RegionCtx, e: Event, kind: str) ! AbiError {
+    if e.fields.contains("drops") {
+        let had = has_broken_pick(e.fields["drops"])
+        let same = match ctx.event_set_field("drops", to_bytes(e.fields["drops"])) {
+            ok => String("ok"),
+            err(reason) => "err {reason.code}",
+        }
+        try ctx.log(LOG_LEVEL_INFO, "{kind} unchanged {had} {same}")
+    }
+    var dirt = LinkedMap<String, Tag>()
+    dirt.insert("id", Tag.String("minecraft:dirt"))
+    dirt.insert("count", Tag.Int(1))
+    let set = match ctx.event_set_field("drops", to_bytes(Tag.List([broken_pick(), Tag.Compound(dirt)]))) {
+        ok => String("ok"),
+        err(reason) => if reason.code == STATUS_BAD_ARGUMENT { String("bad_argument") } else { "err {reason.code}" },
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{kind} broken {set}")
 }
 
 @on("player_death")
@@ -35,6 +81,12 @@ pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
         by = if who.raw == dead.raw { "themselves" } else { "another" }
     }
     try ctx.log(LOG_LEVEL_INFO, "killed by {by}")
+    try check_death_drops(ctx, e, "player_death")
+}
+
+@on("entity_death")
+pub fn mob_died(ctx: RegionCtx, e: Event) ! AbiError {
+    try check_death_drops(ctx, e, "entity_death")
 }
 "#
 
@@ -79,13 +131,43 @@ fn exercise(dir: String) {
     let hurt = heard(mut rig)
     assert(hurt.contains("killed by themselves"), "their own hit: {hurt}")
 
-    _ = rig.join("Alex")
+    let alex = rig.join("Alex")
     rig.console("gamemode survival Alex")
     rig.tick_n(3)
+    closed(mut rig, alex)
+    wait_saves(mut rig)
+
+    let alex_id = GameProfile.offline(String("Alex")).id
+    let alex_file = "{folder}/{alex_id.to_string()}.dat"
+    var alex_saved = read_compressed(alex_file.copy(), mut accounter)!
+    var dmg = JavaHashMap<String, Tag>()
+    dmg.insert(String("minecraft:damage"), Tag.Int(59))
+    var slot = JavaHashMap<String, Tag>()
+    slot.insert(String("Slot"), Tag.Byte(0))
+    slot.insert(String("id"), Tag.Str(String("minecraft:wooden_pickaxe")))
+    slot.insert(String("count"), Tag.Int(1))
+    slot.insert(String("components"), Tag.Compound(dmg))
+    alex_saved.insert(String("Inventory"), Tag.List([Tag.Compound(slot)]))
+    write_compressed(Tag.Compound(alex_saved), alex_file)!
+
+    _ = rig.join("Alex")
+    rig.tick_n(3)
+    _ = heard(mut rig)
     rig.console("kill Alex")
     rig.tick()
     let unhurt = heard(mut rig)
     assert(unhurt.contains("killed by nobody"), "hurt by nobody: {unhurt}")
+    assert(unhurt.contains("player_death unchanged true ok"), "unchanged broken player drop: {unhurt}")
+    assert(unhurt.contains("player_death broken bad_argument"), "rejected broken player drop: {unhurt}")
+
+    rig.console("summon minecraft:zombie 2 -60 2 \{PersistenceRequired:1b,equipment:\{mainhand:\{id:\"minecraft:wooden_pickaxe\",count:1,components:\{\"minecraft:damage\":59\}\}\},drop_chances:\{mainhand:2.0f\}\}")
+    rig.tick_n(2)
+    _ = heard(mut rig)
+    rig.console("kill @e[type=minecraft:zombie]")
+    rig.tick()
+    let mob = heard(mut rig)
+    assert(mob.contains("entity_death unchanged true ok"), "unchanged broken entity drop: {mob}")
+    assert(mob.contains("entity_death broken bad_argument"), "rejected broken entity drop: {mob}")
     stopped(mut rig)
 }
 
