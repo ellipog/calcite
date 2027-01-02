@@ -18,7 +18,7 @@ import protocol.ids.{DATA_VERSION}
 import protocol.play.{LightData, LightLayer}
 import nbt.tag.{Tag}
 import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded, Proto, SavedChunk, Whole, check_registry_dependency_drain, journal_bytes, saved_bytes, saved_of, whole_of, whole_of_cached}
-import server.chunks.{Next}
+import server.chunks.{ChunkSender, Next, Spiral}
 import server.layout.{Layout, Placed}
 import server.level.{ChunkPacket, FullChange, Level, MOST_FAR_LOADS, MOST_PAUSES, SPAWN_RADIUS, light_value, promotion_order}
 import server.regions.{Owners}
@@ -2411,11 +2411,58 @@ fn far_light() {
     check(level.next(at(200, 0), false) == Next.Skip, "another player couldn't request far light")
     level.serve(7)
     check(level.next(at(99, 0), false) == Next.Skip, "a gap stalled the scan before the outstanding tickets")
+    level.reset_far_lighting(7, some((at(67, 0), 48)))
+    check(level.dm.tickets.tickets_at(at(100, 33).pack()).is_empty(), "a near chunk still used a far slot")
+    check(not level.dm.tickets.tickets_at(at(100, 34).pack()).is_empty(), "step cancelled visible far light")
+    check(level.dm.tickets.tickets_at(at(100, 63).pack()).is_empty(), "step kept a chunk outside the view")
+    level.serve(7)
+    check(level.next(at(101, 0), false) == Next.Skip, "step left no room for new requests")
+    check(not level.dm.tickets.tickets_at(at(101, 0).pack()).is_empty(), "step leaked far slots")
     level.reset_far_lighting(7)
+    check(level.dm.tickets.tickets_at(at(100, 34).pack()).is_empty(), "reset kept a carried request")
     check(level.dm.tickets.tickets_at(at(100, 0).pack()).is_empty(), "old view retained far ticket")
     check(not level.dm.tickets.tickets_at(at(200, 0).pack()).is_empty(), "another player's ticket released")
     level.forget_player(8)
     check(level.dm.tickets.tickets_at(at(200, 0).pack()).is_empty(), "disconnect retained far ticket")
+    // With no replies, a moving sender still has to find all its outstanding tickets to stop.
+    var sender = ChunkSender()
+    var spiral = Spiral()
+    spiral.fit(64)
+    sender.move_to(at(1000, 0), 64)
+    sender.mark_all()
+    for i in 0..4 {
+        let center = at(1000 + i, i)
+        level.reset_far_lighting(7, some((center, 64)))
+        sender.move_to(center, 64)
+        level.serve(7)
+        check(sender.next_batch(mut spiral, mut level).is_empty(), "sent a chunk before lighting")
+        check(level.next(at(center.x + 60, center.z), false) == Next.Stop, "spiral missed an outstanding ticket")
+    }
+    check(not level.dm.tickets.tickets_at(at(966, 0).pack()).is_empty(), "steps dropped a visible request")
+    level.forget_player(7)
+    check(level.dm.tickets.tickets_at(at(966, 0).pack()).is_empty(), "disconnect kept a carried request")
+
+    // Shrinking a window leaves the old requests in play until the sender visits them.
+    let share = MOST_FAR_LOADS / 8
+    for player in 1..=8 { level.set_ready_view(player, 0, 0, 64, false) }
+    level.serve(7)
+    for i in 0..=share {
+        check(level.next(at(-40, i), false) == Next.Skip, "idle window shrank too soon")
+    }
+    level.add_player(at(0, 0), 7)
+    _ = level.dm.run_all_updates()
+    while level.dm.run_dispatcher() {}
+    check(level.players_loading(), "expected player tickets in flight")
+    level.serve(7)
+    for i in 0..share { _ = level.next(at(-40, i), false) }
+    let extra = at(-40, share + 1)
+    check(level.next(extra, false) == Next.Skip, "stopped before the last outstanding ticket")
+    check(level.dm.tickets.tickets_at(extra.pack()).is_empty(), "added a request above the share")
+    _ = level.next(at(-40, share), false)
+    check(level.next(extra, false) == Next.Stop, "far work crowded out pending near chunks")
+    level.serve(8)
+    check(level.next(extra, false) == Next.Skip, "another player had no far slots")
+    check(not level.dm.tickets.tickets_at(extra.pack()).is_empty(), "another player's request was skipped")
     println("ok far light")
 }
 
