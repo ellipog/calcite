@@ -168,6 +168,29 @@ impl Carver {
         }
         return r.next_float() <= probability
     }
+
+    // Whether any provider sampled on `WorldgenRandom` in this carver calls `next_gaussian()`,
+    // whose spare value vanilla's `WorldgenRandom.setLargeFeatureSeed` carries across source
+    // chunks (CAL-2510). `CanyonCarver.horizontal_factor` runs on the per-canyon `LegacyRandom`.
+    fn uses_gaussian(self) -> bool {
+        return match self {
+            Carver.Cave(c) => {
+                c.count.uses_gaussian() or
+                    c.thickness.uses_gaussian() or
+                    c.room_vertical.uses_gaussian() or
+                    c.horizontal.uses_gaussian() or
+                    c.vertical.uses_gaussian() or
+                    c.start_vertical.uses_gaussian() or
+                    c.floor_level.uses_gaussian()
+            },
+            Carver.Canyon(c) => {
+                c.vertical_rotation.uses_gaussian() or
+                    c.distance_factor.uses_gaussian() or
+                    c.thickness.uses_gaussian() or
+                    c.y_scale.uses_gaussian()
+            },
+        }
+    }
 }
 
 // Reading.
@@ -245,6 +268,9 @@ pub struct Carvers {
     /// The carvers every chunk has, where the biomes' aren't asked: the `carvers` probe's own.
     everywhere: List<usize>
     fixed: bool
+    /// Whether any configured carver samples a `minecraft:clamped_normal` float or int provider on
+    /// `WorldgenRandom` and therefore depends on cross-chunk Gaussian carryover (CAL-2510).
+    carries_gaussian: bool = false
     /// The carvers read by reference, by ID.
     refs: Map<String, usize>
     sin: SinTable
@@ -347,6 +373,9 @@ impl Carvers {
                     }
                     let json = try data_json(zip, key.copy(), "carver")
                     let carver = try read_carver(json)
+                    if carver.uses_gaussian() {
+                        self.carries_gaussian = true
+                    }
                     self.table.push(carver)
                     let i = self.table.len() - 1
                     self.refs.insert(key, i)
@@ -356,6 +385,9 @@ impl Carvers {
             }
         }
         let carver = try read_carver(value)
+        if carver.uses_gaussian() {
+            self.carries_gaussian = true
+        }
         self.table.push(carver)
         return self.table.len() - 1
     }
@@ -721,31 +753,7 @@ pub fn generate_carving_mask_program(prog: Program, mat: Materials, ctx: Context
                     corners.keys[spot] = key
                     corners.biomes[spot] = biome
                 }
-                var at = corners.paths[spot]
-                if at == UNMADE {
-                    var rec = corners.carve_new.take() ?? CarveSlot {}
-                    rec.clear()
-                    var slot_random = WorldgenRandom.new(LegacyRandom.new(0))
-                    try record_start(carvers, carvers.by_biome[usize.wrap(corners.biomes[spot])], mut slot_random, gen, seed, sx, sz, mut rec)
-                    rec.reach()
-                    if rec.min_cx > rec.max_cx {
-                        corners.carve_new = some(rec)
-                        corners.paths[spot] = NO_PATHS
-                        continue
-                    }
-                    at = corners.keep_paths(spot, rec)
-                }
-                if at == NO_PATHS {
-                    continue
-                }
-                let slot = usize.wrap(at)
-                corners.carve_slots[slot].used = corners.carve_turn
-                if cx >= corners.carve_slots[slot].min_cx and cx <= corners.carve_slots[slot].max_cx and cz >= corners.carve_slots[slot].min_cz and cz <= corners.carve_slots[slot].max_cz {
-                    replay_slot(corners.carve_slots[slot], mut c)
-                }
-                if corners.carve_slots[slot].ells_step.len() > CARVE_ELL_MOST {
-                    corners.forget_paths(spot)
-                }
+                try carve_source_chunk(carvers, mut corners, mut c, seed, sx, sz, spot, mut random)
             }
         }
     }
@@ -800,6 +808,215 @@ pub fn recycle_carving_mask(corners: mut Corners, data: own CarvingData) {
     if not data.bits.is_empty() {
         corners.mask_words = some(data.bits)
     }
+}
+
+fn carve_source_chunk(carvers: Carvers, corners: mut Corners, c: mut Carving, seed: i64, sx: i32, sz: i32, spot: usize, random: mut WorldgenRandom<LegacyRandom>) ! Thrown {
+    // `setLargeFeatureSeed` keeps `WorldgenRandom`'s spare Gaussian between source
+    // chunks, so a carver with `clamped_normal` needs one shared RNG across the
+    // 17x17 loop rather than independent per-chunk cached paths (CAL-2510).
+    if carvers.carries_gaussian {
+        try start(carvers, carvers.by_biome[usize.wrap(corners.biomes[spot])], mut random, mut c, seed, sx, sz)
+        return
+    }
+    var at = corners.paths[spot]
+    if at == UNMADE {
+        var rec = corners.carve_new.take() ?? CarveSlot {}
+        rec.clear()
+        var slot_random = WorldgenRandom.new(LegacyRandom.new(0))
+        try record_start(carvers, carvers.by_biome[usize.wrap(corners.biomes[spot])], mut slot_random, c.gen, seed, sx, sz, mut rec)
+        rec.reach()
+        if rec.min_cx > rec.max_cx {
+            corners.carve_new = some(rec)
+            corners.paths[spot] = NO_PATHS
+            return
+        }
+        at = corners.keep_paths(spot, rec)
+    }
+    if at == NO_PATHS {
+        return
+    }
+    let slot = usize.wrap(at)
+    corners.carve_slots[slot].used = corners.carve_turn
+    if c.chunk_x >= corners.carve_slots[slot].min_cx and c.chunk_x <= corners.carve_slots[slot].max_cx and c.chunk_z >= corners.carve_slots[slot].min_cz and c.chunk_z <= corners.carve_slots[slot].max_cz {
+        replay_slot(corners.carve_slots[slot], mut c)
+    }
+    if corners.carve_slots[slot].ells_step.len() > CARVE_ELL_MOST {
+        corners.forget_paths(spot)
+    }
+}
+
+@test
+fn clamped_normal_carver_preserves_gaussian_carryover() {
+    let normal_canyon_json = parse(#"
+    {
+        "type": "minecraft:canyon",
+        "probability": 1.0,
+        "y": { "absolute": 20 },
+        "vertical_rotation": { "type": "minecraft:clamped_normal", "mean": 0.0, "deviation": 0.35, "min": -0.5, "max": 0.5 },
+        "shape": {
+            "distance_factor": 1.0,
+            "thickness": 3.0,
+            "width_smoothness": 3,
+            "horizontal_radius_factor": 1.0,
+            "vertical_radius_default_factor": 1.0,
+            "vertical_radius_center_factor": 0.0,
+            "y_scale": 3.0
+        }
+    }
+    "#)!
+    let plain_canyon_json = parse(#"
+    {
+        "type": "minecraft:canyon",
+        "probability": 1.0,
+        "y": { "absolute": 20 },
+        "vertical_rotation": { "type": "minecraft:uniform", "min_inclusive": -0.5, "max_exclusive": 0.5 },
+        "shape": {
+            "distance_factor": 1.0,
+            "thickness": 3.0,
+            "width_smoothness": 3,
+            "horizontal_radius_factor": 1.0,
+            "vertical_radius_default_factor": 1.0,
+            "vertical_radius_center_factor": 0.0,
+            "y_scale": 3.0
+        }
+    }
+    "#)!
+    let normal_cave_json = parse(#"
+    {
+        "type": "minecraft:cave",
+        "probability": 0.5,
+        "y": { "absolute": 20 },
+        "count": 1,
+        "thickness": { "type": "minecraft:clamped_normal", "mean": 1.0, "deviation": 0.2, "min": 0.5, "max": 2.0 },
+        "room_vertical_radius_multiplier": 1.0,
+        "horizontal_radius_multiplier": 1.0,
+        "vertical_radius_multiplier": 1.0,
+        "floor_level": -0.7
+    }
+    "#)!
+    let normal_cave_count_json = parse(#"
+    {
+        "type": "minecraft:cave",
+        "probability": 0.5,
+        "y": { "absolute": 20 },
+        "count": { "type": "minecraft:clamped", "source": { "type": "minecraft:weighted_list", "distribution": [{ "weight": 1, "data": { "type": "minecraft:clamped_normal", "mean": 2.0, "deviation": 1.0, "min_inclusive": 1, "max_inclusive": 4 } }] }, "min_inclusive": 1, "max_inclusive": 3 },
+        "thickness": 1.0,
+        "room_vertical_radius_multiplier": 1.0,
+        "horizontal_radius_multiplier": 1.0,
+        "vertical_radius_multiplier": 1.0,
+        "floor_level": -0.7
+    }
+    "#)!
+    let local_horizontal_canyon_json = parse(#"
+    {
+        "type": "minecraft:canyon",
+        "probability": 1.0,
+        "y": { "absolute": 20 },
+        "vertical_rotation": 0.0,
+        "shape": {
+            "distance_factor": 1.0,
+            "thickness": 3.0,
+            "width_smoothness": 3,
+            "horizontal_radius_factor": { "type": "minecraft:clamped_normal", "mean": 1.0, "deviation": 0.2, "min": 0.5, "max": 1.5 },
+            "vertical_radius_default_factor": 1.0,
+            "vertical_radius_center_factor": 0.0,
+            "y_scale": 3.0
+        }
+    }
+    "#)!
+    let normal_canyon = read_carver(normal_canyon_json.copy())!
+    let plain_canyon = read_carver(plain_canyon_json.copy())!
+    let normal_cave = read_carver(normal_cave_json)!
+    let normal_cave_count = read_carver(normal_cave_count_json)!
+    let local_horizontal_canyon = read_carver(local_horizontal_canyon_json)!
+    assert(normal_canyon.uses_gaussian(), "clamped_normal canyon must set uses_gaussian")
+    assert(normal_cave.uses_gaussian(), "clamped_normal cave must set uses_gaussian")
+    assert(normal_cave_count.uses_gaussian(), "nested clamped_normal cave count must set uses_gaussian")
+    assert(not plain_canyon.uses_gaussian(), "uniform canyon must not set uses_gaussian")
+    assert(not local_horizontal_canyon.uses_gaussian(), "horizontal_radius_factor only uses per-canyon LegacyRandom")
+
+    // Verify `read_holder` sets `carries_gaussian` on inline carvers while leaving plain ones false.
+    var plain_loaded = Carvers {
+        table: [],
+        by_biome: [[]],
+        alike: 0,
+        everywhere: [],
+        fixed: false,
+        refs: Map<String, usize>(),
+        sin: SinTable.new(),
+        uncarvable: Shared(List<u32>()),
+        grass_block: 0u32,
+        mycelium: 0u32,
+        dirt: 0u32,
+    }
+    let plain_idx = plain_loaded.read_holder(Data.of_stretch(String(), []), plain_canyon_json)!
+    assert(plain_idx == 0usize and not plain_loaded.carries_gaussian, "read_holder must leave carries_gaussian false for non-gaussian carver")
+    var loaded = Carvers {
+        table: [],
+        by_biome: [[]],
+        alike: 0,
+        everywhere: [],
+        fixed: false,
+        refs: Map<String, usize>(),
+        sin: SinTable.new(),
+        uncarvable: Shared(List<u32>()),
+        grass_block: 0u32,
+        mycelium: 0u32,
+        dirt: 0u32,
+    }
+    let idx = loaded.read_holder(Data.of_stretch(String(), []), normal_canyon_json)!
+    assert(idx == 0usize and loaded.carries_gaussian, "read_holder must set carries_gaussian for clamped_normal carver")
+    loaded.by_biome[0] = [0usize]
+    loaded.everywhere = [0usize]
+
+    // Verify that `carries_gaussian = true` matches vanilla's single-RNG 17x17 loop bit-for-bit,
+    // whereas the per-chunk cached path (`carries_gaussian = false`) loses the spare Gaussian.
+    let gen = GenContext { min_y: -64, depth: 128, sea: 63 }
+    let min_y = gen.min_y + 1
+    let max_y = gen.min_y + gen.depth - 1 - PROTECTED_ON_TOP
+    let height = max_y - min_y + 1
+    let wpc = usize.wrap((height + 63) >> 6)
+    let seed = 123456789i64
+    let with_carry = loaded
+    let without_carry = Carvers {
+        table: [normal_canyon.copy()],
+        by_biome: [[0usize]],
+        alike: 0,
+        everywhere: [0usize],
+        fixed: false,
+        carries_gaussian: false,
+        refs: Map<String, usize>(),
+        sin: SinTable.new(),
+        uncarvable: Shared(List<u32>()),
+        grass_block: 0u32,
+        mycelium: 0u32,
+        dirt: 0u32,
+    }
+    var ref_c = Carving { chunk_x: 0, chunk_z: 0, gen: gen, mask: Mask { min_y: min_y, max_y: max_y, height: height, words_per_col: wpc, bits: [0u64; 256 * wpc], any: false } }
+    var got_c = Carving { chunk_x: 0, chunk_z: 0, gen: gen, mask: Mask { min_y: min_y, max_y: max_y, height: height, words_per_col: wpc, bits: [0u64; 256 * wpc], any: false } }
+    var old_c = Carving { chunk_x: 0, chunk_z: 0, gen: gen, mask: Mask { min_y: min_y, max_y: max_y, height: height, words_per_col: wpc, bits: [0u64; 256 * wpc], any: false } }
+    var corners_carry = Corners.new()
+    var corners_old = Corners.new()
+    corners_carry.ensure_carve_cache(seed, gen.min_y, gen.depth, 0, 0)
+    corners_old.ensure_carve_cache(seed, gen.min_y, gen.depth, 0, 0)
+    var ref_rng = WorldgenRandom.new(LegacyRandom.new(0))
+    var got_rng = WorldgenRandom.new(LegacyRandom.new(0))
+    var old_rng = WorldgenRandom.new(LegacyRandom.new(0))
+    for dx in -RANGE..RANGE + 1 {
+        for dz in -RANGE..RANGE + 1 {
+            let spot = corner_place(dx, dz)
+            corners_carry.keys[spot] = i64(u32.wrap(dx)) | (i64(u32.wrap(dz)) << 32)
+            corners_carry.biomes[spot] = 0
+            corners_old.keys[spot] = corners_carry.keys[spot]
+            corners_old.biomes[spot] = 0
+            start(with_carry, with_carry.everywhere, mut ref_rng, mut ref_c, seed, dx, dz)!
+            carve_source_chunk(with_carry, mut corners_carry, mut got_c, seed, dx, dz, spot, mut got_rng)!
+            carve_source_chunk(without_carry, mut corners_old, mut old_c, seed, dx, dz, spot, mut old_rng)!
+        }
+    }
+    assert(ref_c.mask.any, "expected the clamped_normal canyon to carve blocks")
+    assert(got_c.mask.bits == ref_c.mask.bits, "carries_gaussian = true must match vanilla single-RNG carving mask")
+    assert(old_c.mask.bits != ref_c.mask.bits, "expected per-chunk slot_random without carryover to diverge on clamped_normal")
 }
 
 /// Legacy `generateCarvers` entry point kept for compatibility.
