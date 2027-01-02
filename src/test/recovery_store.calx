@@ -543,6 +543,41 @@ fn ephemeral() {
     empty.close()!
 }
 
+fn totals(path: String) -> (i64, i64) {
+    let db = Database.open(path)!
+    let row = db.query_one("SELECT operations,claimed FROM state")!!
+    db.close()!
+    return (row[0].as_int()!, row[1].as_int()!)
+}
+
+// A plugin may ask again as often as it likes while the server is busy. What it takes back takes
+// no room, also in a journal from before that was counted.
+fn withdrawals(path: String) {
+    let store = Store.open(path.copy())!
+    for _ in 0..200 {
+        assert(store.begin("a", "again", [1], [2, 3])!.fresh)
+        store.withdraw("a", "again", [1])!
+    }
+    assert(store.begin("a", "kept", [1], [2, 3])!.fresh)
+    store.finish("a", "kept", [1], [4, 5, 6])!
+    assert(store.begin("a", "open", [1], [2])!.fresh)
+    store.close()!
+    assert(totals(path) == (2i64, 4194310i64))
+    for version in 1..4 {
+        let old = Database.open(path.copy())!
+        old.execute_script("DROP TRIGGER release_result; UPDATE state SET operations=40, claimed=134217728; PRAGMA user_version={version};")!
+        if version == 1 { old.execute_script("DROP TRIGGER replayed; DROP TABLE watch_gaps;")! }
+        if version < 3 { old.execute_script("DROP INDEX world_batch; ALTER TABLE operations DROP COLUMN batch_row;")! }
+        old.close()!
+        let again = Store.open(path.copy())!
+        assert(again.lookup("a", "kept")!!.receipt == some([4u8, 5, 6]) and again.lookup("a", "open")!!.receipt == none)
+        assert(again.begin("a", "next", [1], [])!.fresh)
+        again.withdraw("a", "next", [1])!
+        again.close()!
+        assert(totals(path) == (2i64, 4194310i64), "the journal of version {version} was counted again")
+    }
+}
+
 pub fn main() {
     if let phase = variable("CALCITE_TEST_REPLAY_MODE") {
         let file = variable("CALCITE_TEST_REPLAY_FILE")!
@@ -570,6 +605,7 @@ pub fn main() {
     failed_reads("{dir}/failed-reads.sqlite")
     world_rows("{dir}/batch.sqlite")
     capacity("{dir}/capacity.sqlite")
+    withdrawals("{dir}/withdrawals.sqlite")
     let other = Database.open("{dir}/other.sqlite")!
     other.execute_script("CREATE TABLE existing(x INTEGER); INSERT INTO existing VALUES(42); PRAGMA user_version = 1;")!
     let mode = other.query("PRAGMA journal_mode")!

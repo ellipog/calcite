@@ -13,7 +13,7 @@ import server.log.{Entry}
 import server.network.{LoginSettings, Network, StatusInfo}
 import server.recovery_store.{Store}
 import server.status.{ServerStatus}
-import server.world_recovery.{RECOVERY_BLOCK_BYTES, WorldReceipts, WorldRow, world_snapshot}
+import server.world_recovery.{RECOVERY_BLOCK_BYTES, WorldReceipts, WorldRow, world_snapshot, world_waits}
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
 import std.net.{Net}
 import std.sqlite.{Database, Value}
@@ -37,7 +37,8 @@ fn field(tag: Tag, key: str) -> Tag {
 
 fn status(tag: Tag, expected: str) {
     let Tag.Str(actual) = field(tag, "status") else panic("missing status")
-    assert(actual == expected, "expected {expected}, got {actual}")
+    let why = if let Tag.Compound(m) = tag { if let Tag.Str(r) = m.find("reason") { r.copy() } else { String() } } else { String() }
+    assert(actual == expected, "expected {expected}, got {actual} {why}")
 }
 
 fn target(x: i32, world: str = OVERWORLD) -> JavaHashMap<String, Tag> {
@@ -713,9 +714,32 @@ fn guarded_world(v: Vanilla, dir: String) {
     checked.close()!
 }
 
+// A server that keeps nothing finishes each request at once, so none of them holds on to its room.
+fn volatile_rows() {
+    var receipts = WorldReceipts()
+    receipts.load(none, false)
+    let store = Store.memory()!
+    for n in 1..71 {
+        let id = WorldRow { plugin: "example", world: OVERWORLD, operation: i64(n), batch: i64(n), row: 0, digest: "0".repeat(64) }
+        let key = "world/{OVERWORLD}/{n}"
+        var intent = JavaHashMap<String, Tag>()
+        intent.insert("batch", Tag.Long(i64(n)))
+        intent.insert("row", Tag.Int(0))
+        assert(store.begin("example", key, [1], recovery_encode(Tag.Compound(intent))!)!.fresh, "no room left for {n}")
+        let result = receipts.record(id, "failed", "postcondition", state("minecraft:stone"), none, true)
+        assert(field(result, "durability") == Tag.Str("volatile") and not world_waits(result))
+        store.finish("example", key, [1], recovery_encode(result)!)!
+    }
+    let kept = WorldRow { plugin: "example", world: OVERWORLD, operation: 71, batch: 71, row: 0, digest: "0".repeat(64) }
+    assert(world_waits(receipts.record(kept, "failed", "postcondition", state("minecraft:stone"), none, false)), "the journal has to confirm this one")
+    assert(not world_waits(Tag.End))
+    store.close()!
+}
+
 pub fn main() {
     guards_and_failures()
     interrupted_receipts()
+    volatile_rows()
     let dir = temp_dir()!
     let data = load_vanilla_data()
     past_journal(data, "{dir}/past")

@@ -256,12 +256,44 @@ impl LifeConversion {
     }
 }
 
+// Identities that left the live list, in a fixed 128 KiB. It may take a new identity for one of them,
+// which only refuses an inverse, but it never misses one.
+const SEEN_BITS: u64 = 1048576
+
+struct LeftLive {
+    words: List<u64> = List<u64>()
+}
+
+impl LeftLive {
+    fn spots(uuid: (i64, i64)) -> [u64; 3] {
+        let a = u64.wrap(uuid.0).wrapping_mul(0x9E3779B97F4A7C15u64)
+        let b = (u64.wrap(uuid.1) ^ (a >> 29)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+        let mixed = b ^ (b >> 32) ^ a
+        return [mixed % SEEN_BITS, (mixed >> 20) % SEEN_BITS, (mixed >> 40) % SEEN_BITS]
+    }
+
+    fn insert(mut self, uuid: (i64, i64)) {
+        if self.words.is_empty() {
+            for _ in 0..SEEN_BITS / 64 { self.words.push(0u64) }
+        }
+        for at in LeftLive.spots(uuid) { self.words[usize.wrap(at / 64)] |= 1u64 << (at % 64) }
+    }
+
+    fn contains(self, uuid: (i64, i64)) -> bool {
+        if self.words.is_empty() { return false }
+        for at in LeftLive.spots(uuid) {
+            if self.words[usize.wrap(at / 64)] & (1u64 << (at % 64)) == 0 { return false }
+        }
+        return true
+    }
+}
+
 pub struct LifeLedger {
     pub epoch: i64 = 0
     pub claims: List<LifeClaim> = List<LifeClaim>()
-    // An unloaded identity can still be held outside the live row set. If the set
-    // fills, stop certifying absence for this epoch instead of dropping evidence.
-    uncertain: Set<(i64, i64)> = Set<(i64, i64)>()
+    // An unloaded identity can still be held outside the live row set, so its absence is never
+    // certified again in this epoch. However many unload, the others keep their proof.
+    uncertain: LeftLive = LeftLive()
     pub incomplete: bool = false
 }
 
@@ -306,10 +338,7 @@ impl LifeLedger {
     pub fn record(mut self, world: String, edge: own LifeEdge) {
         // Arrival in *any* world, including a load or a transfer, voids an older inverse.
         if let i = self.claims.position(|v| v.edge.uuid == edge.uuid) { _ = self.claims.remove(i) }
-        if edge.action == "unload" or edge.action == "transfer_out" {
-            if self.uncertain.len() < 1024 { self.uncertain.insert(edge.uuid) }
-            else { self.incomplete = true }
-        }
+        if edge.action == "unload" or edge.action == "transfer_out" { self.uncertain.insert(edge.uuid) }
         if (edge.prop == none and (not edge.item_approved or edge.stationary == none)) or edge.incarnation <= 0 or (edge.action != "spawn" and edge.action != "remove") { return }
         if self.claims.len() == MAX_INVERSES { _ = self.claims.remove(0) }
         self.claims.push(LifeClaim { world: world.copy(), edge: edge })

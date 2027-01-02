@@ -29,7 +29,7 @@ import world.menu.{taken_slot, trade_cost, transfer_crafting}
 import server.inventory_history.{InventoryHistory, history_cell, history_delta, history_peer, invalidate_history_capture}
 import server.address_limit.{LatelyNamed, is_public, origin_key}
 import plugin.recovery_protocol.{COMPENSATE_ACCESS, HISTORY_ACCESS, RecoveryJob, RecoveryOwner, recovery_decode, recovery_encode, recovery_features}
-import server.recovery.{RecoveryState, only_busy}
+import server.recovery.{RecoverySaves, RecoveryState, only_busy}
 import server.entity_receipts.{EntityReceipts, entity_operation, entity_receipts_id, volatile_effect}
 import server.recovery_store.{Operation as RecoveryOperation}
 import server.profile_cache.{ProfileCache}
@@ -116,7 +116,7 @@ import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.abi_v1.{QUIT_CAUSE_DISCONNECTED, QUIT_CAUSE_FAULT, QUIT_CAUSE_IDLE, QUIT_CAUSE_KICKED, QUIT_CAUSE_REPLACED, QUIT_CAUSE_SERVER, QUIT_CAUSE_TIMED_OUT, QUIT_CAUSE_TRANSFERRED}
 import plugin.abi_v1.{CAP_ACTION_AUDIT as RESTORE_AUDIT}
 import plugin.restore.{RestoreRequest, as_given, restore_status, same_stacks, stacks_in}
-import server.world_recovery.{RECOVERY_BLOCK_BYTES, WorldReceipts, WorldRow as RecoveryWorldRow, recovery_size, world_answer, world_block_valid, world_plan, world_position, world_receipts_id, world_snapshot}
+import server.world_recovery.{RECOVERY_BLOCK_BYTES, WorldReceipts, WorldRow as RecoveryWorldRow, recovery_size, world_answer, world_block_valid, world_plan, world_position, world_receipts_id, world_snapshot, world_waits}
 import world.edits.{UNDO_GUARD_BYTES, block_guard, undo_guard}
 import plugin.abi_v1.{EVENT_MOB_BLOCK_CONTACT}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_BREW_START, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_CLOSE, EVENT_CONTAINER_OPEN, EVENT_EFFECT_APPLY, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ENTITY_EFFECT_TICK, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_TARGET, EVENT_FISHING_HOOK_PROGRESS, EVENT_FISHING_HOOK_STATE, EVENT_ITEM_CONSUMED, EVENT_PISTON_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PLUGIN_BROADCAST, EVENT_PORTAL_EXIT, EVENT_PORTAL_USE, EVENT_PROJECTILE_ENTER_LIQUID, EVENT_PROJECTILE_HIT, EVENT_REDSTONE_CHANGE, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TAB_COMPLETE, FISHING_HOOK_PROGRESS_BITE, FISHING_HOOK_PROGRESS_LURED, FISHING_HOOK_PROGRESS_MISSED, HEAL_SOURCE_FOOD, HEAL_SOURCE_INSTANT_EFFECT, HEAL_SOURCE_INTERACTION, HEAL_SOURCE_PASSIVE, HEAL_SOURCE_PEACEFUL, HEAL_SOURCE_REGENERATION, HEAL_SOURCE_WITHER_SKULL, HEAL_SOURCE_WITHER_SPAWN, MOVE_CAUSE_WALK}
@@ -1196,6 +1196,8 @@ struct Connection {
     recovery_saved_checkpoint: String? = none
     recovery_load_issue: bool = false
     recovery_pending: bool = false
+    // The save that's waited for, as `RecoverySaves.note` numbered it.
+    recovery_save: u64 = 0
     recovery_unreconciled: bool = false
     registry_configuring: bool = false
     requested_configuration: RequestedConfiguration? = none
@@ -13643,6 +13645,8 @@ pub struct Network {
     spawn_why: u32? = some(SPAWN_REASON_OTHER)
     life_active: bool = false
     life_ledger: LifeLedger = LifeLedger()
+    recovery_saves: RecoverySaves = RecoverySaves()
+    recovery_offered: bool? = none
     life_crossing: i32? = none
     life_inverse: i32? = none
     life_conversions: List<LifeConversion> = List<LifeConversion>()
@@ -43361,6 +43365,7 @@ impl Network {
         let got = self.link.file(found, mut lines)
         // An in-flight file or one the disk refused is newer than the file on disk.
         con.recovery_pending = not waiting.is_empty()
+        if con.recovery_pending { con.recovery_save = self.recovery_saves.note() }
         if not lines.is_empty() { con.recovery_load_issue = true }
         for e in lines {
             self.logs.push(e.copy())
@@ -44831,13 +44836,42 @@ impl Network {
         return self.dry == none and owner != Uuid.new(0, 0) and owner == player_id(con)
     }
 
-    // The saver acknowledges a journal batch and its live files together. A timeout is not
-    // proof of failure. Keep the receipt and exclude every subsequent write until it settles.
-    fn recovery_durable(self) -> bool {
-        let saver = self.saving else return false
-        if saver.is_held() or saver.went_past() { return false }
-        let deadline = RestartDeadline { frozen: unsafe { Instant.now() }, budget_ns: 5000000 }
-        return self.saver_durable_within(some(deadline)) == some(true)
+    // Whether recovery calls work at all. Their store outlives the process, so what a recorded server
+    // with a disk answers could never be replayed, and neither it nor its replay offers them.
+    fn recovery_open(mut self) -> bool {
+        if self.recovery_offered == none { self.recovery_offered = some(self.link.recovers(self.dynamic_root != none)) }
+        return self.recovery_offered == some(true) and self.recovery.ready(self.dynamic_root.copy())
+    }
+
+    // Asks whether the last edits are on the disk, if nobody has yet.
+    fn recovery_ask(mut self) {
+        if self.dry != none or self.link.replaying() or not self.recovery_saves.wants() { return }
+        let reply = {
+            let saver = self.saving else return
+            if saver.is_held() or saver.went_past() { return }
+            var flusher = saver.flusher()
+            flusher.ask()
+        }
+        self.recovery_saves.ask(reply)
+    }
+
+    // The saver acknowledges a journal batch and its live files together. All the edits of a tick
+    // share one short wait, as most disks answer within it. A timeout is not proof of failure. Keep
+    // the receipt and exclude every subsequent write until it settles.
+    fn recovery_durable(mut self, save: u64) -> bool {
+        if self.dry != none or self.link.replaying() { return false }
+        // While an earlier question is still out the disk is slow, and another wait wouldn't help.
+        if not self.recovery_saves.settled(save) and self.recovery_saves.wants() {
+            self.recovery_ask()
+            let left = self.recovery_saves.left_ns
+            if left > 0 {
+                let began = unsafe { Instant.now() }
+                self.recovery_saves.look(left)
+                let spent = unsafe { Instant.now() }.nanos_since(began)
+                self.recovery_saves.left_ns = left.saturating_sub(spent)
+            }
+        }
+        return self.recovery_saves.settled(save)
     }
 
     fn recovery_receipt(self, con: Connection, plugin: String, operation: i64) -> Tag {
@@ -44846,7 +44880,7 @@ impl Network {
         // What waits for the disk is the last edit's receipt. An operation that isn't in the book was
         // never begun, whatever becomes of that save.
         let known = recovery_lookup(con.recovery_receipts, player_id(con), plugin, operation)
-        if con.recovery_pending and recovery_status(known) != "never_started" and not self.recovery_durable() {
+        if con.recovery_pending and recovery_status(known) != "never_started" and not self.recovery_saves.settled(con.recovery_save) {
             return recovery_result(operation, "uncertain", "save_pending")
         }
         return known
@@ -44904,7 +44938,8 @@ impl Network {
         con.recovery_receipts = some(book.copy())
         con.recovery_pending = true
         self.save_player_as(con, con.player.stats)
-        if not self.recovery_durable() {
+        con.recovery_save = self.recovery_saves.note()
+        if not self.recovery_durable(con.recovery_save) {
             con.recovery_unreconciled = true
             return recovery_result(recovery_operation(receipt), "uncertain", "save_pending")
         }
@@ -44932,7 +44967,8 @@ impl Network {
         let edit_fingerprint = recovery_digest(edit_body) else return recovery_result(operation, "refused", "request_limit")
         let existing = recovery_lookup(con.recovery_receipts, owner, plugin, operation, edit_fingerprint)
         if con.recovery_pending {
-            if not self.recovery_durable() {
+            // Someone who's only now joining has no later tick for it, so that may wait a moment.
+            if not (if joining { self.recovery_durable(con.recovery_save) } else { self.recovery_saves.settled(con.recovery_save) }) {
                 if recovery_status(existing) == "never_started" {
                     return recovery_result(operation, "unavailable", "prior_save")
                 }
@@ -101920,13 +101956,18 @@ impl Network {
     fn flush_lineage(mut self) {
         if self.dry != none or not self.recovery_watching() { return }
         self.lineage_watch(true)
-        for d in 0..self.levels.len() {
+        // All worlds share what the history takes in a tick, each of them first in its turn.
+        var left = 256
+        let many = self.levels.len()
+        for n in 0..many {
+            let d = (n + usize.wrap(self.world.game_time)) % many
             if not self.levels[d].changes.lineage.enabled { continue }
             if not self.recovery_complete() { self.levels[d].changes.lineage.read_only = true }
             let tick = self.levels[d].game_time
             if let gap = self.levels[d].changes.lineage.take_gap() { self.recovery_append(String("gap"), gap) }
-            for _ in 0..256 {
+            while left > 0 {
                 let row = self.levels[d].changes.lineage.next_record(tick) else break
+                left -= 1
                 self.recovery_append(String("lineage"), row)
             }
         }
@@ -102204,7 +102245,7 @@ impl Network {
         let guarded = edge.stationary != none
         if guarded and not self.recovery_item_memory() { return false }
         if (not edge.present or guarded) and (self.players != none or self.dynamic_root != none or self.saving != none or
-            self.link.replaying() or self.entities_logged or
+            self.link.replaying() or self.link.recording() or self.entities_logged or
             not self.life_ledger.continuous(edge.uuid)) { return false }
         var rows = 0usize
         for d in 0..self.world.dims.len() {
@@ -127285,7 +127326,7 @@ impl Network {
         self.recovery_world_load()
         if self.world_receipts.lookup(plugin, world, operation, self.journal_durable_seq, none) == none { return none }
         let absent = some(recovery_result(operation, "uncertain", "world_intent"))
-        if not self.recovery.ready(self.dynamic_root.copy()) { return absent }
+        if not self.recovery_open() { return absent }
         let db = self.recovery.store else return absent
         let ok(some(old)) = db.lookup(plugin, "world/{world}/{operation}") else return absent
         let stamp = Network.recovery_world_mark(plugin, world, operation, old) else return absent
@@ -127333,7 +127374,7 @@ impl Network {
         let plugin = job.owner.id.copy()
         let row = RecoveryWorldRow.read(plugin, r.target, payload) else return world_answer("refused", "identity")
         self.recovery_world_load()
-        if self.world_receipts.blocked or not self.recovery.ready(self.dynamic_root.copy()) { return world_answer("unavailable", "store") }
+        if self.world_receipts.blocked or not self.recovery_open() { return world_answer("unavailable", "store") }
         // Check for an orphan before inserting any permit. A retry cannot adopt it.
         if self.world_receipts.lookup(plugin, r.target, r.operation, self.journal_durable_seq, none) != none {
             let ok(some(_)) = self.recovery.lookup(job) else return recovery_result(r.operation, "uncertain", "world_intent")
@@ -127356,16 +127397,13 @@ impl Network {
             self.recovery_world(d, plugin, payload, some(stamp))
         } else { world_answer("unavailable", "world") }
         // Until the journal confirms the row, a timeout or restart must leave the permit pending.
-        let pending = if let Tag.Compound(fields) = answer {
-            if let Tag.Byte(_) = fields.find("saved") { true } else { false }
-        } else { false }
-        if pending { return answer }
+        if world_waits(answer) { return answer }
         if not self.recovery.finish(job, answer) { return world_answer("uncertain", "receipt") }
         return answer
     }
 
     pub fn recovery_world_read(mut self, d: usize, plugin: String, payload: Tag) -> Tag {
-        if not self.recovery.ready(self.dynamic_root.copy()) { return world_answer("unavailable", "store") }
+        if not self.recovery_open() { return world_answer("unavailable", "store") }
         return self.recovery_world(d, plugin, payload, none)
     }
 
@@ -127518,6 +127556,8 @@ impl Network {
 
     fn recovery_barrier(mut self) {
         if self.dry != none or self.recovery.sealed { return }
+        self.recovery_saves.tick()
+        self.recovery_ask()
         self.settle_world_receipt()
         // Revocation is effective even while no new requests are arriving.
         for who in self.recovery.owners.copy() {
@@ -127545,7 +127585,7 @@ impl Network {
         for job in jobs {
             let grants = self.recovery_grants(job.owner, job.request.required) else continue
             if let enabled = job.request.watch {
-                if self.recovery.ready(self.dynamic_root.copy()) { self.recovery_toggle(job.owner, enabled) }
+                if self.recovery_open() { self.recovery_toggle(job.owner, enabled) }
                 continue
             }
             let result = self.recovery_request(job, grants)
@@ -127590,7 +127630,7 @@ impl Network {
         self.recovery.sealed = false
         self.recovery.failed = false
         for who in owners {
-            if self.recovery_grants(who, HISTORY_ACCESS) != none and self.recovery.ready(self.dynamic_root.copy()) {
+            if self.recovery_grants(who, HISTORY_ACCESS) != none and self.recovery_open() {
                 self.recovery_toggle(who, true)
             }
         }
@@ -127738,6 +127778,12 @@ impl Network {
             if let actual = self.recovery_world_result(job.owner.id.copy(), r.target.copy(), op) {
                 return self.recovery_resolved(job, old, actual)
             }
+            // A server that keeps nothing has no save to compare with, and this is still the same run of it.
+            if let Tag.Compound(fields) = prior {
+                if let Tag.Str(how) = fields.find("durability") {
+                    if how == "volatile" and self.recovery.store!.session == old.session { return Tag.Compound(fields.copy()) }
+                }
+            }
             if action == "applied" or action == "partial" { return recovery_result(op, "uncertain", "world_save") }
         } else if r.key.starts_with("player/") {
             if prior == none or action == "uncertain" {
@@ -127878,7 +127924,7 @@ impl Network {
         let r = job.request.copy()
         let op = r.operation
         if r.kind == "capabilities" { return recovery_features(grants) }
-        if not self.recovery.ready(self.dynamic_root.copy()) { return recovery_result(op, "unavailable", "store") }
+        if not self.recovery_open() { return recovery_result(op, "unavailable", "store") }
         if r.kind == "receipt" { return self.recovery_lookup_request(job) }
         if r.kind == "inventory" { return self.recovery_snapshot(r.target.copy(), job.owner.id.copy(), grants & COMPENSATE_ACCESS == COMPENSATE_ACCESS) }
         let body = r.body() else return recovery_result(op, "refused", "body")

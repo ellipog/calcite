@@ -86,6 +86,7 @@ struct Source {
     saving: i32 = 0
     durable: i32 = 0
     claimed: i32 = 0
+    bytes: usize = 0
 }
 
 impl Source {
@@ -94,6 +95,22 @@ impl Source {
         if self.durable != self.destroyed or self.original != self.destroyed + self.transferred { return 0 }
         return self.durable
     }
+
+    // Whether nothing that still happens can make any of it eligible.
+    fn decided(self) -> bool {
+        return self.claimed != 0 or self.blocked or self.unknown != 0 or self.transferred == self.original
+    }
+}
+
+// What one death takes up, and how soon it can be forgotten.
+struct Weight {
+    rows: usize = 0
+    sources: usize = 0
+    bytes: usize = 0
+    // 0 once all of it is decided and nothing follows it any more, 1 while something still does,
+    // and 2 while some of it may yet be given back.
+    rank: i32 = 0
+    unread: bool = false
 }
 
 // The difference between count and the sum of the parts is unrelated to the recorded drops.
@@ -246,7 +263,13 @@ pub struct ItemLineage {
     hands: Map<String, List<Handoff>> = Map<String, List<Handoff>>()
     pub epoch: i64 = 0
     pub world: String = ""
-    sources: List<Source> = List<Source>()
+    // By a number that's never used again, so a link to a source that's been forgotten finds none.
+    sources: LinkedMap<usize, Source> = LinkedMap<usize, Source>()
+    next_source: usize = 0
+    // The newest death that was forgotten to make room, and those followed only in part.
+    forgotten: i64 = 0
+    cut: Set<i64> = Set<i64>()
+    parting: Deque<Tag> = Deque<Tag>()
     index: Map<(i64, i32), usize> = Map<(i64, i32), usize>()
     ground: Map<(i64, i64), Ground> = Map<(i64, i64), Ground>()
     seen: Set<(i64, i64)> = Set<(i64, i64)>()
@@ -260,7 +283,7 @@ pub struct ItemLineage {
 
 impl ItemLineage {
     pub fn gap(mut self) {
-        self = ItemLineage { enabled: self.enabled, read_only: true, epoch: self.epoch, world: self.world.copy(), clock: self.clock, interrupted: true, gap_pending: true }
+        self = ItemLineage { enabled: self.enabled, read_only: true, epoch: self.epoch, world: self.world.copy(), clock: self.clock, next_source: self.next_source, interrupted: true, gap_pending: true }
     }
 
     pub fn take_gap(mut self) -> Tag? {
@@ -270,6 +293,125 @@ impl ItemLineage {
         data.insert(String("reason"), Tag.Str(String("item_lineage")))
         data.insert(String("tick"), Tag.Long(self.clock))
         return some(Tag.Compound(data))
+    }
+
+    fn fits(self, rows: usize, sources: usize, bytes: usize) -> bool {
+        return self.rows.len() + rows <= MAX_EDGES and self.sources.len() + sources <= MAX_SOURCES and self.bytes + bytes <= MAX_STACK_BYTES
+    }
+
+    // Makes room for that much more by forgetting whole deaths, the oldest first: those that are over,
+    // then those only still followed, and last those whose items may yet be given back. A forgotten
+    // death can't be claimed, and asking for it finds a gap. The others keep their proof. One with rows
+    // the history doesn't have yet stays, and so does `keep`.
+    fn room(mut self, rows: usize, sources: usize = 0, bytes: usize = 0, keep: i64 = 0) -> bool {
+        if self.fits(rows, sources, bytes) { return true }
+        var followed = Set<usize>()
+        for (_, group) in self.ground {
+            for (i, _, _) in group.parts { followed.insert(i) }
+        }
+        for (_, hands) in self.hands {
+            for held in hands { followed.insert(held.index) }
+        }
+        for (_, link) in self.hopper_links { followed.insert(link.index) }
+        var deaths = LinkedMap<i64, Weight>()
+        for (i, source) in self.sources {
+            var w = deaths.get(source.death) ?? Weight {}
+            w.sources += 1
+            w.bytes += source.bytes
+            w.rank = w.rank.max(if not source.decided() { 2 } else if followed.contains(i) { 1 } else { 0 })
+            deaths.insert(source.death, w)
+        }
+        for n in 0..self.rows.len() {
+            let death = self.sources[self.rows[n].source].death
+            if let w = mut deaths.find(death) {
+                w.rows += 1
+                if n >= self.published { w.unread = true }
+            }
+        }
+        var order = List<i64>()
+        for (death, _) in deaths { order.push(death) }
+        order.sort()
+        var gone = Set<i64>()
+        var all_rows = self.rows.len() + rows
+        var all_sources = self.sources.len() + sources
+        var all_bytes = self.bytes + bytes
+        for rank in 0..3 {
+            if rank > 0 and self.parting.len() >= MAX_SOURCES { break }
+            // Some more than was asked for, so the next drop doesn't go through all of this again.
+            let parts: usize = if rank == 0 { 6 } else { 7 }
+            for death in order {
+                if all_rows <= MAX_EDGES / 8 * parts and all_sources <= MAX_SOURCES / 8 * parts and all_bytes <= MAX_STACK_BYTES / 8 * parts { break }
+                let w = deaths[death]
+                if w.rank != rank or w.unread or death == keep { continue }
+                all_rows -= w.rows
+                all_sources -= w.sources
+                all_bytes -= w.bytes
+                gone.insert(death)
+            }
+        }
+        if all_rows > MAX_EDGES or all_sources > MAX_SOURCES or all_bytes > MAX_STACK_BYTES { return false }
+        self.forget(gone, deaths)
+        return true
+    }
+
+    fn forget(mut self, gone: Set<i64>, deaths: LinkedMap<i64, Weight>) {
+        var lost = Set<usize>()
+        for (i, source) in self.sources {
+            if not gone.contains(source.death) { continue }
+            lost.insert(i)
+            self.bytes -= source.bytes
+            self.forgotten = self.forgotten.max(source.death)
+            _ = self.index.remove((source.death, source.slot))
+            self.cut.remove(source.death)
+        }
+        var ends = List<Tag>()
+        for (i, source) in self.sources {
+            // The history says where it stops following one that wasn't over.
+            if not lost.contains(i) or deaths[source.death].rank == 0 { continue }
+            ends.push(self.record(Edge { source: i, action: String("forgotten"), amount: 0, item: source.item,
+                tick: self.clock, ground: source.ground, transferred: source.transferred, unknown: source.unknown,
+                destroyed: source.destroyed, claimed: source.claimed }))
+        }
+        for row in ends { self.parting.push_last(row.copy()) }
+        var rows = List<Edge>()
+        var published = 0usize
+        for n in 0..self.rows.len() {
+            if lost.contains(self.rows[n].source) { continue }
+            if n < self.published { published += 1 }
+            rows.push(self.rows[n].copy())
+        }
+        self.rows = rows
+        self.published = published
+        var ground = Map<(i64, i64), Ground>()
+        for (uuid, group) in self.ground {
+            // What's left of the stack is then as any other item in it.
+            var rest = group.copy()
+            rest.parts.retain(|part| not lost.contains(part.0))
+            if not rest.parts.is_empty() { ground.insert(uuid, rest) }
+        }
+        self.ground = ground
+        var hands = Map<String, List<Handoff>>()
+        for (who, held) in self.hands {
+            var rest = held.copy()
+            rest.retain(|one| not lost.contains(one.index))
+            if not rest.is_empty() { hands.insert(who.copy(), rest) }
+        }
+        self.hands = hands
+        var links = Map<i64, HopperShare>()
+        for (p, link) in self.hopper_links {
+            if not lost.contains(link.index) { links.insert(p, link) }
+        }
+        self.hopper_links = links
+        for i in lost { _ = self.sources.remove(i) }
+        // An item's identity guards the credit of its own death, so it's only needed as long as that is.
+        var seen = Set<(i64, i64)>()
+        for (_, source) in self.sources { seen.insert(source.item) }
+        for (uuid, _) in self.ground { seen.insert(uuid) }
+        for row in self.rows {
+            seen.insert(row.item)
+            if let to = row.to { seen.insert(to) }
+        }
+        self.seen = seen
     }
 
     fn header(self) -> JavaHashMap<String, Tag> {
@@ -351,6 +493,7 @@ impl ItemLineage {
 
     pub fn next_record(mut self, tick: i64) -> Tag? {
         self.clock = tick
+        if let row = self.parting.pop_first() { return some(row) }
         if self.published >= self.rows.len() { return none }
         let n = self.published
         self.published += 1
@@ -381,10 +524,10 @@ impl ItemLineage {
                 cursor += 1
             }
             if cursor == 0 {
-                status = if self.interrupted { String("gap") } else { String("unknown") }
+                status = if self.interrupted or death <= self.forgotten { String("gap") } else { String("unknown") }
             } else if cursor < from {
                 status = String("invalid")
-            } else if self.read_only {
+            } else if self.read_only or self.cut.contains(death) {
                 status = String("gap")
             }
         }
@@ -424,13 +567,22 @@ impl ItemLineage {
             self.gap()
             return
         }
-        if self.sources.len() >= MAX_SOURCES or self.rows.len() >= MAX_EDGES or self.bytes + encoded.len() > MAX_STACK_BYTES {
-            self.gap()
+        // What happened to the rest of this one was let go of, so none of it can be told apart any more.
+        if self.cut.contains(death) or (death <= self.forgotten and not self.contains_death(death)) { return }
+        if not self.room(1, 1, encoded.len(), death) {
+            // So many died at once that the history hasn't caught up. Only this death goes without.
+            if self.contains_death(death) {
+                for k in 0..41 {
+                    if let i = self.index.get((death, k)) { self.sources[i].blocked = true }
+                }
+                self.cut.insert(death)
+            } else { self.forgotten = self.forgotten.max(death) }
             return
         }
         self.bytes += encoded.len()
-        let index = self.sources.len()
-        self.sources.push(Source { death: death, slot: slot, owner: owner, item: uuid, original: n, ground: n, variant: variant(stack),
+        let index = self.next_source
+        self.next_source += 1
+        self.sources.insert(index, Source { bytes: encoded.len(), death: death, slot: slot, owner: owner, item: uuid, original: n, ground: n, variant: variant(stack),
             can_spill: can_spill, blocked: can_spill or not independent_drop(stack) })
         self.index.insert((death, slot), index)
         self.seen.insert(uuid)
@@ -450,11 +602,12 @@ impl ItemLineage {
     }
 
     fn lose(mut self, uuid: (i64, i64), action: str, tick: i64, cause: i32, at: (i32, i32, i32)) {
-        let group = self.ground.remove(uuid) else return
-        if self.rows.len() + group.parts.len() > MAX_EDGES {
+        let parts = if let found = self.ground.find(uuid) { found.parts.len() } else { return }
+        if not self.room(parts) {
             self.gap()
             return
         }
+        let group = self.ground.remove(uuid) else return
         for (index, amount, transferred) in group.parts {
             if not transferred {
                 self.sources[index].ground -= amount
@@ -501,11 +654,13 @@ impl ItemLineage {
             if joining { self.lose(other, "changed", tick, cause, at) }
             return
         }
-        let source = self.ground.remove(uuid) ?? Ground { entity: step.entity, count: before }
-        if self.rows.len() + source.parts.len() * 3 > MAX_EDGES {
+        let parts = if let found = self.ground.find(uuid) { found.parts.len() } else { 0usize }
+        if not self.room(parts * 3) {
             self.gap()
             return
         }
+        if not self.tracks(uuid) and not (joining and self.tracks(other)) { return }
+        let source = self.ground.remove(uuid) ?? Ground { entity: step.entity, count: before }
         let left = before - moved
         var rest = Ground { entity: step.entity, count: left }
         var target = Ground { entity: step.target, count: step.held }
@@ -625,7 +780,7 @@ impl ItemLineage {
     }
 
     pub fn hopper_matches(self, link: HopperShare, id: String) -> bool {
-        if link.index >= self.sources.len() or not link.confirmed { return false }
+        if not self.sources.contains(link.index) or not link.confirmed { return false }
         let Tag.Compound(data) = self.sources[link.index].variant else return false
         let Tag.Str(name) = data.find("id") else return false
         return name == id
@@ -634,11 +789,12 @@ impl ItemLineage {
     // Only an observation. A subsequent transfer must never re-debit the
     // ground item or entitle anyone to recover what reached the hopper.
     pub fn hopper_sent(mut self, link: HopperShare, from: BlockPos, into: BlockPos, kind: String, tick: i64) {
-        if not self.enabled or self.read_only or link.index >= self.sources.len() or not link.confirmed or link.units < 1 { return }
-        if self.rows.len() >= MAX_EDGES {
+        if not self.enabled or self.read_only or not link.confirmed or link.units < 1 { return }
+        if not self.room(1) {
             self.gap()
             return
         }
+        if not self.sources.contains(link.index) { return }
         let hop = Hop { event: 0, transaction: String(), from_area: String("container"), from_slot: 0,
             destination: some(into), holder: kind.copy(), area: String("container"), slot: 0 }
         self.emit(Edge { source: link.index, action: String("hopper_push"), amount: 1, after_transfer: true,
@@ -663,11 +819,12 @@ impl ItemLineage {
     }
 
     pub fn forget_holder(mut self, uuid: String) {
-        let previous = self.hands.remove(uuid) else return
-        if self.rows.len() + previous.len() > MAX_EDGES {
+        let many = if let found = self.hands.find(uuid) { found.len() } else { return }
+        if not self.room(many) {
             self.gap()
             return
         }
+        let previous = self.hands.remove(uuid) else return
         for held in previous { self.unlinked(held, 0, String()) }
     }
 
@@ -735,10 +892,11 @@ impl ItemLineage {
             }
         }
         for held in previous {
-            if self.rows.len() + changes.len() + 1 > MAX_EDGES {
+            if not self.room(changes.len() + 1) {
                 self.gap()
                 return
             }
+            if not self.sources.contains(held.index) { continue }
             // A plugin can replace a stack and leave balanced changes.
             if row.contains("editors") or not self.follow(held, uuid, session, event, transaction, reason, counterpart, menu, changes, verified) {
                 self.unlinked(held, event, transaction)
@@ -922,11 +1080,12 @@ impl ItemLineage {
         let stack = row.find("stack") else return
         if world != self.world or actor != uuid or status != "dropped" or reason != "hand" or
             spawned != Uuid.new(item.0, item.1).to_string() { return }
-        let previous = self.hands.remove(uuid) else return
-        if self.rows.len() + previous.len() > MAX_EDGES {
+        let many = if let found = self.hands.find(uuid) { found.len() } else { return }
+        if not self.room(many) {
             self.gap()
             return
         }
+        let previous = self.hands.remove(uuid) else return
         if let Tag.Long(tick) = row.find("tick") { self.clock = tick }
         var group = Ground { entity: id, count: quantity(stack) }
         var left = group.count
@@ -975,20 +1134,24 @@ impl ItemLineage {
     /// The save must include the removal, not merely finish after it. A non-flush save,
     /// a failed sync or a replay of a successful save never crosses this fence.
     pub fn saving(mut self) {
-        for i in 0..self.sources.len() {
-            if self.sources[i].settled { self.sources[i].saving = self.sources[i].destroyed }
+        for source in mut self.sources.values() {
+            if source.settled { source.saving = source.destroyed }
         }
     }
 
     pub fn saved(mut self, tick: i64) {
         self.clock = tick
-        for i in 0..self.sources.len() {
+        var changed = List<usize>()
+        for (i, source) in self.sources {
+            if source.saving > source.durable { changed.push(i) }
+        }
+        if not self.room(changed.len()) {
+            self.gap()
+            return
+        }
+        for i in changed {
+            if not self.sources.contains(i) { continue }
             let added = self.sources[i].saving - self.sources[i].durable
-            if added <= 0 { continue }
-            if self.rows.len() >= MAX_EDGES {
-                self.gap()
-                return
-            }
             self.sources[i].durable += added
             let item = self.sources[i].item
             self.emit(Edge { source: i, action: String("durable"), item: item, amount: added, tick: tick })
@@ -1011,7 +1174,7 @@ impl ItemLineage {
     /// The owner calls this at commit with no callback between the guards and the debit.
     /// A failed player save does not turn a burned proof back into an available one.
     pub fn claim_all(mut self, death: i64, owner: (i64, i64), entries: List<(i32, Tag)>) -> bool {
-        if entries.is_empty() or entries.len() > 41 or self.rows.len() + entries.len() > MAX_EDGES { return false }
+        if entries.is_empty() or entries.len() > 41 or not self.room(entries.len(), 0, 0, death) { return false }
         var distinct = Set<i32>()
         for (slot, stack) in entries {
             if distinct.contains(slot) or not self.can_claim(death, slot, owner, stack) { return false }
