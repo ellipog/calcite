@@ -6,7 +6,7 @@ import jrt.classes.{ACCESSIBLE_OBJECT, ANNOTATED_TYPE_ARRAY, CLASS, CONSTRUCTOR,
 import jrt.dynamic.{is_proxy, proxy_of}
 import jrt.generics.{annotated, method_types, type_in, type_text}
 import jrt.meta.{ComponentInfo, FieldInfo, Found, MethodInfo, types_of}
-import jrt.mirrors.{ABSTRACT, BRIDGE, ENUM_FLAG, FINAL, IS_ACCESSIBLE, MEMBER_AT, MEMBER_CLASS, MEMBER_NAME, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, VARARGS, box_value, check_use, class_flags, class_object_of, class_of_type, classes_of_types, elements, flag_words, is_primitive_name, is_reference, may_use, member_class, member_name, member_type, new_member, notes_of, place_of, number_of, shown_type, slashed, unbox, widen}
+import jrt.mirrors.{ABSTRACT, BRIDGE, ENUM_FLAG, FIELD_MODIFIERS, FIELD_MODIFIERS_SET, FINAL, IS_ACCESSIBLE, MEMBER_AT, MEMBER_CLASS, MEMBER_NAME, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, VARARGS, box_value, check_use, class_flags, class_object_of, class_of_type, classes_of_types, elements, flag_words, is_primitive_name, is_reference, may_use, member_class, member_name, member_type, new_member, notes_of, place_of, number_of, shown_type, slashed, unbox, widen}
 import jrt.object.{hash_of}
 import jrt.throwable.{init_wrapping}
 import jrt.vm.{Vm}
@@ -65,6 +65,12 @@ const PERHAPS: i32 = 0x100000
 pub const BY_NAME: i32 = 0x200000
 /// All the flags Java has.
 const JAVAS: i32 = 0xFFFF
+/// Sentinel `MEMBER_AT` and `FieldInfo.at` for the runtime-provided `java.lang.reflect.Field.modifiers:I` field.
+pub const FIELD_MODIFIERS_AT: i32 = -0x40000000
+
+fn field_modifiers_info() -> FieldInfo {
+    return FieldInfo { flags: PRIVATE, at: FIELD_MODIFIERS_AT, name: "modifiers", desc: "I", signature: "", annotations: "", setter: "" }
+}
 
 fn is_there(vm: mut Vm, f: FieldInfo) -> bool ! Thrown {
     match read_field(mut vm, f, NULL) {
@@ -87,13 +93,18 @@ pub fn own_fields(vm: mut Vm, class: i32) -> List<Ref> ! Thrown {
 /// The one of them that's called `wanted`, or all of them if that's empty. The converter can know that there's
 /// none by a name, though it left the class's fields out.
 pub fn fields_called(vm: mut Vm, class: i32, wanted: String) -> List<Ref> ! Thrown {
-    if notes_of(mut vm, class).value.kept & 1 == 0 and vm.meta.has_none(class, "f", wanted) {
+    let wants_field_mods = class == FIELD and (wanted.is_empty() or wanted == "modifiers")
+    if not wants_field_mods and notes_of(mut vm, class).value.kept & 1 == 0 and vm.meta.has_none(class, "f", wanted) {
         return []
     }
     try need(mut vm, class, 1, "fields")
     let notes = notes_of(mut vm, class)
     var out: List<Ref> = []
+    var has_modifiers = false
     for (i, f) in notes.value.fields.enumerate() {
+        if f.name == "modifiers" {
+            has_modifiers = true
+        }
         if not wanted.is_empty() and f.name != wanted {
             continue
         }
@@ -101,6 +112,9 @@ pub fn fields_called(vm: mut Vm, class: i32, wanted: String) -> List<Ref> ! Thro
             continue
         }
         out.push(new_member(mut vm, FIELD, class, i32.wrap(i), f.name, f.desc))
+    }
+    if wants_field_mods and not has_modifiers {
+        out.push(new_member(mut vm, FIELD, FIELD, FIELD_MODIFIERS_AT, "modifiers", "I"))
     }
     return out
 }
@@ -184,11 +198,31 @@ pub fn field_info(vm: mut Vm, f: Ref) -> FieldInfo ! Thrown {
     if vm.class_at(f) != FIELD {
         fail try unknown(mut vm, f, NO_SUCH_FIELD_ERROR)
     }
-    let (notes, place) = place_of(mut vm, f)
-    let i = place else fail try unknown(mut vm, f, NO_SUCH_FIELD_ERROR)
-    var info = notes.value.fields[i].copy()
+    var info = if vm.peek_i(f, MEMBER_AT) == FIELD_MODIFIERS_AT {
+        field_modifiers_info()
+    } else {
+        let (notes, place) = place_of(mut vm, f)
+        let i = place else fail try unknown(mut vm, f, NO_SUCH_FIELD_ERROR)
+        notes.value.fields[i].copy()
+    }
     info.flags &= ~PERHAPS
+    if vm.peek_i(f, FIELD_MODIFIERS_SET) != 0 {
+        let keep = info.flags & ~JAVAS
+        info.flags = keep | (vm.peek_i(f, FIELD_MODIFIERS) & JAVAS)
+    }
     return info
+}
+
+//@ java/lang/reflect/Field.modifiers:I
+pub fn field_modifiers_get(vm: mut Vm, this: Ref) -> i32 ! Thrown {
+    return try flags_of(mut vm, this)
+}
+
+//@ java/lang/reflect/Field.modifiers=:I
+pub fn field_modifiers_set(vm: mut Vm, this: Ref, value: i32) ! Thrown {
+    _ = try field_info(mut vm, this)
+    vm.put_i(this, FIELD_MODIFIERS, value)
+    vm.put_i(this, FIELD_MODIFIERS_SET, 1)
 }
 
 // What each kind of member says of itself.
@@ -273,6 +307,9 @@ pub fn member_hash(vm: mut Vm, this: Ref) -> i32 ! Thrown {
 
 /// Whether Java keeps `setAccessible` from working on it: what isn't public of Java's own classes.
 fn is_closed(vm: mut Vm, class: i32, flags: i32) -> bool {
+    if class == FIELD {
+        return false
+    }
     let name = slashed(vm, class)
     if not ["java/", "javax/", "jdk/", "sun/"].any(|p| name.starts_with(p)) or name.starts_with("sun/misc/") or name.starts_with("sun/reflect/") {
         return false
@@ -465,6 +502,10 @@ fn number_in(vm: Vm, info: FieldInfo, on: Ref) -> i64 {
 
 /// The value of a field that may be used, in its box if it's a number.
 pub fn read_field(vm: mut Vm, info: FieldInfo, on: Ref) -> Ref ! Thrown {
+    if info.at == FIELD_MODIFIERS_AT {
+        let mods = try field_modifiers_get(mut vm, on)
+        return box_value(mut vm, b'I', i64(mods))
+    }
     if info.at < 0 {
         let name = if info.flags & BY_NAME != 0 { [vm.new_text(info.name.copy())].to_list() } else { [] }
         let call = vm.call_member
@@ -544,6 +585,11 @@ pub fn field_get_double(vm: mut Vm, this: Ref, on: Ref) -> f64 ! Thrown {
 
 /// Puts a value in a field that may be used, if it fits there.
 pub fn write_field(vm: mut Vm, info: FieldInfo, on: Ref, value: Ref) -> bool ! Thrown {
+    if info.at == FIELD_MODIFIERS_AT {
+        let given = unbox(vm, value, b'I') else return false
+        try field_modifiers_set(mut vm, on, i32.wrap(given))
+        return true
+    }
     if let setter = i32.parse(info.setter) {
         let call = vm.call_member
         if is_reference(info.desc) {

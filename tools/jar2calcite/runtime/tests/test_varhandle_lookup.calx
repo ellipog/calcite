@@ -1,0 +1,467 @@
+// Signature-polymorphic `Lookup.findVirtual` on `VarHandle` / `MethodHandle` and reflective `Field.modifiers`.
+import code.{start}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.boxes
+import jrt.classes.{CLASS_ARRAY, FIELD, ILLEGAL_ACCESS_EXCEPTION, METHOD_HANDLE, NO_SUCH_FIELD_EXCEPTION, NO_SUCH_METHOD_EXCEPTION, OBJECT, OBJECT_ARRAY, STRING, VAR_HANDLE, WRONG_METHOD_TYPE_EXCEPTION}
+import jrt.field_places
+import jrt.handles
+import jrt.members
+import jrt.mirrors.{FINAL, PRIVATE, PUBLIC, STATIC, class_object_of, elements, unbox}
+import jrt.more_handles as more
+import jrt.object.{box_int, text_of}
+import jrt.reflection
+import jrt.vm.{Vm}
+
+fn main() {
+    var vm = start()
+    let home = setup_demo(mut vm)
+    vm.caller = home
+    test_varhandle_find_virtual_set_and_modifiers(mut vm, home)!
+    test_field_declared_modifiers_fallback(mut vm, home)!
+    test_varhandle_modes_instance_and_static(mut vm, home)!
+    test_method_handle_find_virtual_and_errors(mut vm, home)!
+    println("varhandle_lookup: all passed")
+}
+
+fn t(vm: mut Vm, s: str) -> Ref {
+    return vm.new_text(String(s))
+}
+
+fn says(vm: mut Vm, o: Ref, want: str, what: str) ! Thrown {
+    let got = if o == NULL { String("null") } else { try text_of(mut vm, o) }
+    assert(got == want, "{what}: `{got}`, not `{want}`")
+}
+
+// `demo.Holder` with:
+//   private static final String SECRET  (getter code 0 -> -1, setter code 1, flags 0x1A)
+//   public final int code               (instance prim slot 0, flags 0x11)
+//   public int count                    (instance prim slot 1, flags 0x01)
+//   public static int shared            (getter code 2 -> -3, setter code 3, flags 0x09)
+//   public static Object[] items        (getter code 4 -> -5, setter code 5, flags 0x09)
+// Static backing values are stored on `vm.single(home)` (refs 0 = SECRET, 1 = items; prim 0 = shared).
+fn setup_demo(vm: mut Vm) -> i32 {
+    let home = vm.class_named("demo/Holder")
+    let at = usize.wrap(home)
+    vm.classes[at].refs = 2
+    vm.classes[at].prims = 2
+    vm.classes[at].is_known = true
+    let statics = vm.single(home)
+    let secret = vm.new_text("initial")
+    vm.put_r(statics, 0, secret)
+    vm.put_i(statics, 0, 100)
+    vm.meta.add(home, "c\t1\t7\tt\t-1\nf\t26\t-1\tSECRET\tLjava/lang/String;\t\t\t1\nf\t17\t0\tcode\tI\nf\t1\t1\tcount\tI\nf\t9\t-3\tshared\tI\t\t\t3\nf\t9\t-5\titems\t[Ljava/lang/Object;\t\t\t5")
+    vm.call_member = call_demo_static
+    vm.pausable_member = call_demo_static
+    return home
+}
+
+fn call_demo_static(vm: mut Vm, code: i32, _on: Ref, refs: List<Ref>, numbers: List<i64>) -> Ref ! Thrown {
+    let home = vm.class_named("demo/Holder")
+    let statics = vm.single(home)
+    match code {
+        0 => return vm.peek_r(statics, 0),
+        1 => {
+            vm.put_r(statics, 0, refs[0])
+            return NULL
+        },
+        2 => {
+            let v = vm.peek_i(statics, 0)
+            return box_int(mut vm, v)
+        },
+        3 => {
+            vm.put_i(statics, 0, i32.wrap(numbers[0]))
+            return NULL
+        },
+        4 => return vm.peek_r(statics, 1),
+        5 => {
+            vm.put_r(statics, 1, refs[0])
+            return NULL
+        },
+        _ => return NULL,
+    }
+}
+
+fn new_holder(vm: mut Vm, home: i32, code: i32, count: i32) -> Ref {
+    let o = vm.new_object(home)
+    vm.put_i(o, 0, code)
+    vm.put_i(o, 1, count)
+    return o
+}
+
+fn test_varhandle_find_virtual_set_and_modifiers(vm: mut Vm, home: i32) ! Thrown {
+    let lookup = handles.lookup(mut vm)
+    let field_class = vm.class_object(FIELD)
+    let vh_class = vm.class_object(VAR_HANDLE)
+    let obj_arr_class = vm.class_object(OBJECT_ARRAY)
+    let void_class = boxes.void_class(mut vm)
+    let int_class = boxes.int_class(mut vm)
+    let home_class = vm.class_object(home)
+
+    // `privateLookupIn(Field.class, lookup)` succeeds, while `String.class` stays closed and `publicLookup()` is refused.
+    let field_lookup = try handles.private_lookup(mut vm, field_class, lookup)
+    let str_class = vm.class_object(STRING)
+    if let err(e) = handles.private_lookup(mut vm, str_class, lookup) {
+        assert(vm.is_a(vm.caught(e), ILLEGAL_ACCESS_EXCEPTION), "String.class stays closed")
+    } else {
+        panic("privateLookupIn(String.class) should fail")
+    }
+    let pub_lookup = handles.public_lookup(mut vm)
+    if let err(e) = handles.private_lookup(mut vm, field_class, pub_lookup) {
+        assert(vm.is_a(vm.caught(e), ILLEGAL_ACCESS_EXCEPTION), "publicLookup lacks PRIVATE+MODULE")
+    } else {
+        panic("privateLookupIn(Field.class, publicLookup) should fail")
+    }
+
+    // `trusted` lookup also works with `privateLookupIn(Field.class, IMPL_LOOKUP)`.
+    let trusted = handles.trusted_lookup(mut vm)
+    let trusted_field_lookup = try handles.private_lookup(mut vm, field_class, trusted)
+    let mods_name = t(mut vm, "modifiers")
+    let mods_vh = try handles.find_var_handle(mut vm, "getField", field_lookup, field_class, mods_name, int_class)
+    let mods_vh_trusted = try handles.find_var_handle(mut vm, "getField", trusted_field_lookup, field_class, mods_name, int_class)
+
+    // 1. `findVirtual(VarHandle.class, "set", MethodType.methodType(void.class, Object[].class))`.
+    let set_name = t(mut vm, "set")
+    let varargs_set_type = try handles.type_of_one(mut vm, void_class, obj_arr_class)
+    let vh_set_varargs = try handles.find_virtual(mut vm, lookup, vh_class, set_name, varargs_set_type)
+    try says(mut vm, vh_set_varargs, "MethodHandle(VarHandle,Object[])void", "findVirtual VarHandle.set(Object[])")
+
+    // Exact-typed `findVirtual(VarHandle.class, "set", MethodType.methodType(void.class, Field.class, int.class))`.
+    let exact_params = vm.new_array_of(CLASS_ARRAY, [field_class, int_class])
+    let exact_set_type = try handles.type_of_array(mut vm, void_class, exact_params)
+    let vh_set_exact = try handles.find_virtual(mut vm, lookup, vh_class, set_name, exact_set_type)
+    try says(mut vm, vh_set_exact, "MethodHandle(VarHandle,Field,int)void", "findVirtual VarHandle.set(Field,int)")
+
+    // Target static final field `Holder.SECRET`: cannot be set before clearing `FINAL`.
+    let secret_name = t(mut vm, "SECRET")
+    let secret_field = try reflection.get_declared_field(mut vm, home_class, secret_name)
+    try members.set_accessible(mut vm, secret_field, true)
+    assert(try members.get_modifiers(mut vm, secret_field) == (PRIVATE | STATIC | FINAL), "SECRET initial modifiers")
+    let updated_secret = t(mut vm, "updated-1")
+    if let err(e) = members.field_set(mut vm, secret_field, NULL, updated_secret) {
+        assert(vm.is_a(vm.caught(e), ILLEGAL_ACCESS_EXCEPTION), "static final cannot be set before un-finalizing")
+    } else {
+        panic("static final set should fail before clearing FINAL")
+    }
+
+    // Clear `Modifier.FINAL` using `vh_set_varargs` with `invokeExact(vh, new Object[]{field, mods})`.
+    let new_mods = (try members.get_modifiers(mut vm, secret_field)) & ~FINAL
+    let boxed_mods = box_int(mut vm, new_mods)
+    let packed = vm.new_array_of(OBJECT_ARRAY, [secret_field, boxed_mods])
+    _ = try handles.call_handle(mut vm, vh_set_varargs, true, "(Ljava/lang/invoke/VarHandle;[Ljava/lang/Object;)V", [mods_vh, packed])
+    assert(try members.get_modifiers(mut vm, secret_field) == (PRIVATE | STATIC), "FINAL cleared on secret_field")
+    assert(not members.is_final(try members.get_modifiers(mut vm, secret_field)), "Modifier.isFinal is false")
+
+    // Fresh `Field` instance for `SECRET` still reports original modifiers.
+    let fresh_secret_field = try reflection.get_declared_field(mut vm, home_class, secret_name)
+    assert(try members.get_modifiers(mut vm, fresh_secret_field) == (PRIVATE | STATIC | FINAL), "other Field instances unchanged")
+
+    // Setting the un-finalized static final field now succeeds.
+    try members.field_set(mut vm, secret_field, NULL, updated_secret)
+    let got_secret = try members.field_get(mut vm, secret_field, NULL)
+    try says(mut vm, got_secret, "updated-1", "static final field updated")
+
+    // Restore `FINAL` via `vh_set_varargs.invoke(vh, field, mods)` (varargs collection without explicit Object[]).
+    let restore_mods = box_int(mut vm, PRIVATE | STATIC | FINAL)
+    _ = try handles.call_handle(mut vm, vh_set_varargs, false, "(Ljava/lang/invoke/VarHandle;Ljava/lang/reflect/Field;I)V", [mods_vh, secret_field, restore_mods])
+    assert(try members.get_modifiers(mut vm, secret_field) == (PRIVATE | STATIC | FINAL), "varargs invoke restored FINAL")
+
+    // Clear `FINAL` again via `invokeWithArguments(vh, field, mods)`.
+    let iwa_args = vm.new_array_of(OBJECT_ARRAY, [mods_vh_trusted, secret_field, boxed_mods])
+    _ = try handles.invoke_with_arguments(mut vm, vh_set_varargs, iwa_args)
+    assert(try members.get_modifiers(mut vm, secret_field) == (PRIVATE | STATIC), "invokeWithArguments cleared FINAL")
+
+    // `invokeExact` with wrong descriptor on `(VarHandle, Object[])void` still throws `WrongMethodTypeException`.
+    if let err(e) = handles.call_handle(mut vm, vh_set_varargs, true, "(Ljava/lang/invoke/VarHandle;Ljava/lang/reflect/Field;I)V", [mods_vh, secret_field, restore_mods]) {
+        assert(vm.is_a(vm.caught(e), WRONG_METHOD_TYPE_EXCEPTION), "invokeExact checks exact type")
+    } else {
+        panic("invokeExact should reject mismatched descriptor")
+    }
+
+    // `bindTo(mods_vh)` on `vh_set_varargs` with explicit `Object[]`.
+    let bound_varargs = try handles.bind_to(mut vm, vh_set_varargs, mods_vh)
+    let packed_restore = vm.new_array_of(OBJECT_ARRAY, [secret_field, restore_mods])
+    _ = try handles.call_handle(mut vm, bound_varargs, false, "([Ljava/lang/Object;)V", [packed_restore])
+    assert(try members.get_modifiers(mut vm, secret_field) == (PRIVATE | STATIC | FINAL), "bindTo + invoke restored FINAL")
+
+    // Exact-typed `vh_set_exact`: `invokeExact`, `invoke`, `invokeWithArguments`, `bindTo`, and `Lookup.bind`.
+    _ = try handles.call_handle(mut vm, vh_set_exact, true, "(Ljava/lang/invoke/VarHandle;Ljava/lang/reflect/Field;I)V", [mods_vh, secret_field, boxed_mods])
+    assert(try members.get_modifiers(mut vm, secret_field) == (PRIVATE | STATIC), "exact invokeExact cleared FINAL")
+
+    let bound_exact = try handles.bind_to(mut vm, vh_set_exact, mods_vh)
+    _ = try handles.call_handle(mut vm, bound_exact, true, "(Ljava/lang/reflect/Field;I)V", [secret_field, restore_mods])
+    assert(try members.get_modifiers(mut vm, secret_field) == (PRIVATE | STATIC | FINAL), "bound exact invokeExact restored FINAL")
+
+    let direct_bound = try handles.find_bound(mut vm, lookup, mods_vh, set_name, exact_set_type)
+    _ = try handles.call_handle(mut vm, direct_bound, false, "(Ljava/lang/reflect/Field;I)V", [secret_field, boxed_mods])
+    assert(try members.get_modifiers(mut vm, secret_field) == (PRIVATE | STATIC), "Lookup.bind on VarHandle cleared FINAL")
+
+    let exact_iwa = vm.new_array_of(OBJECT_ARRAY, [mods_vh, secret_field, restore_mods])
+    _ = try handles.invoke_with_arguments(mut vm, vh_set_exact, exact_iwa)
+    assert(try members.get_modifiers(mut vm, secret_field) == (PRIVATE | STATIC | FINAL), "exact invokeWithArguments restored FINAL")
+
+    // `findVirtual(VarHandle.class, "get", ...)` reading `Field.modifiers` back.
+    let get_name = t(mut vm, "get")
+    let get_type = try handles.type_of_one(mut vm, int_class, field_class)
+    let vh_get = try handles.find_virtual(mut vm, lookup, vh_class, get_name, get_type)
+    let read_mods = try handles.call_handle(mut vm, vh_get, true, "(Ljava/lang/invoke/VarHandle;Ljava/lang/reflect/Field;)I", [mods_vh, secret_field])
+    assert(unbox(vm, read_mods, b'I') == some(i64(PRIVATE | STATIC | FINAL)), "findVirtual VarHandle.get reads modifiers")
+}
+
+fn test_field_declared_modifiers_fallback(vm: mut Vm, home: i32) ! Thrown {
+    let field_class = vm.class_object(FIELD)
+    let home_class = vm.class_object(home)
+    let int_class = boxes.int_class(mut vm)
+    let mods_name = t(mut vm, "modifiers")
+
+    // `Field.class.getDeclaredFields()` exposes `private int modifiers`.
+    let declared = try reflection.get_declared_fields(mut vm, field_class)
+    let all = try elements(vm, declared)
+    assert(all.any(|f| (vm.text(members.get_name(vm, f)!)!) == "modifiers"), "getDeclaredFields contains modifiers")
+
+    // `Field.class.getField("modifiers")` throws `NoSuchFieldException` (modifiers is private).
+    if let err(e) = reflection.get_field(mut vm, field_class, mods_name) {
+        assert(vm.is_a(vm.caught(e), NO_SUCH_FIELD_EXCEPTION), "modifiers is not public")
+    } else {
+        panic("Field.getField(modifiers) should fail")
+    }
+
+    // `Field.class.getDeclaredField("modifiers")` + `setAccessible(true)` + `getInt` / `setInt`.
+    let mods_field = try reflection.get_declared_field(mut vm, field_class, mods_name)
+    assert(try members.field_type(mut vm, mods_field) == int_class, "modifiers type is int")
+    assert(try members.get_modifiers(mut vm, mods_field) == PRIVATE, "modifiers field itself is private")
+    try says(mut vm, mods_field, "private int java.lang.reflect.Field.modifiers", "modifiers toString")
+
+    // Target public final instance field `Holder.code`.
+    let holder = new_holder(mut vm, home, 7, 1)
+    let code_name = t(mut vm, "code")
+    let code_field = try reflection.get_declared_field(mut vm, home_class, code_name)
+    assert(try members.get_modifiers(mut vm, code_field) == (PUBLIC | FINAL), "code starts public final")
+
+    // Reading `modifiers` before `setAccessible(true)` fails from `demo.Holder`.
+    if let err(e) = members.field_get_int(mut vm, mods_field, code_field) {
+        assert(vm.is_a(vm.caught(e), ILLEGAL_ACCESS_EXCEPTION), "private modifiers requires setAccessible")
+    } else {
+        panic("reading private Field.modifiers without setAccessible should fail")
+    }
+
+    try members.set_accessible(mut vm, mods_field, true)
+    assert(try members.field_get_int(mut vm, mods_field, code_field) == (PUBLIC | FINAL), "getInt reads modifiers")
+
+    // Before clearing `FINAL`, `code_field.setInt(holder, 99)` fails because `code_field` is not accessible.
+    if let err(e) = members.field_set_int(mut vm, code_field, holder, 99) {
+        assert(vm.is_a(vm.caught(e), ILLEGAL_ACCESS_EXCEPTION), "final instance field blocked before clearing FINAL")
+    } else {
+        panic("final field setInt should fail")
+    }
+
+    // Clear `FINAL` via `mods_field.setInt`.
+    try members.field_set_int(mut vm, mods_field, code_field, PUBLIC)
+    assert(try members.get_modifiers(mut vm, code_field) == PUBLIC, "getModifiers reflects setInt")
+    assert(try members.field_get_int(mut vm, mods_field, code_field) == PUBLIC, "getInt reflects setInt")
+    try members.field_set_int(mut vm, code_field, holder, 99)
+    assert(try members.field_get_int(mut vm, code_field, holder) == 99, "un-finalized instance field updated")
+
+    // Setting modifiers to 0 (package-private, non-final) is distinct from unset.
+    try members.field_set_int(mut vm, mods_field, code_field, 0)
+    assert(try members.get_modifiers(mut vm, code_field) == 0, "zero modifiers preserved")
+
+    // `Lookup.findGetter` / `Lookup.findSetter` on `Field.modifiers`.
+    let lookup = handles.lookup(mut vm)
+    let priv = try handles.private_lookup(mut vm, field_class, lookup)
+    let getter = try handles.find_getter(mut vm, priv, field_class, mods_name, int_class)
+    let setter = try handles.find_setter(mut vm, priv, field_class, mods_name, int_class)
+    let v_after_zero = try handles.call_handle(mut vm, getter, true, "(Ljava/lang/reflect/Field;)I", [code_field])
+    assert(unbox(vm, v_after_zero, b'I') == some(0), "findGetter reads 0")
+    let pub_box = box_int(mut vm, PUBLIC | FINAL)
+    _ = try handles.call_handle(mut vm, setter, true, "(Ljava/lang/reflect/Field;I)V", [code_field, pub_box])
+    assert(try members.get_modifiers(mut vm, code_field) == (PUBLIC | FINAL), "findSetter restores PUBLIC | FINAL")
+
+    // `Unsafe.objectFieldOffset` + `getInt` / `putInt` on `Field.modifiers`.
+    let the_unsafe = field_places.the_unsafe(mut vm)
+    let off = try field_places.field_offset(mut vm, the_unsafe, mods_field)
+    assert(try field_places.get_int(mut vm, the_unsafe, code_field, off) == (PUBLIC | FINAL), "Unsafe.getInt reads modifiers")
+    try field_places.put_int(mut vm, the_unsafe, code_field, off, PUBLIC)
+    assert(try members.get_modifiers(mut vm, code_field) == PUBLIC, "Unsafe.putInt writes modifiers")
+}
+
+fn test_varhandle_modes_instance_and_static(vm: mut Vm, home: i32) ! Thrown {
+    let lookup = handles.lookup(mut vm)
+    let home_class = vm.class_object(home)
+    let vh_class = vm.class_object(VAR_HANDLE)
+    let int_class = boxes.int_class(mut vm)
+    let long_class = boxes.long_class(mut vm)
+    let bool_class = class_object_of(mut vm, "Z")
+    let void_class = boxes.void_class(mut vm)
+    let obj_class = vm.class_object(OBJECT)
+    let obj_arr_class = vm.class_object(OBJECT_ARRAY)
+    let class_arr = CLASS_ARRAY
+
+    // Instance `int` field `Holder.count`.
+    let holder = new_holder(mut vm, home, 1, 10)
+    let count_name = t(mut vm, "count")
+    let count_vh = try handles.find_var_handle(mut vm, "getField", lookup, home_class, count_name, int_class)
+
+    // `get` and widening `get` (`int` -> `long`).
+    let get_name = t(mut vm, "get")
+    let get_int_t = try handles.type_of_one(mut vm, int_class, home_class)
+    let vh_get = try handles.find_virtual(mut vm, lookup, vh_class, get_name, get_int_t)
+    let got1 = try handles.call_handle(mut vm, vh_get, true, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;)I", [count_vh, holder])
+    assert(unbox(vm, got1, b'I') == some(10), "findVirtual get on instance field")
+
+    let get_long_t = try handles.type_of_one(mut vm, long_class, home_class)
+    let vh_get_long = try handles.find_virtual(mut vm, lookup, vh_class, get_name, get_long_t)
+    let got_long = try handles.call_handle(mut vm, vh_get_long, true, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;)J", [count_vh, holder])
+    assert(unbox(vm, got_long, b'J') == some(10), "findVirtual get widens int to long")
+
+    // `compareAndSet`.
+    let cas_name = t(mut vm, "compareAndSet")
+    let cas_params = vm.new_array_of(class_arr, [home_class, int_class, int_class])
+    let cas_t = try handles.type_of_array(mut vm, bool_class, cas_params)
+    let vh_cas = try handles.find_virtual(mut vm, lookup, vh_class, cas_name, cas_t)
+    let ten = box_int(mut vm, 10)
+    let twenty = box_int(mut vm, 20)
+    let ok_cas = try handles.call_handle(mut vm, vh_cas, true, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;II)Z", [count_vh, holder, ten, twenty])
+    assert(unbox(vm, ok_cas, b'Z') == some(1) and vm.peek_i(holder, 1) == 20, "compareAndSet succeeded")
+    let bad_cas = try handles.call_handle(mut vm, vh_cas, true, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;II)Z", [count_vh, holder, ten, twenty])
+    assert(unbox(vm, bad_cas, b'Z') == some(0), "compareAndSet false on mismatch")
+
+    // `getAndSet` (both returning `int` and discarding as `void`).
+    let gas_name = t(mut vm, "getAndSet")
+    let gas_params = vm.new_array_of(class_arr, [home_class, int_class])
+    let gas_t = try handles.type_of_array(mut vm, int_class, gas_params)
+    let vh_gas = try handles.find_virtual(mut vm, lookup, vh_class, gas_name, gas_t)
+    let thirty = box_int(mut vm, 30)
+    let prev = try handles.call_handle(mut vm, vh_gas, true, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;I)I", [count_vh, holder, thirty])
+    assert(unbox(vm, prev, b'I') == some(20) and vm.peek_i(holder, 1) == 30, "getAndSet returns old value")
+
+    let gas_void_t = try handles.type_of_array(mut vm, void_class, gas_params)
+    let vh_gas_void = try handles.find_virtual(mut vm, lookup, vh_class, gas_name, gas_void_t)
+    let forty = box_int(mut vm, 40)
+    let discarded = try handles.call_handle(mut vm, vh_gas_void, true, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;I)V", [count_vh, holder, forty])
+    assert(discarded == NULL and vm.peek_i(holder, 1) == 40, "getAndSet with void return discards value")
+
+    // `getAndAdd`, `getAndBitwiseOr`, `getAndBitwiseAnd`, `getAndBitwiseXor`, `setRelease`, `getAcquire`, `compareAndExchange`.
+    let add_name = t(mut vm, "getAndAdd")
+    let vh_add = try handles.find_virtual(mut vm, lookup, vh_class, add_name, gas_t)
+    let five = box_int(mut vm, 5)
+    let before_add = try handles.call_handle(mut vm, vh_add, true, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;I)I", [count_vh, holder, five])
+    assert(unbox(vm, before_add, b'I') == some(40) and vm.peek_i(holder, 1) == 45, "getAndAdd")
+
+    let or_name = t(mut vm, "getAndBitwiseOr")
+    let vh_or = try handles.find_virtual(mut vm, lookup, vh_class, or_name, gas_t)
+    let two = box_int(mut vm, 2)
+    let before_or = try handles.call_handle(mut vm, vh_or, true, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;I)I", [count_vh, holder, two])
+    assert(unbox(vm, before_or, b'I') == some(45) and vm.peek_i(holder, 1) == 47, "getAndBitwiseOr")
+
+    let set_rel_name = t(mut vm, "setRelease")
+    let set_rel_t = try handles.type_of_array(mut vm, void_class, gas_params)
+    let vh_set_rel = try handles.find_virtual(mut vm, lookup, vh_class, set_rel_name, set_rel_t)
+    let twelve = box_int(mut vm, 12)
+    _ = try handles.call_handle(mut vm, vh_set_rel, true, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;I)V", [count_vh, holder, twelve])
+    let get_acq_name = t(mut vm, "getAcquire")
+    let vh_get_acq = try handles.find_virtual(mut vm, lookup, vh_class, get_acq_name, get_int_t)
+    let acq_val = try handles.call_handle(mut vm, vh_get_acq, true, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;)I", [count_vh, holder])
+    assert(unbox(vm, acq_val, b'I') == some(12), "setRelease + getAcquire")
+
+    let cae_name = t(mut vm, "compareAndExchange")
+    let cae_t = try handles.type_of_array(mut vm, int_class, cas_params)
+    let vh_cae = try handles.find_virtual(mut vm, lookup, vh_class, cae_name, cae_t)
+    let witness = try handles.call_handle(mut vm, vh_cae, true, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;II)I", [count_vh, holder, twelve, twenty])
+    assert(unbox(vm, witness, b'I') == some(12) and vm.peek_i(holder, 1) == 20, "compareAndExchange")
+
+    // Static `int` field `Holder.shared`.
+    let shared_name = t(mut vm, "shared")
+    let shared_vh = try handles.find_var_handle(mut vm, "getStatic", lookup, home_class, shared_name, int_class)
+    let sget_t = try handles.type_giving(mut vm, int_class)
+    let vh_sget = try handles.find_virtual(mut vm, lookup, vh_class, get_name, sget_t)
+    let s1 = try handles.call_handle(mut vm, vh_sget, true, "(Ljava/lang/invoke/VarHandle;)I", [shared_vh])
+    assert(unbox(vm, s1, b'I') == some(100), "static field get")
+
+    let statics = vm.single(home)
+    let set_name = t(mut vm, "set")
+    let sset_t = try handles.type_of_one(mut vm, void_class, int_class)
+    let vh_sset = try handles.find_virtual(mut vm, lookup, vh_class, set_name, sset_t)
+    let v250 = box_int(mut vm, 250)
+    _ = try handles.call_handle(mut vm, vh_sset, true, "(Ljava/lang/invoke/VarHandle;I)V", [shared_vh, v250])
+    assert(vm.peek_i(statics, 0) == 250, "static field set")
+
+    // Static `int` field via `(Object[])void` varargs `findVirtual`: unpacks single-element `Object[]`.
+    let varargs_set_t = try handles.type_of_one(mut vm, void_class, obj_arr_class)
+    let vh_varargs_set = try handles.find_virtual(mut vm, lookup, vh_class, set_name, varargs_set_t)
+    let v300 = box_int(mut vm, 300)
+    let packed_static = vm.new_array_of(OBJECT_ARRAY, [v300])
+    _ = try handles.call_handle(mut vm, vh_varargs_set, true, "(Ljava/lang/invoke/VarHandle;[Ljava/lang/Object;)V", [shared_vh, packed_static])
+    assert(vm.peek_i(statics, 0) == 300, "static int field set via Object[]")
+
+    // Static `Object[]` field `Holder.items`: passing an `Object[]` stores the array itself without unpacking.
+    let items_name = t(mut vm, "items")
+    let items_vh = try handles.find_var_handle(mut vm, "getStatic", lookup, home_class, items_name, obj_arr_class)
+    let item_a = t(mut vm, "a")
+    let item_b = t(mut vm, "b")
+    let payload = vm.new_array_of(OBJECT_ARRAY, [item_a, item_b])
+    _ = try handles.call_handle(mut vm, vh_varargs_set, true, "(Ljava/lang/invoke/VarHandle;[Ljava/lang/Object;)V", [items_vh, payload])
+    assert(vm.peek_r(statics, 1) == payload, "static Object[] field keeps array value intact")
+
+    // `MethodHandles.varHandleInvoker` / `varHandleExactInvoker` with return widening.
+    let get_mode = try more.access_mode(mut vm, "GET")
+    let inv = try more.var_invoker(mut vm, get_mode, get_long_t)
+    let via_inv = try handles.call_handle(mut vm, inv, true, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;)J", [count_vh, holder])
+    assert(unbox(vm, via_inv, b'J') == some(20), "varHandleInvoker widens return value")
+    let obj_get_t = try handles.type_of_one(mut vm, obj_class, obj_arr_class)
+    let vh_get_varargs = try handles.find_virtual(mut vm, lookup, vh_class, get_name, obj_get_t)
+    let via_va = try handles.call_handle(mut vm, vh_get_varargs, false, "(Ljava/lang/invoke/VarHandle;Ldemo/Holder;)Ljava/lang/Object;", [count_vh, holder])
+    assert(unbox(vm, via_va, b'I') == some(20), "findVirtual VarHandle.get(Object[]) works")
+}
+
+fn test_method_handle_find_virtual_and_errors(vm: mut Vm, home: i32) ! Thrown {
+    let lookup = handles.lookup(mut vm)
+    let mh_class = vm.class_object(METHOD_HANDLE)
+    let vh_class = vm.class_object(VAR_HANDLE)
+    let int_class = boxes.int_class(mut vm)
+    let long_class = boxes.long_class(mut vm)
+    let void_class = boxes.void_class(mut vm)
+
+    // `findVirtual(MethodHandle.class, "invoke", ...)` and `"invokeExact"`.
+    let id_int = try handles.identity(mut vm, int_class)
+    let invoke_name = t(mut vm, "invoke")
+    let invoke_exact_name = t(mut vm, "invokeExact")
+    let int_to_long = try handles.type_of_one(mut vm, long_class, int_class)
+    let mh_invoke = try handles.find_virtual(mut vm, lookup, mh_class, invoke_name, int_to_long)
+    try says(mut vm, mh_invoke, "MethodHandle(MethodHandle,int)long", "findVirtual MethodHandle.invoke")
+    let seven = box_int(mut vm, 7)
+    let got_long = try handles.call_handle(mut vm, mh_invoke, true, "(Ljava/lang/invoke/MethodHandle;I)J", [id_int, seven])
+    assert(unbox(vm, got_long, b'J') == some(7), "MethodHandle.invoke widens int to long")
+
+    let int_to_int = try handles.type_of_one(mut vm, int_class, int_class)
+    let mh_exact = try handles.find_virtual(mut vm, lookup, mh_class, invoke_exact_name, int_to_int)
+    let got_int = try handles.call_handle(mut vm, mh_exact, true, "(Ljava/lang/invoke/MethodHandle;I)I", [id_int, seven])
+    assert(unbox(vm, got_int, b'I') == some(7), "MethodHandle.invokeExact")
+
+    // Unknown method on `VarHandle` throws `NoSuchMethodException`.
+    let bogus = t(mut vm, "notAnAccessMode")
+    let empty_t = try handles.type_giving(mut vm, void_class)
+    if let err(e) = handles.find_virtual(mut vm, lookup, vh_class, bogus, empty_t) {
+        assert(vm.is_a(vm.caught(e), NO_SUCH_METHOD_EXCEPTION), "unknown VarHandle method throws NoSuchMethodException")
+    } else {
+        panic("unknown VarHandle method should fail")
+    }
+
+    // Lookup with no access modes cannot `findVirtual` on `VarHandle`.
+    let no_access = try handles.drop_mode(mut vm, lookup, 1)
+    let set_name = t(mut vm, "set")
+    if let err(e) = handles.find_virtual(mut vm, no_access, vh_class, set_name, empty_t) {
+        assert(vm.is_a(vm.caught(e), ILLEGAL_ACCESS_EXCEPTION), "noaccess lookup rejected")
+    } else {
+        panic("noaccess lookup should fail findVirtual on VarHandle")
+    }
+
+    // Wrong argument count in `call_var_handle` throws `WrongMethodTypeException`.
+    let home_class = vm.class_object(home)
+    let count_name = t(mut vm, "count")
+    let count_vh = try handles.find_var_handle(mut vm, "getField", lookup, home_class, count_name, int_class)
+    if let err(e) = handles.call_var_handle(mut vm, count_vh, "set", []) {
+        assert(vm.is_a(vm.caught(e), WRONG_METHOD_TYPE_EXCEPTION), "wrong arity throws WrongMethodTypeException")
+    } else {
+        panic("empty args to VarHandle.set should throw WrongMethodTypeException")
+    }
+}

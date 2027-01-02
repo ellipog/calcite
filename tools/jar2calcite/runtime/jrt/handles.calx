@@ -1,12 +1,12 @@
 module jrt.handles
 
 import jrt.base.{NULL, Ref, Thrown}
-import jrt.classes.{ABSTRACT_METHOD_ERROR, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, CLASS_CAST_EXCEPTION, CONSTANT_CALL_SITE, ILLEGAL_ACCESS_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LOOKUP, METHOD_HANDLE, METHOD_TYPE, NO_SUCH_FIELD_EXCEPTION, NO_SUCH_METHOD_EXCEPTION, NULL_POINTER_EXCEPTION, OBJECT, OBJECT_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, VAR_HANDLE, WRONG_METHOD_TYPE_EXCEPTION}
+import jrt.classes.{ABSTRACT_METHOD_ERROR, ARRAY_INDEX_OUT_OF_BOUNDS_EXCEPTION, CLASS_CAST_EXCEPTION, CONSTANT_CALL_SITE, FIELD, ILLEGAL_ACCESS_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, INDEX_OUT_OF_BOUNDS_EXCEPTION, LOOKUP, METHOD_HANDLE, METHOD_TYPE, NO_SUCH_FIELD_EXCEPTION, NO_SUCH_METHOD_EXCEPTION, NULL_POINTER_EXCEPTION, OBJECT, OBJECT_ARRAY, UNSUPPORTED_OPERATION_EXCEPTION, VAR_HANDLE, WRONG_METHOD_TYPE_EXCEPTION}
 import jrt.buffers
 import jrt.dynamic.{ABOUT, A_FUNCTION, HANDLER, new_dynamic}
 import jrt.members.{construct, field_info, fields_called, member_text, method_info, methods_called, own_constructors, read_field, run_member, write_field}
 import jrt.meta.{types_of}
-import jrt.mirrors.{ABSTRACT, FINAL, IS_ACCESSIBLE, STATIC, box_value, class_object_of, elements, interfaces_of, is_primitive_name, is_reference, kind_in_box, may_use, member_class, member_name, member_type, number_of, slashed, type_name, type_of, unbox}
+import jrt.mirrors.{ABSTRACT, FINAL, IS_ACCESSIBLE, STATIC, box_value, class_object_of, class_of_type, elements, interfaces_of, is_primitive_name, is_reference, kind_in_box, may_use, member_class, member_name, member_type, number_of, slashed, type_name, type_of, unbox}
 import jrt.object.{hash_of, same}
 import jrt.reflect_arrays.{element, new_of_class, put_element}
 import jrt.vm.{Vm}
@@ -587,7 +587,9 @@ fn run_steps(vm: mut Vm, this: Ref, args: List<Ref>, s: mut Steps) -> Ref ! Thro
         },
         CALLS_GIVEN => {
             try vm.not_null(args[0])
-            return try run_as_given(mut vm, args[0], args[1..].copy())
+            let result = try run_as_given(mut vm, args[0], args[1..].copy())
+            let inner_type = vm.peek_r(args[0], HANDLE_TYPE)
+            return try result_as(mut vm, result, inner_type, of)
         },
         MAKES_FUNCTION => return try new_function(mut vm, target, extra, args),
         READS_ARRAY => {
@@ -642,7 +644,15 @@ fn run_steps(vm: mut Vm, this: Ref, args: List<Ref>, s: mut Steps) -> Ref ! Thro
             let wanted = try vm.text(extra[0])
             let (_, name) = ACCESS_MODES.find(|m| wanted == m.0) ?? ("GET", "get")
             let on = if target == NULL { args[0] } else { target }
-            return try call_var_handle(mut vm, on, name, if target == NULL { args[1..].copy() } else { args.copy() })
+            var rest = if target == NULL { args[1..].copy() } else { args.copy() }
+            if target == NULL {
+                try vm.not_null(on)
+                _ = try vm.cast(on, VAR_HANDLE)
+            }
+            rest = try unpacked_var_args(mut vm, on, name, rest)
+            let result = try call_var_handle(mut vm, on, name, rest)
+            let gives = vm.peek_r(of, 0)
+            return if name.starts_with("set") { try empty_value(mut vm, gives) } else { try converted(mut vm, result, gives) }
         },
         ASKS_POINT => {
             let is_over = vm.peek_i(extra[0], 0) != 0
@@ -1113,8 +1123,9 @@ pub fn public_lookup(vm: mut Vm) -> Ref {
 //@ java/lang/invoke/MethodHandles.privateLookupIn(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;
 pub fn private_lookup(vm: mut Vm, class: Ref, from: Ref) -> Ref ! Thrown {
     try vm.not_null(from)
-    let name = vm.class_name(try number_of(vm, class))
-    if vm.peek_i(from, 0) != TRUSTED and ["java.", "javax.", "jdk.", "sun."].any(|p| name.starts_with(p)) {
+    let target = try number_of(vm, class)
+    let name = vm.class_name(target)
+    if vm.peek_i(from, 0) != TRUSTED and target != FIELD and ["java.", "javax.", "jdk.", "sun."].any(|p| name.starts_with(p)) {
         fail vm.raise(ILLEGAL_ACCESS_EXCEPTION, "module java.base does not open {name[..name.find_last(".") ?? 0]} to unnamed module @1b")
     }
     if not try has_all_access(vm, from) {
@@ -1445,8 +1456,44 @@ fn find(vm: mut Vm, this: Ref, class: Ref, name: Ref, of: Ref, is_static: bool, 
     return try method_handle(mut vm, m, class, does)
 }
 
+fn check_public_lookup(vm: mut Vm, this: Ref, class: Ref, wanted: String, of: Ref) ! Thrown {
+    if (try vm.get_i(this, 0)) == 0 {
+        let message = try method_text(vm, class, wanted, of, false)
+        fail vm.raise(ILLEGAL_ACCESS_EXCEPTION, message)
+    }
+}
+
+// Signature-polymorphic methods on `VarHandle` and `MethodHandle`.
+fn find_polymorphic(vm: mut Vm, this: Ref, class: Ref, wanted: String, of: Ref) -> Ref? ! Thrown {
+    let its_class = try number_of(vm, class)
+    if its_class == VAR_HANDLE {
+        let (mode, _) = ACCESS_MODES.find(|m| wanted == m.1) else return none
+        try check_public_lookup(mut vm, this, class, wanted, of)
+        let given = try takes_of(vm, of)
+        var takes: List<Ref> = [vm.class_object(VAR_HANDLE)]
+        takes.extend(given)
+        let gives = vm.peek_r(of, 0)
+        let made = try new_type(mut vm, gives, takes)
+        let mode_text = vm.new_text(String(mode))
+        let inner = new_handle(mut vm, USES_VAR, NULL, made, [mode_text])
+        if given.len() == 1 and try number_of(vm, given[0]) == OBJECT_ARRAY {
+            return some(new_handle(mut vm, COLLECTS_ANY, inner, made, []))
+        }
+        return some(inner)
+    }
+    if its_class == METHOD_HANDLE and (wanted == "invoke" or wanted == "invokeExact") {
+        try check_public_lookup(mut vm, this, class, wanted, of)
+        return some(try invoker(mut vm, of))
+    }
+    return none
+}
+
 //@ java/lang/invoke/MethodHandles$Lookup.findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;
 pub fn find_virtual(vm: mut Vm, this: Ref, class: Ref, name: Ref, of: Ref) -> Ref ! Thrown {
+    let wanted = try vm.text(name)
+    if let h = try find_polymorphic(mut vm, this, class, wanted, of) {
+        return h
+    }
     return try find(mut vm, this, class, name, of, false, CALLS)
 }
 
@@ -1459,7 +1506,11 @@ pub fn find_static(vm: mut Vm, this: Ref, class: Ref, name: Ref, of: Ref) -> Ref
 pub fn find_bound(vm: mut Vm, this: Ref, on: Ref, name: Ref, of: Ref) -> Ref ! Thrown {
     let its_class = try vm.class_of(on)
     let class = vm.class_object(its_class)
-    let (wanted, desc) = (try vm.text(name), try desc_of(vm, of))
+    let wanted = try vm.text(name)
+    if let h = try find_polymorphic(mut vm, this, class, wanted, of) {
+        return try bind_to(mut vm, h, on)
+    }
+    let desc = try desc_of(vm, of)
     if (try find_method(mut vm, its_class, wanted, desc)) == none {
         let missing = try method_text(vm, class, wanted, of, false)
         fail vm.raise(NO_SUCH_METHOD_EXCEPTION, "{missing.trim_suffix("invokeVirtual")}invokeSpecial")
@@ -1666,11 +1717,63 @@ fn is_expected(vm: mut Vm, now: Ref, expected: Ref, of: String) -> bool ! Thrown
     return if is_reference(of) { now == expected } else { try same(mut vm, now, expected) }
 }
 
+fn var_mode_values(name: str) -> usize {
+    if name.starts_with("get") and not name.starts_with("getAnd") {
+        return 0
+    }
+    if name.starts_with("compareAnd") or name.starts_with("weakCompareAnd") {
+        return 2
+    }
+    return 1
+}
+
+// Expected argument count for `call_var_handle` and, when it is 1, whether an `Object[]` fits that single slot.
+fn var_arg_shape(vm: mut Vm, this: Ref, name: str) -> (usize, bool) ! Thrown {
+    let values = var_mode_values(name)
+    if vm.peek_i(this, VIEWS) != 0 {
+        return (2 + values, false)
+    }
+    let field = try vm.get_r(this, 0)
+    if field == NULL {
+        return (2 + values, false)
+    }
+    let info = try field_info(mut vm, field)
+    let is_static = info.flags & STATIC != 0
+    let coords: usize = if is_static { 0 } else { 1 }
+    let total = coords + values
+    if total != 1 {
+        return (total, false)
+    }
+    if not is_static {
+        let owner = try member_class(vm, field)
+        return (1, vm.extends(OBJECT_ARRAY, owner))
+    }
+    if not is_reference(info.desc) {
+        return (1, false)
+    }
+    let value_class = class_of_type(mut vm, info.desc)
+    return (1, vm.extends(OBJECT_ARRAY, value_class))
+}
+
+fn unpacked_var_args(vm: mut Vm, this: Ref, name: str, rest: own List<Ref>) -> List<Ref> ! Thrown {
+    if rest.len() == 1 and rest[0] != NULL and vm.is_a(rest[0], OBJECT_ARRAY) {
+        let (expected, accepts_array) = try var_arg_shape(mut vm, this, name)
+        if expected != 1 or not accepts_array {
+            return try elements(vm, rest[0])
+        }
+    }
+    return rest
+}
+
 /// A call of one of a `VarHandle`'s methods, such as `compareAndSet`, with its arguments in boxes.
 pub fn call_var_handle(vm: mut Vm, this: Ref, name: str, args: List<Ref>) -> Ref ! Thrown {
     let field = try vm.get_r(this, 0)
     if vm.peek_i(this, VIEWS) != 0 {
         return try use_view(mut vm, this, name, args)
+    }
+    let (needed, _) = try var_arg_shape(mut vm, this, name)
+    if args.len() != needed {
+        fail wrong_type(mut vm, "VarHandle.{name} expects {needed} arguments, got {args.len()}")
     }
     var on = NULL
     var rest = args.copy()
@@ -1746,9 +1849,6 @@ pub fn call_var_handle(vm: mut Vm, this: Ref, name: str, args: List<Ref>) -> Ref
 fn use_view(vm: mut Vm, this: Ref, name: str, args: List<Ref>) -> Ref ! Thrown {
     let of = slashed(vm, try number_of(vm, vm.peek_r(this, 1)))[1..].copy()
     let kind = of.byte_at(0)
-    let on = args[0]
-    try vm.not_null(on)
-    let at = vm.peek_i(args[1], 0)
     let is_array = vm.peek_i(this, VIEWS) == 1
     if name != "get" and name != "set" {
         if is_array {
@@ -1756,6 +1856,13 @@ fn use_view(vm: mut Vm, this: Ref, name: str, args: List<Ref>) -> Ref ! Thrown {
         }
         fail vm.raise(ILLEGAL_STATE_EXCEPTION, "Atomic access not supported for heap buffer")
     }
+    let expected: usize = if name == "get" { 2 } else { 3 }
+    if args.len() != expected {
+        fail wrong_type(mut vm, "VarHandle.{name} expects {expected} arguments, got {args.len()}")
+    }
+    let on = args[0]
+    try vm.not_null(on)
+    let at = vm.peek_i(args[1], 0)
     let size = match kind {
         b'S' | b'C' => 2,
         b'I' | b'F' => 4,
