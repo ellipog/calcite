@@ -127357,13 +127357,26 @@ impl Network {
         let key = "world/{id.world}/{id.operation}"
         let db = self.recovery.store else return
         let ok(some(old)) = db.lookup(id.plugin, key) else return
-        if old.receipt != none { return }
+        if old.receipt != none or old.pruned { return }
         let proof = Network.recovery_world_mark(id.plugin, id.world, id.operation, old) else return
         if proof.batch != id.batch or proof.row != id.row or proof.digest != id.digest { return }
         let bytes = recovery_encode(result) else return
         // If SQLite is temporarily unavailable, leave the permit pending.
         // An exact retry or receipt lookup will reconcile it again.
         if let err(_) = db.finalize_known(id.plugin, key, old.digest, bytes) { return }
+    }
+
+    // Finalize acknowledged entity/held stamps in SQLite so they release pending room and become
+    // eligible for pruning only after their chunk and stamp are durable.
+    fn settle_entity_receipt(mut self) {
+        if not self.entity_receipts.ready or self.recovery.store == none { return }
+        let (owner, key, session, hash, value) = self.entity_receipts.acknowledged() else return
+        let db = self.recovery.store else return
+        let ok(some(old)) = db.lookup(owner, key) else return
+        if old.receipt != none or old.pruned { return }
+        if old.session != session or old.digest != hash { return }
+        let bytes = recovery_encode(value) else return
+        if let err(_) = db.finalize_known(owner, key, old.digest, bytes) { return }
     }
 
     pub fn recovery_world_write(mut self, job: RecoveryJob) -> Tag {
@@ -127559,6 +127572,7 @@ impl Network {
         self.recovery_saves.tick()
         self.recovery_ask()
         self.settle_world_receipt()
+        self.settle_entity_receipt()
         // Revocation is effective even while no new requests are arriving.
         for who in self.recovery.owners.copy() {
             if self.recovery_grants(who, HISTORY_ACCESS) == none { self.recovery_toggle(who, false) }
@@ -127752,6 +127766,7 @@ impl Network {
             }
             return result.copy()
         }
+        if old.pruned { return result.copy() }
         var durable = status == "committed" or status == "refused"
         if job.request.key.starts_with("world/") or entity_operation(job.request.key) {
             let Tag.Compound(row) = result else return result.copy()
@@ -127795,6 +127810,7 @@ impl Network {
                         }
                     }
                 }
+                if old.pruned { return recovery_result(op, "expired", "receipt_pruned") }
                 return recovery_result(op, "uncertain", "player_save")
             }
             // The player and the operation log can be restored separately. An offline
@@ -127823,8 +127839,12 @@ impl Network {
             }
             self.entity_receipts_load()
             let actual = self.entity_receipts.previous(job.owner.id, r.key, op, old, prior)
+            if old.pruned and recovery_status(actual) == "uncertain" and not self.entity_receipts.blocked and not self.entity_receipts.contains(job.owner.id, r.key) {
+                return recovery_result(op, "expired", "receipt_pruned")
+            }
             return self.recovery_resolved(job, old, actual)
         }
+        if old.pruned { return recovery_result(op, "expired", "receipt_pruned") }
         return prior ?? recovery_result(op, "uncertain", "interrupted")
     }
 

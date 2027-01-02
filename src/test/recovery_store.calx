@@ -184,7 +184,7 @@ fn retained_interruptions(path: String) {
     prior.close()!
     // Reopen a journal in the format used before per-reader restart gaps.
     let legacy = Database.open(path.copy())!
-    legacy.execute_script("DROP INDEX world_batch; ALTER TABLE operations DROP COLUMN batch_row; DROP TRIGGER replayed; DROP TABLE watch_gaps; PRAGMA user_version=1;")!
+    legacy.execute_script("DROP TRIGGER prune_result; DROP TRIGGER size_result; DROP TRIGGER release_result; DROP INDEX finished_receipts; ALTER TABLE operations DROP COLUMN pruned; DROP INDEX world_batch; ALTER TABLE operations DROP COLUMN batch_row; DROP TRIGGER replayed; DROP TABLE watch_gaps; PRAGMA user_version=1;")!
     legacy.close()!
     var middle = Store.open(path.copy())!
     assert(middle.watch("fast")! == 0)
@@ -372,7 +372,7 @@ fn world_rows(path: String) {
     first.close()!
     // Simulate a journal written before batch coordinates had an index.
     let legacy = Database.open(path.copy())!
-    legacy.execute_script("DROP INDEX world_batch; ALTER TABLE operations DROP COLUMN batch_row; PRAGMA user_version=2;")!
+    legacy.execute_script("DROP TRIGGER prune_result; DROP TRIGGER size_result; DROP TRIGGER release_result; DROP INDEX finished_receipts; ALTER TABLE operations DROP COLUMN pruned; DROP INDEX world_batch; ALTER TABLE operations DROP COLUMN batch_row; PRAGMA user_version=2;")!
     legacy.close()!
     let reopened = Store.open(path.copy())!
     assert(reopened.begin("a", name, [1], data)!.receipt == some([3u8]))
@@ -563,9 +563,9 @@ fn withdrawals(path: String) {
     assert(store.begin("a", "open", [1], [2])!.fresh)
     store.close()!
     assert(totals(path) == (2i64, 4194310i64))
-    for version in 1..4 {
+    for version in 1..5 {
         let old = Database.open(path.copy())!
-        old.execute_script("DROP TRIGGER release_result; UPDATE state SET operations=40, claimed=134217728; PRAGMA user_version={version};")!
+        old.execute_script("DROP TRIGGER prune_result; DROP TRIGGER size_result; DROP TRIGGER release_result; DROP INDEX finished_receipts; ALTER TABLE operations DROP COLUMN pruned; CREATE TRIGGER size_result AFTER UPDATE OF receipt ON operations WHEN OLD.receipt IS NULL BEGIN UPDATE state SET claimed=claimed-4194304+length(NEW.receipt); END; UPDATE state SET operations=40, claimed=134217728; PRAGMA user_version={version};")!
         if version == 1 { old.execute_script("DROP TRIGGER replayed; DROP TABLE watch_gaps;")! }
         if version < 3 { old.execute_script("DROP INDEX world_batch; ALTER TABLE operations DROP COLUMN batch_row;")! }
         old.close()!
@@ -573,9 +573,101 @@ fn withdrawals(path: String) {
         assert(again.lookup("a", "kept")!!.receipt == some([4u8, 5, 6]) and again.lookup("a", "open")!!.receipt == none)
         assert(again.begin("a", "next", [1], [])!.fresh)
         again.withdraw("a", "next", [1])!
+        assert(again.begin("a", "done/{version}", [u8.wrap(version)], [])!.fresh)
+        again.finish("a", "done/{version}", [u8.wrap(version)], [9])!
         again.close()!
-        assert(totals(path) == (2i64, 4194310i64), "the journal of version {version} was counted again")
+        assert(totals(path) == (2i64 + i64(version), 4194310i64 + i64(version)), "the journal of version {version} was counted again")
     }
+}
+
+fn pruning_bytes(path: String) {
+    let info = parse_compound(#"{batch:9L,row:1}"#)!
+    var world_intent = List<u8>()
+    info.write_any(mut world_intent)!
+    let big = "r".repeat(MAX_RECORD).to_bytes()
+    let world_key = String("world/example:first/under/1")
+
+    // Session 1: oldest finished receipt is a world row with batch_row + intent.
+    let s1 = Store.open(path.copy())!
+    assert(s1.begin("a", world_key, [1], world_intent)!.fresh)
+    s1.finish("a", world_key, [1], big)!
+    s1.close()!
+
+    // Session 2: fill the remaining claimed quota with 30 full-size finished receipts (31 total = 124 MiB + intent).
+    let s2 = Store.open(path.copy())!
+    for i in 1..31 {
+        assert(s2.begin("a", "op/{i}", [u8.wrap(i)], [])!.fresh)
+        s2.finish("a", "op/{i}", [u8.wrap(i)], big)!
+    }
+    // 32nd op reserves 4 MiB, which exceeds 128 MiB because of world_intent's bytes, so op 0 (session 1) is pruned.
+    assert(s2.begin("a", "op/31", [31], [])!.fresh)
+    s2.finish("a", "op/31", [31], big)!
+    // 33rd op brings claimed to exactly 128 MiB (op/1..op/32); 34th op prunes op/1 (oldest in session 2).
+    assert(s2.begin("a", "op/32", [32], [])!.fresh)
+    s2.finish("a", "op/32", [32], big)!
+    assert(s2.begin("a", "op/33", [33], [])!.fresh)
+    s2.finish("a", "op/33", [33], [9])!
+
+    // Pruned world row keeps its digest, intent, session, and batch_row uniqueness, and rejects reuse/withdraw/finalize.
+    let gone = s2.lookup("a", world_key)!!
+    assert(gone.pruned and gone.receipt == none and gone.intent == world_intent)
+    let retry = s2.begin("a", world_key, [1], world_intent)!
+    assert(not retry.fresh and not retry.conflict and retry.pruned and retry.receipt == none)
+    assert(s2.begin("a", world_key, [2], world_intent)!.conflict)
+    assert(match s2.begin("a", "world/example:first/under/2", [2], world_intent) { err(e) => e == "batch_row", ok(_) => false })
+    assert(match s2.withdraw("a", world_key, [1]) { ok => false, err(_) => true })
+    assert(match s2.finalize_known("a", world_key, gone.digest, [5]) { ok => false, err(_) => true })
+
+    // Second oldest (op/1) was pruned too; newer ops still keep their full receipts.
+    assert(s2.lookup("a", "op/1")!!.pruned and s2.lookup("a", "op/1")!!.receipt == none)
+    assert(s2.lookup("a", "op/2")!!.receipt != none and not s2.lookup("a", "op/2")!!.pruned)
+    assert(s2.lookup("a", "op/33")!!.receipt == some([9u8]))
+    s2.close()!
+
+    // Pruned state and quota totals survive reopen.
+    let reopened = Store.open(path.copy())!
+    assert(reopened.lookup("a", world_key)!!.pruned and reopened.lookup("a", world_key)!!.receipt == none)
+    assert(reopened.begin("a", world_key, [2], world_intent)!.conflict)
+    assert(reopened.lookup("a", "op/33")!!.receipt == some([9u8]))
+    reopened.close()!
+    assert(totals(path) == (32i64, 31i64 * i64.wrap(MAX_RECORD) + 1i64))
+}
+
+fn pruning_rolls_back_when_pending_fills_quota(path: String) {
+    let store = Store.open(path.copy())!
+    assert(store.begin("a", "done", [1], [])!.fresh)
+    store.finish("a", "done", [1], [1, 2, 3, 4])!
+    // 31 pending ops claim 124 MiB. A 32nd pending op with a 1-byte intent needs 4 MiB + 1 byte,
+    // which exceeds 128 MiB even after pruning "done", so begin must fail without pruning "done".
+    for i in 0..31 { assert(store.begin("a", "p/{i}", [1], [])!.fresh) }
+    assert(match store.begin("a", "over", [1], [7]) { ok(_) => false, err(_) => true })
+    assert(store.lookup("a", "over")! == none)
+    let kept = store.lookup("a", "done")!!
+    assert(not kept.pruned and kept.receipt == some([1u8, 2, 3, 4]))
+    store.close()!
+    assert(totals(path) == (32i64, 31i64 * i64.wrap(MAX_RECORD) + 4i64))
+}
+
+fn pruning_count() {
+    let store = Store.memory()!
+    for i in 0..16384 {
+        assert(store.begin("a", "n/{i}", [u8.wrap(i & 255), u8.wrap((i >> 8) & 255)], [])!.fresh)
+        store.finish("a", "n/{i}", [u8.wrap(i & 255), u8.wrap((i >> 8) & 255)], [1])!
+    }
+    assert(store.lookup("a", "n/0")!!.receipt == some([1u8]) and not store.lookup("a", "n/0")!!.pruned)
+    // Exceeding 16,384 operations prunes the oldest finished receipt payloads while retaining IDs and digests.
+    for i in 16384..16386 {
+        assert(store.begin("a", "n/{i}", [u8.wrap(i & 255), u8.wrap((i >> 8) & 255)], [])!.fresh)
+        store.finish("a", "n/{i}", [u8.wrap(i & 255), u8.wrap((i >> 8) & 255)], [2])!
+    }
+    let first = store.lookup("a", "n/0")!!
+    assert(first.pruned and first.receipt == none)
+    assert(store.begin("a", "n/0", [0, 0], [])!.pruned and not store.begin("a", "n/0", [0, 0], [])!.fresh)
+    assert(store.begin("a", "n/0", [9, 9], [])!.conflict)
+    assert(store.lookup("a", "n/1")!!.pruned and store.lookup("a", "n/1")!!.receipt == none)
+    assert(store.lookup("a", "n/2")!!.receipt == some([1u8]) and not store.lookup("a", "n/2")!!.pruned)
+    assert(store.lookup("a", "n/16385")!!.receipt == some([2u8]))
+    store.close()!
 }
 
 pub fn main() {
@@ -606,6 +698,9 @@ pub fn main() {
     world_rows("{dir}/batch.sqlite")
     capacity("{dir}/capacity.sqlite")
     withdrawals("{dir}/withdrawals.sqlite")
+    pruning_bytes("{dir}/pruning.sqlite")
+    pruning_rolls_back_when_pending_fills_quota("{dir}/pruning-rollback.sqlite")
+    pruning_count()
     let other = Database.open("{dir}/other.sqlite")!
     other.execute_script("CREATE TABLE existing(x INTEGER); INSERT INTO existing VALUES(42); PRAGMA user_version = 1;")!
     let mode = other.query("PRAGMA journal_mode")!
