@@ -8,7 +8,7 @@ import jrt.bag_host.{BagHost}
 import jrt.block_host.{BlockHost}
 import jrt.cubes.{Cubes}
 import jrt.outside.{Abilities, Border, CommandRun, CommandSpec, EntityInfo, Experience, FileError, FileInfo, Granted, Held, Look, Place, PortCaller, PortState, RunsAs, SocketNews, SqlAsk, TitleTimes, Uuid, WorldDone, WorldInfo}
-import jrt.server_file.{BUKKIT, CONFIG, PAPER_GLOBAL, PROPERTIES, SPIGOT, settings_text}
+import jrt.server_file.{BUKKIT, CONFIG, PAPER_GLOBAL, PROPERTIES, SPIGOT, is_world_datapacks, settings_text}
 import jrt.log_lines.{without_codes}
 import jrt.packet_host.{PacketHost}
 import jrt.packet_ids.{CLIENTBOUND_CLEAR_TITLES, CLIENTBOUND_SET_SUBTITLE_TEXT, CLIENTBOUND_SET_TITLES_ANIMATION, CLIENTBOUND_SET_TITLE_TEXT, CLIENTBOUND_SYSTEM_CHAT}
@@ -1018,8 +1018,10 @@ impl Host {
         return some(if self.folders.len() > 1 { "{folder}{rest}" } else { rest.trim_prefix("/").copy() })
     }
 
-    // Whether a path is one in the server's folder that neither the server nor a world has.
+    // Whether a path is one in the server's folder that neither the server nor a world has,
+    // or a world's `datapacks` path kept in `.server/` for the plugin (D2925).
     fn is_in_server(self, path: String) -> bool {
+        if is_world_datapacks(self.level_name(), path) { return true }
         let first = path[..path.find("/") ?? path.len()].copy()
         let small = first.to_lower_root()
         if first.is_empty() or first == ".." or first.contains(":") or small.ends_with(".jar") { return false }
@@ -1060,7 +1062,14 @@ impl Host {
         // The server makes no folder for a file that's written.
         if self.is_in_server(path) {
             let folder = self.beside(IN_SERVER)
-            _ = abi.data_folder_make(self.token, if path.starts_with("{CONFIG}/") { "{folder}/{CONFIG}" } else { folder })
+            let parent = if let cut = path.find_last("/") { path[..cut].copy() } else { String() }
+            if path.starts_with("{CONFIG}/") {
+                _ = abi.data_folder_make(self.token, "{folder}/{CONFIG}")
+            } else if is_world_datapacks(self.level_name(), path) and not parent.is_empty() and (self.file_info(parent)?.is_folder ?? false) {
+                _ = abi.data_folder_make(self.token, "{folder}/{parent}")
+            } else {
+                _ = abi.data_folder_make(self.token, folder)
+            }
         }
         return if is_right_in_plugins(path) { none } else { self.inside(path) }
     }
@@ -1106,6 +1115,14 @@ impl Host {
             return text.to_bytes()
         }
         if let text = self.shown_file(path) { return text.to_bytes() }
+        if is_world_datapacks(self.level_name(), path) {
+            if let kept = self.inside(path) {
+                match self.ctx().data_folder_read(kept) {
+                    ok(bytes) => return bytes,
+                    err(e) => if e.code != STATUS_NOT_FOUND { fail self.file_error(e) },
+                }
+            }
+        }
         if self.in_world(path) != none and self.file_info(path) != none {
             fail FileError.Denied("a converted plugin can see which files a world has, not what's in them")
         }
@@ -1135,6 +1152,11 @@ impl Host {
 
     /// Opens a file of a world to be read, as a copy that the server makes, and gives its number (D3000).
     pub fn world_open(self, path: String) -> u32 ! FileError {
+        if is_world_datapacks(self.level_name(), path) {
+            if let kept = self.inside(path) {
+                if let ok(_) = self.ctx().data_folder_stat(kept) { fail FileError.Missing }
+            }
+        }
         let at = self.in_world(path) else fail FileError.Missing
         match self.ctx().world_file_open(at) {
             ok(file) => return file,
@@ -1217,6 +1239,13 @@ impl Host {
             return some(FileInfo { is_folder: false, size: i64.wrap(text.len()), modified: self.clock })
         }
         if let at = self.in_world(path) {
+            if is_world_datapacks(self.level_name(), path) {
+                if let kept = self.inside(path) {
+                    if let ok(s) = self.ctx().data_folder_stat(kept) {
+                        return some(FileInfo { is_folder: s.kind == 1, size: i64.wrap(s.size), modified: s.modified })
+                    }
+                }
+            }
             let ok(there) = self.ctx().world_folder_stat(at) else return none
             return some(FileInfo { is_folder: there.kind == 1, size: i64.wrap(there.size), modified: there.modified })
         }
@@ -1264,8 +1293,27 @@ impl Host {
             return some(all)
         }
         if let at = self.in_world(path) {
-            let ok(there) = self.ctx().world_folder_list(at) else return none
-            return some(if there.is_empty() { [] } else { there.split("\0").map(|n| n.copy()) })
+            var all: List<String>? = none
+            if let ok(there) = self.ctx().world_folder_list(at) {
+                all = some(if there.is_empty() { [] } else { there.split("\0").map(|n| n.copy()) })
+            }
+            let level = self.level_name()
+            if is_world_datapacks(level, path) {
+                if let kept = self.names_in("{self.beside(IN_SERVER)}/{path}") {
+                    var merged = all ?? List<String>()
+                    for n in kept { if not merged.contains(n) { merged.push(n.copy()) } }
+                    all = some(merged)
+                }
+            } else if is_world_datapacks(level, "{path}/datapacks") {
+                if let kept = self.names_in("{self.beside(IN_SERVER)}/{path}") {
+                    if kept.contains("datapacks") {
+                        var merged = all ?? List<String>()
+                        if not merged.contains("datapacks") { merged.push(String("datapacks")) }
+                        all = some(merged)
+                    }
+                }
+            }
+            return all
         }
         let at = self.inside(path) else return none
         let names = self.names_in(at) else return none
@@ -1280,6 +1328,8 @@ impl Host {
     }
 
     pub fn make_folder(mut self, path: String) -> bool {
+        let is_dp = is_world_datapacks(self.level_name(), path)
+        if is_dp and self.file_info(path) != none { return false }
         let at = self.inside(path) else return false
         // The server makes the ones above it too, which Java's `mkdir` doesn't.
         let above = if let cut = path.find_last("/") { path[..cut].copy() } else { String() }
