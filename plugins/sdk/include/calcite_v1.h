@@ -3444,10 +3444,10 @@ CALCITE_V1_IMPORT("event_cancelled") int32_t calcite_v1_event_cancelled(uint64_t
  * field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once
  * some have spawned. For a built-in event, returns `bad_argument` for a value of the wrong type or
  * out of the field's range, and for an item, alone or in a list, that isn't valid or can't be
- * saved, such as one with no `id`, an unknown one or one with data nested too deeply. A
- * `block_break`'s `drops` can't have a tool with no durability left either. For a plugin event,
- * returns `not_found` for a field its schema doesn't name and `bad_argument` for a value whose NBT
- * tag differs from the field's. (ID 77)
+ * saved, such as one with no `id`, an unknown one or one with data nested too deeply. The `drops`
+ * of `block_break`, `entity_death` or `player_death` can't have a tool with no durability left
+ * either. For a plugin event, returns `not_found` for a field its schema doesn't name and
+ * `bad_argument` for a value whose NBT tag differs from the field's. (ID 77)
  */
 CALCITE_V1_IMPORT("event_set_field") int32_t calcite_v1_event_set_field(uint64_t ctx, const uint8_t* field_ptr, size_t field_len, const uint8_t* value_ptr, size_t value_len);
 /* Defines a plugin event other plugins can subscribe to. An event keeps its ID across the plugin's
