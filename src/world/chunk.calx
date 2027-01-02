@@ -1026,6 +1026,11 @@ impl Section {
         return self.block_container.to_paletted()
     }
 
+    /// The one state it holds, or none where its palette has room for more.
+    pub fn uniform_state(self) -> u32? {
+        return if self.block_container.bits() == 0 { some(self.block_container.get_index(0)) } else { none }
+    }
+
     pub fn biomes(self) -> BiomeContainer {
         return self.biome_container.copy()
     }
@@ -1268,10 +1273,71 @@ const FAKE_BOX_I: i32 = 16 + 2 * (FAKE_REACH + 1)
 const FAKE_BOX: usize = usize.wrap(FAKE_BOX_I)
 const FAKE_ROW: u32 = (1u32 << u32.wrap(FAKE_BOX_I)) - 1u32
 
+/// A template a stage places: where, turned and mirrored as its settings have it, with how much of
+/// it is kept and the seed of what it draws (CAL-2663).
+pub struct TemplateEdit {
+    pub id: String
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub rotation: i32
+    pub mirror: i32
+    pub integrity: f32
+    pub seed: i64
+    pub entities: bool = true
+}
+
+/// What a worldgen provider's stage asks for besides its chunk's sections, done in the order it
+/// asked once they're set (CAL-2663).
+pub enum RegionEdit {
+    /// A block's state set at x, y, z with `setBlock`'s flags, in the nine chunks about the chunk.
+    Block(i32, i32, i32, u32, i32)
+    /// A tick of the block, by its registry ID, at x, y, z with its priority.
+    BlockTick(u32, i32, i32, i32, i32)
+    /// A tick of the fluid, by its registry ID, at x, y, z.
+    FluidTick(u32, i32, i32, i32)
+    /// The placed feature, or else the feature, of the ID at x, y, z, its random of the seed.
+    Feature(String, i32, i32, i32, i64)
+    Template(TemplateEdit)
+    /// What vanilla decorates the chunk with: its structures' pieces, `DECORATE_STRUCTURES`, and
+    /// its biomes' features, `DECORATE_FEATURES`.
+    Vanilla(u32)
+    /// A start of the structure of the ID in the chunk, in any biome where that's so.
+    Start(String, bool)
+}
+
+/// How many a stage may ask for.
+pub const MAX_REGION_EDITS: usize = 262144
+
+pub const DECORATE_STRUCTURES: u32 = 1
+pub const DECORATE_FEATURES: u32 = 2
+
 pub struct TerrainEdits {
     pub heights: List<(i32, List<i32>)> = []
+    /// A bit for each kind in `heights` a whole generator gave, or had from inside it. Only the calls
+    /// around it in the same stage read it, so a recording hasn't got it.
+    pub owned: u32 = 0
     pub entities: List<Tag> = []
     pub block_entities: List<Tag> = []
+    pub ops: List<RegionEdit> = []
+}
+
+impl TerrainEdits {
+    pub fn is_empty(self) -> bool {
+        return self.heights.is_empty() and self.entities.is_empty() and self.block_entities.is_empty() and self.ops.is_empty()
+    }
+
+    /// Adds what a later stage or an outer provider made: its heightmaps in place of the same
+    /// ones here, and the rest after what's here.
+    pub fn merge(mut self, later: TerrainEdits) {
+        for (kind, heights) in later.heights {
+            if let old = self.heights.position(|entry| entry.0 == kind) { _ = self.heights.remove(old) }
+            self.heights.push((kind, heights.copy()))
+        }
+        self.entities.extend(later.entities.copy())
+        self.block_entities.extend(later.block_entities.copy())
+        self.ops.extend(later.ops.copy())
+    }
 }
 
 // A bit for each group of 64 blocks, four rows along x one after another in z, from the
@@ -2407,6 +2473,53 @@ impl Chunk {
             some(s) => s.value.copy(),
             none => panic("section {index} is neither a chunk's own nor shared"),
         }
+    }
+
+    /// How many blocks of the section at `index`, from the bottom, aren't air.
+    @track_caller
+    pub fn section_non_empty(self, index: usize) -> i32 {
+        let p = self.place[index]
+        if p != SHARED {
+            return self.mine[usize(p)].non_empty_count
+        }
+        return match self.kept[index] {
+            some(s) => s.value.non_empty_count,
+            none => panic("section {index} is neither a chunk's own nor shared"),
+        }
+    }
+
+    /// The one block state of the section at `index`, or none where it holds more than one.
+    @track_caller
+    pub fn section_uniform(self, index: usize) -> u32? {
+        let p = self.place[index]
+        if p != SHARED {
+            return self.mine[usize(p)].uniform_state()
+        }
+        return match self.kept[index] {
+            some(s) => s.value.uniform_state(),
+            none => panic("section {index} is neither a chunk's own nor shared"),
+        }
+    }
+
+    /// Fills `out`, which is empty, with the block states of the section at `index`, the state at
+    /// `x`, `y`, `z` at `(y * 16 + z) * 16 + x`.
+    @track_caller
+    pub fn section_states_into(self, index: usize, out: mut List<u32>) {
+        let p = self.place[index]
+        if p != SHARED {
+            self.mine[usize(p)].block_container.values_into(mut out)
+            return
+        }
+        match self.kept[index] {
+            some(s) => s.value.block_container.values_into(mut out),
+            none => panic("section {index} is neither a chunk's own nor shared"),
+        }
+    }
+
+    /// Whether the section at `index` holds the same blocks as the one there in `other`.
+    @track_caller
+    pub fn section_blocks_same(self, index: usize, other: Chunk) -> bool {
+        return self.section(index).block_container.same_as(other.section(index).block_container)
     }
 
     /// The block states of the section at `index`, from the bottom, as `section(index).states()`

@@ -712,10 +712,21 @@ Trinn i chunkgenereringen som en leverandør for verdensgenerering kan erstatte 
 | `structure_starts` | 0 | Plasserer startpunkter for strukturer. |
 | `biomes` | 1 | Fyller biombufferne. |
 | `terrain` | 2 | Fyller bufferne for blokktilstander med grunnterrenget. |
-| `surface_and_carvers` | 3 | Bruker de sammenslåtte overflatereglene og graver ut huler og raviner. Verdien 4 er ikke et eget trinn. |
+| `surface_and_carvers` | 3 | Bruker overflatereglene og graver ut huler og raviner. Når `carvers` er reservert, graver det ikke ut noe. Verdiene 4, 7, 8 og 10 er ikke trinn. |
 | `features` | 5 | Plasserer features og strukturdeler. |
 | `initial_mobs` | 6 | Spawner de første mobene i chunken. Et lag kan beholde eller stanse vanillas spawning og legge til entiteter, men kan verken lese eller endre mobene fra vanilla. |
 | `complete` | 9 | Lager en uavhengig chunk fra luft, med biomer og terrengdetaljer. Calcite beregner høydekart. Verktøyene hopper over den første spawningen i vanilla og sammenligner entitetene fra generatoren. Bare i generatorverktøyene. |
+| `carvers` | 11 | Graver ut huler og raviner. Kjører bare atskilt fra `surface_and_carvers` når trinnet er reservert. |
+
+### VanillaPart
+
+Det et trinn i verdensgenereringen kan få vanilla til å plassere rundt sitt eget arbeid. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `structures` | 1 | Delene av strukturene som når inn i chunken. |
+| `features` | 2 | Features fra biomene i chunken. |
+| `carvers` | 4 | Huler og raviner, bare i `surface_and_carvers`. |
 
 ### PathType
 
@@ -1457,6 +1468,19 @@ En hel chunkseksjon på 16 × 16 × 16 med kjøretids-ID-er for blokktilstander 
 | `biomes` | `u32[64]` | 16384 | Kjøretids-ID-er for biomer per celle på 4 × 4 × 4, på indeks `(y * 4 + z) * 4 + x`. |
 | `non_air` | `u32` | 16640 | Antall tilstander som ikke er luft. Ved skriving teller hosten på nytt. |
 | `reserved` | `u32` | 16644 | Null. |
+
+### ClimatePoint
+
+Verdiene vanilla velger biom ut fra. 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | Temperatur. |
+| `humidity` | `f64` | 8 | Luftfuktighet. |
+| `continentalness` | `f64` | 16 | Kontinentalitet, lavere til havs og høyere i innlandet. |
+| `erosion` | `f64` | 24 | Erosjon, høyere der landet er flatere. |
+| `depth` | `f64` | 32 | Dybde under overflaten. |
+| `weirdness` | `f64` | 40 | Weirdness, som velger varianter av biomer. |
 
 ### StageInfo
 

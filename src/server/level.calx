@@ -238,6 +238,7 @@ import worldgen.locate.{BiomeAsk, KnownStart, LevelStarts, Nearest, Reach, Saved
 import worldgen.references.{ChunkBitset, StartsCame}
 import worldgen.region.{BlockEntity, Placing, RegionChunk, Tick, even_layers, light_value as region_light_value}
 import worldgen.pieces.{LateStarts, StartPatch, with_late_pieces}
+import worldgen.kept_data.{Kept as KeptRecord}
 import worldgen.scheduler.{Generator, Saved, WholeChunk}
 import worldgen.shapes.{Shape, edge_faces, is_in_playlist_mode, mossy_topper, update_from_neighbours, update_shape}
 import worldgen.survive.{Env, can_survive, collision_full_at, facing_of, scaffolding_distance}
@@ -28897,9 +28898,9 @@ impl Level {
     }
 
     // A refill can drop the ticket before the next entity visibility pass.
-    pub fn take_pregen_entities(mut self, k: i64) -> List<Tag> {
+    pub fn take_pregen_entities(mut self, k: i64, records: bool) -> List<Tag> {
         if self.columns.rests.has_entities(k) and self.bulk_pregen_only(k) and self.full_now(k) {
-            let out = self.columns.rests.take_entities(k)
+            let out = if records { self.columns.rests.take_entities(k) } else { self.columns.rests.take_entities_alone(k) }
             if not out.is_empty() and self.whole(k) {
                 self.marked_unsaved(k)
             }
@@ -31352,12 +31353,14 @@ impl Level {
     /// Replaying, has its generator make each chunk's terrain as the recording's generator did
     /// with the providers selected for the dimension, `ids`, from what the log hands
     /// `take_terrain`, as a replay runs no provider (CAL-1689). Nothing, where the level makes no
-    /// terrain or its generator's made already.
-    pub fn replay_terrain(mut self, ids: own List<String>) {
+    /// terrain or its generator's made already. `owned` has a bit for each stage a whole
+    /// generator owns, `PluginHost.owned_stages`, and `carvers` is whether the carvers were a
+    /// stage of their own, `PluginHost.carvers_claimed` (CAL-2663).
+    pub fn replay_terrain(mut self, ids: own List<String>, owned: u32 = 0, carvers: bool = false) {
         if self.generator != none { return }
         let tape = TerrainTape.new()
         if let setup = mut self.gen {
-            setup.terrain_hook = some(TerrainHook.new(ReplayTerrain.new(tape.copy())))
+            setup.terrain_hook = some(TerrainHook.new(ReplayTerrain.new(tape.copy(), owned, carvers)))
         } else {
             return
         }
@@ -36265,11 +36268,28 @@ impl Level {
         }
     }
 
+    /// What worldgen providers kept with the chunks that may come to be full at the next ask,
+    /// taken out of their rests (CAL-2663).
+    pub fn take_kept_records(mut self) -> List<(ChunkPos, List<KeptRecord>)> {
+        var out = List<(ChunkPos, List<KeptRecord>)>()
+        for k in self.full_maybe.copy() {
+            if not self.columns.rests.has_entities(k) or not self.full_now(k) { continue }
+            let kept = self.columns.rests.take_kept(k)
+            if not kept.is_empty() { out.push((unpacked(k), kept)) }
+        }
+        return out
+    }
+
+    /// What providers kept with the chunk at `pos` was taken from it: it's saved without that, or
+    /// reading it again would put it in place of what the plugin has made of it since (CAL-2663).
+    pub fn kept_taken(mut self, pos: ChunkPos) { self.mark_unsaved(pos.pack()) }
+
     /// The entities the chunk at `pos` had till it came to be full, those its generation made,
-    /// taken out of its rest to come into the level, `postLoadProtoChunk` (D588).
-    pub fn take_world_entities(mut self, pos: ChunkPos) -> List<Tag> {
+    /// taken out of its rest to come into the level, `postLoadProtoChunk` (D588). What worldgen
+    /// providers kept with it comes too where `records`, and else stays with the chunk (CAL-2663).
+    pub fn take_world_entities(mut self, pos: ChunkPos, records: bool) -> List<Tag> {
         let k = pos.pack()
-        let out = self.columns.rests.take_entities(k)
+        let out = if records { self.columns.rests.take_entities(k) } else { self.columns.rests.take_entities_alone(k) }
         if not out.is_empty() and self.whole(k) {
             self.marked_unsaved(k)
         }
@@ -36784,7 +36804,7 @@ fn take_world_entities_marks_chunk_unsaved() {
     let saved = SavedChunk { chunk: chunk.into_shared(), sources: none, sky: [], block: [], lighted: true, whole: true, fresh: false, rest: some(PackedRest.of(rest)) }
     level.put_column_body(k, Body.Saved(saved))
     assert(not level.unsaved.contains(k))
-    let taken = level.take_world_entities(pos)
+    let taken = level.take_world_entities(pos, true)
     assert(taken.len() == 1, "take_world_entities must return the chunk's pre-full entity")
     assert(level.unsaved.contains(k), "taking pre-full entities must mark the chunk unsaved so it re-saves as full")
     assert(not level.columns.rests.has_entities(k), "rest must have no entities left after take_world_entities")

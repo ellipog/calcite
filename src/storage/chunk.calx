@@ -28,6 +28,7 @@ import world.block_entity_updates.{loaded_crafter, loaded_gateway}
 import world.vault.{loaded_vault}
 import world.chunk.{AIR_STATE, BlockStates, Chunk, Section}
 import world.pos.{ChunkPos}
+import worldgen.kept_data.{Kept, is_kept, kept_tag, only_kept, take_kept}
 import world.states.{StateCodec}
 
 extern "C" fn memcpy(to: *u8, from: *const u8, n: usize) -> *u8
@@ -2290,6 +2291,19 @@ fn packed_rest_with_entities_sets_has_entities() {
 }
 
 @test
+fn a_rest_keeps_records_as_its_entities_are_taken() {
+    let mob = Tag.Compound(JavaHashMap<String, Tag>())
+    let record = kept_tag(Kept { plugin: String("ridge"), key: String("k"), value: Tag.Int(1) })
+    var store = RestStore {}
+    store.put(1i64, PackedRest.of(ChunkRest.empty(24)).with_entities([mob.copy(), record.copy(), mob.copy()]))
+    for left in [2usize, 0] {
+        assert(store.take_entities_alone(1i64).len() == left and store.has_entities(1i64), "{left} entities, and the record stays")
+    }
+    let kept = store.take_kept(1i64)
+    assert(kept.len() == 1 and kept[0].value == Tag.Int(1) and not store.has_entities(1i64), "the record's handed over then")
+}
+
+@test
 fn fast_skip_payload_deep_nesting() {
     // 100 nested compounds (> 64 fixed stack frames, <= MAX_DEPTH) must skip cleanly without recursion.
     var deep = List<u8>()
@@ -2547,6 +2561,42 @@ impl RestStore {
         self.loose += taken - 1
         self.tidy()
         return out
+    }
+
+    /// Takes the records worldgen providers kept with the chunk at `k` out from among its rest's
+    /// entities, which stay (CAL-2663).
+    pub fn take_kept(mut self, k: i64) -> List<Kept> {
+        if not self.entity_keys.contains(k) { return List<Kept>() }
+        let (span, _) = self.spans.get(k) else return List<Kept>()
+        let held = self.raw_span(span)
+        if not entities_in(held, 0, held.len()).any(|t| is_kept(t)) { return List<Kept>() }
+        var entities = self.take_entities(k)
+        let kept = take_kept(mut entities)
+        if not entities.is_empty() { self.put_back(k, entities) }
+        return kept
+    }
+
+    /// `take_entities`, with those records left in the rest (CAL-2663).
+    pub fn take_entities_alone(mut self, k: i64) -> List<Tag> {
+        var entities = self.take_entities(k)
+        let kept = only_kept(entities)
+        if kept.is_empty() { return entities }
+        self.put_back(k, kept)
+        entities.retain(|t| not is_kept(t))
+        return entities
+    }
+
+    // Gives the chunk at `k`'s rest `entities` once `take_entities` has taken what it had.
+    fn put_back(mut self, k: i64, entities: List<Tag>) {
+        // Its rest ends with the byte for none now, which they take the place of.
+        let (cut, serial) = self.spans.get(k)!
+        var raw = self.raw_span(cut)
+        _ = raw.pop()
+        put_entities(mut raw, entities)
+        self.loose += usize.wrap(cut & SPAN_LEN_MASK)
+        self.append_rest(k, raw, serial)
+        self.entity_keys.insert(k)
+        self.tidy()
     }
 
     /// The block and fluid ticks the chunk at `k`'s rest has, if it has one, which come first in
@@ -5065,6 +5115,19 @@ impl ChunkData {
                 put_entry(mut out, "entities", entities)
             }
             if record { spans.push(("entities", out.len())) }
+        } else {
+            // One that left before it was full in the world has what plugins kept with it still, and
+            // has nowhere else to keep it (CAL-2663).
+            var left = List<Tag>()
+            if let pr = self.raw_rest {
+                left = only_kept(entities_in(pr.bytes, 0, pr.bytes.len()))
+            } else if let Tag.List(all) = entities {
+                left = only_kept(all)
+            }
+            if not left.is_empty() {
+                put_entry(mut out, "entities", Tag.List(left))
+                if record { spans.push(("entities", out.len())) }
+            }
         }
         if let u = self.upgrade.take() {
             if not u.is_empty() {
@@ -5191,6 +5254,9 @@ impl ChunkData {
         root.insert("block_entities", Tag.List(me.block_entities))
         if me.status != format.full_status {
             root.insert("entities", Tag.List(me.entities))
+        } else {
+            let left = only_kept(me.entities)
+            if not left.is_empty() { root.insert("entities", Tag.List(left)) }
         }
         root.insert("block_ticks", ticks_tag(me.block_ticks, format.states.blocks))
         root.insert("fluid_ticks", ticks_tag(me.fluid_ticks, format.fluids))

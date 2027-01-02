@@ -422,7 +422,7 @@ Cada provedor indica o recurso de que precisa. Um plugin pode verificar um recur
 
 | Provedor | Recurso | Ops | O que cobre |
 | --- | --- | --- | --- |
-| `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure`, 3 `init`, 4 `shutdown` | A geração de chunks de uma dimensão, inteira ou por estágio. Veja [Geração de mundo](worldgen.md). |
+| `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure`, 3 `init`, 4 `shutdown`, 5 `locate_biome`, 6 `base_height` | A geração de chunks de uma dimensão, inteira ou por estágio. Veja [Geração de mundo](worldgen.md). |
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | As ops antigas de armazenamento de chunks inteiros, que não podem ser reivindicadas. Em vez disso, um plugin oferece o armazenamento de um mundo com `storage_claim`. Os arquivos do armazenamento aceitam `storage_file_read_at`, `storage_file_write_at` e `storage_file_size`. `storage_current_handle` retorna o identificador do armazenamento em qualquer chamada de armazenamento. Veja [armazenamento de chunks](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A IA de um tipo de mob, em uma fase somente leitura e uma fase de alteração, e as metas que os plugins adicionam. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Buscas de caminho e custos de nós para mobs. |

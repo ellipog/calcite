@@ -132,7 +132,7 @@ import plugin.host.{CONTAINER_ANSWERS_MINOR, Fare, LATE_USES_MINOR, PacketFx, SO
 import plugin.host.{InventoryChange, InventoryDrop, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, damaged_item_receipts, item_sequence, player_slot_id}
 import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentDirectory, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
 import plugin.abi_v1.{BLOCK_CHECK_SUFFOCATES, BLOCK_CHECK_SURVIVES, BlockBox, BlockConditions, BlockPos as PluginBlockPos, BlockSignals, ChunkSection, BLOCK_UPDATE_CLIENTS, REGISTRY_BIOME}
-import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
+import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_LOCATE_BIOME, WORLDGEN_SPAWN}
 import plugin.abi_v1.{CALL_KIND_PROVIDER, HANDLE_PROVIDER, PROVIDER_AUTH_OP_LOGIN, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_GOAL, PROVIDER_MOB_AI_OP_SENSE}
 import plugin.isolation.{Clocked, MAX_CONNECTION_HEAPS, SPARE_CONNECTION_HEAPS, tick_cutoff_ns}
 import plugin.stats.{NO_PLUGIN, PluginRow, PluginTick, SLOT_COMMAND, SLOT_MOB_ACT, SLOT_MOB_GOAL, SLOT_MOB_SENSE, SLOT_RPC, SLOT_SUGGEST, slot_name as plugin_slot_name}
@@ -487,6 +487,7 @@ import worldgen.providers.{GenContext, IntProvider}
 import worldgen.facts.{BlockSet, DOWN, EMPTY_FLUID, Facts, LAVA_FLUID, NORTH, SOUTH, UP, WATER_FLUID, direction_name, direction_named, opposite, step_x, step_y, step_z}
 import worldgen.end.{Spike, fight_gateway_at, level_spikes, spike_blocks, spike_tops}
 import worldgen.interval.{Thrown}
+import worldgen.kept_data.{Kept as KeptRecord, take_kept}
 import worldgen.locate.{BiomeAsk, Nearest, Reach, Wanted as Sought}
 import worldgen.survive.{Env, can_survive, collision_empty_at, facing_of, sturdy_at, suffocating_at}
 import worldgen.portal_shape.{find_any_shape}
@@ -19891,10 +19892,14 @@ impl Network {
             let made = context else return
             let jobs = all_jobs[d].take()
             var ids: List<String>? = none
+            var owned = 0u32
+            var carvers = false
             if self.link.replaying() {
                 if let driver = mut self.driver.value {
                     if let setup = self.world.dims[d].gen.copy() ?? self.world.dims[d].place_gen.copy() {
                         ids = driver.host.replay_terrain(d, self.world.dims.len(), self.world.dims[d].type_id, setup.seed, setup.min_y, setup.height)
+                        owned = driver.host.owned_stages(d)
+                        carvers = driver.host.carvers_claimed(d)
                         if ids != none and self.world.dims[d].gen == none {
                             var flat = setup
                             flat.structures = self.structures_on
@@ -19923,7 +19928,7 @@ impl Network {
             // Replaying, the level's generator makes each chunk's terrain as the recording's
             // providers did, from what the log hands it, as a replay runs none (CAL-1689).
             if let selected = ids {
-                self.levels[d].replay_terrain(selected)
+                self.levels[d].replay_terrain(selected, owned, carvers)
             }
         }
         // Terrain providers' records hold plugins' block states by number, so a recording with
@@ -20085,6 +20090,9 @@ impl Network {
     fn save_plugin_types(mut self) {
         if let saving = mut self.saving {
             saving.tick = u64.wrap(self.world.game_time)
+            // The chunks taken before this tick may be written once it's saved, and what plugins kept
+            // with them is in their data alone by then (CAL-2663).
+            if let d = mut self.driver.value { d.host.flush_services(mut saving) }
             saving.save(Save.Data(plugin_types_id(), self.world.plugin_types.pack()))
             self.world.plugin_types.dirty = false
         }
@@ -21935,7 +21943,7 @@ impl Network {
                 // A refill can release these chunks before their next visibility pass.
                 var structures = List<(i64, List<Tag>)>()
                 for k in ready {
-                    let tags = self.levels[d].take_pregen_entities(k)
+                    let tags = self.levels[d].take_pregen_entities(k, self.takes_records())
                     if not tags.is_empty() {
                         structures.push((k, tags))
                     }
@@ -49672,6 +49680,8 @@ impl Network {
         var entity_jobs: EntityJobs? = none
         var poi_jobs: EntityJobs? = none
         var replay_targets: List<String>? = none
+        var replay_owned = 0u32
+        var replay_carvers = false
         let context = dim.context.copy()
         var checkpoint: ProviderCheckpoint? = none
         if let pinned = stores {
@@ -49728,6 +49738,8 @@ impl Network {
                 let gen = dim.gen.copy()!
                 if self.link.replaying() {
                     replay_targets = driver.host.replay_terrain(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height)
+                    replay_owned = driver.host.owned_stages(d)
+                    replay_carvers = driver.host.carvers_claimed(d)
                 } else if let jobs = mut store_jobs {
                     if let hook = driver.host.terrain_hook(d, d + 1, dim.type_id, world_seed, gen.min_y, gen.height) {
                         jobs.read_terrain(driver.host.terrain_registries())
@@ -49743,7 +49755,7 @@ impl Network {
             level.open(store_jobs, c.copy(), dim.gen.copy(), self.link.replay_old_saves())
             level.place_with(dim.place_gen.copy())
             if self.link.replaying() { level.light_as_recorded() }
-            if let targets = replay_targets { level.replay_terrain(targets) }
+            if let targets = replay_targets { level.replay_terrain(targets, replay_owned, replay_carvers) }
         }
         let format = if let registries = self.world.registries {
             match PoiFormat.new(registries.value) { ok(f) => some(f), err(_) => none }
@@ -104239,8 +104251,13 @@ impl Network {
             return
         }
         var pending = batch
+        for held in mut pending {
+            let kept = take_kept(mut held.1)
+            self.keep_records(d, ChunkPos { x: i32.wrap(held.0), z: i32.wrap(held.0 >> 32) }, kept)
+        }
         var es = self.take_entities(d)
         while let (k, tags) = pending.pop() {
+            if tags.is_empty() { continue }
             if let previous = es.pregen_structures.remove(k) {
                 var combined = previous
                 combined.extend(tags)
@@ -104858,13 +104875,42 @@ impl Network {
         }
     }
 
-    fn add_world_entities_tags(mut self, d: usize, pos: ChunkPos, tags: List<Tag>) {
-        if tags.is_empty() {
+    // Makes what worldgen providers kept with the chunk at `pos` of the level `d` their plugins'
+    // own data of it (CAL-2663). A replay runs no plugin that could read it.
+    fn keep_records(mut self, d: usize, pos: ChunkPos, kept: List<KeptRecord>) {
+        if kept.is_empty() { return }
+        self.levels[d].kept_taken(pos)
+        if self.link.replaying() { return }
+        let name = self.world.dims[d].id.to_string()
+        var problems = List<String>()
+        if let driver = mut self.driver.value { problems = driver.host.keep_records(name, pos.x, pos.z, kept) }
+        for problem in problems { self.logs.push(Entry.warn(problem.copy())) }
+    }
+
+    // Whether what plugins kept with chunks can become their own data here. It stays with the chunks
+    // where it can't, for when their plugins are back.
+    fn takes_records(self) -> bool {
+        let driver = self.driver.value else return false
+        return driver.host.takes_records()
+    }
+
+    // Whether a plugin's worldgen provider makes chunks of the level `d` here.
+    fn generates(self, d: usize) -> bool {
+        let driver = self.driver.value else return false
+        return driver.host.generates(d) and not self.link.replaying()
+    }
+
+    fn add_world_entities_tags(mut self, d: usize, pos: ChunkPos, tags: own List<Tag>) {
+        // One a plugin's since been taken from has them here still.
+        var entities = tags
+        let kept = take_kept(mut entities)
+        self.keep_records(d, pos, kept)
+        if entities.is_empty() {
             return
         }
         var lines = List<Entry>()
         var uuids = List<(i64, i64)>()
-        for tag in tags {
+        for tag in entities {
             let Tag.Compound(m) = tag else continue
             var data = m.copy()
             if let b = self.entity_base() {
@@ -105191,6 +105237,10 @@ impl Network {
                 self.pair_opened(d, pos)
             }
         }
+        // What plugins kept with chunks is theirs to read by the time they're told of them.
+        if self.generates(d) and self.takes_records() {
+            for (pos, kept) in self.levels[d].take_kept_records() { self.keep_records(d, pos, kept) }
+        }
         let changes = if self.loading_for_plugin {
             var late = self.late_loads.copy()
             let changes = self.levels[d].take_full_changes_with(true, |_here, pos, fresh| late.push((d, pos, fresh)))
@@ -105328,7 +105378,7 @@ impl Network {
                         }
                     }
                     var world_tags = es.pregen_structures.remove(k) ?? List<Tag>()
-                    let rest_tags = self.levels[d].take_world_entities(pos)
+                    let rest_tags = self.levels[d].take_world_entities(pos, self.takes_records())
                     if world_tags.is_empty() {
                         world_tags = rest_tags
                     } else if not rest_tags.is_empty() {
@@ -157068,6 +157118,24 @@ impl Network {
         return "{id}"
     }
 
+    // The names of the structure `key`, or of a tag's where `tag`, as the registries have them,
+    // for a generator's own lookup (CAL-2663).
+    fn structure_names(self, key: Identifier, tag: bool) -> List<String> {
+        if not tag { return [key.to_string()] }
+        var out = List<String>()
+        if let r = self.world.registries {
+            if let at = r.value.find_world(String("worldgen/structure")) {
+                for t in r.value.world[at].tags {
+                    if t.name.namespace != key.namespace or t.name.path != key.path { continue }
+                    for id in t.values {
+                        if id >= 0 and usize.wrap(id) < r.value.world[at].entries.len() { out.push(r.value.world[at].entries[usize.wrap(id)].to_string()) }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     // What `a` is for, as the generator's thread searches for it in its dimension: the biomes, in
     // its height (D601), or the structures.
     fn sought(self, a: Locating) -> Sought {
@@ -157079,18 +157147,23 @@ impl Network {
 
     fn provider_locate(mut self, a: Locating) -> LocateAnswer {
         let key = if a.tag { "#{a.key.to_string()}" } else { a.key.to_string() }
-        let asked = LocateRequest { dim: a.dim, structure: key.copy(), from: BlockPos { x: a.x, y: a.y, z: a.z } }
+        // A biome's name could be a structure's too, so the log has which it was (CAL-2663).
+        let logged = if a.biome { "biome {key}" } else { key.copy() }
+        let asked = LocateRequest { dim: a.dim, structure: logged, from: BlockPos { x: a.x, y: a.y, z: a.z } }
+        let op = if a.biome { WORLDGEN_LOCATE_BIOME } else { WORLDGEN_LOCATE }
+        let names = if a.biome { a.biomes.map(|id| self.biome_name(id)) } else { self.structure_names(a.key, a.tag) }
         var live: LocateAnswer? = none
         if not self.link.replaying() {
             if let driver = mut self.driver.value {
                 let world = if a.dim < self.world.dims.len() { self.dynamic_handles.get(a.dim) ?? AbiHandle.make(HANDLE_WORLD, u32.wrap(a.dim), 1).raw } else { 0 }
                 let seed = if a.dim < self.world.dims.len() and self.world.dims[a.dim].gen != none { self.world.dims[a.dim].gen!.seed } else { self.world.seed }
                 var fields = JavaHashMap<String, Tag>()
-                fields.insert("structure", Tag.Str(key.copy()))
+                if not a.biome { fields.insert("structure", Tag.Str(key.copy())) }
+                fields.insert(if a.biome { "biomes" } else { "structures" }, Tag.List(names.map(|name| Tag.Str(name.copy()))))
                 fields.insert("from", Tag.IntArray([a.x, a.y, a.z]))
                 var args = List<u8>()
                 if let ok = Tag.Compound(fields).write_any(mut args) {
-                    if let out = driver.host.worldgen_position(world, WORLDGEN_LOCATE, seed, args) {
+                    if let out = driver.host.worldgen_position(world, op, seed, args) {
                         live = some(LocateAnswer.Vanilla)
                         if out.fault == none and out.code() >= 0 {
                             if out.output.is_empty() {
@@ -157130,16 +157203,16 @@ impl Network {
                 }
                 continue
             }
-            if not a.biome {
-                let found: Nearest? = match self.provider_locate(a) {
-                    LocateAnswer.Vanilla => none,
-                    LocateAnswer.Missing => some(Nearest { placed: true }),
-                    LocateAnswer.Found(pos) => some(Nearest { placed: true, at: some((pos.x, pos.y, pos.z)), structure: a.key.to_string() }),
-                }
-                if let result = found {
-                    if let distance = try self.located(mut a, result) { return distance }
-                    continue
-                }
+            // A biome a generator hasn't got is looked for in the next dimension, as one the
+            // dimension's own hasn't is.
+            let given: Nearest? = match self.provider_locate(a) {
+                LocateAnswer.Vanilla => none,
+                LocateAnswer.Missing => some(Nearest { placed: not a.biome }),
+                LocateAnswer.Found(pos) => some(Nearest { placed: true, at: some((pos.x, pos.y, pos.z)), structure: a.key.to_string(), biome: if a.biomes.len() == 1 { a.biomes[0] } else { -1 } }),
+            }
+            if let result = given {
+                if let distance = try self.located(mut a, result) { return distance }
+                continue
             }
             var came: LocateCame? = none
             if a.source.callback == 0 {
@@ -157330,7 +157403,8 @@ impl Network {
             fail Failure.alone(Component.translatable("commands.locate.{kind}.not_found", [Component.literal(shown)]))
         }
         let which = if ask.biome { self.biome_name(found.biome) } else { found.structure.copy() }
-        var name = if ask.tag { "{shown} ({which})" } else { shown.copy() }
+        // Which of a tag's biomes a plugin found isn't known.
+        var name = if ask.tag and not (ask.biome and found.biome < 0) { "{shown} ({which})" } else { shown.copy() }
         let up = if ask.biome { "{fy}" } else { String("~") }
         var tp = "tp @s {fx} {up} {fz}"
         if ask.dim != ask.source.dim {

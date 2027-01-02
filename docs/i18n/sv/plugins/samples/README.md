@@ -69,6 +69,7 @@ Bygg från `live_showcase/` med `calx build --plugin --release live_showcase.cal
 ## Exempel på världsgenerering och mobb-AI/strid {#world-generation-and-mob-aicombat-showcases}
 
 - [Världsgenerering](../../../../../plugins/samples/worldgen_showcase/README.md) (på engelska): Ersätt Övervärldens terräng med granitåsar och seedade dioritådror.
+- [Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) (på engelska): Generera hela Övervärlden med eroderade berg, grottor, biom och byar.
 - [Mobb-AI och strid](../../../../../plugins/samples/mob_ai_showcase/README.md) (på engelska): Få zombier att jaga grisar och ta halv skada.
 
 ## Vad skisserna visade {#what-the-drafts-found}

@@ -69,6 +69,7 @@ Bygg i `live_showcase/` med `calx build --plugin --release live_showcase.calx`. 
 ## Eksempler på verdensgenerering, mob-AI og kamp {#world-generation-and-mob-aicombat-showcases}
 
 - [Verdensgenerering](../../../../../plugins/samples/worldgen_showcase/README.md) – Bytt ut terrenget i Oververdenen med granittrygger og årer av dioritt som følger seedet.
+- [Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) – Generer hele Oververdenen med eroderte fjell, huler, biomer og landsbyer.
 - [Mob-AI og kamp](../../../../../plugins/samples/mob_ai_showcase/README.md) – Få zombier til å jakte på griser og ta halv skade.
 
 ## Hva utkastene viste {#what-the-drafts-found}
