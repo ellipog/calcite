@@ -2225,3 +2225,17 @@ Efter konfigurationen, precis före anslutning. Målet är bestämt. Avbryt för
 | `world` | [`handle:world`](README.md#handles) | nej | Inläst målvärld. |
 | `at` | `vec3` | nej | Målposition. |
 | `reason` | `text` | ja | Meddelande vid avbrott. |
+
+## player_advancement_criterion
+
+Innan ett nytt kriterium uppfylls utanför ett direktanrop. Avbrott lämnar framstegen oförändrade.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 139 | 1.190 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelare. |
+| `advancement` | `str` | nej | Framstegets ID. |
+| `criterion` | `str` | nej | Kriteriets namn. |

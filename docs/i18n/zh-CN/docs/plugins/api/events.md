@@ -2225,3 +2225,17 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `world` | [`handle:world`](README.md#handles) | 否 | 已加载的目标世界。 |
 | `at` | `vec3` | 否 | 目标位置。 |
 | `reason` | `text` | 是 | 取消时的断开连接消息。 |
+
+## player_advancement_criterion
+
+在实时调用之外授予新条件之前触发。取消时进度不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 139 | 1.190 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `advancement` | `str` | 否 | 进度 ID。 |
+| `criterion` | `str` | 否 | 条件名称。 |

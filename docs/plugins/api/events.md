@@ -2225,3 +2225,17 @@ After the client finishes configuration, immediately before joining. The destina
 | `world` | [`handle:world`](README.md#handles) | no | The loaded destination world. |
 | `at` | `vec3` | no | The destination position. |
 | `reason` | `text` | yes | The disconnect message if cancelled. |
+
+## player_advancement_criterion
+
+Before a new criterion is granted outside a live plugin call. Cancelling leaves progress unchanged and lets the player earn it later.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 139 | 1.190 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `advancement` | `str` | no | The advancement's registry ID. |
+| `criterion` | `str` | no | The criterion name. |
