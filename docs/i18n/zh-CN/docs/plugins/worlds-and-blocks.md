@@ -192,7 +192,7 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `world_state(world)` | 一个 `WorldState`：时钟的 `time`、所处的天数 `day`、一天的长度 `day_length`、月相 `moon_phase`、难度 `difficulty`，以及表示下雨、打雷、PvP、生物生成等的 `WORLD_FLAG_` 位。 | 世界未加载时返回 `stale_handle`，仍在打开时返回 `pending`，未能打开时返回 `io_error`。句柄不是世界的句柄时返回 `bad_handle`。插件加载期间返回 `wrong_phase`。 |
-| `world_game_rule(world, rule)` | 规则的值，与 `/gamerule` 显示的一致：`true`、`false` 或数字。插件为该世界设置过 `pvp` 和 `spawn_mobs`，或在插件创建的世界中用 `/gamerule` 设置过时，返回该世界自己的值。 | 同上，服务器没有该规则时还会返回 `not_found`。 |
+| `world_game_rule(world, rule)` | 规则的值，与 `/gamerule` 显示的一致：`true`、`false` 或数字。插件为该世界设置过 `pvp`、`spawn_mobs` 或 `natural_health_regeneration`，或在插件创建的世界中用 `/gamerule` 设置过时，返回该世界自己的值。 | 同上，服务器没有该规则时还会返回 `not_found`。 |
 
 两者都已反映同一次调用中通过下面的调用所做的更改，但月相要在新时间应用之后才会变化。`WORLD_FLAG_TIME_RUNNING` 在 `/tick freeze` 期间保持不变。`calcite.worlds` 用它们回答常见的问题：
 
@@ -213,6 +213,8 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | 玩家在该世界中能否互相伤害。 | `stale_handle`。 |
+| `world_set_game_rule(world, "natural_health_regeneration", value)` | 覆盖自然回血规则，空字符串恢复继承。 | `not_found`, `bad_argument` |
+| `world_set_border_effects(world, distance, ticks, buffer, damage)` | 设置警告距离、警告时间、安全距离和每格伤害。 | `bad_argument` |
 | `world_set_spawning(world, enabled)` | 生物是否在该世界中生成。 | `stale_handle`。 |
 | `world_set_difficulty(world, difficulty)` | 0 为和平，1 为简单，2 为普通，3 为困难。 | 其他数字返回 `bad_argument`。 |
 | `world_set_time(world, ticks)` | 设置该世界的默认时钟。此后该世界有自己的时间，在其中运行的 `/time` 也会改变它。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |
@@ -661,6 +663,8 @@ pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! Ab
 
 API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改，例如被破坏的箱子、它散落的物品以及玩家从中捡起的物品。只有当方块、物品和槽位仍然是计划所预期的内容时，它才会更改它们。否则它会报告冲突，什么都不更改。
 
+要[核对状态后恢复](inventories.md#inventory-recovery)，请配对使用 `Recovery.world` 和 `Recovery.set_block`、`Recovery.held` 和 `Recovery.set_held`，或 `Recovery.entity` 和 `Recovery.invert_entity`。请传入完整快照。如果目标尚未加载或无法安全执行逆操作，服务端可以拒绝请求。检查每个方块回执中的 `status` 和 `durability`。不同世界的记录独立提交。
+
 该调用需要 `world_write` 和 `action_audit`（设为 `require-trusted-plugins=true` 时，后者需要管理员[授予](events.md#events-that-need-another-capability)），还需要一个 `"world_restore_result"` 处理函数，结果只会送到那里。请从区域调用中发起它，例如命令或任务。[操作记录事件](events.md#blocks-items-and-inventories)的处理函数无法发起它，因此请用 `data_write` 保存它们的记录，之后再据此构建计划。
 
 计划是一个 NBT 复合标签：
@@ -684,7 +688,7 @@ API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改�
 
 - 方块所在区块未完全加载（`unloaded`），其状态或方块实体不是计划所预期的（`changed`），它带有 `entity` 但其 `state` 没有可接收数据的方块实体（`no_block_entity`），或者被其他插件的区域框拒绝（`guarded`）时，该方块冲突。
 - 该世界中没有该 UUID 的掉落物（`missing`），其物品堆不是 `expect`（`changed`），或者被其他插件的区域框拒绝（`guarded`）时，该物品冲突。已合并到其他物品中、进入漏斗或已消失的物品视为缺失。
-- 玩家不在线（`offline`），或槽位中不是 `expect`（`changed`）时，该槽位冲突。
+- 玩家不在线（`offline`），或槽位中不是 `expect`（`changed`）时，该槽位冲突。玩家 UUID 重复时返回 `ambiguous`。
 
 如果有冲突，服务器什么都不更改。否则它会收回物品、设置槽位，然后按顺序设置方块，每个方块都带上其 `entity`。所有方块都设置完毕后，若 `flags` 含 `BLOCK_UPDATE_NEIGHBORS`，才按同样的顺序通知它们的相邻方块，因此一个方块的消失不会破坏计划要设置的另一个方块，例如活塞头之后的活塞底座。形状更新仍在每个方块设置时进行，因此计划同时移除一个方块和立在它上面的东西时，应先列出上面的东西。无论哪种情况，插件的每个 `"world_restore_result"` 处理函数都会收到一次 `record`（插件的预算已没有剩余时间的处理函数晚一个游戏刻收到），包含：
 
@@ -695,9 +699,11 @@ API 1.5 新增 `world_restore(world, plan)`，用于撤销一组相关的更改�
 | `tick`、`time` | 服务器游戏刻和以毫秒为单位的 Unix 时间。 |
 | `world` | 维度 ID。世界已卸载时省略。 |
 | `outcome` | `"applied"` 或 `"conflict"`。 |
-| `conflicts` | 每个冲突一个复合标签：`kind`（`"block"`、`"item"`、`"slot"` 或 `"world"`）、`index`（它在计划列表中的位置）、`reason`（`"unloaded"`、`"changed"`、`"missing"`、`"offline"`、`"no_block_entity"` 或 `"guarded"`），对于 `changed` 还有 `found`：以文本表示的状态，或找到的方块实体、物品堆或槽位，没有时为空复合标签。成功应用时为空。 |
+| `status` | 从 1.192 起，取值为 `applied`、`partial`、`failed` 或 `conflict`。即使有些行执行失败，旧字段 `outcome` 仍可能为 `applied`。 |
+| `entries`, `failed_count`, `complete` | 条目总数和未成功的条目数，均为 Int。仅在全部成功时，`complete` 才为 Byte 1。 |
+| `conflicts` | 每个冲突一个复合标签：`kind`（`"block"`、`"item"`、`"slot"` 或 `"world"`）、`index`（它在计划列表中的位置）、`reason`（`"unloaded"`、`"changed"`、`"missing"`、`"offline"`、`"ambiguous"`、`"no_block_entity"` 或 `"guarded"`），对于 `changed` 还有 `found`：以文本表示的状态，或找到的方块实体、物品堆或槽位，没有时为空复合标签。成功应用时为空。 |
 | `op` | 成功应用时为会话内的操作编号，与记录的 `op` 来自同一个计数器。 |
-| `failed` | 成功应用时，每个未生效的条目一个复合标签，包含 `kind`、`index` 和值为 `"failed"` 的 `reason`：无法设置数量的物品，或所有方块设置完毕时不是其 `state` 的方块（例如放置时就被点燃的 TNT），或 `entity` 未能载入、或丢失了它给出的物品堆（例如放在容器没有的槽位中）的方块。所有条目都生效时省略。 |
+| `failed` | 成功应用时，每个未生效的条目一个复合标签，包含 `kind`、`index` 和值为 `"failed"` 或 `"not_applied"` 的 `reason`：无法设置数量的物品，或所有方块设置完毕时不是其 `state` 的方块（例如放置时就被点燃的 TNT），或 `entity` 未能载入、或丢失了它给出的物品堆（例如放在容器没有的槽位中）的方块。所有条目都生效时省略。如果扣除物品失败，跳过的行会标明原因 `not_applied`。 |
 | `trimmed` | 记录会超过 1 MiB 的事件上限时为 Byte 1，此时每个冲突的 `found` 都被省略。 |
 
 ```calx
@@ -714,9 +720,11 @@ pub struct Undo {
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
     let Tag.Compound(record) = e.fields.find("record") else return
-    let Tag.String(outcome) = record.find("outcome") else return
+    let Tag.String(status) = record.find("status") else return
+    let Tag.Byte(complete) = record.find("complete") else return
+    let Tag.Int(failures) = record.find("failed_count") else return
     let request: i64? = e.get("request")
-    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0} {status}, complete={complete}, failed={failures}")
 }
 ```
 
@@ -842,11 +850,11 @@ fn lay_out(ctx: RegionCtx) ! AbiError {
 
 用 `read_changes` 分页读取，并在从其 `next` 继续之前先存好每一页，因为继续读取会让服务器丢弃之前的更改。如果 `missed` 不为 0，说明插件读取太慢，已丢失相应数量的更改。`MISSED_UNKNOWN` 不是数量，而是表示所用编号来自旧记录。
 
-每个世界都有自己的更改记录，编号各自独立，且不会存盘。以下情况会开始新的记录：服务器启动（包括热重启）、世界重新加载，以及某个插件开始监视一个此前没有插件监视的世界。使用旧记录中的 `next` 会得到从保存的最旧更改开始的一页，`missed` 为 `MISSED_UNKNOWN`，即使插件之前已经全部读完。重新加载插件不会开始新的记录。`on_unload` 不能读取记录，`"server_stopping"` 也只有具备 `whole_world` 的插件才能读取，因此如果不能有任何丢失，请在 `"tick_end"` 中读到末尾，并随每一页保存其 `waiting` 是否为 0。重启后即可据此判断插件当时是否落后。插件最后一次读取之后、玩家离开和服务器停止期间发生的更改，不会为任何插件保留。
+每个世界都有自己的更改记录，编号各自独立，且不会存盘。以下情况会开始新的记录：服务器启动（包括热重启）、世界重新加载，以及某个插件开始监视一个此前没有插件监视的世界。使用旧记录中的 `next` 会得到从保存的最旧更改开始的一页，`missed` 为 `MISSED_UNKNOWN`，即使插件之前已经全部读完。重新加载插件不会开始新的记录。`"server_stopping"` 仍可读取记录，因此请在那里读到末尾；如果崩溃时也不能有任何丢失，也要在 `"tick_end"` 中读到末尾。`on_unload` 不能读取。请随每一页保存其 `waiting` 是否为 0。重启后即可据此判断插件当时是否落后。插件最后一次读取之后、玩家离开和服务器停止期间发生的更改，不会为任何插件保留。
 
 `Edit` 收集方块并交给 `queue`，由它分摊到多个刻中，并加载所需区块。大型编辑的各部分并行进行，因此每个方块只设置一次。`read_edit` 返回进度，并在结束后返回撤销所需的行。`queue_rows` 应用这些行，并保留之后又变动的方块。如果一次编辑对某些方块设置了两次，且其撤销超过一页，请在上一页的编辑完成后再将下一页加入队列，否则其中一些方块会保持原样。编辑不会在服务器停止后继续。受其他插件的区域框保护的方块计为冲突。从 API 1.31 起，仅在 `stream: true` 时才将这些冲突计入 `refused`，否则该值保持为零。`set_line` 和 `fill` 中每一行向东的方块只占一个方块的空间，`set_biome` 设置生物群系，`add_entity` 和 `remove_entity` 添加和移除实体；撤销时这些都会恢复。含有多种生物群系的单元只会恢复 X、Y、Z 都最小的角上的那一种。如果编辑保留撤销行，但无法写入方块实体的 NBT，就会保留该方块并计入 `failed`。仅在使用 `stream: true` 时，如果撤销行加上 64 字节的页头超过 1 MiB，编辑也会跳过该方块或实体并计为失败。编辑旁边被连带破坏的东西不包含在撤销中，例如被它移除的墙上的火把，或门的另一半。传入 `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`，它们就会保持原样。
 
-`copy_area` 可复制最多 268,435,456 个方块的框，无论远近，包括方块实体数据，并可按要求包括生物群系和实体。完成后用 `read_edit` 读取各行，再用 `paste` 将每一页移动任意距离后粘贴，或先通过 `rows_in` 旋转或筛选。世界中有编辑或复制正在进行时，其中的画和物品展示框缺少墙面也不会掉落，因此可以先于墙面粘贴。一个插件的复制、编辑和撤销行在一个世界中最多占用 64 MiB，空间用尽的会以 `EDIT_STOPPED` 停在那里。使用 `stream: true` 时，如果某一行加上 64 字节的页头超过 1 MiB，复制会在该行之前停止。无论有多少区域框，查询一次都远不到一微秒；监视会让每次方块更改多花一点时间；没有插件监视的世界不会记录任何内容。
+`copy_area` 可复制最多 268,435,456 个方块的框，无论远近，包括方块实体数据，并可按要求包括生物群系和实体。完成后用 `read_edit` 读取各行，再用 `paste` 将每一页移动任意距离后粘贴，或先通过 `rows_in` 旋转或筛选。世界中有编辑或复制正在进行时，其中的画和物品展示框缺少墙面也不会掉落，因此可以先于墙面粘贴。一个插件的复制、编辑和撤销行在一个世界中最多占用 64 MiB，空间用尽的会以 `EDIT_STOPPED` 停在那里；使用 `stream: true` 时则会等待其行被读取。使用 `stream: true` 时，如果某一行加上 64 字节的页头超过 1 MiB，复制会在该行之前停止。无论有多少区域框，查询一次都远不到一微秒；监视会让每次方块更改多花一点时间；没有插件监视的世界不会记录任何内容。
 
 自 API 1.186 起，`preview_feature` 可在指定位置试放一个地物（例如 `minecraft:oak`）而不改变世界，数据包和插件的地物也可以。随后用 `read_edit` 读取，其中的行就是它会放置的方块，再用 `queue_rows` 放置，或用 `paste` 移动或旋转后放置。它们与其他编辑一样遵守其他插件的保护框，也可以撤销；只要该处世界未变，相同的种子就会得到相同的行。`failed` 是该地物会添加的实体数量，这些实体不在行中，方块刻和相邻方块更新也不在其中。如果预览以 `EDIT_STOPPED` 结束，`failed` 为 -1 表示没有这个地物，-2 表示它中途失败。为 0 或更大则是空间不足，行并不完整。每个插件在一个世界中最多可有 64 个预览在等待。
 
@@ -966,6 +974,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - 这种编辑的撤销与其他编辑一样读取和加入队列。
 
 要在撤销操作入队前查看具体改动，请对 `rows_in` 返回的每一行调用 `row.slots()`。每个 `SlotEdit` 都给出槽位、要恢复的物品堆和预期的当前内容。槽位 `-1` 保存方块实体的其他数据。`stack` 为空时会清空槽位。`expect` 为 `none` 时接受任何内容，为 `some([])` 时要求槽位为空。其他类型的行返回空列表。
+
+逐页读取撤销数据时，应完整保留每一行，包括可选的方块实体校验信息。`rows_in` 会把校验信息与 `EditRow.data` 分开。将整行传给 `Edit.row` 即可保留两者。
 
 `/guard_chests` 开始记录，`/give_back` 撤销此后被移动的内容。大型编辑的各部分并行进行，因此多次变化的槽位只设置一次：
 
@@ -1092,7 +1102,7 @@ pub fn paste_house(ctx: GlobalCtx, x: i32, y: i32, z: i32) -> Text ! Text {
 从 API 1.32 起，`Edit.fill_box` 无论大小都只占编辑的一行，因此插件处理十个方块与一千万个方块的工作量相同。`states` 指定可以替换的方块，`mix` 指定要放在那里的方块，由服务器为每个方块做出选择。
 
 - `states` 接受状态 ID 的范围。`states_of` 给出一个方块的全部状态，无论其朝向如何。使用 `except: true` 时，表示除此之外的所有状态。
-- 集合未包含的方块保持不变，也不算冲突，但会计入 `rate`；一个世界中所有编辑合计每刻最多 65,536 个方块。100 × 100 × 100 个方块的框至少需要 16 刻。
+- 集合未包含的方块保持不变，也不算冲突。一个世界中所有编辑合计每刻最多更改 65,536 个方块，编辑保持原样的方块每八个算作其中一个，计入 `rate` 时也是如此。100 × 100 × 100 个方块的框如果全部更改，至少需要 16 刻；如果什么都不更改，则需要 2 刻。
 - `mix` 接受各个状态及其权重。同样的混合和种子每次都会让同一位置得到相同的方块，因此可以分块完成一个区域，也可以重做。
 - `states` 和 `mix` 给出的内容只在调用它们的那个 `Edit` 中有效，用于之后添加的方块、线和框。一次编辑中两者各最多 64 个。
 - 一行中的框最多包含 268,435,456 个方块，更大的框由 `fill_box` 拆分。
@@ -1138,7 +1148,8 @@ pub fn weather_walls(ctx: GlobalCtx) -> Text ! Text {
 
 - 流式传输的各行按方块更改的顺序到来。撤销时从最后一页开始，用 `last_first` 反转每一页，并在前一次编辑完成后再加入队列。
 - 从 `next` 继续读取会告诉服务器你已拥有之前的各行，服务器随后会丢弃它们。这会释放它们在 64 MiB 中占用的部分，因此编辑的撤销可以是任何大小。加入队列时的行在处理完之前仍会计入。如果从服务器仍保留的行之前开始读取，则不会得到任何行，此时 `next` 是它现有的第一行。
-- 插件未保存的行会在服务器停止或崩溃时丢失。如果插件在最后一刻的调用失败，或因[时间用尽](capabilities-and-budgets.md)而被跳过或停止，那一刻的行也会丢失。如果没有人读取，编辑会像其他编辑一样在 64 MiB 处停止；其插件被停用时也会停止。
+- 插件未保存的行会在服务器崩溃时丢失。如果插件在最后一刻的调用失败，或因[时间用尽](capabilities-and-budgets.md)而被跳过或停止，那一刻的行也会丢失。服务器停止之前，可以在 `"server_stopping"` 中读取并保存最后的行。
+- 如果插件落后且 64 MiB 已满，编辑会等待它继续读取，连续 1,200 刻没有空间后停止。如果插件没有剩余的流式行可读，编辑会立即停止；插件被停用时也会停止。当插件的一个流式编辑或复制在某个世界中进行时，它之后加入队列的那些只要剩余空间少于 32 MiB 就会等待，这样插件可以逐个读取。
 - 读取和保存一页会占用插件的时间，除非服务器所有者给得更多，否则每刻为 10 毫秒。一分钟内超出五次的插件会被停用，其流式编辑停在当前位置。与相邻方块不同的方块各占一行，因此请将这类编辑的 `rate` 保持在 8,192 或以下。
 - 服务器因无人在线而暂停时，流式编辑会等待，因为此时没有插件运行。
 - 两次保存的顺序由默认开启的救援日志保证。设置 `rescue-journal=false` 时，崩溃可能留下没有对应行的方块。
@@ -1261,7 +1272,7 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 
 ## 更多方块、区块和世界调用 {#more-about-blocks-chunks-and-worlds}
 
-自 API 1.900 起可用。每个调用的参考页列出它的参数、返回内容和失败情况。
+自 API 1.193 起可用。每个调用的参考页列出它的参数、返回内容和失败情况。
 
 | 调用 | 作用 |
 | --- | --- |

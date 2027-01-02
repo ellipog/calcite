@@ -71,6 +71,7 @@ import std.net.{Address, Conn, Event, Ip, Net, Udp, Waker, resolve}
 import std.net.tls.{Agreed, Error as TlsError, TlsConn, open as tls_open, start as tls_start}
 import std.path
 import std.sqlite.{Value}
+import std.sync.{Lock}
 import std.text.mutf8
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant}
@@ -2300,6 +2301,37 @@ impl IoQueue {
     }
 }
 
+// Keeps the driver thread joinable while leaving `AsyncIo` (and `ServiceHost`, which implements
+// `dyn HostV1`) copyable.
+@handle
+struct DriverSlot {
+    lock: Lock
+    // A `Box<Thread?>` owned by this slot, taken once in `join` or freed in `drop`.
+    thread: u64
+}
+
+impl DriverSlot {
+    fn new(thread: own Thread) -> DriverSlot {
+        unsafe { return DriverSlot { lock: Lock.new("plugin io driver"), thread: u64(Box(some(thread)).into_ptr().addr()) } }
+    }
+
+    fn join(self) {
+        let taken = unsafe {
+            let held = self.lock.take_brief()
+            var slot = usize.wrap(self.thread).to_ptr<Thread?>().to_box()
+            let t = slot.value.take()
+            _ = slot.into_ptr()
+            held.give()
+            t
+        }
+        if let t = taken { t.join() }
+    }
+
+    fn drop(mut self) {
+        unsafe { _ = usize.wrap(self.thread).to_ptr<Thread?>().to_box() }
+    }
+}
+
 /// Every plugin's async operations.
 pub struct AsyncIo {
     // The folder plugins' folders are in, `plugins`.
@@ -2308,6 +2340,7 @@ pub struct AsyncIo {
     count: u32
     replays: bool
     to: Line<Command>?
+    driver: Shared<DriverSlot>? = none
     submitted: u64 = 0
     // One-offs that completed at the last cut, dropped at the next.
     finished: List<u64>
@@ -2697,7 +2730,7 @@ impl AsyncIo {
                 if let ok(w) = n.waker() { waker = some(w) }
             }
             self.to = some(Line { to: commands.sender(), waker: waker })
-            _ = unsafe { Thread.spawn(Driver { commands: commands, trust: self.trust.copy(), net: net, waker: waker }) }
+            self.driver = some(Shared(DriverSlot.new(unsafe { Thread.spawn(Driver { commands: commands, trust: self.trust.copy(), net: net, waker: waker }) })))
         }
         if let t = mut self.to {
             t.send(c)
@@ -3240,6 +3273,12 @@ impl AsyncIo {
         }
     }
 
+    /// Whether operation `h` is a socket, whose results are any number of messages.
+    pub fn streams(self, h: u64) -> bool {
+        let op = self.ops.find(h) else return false
+        return op.socket
+    }
+
     /// Makes `c`'s result current for `async_result` while calling the plugin with `c`.
     pub fn deliver(mut self, c: Completion) {
         if self.ops.contains(c.op) {
@@ -3278,6 +3317,9 @@ impl AsyncIo {
             _ = stopped.wait()
         }
         self.to = none
+        if let slot = self.driver.take() {
+            slot.value.join()
+        }
         // On probation the copies are still the old process's, but for the plugins' assets.
         if self.holding { self.packs.drop_assets() } else { self.packs.clear() }
     }
@@ -3727,15 +3769,19 @@ impl AsyncIo {
     /// a call to hand its plugin, in operation order. Nothing is recorded when nothing is in
     /// flight, so a server whose plugins use no I/O logs nothing. With `only` it's a cut between two ticks
     /// (D2960), of what came for that plugin. The rest stays as it is for the tick's.
-    pub fn cut<T: IoTape>(mut self, tape: mut T, only: String? = none) -> List<Completion> {
+    pub fn cut<T: IoTape>(mut self, tape: mut T, only: String? = none, waiting: List<u64> = []) -> List<Completion> {
         if self.holding { return [] }
         if only == none { self.packs.keep_lock() }
-        var others = List<u64>()
+        var kept = List<u64>()
         for h in self.finished.copy() {
+            if waiting.contains(h) {
+                kept.push(h)
+                continue
+            }
             var gone = false
             if let op = self.ops.find(h) {
                 if not is_of(op, only) {
-                    others.push(h)
+                    kept.push(h)
                     continue
                 }
                 gone = not op.socket or op.ended
@@ -3744,7 +3790,7 @@ impl AsyncIo {
                 _ = self.ops.remove(h)
             }
         }
-        self.finished = others
+        self.finished = kept
         var awaited = List<u64>()
         for h in self.awaited {
             if let op = self.ops.find(h) { if not is_of(op, only) { awaited.push(h) } }
@@ -3837,4 +3883,24 @@ impl AsyncIo {
         }
         return out
     }
+}
+
+@test
+fn stop_joins_driver_thread() {
+    var io = AsyncIo.new(String("unused"), false)
+    var direct: IoQueue? = none
+    assert(io.file(mut direct, "plug", FILE_OP_READ, "none", [], 1).0 == STATUS_OK)
+    assert(io.driver != none, "driver started")
+    assert(io.wait_worker_for_test(), "worker fenced")
+    io.stop()
+    assert(io.driver == none, "driver joined")
+    // Stopping again is a no-op, and starting a second driver joins cleanly too (including across a copy).
+    io.stop()
+    assert(io.file(mut direct, "plug", FILE_OP_READ, "none", [], 2).0 == STATUS_OK)
+    assert(io.driver != none, "driver restarted")
+    assert(io.wait_worker_for_test(), "second worker fenced")
+    var alias = io.copy()
+    io.stop()
+    alias.stop()
+    assert(io.driver == none and alias.driver == none, "second driver joined")
 }

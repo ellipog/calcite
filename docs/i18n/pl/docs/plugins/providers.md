@@ -422,7 +422,7 @@ W tabeli znajdziesz funkcję wymaganą przez każdego dostawcę. Zanim z niej sk
 
 | Dostawca | Wymagana funkcja | Operacje | Zakres |
 | --- | --- | --- | --- |
-| `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure`, 3 `init`, 4 `shutdown` | Generowanie chunków w danym wymiarze w całości lub etapami. Zobacz [Generowanie świata](worldgen.md). |
+| `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure`, 3 `init`, 4 `shutdown`, 5 `locate_biome`, 6 `base_height` | Generowanie chunków w danym wymiarze w całości lub etapami. Zobacz [Generowanie świata](worldgen.md). |
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Starsze operacje zapisu i odczytu całych chunków, których nie można przejąć. Do obsługi przechowywania danych świata użyj `storage_claim`. Pliki magazynu obsługują `storage_file_read_at`, `storage_file_write_at` i `storage_file_size`. Funkcja `storage_current_handle` zwraca uchwyt magazynu przy każdym wywołaniu dotyczącym przechowywania danych. Zobacz [Przechowywanie chunków](../../../../plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | Sztuczna inteligencja danego typu moba z fazą tylko do odczytu i fazą wprowadzania zmian oraz cele dodawane przez wtyczki. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Wyznaczanie ścieżek i koszty węzłów dla mobów. |

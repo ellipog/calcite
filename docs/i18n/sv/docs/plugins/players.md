@@ -360,7 +360,7 @@ Använd en nyckel på högst 128 byte i pluginens namnrymd. Samma nyckel ersätt
 
 ## Poängtavlan, listorna och inställningarna {#the-scoreboard-the-lists-and-the-settings}
 
-De här kräver ett manifest med API 1.900. Ändringarna görs när anropet är klart, och läsningen har dem inte innan dess. Ändringarna hör till den globala instansen, och `access_read` och `server_settings` fungerar även i en region.
+De här kräver ett manifest med API 1.193. Ändringarna görs när anropet är klart, och läsningen har dem inte innan dess. Ändringarna hör till den globala instansen, och `access_read` och `server_settings` fungerar även i en region.
 
 | Anrop | Vad det gör | Möjliga fel |
 | --- | --- | --- |

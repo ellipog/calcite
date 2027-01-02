@@ -1719,7 +1719,7 @@ Alle mit gespeicherten Daten auf diesem Server, online oder nicht. Es werden die
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1514 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 656 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1733,7 +1733,7 @@ Wie weit ein Spieler mit einem Fortschritt ist, einschließlich der Änderungen 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1520 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 662 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1752,7 +1752,7 @@ Gibt einem Spieler ein Kriterium eines Fortschritts oder entzieht es ihm. Das le
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1521 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 663 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1773,7 +1773,7 @@ Lässt einen Spieler einen anderen Slot seiner Schnellzugriffsleiste halten.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1534 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 676 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1792,7 +1792,7 @@ Wie lange ein Spieler warten muss, bis er eine Gruppe von Gegenständen wieder b
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1535 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 677 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1811,7 +1811,7 @@ Legt fest, wie lange ein Spieler warten muss, bis er eine Gruppe von Gegenständ
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1536 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 678 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1831,7 +1831,7 @@ Die Rezepte im Rezeptbuch eines Spielers.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1546 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 688 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1849,7 +1849,7 @@ Fügt Rezepte in das Rezeptbuch eines Spielers ein oder entfernt sie daraus. IDs
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1547 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 689 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1869,7 +1869,7 @@ Erstellt einen Spieler ohne Client. Er steht wie jeder andere in der Spielerlist
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1666 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 763 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);

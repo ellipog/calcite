@@ -162,7 +162,7 @@ int32_t calcite_v1_data_folder_rename(uint64_t ctx, const uint8_t* from_ptr, siz
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1611 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 728 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -180,7 +180,7 @@ int32_t calcite_v1_data_folder_space(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1612 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 729 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, int64_t modified);
@@ -199,7 +199,7 @@ int32_t calcite_v1_data_folder_set_modified(uint64_t ctx, const uint8_t* path_pt
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1658 | 1.900 | region, global, net, server, live | `world_files` | `data_folder` | プロトコルバージョンに非依存 |
+| 755 | 1.193 | region, global, net, server, live | `world_files` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t* out);
@@ -217,7 +217,7 @@ int32_t calcite_v1_world_file_open(uint64_t ctx, const uint8_t* path_ptr, size_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1659 | 1.900 | region, global, net, server, live | `world_files` | `data_folder` | プロトコルバージョンに非依存 |
+| 756 | 1.193 | region, global, net, server, live | `world_files` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, uint32_t length, uint32_t wait, uint8_t* out_ptr, size_t out_cap);
@@ -238,7 +238,7 @@ int32_t calcite_v1_world_file_read(uint64_t ctx, uint32_t file, uint64_t from, u
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1662 | 1.900 | region, global, net, server, live | `world_files` | `data_folder` | プロトコルバージョンに非依存 |
+| 759 | 1.193 | region, global, net, server, live | `world_files` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
@@ -256,7 +256,7 @@ int32_t calcite_v1_world_file_close(uint64_t ctx, uint32_t file);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1680 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 765 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -274,7 +274,7 @@ int32_t calcite_v1_world_folder_stat(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1681 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 766 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint8_t* out_ptr, size_t out_cap);
@@ -292,7 +292,7 @@ int32_t calcite_v1_world_folder_list(uint64_t ctx, const uint8_t* path_ptr, size
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1706 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
+| 775 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);

@@ -171,6 +171,10 @@ export const STORE_PT: StoreDict = {
 		tcp_listen: 'Abre portas de rede próprias, para uma página web ou para outros programas se conectarem',
 		world_files: 'Lê os arquivos de todos os mundos e, com eles, o inventário, o baú do fim e a posição de cada jogador',
 		server_log: 'Recebe cada linha que o servidor escreve no log e, com elas, o que os jogadores dizem, os comandos que executam e seus endereços IP',
+		recovery_read: 'Lê cópias e resultados da recuperação',
+		recovery_history: 'Acompanha mudanças no inventário e mortes de jogadores',
+		recovery_write: 'Solicita restaurações com verificações prévias',
+		recovery_compensate: 'Concede itens ou experiência como compensação',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

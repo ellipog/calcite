@@ -210,7 +210,7 @@ Envia uma mensagem ao console: uma linha no log do servidor sem o nome do plugin
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 1651 | 1.900 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 748 | 1.193 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ Diz qual parte do plugin roda daqui em diante nesta chamada, para um plugin feit
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 1653 | 1.900 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 750 | 1.193 | region, global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -246,7 +246,7 @@ Diz que o plugin verifica quem pode jogar, como um que pede uma senha aos jogado
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 1655 | 1.900 | global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 752 | 1.193 | global, net, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
@@ -265,7 +265,7 @@ Permite que o plugin encerre as próprias chamadas lentas, como faz um convertid
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 1707 | 1.900 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 776 | 1.193 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);

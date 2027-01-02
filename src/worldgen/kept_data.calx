@@ -1,0 +1,192 @@
+/// What a worldgen provider keeps with a chunk as it makes it (CAL-2663): records that travel
+/// among the chunk's generated entities, through part-way saves too, till the chunk is in the
+/// world, where they become the plugin's own data of the chunk. A record is no entity, so it has
+/// no `id`.
+module worldgen.kept_data
+
+import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH, Tag, read_any}
+import std.time.{Instant}
+
+const KEPT: str = "calcite:generation_data"
+
+pub struct Kept {
+    pub plugin: String
+    pub key: String
+    pub value: Tag
+}
+
+pub fn kept_tag(record: own Kept) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("plugin", Tag.Str(record.plugin))
+    fields.insert("key", Tag.Str(record.key))
+    fields.insert("value", record.value)
+    var out = JavaHashMap<String, Tag>()
+    out.insert(KEPT, Tag.Compound(fields))
+    return Tag.Compound(out)
+}
+
+/// Whether `tag` reads back from among a part-way chunk's entities and from a recorded stage's,
+/// which take what's as large and as deep as each other.
+pub fn reads_back(tag: Tag) -> bool {
+    var bytes = List<u8>()
+    if let err(_) = tag.write_any(mut bytes) { return false }
+    var at: usize = 0
+    var limit = Accounter.new(DEFAULT_QUOTA, MAX_DEPTH - 2)
+    let ok(_) = read_any(bytes, mut at, mut limit) else return false
+    return at == bytes.len()
+}
+
+pub fn is_kept(tag: Tag) -> bool {
+    let Tag.Compound(fields) = tag else return false
+    return fields.contains(KEPT)
+}
+
+pub fn kept_of(tag: Tag) -> Kept? {
+    let Tag.Compound(outer) = tag else return none
+    let Tag.Compound(fields) = outer.find(KEPT) else return none
+    let Tag.Str(plugin) = fields.find("plugin") else return none
+    let Tag.Str(key) = fields.find("key") else return none
+    let value = fields.find("value") else return none
+    return some(Kept { plugin: plugin.copy(), key: key.copy(), value: value.copy() })
+}
+
+/// The last of `tags` that's the record `key` of `plugin`.
+pub fn find_kept(tags: List<Tag>, plugin: String, key: String) -> Tag? {
+    var i = tags.len()
+    while i > 0 {
+        i -= 1
+        let Tag.Compound(outer) = tags[i] else continue
+        if not outer.contains(KEPT) { continue }
+        let Tag.Compound(fields) = outer[KEPT] else continue
+        if not fields.contains("key") { continue }
+        let Tag.Str(k) = fields["key"] else continue
+        if k != key or not fields.contains("plugin") { continue }
+        let Tag.Str(p) = fields["plugin"] else continue
+        if p != plugin or not fields.contains("value") { continue }
+        return some(fields["value"].copy())
+    }
+    return none
+}
+
+/// The records among `tags`, as they are.
+pub fn only_kept(tags: List<Tag>) -> List<Tag> {
+    var out = List<Tag>()
+    for tag in tags {
+        if is_kept(tag) { out.push(tag.copy()) }
+    }
+    return out
+}
+
+/// Takes the records out of `tags`, the last one kept under each plugin's key.
+pub fn take_kept(tags: mut List<Tag>) -> List<Kept> {
+    if not tags.any(|t| is_kept(t)) { return [] }
+    var out = List<Kept>()
+    // The place in `out` of each plugin's keys.
+    var places = Map<(String, String), usize>()
+    var rest = 0usize
+    for i in 0..tags.len() {
+        if not is_kept(tags[i]) {
+            if rest != i { tags.swap(rest, i) }
+            rest += 1
+            continue
+        }
+        let record = kept_of(tags[i]) else continue
+        let name = (record.plugin.copy(), record.key.copy())
+        if let at = places.get(name) {
+            out[at] = record
+        } else {
+            places.insert(name, out.len())
+            out.push(record)
+        }
+    }
+    tags.truncate(rest)
+    // Release a large record buffer even when a few entities remain.
+    if rest == 0 {
+        tags = List<Tag>()
+    } else if rest < tags.capacity() / 4 {
+        var entities = List<Tag>()
+        while let tag = tags.pop() { entities.push(tag) }
+        entities.reverse()
+        tags = entities
+    }
+    return out
+}
+
+fn sample(plugin: str, key: own String, value: i32) -> Tag { return kept_tag(Kept { plugin: String(plugin), key: key, value: Tag.Int(value) }) }
+
+@test
+fn a_partial_record_does_not_hide_an_earlier_value() {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("plugin", Tag.Str("ridge"))
+    fields.insert("key", Tag.Str("k"))
+    var outer = JavaHashMap<String, Tag>()
+    outer.insert(KEPT, Tag.Compound(fields))
+    let tags: List<Tag> = [sample("ridge", String("k"), 7), sample("cave", String("k"), 8), Tag.Compound(outer)]
+    assert(find_kept(tags, "ridge", "k") == some(Tag.Int(7)))
+    assert(find_kept(tags, "cave", "k") == some(Tag.Int(8)))
+    assert(find_kept(tags, "ridge", "other") == none)
+}
+
+@test
+fn the_last_record_under_each_key_is_taken() {
+    var tags = List<Tag>()
+    let mob = Tag.Compound(JavaHashMap<String, Tag>())
+    tags.push(mob.copy())
+    for i in 0..32000i32 { tags.push(sample("ridge", "k{i}", i)) }
+    tags.push(mob.copy())
+    tags.push(sample("cave", String("k5"), -1))
+    for i in 0..32000i32 {
+        if i % 2 == 0 { tags.push(sample("ridge", "k{i}", -i)) }
+    }
+    for (plugin, key, value) in [("ridge", "k4", some(Tag.Int(-4))), ("ridge", "k5", some(Tag.Int(5))), ("cave", "k5", some(Tag.Int(-1))), ("cave", "k4", none)] {
+        assert(find_kept(tags, String(plugin), String(key)) == value, "{plugin}'s {key}")
+    }
+    assert(only_kept(tags).len() == 48001, "the records alone")
+    let began = unsafe { Instant.now() }
+    let kept = take_kept(mut tags)
+    let took = unsafe { Instant.now() }.nanos_since(began) / 1000000
+    assert(tags == [mob.copy(), mob.copy()], "what's no record stays")
+    assert(kept.len() == 32001, "{kept.len()} records")
+    for i in 0..32000i32 {
+        let at = usize.wrap(i)
+        assert(kept[at].plugin == "ridge" and kept[at].key == "k{i}" and kept[at].value == Tag.Int(if i % 2 == 0 { -i } else { i }), "record {i}")
+    }
+    assert(kept[32000].plugin == "cave" and kept[32000].value == Tag.Int(-1), "the other plugin's comes last")
+    // Looking through the list for each took most of a minute in a debug build.
+    assert(took < 5000, "{took} ms")
+}
+
+@test
+fn taking_records_preserves_entity_order() {
+    var malformed = JavaHashMap<String, Tag>()
+    malformed.insert(KEPT, Tag.Int(3))
+    malformed.insert("id", Tag.Str("extra"))
+    var tags: List<Tag> = [Tag.Int(1), Tag.Compound(malformed), Tag.Int(2)]
+    for i in 0..64 { tags.push(sample("ridge", String("k"), i)) }
+    tags.push(Tag.Int(3))
+    let before = tags.capacity()
+    let records = take_kept(mut tags)
+    assert(records.len() == 1 and records[0].value == Tag.Int(63))
+    assert(tags == [Tag.Int(1), Tag.Int(2), Tag.Int(3)] and tags.capacity() < before)
+    assert(take_kept(mut tags).is_empty() and tags.len() == 3)
+    var alone: List<Tag> = [sample("cave", String("k"), 1)]
+    assert(take_kept(mut alone).len() == 1 and alone.capacity() == 0)
+}
+
+@test
+fn taking_a_record_keeps_the_entity_buffer() {
+    var tags = List<Tag>()
+    var expected = List<Tag>()
+    for i in 0..16i32 {
+        if i == 5 { tags.push(sample("ridge", String("k"), 7)) }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert("CustomName", Tag.Str("cow {i}"))
+        let entity = Tag.Compound(fields)
+        expected.push(entity.copy())
+        tags.push(entity)
+    }
+    let before = tags.capacity()
+    let records = take_kept(mut tags)
+    assert(records.len() == 1 and records[0].value == Tag.Int(7))
+    assert(tags == expected and tags.capacity() == before)
+}

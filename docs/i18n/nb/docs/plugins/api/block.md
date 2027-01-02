@@ -573,7 +573,7 @@ Biomet, lyset, redstone-signalene og klimaet til en blokk, og om en tilstand kun
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1582 | 1.900 | region, server, live | ingen | `core` | versjonsuavhengig |
+| 699 | 1.193 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -593,7 +593,7 @@ Gjør noe med en blokk slik spillet gjør det, når steget som gjorde kallet er 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1583 | 1.900 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+| 700 | 1.193 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -613,7 +613,7 @@ Hva en blokk ville sluppet hvis den ble knust, uten å knuse den. Det som er til
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1584 | 1.900 | region, server, live | ingen | `core` | versjonsuavhengig |
+| 701 | 1.193 | region, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -634,7 +634,7 @@ Omrisset av en blokktilstand, slik en spiller som ser på den, ser det. `block_f
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1590 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 707 | 1.193 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -654,7 +654,7 @@ Gjør det som å sette blokken som står der med `flags` ville gjort, uten å se
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1623 | 1.900 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+| 734 | 1.193 | region, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

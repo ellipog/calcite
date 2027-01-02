@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `name` | `str` | Den nya dimensionens id, i pluginens namnrymd. |
-| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för vanillas brusinställningar eller `minecraft:flat`), long `seed`, valfri sträng `storage` (`anvil` som standard, eller namnet på en plugins `storage_claim`), och valfri sträng `source` (ett namn på en Anvil-mall, som bara används med `anvil` och när målet inte finns). Från API 1.11 kan strängen `like` namnge en laddad värld i stället för `dimension_type`, `generator` och `seed`. Den nya världen genereras då som den, utan att pluginen får veta fröet. Från API 1.186 kopierar `source_area`, en int-array med minsta x och z och största x och z i block, bara de regionfiler i mallen som har ett block i det området. Resten genereras, och mallens tvångsladdade chunkar följer inte med. Det ignoreras när världen redan finns, precis som `source`. För `minecraft:flat` krävs `flat` med `biome` och `layers`. Vid brusgenerering kan `biome` ange en fast biom. Båda stöder `structures` (`0b` eller `1b`). Utelämna dessa alternativ med `like` och behåll värdena när världen öppnas igen. |
+| `settings` | `bytes` | En NBT-compound: strängen `dimension_type`, strängen `generator` (ett id för vanillas brusinställningar eller `minecraft:flat`), long `seed`, valfri sträng `storage` (`anvil` som standard, eller namnet på en plugins `storage_claim`), och valfri sträng `source` (ett namn på en Anvil-mall, som bara används med `anvil` och när målet inte finns). Från API 1.11 kan strängen `like` namnge en laddad värld i stället för `dimension_type`, `generator` och `seed`. Den nya världen genereras då som den, utan att pluginen får veta fröet. Från API 1.186 kopierar `source_area`, en int-array med minsta x och z och största x och z i block, bara de regionfiler i mallen som har ett block i det området. Resten genereras, och mallens tvångsladdade chunkar följer inte med. Det ignoreras när världen redan finns, precis som `source`. Från API 1.188 kopierar den valfria strängen `snapshot` en ögonblicksbild till en ny Anvil-värld i samma namnrymd med matchande inställningar och utan leverantörslåsningar (till exempel `vault:arena`); äldre servrar ignorerar den. För `minecraft:flat` krävs `flat` med `biome` och `layers`. Vid brusgenerering kan `biome` ange en fast biom. Båda stöder `structures` (`0b` eller `1b`). Utelämna dessa alternativ med `like` och behåll värdena när världen öppnas igen. |
 
 Resultat: [`handle:world`](README.md#handles). Den väntande världen.
 
@@ -495,7 +495,7 @@ Returnerar 0 vid framgång.
 
 ## world_edit
 
-Köar en redigering av hur många block, biom och entiteter som helst var som helst i en värld. Den börjar vid nästa tick, ändrar blocken i given ordning, högst `rate` per tick, laddar de chunkar den behöver när den når dem och fortsätter även om pluginen laddas ur. Block som ersätts släpper ingenting, vad de än innehåller. Ett block som inte är det väntade, eller som en annan plugins box nekar, lämnas som det är och räknas som en konflikt. Följ den och hämta raderna som ångrar den med `world_edit_read`. Serverns ändringar visar pluginen och `actor` som orsak. En redigering som pågår när servern stoppas slutförs inte senare, och en vars ångerrader inte får plats längre stannar där. Sätt bit 30 i `flags` för att kunna ångra båda så långt de kom. En redigering med den biten stannar också om dess plugin stängs av. En redigering som sparar ångerrader lämnar blocket kvar och räknar ett fel om den inte kan skriva blockentitetens NBT. Bara med bit 30 satt hoppar den också över ett block eller en entitet och räknar ett fel om ångerraden och sidhuvudet på 64 byte tillsammans skulle överskrida 1 MiB. Returnerar `budget_exceeded` med 64 MiB av pluginens redigeringar och ångerrader i världen, och `bad_argument` för felformade rader, ett okänt blocktillstånd eller en höjd utanför världen.
+Köar en redigering av hur många block, biom och entiteter som helst var som helst i en värld. Den börjar vid nästa tick, ändrar blocken i given ordning, högst `rate` per tick, laddar de chunkar den behöver när den når dem och fortsätter även om pluginen laddas ur. Block som ersätts släpper ingenting, vad de än innehåller. Ett block som inte är det väntade, eller som en annan plugins box nekar, lämnas som det är och räknas som en konflikt. Följ den och hämta raderna som ångrar den med `world_edit_read`. Serverns ändringar visar pluginen och `actor` som orsak. En redigering som pågår när servern stoppas slutförs inte senare, och en vars ångerrader inte får plats längre stannar där. Sätt bit 30 i `flags` för att kunna ångra båda så långt de kom. En redigering med den biten stannar också om dess plugin stängs av. Får dess rader inte plats väntar den i upp till en minut på att pluginen läser vidare. En redigering som sparar ångerrader lämnar blocket kvar och räknar ett fel om den inte kan skriva blockentitetens NBT. Bara med bit 30 satt hoppar den också över ett block eller en entitet och räknar ett fel om ångerraden och sidhuvudet på 64 byte tillsammans skulle överskrida 1 MiB. Returnerar `budget_exceeded` med 64 MiB av pluginens redigeringar och ångerrader i världen, och `bad_argument` för felformade rader, ett okänt blocktillstånd eller en höjd utanför världen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -509,7 +509,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
 | `flags` | `u32` | `BLOCK_UPDATE_*`-flaggor för varje block, som för `block_set`. Bit 31 sparar inga ångerrader. Bit 30, från API 1.31, låter `world_edit_read` ge dem medan redigeringen pågår, och kan inte användas med bit 31. En äldre server nekar den med `bad_argument`. |
-| `rate` | `i32` | Högst så många block per tick, från 1 till 65 536. En världs redigeringar delar på 65 536. |
+| `rate` | `i32` | Högst så många block per tick, från 1 till 65 536. En världs redigeringar delar på 65 536. Åtta block som lämnas som de var räknas som ett. |
 | `actor_most` | `i64` | Den mest signifikanta halvan av UUID:t för spelaren den görs åt, eller 0. |
 | `actor_least` | `i64` | Den minst signifikanta halvan, eller 0. |
 | `rows` | `bytes` | Blocken, little-endian: x, y, z `i32`, tillståndet `u32` som väntas där nu eller 0xFFFFFFFF för vilket som helst, tillståndet `u32` att sätta och sedan längden `i32` på blockentitetens data och den datan som en NBT-compound. En negativ längd är en annan sorts rad: -1 sätter en linje av block, följd av antalet `i32` österut; -2 sätter ett biom, där tillståndet är biomets register-ID, i så många celler på 4 x 4 x 4 uppåt som `i32` därefter säger; -3 lägger till en entitet, följd av längden `i32` på dess NBT och själva NBT:n; och -4 tar bort en entitet och allt som rider på den utom spelare, följd av dess UUID som två `i64`. -6 sätter en box: 12, sedan tre storlekar `i32`, österut, uppåt och söderut, på högst 268 435 456 block totalt. Den går chunk för chunk, och i var och en österut, söderut och sedan uppåt. -7 namnger en uppsättning tillstånd och -8 en blandning av dem, för raderna efter den i det här anropet: ett nummer från 0 till 63 som x, 0 som y och z, längden `i32` på resten, sedan 1 till 4 096 par av `u32`. En uppsättnings par är det första och det sista tillståndet i varje intervall, och dess väntade tillstånd är 0 för dem eller 1 för alla utom dem, och dess tillstånd 0. En blandnings par är ett tillstånd och hur mycket det väger, minst 1 och 2 147 483 647 totalt, och dess väntade tillstånd och tillstånd är den låga och den höga halvan av en seed. Ett block, en linje eller en box har då 0xC0000000 plus numret på en uppsättning som väntat tillstånd, eller plus det på en blandning som det att sätta, men inte med en blockentitets data. Ett block som en uppsättning utelämnar gås igenom och är inte en konflikt. En blandning väljer bara efter blockets plats och seeden, likadant i alla versioner. Att namnge en räknas mot `rate` som lika många block som den har par. Från API 1.33 sätter -9 platser i behållaren där och lämnar de andra och blocket, fast en mejslad bokhylla, en jukebox och en läspulpet då visar i sitt tillstånd vad de rymmer: 0 som tillståndet att sätta, längden `i32` på resten, och sedan för var och en av 1 till 256 platser, ingen av dem två gånger, dess nummer `i32`, längden `i32` på stapeln som väntas i den eller -1 för vilken som helst, längden `i32` på stapeln att lägga där, och båda som NBT-compounds utan plats, som `world_changes_read` ger dem, eller tomma för ingen. Plats -1 är det som blockentiteten har utöver föremål, som en skylts text eller en jukebox skiva. Varje plats räknas som ett block. En loot-tabell i plats -1 misslyckas, eftersom looten skulle ta platsen för allt som behållaren rymmer. En plats som inte rymmer det som väntas är en konflikt, liksom alla när det inte finns någon blockentitet där eller looten inte har slumpats fram ännu, och en som inte skulle behålla stapeln misslyckas. En stapel är inte ett föremål som skapas eller förloras, så ingen händelse frågar om den. -5 placerar raderna efter den, fram till nästa -5: 0 som längden, och som väntat tillstånd en `BlockMirror` och som tillstånd en `BlockRotation`. De speglas, vrids sedan runt blocket vid 0, 0, 0 och flyttas sedan med dess x, y och z. Det gäller även blocks tillstånd och entiteter, och en entitet upp och ner förblir upprätt, utom ramar och tavlor. Biom hamnar i cellen där deras hörn landar. Ett väntat tillstånd jämförs som det gavs, och -4 ändras inte. En sådan rad får komma utöver 1 MiB. En äldre server nekar en redigering med någon av dessa med `bad_argument`. |
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
-| `particle` | `bytes` | En namnlös binär NBT-compound: `type` och typens alternativ, som i `/particle`. Från 1.900 även `speeds`, tre flyttal för axlarna i stället för `speed`, och `randomization`, som är `default`, `alternative` eller `alternative_with_speed`. |
+| `particle` | `bytes` | En namnlös binär NBT-compound: `type` och typens alternativ, som i `/particle`. Från 1.193 även `speeds`, tre flyttal för axlarna i stället för `speed`, och `randomization`, som är `default`, `alternative` eller `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spridningen längs varje axel. |
 | `count` | `i32` | Hur många. Med 0 visas en partikel som rör sig längs `spread` med hastigheten `speed`. |
@@ -1012,13 +1012,129 @@ int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
 
 Returnerar 0 vid framgång.
 
+## world_set_game_rule
+
+Sparar regeln vid tickens slut bara för denna dimension.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Inläst värld. |
+| `rule` | `str` | Endast `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` eller tomt för att ärva. |
+
+Returnerar 0 vid framgång.
+
+## world_set_border_effects
+
+Ställer in varningar och skada tillsammans. Värdena måste vara ändliga och inte negativa.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Inläst värld. |
+| `distance` | `i32` | Varningsavstånd i block. |
+| `ticks` | `i32` | Varningstid i tick. |
+| `buffer` | `f64` | Säkert avstånd utanför i block. |
+| `damage` | `f64` | Skada per ytterligare block. |
+
+Returnerar 0 vid framgång.
+
+## recovery_watch
+
+Startar eller stoppar registreringen av återställningshistorik för det här insticksprogrammet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.192 | region, global, server, live | `recovery_history` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `enabled` | `bool` | true för att börja övervaka, false för att sluta. |
+
+Returnerar 0 vid framgång.
+
+## recovery_query
+
+Köar en fråga om återställningsdata. Läs svaret med `recovery_result`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.192 | region, global, server, live | `recovery_read` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `request` | `bytes` | En namnlös NBT-sammansättning med frågans `kind` och `body`. |
+
+Resultat: `i64`. Ett begäransnummer för det här insticksprogrammet.
+
+## recovery_apply
+
+Köar en återställning med tillståndskontroll. Kräver även `world_write` och `action_audit`. För kompensation krävs dessutom `recovery_compensate`. Kontrollera resultatet med `recovery_result`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.192 | region, global, server, live | `recovery_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `request` | `bytes` | En namnlös NBT-sammansättning med åtgärdens `kind` och `body`. |
+
+Resultat: `i64`. Ett begäransnummer för det här insticksprogrammet. Att begäran har godtagits bekräftar inte i sig att något ändrats.
+
+## recovery_result
+
+Läser ett byteintervall i ett oföränderligt NBT-svar. Ger `not_found` medan svaret dröjer och `stale_handle` om begäransnumret har löpt ut eller tillhör ett annat insticksprogram.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.192 | region, global, server, live | `recovery_read` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `ticket` | `i64` | Begäransnumret som det här insticksprogrammet fick från `recovery_query` eller `recovery_apply`. |
+| `offset` | `i32` | Den första byte som ska läsas, räknat från noll. |
+| `limit` | `i32` | Antalet byte att läsa, från 1 till 1 048 576. |
+
+Resultat: `bytes`. De begärda byten fram till svarets slut. En sida som är kortare än begärt markerar slutet, även om den är på noll byte.
+
 ## world_look
 
 Läser en del av en inläst värld, med det som det här anropet och de före det gjort med den medräknat. `time` har `clock`, klockan den går efter, där den har en, `time`, den klockans tick, eller 0 utan klocka, `paused` där den står still, `rate`, hur fort den går, `game_time`, `fixed` där dagen står still, `bright` där himlen är så ljus att ingen kan sova, och `burns` där solen sätter eld på monster. `weather` har `raining`, `thundering` och hur många tick det klara vädret, `clear`, regnet, `rain`, och åskan, `thunder`, varar till. `rules` har serverns spelregler, där av/på-regler är en byte. `settings` har `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, som är 1 där strukturer skapas, `weather`, som är 1 där det kan regna, och `made` och `without` så som `world_open` fick dem, eller 0. `spawning` har `monsters` och `animals`, 1 där de dyker upp av sig själva, och `limits` och `every`, hur många det kan finnas per spelare och hur många tick det går mellan varje gång det kommer fler, för `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` och `water_ambient` i tur och ordning. `ticks` har serverns tickhastighet, `rate`, om den är frusen, `frozen`, eller spurtar, `sprinting`, hur många `steps` och hur mycket av en `sprint` som återstår, hur lång tid de senaste ticken tog, `times`, och snittet, `average`, i nanosekunder. `raids` har `raids`, var och en med sitt nummer, `raid`, `started`, `status`, som är `ongoing`, `victory`, `loss` eller `stopped`, `ticks`, `omen`, hur många av vågorna, `waves`, som har kommit, `spawned`, `pos`, hjältarnas UUID:n, `heroes`, angriparnas handtag, `raiders`, och deras hälsa tillsammans, `health`. `battle` har, i en värld med en drakstrid, `killed`, `previously_killed`, drakens UUID, `dragon`, var utgångsportalen är, `portal`, hur långt den har kommit med att återvända, `stage`, 0 till 4, hur många `gateways` som återstår, och UUID:n för kristallerna som hämtar tillbaka den, `crystals`. Båda har en `bar`, bossmätaren på spelarnas skärmar: `title`, `color` och `style`, var och en ett tal, `flags`, 1 för mörk himmel, 2 för musik och 4 för dimma, sammanlagt, `visible`, `progress` och UUID:n för spelarna som ser den, `players`. `border` har `damage` för varje block förbi `buffer`, `warning_distance` och `warning_time` i tick. `spawn` har `pos`, `yaw` och `pitch`, eller bara `height`, det Y som generatorn skulle ha den på, där världen inte fått någon. `spawn` säger också med `first` om spelare kommer till den här världen först. `generator` har `stem`, som är världens `type` och `generator` så som en dimension i ett datapaket har dem, `seed`, `structures` och `server`, som är 1 för en värld som servern gör själv. `chunks` har de chunkar som är inlästa, `loaded`, och de som hålls inlästa, `forced`, packade som `x & 0xFFFFFFFF | z << 32`. Returnerar `bad_argument` för en annan del.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1585 | 1.900 | server | ingen | `core` | versionstålig |
+| 702 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -1037,7 +1153,7 @@ Resultat: `bytes`. Delen som en NBT-compound.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1586 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 703 | 1.193 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -1056,7 +1172,7 @@ Vad en feature, som ett träd, skulle sätta på en plats, utan att sätta det. 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1587 | 1.900 | server | ingen | `core` | versionstålig |
+| 704 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -1077,7 +1193,7 @@ Läser en del av hur en chunk är just nu, utan att läsa in den. `state` har `l
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1588 | 1.900 | server | ingen | `core` | versionstålig |
+| 705 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -1098,7 +1214,7 @@ Blocken, biomen eller ljuset i en hel inläst chunk i ett anrop. Returnerar `not
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1589 | 1.900 | server | ingen | `core` | versionstålig |
+| 706 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -1119,7 +1235,7 @@ Resultat: `bytes`. Chunkens sektioner från den lägsta. Varje börjar med en by
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1591 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 708 | 1.193 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -1138,7 +1254,7 @@ Stänger en värld som en plugin har öppnat, medan anropet väntar. Med `whole_
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1592 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 709 | 1.193 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -1157,7 +1273,7 @@ Nästa chunk som väntar på det här pluginet, i en värld det öppnade med `ma
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1593 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 710 | 1.193 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1171,7 +1287,7 @@ Ger en chunk från `terrain_next` dess block och biom, och låter genereringen a
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1594 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 711 | 1.193 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -1192,7 +1308,7 @@ Vad en loot table ger, draget ur pluginens egen slump, utan att lägga det någo
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1595 | 1.900 | server | ingen | `core` | versionstålig |
+| 712 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -1211,7 +1327,7 @@ Läser en strukturmall så som filen har den: en från datapaketen eller från v
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1596 | 1.900 | server | ingen | `core` | versionstålig |
+| 713 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -1229,7 +1345,7 @@ Vad en strukturmall skulle sätta på en plats, utan att sätta det. Chunkar som
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1597 | 1.900 | server | ingen | `core` | versionstålig |
+| 714 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -1248,7 +1364,7 @@ Läser en del av en karta. `view` har mitten, `x` och `z`, `scale`, 0 till 4, `d
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1598 | 1.900 | server | ingen | `core` | versionstålig |
+| 715 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -1267,7 +1383,7 @@ Gör en karta eller ändrar en, på en gång. Returnerar `not_found` för en kar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1599 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 716 | 1.193 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -1285,7 +1401,7 @@ Vad en struktur gjord på en plats skulle sätta i en chunk, utan att sätta det
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1624 | 1.900 | server | ingen | `core` | versionstålig |
+| 735 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1307,7 +1423,7 @@ En bit av en värld som en äldre version av Minecraft sparade, så som den här
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1625 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 736 | 1.193 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1327,7 +1443,7 @@ Laddar flera chunkar innan anropet returnerar, som `chunk_load` laddar en, och s
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1626 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 737 | 1.193 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1346,7 +1462,7 @@ Flyttar mappen för en värld som inte är öppen till pluginens datamapp, medan
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1665 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 762 | 1.193 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1365,7 +1481,7 @@ Tar bort mappen för en värld som inte är öppen, medan anropet väntar. Namne
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1682 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 767 | 1.193 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1383,7 +1499,7 @@ Kopierar en världs mapp till ett nytt namn, medan anropet väntar. Dess chunkar
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1683 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
+| 768 | 1.193 | server | `dynamic_worlds` | `dynamic_worlds` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

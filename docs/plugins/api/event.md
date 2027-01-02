@@ -62,7 +62,7 @@ Returns 1 for yes and 0 for no.
 
 ## event_set_field
 
-Changes one of the current event's mutable fields, which later handlers see, and for a plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once some have spawned. For a built-in event, returns `bad_argument` for a value of the wrong type or out of the field's range, and for an item, alone or in a list, that isn't valid or can't be saved, such as one with no `id`, an unknown one or one with data nested too deeply. A `block_break`'s `drops` can't have a tool with no durability left either. For a plugin event, returns `not_found` for a field its schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
+Changes one of the current event's mutable fields, which later handlers see, and for a plugin event its firer too. Returns `denied` in an `observe` handler, for a plugin event's read-only field, or for a field that can't be changed any more, such as a `block_break`'s `drops` once some have spawned. For a built-in event, returns `bad_argument` for a value of the wrong type or out of the field's range, and for an item, alone or in a list, that isn't valid or can't be saved, such as one with no `id`, an unknown one or one with data nested too deeply. The `drops` of `block_break`, `entity_death` or `player_death` can't have a tool with no durability left either. For a plugin event, returns `not_found` for a field its schema doesn't name and `bad_argument` for a value whose NBT tag differs from the field's.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -210,7 +210,7 @@ Says at which of the six levels of `EventLevel` the plugin hears a built-in even
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1657 | 1.900 | region, global, net, server, live | `events` | `core` | version-resilient |
+| 754 | 1.193 | region, global, net, server, live | `events` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

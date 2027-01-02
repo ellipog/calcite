@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `spec` | `bytes` | Złożony znacznik NBT. Pole `path` zawiera dosłowne słowa polecenia, z których pierwsze może zaczynać się od własnego znaku `/`. Pole `args` zawiera argumenty z odpowiadającymi im parserami Brigadier, `optional_from` to indeks pierwszego opcjonalnego argumentu, a `permission` to węzeł uprawnienia. Pole `scope` określa zakres. Wartość `region` udostępnia polecenie graczom, `global` również konsoli, a `live` zarówno graczom, jak i konsoli. W tym ostatnim przypadku polecenie wykonuje aktywna instancja wtyczki. Pole logiczne `replace` pozwala przejąć nazwę wbudowanego polecenia gry, a `replace_calcite` nazwę polecenia Calcite. Oba wymagają `whole_world`. Pole `namespace` to jeden z katalogów danych wtyczki zapisany małymi literami, umieszczany przed nazwą zamiast ID wtyczki. Od wersji 1.900 jest też pole logiczne `joins`, dla części polecenia, które ma gra albo inna wtyczka: przy ścieżce `team` i `shop` polecenie `/team shop` należy do wtyczki, a reszta `/team` pozostaje bez zmian, dla tych samych osób. Ono także wymaga `whole_world`. Można też podać `help`, opcjonalny zwykły tekst dla `/help`, do ośmiu wierszy i 2048 bajtów w UTF-8. Spośród znaków sterujących C0 i C1 dozwolony jest tylko znak nowego wiersza LF. Znaki tabulacji, DEL i znak paragrafu (`U+00A7`) rozpoczynający kody kolorów są niedozwolone. `@command` sprawdza tekst pomocy podczas kompilacji. Serwer sprawdza go przy rejestracji polecenia. |
+| `spec` | `bytes` | Złożony znacznik NBT. Pole `path` zawiera dosłowne słowa polecenia, z których pierwsze może zaczynać się od własnego znaku `/`. Pole `args` zawiera argumenty z odpowiadającymi im parserami Brigadier, `optional_from` to indeks pierwszego opcjonalnego argumentu, a `permission` to węzeł uprawnienia. Pole `scope` określa zakres. Wartość `region` udostępnia polecenie graczom, `global` również konsoli, a `live` zarówno graczom, jak i konsoli. W tym ostatnim przypadku polecenie wykonuje aktywna instancja wtyczki. Pole logiczne `replace` pozwala przejąć nazwę wbudowanego polecenia gry, a `replace_calcite` nazwę polecenia Calcite. Oba wymagają `whole_world`. Pole `namespace` to jeden z katalogów danych wtyczki zapisany małymi literami, umieszczany przed nazwą zamiast ID wtyczki. Od wersji 1.193 jest też pole logiczne `joins`, dla części polecenia, które ma gra albo inna wtyczka: przy ścieżce `team` i `shop` polecenie `/team shop` należy do wtyczki, a reszta `/team` pozostaje bez zmian, dla tych samych osób. Ono także wymaga `whole_world`. Można też podać `help`, opcjonalny zwykły tekst dla `/help`, do ośmiu wierszy i 2048 bajtów w UTF-8. Spośród znaków sterujących C0 i C1 dozwolony jest tylko znak nowego wiersza LF. Znaki tabulacji, DEL i znak paragrafu (`U+00A7`) rozpoczynający kody kolorów są niedozwolone. `@command` sprawdza tekst pomocy podczas kompilacji. Serwer sprawdza go przy rejestracji polecenia. |
 
 Wynik: [`handle:command`](README.md#handles). Polecenie.
 
@@ -70,7 +70,7 @@ Rejestruje polecenie tak jak `command_register`, ale po wczytaniu wtyczki. Gracz
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1501 | 1.900 | global, server, live | `commands` | `core` | odporne na zmiany wersji |
+| 643 | 1.193 | global, server, live | `commands` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ Wycofuje polecenie zarejestrowane przez wtyczkę. Zwraca `stale_handle` dla pole
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1502 | 1.900 | global, server, live | `commands` | `core` | odporne na zmiany wersji |
+| 644 | 1.193 | global, server, live | `commands` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ Na barierze wykonuje polecenie jako gracz, z jego uprawnieniami. Działa to tak,
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1503 | 1.900 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
+| 645 | 1.193 | region, global, server, live | `player_admin` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ Nazwy wszystkich poleceń, własnych serwera i wtyczek, te drugie także z przes
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1517 | 1.900 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+| 659 | 1.193 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ Wykonuje polecenie jako konsola, byt lub blok poleceń przed powrotem, po wszyst
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1522 | 1.900 | server | `console` | `core` | odporne na zmiany wersji |
+| 664 | 1.193 | server | `console` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +147,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `from` | `bytes` | Kto je wykonuje, złożony tag NBT. Pusty oznacza konsolę. `entity`, czyli uchwyt, to byt, a wagonik z blokiem poleceń wykonuje je jako byt. `block`, czyli pozycja, i `world`, czyli uchwyt, to blok poleceń. `at`, czyli trzy wartości double, `yaw`, `pitch`, `world` i `level` od 0 do 4 zmieniają miejsce, w którym konsola lub byt je wykonuje, i to, co im wolno. Z `hears` równym 1 komunikaty wracają w `said` i nikt inny ich nie otrzymuje. Od wersji 1.900 przy `as_is` równym 1 wiersz z `/function` uruchamia funkcję tak, jak wywołuje ją sam kod gry: nikt nie pyta, czy wolno im używać `/function`, polecenia funkcji działają niezależnie od ich własnych uprawnień, a ich odpowiedzi do nich trafiają, ale znak `@` działa tylko wtedy, gdy sami mogą go używać. |
+| `from` | `bytes` | Kto je wykonuje, złożony tag NBT. Pusty oznacza konsolę. `entity`, czyli uchwyt, to byt, a wagonik z blokiem poleceń wykonuje je jako byt. `block`, czyli pozycja, i `world`, czyli uchwyt, to blok poleceń. `at`, czyli trzy wartości double, `yaw`, `pitch`, `world` i `level` od 0 do 4 zmieniają miejsce, w którym konsola lub byt je wykonuje, i to, co im wolno. Z `hears` równym 1 komunikaty wracają w `said` i nikt inny ich nie otrzymuje. Od wersji 1.193 przy `as_is` równym 1 wiersz z `/function` uruchamia funkcję tak, jak wywołuje ją sam kod gry: nikt nie pyta, czy wolno im używać `/function`, polecenia funkcji działają niezależnie od ich własnych uprawnień, a ich odpowiedzi do nich trafiają, ale znak `@` działa tylko wtedy, gdy sami mogą go używać. |
 | `line` | `str` | Polecenie bez znaku `/`. |
 
 Wynik: `bytes`. Złożony tag NBT. `fault`, jeśli wiersza nie można odczytać, z angielskim komunikatem gry i miejscem w wierszu, a do tego `known` równe 1. `later`, jeśli polecenie trafiło do kolejki, a przy `command` także `known`. W pozostałych przypadkach `known`, czyli czy wykonujący ma to polecenie, `success` i `result`, czyli wynik, a z `hears` także `said`, czyli lista komponentów tekstowych.
@@ -158,7 +158,7 @@ Wykonuje polecenie jako gracz, z jego uprawnieniami, przed powrotem, tak jak `co
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1523 | 1.900 | server | `player_admin` | `core` | odporne na zmiany wersji |
+| 665 | 1.193 | server | `player_admin` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ Analizuje jeden argument polecenia dla wtyczki, która sama odczytuje swoje pole
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1640 | 1.900 | server | `whole_world` | `core` | odporne na zmiany wersji |
+| 740 | 1.193 | server | `whole_world` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ W trakcie wykonywania polecenia sprawia, że jego kolejka wywoła wtyczkę, gdy 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1660 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 757 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ Czy można by wykonać dany wiersz: czy wykonujący ma polecenie wskazane pierws
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1661 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 758 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

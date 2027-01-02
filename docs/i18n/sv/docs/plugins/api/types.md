@@ -742,10 +742,11 @@ Stegen i chunkgenereringen som en leverantör av världsgenerering kan ersätta 
 | `structure_starts` | 0 | Placerar strukturstarter. |
 | `biomes` | 1 | Fyller biombuffertarna. |
 | `terrain` | 2 | Fyller buffertarna för blocktillstånd med grundterrängen. |
-| `surface_and_carvers` | 3 | Tillämpar de sammanslagna ytreglerna och huggar ut grottor och raviner. Värde 4 är inte ett separat steg. |
+| `surface_and_carvers` | 3 | Tillämpar ytreglerna och hugger ut grottor och raviner. När det finns ett anspråk på `carvers` hugger det inte ut något. Värdena 4, 7, 8 och 10 är inte steg. |
 | `features` | 5 | Placerar features och strukturdelar. |
 | `initial_mobs` | 6 | Spawnar chunkens första mobbar. En omslutning kan behålla eller undertrycka vanillas spawning och lägga till entiteter, men kan inte granska eller skriva om vanillas mobbar. |
 | `complete` | 9 | Skapar en oberoende chunk från luft med biomer och terrängdetaljer. Calcite beräknar höjdkartor. Verktygen hoppar över den första spawningen av mobbar i vanilla och jämför entiteterna som generatorn ger. Bara i generatorverktygen. |
+| `carvers` | 11 | Hugger ut grottor och raviner. Körs bara skilt från `surface_and_carvers` när det finns ett anspråk på steget. |
 
 ### PathType
 
@@ -1410,6 +1411,16 @@ Vad som återställer hälsan i `entity_heal`. Senare versioner kan lägga till 
 | `food` | 5 | En spelare återfår hälsa genom mat eller mättnad. |
 | `interaction` | 6 | En spelare matar eller reparerar en mobb. |
 | `wither_skull` | 7 | En witherskalle dödar en entitet och ger skytten hälsa tillbaka. |
+
+### VanillaPart
+
+Det ett steg i världsgenereringen kan låta vanilla placera runt sitt eget arbete. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `structures` | 1 | Delarna av de strukturer som når in i chunken. |
+| `features` | 2 | Features från biomen i chunken. |
+| `carvers` | 4 | Grottor och raviner, bara i `surface_and_carvers`. |
 
 ## Layouter {#layouts}
 
@@ -2463,3 +2474,16 @@ Räknare och flaggor för ett bi före nästa tick. 24 byte, justerat till 4.
 | `since_sting` | `i32` | 12 | Tick sedan sticket, från 0 till 1200. |
 | `anger_ticks` | `i32` | 16 | Tick av ilska, minst noll. Noll avslutar ilskan, och ett bi med AI släpper sitt mål vid nästa tick. |
 | `fields` | `u32` | 20 | Bitarna 1 ange tick utan nektar, 2 ange väntetid vid kupan, 4 ange antal grödor, 8 ange tick sedan sticket, 16 ange ilska, 32 ange nektar, 64 har nektar, 128 ange om biet har stuckit, 256 har stuckit. |
+
+### ClimatePoint
+
+Värdena som vanilla väljer biom efter. 48 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | Temperatur. |
+| `humidity` | `f64` | 8 | Luftfuktighet. |
+| `continentalness` | `f64` | 16 | Kontinentalitet, lägre till havs och högre i inlandet. |
+| `erosion` | `f64` | 24 | Erosion, högre där marken är plattare. |
+| `depth` | `f64` | 32 | Djup under ytan. |
+| `weirdness` | `f64` | 40 | Weirdness, som väljer varianter av biom. |

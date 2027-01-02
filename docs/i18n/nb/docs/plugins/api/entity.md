@@ -612,7 +612,7 @@ Det en entitet er akkurat nå og ikke lagrer, også en spiller, som et NBT-compo
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1550 | 1.900 | net, server | ingen | `core` | versjonsuavhengig |
+| 692 | 1.193 | net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -630,7 +630,7 @@ Ett av attributtene til en entitet, også en spiller, som et NBT-compound: `base
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1551 | 1.900 | net, server | ingen | `core` | versjonsuavhengig |
+| 693 | 1.193 | net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -649,7 +649,7 @@ Resultat: `bytes`. NBT-compoundet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1552 | 1.900 | net, server | ingen | `core` | versjonsuavhengig |
+| 694 | 1.193 | net, server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -667,7 +667,7 @@ Gjør noe med en entitet, også en spiller, med en gang, slik at neste kall lese
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1553 | 1.900 | net, server | `world_write` | `core` | versjonsuavhengig |
+| 695 | 1.193 | net, server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -687,7 +687,7 @@ Gjør noe i en verden med en gang, slik `entity_act` gjør med en entitet: `expl
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1554 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 696 | 1.193 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

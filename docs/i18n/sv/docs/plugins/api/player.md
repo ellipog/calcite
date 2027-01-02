@@ -1719,7 +1719,7 @@ Alla med sparade data på den här servern, inloggade eller inte. Anropet läser
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1514 | 1.900 | server | ingen | `core` | versionstålig |
+| 656 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1733,7 +1733,7 @@ Hur långt en spelare har kommit med ett framsteg, efter det som detta anrop har
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1520 | 1.900 | server | ingen | `core` | versionstålig |
+| 662 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1752,7 +1752,7 @@ Ger en spelare ett kriterium i ett framsteg, eller tar tillbaka det. Det sista e
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1521 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 663 | 1.193 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1773,7 +1773,7 @@ Får en spelare att hålla en annan plats i snabbfältet.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1534 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 676 | 1.193 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1792,7 +1792,7 @@ Hur länge en spelare måste vänta innan en grupp föremål kan användas igen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1535 | 1.900 | server | ingen | `core` | versionstålig |
+| 677 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1811,7 +1811,7 @@ Sätter hur länge en spelare måste vänta innan en grupp föremål kan använd
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1536 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 678 | 1.193 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1831,7 +1831,7 @@ Recepten i en spelares receptbok.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1546 | 1.900 | server | ingen | `core` | versionstålig |
+| 688 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1849,7 +1849,7 @@ Lägger recept i en spelares receptbok, eller tar ut dem ur den. ID:n som inte h
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1547 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 689 | 1.193 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1869,7 +1869,7 @@ Skapar en spelare utan klient: i spelarlistan och i världen som alla andra, och
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1666 | 1.900 | server | `world_write` | `core` | versionstålig |
+| 763 | 1.193 | server | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);

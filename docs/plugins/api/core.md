@@ -210,7 +210,7 @@ Sends the console a message: a line in the server's log without the plugin's nam
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1651 | 1.900 | region, global, net, server, live | none | `core` | version-resilient |
+| 748 | 1.193 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ Says which part of the plugin runs from here on in this call, for a plugin made 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1653 | 1.900 | region, global, net, server, live | none | `core` | version-resilient |
+| 750 | 1.193 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -246,7 +246,7 @@ Says that the plugin checks who may play, as one does that asks players for a pa
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1655 | 1.900 | global, net, server, live | none | `core` | version-resilient |
+| 752 | 1.193 | global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
@@ -265,7 +265,7 @@ Lets the plugin end its own slow calls, as one converted from Java does with an 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1707 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 776 | 1.193 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);

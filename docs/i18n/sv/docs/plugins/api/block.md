@@ -573,7 +573,7 @@ Ett blocks biom, ljus, redstonesignaler och klimat, och om ett tillstånd skulle
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1582 | 1.900 | region, server, live | ingen | `core` | versionstålig |
+| 699 | 1.193 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -593,7 +593,7 @@ Gör något med ett block så som spelet gör det, när steget som gjorde anrope
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1583 | 1.900 | region, server, live | `world_write` | `core` | versionstålig |
+| 700 | 1.193 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -613,7 +613,7 @@ Vad ett block skulle släppa om det slogs sönder, utan att slå sönder det. De
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1584 | 1.900 | region, server, live | ingen | `core` | versionstålig |
+| 701 | 1.193 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -634,7 +634,7 @@ Konturen av ett blocktillstånd, så som en spelare som tittar på det ser den. 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1590 | 1.900 | server | ingen | `core` | versionstålig |
+| 707 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -654,7 +654,7 @@ Gör det som att sätta blocket som står där med `flags` skulle göra, utan at
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1623 | 1.900 | region, server, live | `world_write` | `core` | versionstålig |
+| 734 | 1.193 | region, server, live | `world_write` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

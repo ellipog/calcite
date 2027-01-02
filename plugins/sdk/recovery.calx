@@ -1,0 +1,938 @@
+/// Recovery requests use an operation number for durable lookups and a short-lived ticket
+/// for polling. Keep the exact request. After a lost reply, query its receipt before retrying.
+module recovery
+
+import calcite.{
+    AbiError, BlockPos, CAP_RECOVERY_READ, ExperienceStatus, RegionCtx, STATUS_BAD_ARGUMENT,
+    STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_UNSUPPORTED, Uuid,
+}
+import item_nbt.{item_bytes, item_size}
+import kit.{TickCtx, one_tag}
+import std.nbt.{Tag, parse_snbt}
+import std.uuid.{Uuid as TextUuid}
+
+const PAGE: usize = 1048576
+const TOTAL: usize = 8388608
+const PLAYER_REQUEST: usize = 262144
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+fn too_large() -> AbiError { return AbiError { code: STATUS_BUDGET_EXCEEDED } }
+
+fn text(m: LinkedMap<String, Tag>, name: String) -> String ! AbiError {
+    let Tag.String(s) = m.find(name) else fail malformed()
+    if s.is_empty() { fail malformed() }
+    return s.copy()
+}
+
+fn number(m: LinkedMap<String, Tag>, name: String) -> i32 ! AbiError {
+    let Tag.Int(n) = m.find(name) else fail malformed()
+    return n
+}
+
+fn long_value(m: LinkedMap<String, Tag>, name: String) -> i64 ! AbiError {
+    let Tag.Long(n) = m.find(name) else fail malformed()
+    return n
+}
+
+fn flag(m: LinkedMap<String, Tag>, name: String) -> bool ! AbiError {
+    let Tag.Byte(n) = m.find(name) else fail malformed()
+    if n != 0 and n != 1 { fail malformed() }
+    return n == 1
+}
+
+fn uuid_of(m: LinkedMap<String, Tag>) -> Uuid ! AbiError {
+    let name = try text(m, "uuid")
+    let id = TextUuid.parse(name) else fail malformed()
+    if name != "{id}" { fail malformed() }
+    return Uuid { most: id.high, least: id.low }
+}
+
+fn uuid_tag(uuid: Uuid) -> Tag {
+    let id = TextUuid.new(uuid.most, uuid.least)
+    return Tag.String("{id}")
+}
+
+/// A nonempty cell is a complete saved item. Keep every component, including nested items.
+fn stack(item: Tag, empty: bool) -> bool {
+    let Tag.Compound(fields) = item else return false
+    if fields.is_empty() { return empty }
+    let Tag.String(id) = fields.find("id") else return false
+    let Tag.Int(count) = fields.find("count") else return false
+    if let components = fields.find("components") {
+        let Tag.Compound(_) = components else return false
+    }
+    return not id.is_empty() and count > 0 and count <= 99
+}
+
+fn cells(items: List<Tag>, size: usize) -> bool {
+    if items.len() != size { return false }
+    for item in items {
+        if not stack(item, true) { return false }
+    }
+    return true
+}
+
+/// The editable part of a settled inventory. An empty compound clears a slot.
+pub struct Contents {
+    /// Hotbar 0..8, bag 9..35, boots through helmet 36..39, offhand 40.
+    pub slots: List<Tag>
+    pub ender: List<Tag>
+    pub selected: i32
+    pub xp: ExperienceStatus
+}
+
+impl Contents {
+    fn valid(self) -> bool {
+        return self.selected >= 0 and self.selected <= 8 and self.xp.level >= 0 and self.xp.level <= 238609311 and
+            self.xp.total >= 0 and self.xp.progress.is_finite() and
+            self.xp.progress >= 0.0f32 and self.xp.progress < 1.0f32 and
+            cells(self.slots, 41) and cells(self.ender, 27)
+    }
+}
+
+/// The capture includes the session, menu generation, registry version and transient storage.
+/// Only a settled capture can be used as a write guard. Keep cursor and epoch together.
+pub struct Inventory {
+    pub uuid: Uuid
+    pub world: String
+    pub session: i64
+    pub menu_generation: i64
+    pub registry_version: i64
+    pub data_version: i32
+    pub revision: i64
+    pub capture_epoch: i64
+    pub history_epoch: i64
+    pub gap_id: i64
+    pub epoch: i64
+    pub cursor: i64
+    pub settled: bool
+    capture: LinkedMap<String, Tag>
+}
+
+impl Inventory {
+    /// Make a separate copy for editing. The original remains the write guard.
+    pub fn contents(self) -> Contents ! AbiError {
+        let Tag.List(slots) = self.capture.find("slots") else fail malformed()
+        let Tag.List(ender) = self.capture.find("ender") else fail malformed()
+        let Tag.Float(progress) = self.capture.find("xp_progress") else fail malformed()
+        let value = Contents {
+            slots: slots.copy(), ender: ender.copy(), selected: try number(self.capture, "selected"),
+            xp: ExperienceStatus {
+                level: try number(self.capture, "xp_level"), progress, total: try number(self.capture, "xp_total"),
+            },
+        }
+        if not value.valid() { fail malformed() }
+        return value
+    }
+
+    pub fn snapshot(self) -> Tag { return Tag.Compound(self.capture.copy()) }
+
+    fn guard(self, mode: String) -> LinkedMap<String, Tag> ! AbiError {
+        if not self.settled or not (try flag(self.capture, "settled")) { fail invalid() }
+        if (try text(self.capture, "menu")) != "inventory" { fail invalid() }
+        for name in ["cursor", "inactive_cursor"] {
+            let Tag.Compound(hand) = self.capture.find(String(name)) else fail malformed()
+            if not hand.is_empty() { fail invalid() }
+        }
+        for name in ["deposits", "pending_returns", "crafting"] {
+            let Tag.List(items) = self.capture.find(String(name)) else fail malformed()
+            if name == "crafting" {
+                if items.len() != 4 { fail malformed() }
+                for item in items {
+                    let Tag.Compound(cell) = item else fail malformed()
+                    if not cell.is_empty() { fail invalid() }
+                }
+            } else if not items.is_empty() { fail invalid() }
+        }
+        var body = LinkedMap<String, Tag>()
+        body.insert("uuid", uuid_tag(self.uuid))
+        body.insert("mode", Tag.String(mode.copy()))
+        body.insert("expected", self.snapshot())
+        return body
+    }
+}
+
+/// Each claim identifies the original slot and exact lost stack, including count.
+/// Containers, plugin items and opaque contents stay visible without claim credit.
+/// Use the positive eligible count, never the number removed from the ground.
+pub struct Claim {
+    pub slot: i32
+    pub item: Tag
+}
+
+/// World, holder and entity operation numbers are scoped to the dimension, player numbers to the UUID.
+pub enum Target {
+    Player(Uuid)
+    World(String)
+    Held(String)
+    Entity(String)
+}
+
+/// A prepared request is safe to retain. Submission only queues the work.
+pub struct Recovery {
+    request: List<u8>
+    write: bool
+}
+
+fn request(kind: String, body: own LinkedMap<String, Tag>, operation: i64? = none,
+    compensation: bool = false) -> Recovery ! AbiError {
+    let write = operation != none and kind != "receipt"
+    var envelope = LinkedMap<String, Tag>()
+    envelope.insert("kind", Tag.String(kind.copy()))
+    if let id = operation {
+        if id <= 0 { fail invalid() }
+        envelope.insert("operation", Tag.Long(id))
+    }
+    if compensation { envelope.insert("compensation", Tag.Byte(1)) }
+    envelope.insert("body", Tag.Compound(body))
+    let bytes = try item_bytes(Tag.Compound(envelope))
+    if bytes.len() > PAGE or (kind == "player" and bytes.len() > PLAYER_REQUEST) { fail too_large() }
+    return Recovery { request: bytes, write }
+}
+
+fn player(body: own LinkedMap<String, Tag>, operation: i64, compensation: bool) -> Recovery ! AbiError {
+    // The host moves these fields inside the transaction before validating its smaller budget.
+    var transaction = body.copy()
+    _ = transaction.remove("uuid")
+    transaction.insert("operation", Tag.Long(operation))
+    transaction.insert("compensation", compensation.to_nbt())
+    if (try item_size(Tag.Compound(transaction))) > PLAYER_REQUEST { fail too_large() }
+    return try request("player", body, some(operation), compensation)
+}
+
+fn grant_request(expected: Inventory, operation: i64, items: List<Tag>, on_join: bool) -> Recovery ! AbiError {
+    if items.is_empty() or items.len() > 36 { fail invalid() }
+    for item in items {
+        if not stack(item, false) { fail invalid() }
+    }
+    var body = try expected.guard("grant")
+    body.insert("items", Tag.List(items.copy()))
+    if on_join { body.insert("join", Tag.Byte(1)) }
+    return try player(body, operation, true)
+}
+
+fn dimension(world: String) -> LinkedMap<String, Tag> ! AbiError {
+    if world.is_empty() { fail invalid() }
+    var body = LinkedMap<String, Tag>()
+    body.insert("world", Tag.String(world.copy()))
+    return body
+}
+
+fn holder(world: String, uuid: Uuid, kind: String, slot: i32) -> LinkedMap<String, Tag> ! AbiError {
+    if kind.is_empty() or slot < 0 { fail invalid() }
+    var body = try dimension(world)
+    body.insert("uuid", uuid_tag(uuid))
+    body.insert("type", Tag.String(kind.copy()))
+    body.insert("slot", Tag.Int(slot))
+    return body
+}
+
+impl Recovery {
+    pub fn bytes(self) -> List<u8> { return self.request.copy() }
+
+    pub fn submit<C: TickCtx>(self, ctx: C) -> i64 ! AbiError {
+        let call = RegionCtx { token: ctx.tick_token() }
+        if self.write { return try call.recovery_apply(self.request) }
+        return try call.recovery_query(self.request)
+    }
+
+    pub fn capabilities() -> Recovery ! AbiError {
+        return try request("capabilities", LinkedMap<String, Tag>())
+    }
+
+    pub fn inventory(uuid: Uuid) -> Recovery ! AbiError {
+        var body = LinkedMap<String, Tag>()
+        body.insert("uuid", uuid_tag(uuid))
+        return try request("inventory", body)
+    }
+
+    /// From zero resumes at the last durable acknowledgement. Acknowledge only after saving
+    /// all returned rows, or after taking fresh baselines for a gap.
+    pub fn history(from: i64 = 0, limit: i32 = 64, ack: i64? = none) -> Recovery ! AbiError {
+        if from < 0 or limit < 1 or limit > 128 { fail invalid() }
+        var body = LinkedMap<String, Tag>()
+        body.insert("from", Tag.Long(from))
+        body.insert("limit", Tag.Int(limit))
+        if let saved = ack {
+            if saved < 0 { fail invalid() }
+            body.insert("ack", Tag.Long(saved))
+        }
+        return try request("history", body)
+    }
+
+    pub fn lineage(world: String, death: i64, from: i32 = 0, limit: i32 = 64) -> Recovery ! AbiError {
+        if death <= 0 or from < 0 or limit < 1 or limit > 128 { fail invalid() }
+        var body = try dimension(world)
+        body.insert("death", Tag.Long(death))
+        body.insert("from", Tag.Int(from))
+        body.insert("limit", Tag.Int(limit))
+        return try request("lineage", body)
+    }
+
+    /// A block snapshot is limited to 65,536 NBT bytes. Its revision belongs to the whole chunk.
+    pub fn world(world: String, pos: BlockPos) -> Recovery ! AbiError {
+        var body = try dimension(world)
+        body.insert("pos", pos.to_nbt())
+        return try request("world", body)
+    }
+
+    pub fn held(world: String, uuid: Uuid, kind: String, slot: i32) -> Recovery ! AbiError {
+        return try request("held", try holder(world, uuid, kind, slot))
+    }
+
+    pub fn entity(world: String, uuid: Uuid) -> Recovery ! AbiError {
+        var body = try dimension(world)
+        body.insert("uuid", uuid_tag(uuid))
+        return try request("entity", body)
+    }
+
+    pub fn receipt(target: Target, operation: i64) -> Recovery ! AbiError {
+        var body = LinkedMap<String, Tag>()
+        match target {
+            Target.Player(uuid) => {
+                body.insert("uuid", uuid_tag(uuid))
+                body.insert("kind", Tag.String("player"))
+            },
+            Target.World(world) => {
+                body = try dimension(world)
+                body.insert("kind", Tag.String("world"))
+            },
+            Target.Held(world) => {
+                body = try dimension(world)
+                body.insert("kind", Tag.String("held"))
+            },
+            Target.Entity(world) => {
+                body = try dimension(world)
+                body.insert("kind", Tag.String("entity"))
+            },
+        }
+        return try request("receipt", body, some(operation))
+    }
+
+    /// Copy the current contents, edit selected cells, then submit the whole guarded replacement.
+    pub fn replace(expected: Inventory, operation: i64, after: Contents,
+        compensation: bool = false) -> Recovery ! AbiError {
+        if not after.valid() { fail invalid() }
+        var body = try expected.guard("replace")
+        var next = expected.capture.copy()
+        next.insert("slots", Tag.List(after.slots.copy()))
+        next.insert("ender", Tag.List(after.ender.copy()))
+        next.insert("selected", Tag.Int(after.selected))
+        next.insert("xp_level", Tag.Int(after.xp.level))
+        next.insert("xp_progress", Tag.Float(after.xp.progress))
+        next.insert("xp_total", Tag.Int(after.xp.total))
+        body.insert("after", Tag.Compound(next))
+        return try player(body, operation, compensation)
+    }
+
+    /// A grant always requests compensation. The server checks permission and space for every item.
+    pub fn grant(expected: Inventory, operation: i64, items: List<Tag>) -> Recovery ! AbiError {
+        return try grant_request(expected, operation, items, false)
+    }
+
+    /// Queue compensation for an offline player using their last confirmed, settled online capture.
+    /// Persist the intent in the plugin. The queue is volatile. A queued result or pending receipt
+    /// still needs a receipt check after joining. A changed baseline or interrupted watch can refuse it.
+    pub fn grant_on_join(expected: Inventory, operation: i64, items: List<Tag>) -> Recovery ! AbiError {
+        return try grant_request(expected, operation, items, true)
+    }
+
+    /// Use a fresh operation number and the capture matching the previous receipt's after state.
+    pub fn undo(expected: Inventory, operation: i64, previous: i64, compensation: bool = false) -> Recovery ! AbiError {
+        if previous <= 0 or previous >= operation { fail invalid() }
+        var body = try expected.guard("undo")
+        body.insert("undo", Tag.Long(previous))
+        return try player(body, operation, compensation)
+    }
+
+    /// Claim only quantities the server can still prove were destroyed and have not been credited.
+    pub fn claim(expected: Inventory, operation: i64, death: i64, claims: List<Claim>) -> Recovery ! AbiError {
+        if death <= 0 or claims.is_empty() or claims.len() > 36 { fail invalid() }
+        var rows = List<Tag>()
+        var seen = Set<i32>()
+        for claim in claims {
+            if claim.slot < 0 or claim.slot > 40 or seen.contains(claim.slot) or not stack(claim.item, false) {
+                fail invalid()
+            }
+            seen.insert(claim.slot)
+            var row = LinkedMap<String, Tag>()
+            row.insert("slot", Tag.Int(claim.slot))
+            row.insert("item", claim.item.copy())
+            rows.push(Tag.Compound(row))
+        }
+        var body = try expected.guard("claim")
+        body.insert("death", Tag.Long(death))
+        body.insert("claims", Tag.List(rows))
+        return try player(body, operation, false)
+    }
+
+    /// A single guarded row. For the inverse use the receipt's after as expected and before as after.
+    /// Keep complete block entity id, x, y and z fields, and every occupied slot's exact stack and position.
+    pub fn set_block(expected: Tag, operation: i64, batch: i64, row: i32, after: Tag) -> Recovery ! AbiError {
+        if batch <= 0 or row < 0 { fail invalid() }
+        let Tag.Compound(at) = expected else fail invalid()
+        let Tag.Compound(next) = after else fail invalid()
+        let Tag.IntArray(pos) = at.find("pos") else fail invalid()
+        if pos.len() != 3 { fail invalid() }
+        _ = try text(next, "state")
+        if let data = next.find("entity") {
+            let Tag.Compound(_) = data else fail invalid()
+        }
+        var body = try dimension(try text(at, "world"))
+        body.insert("pos", Tag.IntArray(pos.copy()))
+        body.insert("batch", Tag.Long(batch))
+        body.insert("row", Tag.Int(row))
+        body.insert("expected", expected.copy())
+        body.insert("after", after.copy())
+        return try request("world", body, some(operation))
+    }
+
+    /// Use the full holder snapshot. Frames require an explicit rotation, zero when cleared.
+    pub fn set_held(expected: Tag, operation: i64, after: Tag, rotation: i32? = none,
+        compensation: bool = false) -> Recovery ! AbiError {
+        let Tag.Compound(at) = expected else fail invalid()
+        if not stack(after, true) { fail invalid() }
+        let kind = try text(at, "type")
+        var body = try holder(try text(at, "world"), try uuid_of(at), kind, try number(at, "slot"))
+        let frame = kind == "minecraft:item_frame" or kind == "minecraft:glow_item_frame"
+        if frame {
+            let turn = rotation else fail invalid()
+            let Tag.Compound(fields) = after else fail invalid()
+            if turn < 0 or turn > 7 or (fields.is_empty() and turn != 0) { fail invalid() }
+            if not fields.is_empty() and (try number(fields, "count")) != 1 { fail invalid() }
+            body.insert("rotation", Tag.Int(turn))
+        } else if rotation != none { fail invalid() }
+        body.insert("expected", expected.copy())
+        body.insert("after", after.copy())
+        return try request("held", body, some(operation), compensation)
+    }
+
+    /// Invert one guarded spawn or removal. The server decides whether the original identity is safe.
+    pub fn invert_entity(expected: Tag, operation: i64) -> Recovery ! AbiError {
+        let Tag.Compound(at) = expected else fail invalid()
+        _ = try flag(at, "present")
+        var body = try dimension(try text(at, "world"))
+        body.insert("uuid", uuid_tag(try uuid_of(at)))
+        body.insert("expected", expected.copy())
+        return try request("entity", body, some(operation))
+    }
+}
+
+// Whether a server of this API version has the calls.
+fn recovery_layout(version: u32) -> bool {
+    return version >> 16 == 1 and version >= 0x100c0
+}
+
+/// Check the running host and its read grant before requesting the full capability report.
+pub fn available<C: TickCtx>(ctx: C) -> bool ! AbiError {
+    let call = RegionCtx { token: ctx.tick_token() }
+    let version = try call.abi_version()
+    if not recovery_layout(version) { return false }
+    return try call.has_capability(CAP_RECOVERY_READ)
+}
+
+pub fn watch<C: TickCtx>(ctx: C, enabled: bool) ! AbiError {
+    let call = RegionCtx { token: ctx.tick_token() }
+    try call.recovery_watch(enabled)
+}
+
+pub struct Capabilities {
+    pub schema: i32
+    pub history: bool
+    pub write: bool
+    pub compensate: bool
+    pub page_limit: i32
+    pub result_limit: i32
+    pub request_limit: i32
+}
+
+pub struct HistoryRow {
+    pub id: i64
+    pub session: i64
+    pub kind: String
+    pub needs_baseline: bool
+    pub record: Tag
+}
+
+/// A gap invalidates replay, including a gap-only page without rows.
+pub struct HistoryPage {
+    pub gap: bool
+    pub epoch: i64
+    pub ack: i64
+    pub through: i64
+    pub tail: i64
+    pub missed: i64
+    pub rows: List<HistoryRow>
+}
+
+pub struct LineagePage {
+    pub gap: bool
+    pub death: i64
+    pub epoch: i64
+    pub world: String
+    pub next: i32
+    pub more: bool
+    pub rows: List<Tag>
+}
+
+/// Actual state on each side of a successful operation. A world change can still await a save.
+pub struct Changes {
+    pub before: Tag
+    pub after: Tag
+    pub saved: bool?
+}
+
+/// Preserve unknown fields and statuses. A partial, missing or uncertain outcome is never success.
+pub struct Reply {
+    pub status: String
+    pub reason: String?
+    pub data: LinkedMap<String, Tag>
+}
+
+impl Reply {
+    pub fn decode(bytes: List<u8>) -> Reply ! AbiError {
+        if bytes.len() > TOTAL { fail too_large() }
+        let Tag.Compound(data) = try one_tag(bytes) else fail malformed()
+        let status = try text(data, "status")
+        var reason: String? = none
+        if let value = data.find("reason") {
+            let Tag.String(s) = value else fail malformed()
+            reason = some(s.copy())
+        }
+        return Reply { status, reason, data }
+    }
+
+    pub fn capabilities(self) -> Capabilities ! AbiError {
+        if self.status != "ok" { fail invalid() }
+        return Capabilities {
+            schema: try number(self.data, "schema"), history: try flag(self.data, "history"),
+            write: try flag(self.data, "write"), compensate: try flag(self.data, "compensate"),
+            page_limit: try number(self.data, "page_limit"), result_limit: try number(self.data, "result_limit"),
+            request_limit: try number(self.data, "request_limit"),
+        }
+    }
+
+    /// Use the snapshot as one opaque guard, preserving coordinates, revisions and generation fields.
+    pub fn snapshot(self) -> Tag ! AbiError {
+        if self.status != "ok" { fail invalid() }
+        let Tag.Compound(capture) = self.data.find("snapshot") else fail malformed()
+        return Tag.Compound(capture.copy())
+    }
+
+    pub fn changes(self) -> Changes ! AbiError {
+        if self.status != "committed" and self.status != "applied" { fail invalid() }
+        let Tag.Compound(before) = self.data.find("before") else fail malformed()
+        let Tag.Compound(after) = self.data.find("after") else fail malformed()
+        var saved: bool? = none
+        if self.data.contains("saved") { saved = some(try flag(self.data, "saved")) }
+        return Changes { before: Tag.Compound(before.copy()), after: Tag.Compound(after.copy()), saved }
+    }
+
+    pub fn inventory(self) -> Inventory ! AbiError {
+        if self.status != "ok" { fail invalid() }
+        let Tag.Compound(m) = self.data.find("snapshot") else fail malformed()
+        if (try number(m, "schema")) != 1 { fail AbiError { code: STATUS_UNSUPPORTED } }
+        let value = Inventory {
+            uuid: try uuid_of(m), revision: try long_value(m, "revision"), epoch: try long_value(self.data, "epoch"),
+            world: try text(m, "world"), session: try long_value(m, "session"),
+            menu_generation: try long_value(m, "menu_generation"),
+            registry_version: try long_value(m, "registry_version"), capture_epoch: try long_value(m, "epoch"),
+            data_version: try number(m, "data_version"),
+            history_epoch: if self.data.contains("history_epoch") { try long_value(self.data, "history_epoch") } else { 0 },
+            gap_id: if self.data.contains("gap_id") { try long_value(self.data, "gap_id") } else { 0 },
+            cursor: try long_value(self.data, "cursor"), settled: try flag(m, "settled"), capture: m.copy(),
+        }
+        _ = try value.contents()
+        return value
+    }
+
+    pub fn history(self) -> HistoryPage ! AbiError {
+        if self.status != "ok" and self.status != "gap" { fail invalid() }
+        let Tag.List(entries) = self.data.find("rows") else fail malformed()
+        if entries.len() > 128 { fail malformed() }
+        var rows = List<HistoryRow>()
+        var owner_gap = false
+        var last: i64 = 0
+        for entry in entries {
+            let Tag.Compound(m) = entry else fail malformed()
+            let Tag.Compound(record) = m.find("record") else fail malformed()
+            let id = try long_value(m, "id")
+            if id <= last or (last != 0 and id != last + 1) { fail malformed() }
+            last = id
+            let kind = try text(m, "kind")
+            let needs_baseline = kind == "inventory_gap" or (m.contains("needs_baseline") and (try flag(m, "needs_baseline")))
+            if needs_baseline { owner_gap = true }
+            rows.push(HistoryRow {
+                id, session: try long_value(m, "session"), kind, needs_baseline,
+                record: Tag.Compound(record.copy()),
+            })
+        }
+        let through = try long_value(self.data, "through")
+        let missed = try long_value(self.data, "missed")
+        if last > through { fail malformed() }
+        return HistoryPage {
+            gap: self.status == "gap" or missed != 0 or owner_gap, epoch: try long_value(self.data, "epoch"),
+            ack: try long_value(self.data, "ack"), through, tail: try long_value(self.data, "tail"), missed, rows,
+        }
+    }
+
+    pub fn lineage(self) -> LineagePage ! AbiError {
+        if self.status != "ok" and self.status != "gap" { fail invalid() }
+        let Tag.List(rows) = self.data.find("rows") else fail malformed()
+        if rows.len() > 128 { fail malformed() }
+        for row in rows {
+            let Tag.Compound(_) = row else fail malformed()
+        }
+        return LineagePage {
+            gap: self.status == "gap", death: try long_value(self.data, "death"),
+            epoch: try long_value(self.data, "epoch"), world: try text(self.data, "world"),
+            next: try number(self.data, "next"), more: try flag(self.data, "more"), rows: rows.copy(),
+        }
+    }
+}
+
+fn append_page(bytes: mut List<u8>, page: List<u8>) -> bool ! AbiError {
+    if page.len() > PAGE or page.len() > TOTAL - bytes.len() { fail too_large() }
+    bytes.extend(page)
+    return page.len() < PAGE
+}
+
+/// Poll in a later tick. None means still pending. Expiration and other errors are propagated.
+/// An exact multiple of the page size needs a final empty read, even at the total limit.
+pub fn poll<C: TickCtx>(ctx: C, ticket: i64) -> Reply? ! AbiError {
+    if ticket <= 0 { fail invalid() }
+    let call = RegionCtx { token: ctx.tick_token() }
+    var bytes = List<u8>()
+    loop {
+        let page = match call.recovery_result(ticket, i32.wrap(bytes.len()), i32.wrap(PAGE)) {
+            ok(data) => data,
+            err(e) => {
+                if e.code == STATUS_NOT_FOUND and bytes.is_empty() { return none }
+                fail e
+            },
+        }
+        if try append_page(mut bytes, page) { return some(try Reply.decode(bytes)) }
+    }
+}
+
+fn sample_capture() -> Reply {
+    let Tag.Compound(m) = parse_snbt(#"
+    {
+        schema:1,data_version:5141,registry_version:42L,uuid:'01234567-89ab-cdef-fedc-ba9876543210',
+        world:'minecraft:overworld',session:5L,epoch:3L,revision:23L,menu_generation:44L,selected:8,
+        xp_level:17,xp_progress:0.125f,xp_total:345,menu:inventory,settled:1b,cursor:{},inactive_cursor:{},
+        crafting:[{},{},{},{}],deposits:[],pending_returns:[]
+    }
+    "#)! else panic("missing inventory")
+    var fields = m.copy()
+    let item = parse_snbt(#"
+    {
+        id:'minecraft:shulker_box',count:1,components:{
+            'minecraft:container':[{slot:2,item:{id:'example:book',count:1,components:{
+                'minecraft:custom_data':{serial:9007199254740993L,bytes:[B;1b,-2b]},
+                'minecraft:custom_name':{text:'Tome',italic:0b},'example:charges':7
+            }}}]
+        }
+    }
+    "#)!
+    var slots = List<Tag>()
+    var ender = List<Tag>()
+    for i in 0..41 {
+        slots.push(Tag.Compound(LinkedMap<String, Tag>()))
+        if i < 27 { ender.push(Tag.Compound(LinkedMap<String, Tag>())) }
+    }
+    slots[40] = item
+    fields.insert("slots", Tag.List(slots))
+    fields.insert("ender", Tag.List(ender))
+    var result = LinkedMap<String, Tag>()
+    result.insert("status", Tag.String("ok"))
+    result.insert("snapshot", Tag.Compound(fields))
+    result.insert("cursor", Tag.Long(87))
+    result.insert("epoch", Tag.Long(3))
+    return Reply.decode(item_bytes(Tag.Compound(result))!)!
+}
+
+fn check_envelope(prepared: Recovery, kind: String, operation: i64 = 0,
+    compensation: bool = false) -> LinkedMap<String, Tag> {
+    let Tag.Compound(m) = one_tag(prepared.bytes())! else panic("missing request")
+    assert(m["kind"] == Tag.String(kind.copy()))
+    assert(prepared.write == (operation > 0 and kind != "receipt"))
+    if operation > 0 { assert(m["operation"] == Tag.Long(operation)) } else { assert(not m.contains("operation")) }
+    if compensation { assert(m["compensation"] == Tag.Byte(1)) } else { assert(not m.contains("compensation")) }
+    let Tag.Compound(body) = m.find("body") else panic("missing body")
+    assert(not body.contains("operation") and not body.contains("compensation"))
+    return body.copy()
+}
+
+@test
+fn recovery_discovery_and_receipts() {
+    assert(check_envelope(Recovery.capabilities()!, "capabilities").is_empty())
+    let report = parse_snbt(#"
+    {
+        status:ok,schema:1,history:1b,write:1b,compensate:0b,
+        page_limit:1048576,result_limit:8388608,request_limit:1048576
+    }
+    "#)!
+    let caps = Reply.decode(item_bytes(report)!)!.capabilities()!
+    assert(caps.schema == 1 and caps.history and caps.write and not caps.compensate)
+    assert(caps.page_limit == 1048576 and caps.result_limit == 8388608 and caps.request_limit == 1048576)
+    let uuid = Uuid { most: 0x0123456789abcdefu64, least: 0xfedcba9876543210u64 }
+    let inventory = check_envelope(Recovery.inventory(uuid)!, "inventory")
+    assert(inventory["uuid"] == Tag.String("01234567-89ab-cdef-fedc-ba9876543210"))
+    let account = check_envelope(Recovery.receipt(Target.Player(uuid), 51)!, "receipt", 51)
+    assert(account["kind"] == Tag.String("player") and account["uuid"] == inventory["uuid"])
+    for (target, kind) in [(Target.World("w"), "world"), (Target.Held("w"), "held"), (Target.Entity("w"), "entity")] {
+        let body = check_envelope(Recovery.receipt(target, 52)!, "receipt", 52)
+        assert(body["kind"] == Tag.String(String(kind)) and body["world"] == Tag.String("w"))
+    }
+    let err(e) = Recovery.receipt(Target.Player(uuid), 0) else panic("allowed operation zero")
+    assert(e.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn recovery_preserves_nested_stacks_empty_cells_and_exact_experience() {
+    let reply = sample_capture()
+    let original = reply.inventory()!
+    assert(original.revision == 23 and original.cursor == 87 and original.epoch == 3 and original.settled)
+    assert(original.session == 5 and original.menu_generation == 44 and original.registry_version == 42)
+    var after = original.contents()!
+    let held = after.slots[40].copy()
+    let empty = after.ender[26].copy()
+    after.ender[26] = held.copy()
+    after.slots[40] = empty.copy()
+    after.selected = 0
+    let change = Recovery.replace(original, 40, after)!
+    let body = check_envelope(change, "player", 40)
+    assert(body["expected"] == reply.snapshot()! and body["mode"] == Tag.String("replace"))
+    let unchanged = original.contents()!
+    assert(unchanged.slots[40] == held and unchanged.ender[26] == empty)
+    let Tag.Compound(next) = body.find("after") else panic("missing replacement")
+    let Tag.List(slots) = next.find("slots") else panic("missing personal slots")
+    let Tag.List(ender) = next.find("ender") else panic("missing ender slots")
+    assert(slots.len() == 41 and ender.len() == 27 and slots[40] == empty and ender[26] == held)
+    assert(next["selected"] == Tag.Int(0) and next["revision"] == Tag.Long(23))
+    assert(next["xp_progress"] == Tag.Float(0.125f32) and next["xp_total"] == Tag.Int(345))
+    assert(next["xp_level"] == Tag.Int(17) and next["menu_generation"] == Tag.Long(44))
+    after.xp.progress = 1.0f32
+    let err(progress) = Recovery.replace(original, 41, after) else panic("accepted an invalid XP fraction")
+    assert(progress.code == STATUS_BAD_ARGUMENT)
+    after.xp.progress = 0.5f32
+    _ = check_envelope(Recovery.replace(original, 41, after, true)!, "player", 41, true)
+    after.ender[0] = Tag.End
+    let err(cell) = Recovery.replace(original, 41, after) else panic("treated an invalid stack as empty")
+    assert(cell.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn recovery_rejects_other_layouts() {
+    assert(recovery_layout(0x100c0) and recovery_layout(0x100c8))
+    for version in [0x10000u32, 0x100bf, 0x200c0] { assert(not recovery_layout(version)) }
+}
+
+@test
+fn recovery_claim_grant_and_undo_are_distinct_operations() {
+    var original = sample_capture().inventory()!
+    let first_view = original.contents()!
+    let item = first_view.slots[40].copy()
+    let grant = check_envelope(Recovery.grant(original, 41, [item.copy()])!, "player", 41, true)
+    assert(grant["mode"] == Tag.String("grant") and grant["items"] == Tag.List([item.copy()]))
+    assert(not grant.contains("join"))
+    let undo = check_envelope(Recovery.undo(original, 42, 41, true)!, "player", 42, true)
+    assert(undo["mode"] == Tag.String("undo") and undo["undo"] == Tag.Long(41))
+    let claim = Claim { slot: 40, item: item.copy() }
+    let credit = check_envelope(Recovery.claim(original, 43, 64, [claim.copy()])!, "player", 43)
+    assert(not credit.contains("join") and not undo.contains("join"))
+    assert(credit["mode"] == Tag.String("claim") and credit["death"] == Tag.Long(64))
+    let Tag.List(rows) = credit.find("claims") else panic("missing claim")
+    let Tag.Compound(first) = rows[0] else panic("missing claim entry")
+    assert(first["item"] == item and first["slot"] == Tag.Int(40))
+    let err(reused) = Recovery.undo(original, 41, 41) else panic("reused an operation number")
+    let err(duplicate) = Recovery.claim(original, 43, 64, [claim.copy(), claim.copy()]) else panic("duplicate claim")
+    let err(missing) = Recovery.grant(original, 42, []) else panic("empty grant")
+    assert(reused.code == STATUS_BAD_ARGUMENT and duplicate.code == STATUS_BAD_ARGUMENT)
+    assert(missing.code == STATUS_BAD_ARGUMENT)
+    original.settled = false
+    let err(unsettled) = Recovery.grant(original, 44, [item]) else panic("accepted an unsettled inventory")
+    assert(unsettled.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn recovery_offline_grant_waits_for_the_join_receipt() {
+    let reply = sample_capture()
+    var original = reply.inventory()!
+    let first_view = original.contents()!
+    let item = first_view.slots[40].copy()
+    var replacement = original.contents()!
+    replacement.selected = 0
+    let online = check_envelope(Recovery.replace(original, 45, replacement)!, "player", 45)
+    assert(not online.contains("join"))
+    let change = Recovery.grant_on_join(original, 46, [item.copy()])!
+    let body = check_envelope(change, "player", 46, true)
+    assert(body["join"] == Tag.Byte(1) and body["mode"] == Tag.String("grant"))
+    assert(body["expected"] == reply.snapshot()! and body["items"] == Tag.List([item.copy()]))
+    let lookup = check_envelope(Recovery.receipt(Target.Player(original.uuid), 46)!, "receipt", 46)
+    assert(lookup["uuid"] == body["uuid"] and not lookup.contains("join"))
+    for status in ["queued", "pending"] {
+        let waiting = Reply.decode(item_bytes(parse_snbt("\{status:'{status}',operation:46L\}")!)!)!
+        assert(waiting.status == status)
+        let err(e) = waiting.changes() else panic("treated an outstanding grant as committed")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let done = parse_snbt(#"
+    {
+        status:committed,operation:46L,join:1b,watch_epoch:9L,before:{revision:23L},after:{revision:24L}
+    }
+    "#)!
+    let receipt = Reply.decode(item_bytes(done)!)!
+    assert(receipt.data["join"] == Tag.Byte(1) and receipt.data["watch_epoch"] == Tag.Long(9))
+    assert(receipt.changes()!.after == parse_snbt(#"{revision:24L}"#)!)
+    original.settled = false
+    let err(unsettled) = Recovery.grant_on_join(original, 47, [item]) else panic("accepted a transient capture")
+    assert(unsettled.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn recovery_rejects_inconsistent_or_oversized_captures_before_submission() {
+    var source = sample_capture().inventory()!
+    let mutating = source.contents()!
+    source.capture.insert("cursor", mutating.slots[40].copy())
+    let err(cursor) = Recovery.replace(source, 1, mutating) else panic("ignored a carried item")
+    assert(cursor.code == STATUS_BAD_ARGUMENT)
+    source.capture.insert("cursor", Tag.Compound(LinkedMap<String, Tag>()))
+    source.capture.insert("pending_returns", Tag.List([mutating.slots[40].copy()]))
+    let err(pending) = Recovery.undo(source, 2, 1) else panic("ignored a pending return")
+    assert(pending.code == STATUS_BAD_ARGUMENT)
+    source.capture.insert("pending_returns", Tag.List([]))
+    source.capture.insert("extra", Tag.ByteArray([0i8; PLAYER_REQUEST]))
+    let err(large) = Recovery.undo(source, 2, 1) else panic("truncated an oversized guard")
+    assert(large.code == STATUS_BUDGET_EXCEEDED)
+    var incomplete = sample_capture()
+    incomplete.data.insert("snapshot", parse_snbt(#"{schema:1,uuid:'bad'}"#)!)
+    let err(bad) = incomplete.inventory() else panic("accepted an incomplete capture")
+    assert(bad.code == STATUS_BAD_LAYOUT)
+}
+
+@test
+fn recovery_accounts_for_the_whole_player_envelope() {
+    for compensation in [false, true] {
+        var before = sample_capture().inventory()!
+        before.capture.insert("extra", Tag.ByteArray([]))
+        let used = Recovery.undo(before, 2, 1, compensation)!.request.len()
+        assert(used < PLAYER_REQUEST)
+        let n = PLAYER_REQUEST - used
+        before.capture.insert("extra", Tag.ByteArray([0i8; n]))
+        assert(Recovery.undo(before, 2, 1, compensation)!.request.len() == PLAYER_REQUEST)
+        before.capture.insert("extra", Tag.ByteArray([0i8; n + 1]))
+        let err(e) = Recovery.undo(before, 2, 1, compensation) else panic("sent an oversized request")
+        assert(e.code == STATUS_BUDGET_EXCEEDED)
+    }
+}
+
+@test
+fn recovery_pages_keep_explicit_gaps_and_distinct_cursors() {
+    let query = check_envelope(Recovery.history(10, 128, some(8))!, "history")
+    assert(query["from"] == Tag.Long(10) and query["limit"] == Tag.Int(128) and query["ack"] == Tag.Long(8))
+    let page = parse_snbt(#"
+    {
+        status:ok,epoch:1L,ack:8L,through:11L,tail:15L,missed:0L,
+        rows:[{id:11L,session:2L,kind:inventory_change,record:{changes:[{before:{},after:{id:'test:gem',count:1}}]}}]
+    }
+    "#)!
+    let history = Reply.decode(item_bytes(page)!)!.history()!
+    assert(not history.gap and history.rows.len() == 1 and history.rows[0].id == 11)
+    assert(history.rows[0].kind == "inventory_change" and history.through == 11 and history.tail == 15)
+    let repeated = parse_snbt(#"
+    {
+        status:ok,epoch:1L,ack:8L,through:11L,tail:15L,missed:0L,
+        rows:[{id:11L,session:2L,kind:death,record:{}},{id:11L,session:2L,kind:death,record:{}}]
+    }
+    "#)!
+    let err(dup) = Reply.decode(item_bytes(repeated)!)!.history() else panic("accepted a duplicate history ID")
+    assert(dup.code == STATUS_BAD_LAYOUT)
+    let gap = parse_snbt(#"{status:gap,epoch:2L,ack:8L,through:11L,tail:15L,missed:9223372036854775807L,rows:[]}"#)!
+    let missed = Reply.decode(item_bytes(gap)!)!.history()!
+    assert(missed.gap and missed.rows.is_empty() and missed.missed == i64.MAX and missed.ack == 8)
+    let paused = parse_snbt(#"
+    {
+        status:ok,epoch:2L,ack:8L,through:11L,tail:15L,missed:0L,
+        rows:[{id:9L,session:2L,kind:inventory_gap,record:{gap_id:17L}},
+              {id:10L,session:2L,kind:inventory_change,record:{}},
+              {id:11L,session:2L,kind:inventory_change,needs_baseline:1b,record:{gap_id:17L}}]
+    }
+    "#)!
+    let resync = Reply.decode(item_bytes(paused)!)!.history()!
+    assert(resync.gap and resync.missed == 0)
+    assert(resync.rows[0].needs_baseline and not resync.rows[1].needs_baseline and resync.rows[2].needs_baseline)
+    let query2 = check_envelope(Recovery.lineage("w", 32, 7, 1)!, "lineage")
+    assert(query2["death"] == Tag.Long(32) and query2["from"] == Tag.Int(7) and query2["limit"] == Tag.Int(1))
+    let line = parse_snbt(#"{status:ok,world:w,death:32L,epoch:2L,rows:[{action:merge,eligible:0}],next:8,more:1b}"#)!
+    let lineage = Reply.decode(item_bytes(line)!)!.lineage()!
+    assert(not lineage.gap and lineage.more and lineage.next == 8 and lineage.death == 32 and lineage.rows.len() == 1)
+    let err(large) = Recovery.history(0, 129) else panic("large history page")
+    let err(zero) = Recovery.lineage("w", 32, 0, 0) else panic("empty lineage page")
+    assert(large.code == STATUS_BAD_ARGUMENT and zero.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn recovery_uses_the_original_target_and_full_guard() {
+    let uuid = Uuid { most: 0x0123456789abcdefu64, least: 0xfedcba9876543210u64 }
+    let pos = BlockPos { x: 9, y: 65, z: -7 }
+    let location = check_envelope(Recovery.world("w", pos)!, "world")
+    assert(location["pos"] == Tag.IntArray([9, 65, -7]) and location["world"] == Tag.String("w"))
+    let at = parse_snbt(#"{world:w,pos:[I;9,65,-7],epoch:8L,revision:9L,handle:10L,state:'minecraft:air'}"#)!
+    let stone = parse_snbt(#"{state:'minecraft:stone'}"#)!
+    let block = check_envelope(Recovery.set_block(at, 22, 41, 3, stone)!, "world", 22)
+    assert(block["expected"] == at and block["after"] == stone and block["pos"] == location["pos"])
+    assert(block["batch"] == Tag.Long(41) and block["row"] == Tag.Int(3))
+    let frame = parse_snbt(#"
+    {
+        world:w,uuid:'01234567-89ab-cdef-fedc-ba9876543210',type:'minecraft:glow_item_frame',slot:0,
+        epoch:1L,revision:2L,incarnation:3L,x:1.0d,y:2.0d,z:3.0d,viewers:[L;1L,2L],rotation:3,
+        stack:{id:'minecraft:stick',count:1}
+    }
+    "#)!
+    let target = check_envelope(Recovery.held("w", uuid, "minecraft:glow_item_frame", 0)!, "held")
+    let clear = Tag.Compound(LinkedMap<String, Tag>())
+    let held = check_envelope(Recovery.set_held(frame, 23, clear, some(0))!, "held", 23)
+    assert(held["expected"] == frame and held["after"] == clear and held["rotation"] == Tag.Int(0))
+    assert(held["uuid"] == target["uuid"] and held["type"] == target["type"] and held["slot"] == target["slot"])
+    let err(rotation) = Recovery.set_held(frame, 23, clear, some(3)) else panic("kept rotation on a cleared frame")
+    let err(count) = Recovery.set_held(frame, 23, parse_snbt(#"{id:'minecraft:stick',count:2}"#)!, some(3)) else panic("allowed two items in a frame")
+    assert(rotation.code == STATUS_BAD_ARGUMENT and count.code == STATUS_BAD_ARGUMENT)
+    let spawn = parse_snbt(#"
+    {
+        world:w,uuid:'01234567-89ab-cdef-fedc-ba9876543210',type:'minecraft:pig',present:1b,id:5,
+        epoch:8L,incarnation:9L,state:{Health:12.0f}
+    }
+    "#)!
+    let who = check_envelope(Recovery.entity("w", uuid)!, "entity")
+    let inverse = check_envelope(Recovery.invert_entity(spawn, 24)!, "entity", 24)
+    assert(inverse["expected"] == spawn and inverse["uuid"] == who["uuid"] and inverse["world"] == who["world"])
+    assert(not inverse.contains("after"))
+}
+
+@test
+fn recovery_requires_complete_pages_and_never_infers_success() {
+    var data = List<u8>()
+    let full: List<u8> = [0u8; PAGE]
+    for _ in 0..8 { assert(not append_page(mut data, full)!) }
+    assert(data.len() == TOTAL and append_page(mut data, [])!)
+    let err(large) = append_page(mut data, [1u8]) else panic("accepted bytes after the limit")
+    assert(large.code == STATUS_BUDGET_EXCEEDED)
+    let response = parse_snbt(#"{status:partial,reason:unsaved,operation:3L,before:{},future:23L}"#)!
+    var bytes = item_bytes(response)!
+    let result = Reply.decode(bytes)!
+    assert(result.status == "partial" and result.reason == some(String("unsaved")))
+    assert(result.data["future"] == Tag.Long(23))
+    let err(partial) = result.changes() else panic("mistook a partial operation for success")
+    assert(partial.code == STATUS_BAD_ARGUMENT)
+    let applied = parse_snbt(#"{status:applied,before:{revision:4L},after:{revision:5L},saved:0b}"#)!
+    let changes = Reply.decode(item_bytes(applied)!)!.changes()!
+    assert(changes.saved == some(false) and changes.before != changes.after)
+    bytes.push(0)
+    let err(extra) = Reply.decode(bytes) else panic("accepted trailing data")
+    let err(short) = Reply.decode([10u8]) else panic("accepted a truncated result")
+    let err(missing) = Reply.decode([]) else panic("accepted an empty result")
+    assert(extra.code == STATUS_BAD_LAYOUT and short.code == STATUS_BAD_LAYOUT and missing.code == STATUS_BAD_LAYOUT)
+}

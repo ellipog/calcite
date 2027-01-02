@@ -422,7 +422,7 @@ Varje leverantör namnger featuren som den behöver. En plugin kan kontrollera e
 
 | Leverantör | Feature | Åtgärder | Vad den täcker |
 | --- | --- | --- | --- |
-| `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure`, 3 `init`, 4 `shutdown` | Chunkgenerering för en dimension, hel eller per steg. Se [Världsgenerering](worldgen.md). |
+| `"worldgen"` | `worldgen` | 0 `stage`, 1 `spawn_position`, 2 `locate_structure`, 3 `init`, 4 `shutdown`, 5 `locate_biome`, 6 `base_height` | Chunkgenerering för en dimension, hel eller per steg. Se [Världsgenerering](worldgen.md). |
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | De äldre lagringsåtgärderna för hela chunkar, som det inte går att göra anspråk på. En plugin erbjuder en världs lagring med `storage_claim` i stället. Dess lagerfiler stöder `storage_file_read_at`, `storage_file_write_at` och `storage_file_size`. `storage_current_handle` returnerar lagringshandtaget i alla lagringsanrop. Se [chunklagring](../../../../../docs/plugins/STORAGE.md) (på engelska). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | En mobbtyps AI, i en skrivskyddad fas och en ändrande fas, och målen som pluginer lägger till. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Vägsökningar och nodkostnader för mobbar. |

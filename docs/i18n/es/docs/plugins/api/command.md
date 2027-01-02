@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `spec` | `bytes` | Un compuesto NBT: `path`, las palabras literales, la primera de las cuales puede empezar con una `/` propia; `args`, los argumentos con sus analizadores de Brigadier; `optional_from`, el índice del primero opcional; `permission`, el nodo; y `scope`, `region` para jugadores, `global` también para la consola, o `live` para ambos, ejecutado por la instancia live del plugin. Además, `replace` (un bool, para tomar un nombre que tiene vanilla), `replace_calcite` (lo mismo para uno propio de Calcite; ambos requieren `whole_world`) y `namespace` (una de las carpetas de datos del plugin en minúsculas, que va delante del nombre en lugar del ID del plugin). Desde 1.900 también `joins`, un bool, para una parte de un comando que tiene vanilla u otro plugin: con la ruta `team` y `shop`, `/team shop` es del plugin y el resto de `/team` sigue como estaba, para las mismas personas. También requiere `whole_world`. También se puede incluir `help`, texto sin formato opcional para `/help`, de hasta ocho líneas y 2048 bytes en UTF-8. El único carácter de control de los grupos C0 y C1 permitido es LF. Se prohíben los tabuladores, DEL y el signo de sección (`U+00A7`) que introduce los códigos de color. `@command` comprueba el texto de ayuda durante la compilación. El servidor lo comprueba al registrar el comando. |
+| `spec` | `bytes` | Un compuesto NBT: `path`, las palabras literales, la primera de las cuales puede empezar con una `/` propia; `args`, los argumentos con sus analizadores de Brigadier; `optional_from`, el índice del primero opcional; `permission`, el nodo; y `scope`, `region` para jugadores, `global` también para la consola, o `live` para ambos, ejecutado por la instancia live del plugin. Además, `replace` (un bool, para tomar un nombre que tiene vanilla), `replace_calcite` (lo mismo para uno propio de Calcite; ambos requieren `whole_world`) y `namespace` (una de las carpetas de datos del plugin en minúsculas, que va delante del nombre en lugar del ID del plugin). Desde 1.193 también `joins`, un bool, para una parte de un comando que tiene vanilla u otro plugin: con la ruta `team` y `shop`, `/team shop` es del plugin y el resto de `/team` sigue como estaba, para las mismas personas. También requiere `whole_world`. También se puede incluir `help`, texto sin formato opcional para `/help`, de hasta ocho líneas y 2048 bytes en UTF-8. El único carácter de control de los grupos C0 y C1 permitido es LF. Se prohíben los tabuladores, DEL y el signo de sección (`U+00A7`) que introduce los códigos de color. `@command` comprueba el texto de ayuda durante la compilación. El servidor lo comprueba al registrar el comando. |
 
 Resultado: [`handle:command`](README.md#handles). El comando.
 
@@ -70,7 +70,7 @@ Registra un comando, como `command_register`, cuando el plugin ya se ha cargado.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1501 | 1.900 | global, server, live | `commands` | `core` | independiente de la versión del protocolo |
+| 643 | 1.193 | global, server, live | `commands` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ Retira un comando que registró el plugin. Devuelve `stale_handle` si no lo tien
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1502 | 1.900 | global, server, live | `commands` | `core` | independiente de la versión del protocolo |
+| 644 | 1.193 | global, server, live | `commands` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ Ejecuta un comando como un jugador, con sus permisos, en la barrera. Es como si 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1503 | 1.900 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+| 645 | 1.193 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ Los nombres de todos los comandos que hay, los del servidor y los de los plugins
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1517 | 1.900 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 659 | 1.193 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ Ejecuta un comando como la consola, una entidad o un bloque de comandos antes de
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1522 | 1.900 | server | `console` | `core` | independiente de la versión del protocolo |
+| 664 | 1.193 | server | `console` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +147,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | Parámetro | Tipo | Descripción |
 | --- | --- | --- |
-| `from` | `bytes` | Quién lo ejecuta, un compound NBT. Vacío es la consola. `entity`, un identificador, es una entidad, y una vagoneta con bloque de comandos lo ejecuta como tal. `block`, una posición, y `world`, un identificador, son un bloque de comandos. `at`, tres doubles, `yaw`, `pitch`, `world` y `level`, de 0 a 4, cambian dónde lo ejecuta la consola o una entidad y qué puede hacer. Con `hears` 1, lo que dice vuelve en `said` y nadie más lo recibe. Desde 1.900, con `as_is` 1 una línea de `/function` ejecuta la función como la llama el propio código del juego: nadie pregunta si pueden usar `/function`, sus comandos se ejecutan sin importar lo que puedan hacer ellos mismos y se les comunica lo que dicen, pero una `@` en uno solo funciona si pueden usarla. |
+| `from` | `bytes` | Quién lo ejecuta, un compound NBT. Vacío es la consola. `entity`, un identificador, es una entidad, y una vagoneta con bloque de comandos lo ejecuta como tal. `block`, una posición, y `world`, un identificador, son un bloque de comandos. `at`, tres doubles, `yaw`, `pitch`, `world` y `level`, de 0 a 4, cambian dónde lo ejecuta la consola o una entidad y qué puede hacer. Con `hears` 1, lo que dice vuelve en `said` y nadie más lo recibe. Desde 1.193, con `as_is` 1 una línea de `/function` ejecuta la función como la llama el propio código del juego: nadie pregunta si pueden usar `/function`, sus comandos se ejecutan sin importar lo que puedan hacer ellos mismos y se les comunica lo que dicen, pero una `@` en uno solo funciona si pueden usarla. |
 | `line` | `str` | El comando, sin la `/`. |
 
 Resultado: `bytes`. Un compound NBT. `fault` si la línea no se puede leer, con las palabras del juego en inglés y en qué punto, y `known` 1. `later` si queda en cola, y con él `known` si es `command`. Si no, `known`, si es un comando que tiene, `success` y `result`, lo que ha resultado, y con `hears` también `said`, una lista de componentes de texto.
@@ -158,7 +158,7 @@ Ejecuta un comando como un jugador, con sus permisos, antes de volver, como `com
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1523 | 1.900 | server | `player_admin` | `core` | independiente de la versión del protocolo |
+| 665 | 1.193 | server | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ Mira un solo argumento de un comando, para un plugin que lee sus comandos él mi
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1640 | 1.900 | server | `whole_world` | `core` | independiente de la versión del protocolo |
+| 740 | 1.193 | server | `whole_world` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ Mientras se ejecuta un comando, hace que su cola vuelva a llamar al plugin cuand
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1660 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 757 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ Si una línea podría ejecutarse: si quien fuera a ejecutarla tiene el comando q
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1661 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 758 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

@@ -612,7 +612,7 @@ Obecny stan bytu, także gracza, którego nie ma w jego zapisanych danych, jako 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1550 | 1.900 | net, server | brak | `core` | odporne na zmiany wersji |
+| 692 | 1.193 | net, server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -630,7 +630,7 @@ Jeden z atrybutów bytu, także gracza, jako złożony tag NBT: `base`, `value` 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1551 | 1.900 | net, server | brak | `core` | odporne na zmiany wersji |
+| 693 | 1.193 | net, server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -649,7 +649,7 @@ Tworzy migawki wszystkich bytów wczytanych w świecie: najpierw graczy w kolejn
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1552 | 1.900 | net, server | brak | `core` | odporne na zmiany wersji |
+| 694 | 1.193 | net, server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -667,7 +667,7 @@ Natychmiast wykonuje czynność na bycie, także na graczu, więc następne wywo
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1553 | 1.900 | net, server | `world_write` | `core` | odporne na zmiany wersji |
+| 695 | 1.193 | net, server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -687,7 +687,7 @@ Natychmiast wykonuje czynność w świecie, tak jak `entity_act` na bycie: `expl
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1554 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 696 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

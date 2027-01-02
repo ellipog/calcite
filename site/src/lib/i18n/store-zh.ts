@@ -166,6 +166,10 @@ export const STORE_ZH: StoreDict = {
 		tcp_listen: '打开自己的网络端口，用于网页或供其他程序连接',
 		world_files: '读取所有世界的文件，因此也能读取每个玩家的物品栏、末影箱和位置',
 		server_log: '接收服务器写入日志的每一行，因此也能知道玩家说的话、执行的命令和 IP 地址',
+		recovery_read: '读取恢复快照和恢复结果',
+		recovery_history: '跟踪物品栏变化和玩家死亡记录',
+		recovery_write: '请求经核验的恢复操作',
+		recovery_compensate: '发放补偿物品或经验',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

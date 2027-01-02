@@ -385,7 +385,7 @@ W razie powodzenia zwraca 0.
 
 ## connection_info
 
-Zwraca metadane połączenia `connection` w postaci bezimiennego złożonego znacznika NBT w formacie binarnym. Zawiera on pola `handle` (Long, uchwyt aktywnego połączenia), `protocol` (Int, protokół klienta), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, próg skonfigurowany na serwerze lub -1 przy wyłączonej kompresji), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adres, z którym połączył się klient), `typed_host` (String, adres wpisany przez gracza, różniący się od `host` w przypadku przekierowania przez rekord SRV, zgłaszany tylko przez klientów od wersji 26.4, a w pozostałych przypadkach równy `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int), a od wersji 1.900 także `transferred` (Byte, czy klienta przysłał tu inny serwer), `brand` (String, jak przedstawia się klient, pole nie występuje, dopóki tego nie zgłosi), `channels` (List wartości String, kanały niestandardowych danych zgłoszone przez klienta) i `options` (Compound, własne opcje klienta): `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` lub `hidden`), `chat_colors` (Byte), `skin_parts` (Int, po jednym bicie), `main_hand` (String: `left` lub `right`), `text_filtering` (Byte), `server_listing` (Byte) i `particles` (String: `all`, `decreased` lub `minimal`) oraz, dopóki wtyczka nazywa gracza inaczej, `display_name`, komponent tekstowy, i `display_end` (String), kody `§`, którymi się kończy. Gdy wtyczka je ustawi, `header` i `footer`, komponenty tekstowe, to tekst nad i pod listą gracza, a `tab_count` (Int) mówi, ile razy go ustawiono.
+Zwraca metadane połączenia `connection` w postaci bezimiennego złożonego znacznika NBT w formacie binarnym. Zawiera on pola `handle` (Long, uchwyt aktywnego połączenia), `protocol` (Int, protokół klienta), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, próg skonfigurowany na serwerze lub -1 przy wyłączonej kompresji), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, adres, z którym połączył się klient), `typed_host` (String, adres wpisany przez gracza, różniący się od `host` w przypadku przekierowania przez rekord SRV, zgłaszany tylko przez klientów od wersji 26.4, a w pozostałych przypadkach równy `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int), a od wersji 1.193 także `transferred` (Byte, czy klienta przysłał tu inny serwer), `brand` (String, jak przedstawia się klient, pole nie występuje, dopóki tego nie zgłosi), `channels` (List wartości String, kanały niestandardowych danych zgłoszone przez klienta) i `options` (Compound, własne opcje klienta): `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` lub `hidden`), `chat_colors` (Byte), `skin_parts` (Int, po jednym bicie), `main_hand` (String: `left` lub `right`), `text_filtering` (Byte), `server_listing` (Byte) i `particles` (String: `all`, `decreased` lub `minimal`) oraz, dopóki wtyczka nazywa gracza inaczej, `display_name`, komponent tekstowy, i `display_end` (String), kody `§`, którymi się kończy. Gdy wtyczka je ustawi, `header` i `footer`, komponenty tekstowe, to tekst nad i pod listą gracza, a `tab_count` (Int) mówi, ile razy go ustawiono.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -701,7 +701,7 @@ Otwiera w dowolnym momencie kanał niestandardowych danych w fazie gry, po zako�
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1504 | 1.900 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+| 646 | 1.193 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -719,7 +719,7 @@ Zwalnia kanał otwarty przez wtyczkę za pomocą `channel_open`. Klienci dowiadu
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1505 | 1.900 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+| 647 | 1.193 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -737,7 +737,7 @@ Po zakończeniu wywołania wysyła graczowi niestandardowe dane kanałem otwarty
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1506 | 1.900 | region, global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+| 648 | 1.193 | region, global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -757,7 +757,7 @@ Na początku następnego ticka zwalnia połączenie, które ta wtyczka wstrzymuj
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1642 | 1.900 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 742 | 1.193 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -775,7 +775,7 @@ Wykonuje czynność na połączeniu w fazie konfiguracji lub gry, na początku n
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1643 | 1.900 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 743 | 1.193 | region, global, net, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -795,7 +795,7 @@ Zwraca mody, które według własnej deklaracji ma klient połączenia `connecti
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1644 | 1.900 | net, region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 744 | 1.193 | net, region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -813,7 +813,7 @@ Otwiera kanał tak jak `channel_open`, ale informuje o nim klientów tylko tak, 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1663 | 1.900 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
+| 760 | 1.193 | global, server, live | `modded_clients` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

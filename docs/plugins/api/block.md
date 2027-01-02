@@ -573,7 +573,7 @@ The biome, the light, the redstone signals and the climate of a block, and wheth
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1582 | 1.900 | region, server, live | none | `core` | version-resilient |
+| 699 | 1.193 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -593,7 +593,7 @@ Does something to a block as the game does it, when the step that made the call 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1583 | 1.900 | region, server, live | `world_write` | `core` | version-resilient |
+| 700 | 1.193 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -613,7 +613,7 @@ What a block would drop if it were broken, without breaking it. What's left to c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1584 | 1.900 | region, server, live | none | `core` | version-resilient |
+| 701 | 1.193 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -634,7 +634,7 @@ The outline of a block state, as a player who looks at it sees it. `block_facts`
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1590 | 1.900 | server | none | `core` | version-resilient |
+| 707 | 1.193 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -654,7 +654,7 @@ Does what setting the block that's there with `flags` would do, without setting 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1623 | 1.900 | region, server, live | `world_write` | `core` | version-resilient |
+| 734 | 1.193 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

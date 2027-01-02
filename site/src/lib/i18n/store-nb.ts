@@ -166,6 +166,10 @@ export const STORE_NB: StoreDict = {
 		tcp_listen: 'Åpner egne nettverksporter, til en nettside eller for at andre programmer kan koble til',
 		world_files: 'Leser filene til alle verdener, og dermed inventaret, enderkisten og posisjonen til alle spillere',
 		server_log: 'Får hver linje serveren skriver i loggen, og dermed det spillere sier, kommandoene de kjører, og IP-adressene deres',
+		recovery_read: 'Leser øyeblikksbilder og resultater fra gjenoppretting',
+		recovery_history: 'Følger endringer i inventar og dødsfall blant spillere',
+		recovery_write: 'Ber om gjenoppretting med forhåndskontroll',
+		recovery_compensate: 'Gir erstatningsgjenstander eller erfaring',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

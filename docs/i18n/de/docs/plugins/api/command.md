@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `spec` | `bytes` | Ein NBT-Compound mit folgenden Feldern. `path` enthält die festen Befehlswörter, von denen das erste mit einem eigenen `/` beginnen darf. `args` enthält die Argumente mit ihren Brigadier-Parsern und `optional_from` den Index des ersten optionalen Arguments. `permission` gibt den Berechtigungsknoten an. Für `scope` steht `region` für Spieler, `global` schließt die Konsole ein und `live` führt Befehle beider Quellen in der aktiven Plugin-Instanz aus. Mit dem booleschen Feld `replace` kannst du einen bereits von Vanilla verwendeten Namen übernehmen und mit `replace_calcite` einen von Calcite. Für beides brauchst du `whole_world`. `namespace` ist einer der Datenordner des Plugins in Kleinbuchstaben und steht statt der Plugin-ID vor dem Namen. Seit 1.900 gibt es auch das boolesche Feld `joins` für einen Teil eines Befehls, den Vanilla oder ein anderes Plugin hat: Mit dem Pfad `team` und `shop` gehört `/team shop` dem Plugin, und der Rest von `/team` bleibt, wie er war, für dieselben Leute. Auch dafür brauchst du `whole_world`. Hinzu kommt `help`, optionaler Klartext für `/help` mit höchstens acht Zeilen und 2048 UTF-8-Bytes. Von den C0- und C1-Steuerzeichen ist nur der Zeilenvorschub LF erlaubt. Tabulatoren, DEL und das Paragrafenzeichen (`U+00A7`) für Farbcodes sind verboten. `@command` prüft den Hilfetext beim Kompilieren. Der Host prüft ihn beim Registrieren des Befehls. |
+| `spec` | `bytes` | Ein NBT-Compound mit folgenden Feldern. `path` enthält die festen Befehlswörter, von denen das erste mit einem eigenen `/` beginnen darf. `args` enthält die Argumente mit ihren Brigadier-Parsern und `optional_from` den Index des ersten optionalen Arguments. `permission` gibt den Berechtigungsknoten an. Für `scope` steht `region` für Spieler, `global` schließt die Konsole ein und `live` führt Befehle beider Quellen in der aktiven Plugin-Instanz aus. Mit dem booleschen Feld `replace` kannst du einen bereits von Vanilla verwendeten Namen übernehmen und mit `replace_calcite` einen von Calcite. Für beides brauchst du `whole_world`. `namespace` ist einer der Datenordner des Plugins in Kleinbuchstaben und steht statt der Plugin-ID vor dem Namen. Seit 1.193 gibt es auch das boolesche Feld `joins` für einen Teil eines Befehls, den Vanilla oder ein anderes Plugin hat: Mit dem Pfad `team` und `shop` gehört `/team shop` dem Plugin, und der Rest von `/team` bleibt, wie er war, für dieselben Leute. Auch dafür brauchst du `whole_world`. Hinzu kommt `help`, optionaler Klartext für `/help` mit höchstens acht Zeilen und 2048 UTF-8-Bytes. Von den C0- und C1-Steuerzeichen ist nur der Zeilenvorschub LF erlaubt. Tabulatoren, DEL und das Paragrafenzeichen (`U+00A7`) für Farbcodes sind verboten. `@command` prüft den Hilfetext beim Kompilieren. Der Host prüft ihn beim Registrieren des Befehls. |
 
 Ergebnis: [`handle:command`](README.md#handles). Der Befehl.
 
@@ -70,7 +70,7 @@ Registriert einen Befehl wie `command_register`, aber nach dem Laden des Plugins
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1501 | 1.900 | global, server, live | `commands` | `core` | versionsunabhängig |
+| 643 | 1.193 | global, server, live | `commands` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ Nimmt einen vom Plugin registrierten Befehl zurück. Liefert `stale_handle` für
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1502 | 1.900 | global, server, live | `commands` | `core` | versionsunabhängig |
+| 644 | 1.193 | global, server, live | `commands` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ Führt an der Barriere einen Befehl als Spieler aus, mit dessen Rechten. Es ist,
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1503 | 1.900 | region, global, server, live | `player_admin` | `core` | versionsunabhängig |
+| 645 | 1.193 | region, global, server, live | `player_admin` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ Die Namen aller Befehle, der des Servers und der von Plugins, letztere auch mit 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1517 | 1.900 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+| 659 | 1.193 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ Führt vor der Rückkehr einen Befehl als Konsole, Entität oder Befehlsblock au
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1522 | 1.900 | server | `console` | `core` | versionsunabhängig |
+| 664 | 1.193 | server | `console` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +147,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | Parameter | Typ | Beschreibung |
 | --- | --- | --- |
-| `from` | `bytes` | Wer ihn ausführt, ein NBT-Compound. Leer ist die Konsole. `entity`, ein Handle, ist eine Entität. Eine Befehlsblocklore führt ihn als solche aus. `block`, eine Position, und `world`, ein Handle, sind ein Befehlsblock. `at`, drei Doubles, `yaw`, `pitch`, `world` und `level`, 0 bis 4, ändern, wo Konsole oder Entität ihn ausführt und was sie darf. Mit `hears` 1 kommt die Ausgabe in `said` zurück, und niemand sonst erfährt sie. Seit 1.900 führt eine Zeile mit `/function` bei `as_is` 1 die Funktion so aus, wie der Code des Spiels eine aufruft: Niemand fragt, ob sie `/function` benutzen dürfen, ihre Befehle laufen unabhängig von den eigenen Rechten, und sie erfahren, was diese sagen. Ein `@` darin geht aber nur, wenn sie es selbst benutzen dürfen. |
+| `from` | `bytes` | Wer ihn ausführt, ein NBT-Compound. Leer ist die Konsole. `entity`, ein Handle, ist eine Entität. Eine Befehlsblocklore führt ihn als solche aus. `block`, eine Position, und `world`, ein Handle, sind ein Befehlsblock. `at`, drei Doubles, `yaw`, `pitch`, `world` und `level`, 0 bis 4, ändern, wo Konsole oder Entität ihn ausführt und was sie darf. Mit `hears` 1 kommt die Ausgabe in `said` zurück, und niemand sonst erfährt sie. Seit 1.193 führt eine Zeile mit `/function` bei `as_is` 1 die Funktion so aus, wie der Code des Spiels eine aufruft: Niemand fragt, ob sie `/function` benutzen dürfen, ihre Befehle laufen unabhängig von den eigenen Rechten, und sie erfahren, was diese sagen. Ein `@` darin geht aber nur, wenn sie es selbst benutzen dürfen. |
 | `line` | `str` | Der Befehl ohne führendes `/`. |
 
 Ergebnis: `bytes`. Ein NBT-Compound. `fault`, wenn die Zeile nicht lesbar ist, mit den englischen Worten des Spiels und der Stelle in der Zeile, dazu `known` 1. `later`, wenn er eingereiht ist, und bei `command` auch `known`. Sonst `known`, ob der Ausführende den Befehl hat, `success` und `result`, was dabei herauskam, und mit `hears` auch `said`, eine Liste von Textkomponenten.
@@ -158,7 +158,7 @@ Führt vor der Rückkehr einen Befehl als Spieler aus, mit dessen Rechten, wie `
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1523 | 1.900 | server | `player_admin` | `core` | versionsunabhängig |
+| 665 | 1.193 | server | `player_admin` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ Untersucht ein Argument eines Befehls, für ein Plugin, das seine Befehle selbst
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1640 | 1.900 | server | `whole_world` | `core` | versionsunabhängig |
+| 740 | 1.193 | server | `whole_world` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ Lässt während eines laufenden Befehls dessen Warteschlange das Plugin zurückr
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1660 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 757 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ Ob eine Zeile ausgeführt werden könnte: ob der Ausführende den Befehl des ers
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1661 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 758 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

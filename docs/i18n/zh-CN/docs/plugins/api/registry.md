@@ -185,7 +185,7 @@ int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1518 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
+| 660 | 1.193 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -199,7 +199,7 @@ int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1519 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
+| 661 | 1.193 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -217,7 +217,7 @@ int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1540 | 1.900 | server | `world_write` | `core` | 不绑定协议版本 |
+| 682 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
@@ -236,7 +236,7 @@ int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1541 | 1.900 | server | `world_write` | `core` | 不绑定协议版本 |
+| 683 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -254,7 +254,7 @@ int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t n
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1542 | 1.900 | server | `world_write` | `core` | 不绑定协议版本 |
+| 684 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
@@ -272,7 +272,7 @@ int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1543 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
+| 685 | 1.193 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -286,7 +286,7 @@ int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1544 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
+| 686 | 1.193 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -304,7 +304,7 @@ int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t nam
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1545 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
+| 687 | 1.193 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
@@ -324,7 +324,7 @@ int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, con
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1645 | 1.900 | server | `world_write` | `core` | 不绑定协议版本 |
+| 745 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
@@ -344,7 +344,7 @@ int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1646 | 1.900 | server | `world_write` | `core` | 不绑定协议版本 |
+| 746 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -362,7 +362,7 @@ int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1700 | 1.900 | server | `world_write` | `core` | 不绑定协议版本 |
+| 769 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
@@ -381,7 +381,7 @@ int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t na
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1701 | 1.900 | server | `world_write` | `core` | 不绑定协议版本 |
+| 770 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -399,7 +399,7 @@ int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1702 | 1.900 | server | `world_write` | `core` | 不绑定协议版本 |
+| 771 | 1.193 | server | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
@@ -413,7 +413,7 @@ int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1703 | 1.900 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
+| 772 | 1.193 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_pack_put(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
@@ -432,7 +432,7 @@ int32_t calcite_v1_data_pack_put(uint64_t ctx, const uint8_t* path_ptr, size_t p
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1704 | 1.900 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
+| 773 | 1.193 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);

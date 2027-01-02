@@ -298,7 +298,7 @@ The world's scoreboard as it is now, without what this call has asked to change:
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1508 | 1.900 | server | none | `core` | version-resilient |
+| 650 | 1.193 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -312,7 +312,7 @@ Changes the world's scoreboard once the call is over, in the order given, as `/s
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1509 | 1.900 | global, server, live | `world_write` | `core` | version-resilient |
+| 651 | 1.193 | global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
@@ -330,7 +330,7 @@ One of the lists that say who may join and what they may do, without what this c
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1510 | 1.900 | region, global, net, server, live | `moderation` | `core` | version-resilient |
+| 652 | 1.193 | region, global, net, server, live | `moderation` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ Changes one of those lists once the call is over, and saves it. Nobody's told, a
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1511 | 1.900 | global, server, live | `moderation` | `core` | version-resilient |
+| 653 | 1.193 | global, server, live | `moderation` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
@@ -368,7 +368,7 @@ The settings the server runs with now, by their names in `server.properties`. A 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1512 | 1.900 | region, global, net, server, live | none | `core` | version-resilient |
+| 654 | 1.193 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -382,7 +382,7 @@ Changes a setting and what it does once the call is over, and writes it to `serv
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1513 | 1.900 | global, server, live | `console` | `core` | version-resilient |
+| 655 | 1.193 | global, server, live | `console` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
@@ -401,7 +401,7 @@ The number the game gives the format of its saved data, which goes up with each 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1515 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 657 | 1.193 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
@@ -415,7 +415,7 @@ The data packs the server has found and which of them are on, as `/datapack list
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1641 | 1.900 | region, global, net, server, live | none | `core` | version-resilient |
+| 741 | 1.193 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +433,7 @@ The name of the time zone the server's machine is in, as the tz database has it,
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1670 | 1.900 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+| 764 | 1.193 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

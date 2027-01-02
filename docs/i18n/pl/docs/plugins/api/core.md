@@ -210,7 +210,7 @@ Wysyła wiadomość do konsoli: wiersz w dzienniku serwera bez nazwy wtyczki na 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1651 | 1.900 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+| 748 | 1.193 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ Informuje, która część wtyczki działa od tego miejsca w wywołaniu, dla wty
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1653 | 1.900 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+| 750 | 1.193 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -246,7 +246,7 @@ Zgłasza, że wtyczka sprawdza, kto może grać, np. prosząc graczy o hasło, a
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1655 | 1.900 | global, net, server, live | brak | `core` | odporne na zmiany wersji |
+| 752 | 1.193 | global, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
@@ -265,7 +265,7 @@ Pozwala wtyczce samej kończyć swoje powolne wywołania, tak jak wtyczka przeko
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1707 | 1.900 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 776 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);

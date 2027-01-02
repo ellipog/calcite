@@ -298,7 +298,7 @@ Obecna tablica wyników świata, bez zmian zleconych w tym wywołaniu: złożony
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1508 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 650 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_scoreboard_read(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -312,7 +312,7 @@ Po zakończeniu wywołania zmienia tablicę wyników świata w podanej kolejnoś
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1509 | 1.900 | global, server, live | `world_write` | `core` | odporne na zmiany wersji |
+| 651 | 1.193 | global, server, live | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_scoreboard_change(uint64_t ctx, const uint8_t* changes_ptr, size_t changes_len);
@@ -330,7 +330,7 @@ Jedna z list określających, kto może dołączyć do gry i co wolno graczom, b
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1510 | 1.900 | region, global, net, server, live | `moderation` | `core` | odporne na zmiany wersji |
+| 652 | 1.193 | region, global, net, server, live | `moderation` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_access_read(uint64_t ctx, uint32_t list, uint8_t* out_ptr, size_t out_cap);
@@ -348,7 +348,7 @@ Zmienia jedną z tych list po zakończeniu wywołania i zapisuje ją. Nikt nie o
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1511 | 1.900 | global, server, live | `moderation` | `core` | odporne na zmiany wersji |
+| 653 | 1.193 | global, server, live | `moderation` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_access_change(uint64_t ctx, uint32_t list, const uint8_t* entry_ptr, size_t entry_len, uint32_t add);
@@ -368,7 +368,7 @@ Ustawienia, z którymi serwer teraz działa, według nazw w `server.properties`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1512 | 1.900 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+| 654 | 1.193 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_server_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -382,7 +382,7 @@ Po zakończeniu wywołania zmienia ustawienie wraz z jego działaniem i zapisuje
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1513 | 1.900 | global, server, live | `console` | `core` | odporne na zmiany wersji |
+| 655 | 1.193 | global, server, live | `console` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_server_set_setting(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* value_ptr, size_t value_len);
@@ -401,7 +401,7 @@ Numer, jaki gra nadaje formatowi zapisywanych danych. Rośnie z każdą wersją:
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1515 | 1.900 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 657 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_server_data_version(uint64_t ctx, int32_t* out);
@@ -415,7 +415,7 @@ Paczki danych znalezione przez serwer wraz z informacją, które są włączone,
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1641 | 1.900 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
+| 741 | 1.193 | region, global, net, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_server_data_packs(uint64_t ctx, uint32_t refresh, uint8_t* out_ptr, size_t out_cap);
@@ -433,7 +433,7 @@ Nazwa strefy czasowej komputera, na którym działa serwer, według bazy tz, np.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1670 | 1.900 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 764 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_server_time_zone(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);

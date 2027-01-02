@@ -112,7 +112,7 @@ Da permisos a un jugador o se los quita, digan lo que digan su nivel, los valore
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1507 | 1.900 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+| 649 | 1.193 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_set_permissions(uint64_t ctx, uint64_t player, const uint8_t* nodes_ptr, size_t nodes_len);
@@ -131,7 +131,7 @@ Hace que el servidor pregunte al plugin si un jugador tiene un nodo de permiso d
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1650 | 1.900 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+| 747 | 1.193 | region, global, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_answers(uint64_t ctx, uint32_t on);
@@ -149,7 +149,7 @@ Los nodos de permiso que registraron los plugins y los que necesitan sus comando
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1652 | 1.900 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 749 | 1.193 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_nodes(uint64_t ctx, uint64_t seen, uint8_t* out_ptr, size_t out_cap);
@@ -167,7 +167,7 @@ Registra un nodo de permiso cuando el plugin ya se ha cargado, o cambia el valor
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1656 | 1.900 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 753 | 1.193 | region, global, net, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_permission_set_default(uint64_t ctx, const uint8_t* node_ptr, size_t node_len, uint32_t granted_to);

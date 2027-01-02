@@ -158,7 +158,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `address` | `str` | Lokalny adres IP podany wprost lub localhost oraz port od 1024 do 65535. Jeśli po znaku nowego wiersza stoi `from`, każdy datagram ma adres nadawcy (od 1.900). Odczytaj je za pomocą kit.udp_messages_from. |
+| `address` | `str` | Lokalny adres IP podany wprost lub localhost oraz port od 1024 do 65535. Jeśli po znaku nowego wiersza stoi `from`, każdy datagram ma adres nadawcy (od 1.193). Odczytaj je za pomocą kit.udp_messages_from. |
 | `callback` | `u32` | Numer funkcji zwrotnej. |
 
 Wynik: [`handle:async_op`](README.md#handles). Gniazdo nasłuchujące. Do wysyłania użyj kit.udp_reply, a do zamknięcia gniazda użyj async_cancel.
@@ -169,7 +169,7 @@ Wstrzymuje serwer, dopóki jedna z operacji wtyczki nie da wyniku, jedno z jej g
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1610 | 1.900 | global, net, server, live | `hold_tick` | `async_io` | odporne na zmiany wersji |
+| 727 | 1.193 | global, net, server, live | `hold_tick` | `async_io` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Nasłuchuje połączeń TCP. Pierwszy wynik mówi, że port jest otwarty, z jego
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1614 | 1.900 | global, server, live | `tcp_listen` | `async_io` | odporne na zmiany wersji |
+| 730 | 1.193 | global, server, live | `tcp_listen` | `async_io` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ Prosi o wywołanie `between`, gdy tylko serwer będzie miał czas między dwoma 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1630 | 1.900 | global, server, live | brak | `async_io` | odporne na zmiany wersji |
+| 738 | 1.193 | global, server, live | brak | `async_io` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ Jak długo może jeszcze trwać wywołanie `between`, zgodnie z zapisem w dzienn
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1631 | 1.900 | global, server, live | brak | `async_io` | odporne na zmiany wersji |
+| 739 | 1.193 | global, server, live | brak | `async_io` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
@@ -234,7 +234,7 @@ Oblicza skrót hasła poza tickiem za pomocą Argon2, BCrypt lub PBKDF2, poniewa
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1654 | 1.900 | region, global, net, server, live | brak | `async_io` | odporne na zmiany wersji |
+| 751 | 1.193 | region, global, net, server, live | brak | `async_io` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -253,7 +253,7 @@ Kontynuuje połączenie przez otwarte gniazdo TCP pod TLS, dla protokołu, któr
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1705 | 1.900 | region, global, net, server, live | `sockets` | `async_io` | odporne na zmiany wersji |
+| 774 | 1.193 | region, global, net, server, live | `sockets` | `async_io` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

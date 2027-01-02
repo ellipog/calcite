@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `spec` | `bytes` | An NBT compound: `path`, the literal words, the first of which may start with a `/` of its own; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; `scope`, `region` for players, `global` for the console too, or `live` for both, run by the plugin's live instance; `replace`, a bool, to take a name vanilla has, and `replace_calcite`, to take one of Calcite's own, which both need `whole_world`; and `namespace`, one of the plugin's data folders in small letters, to go before the name in place of the plugin's ID. Since 1.900 also `joins`, a bool, for a part of a command that vanilla or another plugin has: with the path `team` and `shop`, `/team shop` is the plugin's, and the rest of `/team` stays as it was, for the same people. It needs `whole_world` too. The spec can also include `help`, optional plain text for `/help`, up to eight lines and 2048 UTF-8 bytes. LF is the only C0 or C1 control character allowed. Tabs, DEL and the section sign (`U+00A7`) used for color codes are forbidden. `@command` checks the help text at build time. The host checks it when registering the command. |
+| `spec` | `bytes` | An NBT compound: `path`, the literal words, the first of which may start with a `/` of its own; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; `scope`, `region` for players, `global` for the console too, or `live` for both, run by the plugin's live instance; `replace`, a bool, to take a name vanilla has, and `replace_calcite`, to take one of Calcite's own, which both need `whole_world`; and `namespace`, one of the plugin's data folders in small letters, to go before the name in place of the plugin's ID. Since 1.193 also `joins`, a bool, for a part of a command that vanilla or another plugin has: with the path `team` and `shop`, `/team shop` is the plugin's, and the rest of `/team` stays as it was, for the same people. It needs `whole_world` too. The spec can also include `help`, optional plain text for `/help`, up to eight lines and 2048 UTF-8 bytes. LF is the only C0 or C1 control character allowed. Tabs, DEL and the section sign (`U+00A7`) used for color codes are forbidden. `@command` checks the help text at build time. The host checks it when registering the command. |
 
 Result: [`handle:command`](README.md#handles). The command.
 
@@ -70,7 +70,7 @@ Registers a command, as `command_register` does, once the plugin has loaded. Pla
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1501 | 1.900 | global, server, live | `commands` | `core` | version-resilient |
+| 643 | 1.193 | global, server, live | `commands` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ Takes back a command the plugin registered. Returns `stale_handle` for one it ha
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1502 | 1.900 | global, server, live | `commands` | `core` | version-resilient |
+| 644 | 1.193 | global, server, live | `commands` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ Runs a command as a player, with what they may do, at the barrier. It's as if th
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1503 | 1.900 | region, global, server, live | `player_admin` | `core` | version-resilient |
+| 645 | 1.193 | region, global, server, live | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ The names of every command there is, the server's own and the plugins', each of 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1517 | 1.900 | region, global, net, server, live | none | `core` | version-resilient |
+| 659 | 1.193 | region, global, net, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ Runs a command as the console, an entity or a command block before it returns, a
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1522 | 1.900 | server | `console` | `core` | version-resilient |
+| 664 | 1.193 | server | `console` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +147,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `from` | `bytes` | Who runs it, an NBT compound. Empty is the console. `entity`, a handle, is an entity, and a command block minecart runs it as one. `block`, a position, and `world`, a handle, are a command block. `at`, three doubles, `yaw`, `pitch`, `world` and `level`, 0 to 4, change where the console or an entity runs it and what it may do. With `hears` 1 what it says comes back in `said`, and nobody else is told. Since 1.900, with `as_is` 1 a line of `/function` runs the function as the game's own code calls one: nobody asks whether they may use `/function`, its commands run whatever they may do themselves, and they're told what those say, but an `@` in one works only if they may use it. |
+| `from` | `bytes` | Who runs it, an NBT compound. Empty is the console. `entity`, a handle, is an entity, and a command block minecart runs it as one. `block`, a position, and `world`, a handle, are a command block. `at`, three doubles, `yaw`, `pitch`, `world` and `level`, 0 to 4, change where the console or an entity runs it and what it may do. With `hears` 1 what it says comes back in `said`, and nobody else is told. Since 1.193, with `as_is` 1 a line of `/function` runs the function as the game's own code calls one: nobody asks whether they may use `/function`, its commands run whatever they may do themselves, and they're told what those say, but an `@` in one works only if they may use it. |
 | `line` | `str` | The command, without the `/`. |
 
 Result: `bytes`. An NBT compound. `fault` if the line can't be read, the game's own words in English and where in the line, with `known` 1. `later` if it's queued, and with it `known` if that's `command`. Otherwise `known`, whether it's a command they have, `success` and `result`, what came of it, and with `hears` also `said`, a list of text components.
@@ -158,7 +158,7 @@ Runs a command as a player, with what they may do, before it returns, as `comman
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1523 | 1.900 | server | `player_admin` | `core` | version-resilient |
+| 665 | 1.193 | server | `player_admin` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ Looks at one argument of a command, for a plugin that reads its commands itself.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1640 | 1.900 | server | `whole_world` | `core` | version-resilient |
+| 740 | 1.193 | server | `whole_world` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ While a command runs, has its queue call the plugin back once it comes to that, 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1660 | 1.900 | server | none | `core` | version-resilient |
+| 757 | 1.193 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ Whether a line could be run: whether whoever would run it has the command its fi
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1661 | 1.900 | server | none | `core` | version-resilient |
+| 758 | 1.193 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

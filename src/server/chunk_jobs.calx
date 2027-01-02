@@ -8577,7 +8577,7 @@ struct GenState {
     urgent_wants: List<i64> = List<i64>()
     forward_wants: List<i64> = List<i64>()
     forward_keys: OpenHashSet<i64> = OpenHashSet<i64>()
-    forward_queue: Deque<(i32, i32, bool, u64)> = Deque<(i32, i32, bool, u64)>()
+    forward_queue: Deque<ForwardWant> = Deque<ForwardWant>()
     pack_lut: List<u8> = List<u8>()
     // The scheduler's epoch, which each job it hands out carries: what jobs of earlier ones
     // make is let go, but for a finished chunk, which is what it is whichever scheduler made it.
@@ -10335,11 +10335,7 @@ impl GenOut {
                     }
                     s.forward_keys.insert(k)
                     if s.want_queued.contains(k) and s.asked.contains(k) {
-                        let fx = i32.wrap(k)
-                        let fz = i32.wrap(k >> 32)
-                        let finit = not s.want_full.contains(k)
-                        let fseq = s.asked[k][0].ask_seq
-                        s.forward_queue.push_last((fx, fz, finit, fseq))
+                        s.forward_queue.push_last(ForwardWant { key: k, seq: s.asked[k][0].ask_seq })
                     }
                 }
                 s.forward_wants = keys
@@ -11784,7 +11780,7 @@ impl GenOut {
                     s.want_full.insert(key)
                 }
                 if s.forward_keys.contains(key) {
-                    s.forward_queue.push_last((x, z, init, seq))
+                    s.forward_queue.push_last(ForwardWant { key: key, seq: seq })
                 }
             } else if let sched = mut s.sched {
                 if init {
@@ -12363,7 +12359,7 @@ fn renewed(s: mut GenState, old: own Scheduler, out: mut GenOut) -> Scheduler {
                 s.want_full.insert(k)
             }
             if s.forward_keys.contains(k) {
-                s.forward_queue.push_last((kx, kz, init, seq))
+                s.forward_queue.push_last(ForwardWant { key: k, seq: seq })
             }
         }
     }
@@ -12417,27 +12413,38 @@ fn earlier_queued_want(s: GenState, k: i64) -> i64? {
     return earlier
 }
 
+struct ForwardWant {
+    key: i64
+    seq: u64
+    blocker: (i64, u64)? = none
+}
+
+fn queued_at(s: GenState, key: i64, seq: u64) -> bool {
+    return s.want_queued.contains(key) and s.asked.contains(key) and s.asked[key][0].ask_seq == seq
+}
+
 fn pop_forward_want(s: mut GenState) -> (i32, i32, bool, u64)? {
-    if s.forward_queue.is_empty() {
-        return none
-    }
-    var skipped = List<(i32, i32, bool, u64)>()
+    if s.forward_queue.is_empty() { return none }
+    var skipped = List<ForwardWant>()
     var picked: (i32, i32, bool, u64)? = none
     while let w = s.forward_queue.pop_first() {
-        let (x, z, _, seq) = w
-        let k = chunk_key(x, z)
-        if not s.forward_keys.contains(k) or not s.want_queued.contains(k) or not s.asked.contains(k) or s.asked[k][0].ask_seq != seq {
-            continue
+        let k = w.key
+        if not queued_at(s, k, w.seq) { continue }
+        // A request can grow from decoration to full, so a conflict lasts
+        // at least until the earlier request leaves the queue.
+        if let (other, seq) = w.blocker {
+            if queued_at(s, other, seq) {
+                skipped.push(w)
+                continue
+            }
         }
-        if earlier_queued_want(s, k) == none {
-            picked = some((x, z, not s.want_full.contains(k), seq))
+        let other = earlier_queued_want(s, k) else {
+            picked = some((i32.wrap(k), i32.wrap(k >> 32), not s.want_full.contains(k), w.seq))
             break
         }
-        skipped.push(w)
+        skipped.push(ForwardWant { key: k, seq: w.seq, blocker: some((other, s.asked[other][0].ask_seq)) })
     }
-    while let w = skipped.pop() {
-        s.forward_queue.push_first(w)
-    }
+    while let w = skipped.pop() { s.forward_queue.push_first(w) }
     return picked
 }
 
@@ -13537,19 +13544,27 @@ impl TerrainProvider for TerrainRecorder {
     fn worker_cache(self) -> bool { return self.inner.value.worker_cache() }
     fn claims_starts(self) -> bool { return self.inner.value.claims_starts() }
 
+    fn heights_by(self) -> String? { return self.inner.value.heights_by() }
+
+    fn base_height(self, x: i32, z: i32, kind: i32) -> i32? { return self.inner.value.base_height(x, z, kind) }
+
     fn claims_biomes(self) -> bool { return self.inner.value.claims_biomes() }
 
     fn replace_biomes(self, x: i32, z: i32, states: BlockStates, source: Chunk, chunk: mut Chunk, registries: TerrainRegistries?, density: DensitySource?) -> TerrainResult {
-        let before = biome_snapshot(chunk)
+        let owned = self.owns_stage(WORLDGEN_STAGE_BIOMES)
+        let before = if owned { biome_snapshot(source) } else { biome_snapshot(chunk) }
         let result = self.inner.value.replace_biomes(x, z, states, source, mut chunk, registries, density)
         if let TerrainResult.Replaced(id) = result {
-            if biome_snapshot(chunk) != before {
+            // An owner's are always recorded, as a replay has no others to fall back on.
+            if owned or biome_snapshot(chunk) != before {
                 var back = self.inbox.value.sender()
-                back.send(GenIn.ProviderStage(x, z, encode_recorded_chunk_stage(WORLDGEN_STAGE_BIOMES, id, before, chunk, true)))
+                back.send(GenIn.ProviderStage(x, z, encode_recorded_chunk_stage(WORLDGEN_STAGE_BIOMES, id, before, chunk, not owned)))
             }
         }
         return result
     }
+
+    fn owns_stage(self, stage: u32) -> bool { return self.inner.value.owns_stage(stage) }
 
     fn claims_chunk_stage(self, stage: u32) -> bool { return self.inner.value.claims_chunk_stage(stage) }
 
@@ -15231,7 +15246,12 @@ impl ChunkJobs {
     }
 
     /// For a test: the IO thread keeps `most` of the saves that their store didn't take (CAL-3083).
-    pub fn keep_lost_for_test(mut self, most: usize) { self.to_asks.send(Ask.KeepLost(most)) }
+    /// Drops any in-flight `Ask.Again` reply so an already-copied save cannot resurrect after
+    /// `Ask.KeepLost` trims it (CAL-4245).
+    pub fn keep_lost_for_test(mut self, most: usize) {
+        self.gone_back.clear()
+        self.to_asks.send(Ask.KeepLost(most))
+    }
 
     /// For a test: what the IO thread holds, if it's started (CAL-2891).
     pub fn io_for_test(mut self) -> IoDiag? {
@@ -15792,6 +15812,8 @@ pub fn check_renewed_ask_order(waker: Waker) {
     assert(s.want_queue.len() == 2)
     let last_key = chunk_key(last - 1, 0)
     assert(earlier_queued_want(s, last_key) == some(chunk_key(last - 2, 0)))
+    out.take_in(mut s, GenIn.ForwardChunks([last_key]))
+    assert(pop_forward_want(mut s) == none, "forward request overtook its neighbour")
     let old = s.sched.take()!
     let fresh = renewed(mut s, old, mut out)
     assert(s.sched_active.contains(chunk_key(0, 0)), "renewal left the first ask behind")
@@ -15799,6 +15821,34 @@ pub fn check_renewed_ask_order(waker: Waker) {
     assert(not s.want_full.contains(chunk_key(last - 2, 0)), "renewal upgraded the queued decoration-only ask")
     assert(s.want_queue.pop_first() == some((last - 2, 0, true, u64.wrap(last) - 1)))
     assert(s.want_queue.pop_first() == some((last - 1, 0, false, u64.wrap(last))))
+    s.sched = some(fresh)
+    assert(pop_forward_want(mut s) == none, "renewal lost the earlier neighbour")
+    let far = ChunkPos { x: last + 8, z: 0 }
+    out.take_in(mut s, GenIn.ForwardChunks([last_key, far.pack()]))
+    out.take_in(mut s, GenIn.Make(GenWork { pos: far, io: [], read: ChunkRead.Absent, made: [], ask_seq: u64.wrap(last) + 1 }))
+    assert(pop_forward_want(mut s) == some((far.x, far.z, false, u64.wrap(last) + 1)), "independent request stalled")
+    assert(pop_forward_want(mut s) == none)
+    let neighbour = ChunkPos { x: last - 2, z: 0 }
+    out.drop_chunk(mut s, neighbour)
+    out.take_in(mut s, GenIn.Make(GenWork { pos: neighbour, io: [], read: ChunkRead.Absent, made: [], ask_seq: u64.wrap(last) + 2 }))
+    assert(pop_forward_want(mut s) == some((last - 1, 0, false, u64.wrap(last))), "a newer request at the same position kept the old priority")
+
+    // Finishing the decoration extends its reach to a second, more distant neighbour.
+    let target = ChunkPos { x: -40, z: 0 }
+    out.init_only(mut s, target, INIT_WANT, 0)
+    var seq = u64.wrap(last) + 2
+    for dx in [3, 4, 0] {
+        seq += 1
+        let pos = ChunkPos { x: target.x + dx, z: 0 }
+        out.take_in(mut s, GenIn.Make(GenWork { pos: pos, io: [], read: ChunkRead.Absent, made: [], ask_seq: seq }))
+    }
+    out.take_in(mut s, GenIn.ForwardChunks([target.pack()]))
+    assert(pop_forward_want(mut s) == none)
+    out.init_only(mut s, target, INIT_FINISH, 0)
+    out.drop_chunk(mut s, ChunkPos { x: target.x + 3, z: 0 })
+    assert(pop_forward_want(mut s) == none, "upgrade missed the conflict four chunks away")
+    out.drop_chunk(mut s, ChunkPos { x: target.x + 4, z: 0 })
+    assert(pop_forward_want(mut s) == some((target.x, target.z, false, seq)))
 }
 
 // What `jobs` sent its generator, in order, for the CAL-2564 tests.

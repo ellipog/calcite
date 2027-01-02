@@ -1719,7 +1719,7 @@ Alle med lagrede data på denne serveren, pålogget eller ikke. Kallet leser nav
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1514 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 656 | 1.193 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1733,7 +1733,7 @@ Hvor langt en spiller har kommet med en advancement, etter det dette kallet har 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1520 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 662 | 1.193 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1752,7 +1752,7 @@ Gir en spiller ett kriterium i en advancement, eller tar det tilbake. Det siste 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1521 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 663 | 1.193 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1773,7 +1773,7 @@ Får en spiller til å holde en annen plass på hurtiglinjen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1534 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 676 | 1.193 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1792,7 +1792,7 @@ Hvor lenge en spiller må vente før en gruppe gjenstander kan brukes igjen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1535 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 677 | 1.193 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1811,7 +1811,7 @@ Setter hvor lenge en spiller må vente før en gruppe gjenstander kan brukes igj
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1536 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 678 | 1.193 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1831,7 +1831,7 @@ Oppskriftene i oppskriftsboka til en spiller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1546 | 1.900 | server | ingen | `core` | versjonsuavhengig |
+| 688 | 1.193 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1849,7 +1849,7 @@ Legger oppskrifter i oppskriftsboka til en spiller, eller tar dem ut av den. ID-
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1547 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 689 | 1.193 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1869,7 +1869,7 @@ Lager en spiller uten klient: i spillerlisten og i verdenen som alle andre, og l
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1666 | 1.900 | server | `world_write` | `core` | versjonsuavhengig |
+| 763 | 1.193 | server | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);

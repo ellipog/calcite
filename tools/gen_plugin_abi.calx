@@ -561,13 +561,7 @@ fn status_code(sch: Schema, name: str) -> i32 {
     return die("gen_plugin_abi: no status `{name}`")
 }
 
-/// The minor version whose functions and events may leave IDs out: several branches add to it at once,
-/// each in a range of its own. A call to an ID that's left out answers `unsupported`. Before it's
-/// released its IDs are numbered in one row and this goes. Until then it stays well above `main`, whose own
-/// minor versions and IDs would else meet this branch's at every merge.
-const GAPS_IN: u32 = 900
-
-/// How many IDs there are up to the last of `ids`, those left out among them.
+/// How many IDs there are up to the last of `ids`.
 fn slots(ids: List<u32>) -> u32 {
     return if ids.is_empty() { 0 } else { ids[ids.len() - 1] + 1 }
 }
@@ -999,9 +993,6 @@ fn validate(sch: Schema) -> List<String> {
         if f.name == "invocation" or f.name == "keep_result" or f.name == "take_kept" {
             c.wrong("{what}: `{f.name}` is the host interface's own method")
         }
-        if f.id > index and since_minor(f.since.copy()) == GAPS_IN {
-            index = f.id
-        }
         if f.id != index {
             c.wrong("{what}: id {f.id} should be {index}; ids are dense and in order")
         }
@@ -1080,9 +1071,6 @@ fn validate(sch: Schema) -> List<String> {
         c.doc(what.copy(), e.doc.copy())
         c.name(what.copy(), e.name.copy())
         c.since(what.copy(), e.since.copy(), sch)
-        if e.id > index and since_minor(e.since.copy()) == GAPS_IN {
-            index = e.id
-        }
         if e.id != index {
             c.wrong("{what}: id {e.id} should be {index}; ids are dense and in order")
         }
@@ -1341,7 +1329,39 @@ fn emit_consts(lines: mut List<String>, sch: Schema, host: bool) {
     lines.push(String(""))
 }
 
-fn emit_layouts(lines: mut List<String>, sch: Schema) {
+// The two copies `emit_layouts` calls for a field of many `u32`s, which a loop over its values takes
+// most of a generation stage to do.
+fn emit_words(lines: mut List<String>) {
+    lines.push(String("/// Adds `count` little-endian `u32`s to the end of `out`: those of `values`, then zeros. Every"))
+    lines.push(String("/// target is little-endian, so they're copied as they are."))
+    lines.push(String(#"pub fn put_words(out: mut List<u8>, values: List<u32>, count: usize) {"#))
+    lines.push(String("    let held = values.len().min(count) * 4"))
+    lines.push(String("    out.reserve(count * 4)"))
+    lines.push(String(#"    unsafe {"#))
+    lines.push(String("        let start = out.len()"))
+    lines.push(String("        out.as_mut_ptr().add(start).copy_from(values.as_ptr().cast<u8>(), held)"))
+    lines.push(String("        out.set_len(start + held)"))
+    lines.push(String(#"    }"#))
+    lines.push(String(#"    for _ in held..count * 4 { out.push(0) }"#))
+    lines.push(String(#"}"#))
+    lines.push(String(""))
+    lines.push(String("/// The `count` little-endian `u32`s at byte `at` of `b`, which must hold them all."))
+    lines.push(String("@track_caller"))
+    lines.push(String(#"pub fn read_words(b: List<u8>, at: usize, count: usize) -> List<u32> {"#))
+    lines.push(String(#"    if at > b.len() or (b.len() - at) / 4 < count { panic("{b.len()} bytes don't hold {count} values from {at}") }"#))
+    lines.push(String("    var out: List<u32> = []"))
+    lines.push(String("    out.reserve(count)"))
+    lines.push(String(#"    unsafe {"#))
+    lines.push(String("        out.as_mut_ptr().cast<u8>().copy_from(b.as_ptr().add(at), count * 4)"))
+    lines.push(String("        out.set_len(count)"))
+    lines.push(String(#"    }"#))
+    lines.push(String("    return out"))
+    lines.push(String(#"}"#))
+    lines.push(String(""))
+}
+
+// `words` is what `emit_words`'s functions are called through where the records are.
+fn emit_layouts(lines: mut List<String>, sch: Schema, words: str) {
     for l in sch.layout {
         let size_const = "{upper(snake(l.name.copy()))}_SIZE"
         doc_lines(mut lines, "The size of a `{l.name}` record, in bytes.", 0)
@@ -1378,6 +1398,8 @@ fn emit_layouts(lines: mut List<String>, sch: Schema) {
                 } else {
                     lines.push("        bytes.put_{elem}_le(mut out, self.{f.name})")
                 }
+            } else if elem == "u32" {
+                lines.push("        {words}put_words(mut out, self.{f.name}, {count})")
             } else {
                 lines.push("        for i in 0..{count}usize \{")
                 let v = "if i < self.{f.name}.len() \{ self.{f.name}[i] \} else \{ {zero_of(elem.copy())} \}"
@@ -1399,6 +1421,8 @@ fn emit_layouts(lines: mut List<String>, sch: Schema) {
             if count == 1 {
                 let get = if elem == "u8" { "b[at + {f.offset}]" } else { "bytes.{elem}_le(b, at + {f.offset})" }
                 inits.push("{f.name}: {get}")
+            } else if elem == "u32" {
+                inits.push("{f.name}: {words}read_words(b, at + {f.offset}, {count})")
             } else {
                 lines.push("        var {f.name}: List<{elem}> = []")
                 lines.push("        {f.name}.reserve({count})")
@@ -1510,7 +1534,8 @@ fn gen_host(sch: Schema) -> String {
     lines.push(String("import std.bytes"))
     lines.push(String(""))
     emit_consts(mut lines, sch, true)
-    emit_layouts(mut lines, sch)
+    emit_words(mut lines)
+    emit_layouts(mut lines, sch, "")
     emit_status_name(mut lines, sch)
 
     // Handles.
@@ -2473,6 +2498,9 @@ fn gen_sdk_abi(sch: Schema) -> String {
     lines.push(String(#"    unsafe { out.set_len(usize.wrap(n)) }"#))
     lines.push(String("    return n"))
     lines.push(String(#"}"#))
+    lines.push(String(""))
+    emit_words(mut lines)
+    _ = lines.pop()
     for f in sch.function {
         lines.push(String(""))
         var ext: List<String> = [String("ctx: u64")]
@@ -2625,7 +2653,7 @@ fn gen_sdk_root(sch: Schema) -> String {
         lines.push(String(#"}"#))
         lines.push(String(""))
     }
-    emit_layouts(mut lines, sch)
+    emit_layouts(mut lines, sch, "abi.")
     for s in sch.scope {
         doc_lines(mut lines, "A context in the `{s.name}` scope. {s.doc}", 0)
         lines.push("pub struct {s.ctx} \{")
@@ -3165,7 +3193,7 @@ fn gen_docs(sch: Schema, prose: mut Prose) -> List<Gen> {
     r.push(String(""))
     r.push("## {prose.say("index.intro.27", "Capabilities")}{if prose.locale.is_empty() { "" } else { #" {#capabilities}"# }}")
     r.push(String(""))
-    r.push(prose.say("index.intro.28", "A plugin requests capabilities in `plugin.toml`. By default it gets those the operator has not denied in `plugins/capabilities.toml`, except `ore_settings` and `pause_hold`, which always need explicit grants there. With `require-trusted-plugins=true`, capabilities marked as granted on request need nothing more. For the rest, grant them there or, where the capability allows it, list the plugin in `trusted-plugins` (D15, D2514)."))
+    r.push(prose.say("index.intro.28", "A plugin requests capabilities in `plugin.toml`. By default it gets those the operator has not denied in `plugins/capabilities.toml`, except `ore_settings`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` and `pause_hold`, which always need explicit grants there. With `require-trusted-plugins=true`, capabilities marked as granted on request need nothing more. For the rest, grant them there or, where the capability allows it, list the plugin in `trusted-plugins` (D15, D2514)."))
     r.push(String(""))
     r.push(prose.say("index.intro.29", "| Capability | Bit | Granted on request | Allows |"))
     r.push(String("| --- | --- | --- | --- |"))

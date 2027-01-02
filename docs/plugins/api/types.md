@@ -742,10 +742,11 @@ The chunk generation stages a worldgen provider can replace or wrap.
 | `structure_starts` | 0 | Places structure starts. |
 | `biomes` | 1 | Fills the biome buffers. |
 | `terrain` | 2 | Fills the block-state buffers with the base terrain. |
-| `surface_and_carvers` | 3 | Applies the fused surface rules and carves caves and canyons. Value 4 is not a separate stage. |
+| `surface_and_carvers` | 3 | Applies the surface rules and carves caves and canyons. Where `carvers` is claimed, it carves nothing. Values 4, 7, 8 and 10 are not stages. |
 | `features` | 5 | Places features and structure pieces. |
 | `initial_mobs` | 6 | Spawns the chunk's first mobs. A wrapper can keep or suppress vanilla spawning and add entities, but cannot inspect or rewrite vanilla's mobs. |
 | `complete` | 9 | Makes one independent chunk on air, including its biomes and features. Only in the fresh worlds of the generator tools with the `complete_worldgen` feature. Calcite computes heightmaps. The tools skip vanilla initial spawning and compare entities supplied by the generator. |
+| `carvers` | 11 | Carves caves and canyons. It only runs apart from `surface_and_carvers` where it's claimed. |
 
 ### PathType
 
@@ -1410,6 +1411,16 @@ What restores health in `entity_heal`. Later versions may add more.
 | `food` | 5 | A player heals from food or saturation. |
 | `interaction` | 6 | A player feeds or repairs a mob. |
 | `wither_skull` | 7 | A wither skull kills an entity and heals its shooter. |
+
+### VanillaPart
+
+What a worldgen stage can have vanilla place around its own work. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `structures` | 1 | The pieces of the structures that reach the chunk. |
+| `features` | 2 | The features of the chunk's biomes. |
+| `carvers` | 4 | Caves and canyons, in `surface_and_carvers` only. |
 
 ## Layouts
 
@@ -2463,3 +2474,16 @@ Change a bee's counters and flags together. Unselected fields must be zero. 24 b
 | `since_sting` | `i32` | 12 | Ticks since stinging from 0 to 1200. |
 | `anger_ticks` | `i32` | 16 | Nonnegative ticks of anger. Zero ends the anger, and a bee with AI drops its target on its next tick. |
 | `fields` | `u32` | 20 | Bits 1 set ticks without nectar, 2 set hive delay, 4 set crops, 8 set sting ticks, 16 set anger, 32 set nectar, 64 nectar present, 128 set stung, 256 stung. |
+
+### ClimatePoint
+
+The values vanilla picks a biome by. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | Temperature. |
+| `humidity` | `f64` | 8 | Humidity. |
+| `continentalness` | `f64` | 16 | Continentalness, lower at sea and higher inland. |
+| `erosion` | `f64` | 24 | Erosion, higher where the land is flatter. |
+| `depth` | `f64` | 32 | Depth below the surface. |
+| `weirdness` | `f64` | 40 | Weirdness, which picks biome variants. |

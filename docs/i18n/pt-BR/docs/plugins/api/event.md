@@ -62,7 +62,7 @@ Retorna 1 se a condição for verdadeira e 0 caso contrário.
 
 ## event_set_field
 
-Altera um campo mutável do evento atual. Os manipuladores posteriores veem a alteração e, em um evento de plugin, quem o disparou também. Retorna `denied` em um manipulador `observe`, para um campo somente leitura de um evento de plugin ou para um campo que não pode mais mudar, como `drops` de `block_break` depois que algum item já apareceu. Para eventos nativos, retorna `bad_argument` se o valor for de outro tipo ou estiver fora do intervalo do campo, e também se um item, sozinho ou em uma lista, não for válido ou não puder ser salvo, como um sem `id`, um desconhecido ou um com dados aninhados fundo demais. Os `drops` de `block_break` também não podem ter uma ferramenta sem durabilidade restante. Para eventos de plugin, retorna `not_found` se o esquema não tiver o campo e `bad_argument` se a tag NBT não corresponder à do campo.
+Altera um campo mutável do evento atual. Os manipuladores posteriores veem a alteração e, em um evento de plugin, quem o disparou também. Retorna `denied` em um manipulador `observe`, para um campo somente leitura de um evento de plugin ou para um campo que não pode mais mudar, como `drops` de `block_break` depois que algum item já apareceu. Para eventos nativos, retorna `bad_argument` se o valor for de outro tipo ou estiver fora do intervalo do campo, e também se um item, sozinho ou em uma lista, não for válido ou não puder ser salvo, como um sem `id`, um desconhecido ou um com dados aninhados fundo demais. Os `drops` de `block_break`, `entity_death` e `player_death` também não podem ter uma ferramenta sem durabilidade restante. Para eventos de plugin, retorna `not_found` se o esquema não tiver o campo e `bad_argument` se a tag NBT não corresponder à do campo.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -210,7 +210,7 @@ Diz em quais dos seis níveis de `EventLevel` o plugin ouve um evento embutido q
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 1657 | 1.900 | region, global, net, server, live | `events` | `core` | independente da versão do protocolo |
+| 754 | 1.193 | region, global, net, server, live | `events` | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_event_levels(uint64_t ctx, uint32_t event, uint32_t levels);

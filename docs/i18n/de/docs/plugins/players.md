@@ -360,7 +360,7 @@ Verwende einen Schlüssel im Namensraum deines Plugins mit höchstens 128 Byte. 
 
 ## Scoreboard, Listen und Einstellungen {#the-scoreboard-the-lists-and-the-settings}
 
-Dafür muss das Manifest API 1.900 angeben. Änderungen gelten nach der Rückkehr des Aufrufs, und Lesezugriffe zeigen sie vorher nicht. Ändern kann nur die globale Instanz. `access_read` und `server_settings` funktionieren auch in einer Region.
+Dafür muss das Manifest API 1.193 angeben. Änderungen gelten nach der Rückkehr des Aufrufs, und Lesezugriffe zeigen sie vorher nicht. Ändern kann nur die globale Instanz. `access_read` und `server_settings` funktionieren auch in einer Region.
 
 | Aufruf | Funktion | Fehler |
 | --- | --- | --- |

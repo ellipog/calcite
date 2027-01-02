@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `spec` | `bytes` | 一个 NBT 复合标签：`path` 为字面词，其中第一个词本身可以以 `/` 开头；`args` 为参数及其 Brigadier 解析器；`optional_from` 为第一个可选参数的索引；`permission` 为权限节点；`scope` 为 `region`（仅限玩家）、`global`（控制台也可运行）或 `live`（两者皆可，由插件的 live 实例运行）。另有 `replace`（布尔值，用于占用原版已有的名称）、`replace_calcite`（对 Calcite 自己的名称作用相同；两者都需要 `whole_world`）和 `namespace`（插件某个数据文件夹的小写名称，代替插件 ID 放在命令名称之前）。 自 1.900 起还有 `joins`（布尔值），用于给原版或其他插件已有的命令添加一部分：路径为 `team` 和 `shop` 时，`/team shop` 属于该插件，`/team` 的其余部分保持不变，可使用的人也不变。它同样需要 `whole_world`。 还可以设置 `help`，即用于 `/help` 的可选纯文本，最多八行，按 UTF-8 编码计算不超过 2048 字节。C0 和 C1 控制字符中只允许换行符 LF。禁止使用制表符、DEL 和用作颜色代码前缀的分节号（`U+00A7`）。`@command` 在构建时检查帮助文本，宿主在注册命令时检查。 |
+| `spec` | `bytes` | 一个 NBT 复合标签：`path` 为字面词，其中第一个词本身可以以 `/` 开头；`args` 为参数及其 Brigadier 解析器；`optional_from` 为第一个可选参数的索引；`permission` 为权限节点；`scope` 为 `region`（仅限玩家）、`global`（控制台也可运行）或 `live`（两者皆可，由插件的 live 实例运行）。另有 `replace`（布尔值，用于占用原版已有的名称）、`replace_calcite`（对 Calcite 自己的名称作用相同；两者都需要 `whole_world`）和 `namespace`（插件某个数据文件夹的小写名称，代替插件 ID 放在命令名称之前）。 自 1.193 起还有 `joins`（布尔值），用于给原版或其他插件已有的命令添加一部分：路径为 `team` 和 `shop` 时，`/team shop` 属于该插件，`/team` 的其余部分保持不变，可使用的人也不变。它同样需要 `whole_world`。 还可以设置 `help`，即用于 `/help` 的可选纯文本，最多八行，按 UTF-8 编码计算不超过 2048 字节。C0 和 C1 控制字符中只允许换行符 LF。禁止使用制表符、DEL 和用作颜色代码前缀的分节号（`U+00A7`）。`@command` 在构建时检查帮助文本，宿主在注册命令时检查。 |
 
 结果： [`handle:command`](README.md#handles). 命令。
 
@@ -70,7 +70,7 @@ int32_t calcite_v1_command_run_console(uint64_t ctx, const uint8_t* line_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1501 | 1.900 | global, server, live | `commands` | `core` | 不绑定协议版本 |
+| 643 | 1.193 | global, server, live | `commands` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spe
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1502 | 1.900 | global, server, live | `commands` | `core` | 不绑定协议版本 |
+| 644 | 1.193 | global, server, live | `commands` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1503 | 1.900 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
+| 645 | 1.193 | region, global, server, live | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1517 | 1.900 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
+| 659 | 1.193 | region, global, net, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1522 | 1.900 | server | `console` | `core` | 不绑定协议版本 |
+| 664 | 1.193 | server | `console` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +147,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `from` | `bytes` | 由谁运行，一个 NBT compound。为空表示控制台。`entity`（句柄）表示一个实体，命令方块矿车会以其自身身份运行。`block`（位置）和 `world`（句柄）表示一个命令方块。`at`（三个 double）、`yaw`、`pitch`、`world` 和 `level`（0 到 4）可更改控制台或实体运行命令的位置和权限。`hears` 为 1 时，命令的输出由 `said` 返回，不会告诉其他任何人。 自 1.900 起，`as_is` 为 1 时，`/function` 行会像游戏自身代码调用那样运行函数：不检查对方能否使用 `/function`，函数中的命令不受其自身权限限制，命令的输出也会告知对方，但其中的 `@` 只有在对方有权使用时才有效。 |
+| `from` | `bytes` | 由谁运行，一个 NBT compound。为空表示控制台。`entity`（句柄）表示一个实体，命令方块矿车会以其自身身份运行。`block`（位置）和 `world`（句柄）表示一个命令方块。`at`（三个 double）、`yaw`、`pitch`、`world` 和 `level`（0 到 4）可更改控制台或实体运行命令的位置和权限。`hears` 为 1 时，命令的输出由 `said` 返回，不会告诉其他任何人。 自 1.193 起，`as_is` 为 1 时，`/function` 行会像游戏自身代码调用那样运行函数：不检查对方能否使用 `/function`，函数中的命令不受其自身权限限制，命令的输出也会告知对方，但其中的 `@` 只有在对方有权使用时才有效。 |
 | `line` | `str` | 命令，不含开头的 `/`。 |
 
 结果： `bytes`. 一个 NBT compound。该行无法读取时有 `fault`（游戏自身的英文说明及位置），且 `known` 为 1。排队时有 `later`，若其为 `command` 则还有 `known`。否则有 `known`（是否为其可用的命令）、`success` 和 `result`（结果），有 `hears` 时还有 `said`（文本组件列表）。
@@ -158,7 +158,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1523 | 1.900 | server | `player_admin` | `core` | 不绑定协议版本 |
+| 665 | 1.193 | server | `player_admin` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const u
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1640 | 1.900 | server | `whole_world` | `core` | 不绑定协议版本 |
+| 740 | 1.193 | server | `whole_world` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t as
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1660 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
+| 757 | 1.193 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1661 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
+| 758 | 1.193 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

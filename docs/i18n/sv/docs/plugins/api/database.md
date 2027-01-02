@@ -15,7 +15,7 @@ SQLite-databaser i pluginens datamapp, styrda ett anrop i taget så som SQLites 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1600 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+| 717 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_database_open(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint32_t flags, uint8_t* out_ptr, size_t out_cap);
@@ -34,7 +34,7 @@ Stänger en databas och tar bort dess satser. En transaktion som lämnats öppen
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1601 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+| 718 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_database_close(uint64_t ctx, uint32_t database, uint8_t* out_ptr, size_t out_cap);
@@ -52,7 +52,7 @@ Kör alla satser i en text, utan att ge deras rader.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1602 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+| 719 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_database_run(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -72,7 +72,7 @@ Kompilerar den första satsen i en text.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1603 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+| 720 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_database_prepare(uint64_t ctx, uint32_t database, const uint8_t* sql_ptr, size_t sql_len, uint8_t* out_ptr, size_t out_cap);
@@ -91,7 +91,7 @@ Kör en sats tills den är klar eller har gett tillräckligt många rader. Svare
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1604 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+| 721 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_database_step(uint64_t ctx, uint32_t statement, uint32_t start, const uint8_t* values_ptr, size_t values_len, uint32_t most, uint32_t later, uint8_t* out_ptr, size_t out_cap);
@@ -113,7 +113,7 @@ Låter en sats gå tillbaka till sin början och släppa sina lås, eller tar bo
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1605 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+| 722 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_database_reset(uint64_t ctx, uint32_t statement, uint32_t drop, uint8_t* out_ptr, size_t out_cap);
@@ -132,7 +132,7 @@ Resultat: `bytes`. Ett svar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1606 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+| 723 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_database_set(uint64_t ctx, uint32_t database, uint32_t setting, int64_t value, uint8_t* out_ptr, size_t out_cap);
@@ -152,7 +152,7 @@ Säger var kolumnerna i en sats rader kommer ifrån.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1607 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+| 724 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_database_columns(uint64_t ctx, uint32_t statement, uint8_t* out_ptr, size_t out_cap);
@@ -170,7 +170,7 @@ Kopierar en databas till en fil i datamappen, eller en sådan fil över database
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1608 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+| 725 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_database_copy(uint64_t ctx, uint32_t database, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len, uint32_t restore, uint8_t* out_ptr, size_t out_cap);
@@ -191,7 +191,7 @@ Ger svaret på ett anrop som fortsatte utanför ticken, en gång.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1609 | 1.900 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
+| 726 | 1.193 | region, global, net, server, live | `data_folder` | `data_folder` | versionstålig |
 
 ```c
 int32_t calcite_v1_database_result(uint64_t ctx, uint32_t call, uint32_t wait, uint8_t* out_ptr, size_t out_cap);

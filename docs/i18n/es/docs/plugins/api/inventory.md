@@ -540,7 +540,7 @@ Lee un objeto escrito como en un comando, por ejemplo `minecraft:stick[max_stack
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1516 | 1.900 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 658 | 1.193 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
@@ -558,7 +558,7 @@ El menú que un jugador tiene abierto, con lo que esta llamada haya cambiado en 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1525 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 667 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -576,7 +576,7 @@ El inventario de cualquier cosa que tenga uno. Lo que se pone en él se aplica c
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1526 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 668 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -594,7 +594,7 @@ Todas las ranuras de un inventario a la vez.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1527 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 669 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -612,7 +612,7 @@ Abre un menú a un jugador cuando termina la llamada, salvo que un controlador d
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1528 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 670 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
@@ -634,7 +634,7 @@ Cierra el menú que un jugador tiene abierto cuando termina la llamada. Si no ti
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1529 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 671 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
@@ -652,7 +652,7 @@ Cambia el título del menú que un jugador tiene abierto, que se le envía de nu
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1530 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 672 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
@@ -671,7 +671,7 @@ Envía de nuevo a un jugador todo lo de su inventario y del menú que tiene abie
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1531 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 673 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
@@ -689,7 +689,7 @@ Uno de los números que un menú muestra además de sus objetos, como el avance 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1532 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 674 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
@@ -708,7 +708,7 @@ Cambia uno de esos números. En un menú que lo conserva, como el coste de un yu
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1533 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 675 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
@@ -728,7 +728,7 @@ Dice si uno de los contenedores de este plugin cambió, sin leerlo. `not_found` 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1537 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 679 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
@@ -746,7 +746,7 @@ Una pila de objetos que guardó una versión anterior de Minecraft, tal como la 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1538 | 1.900 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 680 | 1.193 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -765,7 +765,7 @@ Cambia lo que vende el menú de un comerciante, si el plugin lo abrió con `offe
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1548 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 690 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
@@ -785,7 +785,7 @@ Una pila de objetos tal como la lleva un paquete a un cliente, para un paquete q
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1620 | 1.900 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 731 | 1.193 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
@@ -803,7 +803,7 @@ La pila de objetos que un paquete a un cliente lleva en un punto. `bad_argument`
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1621 | 1.900 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 732 | 1.193 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -821,7 +821,7 @@ Cierra el menú que un jugador tiene abierto cuando termina la llamada, sin avis
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1622 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 733 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);

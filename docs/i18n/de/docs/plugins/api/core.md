@@ -210,7 +210,7 @@ Sendet der Konsole eine Nachricht: eine Zeile im Serverlog ohne den Namen des Pl
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1651 | 1.900 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+| 748 | 1.193 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_console_send(uint64_t ctx, const uint8_t* message_ptr, size_t message_len);
@@ -228,7 +228,7 @@ Sagt, welcher Teil des Plugins ab hier in diesem Aufruf läuft, für ein Plugin 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1653 | 1.900 | region, global, net, server, live | keine | `core` | versionsunabhängig |
+| 750 | 1.193 | region, global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_part_running(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -246,7 +246,7 @@ Sagt, dass das Plugin prüft, wer spielen darf, etwa weil es Spieler nach einem 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1655 | 1.900 | global, net, server, live | keine | `core` | versionsunabhängig |
+| 752 | 1.193 | global, net, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t on);
@@ -265,7 +265,7 @@ Lässt das Plugin seine eigenen langsamen Aufrufe beenden, wie es ein aus Java k
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1707 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 776 | 1.193 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);

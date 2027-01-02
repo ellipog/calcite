@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Som standard (`require-trusted-plugins=false`) beviljar Calcite de kända behörigheterna i `plugin.toml` utom [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` och de som står under `deny` i `plugins/capabilities.toml`. Ägaren måste uttryckligen bevilja `ore_settings` och `pause_hold` även för betrodda pluginer. För båda behörigheterna går `deny` före `grant`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
+Som standard (`require-trusted-plugins=false`) beviljar Calcite de kända behörigheterna i `plugin.toml` utom [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` och de som står under `deny` i `plugins/capabilities.toml`. Ägaren måste uttryckligen bevilja alla sex behörigheterna även för betrodda pluginer. För dem går `deny` före `grant`. När en plugin automatiskt får utökade behörigheter (utöver de 9 grundläggande och inte redan beviljade av operatören) loggar Calcite dem vid start.
 
-Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 40 behörigheterna på begäran, och de övriga 31 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
+Sätt `require-trusted-plugins=true` i `calcite.properties` för strikt läge. I strikt läge beviljas 9 av de 44 behörigheterna på begäran, och de övriga 35 kräver att operatören beviljar dem i `plugins/capabilities.toml`, där `deny` återkallar en behörighet:
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,16 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas.
+I strikt läge får en plugin vars id står i `trusted-plugins` varje behörighet den ber om utom `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate`, `mine_as_player` och `protect_mining`, som fortfarande kräver uttryckliga tilldelningar. Behörighetstilldelningar är ingen sandlåda för native kod. [Referensen](api/README.md#capabilities) listar vilka behörigheter som beviljas på begäran. Med `require-trusted-plugins=true` räknas en behörighetsleverantörs ja till ett av Minecrafts kommandon bara om pluginen också har `session_op`, medan ett nej alltid räknas.
 
-En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnger vad den inte fick, `has_capability` returnerar false för den, och varje funktion som behöver den returnerar `missing_capability`. En [omladdning](reloading.md) vars nya version skulle få andra behörigheter nekas, så ändringen kräver en omstart.
+En plugin som ber om en behörighet den inte får laddas ändå. Konsolen namnger vad den inte fick, `has_capability` returnerar false för den, och varje funktion som behöver den returnerar `missing_capability`. En [omladdning](reloading.md) vars nya version skulle få andra behörigheter nekas, så ändringen kräver en omstart. När en giltig konfiguration återkallar behörigheter för återställning förlorar pluginen dem vid nästa omladdning, även om det inte går att läsa in den nya versionen.
+
+För att [läsa ögonblicksbilder av inventariet](inventories.md#inventory-recovery) begär du `recovery_read` i `plugin.toml`. Ägaren kan ge pluginen `records` den behörigheten i `plugins/capabilities.toml`.
+
+```toml
+[plugins.records]
+grant = ["recovery_read"]
+```
 
 Om ett fel inaktiverar en plugin gäller dess regler för `reserved_loot` även i fortsättningen. Om pluginen saknas, inte går att läsa in eller saknar behörighet är behållarna oskyddade.
 
@@ -94,9 +101,9 @@ Därefter godtar pluginen det här certifikatet från den värden och porten, oc
 | `on_load`, `on_unload`, `on_reload` och hanterarna för `"server_started"`, `"server_stopping"` och `"restart_handoff"` | 5 s, eller pluginets `load-budget-ms` |
 | Samma anrop för ett plugin med [`hold_tick`](#plugins-that-may-be-slow) | 60 s när servern startar och stoppar, för varje Java-plugin i filen, och högst 5 minuter. Vid en omladdning delar de på 15 s, eller mindre, medan spelare är inne. |
 
-När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch. Meddelanden och uppgifter som körs en gång går inte förlorade: de [väntar till nästa tick](tasks-and-messages.md#messages).
+När en plugins anrop i en tick har förbrukat dess tickbudget hoppas dess senare anrop i den ticken över, utan krasch. Meddelanden, uppgifter som körs en gång och resultaten av [asynkrona operationer](async-io.md) går inte förlorade: de [väntar till nästa tick](tasks-and-messages.md#messages).
 
-Serverns tickdeadline är skild från en plugins budget. Den gäller inte ett kommando som ges i konsolen eller över RCON, som körs även i en sen tick. Om den stoppar ett anrop innan pluginen får slut på budget kastar värden anropets väntande effekter. Stoppet räknas inte som en krasch och inaktiverar inte pluginen, och uppspelning stoppar anropet vid den inspelade punkten. Loggen namnger pluginen och hanteraren, högst en gång i minuten för var och en. En plugin som behöver längre tid kan begära `hold_tick`. På en server som inte hinner med har plugins ändå den första tiondelen av varje tick, 5 ms vid 20 ticks i sekunden. Deadlinen gäller inte en hanterare av en händelse som den kan avbryta. Den anropas även i en sen tick, men det gör inte en `Observe`-hanterare. Pluginens egen budget räknas fortfarande: när den är slut hoppas hanterarna över, och det de kunde ha avbrutit händer, om inte ett paket från en spelare orsakade det.
+Serverns tickdeadline är skild från en plugins budget. Den gäller inte ett kommando som ges i konsolen eller över RCON, som körs även i en sen tick. Om den stoppar ett anrop innan pluginen får slut på budget kastar värden anropets väntande effekter. Ett meddelande eller en uppgift som körs en gång får då [ett försök till](tasks-and-messages.md#messages) i nästa tick. Stoppet räknas inte som en krasch och inaktiverar inte pluginen, och uppspelning stoppar anropet vid den inspelade punkten. Loggen namnger pluginen och hanteraren, högst en gång i minuten för var och en. En plugin som behöver längre tid kan begära `hold_tick`. På en server som inte hinner med har plugins ändå den första tiondelen av varje tick, 5 ms vid 20 ticks i sekunden. Deadlinen gäller inte en hanterare av en händelse som den kan avbryta. Den anropas även i en sen tick, men det gör inte en `Observe`-hanterare. Pluginens egen budget räknas fortfarande: när den är slut hoppas hanterarna över, och det de kunde ha avbrutit händer, om inte ett paket från en spelare orsakade det.
 
 Operatören sätter standardvärdena med `plugin-tick-budget-ms` (1 till 1000), `plugin-call-wait-ms` (50 till 10000) och `plugin-worldgen-budget-ms` (1 till 60000) i `calcite.properties`, och en plugins egna i `plugins/capabilities.toml`, där `tick-budget-ms` går upp till 60000, `wait-ms` från 50 till 10000 och `worldgen-budget-ms` och `load-budget-ms` upp till 600000:
 

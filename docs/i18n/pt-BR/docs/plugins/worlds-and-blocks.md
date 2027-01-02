@@ -192,7 +192,7 @@ Estas leem qualquer mundo carregado, de uma região ou da instância global, e n
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `world_state(world)` | Um `WorldState`: a hora (`time`) do relógio, o dia (`day`) em que está, a duração do dia (`day_length`), a fase da lua (`moon_phase`), a dificuldade (`difficulty`) e bits `WORLD_FLAG_` para chuva, trovoada, PvP, surgimento de mobs e mais. | `stale_handle` para um mundo que não está carregado, `pending` para um que ainda está abrindo e `io_error` para um que não pôde ser aberto. `bad_handle` para um handle que não é de um mundo. `wrong_phase` enquanto o plugin carrega. |
-| `world_game_rule(world, rule)` | O valor da regra como `/gamerule` mostra: `true`, `false` ou um número. `pvp` e `spawn_mobs` são os do próprio mundo onde um plugin os definiu, ou `/gamerule` em um mundo criado por um plugin. | O mesmo, e `not_found` para uma regra que o servidor não tem. |
+| `world_game_rule(world, rule)` | O valor da regra como `/gamerule` mostra: `true`, `false` ou um número. `pvp`, `spawn_mobs` e `natural_health_regeneration` são os do próprio mundo onde um plugin os definiu, ou `/gamerule` em um mundo criado por um plugin. | O mesmo, e `not_found` para uma regra que o servidor não tem. |
 
 As duas já mostram o que a mesma chamada mudou com as de baixo, exceto a lua, que acompanha uma nova hora depois que ela é aplicada. `WORLD_FLAG_TIME_RUNNING` continua ativo durante `/tick freeze`. `calcite.worlds` responde às perguntas comuns a partir delas:
 
@@ -213,6 +213,8 @@ As chamadas que os mudam rodam na instância global em qualquer mundo carregado,
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `world_set_pvp(world, enabled)` | Se os jogadores podem ferir uns aos outros ali. | `stale_handle`. |
+| `world_set_game_rule(world, "natural_health_regeneration", value)` | Altera a regeneração natural. Um valor vazio restaura a herança. | `not_found`, `bad_argument` |
+| `world_set_border_effects(world, distance, ticks, buffer, damage)` | Define distância e tempo de aviso, margem e dano por bloco. | `bad_argument` |
 | `world_set_spawning(world, enabled)` | Se criaturas surgem ali. | `stale_handle`. |
 | `world_set_difficulty(world, difficulty)` | 0 pacífica, 1 fácil, 2 normal ou 3 difícil. | `bad_argument` para outro número. |
 | `world_set_time(world, ticks)` | Define o relógio padrão do mundo. A partir daí o mundo tem um horário próprio, que `/time` executado nele também muda. | `bad_argument` para ticks negativos. `unsupported` para um mundo sem relógio. |
@@ -661,6 +663,8 @@ Nos dois tipos de gerador, mudar `potentials` mantém a criatura já escolhida. 
 
 A API 1.5 adiciona `world_restore(world, plan)`, que desfaz um grupo de mudanças relacionadas, como um baú quebrado, os itens que ele derrubou e o que os jogadores pegaram deles. Ela só muda essas coisas se os blocos, os itens e os slots ainda tiverem o que o plano espera. Caso contrário, informa um conflito e não muda nada.
 
+Para [recuperar com verificação do estado](inventories.md#inventory-recovery), combine `Recovery.world` com `Recovery.set_block`, `Recovery.held` com `Recovery.set_held` ou `Recovery.entity` com `Recovery.invert_entity`. Passe o instantâneo completo. O servidor pode recusar um alvo não carregado ou uma operação inversa insegura. Verifique `status` e `durability` no recibo de cada bloco. Linhas em mundos diferentes são confirmadas de forma independente.
+
 A chamada exige `world_write` e `action_audit`, que precisa de um [`grant`](events.md#events-that-need-another-capability) do operador com `require-trusted-plugins=true`, e um handler de `"world_restore_result"`, o único lugar onde o resultado chega. Faça a chamada a partir de uma chamada de região, como um comando ou uma tarefa. Os handlers dos [eventos de registro de ações](events.md#blocks-items-and-inventories) não podem fazê-la, então guarde os registros deles com `data_write` e monte o plano a partir deles depois.
 
 O plano é um composto NBT:
@@ -684,7 +688,7 @@ O plano roda quando o próximo tick começa, no máximo 16 por tick na ordem em 
 
 - Um bloco entra em conflito se o chunk dele não está totalmente carregado (`unloaded`), se o estado ou a entidade de bloco dele não são o que o plano espera (`changed`), se ele tem um `entity` e o `state` dele não tem uma entidade de bloco que o receba (`no_block_entity`), ou se a caixa de outro plugin o recusa (`guarded`).
 - Um item entra em conflito se não há nenhum item derrubado com o UUID dele naquele mundo (`missing`), se a pilha dele não é `expect` (`changed`), ou se a caixa de outro plugin o recusa (`guarded`). Um item que se juntou a outro, entrou em um funil ou sumiu está faltando.
-- Um slot entra em conflito se o jogador dele não está online (`offline`), ou se o slot não tem `expect` (`changed`).
+- Um slot entra em conflito se o jogador dele não está online (`offline`), ou se o slot não tem `expect` (`changed`). Um UUID de jogador duplicado resulta em `ambiguous`.
 
 Se algo entra em conflito, o servidor não muda nada. Caso contrário, ele recolhe os itens, define os slots e depois define os blocos em ordem, cada um com o `entity` dele. Só quando todos estão definidos, e se os `flags` têm `BLOCK_UPDATE_NEIGHBORS`, os vizinhos deles são avisados, na mesma ordem, para que a saída de um bloco não quebre outro que o plano define, como a base de um pistão depois da cabeça. As atualizações de forma ainda acontecem quando cada bloco é definido, então um plano que remove um bloco e o que está apoiado nele deve listar primeiro o que está apoiado. Nos dois casos, cada handler de `"world_restore_result"` do plugin recebe um `record` uma vez, um tick depois o handler para o qual o orçamento do plugin não tinha mais tempo, com:
 
@@ -695,9 +699,11 @@ Se algo entra em conflito, o servidor não muda nada. Caso contrário, ele recol
 | `tick`, `time` | O tick do servidor e o horário Unix em milissegundos. |
 | `world` | O ID da dimensão. Omitido se o mundo foi descarregado. |
 | `outcome` | `"applied"` ou `"conflict"`. |
-| `conflicts` | Um composto por conflito: `kind` (`"block"`, `"item"`, `"slot"` ou `"world"`), `index` (a posição dele na lista do plano), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"no_block_entity"` ou `"guarded"`) e, para `changed`, `found`: o estado como texto, ou a entidade de bloco, a pilha ou o slot encontrados, um composto vazio se não havia nada. Vazio quando aplicado. |
+| `status` | Desde a versão 1.192, `applied`, `partial`, `failed` ou `conflict`. O campo antigo `outcome` ainda pode indicar `applied` quando alguma linha falha. |
+| `entries`, `failed_count`, `complete` | Total de entradas e número de entradas sem sucesso, ambos do tipo Int. `complete` vale Byte 1 apenas quando tudo dá certo. |
+| `conflicts` | Um composto por conflito: `kind` (`"block"`, `"item"`, `"slot"` ou `"world"`), `index` (a posição dele na lista do plano), `reason` (`"unloaded"`, `"changed"`, `"missing"`, `"offline"`, `"ambiguous"`, `"no_block_entity"` ou `"guarded"`) e, para `changed`, `found`: o estado como texto, ou a entidade de bloco, a pilha ou o slot encontrados, um composto vazio se não havia nada. Vazio quando aplicado. |
 | `op` | Quando aplicado, o número de ação local da sessão, do mesmo contador que o `op` dos registros. |
-| `failed` | Quando aplicado, um composto por entrada que não teve efeito, com `kind`, `index` e `reason` `"failed"`: um item cuja quantidade não pôde ser definida, ou um bloco que não era o `state` dele depois que todos foram definidos, como uma TNT acesa ao ser colocada, ou cujo `entity` não carregou ou perdeu uma pilha que dava, como uma num slot que o contêiner não tem. Ausente quando todas as entradas tiveram efeito. |
+| `failed` | Quando aplicado, um composto por entrada que não teve efeito, com `kind`, `index` e `reason` `"failed"` ou `"not_applied"`: um item cuja quantidade não pôde ser definida, ou um bloco que não era o `state` dele depois que todos foram definidos, como uma TNT acesa ao ser colocada, ou cujo `entity` não carregou ou perdeu uma pilha que dava, como uma num slot que o contêiner não tem. Ausente quando todas as entradas tiveram efeito. Quando a retirada de itens falha, as linhas ignoradas recebem o motivo `not_applied`. |
 | `trimmed` | Byte 1 quando o registro passaria do limite de 1 MiB dos eventos, então o `found` de cada conflito fica de fora. |
 
 ```calx
@@ -714,9 +720,11 @@ pub struct Undo {
 @on("world_restore_result")
 pub fn restored(ctx: GlobalCtx, e: Event) ! AbiError {
     let Tag.Compound(record) = e.fields.find("record") else return
-    let Tag.String(outcome) = record.find("outcome") else return
+    let Tag.String(status) = record.find("status") else return
+    let Tag.Byte(complete) = record.find("complete") else return
+    let Tag.Int(failures) = record.find("failed_count") else return
     let request: i64? = e.get("request")
-    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0}: {outcome}")
+    try ctx.log(LOG_LEVEL_INFO, "Restore {request ?? 0} {status}, complete={complete}, failed={failures}")
 }
 ```
 
@@ -842,11 +850,11 @@ Para repor uma pilha dessas, veja primeiro se o slot ainda tem o que a mudança 
 
 Leia as páginas com `read_changes` e guarde cada uma antes de continuar a partir do seu `next`, que permite ao servidor esquecer as anteriores. Se `missed` não for 0, o plugin leu devagar demais e essas mudanças se perderam. `MISSED_UNKNOWN` não é uma quantidade, e sim indica um número de um registro anterior.
 
-Cada mundo tem seu próprio registro de mudanças, com seus próprios números, e esse registro não é salvo em disco. Um novo começa quando o servidor inicia, inclusive num reinício a quente, quando o mundo é carregado de novo e quando um plugin começa a observar um mundo que nenhum observava. Um `next` de um registro anterior dá uma página a partir da mudança mais antiga guardada, com `missed` igual a `MISSED_UNKNOWN`, mesmo que o plugin tivesse lido tudo. Recarregar um plugin não começa um registro novo. `on_unload` não pode ler o registro, e `"server_stopping"` só pode para um plugin com `whole_world`. Então, se nada pode se perder, leia até o fim em `"tick_end"` e guarde com cada página se o `waiting` dela era 0. Depois de um reinício, isso diz se o plugin estava atrasado. O que mudou depois da última leitura, enquanto os jogadores saíam e o servidor parava, não é guardado para nenhum plugin.
+Cada mundo tem seu próprio registro de mudanças, com seus próprios números, e esse registro não é salvo em disco. Um novo começa quando o servidor inicia, inclusive num reinício a quente, quando o mundo é carregado de novo e quando um plugin começa a observar um mundo que nenhum observava. Um `next` de um registro anterior dá uma página a partir da mudança mais antiga guardada, com `missed` igual a `MISSED_UNKNOWN`, mesmo que o plugin tivesse lido tudo. Recarregar um plugin não começa um registro novo. `"server_stopping"` ainda pode ler o registro, então leia até o fim ali, e também em `"tick_end"` se nada pode se perder em um crash. `on_unload` não pode. Guarde com cada página se o `waiting` dela era 0. Depois de um reinício, isso diz se o plugin estava atrasado. O que mudou depois da última leitura, enquanto os jogadores saíam e o servidor parava, não é guardado para nenhum plugin.
 
 `Edit` reúne blocos para `queue`, que os distribui entre ticks e carrega os chunks necessários. Defina cada bloco uma só vez, pois as partes de uma edição grande andam lado a lado. `read_edit` dá o progresso e, no fim, as linhas que a desfazem. `queue_rows` as aplica e deixa os blocos que mudaram depois. Se uma edição definiu alguns blocos duas vezes e desfazê-la ocupa mais de uma página, ponha cada página na fila quando a edição da anterior terminar, ou alguns desses blocos ficam como estão. Uma edição não sobrevive à parada do servidor. Os blocos protegidos pela caixa de outro plugin contam como conflitos. A partir da API 1.31, `refused` só conta esses conflitos com `stream: true` e fica em zero nos demais casos. `set_line` e `fill` ocupam o mesmo que um bloco para cada fileira a leste, `set_biome` define biomas, e `add_entity` e `remove_entity` adicionam e removem entidades; tudo isso volta ao desfazer. Uma célula com vários biomas só recupera o do canto mais baixo. Se a edição guarda linhas de desfazer e não consegue gravar o NBT de uma entidade de bloco, o bloco fica intacto e a edição conta uma falha em `failed`. Só com `stream: true` a edição também pula o bloco ou a entidade e conta uma falha se a linha de desfazer e o cabeçalho de página de 64 bytes juntos passarem de 1 MiB. O que quebra ao lado de uma edição não está no que se desfaz, como uma tocha em uma parede que ela tirou ou a outra metade de uma porta. Passe `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE` e eles ficam como estão.
 
-`copy_area` copia uma caixa de até 268.435.456 blocos, perto ou longe, com os dados das entidades de bloco e, se pedido, os biomas e as entidades. Leia as linhas com `read_edit` quando terminar e cole cada página com `paste`, deslocada o quanto quiser, ou passe por `rows_in` para girá-las ou filtrá-las antes. Enquanto uma edição ou cópia está em andamento num mundo, os quadros e as molduras dele não caem se faltar a parede, então podem ser colados antes dela. As cópias, edições e linhas de desfazer de um plugin ocupam no máximo 64 MiB num mundo, e a que não encontra mais espaço para ali com `EDIT_STOPPED`. Com `stream: true`, a cópia para antes de uma linha que, junto com o cabeçalho de página de 64 bytes, passaria de 1 MiB. Consultar as caixas leva bem menos de um microssegundo, por mais que existam, observar acrescenta um pouco a cada mudança de bloco, e nada é registrado num mundo que nenhum plugin observa.
+`copy_area` copia uma caixa de até 268.435.456 blocos, perto ou longe, com os dados das entidades de bloco e, se pedido, os biomas e as entidades. Leia as linhas com `read_edit` quando terminar e cole cada página com `paste`, deslocada o quanto quiser, ou passe por `rows_in` para girá-las ou filtrá-las antes. Enquanto uma edição ou cópia está em andamento num mundo, os quadros e as molduras dele não caem se faltar a parede, então podem ser colados antes dela. As cópias, edições e linhas de desfazer de um plugin ocupam no máximo 64 MiB num mundo, e a que não encontra mais espaço para ali com `EDIT_STOPPED` ou, com `stream: true`, espera que as linhas dela sejam lidas. Com `stream: true`, a cópia para antes de uma linha que, junto com o cabeçalho de página de 64 bytes, passaria de 1 MiB. Consultar as caixas leva bem menos de um microssegundo, por mais que existam, observar acrescenta um pouco a cada mudança de bloco, e nada é registrado num mundo que nenhum plugin observa.
 
 A partir da API 1.186, `preview_feature` testa uma feature como `minecraft:oak` em uma posição sem mudar o mundo, inclusive as de pacotes de dados e plugins. Acompanhe-a com `read_edit`, cujas linhas são os blocos que ela colocaria, e coloque-as com `queue_rows`, ou com `paste` para movê-las ou girá-las. Elas respeitam as caixas de outros plugins e podem ser desfeitas como qualquer edição, e a mesma semente dá as mesmas linhas enquanto o mundo ali não mudar. `failed` conta as entidades que a feature adicionaria, que ficam fora das linhas, assim como os ticks de bloco e as atualizações de vizinhos. Uma prévia que termina com `EDIT_STOPPED` tem -1 em `failed` quando a feature não existe e -2 quando ela falhou no meio. Com 0 ou mais, faltou espaço e as linhas não estão completas. Um plugin pode ter 64 prévias esperando em um mundo.
 
@@ -966,6 +974,8 @@ fn list(ctx: RegionCtx) ! AbiError {
 - O que desfaz uma edição dessas é lido e posto na fila como qualquer outro.
 
 Para conferir as alterações antes de desfazê-las, chame `row.slots()` em cada linha de `rows_in`. Cada `SlotEdit` indica o slot, a pilha a restaurar e o conteúdo esperado. O slot `-1` contém os demais dados da entidade de bloco. Se `stack` estiver vazio, o slot será esvaziado. Em `expect`, `none` aceita qualquer conteúdo e `some([])` exige que o slot esteja vazio. Linhas de outros tipos retornam uma lista vazia.
+
+Guarde cada linha de desfazer inteira, incluindo a verificação opcional da entidade de bloco. `rows_in` separa a verificação de `EditRow.data`. Passe a linha para `Edit.row` para manter as duas partes.
 
 `/guard_chests` começa a registrar, e `/give_back` desfaz o que foi movido desde então. Um slot que mudou várias vezes é definido uma só vez, pois as partes de uma edição grande andam lado a lado:
 
@@ -1092,7 +1102,7 @@ Ele pede `commands`, `permissions`, `persistence` e `world_write`.
 `Edit.fill_box`, a partir da API 1.32, é uma só linha de uma edição, seja qual for o tamanho, então o plugin faz o mesmo trabalho para dez blocos e para dez milhões. `states` nomeia os blocos que ela pode substituir e `mix`, os que ela põe ali, e o servidor escolhe para cada bloco.
 
 - `states` recebe intervalos de IDs de estado. `states_of` dá os de um bloco, não importa como esteja girado. Com `except: true`, são todos os estados menos esses.
-- Os blocos que o conjunto deixa de fora ficam e não são conflitos, mas contam para `rate`, que é de no máximo 65.536 blocos por tick para todas as edições em um mundo. Uma caixa de 100 por 100 por 100 blocos leva pelo menos 16 ticks.
+- Os blocos que o conjunto deixa de fora ficam e não são conflitos. Juntas, as edições em um mundo mudam no máximo 65.536 blocos por tick, e cada oito blocos que uma edição deixa como estavam contam como um deles, também para o `rate` dela. Uma caixa de 100 por 100 por 100 blocos leva pelo menos 16 ticks se tudo mudar, e 2 se nada mudar.
 - `mix` recebe estados com o peso de cada um. A mesma mistura e a mesma seed dão a um lugar o mesmo bloco todas as vezes, então uma área pode ser feita em partes, ou de novo.
 - O que `states` e `mix` dão só vale no `Edit` em que foram chamados, para blocos, linhas e caixas adicionados depois. Uma edição tem no máximo 64 de cada.
 - Uma caixa tem no máximo 268.435.456 blocos em uma linha, e `fill_box` divide uma maior.
@@ -1138,7 +1148,8 @@ As linhas lidas quando uma edição já terminou se perdem se o servidor parar o
 
 - As linhas com `stream` vêm na ordem em que os blocos mudaram. Desfaça começando pela última página, cada uma invertida com `last_first` e posta na fila quando a edição anterior terminar.
 - Continuar a leitura a partir de `next` diz ao servidor que você já tem as linhas anteriores, e ele então as esquece. Isso libera a parte delas dos 64 MiB, então o que desfaz uma edição pode ter qualquer tamanho. As linhas com que ela foi posta na fila ainda contam até serem feitas. Uma leitura de antes das que ele ainda tem não dá linhas, e `next` é então a primeira que ele tem.
-- As linhas que um plugin não guardou se perdem se o servidor parar ou sofrer um crash. Também as do último tick, se a chamada dele nesse tick falhou, ou foi pulada ou interrompida porque [o tempo dele acabou](capabilities-and-budgets.md). Se ninguém as lê, a edição para nos 64 MiB como qualquer outra, e também para quando o plugin dela é desativado.
+- As linhas que um plugin não guardou se perdem se o servidor sofrer um crash. Também as do último tick, se a chamada dele nesse tick falhou, ou foi pulada ou interrompida porque [o tempo dele acabou](capabilities-and-budgets.md). Antes de uma parada, `"server_stopping"` pode ler e guardar as últimas.
+- Se o plugin fica para trás e os 64 MiB estão cheios, a edição espera que ele continue a leitura, e para depois de 1.200 ticks sem espaço. Ela para na hora se o plugin não tem mais linhas desse tipo para ler, e quando ele é desativado. Enquanto uma edição ou cópia com `stream: true` de um plugin está em andamento em um mundo, as que ele colocou na fila depois esperam assim que deixam menos de 32 MiB livres, para que ele possa lê-las uma após a outra.
 - Ler e guardar uma página gasta o tempo do seu plugin, 10 ms por tick, a menos que o dono do servidor lhe dê mais. Um plugin que passa disso cinco vezes em um minuto é desativado, e as edições dele com `stream` param onde estão. Blocos diferentes dos que estão ao lado ocupam cada um uma linha própria, então mantenha uma edição assim em um `rate` de 8192 ou menos.
 - Uma edição com `stream` espera enquanto o servidor está pausado sem ninguém online, porque nenhum plugin roda nesse momento.
 - A ordem dos dois salvamentos vale com o diário de resgate, que vem ativado por padrão. Com `rescue-journal=false`, um crash pode deixar blocos sem as linhas deles.
@@ -1261,7 +1272,7 @@ Para obter as alturas das colunas, passe `some(HEIGHTMAP_WORLD_SURFACE)` como ú
 
 ## Mais sobre blocos, chunks e mundos {#more-about-blocks-chunks-and-worlds}
 
-Desde a API 1.900. A referência de cada chamada diz o que ela recebe, o que devolve e com que falha.
+Desde a API 1.193. A referência de cada chamada diz o que ela recebe, o que devolve e com que falha.
 
 | Chamada | Faz |
 | --- | --- |

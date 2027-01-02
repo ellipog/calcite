@@ -232,6 +232,10 @@ export const STORE_DE: StoreDict = {
 		ore_settings: 'Ändert ab dem nächsten Start, wie der Server Erze verbirgt',
 		broadcast_filter: 'Liest und filtert Mitteilungen von Plugins und deren Empfänger',
 		pause_hold: 'Hält einen leeren Server am Ticken',
+		recovery_read: 'Liest Momentaufnahmen und Ergebnisse von Wiederherstellungen',
+		recovery_history: 'Verfolgt Inventaränderungen und Spielertode',
+		recovery_write: 'Fordert Wiederherstellungen mit Sicherheitsprüfungen an',
+		recovery_compensate: 'Gewährt Ersatzgegenstände oder Erfahrung',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

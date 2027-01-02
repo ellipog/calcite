@@ -158,7 +158,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `address` | `str` | ローカル IP アドレスまたは localhost と、1024 から 65535 までのポート番号。改行の後に `from` と書くと、各データグラムに送信元のアドレスが付きます（1.900 以降）。読み取りには kit.udp_messages_from を使います。 |
+| `address` | `str` | ローカル IP アドレスまたは localhost と、1024 から 65535 までのポート番号。改行の後に `from` と書くと、各データグラムに送信元のアドレスが付きます（1.193 以降）。読み取りには kit.udp_messages_from を使います。 |
 | `callback` | `u32` | コールバック番号。 |
 
 結果: [`handle:async_op`](README.md#handles). 待ち受け用ソケット。返信には kit.udp_reply、終了には async_cancel を使います。
@@ -169,7 +169,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1610 | 1.900 | global, net, server, live | `hold_tick` | `async_io` | プロトコルバージョンに非依存 |
+| 727 | 1.193 | global, net, server, live | `hold_tick` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ TCP 接続を待ち受けます。最初の結果は、ポートが開いたこ�
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1614 | 1.900 | global, server, live | `tcp_listen` | `async_io` | プロトコルバージョンに非依存 |
+| 730 | 1.193 | global, server, live | `tcp_listen` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1630 | 1.900 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+| 738 | 1.193 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ int32_t calcite_v1_between_ask(uint64_t ctx);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1631 | 1.900 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+| 739 | 1.193 | global, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
@@ -234,7 +234,7 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1654 | 1.900 | region, global, net, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
+| 751 | 1.193 | region, global, net, server, live | なし | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -253,7 +253,7 @@ int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t r
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1705 | 1.900 | region, global, net, server, live | `sockets` | `async_io` | プロトコルバージョンに非依存 |
+| 774 | 1.193 | region, global, net, server, live | `sockets` | `async_io` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

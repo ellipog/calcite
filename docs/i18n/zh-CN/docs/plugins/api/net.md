@@ -385,7 +385,7 @@ int32_t calcite_v1_connection_protocol_set(uint64_t ctx, uint64_t connection, in
 
 ## connection_info
 
-以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String，客户端连接的主机)、`typed_host` (String，玩家输入的主机；SRV 记录将其指向别处时与 `host` 不同。只有 26.4 及以后的客户端会提供，否则与 `host` 相同)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)，以及自 1.900 起的 `transferred`（Byte，是否由另一台服务器将客户端转移过来）、`brand`（String，客户端的自称，在其告知之前没有）、`channels`（String 的 List，即客户端声明的自定义数据通道）和 `options`（Compound，即客户端自己的选项：`locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)）；插件给玩家另起名字期间，还有 `display_name`（文本组件）和 `display_end`（String，结尾的 `§` 代码）。插件设置之后，还有玩家列表上方和下方的文本组件 `header` 和 `footer`，以及设置次数 `tab_count` (Int)。
+以无名二进制 NBT 复合标签返回 `connection` 的元数据，包含 `handle` (Long)、`protocol` (Int)、`server_protocol` (Int)、`server_version` (String)、`state` (Int, `ProtocolState`)、`online_mode` (Byte)、`velocity_forwarding` (Byte)、`compression_threshold` (Int，服务器配置的阈值，禁用时为 -1)、`encrypted` (Byte)、`compressed` (Byte)、`translated` (Byte)、`host` (String，客户端连接的主机)、`typed_host` (String，玩家输入的主机；SRV 记录将其指向别处时与 `host` 不同。只有 26.4 及以后的客户端会提供，否则与 `host` 相同)、`port` (Int)、`peer_ip` (String)、`peer_port` (Int)，以及自 1.193 起的 `transferred`（Byte，是否由另一台服务器将客户端转移过来）、`brand`（String，客户端的自称，在其告知之前没有）、`channels`（String 的 List，即客户端声明的自定义数据通道）和 `options`（Compound，即客户端自己的选项：`locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system`, `hidden`), `chat_colors` (Byte), `skin_parts` (Int), `main_hand` (String: `left`, `right`), `text_filtering` (Byte), `server_listing` (Byte), `particles` (String: `all`, `decreased`, `minimal`)）；插件给玩家另起名字期间，还有 `display_name`（文本组件）和 `display_end`（String，结尾的 `§` 代码）。插件设置之后，还有玩家列表上方和下方的文本组件 `header` 和 `footer`，以及设置次数 `tab_count` (Int)。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -701,7 +701,7 @@ int32_t calcite_v1_connection_loads_pack(uint64_t ctx, uint64_t connection, uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1504 | 1.900 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
+| 646 | 1.193 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -719,7 +719,7 @@ int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1505 | 1.900 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
+| 647 | 1.193 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -737,7 +737,7 @@ int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1506 | 1.900 | region, global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
+| 648 | 1.193 | region, global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -757,7 +757,7 @@ int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1642 | 1.900 | region, global, net, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 742 | 1.193 | region, global, net, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -775,7 +775,7 @@ int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1643 | 1.900 | region, global, net, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 743 | 1.193 | region, global, net, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -795,7 +795,7 @@ int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1644 | 1.900 | net, region, global, server, live | 无 | `core` | 不绑定协议版本 |
+| 744 | 1.193 | net, region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -813,7 +813,7 @@ int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* o
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1663 | 1.900 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
+| 760 | 1.193 | global, server, live | `modded_clients` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

@@ -158,7 +158,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `address` | `str` | A local IP literal or localhost and a port from 1024 to 65535. With `from` after a line break, each datagram comes with the address it's from (since 1.900): read them with kit.udp_messages_from. |
+| `address` | `str` | A local IP literal or localhost and a port from 1024 to 65535. With `from` after a line break, each datagram comes with the address it's from (since 1.193): read them with kit.udp_messages_from. |
 | `callback` | `u32` | The callback number. |
 
 Result: [`handle:async_op`](README.md#handles). The listener. Use kit.udp_reply to send and async_cancel to close it.
@@ -169,7 +169,7 @@ Holds the server up until one of the plugin's operations has a result or one of 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1610 | 1.900 | global, net, server, live | `hold_tick` | `async_io` | version-resilient |
+| 727 | 1.193 | global, net, server, live | `hold_tick` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Listens for TCP connections. The first result says that the port is open, with i
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1614 | 1.900 | global, server, live | `tcp_listen` | `async_io` | version-resilient |
+| 730 | 1.193 | global, server, live | `tcp_listen` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ Asks for a `between` call as soon as the server has time between two ticks. Aski
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1630 | 1.900 | global, server, live | none | `async_io` | version-resilient |
+| 738 | 1.193 | global, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ How much longer the `between` call may go on, as recorded in the input log. A pl
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1631 | 1.900 | global, server, live | none | `async_io` | version-resilient |
+| 739 | 1.193 | global, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
@@ -234,7 +234,7 @@ Hashes a password off the tick, as storing and checking one should take long: wi
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1654 | 1.900 | region, global, net, server, live | none | `async_io` | version-resilient |
+| 751 | 1.193 | region, global, net, server, live | none | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -253,7 +253,7 @@ Goes on under TLS over an open TCP socket, for a protocol that begins in the cle
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1705 | 1.900 | region, global, net, server, live | `sockets` | `async_io` | version-resilient |
+| 774 | 1.193 | region, global, net, server, live | `sockets` | `async_io` | version-resilient |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

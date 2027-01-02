@@ -52,6 +52,10 @@ export const CAPABILITIES = {
 	tcp_listen: 'owner',
 	world_files: 'trusted',
 	server_log: 'trusted',
+	recovery_read: 'owner',
+	recovery_history: 'owner',
+	recovery_write: 'owner',
+	recovery_compensate: 'owner',
 } as const;
 export type Capability = keyof typeof CAPABILITIES;
 

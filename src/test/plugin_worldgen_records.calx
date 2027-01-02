@@ -1,0 +1,217 @@
+/// What a worldgen provider kept with a chunk, as the chunk's read from a saved world (CAL-2663).
+///
+/// - `left`: a server without plugins leaves it with the chunk, whether it saves the chunk again or
+///   not. One whose plugins have data of their own takes it over, and what the plugin has written since
+///   stays when the chunk's read again, with no rescue journal.
+/// - `crashed`: a chunk saved without it isn't on the disk before the plugin's data is there or in the
+///   rescue journal, whether the world or only the list of plugins' entity types was saved.
+module test.plugin_worldgen_records
+
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{LIFETIME_SAVED}
+import plugin.loader.{PluginHost, Settings}
+import plugin.storage.{DiskFiles, Owner, Store}
+import server.log.{Entry}
+import server.play.{WorldState}
+import std.crypto.{RsaKey}
+import std.fs.{copy_dir_all, is_dir, make_dir_all, remove_dir_all, write}
+import std.net.{Net}
+import storage.players.{PlayerFiles}
+import storage.region.{Compression, RegionFile}
+import storage.regions.{encode_tag, read_root}
+import storage.rescue.{JournalSetup, Recovery, recover}
+import test.support.hostile.{Rig, Vanilla, WORLDS, answer, load_vanilla_data, open_server, stopped}
+import world.clocks.{Clocks}
+import world.plugin_types.{PluginTypes}
+import world.pos.{ChunkPos}
+import world.weather.{Weather}
+import worldgen.kept_data.{Kept, find_kept, kept_tag}
+
+const CHUNK: ChunkPos = ChunkPos { x: 40, z: 40 }
+const OVERWORLD: str = "minecraft:overworld"
+
+fn height(value: i32) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("height", Tag.Int(value))
+    return Tag.Compound(fields)
+}
+
+fn record(value: i32) -> Kept { return Kept { plugin: String("ridge"), key: String("Height"), value: height(value) } }
+
+// A server on the world in `base`, whose plugins have data of their own where `services`.
+fn started(v: Vanilla, rsa: RsaKey, base: String, services: bool, wipe: bool = false) -> Rig {
+    let folder = "{base}/world"
+    let net = Net.new()!
+    var server = open_server(v, net, rsa, folder.copy(), wipe)
+    var host = PluginHost.start(Settings { dir: "{base}/plugins", cache: "{base}/cache", reports: "{base}/reports", universe: base.copy() }, [])
+    if services { host.route_for_test("/ridge/", String()) }
+    server.install_plugins(host)
+    make_dir_all("{folder}/players/data")!
+    server.open_saving(PlayerFiles { folder: "{folder}/players/data" }, folder.copy())
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn is_loaded(rig: mut Rig) -> bool { return answer(mut rig, "execute if loaded {CHUNK.x * 16} 0 {CHUNK.z * 16}").contains("passed") }
+
+fn come(rig: mut Rig) {
+    rig.console("forceload add {CHUNK.x * 16} {CHUNK.z * 16}")
+    for _ in 0..4000 {
+        rig.tick()
+        if is_loaded(mut rig) {
+            rig.tick_n(5)
+            return
+        }
+        rig.wait_step()
+    }
+    panic("the chunk never came")
+}
+
+fn leave(rig: mut Rig) {
+    rig.console("forceload remove {CHUNK.x * 16} {CHUNK.z * 16}")
+    for _ in 0..4000 {
+        rig.tick()
+        if not rig.server.chunk_full_for_test(0, CHUNK.x, CHUNK.z) {
+            rig.tick_n(5)
+            rig.finish_saves()
+            return
+        }
+    }
+    panic("the chunk never left")
+}
+
+fn region_of(base: String) -> RegionFile {
+    var lines = List<Entry>()
+    return RegionFile.open("{base}/world/dim0/region/r.1.1.mca", "{base}/world/dim0/region", mut lines)!
+}
+
+// The chunk as the world in `base` has it on the disk.
+fn on_disk(base: String) -> Tag {
+    var lines = List<Entry>()
+    let bytes = region_of(base).read(CHUNK, mut lines)! ?? panic("no chunk on the disk")
+    return read_root(bytes)!
+}
+
+// The record that's with the chunk on the disk.
+fn with_chunk(base: String) -> Tag? {
+    let Tag.Compound(root) = on_disk(base) else panic("not a compound")
+    let Tag.List(entities) = root.find("entities") else return none
+    return find_kept(entities, String("ridge"), String("Height"))
+}
+
+// The record as the plugin's own data of the chunk, on the disk.
+fn as_data(base: String) -> Tag? {
+    let files = DiskFiles { root: base.copy() }
+    var store = Store.new()
+    let owner = Owner.Chunk(String(OVERWORLD), CHUNK.x, CHUNK.z)
+    assert(store.load(files, String("ridge"), owner) == none, "the plugin's data doesn't load")
+    let bytes = store.read(files, String("ridge"), owner, LIFETIME_SAVED, String("Height"))
+    if bytes.is_empty() { return none }
+    var at: usize = 0
+    var limit = Accounter.unlimited()
+    return some(read_any(bytes, mut at, mut limit)!)
+}
+
+// A new world in `base` whose chunk has the first record with it: the chunk as it's then saved.
+fn made(v: Vanilla, rsa: RsaKey, base: String) -> Tag {
+    if is_dir(base.copy()) { remove_dir_all(base.copy())! }
+    var rig = started(v, rsa, base.copy(), false, wipe: true)
+    come(mut rig)
+    // A flat chunk nothing changed isn't saved.
+    rig.console("setblock {CHUNK.x * 16} 1 {CHUNK.z * 16} minecraft:stone")
+    rig.tick_n(2)
+    stopped(mut rig)
+    let Tag.Compound(fields) = on_disk(base.copy()) else panic("not a compound")
+    var root = fields.copy()
+    root.insert("entities", Tag.List([kept_tag(record(1))]))
+    let out = Tag.Compound(root)
+    var lines = List<Entry>()
+    var region = region_of(base)
+    region.write([(CHUNK, encode_tag(out, Compression.Deflate))], 0, true, mut lines)!
+    return out
+}
+
+fn left(v: Vanilla, rsa: RsaKey) {
+    let base = "{WORLDS}/worldgen-records-left"
+    let before = made(v, rsa, base.copy())
+
+    var without = started(v, rsa, base.copy(), false)
+    come(mut without)
+    assert(not answer(mut without, String("execute if entity @e")).contains("Count"), "the record isn't an entity")
+    stopped(mut without)
+    assert(on_disk(base.copy()) == before, "a chunk nothing changed isn't saved")
+
+    var changing = started(v, rsa, base.copy(), false)
+    come(mut changing)
+    changing.console("setblock {CHUNK.x * 16} 0 {CHUNK.z * 16} minecraft:emerald_block")
+    changing.tick_n(2)
+    leave(mut changing)
+    come(mut changing)
+    assert(answer(mut changing, "execute if block {CHUNK.x * 16} 0 {CHUNK.z * 16} minecraft:emerald_block").contains("passed"), "the chunk was saved")
+    stopped(mut changing)
+    assert(on_disk(base.copy()) != before and with_chunk(base.copy()) == some(height(1)), "the record is saved with the chunk again")
+    assert(as_data(base.copy()) == none, "nobody took it")
+
+    var rig = started(v, rsa, base.copy(), true)
+    come(mut rig)
+    rig.server.save_everything()
+    rig.finish_saves()
+    assert(as_data(base.copy()) == some(height(1)), "the record is the plugin's own data")
+    if let d = mut rig.server.driver.value { assert(d.host.keep_records(String(OVERWORLD), CHUNK.x, CHUNK.z, [record(2)]).is_empty()) }
+    leave(mut rig)
+    come(mut rig)
+    stopped(mut rig)
+    let last = as_data(base.copy())
+    assert(last == some(height(2)), "what the plugin wrote since is gone: {last}")
+    assert(with_chunk(base) == none, "the chunk still has the record")
+}
+
+fn crashed(v: Vanilla, rsa: RsaKey, types: bool) {
+    let base = "{WORLDS}/worldgen-records-{if types { "types" } else { "level" }}"
+    let folder = "{base}/world"
+    let rescue = "{base}/rescue"
+    _ = made(v, rsa, base.copy())
+    make_dir_all(rescue.copy())!
+    var rig = started(v, rsa, base.copy(), true)
+    // For the journal's header to know the world by, as the rig writes none.
+    write("{folder}/level.dat", [1u8, 2u8, 3u8])!
+    // It makes no batch by itself before the test is over.
+    rig.server.open_journal(JournalSetup { folder: rescue.copy(), level: String("world"), max_bytes: 1 << 30, id: String("2663"), started_ms: 0, prefix: String("journal") }, 1 << 20)
+    come(mut rig)
+    leave(mut rig)
+    assert(with_chunk(base.copy()) == some(height(1)) and as_data(base.copy()) == none, "the chunk waits for the journal")
+    if types {
+        var learned = PluginTypes()
+        learned.learn([String("ridge:goat")])
+        rig.server.set_world_state(WorldState { weather: Weather(), clocks: Clocks.new([]), borders: [], seeds: [], plugin_types: learned })
+    } else {
+        rig.server.save_everything()
+    }
+    var turns = 0
+    while with_chunk(base.copy()) != none {
+        assert(turns < 2000, "the chunk was never written")
+        rig.tick()
+        rig.finish_saves()
+        rig.wait_step()
+        turns += 1
+    }
+    // As a kill now leaves them.
+    copy_dir_all(folder, "{base}/killed/world")!
+    copy_dir_all(rescue, "{base}/killed/rescue")!
+    if is_dir("{base}/plugins-data") { copy_dir_all("{base}/plugins-data", "{base}/killed/plugins-data")! }
+    var lines = List<Entry>()
+    let result = recover("{base}/killed/rescue", "{base}/killed/world", String("world"), String("crash"), none, mut lines)
+    if let Recovery.Refused(why) = result { panic("the world wasn't recovered: {why}, {lines}") }
+    assert(as_data("{base}/killed") == some(height(1)), "the record is in neither the chunk nor the plugin's data")
+    rig.server.halt()
+    rig.finish_stop()
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    let rsa = RsaKey.generate(1024)
+    left(v, rsa)
+    crashed(v, rsa, false)
+    crashed(v, rsa, true)
+    println("ok")
+}

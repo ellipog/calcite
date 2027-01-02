@@ -573,7 +573,7 @@ Biom, Licht, Redstone-Signale und Klima eines Blocks und ob ein Zustand dort Bes
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1582 | 1.900 | region, server, live | keine | `core` | versionsunabhängig |
+| 699 | 1.193 | region, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
@@ -593,7 +593,7 @@ Macht etwas mit einem Block, wie das Spiel es tut, am Ende des aufrufenden Schri
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1583 | 1.900 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 700 | 1.193 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_act(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* act_ptr, size_t act_len);
@@ -613,7 +613,7 @@ Was ein Block beim Abbau fallen ließe, ohne ihn abzubauen. Zufälliges wird jed
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1584 | 1.900 | region, server, live | keine | `core` | versionsunabhängig |
+| 701 | 1.193 | region, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_drops(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, const uint8_t* how_ptr, size_t how_len, uint8_t* out_ptr, size_t out_cap);
@@ -634,7 +634,7 @@ Der Umriss eines Blockzustands, wie ihn ein Spieler beim Ansehen sieht. Woran ma
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1590 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 707 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_outline(uint64_t ctx, uint32_t state, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
@@ -654,7 +654,7 @@ Tut, was das Setzen des dort stehenden Blocks mit `flags` täte, ohne ihn zu set
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1623 | 1.900 | region, server, live | `world_write` | `core` | versionsunabhängig |
+| 734 | 1.193 | region, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_block_update(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t flags);

@@ -158,7 +158,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `address` | `str` | En lokal IP-adresse eller localhost og en port fra 1024 til 65535. Med `from` etter et linjeskift kommer hvert datagram med adressen det er fra (siden 1.900). Les dem med kit.udp_messages_from. |
+| `address` | `str` | En lokal IP-adresse eller localhost og en port fra 1024 til 65535. Med `from` etter et linjeskift kommer hvert datagram med adressen det er fra (siden 1.193). Les dem med kit.udp_messages_from. |
 | `callback` | `u32` | Callbacknummeret. |
 
 Resultat: [`handle:async_op`](README.md#handles). Lytteren. Bruk kit.udp_reply for å svare og async_cancel for å lukke den.
@@ -169,7 +169,7 @@ Holder serveren igjen til en av pluginens operasjoner har et resultat eller en a
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1610 | 1.900 | global, net, server, live | `hold_tick` | `async_io` | versjonsuavhengig |
+| 727 | 1.193 | global, net, server, live | `hold_tick` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ Lytter etter TCP-tilkoblinger. Det første resultatet sier at porten er åpen, m
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1614 | 1.900 | global, server, live | `tcp_listen` | `async_io` | versjonsuavhengig |
+| 730 | 1.193 | global, server, live | `tcp_listen` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ Ber om et `between`-kall så snart serveren har tid mellom to tick. Å be igjen 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1630 | 1.900 | global, server, live | ingen | `async_io` | versjonsuavhengig |
+| 738 | 1.193 | global, server, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ Hvor mye lenger `between`-kallet kan vare, slik det står i inndataloggen. En pl
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1631 | 1.900 | global, server, live | ingen | `async_io` | versjonsuavhengig |
+| 739 | 1.193 | global, server, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
@@ -234,7 +234,7 @@ Hasher et passord utenfor ticken, siden det å lagre og sjekke et skal ta tid: m
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1654 | 1.900 | region, global, net, server, live | ingen | `async_io` | versjonsuavhengig |
+| 751 | 1.193 | region, global, net, server, live | ingen | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -253,7 +253,7 @@ Fortsetter med TLS over en åpen TCP-socket, for en protokoll som begynner ukryp
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 1705 | 1.900 | region, global, net, server, live | `sockets` | `async_io` | versjonsuavhengig |
+| 774 | 1.193 | region, global, net, server, live | `sockets` | `async_io` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

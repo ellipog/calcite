@@ -185,7 +185,7 @@ Todos los progresos que existen, también los que solo dan recetas, en una sola 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1518 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 660 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -199,7 +199,7 @@ Qué es un progreso: cómo se muestra, dónde está en su árbol y qué hace fal
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1519 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 661 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -217,7 +217,7 @@ Añade una receta mientras el servidor está en marcha. Sigue ahí hasta `/reloa
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1540 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 682 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
@@ -236,7 +236,7 @@ Quita una receta hasta `/reload` o un reinicio, también una de un paquete de da
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1541 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 683 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -254,7 +254,7 @@ Devuelve las recetas a como las tienen los paquetes de datos, o las quita todas.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1542 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 684 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
@@ -272,7 +272,7 @@ El ID de cada receta, en el orden en que el servidor las prueba.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1543 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 685 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -286,7 +286,7 @@ Una receta, tal como la acepta `recipe_add`. `not_found` si no existe esa receta
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1544 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 686 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -304,7 +304,7 @@ Lo que haría una cuadrícula de fabricación, sin fabricarlo. Usa las recetas t
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1545 | 1.900 | server | ninguna | `core` | independiente de la versión del protocolo |
+| 687 | 1.193 | server | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
@@ -324,7 +324,7 @@ Añade un progreso mientras el servidor está en marcha. El resto de la llamada 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1645 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 745 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
@@ -344,7 +344,7 @@ Quita un progreso de lo que el mundo conserva para `advancement_load`. Como en P
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1646 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 746 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -362,7 +362,7 @@ Añade una mezcla para los soportes para pociones mientras el servidor funciona.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1700 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 769 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
@@ -381,7 +381,7 @@ Quita una mezcla. `not_found` si no existe esa mezcla.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1701 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 770 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -399,7 +399,7 @@ Quita todas las mezclas que añadieron los plugins.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1702 | 1.900 | server | `world_write` | `core` | independiente de la versión del protocolo |
+| 771 | 1.193 | server | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
@@ -413,7 +413,7 @@ Pone un archivo en un segundo paquete de datos del plugin, `plugin/<id>/made`, q
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1703 | 1.900 | global, solo durante la carga | `registries` | `core` | independiente de la versión del protocolo |
+| 772 | 1.193 | global, solo durante la carga | `registries` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_pack_put(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
@@ -432,7 +432,7 @@ Lee los archivos JSON de una carpeta de los paquetes de datos que se cargan, ant
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 1704 | 1.900 | global, solo durante la carga | `registries` | `core` | independiente de la versión del protocolo |
+| 773 | 1.193 | global, solo durante la carga | `registries` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);

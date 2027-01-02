@@ -360,7 +360,7 @@ Use uma chave de até 128 bytes no espaço de nomes do plugin. Reutilizar a chav
 
 ## O placar, as listas e as configurações {#the-scoreboard-the-lists-and-the-settings}
 
-Elas precisam de um manifesto com a API 1.900. O que mudam é mudado quando a chamada termina, e as leituras não têm isso antes. As mudanças são para a instância global, e `access_read` e `server_settings` funcionam também em uma região.
+Elas precisam de um manifesto com a API 1.193. O que mudam é mudado quando a chamada termina, e as leituras não têm isso antes. As mudanças são para a instância global, e `access_read` e `server_settings` funcionam também em uma região.
 
 | Chamada | O que faz | Erros possíveis |
 | --- | --- | --- |

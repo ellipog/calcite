@@ -742,10 +742,11 @@ Trinn i chunkgenereringen som en leverandør for verdensgenerering kan erstatte 
 | `structure_starts` | 0 | Plasserer startpunkter for strukturer. |
 | `biomes` | 1 | Fyller biombufferne. |
 | `terrain` | 2 | Fyller bufferne for blokktilstander med grunnterrenget. |
-| `surface_and_carvers` | 3 | Bruker de sammenslåtte overflatereglene og graver ut huler og raviner. Verdien 4 er ikke et eget trinn. |
+| `surface_and_carvers` | 3 | Bruker overflatereglene og graver ut huler og raviner. Når `carvers` er reservert, graver det ikke ut noe. Verdiene 4, 7, 8 og 10 er ikke trinn. |
 | `features` | 5 | Plasserer features og strukturdeler. |
 | `initial_mobs` | 6 | Spawner de første mobene i chunken. Et lag kan beholde eller stanse vanillas spawning og legge til entiteter, men kan verken lese eller endre mobene fra vanilla. |
 | `complete` | 9 | Lager en uavhengig chunk fra luft, med biomer og terrengdetaljer. Calcite beregner høydekart. Verktøyene hopper over den første spawningen i vanilla og sammenligner entitetene fra generatoren. Bare i generatorverktøyene. |
+| `carvers` | 11 | Graver ut huler og raviner. Kjører bare atskilt fra `surface_and_carvers` når trinnet er reservert. |
 
 ### PathType
 
@@ -1410,6 +1411,16 @@ Hva som gir helse tilbake i `entity_heal`. Senere versjoner kan legge til flere.
 | `food` | 5 | En spiller får helse tilbake fra mat eller metthet. |
 | `interaction` | 6 | En spiller mater eller reparerer en mob. |
 | `wither_skull` | 7 | En witherskalle dreper en entitet og gir skytteren helse tilbake. |
+
+### VanillaPart
+
+Det et trinn i verdensgenereringen kan få vanilla til å plassere rundt sitt eget arbeid. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `structures` | 1 | Delene av strukturene som når inn i chunken. |
+| `features` | 2 | Features fra biomene i chunken. |
+| `carvers` | 4 | Huler og raviner, bare i `surface_and_carvers`. |
 
 ## Minneoppsett {#layouts}
 
@@ -2463,3 +2474,16 @@ Endrer biens tellere og flagg samlet. Felt som ikke er valgt, må være null. 24
 | `since_sting` | `i32` | 12 | Tikk siden stikket, fra 0 til 1200. |
 | `anger_ticks` | `i32` | 16 | Tikk med sinne, minst null. Null avslutter sinnet, og en bie med KI gir opp målet ved neste tikk. |
 | `fields` | `u32` | 20 | Bitene 1 angi tikk uten nektar, 2 angi ventetid ved kuben, 4 angi antall planter, 8 angi tikk siden stikket, 16 angi sinne, 32 angi nektar, 64 har nektar, 128 angi om bien har stukket, 256 har stukket. |
+
+### ClimatePoint
+
+Verdiene vanilla velger biom ut fra. 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | Temperatur. |
+| `humidity` | `f64` | 8 | Luftfuktighet. |
+| `continentalness` | `f64` | 16 | Kontinentalitet, lavere til havs og høyere i innlandet. |
+| `erosion` | `f64` | 24 | Erosjon, høyere der landet er flatere. |
+| `depth` | `f64` | 32 | Dybde under overflaten. |
+| `weirdness` | `f64` | 40 | Weirdness, som velger varianter av biomer. |

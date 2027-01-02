@@ -60,7 +60,7 @@ int32_t calcite_v1_world_create(uint64_t ctx, const uint8_t* name_ptr, size_t na
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `name` | `str` | Identyfikator nowego wymiaru w przestrzeni nazw wtyczki. |
-| `settings` | `bytes` | Złożony tag NBT zawierający ciąg znaków `dimension_type`, ciąg znaków `generator` (identyfikator ustawień szumu z podstawowej wersji gry lub `minecraft:flat`), liczbę typu long `seed`, opcjonalny ciąg znaków `storage` (domyślnie `anvil` lub nazwa podana przez wtyczkę w `storage_claim`) oraz opcjonalny ciąg znaków `source` (nazwa szablonu Anvil, używana tylko z `anvil` i tylko wtedy, gdy świat docelowy jeszcze nie istnieje). Od wersji API 1.11 można w ciągu znaków `like` podać nazwę wczytanego świata zamiast `dimension_type`, `generator` i `seed`. Nowy świat jest wtedy generowany tak samo jak wskazany świat, bez ujawniania wtyczce jego ziarna. Od wersji 1.186 API `source_area`, tablica liczb całkowitych z najmniejszymi x i z oraz największymi x i z w blokach, kopiuje tylko te pliki regionów szablonu, które zawierają blok z tego obszaru. Reszta zostaje wygenerowana, a chunki szablonu ładowane na stałe nie są kopiowane. Podobnie jak `source` jest ignorowane, gdy świat już istnieje. Dla `minecraft:flat` podaj `flat` z polami `biome` i `layers`. Przy generowaniu z szumem pole `biome` ustawia stały biom. Oba warianty obsługują `structures` (`0b` lub `1b`). Pomiń te opcje przy `like` i zachowaj ich wartości przy ponownym otwarciu świata. |
+| `settings` | `bytes` | Złożony tag NBT zawierający ciąg znaków `dimension_type`, ciąg znaków `generator` (identyfikator ustawień szumu z podstawowej wersji gry lub `minecraft:flat`), liczbę typu long `seed`, opcjonalny ciąg znaków `storage` (domyślnie `anvil` lub nazwa podana przez wtyczkę w `storage_claim`) oraz opcjonalny ciąg znaków `source` (nazwa szablonu Anvil, używana tylko z `anvil` i tylko wtedy, gdy świat docelowy jeszcze nie istnieje). Od wersji API 1.11 można w ciągu znaków `like` podać nazwę wczytanego świata zamiast `dimension_type`, `generator` i `seed`. Nowy świat jest wtedy generowany tak samo jak wskazany świat, bez ujawniania wtyczce jego ziarna. Od wersji 1.186 API `source_area`, tablica liczb całkowitych z najmniejszymi x i z oraz największymi x i z w blokach, kopiuje tylko te pliki regionów szablonu, które zawierają blok z tego obszaru. Reszta zostaje wygenerowana, a chunki szablonu ładowane na stałe nie są kopiowane. Podobnie jak `source` jest ignorowane, gdy świat już istnieje. Od wersji API 1.188 opcjonalny ciąg znaków `snapshot` kopiuje migawkę do nowego świata Anvil w tej samej przestrzeni nazw o zgodnych ustawieniach i bez przypięć dostawców (na przykład `vault:arena`); starsze serwery ignorują to pole. Dla `minecraft:flat` podaj `flat` z polami `biome` i `layers`. Przy generowaniu z szumem pole `biome` ustawia stały biom. Oba warianty obsługują `structures` (`0b` lub `1b`). Pomiń te opcje przy `like` i zachowaj ich wartości przy ponownym otwarciu świata. |
 
 Wynik: [`handle:world`](README.md#handles). Świat oczekujący na otwarcie.
 
@@ -495,7 +495,7 @@ W razie powodzenia zwraca 0.
 
 ## world_edit
 
-Dodaje do kolejki edycję dowolnej liczby bloków, biomów i bytów w dowolnym miejscu świata. Edycja rozpoczyna się w następnym ticku. Serwer zmienia bloki w podanej kolejności, najwyżej `rate` na tick, wczytuje chunki w miarę potrzeb i kontynuuje pracę nawet po zwolnieniu wtyczki. Zastępowane bloki nie upuszczają żadnych przedmiotów, niezależnie od zawartości. Jeśli blok różni się od oczekiwanego lub inna wtyczka chroni obszar przed zmianą, serwer pozostawia blok bez zmian i odnotowuje konflikt. Za pomocą `world_edit_read` sprawdzisz postęp i pobierzesz wiersze pozwalające cofnąć edycję. W rejestrze zmian serwer wskazuje jako przyczynę wtyczkę i `actor`. Po ponownym uruchomieniu serwer nie wznawia przerwanej edycji. Edycja zatrzymuje się także wtedy, gdy zabraknie miejsca na wiersze cofania. Ustaw bit 30 w `flags`, aby w obu przypadkach móc cofnąć wykonaną część. Edycja z tym bitem zatrzymuje się również po wyłączeniu wtyczki. Jeśli edycja z możliwością cofnięcia nie może zapisać danych NBT bytu blokowego, pozostawia blok na miejscu i odnotowuje błąd. Tylko z bitem 30 pomija też blok lub byt i odnotowuje błąd, gdy wiersz cofania wraz z 64-bajtowym nagłówkiem strony przekroczyłby 1 MiB. Funkcja zwraca `budget_exceeded`, gdy edycje i wiersze cofania tej wtyczki zajmują w świecie 64 MiB, oraz `bad_argument` w przypadku nieprawidłowych wierszy, nieznanego stanu bloku lub wysokości poza granicami świata.
+Dodaje do kolejki edycję dowolnej liczby bloków, biomów i bytów w dowolnym miejscu świata. Edycja rozpoczyna się w następnym ticku. Serwer zmienia bloki w podanej kolejności, najwyżej `rate` na tick, wczytuje chunki w miarę potrzeb i kontynuuje pracę nawet po zwolnieniu wtyczki. Zastępowane bloki nie upuszczają żadnych przedmiotów, niezależnie od zawartości. Jeśli blok różni się od oczekiwanego lub inna wtyczka chroni obszar przed zmianą, serwer pozostawia blok bez zmian i odnotowuje konflikt. Za pomocą `world_edit_read` sprawdzisz postęp i pobierzesz wiersze pozwalające cofnąć edycję. W rejestrze zmian serwer wskazuje jako przyczynę wtyczkę i `actor`. Po ponownym uruchomieniu serwer nie wznawia przerwanej edycji. Edycja zatrzymuje się także wtedy, gdy zabraknie miejsca na wiersze cofania. Ustaw bit 30 w `flags`, aby w obu przypadkach móc cofnąć wykonaną część. Edycja z tym bitem zatrzymuje się również po wyłączeniu wtyczki. Gdy brakuje miejsca na jej wiersze, czeka do minuty, aż wtyczka odczyta kolejne. Jeśli edycja z możliwością cofnięcia nie może zapisać danych NBT bytu blokowego, pozostawia blok na miejscu i odnotowuje błąd. Tylko z bitem 30 pomija też blok lub byt i odnotowuje błąd, gdy wiersz cofania wraz z 64-bajtowym nagłówkiem strony przekroczyłby 1 MiB. Funkcja zwraca `budget_exceeded`, gdy edycje i wiersze cofania tej wtyczki zajmują w świecie 64 MiB, oraz `bad_argument` w przypadku nieprawidłowych wierszy, nieznanego stanu bloku lub wysokości poza granicami świata.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -509,7 +509,7 @@ int32_t calcite_v1_world_edit(uint64_t ctx, uint64_t world, uint32_t flags, int3
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Świat. |
 | `flags` | `u32` | Flagi `BLOCK_UPDATE_*` dla każdego bloku, takie jak w `block_set`. Bit 31 wyłącza zapisywanie wierszy cofania. Bit 30, dostępny od wersji 1.31 API, pozwala funkcji `world_edit_read` zwracać te wiersze w trakcie edycji i nie może występować razem z bitem 31. Starszy serwer odrzuca go, zwracając `bad_argument`. |
-| `rate` | `i32` | Maksymalna liczba bloków zmienianych w jednym ticku, od 1 do 65,536. Wszystkie edycje w danym świecie mają wspólny limit 65,536. |
+| `rate` | `i32` | Maksymalna liczba bloków zmienianych w jednym ticku, od 1 do 65,536. Wszystkie edycje w danym świecie mają wspólny limit 65,536. Każde osiem bloków pozostawionych bez zmian liczy się jak jeden. |
 | `actor_most` | `i64` | Bardziej znacząca połowa UUID gracza, dla którego wykonywana jest edycja, lub 0. |
 | `actor_least` | `i64` | Mniej znacząca połowa identyfikatora lub 0. |
 | `rows` | `bytes` | Bloki w formacie little-endian. Każdy wiersz zawiera współrzędne x, y i z typu `i32`, oczekiwany stan bieżący typu `u32` lub 0xFFFFFFFF dla dowolnego stanu, stan docelowy typu `u32`, a następnie długość danych bytu blokowego typu `i32` i same dane w postaci złożonego tagu NBT. Ujemna długość oznacza inny rodzaj wiersza. Wartość -1 ustawia rząd bloków w kierunku wschodnim, a po niej następuje liczba bloków typu `i32`. Wartość -2 ustawia biom w kolejnych komórkach o wymiarach 4 na 4 na 4, licząc w górę. Pole stanu zawiera identyfikator biomu w rejestrze, a kolejne pole typu `i32` określa liczbę komórek. Wartość -3 dodaje byt, a po niej następuje długość jego danych NBT typu `i32` i same dane NBT. Wartość -4 usuwa byt wraz ze wszystkimi pasażerami poza graczami, a po niej następuje UUID bytu w postaci dwóch liczb typu `i64`. Wartość -6 ustawia prostopadłościan. Zawiera liczbę 12, a po niej trzy wymiary typu `i32`, kolejno na wschód, w górę i na południe, obejmujące łącznie najwyżej 268,435,456 bloków. Serwer wypełnia go chunk po chunku, a w każdym z nich kolejno na wschód, na południe i w górę. Wartość -7 definiuje zestaw stanów, a -8 mieszankę stanów dla dalszych wierszy w tym wywołaniu. Pole x zawiera numer od 0 do 63, pola y i z mają wartość 0, dalej znajduje się długość reszty danych typu `i32`, a po niej od 1 do 4,096 par liczb typu `u32`. Pary zestawu to pierwszy i ostatni stan każdego zakresu. Pole oczekiwanego stanu ma wtedy wartość 0 dla podanych stanów lub 1 dla wszystkich oprócz podanych, a pole stanu docelowego wartość 0. Pary mieszanki to stan i jego waga, która musi wynosić co najmniej 1, przy sumie wag do 2,147,483,647. Pola stanu oczekiwanego i docelowego zawierają wtedy młodszą i starszą połowę ziarna. Aby użyć zestawu, wiersz bloku, rzędu lub prostopadłościanu podaje jako stan oczekiwany 0xC0000000 plus numer zestawu. Aby użyć mieszanki, podaje jako stan docelowy 0xC0000000 plus numer mieszanki, ale nie może wtedy zawierać danych bytu blokowego. Blok spoza zestawu liczy się jako przetworzony i nie jest konfliktem. Wybór stanu z mieszanki zależy wyłącznie od pozycji bloku i ziarna i jest taki sam w każdej wersji. Zdefiniowanie zestawu lub mieszanki liczy się do `rate` jako tyle bloków, ile zawiera par. Od wersji 1.33 API wartość -9 ustawia sloty pojemnika w danym miejscu, nie zmieniając pozostałych slotów ani bloku. Tylko rzeźbiona biblioteczka, szafa grająca i pulpit pokazują potem w swoim stanie, co zawierają. Pole stanu docelowego ma wartość 0, a po nim następuje długość reszty danych typu `i32`. Dalej dla każdego z 1 do 256 slotów, bez powtórzeń, znajdują się numer slotu typu `i32`, długość oczekiwanego stosu typu `i32` lub -1 dla dowolnej zawartości, długość wstawianego stosu typu `i32` oraz oba stosy jako złożone tagi NBT bez slotu, w postaci zwracanej przez `world_changes_read`, lub puste dane w razie braku stosu. Slot -1 oznacza dane bytu blokowego inne niż przedmioty, np. tekst tabliczki lub płytę w szafie grającej. Każdy slot liczy się tak jak blok. Tabela łupów w slocie -1 powoduje błąd, ponieważ łupy zastąpiłyby całą zawartość pojemnika. Slot z zawartością inną niż oczekiwana jest konfliktem. Konfliktami są też wszystkie sloty, jeśli w danym miejscu nie ma bytu blokowego lub łupy nie zostały jeszcze wylosowane. Slot, który nie zachowałby stosu, powoduje błąd. Stos nie liczy się jako przedmiot utworzony ani utracony, więc żadne zdarzenie o niego nie pyta. Wartość -5 określa rozmieszczenie kolejnych wierszy aż do następnego wiersza -5. Pole oczekiwanego stanu zawiera `BlockMirror`, pole stanu docelowego `BlockRotation`, a długość reszty danych wynosi 0. Wiersze są najpierw odbijane, potem obracane wokół bloku 0, 0, 0, a na końcu przesuwane o x, y i z tego wiersza. Dotyczy to również stanów bloków i bytów. Byt odwrócony do góry nogami zachowuje jednak pionową pozycję, z wyjątkiem ramek na przedmioty i obrazów. Biom trafia do komórki, w której znajdzie się narożnik jego komórki. Oczekiwany stan jest porównywany w podanej postaci, a wiersz -4 się nie zmienia. Jeden taki wiersz może wykraczać poza limit 1 MiB. Starszy serwer odrzuca edycję zawierającą którykolwiek z tych wierszy, zwracając `bad_argument`. |
@@ -592,7 +592,7 @@ int32_t calcite_v1_particle_show(uint64_t ctx, uint64_t world, const uint8_t* pa
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Świat. |
-| `particle` | `bytes` | Bezimienny tag złożony w binarnym formacie NBT zawierający `type` i opcje tego typu, jak w `/particle`. Od wersji 1.900 także `speeds`, czyli trzy wartości float dla osi zamiast `speed`, oraz `randomization` o wartości `default`, `alternative` lub `alternative_with_speed`. |
+| `particle` | `bytes` | Bezimienny tag złożony w binarnym formacie NBT zawierający `type` i opcje tego typu, jak w `/particle`. Od wersji 1.193 także `speeds`, czyli trzy wartości float dla osi zamiast `speed`, oraz `randomization` o wartości `default`, `alternative` lub `alternative_with_speed`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Punkt środkowy. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Rozrzut wzdłuż każdej osi. |
 | `count` | `i32` | Liczba cząsteczek. Wartość 0 oznacza jedną cząsteczkę poruszającą się w kierunku `spread` z prędkością `speed`. |
@@ -1012,13 +1012,129 @@ int32_t calcite_v1_world_regenerate(uint64_t ctx, uint64_t world);
 
 W razie powodzenia zwraca 0.
 
+## world_set_game_rule
+
+Zapisuje regułę na koniec ticka tylko dla tego wymiaru.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.189 | global, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_set_game_rule(uint64_t ctx, uint64_t world, const uint8_t* rule_ptr, size_t rule_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `rule` | `str` | Tylko `minecraft:natural_health_regeneration`. |
+| `value` | `str` | `true`, `false` lub pusty ciąg, aby dziedziczyć. |
+
+W razie powodzenia zwraca 0.
+
+## world_set_border_effects
+
+Ustawia ostrzeżenia i obrażenia razem. Wartości muszą być skończone i nieujemne.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.189 | global, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_set_border_effects(uint64_t ctx, uint64_t world, int32_t distance, int32_t ticks, double buffer, double damage);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `distance` | `i32` | Odległość ostrzeżenia w blokach. |
+| `ticks` | `i32` | Czas ostrzeżenia w tickach. |
+| `buffer` | `f64` | Bezpieczny margines poza granicą w blokach. |
+| `damage` | `f64` | Obrażenia za każdy kolejny blok. |
+
+W razie powodzenia zwraca 0.
+
+## recovery_watch
+
+Rozpoczyna lub zatrzymuje zapisywanie historii przywracania dla tej wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.192 | region, global, server, live | `recovery_history` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_recovery_watch(uint64_t ctx, uint32_t enabled);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `enabled` | `bool` | true rozpoczyna śledzenie, false je zatrzymuje. |
+
+W razie powodzenia zwraca 0.
+
+## recovery_query
+
+Dodaje do kolejki zapytanie o dane przywracania. Odczytaj odpowiedź za pomocą `recovery_result`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.192 | region, global, server, live | `recovery_read` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_recovery_query(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `request` | `bytes` | Bezimienny znacznik złożony NBT z polami `kind` i `body` zapytania. |
+
+Wynik: `i64`. Numer żądania dla tej wtyczki.
+
+## recovery_apply
+
+Dodaje do kolejki przywracanie z kontrolą bieżącego stanu. Wymaga też `world_write` i `action_audit`. Przyznanie rekompensaty wymaga dodatkowo `recovery_compensate`. Sprawdź wynik za pomocą `recovery_result`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.192 | region, global, server, live | `recovery_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_recovery_apply(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `request` | `bytes` | Bezimienny znacznik złożony NBT z polami `kind` i `body` operacji. |
+
+Wynik: `i64`. Numer żądania dla tej wtyczki. Samo przyjęcie żądania nie potwierdza wprowadzenia zmian.
+
+## recovery_result
+
+Odczytuje zakres bajtów z niezmiennej odpowiedzi NBT. Zwraca `not_found`, gdy odpowiedź nie jest jeszcze gotowa, a `stale_handle`, gdy numer żądania wygasł lub należy do innej wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.192 | region, global, server, live | `recovery_read` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_recovery_result(uint64_t ctx, int64_t ticket, int32_t offset, int32_t limit, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `ticket` | `i64` | Numer żądania, który ta wtyczka otrzymała z `recovery_query` lub `recovery_apply`. |
+| `offset` | `i32` | Pierwszy bajt do odczytania, licząc od zera. |
+| `limit` | `i32` | Liczba bajtów do odczytania, od 1 do 1 048 576. |
+
+Wynik: `bytes`. Żądane bajty do końca odpowiedzi. Strona krótsza od żądanej, także pusta, oznacza koniec.
+
 ## world_look
 
 Odczytuje jedną część wczytanego świata, z uwzględnieniem tego, co zrobiły z nim to wywołanie i wcześniejsze. `time` zawiera `clock`, czyli zegar, według którego działa świat, jeśli go ma, `time`, czyli ticki tego zegara lub 0 bez niego, `paused`, jeśli stoi, `rate`, czyli jego tempo, `game_time`, `fixed`, jeśli pora dnia się nie zmienia, `bright`, jeśli niebo jest tak jasne, że nikt nie może spać, i `burns`, jeśli słońce podpala potwory. `weather` zawiera `raining`, `thundering` oraz to, ile ticków potrwają jeszcze bezchmurna pogoda (`clear`), deszcz (`rain`) i burza (`thunder`). `rules` zawiera reguły gry serwera, a reguły typu tak/nie jako bajt. `settings` zawiera `dimension_type`, `seed`, `difficulty`, `hardcore`, `pvp`, `spawning`, `sea_level`, `logical_height`, `scale`, `ambient_light`, `sky_light`, `ceiling`, `flat`, `autosave`, `view_distance`, `simulation_distance`, `structures`, równe 1, jeśli powstają struktury, `weather`, równe 1, jeśli może padać, oraz `made` i `without` w postaci przekazanej do `world_open` lub 0. `spawning` zawiera `monsters` i `animals`, równe 1, jeśli pojawiają się samoczynnie, oraz `limits` i `every`, czyli ile może ich być na gracza i co ile ticków pojawiają się kolejne, po kolei dla `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` i `water_ambient`. `ticks` zawiera tempo ticków serwera `rate`, informację, czy jest `frozen` lub `sprinting`, ile `steps` i ile ze `sprint` jeszcze pozostało, jak długo trwały ostatnie ticki, `times`, oraz ich średnią `average`, w nanosekundach. `raids` zawiera `raids`, każdy z numerem `raid`, `started`, stanem `status`, czyli `ongoing`, `victory`, `loss` lub `stopped`, `ticks`, `omen`, liczbą fal `waves`, które się pojawiły (`spawned`), `pos`, UUID bohaterów `heroes`, uchwytami najeźdźców `raiders` i ich łącznym zdrowiem `health`. `battle` w świecie z walką ze smokiem zawiera `killed`, `previously_killed`, UUID smoka `dragon`, miejsce portalu wyjściowego `portal`, etap `stage` powrotu smoka od 0 do 4, liczbę `gateways`, które jeszcze się pojawią, oraz UUID kryształów `crystals`, które go przywracają. Oba mają `bar`, czyli pasek bossa na ekranach graczy: `title`, `color` i `style`, każde jako liczbę, `flags`, czyli sumę 1 dla przyciemnienia nieba, 2 dla muzyki i 4 dla mgły, `visible`, `progress` i UUID graczy `players`, którzy go widzą. `border` zawiera `damage` za każdy blok poza `buffer`, `warning_distance` i `warning_time` w tickach. `spawn` zawiera `pos`, `yaw` i `pitch` lub tylko `height`, czyli Y wybrane przez generator, jeśli świat nie ma go ustawionego. `spawn` podaje też w `first`, czy gracze trafiają najpierw do tego świata. `generator` zawiera `stem`, czyli `type` i `generator` świata w postaci, jaką ma wymiar w paczce danych, `seed`, `structures` i `server`, równe 1 dla świata tworzonego samodzielnie przez serwer. `chunks` zawiera chunki wczytane (`loaded`) i wczytane na stałe (`forced`), spakowane jako `x & 0xFFFFFFFF | z << 32`. Dla innej części zwraca `bad_argument`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1585 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 702 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_look(uint64_t ctx, uint64_t world, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -1037,7 +1153,7 @@ Po udanym wywołaniu zmienia na barierze ticka właściwość wczytanego świata
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1586 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 703 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_change(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len);
@@ -1056,7 +1172,7 @@ Co element terenu, np. drzewo, ustawiłby w danym miejscu, bez ustawiania go. Za
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1587 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 704 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_feature_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* feature_ptr, size_t feature_len, uint32_t is_placed, uint8_t* out_ptr, size_t out_cap);
@@ -1077,7 +1193,7 @@ Odczytuje jedną część obecnego stanu chunka bez wczytywania go. `state` zawi
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1588 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 705 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_chunk_look(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -1098,7 +1214,7 @@ Bloki, biomy lub światło całego wczytanego chunka w jednym wywołaniu. Zwraca
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1589 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 706 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_chunk_layer(uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z, uint32_t layer, uint8_t* out_ptr, size_t out_cap);
@@ -1119,7 +1235,7 @@ Otwiera świat, a wywołanie na to czeka, i tworzy go, jeśli nie ma świata o t
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1591 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 708 | 1.193 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_open(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
@@ -1138,7 +1254,7 @@ Zamyka świat otwarty przez wtyczkę, a wywołanie na to czeka. Z `whole_world` 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1592 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 709 | 1.193 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_close(uint64_t ctx, uint64_t world, uint32_t save);
@@ -1157,7 +1273,7 @@ Następny chunk czekający na tę wtyczkę w świecie, który otworzyła z `made
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1593 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 710 | 1.193 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_terrain_next(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1171,7 +1287,7 @@ Nadaje chunkowi zwróconemu przez `terrain_next` bloki i biomy oraz pozwala kont
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1594 | 1.900 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 711 | 1.193 | region, global, server, live | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_terrain_make(uint64_t ctx, uint64_t id, const uint8_t* blocks_ptr, size_t blocks_len, const uint8_t* biomes_ptr, size_t biomes_len, uint32_t again);
@@ -1192,7 +1308,7 @@ Co daje tabela łupów, losowana z generatora wtyczki, bez umieszczania tego gdz
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1595 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 712 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_loot_look(uint64_t ctx, uint64_t world, const uint8_t* roll_ptr, size_t roll_len, uint8_t* out_ptr, size_t out_cap);
@@ -1211,7 +1327,7 @@ Odczytuje szablon struktury w postaci z jego pliku: z paczek danych lub z folder
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1596 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 713 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_template_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -1229,7 +1345,7 @@ Co szablon struktury ustawiłby w danym miejscu, bez ustawiania tego. Niewczytan
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1597 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 714 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_template_look(uint64_t ctx, uint64_t world, const uint8_t* template_ptr, size_t template_len, uint8_t* out_ptr, size_t out_cap);
@@ -1248,7 +1364,7 @@ Odczytuje jedną część mapy. `view` zawiera środek `x` i `z`, `scale` od 0 d
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1598 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 715 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_map_look(uint64_t ctx, int32_t map, const uint8_t* part_ptr, size_t part_len, uint8_t* out_ptr, size_t out_cap);
@@ -1267,7 +1383,7 @@ Natychmiast tworzy lub zmienia mapę. Zwraca `not_found` dla nieistniejącej map
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1599 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 716 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_map_change(uint64_t ctx, const uint8_t* act_ptr, size_t act_len, uint8_t* out_ptr, size_t out_cap);
@@ -1285,7 +1401,7 @@ Co struktura utworzona w danym miejscu ustawiłaby w jednym chunku, bez ustawian
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1624 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 735 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_structure_look(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* structure_ptr, size_t structure_len, int32_t chunk_x, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
@@ -1307,7 +1423,7 @@ Część świata zapisana przez starszą wersję Minecrafta, w postaci używanej
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1625 | 1.900 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 736 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_data_upgrade(uint64_t ctx, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* data_ptr, size_t data_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -1327,7 +1443,7 @@ Wczytuje kilka chunków przed powrotem, tak jak `chunk_load` wczytuje jeden, a n
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1626 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 737 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_chunks_load(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t* out);
@@ -1346,7 +1462,7 @@ Przenosi katalog świata, który nie jest otwarty, do katalogu danych wtyczki, a
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1665 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 762 | 1.193 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_move_out(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* path_ptr, size_t path_len);
@@ -1365,7 +1481,7 @@ Usuwa folder świata, który nie jest otwarty, a wywołanie na to czeka. Nazwy m
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1682 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 767 | 1.193 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -1383,7 +1499,7 @@ Kopiuje folder świata pod nową nazwę, a wywołanie na to czeka. Kopiowane są
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1683 | 1.900 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
+| 768 | 1.193 | server | `dynamic_worlds` | `dynamic_worlds` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_clone(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len);

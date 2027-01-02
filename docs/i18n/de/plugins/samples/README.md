@@ -69,6 +69,7 @@ Kompiliere das Plugin in `live_showcase/` mit `calx build --plugin --release liv
 ## Beispiele für Weltgenerierung, Mob-KI und Kampf {#world-generation-and-mob-aicombat-showcases}
 
 - [Weltgenerierung](../../../../../plugins/samples/worldgen_showcase/README.md) ersetzt das Gelände der Oberwelt durch Granitrücken mit Dioritadern, deren Verlauf vom Seed abhängt.
+- [Eroded highlands](../../../../../plugins/samples/worldgen_generator/README.md) erzeugt die ganze Oberwelt mit erodierten Bergen, Höhlen, Biomen und Dörfern.
 - [Mob-KI und Kampf](../../../../../plugins/samples/mob_ai_showcase/README.md) lässt Zombies Schweine jagen und halbiert den Schaden, den die Zombies erleiden.
 
 ## Erkenntnisse aus den Entwürfen {#what-the-drafts-found}

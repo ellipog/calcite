@@ -54,6 +54,75 @@ El inventario de un jugador tiene 41 ranuras: de 0 a 8 la barra rápida, de 9 a 
 
 Estas llamadas también funcionan con otros inventarios: el que recibe un manejador de `"container_open"`, que se puede cambiar; los de solo lectura que dan `"inventory_click"`, `"virtual_menu"` y `"container_close"` (`denied` para `inventory_set`); y un [contenedor virtual](#virtual-containers) mientras se ejecuta la llamada que lo abrió. Tienen sus propios tamaños, así que consulta `inventory_size`. Las instantáneas de `reserved_loot` son de solo lectura.
 
+## Recuperación de inventarios {#inventory-recovery}
+
+La API 1.192 requiere una [concesión explícita](capabilities-and-budgets.md#capabilities) de `recovery_read` para todas estas llamadas. Comprueba `available(ctx)` en `calcite.recovery`. Envía `Recovery.capabilities()` para consultar los límites y los permisos. El número de solicitud de `recovery_query` o `recovery_apply` pertenece a este plugin. Consulta `recovery_result` en un tick posterior. El SDK lee la respuesta inmutable en páginas de hasta 1 MiB. Si devuelve `none`, sigue pendiente.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Uuid}
+import calcite.recovery.{Recovery, Reply, poll}
+
+pub fn inspect(ctx: GlobalCtx, uuid: Uuid) -> i64 ! AbiError {
+    let query = try Recovery.inventory(uuid)
+    return try query.submit(ctx)
+}
+
+pub fn result(ctx: GlobalCtx, ticket: i64) -> Reply? ! AbiError {
+    return try poll(ctx, ticket)
+}
+
+pub fn select_slot(ctx: GlobalCtx, reply: Reply, operation: i64, slot: i32) -> i64 ! AbiError {
+    let before = try reply.inventory()
+    var after = try before.contents()
+    after.selected = slot
+    let change = try Recovery.replace(before, operation, after)
+    return try change.submit(ctx)
+}
+```
+
+Usa `inspect` con el UUID del jugador. Llama a `select_slot` solo con autorización del personal y tras recibir una respuesta `ok`. Conserva la instantánea original para la comparación. Incluye 41 ranuras, las 27 del cofre de Ender, la selección y los valores exactos de experiencia. Las ranuras vacías se representan con compuestos vacíos. Cierra primero el menú y vacía el cursor y la cuadrícula de fabricación. Obtén otra instantánea tras un conflicto, una reconexión, una reaparición o un cambio de mundo. Una instantánea puede ocupar hasta 4 MiB y una transacción de jugador hasta 256 KiB.
+
+Para escribir también hacen falta `recovery_write`, `world_write` y `action_audit`. Una compensación exige tanto `compensation` como `recovery_compensate`. Guarda la solicitud exacta con un número de operación nuevo y creciente. El número de solicitud solo confirma que está en la cola. Si se pierde la respuesta, consulta `Recovery.receipt(Target.Player(uuid), operation)` antes de reintentar. Un resultado desconocido sigue sin resolverse. Usa `Recovery.undo` con un número nuevo y el resultado exacto que se confirmó. Una respuesta `unavailable` con `busy`, `prior_save` o `backpressure` no ha cambiado nada, así que vuelve a enviar la misma solicitud un poco después. El servidor conserva todos los números para siempre, pero descarta los detalles de los resultados antiguos cuando necesita espacio. `expired` significa que la solicitud ya terminó y nunca volverá a ejecutarse, así que guarda los resultados que necesites.
+
+Para compensar a un jugador desconectado, guarda la solicitud en el almacenamiento persistente del plugin. `Recovery.grant_on_join` usa la última captura en línea confirmada y sin cambios pendientes y requiere un seguimiento ininterrumpido. La cola se mantiene en memoria. Si recibes `queued` o `pending`, consulta el recibo cuando el jugador inicie sesión. Si el servidor está ocupado guardando cuando entra, la entrega espera a su próxima entrada.
+
+Cada plugin puede usar la última captura válida de cada uno de los últimos 2048 jugadores consultados. Si se pierde parte del historial o se descarta una captura, `unavailable` con `checkpoint` indica que hace falta una captura nueva de ese mismo jugador en línea.
+
+### Leer el historial del inventario {#reading-inventory-history}
+
+Llama a `begin_history` una vez. Tanto `recovery_watch` como `Recovery.history()` requieren `recovery_read`, `recovery_history` y `action_audit`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recovery.{Recovery, watch}
+
+pub fn begin_history(ctx: GlobalCtx) ! AbiError {
+    try watch(ctx, true)
+}
+
+pub fn read_history(ctx: GlobalCtx, saved_through: i64?) -> i64 ! AbiError {
+    let query = try Recovery.history(0, 64, saved_through)
+    return try query.submit(ctx)
+}
+```
+
+En un tick posterior, guarda una instantánea sin cambios pendientes y su `cursor` para cada jugador autenticado que sigas. Llama a `read_history(ctx, none)` y consulta el ticket hasta obtener respuesta. Usa `reply.history()` para leer las respuestas `ok` y `gap`.
+
+Para cada jugador, reproduce las filas posteriores a su cursor. En `inventory_change`, `changes` muestra los valores `before` y `after` de los cambios confirmados, incluida la experiencia. Conserva por separado las escrituras en la misma ranura durante un tick. Vincula las transferencias conocidas mediante `transaction`.
+
+`counterparts` enumera las demás ranuras de la transferencia. Si solo cambió el contenedor, `inventory_peer` conserva la revisión del jugador y `changes` queda vacío. Busca el mismo `transaction` en `inventory_drop` para obtener el `item_uuid` del objeto soltado. En `editors`, `editor` identifica al plugin que modificó una acción aceptada. `actor` sigue identificando al jugador.
+
+- Ante `inventory_gap` o si `row.needs_baseline` es verdadero, pausa la reproducción para ese UUID hasta que tu plugin guarde otra instantánea. Comprueba que `history_epoch` y `gap_id` de las filas siguientes coincidan con los de la instantánea.
+- Si `page.missed` es distinto de cero o cambia `page.epoch`, toma nuevas instantáneas de todos los jugadores que sigas, aunque la página esté vacía. Las instantáneas no permiten reconstruir las filas perdidas.
+
+El cero inicial reanuda la lectura desde la última confirmación del plugin. Elimina duplicados por `row.id`. Guarda la página completa y las instantáneas necesarias antes de pasar `some(page.through)` en la siguiente llamada.
+
+El registro de una muerte por sí solo no demuestra qué sigue faltando. Solo `committed` confirma la modificación de los datos del jugador. Si recibes `uncertain`, consulta el recibo original y evita repetir la entrega.
+
+Lee todas las páginas de `Recovery.lineage` para este mundo y esta muerte. Tras reaparecer, la pérdida de un objeto destruido solo se puede confirmar con un guardado completo mediante `save-all flush`. El autoguardado y `save-all` por sí solos no bastan. Si el seguimiento ha sido continuo, usa `Recovery.claim` una vez por ranura original con los mismos componentes y la cantidad positiva exacta de `eligible`. Detente si faltan datos o cambia la época. Los objetos de plugins, los contenedores y las pilas que puedan contener otros objetos se conservan en el historial. Su desaparición por sí sola no permite recuperarlos. El servidor recuerda un número limitado de muertes en cada mundo, así que reclama pronto. Una muerte más antigua devuelve `gap`, y una fila `forgotten` significa que ya no se puede acreditar nada más de ella.
+
+Para las recompensas inmediatas por la muerte de una criatura, relaciona `entity_death.event_id` con `entity_death_result.death_event` en la misma época. Solo `recorded` confirma las inserciones, los rechazos y las fusiones de orbes de experiencia indicados. Si falta el resultado o figura `unknown`, no hay confirmación. Nunca concedas objetos basándote en estas filas.
+
 ## Objetos personalizados {#custom-items}
 
 Registra el tipo durante la carga con la capacidad `registries`. Los plugins nativos y Wasm usan el mismo SDK. El servidor guarda `smith:charm`. El cliente de vanilla ve una esmeralda si no tiene el modelo del paquete de recursos. Usa `creative: false` si solo el servidor debe entregar el objeto.

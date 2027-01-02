@@ -185,7 +185,7 @@ Alle vorhandenen Fortschritte, auch solche, die nur Rezepte geben, in einer List
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1518 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 660 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -199,7 +199,7 @@ Was ein Fortschritt ist: wie er angezeigt wird, wo er in seinem Baum steht und w
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1519 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 661 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -217,7 +217,7 @@ Fügt im laufenden Betrieb ein Rezept hinzu. Es bleibt bis zu `/reload`, einem N
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1540 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 682 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
@@ -236,7 +236,7 @@ Nimmt ein Rezept bis zu `/reload` oder einem Neustart weg, auch das eines Datenp
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1541 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 683 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -254,7 +254,7 @@ Stellt die Rezepte so wieder her, wie die Datenpakete sie haben, oder nimmt alle
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1542 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 684 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
@@ -272,7 +272,7 @@ Die ID jedes Rezepts, in der Reihenfolge, in der der Server sie abgleicht.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1543 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 685 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -286,7 +286,7 @@ Ein Rezept, wie `recipe_add` es annimmt. `not_found`, wenn es das Rezept nicht g
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1544 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 686 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -304,7 +304,7 @@ Was ein Herstellungsraster ergäbe, ohne es herzustellen. Es gelten die Rezepte 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1545 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 687 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
@@ -324,7 +324,7 @@ Fügt im laufenden Betrieb einen Fortschritt hinzu. Der Rest des Aufrufs kann ih
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1645 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 745 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
@@ -344,7 +344,7 @@ Entfernt einen Fortschritt aus dem, was die Welt für `advancement_load` behält
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1646 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 746 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -362,7 +362,7 @@ Fügt im laufenden Betrieb eine Mischung für Braustände hinzu. Sie verbraucht 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1700 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 769 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
@@ -381,7 +381,7 @@ Entfernt eine Mischung wieder. `not_found`, wenn es keine solche gibt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1701 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 770 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -399,7 +399,7 @@ Entfernt alle von Plugins hinzugefügten Mischungen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1702 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 771 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
@@ -413,7 +413,7 @@ Legt eine Datei in ein zweites Datenpaket des Plugins, `plugin/<id>/made`, das n
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1703 | 1.900 | global, nur in der Ladephase | `registries` | `core` | versionsunabhängig |
+| 772 | 1.193 | global, nur in der Ladephase | `registries` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_data_pack_put(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
@@ -432,7 +432,7 @@ Liest vor dem Laden der Welt die JSON-Dateien in einem Ordner der geladenen Date
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1704 | 1.900 | global, nur in der Ladephase | `registries` | `core` | versionsunabhängig |
+| 773 | 1.193 | global, nur in der Ladephase | `registries` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);

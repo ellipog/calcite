@@ -742,10 +742,11 @@ As etapas da geração de chunks que um provedor de geração do mundo pode subs
 | `structure_starts` | 0 | Posiciona pontos de início de estruturas. |
 | `biomes` | 1 | Preenche os buffers de biomas. |
 | `terrain` | 2 | Preenche os buffers de estados de bloco com o terreno base. |
-| `surface_and_carvers` | 3 | Aplica as regras de superfície combinadas e escava cavernas e cânions. O valor 4 não representa uma etapa separada. |
+| `surface_and_carvers` | 3 | Aplica as regras de superfície e escava cavernas e cânions. Quando `carvers` é reivindicada, não escava nada. Os valores 4, 7, 8 e 10 não são etapas. |
 | `features` | 5 | Posiciona elementos do terreno e peças de estruturas. |
 | `initial_mobs` | 6 | Gera as primeiras criaturas do chunk. Um wrapper pode manter ou suprimir o surgimento de criaturas do jogo base e adicionar entidades, mas não pode inspecionar nem modificar as criaturas do jogo base. |
 | `complete` | 9 | Gera um chunk independente a partir de ar, com biomas e elementos do terreno. O Calcite calcula os mapas de altura. As ferramentas pulam a geração inicial de mobs do vanilla e comparam as entidades fornecidas pelo gerador. Somente nas ferramentas do gerador. |
+| `carvers` | 11 | Escava cavernas e cânions. Só é executada separada de `surface_and_carvers` quando a etapa é reivindicada. |
 
 ### PathType
 
@@ -1410,6 +1411,16 @@ O que restaura a vida em `entity_heal`. Versões futuras podem acrescentar outro
 | `food` | 5 | Um jogador recupera vida com a alimentação ou a saturação. |
 | `interaction` | 6 | Um jogador alimenta ou conserta uma criatura. |
 | `wither_skull` | 7 | Um crânio de wither mata uma entidade e cura quem o disparou. |
+
+### VanillaPart
+
+O que uma etapa da geração pode pedir para o jogo base posicionar junto do próprio trabalho. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `structures` | 1 | As peças das estruturas que chegam ao chunk. |
+| `features` | 2 | Os elementos do terreno dos biomas do chunk. |
+| `carvers` | 4 | Cavernas e cânions, somente em `surface_and_carvers`. |
 
 ## Layouts {#layouts}
 
@@ -2463,3 +2474,16 @@ Altera os contadores e indicadores da abelha de uma só vez. Campos não selecio
 | `since_sting` | `i32` | 12 | Ticks desde a picada, de 0 a 1200. |
 | `anger_ticks` | `i32` | 16 | Ticks de raiva, a partir de zero. Zero encerra a raiva, e uma abelha com IA larga o alvo no tick seguinte. |
 | `fields` | `u32` | 20 | Bits 1 definir ticks sem néctar, 2 definir espera para a colmeia, 4 definir plantações, 8 definir ticks desde a picada, 16 definir raiva, 32 definir néctar, 64 tem néctar, 128 definir se já picou, 256 já picou. |
+
+### ClimatePoint
+
+Os valores com que o jogo base escolhe os biomas. 48 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | Temperatura. |
+| `humidity` | `f64` | 8 | Umidade. |
+| `continentalness` | `f64` | 16 | Continentalidade, menor no mar e maior no interior. |
+| `erosion` | `f64` | 24 | Erosão, maior onde o terreno é mais plano. |
+| `depth` | `f64` | 32 | Profundidade abaixo da superfície. |
+| `weirdness` | `f64` | 40 | Estranheza, que escolhe variantes dos biomas. |

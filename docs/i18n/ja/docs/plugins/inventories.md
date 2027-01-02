@@ -54,6 +54,75 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 これらの呼び出しは、ほかのインベントリにも使えます：`"container_open"` のハンドラーが受け取る変更可能なインベントリ、`"inventory_click"`、`"virtual_menu"`、`"container_close"` が渡す読み取り専用のインベントリ（`inventory_set` は `denied`）、そして[仮想コンテナ](#virtual-containers)（それを開いた呼び出しの実行中）です。サイズはそれぞれ異なるので、`inventory_size` で調べてください。 `reserved_loot` のスナップショットは読み取り専用です。
 
+## インベントリの復旧 {#inventory-recovery}
+
+API 1.192 では、これらの呼び出しすべてに `recovery_read` の[明示的な許可](capabilities-and-budgets.md#capabilities)が必要です。`calcite.recovery` の `available(ctx)` で利用可否を確認します。上限と権限は `Recovery.capabilities()` を送信して調べます。`recovery_query` または `recovery_apply` が返すチケットはこのプラグイン専用です。後のティックで `recovery_result` を呼び出します。SDK は内容が変わらない応答を 1 ページ最大 1 MiB ずつ読み取ります。`none` ならまだ処理中です。
+
+```calx
+import calcite.{AbiError, GlobalCtx, Uuid}
+import calcite.recovery.{Recovery, Reply, poll}
+
+pub fn inspect(ctx: GlobalCtx, uuid: Uuid) -> i64 ! AbiError {
+    let query = try Recovery.inventory(uuid)
+    return try query.submit(ctx)
+}
+
+pub fn result(ctx: GlobalCtx, ticket: i64) -> Reply? ! AbiError {
+    return try poll(ctx, ticket)
+}
+
+pub fn select_slot(ctx: GlobalCtx, reply: Reply, operation: i64, slot: i32) -> i64 ! AbiError {
+    let before = try reply.inventory()
+    var after = try before.contents()
+    after.selected = slot
+    let change = try Recovery.replace(before, operation, after)
+    return try change.submit(ctx)
+}
+```
+
+プレイヤーの UUID を指定して `inspect` を呼び出します。`select_slot` はスタッフの承認と `ok` の応答を得てから呼び出してください。比較のために元のスナップショットを保持します。これには 41 スロット、エンダーチェストの 27 スロット、選択位置、正確な経験値が含まれます。空きスロットは空の複合タグです。先にメニューを閉じ、カーソルとクラフト欄を空にします。競合、再接続、リスポーン、ワールド移動の後は再取得してください。スナップショットは最大 4 MiB、プレイヤーのトランザクションは最大 256 KiB です。
+
+書き込みには `recovery_write`、`world_write`、`action_audit` も必要です。補償には `compensation` と `recovery_compensate` の両方が必要です。前回より大きい新しい操作番号とともに、要求をそのまま保存します。チケットは受付の確認にすぎません。応答を失ったら、再試行の前に `Recovery.receipt(Target.Player(uuid), operation)` で照会してください。結果が不明なら未解決として扱います。`Recovery.undo` には新しい番号と確定時の結果をそのまま使います。`busy`、`prior_save`、`backpressure` の付いた `unavailable` では何も変わっていないため、少し後に同じリクエストをもう一度送ってください。サーバーはすべての番号を保持し続けますが、空きが必要になると古い結果の詳細を破棄します。`expired` は、その要求がすでに終わっており、二度と実行されないことを示します。必要な結果は保存しておいてください。
+
+オフラインのプレイヤーへの補償要求はプラグイン側で永続化します。`Recovery.grant_on_join` には未処理の変更がない最後の確定済みオンラインスナップショットと、途切れのない記録が必要です。キューはメモリ上にあります。`queued` または `pending` の場合、プレイヤーのログイン後に処理結果を照会してください。プレイヤーの参加時にサーバーが保存中の場合、付与は次の参加まで待ちます。
+
+各プラグインは直近に確認した2048人のプレイヤーについて、それぞれ最新の有効なスナップショットを使えます。履歴の欠落や保持枠からの削除の後に `unavailable` と `checkpoint` が返されたら、対象プレイヤーがオンラインのときに再取得してください。
+
+### インベントリ履歴を読む {#reading-inventory-history}
+
+`begin_history` を 1 回呼び出します。`recovery_watch` と `Recovery.history()` には、どちらも `recovery_read`、`recovery_history`、`action_audit` が必要です。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recovery.{Recovery, watch}
+
+pub fn begin_history(ctx: GlobalCtx) ! AbiError {
+    try watch(ctx, true)
+}
+
+pub fn read_history(ctx: GlobalCtx, saved_through: i64?) -> i64 ! AbiError {
+    let query = try Recovery.history(0, 64, saved_through)
+    return try query.submit(ctx)
+}
+```
+
+後のティックで、追跡対象の認証済みプレイヤーごとに、未処理の変更がないスナップショットとその `cursor` を保存します。`read_history(ctx, none)` を呼び出し、チケットの結果をポーリングします。`ok` と `gap` の応答は `reply.history()` で読み取ります。
+
+プレイヤーごとに、そのカーソルより後の行を再生します。`inventory_change` の `changes` には、経験値を含む確定済みの変更の前後の値が `before` と `after` に入ります。同じティックで同じスロットに複数回書き込まれた場合も、別々に記録します。対応が判明している移動は `transaction` で関連付けます。
+
+`counterparts` は移動に関わった他のスロットを示します。コンテナだけが変わった場合、`inventory_peer` ではプレイヤーのリビジョンは変わらず、`changes` は空です。`transaction` が一致する `inventory_drop` からドロップしたアイテムの `item_uuid` を取得できます。`editors` 内の `editor` は確定した操作を変更したプラグインを指し、`actor` はプレイヤーのままです。
+
+- `inventory_gap` があるか `row.needs_baseline` が真なら、その UUID の再生を止め、自分のプラグインで新しいスナップショットを保存します。以降の行の `history_epoch` と `gap_id` がその値と一致することを確認します。
+- `page.missed` がゼロ以外の場合や `page.epoch` が変わった場合は、ページが空でも追跡対象全員のスナップショットを取り直します。欠落した行はスナップショットから復元できません。
+
+開始位置にゼロを指定すると、このプラグインが最後に受領を通知した位置から再開します。`row.id` で重複を除きます。ページ全体と必要なスナップショットを保存してから、次の呼び出しで `some(page.through)` を渡します。
+
+死亡記録だけでは、何が失われたままかは確定できません。プレイヤーデータの変更が確定したことを示すのは `committed` だけです。`uncertain` の場合は元の操作の処理結果を照会し、再付与は控えてください。
+
+対象のワールドと死亡記録について、`Recovery.lineage` の全ページを読み取ります。リスポーン後、破壊されたドロップの損失を確認できるのは、`save-all flush` による完全な保存が成功した後だけです。自動保存や通常の `save-all` では確認できません。追跡が途切れていなければ、元のスロットごとに一度だけ、同じコンポーネントと `eligible` に示された正の個数をそのまま指定して `Recovery.claim` を呼び出します。記録が欠けている場合やエポックが変わった場合は処理を中止してください。 プラグインのアイテム、コンテナ、他のアイテムを格納できるスタックは履歴に残ります。消失しただけでは復元できません。 サーバーが各ワールドで記憶する死亡の数には限りがあるため、早めに請求してください。古い死亡は `gap` を返し、`forgotten` の行は、その死亡についてこれ以上何も補填できないことを示します。
+
+モブの死亡直後のドロップについては、同じエポック内の `entity_death.event_id` と `entity_death_result.death_event` を照合します。記録された追加、拒否、経験値オーブの結合を確認できるのは `recorded` の場合だけです。結果がない場合や `unknown` の場合は確認できません。これらの行を根拠にアイテムを付与しないでください。
+
 ## カスタムアイテム {#custom-items}
 
 読み込み時に `registries` 権限で型を登録します。ネイティブ版と Wasm 版のプラグインで同じ SDK を使えます。サーバーは `smith:charm` として保存します。リソースパックのモデルがない場合、バニラクライアントにはエメラルドとして表示されます。サーバーだけが配布するアイテムには `creative: false` を指定します。

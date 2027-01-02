@@ -360,7 +360,7 @@ Bruk en nøkkel på opptil 128 byte i navnerommet til pluginen. Samme nøkkel er
 
 ## Poengtavlen, listene og innstillingene {#the-scoreboard-the-lists-and-the-settings}
 
-Disse krever et manifest med API 1.900. Endringene gjøres når kallet er over, og lesingen har dem ikke før det. Endringene hører til den globale instansen, og `access_read` og `server_settings` virker også i en region.
+Disse krever et manifest med API 1.193. Endringene gjøres når kallet er over, og lesingen har dem ikke før det. Endringene hører til den globale instansen, og `access_read` og `server_settings` virker også i en region.
 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |

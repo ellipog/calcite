@@ -385,7 +385,7 @@ Returns 0 on success.
 
 ## connection_info
 
-Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where the client connected), `typed_host` (String, what the player typed, which differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.900, `transferred` (Byte), whether another server sent the client here, `brand` (String), what the client calls itself, missing until it says so, `channels` (List of String), the custom payload channels the client announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` or `hidden`), `chat_colors` (Byte), `skin_parts` (Int, a bit each), `main_hand` (String: `left` or `right`), `text_filtering` (Byte), `server_listing` (Byte) and `particles` (String: `all`, `decreased` or `minimal`), and, while a plugin has the player called otherwise, `display_name`, a text component, and `display_end` (String), the `§` codes it ends with. Once a plugin has set them, `header` and `footer`, text components, are what's above and below the player's list, and `tab_count` (Int) is how often that was set.
+Returns metadata for `connection` as an unnamed binary NBT compound with `handle` (Long, the live connection handle), `protocol` (Int, client protocol), `server_protocol` (Int), `server_version` (String), `state` (Int, `ProtocolState`), `online_mode` (Byte), `velocity_forwarding` (Byte), `compression_threshold` (Int, server's configured threshold, -1 if disabled), `encrypted` (Byte), `compressed` (Byte), `translated` (Byte), `host` (String, where the client connected), `typed_host` (String, what the player typed, which differs from `host` when an SRV record sent them on; only clients since 26.4 say so, and otherwise it's `host`), `port` (Int), `peer_ip` (String), `peer_port` (Int) and, since 1.193, `transferred` (Byte), whether another server sent the client here, `brand` (String), what the client calls itself, missing until it says so, `channels` (List of String), the custom payload channels the client announced, and `options` (Compound), the client's own: `locale` (String), `view_distance` (Int), `chat_visibility` (String: `full`, `system` or `hidden`), `chat_colors` (Byte), `skin_parts` (Int, a bit each), `main_hand` (String: `left` or `right`), `text_filtering` (Byte), `server_listing` (Byte) and `particles` (String: `all`, `decreased` or `minimal`), and, while a plugin has the player called otherwise, `display_name`, a text component, and `display_end` (String), the `§` codes it ends with. Once a plugin has set them, `header` and `footer`, text components, are what's above and below the player's list, and `tab_count` (Int) is how often that was set.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -701,7 +701,7 @@ Opens a custom payload channel in play, at any time, once the call is over. Unli
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1504 | 1.900 | global, server, live | `modded_clients` | `core` | version-resilient |
+| 646 | 1.193 | global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_open(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -719,7 +719,7 @@ Lets go of a channel the plugin opened with `channel_open`. Clients are told onc
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1505 | 1.900 | global, server, live | `modded_clients` | `core` | version-resilient |
+| 647 | 1.193 | global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_close(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len);
@@ -737,7 +737,7 @@ Sends a player a custom payload on a channel the plugin opened with `channel_ope
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1506 | 1.900 | region, global, server, live | `modded_clients` | `core` | version-resilient |
+| 648 | 1.193 | region, global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_send_payload(uint64_t ctx, uint64_t player, const uint8_t* channel_ptr, size_t channel_len, const uint8_t* payload_ptr, size_t payload_len);
@@ -757,7 +757,7 @@ Lets go of a connection this plugin holds since `connection_configured` or `logi
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1642 | 1.900 | region, global, net, server, live | `world_write` | `core` | version-resilient |
+| 742 | 1.193 | region, global, net, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_go_on(uint64_t ctx, uint64_t connection);
@@ -775,7 +775,7 @@ Does something to a connection in configuration or play, as the next tick starts
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1643 | 1.900 | region, global, net, server, live | `world_write` | `core` | version-resilient |
+| 743 | 1.193 | region, global, net, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_act(uint64_t ctx, uint64_t connection, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len);
@@ -795,7 +795,7 @@ Returns the mods the client on `connection` says it has, as an unnamed binary NB
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1644 | 1.900 | net, region, global, server, live | none | `core` | version-resilient |
+| 744 | 1.193 | net, region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_connection_mods(uint64_t ctx, uint64_t connection, uint8_t* out_ptr, size_t out_cap);
@@ -813,7 +813,7 @@ Opens a channel as `channel_open` does, but tells clients of it only as Paper do
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1663 | 1.900 | global, server, live | `modded_clients` | `core` | version-resilient |
+| 760 | 1.193 | global, server, live | `modded_clients` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_channel_open_quietly(uint64_t ctx, const uint8_t* channel_ptr, size_t channel_len, uint32_t at_join);

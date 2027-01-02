@@ -185,7 +185,7 @@ Wszystkie istniejące postępy, także te, które dają tylko receptury, na jedn
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1518 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 660 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -199,7 +199,7 @@ Opis postępu: jak jest wyświetlany, gdzie znajduje się w drzewie i czego wyma
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1519 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 661 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -217,7 +217,7 @@ Dodaje recepturę podczas działania serwera. Istnieje ona do `/reload`, ponowne
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1540 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 682 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_recipe_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* recipe_ptr, size_t recipe_len);
@@ -236,7 +236,7 @@ Usuwa recepturę, także z paczki danych, do `/reload` lub ponownego uruchomieni
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1541 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 683 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_recipe_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -254,7 +254,7 @@ Przywraca receptury z paczek danych lub usuwa wszystkie.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1542 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 684 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_recipe_reset(uint64_t ctx, uint32_t empty);
@@ -272,7 +272,7 @@ ID każdej receptury, w kolejności, w jakiej serwer je dopasowuje.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1543 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 685 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_recipe_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -286,7 +286,7 @@ Receptura w postaci przyjmowanej przez `recipe_add`. Zwraca `not_found`, jeśli 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1544 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 686 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_recipe_read(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -304,7 +304,7 @@ Co powstałoby z siatki wytwarzania, bez wytwarzania tego. Używa receptur z poc
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1545 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 687 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_recipe_match(uint64_t ctx, int32_t width, int32_t height, const uint8_t* items_ptr, size_t items_len, uint8_t* out_ptr, size_t out_cap);
@@ -324,7 +324,7 @@ Dodaje postęp podczas działania serwera. Reszta wywołania może go odczytać 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1645 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 745 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_advancement_load(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* json_ptr, size_t json_len, uint32_t keep);
@@ -344,7 +344,7 @@ Usuwa postęp z tego, co świat przechowuje dla `advancement_load`. Tak jak w Pa
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1646 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 746 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_advancement_remove(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint32_t* out);
@@ -362,7 +362,7 @@ Dodaje mieszankę dla statywów alchemicznych podczas działania serwera. Zużyw
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1700 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 769 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_brew_mix_add(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, const uint8_t* mix_ptr, size_t mix_len);
@@ -381,7 +381,7 @@ Usuwa mieszankę. Zwraca `not_found`, jeśli takiej nie ma.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1701 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 770 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_brew_mix_remove(uint64_t ctx, const uint8_t* name_ptr, size_t name_len);
@@ -399,7 +399,7 @@ Usuwa wszystkie mieszanki dodane przez wtyczki.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1702 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 771 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_brew_mix_reset(uint64_t ctx);
@@ -413,7 +413,7 @@ Umieszcza plik w drugiej paczce danych wtyczki, `plugin/<id>/made`, wczytywanej 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1703 | 1.900 | global, tylko w fazie wczytywania | `registries` | `core` | odporne na zmiany wersji |
+| 772 | 1.193 | global, tylko w fazie wczytywania | `registries` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_data_pack_put(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
@@ -432,7 +432,7 @@ Odczytuje pliki JSON z katalogu wczytywanych paczek danych, zanim wczyta się ś
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1704 | 1.900 | global, tylko w fazie wczytywania | `registries` | `core` | odporne na zmiany wersji |
+| 773 | 1.193 | global, tylko w fazie wczytywania | `registries` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_data_pack_read(uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);

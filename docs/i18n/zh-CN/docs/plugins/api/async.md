@@ -158,7 +158,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | 参数 | 类型 | 说明 |
 | --- | --- | --- |
-| `address` | `str` | 本地 IP 地址或 localhost，以及 1024 至 65535 范围内的端口号。换行后写上 `from`，每个数据报就会附带其来源地址（自 1.900 起），用 kit.udp_messages_from 读取。 |
+| `address` | `str` | 本地 IP 地址或 localhost，以及 1024 至 65535 范围内的端口号。换行后写上 `from`，每个数据报就会附带其来源地址（自 1.193 起），用 kit.udp_messages_from 读取。 |
 | `callback` | `u32` | 回调编号。 |
 
 结果： [`handle:async_op`](README.md#handles). 监听套接字。使用 kit.udp_reply 回复，使用 async_cancel 关闭。
@@ -169,7 +169,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1610 | 1.900 | global, net, server, live | `hold_tick` | `async_io` | 不绑定协议版本 |
+| 727 | 1.193 | global, net, server, live | `hold_tick` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_ptr, size_t out_cap);
@@ -187,7 +187,7 @@ int32_t calcite_v1_async_wait(uint64_t ctx, uint32_t timeout_ms, uint8_t* out_pt
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1614 | 1.900 | global, server, live | `tcp_listen` | `async_io` | 不绑定协议版本 |
+| 730 | 1.193 | global, server, live | `tcp_listen` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, size_t address_len, uint32_t callback, uint64_t* out);
@@ -206,7 +206,7 @@ int32_t calcite_v1_async_tcp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1630 | 1.900 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
+| 738 | 1.193 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_between_ask(uint64_t ctx);
@@ -220,7 +220,7 @@ int32_t calcite_v1_between_ask(uint64_t ctx);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1631 | 1.900 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
+| 739 | 1.193 | global, server, live | 无 | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_between_left(uint64_t ctx);
@@ -234,7 +234,7 @@ int32_t calcite_v1_between_left(uint64_t ctx);
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1654 | 1.900 | region, global, net, server, live | 无 | `async_io` | 不绑定协议版本 |
+| 751 | 1.193 | region, global, net, server, live | 无 | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t request_len, uint32_t callback, uint64_t* out);
@@ -253,7 +253,7 @@ int32_t calcite_v1_async_hash(uint64_t ctx, const uint8_t* request_ptr, size_t r
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 1705 | 1.900 | region, global, net, server, live | `sockets` | `async_io` | 不绑定协议版本 |
+| 774 | 1.193 | region, global, net, server, live | `sockets` | `async_io` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_async_start_tls(uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);

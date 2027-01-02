@@ -95,7 +95,7 @@ W razie powodzenia zwraca 0.
 
 ## worldgen_add_entity
 
-Dodaje byt do generowanego chunka.
+Dodaje byt do generowanego chunka. Niedostępne dla zgłoszenia `worldgen_generator` w `structure_starts` i `biomes`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -108,14 +108,14 @@ int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `kind` | [`handle:registry_entry`](README.md#handles) | Typ bytu. |
-| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja w obrębie chunka. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja w obrębie chunka. W `features` zgłoszenie `worldgen_generator` może też użyć ośmiu sąsiednich chunków. |
 | `nbt` | `bytes` | Dodatkowe dane NBT bytu. Pole może być puste. |
 
 W razie powodzenia zwraca 0.
 
 ## worldgen_add_block_entity
 
-Dodaje byt blokowy do generowanego chunka.
+Dodaje byt blokowy do generowanego chunka. Niedostępne w `initial_mobs`, a dla zgłoszenia `worldgen_generator` także w `structure_starts` i `biomes`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ int32_t calcite_v1_worldgen_add_block_entity(uint64_t ctx, const uint8_t* pos_pt
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w obrębie chunka. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Pozycja w obrębie chunka. W `features` zgłoszenie `worldgen_generator` może też użyć ośmiu sąsiednich chunków. |
 | `nbt` | `bytes` | Dane NBT bytu blokowego. |
 
 W razie powodzenia zwraca 0.
@@ -187,7 +187,7 @@ W razie powodzenia zwraca 0.
 
 ## worldgen_claim
 
-Pozwala opakować lub zastąpić wybrane etapy generowania chunka w danym wymiarze. Ustalanie punktu startowego i wyszukiwanie struktur można tylko zastąpić. Jeśli maska opakowania zawiera którąkolwiek z tych operacji, funkcja zwraca `bad_argument`. Aby objąć cały generator we wszystkich wymiarach, użyj tej samej maski i pozostaw cel pusty lub podaj `*`. Zgłoszenie obsługi generowania świata w starszym formacie obejmuje tylko teren. `complete` wymaga `complete_worldgen`, trybu zastępowania, konkretnego wymiaru i maski 512 bez innych bitów. Zgłoszenia innych etapów chunka dla tego wymiaru, w tym z `*`, oraz typów elementów terenu powodują `conflict`. Miejsce odradzania (128) i wyszukiwanie struktur (256) można zgłosić obok, każde osobnym zgłoszeniem.
+Pozwala opakować lub zastąpić wybrane etapy generowania chunka w danym wymiarze. Ustalanie punktu startowego, wyszukiwanie struktur i biomów oraz wysokości bazowe można tylko zastąpić. Jeśli maska opakowania zawiera którąkolwiek z tych operacji, funkcja zwraca `bad_argument`. Aby objąć cały generator we wszystkich wymiarach, użyj tej samej maski i pozostaw cel pusty lub podaj `*`. Zgłoszenie obsługi generowania świata w starszym formacie obejmuje tylko teren. `complete` wymaga `complete_worldgen`, trybu zastępowania, konkretnego wymiaru i maski 512 bez innych bitów. Zgłoszenia innych etapów chunka dla tego wymiaru, w tym z `*`, oraz typów elementów terenu powodują `conflict`. Miejsce odradzania (128) i wyszukiwanie struktur (256) można zgłosić obok, każde osobnym zgłoszeniem.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -202,7 +202,7 @@ int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_
 | `target` | `str` | Identyfikator wymiaru. Pusta wartość lub `*` oznacza wszystkie wymiary. |
 | `mode` | [`enum:ProviderMode`](types.md#providermode) | Opakowanie lub zastąpienie. |
 | `priority` | `i32` | Spośród dostawców opakowujących mechanizm gry jako pierwszy działa ten o najwyższym priorytecie. Spośród zastępujących go serwer wybiera tego o najwyższym priorytecie. |
-| `stages` | `u32` | Po jednym bicie na każdy etap `WorldgenStage`, bit 7 dla punktu startowego i bit 8 dla wyszukiwania struktur. Bit 4 nie oznacza osobnego etapu. Maska zerowa i nieznane bity są niedozwolone. Ponowne zgłoszenie przez tę wtyczkę obsługi tego samego etapu lub operacji dla tego samego celu powoduje konflikt. |
+| `stages` | `u32` | Po jednym bicie na każdy etap `WorldgenStage`, bit 7 dla punktu startowego, bit 8 dla wyszukiwania struktur, bit 10 dla wysokości bazowych i bit 12 dla wyszukiwania biomów. Bit 4 nie oznacza osobnego etapu. Maska zerowa i nieznane bity są niedozwolone. Ponowne zgłoszenie przez tę wtyczkę obsługi tego samego etapu lub operacji dla tego samego celu powoduje konflikt. |
 
 Wynik: [`handle:provider`](README.md#handles). Zgłoszenie obsługi.
 
@@ -331,3 +331,347 @@ int32_t calcite_v1_worldgen_config(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 Wynik: `bytes`. Konfiguracja, pusta, jeśli nie ma żadnej.
+
+## worldgen_generator
+
+Zgłasza obsługę wybranych etapów przez kompletny generator. Podstawowa wersja gry nigdy ich nie generuje, więc `provider_call_vanilla` zwraca tam `unsupported`. Opakowania innych wtyczek działają wokół wyniku generatora. Jeśli generator zawiedzie lub zostanie wyłączony, nowe chunki w wymiarze czekają, a jego miejsca nie zajmuje ani podstawowa wersja gry, ani inna wtyczka. Ustawienia generatora podaj przez `worldgen_config_offer`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.190 | global, tylko w fazie wczytywania | `providers` | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_generator(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, int32_t priority, uint32_t stages, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `target` | `str` | Identyfikator wymiaru. Pusta wartość lub `*` oznacza wszystkie wymiary. |
+| `priority` | `i32` | Spośród zastępujących dostawców wygrywa ten o wyższym priorytecie. |
+| `stages` | `u32` | Ta sama maska co w `worldgen_claim`, z co najmniej jednym etapem chunka. |
+
+Wynik: [`handle:provider`](README.md#handles). Zgłoszenie obsługi.
+
+## worldgen_block_get
+
+Blok generowanego chunka, z uwzględnieniem sekcji i bloków zapisanych w tym wywołaniu. W `features` można też czytać osiem sąsiednich chunków w stanie z początku wywołania. Ich teren i jaskinie są zawsze gotowe, ale ich własnych elementów terenu może jeszcze nie być. Po `provider_call_vanilla` odczyty zwracają wynik podstawowej wersji gry.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 622 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_block_get(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blok. |
+
+Wynik: `u32`. Identyfikator stanu bloku.
+
+## worldgen_block_set
+
+Ustawia blok w dekorowanym chunku lub w jednym z ośmiu sąsiednich, tylko w `features`. Bloki są ustawiane po sekcjach z tego wywołania, w kolejności zapisu. Zapisanie całej sekcji usuwa bloki ustawione w niej wcześniej.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_block_set(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t flags);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blok. |
+| `state` | `u32` | Identyfikator stanu bloku. |
+| `flags` | [`enum:BlockUpdate`](types.md#blockupdate) | Sposób zastosowania zmiany, zwykle `clients`. |
+
+W razie powodzenia zwraca 0.
+
+## worldgen_section_read_at
+
+Cała sekcja, odczytana tak, jak `worldgen_block_get` czyta bloki. W `features` można też czytać osiem sąsiednich chunków.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_section_read_at(uint64_t ctx, int32_t chunk_x, int32_t section_y, int32_t chunk_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `chunk_x` | `i32` | Współrzędna X chunka. |
+| `section_y` | `i32` | Indeks sekcji na osi Y. |
+| `chunk_z` | `i32` | Współrzędna Z chunka. |
+
+Wynik: [`layout:ChunkSection`](types.md#chunksection). Sekcja.
+
+## worldgen_schedule_tick
+
+Planuje tick bloku lub płynu, który wykona się po wczytaniu chunka w świecie. Działa w `terrain`, `surface_and_carvers`, `carvers` i `features`. Tylko `features` sięga ośmiu sąsiednich chunków.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_schedule_tick(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint64_t target, int32_t priority);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blok. |
+| `target` | [`handle:registry_entry`](README.md#handles) | Blok lub płyn, którego dotyczy tick. Tick przepada, jeśli w chwili wykonania jest tam coś innego. |
+| `priority` | `i32` | Priorytet ticku z podstawowej wersji gry, od -3 (pierwszy) do 3 (ostatni). Zero dla płynów. |
+
+W razie powodzenia zwraca 0.
+
+## worldgen_place_feature
+
+Umieszcza rozmieszczony element terenu albo, jeśli nie ma takiego o tym identyfikatorze, zwykły element terenu, tylko w `features`. Dzieje się to po zakończeniu wywołania, w kolejności razem z ustawianymi blokami, więc późniejsze odczyty w wywołaniu go nie widzą. Zwraca `not_found`, jeśli paczki danych nie mają żadnego z nich. `budget_exceeded`, gdy jeden etap chunka ma już 256 elementów terenu i szablonów.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_place_feature(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, int64_t seed);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `id` | `str` | Identyfikator elementu terenu. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Punkt początkowy, w chunku lub w jednym z ośmiu sąsiednich. |
+| `seed` | `i64` | Ziarno jego liczb losowych. |
+
+W razie powodzenia zwraca 0.
+
+## worldgen_place_template
+
+Umieszcza szablon struktury, tylko w `features`, po zakończeniu wywołania i w kolejności razem z ustawianymi blokami. Bloki poza chunkiem i ośmioma sąsiednimi są pomijane, więc większy szablon umieszczaj z każdego chunka, do którego sięga. Brak szablonu powoduje ostrzeżenie w logu. `budget_exceeded`, gdy jeden etap chunka ma już 256 elementów terenu i szablonów.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 627 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_place_template(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, const uint8_t* pos_ptr, size_t pos_len, uint32_t mirror, uint32_t rotation, float integrity, int64_t seed, uint32_t entities);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `id` | `str` | Identyfikator szablonu. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Róg szablonu, do 512 bloków od chunka. |
+| `mirror` | [`enum:BlockMirror`](types.md#blockmirror) | Odbicie wykonywane najpierw. |
+| `rotation` | [`enum:BlockRotation`](types.md#blockrotation) | Obrót po odbiciu. |
+| `integrity` | `f32` | Część bloków, która zostaje, od 0 do 1. |
+| `seed` | `i64` | Ziarno jego liczb losowych. |
+| `entities` | `bool` | Czy dodać byty z szablonu. |
+
+W razie powodzenia zwraca 0.
+
+## worldgen_place_vanilla
+
+Wykonuje części pracy podstawowej wersji gry na wyniku wywołania. `structures` i `features` działają w `features`, w kolejności razem z ustawianymi blokami. `carvers` działa w `surface_and_carvers` i nic nie robi, gdy wtyczka zgłosiła obsługę etapu `carvers`. Inne kombinacje zwracają `wrong_phase`. Część zlecona już wcześniej w tym wywołaniu lub wykonana przez `provider_call_vanilla` zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 628 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_place_vanilla(uint64_t ctx, uint32_t parts);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `parts` | [`enum:VanillaPart`](types.md#vanillapart) | Co wykonać. |
+
+W razie powodzenia zwraca 0.
+
+## worldgen_start_structure
+
+Zleca rozpoczęcie struktury w chunku, tylko w `structure_starts`. Podstawowa wersja gry rozkłada jej części na wysokościach z `base_height`, jeśli wtyczka zgłosiła ich obsługę. Struktura, która już się tam zaczyna lub się nie mieści, jest pomijana.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 629 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_start_structure(uint64_t ctx, uint64_t structure, uint32_t any_biome);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `structure` | [`handle:registry_entry`](README.md#handles) | Struktura. |
+| `any_biome` | `bool` | Czy pominąć sprawdzanie biomu struktury. |
+
+W razie powodzenia zwraca 0.
+
+## worldgen_biome_at
+
+Biom, który standardowy generator wymiaru ma w miejscu bloku, w dowolnym punkcie świata. Nie obejmuje własnych biomów wtyczek. Używa ustawień wymiaru z paczek danych.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_biome_at(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blok. |
+
+Wynik: `u32`. Identyfikator biomu w czasie działania, jak w `ChunkSection`.
+
+## worldgen_climate
+
+Klimat, który standardowy generator wymiaru ma w miejscu bloku, w dowolnym punkcie świata.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 631 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_climate(uint64_t ctx, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blok. |
+
+Wynik: [`layout:ClimatePoint`](types.md#climatepoint). Klimat.
+
+## worldgen_height_at
+
+Wysokość podstawowego terenu gry w kolumnie, w dowolnym punkcie świata, przed regułami powierzchni, jaskiniami i elementami terenu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 632 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_height_at(uint64_t ctx, int32_t x, int32_t z, uint32_t heightmap, int32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `x` | `i32` | Współrzędna X bloku. |
+| `z` | `i32` | Współrzędna Z bloku. |
+| `heightmap` | [`enum:Heightmap`](types.md#heightmap) | Mapa wysokości. |
+
+Wynik: `i32`. Współrzędna Y nad najwyższym uwzględnianym blokiem.
+
+## worldgen_column_read
+
+Bloki podstawowego terenu gry w kolumnie, w dowolnym punkcie świata, przed regułami powierzchni, jaskiniami i elementami terenu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 633 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_column_read(uint64_t ctx, int32_t x, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `x` | `i32` | Współrzędna X bloku. |
+| `z` | `i32` | Współrzędna Z bloku. |
+
+Wynik: `bytes`. Po jednym identyfikatorze stanu bloku na blok jako `u32` w formacie little-endian, od najniższego Y świata w górę.
+
+## worldgen_sea_level
+
+Poziom morza w standardowym generatorze wymiaru.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 634 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_sea_level(uint64_t ctx, int32_t* out);
+```
+
+Wynik: `i32`. Współrzędna Y.
+
+## worldgen_data_write
+
+Zachowuje dane tej wtyczki z generowanym chunkiem. Późniejsze etapy odczytują je funkcją `worldgen_data_read`. Gdy chunk jest już w świecie, jeszcze przed jego zdarzeniem `chunk_load`, są to zapisane dane chunka, które `data_read` znajduje pod tym samym kluczem. Niedostępne w `structure_starts`, `biomes` i `complete`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 635 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_data_write(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `key` | `str` | Klucz, jak w `data_write`. Ponowny zapis zastępuje dane. |
+| `value` | `bytes` | Tag złożony NBT bez nazwy, do 65536 bajtów i 508 poziomów zagnieżdżenia. |
+
+W razie powodzenia zwraca 0.
+
+## worldgen_data_read
+
+Odczytuje dane, które wcześniejszy etap lub to wywołanie zachowały z chunkiem. W `features` można też czytać osiem sąsiednich chunków. Zwraca `not_found`, jeśli danych nie ma.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 636 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_data_read(uint64_t ctx, int32_t chunk_x, int32_t chunk_z, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `chunk_x` | `i32` | Współrzędna X chunka. |
+| `chunk_z` | `i32` | Współrzędna Z chunka. |
+| `key` | `str` | Klucz. |
+
+Wynik: `bytes`. Tag złożony NBT.
+
+## worldgen_cache_get
+
+Bajty, które dowolny wątek roboczy generatora zachował funkcją `worldgen_cache_put` dla tego zgłoszenia i świata. Zwraca `not_found` dla klucza, którego nigdy nie zachowano lub który usunięto, aby zwolnić miejsce, więc zawsze bądź gotów obliczyć wartość ponownie. Oblicza ją pierwsze wywołanie, które nie znajdzie klucza. Inne, które o niego pytają, czekają, aż zostanie zachowany lub aż tamto wywołanie się skończy. Wywołania punktu odrodzenia i wyszukiwania nie czekają.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 637 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_cache_get(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `key` | `bytes` | Klucz, od 1 do 64 bajtów. |
+
+Wynik: `bytes`. Bajty.
+
+## worldgen_cache_put
+
+Udostępnia bajty wszystkim wątkom roboczym generatora dla tego zgłoszenia i świata, dopóki nie zostaną usunięte, aby zwolnić miejsce, lub serwer się nie zatrzyma. Bajty mogą zależeć tylko od klucza, ziarna i ustawień, w przeciwnym razie chunki będą się różnić między uruchomieniami. Jeśli klucz jest już zachowany, zostają pierwsze bajty. Zwraca `unsupported` tam, gdzie niczego nie można udostępnić.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 638 | 1.190 | worldgen | brak | `worldgen` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_worldgen_cache_put(uint64_t ctx, const uint8_t* key_ptr, size_t key_len, const uint8_t* value_ptr, size_t value_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `key` | `bytes` | Klucz, od 1 do 64 bajtów. |
+| `value` | `bytes` | Do 16777216 bajtów. |
+
+W razie powodzenia zwraca 0.

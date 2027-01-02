@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Som standard (`require-trusted-plugins=false`) gir Calcite de kjente rettighetene i `plugin.toml`, bortsett fra [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` og dem som står under `deny` i `plugins/capabilities.toml`. Eieren må gi `ore_settings` og `pause_hold` uttrykkelig, også til betrodde plugins. For begge rettighetene går `deny` foran `grant`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
+Som standard (`require-trusted-plugins=false`) gir Calcite de kjente rettighetene i `plugin.toml`, bortsett fra [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` og dem som står under `deny` i `plugins/capabilities.toml`. Eieren må gi alle seks rettighetene uttrykkelig, også til klarerte plugins. For disse rettighetene går `deny` foran `grant`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
 
-Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 40 rettigheter på forespørsel, mens de andre 31 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
+Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 44 rettigheter på forespørsel, mens de andre 35 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,16 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
+I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
 
-En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsollen viser hvilke som mangler. `has_capability` returnerer false for dem, og funksjoner som trenger dem, returnerer `missing_capability`. Ved [omlasting](reloading.md) avvises en ny versjon hvis den ville fått andre rettigheter. Slike endringer krever omstart.
+En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsollen viser hvilke som mangler. `has_capability` returnerer false for dem, og funksjoner som trenger dem, returnerer `missing_capability`. Ved [omlasting](reloading.md) avvises en ny versjon hvis den ville fått andre rettigheter. Slike endringer krever omstart. Når en gyldig konfigurasjon trekker tilbake rettigheter til gjenoppretting, mister pluginen dem ved neste omlasting, selv om den nye versjonen ikke kan lastes inn.
+
+For å [lese øyeblikksbilder av inventaret](inventories.md#inventory-recovery) ber du om `recovery_read` i `plugin.toml`. Eieren kan gi pluginen `records` denne rettigheten i `plugins/capabilities.toml`.
+
+```toml
+[plugins.records]
+grant = ["recovery_read"]
+```
 
 Hvis en feil deaktiverer en plugin, gjelder fortsatt reglene for `reserved_loot`. Hvis pluginen mangler, ikke kan lastes eller mangler tillatelse, står beholderne ubeskyttet.
 
@@ -94,9 +101,9 @@ Etter det godtar pluginen dette sertifikatet fra den verten og porten, og ingen 
 | `on_load`, `on_unload`, `on_reload` og håndtererne for `"server_started"`, `"server_stopping"` og `"restart_handoff"` | 5 s, eller pluginens `load-budget-ms` |
 | De samme kallene for en plugin med [`hold_tick`](#plugins-that-may-be-slow) | 60 s når serveren starter og stopper, for hver Java-plugin i filen, og høyst 5 minutter. Ved omlasting deler de 15 s, eller mindre, mens spillere er på. |
 
-Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil. Meldinger og oppgaver som bare kjører én gang, går ikke tapt. De [venter til neste tick](tasks-and-messages.md#messages).
+Når en plugin har brukt opp tick-budsjettet, hoppes resten av kallene i samme tick over uten at det teller som en feil. Meldinger, oppgaver som bare kjører én gang, og resultatene av [asynkrone operasjoner](async-io.md) går ikke tapt. De [venter til neste tick](tasks-and-messages.md#messages).
 
-Serverens tick-frist er uavhengig av pluginens budsjett. Den gjelder ikke for en kommando gitt i konsollen eller over RCON, som kjører selv i en forsinket tick. Hvis fristen stanser et kall før pluginen har brukt opp budsjettet, forkaster verten virkningene som kallet ennå ikke har tatt i bruk. Stansen teller ikke som en feil og deaktiverer ikke pluginen. Ved avspilling stoppes kallet på det registrerte stedet. Loggen navngir pluginen og håndtereren, høyst én gang i minuttet for hver. En plugin som trenger lengre tid, kan be om `hold_tick`. På en server som ikke henger med, har plugins fortsatt den første tidelen av hver tick, 5 ms ved 20 ticks i sekundet. Fristen gjelder ikke for en håndterer av en hendelse den kan avbryte. Den kalles også i en forsinket tick, men det gjør ikke en `Observe`-håndterer. Pluginens eget budsjett teller fortsatt: Når det er brukt opp, hoppes håndtererne over, og det de kunne ha avbrutt, skjer, med mindre en pakke fra en spiller forårsaket det.
+Serverens tick-frist er uavhengig av pluginens budsjett. Den gjelder ikke for en kommando gitt i konsollen eller over RCON, som kjører selv i en forsinket tick. Hvis fristen stanser et kall før pluginen har brukt opp budsjettet, forkaster verten virkningene som kallet ennå ikke har tatt i bruk. En melding eller en oppgave som bare kjører én gang, får da [ett forsøk til](tasks-and-messages.md#messages) i neste tick. Stansen teller ikke som en feil og deaktiverer ikke pluginen. Ved avspilling stoppes kallet på det registrerte stedet. Loggen navngir pluginen og håndtereren, høyst én gang i minuttet for hver. En plugin som trenger lengre tid, kan be om `hold_tick`. På en server som ikke henger med, har plugins fortsatt den første tidelen av hver tick, 5 ms ved 20 ticks i sekundet. Fristen gjelder ikke for en håndterer av en hendelse den kan avbryte. Den kalles også i en forsinket tick, men det gjør ikke en `Observe`-håndterer. Pluginens eget budsjett teller fortsatt: Når det er brukt opp, hoppes håndtererne over, og det de kunne ha avbrutt, skjer, med mindre en pakke fra en spiller forårsaket det.
 
 Operatøren setter standardverdiene med `plugin-tick-budget-ms` (1 til 1 000), `plugin-call-wait-ms` (50 til 10 000) og `plugin-worldgen-budget-ms` (1 til 60 000) i `calcite.properties`. For hver plugin kan du overstyre dem i `plugins/capabilities.toml`, der `tick-budget-ms` kan være opptil 60 000, `wait-ms` fra 50 til 10 000, og `worldgen-budget-ms` og `load-budget-ms` opptil 600 000.
 

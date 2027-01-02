@@ -166,6 +166,10 @@ export const STORE_JA: StoreDict = {
 		tcp_listen: 'ウェブページやほかのプログラムからの接続のために、独自のネットワークポートを開く',
 		world_files: 'すべてのワールドのファイルを読む。全プレイヤーのインベントリ、エンダーチェスト、位置も読める',
 		server_log: 'サーバーがログに書く行をすべて受け取る。プレイヤーの発言、実行したコマンド、IP アドレスもわかる',
+		recovery_read: '復元用のスナップショットと結果を読み取ります',
+		recovery_history: 'インベントリの変更とプレイヤーの死亡を記録します',
+		recovery_write: '条件を確認して復元をリクエストします',
+		recovery_compensate: '補償としてアイテムや経験値を付与します',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

@@ -1,0 +1,124 @@
+module test.plugin_worldgen_generator
+
+import plugin.abi_v1.{LOG_LEVEL_WARN}
+import plugin.loader.{Notice}
+import server.log.{Level}
+import std.env.{variable}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.plugin_showcase.{run_showcase, showcase_server}
+
+const ID: str = "worldgen_generator"
+// The X, Z, top and highest block of the peak, for the process that opens the world again.
+const SEEN: str = "CALCITE_WORLDGEN_GENERATOR_SEEN"
+
+// The X and Z where `/locate` finds something, `... is at [X, Y, Z] (N blocks away)`.
+fn found(rig: mut Rig, what: str) -> (i32, i32) {
+    let reply = answer(mut rig, "locate {what}")
+    let from = reply.find("[") else panic("no {what}: {reply} {heard(mut rig)}")
+    let to = reply.find("]") else panic("no place in {reply}")
+    let parts = reply[from + 1..to].split(", ")
+    return (i32.parse(parts[0])!, i32.parse(parts[2])!)
+}
+
+// The Y above the highest block at a place, once its chunk is there.
+fn top(rig: mut Rig, x: i32, z: i32) -> i32 {
+    rig.server.rcon("forceload add {x} {z}")
+    let reply = answer(mut rig, "execute positioned {x} 100 {z} positioned over world_surface run seed")
+    assert(reply.contains("Seed:"), "the chunk at {x} {z} wasn't generated: {reply}")
+    var y = 319
+    while y > -64 and rig.server.block_state_for_test(0, x, y, z) == 0 { y -= 1 }
+    return y + 1
+}
+
+// Ticks till the chunks within `reach` blocks of a place are there, as they come for a player, and
+// gives what was logged.
+fn load_around(rig: mut Rig, x: i32, z: i32, reach: i32) -> List<String> {
+    rig.server.rcon("forceload add {x - reach} {z - reach} {x + reach} {z + reach}")
+    _ = rig.server.rcon_reply()
+    var said = List<String>()
+    for _ in 0..2000 {
+        rig.tick()
+        said.extend(heard(mut rig))
+        var left = 0
+        for cz in (z - reach) >> 4..=(z + reach) >> 4 {
+            for cx in (x - reach) >> 4..=(x + reach) >> 4 {
+                if rig.server.block_state_for_test(0, cx * 16, -64, cz * 16) == 0 { left += 1 }
+            }
+        }
+        if left == 0 { return said }
+    }
+    panic("the chunks around {x} {z} never came: {said}")
+}
+
+// What the plugin logged, after checking that nothing went wrong.
+fn heard(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    for e in rig.server.take_logs() {
+        assert(e.level != Level.Warn and e.level != Level.Error, "{e.message}")
+        out.push(e.message.copy())
+    }
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            match n {
+                Notice.Log(_, level, text) => {
+                    assert(level < LOG_LEVEL_WARN, "{text}")
+                    out.push(text.copy())
+                },
+                Notice.Faulted(f) => panic("{f.handler} {f.kind.name()}, {f.message}, after {f.micros} us: {out}"),
+                _ => {},
+            }
+        }
+        assert(d.host.plugins[0].enabled and d.host.plugins[0].guard.faults == 0, "the generator faulted: {out}")
+    }
+    return out
+}
+
+pub fn main() {
+    var rig = showcase_server(ID, true, flat: false) else {
+        // The budget its README gives it.
+        run_showcase(ID, true, grants: "\"events\", \"persistence\", \"providers\"", stage_ms: some(5000))
+        return
+    }
+    if let seen = variable(SEEN) {
+        // The world opens again with what was saved.
+        let was = seen.split(" ")
+        let (x, z, y) = (i32.parse(was[0])!, i32.parse(was[1])!, i32.parse(was[2])!)
+        let there = top(mut rig, x, z)
+        assert(there == y and rig.server.block_state_for_test(0, x, y - 1, z) == u32.parse(was[3])!, "the peak of {seen} is {there} high after a restart")
+        _ = heard(mut rig)
+        stopped(mut rig)
+        return
+    }
+    let bedrock = rig.server.block_state_for_test(0, 0, -64, 0)
+    assert(bedrock == 0, "a chunk was there before anything asked for it")
+    // The peaks are where the generator's own lookup says, and high.
+    let (px, pz) = found(mut rig, "biome minecraft:jagged_peaks")
+    var said = load_around(mut rig, px, pz, 48)
+    let peak = top(mut rig, px, pz)
+    assert(peak > 120, "the peak at {px} {pz} is {peak} high")
+    let at_peak = answer(mut rig, "execute if biome {px} {peak} {pz} minecraft:jagged_peaks run seed")
+    assert(at_peak.contains("Seed:"), "another biome at the peak: {at_peak}")
+    // So is the sea, with its floor under water.
+    let (ox, oz) = found(mut rig, "biome minecraft:deep_ocean")
+    let sea = top(mut rig, ox, oz)
+    assert(sea == 63, "the sea at {ox} {oz} is {sea} high")
+    // A village's start is in the chunk the lookup names.
+    let (vx, vz) = found(mut rig, "structure #minecraft:village")
+    _ = top(mut rig, vx, vz)
+    let there = found(mut rig, "structure #minecraft:village")
+    assert(there == (vx, vz), "the village moved from {vx} {vz}: {there}")
+    // What the terrain stage kept with the chunks around the peak is their record once they load,
+    // so the plugin's own event handler names the summits.
+    for _ in 0..20 {
+        rig.tick()
+        said.extend(heard(mut rig))
+    }
+    assert(said.any(|line| line.contains("new summit at")), "no summit around the peak of {peak} at {px} {pz}: {said}")
+    let ground = rig.server.block_state_for_test(0, px, peak - 1, pz)
+    assert(ground != 0, "nothing at the peak")
+    stopped(mut rig)
+    // A native plugin loads once in a process, so the restart is another.
+    let next = Command.new(current_exe()).arg("plugin_{ID}").env(SEEN, "{px} {pz} {peak} {ground}").output()!
+    assert(next.status.success(), "{next.text()}{next.error_text()}")
+}

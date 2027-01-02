@@ -360,7 +360,7 @@ Use a key in your plugin's namespace, up to 128 bytes. Reusing it replaces the r
 
 ## The scoreboard, the lists and the settings
 
-These need an API 1.900 manifest. What they change is changed once the call returns, and the reads don't have it before then. The changes are for the global instance, and `access_read` and `server_settings` work in a region too.
+These need an API 1.193 manifest. What they change is changed once the call returns, and the reads don't have it before then. The changes are for the global instance, and `access_read` and `server_settings` work in a region too.
 
 | Call | Does | Fails with |
 | --- | --- | --- |

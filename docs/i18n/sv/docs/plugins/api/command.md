@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `spec` | `bytes` | En NBT-compound: `path`, de literala orden, där det första får börja med ett eget `/`; `args`, argumenten med deras Brigadier-tolkar; `optional_from`, index för det första valfria; `permission`, noden; och `scope`, `region` för spelare, `global` även för konsolen, eller `live` för båda, körd av pluginens liveinstans. Dessutom `replace` (en bool, för att ta ett namn som vanilla har), `replace_calcite` (samma sak för ett av Calcites egna; båda kräver `whole_world`) och `namespace` (en av pluginens datamappar med små bokstäver, som står före namnet i stället för pluginens id). Från 1.900 också `joins`, en bool, för en del av ett kommando som vanilla eller en annan plugin har: med sökvägen `team` och `shop` är `/team shop` pluginens, och resten av `/team` är som förut, för samma personer. Det kräver också `whole_world`. Du kan också ange `help`, valfri oformaterad text för `/help` på upp till åtta rader och 2048 byte i UTF-8. Av styrtecknen i C0 och C1 är bara radmatningen LF tillåten. Tabbar, DEL och paragraftecknet (`U+00A7`) som inleder färgkoder är förbjudna. `@command` kontrollerar hjälptexten när pluginen byggs. Värden kontrollerar den när kommandot registreras. |
+| `spec` | `bytes` | En NBT-compound: `path`, de literala orden, där det första får börja med ett eget `/`; `args`, argumenten med deras Brigadier-tolkar; `optional_from`, index för det första valfria; `permission`, noden; och `scope`, `region` för spelare, `global` även för konsolen, eller `live` för båda, körd av pluginens liveinstans. Dessutom `replace` (en bool, för att ta ett namn som vanilla har), `replace_calcite` (samma sak för ett av Calcites egna; båda kräver `whole_world`) och `namespace` (en av pluginens datamappar med små bokstäver, som står före namnet i stället för pluginens id). Från 1.193 också `joins`, en bool, för en del av ett kommando som vanilla eller en annan plugin har: med sökvägen `team` och `shop` är `/team shop` pluginens, och resten av `/team` är som förut, för samma personer. Det kräver också `whole_world`. Du kan också ange `help`, valfri oformaterad text för `/help` på upp till åtta rader och 2048 byte i UTF-8. Av styrtecknen i C0 och C1 är bara radmatningen LF tillåten. Tabbar, DEL och paragraftecknet (`U+00A7`) som inleder färgkoder är förbjudna. `@command` kontrollerar hjälptexten när pluginen byggs. Värden kontrollerar den när kommandot registreras. |
 
 Resultat: [`handle:command`](README.md#handles). Kommandot.
 
@@ -70,7 +70,7 @@ Registrerar ett kommando, som `command_register` gör, efter att pluginen har l�
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1501 | 1.900 | global, server, live | `commands` | `core` | versionstålig |
+| 643 | 1.193 | global, server, live | `commands` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
@@ -88,7 +88,7 @@ Tar tillbaka ett kommando som pluginen har registrerat. Ger `stale_handle` för 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1502 | 1.900 | global, server, live | `commands` | `core` | versionstålig |
+| 644 | 1.193 | global, server, live | `commands` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_remove(uint64_t ctx, uint64_t command);
@@ -106,7 +106,7 @@ Kör ett kommando som en spelare, med det spelaren får göra, vid barriären. D
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1503 | 1.900 | region, global, server, live | `player_admin` | `core` | versionstålig |
+| 645 | 1.193 | region, global, server, live | `player_admin` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_run_command(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -125,7 +125,7 @@ Namnen på alla kommandon som finns, serverns egna och pluginens. Ett plugins ko
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1517 | 1.900 | region, global, net, server, live | ingen | `core` | versionstålig |
+| 659 | 1.193 | region, global, net, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -139,7 +139,7 @@ Kör ett kommando som konsolen, en entitet eller ett kommandoblock innan funktio
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1522 | 1.900 | server | `console` | `core` | versionstålig |
+| 664 | 1.193 | server | `console` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -147,7 +147,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `from` | `bytes` | Vem som kör det, en NBT-compound. Tom är konsolen. `entity`, ett handtag, är en entitet, och en gruvvagn med kommandoblock kör det som en sådan. `block`, en position, och `world`, ett handtag, är ett kommandoblock. `at`, tre doubler, `yaw`, `pitch`, `world` och `level`, 0 till 4, ändrar var konsolen eller en entitet kör det och vad den får göra. Med `hears` 1 kommer det kommandot säger tillbaka i `said`, och ingen annan får det. Från 1.900 kör en rad med `/function` funktionen så som spelets egen kod anropar en när `as_is` är 1: ingen frågar om de får använda `/function`, funktionens kommandon körs oavsett vad de själva får göra, och de får veta vad kommandona säger, men ett `@` i ett av dem fungerar bara om de får använda det. |
+| `from` | `bytes` | Vem som kör det, en NBT-compound. Tom är konsolen. `entity`, ett handtag, är en entitet, och en gruvvagn med kommandoblock kör det som en sådan. `block`, en position, och `world`, ett handtag, är ett kommandoblock. `at`, tre doubler, `yaw`, `pitch`, `world` och `level`, 0 till 4, ändrar var konsolen eller en entitet kör det och vad den får göra. Med `hears` 1 kommer det kommandot säger tillbaka i `said`, och ingen annan får det. Från 1.193 kör en rad med `/function` funktionen så som spelets egen kod anropar en när `as_is` är 1: ingen frågar om de får använda `/function`, funktionens kommandon körs oavsett vad de själva får göra, och de får veta vad kommandona säger, men ett `@` i ett av dem fungerar bara om de får använda det. |
 | `line` | `str` | Kommandot, utan `/`. |
 
 Resultat: `bytes`. En NBT-compound. `fault` om raden inte kan läsas, spelets egna ord på engelska och var i raden det är, med `known` 1. `later` om det ligger i kö, och med den `known` om den är `command`. Annars `known`, om det är ett kommando de har, `success` och `result`, vad som kom av det, och med `hears` även `said`, en lista med textkomponenter.
@@ -158,7 +158,7 @@ Kör ett kommando som en spelare, med det spelaren får göra, innan funktionen 
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1523 | 1.900 | server | `player_admin` | `core` | versionstålig |
+| 665 | 1.193 | server | `player_admin` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_player_run_command_now(uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);
@@ -177,7 +177,7 @@ Tittar på ett argument i ett kommando, för en plugin som läser sina kommandon
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1640 | 1.900 | server | `whole_world` | `core` | versionstålig |
+| 740 | 1.193 | server | `whole_world` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_argument_look(uint64_t ctx, const uint8_t* ask_ptr, size_t ask_len, uint8_t* out_ptr, size_t out_cap);
@@ -195,7 +195,7 @@ Medan ett kommando körs, låter dess kö anropa pluginen tillbaka när den komm
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1660 | 1.900 | server | ingen | `core` | versionstålig |
+| 757 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_turn(uint64_t ctx, int64_t number, uint32_t* out);
@@ -213,7 +213,7 @@ Om en rad skulle kunna köras: om den som skulle köra den har kommandot som det
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1661 | 1.900 | server | ingen | `core` | versionstålig |
+| 758 | 1.193 | server | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_command_check(uint64_t ctx, const uint8_t* from_ptr, size_t from_len, const uint8_t* line_ptr, size_t line_len, uint8_t* out_ptr, size_t out_cap);

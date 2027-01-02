@@ -540,7 +540,7 @@ Liest einen Gegenstand in der Schreibweise von Befehlen, etwa `minecraft:stick[m
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1516 | 1.900 | region, global, server, live | keine | `core` | versionsunabhängig |
+| 658 | 1.193 | region, global, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
@@ -558,7 +558,7 @@ Das geöffnete Menü eines Spielers mit den Änderungen dieses Aufrufs. Auch sei
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1525 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 667 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -576,7 +576,7 @@ Das Inventar von allem, was eines hat. Was hineingelegt wird, gilt mit der Rück
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1526 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 668 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -594,7 +594,7 @@ Alle Slots eines Inventars auf einmal.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1527 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 669 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -612,7 +612,7 @@ Ergebnis: `bytes`. Eine NBT-Liste mit einem Gegenstandsstapel für jeden Slot un
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1528 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 670 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
@@ -634,7 +634,7 @@ Schließt mit der Rückkehr des Aufrufs das geöffnete Menü eines Spielers. Ist
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1529 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 671 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
@@ -652,7 +652,7 @@ Gibt bei Erfolg 0 zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1530 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 672 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
@@ -671,7 +671,7 @@ Sendet einem Spieler sein Inventar und das geöffnete Menü vollständig erneut.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1531 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 673 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
@@ -689,7 +689,7 @@ Eine der Zahlen, die ein Menü neben seinen Gegenständen zeigt, etwa wie weit d
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1532 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 674 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
@@ -708,7 +708,7 @@ Ergebnis: `i32`. Die Zahl, 0, wenn das Menü dort keine hat.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1533 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 675 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
@@ -728,7 +728,7 @@ Sagt, ob sich einer der Container dieses Plugins geändert hat, ohne ihn zu lese
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1537 | 1.900 | server | keine | `core` | versionsunabhängig |
+| 679 | 1.193 | server | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
@@ -746,7 +746,7 @@ Ein von einer älteren Minecraft-Version gespeicherter Gegenstandsstapel in der 
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1538 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 680 | 1.193 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -765,7 +765,7 @@ Ergebnis: `bytes`. Der Gegenstandsstapel als NBT.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1548 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 690 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
@@ -785,7 +785,7 @@ Ein Gegenstandsstapel in der Form eines Pakets an einen Client, für ein vom Plu
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1620 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 731 | 1.193 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
@@ -803,7 +803,7 @@ Der Gegenstandsstapel an einer Stelle eines Pakets an einen Client. `bad_argumen
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1621 | 1.900 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+| 732 | 1.193 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -821,7 +821,7 @@ Schließt mit der Rückkehr des Aufrufs das geöffnete Menü eines Spielers, ohn
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 1622 | 1.900 | server | `world_write` | `core` | versionsunabhängig |
+| 733 | 1.193 | server | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);

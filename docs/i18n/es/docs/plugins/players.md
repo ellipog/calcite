@@ -360,7 +360,7 @@ Usa una clave del espacio de nombres del plugin de hasta 128 bytes. Reutilizarla
 
 ## El marcador, las listas y los ajustes {#the-scoreboard-the-lists-and-the-settings}
 
-Necesitan un manifiesto con la API 1.900. Lo que cambian se cambia cuando termina la llamada, y las lecturas no lo tienen hasta entonces. Los cambios son para la instancia global, y `access_read` y `server_settings` funcionan también en una región.
+Necesitan un manifiesto con la API 1.193. Lo que cambian se cambia cuando termina la llamada, y las lecturas no lo tienen hasta entonces. Los cambios son para la instancia global, y `access_read` y `server_settings` funcionan también en una región.
 
 | Llamada | Qué hace | Errores posibles |
 | --- | --- | --- |

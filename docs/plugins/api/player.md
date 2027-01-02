@@ -1719,7 +1719,7 @@ Everybody with saved data on this server, online or not. It reads the names of t
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1514 | 1.900 | server | none | `core` | version-resilient |
+| 656 | 1.193 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_players_known(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
@@ -1733,7 +1733,7 @@ How far a player is with an advancement, after what this call has granted and re
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1520 | 1.900 | server | none | `core` | version-resilient |
+| 662 | 1.193 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_advancement_read(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
@@ -1752,7 +1752,7 @@ Grants a player one criterion of an advancement, or takes it back. The last one 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1521 | 1.900 | server | `world_write` | `core` | version-resilient |
+| 663 | 1.193 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_advancement_change(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -1773,7 +1773,7 @@ Has a player hold another slot of their hotbar.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1534 | 1.900 | server | `world_write` | `core` | version-resilient |
+| 676 | 1.193 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_select_slot(uint64_t ctx, uint64_t player, int32_t slot);
@@ -1792,7 +1792,7 @@ How long a player must wait to use a group of items again.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1535 | 1.900 | server | none | `core` | version-resilient |
+| 677 | 1.193 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len);
@@ -1811,7 +1811,7 @@ Sets how long a player must wait to use a group of items again.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1536 | 1.900 | server | `world_write` | `core` | version-resilient |
+| 678 | 1.193 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_set_cooldown(uint64_t ctx, uint64_t player, const uint8_t* group_ptr, size_t group_len, int32_t ticks);
@@ -1831,7 +1831,7 @@ The recipes in a player's recipe book.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1546 | 1.900 | server | none | `core` | version-resilient |
+| 688 | 1.193 | server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_book_read(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -1849,7 +1849,7 @@ Puts recipes in a player's recipe book, or takes them out of it. IDs of no recip
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1547 | 1.900 | server | `world_write` | `core` | version-resilient |
+| 689 | 1.193 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_recipe_book_change(uint64_t ctx, uint64_t player, const uint8_t* recipes_ptr, size_t recipes_len, uint32_t learn, int32_t* out);
@@ -1869,7 +1869,7 @@ Makes a player without a client: in the player list and in the world as any othe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1666 | 1.900 | server | `world_write` | `core` | version-resilient |
+| 763 | 1.193 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_player_add(uint64_t ctx, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, const uint8_t* name_ptr, size_t name_len, const uint8_t* with_ptr, size_t with_len, uint64_t* out);

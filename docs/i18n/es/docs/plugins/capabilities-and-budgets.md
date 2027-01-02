@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Por defecto (`require-trusted-plugins=false`), Calcite concede las capacidades conocidas de `plugin.toml` salvo [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` y las que figuran en `deny` de `plugins/capabilities.toml`. El propietario debe conceder `ore_settings` y `pause_hold` de forma explícita incluso a los plugins de confianza. Para ambas capacidades, `deny` prevalece sobre `grant`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
+Por defecto (`require-trusted-plugins=false`), Calcite concede las capacidades conocidas de `plugin.toml` salvo [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate` y las que figuran en `deny` de `plugins/capabilities.toml`. El propietario debe conceder estas seis capacidades explícitamente incluso a los plugins de confianza. En estas capacidades, `deny` prevalece sobre `grant`. Cuando un plugin recibe automáticamente capacidades elevadas (fuera de las 9 básicas y sin concesión explícita), Calcite las registra al arrancar.
 
-Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 40 capacidades se conceden solo con pedirlas, y las otras 31 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
+Configura `require-trusted-plugins=true` en `calcite.properties` para el modo estricto. En modo estricto, 9 de las 44 capacidades se conceden solo con pedirlas, y las otras 35 requieren que el operador las conceda en `plugins/capabilities.toml`, donde `deny` revoca una capacidad:
 
 ```toml
 [plugins.notes]
@@ -28,9 +28,16 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre.
+En modo estricto, un plugin cuyo ID figura en `trusted-plugins` recibe todas las capacidades que pide salvo `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `recovery_read`, `recovery_history`, `recovery_write`, `recovery_compensate`, `mine_as_player` y `protect_mining`, que siguen requiriendo `grant`. Estas concesiones no aíslan el código nativo. La [referencia](../../../../../docs/plugins/api/README.md#capabilities) indica qué capacidades se conceden al pedirlas. Con `require-trusted-plugins=true`, el sí de un proveedor de permisos a un comando de Minecraft solo cuenta si el plugin también tiene `session_op`, y su no cuenta siempre.
 
-Un plugin que pide una capacidad que no se le concede se carga igualmente. La consola nombra lo que no se le concedió, `has_capability` devuelve false para ello, y cada función que lo necesita devuelve `missing_capability`. Se rechaza una [recarga](reloading.md) cuya nueva versión recibiría otras capacidades, así que el cambio requiere reiniciar.
+Un plugin que pide una capacidad que no se le concede se carga igualmente. La consola nombra lo que no se le concedió, `has_capability` devuelve false para ello, y cada función que lo necesita devuelve `missing_capability`. Se rechaza una [recarga](reloading.md) cuya nueva versión recibiría otras capacidades, así que el cambio requiere reiniciar. Si una configuración válida revoca permisos de recuperación, el plugin los pierde en su próxima recarga aunque falle la carga de la nueva versión.
+
+Para [leer instantáneas del inventario](inventories.md#inventory-recovery), solicita `recovery_read` en `plugin.toml`. El propietario puede conceder este permiso al plugin `records` en `plugins/capabilities.toml`.
+
+```toml
+[plugins.records]
+grant = ["recovery_read"]
+```
 
 Si un fallo desactiva un plugin, sus reglas de `reserved_loot` siguen vigentes. Si el plugin no está instalado, no se carga o carece de permiso, sus contenedores quedan sin protección.
 
@@ -94,9 +101,9 @@ A partir de ahí, el plugin acepta este certificado de ese host y puerto, y ning
 | `on_load`, `on_unload`, `on_reload` y los manejadores de `"server_started"`, `"server_stopping"` y `"restart_handoff"` | 5 s, o el `load-budget-ms` del plugin |
 | Las mismas llamadas de un plugin con [`hold_tick`](#plugins-that-may-be-slow) | 60 s al arrancar y al detener el servidor, por cada plugin de Java del archivo, y 5 minutos como máximo. En una recarga comparten 15 s, o menos, mientras haya jugadores conectados. |
 
-Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo. Los mensajes y las tareas que se ejecutan una vez no se pierden: [esperan al tick siguiente](tasks-and-messages.md#messages).
+Cuando las llamadas de un plugin en un tick han gastado su presupuesto de tick, sus llamadas siguientes en ese tick se omiten, sin fallo. Los mensajes, las tareas que se ejecutan una vez y los resultados de las [operaciones asíncronas](async-io.md) no se pierden: [esperan al tick siguiente](tasks-and-messages.md#messages).
 
-El plazo del tick del servidor es independiente del presupuesto del plugin. No se aplica a un comando dado en la consola o por RCON, que se ejecuta incluso en un tick retrasado. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado. El registro nombra el plugin y el manejador, como máximo una vez por minuto para cada uno. Un plugin que necesite más tiempo puede pedir `hold_tick`. En un servidor que no da abasto, los plugins siguen teniendo la primera décima parte de cada tick, 5 ms a 20 ticks por segundo. El plazo no se aplica a un manejador de un evento que puede cancelar, al que se llama también en un tick retrasado, pero sí a uno `Observe`. El presupuesto del propio plugin sigue contando: una vez gastado, sus manejadores se omiten y lo que habrían podido cancelar ocurre, salvo que lo haya causado un paquete de un jugador.
+El plazo del tick del servidor es independiente del presupuesto del plugin. No se aplica a un comando dado en la consola o por RCON, que se ejecuta incluso en un tick retrasado. Si el plazo interrumpe una llamada antes de que el plugin agote su presupuesto, el servidor descarta los efectos pendientes de la llamada. Un mensaje o una tarea que se ejecuta una vez tiene entonces [un intento más](tasks-and-messages.md#messages) en el tick siguiente. La interrupción no cuenta como fallo ni desactiva el plugin, y la reproducción detiene la llamada en el punto registrado. El registro nombra el plugin y el manejador, como máximo una vez por minuto para cada uno. Un plugin que necesite más tiempo puede pedir `hold_tick`. En un servidor que no da abasto, los plugins siguen teniendo la primera décima parte de cada tick, 5 ms a 20 ticks por segundo. El plazo no se aplica a un manejador de un evento que puede cancelar, al que se llama también en un tick retrasado, pero sí a uno `Observe`. El presupuesto del propio plugin sigue contando: una vez gastado, sus manejadores se omiten y lo que habrían podido cancelar ocurre, salvo que lo haya causado un paquete de un jugador.
 
 El operador fija los valores por defecto con `plugin-tick-budget-ms` (de 1 a 1000), `plugin-call-wait-ms` (de 50 a 10000) y `plugin-worldgen-budget-ms` (de 1 a 60000) en `calcite.properties`, y los de un plugin en `plugins/capabilities.toml`, donde `tick-budget-ms` llega hasta 60000, `wait-ms` va de 50 a 10000 y `worldgen-budget-ms` y `load-budget-ms` llegan hasta 600000:
 

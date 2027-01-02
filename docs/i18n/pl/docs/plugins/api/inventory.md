@@ -540,7 +540,7 @@ Odczytuje przedmiot zapisany tak jak w poleceniu, np. `minecraft:stick[max_stack
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1516 | 1.900 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+| 658 | 1.193 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_item_parse(uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
@@ -558,7 +558,7 @@ Menu otwarte przez gracza, ze zmianami z tego wywołania. Własny ekwipunek grac
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1525 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 667 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_menu_info(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
@@ -576,7 +576,7 @@ Ekwipunek wszystkiego, co go ma. To, co się w nim umieści, zaczyna obowiązywa
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1526 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 668 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_inventory_find(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint64_t* out);
@@ -594,7 +594,7 @@ Wszystkie sloty ekwipunku naraz.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1527 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 669 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_inventory_read(uint64_t ctx, uint64_t inventory, uint8_t* out_ptr, size_t out_cap);
@@ -612,7 +612,7 @@ Po powrocie z wywołania otwiera graczowi menu, chyba że anuluje to funkcja obs
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1528 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 670 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_menu_open(uint64_t ctx, uint64_t player, const uint8_t* menu_ptr, size_t menu_len, const uint8_t* title_ptr, size_t title_len, const uint8_t* over_ptr, size_t over_len, const uint8_t* items_ptr, size_t items_len, int64_t* out);
@@ -634,7 +634,7 @@ Po powrocie z wywołania zamyka menu otwarte przez gracza. Jeśli żadne nie jes
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1529 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 671 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_menu_close(uint64_t ctx, uint64_t player);
@@ -652,7 +652,7 @@ Zmienia tytuł menu otwartego przez gracza, które zostaje mu ponownie wysłane.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1530 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 672 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_menu_set_title(uint64_t ctx, uint64_t player, const uint8_t* title_ptr, size_t title_len);
@@ -671,7 +671,7 @@ Ponownie wysyła graczowi całą zawartość ekwipunku i otwartego menu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1531 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 673 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_menu_refresh(uint64_t ctx, uint64_t player);
@@ -689,7 +689,7 @@ Jedna z liczb, które menu pokazuje oprócz przedmiotów, np. postęp strzałki 
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1532 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 674 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_menu_property(uint64_t ctx, uint64_t player, int32_t property, int32_t* out);
@@ -708,7 +708,7 @@ Zmienia jedną z tych liczb. W menu, które ją przechowuje, np. dla kosztu w ko
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1533 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 675 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_menu_set_property(uint64_t ctx, uint64_t player, int32_t property, int32_t value);
@@ -728,7 +728,7 @@ Mówi, czy zmienił się jeden z pojemników tej wtyczki, bez odczytywania go. Z
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1537 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
+| 679 | 1.193 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_container_revision(uint64_t ctx, int64_t container, int64_t* out);
@@ -746,7 +746,7 @@ Stos przedmiotów zapisany przez starszą wersję Minecrafta, w postaci używane
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1538 | 1.900 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 680 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_item_upgrade(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, int32_t version, uint8_t* out_ptr, size_t out_cap);
@@ -765,7 +765,7 @@ Zmienia oferty w menu handlarza otwartym przez wtyczkę z `offers`. Dla każdego
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1548 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 690 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_menu_set_offers(uint64_t ctx, uint64_t player, const uint8_t* offers_ptr, size_t offers_len, uint32_t show);
@@ -785,7 +785,7 @@ Stos przedmiotów w takiej postaci jak w pakiecie do klienta, dla pakietu pisane
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1620 | 1.900 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 731 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_item_to_packet(uint64_t ctx, const uint8_t* item_ptr, size_t item_len, uint8_t* out_ptr, size_t out_cap);
@@ -803,7 +803,7 @@ Stos przedmiotów z danego miejsca w pakiecie wysyłanym do klienta. Zwraca `bad
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1621 | 1.900 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+| 732 | 1.193 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_item_from_packet(uint64_t ctx, const uint8_t* data_ptr, size_t data_len, uint8_t* out_ptr, size_t out_cap);
@@ -821,7 +821,7 @@ Po powrocie z wywołania zamyka menu otwarte przez gracza, nie informując o tym
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 1622 | 1.900 | server | `world_write` | `core` | odporne na zmiany wersji |
+| 733 | 1.193 | server | `world_write` | `core` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_menu_leave(uint64_t ctx, uint64_t player);

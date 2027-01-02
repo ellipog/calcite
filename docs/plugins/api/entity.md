@@ -612,7 +612,7 @@ What an entity is right now that its saved data doesn't say, a player too, as an
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1550 | 1.900 | net, server | none | `core` | version-resilient |
+| 692 | 1.193 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_body(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -630,7 +630,7 @@ One of an entity's attributes, a player's too, as an NBT compound: `base`, `valu
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1551 | 1.900 | net, server | none | `core` | version-resilient |
+| 693 | 1.193 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_attribute(uint64_t ctx, uint64_t entity, const uint8_t* attribute_ptr, size_t attribute_len, uint8_t* out_ptr, size_t out_cap);
@@ -649,7 +649,7 @@ Snapshots of every entity loaded in a world: players in join order, then the oth
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1552 | 1.900 | net, server | none | `core` | version-resilient |
+| 694 | 1.193 | net, server | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_entities(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -667,7 +667,7 @@ Does something to an entity, a player too, at once, so the next call reads what 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1553 | 1.900 | net, server | `world_write` | `core` | version-resilient |
+| 695 | 1.193 | net, server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_act(uint64_t ctx, uint64_t entity, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);
@@ -687,7 +687,7 @@ Does something in a world at once, as `entity_act` does to an entity: `explode` 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 1554 | 1.900 | server | `world_write` | `core` | version-resilient |
+| 696 | 1.193 | server | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_act(uint64_t ctx, uint64_t world, const uint8_t* act_ptr, size_t act_len, const uint8_t* with_ptr, size_t with_len, uint8_t* out_ptr, size_t out_cap);

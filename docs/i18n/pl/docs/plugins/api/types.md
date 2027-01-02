@@ -742,10 +742,11 @@ Etapy generowania chunka, które dostawca generatora świata może zastąpić lu
 | `structure_starts` | 0 | Rozmieszcza punkty początkowe struktur. |
 | `biomes` | 1 | Wypełnia bufory biomów. |
 | `terrain` | 2 | Wypełnia bufory stanów bloków danymi o podstawowym ukształtowaniu terenu. |
-| `surface_and_carvers` | 3 | Stosuje połączone reguły kształtowania powierzchni i drąży jaskinie oraz wąwozy. Wartość 4 nie oznacza osobnego etapu. |
+| `surface_and_carvers` | 3 | Stosuje reguły powierzchni i drąży jaskinie oraz wąwozy. Gdy zgłoszono obsługę `carvers`, niczego nie drąży. Wartości 4, 7, 8 i 10 nie oznaczają etapów. |
 | `features` | 5 | Rozmieszcza elementy terenu i części struktur. |
 | `initial_mobs` | 6 | Tworzy pierwsze moby w chunku. Funkcja opakowująca może zachować lub wyłączyć domyślne tworzenie mobów i dodać własne byty. Nie może sprawdzać ani modyfikować mobów tworzonych przez podstawową wersję gry. |
 | `complete` | 9 | Tworzy niezależny chunk z powietrza, wraz z biomami i elementami terenu. Calcite oblicza mapy wysokości. Narzędzia pomijają początkowe pojawianie się mobów z gry podstawowej i porównują byty przekazane przez generator. Tylko w narzędziach generatora. |
+| `carvers` | 11 | Drąży jaskinie i wąwozy. Działa oddzielnie od `surface_and_carvers` tylko wtedy, gdy zgłoszono jego obsługę. |
 
 ### PathType
 
@@ -1410,6 +1411,16 @@ Co przywraca zdrowie w zdarzeniu `entity_heal`. W kolejnych wersjach mogą pojaw
 | `food` | 5 | Gracz odzyskuje zdrowie dzięki jedzeniu lub nasyceniu. |
 | `interaction` | 6 | Gracz karmi lub naprawia moba. |
 | `wither_skull` | 7 | Czaszka withera zabija byt i leczy tego, kto ją wystrzelił. |
+
+### VanillaPart
+
+Co etap generowania świata może zlecić podstawowej wersji gry wokół własnej pracy. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `structures` | 1 | Części struktur, które sięgają do chunka. |
+| `features` | 2 | Elementy terenu z biomów chunka. |
+| `carvers` | 4 | Jaskinie i wąwozy, tylko w `surface_and_carvers`. |
 
 ## Układy rekordów {#layouts}
 
@@ -2463,3 +2474,16 @@ Zmienia razem liczniki i flagi pszczoły. Niewybrane pola muszą mieć wartość
 | `since_sting` | `i32` | 12 | Liczba ticków od użądlenia, od 0 do 1200. |
 | `anger_ticks` | `i32` | 16 | Nieujemna liczba ticków gniewu. Zero kończy gniew, a pszczoła z włączoną SI porzuca cel w następnym ticku. |
 | `fields` | `u32` | 20 | Bity 1 ustaw ticki bez nektaru, 2 ustaw czas oczekiwania na wejście do ula, 4 ustaw liczbę upraw, 8 ustaw ticki od użądlenia, 16 ustaw gniew, 32 ustaw stan nektaru, 64 ma nektar, 128 ustaw stan użądlenia, 256 już użądliła. |
+
+### ClimatePoint
+
+Wartości, według których podstawowa wersja gry wybiera biom. Rozmiar 48 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `temperature` | `f64` | 0 | Temperatura. |
+| `humidity` | `f64` | 8 | Wilgotność. |
+| `continentalness` | `f64` | 16 | Kontynentalność, niższa na morzu i wyższa w głębi lądu. |
+| `erosion` | `f64` | 24 | Erozja, wyższa tam, gdzie teren jest bardziej płaski. |
+| `depth` | `f64` | 32 | Głębokość pod powierzchnią. |
+| `weirdness` | `f64` | 40 | Parametr weirdness, który wybiera warianty biomów. |

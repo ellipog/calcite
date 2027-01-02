@@ -360,7 +360,7 @@ Użyj klucza z przestrzeni nazw swojej wtyczki o długości do 128 bajtów. Ten 
 
 ## Tablica wyników, listy i ustawienia {#the-scoreboard-the-lists-and-the-settings}
 
-Wymagają one manifestu z API 1.900. Zmiany następują po powrocie z wywołania, a odczyty nie pokazują ich wcześniej. Zmieniać może tylko instancja globalna, a `access_read` i `server_settings` działają też w regionie.
+Wymagają one manifestu z API 1.193. Zmiany następują po powrocie z wywołania, a odczyty nie pokazują ich wcześniej. Zmieniać może tylko instancja globalna, a `access_read` i `server_settings` działają też w regionie.
 
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
